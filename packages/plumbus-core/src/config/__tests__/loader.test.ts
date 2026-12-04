@@ -70,6 +70,33 @@ describe('Config Loader', () => {
       }
     });
 
+    it('reads workers.flowSkipDelaysUpToMs from PLUMBUS_FLOW_SKIP_DELAYS_UP_TO_MS, unset by default', () => {
+      expect(loadConfig({ env: {} }).workers?.flowSkipDelaysUpToMs).toBeUndefined();
+      expect(
+        loadConfig({ env: { PLUMBUS_FLOW_SKIP_DELAYS_UP_TO_MS: '' } }).workers,
+      ).toBeUndefined();
+      expect(loadConfig({ env: { PLUMBUS_FLOW_SKIP_DELAYS_UP_TO_MS: '0' } }).workers).toEqual({
+        flowSkipDelaysUpToMs: 0,
+      });
+      expect(loadConfig({ env: { PLUMBUS_FLOW_SKIP_DELAYS_UP_TO_MS: '250' } }).workers).toEqual({
+        flowSkipDelaysUpToMs: 250,
+      });
+      for (const value of ['-1', '1.5', '1s', 'none', '2147483648']) {
+        expect(
+          () => loadConfig({ env: { PLUMBUS_FLOW_SKIP_DELAYS_UP_TO_MS: value } }),
+          value,
+        ).toThrow('PLUMBUS_FLOW_SKIP_DELAYS_UP_TO_MS');
+      }
+      expect(loadConfig({ env: {}, workers: { flowSkipDelaysUpToMs: 0 } }).workers).toEqual({
+        flowSkipDelaysUpToMs: 0,
+      });
+      for (const flowSkipDelaysUpToMs of [-1, 0.5]) {
+        expect(() => loadConfig({ env: {}, workers: { flowSkipDelaysUpToMs } })).toThrow(
+          'Invalid configuration',
+        );
+      }
+    });
+
     it('refuses a PLUMBUS_FLOW_CONCURRENCY that is not a whole number from 1 to 256', () => {
       for (const value of ['0', '-1', '1.5', 'four', '257']) {
         expect(() => loadConfig({ env: { PLUMBUS_FLOW_CONCURRENCY: value } })).toThrow(
@@ -473,6 +500,29 @@ describe('Config Loader', () => {
       );
       expect(result.valid).toBe(false);
       expect(result.errors).toContain('database.password is required in production');
+    });
+
+    it('refuses workers.flowSkipDelaysUpToMs in production only', () => {
+      const production = makeValidConfig({
+        environment: 'production',
+        database: { host: 'h', port: 5432, database: 'db', user: 'u', password: 'p', ssl: true },
+        auth: { provider: 'jwt', secret: 'production-signing-secret-at-least-32-characters' },
+      });
+      expect(validateConfig(production).valid).toBe(true);
+      const skipping = validateConfig({ ...production, workers: { flowSkipDelaysUpToMs: 0 } });
+      expect(skipping.valid).toBe(false);
+      expect(skipping.errors).toContain(
+        'workers.flowSkipDelaysUpToMs (PLUMBUS_FLOW_SKIP_DELAYS_UP_TO_MS) must not be set in production: it skips flow delay steps',
+      );
+      for (const environment of ['development', 'staging'] as const) {
+        expect(
+          validateConfig({
+            ...makeValidConfig({ environment }),
+            workers: { flowSkipDelaysUpToMs: 0 },
+          }).valid,
+          environment,
+        ).toBe(true);
+      }
     });
 
     it('warns in production when SSL is disabled', () => {

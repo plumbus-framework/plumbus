@@ -6,6 +6,15 @@ The 0.8 numbers now belong to the stable **stabilization family** published from
 
 Core 0.9.0-beta.0 contains everything in the 0.8.0-beta.N line plus every stable change merged from `main`: the core 0.8.0 stabilization (PLB-01 to PLB-10), core 0.8.1, auth 0.3.1 and the Vitest 5.0.4 toolchain. See [Included in v0.9.0-beta.0](#included-in-v090-beta0).
 
+## v0.9.0-beta.21 (2026-12-04): entities without mutation audit, a light test entry, test schemas, short flow delays in tests
+
+Prepared for repository release `v0.9.0-beta.21` under npm dist-tag `plumbus-next`. One package changes: `@plumbus/core` **0.9.0-beta.18 → 0.9.0-beta.19**. Every other package stays. Peer ranges unchanged. No migration. Everything is opt-in; an app that changes nothing behaves as before.
+
+- **`defineEntity({ audit: 'none' })`:** the repository writes no audit row for that entity's creates, updates and deletes (single or set-based). For bookkeeping the app keeps for its own machinery, whose every write would otherwise be a ledger row nobody acts on; audit the act that caused the writes where it happens. A cross-tenant refusal is still recorded. See [entities](../packages/plumbus-core/instructions/entities.md).
+- **`@plumbus/core/testing/light`:** `describe`, `it`, `expect`, `vi` and the four hooks without loading the framework. Use it in test files that need nothing else and in every `setupFiles` module. `setDefaultReadCeiling({ maxRows?, mode? })` (also from the root) sets the read ceiling of repositories built without a policy; a setup file can make direct repositories refuse over-ceiling reads with `{ mode: 'error' }`. See [testing › the light entry](../packages/plumbus-core/instructions/testing.md#the-light-entry-plumbuscoretestinglight).
+- **Test schemas in a shared test database** (`@plumbus/core/testing`): `createTestSchema`, `dropTestSchema`, `recreateTestSchema`, `emptyTestDatabase`, `setTestSearchPath`, `setTestRoleSearchPath`, `testTableName` and the statement forms, so tests that share one kept database work in a schema of their own instead of a database per run. `hasMigrationHistory(db)` (root) checks for the migration history table without creating it.
+- **`workers.flowSkipDelaysUpToMs`** (`PLUMBUS_FLOW_SKIP_DELAYS_UP_TO_MS`): a flow delay step at most that long is due at once; it still parks and schedules its wake, longer delays wait in full. For tests; refused in production. See [flows › delay step](./core-concepts/flows.md).
+
 ## v0.9.0-beta.20 (2026-11-25): thinking levels for every GPT-6 model
 
 Prepared for repository release `v0.9.0-beta.20` under npm dist-tag `plumbus-next`. One package changes: `@plumbus/core` **0.9.0-beta.17 → 0.9.0-beta.18**. Every other package stays. Peer ranges unchanged. No migration. (Repository release `v0.9.0-beta.19` published core 0.9.0-beta.17 with a test-only change.)

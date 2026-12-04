@@ -18,6 +18,7 @@ export {
   MigrationInvalidIndexError,
   MigrationLockTimeoutError,
   MigrationStatementError,
+  hasMigrationHistory,
   readPendingMigrations,
   rollbackLastMigration,
   type InvalidIndex,
@@ -81,4 +82,6 @@ export {
   type ReadCeilingOperation,
   type ReadCeilingPolicy,
 } from './read-ceiling.js';
+export type { DefaultReadCeiling } from './default-read-ceiling.js';
+export { setDefaultReadCeiling } from './default-read-ceiling.js';
 export { generateDrizzleSchema, generateSchemas } from './schema-generator.js';

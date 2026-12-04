@@ -60,6 +60,20 @@ export {
 export type { RunCapabilityOptions } from './run-capability.js';
 // ── Capability Test Runner ──
 export { runCapability } from './run-capability.js';
+export type { TestSqlExecutor } from './schemas.js';
+// ── A test's own schemas inside a shared test database ──
+export {
+  createTestSchema,
+  createTestSchemaStatement,
+  dropTestSchema,
+  dropTestSchemaStatement,
+  emptyTestDatabase,
+  recreateTestSchema,
+  setTestRoleSearchPath,
+  setTestSearchPath,
+  testSearchPathStatement,
+  testTableName,
+} from './schemas.js';
 export type {
   E2EActionDescriptor,
   E2EPageDescriptor,

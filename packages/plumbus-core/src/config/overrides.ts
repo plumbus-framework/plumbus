@@ -144,6 +144,7 @@ export const configOverridesSchema = z
         enableScheduler: z.boolean().optional(),
         flowConcurrency: positive.int().max(MAX_FLOW_CONCURRENCY).optional(),
         flowStepHistoryLimit: z.number().int().min(0).max(1_000_000).optional(),
+        flowSkipDelaysUpToMs: z.number().int().min(0).max(2_147_483_647).optional(),
         eventOutboxPump: z.enum(['all', 'none']).optional(),
         flowLanes: z
           .object({

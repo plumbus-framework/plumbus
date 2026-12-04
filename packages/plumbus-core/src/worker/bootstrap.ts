@@ -401,6 +401,12 @@ export interface WorkerPoolConfig {
    */
   flowStepHistoryLimit?: number;
   /**
+   * Delay steps at most this many milliseconds long are due at once in executions this pool
+   * runs (see `WorkersConfig.flowSkipDelaysUpToMs`). Default:
+   * `config.workers.flowSkipDelaysUpToMs`, else unset (every delay waits its own duration).
+   */
+  flowSkipDelaysUpToMs?: number;
+  /**
    * How often the runner starts flows whose post-commit start never happened (a process died
    * between a capability's commit and its deferred `ctx.flows.start`): due rows of
    * `flow_start_intents` on the pool and on every listed tenant plane. Default 10 000 ms.
@@ -829,6 +835,8 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
     flowClaimBatchSize: poolConfig.flowClaimBatchSize,
     stepHistoryLimit:
       poolConfig.flowStepHistoryLimit ?? poolConfig.config.workers?.flowStepHistoryLimit,
+    skipDelaysUpToMs:
+      poolConfig.flowSkipDelaysUpToMs ?? poolConfig.config.workers?.flowSkipDelaysUpToMs,
     logger,
     // The engine logs `definition-unavailable` and releases the execution; count it here, then
     // tell the host (`export const onFlowDefinitionUnavailable`), never letting the hook fail it.

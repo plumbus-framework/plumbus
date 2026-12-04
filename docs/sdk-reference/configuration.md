@@ -14,6 +14,7 @@ interface PlumbusConfig {
     flowConcurrency?: number;
     flowLanes?: FlowLanesConfig; // core 0.9.0-beta.15
     flowStepHistoryLimit?: number; // core 0.9.0-beta.15
+    flowSkipDelaysUpToMs?: number; // tests only; refused in production
     eventOutboxPump?: "all" | "none"; // core 0.9.0-beta.15
     outboxPollIntervalMs?: number;
     outboxIdleBackoffMaxMs?: number;
@@ -202,6 +203,7 @@ workers: {
     tenantOrder: "fair", // PLUMBUS_FLOW_TENANT_ORDER: fair | fifo
   },
   flowStepHistoryLimit: 0, // PLUMBUS_FLOW_STEP_HISTORY_LIMIT; 0 = keep every step_history entry
+  flowSkipDelaysUpToMs: undefined, // PLUMBUS_FLOW_SKIP_DELAYS_UP_TO_MS; delays at most this many ms are due at once; refused in production
   eventOutboxPump: "all", // PLUMBUS_EVENT_OUTBOX_PUMP: all | none (host relays event_outbox itself)
   outboxPollIntervalMs: 1000, // PLUMBUS_OUTBOX_POLL_INTERVAL_MS
   outboxIdleBackoffMaxMs: 0, // PLUMBUS_OUTBOX_IDLE_BACKOFF_MAX_MS; 0 = every tenant plane every poll

@@ -1,5 +1,18 @@
 # @plumbus/core changelog
 
+## 0.9.0-beta.19 — 2026-12-04 — entities without mutation audit, a light test entry, test schemas, short flow delays in tests
+
+Opt-in. Peer ranges unchanged. No migration.
+
+### Added
+
+- **`defineEntity({ audit: 'none' })`:** an entity whose mutations write no audit row (bookkeeping an app keeps for its own machinery: a delivery's state, a lease, a cursor), single or set-based. A cross-tenant refusal (`<Entity>.tenant_denied`) is still recorded. Any other value is refused by `defineEntity`. `instructions/entities.md`.
+- **`@plumbus/core/testing/light`:** Vitest's API (`describe`, `it`, `expect`, `vi`, the four hooks) without the framework's runtime, for test files and setup files that use nothing else. A test walks its import graph so it stays light. `instructions/testing.md`, "The light entry".
+- **`setDefaultReadCeiling({ maxRows?, mode? })`** (root, `./sdk`, `./testing/light`): sets the read ceiling of repositories built without a policy of their own (direct `createRepository`, an unconfigured `EntityRegistry`), at once for those that exist and for later ones. Imports nothing; applied when the data layer loads. `{}` restores 1000 rows / `warn`. Does not change `ctx.data`. Type `DefaultReadCeiling`.
+- **A test's own schema in a shared test database** (`@plumbus/core/testing`): `createTestSchema`, `dropTestSchema`, `recreateTestSchema`, `emptyTestDatabase`, `setTestSearchPath`, `setTestRoleSearchPath`, `testTableName`, and the statements as text (`createTestSchemaStatement`, `dropTestSchemaStatement`, `testSearchPathStatement`); type `TestSqlExecutor`. Every name is quoted. Not for production paths.
+- **`hasMigrationHistory(db)`** (root, `./sdk`): whether the database has its migration history table. Read-only, unlike `readPendingMigrations`, which creates the table.
+- **`workers.flowSkipDelaysUpToMs`** (`PLUMBUS_FLOW_SKIP_DELAYS_UP_TO_MS`, `createWorkerPool({ flowSkipDelaysUpToMs })`, `createFlowEngine({ skipDelaysUpToMs })`): a flow delay step at most that many milliseconds long is due at once. The step still parks the execution and schedules its wake (at database time), so runner slots stay fair; longer delays wait in full. For tests: config validation refuses it in production.
+
 ## 0.9.0-beta.18 — 2026-11-25 — thinking levels for every GPT-6 model
 
 Peer ranges unchanged. No migration.

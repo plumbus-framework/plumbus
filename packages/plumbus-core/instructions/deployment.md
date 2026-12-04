@@ -349,6 +349,7 @@ After a standalone build, copy static files alongside the server:
 | `PLUMBUS_FLOW_MAX_PER_FLOW` | No | no limit | Executions of one flow one worker runs at once (`workers.flowLanes.maxPerFlow`) |
 | `PLUMBUS_FLOW_TENANT_ORDER` | No | `fair` | `fair` or `fifo` claim order between tenants once lanes are on |
 | `PLUMBUS_FLOW_STEP_HISTORY_LIMIT` | No | `0` | Most `step_history` entries an execution keeps (0 = all; core 0.9.0-beta.15) |
+| `PLUMBUS_FLOW_SKIP_DELAYS_UP_TO_MS` | No | unset | A flow delay step at most this many ms long is due at once (`workers.flowSkipDelaysUpToMs`); it still parks and schedules its wake, and longer delays wait in full. For tests; refused in production |
 | `PLUMBUS_EVENT_OUTBOX_PUMP` | No | `all` | `none` keeps the worker's dispatcher off `event_outbox` for a host that relays it itself; flow hints are still pumped (core 0.9.0-beta.15) |
 | `PLUMBUS_OUTBOX_POLL_INTERVAL_MS` | No | `1000` | How often the outbox dispatcher polls (`workers.outboxPollIntervalMs`; core 0.9.0-beta.13+). Under a data-plane resolver every listed tenant plane is visited once per poll |
 | `PLUMBUS_OUTBOX_IDLE_BACKOFF_MAX_MS` | No | `0` | Longest a tenant plane with an empty outbox is skipped (`workers.outboxIdleBackoffMaxMs`): doubling back-off from the poll interval, reset when the plane has work. Also the longest an event on an idle plane waits. `0` = every plane every poll |

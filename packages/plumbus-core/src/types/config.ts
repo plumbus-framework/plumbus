@@ -254,6 +254,15 @@ export interface WorkersConfig {
    */
   flowStepHistoryLimit?: number;
   /**
+   * Skip short delays (`PLUMBUS_FLOW_SKIP_DELAYS_UP_TO_MS`), for tests and local runs whose flows
+   * yield with a short fixed `delay`: a delay step whose duration is at most this many whole
+   * milliseconds is due at once. The step still ends the turn and parks the execution (`waiting`,
+   * wake time = database time), so fairness between runner slots is kept. A longer delay waits
+   * its full duration, unchanged. Refused in production, because it changes flow timing.
+   * Default: unset, every delay waits its own duration.
+   */
+  flowSkipDelaysUpToMs?: number;
+  /**
    * Whether the worker's outbox dispatcher publishes `event_outbox` rows
    * (`PLUMBUS_EVENT_OUTBOX_PUMP`, core 0.9.0-beta.15): `'all'` (default) or `'none'` for a host
    * that relays its own `event_outbox` and must not have the framework claim its rows. Flow

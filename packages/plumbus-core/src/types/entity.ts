@@ -57,4 +57,11 @@ export interface EntityDefinition {
   indexes?: Array<string[] | EntityIndexDefinition>;
   retention?: EntityRetention;
   tenantScoped?: boolean;
+  /**
+   * `'none'`: the repository writes no audit row for this entity's creates, updates and deletes (single or set-based).
+   * For bookkeeping an application keeps for its own machinery (a delivery's state, a lease), whose every write would
+   * otherwise be one ledger row nobody acts on. A cross-tenant refusal (`<Entity>.tenant_denied`) is still recorded.
+   * Default: every mutation is audited.
+   */
+  audit?: 'none';
 }

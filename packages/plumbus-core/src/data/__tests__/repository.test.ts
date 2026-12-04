@@ -282,6 +282,38 @@ describe('createRepository', () => {
     );
   });
 
+  it("writes no audit record for an entity declared audit: 'none', but still records a cross-tenant refusal", async () => {
+    const entity = makeEntity({ audit: 'none' });
+    const table = generateDrizzleSchema(entity);
+    const audit: AuditService = { record: vi.fn().mockResolvedValue(undefined) };
+    const repo = createRepository({
+      entity,
+      table,
+      db: makeMockDb() as any,
+      auth: makeAuth(),
+      audit,
+    });
+
+    await repo.create({ title: 'Bookkeeping' } as any);
+    await repo.update('doc-1', { title: 'Moved on' } as any);
+    await repo.delete('doc-1');
+    expect(audit.record).not.toHaveBeenCalled();
+
+    const scoped = makeEntity({ audit: 'none', tenantScoped: true });
+    const scopedRepo = createRepository({
+      entity: scoped,
+      table: generateDrizzleSchema(scoped),
+      db: makeMockDb() as any,
+      auth: makeAuth({ tenantId: undefined, userId: 'u-1' }),
+      audit,
+    });
+    await expect(scopedRepo.findMany()).rejects.toThrow('requires auth.tenantId');
+    expect(audit.record).toHaveBeenCalledWith(
+      `${scoped.name}.tenant_denied`,
+      expect.objectContaining({ outcome: 'denied' }),
+    );
+  });
+
   it('does not call audit when no audit service provided', async () => {
     const entity = makeEntity();
     const table = generateDrizzleSchema(entity);

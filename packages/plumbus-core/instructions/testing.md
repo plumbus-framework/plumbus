@@ -152,6 +152,67 @@ const execution = await simulateFlow(myFlow, input, {
 });
 ```
 
+### A test's own schema in a shared test database
+
+A suite that runs against a kept test database (one per checkout, shared by every suite) must not
+create a database per run. It works in a schema of its own instead, and leaves the database as it
+found it. `@plumbus/core/testing` spells that DDL once, quoted, so the application never hand-rolls
+schema namespacing:
+
+```ts
+import { createTestSchema, dropTestSchema, recreateTestSchema, emptyTestDatabase,
+  setTestSearchPath, setTestRoleSearchPath, testSearchPathStatement, testTableName } from '@plumbus/core/testing';
+import { outboxTable } from '@plumbus/core';
+
+await createTestSchema(db, own, { ifNotExists: true });   // CREATE SCHEMA "own"
+await setTestSearchPath(tx, [own, 'public'], { local: true });
+const tables = [testTableName(outboxTable)];                // the framework's table names, not literals
+await dropTestSchema(db, own);                              // DROP SCHEMA IF EXISTS "own" CASCADE
+await emptyTestDatabase(db);                                // every schema of its own dropped, `public` made again
+```
+
+`createTestSchemaStatement`, `dropTestSchemaStatement` and `testSearchPathStatement` give the same
+statements as text, for a session that takes SQL text (`psql`). `hasMigrationHistory(db)` (from
+`@plumbus/core`) says whether a database has its migration history table, without creating it as
+`readPendingMigrations` does. None of these are for production paths: package schemas are made by
+the migration runner.
+
+### The light entry: `@plumbus/core/testing/light`
+
+`@plumbus/core/testing` carries the mock context, the capability runner, the flow simulator and
+the security helpers, so importing it loads the framework (the data layer, Drizzle, the server).
+A test file that needs only Vitest's API pays for that in every fresh worker, for nothing it
+uses. Import from the light entry instead when the file uses nothing but these names:
+
+```ts
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from '@plumbus/core/testing/light';
+```
+
+- Use it for pure functions, React components, config and script checks, and in every
+  `setupFiles` module (a setup file runs before each test file; one that imports
+  `@plumbus/core` or `@plumbus/core/testing` makes every file pay for the framework).
+- Keep `@plumbus/core/testing` for `runCapability`, `createTestContext`, `simulateFlow`,
+  `mockAI`, the security and governance helpers, the test-schema helpers and Playwright. A file
+  may import Vitest's names from either entry; they are the same objects.
+- `vi.mock` / `vi.hoisted` work the same through both entries.
+
+The light entry also exports `setDefaultReadCeiling({ maxRows?, mode? })`: the read ceiling of
+every repository built without a policy of its own (`createRepository` called directly, an
+`EntityRegistry` the host never configured). It loads nothing; the setting is applied when the
+data layer is loaded, and at once if it already is. A setup file that wants direct repositories
+to refuse over-ceiling reads as `ctx.data` does under `PLUMBUS_READ_CEILING_MODE=error`:
+
+```ts
+// test-setup.ts — runs before every test file, loads nothing of the framework
+import { setDefaultReadCeiling } from '@plumbus/core/testing/light';
+
+setDefaultReadCeiling({ mode: 'error' });      // {} puts the defaults back (1000 rows, warn)
+```
+
+The same function is exported from `@plumbus/core` for a host's own bootstrap. It does not
+change `ctx.data`, which the server and worker configure from `data.readCeiling` /
+`data.readCeilingMode`.
+
 ## Security Test Patterns
 
 ```ts
@@ -321,6 +382,9 @@ import { chromium, type Browser, type Page } from "@plumbus/core/testing";
 
 // Test utilities — for unit/integration tests
 import { runCapability, createTestContext, mockAI } from "@plumbus/core/testing";
+
+// Vitest's API alone — for tests that use none of the utilities (loads no framework code)
+import { describe, it, expect, vi } from "@plumbus/core/testing/light";
 ```
 
 Run tests with `plumbus test` — not `vitest run` or `npx vitest`.

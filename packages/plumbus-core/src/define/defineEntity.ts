@@ -14,6 +14,8 @@ interface DefineEntityInput {
   indexes?: Array<string[] | EntityIndexDefinition>;
   retention?: EntityRetention;
   tenantScoped?: boolean;
+  /** `'none'`: no audit row for this entity's mutations (`EntityDefinition.audit`). */
+  audit?: 'none';
 }
 
 export function defineEntity(config: DefineEntityInput): EntityDefinition {
@@ -28,6 +30,11 @@ export function defineEntity(config: DefineEntityInput): EntityDefinition {
 
   if (config.indexes) {
     for (const idx of config.indexes) validateIndex(config, idx);
+  }
+  if (config.audit !== undefined && config.audit !== 'none') {
+    throwDefineValidationError(`Entity "${config.name}": audit must be 'none' when given`, {
+      field: 'audit',
+    });
   }
 
   return deepFreeze({ ...config });

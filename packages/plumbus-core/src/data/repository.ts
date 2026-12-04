@@ -126,6 +126,8 @@ export function createRepository<
   } = options;
   const readCeiling = options.readCeiling ?? defaultReadCeilingPolicy();
 
+  /** Where this entity's mutations are recorded: nowhere for an entity declared `audit: 'none'`. */
+  const mutationAudit = entity.audit === 'none' ? undefined : audit;
   const maskedFields = getMaskedFields(entity);
   const auditSilentFields = new Set(getAuditSilentFields(entity));
   /** True when the update changes nothing but `auditSilent` fields (plus the framework's `updatedAt`). */
@@ -279,8 +281,8 @@ export function createRepository<
   }
 
   async function auditMutation(action: string, data: Record<string, unknown>): Promise<void> {
-    if (!audit) return;
-    await audit.record(`${entity.name}.${action}`, {
+    if (!mutationAudit) return;
+    await mutationAudit.record(`${entity.name}.${action}`, {
       ...maskData(data),
       _maskedFields: maskedFields,
     });
@@ -501,11 +503,11 @@ export function createRepository<
     limit: number,
     updateData?: Record<string, unknown>,
   ): Promise<void> {
-    if (!audit || ids.length === 0) return;
+    if (!mutationAudit || ids.length === 0) return;
     if ((setOptions.audit ?? 'per-row') === 'per-row') {
       const values = updateData ? maskData(updateData) : undefined;
       await recordAuditBatch(
-        audit,
+        mutationAudit,
         ids.map((id) => ({
           eventType: `${entity.name}.${action}`,
           // Exactly what `delete(id)` / `update(id, …)` record for one row.
@@ -514,7 +516,7 @@ export function createRepository<
       );
       return;
     }
-    await audit.record(`${entity.name}.${action}Many`, {
+    await mutationAudit.record(`${entity.name}.${action}Many`, {
       count: ids.length,
       limit,
       filter: auditedFilter(query, setOptions),
@@ -682,10 +684,10 @@ export function createRepository<
 
       const rows = await db.insert(table).values(prepared).returning();
 
-      if (audit && auditMode === 'per-row') {
+      if (mutationAudit && auditMode === 'per-row') {
         // Exactly the row `create(data)` records for each record, inserted together.
         await recordAuditBatch(
-          audit,
+          mutationAudit,
           prepared.map((record) => ({
             eventType: `${entity.name}.create`,
             metadata: { ...maskData(record), _maskedFields: maskedFields },

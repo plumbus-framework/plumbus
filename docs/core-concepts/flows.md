@@ -191,6 +191,13 @@ Pauses for a fixed duration:
 
 `ctx.flows.wake(executionId)` ends a delay early; see [Waking a delayed flow](#waking-a-delayed-flow).
 
+**Skipping short delays in tests.** `workers.flowSkipDelaysUpToMs`
+(`PLUMBUS_FLOW_SKIP_DELAYS_UP_TO_MS`, whole milliseconds, unset by default) makes a delay step
+whose duration is at most that long due at once. The step still ends the runner slot's turn and
+parks the execution (`waiting`, wake time = database time), so other executions still get their
+turn. A longer delay (an hourly re-check, say) waits its full duration, unchanged. Config
+validation refuses it in production, because it changes flow timing.
+
 ### Event Emit Step
 
 Emits an event as a flow step:

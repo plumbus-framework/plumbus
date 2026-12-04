@@ -542,6 +542,19 @@ async function getAppliedMigrationHashes(db: MigrationExecutor): Promise<Set<str
 }
 
 /**
+ * Whether the database has its migration history table yet. Read-only: unlike
+ * {@link readPendingMigrations}, it never creates the table, so a check run as one role does not
+ * leave a table owned by that role behind for the role that later migrates.
+ */
+export async function hasMigrationHistory(db: MigrationExecutor): Promise<boolean> {
+  const rows = (await db.execute(
+    sql`SELECT to_regclass('"drizzle"."__drizzle_migrations"') IS NOT NULL AS present`,
+  )) as unknown as Array<{ present: boolean }> | { rows: Array<{ present: boolean }> };
+  const list = Array.isArray(rows) ? rows : rows.rows;
+  return list[0]?.present === true;
+}
+
+/**
  * Read the migration journal and determine which migrations are pending
  * (not yet applied to the database).
  */

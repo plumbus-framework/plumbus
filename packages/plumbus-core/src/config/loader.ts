@@ -106,6 +106,12 @@ function loadWorkersConfig(env: Record<string, string | undefined>): {
     STEP_HISTORY_LIMIT_RULE,
   );
   if (historyLimit !== undefined) workers.flowStepHistoryLimit = historyLimit;
+  const skipDelays = readEnvNumber(
+    env,
+    'PLUMBUS_FLOW_SKIP_DELAYS_UP_TO_MS',
+    FLOW_SKIP_DELAYS_UP_TO_MS_RULE,
+  );
+  if (skipDelays !== undefined) workers.flowSkipDelaysUpToMs = skipDelays;
   const pump = readEnvChoice(env, 'PLUMBUS_EVENT_OUTBOX_PUMP', ['all', 'none'] as const);
   if (pump) workers.eventOutboxPump = pump;
   const flowLanes = loadFlowLanesConfig(env);
@@ -541,6 +547,14 @@ const STEP_HISTORY_LIMIT_RULE: EnvNumberRule = {
   expected: 'a whole number from 0 to 1000000',
 };
 
+/** `PLUMBUS_FLOW_SKIP_DELAYS_UP_TO_MS`: a flow delay step at most this long is due at once. */
+const FLOW_SKIP_DELAYS_UP_TO_MS_RULE: EnvNumberRule = {
+  pattern: /^\d+$/,
+  min: 0,
+  max: 2_147_483_647,
+  expected: 'a whole number of milliseconds from 0 to 2147483647',
+};
+
 /** `PLUMBUS_FLOW_RESERVED_UNTENANTED`: runner slots held for untenanted flows. */
 const RESERVED_UNTENANTED_RULE: EnvNumberRule = {
   pattern: /^\d+$/,
@@ -721,6 +735,11 @@ export function validateConfig(config: PlumbusConfig): ConfigValidationResult {
   ) {
     errors.push(
       'execution.transactionAcquireTimeoutMs (PLUMBUS_TRANSACTION_ACQUIRE_TIMEOUT_MS) must be a whole number of milliseconds between 0 and 2147483647',
+    );
+  }
+  if (config.environment === 'production' && config.workers?.flowSkipDelaysUpToMs !== undefined) {
+    errors.push(
+      'workers.flowSkipDelaysUpToMs (PLUMBUS_FLOW_SKIP_DELAYS_UP_TO_MS) must not be set in production: it skips flow delay steps',
     );
   }
   if (config.environment === 'production' && !config.database.password) {

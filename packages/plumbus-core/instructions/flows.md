@@ -167,6 +167,10 @@ starting a new flow under the caller's identity.
   migrate generate` first: a class whose index a database lacks is skipped there with a warning.
 - `workers.flowStepHistoryLimit` (`PLUMBUS_FLOW_STEP_HISTORY_LIMIT`, default 0 = unlimited) bounds
   `step_history` for flows that loop; cancellation still compensates every completed step.
+- `workers.flowSkipDelaysUpToMs` (`PLUMBUS_FLOW_SKIP_DELAYS_UP_TO_MS`, default unset) makes a delay
+  step at most that many ms long due at once, for tests whose flows yield with a short `delay`.
+  The step still parks the execution and schedules its wake (at now); longer delays wait their
+  full duration. Refused in production.
 
 
 Core 0.7.0 rejects missing, malformed, or actor/tenant-inconsistent stored auth snapshots before a step executes. New snapshots omit session IDs and authentication timestamps. Do not recover legacy rows by injecting worker/system roles; follow [the security release checklist](./upgrading-security-release.md) with a verified initiating identity and a review of prior effects.

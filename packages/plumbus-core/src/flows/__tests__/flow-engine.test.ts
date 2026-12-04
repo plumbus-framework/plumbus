@@ -200,6 +200,90 @@ describe('FlowEngine', () => {
     expect(schedule).not.toHaveBeenCalled();
   });
 
+  describe('skipDelaysUpToMs (workers.flowSkipDelaysUpToMs)', () => {
+    function delayEngine(skipDelaysUpToMs?: number, duration = '1s') {
+      const registry = new FlowRegistry();
+      registry.register(
+        defineFlow({
+          name: 'yield-slot',
+          domain: 'test',
+          input: z.object({}),
+          steps: [
+            { name: 'yieldSlot', type: FlowStepType.Delay, duration },
+            { name: 'after', type: FlowStepType.Capability },
+          ],
+        }),
+      );
+      const db = mockDb();
+      const schedule = vi.fn().mockResolvedValue(undefined);
+      const stepDeps = makeStepDeps();
+      const engine = createFlowEngine({
+        db,
+        registry,
+        stepDeps,
+        skipDelaysUpToMs,
+        onFlowDelayedSchedule: schedule,
+      });
+      return { db, schedule, stepDeps, engine };
+    }
+
+    async function park(engine: ReturnType<typeof delayEngine>['engine'], db: any) {
+      const execution = await engine.start('yield-slot', {}, makeAuth());
+      const before = Date.now();
+      const parked = await engine.runNext(execution.id, makeCtx());
+      const after = Date.now();
+      const delayUpdate = db._updates.find((update: any) => update.waitKind === 'delay');
+      return { execution, parked, delayUpdate, before, after };
+    }
+
+    it('makes a 1s delay due at once with skip 1000, and the flow then completes', async () => {
+      const { db, schedule, stepDeps, engine } = delayEngine(1000);
+      const { execution, parked, delayUpdate, after } = await park(engine, db);
+
+      // The step still ends the turn and schedules the wake; only the wait is skipped.
+      expect(parked.status).toBe(FlowStatus.Waiting);
+      expect(stepDeps.executeCapability).not.toHaveBeenCalled();
+      expect(delayUpdate).toMatchObject({ status: FlowStatus.Waiting, currentStep: 'after' });
+      expect(delayUpdate.wakeAt.getTime()).toBeLessThanOrEqual(after);
+      expect(schedule).toHaveBeenCalledWith(execution.id, delayUpdate.wakeAt, execution.id);
+
+      const finished = await engine.runNext(execution.id, makeCtx());
+      expect(finished.status).toBe(FlowStatus.Completed);
+      expect(stepDeps.executeCapability).toHaveBeenCalledTimes(1);
+    });
+
+    it('lets a delay longer than the skip wait its full duration', async () => {
+      for (const [duration, ms] of [
+        ['2s', 2_000],
+        ['1h', 3_600_000],
+      ] as const) {
+        const { db, schedule, engine } = delayEngine(1000, duration);
+        const { execution, parked, delayUpdate, before, after } = await park(engine, db);
+        expect(parked.status, duration).toBe(FlowStatus.Waiting);
+        expect(delayUpdate.wakeAt.getTime(), duration).toBeGreaterThanOrEqual(before + ms);
+        expect(delayUpdate.wakeAt.getTime(), duration).toBeLessThanOrEqual(after + ms);
+        expect(schedule).toHaveBeenCalledWith(execution.id, delayUpdate.wakeAt, execution.id);
+      }
+    });
+
+    it('waits every delay its full duration when unset', async () => {
+      const { db, schedule, engine } = delayEngine(undefined);
+      const { execution, parked, delayUpdate, before, after } = await park(engine, db);
+      expect(parked.status).toBe(FlowStatus.Waiting);
+      expect(delayUpdate.wakeAt.getTime()).toBeGreaterThanOrEqual(before + 1000);
+      expect(delayUpdate.wakeAt.getTime()).toBeLessThanOrEqual(after + 1000);
+      expect(schedule).toHaveBeenCalledWith(execution.id, delayUpdate.wakeAt, execution.id);
+    });
+
+    it('refuses a skip that is not a whole number of milliseconds, 0 or more', () => {
+      for (const skipDelaysUpToMs of [-1, 1.5, Number.NaN]) {
+        expect(() => delayEngine(skipDelaysUpToMs), String(skipDelaysUpToMs)).toThrow(
+          'skipDelaysUpToMs',
+        );
+      }
+    });
+  });
+
   it('parks a failed step until its retry backoff instead of draining it immediately', async () => {
     const registry = new FlowRegistry();
     registry.register(

@@ -29,6 +29,11 @@ export const User = defineEntity({
 });
 ```
 
+An entity the application keeps for its own machinery (a delivery's state, a lease, a cursor) can declare
+`audit: 'none'`: its repository then writes no audit row for creates, updates and deletes, single or set-based.
+Use it only where no person's act is recorded in those writes; the act that caused them is audited where it
+happens. A cross-tenant refusal (`<Entity>.tenant_denied`) is still recorded.
+
 ## Field Types
 
 | Constructor | Stored As | Notes |

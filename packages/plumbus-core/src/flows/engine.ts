@@ -191,6 +191,13 @@ export interface FlowEngineConfig {
    * before. The worker pool sets it from `workers.flowStepHistoryLimit`.
    */
   stepHistoryLimit?: number;
+  /**
+   * A delay step whose duration is at most this many whole milliseconds is due at once: it
+   * still parks the execution and schedules its wake, at database time. Longer delays, and every
+   * delay when omitted, wait their full duration. The worker pool sets it from
+   * `workers.flowSkipDelaysUpToMs`, which config validation refuses in production.
+   */
+  skipDelaysUpToMs?: number;
   /** When set, enqueue flow step wake messages (durable queue deployments). */
   onFlowStepEnqueue?: (executionId: string, correlationId?: string) => Promise<void>;
   /** When set, schedule delayed flow wake via Redis sorted set (durable deployments). */
@@ -456,6 +463,16 @@ export function createFlowEngine(config: FlowEngineConfig) {
     throw new PlumbusError(
       ErrorCode.Validation,
       `stepHistoryLimit must be a whole number, 0 or more (received ${String(stepHistoryLimit)})`,
+    );
+  }
+  const skipDelaysUpToMs = config.skipDelaysUpToMs;
+  if (
+    skipDelaysUpToMs !== undefined &&
+    (!Number.isSafeInteger(skipDelaysUpToMs) || skipDelaysUpToMs < 0)
+  ) {
+    throw new PlumbusError(
+      ErrorCode.Validation,
+      `skipDelaysUpToMs must be a whole number of milliseconds, 0 or more (received ${String(skipDelaysUpToMs)})`,
     );
   }
   const logger = config.logger;
@@ -1786,6 +1803,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
             err,
           );
         }
+        if (skipDelaysUpToMs !== undefined && delayMs <= skipDelaysUpToMs) delayMs = 0;
         const wakeAt = new Date((await databaseTime(storeFor(executionId))).getTime() + delayMs);
         await guardedUpdate(executionId, {
           status: FlowStatus.Waiting,

@@ -6,6 +6,7 @@
 
 import { z } from 'zod';
 import { DataReadCeilingError, DataValidationError } from '../errors/data-errors.js';
+import { bindDefaultReadCeiling, configuredDefaultReadCeiling } from './default-read-ceiling.js';
 
 export const ReadCeilingMode = {
   /** Over-ceiling reads still return what they did before, and are logged with their call site. */
@@ -343,8 +344,17 @@ let sharedDefaultPolicy: ReadCeilingPolicy | undefined;
  * The policy a repository uses when it is built without one (direct `createRepository` calls,
  * an `EntityRegistry` the host never configured): defaults, reporting to the console. One
  * instance per process, so its de-duplication spans every repository that uses it.
+ * `setDefaultReadCeiling` (default-read-ceiling.ts) changes its rows and mode.
  */
 export function defaultReadCeilingPolicy(): ReadCeilingPolicy {
-  sharedDefaultPolicy ??= createReadCeilingPolicy();
+  if (sharedDefaultPolicy === undefined) {
+    // What `setDefaultReadCeiling` said before the data layer was loaded, and whatever it says later.
+    const shared = createReadCeilingPolicy(configuredDefaultReadCeiling());
+    sharedDefaultPolicy = shared;
+    bindDefaultReadCeiling((setting) => {
+      shared.maxRows = setting.maxRows ?? DEFAULT_READ_CEILING;
+      shared.mode = setting.mode ?? DEFAULT_READ_CEILING_MODE;
+    });
+  }
   return sharedDefaultPolicy;
 }
