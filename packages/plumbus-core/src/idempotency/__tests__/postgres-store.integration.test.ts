@@ -8,9 +8,11 @@ import {
   IdempotencyConflictError,
   IdempotencyInProgressError,
 } from '../../errors/index.js';
-import { executeIdempotent } from '../../execution/index.js';
+import { executeCapability, executeIdempotent } from '../../execution/index.js';
+import { createTransactionRunner } from '../../execution/transactional-outbox.js';
 import { startPostgres } from '../../flows/__tests__/postgres-fixture.js';
 import { createTestContext, mockAudit } from '../../testing/index.js';
+import type { CapabilityContract } from '../../types/capability.js';
 import {
   buildIdempotencyStoreKey,
   createPostgresIdempotencyStore,
@@ -38,6 +40,8 @@ beforeEach(async () => {
 });
 
 const principal = { userId: 'ada', tenantId: 't1' };
+const realSetInterval = globalThis.setInterval;
+const realClearInterval = globalThis.clearInterval;
 const quiet = { warn: vi.fn() };
 
 describe('createPostgresIdempotencyStore', () => {
@@ -249,6 +253,226 @@ describe('createPostgresIdempotencyStore', () => {
     await store.complete('old2', { v: 3 }, { ttlMs: 10 });
     await new Promise((resolve) => setTimeout(resolve, 30));
     expect((await store.claim('old2', 'other-input', principal)).status).toBe('new');
+  });
+});
+
+describe('createPostgresIdempotencyStore result encoding', () => {
+  it('replays bigint, Date, Map and Set results with their original types', async () => {
+    const store = createPostgresIdempotencyStore(pg.db, { logger: quiet });
+    const result = {
+      cents: 9007199254740993n,
+      at: new Date('2026-03-04T05:06:07.890Z'),
+      byId: new Map([['a', 1n]]),
+      tags: new Set(['x']),
+      note: undefined,
+    };
+    expect((await store.claim('typed', 'h', principal)).status).toBe('new');
+    await store.complete('typed', result);
+    const replay = await store.claim('typed', 'h', principal);
+    if (replay.status !== 'replay') throw new Error('expected replay');
+    const back = replay.record.result as typeof result;
+    expect(typeof back.cents).toBe('bigint');
+    expect(back.cents).toBe(9007199254740993n);
+    expect(back.at).toBeInstanceOf(Date);
+    expect(back.at.getTime()).toBe(result.at.getTime());
+    expect(back.byId).toEqual(new Map([['a', 1n]]));
+    expect(back.tags).toEqual(new Set(['x']));
+    expect(Object.hasOwn(back, 'note')).toBe(true);
+  });
+
+  it('a result that cannot be encoded releases the claim, so a retry runs again', async () => {
+    const logger = { warn: vi.fn() };
+    const store = createPostgresIdempotencyStore(pg.db, { logger });
+    const cyclic: Record<string, unknown> = { ok: true };
+    cyclic.self = cyclic;
+    expect((await store.claim('cyclic', 'h', principal)).status).toBe('new');
+    await expect(store.complete('cyclic', cyclic)).resolves.toBeUndefined();
+    expect(logger.warn).toHaveBeenCalledOnce();
+    expect(logger.warn.mock.calls[0]?.[0]).toMatch(/cannot be stored/);
+    const rows = await pg.db
+      .select()
+      .from(idempotencyKeysTable)
+      .where(eq(idempotencyKeysTable.storeKey, 'cyclic'));
+    expect(rows).toHaveLength(0);
+    expect((await store.claim('cyclic', 'h', principal)).status).toBe('new');
+  });
+
+  it('keeps the heartbeat running until the completed result is written', async () => {
+    const events: string[] = [];
+    const conn = pg.connect({
+      debug: (_connection, query, parameters) => {
+        if (/^update "plumbus_idempotency_key"/i.test(query) && parameters.includes('completed')) {
+          events.push('write');
+        }
+      },
+    });
+    const store = createPostgresIdempotencyStore(conn.db, { heartbeatMs: 60_000, logger: quiet });
+    const timers: unknown[] = [];
+    const setSpy = vi.spyOn(globalThis, 'setInterval').mockImplementation(((
+      ...args: Parameters<typeof setInterval>
+    ) => {
+      const timer = realSetInterval(...args);
+      timers.push(timer);
+      return timer;
+    }) as typeof setInterval);
+    try {
+      expect((await store.claim('beat', 'h', principal)).status).toBe('new');
+    } finally {
+      setSpy.mockRestore();
+    }
+    expect(timers).toHaveLength(1);
+    const clearSpy = vi.spyOn(globalThis, 'clearInterval').mockImplementation(((
+      timer: Parameters<typeof clearInterval>[0],
+    ) => {
+      if (timers.includes(timer)) events.push('stop-heartbeat');
+      realClearInterval(timer);
+    }) as typeof clearInterval);
+    try {
+      await store.complete('beat', { ok: 1n });
+    } finally {
+      clearSpy.mockRestore();
+    }
+    expect(events).toEqual(['write', 'stop-heartbeat']);
+  });
+
+  it('keys of principals whose IDs contain separators stay independent', async () => {
+    const store = createPostgresIdempotencyStore(pg.db, { logger: quiet });
+    const first = { userId: 'acct' };
+    const second = { userId: 'acct:east' };
+    const keyA = buildIdempotencyStoreKey('billing.charge', first, 'east:order42');
+    const keyB = buildIdempotencyStoreKey('billing.charge', second, 'order42');
+    expect((await store.claim(keyA, 'h', first)).status).toBe('new');
+    await store.complete(keyA, { charged: 'acct' });
+    expect((await store.claim(keyB, 'h', second)).status).toBe('new');
+    await store.complete(keyB, { charged: 'acct:east' });
+    const replayA = await store.claim(keyA, 'h', first);
+    const replayB = await store.claim(keyB, 'h', second);
+    expect(replayA.status === 'replay' && replayA.record.result).toEqual({ charged: 'acct' });
+    expect(replayB.status === 'replay' && replayB.record.result).toEqual({ charged: 'acct:east' });
+    const rows = await pg.db.select().from(idempotencyKeysTable);
+    expect(rows.map((r: { capability: string }) => r.capability)).toEqual([
+      'billing.charge',
+      'billing.charge',
+    ]);
+  });
+});
+
+describe('nested keyed calls on a one-connection pool', () => {
+  /** A transactional parent that invokes `billing.charge` with an idempotency key. */
+  function setup(options: { external: boolean; acquireTimeoutMs?: number }) {
+    const pool = pg.connect({ max: 1 });
+    const store = createPostgresIdempotencyStore(pool.db, {
+      logger: quiet,
+      ...(options.acquireTimeoutMs !== undefined
+        ? { acquireTimeoutMs: options.acquireTimeoutMs }
+        : {}),
+    });
+    const runs = { count: 0 };
+    const charge = defineCapability({
+      name: 'charge',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'required' },
+      input: z.object({ amount: z.number() }),
+      output: z.object({ run: z.number() }),
+      effects: {
+        data: [],
+        events: [],
+        external: options.external ? ['stripe'] : [],
+        ai: false,
+      },
+      handler: async () => {
+        runs.count += 1;
+        return { run: runs.count };
+      },
+    }) as unknown as CapabilityContract;
+    const checkout = defineCapability({
+      name: 'checkout',
+      domain: 'orders',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      input: z.object({ key: z.string() }),
+      output: z.object({ run: z.number() }),
+      effects: { data: [], events: [], external: [], ai: false, capabilities: ['billing.charge'] },
+      handler: async (ctx, input) =>
+        (await ctx.capabilities.invoke(
+          'billing.charge' as never,
+          { amount: 5 },
+          { idempotencyKey: input.key },
+        )) as { run: number },
+    }) as unknown as CapabilityContract;
+    const ctx = createTestContext({
+      auth: { userId: 'ada', tenantId: 't1', roles: ['admin'] },
+      audit: mockAudit(),
+      capabilities: [charge, checkout],
+      idempotencyStore: store,
+    });
+    ctx.__runtime = {
+      ...ctx.__runtime,
+      withTransaction: createTransactionRunner({
+        db: pool.db,
+        entities: { createDataService: () => ctx.data } as never,
+        events: { get: () => undefined } as never,
+        getAuth: () => ctx.auth,
+        getAudit: () => ctx.audit,
+      }),
+    };
+    const storeKey = buildIdempotencyStoreKey(
+      'billing.charge',
+      { userId: 'ada', tenantId: 't1' },
+      'pool-1',
+    );
+    return { checkout, ctx, runs, storeKey };
+  }
+
+  function within<T>(promise: Promise<T>, ms: number): Promise<T> {
+    return Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        setTimeout(() => reject(new Error(`hung for ${ms}ms`)), ms).unref();
+      }),
+    ]);
+  }
+
+  it('a child sharing the parent transaction claims on its connection and completes', async () => {
+    const { checkout, ctx, runs, storeKey } = setup({ external: false });
+    const first = await within(executeCapability(checkout, ctx, { key: 'pool-1' }), 5_000);
+    expect(first).toMatchObject({ success: true, data: { run: 1 } });
+    const [row] = await pg.db
+      .select()
+      .from(idempotencyKeysTable)
+      .where(eq(idempotencyKeysTable.storeKey, storeKey));
+    expect(row?.status).toBe('completed');
+    // The committed claim and its stored result replay for the next parent.
+    const second = await within(executeCapability(checkout, ctx, { key: 'pool-1' }), 5_000);
+    expect(second).toMatchObject({ success: true, data: { run: 1 } });
+    expect(runs.count).toBe(1);
+  });
+
+  it('a child outside the parent transaction fails retryably within acquireTimeoutMs', async () => {
+    const { checkout, ctx, runs, storeKey } = setup({ external: true, acquireTimeoutMs: 200 });
+    const started = Date.now();
+    const result = await within(executeCapability(checkout, ctx, { key: 'pool-1' }), 5_000);
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(result.success).toBe(false);
+    if (!result.success) {
+      expect(result.error).toBeInstanceOf(IdempotencyInProgressError);
+      expect(result.error.metadata).toMatchObject({
+        retryable: true,
+        reason: 'idempotency_store_unavailable',
+      });
+    }
+    expect(runs.count).toBe(0);
+    // The queued claim insert lands once the parent releases the connection: an in-flight
+    // row nobody holds, which expires with its lease.
+    await vi.waitFor(async () => {
+      const [row] = await pg.db
+        .select()
+        .from(idempotencyKeysTable)
+        .where(eq(idempotencyKeysTable.storeKey, storeKey));
+      expect(row?.status).toBe('in_flight');
+    });
   });
 });
 

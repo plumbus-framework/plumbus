@@ -356,4 +356,68 @@ describe('MCP idempotent tools', () => {
     expect(payload(res)).toEqual(http.json().data);
     expect(sideEffects).toHaveLength(1);
   });
+
+  it('hashes the input as received on both transports when the schema transforms it', async () => {
+    const store = createInMemoryIdempotencyStore();
+    const seen: number[] = [];
+    const cap = defineCapability({
+      name: 'charge',
+      domain: 'billing',
+      description: 'Charge a card',
+      kind: 'action',
+      exposeAs: ['mcp', 'api'],
+      api: { operationId: 'charge', method: 'POST', path: '/charges' },
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'optional' },
+      input: z.object({ amount: z.number().transform((n) => n + 1) }),
+      output: z.object({ chargeId: z.string(), amount: z.number() }),
+      effects,
+      handler: async (_ctx, args) => {
+        seen.push(args.amount);
+        return { chargeId: `ch_${seen.length}`, amount: args.amount };
+      },
+    });
+    const auth: AuthContext = { ...admin, scopes: [], provider: 'jwt' };
+    const routeConfig: RouteGeneratorConfig = {
+      db: {} as RouteGeneratorConfig['db'],
+      authAdapter: { authenticate: async (header) => (header ? auth : null) },
+      createDependencies: (a) => ({
+        auth: a,
+        data: {} as never,
+        events: mockEvents(),
+        flows: mockFlows(),
+        ai: mockAI(),
+        audit: mockAudit(),
+        logger: mockLogger(),
+        config: {},
+      }),
+    };
+    const app = Fastify();
+    registerApiRoutes(app, routeConfig, [cap], { idempotencyStore: store });
+    await app.ready();
+    const post = (headers: Record<string, string>) =>
+      app.inject({
+        method: 'POST',
+        url: '/api/v1/charges',
+        headers: { authorization: 'Bearer ada', ...headers },
+        payload: { amount: 7 },
+      });
+    const plain = await post({});
+    const keyed = await post({ 'idempotency-key': 'transformed' });
+    await app.close();
+    expect(plain.statusCode).toBe(200);
+    expect(keyed.statusCode).toBe(200);
+    // The keyed HTTP call hands the handler exactly what an unkeyed one does.
+    expect(seen).toHaveLength(2);
+    expect(seen[1]).toBe(seen[0]);
+
+    const { client } = await start([cap], { store });
+    const res = await client.callTool({
+      name: 'billing.charge',
+      arguments: { amount: 7, idempotencyKey: 'transformed' },
+    });
+    expect(res.isError).toBeFalsy();
+    expect(payload(res)).toEqual(keyed.json().data);
+    expect(seen).toHaveLength(2);
+  });
 });

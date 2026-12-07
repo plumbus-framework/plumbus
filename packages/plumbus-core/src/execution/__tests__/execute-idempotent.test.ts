@@ -263,6 +263,79 @@ describe('executeIdempotent', () => {
   });
 });
 
+describe('executeIdempotent hashInput', () => {
+  it('hashes one parse of hashInput while the capability runs with input', async () => {
+    const seen: number[] = [];
+    const cap = defineCapability({
+      name: 'bump',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      input: z.object({ n: z.number().transform((n) => n + 1) }),
+      output: z.object({ n: z.number() }),
+      effects,
+      handler: async (_ctx, input) => {
+        seen.push(input.n);
+        return { n: input.n };
+      },
+    });
+    const store = createInMemoryIdempotencyStore();
+    // A transport that parsed already passes parsed input plus what it received.
+    const viaParsed = await executeIdempotent(
+      cap,
+      ctxFor(),
+      { n: 2 },
+      { key: 'h', store, hashInput: { n: 1 } },
+    );
+    // Another transport passes what it received.
+    const viaRaw = await executeIdempotent(cap, ctxFor(), { n: 1 }, { key: 'h', store });
+    expect(viaParsed).toMatchObject({ success: true, replayed: false, data: { n: 3 } });
+    expect(viaRaw).toMatchObject({ success: true, replayed: true, data: { n: 3 } });
+    expect(seen).toEqual([3]);
+  });
+});
+
+describe('executeIdempotent inside a shared transaction scope', () => {
+  it('claims through the scope transaction and flags the release on rollback', async () => {
+    const store = createInMemoryIdempotencyStore();
+    const claim = vi.spyOn(store, 'claim');
+    const abort = vi.spyOn(store, 'abort');
+    const tx = { marker: 'tx' };
+    const ctx = ctxFor();
+    const rollback: Array<() => Promise<void>> = [];
+    const deferred: Array<() => Promise<void>> = [];
+    ctx.__runtime = {
+      ...ctx.__runtime,
+      transactionScope: { data: ctx.data, events: ctx.events, db: tx as never, deferred, rollback },
+      deferredPostCommit: deferred,
+      deferredRollback: rollback,
+    };
+    const result = await executeIdempotent(cap0(), ctx, { amount: 1 }, { key: 'k', store });
+    expect(result.success).toBe(true);
+    expect(claim.mock.calls[0]?.[3]).toMatchObject({ transaction: tx });
+    for (const callback of rollback) await callback();
+    expect(abort).toHaveBeenCalledOnce();
+    expect(abort.mock.calls[0]?.[1]).toMatchObject({ transactionRolledBack: true });
+    // The in-memory store ignores the transaction and still releases the claim.
+    const again = await executeIdempotent(cap0(), ctx, { amount: 1 }, { key: 'k', store });
+    expect(again).toMatchObject({ success: true, replayed: false });
+  });
+
+  it('a failing abort does not replace the call outcome', async () => {
+    const store = createInMemoryIdempotencyStore();
+    vi.spyOn(store, 'abort').mockRejectedValue(new Error('store down'));
+    const cap = makeCharge({ count: 0 }, async () => {
+      throw new PlumbusError('validation', 'declined');
+    });
+    const result = await executeIdempotent(cap, ctxFor(), { amount: 1 }, { key: 'k', store });
+    expect(result.success === false && result.error.message).toBe('declined');
+  });
+});
+
+function cap0() {
+  return makeCharge({ count: 0 });
+}
+
 describe('ctx.capabilities.invoke with idempotencyKey', () => {
   function setup(
     options: {

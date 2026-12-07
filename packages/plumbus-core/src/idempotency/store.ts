@@ -41,12 +41,29 @@ export interface IdempotencyStoreOptions {
   ttlMs?: number;
 }
 
+export interface IdempotencyClaimOptions extends IdempotencyStoreOptions {
+  /**
+   * The caller's open database transaction, when the call runs inside one and its writes
+   * stand or fall with it (a nested keyed call sharing its parent's transaction). A store
+   * that can, writes the claim through it: the claim needs no second connection and commits
+   * or rolls back with the transaction. Stores that cannot use it ignore it. The Postgres
+   * store expects the drizzle transaction handed to `db.transaction(async (tx) => …)`.
+   */
+  transaction?: unknown;
+}
+
 export interface IdempotencyAbortOptions {
   /**
    * The `leaseToken` from the `new` claim. When given, the store only releases the claim
    * that token identifies; a stale holder's abort is a no-op.
    */
   leaseToken?: string;
+  /**
+   * The claim was made with `transaction` and that transaction rolled back. A store that
+   * wrote the claim inside it has nothing left to delete and only clears its own
+   * bookkeeping; other stores release the claim as usual.
+   */
+  transactionRolledBack?: boolean;
 }
 
 export interface IdempotencyCompleteOptions
@@ -62,7 +79,7 @@ export interface IdempotencyStore {
     key: string,
     payloadHash: string,
     principal: IdempotencyPrincipal,
-    options?: IdempotencyStoreOptions,
+    options?: IdempotencyClaimOptions,
   ): Promise<IdempotencyClaimResult>;
   complete(key: string, result: unknown, options?: IdempotencyCompleteOptions): Promise<void>;
   abort(key: string, options?: IdempotencyAbortOptions): Promise<void>;
@@ -94,9 +111,11 @@ export function parseIdempotencyTtl(ttl: string): number | undefined {
 }
 
 /**
- * Store key for one idempotent call: canonical capability name, tenant ID, user ID and
- * the caller's key. The same key from another user, tenant or capability never collides;
- * the same key over HTTP, MCP or `ctx.capabilities.invoke` does.
+ * Store key for one idempotent call: the JSON array `[capability, tenantId, userId, key]`
+ * (canonical capability name; a missing tenant or user is `null`). JSON escaping keeps the
+ * parts apart, so the same key from another user, tenant or capability never collides, even
+ * when a part contains a separator character; the same key over HTTP, MCP or
+ * `ctx.capabilities.invoke` does.
  */
 export function buildIdempotencyStoreKey(
   capability: string | { domain: string; name: string },
@@ -104,9 +123,28 @@ export function buildIdempotencyStoreKey(
   idempotencyKey: string,
 ): string {
   const name = typeof capability === 'string' ? capability : getCanonicalCapabilityName(capability);
-  const tenantPart = principal.tenantId ?? '';
-  const userPart = principal.userId ?? '';
-  return `${name}:${tenantPart}:${userPart}:${idempotencyKey}`;
+  return JSON.stringify([
+    name,
+    principal.tenantId ?? null,
+    principal.userId ?? null,
+    idempotencyKey,
+  ]);
+}
+
+/**
+ * Capability name of a key built by {@link buildIdempotencyStoreKey}; `undefined` for a key
+ * in another format (custom callers of a store may use their own keys).
+ */
+export function idempotencyStoreKeyCapability(storeKey: string): string | undefined {
+  if (!storeKey.startsWith('[')) return undefined;
+  try {
+    const parts: unknown = JSON.parse(storeKey);
+    return Array.isArray(parts) && parts.length === 4 && typeof parts[0] === 'string'
+      ? parts[0]
+      : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export function principalsMatch(a: IdempotencyPrincipal, b: IdempotencyPrincipal): boolean {
@@ -208,4 +246,115 @@ export function canonicalIdempotencyJson(payload: unknown): string {
  */
 export function hashIdempotencyPayload(payload: unknown): string {
   return createHash('sha256').update(canonicalIdempotencyJson(payload)).digest('hex');
+}
+
+const TAGS = ['$undefined', '$bigint', '$number', '$date', '$map', '$set'] as const;
+
+function encodeValue(value: unknown, ancestors: Set<object>): unknown {
+  if (value === undefined || typeof value === 'function' || typeof value === 'symbol') {
+    return { $undefined: true };
+  }
+  if (typeof value === 'bigint') {
+    return { $bigint: value.toString() };
+  }
+  if (typeof value === 'number' && !Number.isFinite(value)) {
+    return { $number: String(value) };
+  }
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  if (value instanceof Date) {
+    const time = value.getTime();
+    return { $date: Number.isNaN(time) ? null : value.toISOString() };
+  }
+  if (ancestors.has(value)) {
+    throw new TypeError('Idempotency result contains a circular reference');
+  }
+  ancestors.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return Array.from(value, (item) => encodeValue(item, ancestors));
+    }
+    if (value instanceof Map) {
+      return {
+        $map: [...value.entries()].map(([k, v]) => [
+          encodeValue(k, ancestors),
+          encodeValue(v, ancestors),
+        ]),
+      };
+    }
+    if (value instanceof Set) {
+      return { $set: [...value].map((item) => encodeValue(item, ancestors)) };
+    }
+    if (!isPlainObject(value)) {
+      const toJSON = (value as { toJSON?: unknown }).toJSON;
+      if (typeof toJSON === 'function') {
+        return encodeValue(toJSON.call(value), ancestors);
+      }
+    }
+    const obj = value as Record<string, unknown>;
+    return Object.fromEntries(
+      Object.keys(obj).map((key) => [escapeKey(key), encodeValue(obj[key], ancestors)]),
+    );
+  } finally {
+    ancestors.delete(value);
+  }
+}
+
+function decodeTag(tag: (typeof TAGS)[number], payload: unknown): unknown {
+  switch (tag) {
+    case '$undefined':
+      return undefined;
+    case '$bigint':
+      return BigInt(String(payload));
+    case '$number':
+      return Number(payload);
+    case '$date':
+      return new Date(payload === null ? Number.NaN : String(payload));
+    case '$map':
+      return new Map(
+        (payload as [unknown, unknown][]).map(([k, v]) => [decodeValue(k), decodeValue(v)]),
+      );
+    case '$set':
+      return new Set((payload as unknown[]).map(decodeValue));
+  }
+}
+
+function decodeValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(decodeValue);
+  }
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj);
+  const only = keys.length === 1 ? keys[0] : undefined;
+  const tag = TAGS.find((candidate) => candidate === only);
+  if (tag !== undefined) {
+    return decodeTag(tag, obj[tag]);
+  }
+  // Plain keys starting with `$` were escaped with one more `$` (see escapeKey).
+  return Object.fromEntries(
+    keys.map((key) => [key.startsWith('$') ? key.slice(1) : key, decodeValue(obj[key])]),
+  );
+}
+
+/**
+ * Encode a capability result as JSON-safe data that {@link decodeIdempotencyResult} turns
+ * back into a value of the same types. Uses the tags of {@link canonicalIdempotencyJson}, but
+ * keeps object key and Map/Set entry order: `Date` → `{ "$date": iso }` (`null` when invalid),
+ * `bigint` → `{ "$bigint": "123" }`, `Map` → `{ "$map": [[k, v], …] }`, `Set` →
+ * `{ "$set": […] }`, `NaN`/`±Infinity` → `{ "$number": "NaN" }`, and `undefined` (also as an
+ * object property or array item) → `{ "$undefined": true }`. Plain-object keys starting with
+ * `$` are escaped. Other class instances use `toJSON()` when they have it, else their own
+ * enumerable properties. Throws a `TypeError` on a circular reference.
+ */
+export function encodeIdempotencyResult(result: unknown): unknown {
+  return encodeValue(result, new Set());
+}
+
+/** Inverse of {@link encodeIdempotencyResult}. */
+export function decodeIdempotencyResult(encoded: unknown): unknown {
+  return decodeValue(encoded);
 }

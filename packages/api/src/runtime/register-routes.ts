@@ -511,9 +511,14 @@ export function registerApiRoutes(
         }
 
         if (idempotency !== undefined && idemKey !== undefined && !anonymousCaller) {
+          // The capability gets `parsed.data`, exactly as on the non-idempotent path below (and
+          // as in 0.3.1). The payload hash is computed from one parse of `rawInput`, the input
+          // the route received, as MCP and in-process callers do, so a key retried across
+          // transports hashes the same value even when the schema transforms it.
           const idemResult = await executeIdempotent(cap, ctx, parsed.data, {
             key: idemKey,
             store: idempotencyStore,
+            hashInput: rawInput,
             ...(idempotency.ttlMs !== undefined ? { ttlMs: idempotency.ttlMs } : {}),
           });
           if (!idemResult.success) {

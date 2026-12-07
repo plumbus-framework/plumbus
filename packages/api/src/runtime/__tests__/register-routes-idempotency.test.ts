@@ -1,5 +1,6 @@
 import {
   type AuthContext,
+  buildIdempotencyStoreKey,
   createInMemoryIdempotencyStore,
   defineCapability,
   type IdempotencyStore,
@@ -228,7 +229,7 @@ describe('registerApiRoutes — capability idempotency policy', () => {
     const sideEffects = await setup('required', { store });
     await charge({ authorization: 'Bearer ada', 'idempotency-key': 'shared-store' });
     const claim = await store.claim(
-      'billing.charge:t1:ada:shared-store',
+      buildIdempotencyStoreKey('billing.charge', { userId: 'ada', tenantId: 't1' }, 'shared-store'),
       // Any hash: we only check the key exists (conflict means a record is there).
       'other-hash',
       { userId: 'ada', tenantId: 't1' },

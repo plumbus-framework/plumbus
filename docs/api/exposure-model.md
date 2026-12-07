@@ -194,10 +194,10 @@ With `required: true` (or `mode: 'required'` and no `api.idempotency`) a request
 Store keys are built from the **canonical capability name**, not the HTTP `operationId`:
 
 ```
-{domain}.{capabilityName}:{tenantId}:{userId}:{idempotencyKey}
+["{domain}.{capabilityName}","{tenantId}","{userId}","{idempotencyKey}"]
 ```
 
-So the same key over HTTP and over MCP (sharing one store) refers to the same operation. `@plumbus/api` 0.3.1 keyed by `operationId` and stored the canonical JSON of the payload instead of its SHA-256 hash, so entries written by 0.3.1 — in any store, including a custom durable `IdempotencyStore` — are never found again after the upgrade. A request that was in flight, or a retry of one that completed, across the upgrade runs the handler again; let in-flight retries drain before upgrading if that matters. The same key from another user or tenant is a different store key and runs independently.
+(a JSON array; a missing tenant or user is `null`). So the same key over HTTP and over MCP (sharing one store) refers to the same operation. The payload hash covers one parse of the input the route received (path params merged with the body, or the coerced query), as over MCP, so the retry replays even when the input schema transforms values; the handler gets the same input as a call without a key. `@plumbus/api` 0.3.1 keyed by `operationId` and stored the canonical JSON of the payload instead of its SHA-256 hash, so entries written by 0.3.1 — in any store, including a custom durable `IdempotencyStore` — are never found again after the upgrade. A request that was in flight, or a retry of one that completed, across the upgrade runs the handler again; let in-flight retries drain before upgrading if that matters. The same key from another user or tenant is a different store key and runs independently.
 
 Reuse of a key with a different body returns `409 idempotency_conflict` (`Idempotency key reused with different input`). Keys must be 1–255 characters.
 

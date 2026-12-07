@@ -498,7 +498,7 @@ import { createPostgresIdempotencyStore } from "@plumbus/core";
 export const idempotencyStore = (db) => createPostgresIdempotencyStore(db);
 ```
 
-`@plumbus/api` routes take the store separately (`registerApiRoutes(..., { idempotencyStore })`). The durable store needs `idempotencyEntity` in the entity list. See [Idempotency](../core-concepts/idempotency.md).
+`@plumbus/api` routes take the store separately (`registerApiRoutes(..., { idempotencyStore })`). The durable store needs `idempotencyEntity` in the entity list. In production give it its own small pool (`createPostgresIdempotencyStore(drizzle(postgres(url, { max: 2 })))`) so nested keyed calls never wait for a connection held by their parent's transaction; see [the durable store](../core-concepts/idempotency.md#stores). See [Idempotency](../core-concepts/idempotency.md).
 
 ### `onCapabilityError` Hook
 

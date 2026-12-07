@@ -11,12 +11,16 @@
 export {
   buildIdempotencyStoreKey,
   canonicalIdempotencyJson,
+  decodeIdempotencyResult,
+  encodeIdempotencyResult,
   hashIdempotencyPayload,
+  idempotencyStoreKeyCapability,
   isAnonymousIdempotencyPrincipal,
   parseIdempotencyTtl,
   principalsMatch,
   type IdempotencyClaimResult,
   type IdempotencyAbortOptions,
+  type IdempotencyClaimOptions,
   type IdempotencyCompleteOptions,
   type IdempotencyPrincipal,
   type IdempotencyRecord,
@@ -33,6 +37,7 @@ export {
 export { idempotencyEntity, idempotencyKeysTable } from './entity.js';
 export {
   createPostgresIdempotencyStore,
+  DEFAULT_IDEMPOTENCY_ACQUIRE_TIMEOUT_MS,
   DEFAULT_IDEMPOTENCY_LEASE_MS,
   DEFAULT_IDEMPOTENCY_MAX_RESULT_BYTES,
   DEFAULT_IDEMPOTENCY_WAIT_TIMEOUT_MS,

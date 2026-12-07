@@ -1,13 +1,17 @@
 import { createHash } from 'node:crypto';
-import { describe, expect, it } from 'vitest';
-import { IdempotencyAbortedError } from '../../errors/index.js';
+import { describe, expect, it, vi } from 'vitest';
+import { IdempotencyAbortedError, IdempotencyInProgressError } from '../../errors/index.js';
 import {
   buildIdempotencyStoreKey,
   canonicalIdempotencyJson,
   createInMemoryIdempotencyStore,
+  createPostgresIdempotencyStore,
+  decodeIdempotencyResult,
+  encodeIdempotencyResult,
   hashIdempotencyPayload,
   idempotencyEntity,
   idempotencyKeysTable,
+  idempotencyStoreKeyCapability,
   isInMemoryIdempotencyStore,
   parseIdempotencyTtl,
 } from '../index.js';
@@ -89,17 +93,129 @@ describe('hashIdempotencyPayload', () => {
 });
 
 describe('buildIdempotencyStoreKey', () => {
-  it('combines the canonical capability name, tenant, user and key', () => {
+  it('combines the canonical capability name, tenant, user and key as a JSON array', () => {
     const principal = { userId: 'u1', tenantId: 't1' };
     expect(buildIdempotencyStoreKey({ domain: 'billing', name: 'charge' }, principal, 'k')).toBe(
-      'billing.charge:t1:u1:k',
+      '["billing.charge","t1","u1","k"]',
     );
     expect(buildIdempotencyStoreKey('billing.charge', principal, 'k')).toBe(
-      'billing.charge:t1:u1:k',
+      '["billing.charge","t1","u1","k"]',
     );
     expect(buildIdempotencyStoreKey('billing.charge', { userId: 'u1' }, 'k')).toBe(
-      'billing.charge::u1:k',
+      '["billing.charge",null,"u1","k"]',
     );
+    expect(idempotencyStoreKeyCapability(buildIdempotencyStoreKey('a.b:c', principal, 'k'))).toBe(
+      'a.b:c',
+    );
+    expect(idempotencyStoreKeyCapability('plain-key')).toBeUndefined();
+  });
+
+  it('never collides when a part contains a separator', () => {
+    const a = buildIdempotencyStoreKey('billing.charge', { userId: 'acct' }, 'east:order42');
+    const b = buildIdempotencyStoreKey('billing.charge', { userId: 'acct:east' }, 'order42');
+    expect(a).not.toBe(b);
+    // An empty tenant is not a missing one.
+    expect(buildIdempotencyStoreKey('c.d', { tenantId: '', userId: 'u' }, 'k')).not.toBe(
+      buildIdempotencyStoreKey('c.d', { userId: 'u' }, 'k'),
+    );
+  });
+
+  it('keeps principals with separator characters independent in the in-memory store', async () => {
+    const store = createInMemoryIdempotencyStore();
+    const first = { userId: 'acct' };
+    const second = { userId: 'acct:east' };
+    const keyA = buildIdempotencyStoreKey('billing.charge', first, 'east:order42');
+    const keyB = buildIdempotencyStoreKey('billing.charge', second, 'order42');
+    expect((await store.claim(keyA, 'h', first)).status).toBe('new');
+    await store.complete(keyA, { charged: 'acct' });
+    const claimB = await store.claim(keyB, 'h', second);
+    expect(claimB.status).toBe('new');
+    await store.complete(keyB, { charged: 'acct:east' });
+    const replayA = await store.claim(keyA, 'h', first);
+    const replayB = await store.claim(keyB, 'h', second);
+    expect(replayA.status === 'replay' && replayA.record.result).toEqual({ charged: 'acct' });
+    expect(replayB.status === 'replay' && replayB.record.result).toEqual({ charged: 'acct:east' });
+  });
+});
+
+describe('encodeIdempotencyResult / decodeIdempotencyResult', () => {
+  const roundTrip = (value: unknown) =>
+    decodeIdempotencyResult(JSON.parse(JSON.stringify(encodeIdempotencyResult(value))));
+
+  it('round-trips values JSON cannot represent with their types', () => {
+    const value = {
+      at: new Date('2026-01-01T00:00:00Z'),
+      invalid: new Date(Number.NaN),
+      cents: 12345678901234567890n,
+      byId: new Map<unknown, unknown>([
+        ['b', 1],
+        [2n, new Set(['x'])],
+      ]),
+      tags: new Set([3, 1]),
+      missing: undefined,
+      list: [undefined, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY],
+      nested: { $date: 'plain data', $$x: 1, $bigint: '1', other: null },
+    };
+    const back = roundTrip(value) as typeof value;
+    expect(back.at).toBeInstanceOf(Date);
+    expect(back.at.toISOString()).toBe('2026-01-01T00:00:00.000Z');
+    expect(Number.isNaN(back.invalid.getTime())).toBe(true);
+    expect(back.cents).toBe(12345678901234567890n);
+    expect(back.byId).toEqual(value.byId);
+    expect([...back.byId.keys()]).toEqual(['b', 2n]);
+    expect(back.tags).toEqual(new Set([3, 1]));
+    expect(Object.hasOwn(back, 'missing')).toBe(true);
+    expect(back.missing).toBeUndefined();
+    expect(back.list).toEqual([
+      undefined,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ]);
+    expect(back.nested).toEqual(value.nested);
+    expect(roundTrip(undefined)).toBeUndefined();
+    expect(roundTrip(7n)).toBe(7n);
+    expect(roundTrip({ $date: 'x' })).toEqual({ $date: 'x' });
+  });
+
+  it('keeps __proto__ as data and throws a TypeError on a circular reference', () => {
+    const data = JSON.parse('{"__proto__":{"polluted":true}}');
+    const back = roundTrip(data) as Record<string, unknown>;
+    expect(Object.getPrototypeOf(back)).toBe(Object.prototype);
+    expect(Object.hasOwn(back, '__proto__')).toBe(true);
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    expect(() => encodeIdempotencyResult(cyclic)).toThrow(TypeError);
+  });
+});
+
+describe('createPostgresIdempotencyStore acquire timeout', () => {
+  /** A drizzle-like handle whose every query never settles (no pool connection ever frees). */
+  function hungDb(): never {
+    const builder: unknown = new Proxy(() => builder, {
+      get: (_target, prop) =>
+        prop === 'then' ? (_resolve: unknown, _reject: unknown) => undefined : () => builder,
+      apply: () => builder,
+    });
+    return builder as never;
+  }
+
+  it('fails a claim with a retryable store-unavailable error instead of hanging', async () => {
+    const store = createPostgresIdempotencyStore(hungDb(), {
+      acquireTimeoutMs: 40,
+      logger: { warn: vi.fn() },
+    });
+    const started = Date.now();
+    const error = await store
+      .claim('k', 'h', { userId: 'u1' })
+      .then(() => undefined)
+      .catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(IdempotencyInProgressError);
+    expect((error as IdempotencyInProgressError).metadata).toMatchObject({
+      retryable: true,
+      reason: 'idempotency_store_unavailable',
+    });
+    expect(Date.now() - started).toBeLessThan(1_000);
   });
 });
 

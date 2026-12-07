@@ -38,6 +38,14 @@ export interface ExecuteIdempotentOptions {
   store: IdempotencyStore;
   /** Stored-result lifetime. Default: the capability policy `ttl`, else the store default. */
   ttlMs?: number;
+  /**
+   * The input exactly as the transport received it, before any parsing, when `input` is not
+   * that (for example `@plumbus/api` hands the capability its already-parsed input, as it
+   * did in 0.3.1). The payload hash is computed from `capability.input.parse(hashInput)`, so
+   * a key sent over HTTP and retried over MCP hashes the same value even when the input
+   * schema transforms it. The capability still runs with `input`. Default: `input`.
+   */
+  hashInput?: unknown;
 }
 
 /** Result of {@link executeIdempotent}: `replayed` is true when the stored result was returned. */
@@ -103,7 +111,9 @@ export async function runIdempotent<T>(
   // them exactly as for a call without a key. A stored result is only replayed to a caller
   // that is still allowed to run the capability.
   const parsed = capability.input.safeParse(rawInput);
-  if (!parsed.success || !evaluateAccess(capability.access, ctx.auth).allowed) {
+  // The hash covers one parse of what the transport received, whatever `rawInput` is.
+  const hashed = 'hashInput' in options ? capability.input.safeParse(options.hashInput) : parsed;
+  if (!parsed.success || !hashed.success || !evaluateAccess(capability.access, ctx.auth).allowed) {
     const result = await execute(ctx);
     return result.success ? { ...result, replayed: false } : result;
   }
@@ -129,7 +139,7 @@ export async function runIdempotent<T>(
   const storeKey = buildIdempotencyStoreKey(canonicalName, principal, key);
   let payloadHash: string;
   try {
-    payloadHash = hashIdempotencyPayload(parsed.data);
+    payloadHash = hashIdempotencyPayload(hashed.data);
   } catch (err) {
     return failure(
       ctx.errors.validation('Input cannot be hashed for idempotency', {
@@ -160,6 +170,10 @@ export async function runIdempotent<T>(
     sharedScope.pendingIdempotency ??= new Map();
     deferred = { postCommit, onRollback, pendingCalls: sharedScope.pendingIdempotency };
   }
+  // The claim of a call whose result is stored on commit is written through the parent's
+  // transaction when the store can: it then needs no second pool connection (the parent
+  // holds one, and a small pool may have no other) and rolls back with the parent.
+  const claimTransaction = deferred !== undefined ? sharedScope?.db : undefined;
 
   // The same key earlier in this transaction: the store holds that call's claim open until
   // commit, so waiting on the store would never end. Answer from the pending call instead.
@@ -197,11 +211,15 @@ export async function runIdempotent<T>(
 
   let claim: Awaited<ReturnType<IdempotencyStore['claim']>>;
   try {
+    const claimOptions = {
+      ...(ttlMs !== undefined ? { ttlMs } : {}),
+      ...(claimTransaction !== undefined ? { transaction: claimTransaction } : {}),
+    };
     claim = await store.claim(
       storeKey,
       payloadHash,
       principal,
-      ttlMs !== undefined ? { ttlMs } : undefined,
+      Object.keys(claimOptions).length > 0 ? claimOptions : undefined,
     );
   } catch (err) {
     release({ status: 'released' });
@@ -233,7 +251,21 @@ export async function runIdempotent<T>(
     __runtime: { ...ctx.__runtime, correlationId },
   };
   const lease = claim.leaseToken !== undefined ? { leaseToken: claim.leaseToken } : {};
-  const abort = (): Promise<void> => store.abort(storeKey, lease);
+  // Releasing the claim is best effort: the call's own outcome (its failure or the error it
+  // threw) is what the caller needs. A claim left behind expires with its lease.
+  const abort = async (rolledBack = false): Promise<void> => {
+    try {
+      await store.abort(storeKey, {
+        ...lease,
+        ...(rolledBack && claimTransaction !== undefined ? { transactionRolledBack: true } : {}),
+      });
+    } catch (err) {
+      ctx.logger.warn('Could not release an idempotency claim; it expires with its lease', {
+        capability: canonicalName,
+        reason: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
 
   let result: CapabilityResult<T>;
   try {
@@ -267,7 +299,7 @@ export async function runIdempotent<T>(
     });
     deferred.onRollback.push(async () => {
       deferred.pendingCalls.delete(storeKey);
-      await abort();
+      await abort(true);
     });
   } else {
     await complete();

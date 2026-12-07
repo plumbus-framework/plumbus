@@ -7,11 +7,14 @@ import {
   IdempotencyInProgressError,
 } from '../errors/index.js';
 import { idempotencyKeysTable } from './entity.js';
-import type {
-  IdempotencyClaimResult,
-  IdempotencyPrincipal,
-  IdempotencyRecord,
-  IdempotencyStore,
+import {
+  decodeIdempotencyResult,
+  encodeIdempotencyResult,
+  type IdempotencyClaimResult,
+  type IdempotencyPrincipal,
+  type IdempotencyRecord,
+  type IdempotencyStore,
+  idempotencyStoreKeyCapability,
 } from './store.js';
 
 /** Default lease on an in-flight claim (30 s). A crashed holder's claim is taken over after it. */
@@ -22,6 +25,11 @@ export const DEFAULT_IDEMPOTENCY_WAIT_TIMEOUT_MS = 30_000;
 export const DEFAULT_IDEMPOTENCY_MAX_RESULT_BYTES = 256 * 1024;
 /** Default lifetime of a completed durable record (24 hours). */
 export const DEFAULT_POSTGRES_IDEMPOTENCY_TTL_MS = 86_400_000;
+/**
+ * Default longest wait for one store query on the store's own database (10 s), connection
+ * acquisition included. Past it the call fails with a retryable `IdempotencyInProgressError`.
+ */
+export const DEFAULT_IDEMPOTENCY_ACQUIRE_TIMEOUT_MS = 10_000;
 
 export interface PostgresIdempotencyStoreOptions {
   /** Lease on an in-flight claim, refreshed by a heartbeat while the call runs. Default 30 s. */
@@ -41,7 +49,17 @@ export interface PostgresIdempotencyStoreOptions {
   maxResultBytes?: number;
   /** TTL for completed records when the caller gives none. Default 24 h. */
   defaultTtlMs?: number;
-  /** Receives the oversized-result warning. Default `console`. */
+  /**
+   * Longest wait for each claim, complete or abort query on `db`, including waiting for a
+   * free pool connection. A query that has not settled by then fails the call with a
+   * retryable `IdempotencyInProgressError` (`reason: 'idempotency_store_unavailable'`)
+   * instead of hanging. A claim insert that still lands later leaves an in-flight row that
+   * nobody holds; it expires after `leaseMs`. Queries made through the caller's
+   * transaction (claim option `transaction`) are not bounded: they already have their
+   * connection. Default 10 s; `Number.POSITIVE_INFINITY` disables the bound.
+   */
+  acquireTimeoutMs?: number;
+  /** Receives warnings (oversized or unstorable results, stale completes). Default `console`. */
   logger?: { warn(message: string, metadata?: Record<string, unknown>): void };
 }
 
@@ -58,7 +76,15 @@ type Row = {
   expiresAt: Date | null;
 };
 
-type HeldClaim = { key: string; timer: ReturnType<typeof setInterval> | undefined };
+type HeldClaim = {
+  key: string;
+  timer: ReturnType<typeof setInterval> | undefined;
+  /** The caller's transaction the claim row was written in, if any. */
+  transaction: PostgresJsDatabase | undefined;
+};
+
+/** Runs one query: bounded on the store's own `db`, unbounded inside the caller's transaction. */
+type Run = <T>(query: PromiseLike<T>) => Promise<T>;
 
 const table = idempotencyKeysTable;
 
@@ -66,20 +92,35 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** Capability column value: from a `buildIdempotencyStoreKey` key, else the key itself. */
 function capabilityOfKey(key: string): string {
-  const separator = key.indexOf(':');
-  return separator === -1 ? key : key.slice(0, separator);
+  return idempotencyStoreKeyCapability(key) ?? key;
 }
 
-function encodeResult(result: unknown): Record<string, unknown> {
-  return result === undefined ? {} : { value: result };
+/** Version of the stored result format (`{ codec, value }`, value from the tagged codec). */
+const RESULT_CODEC = 1;
+
+function encodeResult(result: unknown): { codec: number; value: unknown } {
+  return { codec: RESULT_CODEC, value: encodeIdempotencyResult(result) };
 }
 
 function decodeResult(stored: unknown): unknown {
-  if (stored !== null && typeof stored === 'object' && 'value' in stored) {
-    return (stored as { value: unknown }).value;
+  if (stored === null || typeof stored !== 'object' || !('value' in stored)) {
+    return undefined;
   }
-  return undefined;
+  const { codec, value } = stored as { codec?: unknown; value: unknown };
+  return codec === RESULT_CODEC ? decodeIdempotencyResult(value) : value;
+}
+
+/** A drizzle database or transaction handle, as passed in the claim's `transaction` option. */
+function asTransaction(transaction: unknown): PostgresJsDatabase | undefined {
+  if (transaction === null || typeof transaction !== 'object') return undefined;
+  const candidate = transaction as Partial<Record<'select' | 'insert' | 'update', unknown>>;
+  return typeof candidate.select === 'function' &&
+    typeof candidate.insert === 'function' &&
+    typeof candidate.update === 'function'
+    ? (transaction as PostgresJsDatabase)
+    : undefined;
 }
 
 function principalOf(row: Row): IdempotencyPrincipal {
@@ -122,7 +163,14 @@ function isReclaimable(row: Row, now: number): boolean {
  *   expired (the holder crashed) is taken over by the next caller.
  * - Duplicates on other instances poll with backoff, up to `waitTimeoutMs`, then get a
  *   retryable `IdempotencyInProgressError`.
- * - Results larger than `maxResultBytes` are not stored and the claim is released.
+ * - Results larger than `maxResultBytes`, or that cannot be encoded (a circular reference),
+ *   are not stored and the claim is released.
+ * - Results are stored with a tagged codec, so a replay has the original's types (`Date`,
+ *   `bigint`, `Map`, `Set`, `undefined`, non-finite numbers).
+ * - A claim made with the caller's `transaction` is written through it, so it needs no
+ *   second connection and commits or rolls back with that transaction.
+ * - Every other query is bounded by `acquireTimeoutMs`; give the store its own small pool
+ *   (see the deployment guide) so nested keyed calls never wait on the app's pool.
  * - Expired rows are replaced on claim; delete them in bulk with `sweepExpiredIdempotencyKeys`.
  */
 export function createPostgresIdempotencyStore(
@@ -136,37 +184,85 @@ export function createPostgresIdempotencyStore(
   const maxPollIntervalMs = options.maxPollIntervalMs ?? 1_000;
   const maxResultBytes = options.maxResultBytes ?? DEFAULT_IDEMPOTENCY_MAX_RESULT_BYTES;
   const defaultTtlMs = options.defaultTtlMs ?? DEFAULT_POSTGRES_IDEMPOTENCY_TTL_MS;
+  const acquireTimeoutMs = options.acquireTimeoutMs ?? DEFAULT_IDEMPOTENCY_ACQUIRE_TIMEOUT_MS;
   const logger = options.logger ?? console;
   /** Claims this instance holds, by lease token (one key can have a stale and a current claim). */
   const held = new Map<string, HeldClaim>();
 
-  async function readRow(key: string): Promise<Row | undefined> {
-    const rows = (await db.select().from(table).where(eq(table.storeKey, key)).limit(1)) as Row[];
+  /**
+   * Run a query on the store's own `db`, failing with a retryable error when it has not
+   * settled within `acquireTimeoutMs` (for example no pool connection became free).
+   */
+  const bounded: Run = async <T>(query: PromiseLike<T>): Promise<T> => {
+    if (!Number.isFinite(acquireTimeoutMs) || acquireTimeoutMs <= 0) {
+      return query;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        reject(
+          new IdempotencyInProgressError({
+            reason: 'idempotency_store_unavailable',
+            acquireTimeoutMs,
+          }),
+        );
+      }, acquireTimeoutMs);
+      timer.unref?.();
+    });
+    try {
+      return await Promise.race([Promise.resolve(query), timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const direct: Run = async <T>(query: PromiseLike<T>): Promise<T> => query;
+
+  async function readRow(
+    exec: PostgresJsDatabase,
+    run: Run,
+    key: string,
+  ): Promise<Row | undefined> {
+    const rows = (await run(
+      exec.select().from(table).where(eq(table.storeKey, key)).limit(1),
+    )) as Row[];
     return rows[0];
   }
 
-  function hold(key: string, token: string): void {
+  function hold(key: string, token: string, transaction: PostgresJsDatabase | undefined): void {
+    // The refresh runs on the store's own `db`. For a claim written in the caller's
+    // transaction it matches nothing until that transaction commits, then keeps the row
+    // alive until `complete`. At most one refresh is outstanding, so a busy pool never
+    // queues up heartbeats.
+    let refreshing = false;
     const timer = setInterval(() => {
-      void db
+      if (refreshing) return;
+      refreshing = true;
+      const refresh = db
         .update(table)
         .set({ leaseExpiresAt: new Date(Date.now() + leaseMs), updatedAt: new Date() })
         .where(
           and(eq(table.storeKey, key), eq(table.leaseToken, token), eq(table.status, 'in_flight')),
-        )
-        .catch(() => {
+        );
+      void Promise.resolve(refresh).then(
+        () => {
+          refreshing = false;
+        },
+        () => {
           /* the next heartbeat or the lease expiry handles a failed refresh */
-        });
+          refreshing = false;
+        },
+      );
     }, heartbeatMs);
     timer.unref?.();
-    held.set(token, { key, timer });
+    held.set(token, { key, timer, transaction });
   }
 
   /**
-   * Stop the heartbeat of the claim `leaseToken` names and return its token. Without a token
+   * The token of the claim `leaseToken` names, if this instance holds it. Without a token
    * (a caller of the older key-only contract), the instance's only claim on `key` is used;
-   * when it holds none or several (a takeover happened in this process), nothing is released.
+   * when it holds none or several (a takeover happened in this process), there is none.
    */
-  function release(key: string, leaseToken: string | undefined): string | undefined {
+  function heldToken(key: string, leaseToken: string | undefined): string | undefined {
     let token = leaseToken;
     if (token === undefined) {
       const tokens = [...held].filter(([, claim]) => claim.key === key).map(([t]) => t);
@@ -175,32 +271,51 @@ export function createPostgresIdempotencyStore(
     }
     if (token === undefined) return undefined;
     const claim = held.get(token);
-    if (!claim || claim.key !== key) return undefined;
-    if (claim.timer !== undefined) clearInterval(claim.timer);
+    return claim !== undefined && claim.key === key ? token : undefined;
+  }
+
+  /** Stop the heartbeat of a held claim and forget it. */
+  function release(token: string): void {
+    const claim = held.get(token);
+    if (claim?.timer !== undefined) clearInterval(claim.timer);
     held.delete(token);
-    return token;
+  }
+
+  /** Delete a held in-flight row on the store's own `db`. */
+  function deleteClaim(key: string, token: string): Promise<unknown> {
+    return bounded(
+      db
+        .delete(table)
+        .where(
+          and(eq(table.storeKey, key), eq(table.leaseToken, token), eq(table.status, 'in_flight')),
+        ),
+    );
   }
 
   async function tryInsert(
+    exec: PostgresJsDatabase,
+    run: Run,
     key: string,
     payloadHash: string,
     principal: IdempotencyPrincipal,
     token: string,
   ): Promise<boolean> {
-    const inserted = await db
-      .insert(table)
-      .values({
-        storeKey: key,
-        capability: capabilityOfKey(key),
-        principalUserId: principal.userId ?? null,
-        principalTenantId: principal.tenantId ?? null,
-        payloadHash,
-        status: 'in_flight',
-        leaseToken: token,
-        leaseExpiresAt: new Date(Date.now() + leaseMs),
-      })
-      .onConflictDoNothing({ target: table.storeKey })
-      .returning({ id: table.id });
+    const inserted = await run(
+      exec
+        .insert(table)
+        .values({
+          storeKey: key,
+          capability: capabilityOfKey(key),
+          principalUserId: principal.userId ?? null,
+          principalTenantId: principal.tenantId ?? null,
+          payloadHash,
+          status: 'in_flight',
+          leaseToken: token,
+          leaseExpiresAt: new Date(Date.now() + leaseMs),
+        })
+        .onConflictDoNothing({ target: table.storeKey })
+        .returning({ id: table.id }),
+    );
     return inserted.length > 0;
   }
 
@@ -210,6 +325,8 @@ export function createPostgresIdempotencyStore(
    * changed in between (another taker, a completion) is left alone and the claim retries.
    */
   async function tryTakeOver(
+    exec: PostgresJsDatabase,
+    run: Run,
     row: Row,
     payloadHash: string,
     principal: IdempotencyPrincipal,
@@ -226,26 +343,30 @@ export function createPostgresIdempotencyStore(
             lt(table.leaseExpiresAt, now),
           )
         : and(eq(table.status, 'completed'), lt(table.expiresAt, now));
-    const updated = await db
-      .update(table)
-      .set({
-        principalUserId: principal.userId ?? null,
-        principalTenantId: principal.tenantId ?? null,
-        payloadHash,
-        status: 'in_flight',
-        result: null,
-        correlationId: null,
-        leaseToken: token,
-        leaseExpiresAt: new Date(now.getTime() + leaseMs),
-        expiresAt: null,
-        updatedAt: now,
-      })
-      .where(and(eq(table.storeKey, row.storeKey), unchanged))
-      .returning({ id: table.id });
+    const updated = await run(
+      exec
+        .update(table)
+        .set({
+          principalUserId: principal.userId ?? null,
+          principalTenantId: principal.tenantId ?? null,
+          payloadHash,
+          status: 'in_flight',
+          result: null,
+          correlationId: null,
+          leaseToken: token,
+          leaseExpiresAt: new Date(now.getTime() + leaseMs),
+          expiresAt: null,
+          updatedAt: now,
+        })
+        .where(and(eq(table.storeKey, row.storeKey), unchanged))
+        .returning({ id: table.id }),
+    );
     return updated.length > 0;
   }
 
   async function waitFor(
+    exec: PostgresJsDatabase,
+    run: Run,
     key: string,
     payloadHash: string,
     principal: IdempotencyPrincipal,
@@ -255,7 +376,7 @@ export function createPostgresIdempotencyStore(
     for (;;) {
       const remaining = deadline - Date.now();
       await sleep(Math.max(0, Math.min(delay, remaining)));
-      const row = await readRow(key);
+      const row = await readRow(exec, run, key);
       if (row === undefined) {
         throw new IdempotencyAbortedError();
       }
@@ -281,21 +402,26 @@ export function createPostgresIdempotencyStore(
   }
 
   return {
-    async claim(key, payloadHash, principal): Promise<IdempotencyClaimResult> {
+    async claim(key, payloadHash, principal, claimOptions): Promise<IdempotencyClaimResult> {
       const token = randomUUID();
+      // Inside the caller's transaction the claim uses its connection: asking the pool for
+      // another one while the transaction holds one can wait forever on a small pool.
+      const transaction = asTransaction(claimOptions?.transaction);
+      const exec = transaction ?? db;
+      const run = transaction !== undefined ? direct : bounded;
       // A concurrent delete (abort, sweep) between insert and read can hide the row; retry.
       for (let attempt = 0; attempt < 5; attempt++) {
-        if (await tryInsert(key, payloadHash, principal, token)) {
-          hold(key, token);
+        if (await tryInsert(exec, run, key, payloadHash, principal, token)) {
+          hold(key, token, transaction);
           return { status: 'new', leaseToken: token };
         }
-        const row = await readRow(key);
+        const row = await readRow(exec, run, key);
         if (row === undefined) continue;
         const now = Date.now();
         // An expired completed record no longer exists for callers: any input may reuse the key.
         if (row.status === 'completed' && isReclaimable(row, now)) {
-          if (await tryTakeOver(row, payloadHash, principal, token)) {
-            hold(key, token);
+          if (await tryTakeOver(exec, run, row, payloadHash, principal, token)) {
+            hold(key, token, transaction);
             return { status: 'new', leaseToken: token };
           }
           continue;
@@ -312,13 +438,13 @@ export function createPostgresIdempotencyStore(
           return { status: 'replay', record: toRecord(row) };
         }
         if (isReclaimable(row, now)) {
-          if (await tryTakeOver(row, payloadHash, principal, token)) {
-            hold(key, token);
+          if (await tryTakeOver(exec, run, row, payloadHash, principal, token)) {
+            hold(key, token, transaction);
             return { status: 'new', leaseToken: token };
           }
           continue;
         }
-        const wait = waitFor(key, payloadHash, principal);
+        const wait = waitFor(exec, run, key, payloadHash, principal);
         void wait.catch(() => {
           /* the caller attaches its own handler */
         });
@@ -328,7 +454,7 @@ export function createPostgresIdempotencyStore(
     },
 
     async complete(key, result, completeOptions) {
-      const token = release(key, completeOptions?.leaseToken);
+      const token = heldToken(key, completeOptions?.leaseToken);
       if (token === undefined) {
         logger.warn(
           '[plumbus:idempotency] complete() for a claim this store does not hold; ignored',
@@ -338,57 +464,94 @@ export function createPostgresIdempotencyStore(
         );
         return;
       }
-      const json = JSON.stringify(result ?? null) ?? 'null';
-      const bytes = Buffer.byteLength(json, 'utf8');
-      if (bytes > maxResultBytes) {
-        logger.warn(
-          '[plumbus:idempotency] Result exceeds maxResultBytes; not stored, so a retry with the same key runs again',
-          { capability: capabilityOfKey(key), bytes, maxResultBytes },
-        );
-        await db
-          .delete(table)
-          .where(
-            and(
-              eq(table.storeKey, key),
-              eq(table.leaseToken, token),
-              eq(table.status, 'in_flight'),
-            ),
+      // The heartbeat keeps the claim alive until the result is written (or the claim is
+      // released below); it stops only once this call is done with the row.
+      try {
+        let stored: ReturnType<typeof encodeResult>;
+        let bytes: number;
+        try {
+          stored = encodeResult(result);
+          bytes = Buffer.byteLength(JSON.stringify(stored), 'utf8');
+        } catch (err) {
+          logger.warn(
+            '[plumbus:idempotency] Result cannot be stored; claim released, so a retry with the same key runs again',
+            {
+              capability: capabilityOfKey(key),
+              reason: err instanceof Error ? err.message : String(err),
+            },
           );
-        return;
-      }
-      const ttlMs = completeOptions?.ttlMs ?? defaultTtlMs;
-      const now = Date.now();
-      const updated = await db
-        .update(table)
-        .set({
-          status: 'completed',
-          result: encodeResult(result),
-          correlationId: completeOptions?.correlationId ?? null,
-          leaseToken: null,
-          leaseExpiresAt: null,
-          expiresAt: Number.isFinite(ttlMs) ? new Date(now + ttlMs) : null,
-          updatedAt: new Date(now),
-        })
-        .where(
-          and(eq(table.storeKey, key), eq(table.leaseToken, token), eq(table.status, 'in_flight')),
-        )
-        .returning({ id: table.id });
-      if (updated.length === 0) {
-        logger.warn(
-          '[plumbus:idempotency] Claim was taken over after its lease expired; result not stored',
-          { capability: capabilityOfKey(key) },
+          await deleteClaim(key, token);
+          return;
+        }
+        if (bytes > maxResultBytes) {
+          logger.warn(
+            '[plumbus:idempotency] Result exceeds maxResultBytes; not stored, so a retry with the same key runs again',
+            { capability: capabilityOfKey(key), bytes, maxResultBytes },
+          );
+          await deleteClaim(key, token);
+          return;
+        }
+        const ttlMs = completeOptions?.ttlMs ?? defaultTtlMs;
+        const now = Date.now();
+        const updated = await bounded(
+          db
+            .update(table)
+            .set({
+              status: 'completed',
+              result: stored,
+              correlationId: completeOptions?.correlationId ?? null,
+              leaseToken: null,
+              leaseExpiresAt: null,
+              expiresAt: Number.isFinite(ttlMs) ? new Date(now + ttlMs) : null,
+              updatedAt: new Date(now),
+            })
+            .where(
+              and(
+                eq(table.storeKey, key),
+                eq(table.leaseToken, token),
+                eq(table.status, 'in_flight'),
+              ),
+            )
+            .returning({ id: table.id }),
         );
+        if (updated.length === 0) {
+          logger.warn(
+            '[plumbus:idempotency] Claim was taken over after its lease expired; result not stored',
+            { capability: capabilityOfKey(key) },
+          );
+        }
+      } finally {
+        release(token);
       }
     },
 
     async abort(key, abortOptions) {
-      const token = release(key, abortOptions?.leaseToken);
+      const token = heldToken(key, abortOptions?.leaseToken);
       if (token === undefined) return;
-      await db
-        .delete(table)
-        .where(
-          and(eq(table.storeKey, key), eq(table.leaseToken, token), eq(table.status, 'in_flight')),
-        );
+      const transaction = held.get(token)?.transaction;
+      try {
+        if (transaction === undefined) {
+          await deleteClaim(key, token);
+          return;
+        }
+        // Written in the caller's transaction: a rollback already removed it.
+        if (abortOptions?.transactionRolledBack === true) return;
+        try {
+          await transaction
+            .delete(table)
+            .where(
+              and(
+                eq(table.storeKey, key),
+                eq(table.leaseToken, token),
+                eq(table.status, 'in_flight'),
+              ),
+            );
+        } catch {
+          /* the transaction already failed, so the claim row goes with it */
+        }
+      } finally {
+        release(token);
+      }
     },
   };
 }
