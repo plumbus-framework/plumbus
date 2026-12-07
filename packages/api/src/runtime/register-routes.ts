@@ -110,9 +110,16 @@ interface HttpIdempotency {
 }
 
 /**
- * HTTP idempotency for one route. `api.idempotency` (inline or manifest) decides the header
- * and requiredness when present; otherwise the capability policy applies with the default
- * `Idempotency-Key` header. The TTL comes from `api.idempotency.ttl`, else the policy.
+ * HTTP idempotency for one route, or `undefined` when the route ignores keys.
+ *
+ * - `api.idempotency.required: true` — the route requires a key (as in 0.3.1).
+ * - `api.idempotency.required: false` — the key is ignored, as in 0.3.1, unless the
+ *   capability declares an `idempotency` policy; then a key that is sent is honored per that
+ *   policy (the route still does not require one).
+ * - No `api.idempotency` — the capability policy, when there is one.
+ *
+ * `api.idempotency` sets the header name (default `Idempotency-Key`); the TTL comes from
+ * `api.idempotency.ttl`, else the policy.
  */
 function resolveHttpIdempotency(
   cap: CapabilityContract,
@@ -120,7 +127,7 @@ function resolveHttpIdempotency(
 ): HttpIdempotency | undefined {
   const policyTtlMs = capabilityIdempotencyTtlMs(cap);
   const api = resolved.idempotency;
-  if (api !== undefined) {
+  if (api !== undefined && (api.required || cap.idempotency !== undefined)) {
     const apiTtlMs = api.ttl !== undefined ? parseIdempotencyTtl(api.ttl) : undefined;
     const ttlMs = apiTtlMs ?? policyTtlMs;
     return {
@@ -129,6 +136,7 @@ function resolveHttpIdempotency(
       ...(ttlMs !== undefined ? { ttlMs } : {}),
     };
   }
+  if (api !== undefined) return undefined;
   if (cap.idempotency !== undefined) {
     return {
       header: DEFAULT_IDEMPOTENCY_HEADER,

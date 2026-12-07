@@ -221,7 +221,7 @@ Key points:
 - **Auth first** — missing or invalid credentials on non-public endpoints return `401` before scopes or access are checked. Cookie sessions from `@plumbus/auth` are accepted when `requestAuthenticator` is configured (via `createServer({ authenticationRuntime })`); machine callers continue to use Bearer JWT.
 - **Scopes before access** — OAuth-style scope checks run before `evaluateAccess` (roles, tenant).
 - **Test intent short-circuits** — when `X-Plumbus-Intent: test` is present and the endpoint supports it, the handler never runs.
-- **Idempotency wraps execution** — keyed requests run through core `executeIdempotent` (shared with MCP and `ctx.capabilities.invoke`); a key demands an identifiable principal, and anonymous callers get `401` before the store is consulted. See [Idempotency](../core-concepts/idempotency.md).
+- **Idempotency wraps execution** — keyed requests run through core `executeIdempotent` (shared with MCP and `ctx.capabilities.invoke`); a key demands an identifiable principal: on a route that requires a key, anonymous callers get `401` before the store is consulted; where the key is optional, an anonymous caller's key is ignored and the call runs normally. A `required: false` route ignores keys entirely unless the capability declares an `idempotency` policy. See [Idempotency](../core-concepts/idempotency.md).
 - **Same handler** — live requests always reach `executeCapability` with a fresh `ExecutionContext`.
 
 Full details: [exposure-model](./exposure-model.md) (auth, idempotency), [test-intent](./test-intent.md), [structure-policy](./structure-policy.md) (tenant routing).

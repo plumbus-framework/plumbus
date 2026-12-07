@@ -274,7 +274,7 @@ describe('MCP idempotent tools', () => {
     expect(String(warnings[0]?.[0])).toContain('billing.charge');
   });
 
-  it('refuses keys from anonymous callers', async () => {
+  it('refuses keys from anonymous callers when the policy is required', async () => {
     const sideEffects: string[] = [];
     const publicCharge = defineCapability({
       ...chargeCapability(sideEffects),
@@ -290,6 +290,31 @@ describe('MCP idempotent tools', () => {
     expect(res.isError).toBe(true);
     expect(payload(res).code).toBe('unauthorized');
     expect(sideEffects).toHaveLength(0);
+  });
+
+  it('ignores the key of an anonymous caller when the policy is optional, as HTTP does', async () => {
+    const sideEffects: string[] = [];
+    const publicCharge = defineCapability({
+      ...chargeCapability(sideEffects, { mode: 'optional', strict: true }),
+      access: { public: true },
+    });
+    const store = createInMemoryIdempotencyStore();
+    const claim = vi.spyOn(store, 'claim');
+    const server = await createTestMcpServer({
+      capabilities: [publicCharge],
+      idempotencyStore: store,
+    });
+    servers.push(server);
+    const call = { name: 'billing.charge', arguments: { amount: 1, idempotencyKey: 'anon' } };
+    const first = await server.client.callTool(call);
+    const second = await server.client.callTool(call);
+    // Runs every time (no deduplication), and the key is stripped before strict validation.
+    expect(first.isError).toBeFalsy();
+    expect(second.isError).toBeFalsy();
+    expect(payload(first)).toEqual({ chargeId: 'ch_1', amount: 1 });
+    expect(payload(second)).toEqual({ chargeId: 'ch_2', amount: 1 });
+    expect(sideEffects).toHaveLength(2);
+    expect(claim).not.toHaveBeenCalled();
   });
 
   it('a key used over HTTP first replays the stored result over MCP (shared store)', async () => {

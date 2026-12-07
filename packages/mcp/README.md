@@ -6,7 +6,7 @@ Release **0.7.0** belongs to the core 0.8 stabilization family. See the [changel
 
 [![npm](https://img.shields.io/npm/v/@plumbus/mcp.svg)](https://www.npmjs.com/package/@plumbus/mcp)
 [![license](https://img.shields.io/npm/l/@plumbus/mcp.svg)](./LICENSE)
-[![peer: @plumbus/core 0.8.x](https://img.shields.io/badge/peer-%40plumbus%2Fcore%200.8.x-blue)](https://www.npmjs.com/package/@plumbus/core)
+[![peer: @plumbus/core >=0.8.8 <0.9.0](https://img.shields.io/badge/peer-%40plumbus%2Fcore%20%3E%3D0.8.8%20%3C0.9.0-blue)](https://www.npmjs.com/package/@plumbus/core)
 [![MCP spec: tools + tasks](https://img.shields.io/badge/MCP-tools%20%2B%20tasks-7c5cff)](https://modelcontextprotocol.io)
 
 ## What is this?
@@ -46,7 +46,7 @@ Plumbus already has all of that for HTTP. This package routes it through MCP. **
 
 ## Status
 
-MCP 0.7.x is an optional peer of core 0.8.x and requires the core peer `0.8.x`. Implements the MCP transport layer, auth model (including the HTTP transport as an OAuth protected resource), per-caller tool lists, tasks, and the per-tool-call observability hook. An OAuth authorization server, resources, prompts, sampling, elicitation, completions, roots, and logging are out of scope — see [MCP spec coverage](#mcp-spec-coverage).
+MCP 0.7.x is an optional peer of core 0.8.x and requires the core peer `">=0.8.8 <0.9.0"` (mcp 0.7.2+ needs core 0.8.8). Implements the MCP transport layer, auth model (including the HTTP transport as an OAuth protected resource), per-caller tool lists, tasks, and the per-tool-call observability hook. An OAuth authorization server, resources, prompts, sampling, elicitation, completions, roots, and logging are out of scope — see [MCP spec coverage](#mcp-spec-coverage).
 
 ## Install
 
@@ -203,7 +203,7 @@ Fires on both the inline `tools/call` and the background task path. Fire-and-for
 - **Apps that expose `kind: 'job'` MUST register `mcpTaskEntity`.** Otherwise `tasks/*` requests throw `McpTask entity not registered`.
 - **`kind: 'eventHandler'` cannot be MCP-exposed.** Rejected at `defineCapability()` time — event handlers have no caller surface. A hand-built contract that slips into the registry is neither listed nor callable.
 - **Tool lists are per caller.** `tools/list` and the authenticated discovery document show only the tools the caller may use. Without `oauth`, a discovery request **without** a token still gets the full list (logged once in production); set `requireDiscoveryAuth: true` or configure `oauth` to stop that.
-- **`oauth` needs an audience-checking adapter.** `createJwtAdapter` / `createOidcAdapter` with `audience` equal to `oauth.resource`, or a custom adapter declaring `verifiesAudience`. `createMcpAuthAdapter` cannot be combined with `oauth`.
+- **`oauth` needs an audience-checking adapter.** `createJwtAdapter` / `createOidcAdapter` with `audience` equal to `oauth.resource`, or a custom adapter declaring `verifiesAudience` as exactly that URL. An adapter that also accepts other audiences is refused. `createMcpAuthAdapter` cannot be combined with `oauth`.
 - **Idempotent tools reserve `idempotencyKey`.** The server injects an optional `idempotencyKey` argument into tools with an idempotency policy and strips it before validation; `createMcpServer` throws `IdempotencyConfigError` if such a tool's input already has that field. In production it warns once when idempotent tools use the in-memory store — set `idempotencyStore: createPostgresIdempotencyStore(db)`. The task path of `kind: 'job'` tools does not deduplicate. See [`docs/core-concepts/idempotency.md`](../../docs/core-concepts/idempotency.md).
 - **Public tool names keep the canonical name everywhere else.** `mcp.name` (e.g. `get_refund` for `billing.getRefund`) is what `tools/list`, discovery, the manifest and skill files show; `tools/call` also accepts the canonical name. Audit, `onMcpToolCall`, `onCapabilityError`, tasks and idempotency keys use the canonical name. A name used by two tools fails server creation with `McpToolNameConflictError`.
 - **Invalid input lists fields, not values.** A `tools/call` that fails the input schema returns `isError` with `issues: [{ path, code }]` (Zod path + code only).

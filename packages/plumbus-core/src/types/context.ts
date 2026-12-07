@@ -213,6 +213,27 @@ export interface TransactionScope {
   deferred?: Array<() => Promise<void>>;
   /** @internal Callbacks run when the transaction rolls back (e.g. release idempotency claims). */
   rollback?: Array<() => Promise<void>>;
+  /**
+   * @internal Idempotent calls in this transaction whose results are stored only on commit,
+   * by store key. A repeat of the key in the same transaction is answered from here, since
+   * the store still holds an open claim for it. Cleared on commit and on rollback.
+   */
+  pendingIdempotency?: Map<string, PendingIdempotentCall>;
+}
+
+/** @internal An idempotent call inside a transaction whose result is stored on commit. */
+export interface PendingIdempotentCall {
+  payloadHash: string;
+  principal: { userId?: string; tenantId?: string };
+  /**
+   * Settles once the call is decided: `completed` with its result, `failed` when it failed
+   * (its claim is released), or `released` when the store answered it without running here.
+   */
+  result: Promise<
+    | { status: 'completed'; result: unknown; correlationId: string }
+    | { status: 'failed' }
+    | { status: 'released' }
+  >;
 }
 
 export type WithTransactionFn = <T>(fn: (scope: TransactionScope) => Promise<T>) => Promise<T>;

@@ -64,6 +64,32 @@ const purge = defineCapability({
   handler: async () => ({ purged: true }),
 });
 
+const adminSecret = defineCapability({
+  name: 'rotateKeys',
+  domain: 'admin',
+  description: 'Rotate keys (admins only)',
+  kind: 'action',
+  exposeAs: ['mcp'],
+  access: { roles: ['admin'], scopes: ['admin:keys'], tenantScoped: false },
+  input: z.object({}),
+  output: z.object({ rotated: z.boolean() }),
+  effects,
+  handler: async () => ({ rotated: true }),
+});
+
+const vaultOpen = defineCapability({
+  name: 'open',
+  domain: 'vault',
+  description: 'Open the vault (hidden by isToolAvailable)',
+  kind: 'query',
+  exposeAs: ['mcp'],
+  access: { scopes: ['vault:read'], tenantScoped: false },
+  input: z.object({}),
+  output: z.object({ open: z.boolean() }),
+  effects,
+  handler: async () => ({ open: true }),
+});
+
 const servers: FastifyInstance[] = [];
 afterEach(async () => {
   await Promise.all(servers.splice(0).map((s) => s.close()));
@@ -137,9 +163,18 @@ async function startAuthorizationServer(): Promise<{ issuer: string; tokenReques
   return state;
 }
 
-function buildConfig(authAdapter: AuthAdapter): McpServerConfig {
+function buildConfig(
+  authAdapter: AuthAdapter,
+  extra: Partial<McpServerConfig> = {},
+): McpServerConfig {
   const registry = new CapabilityRegistry();
-  registry.registerAll([ping, readReport, purge] as unknown as CapabilityContract[]);
+  registry.registerAll([
+    ping,
+    readReport,
+    purge,
+    adminSecret,
+    vaultOpen,
+  ] as unknown as CapabilityContract[]);
   const shared = createTestContext();
   return {
     registry,
@@ -156,6 +191,7 @@ function buildConfig(authAdapter: AuthAdapter): McpServerConfig {
       config: shared.config,
       translations: shared.translations,
     }),
+    ...extra,
   };
 }
 
@@ -165,12 +201,13 @@ interface ProtectedServer {
   resource: string;
   issuer: string;
   metadataUrl: string;
-  token: (scopes: string[], audience?: string) => string;
+  token: (scopes: string[], audience?: string, roles?: string[]) => string;
 }
 
 async function startProtectedServer(
   oauth: Partial<McpOAuthOptions> = {},
   options: Omit<RegisterMcpOnFastifyOptions, 'oauth'> = {},
+  extra: Partial<McpServerConfig> = {},
 ): Promise<ProtectedServer> {
   const as = await startAuthorizationServer();
   const port = await freePort();
@@ -180,7 +217,10 @@ async function startProtectedServer(
   servers.push(app);
   await registerMcpOnFastify(
     app,
-    buildConfig(createJwtAdapter({ secret: SIGNING_KEY, issuer: as.issuer, audience: resource })),
+    buildConfig(
+      createJwtAdapter({ secret: SIGNING_KEY, issuer: as.issuer, audience: resource }),
+      extra,
+    ),
     {
       ...options,
       oauth: {
@@ -198,8 +238,15 @@ async function startProtectedServer(
     resource,
     issuer: as.issuer,
     metadataUrl: `${base}/.well-known/oauth-protected-resource/mcp`,
-    token: (scopes, audience = resource) =>
-      signJwt({ secret: SIGNING_KEY, sub: CLIENT_ID, scopes, issuer: as.issuer, audience }),
+    token: (scopes, audience = resource, roles) =>
+      signJwt({
+        secret: SIGNING_KEY,
+        sub: CLIENT_ID,
+        scopes,
+        issuer: as.issuer,
+        audience,
+        ...(roles !== undefined && { roles }),
+      }),
   };
 }
 
@@ -393,6 +440,45 @@ describe('403 insufficient_scope', () => {
   });
 });
 
+describe('scope pre-check does not reveal hidden tools', () => {
+  const hideVault = {
+    isToolAvailable: (cap: CapabilityContract) => cap.domain !== 'vault',
+  };
+
+  async function post(server: ProtectedServer, token: string, name: string) {
+    const res = await fetch(`${server.base}/mcp`, {
+      method: 'POST',
+      headers: { ...MCP_HEADERS, authorization: `Bearer ${token}` },
+      body: JSON.stringify(call(1, name)),
+    });
+    return {
+      status: res.status,
+      challenge: res.headers.get('www-authenticate'),
+      body: await res.text(),
+    };
+  }
+
+  it('answers role-hidden and availability-hidden tools exactly like an unknown tool', async () => {
+    const server = await startProtectedServer({}, {}, hideVault);
+    const token = server.token([]);
+    const unknown = await post(server, token, 'nope.missing');
+    expect(unknown.status).toBe(200);
+    expect(unknown.body).toContain('not_found');
+    for (const name of ['admin.rotateKeys', 'vault.open']) {
+      expect(await post(server, token, name)).toEqual(unknown);
+    }
+  });
+
+  it('still answers 403 to a caller with the right role but a missing scope', async () => {
+    const server = await startProtectedServer({}, {}, hideVault);
+    const res = await post(server, server.token([], undefined, ['admin']), 'admin.rotateKeys');
+    expect(res.status).toBe(403);
+    expect(res.challenge).toBe(
+      `Bearer error="insufficient_scope", scope="admin:keys", resource_metadata="${server.metadataUrl}"`,
+    );
+  });
+});
+
 describe('discovery with oauth', () => {
   it('lists only anonymous tools without a token and filters by a valid token', async () => {
     const server = await startProtectedServer();
@@ -433,14 +519,29 @@ describe('registration', () => {
     );
   });
 
-  it('accepts a custom adapter that declares the resource among several audiences', async () => {
-    const custom: AuthAdapter = {
+  it('refuses an adapter that accepts other audiences besides the resource', async () => {
+    const shared: AuthAdapter = {
       verifiesAudience: ['api', resource],
       authenticate: async () => null,
     };
-    const app = Fastify();
-    servers.push(app);
-    await expect(registerMcpOnFastify(app, buildConfig(custom), { oauth })).resolves.toBeDefined();
+    await expect(
+      registerMcpOnFastify(Fastify(), buildConfig(shared), { oauth }),
+    ).rejects.toMatchObject({ code: 'validation', message: expect.stringMatching(/dedicated/) });
+    const sharedJwt = createJwtAdapter({ secret: SIGNING_KEY, audience: [resource, 'my-api'] });
+    await expect(
+      registerMcpOnFastify(Fastify(), buildConfig(sharedJwt), { oauth }),
+    ).rejects.toMatchObject({ code: 'validation' });
+  });
+
+  it('accepts a custom adapter whose only audience is the resource (string or one-element array)', async () => {
+    for (const verifiesAudience of [resource, [resource]]) {
+      const custom: AuthAdapter = { verifiesAudience, authenticate: async () => null };
+      const app = Fastify();
+      servers.push(app);
+      await expect(
+        registerMcpOnFastify(app, buildConfig(custom), { oauth }),
+      ).resolves.toBeDefined();
+    }
   });
 
   it('validates the oauth options with Zod', async () => {

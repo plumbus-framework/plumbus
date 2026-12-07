@@ -558,7 +558,7 @@ describe('titled tool with a public name', () => {
     await client.close();
   });
 
-  it('checks OAuth scopes for a tool called by its public name', () => {
+  it('checks OAuth scopes for a tool called by its public name', async () => {
     const config = buildConfig();
     const oauth = resolveMcpOAuth(
       { resource: 'https://mcp.example/mcp', authorizationServers: ['https://as.example'] },
@@ -571,13 +571,19 @@ describe('titled tool with a public name', () => {
       method: 'tools/call',
       params: { name, arguments: {} },
     });
+    // An admin without the scope is asked for it under either name.
+    const admin = { ...(PRINCIPALS['Bearer root'] as AuthContext), scopes: [] };
+    expect(await missingScopeRequirement(oauth, config, callBy('purge_all'), admin)).toEqual([
+      'ops:purge',
+    ]);
+    expect(await missingScopeRequirement(oauth, config, callBy('ops.purge'), admin)).toEqual([
+      'ops:purge',
+    ]);
+    // alice lacks the admin role: the tool is hidden from her, so its scope is not revealed.
     const alice = PRINCIPALS['Bearer alice'] as AuthContext;
-    expect(missingScopeRequirement(oauth, config.registry, callBy('purge_all'), alice)).toEqual([
-      'ops:purge',
-    ]);
-    expect(missingScopeRequirement(oauth, config.registry, callBy('ops.purge'), alice)).toEqual([
-      'ops:purge',
-    ]);
+    expect(
+      await missingScopeRequirement(oauth, config, callBy('purge_all'), alice),
+    ).toBeUndefined();
   });
 });
 

@@ -36,6 +36,16 @@ function makeCharge(
   });
 }
 
+/** Rejects when `promise` has not settled within `ms` (a hang fails the test instead of timing out). */
+function within<T>(promise: Promise<T>, ms = 2_000): Promise<T> {
+  return Promise.race([
+    promise,
+    new Promise<T>((_resolve, reject) => {
+      setTimeout(() => reject(new Error(`did not settle within ${ms}ms`)), ms).unref();
+    }),
+  ]);
+}
+
 function ctxFor(
   audit: MockAuditService = mockAudit(),
   auth: { userId?: string; tenantId?: string; roles?: string[] } = {
@@ -215,6 +225,24 @@ describe('executeIdempotent', () => {
     expect(runs.count).toBe(0);
   });
 
+  it('ignores the key of an anonymous caller when the policy is optional', async () => {
+    const runs = { count: 0 };
+    const cap = defineCapability({
+      ...makeCharge(runs),
+      access: { public: true },
+      idempotency: { mode: 'optional' },
+    });
+    const anonymous = ctxFor();
+    anonymous.auth = { userId: undefined, roles: [], scopes: [], provider: 'anonymous' };
+    const store = createInMemoryIdempotencyStore();
+    const claim = vi.spyOn(store, 'claim');
+    const first = await executeIdempotent(cap, anonymous, { amount: 1 }, { key: 'k', store });
+    const second = await executeIdempotent(cap, anonymous, { amount: 1 }, { key: 'k', store });
+    expect(first).toMatchObject({ success: true, replayed: false, data: { id: 'ch_1' } });
+    expect(second).toMatchObject({ success: true, replayed: false, data: { id: 'ch_2' } });
+    expect(claim).not.toHaveBeenCalled();
+  });
+
   it('rejects empty and over-long keys', async () => {
     const cap = makeCharge({ count: 0 });
     const store = createInMemoryIdempotencyStore();
@@ -237,29 +265,52 @@ describe('executeIdempotent', () => {
 
 describe('ctx.capabilities.invoke with idempotencyKey', () => {
   function setup(
-    options: { store?: IdempotencyStore; withTransaction?: boolean; external?: boolean } = {},
+    options: {
+      store?: IdempotencyStore;
+      withTransaction?: boolean;
+      external?: boolean;
+      anonymous?: boolean;
+      mode?: 'required' | 'optional';
+    } = {},
   ) {
     const runs = { count: 0 };
-    const charge = (options.external
-      ? defineCapability({
-          ...makeCharge(runs),
-          effects: { ...effects, external: ['stripe'] },
-        })
-      : makeCharge(runs)) as unknown as CapabilityContract;
+    const base = makeCharge(runs);
+    const charge = defineCapability({
+      ...base,
+      ...(options.external ? { effects: { ...effects, external: ['stripe'] } } : {}),
+      ...(options.anonymous ? { access: { public: true } } : {}),
+      ...(options.mode ? { idempotency: { mode: options.mode } } : {}),
+    }) as unknown as CapabilityContract;
     const checkout = defineCapability({
       name: 'checkout',
       domain: 'orders',
       kind: 'action',
-      access: { roles: ['admin'] },
-      input: z.object({ key: z.string().optional(), fail: z.boolean().optional() }),
-      output: z.object({ id: z.string() }),
+      access: options.anonymous ? { public: true } : { roles: ['admin'] },
+      input: z.object({
+        key: z.string().optional(),
+        fail: z.boolean().optional(),
+        // Charge again with the same key: sequentially, concurrently, or with another amount.
+        repeat: z.enum(['sequential', 'parallel', 'otherAmount']).optional(),
+      }),
+      output: z.object({ id: z.string(), ids: z.array(z.string()).optional() }),
       effects: { ...effects, capabilities: ['billing.charge'] },
       handler: async (ctx, input) => {
-        const result = (await ctx.capabilities.invoke(
-          'billing.charge' as never,
-          { amount: 9 },
-          input.key !== undefined ? { idempotencyKey: input.key } : undefined,
-        )) as { id: string };
+        const charge = (amount: number) =>
+          ctx.capabilities.invoke(
+            'billing.charge' as never,
+            { amount },
+            input.key !== undefined ? { idempotencyKey: input.key } : undefined,
+          ) as Promise<{ id: string }>;
+        if (input.repeat === 'parallel') {
+          const [a, b] = await Promise.all([charge(9), charge(9)]);
+          return { id: a.id, ids: [a.id, b.id] };
+        }
+        const result = await charge(9);
+        if (input.repeat === 'sequential') {
+          const again = await charge(9);
+          return { id: result.id, ids: [result.id, again.id] };
+        }
+        if (input.repeat === 'otherAmount') await charge(10);
         if (input.fail) throw new PlumbusError('validation', 'parent failed');
         return { id: result.id };
       },
@@ -269,6 +320,9 @@ describe('ctx.capabilities.invoke with idempotencyKey', () => {
       capabilities: [charge, checkout],
       ...(options.store ? { idempotencyStore: options.store } : {}),
     });
+    if (options.anonymous) {
+      ctx.auth = { userId: undefined, roles: [], scopes: [], provider: 'anonymous' };
+    }
     if (options.withTransaction) {
       ctx.__runtime = {
         ...ctx.__runtime,
@@ -333,6 +387,75 @@ describe('ctx.capabilities.invoke with idempotencyKey', () => {
     expect(ok.success).toBe(true);
     expect(complete).toHaveBeenCalledOnce();
     expect(runs.count).toBe(2);
+  });
+
+  it('the same key twice in one transactional parent replays the pending result instead of hanging', async () => {
+    const store = createInMemoryIdempotencyStore();
+    const claim = vi.spyOn(store, 'claim');
+    const complete = vi.spyOn(store, 'complete');
+    const { runs, checkout, ctx } = setup({ store, withTransaction: true });
+
+    const sequential = await within(
+      executeCapability(checkout, ctx, { key: 'twice', repeat: 'sequential' }),
+    );
+    expect(sequential).toMatchObject({ success: true, data: { ids: ['ch_1', 'ch_1'] } });
+    expect(runs.count).toBe(1);
+    // The repeat was answered without touching the store; the result is stored once on commit.
+    expect(claim).toHaveBeenCalledOnce();
+    expect(complete).toHaveBeenCalledOnce();
+
+    // After commit the store answers: a later transaction replays without running again.
+    const later = await within(executeCapability(checkout, ctx, { key: 'twice' }));
+    expect(later).toMatchObject({ success: true, data: { id: 'ch_1' } });
+    expect(runs.count).toBe(1);
+  });
+
+  it('the same key twice concurrently in one transactional parent runs once', async () => {
+    const store = createInMemoryIdempotencyStore();
+    const { runs, checkout, ctx } = setup({ store, withTransaction: true });
+    const result = await within(
+      executeCapability(checkout, ctx, { key: 'both', repeat: 'parallel' }),
+    );
+    expect(result).toMatchObject({ success: true, data: { ids: ['ch_1', 'ch_1'] } });
+    expect(runs.count).toBe(1);
+  });
+
+  it('the same key with another input in one transactional parent is an idempotency_conflict', async () => {
+    const store = createInMemoryIdempotencyStore();
+    const claim = vi.spyOn(store, 'claim');
+    const abort = vi.spyOn(store, 'abort');
+    const { runs, checkout, ctx } = setup({ store, withTransaction: true });
+    const result = await within(
+      executeCapability(checkout, ctx, { key: 'clash', repeat: 'otherAmount' }),
+    );
+    expect(result.success === false && result.error.code).toBe('idempotency_conflict');
+    expect(runs.count).toBe(1);
+    expect(claim).toHaveBeenCalledOnce();
+    // The parent failed, so the first charge's claim was released on rollback: the key runs again.
+    expect(abort).toHaveBeenCalledOnce();
+    const retry = await within(executeCapability(checkout, ctx, { key: 'clash' }));
+    expect(retry.success).toBe(true);
+    expect(runs.count).toBe(2);
+  });
+
+  it('an anonymous parent invoking with a key runs normally when the policy is optional', async () => {
+    const store = createInMemoryIdempotencyStore();
+    const claim = vi.spyOn(store, 'claim');
+    const { runs, checkout, ctx } = setup({ store, anonymous: true, mode: 'optional' });
+    const a = await executeCapability(checkout, ctx, { key: 'anon' });
+    const b = await executeCapability(checkout, ctx, { key: 'anon' });
+    expect(a).toMatchObject({ success: true, data: { id: 'ch_1' } });
+    expect(b).toMatchObject({ success: true, data: { id: 'ch_2' } });
+    expect(runs.count).toBe(2);
+    expect(claim).not.toHaveBeenCalled();
+  });
+
+  it('an anonymous parent invoking with a key is refused when the policy is required', async () => {
+    const store = createInMemoryIdempotencyStore();
+    const { runs, checkout, ctx } = setup({ store, anonymous: true });
+    const result = await executeCapability(checkout, ctx, { key: 'anon' });
+    expect(result.success === false && result.error.code).toBe('unauthorized');
+    expect(runs.count).toBe(0);
   });
 
   it('an external-effects child outside the parent transaction keeps its stored result when the parent rolls back', async () => {

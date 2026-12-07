@@ -54,8 +54,8 @@ export interface RegisterMcpOnFastifyOptions {
    * 2025-11-25, RFC 9728). Serves the protected-resource metadata, answers missing
    * or invalid tokens with a `WWW-Authenticate` challenge pointing at it, and refuses
    * requests whose token lacks a required scope with `403 insufficient_scope`.
-   * Registration fails unless `config.authAdapter.verifiesAudience` includes
-   * `oauth.resource`. Omit to keep the plain Bearer behavior. See docs/mcp/oauth.md.
+   * Registration fails unless `config.authAdapter.verifiesAudience` is exactly
+   * `oauth.resource` (a string or a one-element array). Omit to keep the plain Bearer behavior. See docs/mcp/oauth.md.
    */
   oauth?: McpOAuthOptions;
 }
@@ -202,7 +202,7 @@ export async function registerMcpOnFastify(
 
     // Scopes are checked on the parsed JSON-RPC body before the SDK owns the socket.
     if (oauth) {
-      const scopes = missingScopeRequirement(oauth, config.registry, request.body, auth);
+      const scopes = await missingScopeRequirement(oauth, config, request.body, auth);
       if (scopes !== undefined) {
         return reply
           .code(403)

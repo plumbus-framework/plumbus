@@ -146,7 +146,8 @@ The argument is removed before Zod validation and before hashing, so it never re
 | Concurrent duplicate | Waits for the first call and returns its result |
 | Same key, different input | `isError`, `{ "code": "idempotency_conflict", … }` |
 | `mode: 'required'`, no key | `isError` validation result naming `idempotencyKey` |
-| Key from an anonymous caller | `isError`, `{ "code": "unauthorized", … }` |
+| Key from an anonymous caller, `mode: 'required'` | `isError`, `{ "code": "unauthorized", … }` |
+| Key from an anonymous caller, `mode: 'optional'` | The key is stripped and ignored; the call runs normally, without deduplication (as over HTTP). |
 
 Keys are scoped to the canonical tool name, tenant and user, so another user's identical key runs independently, and a key first used over HTTP (`@plumbus/api`, `Idempotency-Key` header) replays over MCP when both share one store.
 

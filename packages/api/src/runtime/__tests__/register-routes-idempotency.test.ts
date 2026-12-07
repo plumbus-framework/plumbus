@@ -189,6 +189,40 @@ describe('registerApiRoutes — capability idempotency policy', () => {
     expect(sideEffects).toHaveLength(3);
   });
 
+  it('a required: false route without a capability policy ignores the key for a signed-in caller', async () => {
+    const sideEffects: string[] = [];
+    app = Fastify();
+    const plain = defineCapability({
+      ...chargeCapability('optional', sideEffects, {
+        header: 'Idempotency-Key',
+        required: false,
+      }),
+      idempotency: undefined,
+    });
+    registerApiRoutes(app, routeConfig(), [plain], {
+      idempotencyStore: createInMemoryIdempotencyStore(),
+    });
+    await app.ready();
+    const headers = { authorization: 'Bearer ada', 'idempotency-key': 'repeat' };
+    const first = await charge(headers);
+    const second = await charge(headers);
+    // As in 0.3.1: the handler runs every time.
+    expect(first.json().data).toEqual({ chargeId: 'ch_1', amount: 10 });
+    expect(second.json().data).toEqual({ chargeId: 'ch_2', amount: 10 });
+    expect(sideEffects).toHaveLength(2);
+  });
+
+  it('a required: false route with a capability policy replays a repeated key', async () => {
+    const sideEffects = await setup('optional', {
+      api: { header: 'Idempotency-Key', required: false },
+    });
+    const headers = { authorization: 'Bearer ada', 'idempotency-key': 'repeat' };
+    const first = await charge(headers);
+    const second = await charge(headers);
+    expect(second.json().data).toEqual(first.json().data);
+    expect(sideEffects).toHaveLength(1);
+  });
+
   it('stores results under the canonical capability name, shared with other transports', async () => {
     const store = createInMemoryIdempotencyStore();
     const sideEffects = await setup('required', { store });

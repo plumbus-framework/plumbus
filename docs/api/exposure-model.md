@@ -183,9 +183,11 @@ HTTP routes share the framework idempotency mechanism with MCP and `ctx.capabili
 |---|---|---|
 | — | — | Not idempotent; the header is ignored. |
 | `{ mode, ttl? }` | — | Key from the `Idempotency-Key` header; required when `mode: 'required'`. TTL from the policy. |
-| any | `{ required, header, ttl? }` | `api.idempotency` decides the header name and requiredness. TTL from `api.idempotency.ttl`, else the policy. |
+| any | `{ required: true, header, ttl? }` | Key required, from `header`. TTL from `api.idempotency.ttl`, else the policy. Same as `@plumbus/api` 0.3.1. |
+| — | `{ required: false, header, ttl? }` | Not idempotent; the header is ignored and every request runs (same as 0.3.1). |
+| `{ mode, ttl? }` | `{ required: false, header, ttl? }` | Key optional, from `header`; the capability policy makes a sent key count. TTL from `api.idempotency.ttl`, else the policy. |
 
-With `required: true` (or `mode: 'required'`) a request without the header gets `400 validation_failed` (`Missing required header: …`). When the key is optional, a request from an authenticated caller that sends it is deduplicated and one that doesn't runs normally. (Before core 0.8.8 an `api.idempotency` with `required: false` ignored the header entirely; now a sent header is honored for authenticated callers.)
+With `required: true` (or `mode: 'required'` and no `api.idempotency`) a request without the header gets `400 validation_failed` (`Missing required header: …`). On a route where the key is optional and the capability declares a policy, a request from an authenticated caller that sends the key is deduplicated and one that doesn't runs normally. A `required: false` route on a capability **without** a policy ignores the header entirely, so clients that send it on every request see no change from 0.3.1.
 
 ### Key scoping
 
@@ -195,7 +197,7 @@ Store keys are built from the **canonical capability name**, not the HTTP `opera
 {domain}.{capabilityName}:{tenantId}:{userId}:{idempotencyKey}
 ```
 
-So the same key over HTTP and over MCP (sharing one store) refers to the same operation. Earlier `@plumbus/api` releases keyed by `operationId`; that only affected the in-memory store, whose records do not survive a restart, so no migration is needed. The same key from another user or tenant is a different store key and runs independently.
+So the same key over HTTP and over MCP (sharing one store) refers to the same operation. `@plumbus/api` 0.3.1 keyed by `operationId` and stored the canonical JSON of the payload instead of its SHA-256 hash, so entries written by 0.3.1 — in any store, including a custom durable `IdempotencyStore` — are never found again after the upgrade. A request that was in flight, or a retry of one that completed, across the upgrade runs the handler again; let in-flight retries drain before upgrading if that matters. The same key from another user or tenant is a different store key and runs independently.
 
 Reuse of a key with a different body returns `409 idempotency_conflict` (`Idempotency key reused with different input`). Keys must be 1–255 characters.
 

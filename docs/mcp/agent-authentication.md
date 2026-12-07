@@ -119,7 +119,7 @@ Behavior depends on which adapter is in effect and which transport is serving th
 
 ## OAuth access tokens (HTTP)
 
-Remote agents that obtain tokens from your identity provider can use the HTTP transport as an OAuth 2.0 protected resource: pass `oauth` to `registerMcpOnFastify` / `startHttpServer`. The server then publishes RFC 9728 metadata, answers unauthenticated requests with a `WWW-Authenticate` challenge that points to it, and refuses tokens with too few scopes with `403 insufficient_scope`. The auth adapter must verify the token audience: `createJwtAdapter` / `createOidcAdapter` with `audience` set to the `oauth.resource` URL, or a custom adapter declaring `verifiesAudience`. Registration fails otherwise. Full reference: [oauth.md](./oauth.md).
+Remote agents that obtain tokens from your identity provider can use the HTTP transport as an OAuth 2.0 protected resource: pass `oauth` to `registerMcpOnFastify` / `startHttpServer`. The server then publishes RFC 9728 metadata, answers unauthenticated requests with a `WWW-Authenticate` challenge that points to it, and refuses tokens with too few scopes with `403 insufficient_scope`. The auth adapter must verify that the token audience is exactly the MCP resource: `createJwtAdapter` / `createOidcAdapter` with `audience` set to the `oauth.resource` URL only, or a custom adapter declaring `verifiesAudience` as that URL. Registration fails otherwise, including for an adapter that also accepts other audiences. Full reference: [oauth.md](./oauth.md).
 
 The agent-map adapter (`createMcpAuthAdapter`) does not check an audience and cannot be used with `oauth`.
 

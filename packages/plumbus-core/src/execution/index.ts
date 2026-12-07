@@ -1,7 +1,7 @@
 // ── Execution Module ──
 // Capability execution pipeline: context factory, authorization (deny-by-default),
 // capability executor (validate → authorize → execute → audit), idempotent execution
-// (executeIdempotent: at most once per idempotency key), and capability registry.
+// (executeIdempotent: one run per idempotency key, replayed on retry), and capability registry.
 //
 // Key exports: executeCapability, createExecutionContext, evaluateAccess, CapabilityRegistry
 

@@ -3,7 +3,11 @@ import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { defineCapability } from '../../define/defineCapability.js';
-import { IdempotencyAbortedError, IdempotencyInProgressError } from '../../errors/index.js';
+import {
+  IdempotencyAbortedError,
+  IdempotencyConflictError,
+  IdempotencyInProgressError,
+} from '../../errors/index.js';
 import { executeIdempotent } from '../../execution/index.js';
 import { startPostgres } from '../../flows/__tests__/postgres-fixture.js';
 import { createTestContext, mockAudit } from '../../testing/index.js';
@@ -182,6 +186,25 @@ describe('createPostgresIdempotencyStore', () => {
     expect((await other.claim('k-mismatch', 'h', principal)).status).toBe('new');
   });
 
+  it('a waiter never replays the result of a different input that took the key over', async () => {
+    const holder = createPostgresIdempotencyStore(pg.db, { logger: quiet });
+    const intruder = createPostgresIdempotencyStore(pg.db, { logger: quiet });
+    // Polls slowly, so it misses the holder's short-lived record entirely.
+    const slow = createPostgresIdempotencyStore(pg.db, { pollIntervalMs: 300, logger: quiet });
+    await holder.claim('k-swap', 'h', principal);
+    const waiting = await slow.claim('k-swap', 'h', principal);
+    expect(waiting.status).toBe('in-flight');
+    // The holder's record expires quickly; another input then takes the key and completes.
+    await holder.complete('k-swap', { mine: true }, { ttlMs: 20 });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect((await intruder.claim('k-swap', 'other', principal)).status).toBe('new');
+    await intruder.complete('k-swap', { theirs: true });
+    if (waiting.status === 'in-flight') {
+      await expect(waiting.wait).rejects.toBeInstanceOf(IdempotencyConflictError);
+      await expect(waiting.wait).rejects.toMatchObject({ reason: 'payload' });
+    }
+  });
+
   it('keeps a long-running claim alive with the heartbeat', async () => {
     const holder = createPostgresIdempotencyStore(pg.db, {
       leaseMs: 120,
@@ -230,6 +253,59 @@ describe('createPostgresIdempotencyStore', () => {
 });
 
 describe('executeIdempotent with the Postgres store', () => {
+  it('the same key twice inside one transactional parent replays without waiting on the store', async () => {
+    let runs = 0;
+    const cap = defineCapability({
+      name: 'charge',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'required' },
+      input: z.object({ amount: z.number() }),
+      output: z.object({ runs: z.number() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      handler: async () => {
+        runs += 1;
+        return { runs };
+      },
+    });
+    const store = createPostgresIdempotencyStore(pg.db, { pollIntervalMs: 10, logger: quiet });
+    const ctx = createTestContext({
+      auth: { userId: 'ada', tenantId: 't1', roles: ['admin'] },
+      audit: mockAudit(),
+    });
+    const postCommit: Array<() => Promise<void>> = [];
+    // Shares a parent's transaction scope, as a nested invoke inside a transactional action does.
+    ctx.__runtime = {
+      ...ctx.__runtime,
+      transactionScope: { data: ctx.data, events: ctx.events, deferred: postCommit, rollback: [] },
+      deferredPostCommit: postCommit,
+      deferredRollback: [],
+    };
+    const call = (amount: number) =>
+      Promise.race([
+        executeIdempotent(cap, ctx, { amount }, { key: 'tx-twice', store }),
+        new Promise<never>((_resolve, reject) => {
+          setTimeout(() => reject(new Error('hung')), 2_000).unref();
+        }),
+      ]);
+    const first = await call(1);
+    const second = await call(1);
+    const other = await call(2);
+    expect(first).toMatchObject({ success: true, replayed: false, data: { runs: 1 } });
+    expect(second).toMatchObject({ success: true, replayed: true, data: { runs: 1 } });
+    expect(other.success === false && other.error.code).toBe('idempotency_conflict');
+    expect(runs).toBe(1);
+    // Commit stores the result once; afterwards the store itself replays it.
+    for (const callback of postCommit) await callback();
+    const replay = await store.claim(
+      buildIdempotencyStoreKey('billing.charge', { userId: 'ada', tenantId: 't1' }, 'tx-twice'),
+      (await pg.db.select().from(idempotencyKeysTable))[0]?.payloadHash ?? '',
+      { userId: 'ada', tenantId: 't1' },
+    );
+    expect(replay.status === 'replay' && replay.record.result).toEqual({ runs: 1 });
+  });
+
   it('runs two concurrent calls from different instances once', async () => {
     let runs = 0;
     const cap = defineCapability({

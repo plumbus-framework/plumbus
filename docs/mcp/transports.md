@@ -102,6 +102,8 @@ const config: McpServerConfig = {
 export const mcpServer = { name: 'acme-billing', title: 'Acme Billing', instructions: 'Billing tools.' };
 ```
 
+With `@plumbus/mcp` 0.7.0–0.7.1 installed (no `createMcpServerForCaller` export), `plumbus mcp serve --stdio` from core 0.8.8 falls back to `createMcpServer(config, { name, version })` + `startStdioServer({ server })`, as core 0.8.7 did: only `name` and `version` of `mcpServer` are used there. Upgrade to 0.7.2 for the rest.
+
 `plumbus dev` / `plumbus start` do not mount MCP, so they do not read it; when you mount MCP yourself with `registerMcpOnFastify`, pass `server` in the config.
 
 ## Per-caller tool lists
@@ -118,7 +120,7 @@ On stdio the caller is whatever the adapter resolves without a header (for examp
 
 Lists are a convenience, not the security boundary. Every `tools/call` reruns the access policy, so a client that cached an older list cannot use a permission that was revoked since.
 
-A call to a tool the caller cannot see — its access policy denies the caller, or `isToolAvailable` returns `false` — gets **exactly** the result of an unknown tool name: `{ "code": "not_found", "message": "Tool not found" }` with `isError: true`, by public or canonical name, on the inline and the task path. The check runs before the arguments are read, so there are no validation `issues` and no argument-size error that would reveal the tool's input fields or its existence. `maxToolInputElements` is checked after this, so only callers that can see a tool get the oversized-arguments error. (In `@plumbus/mcp` 0.7.1 and earlier, a denied call returned `forbidden` after input validation.) With `oauth` set, the HTTP-level `insufficient_scope` 403 for missing token scopes is unchanged (see [oauth.md](./oauth.md)).
+A call to a tool the caller cannot see — its access policy denies the caller, or `isToolAvailable` returns `false` — gets **exactly** the result of an unknown tool name: `{ "code": "not_found", "message": "Tool not found" }` with `isError: true`, by public or canonical name, on the inline and the task path. The check runs before the arguments are read, so there are no validation `issues` and no argument-size error that would reveal the tool's input fields or its existence. `maxToolInputElements` is checked after this, so only callers that can see a tool get the oversized-arguments error. (In `@plumbus/mcp` 0.7.1 and earlier, a denied call returned `forbidden` after input validation.) With `oauth` set, the HTTP-level `insufficient_scope` 403 is sent only for tools the caller could call once it holds the missing scopes; a tool hidden by role, tenant or `isToolAvailable` contributes no scopes, so the call gets the same `not_found` (see [oauth.md](./oauth.md#403--insufficient-scope)).
 
 ### `isToolAvailable`
 
@@ -186,7 +188,7 @@ onRoutesRegistered(async (app, routeConfig) => {
 | `requireDiscoveryAuth` | `false` | When `true`, the discovery route requires a valid Bearer token. Turn this on if the tool *list* itself is sensitive (e.g. you don't want third parties enumerating capability descriptions). |
 | `maxRequestBodySize` | unset | Bytes. When set, used as the MCP route's Fastify `bodyLimit` (413 above it) and as the SDK transport's `maxRequestBodySize`. When unset, the Fastify instance `bodyLimit` applies (Fastify default 1 MiB). |
 | `sessionIdleTimeoutMs` | unset (off) | Stateful mode only. Closes a session after this long with no request or stream open; the client then gets `404 Session not found` and re-initializes. Set it on servers reachable by many clients so abandoned sessions are released. |
-| `oauth` | unset (off) | `{ resource, authorizationServers, scopesSupported?, requiredScopes?, resourceDocumentation? }`. Makes the route an OAuth 2.0 protected resource: serves `/.well-known/oauth-protected-resource` (and the path-suffixed form), answers 401 with a `WWW-Authenticate` challenge, refuses missing scopes with `403 insufficient_scope`. Registration fails unless `authAdapter.verifiesAudience` includes `resource`. See [oauth.md](./oauth.md). |
+| `oauth` | unset (off) | `{ resource, authorizationServers, scopesSupported?, requiredScopes?, resourceDocumentation? }`. Makes the route an OAuth 2.0 protected resource: serves `/.well-known/oauth-protected-resource` (and the path-suffixed form), answers 401 with a `WWW-Authenticate` challenge, refuses missing scopes with `403 insufficient_scope`. Registration fails unless `authAdapter.verifiesAudience` is exactly `resource` (a string, or a one-element array). See [oauth.md](./oauth.md). |
 
 ### Sessions (stateful mode)
 

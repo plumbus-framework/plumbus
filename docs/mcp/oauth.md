@@ -46,11 +46,13 @@ The block is validated with Zod at registration. Scope values must be RFC 6749 s
 
 ### Audience is mandatory
 
-Without an audience check, a token your identity provider issued for some other API would be accepted here. So, when `oauth` is set, **registration fails** unless the auth adapter declares that it checks the audience and that `resource` is one of the audiences it accepts:
+Without an audience check, a token your identity provider issued for some other API would be accepted here. So, when `oauth` is set, **registration fails** unless the auth adapter declares that it checks the audience and that the **only** audience it accepts is `resource`:
 
 - `createOidcAdapter({ audience: resource, ... })` — declares it automatically.
-- `createJwtAdapter({ audience: resource, ... })` — declares it automatically. `audience` may be an array when the same adapter also serves other audiences: `audience: [resource, 'my-api']`.
-- Custom adapter — set `verifiesAudience: resource` (or an array that contains it) on the adapter object, and only if `authenticate` really rejects tokens whose `aud` does not match.
+- `createJwtAdapter({ audience: resource, ... })` — declares it automatically.
+- Custom adapter — set `verifiesAudience: resource` (or `[resource]`) on the adapter object, and only if `authenticate` really rejects tokens whose `aud` does not match.
+
+An adapter whose `verifiesAudience` lists other audiences as well (for example `audience: [resource, 'my-api']`) is refused with a structured `validation` error: it would accept a token minted for `my-api` on the MCP route. Give the MCP route a **dedicated** adapter for the MCP resource, separate from the one your other APIs use.
 
 The match is exact: `https://api.example.com/mcp` and `https://api.example.com/mcp/` are different values. Configure your authorization server to put the exact `resource` URL in `aud`. MCP clients send it as the RFC 8707 `resource` parameter on the token request.
 
@@ -88,7 +90,7 @@ Before the request is handed to the MCP SDK, the route reads the JSON-RPC body i
 - `oauth.requiredScopes`, on **every** request (including `initialize`, `tools/list`, SSE `GET`, and `DELETE`);
 - plus, for each `tools/call` in the body, the tool's `access.scopes`.
 
-A tool's scopes do not count when its policy is `public: true`, or when the caller's `userId` is listed in its `access.serviceAccounts`, because `evaluateAccess` skips the scope check in those cases too. Unknown tool names add nothing; the call later fails as `not_found`.
+A tool's scopes count only when the caller could call it once it holds them: the tool is MCP-eligible, `isToolAvailable` allows it for this caller, and its access policy passes when evaluated with the caller's identity plus the tool's scopes. So a tool's scopes do not count when its policy is `public: true` or the caller's `userId` is listed in `access.serviceAccounts` (`evaluateAccess` skips the scope check there too), nor when the caller would be refused anyway for a role, tenant, authentication, or `isToolAvailable`. Such a tool, like an unknown tool name, adds nothing; the call reaches the handler and fails as `not_found`. A 403 never reveals that a hidden tool exists or which scopes it needs.
 
 If the token lacks any of them:
 
@@ -99,7 +101,7 @@ WWW-Authenticate: Bearer error="insufficient_scope", scope="mcp:use reports:read
 
 `scope` lists **every** scope the request needs (the union, not only the missing ones), so a client can request a token that covers the whole operation. A JSON-RPC batch gets **one** 403 whose `scope` covers all of its calls.
 
-Only scopes are checked here. Roles, service accounts, and tenant scoping are checked when the call is handled, as for any other call: a caller they deny gets the same `isError` `not_found` result as an unknown tool name (see [transports.md → Per-caller tool lists](./transports.md#per-caller-tool-lists)).
+Only scopes are refused here. Roles, service accounts, tenant scoping, and `isToolAvailable` are enforced when the call is handled, as for any other call: a caller they deny gets the same `isError` `not_found` result as an unknown tool name (see [transports.md → Per-caller tool lists](./transports.md#per-caller-tool-lists)).
 
 ### Discovery document
 

@@ -63,15 +63,15 @@ export interface McpServerConfig {
   jobQueue?: EventQueue;
   /** Max elements in `tools/call` arguments (mcp 0.7.1+). Default 100 000; `Infinity` disables. */
   maxToolInputElements?: number;
-  /** Hide / refuse tools per caller after the access policy (see docs/mcp/transports.md). */
+  /** Hide / refuse tools per caller after the access policy (mcp 0.7.2+; see docs/mcp/transports.md). */
   isToolAvailable?: (cap: CapabilityContract, auth: AuthContext) => boolean | Promise<boolean>;
-  /** Store for idempotent tool calls (mcp 0.7.4+). Default: in-memory per config. */
+  /** Store for idempotent tool calls (mcp 0.7.2+). Default: in-memory per config. */
   idempotencyStore?: IdempotencyStore;
-  /** Server identity + (per-caller) instructions sent in `initialize` on every transport. */
+  /** Server identity + (per-caller) instructions sent in `initialize` on every transport (mcp 0.7.2+). */
   server?: McpServerIdentityConfig;
 }
 
-/** OAuth protected-resource settings for the HTTP transport (see docs/mcp/oauth.md). */
+/** OAuth protected-resource settings for the HTTP transport (mcp 0.7.2+; see docs/mcp/oauth.md). */
 export interface McpOAuthOptions {
   resource: string;
   authorizationServers: string[];
@@ -93,6 +93,7 @@ export declare function createMcpJobCompletionSync(
 export interface CreateMcpServerOptions {
   name?: string;
   version?: string;
+  /** mcp 0.7.2+. */
   instructions?: string;
 }
 
@@ -101,14 +102,21 @@ export declare function createMcpServer(
   options?: CreateMcpServerOptions,
 ): Server;
 
-export declare function createMcpServerForCaller(
-  config: McpServerConfig,
-  auth: AuthContext,
-  options?: CreateMcpServerOptions,
-): Promise<Server>;
+/**
+ * mcp 0.7.2+ only — `undefined` on older 0.7.x, so callers must feature-detect it
+ * (`plumbus mcp serve --stdio` falls back to `createMcpServer` + `{ server }`).
+ */
+export declare const createMcpServerForCaller:
+  | ((
+      config: McpServerConfig,
+      auth: AuthContext,
+      options?: CreateMcpServerOptions,
+    ) => Promise<Server>)
+  | undefined;
 
 // ── Transports ────────────────────────────────────────────────────────
 
+/** `{ config }` needs mcp 0.7.2+ (detect via `createMcpServerForCaller`); `{ server }` works on every 0.7.x. */
 export declare function startStdioServer(
   options: { server: Server } | { config: McpServerConfig; serverOptions?: CreateMcpServerOptions },
 ): Promise<unknown>;
@@ -120,7 +128,7 @@ export interface StartHttpServerOptions {
   mcpPath?: string;
   /** MCP route body limit and SDK transport limit, in bytes (mcp 0.7.1+). */
   maxRequestBodySize?: number;
-  /** OAuth protected-resource settings (see docs/mcp/oauth.md). */
+  /** OAuth protected-resource settings (mcp 0.7.2+; see docs/mcp/oauth.md). */
   oauth?: McpOAuthOptions;
 }
 
@@ -137,7 +145,7 @@ export interface RegisterMcpOnFastifyOptions {
   maxRequestBodySize?: number;
   /** Stateful mode: close sessions idle this long (mcp 0.7.1+). Default off. */
   sessionIdleTimeoutMs?: number;
-  /** OAuth protected-resource settings (see docs/mcp/oauth.md). */
+  /** OAuth protected-resource settings (mcp 0.7.2+; see docs/mcp/oauth.md). */
   oauth?: McpOAuthOptions;
 }
 

@@ -17,7 +17,10 @@ export interface McpServeOptions {
   host?: string;
 }
 
-async function loadMcpRuntime(): Promise<typeof import('@plumbus/mcp')> {
+type McpRuntime = typeof import('@plumbus/mcp');
+type McpServerConfig = import('@plumbus/mcp').McpServerConfig;
+
+async function loadMcpRuntime(): Promise<McpRuntime> {
   try {
     return await import('@plumbus/mcp');
   } catch {
@@ -27,6 +30,28 @@ async function loadMcpRuntime(): Promise<typeof import('@plumbus/mcp')> {
     console.error('');
     process.exit(1);
   }
+}
+
+/**
+ * Start the stdio transport on whichever `@plumbus/mcp` is installed. mcp 0.7.2+
+ * exports `createMcpServerForCaller` and builds the server from `config` for the stdio
+ * principal; older 0.7.x only accepts a prebuilt `{ server }`, so build one with
+ * `createMcpServer` as core 0.8.7 did.
+ */
+export async function startMcpStdio(
+  runtime: Pick<McpRuntime, 'createMcpServer' | 'createMcpServerForCaller' | 'startStdioServer'>,
+  config: McpServerConfig,
+): Promise<unknown> {
+  if (typeof runtime.createMcpServerForCaller === 'function') {
+    // Built from the config so per-caller instructions resolve for the stdio principal.
+    return runtime.startStdioServer({ config });
+  }
+  const identity = config.server;
+  const server = runtime.createMcpServer(config, {
+    ...(identity?.name !== undefined ? { name: identity.name } : {}),
+    ...(identity?.version !== undefined ? { version: identity.version } : {}),
+  });
+  return runtime.startStdioServer({ server });
 }
 
 export function registerMcpCommand(program: Command): void {
@@ -53,9 +78,9 @@ export function registerMcpCommand(program: Command): void {
         info(`Exposing ${exposed.length} MCP tool(s)`);
       }
 
-      const { startStdioServer, startHttpServer } = await loadMcpRuntime();
+      const runtime = await loadMcpRuntime();
 
-      const mcpConfig = {
+      const mcpConfig: McpServerConfig = {
         registry: ctx.capabilities,
         db: ctx.db,
         authAdapter: ctx.routeConfig.authAdapter,
@@ -72,8 +97,7 @@ export function registerMcpCommand(program: Command): void {
 
       if (useStdio) {
         info('MCP stdio server running (PLUMBUS_MCP_TOKEN / Bearer for auth)');
-        // Built from the config so per-caller instructions resolve for the stdio principal.
-        await startStdioServer({ config: mcpConfig });
+        await startMcpStdio(runtime, mcpConfig);
         process.on('SIGINT', () => {
           void shutdown().then(() => process.exit(0));
         });
@@ -83,7 +107,8 @@ export function registerMcpCommand(program: Command): void {
       if (useHttp) {
         const port = parseInt(opts.port ?? '3001', 10);
         const host = opts.host ?? '0.0.0.0';
-        const { close } = await startHttpServer({
+        // `config` is accepted by every 0.7.x; older lines ignore fields they don't know.
+        const { close } = await runtime.startHttpServer({
           config: mcpConfig,
           port,
           host,

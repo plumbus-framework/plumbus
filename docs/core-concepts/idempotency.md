@@ -41,7 +41,7 @@ The policy is validated with Zod and deeply frozen like the rest of the contract
 `executeIdempotent(capability, ctx, input, { key, store, ttlMs? })` (exported from `@plumbus/core`) wraps `executeCapability`. Every transport goes through it.
 
 1. **Input validation and access** run first. Invalid input or a denied caller never touches the store, and a stored result is never replayed to a caller who has since lost access.
-2. **Anonymous callers** cannot use keys (`UnauthorizedError`, HTTP `401`): a key must be scoped to someone. Over HTTP, a route whose key is optional ignores an anonymous caller's key and runs the call normally instead (see [API exposure model](../api/exposure-model.md#anonymous-guard)).
+2. **Anonymous callers** cannot hold keys, because a key must be scoped to someone. When the capability's policy is `mode: 'required'` (or, over HTTP, the route requires a key), an anonymous call with a key is refused (`UnauthorizedError`, HTTP `401`, MCP `isError` `unauthorized`). Otherwise — `mode: 'optional'`, or a nested `ctx.capabilities.invoke` of a capability without a policy — the key is ignored and the call runs normally on every transport (see [API exposure model](../api/exposure-model.md#anonymous-guard)).
 3. **Claim.** The store key combines the canonical capability name, the tenant ID, the user ID and the caller's key: `billing.chargeCard:<tenantId>:<userId>:<key>`. The input is hashed (SHA-256 of canonical JSON, object key order ignored). Values JSON cannot represent are tagged so they still count: a `Date` hashes as `{ "$date": "<ISO>" }` (`null` for an invalid date), a `bigint` as `{ "$bigint": "123" }`, a `Map` or `Set` as its sorted entries, `NaN`/`Infinity` as `{ "$number": … }`; plain-object keys starting with `$` are escaped, so tagged values never collide with plain data. Other class instances hash through `toJSON()` when they have one. An input that cannot be hashed (a circular reference) fails with a `validation` error before the store is touched; `executeIdempotent` never throws for it.
 4. The claim returns one of:
 
@@ -49,7 +49,7 @@ The policy is validated with Zod and deeply frozen like the rest of the contract
 |---|---|
 | `new` | The capability runs. A **successful** result is stored; a failure is not stored and the claim is released, so a retry runs again. The claim carries a `leaseToken` that `complete`/`abort` pass back, so only this claim's holder can store or release it. |
 | `replay` | The stored result is returned (`replayed: true`) and an audit record is written with `idempotentReplay: true`. |
-| `in-flight` | Another call with the key is running: wait for it and return its result. If it fails, the waiter gets a retryable `IdempotencyAbortedError`. |
+| `in-flight` | Another call with the key is running: wait for it and return its result. If it fails, the waiter gets a retryable `IdempotencyAbortedError`. If, while it waits, the key ends up holding the result of a different input or principal (the claim expired and was taken over), the waiter gets `IdempotencyConflictError` instead of that result. |
 | `conflict` | Same key, different input: `IdempotencyConflictError`, code `idempotency_conflict`, HTTP `409`. |
 
 The same key from **another user or tenant** never collides — it is a different store key and runs independently. Keys longer than 255 characters or empty are refused as validation errors.
@@ -73,7 +73,7 @@ The original call writes the usual capability audit row. Each replay writes anot
 
 | Transport | Key source | Notes |
 |---|---|---|
-| HTTP (`@plumbus/api`) | `Idempotency-Key` header | `api.idempotency` (inline or manifest) overrides the header name and requiredness. See [API exposure model](../api/exposure-model.md#idempotency). |
+| HTTP (`@plumbus/api`) | `Idempotency-Key` header | `api.idempotency` (inline or manifest) overrides the header name and requiredness. A `required: false` route ignores the key (as in `@plumbus/api` 0.3.1) unless the capability declares an `idempotency` policy. See [API exposure model](../api/exposure-model.md#idempotency). |
 | MCP (`@plumbus/mcp`) | `params._meta["dev.plumbus/idempotency-key"]`, else the injected `idempotencyKey` argument | The argument is added to the tool's `inputSchema` and removed before validation and hashing. See [Expose a capability via MCP](../mcp/expose-a-capability.md#idempotent-tools-safe-retries). |
 | In-process | `ctx.capabilities.invoke(name, input, { idempotencyKey })` | Uses the store from the context dependencies. See [Execution context](../sdk-reference/execution-context.md#ctxcapabilities). |
 
@@ -119,7 +119,7 @@ How it works:
 - **Claim:** `INSERT … ON CONFLICT (store_key) DO NOTHING`, then read the row.
 - **Lease:** the holder's row has `lease_expires_at`, refreshed by a heartbeat while the capability runs (`leaseMs`, default 30 s; `heartbeatMs`, default a third of that). If the holding process crashes, the lease expires and the next claim with the **same principal and input** **takes over** the key. A different input or principal is a `conflict`, never a takeover.
 - **Lease token:** each claim gets its own `lease_token`. `complete` and `abort` only act on the row whose token matches (`WHERE store_key = … AND lease_token = …`), so a holder whose claim was taken over — in another process or the same one — cannot release or overwrite the new owner's claim. A stale `complete` stores nothing and logs a warning.
-- **Waiting:** a duplicate on another instance polls with exponential backoff (`pollIntervalMs` 50 ms doubling to `maxPollIntervalMs` 1 s) for up to `waitTimeoutMs` (default 30 s), then gets a retryable `IdempotencyInProgressError`. A waiter that sees the holder's lease expire gets `IdempotencyAbortedError`.
+- **Waiting:** a duplicate on another instance polls with exponential backoff (`pollIntervalMs` 50 ms doubling to `maxPollIntervalMs` 1 s) for up to `waitTimeoutMs` (default 30 s), then gets a retryable `IdempotencyInProgressError`. A waiter that sees the holder's lease expire gets `IdempotencyAbortedError`. Every row a waiter reads is checked against its own principal and input hash; a row now owned by another input or principal (its record expired between polls and another call took the key) is an `IdempotencyConflictError`, never a replay.
 - **Size cap:** results larger than `maxResultBytes` (default 256 KiB of JSON) are returned to the caller but not stored, and the claim is released (a warning is logged). A retry of that operation runs again.
 - **TTL:** completed rows replay until `expires_at` (`ttl`, else `defaultTtlMs`, 24h). An expired row is replaced by the next claim of its key; `sweepExpiredIdempotencyKeys(db)` deletes expired rows (and in-flight rows whose lease expired) in bulk and returns the count. Run it periodically, for example from a scheduled flow or a cron job — the worker has no built-in maintenance hook for it.
 
@@ -132,8 +132,11 @@ What happens to a nested keyed result depends on whether the nested capability r
 - **Shares the parent's transaction** (an `action` or `eventHandler` without `effects.external` or `effects.ai`): the result is stored only **after the parent commits**. If the parent rolls back, the claim is released, so a retry of the whole operation runs the nested capability again instead of replaying a result whose writes were rolled back.
 - **Runs outside it** (it declares `effects.external` or `effects.ai`, or is a `query`): its effects already happened and a rollback cannot undo them, so the result is stored **as soon as it succeeds**. A retry of the parent with the same key replays it instead of, for example, charging the card again.
 
+The same key used **twice inside one transaction** (sequentially or concurrently, for a nested capability that shares the transaction) is answered without the store, whose claim stays open until commit: the same input returns the first call's result (`replayed: true`) and runs the capability once; a different input is an `idempotency_conflict`. The pending results are dropped when the transaction commits or rolls back.
+
 ## Limitations
 
+- **Not exactly-once.** A key makes a retry return the stored result; it does not make the handler's work and the stored result one atomic step. If the process crashes after the handler's work is committed but before the result is saved, the claim's lease expires and a retry runs the handler again. Handlers with external effects (payments, e-mail, third-party APIs) should also pass their own idempotency key downstream — for example derive one from the operation and pass it as Stripe's `idempotencyKey` — so a rerun is deduplicated by the provider too.
 - **MCP tasks:** the task-augmented path for `kind: 'job'` tools (`params._meta.taskMetadata`) strips the key and enforces `mode: 'required'` but does not deduplicate; the inline path does. See [MCP tasks](../mcp/tasks-and-jobs.md).
 - Only successful results are stored. A failure followed by a retry runs again — intended, so transient failures can be retried.
 - Results over the durable store's size cap are not deduplicated.

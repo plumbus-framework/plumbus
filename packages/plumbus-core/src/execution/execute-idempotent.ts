@@ -14,9 +14,10 @@ import {
   type IdempotencyStore,
   isAnonymousIdempotencyPrincipal,
   parseIdempotencyTtl,
+  principalsMatch,
 } from '../idempotency/index.js';
 import type { CapabilityContract } from '../types/capability.js';
-import type { ExecutionContext } from '../types/context.js';
+import type { ExecutionContext, PendingIdempotentCall } from '../types/context.js';
 import { evaluateAccess } from './authorization.js';
 import { getCanonicalCapabilityName } from './canonical-name.js';
 import {
@@ -58,7 +59,7 @@ async function replay<T>(
   ctx: ExecutionContext,
   capability: CapabilityContract,
   canonicalName: string,
-  record: IdempotencyRecord,
+  record: Pick<IdempotencyRecord, 'result' | 'correlationId'>,
 ): Promise<IdempotentCapabilityResult<T>> {
   const current = ctx.__runtime?.correlationId;
   const original = record.correlationId ?? current;
@@ -72,6 +73,8 @@ async function replay<T>(
   });
   return { success: true, data: record.result as T, replayed: true };
 }
+
+type PendingOutcome = Awaited<PendingIdempotentCall['result']>;
 
 /**
  * @internal Shared by {@link executeIdempotent} and nested `ctx.capabilities.invoke`.
@@ -110,11 +113,17 @@ export async function runIdempotent<T>(
     tenantId: ctx.auth.tenantId,
   };
   if (isAnonymousIdempotencyPrincipal(principal)) {
-    return failure(
-      new UnauthorizedError('Idempotency keys require an authenticated caller', {
-        capability: canonicalName,
-      }),
-    );
+    // Keys are scoped to a principal, so an anonymous caller cannot have one. A capability
+    // that requires keys refuses the call; otherwise the key is ignored, as over HTTP.
+    if (capability.idempotency?.mode === 'required') {
+      return failure(
+        new UnauthorizedError('Idempotency keys require an authenticated caller', {
+          capability: canonicalName,
+        }),
+      );
+    }
+    const result = await execute(ctx);
+    return result.success ? { ...result, replayed: false } : result;
   }
 
   const storeKey = buildIdempotencyStoreKey(canonicalName, principal, key);
@@ -130,12 +139,75 @@ export async function runIdempotent<T>(
     );
   }
   const ttlMs = options.ttlMs ?? capabilityIdempotencyTtlMs(capability);
-  const claim = await store.claim(
-    storeKey,
-    payloadHash,
-    principal,
-    ttlMs !== undefined ? { ttlMs } : undefined,
-  );
+
+  // Nested inside a transactional parent and sharing its transaction scope: the child's writes
+  // only stand once the parent commits, so the result is stored on commit and the claim is
+  // released on rollback. A child that does not share the scope (it declares external or AI
+  // effects, or is not an action/event handler) has already done its work for good, so its
+  // result is stored now: a parent rollback must not let a retry run those effects again.
+  const sharedScope = ctx.__runtime?.transactionScope;
+  const postCommit = sharedScope ? ctx.__runtime?.deferredPostCommit : undefined;
+  const onRollback = sharedScope ? ctx.__runtime?.deferredRollback : undefined;
+  let deferred:
+    | {
+        postCommit: Array<() => Promise<void>>;
+        onRollback: Array<() => Promise<void>>;
+        pendingCalls: Map<string, PendingIdempotentCall>;
+      }
+    | undefined;
+  if (sharedScope !== undefined && postCommit !== undefined && onRollback !== undefined) {
+    // Custom transaction runners may not create the map; the built-in one clears it on commit.
+    sharedScope.pendingIdempotency ??= new Map();
+    deferred = { postCommit, onRollback, pendingCalls: sharedScope.pendingIdempotency };
+  }
+
+  // The same key earlier in this transaction: the store holds that call's claim open until
+  // commit, so waiting on the store would never end. Answer from the pending call instead.
+  for (let pending = deferred?.pendingCalls.get(storeKey); pending !== undefined; ) {
+    if (!principalsMatch(pending.principal, principal)) {
+      return failure(new IdempotencyConflictError('principal', { capability: canonicalName }));
+    }
+    if (pending.payloadHash !== payloadHash) {
+      return failure(new IdempotencyConflictError('payload', { capability: canonicalName }));
+    }
+    const outcome = await pending.result;
+    if (outcome.status === 'completed') {
+      return replay(ctx, capability, canonicalName, outcome);
+    }
+    if (outcome.status === 'failed') {
+      return failure(new IdempotencyAbortedError({ capability: canonicalName }));
+    }
+    // `released`: the earlier call never ran here (the store answered it); ask the store too.
+    pending = deferred?.pendingCalls.get(storeKey);
+  }
+
+  // Registered before the claim (no await in between), so a concurrent repeat in this
+  // transaction waits for this call instead of for the store's claim.
+  let settle: (outcome: PendingOutcome) => void = () => {};
+  if (deferred !== undefined) {
+    const outcome = new Promise<PendingOutcome>((resolve) => {
+      settle = resolve;
+    });
+    deferred.pendingCalls.set(storeKey, { payloadHash, principal, result: outcome });
+  }
+  const release = (outcome: PendingOutcome): void => {
+    deferred?.pendingCalls.delete(storeKey);
+    settle(outcome);
+  };
+
+  let claim: Awaited<ReturnType<IdempotencyStore['claim']>>;
+  try {
+    claim = await store.claim(
+      storeKey,
+      payloadHash,
+      principal,
+      ttlMs !== undefined ? { ttlMs } : undefined,
+    );
+  } catch (err) {
+    release({ status: 'released' });
+    throw err;
+  }
+  if (claim.status !== 'new') release({ status: 'released' });
 
   if (claim.status === 'replay') {
     return replay(ctx, capability, canonicalName, claim.record);
@@ -167,10 +239,12 @@ export async function runIdempotent<T>(
   try {
     result = await execute(execCtx);
   } catch (err) {
+    release({ status: 'failed' });
     await abort();
     throw err;
   }
   if (!result.success) {
+    release({ status: 'failed' });
     await abort();
     return result;
   }
@@ -181,17 +255,20 @@ export async function runIdempotent<T>(
       correlationId,
       ...lease,
     });
-  // Nested inside a transactional parent and sharing its transaction scope: the child's writes
-  // only stand once the parent commits, so the result is stored on commit and the claim is
-  // released on rollback. A child that does not share the scope (it declares external or AI
-  // effects, or is not an action/event handler) has already done its work for good, so its
-  // result is stored now: a parent rollback must not let a retry run those effects again.
-  const sharedScope = ctx.__runtime?.transactionScope;
-  const postCommit = sharedScope ? ctx.__runtime?.deferredPostCommit : undefined;
-  const onRollback = sharedScope ? ctx.__runtime?.deferredRollback : undefined;
-  if (postCommit && onRollback) {
-    postCommit.push(complete);
-    onRollback.push(abort);
+  if (deferred !== undefined) {
+    settle({ status: 'completed', result: result.data, correlationId });
+    // The pending entry answers repeats until the transaction ends; then the store does.
+    deferred.postCommit.push(async () => {
+      try {
+        await complete();
+      } finally {
+        deferred.pendingCalls.delete(storeKey);
+      }
+    });
+    deferred.onRollback.push(async () => {
+      deferred.pendingCalls.delete(storeKey);
+      await abort();
+    });
   } else {
     await complete();
   }
@@ -199,7 +276,7 @@ export async function runIdempotent<T>(
 }
 
 /**
- * Run a capability at most once per idempotency key.
+ * Run a capability once per idempotency key, and return the stored result on a retry.
  *
  * The key is scoped to the canonical capability name, tenant and user. The first call claims
  * it, runs `executeCapability`, and stores a successful result (failures are not stored and
@@ -208,7 +285,14 @@ export async function runIdempotent<T>(
  * A concurrent repeat waits for the first call. The same key with a different input fails
  * with `IdempotencyConflictError` (`idempotency_conflict`, HTTP 409). If the first call fails
  * while a repeat waits, the repeat gets a retryable `IdempotencyAbortedError`.
- * Anonymous callers cannot use keys (`UnauthorizedError`).
+ *
+ * This is not an exactly-once guarantee. If the process dies after the handler's work is
+ * committed but before the result is stored, the claim's lease expires and a retry runs the
+ * handler again. Handlers with external effects (payments, e-mail, third-party APIs) should
+ * also pass their own idempotency key downstream (for example Stripe's `idempotencyKey`).
+ *
+ * Anonymous callers cannot hold keys: when the capability's policy is `required` the call
+ * fails with `UnauthorizedError`; otherwise the key is ignored and the call runs normally.
  */
 export async function executeIdempotent<TInput extends z.ZodTypeAny, TOutput extends z.ZodTypeAny>(
   capability: CapabilityContract<TInput, TOutput>,

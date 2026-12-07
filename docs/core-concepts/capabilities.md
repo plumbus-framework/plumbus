@@ -180,7 +180,7 @@ Capabilities may **not** import and call another capability's handler directly. 
 - **Nested events:** when a callee emits via `ctx.events.emit()`, the outbox envelope's `causationId` is set to the caller's canonical capability name (or the executing capability when not nested).
 - **Nested audit:** success audit rows for nested `ctx.capabilities.invoke` calls include a `caller` field with the invoking capability's canonical name.
 - **Job capabilities** cannot be invoked synchronously — use job dispatch, flows, or events. Flow `capability` steps reject `kind: 'job'` targets at runtime.
-- **Idempotent nested calls:** `ctx.capabilities.invoke(name, input, { idempotencyKey })` runs the target at most once per key, using the `idempotencyStore` from the context dependencies (a key without a configured store throws `IdempotencyConfigError`). See [Idempotency](./idempotency.md).
+- **Idempotent nested calls:** `ctx.capabilities.invoke(name, input, { idempotencyKey })` runs the target once per key and replays its stored result on a retry, using the `idempotencyStore` from the context dependencies (a key without a configured store throws `IdempotencyConfigError`). See [Idempotency](./idempotency.md).
 - **Flows remain preferred** for multi-step orchestration. Use `ctx.capabilities.invoke` when you need a callee's result in the same execution path.
 
 ```typescript

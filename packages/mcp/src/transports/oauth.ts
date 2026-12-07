@@ -1,7 +1,9 @@
-import type { AuthAdapter, AuthContext, CapabilityRegistry } from '@plumbus/core';
+import { type AuthAdapter, type AuthContext, evaluateAccess } from '@plumbus/core';
 import { createErrorService } from '@plumbus/core/errors';
 import { resolveMcpToolCapability } from '@plumbus/core/mcp';
 import { z } from '@plumbus/core/zod';
+import { isToolAvailableFor } from '../tool-visibility.js';
+import type { McpServerConfig } from '../types.js';
 
 /**
  * OAuth 2.0 protected-resource settings for the Streamable HTTP transport
@@ -12,7 +14,8 @@ export interface McpOAuthOptions {
   /**
    * Canonical URL of this MCP server as clients address it (for example
    * `https://api.example.com/mcp`). Tokens must be issued for this audience: the
-   * auth adapter's `verifiesAudience` must include it.
+   * auth adapter's `verifiesAudience` must be exactly this URL (a string, or a
+   * one-element array), so tokens minted for other APIs are refused.
    */
   resource: string;
   /** Issuer URLs of the authorization servers that issue tokens for this resource. */
@@ -89,11 +92,13 @@ export function resolveMcpOAuth(
   const declared = authAdapter.verifiesAudience;
   const audiences: readonly string[] =
     declared === undefined ? [] : typeof declared === 'string' ? [declared] : declared;
-  if (!audiences.includes(options.resource)) {
+  // An adapter that also accepts other audiences would accept tokens minted for other APIs.
+  if (audiences.length !== 1 || audiences[0] !== options.resource) {
     throw createErrorService().validation(
-      'MCP oauth requires an auth adapter that verifies the token audience: set `audience` to ' +
-        'the oauth `resource` URL on createJwtAdapter / createOidcAdapter, or declare ' +
-        '`verifiesAudience` on a custom adapter that checks it',
+      'MCP oauth requires a dedicated auth adapter that verifies the token audience is exactly ' +
+        'the MCP resource: set `audience` to the oauth `resource` URL (only that URL) on ' +
+        'createJwtAdapter / createOidcAdapter, or declare `verifiesAudience` as that URL on a ' +
+        'custom adapter that checks it. An adapter shared with other APIs cannot be used.',
       { resource: options.resource, verifiesAudience: [...audiences] },
     );
   }
@@ -150,34 +155,51 @@ const toolsCallMessage = z.object({
   params: z.object({ name: z.string() }).passthrough(),
 });
 
-/** Scopes a tool's access policy demands of this caller (none for public / listed service accounts). */
-function toolScopes(registry: CapabilityRegistry, name: string, auth: AuthContext): string[] {
+/**
+ * Scopes a tool demands of this caller, counted only when the caller could otherwise
+ * call it: the tool is MCP-eligible, `isToolAvailable` allows it, and the access policy
+ * passes once the tool's scopes are granted (a caller that already holds them gets them
+ * listed in the challenge but not missing). Anything else (unknown, hidden by role,
+ * tenant or availability, public, service account) contributes nothing, so a hidden tool
+ * reaches the same `not_found` answer as an unknown one instead of revealing its scopes.
+ */
+async function toolScopes(
+  config: Pick<McpServerConfig, 'registry' | 'isToolAvailable'>,
+  name: string,
+  auth: AuthContext,
+): Promise<readonly string[]> {
   // Public `mcp.name` or canonical name, resolved exactly as tools/call resolves it.
-  const cap = resolveMcpToolCapability(registry, name);
-  if (!cap) return [];
-  const policy = cap.access;
-  if (!policy || policy.public) return [];
-  if (auth.userId !== undefined && policy.serviceAccounts?.includes(auth.userId)) return [];
-  return policy.scopes ?? [];
+  const cap = resolveMcpToolCapability(config.registry, name);
+  const scopes = cap?.access?.scopes ?? [];
+  if (!cap || scopes.length === 0) return [];
+  // Public and listed service accounts pass without scopes: nothing to ask for.
+  if (evaluateAccess(cap.access, { ...auth, scopes: [] }).allowed) return [];
+  const granted: AuthContext = { ...auth, scopes: [...new Set([...auth.scopes, ...scopes])] };
+  if (!evaluateAccess(cap.access, granted).allowed) return [];
+  if (!(await isToolAvailableFor(config, cap, auth))) return [];
+  return scopes;
 }
 
 /**
  * Scopes one HTTP request needs: `requiredScopes` plus, for each JSON-RPC
- * `tools/call` in the body (single message or batch), the tool policy's scopes.
- * Returns the union when the caller lacks any of them, else `undefined`.
+ * `tools/call` in the body (single message or batch), the scopes of a tool the caller
+ * may call once it holds them (see `toolScopes`). Returns the union when the caller lacks any of
+ * them, else `undefined`.
  */
-export function missingScopeRequirement(
+export async function missingScopeRequirement(
   oauth: ResolvedMcpOAuth,
-  registry: CapabilityRegistry,
+  config: Pick<McpServerConfig, 'registry' | 'isToolAvailable'>,
   body: unknown,
   auth: AuthContext,
-): string[] | undefined {
+): Promise<string[] | undefined> {
   const required = new Set(oauth.requiredScopes);
   const messages = Array.isArray(body) ? body : [body];
   for (const message of messages) {
     const parsed = toolsCallMessage.safeParse(message);
     if (!parsed.success) continue;
-    for (const scope of toolScopes(registry, parsed.data.params.name, auth)) required.add(scope);
+    for (const scope of await toolScopes(config, parsed.data.params.name, auth)) {
+      required.add(scope);
+    }
   }
   const all = [...required];
   return all.some((scope) => !auth.scopes.includes(scope)) ? all : undefined;

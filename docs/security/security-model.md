@@ -131,7 +131,7 @@ const adapter = createJwtAdapter({
 
 `AuthAdapter` has an optional readonly `verifiesAudience?: string | readonly string[]`. It declares the audience value(s) the adapter requires in every accepted token. `createJwtAdapter` sets it (as an array) when `audience` is configured, and `createOidcAdapter` always sets it to its `audience`. A custom adapter should set it only when its `authenticate` really rejects tokens for any other audience.
 
-Consumers that must not accept tokens minted for another service read the marker at startup. `@plumbus/mcp` with `oauth` configured refuses to register unless `verifiesAudience` includes the OAuth `resource` URL (see [MCP OAuth](../mcp/oauth.md)).
+Consumers that must not accept tokens minted for another service read the marker at startup. `@plumbus/mcp` with `oauth` configured refuses to register unless `verifiesAudience` is exactly the OAuth `resource` URL — a string, or a one-element array; an adapter that also accepts other audiences is refused (see [MCP OAuth](../mcp/oauth.md)).
 
 ### Custom Claim Mapping
 

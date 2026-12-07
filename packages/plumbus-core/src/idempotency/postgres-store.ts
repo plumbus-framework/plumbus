@@ -1,7 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { and, eq, isNull, lt, or } from 'drizzle-orm';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
-import { IdempotencyAbortedError, IdempotencyInProgressError } from '../errors/index.js';
+import {
+  IdempotencyAbortedError,
+  IdempotencyConflictError,
+  IdempotencyInProgressError,
+} from '../errors/index.js';
 import { idempotencyKeysTable } from './entity.js';
 import type {
   IdempotencyClaimResult,
@@ -241,7 +245,11 @@ export function createPostgresIdempotencyStore(
     return updated.length > 0;
   }
 
-  async function waitFor(key: string): Promise<IdempotencyRecord> {
+  async function waitFor(
+    key: string,
+    payloadHash: string,
+    principal: IdempotencyPrincipal,
+  ): Promise<IdempotencyRecord> {
     const deadline = Date.now() + waitTimeoutMs;
     let delay = pollIntervalMs;
     for (;;) {
@@ -250,6 +258,14 @@ export function createPostgresIdempotencyStore(
       const row = await readRow(key);
       if (row === undefined) {
         throw new IdempotencyAbortedError();
+      }
+      // The claim this waiter matched may have expired and been taken over by another call
+      // (another input after its own record expired): never hand that call's result back.
+      if (!samePrincipal(row, principal)) {
+        throw new IdempotencyConflictError('principal');
+      }
+      if (row.payloadHash !== payloadHash) {
+        throw new IdempotencyConflictError('payload');
       }
       if (row.status === 'completed') {
         return toRecord(row);
@@ -302,7 +318,7 @@ export function createPostgresIdempotencyStore(
           }
           continue;
         }
-        const wait = waitFor(key);
+        const wait = waitFor(key, payloadHash, principal);
         void wait.catch(() => {
           /* the caller attaches its own handler */
         });
