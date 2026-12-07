@@ -28,6 +28,8 @@ After authentication, `evaluateAccess()` runs as for HTTP:
 
 Deny-by-default: no matching policy → 403 at `tools/call`.
 
+The same evaluation filters `tools/list` and the authenticated discovery document: each caller sees only the tools its policy allows (and that `isToolAvailable` keeps). An agent without a tenant does not see tenant-scoped tools. `tools/call` still rechecks every call. See [transports.md → Per-caller tool lists](./transports.md#per-caller-tool-lists).
+
 **Task requests re-authenticate.** `tasks/get`, `tasks/result`, `tasks/cancel`, and `tasks/list` independently authenticate the caller (same Bearer-token lookup) and additionally enforce task ownership: the caller's `userId` must equal `task.userId`, and tenant isolation applies normally. A leaked token grants only the task scope of the original caller.
 
 ## Tenant-scoped tools and tenanted agents
@@ -46,7 +48,7 @@ MCP follows the same per-capability rule as the HTTP route generator: when a cap
 
 | Transport | Token source |
 |-----------|----------------|
-| HTTP (Streamable MCP) | `Authorization: Bearer <token>` |
+| HTTP (Streamable MCP) | `Authorization: Bearer <token>` (opaque agent key, JWT, or an OAuth access token — see [oauth.md](./oauth.md)) |
 | stdio | `PLUMBUS_MCP_TOKEN` environment variable |
 
 Both paths use the same lookup table: `PlumbusConfig.mcp.agents`.
@@ -115,6 +117,12 @@ Behavior depends on which adapter is in effect and which transport is serving th
 
 **Deploy with explicit credentials for any production-shaped surface.** Anonymous startup is for local development only. `plumbus doctor` **fails** on any capability with both `exposeAs: ['mcp']` and `access.public: true` — including read-only tools.
 
+## OAuth access tokens (HTTP)
+
+Remote agents that obtain tokens from your identity provider can use the HTTP transport as an OAuth 2.0 protected resource: pass `oauth` to `registerMcpOnFastify` / `startHttpServer`. The server then publishes RFC 9728 metadata, answers unauthenticated requests with a `WWW-Authenticate` challenge that points to it, and refuses tokens with too few scopes with `403 insufficient_scope`. The auth adapter must verify the token audience: `createJwtAdapter` / `createOidcAdapter` with `audience` set to the `oauth.resource` URL, or a custom adapter declaring `verifiesAudience`. Registration fails otherwise. Full reference: [oauth.md](./oauth.md).
+
+The agent-map adapter (`createMcpAuthAdapter`) does not check an audience and cannot be used with `oauth`.
+
 ## Audit
 
 Capability audit entries for MCP invocations should record:
@@ -142,9 +150,8 @@ Do not reuse one `ExecutionContext` across concurrent tool calls. The shared `db
 
 ## Out of scope (v1)
 
-- OAuth MCP authorization server
+- OAuth authorization server inside Plumbus (Plumbus is the protected resource; your identity provider issues tokens — see [oauth.md](./oauth.md))
 - Per-tenant agent registration UI
 - Agent-specific rate limits
-- Scope-filtered `tools/list` (listing is full manifest; access enforced at `tools/call`)
 
 An explicitly supplied invalid Authorization header never falls back to `PLUMBUS_MCP_TOKEN`. Environment-token fallback is for stdio calls with no header. HTTP transport requests must carry explicit credentials even when the server process has an environment token configured.

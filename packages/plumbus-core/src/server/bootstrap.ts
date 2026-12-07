@@ -21,6 +21,7 @@ import { logHookError } from '../errors/hook-log.js';
 import type { AuthAdapter } from '../auth/adapter.js';
 import { createJwtAdapter } from '../auth/adapter.js';
 import type { HttpAuthenticationRuntime } from './authentication-runtime.js';
+import type { IdempotencyStore } from '../idempotency/index.js';
 import type { EntityRegistry } from '../data/registry.js';
 import type { ConsumerRegistry } from '../events/consumer-registry.js';
 import type { EventQueue } from '../events/queue.js';
@@ -82,6 +83,13 @@ export interface ServerConfig {
   authAdapter?: AuthAdapter;
   /** Optional session/OIDC authentication runtime, e.g. from @plumbus/auth */
   authenticationRuntime?: HttpAuthenticationRuntime;
+  /**
+   * Idempotency store for `ctx.capabilities.invoke(name, input, { idempotencyKey })` in
+   * request handlers (e.g. `createPostgresIdempotencyStore(db)`). Without one, passing a key
+   * throws `IdempotencyConfigError`. Pass the same store to `registerApiRoutes` and the MCP
+   * server so a key is honored across transports.
+   */
+  idempotencyStore?: IdempotencyStore;
   /** Optional custom logger */
   logger?: LoggerService;
   /** Fastify listen host (default: "0.0.0.0") */
@@ -438,6 +446,9 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
           config: config as unknown as Record<string, unknown>,
           translations: createTranslationService(translationRegistry, locale),
           invocationEmitScope,
+          ...(serverConfig.idempotencyStore
+            ? { idempotencyStore: serverConfig.idempotencyStore }
+            : {}),
           ...capRuntime,
         },
       );

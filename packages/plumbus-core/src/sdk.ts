@@ -199,6 +199,11 @@ export {
   EncryptionConfigError,
   EncryptionPayloadError,
   FlowCancelledError,
+  IdempotencyAbortedError,
+  IdempotencyConfigError,
+  IdempotencyConflictError,
+  IdempotencyInProgressError,
+  McpToolNameConflictError,
   LeaseLostError,
   PlumbusError,
   UnauthorizedError,
@@ -235,16 +240,21 @@ export type {
   CapabilityErrorInfo,
   CapabilityResult,
   ContextDependencies,
+  ExecuteIdempotentOptions,
   ExecutionFailure,
   ExecutionResult,
+  IdempotentCapabilityResult,
 } from './execution/index.js';
 // ── Execution Engine ──
 export {
   buildCapabilityRuntimeDeps,
   CapabilityRegistry,
+  capabilityIdempotencyTtlMs,
   createExecutionContext,
   evaluateAccess,
   executeCapability,
+  executeIdempotent,
+  MAX_IDEMPOTENCY_KEY_LENGTH,
   getCanonicalCapabilityName,
   isCanonicalCapabilityName,
 } from './execution/index.js';
@@ -252,6 +262,38 @@ export type {
   DependencyViolationMetadata,
   DependencyViolationReason,
 } from './execution/index.js';
+export type {
+  IdempotencyAbortOptions,
+  IdempotencyClaimResult,
+  IdempotencyCompleteOptions,
+  IdempotencyPrincipal,
+  IdempotencyRecord,
+  IdempotencyStore,
+  IdempotencyStoreOptions,
+  InMemoryIdempotencyStoreOptions,
+  PostgresIdempotencyStoreOptions,
+} from './idempotency/index.js';
+// ── Idempotency (safe retries on every transport) ──
+export {
+  buildIdempotencyStoreKey,
+  canonicalIdempotencyJson,
+  createInMemoryIdempotencyStore,
+  createPostgresIdempotencyStore,
+  DEFAULT_IDEMPOTENCY_LEASE_MS,
+  DEFAULT_IDEMPOTENCY_MAX_RESULT_BYTES,
+  DEFAULT_IDEMPOTENCY_WAIT_TIMEOUT_MS,
+  DEFAULT_IN_MEMORY_IDEMPOTENCY_MAX_ENTRIES,
+  DEFAULT_IN_MEMORY_IDEMPOTENCY_TTL_MS,
+  DEFAULT_POSTGRES_IDEMPOTENCY_TTL_MS,
+  hashIdempotencyPayload,
+  idempotencyEntity,
+  idempotencyKeysTable,
+  isAnonymousIdempotencyPrincipal,
+  isInMemoryIdempotencyStore,
+  parseIdempotencyTtl,
+  principalsMatch,
+  sweepExpiredIdempotencyKeys,
+} from './idempotency/index.js';
 export type {
   AIInvocationExplanation,
   AuthorizationExplanation,

@@ -98,6 +98,15 @@ export function generateApiDocs(
     if (resolved.idempotency?.required) {
       const headerName = resolved.idempotency.header ?? 'Idempotency-Key';
       lines.push('## Idempotency', '', `Required header: \`${headerName}\``, '');
+    } else if (resolved.idempotency === undefined && cap.idempotency !== undefined) {
+      lines.push(
+        '## Idempotency',
+        '',
+        cap.idempotency.mode === 'required'
+          ? 'Required header: `Idempotency-Key`'
+          : 'Optional header: `Idempotency-Key` (retries with the same key return the stored result)',
+        '',
+      );
     }
 
     if (resolved.test?.enabled) {

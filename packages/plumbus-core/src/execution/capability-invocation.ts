@@ -1,7 +1,9 @@
 import { CapabilityKind } from '../types/enums.js';
 import type { CapabilityContract } from '../types/capability.js';
+import { IdempotencyConfigError } from '../errors/index.js';
 import type {
   CapabilityDescription,
+  CapabilityInvokeOptions,
   CapabilityService,
   ExecutionContext,
   ExecutionRuntimeMetadata,
@@ -13,6 +15,7 @@ import { getCanonicalCapabilityName } from './canonical-name.js';
 import type { CapabilityResult } from './capability-executor.js';
 import { executeCapability } from './capability-executor.js';
 import type { InvocationEmitScope } from './invocation-emit-scope.js';
+import { runIdempotent } from './execute-idempotent.js';
 
 export type DependencyViolationReason =
   | 'undeclaredInvocation'
@@ -150,8 +153,20 @@ export function createCapabilityInvokeService(
     describe(name: RegisteredCapabilityName) {
       return describeCapability(resolveCapability, name);
     },
-    async invoke(name: RegisteredCapabilityName, input: unknown): Promise<unknown> {
+    async invoke(
+      name: RegisteredCapabilityName,
+      input: unknown,
+      options?: CapabilityInvokeOptions,
+    ): Promise<unknown> {
       const stack = ctx.__runtime?.capabilityStack ?? [];
+      const idempotencyKey = options?.idempotencyKey;
+      const idempotencyStore = runtimeCtx.__runtime?.idempotencyStore;
+      if (idempotencyKey !== undefined && idempotencyStore === undefined) {
+        throw new IdempotencyConfigError(
+          `ctx.capabilities.invoke("${name}") received an idempotencyKey, but no idempotency store is configured. Pass idempotencyStore in the context dependencies (createServer({ idempotencyStore }) or an idempotencyStore export in app/server.ts).`,
+          { caller, target: name },
+        );
+      }
 
       if (!isDeclaredCapabilityDependency(capability, name)) {
         throwDependencyViolation(ctx, {
@@ -210,6 +225,7 @@ export function createCapabilityInvokeService(
           transactionScope:
             parentScope && shouldShareTransactionScope(targetCap) ? parentScope : undefined,
           deferredPostCommit: parentScope?.deferred ?? ctx.__runtime?.deferredPostCommit,
+          deferredRollback: parentScope?.rollback ?? ctx.__runtime?.deferredRollback,
           withTransaction: parentScope ? undefined : ctx.__runtime?.withTransaction,
         },
       };
@@ -220,7 +236,16 @@ export function createCapabilityInvokeService(
       }
       let result: CapabilityResult<unknown>;
       try {
-        result = await invoker(name, nestedCtx, input);
+        result =
+          idempotencyKey !== undefined && idempotencyStore !== undefined
+            ? await runIdempotent(
+                targetCap,
+                nestedCtx,
+                input,
+                { key: idempotencyKey, store: idempotencyStore },
+                (execCtx) => invoker(name, execCtx, input),
+              )
+            : await invoker(name, nestedCtx, input);
       } finally {
         if (emitScope) {
           emitScope.invocationCaller = prevInvocationCaller;

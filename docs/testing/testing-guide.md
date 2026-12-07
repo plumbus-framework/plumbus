@@ -99,6 +99,7 @@ interface RunCapabilityOptions {
 
   // Capability registry for nested invoke
   capabilities?: CapabilityContract[];    // Wire ctx.capabilities.invoke in tests
+  idempotencyStore?: IdempotencyStore;    // For invoke(name, input, { idempotencyKey })
 
   // Escape hatch
   ctx?: ExecutionContext;                 // Bypass everything above and provide a full custom context
@@ -505,6 +506,10 @@ try {
   await close();
 }
 ```
+
+`createTestMcpServer` also accepts `idempotencyStore` (default in-memory) for testing idempotent tools: call the tool twice with the same `idempotencyKey` argument and assert one side effect. See [Idempotency](../core-concepts/idempotency.md).
+
+It also accepts `server` (identity + instructions; an instructions function receives the `auth` principal — read it back with `client.getServerVersion()` / `client.getInstructions()`), `isToolAvailable` and `maxToolInputElements`. Renamed tools (`mcp.name`) are called by their public name; assert audit rows and hook payloads under the canonical name.
 
 See [packages/mcp/README.md](../../packages/mcp/README.md) for the full testing API.
 

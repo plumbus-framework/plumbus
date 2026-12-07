@@ -14,6 +14,14 @@ export interface AuthAdapter {
    * Returns null if the token is missing or invalid.
    */
   authenticate(authorizationHeader: string | undefined): Promise<AuthContext | null>;
+  /**
+   * Audience value(s) this adapter requires in every accepted token's `aud` claim.
+   * Set it only when `authenticate` rejects tokens issued for any other audience.
+   * `createJwtAdapter` and `createOidcAdapter` set it from their `audience` option.
+   * Consumers that must not accept tokens minted for another service (for example
+   * `@plumbus/mcp` with `oauth` configured) read this marker at startup.
+   */
+  readonly verifiesAudience?: string | readonly string[];
 }
 
 export interface JwtAdapterConfig {
@@ -21,8 +29,12 @@ export interface JwtAdapterConfig {
   secret: string;
   /** Expected issuer (iss claim) */
   issuer?: string;
-  /** Expected audience (aud claim) */
-  audience?: string;
+  /**
+   * Expected audience (aud claim). With an array, a token is accepted when its
+   * `aud` contains at least one of the listed values. When set, the adapter
+   * exposes the value(s) as `verifiesAudience`.
+   */
+  audience?: string | readonly string[];
   /** Optional maximum accepted token lifetime in seconds; omitted preserves issuer-selected finite lifetimes. */
   maxTokenLifetimeSeconds?: number;
   /**
@@ -65,8 +77,14 @@ export function createJwtAdapter(config: JwtAdapterConfig): AuthAdapter {
   )
     throw createErrorService().validation('Invalid JWT maximum lifetime');
   const mapping = { ...defaultClaimMapping, ...config.claimMapping };
+  const expectedAudiences = normalizeAudience(config.audience);
+  if (expectedAudiences !== undefined && expectedAudiences.length === 0)
+    throw createErrorService().validation('JWT audience must not be empty');
 
   return {
+    ...(expectedAudiences !== undefined && {
+      verifiesAudience: Object.freeze([...expectedAudiences]),
+    }),
     async authenticate(authorizationHeader: string | undefined): Promise<AuthContext | null> {
       if (!authorizationHeader) return null;
 
@@ -83,10 +101,10 @@ export function createJwtAdapter(config: JwtAdapterConfig): AuthAdapter {
       }
 
       // Validate audience if configured
-      if (config.audience) {
+      if (expectedAudiences !== undefined) {
         const aud = payload.aud;
-        const audiences = Array.isArray(aud) ? aud : [aud];
-        if (!audiences.includes(config.audience)) {
+        const audiences: unknown[] = Array.isArray(aud) ? aud : [aud];
+        if (!expectedAudiences.some((expected) => audiences.includes(expected))) {
           return null;
         }
       }
@@ -132,6 +150,15 @@ export function createJwtAdapter(config: JwtAdapterConfig): AuthAdapter {
       };
     },
   };
+}
+
+/** `undefined` / `''` mean "no audience check"; otherwise a list of non-empty strings. */
+function normalizeAudience(audience: string | readonly string[] | undefined): string[] | undefined {
+  if (audience === undefined || audience === '') return undefined;
+  const list = typeof audience === 'string' ? [audience] : [...audience];
+  if (!z.array(z.string().min(1)).safeParse(list).success)
+    throw createErrorService().validation('JWT audience values must be non-empty strings');
+  return list;
 }
 
 function extractBearerToken(header: string): string | null {

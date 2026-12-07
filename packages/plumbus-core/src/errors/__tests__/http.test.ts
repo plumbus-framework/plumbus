@@ -72,3 +72,18 @@ describe('errorToHttpResponse', () => {
     });
   });
 });
+
+describe('idempotency errors over HTTP', () => {
+  it('maps idempotency_conflict to 409 and exposes the retryable flag of in-progress errors', async () => {
+    const { IdempotencyConflictError, IdempotencyInProgressError } = await import('../index.js');
+    const conflict = errorToHttpResponse(new IdempotencyConflictError('payload'));
+    expect(conflict.statusCode).toBe(409);
+    expect(conflict.body.error).toMatchObject({
+      code: 'idempotency_conflict',
+      metadata: { reason: 'payload' },
+    });
+    const inProgress = errorToHttpResponse(new IdempotencyInProgressError());
+    expect(inProgress.statusCode).toBe(409);
+    expect(inProgress.body.error.metadata).toMatchObject({ retryable: true });
+  });
+});

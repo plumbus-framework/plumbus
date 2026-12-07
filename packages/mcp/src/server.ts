@@ -16,15 +16,36 @@ import {
   type AuthContext,
   type CapabilityContract,
   createExecutionContext,
+  createInMemoryIdempotencyStore,
   dispatchQueuedJob,
   type ExecutionContext,
   evaluateAccess,
   executeCapability,
+  executeIdempotent,
   getCanonicalCapabilityName,
+  IdempotencyConfigError,
+  type IdempotencyStore,
+  isInMemoryIdempotencyStore,
   JobExecutionSource,
 } from '@plumbus/core';
 import { errorToHttpResponse } from '@plumbus/core/errors';
-import { buildMcpManifest, isMcpExposed } from '@plumbus/core/mcp';
+import {
+  assertUniqueMcpToolNames,
+  declaresMcpIdempotencyKeyField,
+  hasMcpIdempotencyArgument,
+  isMcpEligible,
+  MCP_IDEMPOTENCY_KEY_ARGUMENT,
+  MCP_IDEMPOTENCY_META_KEY,
+  type McpValidationIssue,
+  resolveMcpToolCapability,
+  toMcpValidationIssues,
+} from '@plumbus/core/mcp';
+import {
+  buildServerInfo,
+  resolveMcpServerInstructions,
+  staticInstructions,
+  validateMcpServerIdentity,
+} from './server-identity.js';
 import {
   createTask,
   getByIdScoped,
@@ -32,6 +53,7 @@ import {
   markStatus,
   recordProgress,
 } from './tasks/task-store.js';
+import { anonymousAuthContext, buildManifestFor, isToolAvailableFor } from './tool-visibility.js';
 import type { McpServerConfig } from './types.js';
 
 const PACKAGE_VERSION: string = (() => {
@@ -130,9 +152,111 @@ function countToolInputElements(value: unknown, max: number): number {
   return count;
 }
 
+/** Default in-memory store per config object, so every HTTP session of one server shares it. */
+const defaultIdempotencyStores = new WeakMap<McpServerConfig, IdempotencyStore>();
+
+function resolveIdempotencyStore(config: McpServerConfig): IdempotencyStore {
+  if (config.idempotencyStore) return config.idempotencyStore;
+  let store = defaultIdempotencyStores.get(config);
+  if (!store) {
+    store = createInMemoryIdempotencyStore();
+    defaultIdempotencyStores.set(config, store);
+  }
+  return store;
+}
+
+let inMemoryIdempotencyProductionWarned = false;
+
+/** @internal Test hook: reset the one-time in-memory idempotency production warning. */
+export function resetMcpIdempotencyWarningForTests(): void {
+  inMemoryIdempotencyProductionWarned = false;
+}
+
+function isProductionEnvironment(): boolean {
+  return (process.env.PLUMBUS_ENV || process.env.NODE_ENV) === 'production';
+}
+
+/**
+ * Startup checks for tools whose capability declares an idempotency policy: refuse a tool
+ * whose input already has an `idempotencyKey` field (it would collide with the injected
+ * argument), and warn once in production when their store is in memory.
+ */
+function checkIdempotentTools(config: McpServerConfig): void {
+  const idempotentTools = config.registry
+    .getAll()
+    .filter((cap) => isMcpEligible(cap) && hasMcpIdempotencyArgument(cap));
+  for (const cap of idempotentTools) {
+    if (declaresMcpIdempotencyKeyField(cap)) {
+      throw new IdempotencyConfigError(
+        `MCP tool "${getCanonicalCapabilityName(cap)}" declares an input field "${MCP_IDEMPOTENCY_KEY_ARGUMENT}", which is reserved for the idempotency key argument injected into tools with an idempotency policy. Rename the field.`,
+        { capability: getCanonicalCapabilityName(cap), field: MCP_IDEMPOTENCY_KEY_ARGUMENT },
+      );
+    }
+  }
+  if (
+    idempotentTools.length > 0 &&
+    !inMemoryIdempotencyProductionWarned &&
+    isProductionEnvironment() &&
+    (config.idempotencyStore === undefined || isInMemoryIdempotencyStore(config.idempotencyStore))
+  ) {
+    inMemoryIdempotencyProductionWarned = true;
+    console.warn(
+      `[plumbus:mcp] Idempotent tools (${idempotentTools
+        .map((cap) => getCanonicalCapabilityName(cap))
+        .join(
+          ', ',
+        )}) use an in-memory idempotency store in production. Records are process-local and lost on restart, so a retried call can run twice across restarts or instances. Pass a durable shared store: McpServerConfig.idempotencyStore = createPostgresIdempotencyStore(db).`,
+    );
+  }
+}
+
+type ToolErrorResult = { content: Array<{ type: 'text'; text: string }>; isError: true };
+
+function toolValidationError(ctx: ExecutionContext, message: string): ToolErrorResult {
+  return {
+    content: [
+      {
+        type: 'text',
+        text: JSON.stringify(errorToHttpResponse(ctx.errors.validation(message)).body.error),
+      },
+    ],
+    isError: true,
+  };
+}
+
+/**
+ * Read the idempotency key of one call — `params._meta["dev.plumbus/idempotency-key"]`
+ * first, else the injected `idempotencyKey` argument — and remove the argument so it is
+ * never validated or hashed as capability input.
+ */
+function extractIdempotencyKey(
+  meta: Record<string, unknown> | undefined,
+  args: Record<string, unknown>,
+):
+  | { ok: true; key: string | undefined; args: Record<string, unknown> }
+  | { ok: false; message: string } {
+  const { [MCP_IDEMPOTENCY_KEY_ARGUMENT]: argKey, ...rest } = args;
+  const metaKey = meta?.[MCP_IDEMPOTENCY_META_KEY];
+  if (metaKey !== undefined && typeof metaKey !== 'string') {
+    return { ok: false, message: `_meta["${MCP_IDEMPOTENCY_META_KEY}"] must be a string` };
+  }
+  if (argKey !== undefined && typeof argKey !== 'string') {
+    return { ok: false, message: `${MCP_IDEMPOTENCY_KEY_ARGUMENT} must be a string` };
+  }
+  const key = metaKey ?? argKey;
+  return { ok: true, key: key === '' ? undefined : key, args: rest };
+}
+
 export interface CreateMcpServerOptions {
+  /** `serverInfo.name`; wins over `config.server.name` (kept for compatibility). */
   name?: string;
+  /** `serverInfo.version`; wins over `config.server.version` (kept for compatibility). */
   version?: string;
+  /**
+   * Instructions already resolved for the caller; win over `config.server.instructions`.
+   * Use {@link createMcpServerForCaller} to resolve a per-caller instructions function.
+   */
+  instructions?: string;
 }
 
 /** Case-insensitive header lookup; returns first string match or undefined. */
@@ -150,7 +274,10 @@ function getHeaderValue(
   return undefined;
 }
 
-function capabilityResultToToolResponse(result: Awaited<ReturnType<typeof executeCapability>>): {
+function capabilityResultToToolResponse(
+  result: Awaited<ReturnType<typeof executeCapability>>,
+  issues?: McpValidationIssue[],
+): {
   content: Array<{ type: 'text'; text: string }>;
   isError?: boolean;
 } {
@@ -159,8 +286,31 @@ function capabilityResultToToolResponse(result: Awaited<ReturnType<typeof execut
       content: [{ type: 'text', text: JSON.stringify(result.data) }],
     };
   }
+  const body = errorToHttpResponse(result.error).body.error;
   return {
-    content: [{ type: 'text', text: JSON.stringify(errorToHttpResponse(result.error).body.error) }],
+    content: [{ type: 'text', text: JSON.stringify(issues ? { ...body, issues } : body) }],
+    isError: true,
+  };
+}
+
+/**
+ * Field-level issues (path + Zod code only) when `args` fail the tool's input schema.
+ * Computed from the input alone, so a validation error raised inside a handler never
+ * exposes its own schema's issues.
+ */
+function inputValidationIssues(
+  cap: CapabilityContract,
+  args: Record<string, unknown>,
+): McpValidationIssue[] | undefined {
+  const parsed = cap.input.safeParse(args);
+  return parsed.success ? undefined : toMcpValidationIssues(parsed.error.issues);
+}
+
+function toolNotFound(): { content: Array<{ type: 'text'; text: string }>; isError: true } {
+  return {
+    content: [
+      { type: 'text', text: JSON.stringify({ code: 'not_found', message: 'Tool not found' }) },
+    ],
     isError: true,
   };
 }
@@ -172,21 +322,25 @@ type McpExtra = {
   requestInfo?: McpRequestInfo;
 };
 
+/**
+ * Authenticate the caller of one MCP request: the HTTP Authorization header (or SDK
+ * `authInfo`), else whatever the adapter resolves without a header (stdio env token).
+ * Unauthenticated callers get an anonymous context.
+ */
+async function resolveAuthContext(config: McpServerConfig, extra: McpExtra): Promise<AuthContext> {
+  const headerValue = getHeaderValue(extra.requestInfo?.headers, 'authorization');
+  const rawToken = extra.authInfo?.token ?? headerValue;
+  const authHeader = rawToken && !rawToken.startsWith('Bearer ') ? `Bearer ${rawToken}` : rawToken;
+  const auth = await config.authAdapter.authenticate(authHeader);
+  return auth ?? anonymousAuthContext();
+}
+
 async function resolveCtx(
   config: McpServerConfig,
   extra: McpExtra,
   options: { bypassTenantScope?: boolean; taskAccess?: boolean } = {},
 ): Promise<{ ctx: ExecutionContext; authContext: AuthContext }> {
-  const headerValue = getHeaderValue(extra.requestInfo?.headers, 'authorization');
-  const rawToken = extra.authInfo?.token ?? headerValue;
-  const authHeader = rawToken && !rawToken.startsWith('Bearer ') ? `Bearer ${rawToken}` : rawToken;
-  const auth = await config.authAdapter.authenticate(authHeader);
-  const authContext: AuthContext = auth ?? {
-    userId: undefined,
-    roles: [],
-    scopes: [],
-    provider: 'anonymous',
-  };
+  const authContext = await resolveAuthContext(config, extra);
   if (options.taskAccess && !authContext.userId)
     throw new McpError(ErrorCode.InvalidRequest, 'task.unauthorized');
   const deps = config.createDependencies(authContext, {
@@ -239,15 +393,56 @@ function assertTaskOwnership(task: McpTaskRow, auth: AuthContext): void {
   }
 }
 
-/** Create an MCP server that lists and invokes MCP-exposed capabilities. */
+/**
+ * Create an MCP server for one caller: resolves `config.server.instructions` with
+ * `auth` (a throwing hook sends no instructions), then calls {@link createMcpServer}.
+ * The HTTP transport calls it per session (stateful) or per request (stateless) with the
+ * authenticated principal, and `startStdioServer({ config })` with the env-token one.
+ */
+export async function createMcpServerForCaller(
+  config: McpServerConfig,
+  auth: AuthContext,
+  options: CreateMcpServerOptions = {},
+): Promise<Server> {
+  const identity = validateMcpServerIdentity(config.server);
+  const instructions = options.instructions ?? (await resolveMcpServerInstructions(identity, auth));
+  return createMcpServer(config, {
+    ...options,
+    ...(instructions !== undefined && { instructions }),
+  });
+}
+
+/**
+ * The principal of a connection without request headers (stdio, in-memory): whatever the
+ * auth adapter resolves without a header (e.g. `PLUMBUS_MCP_TOKEN`), else anonymous.
+ */
+export async function resolveConnectionPrincipal(config: McpServerConfig): Promise<AuthContext> {
+  try {
+    return (await config.authAdapter.authenticate(undefined)) ?? anonymousAuthContext();
+  } catch {
+    return anonymousAuthContext();
+  }
+}
+
+/**
+ * Create an MCP server that lists and invokes MCP-exposed capabilities. Sends
+ * `config.server` as its identity; a per-caller instructions function is resolved only
+ * by {@link createMcpServerForCaller} (and the transports, which use it).
+ */
 export function createMcpServer(
   config: McpServerConfig,
   options: CreateMcpServerOptions = {},
 ): Server {
   const maxToolInputElements = resolveMaxToolInputElements(config.maxToolInputElements);
+  const identity = validateMcpServerIdentity(config.server);
+  assertUniqueMcpToolNames(config.registry.getAll());
+  checkIdempotentTools(config);
+  const idempotencyStore = resolveIdempotencyStore(config);
+  const instructions = options.instructions ?? staticInstructions(identity);
   const server = new Server(
-    { name: options.name ?? 'plumbus-mcp', version: options.version ?? PACKAGE_VERSION },
+    buildServerInfo(identity, options, { name: 'plumbus-mcp', version: PACKAGE_VERSION }),
     {
+      ...(instructions !== undefined && { instructions }),
       capabilities: {
         tools: { listChanged: false },
         tasks: {
@@ -259,11 +454,15 @@ export function createMcpServer(
     },
   );
 
-  server.setRequestHandler(ListToolsRequestSchema, async () => {
-    const manifest = buildMcpManifest(config.registry);
+  // Each caller gets its own list: only tools its access policy allows and that
+  // `isToolAvailable` keeps. Calls are rechecked on `tools/call` regardless.
+  server.setRequestHandler(ListToolsRequestSchema, async (_request, extra) => {
+    const authContext = await resolveAuthContext(config, extra as McpExtra);
+    const manifest = await buildManifestFor(config, authContext);
     return {
       tools: manifest.tools.map((tool) => ({
         name: tool.name,
+        ...(tool.title !== undefined && { title: tool.title }),
         description: tool.description,
         inputSchema: tool.inputSchema,
         annotations: tool.annotations,
@@ -273,14 +472,21 @@ export function createMcpServer(
 
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     const toolName = request.params.name;
-    const cap = config.registry.get(toolName);
-    if (!cap || !isMcpExposed(cap)) {
-      return {
-        content: [
-          { type: 'text', text: JSON.stringify({ code: 'not_found', message: 'Tool not found' }) },
-        ],
-        isError: true,
-      };
+    // Public `mcp.name` or canonical name; everything below runs under the canonical name.
+    // Same eligibility rule as tools/list and the manifest: an unlisted tool is uncallable.
+    const cap = resolveMcpToolCapability(config.registry, toolName);
+    if (!cap) return toolNotFound();
+
+    const bypassTenantScope = cap.access?.tenantScoped === false;
+    const { ctx, authContext } = await resolveCtx(config, extra as McpExtra, { bypassTenantScope });
+    // A tool the caller cannot see answers exactly like a missing one, before anything reads
+    // its arguments: no validation issues, no size error, no `forbidden`, so its input fields
+    // and its existence stay hidden.
+    if (
+      !evaluateAccess(cap.access, authContext).allowed ||
+      !(await isToolAvailableFor(config, cap, authContext))
+    ) {
+      return toolNotFound();
     }
 
     if (
@@ -293,14 +499,27 @@ export function createMcpServer(
       );
     }
 
-    const bypassTenantScope = cap.access?.tenantScoped === false;
-    const { ctx, authContext } = await resolveCtx(config, extra as McpExtra, { bypassTenantScope });
-
     const meta = request.params._meta as
-      | { taskMetadata?: unknown; progressToken?: string | number }
+      | ({ taskMetadata?: unknown; progressToken?: string | number } & Record<string, unknown>)
       | undefined;
     const taskMetadata = meta?.taskMetadata;
     const progressToken = meta?.progressToken;
+
+    // ── Idempotency key (tools whose capability declares a policy) ──
+    let args: Record<string, unknown> = request.params.arguments ?? {};
+    let idempotencyKey: string | undefined;
+    if (cap.idempotency !== undefined) {
+      const extracted = extractIdempotencyKey(meta, args);
+      if (!extracted.ok) return toolValidationError(ctx, extracted.message);
+      args = extracted.args;
+      idempotencyKey = extracted.key;
+      if (cap.idempotency.mode === 'required' && idempotencyKey === undefined) {
+        return toolValidationError(
+          ctx,
+          `Tool ${toolName} requires an idempotency key: send a unique "${MCP_IDEMPOTENCY_KEY_ARGUMENT}" argument per operation and reuse it on retry`,
+        );
+      }
+    }
 
     // ── Task-augmented path: kind:'job' + opt-in via taskMetadata ──
     if (cap.kind === 'job' && taskMetadata !== undefined) {
@@ -318,16 +537,14 @@ export function createMcpServer(
           isError: true,
         };
       }
-      const parsedInput = cap.input.safeParse(request.params.arguments ?? {});
-      const access = evaluateAccess(cap.access, authContext);
-      if (!parsedInput.success || !access.allowed) {
-        const error = !parsedInput.success
-          ? ctx.errors.validation('Invalid input')
-          : ctx.errors.forbidden('Access denied');
+      // The task path does not deduplicate by idempotency key (see docs/mcp/tasks-and-jobs.md).
+      // Access was checked above (a denied caller got `not_found`); only the input remains.
+      const parsedInput = cap.input.safeParse(args);
+      if (!parsedInput.success) {
+        const body = errorToHttpResponse(ctx.errors.validation('Invalid input')).body.error;
+        const issues = toMcpValidationIssues(parsedInput.error.issues);
         return {
-          content: [
-            { type: 'text' as const, text: JSON.stringify(errorToHttpResponse(error).body.error) },
-          ],
+          content: [{ type: 'text' as const, text: JSON.stringify({ ...body, issues }) }],
           isError: true,
         };
       }
@@ -413,11 +630,7 @@ export function createMcpServer(
         let finalStatus: 'success' | 'error' = 'success';
         let finalErrorCode: string | undefined;
         try {
-          const result = await executeCapability(
-            cap as CapabilityContract,
-            bgCtx,
-            request.params.arguments ?? {},
-          );
+          const result = await executeCapability(cap as CapabilityContract, bgCtx, args);
           if (abortController.signal.aborted) {
             finalStatus = 'error';
             finalErrorCode = 'cancelled';
@@ -508,11 +721,13 @@ export function createMcpServer(
 
     const start = Date.now();
     try {
-      const result = await executeCapability(
-        cap as CapabilityContract,
-        ctx,
-        request.params.arguments ?? {},
-      );
+      const result =
+        idempotencyKey !== undefined
+          ? await executeIdempotent(cap as CapabilityContract, ctx, args, {
+              key: idempotencyKey,
+              store: idempotencyStore,
+            })
+          : await executeCapability(cap as CapabilityContract, ctx, args);
       const durationMs = Date.now() - start;
 
       if (config.onMcpToolCall) {
@@ -547,7 +762,11 @@ export function createMcpServer(
         });
       }
 
-      return capabilityResultToToolResponse(result);
+      const issues =
+        !result.success && result.error.code === 'validation'
+          ? inputValidationIssues(cap, args)
+          : undefined;
+      return capabilityResultToToolResponse(result, issues);
     } finally {
       if (timeoutId !== undefined) clearTimeout(timeoutId);
     }

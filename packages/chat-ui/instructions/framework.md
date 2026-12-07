@@ -22,7 +22,7 @@ The package is intentionally thin: a state-managing hook, a high-level panel com
 
 `@plumbus/chat-ui` peer-depends on `@plumbus/chat` (`0.3.x`), `@plumbus/core` (`0.8.x`), and `react` (`>=19`). In Plumbus apps React comes through `@plumbus/ui` — do not add it to your own `package.json`.
 
-**`package.json` peer (framework releases):** `"@plumbus/core": "0.8.x"` — copy from `packages/mcp/package.json`; see `packages/plumbus-core/instructions/peer-dependencies.md`.
+**`package.json` peer (framework releases):** `"@plumbus/core": "0.8.x"` — copy from `packages/ai-decision/package.json`; see `packages/plumbus-core/instructions/peer-dependencies.md`.
 
 **Runtime floor (0.1.7+):** install `@plumbus/chat` **≥ 0.1.11** (needs the `./protocol` subpath and Path B confirm route) and `@plumbus/core` **≥ 0.6.11** (chat's tool-protocol dependency). Declared peers stay coarse; the floors are what actually runs.
 

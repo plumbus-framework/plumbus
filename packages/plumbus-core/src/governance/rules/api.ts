@@ -38,14 +38,15 @@ export const ruleApiPublicMutationWithoutIdempotency: GovernanceRule = {
         if (!cap.access?.public) return false;
         const method = cap.api?.method;
         if (!method || !MUTATION_METHODS.has(method)) return false;
-        return cap.api?.idempotency === undefined;
+        return cap.api?.idempotency === undefined && cap.idempotency === undefined;
       })
       .map((cap) => ({
         severity: GovernanceSeverity.Warning,
         rule: 'api.public-mutation-without-idempotency',
         description: `Public API mutation "${cap.name}" lacks idempotency metadata`,
         affectedComponent: `capability:${cap.name}`,
-        remediation: 'Add api.idempotency with required header metadata',
+        remediation:
+          "Add an idempotency policy (idempotency: { mode: 'required' }) or api.idempotency header metadata",
       }));
   },
 };

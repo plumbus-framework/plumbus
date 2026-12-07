@@ -1,5 +1,6 @@
 import type { EventDeliveryOptions } from '../events/index.js';
 import type { PolicyProfile } from './enums.js';
+import type { AuthContext } from './security.js';
 import type { AISecurityConfig } from '../ai/security.js';
 import type { AIPromptCacheOption } from '../ai/provider.js';
 import type { AIReasoningConfig, ReasoningEffort } from './prompt.js';
@@ -133,6 +134,21 @@ export interface McpAgentConfig {
 
 export interface McpConfig {
   agents?: Record<string, McpAgentConfig>;
+}
+
+/**
+ * MCP server identity sent in the `initialize` result: `serverInfo` (name, version,
+ * title, websiteUrl, icons) and `instructions`. Mirrors `McpServerConfig.server` in
+ * `@plumbus/mcp`; `plumbus mcp serve` reads it from the `mcpServer` export of
+ * app/server.ts. `instructions` may be a function of the caller.
+ */
+export interface McpServerIdentityConfig {
+  name?: string;
+  version?: string;
+  title?: string;
+  websiteUrl?: string;
+  icons?: Array<{ src: string; mimeType?: string; sizes?: string[] }>;
+  instructions?: string | ((auth: AuthContext) => string | undefined | Promise<string | undefined>);
 }
 
 // ── Execution Config ──

@@ -1,0 +1,280 @@
+import { generateDrizzleJson, generateMigration } from 'drizzle-kit/api';
+import { eq } from 'drizzle-orm';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
+import { defineCapability } from '../../define/defineCapability.js';
+import { IdempotencyAbortedError, IdempotencyInProgressError } from '../../errors/index.js';
+import { executeIdempotent } from '../../execution/index.js';
+import { startPostgres } from '../../flows/__tests__/postgres-fixture.js';
+import { createTestContext, mockAudit } from '../../testing/index.js';
+import {
+  buildIdempotencyStoreKey,
+  createPostgresIdempotencyStore,
+  idempotencyKeysTable,
+  sweepExpiredIdempotencyKeys,
+} from '../index.js';
+
+let pg: Awaited<ReturnType<typeof startPostgres>>;
+
+beforeAll(async () => {
+  pg = await startPostgres();
+  const statements = await generateMigration(
+    generateDrizzleJson({}),
+    generateDrizzleJson({ idempotencyKeysTable }),
+  );
+  for (const statement of statements) await pg.sql.unsafe(statement);
+}, 30_000);
+
+afterAll(async () => {
+  await pg?.close();
+});
+
+beforeEach(async () => {
+  await pg.sql.unsafe('TRUNCATE plumbus_idempotency_key, audit_records');
+});
+
+const principal = { userId: 'ada', tenantId: 't1' };
+const quiet = { warn: vi.fn() };
+
+describe('createPostgresIdempotencyStore', () => {
+  it('claims, completes and replays a result', async () => {
+    const store = createPostgresIdempotencyStore(pg.db, { logger: quiet });
+    expect((await store.claim('k1', 'h', principal)).status).toBe('new');
+    await store.complete('k1', { ok: 1 }, { correlationId: 'corr-1' });
+    const replay = await store.claim('k1', 'h', principal);
+    expect(replay).toMatchObject({
+      status: 'replay',
+      record: { result: { ok: 1 }, correlationId: 'corr-1', principal },
+    });
+  });
+
+  it('reports payload conflicts and keeps undefined results distinct from null', async () => {
+    const store = createPostgresIdempotencyStore(pg.db, { logger: quiet });
+    await store.claim('k2', 'h', principal);
+    await store.complete('k2', undefined);
+    expect(await store.claim('k2', 'other', principal)).toEqual({
+      status: 'conflict',
+      reason: 'payload',
+    });
+    const replay = await store.claim('k2', 'h', principal);
+    expect(replay.status === 'replay' && replay.record.result).toBeUndefined();
+  });
+
+  it('abort releases the key and rejects waiters with a retryable error', async () => {
+    const holder = createPostgresIdempotencyStore(pg.db, { logger: quiet });
+    const other = createPostgresIdempotencyStore(pg.db, { pollIntervalMs: 10, logger: quiet });
+    await holder.claim('k3', 'h', principal);
+    const waiting = await other.claim('k3', 'h', principal);
+    expect(waiting.status).toBe('in-flight');
+    await holder.abort('k3');
+    if (waiting.status === 'in-flight') {
+      await expect(waiting.wait).rejects.toBeInstanceOf(IdempotencyAbortedError);
+    }
+    expect((await other.claim('k3', 'h', principal)).status).toBe('new');
+  });
+
+  it('another instance waits for the in-flight claim and gets its result', async () => {
+    const holder = createPostgresIdempotencyStore(pg.db, { logger: quiet });
+    const other = createPostgresIdempotencyStore(pg.db, { pollIntervalMs: 10, logger: quiet });
+    await holder.claim('k4', 'h', principal);
+    const waiting = await other.claim('k4', 'h', principal);
+    setTimeout(() => void holder.complete('k4', { done: true }), 50);
+    if (waiting.status !== 'in-flight') throw new Error('expected in-flight');
+    await expect(waiting.wait).resolves.toMatchObject({ result: { done: true } });
+  });
+
+  it('gives up waiting after waitTimeoutMs with a retryable in-progress error', async () => {
+    const holder = createPostgresIdempotencyStore(pg.db, { logger: quiet });
+    const other = createPostgresIdempotencyStore(pg.db, {
+      pollIntervalMs: 10,
+      waitTimeoutMs: 80,
+      logger: quiet,
+    });
+    await holder.claim('k5', 'h', principal);
+    const waiting = await other.claim('k5', 'h', principal);
+    if (waiting.status !== 'in-flight') throw new Error('expected in-flight');
+    const error = await waiting.wait.catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(IdempotencyInProgressError);
+    expect((error as IdempotencyInProgressError).metadata?.retryable).toBe(true);
+    await holder.abort('k5');
+  });
+
+  it('recovers a claim left by a crashed process after its lease expires', async () => {
+    // "Crashed" holder: short lease and no heartbeat before the lease runs out.
+    const crashed = createPostgresIdempotencyStore(pg.db, {
+      leaseMs: 100,
+      heartbeatMs: 60_000,
+      logger: quiet,
+    });
+    const survivor = createPostgresIdempotencyStore(pg.db, { pollIntervalMs: 10, logger: quiet });
+    await crashed.claim('k6', 'h', principal);
+    const before = await survivor.claim('k6', 'h', principal);
+    expect(before.status).toBe('in-flight');
+    if (before.status === 'in-flight') {
+      // The waiter notices the expired lease instead of hanging.
+      await expect(before.wait).rejects.toBeInstanceOf(IdempotencyAbortedError);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect((await survivor.claim('k6', 'h', principal)).status).toBe('new');
+    await survivor.complete('k6', { recovered: true });
+    // The crashed holder's late completion no longer owns the row.
+    await crashed.complete('k6', { stale: true });
+    const replay = await survivor.claim('k6', 'h', principal);
+    expect(replay.status === 'replay' && replay.record.result).toEqual({ recovered: true });
+  });
+
+  it('same-process takeover: the original holder cannot abort or complete the new claim', async () => {
+    const logger = { warn: vi.fn() };
+    // One instance, short lease, no heartbeat before the lease runs out.
+    const store = createPostgresIdempotencyStore(pg.db, {
+      leaseMs: 100,
+      heartbeatMs: 60_000,
+      logger,
+    });
+    const original = await store.claim('k-same', 'h', principal);
+    if (original.status !== 'new') throw new Error('expected new');
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    const taker = await store.claim('k-same', 'h', principal);
+    if (taker.status !== 'new') throw new Error('expected takeover');
+    expect(taker.leaseToken).toBeDefined();
+    expect(taker.leaseToken).not.toBe(original.leaseToken);
+
+    // The original holder fails late and aborts: the taker's row survives.
+    await store.abort('k-same', { leaseToken: original.leaseToken });
+    const [afterAbort] = await pg.db
+      .select()
+      .from(idempotencyKeysTable)
+      .where(eq(idempotencyKeysTable.storeKey, 'k-same'));
+    expect(afterAbort).toMatchObject({ status: 'in_flight', leaseToken: taker.leaseToken });
+
+    // A late completion by the original holder is a logged no-op.
+    await store.complete('k-same', { stale: true }, { leaseToken: original.leaseToken });
+    expect(logger.warn).toHaveBeenCalled();
+
+    await store.complete('k-same', { fresh: true }, { leaseToken: taker.leaseToken });
+    const replay = await store.claim('k-same', 'h', principal);
+    expect(replay.status === 'replay' && replay.record.result).toEqual({ fresh: true });
+  });
+
+  it('an expired in-flight claim with a different payload or principal is a conflict, not a takeover', async () => {
+    const crashed = createPostgresIdempotencyStore(pg.db, {
+      leaseMs: 50,
+      heartbeatMs: 60_000,
+      logger: quiet,
+    });
+    const other = createPostgresIdempotencyStore(pg.db, { logger: quiet });
+    await crashed.claim('k-mismatch', 'h', principal);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(await other.claim('k-mismatch', 'different', principal)).toEqual({
+      status: 'conflict',
+      reason: 'payload',
+    });
+    expect(await other.claim('k-mismatch', 'h', { userId: 'bob', tenantId: 't1' })).toEqual({
+      status: 'conflict',
+      reason: 'principal',
+    });
+    const [row] = await pg.db
+      .select()
+      .from(idempotencyKeysTable)
+      .where(eq(idempotencyKeysTable.storeKey, 'k-mismatch'));
+    expect(row?.payloadHash).toBe('h');
+    // The matching retry still recovers the claim.
+    expect((await other.claim('k-mismatch', 'h', principal)).status).toBe('new');
+  });
+
+  it('keeps a long-running claim alive with the heartbeat', async () => {
+    const holder = createPostgresIdempotencyStore(pg.db, {
+      leaseMs: 120,
+      heartbeatMs: 30,
+      logger: quiet,
+    });
+    const other = createPostgresIdempotencyStore(pg.db, { logger: quiet });
+    await holder.claim('k7', 'h', principal);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect((await other.claim('k7', 'h', principal)).status).toBe('in-flight');
+    await holder.complete('k7', { ok: true });
+  });
+
+  it('does not store results over maxResultBytes and releases the claim', async () => {
+    const logger = { warn: vi.fn() };
+    const store = createPostgresIdempotencyStore(pg.db, { maxResultBytes: 64, logger });
+    await store.claim('k8', 'h', principal);
+    await store.complete('k8', { blob: 'x'.repeat(200) });
+    expect(logger.warn).toHaveBeenCalledOnce();
+    const rows = await pg.db
+      .select()
+      .from(idempotencyKeysTable)
+      .where(eq(idempotencyKeysTable.storeKey, 'k8'));
+    expect(rows).toHaveLength(0);
+    expect((await store.claim('k8', 'h', principal)).status).toBe('new');
+  });
+
+  it('expires records after their TTL and sweeps expired rows', async () => {
+    const store = createPostgresIdempotencyStore(pg.db, { logger: quiet });
+    await store.claim('old', 'h', principal);
+    await store.complete('old', { v: 1 }, { ttlMs: 30 });
+    await store.claim('fresh', 'h', principal);
+    await store.complete('fresh', { v: 2 }, { ttlMs: 60_000 });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(await sweepExpiredIdempotencyKeys(pg.db)).toBe(1);
+    const remaining = await pg.db.select().from(idempotencyKeysTable);
+    expect(remaining.map((r: { storeKey: string }) => r.storeKey)).toEqual(['fresh']);
+
+    // An expired row that was not swept yet is replaced on claim.
+    await store.claim('old2', 'h', principal);
+    await store.complete('old2', { v: 3 }, { ttlMs: 10 });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect((await store.claim('old2', 'other-input', principal)).status).toBe('new');
+  });
+});
+
+describe('executeIdempotent with the Postgres store', () => {
+  it('runs two concurrent calls from different instances once', async () => {
+    let runs = 0;
+    const cap = defineCapability({
+      name: 'charge',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'required' },
+      input: z.object({ amount: z.number() }),
+      output: z.object({ runs: z.number() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      handler: async () => {
+        runs += 1;
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        return { runs };
+      },
+    });
+    const ctx = () =>
+      createTestContext({
+        auth: { userId: 'ada', tenantId: 't1', roles: ['admin'] },
+        audit: mockAudit(),
+      });
+    const instanceA = createPostgresIdempotencyStore(pg.db, { logger: quiet });
+    const instanceB = createPostgresIdempotencyStore(pg.db, { pollIntervalMs: 10, logger: quiet });
+    const [a, b] = await Promise.all([
+      executeIdempotent(cap, ctx(), { amount: 1 }, { key: 'pay-1', store: instanceA }),
+      executeIdempotent(cap, ctx(), { amount: 1 }, { key: 'pay-1', store: instanceB }),
+    ]);
+    expect(runs).toBe(1);
+    expect(a.success && b.success).toBe(true);
+    if (a.success && b.success) {
+      expect(a.data).toEqual(b.data);
+      expect([a.replayed, b.replayed].sort()).toEqual([false, true]);
+    }
+    const [row] = await pg.db
+      .select()
+      .from(idempotencyKeysTable)
+      .where(
+        eq(
+          idempotencyKeysTable.storeKey,
+          buildIdempotencyStoreKey('billing.charge', { userId: 'ada', tenantId: 't1' }, 'pay-1'),
+        ),
+      );
+    expect(row?.status).toBe('completed');
+    expect(row?.capability).toBe('billing.charge');
+    expect(row?.payloadHash).toMatch(/^[0-9a-f]{64}$/);
+  });
+});

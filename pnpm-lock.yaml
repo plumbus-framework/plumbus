@@ -292,6 +292,9 @@ importers:
       '@biomejs/biome':
         specifier: ^2.4.6
         version: 2.4.6
+      '@plumbus/api':
+        specifier: workspace:*
+        version: link:../api
       '@plumbus/core':
         specifier: workspace:*
         version: link:../plumbus-core

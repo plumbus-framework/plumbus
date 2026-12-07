@@ -59,11 +59,26 @@ export function createTransactionRunner(config: TransactionRunnerConfig): WithTr
 
   return async <T>(fn: (scope: TransactionScope) => Promise<T>): Promise<T> => {
     const deferred: Array<() => Promise<void>> = [];
-    const result = await db.transaction(async (tx) => {
-      const scope = createScope(tx);
-      scope.deferred = deferred;
-      return fn(scope);
-    });
+    const rollback: Array<() => Promise<void>> = [];
+    let result: T;
+    try {
+      result = await db.transaction(async (tx) => {
+        const scope = createScope(tx);
+        scope.deferred = deferred;
+        scope.rollback = rollback;
+        return fn(scope);
+      });
+    } catch (err) {
+      // Release work that only made sense if the transaction committed (idempotency claims).
+      for (const callback of rollback) {
+        try {
+          await callback();
+        } catch (rollbackErr) {
+          console.error('[plumbus] rollback callback failed', rollbackErr);
+        }
+      }
+      throw err;
+    }
     // Post-commit callbacks must not fail the already-committed capability or
     // skip remaining work (flows/jobs/audits). Isolate each callback.
     for (const callback of deferred) {

@@ -36,13 +36,20 @@ export {
   type ApiErrorEnvelope,
   type ApiSuccessEnvelope,
 } from './runtime/envelope.js';
+// Idempotency lives in @plumbus/core since core 0.8.8; re-exported for existing imports.
 export {
   createInMemoryIdempotencyStore,
   DEFAULT_IN_MEMORY_IDEMPOTENCY_MAX_ENTRIES,
   DEFAULT_IN_MEMORY_IDEMPOTENCY_TTL_MS,
   IdempotencyAbortedError,
   parseIdempotencyTtl,
+  type IdempotencyAbortOptions,
+  type IdempotencyClaimResult,
+  type IdempotencyCompleteOptions,
+  type IdempotencyPrincipal,
+  type IdempotencyRecord,
   type IdempotencyStore,
+  type IdempotencyStoreOptions,
   type InMemoryIdempotencyStoreOptions,
 } from './runtime/idempotency.js';
 export {

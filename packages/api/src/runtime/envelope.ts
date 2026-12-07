@@ -52,6 +52,8 @@ const coreCodeMap: Record<string, ApiErrorCode> = {
   internal: 'internal_error',
   leaseLost: 'conflict',
   cancelled: 'conflict',
+  unauthorized: 'unauthenticated',
+  idempotency_conflict: 'idempotency_conflict',
 };
 
 const statusMap: Record<ApiErrorCode, number> = {

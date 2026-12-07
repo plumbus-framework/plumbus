@@ -1,0 +1,444 @@
+import { describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
+import { defineCapability } from '../../define/defineCapability.js';
+import {
+  IdempotencyConfigError,
+  IdempotencyConflictError,
+  PlumbusError,
+} from '../../errors/index.js';
+import { createInMemoryIdempotencyStore, type IdempotencyStore } from '../../idempotency/index.js';
+import { createTestContext, mockAudit, type MockAuditService } from '../../testing/index.js';
+import type { CapabilityContract } from '../../types/capability.js';
+import type { TransactionScope } from '../../types/context.js';
+import { executeCapability } from '../capability-executor.js';
+import { executeIdempotent } from '../execute-idempotent.js';
+
+const effects = { data: [], events: [], external: [], ai: false };
+
+function makeCharge(
+  runs: { count: number },
+  handler?: (input: { amount: number }) => Promise<{ id: string; amount: number }>,
+) {
+  return defineCapability({
+    name: 'charge',
+    domain: 'billing',
+    kind: 'action',
+    access: { roles: ['admin'] },
+    idempotency: { mode: 'required', ttl: '1h' },
+    input: z.object({ amount: z.number() }),
+    output: z.object({ id: z.string(), amount: z.number() }),
+    effects,
+    handler: async (_ctx, input) => {
+      runs.count += 1;
+      if (handler) return handler(input);
+      return { id: `ch_${runs.count}`, amount: input.amount };
+    },
+  });
+}
+
+function ctxFor(
+  audit: MockAuditService = mockAudit(),
+  auth: { userId?: string; tenantId?: string; roles?: string[] } = {
+    userId: 'ada',
+    tenantId: 't1',
+    roles: ['admin'],
+  },
+) {
+  return createTestContext({ auth, audit });
+}
+
+describe('executeIdempotent', () => {
+  it('runs once and replays the stored result with an idempotentReplay audit row', async () => {
+    const runs = { count: 0 };
+    const cap = makeCharge(runs);
+    const audit = mockAudit();
+    const store = createInMemoryIdempotencyStore();
+
+    const first = await executeIdempotent(cap, ctxFor(audit), { amount: 5 }, { key: 'k', store });
+    const second = await executeIdempotent(cap, ctxFor(audit), { amount: 5 }, { key: 'k', store });
+
+    expect(first).toMatchObject({ success: true, replayed: false, data: { id: 'ch_1' } });
+    expect(second).toMatchObject({ success: true, replayed: true, data: { id: 'ch_1' } });
+    expect(runs.count).toBe(1);
+    const rows = audit.records.filter((r) => r.eventType === 'capability.billing.charge');
+    expect(rows).toHaveLength(2);
+    expect(rows[1]?.metadata).toMatchObject({
+      capability: 'billing.charge',
+      outcome: 'success',
+      idempotentReplay: true,
+      correlationId: rows[0]?.metadata?.correlationId,
+    });
+    expect(typeof rows[0]?.metadata?.correlationId).toBe('string');
+  });
+
+  it('keeps the original correlation ID and records the replay one separately', async () => {
+    const runs = { count: 0 };
+    const cap = makeCharge(runs);
+    const audit = mockAudit();
+    const store = createInMemoryIdempotencyStore();
+    const withCorrelation = (id: string) => {
+      const ctx = ctxFor(audit);
+      ctx.__runtime = { ...ctx.__runtime, correlationId: id };
+      return ctx;
+    };
+    await executeIdempotent(cap, withCorrelation('orig'), { amount: 1 }, { key: 'c', store });
+    await executeIdempotent(cap, withCorrelation('retry'), { amount: 1 }, { key: 'c', store });
+    const replayRow = audit.records.find((r) => r.metadata?.idempotentReplay === true);
+    expect(replayRow?.metadata).toMatchObject({
+      correlationId: 'orig',
+      replayCorrelationId: 'retry',
+    });
+  });
+
+  it('returns IdempotencyConflictError for the same key with a different input', async () => {
+    const runs = { count: 0 };
+    const cap = makeCharge(runs);
+    const store = createInMemoryIdempotencyStore();
+    await executeIdempotent(cap, ctxFor(), { amount: 1 }, { key: 'k', store });
+    const result = await executeIdempotent(cap, ctxFor(), { amount: 2 }, { key: 'k', store });
+    expect(result.success).toBe(false);
+    if (!result.success) {
+      expect(result.error).toBeInstanceOf(IdempotencyConflictError);
+      expect(result.error.code).toBe('idempotency_conflict');
+    }
+    expect(runs.count).toBe(1);
+  });
+
+  it('scopes keys to the user and tenant', async () => {
+    const runs = { count: 0 };
+    const cap = makeCharge(runs);
+    const store = createInMemoryIdempotencyStore();
+    const as = (userId: string, tenantId: string) =>
+      ctxFor(mockAudit(), { userId, tenantId, roles: ['admin'] });
+    await executeIdempotent(cap, as('ada', 't1'), { amount: 1 }, { key: 'k', store });
+    await executeIdempotent(cap, as('bob', 't1'), { amount: 1 }, { key: 'k', store });
+    await executeIdempotent(cap, as('ada', 't2'), { amount: 1 }, { key: 'k', store });
+    expect(runs.count).toBe(3);
+  });
+
+  it('runs concurrent calls once', async () => {
+    const runs = { count: 0 };
+    const cap = makeCharge(runs, async (input) => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return { id: 'slow', amount: input.amount };
+    });
+    const store = createInMemoryIdempotencyStore();
+    const results = await Promise.all(
+      [1, 2, 3].map(() => executeIdempotent(cap, ctxFor(), { amount: 1 }, { key: 'k', store })),
+    );
+    expect(runs.count).toBe(1);
+    expect(results.filter((r) => r.success && r.replayed)).toHaveLength(2);
+  });
+
+  it('does not store failures; a concurrent waiter gets a retryable error, a retry runs again', async () => {
+    const runs = { count: 0 };
+    let fail = true;
+    const cap = makeCharge(runs, async (input) => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      if (fail) throw new PlumbusError('validation', 'card declined');
+      return { id: 'ok', amount: input.amount };
+    });
+    const store = createInMemoryIdempotencyStore();
+    const [a, b] = await Promise.all([
+      executeIdempotent(cap, ctxFor(), { amount: 1 }, { key: 'k', store }),
+      executeIdempotent(cap, ctxFor(), { amount: 1 }, { key: 'k', store }),
+    ]);
+    const errors = [a, b].map((r) => (r.success ? undefined : r.error));
+    expect(errors.map((e) => e?.message).sort()).toEqual([
+      'Idempotency claim aborted',
+      'card declined',
+    ]);
+    expect(errors.find((e) => e?.message === 'Idempotency claim aborted')?.metadata).toMatchObject({
+      retryable: true,
+    });
+    expect(runs.count).toBe(1);
+
+    fail = false;
+    const retry = await executeIdempotent(cap, ctxFor(), { amount: 1 }, { key: 'k', store });
+    expect(retry).toMatchObject({ success: true, replayed: false });
+    expect(runs.count).toBe(2);
+  });
+
+  it('aborts the claim and rethrows when execution throws', async () => {
+    const runs = { count: 0 };
+    const cap = makeCharge(runs);
+    const store = createInMemoryIdempotencyStore();
+    const abort = vi.spyOn(store, 'abort');
+    await expect(
+      (async () => {
+        const { runIdempotent } = await import('../execute-idempotent.js');
+        await runIdempotent(cap, ctxFor(), { amount: 1 }, { key: 'k', store }, async () => {
+          throw new Error('boom');
+        });
+      })(),
+    ).rejects.toThrow('boom');
+    expect(abort).toHaveBeenCalledOnce();
+  });
+
+  it('never claims for invalid input or a denied caller, and never replays to a denied caller', async () => {
+    const runs = { count: 0 };
+    const cap = makeCharge(runs);
+    const store = createInMemoryIdempotencyStore();
+    const claim = vi.spyOn(store, 'claim');
+
+    const invalid = await executeIdempotent(cap, ctxFor(), { amount: 'x' }, { key: 'k', store });
+    expect(invalid.success === false && invalid.error.code).toBe('validation');
+
+    await executeIdempotent(cap, ctxFor(), { amount: 1 }, { key: 'k', store });
+    expect(claim).toHaveBeenCalledOnce();
+
+    const denied = await executeIdempotent(
+      cap,
+      ctxFor(mockAudit(), { userId: 'ada', tenantId: 't1', roles: [] }),
+      { amount: 1 },
+      { key: 'k', store },
+    );
+    expect(denied.success === false && denied.error.code).toBe('forbidden');
+    expect(claim).toHaveBeenCalledOnce();
+  });
+
+  it('refuses keys from anonymous callers', async () => {
+    const runs = { count: 0 };
+    const cap = defineCapability({
+      ...makeCharge(runs),
+      access: { public: true },
+    });
+    const anonymous = ctxFor();
+    anonymous.auth = { userId: undefined, roles: [], scopes: [], provider: 'anonymous' };
+    const result = await executeIdempotent(
+      cap,
+      anonymous,
+      { amount: 1 },
+      { key: 'k', store: createInMemoryIdempotencyStore() },
+    );
+    expect(result.success === false && result.error.code).toBe('unauthorized');
+    expect(runs.count).toBe(0);
+  });
+
+  it('rejects empty and over-long keys', async () => {
+    const cap = makeCharge({ count: 0 });
+    const store = createInMemoryIdempotencyStore();
+    for (const key of ['', 'x'.repeat(256)]) {
+      const result = await executeIdempotent(cap, ctxFor(), { amount: 1 }, { key, store });
+      expect(result.success === false && result.error.code).toBe('validation');
+    }
+  });
+
+  it('passes the capability policy TTL (or the explicit ttlMs) to the store', async () => {
+    const cap = makeCharge({ count: 0 });
+    const store = createInMemoryIdempotencyStore();
+    const complete = vi.spyOn(store, 'complete');
+    await executeIdempotent(cap, ctxFor(), { amount: 1 }, { key: 'a', store });
+    await executeIdempotent(cap, ctxFor(), { amount: 1 }, { key: 'b', store, ttlMs: 5_000 });
+    expect(complete.mock.calls[0]?.[2]).toMatchObject({ ttlMs: 3_600_000 });
+    expect(complete.mock.calls[1]?.[2]).toMatchObject({ ttlMs: 5_000 });
+  });
+});
+
+describe('ctx.capabilities.invoke with idempotencyKey', () => {
+  function setup(
+    options: { store?: IdempotencyStore; withTransaction?: boolean; external?: boolean } = {},
+  ) {
+    const runs = { count: 0 };
+    const charge = (options.external
+      ? defineCapability({
+          ...makeCharge(runs),
+          effects: { ...effects, external: ['stripe'] },
+        })
+      : makeCharge(runs)) as unknown as CapabilityContract;
+    const checkout = defineCapability({
+      name: 'checkout',
+      domain: 'orders',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      input: z.object({ key: z.string().optional(), fail: z.boolean().optional() }),
+      output: z.object({ id: z.string() }),
+      effects: { ...effects, capabilities: ['billing.charge'] },
+      handler: async (ctx, input) => {
+        const result = (await ctx.capabilities.invoke(
+          'billing.charge' as never,
+          { amount: 9 },
+          input.key !== undefined ? { idempotencyKey: input.key } : undefined,
+        )) as { id: string };
+        if (input.fail) throw new PlumbusError('validation', 'parent failed');
+        return { id: result.id };
+      },
+    }) as unknown as CapabilityContract;
+    const ctx = createTestContext({
+      auth: { userId: 'ada', tenantId: 't1', roles: ['admin'] },
+      capabilities: [charge, checkout],
+      ...(options.store ? { idempotencyStore: options.store } : {}),
+    });
+    if (options.withTransaction) {
+      ctx.__runtime = {
+        ...ctx.__runtime,
+        withTransaction: async <T>(fn: (scope: TransactionScope) => Promise<T>) => {
+          const deferred: Array<() => Promise<void>> = [];
+          const rollback: Array<() => Promise<void>> = [];
+          const scope: TransactionScope = {
+            data: ctx.data,
+            events: ctx.events,
+            deferred,
+            rollback,
+          };
+          try {
+            const result = await fn(scope);
+            for (const cb of deferred) await cb();
+            return result;
+          } catch (err) {
+            for (const cb of rollback) await cb();
+            throw err;
+          }
+        },
+      };
+    }
+    return { runs, checkout, ctx };
+  }
+
+  it('runs the nested capability once per key using the store from the context', async () => {
+    const store = createInMemoryIdempotencyStore();
+    const { runs, checkout, ctx } = setup({ store });
+    const a = await executeCapability(checkout, ctx, { key: 'nested' });
+    const b = await executeCapability(checkout, ctx, { key: 'nested' });
+    expect(a).toEqual(b);
+    expect(runs.count).toBe(1);
+    await executeCapability(checkout, ctx, {});
+    expect(runs.count).toBe(2);
+  });
+
+  it('throws IdempotencyConfigError when a key is passed without a configured store', async () => {
+    const { runs, checkout, ctx } = setup();
+    const result = await executeCapability(checkout, ctx, { key: 'k' });
+    expect(result.success).toBe(false);
+    if (!result.success) {
+      expect(result.error).toBeInstanceOf(IdempotencyConfigError);
+      expect(result.error.message).toContain('idempotency store');
+    }
+    expect(runs.count).toBe(0);
+  });
+
+  it('inside a transactional parent, stores the result only after commit and releases it on rollback', async () => {
+    const store = createInMemoryIdempotencyStore();
+    const complete = vi.spyOn(store, 'complete');
+    const abort = vi.spyOn(store, 'abort');
+    const { runs, checkout, ctx } = setup({ store, withTransaction: true });
+
+    const failed = await executeCapability(checkout, ctx, { key: 'tx', fail: true });
+    expect(failed.success).toBe(false);
+    expect(complete).not.toHaveBeenCalled();
+    expect(abort).toHaveBeenCalledOnce();
+
+    // The rolled-back nested result was not stored, so the key runs again.
+    const ok = await executeCapability(checkout, ctx, { key: 'tx' });
+    expect(ok.success).toBe(true);
+    expect(complete).toHaveBeenCalledOnce();
+    expect(runs.count).toBe(2);
+  });
+
+  it('an external-effects child outside the parent transaction keeps its stored result when the parent rolls back', async () => {
+    const store = createInMemoryIdempotencyStore();
+    const abort = vi.spyOn(store, 'abort');
+    const { runs, checkout, ctx } = setup({ store, withTransaction: true, external: true });
+
+    const failed = await executeCapability(checkout, ctx, { key: 'ext', fail: true });
+    expect(failed.success).toBe(false);
+    expect(runs.count).toBe(1);
+    // The charge reached the outside world; the parent rollback must not release its key.
+    expect(abort).not.toHaveBeenCalled();
+
+    // Retrying the parent with the same key replays the charge instead of running it again.
+    const retry = await executeCapability(checkout, ctx, { key: 'ext' });
+    expect(retry).toMatchObject({ success: true, data: { id: 'ch_1' } });
+    expect(runs.count).toBe(1);
+  });
+});
+
+describe('payload hashing of non-JSON values', () => {
+  function makeSchedule(runs: { count: number }) {
+    return defineCapability({
+      name: 'schedule',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      input: z.object({ at: z.date(), cents: z.bigint().optional() }),
+      output: z.object({ run: z.number() }),
+      effects,
+      handler: async () => {
+        runs.count += 1;
+        return { run: runs.count };
+      },
+    });
+  }
+
+  it('different dates under the same key conflict; the same date replays', async () => {
+    const runs = { count: 0 };
+    const cap = makeSchedule(runs);
+    const store = createInMemoryIdempotencyStore();
+    const first = await executeIdempotent(
+      cap,
+      ctxFor(),
+      { at: new Date('2026-01-01T00:00:00Z') },
+      { key: 'd', store },
+    );
+    expect(first).toMatchObject({ success: true, replayed: false });
+    const same = await executeIdempotent(
+      cap,
+      ctxFor(),
+      { at: new Date('2026-01-01T00:00:00Z') },
+      { key: 'd', store },
+    );
+    expect(same).toMatchObject({ success: true, replayed: true });
+    const other = await executeIdempotent(
+      cap,
+      ctxFor(),
+      { at: new Date('2026-06-01T00:00:00Z') },
+      { key: 'd', store },
+    );
+    expect(other.success === false && other.error).toBeInstanceOf(IdempotencyConflictError);
+    expect(runs.count).toBe(1);
+  });
+
+  it('accepts bigint inputs and tells different values apart', async () => {
+    const runs = { count: 0 };
+    const cap = makeSchedule(runs);
+    const store = createInMemoryIdempotencyStore();
+    const at = new Date('2026-01-01T00:00:00Z');
+    const first = await executeIdempotent(cap, ctxFor(), { at, cents: 10n }, { key: 'b', store });
+    expect(first).toMatchObject({ success: true, replayed: false });
+    const replay = await executeIdempotent(cap, ctxFor(), { at, cents: 10n }, { key: 'b', store });
+    expect(replay).toMatchObject({ success: true, replayed: true });
+    const conflict = await executeIdempotent(
+      cap,
+      ctxFor(),
+      { at, cents: 11n },
+      { key: 'b', store },
+    );
+    expect(conflict.success === false && conflict.error.code).toBe('idempotency_conflict');
+    expect(runs.count).toBe(1);
+  });
+
+  it('returns a validation failure instead of throwing when the input cannot be hashed', async () => {
+    const runs = { count: 0 };
+    const cap = defineCapability({
+      name: 'loop',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      input: z.custom<Record<string, unknown>>((value) => typeof value === 'object'),
+      output: z.object({ ok: z.boolean() }),
+      effects,
+      handler: async () => {
+        runs.count += 1;
+        return { ok: true };
+      },
+    });
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    const store = createInMemoryIdempotencyStore();
+    const claim = vi.spyOn(store, 'claim');
+    const result = await executeIdempotent(cap, ctxFor(), cyclic, { key: 'c', store });
+    expect(result.success === false && result.error.code).toBe('validation');
+    expect(claim).not.toHaveBeenCalled();
+    expect(runs.count).toBe(0);
+  });
+});

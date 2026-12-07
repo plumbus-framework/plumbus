@@ -1,5 +1,6 @@
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import type { JobDispatchService } from '../jobs/index.js';
+import type { IdempotencyStore } from '../idempotency/index.js';
 export type { JobDispatchService } from '../jobs/index.js';
 import type { DecisionCall, DecisionQuestions, DecisionResult } from '@plumbus/ai-decision/types';
 import type { z } from 'zod';
@@ -210,6 +211,8 @@ export interface TransactionScope {
   events: EventService;
   /** Side effects queued during the transaction; run only after commit succeeds */
   deferred?: Array<() => Promise<void>>;
+  /** @internal Callbacks run when the transaction rolls back (e.g. release idempotency claims). */
+  rollback?: Array<() => Promise<void>>;
 }
 
 export type WithTransactionFn = <T>(fn: (scope: TransactionScope) => Promise<T>) => Promise<T>;
@@ -620,8 +623,22 @@ export interface CapabilityDescription {
   inputSchema: Record<string, unknown>;
 }
 
+/** Options for {@link CapabilityService.invoke}. */
+export interface CapabilityInvokeOptions {
+  /**
+   * Idempotency key for the nested call. The first call with a key runs and its result is
+   * stored; a repeat with the same key and input returns the stored result. Requires an
+   * idempotency store in the context dependencies (`idempotencyStore`).
+   */
+  idempotencyKey?: string;
+}
+
 export interface CapabilityService {
-  invoke(name: RegisteredCapabilityName, input: unknown): Promise<unknown>;
+  invoke(
+    name: RegisteredCapabilityName,
+    input: unknown,
+    options?: CapabilityInvokeOptions,
+  ): Promise<unknown>;
   describe?(name: RegisteredCapabilityName): CapabilityDescription | undefined;
 }
 
@@ -653,8 +670,12 @@ export interface ExecutionRuntimeMetadata {
    * scope (e.g. nested AI), so success audits can still defer until parent commit.
    */
   deferredPostCommit?: Array<() => Promise<void>>;
+  /** @internal Rollback callbacks of the enclosing transactional parent (pairs with deferredPostCommit). */
+  deferredRollback?: Array<() => Promise<void>>;
   /** @internal Drizzle transaction runner wired by server/worker bootstrap. */
   withTransaction?: WithTransactionFn;
+  /** Idempotency store used by `ctx.capabilities.invoke(name, input, { idempotencyKey })`. */
+  idempotencyStore?: IdempotencyStore;
 }
 
 // ── Security Service ──
@@ -695,6 +716,11 @@ export interface ContextDependencies {
   invocationEmitScope?: ExecutionRuntimeMetadata['invocationEmitScope'];
   /** Drizzle transaction runner — tx-scoped data + events; audit stays on outer db. */
   withTransaction?: WithTransactionFn;
+  /**
+   * Store for idempotent nested calls: `ctx.capabilities.invoke(name, input, { idempotencyKey })`.
+   * Without one, passing a key throws `IdempotencyConfigError`.
+   */
+  idempotencyStore?: IdempotencyStore;
 }
 
 // ── Request Metadata ──

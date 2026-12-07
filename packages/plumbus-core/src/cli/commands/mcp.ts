@@ -53,7 +53,7 @@ export function registerMcpCommand(program: Command): void {
         info(`Exposing ${exposed.length} MCP tool(s)`);
       }
 
-      const { createMcpServer, startStdioServer, startHttpServer } = await loadMcpRuntime();
+      const { startStdioServer, startHttpServer } = await loadMcpRuntime();
 
       const mcpConfig = {
         registry: ctx.capabilities,
@@ -61,6 +61,8 @@ export function registerMcpCommand(program: Command): void {
         authAdapter: ctx.routeConfig.authAdapter,
         createDependencies: ctx.routeConfig.createDependencies,
         jobQueue: ctx.jobQueue,
+        ...(ctx.idempotencyStore ? { idempotencyStore: ctx.idempotencyStore } : {}),
+        ...(ctx.mcpServer ? { server: ctx.mcpServer } : {}),
       };
 
       const shutdown = async (): Promise<void> => {
@@ -69,9 +71,9 @@ export function registerMcpCommand(program: Command): void {
       };
 
       if (useStdio) {
-        const server = createMcpServer(mcpConfig);
         info('MCP stdio server running (PLUMBUS_MCP_TOKEN / Bearer for auth)');
-        await startStdioServer({ server });
+        // Built from the config so per-caller instructions resolve for the stdio principal.
+        await startStdioServer({ config: mcpConfig });
         process.on('SIGINT', () => {
           void shutdown().then(() => process.exit(0));
         });

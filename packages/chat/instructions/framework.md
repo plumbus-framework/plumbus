@@ -13,7 +13,7 @@ Built-in prompts use the system role for instructions and untrusted-data envelop
 
 This package is the chat primitive for Plumbus apps. Use it when the user wants a multi-turn conversational surface (help bot, support chat, in-product Q&A) with scope guards, budgets, citations, and a streaming UI.
 
-**`package.json` peer (framework releases):** `"@plumbus/core": "0.8.x"` — copy from `packages/mcp/package.json`; see `packages/plumbus-core/instructions/peer-dependencies.md`. Never use `^0.x` caret ranges.
+**`package.json` peer (framework releases):** `"@plumbus/core": "0.8.x"` — copy from `packages/ai-decision/package.json`; see `packages/plumbus-core/instructions/peer-dependencies.md`. Never use `^0.x` caret ranges.
 
 **Runtime floor:** existing Chat behavior remains **≥ 0.6.11**. Only the optional `policy.toolCalling.ai` per-call provider/model/reasoning override requires core **≥ 0.6.18**; the runtime fails clearly if that field is configured on an older core.
 

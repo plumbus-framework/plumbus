@@ -152,6 +152,7 @@ export function createExecutionContext(deps: ContextDependencies): ExecutionCont
     correlationId: deps.correlationId,
     invocationEmitScope: deps.invocationEmitScope,
     withTransaction: deps.withTransaction,
+    idempotencyStore: deps.idempotencyStore,
   };
 
   const ctx: ExecutionContext = {

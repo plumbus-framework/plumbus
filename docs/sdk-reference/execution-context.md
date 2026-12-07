@@ -44,7 +44,16 @@ Invoke another capability synchronously through the full execution pipeline. Tar
 
 ```typescript
 interface CapabilityService {
-  invoke(name: RegisteredCapabilityName, input: unknown): Promise<unknown>;
+  invoke(
+    name: RegisteredCapabilityName,
+    input: unknown,
+    options?: CapabilityInvokeOptions,
+  ): Promise<unknown>;
+}
+
+interface CapabilityInvokeOptions {
+  /** One key per logical operation; a repeat with the same key and input returns the stored result. */
+  idempotencyKey?: string;
 }
 ```
 
@@ -62,6 +71,7 @@ handler: async (ctx, input) => {
 - HTTP requests propagate `X-Correlation-Id` or `X-Request-Id` into `ctx.__runtime.correlationId` and audit metadata when present.
 - Nested `ctx.events.emit()` calls set `causationId` to the invoking capability's canonical name.
 - **Job** capabilities cannot be invoke targets — use job dispatch or flows.
+- **Idempotent nested calls:** `ctx.capabilities.invoke("billing.chargeCard", input, { idempotencyKey })` runs the target at most once per key (scoped to the target's canonical name, tenant and user) via `executeIdempotent`. It uses the `idempotencyStore` from the context dependencies (`createServer({ idempotencyStore })`, or an `idempotencyStore` export in `app/server.ts` — a store or `(db) => store`; `createTestContext({ idempotencyStore })` in tests). Passing a key with no store configured throws `IdempotencyConfigError`. A replay returns the stored output without running the target; a different input with the same key throws `IdempotencyConflictError` (`idempotency_conflict`). Inside a transactional parent the result is stored only after the parent commits and released if it rolls back. See [Idempotency](../core-concepts/idempotency.md).
 - Do **not** import other capability modules, call `.handler` directly, or use internal `ctx.__runtime` invokers — handlers only get the policy-enforced `ctx.capabilities` surface.
 - Flow steps should use flow `capability` step types rather than `ctx.capabilities.invoke` unless the runtime context explicitly supports it.
 - Runtimes with a **dynamic** allowlist (e.g. `@plumbus/chat` tool calling) cannot use `ctx.capabilities.invoke` — it throws `undeclaredInvocation` because the target is not in a static `effects.capabilities`. They resolve via `ctx.__runtime.resolveCapability(name)` and call `executeCapability(cap, ctx, input)`, which still enforces the target's access policy (`evaluateAccess`).
@@ -449,6 +459,8 @@ Each error maps to an HTTP status:
 | `validation()` | 400 |
 | `internal()` | 500 |
 | `dependencyViolation()` | 400 |
+
+Framework idempotency errors (`IdempotencyConflictError` → `idempotency_conflict`, 409; `IdempotencyAbortedError` / `IdempotencyInProgressError` → `conflict`, 409, `metadata.retryable: true`) are described in [Idempotency](../core-concepts/idempotency.md#errors).
 
 ---
 

@@ -36,6 +36,8 @@ export async function loadServerExtensions(
         mod.enableStrictStructuredOutputs ?? mod.default?.enableStrictStructuredOutputs;
       extensions.onEventDeadLetter = mod.onEventDeadLetter ?? mod.default?.onEventDeadLetter;
       extensions.onFlowError = mod.onFlowError ?? mod.default?.onFlowError;
+      extensions.idempotencyStore = mod.idempotencyStore ?? mod.default?.idempotencyStore;
+      extensions.mcpServer = mod.mcpServer ?? mod.default?.mcpServer;
       const authenticationRuntime = mod.authenticationRuntime ?? mod.default?.authenticationRuntime;
       if (authenticationRuntime !== undefined) {
         extensions.authenticationRuntime = authenticationRuntime;

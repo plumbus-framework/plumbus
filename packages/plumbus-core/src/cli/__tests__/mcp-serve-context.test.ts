@@ -1,9 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { resolveRuntimeQueues, createMcpAuthAdapter } = vi.hoisted(() => ({
+const { resolveRuntimeQueues, createMcpAuthAdapter, loadServerExtensions } = vi.hoisted(() => ({
   resolveRuntimeQueues: vi.fn(),
   createMcpAuthAdapter: vi.fn(),
+  loadServerExtensions: vi.fn(async () => ({})),
 }));
+
+vi.mock('../../runtime/load-extensions.js', () => ({ loadServerExtensions }));
 
 vi.mock('@plumbus/mcp', () => ({ createMcpAuthAdapter }));
 
@@ -225,5 +228,27 @@ describe('buildMcpServeContext capability invoke wiring', () => {
     expect(deps.resolveCapability).toBeTypeOf('function');
     expect(deps.invocationEmitScope).toBeDefined();
     expect(executionCtx.__runtime?.invokeCapability).toBeTypeOf('function');
+  });
+});
+
+describe('buildMcpServeContext mcpServer identity', () => {
+  beforeEach(() => {
+    resolveRuntimeQueues.mockReset().mockResolvedValue({
+      jobs: { publish: vi.fn() },
+      isDurable: false,
+      close: vi.fn(async () => {}),
+    });
+  });
+
+  it('exposes the mcpServer export of app/server.ts for `plumbus mcp serve`', async () => {
+    const mcpServer = { name: 'acme-mcp', instructions: () => 'hi' };
+    loadServerExtensions.mockResolvedValueOnce({ mcpServer } as never);
+    const ctx = await buildMcpServeContext();
+    expect(ctx.mcpServer).toBe(mcpServer);
+  });
+
+  it('leaves mcpServer unset without the export', async () => {
+    const ctx = await buildMcpServeContext();
+    expect(ctx).not.toHaveProperty('mcpServer');
   });
 });

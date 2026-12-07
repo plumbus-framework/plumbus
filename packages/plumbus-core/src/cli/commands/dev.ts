@@ -22,6 +22,7 @@ import {
   discoverRuntimeResources,
   needsJobQueuePublish,
   needsWorkerPool,
+  resolveIdempotencyStoreExtension,
   resolveRuntimeRole,
   shouldStartWorkerPool,
 } from '../../runtime/bootstrap.js';
@@ -192,6 +193,7 @@ export async function startDevServer(
     decisions: extensions.decisions,
     enableStrictStructuredOutputs: extensions.enableStrictStructuredOutputs,
     authenticationRuntime: extensions.authenticationRuntime,
+    idempotencyStore: resolveIdempotencyStoreExtension(extensions.idempotencyStore, db),
     jobQueue: jobQueueNeeded ? queues.jobs : undefined,
     checkQueueReadiness: queues.isDurable ? queues.pingRedis : undefined,
     metrics,

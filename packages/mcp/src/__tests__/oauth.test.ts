@@ -1,0 +1,498 @@
+import { createServer } from 'node:net';
+import { ClientCredentialsProvider } from '@modelcontextprotocol/sdk/client/auth-extensions.js';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import {
+  type AuthAdapter,
+  type CapabilityContract,
+  CapabilityRegistry,
+  type ContextDependencies,
+  createJwtAdapter,
+  defineCapability,
+  signJwt,
+} from '@plumbus/core';
+import { createTestContext } from '@plumbus/core/testing';
+import { z } from '@plumbus/core/zod';
+import Fastify, { type FastifyInstance } from 'fastify';
+import { afterEach, describe, expect, it } from 'vitest';
+import { type RegisterMcpOnFastifyOptions, registerMcpOnFastify } from '../transports/http.js';
+import type { McpOAuthOptions } from '../transports/oauth.js';
+import type { McpServerConfig } from '../types.js';
+
+// Placeholder only — not a real credential (min 32 chars for the adapter).
+const SIGNING_KEY = 'oauth-test-signing-key-placeholder-32+';
+const CLIENT_ID = 'report-agent';
+const CLIENT_SECRET = 'report-agent-secret';
+const effects = { data: [], events: [], external: [], ai: false };
+
+const ping = defineCapability({
+  name: 'ping',
+  domain: 'ops',
+  description: 'Public ping',
+  kind: 'query',
+  exposeAs: ['mcp'],
+  access: { public: true, scopes: ['never:checked'] },
+  input: z.object({}),
+  output: z.object({ ok: z.boolean() }),
+  effects,
+  handler: async () => ({ ok: true }),
+});
+
+const readReport = defineCapability({
+  name: 'readReport',
+  domain: 'reports',
+  description: 'Read a report',
+  kind: 'query',
+  exposeAs: ['mcp'],
+  access: { scopes: ['reports:read'], tenantScoped: false },
+  input: z.object({}),
+  output: z.object({ total: z.number() }),
+  effects,
+  handler: async () => ({ total: 42 }),
+});
+
+const purge = defineCapability({
+  name: 'purge',
+  domain: 'admin',
+  description: 'Purge data',
+  kind: 'action',
+  exposeAs: ['mcp'],
+  access: { scopes: ['admin:write'], tenantScoped: false },
+  input: z.object({}),
+  output: z.object({ purged: z.boolean() }),
+  effects,
+  handler: async () => ({ purged: true }),
+});
+
+const servers: FastifyInstance[] = [];
+afterEach(async () => {
+  await Promise.all(servers.splice(0).map((s) => s.close()));
+});
+
+async function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const probe = createServer();
+    probe.once('error', reject);
+    probe.listen(0, '127.0.0.1', () => {
+      const address = probe.address();
+      probe.close(() => {
+        if (address && typeof address === 'object') resolve(address.port);
+        else reject(new Error('no port'));
+      });
+    });
+  });
+}
+
+/** Fake authorization server: RFC 8414 metadata + a client_credentials token endpoint. */
+async function startAuthorizationServer(): Promise<{ issuer: string; tokenRequests: number }> {
+  const app = Fastify();
+  servers.push(app);
+  const state = { issuer: '', tokenRequests: 0 };
+  app.addContentTypeParser(
+    'application/x-www-form-urlencoded',
+    { parseAs: 'string' },
+    (_request, body, done) => done(null, Object.fromEntries(new URLSearchParams(String(body)))),
+  );
+  app.get('/.well-known/oauth-authorization-server', async () => ({
+    issuer: state.issuer,
+    authorization_endpoint: `${state.issuer}/authorize`,
+    token_endpoint: `${state.issuer}/token`,
+    response_types_supported: ['code'],
+    grant_types_supported: ['client_credentials'],
+    token_endpoint_auth_methods_supported: ['client_secret_basic'],
+  }));
+  app.post('/token', async (request, reply) => {
+    state.tokenRequests++;
+    const expected = `Basic ${Buffer.from(`${CLIENT_ID}:${CLIENT_SECRET}`).toString('base64')}`;
+    if (request.headers.authorization !== expected) {
+      return reply.code(401).send({ error: 'invalid_client' });
+    }
+    const params = z
+      .object({
+        grant_type: z.literal('client_credentials'),
+        scope: z.string(),
+        resource: z.string(),
+      })
+      .parse(request.body);
+    const scopes = params.scope.split(' ').filter(Boolean);
+    const accessToken = signJwt({
+      secret: SIGNING_KEY,
+      sub: CLIENT_ID,
+      scopes,
+      issuer: state.issuer,
+      audience: params.resource,
+      expiresIn: 300,
+    });
+    return {
+      access_token: accessToken,
+      token_type: 'Bearer',
+      expires_in: 300,
+      scope: params.scope,
+    };
+  });
+  await app.listen({ host: '127.0.0.1', port: 0 });
+  const address = app.server.address();
+  if (!address || typeof address === 'string') throw new Error('no address');
+  state.issuer = `http://127.0.0.1:${address.port}`;
+  return state;
+}
+
+function buildConfig(authAdapter: AuthAdapter): McpServerConfig {
+  const registry = new CapabilityRegistry();
+  registry.registerAll([ping, readReport, purge] as unknown as CapabilityContract[]);
+  const shared = createTestContext();
+  return {
+    registry,
+    db: {} as McpServerConfig['db'],
+    authAdapter,
+    createDependencies: (auth): ContextDependencies => ({
+      auth,
+      data: shared.data,
+      events: shared.events,
+      flows: shared.flows,
+      audit: shared.audit,
+      logger: shared.logger,
+      time: shared.time,
+      config: shared.config,
+      translations: shared.translations,
+    }),
+  };
+}
+
+interface ProtectedServer {
+  app: FastifyInstance;
+  base: string;
+  resource: string;
+  issuer: string;
+  metadataUrl: string;
+  token: (scopes: string[], audience?: string) => string;
+}
+
+async function startProtectedServer(
+  oauth: Partial<McpOAuthOptions> = {},
+  options: Omit<RegisterMcpOnFastifyOptions, 'oauth'> = {},
+): Promise<ProtectedServer> {
+  const as = await startAuthorizationServer();
+  const port = await freePort();
+  const base = `http://127.0.0.1:${port}`;
+  const resource = `${base}/mcp`;
+  const app = Fastify();
+  servers.push(app);
+  await registerMcpOnFastify(
+    app,
+    buildConfig(createJwtAdapter({ secret: SIGNING_KEY, issuer: as.issuer, audience: resource })),
+    {
+      ...options,
+      oauth: {
+        resource,
+        authorizationServers: [as.issuer],
+        scopesSupported: ['mcp:use', 'reports:read', 'admin:write'],
+        ...oauth,
+      },
+    },
+  );
+  await app.listen({ host: '127.0.0.1', port });
+  return {
+    app,
+    base,
+    resource,
+    issuer: as.issuer,
+    metadataUrl: `${base}/.well-known/oauth-protected-resource/mcp`,
+    token: (scopes, audience = resource) =>
+      signJwt({ secret: SIGNING_KEY, sub: CLIENT_ID, scopes, issuer: as.issuer, audience }),
+  };
+}
+
+const MCP_HEADERS = {
+  'content-type': 'application/json',
+  accept: 'application/json, text/event-stream',
+};
+
+function call(id: number, name: string): Record<string, unknown> {
+  return { jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: {} } };
+}
+
+describe('OAuth protected resource (end to end)', () => {
+  it('lets the MCP SDK client go from 401 to metadata to token to a tool call', async () => {
+    const as = await startAuthorizationServer();
+    const port = await freePort();
+    const resource = `http://127.0.0.1:${port}/mcp`;
+    const app = Fastify();
+    servers.push(app);
+    await registerMcpOnFastify(
+      app,
+      buildConfig(createJwtAdapter({ secret: SIGNING_KEY, issuer: as.issuer, audience: resource })),
+      {
+        oauth: {
+          resource,
+          authorizationServers: [as.issuer],
+          scopesSupported: ['reports:read'],
+          requiredScopes: ['reports:read'],
+        },
+      },
+    );
+    await app.listen({ host: '127.0.0.1', port });
+
+    const transport = new StreamableHTTPClientTransport(new URL(resource), {
+      authProvider: new ClientCredentialsProvider({
+        clientId: CLIENT_ID,
+        clientSecret: CLIENT_SECRET,
+        scope: 'reports:read',
+        expectedIssuer: as.issuer,
+      }),
+    });
+    const client = new Client({ name: 'oauth-e2e', version: '0.0.0' });
+    await client.connect(transport);
+    try {
+      const { tools } = await client.listTools();
+      expect(tools.map((t) => t.name).sort()).toEqual(['ops.ping', 'reports.readReport']);
+      const result = (await client.callTool({ name: 'reports.readReport', arguments: {} })) as {
+        content: Array<{ text: string }>;
+        isError?: boolean;
+      };
+      expect(result.isError).toBeFalsy();
+      expect(JSON.parse(result.content[0]?.text ?? '{}')).toEqual({ total: 42 });
+      expect(as.tokenRequests).toBe(1);
+    } finally {
+      await client.close();
+    }
+  });
+});
+
+describe('protected-resource metadata', () => {
+  it('is served at the root and path-suffixed well-known URLs', async () => {
+    const server = await startProtectedServer({
+      resourceDocumentation: 'https://docs.example.com/mcp',
+    });
+    for (const url of [
+      '/.well-known/oauth-protected-resource',
+      '/.well-known/oauth-protected-resource/mcp',
+    ]) {
+      const res = await server.app.inject({ method: 'GET', url });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toEqual({
+        resource: server.resource,
+        authorization_servers: [server.issuer],
+        scopes_supported: ['mcp:use', 'reports:read', 'admin:write'],
+        bearer_methods_supported: ['header'],
+        resource_documentation: 'https://docs.example.com/mcp',
+      });
+    }
+  });
+
+  it('is linked from the discovery document', async () => {
+    const server = await startProtectedServer();
+    const res = await server.app.inject({ method: 'GET', url: '/mcp/discovery' });
+    expect(res.json().auth).toEqual({
+      tokenHeader: 'Authorization',
+      tokenScheme: 'Bearer',
+      resourceMetadataUrl: server.metadataUrl,
+    });
+  });
+});
+
+describe('401 challenges', () => {
+  it('omits error when no token was sent', async () => {
+    const server = await startProtectedServer();
+    const res = await fetch(`${server.base}/mcp`, {
+      method: 'POST',
+      headers: MCP_HEADERS,
+      body: JSON.stringify(call(1, 'ops.ping')),
+    });
+    expect(res.status).toBe(401);
+    expect(res.headers.get('www-authenticate')).toBe(
+      `Bearer resource_metadata="${server.metadataUrl}"`,
+    );
+  });
+
+  it('answers a token for another audience with invalid_token', async () => {
+    const server = await startProtectedServer();
+    for (const token of [server.token(['mcp:use'], 'https://other.example.com/mcp'), 'garbage']) {
+      const res = await fetch(`${server.base}/mcp`, {
+        method: 'POST',
+        headers: { ...MCP_HEADERS, authorization: `Bearer ${token}` },
+        body: JSON.stringify(call(1, 'ops.ping')),
+      });
+      expect(res.status).toBe(401);
+      expect(res.headers.get('www-authenticate')).toBe(
+        `Bearer resource_metadata="${server.metadataUrl}", error="invalid_token"`,
+      );
+    }
+  });
+
+  it('challenges an invalid token on the discovery route', async () => {
+    const server = await startProtectedServer();
+    const res = await server.app.inject({
+      method: 'GET',
+      url: '/mcp/discovery',
+      headers: { authorization: 'Bearer garbage' },
+    });
+    expect(res.statusCode).toBe(401);
+    expect(res.headers['www-authenticate']).toBe(
+      `Bearer resource_metadata="${server.metadataUrl}", error="invalid_token"`,
+    );
+  });
+});
+
+describe('403 insufficient_scope', () => {
+  it('names the scopes a single tools/call needs', async () => {
+    const server = await startProtectedServer({ requiredScopes: ['mcp:use'] });
+    const res = await fetch(`${server.base}/mcp`, {
+      method: 'POST',
+      headers: { ...MCP_HEADERS, authorization: `Bearer ${server.token(['mcp:use'])}` },
+      body: JSON.stringify(call(1, 'reports.readReport')),
+    });
+    expect(res.status).toBe(403);
+    expect(res.headers.get('www-authenticate')).toBe(
+      `Bearer error="insufficient_scope", scope="mcp:use reports:read", resource_metadata="${server.metadataUrl}"`,
+    );
+  });
+
+  it('answers a batch with one 403 listing every scope across its calls', async () => {
+    const server = await startProtectedServer({ requiredScopes: ['mcp:use'] });
+    const res = await fetch(`${server.base}/mcp`, {
+      method: 'POST',
+      headers: {
+        ...MCP_HEADERS,
+        authorization: `Bearer ${server.token(['mcp:use', 'reports:read'])}`,
+      },
+      body: JSON.stringify([
+        call(1, 'reports.readReport'),
+        call(2, 'admin.purge'),
+        call(3, 'ops.ping'),
+      ]),
+    });
+    expect(res.status).toBe(403);
+    expect(res.headers.get('www-authenticate')).toBe(
+      `Bearer error="insufficient_scope", scope="mcp:use reports:read admin:write", resource_metadata="${server.metadataUrl}"`,
+    );
+  });
+
+  it('enforces requiredScopes on every request, not only tools/call', async () => {
+    const server = await startProtectedServer({ requiredScopes: ['mcp:use'] });
+    const res = await fetch(`${server.base}/mcp`, {
+      method: 'POST',
+      headers: { ...MCP_HEADERS, authorization: `Bearer ${server.token([])}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+    });
+    expect(res.status).toBe(403);
+    expect(res.headers.get('www-authenticate')).toContain('scope="mcp:use"');
+  });
+
+  it('ignores scopes on public tools and passes calls whose scopes are present', async () => {
+    const server = await startProtectedServer();
+    const token = server.token(['reports:read']);
+    for (const name of ['ops.ping', 'reports.readReport']) {
+      const res = await fetch(`${server.base}/mcp`, {
+        method: 'POST',
+        headers: { ...MCP_HEADERS, authorization: `Bearer ${token}` },
+        body: JSON.stringify(call(1, name)),
+      });
+      expect(res.status).toBe(200);
+    }
+  });
+});
+
+describe('discovery with oauth', () => {
+  it('lists only anonymous tools without a token and filters by a valid token', async () => {
+    const server = await startProtectedServer();
+    const names = async (headers: Record<string, string>): Promise<string[]> => {
+      const res = await server.app.inject({ method: 'GET', url: '/mcp/discovery', headers });
+      expect(res.statusCode).toBe(200);
+      return (res.json() as { manifest: { tools: Array<{ name: string }> } }).manifest.tools
+        .map((t) => t.name)
+        .sort();
+    };
+    expect(await names({})).toEqual(['ops.ping']);
+    expect(await names({ authorization: `Bearer ${server.token(['reports:read'])}` })).toEqual([
+      'ops.ping',
+      'reports.readReport',
+    ]);
+  });
+});
+
+describe('registration', () => {
+  const resource = 'https://mcp.example.com/mcp';
+  const oauth = { resource, authorizationServers: ['https://auth.example.com'] };
+
+  it('fails when the adapter does not declare that it verifies the audience', async () => {
+    const plain: AuthAdapter = { authenticate: async () => null };
+    await expect(registerMcpOnFastify(Fastify(), buildConfig(plain), { oauth })).rejects.toThrow(
+      /verifies the token audience/,
+    );
+    const noAudience = createJwtAdapter({ secret: SIGNING_KEY });
+    await expect(
+      registerMcpOnFastify(Fastify(), buildConfig(noAudience), { oauth }),
+    ).rejects.toMatchObject({ code: 'validation' });
+  });
+
+  it('fails when the adapter verifies a different audience', async () => {
+    const other = createJwtAdapter({ secret: SIGNING_KEY, audience: 'https://other.example.com' });
+    await expect(registerMcpOnFastify(Fastify(), buildConfig(other), { oauth })).rejects.toThrow(
+      /verifies the token audience/,
+    );
+  });
+
+  it('accepts a custom adapter that declares the resource among several audiences', async () => {
+    const custom: AuthAdapter = {
+      verifiesAudience: ['api', resource],
+      authenticate: async () => null,
+    };
+    const app = Fastify();
+    servers.push(app);
+    await expect(registerMcpOnFastify(app, buildConfig(custom), { oauth })).resolves.toBeDefined();
+  });
+
+  it('validates the oauth options with Zod', async () => {
+    const adapter = createJwtAdapter({ secret: SIGNING_KEY, audience: resource });
+    for (const bad of [
+      { ...oauth, resource: 'not a url' },
+      { ...oauth, resource: `${resource}#frag` },
+      { ...oauth, authorizationServers: [] },
+      { ...oauth, requiredScopes: ['has space'] },
+    ]) {
+      await expect(
+        registerMcpOnFastify(Fastify(), buildConfig(adapter), { oauth: bad }),
+      ).rejects.toMatchObject({ code: 'validation' });
+    }
+  });
+});
+
+describe('without oauth', () => {
+  it('keeps the bare 401 and serves no metadata', async () => {
+    const app = Fastify();
+    servers.push(app);
+    await registerMcpOnFastify(app, buildConfig(createJwtAdapter({ secret: SIGNING_KEY })));
+    const res = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: MCP_HEADERS,
+      payload: call(1, 'ops.ping'),
+    });
+    expect(res.statusCode).toBe(401);
+    expect(res.headers['www-authenticate']).toBeUndefined();
+    expect(res.json()).toEqual({ error: 'unauthorized' });
+    const metadata = await app.inject({
+      method: 'GET',
+      url: '/.well-known/oauth-protected-resource',
+    });
+    expect(metadata.statusCode).toBe(404);
+  });
+
+  it('does not check scopes before the SDK', async () => {
+    const app = Fastify();
+    servers.push(app);
+    await registerMcpOnFastify(app, buildConfig(createJwtAdapter({ secret: SIGNING_KEY })));
+    const token = signJwt({ secret: SIGNING_KEY, sub: 'u1' });
+    const res = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { ...MCP_HEADERS, authorization: `Bearer ${token}` },
+      payload: call(1, 'admin.purge'),
+    });
+    expect(res.statusCode).toBe(200);
+    // Without OAuth there is no scope pre-check: the denied tool answers like an unknown one.
+    expect(res.body).toContain('not_found');
+    expect(res.body).not.toContain('insufficient_scope');
+  });
+});

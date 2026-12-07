@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.2 — Unreleased
+
+Requires `@plumbus/core` 0.8.8 (peer `">=0.8.8 <0.9.0"`).
+
+- **Idempotency now runs on core's `executeIdempotent`,** so HTTP, MCP and in-process calls with the same key and principal share one result. Existing imports from `@plumbus/api` keep working (re-exported from core). Store keys now use the canonical capability name instead of the `operationId`, which only affects entries already in an in-memory store. Payloads are stored as SHA-256 hashes; `hashPayload` is a deprecated alias.
+- Routes fall back to the capability-level `idempotency` policy when `api.idempotency` is absent. With `api.idempotency.required: false`, a key that an authenticated caller sends is now honored. Keys must be 1–255 characters.
+- Anonymous callers keep their 0.3.1 behavior: on a public route whose idempotency is optional the key is ignored and the handler runs normally (no 401); on a route that requires a key, a missing key is 400 and an anonymous call with a key is 401.
+- Reusing a key with different input returns 409 `idempotency_conflict`. A concurrent duplicate whose first call fails now gets a retryable 409 instead of running the handler again.
+- `unauthorized` core errors map to 401.
+
 ## 0.3.1 — 2026-11-09
 
 - **Security release.** See [the 0.8.5 security upgrade notes](../../docs/upgrading-0.8.5-security.md) for every opt-in and warning.

@@ -103,7 +103,7 @@ MCP tool names use the **canonical** `<domain>.<capabilityName>` form (e.g. `bil
 
 ## What an agent sees
 
-- **`tools/list`** — every capability with `exposeAs: ['mcp']`. Each tool: `name` (canonical), `description` (`mcp.description` overrides `description`), `inputSchema` (JSON Schema from Zod input), `annotations` (`destructiveHint`, `readOnlyHint`).
+- **`tools/list`** — the capabilities with `exposeAs: ['mcp']` (never `kind: 'eventHandler'`) whose access policy allows *this caller* and that `McpServerConfig.isToolAvailable` (optional) keeps. Different callers get different lists; `tools/call` rechecks access every time. Each tool: `name` (canonical), `description` (`mcp.description` overrides `description`), `inputSchema` (JSON Schema from Zod input), `annotations` (`destructiveHint`, `readOnlyHint`).
 - **`tools/call`** — full Plumbus pipeline runs: Zod input validation → access policy → handler → Zod output validation → audit.
 - **Errors** map to `{ isError: true, content: [{ type: 'text', text: JSON.stringify(safeError) }] }` preserving the error code while filtering metadata and using generic internal/denial messages. Detailed diagnostics belong in server-side hooks.
 

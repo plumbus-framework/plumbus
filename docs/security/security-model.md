@@ -94,7 +94,7 @@ Application-owned MCP runtime wiring must supply the agent map; the current CLI 
 
 Resolved identity uses `provider: 'mcp'` and `userId` set to the configured `serviceAccountId`. Access then follows `serviceAccounts`, `scopes`, `roles`, and `tenantScoped` on each capability — same `evaluateAccess()` as HTTP.
 
-MCP follows the same per-capability `bypassTenantScope` rule as the HTTP route generator: when `access.tenantScoped: false`, the runtime calls `createDependencies(auth, { bypassTenantScope: true })`. Tenant-scoped capabilities (the default) still enforce tenant isolation. Scope-filtered `tools/list` is not implemented; all MCP-exposed tools appear in the list, with enforcement at `tools/call`.
+MCP follows the same per-capability `bypassTenantScope` rule as the HTTP route generator: when `access.tenantScoped: false`, the runtime calls `createDependencies(auth, { bypassTenantScope: true })`. Tenant-scoped capabilities (the default) still enforce tenant isolation. `tools/list` is filtered per caller: it lists only tools whose access policy (`evaluateAccess`) allows that caller and that the optional `isToolAvailable` hook keeps. Every `tools/call` is still rechecked, so a cached list never bypasses a revoked permission. Over HTTP, the transport can also act as an OAuth 2.0 protected resource; see [MCP OAuth](../mcp/oauth.md).
 
 See [MCP agent authentication](../mcp/agent-authentication.md).
 
@@ -124,6 +124,14 @@ const adapter = createJwtAdapter({
   },
 });
 ```
+
+`audience` also accepts an array; a token is accepted when its `aud` contains at least one of the listed values. An empty array is a configuration error.
+
+### Audience marker — `verifiesAudience`
+
+`AuthAdapter` has an optional readonly `verifiesAudience?: string | readonly string[]`. It declares the audience value(s) the adapter requires in every accepted token. `createJwtAdapter` sets it (as an array) when `audience` is configured, and `createOidcAdapter` always sets it to its `audience`. A custom adapter should set it only when its `authenticate` really rejects tokens for any other audience.
+
+Consumers that must not accept tokens minted for another service read the marker at startup. `@plumbus/mcp` with `oauth` configured refuses to register unless `verifiesAudience` includes the OAuth `resource` URL (see [MCP OAuth](../mcp/oauth.md)).
 
 ### Custom Claim Mapping
 

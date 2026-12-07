@@ -12,6 +12,14 @@ export {
   EncryptionConfigError,
   EncryptionPayloadError,
 } from './data-errors.js';
+export {
+  IdempotencyAbortedError,
+  IdempotencyConfigError,
+  IdempotencyConflictError,
+  type IdempotencyConflictReason,
+  IdempotencyInProgressError,
+} from './idempotency-errors.js';
+export { McpToolNameConflictError } from './mcp-errors.js';
 
 function createError(
   code: ErrorCode,

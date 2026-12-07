@@ -1,6 +1,6 @@
 {
   "name": "@plumbus/mcp",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "description": "Plumbus MCP runtime \u2014 expose capabilities to AI agents over Model Context Protocol",
   "type": "module",
   "main": "./dist/index.js",
@@ -49,13 +49,14 @@
     "node": "^22.12.0 || ^24.0.0 || >=26.0.0"
   },
   "peerDependencies": {
-    "@plumbus/core": "0.8.x"
+    "@plumbus/core": ">=0.8.8 <0.9.0"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
     "fastify": "^5.12.8"
   },
   "devDependencies": {
+    "@plumbus/api": "workspace:*",
     "@plumbus/core": "workspace:*",
     "@biomejs/biome": "^2.4.6",
     "@types/node": "^25.4.0",
