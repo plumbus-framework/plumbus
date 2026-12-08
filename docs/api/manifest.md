@@ -129,7 +129,7 @@ Each entry references a capability and describes its HTTP projection.
 | `path` | Yes | Route-relative path with `{param}` tokens. |
 | `stability` | No | Overrides inline stability. |
 | `auth.scopes` | No | Overrides inline OAuth scopes. |
-| `idempotency` | No | `{ required: boolean, header: string, ttl?: string }`. |
+| `idempotency` | No | `{ required: boolean, header: string, ttl?: string }`. Overrides the capability's `idempotency` policy (header name, requiredness, TTL) for HTTP; see [exposure-model.md](./exposure-model.md#idempotency). |
 | `test` | No | Test-intent config (see [test-intent](./test-intent.md)). |
 | `docs` | No | `summary`, `description`, `tags` for generated docs. |
 | `deprecation` | No | `sunset`, `replacement` for deprecated operations. |

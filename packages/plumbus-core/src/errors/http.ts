@@ -15,6 +15,7 @@ const statusMap: Record<ErrorCode, number> = {
   cancelled: 499, // Client Closed Request (nginx convention) — operation cancelled by caller
   dependencyViolation: 400,
   unauthorized: 401,
+  idempotency_conflict: 409,
 };
 
 function getMetadataStatusCode(error: PlumbusErrorLike): number | undefined {

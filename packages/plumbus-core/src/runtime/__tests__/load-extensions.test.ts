@@ -2,6 +2,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { resolveIdempotencyStoreExtension } from '../bootstrap.js';
 import { loadServerExtensions } from '../load-extensions.js';
 
 const directories: string[] = [];
@@ -40,5 +41,36 @@ describe('loadServerExtensions', () => {
     const extensions = await loadServerExtensions(root);
     expect(extensions).not.toHaveProperty('authenticationRuntime');
     expect(typeof extensions.onRoutesRegistered).toBe('function');
+  });
+
+  it('loads an mcpServer identity export (named or default)', async () => {
+    const named = await appWithServer(
+      'export const mcpServer = { name: "acme-mcp", instructions: (auth) => "hi " + auth.userId };\n',
+    );
+    const extensions = await loadServerExtensions(named);
+    expect(extensions.mcpServer?.name).toBe('acme-mcp');
+    expect(typeof extensions.mcpServer?.instructions).toBe('function');
+
+    const fromDefault = await appWithServer('export default { mcpServer: { title: "Acme" } };\n');
+    expect((await loadServerExtensions(fromDefault)).mcpServer).toEqual({ title: 'Acme' });
+  });
+
+  it('loads an idempotencyStore export (store or db factory) and resolves it', async () => {
+    const root = await appWithServer(
+      'export const idempotencyStore = (db) => ({ db, claim: async () => ({ status: "new" }), complete: async () => {}, abort: async () => {} });\n',
+    );
+    const extensions = await loadServerExtensions(root);
+    expect(typeof extensions.idempotencyStore).toBe('function');
+    const db = { name: 'db' } as never;
+    const store = resolveIdempotencyStoreExtension(extensions.idempotencyStore, db);
+    expect((store as unknown as { db: unknown }).db).toBe(db);
+
+    const plain = {
+      claim: async () => ({ status: 'new' as const }),
+      complete: async () => {},
+      abort: async () => {},
+    };
+    expect(resolveIdempotencyStoreExtension(plain, db)).toBe(plain);
+    expect(resolveIdempotencyStoreExtension(undefined, db)).toBeUndefined();
   });
 });

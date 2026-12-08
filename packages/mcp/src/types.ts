@@ -1,11 +1,56 @@
 import type {
   AuthAdapter,
   AuthContext,
+  CapabilityContract,
   CapabilityRegistry,
   ContextDependencies,
   EventQueue,
+  IdempotencyStore,
 } from '@plumbus/core';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
+
+/** One icon in the server's `serverInfo.icons` (MCP `Icon`). */
+export interface McpServerIcon {
+  /** URL or data URI of the icon. */
+  src: string;
+  /** MIME type, e.g. `image/png`. */
+  mimeType?: string;
+  /** Sizes the icon can be used at: `WxH` strings such as `48x48`, or `any`. */
+  sizes?: string[];
+}
+
+/**
+ * Per-caller server instructions: receives the authenticated caller (or an anonymous
+ * context) and returns the instructions to send in `initialize`, or `undefined` for none.
+ */
+export type McpServerInstructions =
+  | string
+  | ((auth: AuthContext) => string | undefined | Promise<string | undefined>);
+
+/**
+ * Server identity sent in the `initialize` result on every transport (Streamable HTTP
+ * stateless and stateful, stdio, `createTestMcpServer`). Validated when the server is
+ * created; an invalid value throws a structured validation error.
+ */
+export interface McpServerIdentity {
+  /** `serverInfo.name` (default `plumbus-mcp`). */
+  name?: string;
+  /** `serverInfo.version` (default: the `@plumbus/mcp` package version). */
+  version?: string;
+  /** `serverInfo.title`: human-readable display name. */
+  title?: string;
+  /** `serverInfo.websiteUrl`: absolute http(s) URL. */
+  websiteUrl?: string;
+  /** `serverInfo.icons`. */
+  icons?: McpServerIcon[];
+  /**
+   * `instructions` for the model. A function is resolved per caller: per session in
+   * stateful HTTP, per request in stateless HTTP, and with the env-token principal on
+   * stdio. A function that throws (or returns a non-string) sends no instructions and
+   * logs to stderr; `initialize` still succeeds.
+   */
+  instructions?: McpServerInstructions;
+}
 
 /** Mirrors RouteGeneratorConfig (packages/plumbus-core/src/api/route-generator.ts). */
 export interface McpServerConfig {
@@ -48,6 +93,30 @@ export interface McpServerConfig {
    * instead of executing in-process. Requires a worker process to dequeue.
    */
   jobQueue?: EventQueue;
+  /**
+   * Optional per-caller availability check, applied after the access policy. Return
+   * `false` to hide a tool from `tools/list` (and the authenticated discovery
+   * document) and to refuse `tools/call` for it with the same `not_found` result an
+   * unknown tool gets — including the task path for `kind: 'job'`. Use it to hide
+   * tools whose backing service is down. `auth` is the caller, or an anonymous
+   * context (`provider: 'anonymous'`, no `userId`) for unauthenticated callers.
+   * A hook that throws counts as `false`.
+   */
+  isToolAvailable?: (cap: CapabilityContract, auth: AuthContext) => boolean | Promise<boolean>;
+  /**
+   * Store for idempotent tool calls (capabilities with an `idempotency` policy). The key comes
+   * from `params._meta["dev.plumbus/idempotency-key"]`, else the injected `idempotencyKey`
+   * argument. Default: an in-memory store shared by every session of this config (warns once
+   * in production). Pass `createPostgresIdempotencyStore(db)` — the same store as
+   * `registerApiRoutes` — so retries survive restarts and match across transports.
+   */
+  idempotencyStore?: IdempotencyStore;
+  /**
+   * Server identity and instructions sent in `initialize` on every transport. The
+   * `name` / `version` passed in `createMcpServer(config, options)` win over these,
+   * for compatibility.
+   */
+  server?: McpServerIdentity;
 }
 
 export interface McpToolCallInfo {

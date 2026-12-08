@@ -52,8 +52,8 @@ Manifest, policy, path-param, and fixture findings exist **only** in `plumbus ap
 | | |
 |---|---|
 | **Severity** | Warning |
-| **Trigger** | API-exposed capability with `access.public: true` and a mutating HTTP method (`POST`, `PATCH`, `PUT`, `DELETE`) lacks `api.idempotency` metadata |
-| **Remediation** | Add `api.idempotency: { required: true, header: 'Idempotency-Key' }` |
+| **Trigger** | API-exposed capability with `access.public: true` and a mutating HTTP method (`POST`, `PATCH`, `PUT`, `DELETE`) has neither a capability `idempotency` policy nor `api.idempotency` metadata |
+| **Remediation** | Add `idempotency: { mode: 'required' }` to the capability (all transports) or `api.idempotency: { required: true, header: 'Idempotency-Key' }` (HTTP only) |
 
 Public mutations without documented idempotency are risky — retries from partners can double-apply side effects.
 

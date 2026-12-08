@@ -1,6 +1,7 @@
 // ── Execution Module ──
 // Capability execution pipeline: context factory, authorization (deny-by-default),
-// capability executor (validate → authorize → execute → audit), and capability registry.
+// capability executor (validate → authorize → execute → audit), idempotent execution
+// (executeIdempotent: one run per idempotency key, replayed on retry), and capability registry.
 //
 // Key exports: executeCapability, createExecutionContext, evaluateAccess, CapabilityRegistry
 
@@ -15,6 +16,16 @@ export type {
 } from './capability-executor.js';
 
 export type { CapabilityErrorInfo } from './capability-error-hook.js';
+
+export {
+  capabilityIdempotencyTtlMs,
+  executeIdempotent,
+  MAX_IDEMPOTENCY_KEY_LENGTH,
+} from './execute-idempotent.js';
+export type {
+  ExecuteIdempotentOptions,
+  IdempotentCapabilityResult,
+} from './execute-idempotent.js';
 
 export { evaluateAccess } from './authorization.js';
 export type { AuthorizationResult } from './authorization.js';

@@ -64,6 +64,21 @@ describe('api governance rules', () => {
     expect(signals.some((s) => s.rule === 'api.public-mutation-without-idempotency')).toBe(true);
   });
 
+  it('api.public-mutation-without-idempotency accepts a capability idempotency policy', () => {
+    const signals = ruleApiPublicMutationWithoutIdempotency.evaluate(
+      inventory([
+        mockCap({
+          kind: 'action',
+          exposeAs: ['api'],
+          access: { public: true },
+          idempotency: { mode: 'required' },
+          api: { operationId: 'x', method: 'POST', path: '/x' },
+        }),
+      ]),
+    );
+    expect(signals).toHaveLength(0);
+  });
+
   it('api.missing-auth signals api-exposed cap without auth metadata', () => {
     const signals = ruleApiMissingAuth.evaluate(
       inventory([

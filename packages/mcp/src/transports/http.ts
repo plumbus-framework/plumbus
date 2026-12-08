@@ -5,7 +5,17 @@ import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
 import type { AuthContext } from '@plumbus/core';
 import { buildMcpManifest } from '@plumbus/core/mcp';
 import type { FastifyInstance, FastifyReply } from 'fastify';
+import { anonymousAuthContext, buildManifestFor } from '../tool-visibility.js';
 import type { McpServerConfig } from '../types.js';
+import {
+  insufficientScopeChallenge,
+  type McpOAuthOptions,
+  missingScopeRequirement,
+  protectedResourceMetadata,
+  type ResolvedMcpOAuth,
+  resolveMcpOAuth,
+  unauthorizedChallenge,
+} from './oauth.js';
 
 export interface RegisterMcpOnFastifyOptions {
   /** MCP Streamable HTTP path (default `/mcp`) */
@@ -39,6 +49,15 @@ export interface RegisterMcpOnFastifyOptions {
    * released; clients get `404 Session not found` and re-initialize.
    */
   sessionIdleTimeoutMs?: number;
+  /**
+   * Make the transport an OAuth 2.0 protected resource (MCP authorization spec
+   * 2025-11-25, RFC 9728). Serves the protected-resource metadata, answers missing
+   * or invalid tokens with a `WWW-Authenticate` challenge pointing at it, and refuses
+   * requests whose token lacks a required scope with `403 insufficient_scope`.
+   * Registration fails unless `config.authAdapter.verifiesAudience` is exactly
+   * `oauth.resource` (a string or a one-element array). Omit to keep the plain Bearer behavior. See docs/mcp/oauth.md.
+   */
+  oauth?: McpOAuthOptions;
 }
 
 interface McpHttpSession {
@@ -63,6 +82,15 @@ function sendJsonRpcError(
   return reply.code(status).send({ jsonrpc: '2.0', error: { code, message }, id: null });
 }
 
+/** Production servers without OAuth still serve the full tool list to anonymous discovery. */
+function warnAnonymousDiscovery(): void {
+  console.warn(
+    '[plumbus:mcp] Discovery served the full tool list to a caller without a valid token. ' +
+      'Configure `oauth` (anonymous callers then see only public tools) or set ' +
+      '`requireDiscoveryAuth: true`. The next minor line will stop listing tools to anonymous callers.',
+  );
+}
+
 function isInitializeBody(body: unknown): boolean {
   return Array.isArray(body) ? body.some((m) => isInitializeRequest(m)) : isInitializeRequest(body);
 }
@@ -80,7 +108,9 @@ export async function registerMcpOnFastify(
   config: McpServerConfig,
   mcpOptions: RegisterMcpOnFastifyOptions = {},
 ): Promise<{ server: Server; transport: StreamableHTTPServerTransport }> {
-  const { createMcpServer, releaseMcpSessionTasks } = await import('../server.js');
+  const { createMcpServer, createMcpServerForCaller, releaseMcpSessionTasks } = await import(
+    '../server.js'
+  );
   const path = mcpOptions.path ?? '/mcp';
   const discoveryPath = mcpOptions.discoveryPath ?? '/mcp/discovery';
   const stateless = mcpOptions.stateless ?? true;
@@ -94,6 +124,13 @@ export async function registerMcpOnFastify(
       `maxRequestBodySize must be a positive number of bytes, got ${String(maxRequestBodySize)}`,
     );
   }
+
+  // Validated before anything is started: a bad `oauth` block or an adapter that
+  // does not verify the audience fails registration.
+  const oauth: ResolvedMcpOAuth | undefined =
+    mcpOptions.oauth !== undefined
+      ? resolveMcpOAuth(mcpOptions.oauth, config.authAdapter, path)
+      : undefined;
 
   // Validates the config eagerly (e.g. maxToolInputElements) and keeps the
   // historical `{ server, transport }` return shape.
@@ -157,11 +194,27 @@ export async function registerMcpOnFastify(
     } catch {
       /* fail closed */
     }
-    if (!auth) return reply.code(401).send({ error: 'unauthorized' });
+    if (!auth) {
+      if (oauth)
+        reply.header('www-authenticate', unauthorizedChallenge(oauth, header !== undefined));
+      return reply.code(401).send({ error: 'unauthorized' });
+    }
+
+    // Scopes are checked on the parsed JSON-RPC body before the SDK owns the socket.
+    if (oauth) {
+      const scopes = await missingScopeRequirement(oauth, config, request.body, auth);
+      if (scopes !== undefined) {
+        return reply
+          .code(403)
+          .header('www-authenticate', insufficientScopeChallenge(oauth, scopes))
+          .send({ error: 'insufficient_scope' });
+      }
+    }
 
     if (stateless) {
       // The SDK refuses to reuse a stateless transport: one server + transport per request.
-      const server = createMcpServer(config);
+      // Instructions are resolved for this request's principal.
+      const server = await createMcpServerForCaller(config, auth);
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
         maxRequestBodySize,
@@ -197,7 +250,8 @@ export async function registerMcpOnFastify(
     }
 
     const principal = principalKey(auth);
-    const server = createMcpServer(config);
+    // One server per session, created after auth: instructions are resolved for its principal.
+    const server = await createMcpServerForCaller(config, auth);
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
       maxRequestBodySize,
@@ -223,26 +277,59 @@ export async function registerMcpOnFastify(
     await transport.handleRequest(request.raw, reply.raw, request.body);
   });
 
-  app.get(discoveryPath, async (request, reply) => {
-    if (requireDiscoveryAuth) {
-      const authHeader =
-        typeof request.headers.authorization === 'string'
-          ? request.headers.authorization
-          : undefined;
-      const auth = await config.authAdapter.authenticate(authHeader);
-      if (!auth) {
-        await reply.code(401).send({ error: 'unauthorized' });
-        return;
-      }
+  if (oauth) {
+    const metadata = protectedResourceMetadata(oauth);
+    for (const metadataPath of oauth.metadataPaths) {
+      app.get(metadataPath, async (_request, reply) => {
+        await reply.header('cache-control', 'max-age=3600').send(metadata);
+      });
     }
-    const manifest = buildMcpManifest(config.registry);
-    await reply.send({
-      manifest,
-      auth: {
-        tokenHeader: 'Authorization',
-        tokenScheme: 'Bearer',
-      },
-    });
+  }
+
+  let warnedAnonymousDiscovery = false;
+  const authHints = {
+    tokenHeader: 'Authorization',
+    tokenScheme: 'Bearer',
+    ...(oauth && { resourceMetadataUrl: oauth.resourceMetadataUrl }),
+  };
+
+  app.get(discoveryPath, async (request, reply) => {
+    const authHeader =
+      typeof request.headers.authorization === 'string' ? request.headers.authorization : undefined;
+    const refuse = async (): Promise<void> => {
+      if (oauth) {
+        reply.header('www-authenticate', unauthorizedChallenge(oauth, authHeader !== undefined));
+      }
+      await reply.code(401).send({ error: 'unauthorized' });
+    };
+
+    let auth: AuthContext | null = null;
+    if (authHeader !== undefined) {
+      try {
+        auth = await config.authAdapter.authenticate(authHeader);
+      } catch {
+        return refuse();
+      }
+      // A presented but invalid token is refused when discovery is protected.
+      if (!auth && (requireDiscoveryAuth || oauth)) return refuse();
+    } else if (requireDiscoveryAuth) {
+      return refuse();
+    }
+
+    let manifest: ReturnType<typeof buildMcpManifest>;
+    if (auth) {
+      manifest = await buildManifestFor(config, auth);
+    } else if (oauth) {
+      manifest = await buildManifestFor(config, anonymousAuthContext());
+    } else {
+      // Documented legacy behavior: callers without a valid token get the full list.
+      if (!warnedAnonymousDiscovery && process.env.NODE_ENV === 'production') {
+        warnedAnonymousDiscovery = true;
+        warnAnonymousDiscovery();
+      }
+      manifest = buildMcpManifest(config.registry);
+    }
+    await reply.send({ manifest, auth: authHints });
   });
 
   return { server: compatServer, transport: compatTransport };
@@ -255,6 +342,8 @@ export interface StartHttpServerOptions {
   mcpPath?: string;
   /** Forwarded to `registerMcpOnFastify` — see `RegisterMcpOnFastifyOptions.maxRequestBodySize`. */
   maxRequestBodySize?: number;
+  /** Forwarded to `registerMcpOnFastify` — see `RegisterMcpOnFastifyOptions.oauth`. */
+  oauth?: McpOAuthOptions;
 }
 
 /** Standalone Fastify server exposing MCP over Streamable HTTP. */
@@ -267,6 +356,7 @@ export async function startHttpServer(options: StartHttpServerOptions): Promise<
   await registerMcpOnFastify(app, options.config, {
     path: options.mcpPath,
     maxRequestBodySize: options.maxRequestBodySize,
+    oauth: options.oauth,
   });
 
   const host = options.host ?? '0.0.0.0';

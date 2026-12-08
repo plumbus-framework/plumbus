@@ -20,8 +20,11 @@ export type {
   CapabilityEffects,
   CapabilityExplanationConfig,
   CapabilityExposeAs,
+  CapabilityIdempotencyPolicy,
   McpExposureConfig,
+  McpToolAnnotationHints,
 } from './capability.js';
+export { IdempotencyMode } from './capability.js';
 // ── Config ──
 export type {
   AIProviderConfig,
@@ -32,6 +35,7 @@ export type {
   Environment,
   McpAgentConfig,
   McpConfig,
+  McpServerIdentityConfig,
   PlumbusConfig,
   PromptModelOverride,
   QueueConfig,
@@ -52,6 +56,8 @@ export type {
   AITokenUsage,
   AIToolCallsGenerateResult,
   AIToolEnabledGenerateResult,
+  CapabilityInvokeOptions,
+  CapabilityService,
   ConfigService,
   DataService,
   EventService,

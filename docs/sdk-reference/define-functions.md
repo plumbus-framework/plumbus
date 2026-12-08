@@ -71,10 +71,45 @@ const getUser = defineCapability({
 | `audit` | `AuditConfig` | No | Audit trail configuration |
 | `explanation` | `ExplanationConfig` | No | Explainability settings |
 | `trigger` | `EventHandlerTrigger` | No | **Only `kind: "eventHandler"`** — `{ event: string, versionConstraint?: string }` for auto-registration at worker startup (0.5+) |
+| `idempotency` | `{ mode: 'required' \| 'optional'; ttl?: string }` | No | **Only `kind: "action"` / `"job"`** — safe-retry policy honored by HTTP, MCP and `ctx.capabilities.invoke`. See [Idempotency](#idempotency) |
 | `transactional` | `boolean` | No | When `false`, opts this capability out of the transactional outbox (default: `true` for `action` / `eventHandler`, auto-excluded for `job`, `effects.ai: true`, and non-empty `effects.external`) |
 | `handler` | `(ctx, input) => Promise<output>` | Yes | Business logic implementation |
 
 `trigger` on non-`eventHandler` kinds throws at define time. Omit `trigger` to keep manual `ConsumerRegistry` wiring only.
+
+### MCP tool metadata (`mcp`)
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `description` | `string` | Agent-facing description (overrides `description`) |
+| `dangerous` | `boolean` | Derives `annotations.destructiveHint` |
+| `agentTags` | `readonly string[]` | Tool-selection hints in the manifest and skill files |
+| `name` | `string` | Public MCP tool name, 1–128 characters of `[A-Za-z0-9_.-]`. Default: canonical `<domain>.<name>`. `tools/call` accepts it and the canonical name; execution, audit, hooks, tasks and idempotency keys use the canonical name. Must be unique across all MCP tools' public and canonical names (`McpToolNameConflictError` at manifest build / server creation) |
+| `title` | `string` | Human-readable tool title (`Tool.title` in `tools/list` and the manifest) |
+| `annotations` | `{ title?, readOnlyHint?, destructiveHint?, idempotentHint?, openWorldHint? }` | Merged over the derived annotations (`readOnlyHint` = `kind === 'query'`, `destructiveHint` = `dangerous`); explicit values win |
+
+The block is validated with a strict Zod schema; an invalid `mcp.name` throws a validation error with `metadata.field: 'mcp.name'`. See [Expose a capability](../mcp/expose-a-capability.md).
+
+### Idempotency
+
+```typescript
+defineCapability({
+  name: "chargeCard",
+  kind: "action",
+  domain: "billing",
+  idempotency: { mode: "required", ttl: "24h" },
+  // ...
+});
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `mode` | `'required' \| 'optional'` | `required`: every HTTP/MCP call must carry a key. `optional`: a key is used when sent. |
+| `ttl` | `string` | How long a stored result replays: `<n>s`, `<n>m`, `<n>h` or `<n>d` (positive). Default: the store's default (24h). |
+
+`defineCapability` throws when `idempotency` is set on a `query` or `eventHandler` capability, when `mode` is not `required`/`optional`, when `ttl` does not parse, or on unknown keys. The policy is deeply frozen with the contract.
+
+Over HTTP the key comes from the `Idempotency-Key` header; an `api.idempotency` block (inline or manifest) overrides the header name and requiredness for HTTP only. Over MCP the key comes from `params._meta["dev.plumbus/idempotency-key"]` or an `idempotencyKey` argument injected into the tool's input schema (an input field named `idempotencyKey` is therefore refused at MCP server startup). In-process, pass `ctx.capabilities.invoke(name, input, { idempotencyKey })`. Full semantics: [Idempotency](../core-concepts/idempotency.md).
 
 ### EffectsDeclaration
 

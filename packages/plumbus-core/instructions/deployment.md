@@ -200,6 +200,46 @@ npx plumbus worker start --health-port 3001
 
 **Redis is required** when API and worker run as separate replicas. Set `QUEUE_URL` or `REDIS_URL` on both containers.
 
+### Idempotency store
+
+Capabilities with an `idempotency` policy (and `@plumbus/api` routes with `api.idempotency`) need a **durable, shared** store once you run more than one instance or restart during retries. The in-memory default is per process and lost on restart; `registerApiRoutes` and the MCP server warn once in production when they use it.
+
+1. Register the opt-in entity so `plumbus migrate` creates the `plumbus_idempotency_key` table (it is not a built-in framework table; apps that skip this get no table and no drift warning):
+
+   ```ts
+   import { idempotencyEntity } from '@plumbus/core';
+
+   export const entities = [/* ...your entities... */ idempotencyEntity];
+   ```
+
+   Generate and apply the migration like any entity change (`plumbus migrate generate`, then apply it in your release job — never in the entrypoint, Rule 9).
+
+2. Export the store from `app/server.ts`, on **its own small connection pool**. `plumbus dev`, `plumbus start` and `plumbus mcp serve` call the factory (with the app database, which this example ignores) and wire it into `ctx.capabilities.invoke` and the MCP server:
+
+   ```ts
+   import { createPostgresIdempotencyStore } from '@plumbus/core';
+   import { drizzle } from 'drizzle-orm/postgres-js';
+   import postgres from 'postgres';
+
+   // url: the app's database (same credentials and TLS settings as the app pool).
+   export const idempotencyStore = () =>
+     createPostgresIdempotencyStore(drizzle(postgres(url, { max: 2 })));
+   ```
+
+   Why: a keyed `ctx.capabilities.invoke` of a capability with external or AI effects runs outside its parent's transaction, so its claim needs a second connection while the parent holds one. On the app pool, with a pool of one or every connection held by parents, that claim would wait forever. A nested call that shares its parent's transaction claims through the parent's connection and needs no second one. On a shared pool the store still does not hang: each query fails after `acquireTimeoutMs` with a retryable `409` (`reason: 'idempotency_store_unavailable'`). Count the extra connections against your database's connection limit.
+
+   Pass the same store to `registerApiRoutes(app, routeConfig, capabilities, { idempotencyStore })` in `onRoutesRegistered`, and to `McpServerConfig.idempotencyStore` when you embed MCP yourself.
+
+3. Sweep expired rows. Expired records are replaced on the next claim of their key, so the sweep only bounds table size. The worker has no built-in maintenance hook for it; call `sweepExpiredIdempotencyKeys(db)` periodically, for example from a scheduled flow step or a cron job:
+
+   ```ts
+   import { sweepExpiredIdempotencyKeys } from '@plumbus/core';
+
+   const deleted = await sweepExpiredIdempotencyKeys(db); // completed past TTL + abandoned leases
+   ```
+
+Tuning (`createPostgresIdempotencyStore(db, options)`): `leaseMs` (30 s; a crashed holder's claim is taken over after it), `heartbeatMs` (lease / 3), `waitTimeoutMs` (30 s; duplicates on other instances then get a retryable `409`), `maxResultBytes` (256 KiB of encoded JSON; larger or unencodable results, such as circular ones, are not stored and the claim is released), `defaultTtlMs` (24 h), `acquireTimeoutMs` (10 s; the longest wait for one store query, connection included, before a retryable `409`; a claim insert that lands after that leaves an unheld in-flight row that expires after `leaseMs`). Replayed results keep their types (`Date`, `bigint`, `Map`, `Set`, `undefined`, non-finite numbers). Keep instance clocks synchronized (NTP): leases and expiry use the application clock. See [Idempotency](../../../docs/core-concepts/idempotency.md).
+
 ### Upgrading to 0.5 (workers, queues, and capability invocation)
 
 When upgrading `@plumbus/core` to **0.6.x** from 0.4.x:

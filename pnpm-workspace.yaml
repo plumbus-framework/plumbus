@@ -12,3 +12,12 @@ auditConfig:
     # tinyglobby/fdir, ui → next-intl → @parcel/watcher), whose glob patterns come from app
     # config, not request input. Remove once picomatch ships a fix.
     - GHSA-fc5q-39xc-vjpf
+
+overrides:
+  # cross-spawn < 7.1.1: Windows command/argument injection (GHSA-ghv9-86vm-4v8m,
+  # GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f). Reached through @modelcontextprotocol/sdk.
+  # Remove once the SDK depends on >= 7.1.1.
+  "cross-spawn@7": "^7.1.2"
+  # ws < 8.23.0: memory exhaustion via unbounded automatic pong responses (GHSA-37g9-w4hg-h9qr).
+  # Reached through vitest browser tooling and the voice packages.
+  "ws@8": "^8.23.0"

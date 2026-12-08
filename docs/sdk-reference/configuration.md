@@ -483,8 +483,22 @@ interface ServerConfig {
   resolveAiOverrides?: (db) => Promise<{ defaultModel?; defaultProvider?; promptOverrides? }>;
   onAICostRecorded?: (record, costContext, db) => void | Promise<void>;
   enableStrictStructuredOutputs?: boolean;
+  idempotencyStore?: IdempotencyStore; // for ctx.capabilities.invoke(name, input, { idempotencyKey })
 }
 ```
+
+### `idempotencyStore`
+
+Store used by `ctx.capabilities.invoke(name, input, { idempotencyKey })` in request handlers. Without one, passing a key throws `IdempotencyConfigError`. Under `plumbus dev`, `plumbus start` and `plumbus mcp serve`, export it from `app/server.ts` — either a store or a factory receiving the app database — and the CLI wires it into request contexts and the MCP server:
+
+```typescript
+// app/server.ts
+import { createPostgresIdempotencyStore } from "@plumbus/core";
+
+export const idempotencyStore = (db) => createPostgresIdempotencyStore(db);
+```
+
+`@plumbus/api` routes take the store separately (`registerApiRoutes(..., { idempotencyStore })`). The durable store needs `idempotencyEntity` in the entity list. In production give it its own small pool (`createPostgresIdempotencyStore(drizzle(postgres(url, { max: 2 })))`) so nested keyed calls never wait for a connection held by their parent's transaction; see [the durable store](../core-concepts/idempotency.md#stores). See [Idempotency](../core-concepts/idempotency.md).
 
 ### `onCapabilityError` Hook
 

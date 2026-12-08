@@ -189,3 +189,40 @@ describe('createTransactionRunner', () => {
     expect(second).toHaveBeenCalledOnce();
   });
 });
+
+describe('createTransactionRunner rollback callbacks', () => {
+  function runnerWith(transaction: (fn: (tx: never) => Promise<unknown>) => Promise<unknown>) {
+    return createTransactionRunner({
+      db: { transaction: vi.fn(transaction) } as never,
+      entities: { createDataService: vi.fn(() => ({})) } as never,
+      events: { get: vi.fn() } as never,
+      getAuth: () => ({ userId: 'u1', roles: [], scopes: [], provider: 'test' }),
+      getAudit: () => ({ record: vi.fn() }) as never,
+    });
+  }
+
+  it('runs rollback callbacks (not deferred ones) when the transaction fails', async () => {
+    const runner = runnerWith(async (fn) => fn({} as never));
+    const deferred = vi.fn(async () => {});
+    const rolledBack = vi.fn(async () => {});
+    await expect(
+      runner(async (scope) => {
+        scope.deferred?.push(deferred);
+        scope.rollback?.push(rolledBack);
+        throw new Error('tx failed');
+      }),
+    ).rejects.toThrow('tx failed');
+    expect(rolledBack).toHaveBeenCalledOnce();
+    expect(deferred).not.toHaveBeenCalled();
+  });
+
+  it('does not run rollback callbacks after a commit', async () => {
+    const runner = runnerWith(async (fn) => fn({} as never));
+    const rolledBack = vi.fn(async () => {});
+    await runner(async (scope) => {
+      scope.rollback?.push(rolledBack);
+      return 1;
+    });
+    expect(rolledBack).not.toHaveBeenCalled();
+  });
+});

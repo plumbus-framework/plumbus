@@ -33,6 +33,23 @@ export interface CapabilityExplanationConfig {
 export type CapabilityExposeAs = 'mcp' | 'api';
 
 // ── MCP exposure (agent surface) ──
+/**
+ * MCP tool annotation hints (MCP `ToolAnnotations`). Every field is optional; explicit
+ * values set on `mcp.annotations` win over the ones Plumbus derives from the contract.
+ */
+export interface McpToolAnnotationHints {
+  /** Human-readable title shown by clients that read annotations. */
+  title?: string;
+  /** The tool does not modify its environment. Derived: `kind === 'query'`. */
+  readOnlyHint?: boolean;
+  /** The tool may perform destructive updates. Derived: `mcp.dangerous ?? false`. */
+  destructiveHint?: boolean;
+  /** Repeating the call with the same arguments has no additional effect. Not derived. */
+  idempotentHint?: boolean;
+  /** The tool interacts with an open world of external entities. Not derived. */
+  openWorldHint?: boolean;
+}
+
 export interface McpExposureConfig {
   /** Agent-facing description override for MCP manifest and skills */
   description?: string;
@@ -40,6 +57,17 @@ export interface McpExposureConfig {
   dangerous?: boolean;
   /** Categorization hints for tool selection (manifest + skills) */
   agentTags?: readonly string[];
+  /**
+   * Public MCP tool name (1–128 characters of `[A-Za-z0-9_.-]`). Default: the canonical
+   * `<domain>.<name>`. `tools/list`, the manifest and skill files show it; execution,
+   * audit, hooks, tasks and idempotency keys keep the canonical name. Must be unique
+   * across every MCP tool's public and canonical names.
+   */
+  name?: string;
+  /** Human-readable tool title (`Tool.title` in `tools/list` and the manifest). */
+  title?: string;
+  /** Annotation hints merged over the derived ones; explicit values win. */
+  annotations?: McpToolAnnotationHints;
 }
 
 // ── API exposure (external-system surface) ──
@@ -64,10 +92,32 @@ export type ApiHttpMethod = (typeof ApiHttpMethod)[keyof typeof ApiHttpMethod];
 export type ApiTestMode = 'validate-only' | 'safe-reply';
 
 export interface ApiIdempotencyConfig {
+  /** When true, requests without the header get 400. Overrides the capability policy over HTTP. */
   required: boolean;
   /** Header carrying the idempotency key. Default 'Idempotency-Key'. */
   header: string;
-  /** Metadata only in v1 (no persistence). e.g. '24h'. */
+  /** Stored-result lifetime, e.g. '24h' (`<n>s|m|h|d`). Falls back to the capability policy. */
+  ttl?: string;
+}
+
+// ── Capability idempotency policy (all transports) ──
+export const IdempotencyMode = {
+  /** Every call must carry an idempotency key. */
+  Required: 'required',
+  /** A key is used when the caller sends one. */
+  Optional: 'optional',
+} as const;
+export type IdempotencyMode = (typeof IdempotencyMode)[keyof typeof IdempotencyMode];
+
+/**
+ * Transport-independent idempotency policy for `action` and `job` capabilities. HTTP
+ * (`Idempotency-Key` header unless `api.idempotency` says otherwise), MCP (`_meta` key or
+ * the injected `idempotencyKey` argument) and `ctx.capabilities.invoke({ idempotencyKey })`
+ * all honor it. See docs/core-concepts/idempotency.md.
+ */
+export interface CapabilityIdempotencyPolicy {
+  mode: IdempotencyMode;
+  /** Stored-result lifetime, `<n>s|m|h|d` (e.g. '24h'). Default: the store's default (24h). */
   ttl?: string;
 }
 
@@ -138,6 +188,8 @@ export interface CapabilityContract<
   api?: ApiExposureConfig;
   /** Event subscription for kind: 'eventHandler' — optional; enables auto-registration */
   trigger?: EventHandlerTrigger;
+  /** Safe-retry policy for `action` / `job` capabilities (see docs/core-concepts/idempotency.md). */
+  idempotency?: CapabilityIdempotencyPolicy;
   /**
    * When `false`, opts out of the transactional outbox for this capability.
    * Default: transactional for `action` / `eventHandler` (auto-excluded for `job` and `effects.ai: true`).

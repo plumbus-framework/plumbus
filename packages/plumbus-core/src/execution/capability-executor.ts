@@ -59,6 +59,7 @@ function buildHandlerContext(
       ...handlerRuntime,
       ...(scope ? { transactionScope: scope } : {}),
       deferredPostCommit: scope?.deferred ?? ctx.__runtime?.deferredPostCommit,
+      deferredRollback: scope?.rollback ?? ctx.__runtime?.deferredRollback,
       withTransaction: scope ? undefined : ctx.__runtime?.withTransaction,
     },
   };
@@ -273,7 +274,8 @@ export async function executeCapability<TInput extends z.ZodTypeAny, TOutput ext
   return { success: true, data: validatedOutput as z.infer<TOutput> };
 }
 
-async function recordAudit(
+/** @internal Write the capability audit row (shared with executeIdempotent replays). */
+export async function recordAudit(
   ctx: ExecutionContext,
   capability: CapabilityContract<any, any>,
   canonicalName: string,

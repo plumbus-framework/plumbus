@@ -145,6 +145,10 @@ If the client does **not** send `_meta.progressToken` on the original `tools/cal
 
 `tasks/cancel` sets the task `status='cancelled'` and aborts the running handler via `ctx.signal`. Handlers that honor cancellation check `ctx.signal?.aborted` between work units and return early. The runtime discards the final return value of a cancelled handler.
 
+## Idempotency keys
+
+A `kind: 'job'` capability may declare an `idempotency` policy. On the **inline** path (no `taskMetadata`) the key is honored like for any action: a retry with the same key returns the stored result. On the **task** path (`_meta.taskMetadata`) the server strips the `idempotencyKey` argument and still refuses calls without a key when `mode: 'required'`, but it does **not** deduplicate: each call creates a new task. A replay would have to return the original task reference rather than a result, which the task model does not support yet. Clients that need at-most-once jobs over tasks should track the `taskId` they received and poll it instead of re-submitting. See [Idempotency](../core-concepts/idempotency.md#limitations).
+
 ## Persistence and TTL
 
 Task rows live in the `mcp_task` table. `ttlMs` is reserved for future cleanup; v1 keeps tasks indefinitely. Apps that need cleanup can run a periodic job that deletes `mcp_task` rows older than N days.

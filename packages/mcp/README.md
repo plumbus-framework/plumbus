@@ -6,7 +6,7 @@ Release **0.7.0** belongs to the core 0.8 stabilization family. See the [changel
 
 [![npm](https://img.shields.io/npm/v/@plumbus/mcp.svg)](https://www.npmjs.com/package/@plumbus/mcp)
 [![license](https://img.shields.io/npm/l/@plumbus/mcp.svg)](./LICENSE)
-[![peer: @plumbus/core 0.8.x](https://img.shields.io/badge/peer-%40plumbus%2Fcore%200.8.x-blue)](https://www.npmjs.com/package/@plumbus/core)
+[![peer: @plumbus/core >=0.8.8 <0.9.0](https://img.shields.io/badge/peer-%40plumbus%2Fcore%20%3E%3D0.8.8%20%3C0.9.0-blue)](https://www.npmjs.com/package/@plumbus/core)
 [![MCP spec: tools + tasks](https://img.shields.io/badge/MCP-tools%20%2B%20tasks-7c5cff)](https://modelcontextprotocol.io)
 
 ## What is this?
@@ -33,18 +33,20 @@ Plumbus already has all of that for HTTP. This package routes it through MCP. **
 
 | Surface | What it does |
 |---|---|
-| **`tools/list`, `tools/call`** | Every capability with `exposeAs: ['mcp']` (kinds `query`, `action`, `job`) becomes an MCP tool. Inputs are Zod-validated; access policy enforced; audit recorded. |
+| **`tools/list`, `tools/call`** | Every capability with `exposeAs: ['mcp']` (kinds `query`, `action`, `job`) becomes an MCP tool. Each caller lists only the tools its access policy allows (plus the optional `isToolAvailable` hook); every call is rechecked. Inputs are Zod-validated; access policy enforced; audit recorded. |
 | **Tasks** (`tasks/get`, `tasks/result`, `tasks/cancel`, `tasks/list`) | `kind: 'job'` capabilities run as long-running MCP tasks. Clients opt in by sending `_meta.taskMetadata` on `tools/call`. State persists in `mcp_task` (a Plumbus entity). |
 | **Progress notifications** | Job handlers call `ctx.progress?.report(...)` → server emits `notifications/progress`. Task state transitions emit `notifications/tasks/status`. |
 | **Authentication** | `createMcpAuthAdapter` maps `mcp.agents` bearer tokens → `AuthContext` with `provider: 'mcp'`. Tenant scoping mirrors the HTTP `bypassTenantScope` rule. |
+| **OAuth protected resource** (HTTP, opt-in) | `oauth: { resource, authorizationServers, ... }` serves RFC 9728 metadata, answers 401 with a `WWW-Authenticate` challenge, returns `403 insufficient_scope` for missing scopes, and requires an audience-checking adapter. Your identity provider issues the tokens. |
 | **Transports** | stdio (Claude Desktop, Cursor) and Streamable HTTP. Discovery route at `GET /mcp/discovery` returns the manifest + auth scheme. |
+| **Safe retries** | Tools whose capability declares `idempotency: { mode }` take a key from `_meta["dev.plumbus/idempotency-key"]` or an injected `idempotencyKey` argument; a retry with the same key returns the stored result (via core `executeIdempotent`). `McpServerConfig.idempotencyStore` (share a durable one with `@plumbus/api`). |
 | **Observability** | `McpServerConfig.onMcpToolCall` fires per-tool-call (inline + task paths) with `{ capabilityName, durationMs, status, errorCode?, userId?, tenantId?, provider }`. Wire to Datadog, Prometheus, OTel, etc. |
 | **Test helpers** (`@plumbus/mcp/testing`) | `createTestMcpServer` + `mockMcpClient` — pre-connected client/server over `InMemoryTransport` for vitest integration tests. |
 | **Doctor checks** | `plumbus doctor` validates `mcp.agents` configuration, fails on `access.public: true` + `exposeAs: ['mcp']`, warns on stale generated skill files. |
 
 ## Status
 
-MCP 0.7.x is an optional peer of core 0.8.x and requires the core peer `0.8.x`. Implements the MCP transport layer, auth model, tasks, and the per-tool-call observability hook. OAuth, resources, prompts, sampling, elicitation, completions, roots, and logging are out of scope — see [MCP spec coverage](#mcp-spec-coverage).
+MCP 0.7.x is an optional peer of core 0.8.x and requires the core peer `">=0.8.8 <0.9.0"` (mcp 0.7.2+ needs core 0.8.8). Implements the MCP transport layer, auth model (including the HTTP transport as an OAuth protected resource), per-caller tool lists, tasks, and the per-tool-call observability hook. An OAuth authorization server, resources, prompts, sampling, elicitation, completions, roots, and logging are out of scope — see [MCP spec coverage](#mcp-spec-coverage).
 
 ## Install
 
@@ -163,11 +165,13 @@ This package doesn't re-implement validation, access policy, or audit — they a
 
 | Export | Purpose |
 |---|---|
-| `createMcpServer(config, options?)` | Build an MCP `Server` from a `CapabilityRegistry`. Registers `tools/list`, `tools/call`, and 4 `tasks/*` handlers. |
-| `McpServerConfig`, `McpToolCallInfo` | Server config + observability payload shapes. |
-| `startStdioServer({ server })` | Run an MCP server on stdio. |
+| `createMcpServer(config, options?)` | Build an MCP `Server` from a `CapabilityRegistry`. Registers `tools/list`, `tools/call`, and 4 `tasks/*` handlers. `options.name` / `version` win over `config.server`; synchronous, so only string `instructions` are sent. |
+| `createMcpServerForCaller(config, auth, options?)` | Async: resolves a per-caller `config.server.instructions` function for `auth` (a throwing hook sends none), then builds the server. Used by the HTTP and stdio transports. |
+| `McpServerConfig`, `McpToolCallInfo` | Server config + observability payload shapes. `McpServerConfig.isToolAvailable?: (cap, auth) => boolean \| Promise<boolean>` hides a tool from that caller's `tools/list` and answers its `tools/call` as `not_found`. `McpServerConfig.idempotencyStore?: IdempotencyStore` holds idempotent tool results (default: in-memory per config). `McpServerConfig.server?: McpServerIdentity` sets `{ name, version, title, websiteUrl, icons, instructions }` for `initialize` on every transport; `instructions` may be `(auth) => string \| undefined`. |
+| `startStdioServer({ server } \| { config, serverOptions? })` | Run an MCP server on stdio. With `config`, per-caller instructions resolve for the stdio principal (`PLUMBUS_MCP_TOKEN`). Optional `stdin` / `stdout` streams. |
 | `startHttpServer({ config, port, host })` | Standalone Fastify + Streamable HTTP MCP server. |
-| `registerMcpOnFastify(app, config, mcpOptions?)` | Mount on existing Fastify (`path`, `discoveryPath`, `stateless`, `requireDiscoveryAuth`, `maxRequestBodySize`, `sessionIdleTimeoutMs`). Stateless mode serves each request with a fresh server + transport; stateful mode keeps one per session, bound to the user + tenant that initialized it (0.7.1+). |
+| `registerMcpOnFastify(app, config, mcpOptions?)` | Mount on existing Fastify (`path`, `discoveryPath`, `stateless`, `requireDiscoveryAuth`, `maxRequestBodySize`, `sessionIdleTimeoutMs`, `oauth`). Stateless mode serves each request with a fresh server + transport; stateful mode keeps one per session, bound to the user + tenant that initialized it (0.7.1+). |
+| `McpOAuthOptions` | Type of the `oauth` option: `{ resource, authorizationServers, scopesSupported?, requiredScopes?, resourceDocumentation? }`. See [`docs/mcp/oauth.md`](../../docs/mcp/oauth.md). |
 | `createMcpAuthAdapter({ agents, envToken? })` | `AuthAdapter` mapping bearer tokens → `AuthContext` with `provider: 'mcp'`. |
 | `resolveMcpAgentToken(header, agents, envToken)` | Direct token-resolution helper. |
 | `parseBearerToken(header)` | Extract the bearer value from an `Authorization` header. |
@@ -197,7 +201,12 @@ Fires on both the inline `tools/call` and the background task path. Fire-and-for
 - **Empty `mcp.agents` triggers an anonymous fallback.** `plumbus mcp serve` falls back to the JWT adapter, and unauthenticated calls resolve to an anonymous `AuthContext` — only `access.public: true` capabilities execute. `plumbus doctor` warns on this combination.
 - **`access.public: true` + `exposeAs: ['mcp']` on a destructive capability** is a security footgun. `plumbus doctor` fails on the combo. Never ship this.
 - **Apps that expose `kind: 'job'` MUST register `mcpTaskEntity`.** Otherwise `tasks/*` requests throw `McpTask entity not registered`.
-- **`kind: 'eventHandler'` cannot be MCP-exposed.** Rejected at `defineCapability()` time — event handlers have no caller surface.
+- **`kind: 'eventHandler'` cannot be MCP-exposed.** Rejected at `defineCapability()` time — event handlers have no caller surface. A hand-built contract that slips into the registry is neither listed nor callable.
+- **Tool lists are per caller.** `tools/list` and the authenticated discovery document show only the tools the caller may use. Without `oauth`, a discovery request **without** a token still gets the full list (logged once in production); set `requireDiscoveryAuth: true` or configure `oauth` to stop that.
+- **`oauth` needs an audience-checking adapter.** `createJwtAdapter` / `createOidcAdapter` with `audience` equal to `oauth.resource`, or a custom adapter declaring `verifiesAudience` as exactly that URL. An adapter that also accepts other audiences is refused. `createMcpAuthAdapter` cannot be combined with `oauth`.
+- **Idempotent tools reserve `idempotencyKey`.** The server injects an optional `idempotencyKey` argument into tools with an idempotency policy and strips it before validation; `createMcpServer` throws `IdempotencyConfigError` if such a tool's input already has that field. In production it warns once when idempotent tools use the in-memory store — set `idempotencyStore: createPostgresIdempotencyStore(db)`. The task path of `kind: 'job'` tools does not deduplicate. See [`docs/core-concepts/idempotency.md`](../../docs/core-concepts/idempotency.md).
+- **Public tool names keep the canonical name everywhere else.** `mcp.name` (e.g. `get_refund` for `billing.getRefund`) is what `tools/list`, discovery, the manifest and skill files show; `tools/call` also accepts the canonical name. Audit, `onMcpToolCall`, `onCapabilityError`, tasks and idempotency keys use the canonical name. A name used by two tools fails server creation with `McpToolNameConflictError`.
+- **Invalid input lists fields, not values.** A `tools/call` that fails the input schema returns `isError` with `issues: [{ path, code }]` (Zod path + code only).
 - **`onMcpToolCall` on the task path** fires from a `finally` block after the background handler resolves; `durationMs` reflects total handler time, not the `tools/call` response time.
 
 ## MCP spec coverage
@@ -208,8 +217,14 @@ Fires on both the inline `tools/call` and the background task path. Fire-and-for
 | Tasks — `tasks/get`, `tasks/result`, `tasks/cancel`, `tasks/list` | Supported | For `kind: 'job'` capabilities; persisted in `mcp_task`. |
 | `notifications/progress`, `notifications/tasks/status` | Supported | Progress requires `_meta.progressToken` from the client. |
 | Observability — `onMcpToolCall` hook | Supported | Both inline and task paths. |
-| Resources, Prompts, Sampling, Elicitation, Completions, Roots, Logging | Deferred | Tracked for v0.3+. |
-| OAuth authorization server | Deferred | Bearer-only auth in v0.x. |
+| Per-caller `tools/list` | Supported | Access policy + optional `isToolAvailable`; calls always rechecked. |
+| Idempotent `tools/call` (safe retries) | Supported | `_meta["dev.plumbus/idempotency-key"]` or injected `idempotencyKey` argument; inline path only. |
+| OAuth protected resource (HTTP) | Supported (opt-in) | RFC 9728 metadata, `WWW-Authenticate` challenges, `insufficient_scope`. |
+| Server identity + per-caller `instructions` | Supported | `McpServerConfig.server` on HTTP (stateless + stateful), stdio and `createTestMcpServer`. |
+| Tool `title`, annotations, public names | Supported | `mcp.title`, `mcp.annotations` (merged over derived hints), `mcp.name`. |
+| Resources, Sampling, Elicitation, Completions, Roots, Logging | Deferred | Tracked for v0.3+. |
+| Prompts | Not planned | `definePrompt` holds system instructions with no access policy; MCP prompts are user-picked templates. |
+| OAuth authorization server | Not planned | Your identity provider issues tokens; Plumbus validates them. |
 
 Full matrix and rationale: [`docs/mcp/overview.md`](../../docs/mcp/overview.md#mcp-spec-coverage).
 
@@ -219,6 +234,7 @@ Full matrix and rationale: [`docs/mcp/overview.md`](../../docs/mcp/overview.md#m
   - [`overview.md`](../../docs/mcp/overview.md) — spec coverage matrix, packages, workflow
   - [`expose-a-capability.md`](../../docs/mcp/expose-a-capability.md) — opt-in, annotations, governance
   - [`agent-authentication.md`](../../docs/mcp/agent-authentication.md) — token resolution, anonymous fallback, task ownership
+  - [`oauth.md`](../../docs/mcp/oauth.md) — the HTTP transport as an OAuth protected resource
   - [`transports.md`](../../docs/mcp/transports.md) — stdio + HTTP, `registerMcpOnFastify`, `onMcpToolCall`
   - [`tasks-and-jobs.md`](../../docs/mcp/tasks-and-jobs.md) — `kind: 'job'` over MCP Tasks (sequence diagram, wiring, cancellation)
   - [`skill-files.md`](../../docs/mcp/skill-files.md) — generated `.plumbus/generated/skills/` artifacts

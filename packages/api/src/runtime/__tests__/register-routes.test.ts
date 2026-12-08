@@ -831,7 +831,7 @@ describe('registerApiRoutes', () => {
     expect(res.json().error.message).not.toContain('../outside.json');
   });
 
-  it('concurrent duplicate receives error when first idempotent request fails', async () => {
+  it('concurrent duplicate gets a retryable 409 when the first idempotent request fails', async () => {
     await setupCaps();
     const store = createInMemoryIdempotencyStore();
     let callCount = 0;
@@ -889,10 +889,22 @@ describe('registerApiRoutes', () => {
       }),
     ]);
 
-    expect(first.statusCode).toBe(500);
-    expect(second.statusCode).toBe(500);
+    const statuses = [first.statusCode, second.statusCode].sort();
+    // The first request fails (500); the duplicate waiting on it gets a retryable conflict
+    // instead of silently running the handler a second time.
+    expect(statuses).toEqual([409, 500]);
     expect(first.json().ok).toBe(false);
     expect(second.json().ok).toBe(false);
+    expect(callCount).toBe(1);
+
+    // A retry after the failure runs again: failed results are never stored.
+    const retry = await app.inject({
+      method: 'POST',
+      url: '/api/v1/refunds/r1/approve',
+      headers,
+      payload: {},
+    });
+    expect(retry.statusCode).toBe(500);
     expect(callCount).toBe(2);
   });
 

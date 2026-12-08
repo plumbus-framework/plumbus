@@ -72,12 +72,12 @@ All fields are defined on `ApiExposureConfig` in `@plumbus/core` and validated b
 
 | Field | Required | Purpose |
 |---|---|---|
-| `operationId` | Yes | Stable identifier for OpenAPI, audit events (`api.{operationId}`), and idempotency scoping. |
+| `operationId` | Yes | Stable identifier for OpenAPI and audit events (`api.{operationId}`). Idempotency keys are scoped by the canonical capability name instead (core 0.8.8+). |
 | `method` | Yes | `GET`, `POST`, `PATCH`, `PUT`, or `DELETE`. |
 | `path` | Yes | Route-relative path with `{param}` tokens (e.g. `/refunds/{refundId}`). |
 | `stability` | No | `experimental`, `beta`, `stable`, `deprecated`, or `internal`. `deprecated` sets OpenAPI `deprecated: true`. |
 | `auth.scopes` | No | OAuth scopes documented and enforced at runtime. |
-| `idempotency` | No | `{ required, header, ttl? }` for mutating operations. Without `ttl`, the default in-memory store keeps records for 24h (`createInMemoryIdempotencyStore({ defaultTtlMs })`); pass a durable shared `idempotencyStore` to `registerApiRoutes()` in multi-instance production. |
+| `idempotency` | No | `{ required, header, ttl? }` for mutating operations — overrides the header name and requiredness of the capability's `idempotency` policy over HTTP. Without either, the route is not idempotent. Without `ttl`, the default in-memory store keeps records for 24h (`createInMemoryIdempotencyStore({ defaultTtlMs })`); pass a durable shared `idempotencyStore` (`createPostgresIdempotencyStore(db)`) to `registerApiRoutes()` in multi-instance production. See [Idempotency](#idempotency). |
 | `test` | No | Test-intent configuration (see [test-intent](./test-intent.md)). |
 | `docs` | No | `summary`, `description`, `tags` overrides for OpenAPI/Markdown. |
 | `deprecation` | No | `sunset`, `replacement` operationId for deprecated operations. |
@@ -175,50 +175,71 @@ See [manifest.md](./manifest.md) for the full path-param error catalog.
 
 ## Idempotency
 
-Mutating partner operations can require an `Idempotency-Key` header (name configurable via `idempotency.header`).
+HTTP routes share the framework idempotency mechanism with MCP and `ctx.capabilities.invoke` — see [Idempotency](../core-concepts/idempotency.md) for the full model. `registerApiRoutes` routes keyed requests through core `executeIdempotent`.
+
+### Which routes are idempotent
+
+| Capability `idempotency` policy | `api.idempotency` (inline or manifest) | HTTP behavior |
+|---|---|---|
+| — | — | Not idempotent; the header is ignored. |
+| `{ mode, ttl? }` | — | Key from the `Idempotency-Key` header; required when `mode: 'required'`. TTL from the policy. |
+| any | `{ required: true, header, ttl? }` | Key required, from `header`. TTL from `api.idempotency.ttl`, else the policy. Same as `@plumbus/api` 0.3.1. |
+| — | `{ required: false, header, ttl? }` | Not idempotent; the header is ignored and every request runs (same as 0.3.1). |
+| `{ mode, ttl? }` | `{ required: false, header, ttl? }` | Key optional, from `header`; the capability policy makes a sent key count. TTL from `api.idempotency.ttl`, else the policy. |
+
+With `required: true` (or `mode: 'required'` and no `api.idempotency`) a request without the header gets `400 validation_failed` (`Missing required header: …`). On a route where the key is optional and the capability declares a policy, a request from an authenticated caller that sends the key is deduplicated and one that doesn't runs normally. A `required: false` route on a capability **without** a policy ignores the header entirely, so clients that send it on every request see no change from 0.3.1.
 
 ### Key scoping
 
-Store keys are built from:
+Store keys are built from the **canonical capability name**, not the HTTP `operationId`:
 
 ```
-{operationId}:{tenantId}:{userId}:{idempotencyKey}
+["{domain}.{capabilityName}","{tenantId}","{userId}","{idempotencyKey}"]
 ```
 
-Cross-principal reuse of the same key returns `409 idempotency_conflict` (`Idempotency key belongs to a different principal`). Reuse with a different payload hash returns `409` with `Idempotency key reused with different payload`.
+(a JSON array; a missing tenant or user is `null`). So the same key over HTTP and over MCP (sharing one store) refers to the same operation. The payload hash covers one parse of the input the route received (path params merged with the body, or the coerced query), as over MCP, so the retry replays even when the input schema transforms values; the handler gets the same input as a call without a key. `@plumbus/api` 0.3.1 keyed by `operationId` and stored the canonical JSON of the payload instead of its SHA-256 hash, so entries written by 0.3.1 — in any store, including a custom durable `IdempotencyStore` — are never found again after the upgrade. A request that was in flight, or a retry of one that completed, across the upgrade runs the handler again; let in-flight retries drain before upgrading if that matters. The same key from another user or tenant is a different store key and runs independently.
+
+Reuse of a key with a different body returns `409 idempotency_conflict` (`Idempotency key reused with different input`). Keys must be 1–255 characters.
 
 ### Anonymous guard
 
-When `idempotency.required` is true, the principal must have `userId` or `tenantId`. Anonymous principals (`userId` and `tenantId` both undefined) receive **`401 unauthenticated`** before the idempotency store is consulted — even on otherwise-public endpoints.
+A keyed request needs a principal with `userId` or `tenantId`, because keys are scoped to a principal. For anonymous principals:
+
+- **Key required** (`required: true` or `mode: 'required'`): a request without the header gets `400`; one with the header gets **`401 unauthenticated`** before the idempotency store is consulted — even on otherwise-public endpoints.
+- **Key optional:** the header is ignored and the handler runs normally, as for a request without it. Public routes keep working for clients that always send `Idempotency-Key`; anonymous requests are not deduplicated.
 
 ### Success and failure paths
 
-- **Success:** concurrent requests with the same key execute the handler once; duplicates wait for the first result and receive the same success envelope on replay.
-- **Failure:** when the first in-flight request fails (handler throw or business error), the store aborts the claim and releases waiters. Duplicates re-claim independently — failed outcomes are **not** cached for replay.
+- **Success:** the first request runs; its successful result is stored. Duplicates (concurrent or later) receive the same success envelope. A replay writes a capability audit row with `idempotentReplay: true` under the original correlation ID; the `api.{operationId}` audit row is written only for the request that actually ran.
+- **Failure:** failed outcomes are **not** stored. The claim is released, and a duplicate that was waiting on the failed request gets **`409 conflict`** (`Idempotency claim aborted`, retryable) instead of silently running the handler a second time. Retrying with the same key then runs again. (Before core 0.8.8 the waiting duplicate re-ran the handler itself.)
+- **Still running elsewhere:** with the durable store, a duplicate on another instance waits up to its `waitTimeoutMs` and then gets a retryable `409 conflict` (`… still in progress`).
 
 ### Payload hashing
 
-Hashes use canonical JSON (sorted object keys at every nesting level) so equivalent objects produce the same hash regardless of key order.
+The request input is stored as a SHA-256 hash of its canonical JSON (sorted object keys at every nesting level), so equivalent objects produce the same hash regardless of key order. Dates, bigints, Maps and Sets are tagged so they count — see [Idempotency](../core-concepts/idempotency.md#how-a-keyed-call-runs). Earlier releases stored the canonical JSON itself.
 
 ### Store and TTL
 
-`registerApiRoutes()` defaults to `createInMemoryIdempotencyStore()` — suitable for development and single-instance tests.
+`registerApiRoutes()` defaults to `createInMemoryIdempotencyStore()` — suitable for development and single-instance tests. In production (`PLUMBUS_ENV`/`NODE_ENV` = `production`) it logs a one-time warning when idempotent routes use the default store.
 
 | Behavior | In-memory default |
 |---|---|
-| No `idempotency.ttl` | Entries never evict |
-| `ttl` set (e.g. `24h`) | Expiry honored on subsequent claims after successful completion |
-| Multi-instance production | Supply a durable `idempotencyStore` implementing `IdempotencyStore` |
+| No TTL | Completed records expire after 24h (`defaultTtlMs`) |
+| TTL set (e.g. `24h`) | Expiry honored on subsequent claims after successful completion |
+| Capacity | 10 000 entries, oldest completed evicted first (`maxEntries`) |
+| Multi-instance production | Pass `createPostgresIdempotencyStore(db)` from `@plumbus/core` (or any `IdempotencyStore`) |
 
 TTL strings parse as `\d+[smhd]` (e.g. `30m`, `24h`, `7d`).
 
 ```typescript
-import { createInMemoryIdempotencyStore } from '@plumbus/api';
+import { createPostgresIdempotencyStore } from '@plumbus/core';
 
-await registerApiRoutes(app, routeConfig, capabilities, {
-  idempotencyStore: createInMemoryIdempotencyStore(), // dev/tests only
-});
+const idempotencyStore = createPostgresIdempotencyStore(db); // register idempotencyEntity first
+registerApiRoutes(app, routeConfig, capabilities, { idempotencyStore });
+// Pass the same store to the MCP server: McpServerConfig.idempotencyStore
 ```
+
+The store types and `createInMemoryIdempotencyStore`, `parseIdempotencyTtl` and `IdempotencyAbortedError` now live in `@plumbus/core`; `@plumbus/api` re-exports them under the same names.
 
 ---
 

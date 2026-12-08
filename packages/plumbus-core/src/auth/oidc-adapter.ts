@@ -145,6 +145,7 @@ export function createOidcAdapter(config: OidcAdapterConfig): AuthAdapter {
   }
 
   return {
+    verifiesAudience: config.audience,
     async authenticate(authorizationHeader: string | undefined): Promise<AuthContext | null> {
       if (!authorizationHeader) return null;
 

@@ -60,6 +60,8 @@ export const ErrorCode = {
   Cancelled: 'cancelled',
   DependencyViolation: 'dependencyViolation',
   Unauthorized: 'unauthorized',
+  /** Idempotency key reused with a different input (or by another principal). HTTP 409. */
+  IdempotencyConflict: 'idempotency_conflict',
 } as const;
 
 export type ErrorCode = (typeof ErrorCode)[keyof typeof ErrorCode];

@@ -5,11 +5,14 @@ import { loadAppConfig } from '../config/index.js';
 import { createErrorService } from '../errors/index.js';
 import { loadServerExtensions } from '../runtime/load-extensions.js';
 import { buildResourceContext, type ResourceContext } from '../runtime/resource-context.js';
-import type { PlumbusConfig } from '../types/config.js';
+import type { McpServerIdentityConfig, PlumbusConfig } from '../types/config.js';
 import { discoverResources } from './discover.js';
 import { warn } from './utils.js';
 
-export type McpServeContext = ResourceContext;
+export type McpServeContext = ResourceContext & {
+  /** `mcpServer` export of app/server.ts — the MCP server identity, if any. */
+  mcpServer?: McpServerIdentityConfig;
+};
 
 async function resolveMcpServeAuthAdapter(config: PlumbusConfig): Promise<AuthAdapter> {
   if (config.mcp?.agents && Object.keys(config.mcp.agents).length > 0) {
@@ -58,7 +61,7 @@ export async function buildMcpServeContext(): Promise<McpServeContext> {
   const resources = await discoverResources();
 
   const extensions = await loadServerExtensions(undefined, resources.decisions);
-  return buildResourceContext({
+  const context = await buildResourceContext({
     config,
     resources,
     extensions,
@@ -67,4 +70,7 @@ export async function buildMcpServeContext(): Promise<McpServeContext> {
     openQueues: true,
     enableFlows: true,
   });
+  return extensions.mcpServer !== undefined
+    ? { ...context, mcpServer: extensions.mcpServer }
+    : context;
 }

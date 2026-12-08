@@ -13,6 +13,8 @@ import { createProviderAdapter } from '../ai/provider.js';
 import type { DiscoveredResources, DiscoverResourcesOptions } from '../cli/discover.js';
 export type { DiscoverResourcesOptions, StrictDiscoveryDirectory } from '../cli/discover.js';
 import type { EntityDefinition } from '../types/entity.js';
+import type { McpServerIdentityConfig } from '../types/config.js';
+import type { IdempotencyStoreExtension } from './idempotency-store-extension.js';
 import type { EntityRegistry } from '../data/registry.js';
 import { CapabilityKind } from '../types/enums.js';
 import { executeCapability } from '../execution/capability-executor.js';
@@ -252,4 +254,19 @@ export type ServerExtensions = Pick<
 > & {
   onFlowError?: WorkerPoolConfig['onFlowError'];
   onEventDeadLetter?: WorkerPoolConfig['onEventDeadLetter'];
+  /**
+   * `idempotencyStore` export of app/server.ts: a store, or a factory receiving the app
+   * database (e.g. `(db) => createPostgresIdempotencyStore(db)`).
+   */
+  idempotencyStore?: IdempotencyStoreExtension;
+  /**
+   * `mcpServer` export of app/server.ts: MCP server identity (name, version, title,
+   * websiteUrl, icons, instructions) used by `plumbus mcp serve`.
+   */
+  mcpServer?: McpServerIdentityConfig;
 };
+
+export {
+  type IdempotencyStoreExtension,
+  resolveIdempotencyStoreExtension,
+} from './idempotency-store-extension.js';

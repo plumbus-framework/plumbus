@@ -50,3 +50,25 @@ describe('renderSkillFile', () => {
     expect(md).toContain('(none)');
   });
 });
+
+describe('renderSkillFile — idempotency', () => {
+  it('documents the key for capabilities with a policy', () => {
+    const cap = defineCapability({
+      name: 'charge',
+      domain: 'billing',
+      description: 'Charge',
+      kind: 'action',
+      exposeAs: ['mcp'],
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'optional' },
+      input: z.object({ amount: z.number() }),
+      output: z.object({ ok: z.boolean() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      handler: async () => ({ ok: true }),
+    });
+    const skill = renderSkillFile(cap);
+    expect(skill).toContain('## Idempotency');
+    expect(skill).toContain('dev.plumbus/idempotency-key');
+    expect(skill).toContain('"idempotencyKey"');
+  });
+});

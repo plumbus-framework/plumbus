@@ -186,6 +186,28 @@ describe('registerApiRoutes — default in-memory idempotency store in productio
     await second.close();
   });
 
+  it('warns for routes made idempotent by the capability policy alone', async () => {
+    vi.stubEnv('PLUMBUS_ENV', '');
+    vi.stubEnv('NODE_ENV', 'production');
+    app = Fastify();
+    const warn = vi.spyOn(app.log, 'warn');
+    const policyOnly = defineCapability({
+      name: 'createWidget',
+      kind: 'action',
+      domain: 'widgets',
+      input: z.object({ name: z.string() }),
+      output: z.object({ ok: z.boolean() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'optional' },
+      exposeAs: ['api'],
+      api: { operationId: 'createWidget', method: 'POST', path: '/widgets' },
+      handler: async () => ({ ok: true }),
+    });
+    registerApiRoutes(app, buildRouteConfig(), [policyOnly]);
+    expect(idempotencyWarnings(warn)).toHaveLength(1);
+  });
+
   it('does not warn when a store is passed, outside production, or without idempotent routes', async () => {
     vi.stubEnv('NODE_ENV', 'production');
     vi.stubEnv('PLUMBUS_ENV', '');

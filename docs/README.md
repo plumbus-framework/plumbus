@@ -40,6 +40,7 @@ docs/
 │   ├── entities.md
 │   ├── flows.md
 │   ├── events.md
+│   ├── idempotency.md         Safe retries across HTTP, MCP and ctx.capabilities.invoke
 │   ├── prompts.md
 │   ├── translations.md
 │   └── governance.md

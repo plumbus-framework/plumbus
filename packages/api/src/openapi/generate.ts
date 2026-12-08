@@ -225,6 +225,12 @@ export function generateOpenApi(
 
     if (resolved.idempotency) {
       operation['x-plumbus-idempotency'] = resolved.idempotency;
+    } else if (cap.idempotency !== undefined) {
+      operation['x-plumbus-idempotency'] = {
+        required: cap.idempotency.mode === 'required',
+        header: 'Idempotency-Key',
+        ...(cap.idempotency.ttl !== undefined ? { ttl: cap.idempotency.ttl } : {}),
+      };
     }
 
     if (resolved.test) {

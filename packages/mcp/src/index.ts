@@ -7,6 +7,7 @@ export { resolveMcpAgentToken } from './auth/resolve-agent-token.js';
 export {
   type CreateMcpServerOptions,
   createMcpServer,
+  createMcpServerForCaller,
   DEFAULT_MAX_TOOL_INPUT_ELEMENTS,
 } from './server.js';
 export { createMcpJobCompletionSync } from './tasks/job-completion.js';
@@ -17,5 +18,17 @@ export {
   type StartHttpServerOptions,
   startHttpServer,
 } from './transports/http.js';
-export { startStdioServer } from './transports/stdio.js';
-export type { McpServerConfig, McpToolCallInfo } from './types.js';
+export type { McpOAuthOptions } from './transports/oauth.js';
+export {
+  type StartStdioServerOptions,
+  type StartStdioServerWithConfig,
+  type StartStdioServerWithServer,
+  startStdioServer,
+} from './transports/stdio.js';
+export type {
+  McpServerConfig,
+  McpServerIcon,
+  McpServerIdentity,
+  McpServerInstructions,
+  McpToolCallInfo,
+} from './types.js';

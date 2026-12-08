@@ -349,6 +349,29 @@ describe('Server Bootstrap', () => {
       );
     });
 
+    it('passes ServerConfig.idempotencyStore into request dependencies', () => {
+      const idempotencyStore = {
+        claim: vi.fn(),
+        complete: vi.fn(),
+        abort: vi.fn(),
+      };
+      createServer(makeServerConfig({ idempotencyStore }));
+      const routeConfigArg = (registerAllRoutes as any).mock.calls.at(-1)?.[2];
+      const deps = routeConfigArg.createDependencies({
+        userId: 'user-1',
+        roles: [],
+        scopes: [],
+        provider: 'test',
+      });
+      expect(deps.idempotencyStore).toBe(idempotencyStore);
+
+      createServer(makeServerConfig());
+      const withoutStore = (registerAllRoutes as any).mock.calls
+        .at(-1)?.[2]
+        .createDependencies({ userId: 'user-1', roles: [], scopes: [], provider: 'test' });
+      expect(withoutStore.idempotencyStore).toBeUndefined();
+    });
+
     it('injects discovered translations into request dependencies', () => {
       createServer(
         makeServerConfig({

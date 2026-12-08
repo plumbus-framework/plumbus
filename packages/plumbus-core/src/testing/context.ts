@@ -9,6 +9,7 @@ import { buildCapabilityRuntimeDeps } from '../execution/capability-invocation.j
 import { CapabilityRegistry } from '../execution/capability-registry.js';
 import { createExecutionContext } from '../execution/context-factory.js';
 import type { CapabilityContract } from '../types/capability.js';
+import type { IdempotencyStore } from '../idempotency/index.js';
 import type { AuditService } from '../types/audit.js';
 import type {
   AggregateRow,
@@ -681,6 +682,8 @@ export interface TestContextOptions {
   config?: Record<string, unknown>;
   /** Register capabilities for nested ctx.capabilities.invoke in tests. */
   capabilities?: CapabilityContract[];
+  /** Store for `ctx.capabilities.invoke(name, input, { idempotencyKey })` in tests. */
+  idempotencyStore?: IdempotencyStore;
 }
 
 /**
@@ -716,6 +719,7 @@ export function createTestContext(options?: TestContextOptions): ExecutionContex
     time: timeService,
     config: options?.config ?? {},
     progress: options?.progress ?? { report: () => {} },
+    ...(options?.idempotencyStore ? { idempotencyStore: options.idempotencyStore } : {}),
     ...capRuntime,
   };
 

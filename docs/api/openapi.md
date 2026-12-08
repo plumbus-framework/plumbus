@@ -216,7 +216,7 @@ Operations with idempotency or test config include Plumbus-specific extensions f
 
 | Extension | Content |
 |---|---|
-| `x-plumbus-idempotency` | `{ required, header, ttl? }` from resolved exposure |
+| `x-plumbus-idempotency` | `{ required, header, ttl? }` from resolved exposure, else derived from the capability `idempotency` policy (`header: 'Idempotency-Key'`, `required: mode === 'required'`) |
 | `x-plumbus-test` | `{ enabled, modes, defaultMode?, safeReply? }` from resolved exposure |
 
 These appear in generated specs and are compared during compatibility diff (removing test behavior is breaking).
