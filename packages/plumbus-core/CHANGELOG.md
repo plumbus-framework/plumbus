@@ -1,6 +1,6 @@
 # @plumbus/core changelog
 
-## 0.8.8 — Unreleased
+## 0.8.8 — 2026-12-08
 
 Safe retries on every transport, plus the core pieces behind permission-aware MCP discovery, OAuth-protected MCP servers and MCP tool customization. No required database migration and no breaking changes; everything new is opt-in. `@plumbus/mcp` 0.7.2 and `@plumbus/api` 0.3.2 require this release.
 

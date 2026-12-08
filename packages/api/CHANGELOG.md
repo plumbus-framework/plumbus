@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.2 — Unreleased
+## 0.3.2 — 2026-12-08
 
 Requires `@plumbus/core` 0.8.8 (peer `">=0.8.8 <0.9.0"`).
 

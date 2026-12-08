@@ -1,6 +1,6 @@
 # @plumbus/mcp changelog
 
-## 0.7.2 — Unreleased
+## 0.7.2 — 2026-12-08
 
 Requires `@plumbus/core` 0.8.8 (peer `">=0.8.8 <0.9.0"`).
 
