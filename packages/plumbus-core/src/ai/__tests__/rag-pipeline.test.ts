@@ -231,14 +231,32 @@ describe('In-Memory Vector Store', () => {
       async deleteByDocumentId() {},
     };
 
-    const pipeline = createRAGPipeline({
+    // Default: batches embeddings but inserts atomically once after all batches succeed
+    const atomicPipeline = createRAGPipeline({
       provider,
       vectorStore,
       chunkConfig: { maxChunkSize: 10, overlap: 0 },
       embeddingBatchSize: 2,
     });
+    const atomicResult = await atomicPipeline.ingest({
+      documentId: 'doc-atomic',
+      content: 'aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd eeeeeeeeee',
+      source: 'test',
+    });
+    expect(atomicResult.chunkCount).toBeGreaterThan(2);
+    expect(insertSizes).toEqual([atomicResult.chunkCount]);
 
-    const result = await pipeline.ingest({
+    // Opt-in streaming: inserts each embedding batch incrementally
+    insertSizes.length = 0;
+    const streamingPipeline = createRAGPipeline({
+      provider,
+      vectorStore,
+      chunkConfig: { maxChunkSize: 10, overlap: 0 },
+      embeddingBatchSize: 2,
+      insertPerBatch: true,
+    });
+
+    const result = await streamingPipeline.ingest({
       documentId: 'doc-batched',
       content: 'aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd eeeeeeeeee',
       source: 'test',
@@ -248,7 +266,7 @@ describe('In-Memory Vector Store', () => {
     expect(Math.max(...insertSizes)).toBeLessThanOrEqual(2);
 
     const controller = new AbortController();
-    await pipeline.retrieve({ query: 'find me', signal: controller.signal });
+    await atomicPipeline.retrieve({ query: 'find me', signal: controller.signal });
     expect(seenSignals.at(-1)).toBe(controller.signal);
   });
 });

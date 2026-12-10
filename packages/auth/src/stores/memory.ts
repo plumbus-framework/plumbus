@@ -172,17 +172,17 @@ export function createMemoryLoginTransactionStore(
     return true;
   }
 
-  function evictIfFull(now: Date): void {
+  function ensureCapacity(now: Date): void {
     if (transactions.size < maxEntries) return;
     for (const [mapKey, record] of transactions.entries()) {
       if (now >= record.expiresAt) {
         removeEntry(mapKey);
       }
     }
-    while (transactions.size >= maxEntries) {
-      const oldestKey = transactions.keys().next().value;
-      if (oldestKey === undefined) break;
-      removeEntry(oldestKey);
+    if (transactions.size >= maxEntries) {
+      throw new Error(
+        `In-memory login transaction store capacity reached (maxEntries=${maxEntries})`,
+      );
     }
   }
 
@@ -193,7 +193,7 @@ export function createMemoryLoginTransactionStore(
       if (transactions.has(mapKey)) {
         removeEntry(mapKey);
       } else {
-        evictIfFull(record.createdAt);
+        ensureCapacity(record.createdAt);
       }
       const copy = { ...record };
       transactions.set(mapKey, copy);

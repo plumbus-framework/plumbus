@@ -99,12 +99,22 @@ function bindTaskToSession(taskId: string, sessionId: string | undefined): void 
     ids = new Set();
     sessionTaskIds.set(sessionId, ids);
   }
-  while (ids.size >= MAX_BOUND_TASKS_PER_SESSION) {
-    const oldest = ids.values().next().value;
-    if (oldest === undefined) break;
-    ids.delete(oldest);
-    if (taskSessionBindings.get(oldest) === sessionId) {
-      taskSessionBindings.delete(oldest);
+  if (ids.size >= MAX_BOUND_TASKS_PER_SESSION) {
+    // Only evict completed tasks (never live tasks in taskAbortRegistry) so
+    // session isolation cannot fail open for active in-flight work.
+    for (const candidate of ids) {
+      if (ids.size < MAX_BOUND_TASKS_PER_SESSION) break;
+      if (taskAbortRegistry.has(candidate)) continue;
+      ids.delete(candidate);
+      if (taskSessionBindings.get(candidate) === sessionId) {
+        taskSessionBindings.delete(candidate);
+      }
+    }
+    if (ids.size >= MAX_BOUND_TASKS_PER_SESSION) {
+      throw new McpError(
+        ErrorCode.InvalidRequest,
+        'Session active task capacity reached; wait for in-flight tasks to complete',
+      );
     }
   }
   taskSessionBindings.set(taskId, sessionId);
@@ -575,14 +585,26 @@ export function createMcpServer(
         config.createDependencies(authContext, { bypassTenantScope: !authContext.tenantId }),
       );
       const taskId = crypto.randomUUID();
-      const task = await createTask(taskCtx, {
-        id: taskId,
-        userId: authContext.userId,
-        capabilityName: getCanonicalCapabilityName(cap),
-        capabilityDomain: cap.domain,
-        progressToken: progressToken !== undefined ? String(progressToken) : undefined,
-      });
-      bindTaskToSession(taskId, (extra as McpExtra).sessionId);
+      const sessionId = (extra as McpExtra).sessionId;
+      bindTaskToSession(taskId, sessionId);
+      let task: McpTaskRow;
+      try {
+        task = await createTask(taskCtx, {
+          id: taskId,
+          userId: authContext.userId,
+          capabilityName: getCanonicalCapabilityName(cap),
+          capabilityDomain: cap.domain,
+          progressToken: progressToken !== undefined ? String(progressToken) : undefined,
+        });
+      } catch (err) {
+        if (sessionId) {
+          sessionTaskIds.get(sessionId)?.delete(taskId);
+          if (taskSessionBindings.get(taskId) === sessionId) {
+            taskSessionBindings.delete(taskId);
+          }
+        }
+        throw err;
+      }
 
       if (config.jobQueue) {
         try {

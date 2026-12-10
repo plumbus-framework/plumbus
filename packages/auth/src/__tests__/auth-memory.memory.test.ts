@@ -53,14 +53,15 @@ describe('@plumbus/auth Tier 2 memory & GC regressions', () => {
     const txStore = createMemoryLoginTransactionStore({ maxEntries: 200 });
     const sessionStore = createMemorySessionStore({ maxEntries: 200 });
 
+    const baseMs = Date.now();
     await assertBoundedHeapGrowth({
       label: 'auth memory store flood soak',
       warmup: 250,
       iterations: 5_000,
       maxBytesPerIteration: 512,
       fn: async (i) => {
-        const now = new Date();
-        const expiresAt = new Date(now.getTime() + 60_000);
+        const now = new Date(baseMs + i * 1_000);
+        const expiresAt = new Date(baseMs + i * 1_000 + 60_000);
         await txStore.create({
           applicationId: 'app-soak',
           stateHash: `st-${i}`,

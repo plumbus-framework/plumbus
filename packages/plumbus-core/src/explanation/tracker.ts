@@ -71,7 +71,7 @@ export interface ExplanationTracker {
   getRecords(filter?: ExplanationFilter): ExplanationRecord[];
   getByComponent(component: string): ExplanationRecord[];
   getByType(type: ExplanationType): ExplanationRecord[];
-  clear(): void;
+  clear?(): void;
 }
 
 export interface ExplanationFilter {

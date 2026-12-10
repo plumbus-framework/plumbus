@@ -247,6 +247,8 @@ export interface WorkerPoolConfig {
   flowHeartbeatIntervalMs?: number;
   /** Max executions to claim per poll cycle. Default: 50. */
   flowClaimBatchSize?: number;
+  /** Max time in ms to wait for an in-flight flow poll cycle during `stop()`. Default: queue.shutdownTimeoutMs or 10_000. */
+  flowStopTimeoutMs?: number;
 }
 
 // ── Worker Pool Instance ──
@@ -747,8 +749,31 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
         flowRunnerTimer = null;
       }
       if (flowCycleInFlight) {
-        await flowCycleInFlight;
-        logger.info('Flow execution runner stopped');
+        const stopTimeoutMs =
+          poolConfig.flowStopTimeoutMs ?? poolConfig.config.queue?.shutdownTimeoutMs ?? 10_000;
+        let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+        let timedOut = false;
+        try {
+          await Promise.race([
+            flowCycleInFlight,
+            new Promise<void>((resolve) => {
+              timeoutHandle = setTimeout(() => {
+                timedOut = true;
+                resolve();
+              }, stopTimeoutMs);
+              timeoutHandle.unref?.();
+            }),
+          ]);
+        } finally {
+          if (timeoutHandle) clearTimeout(timeoutHandle);
+        }
+        if (timedOut) {
+          logger.warn('Flow execution runner did not finish before shutdown timeout', {
+            stopTimeoutMs,
+          });
+        } else {
+          logger.info('Flow execution runner stopped');
+        }
       }
 
       if (dispatcher) {

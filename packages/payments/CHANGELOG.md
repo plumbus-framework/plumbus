@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.2 — 2026-12-10
+
+Query throughput and caching improvements. No required database migration and no peer range changes.
+
+### Added
+
+- **Optional additive secondary indexes** on `PaymentClient.userId`, `PaymentSubscription.requestId`, and `PaymentSubscription.providerCheckoutId`. Safe without migrating first; emitted as non-unique indexes on the next `plumbus migrate generate`.
+
+### Fixed
+
+- **Reduced redundant queries** with `limit: 1` lookup in `hasFeature()` and a bounded LRU+TTL billing-customer cache in `aiUsageBridge`.
+
 ## 0.3.1 — 2026-11-02
 
 - **Requires `@plumbus/core` 0.8.3 or later** (peer `">=0.8.3 <0.9.0"`, was `0.8.x`): this release imports `@plumbus/core/sdk`, which core 0.8.2 does not have. Upgrade core together with this package.

@@ -497,6 +497,34 @@ describe('createRepository', () => {
       await repo.createMany([{ title: 'A' }, { title: 'B' }] as any);
       expect(db.insert).toHaveBeenCalledTimes(1);
     });
+
+    it('wraps multi-chunk createMany inserts in a transaction for atomicity', async () => {
+      const entity = makeEntity();
+      const table = generateDrizzleSchema(entity);
+      const db = makeMockDb();
+      const txInsert = vi.fn(() => ({
+        values: vi.fn((chunk: unknown[]) => ({
+          returning: vi.fn().mockResolvedValue(chunk),
+        })),
+      }));
+      const transaction = vi.fn(async (fn: (tx: unknown) => Promise<unknown>) =>
+        fn({ insert: txInsert }),
+      );
+      (db as Record<string, unknown>).transaction = transaction;
+
+      const repo = createRepository({
+        entity,
+        table,
+        db: db as any,
+        auth: makeAuth(),
+      });
+
+      const items = Array.from({ length: 600 }, (_, i) => ({ title: `Row ${i}` }));
+      const created = await repo.createMany(items as any);
+      expect(created).toHaveLength(600);
+      expect(transaction).toHaveBeenCalledTimes(1);
+      expect(txInsert).toHaveBeenCalledTimes(2);
+    });
   });
 
   describe('findMany with options', () => {

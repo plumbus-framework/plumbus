@@ -39,7 +39,7 @@ export interface AIExplainabilityTracker {
   record(invocation: Omit<AIInvocationRecord, 'id' | 'timestamp'>): AIInvocationRecord;
   getRecords(): AIInvocationRecord[];
   getByPrompt(promptName: string): AIInvocationRecord[];
-  clear(): void;
+  clear?(): void;
 }
 
 export interface ExplainabilityConfig {

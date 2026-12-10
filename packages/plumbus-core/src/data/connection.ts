@@ -67,9 +67,27 @@ export function postgresConnectionOptions(
     if (settings.logger) settings.logger.warn(message, { host: config.host });
     else console.warn(`[plumbus] ${message}`);
   }
+  const enforcePool = config.poolEnforce === true;
   const poolMax =
-    typeof config.poolSize === 'number' && Number.isFinite(config.poolSize) && config.poolSize > 0
+    enforcePool &&
+    typeof config.poolSize === 'number' &&
+    Number.isFinite(config.poolSize) &&
+    config.poolSize > 0
       ? Math.floor(config.poolSize)
+      : undefined;
+  const idleTimeout =
+    enforcePool &&
+    typeof config.poolIdleTimeoutSec === 'number' &&
+    Number.isFinite(config.poolIdleTimeoutSec) &&
+    config.poolIdleTimeoutSec > 0
+      ? Math.floor(config.poolIdleTimeoutSec)
+      : undefined;
+  const connectTimeout =
+    enforcePool &&
+    typeof config.poolConnectTimeoutSec === 'number' &&
+    Number.isFinite(config.poolConnectTimeoutSec) &&
+    config.poolConnectTimeoutSec > 0
+      ? Math.floor(config.poolConnectTimeoutSec)
       : undefined;
   return {
     host: config.host,
@@ -78,7 +96,9 @@ export function postgresConnectionOptions(
     username: config.user,
     password: config.password,
     ...(enforce && config.ssl !== undefined ? { ssl: config.ssl } : {}),
-    ...(poolMax !== undefined ? { max: poolMax, idle_timeout: 20, connect_timeout: 15 } : {}),
+    ...(poolMax !== undefined ? { max: poolMax } : {}),
+    ...(idleTimeout !== undefined ? { idle_timeout: idleTimeout } : {}),
+    ...(connectTimeout !== undefined ? { connect_timeout: connectTimeout } : {}),
   };
 }
 

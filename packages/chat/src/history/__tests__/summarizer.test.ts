@@ -67,4 +67,35 @@ describe('maybeSummarize incremental history window', () => {
     expect(secondCallInput.turnsText).not.toContain('msg-0');
     expect(secondCallInput.turnsText).toContain('msg-5');
   });
+
+  it('heals legacy sessions whose inflated summaryTurnCount exceeds history length', async () => {
+    const ctx = createTestContext();
+    vi.spyOn(ctx.ai, 'generateWithUsage').mockResolvedValue({
+      data: { summary: 'healed summary' },
+      model: 'test-model',
+      provider: 'test',
+      usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+      cost: 0,
+    } as never);
+
+    const store = createInMemoryChatSessionStore();
+    const session = await store.createSession(ctx, {
+      chatName: 'help',
+      userId: 'u1',
+      audience: 'user',
+      locale: 'en',
+    });
+    // Simulate legacy inflated counter > history.length
+    await store.updateSessionSummary(ctx, session.id, 'old summary', 99);
+    const inflated = await store.loadSession(ctx, session.id);
+    expect(inflated?.summaryTurnCount).toBe(99);
+    if (!inflated) throw new Error('expected inflated session');
+
+    const turns9 = Array.from({ length: 9 }, (_, i) => makeTurn(session.id, i));
+    const res = await maybeSummarize(ctx, inflated, turns9, { thresholdTurns: 8 }, store);
+    expect(res).toEqual({ summary: 'healed summary', turnsConsumed: 5 });
+
+    const healed = await store.loadSession(ctx, session.id);
+    expect(healed?.summaryTurnCount).toBe(5);
+  });
 });

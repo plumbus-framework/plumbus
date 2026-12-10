@@ -161,13 +161,11 @@ export async function readResponseError(response: Pick<TTSFetchResponse, 'text'>
 }
 
 export function decodeBase64Audio(data: string): Uint8Array {
-  const buf = Buffer.from(data, 'base64');
-  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  return new Uint8Array(Buffer.from(data, 'base64'));
 }
 
 export function decodeHexAudio(data: string): Uint8Array {
-  const buf = Buffer.from(data, 'hex');
-  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  return new Uint8Array(Buffer.from(data, 'hex'));
 }
 
 export function socketMessageToString(data: WebSocket.RawData): string {

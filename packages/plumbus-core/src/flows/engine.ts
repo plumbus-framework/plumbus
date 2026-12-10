@@ -517,20 +517,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
       return { id: row.id, flowName: row.flowName, status: row.status };
     }
 
-    // Verify ownership in memory from the SELECT instead of issuing a no-op UPDATE
-    // on every step; final commit guardedUpdate still enforces leaseToken + expiry in SQL.
-    if (
-      row.status === FlowStatus.Running &&
-      ((row.leaseOwner != null && row.leaseOwner !== workerId) ||
-        row.leaseToken !== token ||
-        (row.leaseExpiresAt != null && row.leaseExpiresAt.getTime() <= Date.now()))
-    ) {
-      releaseClaim(executionId, token);
-      throw new LeaseLostError('Flow ownership lost before step execution', {
-        executionId,
-        workerId,
-      });
-    }
+    await guardedUpdate(executionId, {});
 
     const flow = registry.get(row.flowName);
     if (!flow) {

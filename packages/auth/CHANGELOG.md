@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.2 — 2026-12-10
+
+Memory bounds, crypto, and PostgreSQL sweep performance fixes. No database migration and no peer range changes.
+
+### Fixed
+
+- **Bounded in-memory stores.** Added `maxEntries` bounds and O(1) secondary indexes to `createMemorySessionStore` and `createMemoryLoginTransactionStore` (rejecting overflow rather than evicting live login transactions), plus a production startup warning.
+- **Single-query `GET /auth/session` & hot-path crypto.** Added optional `inspectSession()` to eliminate duplicate session reads/decrypts, pre-derived `envelopeAesByKeyId` subkeys per keyring, validated Origin/CSRF before calling `resolveAuthorization()`, batched Postgres `deleteExpired()` deletes (`LIMIT 1000`), and added exponential backoff + lifecycle cleanup for OIDC discovery retries.
+
 ## 0.3.1 — 2026-10-13
 
 ### Fixed

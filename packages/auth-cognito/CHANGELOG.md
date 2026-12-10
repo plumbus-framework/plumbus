@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.2 — 2026-12-10
+
+Resource cleanup and pagination bounds. No peer range changes.
+
+### Fixed
+
+- **Client cleanup & bounded listing.** Added optional `close?()` to destroy owned AWS SDK clients on `CognitoPoolDirectory`, `CognitoPoolUsers`, and `CognitoPoolAdministration`, and added `maxUsers` pagination bound to `listUsers()`.
+
 ## 0.3.1 — 2026-11-09
 
 - **Security release.** See [the 0.8.5 security upgrade notes](../../docs/upgrading-0.8.5-security.md) for every opt-in and warning.

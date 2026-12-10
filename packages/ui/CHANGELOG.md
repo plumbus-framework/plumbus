@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.2 — 2026-12-10
+
+Performance and React lifecycle improvements for generated hooks and i18n. No breaking changes; peer ranges are unchanged.
+
+### Fixed
+
+- **Memoized `useCatalogTranslations()`.** Cached translator instances with `useMemo` to avoid re-creating closures on every render.
+- **Generated client and auth hooks.** Added `AbortController` cancellation and `useCallback` stabilization to generated query/mutation hooks, identity-checked cleanup in `sharedQuery`, and shared `AuthProvider` + deduplicated `inFlightSessionLoad` in generated auth hooks.
+
 ## 0.9.1 — 2026-11-09
 
 - **Security release.** See [the 0.8.5 security upgrade notes](../../docs/upgrading-0.8.5-security.md) for every opt-in and warning.

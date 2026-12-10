@@ -291,7 +291,7 @@ describe('Cost Tracker', () => {
       expect(tracker.getDailyUsage('t2').requestCount).toBe(100);
     });
 
-    it('prunes prior-day records and resets daily counters on midnight rollover', () => {
+    it('resets daily counters on midnight rollover without dropping getRecords() history', () => {
       vi.useFakeTimers();
       try {
         vi.setSystemTime(new Date(2026, 4, 1, 23, 59, 0));
@@ -311,7 +311,7 @@ describe('Cost Tracker', () => {
         expect(tracker.checkBudget({}).allowed).toBe(true);
         expect(tracker.getDailyUsage().requestCount).toBe(0);
         expect(tracker.getDailyUsage('t1').requestCount).toBe(0);
-        expect(tracker.getRecords()).toHaveLength(0);
+        expect(tracker.getRecords()).toHaveLength(1);
       } finally {
         vi.useRealTimers();
       }

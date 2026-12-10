@@ -191,7 +191,9 @@ export function useChat(args: {
         setState((prev) => ({ ...prev, status: 'error' }));
         return;
       }
-      const controller = beginRequest();
+      // Do not tie confirm/reject fetch to activeAbortRef so unmounting or
+      // calling cancel() never aborts a confirmed server capability mid-flight.
+      const streamGuard = new AbortController();
       setState((prev) => ({ ...prev, status: 'streaming' }));
 
       const csrf = readCsrfCookie();
@@ -204,10 +206,12 @@ export function useChat(args: {
           headers,
           credentials: 'include',
           body: JSON.stringify({ actionId, inputSchemaHash: pc.inputSchemaHash, decision }),
-          signal: controller.signal,
         });
 
-        if (controller.signal.aborted || unmountedRef.current) return;
+        if (unmountedRef.current) {
+          await res.body?.cancel?.().catch(() => {});
+          return;
+        }
 
         if (!res.ok) {
           await res.body?.cancel?.().catch(() => {});
@@ -218,7 +222,7 @@ export function useChat(args: {
         const contentType = res.headers.get('content-type') ?? '';
         if (contentType.startsWith('application/json')) {
           const payload = (await res.json()) as { events: ChatEvent[] };
-          if (controller.signal.aborted || unmountedRef.current) return;
+          if (unmountedRef.current) return;
           setState((prev) => {
             let next = prev;
             for (const evt of payload.events) {
@@ -229,17 +233,13 @@ export function useChat(args: {
           return;
         }
 
-        await consumeEventStream(res, controller);
+        await consumeEventStream(res, streamGuard);
       } catch (err) {
-        if (controller.signal.aborted || unmountedRef.current || isAbortError(err)) return;
+        if (unmountedRef.current || isAbortError(err)) return;
         throw err;
-      } finally {
-        if (activeAbortRef.current === controller) {
-          activeAbortRef.current = null;
-        }
       }
     },
-    [beginRequest, chatName, confirmUrl, consumeEventStream],
+    [chatName, confirmUrl, consumeEventStream],
   );
 
   const confirm = useCallback(

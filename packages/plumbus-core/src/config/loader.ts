@@ -92,6 +92,15 @@ function loadDatabaseConfig(
         }
       : { host: 'localhost', port: 5432, database: 'plumbus', user: 'plumbus', password: '' };
 
+  const explicitPoolSize =
+    env.DATABASE_POOL_SIZE !== undefined && env.DATABASE_POOL_SIZE.trim() !== '';
+  const poolIdleTimeoutSec = env.DATABASE_POOL_IDLE_TIMEOUT_SEC
+    ? parseInt(env.DATABASE_POOL_IDLE_TIMEOUT_SEC, 10)
+    : undefined;
+  const poolConnectTimeoutSec = env.DATABASE_POOL_CONNECT_TIMEOUT_SEC
+    ? parseInt(env.DATABASE_POOL_CONNECT_TIMEOUT_SEC, 10)
+    : undefined;
+
   return {
     host: env.DATABASE_HOST ?? env.DB_HOST ?? env.PGHOST ?? defaults.host,
     port: parseInt(env.DATABASE_PORT ?? env.DB_PORT ?? env.PGPORT ?? String(defaults.port), 10),
@@ -101,6 +110,13 @@ function loadDatabaseConfig(
     ssl: env.DATABASE_SSL === 'true' || environment === 'production',
     sslEnforce: env.DATABASE_SSL_ENFORCE === 'true',
     poolSize: parseInt(env.DATABASE_POOL_SIZE ?? (environment === 'production' ? '20' : '5'), 10),
+    poolEnforce: env.DATABASE_POOL_ENFORCE === 'true' || explicitPoolSize,
+    ...(poolIdleTimeoutSec !== undefined && Number.isFinite(poolIdleTimeoutSec)
+      ? { poolIdleTimeoutSec }
+      : {}),
+    ...(poolConnectTimeoutSec !== undefined && Number.isFinite(poolConnectTimeoutSec)
+      ? { poolConnectTimeoutSec }
+      : {}),
   };
 }
 

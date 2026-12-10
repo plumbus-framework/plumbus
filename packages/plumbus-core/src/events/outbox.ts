@@ -1,4 +1,4 @@
-import { index, jsonb, pgTable, text, timestamp, uniqueIndex, uuid } from 'drizzle-orm/pg-core';
+import { index, jsonb, pgTable, text, timestamp, uuid } from 'drizzle-orm/pg-core';
 
 /**
  * Outbox table — stores events written atomically alongside business data.
@@ -41,10 +41,7 @@ export const idempotencyTable = pgTable(
     consumerId: text('consumer_id').notNull(),
     processedAt: timestamp('processed_at', { withTimezone: true }).defaultNow().notNull(),
   },
-  (table) => [
-    index('event_idempotency_event_consumer_idx').on(table.eventId, table.consumerId),
-    uniqueIndex('event_idempotency_event_consumer_uniq').on(table.eventId, table.consumerId),
-  ],
+  (table) => [index('event_idempotency_event_consumer_idx').on(table.eventId, table.consumerId)],
 );
 
 /**

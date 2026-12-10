@@ -44,6 +44,11 @@ export function documentCollection(opts: {
       loadPromise = (async () => {
         try {
           const allFiles = await listMarkdownFiles(opts.root);
+          if (allFiles.length > maxFiles) {
+            console.warn(
+              `[plumbus:knowledge-base] documentCollection("${opts.root}") truncated to maxFiles=${maxFiles} (${allFiles.length} markdown files found). Raise maxFiles if needed.`,
+            );
+          }
           const files = allFiles.slice(0, maxFiles);
           const rawDocs: string[] = [];
           for (let i = 0; i < files.length; i += READ_CONCURRENCY) {
@@ -53,11 +58,20 @@ export function documentCollection(opts: {
           }
           const docs: ParsedDoc[] = [];
           let totalBytes = 0;
+          let truncatedByBytes = false;
           for (const raw of rawDocs) {
             const bytes = Buffer.byteLength(raw, 'utf8');
-            if (totalBytes + bytes > maxTotalBytes) break;
+            if (totalBytes + bytes > maxTotalBytes) {
+              truncatedByBytes = true;
+              break;
+            }
             totalBytes += bytes;
             docs.push(parseMarkdownDoc(raw, opts.frontmatterParser));
+          }
+          if (truncatedByBytes) {
+            console.warn(
+              `[plumbus:knowledge-base] documentCollection("${opts.root}") truncated at maxTotalBytes=${maxTotalBytes} (${docs.length}/${rawDocs.length} documents loaded). Raise maxTotalBytes if needed.`,
+            );
           }
           cachedDocs = docs;
           cachedExpiresAt = ttlMs !== undefined ? Date.now() + ttlMs : Number.POSITIVE_INFINITY;

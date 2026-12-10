@@ -27,15 +27,18 @@ export function createIdempotencyService(db: PostgresJsDatabase): IdempotencySer
     },
 
     async markProcessed(eventId: string, consumerId: string): Promise<void> {
-      await db
-        .insert(idempotencyTable)
-        .values({
+      try {
+        await db.insert(idempotencyTable).values({
           eventId,
           consumerId,
-        })
-        .onConflictDoNothing({
-          target: [idempotencyTable.eventId, idempotencyTable.consumerId],
         });
+      } catch (err: unknown) {
+        const pgErr = err as { code?: string; cause?: { code?: string } } | null;
+        if (pgErr?.code === '23505' || pgErr?.cause?.code === '23505') {
+          return;
+        }
+        throw err;
+      }
     },
   };
 }

@@ -157,11 +157,20 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthRouteDeps): v
   app.get(`${base}/session`, async (req, reply) => {
     applySecurityHeaders(reply);
     const cookies = parseCookies(req);
-    const inspected = await deps.sessions.inspectSession({
-      cookies,
-      method: 'GET',
-      now: nowFn(),
-    });
+    const now = nowFn();
+    const inspected = deps.sessions.inspectSession
+      ? await deps.sessions.inspectSession({
+          cookies,
+          method: 'GET',
+          now,
+        })
+      : {
+          result: await deps.sessions.authenticateSession({
+            cookies,
+            method: 'GET',
+            now,
+          }),
+        };
     const authResult = inspected.result;
     if (authResult.status === 'unavailable') {
       return reply.code(503).send({ error: 'authentication_unavailable' });
@@ -172,6 +181,15 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthRouteDeps): v
       }
       return reply.send({ authenticated: false });
     }
+    const cookieValue = cookies[config.session.cookieName];
+    const csrfToken =
+      inspected.csrfToken !== undefined
+        ? inspected.csrfToken
+        : await deps.sessions.getCsrfForCookie(cookieValue, now);
+    const expiresAt =
+      inspected.expiresAt !== undefined
+        ? inspected.expiresAt
+        : await deps.sessions.getSessionExpiry(cookieValue, now);
     return reply.send({
       authenticated: true,
       user: {
@@ -183,12 +201,8 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthRouteDeps): v
         providerId: authResult.auth.providerId,
         authenticatedAt: authResult.auth.authenticatedAt?.toISOString(),
       },
-      csrfToken: inspected.csrfToken ?? null,
-      expiresAt: (
-        inspected.expiresAt ??
-        authResult.auth.authenticatedAt ??
-        new Date()
-      ).toISOString(),
+      csrfToken: csrfToken ?? null,
+      expiresAt: (expiresAt ?? authResult.auth.authenticatedAt ?? new Date()).toISOString(),
     });
   });
 

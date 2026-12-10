@@ -105,6 +105,26 @@ describe('AI Security Boundaries', () => {
     expect(result.warnings[0]?.classification).toBe('sensitive');
   });
 
+  it('refreshes cached classification rules if entities array is mutated in place', () => {
+    const mutableEntities: EntityDefinition[] = [
+      makeEntity('Doc', {
+        title: { type: 'string', options: { classification: 'public' } },
+      }),
+    ];
+    expect(checkPromptSecurity({ secretCode: 'xyz' }, { entities: mutableEntities }).safe).toBe(
+      true,
+    );
+
+    mutableEntities.push(
+      makeEntity('Secret', {
+        secretCode: { type: 'string', options: { classification: 'highly_sensitive' } },
+      }),
+    );
+    const afterMutation = checkPromptSecurity({ secretCode: 'xyz' }, { entities: mutableEntities });
+    expect(afterMutation.safe).toBe(false);
+    expect(afterMutation.redactedInput?.secretCode).toBe('[REDACTED]');
+  });
+
   it('detects sensitive fields in nested objects', () => {
     const result = checkPromptSecurity(
       { user: { ssn: '123-45-6789', name: 'Alice' } },

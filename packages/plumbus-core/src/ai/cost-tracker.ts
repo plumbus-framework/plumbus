@@ -209,12 +209,9 @@ export function createCostTracker(
     trackedDayStartMs = todayStartMs;
     globalDaily = emptyDailyAccumulator();
     tenantDaily.clear();
-    // Prune prior-day records from the ring buffer on day rollover.
-    const kept = toOrderedRecords().filter((r) => r.timestamp.getTime() >= trackedDayStartMs);
-    records.length = 0;
-    head = 0;
-    for (const r of kept) {
-      records.push(r);
+    // Re-seed daily budget accumulators for the new day without dropping
+    // historical rows from `getRecords()` (bounded independently by `maxRecords`).
+    for (const r of toOrderedRecords()) {
       addRecordToDaily(r);
     }
   }

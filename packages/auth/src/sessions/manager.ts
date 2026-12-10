@@ -47,7 +47,7 @@ export interface SessionManager {
    * Single-query session authentication + metadata (`csrfToken`, `expiresAt`)
    * for `GET /auth/session`, avoiding redundant store reads and envelope decrypts.
    */
-  inspectSession(input: {
+  inspectSession?(input: {
     cookies: Readonly<Record<string, string>>;
     method: string;
     origin?: string;

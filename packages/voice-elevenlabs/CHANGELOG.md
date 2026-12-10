@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.2 — 2026-12-10
+
+Stream teardown improvements. No peer range changes.
+
+### Fixed
+
+- **Cancelled unread ElevenLabs TTS response streams** on abort/early exit and reduced per-chunk allocations.
+
 ## 0.3.1 — 2026-11-02
 
 - Use the core error subpath to avoid loading CLI/governance tooling for provider errors. See [worker footprint](../../docs/voice/worker-footprint.md).

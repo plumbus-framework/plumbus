@@ -67,14 +67,26 @@ function classificationLevel(c: FieldClassification): number {
 
 type FieldClassificationMap = Map<string, { classification: FieldClassification; entity: string }>;
 
-const fieldClassificationCache = new WeakMap<EntityDefinition[], FieldClassificationMap>();
+interface CachedFieldClassification {
+  snapshot: EntityDefinition[];
+  map: FieldClassificationMap;
+}
+
+const fieldClassificationCache = new WeakMap<EntityDefinition[], CachedFieldClassification>();
 
 /**
- * Build a map of field name → highest classification from entity definitions
+ * Build a map of field name → highest classification from entity definitions.
+ * Verifies element identity so in-place array mutations never serve stale rules.
  */
 function buildFieldClassificationMap(entities: EntityDefinition[]): FieldClassificationMap {
   const cached = fieldClassificationCache.get(entities);
-  if (cached) return cached;
+  if (
+    cached &&
+    cached.snapshot.length === entities.length &&
+    cached.snapshot.every((entity, index) => entity === entities[index])
+  ) {
+    return cached.map;
+  }
   const map: FieldClassificationMap = new Map();
   for (const entity of entities) {
     for (const [fieldName, descriptor] of Object.entries(entity.fields)) {
@@ -86,7 +98,7 @@ function buildFieldClassificationMap(entities: EntityDefinition[]): FieldClassif
       }
     }
   }
-  fieldClassificationCache.set(entities, map);
+  fieldClassificationCache.set(entities, { snapshot: [...entities], map });
   return map;
 }
 

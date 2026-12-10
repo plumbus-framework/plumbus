@@ -1,5 +1,15 @@
 # @plumbus/mcp changelog
 
+## 0.7.3 — 2026-12-10
+
+Memory-safety and HTTP transport improvements. No database migration and no peer range changes.
+
+### Fixed
+
+- **Eliminated `taskAbortRegistry` leak on queued jobs** and enforced per-session task capacity without evicting live in-flight task bindings.
+- **Bounded stateful HTTP sessions** (`maxSessions`, default 1,000, returning HTTP 503 when full) with cleanup on session close.
+- **Deduplicated stateless HTTP auth checks** per request.
+
 ## 0.7.2 — 2026-12-08
 
 Requires `@plumbus/core` 0.8.8 (peer `">=0.8.8 <0.9.0"`).

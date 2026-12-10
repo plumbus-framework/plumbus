@@ -130,9 +130,7 @@ describe('collectSchemas', () => {
         'event_outbox_status_dispatched_at_idx',
       ]),
     );
-    expect(indexNames('__event_idempotency')).toEqual(
-      expect.arrayContaining(['event_idempotency_event_consumer_uniq']),
-    );
+    expect(indexNames('__event_idempotency')).toEqual(['event_idempotency_event_consumer_idx']);
     expect(indexNames('__flow_executions')).toEqual(
       expect.arrayContaining(['flow_exec_waiting_event_idx']),
     );

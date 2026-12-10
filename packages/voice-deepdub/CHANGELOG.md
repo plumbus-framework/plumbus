@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.2 — 2026-12-10
+
+Connection lifecycle and stream teardown fixes. No peer range changes.
+
+### Fixed
+
+- **Connect generation guards** to close superseded sockets during connect/close races and cancel unread HTTP response streams on abort.
+
 ## 0.3.1 — 2026-11-02
 
 - A cancelled reply (barge-in or `abortAll`) now drops its queued audio, ignores chunks that arrive late (they are still counted for billing) and closes its socket; the next reply opens a new one.

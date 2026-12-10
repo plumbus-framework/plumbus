@@ -71,10 +71,37 @@ describe('postgresConnectionOptions TLS handling', () => {
     expect(postgresConnectionOptions(base, 'postgres').database).toBe('postgres');
   });
 
-  it('forwards poolSize as postgres.js max along with idle/connect timeouts', () => {
-    const opts = postgresConnectionOptions({ ...base, poolSize: 25 });
+  it('does not forward poolSize or timeouts unless poolEnforce is true', () => {
+    const opts = postgresConnectionOptions({
+      ...base,
+      poolSize: 25,
+      poolIdleTimeoutSec: 30,
+      poolConnectTimeoutSec: 10,
+    });
+    expect(opts).not.toHaveProperty('max');
+    expect(opts).not.toHaveProperty('idle_timeout');
+    expect(opts).not.toHaveProperty('connect_timeout');
+  });
+
+  it('forwards poolSize and optional timeouts when poolEnforce is true', () => {
+    const opts = postgresConnectionOptions({
+      ...base,
+      poolSize: 25,
+      poolEnforce: true,
+    });
     expect(opts.max).toBe(25);
-    expect(opts.idle_timeout).toBeGreaterThan(0);
-    expect(opts.connect_timeout).toBeGreaterThan(0);
+    expect(opts).not.toHaveProperty('idle_timeout');
+    expect(opts).not.toHaveProperty('connect_timeout');
+
+    const withTimeouts = postgresConnectionOptions({
+      ...base,
+      poolSize: 25,
+      poolEnforce: true,
+      poolIdleTimeoutSec: 20,
+      poolConnectTimeoutSec: 15,
+    });
+    expect(withTimeouts.max).toBe(25);
+    expect(withTimeouts.idle_timeout).toBe(20);
+    expect(withTimeouts.connect_timeout).toBe(15);
   });
 });

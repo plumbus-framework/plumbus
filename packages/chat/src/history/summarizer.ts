@@ -15,7 +15,10 @@ export async function maybeSummarize(
   signal?: AbortSignal,
 ): Promise<{ summary: string; turnsConsumed: number } | null> {
   if (!opts?.thresholdTurns) return null;
-  const alreadySummarized = Math.max(0, session.summaryTurnCount);
+  const rawSummarized = Math.max(0, session.summaryTurnCount);
+  // Legacy sessions could have an inflated summaryTurnCount (> history.length);
+  // reset the offset to 0 so summarization resumes and heals summaryTurnCount.
+  const alreadySummarized = rawSummarized > history.length ? 0 : rawSummarized;
   const unsummarized = history.slice(alreadySummarized);
   if (unsummarized.length <= opts.thresholdTurns) return null;
 

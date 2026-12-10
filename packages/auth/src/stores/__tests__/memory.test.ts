@@ -18,12 +18,12 @@ describe('memory auth store bounds & eviction', () => {
     expect(isMemoryLoginTransactionStore({})).toBe(false);
   });
 
-  it('enforces global maxEntries under cookieless login flood with unique bindings', async () => {
-    const store = createMemoryLoginTransactionStore({ maxEntries: 50 });
+  it('sweeps expired login transactions before enforcing maxEntries and refuses to evict live logins', async () => {
+    const store = createMemoryLoginTransactionStore({ maxEntries: 10 });
     const now = new Date();
     const expiresAt = new Date(now.getTime() + 60_000);
 
-    for (let i = 0; i < 200; i++) {
+    for (let i = 0; i < 10; i++) {
       await store.create({
         applicationId: 'app',
         stateHash: `state-${i}`,
@@ -35,18 +35,43 @@ describe('memory auth store bounds & eviction', () => {
       });
     }
 
-    // Oldest 150 entries must have been evicted; newest 50 remain consumable.
+    // Flood beyond capacity must reject rather than evict legitimate in-flight logins.
+    await expect(
+      store.create({
+        applicationId: 'app',
+        stateHash: 'state-overflow',
+        providerId: 'oidc',
+        browserBindingHash: 'unique-binding-overflow',
+        encryptedEnvelope: { keyId: 'k1', iv: 'iv', ciphertext: 'ct', tag: 'tag' },
+        createdAt: new Date(now.getTime() + 100),
+        expiresAt,
+      }),
+    ).rejects.toThrow(/capacity reached/i);
+
+    // Original in-flight login must remain intact.
+    expect(
+      await store.countForBinding({ applicationId: 'app', browserBindingHash: 'unique-binding-0' }),
+    ).toBe(1);
+
+    // Once expired, new creates sweep expired rows and succeed.
+    await store.create({
+      applicationId: 'app',
+      stateHash: 'state-after-expiry',
+      providerId: 'oidc',
+      browserBindingHash: 'unique-binding-after',
+      encryptedEnvelope: { keyId: 'k1', iv: 'iv', ciphertext: 'ct', tag: 'tag' },
+      createdAt: new Date(expiresAt.getTime() + 1),
+      expiresAt: new Date(expiresAt.getTime() + 60_000),
+    });
     expect(
       await store.countForBinding({ applicationId: 'app', browserBindingHash: 'unique-binding-0' }),
     ).toBe(0);
     expect(
       await store.countForBinding({
         applicationId: 'app',
-        browserBindingHash: 'unique-binding-199',
+        browserBindingHash: 'unique-binding-after',
       }),
     ).toBe(1);
-    const deleted = await store.deleteExpired(new Date(expiresAt.getTime() + 1));
-    expect(deleted).toBe(50);
   });
 
   it('enforces global maxEntries on session store while keeping user index accurate', async () => {

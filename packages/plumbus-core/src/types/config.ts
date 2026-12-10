@@ -21,6 +21,17 @@ export interface DatabaseConfig {
    */
   sslEnforce?: boolean;
   poolSize?: number;
+  /**
+   * Pass `poolSize` (and optional pool timeouts) to the PostgreSQL driver
+   * (0.8.9+, default false). Automatically enabled by `loadConfig()` when
+   * `DATABASE_POOL_SIZE` or `DATABASE_POOL_ENFORCE=true` is explicitly set, so
+   * existing deployments keep postgres.js's default pool sizing unless they opt in.
+   */
+  poolEnforce?: boolean;
+  /** Optional idle connection timeout in seconds (applied only when `poolEnforce` is true). */
+  poolIdleTimeoutSec?: number;
+  /** Optional connection timeout in seconds (applied only when `poolEnforce` is true). */
+  poolConnectTimeoutSec?: number;
 }
 
 // ── Queue Config ──

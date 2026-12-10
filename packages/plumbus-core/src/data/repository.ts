@@ -378,13 +378,26 @@ export function createRepository<
       });
 
       // Chunk multi-row INSERTs to stay safely below PostgreSQL's 65,535 bind-parameter limit.
+      // When multiple chunks are needed, wrap them in a transaction so createMany stays atomic.
       const colCount = Math.max(1, Object.keys(prepared[0] ?? {}).length);
       const maxRowsPerBatch = Math.max(1, Math.min(500, Math.floor(32_000 / colCount)));
-      const rows: unknown[] = [];
-      for (let i = 0; i < prepared.length; i += maxRowsPerBatch) {
-        const chunk = prepared.slice(i, i + maxRowsPerBatch);
-        const inserted = await db.insert(table).values(chunk).returning();
-        rows.push(...inserted);
+      let rows: unknown[];
+      if (prepared.length <= maxRowsPerBatch) {
+        rows = await db.insert(table).values(prepared).returning();
+      } else {
+        const insertChunks = async (executor: PostgresJsDatabase): Promise<unknown[]> => {
+          const collected: unknown[] = [];
+          for (let i = 0; i < prepared.length; i += maxRowsPerBatch) {
+            const chunk = prepared.slice(i, i + maxRowsPerBatch);
+            const inserted = await executor.insert(table).values(chunk).returning();
+            collected.push(...inserted);
+          }
+          return collected;
+        };
+        rows =
+          typeof (db as { transaction?: unknown }).transaction === 'function'
+            ? await db.transaction((tx) => insertChunks(tx as unknown as PostgresJsDatabase))
+            : await insertChunks(db);
       }
 
       // One summary audit row per batch instead of N per-row audits.
