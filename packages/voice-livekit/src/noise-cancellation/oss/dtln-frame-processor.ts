@@ -12,11 +12,18 @@ export function createDtlnFrameProcessor(options?: {
   return new DtlnFrameProcessor(options?.modelDir);
 }
 
+interface OnnxSessionLike {
+  run: (...args: never[]) => Promise<unknown>;
+  release?: () => Promise<void> | void;
+}
+
 class DtlnFrameProcessor extends FrameProcessor<AudioFrame> {
   private enabled = true;
   private readonly modelDir: string | undefined;
   private ready = false;
+  private closed = false;
   private warned = false;
+  private sessions: OnnxSessionLike[] = [];
   private processFrameImpl: ((frame: AudioFrame) => AudioFrame) | null = null;
 
   constructor(modelDir?: string) {
@@ -38,9 +45,10 @@ class DtlnFrameProcessor extends FrameProcessor<AudioFrame> {
       const ortModule = 'onnxruntime-node';
       const ort = (await import(ortModule).catch(() => null)) as {
         InferenceSession: {
-          create: (path: string) => Promise<{ run: (...args: never[]) => Promise<unknown> }>;
+          create: (path: string) => Promise<OnnxSessionLike>;
         };
       } | null;
+      if (this.closed) return;
       if (!ort) {
         throw new PlumbusError(ErrorCode.DependencyViolation, 'onnxruntime-node is not installed');
       }
@@ -54,7 +62,19 @@ class DtlnFrameProcessor extends FrameProcessor<AudioFrame> {
       const separationPath = `${dir}/model_1.onnx`;
       const estimationPath = `${dir}/model_2.onnx`;
       const separation = await ort.InferenceSession.create(separationPath);
+      if (this.closed) {
+        await Promise.resolve(separation.release?.()).catch(() => {});
+        return;
+      }
       const estimation = await ort.InferenceSession.create(estimationPath);
+      if (this.closed) {
+        await Promise.allSettled([
+          Promise.resolve(separation.release?.()),
+          Promise.resolve(estimation.release?.()),
+        ]);
+        return;
+      }
+      this.sessions = [separation, estimation];
       const state = {
         separation,
         estimation,
@@ -84,8 +104,14 @@ class DtlnFrameProcessor extends FrameProcessor<AudioFrame> {
   }
 
   close(): void {
+    this.closed = true;
     this.processFrameImpl = null;
     this.ready = false;
+    const toRelease = this.sessions;
+    this.sessions = [];
+    for (const session of toRelease) {
+      void Promise.resolve(session.release?.()).catch(() => {});
+    }
   }
 }
 

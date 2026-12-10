@@ -136,11 +136,22 @@ export function createPostgresSessionStore(db: PostgresJsDatabase): SessionStore
       return db.transaction(async (tx) => evictOverflow(tx, q));
     },
     async deleteExpired(now) {
-      const deleted = await db
-        .delete(authSessions)
-        .where(lte(authSessions.expiresAt, now))
-        .returning({ id: authSessions.id });
-      return deleted.length;
+      const batchSize = 1_000;
+      let totalDeleted = 0;
+      for (;;) {
+        const expiredBatch = db
+          .select({ id: authSessions.id })
+          .from(authSessions)
+          .where(lte(authSessions.expiresAt, now))
+          .limit(batchSize);
+        const deleted = await db
+          .delete(authSessions)
+          .where(inArray(authSessions.id, expiredBatch))
+          .returning({ id: authSessions.id });
+        totalDeleted += deleted.length;
+        if (deleted.length < batchSize) break;
+      }
+      return totalDeleted;
     },
   };
 }

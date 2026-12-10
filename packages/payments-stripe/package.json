@@ -19,6 +19,7 @@
     "build": "tsc -b",
     "dev": "tsc -b --watch",
     "test": "vitest run",
+    "test:memory": "vitest run --passWithNoTests",
     "lint": "biome lint src",
     "format": "biome format --write src",
     "format:check": "biome format src",

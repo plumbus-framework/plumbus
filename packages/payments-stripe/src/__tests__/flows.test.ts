@@ -303,6 +303,35 @@ describe('invoices', () => {
     });
   });
 
+  it('creates invoice items concurrently with bounded parallelism (max 5)', async () => {
+    const { stub, provider, sent } = setup();
+    let inFlight = 0;
+    let peakInFlight = 0;
+    stub.on('GET /v1/invoices', () => list([]));
+    stub.on('POST /v1/invoices', () => invoice({ status: 'draft', hosted_invoice_url: null }));
+    stub.on('POST /v1/invoiceitems', async () => {
+      inFlight++;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      inFlight--;
+      return { id: 'ii_batch', object: 'invoiceitem' };
+    });
+    stub.on('POST /v1/invoices/*/finalize', () => invoice());
+    stub.on('POST /v1/invoices/*/send', () => invoice());
+    stub.on('GET /v1/invoices/*', () => invoice());
+
+    const manyItems = Array.from({ length: 12 }, (_, i) => ({
+      name: `Item ${i}`,
+      unitAmount: 100,
+      quantity: 1,
+    }));
+    await provider.createInvoiceCharge?.({ ...input, items: manyItems });
+
+    expect(sent('POST', '/v1/invoiceitems')).toHaveLength(12);
+    expect(peakInFlight).toBeGreaterThan(1);
+    expect(peakInFlight).toBeLessThanOrEqual(5);
+  });
+
   it('finishes an invoice an earlier attempt left as a draft instead of making another', async () => {
     const { stub, provider, sent } = setup();
     stub.on('GET /v1/invoices', () =>

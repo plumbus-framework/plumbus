@@ -265,4 +265,56 @@ describe('Cost Tracker', () => {
       expect(result?.error).toContain('401');
     });
   });
+
+  describe('memory bounds & day rollover', () => {
+    it('caps retained records to maxRecords while keeping daily budget totals exact', () => {
+      const tracker = createCostTracker({ dailyCostLimit: 100, maxRecords: 50 });
+
+      for (let i = 0; i < 200; i++) {
+        tracker.record({
+          model: 'gpt-4o',
+          provider: 'openai',
+          operation: 'generate',
+          usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+          cost: 0.1,
+          latencyMs: 5,
+          tenantId: i % 2 === 0 ? 't1' : 't2',
+        });
+      }
+
+      expect(tracker.getRecords()).toHaveLength(50);
+      const daily = tracker.getDailyUsage();
+      expect(daily.requestCount).toBe(200);
+      expect(daily.totalTokens).toBe(3000);
+      expect(daily.totalCost).toBeCloseTo(20, 4);
+      expect(tracker.getDailyUsage('t1').requestCount).toBe(100);
+      expect(tracker.getDailyUsage('t2').requestCount).toBe(100);
+    });
+
+    it('prunes prior-day records and resets daily counters on midnight rollover', () => {
+      vi.useFakeTimers();
+      try {
+        vi.setSystemTime(new Date(2026, 4, 1, 23, 59, 0));
+        const tracker = createCostTracker({ dailyCostLimit: 1, maxRecords: 100 });
+        tracker.record({
+          model: 'gpt-4o',
+          provider: 'openai',
+          operation: 'generate',
+          usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150 },
+          cost: 1,
+          latencyMs: 10,
+          tenantId: 't1',
+        });
+        expect(tracker.checkBudget({}).allowed).toBe(false);
+
+        vi.setSystemTime(new Date(2026, 4, 2, 0, 1, 0));
+        expect(tracker.checkBudget({}).allowed).toBe(true);
+        expect(tracker.getDailyUsage().requestCount).toBe(0);
+        expect(tracker.getDailyUsage('t1').requestCount).toBe(0);
+        expect(tracker.getRecords()).toHaveLength(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
 });

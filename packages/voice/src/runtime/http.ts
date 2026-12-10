@@ -472,6 +472,12 @@ function registerVoiceRoutesOnApp(
         opts,
         resolveRegistry,
         consumedTokens,
+      }).catch(() => {
+        try {
+          socket.close(1011, 'Voice session error');
+        } catch {
+          // Socket already closed
+        }
       });
     });
   }
@@ -491,6 +497,13 @@ async function handleVoiceWebSocket(
     consumedTokens?: ConsumedVoiceTokenStore;
   },
 ): Promise<void> {
+  // Register close detection synchronously before any await so an early client
+  // disconnect during token/registry lookup never orphans lifecycle timers or providers.
+  let socketClosed = false;
+  socket.on('close', () => {
+    socketClosed = true;
+  });
+
   const originCheck = checkWebSocketOrigin(req.headers.origin, {
     allowlist: args.opts.websocketOriginAllowlist,
   });
@@ -621,25 +634,41 @@ async function handleVoiceWebSocket(
     throw error;
   }
 
+  if (socketClosed) {
+    return;
+  }
+
   let controller!: VoiceSessionController;
+  let tornDown = false;
+  const teardown = async (reason?: string, closeCode?: number, closeReason?: string) => {
+    if (tornDown) return;
+    tornDown = true;
+    lifecycle.stop();
+    try {
+      await controller.notifyTransportLost(reason);
+    } catch {
+      // Socket may already be closed; still dispose providers below.
+    } finally {
+      await controller.dispose().catch(() => {});
+      if (closeCode !== undefined) {
+        try {
+          socket.close(closeCode, closeReason);
+        } catch {
+          // Ignore close errors on already-closed sockets
+        }
+      }
+    }
+  };
+
   const lifecycle = createVoiceSessionLifecycle({
     maxSessionDurationSeconds:
       args.opts.sessionLifecycle?.maxSessionDurationSeconds ??
       args.opts.sessionBudget?.maxSessionDurationSeconds,
     idleTimeoutSeconds:
       args.opts.sessionLifecycle?.idleTimeoutSeconds ?? args.opts.sessionBudget?.idleTimeoutSeconds,
-    onIdleTimeout: async () => {
-      lifecycle.stop();
-      await controller.notifyTransportLost('Voice session idle timeout exceeded');
-      await controller.dispose();
-      socket.close(1000, 'Idle timeout');
-    },
-    onMaxDuration: async () => {
-      lifecycle.stop();
-      await controller.notifyTransportLost('Voice session duration limit exceeded');
-      await controller.dispose();
-      socket.close(1000, 'Session duration exceeded');
-    },
+    onIdleTimeout: () => teardown('Voice session idle timeout exceeded', 1000, 'Idle timeout'),
+    onMaxDuration: () =>
+      teardown('Voice session duration limit exceeded', 1000, 'Session duration exceeded'),
   });
 
   controller = new VoiceSessionController({
@@ -654,14 +683,10 @@ async function handleVoiceWebSocket(
     onEvent: async (event) => {
       socket.send(JSON.stringify(event));
     },
-    onAudioChunk: async (chunk) => {
-      socket.send(chunk, { binary: true });
-    },
     onActivity: () => {
       lifecycle.bumpActivity();
     },
   });
-  lifecycle.start();
 
   transport.attachSocket({
     socket,
@@ -671,14 +696,21 @@ async function handleVoiceWebSocket(
     onControl: async (payload) => {
       await controller.handleControlMessage(payload);
     },
-    onClose: async () => {
-      lifecycle.stop();
-      await controller.notifyTransportLost();
-      await controller.dispose();
-    },
+    onClose: () => teardown(),
   });
 
-  await controller.hello();
+  if (socketClosed) {
+    await teardown();
+    return;
+  }
+
+  lifecycle.start();
+  try {
+    await controller.hello();
+  } catch (error) {
+    await teardown('Voice session handshake failed', 1011, 'Voice handshake failed');
+    throw error;
+  }
 }
 
 async function authenticateVoiceRequest(

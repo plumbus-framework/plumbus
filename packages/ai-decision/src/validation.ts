@@ -159,7 +159,7 @@ export function parseDecisionResponse<Q extends DecisionQuestions>(
   /** `rounding`: the provider's decimal step when coarser than four decimals (OpenAI: 0.01). */
   options: { rounding?: number } = {},
 ): Omit<DecisionResult<Q>, 'cost' | 'costAvailable' | 'latencyMs'> {
-  if (!DecisionRoundingSchema.optional().safeParse(options.rounding).success)
+  if (!OptionalDecisionRoundingSchema.safeParse(options.rounding).success)
     throw new DecisionProviderError(provider, 'configuration', 'Invalid decision rounding');
   const { step, half, sumTerms } = roundingTolerance(options.rounding);
   const envelope = EnvelopeSchema.safeParse(value);
@@ -276,6 +276,10 @@ export const DecisionFailureMetadataSchema = z.object({
   cost: z.number().finite().nonnegative().max(Number.MAX_SAFE_INTEGER).nullable().optional(),
 });
 
+const OptionalDecisionRoundingSchema = DecisionRoundingSchema.optional();
+const FailureModelSchema = z.string().trim().min(1).max(512);
+const FailureCostSchema = z.number().finite().nonnegative().max(Number.MAX_SAFE_INTEGER).nullable();
+
 /** A malformed cost must not discard separately valid model/token metadata. */
 export function readDecisionFailureMetadata(value: unknown): {
   model?: string;
@@ -284,23 +288,18 @@ export function readDecisionFailureMetadata(value: unknown): {
 } {
   // Errors from custom SDKs may expose throwing accessors. A broken field must
   // neither suppress the ledger row nor discard other valid billing metadata.
+  const isRecord = value !== null && (typeof value === 'object' || typeof value === 'function');
   const read = (key: string): unknown => {
+    if (!isRecord) return undefined;
     try {
-      const parsed = z.object({ [key]: z.unknown() }).safeParse(value);
-      return parsed.success ? parsed.data[key] : undefined;
+      return (value as Record<string, unknown>)[key];
     } catch {
       return undefined;
     }
   };
-  const model = z.string().trim().min(1).max(512).safeParse(read('model'));
+  const model = FailureModelSchema.safeParse(read('model'));
   const usage = UsageSchema.safeParse(read('usage'));
-  const cost = z
-    .number()
-    .finite()
-    .nonnegative()
-    .max(Number.MAX_SAFE_INTEGER)
-    .nullable()
-    .safeParse(read('cost'));
+  const cost = FailureCostSchema.safeParse(read('cost'));
   return {
     ...(model.success ? { model: model.data } : {}),
     ...(usage.success ? { usage: usage.data } : {}),
@@ -330,7 +329,7 @@ export function validateDecisionResult<Q extends DecisionQuestions>(
   provider: string,
   options: { rounding?: number } = {},
 ): DecisionResult<Q> {
-  if (!DecisionRoundingSchema.optional().safeParse(options.rounding).success)
+  if (!OptionalDecisionRoundingSchema.safeParse(options.rounding).success)
     throw new DecisionProviderError(provider, 'configuration', 'Invalid decision rounding');
   const metadata = readDecisionFailureMetadata(value);
   const invalid = () =>

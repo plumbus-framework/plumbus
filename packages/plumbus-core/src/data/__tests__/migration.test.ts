@@ -4,7 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { getTableName } from 'drizzle-orm';
 import type { SQL } from 'drizzle-orm';
-import { PgDialect, pgTable, uuid } from 'drizzle-orm/pg-core';
+import { getTableConfig, PgDialect, pgTable, uuid } from 'drizzle-orm/pg-core';
 import type { PgTableWithColumns } from 'drizzle-orm/pg-core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { field } from '../../fields/index.js';
@@ -114,6 +114,31 @@ describe('collectSchemas', () => {
     const schemas = collectSchemas([]);
     const frameworkKeys = Object.keys(schemas).filter((k) => k.startsWith('__'));
     expect(frameworkKeys).toHaveLength(11);
+  });
+
+  it('defines secondary performance indexes on framework tables', () => {
+    const schemas = collectSchemas([]);
+    const indexNames = (key: string) =>
+      getTableConfig(getSchema(schemas, key)).indexes.map((idx) => idx.config.name);
+
+    expect(indexNames('__job_executions')).toEqual(
+      expect.arrayContaining(['job_executions_dispatch_idx', 'job_executions_tenant_created_idx']),
+    );
+    expect(indexNames('__event_outbox')).toEqual(
+      expect.arrayContaining([
+        'event_outbox_status_occurred_at_idx',
+        'event_outbox_status_dispatched_at_idx',
+      ]),
+    );
+    expect(indexNames('__event_idempotency')).toEqual(
+      expect.arrayContaining(['event_idempotency_event_consumer_uniq']),
+    );
+    expect(indexNames('__flow_executions')).toEqual(
+      expect.arrayContaining(['flow_exec_waiting_event_idx']),
+    );
+    expect(indexNames('__audit_records')).toEqual(
+      expect.arrayContaining(['audit_records_tenant_timestamp_idx', 'audit_records_timestamp_idx']),
+    );
   });
 
   it('throws when an extra schema collides with an entity table name', () => {

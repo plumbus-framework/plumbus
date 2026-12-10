@@ -49,6 +49,7 @@
     "pretest": "pnpm run build:voice-cli",
     "dev": "tsc -b --watch",
     "test": "vitest run",
+    "test:memory": "vitest run --passWithNoTests",
     "test:watch": "vitest",
     "test:browser": "vitest run --config vitest.config.browser.ts",
     "lint": "biome lint ./src",

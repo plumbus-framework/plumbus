@@ -213,6 +213,17 @@ class SonioxSTTProvider implements STTProvider {
       const session = client.realtime.stt(config);
       this.#wireSession(session, generation);
       await session.connect();
+      if (generation !== this.#sessionGeneration) {
+        try {
+          session.close();
+        } catch {
+          // ignore close errors on an aborted connect race
+        }
+        throw new PlumbusError(
+          ErrorCode.Conflict,
+          'Soniox STT session disconnected during connect',
+        );
+      }
       console.info('[voice-stt] soniox session connected', {
         sessionId: this.#sessionId,
         model: this.#model,
@@ -331,6 +342,10 @@ class SonioxSTTProvider implements STTProvider {
     }
     if (finalized.length > 0) {
       this.#finalText += finalized.join('');
+      const MAX_FINAL_TEXT_CHARS = 64_000;
+      if (this.#finalText.length > MAX_FINAL_TEXT_CHARS) {
+        this.#finalText = this.#finalText.slice(-MAX_FINAL_TEXT_CHARS);
+      }
     }
     this.#nonFinalText = pending.join('');
 

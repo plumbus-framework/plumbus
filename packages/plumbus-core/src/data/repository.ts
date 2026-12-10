@@ -59,6 +59,10 @@ export interface RepositoryOptions {
   bypassTenantScope?: boolean;
   /** AES-256-GCM key for `encrypted: true` string fields (from PLUMBUS_ENCRYPTION_KEY) */
   encryptionKey?: Buffer;
+  /** Optional precomputed masked field names (from EntityRegistry) */
+  maskedFields?: string[];
+  /** Optional precomputed encrypted field names (from EntityRegistry) */
+  encryptedFields?: string[];
 }
 
 /**
@@ -82,8 +86,9 @@ export function createRepository<
     encryptionKey,
   } = options;
 
-  const maskedFields = getMaskedFields(entity);
-  const encryptedFields = getEncryptedFields(entity);
+  const maskedFields = options.maskedFields ?? getMaskedFields(entity);
+  const maskedFieldSet = maskedFields.length > 0 ? new Set(maskedFields) : undefined;
+  const encryptedFields = options.encryptedFields ?? getEncryptedFields(entity);
   const isTenantScoped = entity.tenantScoped === true;
   const hasDeletedAt = 'deletedAt' in table;
 
@@ -124,8 +129,8 @@ export function createRepository<
   }
 
   function maskData(data: Record<string, unknown>): Record<string, unknown> {
-    if (maskedFields.length === 0) return data;
-    return maskSensitiveValues(data, maskedFields, AUDIT_MASK_TOKEN) as Record<string, unknown>;
+    if (!maskedFieldSet) return data;
+    return maskSensitiveValues(data, maskedFieldSet, AUDIT_MASK_TOKEN) as Record<string, unknown>;
   }
 
   function assertQueryableField(fieldName: string, operation: string): void {
@@ -372,12 +377,21 @@ export function createRepository<
         return record;
       });
 
-      const rows = await db.insert(table).values(prepared).returning();
+      // Chunk multi-row INSERTs to stay safely below PostgreSQL's 65,535 bind-parameter limit.
+      const colCount = Math.max(1, Object.keys(prepared[0] ?? {}).length);
+      const maxRowsPerBatch = Math.max(1, Math.min(500, Math.floor(32_000 / colCount)));
+      const rows: unknown[] = [];
+      for (let i = 0; i < prepared.length; i += maxRowsPerBatch) {
+        const chunk = prepared.slice(i, i + maxRowsPerBatch);
+        const inserted = await db.insert(table).values(chunk).returning();
+        rows.push(...inserted);
+      }
 
       // One summary audit row per batch instead of N per-row audits.
+      // auditMutation applies maskData() recursively, so avoid double-masking here.
       await auditMutation('createMany', {
         count: prepared.length,
-        sample: maskData(prepared[0] ?? {}),
+        sample: prepared[0] ?? {},
       });
 
       return rows.map((row) => {

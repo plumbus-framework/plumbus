@@ -144,14 +144,27 @@ export const behavioralPostGuard: Guard = async (turnCtx, state) => {
   const refused = output?.inScope === false;
   const now = Date.now();
 
+  let dirty = false;
+  for (const key of Object.keys(bs)) {
+    if (!key.startsWith('cooldown:')) continue;
+    const entry = bs[key] as { until?: number } | undefined;
+    if (entry?.until !== undefined && entry.until <= now) {
+      delete bs[key];
+      dirty = true;
+    }
+  }
+
   for (const cd of cooldowns) {
     if (cd.trigger === 'refusal' && !refused) continue;
     if (cd.trigger === 'guardFailure' && state.lastBudgetOrGuardSignal !== 'guardFailure') continue;
     if (cd.trigger === 'budget' && state.lastBudgetOrGuardSignal !== 'budget') continue;
     recordCooldownTrigger(bs, cd, turnCtx, now);
+    dirty = true;
   }
 
-  await store.updateSessionBehavioralState(state.ctx, turnCtx.sessionId, bs);
+  if (dirty) {
+    await store.updateSessionBehavioralState(state.ctx, turnCtx.sessionId, bs);
+  }
   return { decision: 'allow' };
 };
 

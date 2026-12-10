@@ -1,4 +1,4 @@
-import { createPublicKey, verify } from 'node:crypto';
+import { createPublicKey, type KeyObject, verify } from 'node:crypto';
 import type { LoggerService } from '../types/context.js';
 import type { AuthContext } from '../types/security.js';
 import type { AuthAdapter, JwtClaimMapping } from './adapter.js';
@@ -218,6 +218,17 @@ export function createOidcAdapter(config: OidcAdapterConfig): AuthAdapter {
   };
 }
 
+// Cache parsed KeyObjects per JWK object reference; entries GC automatically on JWKS rotation.
+const jwkPublicKeyCache = new WeakMap<JsonWebKey, KeyObject>();
+
+function getPublicKeyForJwk(jwk: JsonWebKey): KeyObject {
+  const cached = jwkPublicKeyCache.get(jwk);
+  if (cached) return cached;
+  const key = createPublicKey({ key: jwk as JsonWebKeyInput, format: 'jwk' });
+  jwkPublicKeyCache.set(jwk, key);
+  return key;
+}
+
 function verifyAndMap(
   _token: string,
   headerStr: string,
@@ -238,7 +249,7 @@ function verifyAndMap(
 
   // Verify signature
   try {
-    const publicKey = createPublicKey({ key: jwk as JsonWebKeyInput, format: 'jwk' });
+    const publicKey = getPublicKeyForJwk(jwk);
     const algorithm = alg === 'RS256' ? 'RSA-SHA256' : 'SHA256';
     const signatureBuffer = Buffer.from(signatureStr, 'base64url');
     const data = `${headerStr}.${payloadStr}`;

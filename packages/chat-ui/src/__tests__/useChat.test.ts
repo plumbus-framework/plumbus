@@ -28,6 +28,45 @@ describe('readChatStream', () => {
     expect(events.length).toBe(2);
     expect(events[0]?.type).toBe('message.delta');
   });
+
+  it('cancels the underlying ReadableStream reader on early consumer break', async () => {
+    const cancelSpy = vi.fn();
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(
+          new TextEncoder().encode(
+            'data: {"type":"message.delta","text":"one"}\n\ndata: {"type":"message.delta","text":"two"}\n\n',
+          ),
+        );
+      },
+      cancel: cancelSpy,
+    });
+    const res = new Response(body);
+    for await (const evt of readChatStream(res)) {
+      expect(evt.type).toBe('message.delta');
+      break;
+    }
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+    expect(body.locked).toBe(false);
+  });
+
+  it('aborts with an error and cancels reader when frame exceeds maxBufferChars', async () => {
+    const cancelSpy = vi.fn();
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(`data: ${'x'.repeat(200)}`));
+      },
+      cancel: cancelSpy,
+    });
+    const res = new Response(body);
+    await expect(async () => {
+      for await (const _evt of readChatStream(res, { maxBufferChars: 64 })) {
+        // should throw
+      }
+    }).rejects.toThrow(/maximum buffer size/);
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+    expect(body.locked).toBe(false);
+  });
 });
 
 describe('useChat', () => {
@@ -88,6 +127,57 @@ describe('useChat', () => {
     );
     const assistant = chat?.messages.find((m) => m.role === 'assistant');
     expect(assistant?.content).toContain('Hello from JSON');
+  });
+
+  it('aborts in-flight fetch on cancel() and on component unmount', async () => {
+    const signals: AbortSignal[] = [];
+    const fetchMock = vi.fn((_url: string, init?: RequestInit) => {
+      if (init?.signal) signals.push(init.signal);
+      return new Promise(() => {
+        /* stay pending */
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    let chat: ReturnType<typeof useChat> | undefined;
+    function Host() {
+      chat = useChat({
+        chatName: 'help',
+        sessionId: 'sess-1',
+        audience: 'user',
+        locale: 'en',
+      });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(createElement(Host));
+    });
+
+    await act(async () => {
+      void chat?.send('first');
+    });
+    expect(signals).toHaveLength(1);
+    expect(signals[0]?.aborted).toBe(false);
+
+    await act(async () => {
+      chat?.cancel();
+    });
+    expect(signals[0]?.aborted).toBe(true);
+
+    await act(async () => {
+      void chat?.send('second');
+    });
+    expect(signals).toHaveLength(2);
+    expect(signals[1]?.aborted).toBe(false);
+
+    await act(async () => {
+      root?.unmount();
+    });
+    expect(signals[1]?.aborted).toBe(true);
   });
 
   it('posts to the override turnUrl when supplied', async () => {
@@ -398,5 +488,57 @@ describe('useChat', () => {
     });
     expect(fetchMock.mock.calls.length).toBe(callsBefore);
     expect(chat?.status).toBe('error');
+  });
+
+  it('batches rapid SSE deltas and caps accumulated notices at 50', async () => {
+    let renderCount = 0;
+    const frames: string[] = [];
+    for (let i = 0; i < 60; i++) {
+      frames.push(`data: ${JSON.stringify({ type: 'notice', code: `n.${i}`, message: `Notice ${i}` })}\n\n`);
+    }
+    for (let i = 0; i < 20; i++) {
+      frames.push(`data: ${JSON.stringify({ type: 'message.delta', text: 'a' })}\n\n`);
+    }
+    frames.push(
+      `data: ${JSON.stringify({ type: 'turn.completed', turnId: 't-batch', usage: { tokensIn: 1, tokensOut: 20 }, cost: 0 })}\n\n`,
+    );
+
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(frames.join('')));
+        controller.close();
+      },
+    });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(body)));
+
+    let chat: ReturnType<typeof useChat> | undefined;
+    function Host() {
+      renderCount += 1;
+      chat = useChat({
+        chatName: 'help',
+        sessionId: 'sess-batch',
+        audience: 'user',
+        locale: 'en',
+      });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(createElement(Host));
+    });
+    const rendersBeforeSend = renderCount;
+    await act(async () => {
+      await chat?.send('go');
+    });
+
+    // 81 SSE events coalesced into a handful of React renders instead of 81 renders.
+    expect(renderCount - rendersBeforeSend).toBeLessThan(10);
+    expect(chat?.messages.at(-1)?.content).toBe('a'.repeat(20));
+    expect(chat?.notices).toHaveLength(50);
+    expect(chat?.notices[0]?.code).toBe('n.10');
+    expect(chat?.notices.at(-1)?.code).toBe('n.59');
   });
 });

@@ -2,6 +2,7 @@ import type { AuthContext, ExecutionContext, RouteGeneratorConfig } from '@plumb
 import { createExecutionContext, evaluateAccess } from '@plumbus/core/sdk';
 import { z } from '@plumbus/core/zod';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { createTurnTimeout } from '../budget/timeout.js';
 import { chatActionRejectedEvent } from '../events/chat-events.js';
 import type { ChatPendingActionV2 } from '../session/pending-action-v2.js';
 import { assertChatStoresSupportChats, type ChatSessionStore } from '../session/session-store.js';
@@ -394,6 +395,15 @@ export function registerChatRoutes(
         return;
       }
 
+      const disconnectController = new AbortController();
+      const onDisconnect = () => {
+        if (!reply.raw.writableFinished) {
+          disconnectController.abort(new Error('Client disconnected'));
+        }
+      };
+      req.raw?.once?.('aborted', onDisconnect);
+      reply.raw?.once?.('close', onDisconnect);
+
       const runArgs = {
         chatDefinition: definition,
         sessionId: parsed.data.sessionId,
@@ -402,6 +412,7 @@ export function registerChatRoutes(
         locale: parsed.data.locale,
         clientHistory: capClientHistory(parsed.data.clientHistory),
         registry: opts?.chatRegistry,
+        signal: disconnectController.signal,
       };
 
       const csrfCookie = browserSecurityEnabled
@@ -410,8 +421,13 @@ export function registerChatRoutes(
 
       if (!streaming) {
         const events: ChatEvent[] = [];
-        for await (const evt of runChatTurn(ctx, runArgs, runOpts)) {
-          events.push(evt);
+        try {
+          for await (const evt of runChatTurn(ctx, runArgs, runOpts)) {
+            events.push(evt);
+          }
+        } finally {
+          req.raw?.off?.('aborted', onDisconnect);
+          reply.raw?.off?.('close', onDisconnect);
         }
         if (opts?.afterTurn) {
           try {
@@ -431,14 +447,25 @@ export function registerChatRoutes(
         ...(csrfCookie ? { 'Set-Cookie': csrfCookie } : {}),
       });
 
-      const events: ChatEvent[] = [];
-      for await (const evt of runChatTurn(ctx, runArgs, runOpts)) {
-        events.push(evt);
-        reply.raw.write(`data: ${JSON.stringify(evt)}\n\n`);
+      const events: ChatEvent[] | null = opts?.afterTurn ? [] : null;
+      try {
+        for await (const evt of runChatTurn(ctx, runArgs, runOpts)) {
+          events?.push(evt);
+          if (reply.raw.destroyed || reply.raw.writableEnded) {
+            disconnectController.abort(new Error('Client disconnected'));
+            break;
+          }
+          reply.raw.write(`data: ${JSON.stringify(evt)}\n\n`);
+        }
+      } finally {
+        req.raw?.off?.('aborted', onDisconnect);
+        reply.raw?.off?.('close', onDisconnect);
+        if (!reply.raw.destroyed && !reply.raw.writableEnded) {
+          reply.raw.end();
+        }
       }
-      reply.raw.end();
 
-      if (opts?.afterTurn) {
+      if (opts?.afterTurn && events) {
         try {
           await opts.afterTurn(ctx, req.body, events);
         } catch (err) {
@@ -642,9 +669,17 @@ async function handleConfirm(
   // Claimed → open the stream (SSE or JSON) and run the resume orchestration.
   const claimedPending = claim.pending;
   const perTurnSeconds = chat.budget?.timeout?.perTurnSeconds ?? 120;
-  const signal = AbortSignal.timeout(perTurnSeconds * 1000);
+  const disconnectController = new AbortController();
+  const onDisconnect = () => {
+    if (!reply.raw.writableFinished) {
+      disconnectController.abort(new Error('Client disconnected'));
+    }
+  };
+  req.raw?.once?.('aborted', onDisconnect);
+  reply.raw?.once?.('close', onDisconnect);
+  const turnTimeout = createTurnTimeout(disconnectController.signal, perTurnSeconds * 1000);
+  const signal = turnTimeout.signal;
 
-  const events: ChatEvent[] = [];
   let confirmResult: ChatConfirmResult | undefined;
 
   if (streaming) {
@@ -655,9 +690,37 @@ async function handleConfirm(
       ...(csrfCookie ? { 'Set-Cookie': csrfCookie } : {}),
     });
     const emit = (evt: ChatEvent): void => {
-      events.push(evt);
+      if (reply.raw.destroyed || reply.raw.writableEnded) return;
       reply.raw.write(`data: ${JSON.stringify(evt)}\n\n`);
     };
+    try {
+      await resumeAfterConfirm(ctx, {
+        chat,
+        store,
+        pending: claimedPending,
+        owner: auth,
+        emit,
+        onResult: (r) => {
+          confirmResult = r;
+        },
+        signal,
+      });
+    } finally {
+      turnTimeout.dispose();
+      req.raw?.off?.('aborted', onDisconnect);
+      reply.raw?.off?.('close', onDisconnect);
+      if (!reply.raw.destroyed && !reply.raw.writableEnded) {
+        reply.raw.end();
+      }
+    }
+    return;
+  }
+
+  const events: ChatEvent[] = [];
+  const emit = (evt: ChatEvent): void => {
+    events.push(evt);
+  };
+  try {
     await resumeAfterConfirm(ctx, {
       chat,
       store,
@@ -669,24 +732,11 @@ async function handleConfirm(
       },
       signal,
     });
-    reply.raw.end();
-    return;
+  } finally {
+    turnTimeout.dispose();
+    req.raw?.off?.('aborted', onDisconnect);
+    reply.raw?.off?.('close', onDisconnect);
   }
-
-  const emit = (evt: ChatEvent): void => {
-    events.push(evt);
-  };
-  await resumeAfterConfirm(ctx, {
-    chat,
-    store,
-    pending: claimedPending,
-    owner: auth,
-    emit,
-    onResult: (r) => {
-      confirmResult = r;
-    },
-    signal,
-  });
   if (csrfCookie) reply.header('set-cookie', csrfCookie);
   reply.status(200).send({ events, result: confirmResult });
 }

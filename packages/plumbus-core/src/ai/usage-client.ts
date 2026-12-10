@@ -60,6 +60,7 @@ function createOpenAIUsageClient(config: UsageClientConfig): UsageAPIClient {
       });
 
       if (!response.ok) {
+        await response.body?.cancel?.().catch(() => {});
         throw new UsageAPIError(
           'openai',
           `OpenAI Usage API returned ${response.status}: ${response.statusText}`,
@@ -116,6 +117,7 @@ function createAnthropicUsageClient(config: UsageClientConfig): UsageAPIClient {
       });
 
       if (!response.ok) {
+        await response.body?.cancel?.().catch(() => {});
         throw new UsageAPIError(
           'anthropic',
           `Anthropic Usage API returned ${response.status}: ${response.statusText}`,

@@ -197,4 +197,37 @@ describe('EventWorker', () => {
     expect(db._deadLetterRows).toEqual([]);
     expect(idemp.markProcessed).not.toHaveBeenCalled();
   });
+
+  it('aborts retry backoff promptly when stop() is called', async () => {
+    const queue = createInMemoryQueue();
+    const consumers = new ConsumerRegistry();
+    let attempts = 0;
+    consumers.register({
+      id: 'slow-retry',
+      eventTypes: ['order.created'],
+      retry: { maxAttempts: 3, backoff: 'fixed', baseDelayMs: 60_000, maxDelayMs: 60_000 },
+      handler: async () => {
+        attempts++;
+        throw new Error('transient');
+      },
+    });
+
+    const worker = createEventWorker({
+      db: mockDb(),
+      queue,
+      consumers,
+      idempotency: mockIdempotency(),
+    });
+    worker.start();
+
+    const start = Date.now();
+    const delivery = worker.deliver(makeEnvelope());
+    // Wait a tick for the first attempt to fail and enter backoff sleep.
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    worker.stop();
+
+    await expect(delivery).rejects.toThrow(/transient/i);
+    expect(attempts).toBe(1);
+    expect(Date.now() - start).toBeLessThan(2000);
+  });
 });

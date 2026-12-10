@@ -20,7 +20,7 @@ import { createFlowEngine } from '../flows/engine.js';
 import { createFlowService } from '../flows/flow-service.js';
 import { FlowRegistry } from '../flows/registry.js';
 import { createTranslationService, TranslationRegistry } from '../translations/index.js';
-import { createStructuredLogger, withLogMasking } from '../observability/metrics.js';
+import { createStructuredLogger } from '../observability/metrics.js';
 import type { PlumbusConfig } from '../types/config.js';
 import type { AuthContext } from '../types/security.js';
 import type { ContextDependencies } from '../execution/context-factory.js';
@@ -131,15 +131,12 @@ export async function buildResourceContext(options: {
       createDependencies: (auth: AuthContext, options?): ContextDependencies => {
         const invocationEmitScope = createInvocationEmitScope();
         const locale = options?.locale ?? defaultLocale;
-        const requestLogger = withLogMasking(
-          createStructuredLogger({
-            component,
-            tenantId: auth.tenantId,
-            actorId: auth.userId,
-            maskKeys,
-          }),
+        const requestLogger = createStructuredLogger({
+          component,
+          tenantId: auth.tenantId,
+          actorId: auth.userId,
           maskKeys,
-        );
+        });
         return wireContextDependencies(
           {
             db,

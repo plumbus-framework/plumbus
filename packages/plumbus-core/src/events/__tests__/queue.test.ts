@@ -87,6 +87,20 @@ describe('InMemoryQueue', () => {
     await queue.publish(makeEnvelope());
     expect(received).toEqual(['evt-1']);
   });
+
+  it('prunes settled delivery promises across many publishes and drains cleanly on close()', async () => {
+    const queue = createInMemoryQueue();
+    let count = 0;
+    queue.subscribe(async () => {
+      count += 1;
+    });
+
+    for (let i = 0; i < 2000; i++) {
+      await queue.publish(makeEnvelope({ id: `evt-${i}` }));
+    }
+    await queue.close();
+    expect(count).toBe(2000);
+  });
 });
 
 // Minimal Redis client over in-memory lists so the lease-renewal timer can be
@@ -202,6 +216,34 @@ describe('RedisQueue lease renewal', () => {
     release();
     await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
     expect(await client.lrange('renewal:processing', 0, -1)).toEqual([]);
+    await queue.close();
+  });
+
+  it('drains multiple queued messages in a single poll tick up to maxBatchPerTick', async () => {
+    const client = createFakeRedisClient();
+    const queue = createRedisQueue(client, {
+      prefix: 'batch',
+      ownsClient: false,
+      pollIntervalMs: 1000,
+      maxBatchPerTick: 3,
+    });
+    const received: string[] = [];
+    queue.subscribe(async (envelope) => {
+      received.push(envelope.id);
+    });
+
+    for (let i = 1; i <= 5; i++) {
+      await queue.publish(makeEnvelope({ id: `evt-${i}` }));
+    }
+
+    // One poll tick drains up to maxBatchPerTick (3), not just 1.
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(received).toEqual(['evt-1', 'evt-2', 'evt-3']);
+
+    // Next poll tick drains the remaining 2.
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(received).toEqual(['evt-1', 'evt-2', 'evt-3', 'evt-4', 'evt-5']);
+
     await queue.close();
   });
 });

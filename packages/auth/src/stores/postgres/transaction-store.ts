@@ -83,11 +83,22 @@ export function createPostgresLoginTransactionStore(db: PostgresJsDatabase): Log
       return deleted.length;
     },
     async deleteExpired(now) {
-      const deleted = await db
-        .delete(authLoginTransactions)
-        .where(lte(authLoginTransactions.expiresAt, now))
-        .returning({ id: authLoginTransactions.id });
-      return deleted.length;
+      const batchSize = 1_000;
+      let totalDeleted = 0;
+      for (;;) {
+        const expiredBatch = db
+          .select({ id: authLoginTransactions.id })
+          .from(authLoginTransactions)
+          .where(lte(authLoginTransactions.expiresAt, now))
+          .limit(batchSize);
+        const deleted = await db
+          .delete(authLoginTransactions)
+          .where(inArray(authLoginTransactions.id, expiredBatch))
+          .returning({ id: authLoginTransactions.id });
+        totalDeleted += deleted.length;
+        if (deleted.length < batchSize) break;
+      }
+      return totalDeleted;
     },
   };
 }

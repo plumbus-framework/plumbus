@@ -279,21 +279,32 @@ export async function createInvoiceCharge(
       { ...onIt, idempotencyKey: `${input.idempotencyKey}:invoice` },
     ));
   if (invoice.status === 'draft') {
-    if ((invoice.lines?.data.length ?? 0) === 0) {
-      for (const [index, item] of input.items.entries()) {
-        await stripe.invoiceItems.create(
-          {
-            customer: input.clientId,
-            invoice: invoice.id,
-            currency: input.currency,
-            description: item.description ? `${item.name} — ${item.description}` : item.name,
-            quantity: item.quantity,
-            unit_amount_decimal: Stripe.Decimal.from(item.unitAmount),
-            metadata: { plumbus_charge_id: input.reference },
-          },
-          { ...onIt, idempotencyKey: `${input.idempotencyKey}:item:${index}` },
-        );
-      }
+    if ((invoice.lines?.data.length ?? 0) === 0 && input.items.length > 0) {
+      const INVOICE_ITEM_CONCURRENCY = 5;
+      const entries = [...input.items.entries()];
+      let cursor = 0;
+      const workerCount = Math.min(INVOICE_ITEM_CONCURRENCY, entries.length);
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (cursor < entries.length) {
+            const entry = entries[cursor++];
+            if (!entry) break;
+            const [index, item] = entry;
+            await stripe.invoiceItems.create(
+              {
+                customer: input.clientId,
+                invoice: invoice.id,
+                currency: input.currency,
+                description: item.description ? `${item.name} — ${item.description}` : item.name,
+                quantity: item.quantity,
+                unit_amount_decimal: Stripe.Decimal.from(item.unitAmount),
+                metadata: { plumbus_charge_id: input.reference },
+              },
+              { ...onIt, idempotencyKey: `${input.idempotencyKey}:item:${index}` },
+            );
+          }
+        }),
+      );
     }
     invoice = await stripe.invoices.finalizeInvoice(invoice.id, { auto_advance: false }, onIt);
   }

@@ -19,6 +19,8 @@ export interface IngestDocumentInput {
   classification?: string;
   /** Additional metadata */
   metadata?: Record<string, unknown>;
+  /** Optional abort signal forwarded to embedding calls */
+  signal?: AbortSignal;
 }
 
 // ── Stored Chunk ──
@@ -48,6 +50,8 @@ export interface RetrievalQuery {
   limit?: number;
   /** Minimum similarity score (default: 0.0) */
   minScore?: number;
+  /** Optional abort signal forwarded to embedding calls */
+  signal?: AbortSignal;
 }
 
 // ── Vector Store Interface ──
@@ -104,13 +108,15 @@ export function createRAGPipeline(config: RAGPipelineConfig): RAGPipeline {
       // 1. Chunk the document
       const chunks: DocumentChunk[] = chunkDocument(input.content, config.chunkConfig);
 
-      // 2. Generate embeddings in batches
-      const storedChunks: StoredChunk[] = [];
+      // 2. Generate embeddings and insert in bounded batches so large documents
+      // do not buffer every chunk + vector in Node heap before writing.
+      let totalChunks = 0;
       for (let i = 0; i < chunks.length; i += batchSize) {
         const batch = chunks.slice(i, i + batchSize);
         const embeddingResponse = await provider.embed({
           texts: batch.map((c) => c.content),
           model: config.embeddingModel,
+          signal: input.signal,
         });
 
         if (config.onEmbeddingCost) {
@@ -123,11 +129,12 @@ export function createRAGPipeline(config: RAGPipelineConfig): RAGPipeline {
           });
         }
 
+        const batchChunks: StoredChunk[] = [];
         for (let j = 0; j < batch.length; j++) {
           const chunk = batch[j];
           const emb = embeddingResponse.embeddings[j];
           if (!chunk || !emb) continue;
-          storedChunks.push({
+          batchChunks.push({
             id: crypto.randomUUID(),
             documentId: input.documentId,
             content: chunk.content,
@@ -139,12 +146,14 @@ export function createRAGPipeline(config: RAGPipelineConfig): RAGPipeline {
             metadata: input.metadata,
           });
         }
+
+        if (batchChunks.length > 0) {
+          await vectorStore.insert(batchChunks);
+          totalChunks += batchChunks.length;
+        }
       }
 
-      // 3. Store chunks with embeddings
-      await vectorStore.insert(storedChunks);
-
-      return { documentId: input.documentId, chunkCount: storedChunks.length };
+      return { documentId: input.documentId, chunkCount: totalChunks };
     },
 
     async retrieve(query: RetrievalQuery): Promise<AIDocument[]> {
@@ -155,6 +164,7 @@ export function createRAGPipeline(config: RAGPipelineConfig): RAGPipeline {
       const embeddingResponse = await provider.embed({
         texts: [query.query],
         model: config.embeddingModel,
+        signal: query.signal,
       });
 
       if (config.onEmbeddingCost) {

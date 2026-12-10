@@ -153,6 +153,13 @@ describe('AI Security Boundaries', () => {
     expect(result.redactedInput?.ssn).toBe('[REDACTED]');
   });
 
+  it('skips cloning clean inputs that require no redaction (even with non-cloneable values)', () => {
+    // A function value would throw DataCloneError if structuredClone ran unconditionally.
+    const result = checkPromptSecurity({ safeField: 'hello', helper: () => 'ok' }, { entities });
+    expect(result.safe).toBe(true);
+    expect(result.redactedInput).toBeUndefined();
+  });
+
   it('buildAISecurityConfig returns undefined without overrides', () => {
     expect(buildAISecurityConfig(entities)).toBeUndefined();
   });

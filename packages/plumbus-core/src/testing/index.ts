@@ -88,3 +88,11 @@ export type {
 } from './simulate-flow.js';
 // ── Flow Simulator ──
 export { simulateFlow } from './simulate-flow.js';
+
+// ── Tier 2 Memory & GC Test Helpers ──
+export type {
+  BoundedHeapGrowthOptions,
+  GarbageCollectedOptions,
+  HeapGrowthMeasurement,
+} from './memory.js';
+export { assertBoundedHeapGrowth, assertGarbageCollected, forceGc } from './memory.js';

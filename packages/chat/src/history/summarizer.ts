@@ -12,12 +12,15 @@ export async function maybeSummarize(
     targetTokens?: number;
   },
   sessionStore?: ChatSessionStore,
+  signal?: AbortSignal,
 ): Promise<{ summary: string; turnsConsumed: number } | null> {
   if (!opts?.thresholdTurns) return null;
-  const total = session.summaryTurnCount + history.length;
-  if (total <= opts.thresholdTurns) return null;
+  const alreadySummarized = Math.max(0, session.summaryTurnCount);
+  const unsummarized = history.slice(alreadySummarized);
+  if (unsummarized.length <= opts.thresholdTurns) return null;
 
-  const older = history.slice(0, Math.max(0, history.length - 4));
+  const older = unsummarized.slice(0, Math.max(0, unsummarized.length - 4));
+  if (older.length === 0) return null;
   const turnsText = older.map((t) => `${t.role}: ${t.content}`).join('\n');
   const { data } = await ctx.ai.generateWithUsage({
     prompt: 'chat.summarize.history',
@@ -25,6 +28,7 @@ export async function maybeSummarize(
       previousSummary: session.summaryText ?? '',
       turnsText,
     },
+    ...(signal ? { signal } : {}),
   });
 
   const summary = (data as { summary?: string }).summary ?? '';
@@ -32,7 +36,7 @@ export async function maybeSummarize(
     ctx,
     session.id,
     summary,
-    session.summaryTurnCount + older.length,
+    alreadySummarized + older.length,
   );
 
   return { summary, turnsConsumed: older.length };

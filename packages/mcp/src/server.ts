@@ -90,16 +90,38 @@ const taskAbortRegistry = new Map<string, AbortController>();
  */
 const taskSessionBindings = new Map<string, string>();
 const sessionTaskIds = new Map<string, Set<string>>();
+const MAX_BOUND_TASKS_PER_SESSION = 1_000;
 
 function bindTaskToSession(taskId: string, sessionId: string | undefined): void {
   if (!sessionId) return;
-  taskSessionBindings.set(taskId, sessionId);
   let ids = sessionTaskIds.get(sessionId);
   if (!ids) {
     ids = new Set();
     sessionTaskIds.set(sessionId, ids);
   }
+  while (ids.size >= MAX_BOUND_TASKS_PER_SESSION) {
+    const oldest = ids.values().next().value;
+    if (oldest === undefined) break;
+    ids.delete(oldest);
+    if (taskSessionBindings.get(oldest) === sessionId) {
+      taskSessionBindings.delete(oldest);
+    }
+  }
+  taskSessionBindings.set(taskId, sessionId);
   ids.add(taskId);
+}
+
+/** @internal Snapshot of in-memory task registries for lifecycle/leak testing. */
+export function getMcpTaskRegistryStats(): {
+  activeAbortControllers: number;
+  boundTasks: number;
+  trackedSessions: number;
+} {
+  return {
+    activeAbortControllers: taskAbortRegistry.size,
+    boundTasks: taskSessionBindings.size,
+    trackedSessions: sessionTaskIds.size,
+  };
 }
 
 /** @internal Release every task binding held by a closed MCP session. */
@@ -553,10 +575,6 @@ export function createMcpServer(
         config.createDependencies(authContext, { bypassTenantScope: !authContext.tenantId }),
       );
       const taskId = crypto.randomUUID();
-      const abortController = new AbortController();
-      taskAbortRegistry.set(taskId, abortController);
-      bindTaskToSession(taskId, (extra as McpExtra).sessionId);
-
       const task = await createTask(taskCtx, {
         id: taskId,
         userId: authContext.userId,
@@ -564,6 +582,7 @@ export function createMcpServer(
         capabilityDomain: cap.domain,
         progressToken: progressToken !== undefined ? String(progressToken) : undefined,
       });
+      bindTaskToSession(taskId, (extra as McpExtra).sessionId);
 
       if (config.jobQueue) {
         try {
@@ -603,6 +622,8 @@ export function createMcpServer(
         }
       }
 
+      const abortController = new AbortController();
+      taskAbortRegistry.set(taskId, abortController);
       const bgDeps = config.createDependencies(authContext, { bypassTenantScope });
       const bgCtx = createExecutionContext(bgDeps);
       bgCtx.signal = abortController.signal;
@@ -796,7 +817,10 @@ export function createMcpServer(
     if (task.status === 'working') {
       await markStatus(ctx, task.id, 'cancelled');
       const controller = taskAbortRegistry.get(task.id);
-      if (controller) controller.abort();
+      if (controller) {
+        taskAbortRegistry.delete(task.id);
+        controller.abort();
+      }
     }
     const updated = await getByIdScoped(ctx, request.params.taskId);
     return taskRowToWire(updated ?? task);

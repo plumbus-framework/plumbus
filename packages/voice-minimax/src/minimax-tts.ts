@@ -66,7 +66,8 @@ class MiniMaxTTSProvider implements TTSProvider {
     };
   }
 
-  async *synthesizeStream(text: string, params: unknown) {
+  async *synthesizeStream(text: string, params: unknown, signal?: AbortSignal) {
+    if (signal?.aborted) return;
     assertMiniMaxAudioOptions(this.voiceSlice.options);
     const fallbackChars = text.length;
     let reportedChars = fallbackChars;
@@ -78,16 +79,17 @@ class MiniMaxTTSProvider implements TTSProvider {
 
     const mode = resolveStreamingMode(this.voiceSlice.options);
     if (mode === 'websocket') {
-      yield* this.synthesizeStreamWebSocket(text, params, applyUsageCharacters);
+      yield* this.synthesizeStreamWebSocket(text, params, applyUsageCharacters, signal);
       return;
     }
-    yield* this.synthesizeStreamHttp(text, params, applyUsageCharacters);
+    yield* this.synthesizeStreamHttp(text, params, applyUsageCharacters, signal);
   }
 
   async *synthesizeStreamHttp(
     text: string,
     params: unknown,
     applyUsageCharacters: (usageChars: number) => void,
+    signal?: AbortSignal,
   ) {
     const request = resolveTtsFetch(this.credentials);
     const url = withMiniMaxGroupId(
@@ -103,16 +105,18 @@ class MiniMaxTTSProvider implements TTSProvider {
         Accept: 'text/event-stream',
       },
       body: JSON.stringify(buildT2aRequestBody(text, mapped, this.voiceSlice.options)),
+      ...(signal ? { signal } : {}),
     });
 
     await assertOkResponse(response, url);
-    yield* decodeMiniMaxEventStream(response, { onUsageCharacters: applyUsageCharacters });
+    yield* decodeMiniMaxEventStream(response, { onUsageCharacters: applyUsageCharacters }, signal);
   }
 
   async *synthesizeStreamWebSocket(
     text: string,
     params: unknown,
     applyUsageCharacters: (usageChars: number) => void,
+    signal?: AbortSignal,
   ) {
     const mapped = isMiniMaxToneParams(params) ? params : this.mapDeliveryTone({});
     const baseUrl = this.credentials.baseUrl ?? 'https://api.minimax.io';
@@ -124,12 +128,24 @@ class MiniMaxTTSProvider implements TTSProvider {
       headers: { Authorization: `Bearer ${this.credentials.apiKey ?? ''}` },
     });
 
-    await waitForSocketOpen(socket, 'MiniMax');
-    const stream = createMiniMaxMessageStream(socket);
-    let phase: 'connect' | 'start' | 'stream' = 'connect';
+    const onAbort = () => {
+      try {
+        socket.close();
+      } catch {
+        // Ignore close errors on aborted socket
+      }
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
 
     try {
+      if (signal?.aborted) return;
+      await waitForSocketOpen(socket, 'MiniMax', signal);
+      if (signal?.aborted) return;
+      const stream = createMiniMaxMessageStream(socket, signal);
+      let phase: 'connect' | 'start' | 'stream' = 'connect';
+
       for await (const message of stream) {
+        if (signal?.aborted) return;
         assertMiniMaxBaseResp(message, 'TTS websocket');
         const event = typeof message.event === 'string' ? message.event : '';
         if (event === 'task_failed') {
@@ -176,7 +192,12 @@ class MiniMaxTTSProvider implements TTSProvider {
         }
       }
     } finally {
-      socket.close();
+      signal?.removeEventListener('abort', onAbort);
+      try {
+        socket.close();
+      } catch {
+        // Already closed
+      }
     }
   }
 
@@ -532,66 +553,43 @@ interface MiniMaxStreamHooks {
 async function* decodeMiniMaxEventStream(
   response: Parameters<typeof readResponseChunks>[0],
   hooks: MiniMaxStreamHooks = {},
+  signal?: AbortSignal,
 ): AsyncIterable<Uint8Array> {
-  const queue: string[] = [];
-  let feedingDone = false;
-  let failure: unknown;
-  let wake: (() => void) | undefined;
-
+  const pendingEvents: string[] = [];
+  const decoder = new TextDecoder('utf-8');
   const parser = createParser({
     onEvent(event) {
-      if (!event.data) {
-        return;
+      if (event.data) {
+        pendingEvents.push(event.data);
       }
-      queue.push(event.data);
-      wake?.();
-      wake = undefined;
     },
   });
 
-  const feedPromise = (async () => {
-    try {
-      for await (const chunk of readResponseChunks(response)) {
-        parser.feed(Buffer.from(chunk).toString('utf8'));
-      }
-    } catch (error) {
-      failure = error;
-    } finally {
-      feedingDone = true;
-      wake?.();
-      wake = undefined;
-    }
-  })();
-
-  try {
-    while (!feedingDone || queue.length > 0) {
-      if (queue.length === 0) {
-        if (failure) {
-          throw failure;
-        }
-        if (feedingDone) {
-          break;
-        }
-        await new Promise<void>((resolve) => {
-          wake = resolve;
-        });
-        continue;
-      }
-
-      const data = queue.shift();
-      if (!data || data === '[DONE]') {
-        continue;
-      }
+  for await (const chunk of readResponseChunks(response)) {
+    if (signal?.aborted) return;
+    parser.feed(decoder.decode(chunk, { stream: true }));
+    while (pendingEvents.length > 0) {
+      if (signal?.aborted) return;
+      const data = pendingEvents.shift();
+      if (!data || data === '[DONE]') continue;
       const audio = decodeMiniMaxSseData(data, hooks);
       if (audio) {
         yield audio;
       }
     }
-    if (failure) {
-      throw failure;
+  }
+  const trailing = decoder.decode();
+  if (trailing && !signal?.aborted) {
+    parser.feed(trailing);
+    while (pendingEvents.length > 0) {
+      if (signal?.aborted) return;
+      const data = pendingEvents.shift();
+      if (!data || data === '[DONE]') continue;
+      const audio = decodeMiniMaxSseData(data, hooks);
+      if (audio) {
+        yield audio;
+      }
     }
-  } finally {
-    await feedPromise;
   }
 }
 
@@ -740,59 +738,83 @@ function resolveAudioFormat(options: VoiceTtsConfig['options']): string {
   return typeof configured === 'string' && configured.length > 0 ? configured : 'pcm';
 }
 
-async function waitForSocketOpen(socket: TTSWebSocket, label: string) {
+async function waitForSocketOpen(socket: TTSWebSocket, label: string, signal?: AbortSignal) {
+  if (signal?.aborted) return;
   await new Promise<void>((resolve, reject) => {
     let settled = false;
-    socket.on('open', () => {
+    const finish = (err?: Error) => {
+      if (settled) return;
       settled = true;
-      resolve();
-    });
-    socket.on('error', (error) => {
-      if (!settled) {
-        reject(new Error(`${label} websocket failed to connect: ${error.message}`));
-      }
-    });
+      signal?.removeEventListener('abort', onAbort);
+      if (err) reject(err);
+      else resolve();
+    };
+    const onAbort = () => finish();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    socket.on('open', () => finish());
+    socket.on('close', () => finish(new Error(`${label} websocket closed before opening`)));
+    socket.on('error', (error) =>
+      finish(new Error(`${label} websocket failed to connect: ${error.message}`)),
+    );
   });
 }
 
 async function* createMiniMaxMessageStream(
   socket: TTSWebSocket,
+  signal?: AbortSignal,
 ): AsyncIterable<Record<string, unknown>> {
   const queue: Record<string, unknown>[] = [];
   let closed = false;
   let failure: Error | undefined;
   let notify: (() => void) | undefined;
 
-  socket.on('message', (data) => {
-    queue.push(JSON.parse(socketMessageToString(data)) as Record<string, unknown>);
+  const wake = () => {
     notify?.();
     notify = undefined;
+  };
+  const onAbort = () => {
+    closed = true;
+    wake();
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
+
+  socket.on('message', (data) => {
+    try {
+      queue.push(JSON.parse(socketMessageToString(data)) as Record<string, unknown>);
+    } catch (err) {
+      failure = err instanceof Error ? err : new Error(String(err));
+    }
+    wake();
   });
   socket.on('close', () => {
     closed = true;
-    notify?.();
-    notify = undefined;
+    wake();
   });
   socket.on('error', (error) => {
     failure = error;
-    notify?.();
-    notify = undefined;
+    wake();
   });
 
-  while (queue.length > 0 || !closed) {
-    if (queue.length === 0) {
-      if (failure) {
-        throw failure;
+  try {
+    while ((queue.length > 0 || !closed) && !signal?.aborted) {
+      if (queue.length === 0) {
+        if (failure) {
+          throw failure;
+        }
+        if (closed) break;
+        await new Promise<void>((resolve) => {
+          notify = resolve;
+        });
+        continue;
       }
-      await new Promise<void>((resolve) => {
-        notify = resolve;
-      });
-      continue;
+      const chunk = queue.shift();
+      if (chunk) {
+        yield chunk;
+      }
     }
-    const chunk = queue.shift();
-    if (chunk) {
-      yield chunk;
-    }
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+    queue.length = 0;
   }
 }
 

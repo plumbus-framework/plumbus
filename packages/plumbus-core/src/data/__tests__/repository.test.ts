@@ -999,4 +999,33 @@ describe('createRepository', () => {
       expect(isNull).toHaveBeenCalled();
     });
   });
+
+  describe('createMany batch chunking', () => {
+    it('chunks large createMany inserts into bounded batches below Postgres param limits', async () => {
+      const entity = makeEntity();
+      const table = generateDrizzleSchema(entity);
+      const batchSizes: number[] = [];
+      const db = {
+        insert: vi.fn().mockReturnValue({
+          values: vi.fn().mockImplementation((chunk: Record<string, unknown>[]) => {
+            batchSizes.push(chunk.length);
+            return {
+              returning: vi
+                .fn()
+                .mockResolvedValue(
+                  chunk.map((row, idx) => ({ id: `id-${batchSizes.length}-${idx}`, ...row })),
+                ),
+            };
+          }),
+        }),
+      };
+
+      const repo = createRepository({ entity, table, db: db as any, auth: makeAuth() });
+      const records = Array.from({ length: 1200 }, (_, i) => ({ title: `Row ${i}` }));
+      const inserted = await repo.createMany(records as any);
+
+      expect(inserted).toHaveLength(1200);
+      expect(batchSizes).toEqual([500, 500, 200]);
+    });
+  });
 });

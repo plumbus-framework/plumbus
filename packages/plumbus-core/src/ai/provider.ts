@@ -314,6 +314,7 @@ export interface ProviderStreamEvent {
 export interface EmbeddingRequest {
   texts: string[];
   model?: string;
+  signal?: AbortSignal;
 }
 
 // ── Embedding Response ──
@@ -880,8 +881,22 @@ function anthropicUsageToTokenUsage(usage: {
   };
 }
 
-async function waitForRetry(delayMs: number): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, delayMs));
+async function waitForRetry(delayMs: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+  }
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, delayMs);
+    timer.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 function buildProviderErrorMessage(
@@ -898,6 +913,7 @@ function buildProviderErrorMessage(
 async function executeRequestWithRetry(args: {
   providerName: string;
   errorLabel: string;
+  signal?: AbortSignal;
   send: () => Promise<Response>;
 }): Promise<Response> {
   for (let attempt = 1; attempt <= maxProviderAttempts; attempt++) {
@@ -918,7 +934,10 @@ async function executeRequestWithRetry(args: {
       });
     }
 
-    await waitForRetry(computeRetryDelayMs(attempt, response.headers.get('retry-after')));
+    await waitForRetry(
+      computeRetryDelayMs(attempt, response.headers.get('retry-after')),
+      args.signal,
+    );
   }
 
   throw new ProviderAPIError({
@@ -1303,6 +1322,7 @@ async function completeOpenAIResponses(args: {
   const response = await executeRequestWithRetry({
     providerName: 'openai',
     errorLabel: 'OpenAI Responses API',
+    signal: request.signal,
     send: () =>
       fetch(`${args.baseUrl}/responses`, {
         method: 'POST',
@@ -1516,6 +1536,7 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
       const resp = await executeRequestWithRetry({
         providerName: 'openai',
         errorLabel: 'OpenAI API',
+        signal: request.signal,
         send: () =>
           fetch(`${baseUrl}/chat/completions`, {
             method: 'POST',
@@ -1636,6 +1657,7 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
         resp = await executeRequestWithRetry({
           providerName: 'openai',
           errorLabel: 'OpenAI API',
+          signal: request.signal,
           send: () =>
             fetch(`${baseUrl}/chat/completions`, {
               method: 'POST',
@@ -1667,6 +1689,7 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
       const resp = await executeRequestWithRetry({
         providerName: 'openai',
         errorLabel: 'OpenAI Embedding API',
+        signal: request.signal,
         send: () =>
           fetch(`${baseUrl}/embeddings`, {
             method: 'POST',
@@ -1675,7 +1698,7 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
               Authorization: `Bearer ${config.apiKey}`,
             },
             body: JSON.stringify(body),
-            signal: AbortSignal.timeout(defaultTimeout),
+            signal: combineRequestSignals(request.signal, defaultTimeout),
           }),
       });
 
@@ -1703,6 +1726,7 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
           signal: AbortSignal.timeout(defaultTimeout),
         });
         if (!resp.ok) {
+          await resp.body?.cancel?.().catch(() => {});
           console.warn(
             `[plumbus] OpenAI listModels: ${baseUrl}/models returned ${resp.status} ${resp.statusText}; returning empty list`,
           );
@@ -1805,6 +1829,7 @@ export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProvid
       const resp = await executeRequestWithRetry({
         providerName: 'anthropic',
         errorLabel: 'Anthropic API',
+        signal: request.signal,
         send: () =>
           fetch(`${baseUrl}/messages`, {
             method: 'POST',
@@ -1918,6 +1943,7 @@ export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProvid
         resp = await executeRequestWithRetry({
           providerName: 'anthropic',
           errorLabel: 'Anthropic API',
+          signal: request.signal,
           send: () =>
             fetch(`${baseUrl}/messages`, {
               method: 'POST',
@@ -1980,6 +2006,7 @@ export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProvid
             signal: AbortSignal.timeout(defaultTimeout),
           });
           if (!resp.ok) {
+            await resp.body?.cancel?.().catch(() => {});
             console.warn(
               `[plumbus] Anthropic listModels: ${url} returned ${resp.status} ${resp.statusText}; returning ${entries.length === 0 ? 'empty' : 'partial'} list`,
             );
@@ -2039,11 +2066,15 @@ async function* parseSSEStream(
   const decoder = new TextDecoder();
   let buffer = '';
   let currentEvent = '';
+  let reachedEof = false;
 
   try {
     while (true) {
       const { done, value } = await reader.read();
-      if (done) break;
+      if (done) {
+        reachedEof = true;
+        break;
+      }
 
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split('\n');
@@ -2073,6 +2104,9 @@ async function* parseSSEStream(
       }
     }
   } finally {
+    if (!reachedEof) {
+      await reader.cancel().catch(() => {});
+    }
     reader.releaseLock();
   }
 }

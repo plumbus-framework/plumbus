@@ -12,37 +12,32 @@ export function resamplePcm16(
     return audio;
   }
 
-  let samples = bytesToSamples(audio, source.channels);
-  if (source.sampleRate !== target.sampleRate) {
-    samples = linearResample(samples, source.sampleRate, target.sampleRate, source.channels);
+  let samples = bytesToSamples(audio);
+  let currentChannels = Math.max(1, source.channels);
+  const targetChannels = Math.max(1, target.channels);
+
+  // Downmix before resampling so linear interpolation runs on fewer channels.
+  if (currentChannels > targetChannels) {
+    samples = convertChannels(samples, currentChannels, targetChannels);
+    currentChannels = targetChannels;
   }
-  if (source.channels !== target.channels) {
-    samples = convertChannels(samples, source.channels, target.channels);
+  if (source.sampleRate !== target.sampleRate) {
+    samples = linearResample(samples, source.sampleRate, target.sampleRate, currentChannels);
+  }
+  if (currentChannels !== targetChannels) {
+    samples = convertChannels(samples, currentChannels, targetChannels);
   }
   return samplesToBytes(samples);
 }
 
-function bytesToSamples(audio: Uint8Array, channels: number): Float32Array {
+function bytesToSamples(audio: Uint8Array): Float32Array {
   const sampleCount = Math.floor(audio.byteLength / 2);
   const samples = new Float32Array(sampleCount);
   const view = new DataView(audio.buffer, audio.byteOffset, audio.byteLength);
   for (let index = 0; index < sampleCount; index += 1) {
     samples[index] = view.getInt16(index * 2, true) / 32_768;
   }
-  if (channels <= 1) {
-    return samples;
-  }
-
-  const frames = Math.floor(sampleCount / channels);
-  const mono = new Float32Array(frames);
-  for (let frame = 0; frame < frames; frame += 1) {
-    let sum = 0;
-    for (let channel = 0; channel < channels; channel += 1) {
-      sum += samples[frame * channels + channel] ?? 0;
-    }
-    mono[frame] = sum / channels;
-  }
-  return mono;
+  return samples;
 }
 
 function samplesToBytes(samples: Float32Array): Uint8Array {

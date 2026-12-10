@@ -6,7 +6,7 @@
 
 import type { IntlError } from 'next-intl';
 import { useTranslations as useTranslationsBase } from 'next-intl';
-import type { ReactNode } from 'react';
+import { useMemo, type ReactNode } from 'react';
 
 export type { ICUArgs, IntlError } from 'next-intl';
 export {
@@ -38,19 +38,21 @@ export type CatalogTranslator = {
 export function useCatalogTranslations(namespace: string): CatalogTranslator {
   const t = useTranslationsBase(namespace);
 
-  function bridge(key: string, ...args: unknown[]): string {
-    return t(key, args[0] as never);
-  }
+  return useMemo(() => {
+    function bridge(key: string, ...args: unknown[]): string {
+      return t(key, args[0] as never);
+    }
 
-  bridge.rich = (key: string, ...args: unknown[]): ReactNode => t.rich(key, args[0] as never);
+    bridge.rich = (key: string, ...args: unknown[]): ReactNode => t.rich(key, args[0] as never);
 
-  bridge.markup = (key: string, ...args: unknown[]): string => t.markup(key, args[0] as never);
+    bridge.markup = (key: string, ...args: unknown[]): string => t.markup(key, args[0] as never);
 
-  bridge.raw = (key: string): unknown => t.raw(key);
+    bridge.raw = (key: string): unknown => t.raw(key);
 
-  bridge.has = (key: string): boolean => t.has(key);
+    bridge.has = (key: string): boolean => t.has(key);
 
-  return bridge;
+    return bridge;
+  }, [t]);
 }
 
 /**

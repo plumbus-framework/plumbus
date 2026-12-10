@@ -307,4 +307,33 @@ describe('stateful HTTP transport', () => {
     await one.client.close();
     await two.client.close();
   });
+
+  it('enforces maxSessions in stateful mode', async () => {
+    const url = await startServer({ stateless: false, maxSessions: 1 });
+    const first = await connect(url, 'Bearer a1');
+    try {
+      const overflow = await fetch(url, {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer a2',
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-06-18',
+            capabilities: {},
+            clientInfo: { name: 'overflow', version: '0.0.0' },
+          },
+        }),
+      });
+      expect(overflow.status).toBe(503);
+      await overflow.text();
+    } finally {
+      await first.client.close();
+    }
+  });
 });

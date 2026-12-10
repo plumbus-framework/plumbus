@@ -7,6 +7,8 @@ import type { TransportProvider, TransportProviderSession } from '../base/transp
 export const MAX_WEBSOCKET_MESSAGE_BYTES = 64 * 1024;
 const MAX_CONTROL_BYTES = 16 * 1024;
 const MAX_PENDING_BYTES = 256 * 1024;
+const MAX_OUTBOUND_BUFFER_BYTES = 1024 * 1024;
+const WS_READY_STATE_OPEN = 1;
 
 const DEFAULT_AUDIO_FORMAT = 'pcm16;rate=16000;channels=1';
 
@@ -19,6 +21,8 @@ export interface WebSocketTransportSessionMetadata {
 
 export interface AttachWebSocketTransportArgs {
   socket: {
+    readonly readyState?: number;
+    readonly bufferedAmount?: number;
     on(event: 'message', listener: (raw: Buffer | string, isBinary: boolean) => void): void;
     on(event: 'close', listener: () => void): void;
     send(payload: string | Uint8Array, options?: { binary?: boolean }): void;
@@ -106,6 +110,15 @@ export class WebSocketTransportProvider implements TransportProvider {
         });
     });
 
+    (args.socket as unknown as { on(event: 'error', listener: (error: Error) => void): void }).on(
+      'error',
+      () => {
+        closed = true;
+        this.activeSocket = undefined;
+        void args.onClose?.();
+      },
+    );
+
     args.socket.on('close', () => {
       closed = true;
       this.activeSocket = undefined;
@@ -114,11 +127,21 @@ export class WebSocketTransportProvider implements TransportProvider {
   }
 
   publishAudio(audio: Uint8Array): void {
-    this.activeSocket?.send(audio, { binary: true });
+    const socket = this.activeSocket;
+    if (!socket) return;
+    if (socket.readyState !== undefined && socket.readyState !== WS_READY_STATE_OPEN) return;
+    if (socket.bufferedAmount !== undefined && socket.bufferedAmount > MAX_OUTBOUND_BUFFER_BYTES) {
+      // Backpressure guard: drop outbound TTS frame rather than growing ws send buffer without bound.
+      return;
+    }
+    socket.send(audio, { binary: true });
   }
 
   sendData(payload: unknown): void {
-    this.activeSocket?.send(JSON.stringify(payload));
+    const socket = this.activeSocket;
+    if (!socket) return;
+    if (socket.readyState !== undefined && socket.readyState !== WS_READY_STATE_OPEN) return;
+    socket.send(JSON.stringify(payload));
   }
 
   disconnect(): void {

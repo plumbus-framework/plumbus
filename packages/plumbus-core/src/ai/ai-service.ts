@@ -134,6 +134,10 @@ function resolveReasoningOverride(
   return inherited;
 }
 
+// Module-level WeakMap so `AIService.withContext()` and sibling service instances
+// reuse converted Zod→JSON provider schemas without leaking unreachable schemas.
+const sharedResponseSchemaCache = new WeakMap<z.ZodTypeAny, Record<string, unknown>>();
+
 export function createAIService(config: AIServiceConfig): AIService {
   const {
     providers,
@@ -145,7 +149,7 @@ export function createAIService(config: AIServiceConfig): AIService {
     security,
     onAICostRecorded,
   } = config;
-  const responseSchemaCache = new WeakMap<z.ZodTypeAny, Record<string, unknown>>();
+  const responseSchemaCache = sharedResponseSchemaCache;
 
   function resolveProvider(providerName?: string): AIProviderAdapter {
     const name = providerName ?? defaultProvider;
@@ -155,7 +159,13 @@ export function createAIService(config: AIServiceConfig): AIService {
       throw new Error(`AI provider "${name}" not configured. Available: ${available}`);
     }
     // Every provider attempt, including validation retries, checks the budget.
+    // Skip expensive JSON.stringify token estimation when no costTracker or token limit is active.
     const checkRequest = (request: ProviderRequest): void => {
+      if (!costTracker) return;
+      if (costTracker.hasTokenLimit === false) {
+        checkBudget();
+        return;
+      }
       const input = JSON.stringify({
         system: request.system,
         prompt: request.prompt,
@@ -1622,6 +1632,7 @@ export function createAIService(config: AIServiceConfig): AIService {
         filter: params.filter,
         limit: params.limit,
         minScore: params.minScore,
+        signal: params.signal,
       });
 
       const latencyMs = performance.now() - start;

@@ -56,6 +56,7 @@ export const flowExecutionsTable = pgTable(
     index('flow_exec_tenant_idx').on(table.tenantId),
     index('flow_exec_schedule_idx').on(table.scheduleId, table.status),
     index('flow_exec_lease_idx').on(table.status, table.leaseExpiresAt),
+    index('flow_exec_waiting_event_idx').on(table.status, table.waitingForEvent),
   ],
 );
 

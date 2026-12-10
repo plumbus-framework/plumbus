@@ -77,7 +77,10 @@ export function open(keyring: Keyring, envelope: string, aad: EnvelopeAad): stri
     throw new EnvelopeError('Invalid envelope tag length');
   }
 
-  const subkey = deriveSubkey(keyring, keyId, 'envelope-aes');
+  const subkey =
+    keyring.envelopeAesByKeyId?.[keyId] ??
+    (keyId === keyring.activeKeyId ? keyring.subkeys['envelope-aes'] : undefined) ??
+    deriveSubkey(keyring, keyId, 'envelope-aes');
   const decipher = createDecipheriv('aes-256-gcm', subkey, nonce, { authTagLength: 16 });
   decipher.setAAD(canonicalAad(aad));
   decipher.setAuthTag(tag);

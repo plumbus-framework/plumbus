@@ -65,13 +65,17 @@ function classificationLevel(c: FieldClassification): number {
   return CLASSIFICATION_ORDER.indexOf(c);
 }
 
+type FieldClassificationMap = Map<string, { classification: FieldClassification; entity: string }>;
+
+const fieldClassificationCache = new WeakMap<EntityDefinition[], FieldClassificationMap>();
+
 /**
  * Build a map of field name → highest classification from entity definitions
  */
-function buildFieldClassificationMap(
-  entities: EntityDefinition[],
-): Map<string, { classification: FieldClassification; entity: string }> {
-  const map = new Map<string, { classification: FieldClassification; entity: string }>();
+function buildFieldClassificationMap(entities: EntityDefinition[]): FieldClassificationMap {
+  const cached = fieldClassificationCache.get(entities);
+  if (cached) return cached;
+  const map: FieldClassificationMap = new Map();
   for (const entity of entities) {
     for (const [fieldName, descriptor] of Object.entries(entity.fields)) {
       const cls = descriptor.options?.classification;
@@ -82,6 +86,7 @@ function buildFieldClassificationMap(
       }
     }
   }
+  fieldClassificationCache.set(entities, map);
   return map;
 }
 
@@ -94,35 +99,38 @@ export function checkPromptSecurity(
   input: Record<string, unknown>,
   config?: AISecurityConfig,
 ): SecurityCheckResult {
-  const warnLevel = classificationLevel(config?.warnThreshold ?? 'sensitive');
-  const redactLevel = classificationLevel(config?.redactThreshold ?? 'highly_sensitive');
-  const entities = config?.entities ?? [];
-
-  const fieldMap = buildFieldClassificationMap(entities);
-  const warnings: SecurityWarning[] = [];
-  const redactedInput = structuredClone(input);
-  let needsRedaction = false;
-
-  function scanArray(arr: unknown[], redactTarget: unknown[], path: string): void {
-    arr.forEach((item, i) => {
-      const itemPath = `${path}[${i}]`;
-      if (item !== null && typeof item === 'object' && !Array.isArray(item)) {
-        scanObject(
-          item as Record<string, unknown>,
-          redactTarget[i] as Record<string, unknown>,
-          itemPath,
-        );
-      } else if (Array.isArray(item)) {
-        scanArray(item, redactTarget[i] as unknown[], itemPath);
-      }
-    });
+  const entities = config?.entities;
+  if (!entities || entities.length === 0) {
+    return { safe: true, warnings: [], redactedInput: undefined, blocked: false };
   }
 
-  function scanObject(
-    obj: Record<string, unknown>,
-    redactTarget: Record<string, unknown>,
-    path: string,
-  ): void {
+  const fieldMap = buildFieldClassificationMap(entities);
+  if (fieldMap.size === 0) {
+    return { safe: true, warnings: [], redactedInput: undefined, blocked: false };
+  }
+
+  const warnLevel = classificationLevel(config?.warnThreshold ?? 'sensitive');
+  const redactLevel = classificationLevel(config?.redactThreshold ?? 'highly_sensitive');
+  const mode = config?.mode ?? 'redact';
+  const warnings: SecurityWarning[] = [];
+  let needsRedaction = false;
+
+  // First pass: scan without cloning so clean inputs incur zero allocation.
+  function scanArray(arr: unknown[], path: string): void {
+    for (let i = 0; i < arr.length; i++) {
+      const item = arr[i];
+      const itemPath = `${path}[${i}]`;
+      if (item !== null && typeof item === 'object') {
+        if (Array.isArray(item)) {
+          scanArray(item, itemPath);
+        } else {
+          scanObject(item as Record<string, unknown>, itemPath);
+        }
+      }
+    }
+  }
+
+  function scanObject(obj: Record<string, unknown>, path: string): void {
     for (const key of Object.keys(obj)) {
       const fieldInfo = fieldMap.get(key);
       const fullPath = path ? `${path}.${key}` : key;
@@ -140,34 +148,58 @@ export function checkPromptSecurity(
         }
 
         if (level >= redactLevel) {
-          redactTarget[key] = '[REDACTED]';
           needsRedaction = true;
           continue;
         }
       }
 
       const value = obj[key];
-      if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
-        scanObject(
-          value as Record<string, unknown>,
-          redactTarget[key] as Record<string, unknown>,
-          fullPath,
-        );
-      } else if (Array.isArray(value)) {
-        scanArray(value, redactTarget[key] as unknown[], fullPath);
+      if (value !== null && typeof value === 'object') {
+        if (Array.isArray(value)) {
+          scanArray(value, fullPath);
+        } else {
+          scanObject(value as Record<string, unknown>, fullPath);
+        }
       }
     }
   }
 
-  scanObject(input, redactedInput, '');
+  scanObject(input, '');
 
-  const mode = config?.mode ?? 'redact';
   const blocked = mode === 'block' && warnings.length > 0;
+  let redactedInput: Record<string, unknown> | undefined;
+
+  if (!blocked && needsRedaction) {
+    redactedInput = structuredClone(input);
+    const redactArray = (arr: unknown[]): void => {
+      for (const item of arr) {
+        if (item !== null && typeof item === 'object') {
+          if (Array.isArray(item)) redactArray(item);
+          else redactObject(item as Record<string, unknown>);
+        }
+      }
+    };
+    const redactObject = (obj: Record<string, unknown>): void => {
+      for (const key of Object.keys(obj)) {
+        const fieldInfo = fieldMap.get(key);
+        if (fieldInfo && classificationLevel(fieldInfo.classification) >= redactLevel) {
+          obj[key] = '[REDACTED]';
+          continue;
+        }
+        const value = obj[key];
+        if (value !== null && typeof value === 'object') {
+          if (Array.isArray(value)) redactArray(value);
+          else redactObject(value as Record<string, unknown>);
+        }
+      }
+    };
+    redactObject(redactedInput);
+  }
 
   return {
     safe: warnings.length === 0,
     warnings,
-    redactedInput: blocked ? undefined : needsRedaction ? redactedInput : undefined,
+    redactedInput,
     blocked,
   };
 }

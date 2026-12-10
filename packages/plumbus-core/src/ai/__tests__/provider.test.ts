@@ -1832,4 +1832,34 @@ describe('AI Provider Adapters', () => {
       vi.unstubAllGlobals();
     });
   });
+
+  describe('retry abort handling', () => {
+    it('aborts promptly during retry backoff when request.signal aborts', async () => {
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: false,
+        status: 429,
+        statusText: 'Too Many Requests',
+        headers: {
+          get: (name: string) => (name.toLowerCase() === 'retry-after' ? '30' : null),
+        },
+        text: async () => 'rate limited',
+      });
+      vi.stubGlobal('fetch', mockFetch);
+
+      const adapter = createOpenAIAdapter({ apiKey: 'sk-test' });
+      const controller = new AbortController();
+      const start = Date.now();
+      const promise = adapter.complete({
+        prompt: 'Say hello',
+        signal: controller.signal,
+      });
+
+      setTimeout(() => controller.abort(), 20);
+      await expect(promise).rejects.toThrow(/abort/i);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      expect(Date.now() - start).toBeLessThan(2000);
+
+      vi.unstubAllGlobals();
+    });
+  });
 });

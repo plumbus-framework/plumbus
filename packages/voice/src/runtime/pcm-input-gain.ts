@@ -41,8 +41,9 @@ export function analyzePcm16Levels(data: Uint8Array): Pcm16LevelStats {
 export function applyPcm16InputGain(
   data: Uint8Array,
   options: Pcm16InputGainOptions = {},
+  precomputedStats?: Pcm16LevelStats,
 ): { data: Uint8Array; stats: Pcm16LevelStats; appliedGainDb: number } {
-  const stats = analyzePcm16Levels(data);
+  const stats = precomputedStats ?? analyzePcm16Levels(data);
   let appliedGainDb = options.inputGainDb ?? 0;
 
   if (options.enableInputNormalization && Number.isFinite(stats.rmsDb)) {
@@ -54,45 +55,43 @@ export function applyPcm16InputGain(
     }
   }
 
-  if (appliedGainDb === 0) {
+  if (appliedGainDb === 0 || data.byteLength < 2) {
     return { data, stats, appliedGainDb: 0 };
   }
 
   const gainLinear = 10 ** (appliedGainDb / 20);
+  const inputPeakLinear = Number.isFinite(stats.peakDb) ? 10 ** (stats.peakDb / 20) : 0;
+  const scaledPeak = inputPeakLinear * gainLinear;
+  const effectiveGain =
+    scaledPeak > PEAK_LIMIT_LINEAR && inputPeakLinear > 0
+      ? PEAK_LIMIT_LINEAR / inputPeakLinear
+      : gainLinear;
+
   const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
   const sampleCount = Math.floor(data.byteLength / 2);
-  const samples = new Float32Array(sampleCount);
-
-  for (let index = 0; index < sampleCount; index += 1) {
-    samples[index] = view.getInt16(index * 2, true) / 32_768;
-  }
-
-  for (let index = 0; index < samples.length; index += 1) {
-    samples[index] = (samples[index] ?? 0) * gainLinear;
-  }
-
-  let peak = 0;
-  for (let index = 0; index < samples.length; index += 1) {
-    peak = Math.max(peak, Math.abs(samples[index] ?? 0));
-  }
-
-  if (peak > PEAK_LIMIT_LINEAR && peak > 0) {
-    const limiter = PEAK_LIMIT_LINEAR / peak;
-    for (let index = 0; index < samples.length; index += 1) {
-      samples[index] = (samples[index] ?? 0) * limiter;
-    }
-  }
-
   const output = new Uint8Array(data.byteLength);
   const outputView = new DataView(output.buffer);
-  for (let index = 0; index < samples.length; index += 1) {
-    const clamped = Math.max(-1, Math.min(1, samples[index] ?? 0));
-    outputView.setInt16(index * 2, Math.round(clamped * 32_767), true);
+
+  let outSumSquares = 0;
+  let outPeak = 0;
+  for (let index = 0; index < sampleCount; index += 1) {
+    const sample = (view.getInt16(index * 2, true) / 32_768) * effectiveGain;
+    const clamped = sample > 1 ? 1 : sample < -1 ? -1 : sample;
+    const int16 = Math.round(clamped * 32_767);
+    outputView.setInt16(index * 2, int16, true);
+    const outNormalized = int16 / 32_768;
+    const magnitude = Math.abs(outNormalized);
+    if (magnitude > outPeak) outPeak = magnitude;
+    outSumSquares += outNormalized * outNormalized;
   }
 
+  const outRms = Math.sqrt(outSumSquares / Math.max(1, sampleCount));
   return {
     data: output,
-    stats: analyzePcm16Levels(output),
+    stats: {
+      rmsDb: linearToDb(outRms),
+      peakDb: linearToDb(outPeak),
+    },
     appliedGainDb,
   };
 }

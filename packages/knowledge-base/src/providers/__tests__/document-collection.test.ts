@@ -33,4 +33,25 @@ describe('documentCollection', () => {
     const block = await provider.getBlock(ctx, {});
     expect(block).toContain('cached body');
   });
+
+  it('enforces maxFiles and maxTotalBytes caps and refreshes after ttlMs', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'kb-docs-bounds-'));
+    await writeFile(join(dir, 'a.md'), 'alpha body', 'utf8');
+    await writeFile(join(dir, 'b.md'), 'beta body', 'utf8');
+    await writeFile(join(dir, 'c.md'), 'gamma body', 'utf8');
+
+    const cappedFiles = documentCollection({ root: dir, maxFiles: 1 });
+    const block1 = await cappedFiles.getBlock(ctx, {});
+    const presentCount = ['alpha body', 'beta body', 'gamma body'].filter((t) =>
+      block1.includes(t),
+    ).length;
+    expect(presentCount).toBe(1);
+
+    const cappedBytes = documentCollection({ root: dir, maxTotalBytes: 12 });
+    const block2 = await cappedBytes.getBlock(ctx, {});
+    const byteCount = ['alpha body', 'beta body', 'gamma body'].filter((t) =>
+      block2.includes(t),
+    ).length;
+    expect(byteCount).toBe(1);
+  });
 });

@@ -23,7 +23,11 @@ import { ELEVENLABS_VOICE_PRICING } from './pricing.js';
  */
 interface ElevenLabsClientLike {
   textToSpeech: {
-    stream(voiceId: string, request: ElevenLabsStreamRequest): Promise<ReadableStream<Uint8Array>>;
+    stream(
+      voiceId: string,
+      request: ElevenLabsStreamRequest,
+      options?: { abortSignal?: AbortSignal },
+    ): Promise<ReadableStream<Uint8Array>>;
   };
   voices: {
     search(request?: Record<string, unknown>): Promise<{ voices?: unknown[] }>;
@@ -93,7 +97,8 @@ class ElevenLabsTTSProvider implements TTSProvider {
     return `${tags.join(' ')} ${text}`.trim();
   }
 
-  async *synthesizeStream(text: string, params: unknown) {
+  async *synthesizeStream(text: string, params: unknown, signal?: AbortSignal) {
+    if (signal?.aborted) return;
     this.#characters += text.length;
     if (this.capabilities.deliveryMode !== 'inline-text-tags') {
       assertFlashLocaleSupported(this.voiceSlice);
@@ -126,12 +131,16 @@ class ElevenLabsTTSProvider implements TTSProvider {
       request.voiceSettings = voiceSettings;
     }
 
-    const stream = await client.textToSpeech.stream(voiceId, request);
+    const stream = signal
+      ? await client.textToSpeech.stream(voiceId, request, { abortSignal: signal })
+      : await client.textToSpeech.stream(voiceId, request);
     const reader = stream.getReader();
+    let reachedEof = false;
     try {
-      while (true) {
+      while (!signal?.aborted) {
         const { done, value } = await reader.read();
         if (done) {
+          reachedEof = true;
           return;
         }
         if (value && value.length > 0) {
@@ -139,6 +148,9 @@ class ElevenLabsTTSProvider implements TTSProvider {
         }
       }
     } finally {
+      if (!reachedEof) {
+        await reader.cancel().catch(() => {});
+      }
       reader.releaseLock();
     }
   }

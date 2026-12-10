@@ -18,6 +18,12 @@ export interface PostgresConnectionOptions {
   username: string;
   password: string;
   ssl?: boolean;
+  /** Maximum pool size forwarded from `config.database.poolSize`. */
+  max?: number;
+  /** Idle connection timeout in seconds (default 20 when poolSize is configured). */
+  idle_timeout?: number;
+  /** Connection establish timeout in seconds. */
+  connect_timeout?: number;
 }
 
 export interface PostgresConnectionOptionsSettings {
@@ -61,6 +67,10 @@ export function postgresConnectionOptions(
     if (settings.logger) settings.logger.warn(message, { host: config.host });
     else console.warn(`[plumbus] ${message}`);
   }
+  const poolMax =
+    typeof config.poolSize === 'number' && Number.isFinite(config.poolSize) && config.poolSize > 0
+      ? Math.floor(config.poolSize)
+      : undefined;
   return {
     host: config.host,
     port: config.port,
@@ -68,6 +78,7 @@ export function postgresConnectionOptions(
     username: config.user,
     password: config.password,
     ...(enforce && config.ssl !== undefined ? { ssl: config.ssl } : {}),
+    ...(poolMax !== undefined ? { max: poolMax, idle_timeout: 20, connect_timeout: 15 } : {}),
   };
 }
 

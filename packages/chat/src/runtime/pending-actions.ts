@@ -49,16 +49,26 @@ export async function checkLivePending(
   const sessions = chatSessionRepo(ctx);
   // Ownership first: a session that is not the caller's (or belongs to another
   // chat) looks exactly like one with no pending action.
+  let cachedSession: Awaited<ReturnType<typeof sessions.findById>> | undefined;
   if (scope) {
-    const owned = await sessions.findById(sessionId);
-    if (!owned || owned.userId !== scope.userId || owned.chatName !== scope.chatName) {
+    cachedSession = await sessions.findById(sessionId);
+    if (
+      !cachedSession ||
+      cachedSession.userId !== scope.userId ||
+      cachedSession.chatName !== scope.chatName
+    ) {
       return { blocked: false };
     }
   }
   const repo = pendingRepo(ctx);
-  const rows = await repo.findMany({ sessionId });
+  const [confirmingRows, pendingRows] = await Promise.all([
+    repo.findMany({ sessionId, status: 'confirming' }),
+    repo.findMany({ sessionId, status: 'pending' }),
+  ]);
+  const rows = [...confirmingRows, ...pendingRows];
   const loadSessionLease = async () => {
-    const sessionRow = await sessions.findById(sessionId);
+    const sessionRow =
+      cachedSession !== undefined ? cachedSession : await sessions.findById(sessionId);
     return sessionRow ?? { leaseToken: null, leaseExpiresAt: null };
   };
   const now = Date.now();

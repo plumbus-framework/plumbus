@@ -87,13 +87,14 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
         .limit(batchSize)
         .orderBy(outboxTable.occurredAt);
 
-      // Also retry failed rows that have waited long enough
+      // Also retry failed rows that have waited long enough (ordered by last attempt
+      // timestamp so oldest-backoff rows are checked first instead of starving newer retries)
       const failedRows = await db
         .select()
         .from(outboxTable)
         .where(eq(outboxTable.status, 'retry'))
         .limit(batchSize)
-        .orderBy(outboxTable.occurredAt);
+        .orderBy(outboxTable.dispatchedAt);
 
       const allRows = [
         ...rows,

@@ -1,6 +1,8 @@
 // ── Document Chunking ──
 // Split documents into chunks for embedding and retrieval
 
+import { DataValidationError } from '../../errors/index.js';
+
 export interface ChunkConfig {
   /** Maximum chunk size in characters (default: 1000) */
   maxChunkSize?: number;
@@ -61,7 +63,11 @@ function snapToSentenceBoundary(text: string, pos: number, minPos: number): numb
 
 function chunkBySize(text: string, config?: ChunkConfig): DocumentChunk[] {
   const maxSize = config?.maxChunkSize ?? 1000;
-  const overlap = config?.overlap ?? 200;
+  if (!Number.isFinite(maxSize) || maxSize <= 0) {
+    throw new DataValidationError('maxChunkSize must be a positive finite number');
+  }
+  const rawOverlap = config?.overlap ?? 200;
+  const overlap = Math.max(0, Math.min(rawOverlap, maxSize - 1));
   const chunks: DocumentChunk[] = [];
 
   if (text.length <= maxSize) {
@@ -75,6 +81,9 @@ function chunkBySize(text: string, config?: ChunkConfig): DocumentChunk[] {
 
     if (end < text.length) {
       end = snapToSentenceBoundary(text, end, start);
+    }
+    if (end <= start) {
+      end = Math.min(start + maxSize, text.length);
     }
 
     chunks.push({ content: text.slice(start, end), index: idx });
@@ -112,6 +121,9 @@ function chunkBySize(text: string, config?: ChunkConfig): DocumentChunk[] {
 
 function chunkByParagraph(text: string, config?: ChunkConfig): DocumentChunk[] {
   const maxSize = config?.maxChunkSize ?? 1000;
+  if (!Number.isFinite(maxSize) || maxSize <= 0) {
+    throw new DataValidationError('maxChunkSize must be a positive finite number');
+  }
   const paragraphs = text.split(/\n\s*\n/).filter((p) => p.trim().length > 0);
   const chunks: DocumentChunk[] = [];
 

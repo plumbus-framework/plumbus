@@ -338,23 +338,61 @@ export function registerStreamingRoute(
       return;
     }
 
-    // 4. Set SSE headers
+    // 4. Set SSE headers & wire disconnect/backpressure handling
     reply.raw.writeHead(200, {
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache',
       Connection: 'keep-alive',
     });
 
+    const disconnectController = new AbortController();
+    let disconnected = false;
+    const onDisconnect = () => {
+      if (!reply.raw.writableFinished) {
+        disconnected = true;
+        disconnectController.abort(new Error('Client disconnected'));
+      }
+    };
+    request.raw?.once?.('aborted', onDisconnect);
+    reply.raw?.once?.('close', onDisconnect);
+    ctx.signal = disconnectController.signal;
+
+    const iterable = streamHandler(ctx, parsed.data as Record<string, unknown>);
+    const iterator = iterable[Symbol.asyncIterator]();
     try {
-      for await (const event of streamHandler(ctx, parsed.data as Record<string, unknown>)) {
-        reply.raw.write(`data: ${JSON.stringify(event)}\n\n`);
+      while (!disconnected && !reply.raw.destroyed && !reply.raw.writableEnded) {
+        const next = await iterator.next();
+        if (next.done || disconnected || reply.raw.destroyed || reply.raw.writableEnded) {
+          break;
+        }
+        const ok = reply.raw.write(`data: ${JSON.stringify(next.value)}\n\n`);
+        if (ok === false && typeof reply.raw.once === 'function') {
+          await new Promise<void>((resolve) => {
+            const done = () => {
+              reply.raw.off?.('drain', done);
+              reply.raw.off?.('close', done);
+              reply.raw.off?.('error', done);
+              resolve();
+            };
+            reply.raw.once('drain', done);
+            reply.raw.once('close', done);
+            reply.raw.once('error', done);
+          });
+        }
       }
     } catch (err) {
-      const payload = unknownErrorToSsePayload(err);
-      reply.raw.write(`data: ${JSON.stringify(payload)}\n\n`);
+      if (!disconnected && !reply.raw.destroyed && !reply.raw.writableEnded) {
+        const payload = unknownErrorToSsePayload(err);
+        reply.raw.write(`data: ${JSON.stringify(payload)}\n\n`);
+      }
+    } finally {
+      request.raw?.off?.('aborted', onDisconnect);
+      reply.raw?.off?.('close', onDisconnect);
+      await iterator.return?.().catch(() => {});
+      if (!reply.raw.destroyed && !reply.raw.writableEnded) {
+        reply.raw.end();
+      }
     }
-
-    reply.raw.end();
   });
 }
 

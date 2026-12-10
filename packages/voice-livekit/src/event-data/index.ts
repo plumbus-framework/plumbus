@@ -4,6 +4,7 @@ import { ErrorCode, PlumbusError } from '@plumbus/core/errors';
 export const VOICE_EVENT_STREAM_TOPIC = 'voice.events.large';
 const PACKET_BYTES = 15 * 1024;
 const EVENT_BYTES = 256 * 1024;
+const textEncoder = new TextEncoder();
 
 interface DataParticipant {
   publishData(data: Uint8Array, options: { reliable: boolean; topic: string }): Promise<unknown>;
@@ -17,7 +18,7 @@ export function createVoiceEventSender(
   let tail = Promise.resolve();
   return (payload: unknown): Promise<void> => {
     const text = JSON.stringify(payload) ?? 'null';
-    const encoded = new TextEncoder().encode(text);
+    const encoded = textEncoder.encode(text);
     const job = tail.then(async () => {
       const target = participant();
       if (!target) return;
@@ -84,12 +85,12 @@ export function createVoiceEventReceiver(
     const parts: string[] = [];
     try {
       for await (const part of reader) {
-        bytes += new TextEncoder().encode(part).byteLength;
+        bytes += textEncoder.encode(part).byteLength;
         if (bytes > EVENT_BYTES)
           throw new PlumbusError(ErrorCode.Validation, 'Voice event exceeds 256 KiB');
         parts.push(part);
       }
-      return new TextEncoder().encode(parts.join(''));
+      return textEncoder.encode(parts.join(''));
     } finally {
       clearTimeout(timer);
       controller.abort();

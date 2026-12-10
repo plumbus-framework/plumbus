@@ -39,6 +39,7 @@ export interface AIExplainabilityTracker {
   record(invocation: Omit<AIInvocationRecord, 'id' | 'timestamp'>): AIInvocationRecord;
   getRecords(): AIInvocationRecord[];
   getByPrompt(promptName: string): AIInvocationRecord[];
+  clear(): void;
 }
 
 export interface ExplainabilityConfig {
@@ -46,12 +47,26 @@ export interface ExplainabilityConfig {
   audit?: AuditService;
   /** Actor identifier for audit records */
   actor?: string;
+  /** Maximum in-memory records retained before dropping oldest (default: 1_000). */
+  maxRecords?: number;
 }
+
+const DEFAULT_MAX_EXPLAINABILITY_RECORDS = 1_000;
 
 export function createExplainabilityTracker(
   config?: ExplainabilityConfig,
 ): AIExplainabilityTracker {
+  const maxRecords = Math.max(
+    1,
+    Math.floor(config?.maxRecords ?? DEFAULT_MAX_EXPLAINABILITY_RECORDS),
+  );
   const records: AIInvocationRecord[] = [];
+  let head = 0;
+
+  function toOrderedRecords(): AIInvocationRecord[] {
+    if (records.length < maxRecords || head === 0) return [...records];
+    return [...records.slice(head), ...records.slice(0, head)];
+  }
 
   return {
     record(invocation) {
@@ -60,21 +75,30 @@ export function createExplainabilityTracker(
         id: crypto.randomUUID(),
         timestamp: new Date(),
       };
-      records.push(record);
+      if (records.length < maxRecords) {
+        records.push(record);
+      } else {
+        records[head] = record;
+        head = (head + 1) % maxRecords;
+      }
 
       // Link to audit trail if configured
       if (config?.audit) {
-        config.audit.record(`ai.${invocation.operation}`, {
-          actor: invocation.actor ?? config.actor ?? 'system',
-          promptName: invocation.promptName,
-          decisionName: invocation.decisionName,
-          model: invocation.model,
-          usage: invocation.usage,
-          retrievalSourceCount: invocation.retrievalSources?.length ?? 0,
-          validationAttempts: invocation.validation?.attempts,
-          securityWarningCount: invocation.securityWarnings?.length ?? 0,
-          latencyMs: invocation.latencyMs,
-          outcome: invocation.validation?.passed !== false ? 'success' : 'failure',
+        void Promise.resolve(
+          config.audit.record(`ai.${invocation.operation}`, {
+            actor: invocation.actor ?? config.actor ?? 'system',
+            promptName: invocation.promptName,
+            decisionName: invocation.decisionName,
+            model: invocation.model,
+            usage: invocation.usage,
+            retrievalSourceCount: invocation.retrievalSources?.length ?? 0,
+            validationAttempts: invocation.validation?.attempts,
+            securityWarningCount: invocation.securityWarnings?.length ?? 0,
+            latencyMs: invocation.latencyMs,
+            outcome: invocation.validation?.passed !== false ? 'success' : 'failure',
+          }),
+        ).catch(() => {
+          // Best-effort audit linkage must never cause unhandled rejections
         });
       }
 
@@ -82,11 +106,16 @@ export function createExplainabilityTracker(
     },
 
     getRecords() {
-      return [...records];
+      return toOrderedRecords();
     },
 
     getByPrompt(promptName: string) {
-      return records.filter((r) => r.promptName === promptName);
+      return toOrderedRecords().filter((r) => r.promptName === promptName);
+    },
+
+    clear() {
+      records.length = 0;
+      head = 0;
     },
   };
 }

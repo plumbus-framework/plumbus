@@ -31,26 +31,48 @@ export const LOG_MASK_TOKEN = '***MASKED***';
 /** Token substituted for redacted audit-record field values (stored-data compat). */
 export const AUDIT_MASK_TOKEN = '***';
 
+function maskNode(
+  value: unknown,
+  keySet: ReadonlySet<string>,
+  token: string,
+  ancestors: WeakSet<object>,
+): unknown {
+  if (value === null || typeof value !== 'object') return value;
+  if (ancestors.has(value)) return '[Circular]';
+  if (Array.isArray(value)) {
+    ancestors.add(value);
+    try {
+      return value.map((entry) => maskNode(entry, keySet, token, ancestors));
+    } finally {
+      ancestors.delete(value);
+    }
+  }
+  ancestors.add(value);
+  try {
+    const record = value as Record<string, unknown>;
+    const masked: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(record)) {
+      masked[key] = keySet.has(key) ? token : maskNode(entry, keySet, token, ancestors);
+    }
+    return masked;
+  } finally {
+    ancestors.delete(value);
+  }
+}
+
 /**
  * Deep-mask values whose keys appear in `maskKeys` (top-level or nested objects).
+ * Safe on circular references and constructs the key lookup set once per top-level call.
  */
 export function maskSensitiveValues(
   value: unknown,
-  maskKeys: string[],
+  maskKeys: readonly string[] | ReadonlySet<string>,
   token: string = LOG_MASK_TOKEN,
 ): unknown {
-  if (!maskKeys.length) return value;
-  const keySet = new Set(maskKeys);
+  const keySet = maskKeys instanceof Set ? maskKeys : new Set(maskKeys);
+  if (keySet.size === 0) return value;
   if (value === null || typeof value !== 'object') return value;
-  if (Array.isArray(value)) {
-    return value.map((entry) => maskSensitiveValues(entry, maskKeys, token));
-  }
-  const record = value as Record<string, unknown>;
-  const masked: Record<string, unknown> = {};
-  for (const [key, entry] of Object.entries(record)) {
-    masked[key] = keySet.has(key) ? token : maskSensitiveValues(entry, maskKeys, token);
-  }
-  return masked;
+  return maskNode(value, keySet, token, new WeakSet<object>());
 }
 
 /** Collect unique masked field names across all registered entities. */

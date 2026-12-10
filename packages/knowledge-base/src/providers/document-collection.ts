@@ -12,6 +12,10 @@ interface ParsedDoc {
   scope?: KnowledgeScope;
 }
 
+const DEFAULT_MAX_FILES = 500;
+const DEFAULT_MAX_TOTAL_BYTES = 10 * 1024 * 1024;
+const READ_CONCURRENCY = 16;
+
 export function documentCollection(opts: {
   root: string;
   frontmatterParser?: (raw: string) => {
@@ -19,23 +23,45 @@ export function documentCollection(opts: {
     metadata?: Record<string, unknown>;
   };
   ranker?: (blocks: ScoredBlock[], scope: KnowledgeScope) => ScoredBlock[];
+  /** Maximum markdown files loaded from `root` (default: 500). */
+  maxFiles?: number;
+  /** Maximum total UTF-8 bytes cached across all loaded documents (default: 10 MiB). */
+  maxTotalBytes?: number;
+  /** Optional cache TTL in ms; when set, reloads from disk after expiry. */
+  ttlMs?: number;
 }): KnowledgeProvider {
   const factoryRanker = opts.ranker;
+  const maxFiles = Math.max(1, Math.floor(opts.maxFiles ?? DEFAULT_MAX_FILES));
+  const maxTotalBytes = Math.max(1, Math.floor(opts.maxTotalBytes ?? DEFAULT_MAX_TOTAL_BYTES));
+  const ttlMs = opts.ttlMs;
   let loadPromise: Promise<ParsedDoc[]> | null = null;
   let cachedDocs: ParsedDoc[] | null = null;
+  let cachedExpiresAt = Number.POSITIVE_INFINITY;
 
   async function loadDocs(): Promise<ParsedDoc[]> {
-    if (cachedDocs) return cachedDocs;
+    if (cachedDocs && Date.now() < cachedExpiresAt) return cachedDocs;
     if (!loadPromise) {
       loadPromise = (async () => {
         try {
-          const files = await listMarkdownFiles(opts.root);
+          const allFiles = await listMarkdownFiles(opts.root);
+          const files = allFiles.slice(0, maxFiles);
+          const rawDocs: string[] = [];
+          for (let i = 0; i < files.length; i += READ_CONCURRENCY) {
+            const batch = files.slice(i, i + READ_CONCURRENCY);
+            const loaded = await Promise.all(batch.map((file) => readFile(file, 'utf8')));
+            rawDocs.push(...loaded);
+          }
           const docs: ParsedDoc[] = [];
-          for (const file of files) {
-            const raw = await readFile(file, 'utf8');
+          let totalBytes = 0;
+          for (const raw of rawDocs) {
+            const bytes = Buffer.byteLength(raw, 'utf8');
+            if (totalBytes + bytes > maxTotalBytes) break;
+            totalBytes += bytes;
             docs.push(parseMarkdownDoc(raw, opts.frontmatterParser));
           }
           cachedDocs = docs;
+          cachedExpiresAt = ttlMs !== undefined ? Date.now() + ttlMs : Number.POSITIVE_INFINITY;
+          loadPromise = null;
           return docs;
         } catch (err) {
           loadPromise = null;

@@ -70,4 +70,11 @@ describe('postgresConnectionOptions TLS handling', () => {
   it('uses the maintenance database override', () => {
     expect(postgresConnectionOptions(base, 'postgres').database).toBe('postgres');
   });
+
+  it('forwards poolSize as postgres.js max along with idle/connect timeouts', () => {
+    const opts = postgresConnectionOptions({ ...base, poolSize: 25 });
+    expect(opts.max).toBe(25);
+    expect(opts.idle_timeout).toBeGreaterThan(0);
+    expect(opts.connect_timeout).toBeGreaterThan(0);
+  });
 });

@@ -126,6 +126,7 @@ export const paymentClientEntity = defineEntity({
     { columns: ['provider', 'providerClientId'], unique: true },
     ['merchantAccountId', 'reference'],
     ['merchantAccountId', 'email'],
+    ['userId'],
   ],
 });
 
@@ -321,6 +322,8 @@ export const paymentSubscriptionEntity = defineEntity({
     ['merchantAccountId', 'status'],
     ['billingCustomerId', 'status'],
     ['clientId'],
+    ['requestId'],
+    ['providerCheckoutId'],
   ],
 });
 

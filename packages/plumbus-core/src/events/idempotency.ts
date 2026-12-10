@@ -27,10 +27,15 @@ export function createIdempotencyService(db: PostgresJsDatabase): IdempotencySer
     },
 
     async markProcessed(eventId: string, consumerId: string): Promise<void> {
-      await db.insert(idempotencyTable).values({
-        eventId,
-        consumerId,
-      });
+      await db
+        .insert(idempotencyTable)
+        .values({
+          eventId,
+          consumerId,
+        })
+        .onConflictDoNothing({
+          target: [idempotencyTable.eventId, idempotencyTable.consumerId],
+        });
     },
   };
 }

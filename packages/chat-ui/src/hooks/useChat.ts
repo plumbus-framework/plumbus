@@ -5,7 +5,7 @@ import type { ChatEvent } from '@plumbus/chat';
 // package root reaches node:crypto and the @plumbus/core CLI, which a client
 // bundle cannot resolve.
 import { CHAT_CSRF_COOKIE_NAME, CHAT_CSRF_HEADER_NAME } from '@plumbus/chat/protocol';
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { readChatStream } from '../client/event-stream.js';
 import {
   applyChatEvent,
@@ -31,6 +31,10 @@ function readCsrfCookie(): string | undefined {
   return undefined;
 }
 
+function isAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === 'AbortError';
+}
+
 export function useChat(args: {
   chatName: string;
   sessionId: string;
@@ -40,10 +44,68 @@ export function useChat(args: {
   turnUrl?: string;
   confirmUrl?: string;
 }) {
+  const { chatName, sessionId, audience, locale, persistence, turnUrl, confirmUrl } = args;
   const [state, setState] = useState<ChatUiState>(initialChatUiState);
   // Mirror current pending so confirm()/decline() read the latest inputSchemaHash.
   const pendingRef = useRef<ChatUiPendingConfirmation | null>(state.pendingConfirmation);
   pendingRef.current = state.pendingConfirmation;
+
+  const activeAbortRef = useRef<AbortController | null>(null);
+  const unmountedRef = useRef(false);
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      activeAbortRef.current?.abort();
+      activeAbortRef.current = null;
+    };
+  }, []);
+
+  const beginRequest = useCallback((): AbortController => {
+    activeAbortRef.current?.abort();
+    const controller = new AbortController();
+    activeAbortRef.current = controller;
+    return controller;
+  }, []);
+
+  const consumeEventStream = useCallback(
+    async (res: Response, controller: AbortController): Promise<void> => {
+      let queued: ChatEvent[] = [];
+      let flushScheduled = false;
+
+      const flush = () => {
+        flushScheduled = false;
+        if (queued.length === 0 || controller.signal.aborted || unmountedRef.current) {
+          queued = [];
+          return;
+        }
+        const batch = queued;
+        queued = [];
+        setState((prev) => {
+          let next = prev;
+          for (const item of batch) {
+            next = applyChatEvent(next, item);
+          }
+          return next;
+        });
+      };
+
+      try {
+        for await (const evt of readChatStream(res)) {
+          if (controller.signal.aborted || unmountedRef.current) break;
+          queued.push(evt);
+          if (!flushScheduled) {
+            flushScheduled = true;
+            queueMicrotask(flush);
+          }
+        }
+      } finally {
+        flush();
+      }
+    },
+    [],
+  );
 
   const send = useCallback(
     async (
@@ -54,6 +116,7 @@ export function useChat(args: {
         extraBody?: Record<string, unknown>;
       },
     ) => {
+      const controller = beginRequest();
       let snapshot: ChatUiMessage[] = [];
       setState((prev) => {
         snapshot = prev.messages;
@@ -62,11 +125,11 @@ export function useChat(args: {
 
       const body = {
         ...buildTurnRequestBody({
-          sessionId: extras?.sessionId ?? args.sessionId,
+          sessionId: extras?.sessionId ?? sessionId,
           userMessage: text,
-          audience: args.audience,
-          locale: extras?.locale ?? args.locale,
-          persistence: args.persistence,
+          audience,
+          locale: extras?.locale ?? locale,
+          persistence,
           currentMessages: snapshot,
         }),
         ...(extras?.extraBody ?? {}),
@@ -76,36 +139,48 @@ export function useChat(args: {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (csrf) headers[CHAT_CSRF_HEADER_NAME] = csrf;
 
-      const res = await fetch(args.turnUrl ?? `/chat/${args.chatName}/turn`, {
-        method: 'POST',
-        headers,
-        credentials: 'include',
-        body: JSON.stringify(body),
-      });
-
-      if (!res.ok) {
-        setState((prev) => ({ ...prev, status: 'error' }));
-        return;
-      }
-
-      const contentType = res.headers.get('content-type') ?? '';
-      if (contentType.startsWith('application/json')) {
-        const payload = (await res.json()) as { events: ChatEvent[] };
-        setState((prev) => {
-          let next = prev;
-          for (const evt of payload.events) {
-            next = applyChatEvent(next, evt);
-          }
-          return next;
+      try {
+        const res = await fetch(turnUrl ?? `/chat/${chatName}/turn`, {
+          method: 'POST',
+          headers,
+          credentials: 'include',
+          body: JSON.stringify(body),
+          signal: controller.signal,
         });
-        return;
-      }
 
-      for await (const evt of readChatStream(res)) {
-        setState((prev) => applyChatEvent(prev, evt));
+        if (controller.signal.aborted || unmountedRef.current) return;
+
+        if (!res.ok) {
+          await res.body?.cancel?.().catch(() => {});
+          setState((prev) => ({ ...prev, status: 'error' }));
+          return;
+        }
+
+        const contentType = res.headers.get('content-type') ?? '';
+        if (contentType.startsWith('application/json')) {
+          const payload = (await res.json()) as { events: ChatEvent[] };
+          if (controller.signal.aborted || unmountedRef.current) return;
+          setState((prev) => {
+            let next = prev;
+            for (const evt of payload.events) {
+              next = applyChatEvent(next, evt);
+            }
+            return next;
+          });
+          return;
+        }
+
+        await consumeEventStream(res, controller);
+      } catch (err) {
+        if (controller.signal.aborted || unmountedRef.current || isAbortError(err)) return;
+        throw err;
+      } finally {
+        if (activeAbortRef.current === controller) {
+          activeAbortRef.current = null;
+        }
       }
     },
-    [args],
+    [audience, beginRequest, chatName, consumeEventStream, locale, persistence, sessionId, turnUrl],
   );
 
   const postDecision = useCallback(
@@ -116,42 +191,55 @@ export function useChat(args: {
         setState((prev) => ({ ...prev, status: 'error' }));
         return;
       }
+      const controller = beginRequest();
       setState((prev) => ({ ...prev, status: 'streaming' }));
 
       const csrf = readCsrfCookie();
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (csrf) headers[CHAT_CSRF_HEADER_NAME] = csrf;
 
-      const res = await fetch(args.confirmUrl ?? `/chat/${args.chatName}/confirm`, {
-        method: 'POST',
-        headers,
-        credentials: 'include',
-        body: JSON.stringify({ actionId, inputSchemaHash: pc.inputSchemaHash, decision }),
-      });
-
-      if (!res.ok) {
-        setState((prev) => ({ ...prev, status: 'error', pendingConfirmation: null }));
-        return;
-      }
-
-      const contentType = res.headers.get('content-type') ?? '';
-      if (contentType.startsWith('application/json')) {
-        const payload = (await res.json()) as { events: ChatEvent[] };
-        setState((prev) => {
-          let next = prev;
-          for (const evt of payload.events) {
-            next = applyChatEvent(next, evt);
-          }
-          return next;
+      try {
+        const res = await fetch(confirmUrl ?? `/chat/${chatName}/confirm`, {
+          method: 'POST',
+          headers,
+          credentials: 'include',
+          body: JSON.stringify({ actionId, inputSchemaHash: pc.inputSchemaHash, decision }),
+          signal: controller.signal,
         });
-        return;
-      }
 
-      for await (const evt of readChatStream(res)) {
-        setState((prev) => applyChatEvent(prev, evt));
+        if (controller.signal.aborted || unmountedRef.current) return;
+
+        if (!res.ok) {
+          await res.body?.cancel?.().catch(() => {});
+          setState((prev) => ({ ...prev, status: 'error', pendingConfirmation: null }));
+          return;
+        }
+
+        const contentType = res.headers.get('content-type') ?? '';
+        if (contentType.startsWith('application/json')) {
+          const payload = (await res.json()) as { events: ChatEvent[] };
+          if (controller.signal.aborted || unmountedRef.current) return;
+          setState((prev) => {
+            let next = prev;
+            for (const evt of payload.events) {
+              next = applyChatEvent(next, evt);
+            }
+            return next;
+          });
+          return;
+        }
+
+        await consumeEventStream(res, controller);
+      } catch (err) {
+        if (controller.signal.aborted || unmountedRef.current || isAbortError(err)) return;
+        throw err;
+      } finally {
+        if (activeAbortRef.current === controller) {
+          activeAbortRef.current = null;
+        }
       }
     },
-    [args],
+    [beginRequest, chatName, confirmUrl, consumeEventStream],
   );
 
   const confirm = useCallback(
@@ -172,8 +260,10 @@ export function useChat(args: {
     [postDecision],
   );
 
-  // Local dismiss without contacting the server (kept for back-compat).
+  // Abort any in-flight request/stream and reset status to idle.
   const cancel = useCallback(() => {
+    activeAbortRef.current?.abort();
+    activeAbortRef.current = null;
     setState((prev) => ({ ...prev, status: 'idle' }));
   }, []);
 
