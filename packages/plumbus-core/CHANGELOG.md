@@ -1,5 +1,14 @@
 # @plumbus/core changelog
 
+## 0.9.0-beta.21 — 2026-12-10 — alternating-role `descriptionPlacement: 'user'` and Responses SSE error classification
+
+Peer ranges unchanged. No migration.
+
+### Fixed
+
+- **`PromptDefinition.descriptionPlacement: 'user'`:** when the leading turn in `messages` is already a `user` message (string or multimodal `ContentPart[]`), `basePrompt` now merges into that leading `user` message instead of prepending a second consecutive `user` turn, preserving strict alternating `user`/`assistant` roles for Bedrock Converse, Anthropic, and OpenAI while keeping `request.system` strictly to `prompt.system`. Prepends a standalone `user` message only when `messages[0]` is not a `user` turn.
+- **OpenAI `/v1/responses` SSE error handling (`createOpenAIResponsesSSEParser`):** malformed JSON SSE payloads now emit an explicit `error` event (with the `SyntaxError` `cause`) rather than silently dropping `done`; `response.failed` and `error` stream events now attach a typed `ProviderAPIError` `cause` mapping `rate_limit_exceeded` (`429`, retryable), `insufficient_quota` (`429`, non-retryable), `server_error`/`service_unavailable`/`overloaded`/`internal_error` (`503`, retryable), and `invalid_request_error`/`context_length_exceeded` (`400`, non-retryable).
+
 ## 0.9.0-beta.20 — 2026-12-10 — multi-turn `descriptionPlacement`, OpenAI Responses streaming and transport opt-in
 
 Opt-in. Peer ranges unchanged. No migration.

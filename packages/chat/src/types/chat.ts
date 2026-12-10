@@ -134,6 +134,11 @@ export interface ChatConfig {
    * Enable incremental token-level `message.delta` streaming from structured
    * JSON responses. Defaults to `false` (emit one `message.delta` after the
    * structured reply finishes).
+   *
+   * Note: incremental deltas are emitted *before* post-turn guards and
+   * `validateReply` run (reconciled later via `message.replaced`). Chats that
+   * must not expose unvalidated prose before guards pass should provide
+   * `streamDeltas.gate` or keep `streamDeltas: false`.
    */
   streamDeltas?: boolean | ChatStreamDeltasConfig;
   /** Per-source context resolution timeout (default 5000ms). */

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0-beta.8 — 2026-12-10 — clarify `streamDeltas` guard/validation ordering
+
+**No migration.** Peers unchanged.
+
+### Documentation
+
+- Clarified in `ChatConfig.streamDeltas` JSDoc and `docs/chat/defining-chats.md` that incremental `message.delta` chunks stream before post-turn guards and `validateReply` run (reconciled later via `message.replaced`), so guarded surfaces should supply `streamDeltas.gate` or keep `streamDeltas: false`.
+
 ## 0.4.0-beta.7 — 2026-12-10 — incremental structured-output streaming (`streamDeltas`) and extended `ChatUsage`
 
 Opt-in. **No migration.** Peers unchanged.

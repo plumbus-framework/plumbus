@@ -8,6 +8,7 @@ import {
   type AITool,
   createAnthropicAdapter,
   createOpenAIAdapter,
+  ProviderAPIError,
   type ProviderRequest,
   type ProviderStreamEvent,
 } from '../provider.js';
@@ -53,6 +54,14 @@ describe('PromptDefinition.descriptionPlacement', () => {
     const seenStream: ProviderRequest[] = [];
     const adapter: AIProviderAdapter = {
       name: 'mock',
+      capabilities: {
+        tools: false,
+        streamingTools: false,
+        parallelToolCalls: false,
+        parallelToolCallControl: false,
+        namedToolChoice: false,
+        imageInput: true,
+      },
       async complete(request) {
         seenComplete.push(request);
         return {
@@ -99,7 +108,8 @@ describe('PromptDefinition.descriptionPlacement', () => {
 
     const ai = createAIService({ ...singleProviderConfig(adapter), promptRegistry: registry });
 
-    // 1. generateWithUsage with descriptionPlacement: 'user'
+    // 1. generateWithUsage with descriptionPlacement: 'user' merges into the leading user turn
+    //    (preserving alternating user/assistant roles across OpenAI, Anthropic, and Bedrock Converse).
     await ai.generateWithUsage({
       prompt: 'userPlaced',
       input: { turnData: 'req-1' },
@@ -108,8 +118,53 @@ describe('PromptDefinition.descriptionPlacement', () => {
     expect(seenComplete[0]?.system).toBe('STATIC_SYSTEM_PREFIX');
     expect(seenComplete[0]?.prompt).not.toContain('DYNAMIC_TURN_BLOCK');
     expect(seenComplete[0]?.messages).toEqual([
-      { role: 'user', content: 'DYNAMIC_TURN_BLOCK req-1' },
-      { role: 'user', content: 'Follow up question' },
+      { role: 'user', content: 'DYNAMIC_TURN_BLOCK req-1\n\nFollow up question' },
+    ]);
+
+    // 1b. Preserves ContentPart[] (images + text) when the leading user turn is multimodal.
+    // Minimal 1x1 PNG header so Plumbus image-dimension inspection passes.
+    const pngBytes = new Uint8Array([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+      0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+      0x77, 0x53, 0xde,
+    ]);
+    await ai.generateWithUsage({
+      prompt: 'userPlaced',
+      input: { turnData: 'req-img' },
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'image', mediaType: 'image/png', data: pngBytes },
+            { type: 'text', text: 'Describe this' },
+          ],
+        },
+      ],
+    });
+    expect(seenComplete[1]?.messages).toEqual([
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'DYNAMIC_TURN_BLOCK req-img' },
+          { type: 'image', mediaType: 'image/png', data: pngBytes },
+          { type: 'text', text: 'Describe this' },
+        ],
+      },
+    ]);
+
+    // 1c. Prepends a user message when the first message is not a user turn.
+    await ai.generateWithUsage({
+      prompt: 'userPlaced',
+      input: { turnData: 'req-asst' },
+      messages: [
+        { role: 'assistant', content: 'Prior greeting' },
+        { role: 'user', content: 'Next turn' },
+      ],
+    });
+    expect(seenComplete[2]?.messages).toEqual([
+      { role: 'user', content: 'DYNAMIC_TURN_BLOCK req-asst' },
+      { role: 'assistant', content: 'Prior greeting' },
+      { role: 'user', content: 'Next turn' },
     ]);
 
     // 2. streamGenerate with descriptionPlacement: 'user'
@@ -122,8 +177,7 @@ describe('PromptDefinition.descriptionPlacement', () => {
     }
     expect(seenStream[0]?.system).toBe('STATIC_SYSTEM_PREFIX');
     expect(seenStream[0]?.messages).toEqual([
-      { role: 'user', content: 'DYNAMIC_TURN_BLOCK req-2' },
-      { role: 'user', content: 'Stream follow up' },
+      { role: 'user', content: 'DYNAMIC_TURN_BLOCK req-2\n\nStream follow up' },
     ]);
 
     // 3. Default placement still merges description into system for backwards compatibility.
@@ -132,9 +186,9 @@ describe('PromptDefinition.descriptionPlacement', () => {
       input: { turnData: 'req-3' },
       messages: [{ role: 'user', content: 'Legacy follow up' }],
     });
-    expect(seenComplete[1]?.system).toContain('STATIC_SYSTEM_PREFIX');
-    expect(seenComplete[1]?.system).toContain('DYNAMIC_TURN_BLOCK req-3');
-    expect(seenComplete[1]?.messages).toEqual([{ role: 'user', content: 'Legacy follow up' }]);
+    expect(seenComplete[3]?.system).toContain('STATIC_SYSTEM_PREFIX');
+    expect(seenComplete[3]?.system).toContain('DYNAMIC_TURN_BLOCK req-3');
+    expect(seenComplete[3]?.messages).toEqual([{ role: 'user', content: 'Legacy follow up' }]);
   });
 
   it('preserves static system prompt separately from consecutive user messages on Anthropic adapter', async () => {
@@ -411,7 +465,10 @@ describe('OpenAI Responses API streaming and api: "responses" opt-in', () => {
             event: 'response.failed',
             data: {
               type: 'response.failed',
-              response: { status: 'failed', error: { message: 'upstream error' } },
+              response: {
+                status: 'failed',
+                error: { code: 'rate_limit_exceeded', message: 'rate limit reached' },
+              },
             },
           },
         ]),
@@ -419,6 +476,48 @@ describe('OpenAI Responses API streaming and api: "responses" opt-in', () => {
     );
     const failEvents: ProviderStreamEvent[] = [];
     for await (const e of adapter.stream({ prompt: 'x' })) failEvents.push(e);
-    expect(failEvents.find((e) => e.type === 'error')?.error).toContain('upstream error');
+    const failEvent = failEvents.find((e) => e.type === 'error');
+    expect(failEvent?.error).toContain('rate limit reached');
+    expect(failEvent?.cause).toBeInstanceOf(ProviderAPIError);
+    expect((failEvent?.cause as ProviderAPIError).statusCode).toBe(429);
+    expect((failEvent?.cause as ProviderAPIError).retryable).toBe(true);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        responsesSse([
+          {
+            event: 'error',
+            data: {
+              type: 'error',
+              error: { code: 'server_error', message: 'upstream overloaded' },
+            },
+          },
+        ]),
+      ),
+    );
+    const errEvents: ProviderStreamEvent[] = [];
+    for await (const e of adapter.stream({ prompt: 'x' })) errEvents.push(e);
+    const errEvent = errEvents.find((e) => e.type === 'error');
+    expect(errEvent?.error).toContain('upstream overloaded');
+    expect(errEvent?.cause).toBeInstanceOf(ProviderAPIError);
+    expect((errEvent?.cause as ProviderAPIError).statusCode).toBe(503);
+    expect((errEvent?.cause as ProviderAPIError).retryable).toBe(true);
+
+    // Malformed SSE payload emits an explicit error rather than silently dropping `done`.
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response('event: response.completed\ndata: {not-valid-json\n\n', {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        }),
+      ),
+    );
+    const malformedEvents: ProviderStreamEvent[] = [];
+    for await (const e of adapter.stream({ prompt: 'x' })) malformedEvents.push(e);
+    const malformed = malformedEvents.find((e) => e.type === 'error');
+    expect(malformed?.error).toContain('Malformed OpenAI Responses SSE response.completed');
+    expect(malformed?.cause).toBeInstanceOf(SyntaxError);
   });
 });

@@ -2012,17 +2012,53 @@ async function completeOpenAIResponses(args: {
   return { content, model: responseModel, usage, finishReason };
 }
 
+function buildOpenAIResponsesStreamError(message: string, code?: string): ProviderStreamEvent {
+  let statusCode: number | undefined;
+  let retryable = false;
+  if (code === 'rate_limit_exceeded') {
+    statusCode = 429;
+    retryable = true;
+  } else if (code === 'insufficient_quota') {
+    statusCode = 429;
+    retryable = false;
+  } else if (
+    code === 'server_error' ||
+    code === 'service_unavailable' ||
+    code === 'overloaded' ||
+    code === 'internal_error'
+  ) {
+    statusCode = 503;
+    retryable = true;
+  } else if (code === 'invalid_request_error' || code === 'context_length_exceeded') {
+    statusCode = 400;
+    retryable = false;
+  }
+  return {
+    type: 'error',
+    error: message,
+    cause: new ProviderAPIError({
+      providerName: 'openai',
+      message,
+      statusCode,
+      retryable,
+      attempts: 1,
+    }),
+  };
+}
+
 function createOpenAIResponsesSSEParser(options: {
   model: string;
   structuredTool: boolean;
 }): (eventType: string, data: string) => ProviderStreamEvent | ProviderStreamEvent[] | null {
   return (eventType: string, data: string) => {
+    if (data.trim().length === 0) return null;
     try {
       const parsed = JSON.parse(data) as {
         type?: string;
         delta?: string;
         response?: OpenAIResponsesData;
         error?: { message?: string; code?: string };
+        code?: string;
         message?: string;
       };
       const kind = parsed.type ?? eventType;
@@ -2088,20 +2124,26 @@ function createOpenAIResponsesSSEParser(options: {
       }
       if (kind === 'response.failed') {
         const err = parsed.response?.error;
-        return {
-          type: 'error',
-          error: `OpenAI Responses API failed: ${err?.message ?? err?.code ?? 'unknown error'}`,
-        };
+        return buildOpenAIResponsesStreamError(
+          `OpenAI Responses API failed: ${err?.message ?? err?.code ?? 'unknown error'}`,
+          err?.code,
+        );
       }
       if (kind === 'error') {
-        return {
-          type: 'error',
-          error: parsed.error?.message ?? parsed.message ?? 'OpenAI Responses API stream error',
-        };
+        return buildOpenAIResponsesStreamError(
+          parsed.error?.message ?? parsed.message ?? 'OpenAI Responses API stream error',
+          parsed.error?.code ?? parsed.code,
+        );
       }
       return null;
-    } catch {
-      return null;
+    } catch (err) {
+      const label = eventType || 'event';
+      const detail = err instanceof Error ? err.message : String(err);
+      return {
+        type: 'error',
+        error: `Malformed OpenAI Responses SSE ${label}: ${detail}`,
+        cause: err,
+      };
     }
   };
 }
@@ -2268,6 +2310,10 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
     name: 'openai',
     capabilities: {
       tools: true,
+      // Advertised only when `api: 'responses'` guarantees `/v1/responses` for every stream call;
+      // in `'auto'` mode, Chat Completions streaming does not stream caller tools, though
+      // `stream()` still routes requests requiring Responses (e.g. GPT-5.6+/6+ structured tool
+      // transport or active reasoning with tools) through `/v1/responses`.
       streamingTools: forceResponsesApi,
       parallelToolCalls: true,
       parallelToolCallControl: true,

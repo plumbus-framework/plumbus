@@ -296,6 +296,21 @@ function withoutImageBytes(_key: string, value: unknown): unknown {
   return value instanceof Uint8Array ? '' : value;
 }
 
+function prependUserDescription(basePrompt: string, messages: ChatMessage[]): ChatMessage[] {
+  if (basePrompt.trim().length === 0) return messages;
+  const first = messages[0];
+  if (!first || first.role !== 'user') {
+    return [{ role: 'user', content: basePrompt }, ...messages];
+  }
+  const mergedContent: string | ContentPart[] =
+    typeof first.content === 'string'
+      ? first.content.length > 0
+        ? `${basePrompt}\n\n${first.content}`
+        : basePrompt
+      : [{ type: 'text', text: basePrompt }, ...first.content];
+  return [{ ...first, content: mergedContent }, ...messages.slice(1)];
+}
+
 /**
  * The caller's `images` on the last user turn of `messages` (images first, then its text), as a
  * new array; the caller's messages are not changed. Refused when the last turn is not `user`.
@@ -1124,9 +1139,7 @@ export function createAIService(config: AIServiceConfig): AIService {
         : promptInfo.system;
     const requestMessages: ChatMessage[] | undefined =
       placeDescriptionInUser && params.messages
-        ? basePrompt.trim().length > 0
-          ? [{ role: 'user', content: basePrompt }, ...params.messages]
-          : params.messages
+        ? prependUserDescription(basePrompt, params.messages)
         : params.messages;
 
     const toolsEnabled = params.tools !== undefined;
@@ -1594,9 +1607,7 @@ export function createAIService(config: AIServiceConfig): AIService {
           : promptInfo.system;
       const requestMessages: ChatMessage[] | undefined =
         placeDescriptionInUser && params.messages
-          ? basePrompt.trim().length > 0
-            ? [{ role: 'user', content: basePrompt }, ...params.messages]
-            : params.messages
+          ? prependUserDescription(basePrompt, params.messages)
           : params.messages;
 
       const resolvedReasoning = resolveReasoningOverride(

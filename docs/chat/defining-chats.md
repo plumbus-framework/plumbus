@@ -220,7 +220,7 @@ export const helpChat = defineChat({
 ```
 
 - When `extractText` is omitted, the runtime reads `answerOf(partial)` (if declared) or `partial.answer`.
-- Only strictly growing prefixes are emitted; if post-turn guards, per-turn budgets, or `validateReply` later rewrite, withdraw, or replace the reply, the runtime emits `message.replaced` so clients reconcile the bubble cleanly.
+- Only strictly growing prefixes are emitted; **deltas stream before post-turn guards and `validateReply` run**. If a guard, per-turn budget, or `validateReply` later rewrites, withdraws, or replaces the reply, the runtime emits `message.replaced` so clients reconcile the bubble — but the user may briefly see unvalidated prose unless `streamDeltas.gate` holds back streaming until safety/classification fields pass (or `streamDeltas` stays `false`).
 - `turn.completed.usage` (`ChatUsage`) forwards provider-reported `cachedInputTokens`, `cacheWriteTokens`, and `reasoningTokens` alongside `tokensIn` and `tokensOut` (leaving unreported optional fields absent).
 
 ## Provider-native tool calling (`policy.toolCalling`, Path B)
