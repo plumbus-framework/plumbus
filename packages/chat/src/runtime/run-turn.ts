@@ -18,6 +18,7 @@ import { chatTurnPrompt } from '../prompt/chat-turn.prompt.js';
 import type { ChatPendingActionV2, ChatToolResumePayloadV1 } from '../session/pending-action-v2.js';
 import type { loadSession } from '../session/service.js';
 import { type ChatSessionStore, resolveChatSessionStore } from '../session/session-store.js';
+import type { ChatUsage } from '../types/budget.js';
 import type { ChatDefinition } from '../types/chat.js';
 import type { ChatSourceRef } from '../types/context.js';
 import type { ChatEvent } from '../types/event.js';
@@ -40,6 +41,7 @@ import type { ChatRegistry } from './chat-registry.js';
 import { clientSafeErrorMessage } from './client-error.js';
 import { type ClientHistoryMessage, capClientHistory } from './constants.js';
 import { ChatEventEmitter, emitterToIterable } from './events.js';
+import { createStructuredTextStreamer } from './partial-json-stream.js';
 import {
   answerTextOf,
   ChatRegenerationError,
@@ -49,6 +51,7 @@ import {
   normalizeClientActions,
 } from './reply-finalize.js';
 import { runToolPhase } from './tool-phase.js';
+import { addChatUsage, chatUsageFromAI } from './usage-helpers.js';
 
 export interface RunChatTurnArgs {
   chatDefinition: ChatDefinition;
@@ -328,8 +331,7 @@ export async function* runChatTurn(
       const scopePreflightEnabled =
         policy.toolCalling?.scopePreflight ?? toolOrchestration === 'staged';
       let toolsExecuted: ToolExecutionRecord[] = [];
-      let toolPhaseTokensIn = 0;
-      let toolPhaseTokensOut = 0;
+      let toolPhaseUsage: ChatUsage = { tokensIn: 0, tokensOut: 0 };
       let toolPhaseCost = 0;
       let scopeInScope: boolean | undefined =
         toolCallingEnabled && !scopePreflightEnabled ? true : undefined;
@@ -472,7 +474,7 @@ export async function* runChatTurn(
       let modelOutput = defaultModelOutput();
       // The prompt's validated structured output, for client actions and validateReply.
       let structuredOutput: unknown;
-      let usage = { tokensIn: 0, tokensOut: 0 };
+      let usage: ChatUsage = { tokensIn: 0, tokensOut: 0 };
       let model = 'unknown';
       let provider = 'unknown';
       let cost = 0;
@@ -544,8 +546,7 @@ export async function* runChatTurn(
               refusalReason: ChatTurnModelOutput['refusalReason'];
             };
             scopeInScope = sd.inScope === true;
-            toolPhaseTokensIn += scope.usage?.inputTokens ?? 0;
-            toolPhaseTokensOut += scope.usage?.outputTokens ?? 0;
+            toolPhaseUsage = addChatUsage(toolPhaseUsage, chatUsageFromAI(scope.usage));
             toolPhaseCost += scope.cost ?? 0;
             if (!scopeInScope) {
               modelOutput = {
@@ -555,7 +556,7 @@ export async function* runChatTurn(
                 citedSources: [],
                 requestedAction: null,
               };
-              usage = { tokensIn: toolPhaseTokensIn, tokensOut: toolPhaseTokensOut };
+              usage = toolPhaseUsage;
               cost = toolPhaseCost;
               skipAnswerGeneration = true;
             }
@@ -642,8 +643,7 @@ export async function* runChatTurn(
             flowCounters,
           });
           toolsExecuted = toolPhase.toolsExecuted;
-          toolPhaseTokensIn += toolPhase.usage.tokensIn;
-          toolPhaseTokensOut += toolPhase.usage.tokensOut;
+          toolPhaseUsage = addChatUsage(toolPhaseUsage, toolPhase.usage);
           toolPhaseCost += toolPhase.cost;
 
           if (toolPhase.status === 'completed' && toolOrchestration === 'agent') {
@@ -657,10 +657,7 @@ export async function* runChatTurn(
               citedSources: [],
               requestedAction: null,
             };
-            usage = {
-              tokensIn: toolPhaseTokensIn,
-              tokensOut: toolPhaseTokensOut,
-            };
+            usage = toolPhaseUsage;
             model = toolPhase.finalModel ?? 'unknown';
             provider = toolPhase.finalProvider ?? 'unknown';
             cost = toolPhaseCost;
@@ -695,8 +692,8 @@ export async function* runChatTurn(
                   toolRoundsUsed: toolPhase.rounds,
                   flowStartsUsed: flowCounters.flowStartsUsed,
                   flowAwaitMsUsed: flowCounters.flowAwaitMsUsed,
-                  inputTokensUsed: toolPhaseTokensIn,
-                  outputTokensUsed: toolPhaseTokensOut,
+                  inputTokensUsed: toolPhaseUsage.tokensIn,
+                  outputTokensUsed: toolPhaseUsage.tokensOut,
                   costUsed: toolPhaseCost,
                 },
                 toolsExecuted: toolPhase.toolsExecuted,
@@ -763,8 +760,8 @@ export async function* runChatTurn(
                           inScope: true,
                           sources: sourceRefsForResume,
                           logicalTurnId: turnId,
-                          tokensIn: toolPhaseTokensIn,
-                          tokensOut: toolPhaseTokensOut,
+                          tokensIn: toolPhaseUsage.tokensIn,
+                          tokensOut: toolPhaseUsage.tokensOut,
                           costUsd: toolPhaseCost,
                           model: '',
                           latencyMs: 0,
@@ -831,6 +828,7 @@ export async function* runChatTurn(
         return;
       }
 
+      const deltaStreamer = skipAnswerGeneration ? null : createStructuredTextStreamer(chat);
       try {
         const stream = skipAnswerGeneration
           ? []
@@ -846,23 +844,22 @@ export async function* runChatTurn(
             });
 
         for await (const chunk of stream) {
-          // Do NOT emit `chunk.text` as message.delta during streaming. For the
-          // structured-output ChatTurnModelOutput schema, `chunk.text` is the
-          // raw JSON serialization in progress (e.g. `{"inScope":false,"answe`)
-          // — emitting it would dump JSON into the user-facing message bubble.
-          // We emit one synthetic message.delta with `modelOutput.answer` after
-          // `done` instead. (Token-level streaming of the `answer` field would
-          // require diffing partial JSON snapshots — out of scope for v0.1.)
+          // By default do NOT emit raw JSON `chunk.text` as message.delta.
+          // When `chat.streamDeltas` is enabled, incrementally parse partial
+          // JSON snapshots and emit only monotonic user-facing text deltas.
+          if (chunk.type === 'delta' && chunk.text && deltaStreamer) {
+            const proseDelta = deltaStreamer.push(chunk.text);
+            if (proseDelta.length > 0) {
+              emit({ type: 'message.delta', text: proseDelta });
+            }
+          }
           if (chunk.type === 'done') {
             streamCompleted = true;
             // Read through answerOf after the stream: a broken answerOf must fail
             // the turn, not be taken for a stream failure.
             if (chunk.data) streamedData = chunk.data;
             if (chunk.usage) {
-              usage = {
-                tokensIn: chunk.usage.inputTokens,
-                tokensOut: chunk.usage.outputTokens,
-              };
+              usage = chatUsageFromAI(chunk.usage);
             }
             if (chunk.model) model = chunk.model;
             if (chunk.provider) provider = chunk.provider;
@@ -888,20 +885,14 @@ export async function* runChatTurn(
         });
         modelOutput = chatModelOutputOf(chat, gen.data);
         structuredOutput = gen.data;
-        usage = {
-          tokensIn: gen.usage?.inputTokens ?? 0,
-          tokensOut: gen.usage?.outputTokens ?? 0,
-        };
+        usage = chatUsageFromAI(gen.usage);
         model = gen.model;
         provider = gen.provider;
         cost = gen.cost ?? 0;
       }
 
       if (toolCallingEnabled && !skipAnswerGeneration) {
-        usage = {
-          tokensIn: usage.tokensIn + toolPhaseTokensIn,
-          tokensOut: usage.tokensOut + toolPhaseTokensOut,
-        };
+        usage = addChatUsage(usage, toolPhaseUsage);
         cost += toolPhaseCost;
       }
 
@@ -971,6 +962,9 @@ export async function* runChatTurn(
           code: 'chat.budget_exceeded',
           message: capMessage,
         });
+        if ((deltaStreamer?.emitted().length ?? 0) > 0) {
+          emit({ type: 'message.replaced', text: '', code: 'chat.budget_exceeded' });
+        }
         emit({
           type: 'turn.failed',
           code: 'chat.budget_exceeded',
@@ -981,7 +975,16 @@ export async function* runChatTurn(
       }
 
       const streamedText = modelOutput.answer ?? '';
-      emit({ type: 'message.delta', text: streamedText });
+      const alreadyStreamed = deltaStreamer?.emitted() ?? '';
+      if (alreadyStreamed.length === 0) {
+        emit({ type: 'message.delta', text: streamedText });
+      } else if (streamedText.startsWith(alreadyStreamed)) {
+        if (streamedText.length > alreadyStreamed.length) {
+          emit({ type: 'message.delta', text: streamedText.slice(alreadyStreamed.length) });
+        }
+      } else {
+        emit({ type: 'message.replaced', text: streamedText, code: 'chat.reply_rewritten' });
+      }
 
       guardState.modelOutput = modelOutput as unknown as Record<string, unknown>;
       if (toolCallingEnabled && guardState.modelOutput) {
@@ -1220,7 +1223,7 @@ export async function* runChatTurn(
         };
         regenerationCalls++;
         let data: unknown;
-        let callUsage = { tokensIn: 0, tokensOut: 0 };
+        let callUsage: ChatUsage = { tokensIn: 0, tokensOut: 0 };
         let callCost = 0;
         let callModel: string | undefined;
         let callProvider: string | undefined;
@@ -1237,10 +1240,7 @@ export async function* runChatTurn(
             costContext,
           });
           data = gen.data;
-          callUsage = {
-            tokensIn: gen.usage?.inputTokens ?? 0,
-            tokensOut: gen.usage?.outputTokens ?? 0,
-          };
+          callUsage = chatUsageFromAI(gen.usage);
           callCost = gen.cost ?? 0;
           callModel = gen.model;
           callProvider = gen.provider;
@@ -1273,10 +1273,7 @@ export async function* runChatTurn(
               done = true;
               data = chunk.data;
               if (chunk.usage) {
-                callUsage = {
-                  tokensIn: chunk.usage.inputTokens,
-                  tokensOut: chunk.usage.outputTokens,
-                };
+                callUsage = chatUsageFromAI(chunk.usage);
               }
               callModel = chunk.model ?? undefined;
               callProvider = chunk.provider ?? undefined;
@@ -1294,20 +1291,14 @@ export async function* runChatTurn(
               costContext,
             });
             data = gen.data;
-            callUsage = {
-              tokensIn: gen.usage?.inputTokens ?? 0,
-              tokensOut: gen.usage?.outputTokens ?? 0,
-            };
+            callUsage = chatUsageFromAI(gen.usage);
             callCost = gen.cost ?? 0;
             callModel = gen.model;
             callProvider = gen.provider;
           }
           output = chatModelOutputOf(chat, data ?? defaultModelOutput());
         }
-        usage = {
-          tokensIn: usage.tokensIn + callUsage.tokensIn,
-          tokensOut: usage.tokensOut + callUsage.tokensOut,
-        };
+        usage = addChatUsage(usage, callUsage);
         cost += callCost;
         if (callModel) model = callModel;
         if (callProvider) provider = callProvider;
@@ -1522,7 +1513,7 @@ export type ResumeToolLoopResult =
       refusalReason: 'off_topic' | 'unsafe' | 'asking_for_action' | 'pii_request' | null;
       model: string;
       provider: string;
-      usage: { tokensIn: number; tokensOut: number };
+      usage: ChatUsage;
       cost: number;
       sourceRefs: ChatSourceRef[];
       toolsExecuted: ToolExecutionRecord[];
@@ -1597,10 +1588,7 @@ export async function resumeToolLoop(
     refusalReason: modelOutput.refusalReason ?? null,
     model: gen.model ?? 'unknown',
     provider: gen.provider ?? 'unknown',
-    usage: {
-      tokensIn: gen.usage?.inputTokens ?? 0,
-      tokensOut: gen.usage?.outputTokens ?? 0,
-    },
+    usage: chatUsageFromAI(gen.usage),
     cost: gen.cost ?? 0,
     sourceRefs: args.sourceRefs,
     toolsExecuted: args.toolsExecuted,

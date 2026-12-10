@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.0-beta.7 — 2026-12-10 — incremental structured-output streaming (`streamDeltas`) and extended `ChatUsage`
+
+Opt-in. **No migration.** Peers unchanged.
+
+### Added
+
+- **Incremental structured-output streaming (`defineChat({ streamDeltas })`):** opt-in `streamDeltas: true` or `{ gate?: (partialOutput) => boolean, extractText?: (partialOutput) => string | null }` incrementally parses partial JSON snapshots during `ctx.ai.streamGenerate` and emits monotonic `message.delta` chunks before `done`, without exposing raw JSON syntax. Defaults to `answerOf(partial)` when declared, else `partial.answer`. `gate` holds streaming until leading classification or safety fields finish parsing. Post-turn guards, per-turn budget refusals, and `validateReply` replacements/regenerations reconcile client bubbles through `message.replaced`. Default (`false` / omitted) preserves single-delta behavior on `done`.
+- **Extended `ChatUsage`:** `turn.completed.usage`, tool-phase usage, and confirm-resume usage now forward provider-reported `cachedInputTokens`, `cacheWriteTokens`, and `reasoningTokens` alongside `tokensIn` and `tokensOut` (omitting optional fields when unreported by the provider).
+
 ## 0.4.0-beta.6 — 2026-11-20 — stable chat 0.3.4 merged
 
 Bug fixes from main. **No migration.** Peers unchanged.

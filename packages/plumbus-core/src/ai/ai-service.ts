@@ -1115,9 +1115,19 @@ export function createAIService(config: AIServiceConfig): AIService {
 
     const basePrompt = buildBasePrompt(promptInfo, inputForAI);
     const useMultiTurn = Boolean(params.messages && params.messages.length > 0);
-    const mergedSystem = useMultiTurn
-      ? [promptInfo.system, basePrompt].filter((s) => s && String(s).trim().length > 0).join('\n\n')
-      : promptInfo.system;
+    const placeDescriptionInUser = useMultiTurn && promptDef?.descriptionPlacement === 'user';
+    const mergedSystem =
+      useMultiTurn && !placeDescriptionInUser
+        ? [promptInfo.system, basePrompt]
+            .filter((s) => s && String(s).trim().length > 0)
+            .join('\n\n')
+        : promptInfo.system;
+    const requestMessages: ChatMessage[] | undefined =
+      placeDescriptionInUser && params.messages
+        ? basePrompt.trim().length > 0
+          ? [{ role: 'user', content: basePrompt }, ...params.messages]
+          : params.messages
+        : params.messages;
 
     const toolsEnabled = params.tools !== undefined;
     const outputValidationNone = params.outputValidation === 'none';
@@ -1137,7 +1147,7 @@ export function createAIService(config: AIServiceConfig): AIService {
     const request: ProviderRequest = {
       system: mergedSystem || undefined,
       prompt: useMultiTurn ? '' : basePrompt,
-      messages: params.messages,
+      messages: requestMessages,
       model: params.model ?? promptInfo.model ?? config.defaultModel,
       temperature: promptInfo.temperature,
       maxTokens: promptInfo.maxTokens,
@@ -1516,6 +1526,10 @@ export function createAIService(config: AIServiceConfig): AIService {
       cache?: AIPromptCacheOption;
       /** Images for the user turn; see `generate({ images })`. */
       images?: readonly AIImageInput[];
+      /** Optional caller tools for providers that support streaming tool calls. */
+      tools?: import('./provider.js').AITool[];
+      toolChoice?: import('./provider.js').AIToolChoice;
+      toolExecution?: import('./provider.js').AIToolExecutionOptions;
     }): AsyncIterable<AIStreamEvent> {
       const streamStart = performance.now();
       const { inputForAI, securityResult } = applyPromptSecurity(params.input);
@@ -1561,6 +1575,7 @@ export function createAIService(config: AIServiceConfig): AIService {
       const skipTextBrevityHint = promptDef?.disableTextModeBrevityHint === true;
 
       const useMultiTurn = Boolean(params.messages && params.messages.length > 0);
+      const placeDescriptionInUser = useMultiTurn && promptDef?.descriptionPlacement === 'user';
       const promptForProvider = useMultiTurn
         ? ''
         : streamTextMode
@@ -1571,11 +1586,18 @@ export function createAIService(config: AIServiceConfig): AIService {
             ? `${basePrompt}\n\nRespond with a valid JSON object.`
             : basePrompt;
 
-      const mergedSystem = useMultiTurn
-        ? [promptInfo.system, basePrompt]
-            .filter((s) => s && String(s).trim().length > 0)
-            .join('\n\n')
-        : promptInfo.system;
+      const mergedSystem =
+        useMultiTurn && !placeDescriptionInUser
+          ? [promptInfo.system, basePrompt]
+              .filter((s) => s && String(s).trim().length > 0)
+              .join('\n\n')
+          : promptInfo.system;
+      const requestMessages: ChatMessage[] | undefined =
+        placeDescriptionInUser && params.messages
+          ? basePrompt.trim().length > 0
+            ? [{ role: 'user', content: basePrompt }, ...params.messages]
+            : params.messages
+          : params.messages;
 
       const resolvedReasoning = resolveReasoningOverride(
         params.reasoning,
@@ -1593,7 +1615,7 @@ export function createAIService(config: AIServiceConfig): AIService {
         // Native multi-turn: when caller supplies a messages array, providers
         // use it verbatim and ignore `prompt`. Otherwise legacy single-user
         // mode applies.
-        messages: params.messages,
+        messages: requestMessages,
         model: params.model ?? promptInfo.model ?? config.defaultModel,
         temperature: promptInfo.temperature,
         maxTokens: promptInfo.maxTokens,
@@ -1606,6 +1628,11 @@ export function createAIService(config: AIServiceConfig): AIService {
         seed: params.seed,
         cache: params.cache ?? config.cache,
       };
+      if (params.tools !== undefined) {
+        request.tools = params.tools;
+        if (params.toolChoice !== undefined) request.toolChoice = params.toolChoice;
+        if (params.toolExecution !== undefined) request.toolExecution = params.toolExecution;
+      }
       // Per call → prompt override → prompt definition; unset keeps the adapter's requestTimeout.
       // The non-streaming validation fallback below reuses this request, timeout included.
       const timeoutMs =
@@ -1621,6 +1648,8 @@ export function createAIService(config: AIServiceConfig): AIService {
       let streamUsage: import('../types/context.js').AITokenUsage | undefined;
       let providerFinishReason: string | undefined;
       let streamProviderCost: number | undefined;
+      let streamToolCalls: import('./provider.js').AIToolCall[] | undefined;
+      let streamProviderState: ProviderAssistantState | undefined;
       try {
         for await (const event of activeProvider.stream(request)) {
           if (event.type === 'content_delta' && event.delta) {
@@ -1645,6 +1674,12 @@ export function createAIService(config: AIServiceConfig): AIService {
             // vs a hit max_tokens ceiling.
             if (event.finishReason) {
               providerFinishReason = event.finishReason;
+            }
+            if (event.toolCalls && event.toolCalls.length > 0) {
+              streamToolCalls = event.toolCalls;
+            }
+            if (event.providerState) {
+              streamProviderState = event.providerState;
             }
             if (event.cost != null) streamProviderCost = event.cost;
             if (event.usage) {
@@ -1754,6 +1789,31 @@ export function createAIService(config: AIServiceConfig): AIService {
           usage: failureUsage,
           finishReason: providerFinishReason,
         });
+      }
+
+      if (providerFinishReason === 'tool_calls' && streamToolCalls && streamToolCalls.length > 0) {
+        await recordProviderCost(
+          {
+            model: resolvedModel,
+            provider: activeProvider.name,
+            promptName: hasPromptDef ? params.prompt : undefined,
+            operation: 'generate',
+            usage: streamUsage ?? { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+            cost: streamCost ?? null,
+            latencyMs: performance.now() - streamStart,
+            tenantId: config.budget?.tenantId,
+            actor: config.budget?.actor,
+            status: 'success',
+          },
+          params.costContext,
+        );
+        yield {
+          type: 'done',
+          ...doneBase,
+          toolCalls: streamToolCalls,
+          ...(streamProviderState ? { providerState: streamProviderState } : {}),
+        };
+        return;
       }
 
       // Build the final validated result

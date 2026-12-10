@@ -139,6 +139,24 @@ const chatConfigSchema = z.object({
     .optional(),
   exposeAs: z.enum(['capability', 'sse', 'both']).optional(),
   streaming: z.boolean().optional(),
+  streamDeltas: z
+    .union([
+      z.boolean(),
+      z.object({
+        gate: z
+          .custom<(partialOutput: unknown) => boolean>((value) => typeof value === 'function', {
+            message: 'streamDeltas.gate must be a function',
+          })
+          .optional(),
+        extractText: z
+          .custom<(partialOutput: unknown) => string | null>(
+            (value) => typeof value === 'function',
+            { message: 'streamDeltas.extractText must be a function' },
+          )
+          .optional(),
+      }),
+    ])
+    .optional(),
 });
 
 let warnedEmptyContext = false;

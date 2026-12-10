@@ -46,6 +46,31 @@ export interface ChatClientActionsConfig {
   maxPerReply?: number;
 }
 
+/**
+ * Opt-in incremental prose streaming from structured JSON model outputs.
+ *
+ * When enabled on a chat, the runtime parses partial JSON chunks as they arrive
+ * from `ctx.ai.streamGenerate` and emits monotonic `message.delta` events for
+ * the user-facing text before `done`. If post-turn guards or `validateReply`
+ * later rewrite or replace the reply, the standard `message.replaced` event
+ * reconciles the client bubble.
+ */
+export interface ChatStreamDeltasConfig {
+  /**
+   * Optional predicate evaluated on each parsed partial output before any
+   * `message.delta` is emitted. Once it returns `true`, the gate stays open for
+   * the rest of the stream. Useful for holding deltas until leading
+   * classification or safety fields have finished parsing.
+   */
+  gate?: (partialOutput: unknown) => boolean;
+  /**
+   * Extract the cumulative user-facing text from a partial parsed output.
+   * Defaults to `chat.answerOf(partialOutput)` when declared, else
+   * `partialOutput.answer`.
+   */
+  extractText?: (partialOutput: unknown) => string | null;
+}
+
 export interface ChatConfig {
   name: string;
   description?: string;
@@ -105,6 +130,12 @@ export interface ChatConfig {
    * instead of SSE. Defaults to true (SSE).
    */
   streaming?: boolean;
+  /**
+   * Enable incremental token-level `message.delta` streaming from structured
+   * JSON responses. Defaults to `false` (emit one `message.delta` after the
+   * structured reply finishes).
+   */
+  streamDeltas?: boolean | ChatStreamDeltasConfig;
   /** Per-source context resolution timeout (default 5000ms). */
   contextResolution?: {
     perSourceTimeoutMs?: number;

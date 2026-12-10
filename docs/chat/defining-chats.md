@@ -137,6 +137,10 @@ defineChat({
 
   exposeAs?: 'sse' | 'capability' | 'both',   // default 'sse' (see below)
   streaming?: boolean,                        // default true (SSE); false → JSON request/response
+  streamDeltas?: boolean | {                  // default false; true/object streams monotonic prose deltas from structured JSON
+    gate?: (partialOutput: unknown) => boolean,
+    extractText?: (partialOutput: unknown) => string | null,
+  },
 
   prompt?: customPrompt,                      // Decision 0008; defaults to generic chat.turn
 });
@@ -197,6 +201,27 @@ export const lessonChat = defineChat({
 - `defineChat` then no longer warns that `answer` is missing (the other base fields are still checked), and rejects `answerOf` without a `prompt`.
 - It must return a string: anything else (or a throw) fails the turn with `chat.turn_error`.
 - Without `answerOf`, the base `answer` field is used, as before.
+
+### Incremental structured-output streaming (`streamDeltas`)
+
+By default, structured-output chats buffer the JSON response and emit a single `message.delta` on `done`. Opt in with `streamDeltas: true` (or `{ gate?, extractText? }`) to parse partial JSON snapshots as tokens arrive and emit monotonic `message.delta` chunks immediately:
+
+```ts
+export const helpChat = defineChat({
+  name: 'help',
+  access: { roles: ['user'] },
+  prompt: structuredHelpPrompt,
+  answerOf: (output) => (output as StructuredReply).parts.map((p) => p.text).join('\n'),
+  streamDeltas: {
+    // Hold streaming until leading safety/classification fields have parsed.
+    gate: (partial) => (partial as { classification?: { safe?: boolean } })?.classification?.safe === true,
+  },
+});
+```
+
+- When `extractText` is omitted, the runtime reads `answerOf(partial)` (if declared) or `partial.answer`.
+- Only strictly growing prefixes are emitted; if post-turn guards, per-turn budgets, or `validateReply` later rewrite, withdraw, or replace the reply, the runtime emits `message.replaced` so clients reconcile the bubble cleanly.
+- `turn.completed.usage` (`ChatUsage`) forwards provider-reported `cachedInputTokens`, `cacheWriteTokens`, and `reasoningTokens` alongside `tokensIn` and `tokensOut` (leaving unreported optional fields absent).
 
 ## Provider-native tool calling (`policy.toolCalling`, Path B)
 

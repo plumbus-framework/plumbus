@@ -7,9 +7,11 @@ import {
   type FlowToolTurnBudget,
   type FlowToolTurnCounters,
 } from './execute-flow-tool.js';
+import type { ChatUsage } from '../types/budget.js';
 import type { ChatEvent } from '../types/event.js';
 import type { ChatToolAiConfig } from '../types/policy.js';
 import type { ChatNestedAiCall, ToolExecutionRecord } from '../types/tool.js';
+import { addChatUsage, chatUsageFromAI } from './usage-helpers.js';
 
 const MAX_OBSERVATION_BYTES = 8 * 1024;
 const MAX_ANSWER_OBS_BYTES = 16 * 1024;
@@ -19,7 +21,7 @@ function execCtxWithTrackedAi(
   ctx: ExecutionContext,
   signal: AbortSignal | undefined,
   toolName: string,
-  addUsage: (usage: { inputTokens?: number; outputTokens?: number }, cost?: number) => void,
+  addUsage: (usage: ChatUsage, cost?: number) => void,
   includeNestedAiUsage: boolean,
   onNestedAiCall?: (call: ChatNestedAiCall) => void,
 ): ExecutionContext {
@@ -28,13 +30,7 @@ function execCtxWithTrackedAi(
   const base = ctx.ai;
   const reportNestedCall = (call: ChatNestedAiCall): void => {
     if (includeNestedAiUsage) {
-      addUsage(
-        {
-          inputTokens: call.usage.tokensIn,
-          outputTokens: call.usage.tokensOut,
-        },
-        call.cost,
-      );
+      addUsage(call.usage, call.cost);
     }
     try {
       onNestedAiCall?.(call);
@@ -53,10 +49,7 @@ function execCtxWithTrackedAi(
       reportNestedCall({
         toolName,
         prompt: String(request.prompt ?? ''),
-        usage: {
-          tokensIn: result.usage?.inputTokens ?? 0,
-          tokensOut: result.usage?.outputTokens ?? 0,
-        },
+        usage: chatUsageFromAI(result.usage),
         cost: result.cost ?? 0,
         model: result.model ?? 'unknown',
         provider: result.provider ?? 'unknown',
@@ -70,10 +63,7 @@ function execCtxWithTrackedAi(
           reportNestedCall({
             toolName,
             prompt: String(config.prompt ?? ''),
-            usage: {
-              tokensIn: event.usage?.inputTokens ?? 0,
-              tokensOut: event.usage?.outputTokens ?? 0,
-            },
+            usage: chatUsageFromAI(event.usage),
             cost: event.cost ?? 0,
             model: event.model ?? 'unknown',
             provider: event.provider ?? 'unknown',
@@ -145,7 +135,7 @@ export type ToolPhaseResult =
       finalOutput?: unknown;
       /** Agent orchestration: the thread the final answer was written on (history, user message, tool exchange). */
       finalThread?: ChatMessage[];
-      usage: { tokensIn: number; tokensOut: number };
+      usage: ChatUsage;
       cost: number;
     }
   | {
@@ -153,7 +143,7 @@ export type ToolPhaseResult =
       pause: ToolPhasePause;
       toolsExecuted: ToolExecutionRecord[];
       rounds: number;
-      usage: { tokensIn: number; tokensOut: number };
+      usage: ChatUsage;
       cost: number;
     };
 
@@ -215,8 +205,7 @@ export async function runToolPhase(args: RunToolPhaseArgs): Promise<ToolPhaseRes
   const toolsExecuted: ToolExecutionRecord[] = [];
   const answerObs: Record<string, unknown>[] = [];
 
-  let usageIn = 0;
-  let usageOut = 0;
+  let phaseUsage: ChatUsage = { tokensIn: 0, tokensOut: 0 };
   let cost = 0;
   let rounds = 0;
   let roundLimitReached = false;
@@ -401,8 +390,7 @@ export async function runToolPhase(args: RunToolPhaseArgs): Promise<ToolPhaseRes
         args.signal,
         bound.targetName,
         (usage, nestedCost) => {
-          usageIn += usage.inputTokens ?? 0;
-          usageOut += usage.outputTokens ?? 0;
+          phaseUsage = addChatUsage(phaseUsage, usage);
           cost += nestedCost ?? 0;
         },
         args.includeNestedAiUsage === true,
@@ -474,8 +462,7 @@ export async function runToolPhase(args: RunToolPhaseArgs): Promise<ToolPhaseRes
           : `chat.${args.chatName}.toolRound`,
       },
     });
-    usageIn += res.usage?.inputTokens ?? 0;
-    usageOut += res.usage?.outputTokens ?? 0;
+    phaseUsage = addChatUsage(phaseUsage, chatUsageFromAI(res.usage));
     cost += res.cost ?? 0;
 
     if (res.finishReason !== 'tool_calls') {
@@ -495,7 +482,7 @@ export async function runToolPhase(args: RunToolPhaseArgs): Promise<ToolPhaseRes
               finalThread: [...baseThread, ...exchange],
             }
           : {}),
-        usage: { tokensIn: usageIn, tokensOut: usageOut },
+        usage: phaseUsage,
         cost,
       };
     }
@@ -542,7 +529,7 @@ export async function runToolPhase(args: RunToolPhaseArgs): Promise<ToolPhaseRes
         pause: pausePayload,
         toolsExecuted,
         rounds,
-        usage: { tokensIn: usageIn, tokensOut: usageOut },
+        usage: phaseUsage,
         cost,
       };
     }
@@ -570,8 +557,7 @@ export async function runToolPhase(args: RunToolPhaseArgs): Promise<ToolPhaseRes
         operationName: `chat.${args.chatName}.agent`,
       },
     });
-    usageIn += terminal.usage?.inputTokens ?? 0;
-    usageOut += terminal.usage?.outputTokens ?? 0;
+    phaseUsage = addChatUsage(phaseUsage, chatUsageFromAI(terminal.usage));
     cost += terminal.cost ?? 0;
     args.onAgentOutput?.(terminal.data);
     return {
@@ -585,7 +571,7 @@ export async function runToolPhase(args: RunToolPhaseArgs): Promise<ToolPhaseRes
       finalProvider: terminal.provider ?? 'unknown',
       finalOutput: terminal.data,
       finalThread: [...baseThread, ...exchange],
-      usage: { tokensIn: usageIn, tokensOut: usageOut },
+      usage: phaseUsage,
       cost,
     };
   }
@@ -595,7 +581,7 @@ export async function runToolPhase(args: RunToolPhaseArgs): Promise<ToolPhaseRes
     observationsForAnswer: truncateJson(answerObs, MAX_ANSWER_OBS_BYTES),
     rounds,
     roundLimitReached,
-    usage: { tokensIn: usageIn, tokensOut: usageOut },
+    usage: phaseUsage,
     cost,
   };
 }

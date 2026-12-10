@@ -1,5 +1,15 @@
 # @plumbus/core changelog
 
+## 0.9.0-beta.20 — 2026-12-10 — multi-turn `descriptionPlacement`, OpenAI Responses streaming and transport opt-in
+
+Opt-in. Peer ranges unchanged. No migration.
+
+### Added
+
+- **`PromptDefinition.descriptionPlacement` (`'system' | 'user'`, default `'system'`):** on multi-turn calls (`messages` supplied), `'user'` keeps `request.system` strictly to `prompt.system` — preserving a stable prompt-cache prefix across turns, tool loops, and regenerations — and prepends the rendered `description` as the leading `user` message before `messages`. Applies to `generate`, `generateWithUsage`, and `streamGenerate`. `definePrompt` refuses any other value.
+- **OpenAI `/v1/responses` streaming (`streamOpenAIResponses`):** `createOpenAIAdapter().stream()` now routes through `/v1/responses` whenever Responses transport applies (`api: 'responses'`, Responses continuations, caller tools under active reasoning / GPT-5.6+ / GPT-6+, or `structuredOutputTransport: 'tool'` on GPT-5.6+ / GPT-6+), parsing `response.output_text.delta`, `response.completed`, `response.incomplete`, `response.failed`, and refusals, and surfacing full `usage` (`cachedInputTokens`, `cacheWriteTokens`, `reasoningTokens`), `toolCalls`, and `providerState`. `streamGenerate` accepts optional `tools` / `toolChoice` / `toolExecution` and emits `toolCalls` and `providerState` on `done` events without attempting JSON parsing on tool-call rounds.
+- **`createOpenAIAdapter({ api: 'auto' | 'responses' })`:** opt-in `'responses'` mode routes every `complete()` and `stream()` call through `/v1/responses`, enabling Responses-only options such as `cache: { ttl: '12h' }` on non-tool prompts and declaring `capabilities.streamingTools: true`. Default `'auto'` preserves existing Chat Completions routing.
+
 ## 0.9.0-beta.19 — 2026-12-04 — entities without mutation audit, a light test entry, test schemas, short flow delays in tests
 
 Opt-in. Peer ranges unchanged. No migration.

@@ -132,6 +132,18 @@ export interface PromptDefinition<
   requireStrictStructuredOutputs?: boolean;
 
   /**
+   * Controls where the rendered `description` is placed on multi-turn calls
+   * (calls that pass a non-empty `messages` array).
+   *
+   * - `'system'` (default): appends rendered `description` to `system` so
+   *   `messages` contains only the caller-supplied conversation turns.
+   * - `'user'`: keeps `system` strictly to `prompt.system` (preserving a
+   *   stable prompt-cache prefix across turns and callers) and prepends
+   *   rendered `description` as the leading `user` message before `messages`.
+   */
+  descriptionPlacement?: 'system' | 'user';
+
+  /**
    * Selects the provider transport used for structured JSON output. The default
    * is provider-native `response_format: json_schema`. Use `tool` only for
    * prompts/providers where JSON-schema response content is known to be weak but

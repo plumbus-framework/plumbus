@@ -427,8 +427,10 @@ export interface ProviderStreamEvent {
   usage?: TokenUsage;
   /** Finish reason (for done events) */
   finishReason?: string;
-  /** Provider tool calls on a done event (streaming tools; unused by built-in adapters this release). */
+  /** Provider tool calls on a done event (streaming tools). */
   toolCalls?: AIToolCall[];
+  /** Opaque server-owned state required to continue some provider tool loops (e.g. OpenAI Responses). */
+  providerState?: ProviderAssistantState;
   /** Error message (for error events) */
   error?: string;
   /**
@@ -1853,14 +1855,11 @@ function parseOpenAIResponsesToolCalls(output: OpenAIResponsesOutputItem[]): AIT
   );
 }
 
-async function completeOpenAIResponses(args: {
-  request: ProviderRequest;
-  model: string;
-  baseUrl: string;
-  apiKey: string;
-  defaultTimeout: number;
-}): Promise<ProviderResponse> {
-  const { request, model } = args;
+function buildOpenAIResponsesBody(
+  request: ProviderRequest,
+  model: string,
+  options: { stream?: boolean } = {},
+): { body: Record<string, unknown>; structuredToolSchema: Record<string, unknown> | undefined } {
   if (request.tools && request.tools.length > 0) {
     assertNoStructuredOutputToolConflict(request);
     validateCallerTools(request.tools);
@@ -1879,6 +1878,7 @@ async function completeOpenAIResponses(args: {
     store: false,
     include: ['reasoning.encrypted_content'],
   };
+  if (options.stream) body.stream = true;
   if (request.system && !systemAsInput) body.instructions = request.system;
   applyOpenAITemperature(body, model, request);
   applyOpenAIResponsesReasoning(body, request, model);
@@ -1916,6 +1916,18 @@ async function completeOpenAIResponses(args: {
     if (toolChoice !== undefined) body.tool_choice = toolChoice;
     if (request.toolExecution?.parallelToolCalls === false) body.parallel_tool_calls = false;
   }
+  return { body, structuredToolSchema };
+}
+
+async function completeOpenAIResponses(args: {
+  request: ProviderRequest;
+  model: string;
+  baseUrl: string;
+  apiKey: string;
+  defaultTimeout: number;
+}): Promise<ProviderResponse> {
+  const { request, model } = args;
+  const { body, structuredToolSchema } = buildOpenAIResponsesBody(request, model);
 
   const deadline = createRequestDeadline({
     providerName: 'openai',
@@ -2000,6 +2012,156 @@ async function completeOpenAIResponses(args: {
   return { content, model: responseModel, usage, finishReason };
 }
 
+function createOpenAIResponsesSSEParser(options: {
+  model: string;
+  structuredTool: boolean;
+}): (eventType: string, data: string) => ProviderStreamEvent | ProviderStreamEvent[] | null {
+  return (eventType: string, data: string) => {
+    try {
+      const parsed = JSON.parse(data) as {
+        type?: string;
+        delta?: string;
+        response?: OpenAIResponsesData;
+        error?: { message?: string; code?: string };
+        message?: string;
+      };
+      const kind = parsed.type ?? eventType;
+      if (kind === 'response.output_text.delta') {
+        return typeof parsed.delta === 'string' && parsed.delta.length > 0
+          ? { type: 'content_delta', delta: parsed.delta }
+          : null;
+      }
+      if (kind === 'response.function_call_arguments.delta' && options.structuredTool) {
+        return typeof parsed.delta === 'string' && parsed.delta.length > 0
+          ? { type: 'content_delta', delta: parsed.delta }
+          : null;
+      }
+      if (kind === 'response.completed') {
+        const resp = parsed.response ?? {};
+        const usage = openAIResponsesUsageToTokenUsage(resp.usage);
+        const output = resp.output ?? [];
+        const extracted = extractOpenAIResponsesContent(output);
+        if (extracted.refusalText) {
+          return {
+            type: 'error',
+            error: extracted.refusalText,
+            cause: new AIRefusalError({
+              provider: 'openai',
+              model: resp.model ?? options.model,
+              refusalText: extracted.refusalText,
+              usage,
+            }),
+          };
+        }
+        const toolCalls = options.structuredTool ? [] : parseOpenAIResponsesToolCalls(output);
+        if (toolCalls.length > 0) {
+          return [
+            { type: 'usage', usage },
+            {
+              type: 'done',
+              finishReason: 'tool_calls',
+              usage,
+              toolCalls,
+              providerState: { provider: OPENAI_RESPONSES_PROVIDER_STATE, content: output },
+            },
+          ];
+        }
+        return [
+          { type: 'usage', usage },
+          { type: 'done', finishReason: 'stop', usage },
+        ];
+      }
+      if (kind === 'response.incomplete') {
+        const resp = parsed.response ?? {};
+        const usage = openAIResponsesUsageToTokenUsage(resp.usage);
+        const reason = resp.incomplete_details?.reason;
+        const finishReason =
+          reason === 'max_output_tokens'
+            ? 'length'
+            : reason === 'content_filter'
+              ? 'content_filter'
+              : 'other';
+        return [
+          { type: 'usage', usage },
+          { type: 'done', finishReason, usage },
+        ];
+      }
+      if (kind === 'response.failed') {
+        const err = parsed.response?.error;
+        return {
+          type: 'error',
+          error: `OpenAI Responses API failed: ${err?.message ?? err?.code ?? 'unknown error'}`,
+        };
+      }
+      if (kind === 'error') {
+        return {
+          type: 'error',
+          error: parsed.error?.message ?? parsed.message ?? 'OpenAI Responses API stream error',
+        };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  };
+}
+
+async function* streamOpenAIResponses(args: {
+  request: ProviderRequest;
+  model: string;
+  baseUrl: string;
+  apiKey: string;
+  defaultTimeout: number;
+}): AsyncIterable<ProviderStreamEvent> {
+  const { request, model } = args;
+  const { body, structuredToolSchema } = buildOpenAIResponsesBody(request, model, { stream: true });
+
+  const deadline = createRequestDeadline({
+    providerName: 'openai',
+    rateLimitScope: rateLimitScope('openai', {
+      baseUrl: args.baseUrl,
+      apiKey: args.apiKey,
+      model,
+      headers: request.transportHeaders,
+    }),
+    errorLabel: 'OpenAI Responses API',
+    signal: request.signal,
+    timeout: request.timeout,
+    defaultTimeout: args.defaultTimeout,
+  });
+  let resp: Response;
+  try {
+    resp = await executeRequestWithRetry({
+      deadline,
+      send: (transport) =>
+        fetch(`${args.baseUrl}/responses`, {
+          method: 'POST',
+          headers: {
+            ...request.transportHeaders,
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${args.apiKey}`,
+          },
+          body: JSON.stringify(body),
+          ...transport,
+        }),
+    });
+  } catch (error) {
+    yield {
+      type: 'error',
+      error: error instanceof Error ? error.message : String(error),
+      cause: error,
+    };
+    return;
+  }
+
+  const events = parseSSEStream(
+    resp,
+    createOpenAIResponsesSSEParser({ model, structuredTool: Boolean(structuredToolSchema) }),
+    deadline,
+  );
+  yield* hasOpenAIStructuredEnvelope(request) ? unwrapOpenAIStructuredStream(events) : events;
+}
+
 /** Map framework ChatMessage[] to Anthropic messages (tool_use / tool_result blocks). */
 function toAnthropicMessages(request: ProviderRequest): Record<string, unknown>[] {
   if (!request.messages || request.messages.length === 0) {
@@ -2082,6 +2244,16 @@ export interface OpenAIAdapterConfig {
   baseUrl?: string;
   /** Request timeout in milliseconds (default: 120_000) */
   requestTimeout?: number;
+  /**
+   * Wire transport selection:
+   * - `'auto'` (default): uses Chat Completions unless caller tools under active
+   *   reasoning, structured-output tool transport on GPT-5.6+/6+, or a Responses
+   *   continuation requires `/v1/responses`.
+   * - `'responses'`: routes all `complete()` and `stream()` calls through
+   *   `/v1/responses` (enabling Responses-only features such as `cache.ttl: '12h'`
+   *   even on non-tool prompts).
+   */
+  api?: 'auto' | 'responses';
 }
 
 export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdapter {
@@ -2089,13 +2261,14 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
   const defaultEmbeddingModel = config.embeddingModel ?? 'text-embedding-3-small';
   const baseUrl = config.baseUrl ?? 'https://api.openai.com/v1';
   const defaultTimeout = config.requestTimeout ?? 120_000;
+  const forceResponsesApi = config.api === 'responses';
   const warnResponsesOnlyTtl = responsesOnlyTtlWarning();
 
   return {
     name: 'openai',
     capabilities: {
       tools: true,
-      streamingTools: false,
+      streamingTools: forceResponsesApi,
       parallelToolCalls: true,
       parallelToolCallControl: true,
       namedToolChoice: true,
@@ -2113,7 +2286,7 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
 
     async complete(request: ProviderRequest): Promise<ProviderResponse> {
       const model = request.model ?? defaultModel;
-      if (shouldUseOpenAIResponses(request, model)) {
+      if (forceResponsesApi || shouldUseOpenAIResponses(request, model)) {
         return completeOpenAIResponses({
           request,
           model,
@@ -2273,6 +2446,16 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
 
     async *stream(request: ProviderRequest): AsyncIterable<ProviderStreamEvent> {
       const model = request.model ?? defaultModel;
+      if (forceResponsesApi || shouldUseOpenAIResponses(request, model)) {
+        yield* streamOpenAIResponses({
+          request,
+          model,
+          baseUrl,
+          apiKey: config.apiKey,
+          defaultTimeout,
+        });
+        return;
+      }
       const messages: Array<{ role: string; content: unknown }> = [];
       if (request.system) {
         messages.push({ role: 'system', content: request.system });

@@ -651,6 +651,8 @@ export interface AIStreamEvent {
   validationFallbackFired?: boolean;
   /** Provider tool calls surfaced on a done event when finishReason is 'tool_calls'. */
   toolCalls?: AIToolCall[];
+  /** Opaque server-owned state required to continue some provider tool loops (e.g. OpenAI Responses). */
+  providerState?: ProviderAssistantState;
   /** Error message (for error events) */
   error?: string;
 }
@@ -935,6 +937,10 @@ export interface AIService {
      * Overrides the service default when set (the whole option, not per field).
      */
     cache?: AIPromptCacheOption;
+    /** Optional caller tools for providers that support streaming tool calls (e.g. OpenAI Responses). */
+    tools?: AITool[];
+    toolChoice?: AIToolChoice;
+    toolExecution?: AIToolExecutionOptions;
   }): AsyncIterable<AIStreamEvent>;
 
   extract(config: {

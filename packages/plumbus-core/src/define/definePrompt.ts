@@ -40,6 +40,9 @@ interface DefinePromptInput<TInput extends z.ZodTypeAny, TOutput extends z.ZodTy
   /** See `PromptDefinition.requireStrictStructuredOutputs`. */
   requireStrictStructuredOutputs?: boolean;
 
+  /** See `PromptDefinition.descriptionPlacement`. */
+  descriptionPlacement?: 'system' | 'user';
+
   /** See `PromptDefinition.structuredOutputTransport`. */
   structuredOutputTransport?: 'response_format' | 'tool';
 }
@@ -64,6 +67,16 @@ export function definePrompt<TInput extends z.ZodTypeAny, TOutput extends z.ZodT
     throwDefineValidationError(
       `Prompt "${config.name}": cannot both disable and require strict structured outputs`,
       { field: 'structuredOutputs' },
+    );
+  }
+  if (
+    config.descriptionPlacement !== undefined &&
+    config.descriptionPlacement !== 'system' &&
+    config.descriptionPlacement !== 'user'
+  ) {
+    throwDefineValidationError(
+      `Prompt "${config.name}": descriptionPlacement must be "system" or "user"`,
+      { field: 'descriptionPlacement' },
     );
   }
   const timeoutMs = config.model?.timeoutMs;

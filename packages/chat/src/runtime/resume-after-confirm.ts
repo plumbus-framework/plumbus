@@ -2,11 +2,13 @@ import type { AuthContext, ChatMessage, ExecutionContext } from '@plumbus/core';
 import { executeCapability } from '@plumbus/core/sdk';
 import { chatActionConfirmedEvent, chatTurnCompletedEvent } from '../events/chat-events.js';
 import type { ChatPendingActionV2 } from '../session/pending-action-v2.js';
+import type { ChatUsage } from '../types/budget.js';
 import type { ChatDefinition } from '../types/chat.js';
 import type { ChatSourceRef } from '../types/context.js';
 import type { ChatEvent } from '../types/event.js';
 import type { ChatFinalReply, ChatReplyValidator } from '../types/reply.js';
 import type { ToolExecutionRecord } from '../types/tool.js';
+import { addChatUsage } from './usage-helpers.js';
 import type {
   ChatConversationStore,
   ChatTurnWrite,
@@ -332,7 +334,8 @@ export async function resumeAfterConfirm(
       let resumeFailure = outcome.kind === 'failed' ? outcome.failure : undefined;
       let finalized: Awaited<ReturnType<typeof finalizeReply>> | undefined;
       // Regeneration calls add to the continuation's usage (counters are mutated in place too).
-      const extra = { tokensIn: 0, tokensOut: 0, cost: 0, model: '', provider: '', calls: 0 };
+      let extraUsage: ChatUsage = { tokensIn: 0, tokensOut: 0 };
+      const extra = { cost: 0, model: '', provider: '', calls: 0 };
       if (outcome.kind === 'answer') {
         const lastUser = [...messages].reverse().find((m) => m.role === 'user');
         const regenThread: ChatMessage[] = [];
@@ -355,8 +358,7 @@ export async function resumeAfterConfirm(
             regeneration: [...regenThread],
           });
           if (again.kind !== 'answer') throw new Error('regeneration produced no answer');
-          extra.tokensIn += again.usage.tokensIn;
-          extra.tokensOut += again.usage.tokensOut;
+          extraUsage = addChatUsage(extraUsage, again.usage);
           extra.cost += again.cost;
           extra.model = again.model;
           extra.provider = again.provider;
@@ -503,10 +505,7 @@ export async function resumeAfterConfirm(
       const inScope = finalReply ? finalReply.inScope : outcome.inScope;
       const refusalReason = finalReply ? finalReply.refusalReason : (outcome.refusalReason ?? null);
       const sources = finalReply ? finalReply.sources : outcome.sourceRefs;
-      const usage = {
-        tokensIn: outcome.usage.tokensIn + extra.tokensIn,
-        tokensOut: outcome.usage.tokensOut + extra.tokensOut,
-      };
+      const usage = addChatUsage(outcome.usage, extraUsage);
       const cost = outcome.cost + extra.cost;
       const model = extra.model || outcome.model;
       const provider = extra.provider || outcome.provider;

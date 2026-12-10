@@ -6,6 +6,14 @@ The 0.8 numbers now belong to the stable **stabilization family** published from
 
 Core 0.9.0-beta.0 contains everything in the 0.8.0-beta.N line plus every stable change merged from `main`: the core 0.8.0 stabilization (PLB-01 to PLB-10), core 0.8.1, auth 0.3.1 and the Vitest 5.0.4 toolchain. See [Included in v0.9.0-beta.0](#included-in-v090-beta0).
 
+## v0.9.0-beta.22 (2026-12-10): multi-turn `descriptionPlacement`, OpenAI Responses streaming, incremental chat `streamDeltas`, extended `ChatUsage`
+
+Prepared for repository release `v0.9.0-beta.22` under npm dist-tag `plumbus-next`. Two packages change: `@plumbus/core` **0.9.0-beta.19 → 0.9.0-beta.20** and `@plumbus/chat` **0.4.0-beta.6 → 0.4.0-beta.7**. Every other package stays. Peer ranges unchanged. No migration. Everything is opt-in; an app that changes nothing behaves as before.
+
+- **`PromptDefinition.descriptionPlacement` (`@plumbus/core`):** set `descriptionPlacement: 'user'` on multi-turn prompts so `system` stays strictly `prompt.system` (preserving prompt-cache prefixes) and the rendered `description` is prepended as the leading `user` message before `messages`. See [AI integration › prompt caching](./ai/ai-integration.md#prompt-caching-anthropic--bedrock).
+- **OpenAI `/v1/responses` streaming and `api: 'responses'` (`@plumbus/core`):** `createOpenAIAdapter().stream()` now streams `/v1/responses` SSE (text deltas, full usage including `cachedInputTokens`/`cacheWriteTokens`/`reasoningTokens`, `toolCalls`, and `providerState`); `createOpenAIAdapter({ api: 'responses' })` routes all `complete()` and `stream()` calls through `/v1/responses` so Responses-only options such as `cache: { ttl: '12h' }` work without caller tools.
+- **`defineChat({ streamDeltas })` and extended `ChatUsage` (`@plumbus/chat`):** opt into token-level `message.delta` streaming from structured JSON outputs (`true` or `{ gate?, extractText? }`) with automatic `message.replaced` reconciliation; `turn.completed.usage` now preserves provider-reported `cachedInputTokens`, `cacheWriteTokens`, and `reasoningTokens`. See [defining chats › incremental structured-output streaming](./chat/defining-chats.md#incremental-structured-output-streaming-streamdeltas).
+
 ## v0.9.0-beta.21 (2026-12-04): entities without mutation audit, a light test entry, test schemas, short flow delays in tests
 
 Prepared for repository release `v0.9.0-beta.21` under npm dist-tag `plumbus-next`. One package changes: `@plumbus/core` **0.9.0-beta.18 → 0.9.0-beta.19**. Every other package stays. Peer ranges unchanged. No migration. Everything is opt-in; an app that changes nothing behaves as before.
