@@ -184,7 +184,8 @@ describe('plumbus verify', () => {
 
       const cwdSpy = vi.spyOn(process, 'cwd').mockReturnValue(tmpDir);
       const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
-      const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+      const prevExitCode = process.exitCode;
+      process.exitCode = undefined;
       try {
         const program = new Command();
         registerVerifyCommand(program);
@@ -197,11 +198,11 @@ describe('plumbus verify', () => {
         const parsed = JSON.parse(String(jsonCall?.[0]));
         expect(parsed.highCount).toBeGreaterThanOrEqual(1);
         expect(parsed.signals.length).toBeGreaterThanOrEqual(1);
-        expect(exitSpy).toHaveBeenCalledWith(1);
+        expect(process.exitCode).toBe(1);
       } finally {
+        process.exitCode = prevExitCode;
         cwdSpy.mockRestore();
         logSpy.mockRestore();
-        exitSpy.mockRestore();
         fs.rmSync(tmpDir, { recursive: true, force: true });
       }
     });
@@ -223,7 +224,8 @@ describe('plumbus verify', () => {
 
       const cwdSpy = vi.spyOn(process, 'cwd').mockReturnValue(tmpDir);
       const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
-      const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+      const prevExitCode = process.exitCode;
+      process.exitCode = undefined;
       try {
         const program = new Command();
         registerVerifyCommand(program);
@@ -235,11 +237,11 @@ describe('plumbus verify', () => {
         expect(jsonCall).toBeDefined();
         const parsed = JSON.parse(String(jsonCall?.[0]));
         expect(parsed.highCount).toBe(0);
-        expect(exitSpy).not.toHaveBeenCalled();
+        expect(process.exitCode).toBeUndefined();
       } finally {
+        process.exitCode = prevExitCode;
         cwdSpy.mockRestore();
         logSpy.mockRestore();
-        exitSpy.mockRestore();
         fs.rmSync(tmpDir, { recursive: true, force: true });
       }
     });

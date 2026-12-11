@@ -61,6 +61,7 @@ export interface BatchedAuditWriter extends AuditWriter {
 
 const DEFAULT_FLUSH_INTERVAL_MS = 500;
 const DEFAULT_MAX_BATCH_SIZE = 50;
+const MAX_SAFE_BATCH_SIZE = 5_000;
 const DEFAULT_MAX_QUEUE_SIZE = 10_000;
 
 /**
@@ -78,7 +79,10 @@ export function createBatchedAuditWriter(
     10,
     Math.floor(options.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS),
   );
-  const maxBatchSize = Math.max(1, Math.floor(options.maxBatchSize ?? DEFAULT_MAX_BATCH_SIZE));
+  const maxBatchSize = Math.min(
+    MAX_SAFE_BATCH_SIZE,
+    Math.max(1, Math.floor(options.maxBatchSize ?? DEFAULT_MAX_BATCH_SIZE)),
+  );
   const maxQueueSize = Math.max(
     maxBatchSize,
     Math.floor(options.maxQueueSize ?? DEFAULT_MAX_QUEUE_SIZE),
@@ -105,6 +109,8 @@ export function createBatchedAuditWriter(
   }
 
   async function drainQueue(rethrow: boolean): Promise<void> {
+    let firstError: unknown;
+    let hasError = false;
     while (queue.length > 0) {
       const batch = queue.splice(0, maxBatchSize);
       try {
@@ -114,13 +120,16 @@ export function createBatchedAuditWriter(
           .onConflictDoNothing({ target: auditRecords.id });
       } catch (err) {
         options.onError?.(err, batch.length);
-        if (rethrow) {
-          clearTimerIfIdle();
-          throw err;
+        if (rethrow && !hasError) {
+          firstError = err;
+          hasError = true;
         }
       }
     }
     clearTimerIfIdle();
+    if (hasError) {
+      throw firstError;
+    }
   }
 
   function flushInternal(rethrow: boolean): Promise<void> {

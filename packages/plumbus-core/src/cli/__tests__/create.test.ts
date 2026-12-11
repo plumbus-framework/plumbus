@@ -58,13 +58,15 @@ describe('plumbus create', () => {
     expect(tsconfig.compilerOptions.rootDir).toBeUndefined();
   });
 
-  it('generates biome.json with linter and formatter config', () => {
+  it('generates biome.json with Biome 2.x linter, formatter, and files.includes config', () => {
     const files = generateProjectStructure('MyApp', {});
     const biome = JSON.parse(files.get('biome.json') ?? '{}');
+    expect(biome.$schema).toContain('/schemas/2.4.6/');
     expect(biome.linter.enabled).toBe(true);
     expect(biome.formatter.enabled).toBe(true);
     expect(biome.formatter.indentStyle).toBe('space');
-    expect(biome.files.ignore).toContain('node_modules');
+    expect(biome.files.ignore).toBeUndefined();
+    expect(biome.files.includes).toContain('!**/node_modules');
   });
 
   it('includes @biomejs/biome in devDependencies', () => {
@@ -111,7 +113,8 @@ describe('plumbus create', () => {
     const ci = files.get('.github/workflows/ci.yml') ?? '';
     expect(ci).toContain('cancel-in-progress: true');
     expect(ci).toContain('pnpm install --frozen-lockfile');
-    expect(ci).toContain('pnpm verify -- --json');
+    expect(ci).toContain('pnpm verify --json');
+    expect(ci).not.toContain('pnpm verify -- --json');
   });
 });
 
@@ -235,6 +238,10 @@ describe('plumbus create --monorepo', () => {
     expect(backendPkg.devDependencies['@biomejs/biome']).toMatch(/^\^2\./);
 
     const ci = files.get('.github/workflows/ci.yml') ?? '';
-    expect(ci).toContain('pnpm --filter "./backend" run verify -- --json');
+    expect(ci).toContain('pnpm --filter "./backend" run verify --json');
+    expect(ci).not.toContain('-- --json');
+    const biome = JSON.parse(files.get('biome.json') ?? '{}');
+    expect(biome.files.ignore).toBeUndefined();
+    expect(biome.files.includes).toContain('!**/node_modules');
   });
 });

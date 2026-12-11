@@ -398,13 +398,14 @@ If images exceed these sizes, you are likely not using `pnpm deploy` (Rule 5) or
 
 # ---- Base ----
 FROM node:24-alpine AS base
-RUN corepack enable && corepack prepare pnpm@10.32.0 --activate
-ENV PNPM_STORE_DIR=/pnpm/store
+RUN corepack enable && corepack prepare pnpm@10.32.0 --activate && \
+    pnpm config set store-dir /pnpm/store
 WORKDIR /app
 
 # ---- Full dependencies (needed for plumbus generate and pnpm build) ----
 FROM base AS deps
 # DO NOT copy pnpm-workspace.yaml — it may have local dev overrides.
+# (If pnpm-lock.yaml relies on workspace overrides, drop --frozen-lockfile.)
 COPY package.json pnpm-lock.yaml ./
 RUN --mount=type=cache,id=pnpm,target=/pnpm/store \
     pnpm install --frozen-lockfile
@@ -485,8 +486,8 @@ For the **admin dashboard**, replace `{./frontend}` with `{./frontend-admin}`, c
 # ==============================================================
 
 FROM node:24-alpine AS base
-RUN corepack enable && corepack prepare pnpm@10.32.0 --activate
-ENV PNPM_STORE_DIR=/pnpm/store
+RUN corepack enable && corepack prepare pnpm@10.32.0 --activate && \
+    pnpm config set store-dir /pnpm/store
 WORKDIR /app
 
 # ---- Install full workspace (needed for pnpm deploy to resolve deps) ----
@@ -620,7 +621,7 @@ jobs:
       - run: pnpm lint
       - run: pnpm format:check
       - run: pnpm typecheck
-      - run: pnpm verify -- --json
+      - run: pnpm verify --json
 
   test:
     runs-on: ubuntu-latest

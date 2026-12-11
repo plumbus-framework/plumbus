@@ -209,7 +209,7 @@ export function registerVerifyCommand(program: Command): void {
           ),
         );
         if (high.length > 0) {
-          process.exit(1);
+          process.exitCode = 1;
         }
         return;
       }

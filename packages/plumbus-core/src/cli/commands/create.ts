@@ -21,9 +21,7 @@ export interface CreateOptions {
 }
 
 function generateCiWorkflow(monorepo: boolean): string {
-  const verifyCmd = monorepo
-    ? 'pnpm --filter "./backend" run verify -- --json'
-    : 'pnpm verify -- --json';
+  const verifyCmd = monorepo ? 'pnpm --filter "./backend" run verify --json' : 'pnpm verify --json';
   return `name: CI
 
 on:
@@ -226,7 +224,7 @@ dist/
     'biome.json',
     JSON.stringify(
       {
-        $schema: 'https://biomejs.dev/schemas/2.0.0/schema.json',
+        $schema: 'https://biomejs.dev/schemas/2.4.6/schema.json',
         linter: {
           enabled: true,
           rules: {
@@ -240,7 +238,7 @@ dist/
           lineWidth: 100,
         },
         files: {
-          ignore: ['node_modules', 'dist', '.plumbus/generated'],
+          includes: ['**', '!**/node_modules', '!**/dist', '!**/.plumbus/generated'],
         },
       },
       null,
@@ -371,10 +369,12 @@ function generateMonorepoStructure(appName: string, options: CreateOptions): Map
     'biome.json',
     JSON.stringify(
       {
-        $schema: 'https://biomejs.dev/schemas/2.0.0/schema.json',
+        $schema: 'https://biomejs.dev/schemas/2.4.6/schema.json',
         linter: { enabled: true, rules: { recommended: true } },
         formatter: { enabled: true, indentStyle: 'space', indentWidth: 2, lineWidth: 100 },
-        files: { ignore: ['node_modules', 'dist', '.plumbus/generated'] },
+        files: {
+          includes: ['**', '!**/node_modules', '!**/dist', '!**/.plumbus/generated'],
+        },
       },
       null,
       2,

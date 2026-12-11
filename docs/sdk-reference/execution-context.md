@@ -422,6 +422,29 @@ handler: async (ctx, input) => {
 }
 ```
 
+### Opt-in Batched Audit Writer (0.8.9+)
+
+By default, `createDatabaseAuditWriter(db)` awaits one `INSERT INTO audit_records` per audit event for strict per-request durability. For high-throughput read-heavy workloads where asynchronous batching is acceptable, you can inject `createBatchedAuditWriter(db, options)` into `createAuditService({ db, auth, writer })`:
+
+```typescript
+import { createAuditService, createBatchedAuditWriter } from '@plumbus/core';
+
+const auditWriter = createBatchedAuditWriter(db, {
+  flushIntervalMs: 500, // default: 500 ms
+  maxBatchSize: 50,     // default: 50 (clamped to <= 5,000 to stay below PG's parameter limit)
+  maxQueueSize: 10_000, // default: 10,000 rows in memory
+  onError: (err, droppedCount) => logger.error('Audit batch flush failed', { err, droppedCount }),
+});
+
+// Reuse the shared writer across per-request contexts:
+const audit = createAuditService({ db, auth, writer: auditWriter });
+
+// IMPORTANT: Call close() during graceful shutdown so buffered rows flush before exit:
+await auditWriter.close();
+```
+
+`flush()` forces an immediate multi-row insert of buffered rows, and `close()` stops the background timer and drains all remaining batches (attempting subsequent batches even if an earlier batch fails). Keep the default synchronous `createDatabaseAuditWriter(db)` for endpoints that require strict synchronous audit durability before responding.
+
 ---
 
 ## ctx.errors

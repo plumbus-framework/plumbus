@@ -296,4 +296,60 @@ describe('createBatchedAuditWriter', () => {
     await slowWriter.close();
     await cappedWriter.close();
   });
+
+  it('drains remaining batches during close() even if an earlier batch fails', async () => {
+    const onError = vi.fn();
+    const persistedBatches: unknown[][] = [];
+    let callCount = 0;
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const partialFailDb = {
+      insert: vi.fn().mockReturnValue({
+        values: vi.fn().mockImplementation((rows: unknown[]) => ({
+          onConflictDoNothing: async () => {
+            callCount++;
+            if (callCount === 1) {
+              await firstGate;
+              persistedBatches.push(rows);
+              return;
+            }
+            if (callCount === 2) {
+              throw new Error('second batch failed');
+            }
+            persistedBatches.push(rows);
+          },
+        })),
+      }),
+    };
+
+    const writer = createBatchedAuditWriter(partialFailDb as any, {
+      flushIntervalMs: 60_000,
+      maxBatchSize: 2,
+      maxQueueSize: 10,
+      onError,
+    });
+
+    // Batch 1 starts and pauses on firstGate
+    await writer.write({ component: 'a', action: 'r1', outcome: 'success' });
+    await writer.write({ component: 'a', action: 'r2', outcome: 'success' });
+    await Promise.resolve();
+    // Queue 4 more rows while batch 1 is in flight (2 more batches for drain)
+    await writer.write({ component: 'a', action: 'r3', outcome: 'success' });
+    await writer.write({ component: 'a', action: 'r4', outcome: 'success' });
+    await writer.write({ component: 'a', action: 'r5', outcome: 'success' });
+    await writer.write({ component: 'a', action: 'r6', outcome: 'success' });
+
+    const closePromise = writer.close();
+    releaseFirst();
+    await closePromise.catch(() => {});
+
+    expect(callCount).toBe(3);
+    expect(persistedBatches).toHaveLength(2);
+    expect(persistedBatches[0]).toHaveLength(2);
+    expect(persistedBatches[1]).toHaveLength(2);
+    expect(writer.pendingCount).toBe(0);
+    expect(onError).toHaveBeenCalledTimes(1);
+  });
 });
