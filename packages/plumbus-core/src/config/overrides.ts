@@ -51,7 +51,7 @@ export const configOverridesSchema = z
         sslEnforce: z.boolean(),
         poolSize: positive.int(),
         poolEnforce: z.boolean(),
-        poolIdleTimeoutSec: positive.int(),
+        poolIdleTimeoutSec: z.number().int().min(0),
         poolConnectTimeoutSec: positive.int(),
       })
       .partial()

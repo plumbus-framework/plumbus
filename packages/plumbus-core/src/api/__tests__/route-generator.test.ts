@@ -326,11 +326,78 @@ describe('registerStreamingRoute', () => {
     expect(reply.raw.end).toHaveBeenCalled();
   });
 
-  it('aborts ctx.signal and closes upstream async iterator when client disconnects mid-stream', async () => {
+  it('runs streaming handler to completion with undefined ctx.signal by default on client disconnect', async () => {
+    const written: string[] = [];
+    let observedSignal: AbortSignal | undefined = new AbortController().signal;
+    let completedAfterYield = false;
+
+    const reply = {
+      raw: {
+        destroyed: false,
+        writableEnded: false,
+        writableFinished: false,
+        writeHead: vi.fn(),
+        write: vi.fn((chunk: string) => {
+          written.push(chunk);
+          // Simulate client disconnect right after first chunk
+          reply.raw.destroyed = true;
+          return true;
+        }),
+        end: vi.fn(),
+        once: vi.fn(),
+        off: vi.fn(),
+      },
+    };
+    const authContext = {
+      userId: 'u1',
+      roles: ['admin'],
+      scopes: [],
+      provider: 'test' as const,
+      tenantId: 'tenant-1',
+    };
+    const config = {
+      ...makeMockConfig(),
+      authAdapter: { authenticate: vi.fn().mockResolvedValue(authContext) },
+      createDependencies: vi.fn().mockReturnValue({
+        auth: authContext,
+        data: {},
+        audit: { record: vi.fn(async () => {}) },
+      }),
+    };
+    const cap = makeCapability({
+      kind: 'action',
+      name: 'streamDefaultComplete',
+      input: z.object({ prompt: z.string() }),
+      output: z.object({ text: z.string() }),
+      access: { roles: ['admin'] },
+      handler: async () => ({ text: 'ok' }),
+    });
+    const streamHandler = vi.fn(async function* (ctx: { signal?: AbortSignal }) {
+      observedSignal = ctx.signal;
+      yield { type: 'token', content: 'first' };
+      yield { type: 'token', content: 'second-skipped-write' };
+      completedAfterYield = true;
+    });
+    const app = makeMockApp();
+    registerStreamingRoute(app as any, cap, config as any, streamHandler as any);
+    const handler = app.post.mock.calls[0]?.[1];
+
+    await handler(
+      { headers: { authorization: 'Bearer t' }, body: { prompt: 'hi' }, ip: '127.0.0.1' },
+      reply,
+    );
+
+    expect(written).toHaveLength(1);
+    expect(observedSignal).toBeUndefined();
+    expect(completedAfterYield).toBe(true);
+  });
+
+  it('aborts ctx.signal and closes upstream async iterator on disconnect when abortOnDisconnect is true', async () => {
     const closeListeners: Array<() => void> = [];
     const written: string[] = [];
     let observedSignal: AbortSignal | undefined;
     let cleanedUp = false;
+    let ranSecondYield = false;
 
     const reply = {
       raw: {
@@ -380,13 +447,16 @@ describe('registerStreamingRoute', () => {
       observedSignal = ctx.signal;
       try {
         yield { type: 'token', content: 'first' };
+        ranSecondYield = true;
         yield { type: 'token', content: 'second-should-not-write' };
       } finally {
         cleanedUp = true;
       }
     });
     const app = makeMockApp();
-    registerStreamingRoute(app as any, cap, config as any, streamHandler as any);
+    registerStreamingRoute(app as any, cap, config as any, streamHandler as any, {
+      abortOnDisconnect: true,
+    });
     const handler = app.post.mock.calls[0]?.[1];
 
     await handler(
@@ -396,6 +466,7 @@ describe('registerStreamingRoute', () => {
 
     expect(written).toHaveLength(1);
     expect(observedSignal?.aborted).toBe(true);
+    expect(ranSecondYield).toBe(false);
     expect(cleanedUp).toBe(true);
   });
 });

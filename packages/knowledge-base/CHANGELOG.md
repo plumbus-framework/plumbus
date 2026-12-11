@@ -4,9 +4,9 @@
 
 Memory bounds for `documentCollection`. No peer range changes.
 
-### Fixed
+### Added
 
-- **Bounded document loading.** Added `maxFiles` (default 500), `maxTotalBytes` (default 10 MiB), optional `ttlMs`, bounded read concurrency, and warning logs when caps truncate loaded documents.
+- **Opt-in document collection bounds & TTL.** Added optional `maxFiles`, `maxTotalBytes` (both unbounded by default), and `ttlMs` to `documentCollection()`, plus bounded file read concurrency and warning logs when configured caps truncate loaded documents.
 
 ## 0.3.0 — Stabilization compatibility family
 

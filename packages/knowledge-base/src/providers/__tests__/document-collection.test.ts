@@ -34,7 +34,7 @@ describe('documentCollection', () => {
     expect(block).toContain('cached body');
   });
 
-  it('enforces maxFiles and maxTotalBytes caps and refreshes after ttlMs', async () => {
+  it('loads all files unbounded by default and enforces opt-in maxFiles / maxTotalBytes caps', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'kb-docs-bounds-'));
     await writeFile(join(dir, 'a.md'), 'alpha body', 'utf8');
     await writeFile(join(dir, 'b.md'), 'beta body', 'utf8');
@@ -42,6 +42,13 @@ describe('documentCollection', () => {
 
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
+      const unbounded = documentCollection({ root: dir });
+      const allBlock = await unbounded.getBlock(ctx, {});
+      expect(allBlock).toContain('alpha body');
+      expect(allBlock).toContain('beta body');
+      expect(allBlock).toContain('gamma body');
+      expect(warnSpy).not.toHaveBeenCalled();
+
       const cappedFiles = documentCollection({ root: dir, maxFiles: 1 });
       const block1 = await cappedFiles.getBlock(ctx, {});
       const presentCount = ['alpha body', 'beta body', 'gamma body'].filter((t) =>

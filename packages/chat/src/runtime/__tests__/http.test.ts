@@ -646,4 +646,117 @@ describe('registerChatRoutes', () => {
     expect(row?.status).toBe('expired');
     await app.close();
   });
+
+  it('keeps SSE turns running on client disconnect by default and aborts when abortOnDisconnect is true', async () => {
+    const http = await import('node:http');
+
+    async function runDisconnectCase(abortOnDisconnect?: boolean): Promise<boolean> {
+      const app = Fastify();
+      let signalAborted = false;
+      let streamStartedResolve!: () => void;
+      const streamStarted = new Promise<void>((resolve) => {
+        streamStartedResolve = resolve;
+      });
+      let releaseStream!: () => void;
+      const streamDone = new Promise<void>((resolve) => {
+        releaseStream = resolve;
+      });
+
+      const chat = defineChat({
+        name: 'streamDisconnect',
+        access: {},
+        streaming: true,
+        instructions: ['help'],
+      });
+      const sharedCtx = createTestContext({
+        auth: { userId: 'u1', roles: ['user'], scopes: [], provider: 'test' },
+        ai: {
+          ...mockAI({ generate: inScopeResponse }),
+          async *streamGenerate(params: { signal?: AbortSignal }) {
+            params.signal?.addEventListener('abort', () => {
+              signalAborted = true;
+              releaseStream();
+            });
+            yield { type: 'delta' as const, text: 'hello' };
+            streamStartedResolve();
+            await streamDone;
+            yield {
+              type: 'done' as const,
+              data: inScopeResponse,
+              usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+            };
+          },
+        } as never,
+      });
+      const sessionId = '00000000-0000-4000-8000-000000000080';
+      const now = sharedCtx.time.now();
+      await chatSessionRepo(sharedCtx).create({
+        id: sessionId,
+        chatName: 'streamDisconnect',
+        userId: 'u1',
+        audience: 'user',
+        locale: 'en',
+        startedAt: now,
+        lastTurnAt: now,
+        status: 'active',
+        behavioralState: {},
+        summaryTurnCount: 0,
+      });
+
+      registerChatRoutes(
+        app,
+        {
+          authAdapter: {
+            authenticate: async () => ({
+              userId: 'u1',
+              roles: ['user'],
+              scopes: [],
+              provider: 'test',
+            }),
+          },
+          createDependencies: () => depsFromContext(sharedCtx),
+        } as never,
+        [chat],
+        abortOnDisconnect !== undefined ? { abortOnDisconnect } : undefined,
+      );
+
+      const address = await app.listen({ port: 0, host: '127.0.0.1' });
+      const url = new URL('/chat/streamDisconnect/turn', address);
+      try {
+        const req = http.request({
+          hostname: url.hostname,
+          port: url.port,
+          path: url.pathname,
+          method: 'POST',
+          headers: {
+            authorization: 'Bearer test',
+            'content-type': 'application/json',
+          },
+        });
+        req.on('error', () => {
+          // Expected when client destroys the socket
+        });
+        req.write(
+          JSON.stringify({
+            sessionId,
+            userMessage: 'hi',
+            audience: 'user',
+            locale: 'en',
+          }),
+        );
+        req.end();
+
+        await streamStarted;
+        req.destroy();
+        await new Promise((r) => setTimeout(r, 40));
+        return signalAborted;
+      } finally {
+        releaseStream();
+        await app.close();
+      }
+    }
+
+    expect(await runDisconnectCase(undefined)).toBe(false);
+    expect(await runDisconnectCase(true)).toBe(true);
+  });
 });

@@ -78,11 +78,13 @@ describe('app.config.js loading', () => {
         env: {
           DATABASE_POOL_SIZE: '7',
           DATABASE_POOL_ENFORCE: 'false',
+          DATABASE_POOL_IDLE_TIMEOUT_SEC: '0',
         },
       },
       root,
       { javascriptOnly: true },
     );
     expect(disabledEnforce.database.poolEnforce).toBe(false);
+    expect(disabledEnforce.database.poolIdleTimeoutSec).toBe(0);
   });
 });

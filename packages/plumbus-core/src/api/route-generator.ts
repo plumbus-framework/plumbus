@@ -51,6 +51,12 @@ export interface RouteGeneratorConfig {
   supportedLocales?: string[];
   /** Called when a capability execution fails */
   onCapabilityError?: (info: CapabilityErrorInfo) => void | Promise<void>;
+  /**
+   * Opt-in (default `false`): when `true`, SSE streaming routes registered via
+   * `registerStreamingRoute()` set `ctx.signal` to a disconnect signal and close
+   * the upstream async iterator if the client disconnects mid-stream.
+   */
+  abortOnDisconnect?: boolean;
 }
 
 /**
@@ -218,6 +224,15 @@ export function registerAllRoutes(
   }
 }
 
+export interface StreamingRouteOptions {
+  /**
+   * Opt-in (default `false`): when `true`, sets `ctx.signal` to a disconnect
+   * signal and closes the upstream async iterator if the client disconnects.
+   * Overrides `config.abortOnDisconnect` when supplied.
+   */
+  abortOnDisconnect?: boolean;
+}
+
 /**
  * Register a streaming SSE endpoint for a capability.
  * The callback receives an ExecutionContext and input, and should yield AIStreamEvents
@@ -233,6 +248,7 @@ export function registerStreamingRoute(
     ctx: ExecutionContext,
     input: Record<string, unknown>,
   ) => AsyncIterable<import('../types/context.js').AIStreamEvent>,
+  options?: StreamingRouteOptions,
 ): void {
   const path = `/api/${capability.domain}/${toKebabCase(capability.name)}/stream`;
 
@@ -345,25 +361,35 @@ export function registerStreamingRoute(
       Connection: 'keep-alive',
     });
 
-    const disconnectController = new AbortController();
+    const abortOnDisconnect = (options?.abortOnDisconnect ?? config.abortOnDisconnect) === true;
+    const disconnectController = abortOnDisconnect ? new AbortController() : undefined;
     let disconnected = false;
     const onDisconnect = () => {
       if (!reply.raw.writableFinished) {
         disconnected = true;
-        disconnectController.abort(new Error('Client disconnected'));
+        disconnectController?.abort(new Error('Client disconnected'));
       }
     };
-    request.raw?.once?.('aborted', onDisconnect);
-    reply.raw?.once?.('close', onDisconnect);
-    ctx.signal = disconnectController.signal;
+    if (abortOnDisconnect) {
+      request.raw?.once?.('aborted', onDisconnect);
+      reply.raw?.once?.('close', onDisconnect);
+      ctx.signal = disconnectController?.signal;
+    }
 
     const iterable = streamHandler(ctx, parsed.data as Record<string, unknown>);
     const iterator = iterable[Symbol.asyncIterator]();
     try {
-      while (!disconnected && !reply.raw.destroyed && !reply.raw.writableEnded) {
-        const next = await iterator.next();
-        if (next.done || disconnected || reply.raw.destroyed || reply.raw.writableEnded) {
+      while (true) {
+        if (abortOnDisconnect && (disconnected || reply.raw.destroyed || reply.raw.writableEnded)) {
           break;
+        }
+        const next = await iterator.next();
+        if (next.done) {
+          break;
+        }
+        if (disconnected || reply.raw.destroyed || reply.raw.writableEnded) {
+          if (abortOnDisconnect) break;
+          continue;
         }
         const ok = reply.raw.write(`data: ${JSON.stringify(next.value)}\n\n`);
         if (ok === false && typeof reply.raw.once === 'function') {
@@ -386,9 +412,11 @@ export function registerStreamingRoute(
         reply.raw.write(`data: ${JSON.stringify(payload)}\n\n`);
       }
     } finally {
-      request.raw?.off?.('aborted', onDisconnect);
-      reply.raw?.off?.('close', onDisconnect);
-      await iterator.return?.().catch(() => {});
+      if (abortOnDisconnect) {
+        request.raw?.off?.('aborted', onDisconnect);
+        reply.raw?.off?.('close', onDisconnect);
+        await iterator.return?.().catch(() => {});
+      }
       if (!reply.raw.destroyed && !reply.raw.writableEnded) {
         reply.raw.end();
       }

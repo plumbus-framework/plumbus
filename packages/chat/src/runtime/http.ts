@@ -94,10 +94,9 @@ export interface RegisterChatRoutesOpts {
   /** D3 — injected authenticator; when absent a default is derived from routeConfig.authAdapter. */
   authenticator?: ChatRequestAuthenticator;
   /**
-   * When true (default for streaming SSE turns), abort in-flight LLM generation
-   * if the client disconnects. Set to false to let streaming turns finish after
-   * disconnect. Non-streaming JSON turns and `/confirm` executions are never
-   * aborted on client disconnect.
+   * Opt-in (default `false`): when `true`, abort in-flight streaming SSE `/turn`
+   * LLM generation if the client disconnects. Non-streaming JSON turns and
+   * `/confirm` executions are never aborted on client disconnect.
    */
   abortOnDisconnect?: boolean;
   /** D1 — conversation store; when present the /confirm route + C5 pre-turn pending check are enabled. */
@@ -402,7 +401,7 @@ export function registerChatRoutes(
         return;
       }
 
-      const abortOnDisconnect = streaming && opts?.abortOnDisconnect !== false;
+      const abortOnDisconnect = streaming && opts?.abortOnDisconnect === true;
       const disconnectController = abortOnDisconnect ? new AbortController() : undefined;
       const onDisconnect = () => {
         if (!reply.raw.writableFinished) {

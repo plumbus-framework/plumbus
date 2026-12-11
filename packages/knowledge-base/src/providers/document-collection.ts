@@ -12,8 +12,6 @@ interface ParsedDoc {
   scope?: KnowledgeScope;
 }
 
-const DEFAULT_MAX_FILES = 500;
-const DEFAULT_MAX_TOTAL_BYTES = 10 * 1024 * 1024;
 const READ_CONCURRENCY = 16;
 
 export function documentCollection(opts: {
@@ -23,16 +21,20 @@ export function documentCollection(opts: {
     metadata?: Record<string, unknown>;
   };
   ranker?: (blocks: ScoredBlock[], scope: KnowledgeScope) => ScoredBlock[];
-  /** Maximum markdown files loaded from `root` (default: 500). */
+  /** Optional maximum markdown files loaded from `root` (default: unbounded). */
   maxFiles?: number;
-  /** Maximum total UTF-8 bytes cached across all loaded documents (default: 10 MiB). */
+  /** Optional maximum total UTF-8 bytes cached across all loaded documents (default: unbounded). */
   maxTotalBytes?: number;
   /** Optional cache TTL in ms; when set, reloads from disk after expiry. */
   ttlMs?: number;
 }): KnowledgeProvider {
   const factoryRanker = opts.ranker;
-  const maxFiles = Math.max(1, Math.floor(opts.maxFiles ?? DEFAULT_MAX_FILES));
-  const maxTotalBytes = Math.max(1, Math.floor(opts.maxTotalBytes ?? DEFAULT_MAX_TOTAL_BYTES));
+  const maxFiles =
+    opts.maxFiles !== undefined ? Math.max(1, Math.floor(opts.maxFiles)) : Number.POSITIVE_INFINITY;
+  const maxTotalBytes =
+    opts.maxTotalBytes !== undefined
+      ? Math.max(1, Math.floor(opts.maxTotalBytes))
+      : Number.POSITIVE_INFINITY;
   const ttlMs = opts.ttlMs;
   let loadPromise: Promise<ParsedDoc[]> | null = null;
   let cachedDocs: ParsedDoc[] | null = null;
@@ -44,12 +46,15 @@ export function documentCollection(opts: {
       loadPromise = (async () => {
         try {
           const allFiles = await listMarkdownFiles(opts.root);
-          if (allFiles.length > maxFiles) {
-            console.warn(
-              `[plumbus:knowledge-base] documentCollection("${opts.root}") truncated to maxFiles=${maxFiles} (${allFiles.length} markdown files found). Raise maxFiles if needed.`,
-            );
-          }
-          const files = allFiles.slice(0, maxFiles);
+          const files =
+            Number.isFinite(maxFiles) && allFiles.length > maxFiles
+              ? (() => {
+                  console.warn(
+                    `[plumbus:knowledge-base] documentCollection("${opts.root}") truncated to maxFiles=${maxFiles} (${allFiles.length} markdown files found). Raise maxFiles if needed.`,
+                  );
+                  return allFiles.slice(0, maxFiles);
+                })()
+              : allFiles;
           const rawDocs: string[] = [];
           for (let i = 0; i < files.length; i += READ_CONCURRENCY) {
             const batch = files.slice(i, i + READ_CONCURRENCY);

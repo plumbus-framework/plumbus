@@ -79,7 +79,7 @@ export function postgresConnectionOptions(
     enforcePool &&
     typeof config.poolIdleTimeoutSec === 'number' &&
     Number.isFinite(config.poolIdleTimeoutSec) &&
-    config.poolIdleTimeoutSec > 0
+    config.poolIdleTimeoutSec >= 0
       ? Math.floor(config.poolIdleTimeoutSec)
       : undefined;
   const connectTimeout =

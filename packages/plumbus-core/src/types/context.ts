@@ -781,11 +781,12 @@ export interface ExecutionContext {
   step?: string;
   flowId?: string;
   /**
-   * Aborted when the current flow step is cancelled (by `flows.cancel`) or
-   * when the worker loses its lease on the execution. Capability handlers
-   * should check `ctx.signal?.aborted` in long-running loops and pass the
-   * signal to AI/HTTP calls (most AI helpers default `signal` to `ctx.signal`
-   * automatically). Undefined outside a flow step.
+   * Aborted when the current flow step is cancelled (by `flows.cancel`), when
+   * the worker loses its lease on the execution, or when an SSE streaming route
+   * is registered with `abortOnDisconnect: true` and the client disconnects.
+   * Capability handlers should check `ctx.signal?.aborted` in long-running loops
+   * and pass the signal to AI/HTTP calls (most AI helpers default `signal` to
+   * `ctx.signal` automatically). Undefined otherwise.
    */
   signal?: AbortSignal;
   /**

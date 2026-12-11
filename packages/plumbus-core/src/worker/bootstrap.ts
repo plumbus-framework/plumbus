@@ -429,16 +429,23 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
   };
   const scheduler = enableScheduler ? createFlowScheduler(schedulerConfig) : null;
   let flowRunnerTimer: ReturnType<typeof setInterval> | null = null;
-  let flowCycleInFlight: Promise<void> | null = null;
+  let flowClaimInProgress = false;
+  const inFlightFlowCycles = new Set<Promise<void>>();
   let stopping = false;
 
   async function runFlowCycle(): Promise<void> {
-    if (!enableFlowRunner || stopping || flowCycleInFlight) return;
+    if (!enableFlowRunner || stopping || flowClaimInProgress) return;
+    flowClaimInProgress = true;
     const cycle = (async () => {
       try {
-        await sweepFailedFlows(db);
-        if (stopping) return;
-        const claimed = await flowEngine.claimNext();
+        let claimed: Awaited<ReturnType<typeof flowEngine.claimNext>>;
+        try {
+          await sweepFailedFlows(db);
+          if (stopping) return;
+          claimed = await flowEngine.claimNext();
+        } finally {
+          flowClaimInProgress = false;
+        }
         if (claimed.length === 0) return;
 
         const systemAuth = {
@@ -522,12 +529,14 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
         }
       } catch (err) {
         logger.error('Flow claim cycle failed', describeError(err));
-      } finally {
-        flowCycleInFlight = null;
       }
     })();
-    flowCycleInFlight = cycle;
-    await cycle;
+    inFlightFlowCycles.add(cycle);
+    try {
+      await cycle;
+    } finally {
+      inFlightFlowCycles.delete(cycle);
+    }
   }
 
   function buildFlowRunnerContext(
@@ -748,14 +757,14 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
         clearInterval(flowRunnerTimer);
         flowRunnerTimer = null;
       }
-      if (flowCycleInFlight) {
+      if (inFlightFlowCycles.size > 0) {
         const stopTimeoutMs =
           poolConfig.flowStopTimeoutMs ?? poolConfig.config.queue?.shutdownTimeoutMs ?? 10_000;
         let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
         let timedOut = false;
         try {
           await Promise.race([
-            flowCycleInFlight,
+            Promise.allSettled([...inFlightFlowCycles]).then(() => undefined),
             new Promise<void>((resolve) => {
               timeoutHandle = setTimeout(() => {
                 timedOut = true;

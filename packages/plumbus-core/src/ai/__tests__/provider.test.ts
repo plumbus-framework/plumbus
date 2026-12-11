@@ -1861,5 +1861,55 @@ describe('AI Provider Adapters', () => {
 
       vi.unstubAllGlobals();
     });
+
+    it('keeps the retry backoff timer referenced so standalone scripts complete retries', async () => {
+      const unrefSpy = vi.fn();
+      const origSetTimeout = globalThis.setTimeout;
+      const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
+        fn: (...args: unknown[]) => void,
+        delay?: number,
+        ...args: unknown[]
+      ) => {
+        const handle = origSetTimeout(fn, delay, ...args);
+        vi.spyOn(handle, 'unref').mockImplementation(() => {
+          unrefSpy();
+          return handle;
+        });
+        return handle;
+      }) as typeof setTimeout);
+
+      const mockFetch = vi
+        .fn()
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 429,
+          statusText: 'Too Many Requests',
+          headers: {
+            get: (name: string) => (name.toLowerCase() === 'retry-after' ? '0' : null),
+          },
+          text: async () => 'rate limited',
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            choices: [{ message: { content: 'recovered' }, finish_reason: 'stop' }],
+            model: 'gpt-4o',
+            usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 },
+          }),
+        });
+      vi.stubGlobal('fetch', mockFetch);
+
+      try {
+        const adapter = createOpenAIAdapter({ apiKey: 'sk-test' });
+        const result = await adapter.complete({ prompt: 'Say hello' });
+        expect(result.content).toBe('recovered');
+        expect(mockFetch).toHaveBeenCalledTimes(2);
+        expect(unrefSpy).not.toHaveBeenCalled();
+      } finally {
+        setTimeoutSpy.mockRestore();
+        vi.unstubAllGlobals();
+      }
+    });
   });
 });

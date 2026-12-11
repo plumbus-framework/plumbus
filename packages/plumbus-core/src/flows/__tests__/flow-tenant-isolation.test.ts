@@ -224,6 +224,74 @@ describe('event-driven resume is tenant-scoped', () => {
     await engine.resumeWaitingByEvent('order.approved');
     expect(logger.warn).toHaveBeenCalledTimes(1);
   });
+
+  it('omits SQL limit by default and applies limit only when explicitly provided', async () => {
+    const rows = [
+      waitingRow('lim-1', 'tenant-a'),
+      waitingRow('lim-2', 'tenant-a'),
+      waitingRow('lim-3', 'tenant-a'),
+    ];
+    const waitingQueryLimits: number[] = [];
+    const db = memoryDb(rows);
+    const origSelect = db.select;
+    db.select = vi.fn().mockImplementation((fields?: Record<string, unknown>) => {
+      const isWaitingQuery = fields !== undefined && 'leaseToken' in fields;
+      const chain = origSelect();
+      const origFrom = chain.from;
+      chain.from = vi.fn().mockImplementation(() => {
+        const fromChain = origFrom();
+        const origWhere = fromChain.where;
+        fromChain.where = vi.fn().mockImplementation((where: SQL) => {
+          const result = origWhere(where);
+          return Object.assign(result, {
+            limit: (n: number) => {
+              if (isWaitingQuery) waitingQueryLimits.push(n);
+              return result.then((found: Record<string, unknown>[]) => found.slice(0, n));
+            },
+          });
+        });
+        return fromChain;
+      });
+      return chain;
+    });
+
+    const registry = new FlowRegistry();
+    registry.register(
+      defineFlow({
+        name: 'approval',
+        domain: 'orders',
+        input: z.object({}),
+        steps: [{ name: 'await', type: FlowStepType.Wait, event: 'order.approved' }],
+      }),
+    );
+    const engine = createFlowEngine({
+      db,
+      registry,
+      stepDeps: { executeCapability: vi.fn(), evaluateCondition: () => true },
+    });
+
+    const resumedAll = await engine.resumeWaitingByEvent(
+      'order.approved',
+      {},
+      { tenantId: 'tenant-a' },
+    );
+    expect(resumedAll).toEqual(['lim-1', 'lim-2', 'lim-3']);
+    expect(waitingQueryLimits).toEqual([]);
+
+    // Reset rows back to waiting and pass explicit limit
+    for (const row of rows) {
+      row.status = FlowStatus.Waiting;
+      row.waitingForEvent = 'order.approved';
+    }
+    const resumedLimited = await engine.resumeWaitingByEvent(
+      'order.approved',
+      {},
+      { tenantId: 'tenant-a' },
+      { limit: 2 },
+    );
+    expect(resumedLimited).toEqual(['lim-1', 'lim-2']);
+    expect(waitingQueryLimits).toEqual([2]);
+  });
 });
 
 describe('ctx.flows resume/cancel/status authorization', () => {

@@ -67,6 +67,29 @@ describe('readChatStream', () => {
     expect(cancelSpy).toHaveBeenCalledTimes(1);
     expect(body.locked).toBe(false);
   });
+
+  it('allows a large network chunk containing multiple small complete frames', async () => {
+    const eventsPayload = Array.from(
+      { length: 10 },
+      (_, i) => `data: ${JSON.stringify({ type: 'message.delta', text: `chunk-${i}` })}\n\n`,
+    ).join('');
+    // Combined chunk exceeds maxBufferChars, but each individual frame fits
+    expect(eventsPayload.length).toBeGreaterThan(128);
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(eventsPayload));
+        controller.close();
+      },
+    });
+    const res = new Response(body);
+    const received: string[] = [];
+    for await (const evt of readChatStream(res, { maxBufferChars: 128 })) {
+      if (evt.type === 'message.delta') received.push(evt.text);
+    }
+    expect(received).toHaveLength(10);
+    expect(received[0]).toBe('chunk-0');
+    expect(received[9]).toBe('chunk-9');
+  });
 });
 
 describe('useChat', () => {
@@ -494,7 +517,9 @@ describe('useChat', () => {
     let renderCount = 0;
     const frames: string[] = [];
     for (let i = 0; i < 60; i++) {
-      frames.push(`data: ${JSON.stringify({ type: 'notice', code: `n.${i}`, message: `Notice ${i}` })}\n\n`);
+      frames.push(
+        `data: ${JSON.stringify({ type: 'notice', code: `n.${i}`, message: `Notice ${i}` })}\n\n`,
+      );
     }
     for (let i = 0; i < 20; i++) {
       frames.push(`data: ${JSON.stringify({ type: 'message.delta', text: 'a' })}\n\n`);

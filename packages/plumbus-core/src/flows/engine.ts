@@ -1061,8 +1061,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
         { eventType },
       );
     }
-    const maxBatch = Math.max(1, Math.floor(options?.limit ?? 1_000));
-    const waiting = await db
+    const baseQuery = db
       .select({ id: flowExecutionsTable.id, leaseToken: flowExecutionsTable.leaseToken })
       .from(flowExecutionsTable)
       .where(
@@ -1071,8 +1070,11 @@ export function createFlowEngine(config: FlowEngineConfig) {
           eq(flowExecutionsTable.waitingForEvent, eventType),
           scope ? tenantPredicate(scope.tenantId) : undefined,
         ),
-      )
-      .limit(maxBatch);
+      );
+    const waiting =
+      options?.limit !== undefined
+        ? await baseQuery.limit(Math.max(1, Math.floor(options.limit)))
+        : await baseQuery;
     const resumed: string[] = [];
     for (const row of waiting) {
       try {

@@ -313,7 +313,7 @@ registerChatRoutes(app, routeConfig, [helpChat, billingChat], opts);
 | `authenticator` | Replace the default credential resolution (Authorization header, then cookies). |
 | `externalBaseUrl` + `csrfSecret` | Set both to enable exact-Origin and session-bound CSRF enforcement on cookie-authenticated writes. With `authCookieNames` set and either one missing, cookie-authenticated `/turn` and `/confirm` are **not** checked for Origin or CSRF; registration logs a warning (chat 0.3.2+). |
 | `requireBrowserSecurity` | Default `false`. Set `true` to make cookie auth (`authCookieNames`) without both `csrfSecret` and `externalBaseUrl` a registration error instead of a warning. Recommended for every browser deployment that authenticates by cookie. |
-| `abortOnDisconnect` | Default `true` for SSE streaming `/turn` routes (chat 0.3.5+). Aborts in-flight LLM generation when the client disconnects. Set `false` to let streaming turns finish after disconnect. Non-streaming JSON `/turn` and `/confirm` routes are never aborted on client disconnect. |
+| `abortOnDisconnect` | Default `false` (chat 0.3.5+). Set `true` to abort in-flight SSE streaming `/turn` LLM generation when the client disconnects. Non-streaming JSON `/turn` and `/confirm` routes are never aborted on client disconnect. |
 
 ## Examples
 

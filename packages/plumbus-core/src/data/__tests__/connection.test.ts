@@ -103,5 +103,13 @@ describe('postgresConnectionOptions TLS handling', () => {
     expect(withTimeouts.max).toBe(25);
     expect(withTimeouts.idle_timeout).toBe(20);
     expect(withTimeouts.connect_timeout).toBe(15);
+
+    const withZeroIdleTimeout = postgresConnectionOptions({
+      ...base,
+      poolSize: 25,
+      poolEnforce: true,
+      poolIdleTimeoutSec: 0,
+    });
+    expect(withZeroIdleTimeout.idle_timeout).toBe(0);
   });
 });

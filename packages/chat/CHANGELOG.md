@@ -7,7 +7,7 @@ Memory, timer, and query performance fixes. No database migration and no peer ra
 ### Fixed
 
 - **Eliminated per-turn timer leaks** with disposable `createTurnTimeout()`, forwarded abort signals to context resolvers, and skipped non-streaming fallback LLM calls after an abort.
-- **Streaming disconnect teardown.** Aborts streaming SSE `/turn` generation on client disconnect (opt-out via `abortOnDisconnect: false`) while never aborting non-streaming turns or side-effecting `/confirm` executions on disconnect.
+- **Opt-in streaming disconnect teardown (`abortOnDisconnect`).** Pass `abortOnDisconnect: true` to `registerChatRoutes()` to abort in-flight streaming SSE `/turn` LLM generation when the client disconnects (defaults to `false` to preserve existing background-completion behavior). Non-streaming turns and side-effecting `/confirm` executions are never aborted on disconnect.
 - **Bounded database hydration.** Used `count()` for turn counts, projected/date-filtered budget queries, skipped full `listTurns` when summarization is disabled, bounded recent user session queries, pruned expired cooldown entries, and healed legacy inflated `summaryTurnCount` values in `maybeSummarize()`.
 
 ## 0.3.4 — 2026-11-16

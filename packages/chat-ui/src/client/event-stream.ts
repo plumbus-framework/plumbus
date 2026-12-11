@@ -26,17 +26,20 @@ export async function* readChatStream(
         break;
       }
       buffer += decoder.decode(value, { stream: true });
-      if (buffer.length > maxBufferChars) {
-        throw new Error(`Chat SSE frame exceeded maximum buffer size (${maxBufferChars} chars)`);
-      }
       const parts = buffer.split('\n\n');
       buffer = parts.pop() ?? '';
       for (const part of parts) {
+        if (part.length > maxBufferChars) {
+          throw new Error(`Chat SSE frame exceeded maximum buffer size (${maxBufferChars} chars)`);
+        }
         const line = part.split('\n').find((l) => l.startsWith('data: '));
         if (!line) continue;
         const json = line.slice(6);
         if (!json.trim()) continue;
         yield JSON.parse(json) as ChatEvent;
+      }
+      if (buffer.length > maxBufferChars) {
+        throw new Error(`Chat SSE frame exceeded maximum buffer size (${maxBufferChars} chars)`);
       }
     }
   } finally {
