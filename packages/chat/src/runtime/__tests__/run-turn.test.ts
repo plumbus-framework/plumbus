@@ -1,3 +1,4 @@
+import { vi } from 'vitest';
 import { describe, expect, it, createTestContext, mockAI } from '@plumbus/core/testing';
 import { defineCapability } from '@plumbus/core';
 import { z } from '@plumbus/core/zod';
@@ -948,5 +949,64 @@ describe('runChatTurn — confirmation proposal', () => {
       .filter((n) => n.type === 'notice' && n.code === 'chat.tool_arguments_invalid');
     expect(notices).toHaveLength(1);
     expect(await ctx.data.ChatPendingAction?.findMany({ sessionId: session.id })).toEqual([]);
+  });
+
+  it('retains existing session.summaryText in the system prompt on turns where re-summarization does not fire', async () => {
+    let capturedSystemPrompt = '';
+    const baseAi = mockAI({ generate: inScopeResponse });
+    const generateWithUsageSpy = vi.fn(baseAi.generateWithUsage.bind(baseAi));
+    const ctx = createTestContext({
+      ai: {
+        ...baseAi,
+        generateWithUsage: generateWithUsageSpy,
+        streamGenerate(params: { input?: { systemPrompt?: string } }) {
+          capturedSystemPrompt = params.input?.systemPrompt ?? '';
+          return baseAi.streamGenerate(params as never);
+        },
+      } as never,
+    });
+    const chat = defineChat({
+      name: 'test',
+      access: {},
+      streaming: false,
+      instructions: ['Be helpful'],
+      history: {
+        includeLastTurns: 4,
+        summarize: { strategy: 'rolling', thresholdTurns: 6 },
+      },
+    });
+    const session = await newSession(ctx);
+    await ctx.data.ChatSession?.update(session.id, {
+      summaryText: 'Earlier conversation summary about order #42',
+      summaryTurnCount: 4,
+    });
+    // Seed 5 existing turns (only 1 unsummarized turn < thresholdTurns=6, so maybeSummarize returns null)
+    for (let i = 0; i < 5; i++) {
+      await ctx.data.ChatTurn?.create({
+        id: `00000000-0000-4000-8000-00000000050${i}`,
+        sessionId: session.id,
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        content: `turn ${i}`,
+        createdAt: new Date(Date.now() + i * 1000).toISOString(),
+        sources: [],
+        toolsInvoked: [],
+        tokensIn: 1,
+        tokensOut: 1,
+        cost: 0,
+      });
+    }
+
+    for await (const _evt of runChatTurn(ctx, {
+      chatDefinition: chat,
+      sessionId: session.id,
+      userMessage: 'follow up question',
+      audience: 'user',
+      locale: 'en',
+    })) {
+      // drain
+    }
+
+    expect(generateWithUsageSpy).not.toHaveBeenCalled();
+    expect(capturedSystemPrompt).toContain('Earlier conversation summary about order #42');
   });
 });

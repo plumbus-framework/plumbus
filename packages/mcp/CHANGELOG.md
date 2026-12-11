@@ -7,7 +7,7 @@ Memory-safety and HTTP transport improvements. No database migration and no peer
 ### Fixed
 
 - **Eliminated `taskAbortRegistry` leak on queued jobs** and enforced per-session task capacity without evicting active in-process task bindings (tasks in `taskAbortRegistry`; completed or queued-job bindings evicted past 1,000 per session fall back to user + tenant ownership).
-- **Bounded stateful HTTP sessions** (`maxSessions`, default 1,000, returning HTTP 503 when full) with cleanup on session close.
+- **Bounded stateful HTTP sessions** (`maxSessions`, default 1,000) with LRU eviction of idle sessions (`inFlight === 0`) when full, returning HTTP 503 only when all slots have active in-flight requests/streams, plus cleanup on session close.
 - **Deduplicated stateless HTTP auth checks** per request.
 
 ## 0.7.2 — 2026-12-08

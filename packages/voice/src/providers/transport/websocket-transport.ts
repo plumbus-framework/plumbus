@@ -7,7 +7,7 @@ import type { TransportProvider, TransportProviderSession } from '../base/transp
 export const MAX_WEBSOCKET_MESSAGE_BYTES = 64 * 1024;
 const MAX_CONTROL_BYTES = 16 * 1024;
 const MAX_PENDING_BYTES = 256 * 1024;
-const MAX_OUTBOUND_BUFFER_BYTES = 1024 * 1024;
+const MAX_OUTBOUND_BUFFER_BYTES = 8 * 1024 * 1024;
 const WS_READY_STATE_OPEN = 1;
 
 const DEFAULT_AUDIO_FORMAT = 'pcm16;rate=16000;channels=1';

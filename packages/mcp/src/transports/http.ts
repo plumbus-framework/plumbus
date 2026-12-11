@@ -172,16 +172,32 @@ export async function registerMcpOnFastify(
     session.idleTimer.unref?.();
   };
 
-  /** Track a request against its session so idle expiry never cuts an open stream. */
+  /** Track a request against its session so idle expiry and capacity eviction never cut an open stream. */
   const trackRequest = (session: McpHttpSession, reply: FastifyReply): void => {
-    if (sessionIdleTimeoutMs === undefined) return;
     session.inFlight++;
     if (session.idleTimer) clearTimeout(session.idleTimer);
     session.idleTimer = undefined;
     reply.raw.once('close', () => {
-      session.inFlight--;
+      session.inFlight = Math.max(0, session.inFlight - 1);
       armIdleTimer(session);
     });
+  };
+
+  /** Evict the least-recently-used idle session (`inFlight === 0`) when at capacity. */
+  const evictOldestIdleSession = (): boolean => {
+    for (const [id, candidate] of sessions) {
+      if (candidate.inFlight > 0) continue;
+      if (candidate.idleTimer) {
+        clearTimeout(candidate.idleTimer);
+        candidate.idleTimer = undefined;
+      }
+      sessions.delete(id);
+      releaseMcpSessionTasks(id);
+      void candidate.transport.close().catch(() => {});
+      void candidate.server.close().catch(() => {});
+      return true;
+    }
+    return false;
   };
 
   // preClose: open SSE streams would otherwise keep `app.close()` waiting.
@@ -264,6 +280,9 @@ export async function registerMcpOnFastify(
       if (!session || session.principal !== principalKey(auth)) {
         return sendJsonRpcError(reply, 404, -32001, 'Session not found');
       }
+      // Refresh LRU position so active sessions are evicted after idle ones.
+      sessions.delete(sessionId);
+      sessions.set(sessionId, session);
       trackRequest(session, reply);
       reply.hijack();
       await session.transport.handleRequest(request.raw, reply.raw, request.body);
@@ -274,7 +293,7 @@ export async function registerMcpOnFastify(
       return sendJsonRpcError(reply, 400, -32000, 'Bad Request: No valid session ID provided');
     }
 
-    if (sessions.size >= maxSessions) {
+    if (sessions.size >= maxSessions && !evictOldestIdleSession()) {
       return sendJsonRpcError(reply, 503, -32000, 'Too many active MCP sessions');
     }
 

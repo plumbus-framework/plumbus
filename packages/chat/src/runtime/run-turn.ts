@@ -395,7 +395,7 @@ export async function* runChatTurn(
         scopeDescription: policy.scope?.description,
         resolvedContext: resolved,
         allowedSourceHandles: [...(guardState.resolvedSources ?? [])],
-        summary: summaryResult?.summary,
+        summary: summaryResult?.summary ?? session.summaryText ?? undefined,
       });
       trace?.recordPrompt(systemPrompt);
 
