@@ -74,6 +74,13 @@ export function registerCapabilityRoute(
 
   const method = capability.kind === 'query' ? 'GET' : 'POST';
   const path = `/api/${capability.domain}/${toKebabCase(capability.name)}`;
+  const bypassTenantScope = capability.access?.tenantScoped === false;
+  const canonicalName = getCanonicalCapabilityName(capability);
+  const defaultLocale = config.defaultLocale ?? 'en';
+  const localeOptions: ResolveRequestLocaleOptions = {
+    defaultLocale,
+    supportedLocales: config.supportedLocales ?? [defaultLocale],
+  };
 
   const handler = async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
     const requestId = resolveRequestCorrelationId(request.headers);
@@ -133,19 +140,14 @@ export function registerCapabilityRoute(
     }
 
     // 2. Build execution context
-    const bypassTenantScope = capability.access?.tenantScoped === false;
-    const locale = resolveRequestLocale(request.headers, {
-      defaultLocale: config.defaultLocale ?? 'en',
-      supportedLocales: config.supportedLocales ?? [config.defaultLocale ?? 'en'],
-    });
+    const locale = resolveRequestLocale(request.headers, localeOptions);
     const deps = config.createDependencies(authContext, { bypassTenantScope, locale });
-    deps.correlationId = resolveRequestCorrelationId(request.headers);
+    deps.correlationId = requestId;
     deps.request = {
       sourceIp: request.ip,
       userAgent: request.headers['user-agent'],
     };
     const ctx: ExecutionContext = createExecutionContext(deps);
-    const canonicalName = getCanonicalCapabilityName(capability);
 
     // 3. Extract input (query params for GET, body for POST)
     const input =
@@ -251,6 +253,14 @@ export function registerStreamingRoute(
   options?: StreamingRouteOptions,
 ): void {
   const path = `/api/${capability.domain}/${toKebabCase(capability.name)}/stream`;
+  const bypassTenantScope = capability.access?.tenantScoped === false;
+  const canonicalName = getCanonicalCapabilityName(capability);
+  const defaultLocale = config.defaultLocale ?? 'en';
+  const localeOptions: ResolveRequestLocaleOptions = {
+    defaultLocale,
+    supportedLocales: config.supportedLocales ?? [defaultLocale],
+  };
+  const abortOnDisconnect = (options?.abortOnDisconnect ?? config.abortOnDisconnect) === true;
 
   app.post(path, async (request: FastifyRequest, reply: FastifyReply) => {
     const requestId = resolveRequestCorrelationId(request.headers);
@@ -310,19 +320,14 @@ export function registerStreamingRoute(
     }
 
     // 2. Build context
-    const bypassTenantScope = capability.access?.tenantScoped === false;
-    const locale = resolveRequestLocale(request.headers, {
-      defaultLocale: config.defaultLocale ?? 'en',
-      supportedLocales: config.supportedLocales ?? [config.defaultLocale ?? 'en'],
-    });
+    const locale = resolveRequestLocale(request.headers, localeOptions);
     const deps = config.createDependencies(authContext, { bypassTenantScope, locale });
-    deps.correlationId = resolveRequestCorrelationId(request.headers);
+    deps.correlationId = requestId;
     deps.request = {
       sourceIp: request.ip,
       userAgent: request.headers['user-agent'],
     };
     const ctx: ExecutionContext = createExecutionContext(deps);
-    const canonicalName = getCanonicalCapabilityName(capability);
 
     // 3. Extract input
     const input = (request.body ?? {}) as Record<string, unknown>;
@@ -361,7 +366,6 @@ export function registerStreamingRoute(
       Connection: 'keep-alive',
     });
 
-    const abortOnDisconnect = (options?.abortOnDisconnect ?? config.abortOnDisconnect) === true;
     const disconnectController = abortOnDisconnect ? new AbortController() : undefined;
     let disconnected = false;
     const onDisconnect = () => {

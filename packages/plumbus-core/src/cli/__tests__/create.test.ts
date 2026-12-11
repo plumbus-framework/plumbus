@@ -93,6 +93,25 @@ describe('plumbus create', () => {
     expect(files.has('app/capabilities/.gitkeep')).toBe(true);
     expect(files.has('pnpm-workspace.yaml')).toBe(false);
     expect(files.has('backend/package.json')).toBe(false);
+    expect(files.has('.github/workflows/ci.yml')).toBe(false);
+  });
+
+  it('follows consumer dependency policy (no direct zod/vitest, plumbus test, Biome 2.x)', () => {
+    const files = generateProjectStructure('MyApp', {});
+    const pkg = JSON.parse(files.get('package.json') ?? '{}');
+    expect(pkg.scripts.test).toBe('plumbus test');
+    expect(pkg.dependencies['@plumbus/core']).toMatch(/^\^0\.8\./);
+    expect(pkg.dependencies.zod).toBeUndefined();
+    expect(pkg.devDependencies.vitest).toBeUndefined();
+    expect(pkg.devDependencies['@biomejs/biome']).toMatch(/^\^2\./);
+  });
+
+  it('scaffolds .github/workflows/ci.yml when --ci is set', () => {
+    const files = generateProjectStructure('MyApp', { ci: true });
+    const ci = files.get('.github/workflows/ci.yml') ?? '';
+    expect(ci).toContain('cancel-in-progress: true');
+    expect(ci).toContain('pnpm install --frozen-lockfile');
+    expect(ci).toContain('pnpm verify -- --json');
   });
 });
 
@@ -205,5 +224,17 @@ describe('plumbus create --monorepo', () => {
     const files = generateProjectStructure('MyApp', { monorepo: true });
     const gitignore = files.get('.gitignore') ?? '';
     expect(gitignore).toContain('**/.plumbus/generated/');
+  });
+
+  it('scaffolds monorepo backend without direct zod/vitest and supports --ci', () => {
+    const files = generateProjectStructure('MyApp', { monorepo: true, ci: true });
+    const backendPkg = JSON.parse(files.get('backend/package.json') ?? '{}');
+    expect(backendPkg.scripts.test).toBe('plumbus test');
+    expect(backendPkg.dependencies.zod).toBeUndefined();
+    expect(backendPkg.devDependencies.vitest).toBeUndefined();
+    expect(backendPkg.devDependencies['@biomejs/biome']).toMatch(/^\^2\./);
+
+    const ci = files.get('.github/workflows/ci.yml') ?? '';
+    expect(ci).toContain('pnpm --filter "./backend" run verify -- --json');
   });
 });

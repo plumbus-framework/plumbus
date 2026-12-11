@@ -27,6 +27,9 @@ export function createIdempotencyService(db: PostgresJsDatabase): IdempotencySer
     },
 
     async markProcessed(eventId: string, consumerId: string): Promise<void> {
+      // NOTE (0.9.0 / beta): Once `event_idempotency` has a deduplicated UNIQUE index on
+      // (event_id, consumer_id), replace this plain insert + 23505 catch with
+      // `.onConflictDoNothing({ target: [idempotencyTable.eventId, idempotencyTable.consumerId] })`.
       try {
         await db.insert(idempotencyTable).values({
           eventId,

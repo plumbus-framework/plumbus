@@ -140,4 +140,21 @@ describe('discoverResources', () => {
     const result = await discoverResources(root, { strict: ['flows'] });
     expect(result.capabilities).toEqual([]);
   });
+
+  it('discovers many modules concurrently in deterministic sorted file order', async () => {
+    const root = makeTmpDir();
+    const dir = path.join(root, 'app', 'entities');
+    fs.mkdirSync(dir, { recursive: true });
+    const names = Array.from({ length: 16 }, (_, i) => `e${String(i).padStart(2, '0')}`);
+    // Write in reverse order to verify deterministic sorting regardless of creation order
+    for (const name of [...names].reverse()) {
+      fs.writeFileSync(
+        path.join(dir, `${name}.js`),
+        `export const ${name} = { name: ${JSON.stringify(name)}, fields: { id: { type: 'id', options: {} } } };`,
+      );
+    }
+
+    const result = await discoverResources(root);
+    expect(result.entities.map((e) => e.name)).toEqual(names);
+  });
 });
