@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.1 — 2026-12-10
+## 0.3.1 — 2026-12-11
 
 Hot-path validation allocation fix. No peer range changes.
 

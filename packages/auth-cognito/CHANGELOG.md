@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.2 — 2026-12-10
+## 0.3.2 — 2026-12-11
 
 Resource cleanup and pagination bounds. No peer range changes.
 

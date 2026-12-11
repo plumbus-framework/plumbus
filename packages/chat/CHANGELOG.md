@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.5 — 2026-12-10
+## 0.3.5 — 2026-12-11
 
 Memory, timer, and query performance fixes. No database migration and no peer range changes.
 

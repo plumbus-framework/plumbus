@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.2 — 2026-12-10
+## 0.3.2 — 2026-12-11
 
 Memory-safety and connection lifecycle fixes. No peer range changes.
 

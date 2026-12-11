@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.6.3 — 2026-12-10
+## 0.6.3 — 2026-12-11
 
 Memory-safety, audio pipeline, and transport performance fixes. No peer range changes.
 

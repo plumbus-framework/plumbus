@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.1 — 2026-12-10
+## 0.3.1 — 2026-12-11
 
 Memory-safety fix for Stripe Billing Portal configuration caching. No peer range changes.
 

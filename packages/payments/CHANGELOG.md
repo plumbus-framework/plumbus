@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.2 — 2026-12-10
+## 0.3.2 — 2026-12-11
 
 Query throughput and caching improvements. No required database migration and no peer range changes.
 

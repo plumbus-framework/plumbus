@@ -1,6 +1,6 @@
 # @plumbus/ai-bedrock
 
-## 0.3.1 — 2026-12-10
+## 0.3.1 — 2026-12-11
 
 Embedding throughput, pricing refresh, and stream cleanup fixes. No peer range changes.
 

@@ -18,11 +18,11 @@ export interface PostgresConnectionOptions {
   username: string;
   password: string;
   ssl?: boolean;
-  /** Maximum pool size forwarded from `config.database.poolSize`. */
+  /** Maximum pool size forwarded from `config.database.poolSize` when `poolEnforce` is true. */
   max?: number;
-  /** Idle connection timeout in seconds (default 20 when poolSize is configured). */
+  /** Idle connection timeout in seconds (forwarded from `poolIdleTimeoutSec` when `poolEnforce` is true). */
   idle_timeout?: number;
-  /** Connection establish timeout in seconds. */
+  /** Connection establish timeout in seconds (forwarded from `poolConnectTimeoutSec` when `poolEnforce` is true). */
   connect_timeout?: number;
 }
 

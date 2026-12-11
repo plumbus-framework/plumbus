@@ -1,12 +1,12 @@
 # @plumbus/core changelog
 
-## 0.8.9 — 2026-12-10
+## 0.8.9 — 2026-12-11
 
 Performance, memory-safety, and database throughput release. No required database migration and no breaking changes; peer ranges are unchanged.
 
 ### Added
 
-- **Opt-in PostgreSQL pool forwarding (`database.poolEnforce`).** `postgresConnectionOptions()` forwards `poolSize` as `max` (plus optional `poolIdleTimeoutSec` and `poolConnectTimeoutSec`) when `database.poolEnforce: true` is set. `loadConfig()` enables `poolEnforce` automatically whenever `DATABASE_POOL_SIZE` or `DATABASE_POOL_ENFORCE=true` is explicitly configured, preserving postgres.js defaults for existing deployments.
+- **Opt-in PostgreSQL pool forwarding (`database.poolEnforce`).** `postgresConnectionOptions()` forwards `poolSize` as `max` (plus optional `poolIdleTimeoutSec` and `poolConnectTimeoutSec`) only when `database.poolEnforce: true` (`DATABASE_POOL_ENFORCE=true`) is set, preserving postgres.js defaults for existing deployments (even when `DATABASE_POOL_SIZE` is already present in env). Works through both `loadConfig()` and `loadAppConfig()`.
 - **Memory & GC regression test helpers in `@plumbus/core/testing`.** Exported `forceGc`, `assertGarbageCollected`, and `assertBoundedHeapGrowth`, wired to an opt-in `pnpm test:memory` harness.
 - **Optional additive secondary indexes** on `job_executions`, `event_outbox`, `flow_executions`, `audit_records`, and `plumbus_idempotency_key`. Safe to run without migrating first; the next `plumbus migrate generate` emits non-unique `CREATE INDEX` statements (consider applying `CONCURRENTLY` on large tables).
 - **Optional streaming RAG ingest (`insertPerBatch`).** `createRAGPipeline` continues to batch embedding requests and inserts atomically by default, with `insertPerBatch: true` available to stream vector writes per batch.

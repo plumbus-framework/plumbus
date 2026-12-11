@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.1 — 2026-12-10
+## 0.3.1 — 2026-12-11
 
 Memory bounds for `documentCollection`. No peer range changes.
 

@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.9.2 — 2026-12-10
+## 0.9.2 — 2026-12-11
 
 Performance and React lifecycle improvements for generated hooks and i18n. No breaking changes; peer ranges are unchanged.
 

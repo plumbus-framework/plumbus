@@ -92,8 +92,6 @@ function loadDatabaseConfig(
         }
       : { host: 'localhost', port: 5432, database: 'plumbus', user: 'plumbus', password: '' };
 
-  const explicitPoolSize =
-    env.DATABASE_POOL_SIZE !== undefined && env.DATABASE_POOL_SIZE.trim() !== '';
   const poolIdleTimeoutSec = env.DATABASE_POOL_IDLE_TIMEOUT_SEC
     ? parseInt(env.DATABASE_POOL_IDLE_TIMEOUT_SEC, 10)
     : undefined;
@@ -110,7 +108,7 @@ function loadDatabaseConfig(
     ssl: env.DATABASE_SSL === 'true' || environment === 'production',
     sslEnforce: env.DATABASE_SSL_ENFORCE === 'true',
     poolSize: parseInt(env.DATABASE_POOL_SIZE ?? (environment === 'production' ? '20' : '5'), 10),
-    poolEnforce: env.DATABASE_POOL_ENFORCE === 'true' || explicitPoolSize,
+    poolEnforce: env.DATABASE_POOL_ENFORCE === 'true',
     ...(poolIdleTimeoutSec !== undefined && Number.isFinite(poolIdleTimeoutSec)
       ? { poolIdleTimeoutSec }
       : {}),

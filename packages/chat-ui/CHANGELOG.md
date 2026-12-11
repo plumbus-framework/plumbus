@@ -1,12 +1,12 @@
 # Changelog
 
-## 0.3.1 — 2026-12-10
+## 0.3.1 — 2026-12-11
 
 Streaming, React render, and memory improvements. No peer range changes.
 
 ### Fixed
 
-- **Stream teardown & microtask batching.** Added SSE reader cancellation on abort/unmount (without aborting in-flight `/confirm` requests), 1 MiB SSE line buffer cap, microtask event batching, `MAX_CHAT_NOTICES = 50` cap, and `React.memo` around message rows.
+- **Stream teardown & microtask batching.** Added SSE reader cancellation on abort/unmount (with `useChat().cancel()` aborting in-flight `send()` requests while leaving `/confirm` requests unaffected), 1 MiB SSE line buffer cap, microtask event batching, `MAX_CHAT_NOTICES = 50` cap, and `React.memo` around message rows.
 
 ## 0.3.0 — Stabilization compatibility family
 
