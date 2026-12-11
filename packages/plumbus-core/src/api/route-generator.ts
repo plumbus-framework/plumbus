@@ -415,8 +415,8 @@ export function registerStreamingRoute(
       if (abortOnDisconnect) {
         request.raw?.off?.('aborted', onDisconnect);
         reply.raw?.off?.('close', onDisconnect);
-        await iterator.return?.().catch(() => {});
       }
+      await iterator.return?.().catch(() => {});
       if (!reply.raw.destroyed && !reply.raw.writableEnded) {
         reply.raw.end();
       }

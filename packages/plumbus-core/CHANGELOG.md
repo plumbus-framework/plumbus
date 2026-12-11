@@ -10,7 +10,7 @@ Performance, memory-safety, and database throughput release. No required databas
 - **Memory & GC regression test helpers in `@plumbus/core/testing`.** Exported `forceGc`, `assertGarbageCollected`, and `assertBoundedHeapGrowth`, wired to an opt-in `pnpm test:memory` harness.
 - **Optional additive secondary indexes** on `job_executions`, `event_outbox`, `flow_executions`, `audit_records`, and `plumbus_idempotency_key`. Safe to run without migrating first; the next `plumbus migrate generate` emits non-unique `CREATE INDEX` statements (consider applying `CONCURRENTLY` on large tables).
 - **Optional streaming RAG ingest (`insertPerBatch`).** `createRAGPipeline` continues to batch embedding requests and inserts atomically by default, with `insertPerBatch: true` available to stream vector writes per batch.
-- **Opt-in SSE disconnect cancellation (`abortOnDisconnect`).** Pass `abortOnDisconnect: true` to `registerStreamingRoute()` or `RouteGeneratorConfig` to set `ctx.signal` and close the upstream async iterator when an SSE client disconnects (defaults to `false` so existing streaming handlers keep running to completion while skipping writes to closed sockets).
+- **Opt-in SSE disconnect cancellation (`abortOnDisconnect`) & backpressure.** Pass `abortOnDisconnect: true` to `registerStreamingRoute()` or `RouteGeneratorConfig` to set `ctx.signal` and close the upstream async iterator when an SSE client disconnects (defaults to `false` so existing streaming handlers keep running to completion while skipping writes to closed sockets). SSE writes also await socket `drain` (bounded by `close`/`error`) to prevent unbounded memory growth on slow clients.
 
 ### Fixed
 

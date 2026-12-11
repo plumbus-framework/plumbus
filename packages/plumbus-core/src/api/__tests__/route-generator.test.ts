@@ -469,6 +469,68 @@ describe('registerStreamingRoute', () => {
     expect(ranSecondYield).toBe(false);
     expect(cleanedUp).toBe(true);
   });
+
+  it('runs upstream generator finally cleanup when a mid-stream write throws under default abortOnDisconnect', async () => {
+    let cleanedUp = false;
+    const reply = {
+      raw: {
+        destroyed: false,
+        writableEnded: false,
+        writableFinished: false,
+        writeHead: vi.fn(),
+        write: vi.fn(() => {
+          throw new Error('socket write failed');
+        }),
+        end: vi.fn(),
+        once: vi.fn(),
+        off: vi.fn(),
+      },
+    };
+    const authContext = {
+      userId: 'u1',
+      roles: ['admin'],
+      scopes: [],
+      provider: 'test' as const,
+      tenantId: 'tenant-1',
+    };
+    const config = {
+      ...makeMockConfig(),
+      authAdapter: { authenticate: vi.fn().mockResolvedValue(authContext) },
+      createDependencies: vi.fn().mockReturnValue({
+        auth: authContext,
+        data: {},
+        audit: { record: vi.fn(async () => {}) },
+      }),
+    };
+    const cap = makeCapability({
+      kind: 'action',
+      name: 'streamWriteThrow',
+      input: z.object({ prompt: z.string() }),
+      output: z.object({ text: z.string() }),
+      access: { roles: ['admin'] },
+      handler: async () => ({ text: 'ok' }),
+    });
+    const streamHandler = vi.fn(async function* () {
+      try {
+        yield { type: 'token', content: 'first' };
+        yield { type: 'token', content: 'second' };
+      } finally {
+        cleanedUp = true;
+      }
+    });
+    const app = makeMockApp();
+    registerStreamingRoute(app as any, cap, config as any, streamHandler as any);
+    const handler = app.post.mock.calls[0]?.[1];
+
+    await expect(
+      handler(
+        { headers: { authorization: 'Bearer t' }, body: { prompt: 'hi' }, ip: '127.0.0.1' },
+        reply,
+      ),
+    ).rejects.toThrow('socket write failed');
+
+    expect(cleanedUp).toBe(true);
+  });
 });
 
 describe('registerAllRoutes', () => {
