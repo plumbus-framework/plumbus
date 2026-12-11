@@ -407,15 +407,14 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
     createDependencies: (auth: AuthContext, options?): ContextDependencies => {
       const invocationEmitScope = createInvocationEmitScope();
       const locale = options?.locale ?? defaultLocale;
-      const baseLogger =
-        serverConfig.logger ??
-        createStructuredLogger({
-          component: 'capability',
-          tenantId: auth.tenantId,
-          actorId: auth.userId,
-          maskKeys,
-        });
-      const requestLogger = withLogMasking(baseLogger, maskKeys);
+      const requestLogger = serverConfig.logger
+        ? withLogMasking(serverConfig.logger, maskKeys)
+        : createStructuredLogger({
+            component: 'capability',
+            tenantId: auth.tenantId,
+            actorId: auth.userId,
+            maskKeys,
+          });
       const capRuntime = buildCapabilityRuntimeDeps(capabilities);
       return wireContextDependencies(
         {

@@ -456,6 +456,7 @@ async function fetchOfferJson(
   try {
     const resp = await fetchImpl(url, { signal: AbortSignal.timeout(timeoutMs) });
     if (!resp.ok) {
+      await resp.body?.cancel?.().catch(() => {});
       console.warn(`[plumbus/ai-bedrock] Price List fetch ${service} returned ${resp.status}`);
       return null;
     }
@@ -553,8 +554,14 @@ export function createPricingStore(options: PricingStoreOptions): BedrockPricing
       await loadFromNetwork();
       return;
     }
-    // Rates already in hand: refresh off the request path once the TTL expires.
-    if (Date.now() - loadedAt > ttlMs) refreshInBackground();
+    // Rates already in hand: refresh off the request path once the TTL expires,
+    // respecting the failure cooldown so a down pricing CDN is not hammered per call.
+    if (
+      Date.now() - loadedAt > ttlMs &&
+      (failedAt === 0 || Date.now() - failedAt >= FAILED_REFRESH_COOLDOWN_MS)
+    ) {
+      refreshInBackground();
+    }
   }
 
   return {

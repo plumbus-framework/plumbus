@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { defineCapability } from '../../define/index.js';
 import { createInMemoryQueue } from '../../events/queue.js';
 import { dispatchQueuedJob } from '../dispatch.js';
+import { publishPendingJobs } from '../pending-dispatch.js';
 import { JobExecutionStatus } from '../schema.js';
 import { createJobService } from '../service.js';
 
@@ -79,5 +80,43 @@ describe('createJobService.markRunning', () => {
     const jobs = createJobService(db);
     const claimed = await jobs.markRunning('job-1');
     expect(claimed).toBe(false);
+  });
+});
+
+describe('publishPendingJobs', () => {
+  it('publishes claimed rows directly from RETURNING without N+1 SELECT queries', async () => {
+    const select = vi.fn();
+    const updateWhere = vi.fn().mockResolvedValue({ rowCount: 1 });
+    const db = {
+      execute: vi.fn().mockResolvedValue([
+        {
+          id: 'job-1',
+          capability_domain: 'orders',
+          capability_name: 'processOrder',
+          input_json: { orderId: 'o1' },
+          auth_snapshot_json: { userId: 'u1' },
+          tenant_id: 't1',
+          correlation_id: 'corr-1',
+          source: 'http',
+          created_at: new Date('2026-01-01T00:00:00Z'),
+          dispatch_attempts: 0,
+        },
+      ]),
+      select,
+      update: vi.fn().mockReturnValue({
+        set: vi.fn().mockReturnValue({
+          where: updateWhere,
+        }),
+      }),
+    } as never;
+
+    const jobQueue = createInMemoryQueue();
+    const publishSpy = vi.spyOn(jobQueue, 'publish');
+
+    const published = await publishPendingJobs(db, jobQueue);
+    expect(published).toBe(1);
+    expect(select).not.toHaveBeenCalled();
+    expect(publishSpy).toHaveBeenCalledTimes(1);
+    expect(updateWhere).toHaveBeenCalledTimes(1);
   });
 });

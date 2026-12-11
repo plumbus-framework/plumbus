@@ -1,5 +1,13 @@
 # @plumbus/ai-bedrock
 
+## 0.3.1 — 2026-12-11
+
+Embedding throughput, pricing refresh, and stream cleanup fixes. No peer range changes.
+
+### Fixed
+
+- **Cohere 96-text embedding batching**, post-TTL pricing refresh failure cooldown, and unread stream cancellation on abort/early exit.
+
 ## 0.3.0 — Stabilization compatibility family
 
 - Upgrade the framework test toolchain to **Vitest 5.0.4** and require Node 22.12+ on the 22.x line, Node 24.x, or Node 26+.

@@ -191,11 +191,26 @@ export function registerVerifyCommand(program: Command): void {
       }
 
       const signals = runGovernanceRules(capabilities, entities, events, flows, process.cwd());
+      const high = signals.filter((s) => s.severity === GovernanceSeverity.High);
+      const warnings = signals.filter((s) => s.severity === GovernanceSeverity.Warning);
+      const infos = signals.filter((s) => s.severity === GovernanceSeverity.Info);
 
       if (opts.json) {
         console.log(
-          JSON.stringify({ signals, highCount: 0, warningCount: 0, infoCount: 0 }, null, 2),
+          JSON.stringify(
+            {
+              signals,
+              highCount: high.length,
+              warningCount: warnings.length,
+              infoCount: infos.length,
+            },
+            null,
+            2,
+          ),
         );
+        if (high.length > 0) {
+          process.exitCode = 1;
+        }
         return;
       }
 
@@ -203,10 +218,6 @@ export function registerVerifyCommand(program: Command): void {
         success('No governance issues detected.');
         return;
       }
-
-      const high = signals.filter((s) => s.severity === GovernanceSeverity.High);
-      const warnings = signals.filter((s) => s.severity === GovernanceSeverity.Warning);
-      const infos = signals.filter((s) => s.severity === GovernanceSeverity.Info);
 
       for (const s of high) logError(`[HIGH] ${s.rule}: ${s.description}`);
       for (const s of warnings) warn(`[WARN] ${s.rule}: ${s.description}`);

@@ -192,27 +192,63 @@ export class LiveKitTransportProvider implements LiveKitTransportProviderContrac
     this.disconnectPromise = undefined;
     this.activeConnection = activeConnection;
 
+    const connectionAbort = new AbortController();
+    let abortCleanup: (() => void) | undefined;
     if (args.signal) {
-      args.signal.addEventListener(
-        'abort',
-        () => {
-          void this.disconnect();
-        },
-        { once: true },
-      );
+      const onSignalAbort = () => {
+        void this.disconnect();
+      };
+      args.signal.addEventListener('abort', onSignalAbort, { once: true });
+      abortCleanup = () => args.signal?.removeEventListener('abort', onSignalAbort);
     }
 
+    const trackAbortBySid = new Map<string, AbortController>();
+    const activeConnectionWithLifecycle = activeConnection as typeof activeConnection & {
+      cleanup?: () => void;
+    };
+    activeConnectionWithLifecycle.cleanup = () => {
+      abortCleanup?.();
+      connectionAbort.abort();
+      for (const ctrl of trackAbortBySid.values()) ctrl.abort();
+      trackAbortBySid.clear();
+    };
+
     room.on(RoomEvent.TrackSubscribed, (track: RemoteTrack) => {
-      if (!this.activeConnection) return;
+      if (this.activeConnection !== activeConnection) return;
       const isAudio =
         track.kind === TrackKind.KIND_AUDIO || (track.kind as number | undefined) === 1;
-      if (!isAudio || !this.activeConnection.onAudio) return;
-      void this.forwardRemoteAudio(track, this.activeConnection.onAudio);
+      if (!isAudio || !activeConnection.onAudio) return;
+      const trackSid = (track as { sid?: string }).sid;
+      const trackAbort = new AbortController();
+      if (trackSid) {
+        trackAbortBySid.get(trackSid)?.abort();
+        trackAbortBySid.set(trackSid, trackAbort);
+      }
+      const combined =
+        typeof AbortSignal.any === 'function'
+          ? AbortSignal.any([connectionAbort.signal, trackAbort.signal])
+          : trackAbort.signal;
+      void this.forwardRemoteAudio(track, activeConnection.onAudio, combined)
+        .catch(() => {
+          // Audio stream errors are non-fatal after disconnect/unsubscribe
+        })
+        .finally(() => {
+          if (trackSid && trackAbortBySid.get(trackSid) === trackAbort) {
+            trackAbortBySid.delete(trackSid);
+          }
+        });
+    });
+
+    room.on(RoomEvent.TrackUnsubscribed, (track: RemoteTrack) => {
+      const trackSid = (track as { sid?: string }).sid;
+      if (!trackSid) return;
+      trackAbortBySid.get(trackSid)?.abort();
+      trackAbortBySid.delete(trackSid);
     });
 
     room.on(RoomEvent.DataReceived, (payload) => {
       if (!args.onData) return;
-      void args.onData(parseLiveKitDataPayload(payload));
+      void Promise.resolve(args.onData(parseLiveKitDataPayload(payload))).catch(() => {});
     });
 
     return {
@@ -238,6 +274,14 @@ export class LiveKitTransportProvider implements LiveKitTransportProviderContrac
     await this.pcmPublisher?.publish(audio);
   }
 
+  resetAudioOutput(): void {
+    this.pcmPublisher?.reset();
+    const audioSource = this.activeConnection?.audioSource as
+      | { clearQueue?: () => void }
+      | undefined;
+    audioSource?.clearQueue?.();
+  }
+
   subscribeRemote(onAudio: (audio: Uint8Array) => Promise<void> | void): void {
     if (this.activeConnection) {
       this.activeConnection.onAudio = onAudio;
@@ -260,10 +304,13 @@ export class LiveKitTransportProvider implements LiveKitTransportProviderContrac
     this.pcmPublisher = undefined;
     this.pcmConnection = undefined;
     if (this.disconnectPromise) return this.disconnectPromise;
-    const connection = this.activeConnection;
+    const connection = this.activeConnection as
+      | (NonNullable<typeof this.activeConnection> & { cleanup?: () => void })
+      | undefined;
     this.activeConnection = undefined;
 
     if (!connection) return Promise.resolve();
+    connection.cleanup?.();
     this.disconnectPromise = closeConnection(connection);
     return this.disconnectPromise;
   }
@@ -329,13 +376,18 @@ export class LiveKitTransportProvider implements LiveKitTransportProviderContrac
   private async forwardRemoteAudio(
     track: RemoteTrack,
     onAudio: (audio: Uint8Array) => Promise<void> | void,
+    signal?: AbortSignal,
   ): Promise<void> {
     const format = parsePcmFormat(this.voiceSlice.audioFormat);
     const noiseCancellation = readNoiseCancellationFromTransportOptions(this.voiceSlice.options);
     const stream = createInboundAudioStream(track, format, noiseCancellation);
-    await consumeAudioStream(stream, async (frame) => {
-      await onAudio(int16ToBytes(frame.data));
-    });
+    await consumeAudioStream(
+      stream,
+      async (frame) => {
+        await onAudio(int16ToBytes(frame.data));
+      },
+      signal,
+    );
   }
 }
 
@@ -489,7 +541,9 @@ function int16ToBytes(frame: Int16Array): Uint8Array {
 
 function parseLiveKitDataPayload(payload: Uint8Array): unknown {
   try {
-    return JSON.parse(Buffer.from(payload).toString('utf-8')) as unknown;
+    return JSON.parse(
+      Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength).toString('utf-8'),
+    ) as unknown;
   } catch {
     return { type: 'error', code: 'voice.invalid_message', message: 'Expected JSON control frame' };
   }

@@ -142,9 +142,6 @@ export async function joinVoiceRoomSession(
     onEvent: async (event) => {
       await transport.sendData(event);
     },
-    onAudioChunk: async (chunk) => {
-      await transport.publishAudio(chunk);
-    },
   });
 
   const workerArgs: ConnectLiveKitWorkerArgs = {

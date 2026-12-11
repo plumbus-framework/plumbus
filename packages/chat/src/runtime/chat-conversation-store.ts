@@ -207,6 +207,7 @@ type SessionRepo = {
 type TurnRepo = {
   create(data: Omit<ChatTurnRow, 'id'> & { id?: string }): Promise<ChatTurnRow>;
   findMany(query?: Partial<ChatTurnRow>): Promise<ChatTurnRow[]>;
+  count?(query?: Partial<ChatTurnRow>): Promise<number>;
 };
 type PendingRepo = {
   create(data: ChatPendingActionV2): Promise<ChatPendingActionV2>;
@@ -264,8 +265,10 @@ export function createChatConversationStore(ctx: ExecutionContext): ChatConversa
     sessionId: string,
     count: number,
   ): Promise<number[]> {
-    const existing = await turns.findMany({ sessionId });
-    const base = existing.length;
+    const base =
+      typeof turns.count === 'function'
+        ? await turns.count({ sessionId })
+        : (await turns.findMany({ sessionId })).length;
     return Array.from({ length: count }, (_, i) => base + i);
   }
 
@@ -474,18 +477,28 @@ export function createChatConversationStore(ctx: ExecutionContext): ChatConversa
 
     async inspectSession(sessionId, now, scope) {
       const r = repos(ctx.data);
+      let cachedSession: ChatSessionRow | null | undefined;
       if (scope) {
-        const owned = await r.sessions.findById(sessionId);
-        if (!owned || owned.userId !== scope.owner.userId || owned.chatName !== scope.chatName) {
+        cachedSession = await r.sessions.findById(sessionId);
+        if (
+          !cachedSession ||
+          cachedSession.userId !== scope.owner.userId ||
+          cachedSession.chatName !== scope.chatName
+        ) {
           return { pending: 'none' };
         }
       }
-      const rows = await r.pending.findMany({ sessionId });
+      const [confirmingRows, pendingRows] = await Promise.all([
+        r.pending.findMany({ sessionId, status: 'confirming' }),
+        r.pending.findMany({ sessionId, status: 'pending' }),
+      ]);
+      const rows = [...confirmingRows, ...pendingRows];
       const nowMs = new Date(now).getTime();
-      const loadSessionLease = () =>
-        r.sessions
-          .findById(sessionId)
-          .then((sessionRow) => sessionRow ?? { leaseToken: null, leaseExpiresAt: null });
+      const loadSessionLease = async () => {
+        const sessionRow =
+          cachedSession !== undefined ? cachedSession : await r.sessions.findById(sessionId);
+        return sessionRow ?? { leaseToken: null, leaseExpiresAt: null };
+      };
       for (const row of rows) {
         if (row.status === 'confirming') {
           const sessionLease = await sessionLeaseForConfirmingRow(row, loadSessionLease, nowMs);

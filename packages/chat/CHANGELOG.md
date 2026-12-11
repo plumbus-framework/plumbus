@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.5 — 2026-12-11
+
+Memory, timer, and query performance fixes. No database migration and no peer range changes.
+
+### Fixed
+
+- **Eliminated per-turn timer leaks** with disposable `createTurnTimeout()`, forwarded abort signals to context resolvers, and skipped non-streaming fallback LLM calls after an abort.
+- **Opt-in streaming disconnect teardown (`abortOnDisconnect`).** Pass `abortOnDisconnect: true` to `registerChatRoutes()` to abort in-flight streaming SSE `/turn` LLM generation when the client disconnects (defaults to `false` to preserve existing background-completion behavior). Non-streaming turns and side-effecting `/confirm` executions are never aborted on disconnect.
+- **Bounded database hydration.** Used `count()` for turn counts, projected/date-filtered budget queries, skipped full `listTurns` when summarization is disabled, bounded recent user session queries, pruned expired cooldown entries, and healed legacy inflated `summaryTurnCount` values in `maybeSummarize()`.
+
 ## 0.3.4 — 2026-11-16
 
 Bug-fix release. No database migration and no `@plumbus/core` upgrade needed (peer stays `">=0.8.3 <0.9.0"`).

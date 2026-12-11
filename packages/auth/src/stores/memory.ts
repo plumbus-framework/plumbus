@@ -6,78 +6,198 @@ import type {
   SessionStore,
 } from './types.js';
 
-export function createMemorySessionStore(): SessionStore {
+const MEMORY_SESSION_STORE_BRAND = Symbol('plumbus.auth.memorySessionStore');
+const MEMORY_TRANSACTION_STORE_BRAND = Symbol('plumbus.auth.memoryTransactionStore');
+
+const DEFAULT_MAX_MEMORY_ENTRIES = 10_000;
+
+export interface MemoryStoreOptions {
+  /** Maximum entries retained in memory before evicting expired/oldest records (default: 10_000). */
+  maxEntries?: number;
+}
+
+/** @internal Detect whether a SessionStore was created by `createMemorySessionStore`. */
+export function isMemorySessionStore(store: unknown): boolean {
+  return (
+    typeof store === 'object' &&
+    store !== null &&
+    (store as Record<symbol, unknown>)[MEMORY_SESSION_STORE_BRAND] === true
+  );
+}
+
+/** @internal Detect whether a LoginTransactionStore was created by `createMemoryLoginTransactionStore`. */
+export function isMemoryLoginTransactionStore(store: unknown): boolean {
+  return (
+    typeof store === 'object' &&
+    store !== null &&
+    (store as Record<symbol, unknown>)[MEMORY_TRANSACTION_STORE_BRAND] === true
+  );
+}
+
+function indexAdd(index: Map<string, Set<string>>, bucketKey: string, mapKey: string): void {
+  let set = index.get(bucketKey);
+  if (!set) {
+    set = new Set();
+    index.set(bucketKey, set);
+  }
+  set.add(mapKey);
+}
+
+function indexRemove(index: Map<string, Set<string>>, bucketKey: string, mapKey: string): void {
+  const set = index.get(bucketKey);
+  if (!set) return;
+  set.delete(mapKey);
+  if (set.size === 0) index.delete(bucketKey);
+}
+
+export function createMemorySessionStore(options?: MemoryStoreOptions): SessionStore {
+  const maxEntries = Math.max(1, Math.floor(options?.maxEntries ?? DEFAULT_MAX_MEMORY_ENTRIES));
   const sessions = new Map<string, ProtectedSessionRecord>();
+  const byUser = new Map<string, Set<string>>();
 
   function key(applicationId: string, sessionIdHash: string): string {
     return `${applicationId}:${sessionIdHash}`;
   }
 
-  return {
+  function userKey(applicationId: string, userLookup: string): string {
+    return `${applicationId}:${userLookup}`;
+  }
+
+  function removeEntry(mapKey: string): boolean {
+    const existing = sessions.get(mapKey);
+    if (!existing) return false;
+    sessions.delete(mapKey);
+    indexRemove(byUser, userKey(existing.applicationId, existing.userLookup), mapKey);
+    return true;
+  }
+
+  function evictIfFull(now: Date): void {
+    if (sessions.size < maxEntries) return;
+    // Pass 1: sweep expired sessions first.
+    for (const [mapKey, record] of sessions.entries()) {
+      if (now >= record.expiresAt) {
+        removeEntry(mapKey);
+      }
+    }
+    // Pass 2: FIFO eviction (Map preserves insertion order) until under cap.
+    while (sessions.size >= maxEntries) {
+      const oldestKey = sessions.keys().next().value;
+      if (oldestKey === undefined) break;
+      removeEntry(oldestKey);
+    }
+  }
+
+  const store: SessionStore & { [MEMORY_SESSION_STORE_BRAND]: true } = {
+    [MEMORY_SESSION_STORE_BRAND]: true,
     async create(record) {
-      sessions.set(key(record.applicationId, record.sessionIdHash), { ...record });
+      const mapKey = key(record.applicationId, record.sessionIdHash);
+      if (sessions.has(mapKey)) {
+        removeEntry(mapKey);
+      } else {
+        evictIfFull(record.createdAt);
+      }
+      const copy = { ...record };
+      sessions.set(mapKey, copy);
+      indexAdd(byUser, userKey(copy.applicationId, copy.userLookup), mapKey);
     },
     async getByIdHash(q) {
       return sessions.get(key(q.applicationId, q.sessionIdHash)) ?? null;
     },
     async deleteByIdHash(q) {
-      return sessions.delete(key(q.applicationId, q.sessionIdHash));
+      return removeEntry(key(q.applicationId, q.sessionIdHash));
     },
     async deleteForUser(q) {
+      const uKey = userKey(q.applicationId, q.userLookup);
+      const keys = byUser.get(uKey);
+      if (!keys) return 0;
       let deleted = 0;
-      for (const [mapKey, record] of sessions.entries()) {
-        if (record.applicationId === q.applicationId && record.userLookup === q.userLookup) {
-          sessions.delete(mapKey);
-          deleted += 1;
-        }
+      for (const mapKey of [...keys]) {
+        if (removeEntry(mapKey)) deleted += 1;
       }
       return deleted;
     },
     async countForUser(q) {
-      let count = 0;
-      for (const record of sessions.values()) {
-        if (record.applicationId === q.applicationId && record.userLookup === q.userLookup) {
-          count += 1;
-        }
-      }
-      return count;
+      return byUser.get(userKey(q.applicationId, q.userLookup))?.size ?? 0;
     },
     async evictOldestForUser(q) {
-      const rows = [...sessions.values()]
-        .filter(
-          (record) =>
-            record.applicationId === q.applicationId && record.userLookup === q.userLookup,
-        )
-        .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+      const uKey = userKey(q.applicationId, q.userLookup);
+      const keys = byUser.get(uKey);
+      if (!keys || keys.size <= q.keep) return 0;
+      const rows: ProtectedSessionRecord[] = [];
+      for (const mapKey of keys) {
+        const record = sessions.get(mapKey);
+        if (record) rows.push(record);
+      }
+      rows.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
       const toDelete = rows.slice(0, Math.max(0, rows.length - q.keep));
       for (const record of toDelete) {
-        sessions.delete(key(record.applicationId, record.sessionIdHash));
+        removeEntry(key(record.applicationId, record.sessionIdHash));
       }
       return toDelete.length;
     },
     async deleteExpired(now) {
       let deleted = 0;
-      for (const [mapKey, record] of sessions.entries()) {
+      for (const [mapKey, record] of [...sessions.entries()]) {
         if (now >= record.expiresAt) {
-          sessions.delete(mapKey);
+          removeEntry(mapKey);
           deleted += 1;
         }
       }
       return deleted;
     },
   };
+  return store;
 }
 
-export function createMemoryLoginTransactionStore(): LoginTransactionStore {
+export function createMemoryLoginTransactionStore(
+  options?: MemoryStoreOptions,
+): LoginTransactionStore {
+  const maxEntries = Math.max(1, Math.floor(options?.maxEntries ?? DEFAULT_MAX_MEMORY_ENTRIES));
   const transactions = new Map<string, ProtectedLoginTransaction>();
+  const byBinding = new Map<string, Set<string>>();
 
   function key(applicationId: string, stateHash: string): string {
     return `${applicationId}:${stateHash}`;
   }
 
-  return {
+  function bindingKey(applicationId: string, browserBindingHash: string): string {
+    return `${applicationId}:${browserBindingHash}`;
+  }
+
+  function removeEntry(mapKey: string): boolean {
+    const existing = transactions.get(mapKey);
+    if (!existing) return false;
+    transactions.delete(mapKey);
+    indexRemove(byBinding, bindingKey(existing.applicationId, existing.browserBindingHash), mapKey);
+    return true;
+  }
+
+  function ensureCapacity(now: Date): void {
+    if (transactions.size < maxEntries) return;
+    for (const [mapKey, record] of transactions.entries()) {
+      if (now >= record.expiresAt) {
+        removeEntry(mapKey);
+      }
+    }
+    if (transactions.size >= maxEntries) {
+      throw new Error(
+        `In-memory login transaction store capacity reached (maxEntries=${maxEntries})`,
+      );
+    }
+  }
+
+  const store: LoginTransactionStore & { [MEMORY_TRANSACTION_STORE_BRAND]: true } = {
+    [MEMORY_TRANSACTION_STORE_BRAND]: true,
     async create(record) {
-      transactions.set(key(record.applicationId, record.stateHash), { ...record });
+      const mapKey = key(record.applicationId, record.stateHash);
+      if (transactions.has(mapKey)) {
+        removeEntry(mapKey);
+      } else {
+        ensureCapacity(record.createdAt);
+      }
+      const copy = { ...record };
+      transactions.set(mapKey, copy);
+      indexAdd(byBinding, bindingKey(copy.applicationId, copy.browserBindingHash), mapKey);
     },
     async consume(q) {
       const mapKey = key(q.applicationId, q.stateHash);
@@ -86,47 +206,41 @@ export function createMemoryLoginTransactionStore(): LoginTransactionStore {
       if (record.providerId !== q.providerId) return null;
       if (record.browserBindingHash !== q.browserBindingHash) return null;
       if (q.now >= record.expiresAt) {
-        transactions.delete(mapKey);
+        removeEntry(mapKey);
         return null;
       }
-      transactions.delete(mapKey);
+      removeEntry(mapKey);
       return record as ConsumedLoginTransaction;
     },
     async countForBinding(q) {
-      let count = 0;
-      for (const record of transactions.values()) {
-        if (
-          record.applicationId === q.applicationId &&
-          record.browserBindingHash === q.browserBindingHash
-        ) {
-          count += 1;
-        }
-      }
-      return count;
+      return byBinding.get(bindingKey(q.applicationId, q.browserBindingHash))?.size ?? 0;
     },
     async evictOldestForBinding(q) {
-      const rows = [...transactions.values()]
-        .filter(
-          (record) =>
-            record.applicationId === q.applicationId &&
-            record.browserBindingHash === q.browserBindingHash,
-        )
-        .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+      const bKey = bindingKey(q.applicationId, q.browserBindingHash);
+      const keys = byBinding.get(bKey);
+      if (!keys || keys.size <= q.keep) return 0;
+      const rows: ProtectedLoginTransaction[] = [];
+      for (const mapKey of keys) {
+        const record = transactions.get(mapKey);
+        if (record) rows.push(record);
+      }
+      rows.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
       const toDelete = rows.slice(0, Math.max(0, rows.length - q.keep));
       for (const record of toDelete) {
-        transactions.delete(key(record.applicationId, record.stateHash));
+        removeEntry(key(record.applicationId, record.stateHash));
       }
       return toDelete.length;
     },
     async deleteExpired(now) {
       let deleted = 0;
-      for (const [mapKey, record] of transactions.entries()) {
+      for (const [mapKey, record] of [...transactions.entries()]) {
         if (now >= record.expiresAt) {
-          transactions.delete(mapKey);
+          removeEntry(mapKey);
           deleted += 1;
         }
       }
       return deleted;
     },
   };
+  return store;
 }

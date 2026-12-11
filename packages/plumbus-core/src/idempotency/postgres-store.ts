@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { and, eq, isNull, lt, or } from 'drizzle-orm';
+import { and, eq, inArray, isNull, lt, or } from 'drizzle-orm';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import {
   IdempotencyAbortedError,
@@ -89,7 +89,10 @@ type Run = <T>(query: PromiseLike<T>) => Promise<T>;
 const table = idempotencyKeysTable;
 
 function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  });
 }
 
 /** Capability column value: from a `buildIdempotencyStoreKey` key, else the key itself. */
@@ -209,8 +212,11 @@ export function createPostgresIdempotencyStore(
       }, acquireTimeoutMs);
       timer.unref?.();
     });
+    const operation = Promise.resolve(query);
+    // Prevent late rejections after timeout from becoming unhandled rejections.
+    operation.catch(() => {});
     try {
-      return await Promise.race([Promise.resolve(query), timeout]);
+      return await Promise.race([operation, timeout]);
     } finally {
       clearTimeout(timer);
     }
@@ -562,19 +568,32 @@ export function createPostgresIdempotencyStore(
  * periodically (for example from a scheduled flow or a cron job); expired rows are also
  * replaced on the next claim of the same key, so the sweep only bounds table size.
  */
+const DEFAULT_SWEEP_BATCH_SIZE = 1_000;
+
 export async function sweepExpiredIdempotencyKeys(
   db: PostgresJsDatabase,
-  options: { now?: Date } = {},
+  options: { now?: Date; batchSize?: number } = {},
 ): Promise<number> {
   const now = options.now ?? new Date();
-  const deleted = await db
-    .delete(table)
-    .where(
-      or(
-        and(eq(table.status, 'completed'), lt(table.expiresAt, now)),
-        and(eq(table.status, 'in_flight'), lt(table.leaseExpiresAt, now)),
-      ),
-    )
-    .returning({ id: table.id });
-  return deleted.length;
+  const batchSize = Math.max(1, Math.floor(options.batchSize ?? DEFAULT_SWEEP_BATCH_SIZE));
+  let totalDeleted = 0;
+  for (;;) {
+    const expiredBatch = db
+      .select({ id: table.id })
+      .from(table)
+      .where(
+        or(
+          and(eq(table.status, 'completed'), lt(table.expiresAt, now)),
+          and(eq(table.status, 'in_flight'), lt(table.leaseExpiresAt, now)),
+        ),
+      )
+      .limit(batchSize);
+    const deleted = await db
+      .delete(table)
+      .where(inArray(table.id, expiredBatch))
+      .returning({ id: table.id });
+    totalDeleted += deleted.length;
+    if (deleted.length < batchSize) break;
+  }
+  return totalDeleted;
 }

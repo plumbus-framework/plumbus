@@ -640,6 +640,7 @@ describe('FlowEngine — lease claiming', () => {
 
     expect(firstHeartbeatOk).toBe(true);
     expect(heartbeatError).toBeInstanceOf(LeaseLostError);
+    expect(engine.activeClaimCount).toBe(0);
   });
 });
 

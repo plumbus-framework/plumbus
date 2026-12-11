@@ -13,6 +13,8 @@ export interface Keyring {
   activeKeyId: string;
   subkeys: Record<string, Buffer>;
   keysById: Record<string, Buffer>;
+  /** Pre-derived `envelope-aes` subkeys keyed by keyId (active + decrypt-only keys). */
+  envelopeAesByKeyId?: Record<string, Buffer>;
 }
 
 const PURPOSES = [
@@ -80,12 +82,20 @@ export async function resolveKeyring(
       hkdfSync('sha256', activeRoot, applicationId, `plumbus-auth:${purpose}:v1`, 32),
     );
   }
+  const envelopeAesByKeyId: Record<string, Buffer> = {};
+  for (const [id, root] of Object.entries(keysById)) {
+    envelopeAesByKeyId[id] =
+      id === cfg.activeKey.id && subkeys['envelope-aes']
+        ? subkeys['envelope-aes']
+        : Buffer.from(hkdfSync('sha256', root, applicationId, 'plumbus-auth:envelope-aes:v1', 32));
+  }
 
   return {
     applicationId,
     activeKeyId: cfg.activeKey.id,
     subkeys,
     keysById,
+    envelopeAesByKeyId,
   };
 }
 

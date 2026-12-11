@@ -129,6 +129,10 @@ export class VoiceSessionController {
   #backchannelInFlight = false;
   #backchannelAbort?: AbortController;
   #backchannelTimer?: ReturnType<typeof setTimeout>;
+  #cachedSessionAudioFormatSpec?: ReturnType<typeof parseAudioFormatSpec>;
+  #cachedSourceContentType?: string;
+  #cachedSourceFormatSpec?: ReturnType<typeof parseAudioFormatSpec>;
+  #cachedGainOptions?: ReturnType<typeof resolvePcm16InputGainOptions>;
 
   constructor(private readonly options: VoiceSessionControllerOptions) {
     this.session = createVoiceRuntimeSession({
@@ -140,6 +144,8 @@ export class VoiceSessionController {
     });
     this.sttMode = resolveSttMode(options.voice);
     this.continuousMode = isContinuousTransportMode(options.voice);
+    this.#cachedSessionAudioFormatSpec = parseAudioFormatSpec(this.session.audioFormat);
+    this.#cachedGainOptions = resolvePcm16InputGainOptions(options.voice.stt.options);
   }
 
   async hello(): Promise<void> {
@@ -829,20 +835,31 @@ export class VoiceSessionController {
       await this.options.onEvent(createAgentStateEvent('Listening'));
     }
 
-    const sourceFormat = parseAudioFormatSpec(contentType ?? this.session.audioFormat);
-    const targetFormat =
-      this.options.sttAudioFormat ?? parseAudioFormatSpec(this.session.audioFormat);
+    const sessionFormat =
+      this.#cachedSessionAudioFormatSpec ?? parseAudioFormatSpec(this.session.audioFormat);
+    let sourceFormat = sessionFormat;
+    if (contentType && contentType !== this.session.audioFormat) {
+      if (contentType === this.#cachedSourceContentType && this.#cachedSourceFormatSpec) {
+        sourceFormat = this.#cachedSourceFormatSpec;
+      } else {
+        sourceFormat = parseAudioFormatSpec(contentType);
+        this.#cachedSourceContentType = contentType;
+        this.#cachedSourceFormatSpec = sourceFormat;
+      }
+    }
+    const targetFormat = this.options.sttAudioFormat ?? sessionFormat;
     const normalized = normalizeAudioFrame(
       { data: chunk, ...sourceFormat, format: 'pcm16' },
       { ...targetFormat, format: 'pcm16' },
     );
 
-    const gainOptions = resolvePcm16InputGainOptions(this.options.voice.stt.options);
+    const gainOptions =
+      this.#cachedGainOptions ?? resolvePcm16InputGainOptions(this.options.voice.stt.options);
     const inputLevels = analyzePcm16Levels(normalized.data);
 
     const gained =
       gainOptions.enableInputNormalization || (gainOptions.inputGainDb ?? 0) > 0
-        ? applyPcm16InputGain(normalized.data, gainOptions)
+        ? applyPcm16InputGain(normalized.data, gainOptions, inputLevels)
         : { data: normalized.data, stats: inputLevels, appliedGainDb: 0 };
 
     // Gate speech energy on POST-gain levels (what STT actually hears). The
@@ -1181,6 +1198,7 @@ export class VoiceSessionController {
 
     this.#turnAbort?.abort();
     await this.options.ttsProvider.abortAll?.();
+    await this.options.transportProvider.resetAudioOutput?.();
     await this.options.onEvent({
       type: 'turn.interrupted',
       sessionId: this.session.id,

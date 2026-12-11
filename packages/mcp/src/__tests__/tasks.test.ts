@@ -6,6 +6,7 @@ import {
 import { defineCapability } from '@plumbus/core';
 import { z } from '@plumbus/core/zod';
 import { describe, expect, it } from 'vitest';
+import { getMcpTaskRegistryStats } from '../server.js';
 import { mcpTaskEntity } from '../tasks/mcp-task-entity.js';
 import { createTestMcpServer } from '../testing/create-test-mcp-server.js';
 
@@ -112,6 +113,52 @@ describe('MCP tasks for kind:job', () => {
         GetTaskResultSchema,
       );
       expect(final.status).toBe('cancelled');
+      expect(getMcpTaskRegistryStats().activeAbortControllers).toBe(0);
+    } finally {
+      await close();
+    }
+  });
+
+  it('does not leak taskAbortRegistry entries when dispatching via jobQueue', async () => {
+    const before = getMcpTaskRegistryStats().activeAbortControllers;
+    const published: unknown[] = [];
+    const jobQueue = {
+      async publish(envelope: unknown) {
+        published.push(envelope);
+      },
+      subscribe() {
+        return () => {};
+      },
+      async close() {},
+    };
+    const fakeDb = {
+      insert: () => ({
+        values: () => ({
+          returning: async () => [{ id: 'job-1' }],
+        }),
+      }),
+      update: () => ({
+        set: () => ({
+          where: async () => [],
+        }),
+      }),
+    };
+    const { client, close } = await createTestMcpServer({
+      capabilities: [slowReport],
+      entities: [mcpTaskEntity],
+      auth: { userId: 'u1', roles: ['user'], scopes: [], provider: 'mcp' },
+      jobQueue: jobQueue as any,
+      db: fakeDb as any,
+    });
+    try {
+      const created = (await client.callTool({
+        name: 'reports.slowReport',
+        arguments: { items: 2 },
+        _meta: { taskMetadata: {} },
+      } as any)) as any;
+      expect(created.isError).not.toBe(true);
+      expect(published).toHaveLength(1);
+      expect(getMcpTaskRegistryStats().activeAbortControllers).toBe(before);
     } finally {
       await close();
     }

@@ -29,6 +29,8 @@ export interface CreateTestMcpServerOptions extends TestContextOptions {
   server?: McpServerConfig['server'];
   isToolAvailable?: McpServerConfig['isToolAvailable'];
   maxToolInputElements?: number;
+  jobQueue?: McpServerConfig['jobQueue'];
+  db?: McpServerConfig['db'];
 }
 
 export interface TestMcpServer {
@@ -95,7 +97,7 @@ export async function createTestMcpServer(
 
   const config: McpServerConfig = {
     registry,
-    db: {} as McpServerConfig['db'],
+    db: opts.db ?? ({} as McpServerConfig['db']),
     authAdapter: opts.authAdapter ?? defaultAuth,
     createDependencies,
     onCapabilityError: opts.onCapabilityError,
@@ -105,6 +107,7 @@ export async function createTestMcpServer(
     server: opts.server,
     isToolAvailable: opts.isToolAvailable,
     maxToolInputElements: opts.maxToolInputElements,
+    jobQueue: opts.jobQueue,
   };
   // In-memory connections carry no headers: the principal is what the adapter resolves
   // without one (the `auth` option), as on stdio.

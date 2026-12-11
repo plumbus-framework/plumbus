@@ -303,6 +303,37 @@ describe('invoices', () => {
     });
   });
 
+  it('creates invoice items sequentially in deterministic line order', async () => {
+    const { stub, provider, sent } = setup();
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const seenOrder: string[] = [];
+    stub.on('GET /v1/invoices', () => list([]));
+    stub.on('POST /v1/invoices', () => invoice({ status: 'draft', hosted_invoice_url: null }));
+    stub.on('POST /v1/invoiceitems', async (req) => {
+      inFlight++;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      seenOrder.push(String(req.body.description ?? ''));
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      inFlight--;
+      return { id: 'ii_seq', object: 'invoiceitem' };
+    });
+    stub.on('POST /v1/invoices/*/finalize', () => invoice());
+    stub.on('POST /v1/invoices/*/send', () => invoice());
+    stub.on('GET /v1/invoices/*', () => invoice());
+
+    const manyItems = Array.from({ length: 6 }, (_, i) => ({
+      name: `Item ${i}`,
+      unitAmount: 100,
+      quantity: 1,
+    }));
+    await provider.createInvoiceCharge?.({ ...input, items: manyItems });
+
+    expect(sent('POST', '/v1/invoiceitems')).toHaveLength(6);
+    expect(peakInFlight).toBe(1);
+    expect(seenOrder).toEqual(['Item 0', 'Item 1', 'Item 2', 'Item 3', 'Item 4', 'Item 5']);
+  });
+
   it('finishes an invoice an earlier attempt left as a draft instead of making another', async () => {
     const { stub, provider, sent } = setup();
     stub.on('GET /v1/invoices', () =>

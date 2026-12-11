@@ -247,6 +247,8 @@ export interface WorkerPoolConfig {
   flowHeartbeatIntervalMs?: number;
   /** Max executions to claim per poll cycle. Default: 50. */
   flowClaimBatchSize?: number;
+  /** Max time in ms to wait for an in-flight flow poll cycle during `stop()`. Default: queue.shutdownTimeoutMs or 10_000. */
+  flowStopTimeoutMs?: number;
 }
 
 // ── Worker Pool Instance ──
@@ -427,89 +429,113 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
   };
   const scheduler = enableScheduler ? createFlowScheduler(schedulerConfig) : null;
   let flowRunnerTimer: ReturnType<typeof setInterval> | null = null;
+  let flowClaimInProgress = false;
+  const inFlightFlowCycles = new Set<Promise<void>>();
+  let stopping = false;
 
   async function runFlowCycle(): Promise<void> {
-    if (!enableFlowRunner) return;
-    try {
-      await sweepFailedFlows(db);
-      const claimed = await flowEngine.claimNext();
-      if (claimed.length === 0) return;
-
-      const systemAuth = {
-        userId: 'system-flow-runner',
-        roles: ['system'],
-        scopes: [],
-        provider: 'worker',
-      };
-
-      const baseCtx = buildFlowRunnerContext(systemAuth);
-
-      for (const row of claimed) {
+    if (!enableFlowRunner || stopping || flowClaimInProgress) return;
+    flowClaimInProgress = true;
+    const cycle = (async () => {
+      try {
+        let claimed: Awaited<ReturnType<typeof flowEngine.claimNext>>;
         try {
-          // Drain consecutive in-flow steps in a single tick.
-          //
-          // Why: claimNext() acquires a lease (status='running',
-          // lease_expires_at = now()+leaseDurationMs) for the whole flow
-          // execution row. runNext() runs ONE step and, on normal
-          // advancement (next sequential step, parallel completion, or
-          // conditional branch), updates currentStep but intentionally
-          // leaves status='running' and the lease intact. If we returned
-          // here after a single step, the row would sit idle until the
-          // lease expired (default 5 min) before claimNext() picked it up
-          // again — producing multi-minute "no errors, no progress" gaps
-          // between successive steps of the same flow execution.
-          //
-          // Looping while status === Running means the worker that holds
-          // the lease keeps running steps until the flow either Waits
-          // (event/delay), Completes, Fails, or is Cancelled. Heartbeats
-          // inside runNext extend the lease while a step is executing;
-          // between steps the lease is still valid because we never
-          // released it. A hard cap (`maxStepsPerCycle`) bounds the loop
-          // so a runaway conditional/loop in a flow can't monopolise the
-          // worker forever — when the cap is hit we break, the lease will
-          // expire normally and another claim cycle (or the same worker)
-          // will pick the row up.
-          const maxStepsPerCycle = 1000;
-          let stepsRun = 0;
-          while (stepsRun < maxStepsPerCycle) {
-            const result = await flowEngine.runNext(row.id, baseCtx, row.leaseToken ?? undefined);
-            stepsRun += 1;
-            if (result.status !== FlowStatus.Running) {
-              break;
-            }
+          await sweepFailedFlows(db);
+          if (stopping) return;
+          claimed = await flowEngine.claimNext();
+        } finally {
+          flowClaimInProgress = false;
+        }
+        if (claimed.length === 0) return;
+
+        const systemAuth = {
+          userId: 'system-flow-runner',
+          roles: ['system'],
+          scopes: [],
+          provider: 'worker',
+        };
+
+        const baseCtx = buildFlowRunnerContext(systemAuth);
+
+        for (const row of claimed) {
+          if (stopping) {
+            flowEngine.releaseClaim(row.id, row.leaseToken ?? undefined);
+            continue;
           }
-          if (stepsRun >= maxStepsPerCycle) {
-            logger.warn('Flow drain hit maxStepsPerCycle; releasing for next cycle', {
-              executionId: row.id,
-              workerId: flowEngine.workerId,
-              stepsRun,
-              maxStepsPerCycle,
-            });
-          }
-        } catch (err) {
-          logger.error('Flow execution run failed', {
-            executionId: row.id,
-            workerId: flowEngine.workerId,
-            ...describeError(err),
-          });
-          // Finalize the row as failed so the next poll cycle doesn't re-claim
-          // it via the `status='running' AND lease_expires_at < now()`
-          // crash-recovery branch in claimNext and spin forever. The engine
-          // method is idempotent and guards on status, so this is safe even
-          // if the row was concurrently finalized by cancel() or a peer worker.
           try {
-            await flowEngine.markFailedFromRunner(row.id, err, row.leaseToken ?? undefined);
-          } catch (finalizeErr) {
-            logger.error('Failed to finalize flow execution after run error', {
+            // Drain consecutive in-flow steps in a single tick.
+            //
+            // Why: claimNext() acquires a lease (status='running',
+            // lease_expires_at = now()+leaseDurationMs) for the whole flow
+            // execution row. runNext() runs ONE step and, on normal
+            // advancement (next sequential step, parallel completion, or
+            // conditional branch), updates currentStep but intentionally
+            // leaves status='running' and the lease intact. If we returned
+            // here after a single step, the row would sit idle until the
+            // lease expired (default 5 min) before claimNext() picked it up
+            // again — producing multi-minute "no errors, no progress" gaps
+            // between successive steps of the same flow execution.
+            //
+            // Looping while status === Running means the worker that holds
+            // the lease keeps running steps until the flow either Waits
+            // (event/delay), Completes, Fails, or is Cancelled. Heartbeats
+            // inside runNext extend the lease while a step is executing;
+            // between steps the lease is still valid because we never
+            // released it. A hard cap (`maxStepsPerCycle`) bounds the loop
+            // so a runaway conditional/loop in a flow can't monopolise the
+            // worker forever — when the cap is hit we break, the lease will
+            // expire normally and another claim cycle (or the same worker)
+            // will pick the row up.
+            const maxStepsPerCycle = 1000;
+            let stepsRun = 0;
+            while (stepsRun < maxStepsPerCycle && !stopping) {
+              const result = await flowEngine.runNext(row.id, baseCtx, row.leaseToken ?? undefined);
+              stepsRun += 1;
+              if (result.status !== FlowStatus.Running) {
+                break;
+              }
+            }
+            if (stepsRun >= maxStepsPerCycle) {
+              logger.warn('Flow drain hit maxStepsPerCycle; releasing for next cycle', {
+                executionId: row.id,
+                workerId: flowEngine.workerId,
+                stepsRun,
+                maxStepsPerCycle,
+              });
+            }
+          } catch (err) {
+            logger.error('Flow execution run failed', {
               executionId: row.id,
               workerId: flowEngine.workerId,
-              ...describeError(finalizeErr),
+              ...describeError(err),
             });
+            // Finalize the row as failed so the next poll cycle doesn't re-claim
+            // it via the `status='running' AND lease_expires_at < now()`
+            // crash-recovery branch in claimNext and spin forever. The engine
+            // method is idempotent and guards on status, so this is safe even
+            // if the row was concurrently finalized by cancel() or a peer worker.
+            try {
+              await flowEngine.markFailedFromRunner(row.id, err, row.leaseToken ?? undefined);
+            } catch (finalizeErr) {
+              logger.error('Failed to finalize flow execution after run error', {
+                executionId: row.id,
+                workerId: flowEngine.workerId,
+                ...describeError(finalizeErr),
+              });
+            }
+          } finally {
+            flowEngine.releaseClaim(row.id, row.leaseToken ?? undefined);
           }
         }
+      } catch (err) {
+        logger.error('Flow claim cycle failed', describeError(err));
       }
-    } catch (err) {
-      logger.error('Flow claim cycle failed', describeError(err));
+    })();
+    inFlightFlowCycles.add(cycle);
+    try {
+      await cycle;
+    } finally {
+      inFlightFlowCycles.delete(cycle);
     }
   }
 
@@ -651,6 +677,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
       }
 
       running = true;
+      stopping = false;
       if (poolConfig.capabilities?.getAll().some((capability) => capability.kind === 'job')) {
         jobPublishTimer = setInterval(recoverJobs, 1000);
         recoverJobs();
@@ -690,13 +717,18 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
       }
 
       if (poolConfig.refreshQueueDepths && metrics) {
+        let depthRefreshInFlight = false;
         const refresh = async () => {
+          if (depthRefreshInFlight || stopping) return;
+          depthRefreshInFlight = true;
           try {
             await poolConfig.refreshQueueDepths?.();
           } catch (err) {
             logger.warn('Queue depth refresh failed', {
               error: err instanceof Error ? err.message : String(err),
             });
+          } finally {
+            depthRefreshInFlight = false;
           }
         };
         await refresh();
@@ -710,6 +742,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
 
     async stop() {
       if (!running) return;
+      stopping = true;
       logger.info('Shutting down worker pool...');
       clearInterval(jobPublishTimer);
       await publishingJobs;
@@ -723,7 +756,33 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
       if (flowRunnerTimer) {
         clearInterval(flowRunnerTimer);
         flowRunnerTimer = null;
-        logger.info('Flow execution runner stopped');
+      }
+      if (inFlightFlowCycles.size > 0) {
+        const stopTimeoutMs =
+          poolConfig.flowStopTimeoutMs ?? poolConfig.config.queue?.shutdownTimeoutMs ?? 10_000;
+        let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+        let timedOut = false;
+        try {
+          await Promise.race([
+            Promise.allSettled([...inFlightFlowCycles]).then(() => undefined),
+            new Promise<void>((resolve) => {
+              timeoutHandle = setTimeout(() => {
+                timedOut = true;
+                resolve();
+              }, stopTimeoutMs);
+              timeoutHandle.unref?.();
+            }),
+          ]);
+        } finally {
+          if (timeoutHandle) clearTimeout(timeoutHandle);
+        }
+        if (timedOut) {
+          logger.warn('Flow execution runner did not finish before shutdown timeout', {
+            stopTimeoutMs,
+          });
+        } else {
+          logger.info('Flow execution runner stopped');
+        }
       }
 
       if (dispatcher) {

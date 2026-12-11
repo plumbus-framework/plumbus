@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import Fastify from 'fastify';
 import { createAuthRuntime } from '../runtime/create-runtime.js';
 import { createMemoryLoginTransactionStore, createMemorySessionStore } from '../stores/memory.js';
@@ -182,5 +182,87 @@ describe('auth integration', () => {
       headers: { cookie, origin: 'http://127.0.0.1:5173' },
     });
     expect(logoutRes.statusCode).toBe(403);
+  });
+
+  it('GET /auth/session reads the session store once and unsafe CSRF failures skip resolveAuthorization', async () => {
+    const sessionStore = createMemorySessionStore();
+    const getByIdHashSpy = vi.spyOn(sessionStore, 'getByIdHash');
+    const resolveAuthorization = vi.fn(async () => ({
+      status: 'authorized' as const,
+      roles: ['user'],
+      scopes: [],
+    }));
+    const runtime = createAuthRuntime({
+      applicationId: 'app-single-read',
+      externalBaseUrl,
+      applicationBaseUrl: 'http://127.0.0.1:5173',
+      defaultReturnPath: '/',
+      errorPath: '/login/error',
+      environment: 'development',
+      session: { ttl: '1h' },
+      providers: {
+        test: {
+          type: 'oidc',
+          issuer: fake.issuer,
+          clientId: 'test-client',
+          clientSecret: 'test-secret',
+          scopes: ['openid'],
+          discoverable: true,
+          display: { label: 'Test' },
+        },
+      },
+      sessionStore,
+      transactionStore: createMemoryLoginTransactionStore(),
+      storageProtection: { activeKey: { id: 'k1', value: TEST_KEY } },
+      resolveIdentity: async () => ({ status: 'admitted', userId: 'user-1' }),
+      resolveAuthorization,
+      deployment: { assumeSameSite: true },
+    });
+
+    const singleReadApp = Fastify();
+    await runtime.initialize();
+    runtime.registerRoutes(singleReadApp);
+    await singleReadApp.ready();
+
+    try {
+      const loginRes = await singleReadApp.inject({ method: 'GET', url: '/auth/login/test' });
+      const binding = loginRes.headers['set-cookie'] ?? '';
+      const providerRes = await fetch(loginRes.headers.location ?? '', { redirect: 'manual' });
+      const callbackLocation = new URL(providerRes.headers.get('location') ?? '');
+      const callbackRes = await singleReadApp.inject({
+        method: 'GET',
+        url: `${callbackLocation.pathname}${callbackLocation.search}`,
+        headers: { cookie: binding },
+      });
+      const sessionCookie = String(callbackRes.headers['set-cookie'] ?? '').split(';')[0] ?? '';
+
+      getByIdHashSpy.mockClear();
+      resolveAuthorization.mockClear();
+      const sessionRes = await singleReadApp.inject({
+        method: 'GET',
+        url: '/auth/session',
+        headers: { cookie: sessionCookie },
+      });
+      expect(sessionRes.statusCode).toBe(200);
+      expect(sessionRes.json().authenticated).toBe(true);
+      expect(sessionRes.json().csrfToken).toBeTruthy();
+      expect(getByIdHashSpy).toHaveBeenCalledTimes(1);
+      expect(resolveAuthorization).toHaveBeenCalledTimes(1);
+
+      resolveAuthorization.mockClear();
+      const [cookieName, cookieVal] = sessionCookie.split('=');
+      const badCsrf = await runtime.authenticator.authenticate({
+        cookies: { [cookieName ?? '']: cookieVal ?? '' },
+        method: 'POST',
+        origin: 'http://127.0.0.1:5173',
+        csrfToken: 'wrong-token',
+        path: '/api/orders',
+      });
+      expect(badCsrf).toEqual({ status: 'invalid', code: 'csrf_failed' });
+      expect(resolveAuthorization).not.toHaveBeenCalled();
+    } finally {
+      await singleReadApp.close();
+      await runtime.close?.();
+    }
   });
 });

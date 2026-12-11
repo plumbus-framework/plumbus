@@ -32,7 +32,7 @@ export const idempotencyEntity = defineEntity({
     leaseExpiresAt: field.timestamp(),
     expiresAt: field.timestamp(),
   },
-  indexes: [{ columns: ['storeKey'], unique: true }, ['expiresAt']],
+  indexes: [{ columns: ['storeKey'], unique: true }, ['expiresAt'], ['leaseExpiresAt']],
 });
 
 /** Drizzle table generated from {@link idempotencyEntity} (`plumbus_idempotency_key`). */

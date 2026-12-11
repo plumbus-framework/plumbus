@@ -13,11 +13,13 @@ export interface TTSFetchResponse {
 
 export interface TTSReader {
   read(): Promise<{ done: boolean; value?: Uint8Array }>;
+  cancel?(reason?: unknown): Promise<unknown> | void;
   releaseLock?(): void;
 }
 
 export interface TTSResponseBody {
   getReader?(): TTSReader;
+  cancel?(reason?: unknown): Promise<unknown> | void;
   [Symbol.asyncIterator]?(): AsyncIterator<Uint8Array>;
 }
 
@@ -27,6 +29,7 @@ export type TTSFetch = (
     method?: string;
     headers?: Record<string, string>;
     body?: string;
+    signal?: AbortSignal;
   },
 ) => Promise<TTSFetchResponse>;
 
@@ -116,10 +119,12 @@ export async function* readResponseChunks(
   }
 
   const reader = response.body.getReader();
+  let reachedEof = false;
   try {
     while (true) {
       const { done, value } = await reader.read();
       if (done) {
+        reachedEof = true;
         return;
       }
       if (value) {
@@ -127,6 +132,9 @@ export async function* readResponseChunks(
       }
     }
   } finally {
+    if (!reachedEof) {
+      await Promise.resolve(reader.cancel?.()).catch(() => {});
+    }
     reader.releaseLock?.();
   }
 }
@@ -153,11 +161,11 @@ export async function readResponseError(response: Pick<TTSFetchResponse, 'text'>
 }
 
 export function decodeBase64Audio(data: string): Uint8Array {
-  return Uint8Array.from(Buffer.from(data, 'base64'));
+  return new Uint8Array(Buffer.from(data, 'base64'));
 }
 
 export function decodeHexAudio(data: string): Uint8Array {
-  return Uint8Array.from(Buffer.from(data, 'hex'));
+  return new Uint8Array(Buffer.from(data, 'hex'));
 }
 
 export function socketMessageToString(data: WebSocket.RawData): string {

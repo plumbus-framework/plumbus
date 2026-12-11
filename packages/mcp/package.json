@@ -1,6 +1,6 @@
 {
   "name": "@plumbus/mcp",
-  "version": "0.7.2",
+  "version": "0.7.3",
   "description": "Plumbus MCP runtime \u2014 expose capabilities to AI agents over Model Context Protocol",
   "type": "module",
   "main": "./dist/index.js",
@@ -25,6 +25,7 @@
     "build": "tsc -b",
     "dev": "tsc -b --watch",
     "test": "vitest run",
+    "test:memory": "vitest run --passWithNoTests",
     "lint": "biome lint ./src",
     "format": "biome format --write ./src",
     "format:check": "biome format ./src",

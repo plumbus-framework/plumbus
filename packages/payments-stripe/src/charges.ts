@@ -279,7 +279,9 @@ export async function createInvoiceCharge(
       { ...onIt, idempotencyKey: `${input.idempotencyKey}:invoice` },
     ));
   if (invoice.status === 'draft') {
-    if ((invoice.lines?.data.length ?? 0) === 0) {
+    if ((invoice.lines?.data.length ?? 0) === 0 && input.items.length > 0) {
+      // Create invoice items sequentially to preserve deterministic line-item
+      // ordering on customer-facing invoices and avoid Stripe draft-invoice locks.
       for (const [index, item] of input.items.entries()) {
         await stripe.invoiceItems.create(
           {

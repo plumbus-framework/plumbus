@@ -200,4 +200,73 @@ describe('In-Memory Vector Store', () => {
     const results = await store.search([1, 0], { limit: 10, minScore: 0.5 });
     expect(results).toHaveLength(1);
   });
+
+  it('inserts embeddings per batch during ingest and forwards abort signal on retrieve', async () => {
+    const insertSizes: number[] = [];
+    const seenSignals: (AbortSignal | undefined)[] = [];
+    const provider = {
+      name: 'mock',
+      complete: async () => {
+        throw new Error('not used');
+      },
+      async *stream() {
+        yield { type: 'done' as const };
+      },
+      async embed(req: { texts: string[]; signal?: AbortSignal }) {
+        seenSignals.push(req.signal);
+        return {
+          embeddings: req.texts.map(() => [1, 0]),
+          model: 'mock-embed',
+          usage: { totalTokens: req.texts.length },
+        };
+      },
+    };
+    const vectorStore = {
+      async insert(chunks: { id: string }[]) {
+        insertSizes.push(chunks.length);
+      },
+      async search() {
+        return [];
+      },
+      async deleteByDocumentId() {},
+    };
+
+    // Default: batches embeddings but inserts atomically once after all batches succeed
+    const atomicPipeline = createRAGPipeline({
+      provider,
+      vectorStore,
+      chunkConfig: { maxChunkSize: 10, overlap: 0 },
+      embeddingBatchSize: 2,
+    });
+    const atomicResult = await atomicPipeline.ingest({
+      documentId: 'doc-atomic',
+      content: 'aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd eeeeeeeeee',
+      source: 'test',
+    });
+    expect(atomicResult.chunkCount).toBeGreaterThan(2);
+    expect(insertSizes).toEqual([atomicResult.chunkCount]);
+
+    // Opt-in streaming: inserts each embedding batch incrementally
+    insertSizes.length = 0;
+    const streamingPipeline = createRAGPipeline({
+      provider,
+      vectorStore,
+      chunkConfig: { maxChunkSize: 10, overlap: 0 },
+      embeddingBatchSize: 2,
+      insertPerBatch: true,
+    });
+
+    const result = await streamingPipeline.ingest({
+      documentId: 'doc-batched',
+      content: 'aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd eeeeeeeeee',
+      source: 'test',
+    });
+    expect(result.chunkCount).toBeGreaterThan(2);
+    expect(insertSizes.length).toBeGreaterThan(1);
+    expect(Math.max(...insertSizes)).toBeLessThanOrEqual(2);
+
+    const controller = new AbortController();
+    await atomicPipeline.retrieve({ query: 'find me', signal: controller.signal });
+    expect(seenSignals.at(-1)).toBe(controller.signal);
+  });
 });

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createAuditService } from '../service.js';
+import { createBatchedAuditWriter } from '../writer.js';
 
 function makeMockDb() {
   const inserted: unknown[] = [];
@@ -173,4 +174,182 @@ it('rejects unsupported audit outcomes before writing', async () => {
     'Invalid audit outcome',
   );
   expect(write).not.toHaveBeenCalled();
+});
+
+describe('createBatchedAuditWriter', () => {
+  it('batches multiple writes into a single multi-row insert on flush and close', async () => {
+    const db = makeMockDb();
+    const writer = createBatchedAuditWriter(db as any, {
+      flushIntervalMs: 60_000,
+      maxBatchSize: 10,
+    });
+    const service = createAuditService({
+      db: db as any,
+      auth: { userId: 'u1', tenantId: 't1', roles: ['admin'], scopes: [], provider: 'test' },
+      component: 'orders',
+      writer,
+    });
+
+    await service.record('order.viewed');
+    await service.record('order.exported');
+    expect(writer.pendingCount).toBe(2);
+    expect(db.insert).not.toHaveBeenCalled();
+
+    await writer.flush();
+    expect(writer.pendingCount).toBe(0);
+    expect(db.insert).toHaveBeenCalledTimes(1);
+    expect(Array.isArray(db.inserted[0])).toBe(true);
+    expect(db.inserted[0]).toHaveLength(2);
+
+    await service.record('order.archived');
+    await writer.close();
+    expect(db.insert).toHaveBeenCalledTimes(2);
+    expect(db.inserted[1]).toHaveLength(1);
+  });
+
+  it('auto-flushes when maxBatchSize is reached and falls back to direct writes after close', async () => {
+    const db = makeMockDb();
+    const writer = createBatchedAuditWriter(db as any, {
+      flushIntervalMs: 60_000,
+      maxBatchSize: 2,
+    });
+
+    await writer.write({ component: 'a', action: 'x', outcome: 'success' });
+    expect(db.insert).not.toHaveBeenCalled();
+    await writer.write({ component: 'a', action: 'y', outcome: 'success' });
+    await writer.flush();
+    expect(db.insert).toHaveBeenCalledTimes(1);
+    expect(db.inserted[0]).toHaveLength(2);
+
+    await writer.close();
+    await writer.write({ component: 'a', action: 'after-close', outcome: 'success' });
+    expect(db.insert).toHaveBeenCalledTimes(2);
+  });
+
+  it('caps in-memory queue at maxQueueSize and notifies onError on overflow or flush failure', async () => {
+    const onError = vi.fn();
+    const failingDb = {
+      insert: vi.fn().mockReturnValue({
+        values: vi.fn().mockReturnValue({
+          onConflictDoNothing: () => Promise.reject(new Error('db down')),
+        }),
+      }),
+    };
+    const writer = createBatchedAuditWriter(failingDb as any, {
+      flushIntervalMs: 60_000,
+      maxBatchSize: 20,
+      maxQueueSize: 20,
+      onError,
+    });
+
+    // Trigger queue overflow without hitting maxBatchSize auto-flush by using a smaller maxQueueSize
+    const cappedWriter = createBatchedAuditWriter(failingDb as any, {
+      flushIntervalMs: 60_000,
+      maxBatchSize: 5,
+      maxQueueSize: 5,
+      onError,
+    });
+    // Test explicit flush rejection when DB is down
+    await writer.write({ component: 'a', action: 'ev-1', outcome: 'success' });
+    await expect(writer.flush()).rejects.toThrow('db down');
+    expect(onError).toHaveBeenCalledWith(expect.any(Error), 1);
+    await writer.close();
+
+    // Test overflow eviction + onError when writes outpace flush
+    onError.mockClear();
+    let releaseInsert!: () => void;
+    const blockingDb = {
+      insert: vi.fn().mockReturnValue({
+        values: vi.fn().mockReturnValue({
+          onConflictDoNothing: () =>
+            new Promise<void>((resolve) => {
+              releaseInsert = resolve;
+            }),
+        }),
+      }),
+    };
+    const slowWriter = createBatchedAuditWriter(blockingDb as any, {
+      flushIntervalMs: 60_000,
+      maxBatchSize: 2,
+      maxQueueSize: 3,
+      onError,
+    });
+    // First 2 trigger an in-flight flush (blocking); next 4 fill queue past maxQueueSize=3
+    await slowWriter.write({ component: 'a', action: 'ev-0', outcome: 'success' });
+    await slowWriter.write({ component: 'a', action: 'ev-1', outcome: 'success' });
+    await slowWriter.write({ component: 'a', action: 'ev-2', outcome: 'success' });
+    await slowWriter.write({ component: 'a', action: 'ev-3', outcome: 'success' });
+    await slowWriter.write({ component: 'a', action: 'ev-4', outcome: 'success' });
+    await slowWriter.write({ component: 'a', action: 'ev-5', outcome: 'success' });
+    expect(slowWriter.pendingCount).toBeLessThanOrEqual(3);
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError.mock.calls[0]?.[0]).toBeInstanceOf(Error);
+    expect((onError.mock.calls[0]?.[0] as Error).message).toMatch(/overflow/i);
+    expect(onError.mock.calls[0]?.[1]).toBe(1);
+    releaseInsert();
+    // Resolve any follow-up batch insert
+    blockingDb.insert.mockReturnValue({
+      values: vi.fn().mockReturnValue({
+        onConflictDoNothing: () => Promise.resolve(),
+      }),
+    });
+    await slowWriter.close();
+    await cappedWriter.close();
+  });
+
+  it('drains remaining batches during close() even if an earlier batch fails', async () => {
+    const onError = vi.fn();
+    const persistedBatches: unknown[][] = [];
+    let callCount = 0;
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const partialFailDb = {
+      insert: vi.fn().mockReturnValue({
+        values: vi.fn().mockImplementation((rows: unknown[]) => ({
+          onConflictDoNothing: async () => {
+            callCount++;
+            if (callCount === 1) {
+              await firstGate;
+              persistedBatches.push(rows);
+              return;
+            }
+            if (callCount === 2) {
+              throw new Error('second batch failed');
+            }
+            persistedBatches.push(rows);
+          },
+        })),
+      }),
+    };
+
+    const writer = createBatchedAuditWriter(partialFailDb as any, {
+      flushIntervalMs: 60_000,
+      maxBatchSize: 2,
+      maxQueueSize: 10,
+      onError,
+    });
+
+    // Batch 1 starts and pauses on firstGate
+    await writer.write({ component: 'a', action: 'r1', outcome: 'success' });
+    await writer.write({ component: 'a', action: 'r2', outcome: 'success' });
+    await Promise.resolve();
+    // Queue 4 more rows while batch 1 is in flight (2 more batches for drain)
+    await writer.write({ component: 'a', action: 'r3', outcome: 'success' });
+    await writer.write({ component: 'a', action: 'r4', outcome: 'success' });
+    await writer.write({ component: 'a', action: 'r5', outcome: 'success' });
+    await writer.write({ component: 'a', action: 'r6', outcome: 'success' });
+
+    const closePromise = writer.close();
+    releaseFirst();
+    await closePromise.catch(() => {});
+
+    expect(callCount).toBe(3);
+    expect(persistedBatches).toHaveLength(2);
+    expect(persistedBatches[0]).toHaveLength(2);
+    expect(persistedBatches[1]).toHaveLength(2);
+    expect(writer.pendingCount).toBe(0);
+    expect(onError).toHaveBeenCalledTimes(1);
+  });
 });

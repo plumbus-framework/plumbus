@@ -85,38 +85,57 @@ export async function publishPendingJobs(
   logger: Pick<LoggerService, 'error'> = console,
 ): Promise<number> {
   const token = randomUUID();
-  const claimed = await db.execute<{ id: string }>(sql`
+  const claimed = await db.execute<{
+    id: string;
+    capability_domain: string;
+    capability_name: string;
+    input_json: unknown;
+    auth_snapshot_json: unknown;
+    tenant_id: string | null;
+    correlation_id: string | null;
+    source: string;
+    created_at: Date | string;
+    dispatch_attempts: number;
+  }>(sql`
     UPDATE job_executions SET dispatch_lease_token = ${token}, dispatch_lease_expires_at = now() + interval '30 seconds'
     WHERE id IN (SELECT id FROM job_executions WHERE dispatch_pending = true AND status = 'queued'
       AND dispatch_after <= now() AND (dispatch_lease_expires_at IS NULL OR dispatch_lease_expires_at < now())
       ${jobId ? sql`AND id = ${jobId}` : sql``}
-      ORDER BY dispatch_after FOR UPDATE SKIP LOCKED LIMIT ${limit}) RETURNING id
+      ORDER BY dispatch_after FOR UPDATE SKIP LOCKED LIMIT ${limit})
+    RETURNING id, capability_domain, capability_name, input_json, auth_snapshot_json,
+      tenant_id, correlation_id, source, created_at, dispatch_attempts
   `);
   let count = 0;
-  for (const { id } of claimed) {
-    const [row] = await db
-      .select()
-      .from(jobExecutionsTable)
-      .where(and(eq(jobExecutionsTable.id, id), eq(jobExecutionsTable.dispatchLeaseToken, token)));
-    if (!row) continue;
+  for (const row of claimed) {
+    const id = row.id;
+    const capabilityDomain = row.capability_domain;
+    const capabilityName = row.capability_name;
+    const inputJson = row.input_json;
+    const authSnapshotJson = row.auth_snapshot_json;
+    const tenantId = row.tenant_id;
+    const correlationId = row.correlation_id;
+    const source = row.source;
+    const createdAt =
+      row.created_at instanceof Date ? row.created_at : new Date(String(row.created_at));
+    const dispatchAttempts = Number(row.dispatch_attempts ?? 0);
     const auth = z
       .object({ userId: z.string().optional() })
       .passthrough()
-      .safeParse(row.authSnapshotJson);
+      .safeParse(authSnapshotJson);
     try {
       await queue.publish({
         id,
-        eventType: jobEventType(row.capabilityDomain, row.capabilityName),
+        eventType: jobEventType(capabilityDomain, capabilityName),
         version: '1',
-        occurredAt: row.createdAt,
+        occurredAt: createdAt,
         actor: auth.success ? (auth.data.userId ?? 'anonymous') : 'anonymous',
-        tenantId: row.tenantId ?? undefined,
-        correlationId: row.correlationId ?? id,
+        tenantId: tenantId ?? undefined,
+        correlationId: correlationId ?? id,
         payload: {
           jobExecutionId: id,
-          capability: { domain: row.capabilityDomain, name: row.capabilityName },
-          input: row.inputJson,
-          source: row.source,
+          capability: { domain: capabilityDomain, name: capabilityName },
+          input: inputJson,
+          source,
         },
       });
       await db
@@ -129,16 +148,16 @@ export async function publishPendingJobs(
     } catch {
       logger.error('Job publication pending retry', {
         jobId: id,
-        attempt: row.dispatchAttempts + 1,
+        attempt: dispatchAttempts + 1,
       });
       await db
         .update(jobExecutionsTable)
         .set({
           dispatchLeaseToken: null,
           dispatchLeaseExpiresAt: null,
-          dispatchAttempts: row.dispatchAttempts + 1,
+          dispatchAttempts: dispatchAttempts + 1,
           dispatchAfter: new Date(
-            Date.now() + Math.min(60000, 1000 * 2 ** Math.min(row.dispatchAttempts, 6)),
+            Date.now() + Math.min(60000, 1000 * 2 ** Math.min(dispatchAttempts, 6)),
           ),
         })
         .where(

@@ -71,6 +71,7 @@ export interface ExplanationTracker {
   getRecords(filter?: ExplanationFilter): ExplanationRecord[];
   getByComponent(component: string): ExplanationRecord[];
   getByType(type: ExplanationType): ExplanationRecord[];
+  clear?(): void;
 }
 
 export interface ExplanationFilter {
@@ -86,10 +87,21 @@ export interface ExplanationTrackerConfig {
   audit?: AuditService;
   actor?: string;
   tenantId?: string;
+  /** Maximum in-memory explanation records retained before dropping oldest (default: 1_000). */
+  maxRecords?: number;
 }
 
+const DEFAULT_MAX_EXPLANATION_RECORDS = 1_000;
+
 export function createExplanationTracker(config?: ExplanationTrackerConfig): ExplanationTracker {
+  const maxRecords = Math.max(1, Math.floor(config?.maxRecords ?? DEFAULT_MAX_EXPLANATION_RECORDS));
   const records: ExplanationRecord[] = [];
+  let head = 0;
+
+  function toOrderedRecords(): ExplanationRecord[] {
+    if (records.length < maxRecords || head === 0) return [...records];
+    return [...records.slice(head), ...records.slice(0, head)];
+  }
 
   function addRecord(
     type: ExplanationType,
@@ -113,14 +125,23 @@ export function createExplanationTracker(config?: ExplanationTrackerConfig): Exp
       tenantId: config?.tenantId,
       metadata,
     };
-    records.push(record);
+    if (records.length < maxRecords) {
+      records.push(record);
+    } else {
+      records[head] = record;
+      head = (head + 1) % maxRecords;
+    }
 
     if (config?.audit) {
-      config.audit.record(`explanation.${type}`, {
-        explanationId: record.id,
-        component,
-        decision,
-        outcome,
+      void Promise.resolve(
+        config.audit.record(`explanation.${type}`, {
+          explanationId: record.id,
+          component,
+          decision,
+          outcome,
+        }),
+      ).catch(() => {
+        // Best-effort audit linkage must never cause unhandled rejections
       });
     }
 
@@ -215,16 +236,22 @@ export function createExplanationTracker(config?: ExplanationTrackerConfig): Exp
     },
 
     getRecords(filter) {
-      if (!filter) return [...records];
-      return records.filter((r) => matchesFilter(r, filter));
+      const ordered = toOrderedRecords();
+      if (!filter) return ordered;
+      return ordered.filter((r) => matchesFilter(r, filter));
     },
 
     getByComponent(component) {
-      return records.filter((r) => r.component === component);
+      return toOrderedRecords().filter((r) => r.component === component);
     },
 
     getByType(type) {
-      return records.filter((r) => r.type === type);
+      return toOrderedRecords().filter((r) => r.type === type);
+    },
+
+    clear() {
+      records.length = 0;
+      head = 0;
     },
   };
 }

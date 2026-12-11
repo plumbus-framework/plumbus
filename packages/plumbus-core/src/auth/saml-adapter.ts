@@ -5,11 +5,22 @@ import type { AuthAdapter } from './adapter.js';
 
 const require = createRequire(import.meta.url);
 
-function loadXmlDependencies() {
+interface CachedXmlDependencies {
+  DOMParser: typeof import('@xmldom/xmldom')['DOMParser'];
+  SignedXml: typeof import('xml-crypto')['SignedXml'];
+  xpath: typeof import('xpath');
+  parser: InstanceType<typeof import('@xmldom/xmldom')['DOMParser']>;
+}
+
+let cachedXmlDeps: CachedXmlDependencies | undefined;
+
+function loadXmlDependencies(): CachedXmlDependencies {
+  if (cachedXmlDeps) return cachedXmlDeps;
   const { DOMParser } = require('@xmldom/xmldom') as typeof import('@xmldom/xmldom');
   const { SignedXml } = require('xml-crypto') as typeof import('xml-crypto');
   const xpath = require('xpath') as typeof import('xpath');
-  return { DOMParser, SignedXml, xpath };
+  cachedXmlDeps = { DOMParser, SignedXml, xpath, parser: new DOMParser() };
+  return cachedXmlDeps;
 }
 
 // ── SAML Adapter ──
@@ -84,14 +95,15 @@ export function createSamlAdapter(config: SamlAdapterConfig): AuthAdapter & {
   const recipient = config.recipient ?? config.audience;
 
   function parseAssertion(xml: string, expectedRequestId?: string): SamlAuthResult | null {
-    let verifiedAssertion: XmlDocument | null;
+    let verified: { verifiedAssertion: XmlDocument; rawDoc: XmlDocument } | null;
     try {
-      verifiedAssertion = verifySignedAssertion(xml, config.idpCertificate);
+      verified = verifySignedAssertion(xml, config.idpCertificate);
     } catch {
       return null;
     }
-    if (!verifiedAssertion) return null;
-    const { DOMParser, xpath } = loadXmlDependencies();
+    if (!verified) return null;
+    const { verifiedAssertion, rawDoc } = verified;
+    const { xpath } = loadXmlDependencies();
 
     const issuer = readElementText(verifiedAssertion, 'Issuer');
     if (!issuer || issuer !== config.issuer) return null;
@@ -114,7 +126,6 @@ export function createSamlAdapter(config: SamlAdapterConfig): AuthAdapter & {
       return null;
     const confirmationExpiry = Date.parse(confirmation.getAttribute('NotOnOrAfter') ?? '');
     if (!Number.isFinite(confirmationExpiry) || confirmationExpiry <= Date.now()) return null;
-    const rawDoc = new DOMParser().parseFromString(xml, 'text/xml');
     const response = rawDoc.documentElement;
     if (response?.localName === 'Response') {
       if (response.getAttribute('Destination') !== recipient) return null;
@@ -193,9 +204,12 @@ export function createSamlAdapter(config: SamlAdapterConfig): AuthAdapter & {
   };
 }
 
-function verifySignedAssertion(xml: string, certPem: string): XmlDocument | null {
-  const { DOMParser, SignedXml, xpath } = loadXmlDependencies();
-  const doc = new DOMParser().parseFromString(xml, 'text/xml');
+function verifySignedAssertion(
+  xml: string,
+  certPem: string,
+): { verifiedAssertion: XmlDocument; rawDoc: XmlDocument } | null {
+  const { parser, SignedXml, xpath } = loadXmlDependencies();
+  const doc = parser.parseFromString(xml, 'text/xml');
 
   const assertions = xpath.select(ASSERTION_XPATH, asDomNode(doc)) as Node[];
   if (assertions.length !== 1) return null;
@@ -210,11 +224,11 @@ function verifySignedAssertion(xml: string, certPem: string): XmlDocument | null
   const signedRefs = sig.getSignedReferences();
   if (signedRefs.length !== 1) return null;
 
-  const verifiedDoc = new DOMParser().parseFromString(signedRefs[0] ?? '', 'text/xml');
+  const verifiedDoc = parser.parseFromString(signedRefs[0] ?? '', 'text/xml');
   const verifiedAssertions = xpath.select(ASSERTION_XPATH, asDomNode(verifiedDoc)) as Node[];
   if (verifiedAssertions.length !== 1) return null;
 
-  return verifiedDoc;
+  return { verifiedAssertion: verifiedDoc, rawDoc: doc };
 }
 
 function normalizeCertificate(cert: string): string {

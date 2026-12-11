@@ -50,6 +50,11 @@ export interface RegisterMcpOnFastifyOptions {
    */
   sessionIdleTimeoutMs?: number;
   /**
+   * Stateful mode only: maximum number of concurrent sessions kept in memory
+   * before rejecting new `initialize` requests (default: `1_000`).
+   */
+  maxSessions?: number;
+  /**
    * Make the transport an OAuth 2.0 protected resource (MCP authorization spec
    * 2025-11-25, RFC 9728). Serves the protected-resource metadata, answers missing
    * or invalid tokens with a `WWW-Authenticate` challenge pointing at it, and refuses
@@ -151,6 +156,11 @@ export async function registerMcpOnFastify(
     );
   }
 
+  const maxSessions = mcpOptions.maxSessions ?? 1_000;
+  if (!(Number.isInteger(maxSessions) && maxSessions > 0)) {
+    throw new RangeError(`maxSessions must be a positive integer, got ${String(maxSessions)}`);
+  }
+
   const sessions = new Map<string, McpHttpSession>();
 
   const armIdleTimer = (session: McpHttpSession): void => {
@@ -162,23 +172,46 @@ export async function registerMcpOnFastify(
     session.idleTimer.unref?.();
   };
 
-  /** Track a request against its session so idle expiry never cuts an open stream. */
+  /** Track a request against its session so idle expiry and capacity eviction never cut an open stream. */
   const trackRequest = (session: McpHttpSession, reply: FastifyReply): void => {
-    if (sessionIdleTimeoutMs === undefined) return;
     session.inFlight++;
     if (session.idleTimer) clearTimeout(session.idleTimer);
     session.idleTimer = undefined;
     reply.raw.once('close', () => {
-      session.inFlight--;
+      session.inFlight = Math.max(0, session.inFlight - 1);
       armIdleTimer(session);
     });
   };
 
+  /** Evict the least-recently-used idle session (`inFlight === 0`) when at capacity. */
+  const evictOldestIdleSession = (): boolean => {
+    for (const [id, candidate] of sessions) {
+      if (candidate.inFlight > 0) continue;
+      if (candidate.idleTimer) {
+        clearTimeout(candidate.idleTimer);
+        candidate.idleTimer = undefined;
+      }
+      sessions.delete(id);
+      releaseMcpSessionTasks(id);
+      void candidate.transport.close().catch(() => {});
+      void candidate.server.close().catch(() => {});
+      return true;
+    }
+    return false;
+  };
+
   // preClose: open SSE streams would otherwise keep `app.close()` waiting.
   app.addHook('preClose', async () => {
-    const open = [...sessions.values()];
+    const entries = [...sessions.entries()];
     sessions.clear();
-    await Promise.allSettled(open.map((s) => s.transport.close()));
+    for (const [id, s] of entries) {
+      if (s.idleTimer) {
+        clearTimeout(s.idleTimer);
+        s.idleTimer = undefined;
+      }
+      releaseMcpSessionTasks(id);
+    }
+    await Promise.allSettled(entries.map(([, s]) => s.transport.close()));
     await compatServer.close().catch(() => {});
   });
 
@@ -213,8 +246,16 @@ export async function registerMcpOnFastify(
 
     if (stateless) {
       // The SDK refuses to reuse a stateless transport: one server + transport per request.
-      // Instructions are resolved for this request's principal.
-      const server = await createMcpServerForCaller(config, auth);
+      // Reuse the already-authenticated principal when the SDK invokes authenticate() with
+      // the exact same Authorization header to avoid verifying the token twice per request.
+      const statelessConfig: McpServerConfig = {
+        ...config,
+        authAdapter: {
+          ...config.authAdapter,
+          authenticate: async (h) => (h === header ? auth : config.authAdapter.authenticate(h)),
+        },
+      };
+      const server = await createMcpServerForCaller(statelessConfig, auth);
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
         maxRequestBodySize,
@@ -239,6 +280,9 @@ export async function registerMcpOnFastify(
       if (!session || session.principal !== principalKey(auth)) {
         return sendJsonRpcError(reply, 404, -32001, 'Session not found');
       }
+      // Refresh LRU position so active sessions are evicted after idle ones.
+      sessions.delete(sessionId);
+      sessions.set(sessionId, session);
       trackRequest(session, reply);
       reply.hijack();
       await session.transport.handleRequest(request.raw, reply.raw, request.body);
@@ -247,6 +291,10 @@ export async function registerMcpOnFastify(
 
     if (request.method !== 'POST' || !isInitializeBody(request.body)) {
       return sendJsonRpcError(reply, 400, -32000, 'Bad Request: No valid session ID provided');
+    }
+
+    if (sessions.size >= maxSessions && !evictOldestIdleSession()) {
+      return sendJsonRpcError(reply, 503, -32000, 'Too many active MCP sessions');
     }
 
     const principal = principalKey(auth);

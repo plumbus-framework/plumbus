@@ -177,5 +177,31 @@ describe('ExplanationTracker', () => {
       expect(auditLog).toHaveLength(1);
       expect(auditLog[0]?.eventType).toBe('explanation.authorization');
     });
+
+    it('bounds retained records via ring buffer, supports clear(), and swallows audit failures', async () => {
+      const unhandled: unknown[] = [];
+      const onUnhandled = (err: unknown) => unhandled.push(err);
+      process.on('unhandledRejection', onUnhandled);
+      try {
+        const tracker = createExplanationTracker({
+          maxRecords: 3,
+          audit: { record: async () => Promise.reject(new Error('audit down')) },
+        });
+        for (let i = 0; i < 5; i++) {
+          tracker.recordAuthorization({ capability: `cap-${i}`, actor: 'u1', decision: 'allow' });
+        }
+        expect(tracker.getRecords().map((r) => r.component)).toEqual([
+          'capability:cap-2',
+          'capability:cap-3',
+          'capability:cap-4',
+        ]);
+        tracker.clear();
+        expect(tracker.getRecords()).toHaveLength(0);
+        await new Promise((r) => setTimeout(r, 10));
+        expect(unhandled).toHaveLength(0);
+      } finally {
+        process.off('unhandledRejection', onUnhandled);
+      }
+    });
   });
 });

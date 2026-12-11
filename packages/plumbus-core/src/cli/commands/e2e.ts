@@ -103,6 +103,16 @@ interface E2EOptions {
   baseUrl?: string;
   config?: string;
   skipServer?: boolean;
+  prod?: boolean;
+}
+
+/**
+ * Build the `npx` arguments used to launch the frontend server for e2e tests.
+ * Defaults to `next dev`; pass `prod = true` (`plumbus e2e --prod`) to run
+ * `next start` against a prebuilt `.next` directory in CI.
+ */
+export function buildFrontendServerArgs(port: string, prod = false): string[] {
+  return ['next', prod ? 'start' : 'dev', '--port', port];
 }
 
 /**
@@ -173,6 +183,7 @@ export function registerE2ECommand(program: Command): void {
     .option('--base-url <url>', 'Base URL for the frontend server')
     .option('--config <path>', 'Vitest e2e config file path')
     .option('--skip-server', 'Skip starting the frontend server (assume already running)')
+    .option('--prod', 'Run `next start` against a prebuilt `.next` directory instead of `next dev`')
     .allowUnknownOption()
     .action(async (options: E2EOptions, cmd) => {
       const cwd = process.cwd();
@@ -193,6 +204,17 @@ export function registerE2ECommand(program: Command): void {
       if (!options.skipServer && !existsSync(join(frontendDir, 'package.json'))) {
         logError(`Frontend directory not found: ${frontendDir}`);
         logError('Specify the frontend directory with --frontend-dir <dir> or use --skip-server');
+        process.exitCode = 1;
+        return;
+      }
+
+      if (
+        !options.skipServer &&
+        options.prod &&
+        !existsSync(join(frontendDir, '.next', 'BUILD_ID'))
+      ) {
+        logError(`Prebuilt Next.js output not found in ${join(frontendDir, '.next')}`);
+        logError('Run `next build` in the frontend directory before `plumbus e2e --prod`.');
         process.exitCode = 1;
         return;
       }
@@ -226,8 +248,9 @@ export function registerE2ECommand(program: Command): void {
         if (!options.skipServer) {
           await assertPortFree(Number(port));
 
-          info(`Starting frontend dev server on port ${port}...`);
-          serverProcess = spawn('npx', ['next', 'dev', '--port', port], {
+          const serverLabel = options.prod ? 'production' : 'dev';
+          info(`Starting frontend ${serverLabel} server on port ${port}...`);
+          serverProcess = spawn('npx', buildFrontendServerArgs(port, options.prod), {
             cwd: frontendDir,
             stdio: ['ignore', 'pipe', 'pipe'],
             detached: true,

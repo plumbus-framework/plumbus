@@ -5,6 +5,7 @@ import {
   createPlumbusMetrics,
   createStructuredLogger,
   createTraceContext,
+  createTracer,
   generateSpanId,
   generateTraceId,
   withLogMasking,
@@ -392,6 +393,40 @@ describe('Observability', () => {
       logger.info('test', { ssn: '123', name: 'Alice' });
       expect(calls[0]?.ssn).toBe('***MASKED***');
       expect(calls[0]?.name).toBe('Alice');
+    });
+  });
+
+  describe('memory bounds', () => {
+    it('caps metric label cardinality per metric', () => {
+      const registry = createMetricsRegistry({ maxSeriesPerMetric: 3 });
+      const c = registry.counter('req_total', 'Requests');
+      const h = registry.histogram('req_ms', 'Duration');
+      const g = registry.gauge('req_active', 'Active');
+
+      for (let i = 0; i < 10; i++) {
+        c.inc({ id: String(i) });
+        h.observe(i, { id: String(i) });
+        g.set(i, { id: String(i) });
+      }
+      // Existing series still updates
+      c.inc({ id: '0' }, 5);
+      expect(c.get({ id: '0' })).toBe(6);
+      // Series past cap are dropped
+      expect(c.get({ id: '9' })).toBe(0);
+      expect(h.getCount({ id: '9' })).toBe(0);
+      expect(g.get({ id: '9' })).toBe(0);
+    });
+
+    it('caps finished spans in createTracer and clears them on flush() even without an exporter', () => {
+      const tracer = createTracer(undefined, undefined, { maxFinishedSpans: 3 });
+      for (let i = 0; i < 6; i++) {
+        const span = tracer.startSpan(`op-${i}`);
+        span.end();
+      }
+      expect(tracer.getFinishedSpans().map((s) => s.name)).toEqual(['op-3', 'op-4', 'op-5']);
+
+      tracer.flush();
+      expect(tracer.getFinishedSpans()).toHaveLength(0);
     });
   });
 });

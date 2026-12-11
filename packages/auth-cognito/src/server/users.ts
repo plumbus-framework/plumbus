@@ -67,6 +67,8 @@ export interface CognitoPoolUsers {
   setUserEnabled(username: string, enabled: boolean): Promise<{ found: boolean }>;
   /** Replaces the email attribute and marks it verified. */
   updateEmail(username: string, email: string): Promise<void>;
+  /** Releases the underlying AWS SDK HTTP client when owned by this instance. */
+  close?(): void;
 }
 
 const CUSTOM_CHALLENGE = 'CUSTOM_CHALLENGE';
@@ -81,7 +83,7 @@ export function createCognitoPoolUsers(options: CognitoPoolUsersOptions): Cognit
   assertUserPoolId(options.userPoolId);
   if (!options.clientId) throw new TypeError('clientId is required');
   const keys = validateAttestationKeys(options.attestationKeys);
-  const { send } = openCognitoConnection(options);
+  const { send, destroy } = openCognitoConnection(options);
   const { userPoolId, clientId } = options;
   const issuer = cognitoUserPoolIssuer(userPoolId, { endpoint: options.endpoint });
   const verifier = createCognitoIdTokenVerifier({ issuer, clientId });
@@ -230,5 +232,6 @@ export function createCognitoPoolUsers(options: CognitoPoolUsersOptions): Cognit
     signIn,
     setUserEnabled: directory.setUserEnabled,
     updateEmail: directory.updateEmail,
+    close: destroy,
   });
 }

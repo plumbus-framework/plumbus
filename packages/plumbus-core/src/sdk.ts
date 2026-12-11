@@ -110,9 +110,18 @@ export {
   LOCALE_COOKIE_NAME,
 } from './api/index.js';
 export type { AuditEvent, AuditWriter } from './types/audit.js';
-export type { AuditServiceConfig } from './audit/index.js';
+export type {
+  AuditServiceConfig,
+  BatchedAuditWriter,
+  BatchedAuditWriterOptions,
+} from './audit/index.js';
 // ── Audit ──
-export { auditRecords, createAuditService, createDatabaseAuditWriter } from './audit/index.js';
+export {
+  auditRecords,
+  createAuditService,
+  createBatchedAuditWriter,
+  createDatabaseAuditWriter,
+} from './audit/index.js';
 export type {
   AuthenticationRequest,
   AuthenticationResult,

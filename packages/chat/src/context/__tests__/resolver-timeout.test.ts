@@ -102,4 +102,43 @@ describe('C12 resolver timeout matrix', () => {
     );
     vi.useRealTimers();
   });
+
+  it('propagates the per-source abort signal to source.resolve and clears timers on completion', async () => {
+    vi.useFakeTimers();
+    try {
+      let observedSignal: AbortSignal | undefined;
+      const slow: ContextSource = {
+        kind: 'static',
+        id: 'slow',
+        resolve: (_ctx, turnCtx) => {
+          observedSignal = turnCtx.signal;
+          return new Promise(() => {
+            /* never resolves */
+          });
+        },
+      };
+      const parent = new AbortController();
+      const promise = resolveContextSources(
+        createTestContext(),
+        [slow],
+        {
+          sessionId: 's1',
+          ordinal: 0,
+          userId: 'u1',
+          audience: 'user',
+          locale: 'en',
+          signal: parent.signal,
+        },
+        { perSourceTimeoutMs: 50, onError: 'skip' },
+      );
+
+      await vi.advanceTimersByTimeAsync(60);
+      await promise;
+      expect(observedSignal?.aborted).toBe(true);
+      expect(parent.signal.aborted).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

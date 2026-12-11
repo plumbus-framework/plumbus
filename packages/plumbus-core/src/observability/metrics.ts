@@ -44,8 +44,19 @@ function labelKey(labels?: MetricLabels): string {
     .join(',');
 }
 
+export interface MetricsRegistryOptions {
+  /** Maximum distinct label combinations tracked per metric before dropping new series (default: 10_000). */
+  maxSeriesPerMetric?: number;
+}
+
+const DEFAULT_MAX_SERIES_PER_METRIC = 10_000;
+
 /** Create an in-memory metrics registry (Prometheus-style) */
-export function createMetricsRegistry(): MetricsRegistry {
+export function createMetricsRegistry(options?: MetricsRegistryOptions): MetricsRegistry {
+  const maxSeriesPerMetric = Math.max(
+    1,
+    Math.floor(options?.maxSeriesPerMetric ?? DEFAULT_MAX_SERIES_PER_METRIC),
+  );
   const counters = new Map<string, { help: string; values: Map<string, number> }>();
   const gauges = new Map<string, { help: string; values: Map<string, number> }>();
   const histograms = new Map<
@@ -63,6 +74,7 @@ export function createMetricsRegistry(): MetricsRegistry {
       return {
         inc(labels?: MetricLabels, value = 1) {
           const key = labelKey(labels);
+          if (!entry.values.has(key) && entry.values.size >= maxSeriesPerMetric) return;
           entry.values.set(key, (entry.values.get(key) ?? 0) + value);
         },
         get(labels?: MetricLabels) {
@@ -80,10 +92,12 @@ export function createMetricsRegistry(): MetricsRegistry {
       return {
         observe(value: number, labels?: MetricLabels) {
           const key = labelKey(labels);
-          const existing = entry.values.get(key) ?? { count: 0, sum: 0 };
-          existing.count++;
-          existing.sum += value;
-          entry.values.set(key, existing);
+          const existing = entry.values.get(key);
+          if (!existing && entry.values.size >= maxSeriesPerMetric) return;
+          const bucket = existing ?? { count: 0, sum: 0 };
+          bucket.count++;
+          bucket.sum += value;
+          entry.values.set(key, bucket);
         },
         getCount(labels?: MetricLabels) {
           return entry.values.get(labelKey(labels))?.count ?? 0;
@@ -102,7 +116,9 @@ export function createMetricsRegistry(): MetricsRegistry {
       }
       return {
         set(value: number, labels?: MetricLabels) {
-          entry.values.set(labelKey(labels), value);
+          const key = labelKey(labels);
+          if (!entry.values.has(key) && entry.values.size >= maxSeriesPerMetric) return;
+          entry.values.set(key, value);
         },
         get(labels?: MetricLabels) {
           return entry.values.get(labelKey(labels)) ?? 0;
@@ -244,20 +260,21 @@ export interface StructuredLoggerConfig {
 
 function maskLogMetadata(
   metadata: Record<string, unknown> | undefined,
-  maskKeys: string[] | undefined,
+  maskKeySet: ReadonlySet<string> | undefined,
 ): Record<string, unknown> | undefined {
-  if (!metadata || !maskKeys?.length) return metadata;
-  return maskSensitiveValues(metadata, maskKeys) as Record<string, unknown>;
+  if (!metadata || !maskKeySet || maskKeySet.size === 0) return metadata;
+  return maskSensitiveValues(metadata, maskKeySet) as Record<string, unknown>;
 }
 
 /** Wrap a logger so metadata keys in `maskKeys` are redacted before emit. */
 export function withLogMasking(logger: LoggerService, maskKeys?: string[]): LoggerService {
   if (!maskKeys?.length) return logger;
+  const maskKeySet = new Set(maskKeys);
   return {
-    debug: (message, metadata) => logger.debug(message, maskLogMetadata(metadata, maskKeys)),
-    info: (message, metadata) => logger.info(message, maskLogMetadata(metadata, maskKeys)),
-    warn: (message, metadata) => logger.warn(message, maskLogMetadata(metadata, maskKeys)),
-    error: (message, metadata) => logger.error(message, maskLogMetadata(metadata, maskKeys)),
+    debug: (message, metadata) => logger.debug(message, maskLogMetadata(metadata, maskKeySet)),
+    info: (message, metadata) => logger.info(message, maskLogMetadata(metadata, maskKeySet)),
+    warn: (message, metadata) => logger.warn(message, maskLogMetadata(metadata, maskKeySet)),
+    error: (message, metadata) => logger.error(message, maskLogMetadata(metadata, maskKeySet)),
   };
 }
 
@@ -272,7 +289,7 @@ export function createStructuredLogger(config?: StructuredLoggerConfig): LoggerS
     actorId: config?.actorId,
   };
   const minLevel = LOG_LEVEL_ORDER[config?.minLevel ?? 'info'];
-  const maskKeys = config?.maskKeys;
+  const maskKeySet = config?.maskKeys?.length ? new Set(config.maskKeys) : undefined;
 
   function emit(
     level: StructuredLogEntry['level'],
@@ -286,7 +303,7 @@ export function createStructuredLogger(config?: StructuredLoggerConfig): LoggerS
       message,
       timestamp: new Date().toISOString(),
       ...baseFields,
-      metadata: maskLogMetadata(metadata, maskKeys),
+      metadata: maskLogMetadata(metadata, maskKeySet),
     };
 
     const line = JSON.stringify(entry);
@@ -394,22 +411,43 @@ export interface Tracer {
   flush(): void;
 }
 
+export interface TracerOptions {
+  /** Maximum finished spans retained in memory before dropping oldest (default: 5_000). */
+  maxFinishedSpans?: number;
+}
+
+const DEFAULT_MAX_FINISHED_SPANS = 5_000;
+
 /** Create an in-memory tracer compatible with OpenTelemetry span semantics */
-export function createTracer(traceId?: string, exporter?: SpanExporter): Tracer {
+export function createTracer(
+  traceId?: string,
+  exporter?: SpanExporter,
+  options?: TracerOptions,
+): Tracer {
   const rootTraceId = traceId ?? generateTraceId();
+  const maxFinishedSpans = Math.max(
+    1,
+    Math.floor(options?.maxFinishedSpans ?? DEFAULT_MAX_FINISHED_SPANS),
+  );
   const finishedSpans: Span[] = [];
+  let head = 0;
+
+  function toOrderedSpans(): Span[] {
+    if (finishedSpans.length < maxFinishedSpans || head === 0) return [...finishedSpans];
+    return [...finishedSpans.slice(head), ...finishedSpans.slice(0, head)];
+  }
 
   return {
-    startSpan(name: string, options?: SpanOptions): Span {
+    startSpan(name: string, spanOptions?: SpanOptions): Span {
       const span: Span = {
         traceId: rootTraceId,
         spanId: generateSpanId(),
-        parentSpanId: options?.parentSpanId,
+        parentSpanId: spanOptions?.parentSpanId,
         name,
-        kind: options?.kind ?? 'internal',
+        kind: spanOptions?.kind ?? 'internal',
         startTime: Date.now(),
         status: 'unset',
-        attributes: { ...options?.attributes },
+        attributes: { ...spanOptions?.attributes },
 
         setAttribute(key: string, value: string | number | boolean) {
           span.attributes[key] = value;
@@ -428,7 +466,12 @@ export function createTracer(traceId?: string, exporter?: SpanExporter): Tracer 
         end() {
           span.endTime = Date.now();
           if (span.status === 'unset') span.status = 'ok';
-          finishedSpans.push(span);
+          if (finishedSpans.length < maxFinishedSpans) {
+            finishedSpans.push(span);
+          } else {
+            finishedSpans[head] = span;
+            head = (head + 1) % maxFinishedSpans;
+          }
         },
       };
 
@@ -436,14 +479,16 @@ export function createTracer(traceId?: string, exporter?: SpanExporter): Tracer 
     },
 
     getFinishedSpans() {
-      return [...finishedSpans];
+      return toOrderedSpans();
     },
 
     flush() {
-      if (exporter && finishedSpans.length > 0) {
-        exporter.export([...finishedSpans]);
-        finishedSpans.length = 0;
+      if (finishedSpans.length === 0) return;
+      if (exporter) {
+        exporter.export(toOrderedSpans());
       }
+      finishedSpans.length = 0;
+      head = 0;
     },
   };
 }

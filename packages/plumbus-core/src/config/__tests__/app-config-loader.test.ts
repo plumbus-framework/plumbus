@@ -39,4 +39,52 @@ describe('app.config.js loading', () => {
     expect(tsImport).not.toHaveBeenCalled();
     expect(config.queue.prefix).toBe('native');
   });
+
+  it('forwards database pool env vars through loadAppConfig only when DATABASE_POOL_ENFORCE=true', async () => {
+    const root = await jsConfigApp();
+    const withoutEnforce = await loadAppConfig(
+      {
+        env: {
+          DATABASE_POOL_SIZE: '7',
+          DATABASE_POOL_IDLE_TIMEOUT_SEC: '20',
+          DATABASE_POOL_CONNECT_TIMEOUT_SEC: '15',
+        },
+      },
+      root,
+      { javascriptOnly: true },
+    );
+    expect(withoutEnforce.database.poolSize).toBe(7);
+    expect(withoutEnforce.database.poolEnforce).toBe(false);
+
+    const withEnforce = await loadAppConfig(
+      {
+        env: {
+          DATABASE_POOL_SIZE: '7',
+          DATABASE_POOL_ENFORCE: 'true',
+          DATABASE_POOL_IDLE_TIMEOUT_SEC: '20',
+          DATABASE_POOL_CONNECT_TIMEOUT_SEC: '15',
+        },
+      },
+      root,
+      { javascriptOnly: true },
+    );
+    expect(withEnforce.database.poolSize).toBe(7);
+    expect(withEnforce.database.poolEnforce).toBe(true);
+    expect(withEnforce.database.poolIdleTimeoutSec).toBe(20);
+    expect(withEnforce.database.poolConnectTimeoutSec).toBe(15);
+
+    const disabledEnforce = await loadAppConfig(
+      {
+        env: {
+          DATABASE_POOL_SIZE: '7',
+          DATABASE_POOL_ENFORCE: 'false',
+          DATABASE_POOL_IDLE_TIMEOUT_SEC: '0',
+        },
+      },
+      root,
+      { javascriptOnly: true },
+    );
+    expect(disabledEnforce.database.poolEnforce).toBe(false);
+    expect(disabledEnforce.database.poolIdleTimeoutSec).toBe(0);
+  });
 });

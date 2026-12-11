@@ -390,41 +390,48 @@ If images exceed these sizes, you are likely not using `pnpm deploy` (Rule 5) or
 ### Backend Dockerfile
 
 ```dockerfile
+# syntax=docker/dockerfile:1.7
 # ==============================================================
 # BACKEND DOCKERFILE — Reference template
 # See "Docker Rules" section above for the rationale behind each step.
 # ==============================================================
 
 # ---- Base ----
-FROM node:22-alpine AS base
-RUN corepack enable && corepack prepare pnpm@latest --activate
+FROM node:24-alpine AS base
+RUN corepack enable && corepack prepare pnpm@10.32.0 --activate && \
+    pnpm config set store-dir /pnpm/store
 WORKDIR /app
 
 # ---- Full dependencies (needed for plumbus generate and pnpm build) ----
 FROM base AS deps
 # DO NOT copy pnpm-workspace.yaml — it may have local dev overrides.
+# (If pnpm-lock.yaml relies on workspace overrides, drop --frozen-lockfile.)
 COPY package.json pnpm-lock.yaml ./
-RUN pnpm install
+RUN --mount=type=cache,id=pnpm,target=/pnpm/store \
+    pnpm install --frozen-lockfile
 
 # ---- Production dependencies only ----
 # Strip @plumbus/ui and devDependencies — backend doesn't need them at runtime.
 # This saves ~300 MB (next, react, tailwindcss, etc. are excluded).
 # After install, remove test/build tools from @plumbus/core transitive deps.
-FROM node:22-alpine AS proddeps
+# Tip: when migrations run as a separate CI/K8s Job (Rule 9), you can also
+# strip vite, rollup, and drizzle-kit from the API/worker runner image.
+FROM node:24-alpine AS proddeps
 WORKDIR /app
 COPY package.json ./
 ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
-RUN node -e "\
-  const p = JSON.parse(require('fs').readFileSync('package.json','utf8'));\
-  for (const k of ['@plumbus/ui'])\
-    delete (p.dependencies||{})[k];\
-  delete p.devDependencies;\
-  require('fs').writeFileSync('package.json', JSON.stringify(p, null, 2));" && \
-  npm install --omit=dev && \
-  rm -rf node_modules/@vitest node_modules/vitest \
-         node_modules/playwright-core node_modules/playwright \
-         node_modules/@esbuild node_modules/esbuild \
-         node_modules/typescript
+RUN --mount=type=cache,id=npm,target=/root/.npm \
+    node -e "\
+      const p = JSON.parse(require('fs').readFileSync('package.json','utf8'));\
+      for (const k of ['@plumbus/ui'])\
+        delete (p.dependencies||{})[k];\
+      delete p.devDependencies;\
+      require('fs').writeFileSync('package.json', JSON.stringify(p, null, 2));" && \
+    npm install --omit=dev && \
+    rm -rf node_modules/@vitest node_modules/vitest \
+           node_modules/playwright-core node_modules/playwright \
+           node_modules/@esbuild node_modules/esbuild \
+           node_modules/typescript
 
 # ---- Generate .plumbus/ ----
 # DO: Generate inside Docker. DO NOT: Copy from host.
@@ -445,7 +452,7 @@ COPY drizzle/ ./drizzle/
 RUN pnpm build
 
 # ---- Runner ----
-FROM node:22-alpine AS runner
+FROM node:24-alpine AS runner
 WORKDIR /app
 ENV NODE_ENV=production
 RUN addgroup --system --gid 1001 plumbus && \
@@ -464,19 +471,23 @@ HEALTHCHECK CMD wget -q -O /dev/null http://localhost:3000/ready || exit 1
 ENTRYPOINT ["./entrypoint.sh"]
 ```
 
+> **Alternative lockfile-pinned `proddeps`:** If you want `proddeps` strictly locked to `pnpm-lock.yaml` instead of `npm install --omit=dev`, use `pnpm deploy --prod --legacy /app/prod` from the `deps` stage and keep a separate CI step that verifies npm peer resolution.
+
 ### Frontend Dockerfile
 
 For the **admin dashboard**, replace `{./frontend}` with `{./frontend-admin}`, change port 3001 to 3002, and adjust the package filter accordingly.
 
 ```dockerfile
+# syntax=docker/dockerfile:1.7
 # ==============================================================
 # FRONTEND DOCKERFILE — Reference template
 # Uses pnpm deploy to isolate frontend deps from the monorepo.
 # See "Docker Rules" section above for the rationale behind each step.
 # ==============================================================
 
-FROM node:22-alpine AS base
-RUN corepack enable && corepack prepare pnpm@latest --activate
+FROM node:24-alpine AS base
+RUN corepack enable && corepack prepare pnpm@10.32.0 --activate && \
+    pnpm config set store-dir /pnpm/store
 WORKDIR /app
 
 # ---- Install full workspace (needed for pnpm deploy to resolve deps) ----
@@ -484,7 +495,8 @@ FROM base AS deps
 COPY .npmrc package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY frontend/package.json ./frontend/
 COPY frontend-admin/package.json ./frontend-admin/
-RUN pnpm install
+RUN --mount=type=cache,id=pnpm,target=/pnpm/store \
+    pnpm install --frozen-lockfile
 
 # ---- Deploy + Build ----
 # pnpm deploy creates a self-contained directory with flat node_modules
@@ -494,12 +506,13 @@ COPY frontend/ ./frontend/
 RUN pnpm --filter {./frontend} deploy --legacy /app/deployed
 ENV PATH="/app/deployed/node_modules/.bin:$PATH"
 WORKDIR /app/deployed
-RUN next build
+RUN --mount=type=cache,id=next-cache,target=/app/deployed/.next/cache \
+    next build
 
 # ---- Runner ----
 # Standalone output only — includes server.js + traced node_modules (~30-40 MB).
 # DO NOT copy node_modules from deps — standalone has everything it needs.
-FROM node:22-alpine AS runner
+FROM node:24-alpine AS runner
 WORKDIR /app
 ENV NODE_ENV=production
 RUN addgroup --system --gid 1001 nextjs && \
@@ -568,6 +581,86 @@ docker/
 ```
 
 Set `context: ..` in compose `build:` sections so COPY paths resolve from the project root.
+
+---
+
+## CI Pipeline & E2E Recipe (GitHub Actions)
+
+You can scaffold a starter workflow with `plumbus create <app> --ci` or add `.github/workflows/ci.yml` directly. Key speed and reliability practices for Plumbus apps in CI:
+
+- **Cancel stale runs** with `concurrency: { group: ..., cancel-in-progress: true }`.
+- **Pin pnpm and Node 24** (`pnpm/action-setup` `version: 10.32.0`, `actions/setup-node` `node-version: 24`, `cache: pnpm`) and install with `pnpm install --frozen-lockfile`.
+- **Run `plumbus verify --json`** in the static checks job (fails with exit code `1` on high-severity governance signals in core 0.8.9+).
+- **Chromium-only Playwright + cache + `plumbus e2e --prod`:** In E2E jobs, build Next.js once (`pnpm --filter ./frontend build`), install only Chromium (`npx playwright install --with-deps chromium`, ~300 MB vs ~1 GB for all browsers), cache `~/.cache/ms-playwright`, and run `plumbus e2e --prod` so tests hit `next start` instead of on-demand `next dev` compilation.
+
+```yaml
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.32.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm format:check
+      - run: pnpm typecheck
+      - run: pnpm verify --json
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.32.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
+
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.32.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - uses: actions/cache@v4
+        id: playwright-cache
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+      - if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: npx playwright install --with-deps chromium
+      - if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: npx playwright install-deps chromium
+      - run: pnpm --filter ./frontend build
+      - run: npx plumbus e2e --prod
+```
 
 ---
 

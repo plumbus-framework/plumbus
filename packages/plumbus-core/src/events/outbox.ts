@@ -24,6 +24,8 @@ export const outboxTable = pgTable(
   (table) => [
     index('event_outbox_status_idx').on(table.status),
     index('event_outbox_occurred_at_idx').on(table.occurredAt),
+    index('event_outbox_status_occurred_at_idx').on(table.status, table.occurredAt),
+    index('event_outbox_status_dispatched_at_idx').on(table.status, table.dispatchedAt),
   ],
 );
 
@@ -39,7 +41,14 @@ export const idempotencyTable = pgTable(
     consumerId: text('consumer_id').notNull(),
     processedAt: timestamp('processed_at', { withTimezone: true }).defaultNow().notNull(),
   },
-  (table) => [index('event_idempotency_event_consumer_idx').on(table.eventId, table.consumerId)],
+  (table) => [
+    // NOTE (0.9.0 / beta): Replace this non-unique index with a UNIQUE index on
+    // (event_id, consumer_id) paired with a deduplicating migration (`DELETE` duplicate
+    // pairs before `CREATE UNIQUE INDEX`) and switch `markProcessed()` to
+    // `.onConflictDoNothing({ target: [eventId, consumerId] })`. Deferred from 0.8.x
+    // because adding a unique constraint + ON CONFLICT target requires a DB migration.
+    index('event_idempotency_event_consumer_idx').on(table.eventId, table.consumerId),
+  ],
 );
 
 /**

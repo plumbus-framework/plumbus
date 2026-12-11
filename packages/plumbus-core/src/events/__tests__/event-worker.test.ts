@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { EventEnvelope } from '../../types/event.js';
 import { ConsumerRegistry } from '../consumer-registry.js';
+import { createIdempotencyService } from '../idempotency.js';
 import { createInMemoryQueue } from '../queue.js';
 import { createEventWorker } from '../worker.js';
 
@@ -196,5 +197,68 @@ describe('EventWorker', () => {
     await worker.deliver(makeEnvelope({ eventType: 'unknown.event' }));
     expect(db._deadLetterRows).toEqual([]);
     expect(idemp.markProcessed).not.toHaveBeenCalled();
+  });
+
+  it('aborts retry backoff promptly when stop() is called', async () => {
+    const queue = createInMemoryQueue();
+    const consumers = new ConsumerRegistry();
+    let attempts = 0;
+    consumers.register({
+      id: 'slow-retry',
+      eventTypes: ['order.created'],
+      retry: { maxAttempts: 3, backoff: 'fixed', baseDelayMs: 60_000, maxDelayMs: 60_000 },
+      handler: async () => {
+        attempts++;
+        throw new Error('transient');
+      },
+    });
+
+    const worker = createEventWorker({
+      db: mockDb(),
+      queue,
+      consumers,
+      idempotency: mockIdempotency(),
+    });
+    worker.start();
+
+    const start = Date.now();
+    const delivery = worker.deliver(makeEnvelope());
+    // Wait a tick for the first attempt to fail and enter backoff sleep.
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    worker.stop();
+
+    await expect(delivery).rejects.toThrow(/transient/i);
+    expect(attempts).toBe(1);
+    expect(Date.now() - start).toBeLessThan(2000);
+  });
+
+  it('createIdempotencyService.markProcessed inserts without ON CONFLICT and ignores 23505 duplicates', async () => {
+    const plainDb = {
+      insert: vi.fn().mockReturnValue({
+        values: vi.fn().mockResolvedValue(undefined),
+      }),
+    } as any;
+    const svc = createIdempotencyService(plainDb);
+    await expect(svc.markProcessed('evt-1', 'c1')).resolves.toBeUndefined();
+
+    const dupErr = Object.assign(new Error('duplicate key'), { code: '23505' });
+    const dupDb = {
+      insert: vi.fn().mockReturnValue({
+        values: vi.fn().mockRejectedValue(dupErr),
+      }),
+    } as any;
+    await expect(
+      createIdempotencyService(dupDb).markProcessed('evt-1', 'c1'),
+    ).resolves.toBeUndefined();
+
+    const otherErr = Object.assign(new Error('connection reset'), { code: '08006' });
+    const errDb = {
+      insert: vi.fn().mockReturnValue({
+        values: vi.fn().mockRejectedValue(otherErr),
+      }),
+    } as any;
+    await expect(createIdempotencyService(errDb).markProcessed('evt-1', 'c1')).rejects.toThrow(
+      'connection reset',
+    );
   });
 });

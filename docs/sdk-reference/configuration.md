@@ -83,6 +83,9 @@ interface DatabaseConfig {
   ssl?: boolean;
   sslEnforce?: boolean; // 0.8.5+, default false — see below
   poolSize?: number;
+  poolEnforce?: boolean; // 0.8.9+, default false — see below
+  poolIdleTimeoutSec?: number; // optional idle timeout (s), applied when poolEnforce is true
+  poolConnectTimeoutSec?: number; // optional connect timeout (s), applied when poolEnforce is true
 }
 ```
 
@@ -97,9 +100,14 @@ DB_PASSWORD=secret         # aliases: DATABASE_PASSWORD, PGPASSWORD
 DATABASE_SSL=false         # read when DATABASE_SSL=true
 DATABASE_SSL_ENFORCE=false # 0.8.5+: true = actually connect over TLS (see below)
 DATABASE_POOL_SIZE=10
+DATABASE_POOL_ENFORCE=false # 0.8.9+: true = pass poolSize & optional pool timeouts to postgres.js
+DATABASE_POOL_IDLE_TIMEOUT_SEC=20
+DATABASE_POOL_CONNECT_TIMEOUT_SEC=15
 ```
 
 **TLS (0.8.x):** `ssl` defaults to `true` in production (or `DATABASE_SSL=true`), but before 0.8.5 it was never handed to the PostgreSQL driver, so connections were plaintext. To keep existing deployments on non-TLS Postgres working, 0.8.x still does **not** apply `ssl` unless you opt in with `DATABASE_SSL_ENFORCE=true` (or `database.sslEnforce: true`). With it, `ssl: true` makes postgres.js negotiate TLS and verify the server certificate (add a private CA with `NODE_EXTRA_CA_CERTS`); this applies to the server/worker pool and to `plumbus migrate`, `seed` and `run`. When `ssl` is set without enforcement, Plumbus logs a one-time warning at connect that the connection is not using TLS.
+
+**Connection pooling (0.8.9+):** Like `ssl`, `poolSize` was previously parsed by `loadConfig()` (`20` in production, `5` otherwise) without being passed to postgres.js (which defaults to `max: 10`). To avoid silently changing connection counts for existing deployments (including those that already set `DATABASE_POOL_SIZE`), `poolSize` is forwarded as `max` only when you opt in with `DATABASE_POOL_ENFORCE=true` (or `database.poolEnforce: true`). Optional `poolIdleTimeoutSec` (`DATABASE_POOL_IDLE_TIMEOUT_SEC`) and `poolConnectTimeoutSec` (`DATABASE_POOL_CONNECT_TIMEOUT_SEC`) are forwarded under the same opt-in.
 
 ## Runtime Role
 
@@ -600,6 +608,7 @@ interface WorkerPoolConfig {
   flowLeaseDurationMs?: number;       // Default: 300000 (5 min)
   flowHeartbeatIntervalMs?: number;   // Default: flowLeaseDurationMs / 3
   flowClaimBatchSize?: number;        // Default: 50
+  flowStopTimeoutMs?: number;         // 0.8.9+: max ms to wait for in-flight flow poll cycle during stop() (default: queue.shutdownTimeoutMs or 10000)
 }
 ```
 

@@ -70,6 +70,8 @@ export interface BudgetConfig {
   dailyCostLimit?: number;
   /** Per-tenant daily cost limit in USD */
   perTenantDailyLimit?: number;
+  /** Maximum in-memory cost records retained for `getRecords()` (default: 10_000). */
+  maxRecords?: number;
 }
 
 /**
@@ -101,6 +103,8 @@ export interface CostTracker {
   getRecords(): AICostRecord[];
   /** Fetch provider totals for reconciliation; does not infer per-request prices from aggregates. */
   syncCosts?(): Promise<UsageSyncResult>;
+  /** True when a per-request token limit (`maxTokensPerRequest`) is configured. */
+  readonly hasTokenLimit?: boolean;
 }
 
 export interface BudgetCheckResult {
@@ -122,64 +126,122 @@ export interface UsageSyncResult {
   error?: string;
 }
 
+const DEFAULT_MAX_COST_RECORDS = 10_000;
+
+const budgetSchema = z.object({
+  maxTokensPerRequest: z.number().finite().nonnegative().optional(),
+  dailyCostLimit: z.number().finite().nonnegative().optional(),
+  perTenantDailyLimit: z.number().finite().nonnegative().optional(),
+  maxRecords: z.number().int().positive().optional(),
+});
+
+const recordIdentitySchema = z.object({
+  id: z.string().min(1).optional(),
+  timestamp: z.date().optional(),
+});
+
+const budgetEstimateSchema = z.object({
+  estimatedTokens: z.number().finite().nonnegative().optional(),
+  estimatedCostUsd: z.number().finite().nonnegative().optional(),
+});
+
+interface DailyAccumulator {
+  totalTokens: number;
+  totalCost: number;
+  requestCount: number;
+  missingCostCount: number;
+}
+
+function emptyDailyAccumulator(): DailyAccumulator {
+  return { totalTokens: 0, totalCost: 0, requestCount: 0, missingCostCount: 0 };
+}
+
+function getStartOfLocalDayMs(now = new Date()): number {
+  return new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+}
+
 export function createCostTracker(
   budget?: BudgetConfig,
   usageClients?: UsageAPIClient[],
 ): CostTracker {
-  const budgetSchema = z.object({
-    maxTokensPerRequest: z.number().finite().nonnegative().optional(),
-    dailyCostLimit: z.number().finite().nonnegative().optional(),
-    perTenantDailyLimit: z.number().finite().nonnegative().optional(),
-  });
   if (!budgetSchema.safeParse(budget ?? {}).success)
     throw createErrorService().validation('Invalid AI budget configuration');
-  const records: AICostRecord[] = [];
 
-  function getTodayRecords(tenantId?: string): AICostRecord[] {
-    const now = new Date();
-    const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    return records.filter((r) => {
-      if (r.timestamp < startOfDay) return false;
-      if (tenantId && r.tenantId !== tenantId) return false;
-      return true;
-    });
+  const maxRecords = budget?.maxRecords ?? DEFAULT_MAX_COST_RECORDS;
+  const records: AICostRecord[] = [];
+  let head = 0;
+
+  let trackedDayStartMs = getStartOfLocalDayMs();
+  let globalDaily = emptyDailyAccumulator();
+  const tenantDaily = new Map<string, DailyAccumulator>();
+
+  function toOrderedRecords(): AICostRecord[] {
+    if (records.length < maxRecords || head === 0) return [...records];
+    return [...records.slice(head), ...records.slice(0, head)];
   }
 
-  function sumCost(recs: AICostRecord[]): { total: number; available: boolean } {
-    let total = 0;
-    const available = recs.length > 0 && recs.every((record) => record.cost != null);
-    for (const r of recs) {
-      if (r.cost != null) {
-        total += r.cost;
-      }
+  function addToAccumulator(acc: DailyAccumulator, record: AICostRecord): void {
+    acc.requestCount += 1;
+    acc.totalTokens += record.usage.totalTokens;
+    if (record.cost != null) {
+      acc.totalCost += record.cost;
+    } else {
+      acc.missingCostCount += 1;
     }
-    return { total, available };
+  }
+
+  function addRecordToDaily(record: AICostRecord): void {
+    if (record.timestamp.getTime() < trackedDayStartMs) return;
+    addToAccumulator(globalDaily, record);
+    if (record.tenantId) {
+      let tenantAcc = tenantDaily.get(record.tenantId);
+      if (!tenantAcc) {
+        tenantAcc = emptyDailyAccumulator();
+        tenantDaily.set(record.tenantId, tenantAcc);
+      }
+      addToAccumulator(tenantAcc, record);
+    }
+  }
+
+  function syncDay(): void {
+    const todayStartMs = getStartOfLocalDayMs();
+    if (todayStartMs === trackedDayStartMs) return;
+    trackedDayStartMs = todayStartMs;
+    globalDaily = emptyDailyAccumulator();
+    tenantDaily.clear();
+    // Re-seed daily budget accumulators for the new day without dropping
+    // historical rows from `getRecords()` (bounded independently by `maxRecords`).
+    for (const r of toOrderedRecords()) {
+      addRecordToDaily(r);
+    }
   }
 
   return {
+    hasTokenLimit: budget?.maxTokensPerRequest != null,
     record(entry) {
-      const identity = z
-        .object({ id: z.string().min(1).optional(), timestamp: z.date().optional() })
-        .safeParse(entry);
+      const identity = recordIdentitySchema.safeParse(entry);
       if (!identity.success)
         throw createErrorService().validation('Invalid AI cost record identity');
-      records.push({
+      syncDay();
+      const rec: AICostRecord = {
         ...entry,
         cost: normalizeCost(entry.cost),
         usage: validateTokenUsage(entry.usage),
         status: entry.status ?? 'success',
         id: identity.data.id ?? crypto.randomUUID(),
         timestamp: identity.data.timestamp ? new Date(identity.data.timestamp) : new Date(),
-      });
+      };
+      if (records.length < maxRecords) {
+        records.push(rec);
+      } else {
+        records[head] = rec;
+        head = (head + 1) % maxRecords;
+      }
+      addRecordToDaily(rec);
     },
 
     checkBudget(config) {
-      const estimate = z
-        .object({
-          estimatedTokens: z.number().finite().nonnegative().optional(),
-          estimatedCostUsd: z.number().finite().nonnegative().optional(),
-        })
-        .safeParse(config);
+      const estimate = budgetEstimateSchema.safeParse(config);
       if (!estimate.success) return { allowed: false, reason: 'Invalid budget estimate' };
       if (budget?.maxTokensPerRequest != null && config.estimatedTokens != null) {
         if (config.estimatedTokens > budget.maxTokensPerRequest) {
@@ -190,11 +252,16 @@ export function createCostTracker(
         }
       }
 
+      if (
+        budget?.dailyCostLimit != null ||
+        (budget?.perTenantDailyLimit != null && config.tenantId)
+      ) {
+        syncDay();
+      }
+
       if (budget?.dailyCostLimit != null) {
-        const daily = getTodayRecords();
-        const { total } = sumCost(daily);
-        const projectedTotal = total + (config.estimatedCostUsd ?? 0);
-        if (daily.some((record) => record.cost == null)) {
+        const projectedTotal = globalDaily.totalCost + (config.estimatedCostUsd ?? 0);
+        if (globalDaily.missingCostCount > 0) {
           return {
             allowed: false,
             reason: 'Cost data unavailable for prior requests — daily budget cannot be enforced.',
@@ -209,10 +276,9 @@ export function createCostTracker(
       }
 
       if (budget?.perTenantDailyLimit != null && config.tenantId) {
-        const tenantDaily = getTodayRecords(config.tenantId);
-        const { total } = sumCost(tenantDaily);
-        const projectedTotal = total + (config.estimatedCostUsd ?? 0);
-        if (tenantDaily.some((record) => record.cost == null)) {
+        const tenantAcc = tenantDaily.get(config.tenantId);
+        const projectedTotal = (tenantAcc?.totalCost ?? 0) + (config.estimatedCostUsd ?? 0);
+        if ((tenantAcc?.missingCostCount ?? 0) > 0) {
           return {
             allowed: false,
             reason: 'Cost data unavailable for prior requests — tenant budget cannot be enforced.',
@@ -230,18 +296,19 @@ export function createCostTracker(
     },
 
     getDailyUsage(tenantId) {
-      const daily = getTodayRecords(tenantId);
-      const { total, available } = sumCost(daily);
+      syncDay();
+      const acc = tenantId ? (tenantDaily.get(tenantId) ?? emptyDailyAccumulator()) : globalDaily;
       return {
-        totalTokens: daily.reduce((sum, r) => sum + r.usage.totalTokens, 0),
-        totalCost: total,
-        costAvailable: available,
-        requestCount: daily.length,
+        totalTokens: acc.totalTokens,
+        totalCost: acc.totalCost,
+        costAvailable: acc.requestCount > 0 && acc.missingCostCount === 0,
+        requestCount: acc.requestCount,
       };
     },
 
     getRecords() {
-      return [...records];
+      syncDay();
+      return toOrderedRecords();
     },
 
     async syncCosts() {

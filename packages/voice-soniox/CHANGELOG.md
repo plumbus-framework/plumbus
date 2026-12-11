@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.2 — 2026-12-11
+
+Connection lifecycle and buffer safety fixes. No peer range changes.
+
+### Fixed
+
+- **Connect generation guards & transcript cap.** Closed superseded WebSockets during concurrent connect/disconnect races, capped accumulated final transcript buffers, and cancelled unread TTS streams on abort.
+
 ## 0.3.1 — 2026-11-02
 
 - Use the core error subpath to avoid loading CLI/governance tooling for provider errors. See [worker footprint](../../docs/voice/worker-footprint.md).

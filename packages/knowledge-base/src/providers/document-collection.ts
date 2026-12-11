@@ -12,6 +12,8 @@ interface ParsedDoc {
   scope?: KnowledgeScope;
 }
 
+const READ_CONCURRENCY = 16;
+
 export function documentCollection(opts: {
   root: string;
   frontmatterParser?: (raw: string) => {
@@ -19,23 +21,66 @@ export function documentCollection(opts: {
     metadata?: Record<string, unknown>;
   };
   ranker?: (blocks: ScoredBlock[], scope: KnowledgeScope) => ScoredBlock[];
+  /** Optional maximum markdown files loaded from `root` (default: unbounded). */
+  maxFiles?: number;
+  /** Optional maximum total UTF-8 bytes cached across all loaded documents (default: unbounded). */
+  maxTotalBytes?: number;
+  /** Optional cache TTL in ms; when set, reloads from disk after expiry. */
+  ttlMs?: number;
 }): KnowledgeProvider {
   const factoryRanker = opts.ranker;
+  const maxFiles =
+    opts.maxFiles !== undefined ? Math.max(1, Math.floor(opts.maxFiles)) : Number.POSITIVE_INFINITY;
+  const maxTotalBytes =
+    opts.maxTotalBytes !== undefined
+      ? Math.max(1, Math.floor(opts.maxTotalBytes))
+      : Number.POSITIVE_INFINITY;
+  const ttlMs = opts.ttlMs;
   let loadPromise: Promise<ParsedDoc[]> | null = null;
   let cachedDocs: ParsedDoc[] | null = null;
+  let cachedExpiresAt = Number.POSITIVE_INFINITY;
 
   async function loadDocs(): Promise<ParsedDoc[]> {
-    if (cachedDocs) return cachedDocs;
+    if (cachedDocs && Date.now() < cachedExpiresAt) return cachedDocs;
     if (!loadPromise) {
       loadPromise = (async () => {
         try {
-          const files = await listMarkdownFiles(opts.root);
+          const allFiles = await listMarkdownFiles(opts.root);
+          const files =
+            Number.isFinite(maxFiles) && allFiles.length > maxFiles
+              ? (() => {
+                  console.warn(
+                    `[plumbus:knowledge-base] documentCollection("${opts.root}") truncated to maxFiles=${maxFiles} (${allFiles.length} markdown files found). Raise maxFiles if needed.`,
+                  );
+                  return allFiles.slice(0, maxFiles);
+                })()
+              : allFiles;
+          const rawDocs: string[] = [];
+          for (let i = 0; i < files.length; i += READ_CONCURRENCY) {
+            const batch = files.slice(i, i + READ_CONCURRENCY);
+            const loaded = await Promise.all(batch.map((file) => readFile(file, 'utf8')));
+            rawDocs.push(...loaded);
+          }
           const docs: ParsedDoc[] = [];
-          for (const file of files) {
-            const raw = await readFile(file, 'utf8');
+          let totalBytes = 0;
+          let truncatedByBytes = false;
+          for (const raw of rawDocs) {
+            const bytes = Buffer.byteLength(raw, 'utf8');
+            if (totalBytes + bytes > maxTotalBytes) {
+              truncatedByBytes = true;
+              break;
+            }
+            totalBytes += bytes;
             docs.push(parseMarkdownDoc(raw, opts.frontmatterParser));
           }
+          if (truncatedByBytes) {
+            console.warn(
+              `[plumbus:knowledge-base] documentCollection("${opts.root}") truncated at maxTotalBytes=${maxTotalBytes} (${docs.length}/${rawDocs.length} documents loaded). Raise maxTotalBytes if needed.`,
+            );
+          }
           cachedDocs = docs;
+          cachedExpiresAt = ttlMs !== undefined ? Date.now() + ttlMs : Number.POSITIVE_INFINITY;
+          loadPromise = null;
           return docs;
         } catch (err) {
           loadPromise = null;

@@ -133,8 +133,22 @@ export function createEventWorker(config: WorkerConfig) {
     }
   }
 
+  let stopController = new AbortController();
+
   function sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, ms));
+    if (stopController.signal.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        stopController.signal.removeEventListener('abort', onAbort);
+        resolve();
+      }, ms);
+      timer.unref?.();
+      stopController.signal.addEventListener('abort', onAbort, { once: true });
+    });
   }
 
   async function deliver(envelope: EventEnvelope): Promise<void> {
@@ -193,7 +207,13 @@ export function createEventWorker(config: WorkerConfig) {
           lastError = err instanceof Error ? err.message : String(err);
           permanent = isPermanentFailure(err);
           if (permanent) break;
-          if (attempt < maxRetries) await sleep(retryDelay(policy, attempt));
+          if (attempt < maxRetries) {
+            await sleep(retryDelay(policy, attempt));
+            if (stopController.signal.aborted) {
+              // Worker shutting down during backoff: throw so queue retains delivery for redelivery.
+              throw err;
+            }
+          }
         }
       }
 
@@ -245,11 +265,15 @@ export function createEventWorker(config: WorkerConfig) {
     /** Start subscribing to the queue */
     start(): void {
       if (unsubscribe) return;
+      if (stopController.signal.aborted) {
+        stopController = new AbortController();
+      }
       unsubscribe = queue.subscribe(deliver);
     },
 
     /** Stop the worker */
     stop(): void {
+      stopController.abort();
       if (unsubscribe) {
         unsubscribe();
         unsubscribe = null;

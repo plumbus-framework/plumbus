@@ -1,6 +1,6 @@
 {
   "name": "@plumbus/auth",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Plumbus OIDC relying-party runtime \u2014 hosted login, opaque server sessions, CSRF, and protected stores.",
   "type": "module",
   "main": "./dist/index.js",
@@ -22,6 +22,7 @@
   "scripts": {
     "build": "tsc -b",
     "test": "vitest run",
+    "test:memory": "vitest run --passWithNoTests",
     "lint": "biome lint src",
     "format": "biome format --write src",
     "format:check": "biome format src",

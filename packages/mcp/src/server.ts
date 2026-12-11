@@ -90,16 +90,48 @@ const taskAbortRegistry = new Map<string, AbortController>();
  */
 const taskSessionBindings = new Map<string, string>();
 const sessionTaskIds = new Map<string, Set<string>>();
+const MAX_BOUND_TASKS_PER_SESSION = 1_000;
 
 function bindTaskToSession(taskId: string, sessionId: string | undefined): void {
   if (!sessionId) return;
-  taskSessionBindings.set(taskId, sessionId);
   let ids = sessionTaskIds.get(sessionId);
   if (!ids) {
     ids = new Set();
     sessionTaskIds.set(sessionId, ids);
   }
+  if (ids.size >= MAX_BOUND_TASKS_PER_SESSION) {
+    // Only evict completed tasks (never live tasks in taskAbortRegistry) so
+    // session isolation cannot fail open for active in-flight work.
+    for (const candidate of ids) {
+      if (ids.size < MAX_BOUND_TASKS_PER_SESSION) break;
+      if (taskAbortRegistry.has(candidate)) continue;
+      ids.delete(candidate);
+      if (taskSessionBindings.get(candidate) === sessionId) {
+        taskSessionBindings.delete(candidate);
+      }
+    }
+    if (ids.size >= MAX_BOUND_TASKS_PER_SESSION) {
+      throw new McpError(
+        ErrorCode.InvalidRequest,
+        'Session active task capacity reached; wait for in-flight tasks to complete',
+      );
+    }
+  }
+  taskSessionBindings.set(taskId, sessionId);
   ids.add(taskId);
+}
+
+/** @internal Snapshot of in-memory task registries for lifecycle/leak testing. */
+export function getMcpTaskRegistryStats(): {
+  activeAbortControllers: number;
+  boundTasks: number;
+  trackedSessions: number;
+} {
+  return {
+    activeAbortControllers: taskAbortRegistry.size,
+    boundTasks: taskSessionBindings.size,
+    trackedSessions: sessionTaskIds.size,
+  };
 }
 
 /** @internal Release every task binding held by a closed MCP session. */
@@ -553,17 +585,26 @@ export function createMcpServer(
         config.createDependencies(authContext, { bypassTenantScope: !authContext.tenantId }),
       );
       const taskId = crypto.randomUUID();
-      const abortController = new AbortController();
-      taskAbortRegistry.set(taskId, abortController);
-      bindTaskToSession(taskId, (extra as McpExtra).sessionId);
-
-      const task = await createTask(taskCtx, {
-        id: taskId,
-        userId: authContext.userId,
-        capabilityName: getCanonicalCapabilityName(cap),
-        capabilityDomain: cap.domain,
-        progressToken: progressToken !== undefined ? String(progressToken) : undefined,
-      });
+      const sessionId = (extra as McpExtra).sessionId;
+      bindTaskToSession(taskId, sessionId);
+      let task: McpTaskRow;
+      try {
+        task = await createTask(taskCtx, {
+          id: taskId,
+          userId: authContext.userId,
+          capabilityName: getCanonicalCapabilityName(cap),
+          capabilityDomain: cap.domain,
+          progressToken: progressToken !== undefined ? String(progressToken) : undefined,
+        });
+      } catch (err) {
+        if (sessionId) {
+          sessionTaskIds.get(sessionId)?.delete(taskId);
+          if (taskSessionBindings.get(taskId) === sessionId) {
+            taskSessionBindings.delete(taskId);
+          }
+        }
+        throw err;
+      }
 
       if (config.jobQueue) {
         try {
@@ -603,6 +644,8 @@ export function createMcpServer(
         }
       }
 
+      const abortController = new AbortController();
+      taskAbortRegistry.set(taskId, abortController);
       const bgDeps = config.createDependencies(authContext, { bypassTenantScope });
       const bgCtx = createExecutionContext(bgDeps);
       bgCtx.signal = abortController.signal;
@@ -796,7 +839,10 @@ export function createMcpServer(
     if (task.status === 'working') {
       await markStatus(ctx, task.id, 'cancelled');
       const controller = taskAbortRegistry.get(task.id);
-      if (controller) controller.abort();
+      if (controller) {
+        taskAbortRegistry.delete(task.id);
+        controller.abort();
+      }
     }
     const updated = await getByIdScoped(ctx, request.params.taskId);
     return taskRowToWire(updated ?? task);

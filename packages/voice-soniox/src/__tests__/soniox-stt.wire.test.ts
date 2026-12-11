@@ -1,5 +1,5 @@
 import { createProviderRegistry, createSTTProvider } from '@plumbus/voice';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { SONIOX_STT_REGISTRATION } from '../soniox-stt.js';
 
 type Handler = (...args: unknown[]) => void;
@@ -415,6 +415,26 @@ describe('Soniox STT via @soniox/node SDK', () => {
     expect(transcripts.at(-1)).toBe(expected);
     expect(endpointText).toBe(expected);
     expect(transcripts.every((t) => !t.includes('<end>'))).toBe(true);
+  });
+
+  it('closes an orphaned Soniox session when disconnect() runs while connect() is in flight', async () => {
+    const session = new FakeSonioxSession();
+    const closeSpy = vi.spyOn(session, 'close');
+    let resolveConnect!: () => void;
+    session.connect = () =>
+      new Promise<void>((resolve) => {
+        resolveConnect = resolve;
+      });
+    const provider = createSonioxProvider(session, {});
+    await provider.connect({ sessionId: 'race' });
+
+    const sendPromise = provider.sendAudio?.({ chunk: new Uint8Array(640) });
+    await new Promise((r) => setTimeout(r, 5));
+    await provider.disconnect?.();
+    resolveConnect();
+
+    await expect(sendPromise).rejects.toThrow(/disconnected during connect/i);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
   });
 });
 

@@ -7,4 +7,5 @@
 export { auditRecords } from './schema.js';
 export { createAuditService } from './service.js';
 export type { AuditServiceConfig } from './service.js';
-export { createDatabaseAuditWriter } from './writer.js';
+export { createBatchedAuditWriter, createDatabaseAuditWriter } from './writer.js';
+export type { BatchedAuditWriter, BatchedAuditWriterOptions } from './writer.js';

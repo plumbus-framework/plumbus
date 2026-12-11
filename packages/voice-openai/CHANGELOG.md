@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.2 — 2026-12-11
+
+Memory-safety and connection lifecycle fixes. No peer range changes.
+
+### Fixed
+
+- **Whisper STT buffer bounds.** Added `maxAudioBytes` cap (default 25 MiB) and cleared buffered audio chunks on flush/close.
+- **Realtime STT connect race & TTS teardown.** Added connect generation guards to close superseded sockets and cancelled unread TTS response streams on abort.
+
 ## 0.3.1 — 2026-11-02
 
 - Use the core error subpath to avoid loading CLI/governance tooling for provider errors. See [worker footprint](../../docs/voice/worker-footprint.md).

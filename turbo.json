@@ -22,6 +22,18 @@
         "VITEST_MAX_WORKERS"
       ]
     },
+    "test:memory": {
+      "cache": false,
+      "dependsOn": [
+        "^build",
+        "build"
+      ],
+      "env": [
+        "PLUMBUS_MEMORY_TEST",
+        "NODE_OPTIONS",
+        "VITEST_MAX_WORKERS"
+      ]
+    },
     "lint": {},
     "format": {
       "cache": false

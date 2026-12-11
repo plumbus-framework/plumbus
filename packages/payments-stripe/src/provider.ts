@@ -95,6 +95,13 @@ export interface StripeProviderOptions {
   api?: { host?: string; port?: number; protocol?: 'http' | 'https' };
   /** Advanced/testing: a custom HTTP client (see @plumbus/payments-stripe/testing). */
   httpClient?: Stripe.HttpClient;
+  /** Bounds for the in-memory per-account Billing Portal configuration cache. */
+  portalConfigurationCache?: {
+    /** Maximum accounts retained before LRU eviction (default: 1_000). */
+    maxEntries?: number;
+    /** Cache entry TTL in milliseconds (default: 15 minutes). */
+    ttlMs?: number;
+  };
 }
 
 export interface StripePaymentProvider extends PaymentProvider {
@@ -133,8 +140,19 @@ export function stripeProvider(options: StripeProviderOptions): StripePaymentPro
   const webhookSecrets = lazySecret(options.webhookSecrets, 'Stripe webhook secrets');
   const tolerance = options.webhookToleranceSeconds ?? 300;
   let clientPromise: Promise<Stripe> | undefined;
-  // Billing portal configuration per account ('' = the platform), made once when missing.
-  const portalConfigurations = new Map<string, Promise<string | null>>();
+  const portalCacheMaxEntries = Math.max(
+    1,
+    Math.floor(options.portalConfigurationCache?.maxEntries ?? 1_000),
+  );
+  const portalCacheTtlMs = Math.max(
+    1,
+    Math.floor(options.portalConfigurationCache?.ttlMs ?? 15 * 60_000),
+  );
+  // Bounded LRU+TTL cache of billing portal configuration per account ('' = the platform).
+  const portalConfigurations = new Map<
+    string,
+    { promise: Promise<string | null>; expiresAt: number }
+  >();
 
   function client(): Promise<Stripe> {
     clientPromise ??= secretKey()
@@ -172,38 +190,55 @@ export function stripeProvider(options: StripeProviderOptions): StripePaymentPro
   /** A portal configuration: the account's default, or one made for it the first time. */
   function portalConfiguration(stripe: Stripe, accountId: string | null): Promise<string | null> {
     const key = accountId ?? '';
-    let found = portalConfigurations.get(key);
-    if (!found) {
-      found = (async () => {
-        const onIt = onAccount(accountId);
-        const [byDefault] = (
-          await stripe.billingPortal.configurations.list({ is_default: true, limit: 1 }, onIt)
-        ).data;
-        if (byDefault) return null;
-        const [active] = (
-          await stripe.billingPortal.configurations.list({ active: true, limit: 1 }, onIt)
-        ).data;
-        if (active) return active.id;
-        const created = await stripe.billingPortal.configurations.create(
-          {
-            name: 'Plumbus client portal',
-            features: {
-              invoice_history: { enabled: true },
-              payment_method_update: { enabled: true },
-              customer_update: { enabled: true, allowed_updates: ['email', 'address', 'phone'] },
-              subscription_cancel: { enabled: true, mode: 'at_period_end' },
-            },
-          },
-          onIt,
-        );
-        return created.id;
-      })().catch((err) => {
-        portalConfigurations.delete(key);
-        throw err;
-      });
-      portalConfigurations.set(key, found);
+    const now = Date.now();
+    const cached = portalConfigurations.get(key);
+    if (cached && cached.expiresAt > now) {
+      // Refresh LRU recency.
+      portalConfigurations.delete(key);
+      portalConfigurations.set(key, cached);
+      return cached.promise;
     }
-    return found;
+    if (cached) {
+      portalConfigurations.delete(key);
+    }
+
+    const promise = (async () => {
+      const onIt = onAccount(accountId);
+      const [byDefault] = (
+        await stripe.billingPortal.configurations.list({ is_default: true, limit: 1 }, onIt)
+      ).data;
+      if (byDefault) return null;
+      const [active] = (
+        await stripe.billingPortal.configurations.list({ active: true, limit: 1 }, onIt)
+      ).data;
+      if (active) return active.id;
+      const created = await stripe.billingPortal.configurations.create(
+        {
+          name: 'Plumbus client portal',
+          features: {
+            invoice_history: { enabled: true },
+            payment_method_update: { enabled: true },
+            customer_update: { enabled: true, allowed_updates: ['email', 'address', 'phone'] },
+            subscription_cancel: { enabled: true, mode: 'at_period_end' },
+          },
+        },
+        onIt,
+      );
+      return created.id;
+    })().catch((err) => {
+      if (portalConfigurations.get(key)?.promise === promise) {
+        portalConfigurations.delete(key);
+      }
+      throw err;
+    });
+
+    while (portalConfigurations.size >= portalCacheMaxEntries) {
+      const oldestKey = portalConfigurations.keys().next().value;
+      if (oldestKey === undefined) break;
+      portalConfigurations.delete(oldestKey);
+    }
+    portalConfigurations.set(key, { promise, expiresAt: now + portalCacheTtlMs });
+    return promise;
   }
 
   async function lookupPrices(

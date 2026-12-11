@@ -3,6 +3,7 @@ import net from 'node:net';
 import { describe, expect, it } from 'vitest';
 import {
   assertPortFree,
+  buildFrontendServerArgs,
   drainServerStdout,
   mergeNodeOptions,
   spawnOrphanWatchdog,
@@ -33,6 +34,14 @@ async function waitUntilDead(pid: number, timeoutMs: number): Promise<boolean> {
 }
 
 describe('plumbus e2e lifecycle helpers', () => {
+  describe('buildFrontendServerArgs', () => {
+    it('defaults to next dev and switches to next start when prod is true', () => {
+      expect(buildFrontendServerArgs('3001')).toEqual(['next', 'dev', '--port', '3001']);
+      expect(buildFrontendServerArgs('3001', false)).toEqual(['next', 'dev', '--port', '3001']);
+      expect(buildFrontendServerArgs('3001', true)).toEqual(['next', 'start', '--port', '3001']);
+    });
+  });
+
   describe('mergeNodeOptions', () => {
     it('adds the heap cap when NODE_OPTIONS is unset', () => {
       expect(mergeNodeOptions(undefined, 4096)).toBe('--max-old-space-size=4096');
