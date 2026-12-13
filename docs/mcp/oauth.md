@@ -74,6 +74,8 @@ The match is exact: `https://api.example.com/mcp` and `https://api.example.com/m
 
 The metadata URL Plumbus advertises is built from `resource`: `<origin of resource>/.well-known/oauth-protected-resource<path of resource>`. When `resource` has a different path from the local MCP path (for example behind a reverse proxy that strips a prefix), the document is also served at the suffix of the `resource` path. Make sure your proxy forwards the advertised URL to this server.
 
+The metadata routes sit behind the same Host/Origin guard as the MCP path and discovery ([transports.md → Host and Origin validation](./transports.md#host-and-origin-validation-dns-rebinding)). The host of `resource` is always a recognized host (also under `hostCheck: 'strict'`); if you set `allowedHosts`, list it there too.
+
 ### 401 — missing or invalid token
 
 ```
@@ -99,7 +101,7 @@ HTTP/1.1 403 Forbidden
 WWW-Authenticate: Bearer error="insufficient_scope", scope="mcp:use reports:read", resource_metadata="https://api.example.com/.well-known/oauth-protected-resource/mcp"
 ```
 
-`scope` lists **every** scope the request needs (the union, not only the missing ones), so a client can request a token that covers the whole operation. A JSON-RPC batch gets **one** 403 whose `scope` covers all of its calls.
+`scope` lists **every** scope the request needs (the union, not only the missing ones), so a client can request a token that covers the whole operation. A JSON-RPC batch gets **one** 403 whose `scope` covers all of its calls. A batch over 100 messages (the SDK bound, `MCP_MAX_BATCH_SIZE`) is refused with `400` before any scope work, and each distinct tool in a batch is evaluated once, so `isToolAvailable` runs at most once per tool per request.
 
 Only scopes are refused here. Roles, service accounts, tenant scoping, and `isToolAvailable` are enforced when the call is handled, as for any other call: a caller they deny gets the same `isError` `not_found` result as an unknown tool name (see [transports.md → Per-caller tool lists](./transports.md#per-caller-tool-lists)).
 

@@ -66,3 +66,31 @@ export class IdempotencyConfigError extends PlumbusError {
     this.name = 'IdempotencyConfigError';
   }
 }
+
+/** Why an idempotency payload could not be hashed. */
+export type IdempotencyPayloadErrorReason = 'unsupported_type' | 'circular' | 'too_deep';
+
+/**
+ * The (parsed) input of an idempotent call cannot be hashed: it holds a circular reference
+ * (`circular`), a `toJSON()` that throws (`unsupported_type`), or `toJSON()` results nested
+ * too deep (`too_deep`). Core 0.8.9 and earlier refused the same inputs with a plain
+ * `validation` error. The call does not run. `metadata.path` locates the value
+ * (`$["items"][0]`); the value itself is never included. Code `validation`; HTTP 400.
+ */
+export class IdempotencyPayloadError extends PlumbusError {
+  readonly reason: IdempotencyPayloadErrorReason;
+
+  constructor(reason: IdempotencyPayloadErrorReason, metadata?: Record<string, unknown>) {
+    super(
+      ErrorCode.Validation,
+      reason === 'circular'
+        ? 'Input cannot be hashed for idempotency: it contains a circular reference'
+        : reason === 'too_deep'
+          ? 'Input cannot be hashed for idempotency: its toJSON() results are nested too deep'
+          : 'Input cannot be hashed for idempotency: it contains an unsupported value',
+      { reason, ...metadata },
+    );
+    this.name = 'IdempotencyPayloadError';
+    this.reason = reason;
+  }
+}

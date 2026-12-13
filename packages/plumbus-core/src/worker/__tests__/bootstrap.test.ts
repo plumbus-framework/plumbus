@@ -9,13 +9,25 @@ import type { LoggerService } from '../../types/context.js';
 // ── Mocks ──
 
 const mockDispatcher = { start: vi.fn(), stop: vi.fn(), poll: vi.fn(), isRunning: false };
-const mockEventWorker = { start: vi.fn(), stop: vi.fn(), deliver: vi.fn(), isRunning: false };
+const mockEventWorker = {
+  start: vi.fn(),
+  stop: vi.fn(),
+  deliver: vi.fn(),
+  isRunning: false,
+  inFlight: vi.fn((): Promise<void>[] => []),
+  abandonActive: vi.fn((): string[] => []),
+};
 const mockFlowEngine = {
   workerId: 'test-worker-id',
   start: vi.fn(async () => ({})),
   runNext: vi.fn(async () => ({ status: 'completed' })),
   claimNext: vi.fn(async () => []),
   releaseClaim: vi.fn(),
+  abandonActiveSteps: vi.fn((): string[] => []),
+  pauseClaims: vi.fn(),
+  releaseUnstartedClaim: vi.fn(async () => false),
+  releaseUnstartedClaims: vi.fn(async (): Promise<string[]> => []),
+  resumeClaims: vi.fn(),
   markFailedFromRunner: vi.fn(async () => {}),
   listRunnable: vi.fn(async () => []),
   resumeWaitingByEvent: vi.fn(async () => []),
@@ -480,6 +492,356 @@ describe('Worker Bootstrap', () => {
       releaseSlow();
       await stopPromise;
       expect(stopped).toBe(true);
+    });
+
+    function flowDb() {
+      return {
+        execute: vi.fn(async () => undefined),
+        select: vi.fn(() => ({
+          from: vi.fn(() => ({
+            where: vi.fn(() => ({
+              limit: vi.fn(async () => []),
+            })),
+          })),
+        })),
+      };
+    }
+
+    function makeLogger(): LoggerService & { warn: ReturnType<typeof vi.fn> } {
+      return { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } as any;
+    }
+
+    it('returns within the bound when a non-cooperative step never finishes, abandoning it', async () => {
+      let stepStarted!: () => void;
+      const started = new Promise<void>((resolve) => {
+        stepStarted = resolve;
+      });
+      let claimed = false;
+      mockFlowEngine.claimNext.mockImplementation(async () => {
+        if (claimed) return [];
+        claimed = true;
+        return [{ id: 'stuck-1', leaseToken: 'tok-stuck' }];
+      });
+      // Never settles and ignores every abort signal.
+      mockFlowEngine.runNext.mockImplementation(async () => {
+        stepStarted();
+        return new Promise<never>(() => {});
+      });
+      mockFlowEngine.abandonActiveSteps.mockReturnValue(['stuck-1']);
+      const logger = makeLogger();
+      const queue = makeQueue();
+      const pool = createWorkerPool(
+        makePoolConfig({
+          db: flowDb() as any,
+          queue,
+          logger,
+          enableFlowRunner: true,
+          flowPollIntervalMs: 10,
+          flowStopTimeoutMs: 50,
+        }),
+      );
+      await pool.start();
+      expect(mockFlowEngine.resumeClaims).toHaveBeenCalled();
+      await started;
+
+      const startedAt = Date.now();
+      await pool.stop();
+      const elapsed = Date.now() - startedAt;
+
+      // stopTimeout (50) + abandon grace (min(1000, 50)) plus scheduling slack.
+      expect(elapsed).toBeLessThan(1_000);
+      expect(mockFlowEngine.abandonActiveSteps).toHaveBeenCalledTimes(1);
+      expect(logger.warn).toHaveBeenCalledWith(
+        expect.stringContaining('abandoned'),
+        expect.objectContaining({ abandonedExecutionIds: ['stuck-1'], stopTimeoutMs: 50 }),
+      );
+      expect(logger.warn).toHaveBeenCalledWith(
+        'Abandoned flow steps are still running; shutting down without them',
+        expect.anything(),
+      );
+      // Abandoned work is never finalized as failed nor released as completed by the runner.
+      expect(mockFlowEngine.markFailedFromRunner).not.toHaveBeenCalled();
+      expect(mockFlowEngine.releaseClaim).not.toHaveBeenCalled();
+      expect(queue.close).toHaveBeenCalled();
+      expect(pool.isRunning).toBe(false);
+    });
+
+    it('a step that honours the abandonment abort unwinds within the grace period', async () => {
+      let stepStarted!: () => void;
+      const started = new Promise<void>((resolve) => {
+        stepStarted = resolve;
+      });
+      let abort!: (err: Error) => void;
+      let claimed = false;
+      mockFlowEngine.claimNext.mockImplementation(async () => {
+        if (claimed) return [];
+        claimed = true;
+        return [{ id: 'coop-1', leaseToken: 'tok-coop' }];
+      });
+      mockFlowEngine.runNext.mockImplementation(async () => {
+        stepStarted();
+        return new Promise<never>((_resolve, reject) => {
+          abort = reject;
+        });
+      });
+      mockFlowEngine.abandonActiveSteps.mockImplementation(() => {
+        const err = new Error('abandoned');
+        abort(err);
+        return ['coop-1'];
+      });
+      const logger = makeLogger();
+      const pool = createWorkerPool(
+        makePoolConfig({
+          db: flowDb() as any,
+          logger,
+          enableFlowRunner: true,
+          flowPollIntervalMs: 10,
+          flowStopTimeoutMs: 50,
+        }),
+      );
+      await pool.start();
+      await started;
+      await pool.stop();
+
+      expect(mockFlowEngine.abandonActiveSteps).toHaveBeenCalledTimes(1);
+      expect(logger.warn).not.toHaveBeenCalledWith(
+        'Abandoned flow steps are still running; shutting down without them',
+        expect.anything(),
+      );
+      // The runner's own error path ran (the mock engine decides whether it writes).
+      expect(mockFlowEngine.releaseClaim).toHaveBeenCalledWith('coop-1', 'tok-coop');
+    });
+
+    it('a cooperative step that finishes before the timeout is not abandoned', async () => {
+      let claimed = false;
+      mockFlowEngine.claimNext.mockImplementation(async () => {
+        if (claimed) return [];
+        claimed = true;
+        return [{ id: 'quick-1', leaseToken: 'tok-q' }];
+      });
+      let stepStarted!: () => void;
+      const started = new Promise<void>((resolve) => {
+        stepStarted = resolve;
+      });
+      mockFlowEngine.runNext.mockImplementation(async () => {
+        stepStarted();
+        await new Promise((r) => setTimeout(r, 20));
+        return { status: 'completed' };
+      });
+      const logger = makeLogger();
+      const pool = createWorkerPool(
+        makePoolConfig({
+          db: flowDb() as any,
+          logger,
+          enableFlowRunner: true,
+          flowPollIntervalMs: 10,
+          flowStopTimeoutMs: 2_000,
+        }),
+      );
+      await pool.start();
+      await started;
+      await pool.stop();
+      expect(mockFlowEngine.abandonActiveSteps).not.toHaveBeenCalled();
+      expect(logger.info).toHaveBeenCalledWith('Flow execution runner stopped');
+    });
+
+    it('abandons a non-cooperative event/job delivery and returns within the bound', async () => {
+      const stuck = new Promise<void>(() => {}); // a delivery whose handler never returns
+      mockEventWorker.inFlight.mockImplementation(() => [stuck]);
+      mockEventWorker.abandonActive.mockImplementation(() => ['evt-stuck']);
+      mockFlowEngine.abandonActiveSteps.mockImplementation(() => []);
+      try {
+        const logger = makeLogger();
+        const queue = makeQueue();
+        const pool = createWorkerPool(
+          makePoolConfig({
+            queue,
+            logger,
+            enableFlowRunner: false,
+            flowStopTimeoutMs: 40,
+            queuesDurable: true,
+          }),
+        );
+        await pool.start();
+        const startedAt = Date.now();
+        await pool.stop();
+        expect(Date.now() - startedAt).toBeLessThan(1_000);
+        // Intake stops before waiting; abandonment only after the timeout.
+        expect(mockEventWorker.stop).toHaveBeenCalled();
+        expect(mockEventWorker.abandonActive).toHaveBeenCalledTimes(1);
+        expect(mockFlowEngine.abandonActiveSteps).toHaveBeenCalledTimes(1);
+        expect(logger.warn).toHaveBeenCalledWith(
+          expect.stringContaining('deliveries did not finish'),
+          expect.objectContaining({ abandonedEventIds: ['evt-stuck'], stopTimeoutMs: 40 }),
+        );
+        expect(logger.warn).toHaveBeenCalledWith(
+          'Abandoned deliveries are still running; shutting down without them',
+          expect.anything(),
+        );
+        expect(logger.warn).not.toHaveBeenCalledWith(
+          expect.stringContaining('Flow steps did not finish'),
+          expect.anything(),
+        );
+        expect(queue.close).toHaveBeenCalled();
+        expect(pool.isRunning).toBe(false);
+      } finally {
+        mockEventWorker.inFlight.mockImplementation(() => []);
+        mockEventWorker.abandonActive.mockImplementation(() => []);
+      }
+    });
+
+    it('never abandons a delivery on a non-durable (in-memory) queue: waits for it past the timeout', async () => {
+      // The in-memory queue never redelivers, so abandoning would lose the event or job.
+      let done!: () => void;
+      const delivery = new Promise<void>((resolve) => {
+        done = resolve;
+      });
+      mockEventWorker.inFlight.mockImplementation(() => [delivery]);
+      try {
+        const logger = makeLogger();
+        const queue = makeQueue();
+        const pool = createWorkerPool(
+          makePoolConfig({ queue, logger, enableFlowRunner: false, flowStopTimeoutMs: 30 }),
+        );
+        await pool.start();
+        let stopped = false;
+        const stopping = pool.stop().then(() => {
+          stopped = true;
+        });
+        await new Promise((r) => setTimeout(r, 120));
+        // Well past flowStopTimeoutMs: still waiting, nothing abandoned, queue not closed yet.
+        expect(stopped).toBe(false);
+        expect(mockEventWorker.abandonActive).not.toHaveBeenCalled();
+        expect(queue.close).not.toHaveBeenCalled();
+        expect(logger.warn).toHaveBeenCalledWith(
+          expect.stringContaining('cannot redeliver'),
+          expect.objectContaining({ stopTimeoutMs: 30 }),
+        );
+        done();
+        await stopping;
+        expect(mockEventWorker.stop).toHaveBeenCalled();
+        expect(queue.close).toHaveBeenCalled();
+        expect(pool.isRunning).toBe(false);
+      } finally {
+        mockEventWorker.inFlight.mockImplementation(() => []);
+      }
+    });
+
+    it('a non-durable queue keeps delivering while flow steps finish (intake stops after)', async () => {
+      let stepStarted!: () => void;
+      const started = new Promise<void>((resolve) => {
+        stepStarted = resolve;
+      });
+      let finishStep!: () => void;
+      let claimed = false;
+      mockFlowEngine.claimNext.mockImplementation(async () => {
+        if (claimed) return [];
+        claimed = true;
+        return [{ id: 'step-1', leaseToken: 'tok-1' }];
+      });
+      mockFlowEngine.runNext.mockImplementation(async () => {
+        stepStarted();
+        await new Promise<void>((resolve) => {
+          finishStep = resolve;
+        });
+        return { status: 'completed' };
+      });
+      const pool = createWorkerPool(
+        makePoolConfig({
+          db: flowDb() as any,
+          enableFlowRunner: true,
+          flowPollIntervalMs: 10,
+          flowStopTimeoutMs: 2_000,
+        }),
+      );
+      await pool.start();
+      await started;
+      const stopping = pool.stop();
+      await vi.waitFor(() => expect(mockFlowEngine.pauseClaims).toHaveBeenCalled());
+      // A job a running step enqueues is still delivered: the worker is still subscribed.
+      expect(mockEventWorker.stop).not.toHaveBeenCalled();
+      finishStep();
+      await stopping;
+      expect(mockEventWorker.stop).toHaveBeenCalled();
+    });
+
+    it('does not abandon deliveries that finish before the timeout', async () => {
+      let done!: () => void;
+      const delivery = new Promise<void>((resolve) => {
+        done = resolve;
+      });
+      mockEventWorker.inFlight.mockImplementation(() => [delivery]);
+      try {
+        const pool = createWorkerPool(
+          makePoolConfig({ enableFlowRunner: false, flowStopTimeoutMs: 2_000 }),
+        );
+        await pool.start();
+        setTimeout(done, 20);
+        await pool.stop();
+        expect(mockEventWorker.abandonActive).not.toHaveBeenCalled();
+      } finally {
+        mockEventWorker.inFlight.mockImplementation(() => []);
+      }
+    });
+
+    it('pauses claims and hands back claimed-but-unstarted executions at shutdown', async () => {
+      let stepStarted!: () => void;
+      const started = new Promise<void>((resolve) => {
+        stepStarted = resolve;
+      });
+      let finishStep!: () => void;
+      let claimed = false;
+      mockFlowEngine.claimNext.mockImplementation(async () => {
+        if (claimed) return [];
+        claimed = true;
+        return [
+          { id: 'running-1', leaseToken: 'tok-1' },
+          { id: 'queued-2', leaseToken: 'tok-2' },
+        ];
+      });
+      mockFlowEngine.runNext.mockImplementation(async () => {
+        stepStarted();
+        await new Promise<void>((resolve) => {
+          finishStep = resolve;
+        });
+        return { status: 'completed' };
+      });
+      const pool = createWorkerPool(
+        makePoolConfig({
+          db: flowDb() as any,
+          enableFlowRunner: true,
+          flowPollIntervalMs: 10,
+          flowStopTimeoutMs: 2_000,
+        }),
+      );
+      await pool.start();
+      await started;
+      const stopping = pool.stop();
+      await vi.waitFor(() => expect(mockFlowEngine.pauseClaims).toHaveBeenCalled());
+      expect(mockFlowEngine.releaseUnstartedClaims).toHaveBeenCalled();
+      finishStep();
+      await stopping;
+      // The batch's second row never started: handed back in the database, not just in memory.
+      expect(mockFlowEngine.releaseUnstartedClaim).toHaveBeenCalledWith('queued-2', 'tok-2');
+      expect(mockFlowEngine.runNext).toHaveBeenCalledTimes(1);
+      expect(mockFlowEngine.abandonActiveSteps).not.toHaveBeenCalled();
+    });
+
+    it('does not hang when closing the queue never settles', async () => {
+      const queue = makeQueue();
+      vi.mocked(queue.close).mockImplementation(() => new Promise<void>(() => {}));
+      const logger = makeLogger();
+      const pool = createWorkerPool(
+        makePoolConfig({ queue, logger, enableFlowRunner: false, flowStopTimeoutMs: 30 }),
+      );
+      await pool.start();
+      const startedAt = Date.now();
+      await pool.stop();
+      expect(Date.now() - startedAt).toBeLessThan(1_000);
+      expect(logger.warn).toHaveBeenCalledWith(
+        'Queue did not close before the shutdown timeout',
+        expect.objectContaining({ stopTimeoutMs: 30 }),
+      );
     });
   });
 });

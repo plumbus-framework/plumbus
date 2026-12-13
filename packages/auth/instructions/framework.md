@@ -38,17 +38,25 @@ validateAuthRuntimeConfig(config)
 runAuthDiagnostics(config)
 createStorageProtection(config, opts)
 randomToken()
-createMemorySessionStore()
-createMemoryLoginTransactionStore()
+createMemorySessionStore({ maxEntries? })
+createMemoryLoginTransactionStore({ maxEntries? })
+AuthStoreCapacityError, AuthStoreErrorCode, isAuthStoreCapacityError
 AuthAuditEvents, sanitizeAuditMetadata
 
 // types: ResolveIdentity, ResolveAuthorization, VerifiedExternalIdentity,
 //        AuthLoginApplicationContext, IdentityResolutionContext,
-//        LoginContextRequest, ResolveLoginContext
+//        LoginContextRequest, ResolveLoginContext, LoginStartLimitConfig,
+//        MemoryStoreOptions
 
 // from '@plumbus/auth/postgres'
-createPostgresSessionStore(db)
-createPostgresLoginTransactionStore(db)
+createPostgresSessionStore(db)                  // pass the db handle, not a transaction
+createPostgresLoginTransactionStore(db, { maxOutstandingTransactions? })  // default 100_000; false disables
+checkAuthSchemaCompatibility(db)                // needs 0001; warns if recommended 0002 is missing
+authLoginTransactions, authSessions             // drizzle tables, 0001 shape (unchanged from 0.3.2)
+authLoginTransactionsWithClientBucket           // auth_login_transactions after migration 0002
+
+// Custom LoginTransactionStore: records carry `clientBucket` only if the store sets
+// `supportsClientBucket: true`; otherwise they have exactly the 0.3.2 keys.
 
 // from '@plumbus/auth/testing'
 startFakeOidcProvider(opts?)
@@ -82,6 +90,12 @@ src/
 | `400 invalid_request` after adding a query param to `/auth/login/:provider` | Undeclared params are validated as **provider** params. Declare app-owned params under `loginContext.params` |
 | `503 login_unavailable` at login start | The app's `loginContext.resolve` hook threw or exceeded `timeouts.resolver` — login fails closed by design |
 | Need to pass state through the IdP round trip | Never use `returnTo` or provider params for trusted state — use `loginContext` |
+| `429 too_many_login_attempts` at login start for many users at once | `transactions.loginStartLimit` keys on `request.ip`. Behind a proxy, set `trustProxy` / `TRUST_PROXY` so users are not sharing the proxy's quota ([configure-runtime.md](./configure-runtime.md#abuse-limits-and-proxies)) |
+| Startup log `[@plumbus/auth] transactions.loginStartLimit is enabled but Fastify trustProxy is not configured` | Behind a proxy/load balancer, set `trustProxy` / `TRUST_PROXY`. If clients really connect directly, it is safe to ignore |
+| Callback redirects to `errorPath?code=login_unavailable` | A custom session store refused the new session (`AuthStoreCapacityError`). The built-in memory store evicts instead of refusing; raise `maxEntries` or use PostgreSQL stores if users are logged out too often |
+| Warning `auth_login_transactions.client_bucket is missing` / `… missing; apply …0002…` | Recommended, not required: apply `migrations/0002_auth_login_transaction_client_bucket.sql` for per-client eviction at the login-transaction cap. Logins work without it |
+| Warning `session store was given a caller transaction running at REPEATABLE READ` | Pass `createPostgresSessionStore` the database handle, not a transaction, so `maxSessionsPerUser` holds under concurrent logins |
+| Warning `storage protection key id "…" is empty / contains "." / is longer than 256` | Rotate to a short id without `.`: new key as `activeKey`, old one in `decryptOnlyKeys` |
 
 ## Critical rules
 

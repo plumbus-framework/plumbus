@@ -102,6 +102,9 @@ export async function ingestProviderEvent(args: {
     ignoredReason = 'livemode_mismatch';
   } else if (!provider.isRelevantEvent(event)) {
     ignoredReason = 'unhandled_type';
+  } else if (event.routing.platformWide && !event.accountId) {
+    // About the platform as a whole (a metering error report): no tenant.
+    tenantId = null;
   } else if (event.accountId) {
     merchant = await lookups.findSeller(event.accountId);
     tenantId = merchant?.tenantId ?? null;

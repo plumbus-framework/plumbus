@@ -6,6 +6,16 @@ import {
   LOGIN_CONTEXT_MAX_BYTES_CEILING,
   LOGIN_CONTEXT_MAX_BYTES_DEFAULT,
   LOGIN_CONTEXT_PARAMS_MAX,
+  LOGIN_START_LIMIT_MAX_CEILING,
+  LOGIN_START_LIMIT_MAX_DEFAULT,
+  LOGIN_START_LIMIT_OVERFLOW_CEILING,
+  LOGIN_START_LIMIT_OVERFLOW_FACTOR,
+  LOGIN_START_LIMIT_TRACKED_DEFAULT,
+  LOGIN_START_LIMIT_TRACKED_MAX,
+  LOGIN_START_LIMIT_TRACKED_MIN,
+  LOGIN_START_LIMIT_WINDOW_DEFAULT,
+  LOGIN_START_LIMIT_WINDOW_MAX_MS,
+  LOGIN_START_LIMIT_WINDOW_MIN_MS,
   MAX_ROLES_DEFAULT,
   MAX_SCOPES_DEFAULT,
   MAX_SESSIONS_PER_USER_DEFAULT,
@@ -21,6 +31,7 @@ import {
   TX_PER_BROWSER_MAX,
   TX_TTL_MAX_MS,
 } from './constants.js';
+import { storageKeyIdSchema } from '../crypto/keys.js';
 import { secretSourceSchema } from '../crypto/secret-source.js';
 import type {
   AuthRuntimeConfig,
@@ -30,7 +41,9 @@ import type {
 
 const storageProtectionSchema = z
   .object({
-    activeKey: z.object({ id: z.string(), value: secretSourceSchema }).strict(),
+    activeKey: z.object({ id: storageKeyIdSchema, value: secretSourceSchema }).strict(),
+    // Decrypt-only ids are not refused here: `__proto__` (unusable in 0.3.2) is skipped
+    // with a warning by resolveKeyring, so a config that started before still starts.
     decryptOnlyKeys: z
       .array(z.object({ id: z.string(), value: secretSourceSchema }).strict())
       .optional(),
@@ -76,6 +89,20 @@ const authRuntimeConfigSchema = z
       .object({
         ttl: z.string().optional(),
         maxOutstandingPerBrowser: z.number().int().optional(),
+        loginStartLimit: z
+          .union([
+            z.literal(false),
+            z
+              .object({
+                max: z.number().int().optional(),
+                window: z.string().optional(),
+                maxTrackedClients: z.number().int().optional(),
+                overflowMax: z.number().int().optional(),
+                limitPrivateClients: z.boolean().optional(),
+              })
+              .strict(),
+          ])
+          .optional(),
       })
       .strict()
       .optional(),
@@ -244,6 +271,50 @@ function normalizeLoginContext(
   });
 }
 
+export function normalizeLoginStartLimit(
+  raw: NonNullable<AuthRuntimeConfig['transactions']>['loginStartLimit'],
+): Exclude<NormalizedAuthRuntimeConfig['transactions']['loginStartLimit'], undefined> {
+  if (raw === false) {
+    return null;
+  }
+  const max = raw?.max ?? LOGIN_START_LIMIT_MAX_DEFAULT;
+  if (max < 1 || max > LOGIN_START_LIMIT_MAX_CEILING) {
+    throw new Error(
+      `transactions.loginStartLimit.max must be between 1 and ${LOGIN_START_LIMIT_MAX_CEILING}`,
+    );
+  }
+  const windowMs = parseDurationToMs(raw?.window ?? LOGIN_START_LIMIT_WINDOW_DEFAULT, {
+    label: 'transactions.loginStartLimit.window',
+  });
+  if (windowMs < LOGIN_START_LIMIT_WINDOW_MIN_MS || windowMs > LOGIN_START_LIMIT_WINDOW_MAX_MS) {
+    throw new Error('transactions.loginStartLimit.window must be between 1s and 1h');
+  }
+  const maxTrackedClients = raw?.maxTrackedClients ?? LOGIN_START_LIMIT_TRACKED_DEFAULT;
+  if (
+    maxTrackedClients < LOGIN_START_LIMIT_TRACKED_MIN ||
+    maxTrackedClients > LOGIN_START_LIMIT_TRACKED_MAX
+  ) {
+    throw new Error(
+      `transactions.loginStartLimit.maxTrackedClients must be between ${LOGIN_START_LIMIT_TRACKED_MIN} and ${LOGIN_START_LIMIT_TRACKED_MAX}`,
+    );
+  }
+  const overflowMax =
+    raw?.overflowMax ??
+    Math.min(max * LOGIN_START_LIMIT_OVERFLOW_FACTOR, LOGIN_START_LIMIT_OVERFLOW_CEILING);
+  if (overflowMax < 1 || overflowMax > LOGIN_START_LIMIT_OVERFLOW_CEILING) {
+    throw new Error(
+      `transactions.loginStartLimit.overflowMax must be between 1 and ${LOGIN_START_LIMIT_OVERFLOW_CEILING}`,
+    );
+  }
+  return Object.freeze({
+    max,
+    windowMs,
+    maxTrackedClients,
+    overflowMax,
+    limitPrivateClients: raw?.limitPrivateClients === true,
+  });
+}
+
 export function validateAuthRuntimeConfig(config: AuthRuntimeConfig): NormalizedAuthRuntimeConfig {
   const parsed = authRuntimeConfigSchema.safeParse(config);
   if (!parsed.success) {
@@ -305,6 +376,8 @@ export function validateAuthRuntimeConfig(config: AuthRuntimeConfig): Normalized
     );
   }
 
+  const loginStartLimit = normalizeLoginStartLimit(config.transactions?.loginStartLimit);
+
   const providerIds = Object.keys(config.providers);
   if (providerIds.length === 0) {
     throw new Error('At least one provider must be configured');
@@ -360,6 +433,7 @@ export function validateAuthRuntimeConfig(config: AuthRuntimeConfig): Normalized
     transactions: {
       ttlMs: txTtlMs,
       maxOutstandingPerBrowser,
+      loginStartLimit,
     },
     loginContext: config.loginContext ? normalizeLoginContext(config.loginContext) : undefined,
     providers: normalizedProviders,

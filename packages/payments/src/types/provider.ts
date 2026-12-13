@@ -374,7 +374,35 @@ export type ProviderStateChange =
   | { kind: 'invoice'; accountId: string | null; invoice: ProviderInvoice }
   | { kind: 'transfer'; transfer: ProviderTransfer }
   | { kind: 'payout'; accountId: string; payout: ProviderPayout }
-  | { kind: 'entitlements'; customerId: string; features: string[] };
+  | { kind: 'entitlements'; customerId: string; features: string[] }
+  | {
+      /**
+       * The provider rejected usage events after accepting them (Stripe checks
+       * meter events asynchronously and reports failures in a summary event).
+       */
+      kind: 'usage_rejected';
+      /** The provider's meter the report is about, when known. */
+      meterId: string | null;
+      /** The meter's event name, when known. */
+      eventName: string | null;
+      windowStart: Date | null;
+      windowEnd: Date | null;
+      /** Every rejected event in the window; `samples` may list only some of them. */
+      errorCount: number;
+      samples: ProviderUsageRejection[];
+    };
+
+/** One usage event the provider rejected after accepting it. */
+export interface ProviderUsageRejection {
+  /** The identifier the usage was sent with (`plumbus-ai:<aiCostRecordId>` for the AI bridge). */
+  identifier: string;
+  /** The provider's error code, e.g. `meter_event_customer_not_found`. */
+  code: string;
+  /** The provider's message, for logs. */
+  message: string;
+  /** The provider customer the event named, when the provider reports it. */
+  customerId: string | null;
+}
 
 /** Hints for finding the tenant of an event that no seller account carries. */
 export interface ProviderEventRouting {
@@ -383,6 +411,12 @@ export interface ProviderEventRouting {
   customerId: string | null;
   paymentId: string | null;
   subscriptionId: string | null;
+  /**
+   * The event is about the platform as a whole and belongs to no tenant (for
+   * example a usage-metering error report covering many customers). Ingest
+   * records it without a tenant instead of ignoring it.
+   */
+  platformWide?: boolean;
 }
 
 /** A webhook delivery whose signature the provider has verified. */
@@ -890,10 +924,25 @@ export interface PaymentProvider {
     webhookUrl?: string;
     catalog?: CatalogInput;
     sellers?: boolean;
+    /**
+     * The config bills usage meters and this `@plumbus/payments` handles the
+     * provider's usage error reports (`payments.usage.rejected`). Omitted by
+     * older releases, which cannot process them.
+     */
+    meters?: boolean;
   }): Promise<PaymentsFinding[]>;
   /**
    * Create the webhook destinations this provider needs, for `plumbus payments
    * webhooks setup`. `sellers` as for `diagnose`.
    */
-  setupWebhooks?(input: { url: string; sellers?: boolean }): Promise<WebhookSetupResult>;
+  setupWebhooks?(input: {
+    url: string;
+    sellers?: boolean;
+    /**
+     * The config bills usage meters: also subscribe to usage-metering error
+     * reports, preferably on a destination that already exists so no new
+     * signing secret is needed. Omitted by older releases.
+     */
+    meters?: boolean;
+  }): Promise<WebhookSetupResult>;
 }

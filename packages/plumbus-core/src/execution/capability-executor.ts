@@ -1,6 +1,6 @@
 import type { z } from 'zod';
 import { isProviderAPIError } from '../ai/provider.js';
-import { isPlumbusError } from '../errors/index.js';
+import { isPlumbusError, isWorkerAbandonment } from '../errors/index.js';
 import type { CapabilityContract } from '../types/capability.js';
 import type { ExecutionContext, TransactionScope } from '../types/context.js';
 import type { PlumbusErrorLike } from '../types/errors.js';
@@ -222,7 +222,14 @@ export async function executeCapability<TInput extends z.ZodTypeAny, TOutput ext
     } else if (useTransactional && withTransaction) {
       validatedOutput = await withTransaction(async (scope) => {
         const handlerCtx = buildHandlerContext(ctx, anyCap, invocationRuntime, scope);
-        return runHandlerWithOutputValidation(anyCap, handlerCtx, input);
+        const output = await runHandlerWithOutputValidation(anyCap, handlerCtx, input);
+        // The worker abandoned this work at shutdown while the handler ran (a flow step or a
+        // queue delivery is re-run elsewhere): roll the transaction back — its writes and
+        // outbox events — instead of committing alongside the re-run.
+        if (ctx.signal?.aborted && isWorkerAbandonment(ctx.signal.reason)) {
+          throw ctx.signal.reason;
+        }
+        return output;
       });
     } else {
       const handlerCtx = buildHandlerContext(ctx, anyCap, invocationRuntime);

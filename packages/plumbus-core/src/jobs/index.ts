@@ -10,7 +10,7 @@ export type {
 } from './job-dispatch-service.js';
 export { createDeferredJobDispatchService } from './deferred-job-dispatch-service.js';
 export { createJobService } from './service.js';
-export type { CreateJobExecutionInput, JobService } from './service.js';
+export type { CreateJobExecutionInput, JobClaimFence, JobService } from './service.js';
 export {
   jobExecutionsTable,
   JobExecutionSource,

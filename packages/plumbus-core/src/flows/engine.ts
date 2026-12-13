@@ -11,7 +11,7 @@ import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import { parseDurationToMs, resolveRetryPolicy, retryDelay } from '../config/index.js';
-import { FlowCancelledError, LeaseLostError } from '../errors/index.js';
+import { FlowCancelledError, FlowStepAbandonedError, LeaseLostError } from '../errors/index.js';
 import { createStructuredLogger } from '../observability/metrics.js';
 import type { EventQueue } from '../events/queue.js';
 import type { AuditService } from '../types/audit.js';
@@ -248,13 +248,134 @@ export function createFlowEngine(config: FlowEngineConfig) {
    * (which now also fails when status != 'running').
    */
   const activeStepAborts = new Map<string, AbortController>();
+  /** Lease token of the step running in THIS engine instance, keyed by executionId. */
+  const activeStepTokens = new Map<string, string>();
   const claims = new Map<string, string>();
   const claimScope = new AsyncLocalStorage<{ id: string; token: string }>();
+  /**
+   * Shutdown fencing (see {@link abandonActiveSteps}). While `claimsSuspended` is set the
+   * engine claims nothing and commits nothing. `abandonedTokens` keeps the lease tokens of
+   * steps abandoned at shutdown, so a step that finishes late can never commit, even after
+   * the engine resumes claims.
+   */
+  let claimsSuspended = false;
+  const abandonedTokens = new Set<string>();
+  /**
+   * Set when the worker begins to shut down ({@link pauseClaims}) and by
+   * {@link abandonActiveSteps}: no new claims and no new steps start. Steps already running
+   * keep going and may commit until they are abandoned.
+   */
+  let claimsPaused = false;
+
+  function isAbandoned(token: string | undefined): boolean {
+    return claimsSuspended || (token !== undefined && abandonedTokens.has(token));
+  }
+
+  /**
+   * Hand back the lease of an execution this engine claimed but whose step never started:
+   * clear its owner and token and expire it now, so another worker's next claim (poll or
+   * wake) takes it at once instead of after a full lease period. Safe because no step code
+   * ran under that token, and the token is fenced first so nothing commits under it later.
+   * A step running under the token keeps its lease (it is abandoned and left to expire).
+   * Returns true when the database row was released.
+   */
+  async function releaseUnstartedClaim(
+    executionId: string,
+    leaseToken: string | undefined,
+  ): Promise<boolean> {
+    if (!leaseToken) return false;
+    if (activeStepTokens.get(executionId) === leaseToken) return false;
+    abandonedTokens.add(leaseToken);
+    releaseClaim(executionId, leaseToken);
+    let released = false;
+    try {
+      const result = await db
+        .update(flowExecutionsTable)
+        .set({
+          leaseOwner: null,
+          leaseToken: null,
+          leaseExpiresAt: sql`now()`,
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(flowExecutionsTable.id, executionId),
+            eq(flowExecutionsTable.leaseOwner, workerId),
+            eq(flowExecutionsTable.leaseToken, leaseToken),
+            eq(flowExecutionsTable.status, FlowStatus.Running),
+          ),
+        );
+      released = getRowsAffected(result) > 0;
+    } catch {
+      logger?.warn('Could not release an unstarted flow claim at shutdown; its lease will expire', {
+        executionId,
+      });
+      return false;
+    }
+    if (released) {
+      logger?.info('Released unstarted flow claim at shutdown', { executionId, workerId });
+      await maybeEnqueueFlowStep(executionId);
+    }
+    return released;
+  }
+
+  /**
+   * Release every execution this engine has claimed whose step is not running (see
+   * {@link releaseUnstartedClaim}). Returns the released execution IDs.
+   */
+  async function releaseUnstartedClaims(): Promise<string[]> {
+    const pending = [...claims].filter(([id, token]) => activeStepTokens.get(id) !== token);
+    const results = await Promise.all(
+      pending.map(async ([id, token]) => ((await releaseUnstartedClaim(id, token)) ? id : null)),
+    );
+    return results.filter((id): id is string => id !== null);
+  }
+
+  /** Worker shutdown begins: claim nothing more and start no new step (running ones go on). */
+  function pauseClaims(): void {
+    claimsPaused = true;
+  }
 
   function releaseClaim(executionId: string, leaseToken?: string): void {
     if (!leaseToken || claims.get(executionId) === leaseToken) {
       claims.delete(executionId);
     }
+  }
+
+  /**
+   * Worker shutdown: stop claiming, abort every step running in this engine instance with
+   * a {@link FlowStepAbandonedError}, and fence their lease tokens so a step that keeps
+   * running (it ignores `ctx.signal`) cannot commit its result, extend its lease, finalize
+   * the flow or write audit rows when it eventually returns. Nothing is written to the
+   * database: each abandoned lease is left to expire, and the crash-recovery branch of
+   * `claimNext` hands the execution to another worker, which re-runs the step. Returns
+   * the abandoned execution IDs.
+   */
+  function abandonActiveSteps(): string[] {
+    claimsSuspended = true;
+    claimsPaused = true;
+    const abandoned = new Set<string>();
+    for (const [executionId, token] of claims) {
+      abandonedTokens.add(token);
+      abandoned.add(executionId);
+    }
+    for (const [executionId, token] of activeStepTokens) {
+      abandonedTokens.add(token);
+      abandoned.add(executionId);
+    }
+    for (const [executionId, controller] of activeStepAborts) {
+      abandoned.add(executionId);
+      if (!controller.signal.aborted) {
+        controller.abort(new FlowStepAbandonedError(executionId, { workerId }));
+      }
+    }
+    return [...abandoned];
+  }
+
+  /** Allow claims again after {@link abandonActiveSteps} (a restarted worker pool). */
+  function resumeClaims(): void {
+    claimsSuspended = false;
+    claimsPaused = false;
   }
 
   /**
@@ -299,6 +420,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
    * Also reclaims rows whose lease has expired (crash recovery).
    */
   async function claimNext(batchSize?: number): Promise<FlowExecutionRow[]> {
+    if (claimsSuspended || claimsPaused) return [];
     const limit = batchSize ?? claimBatchSize;
     const leaseDurationInterval = `${leaseDurationMs} milliseconds`;
 
@@ -324,6 +446,14 @@ export function createFlowEngine(config: FlowEngineConfig) {
     `);
 
     const rows = result as unknown as FlowExecutionRow[];
+    if (claimsSuspended || claimsPaused) {
+      // Shutdown began while the claim was in flight: do not run these rows. Nothing ran
+      // under their leases, so hand them back for another worker to claim at once.
+      await Promise.all(
+        rows.map((row) => releaseUnstartedClaim(row.id, row.leaseToken ?? undefined)),
+      );
+      return [];
+    }
     for (const row of rows) {
       if (row.leaseToken) claims.set(row.id, row.leaseToken);
       if (audit) {
@@ -354,6 +484,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
    * Returns the row when claimed, undefined when not runnable or already leased.
    */
   async function claimExecution(executionId: string): Promise<FlowExecutionRow | undefined> {
+    if (claimsSuspended || claimsPaused) return undefined;
     const leaseDurationInterval = `${leaseDurationMs} milliseconds`;
 
     const result = await db.execute<Record<string, unknown>>(sql`
@@ -374,6 +505,10 @@ export function createFlowEngine(config: FlowEngineConfig) {
 
     const rows = result as unknown as FlowExecutionRow[];
     const row = rows[0];
+    if (claimsSuspended || claimsPaused) {
+      if (row) await releaseUnstartedClaim(row.id, row.leaseToken ?? undefined);
+      return undefined;
+    }
     if (row?.leaseToken) claims.set(row.id, row.leaseToken);
     if (row && audit) {
       await audit.record('flow.lease.claimed', {
@@ -500,6 +635,13 @@ export function createFlowEngine(config: FlowEngineConfig) {
     ctx: ExecutionContext,
   ): Promise<FlowExecution> {
     const token = claimScope.getStore()?.token;
+    if (claimsPaused || isAbandoned(token)) {
+      // Shutting down: start no new step (e.g. the next step of a drain). Nothing has run
+      // under this lease since the last commit, so hand it back.
+      await releaseUnstartedClaim(executionId, token);
+      releaseClaim(executionId, token);
+      throw new FlowStepAbandonedError(executionId, { workerId });
+    }
     const rows = await db
       .select()
       .from(flowExecutionsTable)
@@ -587,6 +729,9 @@ export function createFlowEngine(config: FlowEngineConfig) {
 
     // Create a heartbeat function for manual use by step handlers
     const heartbeatFn = async (): Promise<void> => {
+      if (isAbandoned(token)) {
+        throw new FlowStepAbandonedError(executionId, { workerId, step: currentStepName });
+      }
       const extended = await extendLease(executionId);
       if (!extended) {
         throw new LeaseLostError(
@@ -601,8 +746,16 @@ export function createFlowEngine(config: FlowEngineConfig) {
     // the status out of 'running'). Capability handlers can subscribe via
     // `ctx.signal` and pass it to AI/HTTP calls to stop cooperatively rather
     // than continuing to burn budget as a zombie.
+    // Last check before step code runs (synchronous from here to activeStepTokens.set, so
+    // a release at shutdown either sees this step as active or it never starts).
+    if (claimsPaused || isAbandoned(token)) {
+      await releaseUnstartedClaim(executionId, token);
+      releaseClaim(executionId, token);
+      throw new FlowStepAbandonedError(executionId, { workerId, step: currentStepName });
+    }
     const stepAc = new AbortController();
     activeStepAborts.set(executionId, stepAc);
+    if (token !== undefined) activeStepTokens.set(executionId, token);
 
     // Auto-thread `signal` into AI calls so capability authors don't have to
     // pass it explicitly. An explicit `signal` in the call overrides the
@@ -647,7 +800,8 @@ export function createFlowEngine(config: FlowEngineConfig) {
     let heartbeatTickCount = 0;
     const heartbeatStartedAtMs = Date.now();
     const heartbeatTimer = setInterval(async () => {
-      if (heartbeatStopped || heartbeatInFlight) return;
+      // An abandoned step's lease is left to expire so another worker can take it over.
+      if (heartbeatStopped || heartbeatInFlight || isAbandoned(token)) return;
       heartbeatInFlight = true;
       try {
         heartbeatTickCount += 1;
@@ -699,9 +853,9 @@ export function createFlowEngine(config: FlowEngineConfig) {
           }
           return;
         }
-        // Step may have completed/finalized while extendLease was in flight;
-        // do not emit spurious lease-lost audits or aborts after teardown.
-        if (heartbeatStopped) return;
+        // Step may have completed/finalized (or been abandoned at shutdown) while
+        // extendLease was in flight; do not emit spurious audits or aborts after teardown.
+        if (heartbeatStopped || isAbandoned(token)) return;
         try {
           if (extended) {
             if (audit) {
@@ -755,6 +909,12 @@ export function createFlowEngine(config: FlowEngineConfig) {
       const startedAt = new Date();
       const result = await executeStep(step, flowCtx, row.input, row.state, stepDeps);
       const completedAt = new Date();
+
+      // The worker shut down while the step ran: commit nothing, write no audit rows, and
+      // leave the lease to expire so another worker re-runs the step.
+      if (isAbandoned(token)) {
+        throw new FlowStepAbandonedError(executionId, { workerId, step: currentStepName });
+      }
 
       // Check if lease was lost during step execution
       if (leaseLost) {
@@ -872,6 +1032,9 @@ export function createFlowEngine(config: FlowEngineConfig) {
             return { branchStep, branchResult, branchStart, branchEnd };
           }),
         );
+        if (isAbandoned(token)) {
+          throw new FlowStepAbandonedError(executionId, { workerId, step: currentStepName });
+        }
 
         // Merge branch history entries after all branches complete (avoids concurrent mutation)
         for (const settled of branchResults) {
@@ -948,7 +1111,10 @@ export function createFlowEngine(config: FlowEngineConfig) {
       heartbeatStopped = true;
       clearInterval(heartbeatTimer);
       if (!stepAc.signal.aborted) stepAc.abort();
-      if (activeStepAborts.get(executionId) === stepAc) activeStepAborts.delete(executionId);
+      if (activeStepAborts.get(executionId) === stepAc) {
+        activeStepAborts.delete(executionId);
+        activeStepTokens.delete(executionId);
+      }
     }
   }
 
@@ -1324,7 +1490,12 @@ export function createFlowEngine(config: FlowEngineConfig) {
     error: unknown,
     leaseToken?: string,
   ): Promise<boolean> {
-    if (error instanceof LeaseLostError || error instanceof FlowCancelledError || !leaseToken) {
+    if (
+      error instanceof LeaseLostError ||
+      error instanceof FlowCancelledError ||
+      !leaseToken ||
+      isAbandoned(leaseToken)
+    ) {
       releaseClaim(executionId, leaseToken);
       return false;
     }
@@ -1361,6 +1532,11 @@ export function createFlowEngine(config: FlowEngineConfig) {
     const claim = claimScope.getStore();
     if (!claim || claim.id !== id)
       throw new LeaseLostError('Missing flow claim', { executionId: id });
+    if (isAbandoned(claim.token)) {
+      // Fenced at shutdown: never commit, and keep the lease for expiry-based redelivery.
+      releaseClaim(id, claim.token);
+      throw new FlowStepAbandonedError(id, { workerId });
+    }
     const result = await db
       .update(flowExecutionsTable)
       .set({
@@ -1398,8 +1574,17 @@ export function createFlowEngine(config: FlowEngineConfig) {
     claimNext,
     claimExecution,
     releaseClaim,
+    abandonActiveSteps,
+    pauseClaims,
+    releaseUnstartedClaim,
+    releaseUnstartedClaims,
+    resumeClaims,
     get activeClaimCount() {
       return claims.size;
+    },
+    /** True while shutting down ({@link pauseClaims} / {@link abandonActiveSteps}). */
+    get claimsPaused() {
+      return claimsPaused;
     },
     cancel,
     status,

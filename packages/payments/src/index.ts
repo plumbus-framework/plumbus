@@ -12,7 +12,18 @@
 export { createPayments } from './runtime/create-payments.js';
 export type { HelperEffects, PaymentCapabilities, Payments } from './runtime/create-payments.js';
 export type { PlatformChargeInput, PlatformHelpers, TransferInput } from './runtime/platform.js';
-export type { BillingHelpers, UsageInput } from './runtime/billing.js';
+export type {
+  AiUsageBridge,
+  AiUsageBridgeDb,
+  AiUsageBridgeOptions,
+  AiUsageResubmitResult,
+  BillingHelpers,
+  UsageInput,
+} from './runtime/billing.js';
+export {
+  AI_USAGE_CUSTOMER_CACHE_TTL_MS,
+  AI_USAGE_CUSTOMER_REVALIDATE_MS,
+} from './runtime/billing.js';
 export { registerPaymentRoutes } from './runtime/webhook-route.js';
 export type { RegisterPaymentRoutesOptions } from './runtime/webhook-route.js';
 export { crossTenantLookups, ingestProviderEvent, paymentsServiceAuth } from './runtime/ingest.js';
@@ -68,6 +79,7 @@ export {
   subscriptionUpdatedEvent,
   transferCreatedEvent,
   transferReversedEvent,
+  usageRejectedEvent,
 } from './events/index.js';
 
 export {
@@ -124,6 +136,7 @@ export type {
   ProviderSubscription,
   ProviderSubscriptionItem,
   ProviderTransfer,
+  ProviderUsageRejection,
   StoredProviderEvent,
   SubscriptionItemInput,
   UpdateSubscriptionInput,

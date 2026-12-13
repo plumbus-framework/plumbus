@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { IdempotencyPayloadError } from '../errors/index.js';
 import { getCanonicalCapabilityName } from '../execution/canonical-name.js';
 
 /** Who made an idempotent call. Keys are scoped to this principal. */
@@ -164,19 +165,36 @@ function escapeKey(key: string): string {
   return key.startsWith('$') ? `$${key}` : key;
 }
 
-function sortByJson(entries: unknown[]): unknown[] {
+function isPlainObject(value: object): boolean {
+  const proto = Object.getPrototypeOf(value);
+  return proto === null || proto === Object.prototype;
+}
+
+/**
+ * Version of the payload-hash scheme that {@link hashIdempotencyPayload} produces. It is the
+ * scheme version only — never a prefix of the hash, which is exactly 64 lowercase hex
+ * characters, like the version 1 hashes of core 0.8.9 and earlier, so stores with a
+ * fixed-width (`char(64)` / `varchar(64)`) payload-hash column keep working. Version 2 hashes
+ * a domain tag, a NUL byte and the version 2 encoding; version 1 hashed bare JSON, which
+ * never contains a raw NUL, so a version 2 hash never equals a version 1 hash (except by a
+ * SHA-256 collision). `executeIdempotent` relies only on that inequality: on a payload
+ * conflict it claims again with the input's version 1 hash, so a key claimed or completed
+ * before the upgrade still replays, waits or is taken over.
+ */
+export const IDEMPOTENCY_PAYLOAD_HASH_VERSION = 'v2';
+
+// ── Version 1 (core ≤ 0.8.9) payload hash ──────────────────────────────────────────────
+// Kept byte-for-byte so records written before the upgrade (and by instances that are not
+// upgraded yet) still match. Exported from the SDK only so apps can compare hashes they stored themselves; new code hashes with version 2.
+
+function sortByJsonV1(entries: unknown[]): unknown[] {
   return entries
     .map((entry) => ({ entry, json: JSON.stringify(entry) ?? '' }))
     .sort((a, b) => (a.json < b.json ? -1 : a.json > b.json ? 1 : 0))
     .map(({ entry }) => entry);
 }
 
-function isPlainObject(value: object): boolean {
-  const proto = Object.getPrototypeOf(value);
-  return proto === null || proto === Object.prototype;
-}
-
-function canonicalize(value: unknown, ancestors: Set<object>): unknown {
+function canonicalizeV1(value: unknown, ancestors: Set<object>): unknown {
   if (typeof value === 'bigint') {
     return { $bigint: value.toString() };
   }
@@ -196,31 +214,31 @@ function canonicalize(value: unknown, ancestors: Set<object>): unknown {
   ancestors.add(value);
   try {
     if (Array.isArray(value)) {
-      return value.map((item) => canonicalize(item, ancestors));
+      return value.map((item) => canonicalizeV1(item, ancestors));
     }
     if (value instanceof Map) {
       return {
-        $map: sortByJson(
+        $map: sortByJsonV1(
           [...value.entries()].map(([k, v]) => [
-            canonicalize(k, ancestors),
-            canonicalize(v, ancestors),
+            canonicalizeV1(k, ancestors),
+            canonicalizeV1(v, ancestors),
           ]),
         ),
       };
     }
     if (value instanceof Set) {
-      return { $set: sortByJson([...value].map((item) => canonicalize(item, ancestors))) };
+      return { $set: sortByJsonV1([...value].map((item) => canonicalizeV1(item, ancestors))) };
     }
     if (!isPlainObject(value)) {
       const toJSON = (value as { toJSON?: unknown }).toJSON;
       if (typeof toJSON === 'function') {
-        return canonicalize(toJSON.call(value), ancestors);
+        return canonicalizeV1(toJSON.call(value), ancestors);
       }
     }
     const obj = value as Record<string, unknown>;
     const result: Record<string, unknown> = {};
     for (const key of Object.keys(obj).sort()) {
-      result[escapeKey(key)] = canonicalize(obj[key], ancestors);
+      result[escapeKey(key)] = canonicalizeV1(obj[key], ancestors);
     }
     return result;
   } finally {
@@ -229,23 +247,309 @@ function canonicalize(value: unknown, ancestors: Set<object>): unknown {
 }
 
 /**
- * Stable JSON serialization with sorted object keys. Values JSON cannot represent are tagged
- * so they still count: a Date becomes `{ "$date": iso }` (`null` when invalid), a bigint
- * `{ "$bigint": "123" }`, a Map or Set its sorted entries (`$map`, `$set`), and a non-finite
- * number `{ "$number": "NaN" }`. Plain-object keys starting with `$` are escaped with one more
- * `$`, so tagged values never collide with plain data. Other class instances use `toJSON()`
- * when they have it. Throws a `TypeError` on a circular reference.
+ * The version 1 payload hash of core 0.8.9 and earlier: bare SHA-256 hex of the
+ * old canonical JSON, byte-for-byte. Used only to match records stored with a version 1
+ * hash (and, with `PLUMBUS_IDEMPOTENCY_HASH_VERSION=v1`, to write them during a rolling
+ * upgrade). Throws a `TypeError` on a circular reference, as it always did.
  */
-export function canonicalIdempotencyJson(payload: unknown): string {
-  return JSON.stringify(canonicalize(payload, new Set())) ?? 'undefined';
+export function legacyIdempotencyPayloadHash(payload: unknown): string {
+  const json = JSON.stringify(canonicalizeV1(payload, new Set())) ?? 'undefined';
+  return createHash('sha256').update(json).digest('hex');
+}
+
+/** One node of the canonical encoding: a type tag followed by its parts. */
+type CanonicalNode = [string, ...unknown[]];
+
+function compareStrings(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function sortEncoded(nodes: CanonicalNode[]): CanonicalNode[] {
+  return nodes
+    .map((node) => ({ node, json: JSON.stringify(node) }))
+    .sort((a, b) => compareStrings(a.json, b.json))
+    .map(({ node }) => node);
+}
+
+function describePath(path: readonly (string | number)[]): string {
+  return path.length === 0 ? '$' : `$${path.map((part) => `[${JSON.stringify(part)}]`).join('')}`;
+}
+
+function unsupported(path: readonly (string | number)[], type: string): IdempotencyPayloadError {
+  return new IdempotencyPayloadError('unsupported_type', { path: describePath(path), type });
+}
+
+function encodeNumber(value: number): CanonicalNode {
+  // -0 is 0: JSON transports cannot carry -0, so a retry over HTTP or MCP must hash the same.
+  // `String` gives the shortest round-trip form, distinct for every other double, and
+  // `NaN` / `Infinity` / `-Infinity` for the non-finite ones.
+  return ['num', Object.is(value, -0) ? '0' : String(value)];
 }
 
 /**
- * SHA-256 hex digest of the canonical JSON of `payload` (object key order does not matter;
- * see {@link canonicalIdempotencyJson}). Throws a `TypeError` on a circular reference.
+ * Most `toJSON()` results nested inside one another. A `toJSON` that returns a fresh object
+ * with its own `toJSON` every time never forms a cycle, so this bounds it instead. High
+ * enough that any finite input version 1 (`JSON.stringify`) hashed is still accepted.
+ */
+const MAX_TOJSON_DEPTH = 1024;
+
+function constructorName(value: object, fallback: string): string {
+  const ctor = (value as { constructor?: { name?: unknown } }).constructor;
+  return typeof ctor?.name === 'string' && ctor.name !== '' ? ctor.name : fallback;
+}
+
+function bytesOf(buffer: ArrayBufferLike, byteOffset: number, byteLength: number): string {
+  return Buffer.from(buffer, byteOffset, byteLength).toString('base64');
+}
+
+/**
+ * Binary data as `["bytes", <type>, <base64>]`. The type is the view's constructor name
+ * (`Uint8Array`, `Buffer`, `Float64Array`, `DataView`, …) or `ArrayBuffer` /
+ * `SharedArrayBuffer`; together with the bytes it fully determines the value, so a
+ * `Uint8Array`, a `Buffer` and an `Int8Array` with the same bytes all hash differently. Only
+ * the bytes the view covers count, not the rest of its underlying buffer.
+ */
+function encodeBinary(value: object): CanonicalNode | undefined {
+  if (ArrayBuffer.isView(value)) {
+    const fallback = Object.prototype.toString.call(value).slice(8, -1);
+    return [
+      'bytes',
+      constructorName(value, fallback),
+      bytesOf(value.buffer, value.byteOffset, value.byteLength),
+    ];
+  }
+  if (value instanceof ArrayBuffer) {
+    return ['bytes', 'ArrayBuffer', bytesOf(value, 0, value.byteLength)];
+  }
+  if (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer) {
+    return ['bytes', 'SharedArrayBuffer', bytesOf(value, 0, value.byteLength)];
+  }
+  return undefined;
+}
+
+function canonicalNode(
+  value: unknown,
+  ancestors: Set<object>,
+  path: (string | number)[],
+  toJsonDepth = 0,
+): CanonicalNode {
+  switch (typeof value) {
+    case 'undefined':
+      return ['undef'];
+    case 'boolean':
+      return ['bool', value];
+    case 'number':
+      return encodeNumber(value);
+    case 'string':
+      return ['str', value];
+    case 'bigint':
+      return ['bigint', value.toString()];
+    case 'function':
+      // Version 1 hashed a function like `undefined`; its own tag keeps it apart from that.
+      // Its code is not hashed: two functions are the same input here.
+      return ['fn'];
+    case 'symbol':
+      // Version 1 hashed a symbol like `undefined`. Only the description is hashed.
+      return ['sym', value.description ?? null];
+  }
+  if (value === null) {
+    return ['null'];
+  }
+  if (typeof value !== 'object') {
+    throw unsupported(path, typeof value);
+  }
+  if (value instanceof Date) {
+    return ['date', String(value.getTime())];
+  }
+  const binary = encodeBinary(value);
+  if (binary !== undefined) {
+    return binary;
+  }
+  if (value instanceof URL) {
+    return ['url', value.href];
+  }
+  if (value instanceof RegExp) {
+    // `lastIndex` is iteration state, not part of the pattern.
+    return ['regexp', value.source, value.flags];
+  }
+  if (ancestors.has(value)) {
+    throw new IdempotencyPayloadError('circular', { path: describePath(path) });
+  }
+  ancestors.add(value);
+  try {
+    if (Array.isArray(value)) {
+      const items: CanonicalNode[] = [];
+      for (let index = 0; index < value.length; index++) {
+        path.push(index);
+        // A hole is not an `undefined` item: `[ , ]` and `[undefined]` differ.
+        items.push(
+          index in value ? canonicalNode(value[index], ancestors, path, toJsonDepth) : ['hole'],
+        );
+        path.pop();
+      }
+      return ['arr', ...items];
+    }
+    if (value instanceof Map) {
+      const entries: CanonicalNode[] = [];
+      let index = 0;
+      for (const [k, v] of value) {
+        path.push(`<map:${index++}>`);
+        entries.push([
+          'entry',
+          canonicalNode(k, ancestors, path, toJsonDepth),
+          canonicalNode(v, ancestors, path, toJsonDepth),
+        ]);
+        path.pop();
+      }
+      return ['map', ...sortEncoded(entries)];
+    }
+    if (value instanceof Set) {
+      const items: CanonicalNode[] = [];
+      let index = 0;
+      for (const item of value) {
+        path.push(`<set:${index++}>`);
+        items.push(canonicalNode(item, ancestors, path, toJsonDepth));
+        path.pop();
+      }
+      return ['set', ...sortEncoded(items)];
+    }
+    if (!isPlainObject(value)) {
+      const name = constructorName(value, 'object');
+      if (isBoxedPrimitive(value)) {
+        return ['boxed', name, canonicalNode(value.valueOf(), ancestors, path, toJsonDepth)];
+      }
+      const toJSON = (value as { toJSON?: unknown }).toJSON;
+      if (typeof toJSON !== 'function') {
+        // A class instance without `toJSON` (`Blob`, `File`, a custom class): its constructor
+        // name and own enumerable properties. State they do not expose (private fields,
+        // internal slots such as a Blob's bytes) is not hashed, as in version 1, so two
+        // instances differing only there share a hash. The tag keeps it apart from a plain
+        // object with the same properties.
+        return ['instance', name, ...encodeOwnProperties(value, ancestors, path, toJsonDepth)];
+      }
+      if (toJsonDepth >= MAX_TOJSON_DEPTH) {
+        throw new IdempotencyPayloadError('too_deep', {
+          path: describePath(path),
+          type: name,
+          maxToJsonDepth: MAX_TOJSON_DEPTH,
+        });
+      }
+      let json: unknown;
+      try {
+        json = toJSON.call(value);
+      } catch {
+        throw unsupported(path, name);
+      }
+      // The constructor name keeps `Decimal("1")` apart from `"1"` and from another class
+      // whose `toJSON` gives the same value. A `toJSON` returning `this` (or an ancestor) is
+      // caught as circular because `value` is still in `ancestors`.
+      return ['tojson', name, canonicalNode(json, ancestors, path, toJsonDepth + 1)];
+    }
+    return ['obj', ...encodeOwnProperties(value, ancestors, path, toJsonDepth)];
+  } finally {
+    ancestors.delete(value);
+  }
+}
+
+/** `new Number(1)`, `new String('x')`, `Object(1n)`, …: encoded through `valueOf()`. */
+function isBoxedPrimitive(value: object): value is { valueOf(): unknown } {
+  return (
+    value instanceof Number ||
+    value instanceof String ||
+    value instanceof Boolean ||
+    value instanceof BigInt ||
+    value instanceof Symbol
+  );
+}
+
+/**
+ * Own enumerable properties as sorted `[key, <value>]` entries (a key holding `undefined` is
+ * kept, so `{ a: undefined }` differs from `{}`). Enumerable symbol keys, which have no
+ * string form, follow as one `["symkeys", ["sym", <description>, <value>], …]` node sorted by
+ * encoding; it is only present when there are such keys, so ordinary objects encode exactly
+ * as before. Two different symbols with the same description are not told apart.
+ */
+function encodeOwnProperties(
+  value: object,
+  ancestors: Set<object>,
+  path: (string | number)[],
+  toJsonDepth: number,
+): CanonicalNode[] {
+  const obj = value as Record<string | symbol, unknown>;
+  const entries: CanonicalNode[] = [];
+  for (const key of Object.keys(obj).sort(compareStrings)) {
+    path.push(key);
+    entries.push([key, canonicalNode(obj[key], ancestors, path, toJsonDepth)]);
+    path.pop();
+  }
+  const symbols = Object.getOwnPropertySymbols(obj).filter((symbol) =>
+    Object.prototype.propertyIsEnumerable.call(obj, symbol),
+  );
+  if (symbols.length > 0) {
+    const symbolEntries: CanonicalNode[] = [];
+    for (const symbol of symbols) {
+      const description = symbol.description ?? null;
+      path.push(`<symbol:${description ?? ''}>`);
+      symbolEntries.push([
+        'sym',
+        description,
+        canonicalNode(obj[symbol], ancestors, path, toJsonDepth),
+      ]);
+      path.pop();
+    }
+    // Never equal to a string key `"symkeys"` entry: that entry's value is one node, and no
+    // node is a three-item `sym` array (a symbol value encodes as `["sym", <description>]`).
+    entries.push(['symkeys', ...sortEncoded(symbolEntries)]);
+  }
+  return entries;
+}
+
+/**
+ * Canonical, injective, type-tagged JSON of an idempotency payload. Every value becomes a
+ * JSON array whose first item is its type: `["null"]`, `["undef"]`, `["bool",true]`,
+ * `["num","1.5"]` (also `"NaN"`, `"Infinity"`, `"-Infinity"`; `-0` is encoded as `0`),
+ * `["str","…"]`, `["bigint","123"]`, `["date","<epoch ms>"]` (`"NaN"` when invalid),
+ * `["arr",…items]` (a hole is `["hole"]`, distinct from `["undef"]`),
+ * `["obj",["key",<value>],…]` (keys sorted; a key holding `undefined` is kept, so it differs
+ * from an absent key), `["map",["entry",<k>,<v>],…]` and `["set",…]` (entries sorted by
+ * their encoding), `["bytes","<type>","<base64>"]` for `ArrayBuffer`, `SharedArrayBuffer`
+ * and every view (typed arrays, `Buffer`, `DataView`; the type is the view's constructor
+ * name), `["url","<href>"]`, `["regexp","<source>","<flags>"]`, and
+ * `["tojson","<constructor name>",<encoding of toJSON()>]` for any other class instance with
+ * a callable own or inherited `toJSON` (such as a decimal type),
+ * `["boxed","<Number|String|…>",<encoding of valueOf()>]` for a boxed primitive,
+ * `["instance","<constructor name>",["key",<value>],…]` for a class instance without
+ * `toJSON` (its own enumerable properties, like a plain object), `["fn"]` for a function and
+ * `["sym",<description>]` for a symbol. Enumerable symbol keys of an object follow its string
+ * keys as `["symkeys",["sym",<description>,<value>],…]`. Two payloads get the same string
+ * only when they are the same value, except for what the encoding cannot see: a class
+ * instance's state outside its own enumerable properties (private fields, internal slots such
+ * as a `Blob`'s bytes), a function's code, and a symbol's identity beyond its description.
+ * Version 1 did not see those either.
+ *
+ * Throws {@link IdempotencyPayloadError} only for a circular reference (including a `toJSON()`
+ * returning itself), a `toJSON()` that throws, or `toJSON()` results nested more than 1,024 deep
+ * — inputs version 1 could not hash either.
+ */
+export function canonicalIdempotencyJson(payload: unknown): string {
+  return JSON.stringify(canonicalNode(payload, new Set(), []));
+}
+
+/** Domain tag separating version 2 payload hashes from version 1 (bare JSON) hashes. */
+const PAYLOAD_HASH_V2_DOMAIN = 'plumbus.idempotency.payload.v2';
+
+/**
+ * SHA-256 of a domain tag, a NUL byte and {@link canonicalIdempotencyJson}, as 64 lowercase hex
+ * characters (object key order does not matter). The same width and alphabet as version 1
+ * hashes, but never equal to one: see {@link IDEMPOTENCY_PAYLOAD_HASH_VERSION}. Throws
+ * {@link IdempotencyPayloadError} for a payload that cannot be encoded.
  */
 export function hashIdempotencyPayload(payload: unknown): string {
-  return createHash('sha256').update(canonicalIdempotencyJson(payload)).digest('hex');
+  return createHash('sha256')
+    .update(PAYLOAD_HASH_V2_DOMAIN)
+    .update('\0')
+    .update(canonicalIdempotencyJson(payload))
+    .digest('hex');
 }
 
 const TAGS = ['$undefined', '$bigint', '$number', '$date', '$map', '$set'] as const;
@@ -342,8 +646,8 @@ function decodeValue(value: unknown): unknown {
 
 /**
  * Encode a capability result as JSON-safe data that {@link decodeIdempotencyResult} turns
- * back into a value of the same types. Uses the tags of {@link canonicalIdempotencyJson}, but
- * keeps object key and Map/Set entry order: `Date` → `{ "$date": iso }` (`null` when invalid),
+ * back into a value of the same types. Keeps object key and Map/Set entry
+ * order: `Date` → `{ "$date": iso }` (`null` when invalid),
  * `bigint` → `{ "$bigint": "123" }`, `Map` → `{ "$map": [[k, v], …] }`, `Set` →
  * `{ "$set": […] }`, `NaN`/`±Infinity` → `{ "$number": "NaN" }`, and `undefined` (also as an
  * object property or array item) → `{ "$undefined": true }`. Plain-object keys starting with

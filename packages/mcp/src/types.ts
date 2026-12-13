@@ -112,6 +112,24 @@ export interface McpServerConfig {
    */
   idempotencyStore?: IdempotencyStore;
   /**
+   * Store the stateful-HTTP session binding of each task on its row (`McpTask.sessionBinding`,
+   * a SHA-256 of the session id) instead of in process memory, so a task created in one
+   * session stays hidden from other sessions on **every replica** and across restarts.
+   * Default `false`: the binding lives in process memory and the default `mcpTaskEntity`
+   * needs no migration. Opt-in requires registering `mcpTaskEntityWithSessionBinding`
+   * instead of `mcpTaskEntity` and applying the migration that adds the nullable column.
+   */
+  durableTaskSessionBinding?: boolean;
+  /**
+   * Stateful HTTP only: most unfinished tasks one session may hold. At the cap, finished
+   * tasks are released first; if every task is still running the new task is refused with
+   * JSON-RPC `InvalidRequest` (`task.session_capacity: ...`). Default `1_000`
+   * (`MAX_LIVE_TASKS_PER_SESSION`). Raise it (a positive integer, or `Infinity` for no cap)
+   * when one session legitimately keeps more long-running tasks open; each held task costs
+   * a small in-memory binding.
+   */
+  maxLiveTasksPerSession?: number;
+  /**
    * Server identity and instructions sent in `initialize` on every transport. The
    * `name` / `version` passed in `createMcpServer(config, options)` win over these,
    * for compatibility.

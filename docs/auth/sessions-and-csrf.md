@@ -118,6 +118,8 @@ await fetch("/api/users/me", {
 
 `session.maxSessionsPerUser` (default **5**) evicts oldest sessions when a user logs in on a new device. Eviction emits **`auth.session.replaced`** audit events.
 
+The cap is per application and user. With PostgreSQL stores it is enforced in a READ COMMITTED transaction under a per-user advisory lock, so parallel logins cannot exceed it whatever the database's default isolation level. A full in-memory session store first makes room from the same user, then from the same application's user holding the most sessions (only if they hold more than one, least recently used first); otherwise the same application's least recently used session. Only an application holding no session takes the store-wide oldest session (0.3.2 behaviour), so no login is refused. See [configuration.md](./configuration.md#in-memory-stores).
+
 ---
 
 ## Logout

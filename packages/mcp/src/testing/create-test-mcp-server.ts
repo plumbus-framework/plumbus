@@ -2,10 +2,10 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import {
-  buildCapabilityRuntimeDeps,
-  CapabilityRegistry,
   type AuthContext,
+  buildCapabilityRuntimeDeps,
   type CapabilityContract,
+  CapabilityRegistry,
   type ContextDependencies,
 } from '@plumbus/core';
 import { createTestContext, type TestContextOptions } from '@plumbus/core/testing';

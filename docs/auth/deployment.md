@@ -19,11 +19,16 @@ Install production deps with **npm** in Docker (`npm install --omit=dev`) — co
 
 ## PostgreSQL stores
 
-1. Ship migration `packages/auth/migrations/0001_auth_init.sql` (or merge via `plumbus migrate generate`).
+1. Ship migration `packages/auth/migrations/0001_auth_init.sql` (required) and `0002_auth_login_transaction_client_bucket.sql` (recommended), or merge them via `plumbus migrate generate`. **Upgrading:** `0002` adds the nullable `auth_login_transactions.client_bucket` column and an index, which give per-client eviction when the login-transaction table is full. It is **not required**: without it the store detects the missing column, never names it in SQL, evicts oldest-first at the cap, and logs a one-time warning. `checkAuthSchemaCompatibility(db)` only warns about it. Apply it before or after deploying. It is additive, so instances on 0.3.2 keep working against the migrated table, and running instances switch to per-client eviction within 5 minutes.
 2. Wire Drizzle/postgres client:
 
 ```typescript
 import { createPostgresSessionStore, createPostgresLoginTransactionStore } from "@plumbus/auth/postgres";
+
+const sessionStore = createPostgresSessionStore(db); // pass the database handle, not a transaction
+const transactionStore = createPostgresLoginTransactionStore(db, {
+  maxOutstandingTransactions: 100_000, // default; false disables the cap
+});
 ```
 
 3. Use distinct **`applicationId`** per deployed app sharing a cluster.
@@ -67,7 +72,7 @@ When using **`authenticationRuntime`**, Plumbus **`auth.secret`** is optional (c
 
 - Call **`authenticationRuntime.describeHealth?.()`** — degraded when any provider discovery fails.
 - Monitor audit events (`auth.login.failed`, etc.) via your `AuditWriter` sink.
-- Optional **`AuthMetrics`** hook in `createAuthRuntime(config, { metrics })` for discovery latency and session events.
+- Optional **`AuthMetrics`** hook in `createAuthRuntime(config, { metrics })` for discovery latency, session events, `onLoginRateLimited` (login starts refused with `429`) and `onLoginStartLimitWarning` (`trust_proxy_unset` / `private_client_not_limited` / `unknown_client_not_limited` / `forwarded_client_limited`, each logged once — see [configuration.md](./configuration.md#login-start-limit)).
 
 ---
 
@@ -76,6 +81,7 @@ When using **`authenticationRuntime`**, Plumbus **`auth.secret`** is optional (c
 - Session and transaction stores **must be shared** (PostgreSQL) — memory stores are single-process only.
 - Sticky sessions are **not** required; any instance can validate any session row.
 - Login transactions are single-use — load balancers may round-robin callback handling.
+- The login-start limiter (`transactions.loginStartLimit`) is per process, so the effective limit is up to instances × `max`. Behind a load balancer, set **`trustProxy`** (`TRUST_PROXY`) to the balancer's addresses so `request.ip` is the real client. Loopback/private peers (such as the balancer itself) are never limited by default, but a public proxy or CDN that `trustProxy` does not cover is limited like one client, so its users share one quota. Without `trustProxy` the runtime logs `[@plumbus/auth] transactions.loginStartLimit is enabled but Fastify trustProxy is not configured…` at startup, and `private_client_not_limited` the first time a private address is served unlimited. See [configuration.md](./configuration.md#login-start-limit).
 - **Cognito server-attested sign-in:** call `ensureAttestedUserPool` from one provisioning step or job, never from start-up code every replica runs; concurrent calls for one pool can create a duplicate pool. `ensureUser` and `signIn` are safe on every instance. See [Provision pools from one place](./cognito.md#provision-pools-from-one-place).
 
 ---

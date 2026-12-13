@@ -1,6 +1,6 @@
 {
   "name": "@plumbus/voice",
-  "version": "0.6.3",
+  "version": "0.6.4",
   "description": "Plumbus realtime voice runtime \u2014 defineVoice, provider registry, session routes, and cost ledger integration.",
   "type": "module",
   "main": "./dist/index.js",
@@ -70,7 +70,7 @@
   "devDependencies": {
     "@plumbus/core": "workspace:*",
     "fastify": "^5.0.0",
-    "tsx": "^4.21.0",
+    "tsx": "^4.23.16",
     "vitest": "5.0.5"
   },
   "peerDependenciesMeta": {

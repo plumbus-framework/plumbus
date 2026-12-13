@@ -14,8 +14,10 @@ export {
   decodeIdempotencyResult,
   encodeIdempotencyResult,
   hashIdempotencyPayload,
+  IDEMPOTENCY_PAYLOAD_HASH_VERSION,
   idempotencyStoreKeyCapability,
   isAnonymousIdempotencyPrincipal,
+  legacyIdempotencyPayloadHash,
   parseIdempotencyTtl,
   principalsMatch,
   type IdempotencyClaimResult,
@@ -50,4 +52,5 @@ export {
   IdempotencyConfigError,
   IdempotencyConflictError,
   IdempotencyInProgressError,
+  IdempotencyPayloadError,
 } from '../errors/index.js';

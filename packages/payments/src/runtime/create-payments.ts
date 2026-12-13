@@ -103,7 +103,11 @@ export interface Payments {
 
 export function createPayments(input: PaymentsConfig): Payments {
   const { config, provider, findings } = normalizePaymentsConfig(input);
-  const runtime: PaymentsRuntime = { config, provider };
+  const runtime: PaymentsRuntime = {
+    config,
+    provider,
+    usageBridgeCaches: new Set(),
+  };
   const capabilities = buildCapabilities(runtime);
   const platform = createPlatformHelpers(runtime);
   const billing = createBillingHelpers(runtime, platform);
@@ -165,6 +169,7 @@ export function createPayments(input: PaymentsConfig): Payments {
             ...(options.webhookUrl ? { webhookUrl: options.webhookUrl } : {}),
             ...(catalog ? { catalog } : {}),
             sellers: config.seller !== null,
+            meters: Object.keys(config.billing?.meters ?? {}).length > 0,
           })),
         );
       } else {
@@ -184,7 +189,11 @@ export function createPayments(input: PaymentsConfig): Payments {
           { reason: 'payments_webhook_setup_unsupported' },
         );
       }
-      return provider.setupWebhooks({ ...options, sellers: config.seller !== null });
+      return provider.setupWebhooks({
+        ...options,
+        sellers: config.seller !== null,
+        meters: Object.keys(config.billing?.meters ?? {}).length > 0,
+      });
     },
     async syncCatalog() {
       const input = requireCatalog('sync');

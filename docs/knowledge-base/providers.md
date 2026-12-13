@@ -49,7 +49,7 @@ await registry.get('help-kb').getBlock(ctx, { audience: 'user' }, { maxTokens: 5
 ```
 
 - Unscoped blocks match any request (wildcard).
-- Order matters as tie-breaker after specificity ranking.
+- Order matters as tie-breaker after specificity ranking. `documentCollection` loads files depth-first in byte order of their names within each directory (as in 0.3.1), so a numeric prefix such as `01-` controls which documents come first and survive `maxTokens`, `maxFiles` and `maxTotalBytes`.
 - Optional `ranker` on the provider factory replaces default `scopeSpecificityRanker`.
 - Optional `ranker` on `defineKnowledgeSource` applies when the registry calls `getBlock` and the provider does not pass a per-call override (provider ranker wins).
 
@@ -169,6 +169,25 @@ The **built-in** frontmatter parser recognizes only `audience`, `locale`, and `t
 - Concurrent first load is promise-memoized.
 - Failed first load clears memo so retry works.
 - **No file watching** — redeploy or recreate registry to pick up edits.
+
+**Load limits** (treat `root` as untrusted when other people can write to it):
+
+| Option | Default | Effect |
+|--------|---------|--------|
+| `maxFiles` | 100,000 | Stops the directory walk once this many documents are loaded. |
+| `maxTotalBytes` | 1 GiB | Caps the UTF-8 bytes of all cached documents. The budget is reserved from each file's size before it is read, and loading stops at the first file that does not fit. |
+| `maxFileBytes` | 64 MiB | Skips a larger file without reading it, with a warning. |
+| `maxEntries` | 1,000,000 | Caps the directories and `*.md` entries visited during the walk. Other files (for example `node_modules` or `.git` contents) do not count. |
+| `maxDepth` | 64 | Skips directories deeper than this below `root`. |
+| `followSymlinksOutsideRoot` | `false` | Loads `*.md` symlinks whose target is outside `root`. See below. |
+
+Before 0.3.2 there were no load limits. The defaults are set so that no collection that worked before reaches them, while memory stays bounded: a prompt-grounding collection with more than 100,000 documents or a gigabyte of text would already have taken minutes to load and held that gigabyte in memory. When a limit stops or skips loading, one warning says which limit was reached and, for a default, that documents were **not** loaded and how to raise it. Each distinct warning is logged once per provider, not again on TTL reloads. To remove a limit, pass `Number.POSITIVE_INFINITY`.
+
+Values accepted before 0.3.2 never throw. A value below the minimum (below 1, or below 0 for `maxDepth`, including `-Infinity`) is clamped to the minimum, as 0.3.1 did for `maxFiles` and `maxTotalBytes`, and logs a warning. `NaN` uses the default with a warning (0.3.1 read it as unbounded). A negative or `NaN` `ttlMs` keeps its old meaning, reloading on every call, and logs a warning.
+
+**Symlinks outside `root`.** A `*.md` symlink whose target is outside the real path of `root` is skipped, with one warning per link that names it and the option to restore it. In 0.3.1 such links were read. Set `followSymlinksOutsideRoot: true` when every link in `root` is trusted (for example a deploy that links shared documents in from another directory) to load them again. A broken symlink is skipped with a warning (0.3.1 failed the whole load). Symlinked directories are not followed, as before.
+
+The walk reads one directory at a time, holding only its directory and `*.md` entry names (bounded by `maxEntries`) to visit them in name order and reads at most 16 files at a time. Every file is opened before it is measured, and opens use `O_NOFOLLOW` and `O_NONBLOCK`, so a FIFO cannot hang the load. A file that is not a regular file is skipped. Each read takes at most `size + 1` bytes, and a file that grew after it was measured is skipped. Symlinked files are used only when their real path stays inside the real path of `root` (unless `followSymlinksOutsideRoot` is set). Cached document text never exceeds `maxTotalBytes`. A directory swapped for a symlink in the middle of a walk is re-checked by real path before it is entered. Node has no `openat`, so after each file is opened its path is resolved again: the real path must still be inside the real root and must name the same file as the open handle (same `dev` and `ino`). A file that fails either check is skipped with a warning, even if the swap was undone after the open. A hard link inside `root` to a file outside it still passes these checks, because it is the same file. Use a root that only trusted processes can write to.
 
 ---
 

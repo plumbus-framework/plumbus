@@ -35,6 +35,13 @@ export interface ProtectedLoginTransaction {
   browserBindingHash: string;
   providerId: string;
   payloadEnvelope: string;
+  /**
+   * HMAC of the client's network group (IPv4 address / IPv6 /48). When a store is full
+   * it evicts the oldest transaction of the bucket holding the most, so a flooding
+   * client evicts its own. `null`/absent: the transaction is its own bucket. Only set
+   * for stores that declare `supportsClientBucket: true`.
+   */
+  clientBucket?: string | null;
   schemaVersion: number;
   createdAt: Date;
   expiresAt: Date;
@@ -43,6 +50,13 @@ export interface ProtectedLoginTransaction {
 export interface ConsumedLoginTransaction extends ProtectedLoginTransaction {}
 
 export interface LoginTransactionStore {
+  /**
+   * `true` when `create()` accepts the optional `clientBucket` field (the built-in memory
+   * and Postgres stores). Stores that do not declare it receive records without a
+   * `clientBucket` key, exactly as in @plumbus/auth 0.3.2, so strict custom persisters
+   * keep working; they lose only per-client eviction fairness.
+   */
+  readonly supportsClientBucket?: boolean;
   create(record: ProtectedLoginTransaction): Promise<void>;
   consume(q: {
     applicationId: string;

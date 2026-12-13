@@ -12,6 +12,8 @@ export {
 export {
   isRelevantStripeEvent,
   routingOf,
+  isStripeMeterEvent,
+  STRIPE_METER_EVENTS,
   STRIPE_PLATFORM_SNAPSHOT_EVENTS,
   STRIPE_SNAPSHOT_EVENTS,
   STRIPE_SNAPSHOT_SOURCES,

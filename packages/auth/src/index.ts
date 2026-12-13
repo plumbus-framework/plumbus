@@ -7,6 +7,12 @@ export {
   createMemoryLoginTransactionStore,
   createMemorySessionStore,
 } from './stores/memory.js';
+export type { MemoryStoreOptions } from './stores/memory.js';
+export {
+  AuthStoreCapacityError,
+  AuthStoreErrorCode,
+  isAuthStoreCapacityError,
+} from './stores/errors.js';
 export { AUTH_AUDIT_COMPONENT, AuthAuditEvents, sanitizeAuditMetadata } from './runtime/audit.js';
 export type { AuthAuditMetadata, AuthAuditEmitter } from './runtime/audit.js';
 export type { AuthMetrics } from './runtime/metrics.js';
@@ -14,6 +20,7 @@ export type { AuthDiagnosticsReport, AuthDiagnosticFinding } from './diagnostics
 export type {
   AuthRuntimeConfig,
   LoginContextRequest,
+  LoginStartLimitConfig,
   NormalizedAuthRuntimeConfig,
   OidcProviderRegistration,
   ResolveLoginContext,

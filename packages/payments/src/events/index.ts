@@ -34,6 +34,7 @@ export const PaymentEventName = {
   PayoutPaid: 'payments.payout.paid',
   PayoutFailed: 'payments.payout.failed',
   EntitlementsUpdated: 'payments.entitlements.updated',
+  UsageRejected: 'payments.usage.rejected',
   ProviderEventReceived: 'payments.provider.eventReceived',
 } as const;
 
@@ -350,6 +351,38 @@ export const entitlementsUpdatedEvent = defineEvent({
   }),
 });
 
+/**
+ * The provider rejected a usage event after accepting it, so the usage was not
+ * billed. Platform-level: it is emitted without a tenant (one provider report
+ * covers many customers). Reconcile from the AI cost record named by
+ * `aiCostRecordId` (see docs/payments/billing.md).
+ */
+export const usageRejectedEvent = defineEvent({
+  name: PaymentEventName.UsageRejected,
+  domain: 'payments',
+  description:
+    'A usage event was rejected by the provider after it was accepted; it was not billed',
+  payload: z.object({
+    /** Meter key from `billing.meters`, when the provider's meter maps to one. */
+    meter: z.string().nullable(),
+    meterEventName: z.string().nullable(),
+    providerMeterId: z.string().nullable(),
+    /** The identifier the usage was sent with. */
+    identifier: z.string(),
+    /** The AI cost record id, when the usage came from the AI usage bridge. */
+    aiCostRecordId: z.string().nullable(),
+    /** The provider customer the usage named, when the provider reports it. */
+    providerCustomerId: z.string().nullable(),
+    /** The provider's error code, e.g. `meter_event_customer_not_found`. */
+    code: z.string(),
+    message: z.string(),
+    /** Rejected events in the provider's report window (the report may sample only some). */
+    errorCount: z.number().int(),
+    windowStart: z.string().nullable(),
+    windowEnd: z.string().nullable(),
+  }),
+});
+
 /** Internal: a verified webhook was recorded and awaits processing by the worker. */
 export const providerEventReceivedEvent = defineEvent({
   name: PaymentEventName.ProviderEventReceived,
@@ -389,5 +422,6 @@ export const paymentEvents = [
   payoutPaidEvent,
   payoutFailedEvent,
   entitlementsUpdatedEvent,
+  usageRejectedEvent,
   providerEventReceivedEvent,
 ] as const;

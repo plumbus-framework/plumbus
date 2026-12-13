@@ -1,4 +1,9 @@
-import { type AuthAdapter, type AuthContext, evaluateAccess } from '@plumbus/core';
+import {
+  type AuthAdapter,
+  type AuthContext,
+  type CapabilityContract,
+  evaluateAccess,
+} from '@plumbus/core';
 import { createErrorService } from '@plumbus/core/errors';
 import { resolveMcpToolCapability } from '@plumbus/core/mcp';
 import { z } from '@plumbus/core/zod';
@@ -150,6 +155,18 @@ export function insufficientScopeChallenge(
   return `Bearer error="insufficient_scope", scope="${scopes.join(' ')}", resource_metadata="${oauth.resourceMetadataUrl}"`;
 }
 
+/**
+ * Most JSON-RPC messages one HTTP request may batch. Same bound the MCP SDK's Streamable
+ * HTTP transport enforces (`MAX_BATCH_SIZE`); the Plumbus transport applies it before any
+ * per-message work (scope pre-check, availability hooks) so an oversized batch costs nothing.
+ */
+export const MCP_MAX_BATCH_SIZE = 100;
+
+/** Whether `body` is a JSON-RPC batch larger than {@link MCP_MAX_BATCH_SIZE}. */
+export function isOversizedBatch(body: unknown): boolean {
+  return Array.isArray(body) && body.length > MCP_MAX_BATCH_SIZE;
+}
+
 const toolsCallMessage = z.object({
   method: z.literal('tools/call'),
   params: z.object({ name: z.string() }).passthrough(),
@@ -165,11 +182,9 @@ const toolsCallMessage = z.object({
  */
 async function toolScopes(
   config: Pick<McpServerConfig, 'registry' | 'isToolAvailable'>,
-  name: string,
+  cap: CapabilityContract | undefined,
   auth: AuthContext,
 ): Promise<readonly string[]> {
-  // Public `mcp.name` or canonical name, resolved exactly as tools/call resolves it.
-  const cap = resolveMcpToolCapability(config.registry, name);
   const scopes = cap?.access?.scopes ?? [];
   if (!cap || scopes.length === 0) return [];
   // Public and listed service accounts pass without scopes: nothing to ask for.
@@ -185,6 +200,10 @@ async function toolScopes(
  * `tools/call` in the body (single message or batch), the scopes of a tool the caller
  * may call once it holds them (see `toolScopes`). Returns the union when the caller lacks any of
  * them, else `undefined`.
+ *
+ * Each distinct tool is evaluated once, so `isToolAvailable` runs at most once per tool
+ * per request. Callers must refuse batches over {@link MCP_MAX_BATCH_SIZE} first (the HTTP
+ * transport does); a larger batch is refused here too, before any tool is resolved.
  */
 export async function missingScopeRequirement(
   oauth: ResolvedMcpOAuth,
@@ -192,12 +211,24 @@ export async function missingScopeRequirement(
   body: unknown,
   auth: AuthContext,
 ): Promise<string[] | undefined> {
+  if (isOversizedBatch(body)) {
+    throw createErrorService().validation(
+      `JSON-RPC batch must not exceed ${MCP_MAX_BATCH_SIZE} messages`,
+    );
+  }
   const required = new Set(oauth.requiredScopes);
   const messages = Array.isArray(body) ? body : [body];
+  // Public `mcp.name` or canonical name, resolved exactly as tools/call resolves it;
+  // names resolving to one capability are evaluated once.
+  const names = new Set<string>();
   for (const message of messages) {
     const parsed = toolsCallMessage.safeParse(message);
-    if (!parsed.success) continue;
-    for (const scope of await toolScopes(config, parsed.data.params.name, auth)) {
+    if (parsed.success) names.add(parsed.data.params.name);
+  }
+  const caps = new Set<CapabilityContract | undefined>();
+  for (const name of names) caps.add(resolveMcpToolCapability(config.registry, name));
+  for (const cap of caps) {
+    for (const scope of await toolScopes(config, cap, auth)) {
       required.add(scope);
     }
   }

@@ -106,7 +106,10 @@ Browsers probe **`GET /auth/session`** and send **`X-CSRF-Token`** on mutations.
 
 ## Migrations
 
-SQL: [`migrations/0001_auth_init.sql`](./migrations/0001_auth_init.sql) — `auth_sessions`, `auth_login_transactions`.
+SQL, applied in order:
+
+- [`migrations/0001_auth_init.sql`](./migrations/0001_auth_init.sql) — `auth_sessions`, `auth_login_transactions`.
+- [`migrations/0002_auth_login_transaction_client_bucket.sql`](./migrations/0002_auth_login_transaction_client_bucket.sql) — nullable `auth_login_transactions.client_bucket` + index, for per-client eviction under the login-transaction cap. Recommended, not required: without it the store keeps working (oldest-first eviction) and warns once. Apply before or after deploying.
 
 ## The Plumbus ecosystem
 

@@ -201,6 +201,42 @@ describe('provider setup follows the config', () => {
       ['setup', false],
     ]);
   });
+
+  it('tells webhook setup whether the config bills usage meters', async () => {
+    const seen: Array<boolean | undefined> = [];
+    const provider = Object.assign(createFakePaymentProvider(), {
+      async setupWebhooks(input: { url: string; meters?: boolean }) {
+        seen.push(input.meters);
+        return { destinations: [] };
+      },
+    });
+    const metered = createPayments({
+      provider,
+      billing: {
+        customer: 'tenant',
+        meters: {
+          aiTokens: {
+            name: 'AI tokens',
+            eventName: 'ai_tokens',
+            unitAmount: '0.002',
+            currency: 'usd',
+          },
+        },
+      },
+      access: { billing: { roles: ['admin'] } },
+      urls,
+    });
+    const unmetered = createPayments({
+      provider,
+      billing: { customer: 'user' },
+      access: { billing: { roles: ['admin'] } },
+      urls,
+    });
+    await metered.setupWebhooks({ url: 'https://app.test/hook' });
+    await unmetered.setupWebhooks({ url: 'https://app.test/hook' });
+    await createPayments(baseConfig(provider)).setupWebhooks({ url: 'https://app.test/hook' });
+    expect(seen).toEqual([true, false, false]);
+  });
 });
 
 describe('core runtime floor', () => {

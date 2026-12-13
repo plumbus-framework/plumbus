@@ -70,7 +70,8 @@ export type FakeObjectType =
   | 'invoice'
   | 'transfer'
   | 'payout'
-  | 'entitlements';
+  | 'entitlements'
+  | 'meter_error_report';
 
 export interface FakeAccount extends ProviderMerchantAccount {
   requested: { cardPayments: boolean; transfers: boolean };
@@ -193,12 +194,30 @@ export interface FakePaymentProvider extends PaymentProvider {
   readonly payouts: Map<string, ProviderPayout & { accountId: string }>;
   readonly prices: Map<string, FakePrice>;
   readonly entitlementsByCustomer: Map<string, string[]>;
+  /**
+   * Usage the fake accepted. Like Stripe, it accepts usage for a customer it
+   * does not have and rejects it later: `meterErrorReport()` moves those
+   * entries to `rejectedUsage`.
+   */
   readonly usage: Array<{
     customerId: string;
     eventName: string;
     value: number;
     identifier: string;
   }>;
+  /** Usage rejected after it was accepted (customer not found), by `meterErrorReport()`. */
+  readonly rejectedUsage: Array<{
+    customerId: string;
+    eventName: string;
+    value: number;
+    identifier: string;
+  }>;
+  /**
+   * The provider's asynchronous metering check: usage accepted for customers
+   * the fake does not have is rejected, and a signed platform-wide error
+   * report delivery is returned (null when nothing was rejected).
+   */
+  meterErrorReport(options?: { eventId?: string; customerInSample?: boolean }): FakeDelivery | null;
   /** Mark onboarding complete: the requested abilities and payouts on, nothing due. */
   completeOnboarding(accountId: string): ProviderMerchantAccount;
   /** Put a requirement past due and switch payments off. */
@@ -296,6 +315,11 @@ export function createFakePaymentProvider(
   const prices = new Map<string, FakePrice>();
   const entitlementsByCustomer = new Map<string, string[]>();
   const usage: FakePaymentProvider['usage'] = [];
+  const rejectedUsage: FakePaymentProvider['rejectedUsage'] = [];
+  const meterReports = new Map<
+    string,
+    { eventName: string | null; samples: Array<{ identifier: string; customerId: string | null }> }
+  >();
   const failures = new Map<string, Error>();
   const idempotency = new Map<string, unknown>();
   let savedMethodOutcome: 'paid' | 'requires_action' | 'failed' = 'paid';
@@ -571,6 +595,7 @@ export function createFakePaymentProvider(
     prices,
     entitlementsByCustomer,
     usage,
+    rejectedUsage,
 
     defaultResponsibilities(dashboard) {
       return DEFAULT_RESPONSIBILITIES[dashboard];
@@ -1295,6 +1320,25 @@ export function createFakePaymentProvider(
               features: [...(entitlementsByCustomer.get(objectId) ?? [])],
             },
           ];
+        case 'meter_error_report': {
+          const report = must(meterReports, objectId, 'meter error report');
+          return [
+            {
+              kind: 'usage_rejected',
+              meterId: null,
+              eventName: report.eventName,
+              windowStart: null,
+              windowEnd: null,
+              errorCount: report.samples.length,
+              samples: report.samples.map((sample) => ({
+                identifier: sample.identifier,
+                code: 'meter_event_customer_not_found',
+                message: 'No customer found for this meter event',
+                customerId: sample.customerId,
+              })),
+            },
+          ];
+        }
         default:
           return [];
       }
@@ -1542,6 +1586,24 @@ export function createFakePaymentProvider(
     failNext(method, error) {
       failures.set(method, error);
     },
+    meterErrorReport(reportOptions = {}) {
+      const rejected = usage.filter((entry) => !customers.has(entry.customerId));
+      if (rejected.length === 0) return null;
+      for (const entry of rejected) usage.splice(usage.indexOf(entry), 1);
+      rejectedUsage.push(...rejected);
+      const reportId = nextId('mtr_report_fake');
+      meterReports.set(reportId, {
+        eventName: rejected[0]?.eventName ?? null,
+        samples: rejected.map((entry) => ({
+          identifier: entry.identifier,
+          customerId: reportOptions.customerInSample === false ? null : entry.customerId,
+        })),
+      });
+      return provider.event('meter_error_report', reportId, {
+        type: 'billing.meter.error_report_triggered',
+        ...(reportOptions.eventId ? { eventId: reportOptions.eventId } : {}),
+      });
+    },
     event(objectType, objectId, eventOptions = {}) {
       const body = JSON.stringify({
         id: eventOptions.eventId ?? nextId('evt_fake'),
@@ -1637,6 +1699,8 @@ export function createFakePaymentProvider(
         };
       case 'entitlements':
         return { ...empty, customerId: objectId };
+      case 'meter_error_report':
+        return { ...empty, platformWide: true };
       default:
         return empty;
     }

@@ -14,9 +14,9 @@ import {
 import { createTestContext } from '@plumbus/core/testing';
 import { z } from '@plumbus/core/zod';
 import Fastify, { type FastifyInstance } from 'fastify';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { type RegisterMcpOnFastifyOptions, registerMcpOnFastify } from '../transports/http.js';
-import type { McpOAuthOptions } from '../transports/oauth.js';
+import { MCP_MAX_BATCH_SIZE, type McpOAuthOptions } from '../transports/oauth.js';
 import type { McpServerConfig } from '../types.js';
 
 // Placeholder only — not a real credential (min 32 chars for the adapter).
@@ -327,6 +327,81 @@ describe('protected-resource metadata', () => {
     }
   });
 
+  it('is behind the Host/Origin guard', async () => {
+    const server = await startProtectedServer(
+      {},
+      { hostCheck: 'strict', allowedOrigins: ['https://inspector.example.com'] },
+    );
+    for (const url of [
+      '/.well-known/oauth-protected-resource',
+      '/.well-known/oauth-protected-resource/mcp',
+    ]) {
+      const foreign = await server.app.inject({
+        method: 'GET',
+        url,
+        headers: { host: 'rebind.attacker.example' },
+      });
+      expect(foreign.statusCode).toBe(403);
+      const crossOrigin = await server.app.inject({
+        method: 'GET',
+        url,
+        headers: { origin: 'https://evil.example' },
+      });
+      expect(crossOrigin.statusCode).toBe(403);
+      const listed = await server.app.inject({
+        method: 'GET',
+        url,
+        headers: { origin: 'https://inspector.example.com' },
+      });
+      expect(listed.statusCode).toBe(200);
+    }
+  });
+
+  it('serves the metadata to non-browser clients on any Host by default (upgrade parity)', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const server = await startProtectedServer();
+    const res = await server.app.inject({
+      method: 'GET',
+      url: '/.well-known/oauth-protected-resource/mcp',
+      headers: { host: 'internal-lb.example' },
+    });
+    expect(res.statusCode).toBe(200);
+  });
+
+  it('answers the host of oauth.resource under hostCheck strict, and no other DNS name', async () => {
+    const resource = 'https://mcp.example.com/mcp';
+    const app = Fastify();
+    servers.push(app);
+    await registerMcpOnFastify(
+      app,
+      buildConfig(
+        createJwtAdapter({
+          secret: SIGNING_KEY,
+          issuer: 'https://as.example.com',
+          audience: resource,
+        }),
+      ),
+      {
+        oauth: { resource, authorizationServers: ['https://as.example.com'] },
+        hostCheck: 'strict',
+      },
+    );
+    const get = (host: string, url = '/.well-known/oauth-protected-resource/mcp') =>
+      app.inject({ method: 'GET', url, headers: { host } });
+    expect((await get('mcp.example.com')).statusCode).toBe(200);
+    expect((await get('mcp.example.com', '/mcp/discovery')).statusCode).toBe(200);
+    const mcp = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: { ...MCP_HEADERS, host: 'mcp.example.com' },
+      payload: { jsonrpc: '2.0', id: 1, method: 'tools/list' },
+    });
+    expect(mcp.statusCode).toBe(401);
+    const foreign = await get('other.example.com');
+    expect(foreign.statusCode).toBe(403);
+    expect(JSON.stringify(foreign.json())).toMatch(/allowedHosts/);
+  });
+
   it('is linked from the discovery document', async () => {
     const server = await startProtectedServer();
     const res = await server.app.inject({ method: 'GET', url: '/mcp/discovery' });
@@ -595,5 +670,64 @@ describe('without oauth', () => {
     // Without OAuth there is no scope pre-check: the denied tool answers like an unknown one.
     expect(res.body).toContain('not_found');
     expect(res.body).not.toContain('insufficient_scope');
+  });
+});
+
+describe('batch bound before the scope pre-check', () => {
+  it('uses the same batch bound as the MCP SDK', async () => {
+    const { MAX_BATCH_SIZE } = await import('@modelcontextprotocol/sdk/server/requestBody.js');
+    expect(MCP_MAX_BATCH_SIZE).toBe(MAX_BATCH_SIZE);
+  });
+
+  it('refuses an oversized authenticated batch before any availability hook runs', async () => {
+    // A slow hook: without the bound, 101 sequential awaits would stall the request.
+    const isToolAvailable = vi.fn(
+      async () => new Promise<boolean>((resolve) => setTimeout(() => resolve(true), 50)),
+    );
+    const server = await startProtectedServer({}, {}, { isToolAvailable });
+    const batch = Array.from({ length: MCP_MAX_BATCH_SIZE + 1 }, (_, i) => call(i, 'vault.open'));
+    const started = Date.now();
+    const res = await fetch(`${server.base}/mcp`, {
+      method: 'POST',
+      headers: { ...MCP_HEADERS, authorization: `Bearer ${server.token([])}` },
+      body: JSON.stringify(batch),
+    });
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { error: { code: number; message: string } };
+    expect(body.error.code).toBe(-32600);
+    expect(body.error.message).toContain(`${MCP_MAX_BATCH_SIZE}`);
+    expect(isToolAvailable).not.toHaveBeenCalled();
+    expect(Date.now() - started).toBeLessThan(1_000);
+  });
+
+  it('accepts a batch at exactly the bound', async () => {
+    const isToolAvailable = vi.fn(async () => true);
+    const server = await startProtectedServer({}, {}, { isToolAvailable });
+    const batch = Array.from({ length: MCP_MAX_BATCH_SIZE }, (_, i) => call(i, 'vault.open'));
+    const res = await fetch(`${server.base}/mcp`, {
+      method: 'POST',
+      headers: { ...MCP_HEADERS, authorization: `Bearer ${server.token([])}` },
+      body: JSON.stringify(batch),
+    });
+    // Within the bound the pre-check runs and asks for the tool's scope.
+    expect(res.status).toBe(403);
+    expect(res.headers.get('www-authenticate')).toContain('scope="vault:read"');
+  });
+
+  it('calls isToolAvailable once per distinct tool in a batch of duplicates', async () => {
+    const isToolAvailable = vi.fn(async () => true);
+    const server = await startProtectedServer({}, {}, { isToolAvailable });
+    const batch = [
+      ...Array.from({ length: 60 }, (_, i) => call(i, 'vault.open')),
+      ...Array.from({ length: 30 }, (_, i) => call(100 + i, 'reports.readReport')),
+    ];
+    const res = await fetch(`${server.base}/mcp`, {
+      method: 'POST',
+      headers: { ...MCP_HEADERS, authorization: `Bearer ${server.token([])}` },
+      body: JSON.stringify(batch),
+    });
+    expect(res.status).toBe(403);
+    expect(res.headers.get('www-authenticate')).toContain('scope="vault:read reports:read"');
+    expect(isToolAvailable).toHaveBeenCalledTimes(2);
   });
 });

@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { createRequire } from 'node:module';
 import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -47,8 +48,24 @@ import {
   validateMcpServerIdentity,
 } from './server-identity.js';
 import {
+  abandonSessionBindings,
+  configureTaskSessionBindingsForTests,
+  dropTaskBinding,
+  getTaskSessionBindingStats,
+  isTaskVisibleToSession,
+  markTaskCreated,
+  markTaskDelivered,
+  markTaskTerminal,
+  releaseSessionBindings,
+  reserveTaskBinding,
+  sessionCapacityMessage,
+} from './tasks/session-binding.js';
+import {
+  clearSessionBinding,
   createTask,
+  findLiveTaskIds,
   getByIdScoped,
+  isTerminalTaskStatus,
   type McpTaskRow,
   markStatus,
   recordProgress,
@@ -77,48 +94,88 @@ const PACKAGE_VERSION: string = (() => {
  */
 const taskAbortRegistry = new Map<string, AbortController>();
 
-/**
- * Maps taskId → the MCP session (Streamable HTTP `mcp-session-id`) that created it.
- *
- * Only stateful HTTP sessions have an id; stdio, in-memory and stateless HTTP tasks
- * are never bound and keep the user + tenant ownership check alone. The binding
- * lives in memory on purpose: sessions themselves are per-process (one transport
- * per session in `registerMcpOnFastify`), so the binding has exactly the lifetime
- * of the thing it protects, and the app-owned `McpTask` table needs no migration.
- * When a session closes its bindings are released and its tasks fall back to the
- * user + tenant check (so a reconnecting client can still collect its results).
- */
-const taskSessionBindings = new Map<string, string>();
-const sessionTaskIds = new Map<string, Set<string>>();
-const MAX_BOUND_TASKS_PER_SESSION = 1_000;
+export { MAX_LIVE_TASKS_PER_SESSION } from './tasks/session-binding.js';
 
-function bindTaskToSession(taskId: string, sessionId: string | undefined): void {
-  if (!sessionId) return;
-  let ids = sessionTaskIds.get(sessionId);
-  if (!ids) {
-    ids = new Set();
-    sessionTaskIds.set(sessionId, ids);
+/** @internal Test hook: lower the per-session task cap (`undefined` restores the default). */
+export function setMcpMaxLiveTasksPerSessionForTests(value: number | undefined): void {
+  configureTaskSessionBindingsForTests({ maxPerSession: value });
+}
+
+/**
+ * Durable session binding written on the task row when
+ * `McpServerConfig.durableTaskSessionBinding` is on: `sha256:<hex>` of the Streamable HTTP
+ * `mcp-session-id` that created the task, or `undefined` for callers without a session
+ * (stdio, in-memory, stateless HTTP). Hashed so a reader of the `McpTask` table cannot use
+ * the stored value as a session id.
+ */
+export function mcpSessionBinding(sessionId: string | undefined): string | undefined {
+  if (!sessionId) return undefined;
+  return `sha256:${createHash('sha256').update(sessionId, 'utf8').digest('hex')}`;
+}
+
+/**
+ * Durable mode: whether the calling session may see a task row. Reads only the row, so it
+ * holds on every replica. A row without a binding (no session, released, or created before
+ * the column existed) keeps the user + tenant check alone.
+ */
+export function isTaskAccessibleFromSession(
+  row: Pick<McpTaskRow, 'sessionBinding'>,
+  sessionId: string | undefined,
+): boolean {
+  const bound = row.sessionBinding;
+  if (bound === null || bound === undefined) return true;
+  const mine = mcpSessionBinding(sessionId);
+  if (mine === undefined) return false;
+  const a = Buffer.from(bound, 'utf8');
+  const b = Buffer.from(mine, 'utf8');
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+/** Whether `sessionId` may see `row` under the binding mode of `config`. */
+function isRowVisibleToSession(
+  config: Pick<McpServerConfig, 'durableTaskSessionBinding'>,
+  row: McpTaskRow,
+  sessionId: string | undefined,
+): boolean {
+  return config.durableTaskSessionBinding === true
+    ? isTaskAccessibleFromSession(row, sessionId)
+    : isTaskVisibleToSession(row.id, sessionId);
+}
+
+/**
+ * A stateful HTTP session ended. `forced` (capacity eviction caused by a sibling session of
+ * the same user + tenant): its tasks stay hidden from every other session for `retentionMs`
+ * (default 24 h; `0` releases them at once, as before 0.7.4). Otherwise (client `DELETE`,
+ * idle timeout, shutdown, eviction caused by another principal) they fall back to the
+ * user + tenant check so a reconnecting client can still collect results; in durable mode
+ * the row bindings are cleared (best effort, needs the session's principal).
+ */
+export function releaseMcpSessionTasks(
+  sessionId: string,
+  options: {
+    forced?: boolean;
+    retentionMs?: number;
+    config?: McpServerConfig;
+    auth?: AuthContext;
+  } = {},
+): void {
+  if (options.forced && options.retentionMs !== 0) {
+    abandonSessionBindings(sessionId, options.retentionMs);
+    return;
   }
-  if (ids.size >= MAX_BOUND_TASKS_PER_SESSION) {
-    // Only evict completed tasks (never live tasks in taskAbortRegistry) so
-    // session isolation cannot fail open for active in-flight work.
-    for (const candidate of ids) {
-      if (ids.size < MAX_BOUND_TASKS_PER_SESSION) break;
-      if (taskAbortRegistry.has(candidate)) continue;
-      ids.delete(candidate);
-      if (taskSessionBindings.get(candidate) === sessionId) {
-        taskSessionBindings.delete(candidate);
-      }
-    }
-    if (ids.size >= MAX_BOUND_TASKS_PER_SESSION) {
-      throw new McpError(
-        ErrorCode.InvalidRequest,
-        'Session active task capacity reached; wait for in-flight tasks to complete',
-      );
-    }
-  }
-  taskSessionBindings.set(taskId, sessionId);
-  ids.add(taskId);
+  releaseSessionBindings(sessionId);
+  const { config, auth } = options;
+  const binding = mcpSessionBinding(sessionId);
+  if (config?.durableTaskSessionBinding !== true || !auth?.userId || binding === undefined) return;
+  const userId = auth.userId;
+  void (async () => {
+    const ctx = createExecutionContext(
+      config.createDependencies(auth, { bypassTenantScope: !auth.tenantId }),
+    );
+    await clearSessionBinding(ctx, userId, binding);
+  })().catch(() => {
+    /* best effort: the tasks stay bound to the ended session (fail closed) */
+  });
 }
 
 /** @internal Snapshot of in-memory task registries for lifecycle/leak testing. */
@@ -127,27 +184,7 @@ export function getMcpTaskRegistryStats(): {
   boundTasks: number;
   trackedSessions: number;
 } {
-  return {
-    activeAbortControllers: taskAbortRegistry.size,
-    boundTasks: taskSessionBindings.size,
-    trackedSessions: sessionTaskIds.size,
-  };
-}
-
-/** @internal Release every task binding held by a closed MCP session. */
-export function releaseMcpSessionTasks(sessionId: string): void {
-  const ids = sessionTaskIds.get(sessionId);
-  if (!ids) return;
-  for (const id of ids) {
-    if (taskSessionBindings.get(id) === sessionId) taskSessionBindings.delete(id);
-  }
-  sessionTaskIds.delete(sessionId);
-}
-
-/** A task bound to a session is visible only from that session. */
-function isTaskVisibleToSession(taskId: string, sessionId: string | undefined): boolean {
-  const bound = taskSessionBindings.get(taskId);
-  return bound === undefined || bound === sessionId;
+  return { activeAbortControllers: taskAbortRegistry.size, ...getTaskSessionBindingStats() };
 }
 
 /**
@@ -156,6 +193,17 @@ function isTaskVisibleToSession(taskId: string, sessionId: string | undefined): 
  * emit in a single tool call; stops pathological payloads before validation.
  */
 export const DEFAULT_MAX_TOOL_INPUT_ELEMENTS = 100_000;
+
+/** `McpServerConfig.maxLiveTasksPerSession`: a positive integer or `Infinity`; `undefined` = default. */
+function resolveMaxLiveTasksPerSession(value: number | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  if (value === Number.POSITIVE_INFINITY || (Number.isSafeInteger(value) && value >= 1)) {
+    return value;
+  }
+  throw new RangeError(
+    `maxLiveTasksPerSession must be a positive integer or Infinity, got ${String(value)}`,
+  );
+}
 
 function resolveMaxToolInputElements(value: number | undefined): number | undefined {
   if (value === undefined) return DEFAULT_MAX_TOOL_INPUT_ELEMENTS;
@@ -195,6 +243,19 @@ function resolveIdempotencyStore(config: McpServerConfig): IdempotencyStore {
     defaultIdempotencyStores.set(config, store);
   }
   return store;
+}
+
+/**
+ * Pin the default idempotency store on `config`: returns `config` unchanged when it already
+ * has a store, else a copy carrying the one in-memory store resolved for `config` (the same
+ * store on every call with the same object). Transports that derive per-request configs
+ * (stateless HTTP spreads a new config per request) call this at each derivation, so every
+ * request shares one store (a retried key replays instead of running twice) while fields of
+ * the caller's config object are still read live.
+ */
+export function withResolvedIdempotencyStore(config: McpServerConfig): McpServerConfig {
+  if (config.idempotencyStore) return config;
+  return { ...config, idempotencyStore: resolveIdempotencyStore(config) };
 }
 
 let inMemoryIdempotencyProductionWarned = false;
@@ -402,17 +463,24 @@ function taskRowToWire(task: McpTaskRow): {
   };
 }
 
-/** Load a task the calling session may see; tasks of other sessions read as missing. */
+/** Load a task the calling session may see; tasks bound to another session read as missing. */
 async function getVisibleTask(
+  config: McpServerConfig,
   ctx: ExecutionContext,
   taskId: string,
   extra: McpExtra,
 ): Promise<McpTaskRow> {
-  if (!isTaskVisibleToSession(taskId, extra.sessionId)) {
+  // In-memory mode checks the binding before reading the row (no row read for a hidden task).
+  if (
+    config.durableTaskSessionBinding !== true &&
+    !isTaskVisibleToSession(taskId, extra.sessionId)
+  ) {
     throw new McpError(ErrorCode.InvalidRequest, 'task.not_found');
   }
   const task = await getByIdScoped(ctx, taskId);
-  if (!task) throw new McpError(ErrorCode.InvalidRequest, 'task.not_found');
+  if (!task || !isRowVisibleToSession(config, task, extra.sessionId)) {
+    throw new McpError(ErrorCode.InvalidRequest, 'task.not_found');
+  }
   return task;
 }
 
@@ -466,6 +534,7 @@ export function createMcpServer(
   options: CreateMcpServerOptions = {},
 ): Server {
   const maxToolInputElements = resolveMaxToolInputElements(config.maxToolInputElements);
+  const maxLiveTasksPerSession = resolveMaxLiveTasksPerSession(config.maxLiveTasksPerSession);
   const identity = validateMcpServerIdentity(config.server);
   assertUniqueMcpToolNames(config.registry.getAll());
   checkIdempotentTools(config);
@@ -485,6 +554,8 @@ export function createMcpServer(
       },
     },
   );
+
+  const durableBinding = config.durableTaskSessionBinding === true;
 
   // Each caller gets its own list: only tools its access policy allows and that
   // `isToolAvailable` keeps. Calls are rechecked on `tools/call` regardless.
@@ -586,7 +657,24 @@ export function createMcpServer(
       );
       const taskId = crypto.randomUUID();
       const sessionId = (extra as McpExtra).sessionId;
-      bindTaskToSession(taskId, sessionId);
+      const sessionBinding = durableBinding ? mcpSessionBinding(sessionId) : undefined;
+      // Bound (and counted against the session's cap) before the row exists, so concurrent
+      // creations cannot overshoot it. Unfinished queued tasks are re-read by id at the cap.
+      if (sessionId) {
+        const userId = authContext.userId;
+        const reserved = await reserveTaskBinding(
+          sessionId,
+          taskId,
+          (ids) => findLiveTaskIds(taskCtx, userId, ids),
+          maxLiveTasksPerSession,
+        );
+        if (!reserved) {
+          throw new McpError(
+            ErrorCode.InvalidRequest,
+            sessionCapacityMessage(maxLiveTasksPerSession),
+          );
+        }
+      }
       let task: McpTaskRow;
       try {
         task = await createTask(taskCtx, {
@@ -595,18 +683,16 @@ export function createMcpServer(
           capabilityName: getCanonicalCapabilityName(cap),
           capabilityDomain: cap.domain,
           progressToken: progressToken !== undefined ? String(progressToken) : undefined,
+          ...(sessionBinding !== undefined && { sessionBinding }),
         });
       } catch (err) {
-        if (sessionId) {
-          sessionTaskIds.get(sessionId)?.delete(taskId);
-          if (taskSessionBindings.get(taskId) === sessionId) {
-            taskSessionBindings.delete(taskId);
-          }
-        }
+        dropTaskBinding(taskId);
         throw err;
       }
+      markTaskCreated(taskId);
 
       if (config.jobQueue) {
+        // A queued task finishes in a worker: it stays counted until its row is seen terminal.
         try {
           await dispatchQueuedJob({
             db: config.db,
@@ -629,6 +715,7 @@ export function createMcpServer(
               message: 'An internal error occurred',
             },
           }).catch(() => {});
+          markTaskTerminal(taskId);
           return {
             content: [
               {
@@ -704,6 +791,7 @@ export function createMcpServer(
           }
         } finally {
           taskAbortRegistry.delete(taskId);
+          markTaskTerminal(taskId);
           if (config.onMcpToolCall) {
             void (async () =>
               config.onMcpToolCall?.({
@@ -817,24 +905,31 @@ export function createMcpServer(
 
   server.setRequestHandler(GetTaskRequestSchema, async (request, extra) => {
     const { ctx, authContext } = await resolveCtx(config, extra as McpExtra, { taskAccess: true });
-    const task = await getVisibleTask(ctx, request.params.taskId, extra as McpExtra);
+    const task = await getVisibleTask(config, ctx, request.params.taskId, extra as McpExtra);
     assertTaskOwnership(task, authContext);
+    if (isTerminalTaskStatus(task.status)) {
+      markTaskTerminal(task.id);
+      // A failed or cancelled task's outcome is its status: delivered with this answer.
+      if (task.status !== 'completed') markTaskDelivered(task.id);
+    }
     return taskRowToWire(task);
   });
 
   server.setRequestHandler(GetTaskPayloadRequestSchema, async (request, extra) => {
     const { ctx, authContext } = await resolveCtx(config, extra as McpExtra, { taskAccess: true });
-    const task = await getVisibleTask(ctx, request.params.taskId, extra as McpExtra);
+    const task = await getVisibleTask(config, ctx, request.params.taskId, extra as McpExtra);
     assertTaskOwnership(task, authContext);
     if (task.status !== 'completed') {
       throw new McpError(ErrorCode.InvalidRequest, `task.not_completed: status is ${task.status}`);
     }
+    markTaskTerminal(task.id);
+    markTaskDelivered(task.id);
     return (task.payloadJson ?? {}) as Record<string, unknown>;
   });
 
   server.setRequestHandler(CancelTaskRequestSchema, async (request, extra) => {
     const { ctx, authContext } = await resolveCtx(config, extra as McpExtra, { taskAccess: true });
-    const task = await getVisibleTask(ctx, request.params.taskId, extra as McpExtra);
+    const task = await getVisibleTask(config, ctx, request.params.taskId, extra as McpExtra);
     assertTaskOwnership(task, authContext);
     if (task.status === 'working') {
       await markStatus(ctx, task.id, 'cancelled');
@@ -843,6 +938,7 @@ export function createMcpServer(
         taskAbortRegistry.delete(task.id);
         controller.abort();
       }
+      markTaskTerminal(task.id);
     }
     const updated = await getByIdScoped(ctx, request.params.taskId);
     return taskRowToWire(updated ?? task);
@@ -858,16 +954,26 @@ export function createMcpServer(
     if (!mcpTask) {
       throw new McpError(ErrorCode.InvalidRequest, 'McpTask entity not registered');
     }
-    const rows = (await mcpTask.findMany(
-      { userId: authContext.userId, tenantId: authContext.tenantId ?? null },
-      { limit: 100 },
-    )) as McpTaskRow[];
-    return {
-      tasks: rows
-        .filter((row) => (row.tenantId ?? undefined) === (authContext.tenantId ?? undefined))
-        .filter((row) => isTaskVisibleToSession(row.id, (extra as McpExtra).sessionId))
-        .map(taskRowToWire),
-    };
+    const sessionId = (extra as McpExtra).sessionId;
+    const owner = { userId: authContext.userId, tenantId: authContext.tenantId ?? null };
+    const rows = (await mcpTask.findMany(owner, { limit: 100 })) as McpTaskRow[];
+    // Durable mode: the session's own rows may be crowded out of the principal's first page
+    // by other sessions' rows, so they are read separately and listed first.
+    const sessionBinding = durableBinding ? mcpSessionBinding(sessionId) : undefined;
+    const own =
+      sessionBinding !== undefined
+        ? ((await mcpTask.findMany({ ...owner, sessionBinding }, { limit: 100 })) as McpTaskRow[])
+        : [];
+    const seen = new Set<string>();
+    const tasks: ReturnType<typeof taskRowToWire>[] = [];
+    for (const row of [...own, ...rows]) {
+      if (seen.has(row.id) || tasks.length >= 100) continue;
+      seen.add(row.id);
+      if ((row.tenantId ?? undefined) !== (authContext.tenantId ?? undefined)) continue;
+      if (!isRowVisibleToSession(config, row, sessionId)) continue;
+      tasks.push(taskRowToWire(row));
+    }
+    return { tasks };
   });
 
   return server;

@@ -8,6 +8,7 @@ import { buildMcpManifest, isMcpExposed, renderSkillFile } from '../../mcp/index
 import { buildMcpServeContext } from '../mcp-serve-context.js';
 import { discoverResources } from '../discover.js';
 import * as path from 'node:path';
+import { z } from 'zod';
 import { info, resolvePath, success, toKebabCase, warn, writeFile } from '../utils.js';
 
 export interface McpServeOptions {
@@ -15,6 +16,125 @@ export interface McpServeOptions {
   http?: boolean;
   port?: string;
   host?: string;
+  allowedHost?: string[];
+  allowedOrigin?: string[];
+  maxSessionsPerPrincipal?: string;
+}
+
+/** HTTP hardening options `plumbus mcp serve --http` forwards to `startHttpServer`. */
+export interface McpHttpHardeningOptions {
+  allowedHosts?: string[];
+  allowedOrigins?: string[];
+  maxSessionsPerPrincipal?: number;
+}
+
+const McpHttpHardeningSchema = z.object({
+  allowedHosts: z.array(z.string().trim().min(1).max(255)).max(256).optional(),
+  allowedOrigins: z.array(z.string().trim().min(1).max(2048)).max(256).optional(),
+  maxSessionsPerPrincipal: z.coerce.number().int().positive().max(100_000).optional(),
+});
+
+type Resolved<T> = { ok: true; value: T } | { ok: false; message: string };
+
+/**
+ * One list option: the repeatable/comma-separated flag wins over the env var. A flag or env
+ * var that is present but holds no entry (`PLUMBUS_MCP_ALLOWED_HOSTS=""`, `--allowed-host ,`)
+ * is an error, never "unset": an operator who meant to restrict hosts must not silently get
+ * the default.
+ */
+function resolveList(
+  flagValues: string[] | undefined,
+  flagName: string,
+  envName: string,
+  env: NodeJS.ProcessEnv,
+): Resolved<string[] | undefined> {
+  const source = flagValues !== undefined ? `--${flagName}` : envName;
+  const raw = flagValues ?? (env[envName] === undefined ? undefined : [env[envName] ?? '']);
+  if (raw === undefined) return { ok: true, value: undefined };
+  const items = raw
+    .flatMap((v) => v.split(','))
+    .map((v) => v.trim())
+    .filter((v) => v.length > 0);
+  if (items.length === 0) {
+    return { ok: false, message: `Invalid MCP HTTP option ${source}: set but empty` };
+  }
+  return { ok: true, value: items };
+}
+
+/**
+ * Resolve DNS-rebinding allowlists and the per-principal session quota from CLI flags,
+ * falling back to `PLUMBUS_MCP_ALLOWED_HOSTS` / `PLUMBUS_MCP_ALLOWED_ORIGINS` /
+ * `PLUMBUS_MCP_MAX_SESSIONS_PER_PRINCIPAL` (comma-separated lists). Invalid or empty values
+ * fail closed: the server does not start. Only called for `--http`.
+ */
+export function resolveMcpHttpHardening(
+  opts: Pick<McpServeOptions, 'allowedHost' | 'allowedOrigin' | 'maxSessionsPerPrincipal'>,
+  env: NodeJS.ProcessEnv = process.env,
+): Resolved<McpHttpHardeningOptions> {
+  const hosts = resolveList(opts.allowedHost, 'allowed-host', 'PLUMBUS_MCP_ALLOWED_HOSTS', env);
+  if (!hosts.ok) return hosts;
+  const origins = resolveList(
+    opts.allowedOrigin,
+    'allowed-origin',
+    'PLUMBUS_MCP_ALLOWED_ORIGINS',
+    env,
+  );
+  if (!origins.ok) return origins;
+  const rawMax = opts.maxSessionsPerPrincipal ?? env.PLUMBUS_MCP_MAX_SESSIONS_PER_PRINCIPAL;
+  if (rawMax !== undefined && rawMax.trim() === '') {
+    return {
+      ok: false,
+      message: 'Invalid MCP HTTP option maxSessionsPerPrincipal: set but empty',
+    };
+  }
+  const parsed = McpHttpHardeningSchema.safeParse({
+    allowedHosts: hosts.value,
+    allowedOrigins: origins.value,
+    maxSessionsPerPrincipal: rawMax,
+  });
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    return {
+      ok: false,
+      message: `Invalid MCP HTTP option ${issue?.path.join('.') ?? ''}: ${issue?.message ?? 'invalid'}`,
+    };
+  }
+  const value: McpHttpHardeningOptions = {};
+  if (parsed.data.allowedHosts) value.allowedHosts = parsed.data.allowedHosts;
+  if (parsed.data.allowedOrigins) value.allowedOrigins = parsed.data.allowedOrigins;
+  if (parsed.data.maxSessionsPerPrincipal !== undefined) {
+    value.maxSessionsPerPrincipal = parsed.data.maxSessionsPerPrincipal;
+  }
+  return { ok: true, value };
+}
+
+/** Lowest `MCP_REQUEST_GUARD_VERSION` that enforces the options the CLI forwards. */
+export const MIN_MCP_REQUEST_GUARD_VERSION = 2;
+
+/**
+ * Whether the installed `@plumbus/mcp` enforces the Host/Origin guard and session quota.
+ * Detected by feature (the exported `MCP_REQUEST_GUARD_VERSION` marker), not by version
+ * string: older runtimes ignore unknown `startHttpServer` options, which would silently
+ * drop the hardening an operator asked for.
+ */
+export function checkMcpHttpHardeningSupport(
+  runtime: { MCP_REQUEST_GUARD_VERSION?: unknown },
+  hardening: McpHttpHardeningOptions,
+): Resolved<{ guarded: boolean }> {
+  const version = runtime.MCP_REQUEST_GUARD_VERSION;
+  const guarded = typeof version === 'number' && version >= MIN_MCP_REQUEST_GUARD_VERSION;
+  if (guarded || Object.keys(hardening).length === 0) return { ok: true, value: { guarded } };
+  return {
+    ok: false,
+    message:
+      'The installed @plumbus/mcp does not support --allowed-host / --allowed-origin / ' +
+      '--max-sessions-per-principal (or their PLUMBUS_MCP_* variables) and would ignore them. ' +
+      'Upgrade it: pnpm add @plumbus/mcp@latest',
+  };
+}
+
+function collect(value: string, previous: string[] | undefined): string[] {
+  return [...(previous ?? []), value];
 }
 
 type McpRuntime = typeof import('@plumbus/mcp');
@@ -66,9 +186,34 @@ export function registerMcpCommand(program: Command): void {
     .option('--http', 'Use Streamable HTTP transport')
     .option('--port <port>', 'HTTP listen port', '3001')
     .option('--host <host>', 'HTTP listen host', '0.0.0.0')
+    .option(
+      '--allowed-host <host>',
+      'Host header the HTTP server answers, enforced for every client (repeatable or comma-separated; *.domain wildcards)',
+      collect,
+    )
+    .option(
+      '--allowed-origin <origin>',
+      'Browser Origin allowed besides same-origin; when set, other Origins are refused (repeatable or comma-separated)',
+      collect,
+    )
+    .option(
+      '--max-sessions-per-principal <n>',
+      'Fair share of stateful HTTP sessions per principal, applied only at capacity (default 32)',
+    )
     .action(async (opts: McpServeOptions) => {
       const useHttp = opts.http === true;
       const useStdio = opts.stdio === true || !useHttp;
+
+      // HTTP-only settings: never validated (or able to break startup) for stdio.
+      let hardening: McpHttpHardeningOptions = {};
+      if (useHttp && !useStdio) {
+        const resolved = resolveMcpHttpHardening(opts);
+        if (!resolved.ok) {
+          console.error(resolved.message);
+          process.exit(1);
+        }
+        hardening = resolved.value;
+      }
 
       const ctx = await buildMcpServeContext();
       const exposed = ctx.capabilities.getAll().filter(isMcpExposed);
@@ -107,12 +252,34 @@ export function registerMcpCommand(program: Command): void {
       if (useHttp) {
         const port = parseInt(opts.port ?? '3001', 10);
         const host = opts.host ?? '0.0.0.0';
-        // `config` is accepted by every 0.7.x; older lines ignore fields they don't know.
+        const support = checkMcpHttpHardeningSupport(
+          runtime as { MCP_REQUEST_GUARD_VERSION?: unknown },
+          hardening,
+        );
+        if (!support.ok) {
+          console.error(support.message);
+          await shutdown();
+          process.exit(1);
+        }
+        // `config` is accepted by every 0.7.x.
         const { close } = await runtime.startHttpServer({
           config: mcpConfig,
           port,
           host,
+          ...hardening,
         });
+        if (!support.value.guarded) {
+          warn(
+            'The installed @plumbus/mcp has no Host/Origin guard (DNS-rebinding protection). ' +
+              'Upgrade it: pnpm add @plumbus/mcp@latest',
+          );
+        } else if (!hardening.allowedHosts) {
+          info(
+            'Host check: without --allowed-host, browser pages that address this server by an ' +
+              'unknown name over loopback are refused (DNS rebinding); other clients are served ' +
+              'on any Host. Set --allowed-host (or PLUMBUS_MCP_ALLOWED_HOSTS) to restrict names.',
+          );
+        }
         success(`MCP HTTP server listening on http://${host}:${port}/mcp`);
         info(`Discovery: http://${host}:${port}/mcp/discovery`);
         const stop = async (): Promise<void> => {
