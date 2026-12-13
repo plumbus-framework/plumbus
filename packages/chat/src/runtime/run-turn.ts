@@ -6,7 +6,7 @@ import { resolveContextSources } from '../context/resolver.js';
 import type { TraceRecorder } from '../eval/trace.js';
 import { chatRefusalRecordedEvent, chatTurnCompletedEvent } from '../events/chat-events.js';
 import { maybeSummarize } from '../history/summarizer.js';
-import { loadHistoryWindow } from '../history/window.js';
+import { loadHistoryWindow, selectHistoryWindow } from '../history/window.js';
 import { runBehavioralPostGuard } from '../policy/behavioral-guard.js';
 import { buildNormalizedPending } from '../policy/pending-action-factory.js';
 import { compilePolicy } from '../policy/registry.js';
@@ -362,30 +362,52 @@ export async function* runChatTurn(
         resolved = { ...trimmed, sourceRefs: resolvedRaw.sourceRefs };
       }
 
-      const historyMessages =
-        args.trustedHistory ??
-        (persistence === 'client'
-          ? capClientHistory(args.clientHistory)
-          : await loadHistoryWindow(
-              ctx,
-              args.sessionId,
-              chat.history?.includeLastTurns ?? 8,
-              persistence,
-              opts?.sessionStore,
-            ));
+      const includeLastTurns = chat.history?.includeLastTurns ?? 8;
+      const summarizationEnabled = Boolean(saveToDb && chat.history?.summarize?.thresholdTurns);
 
       // Summarizer reads chat_turn rows. Skip completely unless summarization is enabled.
+      const allTurns = summarizationEnabled
+        ? await sessionStore.listTurns(ctx, args.sessionId)
+        : undefined;
       const summaryResult =
-        saveToDb && chat.history?.summarize?.thresholdTurns
+        allTurns && chat.history?.summarize?.thresholdTurns
           ? await maybeSummarize(
               ctx,
               session,
-              await sessionStore.listTurns(ctx, args.sessionId),
+              allTurns,
               chat.history.summarize,
               opts?.sessionStore,
               turnCtx.signal,
             )
           : null;
+
+      let historyMessages: Awaited<ReturnType<typeof loadHistoryWindow>>;
+      if (args.trustedHistory) {
+        historyMessages = args.trustedHistory;
+      } else if (persistence === 'client') {
+        historyMessages = capClientHistory(args.clientHistory);
+      } else if (allTurns) {
+        const rawSummarized = Math.max(0, session.summaryTurnCount);
+        const alreadySummarized = rawSummarized > allTurns.length ? 0 : rawSummarized;
+        const effectiveSummaryTurnCount = summaryResult
+          ? alreadySummarized + summaryResult.turnsConsumed
+          : alreadySummarized;
+        // Once a summary exists, cover every turn newer than the summary so
+        // turns between re-summarizations never drop out of model context.
+        const windowSize =
+          effectiveSummaryTurnCount > 0
+            ? Math.max(includeLastTurns, Math.max(0, allTurns.length - effectiveSummaryTurnCount))
+            : includeLastTurns;
+        historyMessages = selectHistoryWindow(allTurns, windowSize);
+      } else {
+        historyMessages = await loadHistoryWindow(
+          ctx,
+          args.sessionId,
+          includeLastTurns,
+          persistence,
+          opts?.sessionStore,
+        );
+      }
 
       const systemPrompt = buildSystemPrompt({
         chatInstructions: (chat.instructions ?? []).join('\n'),

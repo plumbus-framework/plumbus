@@ -1009,4 +1009,78 @@ describe('runChatTurn — confirmation proposal', () => {
     expect(generateWithUsageSpy).not.toHaveBeenCalled();
     expect(capturedSystemPrompt).toContain('Earlier conversation summary about order #42');
   });
+
+  it('includes unsummarized turns outside includeLastTurns so no context gap occurs between summarizations', async () => {
+    let capturedSystemPrompt = '';
+    let capturedHistory: Array<{ role: string; content: string }> = [];
+    const baseAi = mockAI({ generate: inScopeResponse });
+    const generateWithUsageSpy = vi.fn(baseAi.generateWithUsage.bind(baseAi));
+    const ctx = createTestContext({
+      ai: {
+        ...baseAi,
+        generateWithUsage: generateWithUsageSpy,
+        streamGenerate(params: {
+          input?: { systemPrompt?: string; history?: Array<{ role: string; content: string }> };
+        }) {
+          capturedSystemPrompt = params.input?.systemPrompt ?? '';
+          capturedHistory = params.input?.history ?? [];
+          return baseAi.streamGenerate(params as never);
+        },
+      } as never,
+    });
+    const chat = defineChat({
+      name: 'test',
+      access: {},
+      streaming: false,
+      instructions: ['Be helpful'],
+      history: {
+        includeLastTurns: 4,
+        summarize: { strategy: 'rolling', thresholdTurns: 10 },
+      },
+    });
+    const session = await newSession(ctx);
+    // Turns 0..3 are already summarized; turns 4..9 (6 turns) are unsummarized (< thresholdTurns=10).
+    // Turns 4 and 5 sit outside includeLastTurns=4 and must still reach the model.
+    await ctx.data.ChatSession?.update(session.id, {
+      summaryText: 'Summary of turns 0..3',
+      summaryTurnCount: 4,
+    });
+    for (let i = 0; i < 10; i++) {
+      await ctx.data.ChatTurn?.create({
+        id: `00000000-0000-4000-8000-0000000006${String(i).padStart(2, '0')}`,
+        sessionId: session.id,
+        ordinal: i,
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        content: `message-${i}`,
+        createdAt: new Date(Date.now() + i * 1000).toISOString(),
+        sources: [],
+        toolsInvoked: [],
+        tokensIn: 1,
+        tokensOut: 1,
+        cost: 0,
+      });
+    }
+
+    for await (const _evt of runChatTurn(ctx, {
+      chatDefinition: chat,
+      sessionId: session.id,
+      userMessage: 'what did I say in message-4?',
+      audience: 'user',
+      locale: 'en',
+    })) {
+      // drain
+    }
+
+    expect(generateWithUsageSpy).not.toHaveBeenCalled();
+    expect(capturedSystemPrompt).toContain('Summary of turns 0..3');
+    const contents = capturedHistory.map((m) => m.content);
+    expect(contents).toEqual([
+      'message-4',
+      'message-5',
+      'message-6',
+      'message-7',
+      'message-8',
+      'message-9',
+    ]);
+  });
 });
