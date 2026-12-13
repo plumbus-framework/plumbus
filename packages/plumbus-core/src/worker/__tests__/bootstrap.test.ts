@@ -115,11 +115,25 @@ function makeStepDeps(): StepExecutorDeps {
   };
 }
 
+/**
+ * A drizzle-style query chain that resolves to no rows: every builder method returns the
+ * chain, and awaiting it yields `[]`. Lets the flow claim loop poll an empty table instead
+ * of logging "Flow claim cycle failed" for a missing `select`.
+ */
+function emptyQuery(): any {
+  const chain: any = new Proxy(() => chain, {
+    get: (_target, prop) =>
+      prop === 'then' ? (resolve: (rows: unknown[]) => void) => resolve([]) : () => chain,
+    apply: () => chain,
+  });
+  return chain;
+}
+
 function makeDb(): any {
   // The lease-column preflight does a single `SELECT ... FROM flow_executions
   // LIMIT 0`; resolve it unconditionally so tests that don't care about
-  // schema state still start cleanly.
-  return { execute: vi.fn(async () => undefined) };
+  // schema state still start cleanly. Claim polling sees an empty table.
+  return { execute: vi.fn(async () => undefined), select: vi.fn(() => emptyQuery()) };
 }
 
 function makePoolConfig(overrides?: Partial<WorkerPoolConfig>): WorkerPoolConfig {

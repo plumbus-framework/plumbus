@@ -583,7 +583,7 @@ redis-server --version
 /usr/lib/postgresql/16/bin/pg_ctl --version
 ```
 
-`spawn redis-server ENOENT` means the Redis executable is missing from `PATH`; installing the npm `redis` client does not install that server executable. No shared database service needs to be started manually: fixtures start isolated processes. These integration tests remain required and are not silently skipped when a prerequisite is missing.
+`spawn redis-server ENOENT` means the Redis executable is missing from `PATH`; installing the npm `redis` client does not install that server executable. No shared database service needs to be started manually for core: fixtures start isolated processes. The `PLUMBUS_PG_TEST`-gated auth store suite needs a running server; CI starts one with `scripts/start-test-postgres.sh` (see [auth testing](../auth/testing.md#postgresql-store-integration-tests)). These integration tests remain required and are not silently skipped when a prerequisite is missing.
 
 The standalone voice/ledger declaration build uses strict TypeScript, matching the repository. This preserves discriminated-union narrowing when public SDK barrels pull in additional modules.
 
