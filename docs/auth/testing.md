@@ -144,7 +144,14 @@ For anything that talks to Cognito — server-attested sign-in, pool administrat
 
 ## PostgreSQL store integration tests
 
-The default suite skips PostgreSQL. To exercise the real session and login-transaction stores, point the opt-in suite at a **disposable test database**:
+Without `PLUMBUS_PG_TEST`, the suite skips PostgreSQL. The PR test and publish workflows start a throwaway PostgreSQL 16 cluster with `scripts/start-test-postgres.sh` and run it on every change; `turbo.json` passes `PLUMBUS_PG_TEST` and `PLUMBUS_TEST_DATABASE_URL` through to `pnpm test`. To run it locally the same way (PostgreSQL 16 binaries installed; `PLUMBUS_TEST_POSTGRES_BIN` overrides their directory):
+
+```bash
+eval "$(scripts/start-test-postgres.sh)"   # prints the exports and the stop command
+pnpm test
+```
+
+Or point the opt-in suite at any other **disposable test database**:
 
 ```bash
 PLUMBUS_PG_TEST=1 \

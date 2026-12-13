@@ -19,7 +19,9 @@
         "build"
       ],
       "env": [
-        "VITEST_MAX_WORKERS"
+        "VITEST_MAX_WORKERS",
+        "PLUMBUS_PG_TEST",
+        "PLUMBUS_TEST_DATABASE_URL"
       ]
     },
     "test:memory": {

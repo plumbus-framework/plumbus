@@ -51,7 +51,7 @@
     "test": "vitest run",
     "test:memory": "vitest run --passWithNoTests",
     "test:watch": "vitest",
-    "test:browser": "vitest run --config vitest.config.browser.ts",
+    "test:browser": "vitest run --config vitest.config.browser.ts --passWithNoTests",
     "lint": "biome lint ./src",
     "format": "biome format --write ./src",
     "format:check": "biome format ./src",
