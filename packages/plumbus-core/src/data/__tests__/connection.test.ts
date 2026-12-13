@@ -122,4 +122,46 @@ describe('connectPostgresDatabase session timeouts', () => {
     expect(options).not.toHaveProperty('connection');
     expect(options).not.toHaveProperty('statement_timeout');
   });
+
+  it('does not forward poolSize or timeouts unless poolEnforce is true', () => {
+    const opts = postgresConnectionOptions({
+      ...base,
+      poolSize: 25,
+      poolIdleTimeoutSec: 30,
+      poolConnectTimeoutSec: 10,
+    });
+    expect(opts).not.toHaveProperty('max');
+    expect(opts).not.toHaveProperty('idle_timeout');
+    expect(opts).not.toHaveProperty('connect_timeout');
+  });
+
+  it('forwards poolSize and optional timeouts when poolEnforce is true', () => {
+    const opts = postgresConnectionOptions({
+      ...base,
+      poolSize: 25,
+      poolEnforce: true,
+    });
+    expect(opts.max).toBe(25);
+    expect(opts).not.toHaveProperty('idle_timeout');
+    expect(opts).not.toHaveProperty('connect_timeout');
+
+    const withTimeouts = postgresConnectionOptions({
+      ...base,
+      poolSize: 25,
+      poolEnforce: true,
+      poolIdleTimeoutSec: 20,
+      poolConnectTimeoutSec: 15,
+    });
+    expect(withTimeouts.max).toBe(25);
+    expect(withTimeouts.idle_timeout).toBe(20);
+    expect(withTimeouts.connect_timeout).toBe(15);
+
+    const withZeroIdleTimeout = postgresConnectionOptions({
+      ...base,
+      poolSize: 25,
+      poolEnforce: true,
+      poolIdleTimeoutSec: 0,
+    });
+    expect(withZeroIdleTimeout.idle_timeout).toBe(0);
+  });
 });

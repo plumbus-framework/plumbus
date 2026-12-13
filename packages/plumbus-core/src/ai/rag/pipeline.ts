@@ -100,6 +100,12 @@ export interface RAGPipelineConfig {
   /** Max chunks to embed in a single batch (default: 100) */
   embeddingBatchSize?: number;
   /**
+   * When true, insert each embedding batch into the vector store immediately to
+   * reduce peak memory on huge documents. Defaults to false so all chunks are
+   * written only after all embedding calls succeed (preserving atomic ingest).
+   */
+  insertPerBatch?: boolean;
+  /**
    * Invoked after each `provider.embed(...)` call inside the pipeline. Lets
    * consumers record embedding-API spend (e.g. into a per-tenant cost ledger).
    * `operation` distinguishes ingest-batch embeds from retrieval-query embeds.
@@ -127,8 +133,12 @@ export function createRAGPipeline(config: RAGPipelineConfig): RAGPipeline {
       // 1. Chunk the document
       const chunks: DocumentChunk[] = chunkDocument(input.content, config.chunkConfig);
 
-      // 2. Generate embeddings in batches
-      const storedChunks: StoredChunk[] = [];
+      // 2. Generate embeddings in bounded batches. By default, accumulate and
+      // insert once after all embedding batches succeed so a mid-document failure
+      // leaves no partial chunks; opt into `insertPerBatch: true` for streaming inserts.
+      const insertPerBatch = config.insertPerBatch === true;
+      const bufferedChunks: StoredChunk[] = [];
+      let totalChunks = 0;
       for (let i = 0; i < chunks.length; i += batchSize) {
         // Also stops adapters that ignore `EmbeddingRequest.signal` between batches.
         input.signal?.throwIfAborted();
@@ -150,11 +160,12 @@ export function createRAGPipeline(config: RAGPipelineConfig): RAGPipeline {
           });
         }
 
+        const batchChunks: StoredChunk[] = [];
         for (let j = 0; j < batch.length; j++) {
           const chunk = batch[j];
           const emb = embeddingResponse.embeddings[j];
           if (!chunk || !emb) continue;
-          storedChunks.push({
+          batchChunks.push({
             id: crypto.randomUUID(),
             documentId: input.documentId,
             content: chunk.content,
@@ -166,13 +177,26 @@ export function createRAGPipeline(config: RAGPipelineConfig): RAGPipeline {
             metadata: input.metadata,
           });
         }
+
+        if (batchChunks.length > 0) {
+          if (insertPerBatch) {
+            input.signal?.throwIfAborted();
+            await vectorStore.insert(batchChunks);
+            totalChunks += batchChunks.length;
+          } else {
+            bufferedChunks.push(...batchChunks);
+          }
+        }
       }
 
       // 3. Store chunks with embeddings
       input.signal?.throwIfAborted();
-      await vectorStore.insert(storedChunks);
+      if (!insertPerBatch && bufferedChunks.length > 0) {
+        await vectorStore.insert(bufferedChunks);
+        totalChunks = bufferedChunks.length;
+      }
 
-      return { documentId: input.documentId, chunkCount: storedChunks.length };
+      return { documentId: input.documentId, chunkCount: totalChunks };
     },
 
     async retrieve(query: RetrievalQuery): Promise<AIDocument[]> {

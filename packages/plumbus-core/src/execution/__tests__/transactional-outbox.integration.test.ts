@@ -7,6 +7,7 @@ import { createExecutionContext } from '../context-factory.js';
 import type { CapabilityContract } from '../../types/capability.js';
 import type { AuthContext } from '../../types/security.js';
 import type { TransactionScope } from '../../types/context.js';
+import { DeliveryAbandonedError, FlowStepAbandonedError } from '../../errors/index.js';
 
 function makeAuth(): AuthContext {
   return {
@@ -318,5 +319,67 @@ describe('executeCapability transactional outbox integration', () => {
       'capability.orders.createOrder',
       expect.objectContaining({ outcome: 'success' }),
     );
+  });
+});
+
+describe('executeCapability — work abandoned at worker shutdown', () => {
+  function rollbackTrackingTransaction() {
+    const outcome: { committed: boolean; rolledBack: unknown } = {
+      committed: false,
+      rolledBack: undefined,
+    };
+    const withTransaction = vi.fn(async <T>(fn: (scope: TransactionScope) => Promise<T>) => {
+      const scope: TransactionScope = {
+        data: {} as never,
+        events: { emit: vi.fn(), emitMany: vi.fn() },
+      };
+      try {
+        const value = await fn(scope);
+        outcome.committed = true;
+        return value;
+      } catch (err) {
+        outcome.rolledBack = err;
+        throw err;
+      }
+    });
+    return { withTransaction, outcome };
+  }
+
+  it.each([
+    ['a queue delivery', () => new DeliveryAbandonedError('evt-1')],
+    ['a flow step', () => new FlowStepAbandonedError('exec-1')],
+  ])('rolls back a transactional handler that returns after %s is abandoned', async (_label, reason) => {
+    const { withTransaction, outcome } = rollbackTrackingTransaction();
+    const { ctx } = createTransactionalCtx({ withTransaction });
+    const controller = new AbortController();
+    const cap = makeActionCap(async () => {
+      controller.abort(reason()); // abandoned while the (non-cooperative) handler runs
+      return { id: 'o1' };
+    });
+    const result = await executeCapability(
+      cap,
+      { ...ctx, signal: controller.signal },
+      { id: 'o1' },
+    );
+    expect(result.success).toBe(false);
+    expect(outcome.committed).toBe(false);
+    expect(outcome.rolledBack).toBe(controller.signal.reason);
+  });
+
+  it('commits when the signal was aborted for another reason (not an abandonment)', async () => {
+    const { withTransaction, outcome } = rollbackTrackingTransaction();
+    const { ctx } = createTransactionalCtx({ withTransaction });
+    const controller = new AbortController();
+    const cap = makeActionCap(async () => {
+      controller.abort(new Error('client went away'));
+      return { id: 'o1' };
+    });
+    const result = await executeCapability(
+      cap,
+      { ...ctx, signal: controller.signal },
+      { id: 'o1' },
+    );
+    expect(result.success).toBe(true);
+    expect(outcome.committed).toBe(true);
   });
 });

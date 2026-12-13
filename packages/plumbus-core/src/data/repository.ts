@@ -102,6 +102,10 @@ export interface RepositoryOptions {
    * host's policy (`data.readCeiling` / `data.readCeilingMode`).
    */
   readCeiling?: ReadCeilingPolicy;
+  /** Optional precomputed masked field names (from EntityRegistry) */
+  maskedFields?: string[];
+  /** Optional precomputed encrypted field names (from EntityRegistry) */
+  encryptedFields?: string[];
 }
 
 /**
@@ -128,7 +132,8 @@ export function createRepository<
 
   /** Where this entity's mutations are recorded: nowhere for an entity declared `audit: 'none'`. */
   const mutationAudit = entity.audit === 'none' ? undefined : audit;
-  const maskedFields = getMaskedFields(entity);
+  const maskedFields = options.maskedFields ?? getMaskedFields(entity);
+  const maskedFieldSet = maskedFields.length > 0 ? new Set(maskedFields) : undefined;
   const auditSilentFields = new Set(getAuditSilentFields(entity));
   /** True when the update changes nothing but `auditSilent` fields (plus the framework's `updatedAt`). */
   function isAuditSilentUpdate(updates: Record<string, unknown>): boolean {
@@ -136,7 +141,7 @@ export function createRepository<
     const changed = Object.keys(updates).filter((key) => key !== 'updatedAt');
     return changed.length > 0 && changed.every((key) => auditSilentFields.has(key));
   }
-  const encryptedFields = getEncryptedFields(entity);
+  const encryptedFields = options.encryptedFields ?? getEncryptedFields(entity);
   const isTenantScoped = entity.tenantScoped === true;
   const hasDeletedAt = 'deletedAt' in table;
 
@@ -180,8 +185,8 @@ export function createRepository<
   }
 
   function maskData(data: Record<string, unknown>): Record<string, unknown> {
-    if (maskedFields.length === 0) return data;
-    return maskSensitiveValues(data, maskedFields, AUDIT_MASK_TOKEN) as Record<string, unknown>;
+    if (!maskedFieldSet) return data;
+    return maskSensitiveValues(data, maskedFieldSet, AUDIT_MASK_TOKEN) as Record<string, unknown>;
   }
 
   function assertQueryableField(fieldName: string, operation: string): void {
@@ -682,7 +687,28 @@ export function createRepository<
         return record;
       });
 
-      const rows = await db.insert(table).values(prepared).returning();
+      // Chunk multi-row INSERTs to stay safely below PostgreSQL's 65,535 bind-parameter limit.
+      // When multiple chunks are needed, wrap them in a transaction so createMany stays atomic.
+      const colCount = Math.max(1, Object.keys(prepared[0] ?? {}).length);
+      const maxRowsPerBatch = Math.max(1, Math.min(500, Math.floor(32_000 / colCount)));
+      let rows: unknown[];
+      if (prepared.length <= maxRowsPerBatch) {
+        rows = await db.insert(table).values(prepared).returning();
+      } else {
+        const insertChunks = async (executor: PostgresJsDatabase): Promise<unknown[]> => {
+          const collected: unknown[] = [];
+          for (let i = 0; i < prepared.length; i += maxRowsPerBatch) {
+            const chunk = prepared.slice(i, i + maxRowsPerBatch);
+            const inserted = await executor.insert(table).values(chunk).returning();
+            collected.push(...inserted);
+          }
+          return collected;
+        };
+        rows =
+          typeof (db as { transaction?: unknown }).transaction === 'function'
+            ? await db.transaction((tx) => insertChunks(tx as unknown as PostgresJsDatabase))
+            : await insertChunks(db);
+      }
 
       if (mutationAudit && auditMode === 'per-row') {
         // Exactly the row `create(data)` records for each record, inserted together.
@@ -695,9 +721,10 @@ export function createRepository<
         );
       } else {
         // One summary audit row per batch instead of N per-row audits.
+        // auditMutation applies maskData() recursively, so avoid double-masking here.
         await auditMutation('createMany', {
           count: prepared.length,
-          sample: maskData(prepared[0] ?? {}),
+          sample: prepared[0] ?? {},
         });
       }
 

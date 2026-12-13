@@ -2,6 +2,7 @@ import {
   DataForbiddenError,
   DataInternalError,
   DataValidationError,
+  isWorkerAbandonment,
   PlumbusError,
 } from '../errors/index.js';
 import { validatedTraceparent } from '../observability/index.js';
@@ -193,6 +194,7 @@ function buildConsumerContext(
   opts: RegisterCapabilityConsumersOptions,
   auth: AuthContext,
   eventMeta?: { correlationId?: string; causationId?: string; traceparent?: string },
+  signal?: AbortSignal,
 ): ReturnType<typeof createExecutionContext> {
   const flows = opts.flowEngine
     ? createFlowService(opts.flowEngine, auth, opts.flowRegistry)
@@ -226,7 +228,15 @@ function buildConsumerContext(
     },
   );
 
-  return createExecutionContext(deps);
+  const ctx = createExecutionContext(deps);
+  // The delivery's abandonment signal (worker shutdown): handlers pass it to cancelable work,
+  // and a transactional capability whose delivery is abandoned rolls back instead of committing.
+  return signal ? { ...ctx, signal } : ctx;
+}
+
+/** Throw the abandonment reason once the delivery's signal has fired. */
+function throwIfAbandoned(signal: AbortSignal | undefined): void {
+  if (signal?.aborted && isWorkerAbandonment(signal.reason)) throw signal.reason;
 }
 
 /**
@@ -252,7 +262,8 @@ export function registerCapabilityConsumers(opts: RegisterCapabilityConsumersOpt
         capabilityVersion: cap.version ?? '1',
         active: cap.trigger.active !== false,
         retry: cap.trigger.retry,
-        handler: async (envelope) => {
+        handler: async (envelope, delivery) => {
+          const signal = delivery?.signal;
           const origin = await resolveEventHandlerOrigin(opts.db, envelope, opts.logger);
           const tenantId = origin.tenantId;
           const auth = eventWorkerAuth(cap, envelope, tenantId);
@@ -266,13 +277,21 @@ export function registerCapabilityConsumers(opts: RegisterCapabilityConsumersOpt
               `Event payload validation failed for handler "${cap.name}"`,
             );
           }
-          const ctx = buildConsumerContext(opts, auth, {
-            correlationId: origin.correlationId ?? envelope.correlationId,
-            traceparent: origin.traceparent,
-            causationId: envelope.id,
-          });
+          const ctx = buildConsumerContext(
+            opts,
+            auth,
+            {
+              correlationId: origin.correlationId ?? envelope.correlationId,
+              traceparent: origin.traceparent,
+              causationId: envelope.id,
+            },
+            signal,
+          );
+          throwIfAbandoned(signal);
           const started = Date.now();
           const result = await executeCapability(cap, ctx, parsed.data);
+          // Abandoned at shutdown while it ran: report nothing; the delivery is redelivered.
+          throwIfAbandoned(signal);
           opts.metrics?.capabilityDuration.observe(Date.now() - started, {
             capability: cap.name,
             kind: 'eventHandler',
@@ -300,7 +319,8 @@ export function registerCapabilityConsumers(opts: RegisterCapabilityConsumersOpt
       opts.consumers.register({
         id: consumerId,
         eventTypes: [eventType],
-        handler: async (envelope) => {
+        handler: async (envelope, delivery) => {
+          const signal = delivery?.signal;
           const payload = envelope.payload as JobQueuePayload;
           const started = Date.now();
 
@@ -340,7 +360,18 @@ export function registerCapabilityConsumers(opts: RegisterCapabilityConsumersOpt
           }
 
           const staleAfterMs = (opts.config.queue?.visibilityTimeoutSec ?? 30) * 1000;
-          const claimResult = await jobs.tryClaimForExecution(payload.jobExecutionId, staleAfterMs);
+          throwIfAbandoned(signal);
+          const { result: claimResult, claimedAt } = await jobs.claimForExecution(
+            payload.jobExecutionId,
+            staleAfterMs,
+          );
+          const fence = { claimedAt };
+          if (claimResult === JobClaimResult.Claimed && signal?.aborted && claimedAt) {
+            // Shutdown between claim and execution: nothing ran, so hand the job back for
+            // the next delivery instead of leaving it "running" until it goes stale.
+            await jobs.releaseClaim(payload.jobExecutionId, claimedAt);
+            throwIfAbandoned(signal);
+          }
           if (claimResult === JobClaimResult.Terminal) {
             opts.logger?.debug?.('Job already terminal — acknowledging duplicate delivery', {
               jobExecutionId: payload.jobExecutionId,
@@ -354,28 +385,53 @@ export function registerCapabilityConsumers(opts: RegisterCapabilityConsumersOpt
             );
           }
 
-          const ctx = buildConsumerContext(opts, auth, {
-            correlationId: envelope.correlationId,
-            traceparent: validatedTraceparent(record.traceparent),
-            causationId: envelope.id,
-          });
+          const ctx = buildConsumerContext(
+            opts,
+            auth,
+            {
+              correlationId: envelope.correlationId,
+              traceparent: validatedTraceparent(record.traceparent),
+              causationId: envelope.id,
+            },
+            signal,
+          );
           const jobInput = record.inputJson ?? payload.input;
           const parsed = safeParseBounded(cap.input, jobInput);
           if (!parsed.success) {
-            await jobs.markFailed(payload.jobExecutionId, {
-              code: 'validation',
-              message: 'Invalid job input at dequeue',
-            });
+            await jobs.markFailed(
+              payload.jobExecutionId,
+              { code: 'validation', message: 'Invalid job input at dequeue' },
+              fence,
+            );
             throw new Error('Invalid job input');
           }
 
           const result = await executeCapability(cap, ctx, parsed.data);
+          // Abandoned at shutdown while it ran: write no result and call no completion hook.
+          // The job stays "running" under this claim until it goes stale; the unacknowledged
+          // delivery comes back and the next worker reclaims and re-runs it.
+          throwIfAbandoned(signal);
           opts.metrics?.capabilityDuration.observe(Date.now() - started, {
             capability: cap.name,
             kind: 'job',
           });
+          // `false` only when the fence kept the write out: another delivery reclaimed the job
+          // (this claim went stale) and owns its outcome. Then this run's result is not the
+          // job's, so no completion hook or delivery metric fires and the delivery is
+          // acknowledged. A custom job service resolving `void` counts as recorded.
+          const notRecorded = (): void => {
+            opts.logger?.warn('Job result not recorded: another worker reclaimed the job', {
+              jobExecutionId: payload.jobExecutionId,
+              capability: cap.name,
+            });
+          };
           if (result.success) {
-            await jobs.markCompleted(payload.jobExecutionId, result.data);
+            const recorded =
+              (await jobs.recordCompleted(payload.jobExecutionId, result.data, fence)) !== false;
+            if (!recorded) {
+              notRecorded();
+              return;
+            }
             await opts.onMcpJobComplete?.(
               payload.jobExecutionId,
               'completed',
@@ -385,25 +441,35 @@ export function registerCapabilityConsumers(opts: RegisterCapabilityConsumersOpt
             );
             opts.metrics?.eventDelivered.inc({ consumer: consumerId });
           } else {
+            let recorded = true;
             try {
-              await jobs.markFailed(payload.jobExecutionId, {
-                code: result.error.code,
-                message: result.error.message,
-              });
-              await opts.onMcpJobComplete?.(
-                payload.jobExecutionId,
-                'failed',
-                undefined,
-                result.error,
-                record.tenantId,
-              );
-              opts.metrics?.eventFailed.inc({ consumer: consumerId });
+              recorded =
+                (await jobs.recordFailed(
+                  payload.jobExecutionId,
+                  { code: result.error.code, message: result.error.message },
+                  fence,
+                )) !== false;
+              if (recorded) {
+                await opts.onMcpJobComplete?.(
+                  payload.jobExecutionId,
+                  'failed',
+                  undefined,
+                  result.error,
+                  record.tenantId,
+                );
+                opts.metrics?.eventFailed.inc({ consumer: consumerId });
+              }
             } finally {
               // Report even if the bookkeeping above throws: the capability still failed.
               reportCapabilityError(opts, cap, ctx, result.error, 'job', {
                 jobId: payload.jobExecutionId,
                 eventId: envelope.id,
               });
+            }
+            if (!recorded) {
+              // Not retried: the job belongs to the delivery that reclaimed it.
+              notRecorded();
+              return;
             }
             throw new PlumbusError(result.error.code, result.error.message, result.error.metadata);
           }

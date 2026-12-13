@@ -42,6 +42,7 @@
   "scripts": {
     "build": "tsc -b",
     "test": "vitest run",
+    "test:memory": "vitest run --passWithNoTests",
     "lint": "biome lint src",
     "format": "biome format --write src",
     "format:check": "biome format src",
@@ -73,7 +74,7 @@
   "devDependencies": {
     "@plumbus/core": "workspace:*",
     "fastify": "^5.12.8",
-    "tsx": "^4.23.15",
+    "tsx": "^4.23.16",
     "vitest": "5.0.5"
   },
   "peerDependenciesMeta": {

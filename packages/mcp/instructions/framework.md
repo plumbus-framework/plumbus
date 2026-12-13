@@ -9,9 +9,9 @@ This package requires an explicit upgrade from its previous minor line. Current 
 
 Read `node_modules/@plumbus/core/instructions/stabilization.md` before upgrading this family. The earlier security fixes remain required. Run `plumbus init --patch --agent all` after installation for wiring **v21**.
 
-Send explicit credentials on every HTTP transport request, including initialization/listing. Public discovery remains separate. Invalid headers never fall back to `PLUMBUS_MCP_TOKEN`. Validate input through the capability contract and preserve per-call task ownership/tenant boundaries; do not bypass them in custom handlers.
+Send explicit credentials on every HTTP transport request, including initialization/listing. The HTTP routes (MCP path, discovery, OAuth metadata) share a Host/Origin guard: by default it refuses only DNS-rebinding traffic (a same-origin browser request for an unknown `Host` over loopback; `localhost`, `*.localhost` and loopback IPs are known) and serves other clients as before, including `Origin: null` (treated like any cross-origin value: refused only when `allowedOrigins` is set without a `'null'` entry). Opt into strictness with `allowedHosts` (`host`, `host:port`, `*.example.com`; enforced for every client), `hostCheck: 'strict'`, or `allowedOrigins` on `registerMcpOnFastify` / `startHttpServer` (or `PLUMBUS_MCP_ALLOWED_HOSTS` / `PLUMBUS_MCP_ALLOWED_ORIGINS` / `PLUMBUS_MCP_HOST_CHECK`); a same-machine reverse proxy that forwards a public `Host` to a browser UI must be listed in `allowedHosts` — never disable the guard by other means. Stateful HTTP sessions are admitted freely below `maxSessions`; at capacity an idle session is evicted — first from principals above the caller's share (`maxSessionsPerPrincipal`, default 32, caps what one principal can push out), else the least-recently-used idle one — and `503` only when none is idle. Tasks created in a stateful session are bound to it in process memory (no migration): released to the user + tenant check when the session ends cleanly or another principal's `initialize` evicts it, hidden for `evictedTaskRetentionMs` (default 24 h; `0` = release at once) after a same-principal eviction; `McpServerConfig.maxLiveTasksPerSession` (default 1,000) caps unfinished tasks per session; `durableTaskSessionBinding: true` with `mcpTaskEntityWithSessionBinding` and one migration makes the binding replica-wide. Batches over 100 JSON-RPC messages get `400`. Pass a durable `idempotencyStore` in production; the default in-memory store is shared by every request of one registration. Public discovery remains separate. Invalid headers never fall back to `PLUMBUS_MCP_TOKEN`. Validate input through the capability contract and preserve per-call task ownership/tenant boundaries; do not bypass them in custom handlers.
 
-`@plumbus/mcp` is the **MCP runtime** for Plumbus apps. It serves capabilities marked `exposeAs: ['mcp']` to AI agents over stdio or Streamable HTTP. It is an **optional peer** of `@plumbus/core` (version `0.8.0-beta.1` in the core 0.9 beta family, which declares `@plumbus/mcp` `>=0.8.0-beta.0 <0.9.0`).
+`@plumbus/mcp` is the **MCP runtime** for Plumbus apps. It serves capabilities marked `exposeAs: ['mcp']` to AI agents over stdio or Streamable HTTP. It is an **optional peer** of `@plumbus/core` (version `0.8.0-beta.2` in the core 0.9 beta family, which declares `@plumbus/mcp` `>=0.8.0-beta.0 <0.9.0`).
 
 **`package.json` peer (framework releases):** `"@plumbus/core": ">=0.9.0-beta.9 <0.10.0"` — copy literally; see `packages/plumbus-core/instructions/peer-dependencies.md`.
 
@@ -45,9 +45,17 @@ parseBearerToken(authorizationHeader)
 registerMcpOnFastify(app, config, opts?)   // mount MCP HTTP transport on an existing Fastify app
 startHttpServer(opts)                       // standalone Fastify + MCP HTTP server
 startStdioServer({ server })                // run an MCP server over stdio
-RegisterMcpOnFastifyOptions, StartHttpServerOptions
+RegisterMcpOnFastifyOptions, StartHttpServerOptions // incl. sessionIdleTimeoutMs (clamped to 2^31−1), maxSessionsPerPrincipal, sessionEvictionMinIdleMs, evictedTaskRetentionMs, allowedHosts, allowedOrigins, hostCheck
+DEFAULT_MAX_SESSIONS_PER_PRINCIPAL          // 32 (fair share at capacity)
+DEFAULT_EVICTED_TASK_RETENTION_MS           // 24 h (tasks of a same-principal forced eviction stay hidden)
+MAX_SESSION_IDLE_TIMEOUT_MS                 // 2^31−1 (larger sessionIdleTimeoutMs is clamped, one warning)
+MAX_LIVE_TASKS_PER_SESSION                  // 1,000 (default McpServerConfig.maxLiveTasksPerSession)
+readMcpHttpEnv                              // parse PLUMBUS_MCP_ALLOWED_HOSTS / _ALLOWED_ORIGINS / _MAX_SESSIONS_PER_PRINCIPAL / _HOST_CHECK
+McpRequestGuardOptions, McpHostCheck        // { allowedHosts?, allowedOrigins?, resourceUrls?, hostCheck?, onWarning? }
+createMcpRequestGuard, MCP_REQUEST_GUARD_VERSION // same Host/Origin guard for app routes; feature marker
 
 mcpTaskEntity                               // register in app entity list when exposing kind:'job' via MCP
+mcpTaskEntityWithSessionBinding             // instead of mcpTaskEntity, only with durableTaskSessionBinding: true (+ migration)
 createMcpJobCompletionSync                  // worker hook: mark MCP task complete after queued job finishes
 
 // from '@plumbus/mcp/testing'
@@ -67,7 +75,9 @@ src/
 │   ├── parse-bearer.ts         # parseBearerToken
 │   └── resolve-agent-token.ts  # map-key lookup against mcp.agents
 ├── transports/
-│   ├── http.ts                 # registerMcpOnFastify + startHttpServer + discovery route
+│   ├── http.ts                 # registerMcpOnFastify + startHttpServer + discovery route + session quotas
+│   ├── oauth.ts                # protected-resource metadata, scope pre-check, batch bound
+│   ├── request-guard.ts        # Host/Origin (DNS-rebinding) guard shared by MCP, discovery + OAuth metadata routes
 │   └── stdio.ts                # startStdioServer
 ├── tasks/
 │   ├── mcp-task-entity.ts      # mcpTaskEntity (register in app entity list)

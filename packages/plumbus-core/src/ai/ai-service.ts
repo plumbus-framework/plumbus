@@ -446,6 +446,10 @@ function resolveReasoningOverride(
   return inherited;
 }
 
+// Module-level WeakMap so `AIService.withContext()` and sibling service instances
+// reuse converted Zod→JSON provider schemas without leaking unreachable schemas.
+const sharedResponseSchemaCache = new WeakMap<z.ZodTypeAny, Record<string, unknown>>();
+
 export function createAIService(config: AIServiceConfig): AIService {
   const {
     providers,
@@ -467,7 +471,7 @@ export function createAIService(config: AIServiceConfig): AIService {
           return registry;
         })()
       : configuredPromptRegistry;
-  const responseSchemaCache = new WeakMap<z.ZodTypeAny, Record<string, unknown>>();
+  const responseSchemaCache = sharedResponseSchemaCache;
   // Keyed by the per-call wrapper `resolveProvider` returns, so each logical call has its own.
   const providerCallSpend = new WeakMap<AIProviderAdapter, ProviderCallSpend>();
   const concurrencyState = config._providerConcurrencyState ?? {

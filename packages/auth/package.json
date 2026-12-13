@@ -22,6 +22,7 @@
   "scripts": {
     "build": "tsc -b",
     "test": "vitest run",
+    "test:memory": "vitest run --passWithNoTests",
     "lint": "biome lint src",
     "format": "biome format --write src",
     "format:check": "biome format src",
@@ -71,7 +72,7 @@
     "drizzle-orm": "^0.45.2",
     "fastify": "^5.12.8",
     "postgres": "^3.4.8",
-    "tsx": "^4.23.15",
+    "tsx": "^4.23.16",
     "vitest": "5.0.5"
   },
   "license": "MIT"

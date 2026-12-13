@@ -27,7 +27,9 @@ authorizeUrl.searchParams.set("fake_sub", "user-b");
 await fetch(authorizeUrl, { redirect: "manual" });
 ```
 
-The issued code / ID token / access token use that subject. `/userinfo` returns the subject bound to the access token (unless `userinfoSubOverride` is set for mismatch negatives). `issueCodeFor({ sub })` remains available when you craft callbacks without hitting `/authorize`.
+The issued code / ID token / access token use that subject. `/userinfo` returns the subject bound to the access token (unless `userinfoSubOverride` is set for mismatch negatives). `issueCodeFor({ sub })` remains available when you craft callbacks without hitting `/authorize`. `fake.lastTokenRequest` holds the form body of the latest token request (`client_id`, `client_secret`, `code_verifier`, …), so a test can assert which client credentials a runtime used.
+
+Login starts are rate-limited per client address (`transactions.loginStartLimit`, default 60/min). Tests that start many logins from one public `remoteAddress`, or from one forwarded public `X-Forwarded-For` address with `trustProxy` set, should pass `remoteAddress` per simulated client, raise `max`, or set `loginStartLimit: false`. A test app created with plain `Fastify()` has no `trustProxy`. Registering routes then logs the one-time `trust_proxy_unset` warning. Starts from loopback/private addresses (the `app.inject()` default is `127.0.0.1`) are **not limited** and log `private_client_not_limited` once, so E2E-style suites that log in many times from localhost keep working. To test the limit, pass a public `remoteAddress` (for example `198.51.100.9`), or create the app with `Fastify({ trustProxy: true })` and send a public `X-Forwarded-For: <address>`. Private addresses are limited only with `loginStartLimit: { limitPrivateClients: true }`. Spy on `console.warn` to keep output quiet, and assert on `metrics.onLoginStartLimitWarning`.
 
 ---
 
@@ -142,7 +144,14 @@ For anything that talks to Cognito — server-attested sign-in, pool administrat
 
 ## PostgreSQL store integration tests
 
-The default suite skips PostgreSQL. To exercise the real session and login-transaction stores, point the opt-in suite at a **disposable test database**:
+Without `PLUMBUS_PG_TEST`, the suite skips PostgreSQL. The PR test and publish workflows start a throwaway PostgreSQL 16 cluster with `scripts/start-test-postgres.sh` and run it on every change; `turbo.json` passes `PLUMBUS_PG_TEST` and `PLUMBUS_TEST_DATABASE_URL` through to `pnpm test`. To run it locally the same way (PostgreSQL 16 binaries installed; `PLUMBUS_TEST_POSTGRES_BIN` overrides their directory):
+
+```bash
+eval "$(scripts/start-test-postgres.sh)"   # prints the exports and the stop command
+pnpm test
+```
+
+Or point the opt-in suite at any other **disposable test database**:
 
 ```bash
 PLUMBUS_PG_TEST=1 \

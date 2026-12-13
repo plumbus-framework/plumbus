@@ -220,6 +220,46 @@ npx plumbus worker start --health-port $PLUMBUS_WORKER_HEALTH_PORT
 
 A worker-only process never calls `onRoutesRegistered`. Process setup both kinds of process need (data-plane routers, stores, runtime checks, sweeps) belongs in `export async function onBoot(ctx)` in `app/server.ts`, which runs once in every role before HTTP or the worker pool starts; `onShutdown` closes it in every role.
 
+### Idempotency store
+
+Capabilities with an `idempotency` policy (and `@plumbus/api` routes with `api.idempotency`) need a **durable, shared** store once you run more than one instance or restart during retries. The in-memory default is per process and lost on restart; `registerApiRoutes` and the MCP server warn once in production when they use it.
+
+1. Register the opt-in entity so `plumbus migrate` creates the `plumbus_idempotency_key` table (it is not a built-in framework table; apps that skip this get no table and no drift warning):
+
+   ```ts
+   import { idempotencyEntity } from '@plumbus/core';
+
+   export const entities = [/* ...your entities... */ idempotencyEntity];
+   ```
+
+   Generate and apply the migration like any entity change (`plumbus migrate generate`, then apply it in your release job — never in the entrypoint, Rule 9).
+
+2. Export the store from `app/server.ts`, on **its own small connection pool**. `plumbus dev`, `plumbus start` and `plumbus mcp serve` call the factory (with the app database, which this example ignores) and wire it into `ctx.capabilities.invoke` and the MCP server:
+
+   ```ts
+   import { createPostgresIdempotencyStore } from '@plumbus/core';
+   import { drizzle } from 'drizzle-orm/postgres-js';
+   import postgres from 'postgres';
+
+   // url: the app's database (same credentials and TLS settings as the app pool).
+   export const idempotencyStore = () =>
+     createPostgresIdempotencyStore(drizzle(postgres(url, { max: 2 })));
+   ```
+
+   Why: a keyed `ctx.capabilities.invoke` of a capability with external or AI effects runs outside its parent's transaction, so its claim needs a second connection while the parent holds one. On the app pool, with a pool of one or every connection held by parents, that claim would wait forever. A nested call that shares its parent's transaction claims through the parent's connection and needs no second one. On a shared pool the store still does not hang: each query fails after `acquireTimeoutMs` with a retryable `409` (`reason: 'idempotency_store_unavailable'`). Count the extra connections against your database's connection limit.
+
+   Pass the same store to `registerApiRoutes(app, routeConfig, capabilities, { idempotencyStore })` in `onRoutesRegistered`, and to `McpServerConfig.idempotencyStore` when you embed MCP yourself.
+
+3. Sweep expired rows. Expired records are replaced on the next claim of their key, so the sweep only bounds table size. The worker has no built-in maintenance hook for it; call `sweepExpiredIdempotencyKeys(db)` periodically, for example from a scheduled flow step or a cron job:
+
+   ```ts
+   import { sweepExpiredIdempotencyKeys } from '@plumbus/core';
+
+   const deleted = await sweepExpiredIdempotencyKeys(db); // completed past TTL + abandoned leases
+   ```
+
+Tuning (`createPostgresIdempotencyStore(db, options)`): `leaseMs` (30 s; a crashed holder's claim is taken over after it), `heartbeatMs` (lease / 3), `waitTimeoutMs` (30 s; duplicates on other instances then get a retryable `409`), `maxResultBytes` (256 KiB of encoded JSON; larger or unencodable results, such as circular ones, are not stored and the claim is released), `defaultTtlMs` (24 h), `acquireTimeoutMs` (10 s; the longest wait for one store query, connection included, before a retryable `409`; a claim insert that lands after that leaves an unheld in-flight row that expires after `leaseMs`). Replayed results keep their types (`Date`, `bigint`, `Map`, `Set`, `undefined`, non-finite numbers). Keep instance clocks synchronized (NTP): leases and expiry use the application clock. See [Idempotency](../../../docs/core-concepts/idempotency.md).
+
 ### Upgrading to 0.5 (workers, queues, and capability invocation)
 
 When upgrading `@plumbus/core` to **0.6.x** from 0.4.x:
@@ -395,6 +435,7 @@ If images exceed these sizes, you are likely not using `pnpm deploy` (Rule 5) or
 ### Backend Dockerfile
 
 ```dockerfile
+# syntax=docker/dockerfile:1.7
 # ==============================================================
 # BACKEND DOCKERFILE — Reference template
 # See "Docker Rules" section above for the rationale behind each step.
@@ -402,34 +443,40 @@ If images exceed these sizes, you are likely not using `pnpm deploy` (Rule 5) or
 
 # ---- Base ----
 FROM node:24-alpine AS base
-RUN corepack enable && corepack prepare pnpm@latest --activate
+RUN corepack enable && corepack prepare pnpm@10.32.0 --activate && \
+    pnpm config set store-dir /pnpm/store
 WORKDIR /app
 
 # ---- Full dependencies (needed for plumbus generate and pnpm build) ----
 FROM base AS deps
 # DO NOT copy pnpm-workspace.yaml — it may have local dev overrides.
+# (If pnpm-lock.yaml relies on workspace overrides, drop --frozen-lockfile.)
 COPY package.json pnpm-lock.yaml ./
-RUN pnpm install
+RUN --mount=type=cache,id=pnpm,target=/pnpm/store \
+    pnpm install --frozen-lockfile
 
 # ---- Production dependencies only ----
 # Strip @plumbus/ui and devDependencies — backend doesn't need them at runtime.
 # This saves ~300 MB (next, react, tailwindcss, etc. are excluded).
 # After install, remove test/build tools from @plumbus/core transitive deps.
+# Tip: when migrations run as a separate CI/K8s Job (Rule 9), you can also
+# strip vite, rollup, and drizzle-kit from the API/worker runner image.
 FROM node:24-alpine AS proddeps
 WORKDIR /app
 COPY package.json ./
 ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
-RUN node -e "\
-  const p = JSON.parse(require('fs').readFileSync('package.json','utf8'));\
-  for (const k of ['@plumbus/ui'])\
-    delete (p.dependencies||{})[k];\
-  delete p.devDependencies;\
-  require('fs').writeFileSync('package.json', JSON.stringify(p, null, 2));" && \
-  npm install --omit=dev && \
-  rm -rf node_modules/@vitest node_modules/vitest \
-         node_modules/playwright-core node_modules/playwright \
-         node_modules/@esbuild node_modules/esbuild \
-         node_modules/typescript
+RUN --mount=type=cache,id=npm,target=/root/.npm \
+    node -e "\
+      const p = JSON.parse(require('fs').readFileSync('package.json','utf8'));\
+      for (const k of ['@plumbus/ui'])\
+        delete (p.dependencies||{})[k];\
+      delete p.devDependencies;\
+      require('fs').writeFileSync('package.json', JSON.stringify(p, null, 2));" && \
+    npm install --omit=dev && \
+    rm -rf node_modules/@vitest node_modules/vitest \
+           node_modules/playwright-core node_modules/playwright \
+           node_modules/@esbuild node_modules/esbuild \
+           node_modules/typescript
 
 # ---- Generate .plumbus/ ----
 # DO: Generate inside Docker. DO NOT: Copy from host.
@@ -470,11 +517,14 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
 ENTRYPOINT ["./entrypoint.sh"]
 ```
 
+> **Alternative lockfile-pinned `proddeps`:** If you want `proddeps` strictly locked to `pnpm-lock.yaml` instead of `npm install --omit=dev`, use `pnpm deploy --prod --legacy /app/prod` from the `deps` stage and keep a separate CI step that verifies npm peer resolution.
+
 ### Frontend Dockerfile
 
 For the **admin dashboard**, replace `{./frontend}` with `{./frontend-admin}` and bind the dashboard to `FRONTEND_ADMIN_PORT` from the host environment.
 
 ```dockerfile
+# syntax=docker/dockerfile:1.7
 # ==============================================================
 # FRONTEND DOCKERFILE — Reference template
 # Uses pnpm deploy to isolate frontend deps from the monorepo.
@@ -482,7 +532,8 @@ For the **admin dashboard**, replace `{./frontend}` with `{./frontend-admin}` an
 # ==============================================================
 
 FROM node:24-alpine AS base
-RUN corepack enable && corepack prepare pnpm@latest --activate
+RUN corepack enable && corepack prepare pnpm@10.32.0 --activate && \
+    pnpm config set store-dir /pnpm/store
 WORKDIR /app
 
 # ---- Install full workspace (needed for pnpm deploy to resolve deps) ----
@@ -490,7 +541,8 @@ FROM base AS deps
 COPY .npmrc package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY frontend/package.json ./frontend/
 COPY frontend-admin/package.json ./frontend-admin/
-RUN pnpm install
+RUN --mount=type=cache,id=pnpm,target=/pnpm/store \
+    pnpm install --frozen-lockfile
 
 # ---- Deploy + Build ----
 # pnpm deploy creates a self-contained directory with flat node_modules
@@ -500,7 +552,8 @@ COPY frontend/ ./frontend/
 RUN pnpm --filter {./frontend} deploy --legacy /app/deployed
 ENV PATH="/app/deployed/node_modules/.bin:$PATH"
 WORKDIR /app/deployed
-RUN next build
+RUN --mount=type=cache,id=next-cache,target=/app/deployed/.next/cache \
+    next build
 
 # ---- Runner ----
 # Standalone output only — includes server.js + traced node_modules (~30-40 MB).
@@ -573,6 +626,86 @@ docker/
 ```
 
 Set `context: ..` in compose `build:` sections so COPY paths resolve from the project root.
+
+---
+
+## CI Pipeline & E2E Recipe (GitHub Actions)
+
+You can scaffold a starter workflow with `plumbus create <app> --ci` or add `.github/workflows/ci.yml` directly. Key speed and reliability practices for Plumbus apps in CI:
+
+- **Cancel stale runs** with `concurrency: { group: ..., cancel-in-progress: true }`.
+- **Pin pnpm and Node 24** (`pnpm/action-setup` `version: 10.32.0`, `actions/setup-node` `node-version: 24`, `cache: pnpm`) and install with `pnpm install --frozen-lockfile`.
+- **Run `plumbus verify --json`** in the static checks job (fails with exit code `1` on high-severity governance signals in core 0.8.9+).
+- **Chromium-only Playwright + cache + `plumbus e2e --prod`:** In E2E jobs, build Next.js once (`pnpm --filter ./frontend build`), install only Chromium (`npx playwright install --with-deps chromium`, ~300 MB vs ~1 GB for all browsers), cache `~/.cache/ms-playwright`, and run `plumbus e2e --prod` so tests hit `next start` instead of on-demand `next dev` compilation.
+
+```yaml
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.32.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm format:check
+      - run: pnpm typecheck
+      - run: pnpm verify --json
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.32.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
+
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.32.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - uses: actions/cache@v4
+        id: playwright-cache
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+      - if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: npx playwright install --with-deps chromium
+      - if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: npx playwright install-deps chromium
+      - run: pnpm --filter ./frontend build
+      - run: npx plumbus e2e --prod
+```
 
 ---
 

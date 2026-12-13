@@ -157,6 +157,7 @@ Write `eventHandler` capabilities with `trigger: { event: '<name>' }`. Seller ev
 | `payments.transfer.created` / `reversed` | Money sent to a seller / taken back | Seller statements |
 | `payments.payout.paid` / `failed` | A seller payout arrived or failed (`failureCode`) | Tell the seller |
 | `payments.entitlements.updated` | A billing customer's features changed (`features`, `added`, `removed`) | Turn features on or off |
+| `payments.usage.rejected` | The provider rejected usage it had accepted (`aiCostRecordId`, `providerCustomerId`, `code`, `meter`). Platform-level: no tenant | Queue it and resubmit with `aiUsageBridge(...).resubmit` |
 
 Handlers must be idempotent on their ids (events are delivered at least once). Put your own metadata (`lessonId`) on the charge and read it back with `getCharge` or `ctx.data.PaymentCharge`.
 

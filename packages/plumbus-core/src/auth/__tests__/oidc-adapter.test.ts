@@ -138,6 +138,11 @@ describe('createOidcAdapter', () => {
     expect(await adapter.authenticate(`Bearer ${token}`)).toBeNull();
   });
 
+  it('declares the configured audience as verifiesAudience', () => {
+    const adapter = createOidcAdapter({ issuer: ISSUER, audience: AUDIENCE, fetchFn: mockFetch() });
+    expect(adapter.verifiesAudience).toBe(AUDIENCE);
+  });
+
   it('rejects tokens with wrong audience', async () => {
     const adapter = createOidcAdapter({ issuer: ISSUER, audience: AUDIENCE, fetchFn: mockFetch() });
 

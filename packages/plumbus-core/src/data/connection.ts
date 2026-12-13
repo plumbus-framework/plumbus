@@ -17,6 +17,12 @@ export interface PostgresConnectionOptions {
   username: string;
   password: string;
   ssl?: boolean;
+  /** Maximum pool size forwarded from `config.database.poolSize` when `poolEnforce` is true. */
+  max?: number;
+  /** Idle connection timeout in seconds (forwarded from `poolIdleTimeoutSec` when `poolEnforce` is true). */
+  idle_timeout?: number;
+  /** Connection establish timeout in seconds (forwarded from `poolConnectTimeoutSec` when `poolEnforce` is true). */
+  connect_timeout?: number;
 }
 
 /**
@@ -36,6 +42,28 @@ export function postgresConnectionOptions(
   config: DatabaseConfig,
   database: string = config.database,
 ): PostgresConnectionOptions {
+  const enforcePool = config.poolEnforce === true;
+  const poolMax =
+    enforcePool &&
+    typeof config.poolSize === 'number' &&
+    Number.isFinite(config.poolSize) &&
+    config.poolSize > 0
+      ? Math.floor(config.poolSize)
+      : undefined;
+  const idleTimeout =
+    enforcePool &&
+    typeof config.poolIdleTimeoutSec === 'number' &&
+    Number.isFinite(config.poolIdleTimeoutSec) &&
+    config.poolIdleTimeoutSec >= 0
+      ? Math.floor(config.poolIdleTimeoutSec)
+      : undefined;
+  const connectTimeout =
+    enforcePool &&
+    typeof config.poolConnectTimeoutSec === 'number' &&
+    Number.isFinite(config.poolConnectTimeoutSec) &&
+    config.poolConnectTimeoutSec > 0
+      ? Math.floor(config.poolConnectTimeoutSec)
+      : undefined;
   return {
     host: config.host,
     port: config.port,
@@ -43,6 +71,9 @@ export function postgresConnectionOptions(
     username: config.user,
     password: config.password,
     ...(config.ssl === undefined ? {} : { ssl: config.ssl }),
+    ...(poolMax !== undefined ? { max: poolMax } : {}),
+    ...(idleTimeout !== undefined ? { idle_timeout: idleTimeout } : {}),
+    ...(connectTimeout !== undefined ? { connect_timeout: connectTimeout } : {}),
   };
 }
 

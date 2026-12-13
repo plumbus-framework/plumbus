@@ -129,10 +129,13 @@ export function estimateAudioSeconds(audio: STTProviderAudioChunk): number {
   return audio.chunk.byteLength / format.bytesPerSecond;
 }
 
+const RATE_TOKEN_RE = /rate=([0-9]+)/;
+const CHANNELS_TOKEN_RE = /channels=([0-9]+)/;
+
 export function parseAudioFormat(contentType: string | undefined): AudioFormatInfo {
   const normalized = (contentType ?? '').toLowerCase();
-  const sampleRate = parseIntegerToken(normalized, 'rate') ?? 16_000;
-  const channels = parseIntegerToken(normalized, 'channels') ?? 1;
+  const sampleRate = parseIntegerToken(normalized, RATE_TOKEN_RE) ?? 16_000;
+  const channels = parseIntegerToken(normalized, CHANNELS_TOKEN_RE) ?? 1;
 
   if (normalized.includes('pcm')) {
     return {
@@ -163,7 +166,7 @@ export function concatAudioChunks(chunks: readonly Uint8Array[]): Uint8Array {
 }
 
 export function toBase64(data: Uint8Array): string {
-  return Buffer.from(data).toString('base64');
+  return Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('base64');
 }
 
 export function roundMetric(value: number): number {
@@ -203,7 +206,7 @@ export function wrapPcm16AsWav(audio: Uint8Array, contentType: string | undefine
 }
 
 export function toBlobPart(bytes: Uint8Array): Buffer {
-  return Buffer.from(bytes);
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 }
 
 export function toBlob(parts: Array<Uint8Array | ArrayBuffer | Buffer>, type: string): Blob {
@@ -249,8 +252,8 @@ export class Deferred<T> {
   }
 }
 
-function parseIntegerToken(contentType: string, name: string): number | undefined {
-  const match = contentType.match(new RegExp(`${name}=([0-9]+)`));
+function parseIntegerToken(contentType: string, pattern: RegExp): number | undefined {
+  const match = contentType.match(pattern);
   if (!match) return undefined;
   const value = Number.parseInt(match[1] ?? '', 10);
   return Number.isFinite(value) && value > 0 ? value : undefined;

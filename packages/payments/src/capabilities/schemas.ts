@@ -527,6 +527,25 @@ const entitlementsChange = z.object({
   features: z.array(z.string()),
 });
 
+const usageRejectedChange = z.object({
+  kind: z.literal('usage_rejected'),
+  meterId: z.string().nullable(),
+  eventName: z.string().nullable(),
+  windowStart: isoOrNull,
+  windowEnd: isoOrNull,
+  errorCount: z.number().int().min(0),
+  samples: z
+    .array(
+      z.object({
+        identifier: z.string().max(256),
+        code: z.string().max(128),
+        message: z.string().max(2_000),
+        customerId: z.string().max(256).nullable(),
+      }),
+    )
+    .max(1_000),
+});
+
 export const stateChangeSchema = z.discriminatedUnion('kind', [
   merchantChange,
   chargeChange,
@@ -539,6 +558,7 @@ export const stateChangeSchema = z.discriminatedUnion('kind', [
   transferChange,
   payoutChange,
   entitlementsChange,
+  usageRejectedChange,
 ]);
 export type SerializedStateChange = z.infer<typeof stateChangeSchema>;
 
@@ -608,6 +628,21 @@ export function serializeChange(change: ProviderStateChange): SerializedStateCha
         kind: 'entitlements',
         customerId: change.customerId,
         features: [...change.features],
+      };
+    case 'usage_rejected':
+      return {
+        kind: 'usage_rejected',
+        meterId: change.meterId,
+        eventName: change.eventName,
+        windowStart: toIso(change.windowStart),
+        windowEnd: toIso(change.windowEnd),
+        errorCount: change.errorCount,
+        samples: change.samples.map((sample) => ({
+          identifier: sample.identifier.slice(0, 256),
+          code: sample.code.slice(0, 128),
+          message: sample.message.slice(0, 2_000),
+          customerId: sample.customerId,
+        })),
       };
   }
 }

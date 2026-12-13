@@ -5,9 +5,17 @@ import type { DataService, Repository } from '../types/context.js';
 import type { EntityDefinition } from '../types/entity.js';
 import type { AuthContext } from '../types/security.js';
 import { defaultReadCeilingPolicy, type ReadCeilingPolicy } from './read-ceiling.js';
+import { getEncryptedFields } from './field-encryption.js';
 import { createRepository } from './repository.js';
-import { collectMaskedFieldsFromEntities } from './mask-fields.js';
+import { collectMaskedFieldsFromEntities, getMaskedFields } from './mask-fields.js';
 import { generateDrizzleSchema } from './schema-generator.js';
+
+interface RegisteredEntityMeta {
+  entity: EntityDefinition;
+  table: PgTableWithColumns<any>;
+  maskedFields: string[];
+  encryptedFields: string[];
+}
 
 /**
  * EntityRegistry holds all registered entities, their Drizzle schemas,
@@ -17,6 +25,8 @@ import { generateDrizzleSchema } from './schema-generator.js';
 export class EntityRegistry {
   private entities = new Map<string, EntityDefinition>();
   private tables = new Map<string, PgTableWithColumns<any>>();
+  private meta = new Map<string, RegisteredEntityMeta>();
+  private cachedMaskedFieldNames: string[] | null = null;
   private readCeiling: ReadCeilingPolicy = defaultReadCeilingPolicy();
 
   /**
@@ -34,14 +44,23 @@ export class EntityRegistry {
   }
 
   /**
-   * Register an entity definition. Generates and caches its Drizzle schema.
+   * Register an entity definition. Generates and caches its Drizzle schema
+   * plus precomputed masked and encrypted field lists.
    */
   register(entity: EntityDefinition): void {
     if (this.entities.has(entity.name)) {
       throw new Error(`Entity "${entity.name}" is already registered`);
     }
+    const table = generateDrizzleSchema(entity);
     this.entities.set(entity.name, entity);
-    this.tables.set(entity.name, generateDrizzleSchema(entity));
+    this.tables.set(entity.name, table);
+    this.meta.set(entity.name, {
+      entity,
+      table,
+      maskedFields: getMaskedFields(entity),
+      encryptedFields: getEncryptedFields(entity),
+    });
+    this.cachedMaskedFieldNames = null;
   }
 
   /**
@@ -76,7 +95,10 @@ export class EntityRegistry {
 
   /** Unique field names masked in logs across all registered entities. */
   getMaskedFieldNames(): string[] {
-    return collectMaskedFieldsFromEntities(this.getAllEntities());
+    if (!this.cachedMaskedFieldNames) {
+      this.cachedMaskedFieldNames = collectMaskedFieldsFromEntities(this.getAllEntities());
+    }
+    return this.cachedMaskedFieldNames;
   }
 
   /**
@@ -89,6 +111,7 @@ export class EntityRegistry {
   /**
    * Build a DataService — a record of repositories keyed by entity name,
    * each scoped to the given auth context for tenant isolation and audit.
+   * Individual repositories are lazily instantiated on first access per request.
    */
   createDataService(options: {
     db: PostgresJsDatabase;
@@ -101,18 +124,32 @@ export class EntityRegistry {
   }): DataService {
     const dataService: Record<string, Repository> = {};
 
-    for (const [name, entity] of this.entities) {
-      const table = this.tables.get(name);
-      if (!table) continue;
-      dataService[name] = createRepository({
-        entity,
-        table,
-        db: options.db,
-        auth: options.auth,
-        audit: options.audit,
-        bypassTenantScope: options.bypassTenantScope,
-        encryptionKey: options.encryptionKey,
-        readCeiling: this.readCeiling,
+    const readCeiling = this.readCeiling;
+    for (const [name, entry] of this.meta) {
+      Object.defineProperty(dataService, name, {
+        enumerable: true,
+        configurable: true,
+        get() {
+          const repo = createRepository({
+            entity: entry.entity,
+            table: entry.table,
+            db: options.db,
+            auth: options.auth,
+            audit: options.audit,
+            bypassTenantScope: options.bypassTenantScope,
+            encryptionKey: options.encryptionKey,
+            readCeiling,
+            maskedFields: entry.maskedFields,
+            encryptedFields: entry.encryptedFields,
+          });
+          Object.defineProperty(dataService, name, {
+            value: repo,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+          return repo;
+        },
       });
     }
 

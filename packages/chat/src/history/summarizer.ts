@@ -50,13 +50,21 @@ export async function maybeSummarize(
   history: ChatTurnRow[],
   opts?: Partial<ChatHistorySummarizeConfig>,
   sessionStore?: ChatSessionStore,
-  conversation?: { conversationLocale?: string; windowTurns?: number },
+  conversation?:
+    | { conversationLocale?: string; windowTurns?: number; signal?: AbortSignal }
+    | AbortSignal,
 ): Promise<{ summary: string; turnsConsumed: number } | null> {
   if (!opts?.thresholdTurns) return null;
-  const alreadySummarized = Math.min(session.summaryTurnCount ?? 0, history.length);
+  const conversationOpts =
+    conversation && 'aborted' in conversation ? { signal: conversation } : conversation;
+  const signal = conversationOpts?.signal;
+  const rawSummarized = Math.max(0, session.summaryTurnCount ?? 0);
+  // Legacy sessions could have an inflated summaryTurnCount (> history.length);
+  // reset the offset to 0 so summarization resumes and heals summaryTurnCount.
+  const alreadySummarized = rawSummarized > history.length ? 0 : rawSummarized;
   const pending = history.slice(alreadySummarized);
   const stored = session.summaryText ? { summary: session.summaryText, turnsConsumed: 0 } : null;
-  const windowTurns = conversation?.windowTurns;
+  const windowTurns = conversationOpts?.windowTurns;
   const outsideWindow =
     alreadySummarized > 0 && windowTurns !== undefined && pending.length > windowTurns;
   if (pending.length <= opts.thresholdTurns && !outsideWindow) return stored;
@@ -67,7 +75,7 @@ export async function maybeSummarize(
   if (older.length === 0) return stored;
   const locale =
     opts.locale === undefined || opts.locale === 'conversation'
-      ? conversation?.conversationLocale
+      ? conversationOpts?.conversationLocale
       : opts.locale;
   const { data } = await ctx.ai.generateWithUsage({
     prompt: 'chat.summarize.history',
@@ -78,6 +86,7 @@ export async function maybeSummarize(
       }),
       languageInstruction: summaryLanguageInstruction(locale),
     },
+    ...(signal ? { signal } : {}),
     costContext: { serviceArea: 'chat', operationName: `chat.${session.chatName}.summarize` },
   });
 

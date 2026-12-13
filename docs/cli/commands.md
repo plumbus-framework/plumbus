@@ -77,6 +77,7 @@ plumbus create <app-name> [options]
 | `--ai <provider>` | `string` | `openai` | AI provider (`openai`, `anthropic`) |
 | `--compliance <profiles>` | `string` | — | Comma-separated compliance profiles |
 | `--monorepo` | `boolean` | `false` | Scaffold a pnpm-workspace monorepo with backend, frontend, and shared libs |
+| `--ci` | `boolean` | `false` | Scaffold a starter GitHub Actions CI workflow (`.github/workflows/ci.yml`) |
 | `--git` | `boolean` | `false` | Initialize git repository |
 | `--skip-install` | `boolean` | `false` | Skip dependency installation |
 
@@ -543,6 +544,8 @@ Expose MCP-exposed capabilities to AI agents. Requires `exposeAs: ['mcp']` on ca
 
 ```bash
 plumbus mcp serve [--stdio] [--http] [--port <port>] [--host <host>]
+                  [--allowed-host <host>]... [--allowed-origin <origin>]...
+                  [--max-sessions-per-principal <n>]
 plumbus mcp generate
 plumbus mcp list-tools
 ```
@@ -555,6 +558,17 @@ plumbus mcp list-tools
 | `serve --http` | Streamable HTTP on `/mcp`; discovery at `GET /mcp/discovery` |
 | `generate` | Write `mcp-manifest.json` and skill files under `.plumbus/generated/` |
 | `list-tools` | Print MCP tool names and descriptions from current app contracts |
+
+HTTP hardening flags (each also read from an environment variable when the flag is absent; lists are repeatable or comma-separated). All are optional — without them the server behaves as before except that it refuses DNS-rebinding requests from browsers (see below):
+
+| Flag | Environment variable | Meaning |
+|------|----------------------|---------|
+| `--allowed-host <host>` | `PLUMBUS_MCP_ALLOWED_HOSTS` | `Host` values `/mcp`, `/mcp/discovery` and the OAuth metadata routes answer, enforced for every client once set. `host`, `host:port`, or `*.example.com` (any subdomain). Without it, only a same-origin browser request for an unknown name over loopback (the DNS-rebinding attack) is refused; other clients are served on any `Host`. Set it when a same-machine reverse proxy forwards a public `Host` to a browser UI. |
+| `--allowed-origin <origin>` | `PLUMBUS_MCP_ALLOWED_ORIGINS` | Once set, browser `Origin`s other than same-origin and these are refused (including `null`). |
+| `--max-sessions-per-principal <n>` | `PLUMBUS_MCP_MAX_SESSIONS_PER_PRINCIPAL` | Fair share of stateful sessions per principal, applied only when the server is at capacity (default 32). |
+| — | `PLUMBUS_MCP_HOST_CHECK=strict` | Refuse unrecognized `Host` names for every client (read by `@plumbus/mcp` itself). |
+
+These options are read and validated only with `--http`; they never affect stdio. With `--http`, invalid values stop startup, and so does a flag or variable that is set but empty (`PLUMBUS_MCP_ALLOWED_HOSTS=""`) — it is an error, never "unset". If the installed `@plumbus/mcp` predates the guard (no `MCP_REQUEST_GUARD_VERSION` export) and any of these options is given, startup fails with an upgrade hint instead of silently ignoring them; without options it starts and warns that the runtime has no Host/Origin guard. A newer `@plumbus/mcp` reads the `PLUMBUS_MCP_*` variables itself, so they also work with an older CLI. See [MCP transports](../mcp/transports.md#host-and-origin-validation-dns-rebinding).
 
 HTTP auth uses `Authorization: Bearer <token>`. With an agent-map adapter, stdio auth uses `PLUMBUS_MCP_TOKEN`; JWT authentication requires an Authorization header.
 
@@ -1015,6 +1029,7 @@ plumbus e2e [options]
 | `--base-url <url>` | `string` | — | Base URL (skips auto server when set) |
 | `--config <path>` | `string` | auto-detected | Vitest E2E config path |
 | `--skip-server` | `boolean` | `false` | Do not start the frontend dev server |
+| `--prod` | `boolean` | `false` | Run `next start` against a prebuilt `.next` directory instead of `next dev` (recommended in CI) |
 
 Config discovery (first match wins): `frontend/e2e/vitest.config.e2e.ts`, `e2e/vitest.config.e2e.ts`, `vitest.config.e2e.ts`. When the server is started automatically, the runner waits up to 60s and sets `E2E_BASE_URL`.
 

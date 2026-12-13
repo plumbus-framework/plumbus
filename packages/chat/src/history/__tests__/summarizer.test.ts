@@ -1,5 +1,6 @@
 import type { AIService } from '@plumbus/core';
 import { createTestContext, describe, expect, it, mockAI } from '@plumbus/core/testing';
+import { vi } from 'vitest';
 import { defineChat } from '../../define/defineChat.js';
 import { chatSummarizeHistoryPrompt } from '../../prompt/chat-summarize-history.prompt.js';
 import { runChatTurn } from '../../runtime/run-turn.js';
@@ -282,5 +283,134 @@ describe('runChatTurn — summarize disabled', () => {
       // drain
     }
     expect(listed).toBe(0);
+  });
+});
+
+function makeTurn(sessionId: string, ordinal: number): ChatTurnRow {
+  return {
+    id: `t-${ordinal}`,
+    sessionId,
+    ordinal,
+    role: ordinal % 2 === 0 ? 'user' : 'assistant',
+    content: `msg-${ordinal}`,
+    inScope: true,
+    sources: [],
+    tokensIn: 10,
+    tokensOut: 10,
+    costUsd: 0,
+    model: 'm',
+    latencyMs: 1,
+    recordedAt: new Date(),
+    userId: 'u1',
+  };
+}
+
+describe('maybeSummarize incremental history window', () => {
+  it('summarizes only unsummarized turns after summaryTurnCount and does not re-trigger on every turn', async () => {
+    const ctx = createTestContext();
+    const generateSpy = vi.spyOn(ctx.ai, 'generateWithUsage').mockResolvedValue({
+      data: { summary: 'rolling summary' },
+      model: 'test-model',
+      provider: 'test',
+      usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+      cost: 0,
+    } as never);
+
+    const store = createInMemoryChatSessionStore();
+    const createdSession: ChatSessionRow = await store.createSession(ctx, {
+      chatName: 'help',
+      userId: 'u1',
+      audience: 'user',
+      locale: 'en',
+    });
+
+    // 9 turns with threshold 8 -> unsummarized=9 > 8, summarizes older 5 turns (0..4)
+    const turns9 = Array.from({ length: 9 }, (_, i) => makeTurn(createdSession.id, i));
+    const first = await maybeSummarize(ctx, createdSession, turns9, { thresholdTurns: 8 }, store);
+    expect(first).toEqual({ summary: 'rolling summary', turnsConsumed: 5 });
+    expect(generateSpy).toHaveBeenCalledTimes(1);
+
+    // Next turn (10 turns total, 5 already summarized -> only 5 unsummarized <= 8) must NOT re-summarize
+    const updatedSession = await store.loadSession(ctx, createdSession.id);
+    expect(updatedSession).not.toBeNull();
+    if (!updatedSession) throw new Error('expected updatedSession');
+    expect(updatedSession.summaryTurnCount).toBe(5);
+    const turns10 = [...turns9, makeTurn(createdSession.id, 9)];
+    const second = await maybeSummarize(ctx, updatedSession, turns10, { thresholdTurns: 8 }, store);
+    expect(second).toEqual({ summary: 'rolling summary', turnsConsumed: 0 });
+    expect(generateSpy).toHaveBeenCalledTimes(1);
+
+    // Crossing threshold again (5 summarized + 9 new = 14 total) only sends turns 5..9 (not 0..4)
+    const turns14 = Array.from({ length: 14 }, (_, i) => makeTurn(createdSession.id, i));
+    const third = await maybeSummarize(ctx, updatedSession, turns14, { thresholdTurns: 8 }, store);
+    expect(third).toEqual({ summary: 'rolling summary', turnsConsumed: 5 });
+    expect(generateSpy).toHaveBeenCalledTimes(2);
+    const secondCallInput = generateSpy.mock.calls[1]?.[0]?.input as { conversationData: string };
+    expect(secondCallInput.conversationData).not.toContain('msg-0');
+    expect(secondCallInput.conversationData).toContain('msg-5');
+  });
+
+  it('heals legacy sessions whose inflated summaryTurnCount exceeds history length', async () => {
+    const ctx = createTestContext();
+    vi.spyOn(ctx.ai, 'generateWithUsage').mockResolvedValue({
+      data: { summary: 'healed summary' },
+      model: 'test-model',
+      provider: 'test',
+      usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+      cost: 0,
+    } as never);
+
+    const store = createInMemoryChatSessionStore();
+    const createdSession = await store.createSession(ctx, {
+      chatName: 'help',
+      userId: 'u1',
+      audience: 'user',
+      locale: 'en',
+    });
+    // Simulate legacy inflated counter > history.length
+    await store.updateSessionSummary(ctx, createdSession.id, 'old summary', 99);
+    const inflated = await store.loadSession(ctx, createdSession.id);
+    expect(inflated?.summaryTurnCount).toBe(99);
+    if (!inflated) throw new Error('expected inflated session');
+
+    const turns9 = Array.from({ length: 9 }, (_, i) => makeTurn(createdSession.id, i));
+    const res = await maybeSummarize(ctx, inflated, turns9, { thresholdTurns: 8 }, store);
+    expect(res).toEqual({ summary: 'healed summary', turnsConsumed: 5 });
+
+    const healed = await store.loadSession(ctx, createdSession.id);
+    expect(healed?.summaryTurnCount).toBe(5);
+  });
+
+  it('forwards AbortSignal to generateWithUsage via options or bare signal argument', async () => {
+    const ctx = createTestContext();
+    const generateSpy = vi.spyOn(ctx.ai, 'generateWithUsage').mockResolvedValue({
+      data: { summary: 'sig summary' },
+      model: 'test-model',
+      provider: 'test',
+      usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+      cost: 0,
+    } as never);
+
+    const controller = new AbortController();
+    const store = createInMemoryChatSessionStore({ sessions: [session()] });
+    await maybeSummarize(
+      ctx,
+      session(),
+      turns(10),
+      { strategy: 'rolling', thresholdTurns: 6 },
+      store,
+      controller.signal,
+    );
+    expect(generateSpy.mock.calls[0]?.[0]?.signal).toBe(controller.signal);
+
+    await maybeSummarize(
+      ctx,
+      session(),
+      turns(10),
+      { strategy: 'rolling', thresholdTurns: 6 },
+      store,
+      { conversationLocale: 'he', signal: controller.signal },
+    );
+    expect(generateSpy.mock.calls[1]?.[0]?.signal).toBe(controller.signal);
   });
 });

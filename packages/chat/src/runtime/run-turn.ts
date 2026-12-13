@@ -1,12 +1,12 @@
 import type { CapabilityContract, ChatMessage, ExecutionContext } from '@plumbus/core';
 import { trimContextToBudget } from '../budget/context-budget.js';
 import { checkBudgetPreflight } from '../budget/enforcer.js';
-import { withTurnTimeout } from '../budget/timeout.js';
+import { createTurnTimeout, type TurnTimeoutHandle } from '../budget/timeout.js';
 import { resolveContextSources } from '../context/resolver.js';
 import type { TraceRecorder } from '../eval/trace.js';
 import { chatRefusalRecordedEvent, chatTurnCompletedEvent } from '../events/chat-events.js';
 import { maybeSummarize } from '../history/summarizer.js';
-import { loadHistoryWindow } from '../history/window.js';
+import { loadHistoryWindow, selectHistoryWindow } from '../history/window.js';
 import { runBehavioralPostGuard } from '../policy/behavioral-guard.js';
 import { buildNormalizedPending } from '../policy/pending-action-factory.js';
 import { compilePolicy } from '../policy/registry.js';
@@ -224,6 +224,7 @@ export async function* runChatTurn(
     const chat = args.chatDefinition;
     const persistence = chat.persistence?.messageContent ?? 'server';
     const saveToDb = chat.persistence?.saveToDb ?? true;
+    let turnTimeout: TurnTimeoutHandle | undefined;
 
     try {
       // In ephemeral mode (`saveToDb: false`) there's no chat_session row to
@@ -340,7 +341,8 @@ export async function* runChatTurn(
       // Agent orchestration: the thread the final answer was written on (for a regeneration).
       let agentThread: ChatMessage[] | undefined;
       const { preTurnGuards, postTurnGuards } = compilePolicy(policy);
-      const timeoutSignal = AbortSignal.timeout(
+      turnTimeout = createTurnTimeout(
+        args.signal,
         (chat.budget?.timeout?.perTurnSeconds ?? 120) * 1000,
       );
       const turnCtx = {
@@ -350,7 +352,7 @@ export async function* runChatTurn(
         tenantId: session.tenantId,
         audience: args.audience,
         locale: args.locale,
-        signal: args.signal ? AbortSignal.any([args.signal, timeoutSignal]) : timeoutSignal,
+        signal: turnTimeout.signal,
         traceId: turnId,
         contextTokenBudget: chat.budget?.contextTokens,
         userMessage: args.userMessage,
@@ -413,43 +415,53 @@ export async function* runChatTurn(
         resolved = { ...trimmed, sourceRefs: resolvedRaw.sourceRefs };
       }
 
-      // Turns sent verbatim from the store; the summary must cover everything before them.
-      const storedWindowTurns =
-        args.trustedHistory === undefined && persistence === 'server'
-          ? (chat.history?.includeLastTurns ?? 8)
-          : undefined;
-      const historyMessages =
-        args.trustedHistory ??
-        (persistence === 'client'
-          ? capClientHistory(args.clientHistory)
-          : await loadHistoryWindow(
-              ctx,
-              args.sessionId,
-              storedWindowTurns ?? 8,
-              persistence,
-              opts?.sessionStore,
-            ));
-
+      const includeLastTurns = chat.history?.includeLastTurns ?? 8;
       // Summarizer reads chat_turn rows. Ephemeral mode has none — skip. A chat
-      // without a summarize threshold (the default) reads no turns for it.
+      // without a summarize threshold (or with summarize: false) reads no turns for it.
       const summarizeConfig = chat.history?.summarize || undefined;
+      const summarizationEnabled = Boolean(saveToDb && summarizeConfig?.thresholdTurns);
+
+      const allTurns = summarizationEnabled
+        ? await sessionStore.listTurns(ctx, args.sessionId)
+        : undefined;
       const summaryResult =
-        saveToDb && summarizeConfig?.thresholdTurns
-          ? await maybeSummarize(
-              ctx,
-              session,
-              await sessionStore.listTurns(ctx, args.sessionId),
-              summarizeConfig,
-              opts?.sessionStore,
-              {
-                conversationLocale:
-                  policy.reply?.locale && policy.reply.locale !== 'auto'
-                    ? policy.reply.locale
-                    : (session.locale ?? args.locale),
-                windowTurns: storedWindowTurns,
-              },
-            )
+        allTurns && summarizeConfig?.thresholdTurns
+          ? await maybeSummarize(ctx, session, allTurns, summarizeConfig, opts?.sessionStore, {
+              conversationLocale:
+                policy.reply?.locale && policy.reply.locale !== 'auto'
+                  ? policy.reply.locale
+                  : (session.locale ?? args.locale),
+              signal: turnCtx.signal,
+            })
           : null;
+
+      let historyMessages: Awaited<ReturnType<typeof loadHistoryWindow>>;
+      if (args.trustedHistory) {
+        historyMessages = args.trustedHistory;
+      } else if (persistence === 'client') {
+        historyMessages = capClientHistory(args.clientHistory);
+      } else if (allTurns) {
+        const rawSummarized = Math.max(0, session.summaryTurnCount ?? 0);
+        const alreadySummarized = rawSummarized > allTurns.length ? 0 : rawSummarized;
+        const effectiveSummaryTurnCount = summaryResult
+          ? alreadySummarized + summaryResult.turnsConsumed
+          : alreadySummarized;
+        // Once a summary exists, cover every turn newer than the summary so
+        // turns between re-summarizations never drop out of model context.
+        const windowSize =
+          effectiveSummaryTurnCount > 0
+            ? Math.max(includeLastTurns, Math.max(0, allTurns.length - effectiveSummaryTurnCount))
+            : includeLastTurns;
+        historyMessages = selectHistoryWindow(allTurns, windowSize);
+      } else {
+        historyMessages = await loadHistoryWindow(
+          ctx,
+          args.sessionId,
+          includeLastTurns,
+          persistence,
+          opts?.sessionStore,
+        );
+      }
 
       const systemPrompt = buildSystemPrompt({
         chatInstructions: (chat.instructions ?? []).join('\n'),
@@ -459,7 +471,7 @@ export async function* runChatTurn(
         scopeDescription: policy.scope?.description,
         resolvedContext: resolved,
         allowedSourceHandles: [...(guardState.resolvedSources ?? [])],
-        summary: summaryResult?.summary,
+        summary: summaryResult?.summary ?? session.summaryText ?? undefined,
       });
       trace?.recordPrompt(systemPrompt);
 
@@ -836,10 +848,7 @@ export async function* runChatTurn(
               prompt: promptName,
               input: userPayload,
               messages: [...threadMessages, { role: 'user', content: args.userMessage }],
-              signal: withTurnTimeout(
-                turnCtx.signal,
-                (chat.budget?.timeout?.perTurnSeconds ?? 120) * 1000,
-              ),
+              signal: turnCtx.signal,
               costContext: { serviceArea: 'chat', operationName: `chat.${chat.name}` },
             });
 
@@ -866,7 +875,10 @@ export async function* runChatTurn(
             if (chunk.cost != null) cost = chunk.cost;
           }
         }
-      } catch {
+      } catch (err) {
+        if (turnCtx.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+          throw err;
+        }
         // Stream threw — fall through to non-stream generate below.
       }
       if (streamCompleted && streamedData !== undefined) {
@@ -881,6 +893,7 @@ export async function* runChatTurn(
         const gen = await ctx.ai.generateWithUsage({
           prompt: promptName,
           input: userPayload,
+          signal: turnCtx.signal,
           costContext: { serviceArea: 'chat', operationName: `chat.${chat.name}` },
         });
         modelOutput = chatModelOutputOf(chat, gen.data);
@@ -1263,10 +1276,7 @@ export async function* runChatTurn(
               prompt: promptName,
               input: userPayload,
               messages,
-              signal: withTurnTimeout(
-                turnCtx.signal,
-                (chat.budget?.timeout?.perTurnSeconds ?? 120) * 1000,
-              ),
+              signal: turnCtx.signal,
               costContext,
             })) {
               if (chunk.type !== 'done') continue;
@@ -1279,7 +1289,10 @@ export async function* runChatTurn(
               callProvider = chunk.provider ?? undefined;
               if (chunk.cost != null) callCost = chunk.cost;
             }
-          } catch {
+          } catch (err) {
+            if (turnCtx.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+              throw err;
+            }
             // Stream threw — fall through to the non-stream call, as for the first draft.
           }
           if (!done) {
@@ -1480,6 +1493,7 @@ export async function* runChatTurn(
       const message = clientSafeErrorMessage(ctx, err, 'turn');
       emit({ type: 'turn.failed', code: 'chat.turn_error', message });
     } finally {
+      turnTimeout?.dispose();
       emitter.end();
     }
   })();

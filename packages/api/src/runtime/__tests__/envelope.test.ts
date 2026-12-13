@@ -46,3 +46,18 @@ describe('mapCoreError', () => {
     expect(status).toBe(418);
   });
 });
+
+describe('mapCoreError — idempotency', () => {
+  it('maps idempotency_conflict to 409 and unauthorized to 401', () => {
+    const conflict = mapCoreError(
+      { code: 'idempotency_conflict', message: 'Idempotency key reused with different input' },
+      'r1',
+      'v1',
+    );
+    expect(conflict.status).toBe(409);
+    expect(conflict.body.error.code).toBe('idempotency_conflict');
+    const unauthorized = mapCoreError({ code: 'unauthorized', message: 'no' }, 'r1', 'v1');
+    expect(unauthorized.status).toBe(401);
+    expect(unauthorized.body.error.code).toBe('unauthenticated');
+  });
+});

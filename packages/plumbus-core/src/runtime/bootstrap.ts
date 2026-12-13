@@ -12,6 +12,7 @@ import { createProviderAdapter } from '../ai/provider.js';
 import { buildAISecurityConfig } from '../ai/security.js';
 import type { DiscoveredResources, DiscoverResourcesOptions } from '../cli/discover.js';
 export type { DiscoverResourcesOptions, StrictDiscoveryDirectory } from '../cli/discover.js';
+import type { IdempotencyStoreExtension } from './idempotency-store-extension.js';
 import type { EntityRegistry } from '../data/registry.js';
 import { getCanonicalCapabilityName } from '../execution/canonical-name.js';
 import { executeCapability } from '../execution/capability-executor.js';
@@ -24,7 +25,7 @@ import { evaluateFlowCondition } from '../flows/evaluate-condition.js';
 import type { StepExecutorDeps } from '../flows/step-executor.js';
 import type { ServerConfig } from '../server/bootstrap.js';
 import { wrapAIServiceWithDynamicOverrides } from '../server/bootstrap.js';
-import type { PlumbusConfig } from '../types/config.js';
+import type { McpServerIdentityConfig, PlumbusConfig } from '../types/config.js';
 import type { AICostContext, AIService } from '../types/context.js';
 import type { EntityDefinition } from '../types/entity.js';
 import { CapabilityKind } from '../types/enums.js';
@@ -282,7 +283,6 @@ export type ServerExtensions = Pick<
   | 'resolveTenantRef'
   | 'requestDataPlane'
   | 'frameworkSchema'
-  | 'idempotencyStore'
 > & {
   onFlowError?: WorkerPoolConfig['onFlowError'];
   /**
@@ -330,4 +330,19 @@ export type ServerExtensions = Pick<
    * HTTP server or the worker pool starts. A throw stops startup.
    */
   onBoot?: OnBootHook;
+  /**
+   * `idempotencyStore` export of app/server.ts: a store, or a factory receiving the app
+   * database (e.g. `(db) => createPostgresIdempotencyStore(db)`).
+   */
+  idempotencyStore?: IdempotencyStoreExtension;
+  /**
+   * `mcpServer` export of app/server.ts: MCP server identity (name, version, title,
+   * websiteUrl, icons, instructions) used by `plumbus mcp serve`.
+   */
+  mcpServer?: McpServerIdentityConfig;
 };
+
+export {
+  type IdempotencyStoreExtension,
+  resolveIdempotencyStoreExtension,
+} from './idempotency-store-extension.js';

@@ -7,6 +7,7 @@ import {
 import type {
   ApiExposureConfig,
   CapabilityContract,
+  CapabilityIdempotencyPolicy,
   McpExposureConfig,
 } from '../types/capability.js';
 import type { ExecutionContext } from '../types/context.js';
@@ -15,6 +16,8 @@ import { deepFreeze } from '../types/deep-freeze.js';
 import { isMcpExposed } from '../mcp/exposure.js';
 import { isStreamedBodySchema } from '../api/streamed-body.js';
 import { streamedUploadFieldsOf } from '../api/streamed-upload.js';
+import { parseIdempotencyTtl } from '../idempotency/store.js';
+import { MCP_TOOL_NAME_PATTERN } from '../mcp/tool-name.js';
 import type { AccessPolicy } from '../types/security.js';
 import { isActionRiskTier, isProhibitedRiskTier } from '../approvals/action-risk.js';
 import type { ActionRiskTier } from '../approvals/action-risk.js';
@@ -68,6 +71,8 @@ interface DefineCapabilityInput<TInput extends z.ZodTypeAny, TOutput extends z.Z
   mcp?: McpExposureConfig;
   api?: ApiExposureConfig;
   trigger?: { event: string; versionConstraint?: string; retry?: RetryPolicy };
+  /** Safe-retry policy (`action` / `job` only). See docs/core-concepts/idempotency.md. */
+  idempotency?: CapabilityIdempotencyPolicy;
   /**
    * When `false`, opts out of transactional outbox for this capability. `'lazy'` / `'eager'`
    * keep it and choose when the transaction opens (see `CapabilityContract.transactional`).
@@ -84,11 +89,30 @@ interface DefineCapabilityInput<TInput extends z.ZodTypeAny, TOutput extends z.Z
   handler: (ctx: ExecutionContext, input: z.infer<TInput>) => Promise<z.infer<TOutput>>;
 }
 
+const McpToolAnnotationHintsSchema = z
+  .object({
+    title: z.string().min(1).optional(),
+    readOnlyHint: z.boolean().optional(),
+    destructiveHint: z.boolean().optional(),
+    idempotentHint: z.boolean().optional(),
+    openWorldHint: z.boolean().optional(),
+  })
+  .strict();
+
 const McpExposureConfigSchema = z
   .object({
     description: z.string().optional(),
     dangerous: z.boolean().optional(),
     agentTags: z.array(z.string()).optional(),
+    name: z
+      .string()
+      .regex(
+        MCP_TOOL_NAME_PATTERN,
+        'mcp.name must be 1-128 characters of letters, digits, "_", "-" or "."',
+      )
+      .optional(),
+    title: z.string().min(1).optional(),
+    annotations: McpToolAnnotationHintsSchema.optional(),
   })
   .strict();
 
@@ -146,6 +170,44 @@ const ApiExposureConfigSchema = z
   })
   .strict();
 
+const IdempotencyPolicySchema = z
+  .object({
+    mode: z.enum(['required', 'optional']),
+    ttl: z
+      .string()
+      .refine((ttl) => {
+        const ms = parseIdempotencyTtl(ttl);
+        return ms !== undefined && ms > 0;
+      }, 'ttl must be a positive duration such as 30s, 15m, 24h or 7d')
+      .optional(),
+  })
+  .strict();
+
+const IDEMPOTENT_KINDS: readonly CapabilityKind[] = ['action', 'job'];
+
+function validateIdempotencyPolicy(
+  config: DefineCapabilityInput<z.ZodTypeAny, z.ZodTypeAny>,
+): void {
+  if (config.idempotency === undefined) {
+    return;
+  }
+  if (!IDEMPOTENT_KINDS.includes(config.kind)) {
+    throwDefineValidationError(
+      `Capability "${config.name}": idempotency is only valid for action and job capabilities`,
+      { field: 'idempotency' },
+    );
+  }
+  const result = IdempotencyPolicySchema.safeParse(config.idempotency);
+  if (!result.success) {
+    throwDefineValidationError(
+      `Capability "${config.name}": invalid idempotency policy (${result.error.issues
+        .map((issue) => issue.message)
+        .join('; ')})`,
+      { field: 'idempotency' },
+    );
+  }
+}
+
 function isApiExposedDraft(config: DefineCapabilityInput<z.ZodTypeAny, z.ZodTypeAny>): boolean {
   return config.exposeAs?.includes('api') ?? false;
 }
@@ -193,9 +255,15 @@ function validateMcpExposure(config: DefineCapabilityInput<z.ZodTypeAny, z.ZodTy
   if (config.mcp !== undefined) {
     const mcpResult = McpExposureConfigSchema.safeParse(config.mcp);
     if (!mcpResult.success) {
-      throwDefineValidationError(`Capability "${config.name}": invalid mcp config`, {
-        field: 'mcp',
-      });
+      const first = mcpResult.error.issues[0];
+      const field =
+        first !== undefined && first.path.length > 0 ? `mcp.${first.path.join('.')}` : 'mcp';
+      throwDefineValidationError(
+        `Capability "${config.name}": invalid mcp config (${mcpResult.error.issues
+          .map((issue) => issue.message)
+          .join('; ')})`,
+        { field },
+      );
     }
   }
 }
@@ -275,6 +343,7 @@ export function defineCapability<TInput extends z.ZodTypeAny, TOutput extends z.
 
   validateMcpExposure(config as unknown as DefineCapabilityInput<z.ZodTypeAny, z.ZodTypeAny>);
   validateApiExposure(config as unknown as DefineCapabilityInput<z.ZodTypeAny, z.ZodTypeAny>);
+  validateIdempotencyPolicy(config as unknown as DefineCapabilityInput<z.ZodTypeAny, z.ZodTypeAny>);
 
   if (config.trigger?.retry)
     resolveRetryPolicy(config.trigger.retry, {

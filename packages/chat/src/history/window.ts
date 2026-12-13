@@ -2,6 +2,20 @@ import type { ExecutionContext } from '@plumbus/core';
 import { resolveChatSessionStore, type ChatSessionStore } from '../session/session-store.js';
 import type { ChatMessage } from '../types/session.js';
 
+export function selectHistoryWindow(
+  rows: ReadonlyArray<{ role: string; content: string }>,
+  limit: number,
+): ChatMessage[] {
+  if (limit <= 0) return [];
+  return rows
+    .slice(-limit)
+    .filter((r) => r.content.length > 0)
+    .map((r) => ({
+      role: r.role as ChatMessage['role'],
+      content: r.content,
+    }));
+}
+
 export async function loadHistoryWindow(
   ctx: ExecutionContext,
   sessionId: string,
@@ -14,10 +28,5 @@ export async function loadHistoryWindow(
   const rows = await resolveChatSessionStore(sessionStore).listTurns(ctx, sessionId, {
     limit: includeLastTurns,
   });
-  return rows
-    .filter((r: { content: string }) => r.content.length > 0)
-    .map((r: { role: string; content: string }) => ({
-      role: r.role as ChatMessage['role'],
-      content: r.content,
-    }));
+  return selectHistoryWindow(rows, includeLastTurns);
 }

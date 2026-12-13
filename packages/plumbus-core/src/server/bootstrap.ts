@@ -1,5 +1,5 @@
 import type { DecisionRuntimeConfig } from '@plumbus/ai-decision/types';
-import type { IdempotencyStore } from '../api/idempotency.js';
+import type { IdempotencyStore as ApiIdempotencyStore } from '../api/idempotency.js';
 import type { ProcessErrorClassifier, ProcessErrorHook } from '../runtime/process-errors.js';
 import type { AIReasoningConfig, ReasoningEffort } from '../types/prompt.js';
 
@@ -29,6 +29,10 @@ import { createJwtAdapter } from '../auth/adapter.js';
 import type { CredentialCatalog } from '../credentials/catalog.js';
 import { resolveEncryptionKey } from '../data/field-encryption.js';
 import { readCeilingPolicyFromConfig } from '../data/read-ceiling.js';
+import {
+  type IdempotencyStore as CoreIdempotencyStore,
+  isInMemoryIdempotencyStore,
+} from '../idempotency/index.js';
 import type { EntityRegistry } from '../data/registry.js';
 import { FRAMEWORK_SCHEMA, resolveFrameworkSchema } from '../data/schema-generator.js';
 import { logHookError } from '../errors/hook-log.js';
@@ -176,10 +180,14 @@ export interface ServerConfig {
   /** Jobs queue for async kind: 'job' capabilities (when API wires jobQueue). */
   jobQueue?: EventQueue;
   /**
-   * Store for `api.idempotency` claims on the `/api` surface. Unset: one in-memory store per
-   * server (per process); supply a shared store for replay protection across instances.
+   * Store for `api.idempotency` claims on the `/api` surface and
+   * `ctx.capabilities.invoke(name, input, { idempotencyKey })` in request handlers
+   * (e.g. `createPostgresIdempotencyStore(db)` or `createDatabaseIdempotencyStore(...)`).
+   * Unset: one in-memory store per server for `/api` claims, and nested idempotent calls
+   * throw `IdempotencyConfigError`. Pass the same store to `registerApiRoutes` and the MCP
+   * server so a key is honored across transports.
    */
-  idempotencyStore?: IdempotencyStore;
+  idempotencyStore?: ApiIdempotencyStore | CoreIdempotencyStore;
   /** Expose Prometheus metrics at GET /metrics (colocated role=all deployments). */
   metrics?: PlumbusMetrics;
   /** Called after all capability routes are registered. Use to add custom routes (e.g. streaming). */
@@ -706,6 +714,9 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
         config: config as unknown as Record<string, unknown>,
         translations: createTranslationService(translationRegistry, locale),
         invocationEmitScope,
+        ...(serverConfig.idempotencyStore
+          ? { idempotencyStore: serverConfig.idempotencyStore as CoreIdempotencyStore }
+          : {}),
         ...capRuntime,
         ...hostApprovalRuntimeExtras(serverConfig),
         ...(artifacts ? { artifacts } : {}),
@@ -774,7 +785,9 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
     onCapabilityError: serverConfig.onCapabilityError,
     onTelemetrySpan: serverConfig.onTelemetrySpan,
     jobQueue: serverConfig.jobQueue,
-    ...(serverConfig.idempotencyStore ? { idempotencyStore: serverConfig.idempotencyStore } : {}),
+    ...(serverConfig.idempotencyStore
+      ? { idempotencyStore: serverConfig.idempotencyStore as ApiIdempotencyStore }
+      : {}),
     ...(exposeRequestIds ? { requestIds: { expose: true } } : {}),
   };
 
@@ -782,7 +795,10 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
   // copy: fine for development, wrong for any deployment that runs (or replaces) copies.
   if (
     (config.environment === 'production' || config.environment === 'staging') &&
-    (!serverConfig.idempotencyStore || serverConfig.idempotencyStore.kind === 'memory') &&
+    (!serverConfig.idempotencyStore ||
+      ('kind' in serverConfig.idempotencyStore &&
+        serverConfig.idempotencyStore.kind === 'memory') ||
+      isInMemoryIdempotencyStore(serverConfig.idempotencyStore as CoreIdempotencyStore)) &&
     capabilities.getAll().some((capability) => capability.api?.idempotency?.required === true)
   ) {
     logger.warn(

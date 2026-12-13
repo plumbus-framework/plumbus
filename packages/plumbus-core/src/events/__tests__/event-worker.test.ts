@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
+import { DeliveryAbandonedError, LeaseLostError } from '../../errors/index.js';
 import type { EventEnvelope } from '../../types/event.js';
 import { ConsumerRegistry } from '../consumer-registry.js';
+import { createIdempotencyService } from '../idempotency.js';
 import { createInMemoryQueue } from '../queue.js';
 import { createEventWorker } from '../worker.js';
 
@@ -294,5 +296,174 @@ describe('EventWorker', () => {
     await worker.deliver(makeEnvelope({ eventType: 'unknown.event' }));
     expect(db._deadLetterRows).toEqual([]);
     expect(idemp.markProcessed).not.toHaveBeenCalled();
+  });
+
+  it('aborts retry backoff promptly when stop() is called', async () => {
+    const queue = createInMemoryQueue();
+    const consumers = new ConsumerRegistry();
+    let attempts = 0;
+    consumers.register({
+      id: 'slow-retry',
+      eventTypes: ['order.created'],
+      retry: { maxAttempts: 3, backoff: 'fixed', baseDelayMs: 60_000, maxDelayMs: 60_000 },
+      handler: async () => {
+        attempts++;
+        throw new Error('transient');
+      },
+    });
+
+    const worker = createEventWorker({
+      db: mockDb(),
+      queue,
+      consumers,
+      idempotency: mockIdempotency(),
+    });
+    worker.start();
+
+    const start = Date.now();
+    const delivery = worker.deliver(makeEnvelope());
+    // Wait a tick for the first attempt to fail and enter backoff sleep.
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    worker.stop();
+
+    await expect(delivery).rejects.toThrow(/transient/i);
+    expect(attempts).toBe(1);
+    expect(Date.now() - start).toBeLessThan(2000);
+  });
+
+  it('createIdempotencyService.markProcessed inserts without ON CONFLICT and ignores 23505 duplicates', async () => {
+    const plainDb = {
+      insert: vi.fn().mockReturnValue({
+        values: vi.fn().mockResolvedValue(undefined),
+      }),
+    } as any;
+    const svc = createIdempotencyService(plainDb);
+    await expect(svc.markProcessed('evt-1', 'c1')).resolves.toBeUndefined();
+
+    const dupErr = Object.assign(new Error('duplicate key'), { code: '23505' });
+    const dupDb = {
+      insert: vi.fn().mockReturnValue({
+        values: vi.fn().mockRejectedValue(dupErr),
+      }),
+    } as any;
+    await expect(
+      createIdempotencyService(dupDb).markProcessed('evt-1', 'c1'),
+    ).resolves.toBeUndefined();
+
+    const otherErr = Object.assign(new Error('connection reset'), { code: '08006' });
+    const errDb = {
+      insert: vi.fn().mockReturnValue({
+        values: vi.fn().mockRejectedValue(otherErr),
+      }),
+    } as any;
+    await expect(createIdempotencyService(errDb).markProcessed('evt-1', 'c1')).rejects.toThrow(
+      'connection reset',
+    );
+  });
+});
+
+describe('EventWorker — abandonment at worker shutdown', () => {
+  function setup(
+    handler: (env: EventEnvelope, delivery?: { signal: AbortSignal }) => Promise<void>,
+  ) {
+    const consumers = new ConsumerRegistry();
+    consumers.register({ id: 'c1', eventTypes: ['order.created'], handler, maxRetries: 3 });
+    const idempotency = mockIdempotency();
+    const db = mockDb();
+    const audit = { record: vi.fn(async () => {}) };
+    const worker = createEventWorker({
+      db,
+      queue: createInMemoryQueue(),
+      consumers,
+      idempotency,
+      audit: audit as any,
+      retryBackoffBaseMs: 1,
+    });
+    return { worker, idempotency, db, audit };
+  }
+
+  it('a non-cooperative handler: the delivery settles at once, unacknowledged, and its late success is discarded', async () => {
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    let observed: AbortSignal | undefined;
+    let started!: () => void;
+    const running = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const { worker, idempotency, db, audit } = setup(async (_env, delivery) => {
+      observed = delivery?.signal;
+      started();
+      await gate; // ignores the signal
+    });
+
+    const outcome = worker.deliver(makeEnvelope()).then(
+      () => 'resolved' as const,
+      (err: unknown) => err,
+    );
+    await running;
+    expect(worker.inFlight()).toHaveLength(1);
+    const auditCalls = audit.record.mock.calls.length;
+
+    expect(worker.abandonActive()).toEqual(['evt-1']);
+    const err = await outcome; // settles without waiting for the handler
+    expect(err).toBeInstanceOf(DeliveryAbandonedError);
+    expect(err).toBeInstanceOf(LeaseLostError);
+    expect(observed?.aborted).toBe(true);
+    expect(observed?.reason).toBeInstanceOf(DeliveryAbandonedError);
+
+    finish();
+    await Promise.all(worker.inFlight());
+    expect(worker.inFlight()).toHaveLength(0);
+    expect(idempotency.markProcessed).not.toHaveBeenCalled();
+    expect(db.insert).not.toHaveBeenCalled(); // no dead letter
+    expect(audit.record.mock.calls.length).toBe(auditCalls); // no delivered audit
+  });
+
+  it('a handler that fails after abandonment is neither retried nor dead-lettered', async () => {
+    let fail!: (err: Error) => void;
+    const handler = vi.fn(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          fail = reject;
+        }),
+    );
+    const { worker, idempotency, db } = setup(handler);
+    const outcome = worker.deliver(makeEnvelope()).catch((err: unknown) => err);
+    await vi.waitFor(() => expect(handler).toHaveBeenCalledTimes(1));
+    worker.abandonActive();
+    expect(await outcome).toBeInstanceOf(DeliveryAbandonedError);
+    fail(new Error('downstream closed'));
+    await Promise.all(worker.inFlight());
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(idempotency.markProcessed).not.toHaveBeenCalled();
+    expect(db.insert).not.toHaveBeenCalled();
+  });
+
+  it('a cooperative handler sees the abort and unwinds', async () => {
+    const { worker, idempotency } = setup(
+      (_env, delivery) =>
+        new Promise<void>((_resolve, reject) => {
+          delivery?.signal.addEventListener('abort', () => reject(delivery.signal.reason), {
+            once: true,
+          });
+        }),
+    );
+    const outcome = worker.deliver(makeEnvelope()).catch((err: unknown) => err);
+    await vi.waitFor(() => expect(worker.inFlight()).toHaveLength(1));
+    worker.abandonActive();
+    expect(await outcome).toBeInstanceOf(DeliveryAbandonedError);
+    await Promise.all(worker.inFlight());
+    expect(idempotency.markProcessed).not.toHaveBeenCalled();
+  });
+
+  it('abandons nothing when idle, and finished deliveries are not tracked', async () => {
+    const { worker, idempotency } = setup(async () => {});
+    await worker.deliver(makeEnvelope());
+    expect(idempotency.markProcessed).toHaveBeenCalledTimes(1);
+    await Promise.all(worker.inFlight());
+    expect(worker.inFlight()).toHaveLength(0);
+    expect(worker.abandonActive()).toEqual([]);
   });
 });

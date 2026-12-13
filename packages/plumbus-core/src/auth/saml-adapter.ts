@@ -5,11 +5,22 @@ import type { AuthAdapter } from './adapter.js';
 
 const require = createRequire(import.meta.url);
 
-function loadXmlDependencies() {
+interface CachedXmlDependencies {
+  DOMParser: typeof import('@xmldom/xmldom')['DOMParser'];
+  SignedXml: typeof import('xml-crypto')['SignedXml'];
+  xpath: typeof import('xpath');
+  parser: InstanceType<typeof import('@xmldom/xmldom')['DOMParser']>;
+}
+
+let cachedXmlDeps: CachedXmlDependencies | undefined;
+
+function loadXmlDependencies(): CachedXmlDependencies {
+  if (cachedXmlDeps) return cachedXmlDeps;
   const { DOMParser } = require('@xmldom/xmldom') as typeof import('@xmldom/xmldom');
   const { SignedXml } = require('xml-crypto') as typeof import('xml-crypto');
   const xpath = require('xpath') as typeof import('xpath');
-  return { DOMParser, SignedXml, xpath };
+  cachedXmlDeps = { DOMParser, SignedXml, xpath, parser: new DOMParser() };
+  return cachedXmlDeps;
 }
 
 // ── SAML Adapter ──
@@ -84,61 +95,43 @@ export function createSamlAdapter(config: SamlAdapterConfig): AuthAdapter & {
   const recipient = config.recipient ?? config.audience;
 
   function parseAssertion(xml: string, expectedRequestId?: string): SamlAuthResult | null {
-    let verifiedAssertion: XmlDocument | null;
+    let verified: { assertion: XmlElement; rawDoc: XmlDocument } | null;
     try {
-      verifiedAssertion = verifySignedAssertion(xml, config.idpCertificate);
+      verified = verifySignedAssertion(xml, config.idpCertificate);
     } catch {
       return null;
     }
-    if (!verifiedAssertion) return null;
-    const { DOMParser, xpath } = loadXmlDependencies();
+    if (!verified) return null;
+    // Every check below reads the validated assertion element's own children, never the
+    // whole document, so content nested elsewhere (Advice, a foreign wrapper) cannot stand
+    // in for the assertion's Issuer, Conditions, Subject or attributes.
+    const { assertion, rawDoc } = verified;
 
-    const issuer = readElementText(verifiedAssertion, 'Issuer');
+    const issuer = childElements(assertion, 'Issuer')[0]?.textContent?.trim();
     if (!issuer || issuer !== config.issuer) return null;
 
-    if (!validateConditions(verifiedAssertion, config.audience)) return null;
+    const conditions = validateConditions(assertion, config.audience);
+    if (!conditions) return null;
     if (!expectedRequestId && !config.allowUnsolicited) return null;
-    const assertion = (
-      xpath.select(ASSERTION_XPATH, asDomNode(verifiedAssertion)) as unknown as XmlElement[]
-    )[0];
-    const assertionId = assertion?.getAttribute('ID');
+    const assertionId = assertion.getAttribute('ID');
     if (!assertionId) return null;
-    const confirmations = xpath.select(
-      "//*[local-name()='SubjectConfirmationData' and namespace-uri()='urn:oasis:names:tc:SAML:2.0:assertion']",
-      asDomNode(verifiedAssertion),
-    ) as unknown as XmlElement[];
-    if (confirmations.length !== 1) return null;
-    const confirmation = confirmations[0];
-    if (confirmation?.getAttribute('Recipient') !== recipient) return null;
-    if (expectedRequestId && confirmation.getAttribute('InResponseTo') !== expectedRequestId)
-      return null;
-    const confirmationExpiry = Date.parse(confirmation.getAttribute('NotOnOrAfter') ?? '');
-    if (!Number.isFinite(confirmationExpiry) || confirmationExpiry <= Date.now()) return null;
-    const rawDoc = new DOMParser().parseFromString(xml, 'text/xml');
+    const confirmation = selectBearerConfirmation(assertion, recipient, expectedRequestId);
+    if (!confirmation) return null;
     const response = rawDoc.documentElement;
     if (response?.localName === 'Response') {
       if (response.getAttribute('Destination') !== recipient) return null;
       if (expectedRequestId && response.getAttribute('InResponseTo') !== expectedRequestId)
         return null;
     }
-    const conditions = (
-      xpath.select(
-        "//*[local-name()='Conditions']",
-        asDomNode(verifiedAssertion),
-      ) as unknown as XmlElement[]
-    )[0];
-    const expiry = Math.min(
-      confirmationExpiry,
-      Date.parse(conditions?.getAttribute('NotOnOrAfter') ?? ''),
-    );
+    const expiry = Math.min(confirmation.expiresAt, conditions.notOnOrAfter);
     for (const [id, expiresAt] of consumed) if (expiresAt <= Date.now()) consumed.delete(id);
     if (consumed.has(assertionId) || consumed.size >= 10_000) return null;
     if (config.consumeAssertion && config.consumeAssertion(assertionId, new Date(expiry)) !== true)
       return null;
     consumed.set(assertionId, expiry);
 
-    const nameId = readElementText(verifiedAssertion, 'NameID') ?? '';
-    const attributes = extractAttributes(verifiedAssertion);
+    const nameId = childElements(confirmation.subject, 'NameID')[0]?.textContent?.trim() ?? '';
+    const attributes = extractAttributes(assertion);
 
     const userIdValues = attributes[mapping.userId] ?? [];
     const userId = userIdValues[0] ?? nameId;
@@ -193,9 +186,75 @@ export function createSamlAdapter(config: SamlAdapterConfig): AuthAdapter & {
   };
 }
 
-function verifySignedAssertion(xml: string, certPem: string): XmlDocument | null {
-  const { DOMParser, SignedXml, xpath } = loadXmlDependencies();
-  const doc = new DOMParser().parseFromString(xml, 'text/xml');
+const SAML_ASSERTION_NS = 'urn:oasis:names:tc:SAML:2.0:assertion';
+/** The only SubjectConfirmation method accepted (SAML 2.0 Web Browser SSO profile). */
+const SAML_BEARER_CONFIRMATION_METHOD = 'urn:oasis:names:tc:SAML:2.0:cm:bearer';
+
+/** Direct element children of `parent` in the SAML assertion namespace named `localName`. */
+function childElements(parent: XmlElement, localName: string): XmlElement[] {
+  const { xpath } = loadXmlDependencies();
+  return xpath.select(
+    `./*[local-name()='${localName}' and namespace-uri()='${SAML_ASSERTION_NS}']`,
+    asDomNode(parent),
+  ) as unknown as XmlElement[];
+}
+
+/**
+ * Find a `SubjectConfirmation` of the validated assertion's own `Subject` (its single direct
+ * `Subject` child — never one nested in `Advice`, another assertion or a foreign wrapper)
+ * whose `Method` is exactly the bearer method and whose `SubjectConfirmationData` validates
+ * (Recipient, InResponseTo when a request ID is expected, and a future NotOnOrAfter).
+ *
+ * - An assertion with no `Subject`, or more than one, is rejected.
+ * - A bearer confirmation must carry exactly one `SubjectConfirmationData`; one with none
+ *   or several makes the whole assertion invalid (fail closed — it is not skipped).
+ * - Confirmations with any other method — missing, holder-of-key, sender-vouches or
+ *   anything else — are ignored: they cannot authenticate a bearer presentation, and their
+ *   data is never consulted. When an assertion carries a non-bearer confirmation next to a
+ *   valid bearer one, the bearer one is used.
+ */
+function selectBearerConfirmation(
+  assertion: XmlElement,
+  recipient: string,
+  expectedRequestId: string | undefined,
+): { expiresAt: number; subject: XmlElement } | null {
+  const subjects = childElements(assertion, 'Subject');
+  const subject = subjects[0];
+  if (subjects.length !== 1 || !subject) return null;
+  const bearers = childElements(subject, 'SubjectConfirmation').filter(
+    (subjectConfirmation) =>
+      subjectConfirmation.getAttribute('Method') === SAML_BEARER_CONFIRMATION_METHOD,
+  );
+  const bearerData: XmlElement[] = [];
+  for (const bearer of bearers) {
+    const data = childElements(bearer, 'SubjectConfirmationData');
+    const only = data[0];
+    if (data.length !== 1 || !only) return null;
+    bearerData.push(only);
+  }
+  for (const confirmation of bearerData) {
+    if (confirmation.getAttribute('Recipient') !== recipient) continue;
+    if (expectedRequestId && confirmation.getAttribute('InResponseTo') !== expectedRequestId) {
+      continue;
+    }
+    const expiresAt = Date.parse(confirmation.getAttribute('NotOnOrAfter') ?? '');
+    if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) continue;
+    return { expiresAt, subject };
+  }
+  return null;
+}
+
+/**
+ * Verify the signature and return the signed assertion element itself (the single SAML
+ * `Assertion` inside the one signed reference, which may be the assertion or its enclosing
+ * `Response`) plus the raw document for Response-level checks.
+ */
+function verifySignedAssertion(
+  xml: string,
+  certPem: string,
+): { assertion: XmlElement; rawDoc: XmlDocument } | null {
+  const { parser, SignedXml, xpath } = loadXmlDependencies();
+  const doc = parser.parseFromString(xml, 'text/xml');
 
   const assertions = xpath.select(ASSERTION_XPATH, asDomNode(doc)) as Node[];
   if (assertions.length !== 1) return null;
@@ -210,11 +269,15 @@ function verifySignedAssertion(xml: string, certPem: string): XmlDocument | null
   const signedRefs = sig.getSignedReferences();
   if (signedRefs.length !== 1) return null;
 
-  const verifiedDoc = new DOMParser().parseFromString(signedRefs[0] ?? '', 'text/xml');
-  const verifiedAssertions = xpath.select(ASSERTION_XPATH, asDomNode(verifiedDoc)) as Node[];
-  if (verifiedAssertions.length !== 1) return null;
+  const verifiedDoc = parser.parseFromString(signedRefs[0] ?? '', 'text/xml');
+  const verifiedAssertions = xpath.select(
+    ASSERTION_XPATH,
+    asDomNode(verifiedDoc),
+  ) as unknown as XmlElement[];
+  const assertion = verifiedAssertions[0];
+  if (verifiedAssertions.length !== 1 || !assertion) return null;
 
-  return verifiedDoc;
+  return { assertion, rawDoc: doc };
 }
 
 function normalizeCertificate(cert: string): string {
@@ -224,54 +287,43 @@ function normalizeCertificate(cert: string): string {
   return `-----BEGIN CERTIFICATE-----\n${lines.join('\n')}\n-----END CERTIFICATE-----`;
 }
 
-function validateConditions(assertionDoc: XmlDocument, audience: string): boolean {
-  const { xpath } = loadXmlDependencies();
-  const conditionsNodes = xpath.select(
-    "//*[local-name()='Conditions' and namespace-uri()='urn:oasis:names:tc:SAML:2.0:assertion']",
-    asDomNode(assertionDoc),
-  ) as Node[];
-  if (conditionsNodes.length !== 1) return false;
+/** The assertion's single direct `Conditions`, validated; its `NotOnOrAfter` in ms. */
+function validateConditions(
+  assertion: XmlElement,
+  audience: string,
+): { notOnOrAfter: number } | null {
+  const conditionsNodes = childElements(assertion, 'Conditions');
+  const conditions = conditionsNodes[0];
+  if (conditionsNodes.length !== 1 || !conditions) return null;
 
-  const conditions = conditionsNodes[0] as unknown as XmlElement;
   const notBefore = conditions.getAttribute('NotBefore');
   if (notBefore) {
     const notBeforeMs = new Date(notBefore).getTime();
-    if (!Number.isFinite(notBeforeMs) || Date.now() < notBeforeMs) return false;
+    if (!Number.isFinite(notBeforeMs) || Date.now() < notBeforeMs) return null;
   }
 
   const notOnOrAfter = conditions.getAttribute('NotOnOrAfter');
-  if (!notOnOrAfter) return false;
+  if (!notOnOrAfter) return null;
   const notOnOrAfterMs = new Date(notOnOrAfter).getTime();
-  if (!Number.isFinite(notOnOrAfterMs) || Date.now() >= notOnOrAfterMs) return false;
+  if (!Number.isFinite(notOnOrAfterMs) || Date.now() >= notOnOrAfterMs) return null;
 
-  const audienceNodes = xpath.select(
-    "//*[local-name()='Audience' and namespace-uri()='urn:oasis:names:tc:SAML:2.0:assertion']",
-    asDomNode(assertionDoc),
-  ) as Node[];
-  if (audienceNodes.length === 0) return false;
+  const audienceNodes = childElements(conditions, 'AudienceRestriction').flatMap((restriction) =>
+    childElements(restriction, 'Audience'),
+  );
+  if (audienceNodes.length === 0) return null;
   const audienceValue = audienceNodes[0]?.textContent?.trim();
-  if (!audienceValue || audienceValue !== audience) return false;
+  if (!audienceValue || audienceValue !== audience) return null;
 
-  return true;
+  return { notOnOrAfter: notOnOrAfterMs };
 }
 
-function readElementText(doc: XmlDocument, localName: string): string | undefined {
-  const { xpath } = loadXmlDependencies();
-  const nodes = xpath.select(
-    `//*[local-name()='${localName}' and namespace-uri()='urn:oasis:names:tc:SAML:2.0:assertion']`,
-    asDomNode(doc),
-  ) as Node[];
-  const text = nodes[0]?.textContent?.trim();
-  return text || undefined;
-}
-
-function extractAttributes(assertionDoc: XmlDocument): Record<string, string[]> {
+/** Attributes of the assertion's own `AttributeStatement`s (not ones nested elsewhere). */
+function extractAttributes(assertion: XmlElement): Record<string, string[]> {
   const { xpath } = loadXmlDependencies();
   const attributes: Record<string, string[]> = {};
-  const attrNodes = xpath.select(
-    "//*[local-name()='Attribute' and namespace-uri()='urn:oasis:names:tc:SAML:2.0:assertion']",
-    asDomNode(assertionDoc),
-  ) as unknown as XmlElement[];
+  const attrNodes = childElements(assertion, 'AttributeStatement').flatMap((statement) =>
+    childElements(statement, 'Attribute'),
+  );
 
   for (const attr of attrNodes) {
     const name = attr.getAttribute('Name');

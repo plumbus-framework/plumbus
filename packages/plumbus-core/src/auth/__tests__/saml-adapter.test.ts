@@ -103,6 +103,22 @@ function signSamlResponse(assertionBody: string, assertionId?: string): string {
   });
 }
 
+const BEARER = 'urn:oasis:names:tc:SAML:2.0:cm:bearer';
+const HOLDER_OF_KEY = 'urn:oasis:names:tc:SAML:2.0:cm:holder-of-key';
+const SENDER_VOUCHES = 'urn:oasis:names:tc:SAML:2.0:cm:sender-vouches';
+
+/** One `<saml:SubjectConfirmation>`; `method: null` omits the Method attribute. */
+function subjectConfirmation(opts: {
+  method: string | null;
+  recipient?: string;
+  notOnOrAfter?: string;
+}): string {
+  const method = opts.method === null ? '' : ` Method="${opts.method}"`;
+  const recipient = opts.recipient ?? SP_ENTITY_ID;
+  const notOnOrAfter = opts.notOnOrAfter ?? futureISO(10);
+  return `<saml:SubjectConfirmation${method}><saml:SubjectConfirmationData Recipient="${recipient}" InResponseTo="_request" NotOnOrAfter="${notOnOrAfter}" /></saml:SubjectConfirmation>`;
+}
+
 function buildAssertionBody(opts: {
   issuer?: string;
   audience?: string;
@@ -111,6 +127,8 @@ function buildAssertionBody(opts: {
   notBefore?: string;
   notOnOrAfter?: string;
   includeConditions?: boolean;
+  /** Raw `<saml:SubjectConfirmation>` elements; default: one valid bearer confirmation. */
+  subjectConfirmations?: string;
 }): string {
   const issuer = opts.issuer ?? IDP_ENTITY_ID;
   const audience = opts.audience ?? SP_ENTITY_ID;
@@ -118,6 +136,9 @@ function buildAssertionBody(opts: {
   const notBefore = opts.notBefore ?? pastISO(1);
   const notOnOrAfter = opts.notOnOrAfter ?? futureISO(10);
   const includeConditions = opts.includeConditions ?? true;
+  const subjectConfirmations =
+    opts.subjectConfirmations ??
+    subjectConfirmation({ method: BEARER, notOnOrAfter: opts.notOnOrAfter });
 
   let attributeStatements = '';
   if (opts.attributes) {
@@ -140,7 +161,7 @@ function buildAssertionBody(opts: {
 
   return `<saml:Issuer>${issuer}</saml:Issuer>
 ${conditions}
-<saml:Subject><saml:NameID>${nameId}</saml:NameID><saml:SubjectConfirmation><saml:SubjectConfirmationData Recipient="${SP_ENTITY_ID}" InResponseTo="_request" NotOnOrAfter="${notOnOrAfter}" /></saml:SubjectConfirmation></saml:Subject>
+<saml:Subject><saml:NameID>${nameId}</saml:NameID>${subjectConfirmations}</saml:Subject>
 ${attributeStatements}`;
 }
 
@@ -374,4 +395,233 @@ it('rejects malformed expiry and wrong recipient/destination', () => {
     });
     expect(adapter.processSamlResponse(toBase64(xml), '_request')).toBeNull();
   }
+});
+
+describe('SubjectConfirmation method', () => {
+  function adapterFor() {
+    return createSamlAdapter({
+      idpCertificate: certForAdapter,
+      issuer: IDP_ENTITY_ID,
+      audience: SP_ENTITY_ID,
+    });
+  }
+  function signedWith(subjectConfirmations: string): string {
+    return toBase64(signSamlResponse(buildAssertionBody({ subjectConfirmations })));
+  }
+
+  it('accepts a bearer confirmation with valid data', () => {
+    const result = adapterFor().processSamlResponse(
+      signedWith(subjectConfirmation({ method: BEARER })),
+      '_request',
+    );
+    expect(result?.nameId).toBe('user@example.com');
+  });
+
+  it.each([
+    ['a missing Method', null],
+    ['holder-of-key', HOLDER_OF_KEY],
+    ['sender-vouches', SENDER_VOUCHES],
+    ['an arbitrary method', 'urn:example:cm:anything'],
+    ['an empty Method', ''],
+    ['a bearer-like method with whitespace', ` ${BEARER}`],
+    ['a bearer-like method with a different case', BEARER.toUpperCase()],
+  ])('rejects a confirmation with %s even when its data is valid', (_label, method) => {
+    expect(
+      adapterFor().processSamlResponse(signedWith(subjectConfirmation({ method })), '_request'),
+    ).toBeNull();
+  });
+
+  it('accepts holder-of-key next to a valid bearer confirmation (bearer is used)', () => {
+    const xml = signedWith(
+      subjectConfirmation({ method: HOLDER_OF_KEY }) + subjectConfirmation({ method: BEARER }),
+    );
+    expect(adapterFor().processSamlResponse(xml, '_request')).not.toBeNull();
+  });
+
+  it('ignores valid non-bearer data when the bearer confirmation is invalid', () => {
+    for (const confirmations of [
+      // Bearer with the wrong recipient; holder-of-key with the right one.
+      subjectConfirmation({ method: BEARER, recipient: 'https://evil.example.com' }) +
+        subjectConfirmation({ method: HOLDER_OF_KEY }),
+      // Bearer already expired; a Method-less confirmation still valid.
+      subjectConfirmation({ method: BEARER, notOnOrAfter: pastISO(1) }) +
+        subjectConfirmation({ method: null }),
+    ]) {
+      expect(adapterFor().processSamlResponse(signedWith(confirmations), '_request')).toBeNull();
+    }
+  });
+
+  it('rejects a bearer confirmation without SubjectConfirmationData', () => {
+    const xml = signedWith(`<saml:SubjectConfirmation Method="${BEARER}" />`);
+    expect(adapterFor().processSamlResponse(xml, '_request')).toBeNull();
+  });
+
+  it('rejects a Subject with no SubjectConfirmation', () => {
+    expect(adapterFor().processSamlResponse(signedWith(''), '_request')).toBeNull();
+  });
+
+  it('rejects a bearer confirmation with two SubjectConfirmationData elements', () => {
+    const data = `<saml:SubjectConfirmationData Recipient="${SP_ENTITY_ID}" InResponseTo="_request" NotOnOrAfter="${futureISO(10)}" />`;
+    const xml = signedWith(
+      `<saml:SubjectConfirmation Method="${BEARER}">${data}${data}</saml:SubjectConfirmation>`,
+    );
+    expect(adapterFor().processSamlResponse(xml, '_request')).toBeNull();
+  });
+
+  it('fails closed when any bearer confirmation is malformed, even next to a valid one', () => {
+    const malformed = `<saml:SubjectConfirmation Method="${BEARER}" />`;
+    const xml = signedWith(subjectConfirmation({ method: BEARER }) + malformed);
+    expect(adapterFor().processSamlResponse(xml, '_request')).toBeNull();
+  });
+
+  it('accepts a second bearer confirmation when the first is for another recipient', () => {
+    const xml = signedWith(
+      subjectConfirmation({ method: BEARER, recipient: 'https://other.example.com' }) +
+        subjectConfirmation({ method: BEARER }),
+    );
+    expect(adapterFor().processSamlResponse(xml, '_request')).not.toBeNull();
+  });
+
+  describe('anchored to the signed assertion', () => {
+    /** Assertion body whose own Subject has only a holder-of-key confirmation. */
+    function bodyWithExtra(extra: string): string {
+      return (
+        buildAssertionBody({
+          subjectConfirmations: subjectConfirmation({ method: HOLDER_OF_KEY }),
+        }) + extra
+      );
+    }
+    const bearerSubject = `<saml:Subject><saml:NameID>attacker@example.com</saml:NameID>${subjectConfirmation({ method: BEARER })}</saml:Subject>`;
+
+    it('rejects a bearer confirmation that only appears in a Subject inside Advice', () => {
+      const xml = toBase64(
+        signSamlResponse(bodyWithExtra(`<saml:Advice>${bearerSubject}</saml:Advice>`)),
+      );
+      expect(adapterFor().processSamlResponse(xml, '_request')).toBeNull();
+    });
+
+    it('rejects a bearer confirmation that only appears in a nested assertion inside Advice', () => {
+      const nested = `<saml:Advice><saml:Assertion ID="_nested" Version="2.0" IssueInstant="${new Date().toISOString()}"><saml:Issuer>${IDP_ENTITY_ID}</saml:Issuer>${bearerSubject}</saml:Assertion></saml:Advice>`;
+      const xml = toBase64(signSamlResponse(bodyWithExtra(nested)));
+      expect(adapterFor().processSamlResponse(xml, '_request')).toBeNull();
+    });
+
+    it('rejects a bearer confirmation in a foreign wrapper element', () => {
+      const wrapped = `<ext:Wrapper xmlns:ext="urn:example:ext">${bearerSubject}</ext:Wrapper>`;
+      const xml = toBase64(signSamlResponse(bodyWithExtra(wrapped)));
+      expect(adapterFor().processSamlResponse(xml, '_request')).toBeNull();
+    });
+
+    it('reads NameID and attributes from the assertion, not from Advice', () => {
+      const advice = `<saml:Advice><saml:Subject><saml:NameID>attacker@example.com</saml:NameID></saml:Subject><saml:AttributeStatement><saml:Attribute Name="role"><saml:AttributeValue>admin</saml:AttributeValue></saml:Attribute></saml:AttributeStatement></saml:Advice>`;
+      // Advice placed before the real Subject in document order.
+      const body = buildAssertionBody({ nameId: 'user@example.com' }).replace(
+        '<saml:Subject>',
+        `${advice}<saml:Subject>`,
+      );
+      const result = adapterFor().processSamlResponse(toBase64(signSamlResponse(body)), '_request');
+      expect(result?.nameId).toBe('user@example.com');
+      expect(result?.attributes.role).toBeUndefined();
+    });
+
+    it('rejects an assertion with two Subject elements', () => {
+      const xml = toBase64(
+        signSamlResponse(
+          buildAssertionBody({}) +
+            `<saml:Subject><saml:NameID>x</saml:NameID>${subjectConfirmation({ method: BEARER })}</saml:Subject>`,
+        ),
+      );
+      expect(adapterFor().processSamlResponse(xml, '_request')).toBeNull();
+    });
+
+    it('still accepts a valid assertion with an unrelated Advice element', () => {
+      const xml = toBase64(
+        signSamlResponse(
+          buildAssertionBody({}) +
+            '<saml:Advice><saml:AssertionIDRef>_x</saml:AssertionIDRef></saml:Advice>',
+        ),
+      );
+      expect(adapterFor().processSamlResponse(xml, '_request')?.nameId).toBe('user@example.com');
+    });
+  });
+
+  it('rejects a bearer confirmation whose InResponseTo does not match the request', () => {
+    const xml = signedWith(subjectConfirmation({ method: BEARER }));
+    expect(adapterFor().processSamlResponse(xml, '_other')).toBeNull();
+  });
+});
+
+describe('real IdP-shaped assertions still pass the stricter checks (upgrade compatibility)', () => {
+  const ASSERTION_NS = 'urn:oasis:names:tc:SAML:2.0:assertion';
+
+  function adapterFor() {
+    return createSamlAdapter({
+      idpCertificate: certForAdapter,
+      issuer: IDP_ENTITY_ID,
+      audience: SP_ENTITY_ID,
+    });
+  }
+
+  /** Sign the element with `ID=referenceId` in `xml`, inserting the signature where IdPs do. */
+  function signXml(
+    xml: string,
+    referenceId: string,
+    location: { reference: string; action: 'append' | 'after' | 'prepend' },
+  ): string {
+    const sig = new SignedXml({ privateKey: privateKeyPem, publicCert: certForAdapter });
+    sig.signatureAlgorithm = 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha256';
+    sig.canonicalizationAlgorithm = 'http://www.w3.org/2001/10/xml-exc-c14n#';
+    sig.addReference({
+      xpath: `//*[@ID='${referenceId}']`,
+      transforms: [
+        'http://www.w3.org/2000/09/xmldsig#enveloped-signature',
+        'http://www.w3.org/2001/10/xml-exc-c14n#',
+      ],
+      digestAlgorithm: 'http://www.w3.org/2001/04/xmlenc#sha256',
+      uri: `#${referenceId}`,
+    });
+    sig.computeSignature(xml, { location });
+    return sig.getSignedXml();
+  }
+
+  const now = () => new Date().toISOString();
+
+  it('accepts an Azure AD / Entra-shaped response (default namespace, signature after Issuer)', () => {
+    const id = `_${randomUUID()}`;
+    const xml = `<samlp:Response ID="_r${randomUUID()}" Version="2.0" IssueInstant="${now()}" Destination="${SP_ENTITY_ID}" InResponseTo="_request" xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol"><Issuer xmlns="${ASSERTION_NS}">${IDP_ENTITY_ID}</Issuer><samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status><Assertion ID="${id}" IssueInstant="${now()}" Version="2.0" xmlns="${ASSERTION_NS}"><Issuer>${IDP_ENTITY_ID}</Issuer><Subject><NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">ada@contoso.example</NameID><SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer"><SubjectConfirmationData InResponseTo="_request" NotOnOrAfter="${futureISO(5)}" Recipient="${SP_ENTITY_ID}"/></SubjectConfirmation></Subject><Conditions NotBefore="${pastISO(1)}" NotOnOrAfter="${futureISO(60)}"><AudienceRestriction><Audience>${SP_ENTITY_ID}</Audience></AudienceRestriction></Conditions><AttributeStatement><Attribute Name="http://schemas.microsoft.com/identity/claims/tenantid"><AttributeValue>tenant-1</AttributeValue></Attribute><Attribute Name="http://schemas.microsoft.com/ws/2008/06/identity/claims/role"><AttributeValue>admin</AttributeValue><AttributeValue>user</AttributeValue></Attribute></AttributeStatement><AuthnStatement AuthnInstant="${now()}" SessionIndex="_s"><AuthnContext><AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:Password</AuthnContextClassRef></AuthnContext></AuthnStatement></Assertion></samlp:Response>`;
+    const signed = signXml(xml, id, {
+      reference: `//*[@ID='${id}']/*[local-name()='Issuer']`,
+      action: 'after',
+    });
+    const result = adapterFor().processSamlResponse(toBase64(signed), '_request');
+    expect(result).not.toBeNull();
+    expect(result?.nameId).toBe('ada@contoso.example');
+    expect(result?.roles).toEqual(['admin', 'user']);
+  });
+
+  it('accepts an Okta-shaped response (saml2 prefix, signed assertion, several statements)', () => {
+    const id = `id${randomUUID().replace(/-/g, '')}`;
+    const xml = `<saml2p:Response Destination="${SP_ENTITY_ID}" ID="id${randomUUID().replace(/-/g, '')}" InResponseTo="_request" IssueInstant="${now()}" Version="2.0" xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol"><saml2:Issuer Format="urn:oasis:names:tc:SAML:2.0:nameid-format:entity" xmlns:saml2="${ASSERTION_NS}">${IDP_ENTITY_ID}</saml2:Issuer><saml2p:Status><saml2p:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></saml2p:Status><saml2:Assertion ID="${id}" IssueInstant="${now()}" Version="2.0" xmlns:saml2="${ASSERTION_NS}" xmlns:xs="http://www.w3.org/2001/XMLSchema"><saml2:Issuer Format="urn:oasis:names:tc:SAML:2.0:nameid-format:entity">${IDP_ENTITY_ID}</saml2:Issuer><saml2:Subject><saml2:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:unspecified">okta-user@example.com</saml2:NameID><saml2:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer"><saml2:SubjectConfirmationData InResponseTo="_request" NotOnOrAfter="${futureISO(5)}" Recipient="${SP_ENTITY_ID}"/></saml2:SubjectConfirmation></saml2:Subject><saml2:Conditions NotBefore="${pastISO(1)}" NotOnOrAfter="${futureISO(5)}"><saml2:AudienceRestriction><saml2:Audience>${SP_ENTITY_ID}</saml2:Audience></saml2:AudienceRestriction></saml2:Conditions><saml2:AuthnStatement AuthnInstant="${now()}" SessionIndex="id1"><saml2:AuthnContext><saml2:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml2:AuthnContextClassRef></saml2:AuthnContext></saml2:AuthnStatement><saml2:AttributeStatement><saml2:Attribute Name="tenantId" NameFormat="urn:oasis:names:tc:SAML:2.0:attrname-format:unspecified"><saml2:AttributeValue xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="xs:string">t-okta</saml2:AttributeValue></saml2:Attribute></saml2:AttributeStatement><saml2:AttributeStatement><saml2:Attribute Name="http://schemas.microsoft.com/ws/2008/06/identity/claims/role"><saml2:AttributeValue xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="xs:string">editor</saml2:AttributeValue></saml2:Attribute></saml2:AttributeStatement></saml2:Assertion></saml2p:Response>`;
+    const signed = signXml(xml, id, {
+      reference: `//*[@ID='${id}']/*[local-name()='Issuer']`,
+      action: 'after',
+    });
+    const result = adapterFor().processSamlResponse(toBase64(signed), '_request');
+    expect(result).not.toBeNull();
+    expect(result?.nameId).toBe('okta-user@example.com');
+    // Attributes from every AttributeStatement of the assertion are still read.
+    expect(result?.roles).toEqual(['editor']);
+  });
+
+  it('accepts a Google-shaped response signed at the Response level (assertion unsigned)', () => {
+    const responseId = `_${randomUUID()}`;
+    const xml = `<saml2p:Response xmlns:saml2p="urn:oasis:names:tc:SAML:2.0:protocol" Destination="${SP_ENTITY_ID}" ID="${responseId}" InResponseTo="_request" IssueInstant="${now()}" Version="2.0"><saml2:Issuer xmlns:saml2="${ASSERTION_NS}">${IDP_ENTITY_ID}</saml2:Issuer><saml2p:Status><saml2p:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></saml2p:Status><saml2:Assertion xmlns:saml2="${ASSERTION_NS}" ID="_a${randomUUID()}" IssueInstant="${now()}" Version="2.0"><saml2:Issuer>${IDP_ENTITY_ID}</saml2:Issuer><saml2:Subject><saml2:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">g@example.com</saml2:NameID><saml2:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer"><saml2:SubjectConfirmationData InResponseTo="_request" NotOnOrAfter="${futureISO(5)}" Recipient="${SP_ENTITY_ID}"/></saml2:SubjectConfirmation></saml2:Subject><saml2:Conditions NotBefore="${pastISO(1)}" NotOnOrAfter="${futureISO(5)}"><saml2:AudienceRestriction><saml2:Audience>${SP_ENTITY_ID}</saml2:Audience></saml2:AudienceRestriction></saml2:Conditions><saml2:AuthnStatement AuthnInstant="${now()}" SessionIndex="_s"><saml2:AuthnContext><saml2:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:unspecified</saml2:AuthnContextClassRef></saml2:AuthnContext></saml2:AuthnStatement></saml2:Assertion></saml2p:Response>`;
+    const signed = signXml(xml, responseId, {
+      reference: `//*[@ID='${responseId}']/*[local-name()='Issuer']`,
+      action: 'after',
+    });
+    const result = adapterFor().processSamlResponse(toBase64(signed), '_request');
+    expect(result).not.toBeNull();
+    expect(result?.nameId).toBe('g@example.com');
+  });
 });

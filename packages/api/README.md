@@ -39,7 +39,7 @@ Plumbus already has typed capability contracts. This package projects them into 
 | **Markdown docs** | `generateApiDocs` / `plumbus api generate docs` — per-operation reference pages. |
 | **Compatibility diff** | `diffOpenApi` / `plumbus api diff --against` — breaking vs non-breaking change report for CI. Compares across document versions: a 3.0 baseline vs a 3.1 current spec reports the dialect change without mistaking it for a schema change. |
 | **Test intent** | `?intent=test` / header-driven fixture replay for partner integration tests (validated by `plumbus api test-fixtures validate`). |
-| **Idempotency** | `Idempotency-Key` support with pluggable store; in-memory default for dev/tests. |
+| **Idempotency** | `Idempotency-Key` support through core `executeIdempotent` — from the capability `idempotency` policy or `api.idempotency`; pluggable store (`createPostgresIdempotencyStore` from `@plumbus/core` for production), in-memory default for dev/tests. Shared with MCP and `ctx.capabilities.invoke`. |
 | **Policy validation** | Structure policy, path-param mapping, fixture schema checks — surfaced in `plumbus api validate`. |
 | **Governance** | Advisory API rules also run in `plumbus verify` when capabilities expose the API surface. |
 
@@ -54,7 +54,7 @@ Plumbus already has typed capability contracts. This package projects them into 
 
 ## Status
 
-Optional peer of `@plumbus/core` (version `0.4.0-beta.4`, core 0.9 beta family, npm dist-tag `plumbus-next`; npm `latest` is `0.3.x` in the core 0.8 stabilization family; declared peer `@plumbus/core` `>=0.9.0-beta.6 <0.10.0`). **Runtime floor:** 0.1.4 requires `@plumbus/core` **≥ 0.6.9** (imports `buildAuthenticationRequest` for session auth on partner routes). Implements manifest validation, route registration, OpenAPI/docs generation, compatibility diff, test intent, and idempotency. OAuth gateways, rate limiting, and durable idempotency stores are app-owned — see [Key gotchas](#key-gotchas).
+Optional peer of `@plumbus/core` (version `0.4.0-beta.7`, core 0.9 beta family, npm dist-tag `plumbus-next`; npm `latest` is `0.3.x` in the core 0.8 stabilization family with peer `">=0.8.8 <0.9.0"`; declared peer `@plumbus/core` `>=0.9.0-beta.6 <0.10.0`). **Runtime floor:** 0.1.4 requires `@plumbus/core` **≥ 0.6.9** (imports `buildAuthenticationRequest` for session auth on partner routes). Implements manifest validation, route registration, OpenAPI/docs generation, compatibility diff, test intent, and idempotency. OAuth gateways and rate limiting are app-owned; the durable idempotency store ships in `@plumbus/core` and the app registers its table — see [Key gotchas](#key-gotchas).
 
 ## Install
 
@@ -186,7 +186,7 @@ Convention routes (`/api/{domain}/{kebab-name}`) continue to exist unless you ch
 | `validateApiContract` | Combined manifest, policy, path-param, and fixture validation. |
 | `validatePolicy`, `validateTestFixtures` | Structure-policy and test-fixture validation. |
 | `buildSuccessEnvelope`, `mapCoreError`, `mapUnknownError`, … | Partner response envelope helpers. |
-| `createInMemoryIdempotencyStore({ defaultTtlMs?, maxEntries? })`, `parseIdempotencyTtl`, `IdempotencyAbortedError` | Bounded in-memory idempotency store for dev/tests (24h default TTL, 10 000 entries); supply a durable store in production. |
+| `createInMemoryIdempotencyStore({ defaultTtlMs?, maxEntries? })`, `parseIdempotencyTtl`, `IdempotencyAbortedError`, `IdempotencyStore` (+ `IdempotencyPrincipal`, `IdempotencyRecord`, `IdempotencyClaimResult`, `IdempotencyStoreOptions`, `IdempotencyCompleteOptions`, `IdempotencyAbortOptions`) | Re-exported from `@plumbus/core` (where they now live) so existing imports keep working. Bounded in-memory store for dev/tests (24h default TTL, 10 000 entries); use `createPostgresIdempotencyStore(db)` from `@plumbus/core` in production. |
 | `ApiManifestError` | Structured manifest parse/validation errors. |
 
 ## CLI
@@ -208,7 +208,8 @@ All commands accept `--manifest <path>` (default `./api.yaml`) and `--json` wher
 - **`exposeAs: ['api']` is required.** There is no `api.expose` boolean. `kind: 'eventHandler'` capabilities cannot be API-exposed.
 - **`api.auth.scopes` are enforced at runtime** (union with `access.scopes` when both are set). Missing scopes return `403 missing_scope`.
 - **Path parameters must map to input fields.** `{refundId}` in the route must exist on the capability `input` schema. Duplicates in the same path are rejected.
-- **Default idempotency store is in-memory.** Fine for dev and single-instance tests; production multi-instance deployments need a durable `idempotencyStore` with TTL. Records expire after 24h by default and the store is capped at 10 000 entries (oldest completed evicted first). In production (`PLUMBUS_ENV`/`NODE_ENV` = `production`) a one-time `app.log` warning is logged when idempotent routes use the default store.
+- **Idempotency follows the capability policy.** A capability with `idempotency: { mode }` gets `Idempotency-Key` handling with no `api.idempotency` block; `api.idempotency` (inline or manifest) overrides the header and requiredness. Keys are scoped by the canonical capability name (not `operationId`), so they match MCP and in-process calls. A duplicate waiting on a request that fails gets a retryable `409 conflict` rather than re-running. See [exposure-model.md](../../docs/api/exposure-model.md#idempotency).
+- **Default idempotency store is in-memory.** Fine for dev and single-instance tests; production multi-instance deployments need a durable `idempotencyStore` — `createPostgresIdempotencyStore(db)` from `@plumbus/core` with `idempotencyEntity` registered (or `createDatabaseIdempotencyStore()` on the control plane). Records expire after 24h by default and the store is capped at 10 000 entries (oldest completed evicted first). In production (`PLUMBUS_ENV`/`NODE_ENV` = `production`) a one-time `app.log` warning is logged when idempotent routes use the default store.
 - **Actions over `GET` are unsafe with cookie sessions.** CSRF checks cover only `POST`/`PUT`/`PATCH`/`DELETE`. `registerApiRoutes` refuses every `action` exposed via `GET` by default (throws `ApiManifestError` `api.register.action-over-get`); `rejectActionsOverGet: false` registers them with only a warning.
 - **`plumbus generate` OpenAPI ≠ partner OpenAPI.** The thin convention spec from `plumbus generate` is for app-internal use; `plumbus api generate openapi` is the canonical partner contract.
 - **The OpenAPI document version stays 3.0.3 unless you ask for 3.1.0.** Upgrading `@plumbus/api` never moves a published baseline's dialect. Moving to `--openapi-version 3.1.0` changes the document, not the wire contract: `plumbus api diff` reports it as a non-breaking `changed-openapi-version` and still exits `0`. Consumers that generate clients from the spec need 3.1-capable tooling — see [`docs/api/compatibility.md`](../../docs/api/compatibility.md#cross-version-diff).

@@ -58,6 +58,28 @@
 - **Vitest 5.0.4** test toolchain and the Node floor `^22.12.0 || ^24.0.0 || >=26.0.0` (was `>=20.6.0`), with package instructions and compatibility guidance refreshed for core 0.8 and agent wiring v21 (stable 0.3.0).
 - Runs on `@plumbus/core` 0.9.0-beta.0, which also carries the stable core 0.8.0 fixes (PLB-01..PLB-10: event delivery policy, Redis startup and claim/reclaim recovery, flow claim fencing, durable scheduler ticks and schedule definitions, retry deadlines and flow dead letters, durable job publication, configuration overrides and app config files) and core 0.8.1's background-loop fixes (scheduler poll, delayed-wake promoter).
 
+## 0.3.3 — 2026-12-11
+
+Startup route-registration optimization. No breaking changes and no peer range changes.
+
+### Fixed
+
+- **O(1) manifest lookup during route registration.** Indexed `manifest.expose` into a `Map` once in `registerApiRoutes()` instead of scanning the array linearly for every exposed capability.
+
+## 0.3.2 — 2026-12-08
+
+Requires `@plumbus/core` 0.8.8 (peer `">=0.8.8 <0.9.0"`).
+
+- **Idempotency now runs on core's `executeIdempotent`,** so HTTP, MCP and in-process calls with the same key and principal share one result. Existing imports from `@plumbus/api` keep working (re-exported from core). `hashPayload` is a deprecated alias of `hashIdempotencyPayload`.
+- The payload hash is computed from one parse of the input the route received (path params merged with the body, or the coerced query), as MCP does, so a key sent over HTTP and retried over MCP replays even when the input schema transforms values. The handler still gets the same input as a call without a key, as in 0.3.1.
+- **Upgrade note — stored keys from 0.3.1 are orphaned.** Store keys now use the canonical capability name instead of the `operationId`, and payloads are stored as SHA-256 hashes instead of canonical JSON. Entries written by 0.3.1 are never matched again, in any store — the in-memory default and custom durable `IdempotencyStore` implementations alike. A retry that spans the upgrade (its first attempt was handled by 0.3.1) runs the handler again instead of replaying; let in-flight retries drain before upgrading if that matters.
+- Routes fall back to the capability-level `idempotency` policy when `api.idempotency` is absent. A route with `api.idempotency.required: false` ignores the key entirely, as in 0.3.1, unless the capability declares an `idempotency` policy; then a key an authenticated caller sends is honored (the route still does not require one). Routes with `required: true` behave as in 0.3.1. Keys must be 1–255 characters.
+- Anonymous callers keep their 0.3.1 behavior: on a public route whose idempotency is optional the key is ignored and the handler runs normally (no 401); on a route that requires a key, a missing key is 400 and an anonymous call with a key is 401.
+- Reusing a key with different input returns 409 `idempotency_conflict`. A concurrent duplicate whose first call fails now gets a retryable 409 instead of running the handler again.
+- `unauthorized` core errors map to 401.
+
+## 0.3.1 — 2026-11-09
+
 ## 0.3.0 — Stabilization compatibility family
 
 - Upgrade the framework test toolchain to **Vitest 5.0.4** and require Node 22.12+ on the 22.x line, Node 24.x, or Node 26+.

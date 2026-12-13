@@ -3,7 +3,7 @@
 // customers, and the customer portal.
 
 import type { CatalogInput } from '@plumbus/payments';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { catalogProductId, featureLookupKey } from '../catalog.js';
 import { stripeProvider } from '../provider.js';
 import { createStripeHttpStub, type StripeHttpStub } from '../testing/index.js';
@@ -423,5 +423,54 @@ describe('usage, entitlements, customers, and the portal', () => {
     const sessions = stub.requests.filter((r) => r.path === '/v1/billing_portal/sessions');
     expect(sessions.map((r) => r.body.configuration)).toEqual(['bpc_new', 'bpc_new', undefined]);
     expect(listed).toBe(3);
+  });
+
+  it('bounds portal configuration cache by maxEntries (LRU) and refreshes after ttlMs', async () => {
+    vi.useFakeTimers();
+    try {
+      const stub = createStripeHttpStub();
+      let listCount = 0;
+      stub.on('GET /v1/billing_portal/configurations', () => {
+        listCount += 1;
+        return list([{ id: 'bpc_default' }]);
+      });
+      stub.on('POST /v1/billing_portal/sessions', () => ({
+        url: 'https://billing.stripe.com/p/session/1',
+      }));
+
+      const provider = stripeProvider({
+        secretKey: 'sk_test_123',
+        webhookSecrets: ['whsec_test'],
+        httpClient: stub.httpClient,
+        portalConfigurationCache: { maxEntries: 2, ttlMs: 1_000 },
+      });
+
+      const open = (sellerAccountId: string) =>
+        provider.createPortalSession?.({
+          sellerAccountId,
+          clientId: 'cus_1',
+          returnUrl: 'https://app.test/account',
+        });
+
+      await open('acct_1');
+      await open('acct_2');
+      await open('acct_1'); // hit — promotes acct_1 to most recent
+      expect(listCount).toBe(2);
+
+      // Evicts LRU (acct_2), keeping acct_1 cached
+      await open('acct_3');
+      expect(listCount).toBe(3);
+      await open('acct_1'); // still cached
+      expect(listCount).toBe(3);
+      await open('acct_2'); // evicted -> re-fetched
+      expect(listCount).toBe(4);
+
+      // Advance past ttlMs -> acct_2 must refresh
+      vi.advanceTimersByTime(1_500);
+      await open('acct_2');
+      expect(listCount).toBe(5);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

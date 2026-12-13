@@ -158,6 +158,35 @@ describe('createJwtAdapter', () => {
     expect(result).toBeNull();
   });
 
+  it('declares verifiesAudience only when an audience is configured', () => {
+    expect(createJwtAdapter({ secret: TEST_SECRET }).verifiesAudience).toBeUndefined();
+    expect(createJwtAdapter({ secret: TEST_SECRET, audience: 'api' }).verifiesAudience).toEqual([
+      'api',
+    ]);
+  });
+
+  it('accepts a token whose aud matches any configured audience in an array', async () => {
+    const multi = createJwtAdapter({
+      secret: TEST_SECRET,
+      audience: ['https://mcp.example.com/mcp', 'api'],
+    });
+    expect(multi.verifiesAudience).toEqual(['https://mcp.example.com/mcp', 'api']);
+    const exp = Math.floor(Date.now() / 1000) + 3600;
+    const ok = signedJwt(TEST_SECRET, { sub: 'u1', aud: ['other', 'api'], exp });
+    const bad = signedJwt(TEST_SECRET, { sub: 'u1', aud: 'other', exp });
+    const missing = signedJwt(TEST_SECRET, { sub: 'u1', exp });
+    expect(await multi.authenticate(`Bearer ${ok}`)).not.toBeNull();
+    expect(await multi.authenticate(`Bearer ${bad}`)).toBeNull();
+    expect(await multi.authenticate(`Bearer ${missing}`)).toBeNull();
+  });
+
+  it('rejects an empty audience array or empty audience values', () => {
+    expect(() => createJwtAdapter({ secret: TEST_SECRET, audience: [] })).toThrow(/audience/);
+    expect(() => createJwtAdapter({ secret: TEST_SECRET, audience: ['api', ''] })).toThrow(
+      /audience/,
+    );
+  });
+
   it('supports custom claim mapping', async () => {
     const customAdapter = createJwtAdapter({
       secret: TEST_SECRET,

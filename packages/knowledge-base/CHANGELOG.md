@@ -17,6 +17,25 @@
 - **Vitest 5.0.4** test toolchain and the Node floor `^22.12.0 || ^24.0.0 || >=26.0.0` (was `>=20.6.0`), with package instructions and compatibility guidance refreshed for core 0.8 and agent wiring v21 (stable 0.3.0).
 - Runs on `@plumbus/core` 0.9.0-beta.0, which also carries the stable core 0.8.0 fixes (PLB-01..PLB-10: event delivery policy, Redis startup and claim/reclaim recovery, flow claim fencing, durable scheduler ticks and schedule definitions, retry deadlines and flow dead letters, durable job publication, configuration overrides and app config files) and core 0.8.1's background-loop fixes (scheduler poll, delayed-wake promoter).
 
+## 0.3.2 — 2026-12-13
+
+### Security
+
+- **`documentCollection` is bounded by default, without breaking existing collections.** New finite defaults: `maxFiles` 100,000 and `maxTotalBytes` 1 GiB (both were unbounded), plus new `maxFileBytes` 64 MiB (larger files are skipped unread), `maxEntries` 1,000,000 (only directories and `*.md` entries count, so `node_modules` / `.git` contents do not use it up) and `maxDepth` 64. These are far above any collection that was usable before; when one is reached a single warning says which default stopped loading and how to raise it. Pass `Number.POSITIVE_INFINITY` to remove a limit.
+- **No new throws.** Limit values accepted by 0.3.1 still work: below the minimum (0, negative, fractions below 1, `-Infinity`) clamps to the minimum as before, with a warning. `NaN` now uses the default with a warning (it used to mean unbounded). A negative or `NaN` `ttlMs` keeps reloading on every call, with a warning.
+- **Bounded loading.** The walk reads one directory at a time, holding only its directory and `*.md` entry names (bounded by `maxEntries`) to visit them in name order, reads at most 16 files at a time, reserves the byte budget from each file's size before reading, and reads at most `size + 1` bytes, so a file that grows mid-read is skipped.
+- **Load order unchanged.** Files are still loaded depth-first in byte order of their names within each directory, as 0.3.1's sorted `readdir` did, so tie-breaking and which documents survive `maxTokens` / `maxFiles` / `maxTotalBytes` are the same as before.
+- **Symlink and swap hardening.** Files are opened with `O_NOFOLLOW` and `O_NONBLOCK` (a FIFO named `*.md` no longer hangs the load), and non-regular files are skipped. After each open the path is resolved again and must name the same file (`dev` + `ino`) as the handle; a file whose parent directory was swapped for a symlink around the open is skipped with a warning.
+- **Behaviour change: `*.md` symlinks pointing outside `root` are skipped** (0.3.1 read them), with one warning per link. Set `followSymlinksOutsideRoot: true` to restore the 0.3.1 behaviour when every link in `root` is trusted. Broken symlinks are skipped with a warning instead of failing the whole load.
+
+## 0.3.1 — 2026-12-11
+
+Memory bounds for `documentCollection`. No peer range changes.
+
+### Added
+
+- **Opt-in document collection bounds & TTL.** Added optional `maxFiles`, `maxTotalBytes` (both unbounded by default), and `ttlMs` to `documentCollection()`, plus bounded file read concurrency and warning logs when configured caps truncate loaded documents.
+
 ## 0.3.0 — Stabilization compatibility family
 
 - Upgrade the framework test toolchain to **Vitest 5.0.4** and require Node 22.12+ on the 22.x line, Node 24.x, or Node 26+.

@@ -104,6 +104,18 @@ describe('scoped resource context', () => {
     );
   });
 
+  it('resolves an idempotencyStore extension with the database and wires it into deps', async () => {
+    const store = { claim: vi.fn(), complete: vi.fn(), abort: vi.fn() };
+    const factory = vi.fn(() => store);
+    const runtime = await buildResourceContext({
+      ...options(),
+      extensions: { idempotencyStore: factory },
+    });
+    expect(factory).toHaveBeenCalledWith(mocks.db);
+    expect(runtime.idempotencyStore).toBe(store);
+    expect(runtime.routeConfig.createDependencies(auth).idempotencyStore).toBe(store);
+  });
+
   it('closes acquired connections when AI initialization fails', async () => {
     mocks.buildAi.mockImplementationOnce(() => {
       throw new Error('invalid AI config');

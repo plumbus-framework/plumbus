@@ -83,6 +83,18 @@ All additions are opt-in; chats and routes that set none of the new options beha
 - **Vitest 5.0.4** test toolchain and the Node floor `^22.12.0 || ^24.0.0 || >=26.0.0` (was `>=20.6.0`), with package instructions and compatibility guidance refreshed for core 0.8 and agent wiring v21 (stable 0.3.0).
 - Runs on `@plumbus/core` 0.9.0-beta.0, which also carries the stable core 0.8.0 fixes (PLB-01..PLB-10: event delivery policy, Redis startup and claim/reclaim recovery, flow claim fencing, durable scheduler ticks and schedule definitions, retry deadlines and flow dead letters, durable job publication, configuration overrides and app config files) and core 0.8.1's background-loop fixes (scheduler poll, delayed-wake promoter).
 
+## 0.3.5 — 2026-12-11
+
+Memory, timer, and query performance fixes. No database migration and no peer range changes.
+
+### Fixed
+
+- **Eliminated per-turn timer leaks** with disposable `createTurnTimeout()`, forwarded abort signals to context resolvers, and skipped non-streaming fallback LLM calls after an abort.
+- **Opt-in streaming disconnect teardown (`abortOnDisconnect`).** Pass `abortOnDisconnect: true` to `registerChatRoutes()` to abort in-flight streaming SSE `/turn` LLM generation when the client disconnects (defaults to `false` to preserve existing background-completion behavior). Non-streaming turns and side-effecting `/confirm` executions are never aborted on disconnect.
+- **Bounded database hydration.** Used `count()` for turn counts, projected/date-filtered budget queries, skipped full `listTurns` when summarization is disabled, bounded recent user session queries, pruned expired cooldown entries, and healed legacy inflated `summaryTurnCount` values in `maybeSummarize()`.
+
+## 0.3.4 — 2026-11-16
+
 ## 0.3.1 — 2026-11-02
 
 - **Requires `@plumbus/core` 0.8.3 or later** (peer `">=0.8.3 <0.9.0"`, was `0.8.x`): this release imports `@plumbus/core/sdk`, which core 0.8.2 does not have. Upgrade core together with this package.

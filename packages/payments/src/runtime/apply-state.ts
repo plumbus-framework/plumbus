@@ -47,7 +47,7 @@ import {
   writeIfUnchanged,
 } from './repos.js';
 import { chargeEventBase, emitChargeCreated, emitChargeStatus } from './charge-engine.js';
-import { type PaymentsRuntime, requiredCapabilities } from './runtime.js';
+import { notifyUsageBridgeCaches, type PaymentsRuntime, requiredCapabilities } from './runtime.js';
 
 export interface ApplyResult {
   applied: number;
@@ -195,6 +195,9 @@ export async function applyStateChanges(
         break;
       case 'entitlements':
         await applyEntitlements(scope, change);
+        break;
+      case 'usage_rejected':
+        await applyUsageRejected(scope, change);
         break;
     }
   }
@@ -1171,4 +1174,63 @@ async function applyEntitlements(scope: ApplyScope, change: Change<'entitlements
       removed: removed.map((row) => row.feature).sort(),
     });
   }
+}
+
+/** Identifier prefix of usage sent by the AI usage bridge (`plumbus-ai:<aiCostRecordId>`). */
+export const AI_USAGE_IDENTIFIER_PREFIX = 'plumbus-ai:';
+/** Identifier prefix of re-submitted AI usage (`plumbus-ai-resubmit:<customer>:<aiCostRecordId>`). */
+export const AI_USAGE_RESUBMIT_PREFIX = 'plumbus-ai-resubmit:';
+
+/** The AI cost record id an AI usage bridge identifier names, or null for other usage. */
+export function aiCostRecordIdOf(identifier: string): string | null {
+  if (identifier.startsWith(AI_USAGE_RESUBMIT_PREFIX)) {
+    const rest = identifier.slice(AI_USAGE_RESUBMIT_PREFIX.length);
+    const sep = rest.indexOf(':');
+    const id = sep >= 0 ? rest.slice(sep + 1) : '';
+    return id.length > 0 ? id : null;
+  }
+  if (identifier.startsWith(AI_USAGE_IDENTIFIER_PREFIX)) {
+    const id = identifier.slice(AI_USAGE_IDENTIFIER_PREFIX.length);
+    return id.length > 0 ? id : null;
+  }
+  return null;
+}
+
+/**
+ * Usage the provider rejected after accepting it. Nothing local changes (the
+ * usage was never stored), so this only drops cached provider customer ids in
+ * this process and emits one platform-level `payments.usage.rejected` per
+ * reported sample for the app to reconcile.
+ */
+async function applyUsageRejected(scope: ApplyScope, change: Change<'usage_rejected'>) {
+  const meters = scope.runtime.config.billing?.meters ?? {};
+  const meter = change.eventName
+    ? (Object.entries(meters).find(([, config]) => config.eventName === change.eventName)?.[0] ??
+      null)
+    : null;
+  const customers = new Set(change.samples.map((sample) => sample.customerId));
+  if (change.samples.length === 0) customers.add(null);
+  for (const customerId of customers) {
+    notifyUsageBridgeCaches(scope.runtime, (cache) => cache.onUsageRejected(customerId));
+  }
+  if (change.samples.length === 0) {
+    skip(scope);
+    return;
+  }
+  for (const sample of change.samples) {
+    await emit(scope, PaymentEventName.UsageRejected, {
+      meter,
+      meterEventName: change.eventName,
+      providerMeterId: change.meterId,
+      identifier: sample.identifier,
+      aiCostRecordId: aiCostRecordIdOf(sample.identifier),
+      providerCustomerId: sample.customerId,
+      code: sample.code,
+      message: sample.message,
+      errorCount: change.errorCount,
+      windowStart: change.windowStart,
+      windowEnd: change.windowEnd,
+    });
+  }
+  scope.result.applied += 1;
 }

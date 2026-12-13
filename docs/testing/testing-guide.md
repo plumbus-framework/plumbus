@@ -27,6 +27,10 @@ The default suite never starts Laya model inference or downloads weights. The
 stops servers it starts for a one-off run. Use its explicit `start`/`smoke`/`stop`
 commands when a persistent test endpoint is needed.
 
+### Memory & GC regression suite (`pnpm test:memory`)
+
+Opt-in `*.memory.test.ts` suites run heap-growth soak and `FinalizationRegistry` garbage-collection assertions with `--expose-gc` via `pnpm test:memory` (excluded from the default `pnpm test` run). `@plumbus/core/testing` (0.8.9+) exports `forceGc`, `assertGarbageCollected`, and `assertBoundedHeapGrowth` for writing bounded-memory and leak-regression tests.
+
 ## Matching the publication runtime
 
 All GitHub Actions jobs (lint, unit tests, Protocol A crash-matrix, and npm
@@ -121,6 +125,7 @@ interface RunCapabilityOptions {
 
   // Capability registry for nested invoke
   capabilities?: CapabilityContract[];    // Wire ctx.capabilities.invoke in tests
+  idempotencyStore?: IdempotencyStore;    // For invoke(name, input, { idempotencyKey })
 
   // Escape hatch
   ctx?: ExecutionContext;                 // Bypass everything above and provide a full custom context
@@ -560,6 +565,10 @@ try {
 }
 ```
 
+`createTestMcpServer` also accepts `idempotencyStore` (default in-memory) for testing idempotent tools: call the tool twice with the same `idempotencyKey` argument and assert one side effect. See [Idempotency](../core-concepts/idempotency.md).
+
+It also accepts `server` (identity + instructions; an instructions function receives the `auth` principal — read it back with `client.getServerVersion()` / `client.getInstructions()`), `isToolAvailable` and `maxToolInputElements`. Renamed tools (`mcp.name`) are called by their public name; assert audit rows and hook payloads under the canonical name.
+
 See [packages/mcp/README.md](../../packages/mcp/README.md) for the full testing API.
 
 ## Scaffolding Test Files
@@ -628,7 +637,7 @@ redis-server --version
 /usr/lib/postgresql/16/bin/pg_ctl --version
 ```
 
-`spawn redis-server ENOENT` means the Redis executable is missing from `PATH`; installing the npm `redis` client does not install that server executable. The stabilization fixtures need no shared database service: they start isolated processes. These integration tests remain required and are not silently skipped when a prerequisite is missing.
+`spawn redis-server ENOENT` means the Redis executable is missing from `PATH`; installing the npm `redis` client does not install that server executable. The stabilization fixtures need no shared database service: they start isolated processes. The `PLUMBUS_PG_TEST`-gated auth store suite needs a running server; CI starts one with `scripts/start-test-postgres.sh` (see [auth testing](../auth/testing.md#postgresql-store-integration-tests)). These integration tests remain required and are not silently skipped when a prerequisite is missing.
 
 The durable dispatch, approval and tenant data-plane suites (`*.pg.test.ts` in core) are different: they connect to a reachable, isolated PostgreSQL test database with password authentication instead of starting their own server, and they fail rather than skip without one. Set `PLUMBUS_TEST_PG_HOST`, `PLUMBUS_TEST_PG_PORT` (required), `PLUMBUS_TEST_PG_DATABASE`, `PLUMBUS_TEST_PG_USER`, and `PLUMBUS_TEST_PG_PASSWORD`; never point them at application data. The PR test and publish workflows provide a `postgres:16` service container for these suites alongside the installed binaries, and `turbo.json` passes the variables through to the test tasks.
 

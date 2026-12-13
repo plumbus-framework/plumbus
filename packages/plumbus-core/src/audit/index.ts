@@ -23,4 +23,9 @@ export type {
   AuditWriteFailure,
   TransactionAuditBinding,
 } from './service.js';
-export { AUDIT_WRITE_BATCH_SIZE, createDatabaseAuditWriter } from './writer.js';
+export {
+  AUDIT_WRITE_BATCH_SIZE,
+  createBatchedAuditWriter,
+  createDatabaseAuditWriter,
+} from './writer.js';
+export type { BatchedAuditWriter, BatchedAuditWriterOptions } from './writer.js';

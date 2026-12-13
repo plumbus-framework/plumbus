@@ -40,6 +40,15 @@
 - Room and AudioStream constructor mocks migrated to constructable implementations for Vitest 5, keeping the audio/session assertions (stable 0.3.0).
 - Runs on `@plumbus/core` 0.9.0-beta.0, which also carries the stable core 0.8.0 fixes (PLB-01..PLB-10: event delivery policy, Redis startup and claim/reclaim recovery, flow claim fencing, durable scheduler ticks and schedule definitions, retry deadlines and flow dead letters, durable job publication, configuration overrides and app config files) and core 0.8.1's background-loop fixes (scheduler poll, delayed-wake promoter).
 
+## 0.3.2 — 2026-12-11
+
+Memory-safety and audio cleanup fixes. No peer range changes.
+
+### Fixed
+
+- **Prevented native ONNX/RNNoise init-vs-close leaks** when a LiveKit session closes while noise cancellation is initializing.
+- **Stream & browser track teardown.** Closed inbound `AudioStream` instances and detached browser audio tracks on disconnect, wired `resetAudioOutput()` on barge-in, and fixed the stereo double-downmix bug in client PCM resampling.
+
 ## 0.3.1 — 2026-11-02
 
 - **Requires `@plumbus/core` 0.8.3+ and `@plumbus/voice` 0.6.1+** (peers `">=0.8.3 <0.9.0"` / `">=0.6.1 <0.7.0"`, were `0.8.x` / `0.6.x`): this release imports `@plumbus/core/sdk` and `@plumbus/voice/session`, which earlier versions do not have. Upgrade core and voice together with this package.

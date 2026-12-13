@@ -7,6 +7,7 @@ export const SAFE_ERROR_METADATA_KEYS = [
   'docUrl',
   'reason',
   'executionId',
+  'retryable',
 ] as const;
 
 export type SafeErrorMetadataKey = (typeof SAFE_ERROR_METADATA_KEYS)[number];

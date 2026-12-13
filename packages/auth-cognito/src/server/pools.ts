@@ -95,6 +95,8 @@ export interface CognitoPoolAdministration {
   }): Promise<{ deleted: boolean }>;
   readMfaPolicy(userPoolId: string): Promise<CognitoMfaPolicy>;
   issuerFor(userPoolId: string): string;
+  /** Releases the underlying AWS SDK HTTP client when owned by this instance. */
+  close?(): void;
 }
 
 const TOKEN_MINUTES = {
@@ -211,7 +213,7 @@ function assertSpec(spec: AttestedUserPoolSpec): void {
 export function createCognitoPoolAdministration(
   options: CognitoPoolAdministrationOptions,
 ): CognitoPoolAdministration {
-  const { send } = openCognitoConnection(options);
+  const { send, destroy } = openCognitoConnection(options);
   const warn = (message: string) =>
     options.logger ? options.logger.warn(message) : console.warn(`[plumbus] ${message}`);
   const issuerFor = (userPoolId: string) =>
@@ -439,5 +441,11 @@ export function createCognitoPoolAdministration(
     };
   }
 
-  return Object.freeze({ ensureAttestedUserPool, deleteUserPool, readMfaPolicy, issuerFor });
+  return Object.freeze({
+    ensureAttestedUserPool,
+    deleteUserPool,
+    readMfaPolicy,
+    issuerFor,
+    close: destroy,
+  });
 }

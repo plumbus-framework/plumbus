@@ -61,6 +61,9 @@ export const configOverridesSchema = z
         poolSize: positive.int(),
         statementTimeoutMs: timeoutMs,
         idleInTransactionTimeoutMs: timeoutMs,
+        poolEnforce: z.boolean(),
+        poolIdleTimeoutSec: z.number().int().min(0),
+        poolConnectTimeoutSec: positive.int(),
       })
       .partial()
       .strict(),

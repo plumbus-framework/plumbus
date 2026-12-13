@@ -21,7 +21,7 @@ import { createFlowEngine } from '../flows/engine.js';
 import { createFlowService } from '../flows/flow-service.js';
 import { FlowRegistry } from '../flows/registry.js';
 import { createTranslationService, TranslationRegistry } from '../translations/index.js';
-import { createStructuredLogger, withLogMasking } from '../observability/metrics.js';
+import { createStructuredLogger } from '../observability/metrics.js';
 import type { PlumbusConfig } from '../types/config.js';
 import type { AuthContext } from '../types/security.js';
 import type { ContextDependencies } from '../execution/context-factory.js';
@@ -31,12 +31,16 @@ import type { EventQueue } from '../events/queue.js';
 
 import type { DiscoveredResources } from '../cli/discover.js';
 import type { ServerExtensions } from './bootstrap.js';
+import { resolveIdempotencyStoreExtension } from './idempotency-store-extension.js';
+import type { IdempotencyStore } from '../idempotency/index.js';
 import type { AuthAdapter } from '../auth/index.js';
 export interface ResourceContext {
   config: PlumbusConfig;
   db: PostgresJsDatabase;
   capabilities: CapabilityRegistry;
   routeConfig: RouteGeneratorConfig;
+  /** Resolved `idempotencyStore` export of app/server.ts, if any (also wired into ctx deps). */
+  idempotencyStore?: IdempotencyStore;
   jobQueue?: EventQueue;
   closeQueues: () => Promise<void>;
   closeDb: () => Promise<void>;
@@ -121,6 +125,7 @@ export async function buildResourceContext(options: {
         })
       : undefined;
 
+    const idempotencyStore = resolveIdempotencyStoreExtension(extensions.idempotencyStore, db);
     const routeConfig: RouteGeneratorConfig = {
       db,
       authAdapter,
@@ -129,15 +134,12 @@ export async function buildResourceContext(options: {
       createDependencies: (auth: AuthContext, options?): ContextDependencies => {
         const invocationEmitScope = createInvocationEmitScope();
         const locale = options?.locale ?? defaultLocale;
-        const requestLogger = withLogMasking(
-          createStructuredLogger({
-            component,
-            tenantId: auth.tenantId,
-            actorId: auth.userId,
-            maskKeys,
-          }),
+        const requestLogger = createStructuredLogger({
+          component,
+          tenantId: auth.tenantId,
+          actorId: auth.userId,
           maskKeys,
-        );
+        });
         return wireContextDependencies(
           {
             db,
@@ -158,6 +160,7 @@ export async function buildResourceContext(options: {
             config: config as unknown as Record<string, unknown>,
             translations: createTranslationService(translationRegistry, locale),
             invocationEmitScope,
+            ...(idempotencyStore ? { idempotencyStore } : {}),
             ...buildCapabilityRuntimeDeps(capabilities),
           },
         );
@@ -169,6 +172,7 @@ export async function buildResourceContext(options: {
       db,
       capabilities,
       routeConfig,
+      ...(idempotencyStore ? { idempotencyStore } : {}),
       ...(queues?.isDurable ? { jobQueue: queues.jobs } : {}),
       closeQueues: async () => {
         await queues?.close();

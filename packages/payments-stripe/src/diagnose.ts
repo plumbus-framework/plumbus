@@ -6,6 +6,7 @@ import Stripe from 'stripe';
 import { reconcileCatalog } from './catalog.js';
 import {
   STRIPE_PLATFORM_SNAPSHOT_EVENTS,
+  STRIPE_METER_EVENTS,
   STRIPE_SNAPSHOT_EVENTS,
   STRIPE_SNAPSHOT_SOURCES,
   STRIPE_THIN_EVENTS,
@@ -17,6 +18,7 @@ export const STRIPE_API_VERSION = Stripe.API_VERSION;
 export const STRIPE_DESTINATION_NAMES = {
   snapshot: 'plumbus-payments-sellers',
   thin: 'plumbus-payments-accounts',
+  meters: 'plumbus-payments-meters',
 } as const;
 
 interface DestinationPlan {
@@ -57,9 +59,33 @@ const PLATFORM_PLANS: readonly DestinationPlan[] = [
   },
 ];
 
-/** The destinations an app needs: with sellers (the default) or platform only. */
-export function destinationPlans(sellers = true): readonly DestinationPlan[] {
-  return sellers ? MARKETPLACE_PLANS : PLATFORM_PLANS;
+/**
+ * Usage meter error reports, for apps that bill usage meters. They are thin
+ * events from `@self`, so a marketplace receives them on its existing thin
+ * destination (`plumbus-payments-accounts`, same signing secret). A platform
+ * without sellers has no thin destination; it gets this one, with its own
+ * secret. Either way it is optional: without it, usage Stripe rejects after
+ * accepting it goes unreported, as before.
+ */
+const METER_PLAN: DestinationPlan = {
+  name: STRIPE_DESTINATION_NAMES.meters,
+  format: 'thin',
+  events: STRIPE_METER_EVENTS,
+  sources: ['@self'],
+};
+
+/**
+ * The destinations `webhooks setup` creates or updates: with sellers (the
+ * default) or platform only. With `meters`, the meter error report is added
+ * to the existing thin destination (sellers) or to `plumbus-payments-meters`
+ * (platform only).
+ */
+export function destinationPlans(sellers = true, meters = false): readonly DestinationPlan[] {
+  if (!meters) return sellers ? MARKETPLACE_PLANS : PLATFORM_PLANS;
+  if (!sellers) return [...PLATFORM_PLANS, METER_PLAN];
+  return MARKETPLACE_PLANS.map((plan) =>
+    plan.format === 'thin' ? { ...plan, events: [...plan.events, ...STRIPE_METER_EVENTS] } : plan,
+  );
 }
 
 type Destination = Stripe.V2.Core.EventDestination;
@@ -86,10 +112,18 @@ export async function diagnoseStripe(input: {
   catalog: CatalogInput | undefined;
   /** The config has sellers (default). Without them Connect is not needed. */
   sellers?: boolean;
+  /**
+   * The config bills usage meters and `@plumbus/payments` processes meter
+   * error reports. Undefined from releases that cannot (no meter checks).
+   */
+  meters?: boolean;
 }): Promise<PaymentsFinding[]> {
   const findings: PaymentsFinding[] = [];
   const sellers = input.sellers ?? true;
+  // Required destinations only: meter error reports are an optional extra,
+  // checked separately, so they never turn into a failure.
   const plans = destinationPlans(sellers);
+  let secretCount: number | null = null;
   let key: string;
   try {
     key = await input.secretKey();
@@ -124,6 +158,7 @@ export async function diagnoseStripe(input: {
 
   try {
     const secrets = await input.webhookSecrets();
+    secretCount = secrets.length;
     if (secrets.length < plans.length) {
       findings.push({
         level: 'warning',
@@ -160,10 +195,12 @@ export async function diagnoseStripe(input: {
     const destinations = (
       await stripe.v2.core.eventDestinations.list({ include: ['webhook_endpoint.url'], limit: 20 })
     ).data;
+    const foundByName = new Map<string, Destination>();
     for (const plan of plans) {
       const { format, name } = plan;
       const named = destinations.filter((d) => d.event_payload === format && d.name === name);
       const found = pick(named, plan, input.webhookUrl);
+      if (found) foundByName.set(name, found);
       if (found && named.length > 1) {
         findings.push({
           level: 'warning',
@@ -223,6 +260,18 @@ export async function diagnoseStripe(input: {
         });
       }
     }
+    findings.push(
+      ...meterReportFindings({
+        destinations,
+        foundByName,
+        sellers,
+        meters: input.meters,
+        catalogHasMeters: (input.catalog?.meters.length ?? 0) > 0,
+        webhookUrl: input.webhookUrl,
+        secretCount,
+        requiredSecrets: plans.length,
+      }),
+    );
   } catch (err) {
     findings.push({
       level: 'error',
@@ -252,16 +301,102 @@ export async function diagnoseStripe(input: {
   return findings;
 }
 
+const METER_HELP =
+  'Usage Stripe rejects after accepting it (for example for a deleted customer) is not reported to this app; ' +
+  'with it, Plumbus emits payments.usage.rejected (see docs/payments/billing.md).';
+
+/**
+ * Optional meter error report checks. Never `error`: without the report, usage
+ * Stripe rejects later goes unreported, exactly as before it existed.
+ */
+function meterReportFindings(input: {
+  destinations: Destination[];
+  foundByName: ReadonlyMap<string, Destination>;
+  sellers: boolean;
+  meters: boolean | undefined;
+  catalogHasMeters: boolean;
+  webhookUrl: string | undefined;
+  secretCount: number | null;
+  requiredSecrets: number;
+}): PaymentsFinding[] {
+  if (input.meters === undefined) {
+    return input.catalogHasMeters
+      ? [
+          {
+            level: 'info',
+            code: 'stripe_meter_error_reports_unsupported',
+            message: `This @plumbus/payments release does not process Stripe meter error reports. ${METER_HELP} Upgrade @plumbus/payments to receive them.`,
+          },
+        ]
+      : [];
+  }
+  if (!input.meters) return [];
+  const [meterEvent] = STRIPE_METER_EVENTS;
+  if (input.sellers) {
+    const thin = input.foundByName.get(STRIPE_DESTINATION_NAMES.thin);
+    // A missing thin destination is already an error above.
+    if (!thin || STRIPE_METER_EVENTS.every((type) => thin.enabled_events.includes(type))) {
+      return [];
+    }
+    return [
+      {
+        level: 'info',
+        code: 'stripe_meter_error_reports_off',
+        message: `${METER_HELP} Run plumbus payments webhooks setup again to add ${meterEvent} to "${STRIPE_DESTINATION_NAMES.thin}"; it keeps its signing secret.`,
+      },
+    ];
+  }
+  const named = input.destinations.filter(
+    (d) => d.event_payload === METER_PLAN.format && d.name === METER_PLAN.name,
+  );
+  const found = pick(named, METER_PLAN, input.webhookUrl);
+  if (!found) {
+    return [
+      {
+        level: 'info',
+        code: 'stripe_meter_error_reports_off',
+        message: `${METER_HELP} Optional: run plumbus payments webhooks setup again to create the thin destination "${METER_PLAN.name}", then add its signing secret to your webhook secrets.`,
+      },
+    ];
+  }
+  const findings: PaymentsFinding[] = [];
+  const warn = (code: string, message: string) =>
+    findings.push({ level: 'warning', code: `stripe_meters_destination_${code}`, message });
+  if (found.status !== 'enabled')
+    warn('disabled', `Event destination "${METER_PLAN.name}" is disabled`);
+  if (input.webhookUrl && found.webhook_endpoint?.url !== input.webhookUrl) {
+    warn(
+      'url',
+      `Event destination "${METER_PLAN.name}" points at ${found.webhook_endpoint?.url ?? '(none)'}, not ${input.webhookUrl}`,
+    );
+  }
+  if (!hasSources(found, METER_PLAN.sources)) {
+    warn('sources', `Event destination "${METER_PLAN.name}" does not take events from @self`);
+  }
+  const missing = METER_PLAN.events.filter((type) => !found.enabled_events.includes(type));
+  if (missing.length > 0) {
+    warn('events', `Event destination "${METER_PLAN.name}" is missing: ${missing.join(', ')}`);
+  }
+  if (input.secretCount !== null && input.secretCount < input.requiredSecrets + 1) {
+    warn(
+      'secret',
+      `Event destination "${METER_PLAN.name}" exists, but only ${input.secretCount} webhook signing secrets are configured; add its secret or its deliveries fail verification`,
+    );
+  }
+  return findings;
+}
+
 export async function setupStripeDestinations(
   stripe: Stripe,
   url: string,
   sellers = true,
+  meters = false,
 ): Promise<WebhookSetupResult> {
   const existing = (
     await stripe.v2.core.eventDestinations.list({ include: ['webhook_endpoint.url'], limit: 20 })
   ).data;
   const result: WebhookSetupResult = { destinations: [] };
-  for (const plan of destinationPlans(sellers)) {
+  for (const plan of destinationPlans(sellers, meters)) {
     const found = existing.find(
       (d) =>
         d.name === plan.name &&

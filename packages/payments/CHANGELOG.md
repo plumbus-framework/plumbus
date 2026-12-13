@@ -29,6 +29,36 @@
 - **Vitest 5.0.4** test toolchain and the Node floor `^22.12.0 || ^24.0.0 || >=26.0.0` (was `>=20.6.0`), with package instructions and compatibility guidance refreshed for core 0.8 and agent wiring v21 (stable 0.3.0).
 - Runs on `@plumbus/core` 0.9.0-beta.0, which also carries the stable core 0.8.0 fixes (PLB-01..PLB-10: event delivery policy, Redis startup and claim/reclaim recovery, flow claim fencing, durable scheduler ticks and schedule definitions, retry deadlines and flow dead letters, durable job publication, configuration overrides and app config files) and core 0.8.1's background-loop fixes (scheduler poll, delayed-wake promoter).
 
+## 0.3.3 — 2026-12-13
+
+No required configuration, setup, or migration. Existing `aiUsageBridge` options and error handling keep working.
+
+### Fixed
+
+- **AI usage bridge follows replaced billing customers.** `replaceBillingCustomer` now writes the new provider customer id through every `aiUsageBridge` cache in the process. When the provider answers a meter event with `payments_provider_customer_missing`, the bridge drops the entry, re-reads the billing customer row, and retries once if the row names a different customer. Otherwise the hook throws the provider's error as before (same `code`, `reason: 'payments_provider_customer_missing'`, provider metadata, message starting with the provider's message) with extra fields: `usageReason: 'payments_usage_customer_missing'`, `aiCostRecordId`, `tenantId`, `meter`, `retried`.
+- **Shorter, checked bridge cache.** `customerCacheTtlMs` now defaults to 30 seconds (was 5 minutes). The new `customerRevalidateMs` option (default 5 seconds; `0` turns it off) adds a cross-process check: one query per interval reads billing customers whose `updated_at` changed since the previous check and patches cached ids that differ. A failed or malformed check, or more than 500 changed rows, drops the whole cache; it never fails metering. No migration is needed.
+- **Bridge options never throw.** Values 0.3.2 accepted keep their meaning: negative means `0`, a fractional `customerCacheMaxEntries` is rounded down, `Infinity` is kept. `NaN` now uses the default instead of an unbounded, never-expiring cache. Each fixed-up value logs one warning.
+- Bridge caches are held weakly by the runtime, so a bridge created per call (not recommended, but it worked in 0.3.2) does not accumulate.
+
+### Added
+
+- **`payments.usage.rejected`** (platform-level, no tenant): the provider rejected usage it had accepted. The event carries `identifier`, `aiCostRecordId`, `providerCustomerId`, `code`, `meter`, and the report window. A new `usage_rejected` provider state change drops the reported customer from bridge caches in the worker's process. `ProviderEventRouting.platformWide` lets a provider mark such an event so ingest records it without a tenant instead of ignoring it.
+- **`aiUsageBridge(...).resubmit(record, db, { rejectedCustomerId })`** meters a rejected AI call again onto the owner's current provider customer, with the identifier `plumbus-ai-resubmit:<customer>:<aiCostRecordId>` (deduplicated by the provider). It refuses while the billing customer still names the rejected customer.
+- `PaymentProvider.diagnose` and `setupWebhooks` receive `meters: true|false` (whether `billing.meters` is configured), so a provider can offer usage error reports. Providers that ignore it are unaffected. Bridge types (`AiUsageBridge`, `AiUsageBridgeDb`, `AiUsageBridgeOptions`, `AiUsageResubmitResult`) and the default constants are exported.
+- The fake provider accepts usage for unknown customers and rejects it later through `meterErrorReport()`, as Stripe does (`rejectedUsage` lists what was rejected).
+
+## 0.3.2 — 2026-12-11
+
+Query throughput and caching improvements. No required database migration and no peer range changes.
+
+### Added
+
+- **Optional additive secondary indexes** on `PaymentClient.userId`, `PaymentSubscription.requestId`, and `PaymentSubscription.providerCheckoutId`. Safe without migrating first; emitted as non-unique indexes on the next `plumbus migrate generate`.
+
+### Fixed
+
+- **Reduced redundant queries** with `limit: 1` lookup in `hasFeature()` and a bounded LRU+TTL billing-customer cache in `aiUsageBridge`.
+
 ## 0.3.1 — 2026-11-02
 
 - **Requires `@plumbus/core` 0.8.3 or later** (peer `">=0.8.3 <0.9.0"`, was `0.8.x`): this release imports `@plumbus/core/sdk`, which core 0.8.2 does not have. Upgrade core together with this package.

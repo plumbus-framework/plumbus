@@ -13,7 +13,7 @@ Security properties of `@plumbus/auth` and how they compose with Plumbus deny-by
 | Session identifier | Opaque random token; store holds HMAC hash only |
 | Principal payload (userId, issuer, subject) | Envelope encryption via `storageProtection` |
 | CSRF token | Stored as hash; compared timing-safe on mutating requests |
-| Login state (PKCE verifier, nonce) | Short-lived transaction rows; browser binding cookie |
+| Login state (PKCE verifier, nonce) | Short-lived transaction rows; browser binding cookie; per-client login-start limit |
 | Application login context (`loginContext`) | Sealed in the same transaction row — see [Login context](#login-context) |
 | OIDC tokens | Used during callback only — not stored in session cookie |
 
@@ -141,6 +141,26 @@ Attaching context proves the login attempt carried a valid invitation — **not*
 
 ---
 
+## Abuse and capacity controls
+
+**Login transaction exhaustion.** Login start is unauthenticated, and a client that drops the binding cookie gets a new binding (and a new per-browser quota) every time. The defenses are:
+
+1. **`transactions.loginStartLimit`** (on by default). It limits starts per client key (`request.ip`, IPv6 by /64) before any transaction is written. Live windows are never evicted; when the client table is full, new IPv6 /64s are charged to their /48 and everything else to a shared overflow bucket, so address rotation cannot reset counters. Loopback/private/CGNAT/link-local addresses are not limited (with or without `trustProxy`), because they cannot be told apart from a shared proxy or inner proxy hop; public addresses are. `limitPrivateClients: true` opts into limiting them. Configure `trustProxy` correctly so public clients behind your proxy are limited per client (the runtime warns once when it is missing); see [configuration.md](./configuration.md#login-start-limit).
+2. **Stores never refuse a new login and evict fairly.** At capacity the memory store drops expired transactions, then the oldest transaction of the client bucket (IPv4 address / IPv6 /48, stored as an HMAC) holding the most. The PostgreSQL store does the same at `maxOutstandingTransactions` (default 100000). A flooder evicts its own pending logins; an evicted transaction fails its callback safely.
+3. The 60-second sweep removes expired rows.
+
+Residual risk: an attacker with many addresses (a botnet, or many /48s) gets that many quotas and buckets; once every bucket holds one transaction, eviction falls back to oldest-first, which shortens the time a real user has to finish login to about `capacity ÷ attack rate`. During a large multi-prefix flood, new clients may share the overflow quota until windows expire. The PostgreSQL cap is soft under concurrency. Add edge rate limiting (WAF/CDN) for internet-facing deployments.
+
+**Session store capacity.** Logins evict within their own application first. The memory session store applies the per-user cap first. At global capacity it sweeps expired sessions, then replaces the same user's oldest session in the same application. A new user takes the least recently used session of the same application's user holding the most sessions, if that user holds more than one (fair share), so one account cannot occupy the store and lock everyone else out. Otherwise it evicts the application's least recently used session (0.3.2's eviction, scoped to the application), so new logins keep working when every user holds one session. Only when the application holds no session at all — the store is full of other applications' sessions — is the store-wide oldest session evicted (0.3.2 behaviour), admitting that application's first login; after that its users evict within the application. Use one memory store per application for full isolation.
+
+**Concurrent session caps (PostgreSQL).** `createWithSessionCap` and `evictOldestForUser` open their own transaction explicitly at READ COMMITTED (whatever `default_transaction_isolation` says) and take `pg_advisory_xact_lock(hashtext(applicationId), hashtext(userLookup))` before they insert and evict. Parallel logins by one user on different connections are serialized, so `maxSessionsPerUser` holds. Under REPEATABLE READ or SERIALIZABLE the snapshot predates the lock wait, so the lock would not help. If the store is handed a caller's transaction at such a level, it writes as 0.3.2 did, without the lock, and warns once. Concurrent logins inside such transactions can then exceed the cap. If the database refuses READ COMMITTED or advisory locks (SQLSTATE `0A000`, `42883`, `42704`, `42501`, `25001`, `22023`), the store warns once and uses the 0.3.2 transaction from then on, so logins never fail because of the lock. Other errors raised before the session is written only send that one write down the 0.3.2 path. The isolation level is read from both postgres-js (`rows[]`) and node-postgres (`{ rows }`) results; if it can't be read, the lock is still taken.
+
+**Discovery isolation.** Discovered OIDC configurations embed the client id, client secret, client authentication method and bounded fetch. Each runtime owns its discovery cache, keyed by a fingerprint of that registration (provider id, issuer, client id, auth method, a SHA-256 of the secret, environment, fetch timeout). Two runtimes in one process that register different clients for the same issuer never share credentials.
+
+**Storage key ids.** Keys are held in frozen null-prototype records and read only through own-property lookups, so a key id's characters cannot reach object prototypes. Only an active key named `__proto__` is rejected, because 0.3.2 broke every login with it; a decrypt-only `__proto__` is skipped with a warning. Ids that break the envelope format (empty, or containing `.`) and ids over 256 characters load with a one-time warning, as they loaded in 0.3.2 (see [configuration.md](./configuration.md#storage-protection)). A forged envelope naming `__proto__`, `constructor` or `toString` fails as an unknown key id.
+
+---
+
 ## Audit events
 
 When `auditWriter` is configured, the runtime emits:
@@ -149,7 +169,7 @@ When `auditWriter` is configured, the runtime emits:
 |---|---|
 | `auth.login.started` | Redirect to IdP |
 | `auth.login.succeeded` | Session created after callback |
-| `auth.login.failed` / `cancelled` / `denied` | Callback errors |
+| `auth.login.failed` / `cancelled` / `denied` | Callback errors (`reason: 'session_store_capacity'` if a session store refuses the new session; the built-in memory store no longer does) |
 | `auth.logout` | Local session cleared |
 | `auth.session.replaced` | Session cap eviction |
 

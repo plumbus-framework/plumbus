@@ -107,6 +107,7 @@ export async function loadServerExtensions(
       if (requestDataPlane === 'resolved' || requestDataPlane === 'control-plane') {
         extensions.requestDataPlane = requestDataPlane;
       }
+      extensions.mcpServer = mod.mcpServer ?? mod.default?.mcpServer;
       const authenticationRuntime = mod.authenticationRuntime ?? mod.default?.authenticationRuntime;
       if (authenticationRuntime !== undefined) {
         extensions.authenticationRuntime = authenticationRuntime;
@@ -117,10 +118,11 @@ export async function loadServerExtensions(
       }
       const idempotencyStore = mod.idempotencyStore ?? mod.default?.idempotencyStore;
       if (
-        idempotencyStore &&
-        typeof idempotencyStore.claim === 'function' &&
-        typeof idempotencyStore.complete === 'function' &&
-        typeof idempotencyStore.abort === 'function'
+        typeof idempotencyStore === 'function' ||
+        (idempotencyStore &&
+          typeof idempotencyStore.claim === 'function' &&
+          typeof idempotencyStore.complete === 'function' &&
+          typeof idempotencyStore.abort === 'function')
       ) {
         extensions.idempotencyStore = idempotencyStore;
       }

@@ -203,6 +203,8 @@ export function createLoginFlow(deps: LoginFlowDeps) {
       query: Record<string, string>;
       contextParams?: Readonly<Record<string, string>>;
       cookies: Readonly<Record<string, string>>;
+      /** Network group of the client (IPv4 address / IPv6 /48) for fair store eviction. */
+      clientBucket?: string;
     }) {
       const provider = deps.config.providers[input.providerId];
       if (!provider) {
@@ -237,6 +239,7 @@ export function createLoginFlow(deps: LoginFlowDeps) {
         providerParams: { ...paramResult.params },
         ...(applicationContext ? { applicationContext } : {}),
         bindingRaw: binding.bindingRaw,
+        ...(input.clientBucket ? { clientBucket: input.clientBucket } : {}),
         now: nowFn(),
       });
 

@@ -256,6 +256,7 @@ export function createExecutionContext(deps: ContextDependencies): ExecutionCont
     approvals: deps.approvals,
     authorizationProvider: deps.authorizationProvider,
     artifacts: deps.artifacts,
+    idempotencyStore: deps.idempotencyStore,
   };
 
   const ctx: ExecutionContext = {

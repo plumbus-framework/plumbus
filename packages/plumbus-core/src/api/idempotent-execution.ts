@@ -21,6 +21,8 @@ export type IdempotentExecutionOutcome<T> =
   | { kind: 'conflict'; reason: 'principal' | 'payload' }
   /** Another request holds a live claim on the key: 409 with `Retry-After`. */
   | { kind: 'in-progress'; retryAfterSeconds: number }
+  /** The in-flight request this duplicate waited on failed or aborted: retryable 409. */
+  | { kind: 'aborted'; error: IdempotencyAbortedError }
   /** This request ran the capability. */
   | { kind: 'executed'; result: CapabilityResult<T> };
 
@@ -32,6 +34,12 @@ export interface ExecuteIdempotentlyParams<T> {
   options?: IdempotencyStoreOptions;
   /** Runs the capability; pass the options on to `executeCapability`. */
   execute: (options: ExecuteCapabilityOptions | undefined) => Promise<CapabilityResult<T>>;
+  /**
+   * Whether an in-flight waiter whose leader aborted claims the key and runs the handler.
+   * Defaults to `true` for core `/api` routes; set `false` to return `{ kind: 'aborted' }`
+   * (retryable 409) instead of running a failed mutation a second time on a duplicate request.
+   */
+  retryOnInFlightAbort?: boolean;
 }
 
 /**
@@ -58,6 +66,9 @@ export async function executeIdempotently<T>(
         return { kind: 'replay', result: record.result };
       } catch (waitErr) {
         if (!(waitErr instanceof IdempotencyAbortedError)) throw waitErr;
+        if (params.retryOnInFlightAbort === false) {
+          return { kind: 'aborted', error: waitErr };
+        }
         claim = await store.claim(key, payloadHash, principal, params.options);
         continue;
       }

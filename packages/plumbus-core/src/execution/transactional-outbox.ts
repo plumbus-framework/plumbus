@@ -353,8 +353,13 @@ export function createTransactionRunner(config: TransactionRunnerConfig): WithTr
     options?: TransactionRunOptions,
   ): Promise<T> => {
     const deferred: Array<() => Promise<void>> = [];
+    const rollback: Array<() => Promise<void>> = [];
+    // Idempotent calls whose results are stored on commit; repeats in this transaction read it.
+    const pendingIdempotency: NonNullable<TransactionScope['pendingIdempotency']> = new Map();
     const run = createRun(options?.acquireTimeoutMs);
     run.scope.deferred = deferred;
+    run.scope.rollback = rollback;
+    run.scope.pendingIdempotency = pendingIdempotency;
     let result: T;
     try {
       if (options?.begin !== 'lazy') await run.openEagerly();
@@ -362,6 +367,15 @@ export function createTransactionRunner(config: TransactionRunnerConfig): WithTr
       await run.succeeded();
     } catch (err) {
       await run.failed();
+      // Release work that only made sense if the transaction committed (idempotency claims).
+      for (const callback of rollback) {
+        try {
+          await callback();
+        } catch (rollbackErr) {
+          console.error('[plumbus] rollback callback failed', rollbackErr);
+        }
+      }
+      pendingIdempotency.clear();
       throw err;
     }
     // Post-commit callbacks must not fail the already-committed capability or
@@ -373,6 +387,7 @@ export function createTransactionRunner(config: TransactionRunnerConfig): WithTr
         console.error('[plumbus] deferred post-commit callback failed', err);
       }
     }
+    pendingIdempotency.clear();
     return result;
   };
 }

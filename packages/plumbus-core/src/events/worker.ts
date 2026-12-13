@@ -6,7 +6,7 @@ import {
   isDeferredDelivery,
   type RetryPolicy,
 } from '../config/index.js';
-import { DataValidationError } from '../errors/index.js';
+import { DataValidationError, DeliveryAbandonedError } from '../errors/index.js';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import type { PlumbusMetrics } from '../observability/metrics.js';
 import { acquireDataPlane } from '../tenancy/data-plane-resolver.js';
@@ -185,14 +185,81 @@ export function createEventWorker(config: WorkerConfig) {
     }
   }
 
+  let stopController = new AbortController();
+
   function sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, ms));
+    if (stopController.signal.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        stopController.signal.removeEventListener('abort', onAbort);
+        resolve();
+      }, ms);
+      timer.unref?.();
+      stopController.signal.addEventListener('abort', onAbort, { once: true });
+    });
   }
 
+  /** Deliveries being handled now, each with the controller that abandons it. */
+  const activeDeliveries = new Set<{ controller: AbortController; eventId: string }>();
+  /** Settles when each delivery's own work (including an abandoned handler) returns. */
+  const handling = new Set<Promise<void>>();
+
+  /**
+   * Settle with `work`, or reject with the abort reason as soon as `signal` fires — so an
+   * abandoned delivery settles (and the queue stops waiting on it) even when its handler
+   * never returns.
+   */
+  function settleOrAbandon(work: Promise<void>, signal: AbortSignal): Promise<void> {
+    if (signal.aborted) return Promise.reject(signal.reason);
+    return new Promise<void>((resolve, reject) => {
+      const onAbort = () => reject(signal.reason);
+      signal.addEventListener('abort', onAbort, { once: true });
+      work.then(
+        () => {
+          signal.removeEventListener('abort', onAbort);
+          resolve();
+        },
+        (err: unknown) => {
+          signal.removeEventListener('abort', onAbort);
+          reject(err);
+        },
+      );
+    });
+  }
+
+  /**
+   * Deliver one envelope. The work runs under a per-delivery AbortSignal (passed to each
+   * consumer as `delivery.signal`). When the worker abandons it at shutdown
+   * ({@link abandonActive}), this rejects at once with `DeliveryAbandonedError`, so a durable
+   * queue does not acknowledge the message, and the background work is fenced: it never marks
+   * the event processed, dead-letters it, retries it or writes delivery audit rows.
+   */
   async function deliver(envelope: EventEnvelope): Promise<void> {
+    const controller = new AbortController();
+    const entry = { controller, eventId: envelope.id };
+    activeDeliveries.add(entry);
+    const work = deliverUnderSignal(envelope, controller.signal);
+    const settled = work.then(
+      () => undefined,
+      () => undefined,
+    );
+    handling.add(settled);
+    void settled.finally(() => handling.delete(settled));
+    try {
+      await settleOrAbandon(work, controller.signal);
+    } finally {
+      activeDeliveries.delete(entry);
+    }
+  }
+
+  async function deliverUnderSignal(envelope: EventEnvelope, signal: AbortSignal): Promise<void> {
     const planes = deliveryPlane(envelope);
     try {
-      await deliverOn(envelope, planes.get);
+      await deliverOn(envelope, planes.get, signal);
     } finally {
       planes.release();
     }
@@ -201,7 +268,12 @@ export function createEventWorker(config: WorkerConfig) {
   async function deliverOn(
     envelope: EventEnvelope,
     planeFor: () => Promise<DeliveryPlane>,
+    signal: AbortSignal,
   ): Promise<void> {
+    /** Throws the abandonment reason once the delivery is abandoned; nothing is written after. */
+    const assertLive = (): void => {
+      if (signal.aborted) throw signal.reason;
+    };
     const matched = consumers.getConsumers(envelope.eventType, envelope.version);
     const deliveryStarted = Date.now();
 
@@ -261,6 +333,7 @@ export function createEventWorker(config: WorkerConfig) {
 
       // Idempotency guard
       const alreadyProcessed = await plane.idempotency.isProcessed(envelope.id, consumer.id);
+      assertLive();
       if (alreadyProcessed) continue;
 
       let lastError: string | undefined;
@@ -278,18 +351,29 @@ export function createEventWorker(config: WorkerConfig) {
           attempt,
           tenantId: envelope.tenantId,
         });
+        assertLive();
         try {
-          await consumer.handler(envelope);
+          await consumer.handler(envelope, { signal });
+          assertLive();
           succeeded = true;
         } catch (err) {
+          // Abandoned at shutdown: not a failure — no retry, no dead letter, no ack.
+          if (signal.aborted) throw signal.reason;
           if (isDeferredDelivery(err)) throw err;
           lastError = err instanceof Error ? err.message : String(err);
           permanent = isPermanentFailure(err);
           if (permanent) break;
-          if (attempt < maxRetries) await sleep(retryDelay(policy, attempt));
+          if (attempt < maxRetries) {
+            await sleep(retryDelay(policy, attempt));
+            if (stopController.signal.aborted) {
+              // Worker shutting down during backoff: throw so queue retains delivery for redelivery.
+              throw err;
+            }
+          }
         }
       }
 
+      assertLive();
       if (succeeded) {
         await plane.idempotency.markProcessed(envelope.id, consumer.id);
         metrics?.eventDelivered.inc({ consumer: consumer.id });
@@ -347,11 +431,38 @@ export function createEventWorker(config: WorkerConfig) {
     /** Start subscribing to the queue */
     start(): void {
       if (unsubscribe) return;
+      if (stopController.signal.aborted) {
+        stopController = new AbortController();
+      }
       unsubscribe = queue.subscribe(deliver);
+    },
+
+    /**
+     * Worker shutdown: abort every delivery still being handled with a
+     * `DeliveryAbandonedError` (its `delivery.signal`). Each settles at once without being
+     * acknowledged, so a durable queue redelivers it after the visibility timeout; whatever
+     * its handler does later is fenced (no processed mark, dead letter, retry or audit).
+     * Returns the abandoned event IDs.
+     */
+    abandonActive(): string[] {
+      const abandoned: string[] = [];
+      for (const { controller, eventId } of activeDeliveries) {
+        abandoned.push(eventId);
+        if (!controller.signal.aborted) {
+          controller.abort(new DeliveryAbandonedError(eventId));
+        }
+      }
+      return abandoned;
+    },
+
+    /** Deliveries still running (settles when each one's work returns, even if abandoned). */
+    inFlight(): Promise<void>[] {
+      return [...handling];
     },
 
     /** Stop the worker */
     stop(): void {
+      stopController.abort();
       if (unsubscribe) {
         unsubscribe();
         unsubscribe = null;

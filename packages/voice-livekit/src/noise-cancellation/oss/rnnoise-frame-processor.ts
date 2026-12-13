@@ -17,8 +17,10 @@ async function loadRnnoiseFactory(): Promise<Rnnoise | null> {
 
 class RnnoiseFrameProcessor extends FrameProcessor<AudioFrame> {
   private enabled = true;
+  private closed = false;
   private denoiseState: DenoiseState | null = null;
   private frameSize = 480;
+  private workFrame = new Float32Array(480);
   private pending = new Float32Array(0);
   private initPromise: Promise<void>;
 
@@ -36,8 +38,9 @@ class RnnoiseFrameProcessor extends FrameProcessor<AudioFrame> {
   }
 
   private async ensureReady(): Promise<void> {
-    if (this.denoiseState) return;
+    if (this.closed || this.denoiseState) return;
     const factory = await loadRnnoiseFactory();
+    if (this.closed) return;
     if (!factory) {
       throw new PlumbusError(
         ErrorCode.DependencyViolation,
@@ -45,7 +48,15 @@ class RnnoiseFrameProcessor extends FrameProcessor<AudioFrame> {
       );
     }
     this.frameSize = factory.frameSize;
-    this.denoiseState = factory.createDenoiseState();
+    if (this.workFrame.length !== this.frameSize) {
+      this.workFrame = new Float32Array(this.frameSize);
+    }
+    const state = factory.createDenoiseState();
+    if (this.closed) {
+      state.destroy();
+      return;
+    }
+    this.denoiseState = state;
   }
 
   process(frame: AudioFrame): AudioFrame {
@@ -60,10 +71,9 @@ class RnnoiseFrameProcessor extends FrameProcessor<AudioFrame> {
     let writeIndex = 0;
 
     for (let offset = 0; offset + this.frameSize <= merged.length; offset += this.frameSize) {
-      const chunk = merged.subarray(offset, offset + this.frameSize);
-      const working = new Float32Array(chunk);
-      this.denoiseState.processFrame(working);
-      output.set(working, writeIndex);
+      this.workFrame.set(merged.subarray(offset, offset + this.frameSize));
+      this.denoiseState.processFrame(this.workFrame);
+      output.set(this.workFrame, writeIndex);
       writeIndex += this.frameSize;
     }
 
@@ -80,6 +90,7 @@ class RnnoiseFrameProcessor extends FrameProcessor<AudioFrame> {
   }
 
   close(): void {
+    this.closed = true;
     this.denoiseState?.destroy();
     this.denoiseState = null;
     this.pending = new Float32Array(0);

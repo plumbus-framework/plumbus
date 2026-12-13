@@ -45,6 +45,27 @@
 - **Vitest 5.0.4** test toolchain and the Node floor `^22.12.0 || ^24.0.0 || >=26.0.0` (was `>=20.6.0`), with package instructions and compatibility guidance refreshed for core 0.8 and agent wiring v21 (stable 0.6.0).
 - Runs on `@plumbus/core` 0.9.0-beta.0, which also carries the stable core 0.8.0 fixes (PLB-01..PLB-10: event delivery policy, Redis startup and claim/reclaim recovery, flow claim fencing, durable scheduler ticks and schedule definitions, retry deadlines and flow dead letters, durable job publication, configuration overrides and app config files) and core 0.8.1's background-loop fixes (scheduler poll, delayed-wake promoter).
 
+## 0.6.4 — 2026-12-13
+
+### Security
+
+- **Bounded outbound buffering.** While bytes are already buffered, a TTS frame is dropped and counted when `bufferedAmount + frame` would exceed 8 MiB (reaching exactly 8 MiB is allowed). A frame sent on an empty buffer always goes out, whatever its size, as in 0.6.3. JSON data messages have no per-message size cap and get 1 MiB of headroom above the audio bound; a client that has stopped reading (bytes still buffered and the next data message would pass 9 MiB) is closed with `1013` instead of the server buffering without bound. `WebSocketTransportProvider.outboundDrops` reports the counts. No configuration change is needed; real `ws` sockets are called exactly as before.
+- **Sockets without `bufferedAmount`** are now bounded too. The transport counts outbound bytes itself and drains them at `UNTRACKED_SOCKET_DRAIN_BYTES_PER_SECOND` (1 MiB/s, over five times 48 kHz stereo PCM). Such a socket is still called exactly as in 0.6.3 (`send(audio, { binary: true })`, `send(text)`), unless its `send` declares a third parameter: then it is passed a completion callback, and once it acknowledges a send only acknowledgements free space.
+- **Behaviour change to note:** a voice client that stops reading for long enough that more than 9 MiB is queued is disconnected with close code `1013`. Before, the server kept buffering for it without limit.
+
+## 0.6.3 — 2026-12-11
+
+Memory-safety, audio pipeline, and transport performance fixes. No peer range changes.
+
+### Fixed
+
+- **Eliminated double-TTS WebSocket emission** by removing duplicate `onAudioChunk` pass-through alongside transport publishing.
+- **Barge-in audio reset & backpressure.** Added optional `TransportProvider.resetAudioOutput?()` hook invoked on `bargeIn()`, guarded WebSocket outbound queue size, and forwarded `AbortSignal` / `reader.cancel()` across TTS fetches.
+- **WebSocket lifecycle cleanup.** Made teardown idempotent, avoided scheduling idle timers on already-closed sockets, and fixed synchronous early-close races.
+- **Audio hot paths.** Fixed stereo double-downmix bug in `audio-resampler.ts`, made `applyPcm16InputGain` single-pass, hoisted repeated regex/encoder allocations, and bounded `providerOptionsCache`.
+
+## 0.6.2 — 2026-11-09
+
 ## 0.6.1 — 2026-11-02
 
 - **Requires `@plumbus/core` 0.8.3 or later** (peer `">=0.8.3 <0.9.0"`, was `0.8.x`): the runtime imports `@plumbus/core/sdk`, which core 0.8.2 does not have. Upgrade core together with voice.

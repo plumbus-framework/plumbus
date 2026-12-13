@@ -1,98 +1,20 @@
-import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
-import type { AuthContext } from '../types/security.js';
+import {
+  IdempotencyAbortedError,
+  type IdempotencyClaimResult,
+  type IdempotencyPrincipal,
+  type IdempotencyRecord,
+  type IdempotencyStore,
+  type IdempotencyStoreOptions,
+} from '../idempotency/index.js';
 
-export interface IdempotencyPrincipal {
-  userId?: string;
-  tenantId?: string;
-}
-
-export interface IdempotencyRecord {
-  payloadHash: string;
-  result: unknown;
-  principal: IdempotencyPrincipal;
-  expiresAt?: number;
-}
-
-export type IdempotencyClaimResult =
-  /**
-   * This request holds the key. A store that fences its claims returns the claim's `token`;
-   * the caller passes it back as `options.claimToken` to `complete`, `completeInTransaction`
-   * and `abort`.
-   */
-  | { status: 'new'; token?: string }
-  | { status: 'replay'; record: IdempotencyRecord }
-  | { status: 'conflict'; reason: 'principal' | 'payload' }
-  /** Same process: the first request is still running; `wait` settles with its outcome. */
-  | { status: 'in-flight'; wait: Promise<IdempotencyRecord> }
-  /**
-   * Another request (possibly in another process) holds a live claim on the key: answer 409
-   * with `Retry-After`. After `retryAfterSeconds` the claim either completed (replay) or its
-   * lease lapsed with no completion (the request runs again).
-   */
-  | { status: 'in-progress'; retryAfterSeconds: number };
-
-export interface IdempotencyStoreOptions {
-  /** Entry TTL in milliseconds; applied when a request completes successfully. */
-  ttlMs?: number;
-  /**
-   * The database the request's capability runs its transaction on (the route generator sets
-   * it): a database-backed store keeps the key there, so the completion can commit with the
-   * business writes. In-memory stores ignore it.
-   */
-  database?: PostgresJsDatabase;
-  /** Whether `database` is the control plane (`'spine'`) or a tenant data plane. */
-  plane?: 'spine' | 'tenant';
-  /** The token of this request's claim (`{ status: 'new', token }`), for complete/abort. */
-  claimToken?: string;
-  /**
-   * The caller's auth context (the core `/api` routes pass it), for a store that decides per
-   * request where a key is kept (`createDatabaseIdempotencyStore({ resolveDatabase })`).
-   */
-  auth?: AuthContext;
-}
-
-export interface IdempotencyStore {
-  /** `'memory'` for a process-local store; production and staging warn when one is active. */
-  readonly kind?: string;
-  claim(
-    key: string,
-    payloadHash: string,
-    principal: IdempotencyPrincipal,
-    options?: IdempotencyStoreOptions,
-  ): Promise<IdempotencyClaimResult>;
-  complete(key: string, result: unknown, options?: IdempotencyStoreOptions): Promise<void>;
-  /**
-   * Record the completion inside the capability's business transaction (`tx`, on
-   * `options.database`), so the business effect and the completion commit together or not at
-   * all. Throws when the claim was taken over by another request, which rolls the business
-   * transaction back. Resolves `false` when it cannot write there (the key is kept on another
-   * database): the caller then writes the completion after the capability returned
-   * (`complete`). Optional: without it the completion is always written that way.
-   */
-  completeInTransaction?(
-    tx: PostgresJsDatabase,
-    key: string,
-    result: unknown,
-    options?: IdempotencyStoreOptions,
-    // biome-ignore lint/suspicious/noConfusingVoidType: stores written before `false` existed resolve void, and must still satisfy this.
-  ): Promise<void | boolean>;
-  abort(key: string, options?: IdempotencyStoreOptions): Promise<void>;
-  /**
-   * The request is done with its claim (completed, released, or the execution threw): give
-   * back what the claim holds, such as a data-plane lease taken to reach the key's database.
-   * Optional. `executeIdempotently` calls it once after every claim that returned
-   * `{ status: 'new' }`.
-   */
-  release?(key: string, options?: IdempotencyStoreOptions): void;
-}
-
-/** Thrown when an in-flight idempotency claim is aborted (e.g. the first request failed). */
-export class IdempotencyAbortedError extends Error {
-  constructor() {
-    super('Idempotency claim aborted');
-    this.name = 'IdempotencyAbortedError';
-  }
-}
+export {
+  IdempotencyAbortedError,
+  type IdempotencyClaimResult,
+  type IdempotencyPrincipal,
+  type IdempotencyRecord,
+  type IdempotencyStore,
+  type IdempotencyStoreOptions,
+};
 
 const TTL_MULTIPLIERS: Record<string, number> = {
   s: 1_000,

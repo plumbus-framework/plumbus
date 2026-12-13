@@ -16,6 +16,8 @@ import {
   resolveAgentAudioTrackName,
 } from './session-helpers.js';
 
+const controlTextEncoder = new TextEncoder();
+
 export interface LiveKitVoiceSessionOptions {
   voiceName: string;
   tokenUrl: string;
@@ -131,13 +133,31 @@ export async function createLiveKitVoiceSession(
     eventReceiver.stream(reader),
   );
 
+  const attachedAudioTracks = new Map<string, import('livekit-client').RemoteTrack>();
+
   const releaseAgentAudio = (trackSid: string) => {
     audioCaptureCleanups.get(trackSid)?.();
     audioCaptureCleanups.delete(trackSid);
+    const track = attachedAudioTracks.get(trackSid);
+    attachedAudioTracks.delete(trackSid);
     const element = attachedAudioElements.get(trackSid);
     if (element) {
       try {
         (element as HTMLMediaElement).pause?.();
+      } catch {
+        // ignore
+      }
+      try {
+        (track as { detach?: (el?: HTMLMediaElement) => unknown } | undefined)?.detach?.(
+          element as HTMLMediaElement,
+        );
+      } catch {
+        // ignore
+      }
+      try {
+        if ('srcObject' in element) {
+          (element as HTMLMediaElement).srcObject = null;
+        }
       } catch {
         // ignore
       }
@@ -224,6 +244,7 @@ export async function createLiveKitVoiceSession(
       // that starts the session normally satisfies the gesture requirement.
     });
     attachedAudioElements.set(publication.trackSid, element);
+    attachedAudioTracks.set(publication.trackSid, track);
     activeAgentAudioTrackSid = publication.trackSid;
     console.info('[voice-client] agent audio sink attached', {
       trackSid: publication.trackSid,
@@ -290,7 +311,7 @@ export async function createLiveKitVoiceSession(
       scanExistingAgentTracks();
     },
     async sendControl(payload) {
-      const encoded = new TextEncoder().encode(JSON.stringify(payload));
+      const encoded = controlTextEncoder.encode(JSON.stringify(payload));
       await room.localParticipant.publishData(encoded, { reliable: true });
     },
     async disconnect() {
@@ -300,11 +321,11 @@ export async function createLiveKitVoiceSession(
     },
     ptt: {
       async down() {
-        const encoded = new TextEncoder().encode(JSON.stringify({ type: 'ptt.down' }));
+        const encoded = controlTextEncoder.encode(JSON.stringify({ type: 'ptt.down' }));
         await room.localParticipant.publishData(encoded, { reliable: true });
       },
       async up(payload = {}) {
-        const encoded = new TextEncoder().encode(JSON.stringify({ type: 'ptt.up', ...payload }));
+        const encoded = controlTextEncoder.encode(JSON.stringify({ type: 'ptt.up', ...payload }));
         await room.localParticipant.publishData(encoded, { reliable: true });
       },
     },

@@ -19,6 +19,14 @@
 - **Vitest 5.0.4** test toolchain and the Node floor `^22.12.0 || ^24.0.0 || >=26.0.0` (was `>=20.6.0`), with package instructions and compatibility guidance refreshed for core 0.8 and agent wiring v21 (stable 0.3.0).
 - Runs on `@plumbus/core` 0.9.0-beta.0, which also carries the stable core 0.8.0 fixes (PLB-01..PLB-10: event delivery policy, Redis startup and claim/reclaim recovery, flow claim fencing, durable scheduler ticks and schedule definitions, retry deadlines and flow dead letters, durable job publication, configuration overrides and app config files) and core 0.8.1's background-loop fixes (scheduler poll, delayed-wake promoter).
 
+## 0.3.1 — 2026-12-11
+
+Streaming, React render, and memory improvements. No peer range changes.
+
+### Fixed
+
+- **Stream teardown & microtask batching.** Added SSE reader cancellation on abort/unmount (with `useChat().cancel()` aborting in-flight `send()` requests while leaving `/confirm` requests unaffected), 1 MiB SSE line buffer cap, microtask event batching, `MAX_CHAT_NOTICES = 50` cap, and `React.memo` around message rows.
+
 ## 0.3.0 — Stabilization compatibility family
 
 - Upgrade the framework test toolchain to **Vitest 5.0.4** and require Node 22.12+ on the 22.x line, Node 24.x, or Node 26+.

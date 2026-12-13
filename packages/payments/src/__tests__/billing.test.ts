@@ -3,11 +3,13 @@
 // and the AI usage bridge.
 
 import type { AICostRecord } from '@plumbus/core';
-import { executeCapability } from '@plumbus/core';
+import { ErrorCode, executeCapability, PlumbusError } from '@plumbus/core';
 import type { MockEventService } from '@plumbus/core/testing';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { PaymentEventName } from '../events/index.js';
+import { aiCostRecordIdOf } from '../runtime/apply-state.js';
 import { createPayments } from '../runtime/create-payments.js';
+import { liveUsageBridgeCaches, notifyUsageBridgeCaches } from '../runtime/runtime.js';
 import {
   createFakePaymentProvider,
   createPaymentsTestContext,
@@ -413,6 +415,644 @@ describe('usage and purchases', () => {
     // No tenant: nothing to bill.
     await hook({ ...record, id: 'ai-2', tenantId: undefined }, undefined, db);
     expect(env.fake.usage).toHaveLength(1);
+  });
+
+  it('caches providerCustomerId in aiUsageBridge with bounded LRU eviction', async () => {
+    const env = billingEnv();
+    const hook = env.payments.billing.aiUsageBridge({
+      meter: 'aiTokens',
+      value: 'tokens',
+      customerCacheMaxEntries: 2,
+      customerCacheTtlMs: 60_000,
+    });
+    let dbQueries = 0;
+    const db = {
+      async execute() {
+        dbQueries++;
+        return [{ provider_customer_id: `cus_${dbQueries}` }];
+      },
+    };
+    const makeRecord = (id: string, tenantId: string) =>
+      ({
+        id,
+        timestamp: new Date(),
+        model: 'm',
+        provider: 'p',
+        operation: 'generate',
+        usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+        cost: 0.001,
+        latencyMs: 5,
+        tenantId,
+        status: 'success',
+      }) as AICostRecord;
+
+    await hook(makeRecord('ai-1', 't-1'), undefined, db);
+    await hook(makeRecord('ai-2', 't-1'), undefined, db);
+    await hook(makeRecord('ai-3', 't-1'), undefined, db);
+    expect(dbQueries).toBe(1);
+
+    await hook(makeRecord('ai-4', 't-2'), undefined, db);
+    await hook(makeRecord('ai-5', 't-3'), undefined, db);
+    expect(dbQueries).toBe(3);
+
+    // t-1 was evicted by LRU (max=2), so it queries DB again; t-3 stays cached.
+    await hook(makeRecord('ai-6', 't-3'), undefined, db);
+    expect(dbQueries).toBe(3);
+    await hook(makeRecord('ai-7', 't-1'), undefined, db);
+    expect(dbQueries).toBe(4);
+  });
+
+  describe('aiUsageBridge after a provider customer is replaced', () => {
+    const aiRecord = (id: string) =>
+      ({
+        id,
+        timestamp: new Date(),
+        model: 'm',
+        provider: 'p',
+        operation: 'generate',
+        usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+        cost: 0.001,
+        latencyMs: 5,
+        tenantId: 'tenant-a',
+        status: 'success',
+      }) as AICostRecord;
+
+    /** The bridge's db: reads the billing customer row as stored now. */
+    function rowDb(env: ReturnType<typeof billingEnv>) {
+      const db = {
+        queries: 0,
+        async execute() {
+          db.queries++;
+          const rows = await env.data.PaymentBillingCustomer.findMany({});
+          return rows.map((row: any) => ({
+            tenant_id: row.tenantId,
+            owner_id: row.ownerId,
+            livemode: row.livemode,
+            provider_customer_id: row.providerCustomerId,
+          }));
+        },
+      };
+      return db;
+    }
+
+    /** Like Stripe: metering a customer the provider does not have fails with the contract reason. */
+    function strictMetering(env: ReturnType<typeof billingEnv>) {
+      const original = env.fake.recordUsage?.bind(env.fake);
+      if (!original) throw new Error('fake provider does not meter usage');
+      return vi.spyOn(env.fake, 'recordUsage').mockImplementation(async (input) => {
+        if (!env.fake.customers.has(input.customerId)) {
+          throw new PlumbusError(ErrorCode.Validation, `No such customer ${input.customerId}`, {
+            reason: 'payments_provider_customer_missing',
+          });
+        }
+        return original(input);
+      });
+    }
+
+    const lose = async (env: ReturnType<typeof billingEnv>) => {
+      const [saved] = await env.data.PaymentBillingCustomer.findMany({});
+      env.fake.customers.delete(saved.providerCustomerId);
+      return saved.providerCustomerId as string;
+    };
+
+    const purchase = (env: ReturnType<typeof billingEnv>, requestId: string) =>
+      env.payments.billing.purchase(env.ctx, {
+        description: 'Credits',
+        currency: 'usd',
+        amount: 500,
+        requestId,
+      });
+
+    it('writes the new provider customer through the cache during its TTL', async () => {
+      const env = billingEnv();
+      await subscribed(env, 'team', 1);
+      const hook = env.payments.billing.aiUsageBridge({ meter: 'aiTokens', value: 'tokens' });
+      const db = rowDb(env);
+      await hook(aiRecord('ai-1'), undefined, db);
+      const old = await lose(env);
+      expect(env.fake.usage.at(-1)?.customerId).toBe(old);
+
+      // Replacing happens in this process (a purchase finds the customer gone).
+      await purchase(env, 'buy-1');
+      const [row] = await env.data.PaymentBillingCustomer.findMany({});
+      expect(row.providerCustomerId).not.toBe(old);
+
+      await hook(aiRecord('ai-2'), undefined, db);
+      expect(env.fake.usage.at(-1)).toMatchObject({
+        customerId: row.providerCustomerId,
+        identifier: 'plumbus-ai:ai-2',
+      });
+      // Written through: no new lookup, and the stale id was never metered again.
+      expect(db.queries).toBe(1);
+      expect(env.fake.usage.filter((u) => u.customerId === old)).toHaveLength(1);
+    });
+
+    it('re-resolves and retries once when another process replaced the customer', async () => {
+      const env = billingEnv();
+      await subscribed(env, 'team', 1);
+      const hook = env.payments.billing.aiUsageBridge({ meter: 'aiTokens', value: 'tokens' });
+      const db = rowDb(env);
+      await hook(aiRecord('ai-1'), undefined, db);
+      const old = await lose(env);
+      // Another process replaced it: the row changed, this bridge never heard.
+      const [row] = await env.data.PaymentBillingCustomer.findMany({});
+      const created = await env.fake.createBillingCustomer?.({
+        metadata: {},
+        idempotencyKey: 'elsewhere',
+      });
+      if (!created) throw new Error('fake cannot create billing customers');
+      await env.data.PaymentBillingCustomer.update(row.id, {
+        providerCustomerId: created.customerId,
+      });
+      const metering = strictMetering(env);
+
+      await hook(aiRecord('ai-2'), undefined, db);
+      expect(metering.mock.calls.map(([input]) => input.customerId)).toEqual([
+        old,
+        created.customerId,
+      ]);
+      expect(env.fake.usage.at(-1)).toMatchObject({
+        customerId: created.customerId,
+        identifier: 'plumbus-ai:ai-2',
+      });
+      expect(db.queries).toBe(2);
+      // The fresh id is cached again.
+      await hook(aiRecord('ai-3'), undefined, db);
+      expect(db.queries).toBe(2);
+      expect(metering).toHaveBeenCalledTimes(3);
+    });
+
+    it('fails with a structured error, without retrying, when the row still names the lost customer', async () => {
+      const env = billingEnv();
+      await subscribed(env, 'team', 1);
+      const hook = env.payments.billing.aiUsageBridge({ meter: 'aiTokens', value: 'tokens' });
+      const db = rowDb(env);
+      await hook(aiRecord('ai-1'), undefined, db);
+      await lose(env);
+      const metering = strictMetering(env);
+
+      const failure = await hook(aiRecord('ai-2'), undefined, db).catch((err: unknown) => err);
+      // The 0.3.2 shape stays: the provider's code, reason and message (first),
+      // so handlers matching it keep working; the usage details are extra fields.
+      expect(failure).toMatchObject({
+        code: ErrorCode.Validation,
+        message: expect.stringMatching(/^No such customer .*ai-2/u),
+        metadata: {
+          reason: 'payments_provider_customer_missing',
+          usageReason: 'payments_usage_customer_missing',
+          aiCostRecordId: 'ai-2',
+          meter: 'aiTokens',
+          retried: false,
+        },
+      });
+      expect(metering).toHaveBeenCalledTimes(1);
+      expect(db.queries).toBe(2);
+      // The stale entry was dropped: the next call looks the row up again.
+      await expect(hook(aiRecord('ai-3'), undefined, db)).rejects.toBeDefined();
+      expect(db.queries).toBe(4);
+    });
+
+    it('retries at most once when the re-resolved customer is missing too', async () => {
+      const env = billingEnv();
+      await subscribed(env, 'team', 1);
+      const hook = env.payments.billing.aiUsageBridge({ meter: 'aiTokens', value: 'tokens' });
+      let n = 0;
+      const db = {
+        async execute() {
+          n++;
+          return [{ provider_customer_id: `cus_gone_${n}` }];
+        },
+      };
+      const metering = strictMetering(env);
+      await expect(hook(aiRecord('ai-1'), undefined, db)).rejects.toMatchObject({
+        metadata: {
+          reason: 'payments_provider_customer_missing',
+          usageReason: 'payments_usage_customer_missing',
+          retried: true,
+        },
+      });
+      expect(metering).toHaveBeenCalledTimes(2);
+      expect(n).toBe(2);
+    });
+
+    /** Another process replaces the provider customer: the row changes, this bridge is not told. */
+    async function replacedElsewhere(env: ReturnType<typeof billingEnv>) {
+      const old = await lose(env);
+      const [row] = await env.data.PaymentBillingCustomer.findMany({});
+      const created = await env.fake.createBillingCustomer?.({
+        metadata: {},
+        idempotencyKey: `elsewhere-${old}`,
+      });
+      if (!created) throw new Error('fake cannot create billing customers');
+      await env.data.PaymentBillingCustomer.update(row.id, {
+        providerCustomerId: created.customerId,
+      });
+      return { old, fresh: created.customerId };
+    }
+
+    it('expires cached customers after 30 seconds by default', async () => {
+      const env = billingEnv();
+      await subscribed(env, 'team', 1);
+      const hook = env.payments.billing.aiUsageBridge({
+        meter: 'aiTokens',
+        value: 'tokens',
+        customerRevalidateMs: 0,
+      });
+      const db = rowDb(env);
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(1_000_000);
+      try {
+        await hook(aiRecord('ai-1'), undefined, db);
+        clock.mockReturnValue(1_000_000 + 29_999);
+        await hook(aiRecord('ai-2'), undefined, db);
+        expect(db.queries).toBe(1);
+        clock.mockReturnValue(1_000_000 + 30_000);
+        await hook(aiRecord('ai-3'), undefined, db);
+        expect(db.queries).toBe(2);
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it('accepts every cache option 0.3.2 accepted, fixing up bad values with one warning', async () => {
+      const env = billingEnv();
+      await subscribed(env, 'team', 1);
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        for (const options of [
+          { customerCacheTtlMs: -1 },
+          { customerCacheTtlMs: Number.NaN },
+          { customerCacheTtlMs: Number.POSITIVE_INFINITY },
+          { customerCacheMaxEntries: -5 },
+          { customerCacheMaxEntries: 1.5 },
+          { customerCacheMaxEntries: Number.NaN },
+          { customerCacheMaxEntries: Number.POSITIVE_INFINITY },
+          { customerRevalidateMs: Number.NEGATIVE_INFINITY },
+          { customerRevalidateMs: Number.POSITIVE_INFINITY },
+        ]) {
+          const hook = env.payments.billing.aiUsageBridge({
+            meter: 'aiTokens',
+            value: 'tokens',
+            ...options,
+          });
+          await expect(hook(aiRecord('ai-opt'), undefined, rowDb(env))).resolves.toBeUndefined();
+        }
+        // Negative and NaN values warn (once per distinct value); valid ones do not.
+        const messages = warn.mock.calls.map((call) => String(call[0]));
+        expect(messages.filter((m) => m.includes('customerCacheTtlMs=-1'))).toHaveLength(1);
+        expect(messages.some((m) => m.includes('customerCacheTtlMs=NaN'))).toBe(true);
+        expect(messages.some((m) => m.includes('customerCacheMaxEntries=-5'))).toBe(true);
+        expect(messages.some((m) => m.includes('customerRevalidateMs=-Infinity'))).toBe(true);
+        expect(messages.some((m) => m.includes('customerCacheMaxEntries=1.5'))).toBe(false);
+        env.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerCacheTtlMs: -1,
+        });
+        expect(
+          warn.mock.calls.filter((call) => String(call[0]).includes('customerCacheTtlMs=-1')),
+        ).toHaveLength(1);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('keeps 0.3.2 meanings: a negative TTL turns the cache off, NaN uses the bounded default', async () => {
+      const env = billingEnv();
+      await subscribed(env, 'team', 1);
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(5_000_000);
+      try {
+        const off = env.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerCacheTtlMs: -10,
+        });
+        const offDb = rowDb(env);
+        await off(aiRecord('ai-1'), undefined, offDb);
+        await off(aiRecord('ai-2'), undefined, offDb);
+        expect(offDb.queries).toBe(2);
+
+        // 0.3.2 read NaN as "never expires"; now it is the 30 s default.
+        const nan = env.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerCacheTtlMs: Number.NaN,
+          customerRevalidateMs: 0,
+        });
+        const nanDb = rowDb(env);
+        await nan(aiRecord('ai-3'), undefined, nanDb);
+        clock.mockReturnValue(5_000_000 + 30_000);
+        await nan(aiRecord('ai-4'), undefined, nanDb);
+        expect(nanDb.queries).toBe(2);
+      } finally {
+        clock.mockRestore();
+        warn.mockRestore();
+      }
+    });
+
+    it('never fails metering because the change check failed or returned junk', async () => {
+      const env = billingEnv();
+      await subscribed(env, 'team', 1);
+      const hook = env.payments.billing.aiUsageBridge({ meter: 'aiTokens', value: 'tokens' });
+      const db = rowDb(env);
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(6_000_000);
+      try {
+        await hook(aiRecord('ai-1'), undefined, db);
+        const execute = db.execute;
+        let calls = 0;
+        db.execute = vi.fn(async () => {
+          calls++;
+          db.queries++;
+          if (calls === 1) throw new Error('change check timed out');
+          return execute.call(db);
+        });
+        clock.mockReturnValue(6_000_000 + 5_000);
+        await expect(hook(aiRecord('ai-2'), undefined, db)).resolves.toBeUndefined();
+        expect(env.fake.usage.at(-1)).toMatchObject({ identifier: 'plumbus-ai:ai-2' });
+
+        db.execute = vi.fn(async () => {
+          db.queries++;
+          return db.queries % 2 === 0 ? (undefined as unknown) : execute.call(db);
+        }) as typeof db.execute;
+        clock.mockReturnValue(6_000_000 + 10_000);
+        await expect(hook(aiRecord('ai-3'), undefined, db)).resolves.toBeUndefined();
+      } finally {
+        clock.mockRestore();
+        warn.mockRestore();
+      }
+    });
+
+    it('does not keep bridges created per call alive (weakly held caches)', () => {
+      const handle = { onCustomerReplaced: vi.fn(), onUsageRejected: vi.fn() };
+      const collected = { deref: () => undefined } as unknown as WeakRef<typeof handle>;
+      const runtime = { usageBridgeCaches: new Set([collected, new WeakRef(handle)]) };
+      const live = liveUsageBridgeCaches(runtime as any);
+      expect(live).toEqual([handle]);
+      expect(runtime.usageBridgeCaches.size).toBe(1);
+      // A failing cache never fails the caller.
+      handle.onUsageRejected.mockImplementation(() => {
+        throw new Error('broken cache');
+      });
+      const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+      expect(() =>
+        notifyUsageBridgeCaches(runtime as any, (cache) => cache.onUsageRejected(null)),
+      ).not.toThrow();
+      expect(error).toHaveBeenCalledWith(expect.stringContaining('broken cache'));
+      error.mockRestore();
+    });
+
+    it('picks up a customer replaced by another process at the next change check', async () => {
+      const env = billingEnv();
+      await subscribed(env, 'team', 1);
+      const hook = env.payments.billing.aiUsageBridge({ meter: 'aiTokens', value: 'tokens' });
+      const db = rowDb(env);
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(2_000_000);
+      try {
+        await hook(aiRecord('ai-1'), undefined, db);
+        expect(db.queries).toBe(1);
+        const { old, fresh } = await replacedElsewhere(env);
+
+        // Inside the check interval the cache still names the old customer:
+        // the provider accepts it now and rejects it later (see the report tests).
+        clock.mockReturnValue(2_000_000 + 4_999);
+        await hook(aiRecord('ai-2'), undefined, db);
+        expect(env.fake.usage.at(-1)).toMatchObject({ customerId: old });
+        expect(db.queries).toBe(1);
+
+        // One change check for the whole cache; the entry is patched, no lookup.
+        clock.mockReturnValue(2_000_000 + 5_000);
+        await hook(aiRecord('ai-3'), undefined, db);
+        expect(db.queries).toBe(2);
+        expect(env.fake.usage.at(-1)).toMatchObject({ customerId: fresh });
+        await hook(aiRecord('ai-4'), undefined, db);
+        expect(db.queries).toBe(2);
+        expect(env.fake.usage.at(-1)).toMatchObject({ customerId: fresh });
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it('drops the cache when the change check fails or finds too many changes', async () => {
+      const env = billingEnv();
+      await subscribed(env, 'team', 1);
+      const hook = env.payments.billing.aiUsageBridge({ meter: 'aiTokens', value: 'tokens' });
+      const db = rowDb(env);
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(3_000_000);
+      try {
+        await hook(aiRecord('ai-1'), undefined, db);
+        expect(db.queries).toBe(1);
+
+        const execute = db.execute;
+        db.execute = vi.fn(async () => {
+          db.queries++;
+          throw new Error('db down');
+        });
+        clock.mockReturnValue(3_000_000 + 5_000);
+        await expect(hook(aiRecord('ai-2'), undefined, db)).rejects.toThrow('db down');
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining('change check failed'));
+        db.execute = execute;
+        // The failed check (2) emptied the cache, so the lookup (3) ran and failed too.
+        expect(db.queries).toBe(3);
+        await hook(aiRecord('ai-3'), undefined, db);
+        expect(db.queries).toBe(4);
+
+        const many = Array.from({ length: 501 }, (_, i) => ({
+          tenant_id: `t-${i}`,
+          owner_id: `t-${i}`,
+          livemode: false,
+          provider_customer_id: `cus_${i}`,
+        }));
+        db.execute = vi.fn(async () => {
+          db.queries++;
+          return many;
+        });
+        clock.mockReturnValue(3_000_000 + 10_000);
+        await hook(aiRecord('ai-4'), undefined, db);
+        // Check (too many rows → cache dropped) and then a lookup.
+        expect(db.queries).toBe(6);
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    describe('usage the provider rejects after accepting it', () => {
+      it('maps bridge identifiers back to AI cost record ids', () => {
+        expect(aiCostRecordIdOf('plumbus-ai:rec-1')).toBe('rec-1');
+        expect(aiCostRecordIdOf('plumbus-ai-resubmit:cus_9:rec-1')).toBe('rec-1');
+        expect(aiCostRecordIdOf('plumbus-ai-resubmit:cus_9')).toBeNull();
+        expect(aiCostRecordIdOf('plumbus-ai:')).toBeNull();
+        expect(aiCostRecordIdOf('call-1')).toBeNull();
+      });
+
+      it('reports it as payments.usage.rejected without a tenant and drops the cached customer', async () => {
+        const env = billingEnv();
+        await subscribed(env, 'team', 1);
+        const hook = env.payments.billing.aiUsageBridge({ meter: 'aiTokens', value: 'tokens' });
+        const db = rowDb(env);
+        await hook(aiRecord('ai-1'), undefined, db);
+        const old = await lose(env);
+        // Accepted now (no error), rejected later: like Stripe meter events.
+        await hook(aiRecord('ai-2'), undefined, db);
+        expect(env.fake.usage.at(-1)).toMatchObject({
+          customerId: old,
+          identifier: 'plumbus-ai:ai-2',
+        });
+        expect(db.queries).toBe(1);
+
+        const delivery = env.fake.meterErrorReport();
+        if (!delivery) throw new Error('expected a report');
+        const outcome = await deliverTestWebhook(env.payments, env.ctx, delivery);
+        expect(outcome).toMatchObject({ status: 'received', ignoredReason: null });
+        const [ledger] = await env.data.PaymentProviderEvent.findMany({
+          type: 'billing.meter.error_report_triggered',
+        });
+        expect(ledger).toMatchObject({ tenantId: null, status: 'processed' });
+        expect(env.fake.rejectedUsage.map((u) => u.identifier)).toEqual([
+          'plumbus-ai:ai-1',
+          'plumbus-ai:ai-2',
+        ]);
+        expect(env.emitted(PaymentEventName.UsageRejected)).toEqual([
+          expect.objectContaining({
+            meter: 'aiTokens',
+            meterEventName: 'ai_tokens',
+            identifier: 'plumbus-ai:ai-1',
+            aiCostRecordId: 'ai-1',
+            providerCustomerId: old,
+            code: 'meter_event_customer_not_found',
+            errorCount: 2,
+          }),
+          expect.objectContaining({ aiCostRecordId: 'ai-2', providerCustomerId: old }),
+        ]);
+
+        // The rejected customer is no longer served from the cache.
+        await hook(aiRecord('ai-3'), undefined, db);
+        expect(db.queries).toBe(2);
+      });
+
+      it('clears the whole cache when the report does not name the customer', async () => {
+        const env = billingEnv();
+        await subscribed(env, 'team', 1);
+        const hook = env.payments.billing.aiUsageBridge({ meter: 'aiTokens', value: 'tokens' });
+        const db = rowDb(env);
+        await hook(aiRecord('ai-1'), undefined, db);
+        await lose(env);
+        const delivery = env.fake.meterErrorReport({ customerInSample: false });
+        if (!delivery) throw new Error('expected a report');
+        await deliverTestWebhook(env.payments, env.ctx, delivery);
+        expect(env.emitted(PaymentEventName.UsageRejected)).toEqual([
+          expect.objectContaining({ aiCostRecordId: 'ai-1', providerCustomerId: null }),
+        ]);
+        await hook(aiRecord('ai-2'), undefined, db);
+        expect(db.queries).toBe(2);
+      });
+
+      it('resubmits rejected usage to the replacement customer once', async () => {
+        const env = billingEnv();
+        await subscribed(env, 'team', 1);
+        const hook = env.payments.billing.aiUsageBridge({ meter: 'aiTokens', value: 'tokens' });
+        const db = rowDb(env);
+        await hook(aiRecord('ai-1'), undefined, db);
+        const old = await lose(env);
+        const record = aiRecord('ai-2');
+        await hook(record, undefined, db);
+        const delivery = env.fake.meterErrorReport();
+        if (!delivery) throw new Error('expected a report');
+        await deliverTestWebhook(env.payments, env.ctx, delivery);
+        const [rejection] = env
+          .emitted(PaymentEventName.UsageRejected)
+          .filter((event) => event.aiCostRecordId === 'ai-2');
+
+        // Not replaced yet: resubmitting to the lost customer is refused, nothing is sent.
+        const before = env.fake.usage.length;
+        await expect(
+          hook.resubmit(record, db, { rejectedCustomerId: rejection.providerCustomerId }),
+        ).rejects.toMatchObject({
+          metadata: {
+            reason: 'payments_provider_customer_missing',
+            usageReason: 'payments_usage_customer_missing',
+            aiCostRecordId: 'ai-2',
+          },
+        });
+        expect(env.fake.usage).toHaveLength(before);
+
+        await purchase(env, 'buy-1');
+        const [row] = await env.data.PaymentBillingCustomer.findMany({});
+        expect(row.providerCustomerId).not.toBe(old);
+        const result = await hook.resubmit(record, db, {
+          rejectedCustomerId: rejection.providerCustomerId,
+        });
+        expect(result).toEqual({
+          status: 'resubmitted',
+          customerId: row.providerCustomerId,
+          identifier: `plumbus-ai-resubmit:${row.providerCustomerId}:ai-2`,
+        });
+        expect(env.fake.usage.at(-1)).toMatchObject({
+          customerId: row.providerCustomerId,
+          value: 20,
+          identifier: result.identifier,
+        });
+        // A repeated resubmit (a redelivered report) is deduplicated by identifier.
+        await hook.resubmit(record, db, { rejectedCustomerId: rejection.providerCustomerId });
+        expect(env.fake.usage.filter((u) => u.identifier === result.identifier)).toHaveLength(1);
+        // Nothing is rejected on the next check.
+        expect(env.fake.meterErrorReport()).toBeNull();
+      });
+
+      it('skips records without a billing customer and fails when the provider lost the new one too', async () => {
+        const env = billingEnv();
+        const hook = env.payments.billing.aiUsageBridge({ meter: 'aiTokens', value: 'tokens' });
+        const empty = { execute: async () => [] };
+        await expect(hook.resubmit(aiRecord('ai-1'), empty)).resolves.toEqual({
+          status: 'skipped',
+          customerId: null,
+          identifier: null,
+        });
+        await expect(
+          hook.resubmit({ ...aiRecord('ai-2'), tenantId: undefined }, empty),
+        ).resolves.toMatchObject({ status: 'skipped' });
+
+        await subscribed(env, 'team', 1);
+        const db = rowDb(env);
+        await lose(env);
+        strictMetering(env);
+        await expect(hook.resubmit(aiRecord('ai-3'), db)).rejects.toMatchObject({
+          metadata: {
+            reason: 'payments_provider_customer_missing',
+            usageReason: 'payments_usage_customer_missing',
+            retried: true,
+          },
+        });
+      });
+    });
+
+    it('passes other provider errors through without retrying', async () => {
+      const env = billingEnv();
+      await subscribed(env, 'team', 1);
+      const hook = env.payments.billing.aiUsageBridge({ meter: 'aiTokens', value: 'tokens' });
+      const db = rowDb(env);
+      const failing = vi
+        .spyOn(env.fake, 'recordUsage')
+        .mockRejectedValue(new PlumbusError(ErrorCode.Internal, 'provider down'));
+      await expect(hook(aiRecord('ai-1'), undefined, db)).rejects.toMatchObject({
+        message: 'provider down',
+      });
+      expect(failing).toHaveBeenCalledTimes(1);
+      expect(db.queries).toBe(1);
+    });
+  });
+
+  it('uses an indexed limit:1 point lookup in hasFeature instead of listing all entitlements', async () => {
+    const env = billingEnv();
+    await subscribed(env, 'team', 1);
+    const findManySpy = vi.spyOn(env.data.PaymentEntitlement, 'findMany');
+
+    const granted = await env.payments.billing.hasFeature(env.ctx, 'sso');
+    expect(typeof granted).toBe('boolean');
+    expect(findManySpy).toHaveBeenCalledWith(expect.objectContaining({ feature: 'sso' }), {
+      limit: 1,
+    });
   });
 
   it('sells one-off purchases billed to the caller’s billing customer', async () => {

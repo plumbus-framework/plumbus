@@ -121,4 +121,41 @@ describe('AI Explainability Tracker', () => {
       expect.objectContaining({ retrievalSourceCount: 2 }),
     );
   });
+
+  it('bounds retained records via ring buffer and supports clear()', () => {
+    const tracker = createExplainabilityTracker({ maxRecords: 3 });
+    for (let i = 0; i < 5; i++) {
+      tracker.record({
+        operation: 'generate',
+        promptName: `p-${i}`,
+        input: { i },
+        output: i,
+        latencyMs: 10,
+      });
+    }
+
+    const records = tracker.getRecords();
+    expect(records.map((r) => r.promptName)).toEqual(['p-2', 'p-3', 'p-4']);
+    expect(tracker.getByPrompt('p-0')).toHaveLength(0);
+    expect(tracker.getByPrompt('p-4')).toHaveLength(1);
+
+    tracker.clear();
+    expect(tracker.getRecords()).toHaveLength(0);
+  });
+
+  it('swallows async audit record rejections without unhandled rejections', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (err: unknown) => unhandled.push(err);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const tracker = createExplainabilityTracker({
+        audit: { record: vi.fn().mockRejectedValue(new Error('audit down')) },
+      });
+      tracker.record({ operation: 'generate', input: {}, output: null, latencyMs: 5 });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(unhandled).toHaveLength(0);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
 });

@@ -227,4 +227,139 @@ describe('validateAuthRuntimeConfig', () => {
         .sameSite,
     ).toBe('Strict');
   });
+
+  describe('transactions.loginStartLimit', () => {
+    it('defaults to 60 starts per minute per client with 10000 tracked clients', () => {
+      expect(validateAuthRuntimeConfig(baseConfig()).transactions.loginStartLimit).toEqual({
+        max: 60,
+        windowMs: 60_000,
+        maxTrackedClients: 10_000,
+        overflowMax: 600,
+        limitPrivateClients: false,
+      });
+    });
+
+    it('derives overflowMax as 10 x max, capped at 100000, unless set', () => {
+      expect(
+        validateAuthRuntimeConfig(
+          baseConfig({ transactions: { loginStartLimit: { max: 10_000 } } }),
+        ).transactions.loginStartLimit?.overflowMax,
+      ).toBe(100_000);
+      expect(
+        validateAuthRuntimeConfig(
+          baseConfig({ transactions: { loginStartLimit: { max: 5, overflowMax: 7 } } }),
+        ).transactions.loginStartLimit?.overflowMax,
+      ).toBe(7);
+    });
+
+    it('accepts overrides and false (disabled)', () => {
+      expect(
+        validateAuthRuntimeConfig(
+          baseConfig({
+            transactions: {
+              loginStartLimit: {
+                max: 5,
+                window: '30s',
+                maxTrackedClients: 500,
+                limitPrivateClients: true,
+              },
+            },
+          }),
+        ).transactions.loginStartLimit,
+      ).toEqual({
+        max: 5,
+        windowMs: 30_000,
+        maxTrackedClients: 500,
+        overflowMax: 50,
+        limitPrivateClients: true,
+      });
+      expect(
+        validateAuthRuntimeConfig(baseConfig({ transactions: { loginStartLimit: false } }))
+          .transactions.loginStartLimit,
+      ).toBeNull();
+    });
+
+    it.each([
+      [{ max: 0 }, /max must be between/],
+      [{ max: 10_001 }, /max must be between/],
+      [{ window: '500ms' }, /window must be between/],
+      [{ window: '2h' }, /window must be between/],
+      [{ maxTrackedClients: 10 }, /maxTrackedClients must be between/],
+      [{ maxTrackedClients: 2_000_000 }, /maxTrackedClients must be between/],
+      [{ overflowMax: 0 }, /overflowMax must be between/],
+      [{ overflowMax: 100_001 }, /overflowMax must be between/],
+    ])('rejects out-of-range %j', (loginStartLimit, message) => {
+      expect(() =>
+        validateAuthRuntimeConfig(baseConfig({ transactions: { loginStartLimit } })),
+      ).toThrow(message);
+    });
+
+    it('rejects unknown keys and true', () => {
+      expect(() =>
+        validateAuthRuntimeConfig(
+          baseConfig({
+            transactions: { loginStartLimit: { perIp: 3 } as never },
+          }),
+        ),
+      ).toThrow();
+      expect(() =>
+        validateAuthRuntimeConfig(baseConfig({ transactions: { loginStartLimit: true as never } })),
+      ).toThrow();
+    });
+  });
+
+  describe('storageProtection key ids', () => {
+    it('rejects an active key id "__proto__" (0.3.2 broke every login with it); accepts a decrypt-only one', () => {
+      expect(() =>
+        validateAuthRuntimeConfig(
+          baseConfig({ storageProtection: { activeKey: { id: '__proto__', value: TEST_KEY } } }),
+        ),
+      ).toThrow(/key id/);
+      // Skipped with a warning when the keyring is resolved (0.3.2 started with it).
+      expect(() =>
+        validateAuthRuntimeConfig(
+          baseConfig({
+            storageProtection: {
+              activeKey: { id: 'k1', value: TEST_KEY },
+              decryptOnlyKeys: [{ id: '__proto__', value: TEST_KEY }],
+            },
+          }),
+        ),
+      ).not.toThrow();
+    });
+
+    it.each([
+      'constructor',
+      'prototype',
+      '',
+      'k.1',
+      '.',
+      `k${'x'.repeat(256)}`,
+    ])('still accepts key id %j that 0.3.2 accepted (questionable ids warn when loaded)', (id) => {
+      expect(() =>
+        validateAuthRuntimeConfig(
+          baseConfig({ storageProtection: { activeKey: { id, value: TEST_KEY } } }),
+        ),
+      ).not.toThrow();
+    });
+
+    it('accepts ordinary key ids', () => {
+      for (const id of [
+        'k1',
+        'dev-ephemeral',
+        '2026-01:primary',
+        'K_2',
+        '-k',
+        'projects/acme/keys/2024@v1',
+        'key with spaces',
+        'x'.repeat(256),
+      ]) {
+        expect(() =>
+          validateAuthRuntimeConfig(
+            baseConfig({ storageProtection: { activeKey: { id, value: TEST_KEY } } }),
+          ),
+        ).not.toThrow();
+      }
+    });
+  });
 });

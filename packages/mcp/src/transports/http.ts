@@ -3,9 +3,101 @@ import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
 import type { AuthContext } from '@plumbus/core';
+import { createErrorService } from '@plumbus/core/errors';
 import { buildMcpManifest } from '@plumbus/core/mcp';
+import { z } from '@plumbus/core/zod';
 import type { FastifyInstance, FastifyReply } from 'fastify';
+import { anonymousAuthContext, buildManifestFor } from '../tool-visibility.js';
 import type { McpServerConfig } from '../types.js';
+import {
+  insufficientScopeChallenge,
+  isOversizedBatch,
+  MCP_MAX_BATCH_SIZE,
+  type McpOAuthOptions,
+  missingScopeRequirement,
+  protectedResourceMetadata,
+  type ResolvedMcpOAuth,
+  resolveMcpOAuth,
+  unauthorizedChallenge,
+} from './oauth.js';
+import {
+  createMcpRequestGuard,
+  McpHostCheck,
+  type McpRequestGuardOptions,
+} from './request-guard.js';
+
+/** Default {@link RegisterMcpOnFastifyOptions.maxSessionsPerPrincipal} (fair share at capacity). */
+export const DEFAULT_MAX_SESSIONS_PER_PRINCIPAL = 32;
+/** Default {@link RegisterMcpOnFastifyOptions.sessionEvictionMinIdleMs}: any idle session. */
+export const DEFAULT_SESSION_EVICTION_MIN_IDLE_MS = 0;
+/** Default {@link RegisterMcpOnFastifyOptions.evictedTaskRetentionMs} (24 hours). */
+export const DEFAULT_EVICTED_TASK_RETENTION_MS = 24 * 60 * 60 * 1000;
+/** Largest timer delay Node supports; a longer `sessionIdleTimeoutMs` is clamped to it. */
+export const MAX_SESSION_IDLE_TIMEOUT_MS = 2 ** 31 - 1;
+
+/** Options `registerMcpOnFastify` reads from the environment when they are not passed. */
+export interface McpHttpEnvOptions {
+  allowedHosts?: string[];
+  allowedOrigins?: string[];
+  maxSessionsPerPrincipal?: number;
+  hostCheck?: McpHostCheck;
+}
+
+const envList = (name: string) =>
+  z
+    .string()
+    .transform((raw) =>
+      raw
+        .split(',')
+        .map((entry) => entry.trim())
+        .filter((entry) => entry.length > 0),
+    )
+    .refine((list) => list.length > 0, `${name} is set but empty`);
+
+const mcpHttpEnvSchema = z.object({
+  PLUMBUS_MCP_ALLOWED_HOSTS: envList('PLUMBUS_MCP_ALLOWED_HOSTS').optional(),
+  PLUMBUS_MCP_ALLOWED_ORIGINS: envList('PLUMBUS_MCP_ALLOWED_ORIGINS').optional(),
+  PLUMBUS_MCP_MAX_SESSIONS_PER_PRINCIPAL: z
+    .string()
+    .trim()
+    .regex(/^\d+$/, 'must be a positive integer')
+    .transform(Number)
+    .refine((n) => Number.isSafeInteger(n) && n > 0, 'must be a positive integer')
+    .optional(),
+  PLUMBUS_MCP_HOST_CHECK: z.enum([McpHostCheck.Default, McpHostCheck.Strict]).optional(),
+});
+
+/**
+ * Read `PLUMBUS_MCP_ALLOWED_HOSTS` / `PLUMBUS_MCP_ALLOWED_ORIGINS` (comma-separated),
+ * `PLUMBUS_MCP_MAX_SESSIONS_PER_PRINCIPAL` and `PLUMBUS_MCP_HOST_CHECK` (`default` | `strict`).
+ * A variable that is set but empty or invalid fails with a structured validation error (an
+ * operator who meant to restrict hosts must not silently get the default).
+ */
+export function readMcpHttpEnv(env: NodeJS.ProcessEnv = process.env): McpHttpEnvOptions {
+  const parsed = mcpHttpEnvSchema.safeParse({
+    PLUMBUS_MCP_ALLOWED_HOSTS: env.PLUMBUS_MCP_ALLOWED_HOSTS,
+    PLUMBUS_MCP_ALLOWED_ORIGINS: env.PLUMBUS_MCP_ALLOWED_ORIGINS,
+    PLUMBUS_MCP_MAX_SESSIONS_PER_PRINCIPAL: env.PLUMBUS_MCP_MAX_SESSIONS_PER_PRINCIPAL,
+    PLUMBUS_MCP_HOST_CHECK: env.PLUMBUS_MCP_HOST_CHECK,
+  });
+  if (!parsed.success) {
+    throw createErrorService().validation('Invalid MCP HTTP environment variables', {
+      issues: parsed.error.issues.map((issue) => ({
+        path: issue.path.join('.'),
+        message: issue.message,
+      })),
+    });
+  }
+  const out: McpHttpEnvOptions = {};
+  const data = parsed.data;
+  if (data.PLUMBUS_MCP_ALLOWED_HOSTS) out.allowedHosts = data.PLUMBUS_MCP_ALLOWED_HOSTS;
+  if (data.PLUMBUS_MCP_ALLOWED_ORIGINS) out.allowedOrigins = data.PLUMBUS_MCP_ALLOWED_ORIGINS;
+  if (data.PLUMBUS_MCP_MAX_SESSIONS_PER_PRINCIPAL !== undefined) {
+    out.maxSessionsPerPrincipal = data.PLUMBUS_MCP_MAX_SESSIONS_PER_PRINCIPAL;
+  }
+  if (data.PLUMBUS_MCP_HOST_CHECK) out.hostCheck = data.PLUMBUS_MCP_HOST_CHECK;
+  return out;
+}
 
 export interface RegisterMcpOnFastifyOptions {
   /** MCP Streamable HTTP path (default `/mcp`) */
@@ -34,12 +126,78 @@ export interface RegisterMcpOnFastifyOptions {
   maxRequestBodySize?: number;
   /**
    * Stateful mode only: close a session after this many ms with no request or
-   * stream open; the client then gets `404 Session not found` and re-initializes.
+   * stream in flight; the client then gets `404 Session not found` and re-initializes.
    * Default 30 minutes (`1_800_000`, since 0.8) so abandoned sessions are released.
-   * `0` or `Infinity` disables it — sessions then live until the client sends
-   * DELETE or the app closes.
+   * `0`, `false`, or `Infinity` disables it — sessions then live until the client sends
+   * DELETE, the session is evicted at capacity, or the app closes. Finite values above
+   * {@link MAX_SESSION_IDLE_TIMEOUT_MS} (2^31−1 ms, about 24.8 days, the longest Node timer)
+   * are clamped to it with a one-time warning.
    */
-  sessionIdleTimeoutMs?: number;
+  sessionIdleTimeoutMs?: number | false;
+  /**
+   * Stateful mode only: maximum number of concurrent sessions kept in memory (default
+   * `1_000`). At capacity a new `initialize` evicts an idle session (no request or stream
+   * in flight), chosen fairly: see `maxSessionsPerPrincipal`. When no session can be
+   * evicted, `503` (JSON-RPC `-32000`).
+   */
+  maxSessions?: number;
+  /**
+   * Stateful mode only: fair share of sessions per principal (user + tenant; every
+   * anonymous session counts as its own principal), applied **only when the server is at
+   * `maxSessions`**. Below capacity every `initialize` is admitted. At capacity: a caller
+   * holding this many sessions or more may only evict one of its own idle sessions (else
+   * `503`). Any other caller evicts the least-recently-used idle session of the principal
+   * holding the most sessions when that principal holds strictly more than the caller will
+   * after admission; otherwise the least-recently-used idle session of anyone (as before);
+   * `503` only when no session is evictable. Default {@link DEFAULT_MAX_SESSIONS_PER_PRINCIPAL}
+   * (`32`). Env: `PLUMBUS_MCP_MAX_SESSIONS_PER_PRINCIPAL`.
+   */
+  maxSessionsPerPrincipal?: number;
+  /**
+   * Stateful mode only: a session must have had no request in flight for at least this
+   * many ms before `initialize` may evict it. Default `0` (any idle session, as before).
+   */
+  sessionEvictionMinIdleMs?: number;
+  /**
+   * Stateful mode only: when `initialize` force-evicts a session of the **same** user +
+   * tenant at capacity, that session's tasks stay hidden from every other session (including
+   * the one that evicted it) for this many ms, then fall back to the user + tenant check.
+   * Default {@link DEFAULT_EVICTED_TASK_RETENTION_MS} (24 h). `0` releases them at once (the
+   * 0.7.3 behaviour). Evictions caused by another principal always release them at once.
+   */
+  evictedTaskRetentionMs?: number;
+  /**
+   * `Host` header values the MCP path, discovery route and OAuth metadata routes answer
+   * (at least one entry when set). When set it is enforced for every request. Entries are
+   * `host` (any port), `host:port`, or `*.example.com` (any subdomain, not the apex).
+   * When unset, only a browser request that is same-origin with an unrecognized `Host` on a
+   * loopback socket is refused (DNS rebinding). Env: `PLUMBUS_MCP_ALLOWED_HOSTS`
+   * (comma-separated). See docs/mcp/transports.md.
+   */
+  allowedHosts?: string[];
+  /**
+   * Browser `Origin` values allowed besides the request's own origin. When set, requests
+   * carrying any other `Origin` get `403`; `Origin: null` (an opaque origin) is treated like
+   * any other cross-origin value and can be allowed with the entry `'null'`. When unset,
+   * cross-origin browser requests (including `null`) are not refused by this guard. Requests
+   * without `Origin` are never affected. Env: `PLUMBUS_MCP_ALLOWED_ORIGINS` (comma-separated).
+   */
+  allowedOrigins?: string[];
+  /**
+   * `'strict'` refuses every request (browser or not) whose `Host` is not a loopback name
+   * (on a loopback socket), the server's own IP or the `oauth.resource` host, when
+   * `allowedHosts` is unset. Default `'default'`. Env: `PLUMBUS_MCP_HOST_CHECK`.
+   */
+  hostCheck?: McpHostCheck;
+  /**
+   * Make the transport an OAuth 2.0 protected resource (MCP authorization spec
+   * 2025-11-25, RFC 9728). Serves the protected-resource metadata, answers missing
+   * or invalid tokens with a `WWW-Authenticate` challenge pointing at it, and refuses
+   * requests whose token lacks a required scope with `403 insufficient_scope`.
+   * Registration fails unless `config.authAdapter.verifiesAudience` is exactly
+   * `oauth.resource` (a string or a one-element array). Omit to keep the plain Bearer behavior. See docs/mcp/oauth.md.
+   */
+  oauth?: McpOAuthOptions;
 }
 
 /** Default idle timeout for stateful MCP sessions: 30 minutes. */
@@ -47,30 +205,51 @@ const DEFAULT_SESSION_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 
 /**
  * Resolve `sessionIdleTimeoutMs` to the timer delay, or `undefined` for no idle expiry.
- * Unset → 30 minutes; `0` / `Infinity` → disabled; negative or NaN → RangeError.
+ * Unset → 30 minutes; `0` / `false` / `Infinity` → disabled; finite values above
+ * {@link MAX_SESSION_IDLE_TIMEOUT_MS} are clamped with a one-time warning; negative or NaN → RangeError.
  * @internal exported for tests
  */
-export function resolveSessionIdleTimeoutMs(value: number | undefined): number | undefined {
+export function resolveSessionIdleTimeoutMs(value: number | false | undefined): number | undefined {
+  if (value === false) return undefined;
   const requested = value ?? DEFAULT_SESSION_IDLE_TIMEOUT_MS;
   if (Number.isNaN(requested) || requested < 0) {
     throw new RangeError(
-      `sessionIdleTimeoutMs must be a positive number of ms, or 0 / Infinity to disable it, got ${String(requested)}`,
+      `sessionIdleTimeoutMs must be a positive number of ms, or 0 / false / Infinity to disable it, got ${String(requested)}`,
     );
   }
-  return requested === 0 || requested === Number.POSITIVE_INFINITY ? undefined : requested;
+  if (requested === 0 || requested === Number.POSITIVE_INFINITY) return undefined;
+  if (requested > MAX_SESSION_IDLE_TIMEOUT_MS) {
+    // Node would fire a longer timer after 1 ms (TimeoutOverflowWarning); clamp instead.
+    warnIdleTimeoutClamped(requested);
+    return MAX_SESSION_IDLE_TIMEOUT_MS;
+  }
+  return requested;
 }
 
 interface McpHttpSession {
   transport: StreamableHTTPServerTransport;
   server: Server;
+  /** Ownership key: only this user + tenant may use the session. */
   principal: string;
+  /** Fairness key at capacity: the principal, or a unique key per anonymous session. */
+  fairKey: string;
+  auth: AuthContext;
+  /** Set when the session was evicted at capacity (its tasks were already handled). */
+  evicted: boolean;
   inFlight: number;
+  /** `Date.now()` when the session last had a request start or end. */
+  lastActiveAt: number;
   idleTimer?: ReturnType<typeof setTimeout>;
 }
 
 /** Sessions are bound to the authenticated user + tenant that initialized them. */
 function principalKey(auth: AuthContext): string {
   return JSON.stringify([auth.userId ?? null, auth.tenantId ?? null]);
+}
+
+/** Anonymous sessions are not pooled for fairness: each is its own principal. */
+function fairnessKey(auth: AuthContext): string {
+  return auth.userId ? principalKey(auth) : `anonymous:${randomUUID()}`;
 }
 
 function sendJsonRpcError(
@@ -80,6 +259,32 @@ function sendJsonRpcError(
   message: string,
 ): FastifyReply {
   return reply.code(status).send({ jsonrpc: '2.0', error: { code, message }, id: null });
+}
+
+/** Production servers without OAuth still serve the full tool list to anonymous discovery. */
+function warnAnonymousDiscovery(): void {
+  console.warn(
+    '[plumbus:mcp] Discovery served the full tool list to a caller without a valid token. ' +
+      'Configure `oauth` (anonymous callers then see only public tools) or set ' +
+      '`requireDiscoveryAuth: true`. The next minor line will stop listing tools to anonymous callers.',
+  );
+}
+
+let warnedIdleTimeoutClamp = false;
+
+/** One warning per process when `sessionIdleTimeoutMs` exceeds the longest Node timer. */
+function warnIdleTimeoutClamped(requested: number): void {
+  if (warnedIdleTimeoutClamp) return;
+  warnedIdleTimeoutClamp = true;
+  console.warn(
+    `[plumbus:mcp] sessionIdleTimeoutMs ${requested} exceeds the longest timer Node supports; ` +
+      `using ${MAX_SESSION_IDLE_TIMEOUT_MS} ms (about 24.8 days).`,
+  );
+}
+
+/** @internal Test hook: reset the one-time idle-timeout clamp warning. */
+export function resetMcpIdleTimeoutClampWarningForTests(): void {
+  warnedIdleTimeoutClamp = false;
 }
 
 function isInitializeBody(body: unknown): boolean {
@@ -96,10 +301,19 @@ function isInitializeBody(body: unknown): boolean {
  */
 export async function registerMcpOnFastify(
   app: FastifyInstance,
-  config: McpServerConfig,
+  inputConfig: McpServerConfig,
   mcpOptions: RegisterMcpOnFastifyOptions = {},
 ): Promise<{ server: Server; transport: StreamableHTTPServerTransport }> {
-  const { createMcpServer, releaseMcpSessionTasks } = await import('../server.js');
+  const {
+    createMcpServer,
+    createMcpServerForCaller,
+    releaseMcpSessionTasks,
+    withResolvedIdempotencyStore,
+  } = await import('../server.js');
+  // The caller's config object is kept (its fields are read live, as before); stateless mode
+  // derives a config per request through withResolvedIdempotencyStore, which pins the one
+  // default store resolved for this object, so retried keys replay.
+  const config = inputConfig;
   const path = mcpOptions.path ?? '/mcp';
   const discoveryPath = mcpOptions.discoveryPath ?? '/mcp/discovery';
   const stateless = mcpOptions.stateless ?? true;
@@ -114,6 +328,13 @@ export async function registerMcpOnFastify(
     );
   }
 
+  // Validated before anything is started: a bad `oauth` block or an adapter that
+  // does not verify the audience fails registration.
+  const oauth: ResolvedMcpOAuth | undefined =
+    mcpOptions.oauth !== undefined
+      ? resolveMcpOAuth(mcpOptions.oauth, config.authAdapter, path)
+      : undefined;
+
   // Validates the config eagerly (e.g. maxToolInputElements) and keeps the
   // historical `{ server, transport }` return shape.
   const compatServer = createMcpServer(config);
@@ -123,10 +344,58 @@ export async function registerMcpOnFastify(
   });
   await compatServer.connect(compatTransport);
 
-  // `undefined` means no idle expiry (`0` / `Infinity`).
+  // `undefined` means no idle expiry (`0` / `false` / `Infinity`); default is 30 minutes.
   const sessionIdleTimeoutMs = resolveSessionIdleTimeoutMs(mcpOptions.sessionIdleTimeoutMs);
 
+  const evictedTaskRetentionMs = mcpOptions.evictedTaskRetentionMs;
+  if (
+    evictedTaskRetentionMs !== undefined &&
+    !(Number.isFinite(evictedTaskRetentionMs) && evictedTaskRetentionMs >= 0)
+  ) {
+    throw new RangeError(
+      `evictedTaskRetentionMs must be a non-negative number of ms, got ${String(evictedTaskRetentionMs)}`,
+    );
+  }
+
+  const evictionMinIdleMs =
+    mcpOptions.sessionEvictionMinIdleMs ?? DEFAULT_SESSION_EVICTION_MIN_IDLE_MS;
+  if (!(Number.isFinite(evictionMinIdleMs) && evictionMinIdleMs >= 0)) {
+    throw new RangeError(
+      `sessionEvictionMinIdleMs must be a non-negative number of ms, got ${String(evictionMinIdleMs)}`,
+    );
+  }
+
+  // Options not passed fall back to PLUMBUS_MCP_* variables (also how an older `plumbus`
+  // CLI that does not forward the options can configure them).
+  const env = readMcpHttpEnv();
+
+  const maxSessions = mcpOptions.maxSessions ?? 1_000;
+  if (!(Number.isInteger(maxSessions) && maxSessions > 0)) {
+    throw new RangeError(`maxSessions must be a positive integer, got ${String(maxSessions)}`);
+  }
+  const maxSessionsPerPrincipal =
+    mcpOptions.maxSessionsPerPrincipal ??
+    env.maxSessionsPerPrincipal ??
+    DEFAULT_MAX_SESSIONS_PER_PRINCIPAL;
+  if (!(Number.isInteger(maxSessionsPerPrincipal) && maxSessionsPerPrincipal > 0)) {
+    throw new RangeError(
+      `maxSessionsPerPrincipal must be a positive integer, got ${String(maxSessionsPerPrincipal)}`,
+    );
+  }
+
+  // One Host/Origin guard shared by the MCP path, discovery and the OAuth metadata routes.
+  const guard = createMcpRequestGuard({
+    allowedHosts: mcpOptions.allowedHosts ?? env.allowedHosts,
+    allowedOrigins: mcpOptions.allowedOrigins ?? env.allowedOrigins,
+    hostCheck: mcpOptions.hostCheck ?? env.hostCheck,
+    ...(oauth && { resourceUrls: [oauth.options.resource] }),
+  });
+
+  /** Sessions in LRU order (least recently used first). */
   const sessions = new Map<string, McpHttpSession>();
+  /** Sessions being initialized (by fairness key), counted so concurrent initializes cannot overshoot. */
+  const pending = new Map<string, number>();
+  let pendingTotal = 0;
 
   const armIdleTimer = (session: McpHttpSession): void => {
     if (sessionIdleTimeoutMs === undefined || session.inFlight > 0) return;
@@ -137,29 +406,117 @@ export async function registerMcpOnFastify(
     session.idleTimer.unref?.();
   };
 
-  /** Track a request against its session so idle expiry never cuts an open stream. */
+  /** Track a request against its session so idle expiry and capacity eviction never cut an open stream. */
   const trackRequest = (session: McpHttpSession, reply: FastifyReply): void => {
-    if (sessionIdleTimeoutMs === undefined) return;
     session.inFlight++;
+    session.lastActiveAt = Date.now();
     if (session.idleTimer) clearTimeout(session.idleTimer);
     session.idleTimer = undefined;
     reply.raw.once('close', () => {
-      session.inFlight--;
+      session.inFlight = Math.max(0, session.inFlight - 1);
+      session.lastActiveAt = Date.now();
       armIdleTimer(session);
     });
   };
 
+  /** Idle (nothing in flight) for at least the eviction minimum. */
+  const isEvictable = (session: McpHttpSession, now: number): boolean =>
+    session.inFlight === 0 && now - session.lastActiveAt >= evictionMinIdleMs;
+
+  /** Who is asking for a slot at capacity. */
+  interface Requester {
+    principal: string;
+    fairKey: string;
+  }
+
+  /**
+   * Force-evict the least-recently-used evictable session (of `fairKey` when given, else of
+   * anyone). When the requester is the same user + tenant as the evicted session, its tasks
+   * stay hidden for `evictedTaskRetentionMs` (a sibling must not gain them by forcing the
+   * eviction). Any other requester never had access to them: they are released to the
+   * user + tenant check at once, as 0.7.3 did for every eviction.
+   */
+  const evictIdleSession = (requester: Requester, fairKey?: string): boolean => {
+    const now = Date.now();
+    for (const [id, candidate] of sessions) {
+      if (fairKey !== undefined && candidate.fairKey !== fairKey) continue;
+      if (!isEvictable(candidate, now)) continue;
+      if (candidate.idleTimer) {
+        clearTimeout(candidate.idleTimer);
+        candidate.idleTimer = undefined;
+      }
+      candidate.evicted = true;
+      sessions.delete(id);
+      if (candidate.principal === requester.principal) {
+        releaseMcpSessionTasks(id, {
+          forced: true,
+          ...(evictedTaskRetentionMs !== undefined && { retentionMs: evictedTaskRetentionMs }),
+          config,
+          auth: candidate.auth,
+        });
+      } else {
+        releaseMcpSessionTasks(id, { config, auth: candidate.auth });
+      }
+      void candidate.transport.close().catch(() => {});
+      void candidate.server.close().catch(() => {});
+      return true;
+    }
+    return false;
+  };
+
+  /**
+   * At global capacity, free one slot for `requester`. A caller at or above its fair share
+   * (`maxSessionsPerPrincipal`) may only evict its own idle session. Any other caller evicts
+   * from the heaviest principal holding strictly more sessions than the caller will (LRU
+   * idle session); failing that, the least-recently-used idle session of anyone (0.7.3).
+   */
+  const evictForCapacity = (requester: Requester): boolean => {
+    const { fairKey } = requester;
+    const counts = new Map<string, number>();
+    for (const s of sessions.values()) counts.set(s.fairKey, (counts.get(s.fairKey) ?? 0) + 1);
+    for (const [k, n] of pending) counts.set(k, (counts.get(k) ?? 0) + n);
+    const mine = counts.get(fairKey) ?? 0;
+    if (mine >= maxSessionsPerPrincipal) return evictIdleSession(requester, fairKey);
+    const heavier = [...counts]
+      .filter(([k, n]) => k !== fairKey && n > mine + 1)
+      .sort((a, b) => b[1] - a[1]);
+    for (const [k] of heavier) if (evictIdleSession(requester, k)) return true;
+    return evictIdleSession(requester);
+  };
+
+  /** Below `maxSessions` every session is admitted; at capacity one slot is freed, else 503. */
+  const admitSession = (requester: Requester): { status: 503; message: string } | undefined => {
+    while (sessions.size + pendingTotal >= maxSessions) {
+      if (!evictForCapacity(requester)) {
+        return { status: 503, message: 'Too many active MCP sessions' };
+      }
+    }
+    return undefined;
+  };
+
   // preClose: open SSE streams would otherwise keep `app.close()` waiting.
   app.addHook('preClose', async () => {
-    const open = [...sessions.values()];
+    const entries = [...sessions.entries()];
     sessions.clear();
-    await Promise.allSettled(open.map((s) => s.transport.close()));
+    for (const [id, s] of entries) {
+      if (s.idleTimer) {
+        clearTimeout(s.idleTimer);
+        s.idleTimer = undefined;
+      }
+      // Shutdown is a clean end: tasks fall back to the user + tenant check.
+      releaseMcpSessionTasks(id, { config, auth: s.auth });
+    }
+    await Promise.allSettled(entries.map(([, s]) => s.transport.close()));
     await compatServer.close().catch(() => {});
   });
 
   const routeOptions = maxRequestBodySize !== undefined ? { bodyLimit: maxRequestBodySize } : {};
 
   app.all(path, routeOptions, async (request, reply) => {
+    // DNS-rebinding / cross-origin protection runs before anything else, for every method.
+    const rejected = guard(request);
+    if (rejected) return sendJsonRpcError(reply, rejected.status, -32000, rejected.message);
+
     const header =
       typeof request.headers.authorization === 'string' ? request.headers.authorization : undefined;
     // Transport authentication runs before handing ownership of the socket to the SDK.
@@ -169,11 +526,46 @@ export async function registerMcpOnFastify(
     } catch {
       /* fail closed */
     }
-    if (!auth) return reply.code(401).send({ error: 'unauthorized' });
+    if (!auth) {
+      if (oauth)
+        reply.header('www-authenticate', unauthorizedChallenge(oauth, header !== undefined));
+      return reply.code(401).send({ error: 'unauthorized' });
+    }
+
+    // Same batch bound as the SDK, enforced before any per-message work (scope checks,
+    // availability hooks), so an oversized batch is refused at no cost.
+    if (isOversizedBatch(request.body)) {
+      return sendJsonRpcError(
+        reply,
+        400,
+        -32600,
+        `Invalid Request: Batch must not exceed ${MCP_MAX_BATCH_SIZE} messages`,
+      );
+    }
+
+    // Scopes are checked on the parsed JSON-RPC body before the SDK owns the socket.
+    if (oauth) {
+      const scopes = await missingScopeRequirement(oauth, config, request.body, auth);
+      if (scopes !== undefined) {
+        return reply
+          .code(403)
+          .header('www-authenticate', insufficientScopeChallenge(oauth, scopes))
+          .send({ error: 'insufficient_scope' });
+      }
+    }
 
     if (stateless) {
       // The SDK refuses to reuse a stateless transport: one server + transport per request.
-      const server = createMcpServer(config);
+      // Reuse the already-authenticated principal when the SDK invokes authenticate() with
+      // the exact same Authorization header to avoid verifying the token twice per request.
+      const statelessConfig: McpServerConfig = {
+        ...withResolvedIdempotencyStore(config),
+        authAdapter: {
+          ...config.authAdapter,
+          authenticate: async (h) => (h === header ? auth : config.authAdapter.authenticate(h)),
+        },
+      };
+      const server = await createMcpServerForCaller(statelessConfig, auth);
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
         maxRequestBodySize,
@@ -198,6 +590,9 @@ export async function registerMcpOnFastify(
       if (!session || session.principal !== principalKey(auth)) {
         return sendJsonRpcError(reply, 404, -32001, 'Session not found');
       }
+      // Refresh LRU position so active sessions are evicted after idle ones.
+      sessions.delete(sessionId);
+      sessions.set(sessionId, session);
       trackRequest(session, reply);
       reply.hijack();
       await session.transport.handleRequest(request.raw, reply.raw, request.body);
@@ -209,14 +604,51 @@ export async function registerMcpOnFastify(
     }
 
     const principal = principalKey(auth);
-    const server = createMcpServer(config);
+    const fairKey = fairnessKey(auth);
+    const refused = admitSession({ principal, fairKey });
+    if (refused) return sendJsonRpcError(reply, refused.status, -32000, refused.message);
+
+    // Reserve the slot until the session is initialized or this request ends.
+    let reserved = true;
+    pending.set(fairKey, (pending.get(fairKey) ?? 0) + 1);
+    pendingTotal++;
+    const releaseReservation = (): void => {
+      if (!reserved) return;
+      reserved = false;
+      pendingTotal--;
+      const left = (pending.get(fairKey) ?? 1) - 1;
+      if (left > 0) pending.set(fairKey, left);
+      else pending.delete(fairKey);
+    };
+    reply.raw.once('close', releaseReservation);
+
+    // One server per session, created after auth: instructions are resolved for its principal.
+    let server: Server;
+    try {
+      server = await createMcpServerForCaller(config, auth);
+    } catch (err) {
+      releaseReservation();
+      throw err;
+    }
+    const sessionAuth = auth;
+    let record: McpHttpSession | undefined;
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
       maxRequestBodySize,
       onsessioninitialized: (id) => {
-        const session: McpHttpSession = { transport, server, principal, inFlight: 0 };
-        sessions.set(id, session);
-        trackRequest(session, reply);
+        releaseReservation();
+        record = {
+          transport,
+          server,
+          principal,
+          fairKey,
+          auth: sessionAuth,
+          evicted: false,
+          inFlight: 0,
+          lastActiveAt: Date.now(),
+        };
+        sessions.set(id, record);
+        trackRequest(record, reply);
       },
     });
     transport.onclose = () => {
@@ -228,33 +660,75 @@ export async function registerMcpOnFastify(
         if (session.idleTimer) clearTimeout(session.idleTimer);
         sessions.delete(id);
       }
-      releaseMcpSessionTasks(id);
+      // DELETE, idle timeout or shutdown: a clean end releases the session's tasks to the
+      // user + tenant check. A capacity eviction already handled them.
+      if (record && !record.evicted) {
+        releaseMcpSessionTasks(id, { config, auth: sessionAuth });
+      }
     };
     await server.connect(transport);
     reply.hijack();
     await transport.handleRequest(request.raw, reply.raw, request.body);
   });
 
-  app.get(discoveryPath, async (request, reply) => {
-    if (requireDiscoveryAuth) {
-      const authHeader =
-        typeof request.headers.authorization === 'string'
-          ? request.headers.authorization
-          : undefined;
-      const auth = await config.authAdapter.authenticate(authHeader);
-      if (!auth) {
-        await reply.code(401).send({ error: 'unauthorized' });
-        return;
-      }
+  if (oauth) {
+    const metadata = protectedResourceMetadata(oauth);
+    for (const metadataPath of oauth.metadataPaths) {
+      app.get(metadataPath, async (request, reply) => {
+        const rejected = guard(request);
+        if (rejected) return reply.code(rejected.status).send({ error: rejected.message });
+        await reply.header('cache-control', 'max-age=3600').send(metadata);
+      });
     }
-    const manifest = buildMcpManifest(config.registry);
-    await reply.send({
-      manifest,
-      auth: {
-        tokenHeader: 'Authorization',
-        tokenScheme: 'Bearer',
-      },
-    });
+  }
+
+  let warnedAnonymousDiscovery = false;
+  const authHints = {
+    tokenHeader: 'Authorization',
+    tokenScheme: 'Bearer',
+    ...(oauth && { resourceMetadataUrl: oauth.resourceMetadataUrl }),
+  };
+
+  app.get(discoveryPath, async (request, reply) => {
+    const rejected = guard(request);
+    if (rejected) return reply.code(rejected.status).send({ error: rejected.message });
+
+    const authHeader =
+      typeof request.headers.authorization === 'string' ? request.headers.authorization : undefined;
+    const refuse = async (): Promise<void> => {
+      if (oauth) {
+        reply.header('www-authenticate', unauthorizedChallenge(oauth, authHeader !== undefined));
+      }
+      await reply.code(401).send({ error: 'unauthorized' });
+    };
+
+    let auth: AuthContext | null = null;
+    if (authHeader !== undefined) {
+      try {
+        auth = await config.authAdapter.authenticate(authHeader);
+      } catch {
+        return refuse();
+      }
+      // A presented but invalid token is refused when discovery is protected.
+      if (!auth && (requireDiscoveryAuth || oauth)) return refuse();
+    } else if (requireDiscoveryAuth) {
+      return refuse();
+    }
+
+    let manifest: ReturnType<typeof buildMcpManifest>;
+    if (auth) {
+      manifest = await buildManifestFor(config, auth);
+    } else if (oauth) {
+      manifest = await buildManifestFor(config, anonymousAuthContext());
+    } else {
+      // Documented legacy behavior: callers without a valid token get the full list.
+      if (!warnedAnonymousDiscovery && process.env.NODE_ENV === 'production') {
+        warnedAnonymousDiscovery = true;
+        warnAnonymousDiscovery();
+      }
+      manifest = buildMcpManifest(config.registry);
+    }
+    await reply.send({ manifest, auth: authHints });
   });
 
   return { server: compatServer, transport: compatTransport };
@@ -267,6 +741,22 @@ export interface StartHttpServerOptions {
   mcpPath?: string;
   /** Forwarded to `registerMcpOnFastify` — see `RegisterMcpOnFastifyOptions.maxRequestBodySize`. */
   maxRequestBodySize?: number;
+  /** Forwarded to `registerMcpOnFastify` — see `RegisterMcpOnFastifyOptions.oauth`. */
+  oauth?: McpOAuthOptions;
+  /** Forwarded to `registerMcpOnFastify` — see `RegisterMcpOnFastifyOptions.allowedHosts`. */
+  allowedHosts?: McpRequestGuardOptions['allowedHosts'];
+  /** Forwarded to `registerMcpOnFastify` — see `RegisterMcpOnFastifyOptions.allowedOrigins`. */
+  allowedOrigins?: McpRequestGuardOptions['allowedOrigins'];
+  /** Forwarded to `registerMcpOnFastify` — see `RegisterMcpOnFastifyOptions.maxSessionsPerPrincipal`. */
+  maxSessionsPerPrincipal?: number;
+  /** Forwarded to `registerMcpOnFastify` — see `RegisterMcpOnFastifyOptions.sessionIdleTimeoutMs`. */
+  sessionIdleTimeoutMs?: number | false;
+  /** Forwarded to `registerMcpOnFastify` — see `RegisterMcpOnFastifyOptions.sessionEvictionMinIdleMs`. */
+  sessionEvictionMinIdleMs?: number;
+  /** Forwarded to `registerMcpOnFastify` — see `RegisterMcpOnFastifyOptions.hostCheck`. */
+  hostCheck?: McpHostCheck;
+  /** Forwarded to `registerMcpOnFastify` — see `RegisterMcpOnFastifyOptions.evictedTaskRetentionMs`. */
+  evictedTaskRetentionMs?: number;
 }
 
 /** Standalone Fastify server exposing MCP over Streamable HTTP. */
@@ -282,6 +772,14 @@ export async function startHttpServer(options: StartHttpServerOptions): Promise<
   await registerMcpOnFastify(app, options.config, {
     path: options.mcpPath,
     maxRequestBodySize: options.maxRequestBodySize,
+    oauth: options.oauth,
+    allowedHosts: options.allowedHosts,
+    allowedOrigins: options.allowedOrigins,
+    maxSessionsPerPrincipal: options.maxSessionsPerPrincipal,
+    sessionIdleTimeoutMs: options.sessionIdleTimeoutMs,
+    sessionEvictionMinIdleMs: options.sessionEvictionMinIdleMs,
+    hostCheck: options.hostCheck,
+    evictedTaskRetentionMs: options.evictedTaskRetentionMs,
   });
 
   const host = options.host ?? '0.0.0.0';

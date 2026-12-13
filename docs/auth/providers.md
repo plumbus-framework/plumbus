@@ -44,6 +44,8 @@ At `initialize()`, the runtime discovers each provider's metadata (`authorizatio
 
 Discovery retries are cleared on `close()`.
 
+Discovered configurations are cached for 5 minutes **per runtime**. The cache key fingerprints the whole client registration (client id, auth method, secret hash), so runtimes for different applications or clients never share one, even when they use the same issuer and provider id.
+
 ---
 
 ## Login URLs

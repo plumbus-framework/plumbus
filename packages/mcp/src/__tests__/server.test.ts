@@ -1,21 +1,21 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { describe, expect, it } from 'vitest';
-import { z } from 'zod';
 import {
-  CapabilityRegistry,
-  defineCapability,
   type AuthAdapter,
   type CapabilityContract,
+  CapabilityRegistry,
+  defineCapability,
 } from '@plumbus/core';
-import { createTestContext } from '@plumbus/core/testing';
 import { buildMcpManifest } from '@plumbus/core/mcp';
+import { createTestContext } from '@plumbus/core/testing';
+import { describe, expect, it } from 'vitest';
+import { z } from 'zod';
 import { createMcpAuthAdapter } from '../auth/mcp-auth-adapter.js';
-import { createMcpServer } from '../server.js';
-import { createTestMcpServer } from '../testing/create-test-mcp-server.js';
 // Import the public types from the package barrel so this asserts they are
 // re-exported from `@plumbus/mcp` (the path docs tell consumers to use).
 import type { McpServerConfig, McpToolCallInfo } from '../index.js';
+import { createMcpServer } from '../server.js';
+import { createTestMcpServer } from '../testing/create-test-mcp-server.js';
 
 describe('createMcpServer', () => {
   const mcpCap = defineCapability({

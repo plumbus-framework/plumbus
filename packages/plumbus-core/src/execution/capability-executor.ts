@@ -3,7 +3,11 @@ import type { z } from 'zod';
 import { isProviderAPIError } from '../ai/provider.js';
 import { evaluateApprovalGate } from '../approvals/gate.js';
 import { holdAuditSuccess, recordAfterEffects } from '../audit/index.js';
-import { DataPoolAcquireTimeoutError, isPlumbusError } from '../errors/index.js';
+import {
+  DataPoolAcquireTimeoutError,
+  isPlumbusError,
+  isWorkerAbandonment,
+} from '../errors/index.js';
 import { createDeferredJobDispatchService } from '../jobs/deferred-job-dispatch-service.js';
 import type { JobDispatchService } from '../jobs/index.js';
 import { preserveOriginalError, startTelemetrySpan } from '../observability/index.js';
@@ -152,6 +156,7 @@ function buildHandlerContext(
       ...handlerRuntime,
       ...(scope ? { transactionScope: scope } : {}),
       deferredPostCommit: scope?.deferred ?? ctx.__runtime?.deferredPostCommit,
+      deferredRollback: scope?.rollback ?? ctx.__runtime?.deferredRollback,
       withTransaction: scope ? undefined : ctx.__runtime?.withTransaction,
     },
   };
@@ -438,6 +443,12 @@ async function runCapabilityBody<TInput extends z.ZodTypeAny, TOutput extends z.
         async (scope): Promise<z.infer<TOutput>> => {
           const handlerCtx = buildHandlerContext(ctx, anyCap, invocationRuntime, scope);
           const output = await runHandlerWithOutputValidation(anyCap, handlerCtx, input);
+          // The worker abandoned this work at shutdown while the handler ran (a flow step or a
+          // queue delivery is re-run elsewhere): roll the transaction back — its writes and
+          // outbox events — instead of committing alongside the re-run.
+          if (ctx.signal?.aborted && isWorkerAbandonment(ctx.signal.reason)) {
+            throw ctx.signal.reason;
+          }
           // The success row commits with the work it records, on the transaction's connection:
           // no second pool connection after commit, and no committed call turned into an error
           // by a failed insert. Before the transaction opens it is held like any success record
@@ -602,7 +613,8 @@ function auditEntry(
   };
 }
 
-async function recordAudit(
+/** @internal Write the capability audit row (shared with executeIdempotent replays). */
+export async function recordAudit(
   ctx: ExecutionContext,
   capability: CapabilityContract<any, any>,
   canonicalName: string,

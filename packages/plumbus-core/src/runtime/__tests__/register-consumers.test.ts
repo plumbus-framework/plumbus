@@ -5,6 +5,7 @@ import { EventRegistry } from '../../events/registry.js';
 import { EntityRegistry } from '../../data/registry.js';
 import { CapabilityRegistry } from '../../execution/capability-registry.js';
 import { defineCapability } from '../../define/index.js';
+import { DeliveryAbandonedError } from '../../errors/index.js';
 import { JobExecutionStatus } from '../../jobs/schema.js';
 import { TrustedReplayActor } from '../../types/event.js';
 import {
@@ -660,5 +661,278 @@ describe('registerCapabilityConsumers onCapabilityError', () => {
     expect(onCapabilityError).toHaveBeenCalledWith(
       expect.objectContaining({ capabilityName: 'syncData', source: 'job' }),
     );
+  });
+});
+
+describe('registerCapabilityConsumers — abandonment at worker shutdown', () => {
+  function jobRow(id: string) {
+    return {
+      id,
+      capabilityDomain: 'ops',
+      capabilityName: 'slowJob',
+      status: JobExecutionStatus.Queued,
+      inputJson: { id: 'x' },
+      authSnapshotJson: { userId: 'u', roles: [], scopes: [], provider: 'test' },
+      tenantId: null,
+    };
+  }
+
+  function trackingDb(row: Record<string, unknown>) {
+    const sets: Record<string, unknown>[] = [];
+    const db = mockDb(row) as any;
+    db.update = vi.fn().mockReturnValue({
+      set: vi.fn().mockImplementation((values: Record<string, unknown>) => {
+        sets.push(values);
+        return { where: vi.fn().mockResolvedValue({ rowCount: 1 }) };
+      }),
+    });
+    return { db, sets };
+  }
+
+  function jobEnvelope(jobExecutionId: string) {
+    return {
+      id: `env-${jobExecutionId}`,
+      eventType: 'job.ops.slowJob',
+      version: '1',
+      occurredAt: new Date(),
+      actor: 'system',
+      correlationId: 'c',
+      payload: {
+        jobExecutionId,
+        input: { id: 'x' },
+        capability: { domain: 'ops', name: 'slowJob' },
+        source: 'http',
+      },
+    };
+  }
+
+  function register(handler: (ctx: any) => Promise<{ done: boolean }>, db: unknown) {
+    const capabilities = new CapabilityRegistry();
+    capabilities.register(
+      defineCapability({
+        name: 'slowJob',
+        domain: 'ops',
+        kind: 'job',
+        description: 'Slow job',
+        input: z.object({ id: z.string() }),
+        output: z.object({ done: z.boolean() }),
+        access: { public: true },
+        effects: { data: [], events: [], external: [] },
+        handler: async (ctx) => handler(ctx),
+      }),
+    );
+    const consumers = new ConsumerRegistry();
+    const onMcpJobComplete = vi.fn(async () => {});
+    const onCapabilityError = vi.fn();
+    registerCapabilityConsumers({
+      capabilities,
+      consumers,
+      events: new EventRegistry(),
+      entities: new EntityRegistry(),
+      db: db as never,
+      config: { environment: 'test', queue: { visibilityTimeoutSec: 30 } } as never,
+      onMcpJobComplete,
+      onCapabilityError,
+    });
+    const consumer = consumers.getById('job:ops:slowJob');
+    if (!consumer) throw new Error('job consumer not registered');
+    return { consumer, onMcpJobComplete, onCapabilityError };
+  }
+
+  it('a non-cooperative job that returns after abandonment writes no result and calls no hook', async () => {
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    let observed: AbortSignal | undefined;
+    const { db, sets } = trackingDb(jobRow('job-slow'));
+    const { consumer, onMcpJobComplete, onCapabilityError } = register(async (ctx) => {
+      observed = ctx.signal;
+      await gate; // ignores ctx.signal
+      return { done: true };
+    }, db);
+
+    const controller = new AbortController();
+    const outcome = consumer
+      .handler(jobEnvelope('job-slow') as never, { signal: controller.signal })
+      .catch((err: unknown) => err);
+    await vi.waitFor(() => expect(observed).toBeDefined());
+    expect(sets.map((s) => s.status)).toEqual([JobExecutionStatus.Running]);
+
+    controller.abort(new DeliveryAbandonedError('env-job-slow'));
+    expect(observed?.aborted).toBe(true);
+    finish();
+    expect(await outcome).toBeInstanceOf(DeliveryAbandonedError);
+    // Only the claim was written: no completed/failed row, no completion hook.
+    expect(sets.map((s) => s.status)).toEqual([JobExecutionStatus.Running]);
+    expect(onMcpJobComplete).not.toHaveBeenCalled();
+    expect(onCapabilityError).not.toHaveBeenCalled();
+  });
+
+  it('a job abandoned between claim and execution is handed back to queued and never runs', async () => {
+    const { db, sets } = trackingDb(jobRow('job-early'));
+    const run = vi.fn(async () => ({ done: true }));
+    const { consumer } = register(run, db);
+    const controller = new AbortController();
+    // Abort as soon as the claim (queued → running) is written.
+    db.update = vi.fn().mockReturnValue({
+      set: vi.fn().mockImplementation((values: Record<string, unknown>) => {
+        sets.push(values);
+        if (values.status === JobExecutionStatus.Running) {
+          controller.abort(new DeliveryAbandonedError('env-job-early'));
+        }
+        return { where: vi.fn().mockResolvedValue({ rowCount: 1 }) };
+      }),
+    });
+    await expect(
+      consumer.handler(jobEnvelope('job-early') as never, { signal: controller.signal }),
+    ).rejects.toBeInstanceOf(DeliveryAbandonedError);
+    expect(run).not.toHaveBeenCalled();
+    expect(sets.map((s) => s.status)).toEqual([
+      JobExecutionStatus.Running,
+      JobExecutionStatus.Queued,
+    ]);
+    expect(sets[1]).toMatchObject({ startedAt: null });
+  });
+
+  function fencedOutDb(row: Record<string, unknown>) {
+    // The claim applies; the result write matches no row (another delivery reclaimed the job).
+    const sets: Record<string, unknown>[] = [];
+    const db = mockDb(row) as any;
+    db.update = vi.fn().mockReturnValue({
+      set: vi.fn().mockImplementation((values: Record<string, unknown>) => {
+        sets.push(values);
+        const rowCount = values.status === JobExecutionStatus.Running ? 1 : 0;
+        return { where: vi.fn().mockResolvedValue({ rowCount }) };
+      }),
+    });
+    return { db, sets };
+  }
+
+  it('a stale holder whose result is fenced out fires no completion hook and is acknowledged', async () => {
+    const { db } = fencedOutDb(jobRow('job-stale'));
+    const { consumer, onMcpJobComplete, onCapabilityError } = register(
+      async () => ({ done: true }),
+      db,
+    );
+    await expect(
+      consumer.handler(jobEnvelope('job-stale') as never, { signal: new AbortController().signal }),
+    ).resolves.toBeUndefined();
+    expect(onMcpJobComplete).not.toHaveBeenCalled();
+    expect(onCapabilityError).not.toHaveBeenCalled();
+  });
+
+  it('a stale holder whose failure is fenced out fires no completion hook and is not retried', async () => {
+    const { db } = fencedOutDb(jobRow('job-stale-fail'));
+    const capabilities = new CapabilityRegistry();
+    capabilities.register(
+      defineCapability({
+        name: 'slowJob',
+        domain: 'ops',
+        kind: 'job',
+        description: 'Slow job',
+        input: z.object({ id: z.string() }),
+        output: z.object({ done: z.boolean() }),
+        access: { public: true },
+        effects: { data: [], events: [], external: [] },
+        handler: async (ctx) => {
+          throw ctx.errors.conflict('boom');
+        },
+      }),
+    );
+    const consumers = new ConsumerRegistry();
+    const onMcpJobComplete = vi.fn(async () => {});
+    const onCapabilityError = vi.fn();
+    registerCapabilityConsumers({
+      capabilities,
+      consumers,
+      events: new EventRegistry(),
+      entities: new EntityRegistry(),
+      db: db as never,
+      config: { environment: 'test', queue: { visibilityTimeoutSec: 30 } } as never,
+      onMcpJobComplete,
+      onCapabilityError,
+    });
+    const consumer = consumers.getById('job:ops:slowJob');
+    if (!consumer) throw new Error('job consumer not registered');
+    await expect(
+      consumer.handler(jobEnvelope('job-stale-fail') as never, {
+        signal: new AbortController().signal,
+      }),
+    ).resolves.toBeUndefined();
+    expect(onMcpJobComplete).not.toHaveBeenCalled();
+    // The capability did fail in this run, so the capability error hook still reports it.
+    expect(onCapabilityError).toHaveBeenCalledTimes(1);
+  });
+
+  it('a job that is not abandoned completes as before', async () => {
+    const { db, sets } = trackingDb(jobRow('job-ok'));
+    const { consumer, onMcpJobComplete } = register(async () => ({ done: true }), db);
+    await consumer.handler(jobEnvelope('job-ok') as never, {
+      signal: new AbortController().signal,
+    });
+    expect(sets.map((s) => s.status)).toEqual([
+      JobExecutionStatus.Running,
+      JobExecutionStatus.Completed,
+    ]);
+    expect(onMcpJobComplete).toHaveBeenCalledWith(
+      'job-ok',
+      'completed',
+      { done: true },
+      undefined,
+      null,
+    );
+  });
+
+  it('an event handler abandoned while running reports nothing and rejects with the abandonment', async () => {
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const capabilities = new CapabilityRegistry();
+    let observed: AbortSignal | undefined;
+    capabilities.register(
+      defineCapability({
+        ...eventHandlerCap,
+        name: 'onOrderPlacedSlow',
+        handler: async (ctx) => {
+          observed = ctx.signal;
+          await gate;
+          return { ok: false as boolean };
+        },
+      } as any),
+    );
+    const consumers = new ConsumerRegistry();
+    const onCapabilityError = vi.fn();
+    registerCapabilityConsumers({
+      capabilities,
+      consumers,
+      events: new EventRegistry(),
+      entities: new EntityRegistry(),
+      db: mockOutboxDb({ tenantId: null, eventType: 'order.placed' }),
+      config: { environment: 'test' } as never,
+      onCapabilityError,
+    });
+    const consumer = consumers.getById('onOrderPlacedSlow');
+    const controller = new AbortController();
+    const outcome = consumer
+      ?.handler(
+        {
+          id: 'evt-slow',
+          eventType: 'order.placed',
+          version: '1',
+          occurredAt: new Date(),
+          actor: 'u',
+          correlationId: 'c',
+          payload: { orderId: 'o1' },
+        },
+        { signal: controller.signal },
+      )
+      .catch((err: unknown) => err);
+    await vi.waitFor(() => expect(observed).toBeDefined());
+    controller.abort(new DeliveryAbandonedError('evt-slow'));
+    finish();
+    expect(await outcome).toBeInstanceOf(DeliveryAbandonedError);
+    expect(onCapabilityError).not.toHaveBeenCalled();
   });
 });

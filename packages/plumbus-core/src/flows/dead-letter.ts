@@ -111,9 +111,9 @@ export interface SweepFailedFlowsResult {
 }
 
 /**
- * Scan for failed flow executions without a dead letter and move them there. A backstop:
- * `failFlow` writes the dead letter itself. With `updatedSince` the scan reads only failed
- * rows updated since then (`flow_exec_failed_idx`), so a database that keeps thousands of
+ * Scan for failed flow executions without a dead letter and move them there in a single batch.
+ * A backstop: `failFlow` writes the dead letter itself. With `updatedSince` the scan reads only
+ * failed rows updated since then (`flow_exec_failed_idx`), so a database that keeps thousands of
  * failed executions is not walked on every pass.
  */
 export async function sweepFailedFlowsSince(
@@ -121,7 +121,7 @@ export async function sweepFailedFlowsSince(
   options: SweepFailedFlowsOptions = {},
 ): Promise<SweepFailedFlowsResult> {
   const failedRows = await db
-    .select({ id: flowExecutionsTable.id })
+    .select()
     .from(flowExecutionsTable)
     .where(
       and(
@@ -134,13 +134,46 @@ export async function sweepFailedFlowsSince(
     )
     .limit(options.limit ?? 100);
 
+  if (failedRows.length === 0) return { found: 0, moved: 0 };
+
+  const values = failedRows.map((row) => ({
+    executionId: row.id,
+    flowName: row.flowName,
+    input: row.input as any,
+    state: row.state as any,
+    stepHistory: row.stepHistory as any,
+    lastError: row.lastError,
+    retryCount: row.retryCount,
+    metadata: {
+      actor: row.actor,
+      tenantId: row.tenantId,
+      correlationId: row.correlationId,
+      traceparent: validatedTraceparent(row.traceparent),
+      triggerEventId: row.triggerEventId,
+      createdAt: row.createdAt?.toISOString(),
+      failedAt: row.completedAt?.toISOString(),
+    },
+  }));
+
   let moved = 0;
-  for (const row of failedRows) {
-    try {
-      await deadLetterFlow(db, row.id);
-      moved++;
-    } catch {
-      // Skip rows that fail to move — will be retried next sweep
+  try {
+    await db
+      .insert(flowDeadLetterTable)
+      .values(values)
+      .onConflictDoNothing({ target: flowDeadLetterTable.executionId });
+    moved = values.length;
+  } catch {
+    // Fallback to per-row insert so one malformed row does not block the batch
+    for (const value of values) {
+      try {
+        await db
+          .insert(flowDeadLetterTable)
+          .values(value)
+          .onConflictDoNothing({ target: flowDeadLetterTable.executionId });
+        moved++;
+      } catch {
+        // Skip rows that fail to move — will be retried next sweep
+      }
     }
   }
 

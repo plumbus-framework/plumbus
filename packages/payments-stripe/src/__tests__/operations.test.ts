@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  STRIPE_METER_EVENTS,
   STRIPE_PLATFORM_SNAPSHOT_EVENTS,
   STRIPE_SNAPSHOT_EVENTS,
   STRIPE_THIN_EVENTS,
@@ -318,5 +319,203 @@ describe('diagnose — a platform without sellers', () => {
       'stripe_webhook_secrets_incomplete',
       'stripe_snapshot_destination_missing',
     ]);
+  });
+});
+
+describe('usage meter error report destination', () => {
+  it('adds a thin meter destination only when the app bills usage meters', async () => {
+    const { stub, provider } = setup();
+    stub.on('GET /v2/core/event_destinations', () => ({ data: [], next_page_url: null }));
+    let n = 0;
+    stub.on('POST /v2/core/event_destinations', (request) => ({
+      id: `ed_${++n}`,
+      ...request.body,
+      webhook_endpoint: { url: 'https://app.test/hook', signing_secret: `whsec_new_${n}` },
+    }));
+
+    const result = await provider.setupWebhooks?.({
+      url: 'https://app.test/hook',
+      sellers: false,
+      meters: true,
+    });
+    expect(result?.destinations.map((d) => [d.name, d.format])).toEqual([
+      [STRIPE_DESTINATION_NAMES.snapshot, 'snapshot'],
+      [STRIPE_DESTINATION_NAMES.meters, 'thin'],
+    ]);
+    const meters = stub.requests.filter((r) => r.method === 'POST')[1]?.body;
+    expect(meters).toMatchObject({
+      name: STRIPE_DESTINATION_NAMES.meters,
+      event_payload: 'thin',
+      events_from: ['@self'],
+      enabled_events: [...STRIPE_METER_EVENTS],
+    });
+
+    const plain = setup();
+    plain.stub.on('GET /v2/core/event_destinations', () => ({ data: [], next_page_url: null }));
+    plain.stub.on('POST /v2/core/event_destinations', (request) => ({
+      id: 'ed_x',
+      ...request.body,
+      webhook_endpoint: { url: 'https://app.test/hook', signing_secret: 'whsec_x' },
+    }));
+    const without = await plain.provider.setupWebhooks?.({
+      url: 'https://app.test/hook',
+      sellers: false,
+    });
+    expect(without?.destinations).toHaveLength(1);
+  });
+
+  it('adds the meter error report to the existing thin destination for sellers: no new secret', async () => {
+    const { stub, provider } = setup();
+    stub.on('GET /v2/core/event_destinations', () =>
+      list([
+        destination({ webhook_endpoint: { url: 'https://app.test/hook' } }),
+        thinDestination({ id: 'ed_thin', webhook_endpoint: { url: 'https://app.test/hook' } }),
+      ]),
+    );
+    stub.on('POST /v2/core/event_destinations/*', (request) => thinDestination(request.body));
+    const result = await provider.setupWebhooks?.({ url: 'https://app.test/hook', meters: true });
+    expect(result?.destinations.map((d) => [d.name, d.created, d.secret])).toEqual([
+      [STRIPE_DESTINATION_NAMES.snapshot, false, null],
+      [STRIPE_DESTINATION_NAMES.thin, false, null],
+    ]);
+    const posts = stub.requests.filter((r) => r.method === 'POST');
+    expect(posts).toHaveLength(1);
+    expect(posts[0]?.path).toBe('/v2/core/event_destinations/ed_thin');
+    expect(posts[0]?.body.enabled_events).toEqual([...STRIPE_THIN_EVENTS, ...STRIPE_METER_EVENTS]);
+  });
+
+  /** A catalog with one usage meter, as @plumbus/payments passes it. */
+  const meterCatalog = {
+    namespace: 'app',
+    plans: [],
+    features: [],
+    meters: [
+      {
+        key: 'aiTokens',
+        name: 'AI tokens',
+        eventName: 'ai_tokens',
+        aggregation: 'sum',
+        lookupKey: 'plumbus:app:meter:aiTokens',
+        unitAmountDecimal: '0.002',
+        currency: 'usd',
+        interval: 'month',
+      },
+    ],
+  } as any;
+
+  function catalogStubs(stub: ReturnType<typeof setup>['stub']) {
+    stub.on('GET /v1/billing/meters', () => list([]));
+    stub.on('GET /v1/prices', () => list([]));
+    stub.on('GET /v1/products/*', () => ({
+      status: 404,
+      body: { error: { type: 'invalid_request_error', code: 'resource_missing' } },
+    }));
+  }
+
+  const platformSnapshot = () =>
+    destination({ events_from: ['@self'], enabled_events: [...STRIPE_PLATFORM_SNAPSHOT_EVENTS] });
+
+  const meterFindings = (findings: Array<{ code: string }> | undefined) =>
+    (findings ?? []).filter(
+      (f) => f.code.includes('meter') || f.code.includes('thin') || f.code.includes('secrets'),
+    );
+
+  it('doctor only recommends the meter destination, as info, for a platform that has not set it up', async () => {
+    const { stub, provider } = setup('rk_test_1', ['whsec_only']);
+    stub.on('GET /v2/core/event_destinations', () => list([platformSnapshot()]));
+    catalogStubs(stub);
+    const findings = await provider.diagnose?.({
+      webhookUrl: 'https://app.test/payments/webhooks/stripe',
+      sellers: false,
+      meters: true,
+      catalog: meterCatalog,
+    });
+    // As before upgrading: one destination, one secret, no destination errors.
+    expect(meterFindings(findings)).toEqual([
+      expect.objectContaining({
+        level: 'info',
+        code: 'stripe_meter_error_reports_off',
+        message: expect.stringContaining(STRIPE_DESTINATION_NAMES.meters),
+      }),
+    ]);
+  });
+
+  it('doctor checks the meter destination and its secret once it exists', async () => {
+    const { stub, provider } = setup('rk_test_1', ['whsec_only']);
+    stub.on('GET /v2/core/event_destinations', () =>
+      list([
+        platformSnapshot(),
+        thinDestination({
+          id: 'ed_m',
+          name: STRIPE_DESTINATION_NAMES.meters,
+          enabled_events: [...STRIPE_METER_EVENTS],
+        }),
+      ]),
+    );
+    catalogStubs(stub);
+    const findings = await provider.diagnose?.({
+      webhookUrl: 'https://app.test/payments/webhooks/stripe',
+      sellers: false,
+      meters: true,
+      catalog: meterCatalog,
+    });
+    expect(meterFindings(findings)).toEqual([
+      expect.objectContaining({ level: 'warning', code: 'stripe_meters_destination_secret' }),
+    ]);
+  });
+
+  it('doctor recommends adding the report to the thin destination for sellers, as info', async () => {
+    const { stub, provider } = setup();
+    const thin = thinDestination({});
+    stub.on('GET /v2/core/event_destinations', () => list([destination({}), thin]));
+    stub.on('GET /v2/core/accounts', () => list([]));
+    catalogStubs(stub);
+    const before = await provider.diagnose?.({
+      webhookUrl: 'https://app.test/payments/webhooks/stripe',
+      meters: true,
+      catalog: meterCatalog,
+    });
+    expect(meterFindings(before)).toEqual([
+      expect.objectContaining({
+        level: 'info',
+        code: 'stripe_meter_error_reports_off',
+        message: expect.stringContaining('keeps its signing secret'),
+      }),
+    ]);
+
+    (thin as { enabled_events: string[] }).enabled_events = [
+      ...STRIPE_THIN_EVENTS,
+      ...STRIPE_METER_EVENTS,
+    ];
+    const after = await provider.diagnose?.({
+      webhookUrl: 'https://app.test/payments/webhooks/stripe',
+      meters: true,
+      catalog: meterCatalog,
+    });
+    expect(meterFindings(after)).toEqual([]);
+  });
+
+  it('works with an older @plumbus/payments that passes no meters flag (version skew)', async () => {
+    const { stub, provider } = setup('rk_test_1', ['whsec_only']);
+    stub.on('GET /v2/core/event_destinations', () => list([platformSnapshot()]));
+    stub.on('POST /v2/core/event_destinations', () => {
+      throw new Error('must not create a destination');
+    });
+    catalogStubs(stub);
+    // @plumbus/payments 0.3.2 calls diagnose and setupWebhooks without `meters`.
+    const findings = await provider.diagnose?.({
+      webhookUrl: 'https://app.test/payments/webhooks/stripe',
+      sellers: false,
+      catalog: meterCatalog,
+    });
+    expect(meterFindings(findings)).toEqual([
+      expect.objectContaining({ level: 'info', code: 'stripe_meter_error_reports_unsupported' }),
+    ]);
+    const result = await provider.setupWebhooks?.({
+      url: 'https://app.test/payments/webhooks/stripe',
+      sellers: false,
+    });
+    expect(result?.destinations).toHaveLength(1);
+    expect(stub.requests.filter((r) => r.method === 'POST')).toHaveLength(0);
   });
 });

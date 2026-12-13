@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { defineFlow } from '../../define/defineFlow.js';
 import { defineCapability } from '../../define/index.js';
-import { LeaseLostError } from '../../errors/index.js';
+import { FlowStepAbandonedError, LeaseLostError } from '../../errors/index.js';
 import { executeCapability } from '../../execution/index.js';
 import { createTestContext } from '../../testing/context.js';
 import { FlowStepType } from '../../types/enums.js';
@@ -897,6 +897,7 @@ describe('FlowEngine — lease claiming', () => {
 
     expect(firstHeartbeatOk).toBe(true);
     expect(heartbeatError).toBeInstanceOf(LeaseLostError);
+    expect(engine.activeClaimCount).toBe(0);
   });
 });
 
@@ -1798,5 +1799,248 @@ describe('persisted telemetry carrier', () => {
     );
     expect(hook.mock.calls.length > 0).toBe(flags === '01');
     expect(JSON.stringify(hook.mock.calls)).not.toContain('PRIVATE');
+  });
+});
+
+describe('FlowEngine — worker shutdown (abandonActiveSteps)', () => {
+  function setup(executeCapability: (name: string, stepCtx: any) => Promise<unknown>) {
+    const registry = new FlowRegistry();
+    registry.register(makeTestFlow());
+    const db = mockDb();
+    const audit = { record: vi.fn(async () => {}) };
+    const engine = createFlowEngine({
+      db,
+      registry,
+      stepDeps: { executeCapability: vi.fn(executeCapability), evaluateCondition: vi.fn() } as any,
+      audit: audit as any,
+      workerId: 'worker-shutdown-1',
+      flowHeartbeatIntervalMs: 5,
+      flowLeaseDurationMs: 60_000,
+    });
+    return { db, audit, engine };
+  }
+
+  it('a non-cooperative step that finishes after abandonment commits nothing and writes no audit', async () => {
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    let stepStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      stepStarted = resolve;
+    });
+    let observedSignal: AbortSignal | undefined;
+    const { db, audit, engine } = setup(async (_name, stepCtx) => {
+      observedSignal = stepCtx.signal;
+      stepStarted();
+      await gate; // ignores ctx.signal
+      return { success: true, data: { late: true } };
+    });
+
+    const exec = await engine.start('order-processing', { orderId: 'x' }, makeAuth());
+    const running = engine.runNext(exec.id, makeCtx());
+    const outcome = running.then(
+      () => 'resolved' as const,
+      (err: unknown) => err,
+    );
+    await started;
+    await new Promise((r) => setTimeout(r, 15)); // a few heartbeats while the lease is held
+
+    const abandoned = engine.abandonActiveSteps();
+    expect(abandoned).toContain(exec.id);
+    expect(observedSignal?.aborted).toBe(true);
+    expect((observedSignal?.reason as Error).name).toBe('FlowStepAbandonedError');
+
+    const updatesAtAbandon = db._updates.length;
+    const auditCallsAtAbandon = audit.record.mock.calls.length;
+    const executeCallsAtAbandon = db.execute.mock.calls.length;
+    await new Promise((r) => setTimeout(r, 30)); // heartbeats must not extend the lease now
+    finish();
+    const err = await outcome;
+
+    expect(err).toBeInstanceOf(FlowStepAbandonedError);
+    expect(err).toBeInstanceOf(LeaseLostError);
+    // No commit, no lease extension, no lease release, no audit rows after abandonment.
+    expect(db._updates.length).toBe(updatesAtAbandon);
+    expect(audit.record.mock.calls.length).toBe(auditCallsAtAbandon);
+    expect(db.execute.mock.calls.length).toBe(executeCallsAtAbandon);
+    const row = db._rows.get(exec.id);
+    expect(row.status).toBe(FlowStatus.Running);
+    expect(row.currentStep).toBe('validate');
+    expect(row.leaseToken).not.toBeNull();
+
+    // The runner's finalizer must not mark the flow failed either.
+    expect(await engine.markFailedFromRunner(exec.id, err, row.leaseToken)).toBe(false);
+    expect(await engine.markFailedFromRunner(exec.id, new Error('db closed'), row.leaseToken)).toBe(
+      false,
+    );
+    expect(db._updates.length).toBe(updatesAtAbandon);
+  });
+
+  it('a cooperative step stops on the abort and commits nothing', async () => {
+    const { db, engine } = setup(async (_name, stepCtx) => {
+      await new Promise<void>((resolve) => {
+        stepCtx.signal.addEventListener('abort', () => resolve(), { once: true });
+      });
+      return { success: false, error: 'aborted' };
+    });
+    const exec = await engine.start('order-processing', { orderId: 'x' }, makeAuth());
+    const running = engine.runNext(exec.id, makeCtx());
+    await new Promise((r) => setTimeout(r, 10));
+    const before = db._updates.length;
+    engine.abandonActiveSteps();
+    await expect(running).rejects.toBeInstanceOf(FlowStepAbandonedError);
+    expect(db._updates.length).toBe(before);
+  });
+
+  it('claims nothing while suspended, and a resumed engine still refuses abandoned tokens', async () => {
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const { db, engine } = setup(async () => {
+      await gate;
+      return { success: true, data: {} };
+    });
+    const exec = await engine.start('order-processing', { orderId: 'x' }, makeAuth());
+    const running = engine.runNext(exec.id, makeCtx());
+    const outcome = running.catch((err: unknown) => err);
+    await new Promise((r) => setTimeout(r, 10));
+    engine.abandonActiveSteps();
+
+    const executes = db.execute.mock.calls.length;
+    expect(await engine.claimNext()).toEqual([]);
+    expect(await engine.claimExecution(exec.id)).toBeUndefined();
+    expect(db.execute.mock.calls.length).toBe(executes);
+    await expect(engine.runNext(exec.id, makeCtx(), 'any-token')).rejects.toBeInstanceOf(
+      FlowStepAbandonedError,
+    );
+
+    engine.resumeClaims();
+    const updates = db._updates.length;
+    finish();
+    expect(await outcome).toBeInstanceOf(FlowStepAbandonedError);
+    expect(db._updates.length).toBe(updates);
+  });
+
+  it('releases a claimed-but-unstarted execution at once and never runs its step', async () => {
+    const executeCapability = vi.fn(async () => ({ success: true, data: {} }));
+    const registry = new FlowRegistry();
+    registry.register(makeTestFlow());
+    const db = mockDb();
+    const onFlowStepEnqueue = vi.fn(async () => {});
+    const engine = createFlowEngine({
+      db,
+      registry,
+      stepDeps: { executeCapability, evaluateCondition: vi.fn() } as any,
+      workerId: 'worker-shutdown-2',
+      onFlowStepEnqueue,
+    });
+    const exec = await engine.start('order-processing', { orderId: 'x' }, makeAuth());
+    const [claimed] = await engine.claimNext();
+    const token = claimed?.leaseToken ?? undefined;
+    expect(token).toBeDefined();
+    onFlowStepEnqueue.mockClear();
+
+    engine.pauseClaims();
+    expect(engine.claimsPaused).toBe(true);
+    expect(await engine.releaseUnstartedClaims()).toEqual([exec.id]);
+    const row = db._rows.get(exec.id);
+    expect(row.leaseToken).toBeNull();
+    expect(row.leaseOwner).toBeNull();
+    expect(row.status).toBe(FlowStatus.Running); // claimable again via the expired-lease branch
+    expect(db._updates.at(-1)).toMatchObject({ leaseOwner: null, leaseToken: null });
+    expect(onFlowStepEnqueue).toHaveBeenCalledWith(exec.id, exec.id); // prompt wake
+    expect(engine.activeClaimCount).toBe(0);
+
+    // The old token is fenced: the runner reaching this row later runs nothing.
+    await expect(engine.runNext(exec.id, makeCtx(), token)).rejects.toBeInstanceOf(
+      FlowStepAbandonedError,
+    );
+    expect(executeCapability).not.toHaveBeenCalled();
+  });
+
+  it('does not release the lease of a step that is running; it is abandoned instead', async () => {
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const { db, engine } = setup(async () => {
+      await gate;
+      return { success: true, data: {} };
+    });
+    const exec = await engine.start('order-processing', { orderId: 'x' }, makeAuth());
+    const running = engine.runNext(exec.id, makeCtx()).catch((err: unknown) => err);
+    await new Promise((r) => setTimeout(r, 10));
+    engine.pauseClaims();
+    const updates = db._updates.length;
+    expect(await engine.releaseUnstartedClaims()).toEqual([]);
+    expect(db._updates.length).toBe(updates);
+    expect(db._rows.get(exec.id).leaseToken).not.toBeNull();
+    engine.abandonActiveSteps();
+    finish();
+    expect(await running).toBeInstanceOf(FlowStepAbandonedError);
+  });
+
+  it('a paused engine starts no next step of a drain and hands the lease back', async () => {
+    const calls: string[] = [];
+    const registry = new FlowRegistry();
+    registry.register(makeTestFlow());
+    const db = mockDb();
+    const engine = createFlowEngine({
+      db,
+      registry,
+      stepDeps: {
+        executeCapability: vi.fn(async (name: string) => {
+          calls.push(name);
+          return { success: true, data: {} };
+        }),
+        evaluateCondition: vi.fn(),
+      } as any,
+      workerId: 'worker-shutdown-3',
+    });
+    const exec = await engine.start('order-processing', { orderId: 'x' }, makeAuth());
+    const [claimed] = await engine.claimNext();
+    const token = claimed?.leaseToken ?? undefined;
+    const first = await engine.runNext(exec.id, makeCtx(), token);
+    expect(first.status).toBe(FlowStatus.Running);
+    expect(calls).toHaveLength(1);
+
+    engine.pauseClaims();
+    await expect(engine.runNext(exec.id, makeCtx(), token)).rejects.toBeInstanceOf(
+      FlowStepAbandonedError,
+    );
+    expect(calls).toHaveLength(1);
+    expect(db._rows.get(exec.id)).toMatchObject({ leaseToken: null, leaseOwner: null });
+  });
+
+  it('rows claimed while shutdown began are released, not run', async () => {
+    const registry = new FlowRegistry();
+    registry.register(makeTestFlow());
+    const db = mockDb();
+    const engine = createFlowEngine({
+      db,
+      registry,
+      stepDeps: { executeCapability: vi.fn(), evaluateCondition: vi.fn() } as any,
+      workerId: 'worker-shutdown-4',
+    });
+    const exec = await engine.start('order-processing', { orderId: 'x' }, makeAuth());
+    const execute = db.execute.getMockImplementation();
+    db.execute.mockImplementationOnce(async (query: unknown) => {
+      const rows = await execute(query);
+      engine.pauseClaims(); // shutdown begins while the claim query is in flight
+      return rows;
+    });
+    expect(await engine.claimNext()).toEqual([]);
+    expect(db._rows.get(exec.id)).toMatchObject({ leaseToken: null, leaseOwner: null });
+    expect(engine.activeClaimCount).toBe(0);
+    engine.resumeClaims();
+    expect(engine.claimsPaused).toBe(false);
+  });
+
+  it('returns no abandoned executions when nothing is running', () => {
+    const { engine } = setup(async () => ({ success: true, data: {} }));
+    expect(engine.abandonActiveSteps()).toEqual([]);
+    engine.resumeClaims();
   });
 });

@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { createRequire } from 'node:module';
 import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -13,10 +14,15 @@ import {
   McpError,
 } from '@modelcontextprotocol/sdk/types.js';
 import {
+  createInMemoryIdempotencyStore,
   dispatchQueuedJob,
   evaluateAccess,
   executeCapability,
+  executeIdempotent,
   getCanonicalCapabilityName,
+  IdempotencyConfigError,
+  type IdempotencyStore,
+  isInMemoryIdempotencyStore,
   JobExecutionSource,
   safeParseBounded,
   type AuthContext,
@@ -26,14 +32,47 @@ import {
 } from '@plumbus/core';
 import { createExecutionContext } from '@plumbus/core/runtime';
 import { errorToHttpResponse } from '@plumbus/core/errors';
-import { buildMcpManifest, isMcpExposed } from '@plumbus/core/mcp';
 import {
+  assertUniqueMcpToolNames,
+  declaresMcpIdempotencyKeyField,
+  hasMcpIdempotencyArgument,
+  isMcpEligible,
+  MCP_IDEMPOTENCY_KEY_ARGUMENT,
+  MCP_IDEMPOTENCY_META_KEY,
+  type McpValidationIssue,
+  resolveMcpToolCapability,
+  toMcpValidationIssues,
+} from '@plumbus/core/mcp';
+import {
+  buildServerInfo,
+  resolveMcpServerInstructions,
+  staticInstructions,
+  validateMcpServerIdentity,
+} from './server-identity.js';
+import {
+  abandonSessionBindings,
+  configureTaskSessionBindingsForTests,
+  dropTaskBinding,
+  getTaskSessionBindingStats,
+  isTaskVisibleToSession,
+  markTaskCreated,
+  markTaskDelivered,
+  markTaskTerminal,
+  releaseSessionBindings,
+  reserveTaskBinding,
+  sessionCapacityMessage,
+} from './tasks/session-binding.js';
+import {
+  clearSessionBinding,
   createTask,
+  findLiveTaskIds,
   getByIdScoped,
+  isTerminalTaskStatus,
   type McpTaskRow,
   markStatus,
   recordProgress,
 } from './tasks/task-store.js';
+import { anonymousAuthContext, buildManifestFor, isToolAvailableFor } from './tool-visibility.js';
 import type { McpServerConfig } from './types.js';
 
 const PACKAGE_VERSION: string = (() => {
@@ -57,45 +96,97 @@ const PACKAGE_VERSION: string = (() => {
  */
 const taskAbortRegistry = new Map<string, AbortController>();
 
+export { MAX_LIVE_TASKS_PER_SESSION } from './tasks/session-binding.js';
+
+/** @internal Test hook: lower the per-session task cap (`undefined` restores the default). */
+export function setMcpMaxLiveTasksPerSessionForTests(value: number | undefined): void {
+  configureTaskSessionBindingsForTests({ maxPerSession: value });
+}
+
 /**
- * Maps taskId → the MCP session (Streamable HTTP `mcp-session-id`) that created it.
- *
- * Only stateful HTTP sessions have an id; stdio, in-memory and stateless HTTP tasks
- * are never bound and keep the user + tenant ownership check alone. The binding
- * lives in memory on purpose: sessions themselves are per-process (one transport
- * per session in `registerMcpOnFastify`), so the binding has exactly the lifetime
- * of the thing it protects, and the app-owned `McpTask` table needs no migration.
- * When a session closes its bindings are released and its tasks fall back to the
- * user + tenant check (so a reconnecting client can still collect its results).
+ * Durable session binding written on the task row when
+ * `McpServerConfig.durableTaskSessionBinding` is on: `sha256:<hex>` of the Streamable HTTP
+ * `mcp-session-id` that created the task, or `undefined` for callers without a session
+ * (stdio, in-memory, stateless HTTP). Hashed so a reader of the `McpTask` table cannot use
+ * the stored value as a session id.
  */
-const taskSessionBindings = new Map<string, string>();
-const sessionTaskIds = new Map<string, Set<string>>();
-
-function bindTaskToSession(taskId: string, sessionId: string | undefined): void {
-  if (!sessionId) return;
-  taskSessionBindings.set(taskId, sessionId);
-  let ids = sessionTaskIds.get(sessionId);
-  if (!ids) {
-    ids = new Set();
-    sessionTaskIds.set(sessionId, ids);
-  }
-  ids.add(taskId);
+export function mcpSessionBinding(sessionId: string | undefined): string | undefined {
+  if (!sessionId) return undefined;
+  return `sha256:${createHash('sha256').update(sessionId, 'utf8').digest('hex')}`;
 }
 
-/** @internal Release every task binding held by a closed MCP session. */
-export function releaseMcpSessionTasks(sessionId: string): void {
-  const ids = sessionTaskIds.get(sessionId);
-  if (!ids) return;
-  for (const id of ids) {
-    if (taskSessionBindings.get(id) === sessionId) taskSessionBindings.delete(id);
-  }
-  sessionTaskIds.delete(sessionId);
+/**
+ * Durable mode: whether the calling session may see a task row. Reads only the row, so it
+ * holds on every replica. A row without a binding (no session, released, or created before
+ * the column existed) keeps the user + tenant check alone.
+ */
+export function isTaskAccessibleFromSession(
+  row: Pick<McpTaskRow, 'sessionBinding'>,
+  sessionId: string | undefined,
+): boolean {
+  const bound = row.sessionBinding;
+  if (bound === null || bound === undefined) return true;
+  const mine = mcpSessionBinding(sessionId);
+  if (mine === undefined) return false;
+  const a = Buffer.from(bound, 'utf8');
+  const b = Buffer.from(mine, 'utf8');
+  return a.length === b.length && timingSafeEqual(a, b);
 }
 
-/** A task bound to a session is visible only from that session. */
-function isTaskVisibleToSession(taskId: string, sessionId: string | undefined): boolean {
-  const bound = taskSessionBindings.get(taskId);
-  return bound === undefined || bound === sessionId;
+/** Whether `sessionId` may see `row` under the binding mode of `config`. */
+function isRowVisibleToSession(
+  config: Pick<McpServerConfig, 'durableTaskSessionBinding'>,
+  row: McpTaskRow,
+  sessionId: string | undefined,
+): boolean {
+  return config.durableTaskSessionBinding === true
+    ? isTaskAccessibleFromSession(row, sessionId)
+    : isTaskVisibleToSession(row.id, sessionId);
+}
+
+/**
+ * A stateful HTTP session ended. `forced` (capacity eviction caused by a sibling session of
+ * the same user + tenant): its tasks stay hidden from every other session for `retentionMs`
+ * (default 24 h; `0` releases them at once, as before 0.7.4). Otherwise (client `DELETE`,
+ * idle timeout, shutdown, eviction caused by another principal) they fall back to the
+ * user + tenant check so a reconnecting client can still collect results; in durable mode
+ * the row bindings are cleared (best effort, needs the session's principal).
+ */
+export function releaseMcpSessionTasks(
+  sessionId: string,
+  options: {
+    forced?: boolean;
+    retentionMs?: number;
+    config?: McpServerConfig;
+    auth?: AuthContext;
+  } = {},
+): void {
+  if (options.forced && options.retentionMs !== 0) {
+    abandonSessionBindings(sessionId, options.retentionMs);
+    return;
+  }
+  releaseSessionBindings(sessionId);
+  const { config, auth } = options;
+  const binding = mcpSessionBinding(sessionId);
+  if (config?.durableTaskSessionBinding !== true || !auth?.userId || binding === undefined) return;
+  const userId = auth.userId;
+  void (async () => {
+    const ctx = createExecutionContext(
+      config.createDependencies(auth, { bypassTenantScope: !auth.tenantId }),
+    );
+    await clearSessionBinding(ctx, userId, binding);
+  })().catch(() => {
+    /* best effort: the tasks stay bound to the ended session (fail closed) */
+  });
+}
+
+/** @internal Snapshot of in-memory task registries for lifecycle/leak testing. */
+export function getMcpTaskRegistryStats(): {
+  activeAbortControllers: number;
+  boundTasks: number;
+  trackedSessions: number;
+} {
+  return { activeAbortControllers: taskAbortRegistry.size, ...getTaskSessionBindingStats() };
 }
 
 /**
@@ -104,6 +195,17 @@ function isTaskVisibleToSession(taskId: string, sessionId: string | undefined): 
  * emit in a single tool call; stops pathological payloads before validation.
  */
 export const DEFAULT_MAX_TOOL_INPUT_ELEMENTS = 100_000;
+
+/** `McpServerConfig.maxLiveTasksPerSession`: a positive integer or `Infinity`; `undefined` = default. */
+function resolveMaxLiveTasksPerSession(value: number | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  if (value === Number.POSITIVE_INFINITY || (Number.isSafeInteger(value) && value >= 1)) {
+    return value;
+  }
+  throw new RangeError(
+    `maxLiveTasksPerSession must be a positive integer or Infinity, got ${String(value)}`,
+  );
+}
 
 function resolveMaxToolInputElements(value: number | undefined): number | undefined {
   if (value === undefined) return DEFAULT_MAX_TOOL_INPUT_ELEMENTS;
@@ -132,9 +234,124 @@ function countToolInputElements(value: unknown, max: number): number {
   return count;
 }
 
+/** Default in-memory store per config object, so every HTTP session of one server shares it. */
+const defaultIdempotencyStores = new WeakMap<McpServerConfig, IdempotencyStore>();
+
+function resolveIdempotencyStore(config: McpServerConfig): IdempotencyStore {
+  if (config.idempotencyStore) return config.idempotencyStore;
+  let store = defaultIdempotencyStores.get(config);
+  if (!store) {
+    store = createInMemoryIdempotencyStore();
+    defaultIdempotencyStores.set(config, store);
+  }
+  return store;
+}
+
+/**
+ * Pin the default idempotency store on `config`: returns `config` unchanged when it already
+ * has a store, else a copy carrying the one in-memory store resolved for `config` (the same
+ * store on every call with the same object). Transports that derive per-request configs
+ * (stateless HTTP spreads a new config per request) call this at each derivation, so every
+ * request shares one store (a retried key replays instead of running twice) while fields of
+ * the caller's config object are still read live.
+ */
+export function withResolvedIdempotencyStore(config: McpServerConfig): McpServerConfig {
+  if (config.idempotencyStore) return config;
+  return { ...config, idempotencyStore: resolveIdempotencyStore(config) };
+}
+
+let inMemoryIdempotencyProductionWarned = false;
+
+/** @internal Test hook: reset the one-time in-memory idempotency production warning. */
+export function resetMcpIdempotencyWarningForTests(): void {
+  inMemoryIdempotencyProductionWarned = false;
+}
+
+function isProductionEnvironment(): boolean {
+  return (process.env.PLUMBUS_ENV || process.env.NODE_ENV) === 'production';
+}
+
+/**
+ * Startup checks for tools whose capability declares an idempotency policy: refuse a tool
+ * whose input already has an `idempotencyKey` field (it would collide with the injected
+ * argument), and warn once in production when their store is in memory.
+ */
+function checkIdempotentTools(config: McpServerConfig): void {
+  const idempotentTools = config.registry
+    .getAll()
+    .filter((cap) => isMcpEligible(cap) && hasMcpIdempotencyArgument(cap));
+  for (const cap of idempotentTools) {
+    if (declaresMcpIdempotencyKeyField(cap)) {
+      throw new IdempotencyConfigError(
+        `MCP tool "${getCanonicalCapabilityName(cap)}" declares an input field "${MCP_IDEMPOTENCY_KEY_ARGUMENT}", which is reserved for the idempotency key argument injected into tools with an idempotency policy. Rename the field.`,
+        { capability: getCanonicalCapabilityName(cap), field: MCP_IDEMPOTENCY_KEY_ARGUMENT },
+      );
+    }
+  }
+  if (
+    idempotentTools.length > 0 &&
+    !inMemoryIdempotencyProductionWarned &&
+    isProductionEnvironment() &&
+    (config.idempotencyStore === undefined || isInMemoryIdempotencyStore(config.idempotencyStore))
+  ) {
+    inMemoryIdempotencyProductionWarned = true;
+    console.warn(
+      `[plumbus:mcp] Idempotent tools (${idempotentTools
+        .map((cap) => getCanonicalCapabilityName(cap))
+        .join(
+          ', ',
+        )}) use an in-memory idempotency store in production. Records are process-local and lost on restart, so a retried call can run twice across restarts or instances. Pass a durable shared store: McpServerConfig.idempotencyStore = createPostgresIdempotencyStore(db).`,
+    );
+  }
+}
+
+type ToolErrorResult = { content: Array<{ type: 'text'; text: string }>; isError: true };
+
+function toolValidationError(ctx: ExecutionContext, message: string): ToolErrorResult {
+  return {
+    content: [
+      {
+        type: 'text',
+        text: JSON.stringify(errorToHttpResponse(ctx.errors.validation(message)).body.error),
+      },
+    ],
+    isError: true,
+  };
+}
+
+/**
+ * Read the idempotency key of one call — `params._meta["dev.plumbus/idempotency-key"]`
+ * first, else the injected `idempotencyKey` argument — and remove the argument so it is
+ * never validated or hashed as capability input.
+ */
+function extractIdempotencyKey(
+  meta: Record<string, unknown> | undefined,
+  args: Record<string, unknown>,
+):
+  | { ok: true; key: string | undefined; args: Record<string, unknown> }
+  | { ok: false; message: string } {
+  const { [MCP_IDEMPOTENCY_KEY_ARGUMENT]: argKey, ...rest } = args;
+  const metaKey = meta?.[MCP_IDEMPOTENCY_META_KEY];
+  if (metaKey !== undefined && typeof metaKey !== 'string') {
+    return { ok: false, message: `_meta["${MCP_IDEMPOTENCY_META_KEY}"] must be a string` };
+  }
+  if (argKey !== undefined && typeof argKey !== 'string') {
+    return { ok: false, message: `${MCP_IDEMPOTENCY_KEY_ARGUMENT} must be a string` };
+  }
+  const key = metaKey ?? argKey;
+  return { ok: true, key: key === '' ? undefined : key, args: rest };
+}
+
 export interface CreateMcpServerOptions {
+  /** `serverInfo.name`; wins over `config.server.name` (kept for compatibility). */
   name?: string;
+  /** `serverInfo.version`; wins over `config.server.version` (kept for compatibility). */
   version?: string;
+  /**
+   * Instructions already resolved for the caller; win over `config.server.instructions`.
+   * Use {@link createMcpServerForCaller} to resolve a per-caller instructions function.
+   */
+  instructions?: string;
 }
 
 /** Case-insensitive header lookup; returns first string match or undefined. */
@@ -152,7 +369,10 @@ function getHeaderValue(
   return undefined;
 }
 
-function capabilityResultToToolResponse(result: Awaited<ReturnType<typeof executeCapability>>): {
+function capabilityResultToToolResponse(
+  result: Awaited<ReturnType<typeof executeCapability>>,
+  issues?: McpValidationIssue[],
+): {
   content: Array<{ type: 'text'; text: string }>;
   isError?: boolean;
 } {
@@ -161,8 +381,31 @@ function capabilityResultToToolResponse(result: Awaited<ReturnType<typeof execut
       content: [{ type: 'text', text: JSON.stringify(result.data) }],
     };
   }
+  const body = errorToHttpResponse(result.error).body.error;
   return {
-    content: [{ type: 'text', text: JSON.stringify(errorToHttpResponse(result.error).body.error) }],
+    content: [{ type: 'text', text: JSON.stringify(issues ? { ...body, issues } : body) }],
+    isError: true,
+  };
+}
+
+/**
+ * Field-level issues (path + Zod code only) when `args` fail the tool's input schema.
+ * Computed from the input alone, so a validation error raised inside a handler never
+ * exposes its own schema's issues.
+ */
+function inputValidationIssues(
+  cap: CapabilityContract,
+  args: Record<string, unknown>,
+): McpValidationIssue[] | undefined {
+  const parsed = cap.input.safeParse(args);
+  return parsed.success ? undefined : toMcpValidationIssues(parsed.error.issues);
+}
+
+function toolNotFound(): { content: Array<{ type: 'text'; text: string }>; isError: true } {
+  return {
+    content: [
+      { type: 'text', text: JSON.stringify({ code: 'not_found', message: 'Tool not found' }) },
+    ],
     isError: true,
   };
 }
@@ -175,6 +418,19 @@ type McpExtra = {
 };
 
 /**
+ * Authenticate the caller of one MCP request: the HTTP Authorization header (or SDK
+ * `authInfo`), else whatever the adapter resolves without a header (stdio env token).
+ * Unauthenticated callers get an anonymous context.
+ */
+async function resolveAuthContext(config: McpServerConfig, extra: McpExtra): Promise<AuthContext> {
+  const headerValue = getHeaderValue(extra.requestInfo?.headers, 'authorization');
+  const rawToken = extra.authInfo?.token ?? headerValue;
+  const authHeader = rawToken && !rawToken.startsWith('Bearer ') ? `Bearer ${rawToken}` : rawToken;
+  const auth = await config.authAdapter.authenticate(authHeader);
+  return auth ?? anonymousAuthContext();
+}
+
+/**
  * Authenticate the request and assemble the context dependencies for it, without
  * yet building the context. Callers that know about per-invocation attachments —
  * a cancellation signal, a progress reporter — add them to `deps` and build the
@@ -185,16 +441,7 @@ async function resolveDeps(
   extra: McpExtra,
   options: { bypassTenantScope?: boolean; taskAccess?: boolean } = {},
 ): Promise<{ deps: ContextDependencies; authContext: AuthContext }> {
-  const headerValue = getHeaderValue(extra.requestInfo?.headers, 'authorization');
-  const rawToken = extra.authInfo?.token ?? headerValue;
-  const authHeader = rawToken && !rawToken.startsWith('Bearer ') ? `Bearer ${rawToken}` : rawToken;
-  const auth = await config.authAdapter.authenticate(authHeader);
-  const authContext: AuthContext = auth ?? {
-    userId: undefined,
-    roles: [],
-    scopes: [],
-    provider: 'anonymous',
-  };
+  const authContext = await resolveAuthContext(config, extra);
   if (options.taskAccess && !authContext.userId)
     throw new McpError(ErrorCode.InvalidRequest, 'task.unauthorized');
   const deps = config.createDependencies(authContext, {
@@ -232,17 +479,24 @@ function taskRowToWire(task: McpTaskRow): {
   };
 }
 
-/** Load a task the calling session may see; tasks of other sessions read as missing. */
+/** Load a task the calling session may see; tasks bound to another session read as missing. */
 async function getVisibleTask(
+  config: McpServerConfig,
   ctx: ExecutionContext,
   taskId: string,
   extra: McpExtra,
 ): Promise<McpTaskRow> {
-  if (!isTaskVisibleToSession(taskId, extra.sessionId)) {
+  // In-memory mode checks the binding before reading the row (no row read for a hidden task).
+  if (
+    config.durableTaskSessionBinding !== true &&
+    !isTaskVisibleToSession(taskId, extra.sessionId)
+  ) {
     throw new McpError(ErrorCode.InvalidRequest, 'task.not_found');
   }
   const task = await getByIdScoped(ctx, taskId);
-  if (!task) throw new McpError(ErrorCode.InvalidRequest, 'task.not_found');
+  if (!task || !isRowVisibleToSession(config, task, extra.sessionId)) {
+    throw new McpError(ErrorCode.InvalidRequest, 'task.not_found');
+  }
   return task;
 }
 
@@ -255,15 +509,57 @@ function assertTaskOwnership(task: McpTaskRow, auth: AuthContext): void {
   }
 }
 
-/** Create an MCP server that lists and invokes MCP-exposed capabilities. */
+/**
+ * Create an MCP server for one caller: resolves `config.server.instructions` with
+ * `auth` (a throwing hook sends no instructions), then calls {@link createMcpServer}.
+ * The HTTP transport calls it per session (stateful) or per request (stateless) with the
+ * authenticated principal, and `startStdioServer({ config })` with the env-token one.
+ */
+export async function createMcpServerForCaller(
+  config: McpServerConfig,
+  auth: AuthContext,
+  options: CreateMcpServerOptions = {},
+): Promise<Server> {
+  const identity = validateMcpServerIdentity(config.server);
+  const instructions = options.instructions ?? (await resolveMcpServerInstructions(identity, auth));
+  return createMcpServer(config, {
+    ...options,
+    ...(instructions !== undefined && { instructions }),
+  });
+}
+
+/**
+ * The principal of a connection without request headers (stdio, in-memory): whatever the
+ * auth adapter resolves without a header (e.g. `PLUMBUS_MCP_TOKEN`), else anonymous.
+ */
+export async function resolveConnectionPrincipal(config: McpServerConfig): Promise<AuthContext> {
+  try {
+    return (await config.authAdapter.authenticate(undefined)) ?? anonymousAuthContext();
+  } catch {
+    return anonymousAuthContext();
+  }
+}
+
+/**
+ * Create an MCP server that lists and invokes MCP-exposed capabilities. Sends
+ * `config.server` as its identity; a per-caller instructions function is resolved only
+ * by {@link createMcpServerForCaller} (and the transports, which use it).
+ */
 export function createMcpServer(
   config: McpServerConfig,
   options: CreateMcpServerOptions = {},
 ): Server {
   const maxToolInputElements = resolveMaxToolInputElements(config.maxToolInputElements);
+  const maxLiveTasksPerSession = resolveMaxLiveTasksPerSession(config.maxLiveTasksPerSession);
+  const identity = validateMcpServerIdentity(config.server);
+  assertUniqueMcpToolNames(config.registry.getAll());
+  checkIdempotentTools(config);
+  const idempotencyStore = resolveIdempotencyStore(config);
+  const instructions = options.instructions ?? staticInstructions(identity);
   const server = new Server(
-    { name: options.name ?? 'plumbus-mcp', version: options.version ?? PACKAGE_VERSION },
+    buildServerInfo(identity, options, { name: 'plumbus-mcp', version: PACKAGE_VERSION }),
     {
+      ...(instructions !== undefined && { instructions }),
       capabilities: {
         tools: { listChanged: false },
         tasks: {
@@ -275,11 +571,17 @@ export function createMcpServer(
     },
   );
 
-  server.setRequestHandler(ListToolsRequestSchema, async () => {
-    const manifest = buildMcpManifest(config.registry);
+  const durableBinding = config.durableTaskSessionBinding === true;
+
+  // Each caller gets its own list: only tools its access policy allows and that
+  // `isToolAvailable` keeps. Calls are rechecked on `tools/call` regardless.
+  server.setRequestHandler(ListToolsRequestSchema, async (_request, extra) => {
+    const authContext = await resolveAuthContext(config, extra as McpExtra);
+    const manifest = await buildManifestFor(config, authContext);
     return {
       tools: manifest.tools.map((tool) => ({
         name: tool.name,
+        ...(tool.title !== undefined && { title: tool.title }),
         description: tool.description,
         inputSchema: tool.inputSchema,
         annotations: tool.annotations,
@@ -289,14 +591,24 @@ export function createMcpServer(
 
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     const toolName = request.params.name;
-    const cap = config.registry.get(toolName);
-    if (!cap || !isMcpExposed(cap)) {
-      return {
-        content: [
-          { type: 'text', text: JSON.stringify({ code: 'not_found', message: 'Tool not found' }) },
-        ],
-        isError: true,
-      };
+    // Public `mcp.name` or canonical name; everything below runs under the canonical name.
+    // Same eligibility rule as tools/list and the manifest: an unlisted tool is uncallable.
+    const cap = resolveMcpToolCapability(config.registry, toolName);
+    if (!cap) return toolNotFound();
+
+    const bypassTenantScope = cap.access?.tenantScoped === false;
+    const { deps, authContext } = await resolveDeps(config, extra as McpExtra, {
+      bypassTenantScope,
+    });
+    const ctx = createExecutionContext(deps);
+    // A tool the caller cannot see answers exactly like a missing one, before anything reads
+    // its arguments: no validation issues, no size error, no `forbidden`, so its input fields
+    // and its existence stay hidden.
+    if (
+      !evaluateAccess(cap.access, authContext).allowed ||
+      !(await isToolAvailableFor(config, cap, authContext))
+    ) {
+      return toolNotFound();
     }
 
     if (
@@ -308,18 +620,27 @@ export function createMcpServer(
         `Invalid arguments for tool ${toolName}: arguments contain more than the maximum of ${maxToolInputElements} elements`,
       );
     }
-
-    const bypassTenantScope = cap.access?.tenantScoped === false;
-    const { deps, authContext } = await resolveDeps(config, extra as McpExtra, {
-      bypassTenantScope,
-    });
-    const ctx = createExecutionContext(deps);
-
     const meta = request.params._meta as
-      | { taskMetadata?: unknown; progressToken?: string | number }
+      | ({ taskMetadata?: unknown; progressToken?: string | number } & Record<string, unknown>)
       | undefined;
     const taskMetadata = meta?.taskMetadata;
     const progressToken = meta?.progressToken;
+
+    // ── Idempotency key (tools whose capability declares a policy) ──
+    let args: Record<string, unknown> = request.params.arguments ?? {};
+    let idempotencyKey: string | undefined;
+    if (cap.idempotency !== undefined) {
+      const extracted = extractIdempotencyKey(meta, args);
+      if (!extracted.ok) return toolValidationError(ctx, extracted.message);
+      args = extracted.args;
+      idempotencyKey = extracted.key;
+      if (cap.idempotency.mode === 'required' && idempotencyKey === undefined) {
+        return toolValidationError(
+          ctx,
+          `Tool ${toolName} requires an idempotency key: send a unique "${MCP_IDEMPOTENCY_KEY_ARGUMENT}" argument per operation and reuse it on retry`,
+        );
+      }
+    }
 
     // ── Task-augmented path: kind:'job' + opt-in via taskMetadata ──
     if (cap.kind === 'job' && taskMetadata !== undefined) {
@@ -337,16 +658,14 @@ export function createMcpServer(
           isError: true,
         };
       }
-      const parsedInput = safeParseBounded(cap.input, request.params.arguments ?? {});
-      const access = evaluateAccess(cap.access, authContext);
-      if (!parsedInput.success || !access.allowed) {
-        const error = !parsedInput.success
-          ? ctx.errors.validation('Invalid input')
-          : ctx.errors.forbidden('Access denied');
+      // The task path does not deduplicate by idempotency key (see docs/mcp/tasks-and-jobs.md).
+      // Access was checked above (a denied caller got `not_found`); only the input remains.
+      const parsedInput = safeParseBounded(cap.input, args);
+      if (!parsedInput.success) {
+        const body = errorToHttpResponse(ctx.errors.validation('Invalid input')).body.error;
+        const issues = toMcpValidationIssues(parsedInput.error.issues);
         return {
-          content: [
-            { type: 'text' as const, text: JSON.stringify(errorToHttpResponse(error).body.error) },
-          ],
+          content: [{ type: 'text' as const, text: JSON.stringify({ ...body, issues }) }],
           isError: true,
         };
       }
@@ -355,19 +674,43 @@ export function createMcpServer(
         config.createDependencies(authContext, { bypassTenantScope: !authContext.tenantId }),
       );
       const taskId = crypto.randomUUID();
-      const abortController = new AbortController();
-      taskAbortRegistry.set(taskId, abortController);
-      bindTaskToSession(taskId, (extra as McpExtra).sessionId);
-
-      const task = await createTask(taskCtx, {
-        id: taskId,
-        userId: authContext.userId,
-        capabilityName: getCanonicalCapabilityName(cap),
-        capabilityDomain: cap.domain,
-        progressToken: progressToken !== undefined ? String(progressToken) : undefined,
-      });
+      const sessionId = (extra as McpExtra).sessionId;
+      const sessionBinding = durableBinding ? mcpSessionBinding(sessionId) : undefined;
+      // Bound (and counted against the session's cap) before the row exists, so concurrent
+      // creations cannot overshoot it. Unfinished queued tasks are re-read by id at the cap.
+      if (sessionId) {
+        const userId = authContext.userId;
+        const reserved = await reserveTaskBinding(
+          sessionId,
+          taskId,
+          (ids) => findLiveTaskIds(taskCtx, userId, ids),
+          maxLiveTasksPerSession,
+        );
+        if (!reserved) {
+          throw new McpError(
+            ErrorCode.InvalidRequest,
+            sessionCapacityMessage(maxLiveTasksPerSession),
+          );
+        }
+      }
+      let task: McpTaskRow;
+      try {
+        task = await createTask(taskCtx, {
+          id: taskId,
+          userId: authContext.userId,
+          capabilityName: getCanonicalCapabilityName(cap),
+          capabilityDomain: cap.domain,
+          progressToken: progressToken !== undefined ? String(progressToken) : undefined,
+          ...(sessionBinding !== undefined && { sessionBinding }),
+        });
+      } catch (err) {
+        dropTaskBinding(taskId);
+        throw err;
+      }
+      markTaskCreated(taskId);
 
       if (config.jobQueue) {
+        // A queued task finishes in a worker: it stays counted until its row is seen terminal.
         try {
           await dispatchQueuedJob({
             db: config.db,
@@ -390,6 +733,7 @@ export function createMcpServer(
               message: 'An internal error occurred',
             },
           }).catch(() => {});
+          markTaskTerminal(taskId);
           return {
             content: [
               {
@@ -405,6 +749,8 @@ export function createMcpServer(
         }
       }
 
+      const abortController = new AbortController();
+      taskAbortRegistry.set(taskId, abortController);
       const bgDeps = config.createDependencies(authContext, { bypassTenantScope });
       const bgProgress: NonNullable<ContextDependencies['progress']> = {
         report: (opts) => {
@@ -435,11 +781,7 @@ export function createMcpServer(
         let finalStatus: 'success' | 'error' = 'success';
         let finalErrorCode: string | undefined;
         try {
-          const result = await executeCapability(
-            cap as CapabilityContract,
-            bgCtx,
-            request.params.arguments ?? {},
-          );
+          const result = await executeCapability(cap as CapabilityContract, bgCtx, args);
           if (abortController.signal.aborted) {
             finalStatus = 'error';
             finalErrorCode = 'cancelled';
@@ -470,6 +812,7 @@ export function createMcpServer(
           }
         } finally {
           taskAbortRegistry.delete(taskId);
+          markTaskTerminal(taskId);
           if (config.onMcpToolCall) {
             void (async () =>
               config.onMcpToolCall?.({
@@ -535,11 +878,13 @@ export function createMcpServer(
 
     const start = Date.now();
     try {
-      const result = await executeCapability(
-        cap as CapabilityContract,
-        inlineCtx,
-        request.params.arguments ?? {},
-      );
+      const result =
+        idempotencyKey !== undefined
+          ? await executeIdempotent(cap as CapabilityContract, inlineCtx, args, {
+              key: idempotencyKey,
+              store: idempotencyStore,
+            })
+          : await executeCapability(cap as CapabilityContract, inlineCtx, args);
       const durationMs = Date.now() - start;
 
       if (config.onMcpToolCall) {
@@ -574,7 +919,11 @@ export function createMcpServer(
         });
       }
 
-      return capabilityResultToToolResponse(result);
+      const issues =
+        !result.success && result.error.code === 'validation'
+          ? inputValidationIssues(cap, args)
+          : undefined;
+      return capabilityResultToToolResponse(result, issues);
     } finally {
       if (timeoutId !== undefined) clearTimeout(timeoutId);
     }
@@ -582,29 +931,40 @@ export function createMcpServer(
 
   server.setRequestHandler(GetTaskRequestSchema, async (request, extra) => {
     const { ctx, authContext } = await resolveCtx(config, extra as McpExtra, { taskAccess: true });
-    const task = await getVisibleTask(ctx, request.params.taskId, extra as McpExtra);
+    const task = await getVisibleTask(config, ctx, request.params.taskId, extra as McpExtra);
     assertTaskOwnership(task, authContext);
+    if (isTerminalTaskStatus(task.status)) {
+      markTaskTerminal(task.id);
+      // A failed or cancelled task's outcome is its status: delivered with this answer.
+      if (task.status !== 'completed') markTaskDelivered(task.id);
+    }
     return taskRowToWire(task);
   });
 
   server.setRequestHandler(GetTaskPayloadRequestSchema, async (request, extra) => {
     const { ctx, authContext } = await resolveCtx(config, extra as McpExtra, { taskAccess: true });
-    const task = await getVisibleTask(ctx, request.params.taskId, extra as McpExtra);
+    const task = await getVisibleTask(config, ctx, request.params.taskId, extra as McpExtra);
     assertTaskOwnership(task, authContext);
     if (task.status !== 'completed') {
       throw new McpError(ErrorCode.InvalidRequest, `task.not_completed: status is ${task.status}`);
     }
+    markTaskTerminal(task.id);
+    markTaskDelivered(task.id);
     return (task.payloadJson ?? {}) as Record<string, unknown>;
   });
 
   server.setRequestHandler(CancelTaskRequestSchema, async (request, extra) => {
     const { ctx, authContext } = await resolveCtx(config, extra as McpExtra, { taskAccess: true });
-    const task = await getVisibleTask(ctx, request.params.taskId, extra as McpExtra);
+    const task = await getVisibleTask(config, ctx, request.params.taskId, extra as McpExtra);
     assertTaskOwnership(task, authContext);
     if (task.status === 'working') {
       await markStatus(ctx, task.id, 'cancelled');
       const controller = taskAbortRegistry.get(task.id);
-      if (controller) controller.abort();
+      if (controller) {
+        taskAbortRegistry.delete(task.id);
+        controller.abort();
+      }
+      markTaskTerminal(task.id);
     }
     const updated = await getByIdScoped(ctx, request.params.taskId);
     return taskRowToWire(updated ?? task);
@@ -620,16 +980,26 @@ export function createMcpServer(
     if (!mcpTask) {
       throw new McpError(ErrorCode.InvalidRequest, 'McpTask entity not registered');
     }
-    const rows = (await mcpTask.findMany(
-      { userId: authContext.userId, tenantId: authContext.tenantId ?? null },
-      { limit: 100 },
-    )) as McpTaskRow[];
-    return {
-      tasks: rows
-        .filter((row) => (row.tenantId ?? undefined) === (authContext.tenantId ?? undefined))
-        .filter((row) => isTaskVisibleToSession(row.id, (extra as McpExtra).sessionId))
-        .map(taskRowToWire),
-    };
+    const sessionId = (extra as McpExtra).sessionId;
+    const owner = { userId: authContext.userId, tenantId: authContext.tenantId ?? null };
+    const rows = (await mcpTask.findMany(owner, { limit: 100 })) as McpTaskRow[];
+    // Durable mode: the session's own rows may be crowded out of the principal's first page
+    // by other sessions' rows, so they are read separately and listed first.
+    const sessionBinding = durableBinding ? mcpSessionBinding(sessionId) : undefined;
+    const own =
+      sessionBinding !== undefined
+        ? ((await mcpTask.findMany({ ...owner, sessionBinding }, { limit: 100 })) as McpTaskRow[])
+        : [];
+    const seen = new Set<string>();
+    const tasks: ReturnType<typeof taskRowToWire>[] = [];
+    for (const row of [...own, ...rows]) {
+      if (seen.has(row.id) || tasks.length >= 100) continue;
+      seen.add(row.id);
+      if ((row.tenantId ?? undefined) !== (authContext.tenantId ?? undefined)) continue;
+      if (!isRowVisibleToSession(config, row, sessionId)) continue;
+      tasks.push(taskRowToWire(row));
+    }
+    return { tasks };
   });
 
   return server;

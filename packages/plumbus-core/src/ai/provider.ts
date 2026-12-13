@@ -2641,6 +2641,7 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
           signal: AbortSignal.timeout(defaultTimeout),
         });
         if (!resp.ok) {
+          await resp.body?.cancel?.().catch(() => {});
           console.warn(
             `[plumbus] OpenAI listModels: ${baseUrl}/models returned ${resp.status} ${resp.statusText}; returning empty list`,
           );
@@ -2949,6 +2950,7 @@ export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProvid
             signal: AbortSignal.timeout(defaultTimeout),
           });
           if (!resp.ok) {
+            await resp.body?.cancel?.().catch(() => {});
             console.warn(
               `[plumbus] Anthropic listModels: ${url} returned ${resp.status} ${resp.statusText}; returning ${entries.length === 0 ? 'empty' : 'partial'} list`,
             );
@@ -3009,6 +3011,7 @@ async function* parseSSEStream(
   const decoder = new TextDecoder();
   let buffer = '';
   let currentEvent = '';
+  let reachedEof = false;
 
   try {
     while (true) {
@@ -3016,7 +3019,10 @@ async function* parseSSEStream(
       const { done, value } = await reader.read().catch((error: unknown) => {
         throw deadline.classify(error);
       });
-      if (done) break;
+      if (done) {
+        reachedEof = true;
+        break;
+      }
 
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split('\n');
@@ -3046,6 +3052,9 @@ async function* parseSSEStream(
       }
     }
   } finally {
+    if (!reachedEof) {
+      await reader.cancel().catch(() => {});
+    }
     reader.releaseLock();
   }
 }

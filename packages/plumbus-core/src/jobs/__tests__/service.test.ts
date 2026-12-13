@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
+import { PgDialect } from 'drizzle-orm/pg-core';
+import type { SQL } from 'drizzle-orm';
 import { JobExecutionStatus } from '../schema.js';
 import { createJobService, JobClaimResult } from '../service.js';
 
@@ -111,5 +113,94 @@ describe('createJobService tryClaimForExecution', () => {
 
     await expect(jobs.tryClaimForExecution('job-4', 30_000)).resolves.toBe(JobClaimResult.Claimed);
     expect(db.update).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('createJobService claim fencing', () => {
+  function recordingDb(rowCount: number) {
+    const calls: { set: Record<string, unknown>; where: { sql: string; params: unknown[] } }[] = [];
+    const dialect = new PgDialect();
+    return {
+      calls,
+      db: {
+        update: vi.fn().mockImplementation(() => ({
+          set: vi.fn().mockImplementation((set: Record<string, unknown>) => ({
+            where: vi.fn().mockImplementation(async (where: SQL) => {
+              calls.push({ set, where: dialect.sqlToQuery(where) });
+              return { rowCount };
+            }),
+          })),
+        })),
+      } as never,
+    };
+  }
+
+  it('claimForExecution returns the started_at it wrote as the claim identity', async () => {
+    const { db, calls } = recordingDb(1);
+    const { result, claimedAt } = await createJobService(db).claimForExecution('job-1', 30_000);
+    expect(result).toBe(JobClaimResult.Claimed);
+    expect(claimedAt).toBeInstanceOf(Date);
+    expect(calls[0]?.set).toMatchObject({
+      status: JobExecutionStatus.Running,
+      startedAt: claimedAt,
+    });
+  });
+
+  it('releaseClaim hands the job back to queued only under the same claim', async () => {
+    const claimedAt = new Date('2026-12-01T00:00:00.000Z');
+    const { db, calls } = recordingDb(1);
+    expect(await createJobService(db).releaseClaim('job-1', claimedAt)).toBe(true);
+    expect(calls[0]?.set).toEqual({ status: JobExecutionStatus.Queued, startedAt: null });
+    expect(calls[0]?.where.sql).toContain('"started_at" =');
+    expect(calls[0]?.where.sql).toContain('"status" =');
+    expect(calls[0]?.where.params).toEqual(
+      expect.arrayContaining(['job-1', JobExecutionStatus.Running]),
+    );
+
+    const lost = recordingDb(0);
+    expect(await createJobService(lost.db).releaseClaim('job-1', claimedAt)).toBe(false);
+  });
+
+  it('markCompleted / markFailed with a fence write only under the same claim', async () => {
+    const claimedAt = new Date('2026-12-01T00:00:00.000Z');
+    const { db, calls } = recordingDb(1);
+    const jobs = createJobService(db);
+    await jobs.markCompleted('job-1', { ok: true }, { claimedAt });
+    await jobs.markFailed('job-1', { code: 'x', message: 'y' }, { claimedAt });
+    await jobs.markCompleted('job-1', { ok: true });
+    expect(calls[0]?.where.sql).toContain('"started_at" =');
+    expect(calls[1]?.where.sql).toContain('"started_at" =');
+    // Unfenced (legacy callers): by id only.
+    expect(calls[2]?.where.sql).not.toContain('"started_at"');
+  });
+
+  it('recordCompleted / recordFailed resolve whether the result was recorded', async () => {
+    const claimedAt = new Date('2026-12-01T00:00:00.000Z');
+    const won = createJobService(recordingDb(1).db);
+    expect(await won.recordCompleted('job-1', {}, { claimedAt })).toBe(true);
+    expect(await won.recordFailed('job-1', { code: 'x', message: 'y' }, { claimedAt })).toBe(true);
+    // Reclaimed by another delivery: the fence matched no row.
+    const lost = createJobService(recordingDb(0).db);
+    expect(await lost.recordCompleted('job-1', {}, { claimedAt })).toBe(false);
+    expect(await lost.recordFailed('job-1', { code: 'x', message: 'y' }, { claimedAt })).toBe(
+      false,
+    );
+  });
+
+  it('markCompleted / markFailed keep their 0.8.9 Promise<void> signature', async () => {
+    const jobs = createJobService(recordingDb(0).db);
+    const completed: Promise<void> = jobs.markCompleted('job-1', {});
+    const failed: Promise<void> = jobs.markFailed('job-1', { code: 'x', message: 'y' });
+    expect(await completed).toBeUndefined();
+    expect(await failed).toBeUndefined();
+  });
+
+  it('a driver result without a row count counts as recorded', async () => {
+    const db = {
+      update: () => ({ set: () => ({ where: async () => undefined }) }),
+    } as never;
+    expect(await createJobService(db).recordCompleted('job-1', {}, { claimedAt: new Date() })).toBe(
+      true,
+    );
   });
 });

@@ -13,6 +13,7 @@ import { createStorageProtection } from '../crypto/protection.js';
 import { createLoginFlow } from '../flow/login-flow.js';
 import {
   clearDiscoveryRetries,
+  createDiscoveryCache,
   discoverProvider,
   resolveClientSecret,
   type DiscoveredProvider,
@@ -20,6 +21,7 @@ import {
 import { createProviderAvailabilityMap } from '../providers/availability.js';
 import { registerAuthRoutes } from '../routes/register.js';
 import { createSessionAuthenticator, createSessionManager } from '../sessions/manager.js';
+import { isMemoryLoginTransactionStore, isMemorySessionStore } from '../stores/memory.js';
 import { createTransactionManager } from '../transactions/manager.js';
 import { createAuthAuditEmitter } from './audit.js';
 import type { AuthMetrics } from './metrics.js';
@@ -50,6 +52,10 @@ export function createAuthRuntime(
   const normalized = validateAuthRuntimeConfig(config);
   const availability = createProviderAvailabilityMap(Object.keys(normalized.providers));
   const discovered = new Map<string, DiscoveredProvider>();
+  const discoveryRetries = new Map<string, ReturnType<typeof setTimeout>>();
+  // Owned by this runtime: cached configurations embed this runtime's client credentials.
+  const discoveryCache = createDiscoveryCache();
+  let lifecycleAbort = new AbortController();
   const clientSecrets = new Map<string, string>();
   let protection: Awaited<ReturnType<typeof createStorageProtection>> | undefined;
   let sweepTimer: ReturnType<typeof setInterval> | undefined;
@@ -131,14 +137,24 @@ export function createAuthRuntime(
         clock,
       });
 
+      lifecycleAbort.abort();
+      clearDiscoveryRetries(discoveryRetries);
+      lifecycleAbort = new AbortController();
+
       await Promise.all(
         Object.entries(normalized.providers).map(async ([id, provider]) => {
           const start = Date.now();
           const result = await discoverProvider(id, provider, {
+            cache: discoveryCache,
             environment: normalized.environment,
             fetchTimeoutMs: normalized.providerFetchTimeoutMs,
             clientSecret: clientSecrets.get(id) ?? '',
             availability,
+            retryRegistry: discoveryRetries,
+            signal: lifecycleAbort.signal,
+            onDiscovered: (entry) => {
+              discovered.set(id, entry);
+            },
           });
           metrics.onDiscoveryProbe?.(id, Boolean(result), Date.now() - start);
           if (result) {
@@ -147,6 +163,21 @@ export function createAuthRuntime(
         }),
       );
 
+      if (
+        normalized.environment === 'production' &&
+        (isMemorySessionStore(normalized.sessionStore) ||
+          isMemoryLoginTransactionStore(normalized.transactionStore))
+      ) {
+        console.warn(
+          '[plumbus:auth] In-memory auth session/transaction stores are configured in production. ' +
+            'Use PostgreSQL stores (createPostgresSessionStore / createPostgresLoginTransactionStore) ' +
+            'for multi-instance persistence and bounded memory.',
+        );
+      }
+
+      if (sweepTimer) {
+        clearInterval(sweepTimer);
+      }
       sweepTimer = setInterval(() => {
         const now = clock();
         void sweepExpired('sessions', () => normalized.sessionStore.deleteExpired(now));
@@ -169,13 +200,19 @@ export function createAuthRuntime(
         sessions,
         resolveClientSecret: async (providerId) => clientSecrets.get(providerId) ?? '',
         emitAudit: (event, metadata) => audit.emit(event, metadata),
+        onLoginRateLimited: (providerId) => metrics.onLoginRateLimited?.(providerId),
+        onLoginStartLimitWarning: (warning) => metrics.onLoginStartLimitWarning?.(warning),
         clock,
       });
     },
 
     async close() {
-      if (sweepTimer) clearInterval(sweepTimer);
-      clearDiscoveryRetries();
+      if (sweepTimer) {
+        clearInterval(sweepTimer);
+        sweepTimer = undefined;
+      }
+      lifecycleAbort.abort();
+      clearDiscoveryRetries(discoveryRetries);
     },
 
     describeHealth() {

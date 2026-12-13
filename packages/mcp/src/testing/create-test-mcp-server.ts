@@ -2,14 +2,14 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import {
-  buildCapabilityRuntimeDeps,
-  CapabilityRegistry,
   type AuthContext,
+  buildCapabilityRuntimeDeps,
   type CapabilityContract,
+  CapabilityRegistry,
   type ContextDependencies,
 } from '@plumbus/core';
 import { createTestContext, type TestContextOptions } from '@plumbus/core/testing';
-import { createMcpServer } from '../server.js';
+import { createMcpServerForCaller, resolveConnectionPrincipal } from '../server.js';
 import type { McpServerConfig } from '../types.js';
 
 export interface CreateTestMcpServerOptions extends TestContextOptions {
@@ -23,6 +23,14 @@ export interface CreateTestMcpServerOptions extends TestContextOptions {
   onCapabilityError?: McpServerConfig['onCapabilityError'];
   onMcpToolCall?: McpServerConfig['onMcpToolCall'];
   requestTimeoutMs?: number;
+  /** Idempotency store for tools with an idempotency policy (default: in-memory). */
+  idempotencyStore?: McpServerConfig['idempotencyStore'];
+  /** Server identity and instructions; instructions functions get the `auth` principal. */
+  server?: McpServerConfig['server'];
+  isToolAvailable?: McpServerConfig['isToolAvailable'];
+  maxToolInputElements?: number;
+  jobQueue?: McpServerConfig['jobQueue'];
+  db?: McpServerConfig['db'];
 }
 
 export interface TestMcpServer {
@@ -87,15 +95,23 @@ export async function createTestMcpServer(
     };
   };
 
-  const server = createMcpServer({
+  const config: McpServerConfig = {
     registry,
-    db: {} as McpServerConfig['db'],
+    db: opts.db ?? ({} as McpServerConfig['db']),
     authAdapter: opts.authAdapter ?? defaultAuth,
     createDependencies,
     onCapabilityError: opts.onCapabilityError,
     onMcpToolCall: opts.onMcpToolCall,
     requestTimeoutMs: opts.requestTimeoutMs,
-  });
+    idempotencyStore: opts.idempotencyStore,
+    server: opts.server,
+    isToolAvailable: opts.isToolAvailable,
+    maxToolInputElements: opts.maxToolInputElements,
+    jobQueue: opts.jobQueue,
+  };
+  // In-memory connections carry no headers: the principal is what the adapter resolves
+  // without one (the `auth` option), as on stdio.
+  const server = await createMcpServerForCaller(config, await resolveConnectionPrincipal(config));
 
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await server.connect(serverTransport);

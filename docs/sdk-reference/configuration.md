@@ -106,6 +106,9 @@ interface DatabaseConfig {
   password: string;
   ssl?: boolean;
   poolSize?: number;
+  poolEnforce?: boolean;                // 0.8.9+, default false — see below
+  poolIdleTimeoutSec?: number;          // optional idle timeout (s), applied when poolEnforce is true
+  poolConnectTimeoutSec?: number;       // optional connect timeout (s), applied when poolEnforce is true
   statementTimeoutMs?: number;          // server-side statement_timeout, main pool only
   idleInTransactionTimeoutMs?: number;  // server-side idle_in_transaction_session_timeout, main pool only
 }
@@ -120,7 +123,11 @@ DB_NAME=myapp              # aliases: DATABASE_NAME, PGDATABASE
 DB_USER=postgres           # aliases: DATABASE_USER, PGUSER
 DB_PASSWORD=secret         # aliases: DATABASE_PASSWORD, PGPASSWORD
 DATABASE_SSL=true          # TLS to Postgres; production defaults to true, false turns it off
+DATABASE_SSL_ENFORCE=false # 0.8.5+: opt-in TLS enforcement on the 0.8 line (core 0.9 enforces DATABASE_SSL directly)
 DATABASE_POOL_SIZE=10      # max connections in this process's main pool (default 10)
+DATABASE_POOL_ENFORCE=false # 0.8.9+: true = pass poolSize & optional pool timeouts to postgres.js
+DATABASE_POOL_IDLE_TIMEOUT_SEC=20
+DATABASE_POOL_CONNECT_TIMEOUT_SEC=15
 DATABASE_STATEMENT_TIMEOUT_MS=30000            # optional: server cancels a statement after 30 s
 DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_MS=60000  # optional: server ends a session idle in a transaction for 60 s
 ```
@@ -141,6 +148,8 @@ DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_MS=60000  # optional: server ends a session
 
 - `data.readCeiling` (`PLUMBUS_READ_CEILING`, default `1000`) — most rows one repository read (`findMany`, `findManyFields`, `findPage`, `aggregate` groups) returns unless the call passes `{ unbounded: true }`. A whole number of at least 1.
 - `data.readCeilingMode` (`PLUMBUS_READ_CEILING_MODE`, `warn` | `error`, default `warn`) — `warn`: a read past the ceiling returns what it did before and is logged with its call site (once a minute per call site); `error`: it is refused with `DataReadCeilingError` and an unlimited read is bounded in SQL (`LIMIT ceiling + 1`). Run with `warn`, fix what the log lists, then switch to `error`. See [data layer → read ceiling](./data-layer.md#read-ceiling).
+
+**Connection pooling (0.8.9+):** Like `ssl`, `poolSize` was previously parsed by `loadConfig()` (`20` in production, `5` otherwise) without being passed to postgres.js (which defaults to `max: 10`). To avoid silently changing connection counts for existing deployments (including those that already set `DATABASE_POOL_SIZE`), `poolSize` is forwarded as `max` only when you opt in with `DATABASE_POOL_ENFORCE=true` (or `database.poolEnforce: true`). Optional `poolIdleTimeoutSec` (`DATABASE_POOL_IDLE_TIMEOUT_SEC`) and `poolConnectTimeoutSec` (`DATABASE_POOL_CONNECT_TIMEOUT_SEC`) are forwarded under the same opt-in.
 
 ## Runtime Role
 
@@ -562,6 +571,7 @@ interface ServerConfig {
   onAIProviderSpan?: (span: AIProviderSpan) => void | Promise<void>;
   enableStrictStructuredOutputs?: boolean;
   credentials?: CredentialCatalog;
+  idempotencyStore?: IdempotencyStore; // for ctx.capabilities.invoke(name, input, { idempotencyKey })
 }
 ```
 
@@ -572,6 +582,19 @@ Off by default: answers are byte-for-byte what they were. `requestIds: { expose:
 ### AI provider admission and trace hooks
 
 `aiProviderConcurrency`, `resolveAIProviderHeaders` and `onAIProviderSpan` wrap every real provider attempt made through `ctx.ai` (validation retries and streams included). Export them from `app/server.ts` and `plumbus dev` / `start` / `worker` wire them into the request AI service and the worker pool alike; `createAIService` accepts the same three as `providerConcurrency`, `resolveProviderHeaders` and `onProviderSpan`. The concurrency ceiling is an immediate per-scope admission (provider + tenant + `costContext.serviceArea` unless `resolveScope` says otherwise) shared by every identity-bound service, and saturation throws `ai-provider-concurrency-exhausted` rather than queueing. Header resolution feeds `ProviderRequest.transportHeaders` and refuses credential and content-type headers. Span export is best effort: a throwing hook never changes the model-call result. See [AI integration](../ai/ai-integration.md#provider-admission-and-trace-propagation).
+
+### `idempotencyStore`
+
+Store used by `ctx.capabilities.invoke(name, input, { idempotencyKey })` in request handlers. Without one, passing a key throws `IdempotencyConfigError`. Under `plumbus dev`, `plumbus start` and `plumbus mcp serve`, export it from `app/server.ts` — either a store or a factory receiving the app database — and the CLI wires it into request contexts and the MCP server:
+
+```typescript
+// app/server.ts
+import { createPostgresIdempotencyStore } from "@plumbus/core";
+
+export const idempotencyStore = (db) => createPostgresIdempotencyStore(db);
+```
+
+`@plumbus/api` routes take the store separately (`registerApiRoutes(..., { idempotencyStore })`) or inherit `routeConfig.idempotencyStore`. The durable store needs `idempotencyEntity` in the entity list. In production give it its own small pool (`createPostgresIdempotencyStore(drizzle(postgres(url, { max: 2 })))`) so nested keyed calls never wait for a connection held by their parent's transaction; see [the durable store](../core-concepts/idempotency.md#stores). See [Idempotency](../core-concepts/idempotency.md).
 
 ### `onBoot` Hook
 
@@ -737,6 +760,7 @@ interface WorkerPoolConfig {
   flowHeartbeatIntervalMs?: number;   // Default: flowLeaseDurationMs / 3
   flowClaimBatchSize?: number;        // Default: 50 (claims per runner slot before the next poll)
   flowConcurrency?: number;           // Default: config.workers.flowConcurrency, else 1
+  flowStopTimeoutMs?: number;         // 0.8.9+: max ms to wait for in-flight flow steps during stop() (default: queue.shutdownTimeoutMs or 10000); steps still running are then abandoned and fenced (see workers-and-queues.md#worker-shutdown-and-abandoned-flow-steps)
 }
 ```
 

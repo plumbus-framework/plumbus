@@ -129,6 +129,8 @@ Then, in an `eventHandler` on `payments.charge.paid` (with `flow: 'platform'`), 
 export const onAICostRecorded = payments.billing.aiUsageBridge({ meter: 'aiTokens', value: 'tokens' });
 ```
 
+Create the bridge once at module scope, not per request, so its cache is useful. Each bridge registers its cache with the payments runtime so a replaced provider customer is written through it. It caches customer ids for 30 seconds and checks for replacements by other processes every 5 seconds (`customerCacheTtlMs`, `customerRevalidateMs`). Unmetered calls fail with the provider's `payments_provider_customer_missing` error, which now also carries `usageReason: 'payments_usage_customer_missing'` and `aiCostRecordId`. Optional: Stripe rejects some usage only later. Run `plumbus payments webhooks setup` again to subscribe to that report (with sellers it is added to the existing thin destination; a platform without sellers gets `plumbus-payments-meters` and must add its secret), then reconcile `payments.usage.rejected` with `aiUsage.resubmit(record, db)` (see `docs/payments/billing.md`).
+
 ## 9. Build the screens (your app's UI)
 
 - "Connect payments": call `startMerchantOnboarding` and redirect to `onboardingUrl`.

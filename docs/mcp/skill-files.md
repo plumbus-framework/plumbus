@@ -6,7 +6,7 @@
 .plumbus/generated/skills/<domain>/<kebab-name>.md
 ```
 
-Example path: `skills/billing/get-refund.md` for capability `getRefund` in domain `billing`.
+Example path: `skills/billing/get-refund.md` for capability `getRefund` in domain `billing`. The path always follows the canonical domain and name, even when `mcp.name` sets a different public tool name.
 
 ## Purpose
 
@@ -22,7 +22,9 @@ Each file includes:
 
 | Section | Source |
 |---------|--------|
-| Name | Canonical `<domain>.<name>` from `getCanonicalCapabilityName(cap)` |
+| Name | Public tool name: `mcp.name` ?? canonical `<domain>.<name>` (`getMcpToolName(cap)`); also the file's `#` heading |
+| Canonical Capability | Canonical `<domain>.<name>` — only when `mcp.name` differs from it |
+| Title | `mcp.title` — only when set |
 | Description | `mcp.description` ?? `description` ?? `explanation.summary` |
 | Input Schema | JSON Schema from Zod input |
 | Agent Tags | `mcp.agentTags` |

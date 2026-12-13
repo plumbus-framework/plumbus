@@ -1,10 +1,10 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import type { CapabilityContract } from '@plumbus/core';
+import { CapabilityRegistry, defineCapability, evaluateAccess } from '@plumbus/core';
+import { createTestContext } from '@plumbus/core/testing';
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
-import { CapabilityRegistry, defineCapability, evaluateAccess } from '@plumbus/core';
-import type { CapabilityContract } from '@plumbus/core';
-import { createTestContext } from '@plumbus/core/testing';
 import { createMcpAuthAdapter } from '../auth/mcp-auth-adapter.js';
 import { resolveMcpAgentToken } from '../auth/resolve-agent-token.js';
 import { createMcpServer } from '../server.js';

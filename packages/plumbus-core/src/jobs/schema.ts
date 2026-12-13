@@ -65,5 +65,11 @@ export const jobExecutionsTable = pgTable(
     index('job_exec_finished_idx')
       .on(table.completedAt)
       .where(sql`status IN ('completed', 'failed', 'dead_lettered')`),
+    index('job_executions_dispatch_idx').on(
+      table.dispatchPending,
+      table.status,
+      table.dispatchAfter,
+    ),
+    index('job_executions_tenant_created_idx').on(table.tenantId, table.createdAt),
   ],
 );

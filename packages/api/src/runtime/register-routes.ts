@@ -1,10 +1,13 @@
 import {
+  type ApiExposureConfig,
   type AuthContext,
   authorizeCapability,
   buildAuthenticationRequest,
   type CapabilityContract,
+  capabilityIdempotencyTtlMs,
   evaluateAccess,
   executeCapability,
+  executeIdempotent,
   executeIdempotently,
   isApiExposed,
   type RouteGeneratorConfig,
@@ -46,6 +49,7 @@ import {
   type IdempotencyStore,
   type IdempotencyStoreOptions,
   isAnonymousIdempotencyPrincipal,
+  isInMemoryIdempotencyStore,
   PayloadTooDeepError,
   parseIdempotencyTtl,
 } from './idempotency.js';
@@ -68,7 +72,9 @@ export interface RegisterApiRoutesOpts {
   /**
    * Where `Idempotency-Key` records are kept. Default: the store the core server uses
    * (`routeConfig.idempotencyStore`, e.g. the database store exported from `app/server.ts`),
-   * else a process-local in-memory store (production and staging warn about it).
+   * else a process-local in-memory store (24h TTL, 10 000 entries; production and staging
+   * warn about it). Pass a durable shared store in multi-instance production deployments,
+   * and the same store to the MCP server so a key is honored across transports.
    */
   idempotencyStore?: IdempotencyStore;
   /**
@@ -106,6 +112,53 @@ function warnInMemoryIdempotencyInProduction(app: FastifyInstance, operationIds:
   );
 }
 
+/** Default HTTP header carrying the idempotency key. */
+const DEFAULT_IDEMPOTENCY_HEADER = 'Idempotency-Key';
+
+interface HttpIdempotency {
+  header: string;
+  required: boolean;
+  ttlMs?: number;
+}
+
+/**
+ * HTTP idempotency for one route, or `undefined` when the route ignores keys.
+ *
+ * - `api.idempotency.required: true` — the route requires a key (as in 0.3.1).
+ * - `api.idempotency.required: false` — the key is ignored, as in 0.3.1, unless the
+ *   capability declares an `idempotency` policy; then a key that is sent is honored per that
+ *   policy (the route still does not require one).
+ * - No `api.idempotency` — the capability policy, when there is one.
+ *
+ * `api.idempotency` sets the header name (default `Idempotency-Key`); the TTL comes from
+ * `api.idempotency.ttl`, else the policy.
+ */
+function resolveHttpIdempotency(
+  cap: CapabilityContract,
+  resolved: ApiExposureConfig,
+): HttpIdempotency | undefined {
+  const policyTtlMs = capabilityIdempotencyTtlMs(cap);
+  const api = resolved.idempotency;
+  if (api !== undefined && (api.required || cap.idempotency !== undefined)) {
+    const apiTtlMs = api.ttl !== undefined ? parseIdempotencyTtl(api.ttl) : undefined;
+    const ttlMs = apiTtlMs ?? policyTtlMs;
+    return {
+      header: api.header.length > 0 ? api.header : DEFAULT_IDEMPOTENCY_HEADER,
+      required: api.required,
+      ...(ttlMs !== undefined ? { ttlMs } : {}),
+    };
+  }
+  if (api !== undefined) return undefined;
+  if (cap.idempotency !== undefined) {
+    return {
+      header: DEFAULT_IDEMPOTENCY_HEADER,
+      required: cap.idempotency.mode === 'required',
+      ...(policyTtlMs !== undefined ? { ttlMs: policyTtlMs } : {}),
+    };
+  }
+  return undefined;
+}
+
 function checkActionsOverGet(
   app: FastifyInstance,
   routes: { capability: string; operationId: string; path: string }[],
@@ -131,16 +184,18 @@ function checkActionsOverGet(
 }
 
 function isDeployedEnvironment(): boolean {
-  const environment = process.env.PLUMBUS_ENV ?? process.env.NODE_ENV;
+  const environment = process.env.PLUMBUS_ENV || process.env.NODE_ENV;
   return environment === 'production' || environment === 'staging';
 }
 
-function findManifestEntry(
-  manifest: ApiManifest,
-  cap: CapabilityContract,
-): ApiManifestEntry | undefined {
-  const key = `${cap.domain}.${cap.name}`;
-  return manifest.expose.find((e) => e.capability === key);
+function indexManifestEntries(manifest: ApiManifest): Map<string, ApiManifestEntry> {
+  const byCapability = new Map<string, ApiManifestEntry>();
+  for (const entry of manifest.expose) {
+    if (!byCapability.has(entry.capability)) {
+      byCapability.set(entry.capability, entry);
+    }
+  }
+  return byCapability;
 }
 
 function registerMethod(
@@ -255,35 +310,27 @@ export function registerApiRoutes(
   const apiVersion = apiVersionFromManifest(manifest);
   const exposeRequestIds =
     (routeConfig as { requestIds?: { expose?: boolean } }).requestIds?.expose === true;
-  if (
-    idempotencyStore.kind === 'memory' &&
-    isDeployedEnvironment() &&
-    capabilities.some(
-      (cap) =>
-        isApiExposed(cap) &&
-        resolveExposure(cap, findManifestEntry(manifest, cap)).idempotency?.required === true,
-    )
-  ) {
-    console.warn(
-      '[plumbus/api] Idempotency-Key records are kept in process memory: a retry that reaches another process, or arrives after a restart, runs the request again. Pass a database store (createDatabaseIdempotencyStore) to createServer or registerApiRoutes.',
-    );
-  }
-
+  const manifestEntries = indexManifestEntries(manifest);
   const routes = capabilities.filter(isApiExposed).map((cap) => {
-    const resolved = resolveExposure(cap, findManifestEntry(manifest, cap));
-    return { cap, resolved, fullPath: joinApiPath(manifest.basePath, resolved.path) };
+    const resolved = resolveExposure(cap, manifestEntries.get(`${cap.domain}.${cap.name}`));
+    return {
+      cap,
+      resolved,
+      idempotency: resolveHttpIdempotency(cap, resolved),
+      fullPath: joinApiPath(manifest.basePath, resolved.path),
+    };
   });
 
   // A streamed answer or an uploaded body cannot be stored and replayed, so an idempotent route
   // cannot serve one; an upload needs a method with a body.
-  for (const { cap, resolved } of routes) {
-    if (resolved.idempotency?.required === true && isStreamedOutput(cap)) {
+  for (const { cap, resolved, idempotency } of routes) {
+    if (idempotency?.required === true && isStreamedOutput(cap)) {
       throw new ApiManifestError(
         `Operation "${resolved.operationId}" answers with a streamed body and cannot require idempotency`,
       );
     }
     if (uploadFieldName(cap) !== undefined) {
-      if (resolved.idempotency?.required === true) {
+      if (idempotency?.required === true) {
         throw new ApiManifestError(
           `Operation "${resolved.operationId}" takes an upload and cannot require idempotency`,
         );
@@ -310,16 +357,24 @@ export function registerApiRoutes(
     opts?.rejectActionsOverGet !== false,
   );
 
-  if (opts?.idempotencyStore === undefined) {
-    const idempotentOps = routes
-      .filter((r) => r.resolved.idempotency?.required === true)
-      .map((r) => r.resolved.operationId);
-    if (idempotentOps.length > 0) {
+  const idempotentOps = routes
+    .filter((r) => r.idempotency !== undefined)
+    .map((r) => r.resolved.operationId);
+  if (idempotentOps.length > 0) {
+    if (opts?.idempotencyStore === undefined && routeConfig.idempotencyStore === undefined) {
       warnInMemoryIdempotencyInProduction(app, idempotentOps);
+    }
+    if (
+      (idempotencyStore.kind === 'memory' || isInMemoryIdempotencyStore(idempotencyStore)) &&
+      isDeployedEnvironment()
+    ) {
+      console.warn(
+        '[plumbus/api] Idempotency-Key records are kept in process memory: a retry that reaches another process, or arrives after a restart, runs the request again. Pass a database store (createDatabaseIdempotencyStore) to createServer or registerApiRoutes.',
+      );
     }
   }
 
-  for (const { cap, resolved, fullPath } of routes) {
+  for (const { cap, resolved, idempotency, fullPath } of routes) {
     const upload = uploadRouteOf(cap);
     const handler = async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
       // `requestIds.expose` on the route config (core `createServer({ requestIds })`): the envelope,
@@ -512,31 +567,69 @@ export function registerApiRoutes(
           }
         }
 
-        if (resolved.idempotency?.required) {
-          const headerName = (resolved.idempotency.header ?? 'Idempotency-Key').toLowerCase();
-          const idemKey = request.headers[headerName];
-          if (typeof idemKey !== 'string' || idemKey.length === 0) {
-            return reply.status(400).send({
-              ok: false,
-              error: {
-                code: 'validation_failed',
-                message: `Missing required header: ${resolved.idempotency.header ?? 'Idempotency-Key'}`,
-                requestId,
-              },
-              meta: { apiVersion },
+        const idemHeaderValue =
+          idempotency !== undefined ? request.headers[idempotency.header.toLowerCase()] : undefined;
+        const idemKey =
+          typeof idemHeaderValue === 'string' && idemHeaderValue.length > 0
+            ? idemHeaderValue
+            : undefined;
+        if (idempotency?.required === true && idemKey === undefined) {
+          return reply.status(400).send({
+            ok: false,
+            error: {
+              code: 'validation_failed',
+              message: `Missing required header: ${idempotency.header}`,
+              requestId,
+            },
+            meta: { apiVersion },
+          });
+        }
+
+        // Keys are scoped to a principal with a user id, so callers without one cannot hold them
+        // (`operation:tenant::key` would let callers share a claim and replay each other's result).
+        // On a route that requires a key that is a 401; on an optional route the key is ignored
+        // and the call runs normally, so public routes keep working for clients that always send
+        // the header.
+        const principal: IdempotencyPrincipal = {
+          userId: ctx.auth.userId,
+          tenantId: ctx.auth.tenantId,
+        };
+        const anonymousCaller = !ctx.auth.userId || isAnonymousIdempotencyPrincipal(principal);
+        if (idempotency?.required === true && anonymousCaller) {
+          const mapped = mapUnauthenticated(requestId, apiVersion);
+          return reply.status(mapped.status).send(mapped.body);
+        }
+
+        if (idempotency !== undefined && idemKey !== undefined && !anonymousCaller) {
+          if (cap.idempotency !== undefined) {
+            // Capability-level idempotency policy: share keys and replay semantics across
+            // HTTP, MCP and in-process callers via `executeIdempotent`. The payload hash is
+            // computed from one parse of `rawInput`, as MCP and in-process callers do.
+            const idemResult = await executeIdempotent(cap, ctx, parsed.data, {
+              key: idemKey,
+              store: idempotencyStore,
+              hashInput: rawInput,
+              ...(idempotency.ttlMs !== undefined ? { ttlMs: idempotency.ttlMs } : {}),
             });
+            if (!idemResult.success) {
+              const mapped = mapCoreError(idemResult.error, requestId, apiVersion);
+              return reply.status(mapped.status).send(mapped.body);
+            }
+            if (idemResult.replayed) {
+              // Run current input-aware authorization before disclosing a stored result.
+              const authorized = await authorizeCapability(cap, ctx, parsed.data);
+              if (!authorized.success) {
+                const mapped = mapCoreError(authorized.error, requestId, apiVersion);
+                return reply.status(mapped.status).send(mapped.body);
+              }
+            } else {
+              await ctx.audit.record(`api.${resolved.operationId}`, { requestId, live: true });
+            }
+            return reply
+              .status(200)
+              .send(buildSuccessEnvelope(idemResult.data, requestId, apiVersion));
           }
 
-          const principal: IdempotencyPrincipal = {
-            userId: ctx.auth.userId,
-            tenantId: ctx.auth.tenantId,
-          };
-          // Callers without a user id share one principal (`operation:tenant::key`), so a claim
-          // could not tell them apart and one could replay another's result: refuse them.
-          if (!ctx.auth.userId || isAnonymousIdempotencyPrincipal(principal)) {
-            const mapped = mapUnauthenticated(requestId, apiVersion);
-            return reply.status(mapped.status).send(mapped.body);
-          }
           const storeKey = buildIdempotencyStoreKey(resolved.operationId, principal, idemKey);
           // A role or scope change can change what a permitted result may show, so the caller's
           // authority is part of the fingerprint: the same key under other authority is another
@@ -560,13 +653,9 @@ export function registerApiRoutes(
               meta: { apiVersion },
             });
           }
-          const ttlMs =
-            resolved.idempotency.ttl !== undefined
-              ? parseIdempotencyTtl(resolved.idempotency.ttl)
-              : undefined;
           // Partner routes run on the control plane (`createDependencies`): the key lives there.
           const storeOpts: IdempotencyStoreOptions = {
-            ...(ttlMs !== undefined ? { ttlMs } : {}),
+            ...(idempotency.ttlMs !== undefined ? { ttlMs: idempotency.ttlMs } : {}),
             database: routeConfig.db,
             plane: 'spine',
           };
@@ -577,6 +666,7 @@ export function registerApiRoutes(
             payloadHash,
             principal,
             options: storeOpts,
+            retryOnInFlightAbort: false,
             execute: (executeOptions) => executeCapability(cap, ctx, parsed.data, executeOptions),
           });
 
@@ -625,6 +715,11 @@ export function registerApiRoutes(
                 },
                 meta: { apiVersion },
               });
+          }
+
+          if (outcome.kind === 'aborted') {
+            const mapped = mapCoreError(outcome.error, requestId, apiVersion);
+            return reply.status(mapped.status).send(mapped.body);
           }
 
           const result = outcome.result;

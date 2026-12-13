@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { FlowStepAbandonedError } from '../../errors/index.js';
 import { createInMemoryQueue } from '../../events/queue.js';
 import { flowStepEventType } from '../flow-queue.js';
 import { createFlowStepConsumer } from '../step-consumer.js';
@@ -82,6 +83,84 @@ describe('createFlowStepConsumer', () => {
     await queue.close();
 
     expect(claimExecution).toHaveBeenCalledWith(executionId);
+    expect(runNext).not.toHaveBeenCalled();
+  });
+
+  it('does not acknowledge a wake whose step was abandoned at shutdown, and tracks it in flight', async () => {
+    const executionId = 'exec-abandoned';
+    let reject!: (err: Error) => void;
+    const runNext = vi.fn(
+      () =>
+        new Promise((_resolve, rej) => {
+          reject = rej;
+        }),
+    );
+    const markFailedFromRunner = vi.fn();
+    const engine = {
+      claimExecution: vi.fn().mockResolvedValue({ id: executionId, leaseToken: 'tok' }),
+      runNext,
+      markFailedFromRunner,
+    } as never;
+    let handler: ((envelope: { eventType: string }) => Promise<void>) | undefined;
+    const queue = {
+      publish: vi.fn(),
+      subscribe: vi.fn((h: typeof handler) => {
+        handler = h;
+        return () => {};
+      }),
+      close: vi.fn(),
+    } as never;
+    const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const consumer = createFlowStepConsumer({
+      flowsQueue: queue,
+      engine,
+      logger,
+      buildContext: () => ({}) as never,
+    });
+    consumer.start();
+    const delivered = handler?.({ eventType: flowStepEventType(executionId) });
+    const outcome = delivered?.then(
+      () => 'acked',
+      (err: unknown) => err,
+    );
+    await new Promise((r) => setTimeout(r, 5));
+    expect(consumer.inFlight()).toHaveLength(1);
+
+    reject(new FlowStepAbandonedError(executionId));
+    // A rejected handler is not acknowledged by a durable queue (redelivered later).
+    expect(await outcome).toBeInstanceOf(FlowStepAbandonedError);
+    expect(markFailedFromRunner).not.toHaveBeenCalled();
+    expect(logger.error).not.toHaveBeenCalled();
+    await Promise.all(consumer.inFlight());
+    expect(consumer.inFlight()).toHaveLength(0);
+  });
+
+  it('does not acknowledge a wake it could not claim because the worker is shutting down', async () => {
+    const executionId = 'exec-paused';
+    const runNext = vi.fn();
+    const engine = {
+      claimExecution: vi.fn().mockResolvedValue(undefined),
+      runNext,
+      claimsPaused: true,
+    } as never;
+    let handler: ((envelope: { eventType: string }) => Promise<void>) | undefined;
+    const queue = {
+      publish: vi.fn(),
+      subscribe: vi.fn((h: typeof handler) => {
+        handler = h;
+        return () => {};
+      }),
+      close: vi.fn(),
+    } as never;
+    const consumer = createFlowStepConsumer({
+      flowsQueue: queue,
+      engine,
+      buildContext: () => ({}) as never,
+    });
+    consumer.start();
+    await expect(handler?.({ eventType: flowStepEventType(executionId) })).rejects.toBeInstanceOf(
+      FlowStepAbandonedError,
+    );
     expect(runNext).not.toHaveBeenCalled();
   });
 });

@@ -115,13 +115,24 @@ export async function appendTurn(
   opts: { persistContent: boolean },
 ): Promise<ChatTurnRow> {
   const { sessions, turns } = repos(ctx);
-  const existing = await turns.findMany({ sessionId: turn.sessionId });
-  const ordinal = existing.length;
+  const ordinal =
+    typeof turns.count === 'function'
+      ? await turns.count({ sessionId: turn.sessionId })
+      : (await turns.findMany({ sessionId: turn.sessionId })).length;
   const content = opts.persistContent ? turn.content : '';
   const row = await turns.create({ ...turn, ordinal, content });
   await sessions.update(turn.sessionId, { lastTurnAt: turn.recordedAt });
   return row;
 }
+
+const BUDGET_TURN_FIELDS = [
+  'sessionId',
+  'role',
+  'tokensIn',
+  'tokensOut',
+  'costUsd',
+  'recordedAt',
+] as const;
 
 export async function aggregateForBudget(
   ctx: ExecutionContext,
@@ -131,7 +142,15 @@ export async function aggregateForBudget(
   const query: Partial<ChatTurnRow> = {};
   if (args.sessionId) query.sessionId = args.sessionId;
   if (args.userId) query.userId = args.userId;
-  let rows = await turns.findMany(Object.keys(query).length > 0 ? query : undefined);
+  const queryArg = Object.keys(query).length > 0 ? query : undefined;
+  const findOptions = args.since ? { dateFilters: { recordedAt: { gte: args.since } } } : undefined;
+  let rows: Pick<
+    ChatTurnRow,
+    'sessionId' | 'role' | 'tokensIn' | 'tokensOut' | 'costUsd' | 'recordedAt'
+  >[] =
+    typeof turns.findManyFields === 'function'
+      ? await turns.findManyFields(queryArg, BUDGET_TURN_FIELDS, findOptions)
+      : await turns.findMany(queryArg, findOptions);
   if (args.tenantId) {
     const tenantSessionIds = new Set(
       (await sessions.findMany({ tenantId: args.tenantId })).map((s) => s.id),
@@ -140,11 +159,19 @@ export async function aggregateForBudget(
   }
   const since = args.since;
   const filtered = since ? rows.filter((r) => new Date(r.recordedAt) >= since) : rows;
+  let tokens = 0;
+  let costUsd = 0;
+  let userMessages = 0;
+  for (const r of filtered) {
+    tokens += r.tokensIn + r.tokensOut;
+    costUsd += r.costUsd;
+    if (r.role === 'user') userMessages += 1;
+  }
   return {
     turns: filtered.length,
-    tokens: filtered.reduce((s, r) => s + r.tokensIn + r.tokensOut, 0),
-    costUsd: filtered.reduce((s, r) => s + r.costUsd, 0),
-    userMessages: filtered.filter((r) => r.role === 'user').length,
+    tokens,
+    costUsd,
+    userMessages,
   };
 }
 
@@ -171,8 +198,11 @@ export async function loadRecentUserSessions(
   userId: string,
   limit = 50,
 ): Promise<ChatSessionRow[]> {
-  const rows = await repos(ctx).sessions.findMany({ userId });
-  return rows
+  const rows = await repos(ctx).sessions.findMany(
+    { userId },
+    { orderBy: 'lastTurnAt', orderDir: 'desc', limit },
+  );
+  return [...rows]
     .sort((a, b) => new Date(b.lastTurnAt).getTime() - new Date(a.lastTurnAt).getTime())
     .slice(0, limit);
 }

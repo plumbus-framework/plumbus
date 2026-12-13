@@ -15,7 +15,7 @@ import { resolveEncryptionKey } from '../data/field-encryption.js';
 import { readCeilingPolicyFromConfig } from '../data/read-ceiling.js';
 import type { EntityRegistry } from '../data/registry.js';
 import { FRAMEWORK_SCHEMA, resolveFrameworkSchema } from '../data/schema-generator.js';
-import { FlowDefinitionUnavailableError } from '../errors/index.js';
+import { FlowDefinitionUnavailableError, FlowStepAbandonedError } from '../errors/index.js';
 import { PlumbusError } from '../errors/plumbus-error.js';
 import type { ConsumerRegistry } from '../events/consumer-registry.js';
 import type { DispatcherConfig } from '../events/dispatcher.js';
@@ -62,7 +62,6 @@ import type { StepExecutorDeps } from '../flows/step-executor.js';
 import { createFlowTriggerHandler } from '../flows/triggers.js';
 import { createJobDispatchService, publishPendingJobs } from '../jobs/index.js';
 import type { PlumbusMetrics } from '../observability/metrics.js';
-import { settleBy } from '../runtime/graceful-shutdown.js';
 import { registerCapabilityConsumers } from '../runtime/register-consumers.js';
 import {
   acquireDataPlane,
@@ -521,6 +520,8 @@ export interface WorkerPoolConfig {
    * closed. Omitted: `{cwd}/.plumbus/compiled-flows` is loaded when it has JSON.
    */
   compiledFlowsDirectory?: string;
+  /** Max time in ms to wait for an in-flight flow poll cycle during `stop()`. Default: queue.shutdownTimeoutMs or 10_000. */
+  flowStopTimeoutMs?: number;
 }
 
 // ── Worker Pool Instance ──
@@ -979,6 +980,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
   }
   const scheduler = enableScheduler ? createFlowScheduler(schedulerConfig) : null;
   let flowRunnerTimer: ReturnType<typeof setInterval> | null = null;
+  let stopping = false;
 
   /**
    * The poll tick running now: the pool dead-letter sweep, then a free runner slot. One at a
@@ -994,7 +996,13 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
   }
   function triggerFlowCycle(): void {
     // Every slot busy: nothing to claim for, so no sweep either (as when one cycle ran at a time).
-    if (!enableFlowRunner || !running || flowTickInFlight || flowSlots.size >= flowConcurrency) {
+    if (
+      !enableFlowRunner ||
+      !running ||
+      stopping ||
+      flowTickInFlight ||
+      flowSlots.size >= flowConcurrency
+    ) {
       return;
     }
     const tick = runFlowTick().finally(() => {
@@ -1005,7 +1013,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
   /**
    * Sweep and claim queries in flight (one per slot at most, plus the tick's sweep). stop()
    * waits for them so the host can close the database right after; a step already running is
-   * left to finish on its own unless stop() was given a deadline.
+   * left to finish on its own unless stop() was given a deadline or shutdown timeout.
    */
   const pollsInFlight = new Set<Promise<unknown>>();
   function polling<T>(work: Promise<T>): Promise<T> {
@@ -1323,7 +1331,15 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
       // Without a resolver the claim's rows share one context on the pool's plane; the
       // resolver path builds each row's context from its claimed tenant.
       const baseCtx = dataPlaneResolver ? undefined : buildFlowRunnerContext(flowRunnerAuth());
-      for (const { row, lane } of claimed) await runClaimedExecution(row, baseCtx, lane);
+      for (const { row, lane } of claimed) {
+        if (!running || stopping) {
+          // Claimed in this batch but never started: hand it back for another worker.
+          await flowEngine.releaseUnstartedClaim?.(row.id, row.leaseToken ?? undefined);
+          releaseLane(lane);
+          continue;
+        }
+        await runClaimedExecution(row, baseCtx, lane);
+      }
     }
   }
 
@@ -1525,6 +1541,13 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
         }
         return;
       }
+      if (err instanceof FlowStepAbandonedError) {
+        logger.warn('Flow step abandoned at worker shutdown; lease left to expire', {
+          executionId: row.id,
+          workerId: flowEngine.workerId,
+        });
+        return;
+      }
       // A missing definition is not a failure: the engine released the execution for a
       // worker that has it, and already logged `definition-unavailable`.
       if (!(err instanceof FlowDefinitionUnavailableError)) {
@@ -1713,6 +1736,33 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
       });
   }
 
+  /** Hand back flow claims whose step never started (bounded; failures only logged). */
+  async function releaseUnstartedFlowClaims(boundMs: number): Promise<void> {
+    if (!flowEngine.releaseUnstartedClaims) return;
+    let released: string[] = [];
+    const settled = await settlesWithin(
+      [
+        flowEngine.releaseUnstartedClaims().then(
+          (ids) => {
+            released = ids;
+          },
+          () => undefined,
+        ),
+      ],
+      boundMs,
+    );
+    if (released.length > 0) {
+      logger.info('Released unstarted flow claims for other workers', {
+        executionIds: released,
+      });
+    }
+    if (!settled) {
+      logger.warn('Releasing unstarted flow claims timed out; their leases will expire', {
+        boundMs,
+      });
+    }
+  }
+
   return {
     get flowEngine() {
       return flowEngine;
@@ -1739,6 +1789,8 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
       }
 
       running = true;
+      stopping = false;
+      flowEngine.resumeClaims?.();
       if (poolConfig.capabilities?.getAll().some((capability) => capability.kind === 'job')) {
         jobPublishTimer = setInterval(recoverJobs, 1000);
         recoverJobs();
@@ -1793,13 +1845,18 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
       }
 
       if (poolConfig.refreshQueueDepths && metrics) {
+        let depthRefreshInFlight = false;
         const refresh = async () => {
+          if (depthRefreshInFlight || stopping) return;
+          depthRefreshInFlight = true;
           try {
             await poolConfig.refreshQueueDepths?.();
           } catch (err) {
             logger.warn('Queue depth refresh failed', {
               error: err instanceof Error ? err.message : String(err),
             });
+          } finally {
+            depthRefreshInFlight = false;
           }
         };
         await refresh();
@@ -1812,8 +1869,9 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
     },
 
     async stop(options?: WorkerPoolStopOptions) {
-      if (!running) return;
+      if (!running || stopping) return;
       running = false;
+      stopping = true;
       logger.info('Shutting down worker pool...');
       clearInterval(jobPublishTimer);
       await publishingJobs;
@@ -1838,35 +1896,149 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
         retentionTimer = null;
         retentionFirstRun = null;
         await retentionInFlight?.catch(() => undefined);
-        // Every slot's running step gets until the deadline; no slot claims anything more.
-        const inFlight = [...flowSlots, ...(flowTickInFlight ? [flowTickInFlight] : [])];
-        if (inFlight.length > 0 && options?.deadlineAt !== undefined) {
-          const executionIds = drainingExecutionIds();
-          if (executionIds.length > 0) {
-            logger.info('Worker stopping: waiting for the running flow steps', {
-              executionIds,
-              workerId: flowEngine.workerId,
-            });
-          }
-          const finished = await settleBy(Promise.all(inFlight), options.deadlineAt);
-          if (!finished) {
-            logger.warn(
-              'Flow steps still running at the shutdown deadline; abandoned, their leases expire',
-              { executionIds: drainingExecutionIds(), workerId: flowEngine.workerId },
-            );
-          }
-        }
-        logger.info('Flow execution runner stopped');
       }
-
-      if (dispatcher) {
-        dispatcher.stop();
-        logger.info('Outbox dispatcher stopped');
-      }
-
+      // Take no more queue wake messages before waiting, so no new step starts.
       if (flowStepConsumer) {
         flowStepConsumer.stop();
         logger.info('Flow step queue consumer stopped');
+      }
+
+      const waitForFlowSteps =
+        options?.deadlineAt !== undefined ||
+        poolConfig.flowStopTimeoutMs !== undefined ||
+        poolConfig.config.queue?.shutdownTimeoutMs !== undefined;
+      const stopTimeoutMs =
+        options?.deadlineAt !== undefined
+          ? Math.max(0, options.deadlineAt - Date.now())
+          : (poolConfig.flowStopTimeoutMs ?? poolConfig.config.queue?.shutdownTimeoutMs ?? 10_000);
+
+      // Claim nothing more and start no new flow step. Executions claimed but not started
+      // (the rest of a claimed batch, the next step of a drain) are handed back now, so
+      // another worker takes them at once instead of after a full lease period.
+      flowEngine.pauseClaims?.();
+      await releaseUnstartedFlowClaims(stopTimeoutMs);
+
+      // Event and job deliveries are abandoned at the timeout only when the queue redelivers
+      // what is not acknowledged (Redis). The in-memory queue (and a custom queue not marked
+      // `queuesDurable`) never redelivers: an abandoned delivery would be lost, so its
+      // deliveries are left running and awaited before the queue closes, as before.
+      const durableDeliveries = poolConfig.queuesDurable === true;
+      const deliveryWorkers = [jobEventWorker, eventWorker].filter(
+        (worker, index, all): worker is NonNullable<typeof worker> =>
+          worker !== null && all.indexOf(worker) === index,
+      );
+      const stopDeliveryIntake = (): void => {
+        // Events written from now on stay in the outbox for the next dispatcher.
+        if (dispatcher) {
+          dispatcher.stop();
+          logger.info('Outbox dispatcher stopped');
+        }
+        for (const worker of deliveryWorkers) worker.stop();
+        if (jobEventWorker && jobEventWorker !== eventWorker) {
+          logger.info('Job delivery worker stopped');
+        }
+        if (eventWorker) {
+          logger.info('Event delivery worker stopped');
+        }
+      };
+      // A durable queue stops taking new deliveries before waiting, so none starts that would
+      // then be abandoned. A non-durable one keeps delivering while flow steps finish (a job
+      // a step enqueues is still run), as before.
+      if (durableDeliveries) stopDeliveryIntake();
+
+      const pendingFlowWork = (): Promise<unknown>[] =>
+        waitForFlowSteps
+          ? [
+              ...flowSlots,
+              ...(flowTickInFlight ? [flowTickInFlight] : []),
+              ...(flowStepConsumer?.inFlight?.() ?? []),
+            ]
+          : [];
+      const pendingDeliveries = (): Promise<unknown>[] =>
+        deliveryWorkers.flatMap((worker) => worker.inFlight?.() ?? []);
+      const pendingWork = (): Promise<unknown>[] => [
+        ...pendingFlowWork(),
+        ...(durableDeliveries ? pendingDeliveries() : []),
+      ];
+      if (pendingWork().length > 0) {
+        const executionIds = drainingExecutionIds();
+        if (executionIds.length > 0) {
+          logger.info('Worker stopping: waiting for the running flow steps', {
+            executionIds,
+            workerId: flowEngine.workerId,
+          });
+        }
+        if (await settlesWithin(pendingWork(), stopTimeoutMs)) {
+          logger.info('Flow execution runner stopped');
+        } else {
+          // Work still running now is abandoned. Flow steps: ctx.signal is aborted and the
+          // lease token fenced, so whatever they return later is never committed, no lease
+          // is extended or released as completed, and no flow audit row is written; the
+          // lease expires and another worker re-runs the step. Event and job deliveries
+          // (durable queues only): ctx.signal is aborted, the delivery settles
+          // unacknowledged at once (the queue redelivers it after its visibility timeout),
+          // and the handler's late outcome is discarded — no processed mark, dead letter,
+          // retry, job result or completion hook. A transactional capability that returns
+          // after abandonment rolls back. Effects already made outside such a transaction
+          // (HTTP calls, payments, non-transactional writes) are NOT undone: exactly-once
+          // external effects need idempotency keys.
+          const abandoned = flowEngine.abandonActiveSteps?.() ?? [];
+          const abandonedEventIds = durableDeliveries
+            ? deliveryWorkers.flatMap((worker) => worker.abandonActive?.() ?? [])
+            : [];
+          if (abandoned.length > 0 || pendingFlowWork().length > 0) {
+            logger.warn(
+              options?.deadlineAt !== undefined
+                ? 'Flow steps still running at the shutdown deadline; abandoned, their leases expire'
+                : 'Flow steps did not finish before the shutdown timeout; abandoned them (results will be discarded, leases left to expire for redelivery)',
+              {
+                executionIds: drainingExecutionIds(),
+                stopTimeoutMs,
+                abandonedExecutionIds: abandoned,
+                workerId: flowEngine.workerId,
+              },
+            );
+          }
+          if (abandonedEventIds.length > 0) {
+            logger.warn(
+              'Event/job deliveries did not finish before the shutdown timeout; abandoned them (left unacknowledged for redelivery)',
+              { stopTimeoutMs, abandonedEventIds },
+            );
+          }
+          await releaseUnstartedFlowClaims(stopTimeoutMs);
+          // Bounded grace for work that honours ctx.signal to unwind; never wait forever.
+          const graceMs = Math.min(ABANDON_GRACE_MS, stopTimeoutMs);
+          if (!(await settlesWithin(pendingWork(), graceMs))) {
+            if (pendingFlowWork().length > 0) {
+              logger.warn('Abandoned flow steps are still running; shutting down without them', {
+                graceMs,
+                abandonedExecutionIds: abandoned,
+              });
+            }
+            if (durableDeliveries && pendingDeliveries().length > 0) {
+              logger.warn('Abandoned deliveries are still running; shutting down without them', {
+                graceMs,
+                abandonedEventIds,
+              });
+            }
+          }
+        }
+      } else if (enableFlowRunner) {
+        logger.info('Flow execution runner stopped');
+      }
+
+      if (!durableDeliveries) {
+        stopDeliveryIntake();
+        // Never abandoned: the queue cannot redeliver them. Wait for every one, however long.
+        if (pendingDeliveries().length > 0) {
+          if (!(await settlesWithin(pendingDeliveries(), stopTimeoutMs))) {
+            logger.warn(
+              'Event/job deliveries are still running after the shutdown timeout; waiting for them because the queue is not durable and cannot redeliver them',
+              { stopTimeoutMs },
+            );
+            await Promise.allSettled(pendingDeliveries());
+          }
+        }
       }
 
       if (flowDelayedPromoter) {
@@ -1879,22 +2051,18 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
         depthRefreshTimer = null;
       }
 
-      if (jobEventWorker && jobEventWorker !== eventWorker) {
-        jobEventWorker.stop();
-        logger.info('Job delivery worker stopped');
-      }
-
-      if (eventWorker) {
-        eventWorker.stop();
-        logger.info('Event delivery worker stopped');
-      }
-
-      if (poolConfig.onQueuesClose) {
-        await poolConfig.onQueuesClose();
+      // Bounded: deliveries were awaited above (or abandoned, on a durable queue), so what an
+      // in-memory queue may still wait for here is an abandoned flow step, which is fenced and
+      // re-run after its lease expires.
+      const queuesClosed = await settlesWithin(
+        [poolConfig.onQueuesClose ? poolConfig.onQueuesClose() : queue.close()],
+        stopTimeoutMs,
+      );
+      if (queuesClosed) {
+        logger.info('Queue closed');
       } else {
-        await queue.close();
+        logger.warn('Queue did not close before the shutdown timeout', { stopTimeoutMs });
       }
-      logger.info('Queue closed');
 
       running = false;
       logger.info('Worker pool stopped');
@@ -1920,6 +2088,28 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
       dispatcher?.wake(tenantRef);
     },
   };
+}
+
+/** Longest wait, after abandoning flow steps at shutdown, for them to unwind. */
+const ABANDON_GRACE_MS = 1_000;
+
+/**
+ * True when every promise settles within `ms`; false on timeout. Rejections count as settled.
+ * The timer is cleared and unref'd, so it never holds the process open.
+ */
+async function settlesWithin(promises: Promise<unknown>[], ms: number): Promise<boolean> {
+  let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      Promise.allSettled(promises).then(() => true),
+      new Promise<boolean>((resolve) => {
+        timeoutHandle = setTimeout(() => resolve(false), ms);
+        timeoutHandle.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timeoutHandle) clearTimeout(timeoutHandle);
+  }
 }
 
 // ── Worker Logger ──

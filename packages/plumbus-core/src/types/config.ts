@@ -1,5 +1,6 @@
 import type { EventDeliveryOptions } from '../events/index.js';
 import type { PolicyProfile } from './enums.js';
+import type { AuthContext } from './security.js';
 import type { AISecurityConfig } from '../ai/security.js';
 import type { AIPromptCacheOption } from '../ai/provider.js';
 import type { AIReasoningConfig, ReasoningEffort } from './prompt.js';
@@ -25,6 +26,17 @@ export interface DatabaseConfig {
    * idle this long is ended, releasing its locks. Unset leaves the server's setting.
    */
   idleInTransactionTimeoutMs?: number;
+  /**
+   * Pass `poolSize` (and optional pool timeouts) to the PostgreSQL driver
+   * (0.8.9+, default false). In 0.8.x the configured `poolSize` is NOT applied
+   * unless this is true, so existing deployments keep postgres.js's default
+   * pool sizing unless they explicitly opt in. Env: `DATABASE_POOL_ENFORCE=true`.
+   */
+  poolEnforce?: boolean;
+  /** Optional idle connection timeout in seconds (applied only when `poolEnforce` is true). */
+  poolIdleTimeoutSec?: number;
+  /** Optional connection timeout in seconds (applied only when `poolEnforce` is true). */
+  poolConnectTimeoutSec?: number;
 }
 
 // ── Queue Config ──
@@ -140,6 +152,21 @@ export interface McpAgentConfig {
 
 export interface McpConfig {
   agents?: Record<string, McpAgentConfig>;
+}
+
+/**
+ * MCP server identity sent in the `initialize` result: `serverInfo` (name, version,
+ * title, websiteUrl, icons) and `instructions`. Mirrors `McpServerConfig.server` in
+ * `@plumbus/mcp`; `plumbus mcp serve` reads it from the `mcpServer` export of
+ * app/server.ts. `instructions` may be a function of the caller.
+ */
+export interface McpServerIdentityConfig {
+  name?: string;
+  version?: string;
+  title?: string;
+  websiteUrl?: string;
+  icons?: Array<{ src: string; mimeType?: string; sizes?: string[] }>;
+  instructions?: string | ((auth: AuthContext) => string | undefined | Promise<string | undefined>);
 }
 
 // ── Execution Config ──

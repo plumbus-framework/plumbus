@@ -101,7 +101,7 @@ Application-owned MCP runtime wiring must supply the agent map; the current CLI 
 
 Resolved identity uses `provider: 'mcp'` and `userId` set to the configured `serviceAccountId`. Access then follows `serviceAccounts`, `scopes`, `roles`, and `tenantScoped` on each capability — same `evaluateAccess()` as HTTP.
 
-MCP follows the same per-capability `bypassTenantScope` rule as the HTTP route generator: when `access.tenantScoped: false`, the runtime calls `createDependencies(auth, { bypassTenantScope: true })`. Tenant-scoped capabilities (the default) still enforce tenant isolation. Scope-filtered `tools/list` is not implemented; all MCP-exposed tools appear in the list, with enforcement at `tools/call`.
+MCP follows the same per-capability `bypassTenantScope` rule as the HTTP route generator: when `access.tenantScoped: false`, the runtime calls `createDependencies(auth, { bypassTenantScope: true })`. Tenant-scoped capabilities (the default) still enforce tenant isolation. `tools/list` is filtered per caller: it lists only tools whose access policy (`evaluateAccess`) allows that caller and that the optional `isToolAvailable` hook keeps. Every `tools/call` is still rechecked, so a cached list never bypasses a revoked permission. Over HTTP, the transport can also act as an OAuth 2.0 protected resource; see [MCP OAuth](../mcp/oauth.md).
 
 See [MCP agent authentication](../mcp/agent-authentication.md).
 
@@ -131,6 +131,14 @@ const adapter = createJwtAdapter({
   },
 });
 ```
+
+`audience` also accepts an array; a token is accepted when its `aud` contains at least one of the listed values. An empty array is a configuration error.
+
+### Audience marker — `verifiesAudience`
+
+`AuthAdapter` has an optional readonly `verifiesAudience?: string | readonly string[]`. It declares the audience value(s) the adapter requires in every accepted token. `createJwtAdapter` sets it (as an array) when `audience` is configured, and `createOidcAdapter` always sets it to its `audience`. A custom adapter should set it only when its `authenticate` really rejects tokens for any other audience.
+
+Consumers that must not accept tokens minted for another service read the marker at startup. `@plumbus/mcp` with `oauth` configured refuses to register unless `verifiesAudience` is exactly the OAuth `resource` URL — a string, or a one-element array; an adapter that also accepts other audiences is refused (see [MCP OAuth](../mcp/oauth.md)).
 
 ### Custom Claim Mapping
 
@@ -205,7 +213,7 @@ See [docs/auth/README.md](../auth/README.md) for wiring, Cognito, and migration 
 
 ### SAML Adapter
 
-`processSamlResponse(encoded, expectedRequestId)` requires an application-owned outstanding request ID by default. Consume that login transaction when handling the callback. The adapter verifies signed assertion `SubjectConfirmationData.InResponseTo`, `Recipient`, and expiration, plus response `Destination` / `InResponseTo`. Set `recipient` to the ACS endpoint when it differs from the audience. Conditions use strict finite timestamps without the old five-minute grace.
+`processSamlResponse(encoded, expectedRequestId)` requires an application-owned outstanding request ID by default. Consume that login transaction when handling the callback. The adapter requires at least one `SubjectConfirmation` whose `Method` is exactly `urn:oasis:names:tc:SAML:2.0:cm:bearer` and whose `SubjectConfirmationData` validates `InResponseTo`, `Recipient`, and expiration; it also checks the response `Destination` / `InResponseTo`. Every bearer confirmation must carry exactly one `SubjectConfirmationData`: one with none or several rejects the whole assertion, even next to a valid one. Confirmations with any other method — missing `Method`, holder-of-key, sender-vouches, or anything else — are ignored and never satisfy the check; an assertion carrying only those is rejected. When a holder-of-key (or other) confirmation sits next to a valid bearer confirmation, the bearer one is used. All of these checks — `Issuer`, `Conditions` / `Audience`, the `Subject` and its confirmations, `NameID` and attributes — read only the direct children of the signed, validated `Assertion` element (the assertion must have exactly one `Subject`), never the whole document: a `Subject`, `NameID` or attribute nested in `Advice`, a foreign wrapper element or another assertion is ignored. Standard IdP layouts — Microsoft Entra ID / Azure AD (default namespace), Okta (`saml2:` prefix, several `AttributeStatement`s), Google (signed `Response`, unsigned assertion) — put `Subject`, `Conditions/AudienceRestriction/Audience` and `AttributeStatement` directly under the `Assertion` with a bearer confirmation, and are accepted unchanged. Set `recipient` to the ACS endpoint when it differs from the audience. Conditions use strict finite timestamps without the old five-minute grace.
 
 Assertion IDs are consumed once per adapter instance (bounded to 10,000 unexpired entries, rejecting new assertions when full). Keep the adapter long-lived. For multiple processes/restarts, provide `consumeAssertion` backed by an atomic shared replay store through your integration, or use a dedicated SAML broker with durable replay protection. This callback is synchronous because `processSamlResponse` is synchronous. Bearer or IdP-initiated assertions require explicit `allowUnsolicited: true` and still undergo recipient, expiry, and replay validation; exchange the assertion once for an application session, rather than reusing it on API calls.
 

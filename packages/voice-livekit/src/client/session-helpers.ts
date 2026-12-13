@@ -35,9 +35,11 @@ export function resolveAgentAudioTrackName(metadata: {
     : DEFAULT_AGENT_AUDIO_TRACK_NAME;
 }
 
+const textDecoder = new TextDecoder();
+
 export function parseLiveKitVoiceDataPayload(payload: Uint8Array): unknown {
   try {
-    return JSON.parse(new TextDecoder().decode(payload)) as unknown;
+    return JSON.parse(textDecoder.decode(payload)) as unknown;
   } catch {
     return {
       type: 'error',

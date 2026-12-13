@@ -23,6 +23,7 @@ On this branch copy the **0.9 beta literal**. The next column is the literal tha
 | Every add-on that peers on core, unless listed below | `@plumbus/core` | `">=0.9.0-beta.0 <0.10.0"` | `"0.9.x"` | `"0.8.x"` |
 | `@plumbus/mcp` (0.8.0-beta.1+) | `@plumbus/core` | `">=0.9.0-beta.5 <0.10.0"` (needs `safeParseBounded`) | `"0.9.x"` | `"0.8.x"` |
 | `@plumbus/chat` (0.4.0-beta.3+), `@plumbus/mcp` (0.8.0-beta.2+), `@plumbus/voice` (0.7.0-beta.3+), `@plumbus/voice-livekit` (0.4.0-beta.3+) | `@plumbus/core` | `">=0.9.0-beta.9 <0.10.0"` (security release: they rely on its tenant, session and error-handling fixes) | `"0.9.x"` | `">=0.8.5 <0.9.0"` |
+| `@plumbus/mcp` (0.7.2+ on `main`), `@plumbus/api` (0.3.2+ on `main`) | `@plumbus/core` | `">=0.9.0-beta.9 <0.10.0"` (`mcp`) / `">=0.9.0-beta.6 <0.10.0"` (`api`) | `"0.9.x"` | `">=0.8.8 <0.9.0"` (they import the idempotency module, `isMcpEligible` and the MCP tool-name helpers, added in core 0.8.8) |
 | `@plumbus/ui` (0.10.0-beta.2+), `@plumbus/api` (0.4.0-beta.4+), and the zod 4 releases of `ai-decision`, `ai-decision-openai`, `ai-decision-typesafe`, `auth`, `chat`, `payments`, `knowledge-base`, `browser-extension`, `voice-soniox` (0.4.0-beta.1) and `voice` (0.7.0-beta.1) | `@plumbus/core` | `">=0.9.0-beta.6 <0.10.0"` (zod 4) | `"0.9.x"` | `"0.8.x"` |
 | `@plumbus/voice` (0.7.0-beta.2+), `@plumbus/chat` (0.4.0-beta.2+), `@plumbus/payments` (0.4.0-beta.2+), `@plumbus/voice-livekit` (0.4.0-beta.2+) | `@plumbus/core` | `">=0.9.0-beta.7 <0.10.0"` (they import `@plumbus/core/sdk`, added in core 0.9.0-beta.7) | `"0.9.x"` | `">=0.8.3 <0.9.0"` |
 | `@plumbus/voice-soniox` (0.4.0-beta.2+) | `@plumbus/core` | `">=0.9.0-beta.7 <0.10.0"` (provider cooldown exports) | `"0.9.x"` | `"0.8.x"` |
@@ -46,7 +47,7 @@ Voice does not peer on vendor add-ons. Apps explicitly install only providers th
 ## Rules
 
 - When an add-on starts importing an export that only exists from a later patch of core or voice, raise that add-on's peer to an explicit floor within the family (`">=0.9.0-beta.N <0.10.0"` on this branch, `">=0.8.N <0.9.0"` on `main`), list it in the table above, and say so in its changelog. Otherwise npm installs it next to an older core or voice and the import fails.
-- Copy literals from the table and canonical manifests (`packages/mcp/package.json`, `packages/plumbus-core/package.json`, `packages/voice-livekit/package.json`). Never use `^0.x` core peers or derive unions from intuition.
+- Copy literals from the table and canonical manifests (`packages/ai-decision/package.json`, `packages/plumbus-core/package.json`, `packages/voice-livekit/package.json`). Never use `^0.x` core peers or derive unions from intuition.
 - New-family packages require the new family. Do not publish narrowed peers or migration-requiring behavior as a patch on an old line: an existing caret could select that patch.
 - `pnpm install` passing in this workspace does not prove npm consumer compatibility. Validate packed tarballs with npm; production installs use npm.
 - Keep all manifests, READMEs, package instructions, changelogs, and AGENTS/CLAUDE in sync.

@@ -40,6 +40,9 @@ export async function fetchCatalogJson(
   });
 
   if (!response.ok) {
+    await (response as { body?: { cancel?: () => Promise<unknown> } }).body
+      ?.cancel?.()
+      .catch(() => {});
     throw new PlumbusError(
       ErrorCode.Internal,
       `Voice provider catalog request failed with status ${response.status}`,

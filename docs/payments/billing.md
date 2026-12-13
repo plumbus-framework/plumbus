@@ -79,6 +79,50 @@ export const onAICostRecorded = payments.billing.aiUsageBridge({
 
 It meters each call onto the tenant's (or, with `billing.customer: 'user'`, the acting user's) billing customer, with the AI record id as the identifier. Calls without a billing customer are skipped, and a failure never reaches the AI call. It is not for `billing.customer: 'seller'`.
 
+The bridge caches each owner's provider customer id. Create it once at startup: each bridge registers its cache with the payments runtime (held weakly, so a bridge created per call is still garbage-collected as in 0.3.2, it just caches nothing useful).
+
+| Option | Default | Effect |
+|--------|---------|--------|
+| `customerCacheMaxEntries` | 1000 | Most cached owners (least recently used is dropped). `0` turns the cache off. |
+| `customerCacheTtlMs` | 30 seconds | Lifetime of a cached id. `0` turns the cache off. |
+| `customerRevalidateMs` | 5 seconds | How often, at most, the bridge checks for billing customers replaced by another process. `0` turns the check off (TTL only). |
+
+No value throws, so options that worked in 0.3.2 keep working. A negative value (including `-Infinity`) means `0`, as in 0.3.2, and a fractional `customerCacheMaxEntries` is rounded down. `NaN` uses the default (0.3.2 read it as an unbounded, never-expiring cache). `Infinity` is kept as an explicit "no bound". Each fixed-up value logs one warning.
+
+How a replaced provider customer reaches the cache:
+
+- **Same process.** When the provider loses a customer and Plumbus replaces it (a purchase or plan checkout finds it gone), the new id is written through every bridge's cache in that process right away.
+- **Another process.** At most once per `customerRevalidateMs`, and only while something is cached, the bridge runs one query for the billing customers whose `updated_at` changed since its previous check (with a 60-second overlap for clock skew and slow commits) and patches the cached ids that differ. This is one query per interval for the whole cache, not one per AI call. It needs no migration: `updated_at` is a framework column. If the check fails, or finds more than 500 changed rows, the bridge drops its whole cache and falls back to lookups. A replacement can therefore stay unseen for up to `customerRevalidateMs` (and never longer than `customerCacheTtlMs`).
+- **Synchronous provider error.** If the provider answers a meter event with `payments_provider_customer_missing`, the bridge drops the entry, reads the billing customer row again, and retries once, only when the row names a different customer. If metering still fails, the hook throws the provider's error as 0.3.2 did: the same `code`, `reason: 'payments_provider_customer_missing'` and provider metadata, and a message that starts with the provider's message. It adds `usageReason: 'payments_usage_customer_missing'`, `aiCostRecordId`, `tenantId`, `meter`, and `retried`, and the message ends with the AI record id. Core logs that error's message (`[plumbus:ai] onAICostRecorded hook threw: …`), and the AI call is not affected. Alert on that log line, because the call was not billed. The change check above never throws into metering: a failed or malformed check only empties the cache.
+
+### Usage the provider rejects later
+
+Stripe validates meter events after accepting them. `meterEvents.create` succeeds for a customer Stripe no longer has, and the failure arrives later in a `v1.billing.meter.error_report_triggered` event. So no synchronous check can catch every lost call. That event is how you find them:
+
+1. Optional: run `plumbus payments webhooks setup` again. When `billing.meters` is configured, it subscribes to that event. With sellers, the event is added to the existing thin destination `plumbus-payments-accounts`, which keeps its signing secret, so nothing else changes. A platform without sellers has no thin destination, so setup creates `plumbus-payments-meters`; add its signing secret to `STRIPE_WEBHOOK_SECRETS`. Until you do this, usage Stripe rejects later stays unreported, as before; `doctor --live` mentions it as `info` (`stripe_meter_error_reports_off`), never as an error.
+2. The report is recorded without a tenant (it covers many customers) and processed by the worker. Plumbus drops the reported provider customer from every bridge cache in the worker's process (all entries when Stripe's sample does not name the customer). It then emits one platform-level `payments.usage.rejected` per reported sample: `meter`, `meterEventName`, `providerMeterId`, `identifier`, `aiCostRecordId` (from `plumbus-ai:<id>` identifiers, otherwise null), `providerCustomerId` (when Stripe's sample names a `cus_…` id), `code` (for example `meter_event_customer_not_found`), `message`, `errorCount`, `windowStart`, and `windowEnd`. Stripe reports a sample of errors, so `errorCount` can be larger than the number of events you receive. For the rest, compare your stored AI cost records with Stripe's meter event summaries for the window.
+3. Reconcile. The usage value is not in the report, so resubmission starts from the AI cost record your app stored in `onAICostRecorded`. `bridge.resubmit(record, db, { rejectedCustomerId })` reads the owner's current billing customer and meters the record onto it with the identifier `plumbus-ai-resubmit:<customer>:<aiCostRecordId>`. Stripe deduplicates on that identifier, so a redelivered report or a retried resubmit to the same customer is billed once. Pass the event's `providerCustomerId` as `rejectedCustomerId`. If the billing customer still names that customer (it is replaced on the next checkout or purchase), `resubmit` throws (`reason: 'payments_provider_customer_missing'`, `usageReason: 'payments_usage_customer_missing'`) and sends nothing, so retry later. Records without a tenant, an owner, a positive value, or a billing customer return `{ status: 'skipped' }`. Stripe accepts timestamps up to 35 days old, so reconcile within that window.
+
+```ts
+// app/server.ts — keep the bridge, and your own AI cost store, in one place
+export const aiUsage = payments.billing.aiUsageBridge({ meter: 'aiTokens', value: 'tokens' });
+export const onAICostRecorded = async (
+  record: AICostRecord,
+  costContext: unknown,
+  db: AiUsageBridgeDb, // the database handle core passes
+) => {
+  await saveAICostRecord(db, record); // your table
+  await aiUsage(record, costContext, db);
+};
+
+// Server-side reconciliation with the same `db` handle, for each
+// payments.usage.rejected your handler queued:
+const record = await loadAICostRecord(db, rejection.aiCostRecordId);
+if (record) await aiUsage.resubmit(record, db, { rejectedCustomerId: rejection.providerCustomerId });
+```
+
+The `payments.usage.rejected` handler runs without a tenant. It cannot read tenant-scoped entities, so queue the rejection (for example in a non-tenant-scoped entity) and resubmit from server-side code that holds the database handle core passes to `onAICostRecorded`.
+
 ## One-off purchases
 
 `payments.billing.purchase(ctx, { amount | items, currency, description, email?, metadata?, requestId? })` bills the caller's billing customer once (credits, an add-on, a product bought per order) through a platform charge on a payment page (`urls.checkoutSuccess` / `urls.checkoutCancel`); `payments.charge.paid` (with `billingCustomerId`) tells you when to grant it. Put your own reference in `metadata` (read it back from the `PaymentCharge` row in your `payments.charge.paid` handler) and pass a stable `requestId` so a retried request returns the same charge.

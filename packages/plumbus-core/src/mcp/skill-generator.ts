@@ -1,4 +1,5 @@
 import type { CapabilityContract } from '../types/capability.js';
+import { MCP_IDEMPOTENCY_KEY_ARGUMENT, MCP_IDEMPOTENCY_META_KEY } from './idempotency-argument.js';
 import { buildMcpToolDefinition } from './manifest-generator.js';
 
 function formatJson(value: unknown): string {
@@ -14,13 +15,14 @@ export function renderSkillFile(cap: CapabilityContract): string {
   const dangerous = cap.mcp?.dangerous === true;
   const agentTags = tool.agentTags ?? [];
 
-  const lines = [
-    `# ${tool.name}`,
-    '',
-    '## Name',
-    '',
-    tool.name,
-    '',
+  const lines = [`# ${tool.name}`, '', '## Name', '', tool.name, ''];
+  if (tool.canonicalName !== undefined) {
+    lines.push('## Canonical Capability', '', tool.canonicalName, '');
+  }
+  if (tool.title !== undefined) {
+    lines.push('## Title', '', tool.title, '');
+  }
+  lines.push(
     '## Description',
     '',
     tool.description,
@@ -57,7 +59,16 @@ export function renderSkillFile(cap: CapabilityContract): string {
     `- Events: ${cap.effects.events.join(', ') || '(none)'}`,
     `- External: ${cap.effects.external.join(', ') || '(none)'}`,
     '',
-  ];
+  );
+
+  if (cap.idempotency !== undefined) {
+    lines.push(
+      '## Idempotency',
+      '',
+      `${cap.idempotency.mode === 'required' ? 'Required' : 'Optional'}. Send a unique \`${MCP_IDEMPOTENCY_KEY_ARGUMENT}\` argument (or \`_meta["${MCP_IDEMPOTENCY_META_KEY}"]\`) per logical operation and reuse it when retrying that operation; a retry returns the stored result instead of running again.`,
+      '',
+    );
+  }
 
   return lines.join('\n');
 }

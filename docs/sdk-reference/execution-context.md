@@ -44,7 +44,16 @@ Invoke another capability synchronously through the full execution pipeline. Tar
 
 ```typescript
 interface CapabilityService {
-  invoke(name: RegisteredCapabilityName, input: unknown): Promise<unknown>;
+  invoke(
+    name: RegisteredCapabilityName,
+    input: unknown,
+    options?: CapabilityInvokeOptions,
+  ): Promise<unknown>;
+}
+
+interface CapabilityInvokeOptions {
+  /** One key per logical operation; a repeat with the same key and input returns the stored result. */
+  idempotencyKey?: string;
 }
 ```
 
@@ -62,6 +71,7 @@ handler: async (ctx, input) => {
 - HTTP requests propagate `X-Correlation-Id` or `X-Request-Id` into `ctx.__runtime.correlationId` and audit metadata when present.
 - Nested `ctx.events.emit()` calls set `causationId` to the invoking capability's canonical name.
 - **Job** capabilities cannot be invoke targets — use job dispatch or flows.
+- **Idempotent nested calls:** `ctx.capabilities.invoke("billing.chargeCard", input, { idempotencyKey })` runs the target once per key and replays its stored result on a retry (scoped to the target's canonical name, tenant and user) via `executeIdempotent`. It uses the `idempotencyStore` from the context dependencies (`createServer({ idempotencyStore })`, or an `idempotencyStore` export in `app/server.ts` — a store or `(db) => store`; `createTestContext({ idempotencyStore })` in tests). Passing a key with no store configured throws `IdempotencyConfigError`. A replay returns the stored output without running the target; a different input with the same key throws `IdempotencyConflictError` (`idempotency_conflict`). Inside a transactional parent the result is stored only after the parent commits and released if it rolls back; the same key twice in that transaction replays the first result (or conflicts on a different input) without waiting on the store. An anonymous caller's key is ignored unless the target's policy is `mode: 'required'`. Not exactly-once: see [Idempotency → Limitations](../core-concepts/idempotency.md#limitations). See [Idempotency](../core-concepts/idempotency.md).
 - Do **not** import other capability modules, call `.handler` directly, or use internal `ctx.__runtime` invokers — handlers only get the policy-enforced `ctx.capabilities` surface.
 - Flow steps should use flow `capability` step types rather than `ctx.capabilities.invoke` unless the runtime context explicitly supports it.
 - Runtimes with a **dynamic** allowlist (e.g. `@plumbus/chat` tool calling) cannot use `ctx.capabilities.invoke` — it throws `undeclaredInvocation` because the target is not in a static `effects.capabilities`. They resolve via `ctx.__runtime.resolveCapability(name)` and call `executeCapability(cap, ctx, input)`, which still enforces the target's access policy (`evaluateAccess`).
@@ -469,6 +479,29 @@ handler: async (ctx, input) => {
 }
 ```
 
+### Opt-in Batched Audit Writer (0.8.9+)
+
+By default, `createDatabaseAuditWriter(db)` awaits one `INSERT INTO audit_records` per audit event for strict per-request durability. For high-throughput read-heavy workloads where asynchronous batching is acceptable, you can inject `createBatchedAuditWriter(db, options)` into `createAuditService({ db, auth, writer })`:
+
+```typescript
+import { createAuditService, createBatchedAuditWriter } from '@plumbus/core';
+
+const auditWriter = createBatchedAuditWriter(db, {
+  flushIntervalMs: 500, // default: 500 ms
+  maxBatchSize: 50,     // default: 50 (clamped to <= 5,000 to stay below PG's parameter limit)
+  maxQueueSize: 10_000, // default: 10,000 rows in memory
+  onError: (err, droppedCount) => logger.error('Audit batch flush failed', { err, droppedCount }),
+});
+
+// Reuse the shared writer across per-request contexts:
+const audit = createAuditService({ db, auth, writer: auditWriter });
+
+// IMPORTANT: Call close() during graceful shutdown so buffered rows flush before exit:
+await auditWriter.close();
+```
+
+`flush()` forces an immediate multi-row insert of buffered rows, and `close()` stops the background timer and drains all remaining batches (attempting subsequent batches even if an earlier batch fails). Keep the default synchronous `createDatabaseAuditWriter(db)` for endpoints that require strict synchronous audit durability before responding.
+
 ---
 
 ## ctx.errors
@@ -506,6 +539,8 @@ Each error maps to an HTTP status:
 | `validation()` | 400 |
 | `internal()` | 500 |
 | `dependencyViolation()` | 400 |
+
+Framework idempotency errors (`IdempotencyConflictError` → `idempotency_conflict`, 409; `IdempotencyAbortedError` / `IdempotencyInProgressError` → `conflict`, 409, `metadata.retryable: true`) are described in [Idempotency](../core-concepts/idempotency.md#errors).
 
 ---
 

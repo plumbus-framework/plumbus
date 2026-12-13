@@ -218,4 +218,50 @@ describe('ElevenLabs TTS via @elevenlabs/elevenlabs-js SDK', () => {
     expect(provider.capabilities.streaming).toBe(true);
     expect(require.cache[sdkEntry]).toBeUndefined();
   });
+
+  it('forwards AbortSignal and cancels ReadableStream reader on early barge-in', async () => {
+    const cancelSpy = vi.fn();
+    let capturedAbortSignal: AbortSignal | undefined;
+    const factory = () => ({
+      textToSpeech: {
+        async stream(_voiceId: string, _req: unknown, options?: { abortSignal?: AbortSignal }) {
+          capturedAbortSignal = options?.abortSignal;
+          return new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new Uint8Array([1, 2, 3]));
+              controller.enqueue(new Uint8Array([4, 5, 6]));
+            },
+            cancel: cancelSpy,
+          });
+        },
+      },
+      voices: {
+        async search() {
+          return { voices: [] };
+        },
+      },
+    });
+
+    const provider = createElevenProvider(factory, {
+      model: 'eleven_v3',
+      voiceId: 'voice-v3',
+      locale: 'en-US',
+    });
+
+    const abortController = new AbortController();
+    const chunks: Uint8Array[] = [];
+    for await (const chunk of provider.synthesizeStream(
+      'Hello world',
+      provider.mapDeliveryTone({}),
+      abortController.signal,
+    )) {
+      chunks.push(chunk);
+      abortController.abort();
+      break;
+    }
+
+    expect(chunks).toHaveLength(1);
+    expect(capturedAbortSignal).toBe(abortController.signal);
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+  });
 });

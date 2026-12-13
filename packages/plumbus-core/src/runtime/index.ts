@@ -8,6 +8,7 @@ export {
   discoverRuntimeResources,
   needsJobQueuePublish,
   needsWorkerPool,
+  resolveIdempotencyStoreExtension,
   resolveRuntimeRole,
   shouldStartApiServer,
   shouldStartWorkerPool,
@@ -15,6 +16,7 @@ export {
 export type {
   BuildWorkerAiServiceOptions,
   DiscoverResourcesOptions,
+  IdempotencyStoreExtension,
   RuntimeCommand,
   ServerExtensions,
   StrictDiscoveryDirectory,

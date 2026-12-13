@@ -216,6 +216,13 @@ function loadDatabaseConfig(
         }
       : { host: 'localhost', port: 5432, database: 'plumbus', user: 'plumbus', password: '' };
 
+  const poolIdleTimeoutSec = env.DATABASE_POOL_IDLE_TIMEOUT_SEC
+    ? parseInt(env.DATABASE_POOL_IDLE_TIMEOUT_SEC, 10)
+    : undefined;
+  const poolConnectTimeoutSec = env.DATABASE_POOL_CONNECT_TIMEOUT_SEC
+    ? parseInt(env.DATABASE_POOL_CONNECT_TIMEOUT_SEC, 10)
+    : undefined;
+
   return {
     host: env.DATABASE_HOST ?? env.DB_HOST ?? env.PGHOST ?? defaults.host,
     port: parseInt(env.DATABASE_PORT ?? env.DB_PORT ?? env.PGPORT ?? String(defaults.port), 10),
@@ -229,12 +236,19 @@ function loadDatabaseConfig(
     // Maximum connections in the process's main postgres.js pool. Unset keeps the driver's
     // default of 10, which every process used before the setting was applied.
     poolSize: parseInt(env.DATABASE_POOL_SIZE ?? String(DEFAULT_DATABASE_POOL_SIZE), 10),
+    poolEnforce: env.DATABASE_POOL_ENFORCE === 'true',
     // Server-side session timeouts for the main pool; unset leaves the server's settings.
     ...(env.DATABASE_STATEMENT_TIMEOUT_MS !== undefined
       ? { statementTimeoutMs: Number(env.DATABASE_STATEMENT_TIMEOUT_MS) }
       : {}),
     ...(env.DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_MS !== undefined
       ? { idleInTransactionTimeoutMs: Number(env.DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_MS) }
+      : {}),
+    ...(poolIdleTimeoutSec !== undefined && Number.isFinite(poolIdleTimeoutSec)
+      ? { poolIdleTimeoutSec }
+      : {}),
+    ...(poolConnectTimeoutSec !== undefined && Number.isFinite(poolConnectTimeoutSec)
+      ? { poolConnectTimeoutSec }
       : {}),
   };
 }

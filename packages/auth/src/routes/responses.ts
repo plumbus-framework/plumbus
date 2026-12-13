@@ -1,3 +1,5 @@
+import { isAuthStoreCapacityError } from '../stores/errors.js';
+
 export const SECURITY_HEADERS = {
   'Cache-Control': 'no-store',
   'Referrer-Policy': 'no-referrer',
@@ -41,6 +43,7 @@ export function callbackReturnTo(error: unknown): string | undefined {
 
 export function mapCallbackError(error: unknown): string {
   if (!(error instanceof Error)) return 'login_failed';
+  if (isAuthStoreCapacityError(error)) return 'login_unavailable';
   switch (error.message) {
     case 'login_cancelled':
       return 'login_cancelled';

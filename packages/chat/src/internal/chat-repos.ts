@@ -11,15 +11,43 @@ export type ChatSessionRepo = {
     predicate: Partial<ChatSessionRow>,
     updates: Partial<ChatSessionRow>,
   ): Promise<ConditionalUpdateResult<ChatSessionRow>>;
-  findMany(query?: Partial<ChatSessionRow>): Promise<ChatSessionRow[]>;
+  findMany(
+    query?: Partial<ChatSessionRow>,
+    options?: {
+      orderBy?: string;
+      orderDir?: 'asc' | 'desc';
+      limit?: number;
+      dateFilters?: Record<string, { gte?: Date; lte?: Date; gt?: Date; lt?: Date }>;
+    },
+  ): Promise<ChatSessionRow[]>;
 };
+
+export type ChatTurnBudgetProjection = Pick<
+  ChatTurnRow,
+  'sessionId' | 'role' | 'tokensIn' | 'tokensOut' | 'costUsd' | 'recordedAt'
+>;
 
 export type ChatTurnRepo = {
   create(data: Omit<ChatTurnRow, 'id'> & { id?: string }): Promise<ChatTurnRow>;
   findMany(
     query?: Partial<ChatTurnRow>,
-    options?: { orderBy?: string; orderDir?: 'asc' | 'desc'; limit?: number },
+    options?: {
+      orderBy?: string;
+      orderDir?: 'asc' | 'desc';
+      limit?: number;
+      dateFilters?: Record<string, { gte?: Date; lte?: Date; gt?: Date; lt?: Date }>;
+    },
   ): Promise<ChatTurnRow[]>;
+  findManyFields?<K extends keyof ChatTurnRow>(
+    query: Partial<ChatTurnRow> | undefined,
+    fields: readonly K[],
+    options?: {
+      orderBy?: string;
+      orderDir?: 'asc' | 'desc';
+      limit?: number;
+      dateFilters?: Record<string, { gte?: Date; lte?: Date; gt?: Date; lt?: Date }>;
+    },
+  ): Promise<Pick<ChatTurnRow, K>[]>;
   count(query?: Partial<ChatTurnRow>): Promise<number>;
 };
 

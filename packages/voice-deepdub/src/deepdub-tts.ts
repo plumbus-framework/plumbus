@@ -307,7 +307,10 @@ class DeepdubTTSProvider implements TTSProvider {
     this.#resetClient();
   }
 
+  #clientGeneration = 0;
+
   #resetClient(): void {
+    this.#clientGeneration += 1;
     const client = this.#client;
     this.#client = undefined;
     this.#connectPromise = undefined;
@@ -398,17 +401,29 @@ class DeepdubTTSProvider implements TTSProvider {
     if (this.#connectPromise) {
       return this.#connectPromise;
     }
-    this.#connectPromise = (async () => {
+    const generation = ++this.#clientGeneration;
+    const connectPromise = (async () => {
       const factory = await resolveDeepdubClientFactory(this.credentials);
       const client = factory(this.credentials.apiKey ?? '', { protocol: 'websocket' });
       await client.connect();
+      if (generation !== this.#clientGeneration) {
+        try {
+          client.disconnect?.();
+        } catch {
+          // ignore disconnect errors on an aborted connect race
+        }
+        throw new PlumbusError(ErrorCode.Conflict, 'Deepdub TTS client reset during connect');
+      }
       this.#client = client;
       return client;
     })();
+    this.#connectPromise = connectPromise;
     try {
-      return await this.#connectPromise;
+      return await connectPromise;
     } catch (error) {
-      this.#connectPromise = undefined;
+      if (this.#connectPromise === connectPromise) {
+        this.#connectPromise = undefined;
+      }
       throw error;
     }
   }

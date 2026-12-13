@@ -17,6 +17,24 @@
 - **Vitest 5.0.4** test toolchain and the Node floor `^22.12.0 || ^24.0.0 || >=26.0.0` (was `>=20.6.0`), with package instructions and compatibility guidance refreshed for core 0.8 and agent wiring v21 (stable 0.3.0).
 - Runs on `@plumbus/core` 0.9.0-beta.0, which also carries the stable core 0.8.0 fixes (PLB-01..PLB-10: event delivery policy, Redis startup and claim/reclaim recovery, flow claim fencing, durable scheduler ticks and schedule definitions, retry deadlines and flow dead letters, durable job publication, configuration overrides and app config files) and core 0.8.1's background-loop fixes (scheduler poll, delayed-wake promoter).
 
+## 0.3.2 — 2026-12-13
+
+No required configuration or setup change; works with `@plumbus/payments` 0.3.2 and later.
+
+### Added
+
+- **Meter error reports (optional).** Stripe validates meter events asynchronously: `meterEvents.create` succeeds for a deleted customer, and the failure arrives later in `v1.billing.meter.error_report_triggered`. The adapter now treats that thin event as relevant and platform-wide (no tenant). It resolves the full event and the meter (a key that cannot read the meter still gets the samples), then returns a `usage_rejected` change with each sample's identifier, error code, message, and, for `meter_event_customer_not_found`, the `cus_…` id when Stripe's message contains one. `@plumbus/payments` turns this into `payments.usage.rejected`. `STRIPE_METER_EVENTS` and `isStripeMeterEvent` are exported.
+- **Subscribing is opt-in by re-running `webhooks setup`.** With `billing.meters` configured, setup adds the event to the existing thin destination `plumbus-payments-accounts` when the app has sellers (it keeps its signing secret, so `STRIPE_WEBHOOK_SECRETS` does not change). A platform without sellers has no thin destination; setup creates `plumbus-payments-meters`, whose new secret must be added.
+- **`doctor --live` never fails on it.** A missing subscription is `info` (`stripe_meter_error_reports_off`). Once `plumbus-payments-meters` exists, problems with it (disabled, wrong URL, missing secret) are warnings. With `@plumbus/payments` 0.3.2, which cannot process the report, doctor says so as `info` (`stripe_meter_error_reports_unsupported`) and setup does not subscribe; a report that still arrives is recorded as ignored (`unknown_platform_object`).
+
+## 0.3.1 — 2026-12-11
+
+Memory-safety fix for Stripe Billing Portal configuration caching. No peer range changes.
+
+### Fixed
+
+- **Bounded `portalConfigurations` cache.** Replaced unbounded in-memory cache with a bounded LRU+TTL cache to prevent memory growth across multi-tenant/seller accounts.
+
 ## 0.3.0 — Stabilization compatibility family
 
 - Upgrade the framework test toolchain to **Vitest 5.0.4** and require Node 22.12+ on the 22.x line, Node 24.x, or Node 26+.

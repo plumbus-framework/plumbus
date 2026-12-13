@@ -29,6 +29,8 @@ export const outboxTable = pgTable(
     // The retention sweep's scan of dispatched rows (`frameworkRetention.eventOutbox`). The
     // predicate is a literal, as the sweep's is, so the planner can prove the query implies it.
     index('event_outbox_dispatched_idx').on(table.dispatchedAt).where(sql`status = 'dispatched'`),
+    index('event_outbox_status_occurred_at_idx').on(table.status, table.occurredAt),
+    index('event_outbox_status_dispatched_at_idx').on(table.status, table.dispatchedAt),
   ],
 );
 
@@ -45,6 +47,11 @@ export const idempotencyTable = pgTable(
     processedAt: timestamp('processed_at', { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [
+    // NOTE (0.9.0 / beta): Replace this non-unique index with a UNIQUE index on
+    // (event_id, consumer_id) paired with a deduplicating migration (`DELETE` duplicate
+    // pairs before `CREATE UNIQUE INDEX`) and switch `markProcessed()` to
+    // `.onConflictDoNothing({ target: [eventId, consumerId] })`. Deferred from 0.8.x
+    // because adding a unique constraint + ON CONFLICT target requires a DB migration.
     index('event_idempotency_event_consumer_idx').on(table.eventId, table.consumerId),
     // The retention sweep's scan by age (`frameworkRetention.eventIdempotency`).
     index('event_idempotency_processed_idx').on(table.processedAt),

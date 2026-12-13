@@ -81,6 +81,7 @@ export const flowExecutionsTable = pgTable(
       table.updatedAt.desc().nullsFirst(),
       table.id.desc().nullsFirst(),
     ),
+    index('flow_exec_waiting_event_idx').on(table.status, table.waitingForEvent),
   ],
 );
 

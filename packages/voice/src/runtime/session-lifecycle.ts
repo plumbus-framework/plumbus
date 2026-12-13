@@ -26,29 +26,33 @@ export function createVoiceSessionLifecycle(
     },
     start() {
       if (timer) return;
+      const hasIdleTimeout =
+        config.idleTimeoutSeconds !== undefined && config.idleTimeoutSeconds > 0;
+      const hasMaxDuration =
+        config.maxSessionDurationSeconds !== undefined && config.maxSessionDurationSeconds > 0;
+      if (!hasIdleTimeout && !hasMaxDuration) return;
       startedAt = Date.now();
       lastActivity = startedAt;
       timer = setInterval(() => {
         const now = Date.now();
         if (
           !idleTriggered &&
-          config.idleTimeoutSeconds !== undefined &&
-          config.idleTimeoutSeconds > 0 &&
-          now - lastActivity >= config.idleTimeoutSeconds * 1000
+          hasIdleTimeout &&
+          now - lastActivity >= (config.idleTimeoutSeconds as number) * 1000
         ) {
           idleTriggered = true;
-          void config.onIdleTimeout?.();
+          void Promise.resolve(config.onIdleTimeout?.()).catch(() => {});
         }
         if (
           !durationTriggered &&
-          config.maxSessionDurationSeconds !== undefined &&
-          config.maxSessionDurationSeconds > 0 &&
-          now - startedAt >= config.maxSessionDurationSeconds * 1000
+          hasMaxDuration &&
+          now - startedAt >= (config.maxSessionDurationSeconds as number) * 1000
         ) {
           durationTriggered = true;
-          void config.onMaxDuration?.();
+          void Promise.resolve(config.onMaxDuration?.()).catch(() => {});
         }
       }, 250);
+      timer.unref?.();
     },
     stop() {
       if (timer) {
