@@ -3,6 +3,7 @@ import type { z } from 'zod';
 import {
   IdempotencyAbortedError,
   IdempotencyConflictError,
+  IdempotencyPayloadError,
   isPlumbusError,
   UnauthorizedError,
 } from '../errors/index.js';
@@ -13,6 +14,7 @@ import {
   type IdempotencyRecord,
   type IdempotencyStore,
   isAnonymousIdempotencyPrincipal,
+  legacyIdempotencyPayloadHash,
   parseIdempotencyTtl,
   principalsMatch,
 } from '../idempotency/index.js';
@@ -57,6 +59,42 @@ export type IdempotentCapabilityResult<T = unknown> =
 export function capabilityIdempotencyTtlMs(capability: CapabilityContract): number | undefined {
   const ttl = capability.idempotency?.ttl;
   return ttl === undefined ? undefined : parseIdempotencyTtl(ttl);
+}
+
+/**
+ * Environment variable choosing the payload hash written to the store: `v1` writes the
+ * hash of core 0.8.9 and earlier, for a rolling upgrade in which instances not yet upgraded
+ * share the store; anything else (the default) writes `v2`. Both versions are always read.
+ */
+export const IDEMPOTENCY_HASH_VERSION_ENV = 'PLUMBUS_IDEMPOTENCY_HASH_VERSION';
+
+function writesLegacyHash(): boolean {
+  return process.env[IDEMPOTENCY_HASH_VERSION_ENV]?.trim().toLowerCase() === 'v1';
+}
+
+/** Stores already warned about (one warning each per process, not per call). */
+const legacyMatchWarned = new WeakSet<IdempotencyStore>();
+const legacyWriteWarned = new WeakSet<IdempotencyStore>();
+
+function warnOnce(
+  warned: WeakSet<IdempotencyStore>,
+  store: IdempotencyStore,
+  ctx: ExecutionContext,
+  message: string,
+  meta: Record<string, unknown>,
+): void {
+  if (warned.has(store)) return;
+  warned.add(store);
+  ctx.logger.warn(message, meta);
+}
+
+/** The other version's hash of the same input, or `undefined` when it cannot be computed. */
+function alternateHash(data: unknown, legacyPrimary: boolean): string | undefined {
+  try {
+    return legacyPrimary ? hashIdempotencyPayload(data) : legacyIdempotencyPayloadHash(data);
+  } catch {
+    return undefined;
+  }
 }
 
 function failure(error: ExecutionFailure['error']): ExecutionFailure {
@@ -137,14 +175,25 @@ export async function runIdempotent<T>(
   }
 
   const storeKey = buildIdempotencyStoreKey(canonicalName, principal, key);
+  // Version 2 is written by default. Version 1 is written only when the operator opts in for
+  // a rolling upgrade (instances still on core 0.8.9 or earlier only recognise version 1).
+  const legacyPrimary = writesLegacyHash();
   let payloadHash: string;
   try {
-    payloadHash = hashIdempotencyPayload(hashed.data);
+    payloadHash = legacyPrimary
+      ? legacyIdempotencyPayloadHash(hashed.data)
+      : hashIdempotencyPayload(hashed.data);
   } catch (err) {
+    // Fail closed: an input the hash cannot encode faithfully never runs and never touches
+    // the store, so two different inputs can never share a stored result.
+    if (err instanceof IdempotencyPayloadError) {
+      return failure(
+        new IdempotencyPayloadError(err.reason, { ...err.metadata, capability: canonicalName }),
+      );
+    }
     return failure(
       ctx.errors.validation('Input cannot be hashed for idempotency', {
         capability: canonicalName,
-        reason: err instanceof Error ? err.message : String(err),
       }),
     );
   }
@@ -215,12 +264,41 @@ export async function runIdempotent<T>(
       ...(ttlMs !== undefined ? { ttlMs } : {}),
       ...(claimTransaction !== undefined ? { transaction: claimTransaction } : {}),
     };
-    claim = await store.claim(
-      storeKey,
-      payloadHash,
-      principal,
-      Object.keys(claimOptions).length > 0 ? claimOptions : undefined,
-    );
+    const claimArgs = Object.keys(claimOptions).length > 0 ? claimOptions : undefined;
+    claim = await store.claim(storeKey, payloadHash, principal, claimArgs);
+    if (legacyPrimary) {
+      warnOnce(
+        legacyWriteWarned,
+        store,
+        ctx,
+        `[plumbus:idempotency] ${IDEMPOTENCY_HASH_VERSION_ENV}=v1 writes the version 1 payload hash, which merges some different inputs. Remove it once no instance sharing the store runs core 0.8.9 or earlier.`,
+        { capability: canonicalName },
+      );
+    }
+    if (claim.status === 'conflict' && claim.reason === 'payload') {
+      // The stored claim or record may hold the other version's hash of this same input: a
+      // record written before the upgrade (bare hex, version 1) or, with the variable set to
+      // v1, by an upgraded instance. Hashes of different versions never compare equal
+      // (version 2 is domain-separated; both are 64 hex chars), so a second claim with the
+      // other version only matches a row of that version — it never lets a version 2 row of
+      // another input through.
+      const alternate = alternateHash(hashed.data, legacyPrimary);
+      if (alternate !== undefined) {
+        const retried = await store.claim(storeKey, alternate, principal, claimArgs);
+        if (retried.status !== 'conflict') {
+          claim = retried;
+          if (!legacyPrimary) {
+            warnOnce(
+              legacyMatchWarned,
+              store,
+              ctx,
+              '[plumbus:idempotency] Matched an idempotency record stored with the version 1 payload hash (core 0.8.9 or earlier); such records are accepted until they expire.',
+              { capability: canonicalName },
+            );
+          }
+        }
+      }
+    }
   } catch (err) {
     release({ status: 'released' });
     throw err;

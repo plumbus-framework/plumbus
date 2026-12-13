@@ -13,13 +13,13 @@ export interface TTSFetchResponse {
 
 export interface TTSReader {
   read(): Promise<{ done: boolean; value?: Uint8Array }>;
-  cancel?(reason?: unknown): Promise<unknown> | void;
+  cancel?(reason?: unknown): unknown;
   releaseLock?(): void;
 }
 
 export interface TTSResponseBody {
   getReader?(): TTSReader;
-  cancel?(reason?: unknown): Promise<unknown> | void;
+  cancel?(reason?: unknown): unknown;
   [Symbol.asyncIterator]?(): AsyncIterator<Uint8Array>;
 }
 

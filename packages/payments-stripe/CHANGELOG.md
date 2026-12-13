@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.2 — 2026-12-13
+
+No required configuration or setup change; works with `@plumbus/payments` 0.3.2 and later.
+
+### Added
+
+- **Meter error reports (optional).** Stripe validates meter events asynchronously: `meterEvents.create` succeeds for a deleted customer, and the failure arrives later in `v1.billing.meter.error_report_triggered`. The adapter now treats that thin event as relevant and platform-wide (no tenant). It resolves the full event and the meter (a key that cannot read the meter still gets the samples), then returns a `usage_rejected` change with each sample's identifier, error code, message, and, for `meter_event_customer_not_found`, the `cus_…` id when Stripe's message contains one. `@plumbus/payments` turns this into `payments.usage.rejected`. `STRIPE_METER_EVENTS` and `isStripeMeterEvent` are exported.
+- **Subscribing is opt-in by re-running `webhooks setup`.** With `billing.meters` configured, setup adds the event to the existing thin destination `plumbus-payments-accounts` when the app has sellers (it keeps its signing secret, so `STRIPE_WEBHOOK_SECRETS` does not change). A platform without sellers has no thin destination; setup creates `plumbus-payments-meters`, whose new secret must be added.
+- **`doctor --live` never fails on it.** A missing subscription is `info` (`stripe_meter_error_reports_off`). Once `plumbus-payments-meters` exists, problems with it (disabled, wrong URL, missing secret) are warnings. With `@plumbus/payments` 0.3.2, which cannot process the report, doctor says so as `info` (`stripe_meter_error_reports_unsupported`) and setup does not subscribe; a report that still arrives is recorded as ignored (`unknown_platform_object`).
+
 ## 0.3.1 — 2026-12-11
 
 Memory-safety fix for Stripe Billing Portal configuration caching. No peer range changes.

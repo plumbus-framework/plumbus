@@ -1,11 +1,14 @@
 # Stripe webhooks for @plumbus/payments
 
-One route (`POST /payments/webhooks/stripe`) receives two Stripe **event destinations**:
+One route (`POST /payments/webhooks/stripe`) receives up to three Stripe **event destinations**:
 
 | Destination | Payload | `events_from` | Events |
 |---|---|---|---|
 | `plumbus-payments-sellers` | snapshot, version `2026-08-26.dahlia` | `@self` (your platform) and `@accounts` (connected accounts) | `STRIPE_SNAPSHOT_EVENTS`: checkout.session.*, payment_intent.*, refund.*, charge.refunded, charge.refund.updated, charge.dispute.*, payment_method.*, customer.subscription.*, invoice.*, transfer.*, payout.*, entitlements.active_entitlement_summary.updated |
 | `plumbus-payments-accounts` | thin | `@self` | `STRIPE_THIN_EVENTS`: v2.core.account.created/updated/closed and `[requirements]`, `[configuration.merchant]`, `[configuration.recipient]`, `[defaults]`, `[identity]` updates |
+| `plumbus-payments-meters` | thin | `@self` | `STRIPE_METER_EVENTS`: v1.billing.meter.error_report_triggered. Optional; only for a platform without sellers that bills usage meters. With sellers, `webhooks setup` adds this event to `plumbus-payments-accounts` (same signing secret). |
+
+Stripe checks meter events after accepting them, so usage for a deleted customer is lost silently unless the app receives the meter error report. Receiving it is optional: `doctor --live` reports a missing subscription as `info` only. It becomes the platform-level `payments.usage.rejected` event. Reconcile with `aiUsageBridge(...).resubmit(record, db)`, as described in `docs/payments/billing.md`.
 
 Events from your platform's own account (destination and platform charges, transfers, your plans) carry no seller account. The adapter reads routing hints from the event's object — the `plumbus_tenant_id` metadata this package stamps on every Stripe object, the customer, payment, or subscription — so the route can find the tenant.
 

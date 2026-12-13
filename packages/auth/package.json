@@ -1,6 +1,6 @@
 {
   "name": "@plumbus/auth",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "Plumbus OIDC relying-party runtime \u2014 hosted login, opaque server sessions, CSRF, and protected stores.",
   "type": "module",
   "main": "./dist/index.js",
@@ -69,10 +69,10 @@
   },
   "devDependencies": {
     "@plumbus/core": "workspace:*",
-    "drizzle-orm": "^0.45.1",
+    "drizzle-orm": "^0.45.2",
     "fastify": "^5.0.0",
     "postgres": "^3.4.8",
-    "tsx": "^4.21.0",
+    "tsx": "^4.23.16",
     "vitest": "5.0.5"
   },
   "license": "MIT"

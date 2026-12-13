@@ -1,6 +1,10 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
-import { IdempotencyAbortedError, IdempotencyInProgressError } from '../../errors/index.js';
+import {
+  IdempotencyAbortedError,
+  IdempotencyInProgressError,
+  IdempotencyPayloadError,
+} from '../../errors/index.js';
 import {
   buildIdempotencyStoreKey,
   canonicalIdempotencyJson,
@@ -9,10 +13,12 @@ import {
   decodeIdempotencyResult,
   encodeIdempotencyResult,
   hashIdempotencyPayload,
+  IDEMPOTENCY_PAYLOAD_HASH_VERSION,
   idempotencyEntity,
   idempotencyKeysTable,
   idempotencyStoreKeyCapability,
   isInMemoryIdempotencyStore,
+  legacyIdempotencyPayloadHash,
   parseIdempotencyTtl,
   sweepExpiredIdempotencyKeys,
 } from '../index.js';
@@ -20,76 +26,523 @@ import { getTableName } from 'drizzle-orm';
 import { collectSchemas } from '../../data/index.js';
 
 describe('hashIdempotencyPayload', () => {
-  it('returns the SHA-256 hex of the canonical JSON, independent of key order', () => {
-    const a = hashIdempotencyPayload({ b: 2, a: { d: 1, c: [3, { f: 1, e: 2 }] } });
-    const b = hashIdempotencyPayload({ a: { c: [3, { e: 2, f: 1 }], d: 1 }, b: 2 });
+  const hash = hashIdempotencyPayload;
+
+  it('returns exactly 64 lowercase hex chars (no prefix): SHA-256 of domain tag + NUL + canonical encoding, independent of key order', () => {
+    const a = hash({ b: 2, a: { d: 1, c: [3, { f: 1, e: 2 }] } });
+    const b = hash({ a: { c: [3, { e: 2, f: 1 }], d: 1 }, b: 2 });
     expect(a).toBe(b);
     expect(a).toMatch(/^[0-9a-f]{64}$/);
+    expect(a).toHaveLength(64);
+    // The scheme version, not a prefix.
+    expect(IDEMPOTENCY_PAYLOAD_HASH_VERSION).toBe('v2');
+    expect(a.startsWith('v2')).toBe(false);
+    const json = canonicalIdempotencyJson({ b: 1, a: 2 });
+    expect(json).toBe('["obj",["a",["num","2"]],["b",["num","1"]]]');
     expect(a).toBe(
-      createHash('sha256').update('{"a":{"c":[3,{"e":2,"f":1}],"d":1},"b":2}').digest('hex'),
+      createHash('sha256')
+        .update(
+          `plumbus.idempotency.payload.v2\0${canonicalIdempotencyJson({ a: { c: [3, { e: 2, f: 1 }], d: 1 }, b: 2 })}`,
+        )
+        .digest('hex'),
     );
-    expect(canonicalIdempotencyJson({ b: 1, a: 2 })).toBe('{"a":2,"b":1}');
+    // Not the undomained hash of the same encoding.
+    expect(a).not.toBe(
+      createHash('sha256')
+        .update(canonicalIdempotencyJson({ a: { c: [3, { e: 2, f: 1 }], d: 1 }, b: 2 }))
+        .digest('hex'),
+    );
+  });
+
+  it('fits a fixed-width char(64) payload-hash column for every kind of input', () => {
+    for (const input of [undefined, null, '', 0, -0, 1n, [], {}, new Map(), 'x'.repeat(10_000)]) {
+      expect(hash(input)).toMatch(/^[0-9a-f]{64}$/);
+    }
+  });
+
+  it('never equals a version 1 (bare hex of plain canonical JSON) hash', () => {
+    for (const input of [{ amount: 1 }, {}, [], null, 'x', 0, undefined, { a: undefined }]) {
+      const v1 = legacyIdempotencyPayloadHash(input);
+      expect(v1).toMatch(/^[0-9a-f]{64}$/);
+      expect(hash(input)).not.toBe(v1);
+    }
+    const v1 = createHash('sha256').update('{"amount":1}').digest('hex');
+    expect(hash({ amount: 1 })).not.toBe(v1);
   });
 
   it('distinguishes different inputs', () => {
-    expect(hashIdempotencyPayload({ amount: 1 })).not.toBe(hashIdempotencyPayload({ amount: 2 }));
-    expect(hashIdempotencyPayload(undefined)).toBe(hashIdempotencyPayload(undefined));
+    expect(hash({ amount: 1 })).not.toBe(hash({ amount: 2 }));
+    expect(hash(undefined)).toBe(hash(undefined));
+  });
+
+  it('keeps undefined-valued keys distinct from absent keys', () => {
+    expect(hash({ value: undefined })).not.toBe(hash({}));
+    expect(hash({ a: 1, value: undefined })).not.toBe(hash({ a: 1 }));
+    expect(hash({ value: undefined })).not.toBe(hash({ value: null }));
+  });
+
+  it('keeps undefined, null and holes in arrays apart', () => {
+    const holey: unknown[] = [];
+    holey.length = 1;
+    const variants = [[undefined], [null], holey, [], ['null'], [0], [false]];
+    const hashes = new Set(variants.map((v) => hash(v)));
+    expect(hashes.size).toBe(variants.length);
+  });
+
+  it('keeps top-level primitives of different types apart', () => {
+    const variants: unknown[] = [
+      undefined,
+      null,
+      'undefined',
+      'null',
+      0,
+      '0',
+      0n,
+      false,
+      'false',
+      Number.NaN,
+      'NaN',
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      '',
+      [],
+      {},
+      new Map(),
+      new Set(),
+      new Date(0),
+    ];
+    expect(new Set(variants.map((v) => hash(v))).size).toBe(variants.length);
+  });
+
+  it('treats -0 as 0 (JSON transports cannot carry -0) and other numbers exactly', () => {
+    expect(hash(-0)).toBe(hash(0));
+    expect(hash({ n: -0 })).toBe(hash({ n: 0 }));
+    expect(hash(0.1 + 0.2)).not.toBe(hash(0.3));
+    expect(hash(1)).not.toBe(hash(1.0000000000000002));
+    expect(hash(Number.NaN)).toBe(hash(Number.NaN));
+  });
+
+  it('does not let strings mimic encoded structure', () => {
+    expect(hash(['a', 'b'])).not.toBe(hash(['a,b']));
+    expect(hash({ a: 'b' })).not.toBe(hash({ 'a"': 'b' }));
+    expect(hash('["num","1"]')).not.toBe(hash(1));
+    expect(hash({ $bigint: '10' })).not.toBe(hash(10n));
+    expect(hash({ $date: '2026-01-01T00:00:00.000Z' })).not.toBe(
+      hash(new Date('2026-01-01T00:00:00Z')),
+    );
   });
 
   it('hashes Dates by their instant: different dates differ, the same date matches', () => {
-    const jan = hashIdempotencyPayload({ at: new Date('2026-01-01T00:00:00Z') });
-    expect(jan).toBe(hashIdempotencyPayload({ at: new Date('2026-01-01T00:00:00Z') }));
-    expect(jan).not.toBe(hashIdempotencyPayload({ at: new Date('2026-06-01T00:00:00Z') }));
-    expect(canonicalIdempotencyJson({ at: new Date('2026-01-01T00:00:00Z') })).toBe(
-      '{"at":{"$date":"2026-01-01T00:00:00.000Z"}}',
-    );
-    expect(canonicalIdempotencyJson(new Date(Number.NaN))).toBe('{"$date":null}');
+    const jan = hash({ at: new Date('2026-01-01T00:00:00Z') });
+    expect(jan).toBe(hash({ at: new Date('2026-01-01T00:00:00Z') }));
+    expect(jan).not.toBe(hash({ at: new Date('2026-06-01T00:00:00Z') }));
+    expect(hash(new Date(Number.NaN))).toBe(hash(new Date(Number.NaN)));
+    expect(hash(new Date(Number.NaN))).not.toBe(hash(new Date(0)));
+    expect(hash(new Date('2026-01-01T00:00:00Z'))).not.toBe(hash('2026-01-01T00:00:00.000Z'));
+    expect(hash(new Date(5))).not.toBe(hash(5));
   });
 
-  it('hashes bigints without throwing and never collides tagged values with plain data', () => {
-    expect(() => hashIdempotencyPayload({ cents: 10n })).not.toThrow();
-    expect(hashIdempotencyPayload({ cents: 10n })).not.toBe(hashIdempotencyPayload({ cents: 11n }));
-    expect(hashIdempotencyPayload({ cents: 10n })).not.toBe(
-      hashIdempotencyPayload({ cents: '10' }),
-    );
-    expect(hashIdempotencyPayload({ cents: 10n })).not.toBe(
-      hashIdempotencyPayload({ cents: { $bigint: '10' } }),
-    );
-    expect(hashIdempotencyPayload(new Date('2026-01-01T00:00:00Z'))).not.toBe(
-      hashIdempotencyPayload('2026-01-01T00:00:00.000Z'),
-    );
-    expect(hashIdempotencyPayload(new Date('2026-01-01T00:00:00Z'))).not.toBe(
-      hashIdempotencyPayload({ $date: '2026-01-01T00:00:00.000Z' }),
-    );
+  it('hashes bigints distinctly from numbers and strings', () => {
+    expect(hash({ cents: 10n })).not.toBe(hash({ cents: 11n }));
+    expect(hash({ cents: 10n })).not.toBe(hash({ cents: '10' }));
+    expect(hash({ cents: 10n })).not.toBe(hash({ cents: 10 }));
   });
 
-  it('hashes Map and Set by sorted entries and non-finite numbers distinctly', () => {
+  it('hashes Map and Set by sorted entries', () => {
     expect(
-      hashIdempotencyPayload(
+      hash(
         new Map([
           ['a', 1],
           ['b', 2],
         ]),
       ),
     ).toBe(
-      hashIdempotencyPayload(
+      hash(
         new Map([
           ['b', 2],
           ['a', 1],
         ]),
       ),
     );
-    expect(hashIdempotencyPayload(new Set([1, 2]))).toBe(hashIdempotencyPayload(new Set([2, 1])));
-    expect(hashIdempotencyPayload(new Set([1]))).not.toBe(hashIdempotencyPayload(new Set([2])));
-    expect(hashIdempotencyPayload(Number.NaN)).not.toBe(hashIdempotencyPayload(null));
+    expect(hash(new Map([['a', 1]]))).not.toBe(hash({ a: 1 }));
+    expect(hash(new Map([[1, 'x']]))).not.toBe(hash(new Map([['1', 'x']])));
+    expect(hash(new Set([1, 2]))).toBe(hash(new Set([2, 1])));
+    expect(hash(new Set([1]))).not.toBe(hash(new Set([2])));
+    expect(hash(new Set([1]))).not.toBe(hash([1]));
   });
 
-  it('throws a TypeError on circular references instead of overflowing the stack', () => {
+  it('accepts null-prototype objects like plain objects', () => {
+    const bare = Object.assign(Object.create(null) as Record<string, unknown>, { a: 1 });
+    expect(hash(bare)).toBe(hash({ a: 1 }));
+  });
+
+  it('never refuses a function, symbol, boxed primitive, class instance or symbol key', () => {
+    // Core 0.8.9 and earlier accepted all of these (JSON-like): refusing them now would turn
+    // a working idempotent call into a 400 after an upgrade.
+    const values: unknown[] = [
+      () => 1,
+      Symbol('s'),
+      [() => 1],
+      { f: () => 1 },
+      new (class Money {})(),
+      new (class Odd {
+        toJSON = 1;
+      })(),
+      new String('x'),
+      new Number(1),
+      new WeakMap(),
+      Promise.resolve(1),
+      new (class Fn {
+        toJSON = () => () => 1;
+      })(),
+      { [Symbol('k')]: 1 },
+      { toJSON: () => 'x' },
+      new Blob(['abc']),
+    ];
+    for (const value of values) {
+      expect(() => hash(value)).not.toThrow();
+      expect(hash(value)).toBe(hash(value));
+    }
+  });
+
+  it('tags functions and symbols so they no longer hash like undefined or null', () => {
+    expect(canonicalIdempotencyJson(() => 1)).toBe('["fn"]');
+    expect(canonicalIdempotencyJson(Symbol('s'))).toBe('["sym","s"]');
+    const variants: unknown[] = [
+      { v: () => 1 },
+      { v: Symbol('s') },
+      { v: Symbol('t') },
+      { v: undefined },
+      { v: null },
+      {},
+      [() => 1],
+      [undefined],
+      [null],
+    ];
+    expect(new Set(variants.map((v) => hash(v))).size).toBe(variants.length);
+    // A function's code is not hashed: two functions are the same input.
+    expect(hash({ v: () => 1 })).toBe(hash({ v: () => 2 }));
+  });
+
+  it('hashes boxed primitives by type and value, apart from the primitive', () => {
+    expect(canonicalIdempotencyJson(new String('x'))).toBe('["boxed","String",["str","x"]]');
+    const variants: unknown[] = [
+      new String('x'),
+      'x',
+      new String('y'),
+      new Number(1),
+      1,
+      new Boolean(false),
+      false,
+      Object(1n),
+      1n,
+    ];
+    expect(new Set(variants.map((v) => hash(v))).size).toBe(variants.length);
+    expect(hash(new Number(1))).toBe(hash(new Number(1)));
+  });
+
+  it('hashes class instances without toJSON by constructor name and own properties', () => {
+    class Money {
+      constructor(
+        readonly amount: number,
+        readonly currency: string,
+      ) {}
+    }
+    class Price {
+      constructor(
+        readonly amount: number,
+        readonly currency: string,
+      ) {}
+    }
+    expect(canonicalIdempotencyJson(new Money(1, 'EUR'))).toBe(
+      '["instance","Money",["amount",["num","1"]],["currency",["str","EUR"]]]',
+    );
+    expect(hash(new Money(1, 'EUR'))).toBe(hash(new Money(1, 'EUR')));
+    expect(hash(new Money(1, 'EUR'))).not.toBe(hash(new Money(2, 'EUR')));
+    expect(hash(new Money(1, 'EUR'))).not.toBe(hash(new Price(1, 'EUR')));
+    expect(hash(new Money(1, 'EUR'))).not.toBe(hash({ amount: 1, currency: 'EUR' }));
+  });
+
+  it('documented residual: state outside own enumerable properties is not hashed', () => {
+    class Secret {
+      readonly #value: string;
+      constructor(value: string) {
+        this.#value = value;
+      }
+      get value(): string {
+        return this.#value;
+      }
+    }
+    // As in version 1: instances differing only in private state share a hash.
+    expect(hash(new Secret('a'))).toBe(hash(new Secret('b')));
+  });
+
+  it('hashes enumerable symbol keys after string keys, without changing other objects', () => {
+    const k = Symbol('k');
+    expect(canonicalIdempotencyJson({ a: 1, [k]: 2 })).toBe(
+      '["obj",["a",["num","1"]],["symkeys",["sym","k",["num","2"]]]]',
+    );
+    expect(hash({ a: 1, [k]: 2 })).not.toBe(hash({ a: 1 }));
+    expect(hash({ a: 1, [k]: 2 })).not.toBe(hash({ a: 1, [k]: 3 }));
+    expect(hash({ [Symbol('k')]: 1 })).not.toBe(hash({ symkeys: Symbol('k') }));
+    expect(hash({ [Symbol('k')]: 1 })).not.toBe(hash({ k: 1 }));
+    const hidden = {};
+    Object.defineProperty(hidden, Symbol('h'), { value: 1, enumerable: false });
+    expect(hash(hidden)).toBe(hash({}));
+  });
+
+  it('rejects a toJSON that throws (version 1 refused it too)', () => {
+    class Broken {
+      toJSON(): never {
+        throw new Error('nope');
+      }
+    }
+    let error: unknown;
+    try {
+      hash({ value: new Broken() });
+    } catch (err) {
+      error = err;
+    }
+    expect(error).toBeInstanceOf(IdempotencyPayloadError);
+    expect((error as IdempotencyPayloadError).reason).toBe('unsupported_type');
+    expect((error as IdempotencyPayloadError).metadata).toMatchObject({
+      path: '$["value"]',
+      type: 'Broken',
+    });
+    expect(() => legacyIdempotencyPayloadHash({ value: new Broken() })).toThrow();
+  });
+
+  describe('binary data', () => {
+    it('hashes ArrayBuffer, typed arrays, Buffer and DataView by type and bytes', () => {
+      expect(canonicalIdempotencyJson(new Uint8Array([1, 2, 255]))).toBe(
+        '["bytes","Uint8Array","AQL/"]',
+      );
+      expect(canonicalIdempotencyJson(Buffer.from([1, 2, 255]))).toBe('["bytes","Buffer","AQL/"]');
+      expect(canonicalIdempotencyJson(new Uint8Array([1, 2]).buffer)).toBe(
+        '["bytes","ArrayBuffer","AQI="]',
+      );
+      expect(canonicalIdempotencyJson(new DataView(new Uint8Array([7]).buffer))).toBe(
+        '["bytes","DataView","Bw=="]',
+      );
+      expect(hash({ data: new Uint8Array([1, 2]) })).toBe(hash({ data: new Uint8Array([1, 2]) }));
+      expect(hash(new Float64Array([1.5]))).toBe(hash(new Float64Array([1.5])));
+      expect(hash(new Float64Array([1.5]))).not.toBe(hash(new Float64Array([2.5])));
+    });
+
+    it('keeps Uint8Array, Buffer, other views, ArrayBuffer and arrays of numbers apart', () => {
+      const variants: unknown[] = [
+        new Uint8Array([1, 2]),
+        Buffer.from([1, 2]),
+        new Int8Array([1, 2]),
+        new Uint8ClampedArray([1, 2]),
+        new Uint8Array([1, 2]).buffer,
+        new DataView(new Uint8Array([1, 2]).buffer),
+        [1, 2],
+        { 0: 1, 1: 2 },
+        'AQI=',
+        new Uint8Array([1, 3]),
+        new Uint8Array([1, 2, 0]),
+        new Uint8Array([]),
+      ];
+      expect(new Set(variants.map((v) => hash(v))).size).toBe(variants.length);
+    });
+
+    it('hashes only the bytes a view covers, not the rest of its buffer', () => {
+      const backing = new Uint8Array([9, 1, 2, 9]);
+      expect(hash(new Uint8Array(backing.buffer, 1, 2))).toBe(hash(new Uint8Array([1, 2])));
+      expect(hash(Buffer.from(backing.buffer, 1, 2))).toBe(hash(Buffer.from([1, 2])));
+    });
+  });
+
+  it('hashes URLs by href, distinct from the same string', () => {
+    expect(canonicalIdempotencyJson(new URL('https://example.com/a?b=1'))).toBe(
+      '["url","https://example.com/a?b=1"]',
+    );
+    expect(hash(new URL('https://EXAMPLE.com/a'))).toBe(hash(new URL('https://example.com/a')));
+    expect(hash(new URL('https://example.com/a'))).not.toBe(hash(new URL('https://example.com/b')));
+    expect(hash(new URL('https://example.com/'))).not.toBe(hash('https://example.com/'));
+  });
+
+  it('hashes RegExps by source and flags', () => {
+    expect(canonicalIdempotencyJson(/a+b/gi)).toBe('["regexp","a+b","gi"]');
+    expect(hash(/a/g)).toBe(hash(/a/g));
+    expect(hash(/a/g)).not.toBe(hash(/a/i));
+    expect(hash(/a/)).not.toBe(hash(/b/));
+    expect(hash(/a/)).not.toBe(hash('/a/'));
+    const moved = /a/g;
+    moved.lastIndex = 3;
+    expect(hash(moved)).toBe(hash(/a/g));
+  });
+
+  describe('objects with toJSON', () => {
+    class Decimal {
+      readonly #digits: string;
+      constructor(digits: string) {
+        this.#digits = digits;
+      }
+      toJSON(): string {
+        return this.#digits;
+      }
+    }
+    class OtherDecimal {
+      constructor(readonly digits: string) {}
+      toJSON(): string {
+        return this.digits;
+      }
+    }
+
+    it('hashes them by constructor name and toJSON() result', () => {
+      expect(canonicalIdempotencyJson(new Decimal('1.50'))).toBe(
+        '["tojson","Decimal",["str","1.50"]]',
+      );
+      expect(hash({ amount: new Decimal('1.5') })).toBe(hash({ amount: new Decimal('1.5') }));
+      expect(hash(new Decimal('1.5'))).not.toBe(hash(new Decimal('1.6')));
+    });
+
+    it('keeps them apart from their toJSON value and from other classes', () => {
+      expect(hash(new Decimal('1.5'))).not.toBe(hash('1.5'));
+      expect(hash(new Decimal('1.5'))).not.toBe(hash(new OtherDecimal('1.5')));
+      expect(hash(new Decimal('1.5'))).not.toBe(hash({ $tojson: '1.5' }));
+    });
+
+    it('uses an inherited toJSON and encodes a structured toJSON result', () => {
+      class Base {
+        toJSON(): unknown {
+          return { kind: 'base', at: new Date(0) };
+        }
+      }
+      class Child extends Base {}
+      expect(canonicalIdempotencyJson(new Child())).toBe(
+        '["tojson","Child",["obj",["at",["date","0"]],["kind",["str","base"]]]]',
+      );
+    });
+
+    it('rejects a toJSON that returns itself as circular', () => {
+      class Self {
+        toJSON(): unknown {
+          return this;
+        }
+      }
+      expect(() => hash(new Self())).toThrow(
+        expect.objectContaining({ reason: 'circular', name: 'IdempotencyPayloadError' }),
+      );
+    });
+
+    it('accepts a finite toJSON chain deeper than 16 (version 1 hashed it)', () => {
+      class Link {
+        constructor(private readonly next: Link | undefined) {}
+        toJSON(): unknown {
+          return this.next ?? 'end';
+        }
+      }
+      let value: Link | undefined;
+      for (let i = 0; i < 40; i += 1) value = new Link(value);
+      expect(hash({ value })).toMatch(/^[0-9a-f]{64}$/);
+    });
+
+    it('rejects an unbounded chain of fresh toJSON objects as too deep', () => {
+      class Chain {
+        toJSON(): unknown {
+          return new Chain();
+        }
+      }
+      let error: unknown;
+      try {
+        hash({ value: new Chain() });
+      } catch (err) {
+        error = err;
+      }
+      expect(error).toBeInstanceOf(IdempotencyPayloadError);
+      expect((error as IdempotencyPayloadError).reason).toBe('too_deep');
+      expect((error as IdempotencyPayloadError).code).toBe('validation');
+      expect((error as IdempotencyPayloadError).metadata).toMatchObject({
+        path: '$["value"]',
+        type: 'Chain',
+      });
+    });
+
+    it('accepts a bounded chain of toJSON objects', () => {
+      class Wrap {
+        constructor(readonly inner: unknown) {}
+        toJSON(): unknown {
+          return this.inner;
+        }
+      }
+      let value: unknown = 'leaf';
+      for (let i = 0; i < 10; i++) value = new Wrap(value);
+      expect(() => hash(value)).not.toThrow();
+    });
+  });
+
+  it('treats a plain object with a toJSON function property as data, not as a toJSON class', () => {
+    expect(hash({ toJSON: () => 'x' })).not.toBe(hash('x'));
+    expect(canonicalIdempotencyJson({ toJSON: () => 'x' })).toBe('["obj",["toJSON",["fn"]]]');
+  });
+
+  it('reports where an unhashable value is, without its content', () => {
+    const cyclic: Record<string, unknown> = { secret: 'hunter2' };
+    cyclic.self = cyclic;
+    let error: unknown;
+    try {
+      hash({ items: [cyclic] });
+    } catch (err) {
+      error = err;
+    }
+    expect(error).toBeInstanceOf(IdempotencyPayloadError);
+    expect((error as IdempotencyPayloadError).metadata?.path).toBe('$["items"][0]["self"]');
+    expect(JSON.stringify(error)).not.toContain('hunter2');
+  });
+
+  it('rejects circular references with IdempotencyPayloadError, but accepts shared refs', () => {
     const cyclic: Record<string, unknown> = {};
     cyclic.self = cyclic;
-    expect(() => hashIdempotencyPayload(cyclic)).toThrow(TypeError);
+    expect(() => hash(cyclic)).toThrow(IdempotencyPayloadError);
+    const cyclicArray: unknown[] = [];
+    cyclicArray.push(cyclicArray);
+    expect(() => hash(cyclicArray)).toThrow(IdempotencyPayloadError);
     const shared = { v: 1 };
-    expect(() => hashIdempotencyPayload({ a: shared, b: shared })).not.toThrow();
+    expect(() => hash({ a: shared, b: shared })).not.toThrow();
+  });
+});
+
+describe('legacyIdempotencyPayloadHash (version 1, core 0.8.9 and earlier)', () => {
+  const sha = (text: string): string => createHash('sha256').update(text).digest('hex');
+
+  it('reproduces the version 1 hash byte for byte', () => {
+    expect(legacyIdempotencyPayloadHash({ b: 2, a: 1 })).toBe(sha('{"a":1,"b":2}'));
+    expect(legacyIdempotencyPayloadHash(undefined)).toBe(sha('undefined'));
+    expect(legacyIdempotencyPayloadHash({ v: undefined, f: () => 1 })).toBe(sha('{}'));
+    expect(legacyIdempotencyPayloadHash([undefined])).toBe(sha('[null]'));
+    expect(legacyIdempotencyPayloadHash({ at: new Date(0) })).toBe(
+      sha('{"at":{"$date":"1970-01-01T00:00:00.000Z"}}'),
+    );
+    expect(legacyIdempotencyPayloadHash({ n: 10n, x: Number.NaN, $k: 1 })).toBe(
+      sha('{"$$k":1,"n":{"$bigint":"10"},"x":{"$number":"NaN"}}'),
+    );
+    expect(
+      legacyIdempotencyPayloadHash(
+        new Map([
+          ['b', 2],
+          ['a', 1],
+        ]),
+      ),
+    ).toBe(sha('{"$map":[["a",1],["b",2]]}'));
+    expect(legacyIdempotencyPayloadHash(new Set([2, 1]))).toBe(sha('{"$set":[1,2]}'));
+    expect(
+      legacyIdempotencyPayloadHash(
+        new (class M {
+          a = 1;
+        })(),
+      ),
+    ).toBe(sha('{"a":1}'));
+  });
+
+  it('is bare hex, never equal to a v2 hash, and throws a TypeError on a cycle', () => {
+    expect(legacyIdempotencyPayloadHash({ a: 1 })).toMatch(/^[0-9a-f]{64}$/);
+    expect(legacyIdempotencyPayloadHash({ a: 1 })).not.toBe(hashIdempotencyPayload({ a: 1 }));
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    expect(() => legacyIdempotencyPayloadHash(cyclic)).toThrow(TypeError);
   });
 });
 

@@ -1,5 +1,6 @@
 import { sql } from 'drizzle-orm';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
+import { resultRows } from './driver.js';
 
 const EXPECTED_COLUMNS: Record<string, string[]> = {
   auth_sessions: [
@@ -27,13 +28,31 @@ const EXPECTED_COLUMNS: Record<string, string[]> = {
   ],
 };
 
+/**
+ * Columns added by later, recommended migrations. A missing one is reported with
+ * `console.warn` instead of failing the check: the stores detect it and keep working
+ * (see `createPostgresLoginTransactionStore`).
+ */
+const RECOMMENDED_COLUMNS: Record<string, Record<string, string>> = {
+  auth_login_transactions: {
+    client_bucket:
+      'migrations/0002_auth_login_transaction_client_bucket.sql (per-client eviction when the login-transaction table is full)',
+  },
+};
+
+/**
+ * Verifies the auth tables exist with the columns of migration 0001 (throws otherwise).
+ * Columns from later recommended migrations only produce a warning.
+ */
 export async function checkAuthSchemaCompatibility(db: PostgresJsDatabase): Promise<void> {
   for (const [tableName, columns] of Object.entries(EXPECTED_COLUMNS)) {
-    const rows = (await db.execute(
-      sql`SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = ${tableName}`,
-    )) as unknown as Array<{ column_name: string }>;
+    const rows = resultRows(
+      await db.execute(
+        sql`SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = ${tableName}`,
+      ),
+    );
 
-    if (!rows || rows.length === 0) {
+    if (rows.length === 0) {
       throw new Error(`auth schema incompatible: missing table ${tableName}`);
     }
 
@@ -41,6 +60,14 @@ export async function checkAuthSchemaCompatibility(db: PostgresJsDatabase): Prom
     for (const column of columns) {
       if (!present.has(column)) {
         throw new Error(`auth schema incompatible: ${tableName}.${column} missing`);
+      }
+    }
+    for (const [column, migration] of Object.entries(RECOMMENDED_COLUMNS[tableName] ?? {})) {
+      if (!present.has(column)) {
+        console.warn(
+          `[@plumbus/auth] auth schema: ${tableName}.${column} missing; apply @plumbus/auth ${migration}. ` +
+            'Recommended, not required: auth keeps working without it.',
+        );
       }
     }
   }

@@ -13,6 +13,12 @@ auditConfig:
     # config, not request input. Remove once picomatch ships a fix.
     - GHSA-fc5q-39xc-vjpf
 
+# Not ignored, recorded here (2026-12): esbuild <= 0.24.2 (GHSA-67mh-4wv8-2f99, dev-server
+# CORS) remains at 0.18.20 via core -> drizzle-kit -> @esbuild-kit/esm-loader -> core-utils,
+# which pins `esbuild ~0.18.20` in every drizzle-kit release including 0.31.11. core-utils only
+# calls `transform`/`transformSync`, never esbuild's `serve()` dev server the advisory covers.
+# Not overridden: a forced 0.25+ esbuild under a ~0.18 pin is untested by drizzle-kit.
+
 overrides:
   # cross-spawn < 7.1.1: Windows command/argument injection (GHSA-ghv9-86vm-4v8m,
   # GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f). Reached through @modelcontextprotocol/sdk.
@@ -21,3 +27,13 @@ overrides:
   # ws < 8.23.0: memory exhaustion via unbounded automatic pong responses (GHSA-37g9-w4hg-h9qr).
   # Reached through vitest browser tooling and the voice packages.
   "ws@8": "^8.23.0"
+  # @hono/node-server < 2.1.3 (GHSA-rmxm-3fg6-px4f), reached through @modelcontextprotocol/sdk,
+  # whose own range is `^1.19.9 || ^2.0.5`, so 2.1.x stays inside what the SDK declares.
+  # Consumer installs resolve the SDK range themselves; remove once the SDK floor is >= 2.1.3.
+  "@hono/node-server": "^2.1.3"
+  # glob <= 14.0.5 (GHSA-3g3m-2fjr-6pw4, GHSA-qxr8-q827-836c, GHSA-c6wh-w8c3-cv3g) and its
+  # minimatch <= 11.0.7 (GHSA-g3hv-75wg-m249, GHSA-c859-jr93-m5j4), reached only through
+  # @livekit/agents -> @livekit/throws-transformer, whose `throws-check` CLI calls `glob.sync`
+  # (unchanged in 14.x). glob 14 depends on minimatch ^11.0.5. Remove once throws-transformer
+  # depends on glob >= 14.0.6.
+  "@livekit/throws-transformer>glob": "^14.0.6"

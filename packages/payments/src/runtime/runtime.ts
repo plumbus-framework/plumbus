@@ -34,6 +34,57 @@ export const PAYMENTS_WEBHOOK_ACTOR = 'payments-webhook';
 export interface PaymentsRuntime {
   config: NormalizedPaymentsConfig;
   provider: PaymentProvider;
+  /**
+   * Caches of provider customer ids kept by AI usage bridges. Told when a
+   * billing customer gets a new provider customer (so a bridge never meters
+   * onto the old one) and when the provider rejected usage it had accepted.
+   * Held weakly: a bridge an app creates per call is collected with its cache
+   * instead of accumulating here.
+   */
+  usageBridgeCaches: Set<WeakRef<UsageBridgeCacheHandle>>;
+}
+
+/** What the runtime tells one AI usage bridge cache. */
+export interface UsageBridgeCacheHandle {
+  onCustomerReplaced(change: BillingCustomerReplacement): void;
+  /** The provider customer the rejected usage named (null when the provider did not say). */
+  onUsageRejected(providerCustomerId: string | null): void;
+}
+
+/** Live bridge caches of `runtime`; collected ones are dropped from the set. */
+export function liveUsageBridgeCaches(runtime: PaymentsRuntime): UsageBridgeCacheHandle[] {
+  const live: UsageBridgeCacheHandle[] = [];
+  for (const ref of runtime.usageBridgeCaches) {
+    const handle = ref.deref();
+    if (handle) live.push(handle);
+    else runtime.usageBridgeCaches.delete(ref);
+  }
+  return live;
+}
+
+/** Tell every live bridge cache something, isolating a failing cache from the caller. */
+export function notifyUsageBridgeCaches(
+  runtime: PaymentsRuntime,
+  notify: (handle: UsageBridgeCacheHandle) => void,
+): void {
+  for (const handle of liveUsageBridgeCaches(runtime)) {
+    try {
+      notify(handle);
+    } catch (err) {
+      // A cache that cannot update must not fail the caller; the bridge
+      // re-resolves on the provider's missing-customer error anyway.
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(`[plumbus:payments] AI usage bridge cache update failed: ${msg}`);
+    }
+  }
+}
+
+/** A billing customer whose provider customer was replaced. */
+export interface BillingCustomerReplacement {
+  owner: BillingOwner;
+  livemode: boolean;
+  previousProviderCustomerId: string;
+  providerCustomerId: string;
 }
 
 export interface Owner {

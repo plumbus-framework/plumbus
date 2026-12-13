@@ -608,7 +608,7 @@ interface WorkerPoolConfig {
   flowLeaseDurationMs?: number;       // Default: 300000 (5 min)
   flowHeartbeatIntervalMs?: number;   // Default: flowLeaseDurationMs / 3
   flowClaimBatchSize?: number;        // Default: 50
-  flowStopTimeoutMs?: number;         // 0.8.9+: max ms to wait for in-flight flow poll cycle during stop() (default: queue.shutdownTimeoutMs or 10000)
+  flowStopTimeoutMs?: number;         // 0.8.9+: max ms to wait for in-flight flow steps during stop() (default: queue.shutdownTimeoutMs or 10000); steps still running are then abandoned and fenced (see workers-and-queues.md#worker-shutdown-and-abandoned-flow-steps)
 }
 ```
 

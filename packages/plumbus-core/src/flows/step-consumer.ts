@@ -1,3 +1,4 @@
+import { FlowStepAbandonedError } from '../errors/index.js';
 import type { EventQueue } from '../events/queue.js';
 import type { ExecutionContext } from '../types/context.js';
 import type { PlumbusMetrics } from '../observability/metrics.js';
@@ -24,16 +25,35 @@ export interface FlowStepConsumerConfig {
 export function createFlowStepConsumer(config: FlowStepConsumerConfig): {
   start(): void;
   stop(): void;
+  /** Wake messages still being handled (settles when each handler returns). */
+  inFlight(): Promise<void>[];
 } {
   const { flowsQueue, engine, buildContext, logger, onReenqueue, metrics } = config;
   const maxSteps = config.maxStepsPerCycle ?? 1000;
   let unsubscribe: (() => void) | null = null;
+  const handling = new Set<Promise<void>>();
+
+  function trackEnvelope(envelope: { eventType: string }): Promise<void> {
+    const handled = handleEnvelope(envelope);
+    const settled = handled.then(
+      () => undefined,
+      () => undefined,
+    );
+    handling.add(settled);
+    void settled.finally(() => handling.delete(settled));
+    return handled;
+  }
 
   async function handleEnvelope(envelope: { eventType: string }): Promise<void> {
     const executionId = parseFlowStepExecutionId(envelope.eventType);
     if (!executionId) return;
 
     const claimed = await engine.claimExecution(executionId);
+    if (!claimed && engine.claimsPaused) {
+      // The worker is shutting down: do not acknowledge the wake, so a durable queue hands it
+      // to another worker (any claim this call made was released for it).
+      throw new FlowStepAbandonedError(executionId, { reason: 'worker_shutdown' });
+    }
     if (!claimed) {
       logger?.debug?.('Flow step wake skipped — execution not claimable', { executionId });
       return;
@@ -55,6 +75,14 @@ export function createFlowStepConsumer(config: FlowStepConsumerConfig): {
         await onReenqueue(executionId);
       }
     } catch (err) {
+      if (err instanceof FlowStepAbandonedError) {
+        // The worker shut down mid-step: nothing was committed and the lease is left to
+        // expire. Reject so a durable queue does not acknowledge the wake message.
+        logger?.warn('Flow step abandoned at worker shutdown; lease left to expire', {
+          executionId,
+        });
+        throw err;
+      }
       metrics?.flowFailed.inc({ source: 'queue' });
       logger?.error('Flow step consumer failed', {
         executionId,
@@ -78,13 +106,16 @@ export function createFlowStepConsumer(config: FlowStepConsumerConfig): {
   return {
     start() {
       if (unsubscribe) return;
-      unsubscribe = flowsQueue.subscribe(handleEnvelope);
+      unsubscribe = flowsQueue.subscribe(trackEnvelope);
     },
     stop() {
       if (unsubscribe) {
         unsubscribe();
         unsubscribe = null;
       }
+    },
+    inFlight() {
+      return [...handling];
     },
   };
 }

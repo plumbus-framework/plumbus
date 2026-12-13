@@ -36,7 +36,9 @@ describe('@plumbus/auth Tier 2 memory & GC regressions', () => {
             applicationId: 'app-gc',
             sessionRef: `ref-${i}`,
             sessionIdHash: `hash-${i}`,
-            userLookup: `user-${i}`,
+            // Same user: at capacity the store replaces this user's oldest session
+            // (it never evicts another user's session).
+            userLookup: 'user-0',
             principalEnvelope: `env-${i}`,
             csrfHash: `csrf-${i}`,
             schemaVersion: 1,

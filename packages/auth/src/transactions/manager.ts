@@ -32,6 +32,8 @@ export interface TransactionManager {
     providerParams: Record<string, string>;
     applicationContext?: AuthLoginApplicationContext;
     bindingRaw: string;
+    /** Client network group; stored only as an HMAC (`clientBucket`) for fair eviction. */
+    clientBucket?: string;
     now: Date;
   }): Promise<{ state: string; nonce: string; codeChallenge: string; bindingCookie?: string }>;
   consumeTransaction(input: {
@@ -83,6 +85,14 @@ export function createTransactionManager(opts: {
         browserBindingHash: protection.hmac('binding-hmac', input.bindingRaw),
         providerId: input.providerId,
         payloadEnvelope,
+        // Custom stores that do not declare support get the 0.3.2 record shape (no key).
+        ...(store.supportsClientBucket === true
+          ? {
+              clientBucket: input.clientBucket
+                ? protection.hmac('client-bucket-hmac', input.clientBucket)
+                : null,
+            }
+          : {}),
         schemaVersion: 1,
         createdAt: input.now,
         expiresAt: new Date(input.now.getTime() + config.transactions.ttlMs),

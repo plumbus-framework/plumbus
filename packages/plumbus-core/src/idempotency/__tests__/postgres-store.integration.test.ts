@@ -16,7 +16,9 @@ import type { CapabilityContract } from '../../types/capability.js';
 import {
   buildIdempotencyStoreKey,
   createPostgresIdempotencyStore,
+  hashIdempotencyPayload,
   idempotencyKeysTable,
+  legacyIdempotencyPayloadHash,
   sweepExpiredIdempotencyKeys,
 } from '../index.js';
 
@@ -576,5 +578,63 @@ describe('executeIdempotent with the Postgres store', () => {
     expect(row?.status).toBe('completed');
     expect(row?.capability).toBe('billing.charge');
     expect(row?.payloadHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(row?.payloadHash).toBe(hashIdempotencyPayload({ amount: 1 }));
+  });
+
+  it('works with a fixed-width char(64) payload_hash column: new, replay, legacy replay, conflict', async () => {
+    await pg.sql.unsafe(
+      'ALTER TABLE plumbus_idempotency_key ALTER COLUMN payload_hash TYPE char(64)',
+    );
+    try {
+      let runs = 0;
+      const cap = defineCapability({
+        name: 'charge',
+        domain: 'billing',
+        kind: 'action',
+        access: { roles: ['admin'] },
+        idempotency: { mode: 'required' },
+        input: z.object({ amount: z.number() }),
+        output: z.object({ runs: z.number() }),
+        effects: { data: [], events: [], external: [], ai: false },
+        handler: async () => {
+          runs += 1;
+          return { runs };
+        },
+      });
+      const ctx = () =>
+        createTestContext({
+          auth: { userId: 'ada', tenantId: 't1', roles: ['admin'] },
+          audit: mockAudit(),
+        });
+      const store = createPostgresIdempotencyStore(pg.db, { logger: quiet });
+      const first = await executeIdempotent(cap, ctx(), { amount: 1 }, { key: 'w', store });
+      const again = await executeIdempotent(cap, ctx(), { amount: 1 }, { key: 'w', store });
+      expect(first).toMatchObject({ success: true, replayed: false });
+      expect(again).toMatchObject({ success: true, replayed: true });
+
+      // A record written by core 0.8.9 or earlier (version 1 hash) still replays.
+      const legacyKey = buildIdempotencyStoreKey('billing.charge', principal, 'legacy');
+      const claim = await store.claim(legacyKey, legacyIdempotencyPayloadHash({ amount: 2 }), {
+        ...principal,
+      });
+      expect(claim.status).toBe('new');
+      await store.complete(
+        legacyKey,
+        { runs: 99 },
+        {
+          leaseToken: claim.status === 'new' ? claim.leaseToken : undefined,
+        },
+      );
+      const legacy = await executeIdempotent(cap, ctx(), { amount: 2 }, { key: 'legacy', store });
+      expect(legacy).toMatchObject({ success: true, replayed: true, data: { runs: 99 } });
+      const conflict = await executeIdempotent(cap, ctx(), { amount: 3 }, { key: 'legacy', store });
+      expect(conflict.success === false && conflict.error.code).toBe('idempotency_conflict');
+      expect(runs).toBe(1);
+    } finally {
+      await pg.sql.unsafe('TRUNCATE plumbus_idempotency_key');
+      await pg.sql.unsafe(
+        'ALTER TABLE plumbus_idempotency_key ALTER COLUMN payload_hash TYPE text',
+      );
+    }
   });
 });

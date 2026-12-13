@@ -9,16 +9,20 @@
 import { randomUUID } from 'node:crypto';
 import type { AICostRecord, ExecutionContext } from '@plumbus/core';
 import { ErrorCode, isPlumbusError, PlumbusError, sql } from '@plumbus/core';
+import { z } from '@plumbus/core/zod';
 import type { CatalogInput } from '../types/provider.js';
 import type { PaymentBillingCustomerRow, PaymentSubscriptionRow } from '../types/records.js';
+import { AI_USAGE_IDENTIFIER_PREFIX, AI_USAGE_RESUBMIT_PREFIX } from './apply-state.js';
 import type { PlatformHelpers } from './platform.js';
 import { billingCustomers, entitlements, findOne, stableUuid, subscriptions } from './repos.js';
 import {
   type BillingOwner,
+  notifyUsageBridgeCaches,
   ownerMetadata,
   type PaymentsRuntime,
   PLATFORM_ROUTING,
   resolveBillingOwner,
+  type UsageBridgeCacheHandle,
 } from './runtime.js';
 import { changeSubscriptionRow, providerItems } from './subscription-engine.js';
 
@@ -149,6 +153,13 @@ export async function ensureBillingCustomer(
  */
 export const PROVIDER_CUSTOMER_MISSING = 'payments_provider_customer_missing';
 
+/**
+ * The AI usage bridge could not meter a call because the provider lost the
+ * customer. Carried as `metadata.usageReason` next to the provider's
+ * `reason: 'payments_provider_customer_missing'`, which stays as it was.
+ */
+export const USAGE_CUSTOMER_MISSING = 'payments_usage_customer_missing';
+
 export function isMissingProviderCustomer(err: unknown): boolean {
   return isPlumbusError(err) && err.metadata?.reason === PROVIDER_CUSTOMER_MISSING;
 }
@@ -178,10 +189,19 @@ export async function replaceBillingCustomer(
     metadata: ownerMetadata(runtime, owner, { plumbus_billing_customer_id: customer.id }),
     idempotencyKey: `plumbus-billing-customer:${customer.id}:replaces:${customer.providerCustomerId}`,
   });
-  return billingCustomers(ctx).update(customer.id, {
+  const updated = await billingCustomers(ctx).update(customer.id, {
     providerCustomerId: created.customerId,
     ...(email ? { email } : {}),
   });
+  // Write the new provider customer id through every AI usage bridge cache.
+  const change = {
+    owner,
+    livemode: updated.livemode,
+    previousProviderCustomerId: customer.providerCustomerId,
+    providerCustomerId: updated.providerCustomerId,
+  };
+  notifyUsageBridgeCaches(runtime, (cache) => cache.onCustomerReplaced(change));
+  return updated;
 }
 
 /**
@@ -398,15 +418,10 @@ export function createBillingHelpers(runtime: PaymentsRuntime, platform: Platfor
      * An `onAICostRecorded` hook (app/server.ts) that meters every AI call of a
      * tenant or user onto `meter`: tokens, or cost in millionths of a dollar.
      * Calls without a billing customer are skipped; errors never reach the AI call.
+     * `resubmit(record, db)` meters a call again after the provider rejected it
+     * (`payments.usage.rejected`).
      */
-    aiUsageBridge(options: {
-      meter: string;
-      value: 'tokens' | 'costMicros' | ((record: AICostRecord) => number | null);
-      /** Max cached billing customer IDs (default: 1000). */
-      customerCacheMaxEntries?: number;
-      /** Cache TTL for resolved billing customer IDs in ms (default: 5 minutes). */
-      customerCacheTtlMs?: number;
-    }) {
+    aiUsageBridge(options: AiUsageBridgeOptions): AiUsageBridge {
       const billing = requireBilling();
       const meter = billing.meters[options.meter];
       if (!meter) throw new PlumbusError(ErrorCode.Validation, `Unknown meter "${options.meter}"`);
@@ -416,74 +431,409 @@ export function createBillingHelpers(runtime: PaymentsRuntime, platform: Platfor
           'aiUsageBridge meters tenants or users; billing.customer is "seller"',
         );
       }
-      const cacheMax = Math.max(0, Math.floor(options.customerCacheMaxEntries ?? 1_000));
-      const cacheTtlMs = Math.max(0, options.customerCacheTtlMs ?? 5 * 60_000);
-      const customerCache = new Map<string, { customerId: string; expiresAt: number }>();
-
-      const getCachedCustomerId = (key: string, now: number): string | undefined => {
-        const entry = customerCache.get(key);
-        if (!entry) return undefined;
-        if (entry.expiresAt <= now) {
-          customerCache.delete(key);
-          return undefined;
-        }
-        // Refresh LRU order
-        customerCache.delete(key);
-        customerCache.set(key, entry);
-        return entry.customerId;
-      };
-
-      const setCachedCustomerId = (key: string, customerId: string, now: number): void => {
-        if (cacheMax <= 0 || cacheTtlMs <= 0) return;
-        customerCache.delete(key);
-        if (customerCache.size >= cacheMax) {
-          const oldest = customerCache.keys().next().value;
-          if (oldest !== undefined) customerCache.delete(oldest);
-        }
-        customerCache.set(key, { customerId, expiresAt: now + cacheTtlMs });
-      };
-
-      const measure = (record: AICostRecord): number | null => {
-        if (typeof options.value === 'function') return options.value(record);
-        if (options.value === 'tokens') return record.usage.totalTokens;
-        return record.cost === null ? null : Math.round(record.cost * 1_000_000);
-      };
-      return async (
-        record: AICostRecord,
-        _costContext: unknown,
-        db: { execute(query: unknown): Promise<unknown> },
-      ): Promise<void> => {
-        const value = measure(record);
-        const ownerId = billing.customer === 'tenant' ? record.tenantId : record.actor;
-        if (!value || value <= 0 || !record.tenantId || !ownerId || !provider.recordUsage) return;
-        const livemode = await provider.resolveLivemode();
-        const cacheKey = `${record.tenantId}\0${billing.customer}\0${ownerId}\0${livemode ? '1' : '0'}`;
-        const now = Date.now();
-        let customerId = getCachedCustomerId(cacheKey, now);
-        if (!customerId) {
-          const result = (await db.execute(sql`
-            select provider_customer_id from payment_billing_customer
-            where tenant_id = ${record.tenantId} and owner_type = ${billing.customer}
-              and owner_id = ${ownerId} and provider = ${provider.id}
-              and livemode = ${livemode}
-            limit 1`)) as unknown as
-            | Array<{ provider_customer_id: string }>
-            | { rows?: Array<{ provider_customer_id: string }> };
-          const rows = Array.isArray(result) ? result : (result.rows ?? []);
-          customerId = rows[0]?.provider_customer_id;
-          if (!customerId) return;
-          setCachedCustomerId(cacheKey, customerId, now);
-        }
-        await provider.recordUsage({
-          customerId,
-          eventName: meter.eventName,
-          value,
-          identifier: `plumbus-ai:${record.id}`,
-          timestamp: record.timestamp,
-        });
-      };
+      return createAiUsageBridge(runtime, billing.customer, meter.eventName, options);
     },
   };
 }
 
 export type BillingHelpers = ReturnType<typeof createBillingHelpers>;
+
+/** Default lifetime of a cached provider customer id in the AI usage bridge. */
+export const AI_USAGE_CUSTOMER_CACHE_TTL_MS = 30_000;
+/** Default interval between the bridge's cross-process checks for replaced customers. */
+export const AI_USAGE_CUSTOMER_REVALIDATE_MS = 5_000;
+/** Rows changed this long before the previous check are read again (clock skew, slow commits). */
+const CHANGE_CHECK_OVERLAP_MS = 60_000;
+/** More changed rows than this in one check: drop the whole cache instead of patching it. */
+const CHANGE_CHECK_LIMIT = 500;
+/** Longest identifier providers accept for a usage event (Stripe: 100 characters). */
+const MAX_USAGE_IDENTIFIER_LENGTH = 100;
+
+export interface AiUsageBridgeOptions {
+  meter: string;
+  value: 'tokens' | 'costMicros' | ((record: AICostRecord) => number | null);
+  /**
+   * Max cached billing customer ids (default: 1000; 0 turns the cache off).
+   * Negative values mean 0 and fractions are rounded down, as before.
+   */
+  customerCacheMaxEntries?: number;
+  /**
+   * Lifetime of a cached billing customer id in ms (default: 30 seconds; 0
+   * turns the cache off). Negative values mean 0, as before.
+   */
+  customerCacheTtlMs?: number;
+  /**
+   * How often, at most, the bridge reads the billing customers changed since
+   * its last check, so a customer replaced by another process is picked up
+   * before the cache entry expires (default: 5 seconds; 0 turns the check off).
+   */
+  customerRevalidateMs?: number;
+}
+
+/** The `execute` of the database handle core passes to `onAICostRecorded`. */
+export interface AiUsageBridgeDb {
+  execute(query: unknown): Promise<unknown>;
+}
+
+export interface AiUsageResubmitResult {
+  status: 'resubmitted' | 'skipped';
+  /** The provider customer the usage went to, or null when skipped. */
+  customerId: string | null;
+  /** The identifier the usage was sent with, or null when skipped. */
+  identifier: string | null;
+}
+
+export interface AiUsageBridge {
+  (record: AICostRecord, costContext: unknown, db: AiUsageBridgeDb): Promise<void>;
+  /**
+   * Meter `record` again onto the owner's current provider customer, after
+   * the provider rejected the first attempt (`payments.usage.rejected`). The
+   * identifier is `plumbus-ai-resubmit:<customer>:<aiCostRecordId>`, so a
+   * repeated resubmit to the same customer is deduplicated by the provider.
+   * Throws `reason: 'payments_provider_customer_missing'` with
+   * `usageReason: 'payments_usage_customer_missing'` when the billing customer still
+   * names `rejectedCustomerId` (it is replaced on the next checkout or
+   * purchase), or when the provider no longer has the current one either.
+   */
+  resubmit(
+    record: AICostRecord,
+    db: AiUsageBridgeDb,
+    options?: { rejectedCustomerId?: string | null },
+  ): Promise<AiUsageResubmitResult>;
+}
+
+const nonNegative = z.number().min(0);
+const warnedBridgeOptions = new Set<string>();
+
+/**
+ * Resolve one numeric bridge option without throwing (values 0.3.2 accepted
+ * keep working). Negative values, including `-Infinity`, mean 0 as before.
+ * `NaN` uses the default: 0.3.2 read it as "no bound, never expires".
+ * `Infinity` is kept (an explicit "no bound"). Each fix-up warns once.
+ */
+function bridgeOption(name: string, value: number | undefined, fallback: number): number {
+  if (value === undefined) return fallback;
+  if (nonNegative.safeParse(value).success) return value;
+  const fixed = Number.isNaN(value) ? fallback : 0;
+  const message = `aiUsageBridge: ${name}=${value} is not a number of 0 or more; using ${fixed}.`;
+  if (!warnedBridgeOptions.has(message)) {
+    warnedBridgeOptions.add(message);
+    console.warn(`[plumbus:payments] ${message}`);
+  }
+  return fixed;
+}
+
+function rowsOf<T>(result: unknown): T[] {
+  if (Array.isArray(result)) return result as T[];
+  return ((result as { rows?: T[] } | null)?.rows ?? []) as T[];
+}
+
+function createAiUsageBridge(
+  runtime: PaymentsRuntime,
+  ownerType: 'tenant' | 'user',
+  eventName: string,
+  options: AiUsageBridgeOptions,
+): AiUsageBridge {
+  const { provider } = runtime;
+  const cacheMax = Math.floor(
+    bridgeOption('customerCacheMaxEntries', options.customerCacheMaxEntries, 1_000),
+  );
+  const cacheTtlMs = bridgeOption(
+    'customerCacheTtlMs',
+    options.customerCacheTtlMs,
+    AI_USAGE_CUSTOMER_CACHE_TTL_MS,
+  );
+  const revalidateMs = bridgeOption(
+    'customerRevalidateMs',
+    options.customerRevalidateMs,
+    AI_USAGE_CUSTOMER_REVALIDATE_MS,
+  );
+  const customerCache = new Map<string, { customerId: string; expiresAt: number }>();
+  const cacheKeyOf = (tenantId: string, ownerId: string, livemode: boolean) =>
+    `${tenantId}\0${ownerType}\0${ownerId}\0${livemode ? '1' : '0'}`;
+
+  const getCachedCustomerId = (key: string, now: number): string | undefined => {
+    const entry = customerCache.get(key);
+    if (!entry) return undefined;
+    if (entry.expiresAt <= now) {
+      customerCache.delete(key);
+      return undefined;
+    }
+    // Refresh LRU order
+    customerCache.delete(key);
+    customerCache.set(key, entry);
+    return entry.customerId;
+  };
+
+  const setCachedCustomerId = (key: string, customerId: string, now: number): void => {
+    if (cacheMax <= 0 || cacheTtlMs <= 0) return;
+    customerCache.delete(key);
+    if (customerCache.size >= cacheMax) {
+      const oldest = customerCache.keys().next().value;
+      if (oldest !== undefined) customerCache.delete(oldest);
+    }
+    customerCache.set(key, { customerId, expiresAt: now + cacheTtlMs });
+  };
+
+  // Write-through: a replacement in this process updates the cache at once,
+  // so metering never targets the provider customer that was replaced. When
+  // the provider rejected usage it had accepted, never meter onto that
+  // customer from the cache again (unknown customer: drop everything). The
+  // runtime holds this handle weakly; the bridge below keeps it alive.
+  const cacheHandle: UsageBridgeCacheHandle = {
+    onCustomerReplaced(change) {
+      if (change.owner.ownerType !== ownerType) return;
+      const key = cacheKeyOf(change.owner.tenantId, change.owner.ownerId, change.livemode);
+      if (!customerCache.has(key)) return;
+      setCachedCustomerId(key, change.providerCustomerId, Date.now());
+    },
+    onUsageRejected(customerId) {
+      if (customerId === null) {
+        customerCache.clear();
+        return;
+      }
+      for (const [key, entry] of customerCache) {
+        if (entry.customerId === customerId) customerCache.delete(key);
+      }
+    },
+  };
+  runtime.usageBridgeCaches.add(new WeakRef(cacheHandle));
+
+  const lookupCustomerId = async (
+    db: AiUsageBridgeDb,
+    tenantId: string,
+    ownerId: string,
+    livemode: boolean,
+  ): Promise<string | undefined> => {
+    const rows = rowsOf<{ provider_customer_id: string }>(
+      await db.execute(sql`
+        select provider_customer_id from payment_billing_customer
+        where tenant_id = ${tenantId} and owner_type = ${ownerType}
+          and owner_id = ${ownerId} and provider = ${provider.id}
+          and livemode = ${livemode}
+        limit 1`),
+    );
+    return rows[0]?.provider_customer_id;
+  };
+
+  // Cross-process staleness check: another process may replace a provider
+  // customer (the provider lost it). At most once per `revalidateMs`, read the
+  // billing customers changed since the previous check (one query for the
+  // whole cache, not one per call) and patch the entries that now differ.
+  let checkedAt: number | null = null;
+  let checking: Promise<void> | null = null;
+  const runChangeCheck = async (db: AiUsageBridgeDb, now: number): Promise<void> => {
+    // Never throws: metering must not fail because a cache check did.
+    try {
+      const since = new Date((checkedAt ?? now) - CHANGE_CHECK_OVERLAP_MS);
+      checkedAt = now;
+      const rows = rowsOf<{
+        tenant_id: string;
+        owner_id: string;
+        livemode: boolean;
+        provider_customer_id: string;
+      }>(
+        await db.execute(sql`
+          select tenant_id, owner_id, livemode, provider_customer_id
+          from payment_billing_customer
+          where provider = ${provider.id} and owner_type = ${ownerType}
+            and updated_at > cast(${since.toISOString()} as timestamptz)
+          order by updated_at desc
+          limit ${CHANGE_CHECK_LIMIT + 1}`),
+      );
+      if (rows.length > CHANGE_CHECK_LIMIT) {
+        customerCache.clear();
+        return;
+      }
+      for (const row of rows) {
+        const key = cacheKeyOf(row.tenant_id, row.owner_id, row.livemode === true);
+        const entry = customerCache.get(key);
+        if (entry && entry.customerId !== row.provider_customer_id) {
+          customerCache.set(key, { ...entry, customerId: row.provider_customer_id });
+        }
+      }
+    } catch (err) {
+      // Cannot tell what changed: fall back to fresh lookups.
+      customerCache.clear();
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(`[plumbus:payments] billing customer change check failed: ${msg}`);
+    }
+  };
+  const revalidate = async (db: AiUsageBridgeDb, now: number): Promise<void> => {
+    if (revalidateMs <= 0) return;
+    if (checking) return checking;
+    if (customerCache.size === 0) {
+      // Nothing cached: entries filled from now on are fresh.
+      checkedAt = now;
+      return;
+    }
+    if (checkedAt !== null && now - checkedAt < revalidateMs) return;
+    checking = runChangeCheck(db, now).finally(() => {
+      checking = null;
+    });
+    return checking;
+  };
+
+  const measure = (record: AICostRecord): number | null => {
+    if (typeof options.value === 'function') return options.value(record);
+    if (options.value === 'tokens') return record.usage.totalTokens;
+    return record.cost === null ? null : Math.round(record.cost * 1_000_000);
+  };
+
+  const target = (record: AICostRecord) => {
+    const value = measure(record);
+    const tenantId = record.tenantId;
+    const ownerId = ownerType === 'tenant' ? tenantId : record.actor;
+    const recordUsage = provider.recordUsage;
+    if (!value || value <= 0 || !tenantId || !ownerId || !recordUsage) return null;
+    return { value, tenantId, ownerId, recordUsage };
+  };
+
+  /**
+   * The error for usage that could not be metered because the provider lost
+   * the customer. It keeps the provider's error as it was in 0.3.2 (code,
+   * `reason: 'payments_provider_customer_missing'` and the provider's metadata;
+   * the message starts with the provider's message), so existing handlers keep
+   * matching, and adds `usageReason: 'payments_usage_customer_missing'`,
+   * `aiCostRecordId`, `tenantId`, `meter` and `retried`.
+   */
+  const notMetered = (
+    providerError: unknown,
+    record: AICostRecord,
+    tenantId: string,
+    retried: boolean,
+    why: string,
+  ) => {
+    const base = isPlumbusError(providerError) ? providerError : null;
+    return new PlumbusError(
+      base?.code ?? ErrorCode.Conflict,
+      `${base ? `${base.message} — ` : ''}AI usage ${record.id} was not metered on "${options.meter}": ${why}`,
+      {
+        ...(base?.metadata ?? {}),
+        reason: PROVIDER_CUSTOMER_MISSING,
+        usageReason: USAGE_CUSTOMER_MISSING,
+        aiCostRecordId: record.id,
+        tenantId,
+        meter: options.meter,
+        retried,
+      },
+    );
+  };
+
+  const bridge = async (
+    record: AICostRecord,
+    _costContext: unknown,
+    db: AiUsageBridgeDb,
+  ): Promise<void> => {
+    const resolved = target(record);
+    if (!resolved) return;
+    const { value, tenantId, ownerId, recordUsage } = resolved;
+    const livemode = await provider.resolveLivemode();
+    const cacheKey = cacheKeyOf(tenantId, ownerId, livemode);
+    await revalidate(db, Date.now());
+    const now = Date.now();
+    let customerId = getCachedCustomerId(cacheKey, now);
+    if (!customerId) {
+      customerId = await lookupCustomerId(db, tenantId, ownerId, livemode);
+      if (!customerId) return;
+      setCachedCustomerId(cacheKey, customerId, now);
+    }
+    const send = (customer: string) =>
+      recordUsage({
+        customerId: customer,
+        eventName,
+        value,
+        identifier: `${AI_USAGE_IDENTIFIER_PREFIX}${record.id}`,
+        timestamp: record.timestamp,
+      });
+    let lastError: unknown;
+    try {
+      await send(customerId);
+      return;
+    } catch (err) {
+      if (!isMissingProviderCustomer(err)) throw err;
+      lastError = err;
+    }
+    // The provider no longer has the cached customer: another process may
+    // have replaced it. Drop the entry, read the row again, and retry once.
+    customerCache.delete(cacheKey);
+    const fresh = await lookupCustomerId(db, tenantId, ownerId, livemode).catch(() => undefined);
+    const retried = Boolean(fresh && fresh !== customerId);
+    if (fresh && fresh !== customerId) {
+      try {
+        await send(fresh);
+        setCachedCustomerId(cacheKey, fresh, Date.now());
+        return;
+      } catch (err) {
+        if (!isMissingProviderCustomer(err)) throw err;
+        lastError = err;
+      }
+    }
+    // Core swallows hook errors and logs the message, so it names the record.
+    throw notMetered(
+      lastError,
+      record,
+      tenantId,
+      retried,
+      `the provider has no billing customer for this ${ownerType}`,
+    );
+  };
+
+  const resubmit: AiUsageBridge['resubmit'] = async (record, db, resubmitOptions = {}) => {
+    const resolved = target(record);
+    const skipped = { status: 'skipped', customerId: null, identifier: null } as const;
+    if (!resolved) return skipped;
+    const { value, tenantId, ownerId, recordUsage } = resolved;
+    const livemode = await provider.resolveLivemode();
+    const cacheKey = cacheKeyOf(tenantId, ownerId, livemode);
+    customerCache.delete(cacheKey);
+    const current = await lookupCustomerId(db, tenantId, ownerId, livemode);
+    if (!current) return skipped;
+    const rejected = resubmitOptions.rejectedCustomerId ?? null;
+    if (rejected !== null && current === rejected) {
+      throw notMetered(
+        null,
+        record,
+        tenantId,
+        false,
+        `the billing customer still names the rejected provider customer ${rejected}; it is replaced on the next checkout or purchase`,
+      );
+    }
+    const identifier = `${AI_USAGE_RESUBMIT_PREFIX}${current}:${record.id}`;
+    if (identifier.length > MAX_USAGE_IDENTIFIER_LENGTH) {
+      throw new PlumbusError(
+        ErrorCode.Validation,
+        `AI usage ${record.id} cannot be resubmitted: its identifier would exceed ${MAX_USAGE_IDENTIFIER_LENGTH} characters`,
+        { reason: 'payments_usage_identifier_too_long', aiCostRecordId: record.id },
+      );
+    }
+    try {
+      await recordUsage({
+        customerId: current,
+        eventName,
+        value,
+        identifier,
+        timestamp: record.timestamp,
+      });
+    } catch (err) {
+      if (!isMissingProviderCustomer(err)) throw err;
+      throw notMetered(
+        err,
+        record,
+        tenantId,
+        true,
+        `the provider has no customer ${current} either`,
+      );
+    }
+    setCachedCustomerId(cacheKey, current, Date.now());
+    return { status: 'resubmitted', customerId: current, identifier };
+  };
+
+  const result: AiUsageBridge = Object.assign(bridge, { resubmit });
+  // The runtime holds the cache handle weakly; the bridge keeps it alive.
+  bridgeCacheHandles.set(result, cacheHandle);
+  return result;
+}
+
+/** Keeps each bridge's cache handle alive exactly as long as the bridge. */
+const bridgeCacheHandles = new WeakMap<AiUsageBridge, UsageBridgeCacheHandle>();

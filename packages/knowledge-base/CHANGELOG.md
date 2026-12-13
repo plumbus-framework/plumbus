@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.2 — 2026-12-13
+
+### Security
+
+- **`documentCollection` is bounded by default, without breaking existing collections.** New finite defaults: `maxFiles` 100,000 and `maxTotalBytes` 1 GiB (both were unbounded), plus new `maxFileBytes` 64 MiB (larger files are skipped unread), `maxEntries` 1,000,000 (only directories and `*.md` entries count, so `node_modules` / `.git` contents do not use it up) and `maxDepth` 64. These are far above any collection that was usable before; when one is reached a single warning says which default stopped loading and how to raise it. Pass `Number.POSITIVE_INFINITY` to remove a limit.
+- **No new throws.** Limit values accepted by 0.3.1 still work: below the minimum (0, negative, fractions below 1, `-Infinity`) clamps to the minimum as before, with a warning. `NaN` now uses the default with a warning (it used to mean unbounded). A negative or `NaN` `ttlMs` keeps reloading on every call, with a warning.
+- **Bounded loading.** The walk reads one directory at a time, holding only its directory and `*.md` entry names (bounded by `maxEntries`) to visit them in name order, reads at most 16 files at a time, reserves the byte budget from each file's size before reading, and reads at most `size + 1` bytes, so a file that grows mid-read is skipped.
+- **Load order unchanged.** Files are still loaded depth-first in byte order of their names within each directory, as 0.3.1's sorted `readdir` did, so tie-breaking and which documents survive `maxTokens` / `maxFiles` / `maxTotalBytes` are the same as before.
+- **Symlink and swap hardening.** Files are opened with `O_NOFOLLOW` and `O_NONBLOCK` (a FIFO named `*.md` no longer hangs the load), and non-regular files are skipped. After each open the path is resolved again and must name the same file (`dev` + `ino`) as the handle; a file whose parent directory was swapped for a symlink around the open is skipped with a warning.
+- **Behaviour change: `*.md` symlinks pointing outside `root` are skipped** (0.3.1 read them), with one warning per link. Set `followSymlinksOutsideRoot: true` to restore the 0.3.1 behaviour when every link in `root` is trusted. Broken symlinks are skipped with a warning instead of failing the whole load.
+
 ## 0.3.1 — 2026-12-11
 
 Memory bounds for `documentCollection`. No peer range changes.

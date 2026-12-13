@@ -1,12 +1,18 @@
+import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { defineCapability } from '../../define/defineCapability.js';
 import {
   IdempotencyConfigError,
   IdempotencyConflictError,
+  IdempotencyPayloadError,
   PlumbusError,
 } from '../../errors/index.js';
-import { createInMemoryIdempotencyStore, type IdempotencyStore } from '../../idempotency/index.js';
+import {
+  buildIdempotencyStoreKey,
+  createInMemoryIdempotencyStore,
+  type IdempotencyStore,
+} from '../../idempotency/index.js';
 import { createTestContext, mockAudit, type MockAuditService } from '../../testing/index.js';
 import type { CapabilityContract } from '../../types/capability.js';
 import type { TransactionScope } from '../../types/context.js';
@@ -634,7 +640,384 @@ describe('payload hashing of non-JSON values', () => {
     const claim = vi.spyOn(store, 'claim');
     const result = await executeIdempotent(cap, ctxFor(), cyclic, { key: 'c', store });
     expect(result.success === false && result.error.code).toBe('validation');
+    expect(result.success === false && result.error).toBeInstanceOf(IdempotencyPayloadError);
+    expect(result.success === false && result.error.metadata).toMatchObject({
+      reason: 'circular',
+      capability: 'billing.loop',
+    });
     expect(claim).not.toHaveBeenCalled();
     expect(runs.count).toBe(0);
+  });
+});
+
+describe('payload hashing after schema transforms', () => {
+  function makeCap<S extends z.ZodTypeAny>(name: string, input: S, runs: { count: number }) {
+    return defineCapability({
+      name,
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      input,
+      output: z.object({ run: z.number() }),
+      effects,
+      handler: async () => {
+        runs.count += 1;
+        return { run: runs.count };
+      },
+    });
+  }
+
+  it('an explicit undefined key and an absent key do not share a stored result', async () => {
+    const runs = { count: 0 };
+    const cap = makeCap('note', z.object({ note: z.string().optional() }), runs);
+    const store = createInMemoryIdempotencyStore();
+    const first = await executeIdempotent(cap, ctxFor(), {}, { key: 'n', store });
+    expect(first).toMatchObject({ success: true, replayed: false });
+    const other = await executeIdempotent(cap, ctxFor(), { note: undefined }, { key: 'n', store });
+    expect(other.success === false && other.error).toBeInstanceOf(IdempotencyConflictError);
+    expect(other.success === false && other.error.metadata).toMatchObject({ reason: 'payload' });
+    const same = await executeIdempotent(cap, ctxFor(), {}, { key: 'n', store });
+    expect(same).toMatchObject({ success: true, replayed: true });
+    expect(runs.count).toBe(1);
+  });
+
+  it('a transform producing undefined does not collide with null (same principal conflicts)', async () => {
+    const runs = { count: 0 };
+    const input = z.object({
+      tags: z.array(
+        z
+          .string()
+          .transform((v) => (v === '' ? undefined : v))
+          .nullable(),
+      ),
+    });
+    const cap = makeCap('tags', input, runs);
+    const store = createInMemoryIdempotencyStore();
+    const first = await executeIdempotent(cap, ctxFor(), { tags: [null] }, { key: 't', store });
+    expect(first).toMatchObject({ success: true, replayed: false });
+    const collide = await executeIdempotent(cap, ctxFor(), { tags: [''] }, { key: 't', store });
+    expect(collide.success === false && collide.error.code).toBe('idempotency_conflict');
+    expect(runs.count).toBe(1);
+
+    // Another user or tenant with the same key and the transformed input runs independently.
+    const otherUser = await executeIdempotent(
+      cap,
+      ctxFor(mockAudit(), { userId: 'bob', tenantId: 't1', roles: ['admin'] }),
+      { tags: [''] },
+      { key: 't', store },
+    );
+    expect(otherUser).toMatchObject({ success: true, replayed: false });
+    const otherTenant = await executeIdempotent(
+      cap,
+      ctxFor(mockAudit(), { userId: 'ada', tenantId: 't2', roles: ['admin'] }),
+      { tags: [''] },
+      { key: 't', store },
+    );
+    expect(otherTenant).toMatchObject({ success: true, replayed: false });
+    expect(runs.count).toBe(3);
+  });
+
+  it('a transform producing a function is hashed (as in 0.8.9), never refused', async () => {
+    const runs = { count: 0 };
+    const input = z.object({ op: z.string().transform((v) => () => v) });
+    const cap = makeCap('fn', input, runs);
+    const store = createInMemoryIdempotencyStore();
+    const first = await executeIdempotent(cap, ctxFor(), { op: 'x' }, { key: 'f', store });
+    expect(first).toMatchObject({ success: true, replayed: false });
+    const again = await executeIdempotent(cap, ctxFor(), { op: 'x' }, { key: 'f', store });
+    expect(again).toMatchObject({ success: true, replayed: true });
+    expect(runs.count).toBe(1);
+  });
+
+  it('a transform producing a toJSON class instance replays and conflicts by its toJSON value', async () => {
+    const runs = { count: 0 };
+    class Money {
+      constructor(readonly cents: number) {}
+      toJSON() {
+        return { cents: this.cents };
+      }
+    }
+    const cap = makeCap('money', z.object({ c: z.number().transform((n) => new Money(n)) }), runs);
+    const store = createInMemoryIdempotencyStore();
+    const first = await executeIdempotent(cap, ctxFor(), { c: 1 }, { key: 'm', store });
+    expect(first).toMatchObject({ success: true, replayed: false });
+    const again = await executeIdempotent(cap, ctxFor(), { c: 1 }, { key: 'm', store });
+    expect(again).toMatchObject({ success: true, replayed: true });
+    const other = await executeIdempotent(cap, ctxFor(), { c: 2 }, { key: 'm', store });
+    expect(other.success === false && other.error.code).toBe('idempotency_conflict');
+    expect(runs.count).toBe(1);
+  });
+
+  it('Uint8Array and URL inputs (z.instanceof) are hashed instead of rejected', async () => {
+    const runs = { count: 0 };
+    const input = z.object({ file: z.instanceof(Uint8Array), callback: z.instanceof(URL) });
+    const cap = makeCap('upload', input, runs);
+    const store = createInMemoryIdempotencyStore();
+    const call = (bytes: number[], url: string) =>
+      executeIdempotent(
+        cap,
+        ctxFor(),
+        { file: new Uint8Array(bytes), callback: new URL(url) },
+        { key: 'u', store },
+      );
+    expect(await call([1, 2], 'https://a.example/')).toMatchObject({
+      success: true,
+      replayed: false,
+    });
+    expect(await call([1, 2], 'https://a.example/')).toMatchObject({
+      success: true,
+      replayed: true,
+    });
+    const otherBytes = await call([1, 3], 'https://a.example/');
+    expect(otherBytes.success === false && otherBytes.error.code).toBe('idempotency_conflict');
+    const otherUrl = await call([1, 2], 'https://b.example/');
+    expect(otherUrl.success === false && otherUrl.error.code).toBe('idempotency_conflict');
+    expect(runs.count).toBe(1);
+  });
+
+  it('a transform producing a class instance without toJSON is hashed, never refused', async () => {
+    const runs = { count: 0 };
+    class Money {
+      constructor(readonly cents: number) {}
+    }
+    const cap = makeCap('money2', z.object({ c: z.number().transform((n) => new Money(n)) }), runs);
+    const store = createInMemoryIdempotencyStore();
+    const first = await executeIdempotent(cap, ctxFor(), { c: 1 }, { key: 'm', store });
+    expect(first).toMatchObject({ success: true, replayed: false });
+    const again = await executeIdempotent(cap, ctxFor(), { c: 1 }, { key: 'm', store });
+    expect(again).toMatchObject({ success: true, replayed: true });
+    const other = await executeIdempotent(cap, ctxFor(), { c: 2 }, { key: 'm', store });
+    expect(other.success === false && other.error.code).toBe('idempotency_conflict');
+    expect(runs.count).toBe(1);
+  });
+});
+
+describe('records stored with the version 1 payload hash (core 0.8.9 and earlier)', () => {
+  const principal = { userId: 'ada', tenantId: 't1' };
+  const sha = (text: string): string => createHash('sha256').update(text).digest('hex');
+
+  async function seedCompleted(
+    store: IdempotencyStore,
+    capability: string,
+    key: string,
+    hash: string,
+    result: unknown,
+  ): Promise<void> {
+    const storeKey = buildIdempotencyStoreKey(capability, principal, key);
+    const claim = await store.claim(storeKey, hash, principal);
+    expect(claim.status).toBe('new');
+    await store.complete(storeKey, result, {
+      leaseToken: claim.status === 'new' ? claim.leaseToken : undefined,
+    });
+  }
+
+  it('a completed pre-upgrade record replays its result: no 409, no re-run', async () => {
+    const runs = { count: 0 };
+    const cap = makeCharge(runs);
+    const store = createInMemoryIdempotencyStore();
+    await seedCompleted(store, 'billing.charge', 'legacy', sha('{"amount":5}'), {
+      id: 'ch_legacy',
+      amount: 5,
+    });
+    const ctx = ctxFor();
+    const warn = vi.spyOn(ctx.logger, 'warn');
+    const result = await executeIdempotent(cap, ctx, { amount: 5 }, { key: 'legacy', store });
+    expect(result).toMatchObject({ success: true, replayed: true, data: { id: 'ch_legacy' } });
+    expect(runs.count).toBe(0);
+    // Logged once per store, not per call.
+    await executeIdempotent(cap, ctx, { amount: 5 }, { key: 'legacy', store });
+    expect(warn.mock.calls.filter(([m]) => String(m).includes('version 1'))).toHaveLength(1);
+  });
+
+  it('a pre-upgrade record of another input is still a conflict', async () => {
+    const runs = { count: 0 };
+    const cap = makeCharge(runs);
+    const store = createInMemoryIdempotencyStore();
+    await seedCompleted(store, 'billing.charge', 'legacy', sha('{"amount":5}'), {
+      id: 'ch_legacy',
+      amount: 5,
+    });
+    const result = await executeIdempotent(cap, ctxFor(), { amount: 6 }, { key: 'legacy', store });
+    expect(result.success === false && result.error.code).toBe('idempotency_conflict');
+    expect(runs.count).toBe(0);
+  });
+
+  it('a version 2 record never matches through the version 1 fallback (attack path)', async () => {
+    // `{}` and `{ note: undefined }` share a version 1 hash. A record written by an upgraded
+    // instance carries the version 2 hash, so the version 1 retry can never equal it.
+    const runs = { count: 0 };
+    const cap = defineCapability({
+      name: 'note',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      input: z.object({ note: z.string().optional() }),
+      output: z.object({ run: z.number() }),
+      effects,
+      handler: async () => {
+        runs.count += 1;
+        return { run: runs.count };
+      },
+    });
+    const store = createInMemoryIdempotencyStore();
+    const claim = vi.spyOn(store, 'claim');
+    expect(await executeIdempotent(cap, ctxFor(), {}, { key: 'n', store })).toMatchObject({
+      success: true,
+      replayed: false,
+    });
+    const other = await executeIdempotent(cap, ctxFor(), { note: undefined }, { key: 'n', store });
+    expect(other.success === false && other.error.code).toBe('idempotency_conflict');
+    expect(runs.count).toBe(1);
+    // The fallback did run, with the bare-hex version 1 hash, and still conflicted.
+    expect(claim.mock.calls.at(-1)?.[1]).toBe(sha('{}'));
+  });
+
+  it('documented residual: inputs merged by version 1 still match a pre-upgrade record until it expires', async () => {
+    const runs = { count: 0 };
+    const cap = defineCapability({
+      name: 'note',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      input: z.object({ note: z.string().optional() }),
+      output: z.object({ run: z.number() }),
+      effects,
+      handler: async () => {
+        runs.count += 1;
+        return { run: runs.count };
+      },
+    });
+    const store = createInMemoryIdempotencyStore();
+    await seedCompleted(store, 'billing.note', 'n', sha('{}'), { run: 0 });
+    const result = await executeIdempotent(cap, ctxFor(), { note: undefined }, { key: 'n', store });
+    expect(result).toMatchObject({ success: true, replayed: true });
+    expect(runs.count).toBe(0);
+  });
+
+  it('a crashed pre-upgrade claim is taken over with the version 1 hash and completed', async () => {
+    // A store that, like the Postgres store, hands an expired version 1 in-flight claim to a
+    // caller presenting the same (version 1) hash, and conflicts for any other hash.
+    const legacyHash = sha('{"amount":5}');
+    const completed: unknown[] = [];
+    const store: IdempotencyStore = {
+      claim: vi.fn(async (_key: string, hash: string) =>
+        hash === legacyHash
+          ? { status: 'new' as const, leaseToken: 'lease-2' }
+          : { status: 'conflict' as const, reason: 'payload' as const },
+      ),
+      complete: vi.fn(async (_key: string, result: unknown, options?: { leaseToken?: string }) => {
+        completed.push({ result, leaseToken: options?.leaseToken });
+      }),
+      abort: vi.fn(async () => {}),
+    };
+    const runs = { count: 0 };
+    const result = await executeIdempotent(
+      makeCharge(runs),
+      ctxFor(),
+      { amount: 5 },
+      {
+        key: 'crashed',
+        store,
+      },
+    );
+    expect(result).toMatchObject({ success: true, replayed: false });
+    expect(runs.count).toBe(1);
+    expect(completed).toEqual([{ result: { id: 'ch_1', amount: 5 }, leaseToken: 'lease-2' }]);
+  });
+
+  it('a principal conflict is never retried with the other hash', async () => {
+    const claim = vi.fn(async () => ({
+      status: 'conflict' as const,
+      reason: 'principal' as const,
+    }));
+    const store: IdempotencyStore = { claim, complete: vi.fn(), abort: vi.fn() };
+    const result = await executeIdempotent(
+      makeCharge({ count: 0 }),
+      ctxFor(),
+      { amount: 5 },
+      {
+        key: 'p',
+        store,
+      },
+    );
+    expect(result.success === false && result.error.code).toBe('idempotency_conflict');
+    expect(claim).toHaveBeenCalledTimes(1);
+  });
+
+  it('a custom store with a fixed-width 64-hex payload-hash column handles new, replay, legacy replay and conflict', async () => {
+    const inner = createInMemoryIdempotencyStore();
+    const hashes: string[] = [];
+    const store: IdempotencyStore = {
+      claim: async (key, hash, claimPrincipal, options) => {
+        hashes.push(hash);
+        // Like a char(64) / varchar(64) column: anything else is rejected by the database.
+        if (!/^[0-9a-f]{64}$/.test(hash)) throw new RangeError('value too long for type char(64)');
+        return inner.claim(key, hash, claimPrincipal, options);
+      },
+      complete: (key, result, options) => inner.complete(key, result, options),
+      abort: (key, options) => inner.abort(key, options),
+    };
+    const runs = { count: 0 };
+    const cap = makeCharge(runs);
+    expect(
+      await executeIdempotent(cap, ctxFor(), { amount: 5 }, { key: 'w', store }),
+    ).toMatchObject({ success: true, replayed: false });
+    expect(
+      await executeIdempotent(cap, ctxFor(), { amount: 5 }, { key: 'w', store }),
+    ).toMatchObject({ success: true, replayed: true });
+    await seedCompleted(inner, 'billing.charge', 'legacy', sha('{"amount":7}'), {
+      id: 'ch_legacy',
+      amount: 7,
+    });
+    expect(
+      await executeIdempotent(cap, ctxFor(), { amount: 7 }, { key: 'legacy', store }),
+    ).toMatchObject({ success: true, replayed: true, data: { id: 'ch_legacy' } });
+    const conflict = await executeIdempotent(
+      cap,
+      ctxFor(),
+      { amount: 8 },
+      { key: 'legacy', store },
+    );
+    expect(conflict.success === false && conflict.error.code).toBe('idempotency_conflict');
+    expect(runs.count).toBe(1);
+    expect(hashes.every((h) => h.length === 64)).toBe(true);
+  });
+
+  describe('PLUMBUS_IDEMPOTENCY_HASH_VERSION=v1 (rolling upgrade)', () => {
+    function withV1<T>(run: () => Promise<T>): Promise<T> {
+      vi.stubEnv('PLUMBUS_IDEMPOTENCY_HASH_VERSION', 'v1');
+      return run().finally(() => vi.unstubAllEnvs());
+    }
+
+    it('writes the version 1 hash, which instances on 0.8.9 or earlier recognise', async () => {
+      const store = createInMemoryIdempotencyStore();
+      const claim = vi.spyOn(store, 'claim');
+      const ctx = ctxFor();
+      const warn = vi.spyOn(ctx.logger, 'warn');
+      const result = await withV1(() =>
+        executeIdempotent(makeCharge({ count: 0 }), ctx, { amount: 5 }, { key: 'r', store }),
+      );
+      expect(result).toMatchObject({ success: true, replayed: false });
+      expect(claim.mock.calls[0]?.[1]).toBe(sha('{"amount":5}'));
+      expect(
+        warn.mock.calls.some(([m]) => String(m).includes('PLUMBUS_IDEMPOTENCY_HASH_VERSION')),
+      ).toBe(true);
+    });
+
+    it('still replays records an upgraded instance wrote with version 2', async () => {
+      const runs = { count: 0 };
+      const cap = makeCharge(runs);
+      const store = createInMemoryIdempotencyStore();
+      await executeIdempotent(cap, ctxFor(), { amount: 5 }, { key: 'r', store });
+      const again = await withV1(() =>
+        executeIdempotent(cap, ctxFor(), { amount: 5 }, { key: 'r', store }),
+      );
+      expect(again).toMatchObject({ success: true, replayed: true });
+      const other = await withV1(() =>
+        executeIdempotent(cap, ctxFor(), { amount: 6 }, { key: 'r', store }),
+      );
+      expect(other.success === false && other.error.code).toBe('idempotency_conflict');
+      expect(runs.count).toBe(1);
+    });
   });
 });

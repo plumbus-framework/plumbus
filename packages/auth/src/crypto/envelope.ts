@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
-import { deriveSubkey, type Keyring } from './keys.js';
+import { deriveSubkey, keyringEntry, type Keyring } from './keys.js';
 
 export class EnvelopeError extends Error {
   constructor(message: string) {
@@ -55,8 +55,9 @@ export function open(keyring: Keyring, envelope: string, aad: EnvelopeAad): stri
     throw new EnvelopeError('Invalid envelope fields');
   }
 
-  const rootKey = keyring.keysById[keyId];
-  if (!rootKey) {
+  // Own-property lookups only: a key id such as `__proto__` or `constructor` is just an
+  // unknown id, never a prototype member.
+  if (!keyringEntry(keyring.keysById, keyId)) {
     throw new EnvelopeError('Unknown envelope key id');
   }
 
@@ -78,8 +79,8 @@ export function open(keyring: Keyring, envelope: string, aad: EnvelopeAad): stri
   }
 
   const subkey =
-    keyring.envelopeAesByKeyId?.[keyId] ??
-    (keyId === keyring.activeKeyId ? keyring.subkeys['envelope-aes'] : undefined) ??
+    keyringEntry(keyring.envelopeAesByKeyId, keyId) ??
+    (keyId === keyring.activeKeyId ? keyringEntry(keyring.subkeys, 'envelope-aes') : undefined) ??
     deriveSubkey(keyring, keyId, 'envelope-aes');
   const decipher = createDecipheriv('aes-256-gcm', subkey, nonce, { authTagLength: 16 });
   decipher.setAAD(canonicalAad(aad));

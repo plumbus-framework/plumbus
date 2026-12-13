@@ -13,6 +13,7 @@ import { createStorageProtection } from '../crypto/protection.js';
 import { createLoginFlow } from '../flow/login-flow.js';
 import {
   clearDiscoveryRetries,
+  createDiscoveryCache,
   discoverProvider,
   resolveClientSecret,
   type DiscoveredProvider,
@@ -52,6 +53,8 @@ export function createAuthRuntime(
   const availability = createProviderAvailabilityMap(Object.keys(normalized.providers));
   const discovered = new Map<string, DiscoveredProvider>();
   const discoveryRetries = new Map<string, ReturnType<typeof setTimeout>>();
+  // Owned by this runtime: cached configurations embed this runtime's client credentials.
+  const discoveryCache = createDiscoveryCache();
   let lifecycleAbort = new AbortController();
   const clientSecrets = new Map<string, string>();
   let protection: Awaited<ReturnType<typeof createStorageProtection>> | undefined;
@@ -142,6 +145,7 @@ export function createAuthRuntime(
         Object.entries(normalized.providers).map(async ([id, provider]) => {
           const start = Date.now();
           const result = await discoverProvider(id, provider, {
+            cache: discoveryCache,
             environment: normalized.environment,
             fetchTimeoutMs: normalized.providerFetchTimeoutMs,
             clientSecret: clientSecrets.get(id) ?? '',
@@ -196,6 +200,8 @@ export function createAuthRuntime(
         sessions,
         resolveClientSecret: async (providerId) => clientSecrets.get(providerId) ?? '',
         emitAudit: (event, metadata) => audit.emit(event, metadata),
+        onLoginRateLimited: (providerId) => metrics.onLoginRateLimited?.(providerId),
+        onLoginStartLimitWarning: (warning) => metrics.onLoginStartLimitWarning?.(warning),
         clock,
       });
     },

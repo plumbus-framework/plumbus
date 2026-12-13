@@ -14,7 +14,11 @@ export type { EventEmitterConfig } from './emitter.js';
 
 // ── Consumer Registry ──
 export { ConsumerRegistry } from './consumer-registry.js';
-export type { EventConsumer, EventConsumerHandler } from './consumer-registry.js';
+export type {
+  EventConsumer,
+  EventConsumerHandler,
+  EventDeliveryControl,
+} from './consumer-registry.js';
 
 // ── Outbox Tables ──
 export { deadLetterTable, idempotencyTable, outboxTable } from './outbox.js';

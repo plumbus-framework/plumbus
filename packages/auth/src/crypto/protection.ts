@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { open, seal, type EnvelopeAad } from './envelope.js';
 import { hmacLookup } from './lookup.js';
 import {
+  keyringEntry,
   resolveKeyring,
   type Keyring,
   type SecretSource,
@@ -14,7 +15,13 @@ export interface StorageProtection {
   sealJson(recordType: string, schemaVersion: number, recordRef: string, value: unknown): string;
   openJson(recordType: string, schemaVersion: number, recordRef: string, envelope: string): unknown;
   hmac(
-    purpose: 'session-id-hmac' | 'csrf-hmac' | 'state-hmac' | 'binding-hmac' | 'user-lookup-hmac',
+    purpose:
+      | 'session-id-hmac'
+      | 'csrf-hmac'
+      | 'state-hmac'
+      | 'binding-hmac'
+      | 'user-lookup-hmac'
+      | 'client-bucket-hmac',
     value: string,
   ): string;
 }
@@ -48,7 +55,7 @@ export async function createStorageProtection(
     keyring,
     sealJson(recordType, schemaVersion, recordRef, value) {
       const plaintext = JSON.stringify(value);
-      const subkey = keyring.subkeys['envelope-aes'];
+      const subkey = keyringEntry(keyring.subkeys, 'envelope-aes');
       if (!subkey) {
         throw new Error('Missing envelope encryption subkey');
       }
@@ -68,7 +75,7 @@ export async function createStorageProtection(
       return JSON.parse(plaintext) as unknown;
     },
     hmac(purpose, value) {
-      const subkey = keyring.subkeys[purpose];
+      const subkey = keyringEntry(keyring.subkeys, purpose);
       if (!subkey) {
         throw new Error(`Missing HMAC subkey for ${purpose}`);
       }

@@ -8,6 +8,7 @@ import type { ProviderStateChange, StoredProviderEvent } from '@plumbus/payments
 import type Stripe from 'stripe';
 import { featureKeysOf } from './catalog.js';
 import { chargeForPayment, onAccount, SESSION_EXPAND } from './charges.js';
+import { isStripeMeterEvent } from './events.js';
 import {
   idOf,
   mapDispute,
@@ -75,6 +76,9 @@ export async function resolveStripeEvent(
 ): Promise<ProviderStateChange[]> {
   const accountId = event.accountId;
   const objectId = event.objectId;
+  if (event.format === 'thin' && isStripeMeterEvent(event.type)) {
+    return [await resolveMeterErrorReport(stripe, event.eventId, objectId)];
+  }
   if (!objectId) return [];
 
   if (event.format === 'thin') {
@@ -244,4 +248,73 @@ export async function resolveStripeEvent(
   }
 
   return [];
+}
+
+/** The fields of `v1.billing.meter.error_report_triggered` this adapter reads. */
+interface MeterErrorReportLike {
+  data?: {
+    validation_start?: string | null;
+    validation_end?: string | null;
+    reason?: {
+      error_count?: number | null;
+      error_types?: Array<{
+        code?: string | null;
+        sample_errors?: Array<{
+          error_message?: string | null;
+          request?: { identifier?: string | null } | null;
+        }> | null;
+      }> | null;
+    } | null;
+  } | null;
+}
+
+// A Stripe customer id is a structured token (`cus_` + base62). Stripe's
+// customer-not-found sample names it only inside its message, so the id is
+// read by its format; nothing else about the message is interpreted.
+const STRIPE_CUSTOMER_ID = /\bcus_[A-Za-z0-9]+\b/u;
+
+const dateOrNull = (value: string | null | undefined): Date | null => {
+  if (!value) return null;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date;
+};
+
+/**
+ * A meter error report is a thin event: read the full event (it lists sample
+ * errors with the identifier each rejected meter event was sent with) and the
+ * meter's event name. Stripe samples errors, so `errorCount` may be larger
+ * than the number of samples.
+ */
+async function resolveMeterErrorReport(
+  stripe: Stripe,
+  eventId: string,
+  meterId: string | null,
+): Promise<ProviderStateChange> {
+  const full = (await stripe.v2.core.events.retrieve(eventId)) as unknown as MeterErrorReportLike;
+  // The meter's event name maps the report to a configured meter; a key
+  // without billing read access still gets the samples, just unmapped.
+  const meter = meterId ? await stripe.billing.meters.retrieve(meterId).catch(() => null) : null;
+  const reason = full.data?.reason;
+  const samples = (reason?.error_types ?? []).flatMap((type) => {
+    const code = type.code ?? 'unknown';
+    return (type.sample_errors ?? []).flatMap((sample) => {
+      const identifier = sample.request?.identifier;
+      if (!identifier) return [];
+      const message = sample.error_message ?? '';
+      const customerId =
+        code === 'meter_event_customer_not_found'
+          ? (STRIPE_CUSTOMER_ID.exec(message)?.[0] ?? null)
+          : null;
+      return [{ identifier, code, message, customerId }];
+    });
+  });
+  return {
+    kind: 'usage_rejected',
+    meterId,
+    eventName: meter?.event_name ?? null,
+    windowStart: dateOrNull(full.data?.validation_start),
+    windowEnd: dateOrNull(full.data?.validation_end),
+    errorCount: reason?.error_count ?? samples.length,
+    samples,
+  };
 }

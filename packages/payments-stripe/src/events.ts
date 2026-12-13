@@ -82,10 +82,27 @@ export const STRIPE_THIN_EVENTS = [
   'v2.core.account[identity].updated',
 ] as const;
 
+/**
+ * Thin events about usage meters. Stripe checks meter events after accepting
+ * them (an unknown customer is reported here, not by `meterEvents.create`), so
+ * an app that bills usage meters needs this report to see lost usage.
+ */
+export const STRIPE_METER_EVENTS = ['v1.billing.meter.error_report_triggered'] as const;
+
+const METER_EVENTS: ReadonlySet<string> = new Set(STRIPE_METER_EVENTS);
+
 /** Where the snapshot destination takes events from: the platform itself and every seller. */
 export const STRIPE_SNAPSHOT_SOURCES = ['@self', '@accounts'] as const;
 
-const RELEVANT: ReadonlySet<string> = new Set([...STRIPE_SNAPSHOT_EVENTS, ...STRIPE_THIN_EVENTS]);
+const RELEVANT: ReadonlySet<string> = new Set([
+  ...STRIPE_SNAPSHOT_EVENTS,
+  ...STRIPE_THIN_EVENTS,
+  ...STRIPE_METER_EVENTS,
+]);
+
+export function isStripeMeterEvent(type: string): boolean {
+  return METER_EVENTS.has(type);
+}
 
 export function isRelevantStripeEvent(type: string): boolean {
   return RELEVANT.has(type);
@@ -208,6 +225,21 @@ export function verifyStripeWebhook(input: {
   }
   if (body.object === 'v2.core.event') {
     const related = body.related_object ?? null;
+    if (METER_EVENTS.has(body.type)) {
+      // A report about the platform's meter covering many customers: no tenant.
+      return {
+        eventId: body.id,
+        type: body.type,
+        format: 'thin',
+        livemode: body.livemode,
+        occurredAt: new Date(body.created),
+        accountId: body.context ?? null,
+        objectId: related?.id ?? null,
+        objectType: related?.type ?? null,
+        routing: { ...NO_ROUTING, platformWide: true },
+        payload: body,
+      };
+    }
     const isAccount = related?.type === 'v2.core.account';
     return {
       eventId: body.id,

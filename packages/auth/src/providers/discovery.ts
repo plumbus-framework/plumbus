@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import * as client from 'openid-client';
 import { PROVIDER_MAX_REDIRECTS, PROVIDER_RESPONSE_MAX_BYTES } from '../config/constants.js';
 import { resolveSecretSource, type SecretSource } from '../crypto/secret-source.js';
@@ -22,12 +23,52 @@ interface DiscoveryCacheEntry {
   config: client.Configuration;
 }
 
-const MAX_DISCOVERY_CACHE_ENTRIES = 256;
-const MAX_RETRY_DELAY_MS = 60_000;
-const discoveryCache = new Map<string, DiscoveryCacheEntry>();
+/**
+ * Discovered `openid-client` configurations, owned by one auth runtime.
+ *
+ * A cached `Configuration` carries the client registration — client id, client secret,
+ * client authentication method and the bounded fetch — so it must never be shared with
+ * another runtime that registers a different client for the same issuer. There is no
+ * process-wide cache: each runtime creates its own with `createDiscoveryCache()`.
+ */
+export interface DiscoveryCache {
+  readonly entries: Map<string, DiscoveryCacheEntry>;
+}
 
-function cacheKey(providerId: string, issuer: string): string {
-  return `${providerId}:${issuer}`;
+export function createDiscoveryCache(): DiscoveryCache {
+  return { entries: new Map() };
+}
+
+const MAX_DISCOVERY_CACHE_ENTRIES = 256;
+const DISCOVERY_CACHE_TTL_MS = 5 * 60 * 1000;
+const MAX_RETRY_DELAY_MS = 60_000;
+/** The client authentication method `discoverProvider` configures. Part of the cache fingerprint. */
+const CLIENT_AUTH_METHOD = 'client_secret_post';
+
+/**
+ * Cache key fingerprinting the whole client registration, so a changed client id, secret
+ * (e.g. rotated before `initialize()` re-runs), auth method or fetch policy never reuses
+ * a configuration built for different credentials — even within one runtime.
+ */
+function cacheKey(
+  providerId: string,
+  registration: NormalizedOidcProviderRegistration,
+  opts: Pick<DiscoverProviderOptions, 'clientSecret' | 'environment' | 'fetchTimeoutMs'>,
+): string {
+  const fingerprint = createHash('sha256')
+    .update(
+      JSON.stringify([
+        providerId,
+        registration.issuer,
+        registration.clientId,
+        CLIENT_AUTH_METHOD,
+        createHash('sha256').update(opts.clientSecret).digest('hex'),
+        opts.environment,
+        opts.fetchTimeoutMs,
+      ]),
+    )
+    .digest('hex');
+  return fingerprint;
 }
 
 async function readLimitedBody(response: Response, maxBytes: number): Promise<ArrayBuffer> {
@@ -130,6 +171,8 @@ function createBoundedFetch(
 }
 
 export interface DiscoverProviderOptions {
+  /** Cache owned by the calling runtime (see `createDiscoveryCache`). */
+  cache: DiscoveryCache;
   environment: 'development' | 'production';
   fetchTimeoutMs: number;
   clientSecret: string;
@@ -148,7 +191,8 @@ export async function discoverProvider(
   opts: DiscoverProviderOptions,
   attempt = 0,
 ): Promise<DiscoveredProvider | null> {
-  const key = cacheKey(providerId, registration.issuer);
+  const discoveryCache = opts.cache.entries;
+  const key = cacheKey(providerId, registration, opts);
   const now = Date.now();
   const cached = discoveryCache.get(key);
   if (cached) {
@@ -187,7 +231,7 @@ export async function discoverProvider(
     }
     discoveryCache.set(key, {
       config,
-      expiresAt: Date.now() + 5 * 60 * 1000,
+      expiresAt: Date.now() + DISCOVERY_CACHE_TTL_MS,
     });
     opts.availability.set(providerId, 'available');
     const result = buildDiscovered(providerId, registration.issuer, config);

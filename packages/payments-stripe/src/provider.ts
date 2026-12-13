@@ -906,7 +906,7 @@ export function stripeProvider(options: StripeProviderOptions): StripePaymentPro
         })),
     ),
 
-    async diagnose({ webhookUrl, catalog, sellers } = {}) {
+    async diagnose({ webhookUrl, catalog, sellers, meters } = {}) {
       return diagnoseStripe({
         client,
         secretKey,
@@ -914,11 +914,14 @@ export function stripeProvider(options: StripeProviderOptions): StripePaymentPro
         webhookUrl,
         catalog,
         ...(sellers === undefined ? {} : { sellers }),
+        // Undefined from @plumbus/payments releases that cannot process meter error reports.
+        ...(meters === undefined ? {} : { meters }),
       });
     },
 
-    setupWebhooks: withStripeErrors(async ({ url, sellers }: { url: string; sellers?: boolean }) =>
-      setupStripeDestinations(await client(), url, sellers ?? true),
+    setupWebhooks: withStripeErrors(
+      async ({ url, sellers, meters }: { url: string; sellers?: boolean; meters?: boolean }) =>
+        setupStripeDestinations(await client(), url, sellers ?? true, meters ?? false),
     ),
   };
   return provider;

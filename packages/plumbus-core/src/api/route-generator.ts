@@ -380,9 +380,13 @@ export function registerStreamingRoute(
       ctx.signal = disconnectController?.signal;
     }
 
-    const iterable = streamHandler(ctx, parsed.data as Record<string, unknown>);
-    const iterator = iterable[Symbol.asyncIterator]();
+    // Created inside the try: the SSE headers are already sent, so a handler (or its
+    // iterator factory) that throws synchronously must still get a sanitized error event,
+    // listener teardown and an ended stream instead of escaping to the framework.
+    let iterator: AsyncIterator<unknown> | undefined;
     try {
+      const iterable = streamHandler(ctx, parsed.data as Record<string, unknown>);
+      iterator = iterable[Symbol.asyncIterator]();
       while (true) {
         if (abortOnDisconnect && (disconnected || reply.raw.destroyed || reply.raw.writableEnded)) {
           break;
@@ -420,9 +424,12 @@ export function registerStreamingRoute(
         request.raw?.off?.('aborted', onDisconnect);
         reply.raw?.off?.('close', onDisconnect);
       }
-      await Promise.resolve()
-        .then(() => iterator.return?.())
-        .catch(() => {});
+      const started = iterator;
+      if (started !== undefined) {
+        await Promise.resolve()
+          .then(() => started.return?.())
+          .catch(() => {});
+      }
       if (!reply.raw.destroyed && !reply.raw.writableEnded) {
         reply.raw.end();
       }

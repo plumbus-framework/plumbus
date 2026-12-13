@@ -1,11 +1,11 @@
-import Fastify from 'fastify';
-import { describe, expect, it, vi } from 'vitest';
-import { z } from '@plumbus/core/zod';
 import { CapabilityRegistry, defineCapability } from '@plumbus/core';
 import { createTestContext } from '@plumbus/core/testing';
-import { registerMcpOnFastify } from '../transports/http.js';
-import { createTestMcpServer } from '../testing/create-test-mcp-server.js';
+import { z } from '@plumbus/core/zod';
+import Fastify from 'fastify';
+import { describe, expect, it, vi } from 'vitest';
 import { createMcpJobCompletionSync } from '../tasks/job-completion.js';
+import { createTestMcpServer } from '../testing/create-test-mcp-server.js';
+import { registerMcpOnFastify } from '../transports/http.js';
 
 it('authenticates the HTTP transport while preserving public discovery', async () => {
   const app = Fastify();

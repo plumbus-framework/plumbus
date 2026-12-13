@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { isRelevantStripeEvent, verifyStripeWebhook } from '../events.js';
+import { stripeProvider } from '../provider.js';
 import {
+  createStripeHttpStub,
   signStripeWebhook,
   stripeSnapshotEvent,
   stripeThinAccountEvent,
@@ -183,5 +185,204 @@ describe('verifyStripeWebhook — platform events', () => {
       objectType: 'entitlements.active_entitlement_summary',
     });
     expect(event.routing.customerId).toBe('cus_7');
+  });
+});
+
+describe('usage meter error reports', () => {
+  const meterReport = (overrides: Record<string, unknown> = {}) => ({
+    id: 'evt_meter_1',
+    object: 'v2.core.event',
+    type: 'v1.billing.meter.error_report_triggered',
+    livemode: false,
+    created: '2026-12-01T10:00:00.000Z',
+    context: null,
+    reason: null,
+    related_object: { id: 'mtr_1', type: 'billing.meter', url: '/v1/billing/meters/mtr_1' },
+    ...overrides,
+  });
+
+  it('is relevant and routed platform-wide, without a seller', () => {
+    expect(isRelevantStripeEvent('v1.billing.meter.error_report_triggered')).toBe(true);
+    const event = verify(signStripeWebhook({ payload: meterReport(), secret: 'whsec_a' }));
+    expect(event).toMatchObject({
+      eventId: 'evt_meter_1',
+      format: 'thin',
+      accountId: null,
+      objectId: 'mtr_1',
+      objectType: 'billing.meter',
+      routing: {
+        tenantId: null,
+        customerId: null,
+        paymentId: null,
+        subscriptionId: null,
+        platformWide: true,
+      },
+    });
+  });
+
+  it('resolves the full report: identifiers, codes, and the customer of not-found samples', async () => {
+    const stub = createStripeHttpStub();
+    const provider = stripeProvider({
+      secretKey: 'sk_test_1',
+      webhookSecrets: ['whsec_a'],
+      httpClient: stub.httpClient,
+      maxNetworkRetries: 0,
+    });
+    stub.on('GET /v2/core/events/*', () => ({
+      ...meterReport(),
+      data: {
+        developer_message_summary: 'There were 3 errors',
+        validation_start: '2026-12-01T09:00:00.000Z',
+        validation_end: '2026-12-01T10:00:00.000Z',
+        reason: {
+          error_count: 7,
+          error_types: [
+            {
+              code: 'meter_event_customer_not_found',
+              error_count: 6,
+              sample_errors: [
+                {
+                  error_message: 'No customer with id cus_Gone123 was found',
+                  request: { identifier: 'plumbus-ai:rec-1' },
+                },
+                { error_message: 'customer missing', request: { identifier: 'plumbus-ai:rec-2' } },
+              ],
+            },
+            {
+              code: 'timestamp_too_far_in_past',
+              error_count: 1,
+              sample_errors: [
+                {
+                  error_message: 'Timestamp cus_NotACustomer too old',
+                  request: { identifier: 'call-9' },
+                },
+                { error_message: 'no identifier', request: null },
+              ],
+            },
+          ],
+        },
+      },
+    }));
+    stub.on('GET /v1/billing/meters/*', () => ({
+      id: 'mtr_1',
+      object: 'billing.meter',
+      event_name: 'ai_tokens',
+    }));
+
+    const changes = await provider.resolveEvent({
+      eventId: 'evt_meter_1',
+      type: 'v1.billing.meter.error_report_triggered',
+      format: 'thin',
+      livemode: false,
+      accountId: null,
+      objectId: 'mtr_1',
+      objectType: 'billing.meter',
+    });
+    expect(changes).toEqual([
+      {
+        kind: 'usage_rejected',
+        meterId: 'mtr_1',
+        eventName: 'ai_tokens',
+        windowStart: new Date('2026-12-01T09:00:00.000Z'),
+        windowEnd: new Date('2026-12-01T10:00:00.000Z'),
+        errorCount: 7,
+        samples: [
+          {
+            identifier: 'plumbus-ai:rec-1',
+            code: 'meter_event_customer_not_found',
+            message: 'No customer with id cus_Gone123 was found',
+            customerId: 'cus_Gone123',
+          },
+          {
+            identifier: 'plumbus-ai:rec-2',
+            code: 'meter_event_customer_not_found',
+            message: 'customer missing',
+            customerId: null,
+          },
+          {
+            identifier: 'call-9',
+            code: 'timestamp_too_far_in_past',
+            message: 'Timestamp cus_NotACustomer too old',
+            customerId: null,
+          },
+        ],
+      },
+    ]);
+    expect(stub.requests.map((r) => `${r.method} ${r.path}`)).toEqual([
+      'GET /v2/core/events/evt_meter_1',
+      'GET /v1/billing/meters/mtr_1',
+    ]);
+  });
+
+  it('still reports the samples when the meter cannot be read (restricted key)', async () => {
+    const stub = createStripeHttpStub();
+    const provider = stripeProvider({
+      secretKey: 'rk_test_1',
+      webhookSecrets: ['whsec_a'],
+      httpClient: stub.httpClient,
+      maxNetworkRetries: 0,
+    });
+    stub.on('GET /v2/core/events/*', () => ({
+      ...meterReport(),
+      data: {
+        reason: {
+          error_count: 1,
+          error_types: [
+            {
+              code: 'meter_event_customer_not_found',
+              sample_errors: [
+                {
+                  error_message: 'No customer with id cus_X1 was found',
+                  request: { identifier: 'plumbus-ai:rec-1' },
+                },
+              ],
+            },
+          ],
+        },
+      },
+    }));
+    stub.on('GET /v1/billing/meters/*', () => ({
+      status: 403,
+      body: { error: { type: 'invalid_request_error', message: 'permission' } },
+    }));
+    const [change] = await provider.resolveEvent({
+      eventId: 'evt_meter_2',
+      type: 'v1.billing.meter.error_report_triggered',
+      format: 'thin',
+      livemode: false,
+      accountId: null,
+      objectId: 'mtr_1',
+      objectType: 'billing.meter',
+    });
+    expect(change).toMatchObject({
+      kind: 'usage_rejected',
+      eventName: null,
+      samples: [{ identifier: 'plumbus-ai:rec-1', customerId: 'cus_X1' }],
+    });
+  });
+
+  it('propagates a failed event read so the worker retries', async () => {
+    const stub = createStripeHttpStub();
+    const provider = stripeProvider({
+      secretKey: 'sk_test_1',
+      webhookSecrets: ['whsec_a'],
+      httpClient: stub.httpClient,
+      maxNetworkRetries: 0,
+    });
+    stub.on('GET /v2/core/events/*', () => ({
+      status: 500,
+      body: { error: { type: 'api_error', message: 'boom' } },
+    }));
+    await expect(
+      provider.resolveEvent({
+        eventId: 'evt_meter_1',
+        type: 'v1.billing.meter.error_report_triggered',
+        format: 'thin',
+        livemode: false,
+        accountId: null,
+        objectId: 'mtr_1',
+        objectType: 'billing.meter',
+      }),
+    ).rejects.toBeDefined();
   });
 });

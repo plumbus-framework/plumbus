@@ -19,6 +19,8 @@ export interface FakeOidcProvider {
   port: number;
   close(): Promise<void>;
   lastAuthorizeParams: Record<string, string> | null;
+  /** Form body of the most recent token request (includes `client_id` / `client_secret`). */
+  lastTokenRequest: Record<string, string> | null;
   issueCodeFor(claims: Record<string, unknown>): string;
 }
 
@@ -43,6 +45,7 @@ export async function startFakeOidcProvider(
   jwk.alg = 'RS256';
 
   let lastAuthorizeParams: Record<string, string> | null = null;
+  let lastTokenRequest: Record<string, string> | null = null;
   const codes = new Map<string, CodeEntry>();
   const accessTokens = new Map<string, AccessTokenEntry>();
   const defaultSub = opts.subOverride ?? 'test-subject';
@@ -120,6 +123,7 @@ export async function startFakeOidcProvider(
 
   app.post('/token', async (req, reply) => {
     const body = req.body as Record<string, string>;
+    lastTokenRequest = { ...body };
     const code = body.code;
     if (!code) {
       return reply.code(400).send({ error: 'invalid_grant' });
@@ -197,6 +201,9 @@ export async function startFakeOidcProvider(
     port,
     get lastAuthorizeParams() {
       return lastAuthorizeParams;
+    },
+    get lastTokenRequest() {
+      return lastTokenRequest;
     },
     issueCodeFor(claims) {
       const code = randomBytes(16).toString('hex');

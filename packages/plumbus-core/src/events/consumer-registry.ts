@@ -3,10 +3,23 @@ import { resolveRetryPolicy, type RetryPolicy } from '../config/index.js';
 import { DataValidationError } from '../errors/index.js';
 import type { EventEnvelope } from '../types/event.js';
 
+/** Per-delivery controls the event worker hands to a consumer. */
+export interface EventDeliveryControl {
+  /**
+   * Aborted with a `DeliveryAbandonedError` when the worker shuts down before this
+   * delivery finishes. Pass it to cancelable work; whatever the handler does after it
+   * fires is discarded (the delivery is not acknowledged and will be redelivered).
+   */
+  signal: AbortSignal;
+}
+
 /**
  * A consumer function that handles a delivered event.
  */
-export type EventConsumerHandler = (envelope: EventEnvelope) => Promise<void>;
+export type EventConsumerHandler = (
+  envelope: EventEnvelope,
+  delivery?: EventDeliveryControl,
+) => Promise<void>;
 
 export interface EventConsumer {
   /** Unique identifier for this consumer (used for idempotency tracking) */

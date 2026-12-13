@@ -54,6 +54,14 @@ export interface AuthRuntimeConfig {
   transactions?: {
     ttl?: Duration;
     maxOutstandingPerBrowser?: number;
+    /**
+     * Per-client limit on `GET /auth/login[/:provider]`, checked before a login
+     * transaction is created. Clients are keyed by Fastify `request.ip` (IPv6 by /64),
+     * so configure `trustProxy` behind a proxy. `false` disables it (only when an
+     * upstream gateway already rate-limits these routes).
+     * Defaults: `{ max: 60, window: '1m', maxTrackedClients: 10_000, overflowMax: 600 }`.
+     */
+    loginStartLimit?: false | LoginStartLimitConfig;
   };
 
   loginContext?: {
@@ -84,6 +92,31 @@ export interface AuthRuntimeConfig {
   deployment?: {
     assumeSameSite?: boolean;
   };
+}
+
+export interface LoginStartLimitConfig {
+  /** Login starts allowed per client per window (default 60, 1–10000). */
+  max?: number;
+  /** Window duration (default `"1m"`, 1s–1h). */
+  window?: Duration;
+  /**
+   * Client keys tracked at once (default 10000, 100–1000000). Live windows are never
+   * evicted: once the table is full, new IPv6 /64s are charged to their /48 and
+   * everything else to one shared overflow bucket.
+   */
+  maxTrackedClients?: number;
+  /**
+   * Login starts per window for the shared overflow bucket used while the client table
+   * is full (default `10 × max`, at most 100000; range 1–100000).
+   */
+  overflowMax?: number;
+  /**
+   * Also limit loopback/private/shared/link-local client addresses (default `false`).
+   * By default such an address is never limited, because it is usually a proxy or load
+   * balancer that every user shares, even when it arrives as a forwarded hop. Set `true`
+   * when `trustProxy` resolves to the real client and intranet clients should be limited.
+   */
+  limitPrivateClients?: boolean;
 }
 
 export interface OidcProviderRegistration {
@@ -118,6 +151,18 @@ export interface NormalizedAuthRuntimeConfig {
   transactions: {
     ttlMs: number;
     maxOutstandingPerBrowser: number;
+    /**
+     * `null` when disabled with `loginStartLimit: false`. Always set by
+     * `validateAuthRuntimeConfig`; optional so configs built by hand without it still
+     * type-check (absent means the defaults).
+     */
+    loginStartLimit?: {
+      max: number;
+      windowMs: number;
+      maxTrackedClients: number;
+      overflowMax: number;
+      limitPrivateClients?: boolean;
+    } | null;
   };
 
   loginContext?: {

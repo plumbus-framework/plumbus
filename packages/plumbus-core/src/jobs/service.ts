@@ -46,6 +46,33 @@ function getRowsAffected(result: unknown): number {
   return 0;
 }
 
+/**
+ * True unless the driver reports that the update matched no row. A result shape without a
+ * row count counts as written, so a driver this module does not know never suppresses a
+ * job's completion hook.
+ */
+function wroteRow(result: unknown): boolean {
+  const r = result as { rowCount?: unknown; count?: unknown; length?: unknown } | null | undefined;
+  const known =
+    typeof r?.rowCount === 'number' ||
+    typeof r?.count === 'number' ||
+    typeof r?.length === 'number';
+  return !known || getRowsAffected(result) > 0;
+}
+
+/** Identifies one claim of a job (see `claimForExecution`). */
+export interface JobClaimFence {
+  claimedAt?: Date;
+}
+
+function claimFence(id: string, claimedAt: Date) {
+  return and(
+    eq(jobExecutionsTable.id, id),
+    eq(jobExecutionsTable.status, JobExecutionStatus.Running),
+    eq(jobExecutionsTable.startedAt, claimedAt),
+  );
+}
+
 export function createJobService(db: PostgresJsDatabase) {
   return {
     async create(input: CreateJobExecutionInput): Promise<JobExecutionRecord> {
@@ -82,10 +109,10 @@ export function createJobService(db: PostgresJsDatabase) {
     /**
      * Atomically transition queued → running. Returns true when this worker won the claim.
      */
-    async markRunning(id: string): Promise<boolean> {
+    async markRunning(id: string, startedAt: Date = new Date()): Promise<boolean> {
       const result = await db
         .update(jobExecutionsTable)
-        .set({ status: JobExecutionStatus.Running, startedAt: new Date() })
+        .set({ status: JobExecutionStatus.Running, startedAt })
         .where(
           and(
             eq(jobExecutionsTable.id, id),
@@ -100,11 +127,15 @@ export function createJobService(db: PostgresJsDatabase) {
      * Reclaim a stale running job after worker crash (visibility timeout exceeded).
      * Returns true when this worker won the reclaim.
      */
-    async reclaimStaleRunning(id: string, staleAfterMs: number): Promise<boolean> {
+    async reclaimStaleRunning(
+      id: string,
+      staleAfterMs: number,
+      startedAt: Date = new Date(),
+    ): Promise<boolean> {
       const cutoff = new Date(Date.now() - staleAfterMs);
       const result = await db
         .update(jobExecutionsTable)
-        .set({ startedAt: new Date() })
+        .set({ startedAt })
         .where(
           and(
             eq(jobExecutionsTable.id, id),
@@ -119,11 +150,32 @@ export function createJobService(db: PostgresJsDatabase) {
      * Atomically claim a job for execution, or decide whether to ack or retry delivery.
      */
     async tryClaimForExecution(id: string, staleAfterMs: number): Promise<JobClaimResult> {
-      const claimed = await this.markRunning(id);
-      if (claimed) {
-        return JobClaimResult.Claimed;
-      }
+      return (await this.claimForExecution(id, staleAfterMs)).result;
+    },
 
+    /**
+     * Like {@link tryClaimForExecution}, but a won claim also returns `claimedAt`: the
+     * `started_at` this worker wrote. It identifies the claim, so {@link releaseClaim} and
+     * fenced `markCompleted` / `markFailed` act only while no other worker has reclaimed the
+     * job (a reclaim writes a new `started_at`).
+     */
+    async claimForExecution(
+      id: string,
+      staleAfterMs: number,
+    ): Promise<{ result: JobClaimResult; claimedAt?: Date }> {
+      const claimedAt = new Date();
+      if (await this.markRunning(id, claimedAt)) {
+        return { result: JobClaimResult.Claimed, claimedAt };
+      }
+      return { result: await this.decideUnclaimed(id, staleAfterMs, claimedAt), claimedAt };
+    },
+
+    /** Terminal / reclaim / retry decision when the queued → running claim did not apply. */
+    async decideUnclaimed(
+      id: string,
+      staleAfterMs: number,
+      claimedAt: Date,
+    ): Promise<JobClaimResult> {
       const record = await this.getById(id);
       if (!record) {
         throw new Error(`Job execution "${id}" not found`);
@@ -140,7 +192,7 @@ export function createJobService(db: PostgresJsDatabase) {
       if (record.status === JobExecutionStatus.Running) {
         const startedAt = record.startedAt?.getTime();
         if (startedAt !== undefined && Date.now() - startedAt > staleAfterMs) {
-          const reclaimed = await this.reclaimStaleRunning(id, staleAfterMs);
+          const reclaimed = await this.reclaimStaleRunning(id, staleAfterMs, claimedAt);
           if (reclaimed) {
             return JobClaimResult.Claimed;
           }
@@ -180,26 +232,67 @@ export function createJobService(db: PostgresJsDatabase) {
       return rowsAffected > 0;
     },
 
-    async markCompleted(id: string, output: unknown): Promise<void> {
-      await db
+    /**
+     * Hand a claimed job back (running → queued) before its capability ran, e.g. when the
+     * worker shuts down between claim and execution, so the next delivery claims it at once
+     * instead of waiting for the stale-running timeout. Applies only while the row still
+     * carries this claim's `claimedAt`. Returns true when released.
+     */
+    async releaseClaim(id: string, claimedAt: Date): Promise<boolean> {
+      const result = await db
+        .update(jobExecutionsTable)
+        .set({ status: JobExecutionStatus.Queued, startedAt: null })
+        .where(claimFence(id, claimedAt));
+      return getRowsAffected(result) > 0;
+    },
+
+    /**
+     * Record the job's result. With `fence.claimedAt` (from {@link claimForExecution}) the
+     * write applies only while the job is still running under that claim, so a worker whose
+     * claim was reclaimed by another cannot overwrite the new owner's outcome. Resolves
+     * `true` when the result was recorded, `false` when the fence (or a missing row) kept it out.
+     */
+    async recordCompleted(id: string, output: unknown, fence?: JobClaimFence): Promise<boolean> {
+      const result = await db
         .update(jobExecutionsTable)
         .set({
           status: JobExecutionStatus.Completed,
           outputJson: output,
           completedAt: new Date(),
         })
-        .where(eq(jobExecutionsTable.id, id));
+        .where(fence?.claimedAt ? claimFence(id, fence.claimedAt) : eq(jobExecutionsTable.id, id));
+      return wroteRow(result);
     },
 
-    async markFailed(id: string, error: { code: string; message: string }): Promise<void> {
-      await db
+    /** Record a failure; fenced like {@link recordCompleted}. Resolves `true` when recorded. */
+    async recordFailed(
+      id: string,
+      error: { code: string; message: string },
+      fence?: JobClaimFence,
+    ): Promise<boolean> {
+      const result = await db
         .update(jobExecutionsTable)
         .set({
           status: JobExecutionStatus.Failed,
           errorJson: error,
           completedAt: new Date(),
         })
-        .where(eq(jobExecutionsTable.id, id));
+        .where(fence?.claimedAt ? claimFence(id, fence.claimedAt) : eq(jobExecutionsTable.id, id));
+      return wroteRow(result);
+    },
+
+    /** Record the job's result (unfenced unless `fence` is given). See {@link recordCompleted}. */
+    async markCompleted(id: string, output: unknown, fence?: JobClaimFence): Promise<void> {
+      await this.recordCompleted(id, output, fence);
+    },
+
+    /** Record a failure (unfenced unless `fence` is given). See {@link recordFailed}. */
+    async markFailed(
+      id: string,
+      error: { code: string; message: string },
+      fence?: JobClaimFence,
+    ): Promise<void> {
+      await this.recordFailed(id, error, fence);
     },
 
     async markDeadLettered(id: string, error: { code: string; message: string }): Promise<void> {

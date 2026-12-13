@@ -531,6 +531,134 @@ describe('registerStreamingRoute', () => {
 
     expect(cleanedUp).toBe(true);
   });
+
+  function makeSyncThrowSetup(streamHandler: unknown) {
+    const written: string[] = [];
+    const listeners = { on: 0, off: 0 };
+    const reply = {
+      raw: {
+        destroyed: false,
+        writableEnded: false,
+        writableFinished: false,
+        writeHead: vi.fn(),
+        write: vi.fn((chunk: string) => {
+          written.push(chunk);
+          return true;
+        }),
+        end: vi.fn(() => {
+          reply.raw.writableEnded = true;
+        }),
+        once: vi.fn(() => {
+          listeners.on += 1;
+        }),
+        off: vi.fn(() => {
+          listeners.off += 1;
+        }),
+      },
+    };
+    const authContext = {
+      userId: 'u1',
+      roles: ['admin'],
+      scopes: [],
+      provider: 'test' as const,
+      tenantId: 'tenant-1',
+    };
+    const config = {
+      ...makeMockConfig(),
+      authAdapter: { authenticate: vi.fn().mockResolvedValue(authContext) },
+      createDependencies: vi.fn().mockReturnValue({
+        auth: authContext,
+        data: {},
+        audit: { record: vi.fn(async () => {}) },
+      }),
+    };
+    const cap = makeCapability({
+      kind: 'action',
+      name: 'streamSyncThrow',
+      input: z.object({ prompt: z.string() }),
+      output: z.object({ text: z.string() }),
+      access: { roles: ['admin'] },
+      handler: async () => ({ text: 'ok' }),
+    });
+    const app = makeMockApp();
+    registerStreamingRoute(app as any, cap, config as any, streamHandler as any, {
+      abortOnDisconnect: true,
+    });
+    const handler = app.post.mock.calls[0]?.[1];
+    const request = {
+      headers: { authorization: 'Bearer t' },
+      body: { prompt: 'hi' },
+      ip: '127.0.0.1',
+      raw: { once: vi.fn(), off: vi.fn() },
+    };
+    return { handler, reply, request, written, listeners };
+  }
+
+  it('turns a synchronous throw in the stream handler into a sanitized SSE error and ends the stream', async () => {
+    const streamHandler = vi.fn(() => {
+      throw new Error('db password=hunter2 leaked');
+    });
+    const { handler, reply, request, written } = makeSyncThrowSetup(streamHandler);
+
+    await expect(handler(request, reply)).resolves.toBeUndefined();
+
+    expect(streamHandler).toHaveBeenCalledTimes(1);
+    expect(reply.raw.writeHead).toHaveBeenCalledWith(200, expect.anything());
+    expect(written).toHaveLength(1);
+    const payload = JSON.parse(written[0]?.replace(/^data: /, '').trim() ?? '{}');
+    expect(payload).toMatchObject({ type: 'error', error: { code: 'internal' } });
+    expect(written.join('')).not.toContain('hunter2');
+    expect(reply.raw.end).toHaveBeenCalledTimes(1);
+    // Disconnect listeners are removed.
+    expect(request.raw.off).toHaveBeenCalledWith('aborted', expect.any(Function));
+    expect(reply.raw.off).toHaveBeenCalledWith('close', expect.any(Function));
+  });
+
+  it('turns a synchronous throw while creating the iterator into a sanitized SSE error and ends the stream', async () => {
+    const streamHandler = vi.fn(() => ({
+      [Symbol.asyncIterator]() {
+        throw new Error('iterator secret=s3cr3t');
+      },
+    }));
+    const { handler, reply, request, written } = makeSyncThrowSetup(streamHandler);
+
+    await expect(handler(request, reply)).resolves.toBeUndefined();
+
+    expect(written).toHaveLength(1);
+    const payload = JSON.parse(written[0]?.replace(/^data: /, '').trim() ?? '{}');
+    expect(payload).toMatchObject({ type: 'error', error: { code: 'internal' } });
+    expect(written.join('')).not.toContain('s3cr3t');
+    expect(reply.raw.end).toHaveBeenCalledTimes(1);
+    expect(reply.raw.off).toHaveBeenCalledWith('close', expect.any(Function));
+  });
+
+  it('handles a stream handler that returns a non-iterable without leaking the TypeError', async () => {
+    const streamHandler = vi.fn(() => ({}));
+    const { handler, reply, request, written } = makeSyncThrowSetup(streamHandler);
+    await expect(handler(request, reply)).resolves.toBeUndefined();
+    const payload = JSON.parse(written[0]?.replace(/^data: /, '').trim() ?? '{}');
+    expect(payload).toMatchObject({ type: 'error', error: { code: 'internal' } });
+    expect(reply.raw.end).toHaveBeenCalledTimes(1);
+  });
+
+  it('still calls iterator.return and ends the stream when next() rejects', async () => {
+    const returned = vi.fn(async () => ({ done: true as const, value: undefined }));
+    const streamHandler = vi.fn(() => ({
+      [Symbol.asyncIterator]() {
+        return {
+          next: async () => {
+            throw new Error('upstream secret=abc');
+          },
+          return: returned,
+        };
+      },
+    }));
+    const { handler, reply, request, written } = makeSyncThrowSetup(streamHandler);
+    await expect(handler(request, reply)).resolves.toBeUndefined();
+    expect(written.join('')).not.toContain('abc');
+    expect(returned).toHaveBeenCalledTimes(1);
+    expect(reply.raw.end).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('registerAllRoutes', () => {
