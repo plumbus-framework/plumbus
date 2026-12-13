@@ -62,11 +62,14 @@ function exportedValues(value: unknown): unknown[] {
   return [value];
 }
 
+const DISCOVERY_IMPORT_CONCURRENCY = 12;
+
 /**
  * Scan a directory for .ts/.js files and dynamically import all exports.
  * Test files (`*.test.*`, `*.spec.*`, anything under `__tests__/`) and `.d.ts` are skipped:
  * they cannot be imported outside the test runner.
- * Returns every exported value (collections expanded, each value once).
+ * Imports run with bounded concurrency and results are assembled in deterministic
+ * sorted path order (collections expanded, each value once).
  */
 async function scanDir(dir: string, strictKind?: string): Promise<unknown[]> {
   if (!fs.existsSync(dir)) return [];
@@ -83,25 +86,53 @@ async function scanDir(dir: string, strictKind?: string): Promise<unknown[]> {
         !f.endsWith('.spec.ts') &&
         !f.endsWith('.spec.js') &&
         !f.split(path.sep).includes('__tests__'),
-    );
+    )
+    .sort();
+
+  const perFileValues: Array<unknown[] | undefined> = new Array(files.length);
+  const perFileErrors: Array<string | undefined> = new Array(files.length);
+
+  let nextIndex = 0;
+  const workerCount = Math.min(DISCOVERY_IMPORT_CONCURRENCY, files.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < files.length) {
+        const idx = nextIndex++;
+        const file = files[idx];
+        if (!file) continue;
+        const filePath = path.join(dir, file);
+        const fileUrl = pathToFileURL(filePath).href;
+        try {
+          const mod = (await import(fileUrl)) as Record<string, unknown>;
+          const collected: unknown[] = [];
+          for (const value of Object.values(mod)) {
+            collected.push(...exportedValues(value));
+          }
+          perFileValues[idx] = collected;
+        } catch {
+          // The underlying error is not included: module-scope errors can carry secrets.
+          perFileErrors[idx] = file;
+        }
+      }
+    }),
+  );
 
   const exports: unknown[] = [];
-  for (const file of files) {
-    const filePath = path.join(dir, file);
-    const fileUrl = pathToFileURL(filePath).href;
-    try {
-      const mod = (await import(fileUrl)) as Record<string, unknown>;
-      for (const value of Object.values(mod)) {
-        exports.push(...exportedValues(value));
-      }
-    } catch {
-      // The underlying error is not included: module-scope errors can carry secrets.
-      if (strictKind)
-        throw new PlumbusError('validation', `Unable to load ${strictKind} module: ${file}`, {
+  for (let i = 0; i < files.length; i++) {
+    const failedFile = perFileErrors[i];
+    if (failedFile) {
+      if (strictKind) {
+        throw new PlumbusError('validation', `Unable to load ${strictKind} module: ${failedFile}`, {
           kind: strictKind,
-          file,
+          file: failedFile,
         });
+      }
       // Non-strict directories skip files that fail to import
+      continue;
+    }
+    const values = perFileValues[i];
+    if (values) {
+      exports.push(...values);
     }
   }
   // The same resource exported twice (by name and inside a collection) counts once.

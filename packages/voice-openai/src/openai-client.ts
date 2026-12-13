@@ -15,7 +15,7 @@ export interface OpenAIAudioClientLike {
       create(body: Record<string, unknown>): Promise<{ text?: string | null }>;
     };
     speech: {
-      create(body: Record<string, unknown>): Promise<Response>;
+      create(body: Record<string, unknown>, options?: { signal?: AbortSignal }): Promise<Response>;
     };
   };
 }

@@ -54,4 +54,16 @@ describe('provider-kit barrel', () => {
       expect(value).not.toBeUndefined();
     }
   });
+
+  it('decodeBase64Audio and decodeHexAudio return isolated ArrayBuffers (never shared pool slabs)', () => {
+    const b64 = kit.decodeBase64Audio(Buffer.from([1, 2, 3, 4]).toString('base64'));
+    expect(Array.from(b64)).toEqual([1, 2, 3, 4]);
+    expect(b64.byteOffset).toBe(0);
+    expect(b64.buffer.byteLength).toBe(4);
+
+    const hex = kit.decodeHexAudio('0a0b0c');
+    expect(Array.from(hex)).toEqual([10, 11, 12]);
+    expect(hex.byteOffset).toBe(0);
+    expect(hex.buffer.byteLength).toBe(3);
+  });
 });

@@ -22,11 +22,13 @@ export interface VoiceSessionBudget {
   ): VoiceSessionBudgetState;
 }
 
+const nonNegativeFiniteSchema = z.number().finite().nonnegative();
+const budgetRecordSchema = z.record(nonNegativeFiniteSchema.optional());
+
 export function createVoiceSessionBudget(
   config: VoiceSessionBudgetConfig = {},
 ): VoiceSessionBudget {
-  const amount = z.number().finite().nonnegative();
-  if (!z.record(amount.optional()).safeParse(config).success)
+  if (!budgetRecordSchema.safeParse(config).success)
     throw new PlumbusError(ErrorCode.Validation, 'Invalid voice session budget');
   const state: VoiceSessionBudgetState = {
     connectionMinutes: 0,
@@ -42,7 +44,7 @@ export function createVoiceSessionBudget(
       return { ...state };
     },
     check(nextUsage = {}) {
-      if (!z.record(amount.optional()).safeParse(nextUsage).success)
+      if (!budgetRecordSchema.safeParse(nextUsage).success)
         return { allowed: false, reason: 'Invalid voice usage' };
       const nextState = mergeUsage(state, nextUsage);
 
@@ -99,7 +101,7 @@ export function createVoiceSessionBudget(
       return { allowed: true };
     },
     record(usage) {
-      if (!z.record(amount.optional()).safeParse(usage).success)
+      if (!budgetRecordSchema.safeParse(usage).success)
         throw new PlumbusError(ErrorCode.Validation, 'Invalid voice usage');
       const nextState = mergeUsage(state, usage);
       state.connectionMinutes = nextState.connectionMinutes;

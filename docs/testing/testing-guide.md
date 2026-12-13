@@ -27,6 +27,10 @@ The default suite never starts Laya model inference or downloads weights. The
 stops servers it starts for a one-off run. Use its explicit `start`/`smoke`/`stop`
 commands when a persistent test endpoint is needed.
 
+### Memory & GC regression suite (`pnpm test:memory`)
+
+Opt-in `*.memory.test.ts` suites run heap-growth soak and `FinalizationRegistry` garbage-collection assertions with `--expose-gc` via `pnpm test:memory` (excluded from the default `pnpm test` run). `@plumbus/core/testing` (0.8.9+) exports `forceGc`, `assertGarbageCollected`, and `assertBoundedHeapGrowth` for writing bounded-memory and leak-regression tests.
+
 ## Setup
 
 ```typescript

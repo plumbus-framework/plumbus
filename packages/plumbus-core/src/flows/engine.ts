@@ -251,6 +251,12 @@ export function createFlowEngine(config: FlowEngineConfig) {
   const claims = new Map<string, string>();
   const claimScope = new AsyncLocalStorage<{ id: string; token: string }>();
 
+  function releaseClaim(executionId: string, leaseToken?: string): void {
+    if (!leaseToken || claims.get(executionId) === leaseToken) {
+      claims.delete(executionId);
+    }
+  }
+
   /**
    * Start a new flow execution.
    */
@@ -477,13 +483,23 @@ export function createFlowEngine(config: FlowEngineConfig) {
         throw new LeaseLostError('Flow must be claimed before execution', { executionId });
       }
     }
-    return claimScope.run({ id: executionId, token }, () => runClaimedStep(executionId, ctx));
+    try {
+      return await claimScope.run({ id: executionId, token }, () =>
+        runClaimedStep(executionId, ctx),
+      );
+    } catch (err) {
+      if (err instanceof LeaseLostError || err instanceof FlowCancelledError) {
+        releaseClaim(executionId, token);
+      }
+      throw err;
+    }
   }
 
   async function runClaimedStep(
     executionId: string,
     ctx: ExecutionContext,
   ): Promise<FlowExecution> {
+    const token = claimScope.getStore()?.token;
     const rows = await db
       .select()
       .from(flowExecutionsTable)
@@ -492,10 +508,12 @@ export function createFlowEngine(config: FlowEngineConfig) {
 
     const row = rows[0] as FlowExecutionRow | undefined;
     if (!row) {
+      releaseClaim(executionId, token);
       throw new Error(`Flow execution "${executionId}" not found`);
     }
 
     if (isTerminal(row.status as FlowStatus)) {
+      releaseClaim(executionId, token);
       return { id: row.id, flowName: row.flowName, status: row.status };
     }
 
@@ -503,14 +521,17 @@ export function createFlowEngine(config: FlowEngineConfig) {
 
     const flow = registry.get(row.flowName);
     if (!flow) {
+      releaseClaim(executionId, token);
       throw new Error(`Flow "${row.flowName}" is not registered`);
     }
 
     // Do not auto-run event waits, and do not run delayed waits until due.
     if (row.status === FlowStatus.Waiting && row.waitingForEvent) {
+      releaseClaim(executionId, token);
       return { id: row.id, flowName: row.flowName, status: FlowStatus.Waiting };
     }
     if (row.status === FlowStatus.Waiting && row.wakeAt && row.wakeAt.getTime() > Date.now()) {
+      releaseClaim(executionId, token);
       return { id: row.id, flowName: row.flowName, status: FlowStatus.Waiting };
     }
 
@@ -621,100 +642,111 @@ export function createFlowEngine(config: FlowEngineConfig) {
 
     // Start automatic heartbeat timer
     let leaseLost = false;
+    let heartbeatStopped = false;
+    let heartbeatInFlight = false;
     let heartbeatTickCount = 0;
     const heartbeatStartedAtMs = Date.now();
     const heartbeatTimer = setInterval(async () => {
-      heartbeatTickCount += 1;
-      const tick = heartbeatTickCount;
-      const firedAtMs = Date.now();
-      const expectedFireAtMs = heartbeatStartedAtMs + tick * heartbeatIntervalMs;
-      const driftMs = firedAtMs - expectedFireAtMs;
-      // D2 diagnostic: emit one log line per heartbeat tick so we can see
-      // whether ticks are firing on schedule (event-loop starvation shows up
-      // here as large positive `driftMs`). First tick is logged at `info`
-      // because that's typically enough for a post-mortem; subsequent ticks
-      // at `debug` to avoid log spam for long-running flows.
-      if (logger) {
-        const payload = {
-          executionId,
-          workerId,
-          step: currentStepName,
-          tick,
-          firedAtMs,
-          expectedFireAtMs,
-          driftMs,
-          heartbeatIntervalMs,
-        };
-        if (tick === 1) {
-          logger.info('flow.heartbeat.tick', payload);
-        } else {
-          logger.debug('flow.heartbeat.tick', payload);
-        }
-      }
-      let extended: boolean;
+      if (heartbeatStopped || heartbeatInFlight) return;
+      heartbeatInFlight = true;
       try {
-        extended = await extendLease(executionId);
-      } catch (err) {
-        // Transient infrastructure failure (DB connection blip, pool
-        // contention under load): the row was not touched, so the lease is
-        // most likely still valid and the next tick simply retries. This
-        // must NOT take the lease-lost path (the step is still healthy) and
-        // must NOT escape the interval callback — an async setInterval
-        // callback has no awaiter, so a throw here surfaces as a
-        // process-level unhandled rejection.
+        heartbeatTickCount += 1;
+        const tick = heartbeatTickCount;
+        const firedAtMs = Date.now();
+        const expectedFireAtMs = heartbeatStartedAtMs + tick * heartbeatIntervalMs;
+        const driftMs = firedAtMs - expectedFireAtMs;
+        // D2 diagnostic: emit one log line per heartbeat tick so we can see
+        // whether ticks are firing on schedule (event-loop starvation shows up
+        // here as large positive `driftMs`). First tick is logged at `info`
+        // because that's typically enough for a post-mortem; subsequent ticks
+        // at `debug` to avoid log spam for long-running flows.
         if (logger) {
-          logger.warn('flow.heartbeat.extend_failed', {
+          const payload = {
             executionId,
             workerId,
             step: currentStepName,
             tick,
-            error: err instanceof Error ? err.message : String(err),
-          });
+            firedAtMs,
+            expectedFireAtMs,
+            driftMs,
+            heartbeatIntervalMs,
+          };
+          if (tick === 1) {
+            logger.info('flow.heartbeat.tick', payload);
+          } else {
+            logger.debug('flow.heartbeat.tick', payload);
+          }
         }
-        return;
-      }
-      try {
-        if (extended) {
-          if (audit) {
-            await audit.record('flow.lease.extended', {
+        let extended: boolean;
+        try {
+          extended = await extendLease(executionId);
+        } catch (err) {
+          // Transient infrastructure failure (DB connection blip, pool
+          // contention under load): the row was not touched, so the lease is
+          // most likely still valid and the next tick simply retries. This
+          // must NOT take the lease-lost path (the step is still healthy) and
+          // must NOT escape the interval callback — an async setInterval
+          // callback has no awaiter, so a throw here surfaces as a
+          // process-level unhandled rejection.
+          if (logger) {
+            logger.warn('flow.heartbeat.extend_failed', {
               executionId,
-              flowName: row.flowName,
               workerId,
               step: currentStepName,
+              tick,
+              error: err instanceof Error ? err.message : String(err),
             });
           }
-        } else {
-          leaseLost = true;
-          if (!stepAc.signal.aborted) {
-            stepAc.abort(
-              new LeaseLostError(
-                `Lease lost for flow execution "${executionId}" (worker: ${workerId})`,
-                { executionId, workerId, step: currentStepName },
-              ),
-            );
+          return;
+        }
+        // Step may have completed/finalized while extendLease was in flight;
+        // do not emit spurious lease-lost audits or aborts after teardown.
+        if (heartbeatStopped) return;
+        try {
+          if (extended) {
+            if (audit) {
+              await audit.record('flow.lease.extended', {
+                executionId,
+                flowName: row.flowName,
+                workerId,
+                step: currentStepName,
+              });
+            }
+          } else {
+            leaseLost = true;
+            if (!stepAc.signal.aborted) {
+              stepAc.abort(
+                new LeaseLostError(
+                  `Lease lost for flow execution "${executionId}" (worker: ${workerId})`,
+                  { executionId, workerId, step: currentStepName },
+                ),
+              );
+            }
+            if (audit) {
+              await audit.record('flow.lease.lost', {
+                executionId,
+                flowName: row.flowName,
+                workerId,
+                step: currentStepName,
+              });
+            }
           }
-          if (audit) {
-            await audit.record('flow.lease.lost', {
+        } catch (err) {
+          // Audit sinks are best-effort; never let their failures escape the
+          // interval callback. The abort above has already happened when the
+          // lease was genuinely lost.
+          if (logger) {
+            logger.warn('flow.heartbeat.audit_failed', {
               executionId,
-              flowName: row.flowName,
               workerId,
               step: currentStepName,
+              tick,
+              error: err instanceof Error ? err.message : String(err),
             });
           }
         }
-      } catch (err) {
-        // Audit sinks are best-effort; never let their failures escape the
-        // interval callback. The abort above has already happened when the
-        // lease was genuinely lost.
-        if (logger) {
-          logger.warn('flow.heartbeat.audit_failed', {
-            executionId,
-            workerId,
-            step: currentStepName,
-            tick,
-            error: err instanceof Error ? err.message : String(err),
-          });
-        }
+      } finally {
+        heartbeatInFlight = false;
       }
     }, heartbeatIntervalMs);
 
@@ -867,16 +899,20 @@ export function createFlowEngine(config: FlowEngineConfig) {
         }
 
         const nextStep = getNextStepName(flow.steps, currentStepName);
+        if (!nextStep) {
+          await completeFlow(executionId, row.flowName, {
+            state: parallelState,
+            stepHistory: history,
+            retryCount: 0,
+          });
+          return { id: executionId, flowName: row.flowName, status: FlowStatus.Completed };
+        }
         await guardedUpdate(executionId, {
           state: parallelState,
           stepHistory: history,
           currentStep: nextStep,
           retryCount: 0,
         });
-        if (!nextStep) {
-          await completeFlow(executionId, row.flowName);
-          return { id: executionId, flowName: row.flowName, status: FlowStatus.Completed };
-        }
         return { id: executionId, flowName: row.flowName, status: FlowStatus.Running };
       }
 
@@ -894,8 +930,10 @@ export function createFlowEngine(config: FlowEngineConfig) {
       // Normal completion — advance to next step
       const nextStep = getNextStepName(flow.steps, currentStepName);
       if (!nextStep) {
-        await guardedUpdate(executionId, { state: nextState, stepHistory: history });
-        await completeFlow(executionId, row.flowName);
+        await completeFlow(executionId, row.flowName, {
+          state: nextState,
+          stepHistory: history,
+        });
         return { id: executionId, flowName: row.flowName, status: FlowStatus.Completed };
       }
 
@@ -907,6 +945,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
       });
       return { id: executionId, flowName: row.flowName, status: FlowStatus.Running };
     } finally {
+      heartbeatStopped = true;
       clearInterval(heartbeatTimer);
       if (!stepAc.signal.aborted) stepAc.abort();
       if (activeStepAborts.get(executionId) === stepAc) activeStepAborts.delete(executionId);
@@ -1013,6 +1052,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
     eventType: string,
     signal?: unknown,
     scope?: FlowEventResumeScope,
+    options?: { limit?: number },
   ): Promise<string[]> {
     if (!scope) {
       warnOnce(
@@ -1021,7 +1061,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
         { eventType },
       );
     }
-    const waiting = await db
+    const baseQuery = db
       .select({ id: flowExecutionsTable.id, leaseToken: flowExecutionsTable.leaseToken })
       .from(flowExecutionsTable)
       .where(
@@ -1031,6 +1071,10 @@ export function createFlowEngine(config: FlowEngineConfig) {
           scope ? tenantPredicate(scope.tenantId) : undefined,
         ),
       );
+    const waiting =
+      options?.limit !== undefined
+        ? await baseQuery.limit(Math.max(1, Math.floor(options.limit)))
+        : await baseQuery;
     const resumed: string[] = [];
     for (const row of waiting) {
       try {
@@ -1201,18 +1245,21 @@ export function createFlowEngine(config: FlowEngineConfig) {
       return { id: executionId, flowName: row.flowName, status: FlowStatus.Waiting };
     }
 
-    // Persist the final failed attempt before terminal disposition.
-    await guardedUpdate(executionId, {
+    // Persist the final failed attempt and terminal disposition in one atomic UPDATE.
+    await failFlow(executionId, row.flowName, error, row, {
       stepHistory: history,
       retryCount,
-      lastError: error ?? null,
     });
-    await failFlow(executionId, row.flowName, error, row);
     return { id: executionId, flowName: row.flowName, status: FlowStatus.Failed };
   }
 
-  async function completeFlow(executionId: string, flowName: string): Promise<void> {
+  async function completeFlow(
+    executionId: string,
+    flowName: string,
+    extraUpdates?: Record<string, unknown>,
+  ): Promise<void> {
     const ok = await guardedUpdate(executionId, {
+      ...extraUpdates,
       status: FlowStatus.Completed,
       currentStep: null,
       completedAt: new Date(),
@@ -1231,8 +1278,10 @@ export function createFlowEngine(config: FlowEngineConfig) {
     flowName: string,
     error?: string,
     row?: FlowExecutionRow,
+    extraUpdates?: Record<string, unknown>,
   ): Promise<void> {
     const ok = await guardedUpdate(executionId, {
+      ...extraUpdates,
       status: FlowStatus.Failed,
       lastError: error ?? 'Unknown error',
       completedAt: new Date(),
@@ -1275,8 +1324,10 @@ export function createFlowEngine(config: FlowEngineConfig) {
     error: unknown,
     leaseToken?: string,
   ): Promise<boolean> {
-    if (error instanceof LeaseLostError || error instanceof FlowCancelledError || !leaseToken)
+    if (error instanceof LeaseLostError || error instanceof FlowCancelledError || !leaseToken) {
+      releaseClaim(executionId, leaseToken);
       return false;
+    }
     return claimScope.run({ id: executionId, token: leaseToken }, async () => {
       try {
         const rows = await db
@@ -1285,7 +1336,10 @@ export function createFlowEngine(config: FlowEngineConfig) {
           .where(eq(flowExecutionsTable.id, executionId))
           .limit(1);
         const row = rows[0] as FlowExecutionRow | undefined;
-        if (!row) return false;
+        if (!row) {
+          releaseClaim(executionId, leaseToken);
+          return false;
+        }
         await failFlow(
           executionId,
           row.flowName,
@@ -1294,7 +1348,10 @@ export function createFlowEngine(config: FlowEngineConfig) {
         );
         return true;
       } catch (failure) {
-        if (failure instanceof LeaseLostError) return false;
+        if (failure instanceof LeaseLostError) {
+          releaseClaim(executionId, leaseToken);
+          return false;
+        }
         throw failure;
       }
     });
@@ -1320,12 +1377,14 @@ export function createFlowEngine(config: FlowEngineConfig) {
           sql`${flowExecutionsTable.leaseExpiresAt} > now()`,
         ),
       );
-    if (getRowsAffected(result) === 0)
+    if (getRowsAffected(result) === 0) {
+      releaseClaim(id, claim.token);
       throw new LeaseLostError('Flow ownership lost while committing', {
         executionId: id,
         workerId,
       });
-    if (updates.leaseToken === null && claims.get(id) === claim.token) claims.delete(id);
+    }
+    if (updates.leaseToken === null) releaseClaim(id, claim.token);
     return true;
   }
 
@@ -1338,6 +1397,10 @@ export function createFlowEngine(config: FlowEngineConfig) {
     listRunnable,
     claimNext,
     claimExecution,
+    releaseClaim,
+    get activeClaimCount() {
+      return claims.size;
+    },
     cancel,
     status,
     markFailedFromRunner,

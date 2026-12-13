@@ -113,15 +113,22 @@ describe('generateSplitHooksFiles', () => {
 
   it('imports only what each hook uses, and its client function module directly', () => {
     expect(file(files, 'hooks/generated/useApproveRefund.ts')).toContain(
-      'import { useState } from "react";',
+      'import { useState, useCallback, useRef } from "react";',
     );
     expect(file(files, 'hooks/generated/useGetInvoice.ts')).toContain(
-      'import { useState, useEffect } from "react";',
+      'import { useState, useEffect, useRef } from "react";',
     );
     expect(file(files, 'hooks/generated/useGetInvoice.ts')).toContain(
       'from "../../lib/client/getInvoice"',
     );
     expect(JSON.parse(file(files, 'hooks/generated/package.json'))).toEqual({ sideEffects: false });
+  });
+
+  it('guards sharedQuery cleanup against deleting a newer in-flight request', () => {
+    const clientFiles = generateSplitClientFiles(capabilities, flows, { dedupeQueries: true });
+    expect(file(clientFiles, 'lib/client/_runtime.ts')).toContain(
+      'if (inFlightQueries.get(key) === request) inFlightQueries.delete(key);',
+    );
   });
 });
 

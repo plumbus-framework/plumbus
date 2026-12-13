@@ -42,8 +42,8 @@ export interface CognitoPoolDirectoryOptions extends CognitoConnectionOptions {
 export interface CognitoPoolDirectory {
   readonly userPoolId: string;
   getUser(username: string): Promise<CognitoPoolUser | null>;
-  /** Every user of the pool, page by page (60 per request). */
-  listUsers(): Promise<CognitoPoolUser[]>;
+  /** Every user of the pool, page by page (60 per request), optionally capped by `maxUsers`. */
+  listUsers(options?: { maxUsers?: number }): Promise<CognitoPoolUser[]>;
   /**
    * Creates the user and lets Cognito email them a temporary password (the pool's invitation
    * message). They choose a password — and, on an MFA pool, set up their factor — at first
@@ -67,6 +67,8 @@ export interface CognitoPoolDirectory {
   deleteUser(username: string): Promise<{ found: boolean }>;
   /** Replaces the email attribute and marks it verified. */
   updateEmail(username: string, email: string): Promise<void>;
+  /** Releases the underlying AWS SDK HTTP client when owned by this instance. */
+  close?(): void;
 }
 
 function attribute(
@@ -140,18 +142,28 @@ export function cognitoPoolDirectoryOn(
     }
   }
 
-  async function listUsers(): Promise<CognitoPoolUser[]> {
+  async function listUsers(options?: { maxUsers?: number }): Promise<CognitoPoolUser[]> {
+    const maxUsers =
+      options?.maxUsers !== undefined && Number.isFinite(options.maxUsers) && options.maxUsers > 0
+        ? Math.floor(options.maxUsers)
+        : undefined;
     const users: CognitoPoolUser[] = [];
     let token: string | undefined;
     do {
+      const remaining = maxUsers !== undefined ? maxUsers - users.length : 60;
+      if (remaining <= 0) break;
       const page: ListUsersCommandOutput = await send<ListUsersCommandOutput>(
         new ListUsersCommand({
           UserPoolId: userPoolId,
-          Limit: 60,
+          Limit: Math.min(60, remaining),
           ...(token ? { PaginationToken: token } : {}),
         }),
       );
-      for (const entry of page.Users ?? []) users.push(projectPoolUser(entry));
+      for (const entry of page.Users ?? []) {
+        users.push(projectPoolUser(entry));
+        if (maxUsers !== undefined && users.length >= maxUsers) break;
+      }
+      if (maxUsers !== undefined && users.length >= maxUsers) break;
       token = page.PaginationToken;
     } while (token);
     return users;
@@ -259,6 +271,9 @@ export function createCognitoPoolDirectory(
   options: CognitoPoolDirectoryOptions,
 ): CognitoPoolDirectory {
   assertUserPoolId(options.userPoolId);
-  const { send } = openCognitoConnection(options);
-  return cognitoPoolDirectoryOn(send, options.userPoolId);
+  const { send, destroy } = openCognitoConnection(options);
+  return Object.freeze({
+    ...cognitoPoolDirectoryOn(send, options.userPoolId),
+    close: destroy,
+  });
 }

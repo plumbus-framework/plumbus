@@ -102,4 +102,30 @@ describe('EntityRegistry', () => {
     ]);
     expect(registry.getMaskedFieldNames().sort()).toEqual(['email', 'total']);
   });
+
+  it('lazily instantiates repositories on first access and memoizes them per DataService', () => {
+    const registry = new EntityRegistry();
+    registry.registerAll([makeEntity('User'), makeEntity('Order')]);
+
+    const auth = {
+      userId: 'u1',
+      roles: ['user'],
+      scopes: [],
+      provider: 'test',
+      tenantId: 't1',
+    };
+    const dataService = registry.createDataService({ db: {} as any, auth });
+
+    // Enumerable keys match registered entities before any getter runs.
+    expect(Object.keys(dataService).sort()).toEqual(['Order', 'User']);
+    expect(Object.getOwnPropertyDescriptor(dataService, 'User')?.get).toBeTypeOf('function');
+    expect(Object.getOwnPropertyDescriptor(dataService, 'Order')?.get).toBeTypeOf('function');
+
+    // Accessing User materializes and memoizes User without materializing Order.
+    const userRepo = dataService.User;
+    expect(userRepo).toBeDefined();
+    expect(dataService.User).toBe(userRepo);
+    expect(Object.getOwnPropertyDescriptor(dataService, 'User')?.get).toBeUndefined();
+    expect(Object.getOwnPropertyDescriptor(dataService, 'Order')?.get).toBeTypeOf('function');
+  });
 });

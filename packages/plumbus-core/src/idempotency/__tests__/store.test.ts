@@ -14,6 +14,7 @@ import {
   idempotencyStoreKeyCapability,
   isInMemoryIdempotencyStore,
   parseIdempotencyTtl,
+  sweepExpiredIdempotencyKeys,
 } from '../index.js';
 import { getTableName } from 'drizzle-orm';
 import { collectSchemas } from '../../data/index.js';
@@ -217,6 +218,40 @@ describe('createPostgresIdempotencyStore acquire timeout', () => {
     });
     expect(Date.now() - started).toBeLessThan(1_000);
   });
+
+  it('does not emit unhandledRejection when a timed-out DB query rejects later', async () => {
+    let rejectQuery: ((err: Error) => void) | undefined;
+    const lateRejectDb = (): never => {
+      const builder: unknown = new Proxy(() => builder, {
+        get: (_target, prop) =>
+          prop === 'then'
+            ? (_resolve: unknown, reject: (err: Error) => void) => {
+                rejectQuery = reject;
+              }
+            : () => builder,
+        apply: () => builder,
+      });
+      return builder as never;
+    };
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (err: unknown) => unhandled.push(err);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const store = createPostgresIdempotencyStore(lateRejectDb(), {
+        acquireTimeoutMs: 25,
+        logger: { warn: vi.fn() },
+      });
+      await expect(store.claim('k', 'h', { userId: 'u1' })).rejects.toBeInstanceOf(
+        IdempotencyInProgressError,
+      );
+      rejectQuery?.(new Error('late socket reset'));
+      await new Promise((r) => setTimeout(r, 20));
+      expect(unhandled).toHaveLength(0);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
 });
 
 describe('parseIdempotencyTtl', () => {
@@ -280,7 +315,31 @@ describe('idempotencyEntity', () => {
     expect(getTableName(idempotencyKeysTable)).toBe('plumbus_idempotency_key');
     expect(idempotencyEntity.tenantScoped).toBe(false);
     expect(idempotencyEntity.indexes).toContainEqual({ columns: ['storeKey'], unique: true });
+    expect(idempotencyEntity.indexes).toContainEqual(['leaseExpiresAt']);
     expect(Object.isFrozen(idempotencyEntity)).toBe(true);
+  });
+
+  it('sweepExpiredIdempotencyKeys deletes in bounded batches until a partial batch returns', async () => {
+    const batchResults = [[{ id: '1' }, { id: '2' }], [{ id: '3' }, { id: '4' }], [{ id: '5' }]];
+    let calls = 0;
+    const fakeDb = {
+      select: () => ({
+        from: () => ({
+          where: () => ({
+            limit: () => ({ __subquery: true }),
+          }),
+        }),
+      }),
+      delete: () => ({
+        where: () => ({
+          returning: async () => batchResults[calls++] ?? [],
+        }),
+      }),
+    };
+
+    const deleted = await sweepExpiredIdempotencyKeys(fakeDb as never, { batchSize: 2 });
+    expect(deleted).toBe(5);
+    expect(calls).toBe(3);
   });
 
   it('is opt-in: the framework schema does not include its table', () => {

@@ -130,10 +130,17 @@ class OpenAIRealtimeSTTProvider implements STTProvider {
     ];
   }
 
+  #generation = 0;
+
   disconnect(): void {
+    this.#generation += 1;
     this.#pendingFinalize?.resolve(this.#buildFinalEvent());
     this.#pendingFinalize = undefined;
-    this.#session?.close({ code: 1000, reason: 'OK' });
+    try {
+      this.#session?.close({ code: 1000, reason: 'OK' });
+    } catch {
+      // ignore close errors on torn-down socket
+    }
     this.#session = undefined;
     this.#openPromise = undefined;
   }
@@ -149,29 +156,57 @@ class OpenAIRealtimeSTTProvider implements STTProvider {
       );
     }
 
-    this.#openPromise = this.#openSession(contentType);
-    return this.#openPromise;
+    const generation = ++this.#generation;
+    const promise = this.#openSession(contentType, generation).catch((error) => {
+      if (this.#openPromise === promise) {
+        this.#openPromise = undefined;
+      }
+      throw error;
+    });
+    this.#openPromise = promise;
+    return promise;
   }
 
-  async #openSession(contentType?: string): Promise<void> {
+  async #openSession(contentType: string | undefined, generation: number): Promise<void> {
     const session = await this.#realtimeFactory({
       apiKey: this.#apiKey,
       baseURL: this.#baseURL,
       model: this.#connectionModel,
     });
+    if (generation !== this.#generation) {
+      try {
+        session.close({ code: 1000, reason: 'Disconnected during connect' });
+      } catch {
+        // ignore
+      }
+      return;
+    }
     this.#session = session;
 
     session.on('error', (error: unknown) => {
-      const message = error instanceof Error ? error.message : 'OpenAI realtime error';
-      this.#pendingFinalize?.reject(new Error(message));
+      if (generation !== this.#generation) return;
+      const err = error instanceof Error ? error : new Error('OpenAI realtime error');
+      this.#pendingFinalize?.reject(err);
+      this.#pendingFinalize = undefined;
+      void this.#connectArgs?.onError?.(err);
+    });
+    session.on('close', () => {
+      if (generation !== this.#generation) return;
+      this.#session = undefined;
+      this.#openPromise = undefined;
+      this.#pendingFinalize?.resolve(this.#buildFinalEvent());
+      this.#pendingFinalize = undefined;
     });
     session.on('conversation.item.input_audio_transcription.delta', (event: unknown) => {
+      if (generation !== this.#generation) return;
       this.#handleMessage(asRecord(event));
     });
     session.on('conversation.item.input_audio_transcription.completed', (event: unknown) => {
+      if (generation !== this.#generation) return;
       this.#handleMessage(asRecord(event));
     });
     session.on('event', (event: unknown) => {
+      if (generation !== this.#generation) return;
       const message = asRecord(event);
       if (message.type === 'error') {
         this.#handleMessage(message);
@@ -179,6 +214,15 @@ class OpenAIRealtimeSTTProvider implements STTProvider {
     });
 
     await waitUntilRealtimeOpen(session);
+    if (generation !== this.#generation) {
+      try {
+        session.close({ code: 1000, reason: 'Disconnected during connect' });
+      } catch {
+        // ignore
+      }
+      if (this.#session === session) this.#session = undefined;
+      return;
+    }
 
     const format = parseAudioFormat(contentType);
     session.send({

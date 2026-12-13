@@ -283,7 +283,14 @@ export function createBillingHelpers(runtime: PaymentsRuntime, platform: Platfor
       feature: string,
       owner?: Omit<BillingOwner, 'tenantId'>,
     ): Promise<boolean> {
-      return (await features(ctx, owner)).includes(feature);
+      requireBilling();
+      const customer = await findBillingCustomer(ctx, runtime, await ownerOf(ctx, owner));
+      if (!customer) return false;
+      const rows = await entitlements(ctx).findMany(
+        { tenantId: customer.tenantId, billingCustomerId: customer.id, feature },
+        { limit: 1 },
+      );
+      return rows.length > 0;
     },
 
     /** Set the seat count of the caller's per-seat plan (e.g. the tenant's member count). */
@@ -395,6 +402,10 @@ export function createBillingHelpers(runtime: PaymentsRuntime, platform: Platfor
     aiUsageBridge(options: {
       meter: string;
       value: 'tokens' | 'costMicros' | ((record: AICostRecord) => number | null);
+      /** Max cached billing customer IDs (default: 1000). */
+      customerCacheMaxEntries?: number;
+      /** Cache TTL for resolved billing customer IDs in ms (default: 5 minutes). */
+      customerCacheTtlMs?: number;
     }) {
       const billing = requireBilling();
       const meter = billing.meters[options.meter];
@@ -405,6 +416,33 @@ export function createBillingHelpers(runtime: PaymentsRuntime, platform: Platfor
           'aiUsageBridge meters tenants or users; billing.customer is "seller"',
         );
       }
+      const cacheMax = Math.max(0, Math.floor(options.customerCacheMaxEntries ?? 1_000));
+      const cacheTtlMs = Math.max(0, options.customerCacheTtlMs ?? 5 * 60_000);
+      const customerCache = new Map<string, { customerId: string; expiresAt: number }>();
+
+      const getCachedCustomerId = (key: string, now: number): string | undefined => {
+        const entry = customerCache.get(key);
+        if (!entry) return undefined;
+        if (entry.expiresAt <= now) {
+          customerCache.delete(key);
+          return undefined;
+        }
+        // Refresh LRU order
+        customerCache.delete(key);
+        customerCache.set(key, entry);
+        return entry.customerId;
+      };
+
+      const setCachedCustomerId = (key: string, customerId: string, now: number): void => {
+        if (cacheMax <= 0 || cacheTtlMs <= 0) return;
+        customerCache.delete(key);
+        if (customerCache.size >= cacheMax) {
+          const oldest = customerCache.keys().next().value;
+          if (oldest !== undefined) customerCache.delete(oldest);
+        }
+        customerCache.set(key, { customerId, expiresAt: now + cacheTtlMs });
+      };
+
       const measure = (record: AICostRecord): number | null => {
         if (typeof options.value === 'function') return options.value(record);
         if (options.value === 'tokens') return record.usage.totalTokens;
@@ -418,17 +456,24 @@ export function createBillingHelpers(runtime: PaymentsRuntime, platform: Platfor
         const value = measure(record);
         const ownerId = billing.customer === 'tenant' ? record.tenantId : record.actor;
         if (!value || value <= 0 || !record.tenantId || !ownerId || !provider.recordUsage) return;
-        const result = (await db.execute(sql`
-          select provider_customer_id from payment_billing_customer
-          where tenant_id = ${record.tenantId} and owner_type = ${billing.customer}
-            and owner_id = ${ownerId} and provider = ${provider.id}
-            and livemode = ${await provider.resolveLivemode()}
-          limit 1`)) as unknown as
-          | Array<{ provider_customer_id: string }>
-          | { rows?: Array<{ provider_customer_id: string }> };
-        const rows = Array.isArray(result) ? result : (result.rows ?? []);
-        const customerId = rows[0]?.provider_customer_id;
-        if (!customerId) return;
+        const livemode = await provider.resolveLivemode();
+        const cacheKey = `${record.tenantId}\0${billing.customer}\0${ownerId}\0${livemode ? '1' : '0'}`;
+        const now = Date.now();
+        let customerId = getCachedCustomerId(cacheKey, now);
+        if (!customerId) {
+          const result = (await db.execute(sql`
+            select provider_customer_id from payment_billing_customer
+            where tenant_id = ${record.tenantId} and owner_type = ${billing.customer}
+              and owner_id = ${ownerId} and provider = ${provider.id}
+              and livemode = ${livemode}
+            limit 1`)) as unknown as
+            | Array<{ provider_customer_id: string }>
+            | { rows?: Array<{ provider_customer_id: string }> };
+          const rows = Array.isArray(result) ? result : (result.rows ?? []);
+          customerId = rows[0]?.provider_customer_id;
+          if (!customerId) return;
+          setCachedCustomerId(cacheKey, customerId, now);
+        }
         await provider.recordUsage({
           customerId,
           eventName: meter.eventName,

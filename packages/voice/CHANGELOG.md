@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.3 — 2026-12-11
+
+Memory-safety, audio pipeline, and transport performance fixes. No peer range changes.
+
+### Fixed
+
+- **Eliminated double-TTS WebSocket emission** by removing duplicate `onAudioChunk` pass-through alongside transport publishing.
+- **Barge-in audio reset & backpressure.** Added optional `TransportProvider.resetAudioOutput?()` hook invoked on `bargeIn()`, guarded WebSocket outbound queue size, and forwarded `AbortSignal` / `reader.cancel()` across TTS fetches.
+- **WebSocket lifecycle cleanup.** Made teardown idempotent, avoided scheduling idle timers on already-closed sockets, and fixed synchronous early-close races.
+- **Audio hot paths.** Fixed stereo double-downmix bug in `audio-resampler.ts`, made `applyPcm16InputGain` single-pass, hoisted repeated regex/encoder allocations, and bounded `providerOptionsCache`.
+
 ## 0.6.2 — 2026-11-09
 
 - **Security release.** See [the 0.8.5 security upgrade notes](../../docs/upgrading-0.8.5-security.md) for every opt-in and warning.

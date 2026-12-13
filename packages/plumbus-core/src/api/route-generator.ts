@@ -51,6 +51,12 @@ export interface RouteGeneratorConfig {
   supportedLocales?: string[];
   /** Called when a capability execution fails */
   onCapabilityError?: (info: CapabilityErrorInfo) => void | Promise<void>;
+  /**
+   * Opt-in (default `false`): when `true`, SSE streaming routes registered via
+   * `registerStreamingRoute()` set `ctx.signal` to a disconnect signal and close
+   * the upstream async iterator if the client disconnects mid-stream.
+   */
+  abortOnDisconnect?: boolean;
 }
 
 /**
@@ -68,6 +74,13 @@ export function registerCapabilityRoute(
 
   const method = capability.kind === 'query' ? 'GET' : 'POST';
   const path = `/api/${capability.domain}/${toKebabCase(capability.name)}`;
+  const bypassTenantScope = capability.access?.tenantScoped === false;
+  const canonicalName = getCanonicalCapabilityName(capability);
+  const defaultLocale = config.defaultLocale ?? 'en';
+  const localeOptions: ResolveRequestLocaleOptions = {
+    defaultLocale,
+    supportedLocales: config.supportedLocales ?? [defaultLocale],
+  };
 
   const handler = async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
     const requestId = resolveRequestCorrelationId(request.headers);
@@ -127,19 +140,14 @@ export function registerCapabilityRoute(
     }
 
     // 2. Build execution context
-    const bypassTenantScope = capability.access?.tenantScoped === false;
-    const locale = resolveRequestLocale(request.headers, {
-      defaultLocale: config.defaultLocale ?? 'en',
-      supportedLocales: config.supportedLocales ?? [config.defaultLocale ?? 'en'],
-    });
+    const locale = resolveRequestLocale(request.headers, localeOptions);
     const deps = config.createDependencies(authContext, { bypassTenantScope, locale });
-    deps.correlationId = resolveRequestCorrelationId(request.headers);
+    deps.correlationId = requestId;
     deps.request = {
       sourceIp: request.ip,
       userAgent: request.headers['user-agent'],
     };
     const ctx: ExecutionContext = createExecutionContext(deps);
-    const canonicalName = getCanonicalCapabilityName(capability);
 
     // 3. Extract input (query params for GET, body for POST)
     const input =
@@ -218,6 +226,15 @@ export function registerAllRoutes(
   }
 }
 
+export interface StreamingRouteOptions {
+  /**
+   * Opt-in (default `false`): when `true`, sets `ctx.signal` to a disconnect
+   * signal and closes the upstream async iterator if the client disconnects.
+   * Overrides `config.abortOnDisconnect` when supplied.
+   */
+  abortOnDisconnect?: boolean;
+}
+
 /**
  * Register a streaming SSE endpoint for a capability.
  * The callback receives an ExecutionContext and input, and should yield AIStreamEvents
@@ -233,8 +250,17 @@ export function registerStreamingRoute(
     ctx: ExecutionContext,
     input: Record<string, unknown>,
   ) => AsyncIterable<import('../types/context.js').AIStreamEvent>,
+  options?: StreamingRouteOptions,
 ): void {
   const path = `/api/${capability.domain}/${toKebabCase(capability.name)}/stream`;
+  const bypassTenantScope = capability.access?.tenantScoped === false;
+  const canonicalName = getCanonicalCapabilityName(capability);
+  const defaultLocale = config.defaultLocale ?? 'en';
+  const localeOptions: ResolveRequestLocaleOptions = {
+    defaultLocale,
+    supportedLocales: config.supportedLocales ?? [defaultLocale],
+  };
+  const abortOnDisconnect = (options?.abortOnDisconnect ?? config.abortOnDisconnect) === true;
 
   app.post(path, async (request: FastifyRequest, reply: FastifyReply) => {
     const requestId = resolveRequestCorrelationId(request.headers);
@@ -294,19 +320,14 @@ export function registerStreamingRoute(
     }
 
     // 2. Build context
-    const bypassTenantScope = capability.access?.tenantScoped === false;
-    const locale = resolveRequestLocale(request.headers, {
-      defaultLocale: config.defaultLocale ?? 'en',
-      supportedLocales: config.supportedLocales ?? [config.defaultLocale ?? 'en'],
-    });
+    const locale = resolveRequestLocale(request.headers, localeOptions);
     const deps = config.createDependencies(authContext, { bypassTenantScope, locale });
-    deps.correlationId = resolveRequestCorrelationId(request.headers);
+    deps.correlationId = requestId;
     deps.request = {
       sourceIp: request.ip,
       userAgent: request.headers['user-agent'],
     };
     const ctx: ExecutionContext = createExecutionContext(deps);
-    const canonicalName = getCanonicalCapabilityName(capability);
 
     // 3. Extract input
     const input = (request.body ?? {}) as Record<string, unknown>;
@@ -338,23 +359,74 @@ export function registerStreamingRoute(
       return;
     }
 
-    // 4. Set SSE headers
+    // 4. Set SSE headers & wire disconnect/backpressure handling
     reply.raw.writeHead(200, {
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache',
       Connection: 'keep-alive',
     });
 
-    try {
-      for await (const event of streamHandler(ctx, parsed.data as Record<string, unknown>)) {
-        reply.raw.write(`data: ${JSON.stringify(event)}\n\n`);
+    const disconnectController = abortOnDisconnect ? new AbortController() : undefined;
+    let disconnected = false;
+    const onDisconnect = () => {
+      if (!reply.raw.writableFinished) {
+        disconnected = true;
+        disconnectController?.abort(new Error('Client disconnected'));
       }
-    } catch (err) {
-      const payload = unknownErrorToSsePayload(err);
-      reply.raw.write(`data: ${JSON.stringify(payload)}\n\n`);
+    };
+    if (abortOnDisconnect) {
+      request.raw?.once?.('aborted', onDisconnect);
+      reply.raw?.once?.('close', onDisconnect);
+      ctx.signal = disconnectController?.signal;
     }
 
-    reply.raw.end();
+    const iterable = streamHandler(ctx, parsed.data as Record<string, unknown>);
+    const iterator = iterable[Symbol.asyncIterator]();
+    try {
+      while (true) {
+        if (abortOnDisconnect && (disconnected || reply.raw.destroyed || reply.raw.writableEnded)) {
+          break;
+        }
+        const next = await iterator.next();
+        if (next.done) {
+          break;
+        }
+        if (disconnected || reply.raw.destroyed || reply.raw.writableEnded) {
+          if (abortOnDisconnect) break;
+          continue;
+        }
+        const ok = reply.raw.write(`data: ${JSON.stringify(next.value)}\n\n`);
+        if (ok === false && typeof reply.raw.once === 'function') {
+          await new Promise<void>((resolve) => {
+            const done = () => {
+              reply.raw.off?.('drain', done);
+              reply.raw.off?.('close', done);
+              reply.raw.off?.('error', done);
+              resolve();
+            };
+            reply.raw.once('drain', done);
+            reply.raw.once('close', done);
+            reply.raw.once('error', done);
+          });
+        }
+      }
+    } catch (err) {
+      if (!disconnected && !reply.raw.destroyed && !reply.raw.writableEnded) {
+        const payload = unknownErrorToSsePayload(err);
+        reply.raw.write(`data: ${JSON.stringify(payload)}\n\n`);
+      }
+    } finally {
+      if (abortOnDisconnect) {
+        request.raw?.off?.('aborted', onDisconnect);
+        reply.raw?.off?.('close', onDisconnect);
+      }
+      await Promise.resolve()
+        .then(() => iterator.return?.())
+        .catch(() => {});
+      if (!reply.raw.destroyed && !reply.raw.writableEnded) {
+        reply.raw.end();
+      }
+    }
   });
 }
 

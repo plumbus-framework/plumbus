@@ -5,6 +5,8 @@ import type { AuditService, AuditWriter } from '../types/audit.js';
 import type { AuthContext } from '../types/security.js';
 import { createDatabaseAuditWriter } from './writer.js';
 
+const auditOutcomeSchema = z.enum(['success', 'failure', 'denied']);
+
 export interface AuditServiceConfig {
   db: PostgresJsDatabase;
   auth: AuthContext;
@@ -22,9 +24,7 @@ export function createAuditService(config: AuditServiceConfig): AuditService {
 
   return {
     async record(eventType: string, metadata?: Record<string, unknown>): Promise<void> {
-      const parsedOutcome = z
-        .enum(['success', 'failure', 'denied'])
-        .safeParse(metadata?.outcome ?? 'success');
+      const parsedOutcome = auditOutcomeSchema.safeParse(metadata?.outcome ?? 'success');
       if (!parsedOutcome.success) throw createErrorService().validation('Invalid audit outcome');
       const outcome = parsedOutcome.data;
       const maskedFields = (metadata?._maskedFields as string[]) ?? undefined;

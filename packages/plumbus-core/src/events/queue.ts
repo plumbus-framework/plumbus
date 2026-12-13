@@ -24,16 +24,20 @@ export interface EventQueue {
 export function createInMemoryQueue(): EventQueue {
   const subscribers: Array<(envelope: EventEnvelope) => Promise<void>> = [];
   let closed = false;
-  const pending: Promise<void>[] = [];
+  const pending = new Set<Promise<void>>();
 
   return {
     async publish(envelope: EventEnvelope): Promise<void> {
       if (closed) throw new Error('Queue is closed');
       for (const handler of subscribers) {
-        const p = handler(envelope).catch(() => {
-          /* delivery errors handled by worker */
-        });
-        pending.push(p);
+        const p = handler(envelope)
+          .catch(() => {
+            /* delivery errors handled by worker */
+          })
+          .finally(() => {
+            pending.delete(p);
+          });
+        pending.add(p);
       }
     },
 
@@ -49,6 +53,7 @@ export function createInMemoryQueue(): EventQueue {
     async close(): Promise<void> {
       closed = true;
       await Promise.allSettled(pending);
+      pending.clear();
       subscribers.length = 0;
     },
   };
@@ -102,6 +107,8 @@ export interface RedisClient {
 export interface RedisQueueOptions extends Partial<RedisQueueConfig> {
   /** When false, close() does not quit the shared Redis client (default: true). */
   ownsClient?: boolean;
+  /** Maximum messages drained per poll tick while queue is non-empty (default: 50). */
+  maxBatchPerTick?: number;
   logger?: Pick<LoggerService, 'error' | 'warn'>;
 }
 
@@ -166,15 +173,26 @@ return 0
   reclaim: `${listCheck}
 local clock = redis.call('TIME')
 local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+local timeout = tonumber(ARGV[1])
+local entries = redis.call('LRANGE', KEYS[1], 0, -1)
+local kept = {}
 local moved = 0
-for _, entry in ipairs(redis.call('LRANGE', KEYS[1], 0, -1)) do
+for _, entry in ipairs(entries) do
   local ok, decoded = pcall(cjson.decode, entry)
   local wrapped = ok and type(decoded) == 'table' and type(decoded.envelope) == 'string'
   local dequeuedAt = wrapped and tonumber(decoded.dequeuedAt) or 0
-  if not dequeuedAt or dequeuedAt == 0 or now - dequeuedAt >= tonumber(ARGV[1]) then
+  if not dequeuedAt or dequeuedAt == 0 or now - dequeuedAt >= timeout then
     redis.call('LPUSH', KEYS[2], wrapped and decoded.envelope or entry)
-    redis.call('LREM', KEYS[1], 1, entry)
     moved = moved + 1
+  else
+    kept[#kept + 1] = entry
+  end
+end
+if moved > 0 then
+  redis.call('DEL', KEYS[1])
+  for i = 1, #kept, 500 do
+    local last = math.min(i + 499, #kept)
+    redis.call('RPUSH', KEYS[1], unpack(kept, i, last))
   end
 end
 return moved
@@ -227,6 +245,7 @@ export function createRedisQueue(client: RedisClient, config?: RedisQueueOptions
   const visibilityTimeoutMs = (config?.visibilityTimeoutSec ?? 30) * 1000;
   const reclaimIntervalMs = config?.reclaimIntervalMs ?? Math.min(visibilityTimeoutMs, 5000);
   const shutdownTimeoutMs = config?.shutdownTimeoutMs ?? 5000;
+  const maxBatchPerTick = Math.max(1, Math.floor(config?.maxBatchPerTick ?? 50));
   for (const value of [pollIntervalMs, visibilityTimeoutMs, reclaimIntervalMs, shutdownTimeoutMs]) {
     if (!z.number().finite().positive().safeParse(value).success) {
       throw new DataValidationError('Queue timing values must be positive finite numbers');
@@ -272,66 +291,73 @@ export function createRedisQueue(client: RedisClient, config?: RedisQueueOptions
   async function pollOnce(): Promise<void> {
     try {
       await recoverStaleProcessing();
-      if (closed || subscribers.length === 0) return;
-      const claimed = await evaluate(RedisQueueScripts.claim, {
-        keys: [queueKey, processingKey],
-        arguments: [String(Date.now()), crypto.randomUUID()],
-      });
-      if (typeof claimed !== 'string') {
-        failures = 0;
-        return;
-      }
-      let raw = claimed;
-      let decoded: unknown;
-      try {
-        decoded = JSON.parse(unwrapEnvelope(raw));
-      } catch {
-        decoded = undefined;
-      }
-      const parsed = envelopeSchema.safeParse(decoded);
-      if (!parsed.success) {
-        await evaluate(RedisQueueScripts.transfer, {
-          keys: [processingKey, `${prefix}:invalid`],
-          arguments: [raw, unwrapEnvelope(raw)],
+      for (let processed = 0; processed < maxBatchPerTick; processed += 1) {
+        if (closed || subscribers.length === 0) return;
+        const claimed = await evaluate(RedisQueueScripts.claim, {
+          keys: [queueKey, processingKey],
+          arguments: [String(Date.now()), crypto.randomUUID()],
         });
-        logger.warn('Invalid queue envelope quarantined', { prefix });
-        return;
-      }
-      const envelope = { ...parsed.data, payload: parsed.data.payload } as EventEnvelope;
-      let lost = false;
-      let renewing: Promise<void> | undefined;
-      const renewalTimer = setInterval(() => {
-        if (renewing || closed || lost) return;
-        renewing = (async () => {
-          const updated = await evaluate(RedisQueueScripts.renew, {
-            keys: [processingKey],
-            arguments: [raw],
+        if (typeof claimed !== 'string') {
+          failures = 0;
+          return;
+        }
+        let raw = claimed;
+        let decoded: unknown;
+        try {
+          decoded = JSON.parse(unwrapEnvelope(raw));
+        } catch {
+          decoded = undefined;
+        }
+        const parsed = envelopeSchema.safeParse(decoded);
+        if (!parsed.success) {
+          await evaluate(RedisQueueScripts.transfer, {
+            keys: [processingKey, `${prefix}:invalid`],
+            arguments: [raw, unwrapEnvelope(raw)],
           });
-          if (typeof updated === 'string') raw = updated;
-          else lost = true;
-        })()
-          .catch(() => {
-            lost = true;
-            report('renew');
-          })
-          .finally(() => {
-            renewing = undefined;
-          });
-      }, leaseRenewalIntervalMs(visibilityTimeoutMs));
-      activeRenewal = renewalTimer;
-      let results: PromiseSettledResult<void>[];
-      try {
-        results = await Promise.allSettled([...subscribers].map((handler) => handler(envelope)));
-      } finally {
-        clearInterval(renewalTimer);
-        activeRenewal = undefined;
-        await renewing;
-      }
-      if (!lost && results.length > 0 && results.every((result) => result.status === 'fulfilled')) {
-        await client.lrem(processingKey, 1, raw);
-        failures = 0;
-      } else {
-        report('delivery');
+          logger.warn('Invalid queue envelope quarantined', { prefix });
+          continue;
+        }
+        const envelope = { ...parsed.data, payload: parsed.data.payload } as EventEnvelope;
+        let lost = false;
+        let renewing: Promise<void> | undefined;
+        const renewalTimer = setInterval(() => {
+          if (renewing || closed || lost) return;
+          renewing = (async () => {
+            const updated = await evaluate(RedisQueueScripts.renew, {
+              keys: [processingKey],
+              arguments: [raw],
+            });
+            if (typeof updated === 'string') raw = updated;
+            else lost = true;
+          })()
+            .catch(() => {
+              lost = true;
+              report('renew');
+            })
+            .finally(() => {
+              renewing = undefined;
+            });
+        }, leaseRenewalIntervalMs(visibilityTimeoutMs));
+        activeRenewal = renewalTimer;
+        let results: PromiseSettledResult<void>[];
+        try {
+          results = await Promise.allSettled([...subscribers].map((handler) => handler(envelope)));
+        } finally {
+          clearInterval(renewalTimer);
+          activeRenewal = undefined;
+          await renewing;
+        }
+        if (
+          !lost &&
+          results.length > 0 &&
+          results.every((result) => result.status === 'fulfilled')
+        ) {
+          await client.lrem(processingKey, 1, raw);
+          failures = 0;
+        } else {
+          report('delivery');
+          return;
+        }
       }
     } catch {
       report('poll');

@@ -307,4 +307,84 @@ describe('stateful HTTP transport', () => {
     await one.client.close();
     await two.client.close();
   });
+
+  it('enforces maxSessions in stateful mode', async () => {
+    const url = await startServer({ stateless: false, maxSessions: 1 });
+    const first = await connect(url, 'Bearer a1');
+    try {
+      const overflow = await fetch(url, {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer a2',
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-06-18',
+            capabilities: {},
+            clientInfo: { name: 'overflow', version: '0.0.0' },
+          },
+        }),
+      });
+      expect(overflow.status).toBe(503);
+      await overflow.text();
+    } finally {
+      await first.client.close();
+    }
+  });
+
+  it('evicts the oldest idle session at maxSessions instead of locking out new clients', async () => {
+    const url = await startServer({ stateless: false, maxSessions: 1 });
+    const initBody = JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: {
+        protocolVersion: '2025-06-18',
+        capabilities: {},
+        clientInfo: { name: 'idle-client', version: '0.0.0' },
+      },
+    });
+    const headers = (auth: string) => ({
+      authorization: auth,
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+    });
+
+    // Session 1 initializes via POST and walks away without opening a GET stream or sending DELETE
+    const first = await fetch(url, {
+      method: 'POST',
+      headers: headers('Bearer a1'),
+      body: initBody,
+    });
+    expect(first.status).toBe(200);
+    const firstSessionId = first.headers.get('mcp-session-id');
+    expect(firstSessionId).toBeTruthy();
+    await first.text();
+
+    // Wait a tick for reply.raw 'close' to decrement inFlight back to 0
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Session 2 arrives at capacity: should evict idle session 1 and succeed (200)
+    const second = await fetch(url, {
+      method: 'POST',
+      headers: headers('Bearer a2'),
+      body: initBody,
+    });
+    expect(second.status).toBe(200);
+    await second.text();
+
+    // Evicted session 1 now returns 404
+    const stale = await fetch(url, {
+      method: 'POST',
+      headers: { ...headers('Bearer a1'), 'mcp-session-id': firstSessionId ?? '' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+    });
+    expect(stale.status).toBe(404);
+    await stale.text();
+  });
 });

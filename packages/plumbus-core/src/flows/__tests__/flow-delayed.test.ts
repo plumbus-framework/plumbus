@@ -128,4 +128,36 @@ describe('flow-delayed', () => {
       vi.useRealTimers();
     }
   });
+
+  it('skips overlapping ticks while a promotion cycle is still in flight', async () => {
+    vi.useFakeTimers();
+    try {
+      const client = mockRedisClient();
+      let release!: () => void;
+      const inFlightGate = new Promise<string[]>((resolve) => {
+        release = () => resolve([]);
+      });
+      const zrangebyscore = vi.fn().mockImplementation(() => inFlightGate);
+      client.zrangebyscore = zrangebyscore;
+
+      const promoter = createFlowDelayedPromoter({
+        client,
+        flowsPrefix: 'plumbus:test:flows',
+        flowsQueue: createInMemoryQueue(),
+        pollIntervalMs: 100,
+      });
+
+      promoter.start();
+      await vi.advanceTimersByTimeAsync(500);
+      // Even after 5 interval ticks, only the initial in-flight call ran.
+      expect(zrangebyscore).toHaveBeenCalledTimes(1);
+
+      release();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(zrangebyscore).toHaveBeenCalledTimes(2);
+      promoter.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

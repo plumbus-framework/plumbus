@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.3 — 2026-12-11
+
+Startup route-registration optimization. No breaking changes and no peer range changes.
+
+### Fixed
+
+- **O(1) manifest lookup during route registration.** Indexed `manifest.expose` into a `Map` once in `registerApiRoutes()` instead of scanning the array linearly for every exposed capability.
+
 ## 0.3.2 — 2026-12-08
 
 Requires `@plumbus/core` 0.8.8 (peer `">=0.8.8 <0.9.0"`).

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.1 — 2026-12-11
+
+Streaming, React render, and memory improvements. No peer range changes.
+
+### Fixed
+
+- **Stream teardown & microtask batching.** Added SSE reader cancellation on abort/unmount (with `useChat().cancel()` aborting in-flight `send()` requests while leaving `/confirm` requests unaffected), 1 MiB SSE line buffer cap, microtask event batching, `MAX_CHAT_NOTICES = 50` cap, and `React.memo` around message rows.
+
 ## 0.3.0 — Stabilization compatibility family
 
 - Upgrade the framework test toolchain to **Vitest 5.0.4** and require Node 22.12+ on the 22.x line, Node 24.x, or Node 26+.

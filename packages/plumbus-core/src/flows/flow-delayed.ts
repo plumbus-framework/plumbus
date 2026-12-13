@@ -52,6 +52,8 @@ export function createFlowDelayedPromoter(config: FlowDelayedPromoterConfig): {
   const { client, flowsPrefix, flowsQueue, pollIntervalMs = 1000, batchSize = 50, logger } = config;
   const delayedKey = flowDelayedKey(flowsPrefix);
   let timer: ReturnType<typeof setInterval> | null = null;
+  let inFlight = false;
+  let stopped = false;
 
   async function promoteOnce(): Promise<number> {
     if (!client.zrangebyscore || !client.zrem) {
@@ -61,6 +63,7 @@ export function createFlowDelayedPromoter(config: FlowDelayedPromoterConfig): {
     const due = await client.zrangebyscore(delayedKey, 0, now, { limit: batchSize });
     let promoted = 0;
     for (const executionId of due) {
+      if (stopped) break;
       const removed = await client.zrem(delayedKey, executionId);
       if (removed > 0) {
         await enqueueFlowStep(flowsQueue, executionId);
@@ -74,6 +77,8 @@ export function createFlowDelayedPromoter(config: FlowDelayedPromoterConfig): {
   }
 
   async function tick(): Promise<void> {
+    if (inFlight || stopped) return;
+    inFlight = true;
     try {
       await promoteOnce();
     } catch (err: unknown) {
@@ -82,6 +87,8 @@ export function createFlowDelayedPromoter(config: FlowDelayedPromoterConfig): {
         logger.warn('Delayed flow wake promotion failed; retrying next tick', details);
       else
         console.warn('[plumbus] delayed flow wake promotion failed; retrying next tick', details);
+    } finally {
+      inFlight = false;
     }
   }
 
@@ -89,12 +96,14 @@ export function createFlowDelayedPromoter(config: FlowDelayedPromoterConfig): {
     promoteOnce,
     start() {
       if (timer) return;
+      stopped = false;
       timer = setInterval(() => {
         void tick();
       }, pollIntervalMs);
       void tick();
     },
     stop() {
+      stopped = true;
       if (timer) {
         clearInterval(timer);
         timer = null;

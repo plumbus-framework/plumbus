@@ -22,6 +22,8 @@ interface DiscoveryCacheEntry {
   config: client.Configuration;
 }
 
+const MAX_DISCOVERY_CACHE_ENTRIES = 256;
+const MAX_RETRY_DELAY_MS = 60_000;
 const discoveryCache = new Map<string, DiscoveryCacheEntry>();
 
 function cacheKey(providerId: string, issuer: string): string {
@@ -35,16 +37,27 @@ async function readLimitedBody(response: Response, maxBytes: number): Promise<Ar
   }
   const chunks: Uint8Array[] = [];
   let total = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value) {
-      total += value.byteLength;
-      if (total > maxBytes) {
-        throw new Error('provider response exceeds size limit');
+  let reachedEof = false;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        reachedEof = true;
+        break;
       }
-      chunks.push(value);
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          throw new Error('provider response exceeds size limit');
+        }
+        chunks.push(value);
+      }
     }
+  } finally {
+    if (!reachedEof) {
+      await reader.cancel().catch(() => {});
+    }
+    reader.releaseLock();
   }
   const merged = new Uint8Array(total);
   let offset = 0;
@@ -62,6 +75,7 @@ function createBoundedFetch(
   return async (input, init) => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    timer.unref?.();
     try {
       let currentUrl = new URL(
         typeof input === 'string' ? input : input instanceof URL ? input.href : input.url,
@@ -74,6 +88,7 @@ function createBoundedFetch(
       let redirects = 0;
       while (response.status >= 300 && response.status < 400) {
         if (redirects >= PROVIDER_MAX_REDIRECTS) {
+          await response.body?.cancel?.().catch(() => {});
           throw new Error('provider redirect limit exceeded');
         }
         const location = response.headers.get('location');
@@ -83,11 +98,14 @@ function createBoundedFetch(
           next.protocol !== 'https:' &&
           !(environment === 'development' && next.hostname === '127.0.0.1')
         ) {
+          await response.body?.cancel?.().catch(() => {});
           throw new Error('provider redirect must remain HTTPS');
         }
         if (next.origin !== currentUrl.origin) {
+          await response.body?.cancel?.().catch(() => {});
           throw new Error('provider redirect must remain same-origin');
         }
+        await response.body?.cancel?.().catch(() => {});
         currentUrl = next;
         response = await fetch(currentUrl, {
           ...init,
@@ -111,20 +129,38 @@ function createBoundedFetch(
   };
 }
 
+export interface DiscoverProviderOptions {
+  environment: 'development' | 'production';
+  fetchTimeoutMs: number;
+  clientSecret: string;
+  availability: ProviderAvailabilityMap;
+  /** Invoked when a scheduled retry succeeds so the owning runtime updates its map. */
+  onDiscovered?: (provider: DiscoveredProvider) => void;
+  /** Optional per-runtime retry timer registry (defaults to module-level map). */
+  retryRegistry?: Map<string, ReturnType<typeof setTimeout>>;
+  /** Optional signal that cancels further retries when the owning runtime closes. */
+  signal?: AbortSignal;
+}
+
 export async function discoverProvider(
   providerId: string,
   registration: NormalizedOidcProviderRegistration,
-  opts: {
-    environment: 'development' | 'production';
-    fetchTimeoutMs: number;
-    clientSecret: string;
-    availability: ProviderAvailabilityMap;
-  },
+  opts: DiscoverProviderOptions,
+  attempt = 0,
 ): Promise<DiscoveredProvider | null> {
   const key = cacheKey(providerId, registration.issuer);
+  const now = Date.now();
   const cached = discoveryCache.get(key);
-  if (cached && cached.expiresAt > Date.now()) {
-    return buildDiscovered(providerId, registration.issuer, cached.config);
+  if (cached) {
+    if (cached.expiresAt > now) {
+      discoveryCache.delete(key);
+      discoveryCache.set(key, cached);
+      const result = buildDiscovered(providerId, registration.issuer, cached.config);
+      opts.availability.set(providerId, 'available');
+      opts.onDiscovered?.(result);
+      return result;
+    }
+    discoveryCache.delete(key);
   }
 
   try {
@@ -144,15 +180,22 @@ export async function discoverProvider(
     if (serverMetadata.issuer !== registration.issuer) {
       throw new Error('issuer mismatch');
     }
+    while (discoveryCache.size >= MAX_DISCOVERY_CACHE_ENTRIES) {
+      const oldestKey = discoveryCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      discoveryCache.delete(oldestKey);
+    }
     discoveryCache.set(key, {
       config,
       expiresAt: Date.now() + 5 * 60 * 1000,
     });
     opts.availability.set(providerId, 'available');
-    return buildDiscovered(providerId, registration.issuer, config);
+    const result = buildDiscovered(providerId, registration.issuer, config);
+    opts.onDiscovered?.(result);
+    return result;
   } catch {
     opts.availability.set(providerId, 'unavailable');
-    scheduleRetry(providerId, registration, opts);
+    scheduleRetry(providerId, registration, opts, attempt + 1);
     return null;
   }
 }
@@ -182,28 +225,31 @@ const retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
 function scheduleRetry(
   providerId: string,
   registration: NormalizedOidcProviderRegistration,
-  opts: {
-    environment: 'development' | 'production';
-    fetchTimeoutMs: number;
-    clientSecret: string;
-    availability: ProviderAvailabilityMap;
-  },
+  opts: DiscoverProviderOptions,
+  attempt: number,
 ): void {
-  if (retryTimers.has(providerId)) return;
-  const delay = 1000 + Math.floor(Math.random() * 1000);
+  if (opts.signal?.aborted) return;
+  const registry = opts.retryRegistry ?? retryTimers;
+  if (registry.has(providerId)) return;
+  const baseDelay = Math.min(MAX_RETRY_DELAY_MS, 1000 * 2 ** Math.min(attempt - 1, 6));
+  const jitter = Math.floor(Math.random() * Math.min(1000, Math.floor(baseDelay * 0.25) + 1));
+  const delay = Math.min(MAX_RETRY_DELAY_MS, baseDelay + jitter);
   const timer = setTimeout(() => {
-    retryTimers.delete(providerId);
-    void discoverProvider(providerId, registration, opts);
+    registry.delete(providerId);
+    if (opts.signal?.aborted) return;
+    void discoverProvider(providerId, registration, opts, attempt);
   }, delay);
   timer.unref?.();
-  retryTimers.set(providerId, timer);
+  registry.set(providerId, timer);
 }
 
-export function clearDiscoveryRetries(): void {
-  for (const timer of retryTimers.values()) {
+export function clearDiscoveryRetries(
+  registry: Map<string, ReturnType<typeof setTimeout>> = retryTimers,
+): void {
+  for (const timer of registry.values()) {
     clearTimeout(timer);
   }
-  retryTimers.clear();
+  registry.clear();
 }
 
 export async function resolveClientSecret(source: SecretSource): Promise<string> {

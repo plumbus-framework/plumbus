@@ -171,12 +171,14 @@ function checkActionsOverGet(
   );
 }
 
-function findManifestEntry(
-  manifest: ApiManifest,
-  cap: CapabilityContract,
-): ApiManifestEntry | undefined {
-  const key = `${cap.domain}.${cap.name}`;
-  return manifest.expose.find((e) => e.capability === key);
+function indexManifestEntries(manifest: ApiManifest): Map<string, ApiManifestEntry> {
+  const byCapability = new Map<string, ApiManifestEntry>();
+  for (const entry of manifest.expose) {
+    if (!byCapability.has(entry.capability)) {
+      byCapability.set(entry.capability, entry);
+    }
+  }
+  return byCapability;
 }
 
 function registerMethod(
@@ -289,8 +291,9 @@ export function registerApiRoutes(
   const idempotencyStore = opts?.idempotencyStore ?? createInMemoryIdempotencyStore();
   const apiVersion = apiVersionFromManifest(manifest);
 
+  const manifestEntries = indexManifestEntries(manifest);
   const routes = capabilities.filter(isApiExposed).map((cap) => {
-    const resolved = resolveExposure(cap, findManifestEntry(manifest, cap));
+    const resolved = resolveExposure(cap, manifestEntries.get(`${cap.domain}.${cap.name}`));
     return {
       cap,
       resolved,

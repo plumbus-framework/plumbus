@@ -48,9 +48,22 @@ function createInFlightEntry(payloadHash: string, principal: IdempotencyPrincipa
   return { leaseToken: randomUUID(), payloadHash, principal, promise, resolve, reject };
 }
 
-function pruneExpiredEntries(store: Map<string, InFlightEntry | IdempotencyRecord>): void {
+const PRUNE_SCAN_LIMIT = 64;
+
+/**
+ * Bounded O(1) amortized expiry sweep: completed entries sit in completion order
+ * (oldest first), so inspecting a small prefix clears expired records without
+ * scanning all 10k entries on every `complete()`.
+ */
+function pruneExpiredEntries(
+  store: Map<string, InFlightEntry | IdempotencyRecord>,
+  maxScan = PRUNE_SCAN_LIMIT,
+): void {
   const now = Date.now();
+  let scanned = 0;
   for (const [key, entry] of store) {
+    if (scanned >= maxScan) break;
+    scanned += 1;
     if ('result' in entry && entry.expiresAt !== undefined && now > entry.expiresAt) {
       store.delete(key);
     }

@@ -1,9 +1,14 @@
-import { describe, expect, it } from 'vitest';
+import { Command } from 'commander';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import type { CapabilityContract } from '../../types/capability.js';
 import type { EntityDefinition } from '../../types/entity.js';
 import { FieldClassification, GovernanceSeverity } from '../../types/enums.js';
 import {
+  registerVerifyCommand,
   ruleCapabilityAccessPolicy,
   ruleCapabilityEffects,
   ruleEncryptedSensitiveFields,
@@ -159,6 +164,86 @@ describe('plumbus verify', () => {
         [mockEntity({ fields: { email: { type: 'string', options: {} } } })],
       );
       expect(signals.length).toBeGreaterThan(0);
+    });
+  });
+
+  describe('verify --json CLI behavior', () => {
+    it('outputs accurate severity counts and exits 1 when high-severity signals exist', async () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'plumbus-verify-json-'));
+      fs.mkdirSync(path.join(tmpDir, 'app', 'capabilities'), { recursive: true });
+      fs.writeFileSync(
+        path.join(tmpDir, 'app', 'capabilities', 'unprotected.js'),
+        `export const unprotected = {
+          name: 'unprotected',
+          kind: 'action',
+          domain: 'test',
+          effects: { data: [], events: [], external: [], ai: false },
+          handler: async () => ({}),
+        };`,
+      );
+
+      const cwdSpy = vi.spyOn(process, 'cwd').mockReturnValue(tmpDir);
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const prevExitCode = process.exitCode;
+      process.exitCode = undefined;
+      try {
+        const program = new Command();
+        registerVerifyCommand(program);
+        await program.parseAsync(['node', 'plumbus', 'verify', '--json']);
+
+        const jsonCall = logSpy.mock.calls.find(
+          (args) => typeof args[0] === 'string' && args[0].trimStart().startsWith('{'),
+        );
+        expect(jsonCall).toBeDefined();
+        const parsed = JSON.parse(String(jsonCall?.[0]));
+        expect(parsed.highCount).toBeGreaterThanOrEqual(1);
+        expect(parsed.signals.length).toBeGreaterThanOrEqual(1);
+        expect(process.exitCode).toBe(1);
+      } finally {
+        process.exitCode = prevExitCode;
+        cwdSpy.mockRestore();
+        logSpy.mockRestore();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+
+    it('outputs zero counts and does not exit 1 when no high-severity signals exist', async () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'plumbus-verify-clean-'));
+      fs.mkdirSync(path.join(tmpDir, 'app', 'capabilities'), { recursive: true });
+      fs.writeFileSync(
+        path.join(tmpDir, 'app', 'capabilities', 'safe.js'),
+        `export const safe = {
+          name: 'safe',
+          kind: 'query',
+          domain: 'test',
+          access: { roles: ['admin'] },
+          effects: { data: [], events: [], external: [], ai: false },
+          handler: async () => ({}),
+        };`,
+      );
+
+      const cwdSpy = vi.spyOn(process, 'cwd').mockReturnValue(tmpDir);
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const prevExitCode = process.exitCode;
+      process.exitCode = undefined;
+      try {
+        const program = new Command();
+        registerVerifyCommand(program);
+        await program.parseAsync(['node', 'plumbus', 'verify', '--json']);
+
+        const jsonCall = logSpy.mock.calls.find(
+          (args) => typeof args[0] === 'string' && args[0].trimStart().startsWith('{'),
+        );
+        expect(jsonCall).toBeDefined();
+        const parsed = JSON.parse(String(jsonCall?.[0]));
+        expect(parsed.highCount).toBe(0);
+        expect(process.exitCode).toBeUndefined();
+      } finally {
+        process.exitCode = prevExitCode;
+        cwdSpy.mockRestore();
+        logSpy.mockRestore();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
     });
   });
 });

@@ -21,4 +21,5 @@ export type {
   DependencyOptions,
   ResolveRequestLocaleOptions,
   RouteGeneratorConfig,
+  StreamingRouteOptions,
 } from './route-generator.js';

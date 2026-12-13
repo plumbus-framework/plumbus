@@ -5,7 +5,7 @@
 import type { AICostRecord } from '@plumbus/core';
 import { executeCapability } from '@plumbus/core';
 import type { MockEventService } from '@plumbus/core/testing';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { PaymentEventName } from '../events/index.js';
 import { createPayments } from '../runtime/create-payments.js';
 import {
@@ -413,6 +413,63 @@ describe('usage and purchases', () => {
     // No tenant: nothing to bill.
     await hook({ ...record, id: 'ai-2', tenantId: undefined }, undefined, db);
     expect(env.fake.usage).toHaveLength(1);
+  });
+
+  it('caches providerCustomerId in aiUsageBridge with bounded LRU eviction', async () => {
+    const env = billingEnv();
+    const hook = env.payments.billing.aiUsageBridge({
+      meter: 'aiTokens',
+      value: 'tokens',
+      customerCacheMaxEntries: 2,
+      customerCacheTtlMs: 60_000,
+    });
+    let dbQueries = 0;
+    const db = {
+      async execute() {
+        dbQueries++;
+        return [{ provider_customer_id: `cus_${dbQueries}` }];
+      },
+    };
+    const makeRecord = (id: string, tenantId: string) =>
+      ({
+        id,
+        timestamp: new Date(),
+        model: 'm',
+        provider: 'p',
+        operation: 'generate',
+        usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+        cost: 0.001,
+        latencyMs: 5,
+        tenantId,
+        status: 'success',
+      }) as AICostRecord;
+
+    await hook(makeRecord('ai-1', 't-1'), undefined, db);
+    await hook(makeRecord('ai-2', 't-1'), undefined, db);
+    await hook(makeRecord('ai-3', 't-1'), undefined, db);
+    expect(dbQueries).toBe(1);
+
+    await hook(makeRecord('ai-4', 't-2'), undefined, db);
+    await hook(makeRecord('ai-5', 't-3'), undefined, db);
+    expect(dbQueries).toBe(3);
+
+    // t-1 was evicted by LRU (max=2), so it queries DB again; t-3 stays cached.
+    await hook(makeRecord('ai-6', 't-3'), undefined, db);
+    expect(dbQueries).toBe(3);
+    await hook(makeRecord('ai-7', 't-1'), undefined, db);
+    expect(dbQueries).toBe(4);
+  });
+
+  it('uses an indexed limit:1 point lookup in hasFeature instead of listing all entitlements', async () => {
+    const env = billingEnv();
+    await subscribed(env, 'team', 1);
+    const findManySpy = vi.spyOn(env.data.PaymentEntitlement, 'findMany');
+
+    const granted = await env.payments.billing.hasFeature(env.ctx, 'sso');
+    expect(typeof granted).toBe('boolean');
+    expect(findManySpy).toHaveBeenCalledWith(expect.objectContaining({ feature: 'sso' }), {
+      limit: 1,
+    });
   });
 
   it('sells one-off purchases billed to the caller’s billing customer', async () => {

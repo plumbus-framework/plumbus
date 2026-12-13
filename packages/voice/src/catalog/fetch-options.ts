@@ -15,6 +15,8 @@ import type {
 import type { VoiceProviderRegistry } from '../providers/registry.js';
 import { createProviderRegistry } from '../providers/registry.js';
 
+const MAX_PROVIDER_OPTIONS_CACHE_ENTRIES = 256;
+
 const providerOptionsCache = new Map<
   string,
   {
@@ -40,13 +42,20 @@ export async function fetchVoiceProviderOptions(
   const registry = args.registry ?? createProviderRegistry();
   const credentials = args.providers.providers[args.providerId] ?? {};
   const cacheKey = createCacheKey(args, credentials);
+  const now = Date.now();
   const cached = providerOptionsCache.get(cacheKey);
 
-  if (cached && cached.expiresAt > Date.now()) {
-    return {
-      ...cached.value,
-      cached: true,
-    };
+  if (cached) {
+    if (cached.expiresAt > now) {
+      // Refresh LRU recency.
+      providerOptionsCache.delete(cacheKey);
+      providerOptionsCache.set(cacheKey, cached);
+      return {
+        ...cached.value,
+        cached: true,
+      };
+    }
+    providerOptionsCache.delete(cacheKey);
   }
 
   const result =
@@ -54,8 +63,22 @@ export async function fetchVoiceProviderOptions(
       ? await fetchSttProviderOptions(args, registry.stt.get(args.providerId), credentials)
       : await fetchTtsProviderOptions(args, registry.tts.get(args.providerId), credentials);
 
+  const writeTime = Date.now();
+  if (providerOptionsCache.size >= MAX_PROVIDER_OPTIONS_CACHE_ENTRIES) {
+    for (const [key, entry] of providerOptionsCache.entries()) {
+      if (entry.expiresAt <= writeTime) {
+        providerOptionsCache.delete(key);
+      }
+    }
+    while (providerOptionsCache.size >= MAX_PROVIDER_OPTIONS_CACHE_ENTRIES) {
+      const oldestKey = providerOptionsCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      providerOptionsCache.delete(oldestKey);
+    }
+  }
+
   providerOptionsCache.set(cacheKey, {
-    expiresAt: Date.now() + ttlMs,
+    expiresAt: writeTime + ttlMs,
     value: result,
   });
 

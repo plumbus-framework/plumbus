@@ -81,3 +81,39 @@ describe.runIf(pgEnabled && Boolean(databaseUrl))('postgres auth stores', () => 
     expect(winners).toHaveLength(1);
   });
 });
+
+describe('postgres auth store batched deleteExpired', () => {
+  it('deletes expired sessions and transactions in bounded batches until fewer than 1000 rows remain', async () => {
+    const makeBatchDb = (sizes: number[]) => {
+      let calls = 0;
+      return {
+        getCalls: () => calls,
+        select: () => ({
+          from: () => ({
+            where: () => ({
+              limit: () => ({ __subquery: true }),
+            }),
+          }),
+        }),
+        delete: () => ({
+          where: () => ({
+            returning: async () => {
+              const size = sizes[calls++] ?? 0;
+              return Array.from({ length: size }, (_, i) => ({ id: `id-${i}` }));
+            },
+          }),
+        }),
+      };
+    };
+
+    const sessionDb = makeBatchDb([1000, 1000, 42]);
+    const sessionStore = createPostgresSessionStore(sessionDb as never);
+    await expect(sessionStore.deleteExpired(new Date())).resolves.toBe(2042);
+    expect(sessionDb.getCalls()).toBe(3);
+
+    const txDb = makeBatchDb([1000, 0]);
+    const txStore = createPostgresLoginTransactionStore(txDb as never);
+    await expect(txStore.deleteExpired(new Date())).resolves.toBe(1000);
+    expect(txDb.getCalls()).toBe(2);
+  });
+});

@@ -25,6 +25,8 @@ import {
 } from './openai-client.js';
 import { OPENAI_VOICE_PRICING } from './pricing.js';
 
+const DEFAULT_MAX_WHISPER_AUDIO_BYTES = 25 * 1024 * 1024;
+
 class OpenAIWhisperSTTProvider implements STTProvider {
   readonly capabilities = OPENAI_WHISPER_STT_DESCRIPTOR;
   readonly #apiKey: string;
@@ -32,7 +34,9 @@ class OpenAIWhisperSTTProvider implements STTProvider {
   readonly #clientFactory: ReturnType<typeof resolveOpenAIClientFactory>;
   readonly #model: string;
   readonly #prompt: string | undefined;
+  readonly #maxAudioBytes: number;
   #audioInputSeconds = 0;
+  #audioBytes = 0;
   #audioChunks: Uint8Array[] = [];
   #client: OpenAIAudioClientLike | undefined;
   #connectArgs: STTProviderConnectArgs | undefined;
@@ -55,6 +59,11 @@ class OpenAIWhisperSTTProvider implements STTProvider {
     this.#clientFactory = resolveOpenAIClientFactory(credentials);
     this.#model = voiceSlice.model ?? OPENAI_WHISPER_STT_MODELS[0]?.id ?? 'whisper-1';
     this.#prompt = readOption<string>(voiceSlice.options, 'prompt');
+    const configuredMax = readOption<number>(voiceSlice.options, 'maxAudioBytes');
+    this.#maxAudioBytes =
+      typeof configuredMax === 'number' && Number.isFinite(configuredMax) && configuredMax > 0
+        ? Math.floor(configuredMax)
+        : DEFAULT_MAX_WHISPER_AUDIO_BYTES;
   }
 
   connect(args: STTProviderConnectArgs): void {
@@ -63,7 +72,17 @@ class OpenAIWhisperSTTProvider implements STTProvider {
   }
 
   sendAudio(audio: STTProviderAudioChunk): void {
+    if (this.#finalizedTranscript) {
+      this.#finalizedTranscript = undefined;
+    }
+    if (this.#audioBytes + audio.chunk.byteLength > this.#maxAudioBytes) {
+      throw new PlumbusError(
+        ErrorCode.Validation,
+        `OpenAI Whisper audio buffer exceeded limit (${this.#maxAudioBytes} bytes)`,
+      );
+    }
     this.#audioInputSeconds += estimateAudioSeconds(audio);
+    this.#audioBytes += audio.chunk.byteLength;
     this.#audioChunks.push(audio.chunk);
     this.#contentType = audio.contentType ?? this.#contentType;
   }
@@ -71,14 +90,16 @@ class OpenAIWhisperSTTProvider implements STTProvider {
   onClientTranscript(_event: STTProviderTranscriptEvent): void {}
 
   async finalize(): Promise<STTProviderTranscriptEvent | undefined> {
-    if (this.#finalizedTranscript) {
+    if (this.#audioChunks.length === 0) {
       return this.#finalizedTranscript;
     }
-    if (this.#audioChunks.length === 0) {
-      return undefined;
-    }
 
-    const audio = concatAudioChunks(this.#audioChunks);
+    const chunks = this.#audioChunks;
+    this.#audioChunks = [];
+    this.#audioBytes = 0;
+
+    const audio = concatAudioChunks(chunks);
+    chunks.length = 0;
     const upload = createUploadBlob(audio, this.#contentType);
     const file = await toFile(upload, `turn.${fileExtensionForContentType(upload.type)}`);
     const language = this.voiceSlice.languages?.[0];
@@ -112,6 +133,14 @@ class OpenAIWhisperSTTProvider implements STTProvider {
     };
     await this.#connectArgs?.onTranscript?.(this.#finalizedTranscript);
     return this.#finalizedTranscript;
+  }
+
+  disconnect(): void {
+    this.#audioChunks = [];
+    this.#audioBytes = 0;
+    this.#finalizedTranscript = undefined;
+    this.#connectArgs = undefined;
+    this.#client = undefined;
   }
 
   usage() {

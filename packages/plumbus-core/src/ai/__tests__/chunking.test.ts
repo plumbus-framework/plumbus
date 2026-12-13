@@ -89,4 +89,12 @@ describe('Document Chunking', () => {
       expect(endsClean).toBe(true);
     }
   });
+
+  it('rejects non-positive maxChunkSize instead of looping infinitely', () => {
+    expect(() => chunkDocument('hello world', { maxChunkSize: 0 })).toThrow(/maxChunkSize/);
+    expect(() => chunkDocument('hello world', { maxChunkSize: -10 })).toThrow(/maxChunkSize/);
+    expect(() =>
+      chunkDocument('hello\n\nworld', { strategy: 'paragraph', maxChunkSize: 0 }),
+    ).toThrow(/maxChunkSize/);
+  });
 });

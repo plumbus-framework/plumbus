@@ -56,8 +56,10 @@ export type CognitoSend = <Output>(command: { resolveMiddleware: any }) => Promi
 export function openCognitoConnection(options: CognitoConnectionOptions): {
   client: CognitoIdentityProviderClient;
   send: CognitoSend;
+  destroy: () => void;
 } {
   if (!options.region) throw new TypeError('region is required');
+  const ownedClient = !options.client;
   const client =
     options.client ??
     new CognitoIdentityProviderClient({
@@ -74,5 +76,10 @@ export function openCognitoConnection(options: CognitoConnectionOptions): {
       throw toCognitoServerError(error);
     }
   };
-  return { client, send };
+  const destroy = () => {
+    if (ownedClient) {
+      client.destroy();
+    }
+  };
+  return { client, send, destroy };
 }

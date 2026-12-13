@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.1 — 2026-12-11
+
+Memory-safety fix for Stripe Billing Portal configuration caching. No peer range changes.
+
+### Fixed
+
+- **Bounded `portalConfigurations` cache.** Replaced unbounded in-memory cache with a bounded LRU+TTL cache to prevent memory growth across multi-tenant/seller accounts.
+
 ## 0.3.0 — Stabilization compatibility family
 
 - Upgrade the framework test toolchain to **Vitest 5.0.4** and require Node 22.12+ on the 22.x line, Node 24.x, or Node 26+.

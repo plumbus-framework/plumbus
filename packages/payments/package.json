@@ -1,6 +1,6 @@
 {
   "name": "@plumbus/payments",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Plumbus payments add-on \u2014 provider-neutral payments as Plumbus capabilities, entities, and events: sellers charge their own clients (Connect), and the app bills its own customers for plans, seats, and usage.",
   "type": "module",
   "main": "./dist/index.js",

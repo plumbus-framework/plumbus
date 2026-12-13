@@ -213,19 +213,28 @@ export function startLogin(providerId: string, returnTo?: string): void {
   window.location.assign(url);
 }
 
+let inFlightSessionLoad: Promise<AuthUser | null> | null = null;
+
 export async function loadSession(): Promise<AuthUser | null> {
-  const response = await fetch("${sessionUrl}", { credentials: "include" });
-  if (!response.ok) {
-    setCsrfToken(null);
-    return null;
-  }
-  const data = await response.json() as SessionResponse;
-  if (!data.authenticated || !data.user) {
-    setCsrfToken(null);
-    return null;
-  }
-  setCsrfToken(data.csrfToken ?? null);
-  return data.user;
+  if (inFlightSessionLoad) return inFlightSessionLoad;
+  const run = (async () => {
+    const response = await fetch("${sessionUrl}", { credentials: "include" });
+    if (!response.ok) {
+      setCsrfToken(null);
+      return null;
+    }
+    const data = await response.json() as SessionResponse;
+    if (!data.authenticated || !data.user) {
+      setCsrfToken(null);
+      return null;
+    }
+    setCsrfToken(data.csrfToken ?? null);
+    return data.user;
+  })().finally(() => {
+    if (inFlightSessionLoad === run) inFlightSessionLoad = null;
+  });
+  inFlightSessionLoad = run;
+  return run;
 }
 
 export async function login(credentials: LoginCredentials): Promise<AuthUser> {
@@ -336,6 +345,7 @@ export function generateUseAuthHook(transport: AuthTransport = 'bearer'): string
     transport === 'session'
       ? `    loadSession()
       .then((user) => {
+        if (cancelled) return;
         setState({
           user,
           isAuthenticated: !!user,
@@ -350,6 +360,7 @@ export function generateUseAuthHook(transport: AuthTransport = 'bearer'): string
     }
     refreshSession()
       .then((user) => {
+        if (cancelled) return;
         setState({
           user,
           isAuthenticated: !!user,
@@ -360,17 +371,22 @@ export function generateUseAuthHook(transport: AuthTransport = 'bearer'): string
 
   const getTokenFn = transport === 'session' ? 'getStoredToken' : 'getStoredToken';
 
-  return `export function useAuth(): AuthState & AuthActions {
+  return `const AuthContext = createContext<(AuthState & AuthActions) | null>(null);
+
+function useAuthState(enabled = true): AuthState & AuthActions {
   const [state, setState] = useState<AuthState>({
     user: null,
     isAuthenticated: false,
-    isLoading: true,
+    isLoading: enabled,
     error: null,
   });
 
   useEffect(() => {
+    if (!enabled) return;
+    let cancelled = false;
 ${mountEffect}
       .catch((err) => {
+        if (cancelled) return;
         setState({
           user: null,
           isAuthenticated: false,
@@ -378,36 +394,58 @@ ${mountEffect}
           error: err instanceof Error ? err : new Error(String(err)),
         });
       });
+    return () => { cancelled = true; };
+  }, [enabled]);
+
+  const handleLogin = useCallback(async (credentials: LoginCredentials) => {
+    setState((s) => ({ ...s, isLoading: true, error: null }));
+    try {
+      const user = await login(credentials);
+      setState({ user, isAuthenticated: true, isLoading: false, error: null });
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      setState((s) => ({ ...s, isLoading: false, error }));
+      throw error;
+    }
   }, []);
 
-  return {
-    ...state,
-    login: async (credentials) => {
-      setState((s) => ({ ...s, isLoading: true, error: null }));
-      try {
-        const user = await login(credentials);
-        setState({ user, isAuthenticated: true, isLoading: false, error: null });
-      } catch (err) {
-        const error = err instanceof Error ? err : new Error(String(err));
-        setState((s) => ({ ...s, isLoading: false, error }));
-        throw error;
-      }
-    },
-    logout: async () => {
-      await logout();
-      setState({ user: null, isAuthenticated: false, isLoading: false, error: null });
-    },
-    refreshSession: async () => {
-      const user = await refreshSession();
-      setState({
-        user,
-        isAuthenticated: !!user,
-        isLoading: false,
-        error: null,
-      });
-    },
-    getToken: ${getTokenFn},
-  };
+  const handleLogout = useCallback(async () => {
+    await logout();
+    setState({ user: null, isAuthenticated: false, isLoading: false, error: null });
+  }, []);
+
+  const handleRefreshSession = useCallback(async () => {
+    const user = await refreshSession();
+    setState({
+      user,
+      isAuthenticated: !!user,
+      isLoading: false,
+      error: null,
+    });
+  }, []);
+
+  return useMemo(
+    () => ({
+      ...state,
+      login: handleLogin,
+      logout: handleLogout,
+      refreshSession: handleRefreshSession,
+      getToken: ${getTokenFn},
+    }),
+    [state, handleLogin, handleLogout, handleRefreshSession],
+  );
+}
+
+/** Share one auth session state across all descendant \`useAuth()\` / \`RouteGuard\` callers. */
+export function AuthProvider({ children }: { children: React.ReactNode }) {
+  const auth = useAuthState();
+  return React.createElement(AuthContext.Provider, { value: auth }, children);
+}
+
+export function useAuth(): AuthState & AuthActions {
+  const shared = useContext(AuthContext);
+  const standalone = useAuthState(shared === null);
+  return shared ?? standalone;
 }`;
 }
 
@@ -487,7 +525,7 @@ export function generateAuthModule(config?: AuthHelperConfig): string {
   const lines: string[] = [
     '// Auto-generated by @plumbus/ui — do not edit',
     '// eslint-disable-next-line @typescript-eslint/no-unused-vars',
-    'import React, { useState, useEffect } from "react";',
+    'import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";',
     '',
     generateAuthTypes(transport),
     '',

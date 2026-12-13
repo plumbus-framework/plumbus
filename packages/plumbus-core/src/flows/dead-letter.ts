@@ -50,12 +50,12 @@ export async function deadLetterFlow(db: PostgresJsDatabase, executionId: string
 }
 
 /**
- * Scans for failed flow executions and moves them to dead-letter.
+ * Scans for failed flow executions and moves them to dead-letter in a single batch.
  * Returns the number of executions moved.
  */
 export async function sweepFailedFlows(db: PostgresJsDatabase, limit = 100): Promise<number> {
   const failedRows = await db
-    .select({ id: flowExecutionsTable.id })
+    .select()
     .from(flowExecutionsTable)
     .where(
       and(
@@ -65,17 +65,48 @@ export async function sweepFailedFlows(db: PostgresJsDatabase, limit = 100): Pro
     )
     .limit(limit);
 
-  let moved = 0;
-  for (const row of failedRows) {
-    try {
-      await deadLetterFlow(db, row.id);
-      moved++;
-    } catch {
-      // Skip rows that fail to move — will be retried next sweep
-    }
-  }
+  if (failedRows.length === 0) return 0;
 
-  return moved;
+  const values = failedRows.map((row) => ({
+    executionId: row.id,
+    flowName: row.flowName,
+    input: row.input as any,
+    state: row.state as any,
+    stepHistory: row.stepHistory as any,
+    lastError: row.lastError,
+    retryCount: row.retryCount,
+    metadata: {
+      actor: row.actor,
+      tenantId: row.tenantId,
+      correlationId: row.correlationId,
+      triggerEventId: row.triggerEventId,
+      createdAt: row.createdAt?.toISOString(),
+      failedAt: row.completedAt?.toISOString(),
+    },
+  }));
+
+  try {
+    await db
+      .insert(flowDeadLetterTable)
+      .values(values)
+      .onConflictDoNothing({ target: flowDeadLetterTable.executionId });
+    return values.length;
+  } catch {
+    // Fallback to per-row insert so one malformed row does not block the batch
+    let moved = 0;
+    for (const value of values) {
+      try {
+        await db
+          .insert(flowDeadLetterTable)
+          .values(value)
+          .onConflictDoNothing({ target: flowDeadLetterTable.executionId });
+        moved++;
+      } catch {
+        // Skip rows that fail to move — will be retried next sweep
+      }
+    }
+    return moved;
+  }
 }
 
 /** Replay the failed step as a new execution; the original remains terminal. */

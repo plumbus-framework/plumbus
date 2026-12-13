@@ -67,6 +67,9 @@ export async function loadAppConfig(
       ssl: ['DATABASE_SSL'],
       sslEnforce: ['DATABASE_SSL_ENFORCE'],
       poolSize: ['DATABASE_POOL_SIZE'],
+      poolEnforce: ['DATABASE_POOL_ENFORCE'],
+      poolIdleTimeoutSec: ['DATABASE_POOL_IDLE_TIMEOUT_SEC'],
+      poolConnectTimeoutSec: ['DATABASE_POOL_CONNECT_TIMEOUT_SEC'],
     },
     queue: {
       host: ['QUEUE_HOST', 'REDIS_HOST'],

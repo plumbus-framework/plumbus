@@ -93,3 +93,27 @@ it('delivers each accepted frame once and serializes callbacks', async () => {
   onMessage?.(Buffer.from([2]), true);
   await vi.waitFor(() => expect(seen).toEqual([1, 0, 2, 0]));
 });
+
+it('delivers outbound TTS frames up to 8 MiB bufferedAmount and drops past the bound', () => {
+  const send = vi.fn();
+  let bufferedAmount = 2 * 1024 * 1024;
+  const transport = new WebSocketTransportProvider({ provider: 'websocket' });
+  transport.attachSocket({
+    socket: {
+      readyState: 1,
+      get bufferedAmount() {
+        return bufferedAmount;
+      },
+      on() {},
+      close() {},
+      send,
+    },
+  });
+
+  transport.publishAudio(Uint8Array.from([1, 2, 3]));
+  expect(send).toHaveBeenCalledTimes(1);
+
+  bufferedAmount = 8 * 1024 * 1024 + 1;
+  transport.publishAudio(Uint8Array.from([4, 5, 6]));
+  expect(send).toHaveBeenCalledTimes(1);
+});

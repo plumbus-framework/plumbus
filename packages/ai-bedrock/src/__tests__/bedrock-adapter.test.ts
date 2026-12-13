@@ -781,6 +781,37 @@ describe('createBedrockAdapter adversarial / edge cases', () => {
     expect(body).toEqual({ texts: ['hello'], input_type: 'search_document' });
   });
 
+  it('19b. batches Cohere embeddings up to 96 texts per InvokeModel call', async () => {
+    const batchSizes: number[] = [];
+    const send = vi.fn().mockImplementation(async (cmd: { input: { body: Uint8Array } }) => {
+      const parsed = JSON.parse(new TextDecoder().decode(cmd.input.body)) as { texts: string[] };
+      batchSizes.push(parsed.texts.length);
+      return {
+        body: new TextEncoder().encode(
+          JSON.stringify({
+            embeddings: parsed.texts.map((t) => [Number(t.slice(2))]),
+            inputTextTokenCount: parsed.texts.length,
+          }),
+        ),
+      };
+    });
+    const adapter = createBedrockAdapter({
+      region: 'us-east-1',
+      pricingStore: mockPricing(0.1, 0),
+      runtimeClient: { send } as never,
+      warmPricingOnCreate: false,
+    });
+
+    const texts = Array.from({ length: 100 }, (_, i) => `t-${i}`);
+    const result = await adapter.embed({ texts, model: 'cohere.embed-english-v3' });
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(batchSizes.sort((a, b) => b - a)).toEqual([96, 4]);
+    expect(result.embeddings).toHaveLength(100);
+    expect(result.embeddings[0]).toEqual([0]);
+    expect(result.embeddings[99]).toEqual([99]);
+    expect(result.usage.totalTokens).toBe(100);
+  });
+
   it('20. embeds concurrently while preserving input order', async () => {
     const order = ['a', 'b', 'c', 'd', 'e'];
     const send = vi.fn().mockImplementation(async (cmd: { input: { body: Uint8Array } }) => {

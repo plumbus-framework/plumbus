@@ -1,5 +1,31 @@
 # @plumbus/core changelog
 
+## 0.8.9 — 2026-12-11
+
+Performance, memory-safety, and database throughput release. No required database migration and no breaking changes; peer ranges are unchanged.
+
+### Added
+
+- **Opt-in PostgreSQL pool forwarding (`database.poolEnforce`).** `postgresConnectionOptions()` forwards `poolSize` as `max` (plus optional `poolIdleTimeoutSec` and `poolConnectTimeoutSec`) only when `database.poolEnforce: true` (`DATABASE_POOL_ENFORCE=true`) is set, preserving postgres.js defaults for existing deployments (even when `DATABASE_POOL_SIZE` is already present in env). Works through both `loadConfig()` and `loadAppConfig()`.
+- **Memory & GC regression test helpers in `@plumbus/core/testing`.** Exported `forceGc`, `assertGarbageCollected`, and `assertBoundedHeapGrowth`, wired to an opt-in `pnpm test:memory` harness.
+- **Optional additive secondary indexes** on `job_executions`, `event_outbox`, `flow_executions`, `audit_records`, and `plumbus_idempotency_key`. Safe to run without migrating first; the next `plumbus migrate generate` emits non-unique `CREATE INDEX` statements (consider applying `CONCURRENTLY` on large tables).
+- **Optional streaming RAG ingest (`insertPerBatch`).** `createRAGPipeline` continues to batch embedding requests and inserts atomically by default, with `insertPerBatch: true` available to stream vector writes per batch.
+- **Opt-in SSE disconnect cancellation (`abortOnDisconnect`) & backpressure.** Pass `abortOnDisconnect: true` to `registerStreamingRoute()` or `RouteGeneratorConfig` to set `ctx.signal` and close the upstream async iterator when an SSE client disconnects (defaults to `false` so existing streaming handlers keep running to completion while skipping writes to closed sockets). SSE writes also await socket `drain` (bounded by `close`/`error`) to prevent unbounded memory growth on slow clients.
+- **Opt-in batched PostgreSQL audit writer (`createBatchedAuditWriter`).** Buffers `AuditWriter.write()` calls into multi-row `INSERT`s flushed on size threshold, timer interval, or shutdown (`flush()`/`close()`), while keeping synchronous `createDatabaseAuditWriter()` as the default.
+- **CI & E2E ergonomic improvements.** Added opt-in `plumbus e2e --prod` (runs `next start` against a prebuilt `.next` bundle in CI instead of `next dev`), opt-in `plumbus create --ci` (scaffolds `.github/workflows/ci.yml`), refreshed `plumbus create` templates to 0.8.x dependency policy (no direct `vitest`/`zod`, `plumbus test`, Biome 2.x), and updated `instructions/deployment.md` with Node 24 BuildKit cache mounts, pinned pnpm, Chromium-only Playwright caching, and a starter GitHub Actions CI recipe.
+
+### Fixed
+
+- **Bounded in-memory trackers & queues.** Replaced unbounded arrays in `CostTracker` (with O(1) daily accumulators), `AIExplainabilityTracker`, `ExplanationTracker`, and `createTracer`; added `maxSeriesPerMetric` cap in `createMetricsRegistry`; switched `createInMemoryQueue` pending tracking to a `Set`; released flow claims on terminal/error exits; eliminated unhandled timer rejections and unref'd background timers in Postgres idempotency and queue factories.
+- **Database, queue, and worker throughput.** Batched `sweepExpiredIdempotencyKeys` deletes (`LIMIT 1000`), eliminated N+1 writes in `publishPendingJobs` and `sweepFailedFlows`, wrapped multi-chunk `Repository.createMany()` inserts in a transaction, added DB-claim re-entrancy guards and bounded shutdown waits for in-flight flow cycles in worker bootstrap, added Redis queue multi-message drain and O(N) Lua reclaim, and made event-worker / AI retry backoffs abortable.
+- **Hot-path CPU and allocation reductions.** Single-pass cycle-safe `maskSensitiveValues()` without double log masking, lazy per-entity repository getters with precomputed field metadata in `EntityRegistry.createDataService()`, shared response JSON schema cache, hoisted `auditOutcomeSchema` in `createAuditService()`, hoisted per-route metadata and deduplicated correlation ID resolution in `route-generator.ts`, bounded-concurrency deterministic parallel resource discovery in `discover.ts`, gated token estimation when no token limit is configured, validated field-classification cache in `checkPromptSecurity()`, `WeakMap` caches for JSON schema and OIDC keys, bounded prefix expiry pruning in in-memory idempotency store, and cached SAML XML loader.
+- **SSE teardown, chunking guard, & `plumbus verify --json`.** Cancelled unread provider response streams on abort/early exit, rejected `maxChunkSize <= 0` in `chunkDocument()` with `DataValidationError`, and fixed `plumbus verify --json` to report real `highCount`/`warningCount`/`infoCount` values and exit `1` when high-severity signals are found.
+
+### Upgrade
+
+1. Update `@plumbus/core` to `0.8.9`. No migration is required.
+2. Optional: run `plumbus migrate generate` if you want the new non-unique secondary indexes on framework tables.
+
 ## 0.8.8 — 2026-12-08
 
 Safe retries on every transport, plus the core pieces behind permission-aware MCP discovery, OAuth-protected MCP servers and MCP tool customization. No required database migration and no breaking changes; everything new is opt-in. `@plumbus/mcp` 0.7.2 and `@plumbus/api` 0.3.2 require this release.

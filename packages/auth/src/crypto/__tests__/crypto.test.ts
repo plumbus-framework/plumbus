@@ -39,6 +39,8 @@ describe('crypto', () => {
       'app-1',
     );
     expect(open(keyringNew, envelope, aad)).toBe('{"state":"abc"}');
+    expect(keyringNew.envelopeAesByKeyId?.new).toEqual(keyringNew.subkeys['envelope-aes']);
+    expect(keyringNew.envelopeAesByKeyId?.old).toEqual(keyringOld.subkeys['envelope-aes']);
     const resealed = seal(keyringNew.subkeys['envelope-aes'], '{"state":"abc"}', aad, 'new');
     expect(resealed.includes('.new.')).toBe(true);
   });

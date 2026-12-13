@@ -412,4 +412,69 @@ describe('MiniMax TTS wire protocol', () => {
         error.metadata?.traceId === 'ws-trace',
     );
   });
+
+  it('forwards AbortSignal and cancels HTTP stream reader immediately on barge-in without draining', async () => {
+    const cancelSpy = vi.fn();
+    let capturedSignal: AbortSignal | undefined;
+    const fetchMock = vi.fn(async (_url: string, init?: { signal?: AbortSignal }) => {
+      capturedSignal = init?.signal;
+      let sent = 0;
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          sent += 1;
+          controller.enqueue(
+            new TextEncoder().encode(
+              `data: ${JSON.stringify({ data: { audio: '0102', status: 1 }, base_resp: { status_code: 0 } })}\n\n`,
+            ),
+          );
+          if (sent > 100) controller.close();
+        },
+        cancel: cancelSpy,
+      });
+      return {
+        ok: true,
+        status: 200,
+        body,
+        text: async () => '',
+        json: async () => ({}),
+      };
+    });
+
+    const registry = createProviderRegistry({
+      tts: { minimax: MINIMAX_TTS_REGISTRATION },
+    });
+    const provider = createTTSProvider({
+      registry,
+      providers: {
+        providers: {
+          minimax: {
+            apiKey: 'minimax-key',
+            baseUrl: 'https://api.minimax.test',
+            options: { fetch: fetchMock },
+          },
+        },
+      },
+      voiceSlice: {
+        provider: 'minimax',
+        model: 'speech-2.8-turbo',
+        voiceId: 'voice-1',
+      },
+    });
+
+    const abortController = new AbortController();
+    const chunks: Uint8Array[] = [];
+    for await (const chunk of provider.synthesizeStream(
+      'Long utterance',
+      provider.mapDeliveryTone({}),
+      abortController.signal,
+    )) {
+      chunks.push(chunk);
+      abortController.abort();
+      break;
+    }
+
+    expect(chunks).toHaveLength(1);
+    expect(capturedSignal).toBe(abortController.signal);
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+  });
 });

@@ -11,8 +11,12 @@ import type { LoggerService } from '../../types/context.js';
 const mockDispatcher = { start: vi.fn(), stop: vi.fn(), poll: vi.fn(), isRunning: false };
 const mockEventWorker = { start: vi.fn(), stop: vi.fn(), deliver: vi.fn(), isRunning: false };
 const mockFlowEngine = {
+  workerId: 'test-worker-id',
   start: vi.fn(async () => ({})),
-  runNext: vi.fn(async () => ({})),
+  runNext: vi.fn(async () => ({ status: 'completed' })),
+  claimNext: vi.fn(async () => []),
+  releaseClaim: vi.fn(),
+  markFailedFromRunner: vi.fn(async () => {}),
   listRunnable: vi.fn(async () => []),
   resumeWaitingByEvent: vi.fn(async () => []),
   resume: vi.fn(async () => {}),
@@ -405,6 +409,77 @@ describe('Worker Bootstrap', () => {
       createWorkerPool(makePoolConfig({ consumers, flows }));
 
       expect(consumers.getAll().length).toBe(0);
+    });
+  });
+
+  describe('flow poll runner concurrency and shutdown', () => {
+    it('allows subsequent poll ticks to claim and run other flows while a slow step is in flight', async () => {
+      let releaseSlow!: () => void;
+      const slowGate = new Promise<void>((resolve) => {
+        releaseSlow = resolve;
+      });
+      let slowStartedResolve!: () => void;
+      const slowStarted = new Promise<void>((resolve) => {
+        slowStartedResolve = resolve;
+      });
+      let fastDoneResolve!: () => void;
+      const fastDone = new Promise<void>((resolve) => {
+        fastDoneResolve = resolve;
+      });
+
+      const claimQueue = [
+        [{ id: 'slow-1', leaseToken: 'tok-1' }],
+        [{ id: 'fast-2', leaseToken: 'tok-2' }],
+      ];
+      mockFlowEngine.claimNext.mockImplementation(async () => claimQueue.shift() ?? []);
+      mockFlowEngine.runNext.mockImplementation(async (id: string) => {
+        if (id === 'slow-1') {
+          slowStartedResolve();
+          await slowGate;
+          return { status: 'completed' };
+        }
+        if (id === 'fast-2') {
+          fastDoneResolve();
+          return { status: 'completed' };
+        }
+        return { status: 'completed' };
+      });
+
+      const db = {
+        execute: vi.fn(async () => undefined),
+        select: vi.fn(() => ({
+          from: vi.fn(() => ({
+            where: vi.fn(() => ({
+              limit: vi.fn(async () => []),
+            })),
+          })),
+        })),
+      };
+
+      const pool = createWorkerPool(
+        makePoolConfig({
+          db: db as any,
+          enableFlowRunner: true,
+          flowPollIntervalMs: 10,
+          flowStopTimeoutMs: 500,
+        }),
+      );
+
+      await pool.start();
+      await slowStarted;
+      // Fast flow must be claimed and completed on a subsequent tick while slow-1 is still running
+      await fastDone;
+
+      let stopped = false;
+      const stopPromise = pool.stop().then(() => {
+        stopped = true;
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      expect(stopped).toBe(false);
+
+      releaseSlow();
+      await stopPromise;
+      expect(stopped).toBe(true);
     });
   });
 });

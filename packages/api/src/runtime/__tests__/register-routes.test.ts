@@ -1398,4 +1398,67 @@ describe('registerApiRoutes requestAuthenticator', () => {
     expect(res.statusCode).toBe(401);
     expect(res.json().error.code).toBe('unauthenticated');
   });
+
+  it('indexes manifest entries with first-match semantics across multiple capabilities', async () => {
+    const capA = defineCapability({
+      name: 'alpha',
+      kind: 'query',
+      domain: 'items',
+      input: z.object({}),
+      output: z.object({ which: z.string() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      access: { public: true },
+      exposeAs: ['api'],
+      api: { operationId: 'getAlpha', method: 'GET', path: '/alpha' },
+      handler: async () => ({ which: 'alpha' }),
+    });
+    const capB = defineCapability({
+      name: 'beta',
+      kind: 'query',
+      domain: 'items',
+      input: z.object({}),
+      output: z.object({ which: z.string() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      access: { public: true },
+      exposeAs: ['api'],
+      api: { operationId: 'getBeta', method: 'GET', path: '/beta' },
+      handler: async () => ({ which: 'beta' }),
+    });
+
+    app = Fastify();
+    registerApiRoutes(app, buildRouteConfig(), [capA, capB], {
+      manifest: {
+        apiVersion: 'plumbus.dev/v1',
+        name: 'test-api',
+        basePath: '/api/v1',
+        expose: [
+          {
+            capability: 'items.alpha',
+            operationId: 'getAlpha',
+            method: 'GET',
+            path: '/alpha-first',
+          },
+          {
+            capability: 'items.alpha',
+            operationId: 'getAlphaDup',
+            method: 'GET',
+            path: '/alpha-dup',
+          },
+          { capability: 'items.beta', operationId: 'getBeta', method: 'GET', path: '/beta' },
+        ],
+      },
+    });
+    await app.ready();
+
+    const firstRes = await app.inject({ method: 'GET', url: '/api/v1/alpha-first' });
+    expect(firstRes.statusCode).toBe(200);
+    expect(firstRes.json().data).toEqual({ which: 'alpha' });
+
+    const dupRes = await app.inject({ method: 'GET', url: '/api/v1/alpha-dup' });
+    expect(dupRes.statusCode).toBe(404);
+
+    const betaRes = await app.inject({ method: 'GET', url: '/api/v1/beta' });
+    expect(betaRes.statusCode).toBe(200);
+    expect(betaRes.json().data).toEqual({ which: 'beta' });
+  });
 });

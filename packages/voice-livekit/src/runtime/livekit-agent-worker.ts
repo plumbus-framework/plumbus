@@ -409,9 +409,22 @@ async function runVoiceAgentEntry(ctx: JobContext, config: VoiceAgentRuntimeConf
     },
   });
 
-  ctx.room.on(RoomEvent.TrackSubscribed, (track: RemoteTrack) => {
+  const sessionAbort = new AbortController();
+  const trackAborts = new Map<string, AbortController>();
+
+  const onTrackSubscribed = (track: RemoteTrack) => {
     const isAudio = track.kind === TrackKind.KIND_AUDIO || (track.kind as number | undefined) === 1;
     if (!isAudio) return;
+    const trackSid = (track as { sid?: string }).sid;
+    const trackAbort = new AbortController();
+    if (trackSid) {
+      trackAborts.get(trackSid)?.abort();
+      trackAborts.set(trackSid, trackAbort);
+    }
+    const streamSignal =
+      typeof AbortSignal.any === 'function'
+        ? AbortSignal.any([sessionAbort.signal, trackAbort.signal])
+        : trackAbort.signal;
     let loggedFirstAudio = false;
     void forwardRemoteAudio(
       track,
@@ -430,23 +443,61 @@ async function runVoiceAgentEntry(ctx: JobContext, config: VoiceAgentRuntimeConf
         }
         await controller.handleAudioChunk(audio, sessionVoice.transport.audioFormat);
       },
-    );
-  });
+      streamSignal,
+    )
+      .catch(() => {
+        // Ignore stream errors after unsubscribe or shutdown
+      })
+      .finally(() => {
+        if (trackSid && trackAborts.get(trackSid) === trackAbort) {
+          trackAborts.delete(trackSid);
+        }
+      });
+  };
 
-  ctx.room.on(RoomEvent.DataReceived, (payload) => {
+  const onTrackUnsubscribed = (track: RemoteTrack) => {
+    const trackSid = (track as { sid?: string }).sid;
+    if (!trackSid) return;
+    trackAborts.get(trackSid)?.abort();
+    trackAborts.delete(trackSid);
+  };
+
+  const onDataReceived = (payload: Uint8Array) => {
     void (async () => {
       let parsed: unknown;
       try {
-        parsed = JSON.parse(Buffer.from(payload).toString('utf8'));
+        parsed = JSON.parse(
+          Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength).toString('utf8'),
+        );
       } catch {
         return;
       }
       if (!parsed || typeof parsed !== 'object') return;
       await controller.handleControlMessage(parsed as Record<string, unknown>);
-    })();
-  });
+    })().catch(() => {});
+  };
 
-  await controller.hello();
+  const cleanupSession = async () => {
+    sessionAbort.abort();
+    for (const ctrl of trackAborts.values()) ctrl.abort();
+    trackAborts.clear();
+    ctx.room.off?.(RoomEvent.TrackSubscribed, onTrackSubscribed);
+    ctx.room.off?.(RoomEvent.TrackUnsubscribed, onTrackUnsubscribed);
+    ctx.room.off?.(RoomEvent.DataReceived, onDataReceived);
+    activeSessions.delete(controller);
+    await controller.dispose().catch(() => {});
+  };
+
+  ctx.room.on(RoomEvent.TrackSubscribed, onTrackSubscribed);
+  ctx.room.on(RoomEvent.TrackUnsubscribed, onTrackUnsubscribed);
+  ctx.room.on(RoomEvent.DataReceived, onDataReceived);
+
+  try {
+    await controller.hello();
+  } catch (error) {
+    await cleanupSession();
+    throw error;
+  }
   console.info('[voice-agent] session hello sent', {
     voice: sessionVoice.name,
     sessionId,
@@ -455,20 +506,22 @@ async function runVoiceAgentEntry(ctx: JobContext, config: VoiceAgentRuntimeConf
   activeSessions.add(controller);
 
   ctx.addShutdownCallback(async () => {
-    activeSessions.delete(controller);
-    if (participantContext.projectId) {
-      await recordLiveKitTransportCost(executionCtx, {
-        sessionId,
-        connectedAt,
-        disconnectedAt: new Date(),
-        costContext: {
-          projectId: participantContext.projectId,
-          relatedEntityType: 'InterviewSession',
-          relatedEntityId: sessionId,
-        },
-      });
+    try {
+      if (participantContext.projectId) {
+        await recordLiveKitTransportCost(executionCtx, {
+          sessionId,
+          connectedAt,
+          disconnectedAt: new Date(),
+          costContext: {
+            projectId: participantContext.projectId,
+            relatedEntityType: 'InterviewSession',
+            relatedEntityId: sessionId,
+          },
+        });
+      }
+    } finally {
+      await cleanupSession();
     }
-    await controller.dispose();
   });
 }
 
@@ -632,14 +685,11 @@ export async function startVoiceAgentWorker(
 
   const runPromise = server.run();
 
+  const onSignalAbort = () => {
+    void server.close();
+  };
   if (options.signal) {
-    options.signal.addEventListener(
-      'abort',
-      () => {
-        void server.close();
-      },
-      { once: true },
-    );
+    options.signal.addEventListener('abort', onSignalAbort, { once: true });
   }
 
   void runPromise.catch(() => {
@@ -649,6 +699,7 @@ export async function startVoiceAgentWorker(
   return {
     started: true,
     async stop() {
+      options.signal?.removeEventListener('abort', onSignalAbort);
       await stopActiveVoiceAgentSessions();
       await server.close();
       voiceAgentConfigs.delete(voice.name);
@@ -741,19 +792,24 @@ async function forwardRemoteAudio(
   audioFormat: string | undefined,
   noiseCancellation: ReturnType<typeof readNoiseCancellationFromTransportOptions>,
   onAudio: (audio: Uint8Array) => Promise<void> | void,
+  signal?: AbortSignal,
 ): Promise<void> {
   const format = parsePcmFormat(audioFormat);
   const stream = createInboundAudioStream(track, format, noiseCancellation);
-  await consumeAudioStream(stream, async (frame) => {
-    await onAudio(
-      new Uint8Array(
-        frame.data.buffer.slice(
-          frame.data.byteOffset,
-          frame.data.byteOffset + frame.data.byteLength,
+  await consumeAudioStream(
+    stream,
+    async (frame) => {
+      await onAudio(
+        new Uint8Array(
+          frame.data.buffer.slice(
+            frame.data.byteOffset,
+            frame.data.byteOffset + frame.data.byteLength,
+          ),
         ),
-      ),
-    );
-  });
+      );
+    },
+    signal,
+  );
 }
 
 export function parsePcmFormat(audioFormat: string | undefined): {

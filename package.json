@@ -7,6 +7,7 @@
     "build": "turbo run build",
     "dev": "turbo run dev",
     "test": "node scripts/test.mjs",
+    "test:memory": "node scripts/test-memory.mjs",
     "lint": "turbo run lint",
     "format": "turbo run format",
     "format:check": "turbo run format:check",

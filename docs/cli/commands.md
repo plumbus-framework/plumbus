@@ -76,6 +76,7 @@ plumbus create <app-name> [options]
 | `--ai <provider>` | `string` | `openai` | AI provider (`openai`, `anthropic`) |
 | `--compliance <profiles>` | `string` | — | Comma-separated compliance profiles |
 | `--monorepo` | `boolean` | `false` | Scaffold a pnpm-workspace monorepo with backend, frontend, and shared libs |
+| `--ci` | `boolean` | `false` | Scaffold a starter GitHub Actions CI workflow (`.github/workflows/ci.yml`) |
 | `--git` | `boolean` | `false` | Initialize git repository |
 | `--skip-install` | `boolean` | `false` | Skip dependency installation |
 
@@ -916,6 +917,7 @@ plumbus e2e [options]
 | `--base-url <url>` | `string` | — | Base URL (skips auto server when set) |
 | `--config <path>` | `string` | auto-detected | Vitest E2E config path |
 | `--skip-server` | `boolean` | `false` | Do not start the frontend dev server |
+| `--prod` | `boolean` | `false` | Run `next start` against a prebuilt `.next` directory instead of `next dev` (recommended in CI) |
 
 Config discovery (first match wins): `frontend/e2e/vitest.config.e2e.ts`, `e2e/vitest.config.e2e.ts`, `vitest.config.e2e.ts`. When the server is started automatically, the runner waits up to 60s and sets `E2E_BASE_URL`.
 

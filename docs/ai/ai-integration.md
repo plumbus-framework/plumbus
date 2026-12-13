@@ -1059,6 +1059,8 @@ const rag = createRAGPipeline({
   provider: openaiAdapter,
   vectorStore,
   chunkConfig: { maxChunkSize: 1000, overlap: 200 },
+  embeddingBatchSize: 100, // max chunks embedded per provider call (default: 100)
+  insertPerBatch: false,   // 0.8.9+: set true to write each batch immediately instead of one atomic insert
 });
 
 await rag.ingest({

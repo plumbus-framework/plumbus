@@ -43,6 +43,17 @@ export interface SessionManager {
     csrfToken?: string;
     now: Date;
   }): Promise<AuthenticationResult>;
+  /**
+   * Single-query session authentication + metadata (`csrfToken`, `expiresAt`)
+   * for `GET /auth/session`, avoiding redundant store reads and envelope decrypts.
+   */
+  inspectSession?(input: {
+    cookies: Readonly<Record<string, string>>;
+    method: string;
+    origin?: string;
+    csrfToken?: string;
+    now: Date;
+  }): Promise<{ result: AuthenticationResult; csrfToken?: string; expiresAt?: Date }>;
   deleteSession(cookieValue: string | undefined): Promise<void>;
   getCsrfForCookie(cookieValue: string | undefined, now: Date): Promise<string | null>;
   getSessionExpiry(cookieValue: string | undefined, now: Date): Promise<Date | null>;
@@ -71,6 +82,113 @@ export function createSessionManager(opts: {
       applicationId: config.applicationId,
       sessionIdHash: protection.hmac('session-id-hmac', cookieValue),
     });
+  }
+
+  async function authenticateSessionWithDetails(input: {
+    cookies: Readonly<Record<string, string>>;
+    method: string;
+    origin?: string;
+    csrfToken?: string;
+    now: Date;
+  }): Promise<{ result: AuthenticationResult; csrfToken?: string; expiresAt?: Date }> {
+    const cookieValue = readSessionCookie(input.cookies, config.session.cookieName);
+    if (!cookieValue) {
+      return { result: { status: 'anonymous' } };
+    }
+
+    const clearHeader = buildClearSessionCookieHeader(config);
+    const record = await loadRecord(cookieValue);
+    if (!record) {
+      return {
+        result: { status: 'anonymous', clearSessionCookie: true, clearCookieHeader: clearHeader },
+      };
+    }
+    if (input.now >= record.expiresAt) {
+      await store.deleteByIdHash({
+        applicationId: config.applicationId,
+        sessionIdHash: record.sessionIdHash,
+      });
+      return {
+        result: { status: 'anonymous', clearSessionCookie: true, clearCookieHeader: clearHeader },
+      };
+    }
+
+    // Check Origin + CSRF synchronously before invoking resolveAuthorization so
+    // forged/missing-CSRF unsafe requests never trigger downstream auth DB calls.
+    const unsafe = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(input.method.toUpperCase());
+    if (unsafe) {
+      const origin = parseOrigin(input.origin);
+      if (!origin || !originMatchesApplication(origin, config.applicationBaseUrl)) {
+        return { result: { status: 'invalid', code: 'csrf_failed' } };
+      }
+      const csrfValid = verifyCsrfToken(
+        (value) => protection.hmac('csrf-hmac', value),
+        record.csrfHash,
+        input.csrfToken,
+      );
+      if (!csrfValid) {
+        return { result: { status: 'invalid', code: 'csrf_failed' } };
+      }
+    }
+
+    let principalPayload: SessionPrincipalPayload;
+    try {
+      principalPayload = protection.openJson(
+        'session-principal',
+        1,
+        record.sessionRef,
+        record.principalEnvelope,
+      ) as SessionPrincipalPayload;
+    } catch {
+      return { result: { status: 'unavailable', code: 'authentication_unavailable' } };
+    }
+
+    const principal: SessionPrincipal = {
+      userId: principalPayload.userId,
+      providerId: principalPayload.providerId,
+      issuer: principalPayload.issuer,
+      subject: principalPayload.subject,
+      sessionRef: record.sessionRef,
+      authenticatedAt: record.createdAt,
+      acr: principalPayload.acr,
+      amr: principalPayload.amr,
+    };
+
+    const authResult = await executeResolveAuthorization(
+      config.resolveAuthorization,
+      principal,
+      config.resolverTimeoutMs,
+      { maxRoles: config.maxRoles, maxScopes: config.maxScopes },
+    );
+
+    if (authResult.status === 'temporary') {
+      return { result: { status: 'unavailable', code: 'authentication_unavailable' } };
+    }
+    if (authResult.status === 'revoked') {
+      await store.deleteByIdHash({
+        applicationId: config.applicationId,
+        sessionIdHash: record.sessionIdHash,
+      });
+      return {
+        result: { status: 'anonymous', clearSessionCookie: true, clearCookieHeader: clearHeader },
+      };
+    }
+
+    const auth: AuthContext = {
+      userId: principal.userId,
+      roles: authResult.roles,
+      scopes: authResult.scopes,
+      tenantId: authResult.tenantId,
+      provider: 'oidc',
+      providerId: principal.providerId,
+      sessionId: record.sessionRef,
+      authenticatedAt: record.createdAt,
+    };
+    return {
+      result: { status: 'authenticated', auth },
+      csrfToken: principalPayload.csrfToken,
+      expiresAt: record.expiresAt,
+    };
   }
 
   return {
@@ -123,93 +241,11 @@ export function createSessionManager(opts: {
     },
 
     async authenticateSession(input) {
-      const cookieValue = readSessionCookie(input.cookies, config.session.cookieName);
-      if (!cookieValue) {
-        return { status: 'anonymous' };
-      }
-
-      const clearHeader = buildClearSessionCookieHeader(config);
-      const record = await loadRecord(cookieValue);
-      if (!record) {
-        return { status: 'anonymous', clearSessionCookie: true, clearCookieHeader: clearHeader };
-      }
-      if (input.now >= record.expiresAt) {
-        await store.deleteByIdHash({
-          applicationId: config.applicationId,
-          sessionIdHash: record.sessionIdHash,
-        });
-        return { status: 'anonymous', clearSessionCookie: true, clearCookieHeader: clearHeader };
-      }
-
-      let principalPayload: SessionPrincipalPayload;
-      try {
-        principalPayload = protection.openJson(
-          'session-principal',
-          1,
-          record.sessionRef,
-          record.principalEnvelope,
-        ) as SessionPrincipalPayload;
-      } catch {
-        return { status: 'unavailable', code: 'authentication_unavailable' };
-      }
-
-      const principal: SessionPrincipal = {
-        userId: principalPayload.userId,
-        providerId: principalPayload.providerId,
-        issuer: principalPayload.issuer,
-        subject: principalPayload.subject,
-        sessionRef: record.sessionRef,
-        authenticatedAt: record.createdAt,
-        acr: principalPayload.acr,
-        amr: principalPayload.amr,
-      };
-
-      const authResult = await executeResolveAuthorization(
-        config.resolveAuthorization,
-        principal,
-        config.resolverTimeoutMs,
-        { maxRoles: config.maxRoles, maxScopes: config.maxScopes },
-      );
-
-      if (authResult.status === 'temporary') {
-        return { status: 'unavailable', code: 'authentication_unavailable' };
-      }
-      if (authResult.status === 'revoked') {
-        await store.deleteByIdHash({
-          applicationId: config.applicationId,
-          sessionIdHash: record.sessionIdHash,
-        });
-        return { status: 'anonymous', clearSessionCookie: true, clearCookieHeader: clearHeader };
-      }
-
-      const unsafe = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(input.method.toUpperCase());
-      if (unsafe) {
-        const origin = parseOrigin(input.origin);
-        if (!origin || !originMatchesApplication(origin, config.applicationBaseUrl)) {
-          return { status: 'invalid', code: 'csrf_failed' };
-        }
-        const csrfValid = verifyCsrfToken(
-          (value) => protection.hmac('csrf-hmac', value),
-          record.csrfHash,
-          input.csrfToken,
-        );
-        if (!csrfValid) {
-          return { status: 'invalid', code: 'csrf_failed' };
-        }
-      }
-
-      const auth: AuthContext = {
-        userId: principal.userId,
-        roles: authResult.roles,
-        scopes: authResult.scopes,
-        tenantId: authResult.tenantId,
-        provider: 'oidc',
-        providerId: principal.providerId,
-        sessionId: record.sessionRef,
-        authenticatedAt: record.createdAt,
-      };
-      return { status: 'authenticated', auth };
+      const { result } = await authenticateSessionWithDetails(input);
+      return result;
     },
+
+    inspectSession: authenticateSessionWithDetails,
 
     async deleteSession(cookieValue) {
       if (!cookieValue) return;

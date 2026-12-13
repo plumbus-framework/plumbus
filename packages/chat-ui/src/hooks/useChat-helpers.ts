@@ -48,6 +48,13 @@ export interface ChatUiState {
   lastConfirmResult: ChatUiConfirmResult | null;
 }
 
+export const MAX_CHAT_NOTICES = 50;
+
+function appendNotice(notices: ChatUiNotice[], notice: ChatUiNotice): ChatUiNotice[] {
+  const next = [...notices, notice];
+  return next.length > MAX_CHAT_NOTICES ? next.slice(next.length - MAX_CHAT_NOTICES) : next;
+}
+
 export const initialChatUiState: ChatUiState = {
   messages: [],
   status: 'idle',
@@ -92,10 +99,11 @@ export function applyChatEvent(state: ChatUiState, evt: ChatEvent): ChatUiState 
     case 'notice':
       return {
         ...state,
-        notices: [
-          ...state.notices,
-          { code: evt.code, message: evt.message, retryAfterSeconds: evt.retryAfterSeconds },
-        ],
+        notices: appendNotice(state.notices, {
+          code: evt.code,
+          message: evt.message,
+          retryAfterSeconds: evt.retryAfterSeconds,
+        }),
         status: evt.code === 'chat.cooldown_active' ? 'cooldown' : state.status,
       };
 
@@ -121,16 +129,16 @@ export function applyChatEvent(state: ChatUiState, evt: ChatEvent): ChatUiState 
     case 'tool.completed':
       return {
         ...state,
-        notices: [
-          ...state.notices,
-          { code: 'chat.tool_completed', message: `Tool ${evt.name} completed` },
-        ],
+        notices: appendNotice(state.notices, {
+          code: 'chat.tool_completed',
+          message: `Tool ${evt.name} completed`,
+        }),
       };
 
     case 'tool.failed':
       return {
         ...state,
-        notices: [...state.notices, { code: evt.code, message: evt.message }],
+        notices: appendNotice(state.notices, { code: evt.code, message: evt.message }),
       };
 
     case 'confirmation.resolved':

@@ -387,13 +387,21 @@ function buildOutputConfig(
   };
 }
 
+const COHERE_MODEL_RE = /(^|\.)cohere\./i;
+const COHERE_MAX_BATCH_SIZE = 96;
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
+function isCohereEmbeddingModel(modelId: string): boolean {
+  return COHERE_MODEL_RE.test(modelId);
+}
+
 /**
  * InvokeModel embedding request body. Titan takes one text per call
- * (`inputText`); Cohere takes a batch plus an `input_type` discriminator.
+ * (`inputText`); Cohere takes a batch (up to 96 texts) plus an `input_type` discriminator.
  */
 function embeddingBody(modelId: string, text: string, inputType: string): Record<string, unknown> {
-  // Matches `cohere.…` and geo-prefixed `us.cohere.…`.
-  if (/(^|\.)cohere\./i.test(modelId)) {
+  if (isCohereEmbeddingModel(modelId)) {
     return { texts: [text], input_type: inputType };
   }
   return { inputText: text };
@@ -401,7 +409,7 @@ function embeddingBody(modelId: string, text: string, inputType: string): Record
 
 /** Titan returns `embedding`; Cohere returns `embeddings` (one per input text). */
 function parseEmbeddingResponse(body: unknown): { embedding: number[]; tokens: number } {
-  const parsed = JSON.parse(new TextDecoder().decode(body as Uint8Array)) as {
+  const parsed = JSON.parse(textDecoder.decode(body as Uint8Array)) as {
     embedding?: number[];
     embeddings?: number[][] | { float?: number[][] };
     inputTextTokenCount?: number;
@@ -415,6 +423,24 @@ function parseEmbeddingResponse(body: unknown): { embedding: number[]; tokens: n
     return { embedding: first, tokens: parsed.inputTextTokenCount ?? 0 };
   }
   throw new Error('Bedrock embedding response missing embedding vector');
+}
+
+function parseCohereBatchEmbeddingResponse(
+  body: unknown,
+  expectedCount: number,
+): { embeddings: number[][]; tokens: number } {
+  const parsed = JSON.parse(textDecoder.decode(body as Uint8Array)) as {
+    embeddings?: number[][] | { float?: number[][] };
+    inputTextTokenCount?: number;
+  };
+  const cohere = Array.isArray(parsed.embeddings) ? parsed.embeddings : parsed.embeddings?.float;
+  if (!Array.isArray(cohere) || cohere.length < expectedCount) {
+    throw new Error('Bedrock embedding response missing embedding vectors');
+  }
+  return {
+    embeddings: cohere.slice(0, expectedCount),
+    tokens: parsed.inputTextTokenCount ?? 0,
+  };
 }
 
 function extractTextAndTools(content: ContentBlock[] | undefined): {
@@ -746,7 +772,7 @@ export function createBedrockAdapter(config: BedrockAdapterConfig): AIProviderAd
             modelId,
             contentType: 'application/json',
             accept: 'application/json',
-            body: new TextEncoder().encode(JSON.stringify(embeddingBody(modelId, text, inputType))),
+            body: textEncoder.encode(JSON.stringify(embeddingBody(modelId, text, inputType))),
           }),
           { abortSignal: AbortSignal.timeout(defaultTimeout) },
         );
@@ -755,22 +781,62 @@ export function createBedrockAdapter(config: BedrockAdapterConfig): AIProviderAd
         totalTokens += parsed.tokens;
       }
 
-      try {
-        // Titan accepts one text per InvokeModel call, so a corpus ingest is N
-        // round trips — run a bounded number concurrently while keeping output
-        // order aligned with `request.texts`.
-        const queue = request.texts.map((text, index) => ({ text, index }));
-        let cursor = 0;
-        const workers = Math.min(embedConcurrency, queue.length);
-        await Promise.all(
-          Array.from({ length: workers }, async () => {
-            while (cursor < queue.length) {
-              const item = queue[cursor++];
-              if (!item) break;
-              await embedOne(item.text, item.index);
-            }
+      async function embedCohereBatch(texts: string[], startIndex: number): Promise<void> {
+        const out = await client.send(
+          new InvokeModelCommand({
+            modelId,
+            contentType: 'application/json',
+            accept: 'application/json',
+            body: textEncoder.encode(JSON.stringify({ texts, input_type: inputType })),
           }),
+          { abortSignal: AbortSignal.timeout(defaultTimeout) },
         );
+        const parsed = parseCohereBatchEmbeddingResponse(out.body, texts.length);
+        for (let offset = 0; offset < parsed.embeddings.length; offset += 1) {
+          const vec = parsed.embeddings[offset];
+          if (vec) embeddings[startIndex + offset] = vec;
+        }
+        totalTokens += parsed.tokens;
+      }
+
+      try {
+        if (isCohereEmbeddingModel(modelId)) {
+          // Cohere accepts up to 96 texts per InvokeModel call.
+          const batches: Array<{ texts: string[]; startIndex: number }> = [];
+          for (let i = 0; i < request.texts.length; i += COHERE_MAX_BATCH_SIZE) {
+            batches.push({
+              texts: request.texts.slice(i, i + COHERE_MAX_BATCH_SIZE),
+              startIndex: i,
+            });
+          }
+          let cursor = 0;
+          const workers = Math.min(embedConcurrency, batches.length);
+          await Promise.all(
+            Array.from({ length: workers }, async () => {
+              while (cursor < batches.length) {
+                const batch = batches[cursor++];
+                if (!batch) break;
+                await embedCohereBatch(batch.texts, batch.startIndex);
+              }
+            }),
+          );
+        } else {
+          // Titan accepts one text per InvokeModel call, so a corpus ingest is N
+          // round trips — run a bounded number concurrently while keeping output
+          // order aligned with `request.texts`.
+          const queue = request.texts.map((text, index) => ({ text, index }));
+          let cursor = 0;
+          const workers = Math.min(embedConcurrency, queue.length);
+          await Promise.all(
+            Array.from({ length: workers }, async () => {
+              while (cursor < queue.length) {
+                const item = queue[cursor++];
+                if (!item) break;
+                await embedOne(item.text, item.index);
+              }
+            }),
+          );
+        }
       } catch (err) {
         throw mapBedrockError(err);
       }

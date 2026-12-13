@@ -261,6 +261,10 @@ const { close } = await startHttpServer({ config, port: 3001 });
 
 `startStdioServer` accepts either a `Server` you built or the `McpServerConfig` (plus optional `serverOptions`, `stdin`, `stdout`); `startHttpServer` takes the `McpServerConfig` and constructs its own Fastify instance and servers internally. Use `registerMcpOnFastify` when you need to share a Fastify instance with the rest of your app.
 
+In stateful HTTP mode (`stateless: false`), `registerMcpOnFastify` / `startHttpServer` accept:
+- `sessionIdleTimeoutMs`: optional idle timeout in ms (closed only when no request/SSE stream is in flight).
+- `maxSessions`: maximum concurrent stateful sessions (default `1_000`, `@plumbus/mcp` 0.7.3+). When capacity is reached on `initialize`, the least-recently-used idle session (no active request or SSE stream) is evicted cleanly; HTTP `503` is returned only if all slots have active in-flight requests.
+
 Framework apps should prefer `plumbus mcp serve`; the package API is for advanced embedding.
 
 ## Capabilities advertisement (with tasks)

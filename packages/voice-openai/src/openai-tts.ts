@@ -39,7 +39,8 @@ class OpenAITTSProvider implements TTSProvider {
     };
   }
 
-  async *synthesizeStream(text: string, params: unknown) {
+  async *synthesizeStream(text: string, params: unknown, signal?: AbortSignal) {
+    if (signal?.aborted) return;
     this.#characters += text.length;
     const mapped = isOpenAIToneParams(params) ? params : this.mapDeliveryTone({});
     const client = this.#getClient();
@@ -49,18 +50,22 @@ class OpenAITTSProvider implements TTSProvider {
     }
 
     let response: Response;
+    const body = {
+      model: mapped.model,
+      voice: mapped.voice,
+      input: text,
+      speed: mapped.speed,
+      response_format: resolveOpenAIResponseFormat(this.voiceSlice.options),
+      ...(resolveOpenAIInstructions(this.voiceSlice.options)
+        ? { instructions: resolveOpenAIInstructions(this.voiceSlice.options) }
+        : {}),
+    };
     try {
-      response = await client.audio.speech.create({
-        model: mapped.model,
-        voice: mapped.voice,
-        input: text,
-        speed: mapped.speed,
-        response_format: resolveOpenAIResponseFormat(this.voiceSlice.options),
-        ...(resolveOpenAIInstructions(this.voiceSlice.options)
-          ? { instructions: resolveOpenAIInstructions(this.voiceSlice.options) }
-          : {}),
-      });
+      response = signal
+        ? await client.audio.speech.create(body, { signal })
+        : await client.audio.speech.create(body);
     } catch (error) {
+      if (signal?.aborted) return;
       throw new PlumbusError(
         ErrorCode.Internal,
         `OpenAI speech request failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -68,6 +73,7 @@ class OpenAITTSProvider implements TTSProvider {
     }
 
     if (!response.ok) {
+      await response.body?.cancel?.().catch(() => {});
       throw new PlumbusError(
         ErrorCode.Internal,
         `OpenAI speech request failed with status ${response.status}`,
@@ -77,6 +83,7 @@ class OpenAITTSProvider implements TTSProvider {
     for await (const chunk of readResponseChunks({
       body: response.body ?? undefined,
     })) {
+      if (signal?.aborted) return;
       yield chunk;
     }
   }

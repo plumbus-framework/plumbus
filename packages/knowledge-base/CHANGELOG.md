@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.1 — 2026-12-11
+
+Memory bounds for `documentCollection`. No peer range changes.
+
+### Added
+
+- **Opt-in document collection bounds & TTL.** Added optional `maxFiles`, `maxTotalBytes` (both unbounded by default), and `ttlMs` to `documentCollection()`, plus bounded file read concurrency and warning logs when configured caps truncate loaded documents.
+
 ## 0.3.0 — Stabilization compatibility family
 
 - Upgrade the framework test toolchain to **Vitest 5.0.4** and require Node 22.12+ on the 22.x line, Node 24.x, or Node 26+.
