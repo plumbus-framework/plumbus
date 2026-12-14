@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.10.0-beta.10 — 2026-12-14 — ref-counted AbortSignal query dedupe
+
+Peer ranges unchanged. No migration; regenerate the client and hooks to pick it up.
+
+- **`dedupeQueries` with `AbortSignal`:** concurrent identical GET calls that pass an `AbortSignal` now share one underlying fetch request via ref-counted cancellation. Aborting one caller rejects only that caller with `AbortError` while sibling callers still receive their cloned response; the underlying fetch aborts only when every attached caller has aborted. Generated query hooks with `dedupeQueries: true` now wire an `AbortController` safely on unmount.
+
 ## 0.10.0-beta.9 — 2026-12-14 — per-account query dedupe
 
 Peer ranges unchanged. No migration; regenerate the client to pick it up.

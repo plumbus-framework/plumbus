@@ -610,13 +610,13 @@ Export `onBoot` from `app/server.ts` for the app's process setup. It runs once p
 ```typescript
 import type { AppBootContext } from "@plumbus/core";
 
-export async function onBoot({ role, servesHttp, runsWorkers, config, db, logger }: AppBootContext) {
+export async function onBoot({ role, servesHttp, runsWorkers, config, db, resources, logger }: AppBootContext) {
   installTenantRouter({ db, database: config.database }); // workers resolve tenant planes through it
   if (runsWorkers) startSweeps();
 }
 ```
 
-A throw stops startup. Use `onRoutesRegistered` only for what needs Fastify or the route configuration (request hooks, extra routes): it runs only in processes that serve HTTP, after `onBoot`, and never in a worker-only process.
+`resources` carries the `DiscoveredResources` already loaded for this process, so boot setup that needs capability or prompt metadata does not have to run `discoverRuntimeResources()` a second time. A throw stops startup. Use `onRoutesRegistered` only for what needs Fastify or the route configuration (request hooks, extra routes): it runs only in processes that serve HTTP, after `onBoot`, and never in a worker-only process.
 
 ### `onShutdown` Hook
 

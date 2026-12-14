@@ -1,6 +1,12 @@
 # Changelog
 
 
+## 0.4.0-beta.4 — 2026-12-14 — streaming multipart file uploads
+
+Peer ranges unchanged. No migration.
+
+- **Streaming `upload()` for `AsyncIterable<Uint8Array>`:** streams async-iterable audio/video inputs directly to `/v1/files` as a `ReadableStream` `multipart/form-data` request body (`duplex: 'half'`) with exact `Content-Length` and chunk-level size enforcement instead of buffering the full file in heap memory. The first chunk is still pulled and validated before opening the HTTP request so blocked, empty, or oversized streams fail before sending.
+
 ## 0.4.0-beta.3 — 2026-12-14 — main 0.3.2 merge and file-transcription performance pass
 
 Peer ranges unchanged. No migration.

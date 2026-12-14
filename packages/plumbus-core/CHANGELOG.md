@@ -1,5 +1,14 @@
 # @plumbus/core changelog
 
+## 0.9.0-beta.24 — 2026-12-14 — discovery, boot sharing, and bounded flow state
+
+Peer ranges unchanged. No required migration.
+
+- **Resource discovery (`discoverResources`):** skips `tests/`, `__mocks__/`, and `__fixtures__/` directories alongside `__tests__/`, `*.test.*`, and `*.spec.*`, preventing test harnesses and fixtures from being imported into production server memory.
+- **Lazy `tsx` registration (`discoverResources`, `loadServerExtensions`):** registers `tsx/esm/api` only when `.ts` files are actually present, so precompiled `.js` deployments avoid `tsx` startup and inline source-map memory overhead.
+- **Selective discovery & boot sharing:** `discoverResources(appRoot, { only })` accepts a subset of resource directories (`DiscoveryDirectory[]`) so narrow callers need not scan unrelated trees; `onBoot` (`AppBootContext.resources`) receives the resources already discovered by `plumbus start`, `plumbus dev`, and `plumbus worker`.
+- **Bounded `flow_executions.state` merging:** when `flow.state` is a closed/strip `z.object(...)` schema (not `.passthrough()` or `.catchall()`), `mergeExecutionStateTracked` persists only keys declared in `flow.state` and skips no-op `state` writes when capability outputs contain only undeclared transient keys.
+
 ## 0.9.0-beta.23 — 2026-12-14 — security fixes
 
 Peer ranges unchanged. No required migration; see the behaviour changes below.
