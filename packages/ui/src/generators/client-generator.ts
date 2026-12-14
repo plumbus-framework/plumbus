@@ -567,8 +567,15 @@ export function generateTypedClient(
   ${streamed ? 'return response;' : `return unwrapEnvelope<${pascal}Output>(await response.json());`}`;
 
   // A Response can be read once, so a streamed answer is never shared between callers.
-  if (method === 'GET' && config?.dedupeQueries && !streamed) {
+  // Any read-only query capability (GET or POST-with-body) shares concurrent identical calls
+  // and never clears in-flight shared queries; only mutations (action/job) call forgetSharedQueries().
+  const isQuery = cap.kind === 'query';
+  if (isQuery && config?.dedupeQueries && !streamed) {
     const sharedRequest = request.replace('signal: options?.signal,', 'signal,');
+    const cacheKey =
+      method === 'GET'
+        ? `options?.headers ? \`\${url} \${JSON.stringify(options.headers)}\` : url`
+        : `\`${method} ${base}${urlPath} \${JSON.stringify(input)}\${options?.headers ? \` \${JSON.stringify(options.headers)}\` : ""}\``;
     return `${jsdoc}export async function ${fnName}(
   input: ${pascal}Input,
   options?: { headers?: Record<string, string>; signal?: AbortSignal; keepalive?: boolean },
@@ -577,14 +584,14 @@ export function generateTypedClient(
     ${sharedRequest.replace(/\n/g, '\n  ')}
   };
   return sharedQuery(
-    options?.headers ? \`\${url} \${JSON.stringify(options.headers)}\` : url,
+    ${cacheKey},
     run,
     options?.signal,
   );
 }`;
   }
 
-  const forget = method !== 'GET' && config?.dedupeQueries ? '\n  forgetSharedQueries();' : '';
+  const forget = !isQuery && config?.dedupeQueries ? '\n  forgetSharedQueries();' : '';
   return `${jsdoc}export async function ${fnName}(
   input: ${pascal}Input,
   options?: { headers?: Record<string, string>; signal?: AbortSignal; keepalive?: boolean },
@@ -982,6 +989,7 @@ export function generateSplitClientFiles(
   for (const cap of capabilities) {
     const fnName = capabilityClientFnName(cap);
     const isGet = httpMethod(cap) === 'GET';
+    const isQuery = cap.kind === 'query';
     const code = generateTypedClient(cap, config);
     // Only the helpers the function calls: a streamed answer never unwraps an envelope, and an
     // unused import fails a consumer compiled with `noUnusedLocals`.
@@ -990,7 +998,7 @@ export function generateSplitClientFiles(
       'plumbusRequestIdOf',
       'unwrapEnvelope',
       ...(isGet ? [] : ['withIdempotencyKey']),
-      ...(config?.dedupeQueries ? [isGet ? 'sharedQuery' : 'forgetSharedQueries'] : []),
+      ...(config?.dedupeQueries ? [isQuery ? 'sharedQuery' : 'forgetSharedQueries'] : []),
     ].filter((name) => new RegExp(`\\b${name}\\s*[<(]`).test(code));
     files.push({
       path: `lib/client/${fnName}.ts`,

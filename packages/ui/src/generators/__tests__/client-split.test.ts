@@ -62,6 +62,29 @@ describe('dedupeQueries', () => {
     expect(module.match(/function sharedQuery</g)).toHaveLength(1);
     expect(module).toContain('structuredClone(value)');
   });
+
+  it('shares POST query capabilities without calling forgetSharedQueries', () => {
+    const postQuery: CapabilityContract = {
+      name: 'searchInvoices',
+      kind: 'query',
+      domain: 'billing',
+      input: z.object({ ids: z.array(z.string()) }),
+      output: z.object({ items: z.array(z.string()) }),
+      effects: { data: [], events: [], external: [], ai: false },
+      exposeAs: ['api'],
+      api: { method: 'POST' },
+      handler: async () => ({ items: [] }),
+    };
+    const config = { dedupeQueries: true };
+    const code = generateTypedClient(postQuery, config);
+    expect(code).toContain('return sharedQuery(');
+    expect(code).toContain('POST /api/billing/search-invoices');
+    expect(code).not.toContain('forgetSharedQueries');
+    const split = generateSplitClientFiles([...capabilities, postQuery], flows, config);
+    const mod = file(split, 'lib/client/searchInvoices.ts');
+    expect(mod).toContain('sharedQuery');
+    expect(mod).not.toContain('forgetSharedQueries');
+  });
 });
 
 describe('generateSplitClientFiles', () => {

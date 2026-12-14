@@ -57,9 +57,9 @@ describe('generateTranslationModule', () => {
 
     expect(provider).not.toMatch(/\sas\s+Locale\b/);
     expect(request).not.toMatch(/\sas\s+Locale\b/);
-    // zod stays out of config.ts: its schemas come from a side-effect-free module.
+    // zod stays out of config.ts and index.ts: its schemas live only in ./schema/locale.ts.
     expect(config).not.toContain('@plumbus/core/zod');
-    expect(config).toContain('export { localeSchema, rtlLocaleSchema } from "./schema/locale"');
+    expect(config).not.toContain('./schema/locale');
     expect(config).toContain('export function isLocale');
     expect(config).toContain('export function localeDir');
     expect(config).toContain('? "rtl" : "ltr"');
@@ -69,7 +69,7 @@ describe('generateTranslationModule', () => {
     expect(provider).toContain('localeDir(locale)');
     expect(provider).not.toContain('isRtlLocale');
     expect(request).toContain('isLocale(requested)');
-    expect(index).toContain('localeSchema');
+    expect(index).not.toContain('localeSchema');
     expect(index).toContain('localeDir');
   });
 
@@ -276,8 +276,8 @@ describe('locale helpers without zod in config.ts', () => {
 
   it('keeps the zod schemas, in a module marked side-effect free', () => {
     expect(schema).toContain('import { z } from "@plumbus/core/zod"');
-    expect(schema).toMatch(/export const localeSchema = z\.enum\(\[/);
-    expect(schema).toMatch(/export const rtlLocaleSchema = z\.enum\(\[/);
+    expect(schema).toMatch(/export const localeSchema = \/\*#__PURE__\*\/ z\.enum\(\[/);
+    expect(schema).toMatch(/export const rtlLocaleSchema = \/\*#__PURE__\*\/ z\.enum\(\[/);
     const pkg = files.find((f) => f.path === 'i18n/schema/package.json')?.content ?? '';
     expect(JSON.parse(pkg)).toEqual({ sideEffects: false });
   });
