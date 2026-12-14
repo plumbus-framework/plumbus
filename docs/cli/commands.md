@@ -545,7 +545,7 @@ Expose MCP-exposed capabilities to AI agents. Requires `exposeAs: ['mcp']` on ca
 ```bash
 plumbus mcp serve [--stdio] [--http] [--port <port>] [--host <host>]
                   [--allowed-host <host>]... [--allowed-origin <origin>]...
-                  [--max-sessions-per-principal <n>]
+                  [--max-sessions-per-principal <n>] [--filter-anonymous-discovery]
 plumbus mcp generate
 plumbus mcp list-tools
 ```
@@ -566,6 +566,7 @@ HTTP hardening flags (each also read from an environment variable when the flag 
 | `--allowed-host <host>` | `PLUMBUS_MCP_ALLOWED_HOSTS` | `Host` values `/mcp`, `/mcp/discovery` and the OAuth metadata routes answer, enforced for every client once set. `host`, `host:port`, or `*.example.com` (any subdomain). Without it, only a same-origin browser request for an unknown name over loopback (the DNS-rebinding attack) is refused; other clients are served on any `Host`. Set it when a same-machine reverse proxy forwards a public `Host` to a browser UI. |
 | `--allowed-origin <origin>` | `PLUMBUS_MCP_ALLOWED_ORIGINS` | Once set, browser `Origin`s other than same-origin and these are refused (including `null`). |
 | `--max-sessions-per-principal <n>` | `PLUMBUS_MCP_MAX_SESSIONS_PER_PRINCIPAL` | Fair share of stateful sessions per principal, applied only when the server is at capacity (default 32). |
+| `--filter-anonymous-discovery` | `PLUMBUS_MCP_FILTER_ANONYMOUS_DISCOVERY=true` | Without OAuth, anonymous `GET /mcp/discovery` lists only the tools an anonymous caller may invoke instead of every tool. The variable accepts only `true` or `false`. Needs `@plumbus/mcp` with `MCP_REQUEST_GUARD_VERSION` 3 or later; with an older runtime, startup fails with an upgrade hint. |
 | — | `PLUMBUS_MCP_HOST_CHECK=strict` | Refuse unrecognized `Host` names for every client (read by `@plumbus/mcp` itself). |
 
 These options are read and validated only with `--http`; they never affect stdio. With `--http`, invalid values stop startup, and so does a flag or variable that is set but empty (`PLUMBUS_MCP_ALLOWED_HOSTS=""`) — it is an error, never "unset". If the installed `@plumbus/mcp` predates the guard (no `MCP_REQUEST_GUARD_VERSION` export) and any of these options is given, startup fails with an upgrade hint instead of silently ignoring them; without options it starts and warns that the runtime has no Host/Origin guard. A newer `@plumbus/mcp` reads the `PLUMBUS_MCP_*` variables itself, so they also work with an older CLI. See [MCP transports](../mcp/transports.md#host-and-origin-validation-dns-rebinding).
@@ -596,7 +597,7 @@ plumbus ui generate [options]
 | `--server-locale-cookie` | `boolean` | `false` | Resolve locale from the `plumbus-ui-locale` cookie in `i18n/request.ts` (dynamic rendering; not compatible with `output: 'export'`) |
 | `--server-messages` | `boolean` | `false` | Keep message catalogs out of the browser bundle: the root layout passes the active locale's catalog as `initialMessages`; other locales load when the reader switches (implies `--split-locale-bundles`). Core 0.8.5+ with `@plumbus/ui` 0.9.1+; core 0.9.0-beta.13+ with `@plumbus/ui` 0.10.0-beta.5+ on the beta line |
 | `--split-client` | `boolean` | `false` | One module per endpoint (`lib/client/*.ts`) and per hook (`hooks/generated/*.ts`) behind the same `lib/client.ts` / `hooks/hooks.ts` imports; the folders are marked side-effect free, so a page bundles only what it calls. Core 0.8.5+ with `@plumbus/ui` 0.9.1+; core 0.9.0-beta.13+ with `@plumbus/ui` 0.10.0-beta.5+ on the beta line |
-| `--dedupe-queries` | `boolean` | `false` | Concurrent identical GET calls share one request; each caller gets its own copy. Calls with an `AbortSignal` are never shared, and any POST makes later GETs go to the server. Core 0.8.5+ with `@plumbus/ui` 0.9.1+; core 0.9.0-beta.13+ with `@plumbus/ui` 0.10.0-beta.5+ on the beta line |
+| `--dedupe-queries` | `boolean` | `false` | Concurrent identical GET calls share one request; each caller gets its own copy. Sharing is partitioned by the caller's credentials (the bearer `Authorization` header, or the session's CSRF token from `loadSession()`), and a change of credentials drops every running request from the share, so a call made after an account switch never receives a response sent as the previous account. Calls with an `AbortSignal` are never shared, and any POST makes later GETs go to the server. Core 0.8.5+ with `@plumbus/ui` 0.9.1+; core 0.9.0-beta.13+ with `@plumbus/ui` 0.10.0-beta.5+ on the beta line |
 | `--skip-locale-parity` | `boolean` | `false` | Skip translation coverage check before generating i18n (warns and continues; not recommended for CI) |
 | `--json` | `boolean` | `false` | Output in JSON format |
 

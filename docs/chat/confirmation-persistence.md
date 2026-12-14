@@ -4,6 +4,12 @@ Pending chat actions are lease-committed with a session `revision` compare-and-s
 
 Confirmation executes the capability through `executeCapability` (access policy enforced) using the normalized stored input from the pending row — never client-supplied capability name or input.
 
+## Ownership: user, tenant and chat
+
+A pending action belongs to the caller whose session proposed it: the session's `userId`, its `tenantId`, and its `chatName` must all match the caller (`owner.userId`, `owner.tenantId`) and the route's chat. `ChatConversationStore.inspectSession` (with a scope), `peekPending`, `claimPending` and `rejectPending` compare all three before they read or change a pending row, as do the pre-turn live-pending check and the `chatConfirmAction` capability. A miss looks exactly like a missing action: `/confirm` answers 404 `chat.action_not_found`, and the pre-turn check reports no pending action. Missing, `null` and `''` tenant ids all mean "no tenant", so a session stored without a tenant matches only a caller without one. The comparison holds even where the repository does not filter by tenant (a `tenantScoped: false` chat with `requestContext.dependencies: 'route-config'`): the same user confirming or rejecting from another tenant is refused. Custom stores compare `owner.tenantId` the same way; `createInMemoryChatConversationStore` takes an optional `tenantId` per seeded session.
+
+`createSession` stores the caller's tenant (`ctx.auth.tenantId`) when `tenantId` is not passed — the tenant a tenant-scoped repository stamps on the row anyway.
+
 ## Entity migration order
 
 After updating `@plumbus/chat` entity definitions, regenerate schema and run migrations in your app:

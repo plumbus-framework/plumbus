@@ -69,6 +69,14 @@ forwards a small set of well-known fields to the brain when present:
 (such as a session or project id) and the recognition language into your brain
 hook without coupling the framework to your domain.
 
+The agent binds the session to the participant it built the execution context
+from (the first non-agent participant). Audio tracks and data packets from any
+other participant identity in the room are dropped, with one `console.debug` line
+per ignored sender and message kind, so in a shared or static room another
+participant cannot speak or send transcript/control messages under the first
+participant's user and tenant. Data packets with no sender participant (sent
+through the LiveKit server API) are still processed.
+
 ## Agent child-process bootstrap
 
 LiveKit runs the default agent entry in a forked child process. The CLI dispatch
@@ -313,6 +321,16 @@ a single hidden `HTMLMediaElement` attached to the subscribed agent track
 remove stale sinks before attaching the next one. Optional `onAudioChunk`
 receives resampled 16 kHz mono PCM16 for diagnostics/visualization only — it must
 not be the audible playback path.
+
+The client accepts voice events (data packets and large-event text streams) and
+the agent audio track only from an agent participant: a participant LiveKit marks
+as an agent (agent participant kind or agent permission — what
+`startVoiceAgentWorker()` joins as) or the `voice-agent:<voice-name>` identity that
+`joinVoiceRoomSession()` joins with. Pass `agentIdentity` to accept only one
+specific identity instead. Events and `agent-voice` tracks from other
+participants are ignored, so another participant in a shared room cannot inject
+transcripts or play audio as the assistant. Data packets with no sender
+participant (sent through the LiveKit server API) are still delivered.
 
 ## Long answers and TTS word boundaries
 

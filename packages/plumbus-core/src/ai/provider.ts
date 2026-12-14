@@ -1240,6 +1240,8 @@ interface RequestDeadline {
   readonly providerName: string;
   readonly errorLabel: string;
   readonly timeoutMs: number;
+  /** HTTP attempts started so far. */
+  readonly attempts: number;
   /** Which rate limit this request counts against: see `rateLimitScope`. */
   readonly rateLimitScope: string;
   /** The caller's own signal; it also ends retry and cooldown waits. */
@@ -1338,6 +1340,9 @@ function createRequestDeadline(args: {
     providerName: args.providerName,
     errorLabel: args.errorLabel,
     timeoutMs,
+    get attempts() {
+      return attempts;
+    },
     rateLimitScope: args.rateLimitScope,
     signal: args.signal,
     attempt() {
@@ -1376,6 +1381,43 @@ async function readResponseJson(response: Response, deadline: RequestDeadline): 
     return await response.json();
   } catch (error) {
     throw deadline.classify(error);
+  }
+}
+
+/** Redirects one credentialed request follows at most, the same cap `fetch` applies. */
+const MAX_CREDENTIAL_REDIRECTS = 20;
+
+/**
+ * `fetch` for a request that carries a provider credential in a custom header (`x-api-key`).
+ * `fetch` drops `Authorization` when a redirect leaves the origin but re-sends every custom
+ * header, so it would hand the key to whatever host the redirect names. This follows only
+ * redirects that stay on the request's origin and can be re-sent unchanged (307/308, or any
+ * redirect of a GET); every other redirect, including every redirect to another origin, comes
+ * back as the 3xx response itself, which callers report as a failed request.
+ */
+export async function fetchKeepingCredentialOrigin(
+  input: string | URL,
+  init: RequestInit,
+): Promise<Response> {
+  let target = input;
+  for (let hop = 0; ; hop += 1) {
+    const response = await fetch(target, { ...init, redirect: 'manual' });
+    if (!(response.status >= 300 && response.status < 400) || hop === MAX_CREDENTIAL_REDIRECTS) {
+      return response;
+    }
+    const resendable =
+      response.status === 307 || response.status === 308 || (init.method ?? 'GET') === 'GET';
+    const location = response.headers.get('location');
+    const current = new URL(target);
+    let next: URL;
+    try {
+      next = new URL(location ?? '', current);
+    } catch {
+      return response;
+    }
+    if (!resendable || location === null || next.origin !== current.origin) return response;
+    await response.body?.cancel().catch(() => {});
+    target = next.href;
   }
 }
 
@@ -2799,7 +2841,7 @@ export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProvid
       const resp = await executeRequestWithRetry({
         deadline,
         send: (transport) =>
-          fetch(`${baseUrl}/messages`, {
+          fetchKeepingCredentialOrigin(`${baseUrl}/messages`, {
             method: 'POST',
             headers: {
               ...request.transportHeaders,
@@ -2921,7 +2963,7 @@ export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProvid
         resp = await executeRequestWithRetry({
           deadline,
           send: (transport) =>
-            fetch(`${baseUrl}/messages`, {
+            fetchKeepingCredentialOrigin(`${baseUrl}/messages`, {
               method: 'POST',
               headers: {
                 ...request.transportHeaders,
@@ -2975,7 +3017,7 @@ export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProvid
           const url = new URL(`${baseUrl}/models`);
           url.searchParams.set('limit', '100');
           if (afterId) url.searchParams.set('after_id', afterId);
-          const resp = await fetch(url, {
+          const resp = await fetchKeepingCredentialOrigin(url, {
             method: 'GET',
             headers: {
               'x-api-key': config.apiKey,
@@ -3026,6 +3068,13 @@ export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProvid
 
 // ── Shared SSE Stream Parser ──
 
+/**
+ * The most bytes a provider stream may send without ending a line, 32 MiB. One SSE line carries
+ * one event's data; the largest legitimate one, the Responses API's `response.completed` with the
+ * whole response in it, stays far below this. A stream past it fails with a `ProviderAPIError`.
+ */
+export const MAX_SSE_PENDING_LINE_BYTES = 32 * 1024 * 1024;
+
 type SSEChunkParser = (
   eventType: string,
   data: string,
@@ -3044,8 +3093,17 @@ async function* parseSSEStream(
   const reader = resp.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  // UTF-8 bytes received since the last line ended.
+  let pendingBytes = 0;
   let currentEvent = '';
   let reachedEof = false;
+  const failOversizedLine = (): ProviderAPIError =>
+    new ProviderAPIError({
+      providerName: deadline.providerName,
+      message: `${deadline.errorLabel} stream sent more than ${MAX_SSE_PENDING_LINE_BYTES} bytes without ending a line`,
+      retryable: false,
+      attempts: deadline.attempts,
+    });
 
   try {
     while (true) {
@@ -3059,12 +3117,16 @@ async function* parseSSEStream(
       }
 
       const searchStart = buffer.length;
+      pendingBytes += value.byteLength;
       const decoded = decoder.decode(value, { stream: true });
       if (decoded.length === 0) continue;
       buffer += decoded;
 
       let nlIdx = buffer.indexOf('\n', searchStart);
-      if (nlIdx === -1) continue;
+      if (nlIdx === -1) {
+        if (pendingBytes > MAX_SSE_PENDING_LINE_BYTES) throw failOversizedLine();
+        continue;
+      }
 
       let lineStart = 0;
       while (nlIdx !== -1) {
@@ -3094,6 +3156,9 @@ async function* parseSSEStream(
         nlIdx = buffer.indexOf('\n', lineStart);
       }
       buffer = lineStart < buffer.length ? buffer.slice(lineStart) : '';
+      // The rest arrived in this chunk, after its last line break.
+      pendingBytes = Buffer.byteLength(buffer);
+      if (pendingBytes > MAX_SSE_PENDING_LINE_BYTES) throw failOversizedLine();
     }
   } finally {
     if (!reachedEof) {

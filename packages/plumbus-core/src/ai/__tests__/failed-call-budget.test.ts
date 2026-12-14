@@ -156,6 +156,16 @@ describe('isCostFreeProviderFailure', () => {
       }),
     ],
     [
+      'redirect not followed',
+      new ProviderAPIError({
+        providerName: 'anthropic',
+        message: 'x',
+        retryable: false,
+        attempts: 1,
+        statusCode: 302,
+      }),
+    ],
+    [
       'AWS SDK throttling',
       Object.assign(new Error('Throttling'), { $metadata: { httpStatusCode: 429 } }),
     ],

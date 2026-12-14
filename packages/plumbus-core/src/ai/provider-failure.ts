@@ -85,11 +85,13 @@ function isPreRequestError(error: object): boolean {
   const name = readProperty(error, 'name');
   if (typeof name === 'string' && PRE_REQUEST_ERROR_NAMES.has(name)) return true;
   // A 4xx is the provider declining the request (auth, rate limit, invalid or oversized
-  // input): no completion ran. A 5xx stays unknown — the work may have run before it failed.
+  // input): no completion ran. A 3xx is a redirect the adapter refused to follow (it would have
+  // carried the credential elsewhere), so no completion ran either. A 5xx stays unknown — the
+  // work may have run before it failed.
   const status = httpStatus(error);
   return (
     status !== undefined &&
-    status >= 400 &&
+    status >= 300 &&
     status < 500 &&
     !POSSIBLY_BILLED_CLIENT_STATUSES.has(status)
   );
@@ -112,7 +114,8 @@ export function markPossiblyBilledFailure<T>(error: T): T {
 /**
  * True when a failed provider attempt cannot have been billed: the host did not resolve, the
  * connection or TLS handshake never completed, the adapter rejected the request locally, or
- * the provider declined it with a 4xx. Anything else (a dropped connection, a read timeout, a
+ * the provider declined it with a 4xx, or answered with a redirect that was not followed (3xx).
+ * Anything else (a dropped connection, a read timeout, a
  * 5xx, a 408/424 model timeout or model error, an unrecognised error) may have been billed and
  * is not cost-free, and so is any failure that ends a call after a possibly billed attempt.
  */

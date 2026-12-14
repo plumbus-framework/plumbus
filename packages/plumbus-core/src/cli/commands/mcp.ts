@@ -19,6 +19,7 @@ export interface McpServeOptions {
   allowedHost?: string[];
   allowedOrigin?: string[];
   maxSessionsPerPrincipal?: string;
+  filterAnonymousDiscovery?: boolean;
 }
 
 /**
@@ -50,6 +51,8 @@ export interface McpHttpHardeningOptions {
   allowedHosts?: string[];
   allowedOrigins?: string[];
   maxSessionsPerPrincipal?: number;
+  /** Anonymous discovery lists only the tools an anonymous caller may invoke. */
+  filterAnonymousDiscovery?: boolean;
 }
 
 const McpHttpHardeningSchema = z.object({
@@ -92,7 +95,10 @@ function resolveList(
  * fail closed: the server does not start. Only called for `--http`.
  */
 export function resolveMcpHttpHardening(
-  opts: Pick<McpServeOptions, 'allowedHost' | 'allowedOrigin' | 'maxSessionsPerPrincipal'>,
+  opts: Pick<
+    McpServeOptions,
+    'allowedHost' | 'allowedOrigin' | 'maxSessionsPerPrincipal' | 'filterAnonymousDiscovery'
+  >,
   env: NodeJS.ProcessEnv = process.env,
 ): Resolved<McpHttpHardeningOptions> {
   const hosts = resolveList(opts.allowedHost, 'allowed-host', 'PLUMBUS_MCP_ALLOWED_HOSTS', env);
@@ -110,6 +116,25 @@ export function resolveMcpHttpHardening(
       ok: false,
       message: 'Invalid MCP HTTP option maxSessionsPerPrincipal: set but empty',
     };
+  }
+  // `--filter-anonymous-discovery`, else `PLUMBUS_MCP_FILTER_ANONYMOUS_DISCOVERY` (`true` |
+  // `false`); any other value set in the variable fails closed like the other options.
+  let filterAnonymousDiscovery: boolean | undefined;
+  if (opts.filterAnonymousDiscovery === true) {
+    filterAnonymousDiscovery = true;
+  } else {
+    const rawFilter = env.PLUMBUS_MCP_FILTER_ANONYMOUS_DISCOVERY;
+    if (rawFilter !== undefined) {
+      const normalized = rawFilter.trim();
+      if (normalized !== 'true' && normalized !== 'false') {
+        return {
+          ok: false,
+          message:
+            'Invalid MCP HTTP option filterAnonymousDiscovery: PLUMBUS_MCP_FILTER_ANONYMOUS_DISCOVERY must be "true" or "false"',
+        };
+      }
+      if (normalized === 'true') filterAnonymousDiscovery = true;
+    }
   }
   const parsed = McpHttpHardeningSchema.safeParse({
     allowedHosts: hosts.value,
@@ -129,11 +154,15 @@ export function resolveMcpHttpHardening(
   if (parsed.data.maxSessionsPerPrincipal !== undefined) {
     value.maxSessionsPerPrincipal = parsed.data.maxSessionsPerPrincipal;
   }
+  if (filterAnonymousDiscovery) value.filterAnonymousDiscovery = true;
   return { ok: true, value };
 }
 
 /** Lowest `MCP_REQUEST_GUARD_VERSION` that enforces the options the CLI forwards. */
 export const MIN_MCP_REQUEST_GUARD_VERSION = 2;
+
+/** Lowest `MCP_REQUEST_GUARD_VERSION` that honours `filterAnonymousDiscovery`. */
+export const MIN_MCP_FILTER_DISCOVERY_GUARD_VERSION = 3;
 
 /**
  * Whether the installed `@plumbus/mcp` enforces the Host/Origin guard and session quota.
@@ -147,6 +176,18 @@ export function checkMcpHttpHardeningSupport(
 ): Resolved<{ guarded: boolean }> {
   const version = runtime.MCP_REQUEST_GUARD_VERSION;
   const guarded = typeof version === 'number' && version >= MIN_MCP_REQUEST_GUARD_VERSION;
+  if (
+    hardening.filterAnonymousDiscovery === true &&
+    !(typeof version === 'number' && version >= MIN_MCP_FILTER_DISCOVERY_GUARD_VERSION)
+  ) {
+    return {
+      ok: false,
+      message:
+        'The installed @plumbus/mcp does not support --filter-anonymous-discovery (or ' +
+        'PLUMBUS_MCP_FILTER_ANONYMOUS_DISCOVERY) and would list every tool to anonymous callers. ' +
+        'Upgrade it: pnpm add @plumbus/mcp@latest',
+    };
+  }
   if (guarded || Object.keys(hardening).length === 0) return { ok: true, value: { guarded } };
   return {
     ok: false,
@@ -223,6 +264,10 @@ export function registerMcpCommand(program: Command): void {
     .option(
       '--max-sessions-per-principal <n>',
       'Fair share of stateful HTTP sessions per principal, applied only at capacity (default 32)',
+    )
+    .option(
+      '--filter-anonymous-discovery',
+      'Anonymous discovery lists only the tools an anonymous caller may invoke (or set PLUMBUS_MCP_FILTER_ANONYMOUS_DISCOVERY=true)',
     )
     .action(async (opts: McpServeOptions) => {
       const useHttp = opts.http === true;

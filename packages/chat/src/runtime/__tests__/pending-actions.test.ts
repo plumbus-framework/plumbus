@@ -271,13 +271,45 @@ describe('checkLivePending', () => {
     await chatPendingActionRepo(ctx).create(pending(session.id));
 
     expect(
-      await checkLivePending(ctx, session.id, { userId: 'owner', chatName: 'help' }),
+      await checkLivePending(ctx, session.id, {
+        userId: 'owner',
+        chatName: 'help',
+        tenantId: ctx.auth.tenantId,
+      }),
     ).toMatchObject({ blocked: true, code: 'chat.pending_action_exists' });
     expect(
-      await checkLivePending(ctx, session.id, { userId: 'stranger', chatName: 'help' }),
+      await checkLivePending(ctx, session.id, {
+        userId: 'stranger',
+        chatName: 'help',
+        tenantId: ctx.auth.tenantId,
+      }),
     ).toEqual({ blocked: false });
     expect(
-      await checkLivePending(ctx, session.id, { userId: 'owner', chatName: 'billing' }),
+      await checkLivePending(ctx, session.id, {
+        userId: 'owner',
+        chatName: 'billing',
+        tenantId: ctx.auth.tenantId,
+      }),
     ).toEqual({ blocked: false });
+  });
+
+  it('with a scope, reports not blocked for the same user in another tenant', async () => {
+    const ctx = createTestContext({ auth: { userId: 'owner', tenantId: 'tenant-a' } });
+    const session = await createSession(ctx, {
+      chatName: 'help',
+      userId: 'owner',
+      audience: 'user',
+      locale: 'en',
+    });
+    await chatPendingActionRepo(ctx).create(pending(session.id));
+
+    const scope = { userId: 'owner', chatName: 'help' };
+    expect(
+      await checkLivePending(ctx, session.id, { ...scope, tenantId: 'tenant-a' }),
+    ).toMatchObject({ blocked: true, code: 'chat.pending_action_exists' });
+    expect(await checkLivePending(ctx, session.id, { ...scope, tenantId: 'tenant-b' })).toEqual({
+      blocked: false,
+    });
+    expect(await checkLivePending(ctx, session.id, scope)).toEqual({ blocked: false });
   });
 });

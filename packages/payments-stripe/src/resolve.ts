@@ -112,6 +112,7 @@ export async function resolveStripeEvent(
           kind: 'subscription',
           accountId,
           subscription: await retrieveSubscription(stripe, subscriptionId, onIt),
+          checkoutId: session.id,
         },
       ];
     }
@@ -193,6 +194,7 @@ export async function resolveStripeEvent(
         kind: 'subscription',
         accountId,
         subscription: await retrieveSubscription(stripe, objectId, onIt),
+        checkoutId: null,
       },
     ];
   }
@@ -210,6 +212,7 @@ export async function resolveStripeEvent(
           kind: 'subscription',
           accountId,
           subscription: await retrieveSubscription(stripe, mapped.subscriptionId, onIt),
+          checkoutId: null,
         },
         { kind: 'invoice', accountId, invoice: mapped },
       ];

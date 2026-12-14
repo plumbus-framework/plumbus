@@ -1,5 +1,18 @@
 # @plumbus/core changelog
 
+## 0.9.0-beta.23 — 2026-12-14 — security fixes
+
+Peer ranges unchanged. No required migration; see the behaviour changes below.
+
+- **Actions and jobs served as GET:** startup warns and names each `action`/`job` route declared `api.method: 'GET'` (cookie CSRF protection covers only POST/PUT/PATCH/DELETE). `rejectActionsOverGet: true` (route config, `createServer`, or `export const rejectActionsOverGet` in `app/server.ts`) refuses them. A declared `api.idempotency.required` now applies to actions and jobs whatever the method; only a query served as GET skips it.
+- **Queued jobs and idempotency:** a `job` dispatched to the queue with `api.idempotency.required` claims the key before queueing; a retry with the same key gets the first `202` and `jobId` instead of queueing the job again. A failed dispatch releases the key.
+- **Approval digests:** `bigint`, `Date`, `Map`, `Set`, `URL`, `RegExp` and boxed primitives get type-preserving digests instead of collapsing to `null`/`{}`; a value with no readable state is refused (`unsupported-approval-input`). Plain JSON digests are unchanged. Pending approvals whose input holds one of those values must be requested again.
+- **HTTP idempotency fingerprints:** a `bigint` is encoded type-preservingly; plain JSON fingerprints are unchanged. A retry carrying a bigint across the upgrade gets a payload conflict.
+- **Job dequeue:** a worker refuses (dead-letters) a queued job whose stored tenant differs from the message's tenant, before access evaluation or execution.
+- **Audit failure log:** the final `audit record lost` line names only each record's `id` and `action`; `onWriteFailure` still receives full records.
+- **Anthropic credentials:** Anthropic requests and the Anthropic usage client follow only same-origin redirects that can be re-sent unchanged, so `x-api-key` never reaches another origin. A redirect that is not followed fails the call and is recorded at `cost: 0`.
+- **Provider SSE:** a streamed line longer than 32 MiB without a newline fails the stream with a non-retryable `ProviderAPIError`.
+- **`plumbus mcp serve --http --filter-anonymous-discovery`** (or `PLUMBUS_MCP_FILTER_ANONYMOUS_DISCOVERY=true`) lists only the tools an anonymous caller may invoke; startup fails with an upgrade hint when the installed `@plumbus/mcp` would ignore it.
 
 ## 0.9.0-beta.22 — 2026-12-14 — main 0.8.8–0.8.10 merge and framework performance pass
 

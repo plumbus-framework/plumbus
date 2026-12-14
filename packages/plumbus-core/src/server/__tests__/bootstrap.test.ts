@@ -322,6 +322,17 @@ describe('Server Bootstrap', () => {
       );
     });
 
+    it('passes rejectActionsOverGet to route registration only when it is set', () => {
+      createServer(makeServerConfig({ rejectActionsOverGet: true }));
+      expect(vi.mocked(registerAllRoutes).mock.lastCall?.[2]).toMatchObject({
+        rejectActionsOverGet: true,
+      });
+      createServer(makeServerConfig());
+      expect(vi.mocked(registerAllRoutes).mock.lastCall?.[2]).not.toHaveProperty(
+        'rejectActionsOverGet',
+      );
+    });
+
     it('uses custom port and host for start', async () => {
       const server = createServer(makeServerConfig({ port: 4000, host: '127.0.0.1' }));
       const address = await server.start();

@@ -14,13 +14,21 @@ import {
   McpError,
 } from '@modelcontextprotocol/sdk/types.js';
 import {
+  buildIdempotencyStoreKey,
+  capabilityIdempotencyTtlMs,
   createInMemoryIdempotencyStore,
   dispatchQueuedJob,
   evaluateAccess,
   executeCapability,
   executeIdempotent,
   getCanonicalCapabilityName,
+  hashIdempotencyPayload,
+  IdempotencyAbortedError,
   IdempotencyConfigError,
+  IdempotencyConflictError,
+  IdempotencyInProgressError,
+  IdempotencyPayloadError,
+  type IdempotencyRecord,
   type IdempotencyStore,
   isInMemoryIdempotencyStore,
   JobExecutionSource,
@@ -345,6 +353,108 @@ function extractIdempotencyKey(
   }
   const key = metaKey ?? argKey;
   return { ok: true, key: key === '' ? undefined : key, args: rest };
+}
+
+type TaskWire = ReturnType<typeof taskRowToWire>;
+
+/** A claimed task idempotency key: settled once the task is created (or failed to start). */
+interface TaskKeyClaim {
+  complete(wire: TaskWire): Promise<void>;
+  abort(): Promise<void>;
+}
+
+/**
+ * Claim the idempotency key of a task-augmented `kind: 'job'` call. Task keys live in their
+ * own namespace (`<capability>#mcp-task`) because the stored result is the task, not the
+ * capability's output. A repeat with the same key and input gets the first task back (`replay`,
+ * read fresh by the caller); another input under the key, a live claim elsewhere, or an
+ * aborted in-flight claim is a failure. Claims are released on failure and stored on success
+ * on a best-effort basis: the task already exists, so a store error is logged, not thrown.
+ */
+async function claimTaskIdempotencyKey(
+  store: IdempotencyStore,
+  cap: CapabilityContract,
+  auth: AuthContext,
+  key: string,
+  input: unknown,
+  ctx: ExecutionContext,
+): Promise<
+  | { kind: 'new'; claim: TaskKeyClaim }
+  | { kind: 'replay'; wire: TaskWire }
+  | {
+      kind: 'failure';
+      error:
+        | IdempotencyConflictError
+        | IdempotencyInProgressError
+        | IdempotencyAbortedError
+        | IdempotencyPayloadError;
+    }
+> {
+  const capability = getCanonicalCapabilityName(cap);
+  const principal = { userId: auth.userId, tenantId: auth.tenantId };
+  const storeKey = buildIdempotencyStoreKey(`${capability}#mcp-task`, principal, key);
+  let payloadHash: string;
+  try {
+    payloadHash = hashIdempotencyPayload(input);
+  } catch (err) {
+    if (err instanceof IdempotencyPayloadError) {
+      return {
+        kind: 'failure',
+        error: new IdempotencyPayloadError(err.reason, { ...err.metadata, capability }),
+      };
+    }
+    throw err;
+  }
+  const ttlMs = capabilityIdempotencyTtlMs(cap);
+  const claim = await store.claim(
+    storeKey,
+    payloadHash,
+    principal,
+    ttlMs !== undefined ? { ttlMs } : undefined,
+  );
+  const replayed = (record: Pick<IdempotencyRecord, 'result'>) =>
+    ({ kind: 'replay', wire: record.result as TaskWire }) as const;
+  switch (claim.status) {
+    case 'replay':
+      return replayed(claim.record);
+    case 'conflict':
+      return { kind: 'failure', error: new IdempotencyConflictError(claim.reason, { capability }) };
+    case 'in-progress':
+      return {
+        kind: 'failure',
+        error: new IdempotencyInProgressError({
+          capability,
+          retryAfterSeconds: claim.retryAfterSeconds,
+        }),
+      };
+    case 'in-flight':
+      try {
+        return replayed(await claim.wait);
+      } catch {
+        return { kind: 'failure', error: new IdempotencyAbortedError({ capability }) };
+      }
+    default: {
+      const lease = {
+        ...(claim.leaseToken !== undefined ? { leaseToken: claim.leaseToken } : {}),
+        ...(claim.token !== undefined ? { claimToken: claim.token } : {}),
+      };
+      const warn = (action: string, err: unknown) =>
+        ctx.logger.warn(`Could not ${action} an MCP task idempotency key`, {
+          capability,
+          reason: err instanceof Error ? err.message : String(err),
+        });
+      return {
+        kind: 'new',
+        claim: {
+          complete: (wire) =>
+            store
+              .complete(storeKey, wire, { ...(ttlMs !== undefined ? { ttlMs } : {}), ...lease })
+              .catch((err) => warn('store', err)),
+          abort: () => store.abort(storeKey, lease).catch((err) => warn('release', err)),
+        },
+      };
+    }
+  }
 }
 
 export interface CreateMcpServerOptions {
@@ -674,7 +784,6 @@ export function createMcpServer(
           isError: true,
         };
       }
-      // The task path does not deduplicate by idempotency key (see docs/mcp/tasks-and-jobs.md).
       // Access was checked above (a denied caller got `not_found`); only the input remains.
       const parsedInput = safeParseBounded(cap.input, args);
       if (!parsedInput.success) {
@@ -689,6 +798,40 @@ export function createMcpServer(
       const taskCtx = createExecutionContext(
         config.createDependencies(authContext, { bypassTenantScope: !authContext.tenantId }),
       );
+      // Queued tasks answer as tool content, in-process tasks as a `task` result.
+      const taskAnswer = (wire: TaskWire) =>
+        config.jobQueue
+          ? { content: [{ type: 'text' as const, text: JSON.stringify(wire) }] }
+          : {
+              task: {
+                taskId: wire.taskId,
+                status: wire.status,
+                createdAt: wire.createdAt,
+                lastUpdatedAt: wire.lastUpdatedAt,
+                ttl: wire.ttl,
+              },
+            };
+      // A keyed call creates its task once: a retry with the same key gets that task back
+      // (with its current status) instead of starting the job again.
+      let keyClaim: TaskKeyClaim | undefined;
+      if (idempotencyKey !== undefined) {
+        const claimed = await claimTaskIdempotencyKey(
+          idempotencyStore,
+          cap as CapabilityContract,
+          authContext,
+          idempotencyKey,
+          parsedInput.data,
+          taskCtx,
+        );
+        if (claimed.kind === 'failure') {
+          return capabilityResultToToolResponse({ success: false, error: claimed.error });
+        }
+        if (claimed.kind === 'replay') {
+          const current = await getByIdScoped(taskCtx, claimed.wire.taskId);
+          return taskAnswer(current ? taskRowToWire(current) : claimed.wire);
+        }
+        keyClaim = claimed.claim;
+      }
       const taskId = crypto.randomUUID();
       const sessionId = (extra as McpExtra).sessionId;
       const sessionBinding = durableBinding ? mcpSessionBinding(sessionId) : undefined;
@@ -703,6 +846,7 @@ export function createMcpServer(
           maxLiveTasksPerSession,
         );
         if (!reserved) {
+          await keyClaim?.abort();
           throw new McpError(
             ErrorCode.InvalidRequest,
             sessionCapacityMessage(maxLiveTasksPerSession),
@@ -721,6 +865,7 @@ export function createMcpServer(
         });
       } catch (err) {
         dropTaskBinding(taskId);
+        await keyClaim?.abort();
         throw err;
       }
       markTaskCreated(taskId);
@@ -738,11 +883,11 @@ export function createMcpServer(
             source: JobExecutionSource.Mcp,
             correlationId: taskId,
           });
-          return {
-            content: [{ type: 'text', text: JSON.stringify(taskRowToWire(task)) }],
-          };
+          await keyClaim?.complete(taskRowToWire(task));
+          return taskAnswer(taskRowToWire(task));
         } catch (err) {
           ctx.logger.error('MCP job dispatch failed', { error: err });
+          await keyClaim?.abort();
           await markStatus(taskCtx, taskId, 'failed', {
             errorJson: {
               code: 'dispatch_failed',
@@ -861,15 +1006,8 @@ export function createMcpServer(
         }
       })();
 
-      return {
-        task: {
-          taskId,
-          status: task.status,
-          createdAt: task.createdAt.toISOString(),
-          lastUpdatedAt: task.updatedAt.toISOString(),
-          ttl: task.ttlMs ?? null,
-        },
-      };
+      await keyClaim?.complete(taskRowToWire(task));
+      return taskAnswer(taskRowToWire(task));
     }
 
     // ── Inline (synchronous) path: unchanged behavior + onMcpToolCall hook ──

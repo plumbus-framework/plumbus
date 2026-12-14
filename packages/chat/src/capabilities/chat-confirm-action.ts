@@ -7,6 +7,7 @@ import {
   createChatConversationStore,
 } from '../runtime/chat-conversation-store.js';
 import { rejectPending } from '../runtime/pending-actions.js';
+import { sameChatTenant } from '../session/service.js';
 
 export const chatConfirmAction = defineCapability({
   name: 'chatConfirmAction',
@@ -47,7 +48,9 @@ export const chatConfirmAction = defineCapability({
     assertChatStorageSupported(ctx);
     const store = createChatConversationStore(ctx);
     const sessions = (ctx.data as Record<string, unknown>).ChatSession as {
-      findById(id: string): Promise<{ userId: string; revision: number } | null>;
+      findById(
+        id: string,
+      ): Promise<{ userId: string; tenantId?: string | null; revision: number } | null>;
     };
     const pendingRepo = (ctx.data as Record<string, unknown>).ChatPendingAction as {
       findById(id: string): Promise<{ sessionId: string } | null>;
@@ -62,7 +65,13 @@ export const chatConfirmAction = defineCapability({
       });
     const session = await sessions.findById(row.sessionId);
     const ownerUserId = (ctx.auth as { userId?: string }).userId ?? '';
-    if (!session || session.userId !== ownerUserId) {
+    // Owner = user AND tenant: a user valid in several tenants cannot act on a
+    // pending action proposed in a session of another tenant.
+    if (
+      !session ||
+      session.userId !== ownerUserId ||
+      !sameChatTenant(session.tenantId, (ctx.auth as { tenantId?: string }).tenantId)
+    ) {
       throw ctx.errors.notFound('Pending action not found', {
         code: 'chat.action_not_found',
         actionId: input.actionId,

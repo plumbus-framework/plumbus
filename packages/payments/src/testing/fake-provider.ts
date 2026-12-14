@@ -1267,7 +1267,12 @@ export function createFakePaymentProvider(
         case 'subscription': {
           const sub = must(subscriptions, objectId, 'subscription');
           return [
-            { kind: 'subscription', accountId: sub.accountId, subscription: subscriptionView(sub) },
+            {
+              kind: 'subscription',
+              accountId: sub.accountId,
+              subscription: subscriptionView(sub),
+              checkoutId: null,
+            },
           ];
         }
         case 'subscription_checkout': {
@@ -1285,7 +1290,12 @@ export function createFakePaymentProvider(
           if (!checkout.subscriptionId) return [];
           const sub = must(subscriptions, checkout.subscriptionId, 'subscription');
           return [
-            { kind: 'subscription', accountId: sub.accountId, subscription: subscriptionView(sub) },
+            {
+              kind: 'subscription',
+              accountId: sub.accountId,
+              subscription: subscriptionView(sub),
+              checkoutId: checkout.id,
+            },
           ];
         }
         case 'invoice': {
@@ -1297,6 +1307,7 @@ export function createFakePaymentProvider(
               kind: 'subscription',
               accountId: sub.accountId,
               subscription: subscriptionView(sub),
+              checkoutId: null,
             });
           }
           changes.push({

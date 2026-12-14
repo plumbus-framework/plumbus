@@ -79,7 +79,7 @@ Triggers:
 
 `windowSeconds`, when set, implements a sliding window: counters reset when the window elapses before `count` is reached.
 
-`scope: 'session'` keys counters to the current `sessionId`; `scope: 'user'` keys them to `user:{userId}` and merges `behavioralState` from the caller's recent sessions (up to 50 rows, oldest → newest precedence) so cooldowns can span new session rows for the same user.
+`scope: 'session'` keys counters to the current `sessionId`; `scope: 'user'` keys them to `user:{userId}` and merges `behavioralState` from the caller's recent sessions (up to 50 rows, oldest → newest precedence) so cooldowns can span new session rows for the same user. The merge covers only the user's sessions in the current session's tenant, so a cooldown triggered in one tenant does not apply in another; a session without a tenant merges all of the user's sessions.
 
 Counter updates are read-modify-write on `ChatSession.behavioralState` (not `UPDATE … RETURNING`). High-concurrency deployments should expect last-writer-wins on the jsonb blob.
 

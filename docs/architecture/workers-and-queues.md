@@ -205,7 +205,7 @@ When `trigger.event` is set, the framework registers a consumer keyed by the cap
 
 Job capabilities are registered as consumers on the jobs queue. HTTP `POST` and MCP task dispatch both create a `job_executions` row and publish to the same queue.
 
-**Security at dequeue:** the job consumer loads `job_executions` by ID, atomically claims `queued → running`, and uses `auth_snapshot_json` from the row for authorization and execution context. Queue payload `auth` is never trusted. Capability domain/name must match the row.
+**Security at dequeue:** the job consumer loads `job_executions` by ID, atomically claims `queued → running`, and uses `auth_snapshot_json` from the row for authorization and execution context. Queue payload `auth` is never trusted. Capability domain/name must match the row. The message's tenant must match the row's `tenant_id` (both absent counts as a match): a message that names another tenant's job is refused before any access check or execution — the job row is left untouched, the delivery fails permanently (`forbidden`, `reason: 'job-tenant-mismatch'`) and the worker logs `Job delivery refused: message tenant does not match the job` with only the job id, capability name and message id.
 
 **Crash recovery:** if a worker dies while a job is `running`, delivery is not acknowledged. After `queue.visibilityTimeoutSec` (default 30s), another worker reclaims the stale `running` row and retries execution. Duplicate deliveries for terminal jobs (`completed`, `failed`, `dead_lettered`) are acknowledged without re-running the handler.
 

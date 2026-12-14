@@ -174,4 +174,75 @@ describe('checkBudgetPreflight', () => {
       }),
     ).rejects.toMatchObject({ code: 'conflict' });
   });
+
+  it("does not count the user's usage in another tenant against a per-user cap", async () => {
+    // Repository not filtered by tenant, as with a tenantScoped: false chat.
+    const ctx = createTestContext({ auth: { userId: 'u1', tenantId: undefined } });
+    const sessionIn = async (tenantId: string | undefined, costUsd: number) => {
+      const session = await createSession(ctx, {
+        chatName: 'help',
+        userId: 'u1',
+        audience: 'user',
+        locale: 'en',
+        tenantId,
+      });
+      await appendTurn(
+        ctx,
+        {
+          sessionId: session.id,
+          ordinal: 0,
+          role: 'user',
+          content: 'a',
+          inScope: true,
+          sources: [],
+          tokensIn: 0,
+          tokensOut: 0,
+          costUsd,
+          model: 'm',
+          latencyMs: 1,
+          recordedAt: new Date(),
+          userId: 'u1',
+        },
+        { persistContent: true },
+      );
+      return session;
+    };
+    const inA = await sessionIn('tenant-a', 10);
+    const inB = await sessionIn('tenant-b', 0);
+    const budget = { perUser: { turnsPerHour: 2, turnsPerDay: 2, costUsdPerDay: 5 } };
+    await sessionIn('tenant-a', 0);
+
+    // Tenant A's two turns and $10 do not exhaust the user's allowance in tenant B.
+    await expect(
+      checkBudgetPreflight(ctx, {
+        chatName: 'help',
+        userId: 'u1',
+        tenantId: 'tenant-b',
+        sessionId: inB.id,
+        budget,
+      }),
+    ).resolves.toBeUndefined();
+
+    // In tenant A the same caps still apply to tenant A's usage.
+    await expect(
+      checkBudgetPreflight(ctx, {
+        chatName: 'help',
+        userId: 'u1',
+        tenantId: 'tenant-a',
+        sessionId: inA.id,
+        budget,
+      }),
+    ).rejects.toMatchObject({ code: 'conflict' });
+
+    // A caller with no tenant counts the user's usage everywhere, as before.
+    const noTenant = await sessionIn(undefined, 0);
+    await expect(
+      checkBudgetPreflight(ctx, {
+        chatName: 'help',
+        userId: 'u1',
+        sessionId: noTenant.id,
+        budget: { perUser: { turnsPerDay: 4 } },
+      }),
+    ).rejects.toMatchObject({ code: 'conflict' });
+  });
 });

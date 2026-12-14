@@ -1,6 +1,7 @@
 // Subscriptions sellers sell to their clients: checkout, renewals, failed
 // payments, cancel and resume, and a checkout that never completes.
 
+import type { MockAuditService } from '@plumbus/core/testing';
 import { describe, expect, it } from 'vitest';
 import { PaymentEventName } from '../events/index.js';
 import { deliverTestWebhook } from '../testing/index.js';
@@ -149,6 +150,97 @@ describe('seller subscriptions', () => {
     expect(withdrawn.subscription.status).toBe('incomplete_expired');
     expect(env.lastInput('cancelCharge')).toMatchObject({ collection: 'checkout' });
     expect(env.emitted(PaymentEventName.SubscriptionEnded)).toHaveLength(2);
+  });
+
+  it("defers a seller's own subscription carrying the row's id until its checkout binds it", async () => {
+    const env = await seller();
+    const { subscription } = await env.run<any>('createSubscription', plan);
+    const checkout = [...env.fake.subscriptionCheckouts.values()][0];
+    if (!checkout) throw new Error('no checkout');
+    // The seller makes a checkout of their own on their account with our reference
+    // (the fake lets it carry the same percentage, which Stripe would not).
+    env.fake.subscriptionCheckouts.set('cs_sub_seller', {
+      ...checkout,
+      id: 'cs_sub_seller',
+      status: 'open',
+      subscriptionId: null,
+    });
+    const foreign = env.fake.completeSubscriptionCheckout('cs_sub_seller');
+    const pending = { metadata: { reason: 'payments_subscription_pending', retryable: true } };
+    await expect(env.deliver('subscription_checkout', 'cs_sub_seller')).rejects.toMatchObject(
+      pending,
+    );
+    await expect(env.deliver('subscription', foreign.id)).rejects.toMatchObject(pending);
+    expect(await env.data.PaymentSubscription.findById(subscription.id)).toMatchObject({
+      status: 'incomplete',
+      providerSubscriptionId: `pending:${subscription.id}`,
+      applicationFeePercent: 7.5,
+    });
+    expect(env.emitted(PaymentEventName.SubscriptionStarted)).toHaveLength(0);
+
+    // The row's own checkout binds it; the seller's subscription never does.
+    const own = env.fake.completeSubscriptionCheckout(checkout.id);
+    await env.deliver('subscription_checkout', checkout.id);
+    await env.deliver('subscription', foreign.id);
+    expect(await env.data.PaymentSubscription.findById(subscription.id)).toMatchObject({
+      status: 'active',
+      providerSubscriptionId: own.id,
+      applicationFeePercent: 7.5,
+    });
+    expect(env.emitted(PaymentEventName.SubscriptionStarted)).toHaveLength(1);
+  });
+
+  it('skips and audits a subscription without the platform percentage while the row awaits it', async () => {
+    const env = await seller();
+    const { subscription } = await env.run<any>('createSubscription', plan);
+    const checkout = [...env.fake.subscriptionCheckouts.values()][0];
+    if (!checkout) throw new Error('no checkout');
+    env.fake.subscriptionCheckouts.set('cs_sub_seller', {
+      ...checkout,
+      id: 'cs_sub_seller',
+      status: 'open',
+      subscriptionId: null,
+      applicationFeePercent: null,
+    });
+    const foreign = env.fake.completeSubscriptionCheckout('cs_sub_seller');
+    // A provider that cannot name the checkout behind a read still gets the fee check.
+    const resolveEvent = env.fake.resolveEvent.bind(env.fake);
+    env.fake.resolveEvent = async (event) =>
+      (await resolveEvent(event)).map((change) => {
+        if (change.kind !== 'subscription') return change;
+        const { checkoutId: _checkoutId, ...rest } = change;
+        return rest;
+      });
+    const audit = env.ctx.audit as MockAuditService;
+    audit.clear();
+
+    await env.deliver('subscription', foreign.id);
+    expect(await env.data.PaymentSubscription.findById(subscription.id)).toMatchObject({
+      status: 'incomplete',
+      providerSubscriptionId: `pending:${subscription.id}`,
+      applicationFeePercent: 7.5,
+    });
+    expect(env.emitted(PaymentEventName.SubscriptionStarted)).toHaveLength(0);
+    expect(audit.records).toContainEqual({
+      eventType: 'payments.subscription.provider_mismatch',
+      metadata: {
+        subscriptionId: subscription.id,
+        providerSubscriptionId: foreign.id,
+        providerAccountId: env.accountId,
+        expectedApplicationFeePercent: 7.5,
+        providerApplicationFeePercent: 0,
+      },
+    });
+
+    // The row's own checkout still starts it.
+    const own = env.fake.completeSubscriptionCheckout(checkout.id);
+    await env.deliver('subscription_checkout', checkout.id);
+    expect(await env.data.PaymentSubscription.findById(subscription.id)).toMatchObject({
+      status: 'active',
+      providerSubscriptionId: own.id,
+      applicationFeePercent: 7.5,
+    });
+    expect(env.emitted(PaymentEventName.SubscriptionStarted)).toHaveLength(1);
   });
 
   it('lists subscriptions and keeps other sellers out', async () => {

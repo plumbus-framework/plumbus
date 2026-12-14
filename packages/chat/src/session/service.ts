@@ -6,6 +6,16 @@ function repos(ctx: ExecutionContext) {
   return { sessions: chatSessionRepo(ctx), turns: chatTurnRepo(ctx) };
 }
 
+/** The caller's tenant id, if any. */
+export function callerTenantId(ctx: ExecutionContext): string | undefined {
+  return (ctx.auth as { tenantId?: string } | undefined)?.tenantId;
+}
+
+/**
+ * Create a session with a generated id. `tenantId` defaults to the caller's
+ * (`ctx.auth.tenantId`) — the tenant a tenant-scoped repository stamps anyway —
+ * so the session matches its creator on later turns.
+ */
 export async function createSession(
   ctx: ExecutionContext,
   args: { chatName: string; userId: string; audience: string; locale: string; tenantId?: string },
@@ -15,7 +25,7 @@ export async function createSession(
     id: crypto.randomUUID(),
     chatName: args.chatName,
     userId: args.userId,
-    tenantId: args.tenantId,
+    tenantId: args.tenantId ?? callerTenantId(ctx),
     audience: args.audience,
     locale: args.locale,
     startedAt: now,
@@ -37,15 +47,34 @@ export async function loadSession(
 }
 
 /**
- * A stored session serves a turn only for the user AND the chat it was created
- * for. A session id reused across chat definitions would otherwise load one
- * chat's history (instructions, tool results, summaries) into another chat.
+ * Do a stored tenant id and a caller's tenant id name the same tenant? A
+ * missing, `null` or empty tenant id means "no tenant" on either side, so a
+ * session stored without a tenant matches only a caller without one.
+ */
+export function sameChatTenant(
+  stored: string | null | undefined,
+  caller: string | null | undefined,
+): boolean {
+  return (stored || undefined) === (caller || undefined);
+}
+
+/**
+ * A stored session serves a turn only for the user, the tenant AND the chat it
+ * was created for. A session id reused across chat definitions would otherwise
+ * load one chat's history (instructions, tool results, summaries) into another
+ * chat; reused across tenants (a user valid in several), it would expose one
+ * tenant's conversation in another even where the repository is not
+ * tenant-filtered (a `tenantScoped: false` chat).
  */
 export function sessionMatches(
-  row: Pick<ChatSessionRow, 'userId' | 'chatName'>,
-  args: { userId: string; chatName: string },
+  row: Pick<ChatSessionRow, 'userId' | 'chatName'> & { tenantId?: string | null },
+  args: { userId: string; chatName: string; tenantId?: string | null },
 ): boolean {
-  return row.userId === args.userId && row.chatName === args.chatName;
+  return (
+    row.userId === args.userId &&
+    row.chatName === args.chatName &&
+    sameChatTenant(row.tenantId, args.tenantId)
+  );
 }
 
 /**
@@ -54,9 +83,9 @@ export function sessionMatches(
  * true` and the client generated the sessionId itself (no separate bootstrap
  * step). Concurrent first-turns racing the same sessionId resolve via the
  * primary-key constraint: the loser's create throws, and the catch re-loads
- * to return the winner's row. A row owned by another user or created for
- * another chat raises `ctx.errors.notFound`, exactly like a missing row would
- * to that caller.
+ * to return the winner's row. A row owned by another user, stored under
+ * another tenant, or created for another chat raises `ctx.errors.notFound`,
+ * exactly like a missing row would to that caller.
  */
 export async function getOrCreateSession(
   ctx: ExecutionContext,
@@ -192,17 +221,26 @@ export async function updateSessionSummary(
   await repos(ctx).sessions.update(sessionId, { summaryText, summaryTurnCount });
 }
 
-/** Load the user's most recent sessions for cross-session behavioral state (default 50). */
+/**
+ * Load the user's most recent sessions for cross-session behavioral state
+ * (default 50). With a `tenantId`, only the user's sessions in that tenant are
+ * loaded; without one (missing, `null` or `''`), every session of the user is.
+ */
 export async function loadRecentUserSessions(
   ctx: ExecutionContext,
   userId: string,
   limit = 50,
+  tenantId?: string | null,
 ): Promise<ChatSessionRow[]> {
-  const rows = await repos(ctx).sessions.findMany(
-    { userId },
-    { orderBy: 'lastTurnAt', orderDir: 'desc', limit },
-  );
-  return [...rows]
+  const query: Partial<ChatSessionRow> = { userId };
+  if (tenantId) query.tenantId = tenantId;
+  const rows = await repos(ctx).sessions.findMany(query, {
+    orderBy: 'lastTurnAt',
+    orderDir: 'desc',
+    limit,
+  });
+  return rows
+    .filter((s) => !tenantId || sameChatTenant(s.tenantId, tenantId))
     .sort((a, b) => new Date(b.lastTurnAt).getTime() - new Date(a.lastTurnAt).getTime())
     .slice(0, limit);
 }
@@ -218,12 +256,17 @@ function mergeBehavioralStates(sessions: ChatSessionRow[]): Record<string, unkno
   return merged;
 }
 
-/** Merge behavioral state across recent user sessions (oldest → newest precedence). */
+/**
+ * Merge behavioral state across recent user sessions (oldest → newest
+ * precedence). A `tenantId` limits the merge to the user's sessions in that
+ * tenant, so state recorded in one tenant does not apply in another.
+ */
 export async function loadMergedUserBehavioralState(
   ctx: ExecutionContext,
   userId: string,
   limit = 50,
+  tenantId?: string | null,
 ): Promise<Record<string, unknown>> {
-  const sessions = await loadRecentUserSessions(ctx, userId, limit);
+  const sessions = await loadRecentUserSessions(ctx, userId, limit, tenantId);
   return mergeBehavioralStates(sessions);
 }

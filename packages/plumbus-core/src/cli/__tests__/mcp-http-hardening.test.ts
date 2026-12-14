@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   checkMcpHttpHardeningSupport,
+  MIN_MCP_FILTER_DISCOVERY_GUARD_VERSION,
   MIN_MCP_REQUEST_GUARD_VERSION,
   resolveMcpHttpHardening,
 } from '../commands/mcp.js';
@@ -92,7 +93,52 @@ describe('resolveMcpHttpHardening', () => {
   });
 });
 
+describe('resolveMcpHttpHardening — filterAnonymousDiscovery', () => {
+  it('sets it from the flag', () => {
+    expect(resolveMcpHttpHardening({ filterAnonymousDiscovery: true }, {})).toEqual({
+      ok: true,
+      value: { filterAnonymousDiscovery: true },
+    });
+  });
+
+  it('sets it from PLUMBUS_MCP_FILTER_ANONYMOUS_DISCOVERY=true and leaves it unset for false', () => {
+    expect(resolveMcpHttpHardening({}, { PLUMBUS_MCP_FILTER_ANONYMOUS_DISCOVERY: 'true' })).toEqual(
+      { ok: true, value: { filterAnonymousDiscovery: true } },
+    );
+    expect(
+      resolveMcpHttpHardening({}, { PLUMBUS_MCP_FILTER_ANONYMOUS_DISCOVERY: 'false' }),
+    ).toEqual({ ok: true, value: {} });
+  });
+
+  it('fails closed for any other variable value', () => {
+    for (const raw of ['', 'yes', '1']) {
+      const result = resolveMcpHttpHardening({}, { PLUMBUS_MCP_FILTER_ANONYMOUS_DISCOVERY: raw });
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.message).toMatch(/filterAnonymousDiscovery/);
+    }
+  });
+});
+
 describe('checkMcpHttpHardeningSupport', () => {
+  it('refuses filterAnonymousDiscovery on a runtime that would ignore it', () => {
+    for (const runtime of [{}, { MCP_REQUEST_GUARD_VERSION: MIN_MCP_REQUEST_GUARD_VERSION }]) {
+      const result = checkMcpHttpHardeningSupport(runtime, { filterAnonymousDiscovery: true });
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.message).toMatch(/--filter-anonymous-discovery/);
+    }
+    expect(
+      checkMcpHttpHardeningSupport(
+        { MCP_REQUEST_GUARD_VERSION: MIN_MCP_FILTER_DISCOVERY_GUARD_VERSION },
+        { filterAnonymousDiscovery: true },
+      ),
+    ).toEqual({ ok: true, value: { guarded: true } });
+  });
+
+  it('accepts filterAnonymousDiscovery from the workspace @plumbus/mcp', async () => {
+    const runtime = (await import('@plumbus/mcp')) as { MCP_REQUEST_GUARD_VERSION?: unknown };
+    expect(checkMcpHttpHardeningSupport(runtime, { filterAnonymousDiscovery: true }).ok).toBe(true);
+  });
+
   it('accepts a runtime that exports a current guard marker', () => {
     expect(
       checkMcpHttpHardeningSupport(

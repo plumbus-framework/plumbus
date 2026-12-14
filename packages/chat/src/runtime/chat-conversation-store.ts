@@ -1,5 +1,6 @@
 import type { AuthContext, ConditionalUpdateResult, ExecutionContext } from '@plumbus/core';
 import type { ChatPendingActionV2 } from '../session/pending-action-v2.js';
+import { sameChatTenant } from '../session/service.js';
 import type { ChatSourceRef } from '../types/context.js';
 import type { ChatSessionRow, ChatTurnRow } from '../types/session.js';
 import type { ToolExecutionRecord } from '../types/tool.js';
@@ -95,8 +96,9 @@ export interface ChatConversationStore {
     pending: ChatPendingActionV2;
   }): Promise<{ committedRevision: number; ordinals: number[]; actionId: string }>;
 
-  /** §12.6 atomic claim: verify owner/chatName/inputSchemaHash/toolBindingHash/expiry/status==='pending'
-   *  and revision===expectedSessionRevision, then pending→confirming with a new attemptId. */
+  /** §12.6 atomic claim: verify owner (userId AND tenantId)/chatName/inputSchemaHash/toolBindingHash/
+   *  expiry/status==='pending' and revision===expectedSessionRevision, then pending→confirming with a
+   *  new attemptId. */
   claimPending(args: {
     actionId: string;
     owner: AuthContext;
@@ -130,9 +132,15 @@ export interface ChatConversationStore {
    *
    * When `scope` is given (registerChatRoutes always passes it), the session is
    * resolved by id AND owner AND chat first: a session that does not exist, belongs
-   * to another user, or was created for another chat reports `{ pending: 'none' }`
-   * without reading or touching its pending rows — the caller learns nothing about
-   * a conversation that is not theirs. Custom stores should honor it the same way.
+   * to another user, is stored under another tenant than `owner.tenantId`, or was
+   * created for another chat reports `{ pending: 'none' }` without reading or
+   * touching its pending rows — the caller learns nothing about a conversation that
+   * is not theirs. Custom stores should honor it the same way.
+   *
+   * "Owner" throughout this contract means `owner.userId` AND `owner.tenantId`: a
+   * session stored without a tenant matches only an owner without one, and one
+   * stored under a tenant matches only an owner in that tenant (missing, `null` and
+   * `''` all mean "no tenant").
    */
   inspectSession(
     sessionId: string,
@@ -144,7 +152,7 @@ export interface ChatConversationStore {
     expiresAt?: string;
   }>;
 
-  /** Ownership-enforced NON-mutating read (owner-miss => { found:false }). */
+  /** Ownership-enforced (userId + tenantId + chatName) NON-mutating read (owner-miss => { found:false }). */
   peekPending(args: {
     actionId: string;
     owner: AuthContext;
@@ -254,6 +262,20 @@ async function runAtomic<T>(
   const wt = ctx.__runtime?.withTransaction;
   if (wt) return wt((s) => fn(s.data));
   return fn(ctx.data);
+}
+
+/** Session owned by this caller (user + tenant) and created for this chat? */
+function ownsSession(
+  session: ChatSessionRow | null | undefined,
+  owner: AuthContext,
+  chatName: string,
+): session is ChatSessionRow {
+  return (
+    !!session &&
+    session.userId === owner.userId &&
+    sameChatTenant(session.tenantId, owner.tenantId) &&
+    session.chatName === chatName
+  );
 }
 
 export function createChatConversationStore(ctx: ExecutionContext): ChatConversationStore {
@@ -398,8 +420,8 @@ export function createChatConversationStore(ctx: ExecutionContext): ChatConversa
       const row = await r.pending.findById(actionId);
       if (!row) return { outcome: 'not_found' };
       const session = await r.sessions.findById(row.sessionId);
-      // Ownership + chatName before any mutation so non-owners cannot probe/expire.
-      if (!session || session.userId !== owner.userId || session.chatName !== chatName) {
+      // Ownership (user + tenant) + chatName before any mutation so non-owners cannot probe/expire.
+      if (!ownsSession(session, owner, chatName)) {
         return { outcome: 'not_found' };
       }
       if (row.inputSchemaHash !== inputSchemaHash || row.toolBindingHash !== toolBindingHash) {
@@ -484,11 +506,7 @@ export function createChatConversationStore(ctx: ExecutionContext): ChatConversa
       let cachedSession: ChatSessionRow | null | undefined;
       if (scope) {
         cachedSession = await r.sessions.findById(sessionId);
-        if (
-          !cachedSession ||
-          cachedSession.userId !== scope.owner.userId ||
-          cachedSession.chatName !== scope.chatName
-        ) {
+        if (!ownsSession(cachedSession, scope.owner, scope.chatName)) {
           return { pending: 'none' };
         }
       }
@@ -538,7 +556,7 @@ export function createChatConversationStore(ctx: ExecutionContext): ChatConversa
       const row = await r.pending.findById(actionId);
       if (!row) return { found: false, reason: 'not_found' };
       const session = await r.sessions.findById(row.sessionId);
-      if (!session || session.userId !== owner.userId || session.chatName !== chatName) {
+      if (!ownsSession(session, owner, chatName)) {
         return { found: false, reason: 'wrong_owner' };
       }
       if (new Date(row.expiresAt).getTime() <= new Date(now).getTime()) {
@@ -553,7 +571,7 @@ export function createChatConversationStore(ctx: ExecutionContext): ChatConversa
       const row = await r.pending.findById(actionId);
       if (!row) return { outcome: 'not_found' };
       const session = await r.sessions.findById(row.sessionId);
-      if (!session || session.userId !== owner.userId || session.chatName !== chatName) {
+      if (!ownsSession(session, owner, chatName)) {
         return { outcome: 'not_found' };
       }
       if (row.status === 'confirming') return { outcome: 'already_claimed' };

@@ -110,6 +110,12 @@ function hashCanonical(out: BufferedHasher, value: unknown, depth: number): void
     out.write(value ? 'true' : 'false');
     return;
   }
+  // `<digits>n` is a token no JSON value produces: distinct bigints hash apart, and plain JSON
+  // payloads keep the fingerprint they always had.
+  if (type === 'bigint') {
+    out.write(`${String(value)}n`);
+    return;
+  }
   if (type !== 'object') {
     out.write('null');
     return;
@@ -152,6 +158,8 @@ function hashCanonical(out: BufferedHasher, value: unknown, depth: number): void
 /**
  * Stable SHA-256 fingerprint for idempotency payloads (sorted object keys, streamed in bounded
  * chunks into SHA-256 with no intermediate cloned object tree or retained raw body string).
+ * A `bigint` is hashed as `<digits>n`, so distinct bigints never share a fingerprint; plain JSON
+ * payloads hash exactly as before. A `Date` is hashed as its ISO string.
  *
  * Throws {@link PayloadTooDeepError} for a payload nested past {@link MAX_PAYLOAD_DEPTH}; a
  * route answers that as a `validation` refusal, never as an unhandled error.

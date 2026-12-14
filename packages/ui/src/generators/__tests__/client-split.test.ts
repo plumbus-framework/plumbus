@@ -163,7 +163,7 @@ describe('generateSplitHooksFiles', () => {
   it('guards sharedQuery cleanup against deleting a newer in-flight request', () => {
     const clientFiles = generateSplitClientFiles(capabilities, flows, { dedupeQueries: true });
     expect(file(clientFiles, 'lib/client/_runtime.ts')).toContain(
-      'if (inFlightQueries.get(key) === request) inFlightQueries.delete(key);',
+      'if (inFlightQueries.get(partitioned) === request) inFlightQueries.delete(partitioned);',
     );
   });
 });
@@ -223,23 +223,79 @@ describe('split output compiles', () => {
 });
 
 describe('shared GETs at runtime', () => {
-  async function loadClient() {
-    const code = generateClientModule(capabilities, flows, { dedupeQueries: true });
+  async function loadClient(authTransport: 'session' | 'bearer' = 'session') {
+    const code = generateClientModule(capabilities, flows, { dedupeQueries: true, authTransport });
     const js = ts.transpileModule(code, {
       compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
     }).outputText;
     const calls: string[] = [];
-    const fetch = async (url: string, init: { method: string }) => {
+    // The credential the auth module currently holds (bearer token or session CSRF token).
+    const auth = { token: null as string | null };
+    const fetch = async (
+      url: string,
+      init: { method: string; headers: Record<string, string> },
+    ) => {
       calls.push(`${init.method} ${url}`);
+      const at = calls.length;
+      // Bearer: the Authorization header; session: whoever the cookie names when it is sent.
+      const caller = init.headers.Authorization ?? `session ${auth.token ?? 'anonymous'}`;
       await new Promise((r) => setTimeout(r, 5));
-      return new Response(JSON.stringify({ ok: true, at: calls.length }), { status: 200 });
+      return new Response(JSON.stringify({ ok: true, at, caller }), { status: 200 });
     };
     const exports: Record<string, any> = {};
     const require = (id: string) =>
-      id === './auth' ? { getAuthHeaders: () => ({}), csrfHeaders: () => ({}) } : {};
+      id === './auth'
+        ? {
+            getAuthHeaders: () => (auth.token ? { Authorization: `Bearer ${auth.token}` } : {}),
+            csrfHeaders: (method: string) =>
+              auth.token && method !== 'GET' ? { 'X-CSRF-Token': auth.token } : {},
+          }
+        : {};
     new Function('exports', 'require', 'fetch', js)(exports, require, fetch);
-    return { client: exports, calls };
+    return { client: exports, calls, auth };
   }
+
+  it.each([
+    'bearer',
+    'session',
+  ] as const)('never hands a request sent as one account to a caller after an account switch (%s)', async (transport) => {
+    const { client, calls, auth } = await loadClient(transport);
+    auth.token = 'user-a';
+    const asA = client.getInvoice({ id: '1' });
+    auth.token = 'user-b';
+    const asB = client.getInvoice({ id: '1' });
+    const [a, b] = await Promise.all([asA, asB]);
+    expect(calls).toEqual([
+      'GET /api/billing/get-invoice?id=1',
+      'GET /api/billing/get-invoice?id=1',
+    ]);
+    const prefix = transport === 'bearer' ? 'Bearer' : 'session';
+    expect(a.caller).toBe(`${prefix} user-a`);
+    expect(b.caller).toBe(`${prefix} user-b`);
+  });
+
+  it('still shares concurrent GETs made with the same credentials', async () => {
+    const { client, calls, auth } = await loadClient('bearer');
+    auth.token = 'user-a';
+    const [a, b] = await Promise.all([
+      client.getInvoice({ id: '1' }),
+      client.getInvoice({ id: '1' }),
+    ]);
+    expect(calls).toHaveLength(1);
+    expect(a).toEqual(b);
+  });
+
+  it('drops requests sent with old credentials: switching back does not rejoin them', async () => {
+    const { client, calls, auth } = await loadClient('bearer');
+    auth.token = 'user-a';
+    const first = client.getInvoice({ id: '1' });
+    auth.token = 'user-b';
+    const second = client.getInvoice({ id: '1' });
+    auth.token = 'user-a';
+    const third = client.getInvoice({ id: '1' });
+    await Promise.all([first, second, third]);
+    expect(calls).toHaveLength(3);
+  });
 
   it('sends one request for concurrent identical GETs, and hands each caller its own copy', async () => {
     const { client, calls } = await loadClient();

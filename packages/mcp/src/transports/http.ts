@@ -23,6 +23,7 @@ import {
 } from './oauth.js';
 import {
   createMcpRequestGuard,
+  isLoopbackListenAddress,
   McpHostCheck,
   type McpRequestGuardOptions,
 } from './request-guard.js';
@@ -42,6 +43,7 @@ export interface McpHttpEnvOptions {
   allowedOrigins?: string[];
   maxSessionsPerPrincipal?: number;
   hostCheck?: McpHostCheck;
+  filterAnonymousDiscovery?: boolean;
 }
 
 const envList = (name: string) =>
@@ -66,11 +68,13 @@ const mcpHttpEnvSchema = z.object({
     .refine((n) => Number.isSafeInteger(n) && n > 0, 'must be a positive integer')
     .optional(),
   PLUMBUS_MCP_HOST_CHECK: z.enum([McpHostCheck.Default, McpHostCheck.Strict]).optional(),
+  PLUMBUS_MCP_FILTER_ANONYMOUS_DISCOVERY: z.enum(['true', 'false']).optional(),
 });
 
 /**
  * Read `PLUMBUS_MCP_ALLOWED_HOSTS` / `PLUMBUS_MCP_ALLOWED_ORIGINS` (comma-separated),
- * `PLUMBUS_MCP_MAX_SESSIONS_PER_PRINCIPAL` and `PLUMBUS_MCP_HOST_CHECK` (`default` | `strict`).
+ * `PLUMBUS_MCP_MAX_SESSIONS_PER_PRINCIPAL`, `PLUMBUS_MCP_HOST_CHECK` (`default` | `strict`)
+ * and `PLUMBUS_MCP_FILTER_ANONYMOUS_DISCOVERY` (`true` | `false`).
  * A variable that is set but empty or invalid fails with a structured validation error (an
  * operator who meant to restrict hosts must not silently get the default).
  */
@@ -80,6 +84,7 @@ export function readMcpHttpEnv(env: NodeJS.ProcessEnv = process.env): McpHttpEnv
     PLUMBUS_MCP_ALLOWED_ORIGINS: env.PLUMBUS_MCP_ALLOWED_ORIGINS,
     PLUMBUS_MCP_MAX_SESSIONS_PER_PRINCIPAL: env.PLUMBUS_MCP_MAX_SESSIONS_PER_PRINCIPAL,
     PLUMBUS_MCP_HOST_CHECK: env.PLUMBUS_MCP_HOST_CHECK,
+    PLUMBUS_MCP_FILTER_ANONYMOUS_DISCOVERY: env.PLUMBUS_MCP_FILTER_ANONYMOUS_DISCOVERY,
   });
   if (!parsed.success) {
     throw createErrorService().validation('Invalid MCP HTTP environment variables', {
@@ -97,6 +102,9 @@ export function readMcpHttpEnv(env: NodeJS.ProcessEnv = process.env): McpHttpEnv
     out.maxSessionsPerPrincipal = data.PLUMBUS_MCP_MAX_SESSIONS_PER_PRINCIPAL;
   }
   if (data.PLUMBUS_MCP_HOST_CHECK) out.hostCheck = data.PLUMBUS_MCP_HOST_CHECK;
+  if (data.PLUMBUS_MCP_FILTER_ANONYMOUS_DISCOVERY) {
+    out.filterAnonymousDiscovery = data.PLUMBUS_MCP_FILTER_ANONYMOUS_DISCOVERY === 'true';
+  }
   return out;
 }
 
@@ -118,6 +126,14 @@ export interface RegisterMcpOnFastifyOptions {
    * Set `true` when the tool surface itself is sensitive.
    */
   requireDiscoveryAuth?: boolean;
+  /**
+   * Without `oauth`, list to a discovery caller without a valid token only the tools an
+   * anonymous caller may invoke (the same access policy and `isToolAvailable` check that
+   * filter authenticated discovery and `tools/list`), instead of the full registry.
+   * Default `false` (the documented legacy full list). With `oauth` anonymous discovery is
+   * always filtered. Env: `PLUMBUS_MCP_FILTER_ANONYMOUS_DISCOVERY` (`true` | `false`).
+   */
+  filterAnonymousDiscovery?: boolean;
   /**
    * Upper bound, in bytes, on a request body sent to the MCP path. When set it is
    * applied as the Fastify route `bodyLimit` (413 above it) and as the SDK
@@ -266,8 +282,19 @@ function sendJsonRpcError(
 function warnAnonymousDiscovery(): void {
   console.warn(
     '[plumbus:mcp] Discovery served the full tool list to a caller without a valid token. ' +
-      'Configure `oauth` (anonymous callers then see only public tools) or set ' +
+      'Configure `oauth` (anonymous callers then see only public tools), set ' +
+      '`filterAnonymousDiscovery: true` (only the tools an anonymous caller may invoke) or ' +
       '`requireDiscoveryAuth: true`. The next minor line will stop listing tools to anonymous callers.',
+  );
+}
+
+/** At startup: discovery lists the full registry to anyone who can reach a non-loopback socket. */
+function warnUnauthenticatedDiscoveryListen(address: string): void {
+  console.warn(
+    `[plumbus:mcp] Listening on non-loopback address ${address} and serving the full tool list ` +
+      '(names, descriptions, schemas) to discovery callers without a valid token. Set ' +
+      '`filterAnonymousDiscovery: true` (env PLUMBUS_MCP_FILTER_ANONYMOUS_DISCOVERY=true) to list ' +
+      'only the tools an anonymous caller may invoke, or `requireDiscoveryAuth: true` / `oauth`.',
   );
 }
 
@@ -371,6 +398,19 @@ export async function registerMcpOnFastify(
   // Options not passed fall back to PLUMBUS_MCP_* variables (also how an older `plumbus`
   // CLI that does not forward the options can configure them).
   const env = readMcpHttpEnv();
+  const filterAnonymousDiscovery =
+    mcpOptions.filterAnonymousDiscovery ?? env.filterAnonymousDiscovery ?? false;
+
+  // One warning when the app starts listening, if anonymous discovery would list the full
+  // registry on an address other than loopback. The default host is unchanged.
+  if (!requireDiscoveryAuth && !oauth && !filterAnonymousDiscovery) {
+    app.addHook('onListen', async () => {
+      const address = app.server.address();
+      if (address && typeof address === 'object' && !isLoopbackListenAddress(address.address)) {
+        warnUnauthenticatedDiscoveryListen(address.address);
+      }
+    });
+  }
 
   const maxSessions = mcpOptions.maxSessions ?? 1_000;
   if (!(Number.isInteger(maxSessions) && maxSessions > 0)) {
@@ -735,7 +775,8 @@ export async function registerMcpOnFastify(
     let manifest: ReturnType<typeof buildMcpManifest>;
     if (auth) {
       manifest = await buildManifestFor(config, auth);
-    } else if (oauth) {
+    } else if (oauth || filterAnonymousDiscovery) {
+      // Only the tools an anonymous caller may invoke (access policy + isToolAvailable).
       manifest = await buildManifestFor(config, anonymousAuthContext());
     } else {
       // Documented legacy behavior: callers without a valid token get the full list.
@@ -774,6 +815,8 @@ export interface StartHttpServerOptions {
   hostCheck?: McpHostCheck;
   /** Forwarded to `registerMcpOnFastify` — see `RegisterMcpOnFastifyOptions.evictedTaskRetentionMs`. */
   evictedTaskRetentionMs?: number;
+  /** Forwarded to `registerMcpOnFastify` — see `RegisterMcpOnFastifyOptions.filterAnonymousDiscovery`. */
+  filterAnonymousDiscovery?: boolean;
 }
 
 /** Standalone Fastify server exposing MCP over Streamable HTTP. */
@@ -797,6 +840,7 @@ export async function startHttpServer(options: StartHttpServerOptions): Promise<
     sessionEvictionMinIdleMs: options.sessionEvictionMinIdleMs,
     hostCheck: options.hostCheck,
     evictedTaskRetentionMs: options.evictedTaskRetentionMs,
+    filterAnonymousDiscovery: options.filterAnonymousDiscovery,
   });
 
   const host = options.host ?? '0.0.0.0';

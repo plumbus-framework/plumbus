@@ -366,6 +366,88 @@ describe('discovery route', () => {
     }
   });
 
+  it('lists only the tools an anonymous caller may invoke with filterAnonymousDiscovery', async () => {
+    vi.stubEnv('NODE_ENV', 'production');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await startHttp(buildConfig(principals()), { filterAnonymousDiscovery: true });
+    for (const headers of [{}, { authorization: 'Bearer unknown' }]) {
+      const res = await app?.inject({ method: 'GET', url: '/mcp/discovery', headers });
+      expect(res?.statusCode).toBe(200);
+      const names = (
+        res?.json() as { manifest: { tools: Array<{ name: string }> } }
+      ).manifest.tools.map((t) => t.name);
+      expect(names).toEqual(['ops.ping']);
+    }
+    // An authenticated caller still sees its own list; no legacy full-list warning.
+    const res = await app?.inject({
+      method: 'GET',
+      url: '/mcp/discovery',
+      headers: { authorization: 'Bearer admin' },
+    });
+    expect(
+      (res?.json() as { manifest: { tools: unknown[] } }).manifest.tools.length,
+    ).toBeGreaterThan(1);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('applies isToolAvailable to filtered anonymous discovery', async () => {
+    await startHttp(buildConfig(principals(), { isToolAvailable: (cap) => cap.name !== 'ping' }), {
+      filterAnonymousDiscovery: true,
+    });
+    const res = await app?.inject({ method: 'GET', url: '/mcp/discovery' });
+    expect((res?.json() as { manifest: { tools: unknown[] } }).manifest.tools).toEqual([]);
+  });
+
+  it('reads filterAnonymousDiscovery from PLUMBUS_MCP_FILTER_ANONYMOUS_DISCOVERY', async () => {
+    vi.stubEnv('PLUMBUS_MCP_FILTER_ANONYMOUS_DISCOVERY', 'true');
+    await startHttp(buildConfig(principals()));
+    const res = await app?.inject({ method: 'GET', url: '/mcp/discovery' });
+    expect((res?.json() as { manifest: { tools: unknown[] } }).manifest.tools).toHaveLength(1);
+    await app?.close();
+    // An explicit option wins over the environment.
+    await startHttp(buildConfig(principals()), { filterAnonymousDiscovery: false });
+    const full = await app?.inject({ method: 'GET', url: '/mcp/discovery' });
+    expect((full?.json() as { manifest: { tools: unknown[] } }).manifest.tools).toHaveLength(5);
+  });
+
+  it('rejects an invalid PLUMBUS_MCP_FILTER_ANONYMOUS_DISCOVERY value', async () => {
+    vi.stubEnv('PLUMBUS_MCP_FILTER_ANONYMOUS_DISCOVERY', 'yes');
+    await expect(startHttp(buildConfig(principals()))).rejects.toThrow(
+      'Invalid MCP HTTP environment variables',
+    );
+  });
+
+  describe('startup warning on a non-loopback listen address', () => {
+    async function listenOn(host: string, options: RegisterMcpOnFastifyOptions = {}) {
+      app = Fastify();
+      await registerMcpOnFastify(app, buildConfig(principals()), options);
+      await app.listen({ host, port: 0 });
+    }
+    const discoveryWarnings = (warn: { mock: { calls: unknown[][] } }) =>
+      warn.mock.calls.filter((c) => String(c[0]).includes('non-loopback address'));
+
+    it('warns once, naming filterAnonymousDiscovery, when anonymous discovery lists everything', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      await listenOn('0.0.0.0');
+      const warnings = discoveryWarnings(warn);
+      expect(warnings).toHaveLength(1);
+      expect(String(warnings[0]?.[0])).toContain('filterAnonymousDiscovery: true');
+    });
+
+    it('does not warn on loopback, or when discovery is filtered or authenticated', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      await listenOn('127.0.0.1');
+      for (const options of [
+        { filterAnonymousDiscovery: true },
+        { requireDiscoveryAuth: true },
+      ] satisfies RegisterMcpOnFastifyOptions[]) {
+        await app?.close();
+        await listenOn('0.0.0.0', options);
+      }
+      expect(discoveryWarnings(warn)).toHaveLength(0);
+    });
+  });
+
   it('still refuses missing and invalid tokens when requireDiscoveryAuth is set', async () => {
     await startHttp(buildConfig(principals()), { requireDiscoveryAuth: true });
     for (const headers of [{}, { authorization: 'Bearer unknown' }]) {

@@ -16,7 +16,7 @@ import { chatToolRoundPrompt } from '../prompt/chat-tool-round.prompt.js';
 import type { ChatTurnModelOutput } from '../prompt/chat-turn.prompt.js';
 import { chatTurnPrompt } from '../prompt/chat-turn.prompt.js';
 import type { ChatPendingActionV2, ChatToolResumePayloadV1 } from '../session/pending-action-v2.js';
-import type { loadSession } from '../session/service.js';
+import { type loadSession, sameChatTenant } from '../session/service.js';
 import { type ChatSessionStore, resolveChatSessionStore } from '../session/session-store.js';
 import type { ChatUsage } from '../types/budget.js';
 import type { ChatDefinition } from '../types/chat.js';
@@ -264,6 +264,19 @@ export async function* runChatTurn(
         typeof session.chatName === 'string' &&
         session.chatName !== '' &&
         session.chatName !== chat.name
+      ) {
+        throw ctx.errors.notFound('Session not found', { sessionId: args.sessionId });
+      }
+      // Same for the tenant: a row that records a tenant id is refused to a caller
+      // in another tenant (or in none). Built-in stores also refuse a tenant-less
+      // row to a tenant caller; a custom store that never records the tenant is
+      // not refused here.
+      if (
+        session &&
+        saveToDb &&
+        typeof session.tenantId === 'string' &&
+        session.tenantId !== '' &&
+        !sameChatTenant(session.tenantId, (ctx.auth as { tenantId?: string }).tenantId)
       ) {
         throw ctx.errors.notFound('Session not found', { sessionId: args.sessionId });
       }
@@ -874,6 +887,12 @@ export async function* runChatTurn(
             }
           }
           if (chunk.type === 'done') {
+            // Emit prose the streamer deferred: on large outputs it re-parses by
+            // buffer growth rather than on every chunk.
+            const deferred = deltaStreamer?.flush() ?? '';
+            if (deferred.length > 0) {
+              emit({ type: 'message.delta', text: deferred });
+            }
             streamCompleted = true;
             // Read through answerOf after the stream: a broken answerOf must fail
             // the turn, not be taken for a stream failure.

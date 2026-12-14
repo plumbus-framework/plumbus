@@ -41,6 +41,21 @@ describe('loadServerExtensions', () => {
     expect(absent.requestIds).toBeUndefined();
   });
 
+  it('loads opt-in rejectActionsOverGet only when it is exactly true', async () => {
+    const on = await loadServerExtensions(
+      await writeServerModule('export const rejectActionsOverGet = true;\n'),
+    );
+    expect(on.rejectActionsOverGet).toBe(true);
+    const off = await loadServerExtensions(
+      await writeServerModule('export const rejectActionsOverGet = "yes";\n'),
+    );
+    expect(off.rejectActionsOverGet).toBeUndefined();
+    const absent = await loadServerExtensions(
+      await writeServerModule('export function onRoutesRegistered() {}\n'),
+    );
+    expect(absent.rejectActionsOverGet).toBeUndefined();
+  });
+
   it('loads onAuditWriteFailure only when it is a function', async () => {
     const on = await loadServerExtensions(
       await writeServerModule('export function onAuditWriteFailure() {}\n'),

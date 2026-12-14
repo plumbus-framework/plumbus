@@ -267,6 +267,7 @@ function livesWhere(
  * A row found by reference must also be bound to the same provider object (or
  * still await its provider id). Providers list a charge change before its
  * refunds and disputes, so the payment id is already set when those arrive.
+ * `applyCharge` does not let a seller's object bind a charge that still awaits its id.
  */
 function fitsLookup<T>(row: T, lookup: Partial<T>): boolean {
   return Object.entries(lookup).every(([name, value]) => {
@@ -424,6 +425,32 @@ async function applyCharge(scope: ApplyScope, change: Change<'charge'>): Promise
       (charge.currency !== '' && row.currency !== charge.currency) ||
       (!row.customAmount && charge.amountSubtotal !== null && row.amount !== charge.amountSubtotal)
     ) {
+      return skip(scope);
+    }
+    // A seller can make their own payment carrying this charge's id (e.g. a same-amount
+    // Checkout Session in their dashboard). While the row awaits its provider id, an
+    // object read from a seller's account is not provably the one the creating call
+    // made: that call binds the exact id, and the event is retried after it.
+    if (change.accountId !== null && isPendingProviderId(row.providerChargeId)) {
+      throw new PlumbusError(ErrorCode.Conflict, 'The charge is still awaiting its provider id', {
+        reason: 'payments_charge_pending',
+        retryable: true,
+      });
+    }
+    // Only the platform sets its fee on a payment. A held charge's fee is recomputed
+    // when it is captured, and the capture call records the new fee.
+    if (
+      charge.platformFeeAmount !== null &&
+      row.capture !== 'manual' &&
+      charge.platformFeeAmount !== (row.platformFeeAmount ?? 0)
+    ) {
+      await scope.ctx.audit.record('payments.charge.provider_mismatch', {
+        chargeId: row.id,
+        providerChargeId: charge.id,
+        providerAccountId: change.accountId,
+        expectedPlatformFeeAmount: row.platformFeeAmount ?? 0,
+        providerPlatformFeeAmount: charge.platformFeeAmount,
+      });
       return skip(scope);
     }
 
@@ -894,6 +921,34 @@ async function applySubscription(scope: ApplyScope, change: Change<'subscription
     const merchant = row ? await merchantById(scope, row.merchantAccountId) : null;
     if (!row || !livesWhere(row.flow, merchant, change.accountId) || isStale(scope, row.syncedAt)) {
       return skip(scope);
+    }
+    if (isPendingProviderId(row.providerSubscriptionId)) {
+      // Only the platform sets its percentage, so a subscription without it is not ours.
+      const expected = Number(row.applicationFeePercent ?? 0);
+      const actual = Number(subscription.applicationFeePercent ?? 0);
+      if (actual !== expected) {
+        await scope.ctx.audit.record('payments.subscription.provider_mismatch', {
+          subscriptionId: row.id,
+          providerSubscriptionId: subscription.id,
+          providerAccountId: change.accountId,
+          expectedApplicationFeePercent: expected,
+          providerApplicationFeePercent: actual,
+        });
+        return skip(scope);
+      }
+      // A seller can make their own subscription carrying this row's id. Until the
+      // row is bound, only the read from its own checkout page may bind it.
+      if (
+        change.accountId !== null &&
+        change.checkoutId !== undefined &&
+        (change.checkoutId === null || change.checkoutId !== row.providerCheckoutId)
+      ) {
+        throw new PlumbusError(
+          ErrorCode.Conflict,
+          'The subscription is still awaiting its checkout',
+          { reason: 'payments_subscription_pending', retryable: true },
+        );
+      }
     }
     const outcome = await recordSubscription(
       scope.ctx,

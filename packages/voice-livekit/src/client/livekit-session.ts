@@ -11,6 +11,7 @@ import {
 import {
   coerceVoiceEvent,
   isAgentAudioPublication,
+  isAgentParticipant,
   normalizeBrowserCapturedPcm16,
   parseLiveKitVoiceDataPayload,
   resolveAgentAudioTrackName,
@@ -25,6 +26,12 @@ export interface LiveKitVoiceSessionOptions {
   tokenRequestBody?: Record<string, unknown>;
   onEvent?: (event: VoiceEvent | Record<string, unknown>) => void;
   onAudioChunk?: (chunk: Uint8Array) => void;
+  /**
+   * Identity of the agent participant. When set, events and agent audio are
+   * accepted only from this identity; otherwise only from LiveKit agent
+   * participants or the `joinVoiceRoomSession()` worker for `voiceName`.
+   */
+  agentIdentity?: string;
 }
 
 export interface LiveKitVoiceSessionPtt {
@@ -109,6 +116,14 @@ export async function createLiveKitVoiceSession(
   const audioCaptureCleanups = new Map<string, () => void>();
   const attachedAudioElements = new Map<string, HTMLMediaElement>();
   let activeAgentAudioTrackSid: string | undefined;
+  const expectedAgent = { voiceName: options.voiceName, agentIdentity: options.agentIdentity };
+  const fromAgent = (participant: Parameters<typeof isAgentParticipant>[0]): boolean => {
+    if (isAgentParticipant(participant, expectedAgent)) return true;
+    console.debug('[voice-client] ignored data from a non-agent participant', {
+      participant: participant?.identity,
+    });
+    return false;
+  };
 
   const makeReceiver = () =>
     createVoiceEventReceiver(
@@ -128,10 +143,16 @@ export async function createLiveKitVoiceSession(
         }),
     );
   let eventReceiver = makeReceiver();
-  room.on(livekit.RoomEvent.DataReceived, (payload) => eventReceiver.packet(payload));
-  room.registerTextStreamHandler?.(VOICE_EVENT_STREAM_TOPIC, (reader) =>
-    eventReceiver.stream(reader),
-  );
+  room.on(livekit.RoomEvent.DataReceived, (payload, participant) => {
+    // Packets without a participant come from the LiveKit server API.
+    if (participant && !fromAgent(participant)) return;
+    eventReceiver.packet(payload);
+  });
+  room.registerTextStreamHandler?.(VOICE_EVENT_STREAM_TOPIC, (reader, participantInfo) => {
+    const identity = participantInfo?.identity;
+    if (identity !== undefined && !fromAgent(room.remoteParticipants.get(identity))) return;
+    eventReceiver.stream(reader);
+  });
 
   const attachedAudioTracks = new Map<string, import('livekit-client').RemoteTrack>();
 
@@ -187,6 +208,7 @@ export async function createLiveKitVoiceSession(
   const subscribeAgentAudio = (
     track: import('livekit-client').RemoteTrack,
     publication: import('livekit-client').RemoteTrackPublication,
+    participant: import('livekit-client').RemoteParticipant | undefined,
   ) => {
     if (!livekit.isAudioTrack(track)) {
       console.info('[voice-client] ignored non-audio track', {
@@ -198,6 +220,13 @@ export async function createLiveKitVoiceSession(
       console.info('[voice-client] ignored remote audio track', {
         trackName: publication.trackName,
         expectedTrackName: agentAudioTrackName,
+      });
+      return;
+    }
+    if (!isAgentParticipant(participant, expectedAgent)) {
+      console.info('[voice-client] ignored agent audio track from a non-agent participant', {
+        trackName: publication.trackName,
+        participant: participant?.identity,
       });
       return;
     }
@@ -266,14 +295,14 @@ export async function createLiveKitVoiceSession(
     for (const participant of room.remoteParticipants.values()) {
       for (const publication of participant.trackPublications.values()) {
         if (publication.track && publication.isSubscribed) {
-          subscribeAgentAudio(publication.track, publication);
+          subscribeAgentAudio(publication.track, publication, participant);
         }
       }
     }
   };
 
-  room.on(livekit.RoomEvent.TrackSubscribed, (track, publication) => {
-    subscribeAgentAudio(track, publication);
+  room.on(livekit.RoomEvent.TrackSubscribed, (track, publication, participant) => {
+    subscribeAgentAudio(track, publication, participant);
   });
 
   room.on(livekit.RoomEvent.TrackUnsubscribed, (_track, publication) => {

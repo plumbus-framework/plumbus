@@ -79,6 +79,31 @@ describe('onAuditWriteFailure', () => {
     }
   });
 
+  it('logs only ids and actions when a record is finally lost (no metadata, actor or tenant)', async () => {
+    const service = createAuditService({ db: failingDb(), auth, retryDelaysMs: [] });
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      await recordAfterEffects(service, [
+        { eventType: 'Invoice.create', metadata: { cardholder: 'secret-name' } },
+      ]);
+      expect(logged).toHaveBeenCalledTimes(1);
+      const [message, details] = logged.mock.calls[0] ?? [];
+      expect(message).toBe(
+        '[plumbus] audit record lost: it could not be written and will not be retried',
+      );
+      const records = (details as { records: Record<string, unknown>[] }).records;
+      expect(records).toHaveLength(1);
+      expect(Object.keys(records[0] ?? {}).sort()).toEqual(['action', 'id']);
+      expect(records[0]?.action).toBe('Invoice.create');
+      const text = JSON.stringify(details);
+      expect(text).not.toContain('secret-name');
+      expect(text).not.toContain('"u"');
+      expect(text).not.toContain('"t"');
+    } finally {
+      logged.mockRestore();
+    }
+  });
+
   it('reports a refusal record lost after a rollback through the outer service hook', async () => {
     const failures: AuditWriteFailure[] = [];
     const outer = createAuditService({

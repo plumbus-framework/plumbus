@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const roomHandlers = new Map<string, Set<(...args: unknown[]) => void>>();
-const textStreamHandlers = new Map<string, (reader: AsyncIterable<string>) => void>();
+type TextStreamHandler = (reader: AsyncIterable<string>, info?: { identity: string }) => void;
+const textStreamHandlers = new Map<string, TextStreamHandler>();
 let latestProcessor: { onaudioprocess: ((event: { inputBuffer: AudioBufferLike }) => void) | null };
 
 interface AudioBufferLike {
@@ -20,11 +21,13 @@ const mockLocalParticipant = {
 };
 
 const mockRoom = {
-  registerTextStreamHandler: vi.fn(
-    (topic: string, handler: (reader: AsyncIterable<string>) => void) =>
-      textStreamHandlers.set(topic, handler),
+  registerTextStreamHandler: vi.fn((topic: string, handler: TextStreamHandler) =>
+    textStreamHandlers.set(topic, handler),
   ),
-  remoteParticipants: new Map<string, { trackPublications: Map<string, MockPublication> }>(),
+  remoteParticipants: new Map<
+    string,
+    { identity?: string; isAgent?: boolean; trackPublications: Map<string, MockPublication> }
+  >(),
   localParticipant: mockLocalParticipant,
   on: vi.fn((event: string, handler: (...args: unknown[]) => void) => {
     const handlers = roomHandlers.get(event) ?? new Set();
@@ -91,6 +94,8 @@ vi.mock('livekit-client', () => ({
 vi.mock('@livekit/krisp-noise-filter', () => ({
   KrispNoiseFilter: vi.fn(() => ({ name: 'krisp-mock' })),
 }));
+
+const agentParticipant = { identity: 'agent-AJ_1', isAgent: true };
 
 function emitRoomEvent(event: string, ...args: unknown[]) {
   for (const handler of roomHandlers.get(event) ?? []) {
@@ -220,7 +225,7 @@ describe('createLiveKitVoiceSession', () => {
       isSubscribed: true,
       track,
     };
-    emitRoomEvent('trackSubscribed', track, publication);
+    emitRoomEvent('trackSubscribed', track, publication, agentParticipant);
 
     expect(track.attach).toHaveBeenCalledTimes(1);
     expect(latestProcessor.onaudioprocess).toBeTypeOf('function');
@@ -260,7 +265,7 @@ describe('createLiveKitVoiceSession', () => {
       isSubscribed: true,
       track: firstTrack,
     };
-    emitRoomEvent('trackSubscribed', firstTrack, firstPublication);
+    emitRoomEvent('trackSubscribed', firstTrack, firstPublication, agentParticipant);
 
     const secondTrack = createMockAudioTrack();
     const secondPublication: MockPublication = {
@@ -269,7 +274,7 @@ describe('createLiveKitVoiceSession', () => {
       isSubscribed: true,
       track: secondTrack,
     };
-    emitRoomEvent('trackSubscribed', secondTrack, secondPublication);
+    emitRoomEvent('trackSubscribed', secondTrack, secondPublication, agentParticipant);
 
     expect(firstTrack.attach).toHaveBeenCalledTimes(1);
     expect(secondTrack.attach).toHaveBeenCalledTimes(1);
@@ -278,9 +283,99 @@ describe('createLiveKitVoiceSession', () => {
     expect(firstElement.remove).toHaveBeenCalled();
     expect(secondElement.remove).not.toHaveBeenCalled();
 
-    emitRoomEvent('trackSubscribed', secondTrack, secondPublication);
+    emitRoomEvent('trackSubscribed', secondTrack, secondPublication, agentParticipant);
     expect(secondTrack.attach).toHaveBeenCalledTimes(1);
 
+    await session.disconnect();
+  });
+
+  it('ignores events and agent-voice audio from non-agent participants', async () => {
+    vi.spyOn(console, 'debug').mockImplementation(() => {});
+    const { createLiveKitVoiceSession } = await import('../client/livekit-session.js');
+    const events: unknown[] = [];
+    const session = await createLiveKitVoiceSession({
+      voiceName: 'assistant',
+      tokenUrl: '/token',
+      onEvent: (e) => events.push(e),
+    });
+    await session.connect();
+    const encode = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
+    const peer = { identity: 'assistant:user-2', isAgent: false };
+
+    emitRoomEvent('dataReceived', encode({ type: 'stt.final', text: 'spoofed' }), peer);
+    mockRoom.remoteParticipants.set(peer.identity, { ...peer, trackPublications: new Map() });
+    textStreamHandlers.get('voice.events.large')?.(
+      {
+        async *[Symbol.asyncIterator]() {
+          yield JSON.stringify({ type: 'stt.final', text: 'spoofed stream' });
+        },
+      },
+      { identity: peer.identity },
+    );
+    const spoofTrack = createMockAudioTrack();
+    emitRoomEvent(
+      'trackSubscribed',
+      spoofTrack,
+      { trackSid: 'track-spoof', trackName: 'agent-voice', isSubscribed: true, track: spoofTrack },
+      peer,
+    );
+
+    emitRoomEvent('dataReceived', encode({ type: 'agent.state', state: 'Listening' }), {
+      identity: 'agent-AJ_1',
+      permissions: { agent: true },
+    });
+    emitRoomEvent('dataReceived', encode({ type: 'agent.state', state: 'Speaking' }), {
+      identity: 'voice-agent:assistant',
+    });
+    await vi.waitFor(() =>
+      expect(events).toEqual([
+        { type: 'agent.state', state: 'Listening' },
+        { type: 'agent.state', state: 'Speaking' },
+      ]),
+    );
+    expect(spoofTrack.attach).not.toHaveBeenCalled();
+    await session.disconnect();
+  });
+
+  it('accepts only the configured agentIdentity when one is set', async () => {
+    vi.spyOn(console, 'debug').mockImplementation(() => {});
+    const { createLiveKitVoiceSession } = await import('../client/livekit-session.js');
+    const events: unknown[] = [];
+    const session = await createLiveKitVoiceSession({
+      voiceName: 'assistant',
+      tokenUrl: '/token',
+      agentIdentity: 'agent-pinned',
+      onEvent: (e) => events.push(e),
+    });
+    await session.connect();
+    const encode = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
+
+    emitRoomEvent(
+      'dataReceived',
+      encode({ type: 'agent.state', state: 'Other' }),
+      agentParticipant,
+    );
+    emitRoomEvent('dataReceived', encode({ type: 'agent.state', state: 'Pinned' }), {
+      identity: 'agent-pinned',
+    });
+    const otherTrack = createMockAudioTrack();
+    emitRoomEvent(
+      'trackSubscribed',
+      otherTrack,
+      { trackSid: 'track-a', trackName: 'agent-voice', isSubscribed: true, track: otherTrack },
+      agentParticipant,
+    );
+    const pinnedTrack = createMockAudioTrack();
+    emitRoomEvent(
+      'trackSubscribed',
+      pinnedTrack,
+      { trackSid: 'track-b', trackName: 'agent-voice', isSubscribed: true, track: pinnedTrack },
+      { identity: 'agent-pinned' },
+    );
+
+    expect(events).toEqual([{ type: 'agent.state', state: 'Pinned' }]);
+    expect(otherTrack.attach).not.toHaveBeenCalled();
+    expect(pinnedTrack.attach).toHaveBeenCalledTimes(1);
     await session.disconnect();
   });
 

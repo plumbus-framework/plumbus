@@ -39,8 +39,9 @@ describe('registerChatRoutes', () => {
       instructions: ['help'],
     });
 
+    // The route builds its context from this one: same caller as the auth adapter (no tenant).
     const sharedCtx = createTestContext({
-      auth: { userId: 'u1', roles: ['user'], scopes: [], provider: 'test' },
+      auth: { userId: 'u1', roles: ['user'], scopes: [], provider: 'test', tenantId: undefined },
       ai: mockAI({ generate: inScopeResponse }),
     });
     const sessionId = '00000000-0000-4000-8000-000000000001';
@@ -669,7 +670,7 @@ describe('registerChatRoutes', () => {
         instructions: ['help'],
       });
       const sharedCtx = createTestContext({
-        auth: { userId: 'u1', roles: ['user'], scopes: [], provider: 'test' },
+        auth: { userId: 'u1', roles: ['user'], scopes: [], provider: 'test', tenantId: undefined },
         ai: {
           ...mockAI({ generate: inScopeResponse }),
           async *streamGenerate(params: { signal?: AbortSignal }) {

@@ -556,6 +556,7 @@ export function registerChatRoutes(
         const live = await checkLivePending(ctx, parsed.data.sessionId, {
           userId: auth.userId ?? '',
           chatName: chat.name,
+          tenantId: auth.tenantId,
         });
         if (live.blocked) {
           return reply

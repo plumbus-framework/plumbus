@@ -388,14 +388,49 @@ describe('webhooks that race the provider response', () => {
     expect((await env.row()).amountRefunded).toBe(700);
   });
 
-  it('keeps the paid state when the payment webhook lands before createCharge returns', async () => {
+  it("defers a seller's payment webhook that lands before createCharge returns, then applies it", async () => {
     const env = await onboardedSeller();
+    const createCharge = env.fake.createCharge.bind(env.fake);
+    let early: ReturnType<typeof env.fake.event> | null = null;
+    let deferred: unknown = null;
+    env.fake.createCharge = async (input) => {
+      const created = await createCharge(input);
+      env.fake.payCharge(created.id);
+      early = env.fake.event('charge', created.id);
+      // Until the call returns, the row cannot tell this page from a seller's own.
+      deferred = await deliverTestWebhook(env.payments, env.ctx, early).catch((err) => err);
+      return created; // snapshot from creation time: status "open"
+    };
+    const { charge } = await env.run<any>('createCharge', {
+      amount: 900,
+      currency: 'usd',
+      description: 'Fast payer',
+    });
+    expect(deferred).toMatchObject({ metadata: { reason: 'payments_charge_pending' } });
+    const data = env.ctx.data as any;
+    expect(await data.PaymentCharge.findById(charge.id)).toMatchObject({ status: 'open' });
+    expect(env.emitted(PaymentEventName.ChargePaid)).toHaveLength(0);
+
+    // The worker's retry (or the provider's redelivery) applies it to the bound row.
+    if (!early) throw new Error('missing webhook');
+    await deliverTestWebhook(env.payments, env.ctx, early);
+    const row = await data.PaymentCharge.findById(charge.id);
+    expect(row.status).toBe('paid');
+    expect(row.providerChargeId).toMatch(/^cs_fake_/);
+    expect(env.emitted(PaymentEventName.ChargePaid)).toHaveLength(1);
+  });
+
+  it('applies a platform payment webhook that lands before the charge call returns', async () => {
+    const env = await onboardedSeller({
+      dashboards: { express: true },
+      platformFee: { percent: 10 },
+    });
     const createCharge = env.fake.createCharge.bind(env.fake);
     env.fake.createCharge = async (input) => {
       const created = await createCharge(input);
       env.fake.payCharge(created.id);
       await deliverTestWebhook(env.payments, env.ctx, env.fake.event('charge', created.id));
-      return created; // snapshot from creation time: status "open"
+      return created;
     };
     const { charge } = await env.run<any>('createCharge', {
       amount: 900,

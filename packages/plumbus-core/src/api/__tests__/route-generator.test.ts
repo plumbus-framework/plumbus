@@ -173,6 +173,7 @@ describe('job capability with jobQueue', () => {
   function makeJobSetup(
     authRoles: string[] = ['admin'],
     auth: { userId?: string; roles: string[] } | null = { userId: 'u1', roles: authRoles },
+    capOverrides: Partial<CapabilityContract> = {},
   ) {
     const publish = vi.fn().mockResolvedValue(undefined);
     const authContext =
@@ -218,12 +219,75 @@ describe('job capability with jobQueue', () => {
       output: z.object({ ok: z.boolean() }),
       access: { roles: ['admin'] },
       handler: async () => ({ ok: true }),
+      ...capOverrides,
     });
     const app = makeMockApp();
     registerCapabilityRoute(app as any, cap, config as any);
     const handler = app.post.mock.calls[0]?.at(-1);
     return { handler, publish, cap };
   }
+
+  describe('declaring api.idempotency.required', () => {
+    const idempotent = {
+      api: { idempotency: { required: true, header: 'Idempotency-Key' } },
+    } as Partial<CapabilityContract>;
+    const keyed = (key: string, body: Record<string, unknown>) => ({
+      ...makeMockRequest({}, body),
+      headers: { authorization: 'Bearer test-token', 'idempotency-key': key },
+    });
+
+    it('queues the job once and replays the first job id for a retry with the same key', async () => {
+      const { handler, publish } = makeJobSetup(['admin'], undefined, idempotent);
+      const first = makeMockReply();
+      await handler(keyed('k1', { reportId: 'r1' }), first);
+      const retry = makeMockReply();
+      await handler(keyed('k1', { reportId: 'r1' }), retry);
+      expect(first.status).toHaveBeenCalledWith(202);
+      expect(retry.status).toHaveBeenCalledWith(202);
+      expect(publish).toHaveBeenCalledTimes(1);
+      const firstBody = first.send.mock.calls[0]?.[0];
+      expect(firstBody?.data?.status).toBe('accepted');
+      expect(retry.send.mock.calls[0]?.[0]).toEqual(firstBody);
+    });
+
+    it('queues a second job for a different key', async () => {
+      const { handler, publish } = makeJobSetup(['admin'], undefined, idempotent);
+      await handler(keyed('k1', { reportId: 'r1' }), makeMockReply());
+      await handler(keyed('k2', { reportId: 'r1' }), makeMockReply());
+      expect(publish).toHaveBeenCalledTimes(2);
+    });
+
+    it('refuses a missing key without queueing the job', async () => {
+      const { handler, publish } = makeJobSetup(['admin'], undefined, idempotent);
+      const reply = makeMockReply();
+      await handler(makeMockRequest({}, { reportId: 'r1' }), reply);
+      expect(reply.status).toHaveBeenCalledWith(400);
+      expect(reply.send.mock.calls[0]?.[0]?.error?.metadata?.reason).toBe(
+        'idempotency-key-required',
+      );
+      expect(publish).not.toHaveBeenCalled();
+    });
+
+    it('answers 422 for the same key with different input and queues nothing new', async () => {
+      const { handler, publish } = makeJobSetup(['admin'], undefined, idempotent);
+      await handler(keyed('k1', { reportId: 'r1' }), makeMockReply());
+      const reused = makeMockReply();
+      await handler(keyed('k1', { reportId: 'r2' }), reused);
+      expect(reused.status).toHaveBeenCalledWith(422);
+      expect(publish).toHaveBeenCalledTimes(1);
+    });
+
+    it('releases the key when queueing fails, so a retry queues the job', async () => {
+      const { handler, publish } = makeJobSetup(['admin'], undefined, idempotent);
+      publish.mockRejectedValueOnce(new Error('queue down'));
+      // The dispatcher's own failure handling runs against the mocked db; any throw will do.
+      await expect(handler(keyed('k1', { reportId: 'r1' }), makeMockReply())).rejects.toThrow();
+      const retry = makeMockReply();
+      await handler(keyed('k1', { reportId: 'r1' }), retry);
+      expect(retry.status).toHaveBeenCalledWith(202);
+      expect(publish).toHaveBeenCalledTimes(2);
+    });
+  });
 
   it('returns 403 and does not publish when unauthorized', async () => {
     const { handler, publish } = makeJobSetup(['viewer']);
@@ -1126,6 +1190,114 @@ describe('registerAllRoutes', () => {
 
     expect(app.get).toHaveBeenCalledTimes(1);
     expect(app.post).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('action and job capabilities declared GET', () => {
+  const getAction = (name: string, kind: CapabilityContract['kind'] = 'action') =>
+    makeCapability({
+      kind,
+      name,
+      input: z.object({ orderId: z.string() }),
+      output: z.object({ orderId: z.string() }),
+      handler: async (_ctx, input) => ({ orderId: (input as { orderId: string }).orderId }),
+      api: { method: 'GET', idempotency: { required: true, header: 'Idempotency-Key' } },
+    } as Partial<CapabilityContract>);
+  const appWithLog = () => ({ ...makeMockApp(), log: { warn: vi.fn() } });
+
+  it('registers them and warns, naming each one (the default)', () => {
+    const app = appWithLog();
+    registerAllRoutes(
+      app as any,
+      [
+        getAction('cancelOrder'),
+        getAction('rebuildIndex', 'job'),
+        makeCapability({ kind: 'query', name: 'getUser', api: { method: 'GET' } }),
+        makeCapability({ kind: 'action', name: 'createUser' }),
+      ],
+      makeMockConfig(),
+    );
+    expect(app.get).toHaveBeenCalledTimes(3);
+    expect(app.log.warn).toHaveBeenCalledTimes(1);
+    const [details, message] = app.log.warn.mock.calls[0] ?? [];
+    expect(details.routes).toEqual([
+      'GET /api/users/cancel-order (users.cancelOrder)',
+      'GET /api/users/rebuild-index (users.rebuildIndex)',
+    ]);
+    expect(message).toContain('rejectActionsOverGet');
+  });
+
+  it('does not warn when no action or job is declared GET', () => {
+    const app = appWithLog();
+    registerAllRoutes(
+      app as any,
+      [
+        makeCapability({ kind: 'query', name: 'getUser' }),
+        makeCapability({ kind: 'action', name: 'createUser' }),
+      ],
+      makeMockConfig(),
+    );
+    expect(app.log.warn).not.toHaveBeenCalled();
+  });
+
+  it('refuses them under rejectActionsOverGet, registering nothing', () => {
+    const app = appWithLog();
+    let thrown: unknown;
+    try {
+      registerAllRoutes(
+        app as any,
+        [makeCapability({ kind: 'query', name: 'getUser' }), getAction('cancelOrder')],
+        { ...makeMockConfig(), rejectActionsOverGet: true },
+      );
+    } catch (err) {
+      thrown = err;
+    }
+    expect(thrown).toMatchObject({
+      code: 'validation',
+      metadata: {
+        reason: 'action-over-get',
+        routes: ['GET /api/users/cancel-order (users.cancelOrder)'],
+      },
+    });
+    expect(app.get).not.toHaveBeenCalled();
+    expect(app.post).not.toHaveBeenCalled();
+    expect(app.log.warn).not.toHaveBeenCalled();
+  });
+
+  it('applies declared idempotency to an action served as GET', async () => {
+    const app = makeMockApp();
+    registerCapabilityRoute(app as any, getAction('cancelOrder'), makeMockConfig() as any);
+    const route = app.get.mock.calls[0]?.at(-1);
+    const request = (key?: string) => ({
+      headers: { authorization: 'Bearer test-token', ...(key ? { 'idempotency-key': key } : {}) },
+      query: { orderId: 'o1' },
+      ip: '127.0.0.1',
+    });
+
+    const refused = makeMockReply();
+    await route(request(), refused);
+    expect(refused.status).toHaveBeenCalledWith(400);
+    expect(refused.send.mock.calls[0]?.[0]?.error?.metadata?.reason).toBe(
+      'idempotency-key-required',
+    );
+
+    const accepted = makeMockReply();
+    await route(request('k1'), accepted);
+    expect(accepted.status).toHaveBeenCalledWith(200);
+  });
+
+  it('still serves a query declared GET without demanding the key', async () => {
+    const app = makeMockApp();
+    const query = makeCapability({
+      kind: 'query',
+      name: 'getUser',
+      api: { method: 'GET', idempotency: { required: true, header: 'Idempotency-Key' } },
+    } as Partial<CapabilityContract>);
+    registerCapabilityRoute(app as any, query, makeMockConfig() as any);
+    const route = app.get.mock.calls[0]?.at(-1);
+    const reply = makeMockReply();
+    await route(makeMockRequest({ id: '1' }), reply);
+    expect(reply.status).toHaveBeenCalledWith(200);
   });
 });
 

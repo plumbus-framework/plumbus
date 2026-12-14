@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0-beta.5 — 2026-12-14 — participant binding
+
+Peer ranges unchanged.
+
+- **Agent worker:** audio and data from any participant other than the one the execution context came from are ignored (server-sent packets are still processed). Default per-user rooms are unchanged.
+- **Browser client:** events, text streams and `agent-voice` audio are accepted only from an agent participant (LiveKit agent kind/permission, or the `voice-agent:<voiceName>` room-worker identity). An agent that joins with a custom identity and no agent grant must pass the new `agentIdentity` option.
 
 ## 0.4.0-beta.4 — 2026-12-14 — main 0.3.3 merge
 

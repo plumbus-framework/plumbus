@@ -352,9 +352,26 @@ function decodeJsonStringIncremental(
 export interface StructuredTextStreamer {
   /** Feed a raw JSON stream chunk; returns the new monotonic prose suffix (or `''`). */
   push(chunk: string): string;
-  /** All prose emitted so far across previous `push` calls. */
+  /**
+   * End of stream: run any repair+parse that `push` deferred (see
+   * {@link FREE_REPARSE_CHARS}) and return the remaining prose suffix (or `''`).
+   * After it, `emitted()` equals what an every-chunk reparse would have emitted.
+   */
+  flush(): string;
+  /** All prose emitted so far across previous `push` / `flush` calls. */
   emitted(): string;
 }
+
+/**
+ * Re-parse budget for the paths that repair and parse the whole accumulated
+ * buffer (custom `extractText` / `answerOf`, and the `gate` check before it
+ * opens). Up to this many buffered characters they re-parse on every chunk;
+ * beyond it, only once the buffer has grown by 1/{@link REPARSE_GROWTH_DIVISOR}
+ * since the last parse. Parse sizes then grow geometrically, so the total work
+ * stays linear in the output size instead of quadratic in the number of deltas.
+ */
+export const FREE_REPARSE_CHARS = 4096;
+export const REPARSE_GROWTH_DIVISOR = 8;
 
 /**
  * Create a structured-output text streamer for a chat definition when
@@ -375,6 +392,21 @@ export function createStructuredTextStreamer(
   let emittedText = '';
   let gateOpened = !opts.gate;
   const lexer = createLexerState();
+  // Buffer length at the last whole-buffer repair+parse (see FREE_REPARSE_CHARS).
+  let parsedLength = 0;
+
+  /** Is a whole-buffer repair+parse due now? Always on `flush`, else by growth. */
+  function reparseDue(force: boolean): boolean {
+    const len = rawBuffer.length;
+    if (len === parsedLength) return false;
+    if (force || len <= FREE_REPARSE_CHARS) return true;
+    return len - parsedLength >= Math.ceil(parsedLength / REPARSE_GROWTH_DIVISOR);
+  }
+
+  function parseBuffer(): unknown {
+    parsedLength = rawBuffer.length;
+    return repairAndParse(rawBuffer, startOffset, lexer);
+  }
 
   // Incremental O(1)/chunk state for default top-level `"answer"` string streaming.
   // Tracks where the top-level `"answer": "..."` value begins and ends so we stream
@@ -525,80 +557,89 @@ export function createStructuredTextStreamer(
     return null;
   };
 
+  function step(force: boolean): string {
+    if (startOffset < 0) {
+      let idx = 0;
+      while (idx < rawBuffer.length && isWhitespaceCode(rawBuffer.charCodeAt(idx))) {
+        idx++;
+      }
+      if (idx >= rawBuffer.length) return '';
+      startOffset = idx;
+      lexer.cursor = idx;
+      answerScanCursor = idx;
+    }
+
+    // O(1)/chunk fast path for default top-level `"answer"` string streaming.
+    if (usesDefaultAnswerField) {
+      // Once the answer string has closed and gate is open, nothing more can be emitted.
+      if (answerValueClosed && gateOpened && answerDecodePos >= answerValueEnd) {
+        return '';
+      }
+      advanceDefaultAnswerTracker();
+      if (!gateOpened && opts.gate) {
+        if (!reparseDue(force)) return '';
+        const partial = parseBuffer();
+        if (partial === undefined || partial === null || typeof partial !== 'object') {
+          return '';
+        }
+        let allowed = false;
+        try {
+          allowed = opts.gate(partial) === true;
+        } catch {
+          allowed = false;
+        }
+        if (!allowed) return '';
+        gateOpened = true;
+      }
+      if (answerValueStart < 0) return '';
+      const decodeEnd = answerValueClosed ? answerValueEnd : rawBuffer.length;
+      if (decodeEnd <= answerDecodePos) return '';
+      const { decoded, nextPos } = decodeJsonStringIncremental(
+        rawBuffer,
+        answerDecodePos,
+        decodeEnd,
+      );
+      answerDecodePos = nextPos;
+      if (!decoded) return '';
+      emittedText += decoded;
+      return decoded;
+    }
+
+    // General path for custom `extractText` / `answerOf`: incremental lexer + tail repair.
+    advanceLexer(rawBuffer, lexer);
+    if (!reparseDue(force)) return '';
+    const partial = parseBuffer();
+    if (partial === undefined || partial === null || typeof partial !== 'object') {
+      return '';
+    }
+    if (!gateOpened) {
+      if (opts.gate) {
+        let allowed = false;
+        try {
+          allowed = opts.gate(partial) === true;
+        } catch {
+          allowed = false;
+        }
+        if (!allowed) return '';
+      }
+      gateOpened = true;
+    }
+    const next = extract(partial);
+    if (next === null || next.length <= emittedText.length) return '';
+    if (!next.startsWith(emittedText)) return '';
+    const delta = next.slice(emittedText.length);
+    emittedText = next;
+    return delta;
+  }
+
   return {
     push(chunk: string): string {
       if (!chunk) return '';
       rawBuffer += chunk;
-      if (startOffset < 0) {
-        let idx = 0;
-        while (idx < rawBuffer.length && isWhitespaceCode(rawBuffer.charCodeAt(idx))) {
-          idx++;
-        }
-        if (idx >= rawBuffer.length) return '';
-        startOffset = idx;
-        lexer.cursor = idx;
-        answerScanCursor = idx;
-      }
-
-      // O(1)/chunk fast path for default top-level `"answer"` string streaming.
-      if (usesDefaultAnswerField) {
-        // Once the answer string has closed and gate is open, nothing more can be emitted.
-        if (answerValueClosed && gateOpened && answerDecodePos >= answerValueEnd) {
-          return '';
-        }
-        advanceDefaultAnswerTracker();
-        if (!gateOpened && opts.gate) {
-          const partial = repairAndParse(rawBuffer, startOffset, lexer);
-          if (partial === undefined || partial === null || typeof partial !== 'object') {
-            return '';
-          }
-          let allowed = false;
-          try {
-            allowed = opts.gate(partial) === true;
-          } catch {
-            allowed = false;
-          }
-          if (!allowed) return '';
-          gateOpened = true;
-        }
-        if (answerValueStart < 0) return '';
-        const decodeEnd = answerValueClosed ? answerValueEnd : rawBuffer.length;
-        if (decodeEnd <= answerDecodePos) return '';
-        const { decoded, nextPos } = decodeJsonStringIncremental(
-          rawBuffer,
-          answerDecodePos,
-          decodeEnd,
-        );
-        answerDecodePos = nextPos;
-        if (!decoded) return '';
-        emittedText += decoded;
-        return decoded;
-      }
-
-      // General path for custom `extractText` / `answerOf`: incremental lexer + tail repair.
-      advanceLexer(rawBuffer, lexer);
-      const partial = repairAndParse(rawBuffer, startOffset, lexer);
-      if (partial === undefined || partial === null || typeof partial !== 'object') {
-        return '';
-      }
-      if (!gateOpened) {
-        if (opts.gate) {
-          let allowed = false;
-          try {
-            allowed = opts.gate(partial) === true;
-          } catch {
-            allowed = false;
-          }
-          if (!allowed) return '';
-        }
-        gateOpened = true;
-      }
-      const next = extract(partial);
-      if (next === null || next.length <= emittedText.length) return '';
-      if (!next.startsWith(emittedText)) return '';
-      const delta = next.slice(emittedText.length);
-      emittedText = next;
-      return delta;
+      return step(false);
+    },
+    flush(): string {
+      return step(true);
     },
     emitted(): string {
       return emittedText;

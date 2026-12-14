@@ -61,8 +61,13 @@ export async function checkBudgetPreflight(
           tenantId: args.tenantId,
         })
       : undefined,
-    needUserHourly ? aggregateForBudget(ctx, { userId: args.userId, since: hourAgo }) : undefined,
-    needUserDaily ? aggregateForBudget(ctx, { userId: args.userId, since: dayAgo }) : undefined,
+    // Per-user caps count the user's usage in this tenant only (no tenant: all of it).
+    needUserHourly
+      ? aggregateForBudget(ctx, { userId: args.userId, tenantId: args.tenantId, since: hourAgo })
+      : undefined,
+    needUserDaily
+      ? aggregateForBudget(ctx, { userId: args.userId, tenantId: args.tenantId, since: dayAgo })
+      : undefined,
     needTenantDaily && args.tenantId
       ? aggregateForBudget(ctx, { tenantId: args.tenantId, since: dayAgo })
       : undefined,

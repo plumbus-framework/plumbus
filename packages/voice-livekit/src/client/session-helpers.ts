@@ -9,6 +9,11 @@ export const CLIENT_AGENT_AUDIO_FORMAT = {
 
 export const DEFAULT_AGENT_AUDIO_TRACK_NAME = 'agent-voice';
 
+/** Identity `joinVoiceRoomSession()` joins with; set by server-minted tokens only. */
+export function roomWorkerAgentIdentity(voiceName: string): string {
+  return `voice-agent:${voiceName}`;
+}
+
 const VOICE_EVENT_TYPES = new Set<VoiceEvent['type']>([
   'session.hello',
   'session.ready',
@@ -88,4 +93,25 @@ export function isAgentAudioPublication(
   agentTrackName: string,
 ): boolean {
   return publication.trackName === agentTrackName;
+}
+
+/**
+ * Whether a remote participant may deliver agent events and audio to the browser.
+ * With `agentIdentity` set, only that identity qualifies. Otherwise a LiveKit agent
+ * participant (agent kind / agent permission) or the room worker identity for
+ * `voiceName` qualifies. A missing participant never qualifies.
+ */
+export function isAgentParticipant(
+  participant:
+    | { identity?: string; isAgent?: boolean; permissions?: { agent?: boolean } }
+    | undefined,
+  expected: { voiceName: string; agentIdentity?: string },
+): boolean {
+  if (!participant) return false;
+  if (expected.agentIdentity) return participant.identity === expected.agentIdentity;
+  return (
+    participant.isAgent === true ||
+    participant.permissions?.agent === true ||
+    participant.identity === roomWorkerAgentIdentity(expected.voiceName)
+  );
 }

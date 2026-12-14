@@ -220,7 +220,7 @@ Before a stored result is returned, `registerApiRoutes()` runs the capability's 
 
 ### Payload hashing
 
-The request input is stored as a SHA-256 hash of its canonical JSON (sorted object keys at every nesting level), so equivalent objects produce the same hash regardless of key order. Dates, bigints, Maps and Sets are tagged so they count — see [Idempotency](../core-concepts/idempotency.md#how-a-keyed-call-runs). Earlier releases stored the canonical JSON itself.
+The request input is stored as a SHA-256 hash of its canonical JSON (sorted object keys at every nesting level), so equivalent objects produce the same hash regardless of key order. Dates, bigints, Maps and Sets are tagged so they count — see [Idempotency](../core-concepts/idempotency.md#how-a-keyed-call-runs). Earlier releases stored the canonical JSON itself. The core `/api` convention routes fingerprint with `hashPayload`: plain JSON as sorted-key JSON, a `bigint` as `<digits>n` (so distinct bigints never share a fingerprint), a `Date` as its ISO string.
 
 ### Store and TTL
 

@@ -456,6 +456,7 @@ const subscriptionChange = z.object({
     applicationFeePercent: z.number().nullable(),
     livemode: z.boolean(),
   }),
+  checkoutId: z.string().nullable().optional(),
 });
 
 const invoiceChange = z.object({
@@ -601,6 +602,7 @@ export function serializeChange(change: ProviderStateChange): SerializedStateCha
         kind: 'subscription',
         accountId: change.accountId,
         subscription: serializeSubscription(change.subscription),
+        ...(change.checkoutId !== undefined ? { checkoutId: change.checkoutId } : {}),
       };
     case 'invoice':
       return {

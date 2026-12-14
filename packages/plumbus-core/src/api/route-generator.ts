@@ -9,7 +9,7 @@ import {
   GENERIC_INTERNAL_MESSAGE,
   unknownErrorToSsePayload,
 } from '../errors/http.js';
-import { isPlumbusError, UnauthorizedError } from '../errors/index.js';
+import { isPlumbusError, PlumbusError, UnauthorizedError } from '../errors/index.js';
 import type { EventQueue } from '../events/queue.js';
 import { accessDenialError, evaluateAccess } from '../execution/authorization.js';
 import { getCanonicalCapabilityName } from '../execution/canonical-name.js';
@@ -18,7 +18,11 @@ import {
   capabilityExecutionDetails,
   fireCapabilityErrorHook,
 } from '../execution/capability-error-hook.js';
-import { authorizeCapability, executeCapability } from '../execution/capability-executor.js';
+import {
+  authorizeCapability,
+  type CapabilityResult,
+  executeCapability,
+} from '../execution/capability-executor.js';
 import type { ContextDependencies } from '../execution/context-factory.js';
 import { createExecutionContext } from '../execution/context-factory.js';
 import { dispatchQueuedJob } from '../jobs/dispatch.js';
@@ -26,6 +30,7 @@ import { JobExecutionSource } from '../jobs/schema.js';
 import { startTelemetrySpan, validatedTraceparent } from '../observability/index.js';
 import { zodInnerType, zodObjectShape, zodTypeName } from '../schema/zod-introspection.js';
 import type { CapabilityContract } from '../types/capability.js';
+import { ErrorCode } from '../types/enums.js';
 import type { ExecutionContext } from '../types/context.js';
 import { safeParseBounded } from '../validation/bounded-parse.js';
 import { authenticationFailureToHttp, buildAuthenticationRequest } from './authentication-http.js';
@@ -173,6 +178,14 @@ export interface RouteGeneratorConfig {
    * the upstream async iterator if the client disconnects mid-stream.
    */
   abortOnDisconnect?: boolean;
+  /**
+   * What `registerAllRoutes` does with an `action` or `job` capability that declares
+   * `api.method: 'GET'`. Cookie CSRF protection covers only POST/PUT/PATCH/DELETE, so a
+   * cross-site link or image can trigger such a route with the visitor's session cookie.
+   * `false` (the default): the routes are registered and a warning names them. `true`:
+   * registration throws a `validation` `PlumbusError` (`reason: 'action-over-get'`) naming them.
+   */
+  rejectActionsOverGet?: boolean;
 }
 
 /**
@@ -346,7 +359,26 @@ export function registerCapabilityRoute(
     }
 
     // 4. Execute capability (jobs dispatched async via queue if available)
-    if (capability.kind === 'job' && config.jobQueue) {
+    const jobQueue = capability.kind === 'job' ? config.jobQueue : undefined;
+    // Queues the job and answers with its id: run directly below, or inside the idempotency
+    // claim (4b) when the job declares `api.idempotency.required`, so a retry with the same key
+    // replays the first job id instead of queueing the job again.
+    const dispatchJob = async (
+      queue: NonNullable<typeof jobQueue>,
+      jobInput: Record<string, unknown>,
+    ): Promise<CapabilityResult<{ jobId: string; status: 'accepted' }>> => {
+      const jobId = await dispatchQueuedJob({
+        traceparent: ctx.__runtime?.traceparent,
+        db: requestDb,
+        jobQueue: queue,
+        capability,
+        input: jobInput,
+        auth: ctx.auth,
+        source: JobExecutionSource.Http,
+      });
+      return { success: true, data: { jobId, status: 'accepted' } };
+    };
+    if (jobQueue) {
       const authz = evaluateAccess(capability.access, ctx.auth);
       if (!authz.allowed) {
         const err = accessDenialError(authz, { capability: canonicalName });
@@ -359,27 +391,25 @@ export function registerCapabilityRoute(
         const { statusCode, body } = httpRefusal(err, ids.exposed);
         return reply.status(statusCode).send(body);
       }
-      const jobId = await dispatchQueuedJob({
-        traceparent: ctx.__runtime?.traceparent,
-        db: requestDb,
-        jobQueue: config.jobQueue,
-        capability,
-        input: parsed.data as Record<string, unknown>,
-        auth: ctx.auth,
-        source: JobExecutionSource.Http,
-      });
-      reply.status(202).send({ data: { jobId, status: 'accepted' } });
-      return;
+      if (capability.api?.idempotency?.required !== true) {
+        const dispatched = await dispatchJob(jobQueue, parsed.data as Record<string, unknown>);
+        if (dispatched.success) reply.status(202).send({ data: dispatched.data });
+        return;
+      }
     }
+    // A queued job answers 202 (accepted), first time and on replay; everything else 200.
+    const successStatus = jobQueue ? 202 : 200;
 
     // 4b. Declared idempotency (`api.idempotency.required`): the key is demanded, and the
     // outcome of one execution is what every later request with that key receives.
     const idempotency = capability.api?.idempotency;
     // A caller the capability refuses is answered by the executor as always (403, audited)
     // before any header is looked at, so authorization never leaks behind a validation answer.
+    // A query served as GET reads and is not claimed; an action or job declared GET still
+    // writes, so its declared idempotency applies whatever the method.
     const idempotencyApplies =
       idempotency?.required === true &&
-      method !== 'GET' &&
+      (method !== 'GET' || capability.kind !== 'query') &&
       evaluateAccess(capability.access, ctx.auth).allowed;
     if (idempotencyApplies && idempotency) {
       // A key is claimed per principal (`operation:tenant:user:key`). Callers without a user id
@@ -493,7 +523,7 @@ export function registerCapabilityRoute(
               reply.status(failure.statusCode).send(failure.body);
               return;
             }
-            reply.status(200).send({ data: result });
+            reply.status(successStatus).send({ data: result });
           } catch (error) {
             const failure = dependencyResolutionToHttp(error, requestId);
             reply.status(failure.statusCode).send(failure.body);
@@ -506,7 +536,10 @@ export function registerCapabilityRoute(
           payloadHash,
           principal,
           options: storeOptions,
-          execute: (executeOptions) => executeCapability(capability, ctx, input, executeOptions),
+          execute: (executeOptions) =>
+            jobQueue
+              ? dispatchJob(jobQueue, parsed.data as Record<string, unknown>)
+              : executeCapability(capability, ctx, input, executeOptions),
         });
         if (outcome.kind === 'replay') {
           await replay(outcome.result, outcome.waited);
@@ -548,7 +581,7 @@ export function registerCapabilityRoute(
 
         const claimed = outcome.result;
         if (claimed.success) {
-          reply.status(200).send({ data: claimed.data });
+          reply.status(successStatus).send({ data: claimed.data });
           return;
         }
         const httpError = httpRefusal(claimed.error, ids.exposed);
@@ -699,15 +732,49 @@ async function challengeUnauthorized(
 
 /**
  * Register routes for multiple capabilities at once.
+ *
+ * An `action` or `job` capability declared `api.method: 'GET'` is named in a warning, or
+ * refused before any route is registered under `config.rejectActionsOverGet`.
  */
 export function registerAllRoutes(
   app: FastifyInstance,
   capabilities: CapabilityContract[],
   config: RouteGeneratorConfig,
 ): void {
+  checkActionsOverGet(app, capabilities, config.rejectActionsOverGet === true);
   for (const cap of capabilities) {
     registerCapabilityRoute(app, cap, config);
   }
+}
+
+function checkActionsOverGet(
+  app: FastifyInstance,
+  capabilities: CapabilityContract[],
+  reject: boolean,
+): void {
+  const names = capabilities
+    .filter(
+      (cap) => (cap.kind === 'action' || cap.kind === 'job') && capabilityHttpMethod(cap) === 'GET',
+    )
+    .map(
+      (cap) =>
+        `GET /api/${cap.domain}/${toKebabCase(cap.name)} (${getCanonicalCapabilityName(cap)})`,
+    );
+  if (names.length === 0) return;
+  if (reject) {
+    throw new PlumbusError(
+      ErrorCode.Validation,
+      `Action and job capabilities must not be exposed via GET (rejectActionsOverGet): ${names.join('; ')}`,
+      { reason: 'action-over-get', routes: names },
+    );
+  }
+  app.log.warn(
+    { routes: names },
+    '[plumbus] Action or job capabilities are exposed via GET (rejectActionsOverGet: false). ' +
+      'Cookie CSRF protection only covers POST/PUT/PATCH/DELETE, so a cross-site link or image ' +
+      "can trigger them with the visitor's session cookie. Expose them with POST/PATCH/PUT/DELETE " +
+      'and set `rejectActionsOverGet: true`.',
+  );
 }
 
 export interface StreamingRouteOptions {

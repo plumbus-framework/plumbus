@@ -115,9 +115,10 @@ function defaultWriteFailureReport(failure: AuditWriteFailure): void {
     {
       attempts: failure.attempts,
       error: failure.error instanceof Error ? failure.error.message : String(failure.error),
-      records: failure.final
-        ? failure.events
-        : failure.events.map((event) => ({ id: event.id, action: event.action })),
+      // Only ids and actions: a record's metadata, actor and tenant never reach the log, on an
+      // interim failure or the final one. The full records are on `failure.events` for an
+      // `onWriteFailure` hook that keeps them somewhere protected.
+      records: failure.events.map((event) => ({ id: event.id, action: event.action })),
     },
   );
 }

@@ -4,7 +4,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { executeCapability } from '@plumbus/core';
-import type { TestContextOptions } from '@plumbus/core/testing';
+import type { MockAuditService, TestContextOptions } from '@plumbus/core/testing';
 import { describe, expect, it, vi } from 'vitest';
 import { serializeChange } from '../capabilities/schemas.js';
 import { PaymentEventName } from '../events/index.js';
@@ -135,13 +135,95 @@ describe('webhook processing', () => {
     expect(await env.row()).toMatchObject({ status: 'open' });
     expect(env.emitted(PaymentEventName.ChargePaid)).toHaveLength(0);
 
-    // The page for the charge's own amount is applied.
+    // The page for the charge's own amount is applied once the creating call binds it.
     env.fake.payCharge(env.providerCharge.id);
+    await env.data.PaymentCharge.update(env.charge.id, {
+      providerChargeId: env.providerCharge.id,
+    });
     await env.deliver('charge', env.providerCharge.id);
     expect(await env.row()).toMatchObject({
       status: 'paid',
       providerChargeId: env.providerCharge.id,
     });
+  });
+
+  it("defers a seller's same-amount session while the charge awaits its page, and never applies it", async () => {
+    const env = await openCharge({ platformFee: { percent: 10 } });
+    expect(await env.row()).toMatchObject({ platformFeeAmount: 200 });
+    await env.data.PaymentCharge.update(env.charge.id, {
+      providerChargeId: `pending:${env.charge.id}`,
+    });
+    // The seller races the creating call with a session of their own: same amount and
+    // currency, our charge id as its reference, and no platform fee.
+    env.fake.charges.set('cs_substitute', {
+      ...env.providerCharge,
+      id: 'cs_substitute',
+      platformFeeAmount: 0,
+      status: 'paid',
+      paymentId: 'pi_substitute',
+      paidAt: new Date(),
+      url: null,
+    });
+    const delivery = env.fake.event('charge', 'cs_substitute', { eventId: 'evt_substitute' });
+    await expect(deliverTestWebhook(env.payments, env.ctx, delivery)).rejects.toMatchObject({
+      metadata: { reason: 'payments_charge_pending', retryable: true },
+    });
+    expect(await env.row()).toMatchObject({
+      status: 'open',
+      providerChargeId: `pending:${env.charge.id}`,
+      platformFeeAmount: 200,
+      paidAt: null,
+    });
+    expect(env.emitted(PaymentEventName.ChargePaid)).toHaveLength(0);
+
+    // The creating call binds the charge's own page; the retried event no longer matches.
+    await env.data.PaymentCharge.update(env.charge.id, {
+      providerChargeId: env.providerCharge.id,
+    });
+    const retried = await deliverTestWebhook(env.payments, env.ctx, delivery);
+    expect(retried.processed).toMatchObject({ status: 'processed' });
+    expect(await env.row()).toMatchObject({
+      status: 'open',
+      providerChargeId: env.providerCharge.id,
+      platformFeeAmount: 200,
+    });
+    expect(env.emitted(PaymentEventName.ChargePaid)).toHaveLength(0);
+
+    // The charge's own page still completes, with the fee the app set.
+    env.fake.payCharge(env.providerCharge.id);
+    await env.deliver('charge', env.providerCharge.id);
+    expect(await env.row()).toMatchObject({ status: 'paid', platformFeeAmount: 200 });
+    expect(env.emitted(PaymentEventName.ChargePaid)).toEqual([
+      expect.objectContaining({ chargeId: env.charge.id, platformFeeAmount: 200 }),
+    ]);
+  });
+
+  it('does not mark a charge paid when its own payment reports another platform fee', async () => {
+    const env = await openCharge({ platformFee: { percent: 10 } });
+    env.fake.payCharge(env.providerCharge.id);
+    env.providerCharge.platformFeeAmount = 0;
+    const audit = env.ctx.audit as MockAuditService;
+    audit.clear();
+    await env.deliver('charge', env.providerCharge.id);
+
+    expect(await env.row()).toMatchObject({ status: 'open', platformFeeAmount: 200 });
+    expect(env.emitted(PaymentEventName.ChargePaid)).toHaveLength(0);
+    expect(audit.records).toContainEqual({
+      eventType: 'payments.charge.provider_mismatch',
+      metadata: {
+        chargeId: env.charge.id,
+        providerChargeId: env.providerCharge.id,
+        providerAccountId: env.accountId,
+        expectedPlatformFeeAmount: 200,
+        providerPlatformFeeAmount: 0,
+      },
+    });
+
+    // With the fee the app set, the same payment is applied.
+    env.providerCharge.platformFeeAmount = 200;
+    await env.deliver('charge', env.providerCharge.id);
+    expect(await env.row()).toMatchObject({ status: 'paid', platformFeeAmount: 200 });
+    expect(env.emitted(PaymentEventName.ChargePaid)).toHaveLength(1);
   });
 
   it('ignores a provider payment that carries our charge id but is not its page', async () => {

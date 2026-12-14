@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.0-beta.2 — 2026-12-14 — subscription checkout binding
+
+Peer ranges unchanged. No migration.
+
+- Subscription changes report `checkoutId` (the Checkout Session id from `checkout.session.*`, `null` from `customer.subscription.*` and `invoice.*`), which `@plumbus/payments` 0.4.0-beta.4 uses to bind a pending subscription only through its own checkout page. Older `@plumbus/payments` ignores the field.
 
 ## 0.4.0-beta.1 — 2026-12-14 — main 0.3.1–0.3.2 merge
 

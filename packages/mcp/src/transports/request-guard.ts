@@ -139,6 +139,12 @@ function isLoopbackIp(ip: string): boolean {
   return ip === '[::1]' || (isIPv4(ip) && ip.startsWith('127.'));
 }
 
+/** Whether a listening socket address (e.g. `server.address().address`) is a loopback address. */
+export function isLoopbackListenAddress(address: string | undefined): boolean {
+  const ip = canonicalIp(address);
+  return ip !== undefined && isLoopbackIp(ip);
+}
+
 const hostEntry = z
   .string()
   .refine(
@@ -178,9 +184,10 @@ export const mcpRequestGuardOptionsSchema = z
 /**
  * Feature marker for callers (the `plumbus` CLI) that must know the installed runtime
  * enforces this guard and the `allowedHosts` / `allowedOrigins` / `maxSessionsPerPrincipal`
- * options (and reads their `PLUMBUS_MCP_*` environment variables).
+ * options (and reads their `PLUMBUS_MCP_*` environment variables). `3` adds
+ * `filterAnonymousDiscovery`.
  */
-export const MCP_REQUEST_GUARD_VERSION = 2;
+export const MCP_REQUEST_GUARD_VERSION = 3;
 
 /** Message for a Host refused because it was not recognized and no `allowedHosts` match. */
 export const MCP_HOST_NOT_CONFIGURED_MESSAGE =

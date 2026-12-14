@@ -332,8 +332,9 @@ describe('createChatConversationStore', () => {
     await chatPendingActionRepo(ctx).create(pendingRow(session.id));
     const store = createChatConversationStore(ctx);
     const now = new Date().toISOString();
-    const owner = { userId: 'owner', roles: [], scopes: [], provider: 'test' };
-    const stranger = { userId: 'stranger', roles: [], scopes: [], provider: 'test' };
+    const tenantId = ctx.auth.tenantId;
+    const owner = { userId: 'owner', tenantId, roles: [], scopes: [], provider: 'test' };
+    const stranger = { userId: 'stranger', tenantId, roles: [], scopes: [], provider: 'test' };
 
     // Owner + chat match: the live pending is reported.
     expect(await store.inspectSession(session.id, now, { owner, chatName: 'help' })).toMatchObject({
@@ -354,5 +355,63 @@ describe('createChatConversationStore', () => {
         chatName: 'help',
       }),
     ).toEqual({ pending: 'none' });
+  });
+
+  it('refuses a pending action to the same user in another tenant (claim, peek, reject, inspect)', async () => {
+    // The test repositories do not filter by tenant — like a tenantScoped: false chat.
+    const ctx = createTestContext({ auth: { userId: 'u1', tenantId: 'tenant-a' } });
+    const session = await createSession(ctx, {
+      chatName: 'help',
+      userId: 'u1',
+      audience: 'user',
+      locale: 'en',
+    });
+    expect(session.tenantId).toBe('tenant-a');
+    const pending = pendingRow(session.id);
+    await chatPendingActionRepo(ctx).create(pending);
+    const store = createChatConversationStore(ctx);
+    const now = new Date().toISOString();
+    const inA = { userId: 'u1', tenantId: 'tenant-a', roles: [], scopes: [], provider: 'test' };
+    const inB = { ...inA, tenantId: 'tenant-b' };
+    const noTenant = { userId: 'u1', roles: [], scopes: [], provider: 'test' };
+
+    for (const owner of [inB, noTenant]) {
+      expect(await store.inspectSession(session.id, now, { owner, chatName: 'help' })).toEqual({
+        pending: 'none',
+      });
+      expect(
+        await store.peekPending({ actionId: pending.id, owner, chatName: 'help', now }),
+      ).toEqual({ found: false, reason: 'wrong_owner' });
+      const claim = await store.claimPending({
+        actionId: pending.id,
+        owner,
+        chatName: 'help',
+        inputSchemaHash: 'hash-a',
+        toolBindingHash: 'bind-a',
+        attemptId: 'attempt-x',
+        now,
+      });
+      expect(claim.outcome).toBe('not_found');
+      const rejected = await store.rejectPending({
+        actionId: pending.id,
+        owner,
+        chatName: 'help',
+        now,
+      });
+      expect(rejected.outcome).toBe('not_found');
+    }
+    expect((await chatPendingActionRepo(ctx).findById(pending.id))?.status).toBe('pending');
+
+    // The owning tenant claims it.
+    const claim = await store.claimPending({
+      actionId: pending.id,
+      owner: inA,
+      chatName: 'help',
+      inputSchemaHash: 'hash-a',
+      toolBindingHash: 'bind-a',
+      attemptId: 'attempt-a',
+      now,
+    });
+    expect(claim.outcome).toBe('claimed');
   });
 });

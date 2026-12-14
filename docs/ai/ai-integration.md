@@ -783,6 +783,10 @@ try {
 }
 ```
 
+### Streamed Answer Line Limit
+
+The OpenAI-compatible and Anthropic adapters read a streamed answer line by line. A stream that sends more than 32 MiB (`MAX_SSE_PENDING_LINE_BYTES`, counted in bytes) without ending a line fails at that point, instead of growing in memory until the request's timeout: the adapter cancels the stream and `streamGenerate` throws a `ProviderAPIError` with `retryable: false`, no `statusCode`, and a message such as `Anthropic API stream sent more than 33554432 bytes without ending a line`, after the deltas already yielded. One event is one line, and real provider events, the Responses API's `response.completed` with the whole response in it included, stay far below the limit. The ledger row is a failed call with `cost: null` and an `estimatedCost`, as for a stream cut off by its timeout.
+
 ### Single Provider (Legacy)
 
 For single-provider setups, use `singleProviderConfig()`:
@@ -1074,7 +1078,7 @@ A failed call is charged by what it can have cost, and one failure never stops t
 | Failure | Ledger row | What the dollar budget counts |
 | --- | --- | --- |
 | Never reached the provider: DNS failure (`ENOTFOUND`, `EAI_AGAIN`), refused or timed-out connect (`ECONNREFUSED`, undici's `Connect Timeout Error`), TLS handshake failure, a signal aborted before the call, a budget or concurrency refusal of a retry attempt (a refusal before the first attempt leaves no row). Applies to `streamGenerate` too, where the built-in adapters report these as an opening `error` event | `cost: 0` | nothing |
-| Turned away by the provider with a 4xx (bad key, rate limit, invalid or oversized request). 408 and 424 are not included: they can follow work the model already did (Bedrock's model timeout and model error) | `cost: 0` | nothing |
+| Turned away by the provider with a 4xx (bad key, rate limit, invalid or oversized request), or answered with a redirect the adapter did not follow (3xx; see Provider credentials and redirects under [Security Controls](#security-controls)). 408 and 424 are not included: they can follow work the model already did (Bedrock's model timeout and model error) | `cost: 0` | nothing |
 | Usage never came back (the connection dropped after the request was sent, a read timeout or the request's own [timeout](#request-timeouts), a 5xx, a 408 or 424, an unrecognised error), or a stream was cut off before its `done` event | `cost: null`, `estimatedCost` | the estimate: the request's input estimate plus its `maxTokens` (4,096 when the request sets none) at the model's catalog price — never less than the usage or cost a cut-off stream had already reported (Anthropic reports input at the start, output only at the end) — plus the known cost of any attempts the provider did answer |
 | Provider answered (validation failure, refusal, truncation) | `cost` from the reported usage | that cost |
 
@@ -1211,7 +1215,7 @@ Cost records (`AICostRecord`) include:
 - `cost` (USD) and `latencyMs`
 - `timestamp`, `tenantId`, `actor`
 - `estimatedCost?` — set only while `cost` is `null` on a failed call whose usage never came back (or whose stream was cut off): what dollar budgets charge for it (see [Failed calls and unknown cost](#failed-calls-and-unknown-cost)). Not a billed amount.
-- `status` — `"success" | "failed" | "refused" | "incomplete"`. Failed rows still represent real provider-side spend and count toward `dailyCostLimit`; a call that never reached the provider, or that it turned away with a 4xx other than 408/424, is recorded at `cost: 0`. Defaults to `"success"` for records created without an explicit status.
+- `status` — `"success" | "failed" | "refused" | "incomplete"`. Failed rows still represent real provider-side spend and count toward `dailyCostLimit`; a call that never reached the provider, or that it turned away with a 4xx other than 408/424 or a redirect that was not followed, is recorded at `cost: 0`. Defaults to `"success"` for records created without an explicit status.
 - `errorMessage` — short description when `status !== "success"`
 - `fallbackUsed?: boolean` — set when a streaming `generate` call fell back to a non-streaming retry after the streamed text failed JSON/schema validation. Both attempts are billed; this flag is the duplicate-billing signal.
 
@@ -1461,6 +1465,8 @@ Each AI invocation records:
 | Auto-wiring | When `aiProviders.security` is set, bootstraps merge the entity registry into `buildAISecurityConfig()` — omit `security` to leave scanning off |
 | Model restriction | Prompts specify allowed models |
 | Budget enforcement | Daily cost limits prevent runaway spending |
+
+**Provider credentials and redirects.** The OpenAI-compatible adapter sends its key as `Authorization`, which Node's `fetch` drops when a redirect leaves the origin. Anthropic takes its key in the custom `x-api-key` header, which `fetch` would re-send to any host a redirect names, so every Anthropic request (`complete`, `stream`, `listModels`, and the Anthropic usage client from `createUsageAPIClient`) handles redirects itself: it follows one only when it stays on the same origin and can be re-sent unchanged (a `307`/`308`, or any redirect of a `GET`), at most 20 in a row. Any other redirect, including every redirect to another origin, is not followed and the key goes nowhere else: `complete` fails with a non-retryable `ProviderAPIError` carrying the `3xx` `statusCode`, `stream` ends with an `error` event, `listModels` returns an empty list, and the usage client throws `UsageAPIError`. A redirect that is not followed ran no completion, so the cost ledger records the failed call at `cost: 0`.
 
 There is **no** separate `ai:generate` OAuth scope check in the AI runtime — access control for capabilities that call `ctx.ai.*` is enforced by each capability's `access` policy before the handler runs.
 

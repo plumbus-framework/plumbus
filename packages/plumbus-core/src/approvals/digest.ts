@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { PlumbusError } from '../errors/index.js';
+import { ErrorCode } from '../types/enums.js';
 
 const HASH_FLUSH_THRESHOLD = 4096;
 
@@ -28,6 +30,11 @@ function createBufferedSha256(): BufferedSha256 {
   };
 }
 
+function isPlainObject(value: object): boolean {
+  const proto = Object.getPrototypeOf(value);
+  return proto === null || proto === Object.prototype;
+}
+
 function writeCanonical(out: BufferedSha256, value: unknown): void {
   if (value === null) {
     out.write('null');
@@ -46,6 +53,13 @@ function writeCanonical(out: BufferedSha256, value: unknown): void {
     out.write(value ? 'true' : 'false');
     return;
   }
+  // A bigint and a Date are written as tokens no JSON value can produce (`<digits>n`,
+  // `Date(<epoch ms>)`), so they neither collide with each other nor with any plain JSON input,
+  // whose digest is unchanged.
+  if (type === 'bigint') {
+    out.write(`${String(value)}n`);
+    return;
+  }
   if (type !== 'object') {
     out.write('null');
     return;
@@ -59,8 +73,37 @@ function writeCanonical(out: BufferedSha256, value: unknown): void {
     out.write(']');
     return;
   }
+  if (value instanceof Date) {
+    out.write(`Date(${String(value.getTime())})`);
+    return;
+  }
+  // `Map` and `Set` keep their state outside own enumerable properties, so they are written as
+  // tagged tokens (`Map([[k,v],…])`, `Set([…])`, insertion order) instead of collapsing to `{}`.
+  if (value instanceof Map || value instanceof Set) {
+    out.write(value instanceof Map ? 'Map(' : 'Set(');
+    writeCanonical(out, value instanceof Map ? [...value.entries()] : [...value.values()]);
+    out.write(')');
+    return;
+  }
   const record = value as Record<string, unknown>;
   const keys = Object.keys(record);
+  if (keys.length === 0 && !isPlainObject(record)) {
+    // Other class instances whose state lives outside own enumerable properties (`URL`,
+    // `RegExp`, a boxed primitive, …) are written as `<Constructor>(<JSON of String(value)>)`.
+    const text = String(record);
+    const name = record.constructor?.name ?? 'Object';
+    if (!/^\[object [^\]]*\]$/.test(text)) {
+      out.write(`${name}(${JSON.stringify(text)})`);
+      return;
+    }
+    // A value with no readable state would otherwise digest the same as every other such
+    // value, so it is refused instead of collapsed.
+    throw new PlumbusError(
+      ErrorCode.Validation,
+      'Approval input contains a value that cannot be digested',
+      { reason: 'unsupported-approval-input', type: record.constructor?.name ?? 'object' },
+    );
+  }
   if (keys.length > 1) keys.sort();
   out.write('{');
   let wrote = false;
@@ -77,7 +120,16 @@ function writeCanonical(out: BufferedSha256, value: unknown): void {
   out.write('}');
 }
 
-/** SHA-256 of canonical JSON. Approval bindings use this as the input digest. */
+/**
+ * SHA-256 of canonical JSON. Approval bindings use this as the input digest.
+ *
+ * Plain JSON values digest as sorted-key JSON. A `bigint` digests as `<digits>n` and a `Date`
+ * as `Date(<epoch ms>)`, a `Map`/`Set` as `Map([…])`/`Set([…])`, and another non-plain object with
+ * no own enumerable properties (`URL`, `RegExp`, boxed primitives) as `<Constructor>("<String()>")`,
+ * so distinct values never share a digest. A value with no readable state at all (its `String()`
+ * is `[object …]`) throws a `validation` `PlumbusError` (`reason: 'unsupported-approval-input'`)
+ * rather than digesting as `{}`.
+ */
 export function digestApprovalInput(input: unknown): string {
   const out = createBufferedSha256();
   writeCanonical(out, input);

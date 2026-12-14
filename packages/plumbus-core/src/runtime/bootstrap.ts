@@ -278,6 +278,7 @@ export type ServerExtensions = Pick<
   | 'authenticationRuntime'
   | 'bodyLimit'
   | 'requestIds'
+  | 'rejectActionsOverGet'
   | 'dataPlaneResolver'
   | 'untenantedDataPlane'
   | 'resolveTenantRef'

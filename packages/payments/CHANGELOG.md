@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0-beta.4 — 2026-12-14 — security fixes
+
+Peer ranges unchanged. No migration. The provider `subscription` change gains an optional `checkoutId`.
+
+- **Pending charges:** a seller-account object no longer binds a charge row that still holds a `pending:` id; processing is deferred (`payments_charge_pending`, retryable) until `createCharge` stores the exact provider id. A provider fee that differs from the row's is skipped and audited (`payments.charge.provider_mismatch`).
+- **Pending subscriptions:** a seller-account subscription binds its pending row only through the row's own checkout page (`payments_subscription_pending` otherwise); a fee-percent mismatch is skipped and audited (`payments.subscription.provider_mismatch`).
 
 ## 0.4.0-beta.3 — 2026-12-14 — main 0.3.1–0.3.2 merge and webhook hot-path optimizations
 

@@ -6,6 +6,38 @@ The 0.8 numbers now belong to the stable **stabilization family** published from
 
 Core 0.9.0-beta.0 contains everything in the 0.8.0-beta.N line plus every stable change merged from `main`: the core 0.8.0 stabilization (PLB-01 to PLB-10), core 0.8.1, auth 0.3.1 and the Vitest 5.0.4 toolchain. See [Included in v0.9.0-beta.0](#included-in-v090-beta0).
 
+## v0.9.0-beta.25 (2026-12-14): security fixes
+
+Prepared for repository release `v0.9.0-beta.25` under npm dist-tag `plumbus-next`. Seven packages advance: `@plumbus/core` **0.9.0-beta.22 → 0.9.0-beta.23**, `@plumbus/mcp` **0.8.0-beta.3 → 0.8.0-beta.4**, `@plumbus/chat` **0.4.0-beta.9 → 0.4.0-beta.10**, `@plumbus/payments` **0.4.0-beta.3 → 0.4.0-beta.4**, `@plumbus/payments-stripe` **0.4.0-beta.1 → 0.4.0-beta.2**, `@plumbus/ui` **0.10.0-beta.8 → 0.10.0-beta.9** and `@plumbus/voice-livekit` **0.4.0-beta.4 → 0.4.0-beta.5**. Every other package stays. Peer ranges unchanged. No required migration; the behaviour changes below are what an upgrading app may notice.
+
+- **`@plumbus/core`:**
+  - An `action`/`job` declared `api.method: 'GET'` logs a startup warning (`rejectActionsOverGet: true` refuses it), and its `api.idempotency.required` now applies.
+  - A queued `job` with `api.idempotency.required` replays the first `202`/`jobId` for a retry with the same key.
+  - Approval digests and HTTP idempotency fingerprints keep `bigint` (and, for approvals, `Date`, `Map`, `Set`, `URL`, `RegExp`) values apart. Plain JSON is unchanged. Pending approvals whose input holds such a value must be requested again.
+  - A worker dead-letters a queued job whose stored tenant differs from the message's.
+  - The final audit-failure log names only record ids and actions.
+  - Anthropic credentials never follow a cross-origin redirect.
+  - Provider SSE lines are capped at 32 MiB.
+  - `plumbus mcp serve --filter-anonymous-discovery` is available.
+- **`@plumbus/mcp`:**
+  - Opt-in `filterAnonymousDiscovery` (`MCP_REQUEST_GUARD_VERSION` 3).
+  - The task path of `kind: 'job'` tools creates one task per idempotency key and returns it on retry.
+- **`@plumbus/chat`:**
+  - Sessions and pending actions are bound to the tenant.
+  - Per-user budgets and user cooldowns count per tenant.
+  - `streamDeltas` reparsing is bounded.
+- **`@plumbus/payments` / `@plumbus/payments-stripe`:**
+  - Seller-account webhooks no longer bind a pending charge or subscription that is not provably theirs; they are deferred and retried.
+  - A fee mismatch is skipped and audited.
+  - A direct charge's webhook that arrives before `createCharge` returns fails once and applies on retry.
+- **`@plumbus/ui`:** the generated `dedupeQueries` client never shares an in-flight GET across credentials.
+- **`@plumbus/voice-livekit`:**
+  - The agent worker processes only its bound participant.
+  - The browser accepts agent events and audio only from an agent participant. An agent with a custom identity and no agent grant needs `agentIdentity`.
+- **Dependencies and CI:**
+  - Hono resolves to 4.13.27 (five advisories fixed).
+  - The Protocol A CI job pins its actions to commit SHAs.
+
 ## v0.9.0-beta.24 (2026-12-14): main 0.8.8–0.8.10 merge (remote MCP, security & memory fixes) and framework performance pass
 
 Prepared for repository release `v0.9.0-beta.24` under npm dist-tag `plumbus-next`. Twenty packages advance (`@plumbus/core` **0.9.0-beta.21 → 0.9.0-beta.22**, `@plumbus/mcp` **0.8.0-beta.2 → 0.8.0-beta.3**, `@plumbus/api` **0.4.0-beta.7 → 0.4.0-beta.8**, `@plumbus/chat` **0.4.0-beta.8 → 0.4.0-beta.9**, `@plumbus/auth` **0.4.0-beta.2 → 0.4.0-beta.3**, `@plumbus/ui` **0.10.0-beta.7 → 0.10.0-beta.8**, `@plumbus/voice` **0.7.0-beta.3 → 0.7.0-beta.4**, `@plumbus/payments` **0.4.0-beta.2 → 0.4.0-beta.3**, `@plumbus/payments-stripe` **0.4.0-beta.0 → 0.4.0-beta.1**, `@plumbus/voice-livekit` **0.4.0-beta.3 → 0.4.0-beta.4**, `@plumbus/voice-soniox` **0.4.0-beta.2 → 0.4.0-beta.3**, and `ai-bedrock`, `ai-decision`, `auth-cognito`, `chat-ui`, `knowledge-base`, `voice-deepdub`, `voice-elevenlabs`, `voice-minimax`, `voice-openai` to **0.4.0-beta.2**). Peer floor raised: `@plumbus/mcp` `0.8.0-beta.3` and `@plumbus/api` `0.4.0-beta.8` now require `@plumbus/core` `>=0.9.0-beta.22 <0.10.0` (they import the idempotency and MCP tool-name helpers merged from core 0.8.8). No required migration unless opting into `@plumbus/auth` migration `0002` (`loginStartLimit`) or `@plumbus/mcp` `durableTaskSessionBinding`.
@@ -284,7 +316,9 @@ framework table (below).
   committed, no longer throws `Audit persistence failed` when it cannot be written. It is retried
   in the background with the same id (1 s, 5 s, 30 s, 2 min, 10 min) and reported each time —
   by default an error-level log line `[plumbus] audit record could not be written; retrying in
-  the background`, and `[plumbus] audit record lost …` with the record after the last retry.
+  the background`, and `[plumbus] audit record lost …` after the last retry. Both lines name only
+  each record's `id` and `action` — never its metadata, actor or tenant; an `onWriteFailure` hook
+  receives the full records as `failure.events`.
   Alert on that line, or pass `createAuditService({ onWriteFailure, retryDelaysMs })`. A row is
   lost only if the process dies before a retry lands. A held success record of a lazily opened
   transaction that never opened is written the same way. **Queries** keep writing their success

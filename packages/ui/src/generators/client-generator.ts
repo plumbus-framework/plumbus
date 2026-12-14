@@ -31,6 +31,8 @@ export interface ClientGeneratorConfig {
   /**
    * Share concurrent identical GET calls: while one is in flight, the same call (same
    * URL and headers, no AbortSignal) awaits it and gets its own copy of the result.
+   * Sharing is partitioned by the caller's credentials (bearer header, or the session's
+   * CSRF token), and a change of credentials drops the running requests from the share.
    * Default off.
    */
   dedupeQueries?: boolean;
@@ -165,18 +167,33 @@ ${exp}function unwrapEnvelope<T>(body: unknown): T {
   return body as T;
 }`;
 
+/**
+ * `identity` is an expression, evaluated on every shared call, that changes whenever the
+ * caller's credentials do: the bearer header, or (session transport) the session-bound CSRF
+ * token that `loadSession()` sets. It partitions the shared requests, so a call made after
+ * an account switch never joins a request sent as the previous account.
+ */
 const sharedQueryHelper = (
   exp: string,
+  identity: string,
 ) => `const inFlightQueries = new Map<string, Promise<unknown>>();
+let sharedQueriesIdentity: string | undefined;
 
-// Concurrent identical GET calls share one request; each caller gets its own copy.
+// Concurrent identical GET calls made as the same caller share one request; each caller
+// gets its own copy. A change of credentials drops every request sent with the old ones.
 ${exp}function sharedQuery<T>(key: string, run: () => Promise<T>): Promise<T> {
-  const running = inFlightQueries.get(key) as Promise<T> | undefined;
+  const identity = JSON.stringify(${identity});
+  if (identity !== sharedQueriesIdentity) {
+    inFlightQueries.clear();
+    sharedQueriesIdentity = identity;
+  }
+  const partitioned = \`\${identity} \${key}\`;
+  const running = inFlightQueries.get(partitioned) as Promise<T> | undefined;
   if (running) return running.then((value) => structuredClone(value));
   const request = run().finally(() => {
-    if (inFlightQueries.get(key) === request) inFlightQueries.delete(key);
+    if (inFlightQueries.get(partitioned) === request) inFlightQueries.delete(partitioned);
   });
-  inFlightQueries.set(key, request);
+  inFlightQueries.set(partitioned, request);
   return request;
 }
 
@@ -192,7 +209,8 @@ function generateClientFetchHelpers(
 ): string {
   const transport = config?.authTransport ?? 'session';
   const exp = exportHelpers ? 'export ' : '';
-  const shared = config?.dedupeQueries ? `\n\n${sharedQueryHelper(exp)}` : '';
+  const identity = transport === 'session' ? 'csrfHeaders("POST")' : 'getAuthHeaders()';
+  const shared = config?.dedupeQueries ? `\n\n${sharedQueryHelper(exp, identity)}` : '';
   if (transport === 'session') {
     return `import { csrfHeaders } from "${authImport}";
 

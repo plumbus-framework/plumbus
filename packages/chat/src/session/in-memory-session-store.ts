@@ -7,6 +7,7 @@ import type {
   CreateChatSessionArgs,
   GetOrCreateChatSessionArgs,
 } from './session-store.js';
+import { callerTenantId, sameChatTenant, sessionMatches } from './service.js';
 
 /**
  * Map-backed {@link ChatSessionStore} that never touches `ctx.data`.
@@ -19,8 +20,8 @@ import type {
  * 2. **A reference implementation** — the smallest correct adapter, showing the
  *    invariants documented on {@link ChatSessionStore}: `appendTurn` assigns the
  *    ordinal and advances `lastTurnAt`, blanks content when `persistContent` is
- *    false, and `getOrCreateSession` refuses a session owned by another user or
- *    created for another chat.
+ *    false, and `getOrCreateSession` refuses a session owned by another user,
+ *    stored under another tenant, or created for another chat.
  *
  * It is deliberately not concurrency-safe and holds everything in memory, so it
  * is not a production backend.
@@ -74,8 +75,8 @@ export function createInMemoryChatSessionStore(seed?: {
       const existing = sessions.get(args.sessionId);
       if (existing) {
         // Ownership: a guessed session id must not read another user's conversation,
-        // and a session belongs to the chat it was created for.
-        if (existing.userId !== args.userId || existing.chatName !== args.chatName) {
+        // and a session belongs to the tenant and chat it was created for.
+        if (!sessionMatches(existing, args)) {
           throw ctx.errors.notFound('Session not found', { sessionId: args.sessionId });
         }
         return existing;
@@ -89,7 +90,10 @@ export function createInMemoryChatSessionStore(seed?: {
       ctx: ExecutionContext,
       args: CreateChatSessionArgs,
     ): Promise<ChatSessionRow> {
-      const row = newSession(ctx, crypto.randomUUID(), args);
+      const row = newSession(ctx, crypto.randomUUID(), {
+        ...args,
+        tenantId: args.tenantId ?? callerTenantId(ctx),
+      });
       sessions.set(row.id, row);
       return row;
     },
@@ -156,9 +160,10 @@ export function createInMemoryChatSessionStore(seed?: {
       _ctx: ExecutionContext,
       userId: string,
       limit = 50,
+      tenantId?: string | null,
     ): Promise<Record<string, unknown>> {
       const recent = [...sessions.values()]
-        .filter((s) => s.userId === userId)
+        .filter((s) => s.userId === userId && (!tenantId || sameChatTenant(s.tenantId, tenantId)))
         .sort((a, b) => new Date(b.lastTurnAt).getTime() - new Date(a.lastTurnAt).getTime())
         .slice(0, limit)
         // Oldest → newest so later sessions win on key collision.

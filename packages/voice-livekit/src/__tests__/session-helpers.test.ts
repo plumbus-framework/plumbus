@@ -4,6 +4,7 @@ import {
   coerceVoiceEvent,
   float32SamplesToPcm16,
   isAgentAudioPublication,
+  isAgentParticipant,
   normalizeBrowserCapturedPcm16,
   parseLiveKitVoiceDataPayload,
   resolveAgentAudioTrackName,
@@ -40,6 +41,26 @@ describe('LiveKit client session helpers', () => {
   it('detects agent audio publications', () => {
     expect(isAgentAudioPublication({ trackName: 'agent-voice' }, 'agent-voice')).toBe(true);
     expect(isAgentAudioPublication({ trackName: 'mic' }, 'agent-voice')).toBe(false);
+  });
+
+  it('accepts agent participants and rejects others', () => {
+    const expected = { voiceName: 'assistant' };
+    expect(isAgentParticipant({ identity: 'agent-1', isAgent: true }, expected)).toBe(true);
+    expect(
+      isAgentParticipant({ identity: 'agent-1', permissions: { agent: true } }, expected),
+    ).toBe(true);
+    expect(isAgentParticipant({ identity: 'voice-agent:assistant' }, expected)).toBe(true);
+    expect(isAgentParticipant({ identity: 'voice-agent:other' }, expected)).toBe(false);
+    expect(isAgentParticipant({ identity: 'assistant:user-2', isAgent: false }, expected)).toBe(
+      false,
+    );
+    expect(isAgentParticipant(undefined, expected)).toBe(false);
+  });
+
+  it('accepts only the configured agent identity when one is set', () => {
+    const expected = { voiceName: 'assistant', agentIdentity: 'agent-pinned' };
+    expect(isAgentParticipant({ identity: 'agent-pinned' }, expected)).toBe(true);
+    expect(isAgentParticipant({ identity: 'agent-1', isAgent: true }, expected)).toBe(false);
   });
 
   it('normalizes captured pcm16 to the client agent format', () => {

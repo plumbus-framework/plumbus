@@ -776,6 +776,8 @@ describe('subscriptions', () => {
     const [started] = await event('checkout.session.completed', 'cs_sub', 'checkout.session');
     expect(started).toMatchObject({
       kind: 'subscription',
+      // The page that started it: only this read may bind a subscription awaiting its id.
+      checkoutId: 'cs_sub',
       subscription: {
         id: 'sub_1',
         reference: 'sub-local-1',
@@ -800,6 +802,7 @@ describe('subscriptions', () => {
 
     const renewal = await event('invoice.payment_failed', 'in_1', 'invoice');
     expect(renewal.map((c) => c.kind)).toEqual(['subscription', 'invoice']);
+    expect(renewal[0]).toMatchObject({ kind: 'subscription', checkoutId: null });
     expect(renewal[1]).toMatchObject({
       invoice: { subscriptionId: 'sub_1', attemptCount: 1, billingReason: 'subscription_cycle' },
     });

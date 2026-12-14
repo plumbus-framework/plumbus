@@ -78,6 +78,10 @@ export interface ChatBudgetAggregate {
  *   session id reads another user's conversation. The same applies when the
  *   session was created for a different `chatName`: a session is bound to its
  *   chat, and `runChatTurn` also refuses a returned row whose `chatName` differs.
+ *   Likewise for `tenantId`: a session stored under one tenant (or under none)
+ *   MUST NOT be returned to a caller in another tenant (missing, `null` and `''`
+ *   all mean "no tenant"); `runChatTurn` also refuses a returned row that
+ *   records a tenant id other than the caller's.
  *   Concurrent first turns racing the same id must converge on one row rather
  *   than creating two.
  * - **`listTurns` returns ascending ordinal order.** A `limit` keeps the NEWEST
@@ -85,7 +89,11 @@ export interface ChatBudgetAggregate {
  *   `history.includeLastTurns` reads the window through it.
  * - **`loadMergedUserBehavioralState` merges oldest → newest.** Later sessions
  *   win on key collision. Cooldowns declared with `scope: 'user'` are only
- *   enforceable across sessions if this reflects other sessions' state.
+ *   enforceable across sessions if this reflects other sessions' state. When
+ *   given a `tenantId`, it merges only the user's sessions in that tenant.
+ * - **`aggregateForBudget` ANDs its filters.** A query with both `userId` and
+ *   `tenantId` (a per-user cap in a tenant) counts only that user's turns in
+ *   sessions of that tenant, not the user's usage in other tenants.
  */
 export interface ChatSessionStore {
   /** Look up a session, inserting it with the caller-supplied identity on first turn. */
@@ -126,11 +134,17 @@ export interface ChatSessionStore {
     summaryTurnCount: number,
   ): Promise<void>;
 
-  /** Behavioral state merged across the user's recent sessions (oldest → newest). */
+  /**
+   * Behavioral state merged across the user's recent sessions (oldest → newest).
+   * `runChatTurn` passes the session's `tenantId`; when it is set, only the
+   * user's sessions in that tenant may contribute. Missing, `null` and `''` all
+   * mean "no tenant" and leave the merge unscoped.
+   */
   loadMergedUserBehavioralState(
     ctx: ExecutionContext,
     userId: string,
     limit?: number,
+    tenantId?: string | null,
   ): Promise<Record<string, unknown>>;
 
   /**
@@ -203,8 +217,12 @@ export const dbChatSessionStore: ChatSessionStore = Object.freeze({
     summaryTurnCount: number,
   ) => updateSessionSummary(ctx, sessionId, summaryText, summaryTurnCount),
 
-  loadMergedUserBehavioralState: (ctx: ExecutionContext, userId: string, limit?: number) =>
-    loadMergedUserBehavioralState(ctx, userId, limit),
+  loadMergedUserBehavioralState: (
+    ctx: ExecutionContext,
+    userId: string,
+    limit?: number,
+    tenantId?: string | null,
+  ) => loadMergedUserBehavioralState(ctx, userId, limit, tenantId),
 
   aggregateForBudget: (ctx: ExecutionContext, query: ChatBudgetAggregateQuery) =>
     aggregateForBudget(ctx, query),

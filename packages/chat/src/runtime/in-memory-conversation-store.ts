@@ -1,5 +1,6 @@
 import type { AuthContext } from '@plumbus/core';
 import type { ChatPendingActionV2 } from '../session/pending-action-v2.js';
+import { sameChatTenant } from '../session/service.js';
 import type {
   AcquireSessionMutationResult,
   ChatConversationStore,
@@ -14,10 +15,25 @@ import {
 interface MemSession {
   id: string;
   userId: string;
+  tenantId?: string;
   chatName: string;
   revision: number;
   leaseToken: string | null;
   leaseExpiresAt: number | null;
+}
+
+/** Session owned by this caller (user + tenant) and created for this chat? */
+function ownsMemSession(
+  s: MemSession | undefined,
+  owner: AuthContext,
+  chatName: string,
+): s is MemSession {
+  return (
+    !!s &&
+    s.userId === owner.userId &&
+    sameChatTenant(s.tenantId, owner.tenantId) &&
+    s.chatName === chatName
+  );
 }
 
 /**
@@ -26,7 +42,13 @@ interface MemSession {
  * CAS/revision semantics exactly.
  */
 export function createInMemoryChatConversationStore(seed: {
-  sessions: Array<{ id: string; userId: string; chatName: string; revision?: number }>;
+  sessions: Array<{
+    id: string;
+    userId: string;
+    chatName: string;
+    revision?: number;
+    tenantId?: string;
+  }>;
 }): ChatConversationStore & {
   __turns: Array<{ sessionId: string; ordinal: number; write: ChatTurnWrite }>;
   __pending: Map<string, ChatPendingActionV2>;
@@ -36,6 +58,7 @@ export function createInMemoryChatConversationStore(seed: {
     sessions.set(s.id, {
       id: s.id,
       userId: s.userId,
+      tenantId: s.tenantId,
       chatName: s.chatName,
       revision: s.revision ?? 0,
       leaseToken: null,
@@ -137,7 +160,7 @@ export function createInMemoryChatConversationStore(seed: {
       const row = pending.get(actionId);
       if (!row) return { outcome: 'not_found' };
       const s = sessions.get(row.sessionId);
-      if (!s || s.userId !== (owner as AuthContext).userId || s.chatName !== chatName) {
+      if (!ownsMemSession(s, owner, chatName)) {
         return { outcome: 'not_found' };
       }
       if (row.inputSchemaHash !== inputSchemaHash || row.toolBindingHash !== toolBindingHash) {
@@ -195,7 +218,7 @@ export function createInMemoryChatConversationStore(seed: {
     async inspectSession(sessionId, now, scope) {
       if (scope) {
         const owned = sessions.get(sessionId);
-        if (!owned || owned.userId !== scope.owner.userId || owned.chatName !== scope.chatName) {
+        if (!ownsMemSession(owned, scope.owner, scope.chatName)) {
           return { pending: 'none' };
         }
       }
@@ -229,7 +252,7 @@ export function createInMemoryChatConversationStore(seed: {
       const row = pending.get(actionId);
       if (!row) return { found: false, reason: 'not_found' };
       const s = sessions.get(row.sessionId);
-      if (!s || s.userId !== owner.userId || s.chatName !== chatName) {
+      if (!ownsMemSession(s, owner, chatName)) {
         return { found: false, reason: 'wrong_owner' };
       }
       if (new Date(row.expiresAt).getTime() <= new Date(now).getTime()) {
@@ -243,7 +266,7 @@ export function createInMemoryChatConversationStore(seed: {
       const row = pending.get(actionId);
       if (!row) return { outcome: 'not_found' };
       const s = sessions.get(row.sessionId);
-      if (!s || s.userId !== owner.userId || s.chatName !== chatName) {
+      if (!ownsMemSession(s, owner, chatName)) {
         return { outcome: 'not_found' };
       }
       if (row.status === 'confirming') return { outcome: 'already_claimed' };

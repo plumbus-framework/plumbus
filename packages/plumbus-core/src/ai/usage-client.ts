@@ -2,6 +2,8 @@
 // Fetches actual usage and cost data from AI provider billing APIs.
 // Supports OpenAI (/v1/organization/usage/completions) and Anthropic usage APIs.
 
+import { fetchKeepingCredentialOrigin } from './provider.js';
+
 // ── Types ──
 
 export interface UsageEntry {
@@ -107,7 +109,7 @@ function createAnthropicUsageClient(config: UsageClientConfig): UsageAPIClient {
       url.searchParams.set('start_date', startDate ?? '');
       url.searchParams.set('end_date', endDate ?? '');
 
-      const response = await fetch(url.toString(), {
+      const response = await fetchKeepingCredentialOrigin(url.toString(), {
         signal: AbortSignal.timeout(config.timeoutMs ?? 10_000),
         headers: {
           'x-api-key': config.apiKey,

@@ -56,11 +56,13 @@ Tool failures use core's safe error formatter: internal errors use a generic mes
   | Request | Without `oauth` | With `oauth` |
   |---|---|---|
   | Valid Bearer token | Tools that caller may use (access policy + `isToolAvailable`) | Same |
-  | No token | Full list (documented legacy behavior). In production (`NODE_ENV=production`) the first such request logs a one-time warning. A later minor line will stop listing tools to anonymous callers. | Only tools an anonymous caller may use |
+  | No token | Full list (documented legacy behavior). In production (`NODE_ENV=production`) the first such request logs a one-time warning. With `filterAnonymousDiscovery: true`, only tools an anonymous caller may use. A later minor line will stop listing tools to anonymous callers. | Only tools an anonymous caller may use |
   | Invalid token | Same as no token | `401` challenge |
   | Adapter throws | `401` | `401` challenge |
 
   `requireDiscoveryAuth: true` turns every "no token" / "invalid token" row into a `401`.
+
+  When the full list would be served to callers without a token (no `oauth`, `requireDiscoveryAuth` and `filterAnonymousDiscovery` off) and the server starts listening on an address other than loopback (for example `startHttpServer`'s default host `0.0.0.0`), one startup warning names `filterAnonymousDiscovery`. The default host is unchanged.
 
 - **Auth:** `Authorization: Bearer <token>`: a JWT signed with the CLI's explicit `AUTH_SECRET`, or an opaque agent key when the runtime uses `createMcpAuthAdapter`.
 
@@ -98,7 +100,7 @@ await registerMcpOnFastify(app, config, {
 });
 ```
 
-The options are validated with Zod at registration; an invalid entry (or an empty `allowedHosts`) fails with a structured `validation` error. When an option is not passed, `registerMcpOnFastify` / `startHttpServer` read it from the environment: `PLUMBUS_MCP_ALLOWED_HOSTS`, `PLUMBUS_MCP_ALLOWED_ORIGINS` (comma-separated), `PLUMBUS_MCP_MAX_SESSIONS_PER_PRINCIPAL`, `PLUMBUS_MCP_HOST_CHECK` (`default` | `strict`); a variable that is set but empty or invalid fails registration (`readMcpHttpEnv()` exposes the parsing). `createMcpRequestGuard(options)` (with an optional `onWarning` sink) is exported for apps that want the same guard on their own routes; `MCP_REQUEST_GUARD_VERSION` (currently `2`) marks a runtime with this guard. `plumbus mcp serve --http` sets the options with `--allowed-host`, `--allowed-origin` and `--max-sessions-per-principal` (or the same variables), and refuses to start when they are given to an installed `@plumbus/mcp` without the guard — see [CLI commands](../cli/commands.md#plumbus-mcp).
+The options are validated with Zod at registration; an invalid entry (or an empty `allowedHosts`) fails with a structured `validation` error. When an option is not passed, `registerMcpOnFastify` / `startHttpServer` read it from the environment: `PLUMBUS_MCP_ALLOWED_HOSTS`, `PLUMBUS_MCP_ALLOWED_ORIGINS` (comma-separated), `PLUMBUS_MCP_MAX_SESSIONS_PER_PRINCIPAL`, `PLUMBUS_MCP_HOST_CHECK` (`default` | `strict`), `PLUMBUS_MCP_FILTER_ANONYMOUS_DISCOVERY` (`true` | `false`); a variable that is set but empty or invalid fails registration (`readMcpHttpEnv()` exposes the parsing). `createMcpRequestGuard(options)` (with an optional `onWarning` sink) is exported for apps that want the same guard on their own routes; `MCP_REQUEST_GUARD_VERSION` (currently `3`; `3` adds `filterAnonymousDiscovery`) marks a runtime with this guard. `plumbus mcp serve --http` sets the options with `--allowed-host`, `--allowed-origin`, `--max-sessions-per-principal` and `--filter-anonymous-discovery` (or the same variables), and refuses to start when they are given to an installed `@plumbus/mcp` without the guard — see [CLI commands](../cli/commands.md#plumbus-mcp).
 
 ### JSON-RPC batches
 
@@ -224,6 +226,7 @@ onRoutesRegistered(async (app, routeConfig) => {
 | `discoveryPath` | `'/mcp/discovery'` | `GET` returns `{ manifest, auth }`. Agents typically fetch this first. |
 | `stateless` | `true` | When `true`, every request is served by a fresh MCP server + transport (the SDK refuses to reuse a stateless transport). Set `false` for sessions: each `initialize` creates its own server + transport under a UUID session id. |
 | `requireDiscoveryAuth` | `false` | When `true`, the discovery route requires a valid Bearer token. Turn this on if the tool *list* itself is sensitive (e.g. you don't want third parties enumerating capability descriptions). |
+| `filterAnonymousDiscovery` | `false` | Without `oauth`, a discovery request without a valid token lists only the tools an anonymous caller may invoke: the same access policy and `isToolAvailable` check that filter authenticated discovery and `tools/list` (normally `access.public: true` tools). With `oauth` anonymous discovery is always filtered. Also accepted by `startHttpServer`. Env: `PLUMBUS_MCP_FILTER_ANONYMOUS_DISCOVERY` (`true` \| `false`). |
 | `maxRequestBodySize` | unset | Bytes. When set, used as the MCP route's Fastify `bodyLimit` (413 above it) and as the SDK transport's `maxRequestBodySize`. When unset, the Fastify instance `bodyLimit` applies (Fastify default 1 MiB). |
 | `sessionIdleTimeoutMs` | `1_800_000` (30 min) | Stateful mode only. Closes a session after this long with no request or stream open, so abandoned sessions are released; the client then gets `404 Session not found` and re-initializes. `0`, `false`, or `Infinity` disables it (sessions live until DELETE or app close). Negative values throw at registration. Values above 2^31−1 ms (`MAX_SESSION_IDLE_TIMEOUT_MS`, about 24.8 days, the longest Node timer) are clamped to it with one warning. Before mcp 0.8 the default was off. |
 | `maxSessions` | `1_000` | Stateful mode only. Global session capacity. See [Capacity and eviction](#sessions-stateful-mode); `503` (JSON-RPC `-32000`, `Too many active MCP sessions`) only when no session may be evicted. |

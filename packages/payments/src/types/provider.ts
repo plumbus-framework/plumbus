@@ -363,7 +363,16 @@ export type ProviderStateChange =
       method: ProviderPaymentMethod;
       detached: boolean;
     }
-  | { kind: 'subscription'; accountId: string | null; subscription: ProviderSubscription }
+  | {
+      kind: 'subscription';
+      accountId: string | null;
+      subscription: ProviderSubscription;
+      /**
+       * The checkout page whose completion this read comes from, or null for any other
+       * event. Proves which subscription a page started; leave it out if the provider cannot tell.
+       */
+      checkoutId?: string | null;
+    }
   | {
       /** A subscription's checkout page expired before the first payment. */
       kind: 'subscription_checkout_expired';

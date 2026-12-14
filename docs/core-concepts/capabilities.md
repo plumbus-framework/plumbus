@@ -85,6 +85,7 @@ defineCapability({
 - Input sent as JSON body
 - Typically creates, updates, or deletes data
 - May declare `idempotency: { mode: 'required' | 'optional', ttl? }` so retries with the same key return the stored result instead of running again (also allowed on `job`). See [Idempotency](./idempotency.md).
+- A declared `api.method: 'GET'` is honoured, but an action or job served as `GET` is outside cookie CSRF protection: startup logs a warning naming it, and `rejectActionsOverGet: true` refuses it (see [configuration](../sdk-reference/configuration.md#actions-and-jobs-served-as-get-rejectactionsoverget-opt-in)). Its declared `api.idempotency.required` still applies.
 
 ### Job
 

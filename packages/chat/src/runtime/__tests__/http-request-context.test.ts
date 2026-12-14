@@ -325,4 +325,119 @@ describe('registerChatRoutes — request-context seam', () => {
     // Without the seam the unknown action is simply not found.
     expect((await confirm({})).statusCode).toBe(404);
   });
+
+  it("binds sessions and pending actions to the request's tenant with 'route-config' and a tenantScoped: false chat", async () => {
+    // One user valid in two tenants; the tenant comes from the hostname. The chat is
+    // not tenant-scoped, so the resolver bypasses repository tenant filtering.
+    const ACTION_ID = '77777777-7777-4777-8777-777777777777';
+    const sessionStore = createInMemoryChatSessionStore();
+    const store = createInMemoryChatConversationStore({
+      sessions: [{ id: SESSION_ID, userId: 'u1', chatName: 'seam', revision: 1, tenantId: 'a' }],
+    });
+    store.__pending.set(ACTION_ID, {
+      version: 2,
+      id: ACTION_ID,
+      sessionId: SESSION_ID,
+      expectedSessionRevision: 1,
+      capabilityName: 'orders.ship',
+      input: {},
+      inputSchemaHash: 'h',
+      toolBindingHash: 'b',
+      confirmationMessage: 'Ship?',
+      status: 'pending',
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      resumePayload: {
+        version: 1,
+        chatName: 'seam',
+        logicalTurnId: 'lt',
+        proposalAssistantTurnId: 'lt',
+        toolCallId: 'tc',
+        toolName: 'orders.ship',
+        messages: [],
+        counters: {
+          toolRoundsUsed: 0,
+          flowStartsUsed: 0,
+          flowAwaitMsUsed: 0,
+          inputTokensUsed: 0,
+          outputTokensUsed: 0,
+          costUsed: 0,
+        },
+        toolsExecuted: [],
+        sourceRefs: [],
+      },
+    });
+    const bypass: Array<boolean | undefined> = [];
+    const app = Fastify();
+    const ai = mockAI({ generate: answer });
+    registerChatRoutes(
+      app,
+      {
+        authAdapter: {
+          authenticate: async () => ({ userId: 'u1', roles: ['user'], scopes: [], provider: 't' }),
+        },
+        createDependencies: (auth: AuthContext) => depsFor(auth, ai),
+        resolveDependencies: async (
+          auth: AuthContext,
+          options?: { bypassTenantScope?: boolean },
+        ) => {
+          bypass.push(options?.bypassTenantScope);
+          return { dependencies: depsFor(auth, ai), db: {} };
+        },
+      } as never,
+      [
+        defineChat({
+          name: 'seam',
+          access: { tenantScoped: false },
+          streaming: false,
+          instructions: ['x'],
+        }),
+      ],
+      {
+        sessionStore,
+        store,
+        requestContext: {
+          dependencies: 'route-config',
+          bindTenant: async ({ request }) => ({ tenantId: request.hostname.split('.')[0] }),
+        },
+      },
+    );
+    await app.ready();
+    const post = (host: string, url: string, payload: Record<string, unknown>) =>
+      app.inject({ method: 'POST', url, headers: { authorization: 'Bearer t', host }, payload });
+    const turnIn = (host: string) =>
+      post(host, '/chat/seam/turn', {
+        sessionId: SESSION_ID,
+        userMessage: 'hi',
+        audience: 'user',
+        locale: 'en',
+      });
+    const rejectIn = (host: string) =>
+      post(host, '/chat/seam/confirm', {
+        actionId: ACTION_ID,
+        inputSchemaHash: 'h',
+        decision: 'reject',
+      });
+
+    // The pending action of tenant a is invisible to (and not resolvable from) tenant b.
+    expect((await rejectIn('b.example')).statusCode).toBe(404);
+    expect(store.__pending.get(ACTION_ID)?.status).toBe('pending');
+    // In tenant a the pending action blocks the turn (it is that tenant's session).
+    expect((await turnIn('a.example')).statusCode).toBe(409);
+    expect((await rejectIn('a.example')).statusCode).toBe(200);
+    expect(store.__pending.get(ACTION_ID)?.status).toBe('rejected');
+
+    // A session created in tenant a does not serve the same user in tenant b.
+    const first = await turnIn('a.example');
+    expect((first.json() as { events: ChatEvent[] }).events.map((e) => e.type)).toContain(
+      'turn.completed',
+    );
+    expect(sessionStore.__sessions.get(SESSION_ID)?.tenantId).toBe('a');
+    const other = await turnIn('b.example');
+    const otherEvents = (other.json() as { events: ChatEvent[] }).events;
+    expect(otherEvents.map((e) => e.type)).not.toContain('turn.completed');
+    expect(otherEvents).toContainEqual(expect.objectContaining({ type: 'turn.failed' }));
+    expect(sessionStore.__turns.filter((t) => t.sessionId === SESSION_ID)).toHaveLength(2);
+    expect(bypass.every((b) => b === true)).toBe(true);
+    await app.close();
+  });
 });

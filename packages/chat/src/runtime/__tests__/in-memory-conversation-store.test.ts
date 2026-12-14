@@ -134,4 +134,51 @@ describe('createInMemoryChatConversationStore', () => {
       pending: 'none',
     });
   });
+
+  it('binds pending actions to the session tenant: another tenant cannot inspect, peek, claim or reject', async () => {
+    const store = createInMemoryChatConversationStore({
+      sessions: [{ id: 's1', userId: 'u1', chatName: 'help', revision: 1, tenantId: 'tenant-a' }],
+    });
+    const p = pending('s1');
+    store.__pending.set(p.id, p);
+    const now = new Date().toISOString();
+    const inA = { userId: 'u1', tenantId: 'tenant-a', roles: [], scopes: [], provider: 'test' };
+    const inB = { ...inA, tenantId: 'tenant-b' };
+    const noTenant = { userId: 'u1', roles: [], scopes: [], provider: 'test' };
+
+    for (const owner of [inB, noTenant]) {
+      expect(await store.inspectSession('s1', now, { owner, chatName: 'help' })).toEqual({
+        pending: 'none',
+      });
+      expect(await store.peekPending({ actionId: p.id, owner, chatName: 'help', now })).toEqual({
+        found: false,
+        reason: 'wrong_owner',
+      });
+      expect(
+        (
+          await store.claimPending({
+            actionId: p.id,
+            owner,
+            chatName: 'help',
+            inputSchemaHash: 'hash-a',
+            toolBindingHash: 'bind-a',
+            attemptId: 'a-1',
+            now,
+          })
+        ).outcome,
+      ).toBe('not_found');
+      expect(
+        (await store.rejectPending({ actionId: p.id, owner, chatName: 'help', now })).outcome,
+      ).toBe('not_found');
+    }
+    expect(store.__pending.get(p.id)?.status).toBe('pending');
+
+    // The owning tenant still sees and resolves it.
+    expect(await store.inspectSession('s1', now, { owner: inA, chatName: 'help' })).toMatchObject({
+      pending: 'pending',
+    });
+    expect(
+      (await store.rejectPending({ actionId: p.id, owner: inA, chatName: 'help', now })).outcome,
+    ).toBe('rejected');
+  });
 });

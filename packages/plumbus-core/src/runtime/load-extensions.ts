@@ -83,6 +83,11 @@ export async function loadServerExtensions(
       if (requestIds !== null && typeof requestIds === 'object' && requestIds.expose === true) {
         extensions.requestIds = { expose: true };
       }
+      // Opt-in refusal of action/job capabilities served as GET (`export const rejectActionsOverGet = true`).
+      const rejectActionsOverGet = mod.rejectActionsOverGet ?? mod.default?.rejectActionsOverGet;
+      if (rejectActionsOverGet === true) {
+        extensions.rejectActionsOverGet = true;
+      }
       // Per-unit data-plane resolution for the whole runtime (`export const dataPlaneResolver`):
       // the worker pool resolves each claimed unit's plane and places flows on it; the server
       // places the flows requests start and, under `requestDataPlane: 'resolved'`, resolves

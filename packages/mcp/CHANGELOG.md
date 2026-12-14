@@ -1,5 +1,11 @@
 # @plumbus/mcp changelog
 
+## 0.8.0-beta.4 — 2026-12-14 — security fixes
+
+Peer ranges unchanged. No migration.
+
+- **Anonymous discovery:** opt-in `filterAnonymousDiscovery` (or `PLUMBUS_MCP_FILTER_ANONYMOUS_DISCOVERY=true`) lists only the tools an anonymous caller may invoke. One startup warning names it when the full list is served anonymously on a non-loopback address. `MCP_REQUEST_GUARD_VERSION` is `3`.
+- **Task idempotency:** on the task path of `kind: 'job'` tools, a retry with the same idempotency key returns the first task (with its current status) instead of creating and queueing another. Same key with other input fails with `idempotency_conflict`; a task that could not be created or queued releases its key.
 
 ## 0.8.0-beta.3 — 2026-12-14 — main 0.7.2–0.7.4 merge and HTTP/task performance pass
 

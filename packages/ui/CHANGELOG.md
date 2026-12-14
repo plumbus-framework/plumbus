@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.10.0-beta.9 — 2026-12-14 — per-account query dedupe
+
+Peer ranges unchanged. No migration; regenerate the client to pick it up.
+
+- **`dedupeQueries`:** the generated client shares an in-flight GET only between calls with the same credentials (bearer token, or session CSRF token), and clears shared requests when they change, so an account switch never joins another account's request.
 
 ## 0.10.0-beta.8 — 2026-12-14 — main 0.9.3–0.9.4 merge
 

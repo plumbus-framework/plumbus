@@ -117,6 +117,8 @@ The original call writes the usual capability audit row. Each replay writes anot
 | MCP (`@plumbus/mcp`) | `params._meta["dev.plumbus/idempotency-key"]`, else the injected `idempotencyKey` argument | The argument is added to the tool's `inputSchema` and removed before validation and hashing. See [Expose a capability via MCP](../mcp/expose-a-capability.md#idempotent-tools-safe-retries). |
 | In-process | `ctx.capabilities.invoke(name, input, { idempotencyKey })` | Uses the store from the context dependencies. See [Execution context](../sdk-reference/execution-context.md#ctxcapabilities). |
 
+A `job` served by core `/api` routes with a job queue answers `202` with `{ jobId, status: 'accepted' }`. When its `api.idempotency.required` is `true`, queueing runs inside the claim: the first request queues the job, and a retry with the same key gets the same `202` body with the first `jobId` instead of queueing the job again. A failure to queue releases the key, so the retry queues it.
+
 Keys are never derived from the input. Two identical requests without a key are two operations; only the caller knows whether a request is a retry.
 
 Because the store key is the canonical capability name plus principal, and the hash covers one parse of the input each transport received, a key first used over HTTP replays over MCP (and vice versa) when both transports share one store.
@@ -187,7 +189,7 @@ The same key used **twice inside one transaction** (sequentially or concurrently
 ## Limitations
 
 - **Not exactly-once.** A key makes a retry return the stored result; it does not make the handler's work and the stored result one atomic step. If the process crashes after the handler's work is committed but before the result is saved, the claim's lease expires and a retry runs the handler again. Handlers with external effects (payments, e-mail, third-party APIs) should also pass their own idempotency key downstream — for example derive one from the operation and pass it as Stripe's `idempotencyKey` — so a rerun is deduplicated by the provider too.
-- **MCP tasks:** the task-augmented path for `kind: 'job'` tools (`params._meta.taskMetadata`) strips the key and enforces `mode: 'required'` but does not deduplicate; the inline path does. See [MCP tasks](../mcp/tasks-and-jobs.md).
+- **MCP tasks:** the task-augmented path for `kind: 'job'` tools (`params._meta.taskMetadata`) deduplicates task creation rather than results: a retry with the same key gets the first task back. Those keys are stored under `<canonical name>#mcp-task`, so they do not replay across to the inline path or HTTP. See [MCP tasks](../mcp/tasks-and-jobs.md#idempotency-keys).
 - Only successful results are stored. A failure followed by a retry runs again — intended, so transient failures can be retried.
 - Results over the durable store's size cap are not deduplicated.
 

@@ -74,7 +74,7 @@ export const platformSessionStore: ChatSessionStore = {
   async updateSessionSummary(ctx, sessionId, summaryText, summaryTurnCount) {
     /* ... */
   },
-  async loadMergedUserBehavioralState(ctx, userId, limit) {
+  async loadMergedUserBehavioralState(ctx, userId, limit, tenantId) {
     /* ... */
   },
 };
@@ -125,8 +125,15 @@ catch.
   returning it. Otherwise a guessed session id reads another user's conversation.
   Do the same when the session was created for a different `chatName`: a session is
   bound to its chat (chat 0.3.2+), and `runChatTurn` also refuses a returned row whose
-  `chatName` is set and differs. Concurrent first turns racing the same id must
-  converge on one row.
+  `chatName` is set and differs. The same applies to the tenant: a session stored
+  under one tenant (or under none) is not returned to a caller in another tenant —
+  missing, `null` and `''` all mean "no tenant", so a session stored without a tenant
+  keeps serving callers without one. `runChatTurn` also refuses a returned row that
+  records a `tenantId` other than the caller's. This holds where the repository does
+  not filter by tenant (a `tenantScoped: false` chat built through
+  `requestContext.dependencies: 'route-config'`), so a user valid in several tenants
+  cannot reuse a session id across them. Concurrent first turns racing the same id
+  must converge on one row.
 - **`listTurns` returns ascending ordinal order,** and `limit` keeps the *newest*
   `limit` turns, still returned oldest → newest. `history.includeLastTurns` reads the
   model's history window through it, so a store that returns the first turns instead
@@ -141,7 +148,14 @@ catch.
   with `chatTurnWithReplyMetadataEntity`.)
 - **`loadMergedUserBehavioralState` merges oldest → newest,** so later sessions win on
   key collision. Cooldowns declared with `scope: 'user'` are only enforceable across
-  sessions if this reflects other sessions' state.
+  sessions if this reflects other sessions' state. `runChatTurn` passes the session's
+  tenant as the optional fourth argument, `tenantId`; when it is set, merge only the
+  user's sessions in that tenant, or state from one tenant applies in another. A
+  missing, `null` or `''` tenant id means "no tenant" and leaves the merge unscoped. A
+  store that ignores the argument keeps working, but merges across tenants.
+- **`aggregateForBudget` ANDs its filters.** Per-user caps query with `userId` and the
+  session's `tenantId` together: count only that user's turns in sessions of that
+  tenant, so one tenant's usage never exhausts another tenant's allowance.
 
 One divergence to be aware of: the DB-backed default goes through core's
 `Repository.findMany`. Core 0.9.0-beta.12 and earlier clamped `limit` to the range 1–100;

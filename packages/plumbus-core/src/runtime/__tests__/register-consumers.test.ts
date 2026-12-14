@@ -251,7 +251,7 @@ describe('registerCapabilityConsumers job security', () => {
       version: '1',
       occurredAt: new Date(),
       actor: 'attacker',
-      tenantId: 'tenant-b',
+      tenantId: 'tenant-a',
       correlationId: 'c1',
       payload: {
         jobExecutionId: 'job-1',
@@ -269,6 +269,68 @@ describe('registerCapabilityConsumers job security', () => {
     });
 
     expect(db.update).toHaveBeenCalled();
+  });
+
+  it('refuses a message whose tenant differs from the job record, without running it', async () => {
+    const handler = vi.fn(async () => ({ done: true }));
+    const capabilities = new CapabilityRegistry();
+    capabilities.register({ ...jobCap, handler } as never);
+    const consumers = new ConsumerRegistry();
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+    const db = mockDb({
+      id: 'job-t',
+      capabilityDomain: 'ops',
+      capabilityName: 'syncData',
+      status: JobExecutionStatus.Queued,
+      inputJson: { id: 'x' },
+      authSnapshotJson: { userId: 'u-a', roles: [], scopes: [], provider: 'db', tenantId: 'a' },
+      tenantId: 'tenant-a',
+    });
+    registerCapabilityConsumers({
+      capabilities,
+      consumers,
+      events: new EventRegistry(),
+      entities: new EntityRegistry(),
+      db,
+      logger: logger as never,
+      config: { environment: 'test' } as never,
+    });
+    const consumer = consumers.getById('job:ops:syncData');
+    const delivery = (tenantId: string | undefined) =>
+      consumer?.handler({
+        id: 'env-t',
+        eventType: 'job.ops.syncData',
+        version: '1',
+        occurredAt: new Date(),
+        actor: 'attacker',
+        ...(tenantId ? { tenantId } : {}),
+        correlationId: 'ct',
+        payload: {
+          jobExecutionId: 'job-t',
+          input: { id: 'x' },
+          capability: { domain: 'ops', name: 'syncData' },
+          source: 'http',
+        },
+      });
+
+    for (const tenantId of ['tenant-b', undefined]) {
+      await expect(delivery(tenantId)).rejects.toMatchObject({
+        code: 'forbidden',
+        metadata: { reason: 'job-tenant-mismatch' },
+      });
+    }
+    expect(handler).not.toHaveBeenCalled();
+    // The other tenant's job record is neither claimed nor failed by the refused message.
+    expect(db.update).not.toHaveBeenCalled();
+    expect(logger.warn).toHaveBeenCalledWith(
+      'Job delivery refused: message tenant does not match the job',
+      { jobExecutionId: 'job-t', capability: 'syncData', eventId: 'env-t' },
+    );
+    expect(JSON.stringify(logger.warn.mock.calls)).not.toContain('tenant-a');
+
+    // The matching tenant runs the job.
+    await delivery('tenant-a');
+    expect(handler).toHaveBeenCalledTimes(1);
   });
 
   it('throws when markRunning loses claim so the worker retries delivery', async () => {
@@ -532,6 +594,7 @@ describe('registerCapabilityConsumers onCapabilityError', () => {
         version: '1',
         occurredAt: new Date(),
         actor: 'system',
+        tenantId: 'tenant-a',
         correlationId: 'c1',
         payload: {
           jobExecutionId: 'job-1',

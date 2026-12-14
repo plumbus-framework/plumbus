@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0-beta.10 — 2026-12-14 — security fixes
+
+Peer ranges unchanged. No migration. Custom store contracts change only additively.
+
+- **Tenant binding:** sessions and pending actions match on user, chat **and tenant**. The same user in another tenant gets "session not found" and `chat.action_not_found` on `/confirm`.
+- **Per-tenant aggregates:** per-user budget caps and `scope: 'user'` cooldowns count only the current tenant's sessions (`ChatSessionStore.loadMergedUserBehavioralState` takes an optional `tenantId`). A caller without a tenant behaves as before.
+- **`streamDeltas`:** with a custom `extractText`/`answerOf` or a closed gate, outputs over 4 KB are reparsed only after 1/8 growth, keeping total work linear; `flush()` at the end produces the same final text.
 
 ## 0.4.0-beta.9 — 2026-12-14 — main 0.3.6 merge and chat turn pipeline performance pass
 

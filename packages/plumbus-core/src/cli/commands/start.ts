@@ -183,6 +183,7 @@ export async function startProductionServer(
       }),
       ...(extensions.bodyLimit != null && { bodyLimit: extensions.bodyLimit }),
       ...(extensions.requestIds && { requestIds: extensions.requestIds }),
+      ...(extensions.rejectActionsOverGet && { rejectActionsOverGet: true }),
       ...(extensions.dataPlaneResolver && { dataPlaneResolver: extensions.dataPlaneResolver }),
       ...(extensions.untenantedDataPlane && {
         untenantedDataPlane: extensions.untenantedDataPlane,

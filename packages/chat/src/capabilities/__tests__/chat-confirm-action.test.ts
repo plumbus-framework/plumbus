@@ -348,4 +348,53 @@ describe('chatConfirmAction', () => {
       expect(result.error?.code).toBe('notFound');
     }
   });
+
+  it('the same user from another tenant cannot confirm or reject; the owning tenant can', async () => {
+    const ownerCtx = createTestContext({
+      auth: { userId: 'u1', tenantId: 'tenant-a', roles: ['user'], scopes: [], provider: 'test' },
+    });
+    const session = await createSession(ownerCtx, {
+      chatName: 'help',
+      userId: 'u1',
+      audience: 'user',
+      locale: 'en',
+    });
+    const pending = pendingRow(session.id);
+    await ownerCtx.data.ChatPendingAction?.create(pending);
+
+    const inTenant = (tenantId: string) =>
+      createExecutionContext({
+        auth: { userId: 'u1', tenantId, roles: ['user'], scopes: [], provider: 'test' },
+        data: ownerCtx.data,
+        events: ownerCtx.events,
+        audit: ownerCtx.audit,
+        logger: ownerCtx.logger,
+        time: ownerCtx.time,
+      });
+
+    for (const decision of ['confirm', 'reject'] as const) {
+      const result = await executeCapability(chatConfirmAction, inTenant('tenant-b'), {
+        actionId: pending.id,
+        chatName: 'help',
+        decision,
+        inputSchemaHash: 'hash-a',
+        toolBindingHash: 'bind-a',
+        execute: false,
+      });
+      expect(result.success).toBe(false);
+      if (!result.success) expect(result.error?.code).toBe('notFound');
+    }
+    expect((await ownerCtx.data.ChatPendingAction?.findById(pending.id))?.status).toBe('pending');
+
+    const owned = await executeCapability(chatConfirmAction, inTenant('tenant-a'), {
+      actionId: pending.id,
+      chatName: 'help',
+      decision: 'reject',
+      inputSchemaHash: 'hash-a',
+      toolBindingHash: 'bind-a',
+      execute: false,
+    });
+    expect(owned.success).toBe(true);
+    if (owned.success) expect(owned.data.pendingStatus).toBe('rejected');
+  });
 });

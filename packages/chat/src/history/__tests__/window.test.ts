@@ -29,12 +29,13 @@ function turn(ordinal: number): ChatTurnRow {
   };
 }
 
-function session(userId: string): ChatSessionRow {
+function session(userId: string, tenantId?: string): ChatSessionRow {
   const at = new Date(2026, 0, 1);
   return {
     id: SESSION_ID,
     chatName: 'help',
     userId,
+    tenantId,
     audience: 'user',
     locale: 'en',
     startedAt: at,
@@ -135,7 +136,7 @@ describe('history window — the newest includeLastTurns turns, oldest first', (
     }
 
     const store = createInMemoryChatSessionStore({
-      sessions: [session(ctx.auth.userId ?? '')],
+      sessions: [session(ctx.auth.userId ?? '', ctx.auth.tenantId)],
       turns: TURNS,
     });
     const chat = defineChat({

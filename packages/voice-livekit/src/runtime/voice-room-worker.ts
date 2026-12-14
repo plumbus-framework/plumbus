@@ -16,7 +16,10 @@ import {
   type VoiceProvidersConfig,
   type VoiceSessionBudgetConfig,
 } from '@plumbus/voice/provider-kit';
-import { DEFAULT_AGENT_AUDIO_TRACK_NAME } from '../client/session-helpers.js';
+import {
+  DEFAULT_AGENT_AUDIO_TRACK_NAME,
+  roomWorkerAgentIdentity,
+} from '../client/session-helpers.js';
 import { recordLiveKitTransportCost } from '../cost/record-livekit-transport.js';
 import type {
   ConnectLiveKitWorkerArgs,
@@ -147,7 +150,7 @@ export async function joinVoiceRoomSession(
   const workerArgs: ConnectLiveKitWorkerArgs = {
     voiceName: options.voice.name,
     room: options.roomName,
-    identity: `voice-agent:${options.voice.name}`,
+    identity: roomWorkerAgentIdentity(options.voice.name),
     metadata: JSON.stringify(metadata),
     agentAudioTrackName: resolveAgentTrackName(options.voice),
     signal: options.signal,

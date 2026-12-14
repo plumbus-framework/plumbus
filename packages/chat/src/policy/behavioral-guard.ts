@@ -95,7 +95,12 @@ export const behavioralPreGuard: Guard = async (turnCtx, state) => {
     ? {
         ...(session.behavioralState as Record<string, { until?: number }>),
         ...pickUserScopedBehavioralKeys(
-          await store.loadMergedUserBehavioralState(state.ctx, turnCtx.userId),
+          await store.loadMergedUserBehavioralState(
+            state.ctx,
+            turnCtx.userId,
+            undefined,
+            turnCtx.tenantId,
+          ),
         ),
       }
     : (session.behavioralState as Record<string, { until?: number }>);
@@ -132,7 +137,12 @@ export const behavioralPostGuard: Guard = async (turnCtx, state) => {
 
   const mergedUserState = usesUserScope(cooldowns)
     ? pickUserScopedBehavioralKeys(
-        await store.loadMergedUserBehavioralState(state.ctx, turnCtx.userId),
+        await store.loadMergedUserBehavioralState(
+          state.ctx,
+          turnCtx.userId,
+          undefined,
+          turnCtx.tenantId,
+        ),
       )
     : {};
   // Same precedence as pre-guard: fresher cross-session user keys override stale local copies.

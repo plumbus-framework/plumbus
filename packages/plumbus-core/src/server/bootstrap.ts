@@ -177,6 +177,14 @@ export interface ServerConfig {
    * `app/server.ts`. See `docs/sdk-reference/configuration.md`.
    */
   requestIds?: RequestIdOptions;
+  /**
+   * What happens to an `action` or `job` capability declared `api.method: 'GET'` (cookie CSRF
+   * protection covers only POST/PUT/PATCH/DELETE). `false` (the default): the route is served
+   * and a warning names it at startup. `true`: `createServer` throws a `validation`
+   * `PlumbusError` (`reason: 'action-over-get'`) naming it. `plumbus dev` / `start` read
+   * `export const rejectActionsOverGet` from `app/server.ts`.
+   */
+  rejectActionsOverGet?: boolean;
   /** Jobs queue for async kind: 'job' capabilities (when API wires jobQueue). */
   jobQueue?: EventQueue;
   /**
@@ -828,6 +836,7 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
       ? { idempotencyStore: serverConfig.idempotencyStore as ApiIdempotencyStore }
       : {}),
     ...(exposeRequestIds ? { requestIds: { expose: true } } : {}),
+    ...(serverConfig.rejectActionsOverGet === true ? { rejectActionsOverGet: true } : {}),
   };
 
   // A process-local store forgets keys on restart and never sees a retry that reaches another

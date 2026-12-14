@@ -125,6 +125,31 @@ describe('chat bounded DB queries', () => {
     );
   });
 
+  it("scopes per-user aggregation to the session's tenant", async () => {
+    const ctx = createTestContext();
+    const aggregateSpy = vi.fn().mockResolvedValue({
+      turns: 0,
+      tokens: 0,
+      costUsd: 0,
+      userMessages: 0,
+    });
+    const store = { ...createInMemoryChatSessionStore(), aggregateForBudget: aggregateSpy };
+
+    await checkBudgetPreflight(ctx, {
+      chatName: 'help',
+      userId: 'u1',
+      tenantId: 'tenant-a',
+      sessionId: 's1',
+      budget: { perUser: { turnsPerHour: 10, turnsPerDay: 100 } },
+      sessionStore: store,
+    });
+
+    expect(aggregateSpy).toHaveBeenCalledTimes(2);
+    for (const [, query] of aggregateSpy.mock.calls) {
+      expect(query).toMatchObject({ userId: 'u1', tenantId: 'tenant-a' });
+    }
+  });
+
   it('filters pending actions by active status in checkLivePending', async () => {
     const ctx = createTestContext();
     const pendingRepo = (

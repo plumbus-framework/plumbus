@@ -413,9 +413,38 @@ async function runVoiceAgentEntry(ctx: JobContext, config: VoiceAgentRuntimeConf
   const sessionAbort = new AbortController();
   const trackAborts = new Map<string, AbortController>();
 
-  const onTrackSubscribed = (track: RemoteTrack) => {
+  // The execution context (user/tenant) comes from `participant`, so only that
+  // participant may drive the session. Audio or control messages from anyone
+  // else in a shared room are dropped (logged once per sender identity).
+  const boundIdentity = participant.identity;
+  const ignoredSenders = new Set<string>();
+  const isBoundSender = (sender: { identity?: string } | undefined, what: string): boolean => {
+    if (sender?.identity === boundIdentity) return true;
+    const senderIdentity = sender?.identity ?? '';
+    const logKey = `${what}:${senderIdentity}`;
+    if (!ignoredSenders.has(logKey)) {
+      ignoredSenders.add(logKey);
+      console.debug(
+        `[voice-agent] ignored ${what} from a participant other than the session participant`,
+        {
+          room: ctx.room.name ?? '',
+          participant: participantIdentity,
+          sender: senderIdentity,
+          sessionId,
+        },
+      );
+    }
+    return false;
+  };
+
+  const onTrackSubscribed = (
+    track: RemoteTrack,
+    _publication?: unknown,
+    sender?: { identity?: string },
+  ) => {
     const isAudio = track.kind === TrackKind.KIND_AUDIO || (track.kind as number | undefined) === 1;
     if (!isAudio) return;
+    if (!isBoundSender(sender, 'audio track')) return;
     const trackSid = (track as { sid?: string }).sid;
     const trackAbort = new AbortController();
     if (trackSid) {
@@ -463,7 +492,9 @@ async function runVoiceAgentEntry(ctx: JobContext, config: VoiceAgentRuntimeConf
     trackAborts.delete(trackSid);
   };
 
-  const onDataReceived = (payload: Uint8Array) => {
+  const onDataReceived = (payload: Uint8Array, sender?: { identity?: string }) => {
+    // Packets without a sender come from the LiveKit server API (API-secret holders).
+    if (sender && !isBoundSender(sender, 'data packet')) return;
     void (async () => {
       let parsed: unknown;
       try {

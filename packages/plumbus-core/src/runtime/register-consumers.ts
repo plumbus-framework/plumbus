@@ -341,6 +341,22 @@ export function registerCapabilityConsumers(opts: RegisterCapabilityConsumersOpt
             throw new Error('Job capability mismatch at dequeue');
           }
 
+          // The message names the tenant it was published for; the job record names the tenant
+          // that dispatched it. A message that points at another tenant's job (forged or
+          // misrouted) never runs it under that job's stored identity. The record is left as it
+          // is — it is not this message's to fail — and the delivery fails permanently
+          // (`forbidden`). The log line carries no tenant ids, actor or input.
+          if ((record.tenantId ?? null) !== (envelope.tenantId ?? null)) {
+            opts.logger?.warn('Job delivery refused: message tenant does not match the job', {
+              jobExecutionId: payload.jobExecutionId,
+              capability: cap.name,
+              eventId: envelope.id,
+            });
+            throw new DataForbiddenError('Job tenant mismatch at dequeue', {
+              reason: 'job-tenant-mismatch',
+            });
+          }
+
           const auth = record.authSnapshotJson;
           if (!auth) {
             await jobs.markFailed(payload.jobExecutionId, {
