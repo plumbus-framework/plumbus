@@ -182,6 +182,10 @@ function toSchemaSegment(value: string): string {
     .replace(/^_+|_+$/g, '');
 }
 
+// Memoize generated Drizzle table definitions per (EntityDefinition, resolvedSchemaName)
+// so hot-path callers invoking generateDrizzleSchema() per request reuse the same PgTable.
+const drizzleSchemaCache = new WeakMap<EntityDefinition, Map<string, PgTableWithColumns<any>>>();
+
 /**
  * Convert an EntityDefinition into a Drizzle pgTable schema.
  * Returns the Drizzle table object ready for use in queries and migrations.
@@ -193,8 +197,16 @@ export function generateDrizzleSchema(
   entity: EntityDefinition,
   options?: SchemaNamespaceOptions,
 ): PgTableWithColumns<any> {
+  const schemaName = resolveEntitySchemaName(entity, options);
+  const cacheKey = schemaName ?? '';
+  let bySchema = drizzleSchemaCache.get(entity);
+  const cached = bySchema?.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
   const tableName = camelToSnake(entity.name);
-  const table = tableBuilderFor(resolveEntitySchemaName(entity, options));
+  const table = tableBuilderFor(schemaName);
 
   // Build columns using stand-alone constructors
   const columns: Record<string, any> = {};
@@ -218,7 +230,7 @@ export function generateDrizzleSchema(
   }
 
   // Use 3-arg form: table(name, columns, (table) => indexes)
-  return table(tableName, columns, (table) => {
+  const builtTable = table(tableName, columns, (table) => {
     const indexes: any[] = [];
 
     if (entity.indexes) {
@@ -240,6 +252,13 @@ export function generateDrizzleSchema(
 
     return indexes;
   }) as PgTableWithColumns<any>;
+
+  if (!bySchema) {
+    bySchema = new Map();
+    drizzleSchemaCache.set(entity, bySchema);
+  }
+  bySchema.set(cacheKey, builtTable);
+  return builtTable;
 }
 
 /** The Drizzle index of one entity index entry (fields, framework columns, expressions). */

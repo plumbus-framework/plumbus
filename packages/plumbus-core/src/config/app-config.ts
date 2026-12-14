@@ -22,11 +22,23 @@ export async function loadAppConfig(
   for (const extension of moduleOptions.javascriptOnly ? ['js', 'mjs'] : ['ts', 'js', 'mjs']) {
     const path = resolve(root, `config/app.config.${extension}`);
     if (!existsSync(path)) continue;
-    // Compiled voice workers load JavaScript natively (no tsx). Everywhere else every
-    // extension goes through tsx, as before 0.8.3, so a .js config may import .ts siblings.
-    const module = moduleOptions.javascriptOnly
-      ? await import(pathToFileURL(path).href)
-      : await (await import('tsx/esm/api')).tsImport(pathToFileURL(path).href, import.meta.url);
+    // Compiled voice workers load JavaScript natively (no tsx). Everywhere else we
+    // temporarily register tsx on the shared ESM loader (instead of tsImport(), which
+    // creates an isolated module graph that permanently duplicates @plumbus/core, zod,
+    // and drizzle-orm in memory) so .ts and .js configs importing .ts siblings work
+    // without extra heap/RSS overhead.
+    let module: unknown;
+    if (moduleOptions.javascriptOnly) {
+      module = await import(pathToFileURL(path).href);
+    } else {
+      const tsx = await import('tsx/esm/api');
+      const unregister = tsx.register();
+      try {
+        module = await import(pathToFileURL(path).href);
+      } finally {
+        unregister();
+      }
+    }
     const exports = z
       .object({ config: z.unknown().optional(), default: z.unknown().optional() })
       .passthrough()

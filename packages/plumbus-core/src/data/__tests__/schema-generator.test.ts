@@ -38,6 +38,20 @@ describe('generateDrizzleSchema', () => {
     expect(getTableName(table)).toBe('test_user');
   });
 
+  it('memoizes generated Drizzle tables per entity and resolved schema name', () => {
+    const entity = makeEntity({ name: 'MemoizedEntity' });
+    const unqualified1 = generateDrizzleSchema(entity);
+    const unqualified2 = generateDrizzleSchema(entity);
+    const schemaA1 = generateDrizzleSchema(entity, { schema: 'pkg_alpha' });
+    const schemaA2 = generateDrizzleSchema(entity, { coreSchema: 'pkg_alpha' });
+    const schemaB = generateDrizzleSchema(entity, { schema: 'pkg_beta' });
+
+    expect(unqualified1).toBe(unqualified2);
+    expect(schemaA1).toBe(schemaA2);
+    expect(schemaA1).not.toBe(unqualified1);
+    expect(schemaA1).not.toBe(schemaB);
+  });
+
   it('maps field types to correct column types', () => {
     const entity = makeEntity({
       name: 'AllTypes',
