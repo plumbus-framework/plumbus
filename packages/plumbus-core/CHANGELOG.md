@@ -1,5 +1,12 @@
 # @plumbus/core changelog
 
+## 0.9.0-beta.25 — 2026-12-14 — shared ESM config loading and Drizzle schema memoization
+
+Peer ranges unchanged. No required migration.
+
+- **Shared-graph `loadAppConfig()`:** registers `tsx/esm/api` via `tsx.register()` + `import()` (and unregisters in `finally`) instead of calling `tsImport()`, which spawned an isolated `tsx-namespace` ESM module graph that permanently duplicated `@plumbus/core`, `zod`, and `drizzle-orm` in memory (~35 MB RSS and ~1.3 s cold boot saved on typical apps). Compiled `javascriptOnly: true` mode continues to import natively without touching `tsx`.
+- **Memoized `generateDrizzleSchema()`:** caches generated `PgTable` instances in a `WeakMap<EntityDefinition, Map<string, PgTable>>` keyed by `(entity, resolvedSchemaName)`, eliminating repeated per-request Drizzle table reconstruction on hot paths while keeping memory GC-safe.
+
 ## 0.9.0-beta.24 — 2026-12-14 — discovery, boot sharing, and bounded flow state
 
 Peer ranges unchanged. No required migration.
