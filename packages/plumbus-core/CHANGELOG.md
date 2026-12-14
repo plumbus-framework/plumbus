@@ -1,5 +1,23 @@
 # @plumbus/core changelog
 
+## 0.8.11 — 2026-12-14
+
+Extended PostgreSQL entity indexes (GIN/GiST/Hash, allowlisted operator classes, structured partial indexes) and declarative full-text search (`searchVectors` + `textSearch`). No required database migration and no breaking changes; legacy plain B-tree/unique indexes and peer ranges are unchanged.
+
+### Added
+
+- **Extended entity indexes (`EntityIndexDefinition`).** `indexes` on `defineEntity()` now supports `method` (`'btree' | 'gin' | 'gist' | 'hash'`), allowlisted PostgreSQL operator classes (`gin_trgm_ops`, `gist_trgm_ops`, `jsonb_ops`, `jsonb_path_ops`, `text_pattern_ops`, `varchar_pattern_ops` — per-column or as an index-level shorthand), structured partial-index predicates via `where` (e.g. `{ deletedAt: null }`, `{ active: true }`, `{ archivedAt: { isNotNull: true } }`), and optional `name`. `defineEntity()` validates method/opclass/field-type compatibility, enum values in `where`, single-column limits for `hash`, and rejects `encrypted: true` fields on trigram and pattern indexes. Non-btree, opclass, and partial indexes embed an 8-character hash of their canonical definition into the index name (`<base>_<hash8>`) so both `plumbus migrate generate` and `plumbus migrate push` detect `where` and `opclass` changes reliably; legacy plain B-tree indexes keep their exact existing names and 0.8.x behavior.
+- **PostgreSQL extension handling for trigram indexes (`pg_trgm`).** `plumbus migrate generate` prepends `CREATE EXTENSION IF NOT EXISTS "pg_trgm";` (with a statement breakpoint) when a migration creates a trigram index, `plumbus migrate push` ensures required extensions before pushing, `applyMigrations()` attaches an actionable managed-PostgreSQL hint on SQLSTATE `42501` / `42704` / `0A000` extension failures, and `plumbus doctor` (`checkRequiredPostgresExtensions`) verifies required extensions when entities declare them. Exported `collectRequiredExtensions` from `@plumbus/core/sdk`.
+- **Declarative full-text search (`searchVectors` + `textSearch`).** Entities can declare `searchVectors?: Record<string, { config, columns, indexName? }>` using any built-in PostgreSQL 15+ text-search configuration (`SearchConfig`) and 1–8 `string`/`enum` columns with optional `'A' | 'B' | 'C' | 'D'` weights (`SearchWeight`). Each vector compiles to a GIN expression index (`<table>_<vector>_fts_<hash8>`) with `coalesce("col", '')` and zero synthetic table columns, avoiding table rewrites, heap bloat, and leakage into `SELECT *`, `.returning()`, audit logs, or generated entity types. `encrypted: true` fields are rejected.
+- **Full-text query API across `findMany`, `findManyFields`, `count`, and `aggregate`.** Pass `textSearch: { vector, query, mode?: 'websearch' | 'plain' | 'phrase' }` (default `'websearch'`) with tenant isolation, soft-delete, and encrypted-field guards applied automatically. When `orderBy` is omitted, results default to `ts_rank(...) DESC, id ASC`; passing `orderBy` skips `ts_rank` (preventing collisions with entity fields named `rank`). Unknown vectors, invalid modes, NUL bytes, and queries over 1,024 characters fail with `DataValidationError`; empty/whitespace queries are no-ops.
+- **Deterministic in-memory `textSearch` in `@plumbus/core/testing`.** `createTestContext({ entities })` automatically wires `entity.searchVectors` into `createInMemoryRepository` (also configurable via `InMemoryRepositoryOptions`), supporting `websearch` (`AND`, `OR`, `"quoted phrases"`, `-negation`), `plain`, `phrase`, and weighted ranking with `simple`-style tokenization.
+- **Idempotent `DROP INDEX IF EXISTS` rewriting** in `framework-migration-rewriter.ts` so FTS and hashed index swaps stay idempotent across partial-state databases.
+
+### Upgrade
+
+1. Update `@plumbus/core` to `0.8.11`. No migration is required for existing entities.
+2. Optional: add trigram (`gin_trgm_ops`), JSONB (`jsonb_path_ops`), partial (`where`), or `searchVectors` definitions to your entities and run `plumbus migrate generate` + `plumbus migrate apply`. On managed PostgreSQL instances where the migration role cannot run `CREATE EXTENSION`, pre-install `pg_trgm` with a privileged role before applying trigram indexes.
+
 ## 0.8.10 — 2026-12-13
 
 ### Security

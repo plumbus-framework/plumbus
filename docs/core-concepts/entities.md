@@ -158,6 +158,55 @@ handler: async (ctx, input) => {
 
 For totals, averages, grouped rollups, or `COUNT(DISTINCT)`, use `aggregate()` instead of loading rows with `findMany` and reducing in memory. Filtering matches `findMany`/`count` (tenant scoping, soft-delete, and encrypted-field guards all apply). See [Data Layer → aggregate](../sdk-reference/data-layer.md#aggregatequery-options).
 
+## Indexes and Full-Text Search
+
+Entities can declare B-tree, GIN, GiST, and Hash indexes with allowlisted PostgreSQL operator classes and structured partial-index predicates (`where`), as well as declarative full-text search vectors (`searchVectors`):
+
+```typescript
+export const Article = defineEntity({
+  name: "Article",
+  tenantScoped: true,
+  fields: {
+    id: field.id(),
+    slug: field.string({ required: true }),
+    title: field.string({ required: true }),
+    body: field.string({ nullable: true }),
+    metadata: field.json({ nullable: true }),
+    deletedAt: field.timestamp({ nullable: true }),
+  },
+  indexes: [
+    ["createdAt"],                                                        // plain B-tree
+    { columns: ["body"], method: "gin", opclass: "gin_trgm_ops" },        // trigram index for ILIKE `search`
+    { columns: ["metadata"], method: "gin", opclass: "jsonb_path_ops" },  // JSONB containment
+    { columns: ["slug"], unique: true, where: { deletedAt: null } },      // soft-delete partial unique index
+  ],
+  searchVectors: {
+    content: {
+      config: "english",
+      columns: [{ field: "title", weight: "A" }, "body"],
+    },
+  },
+});
+```
+
+- **Trigram indexes (`pg_trgm`)**: `plumbus migrate generate` prepends `CREATE EXTENSION IF NOT EXISTS "pg_trgm";` and `plumbus migrate push` ensures it before pushing. On managed PostgreSQL instances where the app role cannot create extensions, pre-install `pg_trgm` with a privileged role (`plumbus doctor` checks extension availability).
+- **Full-text search (`searchVectors` + `textSearch`)**: each vector creates a hashed GIN expression index (`<table>_<vector>_fts_<hash8>`) with no synthetic table column, so `SELECT *`, `.returning()`, and generated entity types stay untouched. Query with `textSearch` in `findMany`, `findManyFields`, `count`, or `aggregate`:
+
+```typescript
+const hits = await ctx.data.Article.findMany(
+  {},
+  {
+    textSearch: { vector: "content", query: 'postgres "full text" -draft', mode: "websearch" },
+    limit: 20,
+  },
+);
+```
+
+- **Ranking**: omitting `orderBy` orders by `ts_rank(...) DESC, id ASC` (`ts_rank` recomputes `to_tsvector` per matched row; pass `orderBy` to skip it).
+- **Index naming:** plain B-tree indexes without `opclass`/`where` use explicit `name` verbatim. Non-btree, opclass, or partial indexes append `_<hash8>` to the base name (so `name` has up to 54 usable bytes under PostgreSQL's 63-byte limit) so `plumbus migrate push` detects `where`/`opclass` edits. Similarly, `searchVectors` entries accept `indexName` (up to 49 usable bytes) to emit `<indexName>_fts_<hash8>`.
+- **Guards & operational caveats**: `encrypted: true` fields are rejected from trigram/pattern indexes and `searchVectors`. PostgreSQL caps a single `tsvector` at 1 MB (chunk or use RAG for multi-MB blobs), negation-only queries (`-term`) cannot use the GIN index, and generated `CREATE INDEX` statements are non-concurrent.
+- **In-memory testing**: pass `entities: [Article]` to `createTestContext()` to enable deterministic `simple`-style `textSearch` (`websearch`, `plain`, `phrase`, weights). For non-`simple` configs (e.g. `"english"`), in-memory tests only verify exact-token/boolean/phrase/weight logic — stemming and stop words are PostgreSQL-specific and must be verified against PostgreSQL.
+
 ## Database Schema Generation
 
 Entities are compiled into Drizzle ORM schemas:

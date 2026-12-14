@@ -116,8 +116,9 @@ vi.mock('drizzle-kit/api', () => ({
   })),
 }));
 
+const mockDrizzleExecute = vi.fn(async () => []);
 vi.mock('drizzle-orm/postgres-js', () => ({
-  drizzle: vi.fn(() => ({})),
+  drizzle: vi.fn(() => ({ execute: mockDrizzleExecute })),
 }));
 
 vi.mock('postgres', () => ({
@@ -176,6 +177,41 @@ describe('plumbus migrate', () => {
       expect(collectSchemas).toHaveBeenCalled();
       expect(generateDrizzleJson).toHaveBeenCalled();
       expect(generateMigration).toHaveBeenCalled();
+    });
+
+    it('prepends CREATE EXTENSION IF NOT EXISTS "pg_trgm" with breakpoint when trigram index is generated', async () => {
+      vi.mocked(discoverResources).mockResolvedValueOnce({
+        capabilities: [],
+        entities: [
+          {
+            name: 'Doc',
+            fields: {
+              id: { type: 'id', options: {} },
+              body: { type: 'string', options: {} },
+            },
+            indexes: [{ columns: ['body'], method: 'gin', opclass: 'gin_trgm_ops' }],
+          } as any,
+        ],
+        flows: [],
+        events: [],
+        prompts: [],
+        translations: [],
+      } as any);
+      vi.mocked(generateMigration).mockResolvedValueOnce([
+        'CREATE INDEX "doc_body_gin_12345678_idx" ON "doc" USING gin ("body" gin_trgm_ops);',
+      ]);
+
+      const program = createTestProgram();
+      await program.parseAsync(['node', 'plumbus', 'migrate', 'generate']);
+
+      const sqlWrite = mockWriteFileSync.mock.calls.find(
+        ([filePath]) => typeof filePath === 'string' && filePath.endsWith('.sql'),
+      );
+      expect(sqlWrite).toBeDefined();
+      const writtenSql = String(sqlWrite?.[1] ?? '');
+      expect(writtenSql).toMatch(
+        /^CREATE EXTENSION IF NOT EXISTS "pg_trgm";\n--> statement-breakpoint\nCREATE INDEX IF NOT EXISTS /,
+      );
     });
 
     it('warns when no entities are found', async () => {
@@ -428,6 +464,48 @@ describe('plumbus migrate', () => {
       const parsed = JSON.parse(output?.[0] as string);
       expect(parsed.error).toContain('interactive resolution');
       expect(parsed.error).toContain('plumbus migrate reconcile');
+    });
+
+    it('ensures required PostgreSQL extensions before pushSchema and surfaces privilege hint on failure', async () => {
+      const trgmResources = {
+        capabilities: [],
+        entities: [
+          {
+            name: 'Doc',
+            fields: {
+              id: { type: 'id', options: {} },
+              body: { type: 'string', options: {} },
+            },
+            indexes: [{ columns: ['body'], method: 'gin', opclass: 'gin_trgm_ops' }],
+          } as any,
+        ],
+        flows: [],
+        events: [],
+        prompts: [],
+        translations: [],
+      } as any;
+
+      vi.mocked(discoverResources).mockResolvedValueOnce(trgmResources);
+      const program = createTestProgram();
+      await program.parseAsync(['node', 'plumbus', 'migrate', 'push', '--json']);
+
+      expect(mockDrizzleExecute).toHaveBeenCalledTimes(1);
+      expect(pushSchema).toHaveBeenCalledTimes(1);
+
+      vi.clearAllMocks();
+      vi.spyOn(console, 'log').mockImplementation(() => {});
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      vi.mocked(discoverResources).mockResolvedValueOnce(trgmResources);
+      mockDrizzleExecute.mockRejectedValueOnce(new Error('permission denied to create extension'));
+
+      const program2 = createTestProgram();
+      await program2.parseAsync(['node', 'plumbus', 'migrate', 'push', '--json']);
+
+      expect(pushSchema).not.toHaveBeenCalled();
+      const errOut = vi
+        .mocked(console.log)
+        .mock.calls.find((c) => typeof c[0] === 'string' && c[0].includes('pg_trgm'));
+      expect(errOut?.[0]).toContain('managed PostgreSQL');
     });
   });
 

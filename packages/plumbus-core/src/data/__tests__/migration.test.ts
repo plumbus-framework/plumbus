@@ -11,6 +11,7 @@ import { field } from '../../fields/index.js';
 import { generateDrizzleSchema } from '../schema-generator.js';
 import type { EntityDefinition } from '../../types/entity.js';
 import {
+  applyMigrations,
   collectSchemas,
   readPendingMigrations,
   reconcileMigrationHistory,
@@ -374,6 +375,48 @@ describe('rollbackLastMigration', () => {
     expect(createSchema.sql).toContain('CREATE SCHEMA IF NOT EXISTS "drizzle"');
     expect(createTable.sql).toContain(
       'CREATE TABLE IF NOT EXISTS "drizzle"."__drizzle_migrations"',
+    );
+  });
+});
+
+describe('applyMigrations extension SQLSTATE hints', () => {
+  it('attaches managed-Postgres hint on SQLSTATE 42501 for CREATE EXTENSION and 42704 for gin_trgm_ops, not unrelated errors', async () => {
+    const runWithError = async (sqlText: string, err: Error) => {
+      const migrationsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'plumbus-migrations-'));
+      tempDirs.push(migrationsDir);
+      writeMigrationFixture(migrationsDir, [{ tag: '0001_ext', sql: sqlText, when: 1000 }]);
+
+      const tx = { execute: vi.fn().mockRejectedValueOnce(err) };
+      const db = {
+        execute: vi
+          .fn()
+          .mockResolvedValueOnce([]) // CREATE SCHEMA
+          .mockResolvedValueOnce([]) // CREATE TABLE
+          .mockResolvedValueOnce([]) // legacy table check
+          .mockResolvedValueOnce([]), // applied hashes
+        transaction: vi.fn(async (cb: (client: typeof tx) => Promise<void>) => cb(tx)),
+      };
+      return applyMigrations({ db: db as any, migrationsFolder: migrationsDir });
+    };
+
+    const permErr = Object.assign(new Error('permission denied'), { code: '42501' });
+    await expect(
+      runWithError('CREATE EXTENSION IF NOT EXISTS "pg_trgm";', permErr),
+    ).rejects.toThrow(/managed PostgreSQL/);
+
+    const missingOpErr = Object.assign(new Error('non-English locale message'), {
+      cause: { code: '42704' },
+    });
+    await expect(
+      runWithError(
+        'CREATE INDEX "doc_body_gin" ON "doc" USING gin ("body" gin_trgm_ops);',
+        missingOpErr,
+      ),
+    ).rejects.toThrow(/managed PostgreSQL/);
+
+    const unrelatedErr = Object.assign(new Error('syntax error'), { code: '42601' });
+    await expect(runWithError('CREATE TABLE "doc" ("id" uuid);', unrelatedErr)).rejects.not.toThrow(
+      /managed PostgreSQL/,
     );
   });
 });

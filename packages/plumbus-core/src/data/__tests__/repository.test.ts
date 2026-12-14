@@ -1056,4 +1056,78 @@ describe('createRepository', () => {
       expect(batchSizes).toEqual([500, 500, 200]);
     });
   });
+
+  describe('textSearch validation and guards', () => {
+    it('rejects unknown vector, prototype key, invalid mode, and over-long query', async () => {
+      const entity: EntityDefinition = {
+        ...makeEntity(),
+        searchVectors: { content: { config: 'english', columns: ['title'] } },
+      };
+      const table = generateDrizzleSchema(entity);
+      const db = makeMockDb();
+      const repo = createRepository({ entity, table, db: db as any, auth: makeAuth() });
+
+      await expect(
+        repo.findMany({}, { textSearch: { vector: 'missing', query: 'hello' } }),
+      ).rejects.toMatchObject({ code: 'validation' });
+      await expect(
+        repo.findMany({}, { textSearch: { vector: 'toString', query: 'hello' } }),
+      ).rejects.toMatchObject({ code: 'validation' });
+      await expect(
+        repo.findMany(
+          {},
+          { textSearch: { vector: 'content', query: 'hello', mode: 'raw' as any } },
+        ),
+      ).rejects.toMatchObject({ code: 'validation' });
+      await expect(
+        repo.findMany({}, { textSearch: { vector: 'content', query: 'a'.repeat(1025) } }),
+      ).rejects.toMatchObject({ code: 'validation' });
+      await expect(
+        repo.findMany({}, { textSearch: { vector: 'content', query: 'hello\u0000world' } }),
+      ).rejects.toMatchObject({ code: 'validation' });
+    });
+
+    it('rejects encrypted vector columns at query time even if entity bypassed defineEntity', async () => {
+      const entity: EntityDefinition = {
+        name: 'SecretDoc',
+        fields: {
+          id: field.id(),
+          secretTitle: field.string({ encrypted: true }),
+        },
+        searchVectors: { content: { config: 'simple', columns: ['secretTitle'] } },
+      };
+      const table = generateDrizzleSchema(entity);
+      const db = makeMockDb();
+      const repo = createRepository({
+        entity,
+        table,
+        db: db as any,
+        auth: makeAuth(),
+        encryptionKey: Buffer.alloc(32, 1),
+      });
+
+      await expect(
+        repo.findMany({}, { textSearch: { vector: 'content', query: 'secret' } }),
+      ).rejects.toThrow(/encrypted/);
+    });
+
+    it('treats empty or whitespace-only textSearch query as a no-op', async () => {
+      const entity: EntityDefinition = {
+        ...makeEntity(),
+        searchVectors: { content: { config: 'english', columns: ['title'] } },
+      };
+      const table = generateDrizzleSchema(entity);
+      const chainable = {
+        from: vi.fn().mockReturnThis(),
+        where: vi.fn().mockResolvedValueOnce([{ id: '1', title: 'Hello' }]),
+        orderBy: vi.fn().mockReturnThis(),
+      };
+      const db = { select: vi.fn().mockReturnValue(chainable) };
+      const repo = createRepository({ entity, table, db: db as any, auth: makeAuth() });
+
+      const rows = await repo.findMany({}, { textSearch: { vector: 'content', query: '   ' } });
+      expect(rows).toHaveLength(1);
+      expect(chainable.orderBy).not.toHaveBeenCalled();
+    });
+  });
 });

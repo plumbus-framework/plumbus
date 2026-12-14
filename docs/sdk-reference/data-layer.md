@@ -144,7 +144,7 @@ interface Repository<
   ): Promise<Pick<T, K>[]>;
 
   // Count rows matching query (tenant scoping applies like findMany)
-  count(query?: Partial<T>, options?: Pick<QueryOptions, 'dateFilters' | 'search' | 'in' | 'notEq'>): Promise<number>;
+  count(query?: Partial<T>, options?: Pick<QueryOptions, 'dateFilters' | 'search' | 'textSearch' | 'in' | 'notEq'>): Promise<number>;
 
   // SUM / AVG / MIN / MAX / COUNT / COUNT(DISTINCT), optionally grouped — see below
   aggregate(query?: Partial<T>, options?: AggregateOptions): Promise<AggregateRow[]>;
@@ -250,6 +250,8 @@ interface QueryOptions {
   dateFilters?: Record<string, { gte?: Date; lte?: Date }>;
   /** OR-of-ILIKE across the given entity fields for a free-text term */
   search?: { columns: string[]; term: string };
+  /** Full-text search against a declared `entity.searchVectors` entry */
+  textSearch?: { vector: string; query: string; mode?: 'websearch' | 'plain' | 'phrase' };
   /** field → allowed values (SQL IN). Empty arrays ignored */
   in?: Record<string, Array<string | number>>;
   /** field → value the row must NOT equal (SQL <>) */
@@ -281,7 +283,7 @@ const active = await ctx.data.User.count({ status: "active" });
 
 ### `aggregate(query?, options?)`
 
-Compute `SUM` / `AVG` / `MIN` / `MAX` / `COUNT` / `COUNT(DISTINCT)` in the database, optionally with `GROUP BY`, instead of loading rows to reduce in memory. Filtering reuses the exact `findMany`/`count` semantics — the `query` equality argument plus `dateFilters`/`search`/`in`/`notEq` — and tenant scoping, soft-delete, and encrypted-field guards all apply unchanged.
+Compute `SUM` / `AVG` / `MIN` / `MAX` / `COUNT` / `COUNT(DISTINCT)` in the database, optionally with `GROUP BY`, instead of loading rows to reduce in memory. Filtering reuses the exact `findMany`/`count` semantics — the `query` equality argument plus `dateFilters`/`search`/`textSearch`/`in`/`notEq` — and tenant scoping, soft-delete, and encrypted-field guards all apply unchanged.
 
 Without `groupBy`, returns exactly one grand-total row (even over zero matches, where `SUM` is `0`). With `groupBy`, returns one row per group that has matching records.
 
@@ -290,7 +292,7 @@ type AggregateValue = string | number | boolean | Date | null;
 type AggregateRow = Record<string, AggregateValue>;
 
 interface AggregateOptions
-  extends Pick<QueryOptions, 'dateFilters' | 'search' | 'in' | 'notEq'> {
+  extends Pick<QueryOptions, 'dateFilters' | 'search' | 'textSearch' | 'in' | 'notEq'> {
   groupBy?: string | string[];
   sum?: string | string[];
   avg?: string | string[];

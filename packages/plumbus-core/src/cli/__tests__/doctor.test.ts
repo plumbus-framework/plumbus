@@ -11,6 +11,7 @@ import {
   checkNodeVersion,
   checkPlumbusUi,
   checkPostgreSQL,
+  checkRequiredPostgresExtensions,
   checkRedis,
   checkTypeScript,
   runDoctorChecks,
@@ -327,5 +328,42 @@ describe('MCP doctor checks', () => {
   it('checkMcpSkillFilesFresh returns null or non-failing in test env', async () => {
     const result = await checkMcpSkillFilesFresh();
     expect(result === null || ['ok', 'warn'].includes(result.status)).toBe(true);
+  });
+});
+
+describe('PostgreSQL extension doctor check', () => {
+  it('returns null when no entity declares indexes requiring extensions', async () => {
+    const tempDir = mkdtempSync(path.join(tmpdir(), 'plumbus-doctor-ext-none-'));
+    try {
+      vi.spyOn(process, 'cwd').mockReturnValue(tempDir);
+      const result = await checkRequiredPostgresExtensions();
+      expect(result).toBeNull();
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('warns when an entity requires pg_trgm and config/app.config.ts is absent', async () => {
+    const tempDir = mkdtempSync(path.join(tmpdir(), 'plumbus-doctor-ext-trgm-'));
+    try {
+      mkdirSync(path.join(tempDir, 'app', 'entities'), { recursive: true });
+      writeFileSync(
+        path.join(tempDir, 'app', 'entities', 'doc.entity.ts'),
+        `export const Doc = {
+          name: 'Doc',
+          fields: { id: { type: 'id', options: {} }, body: { type: 'string', options: {} } },
+          indexes: [{ columns: ['body'], method: 'gin', opclass: 'gin_trgm_ops' }],
+        };`,
+        'utf-8',
+      );
+      vi.spyOn(process, 'cwd').mockReturnValue(tempDir);
+      const result = await checkRequiredPostgresExtensions();
+      expect(result).not.toBeNull();
+      expect(result?.name).toBe('postgresql-extensions');
+      expect(result?.status).toBe('warn');
+      expect(result?.message).toContain('pg_trgm');
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 });

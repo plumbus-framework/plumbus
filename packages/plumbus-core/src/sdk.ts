@@ -171,6 +171,7 @@ export {
   EntityRegistry,
   applyMigrations,
   collectMaskedFieldsFromEntities,
+  collectRequiredExtensions,
   collectSchemas,
   createRepository,
   decryptFieldValue,

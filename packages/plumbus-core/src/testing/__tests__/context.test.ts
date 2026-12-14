@@ -396,6 +396,227 @@ describe('createInMemoryRepository', () => {
   it('aggregate: throws when neither a group column nor an aggregate is requested', async () => {
     await expect(ledger().aggregate({}, {})).rejects.toThrow(/at least one/);
   });
+
+  describe('in-memory textSearch', () => {
+    const searchVectors = {
+      content: {
+        config: 'english' as const,
+        columns: [{ field: 'title', weight: 'A' as const }, 'body'],
+      },
+    };
+
+    const makeArticleRepo = () =>
+      createInMemoryRepository(
+        [
+          {
+            id: 'a1',
+            category: 'tech',
+            views: 10,
+            title: 'Postgres Full Text',
+            body: 'Learn search indexing and ranking.',
+          },
+          {
+            id: 'a2',
+            category: 'tech',
+            views: 25,
+            title: 'Intro to Databases',
+            body: 'Postgres supports full text search out of the box.',
+          },
+          {
+            id: 'a3',
+            category: 'news',
+            views: 5,
+            title: 'Quick Brown',
+            body: 'Fox jumps over the lazy dog while running fast.',
+          },
+          {
+            id: 'a4',
+            category: 'news',
+            views: 15,
+            title: 'Another Postgres Note',
+            body: 'No deprecation warnings here.',
+          },
+        ],
+        { searchVectors, entityName: 'Article' },
+      );
+
+    it('websearch: supports implicit AND, OR grouping, negation, quoted phrases, unterminated quote, and negation-only', async () => {
+      const repo = makeArticleRepo();
+
+      // Implicit AND
+      const both = await repo.findMany(
+        {},
+        { textSearch: { vector: 'content', query: 'postgres ranking' } },
+      );
+      expect(both.map((r) => r.id)).toEqual(['a1']);
+
+      // OR grouping
+      const either = await repo.findMany(
+        {},
+        { textSearch: { vector: 'content', query: 'ranking OR fox' } },
+      );
+      expect(either.map((r) => r.id).sort()).toEqual(['a1', 'a3']);
+
+      // Negation
+      const negated = await repo.findMany(
+        {},
+        { textSearch: { vector: 'content', query: 'postgres -ranking' } },
+      );
+      expect(negated.map((r) => r.id).sort()).toEqual(['a2', 'a4']);
+
+      // Quoted phrase spanning title -> body boundary ("quick brown fox")
+      const phrase = await repo.findMany(
+        {},
+        { textSearch: { vector: 'content', query: '"brown fox"' } },
+      );
+      expect(phrase.map((r) => r.id)).toEqual(['a3']);
+
+      // Unterminated quote runs to end of input
+      const unterminated = await repo.findMany(
+        {},
+        { textSearch: { vector: 'content', query: '"lazy dog' } },
+      );
+      expect(unterminated.map((r) => r.id)).toEqual(['a3']);
+
+      // Negation-only matches rows lacking the term
+      const onlyNeg = await repo.findMany(
+        {},
+        { textSearch: { vector: 'content', query: '-postgres' } },
+      );
+      expect(onlyNeg.map((r) => r.id)).toEqual(['a3']);
+    });
+
+    it('supports plain and phrase modes', async () => {
+      const repo = makeArticleRepo();
+
+      // plain treats "OR" as a literal required word, not operator
+      const plain = await repo.findMany(
+        {},
+        { textSearch: { vector: 'content', query: 'postgres search', mode: 'plain' } },
+      );
+      expect(plain.map((r) => r.id).sort()).toEqual(['a1', 'a2']);
+
+      // phrase requires consecutive words
+      const phraseHit = await repo.findMany(
+        {},
+        { textSearch: { vector: 'content', query: 'full text search', mode: 'phrase' } },
+      );
+      expect(phraseHit.map((r) => r.id)).toEqual(['a2']);
+
+      const phraseMiss = await repo.findMany(
+        {},
+        { textSearch: { vector: 'content', query: 'postgres ranking', mode: 'phrase' } },
+      );
+      expect(phraseMiss).toEqual([]);
+    });
+
+    it('ranks higher-weight matches first, tie-breaks by id ASC, and respects explicit orderBy', async () => {
+      const repo = makeArticleRepo();
+
+      // a1 & a4 have "postgres" in A-weighted title (1.0), a2 has it only in D-weighted body (0.1).
+      // Tie between a1 and a4 breaks by id ASC -> a1, a4, a2.
+      const ranked = await repo.findMany(
+        {},
+        { textSearch: { vector: 'content', query: 'postgres' } },
+      );
+      expect(ranked.map((r) => r.id)).toEqual(['a1', 'a4', 'a2']);
+
+      // Explicit orderBy overrides relevance ranking
+      const byViews = await repo.findMany(
+        {},
+        {
+          textSearch: { vector: 'content', query: 'postgres' },
+          orderBy: 'views',
+          orderDir: 'desc',
+        },
+      );
+      expect(byViews.map((r) => r.id)).toEqual(['a2', 'a4', 'a1']);
+    });
+
+    it('handles empty query (no-op), zero-token query (empty), and validation errors', async () => {
+      const repo = makeArticleRepo();
+
+      expect(
+        await repo.findMany({}, { textSearch: { vector: 'content', query: '   ' } }),
+      ).toHaveLength(4);
+      expect(
+        await repo.findMany({}, { textSearch: { vector: 'content', query: '!!! ---' } }),
+      ).toEqual([]);
+
+      await expect(
+        repo.findMany({}, { textSearch: { vector: 'missing', query: 'postgres' } }),
+      ).rejects.toMatchObject({ code: 'validation' });
+      await expect(
+        repo.findMany(
+          {},
+          { textSearch: { vector: 'content', query: 'postgres', mode: 'raw' as any } },
+        ),
+      ).rejects.toMatchObject({ code: 'validation' });
+      await expect(
+        repo.findMany({}, { textSearch: { vector: 'content', query: 'x'.repeat(1025) } }),
+      ).rejects.toMatchObject({ code: 'validation' });
+      await expect(
+        repo.findMany({}, { textSearch: { vector: 'content', query: 'bad\u0000byte' } }),
+      ).rejects.toMatchObject({ code: 'validation' });
+    });
+
+    it('honors textSearch in count, aggregate, and findManyFields', async () => {
+      const repo = makeArticleRepo();
+      const filter = { textSearch: { vector: 'content', query: 'postgres' } };
+
+      expect(await repo.count({}, filter)).toBe(3);
+      expect(await repo.aggregate({}, { ...filter, sum: 'views', count: true })).toEqual([
+        { sum_views: 50, count: 3 },
+      ]);
+      const projected = await repo.findManyFields?.({}, ['id', 'title'], filter);
+      expect(projected?.map((r) => r.id)).toEqual(['a1', 'a4', 'a2']);
+    });
+
+    it('uses simple tokenization without stemming (pinned: running does not match run)', async () => {
+      const repo = makeArticleRepo();
+      const hits = await repo.findMany({}, { textSearch: { vector: 'content', query: 'run' } });
+      expect(hits).toEqual([]);
+      const exact = await repo.findMany(
+        {},
+        { textSearch: { vector: 'content', query: 'running' } },
+      );
+      expect(exact.map((r) => r.id)).toEqual(['a3']);
+    });
+
+    it('wires entity searchVectors automatically through createTestContext({ entities })', async () => {
+      const Article = {
+        name: 'Article',
+        fields: {
+          id: { type: 'id' as const, options: {} },
+          title: { type: 'string' as const, options: {} },
+        },
+        searchVectors: { content: { config: 'simple' as const, columns: ['title'] } },
+      };
+      const ctx = createTestContext({
+        entities: [Article],
+        data: {
+          Article: [
+            { id: '1', title: 'Hello Plumbus' },
+            { id: '2', title: 'Goodbye World' },
+          ],
+        },
+      });
+      const rows = await ctx.data.Article?.findMany(
+        {},
+        { textSearch: { vector: 'content', query: 'plumbus' } },
+      );
+      expect(rows).toEqual([{ id: '1', title: 'Hello Plumbus' }]);
+      expect(
+        await ctx.data.Article?.count({}, { textSearch: { vector: 'content', query: 'plumbus' } }),
+      ).toBe(1);
+      expect(
+        await ctx.data.Article?.aggregate(
+          {},
+          { textSearch: { vector: 'content', query: 'plumbus' }, count: true },
+        ),
+      ).toEqual([{ count: 1 }]);
+    });
+  });
 });
 
 // ── createTestData ──

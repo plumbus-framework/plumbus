@@ -22,11 +22,13 @@ import {
 } from '../../data/framework-migration-rewriter.js';
 import {
   applyMigrations,
+  collectExtensionsForStatements,
+  collectRequiredExtensions,
   collectSchemas,
   readPendingMigrations,
   reconcileMigrationHistory,
   rollbackLastMigration,
-} from '../../data/migration.js';
+} from '../../data/index.js';
 import { discoverResources } from '../discover.js';
 import { info, error as logError, resolvePath, success, warn } from '../utils.js';
 
@@ -237,6 +239,17 @@ export function registerMigrateCommand(program: Command): void {
               info(line);
             }
           }
+        }
+
+        const requiredExtensions = collectExtensionsForStatements(
+          resources.entities,
+          finalStatements,
+        );
+        if (requiredExtensions.length > 0) {
+          const extStmts = requiredExtensions.map(
+            (ext) => `CREATE EXTENSION IF NOT EXISTS "${ext}";\n--> statement-breakpoint`,
+          );
+          finalStatements = [...extStmts, ...finalStatements];
         }
 
         const migrationSql = finalStatements.join('\n');
@@ -653,6 +666,23 @@ export function registerMigrateCommand(program: Command): void {
               logError(msg);
             }
             return;
+          }
+
+          const pushExtensions = collectRequiredExtensions(resources.entities);
+          if (pushExtensions.length > 0) {
+            const { sql: drizzleSql } = await import('drizzle-orm');
+            for (const ext of pushExtensions) {
+              try {
+                await conn.db.execute(drizzleSql.raw(`CREATE EXTENSION IF NOT EXISTS "${ext}"`));
+              } catch (extErr) {
+                const detail = extErr instanceof Error ? extErr.message : String(extErr);
+                throw new Error(
+                  `Failed to ensure PostgreSQL extension "${ext}" before schema push: ${detail}\n` +
+                    `  Hint: On managed PostgreSQL (RDS, Cloud SQL, Supabase, Neon), pre-install "${ext}" with a privileged role (` +
+                    `CREATE EXTENSION IF NOT EXISTS "${ext}";) and ensure its schema is on search_path.`,
+                );
+              }
+            }
           }
 
           const { pushSchema } = await import('drizzle-kit/api');

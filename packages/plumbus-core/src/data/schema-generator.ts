@@ -1,3 +1,4 @@
+import { sql } from 'drizzle-orm';
 import {
   bigint,
   boolean,
@@ -12,8 +13,16 @@ import {
   uuid,
   type PgTableWithColumns,
 } from 'drizzle-orm/pg-core';
-import type { EntityDefinition } from '../types/entity.js';
+import { IndexMethod, type EntityDefinition } from '../types/entity.js';
 import type { FieldDescriptor } from '../types/fields.js';
+import {
+  buildIndexWhereSql,
+  buildSearchVectorExpression,
+  buildSearchVectorIndexName,
+  camelToSnake,
+  normalizeEntityIndex,
+  resolveEntityIndexName,
+} from './search-vector.js';
 
 /**
  * Convert an EntityDefinition into a Drizzle pgTable schema.
@@ -48,19 +57,42 @@ export function generateDrizzleSchema(entity: EntityDefinition): PgTableWithColu
     const indexes: any[] = [];
 
     if (entity.indexes) {
-      for (let i = 0; i < entity.indexes.length; i++) {
-        const entry = entity.indexes[i];
+      for (const entry of entity.indexes) {
         if (!entry) continue;
-        const idxFields: string[] = Array.isArray(entry) ? entry : entry.columns;
-        const isUnique = Array.isArray(entry) ? false : entry.unique === true;
-        if (idxFields.length === 0) continue;
-        const idxName = `${tableName}_${idxFields.map(camelToSnake).join('_')}_idx`;
+        const norm = normalizeEntityIndex(entry);
+        if (norm.columns.length === 0) continue;
 
-        const cols = idxFields.map((f: string) => (table as any)[f]).filter(Boolean);
-        if (cols.length > 0) {
-          const [first, ...rest] = cols;
-          indexes.push((isUnique ? uniqueIndex(idxName) : index(idxName)).on(first, ...rest));
+        const idxName = resolveEntityIndexName(tableName, entry);
+        const colExprs = norm.columns
+          .map((spec) => {
+            const col = (table as any)[spec.column];
+            if (!col) return null;
+            return spec.opclass ? col.op(spec.opclass) : col;
+          })
+          .filter(Boolean);
+
+        if (colExprs.length > 0) {
+          const [first, ...rest] = colExprs;
+          let idxBuilder: any;
+          if (norm.method === IndexMethod.btree) {
+            idxBuilder = (norm.unique ? uniqueIndex(idxName) : index(idxName)).on(first, ...rest);
+          } else {
+            idxBuilder = index(idxName).using(norm.method, first, ...rest);
+          }
+          if (norm.where && Object.keys(norm.where).length > 0) {
+            idxBuilder = idxBuilder.where(sql.raw(buildIndexWhereSql(norm.where)));
+          }
+          indexes.push(idxBuilder);
         }
+      }
+    }
+
+    // Declarative full-text search vectors → GIN expression indexes (no synthetic column)
+    if (entity.searchVectors) {
+      for (const [vectorName, vectorDef] of Object.entries(entity.searchVectors)) {
+        const ftsIdxName = buildSearchVectorIndexName(tableName, vectorName, vectorDef);
+        const expr = buildSearchVectorExpression(vectorDef);
+        indexes.push(index(ftsIdxName).using('gin', sql.raw(expr)));
       }
     }
 
@@ -145,14 +177,4 @@ export function generateSchemas(
     schemas.set(entity.name, generateDrizzleSchema(entity));
   }
   return schemas;
-}
-
-/**
- * Convert camelCase to snake_case for database naming.
- */
-function camelToSnake(str: string): string {
-  return str
-    .replace(/([A-Z])/g, '_$1')
-    .toLowerCase()
-    .replace(/^_/, '');
 }

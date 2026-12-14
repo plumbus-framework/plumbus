@@ -1,6 +1,10 @@
 import type { DecisionResult } from '@plumbus/ai-decision/types';
-import { PlumbusError } from '../errors/index.js';
-import { resolveSelectedFields } from '../data/index.js';
+import { DataValidationError, PlumbusError } from '../errors/index.js';
+import {
+  evaluateInMemoryTextSearch,
+  resolveSelectedFields,
+  TEXT_SEARCH_MAX_QUERY_LENGTH,
+} from '../data/index.js';
 // ── Test Context Builder ──
 // Factory for building test-friendly ExecutionContexts with mock services.
 
@@ -11,24 +15,25 @@ import { createExecutionContext } from '../execution/context-factory.js';
 import type { CapabilityContract } from '../types/capability.js';
 import type { IdempotencyStore } from '../idempotency/index.js';
 import type { AuditService } from '../types/audit.js';
-import type {
-  AggregateRow,
-  AggregateValue,
-  AIDocument,
-  AIService,
-  AIToolEnabledGenerateResult,
-  DataService,
-  EventService,
-  ExecutionContext,
-  FlowDescription,
-  FlowExecution,
-  FlowService,
-  LoggerService,
-  QueryOptions,
-  Repository,
-  TimeService,
+import {
+  TextSearchMode,
+  type AggregateRow,
+  type AggregateValue,
+  type AIDocument,
+  type AIService,
+  type AIToolEnabledGenerateResult,
+  type DataService,
+  type EventService,
+  type ExecutionContext,
+  type FlowDescription,
+  type FlowExecution,
+  type FlowService,
+  type LoggerService,
+  type QueryOptions,
+  type Repository,
+  type TimeService,
 } from '../types/context.js';
-import type { EntityDefinition } from '../types/entity.js';
+import type { EntityDefinition, SearchVectorDefinition } from '../types/entity.js';
 import type { FieldDescriptor } from '../types/fields.js';
 import type { AuthContext } from '../types/security.js';
 import { buildEntityFieldMap, validateRecord } from './field-validation.js';
@@ -283,10 +288,19 @@ export function mockLogger(): MockLoggerService {
 
 // ── In-Memory Repository ──
 
+export interface InMemoryRepositoryOptions {
+  /** Declarative search vectors (mirrors `entity.searchVectors`) for in-memory `textSearch`. */
+  searchVectors?: Record<string, SearchVectorDefinition>;
+  /** Optional entity name included in validation error metadata. */
+  entityName?: string;
+}
+
+const VALID_IN_MEMORY_TEXT_SEARCH_MODES = new Set<string>(Object.values(TextSearchMode));
+
 /** Create an in-memory repository for testing entity operations */
 export function createInMemoryRepository<
   T extends Record<string, unknown> = Record<string, unknown>,
->(initialData?: T[]): Repository<T> {
+>(initialData?: T[], repoOptions?: InMemoryRepositoryOptions): Repository<T> {
   const store = new Map<string, T>();
   let idCounter = 0;
   if (initialData) {
@@ -356,6 +370,57 @@ export function createInMemoryRepository<
         ),
       );
     }
+
+    let textSearchScores: Map<T, number> | null = null;
+    if (options?.textSearch) {
+      const ts = options.textSearch;
+      const vectors = repoOptions?.searchVectors;
+      const entityLabel = repoOptions?.entityName ?? 'unknown';
+      if (!vectors || !Object.hasOwn(vectors, ts.vector)) {
+        throw new DataValidationError(
+          `Unknown search vector "${ts.vector}" on entity "${entityLabel}"`,
+          { entity: entityLabel, field: 'textSearch', vector: ts.vector },
+        );
+      }
+      const mode = ts.mode ?? TextSearchMode.websearch;
+      if (!VALID_IN_MEMORY_TEXT_SEARCH_MODES.has(mode)) {
+        throw new DataValidationError(`Invalid textSearch mode "${String(mode)}"`, {
+          entity: entityLabel,
+          field: 'textSearch',
+          mode,
+        });
+      }
+      if (typeof ts.query !== 'string') {
+        throw new DataValidationError('textSearch.query must be a string', {
+          entity: entityLabel,
+          field: 'textSearch',
+        });
+      }
+      if (ts.query.includes('\u0000')) {
+        throw new DataValidationError('textSearch.query must not contain NUL bytes', {
+          entity: entityLabel,
+          field: 'textSearch',
+        });
+      }
+      if (ts.query.length > TEXT_SEARCH_MAX_QUERY_LENGTH) {
+        throw new DataValidationError(
+          `textSearch.query exceeds maximum length of ${TEXT_SEARCH_MAX_QUERY_LENGTH} characters`,
+          {
+            entity: entityLabel,
+            field: 'textSearch',
+            length: ts.query.length,
+            maxLength: TEXT_SEARCH_MAX_QUERY_LENGTH,
+          },
+        );
+      }
+      if (ts.query.trim().length > 0) {
+        const def = vectors[ts.vector] as SearchVectorDefinition;
+        const scored = evaluateInMemoryTextSearch(results, def, ts.query, mode);
+        textSearchScores = new Map(scored.map((s) => [s.row, s.score]));
+        results = scored.map((s) => s.row);
+      }
+    }
+
     if (options?.orderBy) {
       const specs =
         typeof options.orderBy === 'string'
@@ -371,6 +436,18 @@ export function createInMemoryRepository<
           if (av < bv) return -1 * dir;
           if (av > bv) return 1 * dir;
         }
+        return 0;
+      });
+    } else if (textSearchScores) {
+      const scores = textSearchScores;
+      results.sort((a, b) => {
+        const sa = scores.get(a) ?? 0;
+        const sb = scores.get(b) ?? 0;
+        if (sa !== sb) return sb - sa;
+        const ida = String((a as any).id ?? '');
+        const idb = String((b as any).id ?? '');
+        if (ida < idb) return -1;
+        if (ida > idb) return 1;
         return 0;
       });
     }
@@ -457,6 +534,7 @@ export function createInMemoryRepository<
       const rows = filterRows(query, {
         dateFilters: options?.dateFilters,
         search: options?.search,
+        textSearch: options?.textSearch,
         in: options?.in,
         notEq: options?.notEq,
       });
@@ -633,10 +711,21 @@ export function createTestData(
   entityDefs?: EntityDefinition[],
 ): DataService {
   const fieldMap = entityDefs ? buildEntityFieldMap(entityDefs) : null;
+  const searchVectorMap = entityDefs
+    ? new Map(
+        entityDefs
+          .filter((e) => e.searchVectors)
+          .map((e) => [e.name, e.searchVectors as Record<string, SearchVectorDefinition>]),
+      )
+    : null;
   const dataService: DataService = {};
 
   function makeRepo(name: string, records?: Record<string, unknown>[]): Repository {
-    const repo = createInMemoryRepository(records);
+    const searchVectors = searchVectorMap?.get(name);
+    const repo = createInMemoryRepository(records, {
+      entityName: name,
+      ...(searchVectors ? { searchVectors } : {}),
+    });
     const fields = fieldMap?.get(name);
     return fields ? withFieldValidation(repo, name, fields) : repo;
   }

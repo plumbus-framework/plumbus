@@ -109,6 +109,48 @@ const total = await ctx.data.User.count({ active: true }, filters);
 
 `findMany` applies `limit`/`offset`/`orderBy`; `count` returns the matching row count over the same filters (so page totals stay correct). `search` uses case-insensitive `ILIKE` (OR across columns), `in` is SQL `IN`, `notEq` is `<>`. Multi-column sort: `orderBy: [{ column: "name", dir: "asc" }, { column: "createdAt", dir: "desc" }]`. Tenant isolation and soft-delete filters are applied automatically.
 
+### Indexes, partial indexes & full-text search
+
+`indexes` accepts plain column tuples (`["email"]`) or object definitions supporting `unique`, `method` (`"btree" | "gin" | "gist" | "hash"`), allowlisted `opclass` (`"gin_trgm_ops"`, `"gist_trgm_ops"`, `"jsonb_ops"`, `"jsonb_path_ops"`, `"text_pattern_ops"`, `"varchar_pattern_ops"`), structured `where` predicates (e.g. `{ deletedAt: null }`), and explicit `name`:
+
+```ts
+export const Article = defineEntity({
+  name: "Article",
+  tenantScoped: true,
+  fields: {
+    id: field.id(),
+    slug: field.string({ required: true }),
+    title: field.string({ required: true }),
+    body: field.string({ nullable: true }),
+    metadata: field.json({ nullable: true }),
+    deletedAt: field.timestamp({ nullable: true }),
+  },
+  indexes: [
+    { columns: ["body"], method: "gin", opclass: "gin_trgm_ops" },           // accelerates `search` (ILIKE)
+    { columns: ["metadata"], method: "gin", opclass: "jsonb_path_ops" },    // accelerates JSONB queries
+    { columns: ["slug"], unique: true, where: { deletedAt: null } },        // partial unique index
+  ],
+  searchVectors: {
+    content: {
+      config: "english",
+      columns: [{ field: "title", weight: "A" }, "body"],
+    },
+  },
+});
+```
+
+- **Trigram indexes (`gin_trgm_ops` / `gist_trgm_ops`)**: `plumbus migrate generate` and `plumbus migrate push` emit `CREATE EXTENSION IF NOT EXISTS "pg_trgm";` automatically (on managed Postgres with restricted roles, pre-install `pg_trgm` with a privileged role; `plumbus doctor` verifies it).
+- **Full-text search (`searchVectors` + `textSearch`)**: backed by a GIN expression index (`<table>_<vector>_fts_<hash8>`) — no synthetic column is added to the table or generated types. Query via `findMany`, `findManyFields`, `count`, or `aggregate`:
+
+```ts
+const matches = await ctx.data.Article.findMany(
+  {},
+  { textSearch: { vector: "content", query: 'postgres "full text" -draft', mode: "websearch" }, limit: 20 },
+);
+```
+
+  Modes are `"websearch"` (default), `"plain"`, and `"phrase"`. When `orderBy` is omitted, results default to `ts_rank(...) DESC, id ASC` (`ts_rank` recomputes `to_tsvector` per matched row; pass `orderBy` to skip it). Empty/whitespace queries are no-ops; unknown vectors, unknown modes, NUL bytes, or queries > 1024 chars throw `DataValidationError`. Encrypted fields (`encrypted: true`) cannot be indexed in trigram/pattern indexes or `searchVectors`. Index naming: plain B-tree indexes use explicit `name` verbatim, while non-btree/opclass/partial indexes append `_<hash8>` (54 usable bytes for `name`) and `searchVectors` `indexName` appends `_fts_<hash8>` (49 usable bytes) to stay under PostgreSQL's 63-byte limit. Operational caveats: PostgreSQL caps a single `tsvector` at 1 MB (chunk or use RAG for multi-MB blobs), negation-only queries (`-term`) cannot use the GIN index, and generated `CREATE INDEX` statements are non-concurrent. In unit tests (`createTestContext({ entities: [Article] })`), `textSearch` uses deterministic `simple`-style tokenization — for non-`simple` configs (like `"english"`), unit tests only verify exact-token, boolean, phrase, and weight behavior; test stemming and stop words against PostgreSQL.
+
 ### Reading only some fields (core 0.8.3+)
 
 When a read needs a few columns of rows that also hold large fields (document bodies, transcripts), use `findManyFields(query, fields, options?)`. It selects only those columns in SQL and returns `Pick<T, K>[]`:

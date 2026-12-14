@@ -349,6 +349,38 @@ describe('ADD COLUMN idempotency', () => {
     expect(statements).toEqual(stmts);
     expect(summary.idempotentAddColumns).toEqual([]);
   });
+
+  it('wraps DROP INDEX with IF EXISTS and leaves already-idempotent statements untouched', () => {
+    const stmts = [
+      `DROP INDEX "article_content_fts_1a2b3c4d";`,
+      `DROP INDEX IF EXISTS "already_safe_idx";`,
+    ];
+    const { statements, summary } = rewriteFrameworkDriftMigration(stmts, makeReport({}));
+    expect(statements).toEqual([
+      `DROP INDEX IF EXISTS "article_content_fts_1a2b3c4d";`,
+      `DROP INDEX IF EXISTS "already_safe_idx";`,
+    ]);
+    expect(summary.droppedIndexes).toEqual(['article_content_fts_1a2b3c4d']);
+    expect(rewriteHadEffect(summary)).toBe(true);
+  });
+
+  it('wraps GIN FTS and partial CREATE INDEX statements with IF NOT EXISTS intact', () => {
+    const stmts = [
+      `CREATE INDEX "article_content_fts_1a2b3c4d" ON "article" USING gin ((setweight(to_tsvector('english'::regconfig, coalesce("title", '')), 'A') || to_tsvector('english'::regconfig, coalesce("body", ''))));`,
+      `CREATE UNIQUE INDEX "article_title_active_idx" ON "article" USING btree ("title") WHERE "deleted_at" IS NULL;`,
+    ];
+    const { statements, summary } = rewriteFrameworkDriftMigration(stmts, makeReport({}));
+    expect(statements[0]).toBe(
+      `CREATE INDEX IF NOT EXISTS "article_content_fts_1a2b3c4d" ON "article" USING gin ((setweight(to_tsvector('english'::regconfig, coalesce("title", '')), 'A') || to_tsvector('english'::regconfig, coalesce("body", ''))));`,
+    );
+    expect(statements[1]).toBe(
+      `CREATE UNIQUE INDEX IF NOT EXISTS "article_title_active_idx" ON "article" USING btree ("title") WHERE "deleted_at" IS NULL;`,
+    );
+    expect(summary.wrappedIndexes).toEqual([
+      'article_content_fts_1a2b3c4d',
+      'article_title_active_idx',
+    ]);
+  });
 });
 
 describe('formatRewriteSummary', () => {
@@ -358,6 +390,7 @@ describe('formatRewriteSummary', () => {
         alteredTables: [],
         droppedCreateTables: [],
         wrappedIndexes: [],
+        droppedIndexes: [],
         idempotentAddColumns: [],
         warnings: [],
       }),
@@ -369,6 +402,7 @@ describe('formatRewriteSummary', () => {
       alteredTables: [{ table: 'flow_executions', addedColumns: ['lease_owner'] }],
       droppedCreateTables: ['event_outbox'],
       wrappedIndexes: ['idx_a', 'idx_b'],
+      droppedIndexes: ['idx_old'],
       idempotentAddColumns: ['"timeline_event"."evidence"'],
       warnings: ['something is off'],
     });
@@ -376,6 +410,7 @@ describe('formatRewriteSummary', () => {
     expect(out).toContain('flow_executions: lease_owner');
     expect(out).toContain('event_outbox');
     expect(out).toContain('2 CREATE INDEX');
+    expect(out).toContain('1 DROP INDEX');
     expect(out).toContain('1 ALTER TABLE ADD COLUMN');
     expect(out).toContain('something is off');
   });

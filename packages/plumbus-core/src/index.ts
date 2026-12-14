@@ -35,6 +35,7 @@ export {
   checkPlumbusCore,
   checkPlumbusUi,
   checkPostgreSQL,
+  checkRequiredPostgresExtensions,
   checkRedis,
   checkTypeScript,
   commandRequiresProject,
