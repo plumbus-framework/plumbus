@@ -329,6 +329,23 @@ describe('Entity type generation', () => {
       expect(matches).toHaveLength(1);
     });
 
+    it('produces byte-identical Record/CreateInput/UpdateInput with or without searchVectors and extended indexes', () => {
+      const plain = mockEntity();
+      const withSearch = mockEntity({
+        indexes: [
+          { columns: ['name'], method: 'gin', opclass: 'gin_trgm_ops' },
+          { columns: ['email'], unique: true, where: { isActive: true } },
+        ],
+        searchVectors: {
+          profile: {
+            config: 'english',
+            columns: [{ field: 'name', weight: 'A' }, 'email'],
+          },
+        },
+      });
+      expect(generateEntityInterface(withSearch)).toBe(generateEntityInterface(plain));
+    });
+
     it('maps all field types correctly', () => {
       const entity = mockEntity({
         name: 'AllTypes',

@@ -16,6 +16,7 @@ export { chromium, firefox, webkit } from './playwright.js';
 export { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 export type {
   AIResponse,
+  InMemoryRepositoryOptions,
   MockAuditService,
   MockEventService,
   MockFlowService,

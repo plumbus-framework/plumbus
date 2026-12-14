@@ -20,6 +20,7 @@ import {
   parseAgentWiringVersion,
 } from './init.js';
 import { loadAppConfig, loadConfig } from '../../config/index.js';
+import { collectRequiredExtensions, postgresConnectionOptions } from '../../data/index.js';
 import { CapabilityRegistry } from '../../execution/capability-registry.js';
 import { buildMcpManifest, isMcpExposed } from '../../mcp/index.js';
 import { discoverResources } from '../discover.js';
@@ -689,20 +690,89 @@ export function runDoctorChecks(resolvedConfig = loadConfig()): DoctorCheck[] {
   ];
 }
 
+/** Check that PostgreSQL extensions required by entity indexes (e.g. pg_trgm) are installed. */
+export async function checkRequiredPostgresExtensions(): Promise<DoctorCheck | null> {
+  try {
+    const resources = await discoverResources();
+    const required = collectRequiredExtensions(resources.entities);
+    if (required.length === 0) {
+      return null;
+    }
+
+    const configPath = resolvePath('config', 'app.config.ts');
+    if (!fs.existsSync(configPath)) {
+      return {
+        name: 'postgresql-extensions',
+        status: 'warn',
+        message: `Entities require PostgreSQL extension(s) [${required.join(', ')}] — config not found to verify installation`,
+      };
+    }
+
+    const config = await loadAppConfig();
+    const postgres = (await import('postgres')).default;
+    const pgSql = postgres({
+      ...postgresConnectionOptions(config.database),
+      connect_timeout: 3,
+      max: 1,
+    });
+    try {
+      const rows = (await pgSql`
+        SELECT extname FROM pg_extension WHERE extname = ANY(${required})
+      `) as Array<{ extname: string }>;
+      const installed = new Set(rows.map((r) => r.extname));
+      const missing = required.filter((ext) => !installed.has(ext));
+      if (missing.length === 0) {
+        return {
+          name: 'postgresql-extensions',
+          status: 'ok',
+          message: `Required PostgreSQL extension(s) installed: ${required.join(', ')}`,
+        };
+      }
+      return {
+        name: 'postgresql-extensions',
+        status: 'warn',
+        message:
+          `Missing required PostgreSQL extension(s): ${missing.join(', ')}. ` +
+          `Run \`plumbus migrate apply\` or install with a privileged role: ` +
+          missing.map((ext) => `CREATE EXTENSION IF NOT EXISTS "${ext}";`).join(' '),
+      };
+    } finally {
+      await pgSql.end();
+    }
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    return {
+      name: 'postgresql-extensions',
+      status: 'warn',
+      message: `Could not verify required PostgreSQL extensions: ${detail}`,
+    };
+  }
+}
+
 /** Run all doctor checks including async connectivity tests */
 export async function runFullDoctorChecks(): Promise<DoctorCheck[]> {
   const syncChecks = runDoctorChecks(await loadAppConfig());
-  const [pgCheck, redisCheck, mcpPublicCheck, mcpSkillsCheck, splitDeploy, eventHandlers] =
-    await Promise.all([
-      checkPostgreSQL(),
-      checkRedis(),
-      checkMcpPublicCapabilityFootgun(),
-      checkMcpSkillFilesFresh(),
-      checkSplitDeployWorker(),
-      checkEventHandlerTriggers(),
-    ]);
-  const mcpAsync = [mcpPublicCheck, mcpSkillsCheck].filter((c): c is DoctorCheck => c !== null);
-  return [...syncChecks, pgCheck, redisCheck, splitDeploy, eventHandlers, ...mcpAsync];
+  const [
+    pgCheck,
+    pgExtensionsCheck,
+    redisCheck,
+    mcpPublicCheck,
+    mcpSkillsCheck,
+    splitDeploy,
+    eventHandlers,
+  ] = await Promise.all([
+    checkPostgreSQL(),
+    checkRequiredPostgresExtensions(),
+    checkRedis(),
+    checkMcpPublicCapabilityFootgun(),
+    checkMcpSkillFilesFresh(),
+    checkSplitDeployWorker(),
+    checkEventHandlerTriggers(),
+  ]);
+  const optionalAsync = [pgExtensionsCheck, mcpPublicCheck, mcpSkillsCheck].filter(
+    (c): c is DoctorCheck => c !== null,
+  );
+  return [...syncChecks, pgCheck, redisCheck, splitDeploy, eventHandlers, ...optionalAsync];
 }
 
 export function registerDoctorCommand(program: Command): void {

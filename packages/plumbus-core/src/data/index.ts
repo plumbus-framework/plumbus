@@ -10,9 +10,11 @@ export {
   applyMigrations,
   collectSchemas,
   readPendingMigrations,
+  reconcileMigrationHistory,
   rollbackLastMigration,
   type MigrationApplyResult,
   type MigrationConfig,
+  type MigrationReconcileResult,
   type MigrationRecord,
   type MigrationRollbackResult,
   type PendingMigration,
@@ -31,6 +33,7 @@ export {
 export {
   closeDatabaseConnection,
   connectPostgresDatabase,
+  postgresConnectionOptions,
   resolveDatabaseConnection,
   type DatabaseConnection,
 } from './connection.js';
@@ -50,3 +53,25 @@ export {
 export { resolveSelectedFields } from './projection.js';
 export { createRepository, type RepositoryOptions } from './repository.js';
 export { generateDrizzleSchema, generateSchemas } from './schema-generator.js';
+export {
+  buildIndexWhereSql,
+  buildSearchVectorExpression,
+  buildSearchVectorIndexName,
+  camelToSnake,
+  collectExtensionsForStatements,
+  collectRequiredExtensions,
+  evaluateInMemoryTextSearch,
+  getTsQueryFunction,
+  normalizeEntityIndex,
+  normalizeSearchVectorColumns,
+  OPCLASS_RULES,
+  PG_IDENTIFIER_MAX_BYTES,
+  pgIdentifierByteLength,
+  resolveEntityIndexName,
+  SEARCH_VECTOR_MAX_COLUMNS,
+  TEXT_SEARCH_MAX_QUERY_LENGTH,
+  tokenizeText,
+  type NormalizedEntityIndex,
+  type NormalizedSearchVectorColumn,
+  type OpClassRule,
+} from './search-vector.js';

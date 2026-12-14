@@ -169,6 +169,18 @@ export async function readPendingMigrations(config: MigrationConfig): Promise<Pe
   return journalMigrations.filter((migration) => !appliedHashes.has(migration.hash));
 }
 
+function extractPgErrorCode(err: unknown): string | undefined {
+  if (!err || typeof err !== 'object') return undefined;
+  const direct = (err as { code?: unknown }).code;
+  if (typeof direct === 'string') return direct;
+  const cause = (err as { cause?: unknown }).cause;
+  if (cause && typeof cause === 'object') {
+    const nested = (cause as { code?: unknown }).code;
+    if (typeof nested === 'string') return nested;
+  }
+  return undefined;
+}
+
 /**
  * Apply pending migrations from the migrations folder.
  *
@@ -191,10 +203,21 @@ export async function applyMigrations(config: MigrationConfig): Promise<Migratio
           await tx.execute(sql.raw(stmt));
         } catch (stmtErr) {
           const preview = stmt.length > 200 ? `${stmt.slice(0, 200)}...` : stmt;
+          const errMessage = stmtErr instanceof Error ? stmtErr.message : String(stmtErr);
+          const pgCode = extractPgErrorCode(stmtErr);
+          const isCreateExtension = /^\s*CREATE\s+EXTENSION\b/i.test(stmt);
+          const usesExtensionOpclass = /\b(?:gin|gist)_trgm_ops\b/i.test(stmt);
+          const needsExtensionHint =
+            (isCreateExtension &&
+              (pgCode === '42501' || pgCode === '0A000' || pgCode === '42704')) ||
+            (usesExtensionOpclass && pgCode === '42704');
+          const extensionHint = needsExtensionHint
+            ? '\n  Hint: On managed PostgreSQL (RDS, Cloud SQL, Supabase, Neon), a privileged role may need to pre-install the required extension (e.g. `CREATE EXTENSION IF NOT EXISTS "pg_trgm";`) and ensure its schema is on `search_path`.'
+            : '';
           throw new Error(
             `Migration "${migration.tag}" failed at statement ${i + 1}/${migration.statements.length}:\n` +
               `  SQL: ${preview}\n` +
-              `  Error: ${stmtErr instanceof Error ? stmtErr.message : String(stmtErr)}`,
+              `  Error: ${errMessage}${extensionHint}`,
           );
         }
       }

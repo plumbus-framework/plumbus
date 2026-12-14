@@ -42,6 +42,23 @@ import type { CapabilityContract } from './capability.js';
 import type { AuthContext } from './security.js';
 import type { TranslationService } from './translation.js';
 
+// ── Full-Text Search Query Options ──
+export const TextSearchMode = {
+  websearch: 'websearch',
+  plain: 'plain',
+  phrase: 'phrase',
+} as const;
+export type TextSearchMode = (typeof TextSearchMode)[keyof typeof TextSearchMode];
+
+export interface TextSearchOptions {
+  /** Key of `entity.searchVectors`. */
+  vector: string;
+  /** Free-text search query. Empty/whitespace-only skips filtering and ranking. */
+  query: string;
+  /** PostgreSQL query parser mode. Default: `'websearch'`. */
+  mode?: TextSearchMode;
+}
+
 // ── Query Options (pagination, sorting, date ranges) ──
 export interface QueryOptions {
   /** Max rows to return (1–100). Omit for no limit. */
@@ -56,6 +73,8 @@ export interface QueryOptions {
   dateFilters?: Record<string, { gte?: Date; lte?: Date }>;
   /** OR-of-ILIKE across the given entity fields for a free-text term. */
   search?: { columns: string[]; term: string };
+  /** Full-text search against a declared `entity.searchVectors` entry. */
+  textSearch?: TextSearchOptions;
   /** field → allowed values (SQL IN). Empty arrays ignored. */
   in?: Record<string, Array<string | number>>;
   /** field → value the row must NOT equal (SQL <>). */
@@ -89,7 +108,7 @@ export type AggregateRow = Record<string, AggregateValue>;
  * soft-delete filtering, and encrypted-field guards all apply unchanged.
  */
 export interface AggregateOptions
-  extends Pick<QueryOptions, 'dateFilters' | 'search' | 'in' | 'notEq'> {
+  extends Pick<QueryOptions, 'dateFilters' | 'search' | 'textSearch' | 'in' | 'notEq'> {
   /** Columns to GROUP BY. Omit for a single grand-total row over all matches. */
   groupBy?: string | string[];
   /** Columns to SUM — each emits `sum_<col>` (numeric; empty set = `0`). */
@@ -182,7 +201,7 @@ export interface Repository<
   ): Promise<Pick<T, K>[]>;
   count(
     query?: Partial<T>,
-    options?: Pick<QueryOptions, 'dateFilters' | 'search' | 'in' | 'notEq'>,
+    options?: Pick<QueryOptions, 'dateFilters' | 'search' | 'textSearch' | 'in' | 'notEq'>,
   ): Promise<number>;
   /**
    * Compute SUM / AVG / MIN / MAX / COUNT / COUNT(DISTINCT) aggregates in the
