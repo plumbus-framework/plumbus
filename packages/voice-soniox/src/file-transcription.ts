@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   ErrorCode,
   extendProviderCooldown,
@@ -142,64 +142,147 @@ function job(value: unknown): FileTranscriptionJob {
   };
 }
 
-/** Read all chunks from an async iterable with a single abort registration across the stream. */
-async function readBoundedStream(
-  source: AsyncIterable<Uint8Array>,
-  size: number,
+/** Pull the next chunk from an async iterator while honoring an optional AbortSignal. */
+async function nextChunkWithAbort(
+  iterator: AsyncIterator<Uint8Array>,
   signal?: AbortSignal,
-): Promise<Uint8Array> {
-  const bytes = new Uint8Array(size);
-  let offset = 0;
-  const iterator = source[Symbol.asyncIterator]();
+): Promise<IteratorResult<Uint8Array>> {
+  signal?.throwIfAborted();
+  if (!signal) {
+    return iterator.next();
+  }
   let onAbort: (() => void) | undefined;
-  const abortPromise = signal
-    ? new Promise<never>((_, reject) => {
-        onAbort = () => reject(signal.reason);
-        if (signal.aborted) {
-          reject(signal.reason);
-        } else {
-          signal.addEventListener('abort', onAbort, { once: true });
-        }
-      })
-    : undefined;
-  // Prevent unhandled rejection if abort fires right after loop exits cleanly.
-  abortPromise?.catch(() => undefined);
-  try {
-    while (true) {
-      signal?.throwIfAborted();
-      const item = abortPromise
-        ? await Promise.race([iterator.next(), abortPromise])
-        : await iterator.next();
-      if (item.done) break;
-      const chunk = item.value;
-      if (!(chunk instanceof Uint8Array)) {
-        throw new PlumbusError(ErrorCode.Validation, 'Invalid file transcription data');
-      }
-      offset += chunk.byteLength;
-      if (offset > size) {
-        throw new PlumbusError(
-          ErrorCode.Validation,
-          'File transcription input exceeds declared size',
-        );
-      }
-      bytes.set(chunk, offset - chunk.byteLength);
+  const abortPromise = new Promise<never>((_, reject) => {
+    onAbort = () => reject(signal.reason);
+    if (signal.aborted) {
+      reject(signal.reason);
+    } else {
+      signal.addEventListener('abort', onAbort, { once: true });
     }
+  });
+  abortPromise.catch(() => undefined);
+  try {
+    return await Promise.race([iterator.next(), abortPromise]);
   } finally {
-    if (signal && onAbort) {
+    if (onAbort) {
       signal.removeEventListener('abort', onAbort);
     }
-    // A blocked app stream must not prevent cancellation from returning.
+  }
+}
+
+function buildMultipartStream(params: {
+  reference: string;
+  contentType: string;
+  size: number;
+  firstChunk: Uint8Array;
+  iterator: AsyncIterator<Uint8Array>;
+  signal?: AbortSignal;
+  onStreamError: (error: PlumbusError) => void;
+}): {
+  boundary: string;
+  contentLength: number;
+  stream: ReadableStream<Uint8Array>;
+  cleanup: () => void;
+} {
+  const { reference, contentType, size, firstChunk, iterator, signal, onStreamError } = params;
+  const boundary = `----PlumbusSoniox${randomUUID().replace(/-/g, '')}`;
+  const encoder = new TextEncoder();
+  const headerBytes = encoder.encode(
+    `--${boundary}\r\n` +
+      `Content-Disposition: form-data; name="client_reference_id"\r\n\r\n` +
+      `${reference}\r\n` +
+      `--${boundary}\r\n` +
+      `Content-Disposition: form-data; name="file"; filename="${reference}"\r\n` +
+      `Content-Type: ${contentType}\r\n\r\n`,
+  );
+  const footerBytes = encoder.encode(`\r\n--${boundary}--\r\n`);
+  const contentLength = headerBytes.byteLength + size + footerBytes.byteLength;
+
+  let phase: 'header' | 'first' | 'chunks' | 'done' = 'header';
+  let sent = 0;
+  let closed = false;
+  const closeIterator = () => {
+    if (closed) return;
+    closed = true;
     void iterator.return?.().catch(() => undefined);
-  }
-  if (offset !== size) {
-    throw new PlumbusError(ErrorCode.Validation, 'File transcription input size mismatch');
-  }
-  return bytes;
+  };
+
+  const stream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        if (phase === 'header') {
+          phase = 'first';
+          controller.enqueue(headerBytes);
+          return;
+        }
+        if (phase === 'first') {
+          phase = 'chunks';
+          sent += firstChunk.byteLength;
+          controller.enqueue(firstChunk);
+          return;
+        }
+        if (phase === 'done') {
+          controller.close();
+          return;
+        }
+        const item = await nextChunkWithAbort(iterator, signal);
+        if (item.done) {
+          closeIterator();
+          if (sent !== size) {
+            const err = new PlumbusError(
+              ErrorCode.Validation,
+              'File transcription input size mismatch',
+            );
+            onStreamError(err);
+            controller.error(err);
+            return;
+          }
+          phase = 'done';
+          controller.enqueue(footerBytes);
+          controller.close();
+          return;
+        }
+        const chunk = item.value;
+        if (!(chunk instanceof Uint8Array)) {
+          closeIterator();
+          const err = new PlumbusError(ErrorCode.Validation, 'Invalid file transcription data');
+          onStreamError(err);
+          controller.error(err);
+          return;
+        }
+        sent += chunk.byteLength;
+        if (sent > size) {
+          closeIterator();
+          const err = new PlumbusError(
+            ErrorCode.Validation,
+            'File transcription input exceeds declared size',
+          );
+          onStreamError(err);
+          controller.error(err);
+          return;
+        }
+        if (chunk.byteLength > 0) {
+          controller.enqueue(chunk);
+        }
+      } catch (error) {
+        closeIterator();
+        controller.error(error);
+      }
+    },
+    cancel() {
+      closeIterator();
+    },
+  });
+
+  return { boundary, contentLength, stream, cleanup: closeIterator };
 }
 
 /** SDK-backed async file provider. Every method is a bounded operation, without paid retries. */
 class SonioxFileTranscriptionProvider implements FileTranscriptionProvider {
   readonly #client: SonioxNodeClient;
+  readonly #baseUrl: string;
+  readonly #apiKey: string;
+  readonly #boundedFetch: typeof fetch;
   readonly #maxPages: number;
   readonly #pageSize: number;
   readonly #uploadSizeSchema: z.ZodNumber;
@@ -305,6 +388,9 @@ class SonioxFileTranscriptionProvider implements FileTranscriptionProvider {
         headers: response.headers,
       });
     };
+    this.#baseUrl = baseUrl.replace(/\/$/, '');
+    this.#apiKey = apiKey;
+    this.#boundedFetch = boundedFetch;
     this.#client = new SonioxNodeClient({
       api_key: apiKey,
       base_url: baseUrl,
@@ -344,12 +430,10 @@ class SonioxFileTranscriptionProvider implements FileTranscriptionProvider {
     options: FileTranscriptionOperationOptions = {},
   ): Promise<FileTranscriptionUploadResult> {
     const reference = checked(opaque, input.uploadReference);
-    checked(contentTypeSchema, input.contentType);
+    const contentType = checked(contentTypeSchema, input.contentType);
     const size = checked(this.#uploadSizeSchema, input.byteLength);
     options.signal?.throwIfAborted();
-    // The SDK itself buffers streams. Check size before any external write and never silently truncate.
     const source = input.bytes;
-    let bytes: Uint8Array;
     if (source instanceof Uint8Array) {
       if (source.byteLength > size) {
         throw new PlumbusError(
@@ -360,23 +444,106 @@ class SonioxFileTranscriptionProvider implements FileTranscriptionProvider {
       if (source.byteLength !== size) {
         throw new PlumbusError(ErrorCode.Validation, 'File transcription input size mismatch');
       }
-      bytes = source;
-    } else {
-      bytes = await readBoundedStream(source, size, options.signal);
+      options.signal?.throwIfAborted();
+      try {
+        const file = checked(
+          fileSchema,
+          (
+            await this.#client.files.upload(source, {
+              filename: reference,
+              client_reference_id: reference,
+              signal: options.signal,
+              timeout_ms: this.config.timeoutMs,
+            })
+          ).toJSON(),
+        );
+        if (
+          file.size !== size ||
+          file.filename !== reference ||
+          file.client_reference_id !== reference
+        )
+          return { state: 'unknown', uploadReference: reference, reason: 'outcome_unknown' };
+        return { state: 'uploaded', fileId: file.id, uploadReference: reference };
+      } catch (error) {
+        if (definiteRefusal(error)) throw remoteError(error);
+        return { state: 'unknown', uploadReference: reference, reason: 'outcome_unknown' };
+      }
     }
-    options.signal?.throwIfAborted();
+
+    // Stream AsyncIterable inputs directly as multipart/form-data without buffering the whole file.
+    // Pull the first chunk before initiating HTTP so blocked/empty/oversized streams fail before
+    // opening a request.
+    const iterator = source[Symbol.asyncIterator]();
+    let firstChunk: Uint8Array;
     try {
-      const file = checked(
-        fileSchema,
-        (
-          await this.#client.files.upload(bytes, {
-            filename: reference,
-            client_reference_id: reference,
-            signal: options.signal,
-            timeout_ms: this.config.timeoutMs,
-          })
-        ).toJSON(),
-      );
+      const first = await nextChunkWithAbort(iterator, options.signal);
+      if (first.done) {
+        throw new PlumbusError(ErrorCode.Validation, 'File transcription input size mismatch');
+      }
+      if (!(first.value instanceof Uint8Array)) {
+        throw new PlumbusError(ErrorCode.Validation, 'Invalid file transcription data');
+      }
+      if (first.value.byteLength > size) {
+        throw new PlumbusError(
+          ErrorCode.Validation,
+          'File transcription input exceeds declared size',
+        );
+      }
+      firstChunk = first.value;
+    } catch (error) {
+      void iterator.return?.().catch(() => undefined);
+      throw error;
+    }
+
+    let streamError: PlumbusError | undefined;
+    const multipart = buildMultipartStream({
+      reference,
+      contentType,
+      size,
+      firstChunk,
+      iterator,
+      signal: options.signal,
+      onStreamError: (err) => {
+        streamError = err;
+      },
+    });
+    const timeoutMs = this.config.timeoutMs ?? 30000;
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const requestSignal = options.signal
+      ? AbortSignal.any([options.signal, timeoutSignal])
+      : timeoutSignal;
+
+    try {
+      const response = await this.#boundedFetch(`${this.#baseUrl}/v1/files`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${this.#apiKey}`,
+          'Content-Type': `multipart/form-data; boundary=${multipart.boundary}`,
+          'Content-Length': String(multipart.contentLength),
+        },
+        body: multipart.stream,
+        signal: requestSignal,
+        // Node fetch requires `duplex: "half"` for ReadableStream request bodies.
+        ...({ duplex: 'half' } as Record<string, unknown>),
+      });
+      if (streamError) throw streamError;
+      if (!response.ok) {
+        const headers: Record<string, string> = {};
+        response.headers.forEach((value, key) => {
+          headers[key] = value;
+        });
+        const httpError = new SonioxHttpError({
+          code: 'http_error',
+          message: `HTTP ${response.status}`,
+          statusCode: response.status,
+          url: `${this.#baseUrl}/v1/files`,
+          method: 'POST',
+          headers,
+        });
+        if (definiteRefusal(httpError)) throw remoteError(httpError);
+        return { state: 'unknown', uploadReference: reference, reason: 'outcome_unknown' };
+      }
+      const file = checked(fileSchema, await response.json());
       if (
         file.size !== size ||
         file.filename !== reference ||
@@ -385,8 +552,12 @@ class SonioxFileTranscriptionProvider implements FileTranscriptionProvider {
         return { state: 'unknown', uploadReference: reference, reason: 'outcome_unknown' };
       return { state: 'uploaded', fileId: file.id, uploadReference: reference };
     } catch (error) {
+      if (streamError) throw streamError;
+      if (error instanceof PlumbusError) throw error;
       if (definiteRefusal(error)) throw remoteError(error);
       return { state: 'unknown', uploadReference: reference, reason: 'outcome_unknown' };
+    } finally {
+      multipart.cleanup();
     }
   }
 

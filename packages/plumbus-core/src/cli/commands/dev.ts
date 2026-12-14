@@ -198,6 +198,7 @@ export async function startDevServer(
     runsWorkers: shouldStartWorkerPool(runtimeRole),
     config,
     db,
+    resources,
     logger: bootLogger({ info, warn, error: logError }),
   });
   const queues = await resolveRuntimeQueues(config, {

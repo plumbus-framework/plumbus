@@ -114,6 +114,7 @@ export async function startWorkerProcess(
     runsWorkers: true,
     config,
     db,
+    resources,
     logger: bootLogger({ info, warn, error: logError }),
   });
   const queues = await resolveRuntimeQueues(config, {

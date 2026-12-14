@@ -5,6 +5,7 @@
 // stays for HTTP concerns (hooks, extra routes); it never runs in a worker-only process.
 
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
+import type { DiscoveredResources } from '../cli/discover.js';
 import type { PlumbusConfig } from '../types/config.js';
 import type { LoggerService } from '../types/context.js';
 import type { RuntimeCommand, RuntimeRole } from './bootstrap.js';
@@ -23,6 +24,8 @@ export interface AppBootContext {
   config: PlumbusConfig;
   /** The process's main database pool — the same handle routes and workers get. */
   db: PostgresJsDatabase;
+  /** Resources already discovered for this process, so boot setup needs no second scan. */
+  resources?: DiscoveredResources;
   logger: LoggerService;
 }
 

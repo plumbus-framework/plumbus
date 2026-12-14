@@ -2074,9 +2074,11 @@ export function createFlowEngine(config: FlowEngineConfig) {
       const historyEntry = buildHistoryEntry(currentStepName, result, startedAt, completedAt);
       const history = Array.isArray(row.stepHistory) ? (row.stepHistory as StepHistoryEntry[]) : [];
       history.push(historyEntry);
+      const stateKeys = allowedStateKeys(flow.state);
       const { state: nextState, changed: stateChanged } = mergeExecutionStateTracked(
         row.state,
         result.data,
+        stateKeys,
       );
       // Only the columns the step changed: `state` is left out when the step did not change
       // it (PostgreSQL then keeps its stored value as it is), the history when it added none.
@@ -2206,7 +2208,11 @@ export function createFlowEngine(config: FlowEngineConfig) {
           if (settled.status === 'fulfilled') {
             const { branchStep, branchResult, branchStart, branchEnd } = settled.value;
             history.push(buildHistoryEntry(branchStep.name, branchResult, branchStart, branchEnd));
-            parallelState = mergeExecutionState(parallelState, branchResult.data);
+            parallelState = mergeExecutionState(
+              parallelState,
+              branchResult.data,
+              allowedStateKeys(flow.state),
+            );
           }
         }
 
@@ -3570,43 +3576,94 @@ function wrapAiWithDefaultSignal(ai: AIService, defaultSignal: AbortSignal): AIS
 
 const EXECUTION_ID_GUID_SCHEMA = z.string().guid();
 
-function mergeExecutionState(currentState: unknown, stepData: unknown): unknown {
-  return mergeExecutionStateTracked(currentState, stepData).state;
+const stateKeyCache = new WeakMap<object, ReadonlySet<string> | null>();
+
+/**
+ * Returns the declared property names when `stateSchema` is a closed/strip `z.object(...)`
+ * schema (not `.passthrough()` or `.catchall(...)`), so step outputs do not persist
+ * undeclared payload keys into `flow_executions.state`.
+ */
+function allowedStateKeys(stateSchema: unknown): ReadonlySet<string> | undefined {
+  if (!stateSchema || typeof stateSchema !== 'object') return undefined;
+  const cached = stateKeyCache.get(stateSchema);
+  if (cached !== undefined) return cached ?? undefined;
+
+  let keys: ReadonlySet<string> | null = null;
+  const candidate = stateSchema as {
+    shape?: Record<string, unknown>;
+    _zod?: { def?: { type?: string; catchall?: { _zod?: { def?: { type?: string } } } } };
+    _def?: { typeName?: string; unknownKeys?: string };
+  };
+
+  if (candidate._zod?.def?.type === 'object' && candidate.shape) {
+    const catchallType = candidate._zod.def.catchall?._zod?.def?.type;
+    if (catchallType === undefined || catchallType === 'never') {
+      keys = new Set(Object.keys(candidate.shape));
+    }
+  } else if (
+    candidate._def?.typeName === 'ZodObject' &&
+    candidate.shape &&
+    candidate._def.unknownKeys !== 'passthrough'
+  ) {
+    keys = new Set(Object.keys(candidate.shape));
+  }
+
+  stateKeyCache.set(stateSchema, keys);
+  return keys ?? undefined;
+}
+
+function mergeExecutionState(
+  currentState: unknown,
+  stepData: unknown,
+  allowedKeys?: ReadonlySet<string>,
+): unknown {
+  return mergeExecutionStateTracked(currentState, stepData, allowedKeys).state;
 }
 
 /**
  * Merges `stepData` onto `currentState` while tracking whether anything actually changed,
  * comparing only the keys present in `stepData` instead of deep-comparing all unchanged keys
- * in `currentState` (avoids O(K^2) diffing across K-step flows).
+ * in `currentState` (avoids O(K^2) diffing across K-step flows). When `allowedKeys` is
+ * provided from the flow's `state` schema, undeclared keys from `stepData` are omitted.
  */
 function mergeExecutionStateTracked(
   currentState: unknown,
   stepData: unknown,
+  allowedKeys?: ReadonlySet<string>,
 ): { state: unknown; changed: boolean } {
   if (stepData === undefined) {
     return { state: currentState, changed: false };
   }
 
-  if (
-    currentState &&
-    typeof currentState === 'object' &&
-    !Array.isArray(currentState) &&
-    stepData &&
-    typeof stepData === 'object' &&
-    !Array.isArray(stepData)
-  ) {
-    const cur = currentState as Record<string, unknown>;
+  if (stepData && typeof stepData === 'object' && !Array.isArray(stepData)) {
     const patch = stepData as Record<string, unknown>;
-    let changed = false;
-    for (const key in patch) {
-      if (!Object.hasOwn(patch, key)) continue;
-      if (!Object.hasOwn(cur, key) || !isDeepStrictEqual(cur[key], patch[key])) {
-        changed = true;
-        break;
+    if (currentState && typeof currentState === 'object' && !Array.isArray(currentState)) {
+      const cur = currentState as Record<string, unknown>;
+      let next: Record<string, unknown> | undefined;
+      for (const key in patch) {
+        if (!Object.hasOwn(patch, key)) continue;
+        if (allowedKeys && !allowedKeys.has(key)) continue;
+        if (!Object.hasOwn(cur, key) || !isDeepStrictEqual(cur[key], patch[key])) {
+          next ??= { ...cur };
+          next[key] = patch[key];
+        }
       }
+      if (!next) return { state: currentState, changed: false };
+      return { state: next, changed: true };
     }
-    if (!changed) return { state: currentState, changed: false };
-    return { state: { ...cur, ...patch }, changed: true };
+
+    if (allowedKeys) {
+      const filtered: Record<string, unknown> = {};
+      let hasAny = false;
+      for (const key in patch) {
+        if (!Object.hasOwn(patch, key)) continue;
+        if (!allowedKeys.has(key)) continue;
+        filtered[key] = patch[key];
+        hasAny = true;
+      }
+      if (!hasAny) return { state: currentState, changed: false };
+      return { state: filtered, changed: true };
+    }
   }
 
   return { state: stepData, changed: !isDeepStrictEqual(stepData, currentState) };

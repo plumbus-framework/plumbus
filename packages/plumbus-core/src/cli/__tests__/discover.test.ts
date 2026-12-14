@@ -157,4 +157,42 @@ describe('discoverResources', () => {
     const result = await discoverResources(root);
     expect(result.entities.map((e) => e.name)).toEqual(names);
   });
+
+  it('skips tests/, __mocks__/, and __fixtures__/ directories under resource folders', async () => {
+    const root = makeTmpDir();
+    const capDir = path.join(root, 'app', 'capabilities', 'billing');
+    fs.mkdirSync(path.join(capDir, 'tests'), { recursive: true });
+    fs.mkdirSync(path.join(capDir, '__mocks__'), { recursive: true });
+    fs.mkdirSync(path.join(capDir, '__fixtures__'), { recursive: true });
+    const outsideRunner = 'throw new Error("test fixture imported at runtime");';
+    fs.writeFileSync(path.join(capDir, 'tests', 'harness.js'), outsideRunner);
+    fs.writeFileSync(path.join(capDir, '__mocks__', 'fake.js'), outsideRunner);
+    fs.writeFileSync(path.join(capDir, '__fixtures__', 'seed.js'), outsideRunner);
+    fs.writeFileSync(
+      path.join(capDir, 'charge.js'),
+      `export const charge = { name: 'charge', kind: 'action', domain: 'billing', handler() {}, effects: { data: [], events: [], external: [], ai: false } };`,
+    );
+    const result = await discoverResources(root, { strict: ['capabilities'] });
+    expect(result.capabilities.map((c) => c.name)).toEqual(['charge']);
+  });
+
+  it('limits discovery to requested buckets when options.only is provided', async () => {
+    const root = makeTmpDir();
+    fs.mkdirSync(path.join(root, 'app', 'capabilities'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'app', 'prompts'), { recursive: true });
+    fs.writeFileSync(
+      path.join(root, 'app', 'capabilities', 'broken.js'),
+      'throw new Error("should not be imported");',
+    );
+    fs.writeFileSync(
+      path.join(root, 'app', 'prompts', 'summarize.js'),
+      `export const summarize = { name: 'summarize', input: {}, output: {} };`,
+    );
+    const result = await discoverResources(root, {
+      only: ['prompts'],
+      strict: ['capabilities', 'prompts'],
+    });
+    expect(result.capabilities).toEqual([]);
+    expect(result.prompts.map((p) => p.name)).toEqual(['summarize']);
+  });
 });

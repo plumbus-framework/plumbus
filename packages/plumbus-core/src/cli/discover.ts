@@ -38,6 +38,9 @@ export type StrictDiscoveryDirectory =
   | 'prompts'
   | 'translations';
 
+/** All resource subdirectories scanned under `app/`. */
+export type DiscoveryDirectory = StrictDiscoveryDirectory | 'decisions' | 'schemas';
+
 export interface DiscoverResourcesOptions {
   /**
    * Directories where a module that fails to import throws (naming the file)
@@ -45,6 +48,11 @@ export interface DiscoverResourcesOptions {
    * complete flow registry, e.g. for schedule reconciliation.
    */
   strict?: readonly StrictDiscoveryDirectory[];
+  /**
+   * Limit discovery to a subset of `app/` subdirectories. Unselected buckets
+   * return empty arrays / `{}` without scanning or importing their files.
+   */
+  only?: readonly DiscoveryDirectory[];
 }
 
 /**
@@ -64,30 +72,47 @@ function exportedValues(value: unknown): unknown[] {
 
 const DISCOVERY_IMPORT_CONCURRENCY = 12;
 
+/** Subdirectory names that hold tests or test fixtures rather than runtime resources. */
+const DISCOVERY_IGNORED_DIRS = new Set(['__tests__', 'tests', '__mocks__', '__fixtures__']);
+
+function isDiscoverableResourceFile(relativePath: string): boolean {
+  if (!relativePath.endsWith('.ts') && !relativePath.endsWith('.js')) return false;
+  if (
+    relativePath.endsWith('.d.ts') ||
+    relativePath.endsWith('.test.ts') ||
+    relativePath.endsWith('.test.js') ||
+    relativePath.endsWith('.spec.ts') ||
+    relativePath.endsWith('.spec.js')
+  ) {
+    return false;
+  }
+  return !relativePath.split(path.sep).some((segment) => DISCOVERY_IGNORED_DIRS.has(segment));
+}
+
+function listDiscoverableFiles(dir: string): string[] {
+  if (!fs.existsSync(dir)) return [];
+  return fs
+    .readdirSync(dir, { recursive: true })
+    .map((f) => String(f))
+    .filter(isDiscoverableResourceFile)
+    .sort();
+}
+
 /**
  * Scan a directory for .ts/.js files and dynamically import all exports.
- * Test files (`*.test.*`, `*.spec.*`, anything under `__tests__/`) and `.d.ts` are skipped:
- * they cannot be imported outside the test runner.
+ * Test files (`*.test.*`, `*.spec.*`, anything under `__tests__/`, `tests/`, `__mocks__/`,
+ * or `__fixtures__/`) and `.d.ts` are skipped: they are not runtime resources and cannot
+ * safely be imported outside the test runner.
  * Imports run with bounded concurrency and results are assembled in deterministic
  * sorted path order (collections expanded, each value once).
  */
-async function scanDir(dir: string, strictKind?: string): Promise<unknown[]> {
-  if (!fs.existsSync(dir)) return [];
-
-  const files = fs
-    .readdirSync(dir, { recursive: true })
-    .map((f) => String(f))
-    .filter(
-      (f) =>
-        (f.endsWith('.ts') || f.endsWith('.js')) &&
-        !f.endsWith('.d.ts') &&
-        !f.endsWith('.test.ts') &&
-        !f.endsWith('.test.js') &&
-        !f.endsWith('.spec.ts') &&
-        !f.endsWith('.spec.js') &&
-        !f.split(path.sep).includes('__tests__'),
-    )
-    .sort();
+async function scanDir(
+  dir: string,
+  strictKind?: string,
+  prelistedFiles?: string[],
+): Promise<unknown[]> {
+  const files = prelistedFiles ?? listDiscoverableFiles(dir);
+  if (files.length === 0) return [];
 
   const perFileValues: Array<unknown[] | undefined> = new Array(files.length);
   const perFileErrors: Array<string | undefined> = new Array(files.length);
@@ -203,20 +228,32 @@ function isTranslation(v: unknown): v is TranslationDefinition {
   );
 }
 
-async function scanSchemaDir(dir: string): Promise<Record<string, unknown>> {
+function listSchemaFiles(dir: string): string[] {
   if (!fs.existsSync(dir)) {
-    return {};
+    return [];
   }
-
-  const files = fs
+  return fs
     .readdirSync(dir)
     .filter(
       (f) =>
         (f.endsWith('.ts') || f.endsWith('.js')) &&
         !f.endsWith('.d.ts') &&
         !f.endsWith('.test.ts') &&
-        !f.endsWith('.test.js'),
-    );
+        !f.endsWith('.test.js') &&
+        !f.endsWith('.spec.ts') &&
+        !f.endsWith('.spec.js'),
+    )
+    .sort();
+}
+
+async function scanSchemaDir(
+  dir: string,
+  prelistedFiles?: string[],
+): Promise<Record<string, unknown>> {
+  const files = prelistedFiles ?? listSchemaFiles(dir);
+  if (files.length === 0) {
+    return {};
+  }
 
   const schemas: Record<string, unknown> = {};
 
@@ -253,20 +290,52 @@ export async function discoverResources(
 ): Promise<DiscoveredResources> {
   const appDir = path.join(appRoot, 'app');
   const strict = new Set(options.strict ?? []);
+  const selected = options.only ? new Set(options.only) : undefined;
+  const include = (dir: DiscoveryDirectory) => !selected || selected.has(dir);
   const kind = (dir: StrictDiscoveryDirectory, singular: string) =>
     strict.has(dir) ? singular : undefined;
 
-  // Register tsx to allow importing TypeScript files from consumer projects.
-  // Use createRequire to resolve tsx from the framework's own node_modules,
-  // since it may not be installed in the consumer project.
+  const capDir = path.join(appDir, 'capabilities');
+  const entityDir = path.join(appDir, 'entities');
+  const flowDir = path.join(appDir, 'flows');
+  const eventDir = path.join(appDir, 'events');
+  const promptDir = path.join(appDir, 'prompts');
+  const decisionDir = path.join(appDir, 'decisions');
+  const translationDir = path.join(appDir, 'translations');
+  const schemaDir = path.join(appDir, 'schemas');
+
+  const capFiles = include('capabilities') ? listDiscoverableFiles(capDir) : [];
+  const entityFiles = include('entities') ? listDiscoverableFiles(entityDir) : [];
+  const flowFiles = include('flows') ? listDiscoverableFiles(flowDir) : [];
+  const eventFiles = include('events') ? listDiscoverableFiles(eventDir) : [];
+  const promptFiles = include('prompts') ? listDiscoverableFiles(promptDir) : [];
+  const decisionFiles = include('decisions') ? listDiscoverableFiles(decisionDir) : [];
+  const translationFiles = include('translations') ? listDiscoverableFiles(translationDir) : [];
+  const schemaFiles = include('schemas') ? listSchemaFiles(schemaDir) : [];
+
+  const needsTsx = [
+    capFiles,
+    entityFiles,
+    flowFiles,
+    eventFiles,
+    promptFiles,
+    decisionFiles,
+    translationFiles,
+    schemaFiles,
+  ].some((list) => list.some((file) => file.endsWith('.ts')));
+
+  // Register tsx only when TypeScript files are actually present so precompiled
+  // .js deployments never pay tsx startup/memory overhead.
   let unregister: (() => void) | undefined;
-  try {
-    const require = createRequire(import.meta.url);
-    const tsxPath = require.resolve('tsx/esm/api');
-    const tsx = await import(pathToFileURL(tsxPath).href);
-    unregister = tsx.register();
-  } catch {
-    // tsx not available; only .js files will be importable
+  if (needsTsx) {
+    try {
+      const require = createRequire(import.meta.url);
+      const tsxPath = require.resolve('tsx/esm/api');
+      const tsx = await import(pathToFileURL(tsxPath).href);
+      unregister = tsx.register();
+    } catch {
+      // tsx not available; only .js files will be importable
+    }
   }
 
   try {
@@ -280,14 +349,14 @@ export async function discoverResources(
       translationExports,
       schemaExports,
     ] = await Promise.all([
-      scanDir(path.join(appDir, 'capabilities'), kind('capabilities', 'capability')),
-      scanDir(path.join(appDir, 'entities'), kind('entities', 'entity')),
-      scanDir(path.join(appDir, 'flows'), kind('flows', 'flow')),
-      scanDir(path.join(appDir, 'events'), kind('events', 'event')),
-      scanDir(path.join(appDir, 'prompts'), kind('prompts', 'prompt')),
-      scanDir(path.join(appDir, 'decisions'), 'decision'),
-      scanDir(path.join(appDir, 'translations'), kind('translations', 'translation')),
-      scanSchemaDir(path.join(appDir, 'schemas')),
+      scanDir(capDir, kind('capabilities', 'capability'), capFiles),
+      scanDir(entityDir, kind('entities', 'entity'), entityFiles),
+      scanDir(flowDir, kind('flows', 'flow'), flowFiles),
+      scanDir(eventDir, kind('events', 'event'), eventFiles),
+      scanDir(promptDir, kind('prompts', 'prompt'), promptFiles),
+      scanDir(decisionDir, 'decision', decisionFiles),
+      scanDir(translationDir, kind('translations', 'translation'), translationFiles),
+      scanSchemaDir(schemaDir, schemaFiles),
     ]);
 
     const decisions: DecisionDefinition[] = [];

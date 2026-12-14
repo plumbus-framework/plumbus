@@ -49,11 +49,11 @@ describe('dedupeQueries', () => {
     expect(generateClientModule(capabilities, flows)).not.toContain('sharedQuery');
   });
 
-  it('shares concurrent GETs, but never one with its own AbortSignal, and never a POST', () => {
+  it('shares concurrent GETs including callers with AbortSignals, and never a POST', () => {
     const config = { dedupeQueries: true };
     const get = generateTypedClient(getInvoice, config);
-    expect(get).toContain('if (options?.signal) return run();');
     expect(get).toContain('return sharedQuery(');
+    expect(get).toContain('options?.signal');
     expect(generateTypedClient(approveRefund, config)).not.toContain('sharedQuery(');
     // A change makes running GETs stale: a POST clears them before it is sent.
     expect(generateTypedClient(approveRefund, config)).toContain('forgetSharedQueries();');
@@ -229,17 +229,35 @@ describe('shared GETs at runtime', () => {
       compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
     }).outputText;
     const calls: string[] = [];
+    const signals: Array<AbortSignal | undefined> = [];
     // The credential the auth module currently holds (bearer token or session CSRF token).
     const auth = { token: null as string | null };
     const fetch = async (
       url: string,
-      init: { method: string; headers: Record<string, string> },
+      init: { method: string; headers: Record<string, string>; signal?: AbortSignal },
     ) => {
       calls.push(`${init.method} ${url}`);
+      signals.push(init.signal);
       const at = calls.length;
       // Bearer: the Authorization header; session: whoever the cookie names when it is sent.
       const caller = init.headers.Authorization ?? `session ${auth.token ?? 'anonymous'}`;
-      await new Promise((r) => setTimeout(r, 5));
+      await new Promise<void>((resolve, reject) => {
+        if (init.signal?.aborted) {
+          reject(init.signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+          return;
+        }
+        const timer = setTimeout(resolve, 5);
+        init.signal?.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(timer);
+            reject(
+              init.signal?.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' }),
+            );
+          },
+          { once: true },
+        );
+      });
       return new Response(JSON.stringify({ ok: true, at, caller }), { status: 200 });
     };
     const exports: Record<string, any> = {};
@@ -252,7 +270,7 @@ describe('shared GETs at runtime', () => {
           }
         : {};
     new Function('exports', 'require', 'fetch', js)(exports, require, fetch);
-    return { client: exports, calls, auth };
+    return { client: exports, calls, signals, auth };
   }
 
   it.each([
@@ -308,18 +326,50 @@ describe('shared GETs at runtime', () => {
     expect(a).not.toBe(b);
   });
 
-  it('does not share different inputs, calls with an AbortSignal, or a GET started after a POST', async () => {
+  it('does not share different inputs or a GET started after a POST', async () => {
     const { client, calls } = await loadClient();
     await Promise.all([client.getInvoice({ id: '1' }), client.getInvoice({ id: '2' })]);
     expect(calls).toHaveLength(2);
-    await Promise.all([
-      client.getInvoice({ id: '3' }),
-      client.getInvoice({ id: '3' }, { signal: new AbortController().signal }),
-    ]);
-    expect(calls).toHaveLength(4);
     const running = client.getInvoice({ id: '4' });
     await client.approveRefund({ id: '4' });
     await Promise.all([running, client.getInvoice({ id: '4' })]);
     expect(calls.filter((c) => c === 'GET /api/billing/get-invoice?id=4')).toHaveLength(2);
+  });
+
+  it('shares concurrent GETs carrying AbortSignals and aborts fetch only when all callers abort', async () => {
+    const { client, calls, signals } = await loadClient();
+    const ac1 = new AbortController();
+    const ac2 = new AbortController();
+    const first = client.getInvoice({ id: '3' }, { signal: ac1.signal });
+    const second = client.getInvoice({ id: '3' }, { signal: ac2.signal });
+    expect(calls).toHaveLength(1);
+
+    // Aborting one caller rejects only that caller; the sibling still resolves.
+    ac1.abort();
+    await expect(first).rejects.toMatchObject({ name: 'AbortError' });
+    expect(signals[0]?.aborted).toBe(false);
+    const secondResult = await second;
+    expect(secondResult.ok).toBe(true);
+
+    // Aborting every caller aborts the underlying fetch signal.
+    const ac3 = new AbortController();
+    const ac4 = new AbortController();
+    const third = client.getInvoice({ id: '5' }, { signal: ac3.signal });
+    const fourth = client.getInvoice({ id: '5' }, { signal: ac4.signal });
+    expect(calls).toHaveLength(2);
+    ac3.abort();
+    expect(signals[1]?.aborted).toBe(false);
+    ac4.abort();
+    expect(signals[1]?.aborted).toBe(true);
+    await expect(third).rejects.toMatchObject({ name: 'AbortError' });
+    await expect(fourth).rejects.toMatchObject({ name: 'AbortError' });
+
+    // An already-aborted signal rejects without touching fetch.
+    const pre = new AbortController();
+    pre.abort();
+    await expect(client.getInvoice({ id: '6' }, { signal: pre.signal })).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    expect(calls).toHaveLength(2);
   });
 });

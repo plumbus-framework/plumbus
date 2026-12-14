@@ -11,7 +11,12 @@ import type { PromptRegistry } from '../ai/prompt-registry.js';
 import { createProviderAdapter } from '../ai/provider.js';
 import { buildAISecurityConfig } from '../ai/security.js';
 import type { DiscoveredResources, DiscoverResourcesOptions } from '../cli/discover.js';
-export type { DiscoverResourcesOptions, StrictDiscoveryDirectory } from '../cli/discover.js';
+export type {
+  DiscoveredResources,
+  DiscoveryDirectory,
+  DiscoverResourcesOptions,
+  StrictDiscoveryDirectory,
+} from '../cli/discover.js';
 import type { IdempotencyStoreExtension } from './idempotency-store-extension.js';
 import type { EntityRegistry } from '../data/registry.js';
 import { getCanonicalCapabilityName } from '../execution/canonical-name.js';

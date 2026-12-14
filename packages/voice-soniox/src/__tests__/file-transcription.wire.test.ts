@@ -161,6 +161,55 @@ describe('Soniox asynchronous file transcription (official SDK with fake transpo
     ).rejects.toThrow('Invalid');
     expect(value.fetcher).not.toHaveBeenCalled();
   });
+  it('streams AsyncIterable uploads as multipart/form-data without buffering the whole file', async () => {
+    const value = setup(async (url, init) => {
+      expect(url.origin).toBe('https://api.eu.soniox.com');
+      expect(url.pathname).toBe('/v1/files');
+      expect(init?.method).toBe('POST');
+      expect(init?.redirect).toBe('error');
+      const headers = new Headers(init?.headers);
+      expect(headers.get('authorization')).toBe('Bearer test-no-live-key');
+      const contentType = headers.get('content-type') ?? '';
+      expect(contentType).toMatch(/^multipart\/form-data; boundary=----PlumbusSoniox[0-9a-f]+$/);
+      expect(init?.body).toBeInstanceOf(ReadableStream);
+      const raw = new Uint8Array(await new Response(init?.body).arrayBuffer());
+      expect(raw.byteLength).toBe(Number(headers.get('content-length')));
+      const text = new TextDecoder().decode(raw);
+      expect(text).toContain(`name="client_reference_id"\r\n\r\n${reference}\r\n`);
+      expect(text).toContain(
+        `name="file"; filename="${reference}"\r\nContent-Type: video/mp4\r\n\r\n`,
+      );
+      return json(file);
+    });
+    async function* chunks() {
+      yield new Uint8Array([1, 2]);
+      yield new Uint8Array([3, 4]);
+    }
+    expect(await value.runtime.upload(ctx, uploadInput(chunks()), admitted)).toEqual({
+      state: 'uploaded',
+      fileId,
+      uploadReference: reference,
+    });
+    // Oversized and undersized streams fail with validation errors when drained.
+    const draining = setup(async (_url, init) => {
+      await new Response(init?.body).arrayBuffer();
+      return json(file);
+    });
+    async function* oversized() {
+      yield new Uint8Array([1, 2]);
+      yield new Uint8Array([3, 4, 5]);
+    }
+    await expect(draining.runtime.upload(ctx, uploadInput(oversized()), admitted)).rejects.toThrow(
+      'exceeds declared size',
+    );
+    async function* undersized() {
+      yield new Uint8Array([1, 2]);
+      yield new Uint8Array([3]);
+    }
+    await expect(draining.runtime.upload(ctx, uploadInput(undersized()), admitted)).rejects.toThrow(
+      'size mismatch',
+    );
+  });
   it('keeps interrupted uploads unknown and reconciles by exact opaque reference, size and time', async () => {
     const value = setup((url, init) => {
       if (init?.method === 'POST') throw new TypeError('lost response');

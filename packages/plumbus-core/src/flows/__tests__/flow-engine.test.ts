@@ -566,6 +566,85 @@ describe('FlowEngine', () => {
     expect(row.currentStep).toBe('write');
   });
 
+  it('omits undeclared capability output keys when flow.state is a closed z.object schema', async () => {
+    const registry = new FlowRegistry();
+    registry.register(
+      defineFlow({
+        name: 'bounded-state-flow',
+        domain: 'orders',
+        input: z.object({ orderId: z.string() }),
+        state: z.object({ status: z.string().default('pending') }),
+        steps: [
+          { name: 'step-one', type: FlowStepType.Capability },
+          { name: 'step-two', type: FlowStepType.Capability },
+        ],
+      }),
+    );
+
+    const db = mockDb();
+    const stepDeps = {
+      executeCapability: vi
+        .fn()
+        .mockResolvedValueOnce({
+          success: true,
+          data: { status: 'ready', largeTransientBlob: 'should-not-persist' },
+        })
+        .mockResolvedValueOnce({ success: true, data: {} }),
+      evaluateCondition: vi.fn().mockReturnValue(true),
+    };
+    const engine = createFlowEngine({ db, registry, stepDeps });
+
+    const exec = await engine.start('bounded-state-flow', { orderId: 'abc' }, makeAuth());
+    const row = db._rows.get(exec.id);
+    db.select = vi.fn().mockReturnValue({
+      from: vi.fn().mockReturnValue({
+        where: vi.fn().mockReturnValue({
+          limit: vi.fn().mockResolvedValue([row]),
+        }),
+      }),
+    });
+
+    await engine.runNext(exec.id, makeCtx());
+
+    expect(row.state).toEqual({ status: 'ready' });
+  });
+
+  it('preserves extra keys when flow.state uses passthrough()', async () => {
+    const registry = new FlowRegistry();
+    registry.register(
+      defineFlow({
+        name: 'passthrough-state-flow',
+        domain: 'orders',
+        input: z.object({ orderId: z.string() }),
+        state: z.object({ status: z.string().default('pending') }).passthrough(),
+        steps: [{ name: 'step-one', type: FlowStepType.Capability }],
+      }),
+    );
+
+    const db = mockDb();
+    const stepDeps = {
+      executeCapability: vi
+        .fn()
+        .mockResolvedValueOnce({ success: true, data: { status: 'ready', extra: 42 } }),
+      evaluateCondition: vi.fn().mockReturnValue(true),
+    };
+    const engine = createFlowEngine({ db, registry, stepDeps });
+
+    const exec = await engine.start('passthrough-state-flow', { orderId: 'abc' }, makeAuth());
+    const row = db._rows.get(exec.id);
+    db.select = vi.fn().mockReturnValue({
+      from: vi.fn().mockReturnValue({
+        where: vi.fn().mockReturnValue({
+          limit: vi.fn().mockResolvedValue([row]),
+        }),
+      }),
+    });
+
+    await engine.runNext(exec.id, makeCtx());
+
+    expect(row.state).toEqual({ status: 'ready', extra: 42 });
+  });
+
   it('passes the live DB connection to onFlowError hooks', async () => {
     const registry = new FlowRegistry();
     registry.register(makeTestFlow());

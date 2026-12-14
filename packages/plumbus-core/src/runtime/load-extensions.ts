@@ -10,20 +10,29 @@ export async function loadServerExtensions(
   cwd = process.cwd(),
   definitions: readonly DecisionDefinition[] = [],
 ): Promise<ServerExtensions> {
+  let targetPath: string | undefined;
+  for (const ext of ['app/server.ts', 'app/server.js']) {
+    const candidate = path.resolve(cwd, ext);
+    if (fs.existsSync(candidate)) {
+      targetPath = candidate;
+      break;
+    }
+  }
+
   let unregisterTsx: (() => void) | undefined;
-  try {
-    const req = createRequire(import.meta.url);
-    const tsxPath = req.resolve('tsx/esm/api');
-    const tsx = await import(pathToFileURL(tsxPath).href);
-    unregisterTsx = tsx.register();
-  } catch {
-    // tsx not available
+  if (targetPath?.endsWith('.ts')) {
+    try {
+      const req = createRequire(import.meta.url);
+      const tsxPath = req.resolve('tsx/esm/api');
+      const tsx = await import(pathToFileURL(tsxPath).href);
+      unregisterTsx = tsx.register();
+    } catch {
+      // tsx not available
+    }
   }
 
   const extensions: ServerExtensions = {};
-  for (const ext of ['app/server.ts', 'app/server.js']) {
-    const extPath = path.resolve(cwd, ext);
-    if (!fs.existsSync(extPath)) continue;
+  for (const extPath of targetPath ? [targetPath] : []) {
     try {
       const mod = await import(pathToFileURL(extPath).href);
       extensions.onRoutesRegistered = mod.onRoutesRegistered ?? mod.default?.onRoutesRegistered;

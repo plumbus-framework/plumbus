@@ -173,28 +173,90 @@ ${exp}function unwrapEnvelope<T>(body: unknown): T {
  * token that `loadSession()` sets. It partitions the shared requests, so a call made after
  * an account switch never joins a request sent as the previous account.
  */
-const sharedQueryHelper = (
-  exp: string,
-  identity: string,
-) => `const inFlightQueries = new Map<string, Promise<unknown>>();
+const sharedQueryHelper = (exp: string, identity: string) => `type InFlightQuery<T> = {
+  promise: Promise<T>;
+  controller: AbortController;
+  callers: number;
+};
+const inFlightQueries = new Map<string, InFlightQuery<unknown>>();
 let sharedQueriesIdentity: string | undefined;
 
+function sharedQueryAbortError(signal: AbortSignal): unknown {
+  if (signal.reason !== undefined) return signal.reason;
+  const err = new Error("The operation was aborted.");
+  err.name = "AbortError";
+  return err;
+}
+
 // Concurrent identical GET calls made as the same caller share one request; each caller
-// gets its own copy. A change of credentials drops every request sent with the old ones.
-${exp}function sharedQuery<T>(key: string, run: () => Promise<T>): Promise<T> {
+// gets its own copy. Aborting one caller's signal rejects only that caller; the underlying
+// request aborts only when every attached caller has aborted. A change of credentials drops
+// every request sent with the old ones.
+${exp}function sharedQuery<T>(
+  key: string,
+  run: (signal: AbortSignal) => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (signal?.aborted) return Promise.reject(sharedQueryAbortError(signal));
   const identity = JSON.stringify(${identity});
   if (identity !== sharedQueriesIdentity) {
     inFlightQueries.clear();
     sharedQueriesIdentity = identity;
   }
   const partitioned = \`\${identity} \${key}\`;
-  const running = inFlightQueries.get(partitioned) as Promise<T> | undefined;
-  if (running) return running.then((value) => structuredClone(value));
-  const request = run().finally(() => {
-    if (inFlightQueries.get(partitioned) === request) inFlightQueries.delete(partitioned);
+  let entry = inFlightQueries.get(partitioned) as InFlightQuery<T> | undefined;
+  const joining = entry !== undefined;
+  if (!entry) {
+    const controller = new AbortController();
+    const request: InFlightQuery<T> = {
+      controller,
+      callers: 0,
+      promise: undefined as unknown as Promise<T>,
+    };
+    request.promise = run(controller.signal).finally(() => {
+      if (inFlightQueries.get(partitioned) === request) inFlightQueries.delete(partitioned);
+    });
+    inFlightQueries.set(partitioned, request);
+    entry = request;
+  }
+  entry.callers += 1;
+  const shared = entry;
+  const delivered = joining
+    ? shared.promise.then((value) => structuredClone(value))
+    : shared.promise;
+  if (!signal) return delivered;
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      shared.callers -= 1;
+      if (shared.callers === 0) {
+        if (inFlightQueries.get(partitioned) === shared) inFlightQueries.delete(partitioned);
+        shared.controller.abort();
+      }
+      reject(sharedQueryAbortError(signal));
+    };
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+    delivered.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
   });
-  inFlightQueries.set(partitioned, request);
-  return request;
 }
 
 // A change (any POST) may make a running GET's answer stale: later GETs go to the server.
@@ -506,16 +568,19 @@ export function generateTypedClient(
 
   // A Response can be read once, so a streamed answer is never shared between callers.
   if (method === 'GET' && config?.dedupeQueries && !streamed) {
+    const sharedRequest = request.replace('signal: options?.signal,', 'signal,');
     return `${jsdoc}export async function ${fnName}(
   input: ${pascal}Input,
   options?: { headers?: Record<string, string>; signal?: AbortSignal; keepalive?: boolean },
 ): Promise<${pascal}Output> {${queryParams}
-  const run = async (): Promise<${pascal}Output> => {
-    ${request.replace(/\n/g, '\n  ')}
+  const run = async (signal: AbortSignal): Promise<${pascal}Output> => {
+    ${sharedRequest.replace(/\n/g, '\n  ')}
   };
-  // A call with its own AbortSignal is never shared: aborting it must not abort others.
-  if (options?.signal) return run();
-  return sharedQuery(options?.headers ? \`\${url} \${JSON.stringify(options.headers)}\` : url, run);
+  return sharedQuery(
+    options?.headers ? \`\${url} \${JSON.stringify(options.headers)}\` : url,
+    run,
+    options?.signal,
+  );
 }`;
   }
 
@@ -598,11 +663,9 @@ export function generateQueryHook(cap: CapabilityContract, config?: ClientGenera
   const jsdoc = config?.includeJsDoc
     ? `/** Hook for ${cap.description ?? cap.name} (query) */\n`
     : '';
-  const callExpr = config?.dedupeQueries
-    ? `${fnName}(input)`
-    : `${fnName}(input, { signal: controller.signal })`;
-  const abortInit = config?.dedupeQueries ? '' : '\n    const controller = new AbortController();';
-  const abortCleanup = config?.dedupeQueries ? '' : ' controller.abort();';
+  const callExpr = `${fnName}(input, { signal: controller.signal })`;
+  const abortInit = '\n    const controller = new AbortController();';
+  const abortCleanup = ' controller.abort();';
 
   return `${jsdoc}export function ${hookName}(input: ${pascal}Input, options?: { onError?: (err: Error) => void }) {
   const [data, setData] = useState<${pascal}Output | null>(null);
