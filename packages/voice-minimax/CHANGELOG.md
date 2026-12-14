@@ -1,5 +1,11 @@
 # Changelog
 
+
+## 0.4.0-beta.2 — 2026-12-14 — main 0.3.2 merge
+
+Peer ranges unchanged. No migration.
+
+- **From main (0.3.2):** picks up TTS lifecycle and Tier 2 memory/GC fixes merged from `main`.
 ## 0.4.0-beta.1 — 2026-11-02
 
 - Picks up the stable changes merged from `main` below. Plumbus peers are unchanged.

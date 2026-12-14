@@ -199,11 +199,20 @@ describe('createTransactionRunner', () => {
       const handle = (via: string) => ({
         via,
         insert: vi.fn(() => ({
-          values: vi.fn((row: { action: string; outcome: string; id: string }) => ({
-            onConflictDoNothing: async () => {
-              writes.push({ via, action: row.action, outcome: row.outcome, id: row.id });
-            },
-          })),
+          values: vi.fn(
+            (
+              rowOrRows:
+                | { action: string; outcome: string; id: string }
+                | Array<{ action: string; outcome: string; id: string }>,
+            ) => ({
+              onConflictDoNothing: async () => {
+                const rows = Array.isArray(rowOrRows) ? rowOrRows : [rowOrRows];
+                for (const row of rows) {
+                  writes.push({ via, action: row.action, outcome: row.outcome, id: row.id });
+                }
+              },
+            }),
+          ),
         })),
       });
       const tx = handle('tx');

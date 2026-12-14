@@ -156,7 +156,9 @@ function truncateJson(value: unknown, maxBytes: number): string {
   const json = safeJsonStringify(value);
   if (byteLength(json) <= maxBytes) return json;
 
-  let preview = json;
+  // A UTF-8 string never exceeds `maxBytes` bytes once sliced to at most `maxBytes` code units
+  // (after accounting for JSON wrapper overhead), avoiding repeated multi-megabyte serializations.
+  let preview = json.length > maxBytes ? json.slice(0, maxBytes) : json;
   while (preview.length > 0) {
     const candidate = safeJsonStringify({ truncated: true, preview });
     if (byteLength(candidate) <= maxBytes) return candidate;
@@ -203,6 +205,7 @@ export async function runToolPhase(args: RunToolPhaseArgs): Promise<ToolPhaseRes
   const baseThread: ChatMessage[] = [...args.history, { role: 'user', content: args.userMessage }];
   const exchange: ChatMessage[] = [];
   const toolsExecuted: ToolExecutionRecord[] = [];
+  const collectAnswerObs = !args.agentPrompt;
   const answerObs: Record<string, unknown>[] = [];
 
   let phaseUsage: ChatUsage = { tokensIn: 0, tokensOut: 0 };
@@ -238,7 +241,9 @@ export async function runToolPhase(args: RunToolPhaseArgs): Promise<ToolPhaseRes
         code: 'chat.tool_arguments_invalid',
         message: 'Tool arguments could not be parsed',
       });
-      answerObs.push({ name: call.name, ok: false, code: 'chat.tool_arguments_invalid' });
+      if (collectAnswerObs) {
+        answerObs.push({ name: call.name, ok: false, code: 'chat.tool_arguments_invalid' });
+      }
       return safeJsonStringify({ ok: false, code: 'tool_arguments_invalid' });
     }
 
@@ -262,7 +267,9 @@ export async function runToolPhase(args: RunToolPhaseArgs): Promise<ToolPhaseRes
         code: 'chat.tool_not_bound',
         message: 'Requested tool is not bound for this turn',
       });
-      answerObs.push({ name: call.name, ok: false, code: 'chat.tool_not_bound' });
+      if (collectAnswerObs) {
+        answerObs.push({ name: call.name, ok: false, code: 'chat.tool_not_bound' });
+      }
       return safeJsonStringify({ ok: false, code: 'chat.tool_not_bound' });
     }
 
@@ -285,7 +292,9 @@ export async function runToolPhase(args: RunToolPhaseArgs): Promise<ToolPhaseRes
           code: 'chat.tool_unknown_capability',
           message: `Capability "${bound.targetName}" cannot be resolved`,
         });
-        answerObs.push({ name: call.name, ok: false, code: 'chat.tool_unknown_capability' });
+        if (collectAnswerObs) {
+          answerObs.push({ name: call.name, ok: false, code: 'chat.tool_unknown_capability' });
+        }
         return safeJsonStringify({ ok: false, code: 'chat.tool_unknown_capability' });
       }
 
@@ -307,7 +316,9 @@ export async function runToolPhase(args: RunToolPhaseArgs): Promise<ToolPhaseRes
           code: 'chat.tool_arguments_invalid',
           message: 'Tool arguments failed validation',
         });
-        answerObs.push({ name: call.name, ok: false, code: 'chat.tool_arguments_invalid' });
+        if (collectAnswerObs) {
+          answerObs.push({ name: call.name, ok: false, code: 'chat.tool_arguments_invalid' });
+        }
         return safeJsonStringify({ ok: false, code: 'tool_arguments_invalid' });
       }
 
@@ -349,10 +360,12 @@ export async function runToolPhase(args: RunToolPhaseArgs): Promise<ToolPhaseRes
       flowCounters.flowAwaitMsUsed = flowRun.counters.flowAwaitMsUsed;
       emit(flowRun.toolEvent);
       toolsExecuted.push(flowRun.record);
-      try {
-        answerObs.push(JSON.parse(flowRun.observation) as Record<string, unknown>);
-      } catch {
-        answerObs.push({ name: call.name, ok: false, code: 'chat.tool_failed' });
+      if (collectAnswerObs) {
+        try {
+          answerObs.push(JSON.parse(flowRun.observation) as Record<string, unknown>);
+        } catch {
+          answerObs.push({ name: call.name, ok: false, code: 'chat.tool_failed' });
+        }
       }
       return flowRun.observation;
     }
@@ -376,7 +389,9 @@ export async function runToolPhase(args: RunToolPhaseArgs): Promise<ToolPhaseRes
         code: 'chat.tool_unknown_capability',
         message: `Capability "${bound.targetName}" cannot be resolved`,
       });
-      answerObs.push({ name: call.name, ok: false, code: 'chat.tool_unknown_capability' });
+      if (collectAnswerObs) {
+        answerObs.push({ name: call.name, ok: false, code: 'chat.tool_unknown_capability' });
+      }
       return safeJsonStringify({ ok: false, code: 'chat.tool_unknown_capability' });
     }
 
@@ -408,7 +423,9 @@ export async function runToolPhase(args: RunToolPhaseArgs): Promise<ToolPhaseRes
         argsPreview,
       });
       emit({ type: 'tool.completed', toolCallId: call.id, name: call.name, kind: capKind });
-      answerObs.push({ name: call.name, ok: true, result: result.data });
+      if (collectAnswerObs) {
+        answerObs.push({ name: call.name, ok: true, result: result.data });
+      }
       return truncateJson({ ok: true, value: result.data }, MAX_OBSERVATION_BYTES);
     }
 
@@ -431,7 +448,9 @@ export async function runToolPhase(args: RunToolPhaseArgs): Promise<ToolPhaseRes
       code,
       message: result.error.message,
     });
-    answerObs.push({ name: call.name, ok: false, code });
+    if (collectAnswerObs) {
+      answerObs.push({ name: call.name, ok: false, code });
+    }
     return safeJsonStringify({ ok: false, code });
   };
 
@@ -470,7 +489,9 @@ export async function runToolPhase(args: RunToolPhaseArgs): Promise<ToolPhaseRes
       return {
         status: 'completed',
         toolsExecuted,
-        observationsForAnswer: truncateJson(answerObs, MAX_ANSWER_OBS_BYTES),
+        observationsForAnswer: collectAnswerObs
+          ? truncateJson(answerObs, MAX_ANSWER_OBS_BYTES)
+          : '[]',
         rounds,
         roundLimitReached,
         ...(args.agentPrompt
@@ -563,7 +584,9 @@ export async function runToolPhase(args: RunToolPhaseArgs): Promise<ToolPhaseRes
     return {
       status: 'completed',
       toolsExecuted,
-      observationsForAnswer: truncateJson(answerObs, MAX_ANSWER_OBS_BYTES),
+      observationsForAnswer: collectAnswerObs
+        ? truncateJson(answerObs, MAX_ANSWER_OBS_BYTES)
+        : '[]',
       rounds,
       roundLimitReached,
       finalAnswer: String(terminal.data?.content ?? ''),

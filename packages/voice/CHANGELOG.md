@@ -1,5 +1,12 @@
 # Changelog
 
+
+## 0.7.0-beta.4 — 2026-12-14 — main 0.6.3–0.6.4 merge and runtime/guard optimizations
+
+Peer ranges unchanged. No migration.
+
+- **From main (0.6.3–0.6.4):** picks up session, transport, security, and Tier 2 memory/GC fixes merged from `main`.
+- **Performance:** `WeakMap`-cached `listVoiceProviderCatalog(registry)`, eliminated per-call Zod allocations in session tokens and file transcription admission checks, replaced un-clearable `AbortSignal.timeout` with a `finally`-cleared `AbortController`, parsed `Cookie` headers once in `resolveVoiceRequestCredential`, and cached normalized expected origins per guard config.
 ## 0.7.0-beta.3 — 2026-11-09 — security release
 
 - **Requires `@plumbus/core` 0.9.0-beta.9 or later** (peer `">=0.9.0-beta.9 <0.10.0"`, was `">=0.9.0-beta.7 <0.10.0"`).

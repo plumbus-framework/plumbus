@@ -75,8 +75,14 @@ export function crossTenantLookups(ctx: ExecutionContext, provider: string): Ing
           findOne(subscriptions(ctx), { provider, providerSubscriptionId: subscriptionId }),
         );
       }
-      for (const candidate of candidates) {
-        const row = await candidate();
+      if (candidates.length === 0) return null;
+      if (candidates.length === 1 && candidates[0]) {
+        const row = await candidates[0]();
+        return row?.tenantId ?? null;
+      }
+      // Run independent fallback lookups concurrently while keeping exact priority order.
+      const rows = await Promise.all(candidates.map((candidate) => candidate()));
+      for (const row of rows) {
         if (row?.tenantId) return row.tenantId;
       }
       return null;

@@ -247,6 +247,7 @@ export function createDatabaseIdempotencyStore(
     database: PostgresJsDatabase;
     table: string;
     schemaName: string | undefined;
+    keyHash?: string;
     release?: () => void;
   }
 
@@ -347,17 +348,18 @@ export function createDatabaseIdempotencyStore(
   ): Promise<boolean> {
     const token = storeOptions?.claimToken;
     if (!token) return false;
-    const { table } = target(storeOptions);
+    const resolvedTarget = target(storeOptions);
+    const keyHash = resolvedTarget.keyHash ?? sha256(key);
     const response = JSON.stringify({ v: result === undefined ? null : result });
     const rows = asRows(
       await executor.execute(sql`
-        UPDATE ${sql.raw(table)}
+        UPDATE ${sql.raw(resolvedTarget.table)}
         SET state = 'completed',
             response = ${response}::jsonb,
             completed_at = now(),
             lease_expires_at = NULL,
             expires_at = now() + ${`${ttlOf(storeOptions)} milliseconds`}::interval
-        WHERE key_hash = ${sha256(key)}
+        WHERE key_hash = ${keyHash}
           AND state = 'in-progress'
           AND claim_token = ${token}::uuid
         RETURNING key_hash
@@ -395,56 +397,75 @@ export function createDatabaseIdempotencyStore(
     const { database, table, schemaName } = resolved;
     sweepWhenDue(database, schemaName);
     const keyHash = sha256(key);
+    resolved.keyHash = keyHash;
     const payloadDigest = sha256(payloadHash);
     const token = randomUUID();
     const lease = `${leaseMs} milliseconds`;
     const ttl = `${Math.max(ttlMs, leaseMs)} milliseconds`;
-    // One committed statement: a new key, an expired record, or an abandoned claim of the
-    // same request becomes this request's claim; anything else is left as it is.
-    const claimed = asRows(
+    // Single CTE roundtrip: attempt to claim a new/expired/abandoned key, and only when the
+    // claim did not take ownership, return the existing row in the same statement.
+    const rows = asRows(
       await database.execute(sql`
-          INSERT INTO ${sql.raw(table)} AS existing (
-            key_hash, principal_id, tenant_scope, payload_hash, state, claim_token,
-            lease_expires_at, expires_at
-          ) VALUES (
-            ${keyHash}, ${principal.userId ?? ''}, ${principal.tenantId ?? 'spine'},
-            ${payloadDigest}, 'in-progress', ${token}::uuid,
-            now() + ${lease}::interval, now() + ${ttl}::interval
+          WITH claimed AS (
+            INSERT INTO ${sql.raw(table)} AS existing (
+              key_hash, principal_id, tenant_scope, payload_hash, state, claim_token,
+              lease_expires_at, expires_at
+            ) VALUES (
+              ${keyHash}, ${principal.userId ?? ''}, ${principal.tenantId ?? 'spine'},
+              ${payloadDigest}, 'in-progress', ${token}::uuid,
+              now() + ${lease}::interval, now() + ${ttl}::interval
+            )
+            ON CONFLICT (key_hash) DO UPDATE SET
+              principal_id = EXCLUDED.principal_id,
+              tenant_scope = EXCLUDED.tenant_scope,
+              payload_hash = EXCLUDED.payload_hash,
+              state = 'in-progress',
+              claim_token = EXCLUDED.claim_token,
+              lease_expires_at = EXCLUDED.lease_expires_at,
+              response = NULL,
+              completed_at = NULL,
+              created_at = now(),
+              expires_at = EXCLUDED.expires_at
+            WHERE existing.expires_at < now()
+               OR (
+                 existing.state = 'in-progress'
+                 AND existing.lease_expires_at < now()
+                 AND existing.payload_hash = EXCLUDED.payload_hash
+               )
+            RETURNING claim_token::text AS claim_token
           )
-          ON CONFLICT (key_hash) DO UPDATE SET
-            principal_id = EXCLUDED.principal_id,
-            tenant_scope = EXCLUDED.tenant_scope,
-            payload_hash = EXCLUDED.payload_hash,
-            state = 'in-progress',
-            claim_token = EXCLUDED.claim_token,
-            lease_expires_at = EXCLUDED.lease_expires_at,
-            response = NULL,
-            completed_at = NULL,
-            created_at = now(),
-            expires_at = EXCLUDED.expires_at
-          WHERE existing.expires_at < now()
-             OR (
-               existing.state = 'in-progress'
-               AND existing.lease_expires_at < now()
-               AND existing.payload_hash = EXCLUDED.payload_hash
-             )
-          RETURNING claim_token::text AS claim_token
-        `),
-    );
-    if (claimed[0]?.claim_token === token) return { status: 'new', token };
-
-    const current = asRows(
-      await database.execute(sql`
-          SELECT principal_id, tenant_scope, payload_hash, state, response,
-                 greatest(0, ceil(extract(epoch FROM lease_expires_at - now())))::int
-                   AS retry_after
+          SELECT
+            true AS claimed_by_me,
+            claim_token,
+            NULL::text AS principal_id,
+            NULL::text AS tenant_scope,
+            NULL::text AS payload_hash,
+            NULL::text AS state,
+            NULL::jsonb AS response,
+            NULL::int AS retry_after
+          FROM claimed
+          UNION ALL
+          SELECT
+            false AS claimed_by_me,
+            NULL::text AS claim_token,
+            principal_id,
+            tenant_scope,
+            payload_hash,
+            state,
+            response,
+            greatest(0, ceil(extract(epoch FROM lease_expires_at - now())))::int AS retry_after
           FROM ${sql.raw(table)}
           WHERE key_hash = ${keyHash}
+            AND NOT EXISTS (SELECT 1 FROM claimed)
         `),
-    )[0];
+    );
+    const current = rows[0];
     if (!current) {
-      // Swept between the two statements: claim again.
+      // Swept or raced concurrently between conflict check and snapshot read: claim again.
       return claimOn(resolved, key, payloadHash, principal, ttlMs);
+    }
+    if (current.claimed_by_me === true && current.claim_token === token) {
+      return { status: 'new', token };
     }
     if (
       current.principal_id !== (principal.userId ?? '') ||
@@ -490,11 +511,12 @@ export function createDatabaseIdempotencyStore(
     async abort(key, storeOptions) {
       const token = storeOptions?.claimToken;
       if (!token) return;
-      const { database, table } = target(storeOptions);
+      const resolvedTarget = target(storeOptions);
+      const keyHash = resolvedTarget.keyHash ?? sha256(key);
       // The request failed: release the key at once so the caller may retry.
-      await database.execute(sql`
-        DELETE FROM ${sql.raw(table)}
-        WHERE key_hash = ${sha256(key)}
+      await resolvedTarget.database.execute(sql`
+        DELETE FROM ${sql.raw(resolvedTarget.table)}
+        WHERE key_hash = ${keyHash}
           AND state = 'in-progress'
           AND claim_token = ${token}::uuid
       `);

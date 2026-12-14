@@ -151,7 +151,7 @@ function buildHandlerContext(
     ...(scope?.audit ? { audit: scope.audit } : {}),
     ...(flows ? { flows } : {}),
     ...(jobs ? { jobs } : {}),
-    capabilities: createUnavailableCapabilityService(ctx),
+    capabilities: undefined as unknown as ExecutionContext['capabilities'],
     __runtime: {
       ...handlerRuntime,
       ...(scope ? { transactionScope: scope } : {}),
@@ -388,9 +388,26 @@ async function runCapabilityBody<TInput extends z.ZodTypeAny, TOutput extends z.
 
   const input = inputResult.data as z.infer<TInput>;
 
-  // 2. Evaluate access policy (deny-by-default)
-  const authResult = await authorizeCapability(capability, ctx, input);
-  if (!authResult.success) return authResult;
+  // 2. Run input-aware authorization hook when present (static access was already checked above)
+  if (capability.authorize) {
+    try {
+      await capability.authorize(
+        buildHandlerContext(ctx, capability as unknown as CapabilityContract, undefined),
+        input,
+      );
+    } catch (error) {
+      if (isPlumbusError(error)) {
+        await recordAudit(ctx, capability, canonicalName, 'denied', { error });
+        return { success: false, error };
+      }
+      return (await handleExecutionError(
+        error,
+        ctx,
+        capability as unknown as CapabilityContract,
+        canonicalName,
+      )) as CapabilityResult<z.infer<TOutput>>;
+    }
+  }
 
   const approvalGate = await evaluateApprovalGate({ capability, ctx, input });
   if (approvalGate.blocked) {

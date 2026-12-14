@@ -1300,6 +1300,28 @@ function rateLimitScope(
   return `${providerName}:${account}:${args.model}`;
 }
 
+/**
+ * Precomputes the SHA-256 account prefix for an adapter's `(baseUrl, apiKey)` pair so normal
+ * requests without per-call OpenAI org/project headers avoid hashing on every request.
+ */
+function createRateLimitScopeResolver(
+  providerName: string,
+  baseUrl: string,
+  apiKey: string,
+): (model: string, headers?: Readonly<Record<string, string>>) => string {
+  const baseAccount = createHash('sha256')
+    .update(JSON.stringify([baseUrl, apiKey, '', '']))
+    .digest('hex')
+    .slice(0, 16);
+  const basePrefix = `${providerName}:${baseAccount}:`;
+  return (model, headers) => {
+    const org = headers?.['openai-organization'];
+    const project = headers?.['openai-project'];
+    if (!org && !project) return `${basePrefix}${model}`;
+    return rateLimitScope(providerName, { baseUrl, apiKey, model, headers });
+  };
+}
+
 function createRequestDeadline(args: {
   providerName: string;
   rateLimitScope: string;
@@ -1925,18 +1947,22 @@ async function completeOpenAIResponses(args: {
   baseUrl: string;
   apiKey: string;
   defaultTimeout: number;
+  resolveRateLimitScope?: (model: string, headers?: Readonly<Record<string, string>>) => string;
 }): Promise<ProviderResponse> {
   const { request, model } = args;
   const { body, structuredToolSchema } = buildOpenAIResponsesBody(request, model);
+  const serializedBody = JSON.stringify(body);
 
   const deadline = createRequestDeadline({
     providerName: 'openai',
-    rateLimitScope: rateLimitScope('openai', {
-      baseUrl: args.baseUrl,
-      apiKey: args.apiKey,
-      model,
-      headers: request.transportHeaders,
-    }),
+    rateLimitScope: args.resolveRateLimitScope
+      ? args.resolveRateLimitScope(model, request.transportHeaders)
+      : rateLimitScope('openai', {
+          baseUrl: args.baseUrl,
+          apiKey: args.apiKey,
+          model,
+          headers: request.transportHeaders,
+        }),
     errorLabel: 'OpenAI Responses API',
     signal: request.signal,
     timeout: request.timeout,
@@ -1952,7 +1978,7 @@ async function completeOpenAIResponses(args: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${args.apiKey}`,
         },
-        body: JSON.stringify(body),
+        body: serializedBody,
         ...transport,
       }),
   });
@@ -2046,12 +2072,29 @@ function buildOpenAIResponsesStreamError(message: string, code?: string): Provid
   };
 }
 
+const OPENAI_RESPONSES_HANDLED_EVENTS: ReadonlySet<string> = new Set([
+  'response.output_text.delta',
+  'response.completed',
+  'response.incomplete',
+  'response.failed',
+  'error',
+]);
+
 function createOpenAIResponsesSSEParser(options: {
   model: string;
   structuredTool: boolean;
 }): (eventType: string, data: string) => ProviderStreamEvent | ProviderStreamEvent[] | null {
   return (eventType: string, data: string) => {
-    if (data.trim().length === 0) return null;
+    if (data.length === 0 || (data.charCodeAt(0) <= 32 && data.trim().length === 0)) return null;
+    // Skip JSON.parse entirely for high-frequency or large ignored Responses SSE frames
+    // (e.g. response.output_text.done, response.output_item.done, reasoning deltas).
+    if (
+      eventType !== '' &&
+      !OPENAI_RESPONSES_HANDLED_EVENTS.has(eventType) &&
+      !(options.structuredTool && eventType === 'response.function_call_arguments.delta')
+    ) {
+      return null;
+    }
     try {
       const parsed = JSON.parse(data) as {
         type?: string;
@@ -2154,18 +2197,22 @@ async function* streamOpenAIResponses(args: {
   baseUrl: string;
   apiKey: string;
   defaultTimeout: number;
+  resolveRateLimitScope?: (model: string, headers?: Readonly<Record<string, string>>) => string;
 }): AsyncIterable<ProviderStreamEvent> {
   const { request, model } = args;
   const { body, structuredToolSchema } = buildOpenAIResponsesBody(request, model, { stream: true });
+  const serializedBody = JSON.stringify(body);
 
   const deadline = createRequestDeadline({
     providerName: 'openai',
-    rateLimitScope: rateLimitScope('openai', {
-      baseUrl: args.baseUrl,
-      apiKey: args.apiKey,
-      model,
-      headers: request.transportHeaders,
-    }),
+    rateLimitScope: args.resolveRateLimitScope
+      ? args.resolveRateLimitScope(model, request.transportHeaders)
+      : rateLimitScope('openai', {
+          baseUrl: args.baseUrl,
+          apiKey: args.apiKey,
+          model,
+          headers: request.transportHeaders,
+        }),
     errorLabel: 'OpenAI Responses API',
     signal: request.signal,
     timeout: request.timeout,
@@ -2183,7 +2230,7 @@ async function* streamOpenAIResponses(args: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${args.apiKey}`,
           },
-          body: JSON.stringify(body),
+          body: serializedBody,
           ...transport,
         }),
     });
@@ -2305,6 +2352,7 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
   const defaultTimeout = config.requestTimeout ?? 120_000;
   const forceResponsesApi = config.api === 'responses';
   const warnResponsesOnlyTtl = responsesOnlyTtlWarning();
+  const resolveRateLimitScope = createRateLimitScopeResolver('openai', baseUrl, config.apiKey);
 
   return {
     name: 'openai',
@@ -2339,6 +2387,7 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
           baseUrl,
           apiKey: config.apiKey,
           defaultTimeout,
+          resolveRateLimitScope,
         });
       }
       const messages = toOpenAIMessages(request);
@@ -2389,14 +2438,10 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
         body.seed = request.seed;
       }
 
+      const serializedBody = JSON.stringify(body);
       const deadline = createRequestDeadline({
         providerName: 'openai',
-        rateLimitScope: rateLimitScope('openai', {
-          baseUrl,
-          apiKey: config.apiKey,
-          model,
-          headers: request.transportHeaders,
-        }),
+        rateLimitScope: resolveRateLimitScope(model, request.transportHeaders),
         errorLabel: 'OpenAI API',
         signal: request.signal,
         timeout: request.timeout,
@@ -2412,7 +2457,7 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
               'Content-Type': 'application/json',
               Authorization: `Bearer ${config.apiKey}`,
             },
-            body: JSON.stringify(body),
+            body: serializedBody,
             ...transport,
           }),
       });
@@ -2499,6 +2544,7 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
           baseUrl,
           apiKey: config.apiKey,
           defaultTimeout,
+          resolveRateLimitScope,
         });
         return;
       }
@@ -2543,14 +2589,10 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
         body.seed = request.seed;
       }
 
+      const serializedBody = JSON.stringify(body);
       const deadline = createRequestDeadline({
         providerName: 'openai',
-        rateLimitScope: rateLimitScope('openai', {
-          baseUrl,
-          apiKey: config.apiKey,
-          model,
-          headers: request.transportHeaders,
-        }),
+        rateLimitScope: resolveRateLimitScope(model, request.transportHeaders),
         errorLabel: 'OpenAI API',
         signal: request.signal,
         timeout: request.timeout,
@@ -2568,7 +2610,7 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
                 'Content-Type': 'application/json',
                 Authorization: `Bearer ${config.apiKey}`,
               },
-              body: JSON.stringify(body),
+              body: serializedBody,
               ...transport,
             }),
         });
@@ -2591,13 +2633,10 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
         input: request.texts,
       };
 
+      const serializedBody = JSON.stringify(body);
       const deadline = createRequestDeadline({
         providerName: 'openai',
-        rateLimitScope: rateLimitScope('openai', {
-          baseUrl,
-          apiKey: config.apiKey,
-          model: body.model,
-        }),
+        rateLimitScope: resolveRateLimitScope(body.model),
         errorLabel: 'OpenAI Embedding API',
         signal: request.signal,
         timeout: request.timeout,
@@ -2612,7 +2651,7 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
               'Content-Type': 'application/json',
               Authorization: `Bearer ${config.apiKey}`,
             },
-            body: JSON.stringify(body),
+            body: serializedBody,
             ...transport,
           }),
       });
@@ -2691,6 +2730,7 @@ export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProvid
   const defaultModel = config.model ?? 'claude-sonnet-4-20250514';
   const baseUrl = config.baseUrl ?? 'https://api.anthropic.com/v1';
   const defaultTimeout = config.requestTimeout ?? 120_000;
+  const resolveRateLimitScope = createRateLimitScopeResolver('anthropic', baseUrl, config.apiKey);
 
   return {
     name: 'anthropic',
@@ -2747,13 +2787,10 @@ export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProvid
       const promptCache = resolvePromptCache(request.cache);
       if (promptCache) applyAnthropicPromptCache(body, promptCache);
 
+      const serializedBody = JSON.stringify(body);
       const deadline = createRequestDeadline({
         providerName: 'anthropic',
-        rateLimitScope: rateLimitScope('anthropic', {
-          baseUrl,
-          apiKey: config.apiKey,
-          model: String(body.model),
-        }),
+        rateLimitScope: resolveRateLimitScope(String(body.model)),
         errorLabel: 'Anthropic API',
         signal: request.signal,
         timeout: request.timeout,
@@ -2770,7 +2807,7 @@ export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProvid
               'x-api-key': config.apiKey,
               'anthropic-version': '2023-06-01',
             },
-            body: JSON.stringify(body),
+            body: serializedBody,
             ...transport,
           }),
       });
@@ -2870,13 +2907,10 @@ export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProvid
       const promptCache = resolvePromptCache(request.cache);
       if (promptCache) applyAnthropicPromptCache(body, promptCache);
 
+      const serializedBody = JSON.stringify(body);
       const deadline = createRequestDeadline({
         providerName: 'anthropic',
-        rateLimitScope: rateLimitScope('anthropic', {
-          baseUrl,
-          apiKey: config.apiKey,
-          model: String(body.model),
-        }),
+        rateLimitScope: resolveRateLimitScope(String(body.model)),
         errorLabel: 'Anthropic API',
         signal: request.signal,
         timeout: request.timeout,
@@ -2895,7 +2929,7 @@ export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProvid
                 'x-api-key': config.apiKey,
                 'anthropic-version': '2023-06-01',
               },
-              body: JSON.stringify(body),
+              body: serializedBody,
               ...transport,
             }),
         });
@@ -3024,32 +3058,42 @@ async function* parseSSEStream(
         break;
       }
 
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() ?? ''; // Keep incomplete line in buffer
+      const searchStart = buffer.length;
+      const decoded = decoder.decode(value, { stream: true });
+      if (decoded.length === 0) continue;
+      buffer += decoded;
 
-      for (const line of lines) {
-        if (line.startsWith('event: ')) {
-          currentEvent = line.slice(7).trim();
-          continue;
-        }
+      let nlIdx = buffer.indexOf('\n', searchStart);
+      if (nlIdx === -1) continue;
 
-        if (line.startsWith('data: ')) {
-          const data = line.slice(6);
+      let lineStart = 0;
+      while (nlIdx !== -1) {
+        const lineEnd =
+          nlIdx > lineStart && buffer.charCodeAt(nlIdx - 1) === 13 ? nlIdx - 1 : nlIdx;
+        if (lineEnd === lineStart) {
+          currentEvent = '';
+        } else if (buffer.startsWith('event: ', lineStart)) {
+          currentEvent = buffer.slice(lineStart + 7, lineEnd).trim();
+        } else if (buffer.startsWith('data: ', lineStart)) {
+          const data = buffer.slice(lineStart + 6, lineEnd);
           if (data === '[DONE]') {
             yield { type: 'done' };
             return;
           }
 
           const event = parseChunk(currentEvent, data);
-          if (!event) continue;
-          if (Array.isArray(event)) {
-            for (const e of event) yield e;
-          } else {
-            yield event;
+          if (event) {
+            if (Array.isArray(event)) {
+              for (const e of event) yield e;
+            } else {
+              yield event;
+            }
           }
         }
+        lineStart = nlIdx + 1;
+        nlIdx = buffer.indexOf('\n', lineStart);
       }
+      buffer = lineStart < buffer.length ? buffer.slice(lineStart) : '';
     }
   } finally {
     if (!reachedEof) {
@@ -3086,25 +3130,32 @@ function parseOpenAISSEChunk(
     const choice = parsed.choices?.[0];
     if (!choice) return null;
 
-    const events: ProviderStreamEvent[] = [];
     // Bedrock Mantle (and some gateways) put the last text delta on the same
     // chunk as finish_reason. Emit content first so callers still see deltas.
-    if (choice.delta?.content) {
-      events.push({ type: 'content_delta', delta: choice.delta.content });
+    const content = choice.delta?.content;
+    const finishReason = choice.finish_reason;
+    if (content && finishReason) {
+      return [
+        { type: 'content_delta', delta: content },
+        { type: 'done', finishReason },
+      ];
     }
-    if (choice.finish_reason) {
-      events.push({ type: 'done', finishReason: choice.finish_reason });
-    }
-
-    if (events.length === 0) return null;
-    if (events.length === 1) return events[0] ?? null;
-    return events;
+    if (content) return { type: 'content_delta', delta: content };
+    if (finishReason) return { type: 'done', finishReason };
+    return null;
   } catch {
     return null;
   }
 }
 
 function parseAnthropicSSEChunk(eventType: string, data: string): ProviderStreamEvent | null {
+  if (
+    eventType !== 'content_block_delta' &&
+    eventType !== 'message_delta' &&
+    eventType !== 'message_start'
+  ) {
+    return null;
+  }
   try {
     const parsed = JSON.parse(data) as Record<string, unknown>;
 

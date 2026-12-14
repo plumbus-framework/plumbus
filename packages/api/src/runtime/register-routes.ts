@@ -478,19 +478,19 @@ export function registerApiRoutes(
         if (upload && uploadBody && rawInput && typeof rawInput === 'object') {
           rawInput = { ...(rawInput as Record<string, unknown>), [upload.field]: uploadBody };
         }
-        const parsed = safeParseBounded(cap.input, rawInput);
-        if (!parsed.success) {
-          const validationErr = ctx.errors.validation('Invalid input', {
-            capability: cap.name,
-            issues: parsed.error.issues,
-          });
-          const mapped = mapCoreError(validationErr, requestId, apiVersion);
-          return reply.status(mapped.status).send(mapped.body);
-        }
 
         const testRequested = isTestIntent(headers, query, allowQueryIntent);
 
         if (testRequested) {
+          const parsed = safeParseBounded(cap.input, rawInput);
+          if (!parsed.success) {
+            const validationErr = ctx.errors.validation('Invalid input', {
+              capability: cap.name,
+              issues: parsed.error.issues,
+            });
+            const mapped = mapCoreError(validationErr, requestId, apiVersion);
+            return reply.status(mapped.status).send(mapped.body);
+          }
           if (isPublic && resolved.test?.enabled === true) {
             return reply.status(400).send({
               ok: false,
@@ -603,12 +603,11 @@ export function registerApiRoutes(
         if (idempotency !== undefined && idemKey !== undefined && !anonymousCaller) {
           if (cap.idempotency !== undefined) {
             // Capability-level idempotency policy: share keys and replay semantics across
-            // HTTP, MCP and in-process callers via `executeIdempotent`. The payload hash is
-            // computed from one parse of `rawInput`, as MCP and in-process callers do.
-            const idemResult = await executeIdempotent(cap, ctx, parsed.data, {
+            // HTTP, MCP and in-process callers via `executeIdempotent`. Passing `rawInput`
+            // directly hashes one parse of the received input without pre-parsing twice.
+            const idemResult = await executeIdempotent(cap, ctx, rawInput, {
               key: idemKey,
               store: idempotencyStore,
-              hashInput: rawInput,
               ...(idempotency.ttlMs !== undefined ? { ttlMs: idempotency.ttlMs } : {}),
             });
             if (!idemResult.success) {
@@ -617,7 +616,20 @@ export function registerApiRoutes(
             }
             if (idemResult.replayed) {
               // Run current input-aware authorization before disclosing a stored result.
-              const authorized = await authorizeCapability(cap, ctx, parsed.data);
+              let authorizeInput: unknown = rawInput;
+              if (cap.authorize) {
+                const parsedForAuth = safeParseBounded(cap.input, rawInput);
+                if (!parsedForAuth.success) {
+                  const validationErr = ctx.errors.validation('Invalid input', {
+                    capability: cap.name,
+                    issues: parsedForAuth.error.issues,
+                  });
+                  const mapped = mapCoreError(validationErr, requestId, apiVersion);
+                  return reply.status(mapped.status).send(mapped.body);
+                }
+                authorizeInput = parsedForAuth.data;
+              }
+              const authorized = await authorizeCapability(cap, ctx, authorizeInput);
               if (!authorized.success) {
                 const mapped = mapCoreError(authorized.error, requestId, apiVersion);
                 return reply.status(mapped.status).send(mapped.body);
@@ -628,6 +640,16 @@ export function registerApiRoutes(
             return reply
               .status(200)
               .send(buildSuccessEnvelope(idemResult.data, requestId, apiVersion));
+          }
+
+          const parsed = safeParseBounded(cap.input, rawInput);
+          if (!parsed.success) {
+            const validationErr = ctx.errors.validation('Invalid input', {
+              capability: cap.name,
+              issues: parsed.error.issues,
+            });
+            const mapped = mapCoreError(validationErr, requestId, apiVersion);
+            return reply.status(mapped.status).send(mapped.body);
           }
 
           const storeKey = buildIdempotencyStoreKey(resolved.operationId, principal, idemKey);
@@ -667,7 +689,7 @@ export function registerApiRoutes(
             principal,
             options: storeOpts,
             retryOnInFlightAbort: false,
-            execute: (executeOptions) => executeCapability(cap, ctx, parsed.data, executeOptions),
+            execute: (executeOptions) => executeCapability(cap, ctx, rawInput, executeOptions),
           });
 
           if (outcome.kind === 'replay') {
@@ -732,7 +754,7 @@ export function registerApiRoutes(
           return reply.status(200).send(buildSuccessEnvelope(result.data, requestId, apiVersion));
         }
 
-        const result = await executeCapability(cap, ctx, parsed.data);
+        const result = await executeCapability(cap, ctx, rawInput);
         if (result.success) {
           await ctx.audit.record(`api.${resolved.operationId}`, { requestId, live: true });
           // A streamed answer (`output: streamedBodyOutput`) is sent as its bytes, no envelope.

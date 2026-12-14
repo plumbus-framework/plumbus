@@ -285,7 +285,10 @@ export function createFlowLaneTracker(
   function filter(
     excludeFlows: string[],
     excludeTenants: string[],
-    extra: Pick<FlowClaimFilter, 'tenancy' | 'untenantedFirst'> = {},
+    extra: Pick<
+      FlowClaimFilter,
+      'tenancy' | 'untenantedFirst' | 'tenantRunningCounts' | 'untenantedRunning'
+    > = {},
   ): FlowClaimFilter {
     return {
       ...(excludeFlows.length > 0 ? { excludeFlows } : {}),
@@ -302,23 +305,25 @@ export function createFlowLaneTracker(
     }
     const capped = cappedTenants();
     if (lanes.tenantOrder === 'fifo') return [filter(excludeFlows, capped)];
-    // Fair: first the tenants with nothing running here, then those with one, and so on, each
-    // pass oldest first. Untenanted flows count as one more tenant and go first among equals.
-    let highest = untenanted;
-    for (const running of byTenant.values()) highest = Math.max(highest, running);
-    const plan: FlowClaimFilter[] = [];
-    let previous = '';
-    for (let level = 1; level <= highest + 1; level += 1) {
-      const held = new Set([...capped, ...tenantsAtOrAbove(level)]);
-      const attempt = filter(excludeFlows, [...held], {
-        untenantedFirst: true,
-        ...(untenanted >= level ? { tenancy: 'tenanted' as const } : {}),
-      });
-      const key = JSON.stringify(attempt);
-      if (key !== previous) plan.push(attempt);
-      previous = key;
+    // Fair: pass the live per-tenant and untenanted running counts in one claim filter so the
+    // engine orders tenants with fewer running executions first (untenanted first among equals,
+    // oldest first within each level) in a single SQL query instead of one query per level.
+    const cappedSet = new Set(capped);
+    const tenantRunningCounts: Record<string, number> = {};
+    let hasRunningCounts = false;
+    for (const [tenant, running] of byTenant) {
+      if (running > 0 && !cappedSet.has(tenant)) {
+        tenantRunningCounts[tenant] = running;
+        hasRunningCounts = true;
+      }
     }
-    return plan;
+    return [
+      filter(excludeFlows, capped, {
+        untenantedFirst: true,
+        ...(hasRunningCounts ? { tenantRunningCounts } : {}),
+        ...(untenanted > 0 ? { untenantedRunning: untenanted } : {}),
+      }),
+    ];
   }
 
   function noteFull(): void {

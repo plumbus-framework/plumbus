@@ -46,7 +46,7 @@ Plumbus already has all of that for HTTP. This package routes it through MCP. **
 
 ## Status
 
-MCP 0.8.0-beta.2 (core 0.9 beta family, npm dist-tag `plumbus-next`; npm `latest` is `0.7.x` in the core 0.8 stabilization family) is an optional peer of core and requires the core peer `>=0.9.0-beta.9 <0.10.0`. Implements the MCP transport layer, auth model (including the HTTP transport as an OAuth protected resource), per-caller tool lists, tasks, and the per-tool-call observability hook. An OAuth authorization server, resources, prompts, sampling, elicitation, completions, roots, and logging are out of scope — see [MCP spec coverage](#mcp-spec-coverage).
+MCP 0.8.0-beta.3 (core 0.9 beta family, npm dist-tag `plumbus-next`; npm `latest` is `0.7.x` in the core 0.8 stabilization family) is an optional peer of core and requires the core peer `>=0.9.0-beta.22 <0.10.0`. Implements the MCP transport layer, auth model (including the HTTP transport as an OAuth protected resource), per-caller tool lists, tasks, and the per-tool-call observability hook. An OAuth authorization server, resources, prompts, sampling, elicitation, completions, roots, and logging are out of scope — see [MCP spec coverage](#mcp-spec-coverage).
 
 ## Install
 

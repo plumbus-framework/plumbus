@@ -68,6 +68,39 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** True when `schema` (unwrapping transparent wrappers) can never contain an array. */
+function isScalarLeafSchema(schema: unknown, depth = 0): boolean {
+  if (depth > MAX_DEPTH) return false;
+  const def = defOf(schema);
+  switch (def?.type) {
+    case 'optional':
+    case 'nullable':
+    case 'default':
+    case 'prefault':
+    case 'nonoptional':
+    case 'catch':
+    case 'readonly':
+      return isScalarLeafSchema(def.innerType, depth + 1);
+    case 'pipe':
+      return isScalarLeafSchema(def.in, depth + 1);
+    case 'string':
+    case 'number':
+    case 'int':
+    case 'bigint':
+    case 'boolean':
+    case 'date':
+    case 'literal':
+    case 'enum':
+    case 'null':
+    case 'undefined':
+    case 'nan':
+    case 'template_literal':
+      return true;
+    default:
+      return false;
+  }
+}
+
 /** Every array in `value` against the default limit, with no schema to follow. */
 function walkUnguided(
   value: unknown,
@@ -75,18 +108,28 @@ function walkUnguided(
   limit: number,
   depth: number,
 ): CollectionBoundViolation | undefined {
-  if (depth > MAX_DEPTH) return undefined;
+  if (depth > MAX_DEPTH || value === null || typeof value !== 'object') return undefined;
   if (Array.isArray(value)) {
-    if (value.length > limit) return { path, maximum: limit, exact: false };
+    if (value.length > limit) return { path: path.slice(), maximum: limit, exact: false };
     for (let i = 0; i < value.length; i++) {
-      const found = walkUnguided(value[i], [...path, i], limit, depth + 1);
-      if (found) return found;
+      const item = value[i];
+      if (item !== null && typeof item === 'object') {
+        path.push(i);
+        const found = walkUnguided(item, path, limit, depth + 1);
+        path.pop();
+        if (found) return found;
+      }
     }
     return undefined;
   }
-  if (isPlainObject(value)) {
-    for (const key of Object.keys(value)) {
-      const found = walkUnguided(value[key], [...path, key], limit, depth + 1);
+  const obj = value as Record<string, unknown>;
+  for (const key in obj) {
+    if (!Object.hasOwn(obj, key)) continue;
+    const child = obj[key];
+    if (child !== null && typeof child === 'object') {
+      path.push(key);
+      const found = walkUnguided(child, path, limit, depth + 1);
+      path.pop();
       if (found) return found;
     }
   }
@@ -122,18 +165,15 @@ export function findCollectionBoundViolation(
       if (!Array.isArray(value)) return undefined;
       const bound = arrayBound(def);
       if (bound) {
-        if (value.length > bound.maximum) return { path, ...bound };
+        if (value.length > bound.maximum) return { path: path.slice(), ...bound };
       } else if (value.length > limit) {
-        return { path, maximum: limit, exact: false };
+        return { path: path.slice(), maximum: limit, exact: false };
       }
+      if (isScalarLeafSchema(def.element)) return undefined;
       for (let i = 0; i < value.length; i++) {
-        const found = findCollectionBoundViolation(
-          def.element,
-          value[i],
-          limit,
-          [...path, i],
-          depth + 1,
-        );
+        path.push(i);
+        const found = findCollectionBoundViolation(def.element, value[i], limit, path, depth + 1);
+        path.pop();
         if (found) return found;
       }
       return undefined;
@@ -141,26 +181,31 @@ export function findCollectionBoundViolation(
     case 'object': {
       if (!isPlainObject(value)) return undefined;
       const shape = (def.shape ?? {}) as Record<string, unknown>;
-      for (const key of Object.keys(value)) {
+      for (const key in value) {
+        if (!Object.hasOwn(value, key)) continue;
+        const propVal = value[key];
+        if (propVal === null || typeof propVal !== 'object') continue;
         const child = Object.hasOwn(shape, key) ? shape[key] : def.catchall;
+        path.push(key);
         const found =
           child === undefined || defOf(child)?.type === 'never'
-            ? walkUnguided(value[key], [...path, key], limit, depth + 1)
-            : findCollectionBoundViolation(child, value[key], limit, [...path, key], depth + 1);
+            ? walkUnguided(propVal, path, limit, depth + 1)
+            : findCollectionBoundViolation(child, propVal, limit, path, depth + 1);
+        path.pop();
         if (found) return found;
       }
       return undefined;
     }
     case 'record': {
       if (!isPlainObject(value)) return undefined;
-      for (const key of Object.keys(value)) {
-        const found = findCollectionBoundViolation(
-          def.valueType,
-          value[key],
-          limit,
-          [...path, key],
-          depth + 1,
-        );
+      if (isScalarLeafSchema(def.valueType)) return undefined;
+      for (const key in value) {
+        if (!Object.hasOwn(value, key)) continue;
+        const propVal = value[key];
+        if (propVal === null || typeof propVal !== 'object') continue;
+        path.push(key);
+        const found = findCollectionBoundViolation(def.valueType, propVal, limit, path, depth + 1);
+        path.pop();
         if (found) return found;
       }
       return undefined;
@@ -173,10 +218,12 @@ export function findCollectionBoundViolation(
         return undefined;
       }
       if (value.length > items.length + limit)
-        return { path, maximum: items.length + limit, exact: false };
+        return { path: path.slice(), maximum: items.length + limit, exact: false };
       for (let i = 0; i < value.length; i++) {
         const child = i < items.length ? items[i] : def.rest;
-        const found = findCollectionBoundViolation(child, value[i], limit, [...path, i], depth + 1);
+        path.push(i);
+        const found = findCollectionBoundViolation(child, value[i], limit, path, depth + 1);
+        path.pop();
         if (found) return found;
       }
       return undefined;

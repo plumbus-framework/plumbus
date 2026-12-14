@@ -40,7 +40,7 @@ export function registerPaymentRoutes(
     }
   }
 
-  const contextFor = async (tenantId?: string, bypassTenantScope = !tenantId) => {
+  const buildContextFor = async (tenantId?: string, bypassTenantScope = !tenantId) => {
     const auth = paymentsServiceAuth(tenantId);
     const dependencyOptions = bypassTenantScope ? { bypassTenantScope: true } : undefined;
     const deps = routeConfig.resolveDependencies
@@ -49,7 +49,6 @@ export function registerPaymentRoutes(
     deps.request = { userAgent: 'payments-webhook' };
     return createExecutionContext(deps);
   };
-  const lookups = async () => crossTenantLookups(await contextFor(undefined, true), provider.id);
 
   app.register(async (scope) => {
     scope.removeContentTypeParser(['application/json']);
@@ -77,11 +76,31 @@ export function registerPaymentRoutes(
       }
 
       try {
+        // Lazily materialize the unscoped context only when cross-tenant lookups or an
+        // untenanted ingest actually need it, reusing it if both do.
+        let unscopedCtxPromise: ReturnType<typeof buildContextFor> | undefined;
+        const getUnscopedContext = () => {
+          if (!unscopedCtxPromise) {
+            unscopedCtxPromise = buildContextFor(undefined, true);
+          }
+          return unscopedCtxPromise;
+        };
+        const lazyLookups = {
+          async findSeller(accountId: string) {
+            return crossTenantLookups(await getUnscopedContext(), provider.id).findSeller(
+              accountId,
+            );
+          },
+          async findTenant(routing: VerifiedProviderEvent['routing']) {
+            if (routing.tenantId) return routing.tenantId;
+            return crossTenantLookups(await getUnscopedContext(), provider.id).findTenant(routing);
+          },
+        };
         const outcome = await ingestProviderEvent({
           payments,
           event,
-          lookups: await lookups(),
-          contextFor,
+          lookups: lazyLookups,
+          contextFor: (tenantId) => (tenantId ? buildContextFor(tenantId) : getUnscopedContext()),
         });
         try {
           options.onEvent?.({

@@ -7,13 +7,8 @@
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import { DataInternalError, DataPoolAcquireTimeoutError } from '../errors/index.js';
 
-/** Given to the transaction callback when it must roll back. */
-class RollbackSignal extends Error {
-  constructor() {
-    super('capability transaction rolled back');
-    this.name = 'RollbackSignal';
-  }
-}
+/** Singleton sentinel rejected into the transaction callback when it must roll back. */
+const ROLLBACK_SIGNAL = Object.freeze({ rollback: true });
 
 export interface DeferredTransaction {
   /** Open the transaction (once; later calls share the first) and return its handle. */
@@ -102,7 +97,7 @@ export function createDeferredTransaction(
         abandoned = true;
         return;
       }
-      finish?.reject(new RollbackSignal());
+      finish?.reject(ROLLBACK_SIGNAL);
       try {
         await settled;
       } catch {

@@ -45,12 +45,24 @@ const engine = vi.hoisted(() => {
       state.filters.push(filter);
       const ignore = state.ignoreFilterOnce;
       state.ignoreFilterOnce = false;
-      const ordered = filter?.untenantedFirst
-        ? [
-            ...state.queue.filter((row) => row.tenantId === null),
-            ...state.queue.filter((row) => row.tenantId !== null),
-          ]
-        : state.queue;
+      const runningOf = (row: QueuedRow): number =>
+        row.tenantId === null
+          ? (filter?.untenantedRunning ?? 0)
+          : (filter?.tenantRunningCounts?.[row.tenantId] ?? 0);
+      const ordered =
+        filter?.tenantRunningCounts !== undefined ||
+        filter?.untenantedRunning !== undefined ||
+        filter?.untenantedFirst
+          ? [...state.queue].sort((a, b) => {
+              const countDiff = runningOf(a) - runningOf(b);
+              if (countDiff !== 0) return countDiff;
+              if (filter?.untenantedFirst) {
+                const tenancyDiff = (a.tenantId !== null ? 1 : 0) - (b.tenantId !== null ? 1 : 0);
+                if (tenancyDiff !== 0) return tenancyDiff;
+              }
+              return 0;
+            })
+          : state.queue;
       const row = ordered.find((candidate) => ignore || eligible(candidate, filter));
       if (!row) return [];
       state.queue.splice(state.queue.indexOf(row), 1);
@@ -306,7 +318,7 @@ describe('flow lane tracker', () => {
     ]);
   });
 
-  it('plans fair claims: tenants with fewer running first, untenanted first among equals', () => {
+  it('plans fair claims in a single filter: tenants with fewer running first, untenanted first among equals', () => {
     const lanes = tracker({ maxPerTenant: 3 }, 8);
     expect(lanes.claimPlan()).toEqual([{ untenantedFirst: true }]);
     lanes.admit({ executionId: '1', tenant: 'a', flow: 'evaluateInvoice' });
@@ -314,10 +326,32 @@ describe('flow lane tracker', () => {
     lanes.admit({ executionId: '3', tenant: 'b', flow: 'evaluateInvoice' });
     lanes.admit({ executionId: '4', flow: 'sweepFailedFlows' });
     expect(lanes.claimPlan()).toEqual([
-      { excludeTenants: ['a', 'b'], untenantedFirst: true, tenancy: 'tenanted' },
-      { excludeTenants: ['a'], untenantedFirst: true },
-      { untenantedFirst: true },
+      {
+        untenantedFirst: true,
+        tenantRunningCounts: { a: 2, b: 1 },
+        untenantedRunning: 1,
+      },
     ]);
+    // Even with many active tenants across distinct levels, the plan stays one single claim.
+    const big = tracker({ maxPerTenant: 20 }, 100);
+    for (let t = 1; t <= 10; t += 1) {
+      for (let i = 0; i < t; i += 1) {
+        big.admit({ executionId: `t${t}-${i}`, tenant: `tenant-${t}`, flow: 'evaluateInvoice' });
+      }
+    }
+    expect(big.claimPlan()).toHaveLength(1);
+    expect(big.claimPlan()[0]?.tenantRunningCounts).toEqual({
+      'tenant-1': 1,
+      'tenant-2': 2,
+      'tenant-3': 3,
+      'tenant-4': 4,
+      'tenant-5': 5,
+      'tenant-6': 6,
+      'tenant-7': 7,
+      'tenant-8': 8,
+      'tenant-9': 9,
+      'tenant-10': 10,
+    });
   });
 
   it('reports a limit when it is reached, again only after it had room, and in the snapshot', () => {

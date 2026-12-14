@@ -1,5 +1,12 @@
 # Changelog
 
+
+## 0.4.0-beta.3 — 2026-12-14 — main 0.3.2–0.3.3 merge and callback hot-path fixes
+
+Peer ranges unchanged. Optional migration `0002` if enabling `transactions.loginStartLimit`.
+
+- **From main (0.3.2–0.3.3):** abuse controls (`loginStartLimit`), storage protection key-id hardening, OIDC discovery caching/bounds, PostgreSQL store hardening, and Tier 2 memory fixes.
+- **Performance:** replaced O(N²) duplicate-key scanning in `handleCallback` with a fixed 4-key check and enforced `maxBytes` before `JSON.parse` in `normalizeApplicationContext`.
 ## 0.4.0-beta.2 — 2026-11-09 — opt-in returnTo on login error redirects
 
 - **Opt-in `errorReturnToParam`.** When set (for example `errorReturnToParam: 'next'`), a failed callback redirects to `errorPath` with the login's validated `returnTo` in that query parameter, beside `code` and `requestId`, so the error page's «try again» can return to the screen the person asked for. It covers a cancel or provider error at the provider (the abandoned login transaction is consumed to read its `returnTo`, only when the `state` matches this browser's binding) and failures after the code exchange (identity refused, token or userinfo errors). Off by default; the parameter must be a plain name and not `code` or `requestId`. The value is the same local path that `startLogin` already validated.

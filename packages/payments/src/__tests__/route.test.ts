@@ -241,6 +241,47 @@ describe('registerPaymentRoutes', () => {
     });
     expect(response.statusCode).toBe(500);
   });
+
+  it('builds only one execution context for ignored webhooks without eager cross-tenant lookup', async () => {
+    const fake = createFakePaymentProvider();
+    const payments = createPayments(baseConfig(fake));
+    const base = createPaymentsTestContext(payments, {
+      auth: { userId: 'seller-1', tenantId: 'tenant-a', roles: ['seller'] },
+    });
+    const createDependencies = vi.fn((auth: any) => ({
+      auth,
+      data: base.data,
+      events: base.events,
+      audit: base.audit,
+      logger: base.logger,
+      time: base.time,
+    }));
+    const app = Fastify();
+    apps.push(app);
+    registerPaymentRoutes(app, { createDependencies } as unknown as RouteGeneratorConfig, payments);
+    await app.ready();
+
+    // Livemode-mismatch event needs no cross-tenant lookup — only the final recording context.
+    const body = JSON.stringify({
+      id: 'evt_livemode_lazy',
+      type: 'account.updated',
+      livemode: true,
+      created: new Date().toISOString(),
+      account: 'acct_mismatch',
+      object: { id: 'acct_mismatch', type: 'account' },
+    });
+    const res = await app.inject({
+      method: 'POST',
+      url: '/payments/webhooks/fake',
+      headers: {
+        'content-type': 'application/json',
+        [FAKE_SIGNATURE_HEADER]: createHmac('sha256', 'whsec_fake').update(body).digest('hex'),
+      },
+      payload: body,
+    });
+    expect(res.statusCode).toBe(200);
+    expect(createDependencies).toHaveBeenCalledTimes(1);
+  });
 });
 
 async function createAccountRow(base: any) {

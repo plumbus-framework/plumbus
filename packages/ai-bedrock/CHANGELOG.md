@@ -1,5 +1,12 @@
 # @plumbus/ai-bedrock
 
+
+## 0.4.0-beta.2 — 2026-12-14 — main 0.3.1 merge and streaming/schema caching
+
+Peer ranges unchanged. No migration.
+
+- **From main (0.3.1):** adapter and pricing memory/stability fixes.
+- **Performance:** eliminated per-chunk tuple array allocations in `streamEventError` and `WeakMap`-cached serialized `responseSchema` JSON in `buildOutputConfig`.
 ## 0.4.0-beta.1 — 2026-11-20 — image input
 
 - **Images in Converse:** `ProviderRequest.images` and image parts of user turns are sent as `{ image: { format: 'png' | 'jpeg' | 'webp', source: { bytes } } }` blocks before the turn's text (complete and stream). An image-only turn sends no placeholder text.

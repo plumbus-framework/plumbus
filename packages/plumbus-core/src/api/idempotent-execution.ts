@@ -16,7 +16,7 @@ import {
 
 export type IdempotentExecutionOutcome<T> =
   /** The key completed earlier: answer with its stored result (after any re-authorization). */
-  | { kind: 'replay'; result: unknown }
+  | { kind: 'replay'; result: unknown; waited: boolean }
   /** Same key, another principal (409) or another payload (422). */
   | { kind: 'conflict'; reason: 'principal' | 'payload' }
   /** Another request holds a live claim on the key: 409 with `Retry-After`. */
@@ -55,7 +55,9 @@ export async function executeIdempotently<T>(
   const { store, key, payloadHash, principal } = params;
   let claim = await store.claim(key, payloadHash, principal, params.options);
   for (;;) {
-    if (claim.status === 'replay') return { kind: 'replay', result: claim.record.result };
+    if (claim.status === 'replay') {
+      return { kind: 'replay', result: claim.record.result, waited: false };
+    }
     if (claim.status === 'conflict') return { kind: 'conflict', reason: claim.reason };
     if (claim.status === 'in-progress') {
       return { kind: 'in-progress', retryAfterSeconds: claim.retryAfterSeconds };
@@ -63,7 +65,7 @@ export async function executeIdempotently<T>(
     if (claim.status === 'in-flight') {
       try {
         const record = await claim.wait;
-        return { kind: 'replay', result: record.result };
+        return { kind: 'replay', result: record.result, waited: true };
       } catch (waitErr) {
         if (!(waitErr instanceof IdempotencyAbortedError)) throw waitErr;
         if (params.retryOnInFlightAbort === false) {

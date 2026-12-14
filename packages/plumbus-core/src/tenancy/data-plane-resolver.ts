@@ -92,7 +92,11 @@ export class DataPlaneCapacityError extends PlumbusError {
 }
 
 function assertTenantRef(tenantRef: string): void {
-  if (typeof tenantRef !== 'string' || tenantRef.trim() === '') {
+  if (
+    typeof tenantRef !== 'string' ||
+    tenantRef.length === 0 ||
+    (tenantRef.charCodeAt(0) <= 32 && tenantRef.trim() === '')
+  ) {
     throw new PlumbusError(
       ErrorCode.Validation,
       'A data plane cannot be resolved without a tenant reference',
@@ -243,13 +247,15 @@ export function createPooledDataPlaneResolver<TConnectionInfo = unknown>(
 
   /** Insertion-ordered LRU: least recently used first. */
   const entries = new Map<string, CacheEntry>();
+  /** Most recently touched tenantRef; avoids redundant delete+set on hot repeated hits. */
+  let mruKey: string | undefined;
   /** Planes out of the cache that still have leases. */
   const retired = new Set<CacheEntry>();
   /** One in-flight resolution per tenant reference. */
   const inFlight = new Map<string, Promise<DataPlaneHandle>>();
   /** Bumped by `invalidate` while a resolution for that tenant is in flight. */
   const epochs = new Map<string, number>();
-  /** Callers waiting for a slot; each is woken when a lease, a close or a connect ends. */
+  /** Callers waiting for a slot; woken FIFO when a slot frees, or all at once on close(). */
   const waiters = new Set<() => void>();
   let closing = 0;
   let connecting = 0;
@@ -286,7 +292,12 @@ export function createPooledDataPlaneResolver<TConnectionInfo = unknown>(
     }
   }
 
-  function wakeWaiters(): void {
+  function wakeOneWaiter(): void {
+    const first = waiters.values().next().value;
+    if (first) first();
+  }
+
+  function wakeAllWaiters(): void {
     for (const wake of [...waiters]) wake();
   }
 
@@ -302,7 +313,7 @@ export function createPooledDataPlaneResolver<TConnectionInfo = unknown>(
       onCloseError({ tenantRef, error });
     } finally {
       closing -= 1;
-      wakeWaiters();
+      wakeOneWaiter();
     }
   }
 
@@ -311,7 +322,10 @@ export function createPooledDataPlaneResolver<TConnectionInfo = unknown>(
    * now; leased it is retired and closed by its last `release()`.
    */
   async function retire(entry: CacheEntry, force = false): Promise<void> {
-    if (entries.get(entry.tenantRef) === entry) entries.delete(entry.tenantRef);
+    if (entries.get(entry.tenantRef) === entry) {
+      entries.delete(entry.tenantRef);
+      if (mruKey === entry.tenantRef) mruKey = undefined;
+    }
     if (entry.ended) return;
     if (entry.leases > 0 && !force) {
       entry.retired = true;
@@ -330,8 +344,10 @@ export function createPooledDataPlaneResolver<TConnectionInfo = unknown>(
 
   /** Move an entry to the most-recently-used end of the LRU. */
   function touch(entry: CacheEntry): void {
+    if (mruKey === entry.tenantRef) return;
     entries.delete(entry.tenantRef);
     entries.set(entry.tenantRef, entry);
+    mruKey = entry.tenantRef;
   }
 
   function oldestIdle(): CacheEntry | undefined {
@@ -372,7 +388,11 @@ export function createPooledDataPlaneResolver<TConnectionInfo = unknown>(
     const started = now();
     for (;;) {
       if (closed) throw closedError(tenantRef);
-      if (wait.signal?.aborted) throw abortedError(tenantRef);
+      if (wait.signal?.aborted) {
+        // Pass any free slot we may have been woken for on to the next waiter.
+        if (slotsInUse() < cacheSize || oldestIdle() !== undefined) wakeOneWaiter();
+        throw abortedError(tenantRef);
+      }
       if (slotsInUse() < cacheSize) {
         connecting += 1;
         return;
@@ -384,6 +404,7 @@ export function createPooledDataPlaneResolver<TConnectionInfo = unknown>(
       }
       const remaining = wait.waitMs - (now() - started);
       if (remaining <= 0) {
+        if (slotsInUse() < cacheSize || oldestIdle() !== undefined) wakeOneWaiter();
         throw new DataPlaneCapacityError(tenantRef, {
           cacheSize,
           leases: leaseCount(),
@@ -430,7 +451,7 @@ export function createPooledDataPlaneResolver<TConnectionInfo = unknown>(
       });
     } catch (error) {
       connecting -= 1;
-      wakeWaiters();
+      wakeOneWaiter();
       throw error;
     }
     if (connectionBudget && connection.connectionBudget !== connectionBudget) {
@@ -469,6 +490,7 @@ export function createPooledDataPlaneResolver<TConnectionInfo = unknown>(
     };
     const previous = entries.get(tenantRef);
     entries.set(tenantRef, entry);
+    mruKey = tenantRef;
     if (previous && previous !== entry) await retire(previous);
     return handle;
   }
@@ -592,7 +614,7 @@ export function createPooledDataPlaneResolver<TConnectionInfo = unknown>(
   function leaseOf(entry: CacheEntry): DataPlaneLease {
     entry.leases += 1;
     let released = false;
-    return Object.freeze({
+    return {
       handle: entry.handle,
       release() {
         if (released) return;
@@ -603,10 +625,11 @@ export function createPooledDataPlaneResolver<TConnectionInfo = unknown>(
           entry.ended = true;
           retired.delete(entry);
           void closeQuietly(entry.tenantRef, entry.connection);
+          return;
         }
-        wakeWaiters();
+        wakeOneWaiter();
       },
-    });
+    };
   }
 
   return {
@@ -616,7 +639,14 @@ export function createPooledDataPlaneResolver<TConnectionInfo = unknown>(
 
     async acquire(tenantRef: string, acquireOptions?: DataPlaneAcquireOptions) {
       const waitMs = acquireOptions?.waitMs ?? capacityWaitMs;
-      assertWaitMs(waitMs, 'waitMs');
+      if (acquireOptions?.waitMs !== undefined) assertWaitMs(waitMs, 'waitMs');
+      if (closed) throw closedError(tenantRef);
+      assertTenantRef(tenantRef);
+      const cached = entries.get(tenantRef);
+      if (cached && !isStale(cached) && !cached.ended) {
+        touch(cached);
+        return leaseOf(cached);
+      }
       const wait: SlotWait = { waitMs, signal: acquireOptions?.signal };
       for (let attempt = 0; attempt < MAX_RESOLVE_ATTEMPTS; attempt += 1) {
         const handle = await resolveWith(tenantRef, wait);
@@ -648,7 +678,7 @@ export function createPooledDataPlaneResolver<TConnectionInfo = unknown>(
       for (const tenantRef of [...inFlight.keys()]) {
         bumpEpoch(tenantRef);
       }
-      wakeWaiters();
+      wakeAllWaiters();
       budget?.wakeAll();
       for (const entry of [...entries.values(), ...retired]) {
         await retire(entry, true);

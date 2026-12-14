@@ -1,5 +1,11 @@
 # Changelog
 
+
+## 0.4.0-beta.1 — 2026-12-14 — main 0.3.1–0.3.2 merge
+
+Peer ranges unchanged. No migration.
+
+- **From main (0.3.1–0.3.2):** picks up Stripe diagnostics, resolution, webhook handling, and bounded portal-configuration cache fixes merged from `main`.
 ## 0.4.0-beta.0 — 2026-10-14 — core 0.9 beta family
 
 ### Upgrade boundary

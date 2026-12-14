@@ -84,8 +84,15 @@ export function createSharedConnectionBudget(
   const now = options.now ?? Date.now;
   let open = 0;
   const waiters = new Set<() => void>();
+  let activeReclaim: Promise<boolean> | undefined;
+  let activeReclaimTenant: string | undefined;
 
-  function wake(): void {
+  function wakeOne(): void {
+    const first = waiters.values().next().value;
+    if (first) first();
+  }
+
+  function wakeAll(): void {
     for (const resolve of [...waiters]) resolve();
   }
 
@@ -110,14 +117,34 @@ export function createSharedConnectionBudget(
       if (released) return;
       released = true;
       open -= 1;
-      wake();
+      wakeOne();
     };
+  }
+
+  async function coalesceReclaim(tenantRef: string): Promise<void> {
+    const reclaim = options.reclaim;
+    if (!reclaim) return;
+    if (activeReclaim) {
+      const inFlightTenant = activeReclaimTenant;
+      const reclaimed = await activeReclaim;
+      if (reclaimed || open < options.max || inFlightTenant === tenantRef) return;
+    }
+    const promise = reclaim(tenantRef).finally(() => {
+      if (activeReclaim === promise) {
+        activeReclaim = undefined;
+        activeReclaimTenant = undefined;
+      }
+    });
+    activeReclaim = promise;
+    activeReclaimTenant = tenantRef;
+    await promise;
   }
 
   async function acquire(tenantRef: string, signal?: AbortSignal): Promise<() => void> {
     const started = now();
     for (;;) {
       if (signal?.aborted) {
+        if (open < options.max) wakeOne();
         throw new PlumbusError(
           ErrorCode.Cancelled,
           `Waiting for a database connection for tenant reference "${tenantRef}" was aborted`,
@@ -129,11 +156,12 @@ export function createSharedConnectionBudget(
       // No slot: close an idle plane (its connections give their slots back as they close),
       // then wait — bounded — for a slot from it or from any other connection closing.
       if (!closed && options.reclaim) {
-        await options.reclaim(tenantRef);
+        await coalesceReclaim(tenantRef);
         if (open < options.max) return take();
       }
       const remaining = options.waitMs - (now() - started);
       if (remaining <= 0 || closed) {
+        if (open < options.max) wakeOne();
         throw new DataPlaneConnectionBudgetError(tenantRef, {
           maxTotalConnections: options.max,
           open,
@@ -156,6 +184,6 @@ export function createSharedConnectionBudget(
     stats() {
       return { max: options.max, open, waiting: waiters.size };
     },
-    wakeAll: wake,
+    wakeAll,
   };
 }

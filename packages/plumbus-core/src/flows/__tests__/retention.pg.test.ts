@@ -491,11 +491,35 @@ describe('claim queries use their partial indexes under a generic plan', () => {
           'flow_exec_runnable_idx',
         );
 
+        // Idle plane: non-transactional peek uses the partial index and skips FOR UPDATE SKIP LOCKED.
+        tenant.queries.length = 0;
+        await claimUnpublishedOutbox(tenant.db, async () => {}, {
+          schemaName: harness.coreSchema,
+        });
+        const outboxPeek = tenant.queries.find((query) => query.includes('dispatch_outbox'));
+        expect(outboxPeek).toBeDefined();
+        expect(tenant.queries.some((query) => query.includes('SKIP LOCKED'))).toBe(false);
+        expect(await genericPlan(tenant.client, outboxPeek ?? '')).toContain(
+          'dispatch_outbox_unpublished_idx',
+        );
+
+        // Non-idle plane: transactional claim also uses the partial index.
+        await harness.tenantDb.execute(sql`
+          INSERT INTO core_plumbus.dispatch_outbox (
+            outbox_id, execution_id, state_ref_id, expected_revision, tenant_epoch, tenant_ref,
+            step_id, definition_id, definition_version, correlation_id, work_class_id,
+            priority_class_id, not_before, created_at, superseded
+          ) VALUES (
+            'o-live', 'e-live', 's', 1, 1, 't', 'only', 'probe', '1', 'c', 'w', 'p',
+            now(), now(), false
+          )
+        `);
         tenant.queries.length = 0;
         await claimUnpublishedOutbox(tenant.db, async () => {}, {
           schemaName: harness.coreSchema,
         });
         const outboxClaim = tenant.queries.find((query) => query.includes('SKIP LOCKED'));
+        expect(outboxClaim).toBeDefined();
         expect(await genericPlan(tenant.client, outboxClaim ?? '')).toContain(
           'dispatch_outbox_unpublished_idx',
         );

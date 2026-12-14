@@ -318,6 +318,39 @@ export function createSqlApprovalStore(config: SqlApprovalStoreConfig): Approval
       return expired;
     },
 
+    async invalidateConflictingRequests({
+      tenantId,
+      executionId,
+      capabilityId,
+      definitionVersion,
+      inputDigest,
+      now,
+    }) {
+      const db = await resolveDb();
+      const at = toDate(now);
+      const rows = await db
+        .update(request)
+        .set({
+          state: ApprovalRequestState.Invalidated,
+          updatedAt: at,
+          resolvedAt: at,
+          invalidatedReason: 'material-change',
+        })
+        .where(
+          and(
+            tenantId === null ? isNull(request.tenantId) : eq(request.tenantId, tenantId),
+            executionId === null
+              ? isNull(request.executionId)
+              : eq(request.executionId, executionId),
+            eq(request.capabilityId, capabilityId),
+            stateIn([ApprovalRequestState.Pending, ApprovalRequestState.Approved]),
+            sql`(${request.definitionVersion} <> ${definitionVersion} OR ${request.inputDigest} <> ${inputDigest})`,
+          ),
+        )
+        .returning();
+      return rows.map(mapRequest);
+    },
+
     async putDecision(row) {
       const db = await resolveDb();
       await db

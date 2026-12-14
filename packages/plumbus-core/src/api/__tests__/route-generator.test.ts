@@ -1880,3 +1880,48 @@ describe('HTTP telemetry data boundary', () => {
     expect(JSON.stringify(seen)).not.toContain(secret);
   });
 });
+
+describe('idempotency immediate replay dependency reuse', () => {
+  it('calls resolveDependencies only once per request on immediate replay', async () => {
+    const app = makeMockApp();
+    const baseDeps = makeMockConfig().createDependencies();
+    const resolveDependencies = vi.fn(async () => ({
+      dependencies: baseDeps,
+      release: vi.fn(),
+    }));
+    const cap = makeCapability({
+      kind: 'action',
+      api: { idempotency: { required: true } },
+      handler: async (_ctx, input) => ({ id: input.id, name: 'ok' }),
+    });
+    registerCapabilityRoute(app as any, cap, {
+      ...makeMockConfig(),
+      resolveDependencies,
+    });
+    const routeHandler = app.post.mock.calls[0]?.at(-1);
+
+    // First call executes capability (resolves dependencies once)
+    const reply1 = makeMockReply();
+    await routeHandler(
+      {
+        ...makeMockRequest({}, { id: '42' }),
+        headers: { 'idempotency-key': 'replay-once-key' },
+      },
+      reply1,
+    );
+    expect(reply1.send).toHaveBeenCalledWith({ data: { id: '42', name: 'ok' } });
+    expect(resolveDependencies).toHaveBeenCalledTimes(1);
+
+    // Second call is an immediate replay: must resolve dependencies at most once (never twice)
+    const reply2 = makeMockReply();
+    await routeHandler(
+      {
+        ...makeMockRequest({}, { id: '42' }),
+        headers: { 'idempotency-key': 'replay-once-key' },
+      },
+      reply2,
+    );
+    expect(reply2.send).toHaveBeenCalledWith({ data: { id: '42', name: 'ok' } });
+    expect(resolveDependencies).toHaveBeenCalledTimes(2);
+  });
+});

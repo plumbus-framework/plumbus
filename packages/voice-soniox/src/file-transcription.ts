@@ -106,14 +106,27 @@ function remoteError(error: unknown): PlumbusError {
     },
   );
 }
+const contentTypeSchema = z.string().regex(/^(audio|video)\/[A-Za-z0-9.+-]+$/);
+const verifiedJobSchema = z
+  .object({
+    jobId: id,
+    fileId: id,
+    model: z.string().min(1).max(128),
+    clientReference: opaque,
+    status: z.enum(['completed', 'failed']),
+    createdAt: datetime,
+    audioSeconds: quantity.optional(),
+    errorCode: z.string().max(128).optional(),
+  })
+  .strict();
+const DEFINITE_REFUSAL_STATUSES = new Set([400, 401, 402, 403, 404, 413, 415, 422, 429]);
+
 function definiteRefusal(error: unknown): boolean {
-  return (
-    error instanceof SonioxHttpError &&
-    [400, 401, 402, 403, 404, 413, 415, 422, 429].includes(error.statusCode ?? 0)
-  );
+  return error instanceof SonioxHttpError && DEFINITE_REFUSAL_STATUSES.has(error.statusCode ?? 0);
 }
-function inWindow(value: string, after: string, before: string): boolean {
-  return Date.parse(value) >= Date.parse(after) && Date.parse(value) < Date.parse(before);
+function inWindowMs(value: string, afterMs: number, beforeMs: number): boolean {
+  const ts = Date.parse(value);
+  return ts >= afterMs && ts < beforeMs;
 }
 function job(value: unknown): FileTranscriptionJob {
   const row = checked(jobSchema, value);
@@ -129,20 +142,59 @@ function job(value: unknown): FileTranscriptionJob {
   };
 }
 
-async function nextChunk(
-  iterator: AsyncIterator<Uint8Array>,
+/** Read all chunks from an async iterable with a single abort registration across the stream. */
+async function readBoundedStream(
+  source: AsyncIterable<Uint8Array>,
+  size: number,
   signal?: AbortSignal,
-): Promise<IteratorResult<Uint8Array>> {
-  signal?.throwIfAborted();
-  if (!signal) return iterator.next();
-  return await new Promise((resolve, reject) => {
-    const onAbort = () => reject(signal.reason);
-    signal.addEventListener('abort', onAbort, { once: true });
-    iterator
-      .next()
-      .then(resolve, reject)
-      .finally(() => signal.removeEventListener('abort', onAbort));
-  });
+): Promise<Uint8Array> {
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  const iterator = source[Symbol.asyncIterator]();
+  let onAbort: (() => void) | undefined;
+  const abortPromise = signal
+    ? new Promise<never>((_, reject) => {
+        onAbort = () => reject(signal.reason);
+        if (signal.aborted) {
+          reject(signal.reason);
+        } else {
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+      })
+    : undefined;
+  // Prevent unhandled rejection if abort fires right after loop exits cleanly.
+  abortPromise?.catch(() => undefined);
+  try {
+    while (true) {
+      signal?.throwIfAborted();
+      const item = abortPromise
+        ? await Promise.race([iterator.next(), abortPromise])
+        : await iterator.next();
+      if (item.done) break;
+      const chunk = item.value;
+      if (!(chunk instanceof Uint8Array)) {
+        throw new PlumbusError(ErrorCode.Validation, 'Invalid file transcription data');
+      }
+      offset += chunk.byteLength;
+      if (offset > size) {
+        throw new PlumbusError(
+          ErrorCode.Validation,
+          'File transcription input exceeds declared size',
+        );
+      }
+      bytes.set(chunk, offset - chunk.byteLength);
+    }
+  } finally {
+    if (signal && onAbort) {
+      signal.removeEventListener('abort', onAbort);
+    }
+    // A blocked app stream must not prevent cancellation from returning.
+    void iterator.return?.().catch(() => undefined);
+  }
+  if (offset !== size) {
+    throw new PlumbusError(ErrorCode.Validation, 'File transcription input size mismatch');
+  }
+  return bytes;
 }
 
 /** SDK-backed async file provider. Every method is a bounded operation, without paid retries. */
@@ -150,6 +202,12 @@ class SonioxFileTranscriptionProvider implements FileTranscriptionProvider {
   readonly #client: SonioxNodeClient;
   readonly #maxPages: number;
   readonly #pageSize: number;
+  readonly #uploadSizeSchema: z.ZodNumber;
+  readonly #transcriptSchema: z.ZodObject<{
+    id: typeof id;
+    text: z.ZodString;
+    tokens: z.ZodArray<z.ZodTypeAny>;
+  }>;
   constructor(
     credentials: VoiceProviderCredentials,
     private readonly config: FileTranscriptionConfig,
@@ -200,6 +258,17 @@ class SonioxFileTranscriptionProvider implements FileTranscriptionProvider {
         );
       const maxBytes = Math.min(16 * 1024 * 1024, Math.max(config.maxOutputBytes * 8, 1024 * 1024));
       if (!response.body) return response;
+      const contentLengthHeader = response.headers.get('content-length');
+      if (contentLengthHeader !== null) {
+        const declared = Number(contentLengthHeader);
+        if (Number.isFinite(declared) && declared > maxBytes) {
+          await response.body.cancel().catch(() => undefined);
+          throw new PlumbusError(
+            ErrorCode.Validation,
+            'Transcription provider response exceeds limit',
+          );
+        }
+      }
       const reader = response.body.getReader();
       const chunks: Uint8Array[] = [];
       let total = 0;
@@ -218,13 +287,20 @@ class SonioxFileTranscriptionProvider implements FileTranscriptionProvider {
       } finally {
         await reader.cancel().catch(() => undefined);
       }
-      const bytes = new Uint8Array(total);
-      let offset = 0;
-      for (const chunk of chunks) {
-        bytes.set(chunk, offset);
-        offset += chunk.byteLength;
+      let bytes: Uint8Array<ArrayBuffer> | null;
+      if (total === 0) {
+        bytes = null;
+      } else if (chunks.length === 1 && chunks[0] && chunks[0].buffer instanceof ArrayBuffer) {
+        bytes = chunks[0] as Uint8Array<ArrayBuffer>;
+      } else {
+        bytes = new Uint8Array(total);
+        let offset = 0;
+        for (const chunk of chunks) {
+          bytes.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
       }
-      return new Response(total ? bytes : null, {
+      return new Response(bytes, {
         status: response.status,
         headers: response.headers,
       });
@@ -241,6 +317,26 @@ class SonioxFileTranscriptionProvider implements FileTranscriptionProvider {
     });
     this.#maxPages = config.maxPages ?? 10;
     this.#pageSize = config.pageSize ?? 100;
+    this.#uploadSizeSchema = z.number().int().positive().max(config.maxInputBytes);
+    this.#transcriptSchema = z.object({
+      id,
+      text: z.string().max(config.maxOutputBytes),
+      tokens: z
+        .array(
+          z
+            .object({
+              text: z.string().max(config.maxOutputBytes),
+              start_ms: count,
+              end_ms: count,
+              confidence: z.number().min(0).max(1).optional(),
+              language: z.string().max(32).nullish(),
+              speaker: z.string().max(128).nullish(),
+              translation_status: z.enum(['none', 'original']).nullish(),
+            })
+            .refine((token) => token.end_ms >= token.start_ms),
+        )
+        .max(config.maxTokens ?? 100000),
+    });
   }
 
   async upload(
@@ -248,39 +344,26 @@ class SonioxFileTranscriptionProvider implements FileTranscriptionProvider {
     options: FileTranscriptionOperationOptions = {},
   ): Promise<FileTranscriptionUploadResult> {
     const reference = checked(opaque, input.uploadReference);
-    checked(z.string().regex(/^(audio|video)\/[A-Za-z0-9.+-]+$/), input.contentType);
-    const size = checked(
-      z.number().int().positive().max(this.config.maxInputBytes),
-      input.byteLength,
-    );
+    checked(contentTypeSchema, input.contentType);
+    const size = checked(this.#uploadSizeSchema, input.byteLength);
     options.signal?.throwIfAborted();
     // The SDK itself buffers streams. Check size before any external write and never silently truncate.
-    const bytes = new Uint8Array(size);
-    let offset = 0;
     const source = input.bytes;
-    const iterator = (async function* () {
-      if (source instanceof Uint8Array) yield source;
-      else yield* source;
-    })()[Symbol.asyncIterator]();
-    try {
-      while (true) {
-        const item = await nextChunk(iterator, options.signal);
-        if (item.done) break;
-        const chunk = checked(z.instanceof(Uint8Array), item.value);
-        offset += chunk.byteLength;
-        if (offset > size)
-          throw new PlumbusError(
-            ErrorCode.Validation,
-            'File transcription input exceeds declared size',
-          );
-        bytes.set(chunk, offset - chunk.byteLength);
+    let bytes: Uint8Array;
+    if (source instanceof Uint8Array) {
+      if (source.byteLength > size) {
+        throw new PlumbusError(
+          ErrorCode.Validation,
+          'File transcription input exceeds declared size',
+        );
       }
-    } finally {
-      // A blocked app stream must not prevent cancellation from returning.
-      void iterator.return?.().catch(() => undefined);
+      if (source.byteLength !== size) {
+        throw new PlumbusError(ErrorCode.Validation, 'File transcription input size mismatch');
+      }
+      bytes = source;
+    } else {
+      bytes = await readBoundedStream(source, size, options.signal);
     }
-    if (offset !== size)
-      throw new PlumbusError(ErrorCode.Validation, 'File transcription input size mismatch');
     options.signal?.throwIfAborted();
     try {
       const file = checked(
@@ -314,6 +397,8 @@ class SonioxFileTranscriptionProvider implements FileTranscriptionProvider {
     const reference = checked(opaque, input.uploadReference);
     checked(count, input.byteLength);
     checked(windowSchema, { after: input.createdAfter, before: input.createdBefore });
+    const afterMs = Date.parse(input.createdAfter);
+    const beforeMs = Date.parse(input.createdBefore);
     let cursor: string | undefined;
     const matches = new Map<string, string>();
     const cursors = new Set<string>();
@@ -325,17 +410,20 @@ class SonioxFileTranscriptionProvider implements FileTranscriptionProvider {
           signal: options.signal,
         });
         for (const value of result.files) {
-          const row = checked(fileSchema, value.toJSON());
           if (
-            row.client_reference_id === reference &&
-            row.filename === reference &&
-            row.size === input.byteLength &&
-            inWindow(row.created_at, input.createdAfter, input.createdBefore)
-          )
+            value.client_reference_id !== reference ||
+            value.filename !== reference ||
+            value.size !== input.byteLength
+          ) {
+            continue;
+          }
+          const row = checked(fileSchema, value.toJSON());
+          if (inWindowMs(row.created_at, afterMs, beforeMs)) {
             matches.set(row.id, row.id);
+            if (matches.size > 1)
+              return { state: 'unknown', uploadReference: reference, reason: 'ambiguous' };
+          }
         }
-        if (matches.size > 1)
-          return { state: 'unknown', uploadReference: reference, reason: 'ambiguous' };
         if (!result.next_page_cursor) {
           const fileId = matches.values().next().value;
           return fileId
@@ -396,6 +484,8 @@ class SonioxFileTranscriptionProvider implements FileTranscriptionProvider {
     checked(id, input.fileId);
     checked(opaque, input.clientReference);
     checked(windowSchema, { after: input.createdAfter, before: input.createdBefore });
+    const afterMs = Date.parse(input.createdAfter);
+    const beforeMs = Date.parse(input.createdBefore);
     let cursor: string | undefined;
     const matches = new Map<string, FileTranscriptionJob>();
     const cursors = new Set<string>();
@@ -406,16 +496,19 @@ class SonioxFileTranscriptionProvider implements FileTranscriptionProvider {
           options.signal,
         );
         for (const value of result.transcriptions) {
-          const row = job(value.toJSON());
           if (
-            row.fileId === input.fileId &&
-            row.model === this.config.model &&
-            row.clientReference === input.clientReference &&
-            inWindow(row.createdAt, input.createdAfter, input.createdBefore)
-          )
+            value.file_id !== input.fileId ||
+            value.model !== this.config.model ||
+            value.client_reference_id !== input.clientReference
+          ) {
+            continue;
+          }
+          const row = job(value.toJSON());
+          if (inWindowMs(row.createdAt, afterMs, beforeMs)) {
             matches.set(row.jobId, row);
+            if (matches.size > 1) return { state: 'unknown', reason: 'ambiguous' };
+          }
         }
-        if (matches.size > 1) return { state: 'unknown', reason: 'ambiguous' };
         if (!result.next_page_cursor) {
           const match = matches.values().next().value;
           return match
@@ -457,49 +550,48 @@ class SonioxFileTranscriptionProvider implements FileTranscriptionProvider {
     try {
       const result = await this.#client.stt.getTranscript(input.jobId, options.signal);
       if (!result) return null;
-      const parsed = checked(
-        z.object({
-          id,
-          text: z.string().max(this.config.maxOutputBytes),
-          tokens: z
-            .array(
-              z
-                .object({
-                  text: z.string().max(this.config.maxOutputBytes),
-                  start_ms: count,
-                  end_ms: count,
-                  confidence: z.number().min(0).max(1).optional(),
-                  language: z.string().max(32).nullish(),
-                  speaker: z.string().max(128).nullish(),
-                  translation_status: z.enum(['none', 'original']).nullish(),
-                })
-                .refine((token) => token.end_ms >= token.start_ms),
-            )
-            .max(this.config.maxTokens ?? 100000),
-        }),
-        result,
-      );
-      if (
-        parsed.id !== input.jobId ||
-        Buffer.byteLength(parsed.text) > this.config.maxOutputBytes ||
-        parsed.tokens.reduce((total, token) => total + Buffer.byteLength(token.text), 0) >
-          this.config.maxOutputBytes
-      )
+      const parsed = checked(this.#transcriptSchema, result) as {
+        id: string;
+        text: string;
+        tokens: Array<{
+          text: string;
+          start_ms: number;
+          end_ms: number;
+          confidence?: number;
+          language?: string | null;
+          speaker?: string | null;
+        }>;
+      };
+      const maxOutputBytes = this.config.maxOutputBytes;
+      if (parsed.id !== input.jobId || Buffer.byteLength(parsed.text) > maxOutputBytes) {
         throw new PlumbusError(
           ErrorCode.Validation,
           'Transcription output identity or size mismatch',
         );
-      return {
-        text: parsed.text,
-        tokens: parsed.tokens.map((token) => ({
+      }
+      const tokens: FileTranscriptionTranscript['tokens'] = new Array(parsed.tokens.length);
+      let tokenBytes = 0;
+      for (let i = 0; i < parsed.tokens.length; i++) {
+        const token = parsed.tokens[i];
+        if (!token) continue;
+        tokenBytes += Buffer.byteLength(token.text);
+        if (tokenBytes > maxOutputBytes) {
+          throw new PlumbusError(
+            ErrorCode.Validation,
+            'Transcription output identity or size mismatch',
+          );
+        }
+        const projected: FileTranscriptionTranscript['tokens'][number] = {
           text: token.text,
           startMs: token.start_ms,
           endMs: token.end_ms,
-          ...(token.confidence !== undefined ? { confidence: token.confidence } : {}),
-          ...(token.language ? { language: token.language } : {}),
-          ...(token.speaker ? { speaker: token.speaker } : {}),
-        })),
-      };
+        };
+        if (token.confidence !== undefined) projected.confidence = token.confidence;
+        if (token.language) projected.language = token.language;
+        if (token.speaker) projected.speaker = token.speaker;
+        tokens[i] = projected;
+      }
+      return { text: parsed.text, tokens };
     } catch (error) {
       throw remoteError(error);
     }
@@ -512,31 +604,17 @@ class SonioxFileTranscriptionProvider implements FileTranscriptionProvider {
     checked(id, input.jobId);
     checked(opaque, input.clientReference);
     checked(windowSchema, { after: input.startedAfter, before: input.endedBefore });
+    const startedAfterMs = Date.parse(input.startedAfter);
+    const endedBeforeMs = Date.parse(input.endedBefore);
     const receipt =
-      input.verifiedJob === undefined
-        ? undefined
-        : checked(
-            z
-              .object({
-                jobId: id,
-                fileId: id,
-                model: z.string().min(1).max(128),
-                clientReference: opaque,
-                status: z.enum(['completed', 'failed']),
-                createdAt: datetime,
-                audioSeconds: quantity.optional(),
-                errorCode: z.string().max(128).optional(),
-              })
-              .strict(),
-            input.verifiedJob,
-          );
+      input.verifiedJob === undefined ? undefined : checked(verifiedJobSchema, input.verifiedJob);
     if (
       receipt &&
       (receipt.jobId !== input.jobId ||
         receipt.fileId !== checked(id, input.fileId) ||
         receipt.model !== this.config.model ||
         receipt.clientReference !== input.clientReference ||
-        !inWindow(receipt.createdAt, input.startedAfter, input.endedBefore))
+        !inWindowMs(receipt.createdAt, startedAfterMs, endedBeforeMs))
     )
       return { state: 'unknown', reason: 'ambiguous' };
     const live = await this.getJob({ jobId: input.jobId }, options);
@@ -557,6 +635,7 @@ class SonioxFileTranscriptionProvider implements FileTranscriptionProvider {
       return { state: 'unknown', reason: 'ambiguous' };
     if (knownJob.status !== 'completed' && knownJob.status !== 'failed')
       return { state: 'unknown', reason: 'not_found' };
+    const knownJobCreatedAtMs = Date.parse(knownJob.createdAt);
     let cursor: string | undefined;
     const matches = new Map<string, z.infer<typeof usageSchema>>();
     const cursors = new Set<string>();
@@ -576,8 +655,8 @@ class SonioxFileTranscriptionProvider implements FileTranscriptionProvider {
           if (
             row.model !== this.config.model ||
             row.client_reference_id !== input.clientReference ||
-            Date.parse(row.start_time) < Date.parse(knownJob.createdAt) ||
-            !inWindow(row.end_time, input.startedAfter, input.endedBefore)
+            Date.parse(row.start_time) < knownJobCreatedAtMs ||
+            !inWindowMs(row.end_time, startedAfterMs, endedBeforeMs)
           )
             return { state: 'unknown', reason: 'ambiguous' };
           const old = matches.get(row.uuid);

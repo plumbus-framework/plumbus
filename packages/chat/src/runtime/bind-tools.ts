@@ -98,6 +98,28 @@ function buildAnnotations(cap: CapabilityContract, mode: BoundToolMode): ChatToo
   };
 }
 
+interface CompiledCapabilitySchema {
+  schema: Record<string, unknown>;
+  inputSchemaHash: string;
+}
+
+const capabilitySchemaCache = new WeakMap<object, CompiledCapabilitySchema>();
+
+function getCompiledCapabilitySchema(
+  inputSchema: z.ZodTypeAny,
+  promptName: string,
+): CompiledCapabilitySchema {
+  const cached = capabilitySchemaCache.get(inputSchema);
+  if (cached) return cached;
+  const { schema } = zodToProviderJsonSchema(inputSchema, { promptName });
+  const compiled: CompiledCapabilitySchema = {
+    schema,
+    inputSchemaHash: capabilityInputSchemaHashV2(schema),
+  };
+  capabilitySchemaCache.set(inputSchema, compiled);
+  return compiled;
+}
+
 function computeBindingHash(parts: {
   kind: BoundToolKind;
   targetName: string;
@@ -172,8 +194,7 @@ export function bindChatCapabilityTools(
       );
     }
     toolNames.add(toolName);
-    const { schema } = zodToProviderJsonSchema(cap.input, { promptName: toolName });
-    const inputSchemaHash = capabilityInputSchemaHashV2(schema);
+    const { schema, inputSchemaHash } = getCompiledCapabilitySchema(cap.input, toolName);
     const mode: BoundToolMode = isConfirmCapability(cap, {
       readOnlyQueries: opts.readOnlyQueries,
     })
@@ -227,8 +248,7 @@ export async function resolveToolBinding(
   if (!cap) {
     return { ok: false, code: 'chat.tool_unknown_capability' };
   }
-  const { schema } = zodToProviderJsonSchema(cap.input, { promptName: targetName });
-  const inputSchemaHash = capabilityInputSchemaHashV2(schema);
+  const { inputSchemaHash } = getCompiledCapabilitySchema(cap.input, targetName);
   const mode: BoundToolMode = isConfirmCapability(cap) ? 'confirm' : 'auto';
   const targetVersion = cap.version ?? inputSchemaHash;
   return {
@@ -250,9 +270,15 @@ const FLOW_TOOL_PREFIX = 'flow__';
 /** C9: portable, provider-safe tool-name grammar; total length <= 64. */
 const FLOW_PORTABLE_TOOL_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 
+const flowSchemaHashCache = new WeakMap<object, string>();
+
 /** Schema-only version/binding hash (C4): `v2:` + sha256(input JSON Schema). */
 function flowInputSchemaHash(inputSchema: Record<string, unknown>): string {
-  return `v2:${createHash('sha256').update(JSON.stringify(inputSchema)).digest('hex')}`;
+  const cached = flowSchemaHashCache.get(inputSchema);
+  if (cached) return cached;
+  const hashed = `v2:${createHash('sha256').update(JSON.stringify(inputSchema)).digest('hex')}`;
+  flowSchemaHashCache.set(inputSchema, hashed);
+  return hashed;
 }
 
 function flowToolBindingHash(parts: {

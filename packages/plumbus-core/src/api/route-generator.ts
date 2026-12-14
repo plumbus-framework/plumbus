@@ -454,34 +454,37 @@ export function registerCapabilityRoute(
           auth: ctx.auth,
         };
 
-        // A cached result is still a disclosure. Refresh session/dependency authority, then
-        // run the capability's current resource checks without executing its handler again.
-        // In particular, the same check runs after an in-flight wait, not only before it.
-        const replay = async (result: unknown) => {
+        // A cached result is still a disclosure. Refresh session/dependency authority after an
+        // in-flight wait (where time passed while another request ran); on an immediate replay
+        // `ctx` was just resolved for this request, so reuse it without taking a second lease.
+        const replay = async (result: unknown, waited: boolean) => {
           try {
-            let fresh: ContextDependencies;
-            if (config.resolveDependencies) {
-              const resolvedAgain = await config.resolveDependencies(authContext, {
-                bypassTenantScope,
-                locale,
-              });
-              releaseWhenDone(reply, resolvedAgain.release);
-              fresh = resolvedAgain.dependencies;
-            } else {
-              fresh = config.createDependencies(authContext, { bypassTenantScope, locale });
+            let current = ctx;
+            if (waited) {
+              let fresh: ContextDependencies;
+              if (config.resolveDependencies) {
+                const resolvedAgain = await config.resolveDependencies(authContext, {
+                  bypassTenantScope,
+                  locale,
+                });
+                releaseWhenDone(reply, resolvedAgain.release);
+                fresh = resolvedAgain.dependencies;
+              } else {
+                fresh = config.createDependencies(authContext, { bypassTenantScope, locale });
+              }
+              fresh.correlationId = deps.correlationId;
+              fresh.traceparent = deps.traceparent;
+              fresh.onTelemetrySpan = config.onTelemetrySpan;
+              fresh.request = deps.request;
+              current = createExecutionContext(fresh);
             }
-            fresh.correlationId = deps.correlationId;
-            fresh.traceparent = deps.traceparent;
-            fresh.onTelemetrySpan = config.onTelemetrySpan;
-            fresh.request = deps.request;
-            const current = createExecutionContext(fresh);
             if (
               current.auth.userId !== principal.userId ||
               current.auth.tenantId !== principal.tenantId
             ) {
               throw current.errors.forbidden('Idempotency replay principal changed');
             }
-            if (hashPayload(authorityOf(current.auth)) !== authority) {
+            if (waited && hashPayload(authorityOf(current.auth)) !== authority) {
               throw current.errors.forbidden('Idempotency replay authority changed');
             }
             const authorized = await authorizeCapability(capability, current, parsed.data);
@@ -506,7 +509,7 @@ export function registerCapabilityRoute(
           execute: (executeOptions) => executeCapability(capability, ctx, input, executeOptions),
         });
         if (outcome.kind === 'replay') {
-          await replay(outcome.result);
+          await replay(outcome.result, outcome.waited);
           return;
         }
         if (outcome.kind === 'conflict') {
@@ -1091,18 +1094,41 @@ function toKebabCase(str: string): string {
  * Coerce query-string values (always strings) to the types expected by the Zod schema.
  * Handles number and boolean coercion for top-level fields in ZodObject schemas.
  */
+type CoercibleQueryKind = 'number' | 'boolean';
+const queryCoercionCache = new WeakMap<object, ReadonlyMap<string, CoercibleQueryKind>>();
+
+function getCoercibleQueryFields(schema: z.ZodTypeAny): ReadonlyMap<string, CoercibleQueryKind> {
+  const cached = queryCoercionCache.get(schema);
+  if (cached) return cached;
+  const fields = new Map<string, CoercibleQueryKind>();
+  const shape = getSchemaShape(schema);
+  if (shape) {
+    for (const key in shape) {
+      if (!Object.hasOwn(shape, key)) continue;
+      const expected = getExpectedType(shape[key]);
+      if (expected === 'number' || expected === 'boolean') {
+        fields.set(key, expected);
+      }
+    }
+  }
+  queryCoercionCache.set(schema, fields);
+  return fields;
+}
+
 function coerceQueryParams(query: unknown, schema: z.ZodTypeAny): Record<string, unknown> {
   const raw = (query ?? {}) as Record<string, unknown>;
-  const shape = getSchemaShape(schema);
-  if (!shape) return raw;
+  const fields = getCoercibleQueryFields(schema);
+  if (fields.size === 0) return raw;
 
   const result: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(raw)) {
+  for (const key in raw) {
+    if (!Object.hasOwn(raw, key)) continue;
+    const value = raw[key];
     if (typeof value !== 'string') {
       result[key] = value;
       continue;
     }
-    const expectedType = getExpectedType(shape[key]);
+    const expectedType = fields.get(key);
     if (expectedType === 'number') {
       const n = Number(value);
       result[key] = Number.isNaN(n) ? value : n;

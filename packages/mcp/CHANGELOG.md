@@ -1,5 +1,12 @@
 # @plumbus/mcp changelog
 
+
+## 0.8.0-beta.3 — 2026-12-14 — main 0.7.2–0.7.4 merge and HTTP/task performance pass
+
+**Peer floor raised:** requires `@plumbus/core` `>=0.9.0-beta.22 <0.10.0` (was `>=0.9.0-beta.9 <0.10.0`) for the shared idempotency and MCP tool-name helpers merged from core 0.8.8. No required migration (optional `mcpTaskEntityWithSessionBinding` when enabling `durableTaskSessionBinding`).
+
+- **From main (0.7.2–0.7.4):** remote MCP servers (permission-aware discovery, OAuth protected-resource auth, safe idempotent retries, custom tool names, DNS rebinding guard, fair session capacity, durable task session binding) and memory fixes.
+- **Performance:** skipped repeated startup tool/identity validation per stateless HTTP request and stateful session init, collapsed `evictForCapacity` from O(S²) to a single O(S) pass, parallelized `tasks/list` queries with precomputed session-binding buffers, and batched `clearSessionBinding` updates concurrently.
 ## 0.8.0-beta.2 — 2026-11-09 — security release
 
 - **Requires `@plumbus/core` 0.9.0-beta.9 or later** (peer `">=0.9.0-beta.9 <0.10.0"`, was `">=0.9.0-beta.5 <0.10.0"`). `fastify` ^5.12.8.

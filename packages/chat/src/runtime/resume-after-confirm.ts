@@ -203,10 +203,10 @@ export async function resumeAfterConfirm(
       });
     }
   };
-  void renewLease();
   const leaseRenewTimer = setInterval(() => {
     void renewLease();
   }, LEASE_RENEW_INTERVAL_MS);
+  leaseRenewTimer.unref?.();
 
   try {
     // 2. Stamp execution start immediately before invoking the pipeline.

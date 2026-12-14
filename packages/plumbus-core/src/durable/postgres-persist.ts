@@ -115,43 +115,130 @@ export async function persistAcceptanceOnDb(
   const stateRefId = `state:${input.executionId}`;
   const outboxId = `outbox:${input.executionId}:1:${randomUUID()}`;
 
-  await db.execute(sql`
-    INSERT INTO ${sql.raw(executionTable)} (
-      execution_id, state_ref_id, tenant_ref, revision, tenant_epoch, status,
-      definition_id, definition_version, current_step_id, step_index, attempt,
-      correlation_id, created_at, updated_at, terminal
-    ) VALUES (
-      ${input.executionId}, ${stateRefId}, ${input.tenantRef}, 1, 1, ${DurableExecutionStatus.Created},
-      ${input.definitionId}, ${input.definitionVersion}, ${input.firstStepId}, 0, 0,
-      ${input.correlationId}, ${input.nowIso}::timestamptz, ${input.nowIso}::timestamptz, false
-    )
-    ON CONFLICT (execution_id) DO NOTHING
-  `);
-
-  await db.execute(sql`
-    INSERT INTO ${sql.raw(outboxTable)} (
-      outbox_id, execution_id, state_ref_id, expected_revision, tenant_epoch,
-      tenant_ref, step_id, definition_id, definition_version, correlation_id,
-      work_class_id, priority_class_id, not_before, created_at, superseded
-    ) VALUES (
-      ${outboxId}, ${input.executionId}, ${stateRefId}, 1, 1,
-      ${input.tenantRef}, ${input.firstStepId}, ${input.definitionId}, ${input.definitionVersion},
-      ${input.correlationId}, ${DEFAULT_WORK_CLASS_ID}, ${DEFAULT_PRIORITY_CLASS_ID},
-      ${input.nowIso}::timestamptz, ${input.nowIso}::timestamptz, false
-    )
-    ON CONFLICT (outbox_id) DO NOTHING
-  `);
-
-  const execution = await loadExecutionState(db, input.executionId, schemaName);
-  if (!execution) throw new Error('persistAcceptanceOnDb wrote no execution_state');
-  const outboxRows = asRows(
-    await db.execute(
-      sql`SELECT * FROM ${sql.raw(outboxTable)} WHERE execution_id = ${input.executionId} AND expected_revision = 1 LIMIT 1`,
-    ),
+  const execRows = asRows(
+    await db.execute(sql`
+      INSERT INTO ${sql.raw(executionTable)} (
+        execution_id, state_ref_id, tenant_ref, revision, tenant_epoch, status,
+        definition_id, definition_version, current_step_id, step_index, attempt,
+        correlation_id, created_at, updated_at, terminal
+      ) VALUES (
+        ${input.executionId}, ${stateRefId}, ${input.tenantRef}, 1, 1, ${DurableExecutionStatus.Created},
+        ${input.definitionId}, ${input.definitionVersion}, ${input.firstStepId}, 0, 0,
+        ${input.correlationId}, ${input.nowIso}::timestamptz, ${input.nowIso}::timestamptz, false
+      )
+      ON CONFLICT (execution_id) DO NOTHING
+      RETURNING *
+    `),
   );
-  const outbox = outboxRows[0] ? mapOutbox(outboxRows[0]) : undefined;
+
+  const outboxInserted = asRows(
+    await db.execute(sql`
+      INSERT INTO ${sql.raw(outboxTable)} (
+        outbox_id, execution_id, state_ref_id, expected_revision, tenant_epoch,
+        tenant_ref, step_id, definition_id, definition_version, correlation_id,
+        work_class_id, priority_class_id, not_before, created_at, superseded
+      ) VALUES (
+        ${outboxId}, ${input.executionId}, ${stateRefId}, 1, 1,
+        ${input.tenantRef}, ${input.firstStepId}, ${input.definitionId}, ${input.definitionVersion},
+        ${input.correlationId}, ${DEFAULT_WORK_CLASS_ID}, ${DEFAULT_PRIORITY_CLASS_ID},
+        ${input.nowIso}::timestamptz, ${input.nowIso}::timestamptz, false
+      )
+      ON CONFLICT (outbox_id) DO NOTHING
+      RETURNING *
+    `),
+  );
+
+  const execution = execRows[0]
+    ? mapExecution(execRows[0])
+    : await loadExecutionState(db, input.executionId, schemaName);
+  if (!execution) throw new Error('persistAcceptanceOnDb wrote no execution_state');
+  let outbox = outboxInserted[0] ? mapOutbox(outboxInserted[0]) : undefined;
+  if (!outbox) {
+    const outboxRows = asRows(
+      await db.execute(
+        sql`SELECT * FROM ${sql.raw(outboxTable)} WHERE execution_id = ${input.executionId} AND expected_revision = 1 LIMIT 1`,
+      ),
+    );
+    outbox = outboxRows[0] ? mapOutbox(outboxRows[0]) : undefined;
+  }
   if (!outbox) throw new Error('persistAcceptanceOnDb wrote no dispatch_outbox');
   return { execution, outbox };
+}
+
+export type CasAdvanceWithStateResult =
+  | { status: 'ok'; execution: TenantExecutionState }
+  | { status: 'stale' | 'missing' };
+
+/**
+ * CAS-advance `execution_state`, record an optional `side_effect_log` row, and return the
+ * updated `TenantExecutionState` in a single CTE SQL roundtrip.
+ */
+export async function casAdvanceExecutionWithState(
+  db: PostgresJsDatabase,
+  input: {
+    executionId: string;
+    expectedRevision: number;
+    nextStatus: TenantExecutionState['status'];
+    nextStepId: string;
+    terminal: boolean;
+    nowIso: string;
+    sideEffectKey?: string;
+    sideEffectLabel?: string;
+  },
+  schemaName: string = FRAMEWORK_SCHEMA,
+): Promise<CasAdvanceWithStateResult> {
+  const executionTable = qualifyTable(schemaName, 'execution_state');
+  let rows: Record<string, unknown>[];
+  if (input.sideEffectKey && input.sideEffectLabel) {
+    const effects = qualifyTable(schemaName, 'side_effect_log');
+    rows = asRows(
+      await db.execute(sql`
+        WITH updated AS (
+          UPDATE ${sql.raw(executionTable)}
+          SET revision = ${input.expectedRevision + 1},
+              status = ${input.nextStatus},
+              current_step_id = ${input.nextStepId},
+              step_index = step_index + 1,
+              terminal = ${input.terminal},
+              updated_at = ${input.nowIso}::timestamptz,
+              wake_at = NULL
+          WHERE execution_id = ${input.executionId}
+            AND revision = ${input.expectedRevision}
+            AND terminal = false
+          RETURNING *
+        ),
+        fx AS (
+          INSERT INTO ${sql.raw(effects)} (effect_key, label, applied_at)
+          SELECT ${input.sideEffectKey}, ${input.sideEffectLabel}, ${input.nowIso}::timestamptz
+          FROM updated
+          ON CONFLICT (effect_key) DO NOTHING
+        )
+        SELECT * FROM updated
+      `),
+    );
+  } else {
+    rows = asRows(
+      await db.execute(sql`
+        UPDATE ${sql.raw(executionTable)}
+        SET revision = ${input.expectedRevision + 1},
+            status = ${input.nextStatus},
+            current_step_id = ${input.nextStepId},
+            step_index = step_index + 1,
+            terminal = ${input.terminal},
+            updated_at = ${input.nowIso}::timestamptz,
+            wake_at = NULL
+        WHERE execution_id = ${input.executionId}
+          AND revision = ${input.expectedRevision}
+          AND terminal = false
+        RETURNING *
+      `),
+    );
+  }
+  if (rows.length === 0) {
+    const existing = await loadExecutionState(db, input.executionId, schemaName);
+    return { status: existing ? 'stale' : 'missing' };
+  }
+  return { status: 'ok', execution: mapExecution(rows[0] as Record<string, unknown>) };
 }
 
 export async function casAdvanceExecution(
@@ -168,34 +255,8 @@ export async function casAdvanceExecution(
   },
   schemaName: string = FRAMEWORK_SCHEMA,
 ): Promise<'ok' | 'stale' | 'missing'> {
-  const executionTable = qualifyTable(schemaName, 'execution_state');
-  const result = await db.execute(sql`
-    UPDATE ${sql.raw(executionTable)}
-    SET revision = ${input.expectedRevision + 1},
-        status = ${input.nextStatus},
-        current_step_id = ${input.nextStepId},
-        step_index = step_index + 1,
-        terminal = ${input.terminal},
-        updated_at = ${input.nowIso}::timestamptz,
-        wake_at = NULL
-    WHERE execution_id = ${input.executionId}
-      AND revision = ${input.expectedRevision}
-      AND terminal = false
-    RETURNING execution_id
-  `);
-  if (asRows(result).length === 0) {
-    const existing = await loadExecutionState(db, input.executionId, schemaName);
-    return existing ? 'stale' : 'missing';
-  }
-  if (input.sideEffectKey && input.sideEffectLabel) {
-    const effects = qualifyTable(schemaName, 'side_effect_log');
-    await db.execute(sql`
-      INSERT INTO ${sql.raw(effects)} (effect_key, label, applied_at)
-      VALUES (${input.sideEffectKey}, ${input.sideEffectLabel}, ${input.nowIso}::timestamptz)
-      ON CONFLICT (effect_key) DO NOTHING
-    `);
-  }
-  return 'ok';
+  const res = await casAdvanceExecutionWithState(db, input, schemaName);
+  return res.status;
 }
 
 /**
@@ -379,18 +440,21 @@ export async function reopenExecutionState(
   schemaName: string = FRAMEWORK_SCHEMA,
 ): Promise<TenantExecutionState | undefined> {
   const executionTable = qualifyTable(schemaName, 'execution_state');
-  await db.execute(sql`
-    UPDATE ${sql.raw(executionTable)}
-    SET revision = revision + 1,
-        status = ${DurableExecutionStatus.Created},
-        current_step_id = ${input.stepId},
-        attempt = 0,
-        terminal = false,
-        updated_at = ${input.nowIso}::timestamptz,
-        wake_at = NULL
-    WHERE execution_id = ${input.executionId}
-  `);
-  return loadExecutionState(db, input.executionId, schemaName);
+  const rows = asRows(
+    await db.execute(sql`
+      UPDATE ${sql.raw(executionTable)}
+      SET revision = revision + 1,
+          status = ${DurableExecutionStatus.Created},
+          current_step_id = ${input.stepId},
+          attempt = 0,
+          terminal = false,
+          updated_at = ${input.nowIso}::timestamptz,
+          wake_at = NULL
+      WHERE execution_id = ${input.executionId}
+      RETURNING *
+    `),
+  );
+  return rows[0] ? mapExecution(rows[0]) : undefined;
 }
 
 export async function insertDispatchOutbox(
@@ -402,20 +466,20 @@ export async function insertDispatchOutbox(
 ): Promise<DispatchOutboxRow> {
   const outboxTable = qualifyTable(schemaName, 'dispatch_outbox');
   const outboxId = `outbox:${execution.executionId}:${execution.revision}:${randomUUID()}`;
-  await db.execute(sql`
-    INSERT INTO ${sql.raw(outboxTable)} (
-      outbox_id, execution_id, state_ref_id, expected_revision, tenant_epoch,
-      tenant_ref, step_id, definition_id, definition_version, correlation_id,
-      work_class_id, priority_class_id, not_before, created_at, superseded
-    ) VALUES (
-      ${outboxId}, ${execution.executionId}, ${execution.stateRefId}, ${execution.revision},
-      ${execution.tenantEpoch}, ${execution.tenantRef}, ${stepId}, ${execution.definitionId},
-      ${execution.definitionVersion}, ${execution.correlationId}, ${DEFAULT_WORK_CLASS_ID},
-      ${DEFAULT_PRIORITY_CLASS_ID}, ${nowIso}::timestamptz, ${nowIso}::timestamptz, false
-    )
-  `);
   const rows = asRows(
-    await db.execute(sql`SELECT * FROM ${sql.raw(outboxTable)} WHERE outbox_id = ${outboxId}`),
+    await db.execute(sql`
+      INSERT INTO ${sql.raw(outboxTable)} (
+        outbox_id, execution_id, state_ref_id, expected_revision, tenant_epoch,
+        tenant_ref, step_id, definition_id, definition_version, correlation_id,
+        work_class_id, priority_class_id, not_before, created_at, superseded
+      ) VALUES (
+        ${outboxId}, ${execution.executionId}, ${execution.stateRefId}, ${execution.revision},
+        ${execution.tenantEpoch}, ${execution.tenantRef}, ${stepId}, ${execution.definitionId},
+        ${execution.definitionVersion}, ${execution.correlationId}, ${DEFAULT_WORK_CLASS_ID},
+        ${DEFAULT_PRIORITY_CLASS_ID}, ${nowIso}::timestamptz, ${nowIso}::timestamptz, false
+      )
+      RETURNING *
+    `),
   );
   const row = rows[0];
   if (!row) throw new PlumbusError('internal', 'Inserted dispatch outbox row could not be read');
@@ -450,6 +514,15 @@ export async function claimUnpublishedOutbox(
   options: { schemaName?: string; limit?: number } = {},
 ): Promise<number> {
   const outboxTable = qualifyTable(options.schemaName ?? FRAMEWORK_SCHEMA, 'dispatch_outbox');
+  // Cheap non-transactional peek avoids opening BEGIN/COMMIT on idle tenant planes.
+  const peek = asRows(
+    await db.execute(sql`
+      SELECT 1 FROM ${sql.raw(outboxTable)}
+      WHERE superseded = false AND spine_acked_at IS NULL AND published_at IS NULL
+      LIMIT 1
+    `),
+  );
+  if (peek.length === 0) return 0;
   return db.transaction(async (transaction) => {
     const tx = transaction as unknown as PostgresJsDatabase;
     const rows = asRows(

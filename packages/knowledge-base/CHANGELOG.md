@@ -1,5 +1,11 @@
 # Changelog
 
+
+## 0.4.0-beta.2 — 2026-12-14 — main 0.3.1 merge
+
+Peer ranges unchanged. No migration.
+
+- **From main (0.3.1):** picks up `document-collection` enhancements, documentation updates, and memory fixes merged from `main`.
 ## 0.4.0-beta.1 — 2026-10-26
 
 - **zod 4.** Definitions no longer freeze their zod schemas (lazy properties); output typing for capability-backed providers. Core peer `>=0.9.0-beta.6 <0.10.0`.

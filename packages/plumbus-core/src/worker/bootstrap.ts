@@ -683,6 +683,41 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
    */
   const resolvedDataPlanes = new Map<string, PostgresJsDatabase>();
   const resolvedCoreSchemas = new Map<string, string>();
+  /** Ref-count of active unit-of-work leases per tenant so closed DB handles are evicted when idle. */
+  const activeUnitPlaneCounts = new Map<string, number>();
+  /** Bounded set of tenant refs observed when the host did not provide `listTenantRefs`. */
+  const observedTenantRefs = new Set<string>();
+  const MAX_OBSERVED_TENANTS = 10_000;
+
+  function retainResolvedPlane(
+    tenantRef: string,
+    planeDb: PostgresJsDatabase,
+    coreSchema: string,
+  ): () => void {
+    activeUnitPlaneCounts.set(tenantRef, (activeUnitPlaneCounts.get(tenantRef) ?? 0) + 1);
+    resolvedDataPlanes.set(tenantRef, planeDb);
+    resolvedCoreSchemas.set(tenantRef, coreSchema);
+    if (!poolConfig.listTenantRefs) {
+      if (observedTenantRefs.size >= MAX_OBSERVED_TENANTS && !observedTenantRefs.has(tenantRef)) {
+        const oldest = observedTenantRefs.values().next().value;
+        if (oldest !== undefined) observedTenantRefs.delete(oldest);
+      }
+      observedTenantRefs.add(tenantRef);
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const next = (activeUnitPlaneCounts.get(tenantRef) ?? 1) - 1;
+      if (next <= 0) {
+        activeUnitPlaneCounts.delete(tenantRef);
+        resolvedDataPlanes.delete(tenantRef);
+        resolvedCoreSchemas.delete(tenantRef);
+      } else {
+        activeUnitPlaneCounts.set(tenantRef, next);
+      }
+    };
+  }
 
   function untenantedWorkError(): PlumbusError {
     return new PlumbusError(
@@ -699,16 +734,31 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
   async function resolveUnitDataPlane(
     tenantRef: string | undefined,
     leases: DataPlaneLease[],
+    existingLease?: DataPlaneLease,
   ): Promise<PostgresJsDatabase> {
     if (!dataPlaneResolver || unitsOnControlPlane) return db;
     if (!tenantRef) {
       if (untenantedDataPlane === 'control-plane') return db;
       throw untenantedWorkError();
     }
+    if (existingLease && existingLease.handle.tenantRef === tenantRef) {
+      const releaseRef = retainResolvedPlane(
+        tenantRef,
+        existingLease.handle.db,
+        existingLease.handle.coreSchema,
+      );
+      leases.push({ handle: existingLease.handle, release: releaseRef });
+      return existingLease.handle.db;
+    }
     const lease = await acquireDataPlane(dataPlaneResolver, tenantRef, { purpose: 'background' });
-    leases.push(lease);
-    resolvedDataPlanes.set(tenantRef, lease.handle.db);
-    resolvedCoreSchemas.set(tenantRef, lease.handle.coreSchema);
+    const releaseRef = retainResolvedPlane(tenantRef, lease.handle.db, lease.handle.coreSchema);
+    leases.push({
+      handle: lease.handle,
+      release() {
+        releaseRef();
+        lease.release();
+      },
+    });
     return lease.handle.db;
   }
 
@@ -736,9 +786,19 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
   }
 
   async function listedTenantRefs(): Promise<string[]> {
-    const listed = poolConfig.listTenantRefs ? [...(await poolConfig.listTenantRefs())] : [];
-    return [...new Set([...listed, ...resolvedDataPlanes.keys()])];
+    if (poolConfig.listTenantRefs) {
+      const listed = [...(await poolConfig.listTenantRefs())];
+      return [...new Set([...listed, ...resolvedDataPlanes.keys()])];
+    }
+    return [...new Set([...observedTenantRefs, ...resolvedDataPlanes.keys()])];
   }
+
+  // Boot-invariant dependencies hoisted once instead of recomputing per flow step.
+  const hoistedEncryptionKey = resolveEncryptionKey();
+  const hoistedCapRuntime = poolConfig.capabilities
+    ? buildCapabilityRuntimeDeps(poolConfig.capabilities)
+    : undefined;
+  const hoistedApprovalExtras = hostApprovalRuntimeExtras(poolConfig);
 
   // Idempotency service for event worker (pool fallback; tenanted delivery
   // builds a per-plane service inside createEventWorker when resolver is set).
@@ -1054,6 +1114,8 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
    * which reads every failed execution once; later passes read only those updated since.
    */
   const failedSweepSince = new Map<string, Date>();
+  const poolDeadLetterSweepIntervalMs = Math.min(60_000, Math.max(flowPollIntervalMs * 10, 100));
+  let lastPoolSweepAt = -Infinity;
 
   /** One database's failed-flow sweep, through its watermark. Throws what the sweep throws. */
   async function sweepFailedOn(planeDb: PostgresJsDatabase, source: string): Promise<void> {
@@ -1065,15 +1127,24 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
     });
     // Advance only past a pass that left nothing behind; otherwise the same window again.
     if (found < limit && moved === found) {
+      if (failedSweepSince.size >= 10_000 && !failedSweepSince.has(source)) {
+        const oldest = failedSweepSince.keys().next().value;
+        if (oldest !== undefined) failedSweepSince.delete(oldest);
+      }
       failedSweepSince.set(source, new Date(startedAt - FAILED_SWEEP_MARGIN_MS));
     }
   }
 
   /**
-   * Snapshot failed pool executions that have no dead letter yet. Runs every cycle, before the
-   * claims. Never throws: a sweep failure must not stop the cycle from claiming work.
+   * Snapshot failed pool executions that have no dead letter yet. Runs immediately on the first
+   * cycle and at most once per `poolDeadLetterSweepIntervalMs` thereafter (10× poll interval,
+   * capped at 60s) so healthy poll ticks avoid blocking on an anti-join before claiming work.
+   * Never throws.
    */
   async function sweepPoolDeadLetters(): Promise<void> {
+    const now = Date.now();
+    if (now - lastPoolSweepAt < poolDeadLetterSweepIntervalMs) return;
+    lastPoolSweepAt = now;
     try {
       await sweepFailedOn(db, 'pool');
     } catch (err) {
@@ -1470,7 +1541,9 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
         tenantId: claimedTenantRef(row),
       });
       const unitAuth = unitTenantRef ? { ...systemAuth, tenantId: unitTenantRef } : systemAuth;
-      const unitDb = baseCtx ? db : await resolveUnitDataPlane(unitTenantRef, leases);
+      const unitDb = baseCtx
+        ? db
+        : await resolveUnitDataPlane(unitTenantRef, leases, executionPlane);
       unitPlane = { db: unitDb };
       unitPlanes.set(row.id, unitPlane);
       const ctx = baseCtx ?? buildFlowRunnerContext(unitAuth, unitDb);
@@ -1634,7 +1707,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
             ...(contextDb === db && audit ? { audit } : {}),
             entities: poolConfig.entities,
             events: eventRegistry,
-            encryptionKey: resolveEncryptionKey(),
+            encryptionKey: hoistedEncryptionKey,
             onAuditWriteFailure: poolConfig.onAuditWriteFailure,
             durableDispatch:
               dataPlaneResolver && !unitsOnControlPlane ? { schemaName: durableSchema } : undefined,
@@ -1647,8 +1720,8 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
             ai: poolConfig.aiService,
             logger,
             config: poolConfig.config as unknown as Record<string, unknown>,
-            ...(poolConfig.capabilities ? buildCapabilityRuntimeDeps(poolConfig.capabilities) : {}),
-            ...hostApprovalRuntimeExtras(poolConfig),
+            ...hoistedCapRuntime,
+            ...hoistedApprovalExtras,
             ...(artifacts ? { artifacts } : {}),
           },
         ),

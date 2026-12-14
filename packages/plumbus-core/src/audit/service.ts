@@ -1,11 +1,8 @@
-import { z } from 'zod';
 import { createErrorService, isPlumbusError } from '../errors/index.js';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import type { AuditBatchEntry, AuditEvent, AuditService, AuditWriter } from '../types/audit.js';
 import type { AuthContext } from '../types/security.js';
 import { createDatabaseAuditWriter } from './writer.js';
-
-const auditOutcomeSchema = z.enum(['success', 'failure', 'denied']);
 
 export interface AuditServiceConfig {
   db: PostgresJsDatabase;
@@ -129,20 +126,38 @@ function defaultWriteFailureReport(failure: AuditWriteFailure): void {
 // answers 'unsupported Unicode escape sequence' — the record is lost and the
 // capability it was recording answers 500 with no audit row.
 // Postgres's jsonb parser refuses \u0000 outright, so the value cannot survive as-is;
-// the byte is named, not dropped silently.
-const sanitizeAuditMetadata = (value: unknown): unknown =>
-  typeof value === 'string'
-    ? value.split(String.fromCharCode(0)).join('<NUL>')
-    : Array.isArray(value)
-      ? value.map(sanitizeAuditMetadata)
-      : value && typeof value === 'object'
-        ? Object.fromEntries(
-            Object.entries(value as Record<string, unknown>).map(([k, v]) => [
-              k,
-              sanitizeAuditMetadata(v),
-            ]),
-          )
-        : value;
+// the byte is named, not dropped silently. Copy-on-write avoids cloning clean metadata.
+function sanitizeAuditMetadata(value: unknown): unknown {
+  if (typeof value === 'string') {
+    return value.includes('\0') ? value.replaceAll('\0', '<NUL>') : value;
+  }
+  if (!value || typeof value !== 'object') return value;
+  if (value instanceof Date) return value;
+  if (Array.isArray(value)) {
+    let copy: unknown[] | undefined;
+    for (let i = 0; i < value.length; i += 1) {
+      const item = value[i];
+      const next = sanitizeAuditMetadata(item);
+      if (next !== item) {
+        if (!copy) copy = value.slice();
+        copy[i] = next;
+      }
+    }
+    return copy ?? value;
+  }
+  const record = value as Record<string, unknown>;
+  let copy: Record<string, unknown> | undefined;
+  for (const key in record) {
+    if (!Object.hasOwn(record, key)) continue;
+    const entry = record[key];
+    const next = sanitizeAuditMetadata(entry);
+    if (next !== entry) {
+      if (!copy) copy = { ...record };
+      copy[key] = next;
+    }
+  }
+  return copy ?? record;
+}
 
 /** Build the stored event for one `record` call (validated outcome, sanitized metadata). */
 function buildAuditEvent(
@@ -151,14 +166,22 @@ function buildAuditEvent(
   eventType: string,
   metadata?: Record<string, unknown>,
 ): AuditEvent {
-  const parsedOutcome = auditOutcomeSchema.safeParse(metadata?.outcome ?? 'success');
-  if (!parsedOutcome.success) throw createErrorService().validation('Invalid audit outcome');
-  const outcome = parsedOutcome.data;
+  const rawOutcome = metadata?.outcome ?? 'success';
+  if (rawOutcome !== 'success' && rawOutcome !== 'failure' && rawOutcome !== 'denied') {
+    throw createErrorService().validation('Invalid audit outcome');
+  }
+  const outcome: AuditEvent['outcome'] = rawOutcome;
   const maskedFields = (metadata?._maskedFields as string[]) ?? undefined;
 
-  const storedMetadata = metadata ? { ...metadata } : undefined;
-  if (storedMetadata) {
-    delete storedMetadata._maskedFields;
+  let storedMetadata: Record<string, unknown> | undefined;
+  if (metadata) {
+    if ('_maskedFields' in metadata) {
+      const copy = { ...metadata };
+      delete copy._maskedFields;
+      storedMetadata = sanitizeAuditMetadata(copy) as Record<string, unknown>;
+    } else {
+      storedMetadata = sanitizeAuditMetadata(metadata) as Record<string, unknown>;
+    }
   }
   return {
     id: crypto.randomUUID(),
@@ -168,7 +191,7 @@ function buildAuditEvent(
     action: eventType,
     outcome,
     timestamp: new Date(),
-    metadata: sanitizeAuditMetadata(storedMetadata) as Record<string, unknown> | undefined,
+    metadata: storedMetadata,
     maskedFields,
   };
 }
@@ -465,6 +488,15 @@ export function bindAuditServiceToTransaction(
 
   const outerState = frameworkAuditServices.get(outer);
   async function flush(events: AuditEvent[]): Promise<void> {
+    if (events.length === 0) return;
+    if (events.length > 1 && outerWriter.writeMany) {
+      try {
+        await writeAuditEvents(outerWriter, events);
+        return;
+      } catch {
+        // Fall through to per-event writes so valid records still land and failures report per event.
+      }
+    }
     for (const event of events) {
       try {
         await writeAuditEvent(outerWriter, event);

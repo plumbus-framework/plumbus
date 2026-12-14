@@ -454,19 +454,32 @@ function streamEventError(event: {
   throttlingException?: { message?: string };
   serviceUnavailableException?: { message?: string };
 }): string | null {
-  const modeled = [
-    ['InternalServerException', event.internalServerException],
-    ['ModelStreamErrorException', event.modelStreamErrorException],
-    ['ValidationException', event.validationException],
-    ['ThrottlingException', event.throttlingException],
-    ['ServiceUnavailableException', event.serviceUnavailableException],
-  ] as const;
-  for (const [name, ex] of modeled) {
-    if (ex) {
-      return `Bedrock request failed (${name}): ${ex.message ?? 'stream terminated by service'}`;
-    }
+  if (event.internalServerException) {
+    return `Bedrock request failed (InternalServerException): ${event.internalServerException.message ?? 'stream terminated by service'}`;
+  }
+  if (event.modelStreamErrorException) {
+    return `Bedrock request failed (ModelStreamErrorException): ${event.modelStreamErrorException.message ?? 'stream terminated by service'}`;
+  }
+  if (event.validationException) {
+    return `Bedrock request failed (ValidationException): ${event.validationException.message ?? 'stream terminated by service'}`;
+  }
+  if (event.throttlingException) {
+    return `Bedrock request failed (ThrottlingException): ${event.throttlingException.message ?? 'stream terminated by service'}`;
+  }
+  if (event.serviceUnavailableException) {
+    return `Bedrock request failed (ServiceUnavailableException): ${event.serviceUnavailableException.message ?? 'stream terminated by service'}`;
   }
   return null;
+}
+
+const serializedBedrockSchemaCache = new WeakMap<Record<string, unknown>, string>();
+
+function serializeBedrockSchema(schema: Record<string, unknown>): string {
+  const cached = serializedBedrockSchemaCache.get(schema);
+  if (cached !== undefined) return cached;
+  const serialized = JSON.stringify(schema);
+  serializedBedrockSchemaCache.set(schema, serialized);
+  return serialized;
 }
 
 /**
@@ -491,7 +504,7 @@ function buildOutputConfig(
       type: 'json_schema',
       structure: {
         // Converse takes the schema as a JSON *string*, not an object.
-        jsonSchema: { name: 'response', schema: JSON.stringify(request.responseSchema) },
+        jsonSchema: { name: 'response', schema: serializeBedrockSchema(request.responseSchema) },
       },
     },
   };

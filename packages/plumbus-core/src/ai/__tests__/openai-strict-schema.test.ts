@@ -892,4 +892,24 @@ describe('createOpenAIStrictOutputStreamUnwrapper', () => {
     expect(unwrapInPieces('{"value": ', 1)).toBe('');
     expect(unwrapInPieces('{"value":', 9)).toBe('');
   });
+
+  it('fast-paths subsequent chunks once switched to raw or after states', () => {
+    const rawUnwrapper = createOpenAIStrictOutputStreamUnwrapper();
+    expect(rawUnwrapper.push('{"other": "abc"}')).toBe('{"other": "abc"}');
+    const big = 'x'.repeat(2048);
+    expect(rawUnwrapper.push(big)).toBe(big);
+    expect(rawUnwrapper.end()).toBe('');
+
+    const afterUnwrapper = createOpenAIStrictOutputStreamUnwrapper();
+    expect(afterUnwrapper.push('{"value": 123} trailing')).toBe('123');
+    expect(afterUnwrapper.push('   more trailing')).toBe('');
+    expect(afterUnwrapper.end()).toBe('');
+  });
+
+  it('caches toOpenAIStrictOutputSchema by schema object identity', () => {
+    const schema = neutralSchema(z.object({ a: z.string(), b: z.number().optional() }));
+    const first = toOpenAIStrictOutputSchema(schema);
+    const second = toOpenAIStrictOutputSchema(schema);
+    expect(second).toBe(first);
+  });
 });

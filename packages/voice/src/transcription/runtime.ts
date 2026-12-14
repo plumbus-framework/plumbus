@@ -46,37 +46,54 @@ export function createFileTranscriptionRuntime(input: {
   }
   const config = parsed.data;
   const provider = input.registration.create(input.credentials, config);
+  const timeoutMs = config.timeoutMs ?? 30000;
   function operation<K extends keyof FileTranscriptionProvider>(name: K, paid = false) {
     return async (
       ctx: FileTranscriptionContext,
       args: Parameters<FileTranscriptionProvider[K]>[0],
       options: FileTranscriptionOperationOptions = {},
     ): Promise<Awaited<ReturnType<FileTranscriptionProvider[K]>>> => {
-      const signals = [
-        ctx.signal,
-        options.signal,
-        AbortSignal.timeout(config.timeoutMs ?? 30000),
-      ].filter((signal): signal is AbortSignal => signal !== undefined);
-      const signal = signals.length ? AbortSignal.any(signals) : undefined;
-      signal?.throwIfAborted();
-      if (paid) {
-        const estimate = z.number().finite().nonnegative().safeParse(options.estimatedCostUsd);
-        if (!estimate.success) {
-          throw new PlumbusError(
-            ErrorCode.Validation,
-            'File transcription requires known admission pricing',
-          );
+      // Clearable timeout controller avoids leaking 30–300s timers per completed call.
+      const timeoutController = new AbortController();
+      const timer = setTimeout(() => {
+        timeoutController.abort(
+          new DOMException('The operation was aborted due to timeout', 'TimeoutError'),
+        );
+      }, timeoutMs);
+      timer.unref?.();
+      try {
+        let signal: AbortSignal;
+        if (ctx.signal && options.signal) {
+          signal = AbortSignal.any([ctx.signal, options.signal, timeoutController.signal]);
+        } else if (ctx.signal) {
+          signal = AbortSignal.any([ctx.signal, timeoutController.signal]);
+        } else if (options.signal) {
+          signal = AbortSignal.any([options.signal, timeoutController.signal]);
+        } else {
+          signal = timeoutController.signal;
         }
-        ctx.ai.checkProviderCostBudget({ estimatedCostUsd: estimate.data });
+        signal.throwIfAborted();
+        if (paid) {
+          const estimate = options.estimatedCostUsd;
+          if (typeof estimate !== 'number' || !Number.isFinite(estimate) || estimate < 0) {
+            throw new PlumbusError(
+              ErrorCode.Validation,
+              'File transcription requires known admission pricing',
+            );
+          }
+          ctx.ai.checkProviderCostBudget({ estimatedCostUsd: estimate });
+        }
+        // Correlated method and argument are selected together; no dynamic app method dispatch.
+        const call = provider[name] as (
+          input: typeof args,
+          options: FileTranscriptionOperationOptions,
+        ) => ReturnType<FileTranscriptionProvider[K]>;
+        return (await call.call(provider, args, { ...options, signal })) as Awaited<
+          ReturnType<FileTranscriptionProvider[K]>
+        >;
+      } finally {
+        clearTimeout(timer);
       }
-      // Correlated method and argument are selected together; no dynamic app method dispatch.
-      const call = provider[name] as (
-        input: typeof args,
-        options: FileTranscriptionOperationOptions,
-      ) => ReturnType<FileTranscriptionProvider[K]>;
-      return (await call.call(provider, args, { ...options, signal })) as Awaited<
-        ReturnType<FileTranscriptionProvider[K]>
-      >;
     };
   }
   return Object.freeze({

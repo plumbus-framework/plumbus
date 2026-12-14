@@ -99,6 +99,8 @@ export function splitLoginQuery(
   return { returnTo, providerParams, contextParams: context };
 }
 
+const SINGLE_VALUE_CALLBACK_PARAMS = ['code', 'state', 'error', 'iss'] as const;
+
 /**
  * Validates an application-supplied login context and returns a frozen, JSON-only copy.
  *
@@ -119,7 +121,10 @@ export function normalizeApplicationContext(
     throw new Error('invalid_login_context');
   }
 
+  const serializedType = JSON.stringify(context.type);
+  const typeBytes = Buffer.byteLength(serializedType, 'utf8');
   let data: Record<string, unknown> | undefined;
+  let totalBytes = 9 + typeBytes; // {"type":<serializedType>}
   if (context.data !== undefined) {
     if (typeof context.data !== 'object' || context.data === null || Array.isArray(context.data)) {
       throw new Error('invalid_login_context');
@@ -133,16 +138,19 @@ export function normalizeApplicationContext(
     if (serializedData === undefined) {
       throw new Error('invalid_login_context');
     }
+    totalBytes = 17 + typeBytes + Buffer.byteLength(serializedData, 'utf8'); // {"type":...,"data":...}
+    if (totalBytes > maxBytes) {
+      throw new Error('invalid_login_context');
+    }
     data = JSON.parse(serializedData) as Record<string, unknown>;
+  } else if (totalBytes > maxBytes) {
+    throw new Error('invalid_login_context');
   }
 
   const normalized: AuthLoginApplicationContext = {
     type: context.type,
     ...(data ? { data } : {}),
   };
-  if (Buffer.byteLength(JSON.stringify(normalized), 'utf8') > maxBytes) {
-    throw new Error('invalid_login_context');
-  }
   return Object.freeze(normalized);
 }
 
@@ -272,15 +280,10 @@ export function createLoginFlow(deps: LoginFlowDeps) {
       query: URLSearchParams;
       cookies: Readonly<Record<string, string>>;
     }) {
-      const duplicateKeys = new Set<string>();
-      for (const key of input.query.keys()) {
-        const values = input.query.getAll(key);
-        if (values.length > 1 && ['code', 'state', 'error', 'iss'].includes(key)) {
-          duplicateKeys.add(key);
+      for (const key of SINGLE_VALUE_CALLBACK_PARAMS) {
+        if (input.query.getAll(key).length > 1) {
+          throw new Error('duplicate_query_params');
         }
-      }
-      if (duplicateKeys.size > 0) {
-        throw new Error('duplicate_query_params');
       }
       if (input.query.has('code') && input.query.has('error')) {
         throw new Error('code_and_error');

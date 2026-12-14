@@ -8,7 +8,7 @@
 // `authorize`, the executor's audit row, the data-plane lease). The lease is given back when the
 // response ends, so a source may keep reading through `ctx` of a query while it is sent.
 
-import { Readable } from 'node:stream';
+import { Readable, Transform } from 'node:stream';
 import type { FastifyReply } from 'fastify';
 import { z } from 'zod';
 import { createErrorService } from '../errors/index.js';
@@ -183,6 +183,32 @@ function sizedReadable(body: StreamedBody): Readable {
   }
   const source = body.source;
   const expected: number = declared;
+  if (source instanceof Readable) {
+    let sent = 0;
+    const counter = new Transform({
+      transform(chunk, _encoding, callback) {
+        const bytes = typeof chunk === 'string' ? Buffer.from(chunk) : (chunk as Uint8Array);
+        sent += bytes.byteLength;
+        if (sent > expected) {
+          callback(new StreamedBodyLengthError(expected, sent));
+          return;
+        }
+        callback(null, bytes);
+      },
+      flush(callback) {
+        if (sent !== expected) {
+          callback(new StreamedBodyLengthError(expected, sent));
+          return;
+        }
+        callback();
+      },
+    });
+    source.once('error', (error) => counter.destroy(error));
+    counter.once('close', () => {
+      if (!source.destroyed) source.destroy();
+    });
+    return source.pipe(counter);
+  }
   async function* counted(): AsyncGenerator<Uint8Array> {
     let sent = 0;
     for await (const chunk of source as AsyncIterable<Uint8Array | string>) {
@@ -193,10 +219,7 @@ function sizedReadable(body: StreamedBody): Readable {
     }
     if (sent !== expected) throw new StreamedBodyLengthError(expected, sent);
   }
-  const readable = Readable.from(counted(), { objectMode: false });
-  // A client that goes away destroys `readable`; take the caller's Readable down with it.
-  if (source instanceof Readable) readable.once('close', () => source.destroy());
-  return readable;
+  return Readable.from(counted(), { objectMode: false });
 }
 
 /**

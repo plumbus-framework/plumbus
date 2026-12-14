@@ -211,6 +211,33 @@ async function cutoffOf(db: PostgresJsDatabase, keepDays: number): Promise<strin
   return String(row?.cutoff);
 }
 
+/**
+ * Fetch the database clock and check existence of all candidate tables/indexes in a single
+ * SQL roundtrip instead of 11–24 serial `to_regclass` + `now()` queries per database.
+ */
+async function inspectDatabaseRetention(
+  db: PostgresJsDatabase,
+  names: readonly string[],
+): Promise<{ dbNowMs: number; present: ReadonlySet<string> }> {
+  const row = asRows(
+    await db.execute(sql`
+      SELECT now() AS db_now,
+             array_agg(n) FILTER (WHERE to_regclass(n) IS NOT NULL) AS present
+      FROM unnest(${sql.param([...names])}::text[]) AS n
+    `),
+  )[0];
+  const rawNow = row?.db_now;
+  const dbNowMs =
+    rawNow instanceof Date ? rawNow.getTime() : new Date(String(rawNow ?? Date.now())).getTime();
+  const rawPresent = row?.present;
+  const present = new Set<string>(Array.isArray(rawPresent) ? rawPresent.map(String) : []);
+  return { dbNowMs, present };
+}
+
+function isoCutoffFromNow(dbNowMs: number, keepDays: number): string {
+  return new Date(dbNowMs - keepDays * 86_400_000).toISOString();
+}
+
 async function inBatches(
   options: ResolvedFrameworkRetentionOptions,
   batch: () => Promise<number>,
@@ -236,7 +263,47 @@ export async function pruneFrameworkTables(
   const { coreSchema = FRAMEWORK_SCHEMA, spineDb, ...rest } = options;
   const resolved = resolveFrameworkRetentionOptions(rest) as ResolvedFrameworkRetentionOptions;
   const limit = resolved.batchSize;
-  const cutoff = await cutoffOf(db, resolved.keepDays);
+  const executionState = qualifyTable(coreSchema, 'execution_state');
+  const stepExecution = qualifyTable(coreSchema, 'step_execution');
+  const waitState = qualifyTable(coreSchema, 'wait_state');
+  const terminalState = qualifyTable(coreSchema, 'terminal_state');
+  const dispatchOutbox = qualifyTable(coreSchema, 'dispatch_outbox');
+  const sideEffectLog = qualifyTable(coreSchema, 'side_effect_log');
+  const candidateObjects: string[] = [
+    'flow_executions',
+    'flow_start_intents',
+    'flow_schedule_ticks',
+    'flow_schedules',
+    executionState,
+    stepExecution,
+    waitState,
+    terminalState,
+    dispatchOutbox,
+    sideEffectLog,
+  ];
+  if (resolved.eventOutbox) {
+    candidateObjects.push(CLASS_TABLES.eventOutbox.table, ...CLASS_TABLES.eventOutbox.indexes);
+  }
+  if (resolved.eventDeadLetter) {
+    candidateObjects.push(
+      CLASS_TABLES.eventDeadLetter.table,
+      ...CLASS_TABLES.eventDeadLetter.indexes,
+    );
+  }
+  if (resolved.eventIdempotency) {
+    candidateObjects.push(
+      CLASS_TABLES.eventIdempotency.table,
+      ...CLASS_TABLES.eventIdempotency.indexes,
+      'event_outbox',
+      'event_dead_letter',
+      'event_dead_letter_unresolved_idx',
+    );
+  }
+  if (resolved.jobExecutions) {
+    candidateObjects.push(CLASS_TABLES.jobExecutions.table, ...CLASS_TABLES.jobExecutions.indexes);
+  }
+  const { dbNowMs, present } = await inspectDatabaseRetention(db, [...new Set(candidateObjects)]);
+  const cutoff = isoCutoffFromNow(dbNowMs, resolved.keepDays);
   const result: FrameworkRetentionResult = {
     flowExecutions: 0,
     durableExecutions: 0,
@@ -250,29 +317,7 @@ export async function pruneFrameworkTables(
     if (!outcome.drained) result.drained = false;
     return outcome.deleted;
   };
-
-  const executionState = qualifyTable(coreSchema, 'execution_state');
-  const stepExecution = qualifyTable(coreSchema, 'step_execution');
-  const waitState = qualifyTable(coreSchema, 'wait_state');
-  const terminalState = qualifyTable(coreSchema, 'terminal_state');
-  const dispatchOutbox = qualifyTable(coreSchema, 'dispatch_outbox');
-  const sideEffectLog = qualifyTable(coreSchema, 'side_effect_log');
-  const present = new Map<string, boolean>();
-  for (const name of [
-    'flow_executions',
-    'flow_start_intents',
-    'flow_schedule_ticks',
-    'flow_schedules',
-    executionState,
-    stepExecution,
-    waitState,
-    terminalState,
-    dispatchOutbox,
-    sideEffectLog,
-  ]) {
-    present.set(name, await tableExists(db, name));
-  }
-  const has = (name: string) => present.get(name) === true;
+  const has = (name: string) => present.has(name);
 
   // 1. Tenant durable state of executions that succeeded or were cancelled, first: the flow
   //    rows below are kept while their durable state is not terminal.
@@ -426,7 +471,7 @@ export async function pruneFrameworkTables(
     );
   }
 
-  await pruneEventAndJobTables(db, resolved, result, note);
+  await pruneEventAndJobTables(db, resolved, result, note, dbNowMs, present);
   return result;
 }
 
@@ -446,37 +491,25 @@ const UUID_TEXT = sql.raw(
   `'^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$'`,
 );
 
-/** The cutoff `keepDays` ago as ISO 8601 UTC text, the form `metadata.resolvedAt` is written in. */
-async function isoCutoffOf(db: PostgresJsDatabase, keepDays: number): Promise<string> {
-  const row = asRows(
-    await db.execute(
-      sql`SELECT to_char((now() - make_interval(secs => ${keepDays * 86_400}::double precision)) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS cutoff`,
-    ),
-  )[0];
-  return String(row?.cutoff);
-}
-
 /** The event and job classes that are on, on one database. */
 async function pruneEventAndJobTables(
   db: PostgresJsDatabase,
   resolved: ResolvedFrameworkRetentionOptions,
   result: FrameworkRetentionResult,
   note: (outcome: { deleted: number; drained: boolean }) => number,
+  dbNowMs: number,
+  present: ReadonlySet<string>,
 ): Promise<void> {
   const limit = resolved.batchSize;
   const missing: string[] = [];
-  const present = new Map<string, boolean>();
-  const has = async (name: string): Promise<boolean> => {
-    if (!present.has(name)) present.set(name, await tableExists(db, name));
-    return present.get(name) === true;
-  };
+  const has = (name: string): boolean => present.has(name);
   /** Whether the class can run here: its table exists and so does every index it needs. */
-  const ready = async (name: FrameworkRetentionClass): Promise<boolean> => {
+  const ready = (name: FrameworkRetentionClass): boolean => {
     const { table, indexes } = CLASS_TABLES[name];
-    if (!(await has(table))) return false;
+    if (!has(table)) return false;
     let ok = true;
     for (const index of indexes) {
-      if (!(await has(index))) {
+      if (!has(index)) {
         missing.push(index);
         ok = false;
       }
@@ -489,8 +522,8 @@ async function pruneEventAndJobTables(
   const outbox = resolved.eventOutbox;
   if (outbox) {
     result.eventOutbox = 0;
-    if (await ready('eventOutbox')) {
-      const cutoff = await cutoffOf(db, outbox.keepDays);
+    if (ready('eventOutbox')) {
+      const cutoff = isoCutoffFromNow(dbNowMs, outbox.keepDays);
       result.eventOutbox = note(
         await inBatches(
           resolved,
@@ -520,8 +553,8 @@ async function pruneEventAndJobTables(
   const deadLetter = resolved.eventDeadLetter;
   if (deadLetter) {
     result.eventDeadLetters = 0;
-    if (await ready('eventDeadLetter')) {
-      const cutoff = await isoCutoffOf(db, deadLetter.keepDays);
+    if (ready('eventDeadLetter')) {
+      const cutoff = isoCutoffFromNow(dbNowMs, deadLetter.keepDays);
       result.eventDeadLetters = note(
         await inBatches(
           resolved,
@@ -551,15 +584,15 @@ async function pruneEventAndJobTables(
   if (idempotency) {
     result.eventIdempotency = 0;
     const guards: SQL[] = [];
-    let guarded = await ready('eventIdempotency');
-    if (guarded && (await has('event_outbox'))) {
+    let guarded = ready('eventIdempotency');
+    if (guarded && has('event_outbox')) {
       guards.push(sql`AND NOT EXISTS (
         SELECT 1 FROM event_outbox o
         WHERE o.id = (CASE WHEN i.event_id ~ ${UUID_TEXT} THEN i.event_id::uuid END)
       )`);
     }
-    if (guarded && (await has('event_dead_letter'))) {
-      if (await has('event_dead_letter_unresolved_idx')) {
+    if (guarded && has('event_dead_letter')) {
+      if (has('event_dead_letter_unresolved_idx')) {
         guards.push(sql`AND NOT EXISTS (
           SELECT 1 FROM event_dead_letter d
           WHERE d.event_id = i.event_id AND ${sql.raw("(d.metadata->>'resolvedAt')")} IS NULL
@@ -570,7 +603,7 @@ async function pruneEventAndJobTables(
       }
     }
     if (guarded) {
-      const cutoff = await cutoffOf(db, idempotency.keepDays);
+      const cutoff = isoCutoffFromNow(dbNowMs, idempotency.keepDays);
       result.eventIdempotency = note(
         await inBatches(
           resolved,
@@ -598,8 +631,8 @@ async function pruneEventAndJobTables(
   const jobs = resolved.jobExecutions;
   if (jobs) {
     result.jobExecutions = 0;
-    if (await ready('jobExecutions')) {
-      const cutoff = await cutoffOf(db, jobs.keepDays);
+    if (ready('jobExecutions')) {
+      const cutoff = isoCutoffFromNow(dbNowMs, jobs.keepDays);
       result.jobExecutions = note(
         await inBatches(
           resolved,
@@ -640,21 +673,22 @@ async function deleteHintsOf(
     ids.push(String(row.execution_id));
     byRoute.set(route, ids);
   }
+  const counts = await Promise.all(
+    [...byRoute.entries()].map(
+      async ([route, ids]) =>
+        asRows(
+          await spineDb.execute(sql`
+          DELETE FROM opaque_dispatch
+          WHERE tenant_route_id = ${route}
+            AND execution_id = ANY(${sql.param(ids)}::text[])
+            AND delivery_state = ${SPINE_ACKNOWLEDGED}
+          RETURNING dispatch_id
+        `),
+        ).length,
+    ),
+  );
   let deleted = 0;
-  for (const [route, ids] of byRoute) {
-    deleted += asRows(
-      await spineDb.execute(sql`
-        DELETE FROM opaque_dispatch
-        WHERE tenant_route_id = ${route}
-          AND execution_id IN (${sql.join(
-            ids.map((id) => sql`${id}`),
-            sql`, `,
-          )})
-          AND delivery_state = ${SPINE_ACKNOWLEDGED}
-        RETURNING dispatch_id
-      `),
-    ).length;
-  }
+  for (const c of counts) deleted += c;
   return deleted;
 }
 

@@ -179,8 +179,12 @@ export function streamedUpload(
     [Symbol.asyncIterator]: () => read(),
     async bytes(): Promise<Buffer> {
       const parts: Uint8Array[] = [];
-      for await (const part of read()) parts.push(part);
-      return Buffer.concat(parts);
+      let total = 0;
+      for await (const part of read()) {
+        parts.push(part);
+        total += part.byteLength;
+      }
+      return Buffer.concat(parts, total);
     },
     get consumed(): boolean {
       return finished;

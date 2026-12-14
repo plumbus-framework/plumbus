@@ -49,6 +49,11 @@ export class CapabilityRegistry {
     return this.getAll().filter((c) => c.domain === domain);
   }
 
+  /** Number of registered capabilities. */
+  get size(): number {
+    return this.capabilities.size;
+  }
+
   /**
    * Check if a capability is registered by canonical name.
    */

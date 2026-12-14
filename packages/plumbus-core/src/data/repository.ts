@@ -104,8 +104,18 @@ export interface RepositoryOptions {
   readCeiling?: ReadCeilingPolicy;
   /** Optional precomputed masked field names (from EntityRegistry) */
   maskedFields?: string[];
+  /** Optional precomputed masked field set (from EntityRegistry) */
+  maskedFieldSet?: ReadonlySet<string>;
   /** Optional precomputed encrypted field names (from EntityRegistry) */
   encryptedFields?: string[];
+  /** Optional precomputed encrypted field set (from EntityRegistry) */
+  encryptedFieldSet?: ReadonlySet<string>;
+  /** Optional precomputed audit-silent field set (from EntityRegistry) */
+  auditSilentFieldSet?: ReadonlySet<string>;
+  /** Optional precomputed Drizzle table columns (from EntityRegistry) */
+  tableColumns?: Record<string, unknown>;
+  /** Optional precomputed table column name set (from EntityRegistry) */
+  columnNameSet?: ReadonlySet<string>;
 }
 
 /**
@@ -133,15 +143,38 @@ export function createRepository<
   /** Where this entity's mutations are recorded: nowhere for an entity declared `audit: 'none'`. */
   const mutationAudit = entity.audit === 'none' ? undefined : audit;
   const maskedFields = options.maskedFields ?? getMaskedFields(entity);
-  const maskedFieldSet = maskedFields.length > 0 ? new Set(maskedFields) : undefined;
-  const auditSilentFields = new Set(getAuditSilentFields(entity));
+  const maskedFieldSet =
+    options.maskedFieldSet ?? (maskedFields.length > 0 ? new Set(maskedFields) : undefined);
+  const auditSilentFields = options.auditSilentFieldSet ?? new Set(getAuditSilentFields(entity));
   /** True when the update changes nothing but `auditSilent` fields (plus the framework's `updatedAt`). */
   function isAuditSilentUpdate(updates: Record<string, unknown>): boolean {
     if (auditSilentFields.size === 0) return false;
-    const changed = Object.keys(updates).filter((key) => key !== 'updatedAt');
-    return changed.length > 0 && changed.every((key) => auditSilentFields.has(key));
+    let hasOther = false;
+    for (const key in updates) {
+      if (!Object.hasOwn(updates, key) || key === 'updatedAt') continue;
+      if (!auditSilentFields.has(key)) return false;
+      hasOther = true;
+    }
+    return hasOther;
   }
   const encryptedFields = options.encryptedFields ?? getEncryptedFields(entity);
+  const encryptedFieldSet =
+    options.encryptedFieldSet ??
+    (encryptedFields.length > 0 ? new Set(encryptedFields) : undefined);
+  let cachedTableColumns = options.tableColumns;
+  let cachedColumnNameSet = options.columnNameSet;
+  function getColumnMeta(): {
+    columns: Record<string, unknown>;
+    columnNames: ReadonlySet<string>;
+  } {
+    if (!cachedTableColumns) {
+      cachedTableColumns = getTableColumns(table) as Record<string, unknown>;
+    }
+    if (!cachedColumnNameSet) {
+      cachedColumnNameSet = new Set(Object.keys(cachedTableColumns));
+    }
+    return { columns: cachedTableColumns, columnNames: cachedColumnNameSet };
+  }
   const isTenantScoped = entity.tenantScoped === true;
   const hasDeletedAt = 'deletedAt' in table;
 
@@ -190,8 +223,8 @@ export function createRepository<
   }
 
   function assertQueryableField(fieldName: string, operation: string): void {
-    if (!encryptionKey || encryptedFields.length === 0) return;
-    if (!encryptedFields.includes(fieldName)) return;
+    if (!encryptionKey || !encryptedFieldSet) return;
+    if (!encryptedFieldSet.has(fieldName)) return;
     throw new DataValidationError(`Cannot query encrypted field "${fieldName}"`, {
       entity: entity.name,
       field: fieldName,
@@ -251,6 +284,7 @@ export function createRepository<
     options?: QueryOptions,
     operation = 'findMany',
   ): void {
+    if (!encryptionKey || !encryptedFieldSet) return;
     for (const fieldName of collectQueryFieldNames(query, options)) {
       assertQueryableField(fieldName, operation);
     }
@@ -282,7 +316,29 @@ export function createRepository<
 
   function decryptRow(row: T | undefined): T | null {
     if (!row) return null;
+    if (encryptedFields.length === 0) return row;
     return decryptRecordFields(row as Record<string, unknown>) as T;
+  }
+
+  function decryptRows<R>(rows: R[]): R[] {
+    const len = rows.length;
+    if (len === 0) return rows;
+    if (encryptedFields.length === 0) {
+      let allTruthy = true;
+      for (let i = 0; i < len; i += 1) {
+        if (!rows[i]) {
+          allTruthy = false;
+          break;
+        }
+      }
+      if (allTruthy) return rows;
+    }
+    const out: R[] = [];
+    for (let i = 0; i < len; i += 1) {
+      const decrypted = decryptRow(rows[i] as unknown as T);
+      if (decrypted) out.push(decrypted as unknown as R);
+    }
+    return out;
   }
 
   async function auditMutation(action: string, data: Record<string, unknown>): Promise<void> {
@@ -604,11 +660,17 @@ export function createRepository<
   ): Promise<Record<string, unknown>[]> {
     await assertTenantContext('findMany');
     const bound = planReadBound(readCeiling, entity.name, operation, options);
-    const columns = getTableColumns(table);
-    const selected = resolveSelectedFields(fields, new Set(Object.keys(columns)));
-    const selection = selected
-      ? Object.fromEntries(selected.map((name) => [name, columns[name]]))
-      : undefined;
+    let selection: Record<string, unknown> | undefined;
+    if (fields !== undefined) {
+      const { columns, columnNames } = getColumnMeta();
+      const selected = resolveSelectedFields(fields, columnNames);
+      if (selected) {
+        selection = {};
+        for (const name of selected) {
+          selection[name] = columns[name];
+        }
+      }
+    }
     const where = combine(buildConditions(query, options));
     let qb = (selection ? db.select(selection as any) : db.select()).from(table).where(where);
     qb = applyOrder(qb, options);
@@ -621,10 +683,7 @@ export function createRepository<
     const result = await qb;
     const rows = Array.isArray(result) ? result : [];
     bound.check(rows.length);
-    return rows.flatMap((row) => {
-      const decrypted = decryptRow(row as T);
-      return decrypted ? [decrypted] : [];
-    });
+    return decryptRows(rows as Record<string, unknown>[]);
   }
 
   return {
@@ -971,10 +1030,7 @@ export function createRepository<
       const pageRows = more ? rows.slice(0, pageSize) : rows;
       const last = pageRows[pageRows.length - 1];
       return {
-        rows: pageRows.flatMap((row) => {
-          const decrypted = decryptRow(row as T);
-          return decrypted ? [decrypted] : [];
-        }),
+        rows: decryptRows(pageRows) as T[],
         nextCursor: more && last ? encodeKeysetCursor(entity.name, keys, last) : null,
       };
     },

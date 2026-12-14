@@ -1,5 +1,11 @@
 # Changelog
 
+
+## 0.4.0-beta.2 — 2026-12-14 — main 0.3.1 merge
+
+Peer ranges unchanged. No migration.
+
+- **From main (0.3.1):** picks up server connection, directory, pool, and user fixes merged from `main`.
 ## 0.4.0-beta.1 — 2026-11-09 — app clients reconciled by default, opt-in profile attribute writes
 
 ### Security

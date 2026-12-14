@@ -1,6 +1,7 @@
 import { and, eq, lt } from 'drizzle-orm';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import { FRAMEWORK_SCHEMA, resolveFrameworkSchema } from '../data/schema-generator.js';
+import { claimUnpublishedOutbox, publishOutboxToSpine } from '../durable/index.js';
 import { PlumbusError } from '../errors/plumbus-error.js';
 import { validatedTraceparent } from '../observability/index.js';
 import type { PlumbusMetrics } from '../observability/metrics.js';
@@ -139,6 +140,9 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
   }
   /** Idle tenant planes and when each is due again; absent means due now. */
   const idlePlanes = new Map<string, IdleState>();
+  /** Last stale-claim sweep timestamp per database; avoids redundant UPDATEs on every tick. */
+  const lastStaleSweepAt = new WeakMap<PostgresJsDatabase, number>();
+  const staleSweepIntervalMs = Math.floor(claimTimeoutMs / 4);
   let timer: ReturnType<typeof setInterval> | null = null;
   let running = false;
   let polling = false;
@@ -241,17 +245,23 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
     targetDb: PostgresJsDatabase,
   ): Promise<{ dispatched: number; seen: number }> {
     const now = new Date();
+    const nowMs = now.getTime();
 
-    // Release claims whose dispatcher stopped before publishing
-    await targetDb
-      .update(outboxTable)
-      .set({ status: 'pending' })
-      .where(
-        and(
-          eq(outboxTable.status, 'processing'),
-          lt(outboxTable.dispatchedAt, new Date(now.getTime() - claimTimeoutMs)),
-        ),
-      );
+    // Release claims whose dispatcher stopped before publishing (throttled per plane to
+    // avoid issuing a pointless UPDATE on every 1s poll tick when claimTimeoutMs is minutes).
+    const lastSweep = lastStaleSweepAt.get(targetDb);
+    if (lastSweep === undefined || nowMs - lastSweep >= staleSweepIntervalMs) {
+      lastStaleSweepAt.set(targetDb, nowMs);
+      await targetDb
+        .update(outboxTable)
+        .set({ status: 'pending' })
+        .where(
+          and(
+            eq(outboxTable.status, 'processing'),
+            lt(outboxTable.dispatchedAt, new Date(nowMs - claimTimeoutMs)),
+          ),
+        );
+    }
 
     const rows = await targetDb
       .select()
@@ -381,9 +391,6 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
 
   async function pumpDispatchOutbox(target: PumpTarget): Promise<number> {
     if (!spineDb) return 0;
-    const { claimUnpublishedOutbox, publishOutboxToSpine } = await import(
-      '../durable/postgres-persist.js'
-    );
     // Rows are locked while they are published (SKIP LOCKED), so concurrent pumps split them;
     // the guarded spine upsert keeps any hint a worker already leased.
     let published = 0;

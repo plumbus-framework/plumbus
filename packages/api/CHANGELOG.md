@@ -1,5 +1,12 @@
 # Changelog
 
+
+## 0.4.0-beta.8 — 2026-12-14 — main 0.3.2–0.3.3 merge and partner route performance pass
+
+**Peer floor raised:** requires `@plumbus/core` `>=0.9.0-beta.22 <0.10.0` (was `>=0.9.0-beta.6 <0.10.0`) for the shared idempotency helpers merged from core 0.8.8. No migration.
+
+- **From main (0.3.2–0.3.3):** capability-level idempotency integration (`executeIdempotent`), OpenAPI/docs updates, and memory/perf fixes.
+- **Performance:** eliminated redundant `safeParseBounded` passes on live partner routes, `WeakMap`-cached coercible query field maps in `coerceQueryParams`, and cached forbidden tenant parameter sets in `collectExplicitTenantViolations`.
 ## 0.4.0-beta.7 — 2026-11-24 — uploads
 
 - A capability with a `streamedUploadInput` field (core 0.9.0-beta.17) is served on its partner route with the body as raw bytes and the other fields from path parameters, `x-plumbus-input` or the query string; size and type limits answer 413/415 as on the core route. `registerApiRoutes` refuses such an operation when it requires idempotency or uses GET/DELETE. `generateOpenApi` describes the body as binary (`x-plumbus-upload` carries `maxBytes`). Detected structurally (`uploadOf`).

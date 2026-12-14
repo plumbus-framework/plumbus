@@ -450,6 +450,82 @@ function resolveReasoningOverride(
 // reuse converted Zod→JSON provider schemas without leaking unreachable schemas.
 const sharedResponseSchemaCache = new WeakMap<z.ZodTypeAny, Record<string, unknown>>();
 
+const classifyOptionsSchema = z.object({
+  provider: z.string().trim().min(1).optional(),
+  model: z.string().trim().min(1).optional(),
+  threshold: z.number().finite().min(0).max(1).optional(),
+});
+const classifyDecisionInputSchema = z.object({
+  labels: z.array(z.string().min(1)).min(1).max(256),
+  text: z.string(),
+});
+const classifyOutputSchema = z.array(z.string());
+let cachedClassifyResponseSchema: Record<string, unknown> | undefined;
+function getClassifyResponseSchema(): Record<string, unknown> {
+  if (!cachedClassifyResponseSchema) {
+    cachedClassifyResponseSchema = zodToProviderJsonSchema(classifyOutputSchema, {
+      promptName: 'classify',
+    }).schema;
+  }
+  return cachedClassifyResponseSchema;
+}
+
+const AI_SERVICE_FEATURES = Object.freeze({
+  perCallProviderModelReasoning: true as const,
+  typedDecisions: true as const,
+  imageInput: true as const,
+});
+
+function createLazyContextBoundAIService(
+  baseConfig: AIServiceConfig,
+  concurrencyState: AIProviderConcurrencyState,
+  identity: Parameters<NonNullable<AIService['withContext']>>[0],
+): AIService {
+  let materialized: AIService | undefined;
+  const get = (): AIService => {
+    if (!materialized) {
+      materialized = createAIService({
+        ...baseConfig,
+        budget: { ...identity },
+        _providerConcurrencyState: concurrencyState,
+      });
+    }
+    return materialized;
+  };
+  return {
+    withContext(nextIdentity) {
+      return createLazyContextBoundAIService(baseConfig, concurrencyState, nextIdentity);
+    },
+    features: AI_SERVICE_FEATURES,
+    recordProviderCost(entry, costContext) {
+      return get().recordProviderCost(entry, costContext);
+    },
+    checkProviderCostBudget(cfg) {
+      return get().checkProviderCostBudget(cfg);
+    },
+    decide(params) {
+      return get().decide(params);
+    },
+    generate(params) {
+      return get().generate(params);
+    },
+    generateWithUsage: ((params: Parameters<AIService['generateWithUsage']>[0]) =>
+      get().generateWithUsage(params as never)) as AIService['generateWithUsage'],
+    streamGenerate(params) {
+      return get().streamGenerate(params);
+    },
+    extract(params) {
+      return get().extract(params);
+    },
+    classify(params) {
+      return get().classify(params);
+    },
+    retrieve(params) {
+      return get().retrieve(params);
+    },
+  };
+}
+
 export function createAIService(config: AIServiceConfig): AIService {
   const {
     providers,
@@ -486,14 +562,13 @@ export function createAIService(config: AIServiceConfig): AIService {
     operation: AIProviderOperation,
     costContext?: AICostContext,
   ): AIProviderCallContext {
+    const tp = validatedTraceparent(config.budget?.traceparent);
     return {
       provider,
       operation,
       ...(config.budget?.tenantId ? { tenantId: config.budget.tenantId } : {}),
       ...(config.budget?.actor ? { actor: config.budget.actor } : {}),
-      ...(validatedTraceparent(config.budget?.traceparent)
-        ? { traceparent: validatedTraceparent(config.budget?.traceparent) }
-        : {}),
+      ...(tp ? { traceparent: tp } : {}),
       ...(config.budget?.correlationId ? { correlationId: config.budget.correlationId } : {}),
       ...(costContext ? { costContext } : {}),
     };
@@ -637,37 +712,52 @@ export function createAIService(config: AIServiceConfig): AIService {
           imageWireBytes += base64Length(described.byteLength);
         });
       }
-      const input = JSON.stringify(
-        {
+      const computeTextBytes = (): number => {
+        const payload = {
           system: request.system,
           prompt: request.prompt,
           messages: request.messages,
           tools: request.tools,
           responseSchema: request.responseSchema,
-        },
-        withoutImageBytes,
-      );
-      const textBytes = Buffer.byteLength(input, 'utf8');
-      if (
-        images.length > 0 &&
-        limits.maxRequestBytes !== undefined &&
-        textBytes + imageWireBytes > limits.maxRequestBytes
-      ) {
-        throw new AIInvalidRequestError({
-          reason: 'request_too_large',
-          message: `the request with its images is about ${textBytes + imageWireBytes} bytes; provider "${providerLabel}" accepts at most ${limits.maxRequestBytes}`,
+        };
+        const input =
+          images.length > 0 ? JSON.stringify(payload, withoutImageBytes) : JSON.stringify(payload);
+        return Buffer.byteLength(input, 'utf8');
+      };
+      let cachedInputTokens: number | undefined;
+      const computeInputTokens = (): number => {
+        if (cachedInputTokens === undefined) {
+          // Image bytes are priced by the provider's image rule, not as text.
+          cachedInputTokens = Math.ceil(computeTextBytes() / 4) + imageTokens;
+        }
+        return cachedInputTokens;
+      };
+      if (images.length > 0 && limits.maxRequestBytes !== undefined) {
+        const textBytes = computeTextBytes();
+        if (textBytes + imageWireBytes > limits.maxRequestBytes) {
+          throw new AIInvalidRequestError({
+            reason: 'request_too_large',
+            message: `the request with its images is about ${textBytes + imageWireBytes} bytes; provider "${providerLabel}" accepts at most ${limits.maxRequestBytes}`,
+          });
+        }
+        cachedInputTokens = Math.ceil(textBytes / 4) + imageTokens;
+      }
+      if (costTracker) {
+        const estimatedTokens =
+          costTracker.hasTokenLimit !== false
+            ? computeInputTokens() + (request.maxTokens ?? 0)
+            : undefined;
+        checkBudget(estimatedTokens, undefined, {
+          provider: providerLabel,
+          model,
         });
       }
-      // Image bytes are priced by the provider's image rule, not as text.
-      const inputTokens = Math.ceil(textBytes / 4) + imageTokens;
-      checkBudget(inputTokens + (request.maxTokens ?? 0), undefined, {
-        provider: providerLabel,
-        model,
-      });
       const cap = request.maxTokens;
       return {
         model,
-        inputTokens,
+        get inputTokens() {
+          return computeInputTokens();
+        },
         outputTokens:
           cap !== undefined && Number.isSafeInteger(cap) && cap > 0 ? cap : UNMETERED_OUTPUT_TOKENS,
       };
@@ -1463,13 +1553,9 @@ export function createAIService(config: AIServiceConfig): AIService {
 
   return {
     withContext(identity) {
-      return createAIService({
-        ...config,
-        budget: { ...identity },
-        _providerConcurrencyState: concurrencyState,
-      });
+      return createLazyContextBoundAIService(config, concurrencyState, identity);
     },
-    features: { perCallProviderModelReasoning: true, typedDecisions: true, imageInput: true },
+    features: AI_SERVICE_FEATURES,
     recordProviderCost,
 
     checkProviderCostBudget(config = {}) {
@@ -2057,14 +2143,22 @@ export function createAIService(config: AIServiceConfig): AIService {
       const systemPrompt = callerInstructions
         ? `${baseInstruction}\n\n${callerInstructions}`
         : baseInstruction;
+      let extractResponseSchema: Record<string, unknown> | undefined;
+      if (config.enableStrictStructuredOutputs) {
+        extractResponseSchema = responseSchemaCache.get(params.schema);
+        if (!extractResponseSchema) {
+          extractResponseSchema = zodToProviderJsonSchema(params.schema, {
+            promptName: 'extract',
+          }).schema;
+          responseSchemaCache.set(params.schema, extractResponseSchema);
+        }
+      }
       const request: ProviderRequest = {
         system: systemPrompt,
         prompt: textForAI,
         model: config.defaultModel,
         responseFormat: 'json',
-        responseSchema: config.enableStrictStructuredOutputs
-          ? zodToProviderJsonSchema(params.schema, { promptName: 'extract' }).schema
-          : undefined,
+        responseSchema: extractResponseSchema,
         signal: params.signal,
       };
       // Unset keeps the adapter's requestTimeout; each validation retry gets its own.
@@ -2149,13 +2243,7 @@ export function createAIService(config: AIServiceConfig): AIService {
     },
 
     async classify(params: Parameters<AIService['classify']>[0]): Promise<string[]> {
-      const options = z
-        .object({
-          provider: z.string().trim().min(1).optional(),
-          model: z.string().trim().min(1).optional(),
-          threshold: z.number().finite().min(0).max(1).optional(),
-        })
-        .safeParse(params);
+      const options = classifyOptionsSchema.safeParse(params);
       if (!options.success) throw createErrorService().validation('Invalid classification options');
       const { provider, model, threshold } = options.data;
       if (provider && config.decisions && Object.hasOwn(config.decisions.providers, provider)) {
@@ -2163,9 +2251,7 @@ export function createAIService(config: AIServiceConfig): AIService {
           throw createErrorService().validation(
             'Classification provider is registered in both registries; use distinct names',
           );
-        const input = z
-          .object({ labels: z.array(z.string().min(1)).min(1).max(256), text: z.string() })
-          .safeParse(params);
+        const input = classifyDecisionInputSchema.safeParse(params);
         if (!input.success)
           throw createErrorService().validation(
             'Decision classification requires 1–256 nonempty labels and string text',
@@ -2228,7 +2314,7 @@ export function createAIService(config: AIServiceConfig): AIService {
         model: requestedModel,
         responseFormat: 'json',
         responseSchema: config.enableStrictStructuredOutputs
-          ? zodToProviderJsonSchema(z.array(z.string()), { promptName: 'classify' }).schema
+          ? getClassifyResponseSchema()
           : undefined,
         signal: params.signal,
       };
@@ -2238,10 +2324,9 @@ export function createAIService(config: AIServiceConfig): AIService {
         request.timeout = params.timeoutMs;
       }
 
-      const schema = z.array(z.string());
       let validated: Awaited<ReturnType<typeof generateWithValidation<string[]>>>;
       try {
-        validated = await generateWithValidation(activeProvider, request, schema, {
+        validated = await generateWithValidation(activeProvider, request, classifyOutputSchema, {
           ...config.validation,
           model: resolvedModel,
           provider: activeProvider.name,

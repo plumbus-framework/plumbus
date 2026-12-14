@@ -1,5 +1,20 @@
 # @plumbus/core changelog
 
+
+## 0.9.0-beta.22 — 2026-12-14 — main 0.8.8–0.8.10 merge and framework performance pass
+
+Peer ranges unchanged. No required migration.
+
+### Added / Merged from main (0.8.8–0.8.10)
+
+- **Capability idempotency & MCP helpers (0.8.8):** shared `executeIdempotent`, `IdempotencyStore`, `isInMemoryIdempotencyStore`, `isMcpEligible`, `resolveMcpToolCapability`, `assertUniqueMcpToolNames`, and MCP idempotency argument helpers.
+- **Memory, DB, worker, and security hardening (0.8.9–0.8.10):** Tier 2 memory/GC regression fixes, worker/DB stability fixes, and security remediations merged from `main`.
+
+### Performance
+
+- **Execution & Data:** lazy transaction/repository routing, lazy `ctx.ai` proxy, fast telemetry `validatedTraceparent`/span paths, O(1) in-memory idempotency pruning, streaming SHA-256 `hashPayload`/`digestApprovalInput`, scalar-leaf short-circuiting and push/pop paths in `safeParseBounded`, and O(1) cached query coercion + MCP tool alias indexing.
+- **Flows, Workers & Approvals:** single-SQL fair `FlowLaneTracker` claims, fixed `claimNextFromOwnDb` `flow.lease.expired` audit noise with batched `audit.recordMany`, bounded `lastWrittenStep`, `WeakMap`-cached `hydrateCompiledFlow` & `StepIndex`, single-query `retention.ts` DB inspection + `ANY($2::text[])` hint deletes, hoisted `WorkerPool` deps with ref-counted tenant planes & proportional dead-letter sweep throttling, live-first approval lookups, batched CAS expiry retries, and set-based conflict invalidation.
+- **AI & Server HTTP:** `WeakMap`-cached `toOpenAIStrictOutputSchema`/`restoreOmittedOptionalProperties`, incremental O(N) SSE stream parsing with event-type filtering before `JSON.parse`, bounded `providerCooldowns`, 1,024-entry LRU cache for published governed artifacts, hoisted server deps without double log masking, callback-style `requestId` hooks avoiding `JSON.parse` on JSON error bodies, and singleflight `resolveAiOverrides` coalescing across `withContext()` wrappers.
 ## 0.9.0-beta.21 — 2026-12-10 — alternating-role `descriptionPlacement: 'user'` and Responses SSE error classification
 
 Peer ranges unchanged. No migration.

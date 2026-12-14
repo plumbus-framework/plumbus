@@ -45,41 +45,62 @@ const VOICE_STACK_SUGGESTIONS: readonly VoiceStackSuggestion[] = deepFreeze([
   },
 ]);
 
+const BUILTIN_TRANSPORT_IDS = new Set(BUILTIN_TRANSPORT_PROVIDERS.map((b) => b.id));
+const BUILTIN_STT_IDS = new Set(BUILTIN_STT_PROVIDERS.map((b) => b.id));
+const BUILTIN_TTS_IDS = new Set(BUILTIN_TTS_PROVIDERS.map((b) => b.id));
+
+interface CachedCatalogEntry {
+  transportSize: number;
+  sttSize: number;
+  ttsSize: number;
+  catalog: VoiceProviderCatalog;
+}
+
+const catalogCache = new WeakMap<VoiceProviderRegistry, CachedCatalogEntry>();
+
 /** Built-in catalog only. Pass a registry to include installed add-on descriptors. */
 export function listVoiceProviderCatalog(registry?: VoiceProviderRegistry): VoiceProviderCatalog {
   if (!registry) {
     return STATIC_VOICE_PROVIDER_CATALOG;
   }
 
-  const transport = [
-    ...BUILTIN_TRANSPORT_PROVIDERS,
-    ...[...registry.transport.values()]
-      .map((entry) => entry.descriptor)
-      .filter((descriptor) => !BUILTIN_TRANSPORT_PROVIDERS.some((b) => b.id === descriptor.id)),
-  ];
-  const stt = [
-    ...BUILTIN_STT_PROVIDERS,
-    ...[...registry.stt.values()]
-      .map((entry) => entry.descriptor)
-      .filter((descriptor) => !BUILTIN_STT_PROVIDERS.some((b) => b.id === descriptor.id)),
-  ];
-  const tts = [
-    ...BUILTIN_TTS_PROVIDERS,
-    ...[...registry.tts.values()]
-      .map((entry) => {
-        const descriptor = entry.descriptor;
-        if (!entry.clone) {
-          return descriptor;
-        }
-        return {
-          ...descriptor,
-          clone: entry.clone.capabilities,
-        };
-      })
-      .filter((descriptor) => !BUILTIN_TTS_PROVIDERS.some((b) => b.id === descriptor.id)),
-  ];
+  const cached = catalogCache.get(registry);
+  if (
+    cached &&
+    cached.transportSize === registry.transport.size &&
+    cached.sttSize === registry.stt.size &&
+    cached.ttsSize === registry.tts.size
+  ) {
+    return cached.catalog;
+  }
 
-  return deepFreeze({ transport, stt, tts });
+  const transport = [...BUILTIN_TRANSPORT_PROVIDERS];
+  for (const entry of registry.transport.values()) {
+    if (!BUILTIN_TRANSPORT_IDS.has(entry.descriptor.id)) {
+      transport.push(entry.descriptor);
+    }
+  }
+  const stt = [...BUILTIN_STT_PROVIDERS];
+  for (const entry of registry.stt.values()) {
+    if (!BUILTIN_STT_IDS.has(entry.descriptor.id)) {
+      stt.push(entry.descriptor);
+    }
+  }
+  const tts = [...BUILTIN_TTS_PROVIDERS];
+  for (const entry of registry.tts.values()) {
+    const descriptor = entry.descriptor;
+    if (BUILTIN_TTS_IDS.has(descriptor.id)) continue;
+    tts.push(entry.clone ? { ...descriptor, clone: entry.clone.capabilities } : descriptor);
+  }
+
+  const catalog = deepFreeze({ transport, stt, tts });
+  catalogCache.set(registry, {
+    transportSize: registry.transport.size,
+    sttSize: registry.stt.size,
+    ttsSize: registry.tts.size,
+    catalog,
+  });
+  return catalog;
 }
 
 export function suggestVoiceStacks(): readonly VoiceStackSuggestion[] {

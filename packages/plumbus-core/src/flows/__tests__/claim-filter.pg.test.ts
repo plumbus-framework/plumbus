@@ -167,6 +167,63 @@ describe('flow claim filter on the engine table', () => {
       }
     });
   });
+
+  it('orders fair claims by tenantRunningCounts and untenantedRunning in one SQL query keeping flow_exec_runnable_idx', async () => {
+    await withHarness(async (harness) => {
+      await harness.tenantDb.execute(sql`
+        INSERT INTO flow_executions (flow_name, domain, status, input, actor, tenant_id, created_at, updated_at)
+        SELECT 'heavy', 'lanes', 'completed', '{}'::jsonb, 'tester', 'college-' || (g % 50), now(), now()
+        FROM generate_series(1, 5000) g
+      `);
+      const a1 = await ownRow(harness.tenantDb, 'heavy', 'college-a', 50);
+      const b1 = await ownRow(harness.tenantDb, 'heavy', 'college-b', 40);
+      const u1 = await ownRow(harness.tenantDb, 'light', null, 30);
+      const c1 = await ownRow(harness.tenantDb, 'heavy', 'college-c', 20);
+      await harness.tenantDb.execute(sql`ANALYZE`);
+      const client = postgres({
+        host: harness.admin.host,
+        port: harness.admin.port,
+        database: harness.tenantName,
+        username: harness.admin.user,
+        password: harness.admin.password,
+        max: 1,
+        onnotice: () => {},
+      });
+      const queries: string[] = [];
+      const db = drizzle(client, { logger: { logQuery: (query) => queries.push(query) } });
+      try {
+        const engine = createFlowEngine({ db, registry: registry(), stepDeps });
+        const filter = {
+          untenantedFirst: true,
+          tenantRunningCounts: { 'college-a': 2, 'college-b': 1 },
+          untenantedRunning: 1,
+        };
+        // Expected fair order:
+        // 1. college-c (0 running)
+        // 2. u1 (1 running, untenantedFirst breaks tie against college-b)
+        // 3. college-b (1 running)
+        // 4. college-a (2 running)
+        const order: string[] = [];
+        for (let i = 0; i < 4; i += 1) {
+          const before = queries.length;
+          const rows = await engine.claimNext(1, filter);
+          expect(queries.length - before).toBe(1);
+          const first = rows[0];
+          expect(first).toBeDefined();
+          if (first) order.push(first.id);
+        }
+        expect(order).toEqual([c1, u1, b1, a1]);
+        const claim = queries.find((query) => query.includes('array_position'));
+        expect(claim).toBeDefined();
+        const plan = await client.unsafe(`EXPLAIN (GENERIC_PLAN) ${claim ?? ''}`);
+        expect(plan.map((row) => String(row['QUERY PLAN'])).join('\n')).toContain(
+          'flow_exec_runnable_idx',
+        );
+      } finally {
+        await client.end({ timeout: 5 });
+      }
+    });
+  });
 });
 
 describe('flow claim filter on spine hints', () => {
@@ -295,10 +352,12 @@ describe('flow claim filter on spine hints', () => {
           leaseDurationMs: 1000,
           excludeTenantRouteIds: ['college-1', 'college-2'],
           excludeDefinitionIds: ['heavy'],
+          tenantRouteRunningCounts: { 'college-3': 2, 'college-4': 1 },
         });
         const claim = queries.find((query) => query.includes('SKIP LOCKED'));
         expect(claim).toContain('tenant_route_id = ANY');
         expect(claim).toContain('definition_id = ANY');
+        expect(claim).toContain('array_position');
         const plan = await client.unsafe(`EXPLAIN (GENERIC_PLAN) ${claim ?? ''}`);
         expect(plan.map((row) => String(row['QUERY PLAN'])).join('\n')).toContain(
           'opaque_dispatch_runnable_idx',
@@ -306,6 +365,46 @@ describe('flow claim filter on spine hints', () => {
       } finally {
         await client.end({ timeout: 5 });
       }
+    });
+  });
+
+  it('orders spine fair claims across control-plane untenanted rows and tenant hints', async () => {
+    await withHarness(async (harness) => {
+      await applyDdl(harness.spineDb, flowExecutionsDdl());
+      const engine = createFlowEngine({
+        db: harness.spineDb,
+        registry: registry(),
+        stepDeps,
+        spineDispatch: {
+          db: harness.spineDb,
+          resolver: createSingleDataPlaneResolver(harness.tenantDb, {
+            coreSchema: harness.coreSchema,
+          }),
+          coreSchema: harness.coreSchema,
+          untenanted: 'control-plane',
+        },
+        flowLeaseDurationMs: 60_000,
+      });
+      const a1 = (await engine.start('heavy', {}, auth('college-a'))).id;
+      await pause();
+      const b1 = (await engine.start('heavy', {}, auth('college-b'))).id;
+      await pause();
+      const sweep = (await engine.start('light', {}, auth())).id;
+      await pause();
+      const c1 = (await engine.start('heavy', {}, auth('college-c'))).id;
+      const filter = {
+        untenantedFirst: true,
+        tenantRunningCounts: { 'college-a': 2, 'college-b': 1 },
+        untenantedRunning: 1,
+      };
+      const order: string[] = [];
+      for (let i = 0; i < 4; i += 1) {
+        const claimed = await engine.claimNext(1, filter);
+        const first = claimed[0];
+        expect(first).toBeDefined();
+        if (first) order.push(first.id);
+      }
+      expect(order).toEqual([c1, sweep, b1, a1]);
     });
   });
 });

@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { z } from '@plumbus/core/zod';
 import { PlumbusError, ErrorCode } from '@plumbus/core/errors';
 import { createJwtAdapter, signJwt } from '@plumbus/core/sdk';
 import type { AuthContext } from '@plumbus/core';
@@ -31,18 +30,17 @@ export interface VerifiedVoiceSessionToken {
 const DEFAULT_EXPIRES_IN_SECONDS = 90;
 
 export function mintVoiceSessionToken(args: MintVoiceSessionTokenArgs): string {
+  const expiresInSeconds = args.expiresInSeconds ?? DEFAULT_EXPIRES_IN_SECONDS;
   if (
-    !z
-      .number()
-      .finite()
-      .int()
-      .positive()
-      .safeParse(args.expiresInSeconds ?? DEFAULT_EXPIRES_IN_SECONDS).success
-  )
+    typeof expiresInSeconds !== 'number' ||
+    !Number.isInteger(expiresInSeconds) ||
+    expiresInSeconds <= 0
+  ) {
     throw new PlumbusError(
       ErrorCode.Validation,
       'Voice handshake token lifetime must be a finite positive number of whole seconds',
     );
+  }
   return signJwt({
     secret: args.secret,
     sub: args.auth.userId ?? 'anonymous',
@@ -50,7 +48,7 @@ export function mintVoiceSessionToken(args: MintVoiceSessionTokenArgs): string {
     scopes: args.auth.scopes,
     tenantId: args.auth.tenantId,
     issuer: args.issuer,
-    expiresIn: args.expiresInSeconds ?? DEFAULT_EXPIRES_IN_SECONDS,
+    expiresIn: expiresInSeconds,
     claims: {
       jti: randomUUID(),
       sid: args.auth.sessionId,

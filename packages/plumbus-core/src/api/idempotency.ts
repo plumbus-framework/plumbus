@@ -1,45 +1,31 @@
+import { createHash } from 'node:crypto';
 import {
+  createInMemoryIdempotencyStore,
+  DEFAULT_IN_MEMORY_IDEMPOTENCY_MAX_ENTRIES,
+  DEFAULT_IN_MEMORY_IDEMPOTENCY_TTL_MS,
   IdempotencyAbortedError,
   type IdempotencyClaimResult,
   type IdempotencyPrincipal,
   type IdempotencyRecord,
   type IdempotencyStore,
   type IdempotencyStoreOptions,
+  type InMemoryIdempotencyStoreOptions,
+  parseIdempotencyTtl,
 } from '../idempotency/index.js';
 
 export {
+  createInMemoryIdempotencyStore,
+  DEFAULT_IN_MEMORY_IDEMPOTENCY_MAX_ENTRIES,
+  DEFAULT_IN_MEMORY_IDEMPOTENCY_TTL_MS,
   IdempotencyAbortedError,
   type IdempotencyClaimResult,
   type IdempotencyPrincipal,
   type IdempotencyRecord,
   type IdempotencyStore,
   type IdempotencyStoreOptions,
+  type InMemoryIdempotencyStoreOptions,
+  parseIdempotencyTtl,
 };
-
-const TTL_MULTIPLIERS: Record<string, number> = {
-  s: 1_000,
-  m: 60_000,
-  h: 3_600_000,
-  d: 86_400_000,
-};
-
-/** Parse manifest idempotency TTL strings such as `24h` or `30m` into milliseconds. */
-export function parseIdempotencyTtl(ttl: string): number | undefined {
-  const match = /^(\d+)([smhd])$/.exec(ttl.trim());
-  if (match === null) {
-    return undefined;
-  }
-  const value = Number(match[1]);
-  const unit = match[2];
-  if (unit === undefined) {
-    return undefined;
-  }
-  const multiplier = TTL_MULTIPLIERS[unit];
-  if (multiplier === undefined) {
-    return undefined;
-  }
-  return value * multiplier;
-}
 
 export function buildIdempotencyStoreKey(
   operationId: string,
@@ -60,18 +46,10 @@ export function isAnonymousIdempotencyPrincipal(principal: IdempotencyPrincipal)
   return principal.userId === undefined && principal.tenantId === undefined;
 }
 
-type InFlightEntry = {
-  payloadHash: string;
-  principal: IdempotencyPrincipal;
-  promise: Promise<IdempotencyRecord>;
-  resolve: (record: IdempotencyRecord) => void;
-  reject: (error: Error) => void;
-};
-
 /**
  * How deep a payload may nest before fingerprinting refuses it.
  *
- * `canonicalize` recurses once per level, and a body that nests tens of thousands of levels
+ * `hashCanonical` recurses once per level, and a body that nests tens of thousands of levels
  * (JSON.parse accepts it) took the whole request handler down with a `RangeError` — an
  * unhandled 500 from a tiny payload. No real input comes close to this depth; a payload past
  * it is refused as malformed rather than hashed.
@@ -86,181 +64,100 @@ export class PayloadTooDeepError extends Error {
   }
 }
 
-function canonicalize(value: unknown, depth: number): unknown {
-  if (value === null || typeof value !== 'object') {
-    return value;
+const HASH_FLUSH_THRESHOLD = 4096;
+
+interface BufferedHasher {
+  write(chunk: string): void;
+  digest(): string;
+}
+
+function createBufferedSha256(): BufferedHasher {
+  const hash = createHash('sha256');
+  let buffer = '';
+  return {
+    write(chunk: string) {
+      buffer += chunk;
+      if (buffer.length >= HASH_FLUSH_THRESHOLD) {
+        hash.update(buffer);
+        buffer = '';
+      }
+    },
+    digest() {
+      if (buffer.length > 0) {
+        hash.update(buffer);
+        buffer = '';
+      }
+      return hash.digest('hex');
+    },
+  };
+}
+
+function hashCanonical(out: BufferedHasher, value: unknown, depth: number): void {
+  if (value === null) {
+    out.write('null');
+    return;
+  }
+  const type = typeof value;
+  if (type === 'string') {
+    out.write(JSON.stringify(value));
+    return;
+  }
+  if (type === 'number') {
+    out.write(Number.isFinite(value as number) ? String(value) : 'null');
+    return;
+  }
+  if (type === 'boolean') {
+    out.write(value ? 'true' : 'false');
+    return;
+  }
+  if (type !== 'object') {
+    out.write('null');
+    return;
   }
   if (depth >= MAX_PAYLOAD_DEPTH) {
     throw new PayloadTooDeepError();
   }
   if (Array.isArray(value)) {
-    return value.map((item) => canonicalize(item, depth + 1));
+    out.write('[');
+    for (let i = 0; i < value.length; i++) {
+      if (i > 0) out.write(',');
+      hashCanonical(out, value[i], depth + 1);
+    }
+    out.write(']');
+    return;
+  }
+  if (value instanceof Date) {
+    out.write(JSON.stringify(value.toISOString()));
+    return;
   }
   const obj = value as Record<string, unknown>;
-  const sorted = Object.keys(obj).sort();
-  const result: Record<string, unknown> = {};
-  for (const key of sorted) {
-    result[key] = canonicalize(obj[key], depth + 1);
+  const keys = Object.keys(obj);
+  if (keys.length > 1) keys.sort();
+  out.write('{');
+  let wrote = false;
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i] as string;
+    const v = obj[key];
+    // Match JSON.stringify semantics: skip undefined object properties.
+    if (v === undefined || typeof v === 'function' || typeof v === 'symbol') continue;
+    if (wrote) out.write(',');
+    wrote = true;
+    out.write(JSON.stringify(key));
+    out.write(':');
+    hashCanonical(out, v, depth + 1);
   }
-  return result;
+  out.write('}');
 }
 
 /**
- * Stable JSON serialization for idempotency payload hashing (sorted object keys).
+ * Stable SHA-256 fingerprint for idempotency payloads (sorted object keys, streamed in bounded
+ * chunks into SHA-256 with no intermediate cloned object tree or retained raw body string).
  *
  * Throws {@link PayloadTooDeepError} for a payload nested past {@link MAX_PAYLOAD_DEPTH}; a
  * route answers that as a `validation` refusal, never as an unhandled error.
  */
 export function hashPayload(payload: unknown): string {
-  return JSON.stringify(canonicalize(payload, 0));
-}
-
-function isExpired(record: IdempotencyRecord): boolean {
-  return record.expiresAt !== undefined && Date.now() > record.expiresAt;
-}
-
-function replayOrConflict(
-  record: IdempotencyRecord,
-  payloadHash: string,
-  principal: IdempotencyPrincipal,
-): IdempotencyClaimResult {
-  if (!principalsMatch(record.principal, principal)) {
-    return { status: 'conflict', reason: 'principal' };
-  }
-  if (record.payloadHash !== payloadHash) {
-    return { status: 'conflict', reason: 'payload' };
-  }
-  return { status: 'replay', record };
-}
-
-function createInFlightEntry(payloadHash: string, principal: IdempotencyPrincipal): InFlightEntry {
-  let resolve: (record: IdempotencyRecord) => void = () => {};
-  let reject: (error: Error) => void = () => {};
-  const promise = new Promise<IdempotencyRecord>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  void promise.catch(() => {
-    /* absorb early abort before a route handler attaches its own catch */
-  });
-  return { payloadHash, principal, promise, resolve, reject };
-}
-
-function pruneExpiredEntries(store: Map<string, InFlightEntry | IdempotencyRecord>): void {
-  const now = Date.now();
-  for (const [key, entry] of store) {
-    if ('result' in entry && entry.expiresAt !== undefined && now > entry.expiresAt) {
-      store.delete(key);
-    }
-  }
-}
-
-/** Evict the oldest completed records until the store holds at most `maxEntries`. */
-function evictOldestRecords(
-  store: Map<string, InFlightEntry | IdempotencyRecord>,
-  maxEntries: number,
-): void {
-  if (store.size <= maxEntries) {
-    return;
-  }
-  for (const [key, entry] of store) {
-    if (store.size <= maxEntries) {
-      return;
-    }
-    // In-flight claims are never evicted: waiters depend on them resolving.
-    if ('result' in entry) {
-      store.delete(key);
-    }
-  }
-}
-
-/** Default lifetime of a completed in-memory idempotency record (24 hours). */
-export const DEFAULT_IN_MEMORY_IDEMPOTENCY_TTL_MS = 86_400_000;
-
-/** Default maximum number of entries held by the in-memory idempotency store. */
-export const DEFAULT_IN_MEMORY_IDEMPOTENCY_MAX_ENTRIES = 10_000;
-
-export interface InMemoryIdempotencyStoreOptions {
-  /**
-   * TTL applied to completed records when the route gives none (manifest `idempotency.ttl`
-   * wins when set). Default 24h. Pass `Number.POSITIVE_INFINITY` to keep records forever.
-   */
-  defaultTtlMs?: number;
-  /**
-   * Maximum entries kept; the oldest completed records are evicted first. In-flight claims
-   * are never evicted. Default 10 000. Pass `Number.POSITIVE_INFINITY` for no bound.
-   */
-  maxEntries?: number;
-}
-
-/**
- * Process-local idempotency store for development, tests and single-instance deployments.
- * Completed records expire after the route TTL (or `defaultTtlMs`, 24h by default) and the
- * store is bounded by `maxEntries` (10 000 by default, oldest completed records evicted first).
- * A retry that reaches another process runs again. Use `createDatabaseIdempotencyStore`
- * wherever more than one process serves the routes.
- */
-export function createInMemoryIdempotencyStore(
-  storeOptions?: InMemoryIdempotencyStoreOptions,
-): IdempotencyStore {
-  const store = new Map<string, InFlightEntry | IdempotencyRecord>();
-  const defaultTtlMs = storeOptions?.defaultTtlMs ?? DEFAULT_IN_MEMORY_IDEMPOTENCY_TTL_MS;
-  const maxEntries = storeOptions?.maxEntries ?? DEFAULT_IN_MEMORY_IDEMPOTENCY_MAX_ENTRIES;
-
-  return {
-    kind: 'memory',
-    async claim(key, payloadHash, principal) {
-      const existing = store.get(key);
-      if (existing === undefined) {
-        store.set(key, createInFlightEntry(payloadHash, principal));
-        evictOldestRecords(store, maxEntries);
-        return { status: 'new' };
-      }
-
-      if ('result' in existing) {
-        if (isExpired(existing)) {
-          store.delete(key);
-          store.set(key, createInFlightEntry(payloadHash, principal));
-          return { status: 'new' };
-        }
-        return replayOrConflict(existing, payloadHash, principal);
-      }
-
-      if (!principalsMatch(existing.principal, principal)) {
-        return { status: 'conflict', reason: 'principal' };
-      }
-      if (existing.payloadHash !== payloadHash) {
-        return { status: 'conflict', reason: 'payload' };
-      }
-      return { status: 'in-flight', wait: existing.promise };
-    },
-
-    async complete(key, result, options) {
-      const existing = store.get(key);
-      if (existing === undefined || 'result' in existing) {
-        return;
-      }
-      const ttlMs = options?.ttlMs ?? defaultTtlMs;
-      const record: IdempotencyRecord = {
-        payloadHash: existing.payloadHash,
-        result,
-        principal: existing.principal,
-        expiresAt: Number.isFinite(ttlMs) ? Date.now() + ttlMs : undefined,
-      };
-      // Re-insert so Map order tracks completion time (oldest completed evicted first).
-      store.delete(key);
-      store.set(key, record);
-      existing.resolve(record);
-      pruneExpiredEntries(store);
-      evictOldestRecords(store, maxEntries);
-    },
-
-    async abort(key) {
-      const existing = store.get(key);
-      if (existing !== undefined && !('result' in existing)) {
-        existing.reject(new IdempotencyAbortedError());
-        store.delete(key);
-      }
-    },
-  };
+  const out = createBufferedSha256();
+  hashCanonical(out, payload, 0);
+  return out.digest();
 }

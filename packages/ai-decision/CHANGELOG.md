@@ -1,5 +1,11 @@
 # Changelog
 
+
+## 0.4.0-beta.2 — 2026-12-14 — main 0.3.1 merge
+
+Peer ranges unchanged. No migration.
+
+- **From main (0.3.1):** picks up validation and stability fixes merged from `main`.
 ## 0.4.0-beta.1 — 2026-10-26
 
 - **zod 4.** New `narrow(first, then)`: pipes a value `first` accepted into a narrower `then`, which zod 4's stricter `.pipe()` typing refuses directly. Core peer `>=0.9.0-beta.6 <0.10.0`.

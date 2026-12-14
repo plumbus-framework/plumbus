@@ -75,6 +75,12 @@ export interface SpineClaimOptions {
   excludeTenantRouteIds?: readonly string[];
   /** Leave hints of these definition ids (flow names) for another claim (a flow at its limit). */
   excludeDefinitionIds?: readonly string[];
+  /**
+   * Running execution counts per tenant route (fair scheduling). Hints of routes with fewer
+   * running executions are claimed first (routes absent from this map count as 0), then oldest
+   * first — in a single SQL query.
+   */
+  tenantRouteRunningCounts?: Readonly<Record<string, number>>;
 }
 
 /**
@@ -104,6 +110,13 @@ export async function claimSpineDispatch(
 ): Promise<OpaqueDispatchRecord[]> {
   const limit = options.limit ?? 50;
   const leaseDurationInterval = `${options.leaseDurationMs} milliseconds`;
+  const fairEntries = options.tenantRouteRunningCounts
+    ? Object.entries(options.tenantRouteRunningCounts).filter(([, count]) => count > 0)
+    : [];
+  const orderBy =
+    fairEntries.length > 0
+      ? sql`ORDER BY COALESCE((${sql.param(fairEntries.map(([, count]) => count))}::int[])[array_position(${sql.param(fairEntries.map(([route]) => route))}::text[], tenant_route_id)], 0) ASC, created_at ASC`
+      : sql`ORDER BY created_at`;
   const result = await db.execute(sql`
     UPDATE opaque_dispatch
     SET delivery_state = ${SpineDeliveryState.Leased},
@@ -119,7 +132,7 @@ export async function claimSpineDispatch(
         ${excluding('execution_id', options.excludeExecutionIds)}
         ${excluding('tenant_route_id', options.excludeTenantRouteIds)}
         ${excluding('definition_id', options.excludeDefinitionIds)}
-      ORDER BY created_at
+      ${orderBy}
       FOR UPDATE SKIP LOCKED
       LIMIT ${limit}
     )

@@ -34,16 +34,37 @@ export function resolveVoiceRequestCredential(
   if (headerToken) return { token: headerToken, source: 'authorization_header' };
 
   const cookieHeader = req.headers.cookie;
-  if (!cookieHeader) return { token: undefined, source: undefined };
+  if (!cookieHeader || cookieNames.length === 0) return { token: undefined, source: undefined };
 
-  for (const cookieName of cookieNames) {
+  // Parse the Cookie header once instead of re-splitting per configured cookie name.
+  const firstName = cookieNames[0];
+  if (cookieNames.length === 1 && firstName !== undefined) {
     for (const part of cookieHeader.split(';')) {
       const eq = part.indexOf('=');
       if (eq < 0) continue;
-      const key = part.slice(0, eq).trim();
-      if (key !== cookieName) continue;
+      if (part.slice(0, eq).trim() !== firstName) continue;
       return {
         token: `Bearer ${decodeURIComponent(part.slice(eq + 1).trim())}`,
+        source: 'cookie',
+      };
+    }
+    return { token: undefined, source: undefined };
+  }
+
+  const parsedCookies = new Map<string, string>();
+  for (const part of cookieHeader.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq < 0) continue;
+    const key = part.slice(0, eq).trim();
+    if (!parsedCookies.has(key)) {
+      parsedCookies.set(key, part.slice(eq + 1).trim());
+    }
+  }
+  for (const cookieName of cookieNames) {
+    const rawValue = parsedCookies.get(cookieName);
+    if (rawValue !== undefined) {
+      return {
+        token: `Bearer ${decodeURIComponent(rawValue)}`,
         source: 'cookie',
       };
     }
@@ -176,6 +197,22 @@ export function browserGuardEnabled(config: VoiceBrowserGuardConfig): boolean {
  * the request used cookie auth, logs a one-time warning. When the guard is on and
  * the request used cookie auth, (re)issues the CSRF cookie on the reply.
  */
+const normalizedOriginCache = new WeakMap<
+  VoiceBrowserGuardConfig,
+  { raw: string; origin: string | undefined }
+>();
+
+function cachedExpectedOrigin(
+  config: VoiceBrowserGuardConfig,
+  externalBaseUrl: string,
+): string | undefined {
+  const cached = normalizedOriginCache.get(config);
+  if (cached && cached.raw === externalBaseUrl) return cached.origin;
+  const origin = normalizeOrigin(externalBaseUrl);
+  normalizedOriginCache.set(config, { raw: externalBaseUrl, origin });
+  return origin;
+}
+
 export function guardVoiceBrowserRequest(
   req: FastifyRequest,
   reply: FastifyReply | undefined,
@@ -200,7 +237,9 @@ export function guardVoiceBrowserRequest(
       status: 403 as const,
       body: { error: { code: 'voice.origin_invalid', message: 'Request origin rejected' } },
     };
-    if (!originAllowed(req.headers.origin, externalBaseUrl)) return rejected;
+    const expected = cachedExpectedOrigin(config, externalBaseUrl);
+    const actual = normalizeOrigin(req.headers.origin);
+    if (!expected || !actual || expected === 'null' || expected !== actual) return rejected;
     const rawHeader = req.headers[VOICE_CSRF_HEADER_NAME];
     const header = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
     const cookie = readCookie(req, VOICE_CSRF_COOKIE_NAME);

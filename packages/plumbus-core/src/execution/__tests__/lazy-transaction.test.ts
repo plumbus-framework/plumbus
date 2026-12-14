@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { createAuditService } from '../../audit/index.js';
 import { DataPoolAcquireTimeoutError } from '../../errors/index.js';
+import { EventRegistry } from '../../events/index.js';
 import type { CapabilityContract } from '../../types/capability.js';
 import type { FlowService, TransactionScope } from '../../types/context.js';
 import { executeCapability } from '../capability-executor.js';
@@ -495,5 +496,51 @@ describe('createDeferredFlowService with acquire', () => {
     await service.start('f' as never, {});
     expect(acquire).toHaveBeenCalledOnce();
     expect(deferred).toHaveLength(1);
+  });
+});
+
+describe('lazy routeDataService allocation', () => {
+  it('avoids enumerating all entities on lazy transactions until accessed and preserves keys/in checks', async () => {
+    const { db } = fakeDb();
+    const getAllEntities = vi.fn(() => [{ name: 'Note' }, { name: 'Other' }]);
+    const getEntity = vi.fn((name: string) =>
+      name === 'Note' || name === 'Other' ? { name } : undefined,
+    );
+    const entities = {
+      getAllEntities,
+      getEntity,
+      createDataService: vi.fn(() => ({
+        Note: { findById: vi.fn(async () => null), create: vi.fn(async () => ({ id: '1' })) },
+        Other: { findById: vi.fn(async () => null), create: vi.fn(async () => ({ id: '2' })) },
+      })),
+    };
+    const runner = createTransactionRunner({
+      db: db as never,
+      entities: entities as never,
+      events: new EventRegistry(),
+      getAuth: () => ({ userId: 'u', roles: [], scopes: [], provider: 't' }),
+      getAudit: () => ({ record: vi.fn(async () => undefined) }),
+    });
+
+    // No entity accessed -> getAllEntities is never called.
+    await runner(async () => 'noop', { begin: 'lazy' });
+    expect(getAllEntities).not.toHaveBeenCalled();
+
+    // Accessing one entity checks only that entity, while `in` and `Object.keys` still work.
+    await runner(
+      async (scope) => {
+        expect('Note' in scope.data).toBe(true);
+        expect('Missing' in scope.data).toBe(false);
+        expect((scope.data as Record<string, unknown>).Missing).toBeUndefined();
+        await (
+          scope.data as Record<string, { create: (v: unknown) => Promise<unknown> }>
+        ).Note.create({
+          title: 'x',
+        });
+        expect(Object.keys(scope.data)).toEqual(['Note', 'Other']);
+      },
+      { begin: 'lazy' },
+    );
+    expect(getEntity).toHaveBeenCalledWith('Note');
   });
 });

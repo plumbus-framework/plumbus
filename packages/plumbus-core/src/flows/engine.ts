@@ -12,7 +12,7 @@ import {
   ackSpineDispatch,
   advanceExecutionWakeOnDb,
   advanceSpineDispatchNotBefore,
-  casAdvanceExecution,
+  casAdvanceExecutionWithState,
   claimSpineDispatch,
   deadLetterSpineDispatch,
   extendSpineDispatchLease,
@@ -277,6 +277,17 @@ export interface FlowClaimFilter {
   untenantedFirst?: boolean;
   /** Leave these executions unclaimed (one the caller just handed back). */
   excludeExecutions?: readonly string[];
+  /**
+   * Running execution counts per tenant for fair scheduling. Tenants with fewer running
+   * executions are claimed first (tenants absent from this map count as 0), breaking ties by
+   * `untenantedFirst` and then `created_at` — in a single SQL query.
+   */
+  tenantRunningCounts?: Readonly<Record<string, number>>;
+  /**
+   * Running execution count for untenanted flows (paired with `tenantRunningCounts`).
+   * Defaults to `0` when omitted.
+   */
+  untenantedRunning?: number;
 }
 
 /** What a caller is doing to a flow execution through `ctx.flows`. */
@@ -515,6 +526,24 @@ export function createFlowEngine(config: FlowEngineConfig) {
     string,
     { flowDefinitionId: string; definitionVersion: string; definitionDigest?: string }
   >();
+  /** Last `currentStep` written by `guardedUpdate` for an execution (avoids a SELECT in `syncSpineAfterRun`). */
+  const lastWrittenStep = new Map<string, string | null>();
+  const MAX_EXECUTION_CACHE_ENTRIES = 10_000;
+
+  function setBounded<V>(map: Map<string, V>, key: string, value: V): void {
+    if (map.size >= MAX_EXECUTION_CACHE_ENTRIES && !map.has(key)) {
+      const oldest = map.keys().next().value;
+      if (oldest !== undefined) map.delete(oldest);
+    }
+    map.set(key, value);
+  }
+
+  function evictExecutionMetadata(executionId: string): void {
+    executionStores.delete(executionId);
+    executionRoutes.delete(executionId);
+    executionPins.delete(executionId);
+    lastWrittenStep.delete(executionId);
+  }
   /** Claim tokens this engine holds, by execution id. */
   const claims = new Map<string, string>();
   const definitionUnavailableRetryMs = config.definitionUnavailableRetryMs ?? 60_000;
@@ -578,27 +607,33 @@ export function createFlowEngine(config: FlowEngineConfig) {
         FlowDefinitionUnavailableReason.FlowNotRegistered,
       );
     }
+    if (!compiledRegistry) return authoring;
     const pin = executionPins.get(executionId);
-    if (compiledRegistry && pin) {
-      const compiled = compiledRegistry.get(pin.flowDefinitionId, pin.definitionVersion);
-      if (!compiled) {
-        throw new FlowDefinitionUnavailableError(
-          executionId,
-          flowName,
-          FlowDefinitionUnavailableReason.CompiledVersionMissing,
-          { definitionVersion: pin.definitionVersion },
-        );
-      }
-      if (pin.definitionDigest && compiled.definitionDigest !== pin.definitionDigest) {
-        throw new FlowDefinitionUnavailableError(
-          executionId,
-          flowName,
-          FlowDefinitionUnavailableReason.CompiledDigestMismatch,
-          { definitionVersion: pin.definitionVersion },
-        );
-      }
+    if (!pin) {
+      throw new PlumbusError(
+        ErrorCode.NotFound,
+        `Flow "${flowName}" has no pinned compiled definition`,
+        { reason: 'compiled-definition-missing', executionId },
+      );
     }
-    return resolveExecutionFlow(executionId, flowName);
+    const compiled = compiledRegistry.get(pin.flowDefinitionId, pin.definitionVersion);
+    if (!compiled) {
+      throw new FlowDefinitionUnavailableError(
+        executionId,
+        flowName,
+        FlowDefinitionUnavailableReason.CompiledVersionMissing,
+        { definitionVersion: pin.definitionVersion },
+      );
+    }
+    if (pin.definitionDigest && compiled.definitionDigest !== pin.definitionDigest) {
+      throw new FlowDefinitionUnavailableError(
+        executionId,
+        flowName,
+        FlowDefinitionUnavailableReason.CompiledDigestMismatch,
+        { definitionVersion: pin.definitionVersion },
+      );
+    }
+    return hydrateCompiledFlow(compiled, authoring);
   }
 
   /** The claim a step (and its heartbeat) runs under; every guarded write is fenced by it. */
@@ -607,7 +642,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
   function restorePinFromRow(row: FlowExecutionRow): void {
     if (executionPins.has(row.id)) return;
     if (!row.definitionVersion) return;
-    executionPins.set(row.id, {
+    setBounded(executionPins, row.id, {
       flowDefinitionId: flowDefinitionId({ domain: row.domain, name: row.flowName }),
       definitionVersion: row.definitionVersion,
       definitionDigest: row.definitionDigest ?? undefined,
@@ -679,7 +714,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
       let tenantRouteId = executionRoutes.get(executionId);
       if (!tenantRouteId && !executionStores.has(executionId)) {
         tenantRouteId = await findSpineDispatchTenantRoute(spineDispatch.db, executionId);
-        if (tenantRouteId) executionRoutes.set(executionId, tenantRouteId);
+        if (tenantRouteId) setBounded(executionRoutes, executionId, tenantRouteId);
       }
       if (tenantRouteId) {
         lease = await acquireDataPlane(spineDispatch.resolver, tenantRouteId, {
@@ -699,7 +734,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
     if (!lease) return work(executionStores.get(executionId) ?? db);
     // Held for the whole operation, so the plane cannot be closed under it.
     try {
-      executionStores.set(executionId, lease.handle.db);
+      setBounded(executionStores, executionId, lease.handle.db);
       return await work(lease.handle.db);
     } finally {
       lease.release();
@@ -718,7 +753,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
     const lease = await acquireDataPlane(spineDispatch.resolver, tenantRouteId, {
       purpose: 'background',
     });
-    executionStores.set(executionId, lease.handle.db);
+    setBounded(executionStores, executionId, lease.handle.db);
     return lease;
   }
 
@@ -1031,13 +1066,13 @@ export function createFlowEngine(config: FlowEngineConfig) {
     placement: { store: PostgresJsDatabase; auth: AuthContext },
   ): Promise<void> {
     if (spineDispatch) {
-      executionStores.set(pending.id, placement.store);
+      setBounded(executionStores, pending.id, placement.store);
       // A tenant's execution lives on the plane its tenant resolves to (as `start` places it).
       if (placement.auth.tenantId && placement.store !== spineDispatch.db) {
-        executionRoutes.set(pending.id, placement.auth.tenantId);
+        setBounded(executionRoutes, pending.id, placement.auth.tenantId);
       }
     }
-    if (pending.pin) executionPins.set(pending.id, pending.pin);
+    if (pending.pin) setBounded(executionPins, pending.id, pending.pin);
 
     if (audit) {
       await audit.record(`flow.started.${pending.flowName}`, {
@@ -1119,7 +1154,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
       if (opts?.executionId && isUniqueViolation(error)) {
         const existing = await loadRow(store, opts.executionId);
         if (existing && existing.flowName === flowName) {
-          if (spineDispatch) executionStores.set(existing.id, store);
+          if (spineDispatch) setBounded(executionStores, existing.id, store);
           return { id: existing.id, flowName, status: existing.status };
         }
       }
@@ -1153,6 +1188,9 @@ export function createFlowEngine(config: FlowEngineConfig) {
       excludeExecutionIds: [...skippedExecutionIds(), ...(filter?.excludeExecutions ?? [])],
       ...(filter?.excludeTenants ? { excludeTenantRouteIds: filter.excludeTenants } : {}),
       ...(filter?.excludeFlows ? { excludeDefinitionIds: filter.excludeFlows } : {}),
+      ...(filter?.tenantRunningCounts
+        ? { tenantRouteRunningCounts: filter.tenantRunningCounts }
+        : {}),
     });
     const leaseDurationInterval = `${leaseDurationMs} milliseconds`;
     const rows: FlowExecutionRow[] = [];
@@ -1240,8 +1278,8 @@ export function createFlowEngine(config: FlowEngineConfig) {
           }
           continue;
         }
-        executionStores.set(hint.executionId, handle.db);
-        executionRoutes.set(hint.executionId, hint.tenantRouteId);
+        setBounded(executionStores, hint.executionId, handle.db);
+        setBounded(executionRoutes, hint.executionId, hint.tenantRouteId);
         claimedHints.set(hint.executionId, hint);
         claims.set(hint.executionId, token);
         rows.push({
@@ -1295,12 +1333,36 @@ export function createFlowEngine(config: FlowEngineConfig) {
       // before spine dispatch.
       const takeHints = filter?.tenancy !== 'untenanted';
       const takeOwn = untenantedOnControlPlane;
-      const fromOwn = async (budget: number): Promise<FlowExecutionRow[]> => {
+      const fromOwn = async (
+        budget: number,
+        ownFilter: FlowClaimFilter | undefined = filter,
+      ): Promise<FlowExecutionRow[]> => {
         if (!takeOwn || budget <= 0) return [];
-        const rows = await claimNextFromOwnDb(budget, filter);
-        for (const row of rows) executionStores.set(row.id, spineDispatch.db);
+        const rows = await claimNextFromOwnDb(budget, ownFilter);
+        for (const row of rows) setBounded(executionStores, row.id, spineDispatch.db);
         return rows;
       };
+      const untenantedRunning = filter?.untenantedRunning ?? 0;
+      if (untenantedRunning > 0 && takeHints && takeOwn && filter?.tenancy !== 'tenanted') {
+        // Tenants with fewer running executions than `untenantedRunning` go before untenanted
+        // control-plane flows; untenanted flows then go before tenants at or above that level.
+        const atOrAboveUntenanted: string[] = [];
+        if (filter?.tenantRunningCounts) {
+          for (const [tenant, count] of Object.entries(filter.tenantRunningCounts)) {
+            if (count >= untenantedRunning) atOrAboveUntenanted.push(tenant);
+          }
+        }
+        const underTenants = await claimNextFromSpine(limit, {
+          ...filter,
+          excludeTenants: [...(filter?.excludeTenants ?? []), ...atOrAboveUntenanted],
+        });
+        if (underTenants.length >= limit) return underTenants;
+        const ownRows = await fromOwn(limit - underTenants.length, filter);
+        const soFar = [...underTenants, ...ownRows];
+        if (soFar.length >= limit || atOrAboveUntenanted.length === 0) return soFar;
+        const rest = await claimNextFromSpine(limit - soFar.length, filter);
+        return [...soFar, ...rest];
+      }
       if (filter?.untenantedFirst) {
         const first = await fromOwn(limit);
         const rest = takeHints ? await claimNextFromSpine(limit - first.length, filter) : [];
@@ -1310,17 +1372,31 @@ export function createFlowEngine(config: FlowEngineConfig) {
       // Then what budget is left on the spine's own table.
       return [...fromSpine, ...(await fromOwn(limit - fromSpine.length))];
     }
-    if (filter?.untenantedFirst && filter.tenancy === undefined) {
-      // Two passes keep each one on the created_at order its partial index serves.
-      const first = await claimNextFromOwnDb(limit, { ...filter, tenancy: 'untenanted' });
-      if (first.length >= limit) return first;
-      const rest = await claimNextFromOwnDb(limit - first.length, {
-        ...filter,
-        tenancy: 'tenanted',
-      });
-      return [...first, ...rest];
-    }
     return claimNextFromOwnDb(limit, filter);
+  }
+
+  /** The claim filter's ORDER BY clause on the engine's own `flow_executions`. */
+  function ownClaimOrderBy(filter: FlowClaimFilter | undefined) {
+    const fairEntries = filter?.tenantRunningCounts
+      ? Object.entries(filter.tenantRunningCounts).filter(([, count]) => count > 0)
+      : [];
+    const untenantedRunning = filter?.untenantedRunning ?? 0;
+    const tieBreaker =
+      filter?.untenantedFirst && filter.tenancy === undefined
+        ? sql`(tenant_id IS NOT NULL) ASC, `
+        : sql``;
+    if (fairEntries.length > 0) {
+      const tenants = fairEntries.map(([tenant]) => tenant);
+      const counts = fairEntries.map(([, count]) => count);
+      return sql`ORDER BY CASE WHEN tenant_id IS NULL THEN ${untenantedRunning} ELSE COALESCE((${sql.param(counts)}::int[])[array_position(${sql.param(tenants)}::text[], tenant_id)], 0) END ASC, ${tieBreaker}created_at ASC`;
+    }
+    if (untenantedRunning > 0) {
+      return sql`ORDER BY CASE WHEN tenant_id IS NULL THEN ${untenantedRunning} ELSE 0 END ASC, ${tieBreaker}created_at ASC`;
+    }
+    if (filter?.untenantedFirst && filter.tenancy === undefined) {
+      return sql`ORDER BY (tenant_id IS NOT NULL) ASC, created_at ASC`;
+    }
+    return sql`ORDER BY created_at`;
   }
 
   /** The claim filter's conditions on the engine's own `flow_executions`. */
@@ -1357,26 +1433,33 @@ export function createFlowEngine(config: FlowEngineConfig) {
     const skipped = [...skippedExecutionIds(), ...(filter?.excludeExecutions ?? [])];
 
     const result = await db.execute<Record<string, unknown>>(sql`
-      UPDATE flow_executions
+      WITH picked AS (
+        SELECT id, status AS prev_status, lease_owner AS prev_owner
+        FROM flow_executions
+        WHERE ${RUNNABLE_CLAIM_PREDICATE}
+        ${skipped.length > 0 ? sql`AND NOT (id::text = ANY(${sql.param(skipped)}::text[]))` : sql``}
+        ${ownClaimConditions(filter)}
+        ${ownClaimOrderBy(filter)}
+        FOR UPDATE SKIP LOCKED
+        LIMIT ${limit}
+      )
+      UPDATE flow_executions f
       SET status = ${FlowStatus.Running},
           lease_owner = ${workerId},
           lease_token = gen_random_uuid(),
           lease_expires_at = now() + ${leaseDurationInterval}::interval,
           updated_at = now()
-      WHERE id IN (
-        SELECT id
-        FROM flow_executions
-        WHERE ${RUNNABLE_CLAIM_PREDICATE}
-        ${skipped.length > 0 ? sql`AND NOT (id::text = ANY(${sql.param(skipped)}::text[]))` : sql``}
-        ${ownClaimConditions(filter)}
-        ORDER BY created_at
-        FOR UPDATE SKIP LOCKED
-        LIMIT ${limit}
-      )
-      RETURNING *, lease_token AS "leaseToken", flow_name AS "flowName", current_step AS "currentStep", lease_owner AS "leaseOwner"
+      FROM picked
+      WHERE f.id = picked.id
+      RETURNING f.*, f.lease_token AS "leaseToken", f.flow_name AS "flowName",
+                f.current_step AS "currentStep", f.lease_owner AS "leaseOwner",
+                picked.prev_status AS "__prevStatus", picked.prev_owner AS "__prevOwner"
     `);
 
-    const rows = result as unknown as FlowExecutionRow[];
+    const rawRows = result as unknown as Array<
+      FlowExecutionRow & { __prevStatus?: unknown; __prevOwner?: unknown }
+    >;
+    const rows = rawRows as FlowExecutionRow[];
     if (claimsSuspended || claimsPaused) {
       // Shutdown began while the claim was in flight: do not run these rows. Nothing ran
       // under their leases, so hand them back for another worker to claim at once.
@@ -1385,25 +1468,47 @@ export function createFlowEngine(config: FlowEngineConfig) {
       );
       return [];
     }
-    for (const row of rows) {
+    const auditEntries: Array<{ eventType: string; metadata: Record<string, unknown> }> = [];
+    for (const row of rawRows) {
+      const hasPrev = '__prevStatus' in row;
+      const prevStatus = hasPrev ? row.__prevStatus : row.status;
+      const prevOwner = hasPrev ? row.__prevOwner : row.leaseOwner;
+      if (hasPrev) {
+        delete row.__prevStatus;
+        delete row.__prevOwner;
+      }
       if (row.leaseToken) claims.set(row.id, row.leaseToken);
       if (audit) {
-        const wasExpired = row.status === FlowStatus.Running;
-        if (wasExpired) {
-          await audit.record('flow.lease.expired', {
+        if (prevStatus === FlowStatus.Running) {
+          auditEntries.push({
+            eventType: 'flow.lease.expired',
+            metadata: {
+              executionId: row.id,
+              flowName: row.flowName,
+              workerId,
+              previousOwner: prevOwner,
+              step: row.currentStep,
+            },
+          });
+        }
+        auditEntries.push({
+          eventType: 'flow.lease.claimed',
+          metadata: {
             executionId: row.id,
             flowName: row.flowName,
             workerId,
-            previousOwner: row.leaseOwner,
             step: row.currentStep,
-          });
-        }
-        await audit.record('flow.lease.claimed', {
-          executionId: row.id,
-          flowName: row.flowName,
-          workerId,
-          step: row.currentStep,
+          },
         });
+      }
+    }
+    if (audit && auditEntries.length > 0) {
+      if (audit.recordMany) {
+        await audit.recordMany(auditEntries);
+      } else {
+        for (const entry of auditEntries) {
+          await audit.record(entry.eventType, entry.metadata);
+        }
       }
     }
 
@@ -1589,6 +1694,9 @@ export function createFlowEngine(config: FlowEngineConfig) {
       throw error;
     }
     await syncSpineAfterRun(executionId, result, token);
+    if (isTerminal(result.status as FlowStatus)) {
+      evictExecutionMetadata(executionId);
+    }
     return result;
   }
 
@@ -1616,8 +1724,32 @@ export function createFlowEngine(config: FlowEngineConfig) {
       return { id: row.id, flowName: row.flowName, status: row.status };
     }
 
-    // Ownership probe: fails with LeaseLostError unless this claim still owns the row.
-    await guardedUpdate(executionId, {});
+    // Ownership check: the row was just loaded above. When it already proves unexpired
+    // ownership by this worker + lease token (with a >1s safety margin), skip the redundant
+    // no-op `UPDATE flow_executions SET updated_at = ...` WAL write; the step's final
+    // `guardedUpdate` still fences every write in SQL. Fall back to the DB probe when the
+    // lease is near expiry or the row lacks lease metadata (e.g. unit-test mocks).
+    const ownsUnexpiredRow =
+      row.status === FlowStatus.Running &&
+      row.leaseOwner === workerId &&
+      token !== undefined &&
+      row.leaseToken === token &&
+      row.leaseExpiresAt instanceof Date &&
+      row.leaseExpiresAt.getTime() > Date.now() + 1_000;
+    if (!ownsUnexpiredRow) {
+      if (
+        row.status === FlowStatus.Running &&
+        row.leaseToken != null &&
+        (row.leaseToken !== token || (row.leaseOwner != null && row.leaseOwner !== workerId))
+      ) {
+        forgetClaim(executionId, token);
+        throw new LeaseLostError('Flow ownership lost before step execution', {
+          executionId,
+          workerId,
+        });
+      }
+      await guardedUpdate(executionId, {});
+    }
 
     restorePinFromRow(row);
     const flow = resolveRunnableFlow(executionId, row.flowName);
@@ -1652,7 +1784,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
       return { id: executionId, flowName: row.flowName, status: FlowStatus.Completed };
     }
 
-    const step = flow.steps.find((s) => s.name === currentStepName);
+    const step = getStepByName(flow.steps, currentStepName);
     if (!step && !compiledRegistry) {
       // A live definition without this step is another release's: a step a newer release
       // added, or one an older release still has. A pinned compiled definition cannot drift,
@@ -1708,18 +1840,26 @@ export function createFlowEngine(config: FlowEngineConfig) {
       );
       return { id: executionId, flowName: row.flowName, status: FlowStatus.Failed };
     }
+    const stepTraceparent = validatedTraceparent(row.traceparent);
     ctx =
       config.createContext?.(flowAuth, {
         correlationId: row.correlationId ?? executionId,
         flowId: executionId,
-        traceparent: validatedTraceparent(row.traceparent),
+        traceparent: stepTraceparent,
       }) ?? ctx;
-    ctx = {
-      ...ctx,
-      __runtime: { ...ctx.__runtime, traceparent: validatedTraceparent(row.traceparent) },
-    };
+    if (ctx.__runtime?.traceparent !== stepTraceparent) {
+      ctx = {
+        ...ctx,
+        __runtime: { ...ctx.__runtime, traceparent: stepTraceparent },
+      };
+    }
     const flowData = config.createDataService ? config.createDataService(flowAuth) : ctx.data;
-    const flowEvents = createEventService ? createEventService(flowAuth) : ctx.events;
+    const flowEvents =
+      config.createContext && ctx.events
+        ? ctx.events
+        : createEventService
+          ? createEventService(flowAuth)
+          : ctx.events;
 
     // Create a heartbeat function for manual use by step handlers
     const heartbeatFn = async (): Promise<void> => {
@@ -1934,10 +2074,13 @@ export function createFlowEngine(config: FlowEngineConfig) {
       const historyEntry = buildHistoryEntry(currentStepName, result, startedAt, completedAt);
       const history = Array.isArray(row.stepHistory) ? (row.stepHistory as StepHistoryEntry[]) : [];
       history.push(historyEntry);
-      const nextState = mergeExecutionState(row.state, result.data);
+      const { state: nextState, changed: stateChanged } = mergeExecutionStateTracked(
+        row.state,
+        result.data,
+      );
       // Only the columns the step changed: `state` is left out when the step did not change
       // it (PostgreSQL then keeps its stored value as it is), the history when it added none.
-      const stateWrite = isDeepStrictEqual(nextState, row.state) ? {} : { state: nextState };
+      const stateWrite = stateChanged ? { state: nextState } : {};
 
       if (audit) {
         await audit.record(`flow.step.${result.status}.${currentStepName}`, {
@@ -2370,7 +2513,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
     executionId: string,
     auth: AuthContext,
   ): Promise<FlowWakeResult> {
-    const wellFormed = z.string().guid().safeParse(executionId).success;
+    const wellFormed = EXECUTION_ID_GUID_SCHEMA.safeParse(executionId).success;
     const recordedId = wellFormed ? executionId : MALFORMED_EXECUTION_ID;
     if (!store) {
       await denyWake(recordedId, auth, 'untenanted-flow-wake');
@@ -2409,8 +2552,8 @@ export function createFlowEngine(config: FlowEngineConfig) {
     const scheduledFor = row.wakeAt;
 
     if (spineDispatch) {
-      executionStores.set(executionId, store);
-      if (auth.tenantId) executionRoutes.set(executionId, auth.tenantId);
+      setBounded(executionStores, executionId, store);
+      if (auth.tenantId) setBounded(executionRoutes, executionId, auth.tenantId);
     }
     // Placed as `start` places it: under spine dispatch a tenant's execution has a durable
     // acceptance and is claimed only through its spine hint, whichever handle the resolver
@@ -3025,6 +3168,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
         error: error instanceof Error ? error.message : 'Runner failed',
       });
     }
+    evictExecutionMetadata(executionId);
     return true;
   }
 
@@ -3111,6 +3255,9 @@ export function createFlowEngine(config: FlowEngineConfig) {
         executionId: id,
         workerId,
       });
+    }
+    if (spineDispatch && updates.currentStep !== undefined) {
+      setBounded(lastWrittenStep, id, updates.currentStep);
     }
     if (updates.leaseToken === null) dropLocalClaim(id, claim.token);
     return true;
@@ -3260,19 +3407,26 @@ export function createFlowEngine(config: FlowEngineConfig) {
         scheduledRetries.delete(executionId);
       }
     }
-    const flowRow = (
-      await tenantDb
-        .select({ currentStep: flowExecutionsTable.currentStep })
-        .from(flowExecutionsTable)
-        .where(eq(flowExecutionsTable.id, executionId))
-        .limit(1)
-    )[0];
-    const nextStepId = flowRow?.currentStep ?? hint.stepId;
+    let nextStepValue: string | null | undefined;
+    if (lastWrittenStep.has(executionId)) {
+      nextStepValue = lastWrittenStep.get(executionId);
+      lastWrittenStep.delete(executionId);
+    } else {
+      const flowRow = (
+        await tenantDb
+          .select({ currentStep: flowExecutionsTable.currentStep })
+          .from(flowExecutionsTable)
+          .where(eq(flowExecutionsTable.id, executionId))
+          .limit(1)
+      )[0];
+      nextStepValue = flowRow?.currentStep;
+    }
+    const nextStepId = nextStepValue ?? hint.stepId;
     const terminal =
       result.status === FlowStatus.Completed ||
       result.status === FlowStatus.Failed ||
       result.status === FlowStatus.Cancelled;
-    const cas = await casAdvanceExecution(
+    const cas = await casAdvanceExecutionWithState(
       tenantDb,
       {
         executionId,
@@ -3294,10 +3448,10 @@ export function createFlowEngine(config: FlowEngineConfig) {
     );
     await dropSpineHint(tenantDb, hint.dispatchId);
     claimedHints.delete(executionId);
-    if (cas !== 'ok' || terminal) return;
-    const advanced = await loadExecutionState(tenantDb, executionId, durableSchema);
-    if (!advanced || advanced.terminal || !flowRow?.currentStep) return;
-    const nextStep = flowRow.currentStep;
+    if (cas.status !== 'ok' || terminal) return;
+    const advanced = cas.execution;
+    if (advanced.terminal || !nextStepValue) return;
+    const nextStep = nextStepValue;
     const outbox = await insertDispatchOutbox(tenantDb, advanced, nextStep, nowIso, durableSchema);
     // The worker that ran this step drains the next one without claiming again, so the hint
     // for it is born under this worker's lease; a worker that dies mid-drain lets it lapse
@@ -3414,9 +3568,23 @@ function wrapAiWithDefaultSignal(ai: AIService, defaultSignal: AbortSignal): AIS
   };
 }
 
+const EXECUTION_ID_GUID_SCHEMA = z.string().guid();
+
 function mergeExecutionState(currentState: unknown, stepData: unknown): unknown {
+  return mergeExecutionStateTracked(currentState, stepData).state;
+}
+
+/**
+ * Merges `stepData` onto `currentState` while tracking whether anything actually changed,
+ * comparing only the keys present in `stepData` instead of deep-comparing all unchanged keys
+ * in `currentState` (avoids O(K^2) diffing across K-step flows).
+ */
+function mergeExecutionStateTracked(
+  currentState: unknown,
+  stepData: unknown,
+): { state: unknown; changed: boolean } {
   if (stepData === undefined) {
-    return currentState;
+    return { state: currentState, changed: false };
   }
 
   if (
@@ -3427,13 +3595,21 @@ function mergeExecutionState(currentState: unknown, stepData: unknown): unknown 
     typeof stepData === 'object' &&
     !Array.isArray(stepData)
   ) {
-    return {
-      ...(currentState as Record<string, unknown>),
-      ...(stepData as Record<string, unknown>),
-    };
+    const cur = currentState as Record<string, unknown>;
+    const patch = stepData as Record<string, unknown>;
+    let changed = false;
+    for (const key in patch) {
+      if (!Object.hasOwn(patch, key)) continue;
+      if (!Object.hasOwn(cur, key) || !isDeepStrictEqual(cur[key], patch[key])) {
+        changed = true;
+        break;
+      }
+    }
+    if (!changed) return { state: currentState, changed: false };
+    return { state: { ...cur, ...patch }, changed: true };
   }
 
-  return stepData;
+  return { state: stepData, changed: !isDeepStrictEqual(stepData, currentState) };
 }
 
 /**
@@ -3476,21 +3652,45 @@ function collectBranchNames(steps: FlowStep[]): Set<string> {
   return branches;
 }
 
+interface StepIndex {
+  byName: Map<string, FlowStep>;
+  nextStep: Map<string, string | undefined>;
+}
+
+const stepIndexCache = new WeakMap<FlowStep[], StepIndex>();
+
+function getStepIndex(steps: FlowStep[]): StepIndex {
+  const cached = stepIndexCache.get(steps);
+  if (cached) return cached;
+  const branches = collectBranchNames(steps);
+  const byName = new Map<string, FlowStep>();
+  const nextStep = new Map<string, string | undefined>();
+  for (let i = 0; i < steps.length; i += 1) {
+    const step = steps[i];
+    if (!step) continue;
+    byName.set(step.name, step);
+    let nextIdx = i + 1;
+    while (nextIdx < steps.length && branches.has(steps[nextIdx]?.name ?? '')) {
+      nextIdx += 1;
+    }
+    nextStep.set(step.name, nextIdx < steps.length ? steps[nextIdx]?.name : undefined);
+  }
+  const index: StepIndex = { byName, nextStep };
+  stepIndexCache.set(steps, index);
+  return index;
+}
+
+function getStepByName(steps: FlowStep[], name: string): FlowStep | undefined {
+  return getStepIndex(steps).byName.get(name);
+}
+
 /**
  * Get the next step name in a linear flow sequence.
  * Returns undefined if we're at the last step.
  * Skips branch steps that belong to parallel steps.
  */
 function getNextStepName(steps: FlowStep[], currentStepName: string): string | undefined {
-  const branchNames = collectBranchNames(steps);
-  let idx = steps.findIndex((s) => s.name === currentStepName);
-  if (idx === -1 || idx >= steps.length - 1) return undefined;
-  idx++;
-  while (idx < steps.length && branchNames.has(steps[idx]?.name ?? '')) {
-    idx++;
-  }
-  if (idx >= steps.length) return undefined;
-  return steps[idx]?.name;
+  return getStepIndex(steps).nextStep.get(currentStepName);
 }
 
 /**

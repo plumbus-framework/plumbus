@@ -189,11 +189,22 @@ export function createApprovalService(config: ApprovalServiceConfig): ApprovalSe
         now: now.toISOString(),
       }),
     );
+    const contestedIds: string[] = [];
+    for (const row of due) {
+      if (!changed.has(row.approvalRequestId)) contestedIds.push(row.approvalRequestId);
+    }
+    let contestedById: Map<string, ApprovalRequestRecord> | undefined;
+    if (contestedIds.length > 0 && store.getRequests) {
+      const latest = await store.getRequests(contestedIds);
+      contestedById = new Map(latest.map((r) => [r.approvalRequestId, r]));
+    }
     const settled: ApprovalRequestRecord[] = [];
     for (const row of rows) {
       if (!isDue(row, now)) settled.push(row);
       else if (changed.has(row.approvalRequestId)) settled.push(expiredCopy(row, now));
-      else settled.push(await settledByAnotherWriter(row, now));
+      else if (contestedById) {
+        settled.push(contestedById.get(row.approvalRequestId) ?? expiredCopy(row, now));
+      } else settled.push(await settledByAnotherWriter(row, now));
     }
     return settled;
   }
@@ -208,9 +219,20 @@ export function createApprovalService(config: ApprovalServiceConfig): ApprovalSe
     binding: ApprovalBinding,
     now: Date,
   ): Promise<ApprovalRequestRecord[]> {
+    const subject = subjectOf(binding);
+    if (store.invalidateConflictingRequests) {
+      return store.invalidateConflictingRequests({
+        tenantId: subject.tenantId,
+        executionId: subject.executionId,
+        capabilityId: binding.capabilityId,
+        definitionVersion: binding.definitionVersion,
+        inputDigest: binding.inputDigest,
+        now: now.toISOString(),
+      });
+    }
     const invalidated: ApprovalRequestRecord[] = [];
     const live = await findRequests({
-      ...subjectOf(binding),
+      ...subject,
       capabilityId: binding.capabilityId,
       states: LIVE_STATES,
     });
@@ -359,20 +381,31 @@ export function createApprovalService(config: ApprovalServiceConfig): ApprovalSe
 
     async findMatchingApproval(binding) {
       const now = binding.now ?? nowFn();
-      // Rejected, cancelled and invalidated requests never satisfy a gate; a pending one only
-      // matters once it has expired.
-      const rows = await findRequests({
-        ...subjectOf(binding),
+      const subject = subjectOf(binding);
+      // Query live states first so Postgres uses the partial `approval_request_live_idx`
+      // without scanning unbounded historical `expired` rows on every gate check.
+      const liveRows = await findRequests({
+        ...subject,
         capabilityId: binding.capabilityId,
         definitionVersion: binding.definitionVersion,
         inputDigest: binding.inputDigest,
-        states: [...LIVE_STATES, ApprovalRequestState.Expired],
+        states: LIVE_STATES,
       });
-      const current = await expireDue(rows, now);
-      return (
+      const current = await expireDue(liveRows, now);
+      const matched =
         current.find((row) => row.state === ApprovalRequestState.Approved) ??
-        current.find((row) => row.state === ApprovalRequestState.Expired)
-      );
+        current.find((row) => row.state === ApprovalRequestState.Expired);
+      if (matched) return matched;
+      // Fallback: check whether an already-expired matching approval exists (bounded to 1 row).
+      const [latestExpired] = await findRequests({
+        ...subject,
+        capabilityId: binding.capabilityId,
+        definitionVersion: binding.definitionVersion,
+        inputDigest: binding.inputDigest,
+        states: [ApprovalRequestState.Expired],
+        limit: 1,
+      });
+      return latestExpired;
     },
 
     async findConflictingApproval(binding) {

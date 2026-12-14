@@ -249,8 +249,8 @@ function override(
       // constraints a property gets from both sides; `allOf` keeps both, as zod 3 did.
       replaceWith(json, {
         allOf: [
-          zodToJsonSchemaObject(def.left as z.core.$ZodType, target),
-          zodToJsonSchemaObject(def.right as z.core.$ZodType, target),
+          zodToRawJsonSchemaObject(def.left as z.core.$ZodType, target),
+          zodToRawJsonSchemaObject(def.right as z.core.$ZodType, target),
         ],
       });
       return;
@@ -270,7 +270,7 @@ function override(
       // `additionalItems`), which the OpenAPI 3.1 conversion turns into `prefixItems`; zod 4's
       // OpenAPI 3.0 output merges them into one `items: { anyOf }` and loses the positions.
       const items = ((def.items as unknown[]) ?? []).map((item) =>
-        zodToJsonSchemaObject(item as z.core.$ZodType, target),
+        zodToRawJsonSchemaObject(item as z.core.$ZodType, target),
       );
       const rest = def.rest as z.core.$ZodType | null | undefined;
       replaceWith(json, {
@@ -278,7 +278,7 @@ function override(
         minItems: items.length,
         ...(rest ? {} : { maxItems: items.length }),
         items,
-        ...(rest ? { additionalItems: zodToJsonSchemaObject(rest, target) } : {}),
+        ...(rest ? { additionalItems: zodToRawJsonSchemaObject(rest, target) } : {}),
       });
       return;
     }
@@ -428,12 +428,11 @@ function normalize(node: unknown, target: JsonSchemaTarget): unknown {
   return ordered(out);
 }
 
-/** A Zod schema as JSON Schema (draft-07 or OpenAPI 3.0), shaped as described above. */
-export function zodToJsonSchemaObject(
+function zodToRawJsonSchemaObject(
   schema: z.core.$ZodType,
-  target: JsonSchemaTarget = 'draft-07',
+  target: JsonSchemaTarget,
 ): JsonSchemaObject {
-  const raw = z.toJSONSchema(schema, {
+  return z.toJSONSchema(schema, {
     target,
     io: 'input',
     reused: 'inline',
@@ -441,6 +440,13 @@ export function zodToJsonSchemaObject(
     unrepresentable: unrepresentable as never,
     override: ((ctx: { zodSchema: unknown; jsonSchema: JsonSchemaObject }) =>
       override(target, ctx)) as never,
-  });
-  return normalize(raw, target) as JsonSchemaObject;
+  }) as JsonSchemaObject;
+}
+
+/** A Zod schema as JSON Schema (draft-07 or OpenAPI 3.0), shaped as described above. */
+export function zodToJsonSchemaObject(
+  schema: z.core.$ZodType,
+  target: JsonSchemaTarget = 'draft-07',
+): JsonSchemaObject {
+  return normalize(zodToRawJsonSchemaObject(schema, target), target) as JsonSchemaObject;
 }

@@ -51,18 +51,25 @@ export async function maybeSummarize(
   opts?: Partial<ChatHistorySummarizeConfig>,
   sessionStore?: ChatSessionStore,
   conversation?:
-    | { conversationLocale?: string; windowTurns?: number; signal?: AbortSignal }
+    | {
+        conversationLocale?: string;
+        windowTurns?: number;
+        signal?: AbortSignal;
+        totalTurns?: number;
+      }
     | AbortSignal,
 ): Promise<{ summary: string; turnsConsumed: number } | null> {
   if (!opts?.thresholdTurns) return null;
   const conversationOpts =
     conversation && 'aborted' in conversation ? { signal: conversation } : conversation;
   const signal = conversationOpts?.signal;
+  const totalTurns = Math.max(conversationOpts?.totalTurns ?? history.length, history.length);
   const rawSummarized = Math.max(0, session.summaryTurnCount ?? 0);
-  // Legacy sessions could have an inflated summaryTurnCount (> history.length);
+  // Legacy sessions could have an inflated summaryTurnCount (> totalTurns);
   // reset the offset to 0 so summarization resumes and heals summaryTurnCount.
-  const alreadySummarized = rawSummarized > history.length ? 0 : rawSummarized;
-  const pending = history.slice(alreadySummarized);
+  const alreadySummarized = rawSummarized > totalTurns ? 0 : rawSummarized;
+  const pendingCount = Math.max(0, totalTurns - alreadySummarized);
+  const pending = history.slice(Math.max(0, history.length - pendingCount));
   const stored = session.summaryText ? { summary: session.summaryText, turnsConsumed: 0 } : null;
   const windowTurns = conversationOpts?.windowTurns;
   const outsideWindow =

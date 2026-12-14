@@ -446,12 +446,46 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
   // carries it as `error.requestId` — including answers from routes that build their own error
   // body (job status, the authentication runtime, an app's own routes, the error handler below).
   if (exposeRequestIds) {
-    app.addHook('onRequest', async (request, reply) => {
+    const handledErrorBodies = new WeakSet<object>();
+    app.addHook('onRequest', (request, reply, done) => {
       reply.header(REQUEST_ID_HEADER, requestIdOf(request));
+      if (typeof done === 'function') {
+        done();
+      }
     });
-    app.addHook('onSend', async (request, reply, payload) =>
-      reply.statusCode >= 400 ? errorPayloadWithRequestId(payload, requestIdOf(request)) : payload,
-    );
+    app.addHook('preSerialization', (request, reply, payload, done) => {
+      let nextPayload = payload;
+      if (
+        reply.statusCode >= 400 &&
+        typeof payload === 'object' &&
+        payload !== null &&
+        !Array.isArray(payload)
+      ) {
+        const error = (payload as { error?: unknown }).error;
+        if (typeof error === 'object' && error !== null && !Array.isArray(error)) {
+          handledErrorBodies.add(request);
+          if (!('requestId' in error)) {
+            nextPayload = { ...payload, error: { ...error, requestId: requestIdOf(request) } };
+          }
+        }
+      }
+      if (typeof done === 'function') {
+        done(null, nextPayload);
+        return;
+      }
+      return nextPayload as never;
+    });
+    app.addHook('onSend', (request, reply, payload, done) => {
+      const nextPayload =
+        reply.statusCode >= 400 && typeof payload === 'string' && !handledErrorBodies.has(request)
+          ? errorPayloadWithRequestId(payload, requestIdOf(request))
+          : payload;
+      if (typeof done === 'function') {
+        done(null, nextPayload);
+        return;
+      }
+      return nextPayload as never;
+    });
   }
 
   // Health check endpoint
@@ -667,6 +701,12 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
     return engine;
   }
 
+  const maskedServerLogger = serverConfig.logger
+    ? withLogMasking(serverConfig.logger, maskKeys)
+    : undefined;
+  const capRuntime = buildCapabilityRuntimeDeps(capabilities);
+  const approvalExtras = hostApprovalRuntimeExtras(serverConfig);
+
   function buildRequestDependencies(
     requestDb: PostgresJsDatabase,
     auth: AuthContext,
@@ -674,16 +714,15 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
   ): ContextDependencies {
     const invocationEmitScope = createInvocationEmitScope();
     const locale = options?.locale ?? defaultLocale;
-    const baseLogger =
-      serverConfig.logger ??
+    // `createStructuredLogger` already masks `maskKeys` on emit; only wrap custom server loggers once above.
+    const requestLogger =
+      maskedServerLogger ??
       createStructuredLogger({
         component: 'capability',
         tenantId: auth.tenantId,
         actorId: auth.userId,
         maskKeys,
       });
-    const requestLogger = withLogMasking(baseLogger, maskKeys);
-    const capRuntime = buildCapabilityRuntimeDeps(capabilities);
     return wireContextDependencies(
       {
         db: requestDb,
@@ -718,7 +757,7 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
           ? { idempotencyStore: serverConfig.idempotencyStore as CoreIdempotencyStore }
           : {}),
         ...capRuntime,
-        ...hostApprovalRuntimeExtras(serverConfig),
+        ...approvalExtras,
         ...(artifacts ? { artifacts } : {}),
       },
     );
@@ -963,27 +1002,69 @@ interface ConfiguredAIDefaults {
  * merged over the `PROMPT_{NAME}_*` env overrides field by field, per prompt
  * (see `resolvePromptOverride`). Per-call values still win over both.
  */
+type DynamicAiOverrides = Awaited<ReturnType<NonNullable<ServerConfig['resolveAiOverrides']>>>;
+
+interface SharedOverrideRefreshState {
+  inflight: Promise<DynamicAiOverrides> | undefined;
+}
+
 export function wrapAIServiceWithDynamicOverrides(
   base: AIService,
   aiServiceConfig: import('../ai/ai-service.js').AIServiceConfig,
   resolver: NonNullable<ServerConfig['resolveAiOverrides']>,
   db: PostgresJsDatabase,
 ): AIService {
-  return wrapWithDynamicOverrides(base, aiServiceConfig, resolver, db, {
-    defaultModel: aiServiceConfig.defaultModel,
-    defaultProvider: aiServiceConfig.defaultProvider,
-  });
+  return wrapWithDynamicOverrides(
+    base,
+    aiServiceConfig,
+    resolver,
+    db,
+    {
+      defaultModel: aiServiceConfig.defaultModel,
+      defaultProvider: aiServiceConfig.defaultProvider,
+    },
+    { inflight: undefined },
+  );
 }
 
 function wrapWithDynamicOverrides(
-  base: AIService,
+  baseOrFactory: AIService | (() => AIService),
   aiServiceConfig: import('../ai/ai-service.js').AIServiceConfig,
   resolver: NonNullable<ServerConfig['resolveAiOverrides']>,
   db: PostgresJsDatabase,
   configured: ConfiguredAIDefaults,
+  refreshState: SharedOverrideRefreshState,
+  features?: AIService['features'],
 ): AIService {
+  let materialized: AIService | undefined =
+    typeof baseOrFactory === 'function' ? undefined : baseOrFactory;
+  const getBase = (): AIService => {
+    if (!materialized) {
+      materialized = (baseOrFactory as () => AIService)();
+    }
+    return materialized;
+  };
+  const resolvedFeatures =
+    features ?? (typeof baseOrFactory === 'function' ? undefined : baseOrFactory.features);
+
   async function refreshOverrides(): Promise<void> {
-    const dynamic = await resolver(db);
+    // Coalesce concurrent override lookups across the root service and request-scoped
+    // `withContext()` wrappers so N simultaneous AI calls share one resolver query.
+    let pending = refreshState.inflight;
+    if (!pending) {
+      const created = resolver(db);
+      refreshState.inflight = created;
+      pending = created;
+      void created.then(
+        () => {
+          if (refreshState.inflight === created) refreshState.inflight = undefined;
+        },
+        () => {
+          if (refreshState.inflight === created) refreshState.inflight = undefined;
+        },
+      );
+    }
+    const dynamic = await pending;
     // Each answer replaces the last: an override the resolver stops returning no longer applies.
     aiServiceConfig.defaultModel = dynamic.defaultModel || configured.defaultModel;
     aiServiceConfig.defaultProvider = dynamic.defaultProvider || configured.defaultProvider;
@@ -995,41 +1076,43 @@ function wrapWithDynamicOverrides(
       const scopedConfig = { ...aiServiceConfig, budget: { ...identity } };
       // Pass the configured defaults on: scopedConfig may hold the last dynamic ones.
       return wrapWithDynamicOverrides(
-        createAIService(scopedConfig),
+        () => createAIService(scopedConfig),
         scopedConfig,
         resolver,
         db,
         configured,
+        refreshState,
+        resolvedFeatures,
       );
     },
-    features: base.features,
-    decide: (params) => base.decide(params),
+    features: resolvedFeatures,
+    decide: (params) => getBase().decide(params),
     recordProviderCost(entry, costContext) {
-      return base.recordProviderCost(entry, costContext);
+      return getBase().recordProviderCost(entry, costContext);
     },
     checkProviderCostBudget(config) {
-      return base.checkProviderCostBudget(config);
+      return getBase().checkProviderCostBudget(config);
     },
     async generate(params) {
       await refreshOverrides();
-      return base.generate(params);
+      return getBase().generate(params);
     },
     generateWithUsage: (async (config: Parameters<AIService['generateWithUsage']>[0]) => {
       await refreshOverrides();
-      return base.generateWithUsage(config);
+      return getBase().generateWithUsage(config);
     }) as AIService['generateWithUsage'],
     async *streamGenerate(params) {
       await refreshOverrides();
-      yield* base.streamGenerate(params);
+      yield* getBase().streamGenerate(params);
     },
     extract(params) {
-      return base.extract(params);
+      return getBase().extract(params);
     },
     classify(params) {
-      return base.classify(params);
+      return getBase().classify(params);
     },
     retrieve(params) {
-      return base.retrieve(params);
+      return getBase().retrieve(params);
     },
   };
 }
@@ -1061,7 +1144,9 @@ function createConsoleLogger(env: string): LoggerService {
  * non-JSON or non-error body) is returned as it was, as is a body that already names an id.
  */
 export function errorPayloadWithRequestId(payload: unknown, requestId: string): unknown {
-  if (typeof payload !== 'string' || !payload.startsWith('{')) return payload;
+  if (typeof payload !== 'string' || !payload.startsWith('{') || !payload.includes('"error"')) {
+    return payload;
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(payload);

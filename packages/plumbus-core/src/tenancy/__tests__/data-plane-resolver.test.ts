@@ -2,6 +2,7 @@ import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import { describe, expect, it } from 'vitest';
 import { PlumbusError } from '../../errors/plumbus-error.js';
 import { ErrorCode } from '../../types/enums.js';
+import { createSharedConnectionBudget } from '../connection-budget.js';
 import {
   createPooledDataPlaneResolver,
   createSingleDataPlaneResolver,
@@ -607,5 +608,69 @@ describe('createPooledDataPlaneResolver shutdown', () => {
 
     await expect(pending).rejects.toThrow(PlumbusError);
     expect(host.closedConnections).toEqual(['tenant-a@plane-1']);
+  });
+});
+
+describe('pooled resolver FIFO wakeups and coalesced budget reclaim', () => {
+  it('passes a freed slot to the next waiter when the first waiter aborts', async () => {
+    const host = createHost({
+      'tenant-a': { target: 'plane-1' },
+      'tenant-b': { target: 'plane-2' },
+      'tenant-c': { target: 'plane-3' },
+    });
+    const resolver = createPooledDataPlaneResolver({
+      ...host.options,
+      cacheSize: 1,
+      capacityWaitMs: 2_000,
+    });
+
+    const leaseA = await resolver.acquire('tenant-a');
+    const abortB = new AbortController();
+    const waitB = resolver.acquire('tenant-b', { signal: abortB.signal });
+    const waitC = resolver.acquire('tenant-c');
+    await Promise.resolve();
+    abortB.abort();
+    await expect(waitB).rejects.toMatchObject({ code: ErrorCode.Cancelled });
+    leaseA.release();
+
+    const leaseC = await waitC;
+    expect(leaseC.handle.tenantRef).toBe('tenant-c');
+    leaseC.release();
+    await resolver.close();
+  });
+
+  it('coalesces concurrent reclaim calls on SharedConnectionBudget instead of over-evicting', async () => {
+    let releaseReclaim!: () => void;
+    let reclaimCount = 0;
+    let heldRelease: (() => void) | undefined;
+    const budget = createSharedConnectionBudget({
+      max: 1,
+      waitMs: 1_000,
+      reclaim: async () => {
+        reclaimCount += 1;
+        await new Promise<void>((resolve) => {
+          releaseReclaim = resolve;
+        });
+        heldRelease?.();
+        return true;
+      },
+    });
+
+    const tenantA = budget.forTenant('tenant-a');
+    const tenantB = budget.forTenant('tenant-b');
+    const tenantC = budget.forTenant('tenant-c');
+    heldRelease = await tenantA.acquire();
+
+    const pB = tenantB.acquire();
+    const pC = tenantC.acquire();
+    await Promise.resolve();
+    expect(reclaimCount).toBe(1);
+    releaseReclaim();
+
+    const relB = await pB;
+    relB();
+    const relC = await pC;
+    relC();
+    expect(reclaimCount).toBe(1);
   });
 });

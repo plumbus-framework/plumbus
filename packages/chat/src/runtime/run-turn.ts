@@ -421,17 +421,29 @@ export async function* runChatTurn(
       const summarizeConfig = chat.history?.summarize || undefined;
       const summarizationEnabled = Boolean(saveToDb && summarizeConfig?.thresholdTurns);
 
-      const allTurns = summarizationEnabled
-        ? await sessionStore.listTurns(ctx, args.sessionId)
+      // Fetch only the bounded tail needed for unsummarized turns + verbatim window instead
+      // of scanning the entire session history on every turn.
+      const rawSummarized = Math.max(0, session.summaryTurnCount ?? 0);
+      const alreadySummarized = rawSummarized > ordinal ? 0 : rawSummarized;
+      const unsummarizedCount = Math.max(0, ordinal - alreadySummarized);
+      const requiredTurns = summarizationEnabled
+        ? Math.max(includeLastTurns, unsummarizedCount)
+        : 0;
+      const recentTurns = summarizationEnabled
+        ? ordinal > 0 && requiredTurns > 0
+          ? await sessionStore.listTurns(ctx, args.sessionId, { limit: requiredTurns })
+          : []
         : undefined;
+      const totalTurns = recentTurns ? Math.max(ordinal, recentTurns.length) : ordinal;
       const summaryResult =
-        allTurns && summarizeConfig?.thresholdTurns
-          ? await maybeSummarize(ctx, session, allTurns, summarizeConfig, opts?.sessionStore, {
+        recentTurns && summarizeConfig?.thresholdTurns
+          ? await maybeSummarize(ctx, session, recentTurns, summarizeConfig, opts?.sessionStore, {
               conversationLocale:
                 policy.reply?.locale && policy.reply.locale !== 'auto'
                   ? policy.reply.locale
                   : (session.locale ?? args.locale),
               signal: turnCtx.signal,
+              totalTurns,
             })
           : null;
 
@@ -440,19 +452,18 @@ export async function* runChatTurn(
         historyMessages = args.trustedHistory;
       } else if (persistence === 'client') {
         historyMessages = capClientHistory(args.clientHistory);
-      } else if (allTurns) {
-        const rawSummarized = Math.max(0, session.summaryTurnCount ?? 0);
-        const alreadySummarized = rawSummarized > allTurns.length ? 0 : rawSummarized;
+      } else if (recentTurns) {
+        const healedSummarized = rawSummarized > totalTurns ? 0 : rawSummarized;
         const effectiveSummaryTurnCount = summaryResult
-          ? alreadySummarized + summaryResult.turnsConsumed
-          : alreadySummarized;
+          ? healedSummarized + summaryResult.turnsConsumed
+          : healedSummarized;
         // Once a summary exists, cover every turn newer than the summary so
         // turns between re-summarizations never drop out of model context.
         const windowSize =
           effectiveSummaryTurnCount > 0
-            ? Math.max(includeLastTurns, Math.max(0, allTurns.length - effectiveSummaryTurnCount))
+            ? Math.max(includeLastTurns, Math.max(0, totalTurns - effectiveSummaryTurnCount))
             : includeLastTurns;
-        historyMessages = selectHistoryWindow(allTurns, windowSize);
+        historyMessages = selectHistoryWindow(recentTurns, windowSize);
       } else {
         historyMessages = await loadHistoryWindow(
           ctx,

@@ -59,6 +59,8 @@ export {
   advanceExecutionWakeOnDb,
   bumpTenantEpochOnDb,
   casAdvanceExecution,
+  casAdvanceExecutionWithState,
+  type CasAdvanceWithStateResult,
   claimUnpublishedOutbox,
   insertDispatchOutbox,
   listSideEffects,

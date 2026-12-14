@@ -1,5 +1,12 @@
 # Changelog
 
+
+## 0.4.0-beta.9 — 2026-12-14 — main 0.3.6 merge and chat turn pipeline performance pass
+
+Peer ranges unchanged. No migration.
+
+- **From main (0.3.6):** turn timeout cleanup, bounded queries, and Tier 2 memory/GC fixes.
+- **Performance:** O(N) incremental JSON parser for `streamDeltas`, bounded summarization `listTurns(..., { limit })` using `ordinal`, `WeakMap`-cached capability/flow tool schemas and hashes, clamped initial slice in `truncateJson`, skipped unused `answerObs` accumulation in agent mode, removed redundant immediate lease renewal on confirm-resume, and concurrent `Promise.all` budget aggregations.
 ## 0.4.0-beta.8 — 2026-12-10 — clarify `streamDeltas` guard/validation ordering
 
 **No migration.** Peers unchanged.

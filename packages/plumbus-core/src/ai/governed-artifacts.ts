@@ -220,6 +220,23 @@ export function createFilesystemGovernedArtifactStore(
   mkdirSync(artifactsDir, { recursive: true });
   mkdirSync(keysDir, { recursive: true });
 
+  // Bounded LRU cache of verified, immutable content-addressed artifacts so hot-path
+  // `get(digest)` calls avoid blocking `readFileSync` + `JSON.parse` + SHA-256 re-verification.
+  const MAX_ARTIFACT_CACHE_ENTRIES = 1024;
+  const cache = new Map<string, PublishedGovernedArtifact>();
+
+  function remember(
+    digest: string,
+    artifact: PublishedGovernedArtifact,
+  ): PublishedGovernedArtifact {
+    if (cache.size >= MAX_ARTIFACT_CACHE_ENTRIES && !cache.has(digest)) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+    cache.set(digest, artifact);
+    return artifact;
+  }
+
   function artifactPath(digest: string): string {
     return join(artifactsDir, `${digest}.json`);
   }
@@ -230,13 +247,20 @@ export function createFilesystemGovernedArtifactStore(
 
   function readPublished(digest: string): PublishedGovernedArtifact | undefined {
     if (!DIGEST_PATTERN.test(digest)) return undefined;
+    const cached = cache.get(digest);
+    if (cached) {
+      // Refresh LRU position.
+      cache.delete(digest);
+      cache.set(digest, cached);
+      return cached;
+    }
     const parsed = readJsonFile(artifactPath(digest));
     if (parsed === undefined) return undefined;
     if (!isPublishedArtifact(parsed)) {
       throw new GovernedArtifactConflictError('Stored artifact is missing required fields');
     }
     assertStoredDigest(parsed, digest);
-    return parsed;
+    return remember(digest, parsed);
   }
 
   function readKeyDigest(key: string): string | undefined {

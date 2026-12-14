@@ -173,6 +173,15 @@ describe('buildMcpManifest — public names, titles, annotations', () => {
     const registry = registryOf(tool('a'), tool('b', { name: 'billing.a' }));
     expect(() => buildMcpManifest(registry)).toThrow(McpToolNameConflictError);
   });
+
+  it('refreshes cached alias index when a capability is registered later', () => {
+    const registry = registryOf(tool('first', { name: 'first_alias' }));
+    expect(resolveMcpToolCapability(registry, 'first_alias')?.name).toBe('first');
+    expect(resolveMcpToolCapability(registry, 'second_alias')).toBeUndefined();
+
+    registry.register(tool('second', { name: 'second_alias' }));
+    expect(resolveMcpToolCapability(registry, 'second_alias')?.name).toBe('second');
+  });
 });
 
 describe('renderSkillFile — public names', () => {

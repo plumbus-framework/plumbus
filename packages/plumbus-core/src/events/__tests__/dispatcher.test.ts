@@ -246,6 +246,11 @@ describe('OutboxDispatcher', () => {
     const cutoff = new Date(query.params[1] as string).getTime();
     expect(cutoff).toBeGreaterThanOrEqual(before - 60_000);
     expect(cutoff).toBeLessThanOrEqual(Date.now() - 60_000);
+
+    // Consecutive polls within claimTimeoutMs/4 skip redundant stale-claim UPDATEs
+    await dispatcher.poll();
+    await dispatcher.poll();
+    expect(conditions).toHaveLength(1);
   });
 
   it('logs a failed timer poll instead of leaving an unhandled rejection', async () => {

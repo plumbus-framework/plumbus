@@ -162,6 +162,20 @@ export interface ApprovalStore {
    * Optional; without it the service expires one row at a time with `transitionRequest`.
    */
   expireRequests?(input: { approvalRequestIds: readonly string[]; now: string }): Promise<string[]>;
+  /**
+   * Mark every live (`pending` / `approved`) request for the same subject and capability whose
+   * `definitionVersion` or `inputDigest` differs as `invalidated` (`material-change`) in one
+   * set-based statement. Optional; without it the service falls back to `findRequests` + per-row
+   * `transitionRequest`.
+   */
+  invalidateConflictingRequests?(input: {
+    tenantId: string | null;
+    executionId: string | null;
+    capabilityId: string;
+    definitionVersion: string;
+    inputDigest: string;
+    now: string;
+  }): Promise<ApprovalRequestRecord[]>;
   putDecision(row: ApprovalDecisionRecord): Promise<void>;
   listDecisions(requestId: string): Promise<ApprovalDecisionRecord[]>;
   putTask(row: HumanTaskRecord): Promise<void>;

@@ -74,6 +74,7 @@ export class AIValidationError extends Error {
 
 function stripMarkdownCodeFence(content: string): string {
   const trimmed = content.trim();
+  if (!trimmed.startsWith('```')) return trimmed;
   const fenced = trimmed.match(/^```(?:json)?\s*\n?([\s\S]*?)\n?```$/i);
   return fenced?.[1]?.trim() ?? trimmed;
 }
@@ -101,48 +102,36 @@ function extractJsonCandidate(content: string): string {
 }
 
 function escapeControlCharactersInsideStrings(content: string): string {
-  let result = '';
+  let parts: string[] | undefined;
+  let lastFlush = 0;
   let inString = false;
   let escaped = false;
 
-  for (const character of content) {
+  for (let i = 0; i < content.length; i += 1) {
+    const code = content.charCodeAt(i);
     if (escaped) {
-      result += character;
       escaped = false;
       continue;
     }
-
-    if (character === '\\') {
-      result += character;
+    if (code === 92 /* \\ */) {
       escaped = true;
       continue;
     }
-
-    if (character === '"') {
-      result += character;
+    if (code === 34 /* " */) {
       inString = !inString;
       continue;
     }
-
-    if (inString) {
-      if (character === '\n') {
-        result += '\\n';
-        continue;
-      }
-      if (character === '\r') {
-        result += '\\r';
-        continue;
-      }
-      if (character === '\t') {
-        result += '\\t';
-        continue;
-      }
+    if (inString && (code === 10 /* \n */ || code === 13 /* \r */ || code === 9) /* \t */) {
+      if (!parts) parts = [];
+      if (i > lastFlush) parts.push(content.slice(lastFlush, i));
+      parts.push(code === 10 ? '\\n' : code === 13 ? '\\r' : '\\t');
+      lastFlush = i + 1;
     }
-
-    result += character;
   }
 
-  return result;
+  if (!parts) return content;
+  if (lastFlush < content.length) parts.push(content.slice(lastFlush));
+  return parts.join('');
 }
 
 function parseJsonCandidate(candidate: string): unknown {
@@ -298,7 +287,7 @@ export async function generateWithValidation<T>(
 
   for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
     let promptForRequest = currentPrompt;
-    if (!textOutput && !request.responseSchema && !currentPrompt.toLowerCase().includes('json')) {
+    if (!textOutput && !request.responseSchema && !/json/i.test(currentPrompt)) {
       // OpenAI requires the word "json" in the prompt when using
       // json_object response format. Only inject the hint for JSON-mode
       // prompts without a provider schema — text-mode prompts never go into

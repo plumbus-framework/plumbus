@@ -123,13 +123,17 @@ export function mcpSessionBinding(sessionId: string | undefined): string | undef
 export function isTaskAccessibleFromSession(
   row: Pick<McpTaskRow, 'sessionBinding'>,
   sessionId: string | undefined,
+  precomputedBindingBuf?: Buffer,
 ): boolean {
   const bound = row.sessionBinding;
   if (bound === null || bound === undefined) return true;
-  const mine = mcpSessionBinding(sessionId);
-  if (mine === undefined) return false;
+  let b = precomputedBindingBuf;
+  if (b === undefined) {
+    const mine = mcpSessionBinding(sessionId);
+    if (mine === undefined) return false;
+    b = Buffer.from(mine, 'utf8');
+  }
   const a = Buffer.from(bound, 'utf8');
-  const b = Buffer.from(mine, 'utf8');
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
@@ -138,9 +142,10 @@ function isRowVisibleToSession(
   config: Pick<McpServerConfig, 'durableTaskSessionBinding'>,
   row: McpTaskRow,
   sessionId: string | undefined,
+  precomputedBindingBuf?: Buffer,
 ): boolean {
   return config.durableTaskSessionBinding === true
-    ? isTaskAccessibleFromSession(row, sessionId)
+    ? isTaskAccessibleFromSession(row, sessionId, precomputedBindingBuf)
     : isTaskVisibleToSession(row.id, sessionId);
 }
 
@@ -352,6 +357,14 @@ export interface CreateMcpServerOptions {
    * Use {@link createMcpServerForCaller} to resolve a per-caller instructions function.
    */
   instructions?: string;
+  /**
+   * @internal Transports that already ran startup validation at registration time
+   * (`registerMcpOnFastify`) skip repeating `assertUniqueMcpToolNames` and `checkIdempotentTools`
+   * on every stateless request or session init.
+   */
+  skipStartupChecks?: boolean;
+  /** @internal Pre-validated server identity to avoid re-running Zod validation per request. */
+  validatedIdentity?: ReturnType<typeof validateMcpServerIdentity>;
 }
 
 /** Case-insensitive header lookup; returns first string match or undefined. */
@@ -520,10 +533,11 @@ export async function createMcpServerForCaller(
   auth: AuthContext,
   options: CreateMcpServerOptions = {},
 ): Promise<Server> {
-  const identity = validateMcpServerIdentity(config.server);
+  const identity = options.validatedIdentity ?? validateMcpServerIdentity(config.server);
   const instructions = options.instructions ?? (await resolveMcpServerInstructions(identity, auth));
   return createMcpServer(config, {
     ...options,
+    validatedIdentity: identity,
     ...(instructions !== undefined && { instructions }),
   });
 }
@@ -551,9 +565,11 @@ export function createMcpServer(
 ): Server {
   const maxToolInputElements = resolveMaxToolInputElements(config.maxToolInputElements);
   const maxLiveTasksPerSession = resolveMaxLiveTasksPerSession(config.maxLiveTasksPerSession);
-  const identity = validateMcpServerIdentity(config.server);
-  assertUniqueMcpToolNames(config.registry.getAll());
-  checkIdempotentTools(config);
+  const identity = options.validatedIdentity ?? validateMcpServerIdentity(config.server);
+  if (options.skipStartupChecks !== true) {
+    assertUniqueMcpToolNames(config.registry.getAll());
+    checkIdempotentTools(config);
+  }
   const idempotencyStore = resolveIdempotencyStore(config);
   const instructions = options.instructions ?? staticInstructions(identity);
   const server = new Server(
@@ -982,22 +998,30 @@ export function createMcpServer(
     }
     const sessionId = (extra as McpExtra).sessionId;
     const owner = { userId: authContext.userId, tenantId: authContext.tenantId ?? null };
-    const rows = (await mcpTask.findMany(owner, { limit: 100 })) as McpTaskRow[];
     // Durable mode: the session's own rows may be crowded out of the principal's first page
-    // by other sessions' rows, so they are read separately and listed first.
+    // by other sessions' rows, so read both pages concurrently and list own rows first.
     const sessionBinding = durableBinding ? mcpSessionBinding(sessionId) : undefined;
-    const own =
+    const sessionBindingBuf =
+      sessionBinding !== undefined ? Buffer.from(sessionBinding, 'utf8') : undefined;
+    const [rows, own] = await Promise.all([
+      mcpTask.findMany(owner, { limit: 100 }) as Promise<McpTaskRow[]>,
       sessionBinding !== undefined
-        ? ((await mcpTask.findMany({ ...owner, sessionBinding }, { limit: 100 })) as McpTaskRow[])
-        : [];
+        ? (mcpTask.findMany({ ...owner, sessionBinding }, { limit: 100 }) as Promise<McpTaskRow[]>)
+        : Promise.resolve([] as McpTaskRow[]),
+    ]);
     const seen = new Set<string>();
     const tasks: ReturnType<typeof taskRowToWire>[] = [];
-    for (const row of [...own, ...rows]) {
-      if (seen.has(row.id) || tasks.length >= 100) continue;
-      seen.add(row.id);
-      if ((row.tenantId ?? undefined) !== (authContext.tenantId ?? undefined)) continue;
-      if (!isRowVisibleToSession(config, row, sessionId)) continue;
-      tasks.push(taskRowToWire(row));
+    const expectedTenant = authContext.tenantId ?? undefined;
+    for (const batch of [own, rows]) {
+      for (const row of batch) {
+        if (tasks.length >= 100) break;
+        if (seen.has(row.id)) continue;
+        seen.add(row.id);
+        if ((row.tenantId ?? undefined) !== expectedTenant) continue;
+        if (!isRowVisibleToSession(config, row, sessionId, sessionBindingBuf)) continue;
+        tasks.push(taskRowToWire(row));
+      }
+      if (tasks.length >= 100) break;
     }
     return { tasks };
   });

@@ -20,6 +20,11 @@ describe('voice catalog smoke', () => {
       expect.arrayContaining(['fully-local-browser', 'browser-dev']),
     );
     expect(stacks.map((stack) => stack.id)).not.toContain('english-dev');
+
+    const registry = createProviderRegistry({
+      tts: { deepdub: fakeTtsRegistration('deepdub') },
+    });
+    expect(listVoiceProviderCatalog(registry)).toBe(listVoiceProviderCatalog(registry));
   });
 
   it('fetches live TTS voice options with cache-backed fixture responses', async () => {

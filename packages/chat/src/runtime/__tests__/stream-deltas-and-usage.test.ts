@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { defineChat } from '../../define/defineChat.js';
 import { createInMemoryChatSessionStore } from '../../session/in-memory-session-store.js';
 import type { ChatEvent } from '../../types/event.js';
-import { parsePartialJson } from '../partial-json-stream.js';
+import { createStructuredTextStreamer, parsePartialJson } from '../partial-json-stream.js';
 import { runChatTurn } from '../run-turn.js';
 
 function makeStreamCtx(
@@ -278,5 +278,36 @@ describe('chat streamDeltas and extended ChatUsage', () => {
     expect(events.some((e) => e.type === 'turn.failed' && e.code === 'chat.budget_exceeded')).toBe(
       true,
     );
+  });
+
+  it('streams escapes, unicode escapes, nested answer keys, and post-answer gates cleanly across chunk boundaries', () => {
+    const streamer = createStructuredTextStreamer({ streamDeltas: true });
+    expect(streamer).not.toBeNull();
+    if (!streamer) throw new Error('expected streamer');
+    // Nested "answer" inside meta must be ignored; escapes split across chunks must decode intact.
+    const raw =
+      '{"meta":{"answer":"ignore-me"},"answer":"Line1\\nQuote:\\"ok\\" Path:\\\\a\\u05D0\\u05D1","tail":"x"}';
+    let assembled = '';
+    for (let i = 0; i < raw.length; i += 2) {
+      assembled += streamer.push(raw.slice(i, i + 2));
+    }
+    expect(assembled).toBe('Line1\nQuote:"ok" Path:\\aאב');
+    expect(streamer.emitted()).toBe('Line1\nQuote:"ok" Path:\\aאב');
+
+    // Gate that only becomes true AFTER top-level "answer" has already closed.
+    const gated = createStructuredTextStreamer({
+      streamDeltas: {
+        gate: (p) => (p as { safe?: boolean }).safe === true,
+      },
+    });
+    if (!gated) throw new Error('expected gated streamer');
+    expect(gated.push('{"answer":"Buffered answer","safe":')).toBe('');
+    expect(gated.push('true}')).toBe('Buffered answer');
+    expect(gated.push('')).toBe('');
+
+    // Null answer must not emit anything.
+    const nullStreamer = createStructuredTextStreamer({ streamDeltas: true });
+    if (!nullStreamer) throw new Error('expected nullStreamer');
+    expect(nullStreamer.push('{"answer":null,"refusalReason":"nope"}')).toBe('');
   });
 });

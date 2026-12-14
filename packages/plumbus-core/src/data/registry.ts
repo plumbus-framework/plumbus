@@ -1,3 +1,4 @@
+import { getTableColumns } from 'drizzle-orm';
 import type { PgTableWithColumns } from 'drizzle-orm/pg-core';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import type { AuditService } from '../types/audit.js';
@@ -7,14 +8,23 @@ import type { AuthContext } from '../types/security.js';
 import { defaultReadCeilingPolicy, type ReadCeilingPolicy } from './read-ceiling.js';
 import { getEncryptedFields } from './field-encryption.js';
 import { createRepository } from './repository.js';
-import { collectMaskedFieldsFromEntities, getMaskedFields } from './mask-fields.js';
+import {
+  collectMaskedFieldsFromEntities,
+  getAuditSilentFields,
+  getMaskedFields,
+} from './mask-fields.js';
 import { generateDrizzleSchema } from './schema-generator.js';
 
 interface RegisteredEntityMeta {
   entity: EntityDefinition;
   table: PgTableWithColumns<any>;
+  tableColumns: Record<string, unknown>;
+  columnNameSet: ReadonlySet<string>;
   maskedFields: string[];
+  maskedFieldSet?: ReadonlySet<string>;
   encryptedFields: string[];
+  encryptedFieldSet?: ReadonlySet<string>;
+  auditSilentFieldSet: ReadonlySet<string>;
 }
 
 /**
@@ -52,13 +62,21 @@ export class EntityRegistry {
       throw new Error(`Entity "${entity.name}" is already registered`);
     }
     const table = generateDrizzleSchema(entity);
+    const tableColumns = getTableColumns(table) as Record<string, unknown>;
+    const maskedFields = getMaskedFields(entity);
+    const encryptedFields = getEncryptedFields(entity);
     this.entities.set(entity.name, entity);
     this.tables.set(entity.name, table);
     this.meta.set(entity.name, {
       entity,
       table,
-      maskedFields: getMaskedFields(entity),
-      encryptedFields: getEncryptedFields(entity),
+      tableColumns,
+      columnNameSet: new Set(Object.keys(tableColumns)),
+      maskedFields,
+      maskedFieldSet: maskedFields.length > 0 ? new Set(maskedFields) : undefined,
+      encryptedFields,
+      encryptedFieldSet: encryptedFields.length > 0 ? new Set(encryptedFields) : undefined,
+      auditSilentFieldSet: new Set(getAuditSilentFields(entity)),
     });
     this.cachedMaskedFieldNames = null;
   }
@@ -140,7 +158,12 @@ export class EntityRegistry {
             encryptionKey: options.encryptionKey,
             readCeiling,
             maskedFields: entry.maskedFields,
+            maskedFieldSet: entry.maskedFieldSet,
             encryptedFields: entry.encryptedFields,
+            encryptedFieldSet: entry.encryptedFieldSet,
+            auditSilentFieldSet: entry.auditSilentFieldSet,
+            tableColumns: entry.tableColumns,
+            columnNameSet: entry.columnNameSet,
           });
           Object.defineProperty(dataService, name, {
             value: repo,

@@ -59,6 +59,23 @@ const REDACTED = '[redacted]';
 
 const NUL = '\u0000';
 
+let cachedPgDrivers:
+  | Promise<{
+      postgresModule: typeof postgres;
+      drizzle: typeof import('drizzle-orm/postgres-js').drizzle;
+    }>
+  | undefined;
+
+function loadPgDrivers() {
+  cachedPgDrivers ??= Promise.all([import('postgres'), import('drizzle-orm/postgres-js')]).then(
+    ([pgMod, drizzleMod]) => ({
+      postgresModule: pgMod.default,
+      drizzle: drizzleMod.drizzle,
+    }),
+  );
+  return cachedPgDrivers;
+}
+
 // ── Errors ──
 
 /**
@@ -566,8 +583,7 @@ export async function openDataPlaneConnection(
   };
   const budget = options.connectionBudget;
 
-  const postgresModule = (await import('postgres')).default;
-  const { drizzle } = await import('drizzle-orm/postgres-js');
+  const { postgresModule, drizzle } = await loadPgDrivers();
 
   const shared = {
     max,

@@ -144,10 +144,14 @@ export async function clearSessionBinding(
   maxRows = 10_000,
 ): Promise<void> {
   const repo = mcpTaskRepo(ctx);
+  const UPDATE_CONCURRENCY = 16;
   for (let cleared = 0; cleared < maxRows; ) {
     const rows = (await repo.findMany({ userId, sessionBinding }, { limit: 100 })) as McpTaskRow[];
     const bound = rows.filter((row) => row.sessionBinding === sessionBinding);
-    for (const row of bound) await repo.update(row.id, { sessionBinding: null });
+    for (let i = 0; i < bound.length; i += UPDATE_CONCURRENCY) {
+      const batch = bound.slice(i, i + UPDATE_CONCURRENCY);
+      await Promise.all(batch.map((row) => repo.update(row.id, { sessionBinding: null })));
+    }
     cleared += bound.length;
     if (rows.length < 100 || bound.length === 0) return;
   }

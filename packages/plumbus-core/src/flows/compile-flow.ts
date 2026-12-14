@@ -148,25 +148,31 @@ export function compileFlowDefinition(
   };
 }
 
-function bindingSource(
-  compiled: CompiledFlowDefinition,
-  bindingId: string | undefined,
-): string | undefined {
-  if (!bindingId) return undefined;
-  return compiled.bindings.find((b) => b.bindingId === bindingId)?.source;
-}
+const hydratedFlowCache = new WeakMap<
+  CompiledFlowDefinition,
+  WeakMap<FlowDefinition, FlowDefinition>
+>();
 
 /**
  * Reconstruct live `FlowStep[]` from a compiled artifact, keeping Zod
  * schemas and metadata from the authoring `FlowDefinition`.
+ * Cached per `(compiled, authoring)` pair since both definitions are immutable.
  */
 export function hydrateCompiledFlow(
   compiled: CompiledFlowDefinition,
   authoring: FlowDefinition,
 ): FlowDefinition {
+  let byAuthoring = hydratedFlowCache.get(compiled);
+  const cached = byAuthoring?.get(authoring);
+  if (cached) return cached;
+
+  const bindingById = new Map<string, string>();
+  for (const b of compiled.bindings) {
+    bindingById.set(b.bindingId, b.source);
+  }
   const steps: FlowStep[] = compiled.steps.map((step) => {
     if (step.type === FlowStepType.Capability) {
-      const source = bindingSource(compiled, step.inputBindingId);
+      const source = step.inputBindingId ? bindingById.get(step.inputBindingId) : undefined;
       return {
         name: step.name,
         type: FlowStepType.Capability,
@@ -179,7 +185,7 @@ export function hydrateCompiledFlow(
       return {
         name: step.name,
         type: FlowStepType.Conditional,
-        if: bindingSource(compiled, step.conditionBindingId) ?? '',
+        if: (step.conditionBindingId ? bindingById.get(step.conditionBindingId) : undefined) ?? '',
         then: step.then ?? '',
         ...(step.else ? { else: step.else } : {}),
       };
@@ -206,7 +212,7 @@ export function hydrateCompiledFlow(
     return { name: step.name, type: FlowStepType.Capability };
   });
 
-  return {
+  const hydrated: FlowDefinition = {
     ...authoring,
     name: compiled.name,
     domain: compiled.domain,
@@ -217,4 +223,10 @@ export function hydrateCompiledFlow(
     retry: compiled.retry ?? authoring.retry,
     version: compiled.definitionVersion,
   };
+  if (!byAuthoring) {
+    byAuthoring = new WeakMap();
+    hydratedFlowCache.set(compiled, byAuthoring);
+  }
+  byAuthoring.set(authoring, hydrated);
+  return hydrated;
 }

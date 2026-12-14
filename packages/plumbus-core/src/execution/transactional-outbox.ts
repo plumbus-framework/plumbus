@@ -1,5 +1,4 @@
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
-import { z } from 'zod';
 import {
   bindAuditServiceToTransaction,
   registerDerivedAuditService,
@@ -9,6 +8,7 @@ import {
   type TransactionAuditBinding,
 } from '../audit/index.js';
 import type { EntityRegistry } from '../data/registry.js';
+import { insertDispatchOutbox, persistAcceptanceOnDb } from '../durable/postgres-persist.js';
 import { createErrorService } from '../errors/index.js';
 import { createEventEmitter } from '../events/emitter.js';
 import type { EventRegistry } from '../events/registry.js';
@@ -76,8 +76,6 @@ const WRITE_METHODS = [
   'updateMany',
 ] as const;
 
-const auditOutcomeSchema = z.enum(['success', 'failure', 'denied']);
-
 /**
  * Build a `withTransaction` hook that runs work inside `db.transaction`,
  * providing tx-scoped data + events.
@@ -125,7 +123,6 @@ export function createTransactionRunner(config: TransactionRunnerConfig): WithTr
     return {
       persistAcceptance: async (input) => {
         const tx = await acquire();
-        const { persistAcceptanceOnDb } = await import('../durable/postgres-persist.js');
         const result = await persistAcceptanceOnDb(
           tx,
           {
@@ -143,7 +140,6 @@ export function createTransactionRunner(config: TransactionRunnerConfig): WithTr
       },
       enqueueDispatch: async (input) => {
         const tx = await acquire();
-        const { insertDispatchOutbox } = await import('../durable/postgres-persist.js');
         const nowIso = input.nowIso ?? new Date().toISOString();
         const outbox = await insertDispatchOutbox(
           tx,
@@ -174,11 +170,11 @@ export function createTransactionRunner(config: TransactionRunnerConfig): WithTr
   }
 
   /** One run's scope, the transaction behind it, and how the run ends. */
-  function createRun(acquireTimeoutMs: number | undefined) {
+  function createRun(acquireTimeoutMs: number | undefined, isLazy: boolean) {
     const auth = getAuth();
     const outerAudit = getAudit();
     const transaction = createDeferredTransaction(db, acquireTimeoutMs);
-    const bindable = isTransactionBindableAuditService(outerAudit);
+    const bindable = isLazy && isTransactionBindableAuditService(outerAudit);
     const heldSuccess: AuditBatchEntry[] = [];
     const opened: {
       tx?: PostgresJsDatabase;
@@ -211,7 +207,9 @@ export function createTransactionRunner(config: TransactionRunnerConfig): WithTr
         });
         opened.tx = tx;
         // Success records made before the open now commit or roll back with the work.
-        await recordAuditBatch(audit, heldSuccess.splice(0));
+        if (heldSuccess.length > 0) {
+          await recordAuditBatch(audit, heldSuccess.splice(0));
+        }
         return tx;
       })();
       bound.catch(() => undefined);
@@ -238,7 +236,9 @@ export function createTransactionRunner(config: TransactionRunnerConfig): WithTr
         });
       return poolData;
     };
-    const data = routeDataService(entities, outerData, inTransaction, started);
+    const data = isLazy
+      ? routeDataService(entities, outerData, inTransaction, started, () => opened.data)
+      : (undefined as unknown as DataService);
 
     function events(traceparent?: string): EventService {
       const rebind = async () => {
@@ -259,9 +259,11 @@ export function createTransactionRunner(config: TransactionRunnerConfig): WithTr
 
     /** Whether an entry is a `success` record (held until the transaction opens). */
     const isSuccess = (entry: AuditBatchEntry): boolean => {
-      const outcome = auditOutcomeSchema.safeParse(entry.metadata?.outcome ?? 'success');
-      if (!outcome.success) throw createErrorService().validation('Invalid audit outcome');
-      return outcome.data === 'success';
+      const outcome = entry.metadata?.outcome ?? 'success';
+      if (outcome !== 'success' && outcome !== 'failure' && outcome !== 'denied') {
+        throw createErrorService().validation('Invalid audit outcome');
+      }
+      return outcome === 'success';
     };
 
     const audit: AuditService = bindable
@@ -295,11 +297,13 @@ export function createTransactionRunner(config: TransactionRunnerConfig): WithTr
       : outerAudit;
     // The scope's service records for `outerAudit`: `withAuditWriter(ctx.audit, …)` inside the
     // handler then builds the same service over another writer.
-    registerDerivedAuditService(audit, outerAudit);
+    if (bindable) {
+      registerDerivedAuditService(audit, outerAudit);
+    }
 
     const scope: TransactionScope = {
       data,
-      events: events(),
+      events: isLazy ? events() : (undefined as unknown as EventService),
       audit,
       planeDb: db,
       acquire,
@@ -330,7 +334,9 @@ export function createTransactionRunner(config: TransactionRunnerConfig): WithTr
           // Nothing was opened, so nothing commits with these records; the work they describe
           // (outside the framework's transaction) is done. Never fail the call for them: they
           // are retried in the background and reported if they cannot be written.
-          await recordAfterEffects(outerAudit, heldSuccess.splice(0));
+          if (heldSuccess.length > 0) {
+            await recordAfterEffects(outerAudit, heldSuccess.splice(0));
+          }
           return;
         }
         await bound;
@@ -356,13 +362,14 @@ export function createTransactionRunner(config: TransactionRunnerConfig): WithTr
     const rollback: Array<() => Promise<void>> = [];
     // Idempotent calls whose results are stored on commit; repeats in this transaction read it.
     const pendingIdempotency: NonNullable<TransactionScope['pendingIdempotency']> = new Map();
-    const run = createRun(options?.acquireTimeoutMs);
+    const isLazy = options?.begin === 'lazy';
+    const run = createRun(options?.acquireTimeoutMs, isLazy);
     run.scope.deferred = deferred;
     run.scope.rollback = rollback;
     run.scope.pendingIdempotency = pendingIdempotency;
     let result: T;
     try {
-      if (options?.begin !== 'lazy') await run.openEagerly();
+      if (!isLazy) await run.openEagerly();
       result = await fn(run.scope);
       await run.succeeded();
     } catch (err) {
@@ -394,39 +401,81 @@ export function createTransactionRunner(config: TransactionRunnerConfig): WithTr
 
 /**
  * A data service whose reads run on the pool until the transaction has started and whose
- * writes start it. Built over the entity names of `entities` (or of the pool data service,
- * for a registry stand-in that cannot list them).
+ * writes start it. Repositories are instantiated lazily on first entity property access
+ * (O(1) per transaction regardless of how many entities the app registers), and once the
+ * transaction is open, calls dispatch directly without intermediate promise wrappers.
  */
 function routeDataService(
   entities: EntityRegistry,
   outerData: () => DataService,
   inTransaction: () => Promise<{ data: DataService }>,
   started: () => boolean,
+  getOpenedData: () => DataService | undefined,
 ): DataService {
-  const names =
-    typeof entities.getAllEntities === 'function'
-      ? entities.getAllEntities().map((entity) => entity.name)
-      : Object.keys(outerData());
+  const hasGetEntity = typeof entities.getEntity === 'function';
+  const hasGetAll = typeof entities.getAllEntities === 'function';
+  const cache: Record<string, Record<string, unknown>> = Object.create(null);
+
   const call = (service: DataService, name: string, method: string, args: unknown[]) => {
     const repo = (service as unknown as Record<string, Record<string, unknown>>)[name];
     return (repo?.[method] as (...a: unknown[]) => unknown)(...args);
   };
-  const routed: Record<string, Record<string, unknown>> = {};
-  for (const name of names) {
+
+  function hasEntity(name: string): boolean {
+    if (hasGetEntity) return entities.getEntity(name) !== undefined;
+    if (hasGetAll) return entities.getAllEntities().some((e) => e.name === name);
+    return Object.hasOwn(outerData(), name);
+  }
+
+  function getOrCreateRepo(name: string): Record<string, unknown> | undefined {
+    const existing = cache[name];
+    if (existing !== undefined) return existing;
+    if (!hasEntity(name)) return undefined;
     const repo: Record<string, unknown> = {};
     for (const method of READ_METHODS) {
-      repo[method] = (...args: unknown[]) =>
-        started()
+      repo[method] = (...args: unknown[]) => {
+        const live = getOpenedData();
+        if (live !== undefined) return call(live, name, method, args);
+        return started()
           ? inTransaction().then(({ data }) => call(data, name, method, args))
           : call(outerData(), name, method, args);
+      };
     }
     for (const method of WRITE_METHODS) {
-      repo[method] = (...args: unknown[]) =>
-        inTransaction().then(({ data }) => call(data, name, method, args));
+      repo[method] = (...args: unknown[]) => {
+        const live = getOpenedData();
+        if (live !== undefined) return call(live, name, method, args);
+        return inTransaction().then(({ data }) => call(data, name, method, args));
+      };
     }
-    routed[name] = repo;
+    cache[name] = repo;
+    return repo;
   }
-  return routed as unknown as DataService;
+
+  function listNames(): string[] {
+    return hasGetAll
+      ? entities.getAllEntities().map((entity) => entity.name)
+      : Object.keys(outerData());
+  }
+
+  return new Proxy(cache, {
+    get(_target, prop) {
+      if (typeof prop !== 'string') return undefined;
+      return getOrCreateRepo(prop);
+    },
+    has(_target, prop) {
+      return typeof prop === 'string' && (prop in cache || hasEntity(prop));
+    },
+    ownKeys() {
+      return listNames();
+    },
+    getOwnPropertyDescriptor(_target, prop) {
+      if (typeof prop !== 'string') return undefined;
+      const value = getOrCreateRepo(prop);
+      if (value === undefined) return undefined;
+      return { configurable: true, enumerable: true, writable: false, value };
+    },
+  }) as unknown as DataService;
 }
 
 function readTransactionalOutboxKillSwitch(ctx: ExecutionContext): boolean {

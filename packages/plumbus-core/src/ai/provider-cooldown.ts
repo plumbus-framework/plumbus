@@ -4,6 +4,8 @@
 // short hint arriving after a long one cannot shorten the wait the provider asked for.
 
 const cooldowns = new Map<string, number>();
+const COOLDOWN_SWEEP_THRESHOLD = 128;
+const MAX_COOLDOWN_ENTRIES = 10_000;
 
 /** Added to each wake-up so callers released together do not all send in the same instant. */
 const MAX_JITTER_MS = 250;
@@ -27,7 +29,17 @@ export function extendProviderCooldown(
 ): void {
   if (!Number.isFinite(delayMs) || delayMs <= 0) return;
   const until = now + delayMs;
-  if (until > (cooldowns.get(key) ?? 0)) cooldowns.set(key, until);
+  if (until <= (cooldowns.get(key) ?? 0)) return;
+  if (cooldowns.size >= COOLDOWN_SWEEP_THRESHOLD && !cooldowns.has(key)) {
+    for (const [k, exp] of cooldowns) {
+      if (exp <= now) cooldowns.delete(k);
+    }
+    if (cooldowns.size >= MAX_COOLDOWN_ENTRIES) {
+      const oldest = cooldowns.keys().next().value;
+      if (oldest !== undefined) cooldowns.delete(oldest);
+    }
+  }
+  cooldowns.set(key, until);
 }
 
 /** Forgets every cooldown. For tests. */

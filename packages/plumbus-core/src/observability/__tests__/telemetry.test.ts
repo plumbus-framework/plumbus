@@ -200,3 +200,25 @@ it('hides the host callback even from the privileged confirmation runtime adapte
   expect(visible?.onTelemetrySpan).toBeUndefined();
   expect(visible?.invokeCapability).toBe(invokeCapability);
 });
+
+it('generates distinct valid span ids across pool refills and filters invalid names/codes', () => {
+  const seen = new Set<string>();
+  const exported: unknown[] = [];
+  for (let i = 0; i < 600; i += 1) {
+    const span = startTelemetrySpan(parent, 'capability', 'example.pooled', (s) =>
+      exported.push(s),
+    );
+    expect(validatedTraceparent(span.traceparent)).toBe(span.traceparent);
+    if (span.traceparent) seen.add(span.traceparent.slice(36, 52));
+    span.finish('ok', i === 0 ? 'forbidden' : 'not-a-valid-code');
+  }
+  expect(seen.size).toBe(600);
+  expect(exported).toHaveLength(600);
+  expect((exported[0] as { code?: string }).code).toBe('forbidden');
+  expect((exported[1] as { code?: string }).code).toBeUndefined();
+
+  // Invalid span name is never exported
+  const badHook = vi.fn();
+  startTelemetrySpan(parent, 'capability', '123 invalid name\n', badHook).finish('ok');
+  expect(badHook).not.toHaveBeenCalled();
+});

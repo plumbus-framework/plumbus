@@ -23,10 +23,11 @@ describe('isAnonymousIdempotencyPrincipal', () => {
 });
 
 describe('hashPayload', () => {
-  it('produces stable hashes regardless of key order', () => {
+  it('produces stable 64-hex SHA-256 hashes regardless of key order', () => {
     const a = hashPayload({ b: 2, a: 1 });
     const b = hashPayload({ a: 1, b: 2 });
     expect(a).toBe(b);
+    expect(a).toMatch(/^[0-9a-f]{64}$/);
   });
 });
 

@@ -125,6 +125,26 @@ describe('createAuditService', () => {
     expect(JSON.stringify(metadata)).not.toContain('\\u0000');
   });
 
+  it('preserves Date values and avoids mutating caller metadata during NUL sanitization', async () => {
+    const db = makeMockDb();
+    const service = createAuditService({
+      db: db as any,
+      auth: { userId: 'u1', roles: [], scopes: [], provider: 'test' },
+    });
+    const when = new Date('2026-01-02T03:04:05.000Z');
+    const nested = { deep: 'bad\u0000text' };
+    const clean = { ok: true, when };
+    await service.record('probe.clean', clean);
+    await service.record('probe.dirty', { nested, when });
+
+    const cleanRow = db.inserted[0] as { metadata?: Record<string, unknown> };
+    expect(cleanRow.metadata?.when).toBe(when);
+    const dirtyRow = db.inserted[1] as { metadata?: Record<string, unknown> };
+    expect((dirtyRow.metadata?.nested as Record<string, unknown>).deep).toBe('bad<NUL>text');
+    expect(nested.deep).toBe('bad\u0000text');
+    expect(dirtyRow.metadata?.when).toBe(when);
+  });
+
   it('passes tenantId as null when not in auth', async () => {
     const db = makeMockDb();
     const service = createAuditService({
@@ -277,7 +297,8 @@ describe('bindAuditServiceToTransaction', () => {
     await binding?.audit.record('step.refused', { outcome: 'denied' });
     await binding?.rolledBack();
 
-    const replayed = outer.inserted as Array<{ id: string; action: string }>;
+    const replayed = outer.inserted.flat() as Array<{ id: string; action: string }>;
+    expect(outer.insert).toHaveBeenCalledTimes(1);
     expect(replayed.map((row) => row.action)).toEqual(['step.failed', 'step.refused']);
     expect(replayed.map((row) => row.id)).toEqual(
       tx.inserted.filter((row) => row.outcome !== 'success').map((row) => row.id),

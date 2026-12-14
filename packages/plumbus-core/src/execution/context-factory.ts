@@ -245,11 +245,12 @@ function createSecurityService(auth: AuthContext): SecurityService {
  */
 export function createExecutionContext(deps: ContextDependencies): ExecutionContext {
   const auth = freezeAuthoritySurface(deps.auth);
+  const traceparent = validatedTraceparent(deps.traceparent);
   const baseRuntime = {
     invokeCapability: deps.invokeCapability,
     resolveCapability: deps.resolveCapability,
     correlationId: deps.correlationId,
-    traceparent: validatedTraceparent(deps.traceparent),
+    traceparent,
     onTelemetrySpan: deps.onTelemetrySpan,
     invocationEmitScope: deps.invocationEmitScope,
     withTransaction: deps.withTransaction,
@@ -270,7 +271,7 @@ export function createExecutionContext(deps: ContextDependencies): ExecutionCont
         tenantId: deps.auth.tenantId,
         actor: deps.auth.userId,
         correlationId: deps.correlationId,
-        traceparent: validatedTraceparent(deps.traceparent),
+        traceparent,
       }) ??
       deps.ai ??
       noopAI,
@@ -284,7 +285,7 @@ export function createExecutionContext(deps: ContextDependencies): ExecutionCont
     request: freezeAuthoritySurface(deps.request),
     signal: deps.signal,
     progress: deps.progress,
-    capabilities: createUnavailableCapabilityService({} as ExecutionContext),
+    capabilities: undefined as unknown as ExecutionContext['capabilities'],
     __runtime: baseRuntime,
   };
 

@@ -1,5 +1,12 @@
 # Changelog
 
+
+## 0.4.0-beta.3 — 2026-12-14 — main 0.3.2 merge and file-transcription performance pass
+
+Peer ranges unchanged. No migration.
+
+- **From main (0.3.2):** picks up STT lifecycle/cleanup fixes merged from `main`.
+- **Performance:** zero-copy `Uint8Array` fast path in `upload()`, single abort listener registration per async stream, hoisted Zod schemas, `Content-Length` fast-reject and single-chunk zero-copy in `boundedFetch`, single-pass transcript byte-checking & projection, hoisted timestamp parsing, and raw pre-filtering on reconciliation pagination rows.
 ## 0.4.0-beta.2 — 2026-11-01
 
 - **Rate limits.** A Soniox 429 starts a cooldown for that endpoint and API key (its `Retry-After`, else 10 s), shared by every call in the process that uses both; other keys are not paused. Requests made while it runs are answered 429 locally, without reaching Soniox. The `rate_limit` refusal now carries `retryAfterMs` in its metadata. Nothing is re-sent inside a call: the SDK's request timeout keeps running during a wait, so come back after `retryAfterMs`. Core peer `>=0.9.0-beta.7 <0.10.0`.

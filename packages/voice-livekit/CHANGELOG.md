@@ -1,5 +1,11 @@
 # Changelog
 
+
+## 0.4.0-beta.4 — 2026-12-14 — main 0.3.3 merge
+
+Peer ranges unchanged. No migration.
+
+- **From main (0.3.3):** picks up noise-cancellation lifecycle, audio stream, and agent worker memory/cleanup fixes merged from `main`.
 ## 0.4.0-beta.3 — 2026-11-09 — security release
 
 - **Requires `@plumbus/core` 0.9.0-beta.9 and `@plumbus/voice` 0.7.0-beta.3 or later** (peers `">=0.9.0-beta.9 <0.10.0"` / `">=0.7.0-beta.3 <0.8.0"`, were `">=0.9.0-beta.7 <0.10.0"` / `">=0.7.0-beta.2 <0.8.0"`).

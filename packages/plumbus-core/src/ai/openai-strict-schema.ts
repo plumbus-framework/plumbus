@@ -64,28 +64,33 @@ function isScalarType(value: unknown): boolean {
   return typeof value === 'string' && scalarTypes.has(value);
 }
 
+function matchesSingleType(value: unknown, candidate: unknown): boolean {
+  switch (candidate) {
+    case 'null':
+      return value === null;
+    case 'string':
+      return typeof value === 'string';
+    case 'number':
+      return typeof value === 'number';
+    case 'integer':
+      return Number.isInteger(value);
+    case 'boolean':
+      return typeof value === 'boolean';
+    case 'object':
+      return isRecord(value);
+    case 'array':
+      return Array.isArray(value);
+    default:
+      return true;
+  }
+}
+
 function matchesType(value: unknown, type: unknown): boolean {
-  const types = Array.isArray(type) ? type : [type];
-  return types.some((candidate) => {
-    switch (candidate) {
-      case 'null':
-        return value === null;
-      case 'string':
-        return typeof value === 'string';
-      case 'number':
-        return typeof value === 'number';
-      case 'integer':
-        return Number.isInteger(value);
-      case 'boolean':
-        return typeof value === 'boolean';
-      case 'object':
-        return isRecord(value);
-      case 'array':
-        return Array.isArray(value);
-      default:
-        return true;
-    }
-  });
+  if (!Array.isArray(type)) return matchesSingleType(value, type);
+  for (let i = 0; i < type.length; i += 1) {
+    if (matchesSingleType(value, type[i])) return true;
+  }
+  return false;
 }
 
 function sameJsonValue(left: unknown, right: unknown): boolean {
@@ -93,19 +98,55 @@ function sameJsonValue(left: unknown, right: unknown): boolean {
   if (typeof left !== 'object' || typeof right !== 'object' || left === null || right === null) {
     return false;
   }
-  return JSON.stringify(left) === JSON.stringify(right);
+  const leftArr = Array.isArray(left);
+  if (leftArr !== Array.isArray(right)) return false;
+  if (leftArr) {
+    const a = left as unknown[];
+    const b = right as unknown[];
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!sameJsonValue(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const aObj = left as Record<string, unknown>;
+  const bObj = right as Record<string, unknown>;
+  let aCount = 0;
+  for (const key in aObj) {
+    if (!Object.hasOwn(aObj, key)) continue;
+    aCount += 1;
+    if (!Object.hasOwn(bObj, key) || !sameJsonValue(aObj[key], bObj[key])) return false;
+  }
+  let bCount = 0;
+  for (const key in bObj) {
+    if (Object.hasOwn(bObj, key)) bCount += 1;
+  }
+  return aCount === bCount;
 }
 
 function ownSchema(properties: Record<string, unknown>, key: string): unknown {
   return Object.hasOwn(properties, key) ? properties[key] : undefined;
 }
 
-function requiredKeys(schema: Record<string, unknown>): Set<string> {
-  return new Set(
-    Array.isArray(schema.required)
-      ? schema.required.filter((key): key is string => typeof key === 'string')
-      : [],
-  );
+const EMPTY_REQUIRED_KEYS: ReadonlySet<string> = new Set();
+const requiredKeysCache = new WeakMap<Record<string, unknown>, ReadonlySet<string>>();
+
+function requiredKeys(schema: Record<string, unknown>): ReadonlySet<string> {
+  const cached = requiredKeysCache.get(schema);
+  if (cached) return cached;
+  let result: ReadonlySet<string>;
+  if (!Array.isArray(schema.required) || schema.required.length === 0) {
+    result = EMPTY_REQUIRED_KEYS;
+  } else {
+    const set = new Set<string>();
+    for (let i = 0; i < schema.required.length; i += 1) {
+      const key = schema.required[i];
+      if (typeof key === 'string') set.add(key);
+    }
+    result = set.size > 0 ? set : EMPTY_REQUIRED_KEYS;
+  }
+  requiredKeysCache.set(schema, result);
+  return result;
 }
 
 /**
@@ -125,35 +166,51 @@ function matchesSchema(value: unknown, rawSchema: unknown): boolean {
     return false;
   }
   if (schema.type !== undefined && !matchesType(value, schema.type)) return false;
-  if (Array.isArray(schema.anyOf) && !schema.anyOf.some((branch) => matchesSchema(value, branch))) {
-    return false;
+  if (Array.isArray(schema.anyOf)) {
+    let matched = false;
+    for (let i = 0; i < schema.anyOf.length; i += 1) {
+      if (matchesSchema(value, schema.anyOf[i])) {
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) return false;
   }
   if (isRecord(value) && isRecord(schema.properties)) {
     const properties = schema.properties;
     for (const key of requiredKeys(schema)) {
       if (!Object.hasOwn(value, key)) return false;
     }
-    for (const [key, child] of Object.entries(value)) {
+    for (const key in value) {
+      if (!Object.hasOwn(value, key)) continue;
       const propertySchema = ownSchema(properties, key);
       if (propertySchema === undefined) {
         if (schema.additionalProperties === false) return false;
         continue;
       }
-      if (!matchesSchema(child, propertySchema)) return false;
+      if (!matchesSchema(value[key], propertySchema)) return false;
     }
   }
   if (Array.isArray(value)) {
-    const prefixItems = Array.isArray(schema.prefixItems) ? schema.prefixItems : [];
-    for (const [index, item] of value.entries()) {
-      const itemSchema = index < prefixItems.length ? prefixItems[index] : schema.items;
-      if (itemSchema !== undefined && !matchesSchema(item, itemSchema)) return false;
+    const prefixItems = Array.isArray(schema.prefixItems) ? schema.prefixItems : undefined;
+    const prefixLen = prefixItems ? prefixItems.length : 0;
+    for (let index = 0; index < value.length; index += 1) {
+      const itemSchema = index < prefixLen ? prefixItems?.[index] : schema.items;
+      if (itemSchema !== undefined && !matchesSchema(value[index], itemSchema)) return false;
     }
   }
   return true;
 }
 
+const acceptsNullCache = new WeakMap<Record<string, unknown>, boolean>();
+
 function acceptsNull(schema: unknown): boolean {
-  return matchesSchema(null, schema);
+  if (!isRecord(schema)) return schema !== false;
+  const cached = acceptsNullCache.get(schema);
+  if (cached !== undefined) return cached;
+  const result = matchesSchema(null, schema);
+  acceptsNullCache.set(schema, result);
+  return result;
 }
 
 /**
@@ -278,10 +335,16 @@ function mergeProperties(
   right: Record<string, unknown>,
 ): Record<string, unknown> {
   const entries = Object.entries(left);
+  const indexByKey = new Map<string, number>();
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    if (entry) indexByKey.set(entry[0], i);
+  }
   for (const [key, schema] of Object.entries(right)) {
-    const index = entries.findIndex(([existing]) => existing === key);
-    const current = index >= 0 ? entries[index] : undefined;
+    const index = indexByKey.get(key);
+    const current = index !== undefined ? entries[index] : undefined;
     if (!current) {
+      indexByKey.set(key, entries.length);
       entries.push([key, schema]);
     } else if (isRecord(current[1]) && isRecord(schema)) {
       current[1] = mergeSchemas([current[1], schema]);
@@ -431,6 +494,13 @@ function mergeAllOf(node: Record<string, unknown>): Record<string, unknown> {
  */
 function distributeUnion(node: Record<string, unknown>): Record<string, unknown> {
   if (!Array.isArray(node.anyOf)) return node;
+  let hasShared = false;
+  for (const key in node) {
+    if (!Object.hasOwn(node, key) || key === 'anyOf' || annotationKeys.has(key)) continue;
+    hasShared = true;
+    break;
+  }
+  if (!hasShared) return node;
   const { anyOf, ...rest } = node;
   const annotations: Record<string, unknown> = {};
   const shared: Record<string, unknown> = {};
@@ -438,7 +508,6 @@ function distributeUnion(node: Record<string, unknown>): Record<string, unknown>
     if (annotationKeys.has(key)) annotations[key] = value;
     else shared[key] = value;
   }
-  if (Object.keys(shared).length === 0) return node;
   const branches = anyOf.map((branch) => (isRecord(branch) ? structuralSchema(branch) : branch));
   const possible = branches.filter((branch) => !isRecord(branch) || canBothHold(shared, branch));
   const merged = (possible.length > 0 ? possible : branches).map((branch) =>
@@ -449,12 +518,18 @@ function distributeUnion(node: Record<string, unknown>): Record<string, unknown>
   return { ...annotations, anyOf: merged };
 }
 
+const structuralSchemaCache = new WeakMap<Record<string, unknown>, Record<string, unknown>>();
+
 /**
  * The schema as strict mode is sent it, at this node: `allOf` merged, union siblings distributed.
  * `zodToProviderJsonSchema` merges an intersection of objects with it too, for every provider.
  */
 export function structuralSchema(node: Record<string, unknown>): Record<string, unknown> {
-  return distributeUnion(mergeAllOf(node));
+  const cached = structuralSchemaCache.get(node);
+  if (cached) return cached;
+  const result = distributeUnion(mergeAllOf(node));
+  structuralSchemaCache.set(node, result);
+  return result;
 }
 
 /**
@@ -527,6 +602,8 @@ function isStrictObjectRoot(schema: Record<string, unknown>): boolean {
   );
 }
 
+const strictOutputSchemaCache = new WeakMap<Record<string, unknown>, OpenAIStrictOutputSchema>();
+
 /**
  * The schema an OpenAI strict structured output sends for `schema`. An object root goes as
  * `toOpenAIStrictJsonSchema(schema)`. Any other root (`z.array(...)` — `classify()`, an
@@ -537,17 +614,22 @@ function isStrictObjectRoot(schema: Record<string, unknown>): boolean {
 export function toOpenAIStrictOutputSchema(
   schema: Record<string, unknown>,
 ): OpenAIStrictOutputSchema {
+  const cached = strictOutputSchemaCache.get(schema);
+  if (cached) return cached;
   const strict = toOpenAIStrictJsonSchema(schema);
-  if (isStrictObjectRoot(strict)) return { schema: strict, enveloped: false };
-  return {
-    schema: {
-      type: 'object',
-      properties: { [OPENAI_STRICT_OUTPUT_ENVELOPE_KEY]: strict },
-      required: [OPENAI_STRICT_OUTPUT_ENVELOPE_KEY],
-      additionalProperties: false,
-    },
-    enveloped: true,
-  };
+  const result: OpenAIStrictOutputSchema = isStrictObjectRoot(strict)
+    ? { schema: strict, enveloped: false }
+    : {
+        schema: {
+          type: 'object',
+          properties: { [OPENAI_STRICT_OUTPUT_ENVELOPE_KEY]: strict },
+          required: [OPENAI_STRICT_OUTPUT_ENVELOPE_KEY],
+          additionalProperties: false,
+        },
+        enveloped: true,
+      };
+  strictOutputSchemaCache.set(schema, result);
+  return result;
 }
 
 /** True when `text` is one complete JSON value. */
@@ -695,8 +777,21 @@ export function createOpenAIStrictOutputStreamUnwrapper(): OpenAIStrictOutputStr
 
   return {
     push(delta) {
+      if (delta.length === 0) return '';
+      if (state === 'raw') return delta;
+      if (state === 'after') return '';
       let text = '';
-      for (const char of delta) text += step(char);
+      for (let i = 0; i < delta.length; i += 1) {
+        const ch = delta[i];
+        if (ch !== undefined) text += step(ch);
+        const nextState: string = state;
+        if (nextState === 'raw') {
+          return i + 1 < delta.length ? text + delta.slice(i + 1) : text;
+        }
+        if (nextState === 'after') {
+          return text;
+        }
+      }
       return text;
     },
     end() {
@@ -722,8 +817,94 @@ export function createOpenAIStrictOutputStreamUnwrapper(): OpenAIStrictOutputStr
  * moved into the branches of a union it is intersected with), so an intersection's optionals are
  * found whichever member declares them.
  */
+const hasOptionalPropertiesCache = new WeakMap<Record<string, unknown>, boolean>();
+
+function schemaHasOptionalProperties(
+  rawSchema: unknown,
+  visiting: Set<Record<string, unknown>> = new Set(),
+): boolean {
+  if (!isRecord(rawSchema)) return false;
+  const cached = hasOptionalPropertiesCache.get(rawSchema);
+  if (cached !== undefined) return cached;
+  if (visiting.has(rawSchema)) return false;
+  visiting.add(rawSchema);
+  const schema = structuralSchema(rawSchema);
+  let hasOptional = false;
+  if (isRecord(schema.properties)) {
+    const required = requiredKeys(schema);
+    for (const key in schema.properties) {
+      if (!Object.hasOwn(schema.properties, key)) continue;
+      const propSchema = schema.properties[key];
+      if (
+        (!required.has(key) && !acceptsNull(propSchema)) ||
+        schemaHasOptionalProperties(propSchema, visiting)
+      ) {
+        hasOptional = true;
+        break;
+      }
+    }
+  }
+  if (!hasOptional && Array.isArray(schema.anyOf)) {
+    for (let i = 0; i < schema.anyOf.length; i += 1) {
+      if (schemaHasOptionalProperties(schema.anyOf[i], visiting)) {
+        hasOptional = true;
+        break;
+      }
+    }
+  }
+  if (!hasOptional && schema.items !== undefined) {
+    if (schemaHasOptionalProperties(schema.items, visiting)) hasOptional = true;
+  }
+  if (!hasOptional && Array.isArray(schema.prefixItems)) {
+    for (let i = 0; i < schema.prefixItems.length; i += 1) {
+      if (schemaHasOptionalProperties(schema.prefixItems[i], visiting)) {
+        hasOptional = true;
+        break;
+      }
+    }
+  }
+  visiting.delete(rawSchema);
+  hasOptionalPropertiesCache.set(rawSchema, hasOptional);
+  return hasOptional;
+}
+
+/** Fast O(1) shallow pre-filter before recursively restoring an `anyOf` branch. */
+function couldMatchBranchShallow(value: unknown, rawBranch: unknown): boolean {
+  if (!isRecord(rawBranch)) return rawBranch !== false;
+  const branch = structuralSchema(rawBranch);
+  if ('const' in branch && !sameJsonValue(value, branch.const)) return false;
+  if (Array.isArray(branch.enum) && !branch.enum.some((option) => sameJsonValue(value, option))) {
+    return false;
+  }
+  if (branch.type !== undefined && !matchesType(value, branch.type)) return false;
+  if (isRecord(value) && isRecord(branch.properties)) {
+    const props = branch.properties;
+    for (const key of requiredKeys(branch)) {
+      if (!Object.hasOwn(value, key)) return false;
+      const propSchema = ownSchema(props, key);
+      if (isRecord(propSchema)) {
+        const child = value[key];
+        if ('const' in propSchema && !sameJsonValue(child, propSchema.const)) return false;
+        if (
+          Array.isArray(propSchema.enum) &&
+          !propSchema.enum.some((option) => sameJsonValue(child, option))
+        ) {
+          return false;
+        }
+        if (propSchema.type !== undefined && !matchesType(child, propSchema.type)) return false;
+      }
+    }
+    if (branch.additionalProperties === false) {
+      for (const key in value) {
+        if (Object.hasOwn(value, key) && !Object.hasOwn(props, key)) return false;
+      }
+    }
+  }
+  return true;
+}
+
 export function restoreOmittedOptionalProperties(value: unknown, rawSchema: unknown): unknown {
-  if (!isRecord(rawSchema)) return value;
+  if (!isRecord(rawSchema) || !schemaHasOptionalProperties(rawSchema)) return value;
   const schema = structuralSchema(rawSchema);
 
   let current = value;
@@ -731,7 +912,9 @@ export function restoreOmittedOptionalProperties(value: unknown, rawSchema: unkn
     Array.isArray(schema.anyOf) &&
     !schema.anyOf.some((branch) => matchesSchema(current, branch))
   ) {
-    for (const branch of schema.anyOf) {
+    for (let i = 0; i < schema.anyOf.length; i += 1) {
+      const branch = schema.anyOf[i];
+      if (!couldMatchBranchShallow(current, branch)) continue;
       const restored = restoreOmittedOptionalProperties(current, branch);
       if (matchesSchema(restored, branch)) {
         current = restored;
@@ -743,28 +926,44 @@ export function restoreOmittedOptionalProperties(value: unknown, rawSchema: unkn
   if (isRecord(current) && isRecord(schema.properties)) {
     const properties = schema.properties;
     const required = requiredKeys(schema);
+    let changed = false;
     const entries: [string, unknown][] = [];
-    for (const [key, child] of Object.entries(current)) {
+    for (const key in current) {
+      if (!Object.hasOwn(current, key)) continue;
+      const child = current[key];
       const propertySchema = ownSchema(properties, key);
       if (propertySchema === undefined) {
         entries.push([key, child]);
         continue;
       }
-      if (child === null && !required.has(key) && !acceptsNull(propertySchema)) continue;
-      entries.push([key, restoreOmittedOptionalProperties(child, propertySchema)]);
+      if (child === null && !required.has(key) && !acceptsNull(propertySchema)) {
+        changed = true;
+        continue;
+      }
+      const next = restoreOmittedOptionalProperties(child, propertySchema);
+      if (next !== child) changed = true;
+      entries.push([key, next]);
     }
+    if (!changed) return current;
     // fromEntries defines own data properties, so a `__proto__` key in the answer stays data.
     return Object.fromEntries(entries);
   }
 
   if (Array.isArray(current)) {
-    const prefixItems = Array.isArray(schema.prefixItems) ? schema.prefixItems : [];
-    return current.map((item, index) =>
-      restoreOmittedOptionalProperties(
-        item,
-        index < prefixItems.length ? prefixItems[index] : schema.items,
-      ),
-    );
+    const prefixItems = Array.isArray(schema.prefixItems) ? schema.prefixItems : undefined;
+    const prefixLen = prefixItems ? prefixItems.length : 0;
+    if (prefixLen === 0 && !schemaHasOptionalProperties(schema.items)) return current;
+    let copy: unknown[] | undefined;
+    for (let index = 0; index < current.length; index += 1) {
+      const item = current[index];
+      const itemSchema = index < prefixLen ? prefixItems?.[index] : schema.items;
+      const next = restoreOmittedOptionalProperties(item, itemSchema);
+      if (next !== item) {
+        if (!copy) copy = current.slice();
+        copy[index] = next;
+      }
+    }
+    return copy ?? current;
   }
 
   return current;

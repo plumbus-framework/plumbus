@@ -228,4 +228,51 @@ describe('resolveAiOverrides over PROMPT_{NAME}_* env overrides', () => {
     expect(openai.requests[1]?.reasoning).toEqual({ mode: 'effort', effort: 'high' });
     expect(openai.requests[1]?.reasoningEffort).toBeUndefined();
   });
+
+  it('coalesces concurrent override lookups across withContext wrappers into one resolver call', async () => {
+    const openai = recordingProvider('openai');
+    const config: AIServiceConfig = {
+      providers: { openai },
+      defaultProvider: 'openai',
+      defaultModel: 'configured-default',
+      prompts: [plain],
+    };
+    let resolverCalls = 0;
+    let releaseFirst: ((v: Resolved) => void) | undefined;
+    const ai = wrapAIServiceWithDynamicOverrides(
+      createAIService(config),
+      config,
+      async () => {
+        resolverCalls++;
+        if (resolverCalls === 1) {
+          return new Promise<Resolved>((resolve) => {
+            releaseFirst = resolve;
+          });
+        }
+        return { defaultModel: 'second-model' };
+      },
+      {} as never,
+    );
+
+    const s1 = ai.withContext?.({ tenantId: 't1' });
+    const s2 = ai.withContext?.({ tenantId: 't2' });
+    const p1 = ai.generateWithUsage({ prompt: 'plain', input });
+    const p2 = s1?.generateWithUsage({ prompt: 'plain', input });
+    const p3 = s2?.generateWithUsage({ prompt: 'plain', input });
+
+    expect(resolverCalls).toBe(1);
+    releaseFirst?.({ defaultModel: 'first-model' });
+    await Promise.all([p1, p2, p3]);
+    expect(resolverCalls).toBe(1);
+    expect(openai.requests.map((r) => r.model)).toEqual([
+      'first-model',
+      'first-model',
+      'first-model',
+    ]);
+
+    // A subsequent sequential call refreshes fresh overrides.
+    await s1?.generateWithUsage({ prompt: 'plain', input });
+    expect(resolverCalls).toBe(2);
+    expect(openai.requests[3]?.model).toBe('second-model');
+  });
 });

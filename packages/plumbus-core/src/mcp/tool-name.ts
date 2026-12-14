@@ -43,6 +43,30 @@ export function assertUniqueMcpToolNames(caps: readonly CapabilityContract[]): v
   }
 }
 
+interface CachedMcpAliasIndex {
+  size: number;
+  byAlias: Map<string, CapabilityContract>;
+}
+
+const mcpAliasIndexCache = new WeakMap<CapabilityRegistry, CachedMcpAliasIndex>();
+
+function getMcpAliasIndex(
+  registry: CapabilityRegistry,
+  size: number,
+): ReadonlyMap<string, CapabilityContract> {
+  const cached = mcpAliasIndexCache.get(registry);
+  if (cached && cached.size === size) return cached.byAlias;
+  const byAlias = new Map<string, CapabilityContract>();
+  for (const cap of registry.getAll()) {
+    const alias = cap.mcp?.name;
+    if (alias !== undefined && isMcpEligible(cap) && !byAlias.has(alias)) {
+      byAlias.set(alias, cap);
+    }
+  }
+  mcpAliasIndexCache.set(registry, { size, byAlias });
+  return byAlias;
+}
+
 /**
  * Resolve a `tools/call` name to its MCP-eligible capability: the public `mcp.name`, or
  * the canonical name (always accepted, for compatibility). Returns `undefined` for
@@ -54,5 +78,12 @@ export function resolveMcpToolCapability(
 ): CapabilityContract | undefined {
   const direct = registry.get(toolName);
   if (direct !== undefined && isMcpEligible(direct)) return direct;
+  const size =
+    typeof (registry as { size?: unknown }).size === 'number'
+      ? (registry as { size: number }).size
+      : undefined;
+  if (size !== undefined) {
+    return getMcpAliasIndex(registry, size).get(toolName);
+  }
   return registry.getAll().find((cap) => isMcpEligible(cap) && cap.mcp?.name === toolName);
 }

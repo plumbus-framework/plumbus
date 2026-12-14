@@ -1,8 +1,12 @@
 import { zodInnerType, zodObjectShape, zodTypeName } from '@plumbus/core';
 import type { z } from 'zod';
 
-/** Unwrap ZodOptional / ZodDefault / ZodNullable to find the inner type name. */
-function getExpectedType(field: unknown): string | undefined {
+type CoercibleKind = 'number' | 'boolean';
+
+const queryCoercionCache = new WeakMap<object, ReadonlyMap<string, CoercibleKind>>();
+
+/** Unwrap ZodOptional / ZodDefault / ZodNullable to find the inner coercible kind. */
+function getExpectedType(field: unknown): CoercibleKind | undefined {
   if (!field) return undefined;
   const typeName = zodTypeName(field);
   if (typeName === 'ZodNumber') return 'number';
@@ -10,12 +14,24 @@ function getExpectedType(field: unknown): string | undefined {
   if (typeName === 'ZodOptional' || typeName === 'ZodDefault' || typeName === 'ZodNullable') {
     return getExpectedType(zodInnerType(field));
   }
-  return typeName;
+  return undefined;
 }
 
-/** Extract the shape from a ZodObject, looking through transforms and pipes. */
-function getSchemaShape(schema: unknown): Record<string, unknown> | undefined {
-  return zodObjectShape(schema);
+/** Extract and cache coercible query fields once per Zod schema instance. */
+function getCoercibleFields(schema: z.ZodTypeAny): ReadonlyMap<string, CoercibleKind> {
+  const cached = queryCoercionCache.get(schema);
+  if (cached) return cached;
+  const fields = new Map<string, CoercibleKind>();
+  const shape = zodObjectShape(schema);
+  if (shape) {
+    for (const key in shape) {
+      if (!Object.hasOwn(shape, key)) continue;
+      const expected = getExpectedType(shape[key]);
+      if (expected) fields.set(key, expected);
+    }
+  }
+  queryCoercionCache.set(schema, fields);
+  return fields;
 }
 
 /**
@@ -24,16 +40,18 @@ function getSchemaShape(schema: unknown): Record<string, unknown> | undefined {
  */
 export function coerceQueryParams(query: unknown, schema: z.ZodTypeAny): Record<string, unknown> {
   const raw = (query ?? {}) as Record<string, unknown>;
-  const shape = getSchemaShape(schema);
-  if (!shape) return raw;
+  const fields = getCoercibleFields(schema);
+  if (fields.size === 0) return raw;
 
   const result: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(raw)) {
+  for (const key in raw) {
+    if (!Object.hasOwn(raw, key)) continue;
+    const value = raw[key];
     if (typeof value !== 'string') {
       result[key] = value;
       continue;
     }
-    const expectedType = getExpectedType(shape[key]);
+    const expectedType = fields.get(key);
     if (expectedType === 'number') {
       const n = Number(value);
       result[key] = Number.isNaN(n) ? value : n;

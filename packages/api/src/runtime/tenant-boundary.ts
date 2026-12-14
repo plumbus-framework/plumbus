@@ -1,6 +1,20 @@
 import type { ApiManifest } from '../manifest/types.js';
 
 const DEFAULT_FORBIDDEN = ['orgId', 'tenantId'];
+const forbiddenParamsCache = new WeakMap<object, ReadonlySet<string>>();
+
+function getForbiddenParams(
+  tenant: NonNullable<NonNullable<ApiManifest['policy']>['tenantRouting']>,
+): ReadonlySet<string> {
+  const cached = forbiddenParamsCache.get(tenant);
+  if (cached) return cached;
+  const forbidden = new Set<string>(DEFAULT_FORBIDDEN);
+  for (const key of tenant.forbiddenParams?.path ?? []) forbidden.add(key);
+  for (const key of tenant.forbiddenParams?.query ?? []) forbidden.add(key);
+  for (const key of tenant.forbiddenParams?.body ?? []) forbidden.add(key);
+  forbiddenParamsCache.set(tenant, forbidden);
+  return forbidden;
+}
 
 export function collectExplicitTenantViolations(
   manifest: ApiManifest,
@@ -12,26 +26,23 @@ export function collectExplicitTenantViolations(
     return [];
   }
 
-  const forbidden = new Set([
-    ...DEFAULT_FORBIDDEN,
-    ...(tenant.forbiddenParams?.path ?? []),
-    ...(tenant.forbiddenParams?.query ?? []),
-    ...(tenant.forbiddenParams?.body ?? []),
-  ]);
-
+  const forbidden = getForbiddenParams(tenant);
   const violations: string[] = [];
-  for (const key of Object.keys(pathParams)) {
-    if (forbidden.has(key)) {
+
+  for (const key in pathParams) {
+    if (Object.hasOwn(pathParams, key) && forbidden.has(key)) {
       violations.push(key);
     }
   }
 
-  const fields = (bodyOrQuery ?? {}) as Record<string, unknown>;
-  for (const key of Object.keys(fields)) {
-    if (forbidden.has(key)) {
-      violations.push(key);
+  if (bodyOrQuery && typeof bodyOrQuery === 'object') {
+    const fields = bodyOrQuery as Record<string, unknown>;
+    for (const key in fields) {
+      if (Object.hasOwn(fields, key) && forbidden.has(key)) {
+        violations.push(key);
+      }
     }
   }
 
-  return [...new Set(violations)];
+  return violations.length <= 1 ? violations : [...new Set(violations)];
 }

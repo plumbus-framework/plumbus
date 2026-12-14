@@ -1,5 +1,12 @@
 # Changelog
 
+
+## 0.4.0-beta.3 — 2026-12-14 — main 0.3.1–0.3.2 merge and webhook hot-path optimizations
+
+Peer ranges unchanged. No migration.
+
+- **From main (0.3.1–0.3.2):** picks up billing, webhook, and memory fixes merged from `main`.
+- **Performance:** lazily materialized and reused the unscoped cross-tenant webhook context only when lookups or untenanted recording require it, and parallelized `findTenant` fallback queries while preserving lookup priority.
 ## 0.4.0-beta.2 — 2026-11-02
 
 - **Requires `@plumbus/core` 0.9.0-beta.7 or later** (peer `">=0.9.0-beta.7 <0.10.0"`, was `">=0.9.0-beta.6 <0.10.0"`): this release imports `@plumbus/core/sdk`, which earlier betas do not have.

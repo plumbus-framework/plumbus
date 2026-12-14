@@ -113,4 +113,23 @@ describe('safeParseBounded', () => {
       /positive integer/,
     );
   });
+
+  it('fast-paths scalar arrays and keeps caller-provided path array unmodified', () => {
+    const schema = z.object({
+      tags: z.array(z.string()).max(10_000),
+      nested: z.array(z.object({ items: z.array(z.number()).max(2) })),
+    });
+    const callerPath: (string | number)[] = ['root'];
+    const violation = findCollectionBoundViolation(
+      schema,
+      {
+        tags: Array.from({ length: 5_000 }, (_, i) => `t-${i}`),
+        nested: [{ items: [1, 2] }, { items: [1, 2, 3] }],
+      },
+      10_000,
+      callerPath,
+    );
+    expect(violation).toEqual({ path: ['root', 'nested', 1, 'items'], maximum: 2, exact: false });
+    expect(callerPath).toEqual(['root']);
+  });
 });

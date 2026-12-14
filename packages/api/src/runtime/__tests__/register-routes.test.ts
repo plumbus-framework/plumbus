@@ -1943,4 +1943,54 @@ describe('registerApiRoutes — an upload', () => {
       await app.close();
     }
   });
+
+  it('parses capability input once per live non-idempotent request', async () => {
+    let parseCount = 0;
+    const cap = defineCapability({
+      name: 'countParse',
+      kind: 'query',
+      domain: 'billing',
+      input: z.object({
+        limit: z.number(),
+        active: z.boolean().optional(),
+        tag: z.string().transform((s) => {
+          parseCount++;
+          return s.toUpperCase();
+        }),
+      }),
+      output: z.object({ limit: z.number(), active: z.boolean().optional(), tag: z.string() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      access: { roles: ['admin'] },
+      exposeAs: ['api'],
+      api: { operationId: 'countParse', method: 'GET', path: '/parse-count' },
+      handler: async (_ctx, input) => input,
+    });
+    const app = Fastify();
+    registerApiRoutes(app, buildRouteConfig(), [cap], {
+      manifest: {
+        apiVersion: 'plumbus.dev/v1',
+        name: 'test-api',
+        basePath: '/api/v1',
+        expose: [
+          {
+            capability: 'billing.countParse',
+            operationId: 'countParse',
+            method: 'GET',
+            path: '/parse-count',
+          },
+        ],
+      },
+    });
+    await app.ready();
+
+    const res = await app.inject({
+      method: 'GET',
+      url: '/api/v1/parse-count?limit=25&active=true&tag=ok',
+      headers: { authorization: 'Bearer test' },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().data).toEqual({ limit: 25, active: true, tag: 'OK' });
+    expect(parseCount).toBe(1);
+    await app.close();
+  });
 });

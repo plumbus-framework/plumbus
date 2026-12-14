@@ -139,4 +139,77 @@ describe('chat bounded DB queries', () => {
     expect(findManySpy).toHaveBeenCalledWith({ sessionId: 's1', status: 'pending' });
     expect(findManySpy).not.toHaveBeenCalledWith({ sessionId: 's1' });
   });
+
+  it('fetches only a bounded tail from listTurns when summarization is enabled', async () => {
+    const ctx = createTestContext({
+      auth: { userId: 'u1', roles: ['user'], scopes: [], provider: 'test' },
+    });
+    ctx.ai.streamGenerate = () =>
+      (async function* () {
+        yield {
+          type: 'done' as const,
+          data: { answer: 'ok', inScope: true, refusalReason: null },
+          usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+          model: 'm',
+          provider: 'p',
+          cost: 0,
+        };
+      })();
+
+    const store = createInMemoryChatSessionStore();
+    const session = await store.createSession(ctx, {
+      chatName: 'help',
+      userId: 'u1',
+      audience: 'user',
+      locale: 'en',
+    });
+    for (let i = 0; i < 40; i++) {
+      await store.appendTurn(
+        ctx,
+        {
+          sessionId: session.id,
+          ordinal: i,
+          role: i % 2 === 0 ? 'user' : 'assistant',
+          content: `turn ${i}`,
+          inScope: true,
+          sources: [],
+          tokensIn: 1,
+          tokensOut: 1,
+          costUsd: 0,
+          model: 'm',
+          latencyMs: 1,
+          recordedAt: new Date(),
+          userId: 'u1',
+        },
+        { persistContent: true },
+      );
+    }
+    await store.updateSessionSummary(ctx, session.id, 'earlier summary', 36);
+    const listTurnsSpy = vi.spyOn(store, 'listTurns');
+
+    const chat = defineChat({
+      name: 'help',
+      access: { roles: ['user'] },
+      history: {
+        includeLastTurns: 6,
+        summarize: { strategy: 'rolling', thresholdTurns: 10 },
+      },
+    });
+    for await (const _evt of runChatTurn(
+      ctx,
+      {
+        chatDefinition: chat,
+        sessionId: session.id,
+        userMessage: 'next question',
+        audience: 'user',
+        locale: 'en',
+      },
+      { sessionStore: store },
+    )) {
+      // consume stream
+    }
+
+    expect(listTurnsSpy).toHaveBeenCalledTimes(1);
+    expect(listTurnsSpy).toHaveBeenCalledWith(ctx, session.id, { limit: 6 });
+  });
 });

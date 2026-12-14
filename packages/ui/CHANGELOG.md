@@ -1,5 +1,11 @@
 # Changelog
 
+
+## 0.10.0-beta.8 — 2026-12-14 — main 0.9.3–0.9.4 merge
+
+Peer ranges unchanged. No migration.
+
+- **From main (0.9.3–0.9.4):** picks up auth/client generator and `next-intl` fallback fixes merged from `main`.
 ## 0.10.0-beta.7 — 2026-11-24 — uploads in the generated client
 
 - A capability with a `streamedUploadInput` field (core 0.9.0-beta.17) gets a client function `fn(input, { body, contentType?, headers?, signal? })`: the file (`File`, `Blob`, `ArrayBuffer`, `Uint8Array`) is the request body, the other fields travel base64url-encoded in `x-plumbus-input` (never in the URL), and the input type leaves the upload field out. Its mutation hook takes the same second argument. Detected from schema metadata (`uploadFieldOf`), so a core without uploads is unaffected.
