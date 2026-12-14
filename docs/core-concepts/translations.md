@@ -166,7 +166,7 @@ import { TranslationProvider } from "@/i18n/provider";
 <TranslationProvider initialLocale={locale} initialMessages={messages[locale ?? defaultLocale]}>
 ```
 
-The page then carries one locale's catalog as data, and another locale's bundle loads when the reader switches. Client code must not import `i18n/messages` (or `i18n/locales/*`) statically, or that bundle comes back. `i18n/config.ts` no longer imports zod (`localeSchema` and `rtlLocaleSchema` are re-exported from a side-effect-free module), so checking a locale doesn't bundle zod either.
+The page then carries one locale's catalog as data, and another locale's bundle loads when the reader switches. Client code must not import `i18n/messages` (or `i18n/locales/*`) statically, or that bundle comes back. `i18n/config.ts` and `i18n/index.ts` do not import or re-export zod (`localeSchema` and `rtlLocaleSchema` live only in `i18n/schema/locale.ts`), so client routes importing `useTranslations` or checking a locale never bundle zod.
 
 Before emitting i18n modules, `plumbus ui generate` runs the same coverage check as `plumbus translation status` (non-empty values vs default-locale key totals). Incomplete locales **fail the command** (`exit 1`). Pass `--skip-locale-parity` to warn and continue (not recommended for CI).
 
@@ -221,9 +221,10 @@ import {
   defaultLocale,
   isLocale,
   localeDir,
-  localeSchema,
   type Locale,
 } from "../i18n/config";
+// Optional Zod schema (kept out of config.ts so client routes never pull zod):
+// import { localeSchema } from "../i18n/schema/locale";
 import { TranslationProvider } from "../i18n/provider";
 
 export default async function RootLayout({ children }: { children: React.ReactNode }) {
@@ -241,7 +242,7 @@ export default async function RootLayout({ children }: { children: React.ReactNo
 }
 ```
 
-`isLocale` wraps `localeSchema.safeParse` (type guard). `localeDir(locale)` returns `"rtl" | "ltr"` via `rtlLocaleSchema` when the app has RTL locales. Prefer `localeSchema.safeParse` / `.parse` when you want Zod's result object directly.
+`isLocale` is a fast Set-backed type guard and `localeDir(locale)` returns `"rtl" | "ltr"` without importing Zod. Import `localeSchema` / `rtlLocaleSchema` from `../i18n/schema/locale` when you want Zod's result object directly.
 
 ## CLI Commands
 

@@ -103,9 +103,12 @@ The generated config includes:
 - `locales`;
 - `defaultLocale` (literal `as const satisfies Locale`);
 - `rtlLocales`;
-- `localeSchema` (`z.enum(locales)` from `@plumbus/core/zod`);
-- `isLocale` (Zod `safeParse` type guard);
-- `localeDir(locale)` → `"rtl" | "ltr"`;
+- `isLocale` (Set-backed type guard — zero Zod dependency);
+- `localeDir(locale)` → `"rtl" | "ltr"`.
+
+Zod schemas live in `i18n/schema/locale.ts` (not re-exported from `i18n/config.ts` or `i18n/index.ts`, so client routes never pull Zod):
+
+- `localeSchema` (`/*#__PURE__*/ z.enum(locales)` from `@plumbus/core/zod`);
 - `rtlLocaleSchema` when at least one RTL locale is present.
 
 Known RTL locales include:
@@ -133,7 +136,7 @@ The generated `i18n/index.ts` exports:
 - `useFormatter`;
 - `useLocale`;
 - locale types and locale constants;
-- `localeSchema`, `isLocale`, `localeDir`;
+- `isLocale`, `localeDir` (import `localeSchema` / `rtlLocaleSchema` from `./schema/locale` when needed);
 - `I18nKey`, `MessageArgsOf`, `MessageKeyOf`, `Messages`, `Namespace` from `keys.ts`;
 - `TranslatedText` (type only) from `translated-text.ts`.
 

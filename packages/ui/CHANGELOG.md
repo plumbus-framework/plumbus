@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.10.0-beta.11 — 2026-12-14 — tree-shakeable i18n config and POST query dedupe
+
+Peer ranges unchanged. Regenerate the client and i18n modules to pick it up. If any code imports `localeSchema` or `rtlLocaleSchema`, import them from `./i18n/schema/locale` instead of `./i18n` or `./i18n/config`.
+
+- **Zero-Zod `i18n/config` & `i18n/index`:** stops re-exporting `localeSchema` / `rtlLocaleSchema` from `i18n/config.ts` and `i18n/index.ts`, and annotates `z.enum(...)` in `i18n/schema/locale.ts` with `/*#__PURE__*/`. Client routes importing `useTranslations` / `useLocale` / `isLocale` / `localeDir` no longer pull Zod into the browser bundle.
+- **`dedupeQueries` for POST `kind: 'query'` capabilities:** gates in-flight query sharing and `forgetSharedQueries()` on `cap.kind === 'query'` instead of `method === 'GET'`. Read-only POST query capabilities now share concurrent identical calls via `sharedQuery` (keyed on method, URL, serialized input, and headers) and no longer invalidate in-flight sibling queries; only mutations (`action` / `job`) call `forgetSharedQueries()`.
+
 ## 0.10.0-beta.10 — 2026-12-14 — ref-counted AbortSignal query dedupe
 
 Peer ranges unchanged. No migration; regenerate the client and hooks to pick it up.
