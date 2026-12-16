@@ -52,6 +52,23 @@ export interface McpServerIdentity {
   instructions?: McpServerInstructions;
 }
 
+/**
+ * Result of async per-request dependency resolution — structurally identical to
+ * `ResolvedRequestDependencies` from `@plumbus/core` so `RouteGeneratorConfig.resolveDependencies`
+ * can be passed directly into `McpServerConfig`.
+ */
+export interface ResolvedMcpDependencies {
+  /** Dependencies for this request (including the resolved `auth` context). */
+  dependencies: ContextDependencies;
+  /** The database `dependencies` were wired against. */
+  db: PostgresJsDatabase;
+  /**
+   * Called once when the request or handler finishes (succeeded, failed, or aborted):
+   * gives back what the resolution holds, such as a data-plane lease.
+   */
+  release?: () => void;
+}
+
 /** Mirrors RouteGeneratorConfig (packages/plumbus-core/src/api/route-generator.ts). */
 export interface McpServerConfig {
   registry: CapabilityRegistry;
@@ -61,6 +78,21 @@ export interface McpServerConfig {
     auth: AuthContext,
     options?: { bypassTenantScope?: boolean },
   ) => ContextDependencies;
+  /**
+   * Optional async alternative to `createDependencies`, mirroring
+   * `RouteGeneratorConfig.resolveDependencies`. Used for every MCP request when present
+   * and ignored when absent.
+   *
+   * The resolved `dependencies.auth` is used for `evaluateAccess`, `isToolAvailable`,
+   * OAuth scope checks, `tools/list`, discovery, and per-caller `server.instructions`.
+   * Throwing rejects the request (on HTTP, `PlumbusError` maps through
+   * `errorToHttpResponse` and unknown errors return 500; in-process/stdio calls fail
+   * closed with an MCP error).
+   */
+  resolveDependencies?: (
+    auth: AuthContext,
+    options?: { bypassTenantScope?: boolean },
+  ) => Promise<ResolvedMcpDependencies>;
   onCapabilityError?: (info: {
     capabilityName: string;
     domain: string;

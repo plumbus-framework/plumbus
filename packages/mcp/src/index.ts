@@ -47,4 +47,5 @@ export type {
   McpServerIdentity,
   McpServerInstructions,
   McpToolCallInfo,
+  ResolvedMcpDependencies,
 } from './types.js';

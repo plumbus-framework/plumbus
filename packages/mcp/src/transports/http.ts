@@ -2,14 +2,14 @@ import { randomUUID } from 'node:crypto';
 import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
-import type { AuthContext } from '@plumbus/core';
-import { createErrorService } from '@plumbus/core/errors';
-import { buildMcpManifest } from '@plumbus/core/mcp';
+import type { AuthContext, CapabilityRegistry } from '@plumbus/core';
+import { createErrorService, errorToHttpResponse, isPlumbusError } from '@plumbus/core/errors';
+import { buildMcpManifest, resolveMcpToolCapability } from '@plumbus/core/mcp';
 import { z } from '@plumbus/core/zod';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { validateMcpServerIdentity } from '../server-identity.js';
 import { anonymousAuthContext, buildManifestFor } from '../tool-visibility.js';
-import type { McpServerConfig } from '../types.js';
+import type { McpServerConfig, ResolvedMcpDependencies } from '../types.js';
 import {
   insufficientScopeChallenge,
   isOversizedBatch,
@@ -600,6 +600,31 @@ export async function registerMcpOnFastify(
       );
     }
 
+    // Resolve async per-request dependencies (tenant binding, live session/role projection)
+    // before scope checks, instructions, or SDK socket handoff.
+    let initialResolved: ResolvedMcpDependencies | undefined;
+    let initialBypassTenantScope = false;
+    let releaseInitialOnce: (() => void) | undefined;
+    if (config.resolveDependencies) {
+      initialBypassTenantScope = bodyBypassesTenantScope(config.registry, request.body);
+      try {
+        initialResolved = await config.resolveDependencies(auth, {
+          bypassTenantScope: initialBypassTenantScope,
+        });
+      } catch (err) {
+        const failure = dependencyErrorToHttp(err);
+        return reply.code(failure.statusCode).send(failure.body);
+      }
+      let released = false;
+      releaseInitialOnce = () => {
+        if (released) return;
+        released = true;
+        initialResolved?.release?.();
+      };
+      releaseWhenDone(reply, releaseInitialOnce);
+      auth = initialResolved.dependencies.auth ?? auth;
+    }
+
     // Scopes are checked on the parsed JSON-RPC body before the SDK owns the socket.
     if (oauth) {
       const scopes = await missingScopeRequirement(oauth, config, request.body, auth);
@@ -613,14 +638,34 @@ export async function registerMcpOnFastify(
 
     if (stateless) {
       // The SDK refuses to reuse a stateless transport: one server + transport per request.
-      // Reuse the already-authenticated principal when the SDK invokes authenticate() with
-      // the exact same Authorization header to avoid verifying the token twice per request.
+      // Reuse the already-authenticated principal (and the initial dependency resolution once,
+      // when `bypassTenantScope` matches) so a single request never verifies or queries twice.
+      let reusableResolved = initialResolved;
+      const baseResolveDependencies = config.resolveDependencies;
       const statelessConfig: McpServerConfig = {
         ...withResolvedIdempotencyStore(config),
         authAdapter: {
           ...config.authAdapter,
           authenticate: async (h) => (h === header ? auth : config.authAdapter.authenticate(h)),
         },
+        ...(baseResolveDependencies
+          ? {
+              resolveDependencies: async (callAuth, callOptions) => {
+                const wantBypass = callOptions?.bypassTenantScope === true;
+                if (
+                  reusableResolved &&
+                  wantBypass === initialBypassTenantScope &&
+                  callAuth === auth
+                ) {
+                  const reused = reusableResolved;
+                  reusableResolved = undefined;
+                  // Lease lifetime is owned by `releaseWhenDone(reply, ...)` above.
+                  return { dependencies: reused.dependencies, db: reused.db };
+                }
+                return baseResolveDependencies(callAuth, callOptions);
+              },
+            }
+          : {}),
       };
       const server = await createMcpServerForCaller(statelessConfig, auth, perCallerServerOptions);
       const transport = new StreamableHTTPServerTransport({
@@ -632,8 +677,12 @@ export async function registerMcpOnFastify(
         void server.close().catch(() => {});
       });
       await server.connect(transport);
-      // Tell Fastify we're taking over the response; the MCP transport
-      // writes directly to reply.raw and will end the response itself.
+      // Long-lived GET SSE streams and DELETE requests never execute a tool with `initialResolved`:
+      // release the admission lease before hijacking so idle streams never pin a data-plane lease.
+      if (request.method !== 'POST') releaseInitialOnce?.();
+      // Tell Fastify we're taking over the response; flush headers set on `reply` by earlier
+      // hooks onto `reply.raw` before hijacking so the MCP transport preserves them.
+      flushReplyHeadersToRaw(reply);
       reply.hijack();
       await transport.handleRequest(request.raw, reply.raw, request.body);
       return;
@@ -651,6 +700,9 @@ export async function registerMcpOnFastify(
       sessions.delete(sessionId);
       sessions.set(sessionId, session);
       trackRequest(session, reply);
+      // Stateful sessions resolve & release fresh dependencies inside each server handler.
+      releaseInitialOnce?.();
+      flushReplyHeadersToRaw(reply);
       reply.hijack();
       await session.transport.handleRequest(request.raw, reply.raw, request.body);
       return;
@@ -724,6 +776,8 @@ export async function registerMcpOnFastify(
       }
     };
     await server.connect(transport);
+    releaseInitialOnce?.();
+    flushReplyHeadersToRaw(reply);
     reply.hijack();
     await transport.handleRequest(request.raw, reply.raw, request.body);
   });
@@ -774,7 +828,22 @@ export async function registerMcpOnFastify(
 
     let manifest: ReturnType<typeof buildMcpManifest>;
     if (auth) {
-      manifest = await buildManifestFor(config, auth);
+      if (config.resolveDependencies) {
+        let resolved: ResolvedMcpDependencies;
+        try {
+          resolved = await config.resolveDependencies(auth);
+        } catch (err) {
+          const failure = dependencyErrorToHttp(err);
+          return reply.code(failure.statusCode).send(failure.body);
+        }
+        try {
+          manifest = await buildManifestFor(config, resolved.dependencies.auth ?? auth);
+        } finally {
+          resolved.release?.();
+        }
+      } else {
+        manifest = await buildManifestFor(config, auth);
+      }
     } else if (oauth || filterAnonymousDiscovery) {
       // Only the tools an anonymous caller may invoke (access policy + isToolAvailable).
       manifest = await buildManifestFor(config, anonymousAuthContext());
@@ -817,6 +886,65 @@ export interface StartHttpServerOptions {
   evictedTaskRetentionMs?: number;
   /** Forwarded to `registerMcpOnFastify` — see `RegisterMcpOnFastifyOptions.filterAnonymousDiscovery`. */
   filterAnonymousDiscovery?: boolean;
+}
+
+/**
+ * Copy headers accumulated on Fastify's `reply` (from `onRequest` / `preHandler` hooks,
+ * e.g. correlation IDs, CORS, or security headers) onto `reply.raw` before `reply.hijack()`,
+ * because hijacked replies bypass Fastify's normal `writeHead` path.
+ */
+function flushReplyHeadersToRaw(reply: FastifyReply): void {
+  const raw = reply.raw;
+  if (raw.headersSent) return;
+  for (const [name, value] of Object.entries(reply.getHeaders())) {
+    if (value === undefined) continue;
+    if (raw.hasHeader(name)) continue;
+    raw.setHeader(name, value);
+  }
+}
+
+/** Run `release` once, when `reply`'s response ends however it ends (mirrors route-generator.ts). */
+function releaseWhenDone(reply: FastifyReply, release: (() => void) | undefined): void {
+  if (!release) return;
+  let done = false;
+  const once = (): void => {
+    if (done) return;
+    done = true;
+    release();
+  };
+  const raw = reply.raw;
+  if (typeof raw?.once !== 'function') {
+    once();
+    return;
+  }
+  raw.once('finish', once);
+  raw.once('close', once);
+}
+
+function dependencyErrorToHttp(err: unknown): {
+  statusCode: number;
+  body: { error: { code: string; message: string; metadata?: Record<string, unknown> } };
+} {
+  if (isPlumbusError(err)) {
+    return errorToHttpResponse(err);
+  }
+  return {
+    statusCode: 500,
+    body: { error: { code: 'internal', message: 'An internal error occurred' } },
+  };
+}
+
+function bodyBypassesTenantScope(registry: CapabilityRegistry, body: unknown): boolean {
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) return false;
+  const msg = body as { method?: unknown; params?: unknown };
+  if (msg.method !== 'tools/call') return false;
+  if (msg.params === null || typeof msg.params !== 'object' || Array.isArray(msg.params)) {
+    return false;
+  }
+  const name = (msg.params as { name?: unknown }).name;
+  if (typeof name !== 'string' || name.length === 0) return false;
+  const cap = resolveMcpToolCapability(registry, name);
+  return cap?.access?.tenantScoped === false;
 }
 
 /** Standalone Fastify server exposing MCP over Streamable HTTP. */

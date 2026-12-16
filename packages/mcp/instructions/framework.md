@@ -34,7 +34,8 @@ This split lets apps generate the MCP manifest without installing the runtime, a
 ```ts
 // from '@plumbus/mcp'
 createMcpServer(config, options?)          // builds an MCP Server from a CapabilityRegistry
-McpServerConfig                            // { registry, db, authAdapter, createDependencies, jobQueue?, onCapabilityError?, onMcpToolCall?, requestTimeoutMs?, maxToolInputElements? }
+McpServerConfig                            // { registry, db, authAdapter, createDependencies, resolveDependencies?, jobQueue?, onCapabilityError?, onMcpToolCall?, requestTimeoutMs?, maxToolInputElements? }
+ResolvedMcpDependencies                    // { dependencies, db, release? } — structurally matches RouteGeneratorConfig.resolveDependencies
 McpToolCallInfo                            // payload passed to onMcpToolCall
 CreateMcpServerOptions                     // { name?, version? }
 
@@ -91,7 +92,7 @@ src/
 ## Critical rules
 
 1. **Capability runtime is unchanged.** Every MCP `tools/call` goes through the same `executeCapability` pipeline as HTTP — validation, access policy, audit. The MCP layer is a thin adapter; it never re-implements those.
-2. **Per-call `ExecutionContext`.** `createDependencies(auth, { bypassTenantScope })` is called once per request; the resulting `ctx` is not reused across concurrent calls.
+2. **Per-call `ExecutionContext`.** `resolveDependencies(auth, { bypassTenantScope })` (when set, calling `release` when done) or `createDependencies(auth, { bypassTenantScope })` is called per request; the resulting `ctx` is not reused across concurrent calls. Access checks, `isToolAvailable`, `tools/list`, discovery, and per-caller `server.instructions` all evaluate against the resolved `dependencies.auth`.
 3. **`@plumbus/core` has no static imports from `@plumbus/mcp`.** Core loads the package only via guarded `import()` in `mcp-serve-context.ts` and `start-worker-pool.ts`. `plumbus doctor` MCP checks use the filesystem only (`node_modules/@plumbus/mcp/package.json`).
 4. **`access.public: true` + `exposeAs: ['mcp']` fails doctor.** Any MCP-exposed capability with `access.public: true` is flagged — not limited to destructive kinds.
 5. **`bypassTenantScope` mirrors HTTP.** When `access.tenantScoped === false`, the runtime calls `createDependencies(auth, { bypassTenantScope: true })`. Tenant-scoped capabilities (the default) still enforce tenant isolation.

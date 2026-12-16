@@ -188,7 +188,7 @@ Optional. Holds claims and results for tools whose capability declares an `idemp
 
 ## Per-request execution
 
-Each `tools/call` creates a fresh `ExecutionContext` via `createDependencies(auth, { bypassTenantScope })` → `createExecutionContext(deps)`, mirroring HTTP route handlers exactly. The `bypassTenantScope` flag is set per-call from `capability.access?.tenantScoped === false` in the `CallToolRequestSchema` handler — the same rule the HTTP route generator applies. Tenant-scoped capabilities (the default) still enforce tenant isolation.
+Each `tools/call` creates a fresh `ExecutionContext` via `resolveDependencies(auth, { bypassTenantScope })` (when provided, releasing its lease when the request finishes) or `createDependencies(auth, { bypassTenantScope })` → `createExecutionContext(deps)`, mirroring HTTP route handlers exactly. When `resolveDependencies` is supplied, `dependencies.auth` is used for `evaluateAccess`, `isToolAvailable`, `tools/list`, discovery, OAuth scope checks, and per-caller `server.instructions`, and throwing rejects the request (`PlumbusError` maps via `errorToHttpResponse` on HTTP). The `bypassTenantScope` flag is set per-call from `capability.access?.tenantScoped === false` in the `CallToolRequestSchema` handler — the same rule the HTTP route generator applies. Tenant-scoped capabilities (the default) still enforce tenant isolation.
 
 Tools with an idempotency policy and a key run through `executeIdempotent` (claim → execute → store) instead of `executeCapability` directly; replays never reach the handler.
 
@@ -209,6 +209,7 @@ onRoutesRegistered(async (app, routeConfig) => {
     db: routeConfig.db,
     authAdapter: routeConfig.authAdapter,
     createDependencies: routeConfig.createDependencies,
+    resolveDependencies: routeConfig.resolveDependencies,
   }, {
     path: '/mcp',                  // default
     discoveryPath: '/mcp/discovery', // default

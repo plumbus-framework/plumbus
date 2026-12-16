@@ -39,7 +39,8 @@ import {
   type ExecutionContext,
 } from '@plumbus/core';
 import { createExecutionContext } from '@plumbus/core/runtime';
-import { errorToHttpResponse } from '@plumbus/core/errors';
+import { errorToHttpResponse, isPlumbusError } from '@plumbus/core/errors';
+import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import {
   assertUniqueMcpToolNames,
   declaresMcpIdempotencyKeyField,
@@ -184,10 +185,15 @@ export function releaseMcpSessionTasks(
   if (config?.durableTaskSessionBinding !== true || !auth?.userId || binding === undefined) return;
   const userId = auth.userId;
   void (async () => {
-    const ctx = createExecutionContext(
-      config.createDependencies(auth, { bypassTenantScope: !auth.tenantId }),
-    );
-    await clearSessionBinding(ctx, userId, binding);
+    const { deps, release } = await resolveDependenciesFor(config, auth, {
+      bypassTenantScope: !auth.tenantId,
+    });
+    try {
+      const ctx = createExecutionContext(deps);
+      await clearSessionBinding(ctx, userId, binding);
+    } finally {
+      release();
+    }
   })().catch(() => {
     /* best effort: the tasks stay bound to the ended session (fail closed) */
   });
@@ -554,6 +560,41 @@ async function resolveAuthContext(config: McpServerConfig, extra: McpExtra): Pro
 }
 
 /**
+ * Resolve execution dependencies for one principal: uses async `resolveDependencies` when
+ * configured, otherwise synchronous `createDependencies`. The returned `authContext` is
+ * `deps.auth` (carrying any roles, scopes, or tenant bound during resolution) and `release`
+ * is idempotent.
+ */
+async function resolveDependenciesFor(
+  config: Pick<McpServerConfig, 'createDependencies' | 'resolveDependencies' | 'db'>,
+  auth: AuthContext,
+  options?: { bypassTenantScope?: boolean },
+): Promise<{
+  deps: ContextDependencies;
+  authContext: AuthContext;
+  db: PostgresJsDatabase;
+  release: () => void;
+}> {
+  if (config.resolveDependencies) {
+    const resolved = await config.resolveDependencies(auth, options);
+    let released = false;
+    const release = (): void => {
+      if (released) return;
+      released = true;
+      resolved.release?.();
+    };
+    return {
+      deps: resolved.dependencies,
+      authContext: resolved.dependencies.auth ?? auth,
+      db: resolved.db,
+      release,
+    };
+  }
+  const deps = config.createDependencies(auth, options);
+  return { deps, authContext: deps.auth ?? auth, db: config.db, release: () => {} };
+}
+
+/**
  * Authenticate the request and assemble the context dependencies for it, without
  * yet building the context. Callers that know about per-invocation attachments —
  * a cancellation signal, a progress reporter — add them to `deps` and build the
@@ -563,25 +604,35 @@ async function resolveDeps(
   config: McpServerConfig,
   extra: McpExtra,
   options: { bypassTenantScope?: boolean; taskAccess?: boolean } = {},
-): Promise<{ deps: ContextDependencies; authContext: AuthContext }> {
-  const authContext = await resolveAuthContext(config, extra);
-  if (options.taskAccess && !authContext.userId)
+): Promise<{
+  deps: ContextDependencies;
+  authContext: AuthContext;
+  db: PostgresJsDatabase;
+  release: () => void;
+}> {
+  const rawAuth = await resolveAuthContext(config, extra);
+  if (options.taskAccess && !rawAuth.userId)
     throw new McpError(ErrorCode.InvalidRequest, 'task.unauthorized');
-  const deps = config.createDependencies(authContext, {
-    bypassTenantScope: options.bypassTenantScope ?? (options.taskAccess && !authContext.tenantId),
+  const { deps, authContext, db, release } = await resolveDependenciesFor(config, rawAuth, {
+    bypassTenantScope: options.bypassTenantScope ?? (options.taskAccess && !rawAuth.tenantId),
   });
   const userAgent = getHeaderValue(extra.requestInfo?.headers, 'user-agent');
   if (userAgent !== undefined) deps.request = { userAgent };
-  return { deps, authContext };
+  return { deps, authContext, db, release };
 }
 
 async function resolveCtx(
   config: McpServerConfig,
   extra: McpExtra,
   options: { bypassTenantScope?: boolean; taskAccess?: boolean } = {},
-): Promise<{ ctx: ExecutionContext; authContext: AuthContext }> {
-  const { deps, authContext } = await resolveDeps(config, extra, options);
-  return { ctx: createExecutionContext(deps), authContext };
+): Promise<{
+  ctx: ExecutionContext;
+  authContext: AuthContext;
+  db: PostgresJsDatabase;
+  release: () => void;
+}> {
+  const { deps, authContext, db, release } = await resolveDeps(config, extra, options);
+  return { ctx: createExecutionContext(deps), authContext, db, release };
 }
 
 function taskRowToWire(task: McpTaskRow): {
@@ -658,7 +709,14 @@ export async function createMcpServerForCaller(
  */
 export async function resolveConnectionPrincipal(config: McpServerConfig): Promise<AuthContext> {
   try {
-    return (await config.authAdapter.authenticate(undefined)) ?? anonymousAuthContext();
+    const auth = (await config.authAdapter.authenticate(undefined)) ?? anonymousAuthContext();
+    if (!config.resolveDependencies) return auth;
+    const { authContext, release } = await resolveDependenciesFor(config, auth);
+    try {
+      return authContext;
+    } finally {
+      release();
+    }
   } catch {
     return anonymousAuthContext();
   }
@@ -702,17 +760,35 @@ export function createMcpServer(
   // Each caller gets its own list: only tools its access policy allows and that
   // `isToolAvailable` keeps. Calls are rechecked on `tools/call` regardless.
   server.setRequestHandler(ListToolsRequestSchema, async (_request, extra) => {
-    const authContext = await resolveAuthContext(config, extra as McpExtra);
-    const manifest = await buildManifestFor(config, authContext);
-    return {
-      tools: manifest.tools.map((tool) => ({
-        name: tool.name,
-        ...(tool.title !== undefined && { title: tool.title }),
-        description: tool.description,
-        inputSchema: tool.inputSchema,
-        annotations: tool.annotations,
-      })),
-    };
+    const rawAuth = await resolveAuthContext(config, extra as McpExtra);
+    let authContext = rawAuth;
+    let release = () => {};
+    if (config.resolveDependencies) {
+      try {
+        const resolved = await resolveDependenciesFor(config, rawAuth);
+        authContext = resolved.authContext;
+        release = resolved.release;
+      } catch (err) {
+        const message = isPlumbusError(err)
+          ? `${err.code}: ${err.message}`
+          : 'An internal error occurred';
+        throw new McpError(ErrorCode.InvalidRequest, message);
+      }
+    }
+    try {
+      const manifest = await buildManifestFor(config, authContext);
+      return {
+        tools: manifest.tools.map((tool) => ({
+          name: tool.name,
+          ...(tool.title !== undefined && { title: tool.title }),
+          description: tool.description,
+          inputSchema: tool.inputSchema,
+          annotations: tool.annotations,
+        })),
+      };
+    } finally {
+      release();
+    }
   });
 
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
@@ -723,445 +799,513 @@ export function createMcpServer(
     if (!cap) return toolNotFound();
 
     const bypassTenantScope = cap.access?.tenantScoped === false;
-    const { deps, authContext } = await resolveDeps(config, extra as McpExtra, {
-      bypassTenantScope,
-    });
-    const ctx = createExecutionContext(deps);
-    // A tool the caller cannot see answers exactly like a missing one, before anything reads
-    // its arguments: no validation issues, no size error, no `forbidden`, so its input fields
-    // and its existence stay hidden.
-    if (
-      !evaluateAccess(cap.access, authContext).allowed ||
-      !(await isToolAvailableFor(config, cap, authContext))
-    ) {
-      return toolNotFound();
+    let deps: ContextDependencies;
+    let authContext: AuthContext;
+    let resolvedDb: PostgresJsDatabase;
+    let releaseDeps: () => void;
+    try {
+      const resolved = await resolveDeps(config, extra as McpExtra, { bypassTenantScope });
+      deps = resolved.deps;
+      authContext = resolved.authContext;
+      resolvedDb = resolved.db;
+      releaseDeps = resolved.release;
+    } catch (err) {
+      if (isPlumbusError(err)) {
+        return capabilityResultToToolResponse({ success: false, error: err });
+      }
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({ code: 'internal', message: 'An internal error occurred' }),
+          },
+        ],
+        isError: true,
+      };
     }
 
-    if (
-      maxToolInputElements !== undefined &&
-      countToolInputElements(request.params.arguments, maxToolInputElements) > maxToolInputElements
-    ) {
-      throw new McpError(
-        ErrorCode.InvalidParams,
-        `Invalid arguments for tool ${toolName}: arguments contain more than the maximum of ${maxToolInputElements} elements`,
-      );
-    }
-    const meta = request.params._meta as
-      | ({ taskMetadata?: unknown; progressToken?: string | number } & Record<string, unknown>)
-      | undefined;
-    const taskMetadata = meta?.taskMetadata;
-    const progressToken = meta?.progressToken;
+    try {
+      const ctx = createExecutionContext(deps);
+      // A tool the caller cannot see answers exactly like a missing one, before anything reads
+      // its arguments: no validation issues, no size error, no `forbidden`, so its input fields
+      // and its existence stay hidden.
+      if (
+        !evaluateAccess(cap.access, authContext).allowed ||
+        !(await isToolAvailableFor(config, cap, authContext))
+      ) {
+        return toolNotFound();
+      }
 
-    // ── Idempotency key (tools whose capability declares a policy) ──
-    let args: Record<string, unknown> = request.params.arguments ?? {};
-    let idempotencyKey: string | undefined;
-    if (cap.idempotency !== undefined) {
-      const extracted = extractIdempotencyKey(meta, args);
-      if (!extracted.ok) return toolValidationError(ctx, extracted.message);
-      args = extracted.args;
-      idempotencyKey = extracted.key;
-      if (cap.idempotency.mode === 'required' && idempotencyKey === undefined) {
-        return toolValidationError(
-          ctx,
-          `Tool ${toolName} requires an idempotency key: send a unique "${MCP_IDEMPOTENCY_KEY_ARGUMENT}" argument per operation and reuse it on retry`,
+      if (
+        maxToolInputElements !== undefined &&
+        countToolInputElements(request.params.arguments, maxToolInputElements) >
+          maxToolInputElements
+      ) {
+        throw new McpError(
+          ErrorCode.InvalidParams,
+          `Invalid arguments for tool ${toolName}: arguments contain more than the maximum of ${maxToolInputElements} elements`,
         );
       }
-    }
+      const meta = request.params._meta as
+        | ({ taskMetadata?: unknown; progressToken?: string | number } & Record<string, unknown>)
+        | undefined;
+      const taskMetadata = meta?.taskMetadata;
+      const progressToken = meta?.progressToken;
 
-    // ── Task-augmented path: kind:'job' + opt-in via taskMetadata ──
-    if (cap.kind === 'job' && taskMetadata !== undefined) {
-      if (!authContext.userId) {
-        return {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify({
-                code: 'unauthorized',
-                message: 'Tasks require an authenticated user',
-              }),
-            },
-          ],
-          isError: true,
-        };
-      }
-      // Access was checked above (a denied caller got `not_found`); only the input remains.
-      const parsedInput = safeParseBounded(cap.input, args);
-      if (!parsedInput.success) {
-        const body = errorToHttpResponse(ctx.errors.validation('Invalid input')).body.error;
-        const issues = toMcpValidationIssues(parsedInput.error.issues);
-        return {
-          content: [{ type: 'text' as const, text: JSON.stringify({ ...body, issues }) }],
-          isError: true,
-        };
-      }
-      // Task storage is always owner/tenant scoped, independent of the tool's data bypass.
-      const taskCtx = createExecutionContext(
-        config.createDependencies(authContext, { bypassTenantScope: !authContext.tenantId }),
-      );
-      // Queued tasks answer as tool content, in-process tasks as a `task` result.
-      const taskAnswer = (wire: TaskWire) =>
-        config.jobQueue
-          ? { content: [{ type: 'text' as const, text: JSON.stringify(wire) }] }
-          : {
-              task: {
-                taskId: wire.taskId,
-                status: wire.status,
-                createdAt: wire.createdAt,
-                lastUpdatedAt: wire.lastUpdatedAt,
-                ttl: wire.ttl,
-              },
-            };
-      // A keyed call creates its task once: a retry with the same key gets that task back
-      // (with its current status) instead of starting the job again.
-      let keyClaim: TaskKeyClaim | undefined;
-      if (idempotencyKey !== undefined) {
-        const claimed = await claimTaskIdempotencyKey(
-          idempotencyStore,
-          cap as CapabilityContract,
-          authContext,
-          idempotencyKey,
-          parsedInput.data,
-          taskCtx,
-        );
-        if (claimed.kind === 'failure') {
-          return capabilityResultToToolResponse({ success: false, error: claimed.error });
-        }
-        if (claimed.kind === 'replay') {
-          const current = await getByIdScoped(taskCtx, claimed.wire.taskId);
-          return taskAnswer(current ? taskRowToWire(current) : claimed.wire);
-        }
-        keyClaim = claimed.claim;
-      }
-      const taskId = crypto.randomUUID();
-      const sessionId = (extra as McpExtra).sessionId;
-      const sessionBinding = durableBinding ? mcpSessionBinding(sessionId) : undefined;
-      // Bound (and counted against the session's cap) before the row exists, so concurrent
-      // creations cannot overshoot it. Unfinished queued tasks are re-read by id at the cap.
-      if (sessionId) {
-        const userId = authContext.userId;
-        const reserved = await reserveTaskBinding(
-          sessionId,
-          taskId,
-          (ids) => findLiveTaskIds(taskCtx, userId, ids),
-          maxLiveTasksPerSession,
-        );
-        if (!reserved) {
-          await keyClaim?.abort();
-          throw new McpError(
-            ErrorCode.InvalidRequest,
-            sessionCapacityMessage(maxLiveTasksPerSession),
+      // ── Idempotency key (tools whose capability declares a policy) ──
+      let args: Record<string, unknown> = request.params.arguments ?? {};
+      let idempotencyKey: string | undefined;
+      if (cap.idempotency !== undefined) {
+        const extracted = extractIdempotencyKey(meta, args);
+        if (!extracted.ok) return toolValidationError(ctx, extracted.message);
+        args = extracted.args;
+        idempotencyKey = extracted.key;
+        if (cap.idempotency.mode === 'required' && idempotencyKey === undefined) {
+          return toolValidationError(
+            ctx,
+            `Tool ${toolName} requires an idempotency key: send a unique "${MCP_IDEMPOTENCY_KEY_ARGUMENT}" argument per operation and reuse it on retry`,
           );
         }
       }
-      let task: McpTaskRow;
-      try {
-        task = await createTask(taskCtx, {
-          id: taskId,
-          userId: authContext.userId,
-          capabilityName: getCanonicalCapabilityName(cap),
-          capabilityDomain: cap.domain,
-          progressToken: progressToken !== undefined ? String(progressToken) : undefined,
-          ...(sessionBinding !== undefined && { sessionBinding }),
-        });
-      } catch (err) {
-        dropTaskBinding(taskId);
-        await keyClaim?.abort();
-        throw err;
-      }
-      markTaskCreated(taskId);
 
-      if (config.jobQueue) {
-        // A queued task finishes in a worker: it stays counted until its row is seen terminal.
-        try {
-          await dispatchQueuedJob({
-            db: config.db,
-            jobQueue: config.jobQueue,
-            capability: cap as CapabilityContract,
-            input: parsedInput.data as Record<string, unknown>,
-            auth: authContext,
-            jobId: taskId,
-            source: JobExecutionSource.Mcp,
-            correlationId: taskId,
-          });
-          await keyClaim?.complete(taskRowToWire(task));
-          return taskAnswer(taskRowToWire(task));
-        } catch (err) {
-          ctx.logger.error('MCP job dispatch failed', { error: err });
-          await keyClaim?.abort();
-          await markStatus(taskCtx, taskId, 'failed', {
-            errorJson: {
-              code: 'dispatch_failed',
-              message: 'An internal error occurred',
-            },
-          }).catch(() => {});
-          markTaskTerminal(taskId);
+      // ── Task-augmented path: kind:'job' + opt-in via taskMetadata ──
+      if (cap.kind === 'job' && taskMetadata !== undefined) {
+        if (!authContext.userId) {
           return {
             content: [
               {
                 type: 'text',
                 text: JSON.stringify({
-                  code: 'dispatch_failed',
-                  message: 'An internal error occurred',
+                  code: 'unauthorized',
+                  message: 'Tasks require an authenticated user',
                 }),
               },
             ],
             isError: true,
           };
         }
-      }
-
-      const abortController = new AbortController();
-      taskAbortRegistry.set(taskId, abortController);
-      const bgDeps = config.createDependencies(authContext, { bypassTenantScope });
-      const bgProgress: NonNullable<ContextDependencies['progress']> = {
-        report: (opts) => {
-          void recordProgress(taskCtx, taskId, opts).catch(() => {});
-          if (progressToken !== undefined) {
-            void server
-              .notification({
-                method: 'notifications/progress',
-                params: {
-                  progressToken,
-                  progress: opts.progress,
-                  total: opts.total,
-                  message: opts.message,
-                },
-              })
-              .catch(() => {});
-          }
-        },
-      };
-      const bgCtx = createExecutionContext({
-        ...bgDeps,
-        signal: abortController.signal,
-        progress: bgProgress,
-      });
-
-      const taskStart = Date.now();
-      void (async () => {
-        let finalStatus: 'success' | 'error' = 'success';
-        let finalErrorCode: string | undefined;
-        try {
-          const result = await executeCapability(cap as CapabilityContract, bgCtx, args);
-          if (abortController.signal.aborted) {
-            finalStatus = 'error';
-            finalErrorCode = 'cancelled';
-            return;
-          }
-          if (result.success) {
-            await markStatus(taskCtx, taskId, 'completed', { payloadJson: result.data });
-          } else {
-            finalStatus = 'error';
-            finalErrorCode = result.error.code;
-            await markStatus(taskCtx, taskId, 'failed', {
-              errorJson: errorToHttpResponse(result.error).body.error,
-            });
-          }
-        } catch (err) {
-          ctx.logger.error('MCP task failed', { error: err });
-          finalStatus = 'error';
-          finalErrorCode = 'internal';
-          try {
-            await markStatus(taskCtx, taskId, 'failed', {
-              errorJson: {
-                code: 'internal',
-                message: 'An internal error occurred',
-              },
-            });
-          } catch {
-            /* swallow — best-effort */
-          }
-        } finally {
-          taskAbortRegistry.delete(taskId);
-          markTaskTerminal(taskId);
-          if (config.onMcpToolCall) {
-            void (async () =>
-              config.onMcpToolCall?.({
-                capabilityName: getCanonicalCapabilityName(cap),
-                domain: cap.domain,
-                durationMs: Date.now() - taskStart,
-                status: finalStatus,
-                errorCode: finalErrorCode,
-                userId: authContext.userId,
-                tenantId: authContext.tenantId,
-                provider: authContext.provider,
-              }))().catch((err) => {
-              const msg = err instanceof Error ? err.message : String(err);
-              console.error(`[plumbus:mcp] onMcpToolCall hook threw (task path): ${msg}`);
-            });
-          }
-          try {
-            const finalTask = await getByIdScoped(taskCtx, taskId);
-            if (finalTask) {
-              await server
-                .notification({
-                  method: 'notifications/tasks/status',
-                  params: taskRowToWire(finalTask),
-                })
-                .catch(() => {});
-            }
-          } catch {
-            /* best-effort notification */
-          }
+        // Access was checked above (a denied caller got `not_found`); only the input remains.
+        const parsedInput = safeParseBounded(cap.input, args);
+        if (!parsedInput.success) {
+          const body = errorToHttpResponse(ctx.errors.validation('Invalid input')).body.error;
+          const issues = toMcpValidationIssues(parsedInput.error.issues);
+          return {
+            content: [{ type: 'text' as const, text: JSON.stringify({ ...body, issues }) }],
+            isError: true,
+          };
         }
-      })();
-
-      await keyClaim?.complete(taskRowToWire(task));
-      return taskAnswer(taskRowToWire(task));
-    }
-
-    // ── Inline (synchronous) path: unchanged behavior + onMcpToolCall hook ──
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
-    const signals: AbortSignal[] = [];
-    if ((extra as McpExtra).signal) signals.push((extra as McpExtra).signal as AbortSignal);
-    if (config.requestTimeoutMs && config.requestTimeoutMs > 0) {
-      const timeoutController = new AbortController();
-      timeoutId = setTimeout(() => timeoutController.abort(), config.requestTimeoutMs);
-      signals.push(timeoutController.signal);
-    }
-    const signal =
-      signals.length === 0
-        ? undefined
-        : signals.length === 1
-          ? signals[0]
-          : AbortSignal.any(signals);
-    // Built here, not before the branch: the timeout is armed only for inline
-    // calls and only once authentication has finished, and the context carries
-    // the resulting signal from birth.
-    const inlineCtx = signal === undefined ? ctx : createExecutionContext({ ...deps, signal });
-
-    const start = Date.now();
-    try {
-      const result =
-        idempotencyKey !== undefined
-          ? await executeIdempotent(cap as CapabilityContract, inlineCtx, args, {
-              key: idempotencyKey,
-              store: idempotencyStore,
-            })
-          : await executeCapability(cap as CapabilityContract, inlineCtx, args);
-      const durationMs = Date.now() - start;
-
-      if (config.onMcpToolCall) {
-        void (async () =>
-          config.onMcpToolCall?.({
-            capabilityName: getCanonicalCapabilityName(cap),
-            domain: cap.domain,
-            durationMs,
-            status: result.success ? 'success' : 'error',
-            errorCode: result.success ? undefined : result.error.code,
-            userId: inlineCtx.auth.userId,
-            tenantId: inlineCtx.auth.tenantId,
-            provider: inlineCtx.auth.provider,
-          }))().catch((err) => {
-          const msg = err instanceof Error ? err.message : String(err);
-          console.error(`[plumbus:mcp] onMcpToolCall hook threw: ${msg}`);
+        // Task storage is always owner/tenant scoped, independent of the tool's data bypass.
+        const taskResolved = await resolveDependenciesFor(config, authContext, {
+          bypassTenantScope: !authContext.tenantId,
         });
+        let taskDepsTransferred = false;
+        try {
+          const taskCtx = createExecutionContext(taskResolved.deps);
+          // Queued tasks answer as tool content, in-process tasks as a `task` result.
+          const taskAnswer = (wire: TaskWire) =>
+            config.jobQueue
+              ? { content: [{ type: 'text' as const, text: JSON.stringify(wire) }] }
+              : {
+                  task: {
+                    taskId: wire.taskId,
+                    status: wire.status,
+                    createdAt: wire.createdAt,
+                    lastUpdatedAt: wire.lastUpdatedAt,
+                    ttl: wire.ttl,
+                  },
+                };
+          // A keyed call creates its task once: a retry with the same key gets that task back
+          // (with its current status) instead of starting the job again.
+          let keyClaim: TaskKeyClaim | undefined;
+          if (idempotencyKey !== undefined) {
+            const claimed = await claimTaskIdempotencyKey(
+              idempotencyStore,
+              cap as CapabilityContract,
+              authContext,
+              idempotencyKey,
+              parsedInput.data,
+              taskCtx,
+            );
+            if (claimed.kind === 'failure') {
+              return capabilityResultToToolResponse({ success: false, error: claimed.error });
+            }
+            if (claimed.kind === 'replay') {
+              const current = await getByIdScoped(taskCtx, claimed.wire.taskId);
+              return taskAnswer(current ? taskRowToWire(current) : claimed.wire);
+            }
+            keyClaim = claimed.claim;
+          }
+          const taskId = crypto.randomUUID();
+          const sessionId = (extra as McpExtra).sessionId;
+          const sessionBinding = durableBinding ? mcpSessionBinding(sessionId) : undefined;
+          // Bound (and counted against the session's cap) before the row exists, so concurrent
+          // creations cannot overshoot it. Unfinished queued tasks are re-read by id at the cap.
+          if (sessionId) {
+            const userId = authContext.userId;
+            const reserved = await reserveTaskBinding(
+              sessionId,
+              taskId,
+              (ids) => findLiveTaskIds(taskCtx, userId, ids),
+              maxLiveTasksPerSession,
+            );
+            if (!reserved) {
+              await keyClaim?.abort();
+              throw new McpError(
+                ErrorCode.InvalidRequest,
+                sessionCapacityMessage(maxLiveTasksPerSession),
+              );
+            }
+          }
+          let task: McpTaskRow;
+          try {
+            task = await createTask(taskCtx, {
+              id: taskId,
+              userId: authContext.userId,
+              capabilityName: getCanonicalCapabilityName(cap),
+              capabilityDomain: cap.domain,
+              progressToken: progressToken !== undefined ? String(progressToken) : undefined,
+              ...(sessionBinding !== undefined && { sessionBinding }),
+            });
+          } catch (err) {
+            dropTaskBinding(taskId);
+            await keyClaim?.abort();
+            throw err;
+          }
+          markTaskCreated(taskId);
+
+          if (config.jobQueue) {
+            // A queued task finishes in a worker: it stays counted until its row is seen terminal.
+            try {
+              await dispatchQueuedJob({
+                db: resolvedDb,
+                jobQueue: config.jobQueue,
+                capability: cap as CapabilityContract,
+                input: parsedInput.data as Record<string, unknown>,
+                auth: authContext,
+                jobId: taskId,
+                source: JobExecutionSource.Mcp,
+                correlationId: taskId,
+              });
+              await keyClaim?.complete(taskRowToWire(task));
+              return taskAnswer(taskRowToWire(task));
+            } catch (err) {
+              ctx.logger.error('MCP job dispatch failed', { error: err });
+              await keyClaim?.abort();
+              await markStatus(taskCtx, taskId, 'failed', {
+                errorJson: {
+                  code: 'dispatch_failed',
+                  message: 'An internal error occurred',
+                },
+              }).catch(() => {});
+              markTaskTerminal(taskId);
+              return {
+                content: [
+                  {
+                    type: 'text',
+                    text: JSON.stringify({
+                      code: 'dispatch_failed',
+                      message: 'An internal error occurred',
+                    }),
+                  },
+                ],
+                isError: true,
+              };
+            }
+          }
+
+          const abortController = new AbortController();
+          taskAbortRegistry.set(taskId, abortController);
+          const bgResolved = await resolveDependenciesFor(config, authContext, {
+            bypassTenantScope,
+          });
+          const bgProgress: NonNullable<ContextDependencies['progress']> = {
+            report: (opts) => {
+              void recordProgress(taskCtx, taskId, opts).catch(() => {});
+              if (progressToken !== undefined) {
+                void server
+                  .notification({
+                    method: 'notifications/progress',
+                    params: {
+                      progressToken,
+                      progress: opts.progress,
+                      total: opts.total,
+                      message: opts.message,
+                    },
+                  })
+                  .catch(() => {});
+              }
+            },
+          };
+          const bgCtx = createExecutionContext({
+            ...bgResolved.deps,
+            signal: abortController.signal,
+            progress: bgProgress,
+          });
+
+          taskDepsTransferred = true;
+          const taskStart = Date.now();
+          void (async () => {
+            let finalStatus: 'success' | 'error' = 'success';
+            let finalErrorCode: string | undefined;
+            try {
+              const result = await executeCapability(cap as CapabilityContract, bgCtx, args);
+              if (abortController.signal.aborted) {
+                finalStatus = 'error';
+                finalErrorCode = 'cancelled';
+                return;
+              }
+              if (result.success) {
+                await markStatus(taskCtx, taskId, 'completed', { payloadJson: result.data });
+              } else {
+                finalStatus = 'error';
+                finalErrorCode = result.error.code;
+                await markStatus(taskCtx, taskId, 'failed', {
+                  errorJson: errorToHttpResponse(result.error).body.error,
+                });
+              }
+            } catch (err) {
+              ctx.logger.error('MCP task failed', { error: err });
+              finalStatus = 'error';
+              finalErrorCode = 'internal';
+              try {
+                await markStatus(taskCtx, taskId, 'failed', {
+                  errorJson: {
+                    code: 'internal',
+                    message: 'An internal error occurred',
+                  },
+                });
+              } catch {
+                /* swallow — best-effort */
+              }
+            } finally {
+              taskAbortRegistry.delete(taskId);
+              markTaskTerminal(taskId);
+              if (config.onMcpToolCall) {
+                void (async () =>
+                  config.onMcpToolCall?.({
+                    capabilityName: getCanonicalCapabilityName(cap),
+                    domain: cap.domain,
+                    durationMs: Date.now() - taskStart,
+                    status: finalStatus,
+                    errorCode: finalErrorCode,
+                    userId: authContext.userId,
+                    tenantId: authContext.tenantId,
+                    provider: authContext.provider,
+                  }))().catch((err) => {
+                  const msg = err instanceof Error ? err.message : String(err);
+                  console.error(`[plumbus:mcp] onMcpToolCall hook threw (task path): ${msg}`);
+                });
+              }
+              try {
+                const finalTask = await getByIdScoped(taskCtx, taskId);
+                if (finalTask) {
+                  await server
+                    .notification({
+                      method: 'notifications/tasks/status',
+                      params: taskRowToWire(finalTask),
+                    })
+                    .catch(() => {});
+                }
+              } catch {
+                /* best-effort notification */
+              } finally {
+                bgResolved.release();
+                taskResolved.release();
+              }
+            }
+          })();
+
+          await keyClaim?.complete(taskRowToWire(task));
+          return taskAnswer(taskRowToWire(task));
+        } finally {
+          if (!taskDepsTransferred) taskResolved.release();
+        }
       }
 
-      if (!result.success && config.onCapabilityError) {
-        void (async () =>
-          config.onCapabilityError?.({
-            capabilityName: getCanonicalCapabilityName(cap),
-            domain: cap.domain,
-            errorCode: result.error.code,
-            errorMessage: result.error.message,
-            metadata: result.error.metadata,
-            userId: inlineCtx.auth.userId,
-            tenantId: inlineCtx.auth.tenantId,
-          }))().catch(() => {
-          /* fire-and-forget */
-        });
+      // ── Inline (synchronous) path: unchanged behavior + onMcpToolCall hook ──
+      let timeoutId: ReturnType<typeof setTimeout> | undefined;
+      const signals: AbortSignal[] = [];
+      if ((extra as McpExtra).signal) signals.push((extra as McpExtra).signal as AbortSignal);
+      if (config.requestTimeoutMs && config.requestTimeoutMs > 0) {
+        const timeoutController = new AbortController();
+        timeoutId = setTimeout(() => timeoutController.abort(), config.requestTimeoutMs);
+        signals.push(timeoutController.signal);
       }
+      const signal =
+        signals.length === 0
+          ? undefined
+          : signals.length === 1
+            ? signals[0]
+            : AbortSignal.any(signals);
+      // Built here, not before the branch: the timeout is armed only for inline
+      // calls and only once authentication has finished, and the context carries
+      // the resulting signal from birth.
+      const inlineCtx = signal === undefined ? ctx : createExecutionContext({ ...deps, signal });
 
-      const issues =
-        !result.success && result.error.code === 'validation'
-          ? inputValidationIssues(cap, args)
-          : undefined;
-      return capabilityResultToToolResponse(result, issues);
+      const start = Date.now();
+      try {
+        const result =
+          idempotencyKey !== undefined
+            ? await executeIdempotent(cap as CapabilityContract, inlineCtx, args, {
+                key: idempotencyKey,
+                store: idempotencyStore,
+              })
+            : await executeCapability(cap as CapabilityContract, inlineCtx, args);
+        const durationMs = Date.now() - start;
+
+        if (config.onMcpToolCall) {
+          void (async () =>
+            config.onMcpToolCall?.({
+              capabilityName: getCanonicalCapabilityName(cap),
+              domain: cap.domain,
+              durationMs,
+              status: result.success ? 'success' : 'error',
+              errorCode: result.success ? undefined : result.error.code,
+              userId: inlineCtx.auth.userId,
+              tenantId: inlineCtx.auth.tenantId,
+              provider: inlineCtx.auth.provider,
+            }))().catch((err) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            console.error(`[plumbus:mcp] onMcpToolCall hook threw: ${msg}`);
+          });
+        }
+
+        if (!result.success && config.onCapabilityError) {
+          void (async () =>
+            config.onCapabilityError?.({
+              capabilityName: getCanonicalCapabilityName(cap),
+              domain: cap.domain,
+              errorCode: result.error.code,
+              errorMessage: result.error.message,
+              metadata: result.error.metadata,
+              userId: inlineCtx.auth.userId,
+              tenantId: inlineCtx.auth.tenantId,
+            }))().catch(() => {
+            /* fire-and-forget */
+          });
+        }
+
+        const issues =
+          !result.success && result.error.code === 'validation'
+            ? inputValidationIssues(cap, args)
+            : undefined;
+        return capabilityResultToToolResponse(result, issues);
+      } finally {
+        if (timeoutId !== undefined) clearTimeout(timeoutId);
+      }
     } finally {
-      if (timeoutId !== undefined) clearTimeout(timeoutId);
+      releaseDeps();
     }
   });
 
   server.setRequestHandler(GetTaskRequestSchema, async (request, extra) => {
-    const { ctx, authContext } = await resolveCtx(config, extra as McpExtra, { taskAccess: true });
-    const task = await getVisibleTask(config, ctx, request.params.taskId, extra as McpExtra);
-    assertTaskOwnership(task, authContext);
-    if (isTerminalTaskStatus(task.status)) {
-      markTaskTerminal(task.id);
-      // A failed or cancelled task's outcome is its status: delivered with this answer.
-      if (task.status !== 'completed') markTaskDelivered(task.id);
+    const { ctx, authContext, release } = await resolveCtx(config, extra as McpExtra, {
+      taskAccess: true,
+    });
+    try {
+      const task = await getVisibleTask(config, ctx, request.params.taskId, extra as McpExtra);
+      assertTaskOwnership(task, authContext);
+      if (isTerminalTaskStatus(task.status)) {
+        markTaskTerminal(task.id);
+        // A failed or cancelled task's outcome is its status: delivered with this answer.
+        if (task.status !== 'completed') markTaskDelivered(task.id);
+      }
+      return taskRowToWire(task);
+    } finally {
+      release();
     }
-    return taskRowToWire(task);
   });
 
   server.setRequestHandler(GetTaskPayloadRequestSchema, async (request, extra) => {
-    const { ctx, authContext } = await resolveCtx(config, extra as McpExtra, { taskAccess: true });
-    const task = await getVisibleTask(config, ctx, request.params.taskId, extra as McpExtra);
-    assertTaskOwnership(task, authContext);
-    if (task.status !== 'completed') {
-      throw new McpError(ErrorCode.InvalidRequest, `task.not_completed: status is ${task.status}`);
+    const { ctx, authContext, release } = await resolveCtx(config, extra as McpExtra, {
+      taskAccess: true,
+    });
+    try {
+      const task = await getVisibleTask(config, ctx, request.params.taskId, extra as McpExtra);
+      assertTaskOwnership(task, authContext);
+      if (task.status !== 'completed') {
+        throw new McpError(
+          ErrorCode.InvalidRequest,
+          `task.not_completed: status is ${task.status}`,
+        );
+      }
+      markTaskTerminal(task.id);
+      markTaskDelivered(task.id);
+      return (task.payloadJson ?? {}) as Record<string, unknown>;
+    } finally {
+      release();
     }
-    markTaskTerminal(task.id);
-    markTaskDelivered(task.id);
-    return (task.payloadJson ?? {}) as Record<string, unknown>;
   });
 
   server.setRequestHandler(CancelTaskRequestSchema, async (request, extra) => {
-    const { ctx, authContext } = await resolveCtx(config, extra as McpExtra, { taskAccess: true });
-    const task = await getVisibleTask(config, ctx, request.params.taskId, extra as McpExtra);
-    assertTaskOwnership(task, authContext);
-    if (task.status === 'working') {
-      await markStatus(ctx, task.id, 'cancelled');
-      const controller = taskAbortRegistry.get(task.id);
-      if (controller) {
-        taskAbortRegistry.delete(task.id);
-        controller.abort();
+    const { ctx, authContext, release } = await resolveCtx(config, extra as McpExtra, {
+      taskAccess: true,
+    });
+    try {
+      const task = await getVisibleTask(config, ctx, request.params.taskId, extra as McpExtra);
+      assertTaskOwnership(task, authContext);
+      if (task.status === 'working') {
+        await markStatus(ctx, task.id, 'cancelled');
+        const controller = taskAbortRegistry.get(task.id);
+        if (controller) {
+          taskAbortRegistry.delete(task.id);
+          controller.abort();
+        }
+        markTaskTerminal(task.id);
       }
-      markTaskTerminal(task.id);
+      const updated = await getByIdScoped(ctx, request.params.taskId);
+      return taskRowToWire(updated ?? task);
+    } finally {
+      release();
     }
-    const updated = await getByIdScoped(ctx, request.params.taskId);
-    return taskRowToWire(updated ?? task);
   });
 
   server.setRequestHandler(ListTasksRequestSchema, async (_request, extra) => {
-    const { ctx, authContext } = await resolveCtx(config, extra as McpExtra, { taskAccess: true });
-    const mcpTaskData = ctx.data as Record<
-      string,
-      { findMany: (q?: Record<string, unknown>, o?: { limit?: number }) => Promise<unknown[]> }
-    >;
-    const mcpTask = mcpTaskData.McpTask;
-    if (!mcpTask) {
-      throw new McpError(ErrorCode.InvalidRequest, 'McpTask entity not registered');
-    }
-    const sessionId = (extra as McpExtra).sessionId;
-    const owner = { userId: authContext.userId, tenantId: authContext.tenantId ?? null };
-    // Durable mode: the session's own rows may be crowded out of the principal's first page
-    // by other sessions' rows, so read both pages concurrently and list own rows first.
-    const sessionBinding = durableBinding ? mcpSessionBinding(sessionId) : undefined;
-    const sessionBindingBuf =
-      sessionBinding !== undefined ? Buffer.from(sessionBinding, 'utf8') : undefined;
-    const [rows, own] = await Promise.all([
-      mcpTask.findMany(owner, { limit: 100 }) as Promise<McpTaskRow[]>,
-      sessionBinding !== undefined
-        ? (mcpTask.findMany({ ...owner, sessionBinding }, { limit: 100 }) as Promise<McpTaskRow[]>)
-        : Promise.resolve([] as McpTaskRow[]),
-    ]);
-    const seen = new Set<string>();
-    const tasks: ReturnType<typeof taskRowToWire>[] = [];
-    const expectedTenant = authContext.tenantId ?? undefined;
-    for (const batch of [own, rows]) {
-      for (const row of batch) {
-        if (tasks.length >= 100) break;
-        if (seen.has(row.id)) continue;
-        seen.add(row.id);
-        if ((row.tenantId ?? undefined) !== expectedTenant) continue;
-        if (!isRowVisibleToSession(config, row, sessionId, sessionBindingBuf)) continue;
-        tasks.push(taskRowToWire(row));
+    const { ctx, authContext, release } = await resolveCtx(config, extra as McpExtra, {
+      taskAccess: true,
+    });
+    try {
+      const mcpTaskData = ctx.data as Record<
+        string,
+        { findMany: (q?: Record<string, unknown>, o?: { limit?: number }) => Promise<unknown[]> }
+      >;
+      const mcpTask = mcpTaskData.McpTask;
+      if (!mcpTask) {
+        throw new McpError(ErrorCode.InvalidRequest, 'McpTask entity not registered');
       }
-      if (tasks.length >= 100) break;
+      const sessionId = (extra as McpExtra).sessionId;
+      const owner = { userId: authContext.userId, tenantId: authContext.tenantId ?? null };
+      // Durable mode: the session's own rows may be crowded out of the principal's first page
+      // by other sessions' rows, so read both pages concurrently and list own rows first.
+      const sessionBinding = durableBinding ? mcpSessionBinding(sessionId) : undefined;
+      const sessionBindingBuf =
+        sessionBinding !== undefined ? Buffer.from(sessionBinding, 'utf8') : undefined;
+      const [rows, own] = await Promise.all([
+        mcpTask.findMany(owner, { limit: 100 }) as Promise<McpTaskRow[]>,
+        sessionBinding !== undefined
+          ? (mcpTask.findMany({ ...owner, sessionBinding }, { limit: 100 }) as Promise<
+              McpTaskRow[]
+            >)
+          : Promise.resolve([] as McpTaskRow[]),
+      ]);
+      const seen = new Set<string>();
+      const tasks: ReturnType<typeof taskRowToWire>[] = [];
+      const expectedTenant = authContext.tenantId ?? undefined;
+      for (const batch of [own, rows]) {
+        for (const row of batch) {
+          if (tasks.length >= 100) break;
+          if (seen.has(row.id)) continue;
+          seen.add(row.id);
+          if ((row.tenantId ?? undefined) !== expectedTenant) continue;
+          if (!isRowVisibleToSession(config, row, sessionId, sessionBindingBuf)) continue;
+          tasks.push(taskRowToWire(row));
+        }
+        if (tasks.length >= 100) break;
+      }
+      return { tasks };
+    } finally {
+      release();
     }
-    return { tasks };
   });
 
   return server;
