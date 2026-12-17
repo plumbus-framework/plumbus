@@ -1,5 +1,16 @@
 # @plumbus/core changelog
 
+## 0.9.0-beta.26 — 2026-12-17 — database efficiency, idempotency heartbeat, and retention classes
+
+Peer ranges unchanged. No required migration; see the behaviour change on `connectPostgresDatabase()` below.
+
+- **Default main-pool `idle_timeout: 30` (`connectPostgresDatabase`):** main pools now default `idle_timeout` to 30 seconds (override with `DATABASE_POOL_IDLE_TIMEOUT_SEC` / `poolIdleTimeoutSec`; `0` disables idle closing) and forward `poolConnectTimeoutSec` when set so idle connections scale down automatically.
+- **Connection-budgeted data-plane sockets (`openDataPlaneConnection`):** fixes custom `socket` wiring for `postgres-js` under `maxTotalConnections` (SNI host, `removeAllListeners` wrapper, single-release accounting) so the shared connection ceiling holds reliably across many tenant planes.
+- **Idempotency lease heartbeat (`DatabaseIdempotencyStore`, `executeIdempotent`, `idempotent-execution`):** adds opt-in `renewLease` / `heartbeatIntervalMs` / `maxLeaseDurationMs` (default 30 minutes) so long-running non-transactional idempotent capabilities keep their in-progress lease alive while stopping before completion and bounding hung requests.
+- **Repository projection on `findPage`:** adds `fields` projection support to `findPage` while automatically preserving keyset cursor columns before projecting rows.
+- **Outbox dispatcher:** adds `tenantListCacheMs` caching for `listTenantRefs` and skips unconditional stale-sweep writes when no work is due.
+- **Opt-in framework retention classes (`pruneFrameworkTables`):** adds opt-in `failedFlows` (`flow_executions`, durable `execution_state` + children, `flow_dead_letter`) and `approvals` (`approval_request`, `approval_decision`, `human_task`, skipping requests with open/claimed tasks and counting cascaded task deletes).
+
 ## 0.9.0-beta.25 — 2026-12-14 — shared ESM config loading and Drizzle schema memoization
 
 Peer ranges unchanged. No required migration.

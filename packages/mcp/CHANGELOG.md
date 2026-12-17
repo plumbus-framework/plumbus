@@ -1,5 +1,13 @@
 # @plumbus/mcp changelog
 
+## 0.8.0-beta.5 — 2026-12-17 — per-request dependency resolution and stateless HTTP hardening
+
+Peer ranges unchanged. No migration.
+
+- **Per-request dependency resolution (`resolveDependencies`):** resolves caller-specific dependencies and auth context for MCP access checks, tool discovery, instructions, and background task execution, releasing dependency leases once each request settles and mapping resolver errors safely.
+- **Stateless Streamable HTTP (`registerMcpOnFastify`):** rejects standalone `GET` SSE streams and `DELETE` requests with `405 Method Not Allowed` (`Allow: POST`) before dependency resolution so idle streams cannot pin a data-plane lease.
+- **`onMcpToolCall` observability hook:** awaited before releasing per-request dependencies (both inline and task paths) so database/audit writes run inside the active lease, and now includes `sessionId` when present.
+
 ## 0.8.0-beta.4 — 2026-12-14 — security fixes
 
 Peer ranges unchanged. No migration.
