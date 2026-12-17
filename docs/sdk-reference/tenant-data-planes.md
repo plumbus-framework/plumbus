@@ -292,8 +292,10 @@ With `outboxIdleBackoffMaxMs` set, a plane whose visit found nothing is skipped 
 long after each idle visit (starting from the poll interval) up to that cap, and is visited
 every poll again as soon as a visit finds work. The cap is also the longest an event written
 to an idle plane waits before it is dispatched, so choose it against your event latency
-budget. The dispatcher's `wake(tenantRef?)` ends a plane's back-off early for a host that
-knows it just wrote to that outbox.
+budget. The dispatcher also caches `listTenantRefs()` for `Math.min(outboxIdleBackoffMaxMs, 10_000)` ms
+by default (overridable via `tenantListCacheMs`) so idle fleets do not re-query the tenant list
+every second. The dispatcher's `wake(tenantRef?)` ends a plane's back-off early and refreshes
+cached tenant refs for a host that knows it just wrote to that outbox.
 
 Skipping planes that have no work without visiting them needs a signal outside the plane
 (event outbox rows are written in the tenant's own transaction, on the tenant's database); the

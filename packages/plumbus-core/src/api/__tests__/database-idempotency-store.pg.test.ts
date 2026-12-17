@@ -558,4 +558,25 @@ describe('database idempotency store: resolveDatabase (records on another plane)
     expect(response.statusCode).toBeGreaterThanOrEqual(500);
     expect(state.runs).toEqual([]);
   }, 30_000);
+
+  it('heartbeats the lease while a slow request runs past leaseMs so a retry still sees 409', async () => {
+    const db = await database('idem_hb', BUSINESS_DDL + requestIdempotencyDdl());
+    const state = probe();
+    const held = gate();
+    state.holds.set('A-1', held);
+    const entered = new Promise<void>((resolve) => state.entered.set('A-1', resolve));
+    const app = server(db, placeOrder(state, false), {}, 450);
+
+    const slow = post(app, 'k-hb', { orderRef: 'A' });
+    await entered;
+    // Wait longer than leaseMs (450 ms); heartbeat (150 ms) keeps the claim alive.
+    await new Promise((resolve) => setTimeout(resolve, 750));
+    const retry = await post(app, 'k-hb', { orderRef: 'A' });
+    expect(retry.statusCode).toBe(409);
+
+    held.open();
+    const finished = await slow;
+    expect(finished.statusCode).toBe(200);
+    expect(state.runs).toEqual(['A-1']);
+  }, 30_000);
 });

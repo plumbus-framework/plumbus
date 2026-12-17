@@ -357,14 +357,51 @@ export async function runIdempotent<T>(
     }
   };
 
+  let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+  const stopHeartbeat = () => {
+    if (heartbeatTimer !== undefined) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = undefined;
+    }
+  };
+  if (
+    store.renewLease &&
+    typeof store.heartbeatIntervalMs === 'number' &&
+    store.heartbeatIntervalMs > 0
+  ) {
+    const renewLease = store.renewLease.bind(store);
+    const maxLeaseDurationMs = store.maxLeaseDurationMs ?? 30 * 60_000;
+    const deadlineAt = Date.now() + maxLeaseDurationMs;
+    let renewing = false;
+    heartbeatTimer = setInterval(() => {
+      if (Date.now() >= deadlineAt) {
+        stopHeartbeat();
+        return;
+      }
+      if (renewing) return;
+      renewing = true;
+      void renewLease(storeKey, lease)
+        .then((alive) => {
+          if (!alive) stopHeartbeat();
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          renewing = false;
+        });
+    }, store.heartbeatIntervalMs);
+    heartbeatTimer.unref?.();
+  }
+
   let result: CapabilityResult<T>;
   try {
     result = await execute(execCtx);
   } catch (err) {
+    stopHeartbeat();
     release({ status: 'failed' });
     await abort();
     throw err;
   }
+  stopHeartbeat();
   if (!result.success) {
     release({ status: 'failed' });
     await abort();

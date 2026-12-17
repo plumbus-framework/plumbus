@@ -1019,8 +1019,26 @@ export function createRepository<
       const order = keys.map((key, i) =>
         key.dir === 'asc' ? asc(keyColumns[i]) : desc(keyColumns[i]),
       );
-      const result = await db
-        .select()
+      let selection: Record<string, unknown> | undefined;
+      let selectedFields: string[] | undefined;
+      if (options.fields !== undefined) {
+        const { columns, columnNames } = getColumnMeta();
+        const selected = resolveSelectedFields(options.fields, columnNames);
+        if (selected) {
+          selectedFields = selected;
+          selection = {};
+          for (const name of selected) {
+            selection[name] = columns[name];
+          }
+          for (const key of keys) {
+            if (!(key.column in selection)) {
+              selection[key.column] = columns[key.column];
+            }
+          }
+        }
+      }
+      const queryBuilder = selection ? db.select(selection as any) : db.select();
+      const result = await queryBuilder
         .from(table)
         .where(combine(conditions))
         .orderBy(...order)
@@ -1029,9 +1047,21 @@ export function createRepository<
       const more = rows.length > pageSize;
       const pageRows = more ? rows.slice(0, pageSize) : rows;
       const last = pageRows[pageRows.length - 1];
+      const nextCursor = more && last ? encodeKeysetCursor(entity.name, keys, last) : null;
+      const decrypted = decryptRows(pageRows);
+      const projected =
+        selectedFields === undefined
+          ? decrypted
+          : decrypted.map((row) => {
+              const out: Record<string, unknown> = {};
+              for (const name of selectedFields) {
+                if (name in row) out[name] = row[name];
+              }
+              return out;
+            });
       return {
-        rows: decryptRows(pageRows) as T[],
-        nextCursor: more && last ? encodeKeysetCursor(entity.name, keys, last) : null,
+        rows: projected as T[],
+        nextCursor,
       };
     },
 

@@ -96,8 +96,17 @@ function postgresSessionTimeouts(config: {
 }
 
 /**
+ * Default idle timeout (seconds) for the process's main Postgres pool so idle spine
+ * connections scale down instead of remaining open indefinitely. Explicit
+ * `DATABASE_POOL_IDLE_TIMEOUT_SEC=0` restores postgres.js's never-close behavior.
+ */
+export const DEFAULT_DATABASE_POOL_IDLE_TIMEOUT_SEC = 30;
+
+/**
  * Open the process's main pool (server, worker, operational CLI commands). `config.poolSize`
  * (`DATABASE_POOL_SIZE`) is the pool's `max`; left unset, postgres.js opens up to 10.
+ * `idle_timeout` defaults to `DEFAULT_DATABASE_POOL_IDLE_TIMEOUT_SEC` (30 s) unless
+ * `config.poolIdleTimeoutSec` overrides it (`0` disables idle closing).
  * `statementTimeoutMs` / `idleInTransactionTimeoutMs` become the sessions' server-side
  * `statement_timeout` / `idle_in_transaction_session_timeout`; only this pool carries them —
  * `migrate`'s maintenance connections do not, so long DDL is never cut.
@@ -106,9 +115,23 @@ export async function connectPostgresDatabase(config: DatabaseConfig): Promise<D
   const postgresModule = (await import('postgres')).default;
   const { drizzle } = await import('drizzle-orm/postgres-js');
   const timeouts = postgresSessionTimeouts(config);
+  const idleTimeout =
+    typeof config.poolIdleTimeoutSec === 'number' &&
+    Number.isFinite(config.poolIdleTimeoutSec) &&
+    config.poolIdleTimeoutSec >= 0
+      ? Math.floor(config.poolIdleTimeoutSec)
+      : DEFAULT_DATABASE_POOL_IDLE_TIMEOUT_SEC;
+  const connectTimeout =
+    typeof config.poolConnectTimeoutSec === 'number' &&
+    Number.isFinite(config.poolConnectTimeoutSec) &&
+    config.poolConnectTimeoutSec > 0
+      ? Math.floor(config.poolConnectTimeoutSec)
+      : undefined;
   const sql = postgresModule({
     ...postgresConnectionOptions(config),
     ...(config.poolSize === undefined ? {} : { max: config.poolSize }),
+    idle_timeout: idleTimeout,
+    ...(connectTimeout === undefined ? {} : { connect_timeout: connectTimeout }),
     ...(Object.keys(timeouts).length > 0 ? { connection: timeouts } : {}),
   });
   return { db: drizzle(sql), sql };

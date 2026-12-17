@@ -164,4 +164,15 @@ describe('connectPostgresDatabase session timeouts', () => {
     });
     expect(withZeroIdleTimeout.idle_timeout).toBe(0);
   });
+
+  it('defaults idle_timeout to 30s on connectPostgresDatabase and honors poolIdleTimeoutSec overrides', async () => {
+    await connectPostgresDatabase(base);
+    expect(vi.mocked(postgres)).toHaveBeenCalledWith(expect.objectContaining({ idle_timeout: 30 }));
+
+    vi.mocked(postgres).mockClear();
+    await connectPostgresDatabase({ ...base, poolIdleTimeoutSec: 0, poolConnectTimeoutSec: 12 });
+    expect(vi.mocked(postgres)).toHaveBeenCalledWith(
+      expect.objectContaining({ idle_timeout: 0, connect_timeout: 12 }),
+    );
+  });
 });

@@ -87,11 +87,17 @@ export interface DatabaseIdempotencyStoreOptions {
   ) => IdempotencyDatabaseTarget | undefined | Promise<IdempotencyDatabaseTarget | undefined>;
   /**
    * How long a claim holds the key before a retry may run the request again (default 60 s).
-   * Make it longer than the slowest idempotent capability: a request still running when its
-   * lease lapses can be overtaken by a retry, and then its own completion is refused and its
-   * transaction rolled back.
+   * Active executions extend the lease automatically via `heartbeatIntervalMs` so long-running
+   * capabilities keep ownership until they finish, while a crashed process stops renewing and
+   * its claim lapses after `leaseMs`.
    */
   leaseMs?: number;
+  /**
+   * How often active executions renew an `in-progress` claim's lease in milliseconds
+   * (default: `Math.max(100, Math.floor(leaseMs / 3))`). Set `false` to disable automatic
+   * lease renewal.
+   */
+  heartbeatIntervalMs?: number | false;
   /** Retention when the route declares no `api.idempotency.ttl` (default 24 h). */
   defaultTtlMs?: number;
   /** Schema of the table on tenant data planes. Default the framework schema (`core_plumbus`). */
@@ -237,6 +243,10 @@ export function createDatabaseIdempotencyStore(
   options: DatabaseIdempotencyStoreOptions = {},
 ): IdempotencyStore {
   const leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
+  const heartbeatIntervalMs =
+    options.heartbeatIntervalMs === false
+      ? undefined
+      : (options.heartbeatIntervalMs ?? Math.max(100, Math.floor(leaseMs / 3)));
   const defaultTtlMs = options.defaultTtlMs ?? DEFAULT_TTL_MS;
   const tenantSchema = options.tenantSchema ?? FRAMEWORK_SCHEMA;
   const sweepIntervalMs = options.sweepIntervalMs ?? SWEEP_INTERVAL_MS;
@@ -491,7 +501,28 @@ export function createDatabaseIdempotencyStore(
 
   return {
     kind: 'database',
+    ...(heartbeatIntervalMs !== undefined ? { heartbeatIntervalMs } : {}),
     claim,
+
+    async renewLease(key, storeOptions) {
+      const token = storeOptions?.claimToken;
+      if (!token) return false;
+      const resolvedTarget = target(storeOptions);
+      const keyHash = resolvedTarget.keyHash ?? sha256(key);
+      const lease = `${leaseMs} milliseconds`;
+      const rows = asRows(
+        await resolvedTarget.database.execute(sql`
+          UPDATE ${sql.raw(resolvedTarget.table)}
+          SET lease_expires_at = now() + ${lease}::interval,
+              expires_at = GREATEST(expires_at, now() + ${lease}::interval)
+          WHERE key_hash = ${keyHash}
+            AND state = 'in-progress'
+            AND claim_token = ${token}::uuid
+          RETURNING key_hash
+        `),
+      );
+      return rows.length > 0;
+    },
 
     async completeInTransaction(tx, key, result, storeOptions) {
       // A key kept on another database than the capability's transaction cannot commit with

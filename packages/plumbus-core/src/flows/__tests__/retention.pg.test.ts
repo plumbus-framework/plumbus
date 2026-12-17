@@ -13,6 +13,7 @@ import {
   createDurableTestHarness,
   type DurableTestHarness,
   flowExecutionsDdl,
+  tenantApprovalDdl,
 } from '../../durable/index.js';
 import { ConsumerRegistry, createInMemoryQueue } from '../../events/index.js';
 import { createSingleDataPlaneResolver } from '../../tenancy/index.js';
@@ -386,6 +387,89 @@ describe('framework retention', () => {
       expect(tenantHint).toBeDefined();
     });
   }, 30_000);
+
+  it('prunes old failed flows, dead letters, and settled approvals when enabled', async () => {
+    await withHarness(async ({ tenantDb, spineDb, coreSchema }) => {
+      await applyDdl(tenantDb, tenantApprovalDdl(coreSchema));
+      const oldFailed = await flowRow(tenantDb, 'failed', OLD);
+      const recentFailed = await flowRow(tenantDb, 'failed', RECENT);
+      await durableState(tenantDb, oldFailed, 'failed', true, OLD);
+      await durableState(tenantDb, recentFailed, 'failed', true, RECENT);
+      await hint(spineDb, oldFailed, 1, 'acknowledged', OLD);
+
+      await tenantDb.execute(sql`
+        INSERT INTO flow_dead_letter (execution_id, flow_name, input, last_error, failed_at) VALUES
+          (${oldFailed}, 'demo', '{}'::jsonb, 'err', ${OLD}),
+          (${recentFailed}, 'demo', '{}'::jsonb, 'err', ${RECENT})
+      `);
+
+      await tenantDb.execute(sql`
+        INSERT INTO core_plumbus.approval_request (
+          approval_request_id, capability_id, definition_version, input_digest,
+          risk_class, review_reason, state, tenant_id, execution_id,
+          created_at, expires_at, updated_at
+        ) VALUES
+          ('req-old-rej', 'cap.a', '1', 'd1', 'high', 'policy', 'rejected', 'tenant-a', ${oldFailed}, ${OLD}, ${OLD}, ${OLD}),
+          ('req-old-app-exp', 'cap.a', '1', 'd2', 'high', 'policy', 'approved', 'tenant-a', ${oldFailed}, ${OLD}, ${OLD}, ${OLD}),
+          ('req-old-open-task', 'cap.a', '1', 'd5', 'high', 'policy', 'rejected', 'tenant-a', null, ${OLD}, ${OLD}, ${OLD}),
+          ('req-pending', 'cap.a', '1', 'd3', 'high', 'policy', 'pending', 'tenant-a', null, ${OLD}, ${RECENT}, ${OLD}),
+          ('req-recent-rej', 'cap.a', '1', 'd4', 'high', 'policy', 'rejected', 'tenant-a', null, ${RECENT}, ${RECENT}, ${RECENT})
+      `);
+      await tenantDb.execute(sql`
+        INSERT INTO core_plumbus.approval_decision (
+          approval_decision_id, approval_request_id, approver_account_id, decision, decided_at
+        ) VALUES
+          ('dec-old', 'req-old-rej', 'u1', 'rejected', ${OLD}),
+          ('dec-recent', 'req-recent-rej', 'u1', 'rejected', ${RECENT})
+      `);
+      await tenantDb.execute(sql`
+        INSERT INTO core_plumbus.human_task (
+          human_task_id, kind, state, approval_request_id, execution_id,
+          created_at, expires_at, updated_at
+        ) VALUES
+          ('task-old-linked', 'approval', 'rejected', 'req-old-rej', ${oldFailed}, ${OLD}, ${OLD}, ${OLD}),
+          ('task-open-linked', 'approval', 'open', 'req-old-open-task', null, ${OLD}, ${RECENT}, ${OLD}),
+          ('task-old-standalone', 'review', 'completed', null, null, ${OLD}, ${OLD}, ${OLD}),
+          ('task-open', 'review', 'open', null, null, ${OLD}, ${RECENT}, ${OLD})
+      `);
+
+      const result = await pruneFrameworkTables(tenantDb, {
+        keepDays: 30,
+        spineDb,
+        failedFlows: { keepDays: 30 },
+        approvals: { keepDays: 30 },
+      });
+
+      expect(result.failedFlowExecutions).toBe(1);
+      expect(result.failedDurableExecutions).toBe(1);
+      expect(result.flowDeadLetters).toBe(1);
+      expect(result.spineHints).toBe(1);
+      expect(result.approvalRequests).toBe(2);
+      expect(result.humanTasks).toBe(2);
+
+      expect(await ids(tenantDb, sql`SELECT id::text AS id FROM flow_executions`)).toEqual([
+        recentFailed,
+      ]);
+      expect(await ids(tenantDb, sql`SELECT execution_id AS id FROM flow_dead_letter`)).toEqual([
+        recentFailed,
+      ]);
+      expect(
+        await ids(
+          tenantDb,
+          sql`SELECT approval_request_id AS id FROM core_plumbus.approval_request`,
+        ),
+      ).toEqual(['req-old-open-task', 'req-pending', 'req-recent-rej']);
+      expect(
+        await ids(
+          tenantDb,
+          sql`SELECT approval_decision_id AS id FROM core_plumbus.approval_decision`,
+        ),
+      ).toEqual(['dec-recent']);
+      expect(
+        await ids(tenantDb, sql`SELECT human_task_id AS id FROM core_plumbus.human_task`),
+      ).toEqual(['task-open', 'task-open-linked']);
+    });
+  });
 
   it('rejects invalid retention options when the pool is built', async () => {
     await withHarness(async (harness) => {

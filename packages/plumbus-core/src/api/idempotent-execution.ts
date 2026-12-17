@@ -81,11 +81,22 @@ export async function executeIdempotently<T>(
   const options: IdempotencyStoreOptions | undefined =
     claim.token === undefined ? params.options : { ...params.options, claimToken: claim.token };
 
+  let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+  const stopHeartbeat = () => {
+    if (heartbeatTimer !== undefined) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = undefined;
+    }
+  };
+
   let completedInTransaction = false;
   const completeInTransaction = store.completeInTransaction?.bind(store);
   const executeOptions: ExecuteCapabilityOptions | undefined = completeInTransaction
     ? {
         beforeCommit: async (tx, output) => {
+          // Stop renewal before touching the claim row inside the business transaction so a
+          // background heartbeat cannot wait on the row lock held by this transaction.
+          stopHeartbeat();
           // `false`: the store keeps this key on another database; complete after the call.
           completedInTransaction =
             (await completeInTransaction(tx, key, output, options)) !== false;
@@ -93,14 +104,44 @@ export async function executeIdempotently<T>(
       }
     : undefined;
 
+  if (
+    store.renewLease &&
+    typeof store.heartbeatIntervalMs === 'number' &&
+    store.heartbeatIntervalMs > 0
+  ) {
+    const renewLease = store.renewLease.bind(store);
+    const maxLeaseDurationMs = store.maxLeaseDurationMs ?? 30 * 60_000;
+    const deadlineAt = Date.now() + maxLeaseDurationMs;
+    let renewing = false;
+    heartbeatTimer = setInterval(() => {
+      if (Date.now() >= deadlineAt) {
+        stopHeartbeat();
+        return;
+      }
+      if (renewing) return;
+      renewing = true;
+      void renewLease(key, options)
+        .then((alive) => {
+          if (!alive) stopHeartbeat();
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          renewing = false;
+        });
+    }, store.heartbeatIntervalMs);
+    heartbeatTimer.unref?.();
+  }
+
   try {
     let result: CapabilityResult<T>;
     try {
       result = await params.execute(executeOptions);
     } catch (execErr) {
+      stopHeartbeat();
       await store.abort(key, options);
       throw execErr;
     }
+    stopHeartbeat();
     if (result.success) {
       if (!completedInTransaction) await store.complete(key, result.data, options);
     } else {
@@ -108,6 +149,7 @@ export async function executeIdempotently<T>(
     }
     return { kind: 'executed', result };
   } finally {
+    stopHeartbeat();
     store.release?.(key, options);
   }
 }

@@ -96,12 +96,30 @@ export interface IdempotencyCompleteOptions
 export interface IdempotencyStore {
   /** `'memory'` for a process-local store; production and staging warn when one is active. */
   readonly kind?: string;
+  /**
+   * Optional lease renewal interval in milliseconds for long-running executions. When set
+   * alongside `renewLease`, execution wrappers renew the active claim periodically until the
+   * handler finishes so slow operations do not lose their lease mid-flight.
+   */
+  readonly heartbeatIntervalMs?: number;
+  /**
+   * Maximum wall-clock duration in milliseconds that an execution wrapper will keep heartbeating
+   * a claim before stopping renewal so a hung (not crashed) process cannot pin a key indefinitely.
+   * Default: 30 minutes when unset.
+   */
+  readonly maxLeaseDurationMs?: number;
   claim(
     key: string,
     payloadHash: string,
     principal: IdempotencyPrincipal,
     options?: IdempotencyClaimOptions,
   ): Promise<IdempotencyClaimResult>;
+  /**
+   * Extend the lease of an active `in-progress` claim held by this caller. Returns `true`
+   * when the claim is still owned by this caller and was extended, or `false` if it was
+   * already completed, aborted, or overtaken. Optional.
+   */
+  renewLease?(key: string, options?: IdempotencyStoreOptions): Promise<boolean>;
   complete(key: string, result: unknown, options?: IdempotencyCompleteOptions): Promise<void>;
   /**
    * Record the completion inside the capability's business transaction (`tx`, on

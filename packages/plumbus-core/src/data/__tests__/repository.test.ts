@@ -1113,4 +1113,43 @@ describe('createRepository', () => {
       expect(batchSizes).toEqual([500, 500, 200]);
     });
   });
+
+  describe('findPage fields projection', () => {
+    it('narrows SQL select to requested fields plus keyset columns and strips unrequested keyset columns', async () => {
+      const entity = makeEntity({
+        fields: {
+          id: field.id(),
+          title: field.string({ required: true }),
+          body: field.string({ optional: true }),
+          createdAt: field.timestamp(),
+        },
+      });
+      const table = generateDrizzleSchema(entity);
+      const t1 = new Date('2026-01-01T00:00:00Z');
+      const t2 = new Date('2026-01-02T00:00:00Z');
+      const rows = [
+        { id: 'r1', title: 'One', createdAt: t1 },
+        { id: 'r2', title: 'Two', createdAt: t2 },
+      ];
+      const chainable = {
+        from: vi.fn().mockReturnThis(),
+        where: vi.fn().mockReturnThis(),
+        orderBy: vi.fn().mockReturnThis(),
+        limit: vi.fn().mockResolvedValue(rows),
+      };
+      const select = vi.fn().mockReturnValue(chainable);
+      const db = { select };
+
+      const repo = createRepository({ entity, table, db: db as any, auth: makeAuth() });
+      const page = await repo.findPage(
+        {},
+        { limit: 1, orderBy: 'createdAt', orderDir: 'asc', fields: ['title'] },
+      );
+
+      const projection = select.mock.calls[0]?.[0] as Record<string, unknown>;
+      expect(Object.keys(projection).sort()).toEqual(['createdAt', 'id', 'title']);
+      expect(page.nextCursor).toBeTruthy();
+      expect(page.rows).toEqual([{ title: 'One' }]);
+    });
+  });
 });

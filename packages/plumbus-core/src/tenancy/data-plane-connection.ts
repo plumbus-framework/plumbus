@@ -424,14 +424,27 @@ function normalizeSessionSettings(
 /**
  * postgres.js `socket` option for a budgeted pool: take a slot, open and connect the socket,
  * give the slot back when the socket closes (or when it never connected).
+ *
+ * Sets `socket.host` and `socket.port` (which postgres.js skips when a custom `socket`
+ * factory is provided, breaking TLS SNI / hostname verification in `secure()`) and preserves
+ * the close release listener across `socket.removeAllListeners()` (which postgres.js calls
+ * right before wrapping the TCP socket with `tls.connect()`).
  */
-function budgetedSocket(
+export function budgetedSocket(
   budget: DataPlaneConnectionBudget,
   connectTimeoutSeconds: number,
 ): (options: { host?: string[]; port?: number[]; path?: string }) => Promise<Socket> {
   return async (driverOptions) => {
     const release = await budget.acquire();
-    const socket = new Socket();
+    let released = false;
+    const releaseOnce = () => {
+      if (released) return;
+      released = true;
+      release();
+    };
+    const socket = new Socket() as Socket & { host?: string; port?: number };
+    const host = driverOptions.host?.[0] ?? 'localhost';
+    const port = driverOptions.port?.[0] ?? DEFAULT_PORT;
     try {
       await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => {
@@ -450,18 +463,26 @@ function budgetedSocket(
         socket.once('error', onError);
         if (driverOptions.path) socket.connect(driverOptions.path);
         else {
-          socket.connect({
-            port: driverOptions.port?.[0] ?? DEFAULT_PORT,
-            host: driverOptions.host?.[0] ?? 'localhost',
-          });
+          socket.host = host;
+          socket.port = port;
+          socket.connect({ port, host });
         }
       });
     } catch (error) {
       socket.destroy();
-      release();
+      releaseOnce();
       throw error;
     }
-    socket.once('close', release);
+    socket.once('close', releaseOnce);
+    const originalRemoveAllListeners = socket.removeAllListeners.bind(socket);
+    socket.removeAllListeners = ((eventName?: string | symbol) => {
+      const result = originalRemoveAllListeners(eventName);
+      if (!released && (eventName === undefined || eventName === 'close')) {
+        if (socket.destroyed) releaseOnce();
+        else socket.once('close', releaseOnce);
+      }
+      return result;
+    }) as typeof socket.removeAllListeners;
     return socket;
   };
 }

@@ -629,6 +629,8 @@ export const frameworkRetention = { keepDays: 30 }; // or `true` for every defau
 | `eventIdempotency` | off | `true` or `{ keepDays }`: `event_idempotency` rows no redelivery can need |
 | `eventDeadLetter` | off | `true` or `{ keepDays }`: resolved `event_dead_letter` rows |
 | `jobExecutions` | off | `true` or `{ keepDays }`: finished `job_executions` rows |
+| `failedFlows` | off | `true` or `{ keepDays }`: failed `flow_executions`, failed durable state, and `flow_dead_letter` rows |
+| `approvals` | off | `true` or `{ keepDays }`: settled `approval_request` rows (terminal or expired `approved`), their decisions, and terminal `human_task` rows |
 
 Each run, with the flow runner, covers the pool's database, the spine and every tenant plane the pool lists (`listTenantRefs` plus planes it resolved), one plane at a time, each `DELETE` locking its batch with `FOR UPDATE SKIP LOCKED`. It deletes:
 

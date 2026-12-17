@@ -254,6 +254,8 @@ export interface PageOptions extends QueryFilters {
   orderDir?: 'asc' | 'desc';
   /** `nextCursor` of the previous page. Omit for the first page. */
   after?: string;
+  /** Narrow the SQL SELECT projection to these entity field names (keyset columns are fetched internally for cursor encoding). */
+  fields?: readonly string[];
 }
 
 /** One page of a keyset read. */

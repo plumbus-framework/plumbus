@@ -31,9 +31,10 @@
 //   • `jobExecutions`: `job_executions` rows `completed`, `failed` or `dead_lettered` that long
 //     ago with no publication pending. Never `queued` or `running`.
 
-import { sql, type SQL } from 'drizzle-orm';
+import { type SQL, sql } from 'drizzle-orm';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import { z } from 'zod';
+import { ApprovalRequestState, HumanTaskState } from '../approvals/types.js';
 import { FRAMEWORK_SCHEMA } from '../data/schema-generator.js';
 import { DurableExecutionStatus, qualifyTable, SpineDeliveryState } from '../durable/index.js';
 import { DataValidationError } from '../errors/index.js';
@@ -68,17 +69,32 @@ export interface FrameworkRetentionOptions {
   eventDeadLetter?: FrameworkRetentionClassOption;
   /** Finished `job_executions` rows. Off unless set. */
   jobExecutions?: FrameworkRetentionClassOption;
+  /**
+   * Failed `flow_executions`, terminal `failed` durable `execution_state` (and child tables),
+   * and `flow_dead_letter` rows older than `keepDays`. Off unless set (default keeps failed
+   * flows indefinitely for operator replay).
+   */
+  failedFlows?: FrameworkRetentionClassOption;
+  /**
+   * Settled `approval_request` rows (terminal states, or expired `approved` rows), their
+   * `approval_decision` rows, and terminal `human_task` rows older than `keepDays`. Never
+   * deletes `pending` requests, open/claimed tasks, or rows tied to non-terminal executions.
+   * Off unless set.
+   */
+  approvals?: FrameworkRetentionClassOption;
 }
 
 /** A retention class: on with the run's `keepDays` (`true`), on with its own period, or off. */
 export type FrameworkRetentionClassOption = boolean | { keepDays?: number };
 
-/** The event and job retention classes, each off unless set. */
+/** The optional retention classes, each off unless set. */
 export const FRAMEWORK_RETENTION_CLASSES = Object.freeze([
   'eventOutbox',
   'eventIdempotency',
   'eventDeadLetter',
   'jobExecutions',
+  'failedFlows',
+  'approvals',
 ] as const);
 export type FrameworkRetentionClass = (typeof FRAMEWORK_RETENTION_CLASSES)[number];
 
@@ -104,6 +120,8 @@ const retentionOptionsSchema = z
     eventIdempotency: classSchema,
     eventDeadLetter: classSchema,
     jobExecutions: classSchema,
+    failedFlows: classSchema,
+    approvals: classSchema,
   })
   .strict();
 
@@ -123,9 +141,24 @@ export function resolveFrameworkRetentionOptions(
         .join('; ')}`,
     );
   }
-  const { eventOutbox, eventIdempotency, eventDeadLetter, jobExecutions, ...base } = parsed.data;
+  const {
+    eventOutbox,
+    eventIdempotency,
+    eventDeadLetter,
+    jobExecutions,
+    failedFlows,
+    approvals,
+    ...base
+  } = parsed.data;
   const resolved: ResolvedFrameworkRetentionOptions = { ...FRAMEWORK_RETENTION_DEFAULTS, ...base };
-  const classes = { eventOutbox, eventIdempotency, eventDeadLetter, jobExecutions };
+  const classes = {
+    eventOutbox,
+    eventIdempotency,
+    eventDeadLetter,
+    jobExecutions,
+    failedFlows,
+    approvals,
+  };
   for (const name of FRAMEWORK_RETENTION_CLASSES) {
     const option = classes[name];
     if (option === undefined || option === false) continue;
@@ -157,6 +190,16 @@ export interface FrameworkRetentionResult {
   eventDeadLetters?: number;
   /** Finished `job_executions` rows (present when the class is on). */
   jobExecutions?: number;
+  /** Failed `flow_executions` rows deleted (present when `failedFlows` is on). */
+  failedFlowExecutions?: number;
+  /** Failed durable `execution_state` rows deleted (present when `failedFlows` is on). */
+  failedDurableExecutions?: number;
+  /** `flow_dead_letter` rows deleted (present when `failedFlows` is on). */
+  flowDeadLetters?: number;
+  /** Settled `approval_request` rows deleted (present when `approvals` is on). */
+  approvalRequests?: number;
+  /** Terminal `human_task` rows deleted (present when `approvals` is on). */
+  humanTasks?: number;
   /**
    * Indexes a class that is on needs and this database lacks; the class was skipped here
    * rather than scan its table (run `plumbus migrate generate`). Present when not empty.
@@ -191,6 +234,27 @@ const SPINE_ACKNOWLEDGED = sql.raw(literal(SpineDeliveryState.Acknowledged));
 const OUTBOX_DISPATCHED = sql.raw(literal('dispatched'));
 const JOB_FINISHED = sql.raw(
   `(${[JobExecutionStatus.Completed, JobExecutionStatus.Failed, JobExecutionStatus.DeadLettered].map(literal)})`,
+);
+const FLOW_FAILED = sql.raw(literal(FlowStatus.Failed));
+const DURABLE_FAILED = sql.raw(literal(DurableExecutionStatus.Failed));
+const APPROVAL_TERMINAL = sql.raw(
+  `(${[
+    ApprovalRequestState.Rejected,
+    ApprovalRequestState.ChangesRequested,
+    ApprovalRequestState.Cancelled,
+    ApprovalRequestState.Expired,
+    ApprovalRequestState.Invalidated,
+  ].map(literal)})`,
+);
+const APPROVAL_APPROVED = sql.raw(literal(ApprovalRequestState.Approved));
+const HUMAN_TASK_TERMINAL = sql.raw(
+  `(${[
+    HumanTaskState.Completed,
+    HumanTaskState.Rejected,
+    HumanTaskState.Expired,
+    HumanTaskState.Cancelled,
+    HumanTaskState.Invalidated,
+  ].map(literal)})`,
 );
 /** The expression `event_dead_letter_resolved_idx` is built on. */
 const DEAD_LETTER_RESOLVED = sql.raw(`(metadata->>'resolvedAt')`);
@@ -269,6 +333,9 @@ export async function pruneFrameworkTables(
   const terminalState = qualifyTable(coreSchema, 'terminal_state');
   const dispatchOutbox = qualifyTable(coreSchema, 'dispatch_outbox');
   const sideEffectLog = qualifyTable(coreSchema, 'side_effect_log');
+  const approvalRequest = qualifyTable(coreSchema, 'approval_request');
+  const approvalDecision = qualifyTable(coreSchema, 'approval_decision');
+  const humanTask = qualifyTable(coreSchema, 'human_task');
   const candidateObjects: string[] = [
     'flow_executions',
     'flow_start_intents',
@@ -281,6 +348,12 @@ export async function pruneFrameworkTables(
     dispatchOutbox,
     sideEffectLog,
   ];
+  if (resolved.failedFlows) {
+    candidateObjects.push('flow_dead_letter');
+  }
+  if (resolved.approvals) {
+    candidateObjects.push(approvalRequest, approvalDecision, humanTask);
+  }
   if (resolved.eventOutbox) {
     candidateObjects.push(CLASS_TABLES.eventOutbox.table, ...CLASS_TABLES.eventOutbox.indexes);
   }
@@ -472,11 +545,27 @@ export async function pruneFrameworkTables(
   }
 
   await pruneEventAndJobTables(db, resolved, result, note, dbNowMs, present);
+  await pruneFailedFlowTables(db, resolved, result, note, dbNowMs, present, {
+    executionState,
+    stepExecution,
+    waitState,
+    terminalState,
+    dispatchOutbox,
+    spineDb,
+  });
+  await pruneApprovalTables(db, resolved, result, note, dbNowMs, present, {
+    approvalRequest,
+    approvalDecision,
+    humanTask,
+    executionState,
+  });
   return result;
 }
 
-/** Each class's table and the indexes its batches need. */
-const CLASS_TABLES: Record<FrameworkRetentionClass, { table: string; indexes: string[] }> = {
+type IndexedRetentionClass = Exclude<FrameworkRetentionClass, 'failedFlows' | 'approvals'>;
+
+/** Each indexed class's table and the indexes its batches need. */
+const CLASS_TABLES: Record<IndexedRetentionClass, { table: string; indexes: string[] }> = {
   eventOutbox: { table: 'event_outbox', indexes: ['event_outbox_dispatched_idx'] },
   eventIdempotency: {
     table: 'event_idempotency',
@@ -504,7 +593,7 @@ async function pruneEventAndJobTables(
   const missing: string[] = [];
   const has = (name: string): boolean => present.has(name);
   /** Whether the class can run here: its table exists and so does every index it needs. */
-  const ready = (name: FrameworkRetentionClass): boolean => {
+  const ready = (name: IndexedRetentionClass): boolean => {
     const { table, indexes } = CLASS_TABLES[name];
     if (!has(table)) return false;
     let ok = true;
@@ -659,6 +748,256 @@ async function pruneEventAndJobTables(
   }
 
   if (missing.length > 0) result.missingIndexes = [...new Set(missing)].sort();
+}
+
+/** Opt-in pruning for failed flows, failed durable state, and flow_dead_letter rows. */
+async function pruneFailedFlowTables(
+  db: PostgresJsDatabase,
+  resolved: ResolvedFrameworkRetentionOptions,
+  result: FrameworkRetentionResult,
+  note: (outcome: { deleted: number; drained: boolean }) => number,
+  dbNowMs: number,
+  present: ReadonlySet<string>,
+  tables: {
+    executionState: string;
+    stepExecution: string;
+    waitState: string;
+    terminalState: string;
+    dispatchOutbox: string;
+    spineDb?: PostgresJsDatabase;
+  },
+): Promise<void> {
+  const failedFlows = resolved.failedFlows;
+  if (!failedFlows) return;
+  const limit = resolved.batchSize;
+  const cutoff = isoCutoffFromNow(dbNowMs, failedFlows.keepDays);
+  const has = (name: string): boolean => present.has(name);
+  result.failedFlowExecutions = 0;
+  result.failedDurableExecutions = 0;
+  result.flowDeadLetters = 0;
+
+  if (has(tables.executionState)) {
+    const children: SQL[] = [];
+    for (const table of [
+      tables.stepExecution,
+      tables.waitState,
+      tables.terminalState,
+      tables.dispatchOutbox,
+    ]) {
+      if (has(table)) {
+        children.push(
+          sql`${sql.raw(`pruned_failed_${children.length}`)} AS (DELETE FROM ${sql.raw(table)} WHERE execution_id IN (SELECT execution_id FROM doomed))`,
+        );
+      }
+    }
+    result.failedDurableExecutions = note(
+      await inBatches(resolved, async () => {
+        const rows = asRows(
+          await db.execute(sql`
+            WITH doomed AS (
+              SELECT execution_id, tenant_ref FROM ${sql.raw(tables.executionState)}
+              WHERE terminal = true
+                AND status = ${DURABLE_FAILED}
+                AND updated_at < ${cutoff}::timestamptz
+              ORDER BY updated_at
+              LIMIT ${limit}
+              FOR UPDATE SKIP LOCKED
+            )${children.length > 0 ? sql`, ${sql.join(children, sql`, `)}` : sql``}
+            DELETE FROM ${sql.raw(tables.executionState)}
+            WHERE execution_id IN (SELECT execution_id FROM doomed)
+            RETURNING execution_id, tenant_ref
+          `),
+        );
+        if (tables.spineDb && rows.length > 0) {
+          result.spineHints += await deleteHintsOf(tables.spineDb, rows);
+        }
+        return rows.length;
+      }),
+    );
+  }
+
+  if (has('flow_executions')) {
+    const guards: SQL[] = [];
+    if (has('flow_start_intents')) {
+      guards.push(
+        sql`AND NOT EXISTS (SELECT 1 FROM flow_start_intents i WHERE i.execution_id = f.id)`,
+      );
+    }
+    if (has(tables.executionState)) {
+      guards.push(
+        sql`AND NOT EXISTS (SELECT 1 FROM ${sql.raw(tables.executionState)} e WHERE e.execution_id = f.id::text AND e.terminal = false)`,
+      );
+    }
+    result.failedFlowExecutions = note(
+      await inBatches(
+        resolved,
+        async () =>
+          asRows(
+            await db.execute(sql`
+              DELETE FROM flow_executions
+              WHERE id IN (
+                SELECT f.id FROM flow_executions f
+                WHERE f.status = ${FLOW_FAILED}
+                  AND f.updated_at < ${cutoff}::timestamptz
+                  ${sql.join(guards, sql` `)}
+                ORDER BY f.updated_at
+                LIMIT ${limit}
+                FOR UPDATE SKIP LOCKED
+              )
+                AND status = ${FLOW_FAILED}
+              RETURNING id
+            `),
+          ).length,
+      ),
+    );
+  }
+
+  if (has('flow_dead_letter')) {
+    const guard = has('flow_executions')
+      ? sql`AND NOT EXISTS (
+          SELECT 1 FROM flow_executions f
+          WHERE f.id::text = d.execution_id AND f.status <> ${FLOW_FAILED}
+        )`
+      : sql``;
+    result.flowDeadLetters = note(
+      await inBatches(
+        resolved,
+        async () =>
+          asRows(
+            await db.execute(sql`
+              DELETE FROM flow_dead_letter
+              WHERE id IN (
+                SELECT d.id FROM flow_dead_letter d
+                WHERE d.failed_at < ${cutoff}::timestamptz
+                  ${guard}
+                ORDER BY d.failed_at
+                LIMIT ${limit}
+                FOR UPDATE SKIP LOCKED
+              )
+              RETURNING id
+            `),
+          ).length,
+      ),
+    );
+  }
+}
+
+/** Opt-in pruning for settled approval requests, their decisions, and terminal human tasks. */
+async function pruneApprovalTables(
+  db: PostgresJsDatabase,
+  resolved: ResolvedFrameworkRetentionOptions,
+  result: FrameworkRetentionResult,
+  note: (outcome: { deleted: number; drained: boolean }) => number,
+  dbNowMs: number,
+  present: ReadonlySet<string>,
+  tables: {
+    approvalRequest: string;
+    approvalDecision: string;
+    humanTask: string;
+    executionState: string;
+  },
+): Promise<void> {
+  const approvals = resolved.approvals;
+  if (!approvals) return;
+  const limit = resolved.batchSize;
+  const cutoff = isoCutoffFromNow(dbNowMs, approvals.keepDays);
+  const has = (name: string): boolean => present.has(name);
+  result.approvalRequests = 0;
+  result.humanTasks = 0;
+
+  let cascadedTasks = 0;
+  if (has(tables.approvalRequest)) {
+    const execGuard = has(tables.executionState)
+      ? sql`AND (r.execution_id IS NULL OR NOT EXISTS (
+          SELECT 1 FROM ${sql.raw(tables.executionState)} e
+          WHERE e.execution_id = r.execution_id AND e.terminal = false
+        ))`
+      : sql``;
+    // Never delete an approval request that still has an open or claimed human task.
+    const taskGuard = has(tables.humanTask)
+      ? sql`AND NOT EXISTS (
+          SELECT 1 FROM ${sql.raw(tables.humanTask)} t
+          WHERE t.approval_request_id = r.approval_request_id
+            AND t.state NOT IN ${HUMAN_TASK_TERMINAL}
+        )`
+      : sql``;
+    const children: SQL[] = [];
+    if (has(tables.approvalDecision)) {
+      children.push(
+        sql`pruned_decisions AS (DELETE FROM ${sql.raw(tables.approvalDecision)} WHERE approval_request_id IN (SELECT approval_request_id FROM doomed))`,
+      );
+    }
+    if (has(tables.humanTask)) {
+      children.push(
+        sql`pruned_tasks AS (DELETE FROM ${sql.raw(tables.humanTask)} WHERE approval_request_id IN (SELECT approval_request_id FROM doomed) AND state IN ${HUMAN_TASK_TERMINAL} RETURNING human_task_id)`,
+      );
+    }
+    const taskCountExpr = has(tables.humanTask)
+      ? sql`(SELECT count(*)::int FROM pruned_tasks)`
+      : sql`0::int`;
+    result.approvalRequests = note(
+      await inBatches(resolved, async () => {
+        const rows = asRows(
+          await db.execute(sql`
+            WITH doomed AS (
+              SELECT r.approval_request_id FROM ${sql.raw(tables.approvalRequest)} r
+              WHERE (
+                (r.state IN ${APPROVAL_TERMINAL} AND r.updated_at < ${cutoff}::timestamptz)
+                OR (r.state = ${APPROVAL_APPROVED} AND r.expires_at < ${cutoff}::timestamptz AND r.updated_at < ${cutoff}::timestamptz)
+              )
+                ${execGuard}
+                ${taskGuard}
+              ORDER BY r.updated_at
+              LIMIT ${limit}
+              FOR UPDATE SKIP LOCKED
+            )${children.length > 0 ? sql`, ${sql.join(children, sql`, `)}` : sql``},
+            deleted_requests AS (
+              DELETE FROM ${sql.raw(tables.approvalRequest)}
+              WHERE approval_request_id IN (SELECT approval_request_id FROM doomed)
+              RETURNING approval_request_id
+            )
+            SELECT (SELECT count(*)::int FROM deleted_requests) AS requests,
+                   ${taskCountExpr} AS tasks
+          `),
+        );
+        const deletedRequests = Number(rows[0]?.requests ?? 0);
+        cascadedTasks += Number(rows[0]?.tasks ?? 0);
+        return deletedRequests;
+      }),
+    );
+  }
+
+  if (has(tables.humanTask)) {
+    const reqGuard = has(tables.approvalRequest)
+      ? sql`AND (t.approval_request_id IS NULL OR NOT EXISTS (
+          SELECT 1 FROM ${sql.raw(tables.approvalRequest)} r
+          WHERE r.approval_request_id = t.approval_request_id
+        ))`
+      : sql``;
+    result.humanTasks =
+      cascadedTasks +
+      note(
+        await inBatches(
+          resolved,
+          async () =>
+            asRows(
+              await db.execute(sql`
+                DELETE FROM ${sql.raw(tables.humanTask)}
+                WHERE human_task_id IN (
+                  SELECT t.human_task_id FROM ${sql.raw(tables.humanTask)} t
+                  WHERE t.state IN ${HUMAN_TASK_TERMINAL}
+                    AND t.updated_at < ${cutoff}::timestamptz
+                    ${reqGuard}
+                  ORDER BY t.updated_at
+                  LIMIT ${limit}
+                  FOR UPDATE SKIP LOCKED
+                )
+                RETURNING human_task_id
+              `),
+            ).length,
+        ),
+      );
+  }
 }
 
 /** Delete the acknowledged spine hints of executions whose tenant state was just pruned. */

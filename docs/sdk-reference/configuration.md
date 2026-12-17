@@ -107,8 +107,8 @@ interface DatabaseConfig {
   ssl?: boolean;
   poolSize?: number;
   poolEnforce?: boolean;                // 0.8.9+, default false — see below
-  poolIdleTimeoutSec?: number;          // optional idle timeout (s), applied when poolEnforce is true
-  poolConnectTimeoutSec?: number;       // optional connect timeout (s), applied when poolEnforce is true
+  poolIdleTimeoutSec?: number;          // idle timeout (s); connectPostgresDatabase defaults to 30 (0 disables)
+  poolConnectTimeoutSec?: number;       // optional connect timeout (s)
   statementTimeoutMs?: number;          // server-side statement_timeout, main pool only
   idleInTransactionTimeoutMs?: number;  // server-side idle_in_transaction_session_timeout, main pool only
 }
@@ -149,7 +149,7 @@ DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_MS=60000  # optional: server ends a session
 - `data.readCeiling` (`PLUMBUS_READ_CEILING`, default `1000`) — most rows one repository read (`findMany`, `findManyFields`, `findPage`, `aggregate` groups) returns unless the call passes `{ unbounded: true }`. A whole number of at least 1.
 - `data.readCeilingMode` (`PLUMBUS_READ_CEILING_MODE`, `warn` | `error`, default `warn`) — `warn`: a read past the ceiling returns what it did before and is logged with its call site (once a minute per call site); `error`: it is refused with `DataReadCeilingError` and an unlimited read is bounded in SQL (`LIMIT ceiling + 1`). Run with `warn`, fix what the log lists, then switch to `error`. See [data layer → read ceiling](./data-layer.md#read-ceiling).
 
-**Connection pooling (0.8.9+):** Like `ssl`, `poolSize` was previously parsed by `loadConfig()` (`20` in production, `5` otherwise) without being passed to postgres.js (which defaults to `max: 10`). To avoid silently changing connection counts for existing deployments (including those that already set `DATABASE_POOL_SIZE`), `poolSize` is forwarded as `max` only when you opt in with `DATABASE_POOL_ENFORCE=true` (or `database.poolEnforce: true`). Optional `poolIdleTimeoutSec` (`DATABASE_POOL_IDLE_TIMEOUT_SEC`) and `poolConnectTimeoutSec` (`DATABASE_POOL_CONNECT_TIMEOUT_SEC`) are forwarded under the same opt-in.
+**Connection pooling (0.8.9+):** `connectPostgresDatabase()` forwards `poolSize` (`DATABASE_POOL_SIZE`) as `max`, defaults `idle_timeout` to 30 seconds so idle main-pool connections scale down (override with `DATABASE_POOL_IDLE_TIMEOUT_SEC`; `0` disables idle closing), and forwards `DATABASE_POOL_CONNECT_TIMEOUT_SEC` when set. Shared maintenance connection options (`postgresConnectionOptions`) still forward `max` / `idle_timeout` / `connect_timeout` only when `DATABASE_POOL_ENFORCE=true` (`database.poolEnforce: true`).
 
 ## Runtime Role
 

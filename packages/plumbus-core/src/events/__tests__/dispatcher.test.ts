@@ -413,4 +413,52 @@ describe('OutboxDispatcher over tenant planes', () => {
       }),
     ).toThrow('idlePlaneBackoffMaxMs must be a whole number');
   });
+
+  it('caches listTenantRefs while idlePlaneBackoffMaxMs is active and refreshes on wake() or expiry', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(0);
+      const planes = { idle: mockDb([]) };
+      const tracked = leasingResolver(planes);
+      const listTenantRefs = vi.fn(() => ['idle']);
+      const dispatcher = createOutboxDispatcher({
+        db: mockDb([]),
+        queue: createInMemoryQueue(),
+        pollIntervalMs: 1000,
+        idlePlaneBackoffMaxMs: 30_000,
+        resolver: tracked.resolver,
+        listTenantRefs,
+      });
+
+      // Default tenantListCacheMs = min(30_000, 10_000) = 10_000 ms.
+      for (let at = 0; at < 10_000; at += 1000) {
+        vi.setSystemTime(at);
+        await dispatcher.poll();
+      }
+      expect(listTenantRefs).toHaveBeenCalledTimes(1);
+
+      // Cache expires at 10_000 ms.
+      vi.setSystemTime(10_000);
+      await dispatcher.poll();
+      expect(listTenantRefs).toHaveBeenCalledTimes(2);
+
+      // wake() without args or for an unknown tenant refreshes on the next poll.
+      dispatcher.wake();
+      vi.setSystemTime(11_000);
+      await dispatcher.poll();
+      expect(listTenantRefs).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('refuses a negative tenantListCacheMs', () => {
+    expect(() =>
+      createOutboxDispatcher({
+        db: mockDb([]),
+        queue: createInMemoryQueue(),
+        tenantListCacheMs: -1,
+      }),
+    ).toThrow('tenantListCacheMs must be a whole number');
+  });
 });

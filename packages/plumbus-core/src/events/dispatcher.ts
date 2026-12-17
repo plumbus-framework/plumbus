@@ -56,6 +56,13 @@ export interface DispatcherConfig {
    * per-tenant path backs off; the single-database pump polls every interval.
    */
   idlePlaneBackoffMaxMs?: number;
+  /**
+   * How long to cache the result of `listTenantRefs()` between per-tenant polls, in
+   * milliseconds. Defaults to `Math.min(idlePlaneBackoffMaxMs, 10_000)` when
+   * `idlePlaneBackoffMaxMs > 0` (avoiding a spine query every second while all tenants are
+   * backed off), and `0` otherwise. `wake()` clears the cache immediately.
+   */
+  tenantListCacheMs?: number;
   /** Tenant references to pump this cycle. Required for the per-tenant path. */
   listTenantRefs?: () => Iterable<string> | Promise<Iterable<string>>;
   /**
@@ -131,6 +138,7 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
     listTenantRefs,
     spineDb,
     idlePlaneBackoffMaxMs = 0,
+    tenantListCacheMs,
   } = config;
   if (!Number.isSafeInteger(idlePlaneBackoffMaxMs) || idlePlaneBackoffMaxMs < 0) {
     throw new PlumbusError(
@@ -138,8 +146,18 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
       `idlePlaneBackoffMaxMs must be a whole number of milliseconds, 0 or more (received ${String(idlePlaneBackoffMaxMs)})`,
     );
   }
+  const effectiveTenantListCacheMs =
+    tenantListCacheMs ?? (idlePlaneBackoffMaxMs > 0 ? Math.min(idlePlaneBackoffMaxMs, 10_000) : 0);
+  if (!Number.isSafeInteger(effectiveTenantListCacheMs) || effectiveTenantListCacheMs < 0) {
+    throw new PlumbusError(
+      ErrorCode.Validation,
+      `tenantListCacheMs must be a whole number of milliseconds, 0 or more (received ${String(effectiveTenantListCacheMs)})`,
+    );
+  }
   /** Idle tenant planes and when each is due again; absent means due now. */
   const idlePlanes = new Map<string, IdleState>();
+  let cachedTenantRefs: string[] | undefined;
+  let tenantRefsFetchedAt = Number.NEGATIVE_INFINITY;
   /** Last stale-claim sweep timestamp per database; avoids redundant UPDATEs on every tick. */
   const lastStaleSweepAt = new WeakMap<PostgresJsDatabase, number>();
   const staleSweepIntervalMs = Math.floor(claimTimeoutMs / 4);
@@ -200,18 +218,31 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
     planeResolver: DataPlaneResolver,
     list: NonNullable<DispatcherConfig['listTenantRefs']>,
   ): Promise<number> {
+    const cycleStart = Date.now();
     let refs: string[];
-    try {
-      refs = [...(await list())];
-    } catch (err) {
-      logError('Outbox poll could not list its tenant planes', {
-        error: err instanceof Error ? err.message : String(err),
-      });
-      return 0;
-    }
-    const listed = new Set(refs);
-    for (const tenantRef of idlePlanes.keys()) {
-      if (!listed.has(tenantRef)) idlePlanes.delete(tenantRef);
+    const cacheFresh =
+      effectiveTenantListCacheMs > 0 &&
+      cachedTenantRefs !== undefined &&
+      cycleStart - tenantRefsFetchedAt < effectiveTenantListCacheMs;
+    if (cacheFresh && cachedTenantRefs !== undefined) {
+      refs = cachedTenantRefs;
+    } else {
+      try {
+        refs = [...(await list())];
+      } catch (err) {
+        logError('Outbox poll could not list its tenant planes', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return 0;
+      }
+      if (effectiveTenantListCacheMs > 0) {
+        cachedTenantRefs = refs;
+        tenantRefsFetchedAt = cycleStart;
+      }
+      const listed = new Set(refs);
+      for (const tenantRef of idlePlanes.keys()) {
+        if (!listed.has(tenantRef)) idlePlanes.delete(tenantRef);
+      }
     }
     let dispatched = 0;
     for (const tenantRef of refs) {
@@ -461,8 +492,15 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
      * backing off as idle. A host that knows it just wrote to a plane's outbox can call it.
      */
     wake(tenantRef?: string): void {
-      if (tenantRef === undefined) idlePlanes.clear();
-      else idlePlanes.delete(tenantRef);
+      if (tenantRef === undefined) {
+        idlePlanes.clear();
+        cachedTenantRefs = undefined;
+      } else {
+        idlePlanes.delete(tenantRef);
+        if (cachedTenantRefs !== undefined && !cachedTenantRefs.includes(tenantRef)) {
+          cachedTenantRefs = undefined;
+        }
+      }
     },
 
     /** Start the background polling loop */
