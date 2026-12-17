@@ -1013,11 +1013,25 @@ export function createMcpServer(
             }
           }
 
+          let bgResolved: Awaited<ReturnType<typeof resolveDependenciesFor>>;
+          try {
+            bgResolved = await resolveDependenciesFor(config, authContext, {
+              bypassTenantScope,
+            });
+          } catch (err) {
+            await keyClaim?.abort();
+            dropTaskBinding(taskId);
+            await markStatus(taskCtx, taskId, 'failed', {
+              errorJson: {
+                code: 'internal',
+                message: 'An internal error occurred',
+              },
+            }).catch(() => {});
+            markTaskTerminal(taskId);
+            throw err;
+          }
           const abortController = new AbortController();
           taskAbortRegistry.set(taskId, abortController);
-          const bgResolved = await resolveDependenciesFor(config, authContext, {
-            bypassTenantScope,
-          });
           const bgProgress: NonNullable<ContextDependencies['progress']> = {
             report: (opts) => {
               void recordProgress(taskCtx, taskId, opts).catch(() => {});
@@ -1081,8 +1095,8 @@ export function createMcpServer(
               taskAbortRegistry.delete(taskId);
               markTaskTerminal(taskId);
               if (config.onMcpToolCall) {
-                void (async () =>
-                  config.onMcpToolCall?.({
+                try {
+                  await config.onMcpToolCall({
                     capabilityName: getCanonicalCapabilityName(cap),
                     domain: cap.domain,
                     durationMs: Date.now() - taskStart,
@@ -1090,11 +1104,13 @@ export function createMcpServer(
                     errorCode: finalErrorCode,
                     userId: authContext.userId,
                     tenantId: authContext.tenantId,
+                    sessionId: authContext.sessionId,
                     provider: authContext.provider,
-                  }))().catch((err) => {
+                  });
+                } catch (err) {
                   const msg = err instanceof Error ? err.message : String(err);
                   console.error(`[plumbus:mcp] onMcpToolCall hook threw (task path): ${msg}`);
-                });
+                }
               }
               try {
                 const finalTask = await getByIdScoped(taskCtx, taskId);
@@ -1154,8 +1170,8 @@ export function createMcpServer(
         const durationMs = Date.now() - start;
 
         if (config.onMcpToolCall) {
-          void (async () =>
-            config.onMcpToolCall?.({
+          try {
+            await config.onMcpToolCall({
               capabilityName: getCanonicalCapabilityName(cap),
               domain: cap.domain,
               durationMs,
@@ -1163,11 +1179,13 @@ export function createMcpServer(
               errorCode: result.success ? undefined : result.error.code,
               userId: inlineCtx.auth.userId,
               tenantId: inlineCtx.auth.tenantId,
+              sessionId: inlineCtx.auth.sessionId,
               provider: inlineCtx.auth.provider,
-            }))().catch((err) => {
+            });
+          } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
             console.error(`[plumbus:mcp] onMcpToolCall hook threw: ${msg}`);
-          });
+          }
         }
 
         if (!result.success && config.onCapabilityError) {

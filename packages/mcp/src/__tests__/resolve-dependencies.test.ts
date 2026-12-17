@@ -502,4 +502,90 @@ describe('registerMcpOnFastify header flushing before reply.hijack()', () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(onResponsePaths).toEqual(['/mcp', '/mcp']);
   });
+
+  it('rejects GET and DELETE with 405 Allow: POST in stateless mode before resolveDependencies', async () => {
+    let resolvedCalls = 0;
+    const config: McpServerConfig = {
+      registry: makeRegistry(),
+      db: {} as McpServerConfig['db'],
+      authAdapter: {
+        authenticate: async (header) =>
+          header === 'Bearer tok'
+            ? { userId: 'u-1', roles: ['tenant-admin'], scopes: [], provider: 'mcp' }
+            : null,
+      },
+      createDependencies: buildDeps,
+      resolveDependencies: async (auth) => {
+        resolvedCalls += 1;
+        return { dependencies: buildDeps({ ...auth, tenantId: 't-1' }), db: config.db };
+      },
+    };
+    const { url } = await startServer(config, { stateless: true });
+
+    // Unauthenticated GET still returns 401
+    const unauthGet = await fetch(`${url}/mcp`, { method: 'GET' });
+    expect(unauthGet.status).toBe(401);
+
+    // Authenticated GET and DELETE return 405 Allow: POST without calling resolveDependencies
+    const getRes = await fetch(`${url}/mcp`, {
+      method: 'GET',
+      headers: { authorization: 'Bearer tok', accept: 'text/event-stream' },
+    });
+    expect(getRes.status).toBe(405);
+    expect(getRes.headers.get('allow')).toBe('POST');
+
+    const delRes = await fetch(`${url}/mcp`, {
+      method: 'DELETE',
+      headers: { authorization: 'Bearer tok' },
+    });
+    expect(delRes.status).toBe(405);
+    expect(delRes.headers.get('allow')).toBe('POST');
+    expect(resolvedCalls).toBe(0);
+  });
+
+  it('awaits onMcpToolCall with sessionId before releasing resolved dependencies', async () => {
+    const events: string[] = [];
+    let observedSessionId: string | undefined;
+    const config: McpServerConfig = {
+      registry: makeRegistry(),
+      db: {} as McpServerConfig['db'],
+      authAdapter: {
+        authenticate: async (header) =>
+          header === 'Bearer audit-tok'
+            ? {
+                userId: 'u-admin',
+                sessionId: 'sess-42',
+                roles: ['tenant-admin'],
+                scopes: [],
+                provider: 'mcp',
+              }
+            : null,
+      },
+      createDependencies: buildDeps,
+      resolveDependencies: async (auth) => ({
+        dependencies: buildDeps({ ...auth, tenantId: 't-1', roles: ['tenant-admin'] }),
+        db: config.db,
+        release: () => {
+          events.push('release');
+        },
+      }),
+      onMcpToolCall: async (info) => {
+        await new Promise((r) => setTimeout(r, 15));
+        observedSessionId = info.sessionId;
+        events.push(`hook:${info.capabilityName}`);
+      },
+    };
+
+    const { url } = await startServer(config, { stateless: true });
+    const client = await connectHttpClient(url, 'audit-tok');
+    const result = await client.callTool({ name: 'ops.adminReport', arguments: {} });
+    expect(result.isError).not.toBe(true);
+    await client.close();
+
+    expect(observedSessionId).toBe('sess-42');
+    const hookIndex = events.indexOf('hook:ops.adminReport');
+    const lastReleaseIndex = events.lastIndexOf('release');
+    expect(hookIndex).toBeGreaterThanOrEqual(0);
+    expect(hookIndex).toBeLessThan(lastReleaseIndex);
+  });
 });

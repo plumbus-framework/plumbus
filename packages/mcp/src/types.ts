@@ -116,8 +116,9 @@ export interface McpServerConfig {
   maxToolInputElements?: number;
   /**
    * Optional per-tool-call observability hook. Fires after every executeCapability,
-   * regardless of success/failure. Fire-and-forget — hook errors are logged to
-   * stderr and never propagate to the MCP client. Mirrors `onAICostRecorded`.
+   * regardless of success/failure, and is awaited before per-request dependencies are
+   * released so database/audit writes run inside the active lease. Hook errors are logged
+   * to stderr and never propagate to the MCP client. Mirrors `onAICostRecorded`.
    */
   onMcpToolCall?: (info: McpToolCallInfo) => void | Promise<void>;
   /**
@@ -177,6 +178,8 @@ export interface McpToolCallInfo {
   errorCode?: string;
   userId?: string;
   tenantId?: string;
+  /** ctx.auth.sessionId when present. */
+  sessionId?: string;
   /** ctx.auth.provider — usually 'mcp' or 'anonymous'. */
   provider: string;
 }

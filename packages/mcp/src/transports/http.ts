@@ -589,6 +589,13 @@ export async function registerMcpOnFastify(
       return reply.code(401).send({ error: 'unauthorized' });
     }
 
+    // Stateless Streamable HTTP serves POST JSON-RPC only: reject standalone GET SSE streams
+    // and session DELETE with 405 before dependency resolution so no client can pin an idle
+    // stream or data-plane lease. MCP SDK clients handle 405 on GET by skipping standalone SSE.
+    if (stateless && request.method !== 'POST') {
+      return reply.code(405).header('allow', 'POST').send({ error: 'method_not_allowed' });
+    }
+
     // Same batch bound as the SDK, enforced before any per-message work (scope checks,
     // availability hooks), so an oversized batch is refused at no cost.
     if (isOversizedBatch(request.body)) {
@@ -677,9 +684,6 @@ export async function registerMcpOnFastify(
         void server.close().catch(() => {});
       });
       await server.connect(transport);
-      // Long-lived GET SSE streams and DELETE requests never execute a tool with `initialResolved`:
-      // release the admission lease before hijacking so idle streams never pin a data-plane lease.
-      if (request.method !== 'POST') releaseInitialOnce?.();
       // Tell Fastify we're taking over the response; flush headers set on `reply` by earlier
       // hooks onto `reply.raw` before hijacking so the MCP transport preserves them.
       flushReplyHeadersToRaw(reply);
