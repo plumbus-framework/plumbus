@@ -10,6 +10,7 @@ Peer ranges unchanged. No required migration; see the behaviour change on `conne
 - **Repository projection on `findPage`:** adds `fields` projection support to `findPage` while automatically preserving keyset cursor columns before projecting rows.
 - **Outbox dispatcher:** adds `tenantListCacheMs` caching for `listTenantRefs` and skips unconditional stale-sweep writes when no work is due.
 - **Opt-in framework retention classes (`pruneFrameworkTables`):** adds opt-in `failedFlows` (`flow_executions`, durable `execution_state` + children, `flow_dead_letter`) and `approvals` (`approval_request`, `approval_decision`, `human_task`, skipping requests with open/claimed tasks and counting cascaded task deletes).
+- **Patched dependency:** `vite` `^7.3.8` (`GHSA-p4f5-76q4-ffq7`).
 
 ## 0.9.0-beta.25 — 2026-12-14 — shared ESM config loading and Drizzle schema memoization
 
