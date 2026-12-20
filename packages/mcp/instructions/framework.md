@@ -99,6 +99,7 @@ src/
 5. **`bypassTenantScope` mirrors HTTP.** When `access.tenantScoped === false`, the runtime calls `createDependencies(auth, { bypassTenantScope: true })`. Tenant-scoped capabilities (the default) still enforce tenant isolation.
 6. **Background task path is independent.** A task-augmented `tools/call` returns inline with `{ task: { taskId, status: 'working', ... } }`; the actual `executeCapability` runs in a separate background `ExecutionContext` with its own `ctx.signal` (the AbortController) and `ctx.progress`. State persists to the `mcp_task` row.
 7. **Audit records that must exist go in `beforeToolCall`, never in `onMcpToolCall`.** `beforeToolCall` is fail-closed: it is awaited after authentication, the access policy, `isToolAvailable` and the input-size check, and before the capability runs (inline) or the task is created (task path); if it throws, the tool does not run and the call is refused (`PlumbusError` keeps its code, anything else becomes `internal`). `onMcpToolCall` is best-effort metrics: it runs after the tool, and its errors are only logged.
+8. **Every MCP endpoint and discovery reply is `Cache-Control: no-store`** (refusals included; the SDK's streamed `no-cache` is rewritten to `no-store, no-transform`). An app adds no cache header of its own for these routes.
 
 ## Where to look for more
 

@@ -567,7 +567,17 @@ export async function registerMcpOnFastify(
     await compatServer.close().catch(() => {});
   });
 
-  const routeOptions = maxRequestBodySize !== undefined ? { bodyLimit: maxRequestBodySize } : {};
+  // Every reply of the MCP endpoint and of discovery is `Cache-Control: no-store`, refusals
+  // (401/403/404/405/413/503, Host/Origin guard) included: they answer one caller's token and must never be kept by a
+  // browser or an intermediary. Set before body parsing so Fastify's own errors carry it too; the
+  // SDK's streamed replies are rewritten in `flushReplyHeadersToRaw`.
+  const noStore = async (_request: unknown, reply: FastifyReply): Promise<void> => {
+    reply.header('cache-control', MCP_CACHE_CONTROL);
+  };
+  const routeOptions = {
+    onRequest: noStore,
+    ...(maxRequestBodySize !== undefined ? { bodyLimit: maxRequestBodySize } : {}),
+  };
 
   app.all(path, routeOptions, async (request, reply) => {
     // DNS-rebinding / cross-origin protection runs before anything else, for every method.
@@ -804,7 +814,7 @@ export async function registerMcpOnFastify(
     ...(oauth && { resourceMetadataUrl: oauth.resourceMetadataUrl }),
   };
 
-  app.get(discoveryPath, async (request, reply) => {
+  app.get(discoveryPath, { onRequest: noStore }, async (request, reply) => {
     const rejected = guard(request);
     if (rejected) return reply.code(rejected.status).send({ error: rejected.message });
 
@@ -892,10 +902,57 @@ export interface StartHttpServerOptions {
   filterAnonymousDiscovery?: boolean;
 }
 
+/** The `Cache-Control` of every reply of the MCP endpoint and of discovery. */
+export const MCP_CACHE_CONTROL = 'no-store';
+
+/** `no-store`, keeping a `no-transform` directive (the SDK's SSE streams carry one so proxies leave them intact). */
+function noStoreKeeping(existing: unknown): string {
+  const directives = (Array.isArray(existing) ? existing.join(',') : String(existing ?? ''))
+    .split(',')
+    .map((part) => part.trim().toLowerCase());
+  return directives.includes('no-transform')
+    ? `${MCP_CACHE_CONTROL}, no-transform`
+    : MCP_CACHE_CONTROL;
+}
+
+/**
+ * The SDK writes its own `Cache-Control: no-cache, no-transform` in `writeHead`, and headers passed
+ * to `writeHead` win over ones set before it: rewrite that one header to `no-store` at write time.
+ */
+function enforceNoStoreOnRaw(raw: FastifyReply['raw']): void {
+  const writeHead = raw.writeHead.bind(raw) as (...args: unknown[]) => typeof raw;
+  raw.writeHead = ((...args: unknown[]) => {
+    const at = typeof args[1] === 'string' ? 2 : 1;
+    const headers = args[at];
+    if (Array.isArray(headers)) {
+      const kept: unknown[] = [];
+      let existing: unknown = raw.getHeader('cache-control');
+      for (let i = 0; i + 1 < headers.length; i += 2) {
+        if (String(headers[i]).toLowerCase() === 'cache-control') existing = headers[i + 1];
+        else kept.push(headers[i], headers[i + 1]);
+      }
+      args[at] = [...kept, 'cache-control', noStoreKeeping(existing)];
+    } else if (headers && typeof headers === 'object') {
+      const kept: Record<string, unknown> = {};
+      let existing: unknown = raw.getHeader('cache-control');
+      for (const [name, value] of Object.entries(headers)) {
+        if (name.toLowerCase() === 'cache-control') existing = value;
+        else kept[name] = value;
+      }
+      kept['cache-control'] = noStoreKeeping(existing);
+      args[at] = kept;
+    } else {
+      raw.setHeader('cache-control', noStoreKeeping(raw.getHeader('cache-control')));
+    }
+    return writeHead(...args);
+  }) as typeof raw.writeHead;
+}
+
 /**
  * Copy headers accumulated on Fastify's `reply` (from `onRequest` / `preHandler` hooks,
  * e.g. correlation IDs, CORS, or security headers) onto `reply.raw` before `reply.hijack()`,
- * because hijacked replies bypass Fastify's normal `writeHead` path.
+ * because hijacked replies bypass Fastify's normal `writeHead` path. The SDK's own
+ * `Cache-Control` is turned into `no-store` when it writes ({@link MCP_CACHE_CONTROL}).
  */
 function flushReplyHeadersToRaw(reply: FastifyReply): void {
   const raw = reply.raw;
@@ -905,6 +962,7 @@ function flushReplyHeadersToRaw(reply: FastifyReply): void {
     if (raw.hasHeader(name)) continue;
     raw.setHeader(name, value);
   }
+  enforceNoStoreOnRaw(raw);
 }
 
 /** Run `release` once, when `reply`'s response ends however it ends (mirrors route-generator.ts). */

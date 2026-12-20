@@ -1,5 +1,11 @@
 # @plumbus/mcp changelog
 
+## 0.8.0-beta.7 — 2026-12-20 — no-store on every MCP reply
+
+Peer ranges unchanged. No migration.
+
+- **`Cache-Control: no-store` on every MCP endpoint and discovery reply (`registerMcpOnFastify`):** set in a route-level `onRequest` hook, so refusals (`401`, `403`, `404` unknown session, `405`, `413`, `503` and the Host/Origin guard's refusals) carry it, and rewritten at `writeHead` on replies handed to the MCP SDK, whose own `no-cache, no-transform` becomes `no-store, no-transform`. Every reply answers one caller's token and must not be kept by a browser or an intermediary. The OAuth protected-resource metadata route keeps its public `max-age=3600`.
+
 ## 0.8.0-beta.6 — 2026-12-20 — fail-closed pre-execution hook
 
 Peer ranges unchanged. No migration.

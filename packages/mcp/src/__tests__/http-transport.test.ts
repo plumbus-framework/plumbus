@@ -277,6 +277,94 @@ describe('stateless HTTP transport', () => {
   });
 });
 
+describe('Cache-Control: no-store on every MCP reply', () => {
+  const post = (
+    url: URL,
+    token: string | undefined,
+    body: unknown,
+    extra: Record<string, string> = {},
+  ) =>
+    fetch(url, {
+      method: 'POST',
+      headers: {
+        ...(token ? { authorization: token } : {}),
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        ...extra,
+      },
+      body: JSON.stringify(body),
+    });
+  const toolsList = { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} };
+
+  it('refusals: 401 without a token, 405 for GET in stateless mode, 413 over the body limit', async () => {
+    const url = await startServer({ maxRequestBodySize: 1024 });
+    const unauthorized = await post(url, undefined, toolsList);
+    expect(unauthorized.status).toBe(401);
+    expect(unauthorized.headers.get('cache-control')).toBe('no-store');
+    const get = await fetch(url, {
+      headers: { authorization: 'Bearer a1', accept: 'text/event-stream' },
+    });
+    expect(get.status).toBe(405);
+    expect(get.headers.get('cache-control')).toBe('no-store');
+    const tooLarge = await post(url, 'Bearer a1', {
+      ...toolsList,
+      params: { pad: 'x'.repeat(4096) },
+    });
+    expect(tooLarge.status).toBe(413);
+    expect(tooLarge.headers.get('cache-control')).toBe('no-store');
+  });
+
+  it('the SDK-written reply of a call: its no-cache becomes no-store, no-transform stays', async () => {
+    const url = await startServer({});
+    const streamed = await post(url, 'Bearer a1', toolsList);
+    expect(streamed.status).toBe(200);
+    expect(streamed.headers.get('content-type')).toContain('text/event-stream');
+    expect(streamed.headers.get('cache-control')).toBe('no-store, no-transform');
+    expect(await streamed.text()).toContain('test.echo');
+  });
+
+  it('stateful sessions: initialize, a call on the session, and an unknown session id', async () => {
+    const url = await startServer({ stateless: false });
+    const init = await post(url, 'Bearer a1', {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: {
+        protocolVersion: '2025-06-18',
+        capabilities: {},
+        clientInfo: { name: 't', version: '0' },
+      },
+    });
+    expect(init.status).toBe(200);
+    expect(init.headers.get('cache-control')).toMatch(/^no-store(, no-transform)?$/);
+    await init.text();
+    const sessionId = init.headers.get('mcp-session-id') ?? '';
+    expect(sessionId).not.toBe('');
+    const onSession = await post(url, 'Bearer a1', toolsList, {
+      'mcp-session-id': sessionId,
+      'mcp-protocol-version': '2025-06-18',
+    });
+    expect(onSession.headers.get('cache-control')).toMatch(/^no-store(, no-transform)?$/);
+    await onSession.text();
+    const unknown = await post(url, 'Bearer a1', toolsList, {
+      'mcp-session-id': 'no-such-session',
+    });
+    expect(unknown.status).toBe(404);
+    expect(unknown.headers.get('cache-control')).toBe('no-store');
+  });
+
+  it('discovery, answered and refused', async () => {
+    const url = await startServer({ requireDiscoveryAuth: true });
+    const discovery = new URL('/mcp/discovery', url);
+    const refused = await fetch(discovery);
+    expect(refused.status).toBe(401);
+    expect(refused.headers.get('cache-control')).toBe('no-store');
+    const answered = await fetch(discovery, { headers: { authorization: 'Bearer a1' } });
+    expect(answered.status).toBe(200);
+    expect(answered.headers.get('cache-control')).toBe('no-store');
+  });
+});
+
 describe('stateful HTTP transport', () => {
   it('gives each client its own session', async () => {
     const url = await startServer({ stateless: false });

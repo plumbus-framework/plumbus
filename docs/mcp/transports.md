@@ -102,6 +102,10 @@ await registerMcpOnFastify(app, config, {
 
 The options are validated with Zod at registration; an invalid entry (or an empty `allowedHosts`) fails with a structured `validation` error. When an option is not passed, `registerMcpOnFastify` / `startHttpServer` read it from the environment: `PLUMBUS_MCP_ALLOWED_HOSTS`, `PLUMBUS_MCP_ALLOWED_ORIGINS` (comma-separated), `PLUMBUS_MCP_MAX_SESSIONS_PER_PRINCIPAL`, `PLUMBUS_MCP_HOST_CHECK` (`default` | `strict`), `PLUMBUS_MCP_FILTER_ANONYMOUS_DISCOVERY` (`true` | `false`); a variable that is set but empty or invalid fails registration (`readMcpHttpEnv()` exposes the parsing). `createMcpRequestGuard(options)` (with an optional `onWarning` sink) is exported for apps that want the same guard on their own routes; `MCP_REQUEST_GUARD_VERSION` (currently `3`; `3` adds `filterAnonymousDiscovery`) marks a runtime with this guard. `plumbus mcp serve --http` sets the options with `--allowed-host`, `--allowed-origin`, `--max-sessions-per-principal` and `--filter-anonymous-discovery` (or the same variables), and refuses to start when they are given to an installed `@plumbus/mcp` without the guard — see [CLI commands](../cli/commands.md#plumbus-mcp).
 
+### Caching: `Cache-Control: no-store`
+
+Every reply of the MCP endpoint and of `/mcp/discovery` carries `Cache-Control: no-store` — refusals (`401`, `403`, `404` unknown session, `405`, `413`, `503` and the Host/Origin guard's refusals) included, set before the body is parsed. The MCP SDK writes its own `Cache-Control: no-cache, no-transform` on streamed replies; `@plumbus/mcp` rewrites it to `no-store, no-transform` when the SDK writes its headers (0.8.0-beta.7). Each reply answers one caller's token, so no browser or intermediary may keep it. The OAuth protected-resource metadata route keeps its public `max-age=3600`.
+
 ### JSON-RPC batches
 
 A batch body larger than 100 messages (`MCP_MAX_BATCH_SIZE`, the MCP SDK's own bound) gets `400` with JSON-RPC `-32600` before any per-message work, including the OAuth scope pre-check and `isToolAvailable`.
