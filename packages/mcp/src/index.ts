@@ -42,6 +42,7 @@ export {
   startStdioServer,
 } from './transports/stdio.js';
 export type {
+  McpBeforeToolCallInfo,
   McpServerConfig,
   McpServerIcon,
   McpServerIdentity,

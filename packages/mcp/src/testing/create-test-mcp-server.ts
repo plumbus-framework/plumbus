@@ -21,6 +21,8 @@ export interface CreateTestMcpServerOptions extends TestContextOptions {
    */
   authAdapter?: McpServerConfig['authAdapter'];
   onCapabilityError?: McpServerConfig['onCapabilityError'];
+  /** Fail-closed pre-execution hook (see `McpServerConfig.beforeToolCall`). */
+  beforeToolCall?: McpServerConfig['beforeToolCall'];
   onMcpToolCall?: McpServerConfig['onMcpToolCall'];
   requestTimeoutMs?: number;
   /** Idempotency store for tools with an idempotency policy (default: in-memory). */
@@ -101,6 +103,7 @@ export async function createTestMcpServer(
     authAdapter: opts.authAdapter ?? defaultAuth,
     createDependencies,
     onCapabilityError: opts.onCapabilityError,
+    beforeToolCall: opts.beforeToolCall,
     onMcpToolCall: opts.onMcpToolCall,
     requestTimeoutMs: opts.requestTimeoutMs,
     idempotencyStore: opts.idempotencyStore,

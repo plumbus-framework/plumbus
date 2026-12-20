@@ -115,10 +115,29 @@ export interface McpServerConfig {
    */
   maxToolInputElements?: number;
   /**
-   * Optional per-tool-call observability hook. Fires after every executeCapability,
-   * regardless of success/failure, and is awaited before per-request dependencies are
-   * released so database/audit writes run inside the active lease. Hook errors are logged
-   * to stderr and never propagate to the MCP client. Mirrors `onAICostRecorded`.
+   * Fail-closed pre-execution hook: the place to write an audit record that must exist for
+   * every MCP tool call before the capability runs. Called on `tools/call` once
+   * authentication, the access policy, `isToolAvailable` and the input-size check have
+   * passed, and before anything executes — inline calls before `executeCapability` /
+   * `executeIdempotent`, `kind: 'job'` task calls (after the task's input is validated)
+   * before an idempotency key is claimed, a task row is created or a job is queued.
+   *
+   * Awaited inside the request's dependency lease, so database writes use the active lease.
+   * If it throws or rejects, the capability does not run and the call is refused with an
+   * MCP tool error: a thrown `PlumbusError` maps like any capability error (its code, and
+   * the message rules of `errorToHttpResponse`); any other error becomes `internal` with a
+   * generic message. `onMcpToolCall` (status `'error'`) and `onCapabilityError` still fire
+   * for the refusal. Tool arguments are deliberately not passed.
+   */
+  beforeToolCall?: (info: McpBeforeToolCallInfo) => void | Promise<void>;
+  /**
+   * Optional per-tool-call observability hook (best-effort metrics). Fires after every
+   * executeCapability, regardless of success/failure, and for calls refused by
+   * `beforeToolCall` (status `'error'`). Awaited before per-request dependencies are
+   * released so database writes run inside the active lease. Hook errors are logged to
+   * stderr and never propagate to the MCP client, so a failed write here is lost and the
+   * tool has already run: use `beforeToolCall` for records that must exist. Mirrors
+   * `onAICostRecorded`.
    */
   onMcpToolCall?: (info: McpToolCallInfo) => void | Promise<void>;
   /**
@@ -168,6 +187,22 @@ export interface McpServerConfig {
    * for compatibility.
    */
   server?: McpServerIdentity;
+}
+
+/** Payload passed to `McpServerConfig.beforeToolCall`. Never carries tool arguments. */
+export interface McpBeforeToolCallInfo {
+  /** Canonical capability name (`domain.name`), also when the tool was called by `mcp.name`. */
+  capabilityName: string;
+  domain: string;
+  kind: CapabilityContract['kind'];
+  userId?: string;
+  tenantId?: string;
+  /** ctx.auth.sessionId when present. */
+  sessionId?: string;
+  /** ctx.auth.provider — usually 'mcp' or 'anonymous'. */
+  provider: string;
+  /** `true` on the task path (`kind: 'job'` called with `_meta.taskMetadata`). */
+  task: boolean;
 }
 
 export interface McpToolCallInfo {

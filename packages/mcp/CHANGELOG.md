@@ -1,5 +1,11 @@
 # @plumbus/mcp changelog
 
+## 0.8.0-beta.6 — 2026-12-20 — fail-closed pre-execution hook
+
+Peer ranges unchanged. No migration.
+
+- **Fail-closed pre-execution hook (`beforeToolCall`):** new optional `McpServerConfig.beforeToolCall(info: McpBeforeToolCallInfo)` is awaited for every `tools/call` that passed authentication, the access policy, `isToolAvailable` and the input-size check, before the capability runs — inline before `executeCapability` / `executeIdempotent`, and on the `kind: 'job'` task path before an idempotency key is claimed, a task row is created or a job is queued. It runs inside the request's dependency lease. If it throws, the call is refused with an MCP tool error and nothing runs: a `PlumbusError` keeps its code, any other error becomes `internal` with a generic message. The refusal is reported to `onMcpToolCall` (`status: 'error'`) and `onCapabilityError`. `McpBeforeToolCallInfo` (exported) carries the canonical capability name, domain, kind, user, tenant, session, provider and whether it is the task path — never tool arguments. `createTestMcpServer` accepts `beforeToolCall`. Use it for audit records that must exist; `onMcpToolCall` stays best-effort metrics.
+
 ## 0.8.0-beta.5 — 2026-12-17 — per-request dependency resolution and stateless HTTP hardening
 
 Peer ranges unchanged. No migration.

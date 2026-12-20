@@ -55,6 +55,7 @@ createTestMcpServer({
   auth: { userId: 'u1', roles: ['user'], scopes: [], provider: 'mcp' },
   authAdapter?: McpServerConfig['authAdapter'],     // override the default (any Bearer accepted, or seed from `auth`)
   onCapabilityError?: McpServerConfig['onCapabilityError'],
+  beforeToolCall?: McpServerConfig['beforeToolCall'], // fail-closed pre-execution (audit) hook
   onMcpToolCall?: McpServerConfig['onMcpToolCall'], // for testing observability
   requestTimeoutMs?: number,
 })

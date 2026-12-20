@@ -530,6 +530,84 @@ function inputValidationIssues(
   return parsed.success ? undefined : toMcpValidationIssues(parsed.error.issues);
 }
 
+/**
+ * Run `config.beforeToolCall` for one `tools/call` that is about to execute. Resolves to
+ * `undefined` when the call may proceed, or to the tool error that refuses it. A refusal is
+ * still reported to `onMcpToolCall` (status `'error'`, awaited like every other outcome so
+ * its writes share the request's lease) and `onCapabilityError` (fire-and-forget, as on the
+ * inline path). Must be called inside the try/finally that releases the request's
+ * dependencies.
+ */
+async function runBeforeToolCall(
+  config: McpServerConfig,
+  cap: CapabilityContract,
+  auth: AuthContext,
+  ctx: ExecutionContext,
+  task: boolean,
+): Promise<ToolErrorResult | undefined> {
+  const hook = config.beforeToolCall;
+  if (!hook) return undefined;
+  const capabilityName = getCanonicalCapabilityName(cap);
+  const start = Date.now();
+  try {
+    await hook({
+      capabilityName,
+      domain: cap.domain,
+      kind: cap.kind,
+      userId: auth.userId,
+      tenantId: auth.tenantId,
+      sessionId: auth.sessionId,
+      provider: auth.provider,
+      task,
+    });
+    return undefined;
+  } catch (err) {
+    // A PlumbusError is the hook's deliberate refusal and maps like any capability error;
+    // anything else is a fault whose message stays server-side.
+    let error: ReturnType<ExecutionContext['errors']['internal']>;
+    if (isPlumbusError(err)) {
+      error = err;
+    } else {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(`[plumbus:mcp] beforeToolCall hook threw; ${capabilityName} refused: ${msg}`);
+      error = ctx.errors.internal('beforeToolCall hook failed');
+    }
+    if (config.onMcpToolCall) {
+      try {
+        await config.onMcpToolCall({
+          capabilityName,
+          domain: cap.domain,
+          durationMs: Date.now() - start,
+          status: 'error',
+          errorCode: error.code,
+          userId: auth.userId,
+          tenantId: auth.tenantId,
+          sessionId: auth.sessionId,
+          provider: auth.provider,
+        });
+      } catch (hookErr) {
+        const msg = hookErr instanceof Error ? hookErr.message : String(hookErr);
+        console.error(`[plumbus:mcp] onMcpToolCall hook threw: ${msg}`);
+      }
+    }
+    if (config.onCapabilityError) {
+      void (async () =>
+        config.onCapabilityError?.({
+          capabilityName,
+          domain: cap.domain,
+          errorCode: error.code,
+          errorMessage: error.message,
+          metadata: error.metadata,
+          userId: auth.userId,
+          tenantId: auth.tenantId,
+        }))().catch(() => {
+        /* fire-and-forget */
+      });
+    }
+    return capabilityResultToToolResponse({ success: false, error }) as ToolErrorResult;
+  }
+}
+
 function toolNotFound(): { content: Array<{ type: 'text'; text: string }>; isError: true } {
   return {
     content: [
@@ -894,6 +972,19 @@ export function createMcpServer(
             isError: true,
           };
         }
+        // Fail-closed pre-execution hook, task path. Placed after the checks that refuse a task
+        // without running anything (no user, invalid input) and before the first side effect:
+        // no task dependencies resolved, no idempotency key claimed, no session binding
+        // reserved, no task row created, no job queued. A refusal therefore leaves nothing to
+        // undo. Runs under the request's own dependency lease (released by the outer finally).
+        const refusedTask = await runBeforeToolCall(
+          config,
+          cap as CapabilityContract,
+          authContext,
+          ctx,
+          true,
+        );
+        if (refusedTask) return refusedTask;
         // Task storage is always owner/tenant scoped, independent of the tool's data bypass.
         const taskResolved = await resolveDependenciesFor(config, authContext, {
           bypassTenantScope: !authContext.tenantId,
@@ -1139,6 +1230,17 @@ export function createMcpServer(
       }
 
       // ── Inline (synchronous) path: unchanged behavior + onMcpToolCall hook ──
+      // Fail-closed pre-execution hook, inline path: before `executeCapability` /
+      // `executeIdempotent`, and before the request timeout is armed so the hook's own work
+      // does not eat the capability's time budget.
+      const refused = await runBeforeToolCall(
+        config,
+        cap as CapabilityContract,
+        authContext,
+        ctx,
+        false,
+      );
+      if (refused) return refused;
       let timeoutId: ReturnType<typeof setTimeout> | undefined;
       const signals: AbortSignal[] = [];
       if ((extra as McpExtra).signal) signals.push((extra as McpExtra).signal as AbortSignal);

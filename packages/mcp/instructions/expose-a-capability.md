@@ -107,9 +107,29 @@ MCP tool names use the **canonical** `<domain>.<capabilityName>` form (e.g. `bil
 - **`tools/call`** — full Plumbus pipeline runs: Zod input validation → access policy → handler → Zod output validation → audit.
 - **Errors** map to `{ isError: true, content: [{ type: 'text', text: JSON.stringify(safeError) }] }` preserving the error code while filtering metadata and using generic internal/denial messages. Detailed diagnostics belong in server-side hooks.
 
+## Audit before the tool runs
+
+Write an audit record that must exist for every MCP call in `McpServerConfig.beforeToolCall` — the fail-closed audit point:
+
+```ts
+const config: McpServerConfig = {
+  // ... existing fields
+  beforeToolCall: async (info) => {
+    // info: { capabilityName (canonical), domain, kind, userId?, tenantId?, sessionId?, provider, task }
+    // Tool arguments are not passed. Throwing refuses the call: the tool does not run.
+    await auditLedger.append({ action: `mcp.${info.capabilityName}`, actor: info.userId, tenant: info.tenantId });
+  },
+};
+```
+
+- Called only for calls that would otherwise execute: after authentication, the access policy, `isToolAvailable` and the `maxToolInputElements` check. Inline calls: before `executeCapability` (or the idempotent replay). `kind: 'job'` task calls: after input validation, before an idempotency key is claimed, a task row is created or a job is queued — a refusal leaves no task behind.
+- Awaited inside the request's dependency lease (`resolveDependencies` → `release` runs after it), so its database writes use that lease.
+- Throw a `PlumbusError` to refuse with that code (it maps like any capability error: 5xx and `forbidden` messages are replaced by generic ones). Any other thrown error refuses with `internal` and a generic message; the original message is logged to stderr only.
+- A refusal still reaches `onMcpToolCall` (`status: 'error'`, the refusal's `errorCode`) and `onCapabilityError`.
+
 ## Observability
 
-Wire metrics with `McpServerConfig.onMcpToolCall`:
+Wire best-effort metrics with `McpServerConfig.onMcpToolCall`:
 
 ```ts
 const config: McpServerConfig = {
@@ -124,4 +144,4 @@ const config: McpServerConfig = {
 };
 ```
 
-Fires on both paths (sync `tools/call` and the background task path for jobs). Errors thrown by the hook are caught and logged to stderr — they never propagate to the MCP client.
+Fires on both paths (sync `tools/call` and the background task path for jobs), after the tool ran, and for calls refused by `beforeToolCall`. Errors thrown by the hook are caught and logged to stderr — they never propagate to the MCP client, so a write that fails here is lost after the tool already ran. Do not use it for audit records that must exist; use `beforeToolCall`.

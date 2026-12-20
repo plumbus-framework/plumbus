@@ -186,6 +186,7 @@ docs/
 | Run continuous LiveKit voice sessions | [Voice → LiveKit continuous voice](voice/livekit-continuous-voice.md) |
 | Configure voice noise cancellation | [Voice → Noise Cancellation](voice/noise-cancellation.md) |
 | Serve capabilities to AI agents over MCP | [MCP → Overview](mcp/overview.md) |
+| Audit every MCP tool call before it runs (fail-closed) | [MCP → Transports → beforeToolCall](mcp/transports.md#fail-closed-pre-execution-hook--beforetoolcall) |
 | Wire MCP tool-call metrics (Datadog, Prometheus, etc.) | [MCP → Transports → onMcpToolCall](mcp/transports.md#per-tool-call-observability--onmcptoolcall) |
 | Publish a partner-facing API with OpenAPI | [API → README](api/README.md) (start here) · [Overview](api/overview.md) · [packages/api/README.md](../packages/api/README.md) |
 | Write tests | [Testing → Guide](testing/testing-guide.md) |

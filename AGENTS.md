@@ -332,7 +332,7 @@ For architecture, SDK reference, and design rationale, read files under `docs/`:
 - `docs/knowledge-base/` — scoped knowledge providers and registry (`@plumbus/knowledge-base`)
 - `docs/mcp/` — serve capabilities to AI agents (stdio + HTTP, skill files)
 - `docs/mcp/tasks-and-jobs.md` — MCP task lifecycle and background jobs
-- `docs/mcp/transports.md` — per-tool-call observability (`onMcpToolCall`)
+- `docs/mcp/transports.md` — fail-closed pre-execution audit (`beforeToolCall`) and per-tool-call observability (`onMcpToolCall`)
 - `docs/api/` — partner API contracts, OpenAPI export, manifest validation, compatibility diff
 - `packages/browser-extension/instructions/` — browser extension scaffold prerequisites (auth, CORS)
 - `packages/plumbus-core/instructions/peer-dependencies.md` — **required reading** before editing add-on `peerDependencies` on `@plumbus/core`

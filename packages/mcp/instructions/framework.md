@@ -34,8 +34,9 @@ This split lets apps generate the MCP manifest without installing the runtime, a
 ```ts
 // from '@plumbus/mcp'
 createMcpServer(config, options?)          // builds an MCP Server from a CapabilityRegistry
-McpServerConfig                            // { registry, db, authAdapter, createDependencies, resolveDependencies?, jobQueue?, onCapabilityError?, onMcpToolCall?, requestTimeoutMs?, maxToolInputElements? }
+McpServerConfig                            // { registry, db, authAdapter, createDependencies, resolveDependencies?, jobQueue?, beforeToolCall?, onCapabilityError?, onMcpToolCall?, requestTimeoutMs?, maxToolInputElements? }
 ResolvedMcpDependencies                    // { dependencies, db, release? } — structurally matches RouteGeneratorConfig.resolveDependencies
+McpBeforeToolCallInfo                      // payload passed to beforeToolCall (no tool arguments)
 McpToolCallInfo                            // payload passed to onMcpToolCall
 CreateMcpServerOptions                     // { name?, version? }
 
@@ -60,7 +61,7 @@ mcpTaskEntityWithSessionBinding             // instead of mcpTaskEntity, only wi
 createMcpJobCompletionSync                  // worker hook: mark MCP task complete after queued job finishes
 
 // from '@plumbus/mcp/testing'
-createTestMcpServer({ capabilities, entities?, auth?, onMcpToolCall?, ... })
+createTestMcpServer({ capabilities, entities?, auth?, beforeToolCall?, onMcpToolCall?, ... })
 mockMcpClient()                             // pre-paired client + transport, unconnected
 ```
 
@@ -70,7 +71,7 @@ mockMcpClient()                             // pre-paired client + transport, un
 src/
 ├── index.ts                    # public barrel
 ├── server.ts                   # createMcpServer — registers ListTools/CallTool + 4 task handlers
-├── types.ts                    # McpServerConfig, McpToolCallInfo
+├── types.ts                    # McpServerConfig, McpBeforeToolCallInfo, McpToolCallInfo
 ├── auth/
 │   ├── mcp-auth-adapter.ts     # createMcpAuthAdapter
 │   ├── parse-bearer.ts         # parseBearerToken
@@ -97,6 +98,7 @@ src/
 4. **`access.public: true` + `exposeAs: ['mcp']` fails doctor.** Any MCP-exposed capability with `access.public: true` is flagged — not limited to destructive kinds.
 5. **`bypassTenantScope` mirrors HTTP.** When `access.tenantScoped === false`, the runtime calls `createDependencies(auth, { bypassTenantScope: true })`. Tenant-scoped capabilities (the default) still enforce tenant isolation.
 6. **Background task path is independent.** A task-augmented `tools/call` returns inline with `{ task: { taskId, status: 'working', ... } }`; the actual `executeCapability` runs in a separate background `ExecutionContext` with its own `ctx.signal` (the AbortController) and `ctx.progress`. State persists to the `mcp_task` row.
+7. **Audit records that must exist go in `beforeToolCall`, never in `onMcpToolCall`.** `beforeToolCall` is fail-closed: it is awaited after authentication, the access policy, `isToolAvailable` and the input-size check, and before the capability runs (inline) or the task is created (task path); if it throws, the tool does not run and the call is refused (`PlumbusError` keeps its code, anything else becomes `internal`). `onMcpToolCall` is best-effort metrics: it runs after the tool, and its errors are only logged.
 
 ## Where to look for more
 

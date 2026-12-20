@@ -40,6 +40,7 @@ Plumbus already has all of that for HTTP. This package routes it through MCP. **
 | **OAuth protected resource** (HTTP, opt-in) | `oauth: { resource, authorizationServers, ... }` serves RFC 9728 metadata, answers 401 with a `WWW-Authenticate` challenge, returns `403 insufficient_scope` for missing scopes, and requires an audience-checking adapter. Your identity provider issues the tokens. |
 | **Transports** | stdio (Claude Desktop, Cursor) and Streamable HTTP. Discovery route at `GET /mcp/discovery` returns the manifest + auth scheme. |
 | **Safe retries** | Tools whose capability declares `idempotency: { mode }` take a key from `_meta["dev.plumbus/idempotency-key"]` or an injected `idempotencyKey` argument; a retry with the same key returns the stored result (via core `executeIdempotent`). `McpServerConfig.idempotencyStore` (share a durable one with `@plumbus/api`). |
+| **Pre-execution audit** | `McpServerConfig.beforeToolCall` is awaited before each `tools/call` executes (inline and task paths, after auth/access/availability/size checks, inside the dependency lease). It is fail-closed: a throw refuses the call and the tool never runs. Use it for audit records that must exist. |
 | **Observability** | `McpServerConfig.onMcpToolCall` fires per-tool-call (inline + task paths) with `{ capabilityName, durationMs, status, errorCode?, userId?, tenantId?, provider }`. Wire to Datadog, Prometheus, OTel, etc. |
 | **Test helpers** (`@plumbus/mcp/testing`) | `createTestMcpServer` + `mockMcpClient` — pre-connected client/server over `InMemoryTransport` for vitest integration tests. |
 | **Doctor checks** | `plumbus doctor` validates `mcp.agents` configuration, fails on `access.public: true` + `exposeAs: ['mcp']`, warns on stale generated skill files. |
@@ -193,7 +194,7 @@ const config: McpServerConfig = {
 };
 ```
 
-Fires on both the inline `tools/call` and the background task path. Fire-and-forget — hook errors are logged to stderr and never propagate to the client. Mirrors `onAICostRecorded` from `@plumbus/core`.
+Fires on both the inline `tools/call` and the background task path, and for calls refused by `beforeToolCall`. Best-effort — hook errors are logged to stderr and never propagate to the client, so a write that fails here is lost after the tool already ran. Mirrors `onAICostRecorded` from `@plumbus/core`. For audit records that must exist, use the fail-closed `beforeToolCall` (see [`transports.md`](../../docs/mcp/transports.md#fail-closed-pre-execution-hook--beforetoolcall)).
 
 ## Key gotchas
 
@@ -219,6 +220,7 @@ Fires on both the inline `tools/call` and the background task path. Fire-and-for
 | Tools — `tools/list`, `tools/call` | Supported | `query`, `action`, `job` kinds. |
 | Tasks — `tasks/get`, `tasks/result`, `tasks/cancel`, `tasks/list` | Supported | For `kind: 'job'` capabilities; persisted in `mcp_task`. |
 | `notifications/progress`, `notifications/tasks/status` | Supported | Progress requires `_meta.progressToken` from the client. |
+| Pre-execution audit — `beforeToolCall` hook | Supported | Fail-closed; both inline and task paths. |
 | Observability — `onMcpToolCall` hook | Supported | Both inline and task paths. |
 | Per-caller `tools/list` | Supported | Access policy + optional `isToolAvailable`; calls always rechecked. |
 | Idempotent `tools/call` (safe retries) | Supported | `_meta["dev.plumbus/idempotency-key"]` or injected `idempotencyKey` argument. Inline calls replay the stored result; task calls return the first task. |
@@ -238,7 +240,7 @@ Full matrix and rationale: [`docs/mcp/overview.md`](../../docs/mcp/overview.md#m
   - [`expose-a-capability.md`](../../docs/mcp/expose-a-capability.md) — opt-in, annotations, governance
   - [`agent-authentication.md`](../../docs/mcp/agent-authentication.md) — token resolution, anonymous fallback, task ownership
   - [`oauth.md`](../../docs/mcp/oauth.md) — the HTTP transport as an OAuth protected resource
-  - [`transports.md`](../../docs/mcp/transports.md) — stdio + HTTP, `registerMcpOnFastify`, `onMcpToolCall`
+  - [`transports.md`](../../docs/mcp/transports.md) — stdio + HTTP, `registerMcpOnFastify`, `beforeToolCall`, `onMcpToolCall`
   - [`tasks-and-jobs.md`](../../docs/mcp/tasks-and-jobs.md) — `kind: 'job'` over MCP Tasks (sequence diagram, wiring, cancellation)
   - [`skill-files.md`](../../docs/mcp/skill-files.md) — generated `.plumbus/generated/skills/` artifacts
 - **Agent recipes** (ship in this package, readable from `node_modules/@plumbus/mcp/instructions/`):

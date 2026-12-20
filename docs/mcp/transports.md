@@ -259,6 +259,28 @@ One principal therefore cannot push out others beyond its fair share; below it, 
 - **Tool arguments:** `McpServerConfig.maxToolInputElements` (default `100_000`, exported as `DEFAULT_MAX_TOOL_INPUT_ELEMENTS`) caps the combined number of array elements and object members in one `tools/call` `arguments` payload. Larger payloads get JSON-RPC `InvalidParams` before validation or execution. `Infinity` disables the check. Applies to every transport.
 - **Request body:** see `maxRequestBodySize` above. Fastify's body limit always applies.
 
+### Fail-closed pre-execution hook — `beforeToolCall`
+
+`McpServerConfig.beforeToolCall` is the place for an audit record that must exist for every MCP tool call **before** the capability runs. Unlike `onMcpToolCall` it is fail-closed:
+
+- It is called once per `tools/call` that would otherwise execute — after authentication, the access policy, `isToolAvailable` and the `maxToolInputElements` check (a call refused by any of those never reaches it).
+- Inline path: awaited just before `executeCapability` / `executeIdempotent`, before the `requestTimeoutMs` timer is armed.
+- Task path (`kind: 'job'` + `_meta.taskMetadata`): awaited after the "authenticated user" and input checks, before anything happens — no task dependencies resolved, no idempotency key claimed, no session binding reserved, no `mcp_task` row created, no job queued. A refusal leaves nothing to clean up.
+- It runs inside the request's dependency lease (`resolveDependencies` → `release` runs after it), so database writes use the active lease.
+- If it throws or rejects, the capability does not run and the call returns an MCP tool error (`isError: true`), not a JSON-RPC error. A thrown `PlumbusError` maps like any capability error (its code; `errorToHttpResponse` replaces 5xx and `forbidden` messages). Any other error becomes `internal` with the generic message; the original message is logged to stderr only.
+- A refusal is still reported to `onMcpToolCall` (`status: 'error'`, the refusal's `errorCode`) and `onCapabilityError`.
+
+`McpBeforeToolCallInfo` carries `capabilityName` (canonical), `domain`, `kind`, `userId`, `tenantId`, `sessionId`, `provider` and `task` (`true` on the task path). Tool arguments are deliberately not passed.
+
+```ts
+const config: McpServerConfig = {
+  // ... existing fields
+  beforeToolCall: async (info) => {
+    await auditLedger.append({ action: `mcp.${info.capabilityName}`, actor: info.userId });
+  },
+};
+```
+
 ### Per-tool-call observability — `onMcpToolCall`
 
 `McpServerConfig.onMcpToolCall` fires once per `tools/call`, after the underlying `executeCapability` returns (success or error). It fires on both paths:
@@ -266,7 +288,9 @@ One principal therefore cannot push out others beyond its fair share; below it, 
 - The synchronous (inline) `tools/call` path — hook fires immediately before the response.
 - The task-augmented path (`kind: 'job'` + `_meta.taskMetadata`) — hook fires in the background `finally`, after the handler resolves and the `mcp_task` row is updated. `durationMs` covers the full handler duration, not the time the original `tools/call` returned.
 
-Errors thrown by the hook are caught and logged to stderr; they never propagate to the MCP client. Use this to wire latency histograms, per-agent counters, etc.
+It also fires for a call refused by `beforeToolCall` (`status: 'error'`).
+
+Errors thrown by the hook are caught and logged to stderr; they never propagate to the MCP client. It is best-effort metrics: a write that fails here is lost after the tool already ran, so records that must exist belong in `beforeToolCall`. Use this to wire latency histograms, per-agent counters, etc.
 
 ```ts
 const config: McpServerConfig = {
@@ -298,7 +322,7 @@ Mirrors `onAICostRecorded` semantics — fire-and-forget, same error policy.
 
 ### Capability errors — `onCapabilityError`
 
-`McpServerConfig.onCapabilityError` fires on the **inline** `tools/call` path when `executeCapability` returns a structured failure (`result.success === false`). It does not fire for task-augmented background jobs (use `onMcpToolCall` with `status: 'error'` there). Same fire-and-forget semantics as `onMcpToolCall`.
+`McpServerConfig.onCapabilityError` fires on the **inline** `tools/call` path when `executeCapability` returns a structured failure (`result.success === false`), and on both paths when `beforeToolCall` refuses a call. It does not fire for failures of task-augmented background jobs (use `onMcpToolCall` with `status: 'error'` there). Same fire-and-forget semantics as `onMcpToolCall`.
 
 ## Programmatic API
 
