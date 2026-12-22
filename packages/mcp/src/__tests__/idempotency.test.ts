@@ -124,6 +124,44 @@ describe('MCP idempotent tools', () => {
     expect(rows[1]?.metadata?.correlationId).toBe(rows[0]?.metadata?.correlationId);
   });
 
+  it('hands the store the request database and the caller, as the core /api routes do', async () => {
+    // A database store (createDatabaseIdempotencyStore) refuses a claim without the request's
+    // database, and one that picks the database per caller reads `auth`.
+    const memory = createInMemoryIdempotencyStore();
+    const seen: Array<Record<string, unknown> | undefined> = [];
+    const db = { name: 'request-db' } as unknown as McpServerConfig['db'];
+    const store: IdempotencyStore = {
+      ...memory,
+      claim: (key, payloadHash, principal, options) => {
+        seen.push(options as Record<string, unknown> | undefined);
+        if (options?.database === undefined) throw new Error('needs the request database');
+        return memory.claim(key, payloadHash, principal, options);
+      },
+      complete: (...args) => memory.complete(...args),
+      abort: (...args) => memory.abort(...args),
+    };
+    const sideEffects: string[] = [];
+    const server = await createTestMcpServer({
+      capabilities: [chargeCapability(sideEffects)],
+      auth: admin,
+      idempotencyStore: store,
+      db,
+    });
+    servers.push(server);
+    const call = { name: 'billing.charge', arguments: { amount: 7, idempotencyKey: 'db-1' } };
+    const first = await server.client.callTool(call);
+    const again = await server.client.callTool(call);
+
+    expect(first.isError).toBeFalsy();
+    expect(payload(again)).toEqual(payload(first));
+    expect(sideEffects).toEqual(['charge-1']);
+    expect(seen[0]).toMatchObject({
+      database: db,
+      plane: 'spine',
+      auth: { userId: 'ada', tenantId: 't1' },
+    });
+  });
+
   it('runs two concurrent calls with the same key once', async () => {
     const sideEffects: string[] = [];
     const { client } = await start([chargeCapability(sideEffects, { delayMs: 50 })]);

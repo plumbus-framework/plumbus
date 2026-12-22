@@ -30,6 +30,7 @@ import {
   IdempotencyPayloadError,
   type IdempotencyRecord,
   type IdempotencyStore,
+  type IdempotencyStoreOptions,
   isInMemoryIdempotencyStore,
   JobExecutionSource,
   safeParseBounded,
@@ -384,6 +385,8 @@ async function claimTaskIdempotencyKey(
   key: string,
   input: unknown,
   ctx: ExecutionContext,
+  /** The request's database, for a database idempotency store (as the core `/api` routes pass). */
+  storeOptions: Pick<IdempotencyStoreOptions, 'database' | 'plane'>,
 ): Promise<
   | { kind: 'new'; claim: TaskKeyClaim }
   | { kind: 'replay'; wire: TaskWire }
@@ -412,12 +415,11 @@ async function claimTaskIdempotencyKey(
     throw err;
   }
   const ttlMs = capabilityIdempotencyTtlMs(cap);
-  const claim = await store.claim(
-    storeKey,
-    payloadHash,
-    principal,
-    ttlMs !== undefined ? { ttlMs } : undefined,
-  );
+  const claim = await store.claim(storeKey, payloadHash, principal, {
+    ...(ttlMs !== undefined ? { ttlMs } : {}),
+    ...storeOptions,
+    auth,
+  });
   const replayed = (record: Pick<IdempotencyRecord, 'result'>) =>
     ({ kind: 'replay', wire: record.result as TaskWire }) as const;
   switch (claim.status) {
@@ -1016,6 +1018,7 @@ export function createMcpServer(
               idempotencyKey,
               parsedInput.data,
               taskCtx,
+              { database: resolvedDb, plane: resolvedDb === config.db ? 'spine' : 'tenant' },
             );
             if (claimed.kind === 'failure') {
               return capabilityResultToToolResponse({ success: false, error: claimed.error });
@@ -1267,6 +1270,12 @@ export function createMcpServer(
             ? await executeIdempotent(cap as CapabilityContract, inlineCtx, args, {
                 key: idempotencyKey,
                 store: idempotencyStore,
+                // The request's database, as the core `/api` routes pass it: a database
+                // idempotency store keeps the key there (it refuses a claim without one).
+                storeOptions: {
+                  database: resolvedDb,
+                  plane: resolvedDb === config.db ? 'spine' : 'tenant',
+                },
               })
             : await executeCapability(cap as CapabilityContract, inlineCtx, args);
         const durationMs = Date.now() - start;

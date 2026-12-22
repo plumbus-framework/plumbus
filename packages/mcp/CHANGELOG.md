@@ -1,5 +1,12 @@
 # @plumbus/mcp changelog
 
+## 0.8.0-beta.8 — 2026-12-22 — keyed tool calls with a database idempotency store
+
+Peer range: `@plumbus/core` `>=0.9.0-beta.27`. No migration.
+
+- **Keyed tool calls pass the request's database and the caller to the idempotency store:** inline calls (through `executeIdempotent`'s `storeOptions`) and `kind: 'job'` task calls alike, with `plane: 'spine'` when the call runs on `McpServerConfig.db` and `'tenant'` otherwise. With `createDatabaseIdempotencyStore()` every keyed MCP write failed with a JSON-RPC internal error ("needs the request database").
+
+
 ## 0.8.0-beta.7 — 2026-12-20 — no-store on every MCP reply
 
 Peer ranges unchanged. No migration.

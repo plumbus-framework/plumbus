@@ -1,5 +1,12 @@
 # @plumbus/core changelog
 
+## 0.9.0-beta.27 — 2026-12-22 — idempotency store options from every transport
+
+Peer ranges unchanged. No migration.
+
+- **`executeIdempotent` hands the store the caller and, when given, the request's database:** the claim now carries `auth` (always) and the new `ExecuteIdempotentOptions.storeOptions` (`database`, `plane`), the same store options the core `/api` routes pass. Before, MCP tool calls, `@plumbus/api` partner routes and nested `ctx.capabilities.invoke` with a key passed neither, so `createDatabaseIdempotencyStore()` refused every such claim (`idempotency-database-missing`) and a store that picks the database per caller (`resolveDatabase`) could not tell who was calling.
+
+
 ## 0.9.0-beta.26 — 2026-12-17 — database efficiency, idempotency heartbeat, and retention classes
 
 Peer ranges unchanged. No required migration; see the behaviour change on `connectPostgresDatabase()` below.

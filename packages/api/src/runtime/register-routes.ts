@@ -609,6 +609,9 @@ export function registerApiRoutes(
               key: idemKey,
               store: idempotencyStore,
               ...(idempotency.ttlMs !== undefined ? { ttlMs: idempotency.ttlMs } : {}),
+              // Partner routes run on the control plane (`createDependencies`): a database
+              // idempotency store keeps the key there, as on the route-level path below.
+              storeOptions: { database: routeConfig.db, plane: 'spine' },
             });
             if (!idemResult.success) {
               const mapped = mapCoreError(idemResult.error, requestId, apiVersion);

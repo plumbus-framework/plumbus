@@ -140,6 +140,31 @@ describe('registerApiRoutes — capability idempotency policy', () => {
     expect(audit.records.filter((r) => r.eventType === 'api.charge')).toHaveLength(1);
   });
 
+  it('hands the store the control-plane database and the caller, as the route-level path does', async () => {
+    // A database store (createDatabaseIdempotencyStore) refuses a claim without the database.
+    const memory = createInMemoryIdempotencyStore();
+    const seen: Array<Record<string, unknown> | undefined> = [];
+    const store: IdempotencyStore = {
+      ...memory,
+      claim: (key, payloadHash, principal, options) => {
+        seen.push(options as Record<string, unknown> | undefined);
+        if (options?.database === undefined) throw new Error('needs the request database');
+        return memory.claim(key, payloadHash, principal, options);
+      },
+      complete: (...args) => memory.complete(...args),
+      abort: (...args) => memory.abort(...args),
+    };
+    const sideEffects = await setup('required', { store });
+    const headers = { authorization: 'Bearer ada', 'idempotency-key': 'db-1' };
+    const first = await charge(headers);
+    const again = await charge(headers);
+    expect(first.statusCode).toBe(200);
+    expect(again.json().data).toEqual(first.json().data);
+    expect(sideEffects).toHaveLength(1);
+    expect(seen[0]).toMatchObject({ plane: 'spine', auth: { userId: 'ada', tenantId: 't1' } });
+    expect(seen[0]?.database).toBeDefined();
+  });
+
   it('runs concurrent duplicates once', async () => {
     const sideEffects = await setup('required');
     const headers = { authorization: 'Bearer ada', 'idempotency-key': 'concurrent' };

@@ -1,6 +1,13 @@
 # Changelog
 
 
+## 0.4.0-beta.9 — 2026-12-22 — capability idempotency with a database store
+
+Peer range: `@plumbus/core` `>=0.9.0-beta.27`. No migration.
+
+- **Routes whose capability declares an idempotency policy pass the control-plane database to the store** (`plane: 'spine'`, as the route-level path already did), so `createDatabaseIdempotencyStore()` accepts their keys instead of refusing them.
+
+
 ## 0.4.0-beta.8 — 2026-12-14 — main 0.3.2–0.3.3 merge and partner route performance pass
 
 **Peer floor raised:** requires `@plumbus/core` `>=0.9.0-beta.22 <0.10.0` (was `>=0.9.0-beta.6 <0.10.0`) for the shared idempotency helpers merged from core 0.8.8. No migration.

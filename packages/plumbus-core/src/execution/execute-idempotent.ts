@@ -14,6 +14,7 @@ import {
   type IdempotencyPrincipal,
   type IdempotencyRecord,
   type IdempotencyStore,
+  type IdempotencyStoreOptions,
   isAnonymousIdempotencyPrincipal,
   legacyIdempotencyPayloadHash,
   parseIdempotencyTtl,
@@ -49,6 +50,13 @@ export interface ExecuteIdempotentOptions {
    * schema transforms it. The capability still runs with `input`. Default: `input`.
    */
   hashInput?: unknown;
+  /**
+   * Where the call's capability runs its transaction, for a store that keeps keys in a
+   * database (`createDatabaseIdempotencyStore`): the `database` and `plane` the core `/api`
+   * routes pass for the same call. Without it such a store refuses the claim. The caller's
+   * `auth` is always passed (a store that picks the database per caller reads it).
+   */
+  storeOptions?: Pick<IdempotencyStoreOptions, 'database' | 'plane'>;
 }
 
 /** Result of {@link executeIdempotent}: `replayed` is true when the stored result was returned. */
@@ -261,11 +269,17 @@ export async function runIdempotent<T>(
 
   let claim: Awaited<ReturnType<IdempotencyStore['claim']>>;
   try {
-    const claimOptions = {
+    // The same store options the core `/api` routes pass: the caller, and the request's
+    // database when the transport knows it.
+    const claimArgs = {
       ...(ttlMs !== undefined ? { ttlMs } : {}),
       ...(claimTransaction !== undefined ? { transaction: claimTransaction } : {}),
+      ...(options.storeOptions?.database !== undefined
+        ? { database: options.storeOptions.database }
+        : {}),
+      ...(options.storeOptions?.plane !== undefined ? { plane: options.storeOptions.plane } : {}),
+      auth: ctx.auth,
     };
-    const claimArgs = Object.keys(claimOptions).length > 0 ? claimOptions : undefined;
     claim = await store.claim(storeKey, payloadHash, principal, claimArgs);
     if (legacyPrimary) {
       warnOnce(
