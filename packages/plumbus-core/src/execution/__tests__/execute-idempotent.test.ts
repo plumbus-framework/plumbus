@@ -13,7 +13,7 @@ import {
   createInMemoryIdempotencyStore,
   type IdempotencyStore,
 } from '../../idempotency/index.js';
-import { createTestContext, mockAudit, type MockAuditService } from '../../testing/index.js';
+import { createTestContext, type MockAuditService, mockAudit } from '../../testing/index.js';
 import type { CapabilityContract } from '../../types/capability.js';
 import type { TransactionScope } from '../../types/context.js';
 import { executeCapability } from '../capability-executor.js';
@@ -189,6 +189,61 @@ describe('executeIdempotent', () => {
       })(),
     ).rejects.toThrow('boom');
     expect(abort).toHaveBeenCalledOnce();
+  });
+
+  it('gives back what each new claim holds once it is done, and nothing for a replay or conflict', async () => {
+    const runs = { count: 0 };
+    const store = createInMemoryIdempotencyStore();
+    const release = vi.fn();
+    store.release = release;
+    const { runIdempotent } = await import('../execute-idempotent.js');
+    const ctx = ctxFor();
+    const storeKey = (key: string) =>
+      buildIdempotencyStoreKey('billing.charge', { userId: 'ada', tenantId: 't1' }, key);
+
+    // A stored result: one release, after the completion, with the caller.
+    const complete = vi.spyOn(store, 'complete');
+    expect(
+      (await executeIdempotent(makeCharge(runs), ctx, { amount: 1 }, { key: 'a', store })).success,
+    ).toBe(true);
+    expect(release).toHaveBeenCalledTimes(1);
+    expect(release.mock.calls[0]?.[0]).toBe(storeKey('a'));
+    expect(release.mock.calls[0]?.[1]).toMatchObject({ auth: ctx.auth });
+    expect(complete.mock.invocationCallOrder[0]).toBeLessThan(
+      release.mock.invocationCallOrder[0] ?? 0,
+    );
+
+    // A replay and a conflict claim nothing new: no release.
+    await executeIdempotent(makeCharge(runs), ctx, { amount: 1 }, { key: 'a', store });
+    await executeIdempotent(makeCharge(runs), ctx, { amount: 2 }, { key: 'a', store });
+    expect(release).toHaveBeenCalledTimes(1);
+
+    // A business failure and a throw: one release each, after the abort.
+    const failing = makeCharge(runs, async () => {
+      throw new PlumbusError('validation', 'declined');
+    });
+    expect(
+      (await executeIdempotent(failing, ctx, { amount: 1 }, { key: 'b', store })).success,
+    ).toBe(false);
+    await expect(
+      runIdempotent(makeCharge(runs), ctx, { amount: 1 }, { key: 'c', store }, async () => {
+        throw new Error('boom');
+      }),
+    ).rejects.toThrow('boom');
+    expect(release.mock.calls.map((call) => call[0])).toEqual([
+      storeKey('a'),
+      storeKey('b'),
+      storeKey('c'),
+    ]);
+  });
+
+  it('a release that throws does not replace the call outcome', async () => {
+    const store = createInMemoryIdempotencyStore();
+    store.release = () => {
+      throw new Error('lease gone');
+    };
+    const result = await executeIdempotent(cap0(), ctxFor(), { amount: 1 }, { key: 'k', store });
+    expect(result).toMatchObject({ success: true, replayed: false });
   });
 
   it('never claims for invalid input or a denied caller, and never replays to a denied caller', async () => {
@@ -466,6 +521,29 @@ describe('ctx.capabilities.invoke with idempotencyKey', () => {
     expect(ok.success).toBe(true);
     expect(complete).toHaveBeenCalledOnce();
     expect(runs.count).toBe(2);
+  });
+
+  it('inside a transactional parent, gives the claim back only when the transaction ends', async () => {
+    const store = createInMemoryIdempotencyStore();
+    const complete = vi.spyOn(store, 'complete');
+    const abort = vi.spyOn(store, 'abort');
+    const release = vi.fn();
+    store.release = release;
+    const { checkout, ctx } = setup({ store, withTransaction: true });
+
+    // Rolled back: released once, after the abort the rollback wrote.
+    expect((await executeCapability(checkout, ctx, { key: 'tx', fail: true })).success).toBe(false);
+    expect(release).toHaveBeenCalledOnce();
+    expect(abort.mock.invocationCallOrder[0]).toBeLessThan(
+      release.mock.invocationCallOrder[0] ?? 0,
+    );
+
+    // Committed: released once, after the completion written on commit.
+    expect((await executeCapability(checkout, ctx, { key: 'tx' })).success).toBe(true);
+    expect(release).toHaveBeenCalledTimes(2);
+    expect(complete.mock.invocationCallOrder[0]).toBeLessThan(
+      release.mock.invocationCallOrder[1] ?? 0,
+    );
   });
 
   it('the same key twice in one transactional parent replays the pending result instead of hanging', async () => {

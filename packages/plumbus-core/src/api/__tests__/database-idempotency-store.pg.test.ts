@@ -9,13 +9,16 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import type { AuthAdapter } from '../../auth/adapter.js';
 import { EntityRegistry } from '../../data/registry.js';
+import { defineCapability } from '../../define/defineCapability.js';
 import { createDurableTestDatabase, resolveTestPostgresAdmin } from '../../durable/index.js';
 import { ConsumerRegistry } from '../../events/consumer-registry.js';
 import { EventRegistry } from '../../events/registry.js';
 import { CapabilityRegistry } from '../../execution/capability-registry.js';
+import { executeIdempotent } from '../../execution/execute-idempotent.js';
 import { FlowRegistry } from '../../flows/registry.js';
 import { createServer, type PlumbusServer } from '../../server/bootstrap.js';
 import { createSingleDataPlaneResolver } from '../../tenancy/index.js';
+import { createTestContext } from '../../testing/index.js';
 import type { CapabilityContract } from '../../types/capability.js';
 import type { PlumbusConfig } from '../../types/config.js';
 import type { AuthContext } from '../../types/security.js';
@@ -543,6 +546,58 @@ describe('database idempotency store: resolveDatabase (records on another plane)
     expect(await rows(tenant, sql`SELECT key_hash FROM core_plumbus.request_idempotency`)).toEqual(
       [],
     );
+  }, 30_000);
+
+  it('keeps the key of a caller with no request database (a nested invoke) where resolveDatabase puts it', async () => {
+    const { tenant, lease, seen, store } = await planes();
+    const runs = { count: 0 };
+    const capability = defineCapability({
+      name: 'charge',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'required' },
+      input: z.object({ amount: z.number() }),
+      output: z.object({ id: z.string() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      handler: async () => {
+        runs.count += 1;
+        return { id: `ch_${runs.count}` };
+      },
+    });
+    const tenantCtx = createTestContext({
+      auth: { userId: 'u1', tenantId: 'tenant-a', roles: ['admin'] },
+    });
+    const first = await executeIdempotent(
+      capability,
+      tenantCtx,
+      { amount: 1 },
+      { key: 'k-nested', store },
+    );
+    expect(first).toMatchObject({ success: true, replayed: false, data: { id: 'ch_1' } });
+    const again = await executeIdempotent(
+      capability,
+      tenantCtx,
+      { amount: 1 },
+      { key: 'k-nested', store },
+    );
+    expect(again).toMatchObject({ success: true, replayed: true, data: { id: 'ch_1' } });
+    expect(runs.count).toBe(1);
+    expect(await rows(tenant, sql`SELECT state FROM core_plumbus.request_idempotency`)).toEqual([
+      { state: 'completed' },
+    ]);
+    // Asked without a request database; every resolution given back (the claim and the replay).
+    expect(seen[0]).toMatchObject({ tenantId: 'tenant-a', spine: false, userId: 'u1' });
+    expect(lease).toEqual({ held: 0, taken: 2 });
+
+    // No tenant and no request database: nowhere to keep the key, so the claim is refused.
+    const untenanted = createTestContext({
+      auth: { userId: 'u2', tenantId: undefined, roles: ['admin'] },
+    });
+    await expect(
+      executeIdempotent(capability, untenanted, { amount: 1 }, { key: 'k-none', store }),
+    ).rejects.toMatchObject({ metadata: { reason: 'idempotency-database-missing' } });
+    expect(runs.count).toBe(1);
   }, 30_000);
 
   it('a resolveDatabase that throws refuses the request without running the capability', async () => {

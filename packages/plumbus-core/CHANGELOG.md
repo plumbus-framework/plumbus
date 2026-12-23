@@ -1,5 +1,13 @@
 # @plumbus/core changelog
 
+## 0.9.0-beta.29 — 2026-12-23 — idempotency claims given back from every transport
+
+Peer ranges unchanged. No migration. `IdempotencyDatabaseRequest.database` is now optional (type change for a `resolveDatabase` that reads it).
+
+- **`executeIdempotent` calls `IdempotencyStore.release` once per `new` claim**, as `executeIdempotently` (`/api` routes) already did: after the completion or the abort, after a throw, and — for a nested call whose result is stored when its parent transaction ends — after that commit's completion or that rollback's abort. Before, MCP tool calls, `@plumbus/api` partner routes and keyed nested invokes never released, so since 0.9.0-beta.27 handed those callers to the store, `createDatabaseIdempotencyStore()` kept every such claim's resolved target (and any data-plane lease `resolveDatabase` took for it) for the life of the process. A `release` that throws is logged and never replaces the call's outcome.
+- **`createDatabaseIdempotencyStore({ resolveDatabase })` is asked when the caller has no request database:** a keyed nested `ctx.capabilities.invoke` passes none, so every such claim was refused (`idempotency-database-missing`) before the resolver ran, though the resolver picks the database. `IdempotencyDatabaseRequest.database` is absent then; without a resolver, or when it returns `undefined`, the claim is still refused. (0.9.0-beta.27's note that nested invokes now reach the store held only for stores that do not need a database.)
+
+
 ## 0.9.0-beta.28 — 2026-12-23 — cron-parser 5
 
 Peer ranges unchanged. No migration.

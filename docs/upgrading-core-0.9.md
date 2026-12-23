@@ -289,7 +289,11 @@ framework table (below).
   request's database, the completion is written right after the capability returns instead of
   inside its transaction (the crash window of a capability without a transaction).
   `IdempotencyStore.completeInTransaction` may resolve `false` ("complete after"), and the new
-  optional `IdempotencyStore.release` is called once per claimed request by `executeIdempotently`.
+  optional `IdempotencyStore.release` is called once per claimed request: by `executeIdempotently`
+  (`/api` routes) and, from core 0.9.0-beta.29, by `executeIdempotent` (MCP tool calls,
+  `@plumbus/api` partner routes, nested `ctx.capabilities.invoke`), after the completion or abort,
+  or when the parent transaction commits or rolls back. `resolveDatabase` is also asked when the
+  caller has no request database (a nested invoke): its `database` is then absent.
   The core `/api` routes pass `auth` in the store options.
 - **`request_idempotency` is a generated framework table** (`core_plumbus.request_idempotency`,
   in `FRAMEWORK_TABLE_NAMES`): the next `plumbus migrate generate` adds it to every stream you

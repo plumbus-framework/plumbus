@@ -97,9 +97,13 @@ export const idempotencyStore = createDatabaseIdempotencyStore({
 ```
 
 It is called once per request that presents a key, before the claim; `undefined` keeps the
-default, a throw refuses the request. `plane` picks the schema (`tenantSchema` /
+default, a throw refuses the request. `database` is absent when the caller has no request
+database to give (a nested `ctx.capabilities.invoke` with an `idempotencyKey`): the resolver
+picks one, or the claim is refused (`idempotency-database-missing`) when it returns `undefined`. `plane` picks the schema (`tenantSchema` /
 `spineSchema`) unless the target names `schema`. `release` is called once the store has written
-the completion or the release (also when the claim is refused or replayed). When the target is
+the completion or the release (also when the claim is refused or replayed), whichever way the
+key came in: `/api` routes, MCP tool calls, `@plumbus/api` partner routes and nested invokes
+(core 0.9.0-beta.29; before it only `/api` routes gave the target back). When the target is
 not the request's database the completion cannot join the capability's transaction: it is
 written right after the capability returns, so a crash between the capability's commit and
 that write lets a retry run the capability again once the lease lapses (the gap below).

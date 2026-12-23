@@ -268,17 +268,20 @@ export async function runIdempotent<T>(
   };
 
   let claim: Awaited<ReturnType<IdempotencyStore['claim']>>;
+  // The same store options the core `/api` routes pass: the caller, and the request's
+  // database when the transport knows it.
+  const storeArgs = {
+    ...(options.storeOptions?.database !== undefined
+      ? { database: options.storeOptions.database }
+      : {}),
+    ...(options.storeOptions?.plane !== undefined ? { plane: options.storeOptions.plane } : {}),
+    auth: ctx.auth,
+  };
   try {
-    // The same store options the core `/api` routes pass: the caller, and the request's
-    // database when the transport knows it.
     const claimArgs = {
       ...(ttlMs !== undefined ? { ttlMs } : {}),
       ...(claimTransaction !== undefined ? { transaction: claimTransaction } : {}),
-      ...(options.storeOptions?.database !== undefined
-        ? { database: options.storeOptions.database }
-        : {}),
-      ...(options.storeOptions?.plane !== undefined ? { plane: options.storeOptions.plane } : {}),
-      auth: ctx.auth,
+      ...storeArgs,
     };
     claim = await store.claim(storeKey, payloadHash, principal, claimArgs);
     if (legacyPrimary) {
@@ -371,81 +374,114 @@ export async function runIdempotent<T>(
     }
   };
 
-  let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
-  const stopHeartbeat = () => {
-    if (heartbeatTimer !== undefined) {
-      clearInterval(heartbeatTimer);
-      heartbeatTimer = undefined;
+  // The store is done with this claim once its completion or abort is written: give back what
+  // the claim holds (`IdempotencyStore.release`, such as a data-plane lease taken to reach the
+  // key's database), once per `new` claim, as the `/api` routes do.
+  let released = false;
+  const releaseClaim = (): void => {
+    if (released) return;
+    released = true;
+    try {
+      store.release?.(storeKey, { ...storeArgs, ...lease });
+    } catch (err) {
+      ctx.logger.warn('Could not give back what an idempotency claim holds', {
+        capability: canonicalName,
+        reason: err instanceof Error ? err.message : String(err),
+      });
     }
   };
-  if (
-    store.renewLease &&
-    typeof store.heartbeatIntervalMs === 'number' &&
-    store.heartbeatIntervalMs > 0
-  ) {
-    const renewLease = store.renewLease.bind(store);
-    const maxLeaseDurationMs = store.maxLeaseDurationMs ?? 30 * 60_000;
-    const deadlineAt = Date.now() + maxLeaseDurationMs;
-    let renewing = false;
-    heartbeatTimer = setInterval(() => {
-      if (Date.now() >= deadlineAt) {
-        stopHeartbeat();
-        return;
-      }
-      if (renewing) return;
-      renewing = true;
-      void renewLease(storeKey, lease)
-        .then((alive) => {
-          if (!alive) stopHeartbeat();
-        })
-        .catch(() => undefined)
-        .finally(() => {
-          renewing = false;
-        });
-    }, store.heartbeatIntervalMs);
-    heartbeatTimer.unref?.();
-  }
-
-  let result: CapabilityResult<T>;
+  // A call whose result is stored when the parent transaction ends releases there instead.
+  let releasedByTransaction = false;
   try {
-    result = await execute(execCtx);
-  } catch (err) {
-    stopHeartbeat();
-    release({ status: 'failed' });
-    await abort();
-    throw err;
-  }
-  stopHeartbeat();
-  if (!result.success) {
-    release({ status: 'failed' });
-    await abort();
-    return result;
+    return await runClaimed();
+  } finally {
+    if (!releasedByTransaction) releaseClaim();
   }
 
-  const complete = (): Promise<void> =>
-    store.complete(storeKey, result.data, {
-      ...(ttlMs !== undefined ? { ttlMs } : {}),
-      correlationId,
-      ...lease,
-    });
-  if (deferred !== undefined) {
-    settle({ status: 'completed', result: result.data, correlationId });
-    // The pending entry answers repeats until the transaction ends; then the store does.
-    deferred.postCommit.push(async () => {
-      try {
-        await complete();
-      } finally {
-        deferred.pendingCalls.delete(storeKey);
+  async function runClaimed(): Promise<IdempotentCapabilityResult<T>> {
+    let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+    const stopHeartbeat = () => {
+      if (heartbeatTimer !== undefined) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = undefined;
       }
-    });
-    deferred.onRollback.push(async () => {
-      deferred.pendingCalls.delete(storeKey);
-      await abort(true);
-    });
-  } else {
-    await complete();
+    };
+    if (
+      store.renewLease &&
+      typeof store.heartbeatIntervalMs === 'number' &&
+      store.heartbeatIntervalMs > 0
+    ) {
+      const renewLease = store.renewLease.bind(store);
+      const maxLeaseDurationMs = store.maxLeaseDurationMs ?? 30 * 60_000;
+      const deadlineAt = Date.now() + maxLeaseDurationMs;
+      let renewing = false;
+      heartbeatTimer = setInterval(() => {
+        if (Date.now() >= deadlineAt) {
+          stopHeartbeat();
+          return;
+        }
+        if (renewing) return;
+        renewing = true;
+        void renewLease(storeKey, lease)
+          .then((alive) => {
+            if (!alive) stopHeartbeat();
+          })
+          .catch(() => undefined)
+          .finally(() => {
+            renewing = false;
+          });
+      }, store.heartbeatIntervalMs);
+      heartbeatTimer.unref?.();
+    }
+
+    let result: CapabilityResult<T>;
+    try {
+      result = await execute(execCtx);
+    } catch (err) {
+      stopHeartbeat();
+      release({ status: 'failed' });
+      await abort();
+      throw err;
+    }
+    stopHeartbeat();
+    if (!result.success) {
+      release({ status: 'failed' });
+      await abort();
+      return result;
+    }
+
+    const complete = (): Promise<void> =>
+      store.complete(storeKey, result.data, {
+        ...(ttlMs !== undefined ? { ttlMs } : {}),
+        correlationId,
+        ...lease,
+      });
+    if (deferred !== undefined) {
+      settle({ status: 'completed', result: result.data, correlationId });
+      // The pending entry answers repeats until the transaction ends; then the store does.
+      const pending = deferred;
+      releasedByTransaction = true;
+      pending.postCommit.push(async () => {
+        try {
+          await complete();
+        } finally {
+          pending.pendingCalls.delete(storeKey);
+          releaseClaim();
+        }
+      });
+      pending.onRollback.push(async () => {
+        pending.pendingCalls.delete(storeKey);
+        try {
+          await abort(true);
+        } finally {
+          releaseClaim();
+        }
+      });
+    } else {
+      await complete();
+    }
+    return { ...result, replayed: false };
   }
-  return { ...result, replayed: false };
 }
 
 /**

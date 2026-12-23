@@ -45,8 +45,12 @@ export interface IdempotencyDatabaseRequest {
   principal: IdempotencyPrincipal;
   /** The caller's auth context, when the route passes it (the core `/api` routes do). */
   auth?: AuthContext;
-  /** The request's database: where the capability's own transaction runs. */
-  database: PostgresJsDatabase;
+  /**
+   * The request's database: where the capability's own transaction runs. Absent when the
+   * caller has none to give (a nested `ctx.capabilities.invoke` with a key): the resolver then
+   * picks the database, or the claim is refused (`idempotency-database-missing`).
+   */
+  database?: PostgresJsDatabase;
   /** Whether `database` is the control plane or a tenant plane. */
   plane: 'spine' | 'tenant';
 }
@@ -304,16 +308,17 @@ export function createDatabaseIdempotencyStore(
     principal: IdempotencyPrincipal,
     storeOptions: IdempotencyStoreOptions | undefined,
   ): Promise<Target> {
-    const database = requestDatabase(storeOptions);
+    if (!options.resolveDatabase)
+      return targetOf(requestDatabase(storeOptions), storeOptions?.plane);
+    const database = storeOptions?.database;
     const plane = storeOptions?.plane ?? 'spine';
-    if (!options.resolveDatabase) return targetOf(database, storeOptions?.plane);
     const resolved = await options.resolveDatabase({
       principal,
       ...(storeOptions?.auth ? { auth: storeOptions.auth } : {}),
-      database,
+      ...(database ? { database } : {}),
       plane,
     });
-    if (!resolved) return targetOf(database, storeOptions?.plane);
+    if (!resolved) return targetOf(requestDatabase(storeOptions), storeOptions?.plane);
     return targetOf(resolved.database, resolved.plane, resolved.schema, resolved.release);
   }
 
