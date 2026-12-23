@@ -1,5 +1,13 @@
 # @plumbus/core changelog
 
+## 0.9.0-beta.28 — 2026-12-23 — cron-parser 5
+
+Peer ranges unchanged. No migration.
+
+- **Patched dependency:** `cron-parser` `~5.10.1` (was `^4.9.0`; `GHSA-r9w7-75q6-r884`, heap exhaustion from unbounded cron field expansion). `computeNextRun` now calls 5.x's `CronExpressionParser.parse` with the same `currentDate` and `tz` options; schedules, time zones and the `Invalid cron expression` error are unchanged.
+- **Lockfile:** `semver` 7.8.6 under `fastify` (`GHSA-rfgr-cjwv-66j6`, ReDoS in range parsing); `fastify`'s own range already allows it, so consumer installs pick it up without a change here.
+
+
 ## 0.9.0-beta.27 — 2026-12-22 — idempotency store options from every transport
 
 Peer ranges unchanged. No migration.

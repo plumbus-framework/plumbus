@@ -35,13 +35,17 @@ export function computeNextRun(cron: string, from: Date, timezone?: string): Dat
     return next;
   }
   try {
-    const parser = require('cron-parser') as {
-      parseExpression(
-        expression: string,
-        options: { currentDate: Date; tz?: string },
-      ): { next(): { toDate(): Date } };
+    // cron-parser 5 (GHSA-r9w7-75q6-r884: unbounded cron field expansion, fixed in 5.10.1): `CronExpressionParser.parse`
+    // replaces 4.x's `parseExpression`, with the same options.
+    const { CronExpressionParser } = require('cron-parser') as {
+      CronExpressionParser: {
+        parse(
+          expression: string,
+          options: { currentDate: Date; tz?: string },
+        ): { next(): { toDate(): Date } };
+      };
     };
-    return parser.parseExpression(cron, { currentDate: from, tz: timezone }).next().toDate();
+    return CronExpressionParser.parse(cron, { currentDate: from, tz: timezone }).next().toDate();
   } catch {
     throw new DataValidationError('Invalid cron expression', { cron });
   }

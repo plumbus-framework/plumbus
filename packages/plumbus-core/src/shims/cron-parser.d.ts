@@ -1,8 +1,10 @@
 declare module 'cron-parser' {
-  export function parseExpression(
-    expression: string,
-    options?: { currentDate?: Date },
-  ): {
-    next(): { toDate(): Date };
+  export const CronExpressionParser: {
+    parse(
+      expression: string,
+      options?: { currentDate?: Date; tz?: string },
+    ): {
+      next(): { toDate(): Date };
+    };
   };
 }

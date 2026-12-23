@@ -1,6 +1,6 @@
 {
   "name": "@plumbus/core",
-  "version": "0.9.0-beta.27",
+  "version": "0.9.0-beta.28",
   "description": "Plumbus framework core — types, SDK, runtime, CLI, test utilities",
   "type": "module",
   "main": "./dist/index.js",
@@ -113,7 +113,7 @@
     "xpath": "^0.0.34",
     "zod": "^4.6.7",
     "@plumbus/ai-decision": "workspace:~",
-    "cron-parser": "^4.9.0",
+    "cron-parser": "~5.10.1",
     "vite": "^7.3.8",
     "esbuild": "^0.25.12"
   },
