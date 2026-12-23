@@ -443,8 +443,8 @@ export async function runIdempotent<T>(
       await abort();
       throw err;
     }
-    stopHeartbeat();
     if (!result.success) {
+      stopHeartbeat();
       release({ status: 'failed' });
       await abort();
       return result;
@@ -461,7 +461,10 @@ export async function runIdempotent<T>(
       // The pending entry answers repeats until the transaction ends; then the store does.
       const pending = deferred;
       releasedByTransaction = true;
+      // The claim stays this call's until its parent's transaction ends: the lease keeps being
+      // renewed until then, so a slow parent does not let a retry run the call a second time.
       pending.postCommit.push(async () => {
+        stopHeartbeat();
         try {
           await complete();
         } finally {
@@ -470,6 +473,7 @@ export async function runIdempotent<T>(
         }
       });
       pending.onRollback.push(async () => {
+        stopHeartbeat();
         pending.pendingCalls.delete(storeKey);
         try {
           await abort(true);
@@ -478,6 +482,7 @@ export async function runIdempotent<T>(
         }
       });
     } else {
+      stopHeartbeat();
       await complete();
     }
     return { ...result, replayed: false };

@@ -382,6 +382,34 @@ describe('executeIdempotent inside a shared transaction scope', () => {
     expect(again).toMatchObject({ success: true, replayed: false });
   });
 
+  it('keeps renewing the claim of a call stored on commit until the parent transaction ends', async () => {
+    vi.useFakeTimers();
+    try {
+      const store = createInMemoryIdempotencyStore();
+      const renewLease = vi.fn().mockResolvedValue(true);
+      Object.assign(store, { renewLease, heartbeatIntervalMs: 100 });
+      const ctx = ctxFor();
+      const rollback: Array<() => Promise<void>> = [];
+      const deferred: Array<() => Promise<void>> = [];
+      ctx.__runtime = {
+        ...ctx.__runtime,
+        transactionScope: { data: ctx.data, events: ctx.events, deferred, rollback },
+        deferredPostCommit: deferred,
+        deferredRollback: rollback,
+      };
+      const result = await executeIdempotent(cap0(), ctx, { amount: 1 }, { key: 'k', store });
+      expect(result.success).toBe(true);
+      // The call returned; its parent has not committed yet: the lease is still renewed.
+      await vi.advanceTimersByTimeAsync(350);
+      expect(renewLease).toHaveBeenCalledTimes(3);
+      for (const callback of deferred) await callback();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(renewLease).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('a failing abort does not replace the call outcome', async () => {
     const store = createInMemoryIdempotencyStore();
     vi.spyOn(store, 'abort').mockRejectedValue(new Error('store down'));

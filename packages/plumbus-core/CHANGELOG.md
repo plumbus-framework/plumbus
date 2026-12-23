@@ -1,5 +1,12 @@
 # @plumbus/core changelog
 
+## 0.9.0-beta.30 — 2026-12-23 — a nested idempotent call keeps its lease until its parent commits
+
+Peer ranges unchanged. No migration.
+
+- **`executeIdempotent` keeps renewing the claim of a call whose result is stored when its parent transaction ends** (a keyed nested `ctx.capabilities.invoke` inside a transactional parent) until that commit or rollback, instead of stopping when the call returns. Before, a parent that ran longer than the store's lease after the call returned let a retry with the same key claim it again and run the call a second time.
+
+
 ## 0.9.0-beta.29 — 2026-12-23 — idempotency claims given back from every transport
 
 Peer ranges unchanged. No migration. `IdempotencyDatabaseRequest.database` is now optional (type change for a `resolveDatabase` that reads it).
