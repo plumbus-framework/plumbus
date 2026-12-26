@@ -194,6 +194,19 @@ describe('CLI start command', () => {
     expect(serverConfig.capabilities.getAll()[0].name).toBe('testCap');
   });
 
+  it('passes the AI provider, telemetry and framework schema exports to createServer', async () => {
+    const hooks = {
+      aiProviderConcurrency: { maxConcurrentCalls: 3 },
+      resolveAIProviderHeaders: vi.fn(),
+      onAIProviderSpan: vi.fn(),
+      onTelemetrySpan: vi.fn(),
+      frameworkSchema: 'host_framework',
+    };
+    vi.mocked(loadServerExtensions).mockResolvedValueOnce(hooks as never);
+    await startConfigured({ db: {} as never });
+    expect(vi.mocked(createServer).mock.calls[0]?.[0]).toMatchObject(hooks);
+  });
+
   it('passes a credentials catalog from server extensions to createServer', async () => {
     const credentials = { id: 'host-catalog' };
     vi.mocked(loadServerExtensions).mockResolvedValueOnce({ credentials } as never);
