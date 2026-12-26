@@ -1,6 +1,6 @@
 # @plumbus/core changelog
 
-## Unreleased — opt-in prepared statements
+## 0.9.0-beta.31 — 2026-12-26 — opt-in prepared statements
 
 Peer ranges unchanged. No migration. Nothing changes unless switched on.
 

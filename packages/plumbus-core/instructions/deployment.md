@@ -402,7 +402,7 @@ After a standalone build, copy static files alongside the server:
 | `DATABASE_POOL_SIZE` | No | `10` | Max connections in each process's main pool |
 | `DATABASE_STATEMENT_TIMEOUT_MS` | No | — | Server-side `statement_timeout` (ms) for the main pool only; not applied to `plumbus migrate` |
 | `DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_MS` | No | — | Server-side `idle_in_transaction_session_timeout` (ms) for the main pool only |
-| `DATABASE_PREPARED_STATEMENTS` | No | `false` | `true` runs repeated main-pool queries as named prepared statements: one round trip instead of two. Behind transaction-mode PgBouncer it needs 1.21+ with `max_prepared_statements` above 0 |
+| `DATABASE_PREPARED_STATEMENTS` | No | `false` | `true` runs repeated main-pool queries as named prepared statements: one round trip instead of two (core 0.9.0-beta.31+). Behind transaction-mode PgBouncer it needs 1.21+ with `max_prepared_statements` above 0 |
 | `PLUMBUS_TRANSACTION_BEGIN` | No | `lazy` | When an action / event handler opens its transaction: `lazy` at its first write (a handler that writes nothing holds no connection), `eager` before the handler (earlier releases) |
 | `PLUMBUS_TRANSACTION_ACQUIRE_TIMEOUT_MS` | No | `10000` | Longest wait for a pool connection to open a capability transaction; past it the call gets a 503 (`DataPoolAcquireTimeoutError`). `0` = no limit |
 | `PLUMBUS_READ_CEILING` | No | `1000` | Rows one repository read may return without `{ unbounded: true }`; past it the read is logged (`warn`) or refused (`error`) |
