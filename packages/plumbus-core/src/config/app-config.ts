@@ -80,6 +80,7 @@ export async function loadAppConfig(
       poolSize: ['DATABASE_POOL_SIZE'],
       statementTimeoutMs: ['DATABASE_STATEMENT_TIMEOUT_MS'],
       idleInTransactionTimeoutMs: ['DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_MS'],
+      preparedStatements: ['DATABASE_PREPARED_STATEMENTS'],
       poolEnforce: ['DATABASE_POOL_ENFORCE'],
       poolIdleTimeoutSec: ['DATABASE_POOL_IDLE_TIMEOUT_SEC'],
       poolConnectTimeoutSec: ['DATABASE_POOL_CONNECT_TIMEOUT_SEC'],

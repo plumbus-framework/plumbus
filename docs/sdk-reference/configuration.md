@@ -111,6 +111,7 @@ interface DatabaseConfig {
   poolConnectTimeoutSec?: number;       // optional connect timeout (s)
   statementTimeoutMs?: number;          // server-side statement_timeout, main pool only
   idleInTransactionTimeoutMs?: number;  // server-side idle_in_transaction_session_timeout, main pool only
+  preparedStatements?: boolean;         // named prepared statements, main pool only; default false
 }
 ```
 
@@ -130,11 +131,22 @@ DATABASE_POOL_IDLE_TIMEOUT_SEC=20
 DATABASE_POOL_CONNECT_TIMEOUT_SEC=15
 DATABASE_STATEMENT_TIMEOUT_MS=30000            # optional: server cancels a statement after 30 s
 DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_MS=60000  # optional: server ends a session idle in a transaction for 60 s
+DATABASE_PREPARED_STATEMENTS=true              # optional: repeated queries take one round trip instead of two
 ```
 
 `DATABASE_POOL_SIZE` (`database.poolSize`) is the `max` of the main postgres.js pool that `plumbus start`, `plumbus dev`, `plumbus worker` and the operational CLI commands open; unset, it stays at the driver's default of 10. It must be a whole number of at least 1. It does not size tenant data-plane pools (`openDataPlaneConnection({ maxConnections })`, default 5) or one-off maintenance connections. Before core 0.9.0-beta.1 the value was parsed (default 5, or 20 in production) but never applied, so every process opened up to 10.
 
 `DATABASE_STATEMENT_TIMEOUT_MS` (`database.statementTimeoutMs`) and `DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_MS` (`database.idleInTransactionTimeoutMs`) are opt-in server-side session timeouts (core 0.9.0-beta.5+). They are sent as the PostgreSQL `statement_timeout` and `idle_in_transaction_session_timeout` startup parameters of every connection in the **main pool** only: `plumbus migrate`'s maintenance connections, `plumbus seed` and `plumbus run` do not get them, so long DDL is never cut. A statement over the limit fails with SQLSTATE `57014` (`query_canceled`); a session that keeps a transaction open and idle past the limit is ended by the server, releasing its locks and its pool slot. Each must be a whole number of milliseconds from 1 to 2147483647; unset keeps the server's own settings. Tenant data-plane pools take the same limits through `openDataPlaneConnection({ statementTimeoutMs, idleInTransactionTimeoutMs })`. A connection pooler that refuses startup parameters (some PgBouncer setups) needs the limits set on the role or database instead.
+
+### Prepared statements
+
+`DATABASE_PREPARED_STATEMENTS=true` (`database.preparedStatements`, default `false`) runs repeated queries of the main pool as named prepared statements. Without it, every query with parameters takes two round trips to PostgreSQL: one to parse it and learn its parameter types, one to run it. With it, a query a connection already knows takes one. A tenant data-plane pool takes the same option through `openDataPlaneConnection({ preparedStatements: true })`; each pool is switched on by itself.
+
+- **What is prepared.** A statement is prepared from its second use in the pool on, up to 500 per pool; texts over 16,384 characters never are. Queries built once therefore cost no server memory. Each connection keeps its own copy of a statement until it closes, so watch the database's memory when you switch this on: a 25-column `SELECT` measured about 32 KB, which makes up to about 16 MB per connection at the limit.
+- **Plans do not change.** The pool's sessions get `plan_cache_mode = force_custom_plan`, so PostgreSQL still plans each execution for its own parameter values. On a data plane, `sessionSettings: { plan_cache_mode: 'auto' }` overrides it.
+- **Requirements.** PostgreSQL 12 or newer. Behind PgBouncer in transaction mode: version 1.21 or newer with `max_prepared_statements` above 0. PgBouncer also refuses the `plan_cache_mode` startup parameter unless it is listed in `ignore_startup_parameters`, and then drops it, so set it on the role or database as well: `ALTER ROLE app SET plan_cache_mode = force_custom_plan`.
+- **Migrations while the app runs.** When a migration changes the type of a column a prepared query returns, PostgreSQL refuses the known statement once per connection (`0A000`, "cached plan must not change result type"). Outside a transaction the driver prepares it again and the caller notices nothing; inside one, the transaction fails and has to be retried. Adding a column does not cause this for queries that name their columns.
+- `plumbus migrate`, `plumbus seed` and `plumbus run` connections are not affected.
 
 ## Execution Configuration
 

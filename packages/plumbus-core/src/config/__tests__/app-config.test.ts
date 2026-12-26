@@ -119,6 +119,13 @@ describe('configuration resolution', () => {
     await expect(loadAppConfig({ env: {} }, badFlag)).rejects.toThrow('Invalid configuration');
   });
 
+  it('takes preparedStatements from the file, and the env over it', async () => {
+    const root = await fixture(`export default { database: { preparedStatements: true } };`);
+    expect((await loadAppConfig({ env: {} }, root)).database.preparedStatements).toBe(true);
+    const off = await loadAppConfig({ env: { DATABASE_PREPARED_STATEMENTS: 'false' } }, root);
+    expect(off.database.preparedStatements).toBe(false);
+  });
+
   it('loads a compiled JS config natively in JavaScript-only mode', async () => {
     const root = await mkdtemp(join(tmpdir(), 'plumbus-config-'));
     directories.push(root);

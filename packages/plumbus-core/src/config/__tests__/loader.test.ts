@@ -308,6 +308,12 @@ describe('Config Loader', () => {
       expect(validateConfig(config).errors).toEqual([]);
     });
 
+    it('turns prepared statements on only with DATABASE_PREPARED_STATEMENTS=true', () => {
+      const read = (value?: string) =>
+        loadConfig({ env: { DATABASE_PREPARED_STATEMENTS: value } }).database.preparedStatements;
+      expect([read(), read('false'), read('true')]).toEqual([undefined, false, true]);
+    });
+
     it('refuses a session timeout that is not a whole number of milliseconds', () => {
       for (const value of ['0', '-5', '1.5', 'soon', '2147483648']) {
         const config = loadConfig({

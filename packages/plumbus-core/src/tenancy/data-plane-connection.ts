@@ -30,6 +30,7 @@
 import { Socket } from 'node:net';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import type postgres from 'postgres';
+import { PREPARED_STATEMENT_SETTINGS, usePreparedStatements } from '../data/prepared-statements.js';
 import { PlumbusError } from '../errors/plumbus-error.js';
 import { ErrorCode } from '../types/enums.js';
 import {
@@ -175,6 +176,14 @@ export interface OpenDataPlaneConnectionOptions {
    * session start, when the first connection opens.
    */
   sessionSettings?: Record<string, string | number | boolean>;
+  /**
+   * Run repeated queries as named prepared statements, one round trip each instead of two.
+   * Default false. Sets `plan_cache_mode = force_custom_plan` for the pool's sessions (unless
+   * `sessionSettings` names another value), so each execution is still planned for its own
+   * parameter values. Needs PostgreSQL 12+ and, behind a transaction-mode pooler, one that
+   * supports named prepared statements.
+   */
+  preparedStatements?: boolean;
   /**
    * The resolver's shared connection ceiling (`request.connectionBudget` of the resolver's
    * `connect` step when it has `maxTotalConnections`). Every connection of this pool then takes
@@ -598,7 +607,11 @@ export async function openDataPlaneConnection(
       ? {}
       : { idle_in_transaction_session_timeout: idleInTransactionTimeout }),
   };
+  if (options.preparedStatements !== undefined && typeof options.preparedStatements !== 'boolean') {
+    throw validationError('preparedStatements must be a boolean', { field: 'preparedStatements' });
+  }
   const connection = {
+    ...(options.preparedStatements ? PREPARED_STATEMENT_SETTINGS : {}),
     ...normalizeSessionSettings(options.sessionSettings, dedicated),
     ...dedicated,
   };
@@ -640,6 +653,8 @@ export async function openDataPlaneConnection(
   } catch (error) {
     throw connectionFailure('open a connection to', target, error);
   }
+
+  if (options.preparedStatements) usePreparedStatements(client);
 
   const close = createCloser(client, closeTimeout, target);
 
