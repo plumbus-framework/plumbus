@@ -1,5 +1,12 @@
 # @plumbus/core changelog
 
+## 0.9.0-beta.31 — 2026-12-26 — opt-in prepared statements
+
+Peer ranges unchanged. No migration. Nothing changes unless switched on.
+
+- **`database.preparedStatements` (`DATABASE_PREPARED_STATEMENTS=true`) and `openDataPlaneConnection({ preparedStatements: true })`** run repeated queries as named prepared statements, in and out of transactions: one round trip each instead of two. Drizzle sends its queries through postgres.js `unsafe`, which never prepares by default. Statements are prepared from their second use, at most 500 per pool, and still planned for each execution's own values (`plan_cache_mode = force_custom_plan`). Behind transaction-mode PgBouncer it needs 1.21+ with `max_prepared_statements` above 0; see `docs/sdk-reference/configuration.md`.
+
+
 ## 0.9.0-beta.30 — 2026-12-23 — a nested idempotent call keeps its lease until its parent commits
 
 Peer ranges unchanged. No migration.

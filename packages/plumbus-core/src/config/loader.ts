@@ -237,6 +237,10 @@ function loadDatabaseConfig(
     // default of 10, which every process used before the setting was applied.
     poolSize: parseInt(env.DATABASE_POOL_SIZE ?? String(DEFAULT_DATABASE_POOL_SIZE), 10),
     poolEnforce: env.DATABASE_POOL_ENFORCE === 'true',
+    // Named prepared statements on the main pool; opt-in because some poolers refuse them.
+    ...(env.DATABASE_PREPARED_STATEMENTS !== undefined
+      ? { preparedStatements: env.DATABASE_PREPARED_STATEMENTS === 'true' }
+      : {}),
     // Server-side session timeouts for the main pool; unset leaves the server's settings.
     ...(env.DATABASE_STATEMENT_TIMEOUT_MS !== undefined
       ? { statementTimeoutMs: Number(env.DATABASE_STATEMENT_TIMEOUT_MS) }

@@ -1,6 +1,7 @@
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import type postgres from 'postgres';
 import type { DatabaseConfig } from '../types/config.js';
+import { PREPARED_STATEMENT_SETTINGS, usePreparedStatements } from './prepared-statements.js';
 
 /** Typed database handle for CLI and server bootstrap (M3). */
 export interface DatabaseConnection {
@@ -110,11 +111,16 @@ export const DEFAULT_DATABASE_POOL_IDLE_TIMEOUT_SEC = 30;
  * `statementTimeoutMs` / `idleInTransactionTimeoutMs` become the sessions' server-side
  * `statement_timeout` / `idle_in_transaction_session_timeout`; only this pool carries them —
  * `migrate`'s maintenance connections do not, so long DDL is never cut.
+ * `preparedStatements` runs repeated queries as named prepared statements, each still planned
+ * for its own parameter values.
  */
 export async function connectPostgresDatabase(config: DatabaseConfig): Promise<DatabaseConnection> {
   const postgresModule = (await import('postgres')).default;
   const { drizzle } = await import('drizzle-orm/postgres-js');
-  const timeouts = postgresSessionTimeouts(config);
+  const session = {
+    ...(config.preparedStatements ? PREPARED_STATEMENT_SETTINGS : {}),
+    ...postgresSessionTimeouts(config),
+  };
   const idleTimeout =
     typeof config.poolIdleTimeoutSec === 'number' &&
     Number.isFinite(config.poolIdleTimeoutSec) &&
@@ -132,8 +138,9 @@ export async function connectPostgresDatabase(config: DatabaseConfig): Promise<D
     ...(config.poolSize === undefined ? {} : { max: config.poolSize }),
     idle_timeout: idleTimeout,
     ...(connectTimeout === undefined ? {} : { connect_timeout: connectTimeout }),
-    ...(Object.keys(timeouts).length > 0 ? { connection: timeouts } : {}),
+    ...(Object.keys(session).length > 0 ? { connection: session } : {}),
   });
+  if (config.preparedStatements) usePreparedStatements(sql);
   return { db: drizzle(sql), sql };
 }
 

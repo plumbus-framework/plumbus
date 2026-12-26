@@ -27,6 +27,12 @@ export interface DatabaseConfig {
    */
   idleInTransactionTimeoutMs?: number;
   /**
+   * Run repeated queries of the main pool as named prepared statements, one round trip each
+   * instead of two (`DATABASE_PREPARED_STATEMENTS=true`, default false). Needs PostgreSQL 12+
+   * and, behind a transaction-mode pooler, one that supports named prepared statements.
+   */
+  preparedStatements?: boolean;
+  /**
    * Pass `poolSize` (and optional pool timeouts) to the PostgreSQL driver
    * (0.8.9+, default false). In 0.8.x the configured `poolSize` is NOT applied
    * unless this is true, so existing deployments keep postgres.js's default
