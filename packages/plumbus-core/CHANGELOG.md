@@ -1,6 +1,6 @@
 # @plumbus/core changelog
 
-## Unreleased — server hooks from `app/server.ts`
+## 0.9.0-beta.32 — 2026-12-26 — server hooks from `app/server.ts`
 
 Peer ranges unchanged. No migration. **Behaviour change** for an app that already exports one of these.
 
