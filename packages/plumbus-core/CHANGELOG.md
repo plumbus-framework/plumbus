@@ -1,5 +1,12 @@
 # @plumbus/core changelog
 
+## Unreleased — server hooks from `app/server.ts`
+
+Peer ranges unchanged. No migration. **Behaviour change** for an app that already exports one of these.
+
+- **`plumbus start` and `plumbus dev` pass `aiProviderConcurrency`, `resolveAIProviderHeaders`, `onAIProviderSpan`, `onTelemetrySpan` and `frameworkSchema` to the API server**, as documented. Before, only the worker pool got them. The one to check before upgrading is `aiProviderConcurrency`: its ceiling now applies to requests too, and a call over it is refused at once (`ai-provider-concurrency-exhausted`), not queued. Size it for the busiest tenant's simultaneous requests, or give requests their own scope with `resolveScope`.
+
+
 ## 0.9.0-beta.31 — 2026-12-26 — opt-in prepared statements
 
 Peer ranges unchanged. No migration. Nothing changes unless switched on.
