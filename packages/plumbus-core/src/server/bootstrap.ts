@@ -1057,7 +1057,8 @@ function wrapWithDynamicOverrides(
   const resolvedFeatures =
     features ?? (typeof baseOrFactory === 'function' ? undefined : baseOrFactory.features);
 
-  async function refreshOverrides(): Promise<void> {
+  /** Asks for the overrides and answers a service that holds them for one call. */
+  async function serviceForCall(): Promise<AIService> {
     // Coalesce concurrent override lookups across the root service and request-scoped
     // `withContext()` wrappers so N simultaneous AI calls of one tenant share one resolver query.
     // A call that names no tenant asks for itself: the hook may know its tenant another way (the
@@ -1076,9 +1077,16 @@ function wrapWithDynamicOverrides(
     }
     const dynamic = await pending;
     // Each answer replaces the last: an override the resolver stops returning no longer applies.
-    aiServiceConfig.defaultModel = dynamic.defaultModel || configured.defaultModel;
-    aiServiceConfig.defaultProvider = dynamic.defaultProvider || configured.defaultProvider;
-    aiServiceConfig._dynamicPromptOverrides = dynamic.promptOverrides;
+    const answered = {
+      defaultModel: dynamic.defaultModel || configured.defaultModel,
+      defaultProvider: dynamic.defaultProvider || configured.defaultProvider,
+      _dynamicPromptOverrides: dynamic.promptOverrides,
+    };
+    // The methods that do not ask (`extract`, `classify`) run on the last answer.
+    Object.assign(aiServiceConfig, answered);
+    // The call itself runs on its own answer: another call on this service may write the next one
+    // before this call reads it.
+    return createAIService({ ...aiServiceConfig });
   }
 
   return {
@@ -1104,16 +1112,13 @@ function wrapWithDynamicOverrides(
       return getBase().checkProviderCostBudget(config);
     },
     async generate(params) {
-      await refreshOverrides();
-      return getBase().generate(params);
+      return (await serviceForCall()).generate(params);
     },
     generateWithUsage: (async (config: Parameters<AIService['generateWithUsage']>[0]) => {
-      await refreshOverrides();
-      return getBase().generateWithUsage(config);
+      return (await serviceForCall()).generateWithUsage(config);
     }) as AIService['generateWithUsage'],
     async *streamGenerate(params) {
-      await refreshOverrides();
-      yield* getBase().streamGenerate(params);
+      yield* (await serviceForCall()).streamGenerate(params);
     },
     extract(params) {
       return getBase().extract(params);

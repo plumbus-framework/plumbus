@@ -227,6 +227,22 @@ describe('CLI dev command', () => {
       exit.mockRestore();
     });
 
+    it('ends the command with code 1 when the configuration is invalid', async () => {
+      const exit = vi.spyOn(process, 'exit').mockImplementation(() => {
+        throw new Error('exit');
+      });
+      vi.stubEnv('DATABASE_POOL_SIZE', '0');
+      const program = new Command();
+      registerDevCommand(program);
+      await expect(
+        program.parseAsync(['node', 'plumbus', 'dev', '--port', LISTEN_PORT]),
+      ).rejects.toThrow('exit');
+      expect(exit).toHaveBeenCalledWith(1);
+      expect(discoverResources).not.toHaveBeenCalled();
+      vi.unstubAllEnvs();
+      exit.mockRestore();
+    });
+
     it('passes discovered capabilities to createServer', async () => {
       await startDevServer({ db: {} as never, port: LISTEN_PORT });
       expect(createServer).toHaveBeenCalled();

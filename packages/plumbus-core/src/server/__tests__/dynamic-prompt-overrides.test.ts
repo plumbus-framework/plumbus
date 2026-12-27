@@ -269,8 +269,13 @@ describe('resolveAiOverrides over PROMPT_{NAME}_* env overrides', () => {
     const unnamed = [1, 2].map(() => ai.generateWithUsage({ prompt: 'plain', input }));
     expect(answers).toHaveLength(4);
     answers[2]?.({ defaultModel: 'model-of-one-host' });
-    answers[3]?.({ defaultModel: 'model-of-one-host' });
+    answers[3]?.({ defaultModel: 'model-of-another-host' });
     await Promise.all(unnamed);
+    // Both answers arrive before either call goes on, and each call still runs on its own.
+    expect(openai.requests.slice(3).map((r) => r.model)).toEqual([
+      'model-of-one-host',
+      'model-of-another-host',
+    ]);
 
     // A subsequent sequential call refreshes fresh overrides.
     const next = call('t1');

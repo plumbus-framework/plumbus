@@ -356,15 +356,16 @@ export function registerDevCommand(program: Command): void {
         return;
       }
 
-      // Start the actual server if config is valid
-      if (result.validation.valid) {
-        try {
-          await startDevServer(opts);
-        } catch (err) {
-          logError(`Failed to start server: ${err instanceof Error ? err.message : String(err)}`);
-          info('Ensure the database is running and config is correct.');
-          process.exit(1);
-        }
+      if (!result.validation.valid) {
+        // `runDev` has printed what is wrong.
+        process.exit(1);
+      }
+      try {
+        await startDevServer(opts);
+      } catch (err) {
+        logError(`Failed to start server: ${err instanceof Error ? err.message : String(err)}`);
+        info('Ensure the database is running and config is correct.');
+        process.exit(1);
       }
     });
 }
