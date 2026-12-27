@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -35,6 +35,13 @@ describe('loadServerExtensions', () => {
     await expect(loadServerExtensions(missing)).rejects.toThrow(
       /app\/server\.js could not be loaded: .*not-there/,
     );
+  });
+
+  it('refuses to start when app/server.js is a link whose target is gone', async () => {
+    const cwd = await writeServerModule('');
+    await rm(path.join(cwd, 'app/server.js'));
+    await symlink(path.join(cwd, 'gone.js'), path.join(cwd, 'app/server.js'));
+    await expect(loadServerExtensions(cwd)).rejects.toThrow('app/server.js could not be loaded');
   });
 
   it('starts with no hooks when the app has no app/server file', async () => {

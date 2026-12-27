@@ -363,6 +363,7 @@ export function registerDevCommand(program: Command): void {
         } catch (err) {
           logError(`Failed to start server: ${err instanceof Error ? err.message : String(err)}`);
           info('Ensure the database is running and config is correct.');
+          process.exit(1);
         }
       }
     });

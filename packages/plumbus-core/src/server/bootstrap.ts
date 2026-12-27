@@ -1015,7 +1015,7 @@ type DynamicAiOverrides = Awaited<ReturnType<NonNullable<ServerConfig['resolveAi
 
 interface SharedOverrideRefreshState {
   /** By the tenant the calls are for: a resolver may answer for the caller's tenant, so tenants never share an answer. */
-  inflight: Map<string | undefined, Promise<DynamicAiOverrides>>;
+  inflight: Map<string, Promise<DynamicAiOverrides>>;
 }
 
 export function wrapAIServiceWithDynamicOverrides(
@@ -1060,20 +1060,19 @@ function wrapWithDynamicOverrides(
   async function refreshOverrides(): Promise<void> {
     // Coalesce concurrent override lookups across the root service and request-scoped
     // `withContext()` wrappers so N simultaneous AI calls of one tenant share one resolver query.
+    // A call that names no tenant asks for itself: the hook may know its tenant another way (the
+    // request's host, say), and two public requests can be for two tenants.
     const tenantId = aiServiceConfig.budget?.tenantId;
-    let pending = refreshState.inflight.get(tenantId);
+    let pending = tenantId === undefined ? undefined : refreshState.inflight.get(tenantId);
     if (!pending) {
-      const created = resolver(db);
-      refreshState.inflight.set(tenantId, created);
-      pending = created;
-      void created.then(
-        () => {
+      pending = resolver(db);
+      if (tenantId !== undefined) {
+        refreshState.inflight.set(tenantId, pending);
+        const settled = () => {
           refreshState.inflight.delete(tenantId);
-        },
-        () => {
-          refreshState.inflight.delete(tenantId);
-        },
-      );
+        };
+        void pending.then(settled, settled);
+      }
     }
     const dynamic = await pending;
     // Each answer replaces the last: an override the resolver stops returning no longer applies.

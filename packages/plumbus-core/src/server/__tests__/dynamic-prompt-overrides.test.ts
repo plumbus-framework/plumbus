@@ -265,11 +265,18 @@ describe('resolveAiOverrides over PROMPT_{NAME}_* env overrides', () => {
       'model-of-t2',
     ]);
 
+    // Calls that name no tenant may be for two: each asks for itself.
+    const unnamed = [1, 2].map(() => ai.generateWithUsage({ prompt: 'plain', input }));
+    expect(answers).toHaveLength(4);
+    answers[2]?.({ defaultModel: 'model-of-one-host' });
+    answers[3]?.({ defaultModel: 'model-of-one-host' });
+    await Promise.all(unnamed);
+
     // A subsequent sequential call refreshes fresh overrides.
     const next = call('t1');
-    expect(answers).toHaveLength(3);
-    answers[2]?.({ defaultModel: 'second-model' });
+    expect(answers).toHaveLength(5);
+    answers[4]?.({ defaultModel: 'second-model' });
     await next;
-    expect(openai.requests[3]?.model).toBe('second-model');
+    expect(openai.requests[5]?.model).toBe('second-model');
   });
 });

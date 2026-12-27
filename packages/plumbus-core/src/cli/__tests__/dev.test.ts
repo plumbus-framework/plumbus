@@ -1,3 +1,4 @@
+import { Command } from 'commander';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // Mock discoverResources before importing dev module
@@ -55,7 +56,7 @@ vi.mock('../../runtime/start-worker-pool.js', () => ({
 import { createServer } from '../../server/bootstrap.js';
 import { loadServerExtensions } from '../../runtime/load-extensions.js';
 import { startWorkerPool } from '../../runtime/start-worker-pool.js';
-import { resolveDevPort, runDev, startDevServer } from '../commands/dev.js';
+import { registerDevCommand, resolveDevPort, runDev, startDevServer } from '../commands/dev.js';
 import { discoverResources } from '../discover.js';
 
 const LISTEN_PORT = '8080';
@@ -213,6 +214,17 @@ describe('CLI dev command', () => {
     it('calls discoverResources to auto-discover app primitives', async () => {
       await startDevServer({ db: {} as never, port: LISTEN_PORT });
       expect(discoverResources).toHaveBeenCalled();
+    });
+
+    it('ends the command with code 1 when the server could not start', async () => {
+      const exit = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never);
+      vi.mocked(discoverResources).mockRejectedValueOnce(new Error('app/server.ts is broken'));
+      const program = new Command();
+      registerDevCommand(program);
+      await program.parseAsync(['node', 'plumbus', 'dev', '--port', LISTEN_PORT]);
+      expect(exit).toHaveBeenCalledWith(1);
+      expect(createServer).not.toHaveBeenCalled();
+      exit.mockRestore();
     });
 
     it('passes discovered capabilities to createServer', async () => {
