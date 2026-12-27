@@ -11,6 +11,7 @@ import {
   type DurableTestHarness,
   flowExecutionsDdl,
 } from '../../durable/index.js';
+import { createSingleDataPlaneResolver } from '../../tenancy/index.js';
 import type { ExecutionContext } from '../../types/context.js';
 import { FlowStepType } from '../../types/enums.js';
 import { createFlowEngine } from '../engine.js';
@@ -215,4 +216,118 @@ describe('a cancel from another process', () => {
       expect((await running).error?.name).toBe('LeaseLostError');
     });
   }, 20_000);
+});
+
+describe('what a running step is checked against', () => {
+  it('starts no branch of a parallel step cancelled while the step was being recorded', async () => {
+    const harness = await createDurableTestHarness();
+    try {
+      for (const ddl of flowExecutionsDdl()
+        .split(';')
+        .map((part) => part.trim())
+        .filter(Boolean))
+        await harness.spineDb.execute(sql.raw(ddl));
+      const registry = new FlowRegistry();
+      registry.register(
+        defineFlow({
+          name: 'fork',
+          domain: 'testing',
+          input: z.object({}),
+          steps: [
+            { name: 'fork', type: FlowStepType.Parallel, branches: ['left', 'right'] },
+            { name: 'left', type: FlowStepType.Capability, capability: 'testing.left' },
+            { name: 'right', type: FlowStepType.Capability, capability: 'testing.right' },
+          ],
+        }),
+      );
+      const ran: string[] = [];
+      const stepDeps = {
+        async executeCapability(name: string) {
+          ran.push(name);
+          return { success: true as const, data: {} };
+        },
+        evaluateCondition: () => true,
+      };
+      const api = createFlowEngine({ db: harness.spineDb, registry, workerId: 'api', stepDeps });
+      const { id } = await api.start('fork', {}, auth);
+      const worker = createFlowEngine({
+        db: harness.spineDb,
+        registry,
+        workerId: 'worker',
+        stepDeps,
+        flowCancelCheckIntervalMs: 10,
+        audit: {
+          record: async (action: string) => {
+            if (action !== 'flow.step.completed.fork') return;
+            await api.cancel(id);
+            await new Promise((resolve) => setTimeout(resolve, 200));
+          },
+        },
+      });
+      expect((await run(worker, id)).error?.name).toBe('LeaseLostError');
+      expect(ran).toEqual([]);
+    } finally {
+      await harness.close();
+    }
+  }, 20_000);
+
+  it('finds its own tenant plane however many other executions the engine has seen since', async () => {
+    const harness = await createDurableTestHarness();
+    const step = slowStep();
+    try {
+      const registry = new FlowRegistry();
+      registry.register(
+        defineFlow({
+          name: 'slow',
+          domain: 'testing',
+          input: z.object({}),
+          steps: [{ name: 'only', type: FlowStepType.Capability, capability: 'testing.slow' }],
+        }),
+      );
+      const worker = createFlowEngine({
+        db: harness.spineDb,
+        registry,
+        workerId: 'worker',
+        stepDeps: { executeCapability: step.executeCapability, evaluateCondition: () => true },
+        spineDispatch: {
+          db: harness.spineDb,
+          resolver: createSingleDataPlaneResolver(harness.tenantDb),
+          coreSchema: harness.coreSchema,
+        },
+        flowCancelCheckIntervalMs: 20,
+      });
+      const { id } = await worker.start('slow', {}, { ...auth, tenantId: 'tenant-a' });
+      const running = run(worker, id);
+      await vi.waitFor(() => expect(step.seen.signal).toBeDefined());
+
+      // More executions than the engine remembers the plane of, each looked up once.
+      await harness.spineDb.execute(sql`
+        INSERT INTO opaque_dispatch
+        SELECT (jsonb_populate_record(d, jsonb_build_object(
+          'dispatch_id', 'other-' || n, 'execution_id', other.id, 'outbox_id', 'other-' || n
+        ))).*
+        FROM opaque_dispatch d,
+          (SELECT n, gen_random_uuid()::text AS id FROM generate_series(1, 10001) n) other
+        WHERE d.execution_id = ${id}
+      `);
+      const others = [
+        ...(await harness.spineDb.execute<{ id: string }>(
+          sql`SELECT execution_id AS id FROM opaque_dispatch WHERE execution_id <> ${id}`,
+        )),
+      ];
+      expect(others).toHaveLength(10_001);
+      for (let at = 0; at < others.length; at += 200) {
+        await Promise.all(
+          others.slice(at, at + 200).map((other) => worker.status(other.id).catch(() => undefined)),
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(step.seen.signal?.aborted).toBe(false);
+      step.release();
+      expect((await running).result?.status).toBe('completed');
+    } finally {
+      step.release();
+      await harness.close();
+    }
+  }, 60_000);
 });

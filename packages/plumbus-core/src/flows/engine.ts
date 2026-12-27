@@ -548,8 +548,13 @@ export function createFlowEngine(config: FlowEngineConfig) {
 
   function setBounded<V>(map: Map<string, V>, key: string, value: V): void {
     if (map.size >= MAX_EXECUTION_CACHE_ENTRIES && !map.has(key)) {
-      const oldest = map.keys().next().value;
-      if (oldest !== undefined) map.delete(oldest);
+      for (const oldest of map.keys()) {
+        // Never what a running execution is found by: its heartbeat, cancel check and commits
+        // would look for it on the engine's own database and read a healthy step as lost.
+        if (claims.has(oldest) || activeStepTokens.has(oldest)) continue;
+        map.delete(oldest);
+        break;
+      }
     }
     map.set(key, value);
   }
@@ -2254,6 +2259,13 @@ export function createFlowEngine(config: FlowEngineConfig) {
           .map((branchName) => flow.steps.find((s) => s.name === branchName))
           .filter((s): s is FlowStep => s != null);
 
+        // The cancel may have been noticed while the audit above was written: start no branch.
+        if (leaseLost || stepAc.signal.aborted) {
+          throw new LeaseLostError(
+            `Lease lost before the branches of step "${currentStepName}" of flow execution "${executionId}"`,
+            { executionId, workerId, step: currentStepName },
+          );
+        }
         const branchResults = await Promise.allSettled(
           branchSteps.map(async (branchStep) => {
             const branchStart = new Date();

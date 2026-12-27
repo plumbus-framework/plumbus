@@ -8,7 +8,8 @@
 //   • `failed` flow executions and their `flow_dead_letter` rows (operator retry and replay);
 //     the durable state of failed executions (an in-place retry reopens it).
 //   • anything with a deferred start still pending (`flow_start_intents`).
-//   • a flow row whose tenant durable state is not terminal yet.
+//   • a flow row whose tenant durable state is not terminal yet, and finished durable state
+//     whose flow row is not finished (an operator's retry reopens it).
 //   • unacknowledged or unpublished `dispatch_outbox` rows, and spine hints that are not
 //     acknowledged (`ready`, `leased`, `retry-scheduled`, `dead-lettered`).
 //   • the newest spine hint of each execution, unless the execution's tenant state was
@@ -404,6 +405,13 @@ export async function pruneFrameworkTables(
   // 1. Tenant durable state of executions that succeeded or were cancelled, first: the flow
   //    rows below are kept while their durable state is not terminal.
   if (has(executionState)) {
+    // Not while the flow row says anything else: an operator's retry of it reopens this state.
+    const flowRowGuard = has('flow_executions')
+      ? sql`AND NOT EXISTS (
+          SELECT 1 FROM flow_executions f
+          WHERE f.id = ${flowIdOf(executionState)} AND f.status NOT IN ${FLOW_PRUNABLE}
+        )`
+      : sql``;
     const children: SQL[] = [];
     for (const table of [stepExecution, waitState, terminalState, dispatchOutbox]) {
       if (has(table)) {
@@ -421,6 +429,7 @@ export async function pruneFrameworkTables(
               WHERE terminal = true
                 AND status IN ${DURABLE_PRUNABLE}
                 AND updated_at < ${cutoff}::timestamptz
+                ${flowRowGuard}
               ORDER BY updated_at
               LIMIT ${limit}
               FOR UPDATE SKIP LOCKED
@@ -588,6 +597,12 @@ const CLASS_TABLES: Record<IndexedRetentionClass, { table: string; indexes: stri
 const UUID_TEXT = sql.raw(
   `'^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$'`,
 );
+
+/** A durable row's execution as a flow row's id: compared as `uuid`, so by its primary key. */
+const flowIdOf = (executionState: string): SQL => {
+  const id = sql.raw(`${executionState}.execution_id`);
+  return sql`(CASE WHEN ${id} ~ ${UUID_TEXT} THEN ${id}::uuid END)`;
+};
 
 /** The event and job classes that are on, on one database. */
 async function pruneEventAndJobTables(
@@ -785,46 +800,8 @@ async function pruneFailedFlowTables(
   result.failedDurableExecutions = 0;
   result.flowDeadLetters = 0;
 
-  if (has(tables.executionState)) {
-    const children: SQL[] = [];
-    for (const table of [
-      tables.stepExecution,
-      tables.waitState,
-      tables.terminalState,
-      tables.dispatchOutbox,
-    ]) {
-      if (has(table)) {
-        children.push(
-          sql`${sql.raw(`pruned_failed_${children.length}`)} AS (DELETE FROM ${sql.raw(table)} WHERE execution_id IN (SELECT execution_id FROM doomed))`,
-        );
-      }
-    }
-    result.failedDurableExecutions = note(
-      await inBatches(resolved, async () => {
-        const rows = asRows(
-          await db.execute(sql`
-            WITH doomed AS (
-              SELECT execution_id, tenant_ref FROM ${sql.raw(tables.executionState)}
-              WHERE terminal = true
-                AND status = ${DURABLE_FAILED}
-                AND updated_at < ${cutoff}::timestamptz
-              ORDER BY updated_at
-              LIMIT ${limit}
-              FOR UPDATE SKIP LOCKED
-            )${children.length > 0 ? sql`, ${sql.join(children, sql`, `)}` : sql``}
-            DELETE FROM ${sql.raw(tables.executionState)}
-            WHERE execution_id IN (SELECT execution_id FROM doomed)
-            RETURNING execution_id, tenant_ref
-          `),
-        );
-        if (tables.spineDb && rows.length > 0) {
-          result.spineHints += await deleteHintsOf(tables.spineDb, rows);
-        }
-        return rows.length;
-      }),
-    );
-  }
-
+  // The flow rows first: a retry resets the row it finds `failed`, so whichever commits second
+  // sees the other (the retry is refused, or the row is no longer `failed` here).
   if (has('flow_executions')) {
     const guards: SQL[] = [];
     if (has('flow_start_intents')) {
@@ -858,6 +835,54 @@ async function pruneFailedFlowTables(
             `),
           ).length,
       ),
+    );
+  }
+
+  // Then the durable state no flow row can need any more. Deleted first, a retry committed in
+  // between would find no state to reopen, publish no hint, and its run would never be claimed.
+  if (has(tables.executionState)) {
+    const flowRowGuard = has('flow_executions')
+      ? sql`AND NOT EXISTS (
+          SELECT 1 FROM flow_executions f WHERE f.id = ${flowIdOf(tables.executionState)}
+        )`
+      : sql``;
+    const children: SQL[] = [];
+    for (const table of [
+      tables.stepExecution,
+      tables.waitState,
+      tables.terminalState,
+      tables.dispatchOutbox,
+    ]) {
+      if (has(table)) {
+        children.push(
+          sql`${sql.raw(`pruned_failed_${children.length}`)} AS (DELETE FROM ${sql.raw(table)} WHERE execution_id IN (SELECT execution_id FROM doomed))`,
+        );
+      }
+    }
+    result.failedDurableExecutions = note(
+      await inBatches(resolved, async () => {
+        const rows = asRows(
+          await db.execute(sql`
+            WITH doomed AS (
+              SELECT execution_id, tenant_ref FROM ${sql.raw(tables.executionState)}
+              WHERE terminal = true
+                AND status = ${DURABLE_FAILED}
+                AND updated_at < ${cutoff}::timestamptz
+                ${flowRowGuard}
+              ORDER BY updated_at
+              LIMIT ${limit}
+              FOR UPDATE SKIP LOCKED
+            )${children.length > 0 ? sql`, ${sql.join(children, sql`, `)}` : sql``}
+            DELETE FROM ${sql.raw(tables.executionState)}
+            WHERE execution_id IN (SELECT execution_id FROM doomed)
+            RETURNING execution_id, tenant_ref
+          `),
+        );
+        if (tables.spineDb && rows.length > 0) {
+          result.spineHints += await deleteHintsOf(tables.spineDb, rows);
+        }
+        return rows.length;
+      }),
     );
   }
 

@@ -19,6 +19,7 @@ import { ConsumerRegistry, createInMemoryQueue } from '../../events/index.js';
 import { createSingleDataPlaneResolver } from '../../tenancy/index.js';
 import type { PlumbusConfig } from '../../types/config.js';
 import { createWorkerPool } from '../../worker/index.js';
+import { retryDeadLetteredFlow } from '../dead-letter.js';
 import { createFlowEngine } from '../engine.js';
 import { FlowRegistry } from '../registry.js';
 import {
@@ -556,6 +557,84 @@ describe('framework retention', () => {
       expect(
         await ids(tenantDb, sql`SELECT human_task_id AS id FROM core_plumbus.human_task`),
       ).toEqual(['task-open', 'task-open-linked']);
+    });
+  });
+
+  it('never strands a failed run an operator retries while it is being pruned', async () => {
+    await withHarness(async ({ tenantDb, spineDb, coreSchema }) => {
+      const outcomes: string[] = [];
+      // One failed run per pass, retried just before the pass's nth statement, for every n.
+      for (let at = 1, fired = true; fired; at += 1) {
+        const id = await flowRow(tenantDb, 'failed', OLD);
+        await durableState(tenantDb, id, 'failed', true, OLD);
+        await tenantDb.execute(sql`
+          INSERT INTO flow_dead_letter (execution_id, flow_name, input, last_error, failed_at)
+          VALUES (${id}, 'probe', '{}'::jsonb, 'err', ${OLD})
+        `);
+        fired = false;
+        let statements = 0;
+        let retried = false;
+        const interrupted = new Proxy(tenantDb, {
+          get(target, key) {
+            const value = Reflect.get(target, key, target) as unknown;
+            if (key !== 'execute') return typeof value === 'function' ? value.bind(target) : value;
+            return async (query: Parameters<typeof tenantDb.execute>[0]) => {
+              statements += 1;
+              if (statements === at) {
+                fired = true;
+                retried = await retryDeadLetteredFlow(
+                  tenantDb,
+                  id,
+                  { actor: 'ops' },
+                  { spineDb, coreSchema },
+                ).then(
+                  (result) => {
+                    expect(result.republished).toBe(true);
+                    return true;
+                  },
+                  () => false,
+                );
+              }
+              return target.execute(query);
+            };
+          },
+        });
+        await pruneFrameworkTables(interrupted, { spineDb, failedFlows: { keepDays: 30 } });
+        const left = {
+          flow: await ids(
+            tenantDb,
+            sql`SELECT status AS id FROM flow_executions WHERE id = ${id}::uuid`,
+          ),
+          durable: await ids(
+            tenantDb,
+            sql`SELECT status AS id FROM core_plumbus.execution_state WHERE execution_id = ${id}`,
+          ),
+        };
+        // Retried: it is runnable, with the state its hint points at. Refused: all gone.
+        expect({ at, ...left }).toEqual(
+          retried ? { at, flow: ['created'], durable: ['created'] } : { at, flow: [], durable: [] },
+        );
+        outcomes.push(retried ? 'retried' : 'pruned');
+        await tenantDb.execute(
+          sql`TRUNCATE flow_executions, flow_dead_letter, core_plumbus.execution_state CASCADE`,
+        );
+      }
+      expect(new Set(outcomes)).toEqual(new Set(['retried', 'pruned']));
+      expect(outcomes.length).toBeGreaterThan(5);
+    });
+  }, 30_000);
+
+  it('keeps finished durable state whose flow row is not finished', async () => {
+    await withHarness(async ({ tenantDb, spineDb }) => {
+      const failed = await flowRow(tenantDb, 'failed', OLD);
+      await durableState(tenantDb, failed, 'cancelled', true, OLD);
+      const gone = '00000000-0000-4000-8000-000000000001';
+      await durableState(tenantDb, gone, 'succeeded', true, OLD);
+      await durableState(tenantDb, 'not-a-uuid', 'succeeded', true, OLD);
+      await pruneFrameworkTables(tenantDb, { spineDb });
+      expect(
+        await ids(tenantDb, sql`SELECT execution_id AS id FROM core_plumbus.execution_state`),
+      ).toEqual([failed]);
     });
   });
 

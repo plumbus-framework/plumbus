@@ -631,13 +631,13 @@ export const frameworkRetention = { keepDays: 30 }; // or `true` for every defau
 | `eventIdempotency` | off | `true` or `{ keepDays }`: `event_idempotency` rows no redelivery can need |
 | `eventDeadLetter` | off | `true` or `{ keepDays }`: resolved `event_dead_letter` rows |
 | `jobExecutions` | off | `true` or `{ keepDays }`: finished `job_executions` rows |
-| `failedFlows` | off | `true` or `{ keepDays }`: failed `flow_executions`, failed durable state, and `flow_dead_letter` rows |
+| `failedFlows` | off | `true` or `{ keepDays }`: failed `flow_executions`, then the failed durable state they leave behind, and `flow_dead_letter` rows (an operator's retry at the same moment is either refused or keeps its run) |
 | `approvals` | off | `true` or `{ keepDays }`: settled `approval_request` rows (terminal or expired `approved`), their decisions, and terminal `human_task` rows |
 
 Each run, with the flow runner, covers the pool's database, the spine and every tenant plane the pool lists (`listTenantRefs` plus planes it resolved), one plane at a time, each `DELETE` locking its batch with `FOR UPDATE SKIP LOCKED`. The durable tables are looked for in the framework schema (`frameworkSchema`, else `PLUMBUS_FRAMEWORK_SCHEMA`, else `core_plumbus`), approvals there and in the plane handle's `coreSchema` (before core 0.9.0-beta.33 a plane whose handle named another schema kept its durable state for ever). It deletes:
 
 - `flow_executions` rows `completed` or `cancelled` before the window — not while a `flow_start_intents` row or non-terminal durable state exists for the same id;
-- terminal `execution_state` rows that `succeeded` or were `cancelled`, with their `step_execution`, `wait_state`, `terminal_state` and `dispatch_outbox` rows and their acknowledged spine hints;
+- terminal `execution_state` rows that `succeeded` or were `cancelled`, with their `step_execution`, `wait_state`, `terminal_state` and `dispatch_outbox` rows and their acknowledged spine hints — not while their flow row is unfinished or `failed`;
 - acknowledged `dispatch_outbox` rows; `side_effect_log` rows (each key is fenced by the revision it was applied under);
 - `flow_schedule_ticks` behind their schedule's `next_run_at` (a tick at or after it is the slot dedupe the scheduler relies on);
 - on the spine, acknowledged hints a later revision of the same execution replaced. The newest hint of an execution stays until its tenant state is pruned: a request-side engine finds the plane through it.
