@@ -206,7 +206,7 @@ Draining stops at the last fifth of the deadline (at most 2 s), which is kept fo
 
 ### `app/server.ts` must load
 
-Every command that uses the hooks of `app/server.ts` (or `.js`) stops with an error that names the file and the cause when the file exists and cannot be loaded: `start`, `dev`, the worker, `mcp serve`, `voice worker` in an app without `app/voice/runtime`, `flow schedule sync`, and `events dead-letter` with `--tenant` or `--all-tenants`. That happens, for example, when an import is missing or a setting read at load is absent. `dev` exits with code 1, as `start` does. Without the hooks the app would run without its access checks, data planes and AI limits. An app without the file starts with no hooks.
+When `app/server.ts` (or `.js`) exists and cannot be loaded, for example because an import is missing or a setting read at load is absent, loading it fails with an error that names the file and the cause. `start`, `dev`, the worker and `mcp serve` then do not start (`dev` and `start` exit with code 1); anything else that loads the file, such as an operator command or a voice job, fails when it does. Without the hooks the app would run without its access checks, data planes and AI limits. An app without the file starts with no hooks.
 
 ### Split API + Worker Deployment
 
