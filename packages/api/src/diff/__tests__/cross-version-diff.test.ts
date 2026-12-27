@@ -164,6 +164,22 @@ describe('diffOpenApi across OpenAPI document versions', () => {
     const always31 = withTier(docV31(), { type: 'null' });
     expect(diffOpenApi(always30, always31).breaking).toEqual([]);
     expect(diffOpenApi(always31, always30).breaking).toEqual([]);
+    // `z.union([z.enum([…]), z.null()])`: null as a branch of its own.
+    const values = (...listed: string[]) => ({ type: 'string', enum: listed });
+    const nothing = { enum: ['null'], nullable: true };
+    const union30 = withTier(docV30(), { anyOf: [values('a', 'b'), nothing] });
+    const union31 = withTier(docV31(), { anyOf: [values('a', 'b'), { type: 'null' }] });
+    for (const [prev, next] of [
+      [union30, union31],
+      [union31, union30],
+      [union30, after],
+    ] as const) {
+      expect(diffOpenApi(prev, next).breaking).toEqual([]);
+    }
+    const fewer = withTier(docV30(), { anyOf: [values('a'), nothing] });
+    expect(diffOpenApi(union30, fewer).breaking.map((entry) => entry.kind)).toContain(
+      'enum-value-removed',
+    );
   });
 
   it('treats a one-member enum and const as the same permitted value', () => {

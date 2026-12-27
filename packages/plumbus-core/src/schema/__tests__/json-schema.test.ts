@@ -123,6 +123,7 @@ describe('zodToJsonSchemaObject keeps the zod 3 output shape', () => {
       mixed: z.literal(['a', 1]).nullable(),
       nullishNull: z.null().nullable(),
       wrapped: z.enum(['a', 'b']).nullable().optional().describe('either, or empty'),
+      own: z.string().email().regex(/^a/).nullable(),
       listed: z.array(z.enum(['a', 'b']).nullable()),
     });
     expect(zodToJsonSchemaObject(schema, 'openapi-3.0').properties).toEqual({
@@ -138,6 +139,7 @@ describe('zodToJsonSchemaObject keeps the zod 3 output shape', () => {
         nullable: true,
         description: 'either, or empty',
       },
+      own: { type: 'string', format: 'email', pattern: '^a', nullable: true },
       listed: {
         type: 'array',
         items: { type: 'string', enum: ['a', 'b', null], nullable: true },

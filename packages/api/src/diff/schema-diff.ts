@@ -9,6 +9,19 @@ interface ObjectSchemaView {
 
 const NULL_TYPE = 'null';
 
+/** `z.null()`: OpenAPI 3.1 writes the type; 3.0 has none and writes `{ enum: ['null'], nullable: true }`. */
+function acceptsOnlyNull(schema: JsonSchema): boolean {
+  const values = schema.enum;
+  return (
+    schema.type === NULL_TYPE ||
+    (schema.type === undefined &&
+      schema.nullable === true &&
+      Array.isArray(values) &&
+      values.length === 1 &&
+      values[0] === 'null')
+  );
+}
+
 /**
  * Collapse dialect differences in how nullability is spelled.
  *
@@ -22,9 +35,7 @@ const NULL_TYPE = 'null';
 function unwrapNullable(schema: JsonSchema): { schema: JsonSchema; nullable: boolean } {
   const nullableKeyword = schema.nullable === true;
 
-  // `z.null()`: OpenAPI 3.0 has no null type and writes this sentinel; 3.1 writes the type.
-  const only = Array.isArray(schema.enum) && schema.enum.length === 1 ? schema.enum[0] : undefined;
-  if (nullableKeyword && schema.type === undefined && only === 'null') {
+  if (acceptsOnlyNull(schema)) {
     return { schema: { type: NULL_TYPE }, nullable: false };
   }
 
@@ -35,7 +46,7 @@ function unwrapNullable(schema: JsonSchema): { schema: JsonSchema; nullable: boo
       : undefined;
   if (union) {
     const branches = union.filter((b): b is JsonSchema => typeof b === 'object' && b !== null);
-    const valueBranches = branches.filter((b) => b.type !== NULL_TYPE);
+    const valueBranches = branches.filter((b) => !acceptsOnlyNull(b));
     const soleValueBranch = valueBranches.length === 1 ? valueBranches[0] : undefined;
     const hasNullBranch = branches.length !== valueBranches.length;
     if (hasNullBranch && soleValueBranch) {
