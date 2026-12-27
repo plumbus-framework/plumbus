@@ -213,6 +213,12 @@ export interface PruneFrameworkTablesOptions extends FrameworkRetentionOptions {
   /** The plane's framework schema for the durable tables (default `core_plumbus`). */
   coreSchema?: string;
   /**
+   * Where this database's approval tables live, when not (only) in `coreSchema`: a host may
+   * give its approval store another schema than the one the flow engine writes durable state
+   * under. Each schema named here that holds them is pruned. Default: `coreSchema`.
+   */
+  approvalsSchema?: string | readonly string[];
+  /**
    * The spine's connection under tenant data planes: the acknowledged hints of executions
    * whose durable state is pruned here are deleted there too.
    */
@@ -324,7 +330,7 @@ export async function pruneFrameworkTables(
   db: PostgresJsDatabase,
   options: PruneFrameworkTablesOptions = {},
 ): Promise<FrameworkRetentionResult> {
-  const { coreSchema = FRAMEWORK_SCHEMA, spineDb, ...rest } = options;
+  const { coreSchema = FRAMEWORK_SCHEMA, approvalsSchema = coreSchema, spineDb, ...rest } = options;
   const resolved = resolveFrameworkRetentionOptions(rest) as ResolvedFrameworkRetentionOptions;
   const limit = resolved.batchSize;
   const executionState = qualifyTable(coreSchema, 'execution_state');
@@ -333,9 +339,12 @@ export async function pruneFrameworkTables(
   const terminalState = qualifyTable(coreSchema, 'terminal_state');
   const dispatchOutbox = qualifyTable(coreSchema, 'dispatch_outbox');
   const sideEffectLog = qualifyTable(coreSchema, 'side_effect_log');
-  const approvalRequest = qualifyTable(coreSchema, 'approval_request');
-  const approvalDecision = qualifyTable(coreSchema, 'approval_decision');
-  const humanTask = qualifyTable(coreSchema, 'human_task');
+  const approvalSchemas = typeof approvalsSchema === 'string' ? [approvalsSchema] : approvalsSchema;
+  const approvalTables = [...new Set(approvalSchemas)].map((schema) => ({
+    approvalRequest: qualifyTable(schema, 'approval_request'),
+    approvalDecision: qualifyTable(schema, 'approval_decision'),
+    humanTask: qualifyTable(schema, 'human_task'),
+  }));
   const candidateObjects: string[] = [
     'flow_executions',
     'flow_start_intents',
@@ -352,7 +361,7 @@ export async function pruneFrameworkTables(
     candidateObjects.push('flow_dead_letter');
   }
   if (resolved.approvals) {
-    candidateObjects.push(approvalRequest, approvalDecision, humanTask);
+    for (const tables of approvalTables) candidateObjects.push(...Object.values(tables));
   }
   if (resolved.eventOutbox) {
     candidateObjects.push(CLASS_TABLES.eventOutbox.table, ...CLASS_TABLES.eventOutbox.indexes);
@@ -553,12 +562,12 @@ export async function pruneFrameworkTables(
     dispatchOutbox,
     spineDb,
   });
-  await pruneApprovalTables(db, resolved, result, note, dbNowMs, present, {
-    approvalRequest,
-    approvalDecision,
-    humanTask,
-    executionState,
-  });
+  for (const tables of approvalTables) {
+    await pruneApprovalTables(db, resolved, result, note, dbNowMs, present, {
+      ...tables,
+      executionState,
+    });
+  }
   return result;
 }
 
@@ -902,8 +911,9 @@ async function pruneApprovalTables(
   const limit = resolved.batchSize;
   const cutoff = isoCutoffFromNow(dbNowMs, approvals.keepDays);
   const has = (name: string): boolean => present.has(name);
-  result.approvalRequests = 0;
-  result.humanTasks = 0;
+  const tasksBefore = result.humanTasks ?? 0;
+  result.approvalRequests ??= 0;
+  result.humanTasks = tasksBefore;
 
   let cascadedTasks = 0;
   if (has(tables.approvalRequest)) {
@@ -935,7 +945,7 @@ async function pruneApprovalTables(
     const taskCountExpr = has(tables.humanTask)
       ? sql`(SELECT count(*)::int FROM pruned_tasks)`
       : sql`0::int`;
-    result.approvalRequests = note(
+    result.approvalRequests += note(
       await inBatches(resolved, async () => {
         const rows = asRows(
           await db.execute(sql`
@@ -975,6 +985,7 @@ async function pruneApprovalTables(
         ))`
       : sql``;
     result.humanTasks =
+      tasksBefore +
       cascadedTasks +
       note(
         await inBatches(

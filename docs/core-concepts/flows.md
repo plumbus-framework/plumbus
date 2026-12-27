@@ -397,6 +397,8 @@ Plumbus uses fenced database transitions for horizontal scale. Execution and ext
 
 **Automatic heartbeat.** While a step is running, the engine extends the lease on a timer (`flowHeartbeatIntervalMs`, default 1/3 of the lease duration). Each update checks execution ID, worker ID, claim token, running status, and an unexpired lease; tenant-placed flows first extend the same worker's opaque spine hint, then the tenant row. If either guarded update matches zero rows, ownership is lost and the worker aborts the step. Transient infrastructure failures on extend (or best-effort audit writes) are logged and retried on the next tick — they do not abort the step, surface as unhandled rejections, or permit a commit after the lease expires.
 
+**Cancel from another process (core 0.9.0-beta.33).** `ctx.flows.cancel()` on an API server commits at once, but the step runs in a worker. Between heartbeats the step reads its own execution's status and claim every `flowCancelCheckIntervalMs` (default 5000; `0` leaves it to the heartbeat) and aborts `ctx.signal`, with `FlowCancelledError` when it was cancelled and `LeaseLostError` when another worker took it over. AI calls made through `ctx.ai` get that signal by default; pass `ctx.signal` to other slow work yourself.
+
 **Manual heartbeat.** Long-running step handlers that span multiple lease intervals can call `ctx.flows.heartbeat()` to extend the lease explicitly. Outside of flow execution it's a no-op, so helper code that calls it stays portable.
 
 **`LeaseLostError`.** Thrown from `runNext` (and from `ctx.flows.heartbeat()`) when the lease has moved to another worker. If you handle it, do not write to the execution or emit events — the current lease holder is authoritative and will own the commit. In practice, workers bubble this error up to the poll loop and move on to the next row.
@@ -429,7 +431,7 @@ Without `flowLanes` nothing changes: a slot claims the oldest runnable execution
 
 What an operator sees: the log line `Flow lane full: the executions it covers wait, runnable, until one of its running executions ends` with `lane` (`tenant`, `flow`, `lane`, `untenanted-reserve`), `key`, `running` and `max`, at most once a minute per limit; the gauges `plumbus_flow_lane_running{lane}` (`untenanted`, `tenanted`, `lane:<name>`) and `plumbus_flow_lanes_full{kind}`; and `pool.flowLanes`, a snapshot of the counts per tenant, flow and lane and of every limit reached since when. A claim that comes back past a limit anyway (a host acceptance that wrote another tenant route or definition id on the hint than its row) is handed back and left out of this worker's claims until one of its executions ends.
 
-See [configuration](../sdk-reference/configuration.md#flow-lease-tuning) for the `flowLeaseDurationMs`, `flowHeartbeatIntervalMs`, `flowClaimBatchSize` and `flowConcurrency` knobs.
+See [configuration](../sdk-reference/configuration.md#flow-lease-tuning) for the `flowLeaseDurationMs`, `flowHeartbeatIntervalMs`, `flowCancelCheckIntervalMs`, `flowClaimBatchSize` and `flowConcurrency` knobs.
 
 ## Resume, cancel and status access
 
@@ -632,7 +634,7 @@ export const frameworkRetention = { keepDays: 30 }; // or `true` for every defau
 | `failedFlows` | off | `true` or `{ keepDays }`: failed `flow_executions`, failed durable state, and `flow_dead_letter` rows |
 | `approvals` | off | `true` or `{ keepDays }`: settled `approval_request` rows (terminal or expired `approved`), their decisions, and terminal `human_task` rows |
 
-Each run, with the flow runner, covers the pool's database, the spine and every tenant plane the pool lists (`listTenantRefs` plus planes it resolved), one plane at a time, each `DELETE` locking its batch with `FOR UPDATE SKIP LOCKED`. It deletes:
+Each run, with the flow runner, covers the pool's database, the spine and every tenant plane the pool lists (`listTenantRefs` plus planes it resolved), one plane at a time, each `DELETE` locking its batch with `FOR UPDATE SKIP LOCKED`. The durable tables are looked for in the framework schema (`frameworkSchema`, else `PLUMBUS_FRAMEWORK_SCHEMA`, else `core_plumbus`), approvals there and in the plane handle's `coreSchema` (before core 0.9.0-beta.33 a plane whose handle named another schema kept its durable state for ever). It deletes:
 
 - `flow_executions` rows `completed` or `cancelled` before the window — not while a `flow_start_intents` row or non-terminal durable state exists for the same id;
 - terminal `execution_state` rows that `succeeded` or were `cancelled`, with their `step_execution`, `wait_state`, `terminal_state` and `dispatch_outbox` rows and their acknowledged spine hints;

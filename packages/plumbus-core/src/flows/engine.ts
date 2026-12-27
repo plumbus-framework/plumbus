@@ -96,6 +96,8 @@ import { buildHistoryEntry, executeStep, type StepExecutorDeps } from './step-ex
 
 /** Default lease duration: 5 minutes */
 const DEFAULT_LEASE_DURATION_MS = 300_000;
+/** How long a cancel from another process may go unnoticed by the running step. */
+const DEFAULT_CANCEL_CHECK_INTERVAL_MS = 5_000;
 /** Default claim batch size */
 const DEFAULT_CLAIM_BATCH_SIZE = 50;
 /** Never matches a real claim token; fences a lease extension made outside a claim scope. */
@@ -183,6 +185,12 @@ export interface FlowEngineConfig {
   flowLeaseDurationMs?: number;
   /** Heartbeat interval in milliseconds. Default: leaseDurationMs / 3. */
   flowHeartbeatIntervalMs?: number;
+  /**
+   * How often a running step looks whether another process cancelled its execution or took it
+   * over, in milliseconds: one primary-key read, no write. The step's `ctx.signal` aborts at the
+   * first look that finds so. Default: 5000. `0` turns it off, and the next heartbeat notices.
+   */
+  flowCancelCheckIntervalMs?: number;
   /** Max executions to claim per poll cycle. Default: 50. */
   flowClaimBatchSize?: number;
   /**
@@ -469,6 +477,14 @@ export function createFlowEngine(config: FlowEngineConfig) {
   const workerId = config.workerId ?? generateWorkerId();
   const leaseDurationMs = config.flowLeaseDurationMs ?? DEFAULT_LEASE_DURATION_MS;
   const heartbeatIntervalMs = config.flowHeartbeatIntervalMs ?? Math.floor(leaseDurationMs / 3);
+  const cancelCheckIntervalMs =
+    config.flowCancelCheckIntervalMs ?? DEFAULT_CANCEL_CHECK_INTERVAL_MS;
+  if (!Number.isSafeInteger(cancelCheckIntervalMs) || cancelCheckIntervalMs < 0) {
+    throw new PlumbusError(
+      ErrorCode.Validation,
+      `flowCancelCheckIntervalMs must be a whole number of milliseconds, 0 or more (received ${String(cancelCheckIntervalMs)})`,
+    );
+  }
   const claimBatchSize = config.flowClaimBatchSize ?? DEFAULT_CLAIM_BATCH_SIZE;
   const stepHistoryLimit = config.stepHistoryLimit ?? 0;
   if (!Number.isSafeInteger(stepHistoryLimit) || stepHistoryLimit < 0) {
@@ -816,8 +832,9 @@ export function createFlowEngine(config: FlowEngineConfig) {
    * AbortControllers for currently-executing steps in THIS engine instance,
    * keyed by executionId. `cancel()` uses this to abort the running step
    * synchronously when the cancel request arrives in the same process as
-   * the worker. Cross-process cancels still converge via the next heartbeat
-   * (which now also fails when status != 'running').
+   * the worker. A cancel from another process is noticed by the running step's own
+   * check (`flowCancelCheckIntervalMs`), at the latest by the next heartbeat (which
+   * also fails when status != 'running').
    */
   const activeStepAborts = new Map<string, AbortController>();
   /** Lease token of the step running in THIS engine instance, keyed by executionId. */
@@ -1944,11 +1961,27 @@ export function createFlowEngine(config: FlowEngineConfig) {
     let leaseLost = false;
     let heartbeatStopped = false;
     let heartbeatInFlight = false;
+    // Set once no step code runs any more: the commits that follow move the row out of
+    // `running` themselves, which is not a lost claim, and are fenced by the claim anyway.
+    let stepCodeDone = false;
     let heartbeatTickCount = 0;
     const heartbeatStartedAtMs = Date.now();
+    /** This step no longer owns its execution: abort it, then record the loss (once). */
+    const loseClaim = async (reason: LeaseLostError | FlowCancelledError): Promise<void> => {
+      leaseLost = true;
+      if (!stepAc.signal.aborted) stepAc.abort(reason);
+      if (audit) {
+        await audit.record('flow.lease.lost', {
+          executionId,
+          flowName: row.flowName,
+          workerId,
+          step: currentStepName,
+        });
+      }
+    };
     const heartbeatTimer = setInterval(async () => {
       // An abandoned step's lease is left to expire so another worker can take it over.
-      if (heartbeatStopped || heartbeatInFlight || isAbandoned(token)) return;
+      if (heartbeatStopped || heartbeatInFlight || leaseLost || isAbandoned(token)) return;
       heartbeatInFlight = true;
       try {
         heartbeatTickCount += 1;
@@ -2002,7 +2035,10 @@ export function createFlowEngine(config: FlowEngineConfig) {
         }
         // Step may have completed/finalized (or been abandoned at shutdown) while
         // extendLease was in flight; do not emit spurious audits or aborts after teardown.
-        if (heartbeatStopped || isAbandoned(token)) return;
+        // The cancel check may have found the claim gone meanwhile, and reported it.
+        if (heartbeatStopped || leaseLost || isAbandoned(token)) return;
+        // The step's own last commit takes the row out of `running`: not a lost lease.
+        if (!extended && stepCodeDone) return;
         try {
           if (extended) {
             if (audit) {
@@ -2014,23 +2050,12 @@ export function createFlowEngine(config: FlowEngineConfig) {
               });
             }
           } else {
-            leaseLost = true;
-            if (!stepAc.signal.aborted) {
-              stepAc.abort(
-                new LeaseLostError(
-                  `Lease lost for flow execution "${executionId}" (worker: ${workerId})`,
-                  { executionId, workerId, step: currentStepName },
-                ),
-              );
-            }
-            if (audit) {
-              await audit.record('flow.lease.lost', {
-                executionId,
-                flowName: row.flowName,
-                workerId,
-                step: currentStepName,
-              });
-            }
+            await loseClaim(
+              new LeaseLostError(
+                `Lease lost for flow execution "${executionId}" (worker: ${workerId})`,
+                { executionId, workerId, step: currentStepName },
+              ),
+            );
           }
         } catch (err) {
           // Audit sinks are best-effort; never let their failures escape the
@@ -2051,11 +2076,55 @@ export function createFlowEngine(config: FlowEngineConfig) {
       }
     }, heartbeatIntervalMs);
 
+    // Between heartbeats (a third of the lease apart), look whether another process cancelled
+    // this execution or took it over, so the step stops paying for work nobody will commit.
+    let cancelCheckInFlight = false;
+    const cancelCheckTimer =
+      cancelCheckIntervalMs > 0 && cancelCheckIntervalMs < heartbeatIntervalMs
+        ? setInterval(async () => {
+            if (stepCodeDone || cancelCheckInFlight || leaseLost || isAbandoned(token)) return;
+            cancelCheckInFlight = true;
+            try {
+              const [current] = await storeFor(executionId)
+                .select({
+                  status: flowExecutionsTable.status,
+                  leaseToken: flowExecutionsTable.leaseToken,
+                })
+                .from(flowExecutionsTable)
+                .where(eq(flowExecutionsTable.id, executionId))
+                .limit(1);
+              if (stepCodeDone || leaseLost || isAbandoned(token)) return;
+              if (current?.status === FlowStatus.Running && current.leaseToken === token) return;
+              await loseClaim(
+                current?.status === FlowStatus.Cancelled
+                  ? new FlowCancelledError(executionId, { workerId, step: currentStepName })
+                  : new LeaseLostError(
+                      `Lease lost for flow execution "${executionId}" (worker: ${workerId})`,
+                      { executionId, workerId, step: currentStepName },
+                    ),
+              );
+            } catch (err) {
+              if (stepCodeDone) return;
+              // A failed read says nothing about the claim (the next look or heartbeat decides),
+              // and an interval callback has no awaiter to reject to.
+              logger?.warn('flow.cancel_check.failed', {
+                executionId,
+                workerId,
+                step: currentStepName,
+                error: err instanceof Error ? err.message : String(err),
+              });
+            } finally {
+              cancelCheckInFlight = false;
+            }
+          }, cancelCheckIntervalMs)
+        : undefined;
+
     try {
       // Heartbeat remains active through parallel branches and commits.
       const startedAt = new Date();
       const result = await executeStep(step, flowCtx, row.input, row.state, stepDeps);
       const completedAt = new Date();
+      stepCodeDone = !result.parallelBranches;
 
       // The worker shut down while the step ran: commit nothing, write no audit rows, and
       // leave the lease to expire so another worker re-runs the step.
@@ -2199,6 +2268,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
             return { branchStep, branchResult, branchStart, branchEnd };
           }),
         );
+        stepCodeDone = true;
         if (isAbandoned(token)) {
           throw new FlowStepAbandonedError(executionId, { workerId, step: currentStepName });
         }
@@ -2297,7 +2367,9 @@ export function createFlowEngine(config: FlowEngineConfig) {
       return { id: executionId, flowName: row.flowName, status: FlowStatus.Running };
     } finally {
       heartbeatStopped = true;
+      stepCodeDone = true;
       clearInterval(heartbeatTimer);
+      clearInterval(cancelCheckTimer);
       // Abort any stray detached tasks once the step settles so they observe
       // the abort promptly. If already aborted (lease loss), this is a no-op.
       if (!stepAc.signal.aborted) stepAc.abort();
@@ -2769,9 +2841,8 @@ export function createFlowEngine(config: FlowEngineConfig) {
     claims.delete(executionId);
 
     // Synchronously abort the step's AbortController if it is running in THIS
-    // engine instance. Cross-process cancellations still converge via the next
-    // heartbeat (which fails because status is no longer 'running'); either way the
-    // step can no longer commit.
+    // engine instance. In another process the step's own check notices within
+    // `flowCancelCheckIntervalMs`; either way the step can no longer commit.
     const activeAc = activeStepAborts.get(executionId);
     if (activeAc && !activeAc.signal.aborted) {
       activeAc.abort(new FlowCancelledError(executionId));

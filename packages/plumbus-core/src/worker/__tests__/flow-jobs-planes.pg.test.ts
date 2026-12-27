@@ -19,6 +19,7 @@ import { defineFlow } from '../../define/defineFlow.js';
 import { spineDispatchDdl, tenantDurableDdl } from '../../durable/apply-ddl.js';
 import { createDurableTestDatabase } from '../../durable/harness.js';
 import { resolveTestPostgresAdmin } from '../../durable/pg-env.js';
+import { loadExecutionState } from '../../durable/postgres-persist.js';
 import { ConsumerRegistry } from '../../events/consumer-registry.js';
 import { deadLetterTable, idempotencyTable, outboxTable } from '../../events/outbox.js';
 import { createInMemoryQueue } from '../../events/queue.js';
@@ -208,4 +209,76 @@ describe('jobs enqueued by flow steps', () => {
     },
     60_000,
   );
+});
+
+describe('durable dispatch from a flow step on a tenant plane', () => {
+  it('writes to the framework schema when the plane keeps its entity tables in another', async () => {
+    const pool = await database('fjpool', spineDispatchDdl());
+    const tenant = await database('fjtenant', tenantDurableDdl(CORE_SCHEMA));
+    const flows = new FlowRegistry();
+    flows.register(
+      defineFlow({
+        name: 'accept',
+        domain: 'test',
+        input: z.object({}),
+        steps: [{ name: 'only', type: 'capability', capability: 'test.accept' }],
+      }),
+    );
+    const errors: unknown[] = [];
+    const queue = createInMemoryQueue();
+    const workers = createWorkerPool({
+      config: loadConfig({ env: {} }),
+      db: pool,
+      queue,
+      entities: new EntityRegistry(),
+      eventRegistry: new EventRegistry(),
+      consumers: new ConsumerRegistry(),
+      flows,
+      stepDeps: {
+        async executeCapability(_name, ctx) {
+          try {
+            await ctx.__runtime?.withTransaction?.(async (scope) =>
+              scope.persistAcceptance?.({
+                executionId: 'accepted-by-step',
+                tenantRef: 'tenant-a',
+                definitionId: 'flow:demo',
+                definitionVersion: '1.0.0',
+                firstStepId: 'step-a',
+                correlationId: 'corr',
+              }),
+            );
+          } catch (error) {
+            errors.push(error);
+          }
+          return { success: true, data: {} };
+        },
+        evaluateCondition: () => true,
+      },
+      dataPlaneResolver: createSingleDataPlaneResolver(tenant, { coreSchema: 'public' }),
+      frameworkSchema: CORE_SCHEMA,
+      enableScheduler: false,
+      enableDispatcher: false,
+      flowPollIntervalMs: 50,
+      logger: { debug() {}, info() {}, warn() {}, error() {} },
+    });
+    const execution = await workers.flowEngine.start(
+      'accept',
+      {},
+      { userId: 'user', roles: ['user'], scopes: [], provider: 'test', tenantId: 'tenant-a' },
+    );
+    await workers.start();
+    try {
+      await vi.waitFor(
+        async () =>
+          expect((await workers.flowEngine.status(execution.id)).status).toBe('completed'),
+        { timeout: 15_000, interval: 50 },
+      );
+    } finally {
+      await workers.stop();
+    }
+    expect(errors).toEqual([]);
+    expect(await loadExecutionState(tenant, 'accepted-by-step', CORE_SCHEMA)).toMatchObject({
+      executionId: 'accepted-by-step',
+    });
+  }, 60_000);
 });

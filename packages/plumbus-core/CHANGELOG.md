@@ -1,5 +1,14 @@
 # @plumbus/core changelog
 
+## 0.9.0-beta.33 — 2026-12-27 — a cancel from another process stops the step in seconds; tenant planes are pruned
+
+Peer ranges unchanged. No migration. **Behaviour change** for an app with `frameworkRetention` on and a data-plane resolver whose `coreSchema` is not the framework schema (say `public`): see the second item.
+
+- **A running flow step notices a cancel made in another process within 5 seconds.** `ctx.flows.cancel` / `terminate` from an API server aborted the step's `ctx.signal` only at the next heartbeat, a third of the lease later (100 seconds by default), and the step's AI calls went on, and were paid for, until then. The step now reads its own execution's `status` and claim by primary key every `flowCancelCheckIntervalMs` (new on `createWorkerPool` and `createFlowEngine`, default 5000, `0` off) and aborts with `FlowCancelledError`, or `LeaseLostError` when another worker took the execution over. A failed read is logged (`flow.cancel_check.failed`) and changes nothing. A step shorter than the interval reads nothing. `flow.lease.lost` is now recorded once per step, not once per heartbeat. A heartbeat that fires while a finished step is still committing no longer records it.
+- **`frameworkRetention` prunes tenant planes' durable state.** The worker looked for `execution_state`, its children, `dispatch_outbox` and `side_effect_log` in the plane handle's `coreSchema`, not in the framework schema the engine writes them to. Where the two differ it found no tables and skipped them without a word, so they grew for ever. Finished runs past `keepDays` are now deleted there, a backlog at up to `batchSize × maxBatchesPerTable` rows per table and run; a `flow_executions` row whose durable state is still open is now kept. Approvals (`approvals`, off by default) are pruned in both schemas: `pruneFrameworkTables` takes `approvalsSchema`.
+- **Durable dispatch from a capability on a tenant plane writes to the framework schema too**, for the same reason; before, it used the handle's `coreSchema`, where the dispatcher does not look.
+
+
 ## 0.9.0-beta.32 — 2026-12-26 — server hooks from `app/server.ts`
 
 Peer ranges unchanged. No migration. **Behaviour change** for an app that already exports one of these.
