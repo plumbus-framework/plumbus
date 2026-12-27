@@ -126,6 +126,8 @@ aborts the active step and runs every declared compensation for completed steps;
 `ctx.flows.terminate(id)` aborts and closes the execution without compensation. Both leave the
 execution in the terminal `cancelled` state, never `completed`; applications should audit the
 operator, reason, and which action was chosen in their recovery capability.
+A step running in another process hears of it within `flowCancelCheckIntervalMs` (default 5 s, core
+0.9.0-beta.33+) through `ctx.signal`, which `ctx.ai` calls get by default; pass it to other slow work.
 
 An execution that sleeps in a `delay` step can be made due now with `ctx.flows.wake(id)` (core
 0.9.0-beta.3+): the next worker poll runs its next step instead of waiting for the timer. Use it

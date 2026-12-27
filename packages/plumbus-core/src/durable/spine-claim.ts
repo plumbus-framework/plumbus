@@ -162,6 +162,32 @@ export async function extendSpineDispatchLease(
 }
 
 /**
+ * Lease a hint again for the worker that holds its execution, whoever leases it now. Another
+ * worker (or another runner slot) can lease a hint the outbox pump published just before the
+ * owner did; it finds the execution's row leased and hands the hint back. The caller must hold
+ * that row's lease. Refused for a finished hint and for one a tenant-epoch bump replaced.
+ */
+export async function retakeSpineDispatchLease(
+  db: PostgresJsDatabase,
+  options: SpineLeaseOptions & { tenantEpoch: number },
+): Promise<boolean> {
+  const leaseDurationInterval = `${options.leaseDurationMs} milliseconds`;
+  const result = await db.execute(sql`
+    UPDATE opaque_dispatch
+    SET delivery_state = ${SpineDeliveryState.Leased},
+        lease_ref_id = ${options.workerId},
+        lease_expires_at = now() + ${leaseDurationInterval}::interval,
+        updated_at = now()
+    WHERE dispatch_id = ${options.dispatchId}
+      AND tenant_epoch = ${options.tenantEpoch}
+      AND delivery_state NOT IN (
+        ${SpineDeliveryState.Acknowledged}, ${SpineDeliveryState.DeadLettered}
+      )
+  `);
+  return getRowsAffected(result) > 0;
+}
+
+/**
  * Hand a leased hint back without running its step — its worker is shutting down between
  * steps, or lacks the definition the step needs. Only the holder may release it. The hint is
  * claimable again from `notBefore` (default: as soon as now). The claim that is handed back

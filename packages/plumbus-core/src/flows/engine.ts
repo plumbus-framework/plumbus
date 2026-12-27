@@ -25,6 +25,7 @@ import {
   persistRetryScheduleOnDb,
   publishOutboxToSpine,
   releaseSpineDispatch,
+  retakeSpineDispatchLease,
 } from '../durable/index.js';
 import {
   type DispatchOutboxRow,
@@ -96,6 +97,8 @@ import { buildHistoryEntry, executeStep, type StepExecutorDeps } from './step-ex
 
 /** Default lease duration: 5 minutes */
 const DEFAULT_LEASE_DURATION_MS = 300_000;
+/** How long a cancel from another process may go unnoticed by the running step. */
+const DEFAULT_CANCEL_CHECK_INTERVAL_MS = 5_000;
 /** Default claim batch size */
 const DEFAULT_CLAIM_BATCH_SIZE = 50;
 /** Never matches a real claim token; fences a lease extension made outside a claim scope. */
@@ -183,6 +186,12 @@ export interface FlowEngineConfig {
   flowLeaseDurationMs?: number;
   /** Heartbeat interval in milliseconds. Default: leaseDurationMs / 3. */
   flowHeartbeatIntervalMs?: number;
+  /**
+   * How often a running step looks whether another process cancelled its execution or took it
+   * over, in milliseconds: one primary-key read, no write. The step's `ctx.signal` aborts at the
+   * first look that finds so. Default: 5000. `0` turns it off, and the next heartbeat notices.
+   */
+  flowCancelCheckIntervalMs?: number;
   /** Max executions to claim per poll cycle. Default: 50. */
   flowClaimBatchSize?: number;
   /**
@@ -447,6 +456,12 @@ export function generateWorkerId(): string {
   return `${hostname()}:${process.pid}:${randomUUID().slice(0, 8)}`;
 }
 
+/** Where a claim's dispatch hint and its execution's plane are. */
+interface HeldPlace {
+  hint?: OpaqueDispatchRecord;
+  tenantDb?: PostgresJsDatabase;
+}
+
 /**
  * Creates the flow execution engine that manages flow lifecycle:
  * start, run steps, handle wait/resume, and persist state.
@@ -469,6 +484,14 @@ export function createFlowEngine(config: FlowEngineConfig) {
   const workerId = config.workerId ?? generateWorkerId();
   const leaseDurationMs = config.flowLeaseDurationMs ?? DEFAULT_LEASE_DURATION_MS;
   const heartbeatIntervalMs = config.flowHeartbeatIntervalMs ?? Math.floor(leaseDurationMs / 3);
+  const cancelCheckIntervalMs =
+    config.flowCancelCheckIntervalMs ?? DEFAULT_CANCEL_CHECK_INTERVAL_MS;
+  if (!Number.isSafeInteger(cancelCheckIntervalMs) || cancelCheckIntervalMs < 0) {
+    throw new PlumbusError(
+      ErrorCode.Validation,
+      `flowCancelCheckIntervalMs must be a whole number of milliseconds, 0 or more (received ${String(cancelCheckIntervalMs)})`,
+    );
+  }
   const claimBatchSize = config.flowClaimBatchSize ?? DEFAULT_CLAIM_BATCH_SIZE;
   const stepHistoryLimit = config.stepHistoryLimit ?? 0;
   if (!Number.isSafeInteger(stepHistoryLimit) || stepHistoryLimit < 0) {
@@ -521,24 +544,56 @@ export function createFlowEngine(config: FlowEngineConfig) {
    */
   const executionRoutes = new Map<string, string>();
   const claimedHints = new Map<string, OpaqueDispatchRecord>();
-  const scheduledRetries = new Map<string, { stepId: string; notBefore: string }>();
+  /**
+   * What a run leaves for its own `syncSpineAfterRun`, with the claim it ran under: a failed
+   * run's error hook can still be going when an operator's retry of the same execution is
+   * claimed, and finishes, here. Neither may take the other's.
+   */
+  const scheduledRetries = new Map<
+    string,
+    { stepId: string; notBefore: string; token: string | undefined }
+  >();
   const executionPins = new Map<
     string,
     { flowDefinitionId: string; definitionVersion: string; definitionDigest?: string }
   >();
   /** Last `currentStep` written by `guardedUpdate` for an execution (avoids a SELECT in `syncSpineAfterRun`). */
-  const lastWrittenStep = new Map<string, string | null>();
+  const lastWrittenStep = new Map<string, { step: string | null; token: string }>();
   const MAX_EXECUTION_CACHE_ENTRIES = 10_000;
 
   function setBounded<V>(map: Map<string, V>, key: string, value: V): void {
     if (map.size >= MAX_EXECUTION_CACHE_ENTRIES && !map.has(key)) {
-      const oldest = map.keys().next().value;
-      if (oldest !== undefined) map.delete(oldest);
+      for (const oldest of map.keys()) {
+        // Never what an execution in use is found by: its heartbeat, cancel check and commits
+        // would look for it on the engine's own database and read a healthy step as lost.
+        if (claims.has(oldest) || inUse.has(oldest)) continue;
+        map.delete(oldest);
+        break;
+      }
     }
     map.set(key, value);
   }
 
+  /**
+   * Executions an operation of this engine is working on, with how many. A claim is dropped at
+   * the last commit; the audit, the error hook and the durable state that follow still need the
+   * plane.
+   */
+  const inUse = new Map<string, number>();
+  async function whileInUse<T>(executionId: string, work: () => Promise<T>): Promise<T> {
+    inUse.set(executionId, (inUse.get(executionId) ?? 0) + 1);
+    try {
+      return await work();
+    } finally {
+      const left = (inUse.get(executionId) ?? 1) - 1;
+      if (left > 0) inUse.set(executionId, left);
+      else inUse.delete(executionId);
+    }
+  }
+
   function evictExecutionMetadata(executionId: string): void {
+    // Another run of it (an operator's retry) goes on here and still needs these.
+    if (claims.has(executionId) || (inUse.get(executionId) ?? 0) > 1) return;
     executionStores.delete(executionId);
     executionRoutes.delete(executionId);
     executionPins.delete(executionId);
@@ -708,6 +763,13 @@ export function createFlowEngine(config: FlowEngineConfig) {
     executionId: string,
     work: (store: PostgresJsDatabase) => Promise<T>,
   ): Promise<T> {
+    return whileInUse(executionId, () => withLocatedStoreInUse(executionId, work));
+  }
+
+  async function withLocatedStoreInUse<T>(
+    executionId: string,
+    work: (store: PostgresJsDatabase) => Promise<T>,
+  ): Promise<T> {
     if (!spineDispatch) return work(executionStores.get(executionId) ?? db);
     let lease: DataPlaneLease | undefined;
     try {
@@ -816,8 +878,9 @@ export function createFlowEngine(config: FlowEngineConfig) {
    * AbortControllers for currently-executing steps in THIS engine instance,
    * keyed by executionId. `cancel()` uses this to abort the running step
    * synchronously when the cancel request arrives in the same process as
-   * the worker. Cross-process cancels still converge via the next heartbeat
-   * (which now also fails when status != 'running').
+   * the worker. A cancel from another process is noticed by the running step's own
+   * check (`flowCancelCheckIntervalMs`), at the latest by the next heartbeat (which
+   * also fails when status != 'running').
    */
   const activeStepAborts = new Map<string, AbortController>();
   /** Lease token of the step running in THIS engine instance, keyed by executionId. */
@@ -863,7 +926,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
     if (!leaseToken) return false;
     if (activeStepTokens.get(executionId) === leaseToken) return false;
     abandonedTokens.add(leaseToken);
-    const hint = claimedHints.get(executionId);
+    const hint = claims.get(executionId) === leaseToken ? claimedHints.get(executionId) : undefined;
     forgetClaim(executionId, leaseToken);
     let released = false;
     try {
@@ -1573,21 +1636,14 @@ export function createFlowEngine(config: FlowEngineConfig) {
    */
   async function extendLease(executionId: string): Promise<boolean> {
     const hint = claimedHints.get(executionId);
-    if (spineDispatch && hint) {
-      const spineExtended = await extendSpineDispatchLease(spineDispatch.db, {
+    const hintExtended =
+      !spineDispatch ||
+      !hint ||
+      (await extendSpineDispatchLease(spineDispatch.db, {
         dispatchId: hint.dispatchId,
         workerId,
         leaseDurationMs,
-      });
-      if (!spineExtended) {
-        logger?.warn('extendSpineDispatchLease matched 0 rows', {
-          executionId,
-          dispatchId: hint.dispatchId,
-          expectedWorkerId: workerId,
-        });
-        return false;
-      }
-    }
+      }));
     const leaseDurationInterval = `${leaseDurationMs} milliseconds`;
     const result = await storeFor(executionId)
       .update(flowExecutionsTable)
@@ -1647,6 +1703,24 @@ export function createFlowEngine(config: FlowEngineConfig) {
         });
       }
     }
+    if (rowsAffected > 0 && spineDispatch && hint && !hintExtended) {
+      // The row says who runs the execution, and it is still this claim: a claim elsewhere (or
+      // by another slot here) only took the hint for a moment and hands it back. Take it again,
+      // rather than give up a healthy step. A hint a tenant-epoch bump replaced stays lost.
+      const retaken = await retakeSpineDispatchLease(spineDispatch.db, {
+        dispatchId: hint.dispatchId,
+        workerId,
+        leaseDurationMs,
+        tenantEpoch: hint.tenantEpoch,
+      });
+      logger?.[retaken ? 'info' : 'warn'](
+        retaken
+          ? 'took back the spine hint of a running execution'
+          : 'extendSpineDispatchLease matched 0 rows',
+        { executionId, dispatchId: hint.dispatchId, expectedWorkerId: workerId },
+      );
+      return retaken;
+    }
     return rowsAffected > 0;
   }
 
@@ -1657,6 +1731,14 @@ export function createFlowEngine(config: FlowEngineConfig) {
    * claim's token, or the engine uses the claim it holds (or claims the row itself).
    */
   async function runNext(
+    executionId: string,
+    ctx: ExecutionContext,
+    leaseToken?: string,
+  ): Promise<FlowExecution> {
+    return whileInUse(executionId, () => runNextInUse(executionId, ctx, leaseToken));
+  }
+
+  async function runNextInUse(
     executionId: string,
     ctx: ExecutionContext,
     leaseToken?: string,
@@ -1672,6 +1754,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
       }
     }
     const claim = { id: executionId, token };
+    const held = heldPlace(executionId, token);
     let result: FlowExecution;
     try {
       result = await claimScope.run(claim, () => runClaimedStep(executionId, ctx));
@@ -1693,7 +1776,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
       }
       throw error;
     }
-    await syncSpineAfterRun(executionId, result, token);
+    await syncSpineAfterRun(executionId, result, token, held);
     if (isTerminal(result.status as FlowStatus)) {
       evictExecutionMetadata(executionId);
     }
@@ -1944,11 +2027,27 @@ export function createFlowEngine(config: FlowEngineConfig) {
     let leaseLost = false;
     let heartbeatStopped = false;
     let heartbeatInFlight = false;
+    // Set once no step code runs any more: the commits that follow move the row out of
+    // `running` themselves, which is not a lost claim, and are fenced by the claim anyway.
+    let stepCodeDone = false;
     let heartbeatTickCount = 0;
     const heartbeatStartedAtMs = Date.now();
+    /** This step no longer owns its execution: abort it, then record the loss (once). */
+    const loseClaim = async (reason: LeaseLostError | FlowCancelledError): Promise<void> => {
+      leaseLost = true;
+      if (!stepAc.signal.aborted) stepAc.abort(reason);
+      if (audit) {
+        await audit.record('flow.lease.lost', {
+          executionId,
+          flowName: row.flowName,
+          workerId,
+          step: currentStepName,
+        });
+      }
+    };
     const heartbeatTimer = setInterval(async () => {
       // An abandoned step's lease is left to expire so another worker can take it over.
-      if (heartbeatStopped || heartbeatInFlight || isAbandoned(token)) return;
+      if (heartbeatStopped || heartbeatInFlight || leaseLost || isAbandoned(token)) return;
       heartbeatInFlight = true;
       try {
         heartbeatTickCount += 1;
@@ -2002,7 +2101,10 @@ export function createFlowEngine(config: FlowEngineConfig) {
         }
         // Step may have completed/finalized (or been abandoned at shutdown) while
         // extendLease was in flight; do not emit spurious audits or aborts after teardown.
-        if (heartbeatStopped || isAbandoned(token)) return;
+        // The cancel check may have found the claim gone meanwhile, and reported it.
+        if (heartbeatStopped || leaseLost || isAbandoned(token)) return;
+        // The step's own last commit takes the row out of `running`: not a lost lease.
+        if (!extended && stepCodeDone) return;
         try {
           if (extended) {
             if (audit) {
@@ -2014,23 +2116,12 @@ export function createFlowEngine(config: FlowEngineConfig) {
               });
             }
           } else {
-            leaseLost = true;
-            if (!stepAc.signal.aborted) {
-              stepAc.abort(
-                new LeaseLostError(
-                  `Lease lost for flow execution "${executionId}" (worker: ${workerId})`,
-                  { executionId, workerId, step: currentStepName },
-                ),
-              );
-            }
-            if (audit) {
-              await audit.record('flow.lease.lost', {
-                executionId,
-                flowName: row.flowName,
-                workerId,
-                step: currentStepName,
-              });
-            }
+            await loseClaim(
+              new LeaseLostError(
+                `Lease lost for flow execution "${executionId}" (worker: ${workerId})`,
+                { executionId, workerId, step: currentStepName },
+              ),
+            );
           }
         } catch (err) {
           // Audit sinks are best-effort; never let their failures escape the
@@ -2051,11 +2142,55 @@ export function createFlowEngine(config: FlowEngineConfig) {
       }
     }, heartbeatIntervalMs);
 
+    // Between heartbeats (a third of the lease apart), look whether another process cancelled
+    // this execution or took it over, so the step stops paying for work nobody will commit.
+    let cancelCheckInFlight = false;
+    const cancelCheckTimer =
+      cancelCheckIntervalMs > 0 && cancelCheckIntervalMs < heartbeatIntervalMs
+        ? setInterval(async () => {
+            if (stepCodeDone || cancelCheckInFlight || leaseLost || isAbandoned(token)) return;
+            cancelCheckInFlight = true;
+            try {
+              const [current] = await storeFor(executionId)
+                .select({
+                  status: flowExecutionsTable.status,
+                  leaseToken: flowExecutionsTable.leaseToken,
+                })
+                .from(flowExecutionsTable)
+                .where(eq(flowExecutionsTable.id, executionId))
+                .limit(1);
+              if (stepCodeDone || leaseLost || isAbandoned(token)) return;
+              if (current?.status === FlowStatus.Running && current.leaseToken === token) return;
+              await loseClaim(
+                current?.status === FlowStatus.Cancelled
+                  ? new FlowCancelledError(executionId, { workerId, step: currentStepName })
+                  : new LeaseLostError(
+                      `Lease lost for flow execution "${executionId}" (worker: ${workerId})`,
+                      { executionId, workerId, step: currentStepName },
+                    ),
+              );
+            } catch (err) {
+              if (stepCodeDone) return;
+              // A failed read says nothing about the claim (the next look or heartbeat decides),
+              // and an interval callback has no awaiter to reject to.
+              logger?.warn('flow.cancel_check.failed', {
+                executionId,
+                workerId,
+                step: currentStepName,
+                error: err instanceof Error ? err.message : String(err),
+              });
+            } finally {
+              cancelCheckInFlight = false;
+            }
+          }, cancelCheckIntervalMs)
+        : undefined;
+
     try {
       // Heartbeat remains active through parallel branches and commits.
       const startedAt = new Date();
       const result = await executeStep(step, flowCtx, row.input, row.state, stepDeps);
       const completedAt = new Date();
+      stepCodeDone = !result.parallelBranches;
 
       // The worker shut down while the step ran: commit nothing, write no audit rows, and
       // leave the lease to expire so another worker re-runs the step.
@@ -2164,6 +2299,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
         });
         if (spineDispatch) {
           scheduledRetries.set(executionId, {
+            token: claimScope.getStore()?.token,
             stepId: nextStep ?? currentStepName,
             notBefore: wakeAt.toISOString(),
           });
@@ -2185,6 +2321,13 @@ export function createFlowEngine(config: FlowEngineConfig) {
           .map((branchName) => flow.steps.find((s) => s.name === branchName))
           .filter((s): s is FlowStep => s != null);
 
+        // The cancel may have been noticed while the audit above was written: start no branch.
+        if (leaseLost || stepAc.signal.aborted) {
+          throw new LeaseLostError(
+            `Lease lost before the branches of step "${currentStepName}" of flow execution "${executionId}"`,
+            { executionId, workerId, step: currentStepName },
+          );
+        }
         const branchResults = await Promise.allSettled(
           branchSteps.map(async (branchStep) => {
             const branchStart = new Date();
@@ -2199,8 +2342,15 @@ export function createFlowEngine(config: FlowEngineConfig) {
             return { branchStep, branchResult, branchStart, branchEnd };
           }),
         );
+        stepCodeDone = true;
         if (isAbandoned(token)) {
           throw new FlowStepAbandonedError(executionId, { workerId, step: currentStepName });
+        }
+        if (leaseLost) {
+          throw new LeaseLostError(
+            `Lease lost during the branches of step "${currentStepName}" of flow execution "${executionId}"`,
+            { executionId, workerId, step: currentStepName },
+          );
         }
 
         // Merge branch history entries after all branches complete (avoids concurrent mutation)
@@ -2297,7 +2447,9 @@ export function createFlowEngine(config: FlowEngineConfig) {
       return { id: executionId, flowName: row.flowName, status: FlowStatus.Running };
     } finally {
       heartbeatStopped = true;
+      stepCodeDone = true;
       clearInterval(heartbeatTimer);
+      clearInterval(cancelCheckTimer);
       // Abort any stray detached tasks once the step settles so they observe
       // the abort promptly. If already aborted (lease loss), this is a no-op.
       if (!stepAc.signal.aborted) stepAc.abort();
@@ -2769,9 +2921,8 @@ export function createFlowEngine(config: FlowEngineConfig) {
     claims.delete(executionId);
 
     // Synchronously abort the step's AbortController if it is running in THIS
-    // engine instance. Cross-process cancellations still converge via the next
-    // heartbeat (which fails because status is no longer 'running'); either way the
-    // step can no longer commit.
+    // engine instance. In another process the step's own check notices within
+    // `flowCancelCheckIntervalMs`; either way the step can no longer commit.
     const activeAc = activeStepAborts.get(executionId);
     if (activeAc && !activeAc.signal.aborted) {
       activeAc.abort(new FlowCancelledError(executionId));
@@ -2998,6 +3149,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
       });
       if (spineDispatch && row.currentStep) {
         scheduledRetries.set(executionId, {
+          token: claimScope.getStore()?.token,
           stepId: row.currentStep,
           notBefore: wakeAt.toISOString(),
         });
@@ -3123,6 +3275,14 @@ export function createFlowEngine(config: FlowEngineConfig) {
     error: unknown,
     leaseToken?: string,
   ): Promise<boolean> {
+    return whileInUse(executionId, () => markFailedFromRunnerInUse(executionId, error, leaseToken));
+  }
+
+  async function markFailedFromRunnerInUse(
+    executionId: string,
+    error: unknown,
+    leaseToken?: string,
+  ): Promise<boolean> {
     if (
       error instanceof LeaseLostError ||
       error instanceof FlowCancelledError ||
@@ -3134,6 +3294,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
       forgetClaim(executionId, leaseToken);
       return false;
     }
+    const { hint, tenantDb } = heldPlace(executionId, leaseToken);
     const finalized = await claimScope.run({ id: executionId, token: leaseToken }, async () => {
       try {
         const row = await loadRow(storeFor(executionId), executionId);
@@ -3158,14 +3319,14 @@ export function createFlowEngine(config: FlowEngineConfig) {
       }
     });
     if (!finalized) return false;
-    scheduledRetries.delete(executionId);
+    if (scheduledRetries.get(executionId)?.token === leaseToken) {
+      scheduledRetries.delete(executionId);
+    }
     await closeSpineState(executionId, 'failed');
     // The run never reached its sync: the hint this worker holds is dropped here.
-    const hint = claimedHints.get(executionId);
-    const tenantDb = executionStores.get(executionId);
     if (hint && tenantDb) {
       await dropSpineHint(tenantDb, hint.dispatchId);
-      claimedHints.delete(executionId);
+      forgetHint(executionId, hint);
     }
     if (audit) {
       await audit.record('flow.runner.finalized', {
@@ -3208,12 +3369,24 @@ export function createFlowEngine(config: FlowEngineConfig) {
           eq(flowExecutionsTable.status, FlowStatus.Running),
         ),
       );
-    const hint = claimedHints.get(executionId);
+    const hint = claims.get(executionId) === token ? claimedHints.get(executionId) : undefined;
     if (spineDispatch && hint) {
       await releaseSpineDispatch(spineDispatch.db, { dispatchId: hint.dispatchId, workerId });
     }
     forgetClaim(executionId, token);
     return getRowsAffected(result) > 0;
+  }
+
+  /** The hint and plane a claim of this engine holds, read while it still holds them. */
+  function heldPlace(executionId: string, token: string): HeldPlace {
+    return claims.get(executionId) === token
+      ? { hint: claimedHints.get(executionId), tenantDb: executionStores.get(executionId) }
+      : {};
+  }
+
+  /** Forgets a hint once it is dealt with, unless a later claim has put its own there. */
+  function forgetHint(executionId: string, hint: OpaqueDispatchRecord): void {
+    if (claimedHints.get(executionId) === hint) claimedHints.delete(executionId);
   }
 
   /** Drops this engine's local claim state for an execution it no longer owns. */
@@ -3263,7 +3436,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
       });
     }
     if (spineDispatch && updates.currentStep !== undefined) {
-      setBounded(lastWrittenStep, id, updates.currentStep);
+      setBounded(lastWrittenStep, id, { step: updates.currentStep, token: claim.token });
     }
     if (updates.leaseToken === null) dropLocalClaim(id, claim.token);
     return true;
@@ -3305,11 +3478,21 @@ export function createFlowEngine(config: FlowEngineConfig) {
     await withLocatedStore(executionId, async (store) => {
       if (store === spineDb) return;
       try {
-        await markExecutionStateTerminal(
-          store,
-          { executionId, status, nowIso: new Date().toISOString() },
-          durableSchema,
-        );
+        await store.transaction(async (tx) => {
+          // The flow row first, as an operator's retry takes them: once that retry has reset
+          // the row, the durable state is the retry's, and stays open.
+          const [row] = await tx
+            .select({ status: flowExecutionsTable.status })
+            .from(flowExecutionsTable)
+            .where(eq(flowExecutionsTable.id, executionId))
+            .for('update');
+          if (row && row.status !== status) return;
+          await markExecutionStateTerminal(
+            tx as unknown as PostgresJsDatabase,
+            { executionId, status, nowIso: new Date().toISOString() },
+            durableSchema,
+          );
+        });
       } catch (error) {
         logger?.warn('could not close the durable state of a finished execution', {
           executionId,
@@ -3363,14 +3546,13 @@ export function createFlowEngine(config: FlowEngineConfig) {
     executionId: string,
     result: FlowExecution,
     claimToken: string,
+    { hint, tenantDb }: HeldPlace,
   ): Promise<void> {
     if (!spineDispatch) return;
-    const hint = claimedHints.get(executionId);
-    const tenantDb = executionStores.get(executionId);
     if (!hint || !tenantDb) return;
     const nowIso = new Date().toISOString();
     const retry = scheduledRetries.get(executionId);
-    if (retry) {
+    if (retry?.token === claimToken) {
       try {
         const scheduled = await persistRetryScheduleOnDb(
           tenantDb,
@@ -3385,7 +3567,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
           durableSchema,
         );
         await dropSpineHint(tenantDb, hint.dispatchId);
-        claimedHints.delete(executionId);
+        forgetHint(executionId, hint);
         if (scheduled.kind !== 'committed' || !scheduled.outbox) return;
         await publishOutboxToSpine(
           tenantDb,
@@ -3410,12 +3592,13 @@ export function createFlowEngine(config: FlowEngineConfig) {
         }
         return;
       } finally {
-        scheduledRetries.delete(executionId);
+        if (scheduledRetries.get(executionId) === retry) scheduledRetries.delete(executionId);
       }
     }
     let nextStepValue: string | null | undefined;
-    if (lastWrittenStep.has(executionId)) {
-      nextStepValue = lastWrittenStep.get(executionId);
+    const written = lastWrittenStep.get(executionId);
+    if (written?.token === claimToken) {
+      nextStepValue = written.step;
       lastWrittenStep.delete(executionId);
     } else {
       const flowRow = (
@@ -3432,33 +3615,43 @@ export function createFlowEngine(config: FlowEngineConfig) {
       result.status === FlowStatus.Completed ||
       result.status === FlowStatus.Failed ||
       result.status === FlowStatus.Cancelled;
-    const cas = await casAdvanceExecutionWithState(
-      tenantDb,
-      {
-        executionId,
-        expectedRevision: hint.expectedRevision,
-        nextStatus: terminal
-          ? result.status === FlowStatus.Completed
-            ? 'succeeded'
-            : result.status === FlowStatus.Cancelled
-              ? 'cancelled'
-              : 'failed'
-          : 'running',
-        nextStepId,
-        terminal,
-        nowIso,
-        sideEffectKey: `${executionId}:${hint.stepId}:${hint.expectedRevision}`,
-        sideEffectLabel: `${executionId}:${hint.stepId}`,
-      },
-      durableSchema,
-    );
+    const advance = (store: PostgresJsDatabase) =>
+      casAdvanceExecutionWithState(
+        store,
+        {
+          executionId,
+          expectedRevision: hint.expectedRevision,
+          nextStatus: terminal
+            ? result.status === FlowStatus.Completed
+              ? 'succeeded'
+              : result.status === FlowStatus.Cancelled
+                ? 'cancelled'
+                : 'failed'
+            : 'running',
+          nextStepId,
+          terminal,
+          nowIso,
+          sideEffectKey: `${executionId}:${hint.stepId}:${hint.expectedRevision}`,
+          sideEffectLabel: `${executionId}:${hint.stepId}`,
+        },
+        durableSchema,
+      );
+    let outbox: DispatchOutboxRow | undefined;
+    if (terminal || !nextStepValue) {
+      await advance(tenantDb);
+    } else {
+      // Together: a worker that died between them would leave a revision no hint names, and
+      // the outbox pump nothing to publish, so no worker would claim the execution again.
+      outbox = await tenantDb.transaction(async (txn) => {
+        const tx = txn as unknown as PostgresJsDatabase;
+        const cas = await advance(tx);
+        if (cas.status !== 'ok') return undefined;
+        return insertDispatchOutbox(tx, cas.execution, nextStepValue, nowIso, durableSchema);
+      });
+    }
     await dropSpineHint(tenantDb, hint.dispatchId);
-    claimedHints.delete(executionId);
-    if (cas.status !== 'ok' || terminal) return;
-    const advanced = cas.execution;
-    if (advanced.terminal || !nextStepValue) return;
-    const nextStep = nextStepValue;
-    const outbox = await insertDispatchOutbox(tenantDb, advanced, nextStep, nowIso, durableSchema);
+    forgetHint(executionId, hint);
+    if (!outbox) return;
     // The worker that ran this step drains the next one without claiming again, so the hint
     // for it is born under this worker's lease; a worker that dies mid-drain lets it lapse
     // and another claims it. Keeping the hint lets the next sync advance the durable state.
@@ -3466,7 +3659,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
       tenantDb,
       spineDispatch.db,
       outbox,
-      `disp:${executionId}:${advanced.revision}`,
+      `disp:${executionId}:${outbox.expectedRevision}`,
       nowIso,
       durableSchema,
       { workerId, leaseExpiresAt: new Date(Date.now() + leaseDurationMs).toISOString() },

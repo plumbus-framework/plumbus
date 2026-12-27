@@ -376,6 +376,11 @@ export interface WorkerPoolConfig {
   flowLeaseDurationMs?: number;
   /** Heartbeat interval in milliseconds for extending flow leases. Default: leaseDurationMs / 3. */
   flowHeartbeatIntervalMs?: number;
+  /**
+   * How often a running flow step looks whether its execution was cancelled (or taken over) by
+   * another process, in milliseconds. Default: 5000; `0` leaves it to the heartbeat alone.
+   */
+  flowCancelCheckIntervalMs?: number;
   /** Max executions each runner slot claims, one after another, before it waits for the next poll. Default: 50. */
   flowClaimBatchSize?: number;
   /**
@@ -682,21 +687,21 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
    * A miss throws rather than falling back to the pool's own database.
    */
   const resolvedDataPlanes = new Map<string, PostgresJsDatabase>();
-  const resolvedCoreSchemas = new Map<string, string>();
+  /**
+   * The schema every plane's durable tables live in: the engine writes them under it, so
+   * everything else that touches them must use it too. Not a plane handle's `coreSchema`, which
+   * names the tenant's own entity tables and may be `public`.
+   */
+  const durableSchema = frameworkSchema ?? resolveFrameworkSchema() ?? FRAMEWORK_SCHEMA;
   /** Ref-count of active unit-of-work leases per tenant so closed DB handles are evicted when idle. */
   const activeUnitPlaneCounts = new Map<string, number>();
   /** Bounded set of tenant refs observed when the host did not provide `listTenantRefs`. */
   const observedTenantRefs = new Set<string>();
   const MAX_OBSERVED_TENANTS = 10_000;
 
-  function retainResolvedPlane(
-    tenantRef: string,
-    planeDb: PostgresJsDatabase,
-    coreSchema: string,
-  ): () => void {
+  function retainResolvedPlane(tenantRef: string, planeDb: PostgresJsDatabase): () => void {
     activeUnitPlaneCounts.set(tenantRef, (activeUnitPlaneCounts.get(tenantRef) ?? 0) + 1);
     resolvedDataPlanes.set(tenantRef, planeDb);
-    resolvedCoreSchemas.set(tenantRef, coreSchema);
     if (!poolConfig.listTenantRefs) {
       if (observedTenantRefs.size >= MAX_OBSERVED_TENANTS && !observedTenantRefs.has(tenantRef)) {
         const oldest = observedTenantRefs.values().next().value;
@@ -712,7 +717,6 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
       if (next <= 0) {
         activeUnitPlaneCounts.delete(tenantRef);
         resolvedDataPlanes.delete(tenantRef);
-        resolvedCoreSchemas.delete(tenantRef);
       } else {
         activeUnitPlaneCounts.set(tenantRef, next);
       }
@@ -742,16 +746,12 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
       throw untenantedWorkError();
     }
     if (existingLease && existingLease.handle.tenantRef === tenantRef) {
-      const releaseRef = retainResolvedPlane(
-        tenantRef,
-        existingLease.handle.db,
-        existingLease.handle.coreSchema,
-      );
+      const releaseRef = retainResolvedPlane(tenantRef, existingLease.handle.db);
       leases.push({ handle: existingLease.handle, release: releaseRef });
       return existingLease.handle.db;
     }
     const lease = await acquireDataPlane(dataPlaneResolver, tenantRef, { purpose: 'background' });
-    const releaseRef = retainResolvedPlane(tenantRef, lease.handle.db, lease.handle.coreSchema);
+    const releaseRef = retainResolvedPlane(tenantRef, lease.handle.db);
     leases.push({
       handle: lease.handle,
       release() {
@@ -893,6 +893,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
     workerId: generateWorkerId(),
     flowLeaseDurationMs: poolConfig.flowLeaseDurationMs,
     flowHeartbeatIntervalMs: poolConfig.flowHeartbeatIntervalMs,
+    flowCancelCheckIntervalMs: poolConfig.flowCancelCheckIntervalMs,
     flowClaimBatchSize: poolConfig.flowClaimBatchSize,
     stepHistoryLimit:
       poolConfig.flowStepHistoryLimit ?? poolConfig.config.workers?.flowStepHistoryLimit,
@@ -941,7 +942,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
           // tenant's durable tables with it when it writes dispatch acceptance and outbox
           // rows. Without it the engine falls back to the compiled-in default, which drifts
           // from a host that provisioned its planes under another schema name.
-          coreSchema: frameworkSchema ?? resolveFrameworkSchema() ?? FRAMEWORK_SCHEMA,
+          coreSchema: durableSchema,
         }
       : undefined,
     compiledRegistry: resolveCompiledFlowRegistry({
@@ -1289,7 +1290,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
     try {
       const result = await pruneFrameworkTables(db, {
         ...options,
-        coreSchema: frameworkSchema ?? resolveFrameworkSchema() ?? FRAMEWORK_SCHEMA,
+        coreSchema: durableSchema,
         ...spine,
       });
       reportRetention('pool', result);
@@ -1319,7 +1320,9 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
           (handle) =>
             pruneFrameworkTables(handle.db, {
               ...options,
-              coreSchema: handle.coreSchema,
+              coreSchema: durableSchema,
+              // Approvals are wherever the host put its approval store: look in both.
+              approvalsSchema: [durableSchema, handle.coreSchema],
               spineDb: db,
             }),
           { purpose: 'background' },
@@ -1692,9 +1695,6 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
           })
         : undefined;
     if (poolConfig.entities && eventRegistry) {
-      const tenantRef = resolveTenantRef(systemAuth);
-      const durableSchema =
-        (tenantRef ? resolvedCoreSchemas.get(tenantRef) : undefined) ?? FRAMEWORK_SCHEMA;
       return createExecutionContext(
         wireContextDependencies(
           {

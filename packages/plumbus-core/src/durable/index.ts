@@ -81,6 +81,7 @@ export {
   claimSpineDispatch,
   deadLetterSpineDispatch,
   extendSpineDispatchLease,
+  retakeSpineDispatchLease,
   findSpineDispatchTenantRoute,
   releaseSpineDispatch,
   spineRowFromSql,

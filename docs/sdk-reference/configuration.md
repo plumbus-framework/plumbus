@@ -777,6 +777,7 @@ interface WorkerPoolConfig {
   enableFlowRunner?: boolean;         // Default: true
   flowLeaseDurationMs?: number;       // Default: 300000 (5 min)
   flowHeartbeatIntervalMs?: number;   // Default: flowLeaseDurationMs / 3
+  flowCancelCheckIntervalMs?: number; // Default: 5000 (core 0.9.0-beta.33); 0 = off
   flowClaimBatchSize?: number;        // Default: 50 (claims per runner slot before the next poll)
   flowConcurrency?: number;           // Default: config.workers.flowConcurrency, else 1
   flowStopTimeoutMs?: number;         // 0.8.9+: max ms to wait for in-flight flow steps during stop() (default: queue.shutdownTimeoutMs or 10000); steps still running are then abandoned and fenced (see workers-and-queues.md#worker-shutdown-and-abandoned-flow-steps)
@@ -795,6 +796,7 @@ The flow runner uses lease-based row claiming (`FOR UPDATE SKIP LOCKED`) so mult
 
 - **`flowLeaseDurationMs`** (default `300_000` = 5 min) — Upper bound on how long a worker can hold a claim without heartbeating. If a worker crashes, another worker can reclaim the row after this window elapses. Raise it if you run steps longer than the heartbeat interval can reliably cover (e.g. suspended VMs, long GC pauses); lower it to reduce crash-recovery latency.
 - **`flowHeartbeatIntervalMs`** (default `flowLeaseDurationMs / 3`) — How often a running worker automatically extends its lease. The 3× safety margin tolerates two missed ticks before the lease is considered expired.
+- **`flowCancelCheckIntervalMs`** (default `5000`; core 0.9.0-beta.33) — How often a running step looks whether another process cancelled its execution or took it over: one primary-key read, no write. It bounds how long a cancelled step keeps calling a model. `0` turns it off; the next heartbeat notices then.
 - **`flowClaimBatchSize`** (default `50`) — How many executions one runner slot claims, one after another, before it waits for the next poll. Each claim locks a single execution right before it runs, so nothing waits behind a slow step under a lease.
 - **`flowConcurrency`** (default `1`; core 0.9.0-beta.11+) — How many flow executions one worker pool runs at the same time. Set it in `config/app.config.ts` as `workers.flowConcurrency`, with `PLUMBUS_FLOW_CONCURRENCY`, or as the `createWorkerPool({ flowConcurrency })` option (the pool option wins, then the environment, then the file). A whole number from 1 to 256; anything else fails startup. See [Flow runner concurrency](#flow-runner-concurrency).
 - **Mixed releases** — A worker that claims an execution it cannot run with its own definitions releases it for another worker instead of failing it, and counts `plumbus_flow_definition_unavailable_total` (see `onFlowDefinitionUnavailable` below).

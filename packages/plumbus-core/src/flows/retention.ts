@@ -8,7 +8,8 @@
 //   • `failed` flow executions and their `flow_dead_letter` rows (operator retry and replay);
 //     the durable state of failed executions (an in-place retry reopens it).
 //   • anything with a deferred start still pending (`flow_start_intents`).
-//   • a flow row whose tenant durable state is not terminal yet.
+//   • a flow row whose tenant durable state is not terminal yet, and finished durable state
+//     whose flow row is not finished (an operator's retry reopens it).
 //   • unacknowledged or unpublished `dispatch_outbox` rows, and spine hints that are not
 //     acknowledged (`ready`, `leased`, `retry-scheduled`, `dead-lettered`).
 //   • the newest spine hint of each execution, unless the execution's tenant state was
@@ -213,6 +214,12 @@ export interface PruneFrameworkTablesOptions extends FrameworkRetentionOptions {
   /** The plane's framework schema for the durable tables (default `core_plumbus`). */
   coreSchema?: string;
   /**
+   * Where this database's approval tables live, when not (only) in `coreSchema`: a host may
+   * give its approval store another schema than the one the flow engine writes durable state
+   * under. Each schema named here that holds them is pruned. Default: `coreSchema`.
+   */
+  approvalsSchema?: string | readonly string[];
+  /**
    * The spine's connection under tenant data planes: the acknowledged hints of executions
    * whose durable state is pruned here are deleted there too.
    */
@@ -324,7 +331,7 @@ export async function pruneFrameworkTables(
   db: PostgresJsDatabase,
   options: PruneFrameworkTablesOptions = {},
 ): Promise<FrameworkRetentionResult> {
-  const { coreSchema = FRAMEWORK_SCHEMA, spineDb, ...rest } = options;
+  const { coreSchema = FRAMEWORK_SCHEMA, approvalsSchema = coreSchema, spineDb, ...rest } = options;
   const resolved = resolveFrameworkRetentionOptions(rest) as ResolvedFrameworkRetentionOptions;
   const limit = resolved.batchSize;
   const executionState = qualifyTable(coreSchema, 'execution_state');
@@ -333,9 +340,12 @@ export async function pruneFrameworkTables(
   const terminalState = qualifyTable(coreSchema, 'terminal_state');
   const dispatchOutbox = qualifyTable(coreSchema, 'dispatch_outbox');
   const sideEffectLog = qualifyTable(coreSchema, 'side_effect_log');
-  const approvalRequest = qualifyTable(coreSchema, 'approval_request');
-  const approvalDecision = qualifyTable(coreSchema, 'approval_decision');
-  const humanTask = qualifyTable(coreSchema, 'human_task');
+  const approvalSchemas = typeof approvalsSchema === 'string' ? [approvalsSchema] : approvalsSchema;
+  const approvalTables = [...new Set(approvalSchemas)].map((schema) => ({
+    approvalRequest: qualifyTable(schema, 'approval_request'),
+    approvalDecision: qualifyTable(schema, 'approval_decision'),
+    humanTask: qualifyTable(schema, 'human_task'),
+  }));
   const candidateObjects: string[] = [
     'flow_executions',
     'flow_start_intents',
@@ -352,7 +362,7 @@ export async function pruneFrameworkTables(
     candidateObjects.push('flow_dead_letter');
   }
   if (resolved.approvals) {
-    candidateObjects.push(approvalRequest, approvalDecision, humanTask);
+    for (const tables of approvalTables) candidateObjects.push(...Object.values(tables));
   }
   if (resolved.eventOutbox) {
     candidateObjects.push(CLASS_TABLES.eventOutbox.table, ...CLASS_TABLES.eventOutbox.indexes);
@@ -395,6 +405,13 @@ export async function pruneFrameworkTables(
   // 1. Tenant durable state of executions that succeeded or were cancelled, first: the flow
   //    rows below are kept while their durable state is not terminal.
   if (has(executionState)) {
+    // Not while the flow row says anything else: an operator's retry of it reopens this state.
+    const flowRowGuard = has('flow_executions')
+      ? sql`AND NOT EXISTS (
+          SELECT 1 FROM flow_executions f
+          WHERE f.id = ${flowIdOf(executionState)} AND f.status NOT IN ${FLOW_PRUNABLE}
+        )`
+      : sql``;
     const children: SQL[] = [];
     for (const table of [stepExecution, waitState, terminalState, dispatchOutbox]) {
       if (has(table)) {
@@ -412,6 +429,7 @@ export async function pruneFrameworkTables(
               WHERE terminal = true
                 AND status IN ${DURABLE_PRUNABLE}
                 AND updated_at < ${cutoff}::timestamptz
+                ${flowRowGuard}
               ORDER BY updated_at
               LIMIT ${limit}
               FOR UPDATE SKIP LOCKED
@@ -553,12 +571,12 @@ export async function pruneFrameworkTables(
     dispatchOutbox,
     spineDb,
   });
-  await pruneApprovalTables(db, resolved, result, note, dbNowMs, present, {
-    approvalRequest,
-    approvalDecision,
-    humanTask,
-    executionState,
-  });
+  for (const tables of approvalTables) {
+    await pruneApprovalTables(db, resolved, result, note, dbNowMs, present, {
+      ...tables,
+      executionState,
+    });
+  }
   return result;
 }
 
@@ -579,6 +597,12 @@ const CLASS_TABLES: Record<IndexedRetentionClass, { table: string; indexes: stri
 const UUID_TEXT = sql.raw(
   `'^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$'`,
 );
+
+/** A durable row's execution as a flow row's id: compared as `uuid`, so by its primary key. */
+const flowIdOf = (executionState: string): SQL => {
+  const id = sql.raw(`${executionState}.execution_id`);
+  return sql`(CASE WHEN ${id} ~ ${UUID_TEXT} THEN ${id}::uuid END)`;
+};
 
 /** The event and job classes that are on, on one database. */
 async function pruneEventAndJobTables(
@@ -776,46 +800,8 @@ async function pruneFailedFlowTables(
   result.failedDurableExecutions = 0;
   result.flowDeadLetters = 0;
 
-  if (has(tables.executionState)) {
-    const children: SQL[] = [];
-    for (const table of [
-      tables.stepExecution,
-      tables.waitState,
-      tables.terminalState,
-      tables.dispatchOutbox,
-    ]) {
-      if (has(table)) {
-        children.push(
-          sql`${sql.raw(`pruned_failed_${children.length}`)} AS (DELETE FROM ${sql.raw(table)} WHERE execution_id IN (SELECT execution_id FROM doomed))`,
-        );
-      }
-    }
-    result.failedDurableExecutions = note(
-      await inBatches(resolved, async () => {
-        const rows = asRows(
-          await db.execute(sql`
-            WITH doomed AS (
-              SELECT execution_id, tenant_ref FROM ${sql.raw(tables.executionState)}
-              WHERE terminal = true
-                AND status = ${DURABLE_FAILED}
-                AND updated_at < ${cutoff}::timestamptz
-              ORDER BY updated_at
-              LIMIT ${limit}
-              FOR UPDATE SKIP LOCKED
-            )${children.length > 0 ? sql`, ${sql.join(children, sql`, `)}` : sql``}
-            DELETE FROM ${sql.raw(tables.executionState)}
-            WHERE execution_id IN (SELECT execution_id FROM doomed)
-            RETURNING execution_id, tenant_ref
-          `),
-        );
-        if (tables.spineDb && rows.length > 0) {
-          result.spineHints += await deleteHintsOf(tables.spineDb, rows);
-        }
-        return rows.length;
-      }),
-    );
-  }
-
+  // The flow rows first: a retry resets the row it finds `failed`, so whichever commits second
+  // sees the other (the retry is refused, or the row is no longer `failed` here).
   if (has('flow_executions')) {
     const guards: SQL[] = [];
     if (has('flow_start_intents')) {
@@ -849,6 +835,54 @@ async function pruneFailedFlowTables(
             `),
           ).length,
       ),
+    );
+  }
+
+  // Then the durable state no flow row can need any more. Deleted first, a retry committed in
+  // between would find no state to reopen, publish no hint, and its run would never be claimed.
+  if (has(tables.executionState)) {
+    const flowRowGuard = has('flow_executions')
+      ? sql`AND NOT EXISTS (
+          SELECT 1 FROM flow_executions f WHERE f.id = ${flowIdOf(tables.executionState)}
+        )`
+      : sql``;
+    const children: SQL[] = [];
+    for (const table of [
+      tables.stepExecution,
+      tables.waitState,
+      tables.terminalState,
+      tables.dispatchOutbox,
+    ]) {
+      if (has(table)) {
+        children.push(
+          sql`${sql.raw(`pruned_failed_${children.length}`)} AS (DELETE FROM ${sql.raw(table)} WHERE execution_id IN (SELECT execution_id FROM doomed))`,
+        );
+      }
+    }
+    result.failedDurableExecutions = note(
+      await inBatches(resolved, async () => {
+        const rows = asRows(
+          await db.execute(sql`
+            WITH doomed AS (
+              SELECT execution_id, tenant_ref FROM ${sql.raw(tables.executionState)}
+              WHERE terminal = true
+                AND status = ${DURABLE_FAILED}
+                AND updated_at < ${cutoff}::timestamptz
+                ${flowRowGuard}
+              ORDER BY updated_at
+              LIMIT ${limit}
+              FOR UPDATE SKIP LOCKED
+            )${children.length > 0 ? sql`, ${sql.join(children, sql`, `)}` : sql``}
+            DELETE FROM ${sql.raw(tables.executionState)}
+            WHERE execution_id IN (SELECT execution_id FROM doomed)
+            RETURNING execution_id, tenant_ref
+          `),
+        );
+        if (tables.spineDb && rows.length > 0) {
+          result.spineHints += await deleteHintsOf(tables.spineDb, rows);
+        }
+        return rows.length;
+      }),
     );
   }
 
@@ -902,8 +936,9 @@ async function pruneApprovalTables(
   const limit = resolved.batchSize;
   const cutoff = isoCutoffFromNow(dbNowMs, approvals.keepDays);
   const has = (name: string): boolean => present.has(name);
-  result.approvalRequests = 0;
-  result.humanTasks = 0;
+  const tasksBefore = result.humanTasks ?? 0;
+  result.approvalRequests ??= 0;
+  result.humanTasks = tasksBefore;
 
   let cascadedTasks = 0;
   if (has(tables.approvalRequest)) {
@@ -935,7 +970,7 @@ async function pruneApprovalTables(
     const taskCountExpr = has(tables.humanTask)
       ? sql`(SELECT count(*)::int FROM pruned_tasks)`
       : sql`0::int`;
-    result.approvalRequests = note(
+    result.approvalRequests += note(
       await inBatches(resolved, async () => {
         const rows = asRows(
           await db.execute(sql`
@@ -975,6 +1010,7 @@ async function pruneApprovalTables(
         ))`
       : sql``;
     result.humanTasks =
+      tasksBefore +
       cascadedTasks +
       note(
         await inBatches(

@@ -19,6 +19,7 @@ import { ConsumerRegistry, createInMemoryQueue } from '../../events/index.js';
 import { createSingleDataPlaneResolver } from '../../tenancy/index.js';
 import type { PlumbusConfig } from '../../types/config.js';
 import { createWorkerPool } from '../../worker/index.js';
+import { retryDeadLetteredFlow } from '../dead-letter.js';
 import { createFlowEngine } from '../engine.js';
 import { FlowRegistry } from '../registry.js';
 import {
@@ -388,6 +389,94 @@ describe('framework retention', () => {
     });
   }, 30_000);
 
+  it('prunes a plane whose handle keeps its entity tables in another schema than the durable ones', async () => {
+    await withHarness(async (harness) => {
+      const { tenantDb, spineDb } = harness;
+      await applyDdl(spineDb, flowExecutionsDdl());
+      const finished = await flowRow(tenantDb, 'completed', OLD);
+      await durableState(tenantDb, finished, 'succeeded', true, OLD);
+      const recent = await flowRow(tenantDb, 'completed', RECENT);
+      await durableState(tenantDb, recent, 'succeeded', true, RECENT);
+      // Its row stays while its durable state is still open.
+      const open = await flowRow(tenantDb, 'completed', OLD);
+      await durableState(tenantDb, open, 'running', false, OLD);
+      await hint(spineDb, finished, 1, 'acknowledged', OLD);
+      // One settled approval in each schema a host may have built its store on.
+      for (const schema of ['public', harness.coreSchema]) {
+        await applyDdl(tenantDb, tenantApprovalDdl(schema));
+        await tenantDb.execute(sql`
+          INSERT INTO ${sql.identifier(schema)}.approval_request (
+            approval_request_id, capability_id, definition_version, input_digest,
+            risk_class, review_reason, state, tenant_id, created_at, expires_at, updated_at
+          ) VALUES
+            ('old', 'cap.a', '1', 'd1', 'high', 'policy', 'rejected', 'tenant-a', ${OLD}, ${OLD}, ${OLD}),
+            ('pending', 'cap.a', '1', 'd2', 'high', 'policy', 'pending', 'tenant-a', ${OLD}, ${OLD}, ${OLD})
+        `);
+      }
+
+      const pool = createWorkerPool({
+        config: { environment: 'test', database: harness.admin } as PlumbusConfig,
+        db: spineDb,
+        flows: new FlowRegistry(),
+        consumers: new ConsumerRegistry(),
+        queue: createInMemoryQueue(),
+        audit: { record: async () => {} },
+        dataPlaneResolver: createSingleDataPlaneResolver(tenantDb, { coreSchema: 'public' }),
+        listTenantRefs: () => ['tenant-a'],
+        frameworkSchema: harness.coreSchema,
+        enableScheduler: false,
+        enableDispatcher: false,
+        enableEventWorker: false,
+        flowPollIntervalMs: 1000,
+        frameworkRetention: { keepDays: 30, intervalMs: 50, approvals: true },
+        logger: { debug() {}, info() {}, warn() {}, error() {} },
+        stepDeps: {
+          async executeCapability() {
+            return { success: true, data: {} };
+          },
+          evaluateCondition: () => true,
+        },
+      });
+      await pool.start();
+      try {
+        await expect
+          .poll(
+            async () => ({
+              flows: await ids(tenantDb, sql`SELECT id::text AS id FROM flow_executions`),
+              durable: await ids(
+                tenantDb,
+                sql`SELECT execution_id AS id FROM core_plumbus.execution_state`,
+              ),
+              steps: await ids(
+                tenantDb,
+                sql`SELECT execution_id AS id FROM core_plumbus.step_execution`,
+              ),
+              hints: await ids(spineDb, sql`SELECT dispatch_id AS id FROM opaque_dispatch`),
+              publicApprovals: await ids(
+                tenantDb,
+                sql`SELECT approval_request_id AS id FROM public.approval_request`,
+              ),
+              coreApprovals: await ids(
+                tenantDb,
+                sql`SELECT approval_request_id AS id FROM core_plumbus.approval_request`,
+              ),
+            }),
+            { timeout: 10_000, interval: 50 },
+          )
+          .toEqual({
+            flows: [open, recent].sort(),
+            durable: [open, recent].sort(),
+            steps: [open, recent].sort(),
+            hints: [],
+            publicApprovals: ['pending'],
+            coreApprovals: ['pending'],
+          });
+      } finally {
+        await pool.stop();
+      }
+    });
+  }, 30_000);
+
   it('prunes old failed flows, dead letters, and settled approvals when enabled', async () => {
     await withHarness(async ({ tenantDb, spineDb, coreSchema }) => {
       await applyDdl(tenantDb, tenantApprovalDdl(coreSchema));
@@ -468,6 +557,84 @@ describe('framework retention', () => {
       expect(
         await ids(tenantDb, sql`SELECT human_task_id AS id FROM core_plumbus.human_task`),
       ).toEqual(['task-open', 'task-open-linked']);
+    });
+  });
+
+  it('never strands a failed run an operator retries while it is being pruned', async () => {
+    await withHarness(async ({ tenantDb, spineDb, coreSchema }) => {
+      const outcomes: string[] = [];
+      // One failed run per pass, retried just before the pass's nth statement, for every n.
+      for (let at = 1, fired = true; fired; at += 1) {
+        const id = await flowRow(tenantDb, 'failed', OLD);
+        await durableState(tenantDb, id, 'failed', true, OLD);
+        await tenantDb.execute(sql`
+          INSERT INTO flow_dead_letter (execution_id, flow_name, input, last_error, failed_at)
+          VALUES (${id}, 'probe', '{}'::jsonb, 'err', ${OLD})
+        `);
+        fired = false;
+        let statements = 0;
+        let retried = false;
+        const interrupted = new Proxy(tenantDb, {
+          get(target, key) {
+            const value = Reflect.get(target, key, target) as unknown;
+            if (key !== 'execute') return typeof value === 'function' ? value.bind(target) : value;
+            return async (query: Parameters<typeof tenantDb.execute>[0]) => {
+              statements += 1;
+              if (statements === at) {
+                fired = true;
+                retried = await retryDeadLetteredFlow(
+                  tenantDb,
+                  id,
+                  { actor: 'ops' },
+                  { spineDb, coreSchema },
+                ).then(
+                  (result) => {
+                    expect(result.republished).toBe(true);
+                    return true;
+                  },
+                  () => false,
+                );
+              }
+              return target.execute(query);
+            };
+          },
+        });
+        await pruneFrameworkTables(interrupted, { spineDb, failedFlows: { keepDays: 30 } });
+        const left = {
+          flow: await ids(
+            tenantDb,
+            sql`SELECT status AS id FROM flow_executions WHERE id = ${id}::uuid`,
+          ),
+          durable: await ids(
+            tenantDb,
+            sql`SELECT status AS id FROM core_plumbus.execution_state WHERE execution_id = ${id}`,
+          ),
+        };
+        // Retried: it is runnable, with the state its hint points at. Refused: all gone.
+        expect({ at, ...left }).toEqual(
+          retried ? { at, flow: ['created'], durable: ['created'] } : { at, flow: [], durable: [] },
+        );
+        outcomes.push(retried ? 'retried' : 'pruned');
+        await tenantDb.execute(
+          sql`TRUNCATE flow_executions, flow_dead_letter, core_plumbus.execution_state CASCADE`,
+        );
+      }
+      expect(new Set(outcomes)).toEqual(new Set(['retried', 'pruned']));
+      expect(outcomes.length).toBeGreaterThan(5);
+    });
+  }, 30_000);
+
+  it('keeps finished durable state whose flow row is not finished', async () => {
+    await withHarness(async ({ tenantDb, spineDb }) => {
+      const failed = await flowRow(tenantDb, 'failed', OLD);
+      await durableState(tenantDb, failed, 'cancelled', true, OLD);
+      const gone = '00000000-0000-4000-8000-000000000001';
+      await durableState(tenantDb, gone, 'succeeded', true, OLD);
+      await durableState(tenantDb, 'not-a-uuid', 'succeeded', true, OLD);
+      await pruneFrameworkTables(tenantDb, { spineDb });
+      expect(
+        await ids(tenantDb, sql`SELECT execution_id AS id FROM core_plumbus.execution_state`),
+      ).toEqual([failed]);
     });
   });
 

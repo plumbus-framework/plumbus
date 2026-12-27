@@ -1069,6 +1069,19 @@ describe('FlowEngine — cooperative cancellation (ctx.signal)', () => {
     expect((stepSignalReason as Error | undefined)?.name).toBe('FlowCancelledError');
   });
 
+  it('refuses a cancel check interval that is not a whole number of milliseconds', () => {
+    for (const flowCancelCheckIntervalMs of [-1, 1.5, Number.NaN]) {
+      expect(() =>
+        createFlowEngine({
+          db: mockDb(),
+          registry: new FlowRegistry(),
+          stepDeps: makeStepDeps(),
+          flowCancelCheckIntervalMs,
+        }),
+      ).toThrow(/flowCancelCheckIntervalMs/);
+    }
+  });
+
   it('heartbeat-driven lease loss aborts ctx.signal with LeaseLostError', async () => {
     const registry = new FlowRegistry();
     registry.register(makeTestFlow());
