@@ -12,12 +12,15 @@ import { z } from 'zod';
 import {
   generateCapabilityTypes,
   generateClientModule,
+  generateHooksModule,
   generateSplitClientFiles,
+  generateSplitHooksFiles,
   generateTypedClient,
   uploadFieldOf,
 } from '../client-generator.js';
 
 const tsc = join(dirname(fileURLToPath(import.meta.url)), '../../../node_modules/.bin/tsc');
+const reactTypes = join(dirname(tsc), '../@types/react/index.d.ts');
 const dirs: string[] = [];
 afterAll(() => {
   for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
@@ -48,6 +51,7 @@ async function capabilities(): Promise<CapabilityContract[]> {
       ...base,
       name: 'readReceipt',
       kind: 'query',
+      api: { method: 'POST' },
       input: z.object({
         invoiceId: z.string(),
         file: streamedUploadInput({ maxBytes: 1024, contentTypes: ['application/pdf'] }) as never,
@@ -78,6 +82,7 @@ function compile(files: Record<string, string>): void {
     ...files,
     'lib/auth.ts':
       'export function csrfHeaders(_method: string): Record<string, string> { return {}; }\n',
+    'lib/toast.ts': 'export const toast = { error(_message: string): void {} };\n',
     'tsconfig.json': JSON.stringify({
       compilerOptions: {
         target: 'ES2022',
@@ -90,8 +95,9 @@ function compile(files: Record<string, string>): void {
         noEmit: true,
         skipLibCheck: true,
         types: [],
+        paths: { react: [reactTypes], sonner: ['./lib/toast.ts'] },
       },
-      include: ['lib/**/*.ts'],
+      include: ['lib/**/*.ts', 'hooks/**/*.ts'],
     }),
   };
   for (const [path, content] of Object.entries(all)) {
@@ -146,5 +152,31 @@ describe('generated client for uploads', () => {
     expect(content('uploadReceipt')?.match(/forgetSharedQueries\(\)/g)).toHaveLength(2);
     expect(content('readReceipt')).not.toContain('forgetSharedQueries');
     compile({ 'lib/client.ts': generateClientModule(await capabilities(), [], config) });
+  }, 60_000);
+
+  it('compiles the hooks strictly, in both layouts; an upload query is sent by its caller', async () => {
+    const config = { authModuleImport: './auth' };
+    const all = await capabilities();
+    const hooks = generateSplitHooksFiles(all, config);
+    compile(
+      Object.fromEntries(
+        [...generateSplitClientFiles(all, [], config), ...hooks].map((f) => [f.path, f.content]),
+      ),
+    );
+    const upload = hooks.find((file) => file.path === 'hooks/generated/useReadReceipt.ts');
+    expect(upload?.content).toContain('mutate');
+    expect(upload?.content).not.toContain('useEffect');
+    compile({
+      'lib/client.ts': generateClientModule(all, [], config),
+      'hooks/hooks.ts': generateHooksModule(all, config),
+    });
+  }, 60_000);
+
+  it('compiles a capability that is called like a sharing helper', async () => {
+    const [, , , query] = await capabilities();
+    if (!query) throw new Error('missing');
+    const named = ['sharedQuery', 'forgetSharedQueries'].map((name) => ({ ...query, name }));
+    const files = generateSplitClientFiles(named, [], { authModuleImport: './auth' });
+    compile(Object.fromEntries(files.map((file) => [file.path, file.content])));
   }, 60_000);
 });

@@ -2,8 +2,8 @@
 // Generates typed fetch-based API clients, React hooks, and flow trigger functions
 // from capability contracts and flow definitions.
 
-import { zod3Def } from './zod3-def.js';
 import { capabilityHttpMethod, isApiExposed, type CapabilityContract } from '@plumbus/core';
+import { zod3Def } from './zod3-def.js';
 
 /** Fetch/hook wrappers target HTTP routes. Operator-only capabilities are not `exposeAs: ['api']`. */
 function httpApiCapabilities(capabilities: CapabilityContract[]): CapabilityContract[] {
@@ -761,9 +761,14 @@ export function generateMutationHook(
 }`;
 }
 
+/** A query runs when its component mounts, unless it needs a file: then the caller sends it. */
+function runsOnMount(cap: CapabilityContract): boolean {
+  return cap.kind === 'query' && uploadFieldOf(cap) === undefined;
+}
+
 /** Generate the appropriate hook based on capability kind */
 export function generateReactHook(cap: CapabilityContract, config?: ClientGeneratorConfig): string {
-  return cap.kind === 'query' ? generateQueryHook(cap, config) : generateMutationHook(cap, config);
+  return runsOnMount(cap) ? generateQueryHook(cap, config) : generateMutationHook(cap, config);
 }
 
 // ── Flow Trigger Generator ──
@@ -1006,15 +1011,17 @@ export function generateSplitClientFiles(
     const fnName = capabilityClientFnName(cap);
     const code = generateTypedClient(cap, config);
     // Only the helpers the function calls: a streamed answer never unwraps an envelope, and an
-    // unused import fails a consumer compiled with `noUnusedLocals`.
+    // unused import fails a consumer compiled with `noUnusedLocals`. Its own name is not a call: a
+    // capability may be called like a helper.
+    const declaration = `function ${fnName}(`;
+    const body = code.slice(code.indexOf(declaration) + declaration.length);
     const runtimeImports = [
       'clientFetchInit',
       'plumbusRequestIdOf',
       'unwrapEnvelope',
       'withIdempotencyKey',
-      'sharedQuery',
-      'forgetSharedQueries',
-    ].filter((name) => new RegExp(`\\b${name}\\s*[<(]`).test(code));
+      ...(config?.dedupeQueries ? ['sharedQuery', 'forgetSharedQueries'] : []),
+    ].filter((name) => new RegExp(`\\b${name}\\s*[<(]`).test(body));
     files.push({
       path: `lib/client/${fnName}.ts`,
       content: [
@@ -1062,8 +1069,9 @@ export function generateSplitHooksFiles(
   for (const cap of capabilities) {
     const hookName = `use${toPascalCase(cap.name)}`;
     const fnName = capabilityClientFnName(cap);
-    const reactImports =
-      cap.kind === 'query' ? 'useState, useEffect, useRef' : 'useState, useCallback, useRef';
+    const reactImports = runsOnMount(cap)
+      ? 'useState, useEffect, useRef'
+      : 'useState, useCallback, useRef';
     files.push({
       path: `hooks/generated/${hookName}.ts`,
       content: [
