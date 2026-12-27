@@ -362,4 +362,76 @@ describe('what a running step is checked against', () => {
       await harness.close();
     }
   }, 60_000);
+
+  // The outbox pump published the hint before the worker running the step did, so another claim
+  // leases it. A tenant-epoch bump puts the hint back on offer too, and does end the claim.
+  it.each([
+    { by: 'another worker', ends: false },
+    { by: 'another slot of its engine', ends: false },
+    { by: 'a tenant-epoch bump', ends: true },
+  ])('its hint taken by $by: ends the step: $ends', async ({ by, ends }) => {
+    const harness = await createDurableTestHarness();
+    const step = slowStep();
+    try {
+      const registry = new FlowRegistry();
+      registry.register(
+        defineFlow({
+          name: 'slow',
+          domain: 'testing',
+          input: z.object({}),
+          steps: [{ name: 'only', type: FlowStepType.Capability, capability: 'testing.slow' }],
+        }),
+      );
+      const engine = (workerId: string) =>
+        createFlowEngine({
+          db: harness.spineDb,
+          registry,
+          workerId,
+          stepDeps: { executeCapability: step.executeCapability, evaluateCondition: () => true },
+          spineDispatch: {
+            db: harness.spineDb,
+            resolver: createSingleDataPlaneResolver(harness.tenantDb),
+            coreSchema: harness.coreSchema,
+          },
+          flowHeartbeatIntervalMs: 200,
+        });
+      const worker = engine('worker');
+      const { id } = await worker.start('slow', {}, { ...auth, tenantId: 'tenant-a' });
+      const running = run(worker, id);
+      await vi.waitFor(() => expect(step.seen.signal).toBeDefined());
+
+      const onOffer = sql`delivery_state = 'ready', lease_ref_id = NULL, lease_expires_at = NULL`;
+      if (ends) {
+        await harness.spineDb.execute(
+          sql`UPDATE opaque_dispatch SET ${onOffer}, tenant_epoch = tenant_epoch + 1`,
+        );
+      } else {
+        await harness.spineDb.execute(sql`UPDATE opaque_dispatch SET ${onOffer}`);
+        const other = by === 'another worker' ? engine('other') : worker;
+        expect(await other.claimNext(1)).toEqual([]);
+        await vi.waitFor(async () =>
+          expect([
+            ...(await harness.spineDb.execute(
+              sql`SELECT delivery_state, lease_ref_id FROM opaque_dispatch`,
+            )),
+          ]).toEqual([{ delivery_state: 'leased', lease_ref_id: 'worker' }]),
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, 450));
+      expect(step.seen.signal?.aborted).toBe(ends);
+      step.release();
+      const outcome = await running;
+      expect(outcome.result?.status ?? outcome.error?.name).toBe(
+        ends ? 'LeaseLostError' : 'completed',
+      );
+      if (!ends) {
+        expect([
+          ...(await harness.spineDb.execute(sql`SELECT delivery_state FROM opaque_dispatch`)),
+        ]).toEqual([{ delivery_state: 'acknowledged' }]);
+      }
+    } finally {
+      step.release();
+      await harness.close();
+    }
+  }, 20_000);
 });

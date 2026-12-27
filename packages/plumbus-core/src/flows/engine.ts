@@ -25,6 +25,7 @@ import {
   persistRetryScheduleOnDb,
   publishOutboxToSpine,
   releaseSpineDispatch,
+  retakeSpineDispatchLease,
 } from '../durable/index.js';
 import {
   type DispatchOutboxRow,
@@ -1635,21 +1636,14 @@ export function createFlowEngine(config: FlowEngineConfig) {
    */
   async function extendLease(executionId: string): Promise<boolean> {
     const hint = claimedHints.get(executionId);
-    if (spineDispatch && hint) {
-      const spineExtended = await extendSpineDispatchLease(spineDispatch.db, {
+    const hintExtended =
+      !spineDispatch ||
+      !hint ||
+      (await extendSpineDispatchLease(spineDispatch.db, {
         dispatchId: hint.dispatchId,
         workerId,
         leaseDurationMs,
-      });
-      if (!spineExtended) {
-        logger?.warn('extendSpineDispatchLease matched 0 rows', {
-          executionId,
-          dispatchId: hint.dispatchId,
-          expectedWorkerId: workerId,
-        });
-        return false;
-      }
-    }
+      }));
     const leaseDurationInterval = `${leaseDurationMs} milliseconds`;
     const result = await storeFor(executionId)
       .update(flowExecutionsTable)
@@ -1708,6 +1702,24 @@ export function createFlowEngine(config: FlowEngineConfig) {
           error: diagErr instanceof Error ? diagErr.message : String(diagErr),
         });
       }
+    }
+    if (rowsAffected > 0 && spineDispatch && hint && !hintExtended) {
+      // The row says who runs the execution, and it is still this claim: a claim elsewhere (or
+      // by another slot here) only took the hint for a moment and hands it back. Take it again,
+      // rather than give up a healthy step. A hint a tenant-epoch bump replaced stays lost.
+      const retaken = await retakeSpineDispatchLease(spineDispatch.db, {
+        dispatchId: hint.dispatchId,
+        workerId,
+        leaseDurationMs,
+        tenantEpoch: hint.tenantEpoch,
+      });
+      logger?.[retaken ? 'info' : 'warn'](
+        retaken
+          ? 'took back the spine hint of a running execution'
+          : 'extendSpineDispatchLease matched 0 rows',
+        { executionId, dispatchId: hint.dispatchId, expectedWorkerId: workerId },
+      );
+      return retaken;
     }
     return rowsAffected > 0;
   }
