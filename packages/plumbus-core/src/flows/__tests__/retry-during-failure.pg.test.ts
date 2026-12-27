@@ -133,3 +133,76 @@ describe('a retry claimed while the failed attempt is still in its error hook', 
     }
   }, 20_000);
 });
+
+describe('a worker that dies between a step and the dispatch of the next', () => {
+  it('leaves a run another worker finishes', async () => {
+    const harness = await createDurableTestHarness();
+    try {
+      const registry = new FlowRegistry();
+      registry.register(
+        defineFlow({
+          name: 'job',
+          domain: 'testing',
+          input: z.object({}),
+          steps: [
+            { name: 'first', type: FlowStepType.Capability, capability: 'testing.first' },
+            { name: 'last', type: FlowStepType.Capability, capability: 'testing.last' },
+          ],
+        }),
+      );
+      const ran: string[] = [];
+      const engine = (workerId: string) =>
+        createFlowEngine({
+          db: harness.spineDb,
+          registry,
+          workerId,
+          stepDeps: {
+            async executeCapability(name) {
+              ran.push(name);
+              return { success: true, data: {} };
+            },
+            evaluateCondition: () => true,
+          },
+          spineDispatch: {
+            db: harness.spineDb,
+            resolver: createSingleDataPlaneResolver(harness.tenantDb),
+            coreSchema: harness.coreSchema,
+          },
+        });
+      const one = engine('one');
+      const { id } = await one.start('job', {}, auth);
+      const [claim] = await one.claimNext(1);
+
+      // The worker dies where the next step's outbox row would be written.
+      await harness.tenantDb.execute(sql`
+        CREATE FUNCTION worker_dies() RETURNS trigger LANGUAGE plpgsql AS
+        $$ BEGIN RAISE EXCEPTION 'worker died'; END $$
+      `);
+      await harness.tenantDb.execute(sql`
+        CREATE TRIGGER worker_dies BEFORE INSERT ON core_plumbus.dispatch_outbox
+        FOR EACH ROW EXECUTE FUNCTION worker_dies()
+      `);
+      await expect(one.runNext(id, ctx, claim?.leaseToken ?? undefined)).rejects.toThrow();
+      await harness.tenantDb.execute(sql`DROP TRIGGER worker_dies ON core_plumbus.dispatch_outbox`);
+
+      // Its leases run out.
+      await harness.tenantDb.execute(
+        sql`UPDATE flow_executions SET lease_expires_at = now() - interval '1 second'`,
+      );
+      await harness.spineDb.execute(
+        sql`UPDATE opaque_dispatch SET lease_expires_at = now() - interval '1 second'`,
+      );
+      const two = engine('two');
+      const [taken] = await two.claimNext(1);
+      expect(taken?.id).toBe(id);
+      expect((await two.runNext(id, ctx, taken?.leaseToken ?? undefined)).status).toBe('completed');
+      expect(ran).toEqual(['testing.first', 'testing.last']);
+      expect(await loadExecutionState(harness.tenantDb, id, harness.coreSchema)).toMatchObject({
+        status: 'succeeded',
+        terminal: true,
+      });
+    } finally {
+      await harness.close();
+    }
+  }, 20_000);
+});

@@ -3603,33 +3603,43 @@ export function createFlowEngine(config: FlowEngineConfig) {
       result.status === FlowStatus.Completed ||
       result.status === FlowStatus.Failed ||
       result.status === FlowStatus.Cancelled;
-    const cas = await casAdvanceExecutionWithState(
-      tenantDb,
-      {
-        executionId,
-        expectedRevision: hint.expectedRevision,
-        nextStatus: terminal
-          ? result.status === FlowStatus.Completed
-            ? 'succeeded'
-            : result.status === FlowStatus.Cancelled
-              ? 'cancelled'
-              : 'failed'
-          : 'running',
-        nextStepId,
-        terminal,
-        nowIso,
-        sideEffectKey: `${executionId}:${hint.stepId}:${hint.expectedRevision}`,
-        sideEffectLabel: `${executionId}:${hint.stepId}`,
-      },
-      durableSchema,
-    );
+    const advance = (store: PostgresJsDatabase) =>
+      casAdvanceExecutionWithState(
+        store,
+        {
+          executionId,
+          expectedRevision: hint.expectedRevision,
+          nextStatus: terminal
+            ? result.status === FlowStatus.Completed
+              ? 'succeeded'
+              : result.status === FlowStatus.Cancelled
+                ? 'cancelled'
+                : 'failed'
+            : 'running',
+          nextStepId,
+          terminal,
+          nowIso,
+          sideEffectKey: `${executionId}:${hint.stepId}:${hint.expectedRevision}`,
+          sideEffectLabel: `${executionId}:${hint.stepId}`,
+        },
+        durableSchema,
+      );
+    let outbox: DispatchOutboxRow | undefined;
+    if (terminal || !nextStepValue) {
+      await advance(tenantDb);
+    } else {
+      // Together: a worker that died between them would leave a revision no hint names, and
+      // the outbox pump nothing to publish, so no worker would claim the execution again.
+      outbox = await tenantDb.transaction(async (txn) => {
+        const tx = txn as unknown as PostgresJsDatabase;
+        const cas = await advance(tx);
+        if (cas.status !== 'ok') return undefined;
+        return insertDispatchOutbox(tx, cas.execution, nextStepValue, nowIso, durableSchema);
+      });
+    }
     await dropSpineHint(tenantDb, hint.dispatchId);
     forgetHint(executionId, hint);
-    if (cas.status !== 'ok' || terminal) return;
-    const advanced = cas.execution;
-    if (advanced.terminal || !nextStepValue) return;
-    const nextStep = nextStepValue;
-    const outbox = await insertDispatchOutbox(tenantDb, advanced, nextStep, nowIso, durableSchema);
+    if (!outbox) return;
     // The worker that ran this step drains the next one without claiming again, so the hint
     // for it is born under this worker's lease; a worker that dies mid-drain lets it lapse
     // and another claims it. Keeping the hint lets the next sync advance the durable state.
@@ -3637,7 +3647,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
       tenantDb,
       spineDispatch.db,
       outbox,
-      `disp:${executionId}:${advanced.revision}`,
+      `disp:${executionId}:${outbox.expectedRevision}`,
       nowIso,
       durableSchema,
       { workerId, leaseExpiresAt: new Date(Date.now() + leaseDurationMs).toISOString() },
