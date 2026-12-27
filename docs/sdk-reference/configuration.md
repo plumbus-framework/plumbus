@@ -385,6 +385,8 @@ When a prompt is invoked, each field (`provider`, `model`, `temperature`, `maxTo
 4. **Prompt definition** (`model` in `definePrompt`) — if set
 5. **Defaults** — `resolveAiOverrides` → `defaultModel` / `defaultProvider`, else `AI_DEFAULT_MODEL` / `AI_DEFAULT_PROVIDER`
 
+`resolveAiOverrides` is asked before each `generate`, `generateWithUsage` and `streamGenerate`; `extract`, `classify` and `decide` do not ask it. Simultaneous calls of one tenant share one lookup; calls of different tenants never do, and a call that names no tenant asks for itself, so the hook may answer for the caller's tenant.
+
 A layer decides only the fields it sets, so a dynamic `{ model }` keeps the prompt's env `MAX_TOKENS` and `TIMEOUT_MS`. See [AI integration](../ai/ai-integration.md#configuration-and-model-resolution).
 
 When `aiProviders` is configured in `PlumbusConfig`, it takes precedence over the legacy single `ai` field.

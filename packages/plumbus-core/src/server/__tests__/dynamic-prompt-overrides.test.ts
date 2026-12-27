@@ -229,7 +229,7 @@ describe('resolveAiOverrides over PROMPT_{NAME}_* env overrides', () => {
     expect(openai.requests[1]?.reasoningEffort).toBeUndefined();
   });
 
-  it('coalesces concurrent override lookups across withContext wrappers into one resolver call', async () => {
+  it('coalesces concurrent override lookups of one tenant across withContext wrappers, and never across tenants', async () => {
     const openai = recordingProvider('openai');
     const config: AIServiceConfig = {
       providers: { openai },
@@ -237,42 +237,56 @@ describe('resolveAiOverrides over PROMPT_{NAME}_* env overrides', () => {
       defaultModel: 'configured-default',
       prompts: [plain],
     };
-    let resolverCalls = 0;
-    let releaseFirst: ((v: Resolved) => void) | undefined;
+    const answers: ((v: Resolved) => void)[] = [];
     const ai = wrapAIServiceWithDynamicOverrides(
       createAIService(config),
       config,
-      async () => {
-        resolverCalls++;
-        if (resolverCalls === 1) {
-          return new Promise<Resolved>((resolve) => {
-            releaseFirst = resolve;
-          });
-        }
-        return { defaultModel: 'second-model' };
-      },
+      () =>
+        new Promise<Resolved>((resolve) => {
+          answers.push(resolve);
+        }),
       {} as never,
     );
 
-    const s1 = ai.withContext?.({ tenantId: 't1' });
-    const s2 = ai.withContext?.({ tenantId: 't2' });
-    const p1 = ai.generateWithUsage({ prompt: 'plain', input });
-    const p2 = s1?.generateWithUsage({ prompt: 'plain', input });
-    const p3 = s2?.generateWithUsage({ prompt: 'plain', input });
+    const call = (tenantId: string) =>
+      ai.withContext?.({ tenantId }).generateWithUsage({ prompt: 'plain', input });
+    const first = [call('t1'), call('t1')];
+    const other = call('t2');
 
-    expect(resolverCalls).toBe(1);
-    releaseFirst?.({ defaultModel: 'first-model' });
-    await Promise.all([p1, p2, p3]);
-    expect(resolverCalls).toBe(1);
+    expect(answers).toHaveLength(2);
+    answers[0]?.({ defaultModel: 'model-of-t1' });
+    await Promise.all(first);
+    answers[1]?.({ defaultModel: 'model-of-t2' });
+    await other;
+    expect(answers).toHaveLength(2);
     expect(openai.requests.map((r) => r.model)).toEqual([
-      'first-model',
-      'first-model',
-      'first-model',
+      'model-of-t1',
+      'model-of-t1',
+      'model-of-t2',
+    ]);
+
+    // Calls that name no tenant, or a blank one, may be for two: each asks for itself.
+    const unnamed = [1, 2].map(() => ai.generateWithUsage({ prompt: 'plain', input }));
+    const blank = [call(''), call('')];
+    expect(answers).toHaveLength(6);
+    answers[2]?.({ defaultModel: 'model-of-one-host' });
+    answers[3]?.({ defaultModel: 'model-of-another-host' });
+    answers[4]?.({ defaultModel: 'model-of-a-third-host' });
+    answers[5]?.({ defaultModel: 'model-of-a-fourth-host' });
+    await Promise.all([...unnamed, ...blank]);
+    // The answers arrive before any call goes on, and each call still runs on its own.
+    expect(openai.requests.slice(3).map((r) => r.model)).toEqual([
+      'model-of-one-host',
+      'model-of-another-host',
+      'model-of-a-third-host',
+      'model-of-a-fourth-host',
     ]);
 
     // A subsequent sequential call refreshes fresh overrides.
-    await s1?.generateWithUsage({ prompt: 'plain', input });
-    expect(resolverCalls).toBe(2);
-    expect(openai.requests[3]?.model).toBe('second-model');
+    const next = call('t1');
+    expect(answers).toHaveLength(7);
+    answers[6]?.({ defaultModel: 'second-model' });
+    await next;
+    expect(openai.requests[7]?.model).toBe('second-model');
   });
 });

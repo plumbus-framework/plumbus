@@ -204,6 +204,10 @@ On `SIGTERM` / `SIGINT`, `plumbus start` and `plumbus worker` shut down within `
 
 Draining stops at the last fifth of the deadline (at most 2 s), which is kept for queues and the database. If a phase misses its deadline the process exits with code 1 instead of lingering. Set the container's termination grace period above `PLUMBUS_SHUTDOWN_TIMEOUT_MS`, and the drain delay to at least the load balancer's deregistration interval (or use a `preStop` sleep).
 
+### `app/server.ts` must load
+
+When `app/server.ts` (or `.js`) exists and cannot be loaded, for example because an import is missing or a setting read at load is absent, loading it fails with an error that names the file and the cause. `start`, `dev`, the worker and `mcp serve` then do not start (`dev` and `start` exit with code 1); anything else that loads the file, such as an operator command or a voice job, fails when it does. Without the hooks the app would run without its access checks, data planes and AI limits. An app without the file starts with no hooks.
+
 ### Split API + Worker Deployment
 
 For production deployments that scale API and background work independently:

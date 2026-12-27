@@ -13,7 +13,8 @@ export async function loadServerExtensions(
   let targetPath: string | undefined;
   for (const ext of ['app/server.ts', 'app/server.js']) {
     const candidate = path.resolve(cwd, ext);
-    if (fs.existsSync(candidate)) {
+    // lstat, not exists: a link whose target is gone is a file that cannot be loaded, not an app without one.
+    if (fs.lstatSync(candidate, { throwIfNoEntry: false })) {
       targetPath = candidate;
       break;
     }
@@ -159,8 +160,13 @@ export async function loadServerExtensions(
       if (typeof frameworkSchema === 'string' && frameworkSchema.trim() !== '') {
         extensions.frameworkSchema = frameworkSchema;
       }
-    } catch {
-      // caller may log
+    } catch (error) {
+      // Without this file's hooks the app would run without its access checks, data planes and AI limits.
+      unregisterTsx?.();
+      throw new Error(
+        `${path.relative(cwd, extPath).split(path.sep).join('/')} could not be loaded: ${error instanceof Error ? error.message : String(error)}`,
+        { cause: error },
+      );
     }
     break;
   }

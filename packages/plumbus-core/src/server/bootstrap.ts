@@ -29,10 +29,6 @@ import { createJwtAdapter } from '../auth/adapter.js';
 import type { CredentialCatalog } from '../credentials/catalog.js';
 import { resolveEncryptionKey } from '../data/field-encryption.js';
 import { readCeilingPolicyFromConfig } from '../data/read-ceiling.js';
-import {
-  type IdempotencyStore as CoreIdempotencyStore,
-  isInMemoryIdempotencyStore,
-} from '../idempotency/index.js';
 import type { EntityRegistry } from '../data/registry.js';
 import { FRAMEWORK_SCHEMA, resolveFrameworkSchema } from '../data/schema-generator.js';
 import { logHookError } from '../errors/hook-log.js';
@@ -57,6 +53,10 @@ import {
 import { createFlowEngine, type FlowSpineDispatchConfig } from '../flows/engine.js';
 import { createFlowService } from '../flows/flow-service.js';
 import type { FlowRegistry } from '../flows/registry.js';
+import {
+  type IdempotencyStore as CoreIdempotencyStore,
+  isInMemoryIdempotencyStore,
+} from '../idempotency/index.js';
 import { createJobDispatchService } from '../jobs/job-dispatch-service.js';
 import { registerJobStatusRoute } from '../jobs/routes.js';
 import { JobExecutionSource } from '../jobs/schema.js';
@@ -1014,7 +1014,8 @@ interface ConfiguredAIDefaults {
 type DynamicAiOverrides = Awaited<ReturnType<NonNullable<ServerConfig['resolveAiOverrides']>>>;
 
 interface SharedOverrideRefreshState {
-  inflight: Promise<DynamicAiOverrides> | undefined;
+  /** By the tenant the calls are for: a resolver may answer for the caller's tenant, so tenants never share an answer. */
+  inflight: Map<string, Promise<DynamicAiOverrides>>;
 }
 
 export function wrapAIServiceWithDynamicOverrides(
@@ -1032,7 +1033,7 @@ export function wrapAIServiceWithDynamicOverrides(
       defaultModel: aiServiceConfig.defaultModel,
       defaultProvider: aiServiceConfig.defaultProvider,
     },
-    { inflight: undefined },
+    { inflight: new Map() },
   );
 }
 
@@ -1056,28 +1057,37 @@ function wrapWithDynamicOverrides(
   const resolvedFeatures =
     features ?? (typeof baseOrFactory === 'function' ? undefined : baseOrFactory.features);
 
-  async function refreshOverrides(): Promise<void> {
+  /** Asks for the overrides and answers a service that holds them for one call. */
+  async function serviceForCall(): Promise<AIService> {
     // Coalesce concurrent override lookups across the root service and request-scoped
-    // `withContext()` wrappers so N simultaneous AI calls share one resolver query.
-    let pending = refreshState.inflight;
+    // `withContext()` wrappers so N simultaneous AI calls of one tenant share one resolver query.
+    // A call that names no tenant asks for itself: the hook may know its tenant another way (the
+    // request's host, say), and two public requests can be for two tenants. A blank id names none.
+    const tenantId = aiServiceConfig.budget?.tenantId;
+    const shared = tenantId !== undefined && tenantId.trim() !== '';
+    let pending = shared ? refreshState.inflight.get(tenantId) : undefined;
     if (!pending) {
-      const created = resolver(db);
-      refreshState.inflight = created;
-      pending = created;
-      void created.then(
-        () => {
-          if (refreshState.inflight === created) refreshState.inflight = undefined;
-        },
-        () => {
-          if (refreshState.inflight === created) refreshState.inflight = undefined;
-        },
-      );
+      pending = resolver(db);
+      if (shared) {
+        refreshState.inflight.set(tenantId, pending);
+        const settled = () => {
+          refreshState.inflight.delete(tenantId);
+        };
+        void pending.then(settled, settled);
+      }
     }
     const dynamic = await pending;
     // Each answer replaces the last: an override the resolver stops returning no longer applies.
-    aiServiceConfig.defaultModel = dynamic.defaultModel || configured.defaultModel;
-    aiServiceConfig.defaultProvider = dynamic.defaultProvider || configured.defaultProvider;
-    aiServiceConfig._dynamicPromptOverrides = dynamic.promptOverrides;
+    const answered = {
+      defaultModel: dynamic.defaultModel || configured.defaultModel,
+      defaultProvider: dynamic.defaultProvider || configured.defaultProvider,
+      _dynamicPromptOverrides: dynamic.promptOverrides,
+    };
+    // The methods that do not ask (`extract`, `classify`) run on the last answer.
+    Object.assign(aiServiceConfig, answered);
+    // The call itself runs on its own answer: another call on this service may write the next one
+    // before this call reads it.
+    return createAIService({ ...aiServiceConfig });
   }
 
   return {
@@ -1103,16 +1113,13 @@ function wrapWithDynamicOverrides(
       return getBase().checkProviderCostBudget(config);
     },
     async generate(params) {
-      await refreshOverrides();
-      return getBase().generate(params);
+      return (await serviceForCall()).generate(params);
     },
     generateWithUsage: (async (config: Parameters<AIService['generateWithUsage']>[0]) => {
-      await refreshOverrides();
-      return getBase().generateWithUsage(config);
+      return (await serviceForCall()).generateWithUsage(config);
     }) as AIService['generateWithUsage'],
     async *streamGenerate(params) {
-      await refreshOverrides();
-      yield* getBase().streamGenerate(params);
+      yield* (await serviceForCall()).streamGenerate(params);
     },
     extract(params) {
       return getBase().extract(params);
