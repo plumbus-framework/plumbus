@@ -455,6 +455,12 @@ export function generateWorkerId(): string {
   return `${hostname()}:${process.pid}:${randomUUID().slice(0, 8)}`;
 }
 
+/** Where a claim's dispatch hint and its execution's plane are. */
+interface HeldPlace {
+  hint?: OpaqueDispatchRecord;
+  tenantDb?: PostgresJsDatabase;
+}
+
 /**
  * Creates the flow execution engine that manages flow lifecycle:
  * start, run steps, handle wait/resume, and persist state.
@@ -537,13 +543,21 @@ export function createFlowEngine(config: FlowEngineConfig) {
    */
   const executionRoutes = new Map<string, string>();
   const claimedHints = new Map<string, OpaqueDispatchRecord>();
-  const scheduledRetries = new Map<string, { stepId: string; notBefore: string }>();
+  /**
+   * What a run leaves for its own `syncSpineAfterRun`, with the claim it ran under: a failed
+   * run's error hook can still be going when an operator's retry of the same execution is
+   * claimed, and finishes, here. Neither may take the other's.
+   */
+  const scheduledRetries = new Map<
+    string,
+    { stepId: string; notBefore: string; token: string | undefined }
+  >();
   const executionPins = new Map<
     string,
     { flowDefinitionId: string; definitionVersion: string; definitionDigest?: string }
   >();
   /** Last `currentStep` written by `guardedUpdate` for an execution (avoids a SELECT in `syncSpineAfterRun`). */
-  const lastWrittenStep = new Map<string, string | null>();
+  const lastWrittenStep = new Map<string, { step: string | null; token: string }>();
   const MAX_EXECUTION_CACHE_ENTRIES = 10_000;
 
   function setBounded<V>(map: Map<string, V>, key: string, value: V): void {
@@ -577,6 +591,8 @@ export function createFlowEngine(config: FlowEngineConfig) {
   }
 
   function evictExecutionMetadata(executionId: string): void {
+    // Another run of it (an operator's retry) goes on here and still needs these.
+    if (claims.has(executionId) || (inUse.get(executionId) ?? 0) > 1) return;
     executionStores.delete(executionId);
     executionRoutes.delete(executionId);
     executionPins.delete(executionId);
@@ -909,7 +925,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
     if (!leaseToken) return false;
     if (activeStepTokens.get(executionId) === leaseToken) return false;
     abandonedTokens.add(leaseToken);
-    const hint = claimedHints.get(executionId);
+    const hint = claims.get(executionId) === leaseToken ? claimedHints.get(executionId) : undefined;
     forgetClaim(executionId, leaseToken);
     let released = false;
     try {
@@ -1726,6 +1742,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
       }
     }
     const claim = { id: executionId, token };
+    const held = heldPlace(executionId, token);
     let result: FlowExecution;
     try {
       result = await claimScope.run(claim, () => runClaimedStep(executionId, ctx));
@@ -1747,7 +1764,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
       }
       throw error;
     }
-    await syncSpineAfterRun(executionId, result, token);
+    await syncSpineAfterRun(executionId, result, token, held);
     if (isTerminal(result.status as FlowStatus)) {
       evictExecutionMetadata(executionId);
     }
@@ -2270,6 +2287,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
         });
         if (spineDispatch) {
           scheduledRetries.set(executionId, {
+            token: claimScope.getStore()?.token,
             stepId: nextStep ?? currentStepName,
             notBefore: wakeAt.toISOString(),
           });
@@ -3119,6 +3137,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
       });
       if (spineDispatch && row.currentStep) {
         scheduledRetries.set(executionId, {
+          token: claimScope.getStore()?.token,
           stepId: row.currentStep,
           notBefore: wakeAt.toISOString(),
         });
@@ -3263,6 +3282,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
       forgetClaim(executionId, leaseToken);
       return false;
     }
+    const { hint, tenantDb } = heldPlace(executionId, leaseToken);
     const finalized = await claimScope.run({ id: executionId, token: leaseToken }, async () => {
       try {
         const row = await loadRow(storeFor(executionId), executionId);
@@ -3287,14 +3307,14 @@ export function createFlowEngine(config: FlowEngineConfig) {
       }
     });
     if (!finalized) return false;
-    scheduledRetries.delete(executionId);
+    if (scheduledRetries.get(executionId)?.token === leaseToken) {
+      scheduledRetries.delete(executionId);
+    }
     await closeSpineState(executionId, 'failed');
     // The run never reached its sync: the hint this worker holds is dropped here.
-    const hint = claimedHints.get(executionId);
-    const tenantDb = executionStores.get(executionId);
     if (hint && tenantDb) {
       await dropSpineHint(tenantDb, hint.dispatchId);
-      claimedHints.delete(executionId);
+      forgetHint(executionId, hint);
     }
     if (audit) {
       await audit.record('flow.runner.finalized', {
@@ -3337,12 +3357,24 @@ export function createFlowEngine(config: FlowEngineConfig) {
           eq(flowExecutionsTable.status, FlowStatus.Running),
         ),
       );
-    const hint = claimedHints.get(executionId);
+    const hint = claims.get(executionId) === token ? claimedHints.get(executionId) : undefined;
     if (spineDispatch && hint) {
       await releaseSpineDispatch(spineDispatch.db, { dispatchId: hint.dispatchId, workerId });
     }
     forgetClaim(executionId, token);
     return getRowsAffected(result) > 0;
+  }
+
+  /** The hint and plane a claim of this engine holds, read while it still holds them. */
+  function heldPlace(executionId: string, token: string): HeldPlace {
+    return claims.get(executionId) === token
+      ? { hint: claimedHints.get(executionId), tenantDb: executionStores.get(executionId) }
+      : {};
+  }
+
+  /** Forgets a hint once it is dealt with, unless a later claim has put its own there. */
+  function forgetHint(executionId: string, hint: OpaqueDispatchRecord): void {
+    if (claimedHints.get(executionId) === hint) claimedHints.delete(executionId);
   }
 
   /** Drops this engine's local claim state for an execution it no longer owns. */
@@ -3392,7 +3424,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
       });
     }
     if (spineDispatch && updates.currentStep !== undefined) {
-      setBounded(lastWrittenStep, id, updates.currentStep);
+      setBounded(lastWrittenStep, id, { step: updates.currentStep, token: claim.token });
     }
     if (updates.leaseToken === null) dropLocalClaim(id, claim.token);
     return true;
@@ -3434,11 +3466,21 @@ export function createFlowEngine(config: FlowEngineConfig) {
     await withLocatedStore(executionId, async (store) => {
       if (store === spineDb) return;
       try {
-        await markExecutionStateTerminal(
-          store,
-          { executionId, status, nowIso: new Date().toISOString() },
-          durableSchema,
-        );
+        await store.transaction(async (tx) => {
+          // The flow row first, as an operator's retry takes them: once that retry has reset
+          // the row, the durable state is the retry's, and stays open.
+          const [row] = await tx
+            .select({ status: flowExecutionsTable.status })
+            .from(flowExecutionsTable)
+            .where(eq(flowExecutionsTable.id, executionId))
+            .for('update');
+          if (row && row.status !== status) return;
+          await markExecutionStateTerminal(
+            tx as unknown as PostgresJsDatabase,
+            { executionId, status, nowIso: new Date().toISOString() },
+            durableSchema,
+          );
+        });
       } catch (error) {
         logger?.warn('could not close the durable state of a finished execution', {
           executionId,
@@ -3492,14 +3534,13 @@ export function createFlowEngine(config: FlowEngineConfig) {
     executionId: string,
     result: FlowExecution,
     claimToken: string,
+    { hint, tenantDb }: HeldPlace,
   ): Promise<void> {
     if (!spineDispatch) return;
-    const hint = claimedHints.get(executionId);
-    const tenantDb = executionStores.get(executionId);
     if (!hint || !tenantDb) return;
     const nowIso = new Date().toISOString();
     const retry = scheduledRetries.get(executionId);
-    if (retry) {
+    if (retry?.token === claimToken) {
       try {
         const scheduled = await persistRetryScheduleOnDb(
           tenantDb,
@@ -3514,7 +3555,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
           durableSchema,
         );
         await dropSpineHint(tenantDb, hint.dispatchId);
-        claimedHints.delete(executionId);
+        forgetHint(executionId, hint);
         if (scheduled.kind !== 'committed' || !scheduled.outbox) return;
         await publishOutboxToSpine(
           tenantDb,
@@ -3539,12 +3580,13 @@ export function createFlowEngine(config: FlowEngineConfig) {
         }
         return;
       } finally {
-        scheduledRetries.delete(executionId);
+        if (scheduledRetries.get(executionId) === retry) scheduledRetries.delete(executionId);
       }
     }
     let nextStepValue: string | null | undefined;
-    if (lastWrittenStep.has(executionId)) {
-      nextStepValue = lastWrittenStep.get(executionId);
+    const written = lastWrittenStep.get(executionId);
+    if (written?.token === claimToken) {
+      nextStepValue = written.step;
       lastWrittenStep.delete(executionId);
     } else {
       const flowRow = (
@@ -3582,7 +3624,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
       durableSchema,
     );
     await dropSpineHint(tenantDb, hint.dispatchId);
-    claimedHints.delete(executionId);
+    forgetHint(executionId, hint);
     if (cas.status !== 'ok' || terminal) return;
     const advanced = cas.execution;
     if (advanced.terminal || !nextStepValue) return;
