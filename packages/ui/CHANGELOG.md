@@ -5,6 +5,7 @@
 Peer ranges unchanged. No migration; regenerate the client to pick it up.
 
 - **`dedupeQueries`:** a change (action, job, upload or flow start) clears the shared in-flight queries when it is sent **and again when it has ended**, whether it was answered, refused or lost. Before, a query sent while the change was under way (a background refresh) could be answered from before it, and the re-read after the change joined that request and showed the old data until the next refresh.
+- **Fix:** with `--split-client`, the client of an upload capability of `kind: 'query'` did not import the helpers it calls (`withIdempotencyKey`, `forgetSharedQueries`) and did not compile. It changes nothing, so it no longer forgets shared queries either.
 
 ## 0.10.0-beta.11 — 2026-12-14 — tree-shakeable i18n config and POST query dedupe
 

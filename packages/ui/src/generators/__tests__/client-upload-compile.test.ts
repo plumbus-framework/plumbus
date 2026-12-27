@@ -46,6 +46,16 @@ async function capabilities(): Promise<CapabilityContract[]> {
     },
     {
       ...base,
+      name: 'readReceipt',
+      kind: 'query',
+      input: z.object({
+        invoiceId: z.string(),
+        file: streamedUploadInput({ maxBytes: 1024, contentTypes: ['application/pdf'] }) as never,
+      }),
+      output: z.object({ total: z.number() }),
+    },
+    {
+      ...base,
       name: 'downloadReceipt',
       kind: 'query',
       input: z.object({ invoiceId: z.string() }),
@@ -125,5 +135,16 @@ describe('generated client for uploads', () => {
     compile(Object.fromEntries(files.map((file) => [file.path, file.content])));
     const download = files.find((file) => file.path === 'lib/client/downloadReceipt.ts');
     expect(download?.content).not.toContain('unwrapEnvelope');
+  }, 60_000);
+
+  it('compiles strictly with shared queries, in both layouts; only an upload that changes something forgets them', async () => {
+    const config = { authModuleImport: './auth', dedupeQueries: true };
+    const files = generateSplitClientFiles(await capabilities(), [], config);
+    compile(Object.fromEntries(files.map((file) => [file.path, file.content])));
+    const content = (name: string) =>
+      files.find((file) => file.path === `lib/client/${name}.ts`)?.content;
+    expect(content('uploadReceipt')?.match(/forgetSharedQueries\(\)/g)).toHaveLength(2);
+    expect(content('readReceipt')).not.toContain('forgetSharedQueries');
+    compile({ 'lib/client.ts': generateClientModule(await capabilities(), [], config) });
   }, 60_000);
 });

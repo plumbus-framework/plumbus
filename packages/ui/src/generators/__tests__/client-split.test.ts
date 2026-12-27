@@ -406,20 +406,28 @@ describe('a query sent while a change is under way (dedupeQueries)', () => {
     }).outputText;
     const sent: Array<{
       url: string;
+      /** The answer's headers arrive; its body arrives with `body`. */
+      headers: (ok?: boolean) => void;
+      body: (data: unknown) => void;
       answer: (data: unknown, ok?: boolean) => void;
       lose: () => void;
     }> = [];
     const fetch = (url: string) =>
       new Promise((resolve, reject) => {
+        let body: (data: unknown) => void = () => undefined;
+        const arrived = new Promise((done) => {
+          body = done;
+        });
+        const headers = (ok = true) =>
+          resolve({ ok, status: ok ? 200 : 409, headers: new Headers(), json: () => arrived });
         sent.push({
           url,
-          answer: (data, ok = true) =>
-            resolve({
-              ok,
-              status: ok ? 200 : 409,
-              headers: new Headers(),
-              json: async () => (ok ? { data } : { error: { message: 'no' } }),
-            }),
+          headers,
+          body,
+          answer: (data, ok = true) => {
+            headers(ok);
+            body(ok ? { data } : { error: { message: 'no' } });
+          },
           lose: () => reject(new TypeError('network')),
         });
       });
@@ -466,4 +474,20 @@ describe('a query sent while a change is under way (dedupeQueries)', () => {
       });
     }
   }
+
+  it('nor one sent while the answer of the change was still arriving', async () => {
+    const { call, request, sent } = runClient();
+    const changing = call('approveRefund', { id: '1' });
+    request(0).headers();
+    await new Promise((later) => setTimeout(later, 0));
+    const during = call('getInvoice', { id: '1' });
+    request(0).body({ data: { ok: true } });
+    await changing;
+    const after = call('getInvoice', { id: '1' });
+    expect(sent).toHaveLength(3);
+    request(1).answer({ ok: false });
+    request(2).answer({ ok: true });
+    expect(await during).toEqual({ ok: false });
+    expect(await after).toEqual({ ok: true });
+  });
 });

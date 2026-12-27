@@ -516,8 +516,18 @@ export type ${pascal}Output = ${outputType};`;
 
 // ── Client Function Generator ──
 
-/** Answered, refused or lost: whatever the change did, no later query may join one sent before its end. */
-const FORGET_WHEN_ENDED = '.finally(forgetSharedQueries)';
+/**
+ * The body of a change's client function, forgetting the shared queries when it is sent and again
+ * when it has ended: its answer read, refused or lost. No later query may join one sent before that.
+ */
+function forgettingSharedQueries(body: string): string {
+  return `forgetSharedQueries();
+  try {
+    ${body.replace(/\n(?=.)/g, '\n  ')}
+  } finally {
+    forgetSharedQueries();
+  }`;
+}
 
 /** Generate a typed fetch-based API client function */
 export function generateTypedClient(
@@ -560,7 +570,7 @@ export function generateTypedClient(
     ...clientFetchInit("${method}", ${fetchHeaders}),${fetchBody}
     signal: options?.signal,
     keepalive: options?.keepalive,
-  })${forgets ? FORGET_WHEN_ENDED : ''};
+  });
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
     const err = body.error ?? body;
@@ -597,12 +607,11 @@ export function generateTypedClient(
 }`;
   }
 
-  const forget = forgets ? '\n  forgetSharedQueries();' : '';
   return `${jsdoc}export async function ${fnName}(
   input: ${pascal}Input,
   options?: { headers?: Record<string, string>; signal?: AbortSignal; keepalive?: boolean },
-): Promise<${pascal}Output> {${queryParams}${forget}
-  ${request}
+): Promise<${pascal}Output> {${queryParams}
+  ${forgets ? forgettingSharedQueries(request) : request}
 }`;
 }
 
@@ -623,17 +632,7 @@ function generateUploadClient(
   const jsdoc = config?.includeJsDoc
     ? `/** ${cap.description ?? `${cap.kind} — ${cap.name}`} (upload: pass the file as request.body) */\n`
     : '';
-  const forget = config?.dedupeQueries ? '\n  forgetSharedQueries();' : '';
-  return `${jsdoc}export async function ${fnName}(
-  input: ${pascal}Input,
-  request: {
-    body: Blob | ArrayBuffer | Uint8Array;
-    contentType?: string;
-    headers?: Record<string, string>;
-    signal?: AbortSignal;
-  },
-): Promise<${pascal}Output> {${forget}
-  const json = new TextEncoder().encode(JSON.stringify(input));
+  const request = `const json = new TextEncoder().encode(JSON.stringify(input));
   let binary = "";
   for (const byte of json) binary += String.fromCharCode(byte);
   const fields = btoa(binary).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
@@ -651,7 +650,7 @@ function generateUploadClient(
     ...init,
     body: request.body as BodyInit,
     signal: request.signal,
-  })${config?.dedupeQueries ? FORGET_WHEN_ENDED : ''};
+  });
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
     const err = body.error ?? body;
@@ -662,7 +661,17 @@ function generateUploadClient(
       requestId: plumbusRequestIdOf(body, response),
     });
   }
-  ${streamed ? 'return response;' : `return unwrapEnvelope<${pascal}Output>(await response.json());`}
+  ${streamed ? 'return response;' : `return unwrapEnvelope<${pascal}Output>(await response.json());`}`;
+  return `${jsdoc}export async function ${fnName}(
+  input: ${pascal}Input,
+  request: {
+    body: Blob | ArrayBuffer | Uint8Array;
+    contentType?: string;
+    headers?: Record<string, string>;
+    signal?: AbortSignal;
+  },
+): Promise<${pascal}Output> {
+  ${cap.kind !== 'query' && config?.dedupeQueries ? forgettingSharedQueries(request) : request}
 }`;
 }
 
@@ -780,16 +789,12 @@ export function generateFlowTrigger(
 
   const jsdoc = config?.includeJsDoc ? `/** Start flow: ${flow.description ?? flow.name} */\n` : '';
 
-  return `${jsdoc}export async function ${fnName}(
-  input: ${pascal}FlowInput,
-  options?: { headers?: Record<string, string>; keepalive?: boolean },
-): Promise<{ executionId: string; status: string }> {${config?.dedupeQueries ? '\n  forgetSharedQueries();' : ''}
-  const response = await fetch(${JSON.stringify(`${base}${urlPath}`)}, {
+  const request = `const response = await fetch(${JSON.stringify(`${base}${urlPath}`)}, {
     method: "POST",
     ...clientFetchInit("POST", withIdempotencyKey(options?.headers)),
     body: JSON.stringify(input),
     keepalive: options?.keepalive,
-  })${config?.dedupeQueries ? FORGET_WHEN_ENDED : ''};
+  });
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
     const err = body.error ?? body;
@@ -799,7 +804,12 @@ export function generateFlowTrigger(
       requestId: plumbusRequestIdOf(body, response),
     });
   }
-  return unwrapEnvelope<{ executionId: string; status: string }>(await response.json());
+  return unwrapEnvelope<{ executionId: string; status: string }>(await response.json());`;
+  return `${jsdoc}export async function ${fnName}(
+  input: ${pascal}FlowInput,
+  options?: { headers?: Record<string, string>; keepalive?: boolean },
+): Promise<{ executionId: string; status: string }> {
+  ${config?.dedupeQueries ? forgettingSharedQueries(request) : request}
 }`;
 }
 
@@ -994,8 +1004,6 @@ export function generateSplitClientFiles(
 
   for (const cap of capabilities) {
     const fnName = capabilityClientFnName(cap);
-    const isGet = httpMethod(cap) === 'GET';
-    const isQuery = cap.kind === 'query';
     const code = generateTypedClient(cap, config);
     // Only the helpers the function calls: a streamed answer never unwraps an envelope, and an
     // unused import fails a consumer compiled with `noUnusedLocals`.
@@ -1003,8 +1011,9 @@ export function generateSplitClientFiles(
       'clientFetchInit',
       'plumbusRequestIdOf',
       'unwrapEnvelope',
-      ...(isGet ? [] : ['withIdempotencyKey']),
-      ...(config?.dedupeQueries ? [isQuery ? 'sharedQuery' : 'forgetSharedQueries'] : []),
+      'withIdempotencyKey',
+      'sharedQuery',
+      'forgetSharedQueries',
     ].filter((name) => new RegExp(`\\b${name}\\s*[<(]`).test(code));
     files.push({
       path: `lib/client/${fnName}.ts`,
