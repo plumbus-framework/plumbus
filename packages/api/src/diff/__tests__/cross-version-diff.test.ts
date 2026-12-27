@@ -121,6 +121,67 @@ describe('diffOpenApi across OpenAPI document versions', () => {
     expect(diff.breaking.some((e) => e.kind === 'changed-response-type')).toBe(false);
   });
 
+  it('reads a null among the values of a nullable enum as nullability, in either direction', () => {
+    const withTier = (doc: OpenApiDocument, tier: Record<string, unknown>) => {
+      const copy = structuredClone(doc);
+      const get = (copy.paths['/refunds/{refundId}'] as Record<string, never>).get as never;
+      const data = (get as { responses: Record<string, ReturnType<typeof refundResponseSchema>> })
+        .responses['200']?.content as {
+        'application/json': {
+          schema: { allOf: [unknown, { properties: { data: { properties: object } } }] };
+        };
+      };
+      const { properties } = data['application/json'].schema.allOf[1].properties.data;
+      Object.assign(properties, { tier });
+      return copy;
+    };
+    const before = withTier(docV31(), { type: ['string', 'null'], enum: ['a', 'b'] });
+    const after = withTier(docV31(), { type: ['string', 'null'], enum: ['a', 'b', null] });
+    const v30 = withTier(docV30(), { type: 'string', enum: ['a', 'b', null], nullable: true });
+    for (const [prev, next] of [
+      [before, after],
+      [after, before],
+      [v30, after],
+      [before, v30],
+    ] as const) {
+      expect(diffOpenApi(prev, next).breaking).toEqual([]);
+    }
+    const narrowed = withTier(docV31(), { type: ['string', 'null'], enum: ['a', null] });
+    expect(diffOpenApi(after, narrowed).breaking.map((entry) => entry.kind)).toContain(
+      'enum-value-removed',
+    );
+    // Null itself taken away is a removed value, however the nullable side spells it.
+    const strict = withTier(docV31(), { type: 'string', enum: ['a', 'b'] });
+    const untyped = withTier(docV31(), { enum: ['a', 'b', null] });
+    for (const nullable of [before, after, v30, untyped]) {
+      expect(diffOpenApi(nullable, strict).breaking.map((entry) => entry.message)).toContain(
+        'Enum values removed from "tier" in getRefund: null',
+      );
+    }
+    expect(diffOpenApi(untyped, after).breaking).toEqual([]);
+    // A field that is always null.
+    const always30 = withTier(docV30(), { enum: ['null'], nullable: true });
+    const always31 = withTier(docV31(), { type: 'null' });
+    expect(diffOpenApi(always30, always31).breaking).toEqual([]);
+    expect(diffOpenApi(always31, always30).breaking).toEqual([]);
+    // `z.union([z.enum([…]), z.null()])`: null as a branch of its own.
+    const values = (...listed: string[]) => ({ type: 'string', enum: listed });
+    const nothing = { enum: ['null'], nullable: true };
+    const union30 = withTier(docV30(), { anyOf: [values('a', 'b'), nothing] });
+    const union31 = withTier(docV31(), { anyOf: [values('a', 'b'), { type: 'null' }] });
+    for (const [prev, next] of [
+      [union30, union31],
+      [union31, union30],
+      [union30, after],
+    ] as const) {
+      expect(diffOpenApi(prev, next).breaking).toEqual([]);
+    }
+    const fewer = withTier(docV30(), { anyOf: [values('a'), nothing] });
+    expect(diffOpenApi(union30, fewer).breaking.map((entry) => entry.kind)).toContain(
+      'enum-value-removed',
+    );
+  });
+
   it('treats a one-member enum and const as the same permitted value', () => {
     const diff = diffOpenApi(docV30(), docV31());
 

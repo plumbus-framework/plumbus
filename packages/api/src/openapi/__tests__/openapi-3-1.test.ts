@@ -9,6 +9,7 @@ import { toJsonSchema2020 } from '../openapi-3-1.js';
 import { parseOpenApiDocument, serializeOpenApiDocument } from '../serialize.js';
 import type { OpenApiDocument } from '../types.js';
 import { DEFAULT_OPENAPI_VERSION, JSON_SCHEMA_2020_12_DIALECT } from '../version.js';
+import { zodToOpenApiSchema } from '../zod-to-openapi-schema.js';
 
 // ── Fixtures ───────────────────────────────────────────────────────────────────
 //
@@ -507,6 +508,44 @@ describe('toJsonSchema2020', () => {
   it('adds null to an enum that has no type to widen', () => {
     expect(toJsonSchema2020({ enum: ['a', 'b'], nullable: true })).toEqual({
       enum: ['a', 'b', null],
+    });
+  });
+
+  it('adds null to the values of a typed enum too, so a validator accepts it', () => {
+    expect(toJsonSchema2020({ type: 'string', enum: ['a', 'b'], nullable: true })).toEqual({
+      type: ['string', 'null'],
+      enum: ['a', 'b', null],
+    });
+    expect(
+      toJsonSchema2020({ type: ['string', 'number'], enum: ['a', 1], nullable: true }),
+    ).toEqual({ type: ['string', 'number', 'null'], enum: ['a', 1, null] });
+    expect(toJsonSchema2020({ type: 'string', const: 'a', nullable: true })).toEqual({
+      type: ['string', 'null'],
+      enum: ['a', null],
+    });
+  });
+
+  it('keeps an enum that already lists null, and one that is not nullable, as they are', () => {
+    expect(toJsonSchema2020({ type: 'string', enum: ['a', null], nullable: true })).toEqual({
+      type: ['string', 'null'],
+      enum: ['a', null],
+    });
+    expect(toJsonSchema2020({ type: 'string', enum: ['a'], nullable: false })).toEqual({
+      type: 'string',
+      enum: ['a'],
+    });
+  });
+
+  it('states a nullable zod enum and literal with null among their values', () => {
+    const schema = z.object({
+      kind: z.enum(['lecture', 'lab']).nullable(),
+      only: z.literal('x').nullable(),
+    });
+    expect(
+      (toJsonSchema2020(zodToOpenApiSchema(schema)) as { properties: unknown }).properties,
+    ).toEqual({
+      kind: { type: ['string', 'null'], enum: ['lecture', 'lab', null] },
+      only: { type: ['string', 'null'], enum: ['x', null] },
     });
   });
 

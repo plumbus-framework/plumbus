@@ -114,6 +114,47 @@ describe('zodToJsonSchemaObject keeps the zod 3 output shape', () => {
     expect(JSON.stringify(json)).toContain('^.{3}$');
   });
 
+  it('lists null among the values of a nullable enum or literal in OpenAPI 3.0, and leaves draft-07 alone', () => {
+    const schema = z.object({
+      kind: z.enum(['a', 'b']).nullable(),
+      only: z.literal('x').nullable(),
+      plain: z.enum(['a', 'b']),
+      nothing: z.null(),
+      mixed: z.literal(['a', 1]).nullable(),
+      nullishNull: z.null().nullable(),
+      wrapped: z.enum(['a', 'b']).nullable().optional().describe('either, or empty'),
+      own: z.string().email().regex(/^a/).nullable(),
+      listed: z.array(z.enum(['a', 'b']).nullable()),
+    });
+    expect(zodToJsonSchemaObject(schema, 'openapi-3.0').properties).toEqual({
+      kind: { type: 'string', enum: ['a', 'b', null], nullable: true },
+      only: { type: 'string', enum: ['x', null], nullable: true },
+      plain: { type: 'string', enum: ['a', 'b'] },
+      nothing: { enum: ['null'], nullable: true },
+      mixed: { enum: ['a', 1, null], nullable: true },
+      nullishNull: { enum: ['null'], nullable: true },
+      wrapped: {
+        type: 'string',
+        enum: ['a', 'b', null],
+        nullable: true,
+        description: 'either, or empty',
+      },
+      own: { type: 'string', format: 'email', pattern: '^a', nullable: true },
+      listed: {
+        type: 'array',
+        items: { type: 'string', enum: ['a', 'b', null], nullable: true },
+      },
+    });
+    const example = { type: 'string', nullable: true, enum: ['a'] };
+    const described = z
+      .object({ type: z.string(), nullable: z.boolean(), enum: z.array(z.string()) })
+      .meta({ examples: [example] });
+    expect(zodToJsonSchemaObject(described, 'openapi-3.0').examples).toEqual([example]);
+    expect(zodToJsonSchemaObject(z.enum(['a', 'b']).nullable())).toEqual({
+      anyOf: [{ type: 'string', enum: ['a', 'b'] }, { type: 'null' }],
+    });
+  });
+
   it('writes an empty enum as one, so the provider check can refuse it', () => {
     expect(zodToJsonSchemaObject(z.enum([] as never))).toEqual({ type: 'string', enum: [] });
   });

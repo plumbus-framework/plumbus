@@ -33,9 +33,9 @@ export interface OpenApi31ConvertibleDocument {
  *
  * Differences handled here:
  *
- *   - `nullable: true` → a `null` member of `type` (or of `enum`, or an added
- *     `anyOf` branch when the schema has no `type` to widen). 2020-12 has no
- *     `nullable` keyword at all.
+ *   - `nullable: true` → a `null` member of `type`, and of `enum` when the schema
+ *     lists its values (or an added `anyOf` branch when it has neither). 2020-12
+ *     has no `nullable` keyword at all.
  *   - draft-04 boolean `exclusiveMinimum` / `exclusiveMaximum` paired with
  *     `minimum` / `maximum` → the 2020-12 numeric form.
  *   - positional (array-valued) `items` → `prefixItems`, and `additionalItems`
@@ -172,6 +172,22 @@ function convertPositionalItems(schema: JsonObject): void {
   }
 }
 
+/** Add `null` to the values a typed schema lists; one `const` becomes an `enum` of two. */
+function admitNullValue(schema: JsonObject): void {
+  if (Array.isArray(schema.enum)) {
+    if (!schema.enum.includes(null)) {
+      schema.enum = [...schema.enum, null];
+    }
+  }
+  if ('const' in schema && schema.const !== null) {
+    const value = schema.const;
+    delete schema.const;
+    if (!Array.isArray(schema.enum)) {
+      schema.enum = [value, null];
+    }
+  }
+}
+
 /** Add `null` to whatever the schema already accepts, and drop `nullable`. */
 function convertNullable(schema: JsonObject): void {
   const nullable = schema.nullable;
@@ -184,6 +200,11 @@ function convertNullable(schema: JsonObject): void {
   }
 
   const type = schema.type;
+  // `type`, `enum` and `const` each have to accept a value: widening `type` alone
+  // leaves a list of values that still refuses null.
+  if (type !== undefined) {
+    admitNullValue(schema);
+  }
   if (typeof type === 'string') {
     schema.type = type === 'null' ? 'null' : [type, 'null'];
     return;

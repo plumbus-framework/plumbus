@@ -9,6 +9,19 @@ interface ObjectSchemaView {
 
 const NULL_TYPE = 'null';
 
+/** `z.null()`: OpenAPI 3.1 writes the type; 3.0 has none and writes `{ enum: ['null'], nullable: true }`. */
+function acceptsOnlyNull(schema: JsonSchema): boolean {
+  const values = schema.enum;
+  return (
+    schema.type === NULL_TYPE ||
+    (schema.type === undefined &&
+      schema.nullable === true &&
+      Array.isArray(values) &&
+      values.length === 1 &&
+      values[0] === 'null')
+  );
+}
+
 /**
  * Collapse dialect differences in how nullability is spelled.
  *
@@ -22,6 +35,10 @@ const NULL_TYPE = 'null';
 function unwrapNullable(schema: JsonSchema): { schema: JsonSchema; nullable: boolean } {
   const nullableKeyword = schema.nullable === true;
 
+  if (acceptsOnlyNull(schema)) {
+    return { schema: { type: NULL_TYPE }, nullable: false };
+  }
+
   const union = Array.isArray(schema.anyOf)
     ? (schema.anyOf as unknown[])
     : Array.isArray(schema.oneOf)
@@ -29,7 +46,7 @@ function unwrapNullable(schema: JsonSchema): { schema: JsonSchema; nullable: boo
       : undefined;
   if (union) {
     const branches = union.filter((b): b is JsonSchema => typeof b === 'object' && b !== null);
-    const valueBranches = branches.filter((b) => b.type !== NULL_TYPE);
+    const valueBranches = branches.filter((b) => !acceptsOnlyNull(b));
     const soleValueBranch = valueBranches.length === 1 ? valueBranches[0] : undefined;
     const hasNullBranch = branches.length !== valueBranches.length;
     if (hasNullBranch && soleValueBranch) {
@@ -54,15 +71,23 @@ function unwrapNullable(schema: JsonSchema): { schema: JsonSchema; nullable: boo
 /**
  * Enumerated values, however the dialect spells them. JSON Schema 2020-12 (and therefore
  * OpenAPI 3.1) prefers `const: value` where OpenAPI 3.0 emits a single-member `enum`.
+ *
+ * `null` closes the list exactly when the schema is nullable, whether it says so by `nullable`, by
+ * its `type` or among the values themselves: documents generated before `@plumbus/core`
+ * 0.9.0-beta.34 left it out of a nullable enum, and are the same contract.
  */
-function enumValues(schema: JsonSchema): unknown[] | undefined {
-  if (Array.isArray(schema.enum)) {
-    return schema.enum as unknown[];
+function enumValues(field: JsonSchema): unknown[] | undefined {
+  const { schema, nullable } = unwrapNullable(field);
+  const listed = Array.isArray(schema.enum)
+    ? (schema.enum as unknown[])
+    : schema.const !== undefined
+      ? [schema.const]
+      : undefined;
+  if (listed === undefined) {
+    return undefined;
   }
-  if (schema.const !== undefined) {
-    return [schema.const];
-  }
-  return undefined;
+  const values = listed.filter((value) => value !== null);
+  return nullable || values.length !== listed.length ? [...values, null] : values;
 }
 
 function asObjectSchema(schema: unknown): ObjectSchemaView | undefined {
@@ -154,11 +179,11 @@ function extractResponseDataSchema(op: Record<string, unknown>): ObjectSchemaVie
 }
 
 function schemaTypeKey(schema: JsonSchema): string {
-  const s = unwrapNullable(schema).schema;
-  const values = enumValues(s);
+  const values = enumValues(schema);
   if (values) {
     return `enum:${JSON.stringify(values)}`;
   }
+  const s = unwrapNullable(schema).schema;
   const type = s.type ?? 'unknown';
   const format = s.format ? `:${s.format}` : '';
   return `${Array.isArray(type) ? type.join('|') : String(type)}${format}`;
@@ -199,14 +224,14 @@ function compareObjectSchemas(
       });
     }
 
-    const prevEnum = enumValues(unwrapNullable(prevField).schema);
-    const nextEnum = enumValues(unwrapNullable(nextField).schema);
+    const prevEnum = enumValues(prevField);
+    const nextEnum = enumValues(nextField);
     if (prevEnum && nextEnum) {
       const removed = prevEnum.filter((v) => !nextEnum.includes(v));
       if (removed.length > 0) {
         breaking.push({
           kind: 'enum-value-removed',
-          message: `Enum values removed from "${name}" in ${operationId}: ${removed.join(', ')}`,
+          message: `Enum values removed from "${name}" in ${operationId}: ${removed.map(String).join(', ')}`,
           operationId,
         });
       }

@@ -1,6 +1,12 @@
 # Changelog
 
 
+## 0.4.0-beta.10 — 2026-12-27 — the diff reads a null among enum values as nullability
+
+Peer range unchanged. No migration.
+
+- **`diffOpenApi` reads a nullable `enum` as one that allows `null`, however the document spells it.** `@plumbus/core` 0.9.0-beta.34 lists `null` among the values of a nullable enum, where it was missing; comparing a document from before with one from after reports no change. An enum that stops being nullable is now reported (`enum-value-removed`), and one that becomes nullable is a type change, as any other added value is. A field that is always null (`z.null()`) no longer reads as changed between a 3.0 and a 3.1 document.
+
 ## 0.4.0-beta.9 — 2026-12-22 — capability idempotency with a database store
 
 Peer range: `@plumbus/core` `>=0.9.0-beta.27`. No migration.
