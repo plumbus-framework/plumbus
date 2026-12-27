@@ -218,6 +218,12 @@ function replaceWith(json: JsonSchemaObject, value: JsonSchemaObject): void {
   Object.assign(json, value);
 }
 
+/** `{ enum: ['null'], nullable: true }`: how `z.null()` is written in OpenAPI 3.0 (`case 'null'` below). */
+function isNullSentinel(json: JsonSchemaObject): boolean {
+  const values = json.enum as unknown[];
+  return json.type === undefined && values.length === 1 && values[0] === 'null';
+}
+
 function override(
   target: JsonSchemaTarget,
   ctx: { zodSchema: unknown; jsonSchema: JsonSchemaObject },
@@ -288,6 +294,13 @@ function override(
       // zod-to-json-schema described `.catch()` as its inner schema; zod 4 adds the catch value
       // as a `default`, which is not a default (it replaces invalid input too).
       delete json.default;
+      return;
+    }
+    case 'nullable': {
+      // `nullable` widens `type` only: OpenAPI 3.0 still refuses a null its `enum` does not list.
+      if (target === 'openapi-3.0' && Array.isArray(json.enum) && !isNullSentinel(json)) {
+        if (!json.enum.includes(null)) json.enum = [...json.enum, null];
+      }
       return;
     }
     case 'enum': {
@@ -426,10 +439,6 @@ function normalize(node: unknown, target: JsonSchemaTarget): unknown {
       const merged = literalUnion(out.anyOf);
       if (merged) out = merged;
     }
-  } else if (out.nullable === true && out.type !== undefined && Array.isArray(out.enum)) {
-    // `nullable` widens `type` only: OpenAPI 3.0 still refuses a null its `enum` does not list.
-    // The untyped `{ enum: ['null'], nullable: true }` of `z.null()` stays as it is.
-    if (!out.enum.includes(null)) out.enum = [...out.enum, null];
   }
   return ordered(out);
 }

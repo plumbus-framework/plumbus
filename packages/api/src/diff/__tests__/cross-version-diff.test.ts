@@ -150,6 +150,20 @@ describe('diffOpenApi across OpenAPI document versions', () => {
     expect(diffOpenApi(after, narrowed).breaking.map((entry) => entry.kind)).toContain(
       'enum-value-removed',
     );
+    // Null itself taken away is a removed value, however the nullable side spells it.
+    const strict = withTier(docV31(), { type: 'string', enum: ['a', 'b'] });
+    const untyped = withTier(docV31(), { enum: ['a', 'b', null] });
+    for (const nullable of [before, after, v30, untyped]) {
+      expect(diffOpenApi(nullable, strict).breaking.map((entry) => entry.message)).toContain(
+        'Enum values removed from "tier" in getRefund: null',
+      );
+    }
+    expect(diffOpenApi(untyped, after).breaking).toEqual([]);
+    // A field that is always null.
+    const always30 = withTier(docV30(), { enum: ['null'], nullable: true });
+    const always31 = withTier(docV31(), { type: 'null' });
+    expect(diffOpenApi(always30, always31).breaking).toEqual([]);
+    expect(diffOpenApi(always31, always30).breaking).toEqual([]);
   });
 
   it('treats a one-member enum and const as the same permitted value', () => {

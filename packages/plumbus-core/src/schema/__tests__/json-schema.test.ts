@@ -120,13 +120,34 @@ describe('zodToJsonSchemaObject keeps the zod 3 output shape', () => {
       only: z.literal('x').nullable(),
       plain: z.enum(['a', 'b']),
       nothing: z.null(),
+      mixed: z.literal(['a', 1]).nullable(),
+      nullishNull: z.null().nullable(),
+      wrapped: z.enum(['a', 'b']).nullable().optional().describe('either, or empty'),
+      listed: z.array(z.enum(['a', 'b']).nullable()),
     });
     expect(zodToJsonSchemaObject(schema, 'openapi-3.0').properties).toEqual({
       kind: { type: 'string', enum: ['a', 'b', null], nullable: true },
       only: { type: 'string', enum: ['x', null], nullable: true },
       plain: { type: 'string', enum: ['a', 'b'] },
       nothing: { enum: ['null'], nullable: true },
+      mixed: { enum: ['a', 1, null], nullable: true },
+      nullishNull: { enum: ['null'], nullable: true },
+      wrapped: {
+        type: 'string',
+        enum: ['a', 'b', null],
+        nullable: true,
+        description: 'either, or empty',
+      },
+      listed: {
+        type: 'array',
+        items: { type: 'string', enum: ['a', 'b', null], nullable: true },
+      },
     });
+    const example = { type: 'string', nullable: true, enum: ['a'] };
+    const described = z
+      .object({ type: z.string(), nullable: z.boolean(), enum: z.array(z.string()) })
+      .meta({ examples: [example] });
+    expect(zodToJsonSchemaObject(described, 'openapi-3.0').examples).toEqual([example]);
     expect(zodToJsonSchemaObject(z.enum(['a', 'b']).nullable())).toEqual({
       anyOf: [{ type: 'string', enum: ['a', 'b'] }, { type: 'null' }],
     });
