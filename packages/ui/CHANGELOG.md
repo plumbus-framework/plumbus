@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.10.0-beta.12 — 2026-12-27 — a re-read after a change is never answered from before it
+
+Peer ranges unchanged. No migration; regenerate the client to pick it up.
+
+- **`dedupeQueries`:** a change (action, job, upload or flow start) clears the shared in-flight queries when it is sent **and again when it has ended**, once its answer was read, refused or lost. Before, a query sent while the change was under way (a background refresh) could be answered from before it, and the re-read after the change joined that request and showed the old data until the next refresh.
+- **Fix:** with `--split-client`, the client of an upload capability of `kind: 'query'` did not import the helpers it calls (`withIdempotencyKey`, `forgetSharedQueries`) and did not compile. It changes nothing, so it no longer forgets shared queries either. Its hook now takes the file (`mutate(input, { body })`) instead of running on mount without one, which did not compile.
+
 ## 0.10.0-beta.11 — 2026-12-14 — tree-shakeable i18n config and POST query dedupe
 
 Peer ranges unchanged. Regenerate the client and i18n modules to pick it up. If any code imports `localeSchema` or `rtlLocaleSchema`, import them from `./i18n/schema/locale` instead of `./i18n` or `./i18n/config`.

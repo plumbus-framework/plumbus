@@ -2,8 +2,8 @@
 // Generates typed fetch-based API clients, React hooks, and flow trigger functions
 // from capability contracts and flow definitions.
 
-import { zod3Def } from './zod3-def.js';
 import { capabilityHttpMethod, isApiExposed, type CapabilityContract } from '@plumbus/core';
+import { zod3Def } from './zod3-def.js';
 
 /** Fetch/hook wrappers target HTTP routes. Operator-only capabilities are not `exposeAs: ['api']`. */
 function httpApiCapabilities(capabilities: CapabilityContract[]): CapabilityContract[] {
@@ -259,7 +259,9 @@ ${exp}function sharedQuery<T>(
   });
 }
 
-// A change (any POST) may make a running GET's answer stale: later GETs go to the server.
+// A change makes the answer of a query that is running stale: later queries go to the server.
+// Called when a change is sent and again when it has ended: a query sent in between may have
+// been answered from before the change, and a re-read after it must not join that one.
 ${exp}function forgetSharedQueries(): void {
   inFlightQueries.clear();
 }`;
@@ -514,6 +516,19 @@ export type ${pascal}Output = ${outputType};`;
 
 // ── Client Function Generator ──
 
+/**
+ * The body of a change's client function, forgetting the shared queries when it is sent and again
+ * when it has ended: its answer read, refused or lost. No later query may join one sent before that.
+ */
+function forgettingSharedQueries(body: string): string {
+  return `forgetSharedQueries();
+  try {
+    ${body.replace(/\n(?=.)/g, '\n  ')}
+  } finally {
+    forgetSharedQueries();
+  }`;
+}
+
 /** Generate a typed fetch-based API client function */
 export function generateTypedClient(
   cap: CapabilityContract,
@@ -548,6 +563,8 @@ export function generateTypedClient(
   const fetchHeaders =
     method === 'GET' ? 'options?.headers' : 'withIdempotencyKey(options?.headers)';
 
+  const isQuery = cap.kind === 'query';
+  const forgets = !isQuery && config?.dedupeQueries;
   const request = `const response = await fetch(${fetchUrl}, {
     method: "${method}",
     ...clientFetchInit("${method}", ${fetchHeaders}),${fetchBody}
@@ -569,7 +586,6 @@ export function generateTypedClient(
   // A Response can be read once, so a streamed answer is never shared between callers.
   // Any read-only query capability (GET or POST-with-body) shares concurrent identical calls
   // and never clears in-flight shared queries; only mutations (action/job) call forgetSharedQueries().
-  const isQuery = cap.kind === 'query';
   if (isQuery && config?.dedupeQueries && !streamed) {
     const sharedRequest = request.replace('signal: options?.signal,', 'signal,');
     const cacheKey =
@@ -591,12 +607,11 @@ export function generateTypedClient(
 }`;
   }
 
-  const forget = !isQuery && config?.dedupeQueries ? '\n  forgetSharedQueries();' : '';
   return `${jsdoc}export async function ${fnName}(
   input: ${pascal}Input,
   options?: { headers?: Record<string, string>; signal?: AbortSignal; keepalive?: boolean },
-): Promise<${pascal}Output> {${queryParams}${forget}
-  ${request}
+): Promise<${pascal}Output> {${queryParams}
+  ${forgets ? forgettingSharedQueries(request) : request}
 }`;
 }
 
@@ -617,17 +632,7 @@ function generateUploadClient(
   const jsdoc = config?.includeJsDoc
     ? `/** ${cap.description ?? `${cap.kind} — ${cap.name}`} (upload: pass the file as request.body) */\n`
     : '';
-  const forget = config?.dedupeQueries ? '\n  forgetSharedQueries();' : '';
-  return `${jsdoc}export async function ${fnName}(
-  input: ${pascal}Input,
-  request: {
-    body: Blob | ArrayBuffer | Uint8Array;
-    contentType?: string;
-    headers?: Record<string, string>;
-    signal?: AbortSignal;
-  },
-): Promise<${pascal}Output> {${forget}
-  const json = new TextEncoder().encode(JSON.stringify(input));
+  const request = `const json = new TextEncoder().encode(JSON.stringify(input));
   let binary = "";
   for (const byte of json) binary += String.fromCharCode(byte);
   const fields = btoa(binary).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
@@ -656,7 +661,17 @@ function generateUploadClient(
       requestId: plumbusRequestIdOf(body, response),
     });
   }
-  ${streamed ? 'return response;' : `return unwrapEnvelope<${pascal}Output>(await response.json());`}
+  ${streamed ? 'return response;' : `return unwrapEnvelope<${pascal}Output>(await response.json());`}`;
+  return `${jsdoc}export async function ${fnName}(
+  input: ${pascal}Input,
+  request: {
+    body: Blob | ArrayBuffer | Uint8Array;
+    contentType?: string;
+    headers?: Record<string, string>;
+    signal?: AbortSignal;
+  },
+): Promise<${pascal}Output> {
+  ${cap.kind !== 'query' && config?.dedupeQueries ? forgettingSharedQueries(request) : request}
 }`;
 }
 
@@ -746,9 +761,14 @@ export function generateMutationHook(
 }`;
 }
 
+/** A query runs when its component mounts, unless it needs a file: then the caller sends it. */
+function runsOnMount(cap: CapabilityContract): boolean {
+  return cap.kind === 'query' && uploadFieldOf(cap) === undefined;
+}
+
 /** Generate the appropriate hook based on capability kind */
 export function generateReactHook(cap: CapabilityContract, config?: ClientGeneratorConfig): string {
-  return cap.kind === 'query' ? generateQueryHook(cap, config) : generateMutationHook(cap, config);
+  return runsOnMount(cap) ? generateQueryHook(cap, config) : generateMutationHook(cap, config);
 }
 
 // ── Flow Trigger Generator ──
@@ -774,11 +794,7 @@ export function generateFlowTrigger(
 
   const jsdoc = config?.includeJsDoc ? `/** Start flow: ${flow.description ?? flow.name} */\n` : '';
 
-  return `${jsdoc}export async function ${fnName}(
-  input: ${pascal}FlowInput,
-  options?: { headers?: Record<string, string>; keepalive?: boolean },
-): Promise<{ executionId: string; status: string }> {${config?.dedupeQueries ? '\n  forgetSharedQueries();' : ''}
-  const response = await fetch(${JSON.stringify(`${base}${urlPath}`)}, {
+  const request = `const response = await fetch(${JSON.stringify(`${base}${urlPath}`)}, {
     method: "POST",
     ...clientFetchInit("POST", withIdempotencyKey(options?.headers)),
     body: JSON.stringify(input),
@@ -793,7 +809,12 @@ export function generateFlowTrigger(
       requestId: plumbusRequestIdOf(body, response),
     });
   }
-  return unwrapEnvelope<{ executionId: string; status: string }>(await response.json());
+  return unwrapEnvelope<{ executionId: string; status: string }>(await response.json());`;
+  return `${jsdoc}export async function ${fnName}(
+  input: ${pascal}FlowInput,
+  options?: { headers?: Record<string, string>; keepalive?: boolean },
+): Promise<{ executionId: string; status: string }> {
+  ${config?.dedupeQueries ? forgettingSharedQueries(request) : request}
 }`;
 }
 
@@ -988,18 +1009,19 @@ export function generateSplitClientFiles(
 
   for (const cap of capabilities) {
     const fnName = capabilityClientFnName(cap);
-    const isGet = httpMethod(cap) === 'GET';
-    const isQuery = cap.kind === 'query';
     const code = generateTypedClient(cap, config);
     // Only the helpers the function calls: a streamed answer never unwraps an envelope, and an
-    // unused import fails a consumer compiled with `noUnusedLocals`.
+    // unused import fails a consumer compiled with `noUnusedLocals`. Its own name is not a call: a
+    // capability may be called like a helper.
+    const declaration = `function ${fnName}(`;
+    const body = code.slice(code.indexOf(declaration) + declaration.length);
     const runtimeImports = [
       'clientFetchInit',
       'plumbusRequestIdOf',
       'unwrapEnvelope',
-      ...(isGet ? [] : ['withIdempotencyKey']),
-      ...(config?.dedupeQueries ? [isQuery ? 'sharedQuery' : 'forgetSharedQueries'] : []),
-    ].filter((name) => new RegExp(`\\b${name}\\s*[<(]`).test(code));
+      'withIdempotencyKey',
+      ...(config?.dedupeQueries ? ['sharedQuery', 'forgetSharedQueries'] : []),
+    ].filter((name) => new RegExp(`\\b${name}\\s*[<(]`).test(body));
     files.push({
       path: `lib/client/${fnName}.ts`,
       content: [
@@ -1047,8 +1069,9 @@ export function generateSplitHooksFiles(
   for (const cap of capabilities) {
     const hookName = `use${toPascalCase(cap.name)}`;
     const fnName = capabilityClientFnName(cap);
-    const reactImports =
-      cap.kind === 'query' ? 'useState, useEffect, useRef' : 'useState, useCallback, useRef';
+    const reactImports = runsOnMount(cap)
+      ? 'useState, useEffect, useRef'
+      : 'useState, useCallback, useRef';
     files.push({
       path: `hooks/generated/${hookName}.ts`,
       content: [
