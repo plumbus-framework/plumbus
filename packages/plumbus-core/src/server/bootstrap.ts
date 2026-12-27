@@ -29,10 +29,6 @@ import { createJwtAdapter } from '../auth/adapter.js';
 import type { CredentialCatalog } from '../credentials/catalog.js';
 import { resolveEncryptionKey } from '../data/field-encryption.js';
 import { readCeilingPolicyFromConfig } from '../data/read-ceiling.js';
-import {
-  type IdempotencyStore as CoreIdempotencyStore,
-  isInMemoryIdempotencyStore,
-} from '../idempotency/index.js';
 import type { EntityRegistry } from '../data/registry.js';
 import { FRAMEWORK_SCHEMA, resolveFrameworkSchema } from '../data/schema-generator.js';
 import { logHookError } from '../errors/hook-log.js';
@@ -57,6 +53,10 @@ import {
 import { createFlowEngine, type FlowSpineDispatchConfig } from '../flows/engine.js';
 import { createFlowService } from '../flows/flow-service.js';
 import type { FlowRegistry } from '../flows/registry.js';
+import {
+  type IdempotencyStore as CoreIdempotencyStore,
+  isInMemoryIdempotencyStore,
+} from '../idempotency/index.js';
 import { createJobDispatchService } from '../jobs/job-dispatch-service.js';
 import { registerJobStatusRoute } from '../jobs/routes.js';
 import { JobExecutionSource } from '../jobs/schema.js';
@@ -1014,7 +1014,8 @@ interface ConfiguredAIDefaults {
 type DynamicAiOverrides = Awaited<ReturnType<NonNullable<ServerConfig['resolveAiOverrides']>>>;
 
 interface SharedOverrideRefreshState {
-  inflight: Promise<DynamicAiOverrides> | undefined;
+  /** By the tenant the calls are for: a resolver may answer for the caller's tenant, so tenants never share an answer. */
+  inflight: Map<string | undefined, Promise<DynamicAiOverrides>>;
 }
 
 export function wrapAIServiceWithDynamicOverrides(
@@ -1032,7 +1033,7 @@ export function wrapAIServiceWithDynamicOverrides(
       defaultModel: aiServiceConfig.defaultModel,
       defaultProvider: aiServiceConfig.defaultProvider,
     },
-    { inflight: undefined },
+    { inflight: new Map() },
   );
 }
 
@@ -1058,18 +1059,19 @@ function wrapWithDynamicOverrides(
 
   async function refreshOverrides(): Promise<void> {
     // Coalesce concurrent override lookups across the root service and request-scoped
-    // `withContext()` wrappers so N simultaneous AI calls share one resolver query.
-    let pending = refreshState.inflight;
+    // `withContext()` wrappers so N simultaneous AI calls of one tenant share one resolver query.
+    const tenantId = aiServiceConfig.budget?.tenantId;
+    let pending = refreshState.inflight.get(tenantId);
     if (!pending) {
       const created = resolver(db);
-      refreshState.inflight = created;
+      refreshState.inflight.set(tenantId, created);
       pending = created;
       void created.then(
         () => {
-          if (refreshState.inflight === created) refreshState.inflight = undefined;
+          refreshState.inflight.delete(tenantId);
         },
         () => {
-          if (refreshState.inflight === created) refreshState.inflight = undefined;
+          refreshState.inflight.delete(tenantId);
         },
       );
     }

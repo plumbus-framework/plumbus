@@ -159,8 +159,13 @@ export async function loadServerExtensions(
       if (typeof frameworkSchema === 'string' && frameworkSchema.trim() !== '') {
         extensions.frameworkSchema = frameworkSchema;
       }
-    } catch {
-      // caller may log
+    } catch (error) {
+      // Without this file's hooks the app would run without its access checks, data planes and AI limits.
+      unregisterTsx?.();
+      throw new Error(
+        `${path.relative(cwd, extPath)} could not be loaded: ${error instanceof Error ? error.message : String(error)}`,
+        { cause: error },
+      );
     }
     break;
   }

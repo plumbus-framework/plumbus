@@ -26,6 +26,23 @@ describe('loadServerExtensions', () => {
     expect(extensions.credentials).toEqual({ id: 'host-catalog' });
   });
 
+  it('refuses to start without app/server.js when that file cannot be loaded, and names the cause', async () => {
+    const thrown = await writeServerModule(`throw new Error('DATABASE_URL is not set');`);
+    await expect(loadServerExtensions(thrown)).rejects.toThrow(
+      'app/server.js could not be loaded: DATABASE_URL is not set',
+    );
+    const missing = await writeServerModule(`import './not-there.js';`);
+    await expect(loadServerExtensions(missing)).rejects.toThrow(
+      /app\/server\.js could not be loaded: .*not-there/,
+    );
+  });
+
+  it('starts with no hooks when the app has no app/server file', async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), 'plumbus-no-server-'));
+    dirs.push(cwd);
+    expect(await loadServerExtensions(cwd)).toEqual({});
+  });
+
   it('loads opt-in requestIds only when expose is exactly true', async () => {
     const on = await loadServerExtensions(
       await writeServerModule('export const requestIds = { expose: true };\n'),

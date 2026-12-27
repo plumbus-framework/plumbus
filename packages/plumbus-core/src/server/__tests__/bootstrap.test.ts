@@ -916,6 +916,38 @@ describe('Server Bootstrap', () => {
       await deps.ai.generateWithUsage({ prompt: 'test', input: {} });
       expect(resolver).toHaveBeenCalledWith(db);
     });
+
+    it("asks once for simultaneous calls of one tenant, and never answers one tenant with another's overrides", async () => {
+      let release: () => void = () => {};
+      const waiting = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const resolver = vi.fn(async () => {
+        await waiting;
+        return { defaultModel: 'gpt-4o' };
+      });
+      createServer(
+        makeServerConfig({
+          config: makeConfig(makeAiConfig()),
+          db: {} as any,
+          resolveAiOverrides: resolver,
+        }),
+      );
+      const routeConfigArg = (registerAllRoutes as any).mock.calls.at(-1)?.[2];
+      const { ai } = routeConfigArg.createDependencies({
+        userId: 'user-1',
+        tenantId: 'tenant-1',
+        roles: ['admin'],
+        permissions: [],
+      });
+      const calls = ['tenant-1', 'tenant-1', 'tenant-2'].map((tenantId) =>
+        ai.withContext({ tenantId }).generateWithUsage({ prompt: 'test', input: {} }),
+      );
+      await Promise.resolve();
+      expect(resolver).toHaveBeenCalledTimes(2);
+      release();
+      await Promise.all(calls);
+    });
   });
 
   describe('authenticationRuntime', () => {
