@@ -10,6 +10,7 @@ import {
   createDurableTestHarness,
   type DurableTestHarness,
   flowExecutionsDdl,
+  loadExecutionState,
 } from '../../durable/index.js';
 import { createSingleDataPlaneResolver } from '../../tenancy/index.js';
 import type { ExecutionContext } from '../../types/context.js';
@@ -271,7 +272,12 @@ describe('what a running step is checked against', () => {
     }
   }, 20_000);
 
-  it('finds its own tenant plane however many other executions the engine has seen since', async () => {
+  // More executions than the engine remembers the plane of, met while the step runs or while
+  // its failure is being recorded (its claim is already dropped then).
+  it.each([
+    'running',
+    'failing',
+  ] as const)('keeps the tenant plane of an execution that is %s however many others it meets', async (when) => {
     const harness = await createDurableTestHarness();
     const step = slowStep();
     try {
@@ -284,11 +290,50 @@ describe('what a running step is checked against', () => {
           steps: [{ name: 'only', type: FlowStepType.Capability, capability: 'testing.slow' }],
         }),
       );
+      const meetOthers = async (id: string) => {
+        await harness.spineDb.execute(sql`
+            INSERT INTO opaque_dispatch
+            SELECT (jsonb_populate_record(d, jsonb_build_object(
+              'dispatch_id', 'other-' || n, 'execution_id', other.id, 'outbox_id', 'other-' || n
+            ))).*
+            FROM opaque_dispatch d,
+              (SELECT n, gen_random_uuid()::text AS id FROM generate_series(1, 10001) n) other
+            WHERE d.execution_id = ${id}
+          `);
+        const others = [
+          ...(await harness.spineDb.execute<{ id: string }>(
+            sql`SELECT execution_id AS id FROM opaque_dispatch WHERE execution_id <> ${id}`,
+          )),
+        ];
+        expect(others).toHaveLength(10_001);
+        for (let at = 0; at < others.length; at += 200) {
+          await Promise.all(
+            others
+              .slice(at, at + 200)
+              .map((other) => worker.status(other.id).catch(() => undefined)),
+          );
+        }
+      };
+      const errorHook: unknown[] = [];
       const worker = createFlowEngine({
         db: harness.spineDb,
         registry,
         workerId: 'worker',
-        stepDeps: { executeCapability: step.executeCapability, evaluateCondition: () => true },
+        stepDeps: {
+          executeCapability: async (name: string, stepCtx: ExecutionContext) => {
+            const done = await step.executeCapability(name, stepCtx);
+            return when === 'failing' ? { success: false as const, error: 'broken' } : done;
+          },
+          evaluateCondition: () => true,
+        },
+        audit: {
+          record: async (action: string, meta?: Record<string, unknown>) => {
+            if (action === 'flow.failed.slow') await meetOthers(String(meta?.executionId));
+          },
+        },
+        onFlowError: (info) => {
+          errorHook.push(info.db);
+        },
         spineDispatch: {
           db: harness.spineDb,
           resolver: createSingleDataPlaneResolver(harness.tenantDb),
@@ -299,32 +344,19 @@ describe('what a running step is checked against', () => {
       const { id } = await worker.start('slow', {}, { ...auth, tenantId: 'tenant-a' });
       const running = run(worker, id);
       await vi.waitFor(() => expect(step.seen.signal).toBeDefined());
-
-      // More executions than the engine remembers the plane of, each looked up once.
-      await harness.spineDb.execute(sql`
-        INSERT INTO opaque_dispatch
-        SELECT (jsonb_populate_record(d, jsonb_build_object(
-          'dispatch_id', 'other-' || n, 'execution_id', other.id, 'outbox_id', 'other-' || n
-        ))).*
-        FROM opaque_dispatch d,
-          (SELECT n, gen_random_uuid()::text AS id FROM generate_series(1, 10001) n) other
-        WHERE d.execution_id = ${id}
-      `);
-      const others = [
-        ...(await harness.spineDb.execute<{ id: string }>(
-          sql`SELECT execution_id AS id FROM opaque_dispatch WHERE execution_id <> ${id}`,
-        )),
-      ];
-      expect(others).toHaveLength(10_001);
-      for (let at = 0; at < others.length; at += 200) {
-        await Promise.all(
-          others.slice(at, at + 200).map((other) => worker.status(other.id).catch(() => undefined)),
-        );
+      if (when === 'running') {
+        await meetOthers(id);
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect(step.seen.signal?.aborted).toBe(false);
       }
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      expect(step.seen.signal?.aborted).toBe(false);
       step.release();
-      expect((await running).result?.status).toBe('completed');
+      const failed = when === 'failing';
+      expect((await running).result?.status).toBe(failed ? 'failed' : 'completed');
+      expect(errorHook).toEqual(failed ? [harness.tenantDb] : []);
+      expect(await loadExecutionState(harness.tenantDb, id, harness.coreSchema)).toMatchObject({
+        status: failed ? 'failed' : 'succeeded',
+        terminal: true,
+      });
     } finally {
       step.release();
       await harness.close();

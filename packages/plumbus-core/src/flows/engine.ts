@@ -549,14 +549,31 @@ export function createFlowEngine(config: FlowEngineConfig) {
   function setBounded<V>(map: Map<string, V>, key: string, value: V): void {
     if (map.size >= MAX_EXECUTION_CACHE_ENTRIES && !map.has(key)) {
       for (const oldest of map.keys()) {
-        // Never what a running execution is found by: its heartbeat, cancel check and commits
+        // Never what an execution in use is found by: its heartbeat, cancel check and commits
         // would look for it on the engine's own database and read a healthy step as lost.
-        if (claims.has(oldest) || activeStepTokens.has(oldest)) continue;
+        if (claims.has(oldest) || inUse.has(oldest)) continue;
         map.delete(oldest);
         break;
       }
     }
     map.set(key, value);
+  }
+
+  /**
+   * Executions an operation of this engine is working on, with how many. A claim is dropped at
+   * the last commit; the audit, the error hook and the durable state that follow still need the
+   * plane.
+   */
+  const inUse = new Map<string, number>();
+  async function whileInUse<T>(executionId: string, work: () => Promise<T>): Promise<T> {
+    inUse.set(executionId, (inUse.get(executionId) ?? 0) + 1);
+    try {
+      return await work();
+    } finally {
+      const left = (inUse.get(executionId) ?? 1) - 1;
+      if (left > 0) inUse.set(executionId, left);
+      else inUse.delete(executionId);
+    }
   }
 
   function evictExecutionMetadata(executionId: string): void {
@@ -726,6 +743,13 @@ export function createFlowEngine(config: FlowEngineConfig) {
    * and `db` answers as before.
    */
   async function withLocatedStore<T>(
+    executionId: string,
+    work: (store: PostgresJsDatabase) => Promise<T>,
+  ): Promise<T> {
+    return whileInUse(executionId, () => withLocatedStoreInUse(executionId, work));
+  }
+
+  async function withLocatedStoreInUse<T>(
     executionId: string,
     work: (store: PostgresJsDatabase) => Promise<T>,
   ): Promise<T> {
@@ -1683,6 +1707,14 @@ export function createFlowEngine(config: FlowEngineConfig) {
     ctx: ExecutionContext,
     leaseToken?: string,
   ): Promise<FlowExecution> {
+    return whileInUse(executionId, () => runNextInUse(executionId, ctx, leaseToken));
+  }
+
+  async function runNextInUse(
+    executionId: string,
+    ctx: ExecutionContext,
+    leaseToken?: string,
+  ): Promise<FlowExecution> {
     let token = leaseToken ?? claims.get(executionId);
     if (!token) {
       const claimed = await claimExecution(executionId);
@@ -2283,6 +2315,12 @@ export function createFlowEngine(config: FlowEngineConfig) {
         stepCodeDone = true;
         if (isAbandoned(token)) {
           throw new FlowStepAbandonedError(executionId, { workerId, step: currentStepName });
+        }
+        if (leaseLost) {
+          throw new LeaseLostError(
+            `Lease lost during the branches of step "${currentStepName}" of flow execution "${executionId}"`,
+            { executionId, workerId, step: currentStepName },
+          );
         }
 
         // Merge branch history entries after all branches complete (avoids concurrent mutation)
@@ -3202,6 +3240,14 @@ export function createFlowEngine(config: FlowEngineConfig) {
    * finalized.
    */
   async function markFailedFromRunner(
+    executionId: string,
+    error: unknown,
+    leaseToken?: string,
+  ): Promise<boolean> {
+    return whileInUse(executionId, () => markFailedFromRunnerInUse(executionId, error, leaseToken));
+  }
+
+  async function markFailedFromRunnerInUse(
     executionId: string,
     error: unknown,
     leaseToken?: string,
