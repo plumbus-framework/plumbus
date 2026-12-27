@@ -259,7 +259,9 @@ ${exp}function sharedQuery<T>(
   });
 }
 
-// A change (any POST) may make a running GET's answer stale: later GETs go to the server.
+// A change makes the answer of a query that is running stale: later queries go to the server.
+// Called when a change is sent and again when it has ended: a query sent in between may have
+// been answered from before the change, and a re-read after it must not join that one.
 ${exp}function forgetSharedQueries(): void {
   inFlightQueries.clear();
 }`;
@@ -514,6 +516,9 @@ export type ${pascal}Output = ${outputType};`;
 
 // ── Client Function Generator ──
 
+/** Answered, refused or lost: whatever the change did, no later query may join one sent before its end. */
+const FORGET_WHEN_ENDED = '.finally(forgetSharedQueries)';
+
 /** Generate a typed fetch-based API client function */
 export function generateTypedClient(
   cap: CapabilityContract,
@@ -548,12 +553,14 @@ export function generateTypedClient(
   const fetchHeaders =
     method === 'GET' ? 'options?.headers' : 'withIdempotencyKey(options?.headers)';
 
+  const isQuery = cap.kind === 'query';
+  const forgets = !isQuery && config?.dedupeQueries;
   const request = `const response = await fetch(${fetchUrl}, {
     method: "${method}",
     ...clientFetchInit("${method}", ${fetchHeaders}),${fetchBody}
     signal: options?.signal,
     keepalive: options?.keepalive,
-  });
+  })${forgets ? FORGET_WHEN_ENDED : ''};
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
     const err = body.error ?? body;
@@ -569,7 +576,6 @@ export function generateTypedClient(
   // A Response can be read once, so a streamed answer is never shared between callers.
   // Any read-only query capability (GET or POST-with-body) shares concurrent identical calls
   // and never clears in-flight shared queries; only mutations (action/job) call forgetSharedQueries().
-  const isQuery = cap.kind === 'query';
   if (isQuery && config?.dedupeQueries && !streamed) {
     const sharedRequest = request.replace('signal: options?.signal,', 'signal,');
     const cacheKey =
@@ -591,7 +597,7 @@ export function generateTypedClient(
 }`;
   }
 
-  const forget = !isQuery && config?.dedupeQueries ? '\n  forgetSharedQueries();' : '';
+  const forget = forgets ? '\n  forgetSharedQueries();' : '';
   return `${jsdoc}export async function ${fnName}(
   input: ${pascal}Input,
   options?: { headers?: Record<string, string>; signal?: AbortSignal; keepalive?: boolean },
@@ -645,7 +651,7 @@ function generateUploadClient(
     ...init,
     body: request.body as BodyInit,
     signal: request.signal,
-  });
+  })${config?.dedupeQueries ? FORGET_WHEN_ENDED : ''};
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
     const err = body.error ?? body;
@@ -783,7 +789,7 @@ export function generateFlowTrigger(
     ...clientFetchInit("POST", withIdempotencyKey(options?.headers)),
     body: JSON.stringify(input),
     keepalive: options?.keepalive,
-  });
+  })${config?.dedupeQueries ? FORGET_WHEN_ENDED : ''};
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
     const err = body.error ?? body;

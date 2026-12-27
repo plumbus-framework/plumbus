@@ -396,3 +396,74 @@ describe('shared GETs at runtime', () => {
     expect(calls).toHaveLength(2);
   });
 });
+
+describe('a query sent while a change is under way (dedupeQueries)', () => {
+  /** The generated client, run against a server whose every answer waits until the test gives it. */
+  function runClient() {
+    const code = generateClientModule(capabilities, flows, { dedupeQueries: true });
+    const js = ts.transpileModule(code, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+    const sent: Array<{
+      url: string;
+      answer: (data: unknown, ok?: boolean) => void;
+      lose: () => void;
+    }> = [];
+    const fetch = (url: string) =>
+      new Promise((resolve, reject) => {
+        sent.push({
+          url,
+          answer: (data, ok = true) =>
+            resolve({
+              ok,
+              status: ok ? 200 : 409,
+              headers: new Headers(),
+              json: async () => (ok ? { data } : { error: { message: 'no' } }),
+            }),
+          lose: () => reject(new TypeError('network')),
+        });
+      });
+    const module = { exports: {} as Record<string, (input: unknown) => Promise<{ ok: boolean }>> };
+    new Function('module', 'exports', 'require', 'fetch', js)(
+      module,
+      module.exports,
+      () => ({ getAuthHeaders: () => ({}), csrfHeaders: () => ({}) }),
+      fetch,
+    );
+    const call = (name: string, input: unknown) => {
+      const fn = module.exports[name];
+      if (!fn) throw new Error(`the client has no ${name}`);
+      return fn(input);
+    };
+    const request = (at: number) => {
+      const found = sent[at];
+      if (!found) throw new Error(`request ${at} was not sent`);
+      return found;
+    };
+    return { call, request, sent };
+  }
+
+  for (const [change, input] of [
+    ['approveRefund', { id: '1' }],
+    ['startRefundReview', {}],
+  ] as const) {
+    for (const end of ['answered', 'refused', 'lost'] as const) {
+      it(`is not joined by a query sent after the change ended: ${change}, ${end}`, async () => {
+        const { call, request, sent } = runClient();
+        const changing = call(change, input).catch(() => undefined);
+        // A background refresh leaves while the change is under way: the server may answer it from before the change.
+        const during = call('getInvoice', { id: '1' });
+        if (end === 'lost') request(0).lose();
+        else request(0).answer({ ok: true, executionId: 'e', status: 's' }, end === 'answered');
+        await changing;
+        // The re-read after the change is a request of its own, and gets its own answer.
+        const after = call('getInvoice', { id: '1' });
+        expect(sent).toHaveLength(3);
+        request(1).answer({ ok: false });
+        request(2).answer({ ok: true });
+        expect(await during).toEqual({ ok: false });
+        expect(await after).toEqual({ ok: true });
+      });
+    }
+  }
+});

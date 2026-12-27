@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.10.0-beta.12 — 2026-12-27 — a re-read after a change is never answered from before it
+
+Peer ranges unchanged. No migration; regenerate the client to pick it up.
+
+- **`dedupeQueries`:** a change (action, job, upload or flow start) clears the shared in-flight queries when it is sent **and again when it has ended**, whether it was answered, refused or lost. Before, a query sent while the change was under way (a background refresh) could be answered from before it, and the re-read after the change joined that request and showed the old data until the next refresh.
+
 ## 0.10.0-beta.11 — 2026-12-14 — tree-shakeable i18n config and POST query dedupe
 
 Peer ranges unchanged. Regenerate the client and i18n modules to pick it up. If any code imports `localeSchema` or `rtlLocaleSchema`, import them from `./i18n/schema/locale` instead of `./i18n` or `./i18n/config`.
