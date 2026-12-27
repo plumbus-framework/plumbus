@@ -1,7 +1,10 @@
 # @plumbus/core changelog
 
-## Unreleased
+## 0.9.0-beta.34 — 2026-12-27 — AI overrides per tenant; a broken `app/server.ts` stops the command; nullable enums accept null in OpenAPI
 
+Peer ranges unchanged. No migration. Generated OpenAPI documents change: commit them again after upgrading.
+
+- **OpenAPI: a nullable enum or literal lists `null` among its values.** `z.enum(['a', 'b']).nullable()` was written as `{ type: ['string', 'null'], enum: ['a', 'b'] }` in 3.1 and `{ type: 'string', nullable: true, enum: ['a', 'b'] }` in 3.0. In both, the `enum` still refuses `null`, so a client that validates answers rejected a correct one, and generated types left `null` out. The document now matches what the capability accepts and answers. Schemas sent to AI providers (draft-07) are unchanged. Use `@plumbus/api` 0.4.0-beta.10 for `plumbus api diff`: an older one reports the added `null` as a type change.
 - **`resolveAiOverrides`: simultaneous AI calls of two tenants no longer share one answer.** The lookup in progress was shared by the whole process, so a call could run with another tenant's output limit, temperature or default model. It is shared within one tenant now; a call that names no tenant asks for itself, and every `generate`, `generateWithUsage` and `streamGenerate` runs on its own answer, also when two calls on one service are answered at the same moment.
 - **An `app/server.ts` that cannot be loaded is an error.** An import that threw (a missing module, a setting read at load) was swallowed, and every command that uses the file's hooks (`start`, `dev`, the worker, `mcp serve` and others) ran without any of the app's hooks: its flow access check, data-plane resolver, AI limits and `onBoot`. Loading it now fails and names the file and the cause, and `start`, `dev`, the worker and `mcp serve` do not start; `dev` exits with code 1 when it could not start. `dev --json`, which starts nothing and reads the settings of the environment only, does so when those are invalid. An app without the file starts as before.
 

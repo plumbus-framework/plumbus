@@ -121,6 +121,37 @@ describe('diffOpenApi across OpenAPI document versions', () => {
     expect(diff.breaking.some((e) => e.kind === 'changed-response-type')).toBe(false);
   });
 
+  it('reads a null among the values of a nullable enum as nullability, in either direction', () => {
+    const withTier = (doc: OpenApiDocument, tier: Record<string, unknown>) => {
+      const copy = structuredClone(doc);
+      const get = (copy.paths['/refunds/{refundId}'] as Record<string, never>).get as never;
+      const data = (get as { responses: Record<string, ReturnType<typeof refundResponseSchema>> })
+        .responses['200']?.content as {
+        'application/json': {
+          schema: { allOf: [unknown, { properties: { data: { properties: object } } }] };
+        };
+      };
+      const { properties } = data['application/json'].schema.allOf[1].properties.data;
+      Object.assign(properties, { tier });
+      return copy;
+    };
+    const before = withTier(docV31(), { type: ['string', 'null'], enum: ['a', 'b'] });
+    const after = withTier(docV31(), { type: ['string', 'null'], enum: ['a', 'b', null] });
+    const v30 = withTier(docV30(), { type: 'string', enum: ['a', 'b', null], nullable: true });
+    for (const [prev, next] of [
+      [before, after],
+      [after, before],
+      [v30, after],
+      [before, v30],
+    ] as const) {
+      expect(diffOpenApi(prev, next).breaking).toEqual([]);
+    }
+    const narrowed = withTier(docV31(), { type: ['string', 'null'], enum: ['a', null] });
+    expect(diffOpenApi(after, narrowed).breaking.map((entry) => entry.kind)).toContain(
+      'enum-value-removed',
+    );
+  });
+
   it('treats a one-member enum and const as the same permitted value', () => {
     const diff = diffOpenApi(docV30(), docV31());
 

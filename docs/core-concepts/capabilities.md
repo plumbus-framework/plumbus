@@ -375,7 +375,7 @@ The same holds for entities, events, flows, prompts, and translations in their d
 Running `plumbus generate` produces typed artifacts from capability contracts:
 
 - **`capability-types.ts`** — `Input`/`Output` types inferred from Zod schemas, plus a `CapabilityName` union type
-- **`openapi.json`** — OpenAPI 3.1 operations for `exposeAs: ['api']` capabilities whose query parameters, request bodies, and `{ data }`-wrapped 200 responses come from the same Zod schemas. Nullable Zod fields are emitted as `type: ["string", "null"]` (not OpenAPI 3.0 `nullable: true`)
+- **`openapi.json`** — OpenAPI 3.1 operations for `exposeAs: ['api']` capabilities whose query parameters, request bodies, and `{ data }`-wrapped 200 responses come from the same Zod schemas. Nullable Zod fields are emitted as `type: ["string", "null"]` (not OpenAPI 3.0 `nullable: true`), and a nullable enum lists `null` among its values
 
 Typed fetch clients and React hooks are not written here. Use `plumbus ui generate`. Re-running `plumbus generate` removes leftover `.plumbus/generated/clients/` files from older releases.
 

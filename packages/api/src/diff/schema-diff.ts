@@ -54,10 +54,14 @@ function unwrapNullable(schema: JsonSchema): { schema: JsonSchema; nullable: boo
 /**
  * Enumerated values, however the dialect spells them. JSON Schema 2020-12 (and therefore
  * OpenAPI 3.1) prefers `const: value` where OpenAPI 3.0 emits a single-member `enum`.
+ *
+ * A `null` among the values is nullability, not a value (`unwrapNullable`): documents generated
+ * before `@plumbus/core` 0.9.0-beta.34 left it out of a nullable enum, and are the same contract.
  */
 function enumValues(schema: JsonSchema): unknown[] | undefined {
   if (Array.isArray(schema.enum)) {
-    return schema.enum as unknown[];
+    const values = (schema.enum as unknown[]).filter((value) => value !== null);
+    return values.length > 0 ? values : (schema.enum as unknown[]);
   }
   if (schema.const !== undefined) {
     return [schema.const];

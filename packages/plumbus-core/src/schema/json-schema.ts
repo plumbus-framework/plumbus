@@ -15,6 +15,8 @@ import { z } from 'zod';
  * - `z.date()` as a `date-time` string, `z.bigint()` as an `int64` integer;
  * - `z.unknown()`, `z.any()` and `.catch()` properties not required (they accept a missing key),
  *   and no `default` for a `.catch()` value;
+ * - a nullable enum or literal with `null` among its values in OpenAPI 3.0, where `nullable` alone
+ *   does not allow it (the one place this differs from zod-to-json-schema);
  * - discriminated unions as `anyOf`, unions of literals as one `enum` (draft-07), and records
  *   without `propertyNames`;
  * - no `$schema` key, the old key order, and `required` in the order of `properties`.
@@ -424,6 +426,10 @@ function normalize(node: unknown, target: JsonSchemaTarget): unknown {
       const merged = literalUnion(out.anyOf);
       if (merged) out = merged;
     }
+  } else if (out.nullable === true && out.type !== undefined && Array.isArray(out.enum)) {
+    // `nullable` widens `type` only: OpenAPI 3.0 still refuses a null its `enum` does not list.
+    // The untyped `{ enum: ['null'], nullable: true }` of `z.null()` stays as it is.
+    if (!out.enum.includes(null)) out.enum = [...out.enum, null];
   }
   return ordered(out);
 }

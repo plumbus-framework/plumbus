@@ -114,6 +114,24 @@ describe('zodToJsonSchemaObject keeps the zod 3 output shape', () => {
     expect(JSON.stringify(json)).toContain('^.{3}$');
   });
 
+  it('lists null among the values of a nullable enum or literal in OpenAPI 3.0, and leaves draft-07 alone', () => {
+    const schema = z.object({
+      kind: z.enum(['a', 'b']).nullable(),
+      only: z.literal('x').nullable(),
+      plain: z.enum(['a', 'b']),
+      nothing: z.null(),
+    });
+    expect(zodToJsonSchemaObject(schema, 'openapi-3.0').properties).toEqual({
+      kind: { type: 'string', enum: ['a', 'b', null], nullable: true },
+      only: { type: 'string', enum: ['x', null], nullable: true },
+      plain: { type: 'string', enum: ['a', 'b'] },
+      nothing: { enum: ['null'], nullable: true },
+    });
+    expect(zodToJsonSchemaObject(z.enum(['a', 'b']).nullable())).toEqual({
+      anyOf: [{ type: 'string', enum: ['a', 'b'] }, { type: 'null' }],
+    });
+  });
+
   it('writes an empty enum as one, so the provider check can refuse it', () => {
     expect(zodToJsonSchemaObject(z.enum([] as never))).toEqual({ type: 'string', enum: [] });
   });
