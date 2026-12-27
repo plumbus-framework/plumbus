@@ -3,7 +3,7 @@
 ## Unreleased
 
 - **`resolveAiOverrides`: simultaneous AI calls of two tenants no longer share one answer.** The lookup in progress was shared by the whole process, so a call could run with another tenant's output limit, temperature or default model. It is shared within one tenant now; a call that names no tenant asks for itself, and every call runs on its own answer, also when two calls on one service are answered at the same moment.
-- **An `app/server.ts` that cannot be loaded stops the command.** An import that threw (a missing module, a setting read at load) was swallowed, and `start`, `dev`, the worker, `mcp serve` and `flow schedule sync` ran without any of the app's hooks: its flow access check, data-plane resolver, AI limits and `onBoot`. The command now fails and names the file and the cause; `dev` exits with code 1 when it could not start or its configuration is invalid. An app without the file starts as before.
+- **An `app/server.ts` that cannot be loaded stops the command.** An import that threw (a missing module, a setting read at load) was swallowed, and `start`, `dev`, the worker, `mcp serve` and `flow schedule sync` ran without any of the app's hooks: its flow access check, data-plane resolver, AI limits and `onBoot`. The command now fails and names the file and the cause; `dev` exits with code 1 when it could not start or its configuration is invalid, with `--json` too. An app without the file starts as before.
 
 ## 0.9.0-beta.33 — 2026-12-27 — a cancel from another process stops the step in seconds; tenant planes are pruned
 

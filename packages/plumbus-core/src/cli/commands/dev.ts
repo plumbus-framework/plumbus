@@ -353,6 +353,7 @@ export function registerDevCommand(program: Command): void {
             2,
           ),
         );
+        if (!result.validation.valid) process.exitCode = 1;
         return;
       }
 

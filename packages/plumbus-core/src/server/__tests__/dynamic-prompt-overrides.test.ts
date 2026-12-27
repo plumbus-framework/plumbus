@@ -265,23 +265,28 @@ describe('resolveAiOverrides over PROMPT_{NAME}_* env overrides', () => {
       'model-of-t2',
     ]);
 
-    // Calls that name no tenant may be for two: each asks for itself.
+    // Calls that name no tenant, or a blank one, may be for two: each asks for itself.
     const unnamed = [1, 2].map(() => ai.generateWithUsage({ prompt: 'plain', input }));
-    expect(answers).toHaveLength(4);
+    const blank = [call(''), call('')];
+    expect(answers).toHaveLength(6);
     answers[2]?.({ defaultModel: 'model-of-one-host' });
     answers[3]?.({ defaultModel: 'model-of-another-host' });
-    await Promise.all(unnamed);
-    // Both answers arrive before either call goes on, and each call still runs on its own.
+    answers[4]?.({ defaultModel: 'model-of-a-third-host' });
+    answers[5]?.({ defaultModel: 'model-of-a-fourth-host' });
+    await Promise.all([...unnamed, ...blank]);
+    // The answers arrive before any call goes on, and each call still runs on its own.
     expect(openai.requests.slice(3).map((r) => r.model)).toEqual([
       'model-of-one-host',
       'model-of-another-host',
+      'model-of-a-third-host',
+      'model-of-a-fourth-host',
     ]);
 
     // A subsequent sequential call refreshes fresh overrides.
     const next = call('t1');
-    expect(answers).toHaveLength(5);
-    answers[4]?.({ defaultModel: 'second-model' });
+    expect(answers).toHaveLength(7);
+    answers[6]?.({ defaultModel: 'second-model' });
     await next;
-    expect(openai.requests[5]?.model).toBe('second-model');
+    expect(openai.requests[7]?.model).toBe('second-model');
   });
 });

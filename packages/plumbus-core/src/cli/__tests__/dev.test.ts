@@ -243,6 +243,17 @@ describe('CLI dev command', () => {
       exit.mockRestore();
     });
 
+    it('says so in the exit code of --json, too', async () => {
+      const before = process.exitCode;
+      vi.stubEnv('DATABASE_POOL_SIZE', '0');
+      const program = new Command();
+      registerDevCommand(program);
+      await program.parseAsync(['node', 'plumbus', 'dev', '--port', LISTEN_PORT, '--json']);
+      expect(process.exitCode).toBe(1);
+      process.exitCode = before;
+      vi.unstubAllEnvs();
+    });
+
     it('passes discovered capabilities to createServer', async () => {
       await startDevServer({ db: {} as never, port: LISTEN_PORT });
       expect(createServer).toHaveBeenCalled();

@@ -1062,12 +1062,13 @@ function wrapWithDynamicOverrides(
     // Coalesce concurrent override lookups across the root service and request-scoped
     // `withContext()` wrappers so N simultaneous AI calls of one tenant share one resolver query.
     // A call that names no tenant asks for itself: the hook may know its tenant another way (the
-    // request's host, say), and two public requests can be for two tenants.
+    // request's host, say), and two public requests can be for two tenants. A blank id names none.
     const tenantId = aiServiceConfig.budget?.tenantId;
-    let pending = tenantId === undefined ? undefined : refreshState.inflight.get(tenantId);
+    const shared = tenantId !== undefined && tenantId.trim() !== '';
+    let pending = shared ? refreshState.inflight.get(tenantId) : undefined;
     if (!pending) {
       pending = resolver(db);
-      if (tenantId !== undefined) {
+      if (shared) {
         refreshState.inflight.set(tenantId, pending);
         const settled = () => {
           refreshState.inflight.delete(tenantId);
