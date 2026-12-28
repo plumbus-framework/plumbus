@@ -27,7 +27,7 @@ import { BackoffStrategy } from '../types/enums.js';
 import type { FlowDefinition, FlowStep, ParallelStep } from '../types/flow.js';
 import type { AuthContext } from '../types/security.js';
 import type { FlowRegistry } from './registry.js';
-import { flowExecutionsTable } from './schema.js';
+import { flowExecutionsTable, flowScheduleTicksTable } from './schema.js';
 import {
   assertTransition,
   FlowStatus,
@@ -155,6 +155,7 @@ interface FlowExecutionRow {
   authSnapshotJson: unknown;
   correlationId: string | null;
   triggerEventId: string | null;
+  scheduleTickId?: string | null;
   createdAt: Date;
   updatedAt: Date;
   completedAt: Date | null;
@@ -173,6 +174,9 @@ function resolveFlowStepAuth(row: FlowExecutionRow): AuthContext | null {
   if (result.data.userId != null && result.data.userId !== row.actor) return null;
   return result.data;
 }
+
+/** Never a real claim token. */
+const NO_CLAIM_TOKEN = '00000000-0000-0000-0000-000000000000';
 
 interface FlowExecutionUpdate {
   status?: string;
@@ -537,17 +541,16 @@ export function createFlowEngine(config: FlowEngineConfig) {
     const result = await db
       .update(flowExecutionsTable)
       .set({
-        leaseExpiresAt: sql`now() + ${leaseDurationInterval}::interval`,
+        // This update can wait for a transaction that renews the claim itself: `now()` would then
+        // be long past, and must not shorten what that transaction wrote.
+        leaseExpiresAt: sql`greatest(${flowExecutionsTable.leaseExpiresAt}, clock_timestamp() + ${leaseDurationInterval}::interval)`,
         updatedAt: new Date(),
       })
       .where(
         and(
           eq(flowExecutionsTable.id, executionId),
           eq(flowExecutionsTable.leaseOwner, workerId),
-          eq(
-            flowExecutionsTable.leaseToken,
-            claimScope.getStore()?.token ?? '00000000-0000-0000-0000-000000000000',
-          ),
+          eq(flowExecutionsTable.leaseToken, claimScope.getStore()?.token ?? NO_CLAIM_TOKEN),
           sql`${flowExecutionsTable.leaseExpiresAt} > now()`,
           eq(flowExecutionsTable.status, FlowStatus.Running),
         ),
@@ -628,6 +631,16 @@ export function createFlowEngine(config: FlowEngineConfig) {
       }
       throw err;
     }
+  }
+
+  /** When a schedule tick was due; undefined when its row is gone. */
+  async function tickTime(tickId: string): Promise<Date | undefined> {
+    const rows = await db
+      .select({ scheduledFor: flowScheduleTicksTable.scheduledFor })
+      .from(flowScheduleTicksTable)
+      .where(eq(flowScheduleTicksTable.id, tickId))
+      .limit(1);
+    return rows[0]?.scheduledFor;
   }
 
   async function runClaimedStep(
@@ -761,11 +774,60 @@ export function createFlowEngine(config: FlowEngineConfig) {
     // pass it explicitly. An explicit `signal` in the call overrides the
     // step default. See AIService type for the per-method signal parameter.
     const scopedAi =
-      ctx.ai.withContext?.({ tenantId: flowAuth.tenantId, actor: flowAuth.userId }) ?? ctx.ai;
+      ctx.ai.withContext?.({
+        tenantId: flowAuth.tenantId,
+        actor: flowAuth.userId,
+        runId: executionId,
+      }) ?? ctx.ai;
     const flowAi = wrapAiWithDefaultSignal(scopedAi, stepAc.signal);
+
+    /** See `FlowLeaseGuard.assert`. */
+    const assertLeaseIn = async (tx: PostgresJsDatabase): Promise<void> => {
+      if (isAbandoned(token)) {
+        throw new FlowStepAbandonedError(executionId, { workerId, step: currentStepName });
+      }
+      // `now()` is when the transaction began, which can be long ago.
+      const owned = await tx
+        .update(flowExecutionsTable)
+        .set({
+          leaseExpiresAt: sql`clock_timestamp() + ${`${leaseDurationMs} milliseconds`}::interval`,
+        })
+        .where(
+          and(
+            eq(flowExecutionsTable.id, executionId),
+            eq(flowExecutionsTable.leaseOwner, workerId),
+            token === undefined
+              ? isNull(flowExecutionsTable.leaseToken)
+              : eq(flowExecutionsTable.leaseToken, token),
+            sql`${flowExecutionsTable.leaseExpiresAt} > clock_timestamp()`,
+            eq(flowExecutionsTable.status, FlowStatus.Running),
+          ),
+        )
+        .returning({ id: flowExecutionsTable.id });
+      if (owned.length === 0) {
+        throw new LeaseLostError(
+          `Lease lost for flow execution "${executionId}" (worker: ${workerId}); its transaction rolls back`,
+          { executionId, workerId, step: currentStepName },
+        );
+      }
+      // The worker may have shut down while this waited for the row.
+      if (isAbandoned(token)) {
+        throw new FlowStepAbandonedError(executionId, { workerId, step: currentStepName });
+      }
+    };
+
+    const scheduledFor = row.scheduleTickId ? await tickTime(row.scheduleTickId) : undefined;
 
     const flowCtx: ExecutionContext = {
       ...ctx,
+      __runtime: {
+        ...ctx.__runtime,
+        flowLease: {
+          assert: assertLeaseIn,
+          enforce: flow.fenceWrites === true,
+        },
+      },
+      ...(scheduledFor !== undefined ? { schedule: { scheduledFor } } : {}),
       auth: flowAuth,
       data: flowData,
       events: flowEvents,

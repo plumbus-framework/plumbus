@@ -1,3 +1,5 @@
+import { withDecisionSpendLimits, withSpendLimits } from './spend/guard.js';
+import type { AISpendLimiter } from './spend/types.js';
 import type {
   DecisionRuntimeConfig,
   DecisionRuntimeModule,
@@ -76,6 +78,11 @@ export interface AIServiceConfig {
   decisions?: DecisionRuntimeConfig;
   promptRegistry?: PromptRegistry;
   costTracker?: CostTracker;
+  /**
+   * Hard spending limits: every billable call reserves its maximum cost before it is sent, and
+   * is refused when a limit has no room, or when its price or maximum is unknown.
+   */
+  spendLimiter?: AISpendLimiter;
   ragPipeline?: RAGPipeline;
   explainability?: AIExplainabilityTracker;
   security?: AISecurityConfig;
@@ -104,6 +111,8 @@ export interface AIServiceConfig {
   budget?: {
     tenantId?: string;
     actor?: string;
+    /** Flow execution the calls belong to; the `run` scope of spending limits. */
+    runId?: string;
   };
   /**
    * Optional framework hook fired after every AI call completes and the
@@ -138,6 +147,9 @@ function resolveReasoningOverride(
 // reuse converted Zod→JSON provider schemas without leaking unreachable schemas.
 const sharedResponseSchemaCache = new WeakMap<z.ZodTypeAny, Record<string, unknown>>();
 
+/** Operations recorded after the fact by speech layers, not sent through a provider adapter. */
+const UNRESERVED_OPERATIONS = new Set<string>(['transcribe', 'synthesize', 'transport']);
+
 export function createAIService(config: AIServiceConfig): AIService {
   const {
     providers,
@@ -148,12 +160,33 @@ export function createAIService(config: AIServiceConfig): AIService {
     explainability,
     security,
     onAICostRecorded,
+    spendLimiter,
   } = config;
   const responseSchemaCache = sharedResponseSchemaCache;
 
-  function resolveProvider(providerName?: string): AIProviderAdapter {
+  /** Who a call is for, as spending limits see it. */
+  function spendContext(operation: string, costContext: AICostContext | undefined) {
+    return {
+      operation,
+      tenantId: config.budget?.tenantId,
+      actor: config.budget?.actor,
+      runId: config.budget?.runId,
+      ...(costContext ? { costContext } : {}),
+      ...(config.defaultModel !== undefined ? { defaultModel: config.defaultModel } : {}),
+    };
+  }
+
+  function resolveProvider(
+    providerName: string | undefined,
+    operation: 'generate' | 'extract' | 'classify',
+    costContext: AICostContext | undefined,
+  ): AIProviderAdapter {
     const name = providerName ?? defaultProvider;
-    const adapter = providers[name];
+    const registered = providers[name];
+    const adapter =
+      registered && spendLimiter
+        ? withSpendLimits(registered, spendLimiter, spendContext(operation, costContext))
+        : registered;
     if (!adapter) {
       const available = Object.keys(providers).join(', ');
       throw new Error(`AI provider "${name}" not configured. Available: ${available}`);
@@ -296,6 +329,23 @@ export function createAIService(config: AIServiceConfig): AIService {
       timestamp: new Date(),
     };
     costTracker?.record(finalEntry);
+    // Speech is billed outside ctx.ai, so it has no reservation; the limits still count it.
+    if (spendLimiter && finalEntry.cost != null && UNRESERVED_OPERATIONS.has(entry.operation)) {
+      const { defaultModel: _defaultModel, ...identity } = spendContext(
+        entry.operation,
+        costContext,
+      );
+      try {
+        await spendLimiter.record(
+          { ...identity, provider: finalEntry.provider, model: finalEntry.model },
+          finalEntry.cost,
+        );
+      } catch (err) {
+        console.error(
+          `[plumbus:ai] Could not count ${entry.operation} spend against the limits: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
     if (onAICostRecorded) {
       try {
         await onAICostRecorded(structuredClone(finalEntry), costContext);
@@ -474,6 +524,8 @@ export function createAIService(config: AIServiceConfig): AIService {
     // Resolve provider: per-call > prompt-level > default
     const activeProvider = resolveProvider(
       params.provider ?? ('provider' in promptInfo ? promptInfo.provider : undefined),
+      'generate',
+      params.costContext,
     );
 
     // Check if we have a schema to validate against
@@ -757,6 +809,25 @@ export function createAIService(config: AIServiceConfig): AIService {
     return _generateCore(config);
   }
 
+  /** The decision providers, behind the spending limits when there are any. */
+  function guardedDecisions(
+    operation: string,
+    costContext: AICostContext | undefined,
+  ): DecisionRuntimeConfig | undefined {
+    const { decisions } = config;
+    if (!decisions || !spendLimiter) return decisions;
+    const { defaultModel: _defaultModel, ...identity } = spendContext(operation, costContext);
+    return {
+      ...decisions,
+      providers: Object.fromEntries(
+        Object.entries(decisions.providers).map(([name, provider]) => [
+          name,
+          withDecisionSpendLimits(provider, spendLimiter, identity),
+        ]),
+      ),
+    };
+  }
+
   async function executeDecision<const Q extends DecisionQuestions>(
     params: AIDecideConfig<Q>,
     operation: 'decide' | 'classify',
@@ -769,7 +840,7 @@ export function createAIService(config: AIServiceConfig): AIService {
     let securedInput: Record<string, unknown> = {};
     let warnings: string[] | undefined;
     let decisionName: string | undefined;
-    const result = await runtime.runDecision<Q>(params, config.decisions, {
+    const result = await runtime.runDecision<Q>(params, guardedDecisions(operation, costContext), {
       secure(input) {
         const checked = applyPromptSecurity(input);
         securedInput = checked.inputForAI;
@@ -897,6 +968,8 @@ export function createAIService(config: AIServiceConfig): AIService {
       // Resolve provider
       const activeProvider = resolveProvider(
         params.provider ?? ('provider' in promptInfo ? promptInfo.provider : undefined),
+        'generate',
+        params.costContext,
       );
 
       // Detect if the output schema is a simple single-string-field object
@@ -1355,7 +1428,7 @@ export function createAIService(config: AIServiceConfig): AIService {
       checkBudget();
 
       // extract uses default provider (no prompt-level routing)
-      const activeProvider = resolveProvider();
+      const activeProvider = resolveProvider(undefined, 'extract', params.costContext);
       const resolvedModel = config.defaultModel ?? activeProvider.name;
 
       const systemPrompt =
@@ -1513,7 +1586,7 @@ export function createAIService(config: AIServiceConfig): AIService {
       checkBudget();
 
       // Text classification retains its existing path, with optional per-call routing.
-      const activeProvider = resolveProvider(provider);
+      const activeProvider = resolveProvider(provider, 'classify', params.costContext);
       const requestedModel = model ?? config.defaultModel;
       const resolvedModel = requestedModel ?? activeProvider.name;
 
@@ -1625,7 +1698,18 @@ export function createAIService(config: AIServiceConfig): AIService {
 
       checkBudget();
 
+      if (spendLimiter && ragPipeline.supportsProviderGuard !== true) {
+        throw new AIBudgetExceededError(
+          'this RAG pipeline embeds queries outside the hard spending limits; use createRAGPipeline',
+        );
+      }
       const results = await ragPipeline.retrieve({
+        ...(spendLimiter
+          ? {
+              guardProvider: (provider: AIProviderAdapter) =>
+                withSpendLimits(provider, spendLimiter, spendContext('embed', undefined)),
+            }
+          : {}),
         query: params.query,
         tenantId: config.budget?.tenantId,
         corpus: params.corpus,

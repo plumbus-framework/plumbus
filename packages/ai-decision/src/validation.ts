@@ -72,7 +72,11 @@ export function validateDecisionRequest<Q extends DecisionQuestions>(
     if (parsed.success) {
       const { signal: _signal, timeoutMs: _timeout, ...payload } = parsed.data;
       if (Buffer.byteLength(JSON.stringify(payload), 'utf8') <= 2 * 1024 * 1024)
-        return { ...parsed.data, signal: request.signal } as DecisionRequest<Q>;
+        return {
+          ...parsed.data,
+          signal: request.signal,
+          ...(typeof request.onRetry === 'function' ? { onRetry: request.onRetry } : {}),
+        } as DecisionRequest<Q>;
     }
   } catch {
     // Cyclic/deep objects are not JSON. Never include caller state in errors.

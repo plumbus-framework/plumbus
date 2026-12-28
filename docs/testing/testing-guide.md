@@ -259,6 +259,7 @@ describe("security", () => {
       {},
       "tenant-1",
       {
+        entities: [Order], // says that Order is tenantScoped
         data: {
           Order: [
             { id: "1", tenantId: "tenant-1" },
@@ -268,8 +269,8 @@ describe("security", () => {
       },
     );
 
-    expect(sameTenantResult.success).toBe(true);
-    expect(crossTenantResult.success).toBe(false);
+    expect(sameTenantResult).toMatchObject({ data: { orders: [{ id: "1" }] } });
+    expect(crossTenantResult).toMatchObject({ data: { orders: [] } });
   });
 
   it("works with service accounts", async () => {
@@ -279,6 +280,8 @@ describe("security", () => {
   });
 });
 ```
+
+**Tenants in test data (core 0.8.12+).** In-memory data shows every row to every tenant, so a test can pass without proving isolation. Pass `entities` and `enforceTenantScope: true` to `createTestContext` or `runCapability` to apply the production rule: a tenant-scoped entity shows and changes only the caller's rows, stamps created rows with the caller's tenant, and refuses a caller without one. Data of an entity missing from `entities` is refused, because the rule cannot be applied to it. A capability with `access.tenantScoped: false` crosses tenants, as on the server. `assertTenantIsolation` turns it on when `entities` are given, and warns when it gets data without them. It returns both results and asserts nothing itself.
 
 ### Auth Helpers
 

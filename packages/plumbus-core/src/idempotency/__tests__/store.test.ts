@@ -779,7 +779,7 @@ describe('idempotencyEntity', () => {
       select: () => ({
         from: () => ({
           where: () => ({
-            limit: () => ({ __subquery: true }),
+            limit: () => ({ for: () => ({ __subquery: true }) }),
           }),
         }),
       }),

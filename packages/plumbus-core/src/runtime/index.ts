@@ -8,6 +8,7 @@ export {
   discoverRuntimeResources,
   needsJobQueuePublish,
   needsWorkerPool,
+  resolveAISpendLimiterExtension,
   resolveIdempotencyStoreExtension,
   resolveRuntimeRole,
   shouldStartApiServer,
@@ -16,6 +17,7 @@ export {
 export type {
   BuildWorkerAiServiceOptions,
   DiscoverResourcesOptions,
+  AISpendLimiterExtension,
   IdempotencyStoreExtension,
   RuntimeCommand,
   ServerExtensions,

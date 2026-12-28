@@ -1,17 +1,73 @@
 import { databaseTime } from './database-clock.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { and, eq, inArray, isNull, lt, lte, or, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, lt, lte, notInArray, or, sql } from 'drizzle-orm';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import { z } from 'zod';
 import { DataValidationError } from '../errors/index.js';
 import type { LoggerService } from '../types/context.js';
-import type { FlowDefinition } from '../types/flow.js';
+import { type FlowDefinition, ScheduleCatchUpPolicy } from '../types/flow.js';
 import type { createFlowEngine } from './engine.js';
 import type { FlowRegistry } from './registry.js';
 import { flowExecutionsTable, flowSchedulesTable, flowScheduleTicksTable } from './schema.js';
 import { createFlowExecutionRecord } from './execution-record.js';
-import { computeNextRun, validateSchedule } from './cron.js';
+import { computeNextRun, scheduleEnd, validateSchedule } from './cron.js';
 export { computeNextRun } from './cron.js';
+
+/** Runs a `catch-up` schedule starts per poll when `maxCatchUp` is not set. */
+export const DEFAULT_SCHEDULE_CATCH_UP_MAX = 3;
+/** Schedules a poll advances at most (about; the last batch is finished). */
+const SCHEDULES_PER_POLL = 50;
+/** Most missed ticks recorded as superseded when a deployment changes a backlogged schedule. */
+const MAX_SUPERSEDED_TICKS = 1_000;
+
+export interface MissedSchedulePlan {
+  /** The due ticks to start now, oldest first. */
+  slots: Date[];
+  /**
+   * The next stored `next_run_at`: after `now`, except with `preserveBacklog`, where it is the
+   * next missed tick. `null` when the schedule is finished (`until`).
+   */
+  nextRunAt: Date | null;
+}
+
+/**
+ * Decide which ticks of a due schedule to start, and what stays due. `nextRunAt` is the stored
+ * `flow_schedules.next_run_at`, the first tick not started yet.
+ *
+ * `skip` starts one run for everything overdue. `catch-up` starts one per missed tick, at most
+ * `maxCatchUp`; ticks past that are dropped, or left due for the next poll with
+ * `preserveBacklog`. Ticks after `until` never start.
+ */
+export function planMissedSchedule(input: {
+  cron: string;
+  nextRunAt: Date;
+  now: Date;
+  policy?: string;
+  maxCatchUp?: number;
+  preserveBacklog?: boolean;
+  until?: Date;
+  timezone?: string;
+}): MissedSchedulePlan {
+  const { cron, now, timezone, until } = input;
+  const ended = (tick: Date) => until !== undefined && tick.getTime() > until.getTime();
+  if (input.policy !== ScheduleCatchUpPolicy.CatchUp) {
+    const next = computeNextRun(cron, now, timezone);
+    return {
+      slots: ended(input.nextRunAt) ? [] : [input.nextRunAt],
+      nextRunAt: ended(next) ? null : next,
+    };
+  }
+  const take = Math.max(1, Math.floor(input.maxCatchUp ?? DEFAULT_SCHEDULE_CATCH_UP_MAX));
+  const slots: Date[] = [];
+  let cursor = input.nextRunAt;
+  while (slots.length < take && cursor.getTime() <= now.getTime() && !ended(cursor)) {
+    slots.push(cursor);
+    cursor = computeNextRun(cron, cursor, timezone);
+  }
+  const keepCursor = cursor.getTime() > now.getTime() || input.preserveBacklog === true;
+  const next = keepCursor ? cursor : computeNextRun(cron, now, timezone);
+  return { slots, nextRunAt: ended(next) ? null : next };
+}
 
 export interface SchedulerConfig {
   db: PostgresJsDatabase;
@@ -19,6 +75,11 @@ export interface SchedulerConfig {
   engine: ReturnType<typeof createFlowEngine>;
   logger?: LoggerService;
   pollIntervalMs?: number;
+  /**
+   * Most runs a `catchUpPolicy: 'catch-up'` schedule starts per poll. Default 3. With
+   * `preserveBacklog` the rest follows on later polls; without it the rest is dropped.
+   */
+  maxCatchUp?: number;
   /**
    * Opt-in (0.8.6+): `reconcileSchedules({ apply: true })` throws instead of
    * removing a schedule that `allowRemove` does not cover. When omitted,
@@ -55,12 +116,42 @@ function scheduleDefinition(flow: FlowDefinition) {
 function hash(value: unknown) {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }
+/** The newer schedule options, present only when set. */
+function scheduleOptions(flow: FlowDefinition) {
+  const schedule = flow.schedule;
+  const until = schedule ? scheduleEnd(schedule) : undefined;
+  return {
+    ...(schedule?.catchUpPolicy ? { catchUpPolicy: schedule.catchUpPolicy } : {}),
+    ...(schedule?.preserveBacklog ? { preserveBacklog: true } : {}),
+    ...(until ? { until: until.toISOString() } : {}),
+  };
+}
+/**
+ * The stored fingerprint of a schedule. The newer options take part only when set, so a
+ * schedule that does not use them keeps the fingerprint earlier releases stored for it.
+ */
 function definitionHash(flow: FlowDefinition) {
-  return hash({ name: flow.name, schedule: scheduleDefinition(flow), steps: flow.steps });
+  return hash({
+    name: flow.name,
+    schedule: { ...scheduleDefinition(flow), ...scheduleOptions(flow) },
+    steps: flow.steps,
+  });
+}
+/** The first tick of a new or changed schedule; `null` when it would be after `until`. */
+function firstTick(flow: FlowDefinition, now: Date, immediate: boolean): Date | null {
+  const { cron, timezone } = scheduleDefinition(flow);
+  const tick = immediate ? now : computeNextRun(cron, now, timezone);
+  const until = flow.schedule ? scheduleEnd(flow.schedule) : undefined;
+  return until && tick.getTime() > until.getTime() ? null : tick;
 }
 
 export function createFlowScheduler(config: SchedulerConfig) {
   const { db, registry, engine, logger = console, pollIntervalMs = 60000 } = config;
+  const maxCatchUp = config.maxCatchUp ?? DEFAULT_SCHEDULE_CATCH_UP_MAX;
+  if (!Number.isInteger(maxCatchUp) || maxCatchUp < 1)
+    throw new DataValidationError('maxCatchUp must be a whole number of at least 1', {
+      maxCatchUp,
+    });
   const requireRemovalApproval =
     config.requireRemovalApproval ??
     process.env.PLUMBUS_SCHEDULE_REQUIRE_REMOVAL_APPROVAL === 'true';
@@ -102,10 +193,7 @@ export function createFlowScheduler(config: SchedulerConfig) {
             ...definition,
             definitionHash: definitionHash(flow),
             revision: 1,
-            nextRunAt:
-              definition.firstRun === 'immediate'
-                ? now
-                : computeNextRun(definition.cron, now, definition.timezone),
+            nextRunAt: firstTick(flow, now, definition.firstRun === 'immediate'),
           })
           .onConflictDoNothing({ target: flowSchedulesTable.flowName })
           .returning({ id: flowSchedulesTable.id });
@@ -188,7 +276,7 @@ export function createFlowScheduler(config: SchedulerConfig) {
                 nextRunAt: row.nextRunAt,
               }
             : undefined,
-          next: definition,
+          next: { ...definition, ...scheduleOptions(flow) },
         });
         if (!options.apply) continue;
         if (!row) {
@@ -197,23 +285,41 @@ export function createFlowScheduler(config: SchedulerConfig) {
             ...definition,
             definitionHash: fingerprint,
             revision: 1,
-            nextRunAt:
-              definition.firstRun === 'immediate'
-                ? now
-                : computeNextRun(definition.cron, now, definition.timezone),
+            nextRunAt: firstTick(flow, now, definition.firstRun === 'immediate'),
           });
         } else {
-          // The explicit deployment change supersedes any unmaterialized overdue tick.
-          if (row.nextRunAt && row.nextRunAt <= now)
+          const overdue = !!row.nextRunAt && row.nextRunAt <= now;
+          // A backlog that must not be lost survives a deployment that keeps the timing.
+          const keepsBacklog =
+            overdue &&
+            !row.removed &&
+            flow.schedule?.preserveBacklog === true &&
+            row.cron === definition.cron &&
+            row.timezone === definition.timezone;
+          // Otherwise the explicit deployment change supersedes the overdue ticks, on record.
+          if (overdue && !keepsBacklog && row.nextRunAt) {
+            const superseded = flow.schedule?.preserveBacklog
+              ? planMissedSchedule({
+                  cron: row.cron,
+                  nextRunAt: row.nextRunAt,
+                  now,
+                  policy: ScheduleCatchUpPolicy.CatchUp,
+                  maxCatchUp: MAX_SUPERSEDED_TICKS,
+                  timezone: row.timezone ?? undefined,
+                }).slots
+              : [row.nextRunAt];
             await tx
               .insert(flowScheduleTicksTable)
-              .values({
-                scheduleId: row.id,
-                scheduledFor: row.nextRunAt,
-                revision: row.revision,
-                outcome: 'skipped_configuration_change',
-              })
+              .values(
+                superseded.map((scheduledFor) => ({
+                  scheduleId: row.id,
+                  scheduledFor,
+                  revision: row.revision,
+                  outcome: 'skipped_configuration_change',
+                })),
+              )
               .onConflictDoNothing();
+          }
           await tx
             .update(flowSchedulesTable)
             .set({
@@ -222,7 +328,7 @@ export function createFlowScheduler(config: SchedulerConfig) {
               revision: row.revision + 1,
               removed: false,
               adoptedAt: row.definitionHash ? row.adoptedAt : now,
-              nextRunAt: computeNextRun(definition.cron, now, definition.timezone),
+              nextRunAt: keepsBacklog ? row.nextRunAt : firstTick(flow, now, false),
             })
             .where(eq(flowSchedulesTable.id, row.id));
         }
@@ -249,23 +355,57 @@ export function createFlowScheduler(config: SchedulerConfig) {
       );
     return result;
   }
+  /** Whether a run of this schedule has not ended yet. */
+  async function hasRunning(
+    tx: Pick<PostgresJsDatabase, 'select'>,
+    row: typeof flowSchedulesTable.$inferSelect,
+  ): Promise<boolean> {
+    const running = await tx
+      .select({ id: flowExecutionsTable.id })
+      .from(flowExecutionsTable)
+      .where(
+        and(
+          or(
+            eq(flowExecutionsTable.scheduleId, row.id),
+            and(
+              isNull(flowExecutionsTable.scheduleId),
+              eq(flowExecutionsTable.flowName, row.flowName),
+              lt(flowExecutionsTable.createdAt, row.adoptedAt),
+            ),
+          ),
+          inArray(flowExecutionsTable.status, ['created', 'running', 'waiting']),
+        ),
+      )
+      .limit(1);
+    return running.length > 0;
+  }
   async function runPoll(): Promise<number> {
     const wakes = await db.transaction(async (tx) => {
       const now = await databaseTime(tx);
-      const due = await tx
-        .select()
-        .from(flowSchedulesTable)
-        .where(
-          and(
-            eq(flowSchedulesTable.enabled, true),
-            eq(flowSchedulesTable.removed, false),
-            lte(flowSchedulesTable.nextRunAt, now),
-          ),
-        )
-        .limit(50)
-        .for('update', { skipLocked: true });
       const created: string[] = [];
-      for (const row of due) {
+      const seen: string[] = [];
+      let advanced = 0;
+      /** Up to 50 due schedules not looked at yet. */
+      const nextDue = () =>
+        tx
+          .select()
+          .from(flowSchedulesTable)
+          .where(
+            and(
+              eq(flowSchedulesTable.enabled, true),
+              eq(flowSchedulesTable.removed, false),
+              lte(flowSchedulesTable.nextRunAt, now),
+              seen.length > 0 ? notInArray(flowSchedulesTable.id, seen) : undefined,
+            ),
+          )
+          .orderBy(asc(flowSchedulesTable.nextRunAt))
+          .limit(SCHEDULES_PER_POLL)
+          .for('update', { skipLocked: true });
+      // Schedules that stay due without starting anything (waiting for their last run to end,
+      // not in this build) must not use up the poll, or the ones behind them never run.
+      let due = await nextDue();
+      for (let row = due.shift(); row !== undefined; row = due.shift() ?? (await refill())) {
+        seen.push(row.id);
         const flow = registry.get(row.flowName);
         if (!flow?.schedule) {
           warn(row.flowName, 'missing_local_definition');
@@ -276,55 +416,60 @@ export function createFlowScheduler(config: SchedulerConfig) {
           continue;
         }
         if (!row.nextRunAt) continue;
-        const nextRunAt = computeNextRun(row.cron, now, row.timezone ?? undefined);
-        const running =
-          row.overlap === 'skip'
-            ? await tx
-                .select({ id: flowExecutionsTable.id })
-                .from(flowExecutionsTable)
-                .where(
-                  and(
-                    or(
-                      eq(flowExecutionsTable.scheduleId, row.id),
-                      and(
-                        isNull(flowExecutionsTable.scheduleId),
-                        eq(flowExecutionsTable.flowName, row.flowName),
-                        lt(flowExecutionsTable.createdAt, row.adoptedAt),
-                      ),
-                    ),
-                    inArray(flowExecutionsTable.status, ['created', 'running', 'waiting']),
-                  ),
-                )
-                .limit(1)
-            : [];
-        const tickId = randomUUID();
-        const executionId = randomUUID();
-        const tick = await tx
-          .insert(flowScheduleTicksTable)
-          .values({
-            id: tickId,
-            scheduleId: row.id,
-            scheduledFor: row.nextRunAt,
-            revision: row.revision,
-            executionId: running.length ? null : executionId,
-            outcome: running.length ? 'skipped_overlap' : 'started',
-          })
-          .onConflictDoNothing()
-          .returning({ id: flowScheduleTicksTable.id });
-        if (tick.length && !running.length) {
-          await createFlowExecutionRecord(
-            tx as unknown as PostgresJsDatabase,
-            flow,
-            {},
-            { userId: 'system-scheduler', roles: ['system'], scopes: [], provider: 'scheduler' },
-            { executionId, scheduleId: row.id, scheduleTickId: tickId },
-          );
-          created.push(executionId);
+        const { schedule } = flow;
+        // Runs that may not overlap and may not be dropped start one at a time.
+        const oneAtATime = schedule.preserveBacklog === true && row.overlap === 'skip';
+        if (oneAtATime && (await hasRunning(tx, row))) continue;
+        const plan = planMissedSchedule({
+          cron: row.cron,
+          nextRunAt: row.nextRunAt,
+          now,
+          policy: schedule.catchUpPolicy,
+          maxCatchUp: oneAtATime ? 1 : maxCatchUp,
+          preserveBacklog: schedule.preserveBacklog,
+          until: scheduleEnd(schedule),
+          timezone: row.timezone ?? undefined,
+        });
+        for (const scheduledFor of plan.slots) {
+          const running = row.overlap === 'skip' && (await hasRunning(tx, row));
+          const tickId = randomUUID();
+          const executionId = randomUUID();
+          const tick = await tx
+            .insert(flowScheduleTicksTable)
+            .values({
+              id: tickId,
+              scheduleId: row.id,
+              scheduledFor,
+              revision: row.revision,
+              executionId: running ? null : executionId,
+              outcome: running ? 'skipped_overlap' : 'started',
+            })
+            .onConflictDoNothing()
+            .returning({ id: flowScheduleTicksTable.id });
+          if (tick.length && !running) {
+            await createFlowExecutionRecord(
+              tx as unknown as PostgresJsDatabase,
+              flow,
+              {},
+              { userId: 'system-scheduler', roles: ['system'], scopes: [], provider: 'scheduler' },
+              { executionId, scheduleId: row.id, scheduleTickId: tickId },
+            );
+            created.push(executionId);
+          }
         }
         await tx
           .update(flowSchedulesTable)
-          .set({ lastRunAt: now, nextRunAt })
+          .set({
+            ...(plan.slots.length > 0 ? { lastRunAt: now } : {}),
+            nextRunAt: plan.nextRunAt,
+          })
           .where(eq(flowSchedulesTable.id, row.id));
+        advanced += 1;
+      }
+      async function refill() {
+        if (advanced >= SCHEDULES_PER_POLL) return undefined;
+        due = await nextDue();
+        return due.shift();
       }
       return created;
     });

@@ -72,6 +72,11 @@ export interface IdempotencyCompleteOptions
     IdempotencyAbortOptions {
   /** Correlation ID of the call that produced the result; replays audit under it. */
   correlationId?: string;
+  /**
+   * `completeInTransaction` already stored this result and its transaction committed. The
+   * store has nothing left to write and only gives up what it holds for the claim.
+   */
+  completedInTransaction?: boolean;
 }
 
 /** Storage contract shared by HTTP (`@plumbus/api`), MCP and in-process idempotent calls. */
@@ -83,6 +88,22 @@ export interface IdempotencyStore {
     options?: IdempotencyClaimOptions,
   ): Promise<IdempotencyClaimResult>;
   complete(key: string, result: unknown, options?: IdempotencyCompleteOptions): Promise<void>;
+  /**
+   * Optional: store the result through the call's open business transaction (a drizzle
+   * transaction), so the writes and the stored result commit or roll back together.
+   *
+   * Resolves `true` when stored; `false`, having written nothing, when it cannot use this
+   * transaction or keep this result (the caller then uses `complete` after the commit). Throws
+   * `IdempotencyClaimLostError` when another caller took the claim over, which rolls the
+   * transaction back. After `true` the caller still ends the claim: `complete` with
+   * `completedInTransaction` once committed, or `abort` after a rollback.
+   */
+  completeInTransaction?(
+    transaction: unknown,
+    key: string,
+    result: unknown,
+    options?: IdempotencyCompleteOptions,
+  ): Promise<boolean>;
   abort(key: string, options?: IdempotencyAbortOptions): Promise<void>;
 }
 
@@ -93,8 +114,12 @@ const TTL_MULTIPLIERS: Record<string, number> = {
   d: 86_400_000,
 };
 
-/** Parse idempotency TTL strings such as `24h`, `30m`, `45s` or `7d` into milliseconds. */
+/**
+ * Parse idempotency TTL strings such as `24h`, `30m`, `45s` or `7d` into milliseconds;
+ * `never` is `Infinity`.
+ */
 export function parseIdempotencyTtl(ttl: string): number | undefined {
+  if (ttl.trim() === 'never') return Number.POSITIVE_INFINITY;
   const match = /^(\d+)([smhd])$/.exec(ttl.trim());
   if (match === null) {
     return undefined;

@@ -21,6 +21,7 @@ export {
 } from './migration.js';
 export {
   extractCreateTableNames,
+  extractUnconditionalCreateTableNames,
   formatDriftReport,
   FRAMEWORK_TABLE_NAMES,
   getExistingFrameworkTables,

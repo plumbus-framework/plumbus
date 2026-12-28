@@ -18,11 +18,53 @@ import {
   type CapabilityErrorInfo,
   fireCapabilityErrorHook,
 } from '../execution/capability-error-hook.js';
-import { executeCapability } from '../execution/capability-executor.js';
+import { type CapabilityResult, executeCapability } from '../execution/capability-executor.js';
+import { executeIdempotent } from '../execution/execute-idempotent.js';
+import { IdempotencyConfigError } from '../errors/index.js';
+import { requiresTransactionalIdempotency } from '../idempotency/index.js';
 import type { ContextDependencies } from '../execution/context-factory.js';
 import { createExecutionContext } from '../execution/context-factory.js';
 import type { CapabilityContract } from '../types/capability.js';
 import type { ExecutionContext } from '../types/context.js';
+
+const IDEMPOTENCY_KEY_HEADER = 'idempotency-key';
+
+/**
+ * These routes ignore `Idempotency-Key`, as they always have; `@plumbus/api` serves keyed
+ * routes. The exception is a capability that demands `idempotency.commit: 'transactional'`:
+ * running it without its key would break the promise, so here it takes the key as well.
+ */
+function runCapability(
+  capability: CapabilityContract,
+  ctx: ExecutionContext,
+  input: unknown,
+  request: FastifyRequest,
+): Promise<CapabilityResult<unknown>> {
+  if (!requiresTransactionalIdempotency(capability)) {
+    return executeCapability(capability, ctx, input);
+  }
+  const key = request.headers[IDEMPOTENCY_KEY_HEADER];
+  if (key === undefined && capability.idempotency?.mode === 'optional') {
+    return executeCapability(capability, ctx, input);
+  }
+  const store = ctx.__runtime?.idempotencyStore;
+  const name = getCanonicalCapabilityName(capability);
+  if (typeof key !== 'string' || key.length === 0) {
+    return Promise.resolve({
+      success: false,
+      error: ctx.errors.validation('An Idempotency-Key header is required', { capability: name }),
+    });
+  }
+  if (store === undefined) {
+    return Promise.resolve({
+      success: false,
+      error: new IdempotencyConfigError('No idempotency store is configured', {
+        capability: name,
+      }),
+    });
+  }
+  return executeIdempotent(capability, ctx, input, { key, store });
+}
 
 export interface DependencyOptions {
   /** When true, repositories skip tenant-scope filtering (for cross-tenant admin access) */
@@ -181,7 +223,7 @@ export function registerCapabilityRoute(
       return;
     }
 
-    const result = await executeCapability(capability, ctx, input);
+    const result = await runCapability(capability, ctx, input, request);
 
     if (result.success) {
       reply.status(200).send({ data: result.data });

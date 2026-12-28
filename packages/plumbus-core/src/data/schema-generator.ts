@@ -6,6 +6,7 @@ import {
   index,
   integer,
   jsonb,
+  numeric,
   pgTable,
   text,
   timestamp,
@@ -123,7 +124,10 @@ function mapFieldToColumn(colName: string, descriptor: FieldDescriptor): any {
       col = descriptor.size === 'bigint' ? bigint(colName, { mode: 'number' }) : integer(colName);
       break;
     case 'decimal':
-      col = doublePrecision(colName);
+      col =
+        descriptor.precision !== undefined && descriptor.scale !== undefined
+          ? numeric(colName, { precision: descriptor.precision, scale: descriptor.scale })
+          : doublePrecision(colName);
       break;
     case 'boolean':
       col = boolean(colName);

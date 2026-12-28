@@ -1,6 +1,6 @@
 {
   "name": "@plumbus/core",
-  "version": "0.8.11",
+  "version": "0.8.12",
   "description": "Plumbus framework core \u2014 types, SDK, runtime, CLI, test utilities",
   "type": "module",
   "main": "./dist/index.js",
@@ -93,7 +93,7 @@
     "zod-to-json-schema": "^3.25.2",
     "@plumbus/ai-decision": "workspace:~",
     "cron-parser": "^4.9.0",
-    "vite": "^7.3.7",
+    "vite": "^7.3.8",
     "esbuild": "^0.25.12"
   },
   "peerDependencies": {

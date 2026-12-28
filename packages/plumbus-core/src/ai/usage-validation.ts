@@ -10,6 +10,7 @@ const usageSchema = z.object({
   totalTokens: amount,
   cachedInputTokens: amount.optional(),
   cacheWriteTokens: amount.optional(),
+  incomplete: z.boolean().optional(),
 });
 
 export function validateTokenUsage(usage: TokenUsage): TokenUsage {

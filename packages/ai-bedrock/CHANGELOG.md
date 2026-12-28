@@ -1,5 +1,10 @@
 # @plumbus/ai-bedrock
 
+## 0.3.2 — 2026-12-28
+
+- Reports retries of the AWS SDK and its default embedding model, so it can be used with the hard AI spending limits of core 0.8.12.
+- `ValidationException` and `AccessDeniedException` errors keep the original error as `cause`.
+
 ## 0.3.1 — 2026-12-11
 
 Embedding throughput, pricing refresh, and stream cleanup fixes. No peer range changes.

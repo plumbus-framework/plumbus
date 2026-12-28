@@ -155,6 +155,8 @@ export async function replayDeadLetterFlow(
         correlationId: row.correlationId ?? undefined,
         triggerEventId: executionId,
         scheduleId: row.scheduleId ?? undefined,
+        // The replay covers the same period: it sees the original scheduled time.
+        scheduleTickId: row.scheduleTickId ?? undefined,
       },
     );
     await tx

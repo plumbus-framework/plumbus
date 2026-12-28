@@ -172,6 +172,7 @@ function mapUsage(
     | undefined,
 ): TokenUsage {
   if (!raw) return emptyUsage();
+  const incomplete = raw.inputTokens == null || raw.outputTokens == null;
   const inputTokens = raw.inputTokens ?? 0;
   const outputTokens = raw.outputTokens ?? 0;
   const cacheRead = raw.cacheReadInputTokens ?? 0;
@@ -182,6 +183,7 @@ function mapUsage(
     // Bedrock reports cache tokens OUTSIDE `inputTokens`, so the fallback total
     // has to add them back in (AWS: total input = input + cacheRead + cacheWrite).
     totalTokens: raw.totalTokens ?? inputTokens + outputTokens + cacheRead + cacheWrite,
+    ...(incomplete ? { incomplete } : {}),
   };
   if (raw.cacheReadInputTokens != null && raw.cacheReadInputTokens > 0) {
     usage.cachedInputTokens = raw.cacheReadInputTokens;
@@ -192,11 +194,48 @@ function mapUsage(
   return usage;
 }
 
+type RetryReport = ProviderRequest['onRetry'];
+
+/** What the SDK's commands share, as far as adding a middleware goes. */
+interface CommandWithMiddleware {
+  middlewareStack: {
+    add(
+      middleware: (next: (args: any) => Promise<any>) => (args: any) => Promise<any>,
+      options: { step: 'finalizeRequest'; priority: 'low'; name: string; override: boolean },
+    ): void;
+  };
+}
+
+/**
+ * The AWS SDK retries by itself. This runs inside its retry loop, once per attempt, and reports
+ * every attempt after the first before it is sent.
+ */
+function reportRetries<C extends CommandWithMiddleware>(command: C, onRetry: RetryReport): C {
+  if (!onRetry) return command;
+  let attempts = 0;
+  let status: number | undefined;
+  command.middlewareStack.add(
+    (next) => async (args) => {
+      attempts += 1;
+      if (attempts > 1) await onRetry(status);
+      try {
+        return await next(args);
+      } catch (err) {
+        status = (err as { $metadata?: { httpStatusCode?: number } } | null)?.$metadata
+          ?.httpStatusCode;
+        throw err;
+      }
+    },
+    { step: 'finalizeRequest', priority: 'low', name: 'plumbusReportRetries', override: true },
+  );
+  return command;
+}
+
 function mapBedrockError(err: unknown): Error {
   if (err instanceof Error) {
     const name = err.name;
     if (name === 'ValidationException' || name === 'AccessDeniedException') {
-      return new Error(`Bedrock request failed (${name}): ${err.message}`);
+      return new Error(`Bedrock request failed (${name}): ${err.message}`, { cause: err });
     }
     return err;
   }
@@ -556,6 +595,8 @@ export function createBedrockAdapter(config: BedrockAdapterConfig): AIProviderAd
 
   return {
     name: 'bedrock',
+    reportsRetries: true,
+    defaultEmbeddingModel,
     capabilities: {
       tools: true,
       streamingTools: true,
@@ -586,14 +627,18 @@ export function createBedrockAdapter(config: BedrockAdapterConfig): AIProviderAd
 
       try {
         const out = await client.send(
-          new ConverseCommand({
-            modelId,
-            messages,
-            system,
-            inferenceConfig: Object.keys(inferenceConfig).length > 0 ? inferenceConfig : undefined,
-            toolConfig,
-            outputConfig: buildOutputConfig(request, structuredOutputs),
-          }),
+          reportRetries(
+            new ConverseCommand({
+              modelId,
+              messages,
+              system,
+              inferenceConfig:
+                Object.keys(inferenceConfig).length > 0 ? inferenceConfig : undefined,
+              toolConfig,
+              outputConfig: buildOutputConfig(request, structuredOutputs),
+            }),
+            request.onRetry,
+          ),
           {
             abortSignal: combineAbort(
               request.signal,
@@ -652,14 +697,18 @@ export function createBedrockAdapter(config: BedrockAdapterConfig): AIProviderAd
 
       try {
         const out = await client.send(
-          new ConverseStreamCommand({
-            modelId,
-            messages,
-            system,
-            inferenceConfig: Object.keys(inferenceConfig).length > 0 ? inferenceConfig : undefined,
-            toolConfig,
-            outputConfig: buildOutputConfig(request, structuredOutputs),
-          }),
+          reportRetries(
+            new ConverseStreamCommand({
+              modelId,
+              messages,
+              system,
+              inferenceConfig:
+                Object.keys(inferenceConfig).length > 0 ? inferenceConfig : undefined,
+              toolConfig,
+              outputConfig: buildOutputConfig(request, structuredOutputs),
+            }),
+            request.onRetry,
+          ),
           {
             abortSignal: combineAbort(
               request.signal,
@@ -756,6 +805,7 @@ export function createBedrockAdapter(config: BedrockAdapterConfig): AIProviderAd
         yield {
           type: 'error',
           error: mapBedrockError(err).message,
+          cause: err,
         };
       }
     },
@@ -768,12 +818,15 @@ export function createBedrockAdapter(config: BedrockAdapterConfig): AIProviderAd
 
       async function embedOne(text: string, index: number): Promise<void> {
         const out = await client.send(
-          new InvokeModelCommand({
-            modelId,
-            contentType: 'application/json',
-            accept: 'application/json',
-            body: textEncoder.encode(JSON.stringify(embeddingBody(modelId, text, inputType))),
-          }),
+          reportRetries(
+            new InvokeModelCommand({
+              modelId,
+              contentType: 'application/json',
+              accept: 'application/json',
+              body: textEncoder.encode(JSON.stringify(embeddingBody(modelId, text, inputType))),
+            }),
+            request.onRetry,
+          ),
           { abortSignal: AbortSignal.timeout(defaultTimeout) },
         );
         const parsed = parseEmbeddingResponse(out.body);
@@ -783,12 +836,15 @@ export function createBedrockAdapter(config: BedrockAdapterConfig): AIProviderAd
 
       async function embedCohereBatch(texts: string[], startIndex: number): Promise<void> {
         const out = await client.send(
-          new InvokeModelCommand({
-            modelId,
-            contentType: 'application/json',
-            accept: 'application/json',
-            body: textEncoder.encode(JSON.stringify({ texts, input_type: inputType })),
-          }),
+          reportRetries(
+            new InvokeModelCommand({
+              modelId,
+              contentType: 'application/json',
+              accept: 'application/json',
+              body: textEncoder.encode(JSON.stringify({ texts, input_type: inputType })),
+            }),
+            request.onRetry,
+          ),
           { abortSignal: AbortSignal.timeout(defaultTimeout) },
         );
         const parsed = parseCohereBatchEmbeddingResponse(out.body, texts.length);

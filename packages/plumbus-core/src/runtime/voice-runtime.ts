@@ -18,7 +18,11 @@ export interface VoiceRuntimeConfig {
     Partial<Pick<DiscoveredResources, 'flows' | 'translations' | 'decisions'>>;
   extensions: Pick<
     ServerExtensions,
-    'onAICostRecorded' | 'resolveAiOverrides' | 'enableStrictStructuredOutputs' | 'decisions'
+    | 'onAICostRecorded'
+    | 'resolveAiOverrides'
+    | 'enableStrictStructuredOutputs'
+    | 'decisions'
+    | 'aiSpendLimiter'
   >;
 }
 
@@ -44,6 +48,7 @@ const runtimeSchema = z
         resolveAiOverrides: z.function().optional(),
         enableStrictStructuredOutputs: z.boolean().optional(),
         decisions: z.object({}).passthrough().optional(),
+        aiSpendLimiter: z.union([z.function(), z.object({}).passthrough()]).optional(),
       })
       .strict(),
   })

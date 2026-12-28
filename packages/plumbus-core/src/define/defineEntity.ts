@@ -1,3 +1,4 @@
+import { exactDecimalFields, exactDecimalSize, normalizeDecimal } from '../fields/exact-decimal.js';
 import { z } from 'zod';
 import {
   buildSearchVectorIndexName,
@@ -156,14 +157,16 @@ function validateWhereValueType(
   if (value === null || (typeof value === 'object' && value.isNotNull === true)) {
     return;
   }
-  const ok =
-    ((fieldType === 'string' ||
-      fieldType === 'enum' ||
-      fieldType === 'id' ||
-      fieldType === 'relation') &&
-      typeof value === 'string') ||
-    ((fieldType === 'number' || fieldType === 'decimal') && typeof value === 'number') ||
-    (fieldType === 'boolean' && typeof value === 'boolean');
+  const exact = exactDecimalSize(descriptor);
+  const ok = exact
+    ? normalizeDecimal(value, exact) !== undefined
+    : ((fieldType === 'string' ||
+        fieldType === 'enum' ||
+        fieldType === 'id' ||
+        fieldType === 'relation') &&
+        typeof value === 'string') ||
+      ((fieldType === 'number' || fieldType === 'decimal') && typeof value === 'number') ||
+      (fieldType === 'boolean' && typeof value === 'boolean');
 
   if (!ok) {
     throwDefineValidationError(
@@ -192,6 +195,22 @@ export function defineEntity(config: DefineEntityInput): EntityDefinition {
     throwDefineValidationError(`Entity "${config.name}": at least one field is required`, {
       field: 'fields',
     });
+  }
+
+  for (const [name, size] of exactDecimalFields(config.fields)) {
+    const { options } = config.fields[name] as FieldDescriptor;
+    if (options.encrypted) {
+      throwDefineValidationError(
+        `Entity "${config.name}": exact decimal field "${name}" cannot be encrypted`,
+        { field: `fields.${name}` },
+      );
+    }
+    if (options.default != null && normalizeDecimal(options.default, size) === undefined) {
+      throwDefineValidationError(
+        `Entity "${config.name}": the default of "${name}" must be a string that fits NUMERIC(${size.precision},${size.scale})`,
+        { field: `fields.${name}` },
+      );
+    }
   }
 
   const tableName = camelToSnake(config.name);

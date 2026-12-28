@@ -33,12 +33,32 @@ export const Customer = defineEntity({
 | `string` | `field.string()` | `string` | Text data |
 | `number` | `field.number()` | `number` | 32-bit integer (PostgreSQL `integer`, up to 2,147,483,647) |
 | `number` (64-bit) | `field.bigint()` | `number` | 64-bit integer (PostgreSQL `bigint`), safe integers up to 2^53 − 1. Use for money in minor units and totals (core 0.7.7+) |
+| `decimal` (exact) | `field.decimal({ precision, scale })` | `string` | Exact PostgreSQL `NUMERIC(precision, scale)` for prices, rates and quantities (core 0.8.12+). See [Exact decimals](#exact-decimals) |
 | `decimal` | `field.decimal()` | `number` | Floating point (PostgreSQL `double precision`) — never use for money |
 | `boolean` | `field.boolean()` | `boolean` | True/false |
 | `timestamp` | `field.timestamp()` | `Date` | Date/time values |
 | `json` | `field.json()` | `Record<string, unknown>` | Arbitrary JSON |
 | `enum` | `field.enum(values)` | Union type | Constrained string values; pass values as the first positional argument |
 | `relation` | `field.relation()` | `string` | Foreign key reference (see [Relations](#relations)) |
+
+### Exact decimals
+
+`field.decimal({ precision: 18, scale: 2 })` stores `NUMERIC(18,2)`: 18 digits, 2 of them after the point. Values are **strings** everywhere, because a JavaScript number loses digits (`9007199254740993.01` becomes `9007199254740994`).
+
+```typescript
+fields: {
+  unitPrice: field.decimal({ precision: 18, scale: 6, required: true }),
+}
+
+await ctx.data.Item.create({ unitPrice: "0.000125" });
+```
+
+- A value that does not fit is refused with a validation error, never rounded: `NUMERIC(5,2)` takes `"999.99"` and refuses `"1000.00"`, `"1.001"` and the number `1.5`. Values come back with the full scale (`"1.5"` → `"1.50"`).
+- Sorting, paging, `min`, `max` and `sum` are exact, and `sum_*` / `avg_*` are strings. An average that does not end (1/3) is rounded by PostgreSQL to at least 16 significant digits.
+- In capability inputs and outputs use `decimalString({ precision: 18, scale: 2 })`, a Zod string for the plain form of what the column holds (`"7.5"`, not `"007.50"` or `"7.500"` with scale 2, which the repository accepts and normalizes). MCP tools and generated types show a string.
+- The field cannot be `encrypted`. The framework has no decimal arithmetic; use a library of your choice.
+
+`field.decimal()` without options is unchanged and causes no migration. Changing an existing field to an exact one does, and PostgreSQL rounds the stored values once while converting.
 
 ## Field Options
 

@@ -20,7 +20,12 @@ const effects = { data: [], events: [], external: [], ai: false };
 
 function chargeCapability(
   sideEffects: string[],
-  options: { mode?: 'required' | 'optional'; delayMs?: number; strict?: boolean } = {},
+  options: {
+    mode?: 'required' | 'optional';
+    delayMs?: number;
+    strict?: boolean;
+    commit?: 'transactional';
+  } = {},
 ) {
   const input = z.object({ amount: z.number() });
   return defineCapability({
@@ -31,7 +36,10 @@ function chargeCapability(
     exposeAs: ['mcp', 'api'],
     api: { operationId: 'charge', method: 'POST', path: '/charges' },
     access: { roles: ['admin'] },
-    idempotency: { mode: options.mode ?? 'required' },
+    idempotency: {
+      mode: options.mode ?? 'required',
+      ...(options.commit ? { commit: options.commit } : {}),
+    },
     input: options.strict ? input.strict() : input,
     output: z.object({ chargeId: z.string(), amount: z.number() }),
     effects,
@@ -181,6 +189,43 @@ describe('MCP idempotent tools', () => {
       arguments: { amount: 3, idempotencyKey: 'from-arg' },
     });
     expect(sideEffects).toHaveLength(2);
+  });
+
+  describe("commit: 'transactional'", () => {
+    /** Accepted at startup; the refusals below happen before anything is stored. */
+    const durable = (): IdempotencyStore => ({
+      claim: () => Promise.reject(new Error('claimed')),
+      complete: async () => {},
+      abort: async () => {},
+      completeInTransaction: async () => true,
+    });
+
+    it('refuses to start with the default or another in-memory store', async () => {
+      const strict = [chargeCapability([], { commit: 'transactional' })];
+      await expect(start(strict)).rejects.toThrow(/billing\.charge.*in-memory/);
+      await expect(start(strict, { store: createInMemoryIdempotencyStore() })).rejects.toThrow(
+        IdempotencyConfigError,
+      );
+      await expect(start(strict, { store: durable() })).resolves.toBeDefined();
+    });
+
+    it('refuses a call whose two keys differ, and accepts equal ones', async () => {
+      const { client } = await start([chargeCapability([], { commit: 'transactional' })], {
+        store: durable(),
+      });
+      const call = (argument: string) =>
+        client.callTool({
+          name: 'billing.charge',
+          arguments: { amount: 1, idempotencyKey: argument },
+          _meta: { 'dev.plumbus/idempotency-key': 'meta' },
+        });
+      const different = await call('argument');
+      expect(different.isError).toBe(true);
+      expect(payload(different)).toMatchObject({ code: 'validation' });
+      expect(payload(different).message).toContain('different keys');
+      // Equal keys get past that check: this test server has no database transaction.
+      expect(payload(await call('meta'))).toMatchObject({ code: 'internal' });
+    });
   });
 
   it('strips the argument before validation (strict input schemas still accept it)', async () => {

@@ -112,6 +112,15 @@ export interface McpServerConfig {
    */
   idempotencyStore?: IdempotencyStore;
   /**
+   * Publish each tool's `outputSchema` (from the capability's `output`) in `tools/list`, and
+   * return successful results as `structuredContent` next to the JSON text. Only tools whose
+   * output is an object get them (MCP allows nothing else there), and `kind: 'job'` tools get
+   * no schema because they can answer with a task. Default `false`: a client
+   * that knows the schema validates every result against it. Needs `@plumbus/core` 0.8.12+
+   * for the schemas.
+   */
+  structuredOutput?: boolean;
+  /**
    * Store the stateful-HTTP session binding of each task on its row (`McpTask.sessionBinding`,
    * a SHA-256 of the session id) instead of in process memory, so a task created in one
    * session stays hidden from other sessions on **every replica** and across restarts.

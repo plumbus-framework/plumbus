@@ -110,23 +110,16 @@ export function shouldUseTransactionalOutbox(
   capability: CapabilityContract,
   ctx: ExecutionContext,
 ): boolean {
-  if (capability.transactional === false) {
-    return false;
-  }
-  if (readTransactionalOutboxKillSwitch(ctx)) {
-    return false;
-  }
-  if (capability.kind === CapabilityKind.Job) {
-    return false;
-  }
-  if (capability.effects.ai === true) {
-    return false;
-  }
-  if ((capability.effects.external ?? []).length > 0) {
-    return false;
-  }
+  return isTransactional(capability) && !readTransactionalOutboxKillSwitch(ctx);
+}
+
+/** Whether the capability's own definition makes it run in a transaction. */
+export function isTransactional(capability: CapabilityContract): boolean {
   return (
-    capability.kind === CapabilityKind.Action || capability.kind === CapabilityKind.EventHandler
+    capability.transactional !== false &&
+    capability.effects.ai !== true &&
+    (capability.effects.external ?? []).length === 0 &&
+    (capability.kind === CapabilityKind.Action || capability.kind === CapabilityKind.EventHandler)
   );
 }
 

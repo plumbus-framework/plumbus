@@ -257,6 +257,12 @@ plumbus worker start [options]   # default subcommand
 plumbus worker status [options]
 ```
 
+#### Modules that cannot load
+
+Every command reads the modules under `app/`. One that fails to import is skipped, so what it exports is missing: a capability has no route, an entity has no table. Core 0.8.12+ reports each on stderr with the file, the class of the error and where it happened. The message is left out, because it can contain a secret; `PLUMBUS_DISCOVERY_ERROR_DETAILS=true` shows it during development.
+
+Set `PLUMBUS_STRICT_DISCOVERY=true` in production: `plumbus start`, `dev`, `worker` and `mcp serve` then stop instead of running without it. It also covers `app/server.ts`, which holds the idempotency store and the [spending limits](../ai/spending-limits.md).
+
 #### `plumbus worker start`
 
 | Option | Type | Default | Description |
@@ -485,7 +491,7 @@ Expose MCP-exposed capabilities to AI agents. Requires `exposeAs: ['mcp']` on ca
 ```bash
 plumbus mcp serve [--stdio] [--http] [--port <port>] [--host <host>]
                   [--allowed-host <host>]... [--allowed-origin <origin>]...
-                  [--max-sessions-per-principal <n>]
+                  [--max-sessions-per-principal <n>] [--structured-output]
 plumbus mcp generate
 plumbus mcp list-tools
 ```
@@ -494,6 +500,7 @@ plumbus mcp list-tools
 |------------|-------------|
 | `serve` | Start MCP server; default transport is stdio when `--http` is omitted |
 | `serve --http` | Streamable HTTP on `/mcp`; discovery at `GET /mcp/discovery` |
+| `serve --structured-output` | Publish each tool's `outputSchema` and return `structuredContent` (or `PLUMBUS_MCP_STRUCTURED_OUTPUT=true`). See [Structured results](../mcp/expose-a-capability.md#structured-results) |
 | `generate` | Write `mcp-manifest.json` and skill files under `.plumbus/generated/` |
 | `list-tools` | Print MCP tool names and descriptions from current app contracts |
 
@@ -820,11 +827,13 @@ plumbus migrate rollback [options]   # Rollback last migration
 
 Plumbus manages 11 internal tables: `audit_records`, `event_outbox`, `event_idempotency`, `event_dead_letter`, `flow_executions`, `flow_dead_letter`, `flow_schedules`, `flow_schedule_ticks`, `job_executions`, `documents`, `document_chunks`. **Do not create these tables manually** — they are included in generated migrations automatically.
 
+**Generating against a database that is already in use:** when the configured database has framework tables that the migration history does not create, `migrate generate` keeps them in the migration as `CREATE TABLE IF NOT EXISTS` (core 0.8.12+). The migration then works on that database and on an empty one. Earlier releases left those tables out, so the migration failed everywhere else.
+
 **Schema drift detection:**
 
 Both `migrate apply` and `migrate push` run a preflight check before executing. If a framework-managed table already exists in the database (e.g. from manual creation), the command fails with a drift report listing the conflicting tables and recovery steps.
 
-For `migrate apply`, the preflight detects when a pending migration would `CREATE TABLE` for an already-existing framework table. For `migrate push`, the preflight compares existing framework table structures against the expected schema and reports column, type, or nullability mismatches.
+For `migrate apply`, the preflight detects when a pending migration would `CREATE TABLE` (without `IF NOT EXISTS`) for an already-existing framework table. For `migrate push`, the preflight compares existing framework table structures against the expected schema and reports column, type, or nullability mismatches.
 
 `migrate reconcile` is the safe adoption path for the specific case where the schema is already correct and only the migration history is missing. It refuses to write history if the live database still differs from the current Plumbus schema.
 
