@@ -263,3 +263,33 @@ describe('registerApiRoutes — default in-memory idempotency store in productio
     await dev.close();
   });
 });
+
+describe("registerApiRoutes — idempotency.commit: 'transactional'", () => {
+  it('refuses to register the route without a store that commits with the transaction', async () => {
+    const strict = defineCapability({
+      name: 'postEntry',
+      kind: 'action',
+      domain: 'ledger',
+      input: z.object({ amount: z.string() }),
+      output: z.object({ ok: z.boolean() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'required', commit: 'transactional' },
+      exposeAs: ['api'],
+      api: { operationId: 'postEntry', method: 'POST', path: '/entries' },
+      handler: async () => ({ ok: true }),
+    });
+    const app = Fastify();
+    expect(() => registerApiRoutes(app, buildRouteConfig(), [strict])).toThrow(/ledger\.postEntry/);
+    const idempotencyStore = {
+      ...createInMemoryIdempotencyStore(),
+      kind: 'custom',
+      completeInTransaction: async () => true,
+    };
+    // Any store of the app's own that can complete inside the transaction is accepted.
+    expect(() =>
+      registerApiRoutes(app, buildRouteConfig(), [strict], { idempotencyStore }),
+    ).not.toThrow();
+    await app.close();
+  });
+});

@@ -4,6 +4,7 @@
 // in-memory mocks would otherwise silently accept.
 
 import type { EntityDefinition } from '../types/entity.js';
+import { exactDecimalSize, normalizeDecimal } from '../fields/exact-decimal.js';
 import type { FieldDescriptor } from '../types/fields.js';
 
 export interface FieldValidationError {
@@ -67,11 +68,23 @@ function validateFieldValue(
       }
       return null;
 
-    case 'decimal':
+    case 'decimal': {
+      const exact = exactDecimalSize(descriptor);
+      if (exact) {
+        return normalizeDecimal(value, exact) !== undefined
+          ? null
+          : {
+              field: fieldName,
+              expected: `string that fits NUMERIC(${exact.precision},${exact.scale})`,
+              actual: typeof value,
+              value,
+            };
+      }
       if (typeof value !== 'number') {
         return { field: fieldName, expected: 'number', actual: typeof value, value };
       }
       return null;
+    }
 
     case 'boolean':
       if (typeof value !== 'boolean') {

@@ -23,6 +23,9 @@ import {
   type CapabilityResult,
   executeCapability,
 } from '../execution/capability-executor.js';
+import { executeIdempotent } from '../execution/execute-idempotent.js';
+import { IdempotencyConfigError } from '../errors/index.js';
+import { requiresTransactionalIdempotency } from '../idempotency/index.js';
 import type { ContextDependencies } from '../execution/context-factory.js';
 import { createExecutionContext } from '../execution/context-factory.js';
 import { dispatchQueuedJob } from '../jobs/dispatch.js';
@@ -59,6 +62,63 @@ import {
   requestIdsFor,
   withRequestId,
 } from './request-id.js';
+
+const IDEMPOTENCY_KEY_HEADER = 'Idempotency-Key';
+
+/**
+ * Run a capability that demands `idempotency.commit: 'transactional'`: without its key the
+ * promise would be broken, so these routes take the key even when `api.idempotency` does not
+ * ask for one. The key means the same over `@plumbus/api`, MCP and in-process calls.
+ */
+async function runTransactional(
+  capability: CapabilityContract,
+  ctx: ExecutionContext,
+  input: unknown,
+  request: FastifyRequest,
+  storeOptions: Pick<IdempotencyStoreOptions, 'database' | 'plane'>,
+): Promise<CapabilityResult<unknown>> {
+  const header = capability.api?.idempotency?.header ?? IDEMPOTENCY_KEY_HEADER;
+  const sent = request.headers[header.toLowerCase()];
+  const key = Array.isArray(sent) ? sent[0] : sent;
+  const name = getCanonicalCapabilityName(capability);
+  if (key === undefined || key.length === 0) {
+    const optional =
+      capability.idempotency?.mode === 'optional' && capability.api?.idempotency?.required !== true;
+    if (optional && key === undefined) return executeCapability(capability, ctx, input);
+    // A caller the capability refuses is answered by the executor, before any header matters.
+    if (!evaluateAccess(capability.access, ctx.auth).allowed) {
+      return executeCapability(capability, ctx, input);
+    }
+    return {
+      success: false,
+      error: ctx.errors.validation(`Missing required header: ${header}`, {
+        capability: name,
+        reason: 'idempotency-key-required',
+      }),
+    };
+  }
+  const store = ctx.__runtime?.idempotencyStore;
+  if (store === undefined) {
+    return {
+      success: false,
+      error: new IdempotencyConfigError('No idempotency store is configured', {
+        capability: name,
+      }),
+    };
+  }
+  const result = await executeIdempotent(capability, ctx, input, { key, store, storeOptions });
+  if (result.success && result.replayed) {
+    // A stored result is still a disclosure: ask again whether this caller may have it.
+    const parsed = safeParseBounded(capability.input, input);
+    const authorized = await authorizeCapability(
+      capability,
+      ctx,
+      parsed.success ? parsed.data : input,
+    );
+    if (!authorized.success) return authorized;
+  }
+  return result;
+}
 
 export interface DependencyOptions {
   /** When true, repositories skip tenant-scope filtering (for cross-tenant admin access) */
@@ -407,8 +467,11 @@ export function registerCapabilityRoute(
     // before any header is looked at, so authorization never leaks behind a validation answer.
     // A query served as GET reads and is not claimed; an action or job declared GET still
     // writes, so its declared idempotency applies whatever the method.
+    // A capability that demands a transactional commit takes its key below (`runTransactional`).
+    const transactional = requiresTransactionalIdempotency(capability);
     const idempotencyApplies =
       idempotency?.required === true &&
+      !transactional &&
       (method !== 'GET' || capability.kind !== 'query') &&
       evaluateAccess(capability.access, ctx.auth).allowed;
     if (idempotencyApplies && idempotency) {
@@ -614,7 +677,12 @@ export function registerCapabilityRoute(
       }
     }
 
-    const result = await executeCapability(capability, ctx, input);
+    const result = transactional
+      ? await runTransactional(capability, ctx, input, request, {
+          database: requestDb,
+          plane: requestDb === config.db ? 'spine' : 'tenant',
+        })
+      : await executeCapability(capability, ctx, input);
 
     if (result.success && isStreamedBody(result.data)) {
       // A streamed answer (`output: streamedBodyOutput`): the bytes are the body. The

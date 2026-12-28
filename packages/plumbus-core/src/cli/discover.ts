@@ -1,6 +1,11 @@
 import type { DecisionDefinition, DecisionRuntimeModule } from '@plumbus/ai-decision/types';
 import { z } from 'zod';
 import { PlumbusError } from '../errors/index.js';
+import {
+  type DiscoveryFailure,
+  describeDiscoveryFailure,
+  formatDiscoveryFailure,
+} from './discovery-failure.js';
 // ── Resource Auto-Discovery ──
 // Scans app/ directories for defineCapability, defineEntity, defineFlow,
 // defineEvent, definePrompt exports and returns them.
@@ -36,7 +41,8 @@ export type StrictDiscoveryDirectory =
   | 'flows'
   | 'events'
   | 'prompts'
-  | 'translations';
+  | 'translations'
+  | 'schemas';
 
 /** All resource subdirectories scanned under `app/`. */
 export type DiscoveryDirectory = StrictDiscoveryDirectory | 'decisions' | 'schemas';
@@ -53,6 +59,21 @@ export interface DiscoverResourcesOptions {
    * return empty arrays / `{}` without scanning or importing their files.
    */
   only?: readonly DiscoveryDirectory[];
+  /**
+   * Called once for each module that is skipped because it failed to import, in file order.
+   * Default: one line per module on stderr.
+   */
+  onLoadError?: (failure: DiscoveryFailure) => void;
+}
+
+function unableToLoad(failure: DiscoveryFailure): PlumbusError {
+  return new PlumbusError('validation', `Unable to load ${failure.kind} module: ${failure.file}`, {
+    ...failure,
+  });
+}
+
+function reportOnStderr(failure: DiscoveryFailure): void {
+  console.error(`[plumbus] ${formatDiscoveryFailure(failure)}`);
 }
 
 /**
@@ -108,14 +129,15 @@ function listDiscoverableFiles(dir: string): string[] {
  */
 async function scanDir(
   dir: string,
-  strictKind?: string,
-  prelistedFiles?: string[],
+  files: readonly string[],
+  kind: string,
+  strict: boolean,
+  onLoadError: (failure: DiscoveryFailure) => void,
 ): Promise<unknown[]> {
-  const files = prelistedFiles ?? listDiscoverableFiles(dir);
   if (files.length === 0) return [];
 
   const perFileValues: Array<unknown[] | undefined> = new Array(files.length);
-  const perFileErrors: Array<string | undefined> = new Array(files.length);
+  const perFileErrors: Array<DiscoveryFailure | undefined> = new Array(files.length);
 
   let nextIndex = 0;
   const workerCount = Math.min(DISCOVERY_IMPORT_CONCURRENCY, files.length);
@@ -134,9 +156,8 @@ async function scanDir(
             collected.push(...exportedValues(value));
           }
           perFileValues[idx] = collected;
-        } catch {
-          // The underlying error is not included: module-scope errors can carry secrets.
-          perFileErrors[idx] = file;
+        } catch (err) {
+          perFileErrors[idx] = describeDiscoveryFailure(kind, file, err);
         }
       }
     }),
@@ -144,15 +165,13 @@ async function scanDir(
 
   const exports: unknown[] = [];
   for (let i = 0; i < files.length; i++) {
-    const failedFile = perFileErrors[i];
-    if (failedFile) {
-      if (strictKind) {
-        throw new PlumbusError('validation', `Unable to load ${strictKind} module: ${failedFile}`, {
-          kind: strictKind,
-          file: failedFile,
-        });
+    const failed = perFileErrors[i];
+    if (failed) {
+      if (strict) {
+        throw unableToLoad(failed);
       }
-      // Non-strict directories skip files that fail to import
+      // Non-strict directories skip files that fail to import, but never silently.
+      onLoadError(failed);
       continue;
     }
     const values = perFileValues[i];
@@ -248,9 +267,10 @@ function listSchemaFiles(dir: string): string[] {
 
 async function scanSchemaDir(
   dir: string,
-  prelistedFiles?: string[],
+  files: readonly string[],
+  strict: boolean,
+  onLoadError: (failure: DiscoveryFailure) => void,
 ): Promise<Record<string, unknown>> {
-  const files = prelistedFiles ?? listSchemaFiles(dir);
   if (files.length === 0) {
     return {};
   }
@@ -268,8 +288,10 @@ async function scanSchemaDir(
           schemas[`${fileBase}.${exportName}`] = value;
         }
       }
-    } catch {
-      // Skip files that fail to import
+    } catch (err) {
+      const failed = describeDiscoveryFailure('schema', file, err);
+      if (strict) throw unableToLoad(failed);
+      onLoadError(failed);
     }
   }
 
@@ -282,7 +304,8 @@ async function scanSchemaDir(
  * and classifies exported values by type.
  *
  * @param appRoot - Path to the project root (default: process.cwd())
- * @param options - `strict` directories fail on import errors instead of skipping the file
+ * @param options - `strict` directories fail on import errors; the others skip the file and
+ *   report it through `onLoadError` (default: stderr)
  */
 export async function discoverResources(
   appRoot: string = process.cwd(),
@@ -292,8 +315,7 @@ export async function discoverResources(
   const strict = new Set(options.strict ?? []);
   const selected = options.only ? new Set(options.only) : undefined;
   const include = (dir: DiscoveryDirectory) => !selected || selected.has(dir);
-  const kind = (dir: StrictDiscoveryDirectory, singular: string) =>
-    strict.has(dir) ? singular : undefined;
+  const onLoadError = options.onLoadError ?? reportOnStderr;
 
   const capDir = path.join(appDir, 'capabilities');
   const entityDir = path.join(appDir, 'entities');
@@ -349,14 +371,20 @@ export async function discoverResources(
       translationExports,
       schemaExports,
     ] = await Promise.all([
-      scanDir(capDir, kind('capabilities', 'capability'), capFiles),
-      scanDir(entityDir, kind('entities', 'entity'), entityFiles),
-      scanDir(flowDir, kind('flows', 'flow'), flowFiles),
-      scanDir(eventDir, kind('events', 'event'), eventFiles),
-      scanDir(promptDir, kind('prompts', 'prompt'), promptFiles),
-      scanDir(decisionDir, 'decision', decisionFiles),
-      scanDir(translationDir, kind('translations', 'translation'), translationFiles),
-      scanSchemaDir(schemaDir, schemaFiles),
+      scanDir(capDir, capFiles, 'capability', strict.has('capabilities'), onLoadError),
+      scanDir(entityDir, entityFiles, 'entity', strict.has('entities'), onLoadError),
+      scanDir(flowDir, flowFiles, 'flow', strict.has('flows'), onLoadError),
+      scanDir(eventDir, eventFiles, 'event', strict.has('events'), onLoadError),
+      scanDir(promptDir, promptFiles, 'prompt', strict.has('prompts'), onLoadError),
+      scanDir(decisionDir, decisionFiles, 'decision', true, onLoadError),
+      scanDir(
+        translationDir,
+        translationFiles,
+        'translation',
+        strict.has('translations'),
+        onLoadError,
+      ),
+      scanSchemaDir(schemaDir, schemaFiles, strict.has('schemas'), onLoadError),
     ]);
 
     const decisions: DecisionDefinition[] = [];

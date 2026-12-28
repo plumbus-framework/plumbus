@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0-beta.1 — 2026-12-28 — retries reported
+
+Peer ranges unchanged. No migration.
+
+- Reports retries, so it can be used with the hard AI spending limits of core 0.9.0-beta.35.
+
 ## 0.4.0-beta.0 — 2026-10-14 — core 0.9 beta family
 
 ### Upgrade boundary

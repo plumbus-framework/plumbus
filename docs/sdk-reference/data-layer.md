@@ -475,8 +475,8 @@ Result rows key each `groupBy` column by its value, plus:
 | Option | Result key | Type notes |
 |--------|------------|------------|
 | `count: true` | `count` | number |
-| `sum: 'cost'` | `sum_cost` | number; empty set = `0` |
-| `avg: 'cost'` | `avg_cost` | number or `null` over empty set |
+| `sum: 'cost'` | `sum_cost` | number; empty set = `0` (an [exact decimal](../core-concepts/entities.md#exact-decimals): string, e.g. `'0.00'`) |
+| `avg: 'cost'` | `avg_cost` | number or `null` over empty set (an exact decimal: string) |
 | `min` / `max` | `min_<col>` / `max_<col>` | mirrors column type, or `null` over empty set |
 | `countDistinct: 'provider'` | `countDistinct_provider` | number |
 
@@ -570,6 +570,7 @@ const tableMap = generateSchemas([UserEntity, OrderEntity, InvoiceEntity]);
 | `field.number()` | `INTEGER` | `integer()` |
 | `field.bigint()` | `BIGINT` | `bigint({ mode: 'number' })` |
 | `field.decimal()` | `DOUBLE PRECISION` | `doublePrecision()` |
+| `field.decimal({ precision, scale })` | `NUMERIC(precision, scale)` | `numeric()` |
 | `field.boolean()` | `BOOLEAN` | `boolean()` |
 | `field.timestamp()` | `TIMESTAMP` | `timestamp()` |
 | `field.json()` | `JSONB` | `jsonb()` |
@@ -830,6 +831,7 @@ export interface DataServiceMap {
 | `field.number()` | `number` |
 | `field.bigint()` | `number` (safe integers) |
 | `field.decimal()` | `number` |
+| `field.decimal({ precision, scale })` | `string` |
 | `field.boolean()` | `boolean` |
 | `field.timestamp()` | `Date` |
 | `field.json()` | `unknown` |

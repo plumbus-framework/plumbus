@@ -395,7 +395,7 @@ function fieldTypeToTS(descriptor: FieldDescriptor): string {
     case 'number':
       return 'number';
     case 'decimal':
-      return 'number';
+      return descriptor.precision !== undefined ? 'string' : 'number';
     case 'boolean':
       return 'boolean';
     case 'timestamp':

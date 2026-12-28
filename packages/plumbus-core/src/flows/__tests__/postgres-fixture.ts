@@ -25,11 +25,13 @@ export async function startPostgres() {
   );
   const connections: ReturnType<typeof postgres>[] = [];
   /** A new client; `max` sizes its pool (default 2), `debug` sees every query it sends. */
-  function connect(options: Pick<postgres.Options<Record<string, never>>, 'max' | 'debug'> = {}) {
+  function connect(
+    options: Pick<postgres.Options<Record<string, never>>, 'max' | 'debug' | 'database'> = {},
+  ) {
     const client = postgres({
       host: root,
       username: 'plumbus',
-      database: 'postgres',
+      database: options.database ?? 'postgres',
       max: options.max ?? 2,
       ...(options.debug !== undefined ? { debug: options.debug } : {}),
       onnotice: () => {},

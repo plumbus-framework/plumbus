@@ -1,6 +1,6 @@
 import { getCanonicalCapabilityName } from '../execution/canonical-name.js';
 import type { CapabilityRegistry } from '../execution/capability-registry.js';
-import { zodInputToJsonSchema } from '../schema/zod-input-to-json-schema.js';
+import { zodToMcpInputSchema, zodToMcpOutputSchema } from '../schema/mcp-json-schema.js';
 import { evaluateAccess } from '../execution/authorization.js';
 import type { CapabilityContract } from '../types/capability.js';
 import type { AuthContext } from '../types/security.js';
@@ -32,6 +32,11 @@ export interface McpToolDefinition {
   title?: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  /**
+   * JSON Schema of the result, from the capability's `output`. Present only when requested
+   * (`outputSchemas: true`), the output is an object and the capability is not a job.
+   */
+  outputSchema?: Record<string, unknown>;
   agentTags?: readonly string[];
   annotations: McpToolAnnotations;
 }
@@ -58,6 +63,14 @@ export interface BuildMcpManifestOptions {
    * service is unavailable.
    */
   isToolAvailable?: (cap: CapabilityContract, auth: AuthContext) => boolean;
+  /** Add each tool's `outputSchema`. Default `false`. */
+  outputSchemas?: boolean;
+}
+
+/** Options of {@link buildMcpToolDefinition}. */
+export interface BuildMcpToolDefinitionOptions {
+  /** Add the tool's `outputSchema`. Default `false`. */
+  outputSchema?: boolean;
 }
 
 const ANONYMOUS_AUTH: AuthContext = Object.freeze({
@@ -79,11 +92,20 @@ function buildAnnotations(cap: CapabilityContract): McpToolAnnotations {
   };
 }
 
-export function buildMcpToolDefinition(cap: CapabilityContract): McpToolDefinition {
+export function buildMcpToolDefinition(
+  cap: CapabilityContract,
+  options: BuildMcpToolDefinitionOptions = {},
+): McpToolDefinition {
   const agentTags = cap.mcp?.agentTags;
   const canonicalName = getCanonicalCapabilityName(cap);
   const name = getMcpToolName(cap);
   const title = cap.mcp?.title;
+  const inputSchema = zodToMcpInputSchema(cap.input);
+  // A job can answer with its task instead of its output, which a published schema would refuse.
+  const outputSchema =
+    options.outputSchema === true && cap.kind !== 'job'
+      ? zodToMcpOutputSchema(cap.output)
+      : undefined;
   const tool: McpToolDefinition = {
     name,
     ...(name !== canonicalName && { canonicalName }),
@@ -91,8 +113,9 @@ export function buildMcpToolDefinition(cap: CapabilityContract): McpToolDefiniti
     description: cap.mcp?.description ?? cap.description ?? canonicalName,
     inputSchema:
       cap.idempotency !== undefined
-        ? injectMcpIdempotencyArgument(zodInputToJsonSchema(cap.input), cap.idempotency.mode)
-        : zodInputToJsonSchema(cap.input),
+        ? injectMcpIdempotencyArgument(inputSchema, cap.idempotency.mode)
+        : inputSchema,
+    ...(outputSchema !== undefined && { outputSchema }),
     annotations: buildAnnotations(cap),
   };
   if (agentTags !== undefined && agentTags.length > 0) {
@@ -111,12 +134,12 @@ export function buildMcpManifest(
   registry: CapabilityRegistry,
   options: BuildMcpManifestOptions = {},
 ): McpManifest {
-  const { auth, isToolAvailable } = options;
+  const { auth, isToolAvailable, outputSchemas } = options;
   const eligible = registry.getAll().filter(isMcpEligible);
   assertUniqueMcpToolNames(eligible);
   const tools = eligible
     .filter((cap) => auth === undefined || evaluateAccess(cap.access, auth).allowed)
     .filter((cap) => isToolAvailable === undefined || isToolAvailable(cap, auth ?? ANONYMOUS_AUTH))
-    .map((cap) => buildMcpToolDefinition(cap));
+    .map((cap) => buildMcpToolDefinition(cap, { outputSchema: outputSchemas === true }));
   return { tools };
 }

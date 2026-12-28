@@ -12,7 +12,7 @@ import { postgresConnectionOptions } from '../../data/connection.js';
 import { openDataPlaneConnection } from '../../tenancy/data-plane-connection.js';
 import { DATA_PLANE_MIGRATE_APPLICATION_NAME } from '../../tenancy/data-plane-migrate.js';
 import {
-  extractCreateTableNames,
+  extractUnconditionalCreateTableNames,
   FRAMEWORK_TABLE_NAMES,
   formatDriftReport,
   getExistingFrameworkTables,
@@ -32,6 +32,7 @@ import {
   reconcileMigrationHistory,
   rollbackLastMigration,
 } from '../../data/migration.js';
+import { diffSchemas } from './schema-diff.js';
 import { discoverResources } from '../discover.js';
 import { info, error as logError, resolvePath, success, warn } from '../utils.js';
 
@@ -258,8 +259,9 @@ export function registerMigrateCommand(program: Command): void {
         //      diff against a stale snapshot will emit CREATE TABLE for
         //      tables that already exist. The migrate-apply preflight then
         //      refuses to run those, leaving upgraders stuck. We inspect
-        //      the live DB and rewrite those statements into safe ALTER
-        //      TABLE ADD COLUMN statements derived from the drift report.
+        //      the live DB and rewrite those statements into CREATE TABLE
+        //      IF NOT EXISTS (an empty database still needs the table) plus
+        //      ADD COLUMN IF NOT EXISTS from the drift report.
         //   2. Always (regardless of drift): wrap CREATE INDEX with
         //      IF NOT EXISTS and rewrite ALTER TABLE … ADD COLUMN to
         //      ADD COLUMN IF NOT EXISTS so the generated migration is
@@ -463,19 +465,7 @@ export function registerMigrateCommand(program: Command): void {
 
         const resources = await discoverResources();
         const schemas = collectSchemas(resources.entities, resources.schemas);
-        const { pushSchema } = await import('drizzle-kit/api');
-
-        // Workaround for drizzle-kit#5293: pushSchema expects execute() to
-        // return { rows }, but drizzle-orm's postgres-js driver returns rows
-        // directly. Wrap the db instance to bridge the format.
-        const wrappedDb = {
-          execute: async (query: unknown) => {
-            const rows = await conn.db.execute(query as never);
-            return { rows };
-          },
-        };
-
-        const diff = await pushSchema(schemas, wrappedDb as any, ['public'], undefined, undefined);
+        const diff = await diffSchemas(conn.db, schemas);
         if (diff.statementsToExecute.length > 0) {
           const msg =
             'Reconcile aborted: the live database does not match the current Plumbus schema.\n' +
@@ -687,7 +677,7 @@ export function registerMigrateCommand(program: Command): void {
             const frameworkSet = new Set<string>(FRAMEWORK_TABLE_NAMES as unknown as string[]);
             const conflicts: string[] = [];
             for (const migration of pending) {
-              const creates = extractCreateTableNames(migration.rawSql);
+              const creates = extractUnconditionalCreateTableNames(migration.rawSql);
               for (const name of creates) {
                 if (frameworkSet.has(name) && existingFramework.includes(name)) {
                   conflicts.push(name);
@@ -767,6 +757,7 @@ export function registerMigrateCommand(program: Command): void {
       try {
         dbName = resolveCliDatabaseName(opts.database, config.database.database);
       } catch (err) {
+        process.exitCode = 1;
         const msg = formatConnectError(err);
         if (opts.json) {
           console.log(JSON.stringify({ status: 'error', error: msg }, null, 2));
@@ -786,6 +777,7 @@ export function registerMigrateCommand(program: Command): void {
             info(`Database "${dbName}" already exists.`);
           }
         } catch (err) {
+          process.exitCode = 1;
           const msg = err instanceof Error ? err.message : String(err);
           if (opts.json) {
             console.log(JSON.stringify({ status: 'error', error: msg }, null, 2));
@@ -818,6 +810,7 @@ export function registerMigrateCommand(program: Command): void {
         try {
           conn = await connectDb(dbName);
         } catch (err) {
+          process.exitCode = 1;
           const msg = formatConnectError(err);
           if (opts.json) {
             console.log(JSON.stringify({ status: 'error', error: msg, database: dbName }, null, 2));
@@ -831,6 +824,7 @@ export function registerMigrateCommand(program: Command): void {
           // Preflight: detect framework-table drift before handing control to Drizzle
           const driftReport = await inspectFrameworkDrift(conn.db, resources.entities);
           if (driftReport.hasDrift) {
+            process.exitCode = 1;
             const lines = formatDriftReport(driftReport);
             const msg = `Schema drift detected in framework-managed tables:\n${lines.join('\n')}`;
             if (opts.json) {
@@ -853,25 +847,7 @@ export function registerMigrateCommand(program: Command): void {
             return;
           }
 
-          const { pushSchema } = await import('drizzle-kit/api');
-
-          // Workaround for drizzle-kit#5293: pushSchema expects execute() to
-          // return { rows }, but drizzle-orm's postgres-js driver returns rows
-          // directly. Wrap the db instance to bridge the format.
-          const wrappedDb = {
-            execute: async (query: any) => {
-              const rows = await conn.db.execute(query);
-              return { rows };
-            },
-          };
-
-          const result = await pushSchema(
-            schemas,
-            wrappedDb as any,
-            ['public'],
-            undefined,
-            undefined,
-          );
+          const result = await diffSchemas(conn.db, schemas);
 
           if (result.statementsToExecute.length === 0) {
             if (opts.json) {
@@ -911,6 +887,7 @@ export function registerMigrateCommand(program: Command): void {
           await conn.close();
         }
       } catch (err) {
+        process.exitCode = 1;
         const msg = err instanceof Error ? err.message : String(err);
         // Detect Drizzle's interactive prompt / TTY failures and provide actionable guidance
         const isPromptError =

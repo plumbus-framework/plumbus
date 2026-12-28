@@ -182,6 +182,16 @@ pnpm add @plumbus/knowledge-base
 
 Apps that only need a single direct RAG corpus in chat can use `ragContext` from `@plumbus/chat` without installing KB. Vector ingest remains in `@plumbus/core` (`plumbus rag ingest`).
 
+### Optional add-on: `@plumbus/storage`
+
+`@plumbus/storage` keeps private, write-once files with a SHA-256 reference (`createMemoryObjectStorage`; `createS3ObjectStorage` from `@plumbus/storage/s3`). It peer-depends on `@plumbus/core` (beta peer `>=0.9.0-beta.0 <0.10.0`) and brings the AWS SDK as a dependency:
+
+```
+pnpm add @plumbus/storage
+```
+
+Start with `docs/storage/README.md`.
+
 ### Optional add-on: `@plumbus/auth` (+ `@plumbus/auth-cognito`)
 
 `@plumbus/auth` provides the OIDC relying-party runtime (`createAuthRuntime`, `/auth/*` routes, opaque server sessions, CSRF, protected PostgreSQL stores). It peer-depends on `@plumbus/core` (version-locked `0.9.x`). Apps that want federated browser login with HttpOnly session cookies install it explicitly:
@@ -226,7 +236,7 @@ Consumer apps run tests with `plumbus test` (wraps vitest). The CLI command reso
 When editing `peerDependencies` in any `packages/*/package.json` (releases, new add-ons, compatibility bumps):
 
 - Read `packages/plumbus-core/instructions/peer-dependencies.md` first.
-- **Copy literals — do not derive ranges.** During the 0.9 beta most add-ons use exactly `">=0.9.0-beta.0 <0.10.0"` (see `packages/ai-decision/package.json`); the stable 0.8 family on `main` uses `"0.8.x"` (with voice, chat, payments and voice-livekit at `">=0.8.3 <0.9.0"` for `@plumbus/core/sdk`, mcp and api at `">=0.8.8 <0.9.0"` for idempotency and MCP helpers added in core 0.8.8, and voice-livekit also `"@plumbus/voice": ">=0.6.1 <0.7.0"`), and at 0.9 stable the beta literal becomes `"0.9.x"`. On `plumbus-next`, voice, chat, payments and voice-livekit use `">=0.9.0-beta.7 <0.10.0"` (or `">=0.9.0-beta.9 <0.10.0"` for security-release floors; voice-livekit also `"@plumbus/voice": ">=0.7.0-beta.2 <0.8.0"` for `@plumbus/voice/session`). Never use `^0.x` caret ranges on `@plumbus/core` peers. When an add-on starts using an export added in a later beta or patch, raise its floor the same way and update the table in `peer-dependencies.md`.
+- **Copy literals — do not derive ranges.** During the 0.9 beta most add-ons use exactly `">=0.9.0-beta.0 <0.10.0"` (see `packages/ai-decision/package.json`); the stable 0.8 family on `main` uses `"0.8.x"` (with voice, chat, payments and voice-livekit at `">=0.8.3 <0.9.0"` for `@plumbus/core/sdk`, mcp and api at `">=0.8.12 <0.9.0"` for the transactional idempotency checks added in core 0.8.12, and voice-livekit also `"@plumbus/voice": ">=0.6.1 <0.7.0"`), and at 0.9 stable the beta literal becomes `"0.9.x"`. On `plumbus-next`, voice, chat, payments and voice-livekit use `">=0.9.0-beta.7 <0.10.0"` (or `">=0.9.0-beta.9 <0.10.0"` for security-release floors; voice-livekit also `"@plumbus/voice": ">=0.7.0-beta.2 <0.8.0"` for `@plumbus/voice/session`), and mcp and api use `">=0.9.0-beta.35 <0.10.0"` for the same checks. Never use `^0.x` caret ranges on `@plumbus/core` peers. When an add-on starts using an export added in a later beta or patch, raise its floor the same way and update the table in `peer-dependencies.md`.
 - **pnpm passing locally does not prove peers are correct.** Backend Docker installs with **npm**; wrong peers break production builds.
 
 ## Release compatibility — core 0.9 family (beta) and core 0.8 stabilization family
@@ -329,6 +339,8 @@ For architecture, SDK reference, and design rationale, read files under `docs/`:
 - `docs/voice/` — realtime speech I/O (defineVoice, providers, transports, security, testing)
 - `docs/voice/voice-cloning.md` — persisted client voice clones, ownership-aware HTTP, preview vs long-form
 - `docs/voice/livekit-continuous-voice.md` — LiveKit continuous voice sessions
+- `docs/ai/spending-limits.md` — hard AI spending limits (reservations in PostgreSQL)
+- `docs/storage/` — private, write-once object storage (`@plumbus/storage`)
 - `docs/knowledge-base/` — scoped knowledge providers and registry (`@plumbus/knowledge-base`)
 - `docs/mcp/` — serve capabilities to AI agents (stdio + HTTP, skill files)
 - `docs/mcp/tasks-and-jobs.md` — MCP task lifecycle and background jobs

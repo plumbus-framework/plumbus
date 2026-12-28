@@ -16,13 +16,14 @@
 // What this does:
 //   Given the raw SQL drizzle-kit produced and a `DriftReport` from
 //   `inspectFrameworkDrift`, we rewrite the SQL so that:
-//     • CREATE TABLE statements for framework tables that already exist are
-//       replaced with one ALTER TABLE … ADD COLUMN per `missing_in_db`
-//       column reported by the drift inspector. Column type/null/default
-//       text is parsed verbatim out of the original CREATE TABLE body so we
-//       inherit drizzle-kit's exact serialization.
-//     • CREATE TABLE statements for framework tables whose columns already
-//       fully match the schema are dropped entirely.
+//     • CREATE TABLE statements for framework tables that already exist become
+//       CREATE TABLE IF NOT EXISTS. They are kept, not dropped: the migration
+//       is replayed on databases that do not have the table yet (CI, a new
+//       environment), and the author's own database skips the statement.
+//     • Each is followed by one ALTER TABLE … ADD COLUMN IF NOT EXISTS per
+//       `missing_in_db` column reported by the drift inspector. Column
+//       type/null/default text is parsed verbatim out of the original
+//       CREATE TABLE body so we inherit drizzle-kit's exact serialization.
 //     • CREATE INDEX / CREATE UNIQUE INDEX statements are wrapped with
 //       IF NOT EXISTS so re-running on a partially migrated DB doesn't trip
 //       on indexes that already exist (Postgres ≥ 9.5).
@@ -39,7 +40,8 @@
 //     and `extra_in_db` are surfaced in the summary but not auto-rewritten,
 //     because resolving them safely usually needs human judgment.
 //   • CONSTRAINT clauses inside a rewrite-target CREATE TABLE (e.g. table-
-//     level UNIQUE / CHECK) are dropped with a warning — Postgres has no
+//     level UNIQUE / CHECK) apply only where the table is created. They are
+//     not added to a table that exists, with a warning — Postgres has no
 //     ADD CONSTRAINT IF NOT EXISTS, so we can't safely re-add idempotently.
 
 import type { PgTableWithColumns } from 'drizzle-orm/pg-core';
@@ -56,7 +58,11 @@ const FRAMEWORK_TABLE_SET = new Set<string>(FRAMEWORK_TABLE_NAMES as readonly st
 export interface RewriteSummary {
   /** Framework tables for which we emitted ALTER TABLE ADD COLUMN. */
   alteredTables: Array<{ table: FrameworkTableName; addedColumns: string[] }>;
-  /** Framework tables whose CREATE TABLE we dropped because they were already in sync. */
+  /**
+   * Framework tables that already exist in the inspected database and are in sync. Their
+   * CREATE TABLE is kept with IF NOT EXISTS, so it still builds an empty database. (The name
+   * dates from when the statement was dropped.)
+   */
   droppedCreateTables: FrameworkTableName[];
   /** CREATE INDEX statements we wrapped with IF NOT EXISTS. */
   wrappedIndexes: string[];
@@ -125,7 +131,8 @@ export function rewriteFrameworkDriftMigration(
       const missing = tableDrift?.columnDrifts.filter((d) => d.kind === 'missing_in_db') ?? [];
 
       if (missing.length === 0) {
-        // Table already fully matches — drop the CREATE TABLE.
+        // In sync here, but an empty database still needs the table.
+        out.push(wrapCreateTableIfNotExists(trimmed));
         summary.droppedCreateTables.push(createTableName as FrameworkTableName);
         continue;
       }
@@ -155,16 +162,17 @@ export function rewriteFrameworkDriftMigration(
           );
           continue;
         }
-        alterStatements.push(`ALTER TABLE "${createTableName}" ADD COLUMN ${line};`);
+        alterStatements.push(`ALTER TABLE "${createTableName}" ADD COLUMN IF NOT EXISTS ${line};`);
         altered.push(col.column);
       }
 
       if (parsed.constraintLines.length > 0) {
         summary.warnings.push(
-          `Dropped ${parsed.constraintLines.length} table-level constraint clause(s) from CREATE TABLE for "${createTableName}" because Postgres does not support ADD CONSTRAINT IF NOT EXISTS. If a new framework constraint is required, add it manually.`,
+          `${parsed.constraintLines.length} table-level constraint clause(s) of "${createTableName}" are not added to databases that already have the table, because Postgres does not support ADD CONSTRAINT IF NOT EXISTS. If a new framework constraint is required, add it manually.`,
         );
       }
 
+      out.push(wrapCreateTableIfNotExists(trimmed));
       if (alterStatements.length === 0) {
         summary.droppedCreateTables.push(createTableName as FrameworkTableName);
         continue;
@@ -242,6 +250,14 @@ function matchCreateTableName(stmt: string): string | null {
   const m = stmt.match(CREATE_TABLE_HEAD_RE);
   if (!m) return null;
   return m[1] ?? m[2] ?? null;
+}
+
+const CREATE_TABLE_RE = /^(\s*)CREATE\s+TABLE(?!\s+IF\s+NOT\s+EXISTS\b)\s+/i;
+
+function wrapCreateTableIfNotExists(stmt: string): string {
+  return stmt.replace(CREATE_TABLE_RE, (_match, leading: string) => {
+    return `${leading}CREATE TABLE IF NOT EXISTS `;
+  });
 }
 
 interface ParsedCreateTable {
@@ -435,7 +451,7 @@ export function formatRewriteSummary(summary: RewriteSummary): string[] {
   }
   if (summary.droppedCreateTables.length > 0) {
     lines.push(
-      `Framework drift rewrite: dropped redundant CREATE TABLE for: ${summary.droppedCreateTables.join(', ')}`,
+      `Framework drift rewrite: already in this database, kept as CREATE TABLE IF NOT EXISTS for empty ones: ${summary.droppedCreateTables.join(', ')}`,
     );
   }
   if (summary.wrappedIndexes.length > 0) {

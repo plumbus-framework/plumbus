@@ -14,6 +14,7 @@ const usageSchema = z.object({
   // row carries the same usage the call reported; an unusable value (a custom adapter's NaN or
   // null) is dropped rather than failing a call that is priced without it.
   reasoningTokens: amount.optional().catch(undefined),
+  incomplete: z.boolean().optional(),
 });
 
 export function validateTokenUsage(usage: TokenUsage): TokenUsage {

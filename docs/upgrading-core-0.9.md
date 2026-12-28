@@ -6,6 +6,18 @@ The 0.8 numbers now belong to the stable **stabilization family** published from
 
 Core 0.9.0-beta.0 contains everything in the 0.8.0-beta.N line plus every stable change merged from `main`: the core 0.8.0 stabilization (PLB-01 to PLB-10), core 0.8.1, auth 0.3.1 and the Vitest 5.0.4 toolchain. See [Included in v0.9.0-beta.0](#included-in-v090-beta0).
 
+## v0.9.0-beta.43 (2026-12-28): safer retries, spending limits, lossless schedules, exact decimals
+
+Prepared for repository release `v0.9.0-beta.43` under npm dist-tag `plumbus-next`. Nine packages: `@plumbus/core` **0.9.0-beta.35**, `@plumbus/mcp` **0.8.0-beta.9**, `@plumbus/api` **0.4.0-beta.11**, `@plumbus/ai-bedrock` **0.4.0-beta.3**, `@plumbus/ai-decision` **0.4.0-beta.3**, `@plumbus/ai-decision-openai` and `-typesafe` **0.4.0-beta.2**, `@plumbus/ai-decision-laya` **0.4.0-beta.1**, and the new `@plumbus/storage` **0.4.0-beta.0**. mcp and api need this core.
+
+**Check before upgrading:**
+
+- **Modules that never loaded now stop the app.** `plumbus start`, `dev`, `worker` and `mcp serve` fail on a module under `app/` that cannot be imported. Fix or remove it, or set `PLUMBUS_STRICT_DISCOVERY=false` to skip it as before.
+- **MCP clients get structured results.** A client may validate each result against the published `outputSchema`. Turn it off with `structuredOutput: false` or `plumbus mcp serve --no-structured-output`.
+- **MCP manifests change:** limits such as `maximum` are keywords now. Generate them again and commit them.
+
+No migration, unless you turn on the [spending limits](ai/spending-limits.md) (two tables). Everything else is opt-in; the core changelog lists it, with the fixes to `findPage` and `migrate push`.
+
 ## v0.9.0-beta.25 (2026-12-14): security fixes
 
 Prepared for repository release `v0.9.0-beta.25` under npm dist-tag `plumbus-next`. Seven packages advance: `@plumbus/core` **0.9.0-beta.22 → 0.9.0-beta.23**, `@plumbus/mcp` **0.8.0-beta.3 → 0.8.0-beta.4**, `@plumbus/chat` **0.4.0-beta.9 → 0.4.0-beta.10**, `@plumbus/payments` **0.4.0-beta.3 → 0.4.0-beta.4**, `@plumbus/payments-stripe` **0.4.0-beta.1 → 0.4.0-beta.2**, `@plumbus/ui` **0.10.0-beta.8 → 0.10.0-beta.9** and `@plumbus/voice-livekit` **0.4.0-beta.4 → 0.4.0-beta.5**. Every other package stays. Peer ranges unchanged. No required migration; the behaviour changes below are what an upgrading app may notice.

@@ -326,6 +326,8 @@ export interface WorkerPoolConfig {
   outboxIdleBackoffMaxMs?: number;
   /** Scheduler poll interval ms. Default: `config.workers.schedulerPollIntervalMs`, else 60000. */
   schedulerPollIntervalMs?: number;
+  /** Most runs a `catch-up` schedule starts per poll. Default: `config.workers.scheduleMaxCatchUp`, else 3. */
+  scheduleMaxCatchUp?: number;
   /** Flow execution poll interval ms. Default: `config.workers.flowPollIntervalMs`, else 1000. */
   flowPollIntervalMs?: number;
   /** Whether to start the outbox dispatcher (default: true) */
@@ -590,6 +592,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
     enableEventWorker = true,
     enableScheduler = poolConfig.config.workers?.enableScheduler ?? true,
     enableFlowRunner = true,
+    scheduleMaxCatchUp = poolConfig.config.workers?.scheduleMaxCatchUp,
   } = poolConfig;
 
   const jobsQueue = poolConfig.jobsQueue ?? queue;
@@ -1019,6 +1022,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
     registry: flows,
     engine: flowEngine,
     pollIntervalMs: schedulerPollIntervalMs,
+    ...(scheduleMaxCatchUp !== undefined ? { maxCatchUp: scheduleMaxCatchUp } : {}),
     logger,
     // Under a resolver tenant-plane schedules start their flows on that plane; with schedule
     // planes alone the flows keep the pool plane, so their ticks and executions live there.

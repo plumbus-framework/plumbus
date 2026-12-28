@@ -68,6 +68,8 @@ export interface RetrievalQuery {
    * and once it fires the vector store is not searched. Its abort is rethrown as raised.
    */
   signal?: AbortSignal;
+  /** @internal Wraps the embedding provider for this query (hard AI spending limits). */
+  guardProvider?: (provider: AIProviderAdapter) => AIProviderAdapter;
 }
 
 // ── Vector Store Interface ──
@@ -87,6 +89,8 @@ export interface VectorStore {
 
 // ── RAG Pipeline ──
 export interface RAGPipeline {
+  /** `retrieve` embeds through `query.guardProvider`, so spending limits cover it. */
+  readonly supportsProviderGuard?: true;
   ingest(input: IngestDocumentInput): Promise<{ documentId: string; chunkCount: number }>;
   retrieve(query: RetrievalQuery): Promise<AIDocument[]>;
   deleteDocument(documentId: string): Promise<void>;
@@ -126,6 +130,7 @@ export function createRAGPipeline(config: RAGPipelineConfig): RAGPipeline {
   const batchSize = config.embeddingBatchSize ?? 100;
 
   return {
+    supportsProviderGuard: true,
     async ingest(input: IngestDocumentInput) {
       // Refused before any embedding request, whichever adapter (some never check it).
       if (input.timeoutMs !== undefined) assertRequestTimeout(input.timeoutMs);
@@ -207,7 +212,8 @@ export function createRAGPipeline(config: RAGPipelineConfig): RAGPipeline {
       query.signal?.throwIfAborted();
 
       // 1. Embed the query
-      const embeddingResponse = await provider.embed({
+      const embedder = query.guardProvider?.(provider) ?? provider;
+      const embeddingResponse = await embedder.embed({
         texts: [query.query],
         model: config.embeddingModel,
         ...(query.timeoutMs !== undefined ? { timeout: query.timeoutMs } : {}),

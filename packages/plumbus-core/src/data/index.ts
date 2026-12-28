@@ -31,6 +31,7 @@ export {
 } from './migration.js';
 export {
   extractCreateTableNames,
+  extractUnconditionalCreateTableNames,
   formatDriftReport,
   FRAMEWORK_TABLE_NAMES,
   getExistingFrameworkTables,
@@ -68,7 +69,9 @@ export {
   DEFAULT_READ_CEILING,
   DEFAULT_READ_CEILING_MODE,
   defaultReadCeilingPolicy,
+  type CursorValue,
   decodeKeysetCursor,
+  decodeKeysetValues,
   encodeKeysetCursor,
   planReadBound,
   READ_CEILING_WARNING,

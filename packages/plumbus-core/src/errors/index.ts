@@ -18,6 +18,7 @@ export {
 } from './data-errors.js';
 export {
   IdempotencyAbortedError,
+  IdempotencyClaimLostError,
   IdempotencyConfigError,
   IdempotencyConflictError,
   type IdempotencyConflictReason,

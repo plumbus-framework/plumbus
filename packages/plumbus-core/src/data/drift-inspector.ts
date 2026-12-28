@@ -276,6 +276,20 @@ export function extractCreateTableNames(migrationSql: string): string[] {
 }
 
 /**
+ * Tables a migration creates unconditionally: `CREATE TABLE` without `IF NOT EXISTS`. Only
+ * these conflict with a table the database already has.
+ */
+export function extractUnconditionalCreateTableNames(migrationSql: string): string[] {
+  const regex = /CREATE\s+TABLE\s+(?!IF\s+NOT\s+EXISTS\b)(?:"([^"]+)"|([a-zA-Z_]\w*))/gi;
+  const names: string[] = [];
+  for (const match of migrationSql.matchAll(regex)) {
+    const name = match[1] ?? match[2];
+    if (name) names.push(name);
+  }
+  return names;
+}
+
+/**
  * Format a drift report as human-readable text lines for CLI output.
  */
 export function formatDriftReport(report: DriftReport): string[] {

@@ -175,6 +175,7 @@ export const configOverridesSchema = z
         outboxIdleBackoffMaxMs: z.number().int().nonnegative().max(2_147_483_647).optional(),
         flowPollIntervalMs: timeoutMs.optional(),
         schedulerPollIntervalMs: timeoutMs.optional(),
+        scheduleMaxCatchUp: z.number().int().positive().optional(),
         eventDelivery: z
           .object({
             retry: retryPolicySchema.optional(),

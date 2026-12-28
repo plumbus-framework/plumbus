@@ -14,6 +14,7 @@ import type { AuthContext } from '../types/security.js';
 import type { WorkerPool } from '../worker/bootstrap.js';
 import { createWorkerPool } from '../worker/bootstrap.js';
 import { buildStepDeps, buildWorkerAiService, type ServerExtensions } from './bootstrap.js';
+import { resolveAISpendLimiterExtension } from './spend-limiter-extension.js';
 import type { RuntimeQueues } from './queue-factory.js';
 
 export interface StartWorkerPoolOptions {
@@ -113,6 +114,7 @@ export async function startWorkerPool(options: StartWorkerPoolOptions): Promise<
     aiProviderConcurrency: extensions?.aiProviderConcurrency,
     resolveAIProviderHeaders: extensions?.resolveAIProviderHeaders,
     onAIProviderSpan: extensions?.onAIProviderSpan,
+    spendLimiter: resolveAISpendLimiterExtension(extensions?.aiSpendLimiter, db),
   });
 
   const pool = createWorkerPool({

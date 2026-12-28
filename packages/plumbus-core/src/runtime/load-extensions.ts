@@ -123,6 +123,7 @@ export async function loadServerExtensions(
         extensions.requestDataPlane = requestDataPlane;
       }
       extensions.mcpServer = mod.mcpServer ?? mod.default?.mcpServer;
+      extensions.aiSpendLimiter = mod.aiSpendLimiter ?? mod.default?.aiSpendLimiter;
       const authenticationRuntime = mod.authenticationRuntime ?? mod.default?.authenticationRuntime;
       if (authenticationRuntime !== undefined) {
         extensions.authenticationRuntime = authenticationRuntime;

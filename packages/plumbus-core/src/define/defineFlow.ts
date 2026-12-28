@@ -38,6 +38,8 @@ interface DefineFlowInput<TInput extends z.ZodTypeAny, TState extends z.ZodTypeA
   retry?: FlowRetryPolicy;
   version?: string;
   budget?: FlowBudget;
+  /** Commit a step's transaction only while this worker owns the step. Default `false`. */
+  fenceWrites?: boolean;
 }
 
 export function defineFlow<TInput extends z.ZodTypeAny, TState extends z.ZodTypeAny = AnyZodSchema>(

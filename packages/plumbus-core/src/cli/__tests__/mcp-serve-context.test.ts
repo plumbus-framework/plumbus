@@ -252,3 +252,15 @@ describe('buildMcpServeContext mcpServer identity', () => {
     expect(ctx).not.toHaveProperty('mcpServer');
   });
 });
+
+describe('buildMcpServeContext discovery', () => {
+  it('is strict unless PLUMBUS_STRICT_DISCOVERY=false, like the other runtime commands', async () => {
+    const { discoverResources } = await import('../discover.js');
+    vi.stubEnv('PLUMBUS_STRICT_DISCOVERY', '');
+    await buildMcpServeContext().catch(() => undefined);
+    vi.unstubAllEnvs();
+    expect(vi.mocked(discoverResources).mock.lastCall?.[1]).toMatchObject({
+      strict: expect.arrayContaining(['capabilities', 'entities']),
+    });
+  });
+});

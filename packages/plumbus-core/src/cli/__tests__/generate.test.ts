@@ -331,7 +331,7 @@ describe('plumbus generate', () => {
 
   describe('generateAll', () => {
     it('generates all artifacts for empty capability list', () => {
-      const tmpDir = `/tmp/plumbus-test-gen-${Date.now()}`;
+      const tmpDir = path.join(os.tmpdir(), `plumbus-test-gen-${Date.now()}`);
       const generated = generateAll([], tmpDir);
       expect(generated).toContain('capability-types.ts');
       expect(generated).not.toContain('clients/api.ts');
@@ -360,7 +360,7 @@ describe('plumbus generate', () => {
     });
 
     it('writes Zod field names into openapi.json', () => {
-      const tmpDir = `/tmp/plumbus-test-gen-oa-${Date.now()}`;
+      const tmpDir = path.join(os.tmpdir(), `plumbus-test-gen-oa-${Date.now()}`);
       generateAll(
         [
           mockCapability({ exposeAs: ['api'] }),
@@ -474,7 +474,7 @@ describe('plumbus generate', () => {
     });
 
     it('omits capabilities the HTTP table does not serve from openapi.json', () => {
-      const tmpDir = `/tmp/plumbus-test-gen-oa-filter-${Date.now()}`;
+      const tmpDir = path.join(os.tmpdir(), `plumbus-test-gen-oa-filter-${Date.now()}`);
       generateAll(
         [
           mockCapability({ name: 'internalOnly' }),
@@ -784,14 +784,14 @@ describe('generatePlumbusDeclaration', () => {
 
 describe('generateAll with events and flows', () => {
   it('includes plumbus.d.ts in generated artifacts', () => {
-    const tmpDir = `/tmp/plumbus-test-gen-${Date.now()}`;
+    const tmpDir = path.join(os.tmpdir(), `plumbus-test-gen-${Date.now()}`);
     const generated = generateAll([], tmpDir, [], [], []);
     expect(generated).toContain('plumbus.d.ts');
   });
 });
 
 describe('ensureTsconfigIncludesGenerated', () => {
-  const tmpDir = `/tmp/plumbus-tsconfig-test-${Date.now()}`;
+  const tmpDir = path.join(os.tmpdir(), `plumbus-tsconfig-test-${Date.now()}`);
   const tsconfigPath = path.join(tmpDir, 'tsconfig.json');
 
   afterEach(() => {

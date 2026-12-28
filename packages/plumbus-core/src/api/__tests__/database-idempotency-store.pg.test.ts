@@ -635,3 +635,104 @@ describe('database idempotency store: resolveDatabase (records on another plane)
     expect(state.runs).toEqual(['A-1']);
   }, 30_000);
 });
+
+describe("idempotency.commit: 'transactional' on the generated routes", () => {
+  type Handler = CapabilityContract['handler'];
+
+  function strictOrder(state: Probe, extra: Partial<CapabilityContract> = {}): CapabilityContract {
+    const { api: _api, ...plain } = placeOrder(state);
+    return {
+      ...plain,
+      idempotency: { mode: 'required', commit: 'transactional', ttl: 'never' },
+      ...extra,
+    } as unknown as CapabilityContract;
+  }
+
+  it('stores the answer with the writes, for good, and answers a retry from it', async () => {
+    const db = await database('idem_strict', BUSINESS_DDL + requestIdempotencyDdl());
+    const state = probe();
+    const store = createDatabaseIdempotencyStore();
+    // Whatever would run after the commit does not: the answer must be there already.
+    const app = server(db, strictOrder(state), {
+      idempotencyStore: {
+        ...store,
+        complete: async () => {
+          throw new Error('process killed');
+        },
+      },
+    });
+    const first = await post(app, 'k', { orderRef: 'A' });
+    expect(first.statusCode).toBe(200);
+    expect(await rows(db, sql`SELECT state, expires_at::text FROM request_idempotency`)).toEqual([
+      { state: 'completed', expires_at: 'infinity' },
+    ]);
+    expect((await post(app, 'k', { orderRef: 'A' })).json()).toEqual(first.json());
+    expect((await post(app, 'k', { orderRef: 'B' })).statusCode).toBe(409);
+    expect(state.runs).toEqual(['A-1']);
+    expect(await sweepExpiredIdempotencyRecords(db)).toBe(0);
+  }, 30_000);
+
+  it('requires the key, and stores nothing without one', async () => {
+    const db = await database('idem_strict_key', BUSINESS_DDL + requestIdempotencyDdl());
+    const state = probe();
+    const app = server(db, strictOrder(state));
+    const response = await app.app.inject({
+      method: 'POST',
+      url: '/api/shop/place-order',
+      headers: { authorization: 'Bearer u1' },
+      payload: { orderRef: 'A' },
+    });
+    expect(response.statusCode).toBe(400);
+    expect(response.json().error.metadata.reason).toBe('idempotency-key-required');
+    expect(state.runs).toEqual([]);
+  }, 30_000);
+
+  it('stores the answer of a handler that never opened its transaction', async () => {
+    const db = await database('idem_strict_lazy', BUSINESS_DDL + requestIdempotencyDdl());
+    const state = probe();
+    const handler = (async () => {
+      state.runs.push('read-only');
+      return { orderId: 'none' };
+    }) as unknown as Handler;
+    const app = server(db, strictOrder(state, { handler }));
+    expect((await post(app, 'k', { orderRef: 'A' })).statusCode).toBe(200);
+    expect((await post(app, 'k', { orderRef: 'A' })).json()).toEqual({ data: { orderId: 'none' } });
+    expect(state.runs).toEqual(['read-only']);
+  }, 30_000);
+
+  it('asks the capability again before it returns a stored answer', async () => {
+    const db = await database('idem_strict_auth', BUSINESS_DDL + requestIdempotencyDdl());
+    const state = probe();
+    let allowed = true;
+    const authorize = (async (ctx: { errors: { forbidden(message: string): Error } }) => {
+      if (!allowed) throw ctx.errors.forbidden('Not any more');
+    }) as unknown as CapabilityContract['authorize'];
+    const app = server(db, strictOrder(state, { authorize }));
+    expect((await post(app, 'k', { orderRef: 'A' })).statusCode).toBe(200);
+    allowed = false;
+    const refused = await post(app, 'k', { orderRef: 'A' });
+    expect(refused.statusCode).toBe(403);
+    expect(refused.body).not.toContain('A-1');
+  }, 30_000);
+
+  it('commits nothing when the key is kept on another database', async () => {
+    const db = await database('idem_strict_here', BUSINESS_DDL + requestIdempotencyDdl());
+    const other = await database('idem_strict_there', requestIdempotencyDdl());
+    const state = probe();
+    const app = server(db, strictOrder(state), {
+      idempotencyStore: createDatabaseIdempotencyStore({
+        resolveDatabase: () => ({ database: other, plane: 'spine' }),
+      }),
+    });
+    expect((await post(app, 'k', { orderRef: 'A' })).statusCode).toBe(500);
+    expect(await rows(db, sql`SELECT id FROM orders`)).toEqual([]);
+    expect(await rows(other, sql`SELECT key_hash FROM request_idempotency`)).toEqual([]);
+  }, 30_000);
+
+  it('does not start with an in-memory store', () => {
+    const state = probe();
+    expect(() =>
+      server({} as PostgresJsDatabase, strictOrder(state), { idempotencyStore: undefined }),
+    ).toThrow(/shop\.placeOrder/);
+  });
+});

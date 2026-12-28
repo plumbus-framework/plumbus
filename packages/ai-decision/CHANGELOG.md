@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.0-beta.3 — 2026-12-28 — retries reported
+
+Peer ranges unchanged. No migration.
+
+- `DecisionRequest.onRetry` is awaited before the HTTP transport sends a request again, and `DecisionProviderAdapter.reportsRetries` says that an adapter does so. Core 0.9.0-beta.35 needs both to count every attempt against hard AI spending limits.
 
 ## 0.4.0-beta.2 — 2026-12-14 — main 0.3.1 merge
 

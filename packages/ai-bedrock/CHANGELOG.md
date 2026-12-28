@@ -1,5 +1,11 @@
 # @plumbus/ai-bedrock
 
+## 0.4.0-beta.3 — 2026-12-28 — retries reported
+
+Peer ranges unchanged. No migration.
+
+- Reports retries of the AWS SDK and its default embedding model, so it can be used with the hard AI spending limits of core 0.9.0-beta.35.
+- `ValidationException` and `AccessDeniedException` errors, and `error` events of a stream, keep the original error as `cause`.
 
 ## 0.4.0-beta.2 — 2026-12-14 — main 0.3.1 merge and streaming/schema caching
 

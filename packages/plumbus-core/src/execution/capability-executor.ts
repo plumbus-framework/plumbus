@@ -29,6 +29,7 @@ import { createDeferredFlowService } from './deferred-flow-service.js';
 import {
   CapabilityOutputValidationError,
   resolveTransactionRunOptions,
+  isTransactional,
   shouldUseTransactionalOutbox,
 } from './transactional-outbox.js';
 
@@ -49,13 +50,18 @@ export interface ExecuteCapabilityOptions {
   /**
    * Runs inside the capability's business transaction, after the handler and output
    * validation and before commit, with that transaction's handle — work that must commit
-   * together with the capability's writes or not at all (the HTTP idempotency completion
+   * together with the capability's writes or not at all (an idempotency completion
    * record). Not called when the capability runs outside a transaction (queries, `transactional:
    * false`, AI or external effects, the outbox kill switch), when a lazily opened transaction was
    * never opened by the handler (nothing was written to be atomic with), or the transaction
    * exposes no database handle; a throw rolls the transaction back and fails the call.
    */
   beforeCommit?: (tx: PostgresJsDatabase, output: unknown) => Promise<void>;
+  /**
+   * `beforeCommit` must run: the transaction is opened even when the handler never needs it,
+   * and the call fails, committing nothing, when there is no transaction to run it in.
+   */
+  requireTransaction?: boolean;
 }
 
 /** Static access is independent of input and must precede schema parsing. */
@@ -98,7 +104,6 @@ export async function authorizeCapability<TInput extends z.ZodTypeAny>(
     )) as CapabilityResult<void>;
   }
 }
-
 function buildHandlerContext(
   ctx: ExecutionContext,
   capability: CapabilityContract,
@@ -443,6 +448,26 @@ async function runCapabilityBody<TInput extends z.ZodTypeAny, TOutput extends z.
   let validatedOutput: z.infer<TOutput> | undefined;
   /** The success row went into the capability's own transaction scope (written or held there). */
   let successInTransaction = false;
+  const lease = ctx.__runtime?.flowLease;
+  /**
+   * The worker abandoned this work at shutdown (a flow step or a queue delivery is re-run
+   * elsewhere): roll the transaction back — its writes and outbox events — instead of committing
+   * alongside the re-run.
+   */
+  const throwIfAbandoned = (): void => {
+    if (ctx.signal?.aborted && isWorkerAbandonment(ctx.signal.reason)) throw ctx.signal.reason;
+  };
+  const refuseUnfenced = (): never => {
+    throw ctx.errors.internal(
+      'The flow sets fenceWrites, but this step has no database transaction to check it in',
+      { capability: canonicalName, flowId: ctx.flowId },
+    );
+  };
+  const refuseWithoutTransaction = (): never => {
+    throw ctx.errors.internal('This call must commit in a database transaction, and has none', {
+      capability: canonicalName,
+    });
+  };
 
   try {
     if (useTransactional && existingScope) {
@@ -452,20 +477,26 @@ async function runCapabilityBody<TInput extends z.ZodTypeAny, TOutput extends z.
         handlerCtx,
         input,
       )) as z.infer<TOutput>;
-      if (options?.beforeCommit && existingScope.db) {
-        await options.beforeCommit(existingScope.db, validatedOutput);
+      if (options?.beforeCommit) {
+        // The caller may write later, so a required record opens its transaction.
+        const tx = options.requireTransaction
+          ? (existingScope.db ?? (await existingScope.acquire?.()))
+          : existingScope.db;
+        if (tx) await options.beforeCommit(tx, validatedOutput);
+        else if (options.requireTransaction) refuseWithoutTransaction();
       }
     } else if (useTransactional && withTransaction) {
+      const runOptions = resolveTransactionRunOptions(anyCap, ctx);
       validatedOutput = await withTransaction(
         async (scope): Promise<z.infer<TOutput>> => {
+          if (scope.db === undefined) {
+            if (lease?.enforce) refuseUnfenced();
+            if (options?.requireTransaction) refuseWithoutTransaction();
+          }
           const handlerCtx = buildHandlerContext(ctx, anyCap, invocationRuntime, scope);
           const output = await runHandlerWithOutputValidation(anyCap, handlerCtx, input);
-          // The worker abandoned this work at shutdown while the handler ran (a flow step or a
-          // queue delivery is re-run elsewhere): roll the transaction back — its writes and
-          // outbox events — instead of committing alongside the re-run.
-          if (ctx.signal?.aborted && isWorkerAbandonment(ctx.signal.reason)) {
-            throw ctx.signal.reason;
-          }
+          throwIfAbandoned();
+          if (scope.rollbackOnly) throw scope.rollbackOnly.reason;
           // The success row commits with the work it records, on the transaction's connection:
           // no second pool connection after commit, and no committed call turned into an error
           // by a failed insert. Before the transaction opens it is held like any success record
@@ -477,11 +508,19 @@ async function runCapabilityBody<TInput extends z.ZodTypeAny, TOutput extends z.
           // A lazily opened transaction the handler never needed is not opened for this: the
           // caller records the completion after the call instead (nothing to be atomic with).
           if (options?.beforeCommit && scope.db) await options.beforeCommit(scope.db, output);
+          // Last, so that the claim's row is locked only for the commit itself.
+          if (scope.db && (lease?.enforce || scope.requireLease)) await lease?.assert(scope.db);
+          throwIfAbandoned();
           return output as z.infer<TOutput>;
         },
-        resolveTransactionRunOptions(anyCap, ctx),
+        // Both checks need the open transaction, whatever the handler does.
+        lease?.enforce || options?.requireTransaction
+          ? { ...runOptions, begin: 'eager' }
+          : runOptions,
       );
     } else {
+      if (lease?.enforce && !existingScope && isTransactional(anyCap)) refuseUnfenced();
+      if (options?.requireTransaction) refuseWithoutTransaction();
       const handlerCtx = buildHandlerContext(ctx, anyCap, invocationRuntime);
       validatedOutput = (await runHandlerWithOutputValidation(
         anyCap,

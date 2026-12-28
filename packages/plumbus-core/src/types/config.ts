@@ -326,6 +326,11 @@ export interface WorkersConfig {
    * (`PLUMBUS_SCHEDULER_POLL_INTERVAL_MS`). Default: `60000`.
    */
   schedulerPollIntervalMs?: number;
+  /**
+   * Most runs a `catchUpPolicy: 'catch-up'` schedule starts per poll
+   * (`PLUMBUS_SCHEDULE_MAX_CATCH_UP`); the batch size with `preserveBacklog`. Default: `3`.
+   */
+  scheduleMaxCatchUp?: number;
 }
 
 // ── Plumbus Config ──

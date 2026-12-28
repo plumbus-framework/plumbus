@@ -67,6 +67,7 @@ export interface McpServerConfig {
   isToolAvailable?: (cap: CapabilityContract, auth: AuthContext) => boolean | Promise<boolean>;
   /** Store for idempotent tool calls (mcp 0.7.2+). Default: in-memory per config. */
   idempotencyStore?: IdempotencyStore;
+  structuredOutput?: boolean;
   /** Server identity + (per-caller) instructions sent in `initialize` on every transport (mcp 0.7.2+). */
   server?: McpServerIdentityConfig;
 }

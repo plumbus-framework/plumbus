@@ -355,6 +355,12 @@ export interface ProviderRequest {
   /** Trusted host-supplied propagation headers. Provider adapters never accept credential overrides. */
   transportHeaders?: Readonly<Record<string, string>>;
   /**
+   * Awaited before the adapter sends the request again, with the HTTP status of the attempt
+   * that failed (`undefined` when there was none), so that hard spending limits account for
+   * every billable attempt. Throwing stops the retry.
+   */
+  onRetry?: (statusCode: number | undefined) => Promise<void>;
+  /**
    * Deterministic sampling seed. OpenAI-compatible providers (including xAI
    * Grok) honor this parameter: identical `{seed, temperature, model, prompt}`
    * tuples produce the same tokens. Combined with `temperature: 0`, lets
@@ -401,6 +407,12 @@ export interface TokenUsage {
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
+  /**
+   * The counts do not cover the whole call: the provider left one out (it reads as 0 here), or
+   * they were sent before the response was generated. Hard spending limits do not settle with
+   * them.
+   */
+  incomplete?: boolean;
   /** Tokens served from provider cache (charged at reduced rate). */
   cachedInputTokens?: number;
   /**
@@ -462,6 +474,8 @@ export interface EmbeddingRequest {
    * `ProviderRequest.signal`, the caller's abort is rethrown as raised.
    */
   signal?: AbortSignal;
+  /** See `ProviderRequest.onRetry`. */
+  onRetry?: (statusCode: number | undefined) => Promise<void>;
 }
 
 // ── Embedding Response ──
@@ -538,6 +552,16 @@ export interface AIProviderAdapter {
    * falls back to width × height / 750 at full size.
    */
   estimateImageInputTokens?(image: AIImageDescriptor, model: string): number;
+
+  /**
+   * The adapter awaits `request.onRetry` before every attempt after the first, or never sends a
+   * request twice. Hard spending limits refuse an adapter that does not say so, because they
+   * could not count its hidden attempts.
+   */
+  readonly reportsRetries?: boolean;
+
+  /** The model `embed` uses when the request names none. Hard spending limits price it. */
+  readonly defaultEmbeddingModel?: string;
 
   /** Send a completion request */
   complete(request: ProviderRequest): Promise<ProviderResponse>;
@@ -893,6 +917,13 @@ function buildEmptyOpenAIStructuredContentError(args: {
   );
 }
 
+/** Marks usage whose raw input or output count is missing. */
+function completeness(...counts: unknown[]): { incomplete?: true } {
+  return counts.every((count) => typeof count === 'number' && Number.isFinite(count))
+    ? {}
+    : { incomplete: true };
+}
+
 function openAIUsageToTokenUsage(usage: {
   prompt_tokens: number;
   completion_tokens: number;
@@ -915,6 +946,7 @@ function openAIUsageToTokenUsage(usage: {
     // caller that hit `max_completion_tokens` cannot tell a long answer from a long deliberation,
     // and can only guess at which knob to turn.
     ...(typeof reasoning === 'number' ? { reasoningTokens: reasoning } : {}),
+    ...completeness(usage.prompt_tokens, usage.completion_tokens),
   };
 }
 
@@ -1151,6 +1183,7 @@ function anthropicUsageToTokenUsage(usage: {
       usage.output_tokens,
     cachedInputTokens: usage.cache_read_input_tokens ?? 0,
     cacheWriteTokens: usage.cache_creation_input_tokens ?? 0,
+    ...completeness(usage.input_tokens, usage.output_tokens),
   };
 }
 
@@ -1423,6 +1456,7 @@ export async function fetchKeepingCredentialOrigin(
 
 async function executeRequestWithRetry(args: {
   deadline: RequestDeadline;
+  onRetry?: (statusCode: number | undefined) => Promise<void>;
   send: (transport: RequestTransport) => Promise<Response>;
 }): Promise<Response> {
   const { deadline } = args;
@@ -1507,6 +1541,11 @@ async function executeRequestWithRetry(args: {
       } catch (error) {
         throw fail(deadline.classify(error));
       }
+    }
+    try {
+      await args.onRetry?.(response.status);
+    } catch (error) {
+      throw fail(error);
     }
   }
 
@@ -1885,6 +1924,7 @@ function openAIResponsesUsageToTokenUsage(usage: OpenAIResponsesData['usage']): 
     // As on Chat Completions (`openAIUsageToTokenUsage`): the reasoning share of `output_tokens`,
     // which already counts it and is what is priced.
     ...(typeof reasoning === 'number' ? { reasoningTokens: reasoning } : {}),
+    ...completeness(usage?.input_tokens, usage?.output_tokens),
   };
 }
 
@@ -2012,6 +2052,7 @@ async function completeOpenAIResponses(args: {
   });
   const response = await executeRequestWithRetry({
     deadline,
+    onRetry: request.onRetry,
     send: (transport) =>
       fetch(`${args.baseUrl}/responses`, {
         method: 'POST',
@@ -2264,6 +2305,7 @@ async function* streamOpenAIResponses(args: {
   try {
     resp = await executeRequestWithRetry({
       deadline,
+      onRetry: request.onRetry,
       send: (transport) =>
         fetch(`${args.baseUrl}/responses`, {
           method: 'POST',
@@ -2398,6 +2440,8 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
 
   return {
     name: 'openai',
+    reportsRetries: true,
+    defaultEmbeddingModel,
     capabilities: {
       tools: true,
       // Advertised only when `api: 'responses'` guarantees `/v1/responses` for every stream call;
@@ -2491,6 +2535,7 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
       });
       const resp = await executeRequestWithRetry({
         deadline,
+        onRetry: request.onRetry,
         send: (transport) =>
           fetch(`${baseUrl}/chat/completions`, {
             method: 'POST',
@@ -2644,6 +2689,7 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
       try {
         resp = await executeRequestWithRetry({
           deadline,
+          onRetry: request.onRetry,
           send: (transport) =>
             fetch(`${baseUrl}/chat/completions`, {
               method: 'POST',
@@ -2686,6 +2732,7 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
       });
       const resp = await executeRequestWithRetry({
         deadline,
+        onRetry: request.onRetry,
         send: (transport) =>
           fetch(`${baseUrl}/embeddings`, {
             method: 'POST',
@@ -2776,6 +2823,7 @@ export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProvid
 
   return {
     name: 'anthropic',
+    reportsRetries: true,
     capabilities: {
       tools: true,
       streamingTools: false,
@@ -2840,6 +2888,7 @@ export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProvid
       });
       const resp = await executeRequestWithRetry({
         deadline,
+        onRetry: request.onRetry,
         send: (transport) =>
           fetchKeepingCredentialOrigin(`${baseUrl}/messages`, {
             method: 'POST',
@@ -2962,6 +3011,7 @@ export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProvid
       try {
         resp = await executeRequestWithRetry({
           deadline,
+          onRetry: request.onRetry,
           send: (transport) =>
             fetchKeepingCredentialOrigin(`${baseUrl}/messages`, {
               method: 'POST',
@@ -2986,13 +3036,19 @@ export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProvid
 
       let initialUsage: TokenUsage | undefined;
       for await (const event of parseSSEStream(resp, parseAnthropicSSEChunk, deadline)) {
-        if (event.type === 'usage' && event.usage) initialUsage = event.usage;
-        if (event.type === 'done' && event.usage && initialUsage) {
-          event.usage = {
-            ...initialUsage,
-            outputTokens: event.usage.outputTokens,
-            totalTokens: initialUsage.inputTokens + event.usage.outputTokens,
-          };
+        if (event.type === 'usage' && event.usage) {
+          initialUsage = event.usage;
+          // Counted when the response began.
+          event.usage = { ...event.usage, incomplete: true };
+        }
+        if (event.type === 'done' && event.usage) {
+          event.usage = initialUsage
+            ? {
+                ...initialUsage,
+                outputTokens: event.usage.outputTokens,
+                totalTokens: initialUsage.inputTokens + event.usage.outputTokens,
+              }
+            : { ...event.usage, incomplete: true };
         }
         yield event;
       }

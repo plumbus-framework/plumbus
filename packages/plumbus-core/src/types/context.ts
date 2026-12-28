@@ -206,9 +206,15 @@ export type AggregateRow = Record<string, AggregateValue>;
 export interface AggregateOptions extends QueryFilters {
   /** Columns to GROUP BY. Omit for a single grand-total row over all matches. */
   groupBy?: string | string[];
-  /** Columns to SUM — each emits `sum_<col>` (numeric; empty set = `0`). */
+  /**
+   * Columns to SUM — each emits `sum_<col>` (numeric; empty set = `0`). For an exact decimal
+   * field it is an exact string (empty set = `'0'` with the field's scale).
+   */
   sum?: string | string[];
-  /** Columns to average — each emits `avg_<col>` (numeric; empty set = `null`). */
+  /**
+   * Columns to average — each emits `avg_<col>` (numeric; empty set = `null`). For an exact
+   * decimal field it is PostgreSQL's `AVG(numeric)` as a string.
+   */
   avg?: string | string[];
   /** Columns to take the minimum of — each emits `min_<col>`. */
   min?: string | string[];
@@ -508,6 +514,14 @@ export interface TransactionScope {
    * domain writes). Present only when `durableDispatch` is configured.
    */
   enqueueDispatch?: (input: DurableDispatchEnqueueInput) => Promise<{ outboxId: string }>;
+  /**
+   * @internal Set when work inside this transaction must not be committed even if the handler
+   * catches the error (a nested keyed call whose result could not be stored). The transaction
+   * fails with it.
+   */
+  rollbackOnly?: { reason: unknown };
+  /** @internal Set by `requireFlowLease`: check the flow step's claim before committing. */
+  requireLease?: boolean;
 }
 
 /** How one `withTransaction` call opens its transaction. */
@@ -840,6 +854,7 @@ export interface AIService {
   withContext?(identity: {
     tenantId?: string;
     actor?: string;
+    runId?: string;
     correlationId?: string;
     traceparent?: string;
   }): AIService;
@@ -1120,6 +1135,20 @@ export interface ExecutionRuntimeMetadata {
   artifacts?: GovernedArtifactStore;
   /** Idempotency store used by `ctx.capabilities.invoke(name, input, { idempotencyKey })`. */
   idempotencyStore?: IdempotencyStore;
+  /** @internal The flow claim the current step runs under; see `requireFlowLease`. */
+  flowLease?: FlowLeaseGuard;
+}
+
+/** @internal Checks, at the end of a transaction, that the running worker still owns its step. */
+export interface FlowLeaseGuard {
+  /**
+   * The last statement before `db`'s transaction commits: renew this worker's claim, or throw
+   * `LeaseLostError` when it has passed to another worker or the step was cancelled. The renewed
+   * row stays locked until the commit, so the claim cannot change in between.
+   */
+  assert(db: PostgresJsDatabase): Promise<void>;
+  /** The flow sets `fenceWrites`: every transaction of the step is checked. */
+  enforce: boolean;
 }
 
 // ── Security Service ──
@@ -1221,6 +1250,12 @@ export interface ExecutionContext {
   state?: unknown;
   step?: string;
   flowId?: string;
+  /**
+   * The schedule tick this flow execution was started for. `scheduledFor` is when it was due,
+   * which a late or caught-up run needs to know which period it covers. Undefined for flows
+   * started any other way.
+   */
+  schedule?: { scheduledFor: Date };
   /**
    * Aborted when the current flow step is cancelled (by `flows.cancel`), when
    * the worker loses its lease on the execution, or when an SSE streaming route

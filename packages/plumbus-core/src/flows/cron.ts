@@ -1,7 +1,7 @@
 import { createRequire } from 'node:module';
 import { z } from 'zod';
 import { DataValidationError } from '../errors/index.js';
-import type { FlowSchedule } from '../types/flow.js';
+import { type FlowSchedule, ScheduleCatchUpPolicy } from '../types/flow.js';
 
 const require = createRequire(import.meta.url);
 export const scheduleSchema = z
@@ -11,9 +11,27 @@ export const scheduleSchema = z
     firstRun: z.enum(['immediate', 'next']).optional(),
     overlap: z.enum(['allow', 'skip']).optional(),
     plane: z.enum(['spine', 'tenants']).optional(),
-    catchUpPolicy: z.enum(['skip', 'run-once', 'catch-up']).optional(),
+    catchUpPolicy: z
+      .enum([
+        ScheduleCatchUpPolicy.Skip,
+        ScheduleCatchUpPolicy.RunOnce,
+        ScheduleCatchUpPolicy.CatchUp,
+      ])
+      .optional(),
+    preserveBacklog: z.boolean().optional(),
+    until: z.union([z.date(), z.iso.datetime({ offset: true })]).optional(),
   })
-  .strict();
+  .strict()
+  .refine(
+    (schedule) =>
+      schedule.preserveBacklog !== true || schedule.catchUpPolicy === ScheduleCatchUpPolicy.CatchUp,
+    { path: ['preserveBacklog'], message: "preserveBacklog needs catchUpPolicy: 'catch-up'" },
+  );
+
+/** The schedule's inclusive end, when it has one. */
+export function scheduleEnd(schedule: FlowSchedule): Date | undefined {
+  return schedule.until === undefined ? undefined : new Date(schedule.until);
+}
 export function computeNextRun(cron: string, from: Date, timezone?: string): Date {
   if (!Number.isFinite(from.getTime()))
     throw new DataValidationError('Invalid schedule reference date');

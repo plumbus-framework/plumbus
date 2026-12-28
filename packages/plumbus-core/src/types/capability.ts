@@ -131,6 +131,12 @@ export const IdempotencyMode = {
 } as const;
 export type IdempotencyMode = (typeof IdempotencyMode)[keyof typeof IdempotencyMode];
 
+export const IdempotencyCommit = {
+  BestEffort: 'best-effort',
+  Transactional: 'transactional',
+} as const;
+export type IdempotencyCommit = (typeof IdempotencyCommit)[keyof typeof IdempotencyCommit];
+
 /**
  * Transport-independent idempotency policy for `action` and `job` capabilities. HTTP
  * (`Idempotency-Key` header unless `api.idempotency` says otherwise), MCP (`_meta` key or
@@ -139,8 +145,21 @@ export type IdempotencyMode = (typeof IdempotencyMode)[keyof typeof IdempotencyM
  */
 export interface CapabilityIdempotencyPolicy {
   mode: IdempotencyMode;
-  /** Stored-result lifetime, `<n>s|m|h|d` (e.g. '24h'). Default: the store's default (24h). */
+  /**
+   * Stored-result lifetime, `<n>s|m|h|d` (e.g. '24h'), or `'never'` to keep results forever.
+   * Default: the store's default (24h). Once a result expires, the same key runs again.
+   */
   ttl?: string;
+  /**
+   * When the result is stored.
+   *
+   * - `'best-effort'` (default): with the business writes when the store and the capability
+   *   allow it, else right after they are committed. A crash in between runs a retry again.
+   * - `'transactional'`: always with the business writes, in one transaction. A call that
+   *   cannot do that is refused, and so is a server whose store cannot. Only for `action`
+   *   capabilities that run in a transaction (no external or AI effects).
+   */
+  commit?: IdempotencyCommit;
 }
 
 export interface ApiTestConfig {

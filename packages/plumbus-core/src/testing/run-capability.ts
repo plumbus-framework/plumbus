@@ -27,6 +27,11 @@ export async function runCapability<TInput extends z.ZodTypeAny, TOutput extends
   input: unknown,
   options?: RunCapabilityOptions,
 ): Promise<CapabilityResult<z.infer<TOutput>>> {
-  const ctx = options?.ctx ?? createTestContext(options);
+  const ctx =
+    options?.ctx ??
+    createTestContext({
+      ...options,
+      bypassTenantScope: options?.bypassTenantScope ?? capability.access?.tenantScoped === false,
+    });
   return executeCapability(capability, ctx, input);
 }

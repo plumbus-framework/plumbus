@@ -16,7 +16,7 @@ import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import type { AuthContext } from '../types/security.js';
 import { FRAMEWORK_SCHEMA } from '../data/schema-generator.js';
 import { qualifyTable } from '../durable/apply-ddl.js';
-import { PlumbusError } from '../errors/index.js';
+import { IdempotencyClaimLostError, PlumbusError } from '../errors/index.js';
 import { ErrorCode } from '../types/enums.js';
 import type {
   IdempotencyClaimResult,
@@ -142,17 +142,7 @@ interface IdempotencySweepResult {
   drained: boolean;
 }
 
-/** Thrown inside the business transaction when another request took the claim over. */
-export class IdempotencyClaimLostError extends PlumbusError {
-  constructor() {
-    super(
-      ErrorCode.Conflict,
-      'Idempotency key was taken over by a retry while this request ran; it was rolled back',
-      { reason: 'idempotency-claim-lost' },
-    );
-    this.name = 'IdempotencyClaimLostError';
-  }
-}
+export { IdempotencyClaimLostError };
 
 function sha256(value: string): string {
   return createHash('sha256').update(value).digest('hex');
@@ -352,6 +342,11 @@ export function createDatabaseIdempotencyStore(
     );
   }
 
+  /** `ttl: 'never'` keeps the record for good; the column takes no NULL. */
+  const expiryOf = (ttlMs: number) =>
+    Number.isFinite(ttlMs)
+      ? sql`now() + ${`${ttlMs} milliseconds`}::interval`
+      : sql`'infinity'::timestamptz`;
   const ttlOf = (storeOptions?: IdempotencyStoreOptions) => storeOptions?.ttlMs ?? defaultTtlMs;
 
   /** Mark this request's claim completed; false when the claim is no longer this request's. */
@@ -373,7 +368,7 @@ export function createDatabaseIdempotencyStore(
             response = ${response}::jsonb,
             completed_at = now(),
             lease_expires_at = NULL,
-            expires_at = now() + ${`${ttlOf(storeOptions)} milliseconds`}::interval
+            expires_at = ${expiryOf(ttlOf(storeOptions))}
         WHERE key_hash = ${keyHash}
           AND state = 'in-progress'
           AND claim_token = ${token}::uuid
@@ -416,7 +411,7 @@ export function createDatabaseIdempotencyStore(
     const payloadDigest = sha256(payloadHash);
     const token = randomUUID();
     const lease = `${leaseMs} milliseconds`;
-    const ttl = `${Math.max(ttlMs, leaseMs)} milliseconds`;
+    const expiry = expiryOf(Math.max(ttlMs, leaseMs));
     // Single CTE roundtrip: attempt to claim a new/expired/abandoned key, and only when the
     // claim did not take ownership, return the existing row in the same statement.
     const rows = asRows(
@@ -428,7 +423,7 @@ export function createDatabaseIdempotencyStore(
             ) VALUES (
               ${keyHash}, ${principal.userId ?? ''}, ${principal.tenantId ?? 'spine'},
               ${payloadDigest}, 'in-progress', ${token}::uuid,
-              now() + ${lease}::interval, now() + ${ttl}::interval
+              now() + ${lease}::interval, ${expiry}
             )
             ON CONFLICT (key_hash) DO UPDATE SET
               principal_id = EXCLUDED.principal_id,
@@ -533,11 +528,15 @@ export function createDatabaseIdempotencyStore(
       // A key kept on another database than the capability's transaction cannot commit with
       // it: say so, and the caller writes the completion once the capability has returned.
       if (target(storeOptions).database !== storeOptions?.database) return false;
-      if (!(await finish(tx, key, result, storeOptions))) throw new IdempotencyClaimLostError();
+      if (!(await finish(tx, key, result, storeOptions))) {
+        throw new IdempotencyClaimLostError({ reason: 'idempotency-claim-lost' });
+      }
       return true;
     },
 
     async complete(key, result, storeOptions) {
+      // Written and committed by `completeInTransaction`; `release` gives back the claim.
+      if (storeOptions?.completedInTransaction === true) return;
       // Outside a business transaction (the capability has none, or the key is kept on another
       // database): written after the fact. A crash before this statement leaves the claim to
       // lapse, and a retry runs again.

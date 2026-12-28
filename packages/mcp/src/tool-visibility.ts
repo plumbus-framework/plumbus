@@ -25,10 +25,13 @@ export async function isToolAvailableFor(
 
 /** The manifest filtered for one caller (access policy, then `isToolAvailable`). */
 export async function buildManifestFor(
-  config: Pick<McpServerConfig, 'registry' | 'isToolAvailable'>,
+  config: Pick<McpServerConfig, 'registry' | 'isToolAvailable' | 'structuredOutput'>,
   auth: AuthContext,
 ): Promise<McpManifest> {
-  const { tools } = buildMcpManifest(config.registry, { auth });
+  const { tools } = buildMcpManifest(config.registry, {
+    auth,
+    outputSchemas: config.structuredOutput !== false,
+  });
   const kept = await Promise.all(
     tools.map(async (tool): Promise<McpToolDefinition | undefined> => {
       const cap = config.registry.get(tool.canonicalName ?? tool.name);

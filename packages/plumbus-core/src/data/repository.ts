@@ -43,7 +43,8 @@ import type {
   UpdateOptions,
 } from '../types/context.js';
 import {
-  decodeKeysetCursor,
+  type CursorValue,
+  decodeKeysetValues,
   defaultReadCeilingPolicy,
   encodeKeysetCursor,
   type KeysetKey,
@@ -53,6 +54,7 @@ import {
   resolveKeysetKeys,
 } from './read-ceiling.js';
 import type { EntityDefinition } from '../types/entity.js';
+import { exactDecimalFields, requireDecimal, sumDecimals } from '../fields/exact-decimal.js';
 import { ErrorHints } from '../errors/hints.js';
 import {
   DataForbiddenError,
@@ -80,6 +82,14 @@ import { recordAuditBatch } from '../audit/index.js';
  */
 const ARRAY_PARAM_TYPE =
   /^(uuid|text|integer|bigint|smallint|real|double precision|boolean|numeric(\(\d+(, ?\d+)?\))?|varchar(\(\d+\))?|character varying(\(\d+\))?)$/;
+
+/**
+ * The cast of such an array parameter. drizzle turns off the driver's own encoding of numeric
+ * arrays, so one is sent as text and converted by PostgreSQL.
+ */
+function arrayCast(sqlType: string): SQL {
+  return sql.raw(sqlType.startsWith('numeric') ? `text[]::${sqlType}[]` : `${sqlType}[]`);
+}
 
 /** `in` values per column that a summary audit row lists before it gives only their number. */
 const SUMMARY_IN_LIST_MAX = 1000;
@@ -177,6 +187,7 @@ export function createRepository<
   }
   const isTenantScoped = entity.tenantScoped === true;
   const hasDeletedAt = 'deletedAt' in table;
+  const exactDecimals = exactDecimalFields(entity.fields);
 
   async function assertTenantContext(operation: string): Promise<void> {
     if (!isTenantScoped || bypassTenantScope) return;
@@ -302,6 +313,18 @@ export function createRepository<
     return encrypted;
   }
 
+  /** What is stored for `record`: encrypted fields encrypted, exact decimals checked. */
+  function toStoredFields(record: Record<string, unknown>): Record<string, unknown> {
+    const stored = encryptRecordFields(record);
+    if (exactDecimals.size === 0) return stored;
+    const checked = { ...stored };
+    for (const [field, size] of exactDecimals) {
+      if (checked[field] == null) continue;
+      checked[field] = requireDecimal(checked[field], size, { entity: entity.name, field });
+    }
+    return checked;
+  }
+
   function decryptRecordFields(record: Record<string, unknown>): Record<string, unknown> {
     if (encryptedFields.length === 0) return record;
     const decrypted = { ...record };
@@ -360,7 +383,7 @@ export function createRepository<
     const encoded = values.map((value) =>
       typeof column.mapToDriverValue === 'function' ? column.mapToDriverValue(value) : value,
     );
-    return sql`${column} = ANY(${sql.param(encoded)}::${sql.raw(sqlType)}[])`;
+    return sql`${column} = ANY(${sql.param(encoded)}::${arrayCast(sqlType)})`;
   }
 
   /**
@@ -373,7 +396,7 @@ export function createRepository<
     const encoded = values.map((value) =>
       typeof column.mapToDriverValue === 'function' ? column.mapToDriverValue(value) : value,
     );
-    return sql`${column} <> ALL(${sql.param(encoded)}::${sql.raw(sqlType)}[])`;
+    return sql`${column} <> ALL(${sql.param(encoded)}::${arrayCast(sqlType)})`;
   }
 
   /** `col @> $1::jsonb` for a json field; any other field is refused. */
@@ -637,11 +660,10 @@ export function createRepository<
    * Rows strictly after the cursor row in the order `keys`:
    * (k1 > v1) OR (k1 = v1 AND k2 > v2) OR … — `<` for a descending key.
    */
-  function keysetAfter(
-    keys: KeysetKey[],
-    columns: any[],
-    values: Array<string | number | boolean | Date>,
-  ): SQL {
+  function keysetAfter(keys: KeysetKey[], columns: any[], cursor: CursorValue[]): SQL {
+    const values = cursor.map((value) =>
+      typeof value === 'object' ? sql`${value.d}::timestamptz` : value,
+    );
     const branches: SQL[] = keys.map((key, i) => {
       const parts: SQL[] = [];
       for (let j = 0; j < i; j++) parts.push(eq(columns[j], values[j]));
@@ -708,7 +730,7 @@ export function createRepository<
 
     async create(data: TCreate): Promise<T> {
       await assertTenantContext('create');
-      const record: Record<string, unknown> = encryptRecordFields({ ...data });
+      const record: Record<string, unknown> = toStoredFields({ ...data });
 
       // Inject tenantId for tenant-scoped entities
       if (isTenantScoped && !bypassTenantScope && auth.tenantId) {
@@ -739,7 +761,7 @@ export function createRepository<
       await assertTenantContext('createMany');
 
       const prepared = records.map((data) => {
-        const record: Record<string, unknown> = encryptRecordFields({ ...data });
+        const record: Record<string, unknown> = toStoredFields({ ...data });
         if (isTenantScoped && !bypassTenantScope && auth.tenantId) {
           record.tenantId = auth.tenantId;
         }
@@ -816,7 +838,7 @@ export function createRepository<
         );
       }
 
-      const updateData: Record<string, unknown> = encryptRecordFields({
+      const updateData: Record<string, unknown> = toStoredFields({
         ...updates,
         updatedAt: new Date(),
       });
@@ -874,7 +896,7 @@ export function createRepository<
         );
       }
 
-      const updateData: Record<string, unknown> = encryptRecordFields({
+      const updateData: Record<string, unknown> = toStoredFields({
         ...updates,
         updatedAt: new Date(),
       });
@@ -1013,7 +1035,7 @@ export function createRepository<
       const keyColumns = keys.map((key) => keysetColumn(key));
       const conditions = buildConditions(query, filtersOf(options));
       if (options.after !== undefined) {
-        const values = decodeKeysetCursor(entity.name, keys, options.after);
+        const values = decodeKeysetValues(entity.name, keys, options.after);
         conditions.push(keysetAfter(keys, keyColumns, values));
       }
       const order = keys.map((key, i) =>
@@ -1037,6 +1059,20 @@ export function createRepository<
           }
         }
       }
+      // Alias of each timestamp key's full value: the driver's `Date` drops the microseconds.
+      const exactAliases = new Map<string, string>();
+      keys.forEach((key, i) => {
+        if (keyColumns[i].getSQLType?.().startsWith('timestamp')) {
+          exactAliases.set(key.column, `__keyset_${i}`);
+        }
+      });
+      if (exactAliases.size > 0) {
+        selection = { ...(selection ?? getColumnMeta().columns) };
+        for (const [name, alias] of exactAliases) {
+          selection[alias] =
+            sql<string>`to_char(${(table as any)[name]} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
+        }
+      }
       const queryBuilder = selection ? db.select(selection as any) : db.select();
       const result = await queryBuilder
         .from(table)
@@ -1047,7 +1083,14 @@ export function createRepository<
       const more = rows.length > pageSize;
       const pageRows = more ? rows.slice(0, pageSize) : rows;
       const last = pageRows[pageRows.length - 1];
-      const nextCursor = more && last ? encodeKeysetCursor(entity.name, keys, last) : null;
+      const exactTimes = new Map<string, string>();
+      for (const [name, alias] of exactAliases) {
+        const time = last?.[alias];
+        if (typeof time === 'string') exactTimes.set(name, time);
+        for (const row of rows) delete row[alias];
+      }
+      const nextCursor =
+        more && last ? encodeKeysetCursor(entity.name, keys, last, exactTimes) : null;
       const decrypted = decryptRows(pageRows);
       const projected =
         selectedFields === undefined
@@ -1088,6 +1131,8 @@ export function createRepository<
       // `max_*` and group columns pass through untouched.
       const numericAliases = new Set<string>();
       const sumAliases = new Set<string>();
+      // Sums and averages of exact decimals stay strings; an empty SUM is '0' with the scale.
+      const exactSums = new Map<string, number>();
 
       const groupByExprs: SQL[] = [];
       for (const g of asColumnList(options?.groupBy)) {
@@ -1111,6 +1156,11 @@ export function createRepository<
           if (!col) continue;
           const alias = `${prefix}_${c}`;
           selection[alias] = fn(col);
+          const exact = prefix === 'countDistinct' ? undefined : exactDecimals.get(c);
+          if (exact) {
+            if (zeroFill) exactSums.set(alias, exact.scale);
+            continue;
+          }
           if (numeric) numericAliases.add(alias);
           if (zeroFill) sumAliases.add(alias);
         }
@@ -1166,7 +1216,10 @@ export function createRepository<
       return rows.map((row) => {
         const out: AggregateRow = {};
         for (const [k, v] of Object.entries(row as Record<string, unknown>)) {
-          if (sumAliases.has(k)) {
+          const exactScale = exactSums.get(k);
+          if (exactScale !== undefined) {
+            out[k] = v == null ? sumDecimals([], exactScale) : String(v);
+          } else if (sumAliases.has(k)) {
             out[k] = v == null ? 0 : Number(v);
           } else if (numericAliases.has(k)) {
             out[k] = v == null ? null : Number(v);

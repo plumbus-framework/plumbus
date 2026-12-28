@@ -37,6 +37,7 @@ export function createLayaDecisionAdapter(
   const post = createDecisionHttpTransport('laya', config);
   return {
     name: 'laya',
+    reportsRetries: true,
     async decide(request) {
       const input = validateDecisionRequest(request, 'laya');
       const start = performance.now();
