@@ -162,8 +162,9 @@ const IdempotencyPolicySchema = z
       .refine((ttl) => {
         const ms = parseIdempotencyTtl(ttl);
         return ms !== undefined && ms > 0;
-      }, 'ttl must be a positive duration such as 30s, 15m, 24h or 7d')
+      }, "ttl must be a positive duration such as 30s, 15m, 24h or 7d, or 'never'")
       .optional(),
+    commit: z.enum(['best-effort', 'transactional']).optional(),
   })
   .strict();
 
@@ -188,6 +189,21 @@ function validateIdempotencyPolicy(
         .map((issue) => issue.message)
         .join('; ')})`,
       { field: 'idempotency' },
+    );
+  }
+  if (config.idempotency.commit !== 'transactional') return;
+  const obstacle =
+    config.kind !== 'action'
+      ? 'only action capabilities run in a transaction'
+      : config.transactional === false
+        ? 'it sets transactional: false'
+        : config.effects.ai === true || (config.effects.external ?? []).length > 0
+          ? 'capabilities with external or AI effects run outside a transaction'
+          : undefined;
+  if (obstacle !== undefined) {
+    throwDefineValidationError(
+      `Capability "${config.name}": idempotency.commit 'transactional' is not possible, because ${obstacle}`,
+      { field: 'idempotency.commit' },
     );
   }
 }

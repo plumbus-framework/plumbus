@@ -215,6 +215,8 @@ export interface WorkerPoolConfig {
   outboxPollIntervalMs?: number;
   /** Scheduler poll interval ms (default: 60000) */
   schedulerPollIntervalMs?: number;
+  /** Most runs a `catch-up` schedule starts per poll (default: `config.workers.scheduleMaxCatchUp`, else 3) */
+  scheduleMaxCatchUp?: number;
   /** Flow execution poll interval ms (default: 1000) */
   flowPollIntervalMs?: number;
   /** Whether to start the outbox dispatcher (default: true) */
@@ -280,6 +282,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
     enableEventWorker = true,
     enableScheduler = poolConfig.config.workers?.enableScheduler ?? true,
     enableFlowRunner = true,
+    scheduleMaxCatchUp = poolConfig.config.workers?.scheduleMaxCatchUp,
   } = poolConfig;
 
   const jobsQueue = poolConfig.jobsQueue ?? queue;
@@ -425,6 +428,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
     registry: flows,
     engine: flowEngine,
     pollIntervalMs: schedulerPollIntervalMs,
+    ...(scheduleMaxCatchUp !== undefined ? { maxCatchUp: scheduleMaxCatchUp } : {}),
     logger,
   };
   const scheduler = enableScheduler ? createFlowScheduler(schedulerConfig) : null;

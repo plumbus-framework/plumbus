@@ -52,6 +52,7 @@ export function createTypeSafeDecisionAdapter(
 
   return {
     name: 'typesafe',
+    reportsRetries: true,
     async decide(request) {
       const input = validateDecisionRequest(request, 'typesafe');
       const start = performance.now();

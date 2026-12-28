@@ -16,6 +16,7 @@ import {
 } from './capability-invocation.js';
 import {
   CapabilityOutputValidationError,
+  isTransactional,
   shouldUseTransactionalOutbox,
 } from './transactional-outbox.js';
 
@@ -30,6 +31,16 @@ export interface ExecutionFailure {
 }
 
 export type CapabilityResult<T = unknown> = ExecutionResult<T> | ExecutionFailure;
+
+/** Options of {@link executeCapability}. */
+export interface ExecuteCapabilityOptions {
+  /**
+   * Runs inside the capability's own transaction, after its output was validated and before
+   * the commit; throwing rolls the transaction back. Not called when the capability runs
+   * without a transaction, or inside its caller's.
+   */
+  beforeCommit?: (scope: TransactionScope, output: unknown) => Promise<void>;
+}
 
 function buildHandlerContext(
   ctx: ExecutionContext,
@@ -167,6 +178,7 @@ export async function executeCapability<TInput extends z.ZodTypeAny, TOutput ext
   capability: CapabilityContract<TInput, TOutput>,
   ctx: ExecutionContext,
   rawInput: unknown,
+  options?: ExecuteCapabilityOptions,
 ): Promise<CapabilityResult<z.infer<TOutput>>> {
   const canonicalName = getCanonicalCapabilityName(capability);
 
@@ -214,6 +226,21 @@ export async function executeCapability<TInput extends z.ZodTypeAny, TOutput ext
   const isNestedInTransaction = Boolean(existingScope);
 
   let validatedOutput: z.infer<TOutput> | undefined;
+  const lease = ctx.__runtime?.flowLease;
+  /**
+   * The worker abandoned this work at shutdown (a flow step or a queue delivery is re-run
+   * elsewhere): roll the transaction back — its writes and outbox events — instead of committing
+   * alongside the re-run.
+   */
+  const throwIfAbandoned = (): void => {
+    if (ctx.signal?.aborted && isWorkerAbandonment(ctx.signal.reason)) throw ctx.signal.reason;
+  };
+  const refuseUnfenced = (): never => {
+    throw ctx.errors.internal(
+      'The flow sets fenceWrites, but this step has no database transaction to check it in',
+      { capability: canonicalName, flowId: ctx.flowId },
+    );
+  };
 
   try {
     if (useTransactional && existingScope) {
@@ -221,17 +248,19 @@ export async function executeCapability<TInput extends z.ZodTypeAny, TOutput ext
       validatedOutput = await runHandlerWithOutputValidation(anyCap, handlerCtx, input);
     } else if (useTransactional && withTransaction) {
       validatedOutput = await withTransaction(async (scope) => {
+        if (lease?.enforce && scope.db === undefined) refuseUnfenced();
         const handlerCtx = buildHandlerContext(ctx, anyCap, invocationRuntime, scope);
         const output = await runHandlerWithOutputValidation(anyCap, handlerCtx, input);
-        // The worker abandoned this work at shutdown while the handler ran (a flow step or a
-        // queue delivery is re-run elsewhere): roll the transaction back — its writes and
-        // outbox events — instead of committing alongside the re-run.
-        if (ctx.signal?.aborted && isWorkerAbandonment(ctx.signal.reason)) {
-          throw ctx.signal.reason;
-        }
+        throwIfAbandoned();
+        if (scope.rollbackOnly) throw scope.rollbackOnly.reason;
+        await options?.beforeCommit?.(scope, output);
+        // Last, so that the claim's row is locked only for the commit itself.
+        if (scope.db && (lease?.enforce || scope.requireLease)) await lease?.assert(scope.db);
+        throwIfAbandoned();
         return output;
       });
     } else {
+      if (lease?.enforce && !existingScope && isTransactional(anyCap)) refuseUnfenced();
       const handlerCtx = buildHandlerContext(ctx, anyCap, invocationRuntime);
       validatedOutput = await runHandlerWithOutputValidation(anyCap, handlerCtx, input);
     }

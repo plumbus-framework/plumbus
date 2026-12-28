@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.2 — 2026-12-28
+
+- `DecisionRequest.onRetry` is awaited before the HTTP transport sends a request again, and `DecisionProviderAdapter.reportsRetries` says that an adapter does so. Core 0.8.12 needs both to count every attempt against hard AI spending limits.
+
 ## 0.3.1 — 2026-12-11
 
 Hot-path validation allocation fix. No peer range changes.

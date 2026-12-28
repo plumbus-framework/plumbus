@@ -45,8 +45,20 @@ export type { FlowEngineConfig } from './engine.js';
 export { createFlowTriggerHandler } from './triggers.js';
 
 // ── Flow Scheduler ──
-export { computeNextRun, createFlowScheduler } from './scheduler.js';
-export type { ReconcileSchedulesOptions, SchedulerConfig } from './scheduler.js';
+export {
+  computeNextRun,
+  createFlowScheduler,
+  DEFAULT_SCHEDULE_CATCH_UP_MAX,
+  planMissedSchedule,
+} from './scheduler.js';
+export type {
+  MissedSchedulePlan,
+  ReconcileSchedulesOptions,
+  SchedulerConfig,
+} from './scheduler.js';
+
+// ── Lease check for step transactions ──
+export { requireFlowLease, withFlowLease } from './lease.js';
 
 // ── ctx.flow Service ──
 export { createFlowService } from './flow-service.js';

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { z } from 'zod';
 import {
   IdempotencyAbortedError,
+  IdempotencyConfigError,
   IdempotencyConflictError,
   IdempotencyPayloadError,
   isPlumbusError,
@@ -17,13 +18,21 @@ import {
   legacyIdempotencyPayloadHash,
   parseIdempotencyTtl,
   principalsMatch,
+  requiresTransactionalIdempotency,
+  transactionalStoreProblem,
 } from '../idempotency/index.js';
 import type { CapabilityContract } from '../types/capability.js';
-import type { ExecutionContext, PendingIdempotentCall } from '../types/context.js';
+import type {
+  ExecutionContext,
+  PendingIdempotentCall,
+  TransactionScope,
+} from '../types/context.js';
 import { evaluateAccess } from './authorization.js';
+import { shouldUseTransactionalOutbox } from './transactional-outbox.js';
 import { getCanonicalCapabilityName } from './canonical-name.js';
 import {
   type CapabilityResult,
+  type ExecuteCapabilityOptions,
   type ExecutionFailure,
   type ExecutionResult,
   executeCapability,
@@ -120,18 +129,41 @@ async function replay<T>(
   return { success: true, data: record.result as T, replayed: true };
 }
 
+/** Why this call would not run in a database transaction, or `undefined` when it would. */
+function transactionProblem(
+  capability: CapabilityContract,
+  ctx: ExecutionContext,
+): string | undefined {
+  if (!shouldUseTransactionalOutbox(capability, ctx)) {
+    return 'it does not run in a transaction (see execution.transactionalOutbox)';
+  }
+  const runtime = ctx.__runtime;
+  if (runtime?.transactionScope === undefined) {
+    return runtime?.withTransaction === undefined
+      ? 'this context has no database transaction'
+      : undefined;
+  }
+  // Inside a caller's transaction the result is stored with it, and given up with it.
+  return runtime.deferredPostCommit === undefined || runtime.deferredRollback === undefined
+    ? "its caller's transaction runner provides no deferred and rollback callbacks"
+    : undefined;
+}
+
 type PendingOutcome = Awaited<PendingIdempotentCall['result']>;
 
 /**
  * @internal Shared by {@link executeIdempotent} and nested `ctx.capabilities.invoke`.
- * `execute` runs the capability (with the context it is given) when the key is new.
+ * `execute` runs the capability (with the context and options it is given) when the key is new.
  */
 export async function runIdempotent<T>(
   capability: CapabilityContract,
   ctx: ExecutionContext,
   rawInput: unknown,
   options: ExecuteIdempotentOptions,
-  execute: (execCtx: ExecutionContext) => Promise<CapabilityResult<T>>,
+  execute: (
+    execCtx: ExecutionContext,
+    execOptions?: ExecuteCapabilityOptions,
+  ) => Promise<CapabilityResult<T>>,
 ): Promise<IdempotentCapabilityResult<T>> {
   const canonicalName = getCanonicalCapabilityName(capability);
   const { key, store } = options;
@@ -172,6 +204,20 @@ export async function runIdempotent<T>(
     }
     const result = await execute(ctx);
     return result.success ? { ...result, replayed: false } : result;
+  }
+
+  // `commit: 'transactional'`: refuse before anything runs when the promise cannot be kept.
+  const strict = requiresTransactionalIdempotency(capability);
+  if (strict) {
+    const problem = transactionalStoreProblem(store) ?? transactionProblem(capability, ctx);
+    if (problem !== undefined) {
+      return failure(
+        new IdempotencyConfigError(
+          `"${canonicalName}" declares idempotency.commit 'transactional', but ${problem}`,
+          { capability: canonicalName },
+        ),
+      );
+    }
   }
 
   const storeKey = buildIdempotencyStoreKey(canonicalName, principal, key);
@@ -345,10 +391,48 @@ export async function runIdempotent<T>(
     }
   };
 
+  const completion = {
+    ...(ttlMs !== undefined ? { ttlMs } : {}),
+    correlationId,
+    ...lease,
+  };
+  /** The result is in the business transaction: stored if, and only if, that commits. */
+  let storedInTransaction = false;
+  const storeInTransaction = async (scope: TransactionScope, output: unknown): Promise<void> => {
+    storedInTransaction =
+      scope.db !== undefined &&
+      (await store.completeInTransaction?.(scope.db, storeKey, output, completion)) === true;
+    if (strict && !storedInTransaction) {
+      throw new IdempotencyConfigError(
+        `"${canonicalName}" declares idempotency.commit 'transactional', but its result could not be stored in the transaction: the store's table must be reachable from it, and the result must be storable (see maxResultBytes)`,
+        { capability: canonicalName },
+      );
+    }
+  };
+
+  /**
+   * The call's writes are in its caller's transaction, without a stored result. The caller may
+   * catch the error and carry on; committing then would let a retry write them again.
+   */
+  const spoilSharedTransaction = (reason: unknown): void => {
+    if (sharedScope !== undefined) sharedScope.rollbackOnly ??= { reason };
+  };
+
   let result: CapabilityResult<T>;
   try {
-    result = await execute(execCtx);
+    result = await execute(execCtx, { beforeCommit: storeInTransaction });
+    // Inside its caller's transaction the call has no commit of its own.
+    if (result.success && deferred !== undefined && sharedScope !== undefined) {
+      try {
+        await storeInTransaction(sharedScope, result.data);
+      } catch (err) {
+        spoilSharedTransaction(err);
+        throw err;
+      }
+    }
+    if (!result.success && strict) spoilSharedTransaction(result.error);
   } catch (err) {
+    if (strict) spoilSharedTransaction(err);
     release({ status: 'failed' });
     await abort();
     throw err;
@@ -361,9 +445,8 @@ export async function runIdempotent<T>(
 
   const complete = (): Promise<void> =>
     store.complete(storeKey, result.data, {
-      ...(ttlMs !== undefined ? { ttlMs } : {}),
-      correlationId,
-      ...lease,
+      ...completion,
+      ...(storedInTransaction ? { completedInTransaction: true } : {}),
     });
   if (deferred !== undefined) {
     settle({ status: 'completed', result: result.data, correlationId });
@@ -396,9 +479,14 @@ export async function runIdempotent<T>(
  * with `IdempotencyConflictError` (`idempotency_conflict`, HTTP 409). If the first call fails
  * while a repeat waits, the repeat gets a retryable `IdempotencyAbortedError`.
  *
- * This is not an exactly-once guarantee. If the process dies after the handler's work is
- * committed but before the result is stored, the claim's lease expires and a retry runs the
- * handler again. Handlers with external effects (payments, e-mail, third-party APIs) should
+ * The result is stored in the capability's own transaction when it has one and the store can
+ * write through it (`IdempotencyStore.completeInTransaction`): its database work and the
+ * stored result then commit together, and a crash never leaves one without the other.
+ * Otherwise the result is stored right after the work, and if the process dies in between, the
+ * claim's lease expires and a retry runs the handler again. A capability declared
+ * `idempotency: { commit: 'transactional' }` refuses the second case.
+ *
+ * Neither covers work outside the database. Handlers with external effects (payments, e-mail, third-party APIs) should
  * also pass their own idempotency key downstream (for example Stripe's `idempotencyKey`).
  *
  * Anonymous callers cannot hold keys: when the capability's policy is `required` the call
@@ -411,7 +499,7 @@ export async function executeIdempotent<TInput extends z.ZodTypeAny, TOutput ext
   options: ExecuteIdempotentOptions,
 ): Promise<IdempotentCapabilityResult<z.infer<TOutput>>> {
   const anyCap = capability as unknown as CapabilityContract;
-  return runIdempotent<z.infer<TOutput>>(anyCap, ctx, input, options, (execCtx) =>
-    executeCapability(capability, execCtx, input),
+  return runIdempotent<z.infer<TOutput>>(anyCap, ctx, input, options, (execCtx, execOptions) =>
+    executeCapability(capability, execCtx, input, execOptions),
   );
 }

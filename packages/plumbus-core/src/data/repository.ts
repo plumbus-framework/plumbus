@@ -34,6 +34,7 @@ import {
   type Repository,
 } from '../types/context.js';
 import type { EntityDefinition, SearchVectorDefinition } from '../types/entity.js';
+import { exactDecimalFields, requireDecimal, sumDecimals } from '../fields/exact-decimal.js';
 import { ErrorHints } from '../errors/hints.js';
 import {
   DataForbiddenError,
@@ -99,6 +100,7 @@ export function createRepository<
   const encryptedFields = options.encryptedFields ?? getEncryptedFields(entity);
   const isTenantScoped = entity.tenantScoped === true;
   const hasDeletedAt = 'deletedAt' in table;
+  const exactDecimals = exactDecimalFields(entity.fields);
 
   async function assertTenantContext(operation: string): Promise<void> {
     if (!isTenantScoped || bypassTenantScope) return;
@@ -208,6 +210,18 @@ export function createRepository<
       }
     }
     return encrypted;
+  }
+
+  /** What is stored for `record`: encrypted fields encrypted, exact decimals checked. */
+  function toStoredFields(record: Record<string, unknown>): Record<string, unknown> {
+    const stored = encryptRecordFields(record);
+    if (exactDecimals.size === 0) return stored;
+    const checked = { ...stored };
+    for (const [field, size] of exactDecimals) {
+      if (checked[field] == null) continue;
+      checked[field] = requireDecimal(checked[field], size, { entity: entity.name, field });
+    }
+    return checked;
   }
 
   function decryptRecordFields(record: Record<string, unknown>): Record<string, unknown> {
@@ -469,7 +483,7 @@ export function createRepository<
 
     async create(data: TCreate): Promise<T> {
       await assertTenantContext('create');
-      const record: Record<string, unknown> = encryptRecordFields({ ...data });
+      const record: Record<string, unknown> = toStoredFields({ ...data });
 
       // Inject tenantId for tenant-scoped entities
       if (isTenantScoped && !bypassTenantScope && auth.tenantId) {
@@ -492,7 +506,7 @@ export function createRepository<
       await assertTenantContext('createMany');
 
       const prepared = records.map((data) => {
-        const record: Record<string, unknown> = encryptRecordFields({ ...data });
+        const record: Record<string, unknown> = toStoredFields({ ...data });
         if (isTenantScoped && !bypassTenantScope && auth.tenantId) {
           record.tenantId = auth.tenantId;
         }
@@ -558,7 +572,7 @@ export function createRepository<
         );
       }
 
-      const updateData: Record<string, unknown> = encryptRecordFields({
+      const updateData: Record<string, unknown> = toStoredFields({
         ...updates,
         updatedAt: new Date(),
       });
@@ -605,7 +619,7 @@ export function createRepository<
         );
       }
 
-      const updateData: Record<string, unknown> = encryptRecordFields({
+      const updateData: Record<string, unknown> = toStoredFields({
         ...updates,
         updatedAt: new Date(),
       });
@@ -695,6 +709,8 @@ export function createRepository<
       // `max_*` and group columns pass through untouched.
       const numericAliases = new Set<string>();
       const sumAliases = new Set<string>();
+      // Sums and averages of exact decimals stay strings; an empty SUM is '0' with the scale.
+      const exactSums = new Map<string, number>();
 
       const groupByExprs: SQL[] = [];
       for (const g of asColumnList(options?.groupBy)) {
@@ -718,6 +734,11 @@ export function createRepository<
           if (!col) continue;
           const alias = `${prefix}_${c}`;
           selection[alias] = fn(col);
+          const exact = prefix === 'countDistinct' ? undefined : exactDecimals.get(c);
+          if (exact) {
+            if (zeroFill) exactSums.set(alias, exact.scale);
+            continue;
+          }
           if (numeric) numericAliases.add(alias);
           if (zeroFill) sumAliases.add(alias);
         }
@@ -771,7 +792,10 @@ export function createRepository<
       return rows.map((row) => {
         const out: AggregateRow = {};
         for (const [k, v] of Object.entries(row as Record<string, unknown>)) {
-          if (sumAliases.has(k)) {
+          const exactScale = exactSums.get(k);
+          if (exactScale !== undefined) {
+            out[k] = v == null ? sumDecimals([], exactScale) : String(v);
+          } else if (sumAliases.has(k)) {
             out[k] = v == null ? 0 : Number(v);
           } else if (numericAliases.has(k)) {
             out[k] = v == null ? null : Number(v);

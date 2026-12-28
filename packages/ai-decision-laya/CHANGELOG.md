@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1 — 2026-12-28
+
+- Reports retries, so it can be used with the hard AI spending limits of core 0.8.12.
+
 ## 0.3.0 — Stabilization compatibility family
 
 - Upgrade the framework test toolchain to **Vitest 5.0.4** and require Node 22.12+ on the 22.x line, Node 24.x, or Node 26+.

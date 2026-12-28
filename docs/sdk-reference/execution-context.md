@@ -25,6 +25,7 @@ interface ExecutionContext {
   step?: string;               // Current step (flows only)
   flowId?: string;             // Flow execution ID (flows only)
   workerId?: string;           // Owning worker identity (flows only)
+  schedule?: { scheduledFor: Date }; // When a scheduled run was due (scheduled flows only)
   signal?: AbortSignal;        // Cancellation signal (flows only)
   progress?: ProgressService;  // MCP task progress (MCP task path only)
 }

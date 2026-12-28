@@ -32,7 +32,8 @@ export const chargeCard = defineCapability({
 |---|---|
 | `mode: 'required'` | Every HTTP or MCP call must carry a key. Calls without one are refused (HTTP `400`, MCP `isError` validation result). |
 | `mode: 'optional'` | A key is used when the caller sends one; calls without a key run normally. |
-| `ttl` | How long a stored result replays, as `<n>s`, `<n>m`, `<n>h` or `<n>d`. Default: the store's default (24h). |
+| `ttl` | How long a stored result replays, as `<n>s`, `<n>m`, `<n>h` or `<n>d`. Default: the store's default (24h). `'never'` keeps results forever (core 0.8.12+), so the same key never runs twice; the table then only grows. |
+| `commit: 'transactional'` | Core 0.8.12+, `action` only. The result must be stored in the same database transaction as the business writes. See [Stored with the business writes](#stored-with-the-business-writes). |
 
 The policy is validated with Zod and deeply frozen like the rest of the contract.
 
@@ -55,6 +56,39 @@ The input hash is always computed from **one parse of the input the transport re
 | `conflict` | Same key, different input: `IdempotencyConflictError`, code `idempotency_conflict`, HTTP `409`. |
 
 The same key from **another user or tenant** never collides — it is a different store key and runs independently. Keys longer than 255 characters or empty are refused as validation errors.
+
+### Stored with the business writes
+
+Core 0.8.12+. When the capability runs in a database transaction and the store can write through it, the result is stored **inside that transaction**. The business writes and the stored result then commit or roll back together, on HTTP, MCP and `ctx.capabilities.invoke` alike:
+
+- A crash before the commit leaves neither; a retry runs once the lease has expired.
+- A crash after the commit leaves both; a retry gets the stored result at once.
+- A call whose claim was taken over while it ran (its lease expired) rolls back with a retryable `IdempotencyClaimLostError`, so only the new holder's work stands.
+
+`createPostgresIdempotencyStore` does this by itself when the app's transaction can reach its table. A store on another database, and the in-memory store, store the result right after the commit, as before.
+
+That fallback is silent. For a ledger, demand the guarantee:
+
+```typescript
+idempotency: { mode: 'required', commit: 'transactional', ttl: 'never' }
+```
+
+A capability declared this way is refused, instead of run without the guarantee:
+
+| When | What is refused |
+|---|---|
+| `defineCapability` | A `job`, `transactional: false`, or external or AI effects: those run outside a transaction. |
+| Startup (`createServer`, `registerApiRoutes`, the MCP server) | No store, an in-memory store, or one without `completeInTransaction`; for `createServer` also `execution.transactionalOutbox: false`: `IdempotencyConfigError`. |
+| A keyed call | No transaction in this context (or, for a nested call, an app's own transaction runner without the `deferred` and `rollback` callbacks), a store the transaction cannot reach, or a result over `maxResultBytes`. The work rolls back. |
+| An MCP call | Different keys in `_meta` and the `idempotencyKey` argument. |
+
+A nested strict call that fails takes its caller's transaction with it, even when the caller catches the error: its writes would otherwise be committed without a stored result.
+
+The routes core generates (`/api/<domain>/<name>`) ignore `Idempotency-Key`, except for these capabilities: they read the header and, with `mode: 'required'`, answer `400` without it. Flow steps, event handlers and jobs call capabilities without a key; there the flow engine and the queues decide what runs again.
+
+It covers database work only. A payment or an e-mail still needs its own key at the provider.
+
+**Custom stores** opt in by implementing `completeInTransaction(transaction, key, result, options)`. Return `false`, without having written anything, when the transaction or the result cannot be used; throw `IdempotencyClaimLostError` when the claim is no longer yours. After `true`, the caller still ends the claim: `complete` with `completedInTransaction: true`, or `abort` after a rollback.
 
 ### Payload hash
 
@@ -100,6 +134,7 @@ Rejected with `IdempotencyPayloadError` (`metadata.reason` `unsupported_type`, `
 | `IdempotencyConflictError` | `idempotency_conflict` | 409 | No — use a new key for a different operation. |
 | `IdempotencyAbortedError` | `conflict` (`metadata.retryable: true`) | 409 | Yes — the first call failed; the retry runs again. |
 | `IdempotencyInProgressError` | `conflict` (`metadata.retryable: true`) | 409 | Yes, later — the first call is still running (durable store wait limit hit), or the durable store did not answer within `acquireTimeoutMs` (`metadata.reason: 'idempotency_store_unavailable'`). |
+| `IdempotencyClaimLostError` | `conflict` (`metadata.retryable: true`) | 409 | Yes — another call took the key over; the retry gets its result. This call's work was rolled back. |
 | `IdempotencyPayloadError` | `validation` | 400 | No — the input cannot be hashed (circular reference, a `toJSON()` that throws, too-deep `toJSON()` chain). The capability did not run. |
 | `IdempotencyConfigError` | `internal` | 500 | Configuration error (no store, reserved MCP field). |
 
@@ -179,14 +214,14 @@ Leases and expiry use the application servers' clocks; keep them synchronized (N
 
 What happens to a nested keyed result depends on whether the nested capability runs **inside the parent's transaction**:
 
-- **Shares the parent's transaction** (an `action` or `eventHandler` without `effects.external` or `effects.ai`): the result is stored only **after the parent commits**. If the parent rolls back, the claim is released, so a retry of the whole operation runs the nested capability again instead of replaying a result whose writes were rolled back. The Postgres store writes this claim through the parent's transaction (the store contract's optional `transaction` claim option; stores that cannot use it, like the in-memory one, ignore it): it uses the connection the parent already holds and becomes visible to other instances when the parent commits. A rollback removes it with the parent's writes. Storing the result after commit uses the store's own database. Until the parent commits, the same key arriving on another instance waits in Postgres on the uncommitted claim (bounded by that store's `acquireTimeoutMs`). The claim's lease counts from when it was written, so if the parent's transaction runs longer than `leaseMs` the claim commits already expired; the result is stored right after commit, and until then another caller with the same input could take the key over.
+- **Shares the parent's transaction** (an `action` or `eventHandler` without `effects.external` or `effects.ai`): the result is stored **in the parent's transaction** when the store can (core 0.8.12+), else right **after the parent commits**. If the parent rolls back, the claim is released, so a retry of the whole operation runs the nested capability again instead of replaying a result whose writes were rolled back. The Postgres store writes this claim through the parent's transaction (the store contract's optional `transaction` claim option; stores that cannot use it, like the in-memory one, ignore it): it uses the connection the parent already holds and becomes visible to other instances when the parent commits. A rollback removes it with the parent's writes. Storing the result after commit uses the store's own database. Until the parent commits, the same key arriving on another instance waits in Postgres on the uncommitted claim (bounded by that store's `acquireTimeoutMs`). The claim's lease counts from when it was written, so if the parent's transaction runs longer than `leaseMs` the claim commits already expired; the result is stored right after commit, and until then another caller with the same input could take the key over.
 - **Runs outside it** (it declares `effects.external` or `effects.ai`, or is a `query`): its effects already happened and a rollback cannot undo them, so the result is stored **as soon as it succeeds**. A retry of the parent with the same key replays it instead of, for example, charging the card again.
 
 The same key used **twice inside one transaction** (sequentially or concurrently, for a nested capability that shares the transaction) is answered without the store, whose claim stays open until commit: the same input returns the first call's result (`replayed: true`) and runs the capability once; a different input is an `idempotency_conflict`. The pending results are dropped when the transaction commits or rolls back.
 
 ## Limitations
 
-- **Not exactly-once.** A key makes a retry return the stored result; it does not make the handler's work and the stored result one atomic step. If the process crashes after the handler's work is committed but before the result is saved, the claim's lease expires and a retry runs the handler again. Handlers with external effects (payments, e-mail, third-party APIs) should also pass their own idempotency key downstream — for example derive one from the operation and pass it as Stripe's `idempotencyKey` — so a rerun is deduplicated by the provider too.
+- **Not exactly-once for work outside the database.** Database work and the stored result are one atomic step only when the result is [stored with the business writes](#stored-with-the-business-writes). Otherwise, if the process crashes after the handler's work is committed but before the result is saved, the claim's lease expires and a retry runs the handler again. Handlers with external effects (payments, e-mail, third-party APIs) should also pass their own idempotency key downstream — for example derive one from the operation and pass it as Stripe's `idempotencyKey` — so a rerun is deduplicated by the provider too.
 - **MCP tasks:** the task-augmented path for `kind: 'job'` tools (`params._meta.taskMetadata`) strips the key and enforces `mode: 'required'` but does not deduplicate; the inline path does. See [MCP tasks](../mcp/tasks-and-jobs.md).
 - Only successful results are stored. A failure followed by a retry runs again — intended, so transient failures can be retried.
 - Results over the durable store's size cap are not deduplicated.

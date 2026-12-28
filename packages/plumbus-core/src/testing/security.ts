@@ -90,8 +90,12 @@ export async function assertCapabilityAllowed<
 // ── Cross-Tenant Isolation Test ──
 
 /**
- * Assert that a tenant-scoped capability denies access to users from a different tenant.
- * Runs the capability twice: once with matching tenant (should succeed), once with mismatched tenant (should deny).
+ * Run a capability as `tenantId` and again as another tenant, and return both results for the
+ * test to compare. It checks nothing itself.
+ *
+ * Pass `entities` with the test data: tenant-scoped entities then keep tenants apart, as in
+ * production. Without them the in-memory data is shared by both runs, so equal results say
+ * nothing about isolation, and a warning is printed when `data` was given.
  */
 export async function assertTenantIsolation<
   TInput extends z.ZodTypeAny,
@@ -102,13 +106,22 @@ export async function assertTenantIsolation<
   tenantId: string,
   options?: TestContextOptions,
 ): Promise<{ sameTenantResult: CapabilityResult; crossTenantResult: CapabilityResult }> {
-  const sameTenantResult = await runCapability(capability, input, {
+  if (options?.data && !options.entities) {
+    console.warn(
+      `[plumbus:testing] assertTenantIsolation("${capability.name}") got data without entities: the in-memory data is not filtered by tenant, so this test proves nothing about isolation. Pass the entity definitions.`,
+    );
+  }
+  const scoped = {
     ...options,
+    ...(options?.entities ? { enforceTenantScope: options.enforceTenantScope ?? true } : {}),
+  };
+  const sameTenantResult = await runCapability(capability, input, {
+    ...scoped,
     auth: { ...options?.auth, tenantId, roles: ['admin'] },
   });
 
   const crossTenantResult = await runCapability(capability, input, {
-    ...options,
+    ...scoped,
     auth: { ...options?.auth, tenantId: `other-${tenantId}`, roles: ['admin'] },
   });
 

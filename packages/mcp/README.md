@@ -6,7 +6,7 @@ Release **0.7.0** belongs to the core 0.8 stabilization family. See the [changel
 
 [![npm](https://img.shields.io/npm/v/@plumbus/mcp.svg)](https://www.npmjs.com/package/@plumbus/mcp)
 [![license](https://img.shields.io/npm/l/@plumbus/mcp.svg)](./LICENSE)
-[![peer: @plumbus/core >=0.8.8 <0.9.0](https://img.shields.io/badge/peer-%40plumbus%2Fcore%20%3E%3D0.8.8%20%3C0.9.0-blue)](https://www.npmjs.com/package/@plumbus/core)
+[![peer: @plumbus/core >=0.8.12 <0.9.0](https://img.shields.io/badge/peer-%40plumbus%2Fcore%20%3E%3D0.8.12%20%3C0.9.0-blue)](https://www.npmjs.com/package/@plumbus/core)
 [![MCP spec: tools + tasks](https://img.shields.io/badge/MCP-tools%20%2B%20tasks-7c5cff)](https://modelcontextprotocol.io)
 
 ## What is this?
@@ -46,7 +46,7 @@ Plumbus already has all of that for HTTP. This package routes it through MCP. **
 
 ## Status
 
-MCP 0.7.x is an optional peer of core 0.8.x and requires the core peer `">=0.8.8 <0.9.0"` (mcp 0.7.2+ needs core 0.8.8). Implements the MCP transport layer, auth model (including the HTTP transport as an OAuth protected resource), per-caller tool lists, tasks, and the per-tool-call observability hook. An OAuth authorization server, resources, prompts, sampling, elicitation, completions, roots, and logging are out of scope — see [MCP spec coverage](#mcp-spec-coverage).
+MCP 0.7.x is an optional peer of core 0.8.x and requires the core peer `">=0.8.12 <0.9.0"` (mcp 0.7.5+ needs core 0.8.12). Implements the MCP transport layer, auth model (including the HTTP transport as an OAuth protected resource), per-caller tool lists, tasks, and the per-tool-call observability hook. An OAuth authorization server, resources, prompts, sampling, elicitation, completions, roots, and logging are out of scope — see [MCP spec coverage](#mcp-spec-coverage).
 
 ## Install
 

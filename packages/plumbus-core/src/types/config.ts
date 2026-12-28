@@ -177,7 +177,15 @@ export interface PlumbusConfig {
   database: DatabaseConfig;
   queue: QueueConfig;
   execution?: ExecutionConfig;
-  workers?: { eventDelivery?: EventDeliveryOptions; enableScheduler?: boolean };
+  workers?: {
+    eventDelivery?: EventDeliveryOptions;
+    enableScheduler?: boolean;
+    /**
+     * Most runs a `catchUpPolicy: 'catch-up'` schedule starts per poll (default 3); the batch
+     * size with `preserveBacklog`. Env: `PLUMBUS_SCHEDULE_MAX_CATCH_UP`.
+     */
+    scheduleMaxCatchUp?: number;
+  };
   mcp?: McpConfig;
   /** Single-provider AI config (legacy) */
   ai?: AIProviderConfig;

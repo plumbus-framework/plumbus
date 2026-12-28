@@ -15,6 +15,7 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import {
   type AuthContext,
+  assertTransactionalIdempotency,
   type CapabilityContract,
   createExecutionContext,
   createInMemoryIdempotencyStore,
@@ -28,6 +29,7 @@ import {
   type IdempotencyStore,
   isInMemoryIdempotencyStore,
   JobExecutionSource,
+  requiresTransactionalIdempotency,
 } from '@plumbus/core';
 import { errorToHttpResponse } from '@plumbus/core/errors';
 import {
@@ -272,7 +274,9 @@ function isProductionEnvironment(): boolean {
 /**
  * Startup checks for tools whose capability declares an idempotency policy: refuse a tool
  * whose input already has an `idempotencyKey` field (it would collide with the injected
- * argument), and warn once in production when their store is in memory.
+ * argument), refuse a store that cannot commit with a capability that demands it
+ * (`idempotency.commit: 'transactional'`), and warn once in production when their store is in
+ * memory.
  */
 function checkIdempotentTools(config: McpServerConfig): void {
   const idempotentTools = config.registry
@@ -286,6 +290,7 @@ function checkIdempotentTools(config: McpServerConfig): void {
       );
     }
   }
+  assertTransactionalIdempotency(idempotentTools, config.idempotencyStore);
   if (
     idempotentTools.length > 0 &&
     !inMemoryIdempotencyProductionWarned &&
@@ -325,6 +330,8 @@ function toolValidationError(ctx: ExecutionContext, message: string): ToolErrorR
 function extractIdempotencyKey(
   meta: Record<string, unknown> | undefined,
   args: Record<string, unknown>,
+  /** Refuse a call that carries two different keys instead of using the `_meta` one. */
+  refuseMismatch: boolean,
 ):
   | { ok: true; key: string | undefined; args: Record<string, unknown> }
   | { ok: false; message: string } {
@@ -335,6 +342,12 @@ function extractIdempotencyKey(
   }
   if (argKey !== undefined && typeof argKey !== 'string') {
     return { ok: false, message: `${MCP_IDEMPOTENCY_KEY_ARGUMENT} must be a string` };
+  }
+  if (refuseMismatch && metaKey !== undefined && argKey !== undefined && metaKey !== argKey) {
+    return {
+      ok: false,
+      message: `_meta["${MCP_IDEMPOTENCY_META_KEY}"] and ${MCP_IDEMPOTENCY_KEY_ARGUMENT} carry different keys; send one, or the same value in both`,
+    };
   }
   const key = metaKey ?? argKey;
   return { ok: true, key: key === '' ? undefined : key, args: rest };
@@ -370,13 +383,22 @@ function getHeaderValue(
 function capabilityResultToToolResponse(
   result: Awaited<ReturnType<typeof executeCapability>>,
   issues?: McpValidationIssue[],
+  structuredOutput = false,
 ): {
   content: Array<{ type: 'text'; text: string }>;
+  structuredContent?: Record<string, unknown>;
   isError?: boolean;
 } {
   if (result.success) {
+    const text = JSON.stringify(result.data);
+    // Parsed back from the text, so both carry the same JSON value (dates as strings, …).
+    const structured: unknown =
+      structuredOutput && text !== undefined ? JSON.parse(text) : undefined;
     return {
-      content: [{ type: 'text', text: JSON.stringify(result.data) }],
+      content: [{ type: 'text', text }],
+      ...(structured !== null && typeof structured === 'object' && !Array.isArray(structured)
+        ? { structuredContent: structured as Record<string, unknown> }
+        : {}),
     };
   }
   const body = errorToHttpResponse(result.error).body.error;
@@ -568,6 +590,7 @@ export function createMcpServer(
         ...(tool.title !== undefined && { title: tool.title }),
         description: tool.description,
         inputSchema: tool.inputSchema,
+        ...(tool.outputSchema !== undefined && { outputSchema: tool.outputSchema }),
         annotations: tool.annotations,
       })),
     };
@@ -612,7 +635,7 @@ export function createMcpServer(
     let args: Record<string, unknown> = request.params.arguments ?? {};
     let idempotencyKey: string | undefined;
     if (cap.idempotency !== undefined) {
-      const extracted = extractIdempotencyKey(meta, args);
+      const extracted = extractIdempotencyKey(meta, args, requiresTransactionalIdempotency(cap));
       if (!extracted.ok) return toolValidationError(ctx, extracted.message);
       args = extracted.args;
       idempotencyKey = extracted.key;
@@ -897,7 +920,7 @@ export function createMcpServer(
         !result.success && result.error.code === 'validation'
           ? inputValidationIssues(cap, args)
           : undefined;
-      return capabilityResultToToolResponse(result, issues);
+      return capabilityResultToToolResponse(result, issues, config.structuredOutput === true);
     } finally {
       if (timeoutId !== undefined) clearTimeout(timeoutId);
     }

@@ -1,5 +1,13 @@
 # @plumbus/mcp changelog
 
+## 0.7.5 — 2026-12-28
+
+Needs `@plumbus/core` 0.8.12 (peer `">=0.8.12 <0.9.0"`).
+
+- **`structuredOutput: true`** publishes each tool's `outputSchema` and returns results as `structuredContent` next to the text. Off by default.
+- **Input limits** (`minimum`, `maximum`, …) are published as JSON Schema keywords.
+- **Results of idempotent tools are stored with the business writes** when the store supports it. For capabilities with `idempotency.commit: 'transactional'` the server refuses to start with an in-memory store, and refuses a call whose `_meta` key and `idempotencyKey` argument differ.
+
 ## 0.7.4 — 2026-12-13
 
 Security fixes for the Streamable HTTP transport. **No required migration, configuration or code change:** every new protection is on by default only where the attack can be told apart from legitimate traffic, and the stricter behaviour is opt-in. No peer range changes.

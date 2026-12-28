@@ -9,7 +9,7 @@ import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import { loadAppConfig } from '../../config/index.js';
 import { postgresConnectionOptions } from '../../data/connection.js';
 import {
-  extractCreateTableNames,
+  extractUnconditionalCreateTableNames,
   FRAMEWORK_TABLE_NAMES,
   formatDriftReport,
   getExistingFrameworkTables,
@@ -181,8 +181,9 @@ export function registerMigrateCommand(program: Command): void {
         //      diff against a stale snapshot will emit CREATE TABLE for
         //      tables that already exist. The migrate-apply preflight then
         //      refuses to run those, leaving upgraders stuck. We inspect
-        //      the live DB and rewrite those statements into safe ALTER
-        //      TABLE ADD COLUMN statements derived from the drift report.
+        //      the live DB and rewrite those statements into CREATE TABLE
+        //      IF NOT EXISTS (an empty database still needs the table) plus
+        //      ADD COLUMN IF NOT EXISTS from the drift report.
         //   2. Always (regardless of drift): wrap CREATE INDEX with
         //      IF NOT EXISTS and rewrite ALTER TABLE … ADD COLUMN to
         //      ADD COLUMN IF NOT EXISTS so the generated migration is
@@ -523,7 +524,7 @@ export function registerMigrateCommand(program: Command): void {
             const frameworkSet = new Set<string>(FRAMEWORK_TABLE_NAMES as unknown as string[]);
             const conflicts: string[] = [];
             for (const migration of pending) {
-              const creates = extractCreateTableNames(migration.rawSql);
+              const creates = extractUnconditionalCreateTableNames(migration.rawSql);
               for (const name of creates) {
                 if (frameworkSet.has(name) && existingFramework.includes(name)) {
                   conflicts.push(name);

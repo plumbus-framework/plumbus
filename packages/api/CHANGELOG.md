@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.4 — 2026-12-28
+
+Needs `@plumbus/core` 0.8.12 (peer `">=0.8.12 <0.9.0"`).
+
+- Results of idempotent routes are stored with the business writes when the store supports it. `registerApiRoutes` refuses an in-memory store for capabilities with `idempotency.commit: 'transactional'`.
+
 ## 0.3.3 — 2026-12-11
 
 Startup route-registration optimization. No breaking changes and no peer range changes.

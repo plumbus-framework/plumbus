@@ -1,5 +1,10 @@
 import type { DecisionResult } from '@plumbus/ai-decision/types';
-import { DataValidationError, PlumbusError } from '../errors/index.js';
+import {
+  DataForbiddenError,
+  DataInternalError,
+  DataValidationError,
+  PlumbusError,
+} from '../errors/index.js';
 import {
   evaluateInMemoryTextSearch,
   resolveSelectedFields,
@@ -35,6 +40,15 @@ import {
 } from '../types/context.js';
 import type { EntityDefinition, SearchVectorDefinition } from '../types/entity.js';
 import type { FieldDescriptor } from '../types/fields.js';
+import {
+  averageDecimals,
+  compareDecimals,
+  type DecimalSize,
+  exactDecimalFields,
+  normalizeDecimal,
+  requireDecimal,
+  sumDecimals,
+} from '../fields/exact-decimal.js';
 import type { AuthContext } from '../types/security.js';
 import { buildEntityFieldMap, validateRecord } from './field-validation.js';
 
@@ -293,6 +307,17 @@ export interface InMemoryRepositoryOptions {
   searchVectors?: Record<string, SearchVectorDefinition>;
   /** Optional entity name included in validation error metadata. */
   entityName?: string;
+  /**
+   * Apply the production tenant rule for this caller: other tenants' rows are invisible to
+   * every read and write, created rows get this tenant, and a caller without a tenant is
+   * refused. Omit for no tenant rule.
+   */
+  tenantScope?: { tenantId: string | undefined };
+  /**
+   * Exact decimal fields by name (`field.decimal({ precision, scale })`): values are checked
+   * and stored as PostgreSQL would, and compared, sorted, summed and averaged exactly.
+   */
+  exactDecimals?: ReadonlyMap<string, DecimalSize>;
 }
 
 const VALID_IN_MEMORY_TEXT_SEARCH_MODES = new Set<string>(Object.values(TextSearchMode));
@@ -303,22 +328,105 @@ export function createInMemoryRepository<
 >(initialData?: T[], repoOptions?: InMemoryRepositoryOptions): Repository<T> {
   const store = new Map<string, T>();
   let idCounter = 0;
+  const tenantScope = repoOptions?.tenantScope;
+  const scopedEntity = repoOptions?.entityName ?? 'unknown';
+  const exactDecimals = repoOptions?.exactDecimals;
+
+  /** Exact decimals as the database stores them; one that does not fit is refused. */
+  function toStored<R extends Record<string, unknown>>(row: R): R {
+    if (!exactDecimals?.size) return row;
+    const stored: Record<string, unknown> = { ...row };
+    for (const [field, size] of exactDecimals) {
+      if (stored[field] == null) continue;
+      stored[field] = requireDecimal(stored[field], size, { entity: scopedEntity, field });
+    }
+    return stored as R;
+  }
+
+  /** A value a query compares `field` with, in the form stored values have. */
+  function toComparable(field: string, value: unknown): unknown {
+    const size = exactDecimals?.get(field);
+    return size ? (normalizeDecimal(value, size) ?? value) : value;
+  }
+
+  /** Whether `a` sorts before (-1), with (0) or after (1) `b` in `column`. */
+  function compareIn(column: string, a: any, b: any): number {
+    if (exactDecimals?.has(column.replace(/^(?:sum|avg|min|max)_/, ''))) {
+      if (isText(a) && isText(b)) return compareDecimals(a, b);
+      // As in PostgreSQL, NULL sorts as if it were larger than every value.
+      if (a == null || b == null) return a == null ? (b == null ? 0 : 1) : -1;
+    }
+    return a < b ? -1 : a > b ? 1 : 0;
+  }
+
+  /** As in production: a tenant-scoped entity refuses a caller without a tenant. */
+  function assertTenant(operation: string): void {
+    if (!tenantScope || tenantScope.tenantId) return;
+    throw new DataForbiddenError(
+      `Tenant context required. Tenant-scoped entity "${scopedEntity}" requires auth.tenantId`,
+      { entity: scopedEntity, operation },
+    );
+  }
+
+  function isVisible(row: T): boolean {
+    return !tenantScope || row.tenantId === tenantScope.tenantId;
+  }
+
+  /** The stored row, if this caller may see it. */
+  function visibleRow(id: string): T | undefined {
+    const row = store.get(id);
+    return row !== undefined && isVisible(row) ? row : undefined;
+  }
+
+  function insertRow(data: unknown): T {
+    const id = (data as { id?: string }).id ?? `test-${++idCounter}`;
+    const taken = store.get(id);
+    if (taken !== undefined && !isVisible(taken)) {
+      throw new DataInternalError(`Failed to create "${scopedEntity}" record`, {
+        entity: scopedEntity,
+      });
+    }
+    const record = {
+      ...toStored(data as Record<string, unknown>),
+      id,
+      ...(tenantScope ? { tenantId: tenantScope.tenantId } : {}),
+    } as unknown as T;
+    store.set(id, record);
+    return record;
+  }
+
   if (initialData) {
     for (const item of initialData) {
+      if (tenantScope && typeof item.tenantId !== 'string') {
+        throw new DataValidationError(
+          `Test data for tenant-scoped entity "${scopedEntity}" has a row without tenantId`,
+          { entity: scopedEntity, field: 'tenantId', id: item.id },
+        );
+      }
       const id = (item as any).id ?? `test-${++idCounter}`;
-      store.set(id, { ...item, id });
+      store.set(id, { ...toStored(item), id });
     }
   }
 
   function filterRows(query?: Partial<T>, options?: QueryOptions): T[] {
-    let results = [...store.values()];
+    let results = [...store.values()].filter(isVisible);
     if (query) {
       results = results.filter((item) =>
-        Object.entries(query).every(([key, value]) => (item as any)[key] === value),
+        Object.entries(query).every(
+          ([key, value]) => (item as any)[key] === toComparable(key, value),
+        ),
       );
     }
     if (options?.dateFilters) {
       for (const [field, range] of Object.entries(options.dateFilters)) {
+        if (exactDecimals?.has(field)) {
+          const inRange = (value: unknown) =>
+            isText(value) &&
+            (range.gte == null || compareDecimals(value, String(range.gte)) >= 0) &&
+            (range.lte == null || compareDecimals(value, String(range.lte)) <= 0);
+          results = results.filter((item) => inRange((item as any)[field]));
+          continue;
+        }
         if (range.gte) {
           const gte = range.gte instanceof Date ? range.gte : new Date(range.gte as any);
           results = results.filter((item) => {
@@ -342,7 +450,7 @@ export function createInMemoryRepository<
         // column compared against a string param from an HTTP query): match by string
         // form, and exclude NULL/absent fields (`col IN (...)` is NULL — not TRUE — for
         // a NULL column, so those rows are dropped).
-        const allowed = new Set(vals.map((v) => String(v)));
+        const allowed = new Set(vals.map((v) => String(toComparable(field, v))));
         results = results.filter((item) => {
           const v = (item as any)[field];
           return v != null && allowed.has(String(v));
@@ -355,7 +463,7 @@ export function createInMemoryRepository<
         // predicate NULL (not TRUE), so those rows are EXCLUDED — same as ne().
         results = results.filter((item) => {
           const v = (item as any)[field];
-          return v != null && v !== val;
+          return v != null && v !== toComparable(field, val);
         });
       }
     }
@@ -433,8 +541,8 @@ export function createInMemoryRepository<
           const dir = (spec.dir ?? options.orderDir) === 'asc' ? 1 : -1;
           const av = (a as any)[spec.column];
           const bv = (b as any)[spec.column];
-          if (av < bv) return -1 * dir;
-          if (av > bv) return 1 * dir;
+          const order = compareIn(spec.column, av, bv);
+          if (order !== 0) return order * dir;
         }
         return 0;
       });
@@ -467,48 +575,45 @@ export function createInMemoryRepository<
 
   return {
     async findById(id) {
-      return store.get(id) ?? null;
+      assertTenant('findById');
+      return visibleRow(id) ?? null;
     },
     async create(data) {
-      const id = (data as any).id ?? `test-${++idCounter}`;
-      const record = { ...data, id } as unknown as T;
-      store.set(id, record);
-      return record;
+      assertTenant('create');
+      return insertRow(data);
     },
     async createMany(records) {
-      const out: T[] = [];
-      for (const data of records) {
-        const id = (data as any).id ?? `test-${++idCounter}`;
-        const record = { ...data, id } as unknown as T;
-        store.set(id, record);
-        out.push(record);
-      }
-      return out;
+      assertTenant('createMany');
+      return records.map(insertRow);
     },
     async update(id, updates) {
-      const existing = store.get(id);
+      assertTenant('update');
+      const existing = visibleRow(id);
       if (!existing) throw new Error(`Record not found: ${id}`);
-      const updated = { ...existing, ...updates } as T;
+      const updated = { ...existing, ...toStored(updates as Record<string, unknown>) } as T;
       store.set(id, updated);
       return updated;
     },
     async updateWhere(id, predicate, updates) {
-      const existing = store.get(id);
+      assertTenant('updateWhere');
+      const existing = visibleRow(id);
       if (!existing) return { matched: false, row: null };
       const ok = Object.entries(predicate as Record<string, unknown>).every(([k, v]) => {
         const actual = (existing as Record<string, unknown>)[k];
         if (v === null) return actual === null || actual === undefined;
-        return actual === v;
+        return actual === toComparable(k, v);
       });
       if (!ok) return { matched: false, row: null };
-      const updated = { ...existing, ...updates } as T;
+      const updated = { ...existing, ...toStored(updates as Record<string, unknown>) } as T;
       store.set(id, updated);
       return { matched: true, row: updated };
     },
     async delete(id) {
-      store.delete(id);
+      assertTenant('delete');
+      if (visibleRow(id) !== undefined) store.delete(id);
     },
     async findMany(query, options) {
+      assertTenant('findMany');
       return pageRows(query, options);
     },
     async findManyFields<K extends keyof T>(
@@ -516,6 +621,7 @@ export function createInMemoryRepository<
       fields: readonly K[],
       options?: QueryOptions,
     ): Promise<Pick<T, K>[]> {
+      assertTenant('findManyFields');
       const selected = resolveSelectedFields(fields ?? null) as string[];
       return pageRows(query, options).map(
         (row) =>
@@ -525,9 +631,11 @@ export function createInMemoryRepository<
       );
     },
     async count(query, options) {
+      assertTenant('count');
       return filterRows(query, options).length;
     },
     async aggregate(query, options) {
+      assertTenant('aggregate');
       // Mirror the Drizzle repository's aggregate() semantics exactly, so tests
       // written against createTestContext exercise the same behavior consumers
       // get in production.
@@ -563,23 +671,35 @@ export function createInMemoryRepository<
         keyValues: Record<string, AggregateValue>,
       ): AggregateRow => {
         const out: AggregateRow = { ...keyValues };
+        const exactValues = (c: string) =>
+          groupRows.map((r) => (r as any)[c]).filter((v): v is string => v != null);
         for (const c of sumCols) {
+          const exact = exactDecimals?.get(c);
+          if (exact) {
+            out[`sum_${c}`] = sumDecimals(exactValues(c), exact.scale);
+            continue;
+          }
           out[`sum_${c}`] = groupRows.reduce((s, r) => s + (Number((r as any)[c]) || 0), 0);
         }
         for (const c of avgCols) {
+          const exact = exactDecimals?.get(c);
+          if (exact) {
+            out[`avg_${c}`] = averageDecimals(exactValues(c), exact.scale);
+            continue;
+          }
           const nums = groupRows.map((r) => Number((r as any)[c])).filter((n) => !Number.isNaN(n));
           out[`avg_${c}`] = nums.length ? nums.reduce((a, b) => a + b, 0) / nums.length : null;
         }
         for (const c of minCols) {
           const vals = groupRows.map((r) => (r as any)[c]).filter((v) => v != null);
           out[`min_${c}`] = vals.length
-            ? (vals.reduce((a, b) => (b < a ? b : a)) as AggregateValue)
+            ? (vals.reduce((a, b) => (compareIn(c, b, a) < 0 ? b : a)) as AggregateValue)
             : null;
         }
         for (const c of maxCols) {
           const vals = groupRows.map((r) => (r as any)[c]).filter((v) => v != null);
           out[`max_${c}`] = vals.length
-            ? (vals.reduce((a, b) => (b > a ? b : a)) as AggregateValue)
+            ? (vals.reduce((a, b) => (compareIn(c, b, a) > 0 ? b : a)) as AggregateValue)
             : null;
         }
         for (const c of distinctCols) {
@@ -627,8 +747,8 @@ export function createInMemoryRepository<
             if (av == null && bv == null) continue;
             if (av == null) return 1 * dir;
             if (bv == null) return -1 * dir;
-            if (av < bv) return -1 * dir;
-            if (av > bv) return 1 * dir;
+            const order = compareIn(spec.column, av, bv);
+            if (order !== 0) return order * dir;
           }
           return 0;
         });
@@ -639,6 +759,10 @@ export function createInMemoryRepository<
       return resultRows;
     },
   };
+}
+
+function isText(value: unknown): value is string {
+  return typeof value === 'string';
 }
 
 /** Normalize a string | string[] | undefined column spec to a string[]. */
@@ -705,11 +829,22 @@ function withFieldValidation<T extends Record<string, unknown>>(
 
 // ── Test Data Service ──
 
+/** Options of {@link createTestData}. */
+export interface CreateTestDataOptions {
+  /** Apply the tenant rule for this caller to entities declared `tenantScoped: true`. */
+  tenantScope?: { tenantId: string | undefined };
+}
+
 /** Create a test DataService from a map of entity name → initial records */
 export function createTestData(
   data?: Record<string, Record<string, unknown>[]>,
   entityDefs?: EntityDefinition[],
+  options?: CreateTestDataOptions,
 ): DataService {
+  const tenantScope = options?.tenantScope;
+  const tenantScoped = new Set(
+    tenantScope ? entityDefs?.filter((e) => e.tenantScoped === true).map((e) => e.name) : [],
+  );
   const fieldMap = entityDefs ? buildEntityFieldMap(entityDefs) : null;
   const searchVectorMap = entityDefs
     ? new Map(
@@ -720,11 +855,32 @@ export function createTestData(
     : null;
   const dataService: DataService = {};
 
+  /** With the tenant rule on, data of an unknown entity cannot be judged: refuse it. */
+  function undeclared(name: string): DataValidationError {
+    return new DataValidationError(
+      `enforceTenantScope: "${name}" is not in entities, so it is unknown whether it is tenant-scoped. Add its definition.`,
+      { entity: name, field: 'entities' },
+    );
+  }
+
   function makeRepo(name: string, records?: Record<string, unknown>[]): Repository {
+    if (tenantScope && !fieldMap?.has(name)) {
+      if (records) throw undeclared(name);
+      return new Proxy({} as Repository, {
+        get: (_target, method) =>
+          typeof method === 'string' && method !== 'then'
+            ? () => Promise.reject(undeclared(name))
+            : undefined,
+      });
+    }
     const searchVectors = searchVectorMap?.get(name);
     const repo = createInMemoryRepository(records, {
       entityName: name,
       ...(searchVectors ? { searchVectors } : {}),
+      ...(tenantScope && tenantScoped.has(name) ? { tenantScope } : {}),
+      ...(fieldMap?.has(name)
+        ? { exactDecimals: exactDecimalFields(fieldMap.get(name) ?? {}) }
+        : {}),
     });
     const fields = fieldMap?.get(name);
     return fields ? withFieldValidation(repo, name, fields) : repo;
@@ -761,6 +917,18 @@ export interface TestContextOptions {
   data?: Record<string, Record<string, unknown>[]>;
   /** Entity definitions for field-type validation on writes. */
   entities?: EntityDefinition[];
+  /**
+   * Keep tenants apart in `ctx.data`, as in production: entities declared `tenantScoped: true`
+   * only show and change rows of `auth.tenantId`. Needs `entities`, which say what is
+   * tenant-scoped. Default `false`: every row is visible to every tenant, so a test without
+   * it proves nothing about tenant isolation.
+   */
+  enforceTenantScope?: boolean;
+  /**
+   * With `enforceTenantScope`, act as a caller that may cross tenants. `runCapability` sets it
+   * for capabilities with `access.tenantScoped: false`, as the server does.
+   */
+  bypassTenantScope?: boolean;
   progress?: ProgressService;
   events?: EventService;
   flows?: FlowService;
@@ -797,9 +965,24 @@ export function createTestContext(options?: TestContextOptions): ExecutionContex
         })()
       : {};
 
+  const auth = createTestAuth(options?.auth);
+  if (options?.enforceTenantScope && !options.entities) {
+    throw new PlumbusError(
+      'validation',
+      'enforceTenantScope needs entities: the entity definitions say which data is tenant-scoped',
+      { field: 'entities' },
+    );
+  }
+  const keepTenantsApart =
+    options?.enforceTenantScope === true && options.bypassTenantScope !== true;
+
   const deps: ContextDependencies = {
-    auth: createTestAuth(options?.auth),
-    data: createTestData(options?.data, options?.entities),
+    auth,
+    data: createTestData(
+      options?.data,
+      options?.entities,
+      keepTenantsApart ? { tenantScope: { tenantId: auth.tenantId } } : undefined,
+    ),
     events: options?.events ?? mockEvents(),
     flows: options?.flows ?? mockFlows(),
     ai: aiService,

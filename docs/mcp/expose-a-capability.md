@@ -110,10 +110,25 @@ The access policy also decides what each caller **sees**: `tools/list` and the a
 }
 ```
 
-- `inputSchema` comes from `zodInputToJsonSchema(cap.input)`; tools with an `idempotency` policy also get the optional `idempotencyKey` argument (see below).
+- `inputSchema` comes from `zodToMcpInputSchema(cap.input)`: limits such as `minimum`, `maximum` and `maxItems` are JSON Schema keywords (core 0.8.12+; earlier releases only described them in words). Tools with an `idempotency` policy also get the optional `idempotencyKey` argument (see below).
 - `readOnlyHint` is `true` when `kind === 'query'`; explicit `mcp.annotations` win (see [Titles and annotations](#titles-and-annotations)).
+- `outputSchema` appears only when asked for: see [Structured results](#structured-results).
 - `title` and `canonicalName` appear only when `mcp.title` / `mcp.name` are set.
 - `agentTags` appear in the manifest and skill files, not in the MCP SDK `ListTools` payload (unless folded into description).
+
+## Structured results
+
+By default a result is JSON text. With `structuredOutput: true` (mcp 0.7.5+, core 0.8.12+) the server also publishes each tool's `outputSchema`, made from the capability's `output`, and returns the result as `structuredContent` next to the text:
+
+```typescript
+createMcpServer({ ...config, structuredOutput: true });
+```
+
+or `plumbus mcp serve --structured-output` (`PLUMBUS_MCP_STRUCTURED_OUTPUT=true`).
+
+It is off by default because clients that know the schema validate every result against it and refuse one that does not match. To avoid false refusals the schema leaves out what validators judge differently from Zod: `format`, `pattern`, `multipleOf`, `minLength`, and `additionalProperties: false`. A value with no fixed JSON form (a `transform`, `Map` or `Set`) is left open and optional. A `z.number()` that can be infinite is described as number or `null`, which is how JSON writes it; add `.finite()` or `.int()` for a plain number.
+
+MCP allows only objects here. A tool whose output is an array or a plain value keeps its text result, and a `job` publishes no schema because it can answer with its task.
 
 ## Idempotent tools (safe retries)
 
@@ -135,7 +150,7 @@ defineCapability({
 1. `params._meta["dev.plumbus/idempotency-key"]` on the `tools/call` request — for clients that can set `_meta`.
 2. An optional `idempotencyKey` string argument. Most agent hosts don't let the model set `_meta`, so the server injects this argument into the `inputSchema` of every tool whose capability has a policy. Its description tells the model to generate a unique value per logical operation and send the same value again when retrying that operation.
 
-The argument is removed before Zod validation and before hashing, so it never reaches the handler and strict input schemas still accept the call. If both are sent, `_meta` wins and the argument is ignored. Keys are never derived from the input — two identical calls without a key are two operations.
+The argument is removed before Zod validation and before hashing, so it never reaches the handler and strict input schemas still accept the call. If both are sent, `_meta` wins and the argument is ignored; a capability with `idempotency.commit: 'transactional'` refuses the call when they differ ([why](../core-concepts/idempotency.md#stored-with-the-business-writes)). Keys are never derived from the input — two identical calls without a key are two operations.
 
 **Results:**
 

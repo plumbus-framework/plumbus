@@ -1,3 +1,4 @@
+import * as fs from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { type CreateOptions, generateProjectStructure } from '../commands/create.js';
 
@@ -102,7 +103,10 @@ describe('plumbus create', () => {
     const files = generateProjectStructure('MyApp', {});
     const pkg = JSON.parse(files.get('package.json') ?? '{}');
     expect(pkg.scripts.test).toBe('plumbus test');
-    expect(pkg.dependencies['@plumbus/core']).toMatch(/^\^0\.8\./);
+    const { version } = JSON.parse(
+      fs.readFileSync(new URL('../../../package.json', import.meta.url), 'utf8'),
+    ) as { version: string };
+    expect(pkg.dependencies['@plumbus/core']).toBe(`^${version}`);
     expect(pkg.dependencies.zod).toBeUndefined();
     expect(pkg.devDependencies.vitest).toBeUndefined();
     expect(pkg.devDependencies['@biomejs/biome']).toMatch(/^\^2\./);

@@ -2,7 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { z } from '@plumbus/core/zod';
 import { DecisionProviderError } from './errors/index.js';
 import { DecisionJsonSchema, DecisionJsonTextSchema } from './json.js';
-import type { DecisionHttpConfig } from './types.js';
+import type { DecisionHttpConfig, DecisionRequest } from './types.js';
 import { DecisionSignalSchema, DecisionTimeoutSchema } from './validation.js';
 
 const MaxBodyBytes = 2 * 1024 * 1024;
@@ -96,7 +96,7 @@ export function createDecisionHttpTransport(
 
   return async (
     body: unknown,
-    options: { signal?: AbortSignal; timeoutMs?: number } = {},
+    options: Pick<DecisionRequest, 'signal' | 'timeoutMs' | 'onRetry'> = {},
   ): Promise<unknown> => {
     const timeoutMs = options.timeoutMs ?? settings.timeoutMs;
     if (
@@ -115,6 +115,8 @@ export function createDecisionHttpTransport(
       ? AbortSignal.any([options.signal, deadline.signal])
       : deadline.signal;
     let attempts = 0;
+    /** Set when the caller stopped a retry; its reason is reported unchanged. */
+    let stopped: { reason: unknown } | undefined;
     try {
       let serialized: string;
       try {
@@ -157,6 +159,12 @@ export function createDecisionHttpTransport(
             await delay(retryDelay(response.headers, attempts), undefined, {
               signal,
             });
+            try {
+              await options.onRetry?.(response.status);
+            } catch (reason) {
+              stopped = { reason };
+              throw reason;
+            }
             continue;
           }
           throw new DecisionProviderError(
@@ -208,6 +216,7 @@ export function createDecisionHttpTransport(
         }
       }
     } catch (error) {
+      if (stopped) throw stopped.reason;
       if (signal.aborted)
         throw new DecisionProviderError(
           provider,

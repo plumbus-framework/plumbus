@@ -42,6 +42,11 @@ export interface DecisionRequest<Q extends DecisionQuestions = DecisionQuestions
   /** One deadline across transport attempts, response reading, and retry delays. */
   timeoutMs?: number;
   signal?: AbortSignal;
+  /**
+   * Awaited before the request is sent again, with the HTTP status of the attempt that failed
+   * (`undefined` when there was none). Throwing stops the retry.
+   */
+  onRetry?: (statusCode: number | undefined) => Promise<void>;
 }
 
 export interface DecisionChoiceAnswer<K extends string = string> {
@@ -107,6 +112,11 @@ export interface DecisionProviderAdapter {
    * runtime widens its consistency checks to match. Omit for four-decimal precision.
    */
   readonly rounding?: number;
+  /**
+   * The adapter awaits `request.onRetry` before every attempt after the first, or never sends a
+   * request twice. Core's hard AI spending limits need this to count every attempt.
+   */
+  readonly reportsRetries?: boolean;
   decide<const Q extends DecisionQuestions>(
     request: DecisionRequest<Q>,
   ): Promise<DecisionResult<Q>>;

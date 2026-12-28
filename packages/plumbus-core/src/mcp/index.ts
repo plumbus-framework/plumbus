@@ -5,6 +5,7 @@ export { isMcpEligible, isMcpExposed } from './exposure.js';
 export {
   buildMcpManifest,
   type BuildMcpManifestOptions,
+  type BuildMcpToolDefinitionOptions,
   buildMcpToolDefinition,
   type McpManifest,
   type McpToolAnnotations,
@@ -18,6 +19,7 @@ export {
   MCP_IDEMPOTENCY_META_KEY,
   mcpIdempotencyKeyDescription,
 } from './idempotency-argument.js';
+export { zodToMcpInputSchema, zodToMcpOutputSchema } from '../schema/mcp-json-schema.js';
 export { renderSkillFile } from './skill-generator.js';
 export {
   assertUniqueMcpToolNames,

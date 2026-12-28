@@ -418,6 +418,7 @@ Current release: core **0.8.3**, UI **0.9.0**, MCP **0.7.0**, voice **0.6.1**, a
 | [`@plumbus/chat`](packages/chat/) | Optional peer `0.3.x` — conversational runtime; `defineChat`, policy guards, context sources, streamed events |
 | [`@plumbus/chat-ui`](packages/chat-ui/) | Optional — React hooks and `<ChatPanel />` for the `@plumbus/chat` turn protocol (peer of `@plumbus/chat`) |
 | [`@plumbus/knowledge-base`](packages/knowledge-base/) | Optional peer of `@plumbus/chat` `0.3.x` — scoped knowledge providers and registry for registry-backed grounding |
+| [`@plumbus/storage`](packages/storage/) | Optional `0.3.x` — private, write-once files with SHA-256 references; S3-compatible and in-memory providers |
 | [`@plumbus/voice`](packages/voice/) | Optional `0.6.x` — real-time voice runtime (`defineVoice`, routes, builtins: websocket / web-speech / browser-tts); peer `@plumbus/core` `0.8.x` |
 | [`@plumbus/voice-openai`](packages/voice-openai/) | Optional `0.3.x` — OpenAI Whisper / Realtime STT + OpenAI TTS; peer `@plumbus/voice` `0.6.x` |
 | [`@plumbus/voice-livekit`](packages/voice-livekit/) | Optional `0.3.x` — LiveKit transport, agent worker, browser session; peer `@plumbus/voice` `0.6.x` |
@@ -485,6 +486,7 @@ plumbus/
 │   ├── voice-elevenlabs/      # @plumbus/voice-elevenlabs — ElevenLabs TTS add-on
 │   ├── voice-minimax/         # @plumbus/voice-minimax — MiniMax TTS add-on
 │   ├── knowledge-base/        # @plumbus/knowledge-base — optional knowledge providers
+│   ├── storage/               # @plumbus/storage — optional private object storage
 │   └── browser-extension/     # @plumbus/browser-extension — optional extension scaffolder
 ├── design/                    # Architecture design documents
 ├── docs/                      # Documentation

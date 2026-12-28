@@ -56,8 +56,17 @@ export function loadEnvironmentConfig(
     database: loadDatabaseConfig(env, environment),
     queue: loadQueueConfig(env, environment),
     execution: loadExecutionConfig(env),
-    ...(env.PLUMBUS_ENABLE_SCHEDULER !== undefined
-      ? { workers: { enableScheduler: env.PLUMBUS_ENABLE_SCHEDULER !== 'false' } }
+    ...(env.PLUMBUS_ENABLE_SCHEDULER !== undefined || env.PLUMBUS_SCHEDULE_MAX_CATCH_UP
+      ? {
+          workers: {
+            ...(env.PLUMBUS_ENABLE_SCHEDULER !== undefined
+              ? { enableScheduler: env.PLUMBUS_ENABLE_SCHEDULER !== 'false' }
+              : {}),
+            ...(env.PLUMBUS_SCHEDULE_MAX_CATCH_UP
+              ? { scheduleMaxCatchUp: Number(env.PLUMBUS_SCHEDULE_MAX_CATCH_UP) }
+              : {}),
+          },
+        }
       : {}),
     ai: loadAIConfig(env),
     aiProviders: loadMultiProviderConfig(env),

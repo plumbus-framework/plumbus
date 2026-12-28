@@ -52,6 +52,8 @@ export interface RetrievalQuery {
   minScore?: number;
   /** Optional abort signal forwarded to embedding calls */
   signal?: AbortSignal;
+  /** @internal Wraps the embedding provider for this query (hard AI spending limits). */
+  guardProvider?: (provider: AIProviderAdapter) => AIProviderAdapter;
 }
 
 // ── Vector Store Interface ──
@@ -71,6 +73,8 @@ export interface VectorStore {
 
 // ── RAG Pipeline ──
 export interface RAGPipeline {
+  /** `retrieve` embeds through `query.guardProvider`, so spending limits cover it. */
+  readonly supportsProviderGuard?: true;
   ingest(input: IngestDocumentInput): Promise<{ documentId: string; chunkCount: number }>;
   retrieve(query: RetrievalQuery): Promise<AIDocument[]>;
   deleteDocument(documentId: string): Promise<void>;
@@ -110,6 +114,7 @@ export function createRAGPipeline(config: RAGPipelineConfig): RAGPipeline {
   const batchSize = config.embeddingBatchSize ?? 100;
 
   return {
+    supportsProviderGuard: true,
     async ingest(input: IngestDocumentInput) {
       // 1. Chunk the document
       const chunks: DocumentChunk[] = chunkDocument(input.content, config.chunkConfig);
@@ -179,7 +184,8 @@ export function createRAGPipeline(config: RAGPipelineConfig): RAGPipeline {
       const minScore = query.minScore ?? 0.0;
 
       // 1. Embed the query
-      const embeddingResponse = await provider.embed({
+      const embedder = query.guardProvider?.(provider) ?? provider;
+      const embeddingResponse = await embedder.embed({
         texts: [query.query],
         model: config.embeddingModel,
         signal: query.signal,

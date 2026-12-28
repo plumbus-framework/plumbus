@@ -212,6 +212,7 @@ export {
   FlowCancelledError,
   FlowStepAbandonedError,
   IdempotencyAbortedError,
+  IdempotencyClaimLostError,
   IdempotencyConfigError,
   IdempotencyConflictError,
   IdempotencyInProgressError,
@@ -288,8 +289,11 @@ export type {
   InMemoryIdempotencyStoreOptions,
   PostgresIdempotencyStoreOptions,
 } from './idempotency/index.js';
+// ── Hard AI spending limits ──
+export * from './ai/spend/index.js';
 // ── Idempotency (safe retries on every transport) ──
 export {
+  assertTransactionalIdempotency,
   buildIdempotencyStoreKey,
   canonicalIdempotencyJson,
   createInMemoryIdempotencyStore,
@@ -312,6 +316,7 @@ export {
   isAnonymousIdempotencyPrincipal,
   isInMemoryIdempotencyStore,
   parseIdempotencyTtl,
+  requiresTransactionalIdempotency,
   principalsMatch,
   sweepExpiredIdempotencyKeys,
 } from './idempotency/index.js';
@@ -329,10 +334,16 @@ export type {
 // ── Explanation ──
 export { createExplanationTracker } from './explanation/index.js';
 // ── Field Constructors ──
-export { field } from './fields/index.js';
+export {
+  type DecimalFieldOptions,
+  type DecimalSize,
+  decimalString,
+  field,
+} from './fields/index.js';
 export type {
   FlowEngineConfig,
   ReconcileSchedulesOptions,
+  MissedSchedulePlan,
   SchedulerConfig,
   StepExecutorDeps,
   StepHistoryEntry,
@@ -348,7 +359,11 @@ export {
   computeNextRun,
   computeRetryDelay,
   createFlowEngine,
+  requireFlowLease,
+  withFlowLease,
   createFlowScheduler,
+  DEFAULT_SCHEDULE_CATCH_UP_MAX,
+  planMissedSchedule,
   createFlowService,
   createFlowTriggerHandler,
   deadLetterFlow,

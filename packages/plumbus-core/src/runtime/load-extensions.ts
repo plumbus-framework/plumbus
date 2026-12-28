@@ -3,6 +3,9 @@ import * as fs from 'node:fs';
 import { createRequire } from 'node:module';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { describeDiscoveryFailure, formatDiscoveryFailure } from '../cli/discovery-failure.js';
+import { PlumbusError } from '../errors/index.js';
+import { STRICT_DISCOVERY_ENV } from './strict-discovery.js';
 import type { ServerExtensions } from './bootstrap.js';
 
 /** Load optional hooks from app/server.ts or app/server.js. */
@@ -37,13 +40,20 @@ export async function loadServerExtensions(
       extensions.onEventDeadLetter = mod.onEventDeadLetter ?? mod.default?.onEventDeadLetter;
       extensions.onFlowError = mod.onFlowError ?? mod.default?.onFlowError;
       extensions.idempotencyStore = mod.idempotencyStore ?? mod.default?.idempotencyStore;
+      extensions.aiSpendLimiter = mod.aiSpendLimiter ?? mod.default?.aiSpendLimiter;
       extensions.mcpServer = mod.mcpServer ?? mod.default?.mcpServer;
       const authenticationRuntime = mod.authenticationRuntime ?? mod.default?.authenticationRuntime;
       if (authenticationRuntime !== undefined) {
         extensions.authenticationRuntime = authenticationRuntime;
       }
-    } catch {
-      // caller may log
+    } catch (err) {
+      const failure = describeDiscoveryFailure('server', ext, err);
+      if (process.env[STRICT_DISCOVERY_ENV]?.trim().toLowerCase() === 'true') {
+        unregisterTsx?.();
+        throw new PlumbusError('validation', `Unable to load ${ext}`, { ...failure });
+      }
+      // Its hooks, idempotency store and spending limits are missing from here on.
+      console.error(`[plumbus] ${formatDiscoveryFailure(failure)}`);
     }
     break;
   }

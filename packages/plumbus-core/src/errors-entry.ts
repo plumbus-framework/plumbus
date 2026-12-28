@@ -20,6 +20,7 @@ export {
   EncryptionPayloadError,
   FlowCancelledError,
   IdempotencyAbortedError,
+  IdempotencyClaimLostError,
   IdempotencyConfigError,
   IdempotencyConflictError,
   IdempotencyInProgressError,

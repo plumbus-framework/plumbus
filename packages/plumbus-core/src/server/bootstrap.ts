@@ -1,3 +1,4 @@
+import type { AISpendLimiter } from '../ai/spend/types.js';
 import type { DecisionRuntimeConfig } from '@plumbus/ai-decision/types';
 // ── Fastify Server Bootstrap ──
 // Wires together all runtime components into a running Fastify server:
@@ -21,7 +22,7 @@ import { logHookError } from '../errors/hook-log.js';
 import type { AuthAdapter } from '../auth/adapter.js';
 import { createJwtAdapter } from '../auth/adapter.js';
 import type { HttpAuthenticationRuntime } from './authentication-runtime.js';
-import type { IdempotencyStore } from '../idempotency/index.js';
+import { assertTransactionalIdempotency, type IdempotencyStore } from '../idempotency/index.js';
 import type { EntityRegistry } from '../data/registry.js';
 import type { ConsumerRegistry } from '../events/consumer-registry.js';
 import type { EventQueue } from '../events/queue.js';
@@ -90,6 +91,11 @@ export interface ServerConfig {
    * server so a key is honored across transports.
    */
   idempotencyStore?: IdempotencyStore;
+  /**
+   * Hard AI spending limits for every call through `ctx.ai`, e.g.
+   * `createPostgresSpendLimiter(db, { limits })`. Give the workers the same one.
+   */
+  aiSpendLimiter?: AISpendLimiter;
   /** Optional custom logger */
   logger?: LoggerService;
   /** Fastify listen host (default: "0.0.0.0") */
@@ -316,6 +322,7 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
       defaultProvider: config.aiProviders.defaultProvider,
       defaultModel: config.aiProviders.defaultModel,
       costTracker,
+      spendLimiter: serverConfig.aiSpendLimiter,
       promptRegistry: serverConfig.promptRegistry,
       promptOverrides: config.aiProviders.promptOverrides
         ? { ...config.aiProviders.promptOverrides }
@@ -358,6 +365,7 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
           ? buildAISecurityConfig(entities.getAllEntities(), {})
           : undefined,
         costTracker,
+        spendLimiter: serverConfig.aiSpendLimiter,
         promptRegistry: serverConfig.promptRegistry,
         onAICostRecorded: onAICostRecordedAdapter,
         enableStrictStructuredOutputs: serverConfig.enableStrictStructuredOutputs,
@@ -373,6 +381,7 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
       defaultProvider: '',
       decisions: serverConfig.decisions,
       costTracker: createCostTracker(serverConfig.decisions.budget),
+      spendLimiter: serverConfig.aiSpendLimiter,
       onAICostRecorded: onAICostRecordedAdapter,
       security: buildAISecurityConfig(
         entities.getAllEntities(),
@@ -455,6 +464,13 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
     onCapabilityError: serverConfig.onCapabilityError,
     jobQueue: serverConfig.jobQueue,
   };
+
+  // Refuse to start when a capability demands a guarantee this server cannot give. The
+  // generated routes below run it, so the store is needed here even if @plumbus/api or MCP
+  // have their own.
+  assertTransactionalIdempotency(capabilities.getAll(), serverConfig.idempotencyStore, {
+    transactionalOutbox: config.execution?.transactionalOutbox,
+  });
 
   // Register all capability routes
   registerAllRoutes(app, capabilities.getAll(), routeConfig);

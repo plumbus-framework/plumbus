@@ -418,8 +418,9 @@ await assertCapabilityAllowed(createOrder, orderInput, {
   auth: adminAuth("tenant-1"),
 });
 
-// Test tenant isolation
-await assertTenantIsolation(getOrders, {}, "tenant-1", {
+// Test tenant isolation: compare the two results. `entities` makes the data tenant-aware.
+const { sameTenantResult, crossTenantResult } = await assertTenantIsolation(getOrders, {}, "tenant-1", {
+  entities: [Order],
   data: { Order: [
     { id: "1", tenantId: "tenant-1" },
     { id: "2", tenantId: "tenant-2" },

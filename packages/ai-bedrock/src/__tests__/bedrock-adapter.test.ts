@@ -1,3 +1,5 @@
+import { Readable } from 'node:stream';
+import { BedrockRuntimeClient } from '@aws-sdk/client-bedrock-runtime';
 import { describe, expect, it, vi } from 'vitest';
 import { createBedrockAdapter } from '../bedrock-adapter.js';
 import type { BedrockPricingStore } from '../pricing.js';
@@ -933,5 +935,61 @@ describe('createBedrockAdapter adversarial / edge cases', () => {
     }
     expect(done?.toolCalls?.[0]?.argumentsStatus).toBe('invalid');
     expect(done?.toolCalls?.[0]?.rawArguments).toBe('{not-json');
+  });
+});
+
+describe('retries of the AWS SDK', () => {
+  it('are reported before each one is sent, with the status that failed', async () => {
+    const statuses = [504, 429, 200];
+    let sent = 0;
+    const client = new BedrockRuntimeClient({
+      region: 'us-east-1',
+      credentials: { accessKeyId: 'test', secretAccessKey: 'test' },
+      maxAttempts: 3,
+      requestHandler: {
+        handle: async () => {
+          const statusCode = statuses[sent++] ?? 200;
+          const body = JSON.stringify(
+            statusCode === 200
+              ? {
+                  output: { message: { role: 'assistant', content: [{ text: 'ok' }] } },
+                  stopReason: 'end_turn',
+                  usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+                }
+              : { message: 'busy' },
+          );
+          return {
+            response: {
+              statusCode,
+              headers: { 'content-type': 'application/json' },
+              body: Readable.from([Buffer.from(body)]),
+            },
+          };
+        },
+      } as never,
+    });
+    const adapter = createBedrockAdapter({
+      region: 'us-east-1',
+      pricingStore: mockPricing(),
+      runtimeClient: client,
+      warmPricingOnCreate: false,
+    });
+    expect(adapter.reportsRetries).toBe(true);
+    const reported: [number | undefined, number][] = [];
+    const onRetry = async (status: number | undefined) => {
+      reported.push([status, sent]);
+    };
+    await adapter.complete({ prompt: 'hi', model: 'm', onRetry });
+    expect(reported).toEqual([
+      [504, 1],
+      [429, 2],
+    ]);
+
+    sent = 0;
+    const stop = () => Promise.reject(new Error('no room'));
+    await expect(adapter.complete({ prompt: 'hi', model: 'm', onRetry: stop })).rejects.toThrow(
+      'no room',
+    );
+    expect(sent).toBe(1);
   });
 });

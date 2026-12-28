@@ -1,5 +1,32 @@
 # @plumbus/core changelog
 
+## 0.8.12 — 2026-12-28
+
+Safer retries, hard AI spending limits, lossless schedules and exact decimals. Every new behaviour is opt-in, no migration is required, and stored schedule fingerprints do not change.
+
+### Added
+
+- **Idempotent results commit with the business writes.** When a keyed call runs in a database transaction the store can reach, `createPostgresIdempotencyStore` stores the result in that transaction (HTTP, MCP and `ctx.capabilities.invoke`, nested calls included), so a crash no longer lets a retry run the work twice. A call whose claim was taken over rolls back with `IdempotencyClaimLostError`. `idempotency.commit: 'transactional'` refuses whatever cannot give that guarantee, at definition, startup or call time, and the generated `/api` routes require its key; `ttl: 'never'` keeps results forever. New optional store method `completeInTransaction`; `executeCapability` takes `{ beforeCommit }`. See `docs/core-concepts/idempotency.md`.
+- **Hard AI spending limits.** `createPostgresSpendLimiter` reserves the maximum cost of every billable call before it is sent and settles it with the actual cost, shared by all processes and kept across restarts. Export `aiSpendLimiter` from `app/server.ts` and register `aiSpendEntities`. Provider adapters can report retries (`reportsRetries`, `request.onRetry`) and name their `defaultEmbeddingModel`; one that hides its retries is refused under limits. See `docs/ai/spending-limits.md`.
+- **Lossless schedule catch-up and end dates.** `schedule.catchUpPolicy`, `preserveBacklog` and `until`; `ctx.schedule.scheduledFor` tells a run which tick it stands for (dead-letter replays keep it); `workers.scheduleMaxCatchUp` / `PLUMBUS_SCHEDULE_MAX_CATCH_UP` sets the batch size.
+- **Step writes only while the worker owns the step.** `defineFlow({ fenceWrites: true })`, `requireFlowLease(ctx)` in one capability, or `withFlowLease(ctx, db, work)` for steps that run outside one.
+- **Exact decimals.** `field.decimal({ precision, scale })` is `NUMERIC`, read and written as a string, with exact sums, averages, sorting and paging; `decimalString()` is the matching Zod schema. `field.decimal()` is unchanged.
+- **MCP output schemas.** `buildMcpManifest(registry, { outputSchemas: true })` and `plumbus mcp serve --structured-output`.
+- **Tenant isolation in test data.** `createTestContext({ entities, enforceTenantScope: true })`; `assertTenantIsolation` applies it when `entities` are given and warns about data without them.
+
+### Fixed
+
+- **A module that cannot load is no longer skipped silently.** Each one is reported on stderr with its file, the class of the error and its position, `app/server.ts` included. `PLUMBUS_DISCOVERY_ERROR_DETAILS=true` adds the message. `PLUMBUS_STRICT_DISCOVERY=true` stops `plumbus start`, `dev`, `worker` and `mcp serve` instead.
+- **MCP input schemas publish limits.** `minimum`, `maximum`, `maxLength`, `maxItems` and the others are JSON Schema keywords instead of words in the description. Schemas sent to AI providers are unchanged.
+- **`plumbus migrate generate` against a database in use** left out the framework tables that database already had, so the migration failed on an empty one. They are now created with `IF NOT EXISTS`.
+- **`sweepExpiredIdempotencyKeys` could delete a result that was being stored** when the call had outlived its lease. It now skips rows in use and checks again before deleting.
+- **Schedules that cannot start yet no longer hold back others.** A poll looks past them instead of stopping at the first 50 due rows.
+- **`plumbus create`** writes the version of the CLI that runs it.
+
+### Upgrade
+
+Update `@plumbus/core`, and `@plumbus/mcp` 0.7.5 / `@plumbus/api` 0.3.4 if you use them. Nothing else is required. With hard spending limits, also update `@plumbus/ai-bedrock` to 0.3.2 and the decision adapters to 0.3.1. Regenerated MCP manifests differ by the new limit keywords.
+
 ## 0.8.11 — 2026-12-14
 
 Extended PostgreSQL entity indexes (GIN/GiST/Hash, allowlisted operator classes, structured partial indexes) and declarative full-text search (`searchVectors` + `textSearch`). No required database migration and no breaking changes; legacy plain B-tree/unique indexes and peer ranges are unchanged.

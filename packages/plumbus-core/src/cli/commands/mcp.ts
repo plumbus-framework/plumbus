@@ -19,6 +19,18 @@ export interface McpServeOptions {
   allowedHost?: string[];
   allowedOrigin?: string[];
   maxSessionsPerPrincipal?: string;
+  structuredOutput?: boolean;
+}
+
+/** `--structured-output`, or `PLUMBUS_MCP_STRUCTURED_OUTPUT=true`. */
+export function resolveMcpStructuredOutput(
+  opts: { structuredOutput?: boolean },
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  return (
+    opts.structuredOutput === true ||
+    env.PLUMBUS_MCP_STRUCTURED_OUTPUT?.trim().toLowerCase() === 'true'
+  );
 }
 
 /** HTTP hardening options `plumbus mcp serve --http` forwards to `startHttpServer`. */
@@ -200,6 +212,10 @@ export function registerMcpCommand(program: Command): void {
       '--max-sessions-per-principal <n>',
       'Fair share of stateful HTTP sessions per principal, applied only at capacity (default 32)',
     )
+    .option(
+      '--structured-output',
+      "Publish each tool's outputSchema and return results as structuredContent (or PLUMBUS_MCP_STRUCTURED_OUTPUT=true)",
+    )
     .action(async (opts: McpServeOptions) => {
       const useHttp = opts.http === true;
       const useStdio = opts.stdio === true || !useHttp;
@@ -233,6 +249,7 @@ export function registerMcpCommand(program: Command): void {
         jobQueue: ctx.jobQueue,
         ...(ctx.idempotencyStore ? { idempotencyStore: ctx.idempotencyStore } : {}),
         ...(ctx.mcpServer ? { server: ctx.mcpServer } : {}),
+        ...(resolveMcpStructuredOutput(opts) ? { structuredOutput: true } : {}),
       };
 
       const shutdown = async (): Promise<void> => {

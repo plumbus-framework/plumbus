@@ -34,6 +34,8 @@ interface DefineFlowInput<TInput extends z.ZodTypeAny, TState extends z.ZodTypeA
   trigger?: FlowTrigger;
   schedule?: FlowSchedule;
   retry?: FlowRetryPolicy;
+  /** Commit a step's transaction only while this worker owns the step. Default `false`. */
+  fenceWrites?: boolean;
 }
 
 export function defineFlow<TInput extends z.ZodTypeAny, TState extends z.ZodTypeAny = z.ZodTypeAny>(

@@ -87,6 +87,8 @@ docs/
 ├── browser-extension/         Optional @plumbus/browser-extension scaffolder
 │   ├── README.md
 │   └── usage.md
+├── storage/                   Optional @plumbus/storage package (private, write-once files)
+│   └── README.md
 ├── knowledge-base/            Optional @plumbus/knowledge-base package (scoped providers + registry)
 │   ├── README.md
 │   ├── defining-sources.md
@@ -167,6 +169,8 @@ docs/
 | Generate a React frontend | [UI → Generation](ui/ui-generation.md) |
 | Scaffold a browser extension | [Browser Extension → README](browser-extension/README.md) |
 | Add a chat surface to my app | [Chat → README](chat/README.md) |
+| Store original documents privately and unchanged | [Storage → README](storage/README.md) |
+| Put a hard limit on AI spending | [AI → Spending limits](ai/spending-limits.md) |
 | Add registry-backed knowledge sources | [Knowledge Base → README](knowledge-base/README.md) |
 | Wire a React chat UI | [Chat UI → README](chat-ui/README.md) |
 | Add a realtime voice surface | [Voice → README](voice/README.md) |

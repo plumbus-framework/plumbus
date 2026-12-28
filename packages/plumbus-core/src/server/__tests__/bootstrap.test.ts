@@ -1,3 +1,5 @@
+import { z } from 'zod';
+import { defineCapability } from '../../define/defineCapability.js';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PlumbusConfig } from '../../types/config.js';
 import type { LoggerService } from '../../types/context.js';
@@ -176,6 +178,48 @@ describe('Server Bootstrap', () => {
       expect(server).toHaveProperty('stop');
       expect(typeof server.start).toBe('function');
       expect(typeof server.stop).toBe('function');
+    });
+
+    it('refuses to start without the store a strict capability needs', () => {
+      const strict = () => {
+        const capabilities = new CapabilityRegistry();
+        capabilities.register(
+          defineCapability({
+            name: 'post',
+            domain: 'ledger',
+            kind: 'action',
+            description: 'Post an entry',
+            access: { roles: ['admin'] },
+            idempotency: { mode: 'required', commit: 'transactional' },
+            input: z.object({}),
+            output: z.object({}),
+            effects: { data: [], events: [], external: [], ai: false },
+            handler: async () => ({}),
+          }) as never,
+        );
+        return capabilities;
+      };
+      const idempotencyStore = {
+        claim: vi.fn(),
+        complete: vi.fn(),
+        abort: vi.fn(),
+        completeInTransaction: vi.fn(),
+      };
+      expect(() => createServer(makeServerConfig({ capabilities: strict() }))).toThrow(
+        /ledger\.post/,
+      );
+      expect(() =>
+        createServer(makeServerConfig({ capabilities: strict(), idempotencyStore })),
+      ).not.toThrow();
+      expect(() =>
+        createServer(
+          makeServerConfig({
+            capabilities: strict(),
+            idempotencyStore,
+            config: { ...makeConfig(), execution: { transactionalOutbox: false } },
+          }),
+        ),
+      ).toThrow(/transactionalOutbox/);
     });
 
     it('registers /health endpoint', () => {

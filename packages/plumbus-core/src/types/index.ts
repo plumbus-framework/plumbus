@@ -24,7 +24,7 @@ export type {
   McpExposureConfig,
   McpToolAnnotationHints,
 } from './capability.js';
-export { IdempotencyMode } from './capability.js';
+export { IdempotencyCommit, IdempotencyMode } from './capability.js';
 // ── Config ──
 export type {
   AIProviderConfig,
@@ -120,6 +120,7 @@ export type {
   TimestampFieldDescriptor,
 } from './fields.js';
 // ── Flow ──
+export { ScheduleCatchUpPolicy } from './flow.js';
 export type {
   CapabilityStep,
   ConditionalStep,

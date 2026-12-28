@@ -3,10 +3,10 @@ import { z } from 'zod';
 import { type AuthAdapter, createJwtAdapter } from '../auth/index.js';
 import { loadAppConfig } from '../config/index.js';
 import { createErrorService } from '../errors/index.js';
+import { discoverRuntimeResources } from '../runtime/bootstrap.js';
 import { loadServerExtensions } from '../runtime/load-extensions.js';
 import { buildResourceContext, type ResourceContext } from '../runtime/resource-context.js';
 import type { McpServerIdentityConfig, PlumbusConfig } from '../types/config.js';
-import { discoverResources } from './discover.js';
 import { warn } from './utils.js';
 
 export type McpServeContext = ResourceContext & {
@@ -58,7 +58,7 @@ export async function buildMcpServeContext(): Promise<McpServeContext> {
   const config = await loadAppConfig();
   // Reject unsafe auth configuration before discovery or opening DB/queue connections.
   const authAdapter = await resolveMcpServeAuthAdapter(config);
-  const resources = await discoverResources();
+  const resources = await discoverRuntimeResources();
 
   const extensions = await loadServerExtensions(undefined, resources.decisions);
   const context = await buildResourceContext({

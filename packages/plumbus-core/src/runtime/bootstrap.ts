@@ -14,7 +14,9 @@ import type { DiscoveredResources, DiscoverResourcesOptions } from '../cli/disco
 export type { DiscoverResourcesOptions, StrictDiscoveryDirectory } from '../cli/discover.js';
 import type { EntityDefinition } from '../types/entity.js';
 import type { McpServerIdentityConfig } from '../types/config.js';
+import type { AISpendLimiter } from '../ai/spend/types.js';
 import type { IdempotencyStoreExtension } from './idempotency-store-extension.js';
+import type { AISpendLimiterExtension } from './spend-limiter-extension.js';
 import type { EntityRegistry } from '../data/registry.js';
 import { CapabilityKind } from '../types/enums.js';
 import { executeCapability } from '../execution/capability-executor.js';
@@ -43,12 +45,23 @@ export type RuntimeRole = (typeof RuntimeRole)[keyof typeof RuntimeRole];
 
 export type RuntimeCommand = 'dev' | 'start' | 'worker';
 
-/** Discover app resources from app/ directories. */
+export { STRICT_DISCOVERY_ENV } from './strict-discovery.js';
+import { STRICT_DISCOVERY_DIRECTORIES, STRICT_DISCOVERY_ENV } from './strict-discovery.js';
+
+/**
+ * Discover app resources from app/ directories. A module that fails to import is skipped and
+ * reported on stderr; with `PLUMBUS_STRICT_DISCOVERY=true` (or `strict`) it is an error.
+ */
 export async function discoverRuntimeResources(
   options?: DiscoverResourcesOptions,
 ): Promise<DiscoveredResources> {
   const { discoverResources } = await import('../cli/discover.js');
-  return discoverResources(process.cwd(), options);
+  const strict =
+    options?.strict ??
+    (process.env[STRICT_DISCOVERY_ENV]?.trim().toLowerCase() === 'true'
+      ? STRICT_DISCOVERY_DIRECTORIES
+      : undefined);
+  return discoverResources(process.cwd(), { ...options, ...(strict ? { strict } : {}) });
 }
 
 /**
@@ -147,6 +160,8 @@ export interface BuildWorkerAiServiceOptions {
   onAICostRecorded?: ServerConfig['onAICostRecorded'];
   resolveAiOverrides?: ServerConfig['resolveAiOverrides'];
   enableStrictStructuredOutputs?: ServerConfig['enableStrictStructuredOutputs'];
+  /** Hard AI spending limits; the same limiter the API server uses. */
+  spendLimiter?: AISpendLimiter;
 }
 
 /** Build AI service for worker/flow execution (deduplicated from dev/start). */
@@ -161,6 +176,7 @@ export function buildWorkerAiService(options: BuildWorkerAiServiceOptions): AISe
     onAICostRecorded,
     resolveAiOverrides,
     enableStrictStructuredOutputs,
+    spendLimiter,
   } = options;
 
   const classifiedEntities = [...(entities?.getAllEntities() ?? []), ...(securityEntities ?? [])];
@@ -186,6 +202,7 @@ export function buildWorkerAiService(options: BuildWorkerAiServiceOptions): AISe
       defaultProvider: config.aiProviders.defaultProvider,
       defaultModel: config.aiProviders.defaultModel,
       costTracker,
+      spendLimiter,
       promptRegistry,
       onAICostRecorded: workerOnAICostRecorded,
       enableStrictStructuredOutputs,
@@ -219,6 +236,7 @@ export function buildWorkerAiService(options: BuildWorkerAiServiceOptions): AISe
         decisions,
         security: decisions ? buildAISecurityConfig(classifiedEntities, {}) : undefined,
         costTracker,
+        spendLimiter,
         promptRegistry,
         onAICostRecorded: workerOnAICostRecorded,
         enableStrictStructuredOutputs,
@@ -233,6 +251,7 @@ export function buildWorkerAiService(options: BuildWorkerAiServiceOptions): AISe
       defaultProvider: '',
       decisions,
       costTracker: createCostTracker(decisions.budget),
+      spendLimiter,
       onAICostRecorded: workerOnAICostRecorded,
       security: buildAISecurityConfig(classifiedEntities, {}),
     });
@@ -260,6 +279,11 @@ export type ServerExtensions = Pick<
    */
   idempotencyStore?: IdempotencyStoreExtension;
   /**
+   * `aiSpendLimiter` export of app/server.ts: a limiter, or a factory receiving the app
+   * database (e.g. `(db) => createPostgresSpendLimiter(db, { limits })`).
+   */
+  aiSpendLimiter?: AISpendLimiterExtension;
+  /**
    * `mcpServer` export of app/server.ts: MCP server identity (name, version, title,
    * websiteUrl, icons, instructions) used by `plumbus mcp serve`.
    */
@@ -270,3 +294,7 @@ export {
   type IdempotencyStoreExtension,
   resolveIdempotencyStoreExtension,
 } from './idempotency-store-extension.js';
+export {
+  type AISpendLimiterExtension,
+  resolveAISpendLimiterExtension,
+} from './spend-limiter-extension.js';

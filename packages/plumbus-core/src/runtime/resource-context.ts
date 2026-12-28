@@ -31,6 +31,7 @@ import type { EventQueue } from '../events/queue.js';
 import type { DiscoveredResources } from '../cli/discover.js';
 import type { ServerExtensions } from './bootstrap.js';
 import { resolveIdempotencyStoreExtension } from './idempotency-store-extension.js';
+import { resolveAISpendLimiterExtension } from './spend-limiter-extension.js';
 import type { IdempotencyStore } from '../idempotency/index.js';
 import type { AuthAdapter } from '../auth/index.js';
 export interface ResourceContext {
@@ -102,6 +103,7 @@ export async function buildResourceContext(options: {
       onAICostRecorded: extensions.onAICostRecorded,
       resolveAiOverrides: extensions.resolveAiOverrides,
       enableStrictStructuredOutputs: extensions.enableStrictStructuredOutputs,
+      spendLimiter: resolveAISpendLimiterExtension(extensions.aiSpendLimiter, db),
     });
 
     const requestFlowEngine = options.enableFlows

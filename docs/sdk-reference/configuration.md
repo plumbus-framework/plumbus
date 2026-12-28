@@ -160,6 +160,7 @@ Timing environment variables are `QUEUE_VISIBILITY_TIMEOUT_SEC`, `QUEUE_POLL_INT
 ```typescript
 workers: {
   enableScheduler: true, // PLUMBUS_ENABLE_SCHEDULER=false disables it during cutover
+  scheduleMaxCatchUp: 3, // PLUMBUS_SCHEDULE_MAX_CATCH_UP; runs a catch-up schedule starts per poll
   eventDelivery: {
     retry: { maxAttempts: 3, backoff: "exponential", baseDelayMs: 1000, maxDelayMs: 30000 },
     unrouted: "deadLetter", // default; "acknowledge" is explicit legacy behavior
@@ -600,6 +601,7 @@ interface WorkerPoolConfig {
   eventDelivery?: EventDeliveryOptions;
   outboxPollIntervalMs?: number;      // Default: 1000
   schedulerPollIntervalMs?: number;   // Default: 60000
+  scheduleMaxCatchUp?: number;        // Default: config.workers.scheduleMaxCatchUp, else 3
   flowPollIntervalMs?: number;        // Default: 1000
   enableDispatcher?: boolean;         // Default: true
   enableEventWorker?: boolean;        // Default: true

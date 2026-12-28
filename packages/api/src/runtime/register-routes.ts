@@ -1,4 +1,5 @@
 import {
+  assertTransactionalIdempotency,
   buildAuthenticationRequest,
   capabilityIdempotencyTtlMs,
   createExecutionContext,
@@ -314,6 +315,10 @@ export function registerApiRoutes(
     opts?.rejectActionsOverGet === true,
   );
 
+  assertTransactionalIdempotency(
+    routes.filter((r) => r.idempotency !== undefined).map((r) => r.cap),
+    opts?.idempotencyStore,
+  );
   if (opts?.idempotencyStore === undefined) {
     const idempotentOps = routes
       .filter((r) => r.idempotency !== undefined)
