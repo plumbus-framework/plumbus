@@ -22,6 +22,7 @@ Safer retries, hard AI spending limits, lossless schedules and exact decimals. E
 - **`sweepExpiredIdempotencyKeys` could delete a result that was being stored** when the call had outlived its lease. It now skips rows in use and checks again before deleting.
 - **Schedules that cannot start yet no longer hold back others.** A poll looks past them instead of stopping at the first 50 due rows.
 - **`plumbus create`** writes the version of the CLI that runs it.
+- **Vite 7.3.8** (`^7.3.8`): 7.3.7 let anyone run code through a development server that is exposed to the network (GHSA-p4f5-76q4-ffq7).
 
 ### Upgrade
 
