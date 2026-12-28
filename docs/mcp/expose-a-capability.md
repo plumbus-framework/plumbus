@@ -110,10 +110,25 @@ The access policy also decides what each caller **sees**: `tools/list` and the a
 }
 ```
 
-- `inputSchema` comes from `zodInputToJsonSchema(cap.input)`, which is the structured-output converter `zodToProviderJsonSchema`: an intersection of objects is one object, a tuple is an array of its item schemas with the order and length in the description (not `items: [...]`/`prefixItems`), and unsupported constraints are named in descriptions (see [Strict Structured Outputs](../ai/ai-integration.md#strict-structured-outputs)). Tools with an `idempotency` policy also get the optional `idempotencyKey` argument (see below). The capability's Zod input schema still validates each call.
+- `inputSchema` comes from `zodToMcpInputSchema(cap.input)`, the structured-output converter `zodToProviderJsonSchema` with one difference: limits such as `minimum`, `maximum` and `maxItems` stay JSON Schema keywords (core 0.9.0-beta.35+; earlier releases only described them in words). An intersection of objects is one object, and a tuple is an array of its item schemas with the order and length in the description (not `items: [...]`/`prefixItems`); see [Strict Structured Outputs](../ai/ai-integration.md#strict-structured-outputs). Tools with an `idempotency` policy also get the optional `idempotencyKey` argument (see below). The capability's Zod input schema still validates each call.
 - `readOnlyHint` is `true` when `kind === 'query'`; explicit `mcp.annotations` win (see [Titles and annotations](#titles-and-annotations)).
+- `outputSchema` describes the result: see [Structured results](#structured-results). `buildMcpManifest` and `plumbus generate` add it only when asked for (`outputSchemas: true`).
 - `title` and `canonicalName` appear only when `mcp.title` / `mcp.name` are set.
 - `agentTags` appear in the manifest and skill files, not in the MCP SDK `ListTools` payload (unless folded into description).
+
+## Structured results
+
+A result is JSON text and, next to it, `structuredContent`. The server publishes each tool's `outputSchema`, made from the capability's `output` (mcp 0.8.0-beta.9+, core 0.9.0-beta.35+). To send only the text, as earlier releases did:
+
+```typescript
+createMcpServer({ ...config, structuredOutput: false });
+```
+
+or `plumbus mcp serve --no-structured-output` (`PLUMBUS_MCP_STRUCTURED_OUTPUT=false`).
+
+Clients that know the schema validate every result against it and refuse one that does not match. To avoid false refusals the schema leaves out what validators judge differently from Zod: `format`, `pattern`, `multipleOf`, `minLength`, and `additionalProperties: false`. A value with no fixed JSON form (a `transform`, `.catch()` or `z.custom()`) is left open and optional.
+
+MCP allows only objects here. A tool whose output is an array or a plain value keeps its text result, and a `job` publishes no schema because it can answer with its task.
 
 ## Idempotent tools (safe retries)
 
@@ -135,7 +150,7 @@ defineCapability({
 1. `params._meta["dev.plumbus/idempotency-key"]` on the `tools/call` request — for clients that can set `_meta`.
 2. An optional `idempotencyKey` string argument. Most agent hosts don't let the model set `_meta`, so the server injects this argument into the `inputSchema` of every tool whose capability has a policy. Its description tells the model to generate a unique value per logical operation and send the same value again when retrying that operation.
 
-The argument is removed before Zod validation and before hashing, so it never reaches the handler and strict input schemas still accept the call. If both are sent, `_meta` wins and the argument is ignored. Keys are never derived from the input — two identical calls without a key are two operations.
+The argument is removed before Zod validation and before hashing, so it never reaches the handler and strict input schemas still accept the call. If both are sent, `_meta` wins and the argument is ignored; a capability with `idempotency.commit: 'transactional'` refuses the call when they differ ([why](../core-concepts/idempotency.md#stored-with-the-business-writes)). Keys are never derived from the input — two identical calls without a key are two operations.
 
 **Results:**
 

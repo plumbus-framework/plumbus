@@ -1,4 +1,5 @@
 import type { EntityDefinition, EntityIndexDefinition, EntityRetention } from '../types/entity.js';
+import { exactDecimalFields, normalizeDecimal } from '../fields/exact-decimal.js';
 import type { FieldDescriptor } from '../types/fields.js';
 import { deepFreeze } from '../types/deep-freeze.js';
 import { throwDefineValidationError } from './validation-error.js';
@@ -35,6 +36,22 @@ export function defineEntity(config: DefineEntityInput): EntityDefinition {
     throwDefineValidationError(`Entity "${config.name}": audit must be 'none' when given`, {
       field: 'audit',
     });
+  }
+
+  for (const [name, size] of exactDecimalFields(config.fields)) {
+    const { options } = config.fields[name] as FieldDescriptor;
+    if (options.encrypted) {
+      throwDefineValidationError(
+        `Entity "${config.name}": exact decimal field "${name}" cannot be encrypted`,
+        { field: `fields.${name}` },
+      );
+    }
+    if (options.default != null && normalizeDecimal(options.default, size) === undefined) {
+      throwDefineValidationError(
+        `Entity "${config.name}": the default of "${name}" must be a string that fits NUMERIC(${size.precision},${size.scale})`,
+        { field: `fields.${name}` },
+      );
+    }
   }
 
   return deepFreeze({ ...config });

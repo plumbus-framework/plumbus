@@ -35,7 +35,7 @@ describe('packages integrated into the core 0.9 family', () => {
     for (const command of publishCommands) {
       expect(command).toContain('--tag "$DIST_TAG"');
     }
-    for (const name of ['ai-decision-openai', 'payments', 'payments-stripe']) {
+    for (const name of ['ai-decision-openai', 'payments', 'payments-stripe', 'storage']) {
       expect(workflow).toContain(`working-directory: packages/${name}\n`);
     }
   });

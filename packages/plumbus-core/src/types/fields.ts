@@ -44,6 +44,13 @@ export interface NumberFieldDescriptor {
 export interface DecimalFieldDescriptor {
   type: 'decimal';
   options: BaseFieldOptions;
+  /**
+   * Set together with `scale` for an exact `NUMERIC(precision, scale)` column, read and written
+   * as a string. Without them the field is a floating-point `double precision` number.
+   */
+  precision?: number;
+  /** Digits after the decimal point. */
+  scale?: number;
 }
 
 export interface BooleanFieldDescriptor {

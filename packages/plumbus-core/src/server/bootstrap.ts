@@ -1,3 +1,4 @@
+import type { AISpendLimiter } from '../ai/spend/types.js';
 import type { DecisionRuntimeConfig } from '@plumbus/ai-decision/types';
 import type { IdempotencyStore as ApiIdempotencyStore } from '../api/idempotency.js';
 import type { ProcessErrorClassifier, ProcessErrorHook } from '../runtime/process-errors.js';
@@ -54,6 +55,7 @@ import { createFlowEngine, type FlowSpineDispatchConfig } from '../flows/engine.
 import { createFlowService } from '../flows/flow-service.js';
 import type { FlowRegistry } from '../flows/registry.js';
 import {
+  assertTransactionalIdempotency,
   type IdempotencyStore as CoreIdempotencyStore,
   isInMemoryIdempotencyStore,
 } from '../idempotency/index.js';
@@ -145,6 +147,11 @@ export interface ServerConfig {
    * `{cwd}/.plumbus/governed-artifacts` is opened when that directory exists.
    */
   artifactsDirectory?: string;
+  /**
+   * Hard AI spending limits for every call through `ctx.ai`, e.g.
+   * `createPostgresSpendLimiter(db, { limits })`. Give the workers the same one.
+   */
+  aiSpendLimiter?: AISpendLimiter;
   /** Optional custom logger */
   logger?: LoggerService;
   /** Fastify listen host (default: "0.0.0.0") */
@@ -562,6 +569,7 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
       defaultProvider: config.aiProviders.defaultProvider,
       defaultModel: config.aiProviders.defaultModel,
       costTracker,
+      spendLimiter: serverConfig.aiSpendLimiter,
       promptRegistry: serverConfig.promptRegistry,
       promptOverrides: config.aiProviders.promptOverrides
         ? { ...config.aiProviders.promptOverrides }
@@ -607,6 +615,7 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
           ? buildAISecurityConfig(entities.getAllEntities(), {})
           : undefined,
         costTracker,
+        spendLimiter: serverConfig.aiSpendLimiter,
         promptRegistry: serverConfig.promptRegistry,
         onAICostRecorded: onAICostRecordedAdapter,
         providerConcurrency: serverConfig.aiProviderConcurrency,
@@ -625,6 +634,7 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
       defaultProvider: '',
       decisions: serverConfig.decisions,
       costTracker: createCostTracker(serverConfig.decisions.budget),
+      spendLimiter: serverConfig.aiSpendLimiter,
       onAICostRecorded: onAICostRecordedAdapter,
       security: buildAISecurityConfig(
         entities.getAllEntities(),
@@ -839,6 +849,15 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
     ...(serverConfig.rejectActionsOverGet === true ? { rejectActionsOverGet: true } : {}),
   };
 
+  // Refuse to start when a capability demands a guarantee this server cannot give. The
+  // generated routes below run it, so the store is needed here even if @plumbus/api or MCP
+  // have their own.
+  assertTransactionalIdempotency(
+    capabilities.getAll(),
+    serverConfig.idempotencyStore as CoreIdempotencyStore | undefined,
+    { transactionalOutbox: config.execution?.transactionalOutbox },
+  );
+
   // A process-local store forgets keys on restart and never sees a retry that reaches another
   // copy: fine for development, wrong for any deployment that runs (or replaces) copies.
   if (
@@ -853,7 +872,6 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
       'Idempotency-Key records are kept in process memory: a retry that reaches another process, or arrives after a restart, runs the request again. Supply a database store (createDatabaseIdempotencyStore, `export const idempotencyStore` in app/server.ts).',
     );
   }
-
   // Register all capability routes
   registerAllRoutes(app, capabilities.getAll(), routeConfig);
 

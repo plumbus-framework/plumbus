@@ -365,10 +365,44 @@ User-scoped data in scheduled steps still respects tenant rules on `ctx.data`; t
 - Inspect schedules: `plumbus flow schedule list` (or `--json`). Merges app definitions with `flow_schedules` run state.
 - Default poll interval: `schedulerPollIntervalMs` = 60_000 (1 minute). Tune in worker config — see [configuration](../sdk-reference/configuration.md#worker-pool-configuration).
 - New schedules default to `firstRun: 'immediate'`: the first run is due on the next poll. Set `firstRun: 'next'` to wait for the first cron boundary, as in the example above.
-- Default overlap is `allow`; `overlap: 'skip'` records a skipped tick while a previous scheduled execution is created, running, or waiting. An expired lease is still recoverable work. Overdue ticks coalesce into one run before computing the next future occurrence.
+- Default overlap is `allow`; `overlap: 'skip'` records a skipped tick while a previous scheduled execution is created, running, or waiting. An expired lease is still recoverable work. Overdue ticks coalesce into one run before computing the next future occurrence, unless the schedule [catches up](#missed-runs-and-end-dates).
 - Tick creation, execution creation, and schedule advancement share one database transaction. Queue notifications are recoverable hints. Operator-disabled schedules stay disabled during reconciliation, and removals retain tombstones and history.
 - Verify the scheduler is active: `plumbus worker status` reports a `scheduler` component when scheduled flows are registered.
 - Split deployments (API-only + worker-only) need Redis for durable queues when running multiple replicas — see [upgrading-workers](../upgrading-workers.md).
+
+### Missed runs and end dates
+
+Core 0.9.0-beta.35+. By default one run stands for everything missed while no scheduler was running. Work that covers a period ("collect Tuesday's filings") needs every run:
+
+```typescript
+schedule: {
+  cron: "0 6 * * *",
+  timezone: "Europe/Berlin",
+  catchUpPolicy: "catch-up",
+  preserveBacklog: true,
+  until: "2027-12-31T23:59:59+01:00",
+}
+```
+
+| Option | Effect |
+|---|---|
+| `catchUpPolicy: "skip"` (default) | One run for all missed ticks. |
+| `catchUpPolicy: "catch-up"` | One run per missed tick, at most `maxCatchUp` (default 3) per poll. The rest is **dropped**. |
+| `preserveBacklog: true` | With `catch-up`: nothing is dropped. `maxCatchUp` becomes the batch size, and the next missed tick stays due for the following poll. With `overlap: "skip"` the runs start one at a time, each after the previous one ended. |
+| `until` | Last moment, inclusive, a tick may be scheduled for; the schedule then finishes. A `Date`, or an ISO date-time with an offset. |
+
+Set the batch size with `workers.scheduleMaxCatchUp` or `PLUMBUS_SCHEDULE_MAX_CATCH_UP`.
+
+**Which period does this run cover?** Read `ctx.schedule?.scheduledFor`, the time the run was due, not the current time:
+
+```typescript
+handler: async (ctx) => {
+  const day = ctx.schedule?.scheduledFor ?? ctx.time.now();
+  // …
+}
+```
+
+**Deployments.** A backlog survives a reconciliation that keeps `cron` and `timezone`. Changing either supersedes the backlog; each superseded tick is recorded with the outcome `skipped_configuration_change`. Schedules that use none of these options keep their stored fingerprint, so upgrading needs no reconciliation.
 
 ## Retry Policy
 
@@ -400,6 +434,28 @@ Plumbus uses fenced database transitions for horizontal scale. Execution and ext
 **Cancel from another process (core 0.9.0-beta.33).** `ctx.flows.cancel()` on an API server commits at once, but the step runs in a worker. Between heartbeats the step reads its own execution's status and claim every `flowCancelCheckIntervalMs` (default 5000; `0` leaves it to the heartbeat) and aborts `ctx.signal`, with `FlowCancelledError` when it was cancelled and `LeaseLostError` when another worker took it over. AI calls made through `ctx.ai` get that signal by default; pass `ctx.signal` to other slow work yourself.
 
 **Manual heartbeat.** Long-running step handlers that span multiple lease intervals can call `ctx.flows.heartbeat()` to extend the lease explicitly. Outside of flow execution it's a no-op, so helper code that calls it stays portable.
+
+**Writing only while you own the step (core 0.9.0-beta.35+).** A worker can stall past its lease, wake up after another worker took over, and still commit its old result: the engine fences its own writes, not your handler's. `ctx.flows.heartbeat()` does not prevent it, because the lease can be lost between the check and the commit. Let the framework check at the only moment that counts, as the last statement before the commit:
+
+```typescript
+defineFlow({ name: "collectFilings", fenceWrites: true, /* … */ });
+```
+
+This covers every step whose capability runs in a transaction (an `action` without AI or external effects), nested calls included. If the step has passed to another worker or was cancelled, everything the transaction wrote rolls back with `LeaseLostError`. Such a step is refused when it has no database transaction to check (`execution.transactionalOutbox: false`, or an app's own transaction runner that provides no `db`).
+
+To ask for it in one capability instead, call `requireFlowLease(ctx)` anywhere in its handler. It only marks the transaction; nothing is locked while the handler runs. Outside a flow step it does nothing.
+
+A step that runs outside a transaction (AI or external effects) saves its result with `withFlowLease`, which opens one on the app's database and commits it only while the step is still yours:
+
+```typescript
+import { withFlowLease } from "@plumbus/core";
+
+const answer = await ctx.ai.generate({ /* … */ });
+await withFlowLease(ctx, db, async (tx) => {
+  await tx.insert(answers).values({ answer });
+});
+```
+ Steps without a transaction are not covered by `fenceWrites`.
 
 **`LeaseLostError`.** Thrown from `runNext` (and from `ctx.flows.heartbeat()`) when the lease has moved to another worker. If you handle it, do not write to the execution or emit events — the current lease holder is authoritative and will own the commit. In practice, workers bubble this error up to the poll loop and move on to the next row.
 

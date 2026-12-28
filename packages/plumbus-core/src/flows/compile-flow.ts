@@ -139,7 +139,12 @@ export function compileFlowDefinition(
   };
   if (flow.description) unsigned.description = flow.description;
   if (flow.trigger) unsigned.trigger = flow.trigger;
-  if (flow.schedule) unsigned.schedule = flow.schedule;
+  if (flow.schedule) {
+    const { until } = flow.schedule;
+    // The signed definition is JSON: a `Date` is written as text, so that it survives the trip.
+    unsigned.schedule =
+      until instanceof Date ? { ...flow.schedule, until: until.toISOString() } : flow.schedule;
+  }
   if (flow.retry) unsigned.retry = flow.retry;
 
   return {

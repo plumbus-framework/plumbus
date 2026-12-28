@@ -20,6 +20,18 @@ export interface McpServeOptions {
   allowedOrigin?: string[];
   maxSessionsPerPrincipal?: string;
   filterAnonymousDiscovery?: boolean;
+  structuredOutput?: boolean;
+}
+
+/** On, unless `--no-structured-output` or `PLUMBUS_MCP_STRUCTURED_OUTPUT=false`. */
+export function resolveMcpStructuredOutput(
+  opts: { structuredOutput?: boolean },
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  return (
+    opts.structuredOutput !== false &&
+    env.PLUMBUS_MCP_STRUCTURED_OUTPUT?.trim().toLowerCase() !== 'false'
+  );
 }
 
 /**
@@ -269,6 +281,10 @@ export function registerMcpCommand(program: Command): void {
       '--filter-anonymous-discovery',
       'Anonymous discovery lists only the tools an anonymous caller may invoke (or set PLUMBUS_MCP_FILTER_ANONYMOUS_DISCOVERY=true)',
     )
+    .option(
+      '--no-structured-output',
+      "Do not publish tools' outputSchema or return structuredContent (or PLUMBUS_MCP_STRUCTURED_OUTPUT=false)",
+    )
     .action(async (opts: McpServeOptions) => {
       const useHttp = opts.http === true;
       const useStdio = opts.stdio === true || !useHttp;
@@ -311,6 +327,7 @@ export function registerMcpCommand(program: Command): void {
         jobQueue: ctx.jobQueue,
         ...(ctx.idempotencyStore ? { idempotencyStore: ctx.idempotencyStore } : {}),
         ...(ctx.mcpServer ? { server: ctx.mcpServer } : {}),
+        structuredOutput: resolveMcpStructuredOutput(opts),
       };
 
       const shutdown = async (): Promise<void> => {

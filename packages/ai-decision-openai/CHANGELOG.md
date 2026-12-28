@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0-beta.2 — 2026-12-28 — retries reported
+
+Peer ranges unchanged. No migration.
+
+- Reports retries, so it can be used with the hard AI spending limits of core 0.9.0-beta.35.
+
 ## 0.4.0-beta.1 — 2026-10-26
 
 - **zod 4.** `inputRates` uses `@plumbus/ai-decision`'s `narrow` and a keyed `z.record`. Core peer `>=0.9.0-beta.6 <0.10.0`.

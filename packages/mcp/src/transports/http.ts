@@ -867,7 +867,9 @@ export async function registerMcpOnFastify(
         warnedAnonymousDiscovery = true;
         warnAnonymousDiscovery();
       }
-      manifest = buildMcpManifest(config.registry);
+      manifest = buildMcpManifest(config.registry, {
+        outputSchemas: config.structuredOutput !== false,
+      });
     }
     await reply.send({ manifest, auth: authHints });
   });

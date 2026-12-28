@@ -119,7 +119,11 @@ describe('Bedrock request timeouts', () => {
     for await (const event of adapter.stream({ prompt: 'hi', timeout: 100 })) events.push(event);
     expect(events).toEqual([
       { type: 'content_delta', delta: 'Hel' },
-      { type: 'error', error: 'Bedrock request timed out after 100 ms' },
+      {
+        type: 'error',
+        error: 'Bedrock request timed out after 100 ms',
+        cause: expect.any(Error),
+      },
     ]);
   });
 
@@ -137,7 +141,7 @@ describe('Bedrock request timeouts', () => {
     }
     expect(events).toEqual([
       { type: 'content_delta', delta: 'Hel' },
-      { type: 'error', error: 'Premature close' },
+      { type: 'error', error: 'Premature close', cause: expect.any(Error) },
     ]);
   });
 
@@ -145,7 +149,13 @@ describe('Bedrock request timeouts', () => {
     const adapter = adapterWith(slowSend(60_000, { stream: [] }));
     const events = [];
     for await (const event of adapter.stream({ prompt: 'hi', timeout: 100 })) events.push(event);
-    expect(events).toEqual([{ type: 'error', error: 'Bedrock request timed out after 100 ms' }]);
+    expect(events).toEqual([
+      {
+        type: 'error',
+        error: 'Bedrock request timed out after 100 ms',
+        cause: expect.any(Error),
+      },
+    ]);
   });
 
   const embedAnswer = {

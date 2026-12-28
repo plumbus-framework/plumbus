@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   type DriftReport,
   extractCreateTableNames,
+  extractUnconditionalCreateTableNames,
   FRAMEWORK_TABLE_NAMES,
   formatDriftReport,
 } from '../drift-inspector.js';
@@ -35,6 +36,14 @@ describe('FRAMEWORK_TABLE_NAMES', () => {
     expect(FRAMEWORK_TABLE_NAMES).toContain('approval_request');
     expect(FRAMEWORK_TABLE_NAMES).toContain('approval_decision');
     expect(FRAMEWORK_TABLE_NAMES).toContain('request_idempotency');
+  });
+});
+
+describe('extractUnconditionalCreateTableNames', () => {
+  it('ignores CREATE TABLE IF NOT EXISTS, which cannot conflict', () => {
+    const sql =
+      'CREATE TABLE IF NOT EXISTS "event_outbox" (id uuid);\nCREATE TABLE "documents" (id uuid);';
+    expect(extractUnconditionalCreateTableNames(sql)).toEqual(['documents']);
   });
 });
 

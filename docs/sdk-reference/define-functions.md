@@ -72,7 +72,7 @@ const getUser = defineCapability({
 | `audit` | `AuditConfig` | No | Audit trail configuration |
 | `explanation` | `ExplanationConfig` | No | Explainability settings |
 | `trigger` | `EventHandlerTrigger` | No | **Only `kind: "eventHandler"`** — `{ event: string, versionConstraint?: string }` for auto-registration at worker startup (0.5+) |
-| `idempotency` | `{ mode: 'required' \| 'optional'; ttl?: string }` | No | **Only `kind: "action"` / `"job"`** — safe-retry policy honored by HTTP, MCP and `ctx.capabilities.invoke`. See [Idempotency](#idempotency) |
+| `idempotency` | `{ mode: 'required' \| 'optional'; ttl?: string; commit?: 'best-effort' \| 'transactional' }` | No | **Only `kind: "action"` / `"job"`** — safe-retry policy honored by HTTP, MCP and `ctx.capabilities.invoke`. See [Idempotency](#idempotency) |
 | `transactional` | `boolean` | No | When `false`, opts this capability out of the transactional outbox (default: `true` for `action` / `eventHandler`, auto-excluded for `job`, `effects.ai: true`, and non-empty `effects.external`) |
 | `riskTier` | `"analytical" \| "limited-reversible" \| "consequential" \| "prohibited"` | No | Action-risk tier. Only `consequential` requires a bound, unexpired approval before the handler runs; `prohibited` never runs and cannot be exposed. Omitted: no gate. See [approvals](../core-concepts/approvals.md). |
 | `handler` | `(ctx, input) => Promise<output>` | Yes | Business logic implementation |
@@ -267,7 +267,8 @@ const onboarding = defineFlow({
 | `state` | `z.ZodTypeAny` | No | Zod schema for flow state |
 | `steps` | `FlowStep[]` | Yes | Ordered step definitions |
 | `trigger` | `FlowTrigger` | No | What initiates the flow |
-| `schedule` | `FlowSchedule` | No | `cron`, optional IANA `timezone`, `firstRun: 'immediate' \| 'next'`, `overlap: 'allow' \| 'skip'` |
+| `schedule` | `FlowSchedule` | No | `cron`, optional IANA `timezone`, `firstRun: 'immediate' \| 'next'`, `overlap: 'allow' \| 'skip'`, `catchUpPolicy: 'skip' \| 'catch-up'`, `preserveBacklog`, `until` ([missed runs](../core-concepts/flows.md#missed-runs-and-end-dates)) |
+| `fenceWrites` | `boolean` | No | Commit a step's transaction only while the worker still owns the step ([leasing](../core-concepts/flows.md#multi-worker-safety--leasing)). Default `false` |
 | `retry` | `FlowRetryPolicy` | No | `maxAttempts` total calls per step activation, `backoff`, `baseDelayMs`, `maxDelayMs`; legacy `attempts` counts retries |
 | `version` | `string` | No | Authoring version used by `compileFlowDefinition` (default `"1"`) |
 
@@ -439,6 +440,7 @@ field.bigint({ required: true })                    // 64-bit integer (money in 
 field.boolean({ default: true })                    // Boolean with default
 field.timestamp({ default: "now" })                 // Date/time
 field.json({ nullable: true })                      // Arbitrary JSON
+field.decimal({ precision: 18, scale: 2 })          // Exact NUMERIC(18,2), a string: prices, rates
 field.decimal()                                     // Floating point — not for money
 field.enum(["a", "b", "c"])                         // Constrained values (positional)
 field.relation({ entity: "User", type: "many-to-one" }) // Foreign key

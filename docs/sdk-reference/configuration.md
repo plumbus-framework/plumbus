@@ -230,6 +230,7 @@ workers: {
   outboxIdleBackoffMaxMs: 0, // PLUMBUS_OUTBOX_IDLE_BACKOFF_MAX_MS; 0 = every tenant plane every poll
   flowPollIntervalMs: 1000, // PLUMBUS_FLOW_POLL_INTERVAL_MS (≥ 30000 with durable queues)
   schedulerPollIntervalMs: 60000, // PLUMBUS_SCHEDULER_POLL_INTERVAL_MS
+  scheduleMaxCatchUp: 3, // PLUMBUS_SCHEDULE_MAX_CATCH_UP; runs a catch-up schedule starts per poll
   eventDelivery: {
     retry: { maxAttempts: 3, backoff: "exponential", baseDelayMs: 1000, maxDelayMs: 30000 },
     unrouted: "deadLetter", // default; "acknowledge" is explicit legacy behavior
@@ -772,6 +773,7 @@ interface WorkerPoolConfig {
   outboxPollIntervalMs?: number;      // Default: config.workers.outboxPollIntervalMs, else 1000
   outboxIdleBackoffMaxMs?: number;    // Default: config.workers.outboxIdleBackoffMaxMs, else 0 (off)
   schedulerPollIntervalMs?: number;   // Default: config.workers.schedulerPollIntervalMs, else 60000
+  scheduleMaxCatchUp?: number;        // Default: config.workers.scheduleMaxCatchUp, else 3
   flowPollIntervalMs?: number;        // Default: config.workers.flowPollIntervalMs, else 1000
   enableDispatcher?: boolean;         // Default: true
   enableEventWorker?: boolean;        // Default: true

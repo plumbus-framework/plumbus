@@ -81,6 +81,13 @@ export function loadEnvironmentConfig(
 // ── Workers Config ──
 
 /** `workers` from env, present only when one of its variables is set. */
+const MAX_CATCH_UP_RULE: EnvNumberRule = {
+  pattern: /^\d+$/,
+  min: 1,
+  max: 1_000_000,
+  expected: 'a whole number of at least 1',
+};
+
 function loadWorkersConfig(env: Record<string, string | undefined>): {
   workers?: WorkersConfig;
 } {
@@ -100,6 +107,8 @@ function loadWorkersConfig(env: Record<string, string | undefined>): {
     const value = readEnvNumber(env, variable, rule);
     if (value !== undefined) workers[key] = value;
   }
+  const maxCatchUp = readEnvNumber(env, 'PLUMBUS_SCHEDULE_MAX_CATCH_UP', MAX_CATCH_UP_RULE);
+  if (maxCatchUp !== undefined) workers.scheduleMaxCatchUp = maxCatchUp;
   const historyLimit = readEnvNumber(
     env,
     'PLUMBUS_FLOW_STEP_HISTORY_LIMIT',

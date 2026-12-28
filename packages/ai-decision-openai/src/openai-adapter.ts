@@ -163,6 +163,7 @@ export function createOpenAIDecisionAdapter(
   return {
     name: Provider,
     rounding: Rounding,
+    reportsRetries: true,
     async decide(request) {
       const input = validateDecisionRequest(request, Provider);
       const start = performance.now();

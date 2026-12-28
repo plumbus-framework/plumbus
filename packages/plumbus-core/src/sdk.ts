@@ -205,7 +205,6 @@ export {
   createRequestIdempotencyTable,
   executeIdempotently,
   hashPayload,
-  IdempotencyClaimLostError,
   isApiExposed,
   LOCALE_COOKIE_NAME,
   MAX_PAYLOAD_DEPTH,
@@ -419,6 +418,7 @@ export {
   FlowStepAbandonedError,
   GovernedAiBlockedError,
   IdempotencyAbortedError,
+  IdempotencyClaimLostError,
   IdempotencyConfigError,
   IdempotencyConflictError,
   IdempotencyInProgressError,
@@ -509,8 +509,11 @@ export type {
   InMemoryIdempotencyStoreOptions,
   PostgresIdempotencyStoreOptions,
 } from './idempotency/index.js';
+// ── Hard AI spending limits ──
+export * from './ai/spend/index.js';
 // ── Idempotency (safe retries on every transport) ──
 export {
+  assertTransactionalIdempotency,
   buildIdempotencyStoreKey,
   canonicalIdempotencyJson,
   createInMemoryIdempotencyStore,
@@ -533,6 +536,7 @@ export {
   isAnonymousIdempotencyPrincipal,
   isInMemoryIdempotencyStore,
   parseIdempotencyTtl,
+  requiresTransactionalIdempotency,
   principalsMatch,
   sweepExpiredIdempotencyKeys,
 } from './idempotency/index.js';
@@ -550,7 +554,12 @@ export type {
 // ── Explanation ──
 export { createExplanationTracker } from './explanation/index.js';
 // ── Field Constructors ──
-export { field } from './fields/index.js';
+export {
+  type DecimalFieldOptions,
+  type DecimalSize,
+  decimalString,
+  field,
+} from './fields/index.js';
 export type {
   AuthorizeFlowAccess,
   FlowAccessOperation,
@@ -566,6 +575,7 @@ export type {
   PruneFrameworkTablesOptions,
   PublishCompiledFlowOptions,
   ReconcileSchedulesOptions,
+  MissedSchedulePlan,
   SchedulerConfig,
   StepExecutorDeps,
   StepHistoryEntry,
@@ -586,6 +596,8 @@ export {
   computeRetryDelay,
   createExecutionBudgetLedger,
   createFlowEngine,
+  requireFlowLease,
+  withFlowLease,
   createFlowScheduler,
   createFlowService,
   createFlowTriggerHandler,

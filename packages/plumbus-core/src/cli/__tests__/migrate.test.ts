@@ -99,7 +99,7 @@ vi.mock('../../data/drift-inspector.js', () => ({
     tables: [],
   })),
   formatDriftReport: vi.fn(() => ['No drift detected']),
-  extractCreateTableNames: vi.fn(() => []),
+  extractUnconditionalCreateTableNames: vi.fn(() => []),
 }));
 
 vi.mock('drizzle-kit/api', () => ({
@@ -117,7 +117,7 @@ vi.mock('drizzle-kit/api', () => ({
 }));
 
 vi.mock('drizzle-orm/postgres-js', () => ({
-  drizzle: vi.fn(() => ({})),
+  drizzle: vi.fn(() => ({ execute: vi.fn(async () => []) })),
 }));
 
 vi.mock('postgres', () => ({
@@ -134,7 +134,7 @@ import { Command } from 'commander';
 import { generateDrizzleJson, generateMigration, pushSchema } from 'drizzle-kit/api';
 import postgres from 'postgres';
 import {
-  extractCreateTableNames,
+  extractUnconditionalCreateTableNames,
   getExistingFrameworkTables,
   inspectFrameworkDrift,
 } from '../../data/drift-inspector.js';
@@ -342,7 +342,7 @@ describe('plumbus migrate', () => {
         },
       ]);
       vi.mocked(getExistingFrameworkTables).mockResolvedValueOnce(['event_outbox']);
-      vi.mocked(extractCreateTableNames).mockReturnValueOnce(['event_outbox']);
+      vi.mocked(extractUnconditionalCreateTableNames).mockReturnValueOnce(['event_outbox']);
 
       const program = createTestProgram();
       await program.parseAsync(['node', 'plumbus', 'migrate', 'apply', '--json']);

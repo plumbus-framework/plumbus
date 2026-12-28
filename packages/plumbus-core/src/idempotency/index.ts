@@ -36,6 +36,11 @@ export {
   isInMemoryIdempotencyStore,
   type InMemoryIdempotencyStoreOptions,
 } from './in-memory-store.js';
+export {
+  assertTransactionalIdempotency,
+  requiresTransactionalIdempotency,
+  transactionalStoreProblem,
+} from './transactional.js';
 export { idempotencyEntity, idempotencyKeysTable } from './entity.js';
 export {
   createPostgresIdempotencyStore,
@@ -49,6 +54,7 @@ export {
 } from './postgres-store.js';
 export {
   IdempotencyAbortedError,
+  IdempotencyClaimLostError,
   IdempotencyConfigError,
   IdempotencyConflictError,
   IdempotencyInProgressError,

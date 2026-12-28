@@ -90,6 +90,11 @@ export interface IdempotencyCompleteOptions
     IdempotencyAbortOptions {
   /** Correlation ID of the call that produced the result; replays audit under it. */
   correlationId?: string;
+  /**
+   * `completeInTransaction` already stored this result and its transaction committed. The
+   * store has nothing left to write and only gives up what it holds for the claim.
+   */
+  completedInTransaction?: boolean;
 }
 
 /** Storage contract shared by HTTP (`@plumbus/api`), MCP and in-process idempotent calls. */
@@ -122,18 +127,22 @@ export interface IdempotencyStore {
   renewLease?(key: string, options?: IdempotencyStoreOptions): Promise<boolean>;
   complete(key: string, result: unknown, options?: IdempotencyCompleteOptions): Promise<void>;
   /**
-   * Record the completion inside the capability's business transaction (`tx`, on
-   * `options.database`), so the business effect and the completion commit together or not at
-   * all. Throws when the claim was taken over by another request, which rolls the business
-   * transaction back. Resolves `false` when it cannot write there (the key is kept on another
-   * database): the caller then writes the completion after the capability returned
-   * (`complete`). Optional: without it the completion is always written that way.
+   * Optional: store the result through the call's open business transaction (`tx`, on
+   * `options.database` when the caller gave one), so the writes and the stored result commit
+   * or roll back together.
+   *
+   * Resolves `false`, having written nothing, when it cannot use this transaction or keep this
+   * result (the key is kept on another database, the result is too large): the caller then
+   * uses `complete` after the commit. Anything else means stored. Throws
+   * `IdempotencyClaimLostError` when another caller took the claim over, which rolls the
+   * transaction back. After storing, the caller still ends the claim: `complete` with
+   * `completedInTransaction` once committed, or `abort` after a rollback.
    */
   completeInTransaction?(
     tx: PostgresJsDatabase,
     key: string,
     result: unknown,
-    options?: IdempotencyStoreOptions,
+    options?: IdempotencyCompleteOptions,
     // biome-ignore lint/suspicious/noConfusingVoidType: stores written before `false` existed resolve void, and must still satisfy this.
   ): Promise<void | boolean>;
   abort(key: string, options?: IdempotencyAbortOptions): Promise<void>;
@@ -143,7 +152,7 @@ export interface IdempotencyStore {
    * Optional. `executeIdempotently` calls it once after every claim that returned
    * `{ status: 'new' }`.
    */
-  release?(key: string, options?: IdempotencyStoreOptions): void;
+  release?(key: string, options?: IdempotencyAbortOptions): void;
 }
 
 const TTL_MULTIPLIERS: Record<string, number> = {
@@ -153,8 +162,12 @@ const TTL_MULTIPLIERS: Record<string, number> = {
   d: 86_400_000,
 };
 
-/** Parse idempotency TTL strings such as `24h`, `30m`, `45s` or `7d` into milliseconds. */
+/**
+ * Parse idempotency TTL strings such as `24h`, `30m`, `45s` or `7d` into milliseconds;
+ * `never` is `Infinity`.
+ */
 export function parseIdempotencyTtl(ttl: string): number | undefined {
+  if (ttl.trim() === 'never') return Number.POSITIVE_INFINITY;
   const match = /^(\d+)([smhd])$/.exec(ttl.trim());
   if (match === null) {
     return undefined;

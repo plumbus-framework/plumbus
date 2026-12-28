@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { and, eq, inArray, isNull, lt, or } from 'drizzle-orm';
+import { and, eq, getTableName, inArray, isNull, lt, or, sql } from 'drizzle-orm';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import {
   IdempotencyAbortedError,
+  IdempotencyClaimLostError,
   IdempotencyConflictError,
   IdempotencyInProgressError,
 } from '../errors/index.js';
@@ -10,7 +11,9 @@ import { idempotencyKeysTable } from './entity.js';
 import {
   decodeIdempotencyResult,
   encodeIdempotencyResult,
+  type IdempotencyAbortOptions,
   type IdempotencyClaimResult,
+  type IdempotencyCompleteOptions,
   type IdempotencyPrincipal,
   type IdempotencyRecord,
   type IdempotencyStore,
@@ -174,6 +177,8 @@ function isReclaimable(row: Row, now: number): boolean {
  *   second connection and commits or rolls back with that transaction.
  * - Every other query is bounded by `acquireTimeoutMs`; give the store its own small pool
  *   (see the deployment guide) so nested keyed calls never wait on the app's pool.
+ * - The result is stored through the capability's own transaction when that transaction can
+ *   reach this table (`completeInTransaction`), so a crash never separates the two.
  * - Expired rows are replaced on claim; delete them in bulk with `sweepExpiredIdempotencyKeys`.
  */
 export function createPostgresIdempotencyStore(
@@ -235,6 +240,12 @@ export function createPostgresIdempotencyStore(
   }
 
   function hold(key: string, token: string, transaction: PostgresJsDatabase | undefined): void {
+    const claim: HeldClaim = { key, timer: undefined, transaction };
+    held.set(token, claim);
+    startHeartbeat(key, token, claim);
+  }
+
+  function startHeartbeat(key: string, token: string, claim: HeldClaim): void {
     // The refresh runs on the store's own `db`. For a claim written in the caller's
     // transaction it matches nothing until that transaction commits, then keeps the row
     // alive until `complete`. At most one refresh is outstanding, so a busy pool never
@@ -260,7 +271,7 @@ export function createPostgresIdempotencyStore(
       );
     }, heartbeatMs);
     timer.unref?.();
-    held.set(token, { key, timer, transaction });
+    claim.timer = timer;
   }
 
   /**
@@ -407,6 +418,80 @@ export function createPostgresIdempotencyStore(
     }
   }
 
+  /** The encoded result, or `undefined` (with a warning) when it cannot be stored. */
+  function storable(
+    key: string,
+    result: unknown,
+    warn = true,
+  ): ReturnType<typeof encodeResult> | undefined {
+    try {
+      const stored = encodeResult(result);
+      const bytes = Buffer.byteLength(JSON.stringify(stored), 'utf8');
+      if (bytes <= maxResultBytes) return stored;
+      if (!warn) return undefined;
+      logger.warn(
+        '[plumbus:idempotency] Result exceeds maxResultBytes; not stored, so a retry with the same key runs again',
+        { capability: capabilityOfKey(key), bytes, maxResultBytes },
+      );
+    } catch (err) {
+      if (!warn) return undefined;
+      logger.warn(
+        '[plumbus:idempotency] Result cannot be stored; claim released, so a retry with the same key runs again',
+        {
+          capability: capabilityOfKey(key),
+          reason: err instanceof Error ? err.message : String(err),
+        },
+      );
+    }
+    return undefined;
+  }
+
+  /** Turn the claim `token` names into a completed record; resolves the rows it changed. */
+  function writeResult(
+    exec: PostgresJsDatabase,
+    key: string,
+    token: string,
+    stored: ReturnType<typeof encodeResult>,
+    completeOptions: IdempotencyCompleteOptions | undefined,
+  ): PromiseLike<Array<{ id: unknown }>> {
+    const ttlMs = completeOptions?.ttlMs ?? defaultTtlMs;
+    const now = Date.now();
+    return exec
+      .update(table)
+      .set({
+        status: 'completed',
+        result: stored,
+        correlationId: completeOptions?.correlationId ?? null,
+        leaseToken: null,
+        leaseExpiresAt: null,
+        expiresAt: Number.isFinite(ttlMs) ? new Date(now + ttlMs) : null,
+        updatedAt: new Date(now),
+      })
+      .where(
+        and(eq(table.storeKey, key), eq(table.leaseToken, token), eq(table.status, 'in_flight')),
+      )
+      .returning({ id: table.id });
+  }
+
+  /** Set once a business transaction was seen to reach the store's table. */
+  let transactionsReachTable = false;
+
+  /**
+   * Whether the caller's transaction can write this store's table. The store may live on
+   * another database, schema or role; asking first matters, because a failed statement would
+   * abort the business transaction.
+   */
+  async function reachesTable(transaction: PostgresJsDatabase): Promise<boolean> {
+    if (transactionsReachTable) return true;
+    if (typeof transaction.execute !== 'function') return false;
+    const rows = (await transaction.execute(sql`
+      SELECT has_table_privilege(found, 'SELECT') AND has_table_privilege(found, 'UPDATE') AS ok
+      FROM (SELECT to_regclass(${`"${getTableName(table)}"`})::oid AS found) AS lookup
+    `)) as unknown as Array<{ ok: boolean | null }>;
+    transactionsReachTable = rows[0]?.ok === true;
+    return transactionsReachTable;
+  }
+
   return {
     async claim(key, payloadHash, principal, claimOptions): Promise<IdempotencyClaimResult> {
       const token = randomUUID();
@@ -470,56 +555,19 @@ export function createPostgresIdempotencyStore(
         );
         return;
       }
+      if (completeOptions?.completedInTransaction === true) {
+        release(token);
+        return;
+      }
       // The heartbeat keeps the claim alive until the result is written (or the claim is
       // released below); it stops only once this call is done with the row.
       try {
-        let stored: ReturnType<typeof encodeResult>;
-        let bytes: number;
-        try {
-          stored = encodeResult(result);
-          bytes = Buffer.byteLength(JSON.stringify(stored), 'utf8');
-        } catch (err) {
-          logger.warn(
-            '[plumbus:idempotency] Result cannot be stored; claim released, so a retry with the same key runs again',
-            {
-              capability: capabilityOfKey(key),
-              reason: err instanceof Error ? err.message : String(err),
-            },
-          );
+        const stored = storable(key, result);
+        if (stored === undefined) {
           await deleteClaim(key, token);
           return;
         }
-        if (bytes > maxResultBytes) {
-          logger.warn(
-            '[plumbus:idempotency] Result exceeds maxResultBytes; not stored, so a retry with the same key runs again',
-            { capability: capabilityOfKey(key), bytes, maxResultBytes },
-          );
-          await deleteClaim(key, token);
-          return;
-        }
-        const ttlMs = completeOptions?.ttlMs ?? defaultTtlMs;
-        const now = Date.now();
-        const updated = await bounded(
-          db
-            .update(table)
-            .set({
-              status: 'completed',
-              result: stored,
-              correlationId: completeOptions?.correlationId ?? null,
-              leaseToken: null,
-              leaseExpiresAt: null,
-              expiresAt: Number.isFinite(ttlMs) ? new Date(now + ttlMs) : null,
-              updatedAt: new Date(now),
-            })
-            .where(
-              and(
-                eq(table.storeKey, key),
-                eq(table.leaseToken, token),
-                eq(table.status, 'in_flight'),
-              ),
-            )
-            .returning({ id: table.id }),
-        );
+        const updated = await bounded(writeResult(db, key, token, stored, completeOptions));
         if (updated.length === 0) {
           logger.warn(
             '[plumbus:idempotency] Claim was taken over after its lease expired; result not stored',
@@ -529,6 +577,37 @@ export function createPostgresIdempotencyStore(
       } finally {
         release(token);
       }
+    },
+
+    async completeInTransaction(transaction, key, result, completeOptions) {
+      const token = heldToken(key, completeOptions?.leaseToken);
+      const exec = asTransaction(transaction);
+      if (token === undefined || exec === undefined) return false;
+      if (!(await reachesTable(exec))) return false;
+      // Not stored here means `complete` runs after the commit, and that warns.
+      const stored = storable(key, result, false);
+      if (stored === undefined) return false;
+      // The row stays locked until the transaction ends, so a heartbeat would only wait on it,
+      // and nobody can take the claim over.
+      const claim = held.get(token);
+      if (claim?.timer !== undefined) clearInterval(claim.timer);
+      const updated = await writeResult(exec, key, token, stored, completeOptions);
+      if (updated.length > 0) return true;
+      // Nothing changed: either the claim is gone (taken over, or swept after its lease
+      // expired), or the transaction is on another database with a table of the same name.
+      // Only in the second case does the store's own database still hold this claim.
+      const own = await readRow(db, bounded, key);
+      if (own?.leaseToken === token && own.status === 'in_flight') {
+        if (claim !== undefined) startHeartbeat(key, token, claim);
+        return false;
+      }
+      throw new IdempotencyClaimLostError({ capability: capabilityOfKey(key) });
+    },
+
+    /** The caller is done with the claim: whatever is still held for it goes. */
+    release(key, releaseOptions?: IdempotencyAbortOptions) {
+      const token = heldToken(key, releaseOptions?.leaseToken);
+      if (token !== undefined) release(token);
     },
 
     async abort(key, abortOptions) {
@@ -576,21 +655,23 @@ export async function sweepExpiredIdempotencyKeys(
 ): Promise<number> {
   const now = options.now ?? new Date();
   const batchSize = Math.max(1, Math.floor(options.batchSize ?? DEFAULT_SWEEP_BATCH_SIZE));
+  const expired = or(
+    and(eq(table.status, 'completed'), lt(table.expiresAt, now)),
+    and(eq(table.status, 'in_flight'), lt(table.leaseExpiresAt, now)),
+  );
   let totalDeleted = 0;
   for (;;) {
+    // A call that outlived its lease can be completing its row in an open transaction right
+    // now. Its row is locked: skip it, and never delete a row that is no longer expired.
     const expiredBatch = db
       .select({ id: table.id })
       .from(table)
-      .where(
-        or(
-          and(eq(table.status, 'completed'), lt(table.expiresAt, now)),
-          and(eq(table.status, 'in_flight'), lt(table.leaseExpiresAt, now)),
-        ),
-      )
-      .limit(batchSize);
+      .where(expired)
+      .limit(batchSize)
+      .for('update', { skipLocked: true });
     const deleted = await db
       .delete(table)
-      .where(inArray(table.id, expiredBatch))
+      .where(and(inArray(table.id, expiredBatch), expired))
       .returning({ id: table.id });
     totalDeleted += deleted.length;
     if (deleted.length < batchSize) break;

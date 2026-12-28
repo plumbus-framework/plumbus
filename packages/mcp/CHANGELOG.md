@@ -1,5 +1,13 @@
 # @plumbus/mcp changelog
 
+## 0.8.0-beta.9 — 2026-12-28 — structured results, transactional idempotency
+
+Peer range: `@plumbus/core` `>=0.9.0-beta.35`. No migration. **Behaviour change:** structured results are on by default.
+
+- **Each tool publishes its `outputSchema` and returns results as `structuredContent` next to the text.** Clients that know the schema validate results against it. `structuredOutput: false` sends only text, as before. Tools whose output is not an object, and `job` tools, publish no schema.
+- **Input limits** (`minimum`, `maximum`, …) are published as JSON Schema keywords.
+- **Results of idempotent tools are stored with the business writes** when the store supports it. For capabilities with `idempotency.commit: 'transactional'` the server refuses to start with an in-memory store, and refuses a call whose `_meta` key and `idempotencyKey` argument differ.
+
 ## 0.8.0-beta.8 — 2026-12-22 — keyed tool calls with a database idempotency store
 
 Peer range: `@plumbus/core` `>=0.9.0-beta.27`. No migration.

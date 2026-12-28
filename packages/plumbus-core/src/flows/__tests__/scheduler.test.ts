@@ -128,6 +128,7 @@ function planeDb(dueRows: any[] = []) {
       const chain: any = {
         from: vi.fn(() => chain),
         where: vi.fn(() => chain),
+        orderBy: vi.fn(() => chain),
         limit: vi.fn(() => (fields ? Promise.resolve([]) : chain)),
         for: vi.fn(async () => dueRows),
       };

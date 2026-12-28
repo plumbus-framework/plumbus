@@ -109,11 +109,22 @@ export interface FlowSchedule {
    */
   plane?: 'spine' | 'tenants';
   /**
-   * Missed-tick policy. Default `skip` (one start, jump to the next future
-   * slot — no unbounded backlog). `catch-up` starts once per missed slot
-   * up to a bound.
+   * What to do with ticks missed while no scheduler ran. `skip` (default) and `run-once` start
+   * one run for all of them. `catch-up` starts one per missed tick, at most `maxCatchUp`
+   * (default 3) per poll, and drops the rest unless `preserveBacklog` is set.
    */
   catchUpPolicy?: ScheduleCatchUpPolicy;
+  /**
+   * Never drop a missed tick; needs `catchUpPolicy: 'catch-up'`. `maxCatchUp` becomes the
+   * batch size: each poll starts up to that many, oldest first, and the next missed tick stays
+   * due. With `overlap: 'skip'` the runs start one at a time, each after the one before ended.
+   */
+  preserveBacklog?: boolean;
+  /**
+   * Last moment (inclusive) a tick may be scheduled for; the schedule is finished after it. A
+   * `Date`, or an ISO 8601 date-time with an offset such as `2027-01-31T23:59:59Z`.
+   */
+  until?: string | Date;
 }
 
 // ── Flow Definition ──
@@ -133,6 +144,14 @@ export interface FlowDefinition<
   trigger?: FlowTrigger;
   schedule?: FlowSchedule;
   retry?: FlowRetryPolicy;
+  /**
+   * Commit a step's database transaction only if this worker still owns the step then: a worker
+   * that stalled past its lease and woke up after another took over commits nothing. Covers
+   * steps whose capability runs in a transaction (actions without AI or external effects), and
+   * refuses such a step when it has none. Other steps save with `withFlowLease(ctx, db, …)`.
+   * Default `false`.
+   */
+  fenceWrites?: boolean;
 
   /**
    * Authoring version used when compiling (`plumbus compile-flows`).

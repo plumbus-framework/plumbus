@@ -7,6 +7,7 @@ import type {
   CapabilityResult,
   ExecuteCapabilityOptions,
 } from '../execution/capability-executor.js';
+import type { IdempotencyCompleteOptions } from '../idempotency/index.js';
 import {
   IdempotencyAbortedError,
   type IdempotencyPrincipal,
@@ -78,8 +79,14 @@ export async function executeIdempotently<T>(
     break;
   }
   // From here on every store call names this request's claim.
-  const options: IdempotencyStoreOptions | undefined =
-    claim.token === undefined ? params.options : { ...params.options, claimToken: claim.token };
+  const options: IdempotencyCompleteOptions | undefined =
+    claim.token === undefined && claim.leaseToken === undefined
+      ? params.options
+      : {
+          ...params.options,
+          ...(claim.token !== undefined ? { claimToken: claim.token } : {}),
+          ...(claim.leaseToken !== undefined ? { leaseToken: claim.leaseToken } : {}),
+        };
 
   let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
   const stopHeartbeat = () => {
@@ -100,15 +107,19 @@ export async function executeIdempotently<T>(
           // `false`: the store keeps this key on another database; complete after the call.
           completedInTransaction =
             (await completeInTransaction(tx, key, output, options)) !== false;
+          if (!completedInTransaction) startHeartbeat();
         },
       }
     : undefined;
 
-  if (
-    store.renewLease &&
-    typeof store.heartbeatIntervalMs === 'number' &&
-    store.heartbeatIntervalMs > 0
-  ) {
+  const startHeartbeat = () => {
+    if (
+      !store.renewLease ||
+      typeof store.heartbeatIntervalMs !== 'number' ||
+      store.heartbeatIntervalMs <= 0
+    ) {
+      return;
+    }
     const renewLease = store.renewLease.bind(store);
     const maxLeaseDurationMs = store.maxLeaseDurationMs ?? 30 * 60_000;
     const deadlineAt = Date.now() + maxLeaseDurationMs;
@@ -130,7 +141,8 @@ export async function executeIdempotently<T>(
         });
     }, store.heartbeatIntervalMs);
     heartbeatTimer.unref?.();
-  }
+  };
+  startHeartbeat();
 
   try {
     let result: CapabilityResult<T>;
@@ -144,6 +156,12 @@ export async function executeIdempotently<T>(
     stopHeartbeat();
     if (result.success) {
       if (!completedInTransaction) await store.complete(key, result.data, options);
+      else {
+        // The result is committed: this only ends the claim, and must not fail the call.
+        await store
+          .complete(key, result.data, { ...options, completedInTransaction: true })
+          .catch(() => undefined);
+      }
     } else {
       await store.abort(key, options);
     }

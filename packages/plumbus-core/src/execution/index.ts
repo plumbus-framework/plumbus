@@ -8,7 +8,10 @@
 export { createExecutionContext } from './context-factory.js';
 export type { ContextDependencies } from './context-factory.js';
 
-export { executeCapability, authorizeCapability } from './capability-executor.js';
+export {
+  authorizeCapability,
+  executeCapability,
+} from './capability-executor.js';
 export type {
   CapabilityResult,
   ExecuteCapabilityOptions,

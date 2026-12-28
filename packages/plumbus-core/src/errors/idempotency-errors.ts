@@ -67,6 +67,22 @@ export class IdempotencyConfigError extends PlumbusError {
   }
 }
 
+/**
+ * The call's idempotency claim was taken over (its lease expired) before its work was
+ * committed. The transaction rolls back, so only the new holder's work stands. Retryable: a
+ * retry with the same key gets the new holder's result. Code `conflict`; HTTP 409.
+ */
+export class IdempotencyClaimLostError extends PlumbusError {
+  constructor(metadata?: Record<string, unknown>) {
+    super(ErrorCode.Conflict, 'Idempotency claim was taken over before the call committed', {
+      retryable: true,
+      reason: 'idempotency_claim_lost',
+      ...metadata,
+    });
+    this.name = 'IdempotencyClaimLostError';
+  }
+}
+
 /** Why an idempotency payload could not be hashed. */
 export type IdempotencyPayloadErrorReason = 'unsupported_type' | 'circular' | 'too_deep';
 

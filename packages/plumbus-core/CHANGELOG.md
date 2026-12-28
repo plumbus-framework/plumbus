@@ -1,5 +1,39 @@
 # @plumbus/core changelog
 
+## 0.9.0-beta.35 — 2026-12-28 — safer retries, hard AI spending limits, lossless schedules, exact decimals
+
+Peer ranges unchanged. No migration unless you use the spending limits. Contains everything of stable core 0.8.12, plus fixes for the beta line. Three behaviours change:
+
+- **A module under `app/` that cannot load stops `plumbus start`, `dev`, `worker` and `mcp serve`.** It was skipped without a word. `PLUMBUS_STRICT_DISCOVERY=false` skips and reports it instead. The other commands skip and report. The error message is left out because it can contain a secret; `PLUMBUS_DISCOVERY_ERROR_DETAILS=true` shows it.
+- **`plumbus mcp serve` publishes output schemas and structured results** (with mcp 0.8.0-beta.9). `--no-structured-output` or `PLUMBUS_MCP_STRUCTURED_OUTPUT=false` turns it off.
+- **MCP input schemas publish limits** (`minimum`, `maximum`, `maxLength`, `maxItems`, …) as JSON Schema keywords instead of words in the description. Schemas sent to AI providers are unchanged.
+
+### Fixed on the beta line
+
+- **`findPage` over a timestamp could return the same row forever, or skip rows.** The cursor held milliseconds, PostgreSQL keeps microseconds. It now holds the full time. Cursors issued by earlier betas still work.
+- **`plumbus migrate push` failed on an empty database, and on every run after a successful one.** It created neither the framework's schema (`core_plumbus`) nor looked into it. Now it does both, never drops a schema, and exits with status 1 when it fails. `migrate reconcile` compares the framework's schema too.
+- **`plumbus create`** writes the version of the CLI that runs it, not `^0.8.9`.
+- **Filtering a `NUMERIC` column with `in` or `notIn`** failed in the driver.
+
+### Added
+
+- **Idempotent results commit with the business writes** on every path: `createPostgresIdempotencyStore` gained `completeInTransaction`, and `executeIdempotent` (MCP, `ctx.capabilities.invoke`, `@plumbus/api` routes with a capability policy) uses it for both stores. `idempotency.commit: 'transactional'` refuses whatever cannot give that guarantee; the generated `/api` routes then require its key. `ttl: 'never'` keeps results forever. `IdempotencyClaimLostError` is one class for both stores, now with `metadata.retryable: true`. See `docs/core-concepts/idempotency.md`.
+- **Hard AI spending limits.** `createPostgresSpendLimiter` reserves the maximum cost of every billable call before it is sent, images included, and settles it with the actual cost. Export `aiSpendLimiter` from `app/server.ts` and register `aiSpendEntities` (one migration). See `docs/ai/spending-limits.md`.
+- **Lossless schedule catch-up and end dates.** `schedule.preserveBacklog` and `until`, on every schedule plane; `ctx.schedule.scheduledFor` tells a run which tick it stands for; `workers.scheduleMaxCatchUp` / `PLUMBUS_SCHEDULE_MAX_CATCH_UP` sets the batch size. Stored fingerprints of schedules without these options do not change.
+- **Step writes only while the worker owns the step.** `defineFlow({ fenceWrites: true })`, `requireFlowLease(ctx)` or `withFlowLease(ctx, db, work)`. A step whose flow runs from another database than the one it writes to is refused.
+- **Exact decimals.** `field.decimal({ precision, scale })` is `NUMERIC`, read and written as a string, with exact sums, averages, sorting and paging; `decimalString()` is the matching Zod schema. `field.decimal()` is unchanged.
+- **Tenant isolation in test data.** `createTestContext({ entities, enforceTenantScope: true })`; `assertTenantIsolation` applies it when `entities` are given and warns about data without them.
+
+### Also fixed
+
+- **`plumbus migrate generate` against a database in use** left out the framework tables that database already had, so the migration failed on an empty one. They are now created with `IF NOT EXISTS`.
+- **`sweepExpiredIdempotencyKeys` could delete a result that was being stored** when the call had outlived its lease.
+- **Schedules that cannot start yet no longer hold back others.** A poll looks past them instead of stopping at the first 50 due rows.
+
+### Upgrade
+
+Update `@plumbus/core` with `@plumbus/mcp` 0.8.0-beta.9 and `@plumbus/api` 0.4.0-beta.11 if you use them. With hard spending limits, also update `@plumbus/ai-bedrock` to 0.4.0-beta.3 and the decision adapters. Regenerated MCP manifests differ by the new limit keywords.
+
 ## 0.9.0-beta.34 — 2026-12-27 — AI overrides per tenant; a broken `app/server.ts` stops the command; nullable enums accept null in OpenAPI
 
 Peer ranges unchanged. No migration. Generated OpenAPI documents change: commit them again after upgrading.

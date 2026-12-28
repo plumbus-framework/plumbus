@@ -11,7 +11,7 @@ import type {
 import { CapabilityKind } from '../types/enums.js';
 import type { RegisteredCapabilityName } from '../types/registry.js';
 import { getCanonicalCapabilityName } from './canonical-name.js';
-import type { CapabilityResult } from './capability-executor.js';
+import type { CapabilityResult, ExecuteCapabilityOptions } from './capability-executor.js';
 import { executeCapability } from './capability-executor.js';
 import type { CapabilityRegistry } from './capability-registry.js';
 import type { InvocationEmitScope } from './invocation-emit-scope.js';
@@ -35,6 +35,7 @@ export type InternalCapabilityInvoker = (
   name: string,
   ctx: ExecutionContext,
   input: unknown,
+  options?: ExecuteCapabilityOptions,
 ) => Promise<CapabilityResult<unknown>>;
 
 export interface CapabilityInvocationRuntime {
@@ -72,7 +73,7 @@ export function buildCapabilityRuntimeDeps(registry: CapabilityRegistry): {
 }
 
 export function buildRegistryInvoker(registry: CapabilityRegistry): InternalCapabilityInvoker {
-  return async (name, ctx, input) => {
+  return async (name, ctx, input, options) => {
     const capability = registry.get(name);
     if (!capability) {
       return {
@@ -80,7 +81,7 @@ export function buildRegistryInvoker(registry: CapabilityRegistry): InternalCapa
         error: ctx.errors.notFound(`Capability "${name}" not found`, { capability: name }),
       };
     }
-    return executeCapability(capability, ctx, input);
+    return executeCapability(capability, ctx, input, options);
   };
 }
 
@@ -245,7 +246,7 @@ export function createCapabilityInvokeService(
                 nestedCtx,
                 input,
                 { key: idempotencyKey, store: idempotencyStore },
-                (execCtx) => invoker(name, execCtx, input),
+                (execCtx, execOptions) => invoker(name, execCtx, input, execOptions),
               )
             : await invoker(name, nestedCtx, input);
       } finally {

@@ -52,9 +52,11 @@ describe('rewriteFrameworkDriftMigration', () => {
     const joined = statements.join('\n');
 
     expect(joined).not.toMatch(/CREATE\s+TABLE\s+"flow_executions"/i);
-    expect(statements).toContain(`ALTER TABLE "flow_executions" ADD COLUMN "lease_owner" text;`);
     expect(statements).toContain(
-      `ALTER TABLE "flow_executions" ADD COLUMN "lease_expires_at" timestamp with time zone;`,
+      `ALTER TABLE "flow_executions" ADD COLUMN IF NOT EXISTS "lease_owner" text;`,
+    );
+    expect(statements).toContain(
+      `ALTER TABLE "flow_executions" ADD COLUMN IF NOT EXISTS "lease_expires_at" timestamp with time zone;`,
     );
     expect(joined).toMatch(/CREATE INDEX IF NOT EXISTS "flow_exec_lease_idx" ON "flow_executions"/);
 
@@ -67,7 +69,7 @@ describe('rewriteFrameworkDriftMigration', () => {
     expect(rewriteHadEffect(summary)).toBe(true);
   });
 
-  it('drops CREATE TABLE entirely for an existing framework table with no missing columns', () => {
+  it('keeps CREATE TABLE as IF NOT EXISTS for an existing framework table with no missing columns', () => {
     const stmts = [
       `CREATE TABLE "event_outbox" (
 \t"id" uuid PRIMARY KEY,
@@ -83,6 +85,8 @@ describe('rewriteFrameworkDriftMigration', () => {
 
     const { statements, summary } = rewriteFrameworkDriftMigration(stmts, report);
     const joined = statements.join('\n');
+    // The author's database skips it; an empty one still gets the table.
+    expect(joined).toContain('CREATE TABLE IF NOT EXISTS "event_outbox"');
     expect(joined).not.toMatch(/CREATE\s+TABLE\s+"event_outbox"/i);
     expect(joined).toContain('CREATE INDEX IF NOT EXISTS "event_outbox_status_idx"');
     expect(summary.droppedCreateTables).toEqual(['event_outbox']);
@@ -165,8 +169,11 @@ describe('rewriteFrameworkDriftMigration', () => {
 
     const { statements, summary } = rewriteFrameworkDriftMigration(stmts, report);
     const joined = statements.join('\n');
-    expect(joined).toContain(`ALTER TABLE "flow_dead_letter" ADD COLUMN "new_col" text`);
-    expect(joined).not.toContain('CONSTRAINT');
+    expect(joined).toContain(
+      `ALTER TABLE "flow_dead_letter" ADD COLUMN IF NOT EXISTS "new_col" text`,
+    );
+    // Part of the new table only; never added to one that exists.
+    expect(joined).not.toContain('ADD CONSTRAINT');
     expect(summary.warnings.some((w) => w.includes('flow_dead_letter'))).toBe(true);
   });
 
@@ -245,9 +252,11 @@ describe('rewriteFrameworkDriftMigration', () => {
     expect(joined).not.toMatch(/CREATE\s+TABLE\s+"flow_executions"/i);
     expect(joined).toMatch(/CREATE\s+TABLE\s+"documents"/i);
     expect(joined).toMatch(/CREATE\s+TABLE\s+"project"/i);
-    expect(statements).toContain('ALTER TABLE "flow_executions" ADD COLUMN "lease_owner" text;');
     expect(statements).toContain(
-      'ALTER TABLE "flow_executions" ADD COLUMN "lease_expires_at" timestamp with time zone;',
+      'ALTER TABLE "flow_executions" ADD COLUMN IF NOT EXISTS "lease_owner" text;',
+    );
+    expect(statements).toContain(
+      'ALTER TABLE "flow_executions" ADD COLUMN IF NOT EXISTS "lease_expires_at" timestamp with time zone;',
     );
     expect(joined).toContain('CREATE INDEX IF NOT EXISTS "flow_exec_lease_idx"');
     expect(joined).toContain('CREATE INDEX IF NOT EXISTS "documents_tenant_id_idx"');
@@ -287,8 +296,8 @@ describe('rewriteFrameworkDriftMigration', () => {
     });
 
     const { statements } = rewriteFrameworkDriftMigration(stmts, report);
-    // 2 ALTERs + 1 CREATE INDEX = 3 array entries
-    expect(statements).toHaveLength(3);
+    // 1 CREATE TABLE IF NOT EXISTS + 2 ALTERs + 1 CREATE INDEX = 4 array entries
+    expect(statements).toHaveLength(4);
     for (const s of statements) {
       expect(s).not.toContain('--> statement-breakpoint');
     }

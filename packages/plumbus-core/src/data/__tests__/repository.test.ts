@@ -1147,7 +1147,8 @@ describe('createRepository', () => {
       );
 
       const projection = select.mock.calls[0]?.[0] as Record<string, unknown>;
-      expect(Object.keys(projection).sort()).toEqual(['createdAt', 'id', 'title']);
+      // `__keyset_0`: the cursor's own copy of createdAt, with its microseconds.
+      expect(Object.keys(projection).sort()).toEqual(['__keyset_0', 'createdAt', 'id', 'title']);
       expect(page.nextCursor).toBeTruthy();
       expect(page.rows).toEqual([{ title: 'One' }]);
     });

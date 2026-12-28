@@ -1,3 +1,5 @@
+import { z } from 'zod';
+import { defineCapability } from '../../define/defineCapability.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -297,6 +299,48 @@ describe('Server Bootstrap', () => {
     it('leaves artifacts unwired when the default directory is absent', () => {
       const server = createServer(makeServerConfig());
       expect(server.artifacts).toBeUndefined();
+    });
+
+    it('refuses to start without the store a strict capability needs', () => {
+      const strict = () => {
+        const capabilities = new CapabilityRegistry();
+        capabilities.register(
+          defineCapability({
+            name: 'post',
+            domain: 'ledger',
+            kind: 'action',
+            description: 'Post an entry',
+            access: { roles: ['admin'] },
+            idempotency: { mode: 'required', commit: 'transactional' },
+            input: z.object({}),
+            output: z.object({}),
+            effects: { data: [], events: [], external: [], ai: false },
+            handler: async () => ({}),
+          }) as never,
+        );
+        return capabilities;
+      };
+      const idempotencyStore = {
+        claim: vi.fn(),
+        complete: vi.fn(),
+        abort: vi.fn(),
+        completeInTransaction: vi.fn(),
+      };
+      expect(() => createServer(makeServerConfig({ capabilities: strict() }))).toThrow(
+        /ledger\.post/,
+      );
+      expect(() =>
+        createServer(makeServerConfig({ capabilities: strict(), idempotencyStore })),
+      ).not.toThrow();
+      expect(() =>
+        createServer(
+          makeServerConfig({
+            capabilities: strict(),
+            idempotencyStore,
+            config: { ...makeConfig(), execution: { transactionalOutbox: false } },
+          }),
+        ),
+      ).toThrow(/transactionalOutbox/);
     });
 
     it('registers /health endpoint', () => {

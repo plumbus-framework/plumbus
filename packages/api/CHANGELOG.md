@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.0-beta.11 — 2026-12-28 — transactional idempotency
+
+Peer range: `@plumbus/core` `>=0.9.0-beta.35`. No migration.
+
+- Results of idempotent routes whose capability declares a policy are stored with the business writes when the store supports it. `registerApiRoutes` refuses an in-memory store for capabilities with `idempotency.commit: 'transactional'`.
 
 ## 0.4.0-beta.10 — 2026-12-27 — the diff reads a null among enum values as nullability
 

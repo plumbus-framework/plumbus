@@ -24,6 +24,7 @@ export {
   FlowDefinitionUnavailableError,
   FlowDefinitionUnavailableReason,
   IdempotencyAbortedError,
+  IdempotencyClaimLostError,
   IdempotencyConfigError,
   IdempotencyConflictError,
   IdempotencyInProgressError,

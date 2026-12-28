@@ -2,6 +2,7 @@ import {
   type ApiExposureConfig,
   type AuthContext,
   authorizeCapability,
+  assertTransactionalIdempotency,
   buildAuthenticationRequest,
   type CapabilityContract,
   capabilityIdempotencyTtlMs,
@@ -357,9 +358,12 @@ export function registerApiRoutes(
     opts?.rejectActionsOverGet !== false,
   );
 
-  const idempotentOps = routes
-    .filter((r) => r.idempotency !== undefined)
-    .map((r) => r.resolved.operationId);
+  const keyed = routes.filter((r) => r.idempotency !== undefined);
+  assertTransactionalIdempotency(
+    keyed.map((r) => r.cap),
+    idempotencyStore,
+  );
+  const idempotentOps = keyed.map((r) => r.resolved.operationId);
   if (idempotentOps.length > 0) {
     if (opts?.idempotencyStore === undefined && routeConfig.idempotencyStore === undefined) {
       warnInMemoryIdempotencyInProduction(app, idempotentOps);

@@ -258,6 +258,12 @@ plumbus worker start [options]   # default subcommand
 plumbus worker status [options]
 ```
 
+#### Modules that cannot load
+
+Every command reads the modules under `app/`. When one fails to import, what it exports is missing: a capability has no route, an entity has no table. `plumbus start`, `dev`, `worker` and `mcp serve` therefore stop (core 0.9.0-beta.35+). The error names the file, the class of the error and where it happened. The message is left out, because it can contain a secret; `PLUMBUS_DISCOVERY_ERROR_DETAILS=true` shows it during development.
+
+Set `PLUMBUS_STRICT_DISCOVERY=false` to run without such modules instead; each is then reported on stderr with the same details. The other commands (`generate`, `migrate` and so on) always skip and report. An `app/server.ts` that cannot load stops every command that uses it, whatever the setting: it holds the access checks, the idempotency store and the [spending limits](../ai/spending-limits.md).
+
 #### `plumbus worker start`
 
 | Option | Type | Default | Description |
@@ -546,6 +552,7 @@ Expose MCP-exposed capabilities to AI agents. Requires `exposeAs: ['mcp']` on ca
 plumbus mcp serve [--stdio] [--http] [--port <port>] [--host <host>]
                   [--allowed-host <host>]... [--allowed-origin <origin>]...
                   [--max-sessions-per-principal <n>] [--filter-anonymous-discovery]
+                  [--no-structured-output]
 plumbus mcp generate
 plumbus mcp list-tools
 ```
@@ -556,6 +563,7 @@ plumbus mcp list-tools
 |------------|-------------|
 | `serve` | Start MCP server; default transport is stdio when `--http` is omitted |
 | `serve --http` | Streamable HTTP on `/mcp`; discovery at `GET /mcp/discovery` |
+| `serve --no-structured-output` | Do not publish tools' `outputSchema` or return `structuredContent` (or `PLUMBUS_MCP_STRUCTURED_OUTPUT=false`). See [Structured results](../mcp/expose-a-capability.md#structured-results) |
 | `generate` | Write `mcp-manifest.json` and skill files under `.plumbus/generated/` |
 | `list-tools` | Print MCP tool names and descriptions from current app contracts |
 
@@ -907,11 +915,15 @@ plumbus migrate rollback [options]   # Rollback last migration
 
 Plumbus manages 21 internal tables: `audit_records`, `event_outbox`, `event_idempotency`, `event_dead_letter`, `flow_executions`, `flow_dead_letter`, `flow_schedules`, `flow_schedule_ticks`, `flow_start_intents`, `job_executions`, `documents`, `document_chunks`, plus the durable dispatch and approval tables `execution_state`, `step_execution`, `wait_state`, `terminal_state`, `dispatch_outbox`, `side_effect_log`, `human_task`, `approval_request`, `approval_decision`. **Do not create these tables manually** — they are included in generated migrations automatically.
 
+**What `migrate push` covers:** `public` and the framework's own schema (`core_plumbus`), which it creates when it is missing (core 0.9.0-beta.35+). In `public`, a table that no entity defines counts as removed. In the framework's schema, tables the framework does not define are left alone, and no schema is ever dropped. A push that fails exits with status 1.
+
+**Generating against a database that is already in use:** when the configured database has framework tables that the migration history does not create, `migrate generate` keeps them in the migration as `CREATE TABLE IF NOT EXISTS` (core 0.9.0-beta.35+). The migration then works on that database and on an empty one. Earlier releases left those tables out, so the migration failed everywhere else.
+
 **Schema drift detection:**
 
 Both `migrate apply` and `migrate push` run a preflight check before executing. If a framework-managed table already exists in the database (e.g. from manual creation), the command fails with a drift report listing the conflicting tables and recovery steps.
 
-For `migrate apply`, the preflight detects when a pending migration would `CREATE TABLE` for an already-existing framework table. For `migrate push`, the preflight compares existing framework table structures against the expected schema and reports column, type, or nullability mismatches.
+For `migrate apply`, the preflight detects when a pending migration would `CREATE TABLE` (without `IF NOT EXISTS`) for an already-existing framework table. For `migrate push`, the preflight compares existing framework table structures against the expected schema and reports column, type, or nullability mismatches.
 
 `migrate reconcile` is the safe adoption path for the specific case where the schema is already correct and only the migration history is missing. It refuses to write history if the live database still differs from the current Plumbus schema.
 

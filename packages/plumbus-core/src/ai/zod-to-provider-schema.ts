@@ -49,6 +49,11 @@ export interface ProviderJsonSchemaResult {
 
 export interface ProviderJsonSchemaOptions {
   promptName?: string;
+  /**
+   * Keep limits (`minimum`, `maxLength`, `maxItems`, …) as JSON Schema keywords. By default
+   * they move into the description, because providers refuse them in structured output.
+   */
+  keepConstraints?: boolean;
 }
 
 export class ProviderJsonSchemaError extends Error {
@@ -63,6 +68,7 @@ export class ProviderJsonSchemaError extends Error {
 
 interface NormalizationState {
   promptName?: string;
+  keepConstraints: boolean;
   optionalParameterCount: number;
   unionParameterCount: number;
 }
@@ -88,6 +94,25 @@ function stripConstraint(
   if (!(key in schema)) return;
   appendDescription(schema, describe(schema[key]));
   delete schema[key];
+}
+
+/** Move number and string limits into the description. */
+function stripScalarLimits(schema: Record<string, unknown>): void {
+  stripConstraint(schema, 'minimum', (constraint) => `Must be at least ${constraint}.`);
+  stripConstraint(schema, 'maximum', (constraint) => `Must be at most ${constraint}.`);
+  stripConstraint(
+    schema,
+    'exclusiveMinimum',
+    (constraint) => `Must be greater than ${constraint}.`,
+  );
+  stripConstraint(schema, 'exclusiveMaximum', (constraint) => `Must be less than ${constraint}.`);
+  stripConstraint(schema, 'multipleOf', (constraint) => `Must be a multiple of ${constraint}.`);
+  stripConstraint(
+    schema,
+    'minLength',
+    (constraint) => `Must be at least ${constraint} characters.`,
+  );
+  stripConstraint(schema, 'maxLength', (constraint) => `Must be at most ${constraint} characters.`);
 }
 
 function isPrimitiveEnumValue(value: unknown): boolean {
@@ -419,17 +444,19 @@ function normalizeSchemaNode(value: unknown, path: string, state: NormalizationS
       schema.items = normalizeSchemaNode(schema.items, `${path}.items`, state);
     }
 
-    if (typeof schema.minItems === 'number' && schema.minItems > 1) {
-      appendDescription(schema, `Must contain at least ${schema.minItems} items.`);
-      schema.minItems = 1;
+    if (!state.keepConstraints) {
+      if (typeof schema.minItems === 'number' && schema.minItems > 1) {
+        appendDescription(schema, `Must contain at least ${schema.minItems} items.`);
+        schema.minItems = 1;
+      }
+      stripConstraint(
+        schema,
+        'maxItems',
+        (constraint) => `Must contain at most ${constraint} items.`,
+      );
+      delete schema.minContains;
+      delete schema.maxContains;
     }
-    stripConstraint(
-      schema,
-      'maxItems',
-      (constraint) => `Must contain at most ${constraint} items.`,
-    );
-    delete schema.minContains;
-    delete schema.maxContains;
   }
 
   if (typeof schema.format === 'string' && !allowedStringFormats.has(schema.format)) {
@@ -447,21 +474,7 @@ function normalizeSchemaNode(value: unknown, path: string, state: NormalizationS
     }
   }
 
-  stripConstraint(schema, 'minimum', (constraint) => `Must be at least ${constraint}.`);
-  stripConstraint(schema, 'maximum', (constraint) => `Must be at most ${constraint}.`);
-  stripConstraint(
-    schema,
-    'exclusiveMinimum',
-    (constraint) => `Must be greater than ${constraint}.`,
-  );
-  stripConstraint(schema, 'exclusiveMaximum', (constraint) => `Must be less than ${constraint}.`);
-  stripConstraint(schema, 'multipleOf', (constraint) => `Must be a multiple of ${constraint}.`);
-  stripConstraint(
-    schema,
-    'minLength',
-    (constraint) => `Must be at least ${constraint} characters.`,
-  );
-  stripConstraint(schema, 'maxLength', (constraint) => `Must be at most ${constraint} characters.`);
+  if (!state.keepConstraints) stripScalarLimits(schema);
 
   for (const [key, child] of Object.entries(schema)) {
     if (
@@ -489,6 +502,7 @@ export function zodToProviderJsonSchema(
 
   const state: NormalizationState = {
     promptName: options.promptName,
+    keepConstraints: options.keepConstraints === true,
     optionalParameterCount: 0,
     unionParameterCount: 0,
   };

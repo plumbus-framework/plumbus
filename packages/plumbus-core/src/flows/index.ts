@@ -102,6 +102,9 @@ export type {
   ScheduleReconciliation,
 } from './scheduler.js';
 
+// ── Lease check for step transactions ──
+export { requireFlowLease, withFlowLease } from './lease.js';
+
 // ── ctx.flow Service ──
 export { createFlowService } from './flow-service.js';
 

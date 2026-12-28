@@ -284,21 +284,29 @@ function keysetSignature(keys: KeysetKey[]): string {
   return keys.map((k) => `${k.column}:${k.dir}`).join(',');
 }
 
-type CursorValue = string | number | boolean | { d: string };
+/** A value of a cursor; a time is an ISO 8601 text. */
+export type CursorValue = string | number | boolean | { d: string };
 
 const cursorSchema = z.object({
   k: z.string(),
   v: z.array(z.union([z.string(), z.number(), z.boolean(), z.object({ d: z.string() })])),
 });
 
-/** Encode the sort-key values of the row a page ends on. */
+/**
+ * Encode the sort-key values of the row a page ends on. PostgreSQL keeps microseconds and a
+ * `Date` only milliseconds, so `exactTimes` gives the full time of a timestamp column by name:
+ * a cursor cut to milliseconds points before (or after) its own row.
+ */
 export function encodeKeysetCursor(
   entity: string,
   keys: KeysetKey[],
   row: Record<string, unknown>,
+  exactTimes: ReadonlyMap<string, string> = new Map(),
 ): string {
   const values: CursorValue[] = keys.map((key) => {
     const value = row[key.column];
+    const exactTime = exactTimes.get(key.column);
+    if (exactTime !== undefined) return { d: exactTime };
     if (value instanceof Date) return { d: value.toISOString() };
     if (typeof value === 'string' || typeof value === 'boolean') return value;
     if (typeof value === 'number' && Number.isFinite(value)) return value;
@@ -320,6 +328,17 @@ export function decodeKeysetCursor(
   keys: KeysetKey[],
   cursor: string,
 ): Array<string | number | boolean | Date> {
+  return decodeKeysetValues(entity, keys, cursor).map((value) =>
+    typeof value === 'object' ? new Date(value.d) : value,
+  );
+}
+
+/** As {@link decodeKeysetCursor}, with a time as the text the cursor holds, to its full precision. */
+export function decodeKeysetValues(
+  entity: string,
+  keys: KeysetKey[],
+  cursor: string,
+): CursorValue[] {
   let parsed: z.infer<typeof cursorSchema> | undefined;
   try {
     const result = cursorSchema.safeParse(
@@ -329,13 +348,17 @@ export function decodeKeysetCursor(
   } catch {
     parsed = undefined;
   }
-  if (!parsed || parsed.k !== keysetSignature(keys) || parsed.v.length !== keys.length) {
+  const usable =
+    parsed?.k === keysetSignature(keys) &&
+    parsed.v.length === keys.length &&
+    parsed.v.every((value) => typeof value !== 'object' || !Number.isNaN(Date.parse(value.d)));
+  if (!parsed || !usable) {
     throw new DataValidationError(
       `findPage on "${entity}": the cursor does not belong to this sort`,
       { entity, field: 'after', operation: 'findPage' },
     );
   }
-  return parsed.v.map((value) => (typeof value === 'object' ? new Date(value.d) : value));
+  return parsed.v;
 }
 
 let sharedDefaultPolicy: ReadCeilingPolicy | undefined;
