@@ -1,6 +1,6 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { defineCapability } from '../../define/defineCapability.js';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PlumbusConfig } from '../../types/config.js';
 import type { LoggerService } from '../../types/context.js';
 
@@ -110,15 +110,16 @@ import { createAIService } from '../../ai/ai-service.js';
 import { registerAllRoutes } from '../../api/route-generator.js';
 import { createAuditService } from '../../audit/service.js';
 import { EntityRegistry } from '../../data/registry.js';
+import { GENERIC_INTERNAL_MESSAGE } from '../../errors/http.js';
 import { ConsumerRegistry } from '../../events/consumer-registry.js';
 import { EventRegistry } from '../../events/registry.js';
 import { CapabilityRegistry } from '../../execution/capability-registry.js';
 import { wireContextDependencies } from '../../execution/context-deps.js';
+import { field } from '../../fields/index.js';
 import { FlowRegistry } from '../../flows/registry.js';
 import type { TranslationDefinition } from '../../types/translation.js';
 import type { ServerConfig } from '../bootstrap.js';
 import { createServer } from '../bootstrap.js';
-import { GENERIC_INTERNAL_MESSAGE } from '../../errors/http.js';
 
 // ── Helpers ──
 
@@ -825,6 +826,53 @@ describe('Server Bootstrap', () => {
       expect(createAuditService).toHaveBeenCalledWith(
         expect.objectContaining({ writer: auditWriter }),
       );
+    });
+  });
+
+  describe('per-request masked logger isolation', () => {
+    it('creates a distinct masked logger wrapper per request so handler mutations do not leak', () => {
+      const entities = new EntityRegistry();
+      entities.register({
+        name: 'Account',
+        fields: {
+          id: field.id(),
+          secretToken: field.string({ maskedInLogs: true }),
+        },
+      });
+      const customLogger: LoggerService = {
+        debug: vi.fn(),
+        info: vi.fn(),
+        warn: vi.fn(),
+        error: vi.fn(),
+      };
+
+      createServer(makeServerConfig({ entities, logger: customLogger }));
+
+      const routeConfigArg = (registerAllRoutes as any).mock.calls.at(-1)?.[2];
+      expect(routeConfigArg).toBeDefined();
+
+      const auth = {
+        userId: 'user-1',
+        tenantId: 'tenant-1',
+        roles: ['admin'],
+        scopes: [],
+        provider: 'jwt',
+      };
+      const req1Deps = routeConfigArg.createDependencies(auth);
+      const req2Deps = routeConfigArg.createDependencies(auth);
+
+      expect(req1Deps.logger).not.toBe(req2Deps.logger);
+
+      // Mutating req1's logger method must not affect req2
+      const hijackedInfo = vi.fn();
+      req1Deps.logger.info = hijackedInfo;
+
+      req2Deps.logger.info('request-two', { secretToken: 'shh', visible: 'ok' });
+      expect(hijackedInfo).not.toHaveBeenCalled();
+      expect(customLogger.info).toHaveBeenCalledWith('request-two', {
+        secretToken: '***MASKED***',
+        visible: 'ok',
+      });
     });
   });
 });

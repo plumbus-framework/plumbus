@@ -41,7 +41,9 @@ export function MyChat({ sessionId }: { sessionId: string }) {
 
 ```ts
 {
-  messages: ChatUiMessage[];                       // { role, content, sources?, inScope?, refusalReason? }
+  messages: ChatUiMessage[];                       // lazy, referentially stable getter per (committedMessages, streamingMessage) pair
+  committedMessages: ChatUiMessage[];              // completed history — stable reference while assistant tokens stream
+  streamingMessage: ChatUiMessage | null;          // in-flight assistant message during streaming, null once committed
   status: 'idle' | 'streaming' | 'awaiting_confirmation' | 'cooldown' | 'error';
   notices: ChatUiNotice[];                         // { code, message, retryAfterSeconds? }
   pendingConfirmation: ChatUiPendingConfirmation | null;
@@ -50,13 +52,15 @@ export function MyChat({ sessionId }: { sessionId: string }) {
   send: (text: string, extras?: { sessionId?, locale?, extraBody? }) => Promise<void>;
   confirm: (actionId?: string) => Promise<void>;   // real server round-trip — POSTs the confirm decision, then resumes the turn
   decline: (actionId?: string) => Promise<void>;   // real server round-trip — POSTs the reject decision
-  cancel: () => void;                              // local dismiss only — no server call
+  cancel: () => void;                              // flushes partial text, aborts /turn stream, sets status 'idle' — no server call
 }
 ```
 
-- `send(text, extras?)` POSTs a turn. `extras.extraBody` is merged into the request body — use to forward app-specific fields when `registerChatRoutes.beforeTurn` reads them.
+- `committedMessages` + `streamingMessage` let custom UIs memoize committed message rows at O(1) while streaming; `messages` remains a backwards-compatible lazy getter cached per `(committedMessages, streamingMessage)` pair (reading an older hook result never evicts the current result's cached array).
+- `send(text, extras?)` POSTs a turn with frame-batched SSE updates (and a hidden-tab fallback timer). Calling `send()` while a turn is streaming flushes and preserves already-received partial text before aborting the prior stream; synchronous state tracking keeps `clientHistory` accurate even for same-tick `cancel(); send()` or back-to-back `send()` calls. If an SSE stream ends without a terminal event (`turn.completed`, `turn.failed`, `confirmation_required`, `confirmation.resolved`) or rejects with an unexpected `AbortError`, partial text is preserved and `status` becomes `'error'`. `extras.extraBody` is merged into the request body *before* reserved request fields (`sessionId`, `userMessage`, `audience`, `locale`, `clientHistory`), so it cannot overwrite protocol fields, and `clientHistory` is omitted when `persistence !== 'client'` — use it to forward app-specific fields when `registerChatRoutes.beforeTurn` reads them.
 - `confirm(actionId?)` / `decline(actionId?)` POST the decision to `confirmUrl ?? /chat/{chatName}/confirm` — a real server round-trip. On `confirm` the server executes the stored, normalized action through the full pipeline (deny-by-default access preserved) and resumes the turn for a single final answer; both echo the pending `inputSchemaHash` and populate `lastConfirmResult`. `actionId` defaults to `pendingConfirmation.actionId`.
-- `cancel()` resets `status` to `'idle'` without server interaction (local dismiss only — it does **not** resolve the pending action server-side; use `decline` for that).
+- `cancel()` flushes any already-received deltas, aborts any in-flight `/turn` request/stream (leaving `/confirm` unaffected), commits partial text into `committedMessages`, and resets `status` to `'idle'` without server interaction (local dismiss only — it does **not** resolve the pending action server-side; use `decline` for that).
+- Switching `sessionId` to a different session resets all session-scoped state (`committedMessages`, `streamingMessage`, `notices`, `pendingConfirmation`, `lastConfirmResult`, `status: 'idle'`), aborts any active turn stream, and drops late events/confirmations from the old session. Lazy session creation (`send(text, { sessionId: realId })` followed by updating the `sessionId` prop to `realId`) preserves the in-flight request and state without aborting or resetting.
 
 ## Option 2: Headless without React
 
@@ -134,7 +138,7 @@ export function MyChat({ sessionId }: { sessionId: string }) {
   return (
     <div className="my-custom-layout">
       <header>{/* your branding */}</header>
-      <ChatMessages messages={chat.messages} />
+      <ChatMessages messages={chat.committedMessages} streamingMessage={chat.streamingMessage} />
       <ConfirmationDialog
         pendingConfirmation={chat.pendingConfirmation}
         onConfirm={() => chat.confirm(chat.pendingConfirmation?.actionId ?? '')}
@@ -176,7 +180,7 @@ Because a true Bearer fork drops `credentials` and authenticates via the `Author
 
 ## Testing the pure helpers
 
-`applyChatEvent`, `buildTurnRequestBody`, `pushUserMessage` are pure functions. Test them directly with vitest (no jsdom needed):
+`applyChatEvent`, `applyChatEvents`, `buildTurnRequestBody`, `pushUserMessage` are pure functions. Test them directly with vitest (no jsdom needed):
 
 ```ts
 import { applyChatEvent, initialChatUiState } from '@plumbus/chat-ui';

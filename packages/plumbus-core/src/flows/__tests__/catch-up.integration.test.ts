@@ -331,3 +331,49 @@ it('is not starved by schedules that wait for their last run to end', async () =
   await pg.sql`UPDATE flow_schedules SET next_run_at = now() - interval '1 second' WHERE flow_name = 'ready'`;
   expect(await scheduler.poll()).toBe(1);
 });
+
+it('enforces maxCatchUp per schedule across multi-batch polls with >=50 backlogged schedules', async () => {
+  const totalSchedules = 55;
+  const maxCatchUp = 2;
+  const registry = new FlowRegistry();
+  for (let i = 0; i < totalSchedules; i++) {
+    registry.register(
+      defineFlow({
+        name: `backlog-multi-${i}`,
+        domain: 'test',
+        input: z.object({}),
+        steps: [{ name: 'one', type: 'capability' }],
+        schedule: lossless,
+      }),
+    );
+  }
+  const engine = createFlowEngine({
+    db: pg.db,
+    registry,
+    workerId: 'A',
+    logger,
+    stepDeps: { executeCapability: async () => ({ success: true }), evaluateCondition: () => true },
+  });
+  const scheduler = createFlowScheduler({ db: pg.db, registry, engine, logger, maxCatchUp });
+  await scheduler.syncSchedules();
+  // 5 overdue ticks per schedule (first tick 4 hours ago + 4 hourly ticks up to now)
+  await outage(4);
+
+  const poll1 = await scheduler.poll();
+  expect(poll1).toBe(totalSchedules * maxCatchUp);
+
+  const afterPoll1 = await pg.db.select().from(flowScheduleTicksTable);
+  const countsPerSchedule = new Map<string, number>();
+  for (const row of afterPoll1) {
+    countsPerSchedule.set(row.scheduleId, (countsPerSchedule.get(row.scheduleId) ?? 0) + 1);
+  }
+  expect(countsPerSchedule.size).toBe(totalSchedules);
+  for (const count of countsPerSchedule.values()) {
+    expect(count).toBe(maxCatchUp);
+  }
+
+  // Subsequent polls drain the remaining 2 + 1 ticks per schedule cleanly
+  expect(await scheduler.poll()).toBe(totalSchedules * maxCatchUp);
+  expect(await scheduler.poll()).toBe(totalSchedules);
+  expect(await scheduler.poll()).toBe(0);
+});

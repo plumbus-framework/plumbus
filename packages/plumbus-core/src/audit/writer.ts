@@ -28,6 +28,8 @@ function toAuditInsertRow(event: AuditEvent): AuditInsertRow {
   };
 }
 
+const MAX_DATABASE_AUDIT_INSERT_CHUNK = 500;
+
 export function createDatabaseAuditWriter(db: PostgresJsDatabase): AuditWriter {
   return {
     async write(event: AuditEvent): Promise<void> {
@@ -35,6 +37,39 @@ export function createDatabaseAuditWriter(db: PostgresJsDatabase): AuditWriter {
         .insert(auditRecords)
         .values(toAuditInsertRow(event))
         .onConflictDoNothing({ target: auditRecords.id });
+    },
+
+    async writeMany(events: AuditEvent[]): Promise<void> {
+      if (events.length === 0) return;
+      if (events.length === 1) {
+        const first = events[0];
+        if (!first) return;
+        await db
+          .insert(auditRecords)
+          .values(toAuditInsertRow(first))
+          .onConflictDoNothing({ target: auditRecords.id });
+        return;
+      }
+      const rows = events.map(toAuditInsertRow);
+      let persistedCount = 0;
+      for (let i = 0; i < rows.length; i += MAX_DATABASE_AUDIT_INSERT_CHUNK) {
+        const chunk = rows.slice(i, i + MAX_DATABASE_AUDIT_INSERT_CHUNK);
+        try {
+          await db
+            .insert(auditRecords)
+            .values(chunk)
+            .onConflictDoNothing({ target: auditRecords.id });
+          persistedCount += chunk.length;
+        } catch (error) {
+          if (persistedCount > 0) {
+            throw Object.assign(
+              new Error(error instanceof Error ? error.message : String(error), { cause: error }),
+              { persistedCount },
+            );
+          }
+          throw error;
+        }
+      }
     },
   };
 }
@@ -196,6 +231,38 @@ export function createBatchedAuditWriter(
           thresholdFlushQueued = true;
           void flushInternal(false, false);
         }
+      } else {
+        ensureTimer();
+      }
+    },
+
+    async writeMany(events: AuditEvent[]): Promise<void> {
+      if (events.length === 0) return;
+      const rows = events.map(toAuditInsertRow);
+      if (closed) {
+        for (let i = 0; i < rows.length; i += MAX_DATABASE_AUDIT_INSERT_CHUNK) {
+          await db
+            .insert(auditRecords)
+            .values(rows.slice(i, i + MAX_DATABASE_AUDIT_INSERT_CHUNK))
+            .onConflictDoNothing({ target: auditRecords.id });
+        }
+        return;
+      }
+
+      if (queue.length + rows.length > maxQueueSize) {
+        const overflow = queue.length + rows.length - maxQueueSize;
+        if (overflow >= queue.length) {
+          queue.length = 0;
+        } else {
+          queue.splice(0, overflow);
+        }
+        options.onError?.(new Error('Batched audit queue overflow'), overflow);
+      }
+      const accepted = rows.length > maxQueueSize ? rows.slice(rows.length - maxQueueSize) : rows;
+      queue.push(...accepted);
+
+      if (queue.length >= maxBatchSize) {
+        void flushInternal(false, false);
       } else {
         ensureTimer();
       }

@@ -188,7 +188,9 @@ export const paymentChargeEntity = defineEntity({
     { columns: ['provider', 'providerChargeId'], unique: true },
     { columns: ['merchantAccountId', 'requestId'], unique: true },
     ['providerPaymentId'],
-    ['merchantAccountId', 'status'],
+    ['merchantAccountId', 'createdAt'],
+    ['merchantAccountId', 'status', 'createdAt'],
+    ['clientId'],
     ['transferGroup'],
     ['linkId'],
   ],
@@ -320,7 +322,9 @@ export const paymentSubscriptionEntity = defineEntity({
   indexes: [
     { columns: ['provider', 'providerSubscriptionId'], unique: true },
     ['merchantAccountId', 'status'],
+    ['merchantAccountId', 'createdAt'],
     ['billingCustomerId', 'status'],
+    ['billingCustomerId', 'createdAt'],
     ['clientId'],
     ['requestId'],
     ['providerCheckoutId'],
@@ -468,6 +472,7 @@ export const paymentBillingCustomerEntity = defineEntity({
   indexes: [
     { columns: ['provider', 'providerCustomerId'], unique: true },
     { columns: ['tenantId', 'ownerType', 'ownerId', 'provider', 'livemode'], unique: true },
+    ['provider', 'ownerType', 'updatedAt'],
   ],
 });
 

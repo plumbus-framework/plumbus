@@ -2,7 +2,11 @@ import { describe, expect, it, vi } from 'vitest';
 import { EnvelopeError, open, seal } from '../envelope.js';
 import { constantTimeEqual, hmacLookup } from '../lookup.js';
 import { resolveKeyring } from '../keys.js';
-import { createStorageProtection } from '../protection.js';
+import {
+  createStorageProtection,
+  isStaticStorageProtection,
+  type StorageProtection,
+} from '../protection.js';
 import { randomToken } from '../random.js';
 
 const TEST_KEY = randomToken();
@@ -348,6 +352,124 @@ describe('crypto', () => {
       // Sealed by the 0.3.2 (plain-object) keyring: FIXED_KEY as root, key id k1, app app-1.
       const keyring = await resolveKeyring({ activeKey: { id: 'k1', value: FIXED_KEY } }, 'app-1');
       expect(open(keyring, FIXED_ENVELOPE, aad)).toBe('{"userId":"u1"}');
+    });
+
+    it('preserves exact canonical AAD byte parity with special characters and rejects AAD tampering', async () => {
+      const keyring = await resolveKeyring({ activeKey: { id: 'k1', value: FIXED_KEY } }, 'app-1');
+      const specialAad = {
+        applicationId: 'app-"quote"\\slash',
+        recordType: 'session-principal\nline2',
+        schemaVersion: 1,
+        recordRef: 'ref:unicode-\u00e9-\u2603',
+      };
+      const envelope = seal(
+        keyring.subkeys['envelope-aes'] as Buffer,
+        '{"userId":"u1","amr":["pwd"]}',
+        specialAad,
+        'k1',
+      );
+      expect(open(keyring, envelope, specialAad)).toBe('{"userId":"u1","amr":["pwd"]}');
+      // Mutating any single AAD field must fail GCM authentication.
+      expect(() =>
+        open(keyring, envelope, { ...specialAad, recordRef: `${specialAad.recordRef}!` }),
+      ).toThrow(EnvelopeError);
+      expect(() => open(keyring, envelope, { ...specialAad, schemaVersion: 2 })).toThrow(
+        EnvelopeError,
+      );
+    });
+
+    it('tracks static protection via WeakSet (no symbol brand) and isolates internal key material from caller mutations', async () => {
+      const cfg = {
+        activeKey: { id: 'k2', value: TEST_KEY },
+        decryptOnlyKeys: [{ id: 'k1', value: FIXED_KEY }],
+      };
+      const protection = await createStorageProtection(cfg, {
+        applicationId: 'app-1',
+        environment: 'production',
+      });
+
+      expect(isStaticStorageProtection(protection)).toBe(true);
+      expect(Object.getOwnPropertySymbols(protection)).toEqual([]);
+      expect(Object.isFrozen(protection.keyring)).toBe(true);
+
+      // Spreading protection must NOT inherit static-protection identity.
+      const spread = {
+        ...protection,
+        openJson: () => {
+          throw new Error('override');
+        },
+      };
+      expect(isStaticStorageProtection(spread)).toBe(false);
+
+      // Seal a fresh envelope before mutating caller config and exposed keyring buffers.
+      const sealedActive = protection.sealJson('session-principal', 1, 'ref-1', { userId: 'u1' });
+
+      // Mutate original config array/objects and zero out all exposed keyring Buffers.
+      cfg.decryptOnlyKeys.pop();
+      cfg.activeKey.value = FIXED_KEY;
+      for (const record of [
+        protection.keyring.keysById,
+        protection.keyring.subkeys,
+        protection.keyring.envelopeAesByKeyId,
+      ]) {
+        if (!record) continue;
+        for (const key of Object.keys(record)) {
+          record[key]?.fill(0);
+        }
+      }
+
+      // Internal key material must remain completely unaffected.
+      expect(protection.openJson('session-principal', 1, 'ref-1', sealedActive)).toEqual({
+        userId: 'u1',
+      });
+      expect(protection.openJson('session-principal', 1, 'ref-1', FIXED_ENVELOPE)).toEqual({
+        userId: 'u1',
+      });
+    });
+
+    it('snapshots opts.applicationId and freezes the returned StorageProtection instance', async () => {
+      const opts = { applicationId: 'app-1', environment: 'production' };
+      const protection = await createStorageProtection(
+        { activeKey: { id: 'k1', value: FIXED_KEY } },
+        opts,
+      );
+      const sealedBefore = protection.sealJson('session-principal', 1, 'ref-1', { userId: 'u1' });
+
+      // Mutating caller opts.applicationId after construction must have zero effect.
+      opts.applicationId = 'mutated-app';
+      expect(protection.applicationId).toBe('app-1');
+      expect(protection.openJson('session-principal', 1, 'ref-1', sealedBefore)).toEqual({
+        userId: 'u1',
+      });
+      expect(protection.openJson('session-principal', 1, 'ref-1', FIXED_ENVELOPE)).toEqual({
+        userId: 'u1',
+      });
+      const sealedAfter = protection.sealJson('session-principal', 1, 'ref-1', { userId: 'u2' });
+      expect(protection.openJson('session-principal', 1, 'ref-1', sealedAfter)).toEqual({
+        userId: 'u2',
+      });
+
+      // The returned StorageProtection object must be frozen so openJson cannot be replaced.
+      expect(Object.isFrozen(protection)).toBe(true);
+      const originalOpenJson = protection.openJson;
+      expect(() => {
+        (protection as { openJson: StorageProtection['openJson'] }).openJson = () => {
+          throw new Error('strict override');
+        };
+      }).toThrow(TypeError);
+
+      // Sloppy-mode assignment fails silently without mutating openJson or behavior.
+      const sloppyMutate = new Function(
+        'target',
+        'target.openJson = function () { throw new Error("sloppy override"); };',
+      );
+      sloppyMutate(protection);
+
+      expect(protection.openJson).toBe(originalOpenJson);
+      expect(isStaticStorageProtection(protection)).toBe(true);
+      expect(protection.openJson('session-principal', 1, 'ref-1', sealedBefore)).toEqual({
+        userId: 'u1',
+      });
     });
   });
 });

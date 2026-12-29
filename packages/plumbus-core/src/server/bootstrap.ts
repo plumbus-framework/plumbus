@@ -1,5 +1,5 @@
-import type { AISpendLimiter } from '../ai/spend/types.js';
 import type { DecisionRuntimeConfig } from '@plumbus/ai-decision/types';
+import type { AISpendLimiter } from '../ai/spend/types.js';
 // ── Fastify Server Bootstrap ──
 // Wires together all runtime components into a running Fastify server:
 // config loading, database, queue, registries, routes, auth, audit, health check.
@@ -7,60 +7,59 @@ import type { DecisionRuntimeConfig } from '@plumbus/ai-decision/types';
 import { sql } from 'drizzle-orm';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import type { FastifyInstance } from 'fastify';
-import { createFastify } from './fastify.js';
 import { createAIService, singleProviderConfig } from '../ai/ai-service.js';
-import { buildAISecurityConfig } from '../ai/security.js';
 import type { AICostRecord } from '../ai/cost-tracker.js';
 import { createCostTracker } from '../ai/cost-tracker.js';
-import type { AICostContext } from '../types/context.js';
 import type { PromptRegistry } from '../ai/prompt-registry.js';
 import { createProviderAdapter } from '../ai/provider.js';
+import { buildAISecurityConfig } from '../ai/security.js';
 import type { RouteGeneratorConfig } from '../api/route-generator.js';
 import { registerAllRoutes } from '../api/route-generator.js';
-import { GENERIC_INTERNAL_MESSAGE } from '../errors/http.js';
-import { logHookError } from '../errors/hook-log.js';
-import type { AuthAdapter } from '../auth/adapter.js';
-import { createJwtAdapter } from '../auth/adapter.js';
 import {
   type BatchedAuditWriter,
   type BatchedAuditWriterOptions,
   createBatchedAuditWriter,
   createDatabaseAuditWriter,
 } from '../audit/index.js';
-import type { AuditWriter } from '../types/audit.js';
-import type { HttpAuthenticationRuntime } from './authentication-runtime.js';
-import { assertTransactionalIdempotency, type IdempotencyStore } from '../idempotency/index.js';
+import type { AuthAdapter } from '../auth/adapter.js';
+import { createJwtAdapter } from '../auth/adapter.js';
+import { resolveEncryptionKey } from '../data/field-encryption.js';
 import type { EntityRegistry } from '../data/registry.js';
+import { logHookError } from '../errors/hook-log.js';
+import { GENERIC_INTERNAL_MESSAGE } from '../errors/http.js';
 import type { ConsumerRegistry } from '../events/consumer-registry.js';
 import type { EventQueue } from '../events/queue.js';
 import type { EventRegistry } from '../events/registry.js';
-import { registerJobStatusRoute } from '../jobs/routes.js';
-import { createJobDispatchService } from '../jobs/job-dispatch-service.js';
-import { JobExecutionSource } from '../jobs/schema.js';
-import type { CapabilityRegistry } from '../execution/capability-registry.js';
 import type { CapabilityErrorInfo } from '../execution/capability-error-hook.js';
 import { buildCapabilityRuntimeDeps } from '../execution/capability-invocation.js';
+import type { CapabilityRegistry } from '../execution/capability-registry.js';
 import { wireContextDependencies } from '../execution/context-deps.js';
+import type { ContextDependencies } from '../execution/context-factory.js';
 import {
   createInvocationEmitScope,
   resolveInvocationCausationId,
 } from '../execution/invocation-emit-scope.js';
-import type { ContextDependencies } from '../execution/context-factory.js';
 import { createFlowEngine } from '../flows/engine.js';
 import { createFlowService } from '../flows/flow-service.js';
 import type { FlowRegistry } from '../flows/registry.js';
-import { createTranslationService, TranslationRegistry } from '../translations/index.js';
-import type { PlumbusConfig } from '../types/config.js';
-import type { AIService, LoggerService } from '../types/context.js';
-import type { AuthContext } from '../types/security.js';
-import type { TranslationDefinition } from '../types/translation.js';
+import { assertTransactionalIdempotency, type IdempotencyStore } from '../idempotency/index.js';
+import { createJobDispatchService } from '../jobs/job-dispatch-service.js';
+import { registerJobStatusRoute } from '../jobs/routes.js';
+import { JobExecutionSource } from '../jobs/schema.js';
 import type { PlumbusMetrics } from '../observability/metrics.js';
 import { createStructuredLogger, withLogMasking } from '../observability/metrics.js';
-import { resolveEncryptionKey } from '../data/field-encryption.js';
 import {
   warnAiSecurityBlockMode,
   warnEncryptedFieldsWithoutKey,
 } from '../runtime/startup-warnings.js';
+import { createTranslationService, TranslationRegistry } from '../translations/index.js';
+import type { AuditWriter } from '../types/audit.js';
+import type { PlumbusConfig } from '../types/config.js';
+import type { AICostContext, AIService, LoggerService } from '../types/context.js';
+import type { AuthContext } from '../types/security.js';
+import type { TranslationDefinition } from '../types/translation.js';
+import type { HttpAuthenticationRuntime } from './authentication-runtime.js';
+import { createFastify } from './fastify.js';
 
 // ── Server Config ──
 
@@ -232,6 +231,9 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
   const supportedLocales = translationRegistry.getSupportedLocales();
   const resolvedSupportedLocales = supportedLocales.length > 0 ? supportedLocales : [defaultLocale];
   const maskKeys = entities.getMaskedFieldNames();
+  const maskKeySet: ReadonlySet<string> | undefined =
+    maskKeys.length > 0 ? new Set(maskKeys) : undefined;
+  const capRuntime = buildCapabilityRuntimeDeps(capabilities);
   const encryptionKey = resolveEncryptionKey();
   warnEncryptedFieldsWithoutKey(entities, encryptionKey, logger);
   warnAiSecurityBlockMode(config, logger);
@@ -450,14 +452,13 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
       const invocationEmitScope = createInvocationEmitScope();
       const locale = options?.locale ?? defaultLocale;
       const requestLogger = serverConfig.logger
-        ? withLogMasking(serverConfig.logger, maskKeys)
+        ? withLogMasking(serverConfig.logger, maskKeySet)
         : createStructuredLogger({
             component: 'capability',
             tenantId: auth.tenantId,
             actorId: auth.userId,
-            maskKeys,
+            maskKeys: maskKeySet,
           });
-      const capRuntime = buildCapabilityRuntimeDeps(capabilities);
       return wireContextDependencies(
         {
           db,
