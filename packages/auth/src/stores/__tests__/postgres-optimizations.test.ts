@@ -22,6 +22,7 @@ interface SimOptions {
   hasClientBucket?: boolean;
   catalogEstimateMode?: 'live' | 'empty' | 'unsupported';
   catalogStats?: { liveTuples: number; reltuples: number } | null;
+  trackCounts?: 'on' | 'off';
   advisoryLockUnsupported?: boolean;
   rttMs?: number;
   onQuery?: (sql: string, params: unknown[]) => void;
@@ -48,6 +49,7 @@ function createSimPostgres(options: SimOptions = {}) {
   const hasClientBucket = options.hasClientBucket ?? true;
   const catalogEstimateMode = options.catalogEstimateMode ?? 'live';
   let catalogStats: { liveTuples: number; reltuples: number } | null = options.catalogStats ?? null;
+  let trackCounts: 'on' | 'off' = options.trackCounts ?? 'on';
   const rttMs = options.rttMs ?? 0;
 
   const sleep = (ms: number) =>
@@ -86,6 +88,8 @@ function createSimPostgres(options: SimOptions = {}) {
     heldLocks: Set<string>;
     sessionsSnapshot: SimSessionRow[];
     txSnapshot: SimTxRow[];
+    mutatedSessions: boolean;
+    mutatedTx: boolean;
   }) {
     function unsafe(query: string, params: unknown[] = []) {
       let arrayMode = false;
@@ -174,6 +178,7 @@ function createSimPostgres(options: SimOptions = {}) {
           const victimIds = new Set(preExisting.slice(keepExisting).map((s) => s.id));
           sessions = sessions.filter((s) => !victimIds.has(s.id));
           sessions.push(record);
+          if (txState) txState.mutatedSessions = true;
           return [{ evicted: victimIds.size }];
         }
 
@@ -190,6 +195,7 @@ function createSimPostgres(options: SimOptions = {}) {
             });
           const victimIds = new Set(matching.slice(keep).map((s) => s.id));
           sessions = sessions.filter((s) => !victimIds.has(s.id));
+          if (txState) txState.mutatedSessions = true;
           return [{ evicted: victimIds.size }];
         }
 
@@ -208,6 +214,7 @@ function createSimPostgres(options: SimOptions = {}) {
             expiresAt: new Date(String(params[8])),
           };
           sessions.push(record);
+          if (txState) txState.mutatedSessions = true;
           return [];
         }
 
@@ -236,20 +243,32 @@ function createSimPostgres(options: SimOptions = {}) {
           if (catalogEstimateMode === 'empty') {
             return [];
           }
+          if (lower.includes("current_setting('track_counts'") && trackCounts !== 'on') {
+            return [{ estimate: null }];
+          }
           const liveTuples = catalogStats ? catalogStats.liveTuples : transactions.length;
           const reltuples = catalogStats ? catalogStats.reltuples : transactions.length;
+          if (lower.includes('pg_stat_get_live_tuples(c.oid), 0) <= 0') && liveTuples <= 0) {
+            return [{ estimate: null }];
+          }
           return [{ estimate: Math.max(liveTuples, Math.trunc(reltuples)) }];
         }
 
-        // countUpTo on auth_login_transactions
-        if (lower.includes('from (select 1 from "auth_login_transactions"')) {
-          const lim = Number(params[0]);
-          return [{ count: Math.min(transactions.length, lim) }];
-        }
+        // Single-statement multi-bucket fair eviction with in-statement overflow_budget CTE
+        if (
+          lower.includes('with overflow_budget as') &&
+          lower.includes('top_buckets as') &&
+          lower.includes('"auth_login_transactions"')
+        ) {
+          const maxBatch = Number(params[0]);
+          const cap = Number(params[1]);
+          const countLimit = Number(params[2]);
+          const cappedCount = Math.min(transactions.length, countLimit);
+          const toEvict = Math.min(maxBatch, Math.max(0, cappedCount - cap + 1));
+          if (toEvict <= 0) {
+            return [{ count_before: cappedCount, evicted: 0 }];
+          }
 
-        // Single-statement multi-bucket fair eviction on auth_login_transactions
-        if (lower.includes('with top_buckets as') && lower.includes('"auth_login_transactions"')) {
-          const maxDelete = Number(params[0]);
           const byBucket = new Map<string, SimTxRow[]>();
           for (const row of transactions) {
             if (row.clientBucket !== null) {
@@ -276,11 +295,11 @@ function createSimPostgres(options: SimOptions = {}) {
               if (a.minCreatedAt !== b.minCreatedAt) return a.minCreatedAt - b.minCreatedAt;
               return a.bucket.localeCompare(b.bucket);
             })
-            .slice(0, maxDelete);
+            .slice(0, toEvict);
 
           const ranked: Array<{ row: SimTxRow; remainingDepth: number }> = [];
           for (const b of topBuckets) {
-            const take = Math.min(maxDelete, b.rows.length - 1);
+            const take = Math.min(toEvict, b.rows.length - 1);
             for (let i = 0; i < take; i++) {
               const row = b.rows[i];
               if (row) {
@@ -296,23 +315,55 @@ function createSimPostgres(options: SimOptions = {}) {
             return dt !== 0 ? dt : a.row.id.localeCompare(b.row.id);
           });
 
-          const bucketVictims = ranked.slice(0, maxDelete).map((r) => r.row);
+          const bucketVictims = ranked.slice(0, toEvict).map((r) => r.row);
           const victimIds = new Set(bucketVictims.map((v) => v.id));
 
-          let fallbackVictims: SimTxRow[] = [];
-          if (bucketVictims.length < maxDelete) {
-            fallbackVictims = transactions
+          if (bucketVictims.length < toEvict) {
+            const fallbackVictims = transactions
               .filter((r) => !victimIds.has(r.id))
               .sort((a, b) => {
                 const dt = a.createdAt.getTime() - b.createdAt.getTime();
                 return dt !== 0 ? dt : a.id.localeCompare(b.id);
               })
-              .slice(0, maxDelete - bucketVictims.length);
+              .slice(0, toEvict - bucketVictims.length);
             for (const v of fallbackVictims) victimIds.add(v.id);
           }
 
           transactions = transactions.filter((row) => !victimIds.has(row.id));
-          return [...bucketVictims, ...fallbackVictims].map((v) => ({ id: v.id }));
+          if (txState) txState.mutatedTx = true;
+          return [{ count_before: cappedCount, evicted: victimIds.size }];
+        }
+
+        // Single-statement oldest-first eviction (pre-0002) with in-statement overflow_budget CTE
+        if (
+          lower.includes('with overflow_budget as') &&
+          lower.includes('victims as') &&
+          lower.includes('"auth_login_transactions"')
+        ) {
+          const maxBatch = Number(params[0]);
+          const cap = Number(params[1]);
+          const countLimit = Number(params[2]);
+          const cappedCount = Math.min(transactions.length, countLimit);
+          const toEvict = Math.min(maxBatch, Math.max(0, cappedCount - cap + 1));
+          if (toEvict <= 0) {
+            return [{ count_before: cappedCount, evicted: 0 }];
+          }
+          const victims = [...transactions]
+            .sort((a, b) => {
+              const dt = a.createdAt.getTime() - b.createdAt.getTime();
+              return dt !== 0 ? dt : a.id.localeCompare(b.id);
+            })
+            .slice(0, toEvict);
+          const victimIds = new Set(victims.map((v) => v.id));
+          transactions = transactions.filter((row) => !victimIds.has(row.id));
+          if (txState) txState.mutatedTx = true;
+          return [{ count_before: cappedCount, evicted: victimIds.size }];
+        }
+
+        // countUpTo on auth_login_transactions
+        if (lower.includes('from (select 1 from "auth_login_transactions"')) {
+          const lim = Number(params[0]);
+          return [{ count: Math.min(transactions.length, lim) }];
         }
 
         // evictOldestForBinding CTE on auth_login_transactions
@@ -446,6 +497,8 @@ function createSimPostgres(options: SimOptions = {}) {
           heldLocks: new Set<string>(),
           sessionsSnapshot: sessions.map((s) => ({ ...s })),
           txSnapshot: transactions.map((r) => ({ ...r })),
+          mutatedSessions: false,
+          mutatedTx: false,
         };
         try {
           const result = await fn(makeClient(state));
@@ -455,10 +508,11 @@ function createSimPostgres(options: SimOptions = {}) {
           releaseAdvisoryLocks(state.heldLocks);
           return result;
         } catch (error) {
-          // Restore state only for non-concurrent single-tx rollback tests
+          // Only restore tables this transaction actually mutated (an aborted empty tx
+          // must never clobber committed writes from concurrent transactions).
           if (activeAdvisoryLocks.size <= state.heldLocks.size) {
-            sessions = state.sessionsSnapshot;
-            transactions = state.txSnapshot;
+            if (state.mutatedSessions) sessions = state.sessionsSnapshot;
+            if (state.mutatedTx) transactions = state.txSnapshot;
           }
           queryLog.push('ROLLBACK');
           rollbacks += 1;
@@ -499,6 +553,9 @@ function createSimPostgres(options: SimOptions = {}) {
     },
     setCatalogStats(stats: { liveTuples: number; reltuples: number } | null) {
       catalogStats = stats;
+    },
+    setTrackCounts(mode: 'on' | 'off') {
+      trackCounts = mode;
     },
     stats: () => ({
       activeLocks: activeAdvisoryLocks.size,
@@ -896,11 +953,14 @@ describe('postgres login transaction store optimizations', () => {
     sim.clearLog();
     await store.create(makeTxRecord('legit-new', 200_000, 'bucket-bob'));
 
-    // 5 RTTs: pg_class estimate -> expired delete -> exact countUpTo -> single batched fair delete -> insert
-    expect(sim.queryLog).toHaveLength(5);
+    // pg_class estimate -> expired delete -> exact countUpTo -> locked single batched fair delete (BEGIN, lock, CTE, COMMIT) -> insert
+    expect(sim.queryLog).toHaveLength(8);
     expect(sim.queryLog[2]).toContain('from (select 1 from');
-    expect(sim.queryLog[3]).toContain('where client_bucket is not null');
-    expect(sim.queryLog[3]).not.toContain('coalesce(client_bucket');
+    expect(sim.queryLog[4]).toContain('pg_advisory_xact_lock');
+    expect(sim.queryLog[5]).toContain('with overflow_budget as');
+    expect(sim.queryLog[5]).toContain('where client_bucket is not null');
+    expect(sim.queryLog[5]).not.toContain('coalesce(client_bucket');
+    expect(sim.stats().activeLocks).toBe(0);
     // 100,064 - 64 evicted + 1 inserted = 100,001
     expect(sim.transactions).toHaveLength(100_001);
     // Legitimate user and legacy NULL row were NEVER touched
@@ -941,7 +1001,10 @@ describe('postgres login transaction store optimizations', () => {
 
     sim.clearLog();
     await store.create(makeTxRecord('after-null-flood', 200_000, null));
-    expect(sim.queryLog).toHaveLength(5);
+    expect(sim.queryLog).toHaveLength(8);
+    expect(sim.queryLog[4]).toContain('pg_advisory_xact_lock');
+    expect(sim.queryLog[5]).toContain('with overflow_budget as');
+    expect(sim.stats().activeLocks).toBe(0);
     expect(sim.transactions).toHaveLength(100_001);
     expect(sim.transactions.some((r) => r.stateHash === 'state-null-0')).toBe(false);
     expect(sim.transactions.some((r) => r.stateHash === 'state-null-63')).toBe(false);
@@ -986,7 +1049,7 @@ describe('postgres login transaction store optimizations', () => {
     expect(sim.transactions).toHaveLength(2_030);
     expect(sim.transactions.some((r) => r.stateHash === 'state-live-0')).toBe(true);
     expect(sim.transactions.some((r) => r.stateHash === 'state-live-1999')).toBe(true);
-    expect(sim.queryLog.some((q) => q.includes('with top_buckets as'))).toBe(false);
+    expect(sim.queryLog.some((q) => q.includes('top_buckets as'))).toBe(false);
     // Exact count ran ONCE on the first create, then headroom budget served the next 29 creates in 1 INSERT each.
     expect(sim.queryLog.filter((q) => q.includes('from (select 1 from'))).toHaveLength(1);
     expect(sim.queryLog.filter((q) => q.includes('pg_catalog.pg_class'))).toHaveLength(1);
@@ -1047,7 +1110,7 @@ describe('postgres login transaction store optimizations', () => {
     // All 400 expired rows removed, all 99,700 live rows untouched + 10 new rows = 99,710.
     expect(sim.transactions).toHaveLength(99_710);
     expect(sim.transactions.some((r) => r.stateHash === 'state-live-0')).toBe(true);
-    expect(sim.queryLog.some((q) => q.includes('with top_buckets as'))).toBe(false);
+    expect(sim.queryLog.some((q) => q.includes('top_buckets as'))).toBe(false);
   });
 
   it('stale-high catalog estimate with 63 rows over cap evicts exact overflow, never repeated 64-row batches', async () => {
@@ -1222,7 +1285,7 @@ describe('postgres login transaction store optimizations', () => {
     await store1.create(makeTxRecord('c1', 9, 'bucket-c'));
 
     // Single eviction statement (not 2 or 3 GROUP BY passes!)
-    expect(sim1.queryLog.filter((q) => q.includes('with top_buckets as'))).toHaveLength(1);
+    expect(sim1.queryLog.filter((q) => q.includes('top_buckets as'))).toHaveLength(1);
     expect(sim1.transactions).toHaveLength(6);
     expect(sim1.transactions.filter((r) => r.clientBucket === 'bucket-a').map((r) => r.id)).toEqual(
       ['a3', 'a4'],
@@ -1257,7 +1320,7 @@ describe('postgres login transaction store optimizations', () => {
     sim2.clearLog();
     await store2.create(makeTxRecord('d1', 30, 'bucket-d'));
 
-    expect(sim2.queryLog.filter((q) => q.includes('with top_buckets as'))).toHaveLength(1);
+    expect(sim2.queryLog.filter((q) => q.includes('top_buckets as'))).toHaveLength(1);
     expect(sim2.transactions).toHaveLength(8);
     expect(sim2.transactions.filter((r) => r.clientBucket === 'bucket-a').map((r) => r.id)).toEqual(
       ['a4', 'a5'],
@@ -1289,7 +1352,7 @@ describe('postgres login transaction store optimizations', () => {
     sim3.clearLog();
     await store3.create(makeTxRecord('new', 30, 'bucket-new'));
 
-    expect(sim3.queryLog.filter((q) => q.includes('with top_buckets as'))).toHaveLength(1);
+    expect(sim3.queryLog.filter((q) => q.includes('top_buckets as'))).toHaveLength(1);
     expect(sim3.transactions).toHaveLength(3);
     // Evicted: a1 (depth 2), then b1@1 and n1@2 (oldest depth-1). Survivors: n2, a2, new.
     expect(sim3.transactions.map((r) => r.stateHash).sort()).toEqual([
@@ -1439,5 +1502,199 @@ describe('postgres login transaction store optimizations', () => {
     expect(sim.queryLog[1]?.toLowerCase()).toMatch(/^insert into/);
     const bindingHash = protection.hmac('binding-hmac', 'returning-browser');
     expect(sim.transactions.filter((r) => r.browserBindingHash === bindingHash)).toHaveLength(3);
+  });
+
+  it('enforces cap under stale-low frozen stats across multiple 2s TTLs and track_counts=off', async () => {
+    const base = Date.parse('2026-01-01T00:00:00.000Z');
+    const cap = 300;
+    const seedRows = (n: number): SimTxRow[] =>
+      Array.from({ length: n }, (_, i) => ({
+        id: `seed-${i}`,
+        applicationId: 'app-1',
+        stateHash: `state-seed-${i}`,
+        browserBindingHash: `bind-seed-${i}`,
+        providerId: 'oidc',
+        payloadEnvelope: 'env',
+        clientBucket: 'bucket-heavy',
+        schemaVersion: 1,
+        createdAt: new Date(base + i),
+        expiresAt: new Date(base + 600_000),
+      }));
+
+    // Case 1: { liveTuples: 100, reltuples: 100 } frozen across 5+ headroom TTL windows (10+ seconds),
+    // starting at 300 rows and inserting 400 more sequentially — must converge to 300 (never 700!).
+    let fakeNow = base;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => fakeNow);
+    try {
+      const simFrozen100 = createSimPostgres({
+        catalogStats: { liveTuples: 100, reltuples: 100 },
+      });
+      simFrozen100.transactions = seedRows(300);
+      const storeFrozen100 = createPostgresLoginTransactionStore(simFrozen100.db, {
+        maxOutstandingTransactions: cap,
+      });
+      for (let i = 0; i < 400; i++) {
+        // Advance wall clock by 2.5s every 10 creates (beyond HEADROOM_TTL_MS=2000ms)
+        if (i > 0 && i % 10 === 0) fakeNow += 2_500;
+        await storeFrozen100.create(makeTxRecord(`f100-${i}`, 10_000 + i, 'bucket-flood'));
+      }
+      expect(simFrozen100.transactions).toHaveLength(cap);
+
+      // Case 2: { liveTuples: 1, reltuples: -1 } frozen across multiple 2s TTL windows (400 creates from empty)
+      const simFrozenOne = createSimPostgres({
+        catalogStats: { liveTuples: 1, reltuples: -1 },
+      });
+      const storeFrozenOne = createPostgresLoginTransactionStore(simFrozenOne.db, {
+        maxOutstandingTransactions: cap,
+      });
+      for (let i = 0; i < 400; i++) {
+        if (i > 0 && i % 10 === 0) fakeNow += 2_500;
+        await storeFrozenOne.create(makeTxRecord(`f1-${i}`, 20_000 + i, 'bucket-flood'));
+      }
+      expect(simFrozenOne.transactions).toHaveLength(cap);
+
+      // Case 3: { liveTuples: 0, reltuples: 100 } (e.g. post-pg_stat_reset with stale reltuples)
+      // estimateRowCount() immediately returns null -> exact count runs on create #1!
+      const simZeroLive = createSimPostgres({
+        catalogStats: { liveTuples: 0, reltuples: 100 },
+      });
+      simZeroLive.transactions = seedRows(300);
+      const storeZeroLive = createPostgresLoginTransactionStore(simZeroLive.db, {
+        maxOutstandingTransactions: cap,
+      });
+      await storeZeroLive.create(makeTxRecord('z-0', 30_000, 'bucket-new'));
+      expect(simZeroLive.transactions).toHaveLength(cap);
+      expect(simZeroLive.queryLog.some((q) => q.includes('from (select 1 from'))).toBe(true);
+
+      // Case 4: track_counts = 'off' with positive { liveTuples: 100, reltuples: 100 }
+      // estimateRowCount() immediately returns null -> exact count runs on create #1!
+      const simTrackOff = createSimPostgres({
+        catalogStats: { liveTuples: 100, reltuples: 100 },
+        trackCounts: 'off',
+      });
+      simTrackOff.transactions = seedRows(300);
+      const storeTrackOff = createPostgresLoginTransactionStore(simTrackOff.db, {
+        maxOutstandingTransactions: cap,
+      });
+      for (let i = 0; i < 50; i++) {
+        if (i > 0 && i % 5 === 0) fakeNow += 2_500;
+        await storeTrackOff.create(makeTxRecord(`toff-${i}`, 40_000 + i, 'bucket-flood'));
+      }
+      expect(simTrackOff.transactions).toHaveLength(cap);
+      expect(simTrackOff.queryLog.some((q) => q.includes('from (select 1 from'))).toBe(true);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('concurrent batch eviction starting at 363 rows (cap 300) never double-deletes down to 237 rows', async () => {
+    const base = Date.parse('2026-01-01T00:00:00.000Z');
+    const cap = 300;
+    const makeSeed363 = (): SimTxRow[] =>
+      Array.from({ length: 363 }, (_, i) => ({
+        id: `row-${String(i).padStart(4, '0')}`,
+        applicationId: 'app-1',
+        stateHash: `state-row-${i}`,
+        browserBindingHash: `bind-row-${i}`,
+        providerId: 'oidc',
+        payloadEnvelope: 'env',
+        clientBucket: 'bucket-heavy',
+        schemaVersion: 1,
+        createdAt: new Date(base + i),
+        expiresAt: new Date(base + 600_000),
+      }));
+
+    // 1. Standard PostgreSQL with advisory locks: two concurrent stores at 363 rows
+    const sim = createSimPostgres({ rttMs: 1 });
+    sim.transactions = makeSeed363();
+    const store1 = createPostgresLoginTransactionStore(sim.db, {
+      maxOutstandingTransactions: cap,
+    });
+    const store2 = createPostgresLoginTransactionStore(sim.db, {
+      maxOutstandingTransactions: cap,
+    });
+    await Promise.all([
+      store1.create(makeTxRecord('c1', 10_000, 'bucket-legit-1')),
+      store2.create(makeTxRecord('c2', 10_001, 'bucket-legit-2')),
+    ]);
+    // Must land at 300 or 301 rows — NEVER 237!
+    expect(sim.transactions.length).toBeGreaterThanOrEqual(299);
+    expect(sim.transactions.length).toBeLessThanOrEqual(301);
+    expect(sim.stats().activeLocks).toBe(0);
+    expect(sim.stats().totalLocksAcquired).toBe(sim.stats().totalLocksReleased);
+
+    // 2. High contention (8 concurrent stores at 363 rows): never drops below 299
+    const sim8 = createSimPostgres({ rttMs: 1 });
+    sim8.transactions = makeSeed363();
+    const stores8 = Array.from({ length: 8 }, () =>
+      createPostgresLoginTransactionStore(sim8.db, { maxOutstandingTransactions: cap }),
+    );
+    await Promise.all(
+      stores8.map((s, idx) => s.create(makeTxRecord(`c8-${idx}`, 20_000 + idx, `bucket-u-${idx}`))),
+    );
+    expect(sim8.transactions.length).toBeGreaterThanOrEqual(299);
+    expect(sim8.transactions.length).toBeLessThanOrEqual(cap + 8);
+    expect(sim8.stats().activeLocks).toBe(0);
+
+    // 3. Advisory locks unsupported (SQLSTATE 42883): in-statement overflow_budget STILL prevents 237!
+    const simNoLock = createSimPostgres({ rttMs: 1, advisoryLockUnsupported: true });
+    simNoLock.transactions = makeSeed363();
+    const nl1 = createPostgresLoginTransactionStore(simNoLock.db, {
+      maxOutstandingTransactions: cap,
+    });
+    const nl2 = createPostgresLoginTransactionStore(simNoLock.db, {
+      maxOutstandingTransactions: cap,
+    });
+    await Promise.all([
+      nl1.create(makeTxRecord('nl-1', 30_000, 'bucket-nl-1')),
+      nl2.create(makeTxRecord('nl-2', 30_001, 'bucket-nl-2')),
+    ]);
+    expect(simNoLock.transactions.length).toBeGreaterThanOrEqual(299);
+    expect(simNoLock.transactions.length).toBeLessThanOrEqual(301);
+
+    // 4. Default REPEATABLE READ DB: auto-upgrades eviction tx to explicit READ COMMITTED + lock
+    const simRR = createSimPostgres({ rttMs: 1, defaultIsolation: 'repeatable read' });
+    simRR.transactions = makeSeed363();
+    const rr1 = createPostgresLoginTransactionStore(simRR.db, {
+      maxOutstandingTransactions: cap,
+    });
+    const rr2 = createPostgresLoginTransactionStore(simRR.db, {
+      maxOutstandingTransactions: cap,
+    });
+    await Promise.all([
+      rr1.create(makeTxRecord('rr-1', 40_000, 'bucket-rr-1')),
+      rr2.create(makeTxRecord('rr-2', 40_001, 'bucket-rr-2')),
+    ]);
+    expect(simRR.transactions.length).toBeGreaterThanOrEqual(299);
+    expect(simRR.transactions.length).toBeLessThanOrEqual(301);
+    expect(
+      simRR.queryLog.some((q) =>
+        q.toLowerCase().includes('set transaction isolation level read committed'),
+      ),
+    ).toBe(true);
+    expect(simRR.stats().activeLocks).toBe(0);
+
+    // 5. Pre-0002 schema (no client_bucket column): oldest-first eviction also never double-deletes
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const simLegacy = createSimPostgres({ rttMs: 1, hasClientBucket: false });
+      simLegacy.transactions = makeSeed363();
+      const leg1 = createPostgresLoginTransactionStore(simLegacy.db, {
+        maxOutstandingTransactions: cap,
+      });
+      const leg2 = createPostgresLoginTransactionStore(simLegacy.db, {
+        maxOutstandingTransactions: cap,
+      });
+      await Promise.all([
+        leg1.create(makeTxRecord('leg-1', 50_000, 'bucket-leg-1')),
+        leg2.create(makeTxRecord('leg-2', 50_001, 'bucket-leg-2')),
+      ]);
+      expect(simLegacy.transactions.length).toBeGreaterThanOrEqual(299);
+      expect(simLegacy.transactions.length).toBeLessThanOrEqual(301);
+      expect(simLegacy.queryLog.filter((q) => q.includes('client_bucket'))).toEqual([]);
+      expect(simLegacy.stats().activeLocks).toBe(0);
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

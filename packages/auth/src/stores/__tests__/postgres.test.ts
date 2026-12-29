@@ -250,6 +250,39 @@ describe.runIf(pgEnabled && Boolean(databaseUrl))('postgres auth stores', () => 
       expect(badA).toBe(149);
       expect(badB).toBe(149);
     });
+
+    it('concurrent creates starting at 363 rows (cap 300) never double-evict excess live rows on live PG', async () => {
+      const cap = 300;
+      await sql`
+        insert into auth_login_transactions (
+          application_id, state_hash, browser_binding_hash, provider_id,
+          payload_envelope, schema_version, created_at, expires_at, client_bucket
+        )
+        select
+          'app-cap',
+          'state-conc-' || g,
+          'bind-conc-' || g,
+          'oidc',
+          'env',
+          1,
+          ${new Date(base + 10).toISOString()}::timestamptz + (g * interval '1 millisecond'),
+          ${new Date(base + 600_000).toISOString()}::timestamptz,
+          'bucket-heavy'
+        from generate_series(1, 363) as g
+      `;
+      await sql`ANALYZE auth_login_transactions`;
+
+      const store1 = createPostgresLoginTransactionStore(db, { maxOutstandingTransactions: cap });
+      const store2 = createPostgresLoginTransactionStore(db, { maxOutstandingTransactions: cap });
+      await Promise.all([
+        store1.create(pending('conc-new-1', 10_000, 'bucket-legit-1')),
+        store2.create(pending('conc-new-2', 10_001, 'bucket-legit-2')),
+      ]);
+
+      const remaining = await rowCount();
+      expect(remaining).toBeGreaterThanOrEqual(299);
+      expect(remaining).toBeLessThanOrEqual(301);
+    });
   });
 
   it('consume is single-winner under parallel contention', async () => {
