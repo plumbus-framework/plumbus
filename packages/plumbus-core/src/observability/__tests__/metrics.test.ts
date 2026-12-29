@@ -394,6 +394,35 @@ describe('Observability', () => {
       expect(calls[0]?.ssn).toBe('***MASKED***');
       expect(calls[0]?.name).toBe('Alice');
     });
+
+    it('accepts precomputed ReadonlySet<string> in withLogMasking and createStructuredLogger', () => {
+      const lines: string[] = [];
+      const spy = vi.spyOn(console, 'info').mockImplementation((line: string) => {
+        lines.push(line);
+      });
+      const keySet: ReadonlySet<string> = new Set(['secret', 'email']);
+
+      const structured = createStructuredLogger({ maskKeys: keySet });
+      structured.info('msg', { secret: 's', nested: { email: 'a@b.com' }, ok: 1 });
+      const parsed = JSON.parse(lines[0] ?? '{}') as { metadata?: Record<string, unknown> };
+      expect(parsed.metadata).toEqual({
+        secret: '***MASKED***',
+        nested: { email: '***MASKED***' },
+        ok: 1,
+      });
+
+      const base = {
+        debug: vi.fn(),
+        info: vi.fn(),
+        warn: vi.fn(),
+        error: vi.fn(),
+      };
+      expect(withLogMasking(base, new Set<string>())).toBe(base);
+      const wrapped = withLogMasking(base, keySet);
+      wrapped.info('hi', { secret: 'x', ok: true });
+      expect(base.info).toHaveBeenCalledWith('hi', { secret: '***MASKED***', ok: true });
+      spy.mockRestore();
+    });
   });
 
   describe('memory bounds', () => {

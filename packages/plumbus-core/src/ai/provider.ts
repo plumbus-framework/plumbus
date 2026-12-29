@@ -2118,7 +2118,7 @@ async function* parseSSEStream(
 
   const reader = resp.body.getReader();
   const decoder = new TextDecoder();
-  let buffer = '';
+  const pendingParts: string[] = [];
   let currentEvent = '';
   let reachedEof = false;
 
@@ -2130,17 +2130,31 @@ async function* parseSSEStream(
         break;
       }
 
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() ?? ''; // Keep incomplete line in buffer
+      const text = decoder.decode(value, { stream: true });
+      if (text.length === 0) continue;
 
-      for (const line of lines) {
-        if (line.startsWith('event: ')) {
-          currentEvent = line.slice(7).trim();
-          continue;
+      let start = 0;
+      let nl = text.indexOf('\n', start);
+      if (nl === -1) {
+        pendingParts.push(text);
+        continue;
+      }
+
+      while (nl !== -1) {
+        let line: string;
+        if (pendingParts.length > 0) {
+          if (nl > start) {
+            pendingParts.push(text.slice(start, nl));
+          }
+          line = pendingParts.join('');
+          pendingParts.length = 0;
+        } else {
+          line = text.slice(start, nl);
         }
 
-        if (line.startsWith('data: ')) {
+        if (line.startsWith('event: ')) {
+          currentEvent = line.slice(7).trim();
+        } else if (line.startsWith('data: ')) {
           const data = line.slice(6);
           if (data === '[DONE]') {
             yield { type: 'done' };
@@ -2148,13 +2162,21 @@ async function* parseSSEStream(
           }
 
           const event = parseChunk(currentEvent, data);
-          if (!event) continue;
-          if (Array.isArray(event)) {
-            for (const e of event) yield e;
-          } else {
-            yield event;
+          if (event) {
+            if (Array.isArray(event)) {
+              for (const e of event) yield e;
+            } else {
+              yield event;
+            }
           }
         }
+
+        start = nl + 1;
+        nl = text.indexOf('\n', start);
+      }
+
+      if (start < text.length) {
+        pendingParts.push(text.slice(start));
       }
     }
   } finally {

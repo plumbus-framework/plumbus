@@ -3,7 +3,7 @@ import { createAuditService } from '../audit/service.js';
 import type { EntityRegistry } from '../data/registry.js';
 import { createEventEmitter } from '../events/emitter.js';
 import type { EventRegistry } from '../events/registry.js';
-import type { AuditService } from '../types/audit.js';
+import type { AuditService, AuditWriter } from '../types/audit.js';
 import type { ContextDependencies } from '../types/context.js';
 import type { AuthContext } from '../types/security.js';
 import { createTransactionRunner } from './transactional-outbox.js';
@@ -14,6 +14,8 @@ export interface WireContextDependenciesOptions {
   entities: EntityRegistry;
   events: EventRegistry;
   audit?: AuditService;
+  /** Optional shared AuditWriter passed to `createAuditService` when `audit` is omitted. */
+  auditWriter?: AuditWriter;
   bypassTenantScope?: boolean;
   correlationId?: string;
   getCausationId?: () => string | undefined;
@@ -28,7 +30,13 @@ export function wireContextDependencies(
   options: WireContextDependenciesOptions,
   extras: Partial<ContextDependencies> = {},
 ): ContextDependencies {
-  const audit = options.audit ?? createAuditService({ db: options.db, auth: options.auth });
+  const audit =
+    options.audit ??
+    createAuditService({
+      db: options.db,
+      auth: options.auth,
+      ...(options.auditWriter ? { writer: options.auditWriter } : {}),
+    });
   const data = options.entities.createDataService({
     db: options.db,
     auth: options.auth,

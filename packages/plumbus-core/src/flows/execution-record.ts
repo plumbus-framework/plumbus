@@ -15,6 +15,7 @@ export const flowAuthSchema = z.object({
   providerId: z.string().optional(),
   internal: z.boolean().optional(),
 });
+export type FlowAuthSnapshot = z.infer<typeof flowAuthSchema>;
 export interface FlowStartOptions {
   executionId?: string;
   correlationId?: string;
@@ -22,20 +23,22 @@ export interface FlowStartOptions {
   scheduleId?: string;
   scheduleTickId?: string;
 }
-/** Persist only. Callers own transaction boundaries and post-commit notifications. */
-export async function createFlowExecutionRecord(
-  db: PostgresJsDatabase,
+export type FlowExecutionInsertRow = typeof flowExecutionsTable.$inferInsert;
+
+/** Validate inputs and build a `flow_executions` insert row without touching the database. */
+export function buildFlowExecutionRecord(
   flow: FlowDefinition,
   input: unknown,
   auth: AuthContext,
   options: FlowStartOptions = {},
-) {
+  authSnapshot?: FlowAuthSnapshot,
+): FlowExecutionInsertRow {
   const parsed = flow.input.safeParse(input);
   if (!parsed.success)
     throw new DataValidationError(`Flow "${flow.name}": invalid input`, { flowName: flow.name });
   const state = flow.state?.safeParse({});
   const id = options.executionId ?? randomUUID();
-  await db.insert(flowExecutionsTable).values({
+  return {
     id,
     flowName: flow.name,
     domain: flow.domain,
@@ -47,11 +50,22 @@ export async function createFlowExecutionRecord(
     retryCount: 0,
     actor: auth.userId ?? 'system',
     tenantId: auth.tenantId ?? null,
-    authSnapshotJson: flowAuthSchema.parse(auth),
+    authSnapshotJson: authSnapshot ?? flowAuthSchema.parse(auth),
     correlationId: options.correlationId ?? null,
     triggerEventId: options.triggerEventId ?? null,
     scheduleId: options.scheduleId,
     scheduleTickId: options.scheduleTickId,
-  });
-  return { id, flowName: flow.name, status: 'created' };
+  };
+}
+/** Persist only. Callers own transaction boundaries and post-commit notifications. */
+export async function createFlowExecutionRecord(
+  db: PostgresJsDatabase,
+  flow: FlowDefinition,
+  input: unknown,
+  auth: AuthContext,
+  options: FlowStartOptions = {},
+) {
+  const row = buildFlowExecutionRecord(flow, input, auth, options);
+  await db.insert(flowExecutionsTable).values(row);
+  return { id: row.id as string, flowName: flow.name, status: 'created' };
 }

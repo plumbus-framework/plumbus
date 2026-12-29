@@ -445,8 +445,10 @@ async function runBatchBrainAndTts(args: {
       if (!playingEmitted) {
         await pushEvent(createAgentStateEvent('Playing'));
         playingEmitted = true;
+        if (args.args.abortSignal?.aborted) break;
       }
       await args.args.onAudioChunk?.(audioChunk);
+      if (args.args.abortSignal?.aborted) break;
       await args.transportProvider.publishAudio?.(audioChunk);
     }
   }

@@ -1,6 +1,16 @@
-import { generateKeyPairSync, sign } from 'node:crypto';
-import { describe, expect, it, vi } from 'vitest';
+import { generateKeyPairSync, sign, verify } from 'node:crypto';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createOidcAdapter } from '../oidc-adapter.js';
+
+vi.mock('node:crypto', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:crypto')>();
+  return {
+    ...actual,
+    verify: vi.fn(actual.verify),
+  };
+});
+
+const verifyMock = vi.mocked(verify);
 
 const ISSUER = 'https://auth.example.com';
 const AUDIENCE = 'my-app';
@@ -389,4 +399,510 @@ describe('createOidcAdapter temporal claims', () => {
     expect(await adapter.authenticate(`Bearer ${signRsaJwt(validPayload())}`)).not.toBeNull();
     expect(warn).not.toHaveBeenCalled();
   });
+});
+
+describe('createOidcAdapter verified-token cache and JWKS indexing', () => {
+  beforeEach(() => {
+    verifyMock.mockClear();
+  });
+
+  it('reuses cached verification without calling crypto.verify again on cache hits', async () => {
+    const adapter = createOidcAdapter({
+      issuer: ISSUER,
+      audience: AUDIENCE,
+      jwksUri: `${ISSUER}/.well-known/jwks.json`,
+      fetchFn: mockFetch(),
+    });
+    const token = signEcJwt(validPayload());
+    expect((await adapter.authenticate(`Bearer ${token}`))?.userId).toBe('user-42');
+    expect((await adapter.authenticate(`Bearer ${token}`))?.userId).toBe('user-42');
+    expect(verifyMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('immediately rejects a cached token once its exp passes', async () => {
+    const baseMs = Date.now();
+    let nowMs = baseMs;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+    try {
+      const adapter = createOidcAdapter({
+        issuer: ISSUER,
+        audience: AUDIENCE,
+        jwksUri: `${ISSUER}/.well-known/jwks.json`,
+        tokenCacheTtlSeconds: 60,
+        fetchFn: mockFetch(),
+      });
+
+      const expSec = Math.floor(baseMs / 1000) + 10;
+      const token = signRsaJwt(validPayload({ exp: expSec, iat: Math.floor(baseMs / 1000) }));
+
+      // First request verifies & caches
+      expect((await adapter.authenticate(`Bearer ${token}`))?.userId).toBe('user-42');
+      expect(verifyMock).toHaveBeenCalledTimes(1);
+      // Still valid at +5s (cache hit)
+      nowMs = baseMs + 5_000;
+      expect((await adapter.authenticate(`Bearer ${token}`))?.userId).toBe('user-42');
+      expect(verifyMock).toHaveBeenCalledTimes(1);
+      // Expired at exp + 1s (well within 60s tokenCacheTtlSeconds) -> MUST return null immediately
+      nowMs = expSec * 1000 + 1_000;
+      expect(await adapter.authenticate(`Bearer ${token}`)).toBeNull();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('clears cached tokens immediately on JWKS refresh (key rotation / revocation)', async () => {
+    const baseMs = Date.now();
+    let nowMs = baseMs;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+    try {
+      let currentKeys: Record<string, unknown>[] = [rsaJwk];
+      const fetchFn = vi.fn(async () => {
+        return new Response(JSON.stringify({ keys: currentKeys }), { status: 200 });
+      }) as typeof fetch;
+
+      const adapter = createOidcAdapter({
+        issuer: ISSUER,
+        audience: AUDIENCE,
+        jwksUri: `${ISSUER}/.well-known/jwks.json`,
+        tokenCacheTtlSeconds: 60,
+        fetchFn,
+      });
+
+      const rsaToken = signRsaJwt(
+        validPayload({ exp: Math.floor(baseMs / 1000) + 3600, iat: Math.floor(baseMs / 1000) }),
+      );
+      expect((await adapter.authenticate(`Bearer ${rsaToken}`))?.userId).toBe('user-42');
+
+      // Rotate JWKS to remove rsaJwk and publish ecJwk, advance past 30s cooldown (still < 60s token cache TTL)
+      currentKeys = [ecJwk];
+      nowMs = baseMs + 31_000;
+
+      // Authenticate an EC token with unknown kid to trigger JWKS refresh
+      const ecToken = signEcJwt(
+        validPayload({
+          sub: 'ec-user',
+          exp: Math.floor(baseMs / 1000) + 3600,
+          iat: Math.floor(baseMs / 1000),
+        }),
+      );
+      expect((await adapter.authenticate(`Bearer ${ecToken}`))?.userId).toBe('ec-user');
+
+      // The previously cached RSA token MUST now be rejected immediately
+      expect(await adapter.authenticate(`Bearer ${rsaToken}`)).toBeNull();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('does not repopulate verified-token cache from a stale JWKS snapshot after a concurrent refresh removes that key', async () => {
+    const baseMs = Date.now();
+    let nowMs = baseMs;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+    try {
+      let fetchCount = 0;
+      let jsonStartedResolve!: () => void;
+      const jsonStarted = new Promise<void>((resolve) => {
+        jsonStartedResolve = resolve;
+      });
+      let resolveRefreshJson!: (body: { keys: Record<string, unknown>[] }) => void;
+      const refreshJsonPromise = new Promise<{ keys: Record<string, unknown>[] }>((resolve) => {
+        resolveRefreshJson = resolve;
+      });
+
+      const fetchFn = vi.fn(async () => {
+        fetchCount++;
+        if (fetchCount === 1) {
+          return new Response(JSON.stringify({ keys: [rsaJwk] }), { status: 200 });
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: () => {
+            jsonStartedResolve();
+            return refreshJsonPromise;
+          },
+        } as unknown as Response;
+      }) as typeof fetch;
+
+      const adapter = createOidcAdapter({
+        issuer: ISSUER,
+        audience: AUDIENCE,
+        jwksUri: `${ISSUER}/.well-known/jwks.json`,
+        tokenCacheTtlSeconds: 60,
+        fetchFn,
+      });
+
+      // Prime initial JWKS snapshot containing [rsaJwk]
+      const primingToken = signRsaJwt(
+        validPayload({
+          sub: 'priming-user',
+          exp: Math.floor(baseMs / 1000) + 3600,
+          iat: Math.floor(baseMs / 1000),
+        }),
+      );
+      expect((await adapter.authenticate(`Bearer ${primingToken}`))?.userId).toBe('priming-user');
+
+      // Advance past 30s JWKS refresh cooldown while keeping initial JWKS valid
+      nowMs = baseMs + 31_000;
+
+      // Start an unknown-kid EC request that triggers JWKS refresh replacing [rsaJwk] with [ecJwk]
+      const ecToken = signEcJwt(
+        validPayload({
+          sub: 'ec-user',
+          exp: Math.floor(baseMs / 1000) + 3600,
+          iat: Math.floor(baseMs / 1000),
+        }),
+      );
+      const refreshRequest = adapter.authenticate(`Bearer ${ecToken}`);
+      await jsonStarted;
+
+      // Queue refresh completion microtask FIRST, then start a known-kid RSA verification
+      // that synchronously snapshots the old jwksCache before the refresh commits.
+      const removedKeyToken = signRsaJwt(
+        validPayload({
+          sub: 'revoked-key-user',
+          exp: Math.floor(baseMs / 1000) + 3600,
+          iat: Math.floor(baseMs / 1000),
+        }),
+      );
+      resolveRefreshJson({ keys: [ecJwk] });
+      const overlappingRequest = adapter.authenticate(`Bearer ${removedKeyToken}`);
+
+      const [refreshAuth] = await Promise.all([refreshRequest, overlappingRequest]);
+      expect(refreshAuth?.userId).toBe('ec-user');
+
+      // Subsequent request with the removed-key token MUST be rejected (not served from cache)
+      expect(await adapter.authenticate(`Bearer ${removedKeyToken}`)).toBeNull();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('prevents caller mutations of returned AuthContext from poisoning cached entries', async () => {
+    const adapter = createOidcAdapter({
+      issuer: ISSUER,
+      audience: AUDIENCE,
+      jwksUri: `${ISSUER}/.well-known/jwks.json`,
+      fetchFn: mockFetch(),
+    });
+
+    const token = signRsaJwt(validPayload());
+    const first = await adapter.authenticate(`Bearer ${token}`);
+    expect(first).not.toBeNull();
+    first?.roles.push('poisoned-role');
+    first?.scopes.push('poisoned-scope');
+    first?.authenticatedAt?.setTime(0);
+
+    const second = await adapter.authenticate(`Bearer ${token}`);
+    expect(second?.roles).toEqual(['admin']);
+    expect(second?.scopes).toEqual(['read', 'write']);
+    expect(second?.authenticatedAt?.getTime()).toBeGreaterThan(0);
+
+    // Also mutate the cached-hit copy and verify third call stays clean
+    second?.roles.splice(0, second.roles.length);
+    const third = await adapter.authenticate(`Bearer ${token}`);
+    expect(third?.roles).toEqual(['admin']);
+  });
+
+  it('supports tokenCacheTtlSeconds: 0 and non-positive/non-finite values to disable caching', async () => {
+    for (const ttl of [0, -10, Number.NaN, Number.POSITIVE_INFINITY]) {
+      verifyMock.mockClear();
+      const adapter = createOidcAdapter({
+        issuer: ISSUER,
+        audience: AUDIENCE,
+        jwksUri: `${ISSUER}/.well-known/jwks.json`,
+        tokenCacheTtlSeconds: ttl,
+        fetchFn: mockFetch(),
+      });
+      const token = signEcJwt(validPayload());
+      expect((await adapter.authenticate(`Bearer ${token}`))?.userId).toBe('user-42');
+      expect((await adapter.authenticate(`Bearer ${token}`))?.userId).toBe('user-42');
+      expect(verifyMock).toHaveBeenCalledTimes(2);
+    }
+  });
+
+  it('skips malformed non-object entries in JWKS arrays such as [validKey, null]', async () => {
+    const malformedKeys = [null, 'invalid-entry', 123, {}, rsaJwk, null] as unknown as Record<
+      string,
+      unknown
+    >[];
+    const adapter = createOidcAdapter({
+      issuer: ISSUER,
+      audience: AUDIENCE,
+      jwksUri: `${ISSUER}/.well-known/jwks.json`,
+      fetchFn: mockFetch(malformedKeys),
+    });
+
+    const token = signRsaJwt(validPayload());
+    expect((await adapter.authenticate(`Bearer ${token}`))?.userId).toBe('user-42');
+  });
+
+  it('accepts valid JWKS keys with null optional members', async () => {
+    const variants: Record<string, unknown>[] = [
+      { ...rsaJwk, alg: null },
+      { ...rsaJwk, use: null },
+      { ...rsaJwk, alg: null, use: null, crv: null, x: null, y: null },
+    ];
+
+    for (const jwk of variants) {
+      const adapter = createOidcAdapter({
+        issuer: ISSUER,
+        audience: AUDIENCE,
+        jwksUri: `${ISSUER}/.well-known/jwks.json`,
+        fetchFn: mockFetch([jwk]),
+      });
+
+      const token = signRsaJwt(validPayload());
+      expect((await adapter.authenticate(`Bearer ${token}`))?.userId).toBe('user-42');
+    }
+
+    // Also verify default signing key fallback when kid/use/alg are null
+    const adapterNoKid = createOidcAdapter({
+      issuer: ISSUER,
+      audience: AUDIENCE,
+      jwksUri: `${ISSUER}/.well-known/jwks.json`,
+      fetchFn: mockFetch([
+        { ...rsaJwk, kid: null, alg: null, use: null, crv: null, x: null, y: null },
+      ]),
+    });
+    const headerNoKid = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString(
+      'base64url',
+    );
+    const body = Buffer.from(JSON.stringify(validPayload({ sub: 'null-fields-user' }))).toString(
+      'base64url',
+    );
+    const signature = sign('RSA-SHA256', Buffer.from(`${headerNoKid}.${body}`), rsaPrivateKey);
+    const tokenNoKid = `${headerNoKid}.${body}.${signature.toString('base64url')}`;
+    expect((await adapterNoKid.authenticate(`Bearer ${tokenNoKid}`))?.userId).toBe(
+      'null-fields-user',
+    );
+  });
+
+  it('preserves existing JWKS cache on malformed 200 refresh responses, while valid { keys: [] } replaces it', async () => {
+    const malformedBodies: unknown[] = [null, [], { error: 'x' }, { keys: null }, { keys: {} }];
+
+    for (const malformedBody of malformedBodies) {
+      const baseMs = Date.now();
+      let nowMs = baseMs;
+      const clock = vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+      try {
+        let nextResponseBody: unknown = { keys: [rsaJwk] };
+        const fetchFn = vi.fn(
+          async () => new Response(JSON.stringify(nextResponseBody), { status: 200 }),
+        ) as typeof fetch;
+
+        const adapter = createOidcAdapter({
+          issuer: ISSUER,
+          audience: AUDIENCE,
+          jwksUri: `${ISSUER}/.well-known/jwks.json`,
+          tokenCacheTtlSeconds: 60,
+          fetchFn,
+        });
+
+        const cachedToken = signRsaJwt(
+          validPayload({
+            sub: 'cached-user',
+            exp: Math.floor(baseMs / 1000) + 3600,
+            iat: Math.floor(baseMs / 1000),
+          }),
+        );
+        expect((await adapter.authenticate(`Bearer ${cachedToken}`))?.userId).toBe('cached-user');
+
+        // Advance past 30s refresh cooldown and serve a malformed 200 JWKS payload
+        nextResponseBody = malformedBody;
+        nowMs = baseMs + 31_000;
+
+        const unknownKidToken = signEcJwt(
+          validPayload({
+            sub: 'unknown-user',
+            exp: Math.floor(baseMs / 1000) + 3600,
+            iat: Math.floor(baseMs / 1000),
+          }),
+        );
+        expect(await adapter.authenticate(`Bearer ${unknownKidToken}`)).toBeNull();
+
+        // Both the previously cached token and a fresh token signed by rsaJwk MUST still authenticate
+        expect((await adapter.authenticate(`Bearer ${cachedToken}`))?.userId).toBe('cached-user');
+        const freshToken = signRsaJwt(
+          validPayload({
+            sub: 'fresh-user',
+            exp: Math.floor(baseMs / 1000) + 3600,
+            iat: Math.floor(baseMs / 1000),
+          }),
+        );
+        expect((await adapter.authenticate(`Bearer ${freshToken}`))?.userId).toBe('fresh-user');
+      } finally {
+        clock.mockRestore();
+      }
+    }
+
+    // Contrast: valid { keys: [] } replaces the JWKS cache and rejects old tokens
+    const baseMs = Date.now();
+    let nowMs = baseMs;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+    try {
+      let nextResponseBody: unknown = { keys: [rsaJwk] };
+      const fetchFn = vi.fn(
+        async () => new Response(JSON.stringify(nextResponseBody), { status: 200 }),
+      ) as typeof fetch;
+
+      const adapter = createOidcAdapter({
+        issuer: ISSUER,
+        audience: AUDIENCE,
+        jwksUri: `${ISSUER}/.well-known/jwks.json`,
+        tokenCacheTtlSeconds: 60,
+        fetchFn,
+      });
+
+      const cachedToken = signRsaJwt(
+        validPayload({
+          sub: 'cached-user',
+          exp: Math.floor(baseMs / 1000) + 3600,
+          iat: Math.floor(baseMs / 1000),
+        }),
+      );
+      expect((await adapter.authenticate(`Bearer ${cachedToken}`))?.userId).toBe('cached-user');
+
+      nextResponseBody = { keys: [] };
+      nowMs = baseMs + 31_000;
+
+      const unknownKidToken = signEcJwt(
+        validPayload({
+          sub: 'unknown-user',
+          exp: Math.floor(baseMs / 1000) + 3600,
+          iat: Math.floor(baseMs / 1000),
+        }),
+      );
+      expect(await adapter.authenticate(`Bearer ${unknownKidToken}`)).toBeNull();
+
+      // Valid empty key set replaced cache and cleared verified tokens
+      expect(await adapter.authenticate(`Bearer ${cachedToken}`)).toBeNull();
+      const freshToken = signRsaJwt(
+        validPayload({
+          sub: 'fresh-user',
+          exp: Math.floor(baseMs / 1000) + 3600,
+          iat: Math.floor(baseMs / 1000),
+        }),
+      );
+      expect(await adapter.authenticate(`Bearer ${freshToken}`)).toBeNull();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('indexes JWKS by kid, skips use=enc keys, and falls back to first signing key when kid is omitted', async () => {
+    const encKeyPair = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const encKeyWithSameKid = {
+      ...(encKeyPair.publicKey.export({ format: 'jwk' }) as Record<string, unknown>),
+      kid: 'test-rsa-key',
+      use: 'enc',
+      alg: 'RS256',
+    };
+
+    const firstSigningKeyPair = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const firstSigningJwk = {
+      ...(firstSigningKeyPair.publicKey.export({ format: 'jwk' }) as Record<string, unknown>),
+      kid: 'first-signing-key',
+      use: 'sig',
+      alg: 'RS256',
+    };
+
+    const decoyKeyPair = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const decoyBaseJwk = decoyKeyPair.publicKey.export({ format: 'jwk' }) as Record<
+      string,
+      unknown
+    >;
+
+    const manyKeys: Record<string, unknown>[] = [encKeyWithSameKid, firstSigningJwk];
+    for (let i = 0; i < 20; i++) {
+      manyKeys.push({ ...decoyBaseJwk, kid: `decoy-${i}`, use: 'sig', alg: 'RS256' });
+    }
+    manyKeys.push(rsaJwk);
+
+    const adapter = createOidcAdapter({
+      issuer: ISSUER,
+      audience: AUDIENCE,
+      jwksUri: `${ISSUER}/.well-known/jwks.json`,
+      fetchFn: mockFetch(manyKeys),
+    });
+
+    // Token with explicit kid matches rsaJwk (ignoring encKeyWithSameKid)
+    const withKid = signRsaJwt(validPayload());
+    expect((await adapter.authenticate(`Bearer ${withKid}`))?.userId).toBe('user-42');
+
+    // Token signed with encKeyWithSameKid's private key MUST be rejected
+    const encHeader = Buffer.from(
+      JSON.stringify({ alg: 'RS256', typ: 'JWT', kid: 'test-rsa-key' }),
+    ).toString('base64url');
+    const encBody = Buffer.from(JSON.stringify(validPayload({ sub: 'enc-user' }))).toString(
+      'base64url',
+    );
+    const encSig = sign(
+      'RSA-SHA256',
+      Buffer.from(`${encHeader}.${encBody}`),
+      encKeyPair.privateKey,
+    );
+    expect(
+      await adapter.authenticate(`Bearer ${encHeader}.${encBody}.${encSig.toString('base64url')}`),
+    ).toBeNull();
+
+    // Token without kid falls back to first signing key (firstSigningJwk, skipping encKeyWithSameKid)
+    const headerNoKid = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString(
+      'base64url',
+    );
+    const body = Buffer.from(JSON.stringify(validPayload({ sub: 'no-kid-user' }))).toString(
+      'base64url',
+    );
+    const firstSig = sign(
+      'RSA-SHA256',
+      Buffer.from(`${headerNoKid}.${body}`),
+      firstSigningKeyPair.privateKey,
+    );
+    expect(
+      await adapter.authenticate(`Bearer ${headerNoKid}.${body}.${firstSig.toString('base64url')}`),
+    ).toMatchObject({ userId: 'no-kid-user' });
+
+    // Token without kid signed by a later key (rsaPrivateKey) MUST be rejected
+    const wrongDefaultSig = sign(
+      'RSA-SHA256',
+      Buffer.from(`${headerNoKid}.${body}`),
+      rsaPrivateKey,
+    );
+    expect(
+      await adapter.authenticate(
+        `Bearer ${headerNoKid}.${body}.${wrongDefaultSig.toString('base64url')}`,
+      ),
+    ).toBeNull();
+  });
+
+  it('stays bounded past 4,096 unique verified tokens, evicting oldest while keeping newest cached', async () => {
+    const adapter = createOidcAdapter({
+      issuer: ISSUER,
+      audience: AUDIENCE,
+      jwksUri: `${ISSUER}/.well-known/jwks.json`,
+      fetchFn: mockFetch(),
+    });
+
+    const tokens: string[] = [];
+    for (let i = 0; i < 4_120; i++) {
+      const token = signEcJwt(validPayload({ sub: `user-${i}` }));
+      tokens.push(token);
+      const auth = await adapter.authenticate(`Bearer ${token}`);
+      expect(auth?.userId).toBe(`user-${i}`);
+    }
+
+    verifyMock.mockClear();
+
+    // Newest token stays cached (0 crypto.verify calls)
+    expect((await adapter.authenticate(`Bearer ${tokens[4_119]}`))?.userId).toBe('user-4119');
+    expect(verifyMock).toHaveBeenCalledTimes(0);
+
+    // Oldest token was evicted and must re-verify (1 crypto.verify call)
+    expect((await adapter.authenticate(`Bearer ${tokens[0]}`))?.userId).toBe('user-0');
+    expect(verifyMock).toHaveBeenCalledTimes(1);
+
+    // Now re-cached -> subsequent call hits cache (still 1 crypto.verify call)
+    expect((await adapter.authenticate(`Bearer ${tokens[0]}`))?.userId).toBe('user-0');
+    expect(verifyMock).toHaveBeenCalledTimes(1);
+  }, 30_000);
 });

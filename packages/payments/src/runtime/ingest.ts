@@ -75,9 +75,21 @@ export function crossTenantLookups(ctx: ExecutionContext, provider: string): Ing
           findOne(subscriptions(ctx), { provider, providerSubscriptionId: subscriptionId }),
         );
       }
-      for (const candidate of candidates) {
-        const row = await candidate();
-        if (row?.tenantId) return row.tenantId;
+      if (candidates.length === 0) return null;
+      if (candidates.length === 1) {
+        const [first] = candidates;
+        if (!first) return null;
+        const row = await first();
+        return row?.tenantId ?? null;
+      }
+      const settled = await Promise.allSettled(
+        candidates.map((candidate) => Promise.resolve().then(candidate)),
+      );
+      // Walk strictly in priority order: return the first successful tenant match,
+      // and only throw if a rejection occurred at a higher priority than any match.
+      for (const result of settled) {
+        if (result.status === 'rejected') throw result.reason;
+        if (result.value?.tenantId) return result.value.tenantId;
       }
       return null;
     },

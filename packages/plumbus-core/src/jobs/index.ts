@@ -21,3 +21,4 @@ export type { JobExecutionRecord, JobQueuePayload } from './types.js';
 export { registerJobStatusRoute } from './routes.js';
 
 export { publishPendingJobs, persistJobIntent } from './pending-dispatch.js';
+export type { PublishPendingJobsOptions } from './pending-dispatch.js';

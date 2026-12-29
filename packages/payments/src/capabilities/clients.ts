@@ -9,7 +9,14 @@ import { defineCapability } from '@plumbus/core';
 import { z } from '@plumbus/core/zod';
 import { PaymentEntityName } from '../entities/index.js';
 import { ensureClient } from '../runtime/clients.js';
-import { clients, paymentMethods, stableUuid } from '../runtime/repos.js';
+import {
+  BATCH_CONCURRENCY,
+  clients,
+  createRows,
+  mapWithConcurrency,
+  paymentMethods,
+  stableUuid,
+} from '../runtime/repos.js';
 import {
   canTakePayments,
   clientView,
@@ -20,13 +27,55 @@ import {
   requireOwnMerchant,
   requireUrl,
 } from '../runtime/runtime.js';
-import type { PaymentClientRow, PaymentMerchantAccountRow } from '../types/records.js';
+import type {
+  PaymentClientRow,
+  PaymentMerchantAccountRow,
+  PaymentMethodRow,
+} from '../types/records.js';
 import { clientInputSchema } from './charges.js';
 import { clientViewSchema, paymentMethodViewSchema } from './schemas.js';
 
 /** A client's provider customer lives on the seller account only for direct charges. */
 const sellerAccountOf = (merchant: PaymentMerchantAccountRow, client: PaymentClientRow) =>
   client.onPlatform ? null : merchant.providerAccountId;
+
+function createdAtMs(row: PaymentMethodRow): number {
+  if (!row.createdAt) return 0;
+  const ms =
+    row.createdAt instanceof Date ? row.createdAt.getTime() : new Date(row.createdAt).getTime();
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function maxKnownCreatedAtMs(rows: readonly PaymentMethodRow[]): number | null {
+  let maxMs: number | null = null;
+  for (const row of rows) {
+    if (row.createdAt == null) continue;
+    const ms =
+      row.createdAt instanceof Date ? row.createdAt.getTime() : new Date(row.createdAt).getTime();
+    if (Number.isFinite(ms) && (maxMs === null || ms > maxMs)) {
+      maxMs = ms;
+    }
+  }
+  return maxMs;
+}
+
+function comparePaymentMethodsDesc(a: PaymentMethodRow, b: PaymentMethodRow): number {
+  const timeDiff = createdAtMs(b) - createdAtMs(a);
+  if (timeDiff !== 0) return timeDiff;
+  if (b.id > a.id) return 1;
+  if (b.id < a.id) return -1;
+  return 0;
+}
+
+function hasMillisecondTie(rows: readonly PaymentMethodRow[]): boolean {
+  const seenMs = new Set<number>();
+  for (const row of rows) {
+    const ms = createdAtMs(row);
+    if (seenMs.has(ms)) return true;
+    seenMs.add(ms);
+  }
+  return false;
+}
 
 export function createClientCapabilities(runtime: PaymentsRuntime) {
   const { config, provider } = runtime;
@@ -154,7 +203,13 @@ export function createClientCapabilities(runtime: PaymentsRuntime) {
       const { client } = await requireOwnClient(ctx, input.clientId);
       const rows = await paymentMethods(ctx).findMany(
         { tenantId: ctx.auth.tenantId, clientId: client.id, status: 'active' },
-        { orderBy: 'createdAt', orderDir: 'desc', limit: 50 },
+        {
+          orderBy: [
+            { column: 'createdAt', dir: 'desc' },
+            { column: 'id', dir: 'desc' },
+          ],
+          limit: 50,
+        },
       );
       return { paymentMethods: rows.map(paymentMethodView) };
     },
@@ -179,9 +234,30 @@ export function createClientCapabilities(runtime: PaymentsRuntime) {
           });
           const repo = paymentMethods(ctx);
           const known = await repo.findMany({ tenantId: ctx.auth.tenantId, clientId: client.id });
-          const seen = new Set(found.map((method) => method.id));
+          const knownByProviderId = new Map<string, PaymentMethodRow>();
+          for (const row of known) {
+            knownByProviderId.set(row.providerMethodId, row);
+          }
+
+          const seen = new Set<string>();
+          const unchangedActive: PaymentMethodRow[] = [];
+          const toUpdate: Array<{
+            existing: PaymentMethodRow;
+            fields: {
+              type: string;
+              brand: string | null;
+              last4: string | null;
+              expMonth: number | null;
+              expYear: number | null;
+              status: 'active';
+            };
+          }> = [];
+          const toCreate: Partial<PaymentMethodRow>[] = [];
+
           for (const method of found) {
-            const existing = known.find((row) => row.providerMethodId === method.id);
+            if (seen.has(method.id)) continue;
+            seen.add(method.id);
+            const existing = knownByProviderId.get(method.id);
             const fields = {
               type: method.type,
               brand: method.brand,
@@ -191,9 +267,20 @@ export function createClientCapabilities(runtime: PaymentsRuntime) {
               status: 'active' as const,
             };
             if (existing) {
-              await repo.update(existing.id, fields);
+              if (
+                existing.status === 'active' &&
+                existing.type === fields.type &&
+                (existing.brand ?? null) === (fields.brand ?? null) &&
+                (existing.last4 ?? null) === (fields.last4 ?? null) &&
+                (existing.expMonth ?? null) === (fields.expMonth ?? null) &&
+                (existing.expYear ?? null) === (fields.expYear ?? null)
+              ) {
+                unchangedActive.push(existing);
+              } else {
+                toUpdate.push({ existing, fields });
+              }
             } else {
-              await repo.create({
+              toCreate.push({
                 id: stableUuid(`plumbus-method:${provider.id}:${method.id}`),
                 tenantId: ctx.auth.tenantId,
                 clientId: client.id,
@@ -204,16 +291,83 @@ export function createClientCapabilities(runtime: PaymentsRuntime) {
               });
             }
           }
-          for (const row of known) {
-            if (!seen.has(row.providerMethodId) && row.status === 'active') {
-              await repo.update(row.id, { status: 'removed' });
+
+          // Assign non-future timestamps ending at `nowMs`, clamped above the
+          // latest existing row's `createdAt` (`maxExistingMs + 1`) whenever the
+          // clock has advanced past it (`nowMs > maxExistingMs`). Within a batch,
+          // earlier rows step back 1 ms per position only down to that floor, so
+          // every card in a later-millisecond sync sorts strictly newer than
+          // prior batches without writing future timestamps. When active rows
+          // share a millisecond (including PostgreSQL sub-millisecond timestamps
+          // truncated to millisecond JS Dates), we fall back to an ordered DB
+          // read (`createdAt DESC, id DESC`) to preserve full DB precision.
+          if (toCreate.length > 0) {
+            const nowMs = ctx.time.now().getTime();
+            const maxExistingMs = maxKnownCreatedAtMs(known);
+            const floorMs =
+              maxExistingMs === null
+                ? Number.NEGATIVE_INFINITY
+                : Math.min(nowMs, maxExistingMs + 1);
+            const lastIdx = toCreate.length - 1;
+            for (let i = 0; i < toCreate.length; i += 1) {
+              const row = toCreate[i];
+              if (row) {
+                row.createdAt = new Date(Math.max(floorMs, nowMs - (lastIdx - i)));
+              }
             }
           }
-          const rows = await repo.findMany(
-            { tenantId: ctx.auth.tenantId, clientId: client.id, status: 'active' },
-            { orderBy: 'createdAt', orderDir: 'desc', limit: 50 },
+
+          const toRemoveIds: string[] = [];
+          for (const row of known) {
+            if (!seen.has(row.providerMethodId) && row.status === 'active') {
+              toRemoveIds.push(row.id);
+            }
+          }
+
+          // Execute phases strictly in safe order (creates -> updates -> removals):
+          // syncClientPaymentMethods has external effects so it runs outside an
+          // automatic transaction; a create failure must never destructively remove
+          // or mutate existing rows.
+          const createdRows = await createRows(repo, toCreate);
+          const updatedRows = await mapWithConcurrency(
+            toUpdate,
+            BATCH_CONCURRENCY,
+            async (entry): Promise<PaymentMethodRow> => {
+              const row = await repo.update(entry.existing.id, entry.fields);
+              return {
+                ...row,
+                createdAt: row.createdAt ?? entry.existing.createdAt,
+              };
+            },
           );
-          return { paymentMethods: rows.map(paymentMethodView) };
+          await mapWithConcurrency(toRemoveIds, BATCH_CONCURRENCY, async (id) => {
+            await repo.update(id, { status: 'removed' });
+          });
+
+          const activeRows: PaymentMethodRow[] = [
+            ...unchangedActive,
+            ...createdRows,
+            ...updatedRows,
+          ];
+          // PostgreSQL retains microsecond timestamp precision while JS Dates
+          // truncate to milliseconds. When every active row has a distinct
+          // millisecond timestamp, sort in memory with zero extra DB queries;
+          // if any active rows share a millisecond, fall back to the ordered
+          // DB read so sync matches listClientPaymentMethods and
+          // chargeSavedMethod exactly.
+          const orderedRows = hasMillisecondTie(activeRows)
+            ? await repo.findMany(
+                { tenantId: ctx.auth.tenantId, clientId: client.id, status: 'active' },
+                {
+                  orderBy: [
+                    { column: 'createdAt', dir: 'desc' },
+                    { column: 'id', dir: 'desc' },
+                  ],
+                  limit: 50,
+                },
+              )
+            : activeRows.sort(comparePaymentMethodsDesc).slice(0, 50);
+          return { paymentMethods: orderedRows.map(paymentMethodView) };
         },
       })
     : null;

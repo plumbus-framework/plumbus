@@ -32,6 +32,8 @@ export interface TransactionManager {
     providerParams: Record<string, string>;
     applicationContext?: AuthLoginApplicationContext;
     bindingRaw: string;
+    /** True when `bindingRaw` was just minted for this request (cannot have existing rows). */
+    isNewBinding?: boolean;
     /** Client network group; stored only as an HMAC (`clientBucket`) for fair eviction. */
     clientBucket?: string;
     now: Date;
@@ -53,15 +55,12 @@ export function createTransactionManager(opts: {
 
   return {
     async createTransaction(input) {
-      const count = await store.countForBinding({
-        applicationId: config.applicationId,
-        browserBindingHash: protection.hmac('binding-hmac', input.bindingRaw),
-      });
-      if (count >= config.transactions.maxOutstandingPerBrowser) {
+      const browserBindingHash = protection.hmac('binding-hmac', input.bindingRaw);
+      if (!input.isNewBinding) {
         await store.evictOldestForBinding({
           applicationId: config.applicationId,
-          browserBindingHash: protection.hmac('binding-hmac', input.bindingRaw),
-          keep: config.transactions.maxOutstandingPerBrowser - 1,
+          browserBindingHash,
+          keep: Math.max(0, config.transactions.maxOutstandingPerBrowser - 1),
         });
       }
 
@@ -82,7 +81,7 @@ export function createTransactionManager(opts: {
       await store.create({
         applicationId: config.applicationId,
         stateHash,
-        browserBindingHash: protection.hmac('binding-hmac', input.bindingRaw),
+        browserBindingHash,
         providerId: input.providerId,
         payloadEnvelope,
         // Custom stores that do not declare support get the 0.3.2 record shape (no key).

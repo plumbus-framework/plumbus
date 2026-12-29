@@ -688,14 +688,14 @@ describe('splitLocaleBundles lazy provider', () => {
       },
     });
 
-    // Rapid switch: en -> fr -> de
+    // Rapid switch: en -> fr -> de (locale stays on last working catalog until chunk resolves)
     app.getContext().setLocale('fr');
     app.render();
-    expect(app.getContext().locale).toBe('fr');
+    expect(app.getContext().locale).toBe('en');
 
     app.getContext().setLocale('de');
     app.render();
-    expect(app.getContext().locale).toBe('de');
+    expect(app.getContext().locale).toBe('en');
 
     // `de` resolves first
     deDef.resolve({ localeMessages: deCatalog });
@@ -714,7 +714,7 @@ describe('splitLocaleBundles lazy provider', () => {
     expect(app.docEl.lang).toBe('de');
   });
 
-  it('falls back cleanly to defaultLocale on failed chunk import and retries on next switch', async () => {
+  it('keeps the last working locale on failed chunk import and retries on next switch', async () => {
     let frAttempts = 0;
     const frCatalog = { common: { nav: { home: 'Accueil' } } };
     const deCatalog = { common: { nav: { home: 'Startseite' } } };
@@ -735,14 +735,14 @@ describe('splitLocaleBundles lazy provider', () => {
     await app.flush();
     expect(app.getIntl().locale).toBe('de');
 
-    // Switch to `fr` while offline — chunk fails -> graceful fallback to defaultLocale (`en`)
+    // Switch to `fr` while offline — chunk fails -> keeps last working locale (`de`)
     app.getContext().setLocale('fr');
     await app.flush();
     expect(frAttempts).toBe(1);
-    expect(app.getContext().locale).toBe('en');
-    expect(app.getIntl().locale).toBe('en');
-    expect(app.getIntl().messages).toEqual(app.defaultCatalog);
-    expect(app.docEl.lang).toBe('en');
+    expect(app.getContext().locale).toBe('de');
+    expect(app.getIntl().locale).toBe('de');
+    expect(app.getIntl().messages).toEqual(deCatalog);
+    expect(app.docEl.lang).toBe('de');
 
     // Retry switch to `fr` after network recovers — succeeds cleanly!
     app.getContext().setLocale('fr');

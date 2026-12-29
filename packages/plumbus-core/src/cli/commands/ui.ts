@@ -292,8 +292,13 @@ export function generateUiModuleFiles(
   } satisfies AuthHelperConfig;
 
   const files: GeneratedFile[] = [];
-  if ((options.splitClient || options.dedupeQueries) && !generators.generateSplitClientFiles) {
-    throw new Error('--split-client and --dedupe-queries need @plumbus/ui 0.9.1 or later');
+  if (
+    (options.splitClient || options.dedupeQueries || options.queryCacheTtl) &&
+    !generators.generateSplitClientFiles
+  ) {
+    throw new Error(
+      '--split-client, --dedupe-queries, and --query-cache-ttl need @plumbus/ui 0.9.1 or later',
+    );
   }
   if (options.splitClient) {
     if (!generators.generateSplitClientFiles || !generators.generateSplitHooksFiles) {
