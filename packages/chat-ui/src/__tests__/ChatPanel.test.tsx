@@ -1737,8 +1737,8 @@ describe('ChatPanel & streaming performance / edge cases', () => {
     expect(chat?.lastConfirmResult?.actionId).toBe('act-send');
     expect(chat?.messages).toEqual([
       { role: 'user', content: 'delete record' },
-      { role: 'user', content: 'follow up question' },
       { role: 'assistant', content: 'Deleted.', inScope: undefined, refusalReason: null },
+      { role: 'user', content: 'follow up question' },
       { role: 'assistant', content: 'Follow up answer.', inScope: undefined, refusalReason: null },
     ]);
   });
@@ -1860,8 +1860,8 @@ describe('ChatPanel & streaming performance / edge cases', () => {
     });
     expect(chat?.messages).toEqual([
       { role: 'user', content: 'propose A1' },
-      { role: 'user', content: 'propose A2' },
       { role: 'assistant', content: 'Late A1 text.', inScope: undefined, refusalReason: null },
+      { role: 'user', content: 'propose A2' },
       { role: 'assistant', content: 'Need approval for A2.' },
     ]);
 
@@ -2436,8 +2436,8 @@ describe('ChatPanel & streaming performance / edge cases', () => {
     expect(chat?.lastConfirmResult?.actionId).toBe('A1');
     expect(chat?.messages).toEqual([
       { role: 'user', content: 'delete item' },
-      { role: 'user', content: 'too early follow up' },
       { role: 'assistant', content: 'Record deleted.', inScope: undefined, refusalReason: null },
+      { role: 'user', content: 'too early follow up' },
     ]);
   });
 
@@ -2534,10 +2534,11 @@ describe('ChatPanel & streaming performance / edge cases', () => {
     expect(chat?.pendingConfirmation?.actionId).toBe('A2');
     expect(chat?.pendingConfirmation?.capabilityName).toBe('stepTwo');
     expect(chat?.status).toBe('awaiting_confirmation');
-    expect(chat?.messages.at(-1)).toEqual({
-      role: 'assistant',
-      content: 'Step 1 done. Approve step 2?',
-    });
+    expect(chat?.messages).toEqual([
+      { role: 'user', content: 'run two-step flow' },
+      { role: 'assistant', content: 'Step 1 done. Approve step 2?' },
+      { role: 'user', content: 'status?' },
+    ]);
   });
 
   it('keeps interleaved /confirm reply and follow-up send() reply as separate assistant messages without concatenating', async () => {
@@ -2648,11 +2649,468 @@ describe('ChatPanel & streaming performance / edge cases', () => {
     });
 
     expect(chat?.status).toBe('idle');
+    expect(chat?.messages).toEqual([
+      { role: 'user', content: 'trigger A1' },
+      { role: 'assistant', content: 'Confirm reply', inScope: undefined, refusalReason: null },
+      { role: 'user', content: 'ask something else' },
+      { role: 'assistant', content: 'New reply', inScope: undefined, refusalReason: null },
+    ]);
     const assistantMessages = chat?.messages.filter((m) => m.role === 'assistant') ?? [];
     expect(assistantMessages.map((m) => m.content)).toEqual(['Confirm reply', 'New reply']);
     for (const msg of assistantMessages) {
       expect(msg.content).not.toContain('Confirm replyNew');
       expect(msg.content).not.toContain('New Confirm');
     }
+  });
+
+  it('keeps /confirm reply separate and ordered when /confirm finishes BEFORE newer send() first delta', async () => {
+    const sseTurn1 = createControlledSseStream();
+    let resolveConfirm: ((res: Response) => void) | undefined;
+    const confirmResponsePromise = new Promise<Response>((resolve) => {
+      resolveConfirm = resolve;
+    });
+    const sseTurn2 = createControlledSseStream();
+
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(sseTurn1.response)
+        .mockReturnValueOnce(confirmResponsePromise)
+        .mockResolvedValueOnce(sseTurn2.response),
+    );
+
+    let chat: ReturnType<typeof useChat> | undefined;
+    function Host() {
+      chat = useChat({
+        chatName: 'help',
+        sessionId: 'sess-confirm-before-delta',
+        audience: 'user',
+        locale: 'en',
+      });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(createElement(Host));
+    });
+
+    await act(async () => {
+      const p1 = chat?.send('delete item');
+      await Promise.resolve();
+      sseTurn1.push({
+        type: 'confirmation_required',
+        actionId: 'A1',
+        capabilityName: 'deleteItem',
+        confirmationMessage: 'Delete item?',
+        expiresAt: '2099-01-01T00:00:00Z',
+        inputSchemaHash: 'hash-A1',
+      });
+      sseTurn1.close();
+      await p1;
+    });
+
+    let confirmPromise: Promise<void> | undefined;
+    let send2Promise: Promise<void> | undefined;
+    await act(async () => {
+      confirmPromise = chat?.confirm('A1');
+      await Promise.resolve();
+      send2Promise = chat?.send('ask off topic');
+      await Promise.resolve();
+    });
+
+    // /confirm finishes COMPLETELY BEFORE sseTurn2 emits its first delta!
+    const sseConfirm = createControlledSseStream();
+    sseConfirm.push({ type: 'message.delta', text: 'Confirmed.' });
+    sseConfirm.push({
+      type: 'confirmation.resolved',
+      actionId: 'A1',
+      decision: 'confirm',
+      pendingStatus: 'confirmed',
+      executionStatus: 'succeeded',
+    });
+    sseConfirm.push({
+      type: 'turn.completed',
+      turnId: 't-confirm-first',
+      inScope: true,
+      refusalReason: null,
+      usage: { tokensIn: 1, tokensOut: 2 },
+      cost: 0,
+    });
+    sseConfirm.close();
+
+    await act(async () => {
+      resolveConfirm?.(sseConfirm.response);
+      await confirmPromise;
+    });
+
+    // Newer send() is still streaming; confirm reply sits chronologically before the newer user message.
+    expect(chat?.status).toBe('streaming');
+    expect(chat?.messages).toEqual([
+      { role: 'user', content: 'delete item' },
+      { role: 'assistant', content: 'Confirmed.', inScope: true, refusalReason: null },
+      { role: 'user', content: 'ask off topic' },
+    ]);
+
+    // Now newer send() emits its first delta and completes with distinct metadata.
+    await act(async () => {
+      sseTurn2.push({ type: 'message.delta', text: 'New reply.' });
+      sseTurn2.push({
+        type: 'turn.completed',
+        turnId: 't-send2-after-confirm',
+        inScope: false,
+        refusalReason: 'off_topic',
+        usage: { tokensIn: 1, tokensOut: 2 },
+        cost: 0,
+      });
+      sseTurn2.close();
+      await send2Promise;
+    });
+
+    expect(chat?.status).toBe('idle');
+    expect(chat?.messages).toEqual([
+      { role: 'user', content: 'delete item' },
+      { role: 'assistant', content: 'Confirmed.', inScope: true, refusalReason: null },
+      { role: 'user', content: 'ask off topic' },
+      { role: 'assistant', content: 'New reply.', inScope: false, refusalReason: 'off_topic' },
+    ]);
+  });
+
+  it('does not overwrite /confirm reply metadata when /confirm finishes BEFORE newer send() textless turn.completed', async () => {
+    const sseTurn1 = createControlledSseStream();
+    let resolveConfirm: ((res: Response) => void) | undefined;
+    const confirmResponsePromise = new Promise<Response>((resolve) => {
+      resolveConfirm = resolve;
+    });
+    const sseTurn2 = createControlledSseStream();
+
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(sseTurn1.response)
+        .mockReturnValueOnce(confirmResponsePromise)
+        .mockResolvedValueOnce(sseTurn2.response),
+    );
+
+    let chat: ReturnType<typeof useChat> | undefined;
+    function Host() {
+      chat = useChat({
+        chatName: 'help',
+        sessionId: 'sess-confirm-before-textless',
+        audience: 'user',
+        locale: 'en',
+      });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(createElement(Host));
+    });
+
+    await act(async () => {
+      const p1 = chat?.send('delete item');
+      await Promise.resolve();
+      sseTurn1.push({
+        type: 'confirmation_required',
+        actionId: 'A1',
+        capabilityName: 'deleteItem',
+        confirmationMessage: 'Delete item?',
+        expiresAt: '2099-01-01T00:00:00Z',
+        inputSchemaHash: 'hash-A1',
+      });
+      sseTurn1.close();
+      await p1;
+    });
+
+    let confirmPromise: Promise<void> | undefined;
+    let send2Promise: Promise<void> | undefined;
+    await act(async () => {
+      confirmPromise = chat?.confirm('A1');
+      await Promise.resolve();
+      send2Promise = chat?.send('off topic prompt');
+      await Promise.resolve();
+    });
+
+    // /confirm finishes first with inScope: true, refusalReason: null.
+    const sseConfirm = createControlledSseStream();
+    sseConfirm.push({ type: 'message.delta', text: 'Confirmed.' });
+    sseConfirm.push({
+      type: 'confirmation.resolved',
+      actionId: 'A1',
+      decision: 'confirm',
+      pendingStatus: 'confirmed',
+      executionStatus: 'succeeded',
+    });
+    sseConfirm.push({
+      type: 'turn.completed',
+      turnId: 't-confirm-meta',
+      inScope: true,
+      refusalReason: null,
+      usage: { tokensIn: 1, tokensOut: 2 },
+      cost: 0,
+    });
+    sseConfirm.close();
+
+    await act(async () => {
+      resolveConfirm?.(sseConfirm.response);
+      await confirmPromise;
+    });
+
+    // Newer send() completes with a textless turn.completed carrying refusal metadata.
+    await act(async () => {
+      sseTurn2.push({
+        type: 'turn.completed',
+        turnId: 't-send2-textless',
+        inScope: false,
+        refusalReason: 'off_topic',
+        usage: { tokensIn: 1, tokensOut: 0 },
+        cost: 0,
+      });
+      sseTurn2.close();
+      await send2Promise;
+    });
+
+    expect(chat?.status).toBe('idle');
+    expect(chat?.messages).toEqual([
+      { role: 'user', content: 'delete item' },
+      { role: 'assistant', content: 'Confirmed.', inScope: true, refusalReason: null },
+      { role: 'user', content: 'off topic prompt' },
+    ]);
+  });
+
+  it('updates pre-superseded /confirm message metadata and late deltas when text arrived before send() superseded it', async () => {
+    const sseTurn1 = createControlledSseStream();
+    const sseConfirm = createControlledSseStream();
+    const sseTurn2 = createControlledSseStream();
+
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(sseTurn1.response)
+        .mockResolvedValueOnce(sseConfirm.response)
+        .mockResolvedValueOnce(sseTurn2.response),
+    );
+
+    let chat: ReturnType<typeof useChat> | undefined;
+    function Host() {
+      chat = useChat({
+        chatName: 'help',
+        sessionId: 'sess-confirm-presuperseded-meta',
+        audience: 'user',
+        locale: 'en',
+      });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(createElement(Host));
+    });
+
+    await act(async () => {
+      const p1 = chat?.send('run action');
+      await Promise.resolve();
+      sseTurn1.push({
+        type: 'confirmation_required',
+        actionId: 'A1',
+        capabilityName: 'doAction',
+        confirmationMessage: 'Approve?',
+        expiresAt: '2099-01-01T00:00:00Z',
+        inputSchemaHash: 'hash-A1',
+      });
+      sseTurn1.close();
+      await p1;
+    });
+
+    let confirmPromise: Promise<void> | undefined;
+    await act(async () => {
+      confirmPromise = chat?.confirm('A1');
+      await Promise.resolve();
+      // Confirm emits initial text BEFORE send() supersedes it.
+      sseConfirm.push({ type: 'message.delta', text: 'Confirmed ' });
+      await new Promise((r) => setTimeout(r, 25));
+    });
+
+    expect(chat?.streamingMessage).toEqual({ role: 'assistant', content: 'Confirmed ' });
+
+    // Newer send() supersedes /confirm, committing 'Confirmed ' right before the new user message.
+    let send2Promise: Promise<void> | undefined;
+    await act(async () => {
+      send2Promise = chat?.send('next question');
+      await Promise.resolve();
+    });
+
+    // Confirm finishes after being superseded with remaining text + turn.completed metadata.
+    await act(async () => {
+      sseConfirm.push({ type: 'message.delta', text: 'and done.' });
+      sseConfirm.push({
+        type: 'confirmation.resolved',
+        actionId: 'A1',
+        decision: 'confirm',
+        pendingStatus: 'confirmed',
+        executionStatus: 'succeeded',
+      });
+      sseConfirm.push({
+        type: 'turn.completed',
+        turnId: 't-confirm-pre',
+        inScope: true,
+        refusalReason: null,
+        usage: { tokensIn: 1, tokensOut: 3 },
+        cost: 0,
+      });
+      sseConfirm.close();
+      await confirmPromise;
+    });
+
+    // Newer turn replies cleanly.
+    await act(async () => {
+      sseTurn2.push({ type: 'message.delta', text: 'Answer.' });
+      sseTurn2.push({
+        type: 'turn.completed',
+        turnId: 't-send2-pre',
+        inScope: true,
+        refusalReason: null,
+        usage: { tokensIn: 1, tokensOut: 1 },
+        cost: 0,
+      });
+      sseTurn2.close();
+      await send2Promise;
+    });
+
+    expect(chat?.status).toBe('idle');
+    expect(chat?.messages).toEqual([
+      { role: 'user', content: 'run action' },
+      { role: 'assistant', content: 'Confirmed and done.', inScope: true, refusalReason: null },
+      { role: 'user', content: 'next question' },
+      { role: 'assistant', content: 'Answer.', inScope: true, refusalReason: null },
+    ]);
+  });
+
+  it('settles to awaiting_confirmation when nested A2 arrives from /confirm FIRST and follow-up send() subsequently returns HTTP 409', async () => {
+    const sseTurn1 = createControlledSseStream();
+    let resolveConfirm: ((res: Response) => void) | undefined;
+    const confirmResponsePromise = new Promise<Response>((resolve) => {
+      resolveConfirm = resolve;
+    });
+    let resolveSend2: ((res: Response) => void) | undefined;
+    const send2ResponsePromise = new Promise<Response>((resolve) => {
+      resolveSend2 = resolve;
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(sseTurn1.response)
+        .mockReturnValueOnce(confirmResponsePromise)
+        .mockReturnValueOnce(send2ResponsePromise),
+    );
+
+    let chat: ReturnType<typeof useChat> | undefined;
+    function Host() {
+      chat = useChat({
+        chatName: 'help',
+        sessionId: 'sess-confirm-a2-before-409',
+        audience: 'user',
+        locale: 'en',
+      });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(createElement(Host));
+    });
+
+    await act(async () => {
+      const p1 = chat?.send('run two-step flow');
+      await Promise.resolve();
+      sseTurn1.push({
+        type: 'confirmation_required',
+        actionId: 'A1',
+        capabilityName: 'stepOne',
+        confirmationMessage: 'Approve step 1?',
+        expiresAt: '2099-01-01T00:00:00Z',
+        inputSchemaHash: 'hash-A1',
+      });
+      sseTurn1.close();
+      await p1;
+    });
+
+    // Confirm A1, then fire a follow-up send() that remains in flight while /confirm returns A2.
+    let confirmPromise: Promise<void> | undefined;
+    let send2Promise: Promise<void> | undefined;
+    await act(async () => {
+      confirmPromise = chat?.confirm('A1');
+      await Promise.resolve();
+      send2Promise = chat?.send('status?');
+      await Promise.resolve();
+    });
+
+    // /confirm finishes FIRST with confirmation.resolved(A1) + nested confirmation_required(A2).
+    const sseConfirm = createControlledSseStream();
+    sseConfirm.push({
+      type: 'confirmation.resolved',
+      actionId: 'A1',
+      decision: 'confirm',
+      pendingStatus: 'confirmed',
+      executionStatus: 'succeeded',
+    });
+    sseConfirm.push({ type: 'message.delta', text: 'Step 1 done. Approve step 2?' });
+    sseConfirm.push({
+      type: 'confirmation_required',
+      actionId: 'A2',
+      capabilityName: 'stepTwo',
+      confirmationMessage: 'Approve step 2?',
+      expiresAt: '2099-01-01T00:00:00Z',
+      inputSchemaHash: 'hash-A2',
+    });
+    sseConfirm.close();
+
+    await act(async () => {
+      resolveConfirm?.(sseConfirm.response);
+      await confirmPromise;
+    });
+
+    // While send2 is still in flight, A2 is recorded and status stays streaming.
+    expect(chat?.pendingConfirmation?.actionId).toBe('A2');
+    expect(chat?.status).toBe('streaming');
+
+    // THEN follow-up send() returns HTTP 409 chat.session_busy -> MUST settle to awaiting_confirmation, NOT error!
+    await act(async () => {
+      resolveSend2?.(
+        new Response(JSON.stringify({ code: 'chat.session_busy' }), {
+          status: 409,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+      await send2Promise;
+    });
+
+    expect(chat?.lastConfirmResult?.actionId).toBe('A1');
+    expect(chat?.pendingConfirmation?.actionId).toBe('A2');
+    expect(chat?.pendingConfirmation?.capabilityName).toBe('stepTwo');
+    expect(chat?.status).toBe('awaiting_confirmation');
+    expect(chat?.messages).toEqual([
+      { role: 'user', content: 'run two-step flow' },
+      { role: 'assistant', content: 'Step 1 done. Approve step 2?' },
+      { role: 'user', content: 'status?' },
+    ]);
   });
 });

@@ -27,6 +27,12 @@ interface OwnedChatStreamState {
   stream: ChatStreamState;
 }
 
+interface ActiveConfirmTracker {
+  confirmGen: number;
+  inFlightActionId: string | null;
+  supersedingUserMessage: ChatUiMessage | null;
+}
+
 const FRAME_FALLBACK_MS = 16;
 const RAF_FALLBACK_TIMEOUT_MS = 50;
 
@@ -172,6 +178,14 @@ export function useChat(args: {
   const requestGenRef = useRef(0);
   const sendGenRef = useRef(0);
   const confirmGenRef = useRef(0);
+  const activeConfirmRef = useRef<ActiveConfirmTracker | null>(null);
+
+  const hasUnansweredPendingConfirmation = useCallback((state: ChatStreamState): boolean => {
+    return (
+      state.pendingConfirmation !== null &&
+      state.pendingConfirmation.actionId !== activeConfirmRef.current?.inFlightActionId
+    );
+  }, []);
 
   const updateOwnedState = useCallback(
     (
@@ -214,6 +228,7 @@ export function useChat(args: {
       requestGenRef.current += 1;
       confirmGenRef.current += 1;
       sessionGenRef.current += 1;
+      activeConfirmRef.current = null;
       activeStreamFlushRef.current = null;
       activeRequestSessionIdRef.current = null;
       cancelAllPendingTimers();
@@ -258,6 +273,7 @@ export function useChat(args: {
     sessionGenRef.current += 1;
     confirmGenRef.current += 1;
     requestGenRef.current += 1;
+    activeConfirmRef.current = null;
     activeStreamFlushRef.current = null;
     activeRequestSessionIdRef.current = null;
     cancelAllPendingTimers();
@@ -287,6 +303,7 @@ export function useChat(args: {
         activeStreamFlushRef.current = null;
         sessionGenRef.current += 1;
         confirmGenRef.current += 1;
+        activeConfirmRef.current = null;
         cancelAllPendingTimers();
         activeAbortRef.current?.abort();
         updateOwnedState({
@@ -444,7 +461,33 @@ export function useChat(args: {
       const snapshot: ChatUiMessage[] = cur.streamingMessage
         ? [...cur.committedMessages, cur.streamingMessage]
         : cur.committedMessages;
-      updateState((prev) => pushUserMessageToStreamState(prev, text));
+      let pushedUserMessage: ChatUiMessage | null = null;
+      updateState((prev) => {
+        const next = pushUserMessageToStreamState(prev, text);
+        pushedUserMessage = next.committedMessages[next.committedMessages.length - 1] ?? null;
+        return next;
+      });
+      if (
+        pushedUserMessage &&
+        activeConfirmRef.current &&
+        activeConfirmRef.current.supersedingUserMessage === null
+      ) {
+        activeConfirmRef.current.supersedingUserMessage = pushedUserMessage;
+      }
+
+      const applySendEvents = (
+        prev: ChatStreamState,
+        events: readonly ChatEvent[],
+      ): ChatStreamState => {
+        const next = applyChatEventsToStreamState(prev, events);
+        if (
+          (next.status === 'idle' || next.status === 'error') &&
+          hasUnansweredPendingConfirmation(next)
+        ) {
+          return { ...next, status: 'awaiting_confirmation' };
+        }
+        return next;
+      };
 
       const turnBody = buildTurnRequestBody({
         sessionId: effectiveSessionId,
@@ -483,7 +526,12 @@ export function useChat(args: {
         if (!res.ok) {
           await res.body?.cancel?.().catch(() => {});
           if (!controller.signal.aborted && !isStale()) {
-            updateState((prev) => commitStreamingMessage(prev, 'error'));
+            updateState((prev) =>
+              commitStreamingMessage(
+                prev,
+                hasUnansweredPendingConfirmation(prev) ? 'awaiting_confirmation' : 'error',
+              ),
+            );
           }
           return;
         }
@@ -492,7 +540,7 @@ export function useChat(args: {
         if (contentType.startsWith('application/json')) {
           const payload = (await res.json()) as { events: ChatEvent[] };
           if (controller.signal.aborted || isStale()) return;
-          updateState((prev) => applyChatEventsToStreamState(prev, payload.events));
+          updateState((prev) => applySendEvents(prev, payload.events));
           return;
         }
 
@@ -500,13 +548,24 @@ export function useChat(args: {
           controller,
           isStale,
           registerFlush: true,
+          applyEvents: (batch) => updateState((prev) => applySendEvents(prev, batch)),
         });
         if (!controller.signal.aborted && !isStale() && !sawTerminalEvent) {
-          updateState((prev) => commitStreamingMessage(prev, 'error'));
+          updateState((prev) =>
+            commitStreamingMessage(
+              prev,
+              hasUnansweredPendingConfirmation(prev) ? 'awaiting_confirmation' : 'error',
+            ),
+          );
         }
       } catch (err) {
         if (controller.signal.aborted || isStale()) return;
-        updateState((prev) => commitStreamingMessage(prev, 'error'));
+        updateState((prev) =>
+          commitStreamingMessage(
+            prev,
+            hasUnansweredPendingConfirmation(prev) ? 'awaiting_confirmation' : 'error',
+          ),
+        );
         throw err;
       } finally {
         if (activeAbortRef.current === controller) {
@@ -520,6 +579,7 @@ export function useChat(args: {
       beginRequest,
       chatName,
       consumeEventStream,
+      hasUnansweredPendingConfirmation,
       locale,
       persistence,
       sessionId,
@@ -548,6 +608,12 @@ export function useChat(args: {
       const confirmGen = ++confirmGenRef.current;
       const confirmRequestGen = ++requestGenRef.current;
       const confirmSendGen = sendGenRef.current;
+      const confirmAnchor: ActiveConfirmTracker = {
+        confirmGen,
+        inFlightActionId: actionId,
+        supersedingUserMessage: null,
+      };
+      activeConfirmRef.current = confirmAnchor;
       const isStale = () =>
         unmountedRef.current ||
         sessionGen !== sessionGenRef.current ||
@@ -563,26 +629,73 @@ export function useChat(args: {
       let supersededText = '';
       let supersededHasText = false;
       let supersededSources: string[] = [];
+      let preSupersededAssistantMsg: ChatUiMessage | null = null;
       let lastCommittedSupersededMsg: ChatUiMessage | null = null;
 
       const commitSupersededBuffer = (
         current: ChatStreamState,
         meta?: { inScope?: boolean; refusalReason?: ChatUiMessage['refusalReason'] },
       ): ChatStreamState => {
+        const existingMsg = lastCommittedSupersededMsg ?? preSupersededAssistantMsg;
+        const hasPendingSources = supersededSources.length > 0;
+        if (!supersededHasText && !hasPendingSources && !meta) return current;
+
+        if (existingMsg) {
+          const existingIdx = current.committedMessages.lastIndexOf(existingMsg);
+          if (existingIdx >= 0) {
+            const mergedSources =
+              existingMsg.sources || hasPendingSources
+                ? Array.from(new Set([...(existingMsg.sources ?? []), ...supersededSources]))
+                : undefined;
+            const updated: ChatUiMessage = {
+              ...existingMsg,
+              content: supersededHasText
+                ? existingMsg.content + supersededText
+                : existingMsg.content,
+              ...(mergedSources ? { sources: mergedSources } : {}),
+              ...(meta ? { inScope: meta.inScope, refusalReason: meta.refusalReason ?? null } : {}),
+            };
+            supersededText = '';
+            supersededHasText = false;
+            supersededSources = [];
+            lastCommittedSupersededMsg = updated;
+            preSupersededAssistantMsg = null;
+            const committedMessages = current.committedMessages.slice();
+            committedMessages[existingIdx] = updated;
+            return { ...current, committedMessages };
+          }
+        }
+
         if (!supersededHasText) return current;
+
         const msg: ChatUiMessage = {
           role: 'assistant',
           content: supersededText,
-          ...(supersededSources.length > 0 ? { sources: [...supersededSources] } : {}),
+          ...(hasPendingSources ? { sources: [...supersededSources] } : {}),
           ...(meta ? { inScope: meta.inScope, refusalReason: meta.refusalReason ?? null } : {}),
         };
         supersededText = '';
         supersededHasText = false;
         supersededSources = [];
         lastCommittedSupersededMsg = msg;
+        preSupersededAssistantMsg = null;
+
+        // Insert immediately BEFORE the user message of the send() that superseded
+        // this /confirm so the transcript stays in chronological order and the newer
+        // turn's user message remains last in committedMessages (preventing the
+        // newer turn's first delta or textless turn.completed from mutating this
+        // confirm reply).
+        const anchorUserMsg = confirmAnchor.supersedingUserMessage;
+        const insertIdx = anchorUserMsg ? current.committedMessages.indexOf(anchorUserMsg) : -1;
+        const committedMessages = current.committedMessages.slice();
+        if (insertIdx >= 0) {
+          committedMessages.splice(insertIdx, 0, msg);
+        } else {
+          committedMessages.push(msg);
+        }
         return {
           ...current,
-          committedMessages: [...current.committedMessages, msg],
+          committedMessages,
         };
       };
 
@@ -595,14 +708,36 @@ export function useChat(args: {
       };
 
       const flushRemainingSupersededBuffer = () => {
-        if (!supersededHasText || isStale()) return;
+        if ((!supersededHasText && supersededSources.length === 0) || isStale()) return;
         updateState((prev) => commitSupersededBuffer(prev));
       };
 
       const applyConfirmEvents = (events: readonly ChatEvent[]) => {
         updateState((prev) => {
           if (!hasSupersededByNewerSend()) {
-            return applyChatEventsToStreamState(prev, events);
+            const next = applyChatEventsToStreamState(prev, events);
+            let sawDelta = false;
+            for (const evt of events) {
+              if (evt.type === 'message.delta') {
+                sawDelta = true;
+              } else if (
+                evt.type === 'confirmation_required' ||
+                (evt.type === 'confirmation.resolved' && evt.actionId === actionId)
+              ) {
+                confirmAnchor.inFlightActionId = null;
+              }
+            }
+            if (sawDelta || preSupersededAssistantMsg !== null) {
+              if (next.streamingMessage) {
+                preSupersededAssistantMsg = next.streamingMessage;
+              } else {
+                const last = next.committedMessages[next.committedMessages.length - 1];
+                if (last?.role === 'assistant') {
+                  preSupersededAssistantMsg = last;
+                }
+              }
+            }
+            return next;
           }
 
           let next = prev;
@@ -616,7 +751,12 @@ export function useChat(args: {
                 break;
 
               case 'source.added':
-                if (supersededHasText && !supersededSources.includes(evt.source.id)) {
+                if (
+                  (supersededHasText ||
+                    lastCommittedSupersededMsg !== null ||
+                    preSupersededAssistantMsg !== null) &&
+                  !supersededSources.includes(evt.source.id)
+                ) {
                   supersededSources.push(evt.source.id);
                 }
                 break;
@@ -662,6 +802,7 @@ export function useChat(args: {
                 break;
 
               case 'confirmation_required': {
+                confirmAnchor.inFlightActionId = null;
                 next = commitSupersededBuffer(next);
                 const hasNewerPending =
                   next.pendingConfirmation !== null &&
@@ -686,6 +827,9 @@ export function useChat(args: {
               }
 
               case 'confirmation.resolved': {
+                if (evt.actionId === actionId) {
+                  confirmAnchor.inFlightActionId = null;
+                }
                 next = commitSupersededBuffer(next);
                 const hasDifferentPending =
                   next.pendingConfirmation !== null &&
@@ -708,25 +852,10 @@ export function useChat(args: {
               }
 
               case 'turn.completed': {
-                if (supersededHasText) {
-                  next = commitSupersededBuffer(next, {
-                    inScope: evt.inScope,
-                    refusalReason: evt.refusalReason ?? null,
-                  });
-                } else if (lastCommittedSupersededMsg) {
-                  const idx = next.committedMessages.lastIndexOf(lastCommittedSupersededMsg);
-                  if (idx >= 0) {
-                    const updated: ChatUiMessage = {
-                      ...lastCommittedSupersededMsg,
-                      inScope: evt.inScope,
-                      refusalReason: evt.refusalReason ?? null,
-                    };
-                    const committedMessages = next.committedMessages.slice();
-                    committedMessages[idx] = updated;
-                    lastCommittedSupersededMsg = updated;
-                    next = { ...next, committedMessages };
-                  }
-                }
+                next = commitSupersededBuffer(next, {
+                  inScope: evt.inScope,
+                  refusalReason: evt.refusalReason ?? null,
+                });
                 const hasOtherPending =
                   next.pendingConfirmation !== null &&
                   next.pendingConfirmation.actionId !== actionId;
@@ -814,13 +943,22 @@ export function useChat(args: {
           flushRemainingSupersededBuffer();
           if (!sawTerminalEvent) {
             if (!hasSupersededByNewerSend()) {
-              updateState((prev) => commitStreamingMessage(prev, 'error'));
+              updateState((prev) =>
+                commitStreamingMessage(
+                  prev,
+                  hasUnansweredPendingConfirmation(prev) ? 'awaiting_confirmation' : 'error',
+                ),
+              );
             } else if (!hasNewerActiveTurn()) {
               updateState((prev) => {
                 const hasOtherPending =
                   prev.pendingConfirmation !== null &&
                   prev.pendingConfirmation.actionId !== actionId;
-                return hasOtherPending ? prev : { ...prev, status: 'error' };
+                return hasOtherPending
+                  ? prev.status === 'awaiting_confirmation'
+                    ? prev
+                    : { ...prev, status: 'awaiting_confirmation' }
+                  : { ...prev, status: 'error' };
               });
             }
           }
@@ -829,18 +967,31 @@ export function useChat(args: {
         if (isStale()) return;
         flushRemainingSupersededBuffer();
         if (!hasSupersededByNewerSend()) {
-          updateState((prev) => commitStreamingMessage(prev, 'error'));
+          updateState((prev) =>
+            commitStreamingMessage(
+              prev,
+              hasUnansweredPendingConfirmation(prev) ? 'awaiting_confirmation' : 'error',
+            ),
+          );
         } else if (!hasNewerActiveTurn()) {
           updateState((prev) => {
             const hasOtherPending =
               prev.pendingConfirmation !== null && prev.pendingConfirmation.actionId !== actionId;
-            return hasOtherPending ? prev : { ...prev, status: 'error' };
+            return hasOtherPending
+              ? prev.status === 'awaiting_confirmation'
+                ? prev
+                : { ...prev, status: 'awaiting_confirmation' }
+              : { ...prev, status: 'error' };
           });
         }
         throw err;
+      } finally {
+        if (activeConfirmRef.current === confirmAnchor) {
+          activeConfirmRef.current = null;
+        }
       }
     },
-    [chatName, confirmUrl, consumeEventStream, updateState],
+    [chatName, confirmUrl, consumeEventStream, hasUnansweredPendingConfirmation, updateState],
   );
 
   const confirm = useCallback(
@@ -870,8 +1021,13 @@ export function useChat(args: {
     activeAbortRef.current?.abort();
     activeAbortRef.current = null;
     activeRequestSessionIdRef.current = null;
-    updateState((prev) => commitStreamingMessage(prev, 'idle'));
-  }, [updateState]);
+    updateState((prev) =>
+      commitStreamingMessage(
+        prev,
+        hasUnansweredPendingConfirmation(prev) ? 'awaiting_confirmation' : 'idle',
+      ),
+    );
+  }, [hasUnansweredPendingConfirmation, updateState]);
 
   const visibleState = isStateOwnedByCurrentSession ? ownedState.stream : initialChatStreamState;
   const { committedMessages, streamingMessage } = visibleState;
