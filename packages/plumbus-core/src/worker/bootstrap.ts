@@ -248,7 +248,7 @@ export interface WorkerPoolConfig {
   flowHeartbeatIntervalMs?: number;
   /** Max executions to claim per poll cycle. Default: 50. */
   flowClaimBatchSize?: number;
-  /** Max claimed flow executions processed concurrently per poll cycle. Default: 16. */
+  /** Max claimed flow executions processed concurrently across poll cycles and queue wakes. Default: 16. */
   flowConcurrency?: number;
   /** Max time in ms to wait for an in-flight flow poll cycle during `stop()`. Default: queue.shutdownTimeoutMs or 10_000. */
   flowStopTimeoutMs?: number;
@@ -445,21 +445,69 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
   let flowRunnerTimer: ReturnType<typeof setInterval> | null = null;
   let flowClaimInProgress = false;
   let activeFlowExecutions = 0;
+  const flowSlotWaiters: Array<(granted: boolean) => void> = [];
   const inFlightFlowCycles = new Set<Promise<void>>();
   let stopping = false;
 
+  function releaseFlowSlot(): void {
+    activeFlowExecutions = Math.max(0, activeFlowExecutions - 1);
+    while (!stopping && activeFlowExecutions < flowConcurrency && flowSlotWaiters.length > 0) {
+      const wake = flowSlotWaiters.shift();
+      if (wake) {
+        activeFlowExecutions += 1;
+        wake(true);
+      }
+    }
+  }
+
+  function cancelFlowSlotWaiters(): void {
+    while (flowSlotWaiters.length > 0) {
+      const wake = flowSlotWaiters.shift();
+      wake?.(false);
+    }
+  }
+
+  function acquireFlowSlot(): Promise<(() => void) | null> {
+    if (stopping) return Promise.resolve(null);
+    if (activeFlowExecutions < flowConcurrency) {
+      activeFlowExecutions += 1;
+      let released = false;
+      return Promise.resolve(() => {
+        if (released) return;
+        released = true;
+        releaseFlowSlot();
+      });
+    }
+    return new Promise<(() => void) | null>((resolve) => {
+      flowSlotWaiters.push((granted) => {
+        if (!granted) {
+          resolve(null);
+          return;
+        }
+        let released = false;
+        resolve(() => {
+          if (released) return;
+          released = true;
+          releaseFlowSlot();
+        });
+      });
+    });
+  }
+
   async function runFlowCycle(): Promise<void> {
-    const availableSlots = flowConcurrency - activeFlowExecutions;
-    if (!enableFlowRunner || stopping || flowClaimInProgress || availableSlots <= 0) return;
+    if (!enableFlowRunner || stopping || flowClaimInProgress) return;
+    if (flowConcurrency - activeFlowExecutions <= 0) return;
     flowClaimInProgress = true;
     const cycle = (async () => {
       let pendingInCycle = 0;
       try {
         let claimed: Awaited<ReturnType<typeof flowEngine.claimNext>>;
+        let slotsAfterSweep = 0;
         try {
           await sweepFailedFlows(db);
           if (stopping) return;
-          const claimLimit = Math.min(flowClaimBatchSize, flowConcurrency - activeFlowExecutions);
+          slotsAfterSweep = Math.max(0, flowConcurrency - activeFlowExecutions);
+          const claimLimit = Math.min(flowClaimBatchSize, slotsAfterSweep);
           if (claimLimit <= 0) return;
           claimed = await flowEngine.claimNext(claimLimit);
           pendingInCycle = claimed.length;
@@ -558,8 +606,8 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
 
         // Execute claimed flows with bounded concurrency so DB/AI/HTTP I/O overlaps
         // across independent executions while honoring the per-worker flowConcurrency cap
-        // across overlapping poll cycles.
-        const workerCount = Math.min(availableSlots, claimed.length);
+        // across overlapping poll cycles and queue wakes.
+        const workerCount = Math.min(slotsAfterSweep, claimed.length);
         let nextIndex = 0;
         const workers = Array.from({ length: workerCount }, async () => {
           while (nextIndex < claimed.length) {
@@ -569,7 +617,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
               await drainClaimedRow(row);
             } finally {
               pendingInCycle -= 1;
-              activeFlowExecutions = Math.max(0, activeFlowExecutions - 1);
+              releaseFlowSlot();
             }
           }
         });
@@ -577,9 +625,9 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
       } catch (err) {
         logger.error('Flow claim cycle failed', describeError(err));
       } finally {
-        if (pendingInCycle > 0) {
-          activeFlowExecutions = Math.max(0, activeFlowExecutions - pendingInCycle);
-          pendingInCycle = 0;
+        while (pendingInCycle > 0) {
+          pendingInCycle -= 1;
+          releaseFlowSlot();
         }
       }
     })();
@@ -672,6 +720,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
           buildContext: buildFlowRunnerContext,
           logger,
           metrics,
+          acquireSlot: acquireFlowSlot,
           onReenqueue: poolConfig.onFlowStepEnqueue
             ? async (executionId) => {
                 await poolConfig.onFlowStepEnqueue?.(executionId);
@@ -891,6 +940,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
         flowRunnerTimer = null;
       }
       // Take no more queue wake messages before waiting, so no new step starts.
+      cancelFlowSlotWaiters();
       if (flowStepConsumer) {
         flowStepConsumer.stop();
         logger.info('Flow step queue consumer stopped');

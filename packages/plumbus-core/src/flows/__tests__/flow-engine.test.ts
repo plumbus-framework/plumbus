@@ -1578,6 +1578,77 @@ describe('FlowEngine — step drain caching, JSONB append, and step indexing', (
     expect(recordedStateWrites[2]).toBe('SQL_JSONB_PATCH');
   });
 
+  it('keeps ctx.state plain (structuredClone/Date/Set), aligns non-plain return values with JSONB, and isolates nested input mutations across cached steps', async () => {
+    const dialect = new PgDialect();
+    const registry = new FlowRegistry();
+    registry.register(
+      defineFlow({
+        name: 'plain-state-flow',
+        domain: 'orders',
+        input: z.object({ orderId: z.string(), doc: z.unknown() }),
+        steps: [
+          { name: 'validate', type: FlowStepType.Capability },
+          { name: 'process', type: FlowStepType.Capability },
+          { name: 'notify', type: FlowStepType.Capability },
+        ],
+      }),
+    );
+    const db = mockDb();
+    db.dialect = dialect;
+    db.session = {};
+
+    const observed: Record<string, unknown> = {};
+    const engine = createFlowEngine({
+      db,
+      registry,
+      stepDeps: {
+        executeCapability: vi.fn(async (name: string, stepCtx: any, capInput: any) => {
+          if (name === 'validate') {
+            // Mutate nested trigger input in step 1 — must NOT leak to step 2
+            capInput.doc.total = 99;
+            return { success: true, data: { items: [1], order: { id: 1 } } };
+          }
+          if (name === 'process') {
+            // Step 2 must see original persisted input value (1, not 99)
+            observed.step2DocTotal = capInput.doc.total;
+            // structuredClone(ctx.state) and native Date/Set values assigned on ctx.state must work
+            observed.clonedState = structuredClone(stepCtx.state);
+            stepCtx.state.when = new Date(0);
+            observed.whenIso = stepCtx.state.when.toISOString();
+            stepCtx.state.seen = new Set([1]);
+            observed.hasOne = stepCtx.state.seen.has(1);
+            delete stepCtx.state.when;
+            delete stepCtx.state.seen;
+            // Return top-level non-plain Date(0) — must match persisted JSONB merge (not diverge)
+            return { success: true, data: new Date(0) };
+          }
+          observed.step3State = structuredClone(stepCtx.state);
+          return { success: true, data: { done: true } };
+        }),
+        evaluateCondition: vi.fn(() => true),
+      },
+    });
+
+    const exec = await engine.start(
+      'plain-state-flow',
+      { orderId: 'plain-state', doc: { total: 1 } },
+      makeAuth(),
+    );
+    const [claimed] = await engine.claimNext(1);
+    const token = claimed?.leaseToken ?? undefined;
+
+    await engine.runNext(exec.id, makeCtx(), token);
+    await engine.runNext(exec.id, makeCtx(), token);
+    await engine.runNext(exec.id, makeCtx(), token);
+
+    expect(observed.step2DocTotal).toBe(1);
+    expect(observed.clonedState).toEqual({ items: [1], order: { id: 1 } });
+    expect(observed.whenIso).toBe('1970-01-01T00:00:00.000Z');
+    expect(observed.hasOne).toBe(true);
+    // Cached state seen by step 3 matches persisted JSONB merge ({ items: [1], order: { id: 1 } })
+    expect(observed.step3State).toEqual({ items: [1], order: { id: 1 } });
+  });
+
   it('uses O(1) SQL JSONB concat for stepHistory and O(delta) merge for state on Drizzle PgDatabase', async () => {
     const { is, SQL } = await import('drizzle-orm');
     const dialect = new PgDialect();

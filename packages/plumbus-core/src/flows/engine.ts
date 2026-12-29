@@ -897,12 +897,6 @@ export function createFlowEngine(config: FlowEngineConfig) {
         ? await tickTime(row.scheduleTickId)
         : undefined;
 
-    const stateTracker =
-      useSqlJsonb && row.state !== null && typeof row.state === 'object'
-        ? createMutationTrackingState(row.state)
-        : null;
-    const stepState = stateTracker ? stateTracker.value : row.state;
-
     const flowCtx: ExecutionContext = {
       ...ctx,
       __runtime: {
@@ -917,7 +911,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
       data: flowData,
       events: flowEvents,
       ai: flowAi,
-      state: stepState,
+      state: row.state,
       step: currentStepName,
       flowId: executionId,
       workerId,
@@ -1053,8 +1047,15 @@ export function createFlowEngine(config: FlowEngineConfig) {
 
     try {
       // Heartbeat remains active through parallel branches and commits.
+      const stateBeforeJson = useSqlJsonb ? safeJsonSnapshot(row.state) : undefined;
       const startedAt = new Date();
-      const result = await executeStep(step, flowCtx, row.input, stepState, stepDeps);
+      const result = await executeStep(
+        step,
+        flowCtx,
+        cloneStepInput(row.input),
+        row.state,
+        stepDeps,
+      );
       const completedAt = new Date();
 
       // The worker shut down while the step ran: commit nothing, write no audit rows, and
@@ -1075,7 +1076,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
       const history = Array.isArray(row.stepHistory) ? (row.stepHistory as StepHistoryEntry[]) : [];
       const newHistoryEntries: StepHistoryEntry[] = [historyEntry];
       history.push(historyEntry);
-      const stateMutated = stateTracker?.wasMutated() ?? false;
+      const stateMutated = useSqlJsonb ? safeJsonSnapshot(row.state) !== stateBeforeJson : false;
       const nextState = mergeExecutionState(row.state, result.data);
       const stepHistoryUpdate = buildStepHistoryUpdate(history, newHistoryEntries, useSqlJsonb);
       const { update: stateUpdate, fullRewrite: stateFullRewrite } = buildStateUpdate(
@@ -1220,8 +1221,8 @@ export function createFlowEngine(config: FlowEngineConfig) {
             const branchResult = await executeStep(
               branchStep,
               flowCtx,
-              row.input,
-              stepState,
+              cloneStepInput(row.input),
+              row.state,
               stepDeps,
             );
             const branchEnd = new Date();
@@ -1254,7 +1255,9 @@ export function createFlowEngine(config: FlowEngineConfig) {
           newHistoryEntries,
           useSqlJsonb,
         );
-        const parallelStateMutated = stateTracker?.wasMutated() ?? false;
+        const parallelStateMutated = useSqlJsonb
+          ? safeJsonSnapshot(row.state) !== stateBeforeJson
+          : false;
         const { update: parallelStateUpdate, fullRewrite: parallelFullRewrite } =
           buildCombinedStateUpdate(
             row.state,
@@ -2088,7 +2091,9 @@ function mergeExecutionState(currentState: unknown, stepData: unknown): unknown 
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
 /**
@@ -2131,63 +2136,27 @@ function normalizeJsonbValue(value: unknown): unknown {
   return serialized === undefined ? undefined : JSON.parse(serialized);
 }
 
+const UNSERIALIZABLE_STATE = Symbol('unserializable-state');
+
+function safeJsonSnapshot(value: unknown): string | typeof UNSERIALIZABLE_STATE {
+  try {
+    return value === undefined ? 'undefined' : (JSON.stringify(value) ?? 'undefined');
+  } catch {
+    return UNSERIALIZABLE_STATE;
+  }
+}
+
 /**
- * Wrap a JSONB flow state object/array in a lightweight lazy proxy that flips
- * `mutated` when step code mutates `ctx.state` in place (top-level or nested).
- * Avoids O(N) deep-cloning or serialization on the common immutable-step path
- * while preserving `main` parity when a capability modifies `ctx.state` directly.
+ * Give each step its own copy of trigger input so nested mutations to `input`
+ * inside one step never leak into later cached steps (matching per-step DB reads).
  */
-function createMutationTrackingState<T>(root: T): { value: T; wasMutated: () => boolean } {
-  let mutated = false;
-  const targetToProxy = new WeakMap<object, object>();
-  const proxyToTarget = new WeakMap<object, object>();
-
-  const unwrap = (val: unknown): unknown => {
-    if (val === null || typeof val !== 'object') return val;
-    return proxyToTarget.get(val as object) ?? val;
-  };
-
-  const wrap = (val: unknown): unknown => {
-    if (val === null || typeof val !== 'object') return val;
-    const obj = val as object;
-    if (proxyToTarget.has(obj)) return obj;
-    const existing = targetToProxy.get(obj);
-    if (existing) return existing;
-    const proxy = new Proxy(obj, {
-      get(target, prop) {
-        const res = Reflect.get(target, prop, target);
-        if (typeof res === 'function') return res;
-        const desc = Reflect.getOwnPropertyDescriptor(target, prop);
-        if (desc && !desc.configurable && !desc.writable) return res;
-        return wrap(res);
-      },
-      set(target, prop, value) {
-        mutated = true;
-        return Reflect.set(target, prop, unwrap(value), target);
-      },
-      deleteProperty(target, prop) {
-        mutated = true;
-        return Reflect.deleteProperty(target, prop);
-      },
-      defineProperty(target, prop, desc) {
-        mutated = true;
-        const nextDesc = 'value' in desc ? { ...desc, value: unwrap(desc.value) } : desc;
-        return Reflect.defineProperty(target, prop, nextDesc);
-      },
-      setPrototypeOf(target, proto) {
-        mutated = true;
-        return Reflect.setPrototypeOf(target, proto);
-      },
-    });
-    targetToProxy.set(obj, proxy);
-    proxyToTarget.set(proxy, obj);
-    return proxy;
-  };
-
-  return {
-    value: wrap(root) as T,
-    wasMutated: () => mutated,
-  };
+function cloneStepInput(value: unknown): unknown {
+  if (value === null || typeof value !== 'object') return value;
+  try {
+    return structuredClone(value);
+  } catch {
+    return normalizeJsonbValue(value);
+  }
 }
 
 /**

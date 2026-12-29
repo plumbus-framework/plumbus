@@ -1,9 +1,9 @@
+import type { AIPromptCacheOption } from '../ai/provider.js';
+import type { AISecurityConfig } from '../ai/security.js';
 import type { EventDeliveryOptions } from '../events/index.js';
 import type { PolicyProfile } from './enums.js';
-import type { AuthContext } from './security.js';
-import type { AISecurityConfig } from '../ai/security.js';
-import type { AIPromptCacheOption } from '../ai/provider.js';
 import type { AIReasoningConfig, ReasoningEffort } from './prompt.js';
+import type { AuthContext } from './security.js';
 
 // ── Database Config ──
 export interface DatabaseConfig {
@@ -186,7 +186,7 @@ export interface PlumbusConfig {
      */
     scheduleMaxCatchUp?: number;
     /**
-     * Max claimed flow executions processed concurrently per poll cycle (default: 16).
+     * Max claimed flow executions processed concurrently per worker across poll cycles and queue wakes (default: 16).
      */
     flowConcurrency?: number;
   };
