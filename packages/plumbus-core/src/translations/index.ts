@@ -386,7 +386,7 @@ export class TranslationRegistry {
       for (const locale of def.locales) {
         this.state.knownLocales.add(locale);
       }
-      for (const locale of Object.keys(def.messages)) {
+      for (const locale of Object.getOwnPropertyNames(def.messages)) {
         this.state.knownLocales.add(locale);
       }
     }
@@ -400,6 +400,12 @@ export class TranslationRegistry {
 
   /** Register multiple definitions at once */
   registerAll(definitions: TranslationDefinition[]): void {
+    if (this.register !== DEFAULT_REGISTRY_REGISTER) {
+      for (const def of definitions) {
+        this.register(def);
+      }
+      return;
+    }
     for (const def of definitions) {
       this.state.namespaces.set(def.name, def);
     }
@@ -450,6 +456,7 @@ export class TranslationRegistry {
   }
 }
 
+const DEFAULT_REGISTRY_REGISTER = TranslationRegistry.prototype.register;
 const DEFAULT_REGISTRY_T = TranslationRegistry.prototype.t;
 
 /**

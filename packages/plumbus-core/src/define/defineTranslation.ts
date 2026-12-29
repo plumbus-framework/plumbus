@@ -180,7 +180,7 @@ export function defineTranslation<const M extends Record<string, MessageCatalog>
   Object.freeze(frozen);
   deepFreeze(frozen.locales);
   Object.freeze(frozen.messages);
-  for (const locale of Object.keys(frozen.messages)) {
+  for (const locale of Object.getOwnPropertyNames(frozen.messages)) {
     const catalog = frozen.messages[locale];
     if (catalog && typeof catalog === 'object') {
       if (declaredLocales.has(locale)) {

@@ -384,4 +384,78 @@ describe('createTranslationService', () => {
     expect(svc.t('proto.one', { toString: 'ok' })).toBe('val=ok');
     expect(svc.t('proto.select', { constructor: 'admin' })).toBe('Admin');
   });
+
+  it('delegates registerAll() through subclass register() overrides and spies', () => {
+    class PrefixedTranslationRegistry extends TranslationRegistry {
+      override register(definition: typeof commonTranslation): void {
+        super.register({
+          ...definition,
+          name: `prefixed_${definition.name}`,
+        });
+      }
+    }
+
+    const subclassRegistry = new PrefixedTranslationRegistry();
+    subclassRegistry.registerAll([commonTranslation, errorsTranslation]);
+    expect(subclassRegistry.getNamespaces().sort()).toEqual(['prefixed_common', 'prefixed_errors']);
+    expect(subclassRegistry.t('en', 'prefixed_common.farewell')).toBe('Goodbye');
+    expect(subclassRegistry.t('he', 'prefixed_errors.notFound')).toBe('לא נמצא');
+
+    const spiedRegistry = new TranslationRegistry();
+    const registerSpy = vi.spyOn(spiedRegistry, 'register');
+    spiedRegistry.registerAll([commonTranslation, errorsTranslation]);
+    expect(registerSpy).toHaveBeenCalledTimes(2);
+    expect(registerSpy).toHaveBeenNthCalledWith(1, commonTranslation);
+    expect(registerSpy).toHaveBeenNthCalledWith(2, errorsTranslation);
+    expect(spiedRegistry.t('en', 'common.farewell')).toBe('Goodbye');
+    expect(spiedRegistry.t('he', 'errors.notFound')).toBe('לא נמצא');
+  });
+
+  it('discovers and freezes non-enumerable undeclared locale catalogs with order-independent resolution', () => {
+    const messages: Record<string, Record<string, string>> = {
+      en: { greeting: 'Hello {name}', farewell: 'Goodbye' },
+      he: { greeting: 'שלום {name}', farewell: 'להתראות' },
+    };
+    const hiddenFrench = { greeting: 'Bonjour {name}', farewell: 'Au revoir' };
+    Object.defineProperty(messages, 'fr', {
+      value: hiddenFrench,
+      enumerable: false,
+      configurable: true,
+      writable: true,
+    });
+
+    const def = defineTranslation({
+      name: 'hidden',
+      defaultLocale: 'en',
+      locales: ['en', 'he'],
+      messages,
+    });
+
+    expect(Object.isFrozen(def.messages)).toBe(true);
+    expect(Object.isFrozen(def.messages.fr)).toBe(true);
+
+    // Order 1: resolve non-enumerable undeclared locale ("fr") before unknown locale ("de")
+    const registryFrFirst = new TranslationRegistry();
+    registryFrFirst.register(def);
+    expect(registryFrFirst.t('fr', 'hidden.greeting', { name: 'Ada' })).toBe('Bonjour Ada');
+    expect(registryFrFirst.t('de', 'hidden.greeting', { name: 'Ada' })).toBe('Hello Ada');
+    expect(registryFrFirst.t('fr', 'hidden.farewell')).toBe('Au revoir');
+    expect(registryFrFirst.t('de', 'hidden.farewell')).toBe('Goodbye');
+
+    // Order 2: resolve unknown locale ("de") before non-enumerable undeclared locale ("fr")
+    const registryDeFirst = new TranslationRegistry();
+    registryDeFirst.register(def);
+    expect(registryDeFirst.t('de', 'hidden.greeting', { name: 'Ada' })).toBe('Hello Ada');
+    expect(registryDeFirst.t('fr', 'hidden.greeting', { name: 'Ada' })).toBe('Bonjour Ada');
+    expect(registryDeFirst.t('de', 'hidden.farewell')).toBe('Goodbye');
+    expect(registryDeFirst.t('fr', 'hidden.farewell')).toBe('Au revoir');
+
+    // Bound services exhibit the same order-independent behavior
+    const svcRegistry = new TranslationRegistry();
+    svcRegistry.register(def);
+    const frSvc = createTranslationService(svcRegistry, 'fr');
+    const deSvc = createTranslationService(svcRegistry, 'de');
+    expect(frSvc.t('hidden.farewell')).toBe('Au revoir');
+    expect(deSvc.t('hidden.farewell')).toBe('Goodbye');
+  });
 });

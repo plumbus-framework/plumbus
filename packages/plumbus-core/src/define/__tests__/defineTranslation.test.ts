@@ -239,4 +239,26 @@ describe('defineTranslation', () => {
     expect(Object.isFrozen(def.messages.fr)).toBe(true);
     expect(Object.isFrozen(def.messages.fr.nested)).toBe(true);
   });
+
+  it('freezes non-enumerable undeclared locale catalogs', () => {
+    const hiddenCatalog = { greeting: 'Bonjour', nested: { label: 'Salut' } };
+    const messages = { ...validConfig().messages };
+    Object.defineProperty(messages, 'fr', {
+      value: hiddenCatalog,
+      enumerable: false,
+      configurable: true,
+      writable: true,
+    });
+
+    const def = defineTranslation({
+      ...validConfig(),
+      messages,
+    } as unknown as Parameters<typeof defineTranslation>[0]) as unknown as {
+      messages: { fr: typeof hiddenCatalog };
+    };
+
+    expect(Object.isFrozen(def.messages)).toBe(true);
+    expect(Object.isFrozen(def.messages.fr)).toBe(true);
+    expect(Object.isFrozen(def.messages.fr.nested)).toBe(true);
+  });
 });
