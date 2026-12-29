@@ -349,5 +349,29 @@ describe('crypto', () => {
       const keyring = await resolveKeyring({ activeKey: { id: 'k1', value: FIXED_KEY } }, 'app-1');
       expect(open(keyring, FIXED_ENVELOPE, aad)).toBe('{"userId":"u1"}');
     });
+
+    it('preserves exact canonical AAD byte parity with special characters and rejects AAD tampering', async () => {
+      const keyring = await resolveKeyring({ activeKey: { id: 'k1', value: FIXED_KEY } }, 'app-1');
+      const specialAad = {
+        applicationId: 'app-"quote"\\slash',
+        recordType: 'session-principal\nline2',
+        schemaVersion: 1,
+        recordRef: 'ref:unicode-\u00e9-\u2603',
+      };
+      const envelope = seal(
+        keyring.subkeys['envelope-aes'] as Buffer,
+        '{"userId":"u1","amr":["pwd"]}',
+        specialAad,
+        'k1',
+      );
+      expect(open(keyring, envelope, specialAad)).toBe('{"userId":"u1","amr":["pwd"]}');
+      // Mutating any single AAD field must fail GCM authentication.
+      expect(() =>
+        open(keyring, envelope, { ...specialAad, recordRef: `${specialAad.recordRef}!` }),
+      ).toThrow(EnvelopeError);
+      expect(() => open(keyring, envelope, { ...specialAad, schemaVersion: 2 })).toThrow(
+        EnvelopeError,
+      );
+    });
   });
 });

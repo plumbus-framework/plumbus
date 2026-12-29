@@ -9,6 +9,18 @@ import {
   type StorageProtectionConfig,
 } from './keys.js';
 
+const STATIC_STORAGE_PROTECTION_BRAND = Symbol('plumbus.auth.staticStorageProtection');
+
+/**
+ * @internal Detect whether a `StorageProtection` was created by `createStorageProtection`
+ * (meaning its keyring is frozen and immutable for the lifetime of the instance).
+ */
+export function isStaticStorageProtection(protection: StorageProtection): boolean {
+  return (
+    (protection as unknown as Record<symbol, unknown>)[STATIC_STORAGE_PROTECTION_BRAND] === true
+  );
+}
+
 export interface StorageProtection {
   applicationId: string;
   keyring: Keyring;
@@ -50,7 +62,8 @@ export async function createStorageProtection(
 
   const keyring = await resolveKeyring(config, opts.applicationId);
 
-  return {
+  const protection: StorageProtection & { [STATIC_STORAGE_PROTECTION_BRAND]: true } = {
+    [STATIC_STORAGE_PROTECTION_BRAND]: true,
     applicationId: opts.applicationId,
     keyring,
     sealJson(recordType, schemaVersion, recordRef, value) {
@@ -82,6 +95,7 @@ export async function createStorageProtection(
       return hmacLookup(subkey, value);
     },
   };
+  return protection;
 }
 
 export type { SecretSource, StorageProtectionConfig };

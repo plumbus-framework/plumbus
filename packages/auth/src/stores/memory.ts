@@ -59,6 +59,12 @@ export function createMemorySessionStore(options?: MemoryStoreOptions): SessionS
   const usersByApp = new Map<string, GroupIndex>();
   /** Application id → session map keys, least recently used first. */
   const byApp = new GroupIndex();
+  /**
+   * Lower bound on `expiresAt.getTime()` across all live entries in `sessions`.
+   * Updated on insert and refreshed to the exact minimum during `sweepExpired`.
+   * Lets `makeRoomFor` and `deleteExpired` skip O(N) scans in O(1) when `now < minExpiresAt`.
+   */
+  let minExpiresAt = Number.POSITIVE_INFINITY;
 
   function key(applicationId: string, sessionIdHash: string): string {
     return `${applicationId}:${sessionIdHash}`;
@@ -79,17 +85,29 @@ export function createMemorySessionStore(options?: MemoryStoreOptions): SessionS
     sessions.delete(mapKey);
     usersByApp.get(existing.applicationId)?.remove(existing.userLookup, mapKey);
     byApp.remove(existing.applicationId, mapKey);
+    if (sessions.size === 0) {
+      minExpiresAt = Number.POSITIVE_INFINITY;
+    }
     return true;
   }
 
   function sweepExpired(now: Date): number {
+    const nowMs = now.getTime();
+    if (nowMs < minExpiresAt) return 0;
     let deleted = 0;
+    let nextMin = Number.POSITIVE_INFINITY;
     // Deleting the current entry while iterating a Map is safe and avoids copying it.
     for (const [mapKey, record] of sessions) {
-      if (now >= record.expiresAt && removeEntry(mapKey)) {
-        deleted += 1;
+      const expMs = record.expiresAt.getTime();
+      if (nowMs >= expMs) {
+        if (removeEntry(mapKey)) {
+          deleted += 1;
+        }
+      } else if (expMs < nextMin) {
+        nextMin = expMs;
       }
     }
+    minExpiresAt = nextMin;
     return deleted;
   }
 
@@ -154,6 +172,10 @@ export function createMemorySessionStore(options?: MemoryStoreOptions): SessionS
     sessions.set(mapKey, copy);
     users(copy.applicationId).add(copy.userLookup, mapKey);
     byApp.add(copy.applicationId, mapKey);
+    const expMs = copy.expiresAt.getTime();
+    if (expMs < minExpiresAt) {
+      minExpiresAt = expMs;
+    }
   }
 
   const store: SessionStore & { [MEMORY_SESSION_STORE_BRAND]: true } = {

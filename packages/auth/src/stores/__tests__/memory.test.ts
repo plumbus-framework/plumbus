@@ -354,4 +354,113 @@ describe('memory auth store bounds & eviction', () => {
     ).not.toBeNull();
     expect(await store.countForUser({ applicationId: 'app-b', userLookup: 'shared-user' })).toBe(1);
   });
+
+  it('sweeps a short-TTL session inserted after long-TTL sessions before evicting any live entry', async () => {
+    const store = createMemorySessionStore({ maxEntries: 3 });
+    const t0 = new Date('2026-01-01T00:00:00.000Z');
+    const longExpiry = new Date(t0.getTime() + 3_600_000);
+    const shortExpiry = new Date(t0.getTime() + 1_000);
+
+    // Insert long-TTL sessions first, then a short-TTL session last.
+    await store.create(session('long-1', 'alice', t0, longExpiry));
+    await store.create(session('long-2', 'bob', new Date(t0.getTime() + 1), longExpiry));
+    await store.create(session('short-3', 'carol', new Date(t0.getTime() + 2), shortExpiry));
+
+    // Advance past shortExpiry while long-TTL sessions are still live.
+    const tAfterShort = new Date(t0.getTime() + 2_000);
+    const evicted = await store.createWithSessionCap?.(
+      session('new-4', 'dave', tAfterShort, longExpiry),
+      5,
+    );
+    expect(evicted).toBe(0);
+    expect(
+      await store.getByIdHash({ applicationId: 'app', sessionIdHash: 'sid-short-3' }),
+    ).toBeNull();
+    // Both long-TTL sessions must remain intact.
+    expect(
+      await store.getByIdHash({ applicationId: 'app', sessionIdHash: 'sid-long-1' }),
+    ).not.toBeNull();
+    expect(
+      await store.getByIdHash({ applicationId: 'app', sessionIdHash: 'sid-long-2' }),
+    ).not.toBeNull();
+    expect(
+      await store.getByIdHash({ applicationId: 'app', sessionIdHash: 'sid-new-4' }),
+    ).not.toBeNull();
+  });
+
+  it('refreshes minExpiresAt accurately when earliest-expiring sessions are deleted before expiry', async () => {
+    const store = createMemorySessionStore({ maxEntries: 3 });
+    const t0 = new Date('2026-01-01T00:00:00.000Z');
+    const t1s = new Date(t0.getTime() + 1_000);
+    const t5s = new Date(t0.getTime() + 5_000);
+    const t60s = new Date(t0.getTime() + 60_000);
+
+    await store.create(session('s1', 'alice', t0, t1s));
+    await store.create(session('s2', 'bob', t0, t5s));
+    await store.create(session('s3', 'carol', t0, t60s));
+
+    // Explicitly delete the earliest-expiring entry (s1) before t1s.
+    expect(await store.deleteByIdHash({ applicationId: 'app', sessionIdHash: 'sid-s1' })).toBe(
+      true,
+    );
+    // Refill to capacity with a 60s entry.
+    await store.create(session('s4', 'dave', t0, t60s));
+
+    // At t=2s: nothing is expired yet (s1 was deleted, s2 expires at 5s), so s2 (LRU) is evicted.
+    const t2s = new Date(t0.getTime() + 2_000);
+    expect(await store.deleteExpired(t2s)).toBe(0);
+    // At t=6s: s2 is now expired and must be swept cleanly.
+    const t6s = new Date(t0.getTime() + 6_000);
+    expect(await store.deleteExpired(t6s)).toBe(1);
+    expect(await store.getByIdHash({ applicationId: 'app', sessionIdHash: 'sid-s2' })).toBeNull();
+    expect(
+      await store.getByIdHash({ applicationId: 'app', sessionIdHash: 'sid-s3' }),
+    ).not.toBeNull();
+    expect(
+      await store.getByIdHash({ applicationId: 'app', sessionIdHash: 'sid-s4' }),
+    ).not.toBeNull();
+  });
+
+  it('handles 10k-entry capacity churn stress without losing eviction order or expiry accuracy', async () => {
+    const cap = 10_000;
+    const churn = 500;
+    const store = createMemorySessionStore({ maxEntries: cap });
+    const t0 = new Date('2026-01-01T00:00:00.000Z');
+    const exp = new Date(t0.getTime() + 3_600_000);
+
+    for (let i = 0; i < cap; i++) {
+      await store.create(session(`init-${i}`, `user-${i}`, t0, exp));
+    }
+
+    for (let i = 0; i < churn; i++) {
+      const evicted = await store.createWithSessionCap?.(
+        session(`new-${i}`, `new-user-${i}`, t0, exp),
+        5,
+      );
+      expect(evicted).toBe(1);
+    }
+
+    // Oldest `churn` entries were evicted in FIFO/LRU order; entry `churn` and newest survive.
+    expect(
+      await store.getByIdHash({ applicationId: 'app', sessionIdHash: 'sid-init-0' }),
+    ).toBeNull();
+    expect(
+      await store.getByIdHash({
+        applicationId: 'app',
+        sessionIdHash: `sid-init-${churn - 1}`,
+      }),
+    ).toBeNull();
+    expect(
+      await store.getByIdHash({ applicationId: 'app', sessionIdHash: `sid-init-${churn}` }),
+    ).not.toBeNull();
+    expect(
+      await store.getByIdHash({ applicationId: 'app', sessionIdHash: `sid-new-${churn - 1}` }),
+    ).not.toBeNull();
+
+    // Advancing clock past expiry sweeps all 10,000 entries in one pass.
+    expect(await store.deleteExpired(new Date(exp.getTime() + 1))).toBe(cap);
+    expect(
+      await store.getByIdHash({ applicationId: 'app', sessionIdHash: `sid-new-${churn - 1}` }),
+    ).toBeNull();
+  });
 });
