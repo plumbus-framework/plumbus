@@ -1209,10 +1209,14 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     expect(plainRes).toMatchObject({ success: true, replayed: false, data: { amount: 10 } });
     expect(seenPlain).toEqual([{ amount: 10 }]);
 
-    // 2. Non-plain class instance with reference-preserving schema: cannot be detached into
-    //    a plain copy, so executeCapability re-validates after claim and rejects the invalid mutation.
+    // 2. Non-plain class instance with reference-preserving schema: post-claim hash check
+    //    rejects both invalid mutations (25 -> -99) and valid mutations (25 -> 99) with
+    //    idempotency_conflict without executing or caching the mutated value.
     class MutableOrder {
       constructor(public amount: number) {}
+      double(): number {
+        return this.amount * 2;
+      }
     }
     const seenClass: number[] = [];
     const refinedClassSchema = z.custom<MutableOrder>(
@@ -1225,31 +1229,443 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       access: { roles: ['admin'] },
       idempotency: { mode: 'required', ttl: '1h' },
       input: refinedClassSchema,
-      output: z.object({ amount: z.number() }),
+      output: z.object({ amount: z.number(), doubled: z.number() }),
       effects,
       handler: async (_ctx, input) => {
         seenClass.push(input.amount);
-        return { amount: input.amount };
+        return { amount: input.amount, doubled: input.double() };
       },
     });
 
-    const order = new MutableOrder(25);
+    const invalidMutatedOrder = new MutableOrder(25);
     const classStore = createInMemoryIdempotencyStore();
-    const mutatingClassStore: IdempotencyStore = {
+    const mutatingInvalidStore: IdempotencyStore = {
       async claim(key, payloadHash, principal, options) {
         const res = await classStore.claim(key, payloadHash, principal, options);
-        order.amount = -99; // Mutated to invalid value while awaiting claim!
+        invalidMutatedOrder.amount = -99; // Mutated to invalid value while awaiting claim!
         return res;
       },
       complete: (key, result, options) => classStore.complete(key, result, options),
       abort: (key, options) => classStore.abort(key, options),
     };
 
-    const classRes = await executeIdempotent(classCap, ctxFor(), order, {
-      key: 'mut-class',
-      store: mutatingClassStore,
+    const invalidClassRes = await executeIdempotent(classCap, ctxFor(), invalidMutatedOrder, {
+      key: 'mut-class-invalid',
+      store: mutatingInvalidStore,
     });
-    expect(classRes.success === false && classRes.error.code).toBe('validation');
+    expect(invalidClassRes.success === false && invalidClassRes.error.code).toBe(
+      'idempotency_conflict',
+    );
     expect(seenClass).toEqual([]);
+
+    // Valid mutation during claim (25 -> 99) must also be rejected, never executed or cached under 25's hash.
+    const validMutatedOrder = new MutableOrder(25);
+    const mutatingValidStore: IdempotencyStore = {
+      async claim(key, payloadHash, principal, options) {
+        const res = await classStore.claim(key, payloadHash, principal, options);
+        validMutatedOrder.amount = 99; // Mutated to a different still-valid value during claim!
+        return res;
+      },
+      complete: (key, result, options) => classStore.complete(key, result, options),
+      abort: (key, options) => classStore.abort(key, options),
+    };
+
+    const validClassRes = await executeIdempotent(classCap, ctxFor(), validMutatedOrder, {
+      key: 'mut-class-valid',
+      store: mutatingValidStore,
+    });
+    expect(validClassRes.success === false && validClassRes.error.code).toBe(
+      'idempotency_conflict',
+    );
+    expect(seenClass).toEqual([]);
+
+    // Because the mutated claim was aborted and never cached, a clean retry for 25 runs and succeeds.
+    const cleanRetry = await executeIdempotent(classCap, ctxFor(), new MutableOrder(25), {
+      key: 'mut-class-valid',
+      store: classStore,
+    });
+    expect(cleanRetry).toMatchObject({
+      success: true,
+      replayed: false,
+      data: { amount: 25, doubled: 50 },
+    });
+    expect(seenClass).toEqual([25]);
+
+    // 3. Class-producing transform runs EXACTLY ONCE (no double transform on non-detachable output).
+    class Box {
+      constructor(public readonly value: number) {}
+      triple(): number {
+        return this.value * 3;
+      }
+    }
+    let boxTransformRuns = 0;
+    const boxCap = defineCapability({
+      name: 'boxTransform',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'required', ttl: '1h' },
+      input: z.object({ n: z.number() }).transform((v) => {
+        boxTransformRuns += 1;
+        return new Box(v.n);
+      }),
+      output: z.object({ tripled: z.number(), isBox: z.boolean() }),
+      effects,
+      handler: async (_ctx, input) => ({
+        tripled: input.triple(),
+        isBox: input instanceof Box,
+      }),
+    });
+
+    const boxRes = await executeIdempotent(
+      boxCap,
+      ctxFor(),
+      { n: 7 },
+      { key: 'box-once', store: classStore },
+    );
+    expect(boxRes).toMatchObject({
+      success: true,
+      replayed: false,
+      data: { tripled: 21, isBox: true },
+    });
+    expect(boxTransformRuns).toBe(1);
+  });
+
+  it('handles deeply nested inputs (depth 3,000 and 8,000) without RangeError for allowed, denied, and anonymous callers', async () => {
+    const buildNested = (depth: number): Record<string, unknown> => {
+      let cur: Record<string, unknown> = { leaf: 1 };
+      for (let i = 0; i < depth; i++) {
+        cur = { next: cur };
+      }
+      return cur;
+    };
+
+    const deepCap = defineCapability({
+      name: 'deepPayload',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'optional', ttl: '1h' },
+      input: z.custom<Record<string, unknown>>((v) => typeof v === 'object' && v !== null),
+      output: z.object({ ok: z.boolean() }),
+      effects,
+      handler: async () => ({ ok: true }),
+    });
+    const publicDeepCap = defineCapability({
+      name: 'publicDeepPayload',
+      domain: 'billing',
+      kind: 'action',
+      access: { public: true },
+      idempotency: { mode: 'optional', ttl: '1h' },
+      input: z.custom<Record<string, unknown>>((v) => typeof v === 'object' && v !== null),
+      output: z.object({ ok: z.boolean() }),
+      effects,
+      handler: async () => ({ ok: true }),
+    });
+
+    const store = createInMemoryIdempotencyStore();
+    for (const depth of [3_000, 8_000]) {
+      const deep = buildNested(depth);
+
+      // Denied caller: must NEVER throw RangeError; must return forbidden + denied audit row.
+      const deniedAudit = mockAudit();
+      const deniedCtx = ctxFor(deniedAudit, { userId: 'eve', tenantId: 't1', roles: [] });
+      const denied = await executeIdempotent(deepCap, deniedCtx, deep, {
+        key: `deep-denied-${depth}`,
+        store,
+      });
+      expect(denied.success === false && denied.error.code).toBe('forbidden');
+      expect(deniedAudit.records.some((r) => r.metadata?.outcome === 'denied')).toBe(true);
+
+      // Anonymous caller (optional mode): runs handler cleanly with zero RangeError.
+      const anonCtx = createTestContext({
+        auth: { userId: undefined, roles: [], scopes: [], provider: 'anonymous' },
+      });
+      const anon = await executeIdempotent(publicDeepCap, anonCtx, deep, {
+        key: `deep-anon-${depth}`,
+        store,
+      });
+      expect(anon).toMatchObject({ success: true, replayed: false, data: { ok: true } });
+
+      // Allowed authenticated caller: never throws RangeError (either succeeds cleanly or fails
+      // closed with structured validation error if hashing exceeds JS stack limit).
+      const allowed = await executeIdempotent(deepCap, ctxFor(), deep, {
+        key: `deep-allowed-${depth}`,
+        store,
+      });
+      if (allowed.success) {
+        expect(allowed).toMatchObject({ success: true, replayed: false, data: { ok: true } });
+      } else {
+        expect(allowed.error.code).toBe('validation');
+      }
+    }
+  });
+
+  it('handles throwing getters on validated input without unhandled rejection', async () => {
+    const getterCap = defineCapability({
+      name: 'getterInput',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'required', ttl: '1h' },
+      input: z.custom<Record<string, unknown>>((v) => typeof v === 'object' && v !== null),
+      output: z.object({ ok: z.boolean() }),
+      effects,
+      handler: async () => ({ ok: true }),
+    });
+    const store = createInMemoryIdempotencyStore();
+
+    // 1. Getter throws on first read (during hashing) -> structured validation error.
+    let getterReads = 0;
+    const throwingObj: Record<string, unknown> = {};
+    Object.defineProperty(throwingObj, 'boom', {
+      enumerable: true,
+      get() {
+        getterReads += 1;
+        throw new Error('getter exploded');
+      },
+    });
+
+    // Denied caller must not even invoke the getter.
+    const deniedAudit = mockAudit();
+    const denied = await executeIdempotent(
+      getterCap,
+      ctxFor(deniedAudit, { userId: 'eve', tenantId: 't1', roles: [] }),
+      throwingObj,
+      { key: 'getter-denied', store },
+    );
+    expect(denied.success === false && denied.error.code).toBe('forbidden');
+    expect(deniedAudit.records.some((r) => r.metadata?.outcome === 'denied')).toBe(true);
+    expect(getterReads).toBe(0);
+
+    const firstReadFail = await executeIdempotent(getterCap, ctxFor(), throwingObj, {
+      key: 'getter-throw-1',
+      store,
+    });
+    expect(firstReadFail.success === false && firstReadFail.error.code).toBe('validation');
+
+    // 2. Getter succeeds on first read (hashing) and throws on second read (post-claim check).
+    let secondReadCount = 0;
+    const flakyObj: Record<string, unknown> = {};
+    Object.defineProperty(flakyObj, 'flaky', {
+      enumerable: true,
+      get() {
+        secondReadCount += 1;
+        if (secondReadCount > 1) throw new Error('second read exploded');
+        return 'ok';
+      },
+    });
+    const secondReadFail = await executeIdempotent(getterCap, ctxFor(), flakyObj, {
+      key: 'getter-throw-2',
+      store,
+    });
+    expect(secondReadFail.success === false && secondReadFail.error.code).toBe('validation');
+  });
+
+  it('preserves built-in subclasses, shared object references, and non-enumerable/symbol properties', async () => {
+    class MyDate extends Date {
+      tag(): string {
+        return `my-date:${this.getUTCFullYear()}`;
+      }
+    }
+    class MyArray<T> extends Array<T> {
+      sum(): number {
+        return this.reduce((acc, v) => acc + Number(v), 0);
+      }
+    }
+    class MyMap<K, V> extends Map<K, V> {
+      label(): string {
+        return `my-map:${this.size}`;
+      }
+    }
+
+    const store = createInMemoryIdempotencyStore();
+
+    // 1. Built-in subclasses preserve prototype & methods.
+    const subCap = defineCapability({
+      name: 'subclasses',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'required', ttl: '1h' },
+      input: z.custom<{ d: MyDate; a: MyArray<number>; m: MyMap<string, number> }>(
+        (v) => typeof v === 'object' && v !== null,
+      ),
+      output: z.object({ dateTag: z.string(), arrSum: z.number(), mapLabel: z.string() }),
+      effects,
+      handler: async (_ctx, input) => ({
+        dateTag: input.d instanceof MyDate ? input.d.tag() : 'lost',
+        arrSum: input.a instanceof MyArray ? input.a.sum() : -1,
+        mapLabel: input.m instanceof MyMap ? input.m.label() : 'lost',
+      }),
+    });
+
+    const myArr = new MyArray<number>(1, 2, 3);
+    const myMap = new MyMap<string, number>([['a', 10]]);
+    const subRes = await executeIdempotent(
+      subCap,
+      ctxFor(),
+      { d: new MyDate('2026-05-01T00:00:00.000Z'), a: myArr, m: myMap },
+      { key: 'subclasses', store },
+    );
+    expect(subRes).toMatchObject({
+      success: true,
+      replayed: false,
+      data: { dateTag: 'my-date:2026', arrSum: 6, mapLabel: 'my-map:1' },
+    });
+
+    // 2. Shared references preserved in detached clone ({ key, lookup: new Map([[key, 42]]) }).
+    const sharedKey = { id: 'k1' };
+    const sharedInput = { key: sharedKey, lookup: new Map([[sharedKey, 42]]) };
+    const mutatingSharedStore: IdempotencyStore = {
+      async claim(key, payloadHash, principal, options) {
+        const res = await store.claim(key, payloadHash, principal, options);
+        sharedKey.id = 'MUTATED'; // Mutating caller's key during claim must not corrupt snapshot.
+        return res;
+      },
+      complete: (key, result, options) => store.complete(key, result, options),
+      abort: (key, options) => store.abort(key, options),
+    };
+    const sharedCap = defineCapability({
+      name: 'sharedRefs',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'required', ttl: '1h' },
+      input: z.custom<{ key: { id: string }; lookup: Map<{ id: string }, number> }>(
+        (v) => typeof v === 'object' && v !== null,
+      ),
+      output: z.object({ found: z.number().optional(), keyId: z.string(), detached: z.boolean() }),
+      effects,
+      handler: async (_ctx, input) => ({
+        found: input.lookup.get(input.key),
+        keyId: input.key.id,
+        detached: input.key !== sharedKey,
+      }),
+    });
+
+    const sharedRes = await executeIdempotent(sharedCap, ctxFor(), sharedInput, {
+      key: 'shared-refs',
+      store: mutatingSharedStore,
+    });
+    expect(sharedRes).toMatchObject({
+      success: true,
+      replayed: false,
+      data: { found: 42, keyId: 'k1', detached: true },
+    });
+
+    // 3. Non-enumerable own property and own symbol property are preserved (never dropped).
+    const secretSym = Symbol('secret');
+    const richObj: Record<string | symbol, unknown> = { visible: 'yes', [secretSym]: 'sym-ok' };
+    Object.defineProperty(richObj, 'hidden', {
+      value: 'non-enum-ok',
+      enumerable: false,
+    });
+    const richCap = defineCapability({
+      name: 'nonEnumAndSymbol',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'required', ttl: '1h' },
+      input: z.custom<Record<string | symbol, unknown>>((v) => typeof v === 'object' && v !== null),
+      output: z.object({ visible: z.string(), hidden: z.string(), sym: z.string() }),
+      effects,
+      handler: async (_ctx, input) => ({
+        visible: String(input.visible),
+        hidden: String(input.hidden),
+        sym: String(input[secretSym]),
+      }),
+    });
+
+    const richRes = await executeIdempotent(richCap, ctxFor(), richObj, {
+      key: 'non-enum-sym',
+      store,
+    });
+    expect(richRes).toMatchObject({
+      success: true,
+      replayed: false,
+      data: { visible: 'yes', hidden: 'non-enum-ok', sym: 'sym-ok' },
+    });
+  });
+
+  it('re-checks authorization on transaction-local pending replay when roles are revoked mid-wait', async () => {
+    const runs = { count: 0 };
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    const charge = defineCapability({
+      name: 'charge',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'required', ttl: '1h' },
+      input: z.object({ amount: z.number() }),
+      output: z.object({ id: z.string() }),
+      effects,
+      handler: async () => {
+        runs.count += 1;
+        await firstGate;
+        return { id: `ch_${runs.count}` };
+      },
+    }) as unknown as CapabilityContract;
+
+    const store = createInMemoryIdempotencyStore();
+    const audit = mockAudit();
+    const deferredPostCommit: Array<() => Promise<void>> = [];
+    const deferredRollback: Array<() => Promise<void>> = [];
+    const sharedScope: TransactionScope = {
+      data: {} as never,
+      events: {} as never,
+      deferred: deferredPostCommit,
+      rollback: deferredRollback,
+      pendingIdempotency: new Map(),
+    };
+
+    const firstCtx = ctxFor(audit, { userId: 'ada', tenantId: 't1', roles: ['admin'] });
+    firstCtx.__runtime = {
+      ...firstCtx.__runtime,
+      transactionScope: sharedScope,
+      deferredPostCommit,
+      deferredRollback,
+    };
+
+    const waiterRoles = ['admin'];
+    const waiterCtx = ctxFor(audit, { userId: 'ada', tenantId: 't1', roles: waiterRoles });
+    waiterCtx.__runtime = {
+      ...waiterCtx.__runtime,
+      transactionScope: sharedScope,
+      deferredPostCommit,
+      deferredRollback,
+    };
+
+    const firstPromise = executeIdempotent(
+      charge,
+      firstCtx,
+      { amount: 10 },
+      { key: 'tx-k', store },
+    );
+    // Let the first call register its transaction-local pending entry and reach the handler gate.
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const waiterPromise = executeIdempotent(
+      charge,
+      waiterCtx,
+      { amount: 10 },
+      { key: 'tx-k', store },
+    );
+    await Promise.resolve();
+
+    // Revoke the waiting caller's roles before the first call completes.
+    waiterRoles.length = 0;
+    releaseFirst();
+
+    const [firstRes, waiterRes] = await within(Promise.all([firstPromise, waiterPromise]));
+    expect(firstRes).toMatchObject({ success: true, replayed: false, data: { id: 'ch_1' } });
+    expect(waiterRes.success === false && waiterRes.error.code).toBe('forbidden');
+    expect(runs.count).toBe(1);
+    expect(audit.records.some((r) => r.metadata?.outcome === 'denied')).toBe(true);
   });
 });

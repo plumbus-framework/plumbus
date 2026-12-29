@@ -454,4 +454,46 @@ describe('registerApiRoutes — single-pass input validation', () => {
     expect(replay.json().data).toEqual({ cents: 700 });
     expect(transformRuns).toBe(1);
   });
+
+  it('records a capability failure audit row on malformed live partner API requests (matching MCP/in-process)', async () => {
+    const audit = mockAudit();
+    const store = createInMemoryIdempotencyStore();
+    const sideEffects: string[] = [];
+    app = Fastify();
+    registerApiRoutes(app, routeConfig(audit), [chargeCapability('optional', sideEffects)], {
+      idempotencyStore: store,
+    });
+    await app.ready();
+
+    // Non-idempotent malformed live request
+    const plainBad = await app.inject({
+      method: 'POST',
+      url: '/api/v1/charges',
+      headers: { authorization: 'Bearer ada' },
+      payload: { amount: 'not-a-number' },
+    });
+    expect(plainBad.statusCode).toBe(400);
+    expect(plainBad.json().error.code).toBe('validation_failed');
+
+    // Idempotent malformed live request
+    const idemBad = await app.inject({
+      method: 'POST',
+      url: '/api/v1/charges',
+      headers: { authorization: 'Bearer ada', 'idempotency-key': 'bad-payload-key' },
+      payload: { amount: 'still-not-a-number' },
+    });
+    expect(idemBad.statusCode).toBe(400);
+    expect(idemBad.json().error.code).toBe('validation_failed');
+
+    expect(sideEffects).toEqual([]);
+    const failureAudits = audit.records.filter(
+      (r) => r.eventType === 'capability.billing.charge' && r.metadata?.outcome === 'failure',
+    );
+    expect(failureAudits).toHaveLength(2);
+    expect(
+      failureAudits.every(
+        (r) => (r.metadata?.error as { code?: string } | undefined)?.code === 'validation',
+      ),
+    ).toBe(true);
+  });
 });

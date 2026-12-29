@@ -142,4 +142,82 @@ describe('zodToOpenApiSchema', () => {
     const dyn2 = zodToOpenApiSchema(dynamicObjSchema);
     expect((dyn2.properties as Record<string, Record<string, unknown>>).value.type).toBe('number');
   });
+
+  it('invalidates cached entries when z.late.object(() => currentShape) replaces its shape', () => {
+    let currentShape: z.ZodRawShape = { a: z.string() };
+    const lateSchema = z.late.object(() => currentShape);
+    const wrappedSchema = z.object({ nested: lateSchema });
+
+    const firstDirect = zodToOpenApiSchema(lateSchema);
+    expect(Object.keys((firstDirect.properties ?? {}) as object)).toEqual(['a']);
+    const firstBody = buildRequestBodySchema(lateSchema, '/items');
+    expect(Object.keys((firstBody.properties ?? {}) as object)).toEqual(['a']);
+    const firstWrapped = zodToOpenApiSchema(wrappedSchema);
+    expect(
+      Object.keys(
+        ((firstWrapped.properties as Record<string, Record<string, unknown>>).nested.properties ??
+          {}) as object,
+      ),
+    ).toEqual(['a']);
+
+    // Replace currentShape with different keys and schema types.
+    currentShape = { b: z.number(), c: z.boolean() };
+
+    const secondDirect = zodToOpenApiSchema(lateSchema);
+    expect(Object.keys((secondDirect.properties ?? {}) as object)).toEqual(['b', 'c']);
+    expect((secondDirect.properties as Record<string, Record<string, unknown>>).b.type).toBe(
+      'number',
+    );
+    const secondBody = buildRequestBodySchema(lateSchema, '/items');
+    expect(Object.keys((secondBody.properties ?? {}) as object)).toEqual(['b', 'c']);
+    const secondWrapped = zodToOpenApiSchema(wrappedSchema);
+    expect(
+      Object.keys(
+        ((secondWrapped.properties as Record<string, Record<string, unknown>>).nested.properties ??
+          {}) as object,
+      ),
+    ).toEqual(['b', 'c']);
+
+    // Same key name with a different field schema reference must also invalidate the cache.
+    currentShape = { b: z.string(), c: z.boolean() };
+    const thirdDirect = zodToOpenApiSchema(lateSchema);
+    expect((thirdDirect.properties as Record<string, Record<string, unknown>>).b.type).toBe(
+      'string',
+    );
+  });
+
+  it('preserves non-enumerable toJSON(key) on plain-object defaults and guards self-returning toJSON', () => {
+    const plainDefault: Record<string, unknown> = { raw: 'ignored' };
+    Object.defineProperty(plainDefault, 'toJSON', {
+      enumerable: false,
+      value(key: string) {
+        return { serializedKey: key, status: 'ok' };
+      },
+    });
+    const schema = z.object({
+      cfg: z.record(z.unknown()).default(plainDefault),
+    });
+
+    const direct = zodToOpenApiSchema(schema);
+    const body = buildRequestBodySchema(schema, '/configs');
+
+    // Direct conversion and generated OpenAPI request body must serialize identically.
+    expect(JSON.parse(JSON.stringify(body)).properties.cfg.default).toEqual({
+      serializedKey: 'default',
+      status: 'ok',
+    });
+    expect(JSON.parse(JSON.stringify(body)).properties).toEqual(
+      JSON.parse(JSON.stringify(direct)).properties,
+    );
+
+    // Self-returning toJSON() must not recurse infinitely and must match JSON.stringify.
+    const selfReturning: Record<string, unknown> = {
+      x: 1,
+      toJSON() {
+        return this;
+      },
+    };
+    const clonedSelf = cloneJsonSchema({ item: selfReturning });
+    expect(JSON.parse(JSON.stringify(clonedSelf))).toEqual({ item: { x: 1 } });
+  });
 });

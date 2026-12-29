@@ -167,15 +167,27 @@ function setOwnDataProperty(target: Record<string, unknown>, key: string, value:
   }
 }
 
-/**
- * Snapshot a validated input into a detached copy so in-process caller mutations of
- * reference-preserving schemas (such as `z.custom` or `z.any().refine`) across an async
- * `store.claim()` cannot alter the payload between hashing and handler execution.
- * Returns `{ ok: false }` for values that cannot be safely detached without changing runtime
- * semantics (custom class instances, functions, symbol keys, non-Buffer binary views, cycles);
- * in those cases `executeCapability` re-validates `rawInput` right before running the handler.
- */
-function tryIsolateValidatedInput(value: unknown, ancestors: Set<object>): IsolateResult {
+const MAX_ISOLATION_DEPTH = 512;
+
+function hasOnlyStandardOwnProps(obj: object, expectedNames?: readonly string[]): boolean {
+  if (Object.getOwnPropertySymbols(obj).length > 0) return false;
+  const ownNames = Object.getOwnPropertyNames(obj);
+  if (expectedNames === undefined) {
+    return ownNames.length === 0;
+  }
+  if (ownNames.length !== expectedNames.length) return false;
+  for (let i = 0; i < expectedNames.length; i++) {
+    if (ownNames[i] !== expectedNames[i]) return false;
+  }
+  return true;
+}
+
+function isolateValidatedValue(
+  value: unknown,
+  seen: Map<object, unknown>,
+  ancestors: Set<object>,
+  depth: number,
+): IsolateResult {
   if (value === null) return { ok: true, value: null };
   const t = typeof value;
   if (
@@ -191,21 +203,52 @@ function tryIsolateValidatedInput(value: unknown, ancestors: Set<object>): Isola
   if (t !== 'object') {
     return { ok: false };
   }
+  if (depth > MAX_ISOLATION_DEPTH) {
+    return { ok: false };
+  }
+
   const obj = value as object;
   if (ancestors.has(obj)) {
     return { ok: false };
   }
-  if (obj instanceof Date) {
-    return { ok: true, value: new Date(obj.getTime()) };
+  if (seen.has(obj)) {
+    return { ok: true, value: seen.get(obj) };
   }
-  if (obj instanceof RegExp) {
-    return { ok: true, value: new RegExp(obj.source, obj.flags) };
+
+  const proto = Object.getPrototypeOf(obj);
+
+  if (proto === Date.prototype && obj instanceof Date) {
+    if (!hasOnlyStandardOwnProps(obj)) return { ok: false };
+    const copy = new Date(obj.getTime());
+    const result = Object.isFrozen(obj) ? Object.freeze(copy) : copy;
+    seen.set(obj, result);
+    return { ok: true, value: result };
   }
-  if (obj instanceof URL) {
-    return { ok: true, value: new URL(obj.href) };
+  if (proto === RegExp.prototype && obj instanceof RegExp) {
+    if (!hasOnlyStandardOwnProps(obj, ['lastIndex'])) return { ok: false };
+    const copy = new RegExp(obj.source, obj.flags);
+    copy.lastIndex = obj.lastIndex;
+    const result = Object.isFrozen(obj) ? Object.freeze(copy) : copy;
+    seen.set(obj, result);
+    return { ok: true, value: result };
   }
-  if (Buffer.isBuffer(obj)) {
-    return { ok: true, value: Buffer.from(obj) };
+  if (proto === URL.prototype && obj instanceof URL) {
+    if (!hasOnlyStandardOwnProps(obj)) return { ok: false };
+    const copy = new URL(obj.href);
+    const result = Object.isFrozen(obj) ? Object.freeze(copy) : copy;
+    seen.set(obj, result);
+    return { ok: true, value: result };
+  }
+  if (proto === Buffer.prototype && Buffer.isBuffer(obj)) {
+    if (
+      Object.getOwnPropertySymbols(obj).length > 0 ||
+      Object.getOwnPropertyNames(obj).length !== obj.length
+    ) {
+      return { ok: false };
+    }
+    const copy = Buffer.from(obj);
+    seen.set(obj, copy);
+    return { ok: true, value: copy };
   }
   if (ArrayBuffer.isView(obj) || obj instanceof ArrayBuffer) {
     return { ok: false };
@@ -217,58 +260,99 @@ function tryIsolateValidatedInput(value: unknown, ancestors: Set<object>): Isola
   ancestors.add(obj);
   try {
     if (Array.isArray(obj)) {
+      if (proto !== Array.prototype) return { ok: false };
+      if (Object.getOwnPropertySymbols(obj).length > 0) return { ok: false };
+      const keys = Object.keys(obj);
+      // Standard arrays have only `'length'` as a non-enumerable own property.
+      if (Object.getOwnPropertyNames(obj).length !== keys.length + 1) return { ok: false };
       const len = obj.length;
       const copy = new Array<unknown>(len);
-      for (let i = 0; i < len; i++) {
-        if (i in obj) {
-          const item = tryIsolateValidatedInput(obj[i], ancestors);
-          if (!item.ok) return item;
-          copy[i] = item.value;
+      seen.set(obj, copy);
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        if (key === undefined) continue;
+        const idx = Number(key);
+        if (!Number.isInteger(idx) || idx < 0 || idx >= len || String(idx) !== key) {
+          return { ok: false };
         }
+        const desc = Object.getOwnPropertyDescriptor(obj, key);
+        if (!desc || desc.get !== undefined || desc.set !== undefined) {
+          return { ok: false };
+        }
+        const item = isolateValidatedValue(desc.value, seen, ancestors, depth + 1);
+        if (!item.ok) return item;
+        copy[idx] = item.value;
       }
       return { ok: true, value: Object.isFrozen(obj) ? Object.freeze(copy) : copy };
     }
-    if (obj instanceof Map) {
+    if (proto === Map.prototype && obj instanceof Map) {
+      if (!hasOnlyStandardOwnProps(obj)) return { ok: false };
       const copy = new Map<unknown, unknown>();
+      seen.set(obj, copy);
       for (const [k, v] of obj) {
-        const ik = tryIsolateValidatedInput(k, ancestors);
+        const ik = isolateValidatedValue(k, seen, ancestors, depth + 1);
         if (!ik.ok) return ik;
-        const iv = tryIsolateValidatedInput(v, ancestors);
+        const iv = isolateValidatedValue(v, seen, ancestors, depth + 1);
         if (!iv.ok) return iv;
         copy.set(ik.value, iv.value);
       }
-      return { ok: true, value: copy };
+      return { ok: true, value: Object.isFrozen(obj) ? Object.freeze(copy) : copy };
     }
-    if (obj instanceof Set) {
+    if (proto === Set.prototype && obj instanceof Set) {
+      if (!hasOnlyStandardOwnProps(obj)) return { ok: false };
       const copy = new Set<unknown>();
+      seen.set(obj, copy);
       for (const item of obj) {
-        const ii = tryIsolateValidatedInput(item, ancestors);
+        const ii = isolateValidatedValue(item, seen, ancestors, depth + 1);
         if (!ii.ok) return ii;
         copy.add(ii.value);
       }
-      return { ok: true, value: copy };
+      return { ok: true, value: Object.isFrozen(obj) ? Object.freeze(copy) : copy };
     }
-    const proto = Object.getPrototypeOf(obj);
     if (proto !== Object.prototype && proto !== null) {
       return { ok: false };
     }
     if (Object.getOwnPropertySymbols(obj).length > 0) {
       return { ok: false };
     }
-    const record = obj as Record<string, unknown>;
-    const keys = Object.keys(record);
+    const keys = Object.keys(obj);
+    if (Object.getOwnPropertyNames(obj).length !== keys.length) {
+      return { ok: false };
+    }
     const copy: Record<string, unknown> =
       proto === null ? (Object.create(null) as Record<string, unknown>) : {};
+    seen.set(obj, copy);
     for (let i = 0; i < keys.length; i++) {
       const key = keys[i];
       if (key === undefined) continue;
-      const iv = tryIsolateValidatedInput(record[key], ancestors);
+      const desc = Object.getOwnPropertyDescriptor(obj, key);
+      if (!desc || desc.get !== undefined || desc.set !== undefined) {
+        return { ok: false };
+      }
+      const iv = isolateValidatedValue(desc.value, seen, ancestors, depth + 1);
       if (!iv.ok) return iv;
       setOwnDataProperty(copy, key, iv.value);
     }
     return { ok: true, value: Object.isFrozen(obj) ? Object.freeze(copy) : copy };
   } finally {
     ancestors.delete(obj);
+  }
+}
+
+/**
+ * Snapshot a validated input into a detached copy so in-process caller mutations of
+ * reference-preserving schemas (such as `z.custom` or `z.any().refine`) across an async
+ * `store.claim()` cannot alter the payload between hashing and handler execution.
+ * Requires exact built-in prototypes, preserves shared object references, and rejects
+ * non-enumerable/symbol/accessor properties, subclasses, non-Buffer binary views, cycles,
+ * and excessive nesting depth (`{ ok: false }`). In those cases `runIdempotent` verifies the
+ * post-claim payload hash against the claimed hash instead of cloning or re-parsing.
+ */
+function tryIsolateValidatedInput(value: unknown): IsolateResult {
+  try {
+    return isolateValidatedValue(value, new Map(), new Set(), 0);
+  } catch {
+    return { ok: false };
   }
 }
 
@@ -310,28 +394,11 @@ export async function runIdempotent<T>(
     return result.success ? { ...result, replayed: false } : result;
   }
 
-  const isolated = tryIsolateValidatedInput(parsed.data, new Set());
-  const attachValidInput = <TOpts extends ExecuteCapabilityOptions>(opts: TOpts): TOpts =>
-    isolated.ok
-      ? attachPrevalidatedInput(opts, { status: 'valid', capability, input: isolated.value })
-      : opts;
-
-  // The hash covers one parse of what the transport received, whatever `rawInput` is.
-  // Skip parsing `hashInput` separately when it is identical to `rawInput`.
-  let hashedData: unknown;
-  if ('hashInput' in options && !Object.is(options.hashInput, rawInput)) {
-    const hashed = capability.input.safeParse(options.hashInput);
-    if (!hashed.success) {
-      const result = await execute(ctx);
-      return result.success ? { ...result, replayed: false } : result;
-    }
-    hashedData = hashed.data;
-  } else {
-    hashedData = isolated.ok ? isolated.value : parsed.data;
-  }
-
   if (!evaluateAccess(capability.access, ctx.auth).allowed) {
-    const result = await execute(ctx, attachValidInput({}));
+    const result = await execute(
+      ctx,
+      attachPrevalidatedInput({}, { status: 'valid', capability, input: parsed.data }),
+    );
     return result.success ? { ...result, replayed: false } : result;
   }
 
@@ -349,7 +416,10 @@ export async function runIdempotent<T>(
         }),
       );
     }
-    const result = await execute(ctx, attachValidInput({}));
+    const result = await execute(
+      ctx,
+      attachPrevalidatedInput({}, { status: 'valid', capability, input: parsed.data }),
+    );
     return result.success ? { ...result, replayed: false } : result;
   }
 
@@ -367,16 +437,28 @@ export async function runIdempotent<T>(
     }
   }
 
+  // The hash covers one parse of what the transport received, whatever `rawInput` is.
+  // Skip parsing `hashInput` separately when it is identical to `rawInput`.
+  const distinctHashInput = 'hashInput' in options && !Object.is(options.hashInput, rawInput);
+  let hashedData: unknown;
+  if (distinctHashInput) {
+    const hashed = capability.input.safeParse(options.hashInput);
+    if (!hashed.success) {
+      const result = await execute(ctx);
+      return result.success ? { ...result, replayed: false } : result;
+    }
+    hashedData = hashed.data;
+  } else {
+    hashedData = parsed.data;
+  }
+
   const storeKey = buildIdempotencyStoreKey(canonicalName, principal, key);
   // Version 2 is written by default. Version 1 is written only when the operator opts in for
   // a rolling upgrade (instances still on core 0.8.9 or earlier only recognise version 1).
   const legacyPrimary = writesLegacyHash();
-  let payloadHash: string;
-  try {
-    payloadHash = legacyPrimary
-      ? legacyIdempotencyPayloadHash(hashedData)
-      : hashIdempotencyPayload(hashedData);
-  } catch (err) {
+  const computePayloadHash = (data: unknown): string =>
+    legacyPrimary ? legacyIdempotencyPayloadHash(data) : hashIdempotencyPayload(data);
+  const hashErrorFailure = (err: unknown): ExecutionFailure => {
     // Fail closed: an input the hash cannot encode faithfully never runs and never touches
     // the store, so two different inputs can never share a stored result.
     if (err instanceof IdempotencyPayloadError) {
@@ -389,7 +471,46 @@ export async function runIdempotent<T>(
         capability: canonicalName,
       }),
     );
+  };
+
+  let payloadHash: string;
+  try {
+    payloadHash = computePayloadHash(hashedData);
+  } catch (err) {
+    return hashErrorFailure(err);
   }
+
+  // Snapshot after access, anonymous, and guarded hashing checks so denied/anonymous callers
+  // and unhashable inputs never pay for or traverse isolation.
+  const isolated = tryIsolateValidatedInput(parsed.data);
+  let preClaimDataHash: string | undefined;
+  if (!isolated.ok) {
+    if (!distinctHashInput) {
+      preClaimDataHash = payloadHash;
+    } else {
+      try {
+        preClaimDataHash = computePayloadHash(parsed.data);
+      } catch (err) {
+        return hashErrorFailure(err);
+      }
+    }
+  }
+
+  const executionInput = isolated.ok ? isolated.value : parsed.data;
+  const attachValidInput = <TOpts extends ExecuteCapabilityOptions>(opts: TOpts): TOpts =>
+    attachPrevalidatedInput(opts, { status: 'valid', capability, input: executionInput });
+
+  // Centralized authorization recheck across every replay path (transaction-local pending,
+  // direct store replay, and in-flight wait completion).
+  const replayAuthorized = async (
+    record: Pick<IdempotencyRecord, 'result' | 'correlationId'>,
+  ): Promise<IdempotentCapabilityResult<T>> => {
+    if (!evaluateAccess(capability.access, ctx.auth).allowed) {
+      const result = await execute(ctx, attachValidInput({}));
+      return result.success ? { ...result, replayed: false } : result;
+    }
+    return replay(ctx, capability, canonicalName, record);
+  };
   const ttlMs = options.ttlMs ?? capabilityIdempotencyTtlMs(capability);
 
   // Nested inside a transactional parent and sharing its transaction scope: the child's writes
@@ -428,7 +549,7 @@ export async function runIdempotent<T>(
     }
     const outcome = await pending.result;
     if (outcome.status === 'completed') {
-      return replay(ctx, capability, canonicalName, outcome);
+      return replayAuthorized(outcome);
     }
     if (outcome.status === 'failed') {
       return failure(new IdempotencyAbortedError({ capability: canonicalName }));
@@ -499,11 +620,7 @@ export async function runIdempotent<T>(
   if (claim.status !== 'new') release({ status: 'released' });
 
   if (claim.status === 'replay') {
-    if (!evaluateAccess(capability.access, ctx.auth).allowed) {
-      const result = await execute(ctx, attachValidInput({}));
-      return result.success ? { ...result, replayed: false } : result;
-    }
-    return replay(ctx, capability, canonicalName, claim.record);
+    return replayAuthorized(claim.record);
   }
   if (claim.status === 'conflict') {
     return failure(new IdempotencyConflictError(claim.reason, { capability: canonicalName }));
@@ -517,11 +634,7 @@ export async function runIdempotent<T>(
         isPlumbusError(err) ? err : new IdempotencyAbortedError({ capability: canonicalName }),
       );
     }
-    if (!evaluateAccess(capability.access, ctx.auth).allowed) {
-      const result = await execute(ctx, attachValidInput({}));
-      return result.success ? { ...result, replayed: false } : result;
-    }
-    return replay(ctx, capability, canonicalName, record);
+    return replayAuthorized(record);
   }
 
   const correlationId = ctx.__runtime?.correlationId ?? randomUUID();
@@ -572,6 +685,24 @@ export async function runIdempotent<T>(
   const spoilSharedTransaction = (reason: unknown): void => {
     if (sharedScope !== undefined) sharedScope.rollbackOnly ??= { reason };
   };
+
+  // For non-detachable validated inputs, verify after `await store.claim(...)` that in-process
+  // mutations did not alter the payload between hashing and handler execution.
+  if (!isolated.ok) {
+    let postClaimHash: string;
+    try {
+      postClaimHash = computePayloadHash(parsed.data);
+    } catch (err) {
+      release({ status: 'failed' });
+      await abort();
+      return hashErrorFailure(err);
+    }
+    if (postClaimHash !== preClaimDataHash) {
+      release({ status: 'failed' });
+      await abort();
+      return failure(new IdempotencyConflictError('payload', { capability: canonicalName }));
+    }
+  }
 
   let result: CapabilityResult<T>;
   try {
