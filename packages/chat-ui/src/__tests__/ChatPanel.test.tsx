@@ -3113,4 +3113,179 @@ describe('ChatPanel & streaming performance / edge cases', () => {
       { role: 'user', content: 'status?' },
     ]);
   });
+
+  describe('pending action across requests', () => {
+    const proposal = {
+      type: 'confirmation_required',
+      actionId: 'A1',
+      capabilityName: 'doAction',
+      confirmationMessage: 'Approve?',
+      expiresAt: '2099-01-01T00:00:00Z',
+      inputSchemaHash: 'hash-A1',
+    };
+    const resolved = {
+      type: 'confirmation.resolved',
+      actionId: 'A1',
+      decision: 'confirm',
+      pendingStatus: 'confirmed',
+      executionStatus: 'succeeded',
+    };
+    const completed = {
+      type: 'turn.completed',
+      turnId: 't2',
+      usage: { tokensIn: 1, tokensOut: 1 },
+      cost: 0,
+      inScope: true,
+    };
+    const failed = { type: 'turn.failed', code: 'chat.failed', message: 'Failed' };
+
+    async function mountWithProposal() {
+      const turn = createControlledSseStream();
+      turn.push({ type: 'message.delta', text: 'Are you sure?' });
+      turn.push(proposal);
+      turn.close();
+      const fetchMock = vi.fn().mockResolvedValueOnce(turn.response);
+      vi.stubGlobal('fetch', fetchMock);
+      let chat: ReturnType<typeof useChat>;
+      function Host() {
+        chat = useChat({ chatName: 'help', sessionId: 'sess', audience: 'user', locale: 'en' });
+        return null;
+      }
+
+      container = document.createElement('div');
+      document.body.appendChild(container);
+      root = createRoot(container);
+      await act(async () => root?.render(createElement(Host)));
+      await act(async () => chat.send('run action'));
+      const current = () => chat;
+      expect(current().status).toBe('awaiting_confirmation');
+      return { current, fetchMock };
+    }
+
+    it('cancel() returns to idle without answering the proposal', async () => {
+      const { current, fetchMock } = await mountWithProposal();
+      act(() => current().cancel());
+      expect(current().status).toBe('idle');
+      expect(current().pendingConfirmation?.actionId).toBe('A1');
+      expect(current().streamingMessage).toBeNull();
+      expect(current().committedMessages.at(-1)?.content).toBe('Are you sure?');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ['HTTP 500', 'error'],
+      ['turn.failed', 'error'],
+      ['network error', 'error'],
+      ['truncated SSE', 'error'],
+      ['turn.completed', 'idle'],
+    ])('preserves the send outcome for %s with an older unanswered action', async (outcome, status) => {
+      const { current, fetchMock } = await mountWithProposal();
+      if (outcome === 'HTTP 500') {
+        fetchMock.mockResolvedValueOnce(new Response(null, { status: 500 }));
+      } else if (outcome === 'network error') {
+        fetchMock.mockRejectedValueOnce(new TypeError('offline'));
+      } else {
+        const turn = createControlledSseStream();
+        turn.push({ type: 'message.delta', text: 'Answer' });
+        if (outcome !== 'truncated SSE') turn.push(outcome === 'turn.failed' ? failed : completed);
+        turn.close();
+        fetchMock.mockResolvedValueOnce(turn.response);
+      }
+      await act(async () => {
+        const send = current().send('next');
+        if (outcome === 'network error') await expect(send).rejects.toThrow('offline');
+        else await send;
+      });
+      expect(current().status).toBe(status);
+      expect(current().pendingConfirmation?.actionId).toBe('A1');
+      expect(current().streamingMessage).toBeNull();
+    });
+
+    it.each([
+      failed,
+      completed,
+    ])('prioritizes A2 arriving between $type and EOF', async (terminal) => {
+      const { current, fetchMock } = await mountWithProposal();
+      const confirm = createControlledSseStream();
+      const turn = createControlledSseStream();
+      fetchMock.mockResolvedValueOnce(confirm.response).mockResolvedValueOnce(turn.response);
+      let confirming: Promise<void>;
+      let sending: Promise<void>;
+      await act(async () => {
+        confirming = current().confirm();
+        sending = current().send('next');
+        turn.push(terminal);
+      });
+      expect(current().status).toBe(terminal.type === 'turn.failed' ? 'error' : 'idle');
+      await act(async () => {
+        confirm.push(resolved);
+        confirm.push({ ...proposal, actionId: 'A2', inputSchemaHash: 'hash-A2' });
+        confirm.close();
+        await confirming;
+      });
+      expect(current().pendingConfirmation?.actionId).toBe('A2');
+      await act(async () => {
+        turn.close();
+        await sending;
+      });
+      expect(current().pendingConfirmation?.actionId).toBe('A2');
+      expect(current().status).toBe('awaiting_confirmation');
+    });
+
+    it('leaves the proposal intact when /confirm completes without reply text', async () => {
+      const { current, fetchMock } = await mountWithProposal();
+      const original = current().messages.at(-1);
+      fetchMock.mockResolvedValueOnce(
+        Response.json({
+          events: [
+            resolved,
+            { type: 'source.added', source: { id: 'reply-only', origin: 'context' } },
+            completed,
+          ],
+        }),
+      );
+      await act(async () => current().confirm());
+      expect(current().status).toBe('idle');
+      expect(current().messages.at(-1)).toBe(original);
+      expect(current().messages).toHaveLength(2);
+    });
+
+    it.each([
+      'before',
+      'after',
+    ])('keeps proposal and reply separate when the confirm delta arrives %s send()', async (order) => {
+      const { current, fetchMock } = await mountWithProposal();
+      const confirm = createControlledSseStream();
+      const turn = createControlledSseStream();
+      fetchMock.mockResolvedValueOnce(confirm.response).mockResolvedValueOnce(turn.response);
+      const delta = { type: 'message.delta', text: 'Confirmed' };
+      let confirming: Promise<void>;
+      let sending: Promise<void>;
+      await act(async () => {
+        confirming = current().confirm();
+        if (order === 'before') confirm.push(delta);
+      });
+      await act(async () => {
+        sending = current().send('next');
+        if (order === 'after') confirm.push(delta);
+        confirm.push(resolved);
+        confirm.push({ ...completed, turnId: 't-confirm' });
+        confirm.close();
+        await confirming;
+      });
+      await act(async () => {
+        turn.push({ type: 'message.delta', text: 'Answer' });
+        turn.push(completed);
+        turn.close();
+        await sending;
+      });
+      expect(current().messages).toEqual([
+        { role: 'user', content: 'run action' },
+        { role: 'assistant', content: 'Are you sure?' },
+        { role: 'assistant', content: 'Confirmed', inScope: true, refusalReason: null },
+        { role: 'user', content: 'next' },
+        { role: 'assistant', content: 'Answer', inScope: true, refusalReason: null },
+      ]);
+    });
+  });
 });

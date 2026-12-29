@@ -393,6 +393,7 @@ export function applyChatEvents(state: ChatUiState, events: readonly ChatEvent[]
 export function applyChatEventsToStreamState(
   state: ChatStreamState,
   events: readonly ChatEvent[],
+  replyStartIndex = 0,
 ): ChatStreamState {
   if (events.length === 0) return state;
 
@@ -407,6 +408,10 @@ export function applyChatEventsToStreamState(
   let pendingDeltaText = '';
   let hasDelta = false;
   let changed = false;
+
+  // A confirmation reply can follow a proposal without an intervening user message.
+  const lastReplyMessage = () =>
+    committedMessages.length > replyStartIndex ? committedMessages.at(-1) : undefined;
 
   const ensureCommittedCloned = () => {
     if (!committedCloned) {
@@ -432,8 +437,7 @@ export function applyChatEventsToStreamState(
         content: streamingMessage.content + pendingDeltaText,
       };
     } else {
-      const lastIdx = committedMessages.length - 1;
-      const last = committedMessages[lastIdx];
+      const last = lastReplyMessage();
       if (last?.role === 'assistant') {
         ensureCommittedCloned();
         committedMessages.pop();
@@ -478,7 +482,7 @@ export function applyChatEventsToStreamState(
           }
         } else {
           const lastIdx = committedMessages.length - 1;
-          const last = committedMessages[lastIdx];
+          const last = lastReplyMessage();
           if (last?.role === 'assistant' && !last.sources?.includes(evt.source.id)) {
             ensureCommittedCloned();
             committedMessages[lastIdx] = {
@@ -562,7 +566,7 @@ export function applyChatEventsToStreamState(
           streamingMessage = null;
         } else {
           const lastIdx = committedMessages.length - 1;
-          const last = committedMessages[lastIdx];
+          const last = lastReplyMessage();
           if (last?.role === 'assistant') {
             ensureCommittedCloned();
             committedMessages[lastIdx] = {

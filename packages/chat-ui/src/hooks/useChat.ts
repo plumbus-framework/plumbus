@@ -458,6 +458,7 @@ export function useChat(args: {
         requestGen !== requestGenRef.current;
 
       const cur = ownedStateRef.current.stream;
+      const initialPendingActionId = cur.pendingConfirmation?.actionId;
       const snapshot: ChatUiMessage[] = cur.streamingMessage
         ? [...cur.committedMessages, cur.streamingMessage]
         : cur.committedMessages;
@@ -475,19 +476,22 @@ export function useChat(args: {
         activeConfirmRef.current.supersedingUserMessage = pushedUserMessage;
       }
 
-      const applySendEvents = (
-        prev: ChatStreamState,
-        events: readonly ChatEvent[],
-      ): ChatStreamState => {
-        const next = applyChatEventsToStreamState(prev, events);
+      // Only a new unanswered action can take precedence over this send's outcome.
+      const reconcileSendStatus = (state: ChatStreamState): ChatStreamState => {
         if (
-          (next.status === 'idle' || next.status === 'error') &&
-          hasUnansweredPendingConfirmation(next)
+          (state.status === 'idle' || state.status === 'error') &&
+          state.pendingConfirmation?.actionId !== initialPendingActionId &&
+          hasUnansweredPendingConfirmation(state)
         ) {
-          return { ...next, status: 'awaiting_confirmation' };
+          return { ...state, status: 'awaiting_confirmation' };
         }
-        return next;
+        return state;
       };
+      const applySendEvents = (events: readonly ChatEvent[]) => {
+        updateState((prev) => reconcileSendStatus(applyChatEventsToStreamState(prev, events)));
+      };
+      const failSend = (prev: ChatStreamState) =>
+        reconcileSendStatus(commitStreamingMessage(prev, 'error'));
 
       const turnBody = buildTurnRequestBody({
         sessionId: effectiveSessionId,
@@ -526,12 +530,7 @@ export function useChat(args: {
         if (!res.ok) {
           await res.body?.cancel?.().catch(() => {});
           if (!controller.signal.aborted && !isStale()) {
-            updateState((prev) =>
-              commitStreamingMessage(
-                prev,
-                hasUnansweredPendingConfirmation(prev) ? 'awaiting_confirmation' : 'error',
-              ),
-            );
+            updateState(failSend);
           }
           return;
         }
@@ -540,7 +539,7 @@ export function useChat(args: {
         if (contentType.startsWith('application/json')) {
           const payload = (await res.json()) as { events: ChatEvent[] };
           if (controller.signal.aborted || isStale()) return;
-          updateState((prev) => applySendEvents(prev, payload.events));
+          applySendEvents(payload.events);
           return;
         }
 
@@ -548,24 +547,16 @@ export function useChat(args: {
           controller,
           isStale,
           registerFlush: true,
-          applyEvents: (batch) => updateState((prev) => applySendEvents(prev, batch)),
+          applyEvents: applySendEvents,
         });
-        if (!controller.signal.aborted && !isStale() && !sawTerminalEvent) {
-          updateState((prev) =>
-            commitStreamingMessage(
-              prev,
-              hasUnansweredPendingConfirmation(prev) ? 'awaiting_confirmation' : 'error',
-            ),
-          );
+        if (!controller.signal.aborted && !isStale()) {
+          // A concurrent /confirm may have proposed another action after the
+          // terminal event while this /turn stream was still open.
+          updateState(sawTerminalEvent ? reconcileSendStatus : failSend);
         }
       } catch (err) {
         if (controller.signal.aborted || isStale()) return;
-        updateState((prev) =>
-          commitStreamingMessage(
-            prev,
-            hasUnansweredPendingConfirmation(prev) ? 'awaiting_confirmation' : 'error',
-          ),
-        );
+        updateState(failSend);
         throw err;
       } finally {
         if (activeAbortRef.current === controller) {
@@ -712,10 +703,15 @@ export function useChat(args: {
         updateState((prev) => commitSupersededBuffer(prev));
       };
 
+      // Finish the proposal before /confirm starts. Only messages from this
+      // reply may be reopened by later deltas or updated by completion metadata.
+      const replyStartIndex = updateState((prev) => commitStreamingMessage(prev, 'streaming'))
+        .committedMessages.length;
+
       const applyConfirmEvents = (events: readonly ChatEvent[]) => {
         updateState((prev) => {
           if (!hasSupersededByNewerSend()) {
-            const next = applyChatEventsToStreamState(prev, events);
+            const next = applyChatEventsToStreamState(prev, events, replyStartIndex);
             let sawDelta = false;
             for (const evt of events) {
               if (evt.type === 'message.delta') {
@@ -885,16 +881,12 @@ export function useChat(args: {
         });
       };
 
-      // Do not tie confirm/reject fetch to activeAbortRef so unmounting,
-      // calling cancel(), or switching sessions never aborts a confirmed server
-      // capability mid-flight.
-      updateState((prev) => ({ ...prev, status: 'streaming' }));
-
       const csrf = readCsrfCookie();
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (csrf) headers[CHAT_CSRF_HEADER_NAME] = csrf;
 
       try {
+        // Keep the server decision independent of /turn cancellation.
         const res = await fetch(confirmUrl ?? `/chat/${chatName}/confirm`, {
           method: 'POST',
           headers,
@@ -1021,13 +1013,8 @@ export function useChat(args: {
     activeAbortRef.current?.abort();
     activeAbortRef.current = null;
     activeRequestSessionIdRef.current = null;
-    updateState((prev) =>
-      commitStreamingMessage(
-        prev,
-        hasUnansweredPendingConfirmation(prev) ? 'awaiting_confirmation' : 'idle',
-      ),
-    );
-  }, [hasUnansweredPendingConfirmation, updateState]);
+    updateState((prev) => commitStreamingMessage(prev, 'idle'));
+  }, [updateState]);
 
   const visibleState = isStateOwnedByCurrentSession ? ownedState.stream : initialChatStreamState;
   const { committedMessages, streamingMessage } = visibleState;
