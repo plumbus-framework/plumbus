@@ -14,10 +14,24 @@ import type { CatalogInput } from '../types/provider.js';
 import type { PaymentBillingCustomerRow, PaymentSubscriptionRow } from '../types/records.js';
 import { AI_USAGE_IDENTIFIER_PREFIX, AI_USAGE_RESUBMIT_PREFIX } from './apply-state.js';
 import type { PlatformHelpers } from './platform.js';
-import { billingCustomers, entitlements, findOne, stableUuid, subscriptions } from './repos.js';
+import {
+  billingCustomers,
+  entitlements,
+  findOne,
+  listAllEntitlements,
+  merchantAccounts,
+  stableUuid,
+  subscriptions,
+} from './repos.js';
 import {
   type BillingOwner,
+  type CachedEntitlementSet,
+  canMemoizeEntitlements,
+  ENTITLEMENT_CACHE_TTL_MS,
+  type EntitlementCacheEntry,
+  entitlementCacheState,
   notifyUsageBridgeCaches,
+  type Owner,
   ownerMetadata,
   type PaymentsRuntime,
   PLATFORM_ROUTING,
@@ -253,6 +267,224 @@ export function isLive(row: PaymentSubscriptionRow | null): row is PaymentSubscr
   return row !== null && LIVE.has(row.status);
 }
 
+const EMPTY_ENTITLEMENTS: CachedEntitlementSet = Object.freeze({
+  features: new Set<string>(),
+  sorted: Object.freeze([]),
+});
+
+type EntitlementIdentitySnapshot =
+  | {
+      readonly kind: 'explicit' | 'tenant' | 'user';
+      readonly tenantId: string;
+      readonly cacheOwnerType: BillingOwner['ownerType'];
+      readonly cacheOwnerId: string;
+      readonly owner: BillingOwner;
+    }
+  | {
+      readonly kind: 'seller:tenant' | 'seller:user';
+      readonly tenantId: string;
+      readonly cacheOwnerType: Owner['ownerType'];
+      readonly cacheOwnerId: string;
+      readonly merchantOwner: Owner;
+    };
+
+function captureEntitlementIdentity(
+  ctx: ExecutionContext,
+  runtime: PaymentsRuntime,
+  explicit?: Omit<BillingOwner, 'tenantId'>,
+): EntitlementIdentitySnapshot {
+  const tenantId = ctx.auth.tenantId;
+  if (!tenantId) {
+    throw ctx.errors.forbidden('Payments need a tenant context (auth.tenantId)', {
+      reason: 'payments_tenant_required',
+    });
+  }
+  if (explicit) {
+    const owner: BillingOwner = {
+      tenantId,
+      ownerType: explicit.ownerType,
+      ownerId: explicit.ownerId,
+    };
+    return {
+      kind: 'explicit',
+      tenantId,
+      cacheOwnerType: owner.ownerType,
+      cacheOwnerId: owner.ownerId,
+      owner,
+    };
+  }
+  const kind = runtime.config.billing?.customer ?? 'tenant';
+  if (kind === 'tenant') {
+    const owner: BillingOwner = { tenantId, ownerType: 'tenant', ownerId: tenantId };
+    return {
+      kind: 'tenant',
+      tenantId,
+      cacheOwnerType: 'tenant',
+      cacheOwnerId: tenantId,
+      owner,
+    };
+  }
+  if (kind === 'user') {
+    const userId = ctx.auth.userId;
+    if (!userId) {
+      throw ctx.errors.forbidden('Payments need a signed-in user', {
+        reason: 'payments_user_required',
+      });
+    }
+    const owner: BillingOwner = { tenantId, ownerType: 'user', ownerId: userId };
+    return {
+      kind: 'user',
+      tenantId,
+      cacheOwnerType: 'user',
+      cacheOwnerId: userId,
+      owner,
+    };
+  }
+  if (runtime.config.seller?.owner === 'tenant') {
+    const merchantOwner: Owner = { tenantId, ownerType: 'tenant', ownerId: tenantId };
+    return {
+      kind: 'seller:tenant',
+      tenantId,
+      cacheOwnerType: 'tenant',
+      cacheOwnerId: tenantId,
+      merchantOwner,
+    };
+  }
+  const userId = ctx.auth.userId;
+  if (!userId) {
+    throw ctx.errors.forbidden('Payments need a signed-in user', {
+      reason: 'payments_user_required',
+    });
+  }
+  const merchantOwner: Owner = { tenantId, ownerType: 'user', ownerId: userId };
+  return {
+    kind: 'seller:user',
+    tenantId,
+    cacheOwnerType: 'user',
+    cacheOwnerId: userId,
+    merchantOwner,
+  };
+}
+
+/** Read the entitlement set of `identity` through `ctx.data`, without the cache. */
+async function readEntitlements(
+  ctx: ExecutionContext,
+  identity: EntitlementIdentitySnapshot,
+  providerId: string,
+  livemode: boolean,
+): Promise<CachedEntitlementSet> {
+  let owner: BillingOwner;
+  if ('merchantOwner' in identity) {
+    const merchant = await findOne(merchantAccounts(ctx), {
+      tenantId: identity.merchantOwner.tenantId,
+      ownerType: identity.merchantOwner.ownerType,
+      ownerId: identity.merchantOwner.ownerId,
+      provider: providerId,
+      livemode,
+    });
+    if (!merchant) {
+      throw ctx.errors.notFound('No payment account is connected yet', {
+        reason: 'payments_no_merchant_account',
+      });
+    }
+    owner = {
+      tenantId: identity.merchantOwner.tenantId,
+      ownerType: 'seller',
+      ownerId: merchant.id,
+    };
+  } else {
+    owner = identity.owner;
+  }
+  const customer = await findOne(billingCustomers(ctx), {
+    tenantId: owner.tenantId,
+    ownerType: owner.ownerType,
+    ownerId: owner.ownerId,
+    provider: providerId,
+    livemode,
+  });
+  if (!customer) return EMPTY_ENTITLEMENTS;
+  const rows = await listAllEntitlements(entitlements(ctx), {
+    tenantId: customer.tenantId,
+    billingCustomerId: customer.id,
+  });
+  const sorted = rows.map((row) => row.feature).sort();
+  return { features: new Set(sorted), sorted };
+}
+
+/**
+ * Load and memoize all entitlements for the caller (or explicit owner) within `ctx`.
+ *
+ * Scoped strictly to `(runtime, ctx, ctx.data, provider, livemode, tenantId, owner)`
+ * using a single immutable identity snapshot captured before `resolveLivemode()`,
+ * so distinct requests, tenants, users, and owners never share entries. `ctx.data`
+ * is pinned at the same point: every lookup of one load reads the data source the
+ * entry is stored under, even if `ctx.data` is replaced while the load is running.
+ *
+ * Entries expire after a short TTL (`ENTITLEMENT_CACHE_TTL_MS`, 5 seconds) to bound
+ * staleness on long-lived contexts and across processes, and are invalidated
+ * immediately plus on transaction commit/rollback by `applyEntitlements()`.
+ * Inside a transaction that cannot report a rollback (core 0.8.3-0.8.7) the cache is
+ * bypassed: every call reads the database.
+ * Reads paginate through `listAllEntitlements()` in 100-row pages. Errors are never cached.
+ */
+export async function loadEntitlementsForContext(
+  ctx: ExecutionContext,
+  runtime: PaymentsRuntime,
+  explicit?: Omit<BillingOwner, 'tenantId'>,
+): Promise<CachedEntitlementSet> {
+  // Everything the load depends on is captured before the first await.
+  const identity = captureEntitlementIdentity(ctx, runtime, explicit);
+  const dataRef = ctx.data;
+  const pinned: ExecutionContext = { ...ctx, data: dataRef };
+  const memoize = canMemoizeEntitlements(ctx);
+  const livemode = await runtime.provider.resolveLivemode();
+  const providerId = runtime.provider.id;
+  if (!memoize) return readEntitlements(pinned, identity, providerId, livemode);
+  // Length-prefixed segments prevent delimiter collisions across arbitrary ids.
+  const key = `${providerId.length}:${providerId}|${livemode ? '1' : '0'}|${identity.kind}|${identity.tenantId.length}:${identity.tenantId}|${identity.cacheOwnerType}|${identity.cacheOwnerId.length}:${identity.cacheOwnerId}`;
+  const state = entitlementCacheState(runtime);
+  const now = ctx.time?.now().getTime() ?? Date.now();
+  let ctxMap = state.byCtx.get(ctx);
+  const existing = ctxMap?.get(key);
+  if (
+    existing &&
+    existing.version === state.version &&
+    existing.dataRef === dataRef &&
+    now >= existing.loadedAt &&
+    now < existing.expiresAt
+  ) {
+    return existing.promise;
+  }
+  if (!ctxMap) {
+    ctxMap = new Map();
+    state.byCtx.set(ctx, ctxMap);
+  }
+  const startVersion = state.version;
+  const promise = readEntitlements(pinned, identity, providerId, livemode);
+
+  const entry: EntitlementCacheEntry = {
+    version: startVersion,
+    dataRef,
+    loadedAt: now,
+    expiresAt: now + ENTITLEMENT_CACHE_TTL_MS,
+    promise,
+  };
+  ctxMap.set(key, entry);
+
+  try {
+    const result = await promise;
+    if (state.version !== startVersion && ctxMap.get(key) === entry) {
+      ctxMap.delete(key);
+    }
+    return result;
+  } catch (err) {
+    if (ctxMap.get(key) === entry) {
+      ctxMap.delete(key);
+    }
+    throw err;
+  }
+}
+
 export interface UsageInput {
   /** Key of `billing.meters`. */
   meter: string;
@@ -296,13 +528,8 @@ export function createBillingHelpers(runtime: PaymentsRuntime, platform: Platfor
     owner?: Omit<BillingOwner, 'tenantId'>,
   ): Promise<string[]> {
     requireBilling();
-    const customer = await findBillingCustomer(ctx, runtime, await ownerOf(ctx, owner));
-    if (!customer) return [];
-    const rows = await entitlements(ctx).findMany(
-      { tenantId: customer.tenantId, billingCustomerId: customer.id },
-      { limit: 1000 },
-    );
-    return rows.map((row) => row.feature).sort();
+    const loaded = await loadEntitlementsForContext(ctx, runtime, owner);
+    return [...loaded.sorted];
   }
 
   return {
@@ -316,13 +543,8 @@ export function createBillingHelpers(runtime: PaymentsRuntime, platform: Platfor
       owner?: Omit<BillingOwner, 'tenantId'>,
     ): Promise<boolean> {
       requireBilling();
-      const customer = await findBillingCustomer(ctx, runtime, await ownerOf(ctx, owner));
-      if (!customer) return false;
-      const rows = await entitlements(ctx).findMany(
-        { tenantId: customer.tenantId, billingCustomerId: customer.id, feature },
-        { limit: 1 },
-      );
-      return rows.length > 0;
+      const loaded = await loadEntitlementsForContext(ctx, runtime, owner);
+      return loaded.features.has(feature);
     },
 
     /** Set the seat count of the caller's per-seat plan (e.g. the tenant's member count). */

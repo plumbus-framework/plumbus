@@ -1,10 +1,12 @@
 import type { ExecutionContext } from '@plumbus/core';
 import { chatPendingActionRepo, chatTurnRepo } from '../internal/chat-repos.js';
+import { runWithConcurrency } from '../internal/concurrency.js';
 import type { ChatBudget } from '../types/budget.js';
 import type { ChatSessionRow, ChatTurnRow } from '../types/session.js';
 import {
   aggregateForBudget,
   appendTurn,
+  appendTurnPair,
   createSession,
   getOrCreateSession,
   loadMergedUserBehavioralState,
@@ -103,6 +105,29 @@ export interface ChatSessionStore {
     opts: { persistContent: boolean },
   ): Promise<ChatTurnRow>;
 
+  /**
+   * Optional pair-persistence hook for storing a user + assistant turn pair
+   * with a single ordinal count on the fast path and a single trailing
+   * `lastTurnAt` update. When turns on a session are serialized / uncontended,
+   * it assigns consecutive ordinals `N` (user) and `N + 1` (assistant); under
+   * concurrent contention without external serialization, bounded retries on
+   * SQLSTATE `23505` persist both rows at fresh monotonic ordinals (which may
+   * not be adjacent), matching two sequential `appendTurn` calls. Must honor
+   * `persistContent` on both rows, preserve sequential write safety (a failed
+   * user insert must not write an assistant row or advance `lastTurnAt`, and a
+   * failed assistant insert must not advance `lastTurnAt`), and preserve
+   * per-row audit records. Built-in stores also detect spread/wrapped
+   * `appendTurn` overrides and delegate sequentially to `this.appendTurn`.
+   * Stores that omit this method automatically fall back to two sequential
+   * `appendTurn` calls.
+   */
+  appendTurnPair?(
+    ctx: ExecutionContext,
+    userTurn: Omit<ChatTurnRow, 'id'>,
+    assistantTurn: Omit<ChatTurnRow, 'id'>,
+    opts: { persistContent: boolean },
+  ): Promise<[ChatTurnRow, ChatTurnRow]>;
+
   /** Number of turns stored for the session — drives the emitted turn ordinal. */
   countTurns(ctx: ExecutionContext, sessionId: string): Promise<number>;
 
@@ -169,6 +194,12 @@ export interface ChatSessionStore {
   createSession?(ctx: ExecutionContext, args: CreateChatSessionArgs): Promise<ChatSessionRow>;
 }
 
+const defaultDbAppendTurn: ChatSessionStore['appendTurn'] = (
+  ctx: ExecutionContext,
+  turn: Omit<ChatTurnRow, 'id'>,
+  opts: { persistContent: boolean },
+) => appendTurn(ctx, turn, opts);
+
 /**
  * The default tier-1 store: the `ctx.data.ChatSession` / `ctx.data.ChatTurn`
  * repositories. Used whenever no `sessionStore` is injected, so behavior for
@@ -184,11 +215,21 @@ export const dbChatSessionStore: ChatSessionStore = Object.freeze({
 
   loadSession: (ctx: ExecutionContext, sessionId: string) => loadSession(ctx, sessionId),
 
-  appendTurn: (
+  appendTurn: defaultDbAppendTurn,
+
+  async appendTurnPair(
     ctx: ExecutionContext,
-    turn: Omit<ChatTurnRow, 'id'>,
+    userTurn: Omit<ChatTurnRow, 'id'>,
+    assistantTurn: Omit<ChatTurnRow, 'id'>,
     opts: { persistContent: boolean },
-  ) => appendTurn(ctx, turn, opts),
+  ): Promise<[ChatTurnRow, ChatTurnRow]> {
+    if (this && this.appendTurn !== defaultDbAppendTurn) {
+      const first = await this.appendTurn(ctx, userTurn, opts);
+      const second = await this.appendTurn(ctx, assistantTurn, opts);
+      return [first, second];
+    }
+    return appendTurnPair(ctx, userTurn, assistantTurn, opts);
+  },
 
   updateSessionBehavioralState: (
     ctx: ExecutionContext,
@@ -241,16 +282,38 @@ export const dbChatSessionStore: ChatSessionStore = Object.freeze({
     args: { sessionId: string; now: Date },
   ): Promise<number> {
     const repo = chatPendingActionRepo(ctx);
-    const rows = await repo.findMany({ sessionId: args.sessionId, status: 'pending' });
+    const rows =
+      typeof repo.findManyFields === 'function'
+        ? await repo.findManyFields({ sessionId: args.sessionId, status: 'pending' }, [
+            'id',
+            'expiresAt',
+          ])
+        : await repo.findMany({ sessionId: args.sessionId, status: 'pending' });
     const now = args.now.getTime();
+    const nowIso = args.now.toISOString();
+    const expiredIds: string[] = [];
     let active = 0;
     for (const row of rows) {
       // Lazy expiry: a lapsed row is retired here rather than counted against the cap.
       if (new Date(row.expiresAt).getTime() <= now) {
-        await repo.update(row.id, { status: 'expired' });
+        expiredIds.push(row.id);
         continue;
       }
       active += 1;
+    }
+    if (expiredIds.length > 0) {
+      if (typeof repo.updateWhere !== 'function') {
+        throw ctx.errors.internal('Chat storage adapter lacks a conditional-write path', {
+          code: 'chat.storage_unsupported',
+        });
+      }
+      await runWithConcurrency(expiredIds, 16, async (id) => {
+        await repo.updateWhere(
+          id,
+          { status: 'pending' },
+          { status: 'expired', completedAt: nowIso },
+        );
+      });
     }
     return active;
   },

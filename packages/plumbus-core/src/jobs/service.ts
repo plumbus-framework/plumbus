@@ -1,11 +1,11 @@
-import { and, eq, lt } from 'drizzle-orm';
+import { and, eq, inArray, lt } from 'drizzle-orm';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import type { AuthContext } from '../types/security.js';
 import {
-  jobExecutionsTable,
   JobExecutionSource,
   JobExecutionStatus,
   type JobExecutionSource as JobSource,
+  jobExecutionsTable,
 } from './schema.js';
 import type { JobExecutionRecord } from './types.js';
 
@@ -107,6 +107,39 @@ export function createJobService(db: PostgresJsDatabase) {
     },
 
     /**
+     * Atomically transition queued → running and return the claimed row in a single DB RTT
+     * when the database driver supports `.returning()`. Falls back to awaiting the update
+     * directly for minimal test doubles without `.returning()`.
+     */
+    async markRunningReturning(
+      id: string,
+      startedAt: Date = new Date(),
+      expectedCapability?: { domain: string; name: string },
+    ): Promise<{ claimed: boolean; record?: JobExecutionRecord }> {
+      const predicates = [
+        eq(jobExecutionsTable.id, id),
+        eq(jobExecutionsTable.status, JobExecutionStatus.Queued),
+      ];
+      if (expectedCapability) {
+        predicates.push(
+          eq(jobExecutionsTable.capabilityDomain, expectedCapability.domain),
+          eq(jobExecutionsTable.capabilityName, expectedCapability.name),
+        );
+      }
+      const query = db
+        .update(jobExecutionsTable)
+        .set({ status: JobExecutionStatus.Running, startedAt })
+        .where(and(...predicates));
+      if (typeof (query as { returning?: unknown }).returning === 'function') {
+        const rows = await query.returning();
+        const row = Array.isArray(rows) ? rows[0] : undefined;
+        return row ? { claimed: true, record: rowToRecord(row) } : { claimed: false };
+      }
+      const result = await query;
+      return { claimed: getRowsAffected(result) > 0 };
+    },
+
+    /**
      * Atomically transition queued → running. Returns true when this worker won the claim.
      */
     async markRunning(id: string, startedAt: Date = new Date()): Promise<boolean> {
@@ -131,18 +164,24 @@ export function createJobService(db: PostgresJsDatabase) {
       id: string,
       staleAfterMs: number,
       startedAt: Date = new Date(),
+      expectedCapability?: { domain: string; name: string },
     ): Promise<boolean> {
       const cutoff = new Date(Date.now() - staleAfterMs);
+      const predicates = [
+        eq(jobExecutionsTable.id, id),
+        eq(jobExecutionsTable.status, JobExecutionStatus.Running),
+        lt(jobExecutionsTable.startedAt, cutoff),
+      ];
+      if (expectedCapability) {
+        predicates.push(
+          eq(jobExecutionsTable.capabilityDomain, expectedCapability.domain),
+          eq(jobExecutionsTable.capabilityName, expectedCapability.name),
+        );
+      }
       const result = await db
         .update(jobExecutionsTable)
         .set({ startedAt })
-        .where(
-          and(
-            eq(jobExecutionsTable.id, id),
-            eq(jobExecutionsTable.status, JobExecutionStatus.Running),
-            lt(jobExecutionsTable.startedAt, cutoff),
-          ),
-        );
+        .where(and(...predicates));
       return getRowsAffected(result) > 0;
     },
 
@@ -155,19 +194,28 @@ export function createJobService(db: PostgresJsDatabase) {
 
     /**
      * Like {@link tryClaimForExecution}, but a won claim also returns `claimedAt`: the
-     * `started_at` this worker wrote. It identifies the claim, so {@link releaseClaim} and
+     * `started_at` this worker wrote, and `record` when returned atomically by `RETURNING *`
+     * (or fetched on stale reclaim). It identifies the claim, so {@link releaseClaim} and
      * fenced `markCompleted` / `markFailed` act only while no other worker has reclaimed the
      * job (a reclaim writes a new `started_at`).
      */
     async claimForExecution(
       id: string,
       staleAfterMs: number,
-    ): Promise<{ result: JobClaimResult; claimedAt?: Date }> {
+      expectedCapability?: { domain: string; name: string },
+    ): Promise<{ result: JobClaimResult; claimedAt?: Date; record?: JobExecutionRecord }> {
       const claimedAt = new Date();
-      if (await this.markRunning(id, claimedAt)) {
-        return { result: JobClaimResult.Claimed, claimedAt };
+      const attempt = await this.markRunningReturning(id, claimedAt, expectedCapability);
+      if (attempt.claimed) {
+        return { result: JobClaimResult.Claimed, claimedAt, record: attempt.record };
       }
-      return { result: await this.decideUnclaimed(id, staleAfterMs, claimedAt), claimedAt };
+      const decision = await this.decideUnclaimedWithRecord(
+        id,
+        staleAfterMs,
+        claimedAt,
+        expectedCapability,
+      );
+      return { result: decision.result, claimedAt, record: decision.record };
     },
 
     /** Terminal / reclaim / retry decision when the queued → running claim did not apply. */
@@ -176,9 +224,26 @@ export function createJobService(db: PostgresJsDatabase) {
       staleAfterMs: number,
       claimedAt: Date,
     ): Promise<JobClaimResult> {
+      return (await this.decideUnclaimedWithRecord(id, staleAfterMs, claimedAt)).result;
+    },
+
+    async decideUnclaimedWithRecord(
+      id: string,
+      staleAfterMs: number,
+      claimedAt: Date,
+      expectedCapability?: { domain: string; name: string },
+    ): Promise<{ result: JobClaimResult; record?: JobExecutionRecord }> {
       const record = await this.getById(id);
       if (!record) {
         throw new Error(`Job execution "${id}" not found`);
+      }
+
+      if (
+        expectedCapability &&
+        (record.capabilityDomain !== expectedCapability.domain ||
+          record.capabilityName !== expectedCapability.name)
+      ) {
+        return { result: JobClaimResult.Mismatch, record };
       }
 
       if (
@@ -186,21 +251,29 @@ export function createJobService(db: PostgresJsDatabase) {
         record.status === JobExecutionStatus.Failed ||
         record.status === JobExecutionStatus.DeadLettered
       ) {
-        return JobClaimResult.Terminal;
+        return { result: JobClaimResult.Terminal, record };
       }
 
       if (record.status === JobExecutionStatus.Running) {
         const startedAt = record.startedAt?.getTime();
         if (startedAt !== undefined && Date.now() - startedAt > staleAfterMs) {
-          const reclaimed = await this.reclaimStaleRunning(id, staleAfterMs, claimedAt);
+          const reclaimed = await this.reclaimStaleRunning(
+            id,
+            staleAfterMs,
+            claimedAt,
+            expectedCapability,
+          );
           if (reclaimed) {
-            return JobClaimResult.Claimed;
+            return {
+              result: JobClaimResult.Claimed,
+              record: { ...record, status: JobExecutionStatus.Running, startedAt: claimedAt },
+            };
           }
         }
-        return JobClaimResult.Retry;
+        return { result: JobClaimResult.Retry, record };
       }
 
-      return JobClaimResult.Retry;
+      return { result: JobClaimResult.Retry, record };
     },
 
     async markPublishFailed(id: string, error: { code: string; message: string }): Promise<void> {
@@ -295,7 +368,25 @@ export function createJobService(db: PostgresJsDatabase) {
       await this.recordFailed(id, error, fence);
     },
 
-    async markDeadLettered(id: string, error: { code: string; message: string }): Promise<void> {
+    async markDeadLettered(
+      id: string,
+      error: { code: string; message: string },
+      expectedCapability?: { domain: string; name: string },
+    ): Promise<void> {
+      const predicates = [
+        eq(jobExecutionsTable.id, id),
+        inArray(jobExecutionsTable.status, [
+          JobExecutionStatus.Queued,
+          JobExecutionStatus.Running,
+          JobExecutionStatus.Failed,
+        ]),
+      ];
+      if (expectedCapability) {
+        predicates.push(
+          eq(jobExecutionsTable.capabilityDomain, expectedCapability.domain),
+          eq(jobExecutionsTable.capabilityName, expectedCapability.name),
+        );
+      }
       await db
         .update(jobExecutionsTable)
         .set({
@@ -303,7 +394,7 @@ export function createJobService(db: PostgresJsDatabase) {
           errorJson: error,
           completedAt: new Date(),
         })
-        .where(eq(jobExecutionsTable.id, id));
+        .where(and(...predicates));
     },
   };
 }
@@ -312,6 +403,7 @@ export const JobClaimResult = {
   Claimed: 'claimed',
   Terminal: 'terminal',
   Retry: 'retry',
+  Mismatch: 'mismatch',
 } as const;
 
 export type JobClaimResult = (typeof JobClaimResult)[keyof typeof JobClaimResult];

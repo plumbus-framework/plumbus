@@ -20,7 +20,7 @@ export function createMemoryObjectStorage(options: CreateObjectStorageOptions = 
       },
       async head(key) {
         const found = objects.get(key);
-        return found ? { ...found.reference } : null;
+        return found ? { ...found.reference, checksumVerified: true } : null;
       },
       async open(key, signal) {
         const found = objects.get(key);
