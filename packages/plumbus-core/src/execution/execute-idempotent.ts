@@ -386,9 +386,18 @@ function findAncestorWrapped(chain: AncestorNode | null, target: object): object
   return undefined;
 }
 
-function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
+function createSingleReadHashView<T>(
+  root: T,
+  deferCustomIterLeafSnapshot = false,
+): SingleReadHashViewResult<T> {
+  const proxyCache = new WeakMap<object, { wrapped: object; epoch: number }>();
   const containerBinaryBytes = new WeakMap<object, number>();
-  const clonedBuffers = new Map<ArrayBufferLike, ArrayBuffer>();
+  // Monotonically incremented whenever user code executes during traversal (accessor
+  // getters, custom `map()`, custom Map/Set iterators, custom `toJSON()`, or user Proxies).
+  // Reusing cached proxies while `sideEffectEpoch` is unchanged keeps shared DAGs O(N) in
+  // memory (no exponential blowup), while any user side effect forces fresh snapshots on
+  // subsequent visits to reused mutable scratch objects.
+  let sideEffectEpoch = 0;
   // True whenever the graph contains any leaf/container whose alternate-version hash reads
   // mutable state not already snapshotted by the primary hash (uncloned binary/Date/URL/
   // RegExp/subclass/tagged leaves, custom Buffer.toJSON, custom Map/Set iterators/entries,
@@ -400,22 +409,16 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
   let disallowAlternateHash = false;
   let binaryBytes = 0;
 
-  const cloneViewBuffer = (buf: ArrayBufferLike): ArrayBuffer => {
-    // Always read intrinsic byteLength and copy bytes via an intrinsic ArrayBuffer +
-    // Uint8Array view rather than calling `buf.slice(0)` or trusting overridden `byteLength`.
-    const byteLen = getIntrinsicBufferByteLength(buf);
-    const liveBytes = new Uint8Array(buf, 0, byteLen);
-    const existing = clonedBuffers.get(buf);
-    if (existing !== undefined && existing.byteLength === byteLen) {
-      if (Buffer.compare(new Uint8Array(existing), liveBytes) === 0) {
-        return existing;
-      }
-      // Underlying buffer bytes were mutated between visits during the same traversal.
-      disallowAlternateHash = true;
-    }
-    const copy = new ArrayBuffer(byteLen);
-    new Uint8Array(copy).set(liveBytes);
-    clonedBuffers.set(buf, copy);
+  // Copy ONLY the view's covered byte range via an intrinsic ArrayBuffer + Uint8Array
+  // (neither v1 nor v2 hashes uncovered backing bytes or `byteOffset`, so copying only
+  // the slice avoids O(views * backingBufferSize) work on small subarrays of large buffers).
+  const cloneViewSlice = (
+    buf: ArrayBufferLike,
+    byteOffset: number,
+    byteLength: number,
+  ): ArrayBuffer => {
+    const copy = new ArrayBuffer(byteLength);
+    new Uint8Array(copy).set(new Uint8Array(buf, byteOffset, byteLength));
     return copy;
   };
 
@@ -467,7 +470,7 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
       // when `toJSON` and `constructor` are unmodified, so copying the bytes safely
       // captures tagged and SharedArrayBuffer-backed Buffers too.
       if (toJsonProp.ok && toJsonProp.fn === Buffer.prototype.toJSON) {
-        return Buffer.from(cloneViewBuffer(obj.buffer), obj.byteOffset, obj.byteLength);
+        return Buffer.from(cloneViewSlice(obj.buffer, obj.byteOffset, obj.byteLength));
       }
       uncapturedAlternateState = true;
       return undefined;
@@ -477,7 +480,7 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
         uncapturedAlternateState = true;
         return undefined;
       }
-      return new DataView(cloneViewBuffer(obj.buffer), obj.byteOffset, obj.byteLength);
+      return new DataView(cloneViewSlice(obj.buffer, obj.byteOffset, obj.byteLength));
     }
     if (ArrayBuffer.isView(obj)) {
       const TypedCtor = proto !== null ? STANDARD_TYPED_ARRAY_CTORS.get(proto) : undefined;
@@ -495,14 +498,14 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
         uncapturedAlternateState = true;
         return undefined;
       }
-      return new TypedCtor(cloneViewBuffer(typed.buffer), typed.byteOffset, typed.length);
+      return new TypedCtor(cloneViewSlice(typed.buffer, typed.byteOffset, typed.byteLength));
     }
     if (proto === ArrayBuffer.prototype && obj instanceof ArrayBuffer) {
       if (!hasOnlyStandardOwnProps(obj)) {
         uncapturedAlternateState = true;
         return undefined;
       }
-      return cloneViewBuffer(obj);
+      return cloneViewSlice(obj, 0, getIntrinsicBufferByteLength(obj));
     }
     if (
       typeof SharedArrayBuffer !== 'undefined' &&
@@ -528,7 +531,12 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
     }
   };
 
-  const wrap = <V>(val: V, countBytes = true, ancestors: AncestorNode | null = null): V => {
+  const wrap = <V>(
+    val: V,
+    countBytes = true,
+    ancestors: AncestorNode | null = null,
+    skipLeafSnapshot = false,
+  ): V => {
     if (typeof val === 'function') {
       // Functions can carry own `toJSON()` properties or have one attached mid-claim,
       // which v1 (`JSON.stringify`) reads while v2 ignores.
@@ -542,16 +550,35 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
       // the same view).
       recordBinaryBytes(getSafeViewByteLength(obj));
     }
-    // Preserve true circular references by returning the exact ancestor wrapper, while
-    // giving each distinct DAG/reused-object occurrence its own independent snapshot so
-    // scratch objects mutated between visits match direct hashing in both v1 and v2 modes.
+    // Preserve true circular references by returning the exact ancestor wrapper.
     const cycleWrapped = findAncestorWrapped(ancestors, obj);
     if (cycleWrapped !== undefined) {
       return cycleWrapped as V;
     }
+    const isObjUserProxy = nodeTypes.isProxy(obj);
+    if (!isObjUserProxy) {
+      // Reuse the cached wrapper for shared DAG nodes whenever no user side-effect code
+      // has executed since it was created, keeping DAG memory O(N) while still giving
+      // reused mutable scratch objects fresh snapshots after any getter/iterator/map call.
+      const cachedEntry = proxyCache.get(obj);
+      if (cachedEntry !== undefined && cachedEntry.epoch === sideEffectEpoch) {
+        if (countBytes) {
+          const cachedBytes = containerBinaryBytes.get(cachedEntry.wrapped);
+          if (cachedBytes !== undefined) {
+            recordBinaryBytes(cachedBytes);
+          }
+        }
+        return cachedEntry.wrapped as V;
+      }
+    }
     if (isLeafUnwrapped(obj)) {
+      if (skipLeafSnapshot) {
+        uncapturedAlternateState = true;
+        return val;
+      }
       const leafCopy = snapshotLeaf(obj);
       if (leafCopy !== undefined) {
+        proxyCache.set(obj, { wrapped: leafCopy, epoch: sideEffectEpoch });
         return leafCopy as unknown as V;
       }
       // Any leaf that could not be safely cloned (boxed primitives, Promises, WeakMaps,
@@ -588,15 +615,32 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
           binaryBytes = bytesBefore;
           deferAlternateHash = binaryBytes > LARGE_V1_BINARY_LENGTH;
         }
+        proxyCache.set(obj, { wrapped: copy, epoch: sideEffectEpoch });
         return copy as unknown as V;
       }
       uncapturedAlternateState = true;
       const sameIteratorMethod = iterProp.ok && entriesProp.ok && iterProp.fn === entriesProp.fn;
+      if (!sameIteratorMethod) {
+        // When `entries` and `[Symbol.iterator]` differ, v2 and v1 invoke distinct
+        // custom iterators and can observe different values or double-read element getters.
+        disallowAlternateHash = true;
+      }
       let cachedIter: unknown[] | undefined;
       let cachedEntries: unknown[] | undefined;
       let iterBytes = 0;
       let entriesBytes = 0;
       let mapAncestors!: AncestorNode;
+      const trackSeenIterRef = (seen: Set<object>, value: unknown): void => {
+        if (value !== null && typeof value === 'object') {
+          if (seen.has(value)) {
+            // Reused object/leaf yielded multiple times by a custom iterator can be
+            // observed differently by lazy v2 vs eager `Array.from()` in v1.
+            disallowAlternateHash = true;
+          } else {
+            seen.add(value);
+          }
+        }
+      };
       const mapProxy: object = new Proxy(new Map<unknown, unknown>(), {
         getPrototypeOf() {
           return Reflect.getPrototypeOf(obj);
@@ -605,49 +649,74 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
           if (prop === Symbol.iterator) {
             return function* () {
               if (!cachedIter) {
-                cachedIter = [];
+                const items: unknown[] = [];
+                const seenRefs = new Set<object>();
                 const bytesBefore = binaryBytes;
                 for (const entry of obj as Map<unknown, unknown>) {
-                  cachedIter.push(
-                    Array.isArray(entry)
-                      ? [wrap(entry[0], true, mapAncestors), wrap(entry[1], true, mapAncestors)]
-                      : wrap(entry, true, mapAncestors),
-                  );
+                  sideEffectEpoch += 1;
+                  let wrappedEntry: unknown;
+                  if (Array.isArray(entry)) {
+                    trackSeenIterRef(seenRefs, entry[0]);
+                    trackSeenIterRef(seenRefs, entry[1]);
+                    wrappedEntry = [
+                      wrap(entry[0], true, mapAncestors, deferCustomIterLeafSnapshot),
+                      wrap(entry[1], true, mapAncestors, deferCustomIterLeafSnapshot),
+                    ];
+                  } else {
+                    trackSeenIterRef(seenRefs, entry);
+                    wrappedEntry = wrap(entry, true, mapAncestors, deferCustomIterLeafSnapshot);
+                  }
+                  items.push(wrappedEntry);
+                  yield wrappedEntry;
                 }
+                cachedIter = items;
                 iterBytes = binaryBytes - bytesBefore;
                 if (sameIteratorMethod) {
                   cachedEntries = cachedIter;
                   entriesBytes = iterBytes;
                 }
-              } else if (iterBytes > 0) {
-                recordBinaryBytes(iterBytes);
+              } else {
+                if (iterBytes > 0) recordBinaryBytes(iterBytes);
+                yield* cachedIter;
               }
-              yield* cachedIter;
             };
           }
           if (prop === 'entries') {
             return function* () {
               if (!cachedEntries) {
-                cachedEntries = [];
+                const items: unknown[] = [];
+                const seenRefs = new Set<object>();
                 const bytesBefore = binaryBytes;
                 for (const entry of (obj as Map<unknown, unknown>).entries()) {
-                  cachedEntries.push(
-                    Array.isArray(entry)
-                      ? [wrap(entry[0], true, mapAncestors), wrap(entry[1], true, mapAncestors)]
-                      : wrap(entry, true, mapAncestors),
-                  );
+                  sideEffectEpoch += 1;
+                  let wrappedEntry: unknown;
+                  if (Array.isArray(entry)) {
+                    trackSeenIterRef(seenRefs, entry[0]);
+                    trackSeenIterRef(seenRefs, entry[1]);
+                    wrappedEntry = [
+                      wrap(entry[0], true, mapAncestors, deferCustomIterLeafSnapshot),
+                      wrap(entry[1], true, mapAncestors, deferCustomIterLeafSnapshot),
+                    ];
+                  } else {
+                    trackSeenIterRef(seenRefs, entry);
+                    wrappedEntry = wrap(entry, true, mapAncestors, deferCustomIterLeafSnapshot);
+                  }
+                  items.push(wrappedEntry);
+                  yield wrappedEntry;
                 }
+                cachedEntries = items;
                 entriesBytes = binaryBytes - bytesBefore;
                 if (sameIteratorMethod && !cachedIter) {
                   cachedIter = cachedEntries;
                   iterBytes = entriesBytes;
                 }
-              } else if (entriesBytes > 0) {
-                recordBinaryBytes(entriesBytes);
+              } else {
+                if (entriesBytes > 0) recordBinaryBytes(entriesBytes);
+                yield* cachedEntries;
               }
-              yield* cachedEntries;
             };
           }
+          sideEffectEpoch += 1;
           const raw = Reflect.get(obj, prop, obj);
           return typeof raw === 'function' ? raw.bind(obj) : wrap(raw, true, mapAncestors);
         },
@@ -672,6 +741,7 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
           binaryBytes = bytesBefore;
           deferAlternateHash = binaryBytes > LARGE_V1_BINARY_LENGTH;
         }
+        proxyCache.set(obj, { wrapped: copy, epoch: sideEffectEpoch });
         return copy as unknown as V;
       }
       uncapturedAlternateState = true;
@@ -686,18 +756,31 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
           if (prop === Symbol.iterator) {
             return function* () {
               if (!cachedIter) {
-                cachedIter = [];
+                const items: unknown[] = [];
+                const seenRefs = new Set<object>();
                 const bytesBefore = binaryBytes;
                 for (const item of obj as Set<unknown>) {
-                  cachedIter.push(wrap(item, true, setAncestors));
+                  sideEffectEpoch += 1;
+                  if (item !== null && typeof item === 'object') {
+                    if (seenRefs.has(item)) {
+                      disallowAlternateHash = true;
+                    } else {
+                      seenRefs.add(item);
+                    }
+                  }
+                  const wrappedItem = wrap(item, true, setAncestors, deferCustomIterLeafSnapshot);
+                  items.push(wrappedItem);
+                  yield wrappedItem;
                 }
+                cachedIter = items;
                 iterBytes = binaryBytes - bytesBefore;
-              } else if (iterBytes > 0) {
-                recordBinaryBytes(iterBytes);
+              } else {
+                if (iterBytes > 0) recordBinaryBytes(iterBytes);
+                yield* cachedIter;
               }
-              yield* cachedIter;
             };
           }
+          sideEffectEpoch += 1;
           const raw = Reflect.get(obj, prop, obj);
           return typeof raw === 'function' ? raw.bind(obj) : wrap(raw, true, setAncestors);
         },
@@ -773,7 +856,9 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
     const pendingMetaBinaryProps = new Set<PropertyKey>();
     const cachedHas = new Map<PropertyKey, boolean>();
     const cachedDescs = new Map<PropertyKey, PropertyDescriptor | undefined>();
+    let cachedStringKeys: string[] | undefined;
     let cachedOwnKeys: (string | symbol)[] | undefined;
+    let cachedOwnKeysEpoch = -1;
     let perKeyToJson:
       | Map<
           string | symbol,
@@ -788,14 +873,40 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
       return desc;
     };
 
+    const isPropertyAccessor = (prop: PropertyKey): boolean => {
+      const own = getCachedDesc(prop);
+      if (own !== undefined) return own.get !== undefined;
+      let cur = capturedProto;
+      while (cur !== null && cur !== Object.prototype && cur !== Array.prototype) {
+        const d = Object.getOwnPropertyDescriptor(cur, prop);
+        if (d !== undefined) return d.get !== undefined;
+        cur = Object.getPrototypeOf(cur);
+      }
+      return false;
+    };
+
     let childAncestors!: AncestorNode;
     const proxy: object = new Proxy(shadow, {
       getPrototypeOf() {
         return capturedProto;
       },
       ownKeys() {
-        if (!cachedOwnKeys) {
-          cachedOwnKeys = Reflect.ownKeys(obj);
+        if (!cachedStringKeys || !cachedOwnKeys) {
+          const initial = Reflect.ownKeys(obj);
+          cachedStringKeys = initial.filter((k): k is string => typeof k === 'string');
+          cachedOwnKeys = initial;
+          cachedOwnKeysEpoch = sideEffectEpoch;
+          return cachedOwnKeys;
+        }
+        if (sideEffectEpoch !== cachedOwnKeysEpoch) {
+          // A getter ran since string keys were captured: keep string keys pinned for
+          // Pass 1/Pass 2 parity while refreshing symbol keys live so `Object.getOwnPropertySymbols()`
+          // (called after string getters in v2) observes symbols added/removed by string getters.
+          const liveSymbols = Reflect.ownKeys(obj).filter(
+            (k): k is symbol => typeof k === 'symbol',
+          );
+          cachedOwnKeys = [...cachedStringKeys, ...liveSymbols];
+          cachedOwnKeysEpoch = sideEffectEpoch;
         }
         return cachedOwnKeys;
       },
@@ -892,6 +1003,9 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
         }
         // Always pass the real `obj` as receiver when reading properties so frozen-state checks,
         // private-field getters, and built-in slots match direct hashing.
+        if (isObjUserProxy || isPropertyAccessor(prop)) {
+          sideEffectEpoch += 1;
+        }
         const raw = Reflect.get(obj, prop, obj);
         if (
           isArray &&
@@ -962,15 +1076,46 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
                 boundMapSnapshotted = true;
               }
             }
+            const seenMappedObjs = new Set<object>();
+            sideEffectEpoch += 1;
             const wrappedCb =
               typeof cb === 'function'
-                ? (el: unknown, idx: number, arr: unknown) =>
-                    (cb as (v: unknown, i: number, a: unknown) => unknown).call(
+                ? (el: unknown, idx: number, arr: unknown) => {
+                    const idxKey = String(idx);
+                    const isObj = el !== null && typeof el === 'object';
+                    const isReusedInMap = isObj && seenMappedObjs.has(el as object);
+                    if (isReusedInMap) {
+                      disallowAlternateHash = true;
+                    } else if (isObj) {
+                      seenMappedObjs.add(el as object);
+                    }
+                    let wrappedEl: unknown;
+                    const matchesCapturedSlot =
+                      !isReusedInMap &&
+                      cachedRawArrayElements !== undefined &&
+                      cachedRawArrayElements.has(idxKey) &&
+                      Object.is(cachedRawArrayElements.get(idxKey), el);
+                    if (matchesCapturedSlot && cachedProps.has(idxKey)) {
+                      // Reuse the exact wrapper captured during the first pass so element
+                      // getters execute once across primary and alternate hashes.
+                      wrappedEl = cachedProps.get(idxKey);
+                    } else {
+                      if (!matchesCapturedSlot) {
+                        disallowAlternateHash = true;
+                      }
+                      sideEffectEpoch += 1;
+                      wrappedEl = wrap(el, true, childAncestors);
+                      if (matchesCapturedSlot && !cachedProps.has(idxKey)) {
+                        cachedProps.set(idxKey, wrappedEl);
+                      }
+                    }
+                    return (cb as (v: unknown, i: number, a: unknown) => unknown).call(
                       rest[0],
-                      wrap(el, true, childAncestors),
+                      wrappedEl,
                       idx,
                       arr,
-                    )
+                    );
+                  }
                 : cb;
             return rest.length > 0
               ? Reflect.apply(raw, obj, [wrappedCb, ...rest])
@@ -1033,6 +1178,7 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
               throw hit.error;
             }
             try {
+              sideEffectEpoch += 1;
               const converted = Reflect.apply(raw, obj, args);
               const bytesBefore = binaryBytes;
               const wrapped = wrap(converted, true, childAncestors);
@@ -1072,6 +1218,9 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
       },
     });
     childAncestors = { obj, wrapped: proxy, parent: ancestors };
+    if (!isObjUserProxy) {
+      proxyCache.set(obj, { wrapped: proxy, epoch: sideEffectEpoch });
+    }
     if (!isArray && proto !== Object.prototype && proto !== null) {
       const toJsonProp = getDataMethod(obj, 'toJSON', Object.prototype);
       if (!toJsonProp.ok || typeof toJsonProp.fn === 'function') {
@@ -1471,7 +1620,7 @@ export async function runIdempotent<T>(
     if (hashSnapshot.ok) {
       hashView = hashData;
     } else {
-      const created = createSingleReadHashView(hashData);
+      const created = createSingleReadHashView(hashData, legacyPrimary);
       hashView = created.view;
       viewHasUncapturedAlternateState = created.hasUncapturedAlternateState;
       viewDefersAlternateHash = created.shouldDeferAlternateHash;
@@ -1480,7 +1629,7 @@ export async function runIdempotent<T>(
     payloadHash = computePayloadHash(hashView);
     executionHash =
       !isolated.ok && distinctHashInput
-        ? computePayloadHash(createSingleReadHashView(parsed.data).view)
+        ? computePayloadHash(createSingleReadHashView(parsed.data, legacyPrimary).view)
         : payloadHash;
   } catch (err) {
     return hashErrorFailure(err);

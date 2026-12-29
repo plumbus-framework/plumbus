@@ -4170,8 +4170,8 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
           expect(fresh).toMatchObject({ success: true, replayed: false, data: { tag: 'fresh' } });
         }
 
-        // Map & Set (v2 distinguishes entries; v1 hashes Map/Set as `{}`)
-        if (mode === 'v2') {
+        // Map & Set (both v1 `$map`/`$set` and v2 distinguish entries)
+        {
           const makeMapInput = () => {
             const m = new Map<string, number>();
             return {
@@ -4187,17 +4187,17 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
             };
           };
           await seed(
-            'r23-map-wrong-v2',
+            `r23-map-wrong-${mode}`,
             hashForMode({ a: new Map([['k', 1]]), b: new Map([['k', 1]]) }),
             { tag: 'wrong-map' },
           );
           const mapWrong = await executeIdempotent(cap, ctxFor(audit), makeMapInput(), {
-            key: 'r23-map-wrong-v2',
+            key: `r23-map-wrong-${mode}`,
             store,
           });
           expect(mapWrong.success === false && mapWrong.error.code).toBe('idempotency_conflict');
           const mapFresh = await executeIdempotent(cap, ctxFor(audit), makeMapInput(), {
-            key: 'r23-map-fresh-v2',
+            key: `r23-map-fresh-${mode}`,
             store,
           });
           expect(mapFresh).toMatchObject({
@@ -4216,17 +4216,17 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
             }
           }
           await seed(
-            'r23-scratch-set-wrong-v2',
+            `r23-scratch-set-wrong-${mode}`,
             hashForMode(new Set([Buffer.from([1]), Buffer.from([1])])),
             { tag: 'wrong-scratch-set' },
           );
           const setWrong = await executeIdempotent(cap, ctxFor(audit), new ScratchBufferSet(), {
-            key: 'r23-scratch-set-wrong-v2',
+            key: `r23-scratch-set-wrong-${mode}`,
             store,
           });
           expect(setWrong.success === false && setWrong.error.code).toBe('idempotency_conflict');
           const setFresh = await executeIdempotent(cap, ctxFor(audit), new ScratchBufferSet(), {
-            key: 'r23-scratch-set-fresh-v2',
+            key: `r23-scratch-set-fresh-${mode}`,
             store,
           });
           expect(setFresh).toMatchObject({
@@ -4234,6 +4234,221 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
             replayed: false,
             data: { tag: 'fresh' },
           });
+
+          // R24 Astra #1: Lazy custom Set iterator reusing a plain object (`{ v: 1 }` -> `{ v: 2 }`):
+          // direct v2 observes [{v:1},{v:2}] (must reject [2,2]), while direct v1 drains via
+          // Array.from() and observes [{v:2},{v:2}] (must reject [1,2]).
+          class ScratchPlainSet extends Set<{ v: number }> {
+            override *[Symbol.iterator](): SetIterator<{ v: number }> {
+              const scratch = { v: 1 };
+              yield scratch;
+              scratch.v = 2;
+              yield scratch;
+            }
+          }
+          const wrongPlainSeed =
+            mode === 'v2'
+              ? hashForMode(new Set([{ v: 2 }, { v: 2 }]))
+              : hashForMode(new Set([{ v: 1 }, { v: 2 }]));
+          await seed(`r24-lazy-set-wrong-${mode}`, wrongPlainSeed, { tag: 'wrong-plain' });
+          const lazyWrong = await executeIdempotent(cap, ctxFor(audit), new ScratchPlainSet(), {
+            key: `r24-lazy-set-wrong-${mode}`,
+            store,
+          });
+          expect(lazyWrong.success === false && lazyWrong.error.code).toBe('idempotency_conflict');
+          const lazyFresh = await executeIdempotent(cap, ctxFor(audit), new ScratchPlainSet(), {
+            key: `r24-lazy-set-fresh-${mode}`,
+            store,
+          });
+          expect(lazyFresh).toMatchObject({
+            success: true,
+            replayed: false,
+            data: { tag: 'fresh' },
+          });
+
+          // R24 Astra #1b: Reused Buffer in custom Set iterator must not wrongly replay
+          // [1,2] under v1 (direct v1 observes [2,2]) or cross-version [1,2]/[2,2].
+          const wrongBufPrimarySeed =
+            mode === 'v2'
+              ? hashForMode(new Set([Buffer.from([2]), Buffer.from([2])]))
+              : hashForMode(new Set([Buffer.from([1]), Buffer.from([2])]));
+          await seed(`r24-scratch-buf-wrong-prim-${mode}`, wrongBufPrimarySeed, {
+            tag: 'wrong-prim',
+          });
+          const bufPrimWrong = await executeIdempotent(cap, ctxFor(audit), new ScratchBufferSet(), {
+            key: `r24-scratch-buf-wrong-prim-${mode}`,
+            store,
+          });
+          expect(bufPrimWrong.success === false && bufPrimWrong.error.code).toBe(
+            'idempotency_conflict',
+          );
+          await seed(
+            `r24-scratch-buf-alt-${mode}`,
+            mode === 'v2'
+              ? legacyIdempotencyPayloadHash(new Set([Buffer.from([1]), Buffer.from([2])]))
+              : hashIdempotencyPayload(new Set([Buffer.from([1]), Buffer.from([2])])),
+            { tag: 'wrong-alt' },
+          );
+          const bufAlt = await executeIdempotent(cap, ctxFor(audit), new ScratchBufferSet(), {
+            key: `r24-scratch-buf-alt-${mode}`,
+            store,
+          });
+          expect(bufAlt.success === false && bufAlt.error.code).toBe('idempotency_conflict');
+
+          // R24 Astra #2: String getter adding an enumerable symbol key must be observed by v2
+          const dynSym = Symbol.for('plumbus.r24.dynamicSym');
+          const makeSymInput = () => {
+            const o: Record<PropertyKey, unknown> = {};
+            Object.defineProperty(o, 'a', {
+              enumerable: true,
+              configurable: true,
+              get() {
+                o[dynSym] = 'added';
+                return 1;
+              },
+            });
+            return o;
+          };
+          const withoutSymHash = hashIdempotencyPayload({ a: 1 });
+          await seed(`r24-sym-missing-${mode}`, withoutSymHash, { tag: 'without-sym' });
+          const symRes = await executeIdempotent(cap, ctxFor(audit), makeSymInput(), {
+            key: `r24-sym-missing-${mode}`,
+            store,
+          });
+          expect(symRes.success === false && symRes.error.code).toBe('idempotency_conflict');
+
+          // R24 Astra #3 & Opus #3: Custom-map array element getter runs ONCE across primary+alt
+          let mapElemReads = 0;
+          const makeCustomMapGetterArr = () => {
+            class CustomArr extends Array<{ x: number }> {
+              override map<U>(
+                cb: (v: { x: number }, i: number, a: { x: number }[]) => U,
+                thisArg?: unknown,
+              ): U[] {
+                const out: U[] = [];
+                for (let i = 0; i < this.length; i++) {
+                  out.push(cb.call(thisArg, this[i] as { x: number }, i, this));
+                }
+                return out;
+              }
+            }
+            const el = {
+              get x() {
+                mapElemReads += 1;
+                return mapElemReads;
+              },
+            };
+            const a = new CustomArr();
+            a.push(el);
+            return a;
+          };
+          const altHashX2 =
+            mode === 'v2'
+              ? legacyIdempotencyPayloadHash([{ x: 2 }])
+              : hashIdempotencyPayload([{ x: 2 }]);
+          await seed(`r24-map-getter-x2-${mode}`, altHashX2, { tag: 'wrong-x2' });
+          mapElemReads = 0;
+          const mapGetterWrong = await executeIdempotent(
+            cap,
+            ctxFor(audit),
+            makeCustomMapGetterArr(),
+            { key: `r24-map-getter-x2-${mode}`, store },
+          );
+          expect(mapElemReads).toBe(1);
+          expect(mapGetterWrong.success === false && mapGetterWrong.error.code).toBe(
+            'idempotency_conflict',
+          );
+
+          const altHashX1 =
+            mode === 'v2'
+              ? legacyIdempotencyPayloadHash([{ x: 1 }])
+              : hashIdempotencyPayload([{ x: 1 }]);
+          await seed(`r24-map-getter-x1-${mode}`, altHashX1, { tag: 'right-x1' });
+          mapElemReads = 0;
+          const mapGetterRight = await executeIdempotent(
+            cap,
+            ctxFor(audit),
+            makeCustomMapGetterArr(),
+            { key: `r24-map-getter-x1-${mode}`, store },
+          );
+          expect(mapElemReads).toBe(1);
+          expect(mapGetterRight).toMatchObject({
+            success: true,
+            replayed: true,
+            data: { tag: 'right-x1' },
+          });
+
+          // R24 Opus #3b: Map subclass with distinct `entries` vs `[Symbol.iterator]` does not replay x=2
+          let mapSubReads = 0;
+          class DistinctIterMap extends Map<string, { x: number }> {
+            override *entries(): MapIterator<[string, { x: number }]> {
+              yield* super.entries();
+            }
+          }
+          const makeDistinctMap = () => {
+            const m = new DistinctIterMap();
+            m.set('k', {
+              get x() {
+                mapSubReads += 1;
+                return mapSubReads;
+              },
+            });
+            return m;
+          };
+          const altMapX2 =
+            mode === 'v2'
+              ? legacyIdempotencyPayloadHash(new Map([['k', { x: 2 }]]))
+              : hashIdempotencyPayload(new Map([['k', { x: 2 }]]));
+          await seed(`r24-distinct-map-x2-${mode}`, altMapX2, { tag: 'wrong-map-x2' });
+          mapSubReads = 0;
+          const distinctMapWrong = await executeIdempotent(cap, ctxFor(audit), makeDistinctMap(), {
+            key: `r24-distinct-map-x2-${mode}`,
+            store,
+          });
+          expect(mapSubReads).toBe(1);
+          expect(distinctMapWrong.success === false && distinctMapWrong.error.code).toBe(
+            'idempotency_conflict',
+          );
+        }
+
+        // R24 Opus #1 & #2: Deep shared DAG and many small subarrays of a large buffer stay fast & bounded
+        if (mode === 'v2') {
+          class DagNode {
+            constructor(
+              public l: unknown,
+              public r: unknown,
+            ) {}
+          }
+          let dag: unknown = { leaf: 1 };
+          for (let d = 0; d < 14; d++) {
+            dag = new DagNode(dag, dag);
+          }
+          const dagRes = await executeIdempotent(cap, ctxFor(audit), dag, {
+            key: 'r24-dag-14',
+            store,
+          });
+          expect(dagRes).toMatchObject({ success: true, replayed: false, data: { tag: 'fresh' } });
+
+          class BufHolder {
+            constructor(public slices: Uint8Array[]) {}
+          }
+          const bigBuf = new Uint8Array(4 * 1024 * 1024);
+          const slices: Uint8Array[] = [];
+          for (let i = 0; i < 1_000; i++) {
+            slices.push(bigBuf.subarray(i * 16, i * 16 + 16));
+          }
+          const t0 = performance.now();
+          const sliceRes = await executeIdempotent(cap, ctxFor(audit), new BufHolder(slices), {
+            key: 'r24-slices-1000',
+            store,
+          });
+          const elapsed = performance.now() - t0;
+          expect(sliceRes).toMatchObject({
+            success: true,
+            replayed: false,
+            data: { tag: 'fresh' },
+          });
+          expect(elapsed).toBeLessThan(2_000);
         }
       } finally {
         if (saved === undefined) delete process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION;
