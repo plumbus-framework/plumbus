@@ -11,6 +11,7 @@ import {
   type IdempotencyStore,
   McpToolNameConflictError,
 } from '@plumbus/core';
+import { buildMcpToolDefinition } from '@plumbus/core/mcp';
 import { createTestContext } from '@plumbus/core/testing';
 import { z } from '@plumbus/core/zod';
 import Fastify, { type FastifyInstance } from 'fastify';
@@ -537,6 +538,10 @@ describe('registry snapshot cache, security isolation & dynamic invalidation', (
         if (firstTool) {
           firstTool.description = 'ADMIN_MUTATED_DESCRIPTION';
           firstTool.inputSchema.title = 'ADMIN_MUTATED_SCHEMA';
+          const props = firstTool.inputSchema.properties as
+            | Record<string, Record<string, unknown>>
+            | undefined;
+          if (props?.value) props.value.description = 'ADMIN_MUTATED_NESTED_PROP';
           firstTool.annotations.readOnlyHint = false;
         }
       }
@@ -574,6 +579,10 @@ describe('registry snapshot cache, security isolation & dynamic invalidation', (
     expect(userBody.manifest.tools).toHaveLength(1);
     expect(userBody.manifest.tools[0]?.description).toBe('Capability shared');
     expect(userBody.manifest.tools[0]?.inputSchema.title).toBeUndefined();
+    const userProps = userBody.manifest.tools[0]?.inputSchema.properties as
+      | Record<string, Record<string, unknown>>
+      | undefined;
+    expect(userProps?.value?.description).toBeUndefined();
     expect(userBody.manifest.tools[0]?.annotations.readOnlyHint).toBe(true);
 
     // Unauthenticated full manifest must also remain isolated when mutated.
@@ -581,6 +590,96 @@ describe('registry snapshot cache, security isolation & dynamic invalidation', (
     if (full1.tools[0]) full1.tools[0].description = 'MUTATED_FULL';
     const full2 = getCachedFullManifest(registry, false);
     expect(full2.tools[0]?.description).toBe('Capability shared');
+  });
+
+  it('clones schemas with Zod .default() objects containing function own-properties without DataCloneError', async () => {
+    const defaultWithFn = Object.assign({ mode: 'fast', retries: 2 }, { helper: () => 'noop' });
+    const cap = defineCapability({
+      name: 'withFnDefault',
+      domain: 'perf',
+      description: 'Tool with non-JSON function property on Zod default',
+      kind: 'query',
+      exposeAs: ['mcp'],
+      mcp: { agentTags: ['safe'] },
+      access: { public: true },
+      input: z.object({
+        opts: z.object({ mode: z.string(), retries: z.number() }).default(defaultWithFn),
+      }),
+      output: z.object({
+        ok: z.boolean(),
+        opts: z.object({ mode: z.string(), retries: z.number() }).default(defaultWithFn),
+      }),
+      effects,
+      handler: async () => ({ ok: true, opts: { mode: 'fast', retries: 2 } }),
+    }) as unknown as CapabilityContract;
+
+    // Sanity check: V8 structuredClone genuinely rejects this raw definition with DataCloneError.
+    const rawDef = buildMcpToolDefinition(cap, { outputSchema: true });
+    expect(() => structuredClone(rawDef)).toThrow();
+
+    // Standard cached registry path (discovery + tools/list + getCachedFullManifest).
+    const registry = new CapabilityRegistry();
+    registry.register(cap);
+
+    const full = getCachedFullManifest(registry, true);
+    expect(full.tools).toHaveLength(1);
+    const fullOptsProp = (
+      full.tools[0]?.inputSchema.properties as Record<string, Record<string, unknown>>
+    )?.opts;
+    expect(fullOptsProp?.default).toEqual({ mode: 'fast', retries: 2 });
+
+    // Mutating the cloned nested default must not contaminate subsequent callers.
+    (fullOptsProp?.default as Record<string, unknown>).mode = 'mutated';
+    const fullAgain = getCachedFullManifest(registry, true);
+    const freshOptsProp = (
+      fullAgain.tools[0]?.inputSchema.properties as Record<string, Record<string, unknown>>
+    )?.opts;
+    expect(freshOptsProp?.default).toEqual({ mode: 'fast', retries: 2 });
+
+    const app = Fastify({ logger: false });
+    apps.push(app);
+    await registerMcpOnFastify(app, makeConfig(registry, { structuredOutput: true }), {
+      stateless: true,
+    });
+
+    const discRes = await app.inject({
+      method: 'GET',
+      url: '/mcp/discovery',
+      headers: { authorization: 'Bearer user' },
+    });
+    expect(discRes.statusCode).toBe(200);
+    expect(discRes.body).toContain('perf.withFnDefault');
+    expect(discRes.body).toContain('"mode":"fast"');
+
+    const listRes = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: {
+        authorization: 'Bearer user',
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      payload: { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} },
+    });
+    expect(listRes.statusCode).toBe(200);
+    expect(listRes.body).toContain('perf.withFnDefault');
+
+    // Fallback (subclassed/uncached) registry path must also clone cleanly without DataCloneError.
+    class CustomRegistry extends CapabilityRegistry {
+      override getAll(): CapabilityContract[] {
+        return super.getAll();
+      }
+    }
+    const customRegistry = new CustomRegistry();
+    customRegistry.register(cap);
+    expect(getMcpRegistrySnapshot(customRegistry)).toBeUndefined();
+    const customManifest = await buildManifestFor(
+      { registry: customRegistry, structuredOutput: true },
+      userAuth,
+    );
+    expect(customManifest.tools).toHaveLength(1);
+    const customFull = getCachedFullManifest(customRegistry, true);
+    expect(customFull.tools).toHaveLength(1);
   });
 
   it('bypasses snapshot caching for subclassed registries overriding get() to hide tools across tools/call, OAuth, and discovery', async () => {

@@ -13,6 +13,7 @@ import {
   type McpManifest,
 } from '@plumbus/core/mcp';
 import {
+  cloneToolDefinition,
   ensureUniqueMcpToolNames,
   getCachedToolDefinition,
   getMcpRegistrySnapshot,
@@ -59,7 +60,7 @@ export function getCachedFullManifest(
     };
   }
   const manifest = buildMcpManifest(registry, { outputSchemas });
-  return { tools: manifest.tools.map((tool) => structuredClone(tool)) };
+  return { tools: manifest.tools.map((tool) => cloneToolDefinition(tool)) };
 }
 
 /**
@@ -126,7 +127,7 @@ export async function buildManifestFor(
 
   return {
     tools: visible.map((cap) =>
-      structuredClone(buildMcpToolDefinition(cap, { outputSchema: outputSchemas })),
+      cloneToolDefinition(buildMcpToolDefinition(cap, { outputSchema: outputSchemas })),
     ),
   };
 }

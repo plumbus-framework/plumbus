@@ -245,6 +245,97 @@ export function validateMcpRegistryForServer(
   return idempotentTools;
 }
 
+const MAX_FAST_CLONE_DEPTH = 32;
+
+/**
+ * Fast pure-JS deep clone for JSON Schema trees inside {@link McpToolDefinition}.
+ *
+ * Avoids V8 `structuredClone` overhead while preserving complete mutation isolation for
+ * nested schema objects and arrays. Non-JSON values (such as function or symbol properties
+ * on a Zod `.default()` object) are gracefully omitted instead of throwing `DataCloneError`.
+ * Falls back to cycle tracking only beyond `MAX_FAST_CLONE_DEPTH` so typical schema trees
+ * pay zero `WeakMap` allocation overhead.
+ */
+function cloneSchemaValue(value: unknown, depth = 0, seen?: WeakMap<object, unknown>): unknown {
+  if (value === null || typeof value !== 'object') return value;
+
+  if (seen !== undefined) {
+    const existing = seen.get(value);
+    if (existing !== undefined) return existing;
+  }
+  const activeSeen =
+    seen ?? (depth >= MAX_FAST_CLONE_DEPTH ? new WeakMap<object, unknown>() : undefined);
+
+  if (Array.isArray(value)) {
+    const len = value.length;
+    const out = new Array<unknown>(len);
+    if (activeSeen !== undefined) activeSeen.set(value, out);
+    for (let i = 0; i < len; i++) {
+      const el = value[i];
+      if (el !== null && typeof el === 'object') {
+        out[i] = cloneSchemaValue(el, depth + 1, activeSeen);
+      } else if (typeof el === 'function' || typeof el === 'symbol') {
+        out[i] = null;
+      } else {
+        out[i] = el;
+      }
+    }
+    return out;
+  }
+
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) {
+    if (value instanceof Date) return new Date(value.getTime());
+    if (value instanceof RegExp) return new RegExp(value.source, value.flags);
+    return value;
+  }
+
+  const out: Record<string, unknown> = {};
+  if (activeSeen !== undefined) activeSeen.set(value, out);
+  const record = value as Record<string, unknown>;
+  for (const key in record) {
+    if (!Object.hasOwn(record, key)) continue;
+    const prop = record[key];
+    if (typeof prop === 'function' || typeof prop === 'symbol') continue;
+    const cloned =
+      prop !== null && typeof prop === 'object'
+        ? cloneSchemaValue(prop, depth + 1, activeSeen)
+        : prop;
+    if (key === '__proto__') {
+      Object.defineProperty(out, key, {
+        value: cloned,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    } else {
+      out[key] = cloned;
+    }
+  }
+  return out;
+}
+
+/**
+ * Return an isolated, JSON-safe clone of a {@link McpToolDefinition}.
+ * Shallow-copies top-level metadata, `annotations`, and `agentTags`, and deep-clones
+ * `inputSchema` / `outputSchema` in pure JS without `structuredClone` overhead or
+ * `DataCloneError` on non-cloneable Zod `.default()` properties.
+ */
+export function cloneToolDefinition(def: McpToolDefinition): McpToolDefinition {
+  const cloned: McpToolDefinition = {
+    ...def,
+    inputSchema: cloneSchemaValue(def.inputSchema) as Record<string, unknown>,
+    annotations: { ...def.annotations },
+  };
+  if (def.outputSchema !== undefined) {
+    cloned.outputSchema = cloneSchemaValue(def.outputSchema) as Record<string, unknown>;
+  }
+  if (def.agentTags !== undefined) {
+    cloned.agentTags = [...def.agentTags];
+  }
+  return cloned;
+}
+
 /**
  * Lazily build and cache one tool's {@link McpToolDefinition} on `snapshot`, returning an
  * isolated deep clone so per-request mutations (for example Fastify `preSerialization`
@@ -264,5 +355,5 @@ export function getCachedToolDefinition(
     def = buildMcpToolDefinition(cap, { outputSchema: outputSchemas });
     cache.set(cap, def);
   }
-  return structuredClone(def);
+  return cloneToolDefinition(def);
 }
