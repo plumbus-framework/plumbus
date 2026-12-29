@@ -33,10 +33,17 @@ export {
   createRedisQueue,
   getAttemptedPublishCount,
   getConfirmedPublishedCount,
+  getRedisQueueTarget,
   isAmbiguousPublishError,
   QueueBatchPublishError,
 } from './queue.js';
-export type { EventQueue, PublishManyOptions, RedisClient, RedisQueueConfig } from './queue.js';
+export type {
+  EventQueue,
+  PublishManyOptions,
+  RedisClient,
+  RedisQueueConfig,
+  RedisQueueTarget,
+} from './queue.js';
 
 // ── Dispatcher ──
 export { createOutboxDispatcher } from './dispatcher.js';

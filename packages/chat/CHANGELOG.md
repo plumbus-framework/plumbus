@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+Query performance, concurrency, and fail-closed budget enforcement improvements. **Requires a database migration** to add three composite tenant indexes.
+
+### Changed
+
+- **SQL budget aggregation (`aggregate()`):** `aggregateForBudget` now pushes `SUM` / `COUNT` / `GROUP BY role` into `Repository.aggregate()` (returning at most 3 rows instead of hydrating every `ChatTurn` row) while always passing an explicit `tenantId` filter condition so tenant isolation holds even when `bypassTenantScope` is enabled. Repositories lacking `aggregate()` fall back to projected `findManyFields()` / `findMany()` with explicit tenant and session-based filtering. Per-user budget queries pass `tenantId` alongside `userId`, so custom session stores implementing `aggregateForBudget` must combine all supplied filter fields with AND semantics.
+- **Concurrent budget scopes & pre-turn DB overlap:** `evaluateBudgetPreflight` evaluates all configured budget scopes (`perSession`, `perUser` hourly, `perUser` daily, `perTenant` daily) concurrently via `Promise.all` with deterministic violation priority (`perSession` → `perUser` hourly → `perUser` daily → `perTenant` daily). `runChatTurn` overlaps independent read-only DB reads (budget preflight, history window / summarization turn list, and turn count, reusing `perSession` aggregate turns as `ordinal` when available) while keeping strict pipeline order (`budget → pre-turn guards → context resolution`) so paid context sources never execute on denied turns and always receive the authoritative turn `ordinal`.
+- **Fail-closed budget validation:** `evaluateBudgetPreflight` validates every requested scope's aggregate via Zod (rejecting `null`, `undefined`, `NaN`, negative, or malformed payloads) and `runChatTurn` tracks budget failures with a discriminated flag so falsy rejections (`undefined`, `0`) never bypass budget enforcement.
+- **Merged pending-action lookup & conditional expiry:** `checkLivePending` and `ChatConversationStore.inspectSession` merge the `confirming` and `pending` lookups into a single `in: { status: ['confirming', 'pending'] }` query and retire expired pending rows with bounded concurrency (`runWithConcurrency`). `dbChatSessionStore.countActivePendingActions` now uses conditional `updateWhere({ status: 'pending' })` instead of unconditional `update`, preventing concurrent `pending → confirming` claims from being overwritten as `expired`.
+- **O(N) context-budget trimming under the default token counter:** `trimContextToBudget` tracks character counts incrementally in O(N) time under the default token counter (avoiding O(N²) `join('\n')` reallocations across knowledge items), while preserving exact behavior for custom `setTokenCounter` implementations.
+- **Cached capability tool bindings with live schema-drift protection:** `bindChatCapabilityTools` caches compiled provider JSON schemas and binding hashes for deeply frozen `defineCapability` contracts while validating a live Zod schema snapshot on cache hits so in-place Zod schema mutations invalidate stale entries; dynamic/callable Zod schemas (`ZodDefault`, `ZodCatch`, `ZodEffects`, `ZodLazy`, `ZodPromise`, `ZodFunction`, and object shapes with non-plain prototypes or accessor descriptors) bypass the cache and compile fresh on every call; `POST /chat/:name/confirm` bypasses the binding cache to compute live hashes for confirmation schema-drift verification.
+- **Turn-pair persistence (`appendTurnPair`):** `ChatSessionStore` adds an optional `appendTurnPair` method (implemented by `dbChatSessionStore` and `createInMemoryChatSessionStore`) that persists user + assistant turns with one ordinal count on the fast path, sequential individual `ChatTurn.create` inserts (preserving per-row audit records and preventing orphan assistant rows or premature `lastTurnAt` updates on failure), bounded re-count retries on unique `(sessionId, ordinal)` conflicts during concurrent turns, and a single trailing `lastTurnAt` update. Spread/wrapped built-in stores that override `appendTurn` automatically delegate sequentially to their custom `appendTurn`.
+- **Behavioral guard post-turn fast path:** `behavioralPreGuard` continues to read fresh session state right before enforcing cooldowns; `behavioralPostGuard` skips redundant session/user behavioral state reads on normal no-trigger turns when no cooldown has expired, while still performing fresh reads whenever a trigger fires or an expired cooldown needs pruning.
+- **Fast surrogate-safe `truncateJson`:** `truncateJson` skips guaranteed-overflowing halving steps using integer math before calling `JSON.stringify` / `Buffer.byteLength`, preserving exact halving-sequence preview sizes while preventing split UTF-16 surrogate pairs.
+
+### Migration
+
+- **3 new composite indexes:** `chat_turn` gains `['tenantId', 'recordedAt']` and `['tenantId', 'userId', 'recordedAt']`, and `chat_session` gains `['tenantId', 'userId', 'lastTurnAt']`. Run:
+
+  ```bash
+  plumbus migrate generate && plumbus migrate apply
+  ```
+
+  **Large-table warning:** Drizzle generates non-concurrent `CREATE INDEX` statements that take a `SHARE` lock and block writes while building. For large production `chat_turn` / `chat_session` tables, create these indexes first with `CREATE INDEX CONCURRENTLY IF NOT EXISTS` or apply during a maintenance window. See [`docs/chat/confirmation-persistence.md`](../../docs/chat/confirmation-persistence.md#composite-tenant-indexes-migration).
+
 ## 0.3.5 — 2026-12-11
 
 Memory, timer, and query performance fixes. No database migration and no peer range changes.

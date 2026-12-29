@@ -295,7 +295,7 @@ export interface RedisClient {
   lrem(key: string, count: number, value: string): Promise<number>;
   lrange(key: string, start: number, stop: number): Promise<string[]>;
   llen?(key: string): Promise<number>;
-  zadd?(key: string, score: number, member: string): Promise<number>;
+  zadd?(key: string, score: number, member: string, options?: { nx?: boolean }): Promise<number>;
   zrangebyscore?(
     key: string,
     min: number,
@@ -303,9 +303,24 @@ export interface RedisClient {
     options?: { limit?: number },
   ): Promise<string[]>;
   zrem?(key: string, member: string): Promise<number>;
+  zscore?(key: string, member: string): Promise<number | string | null>;
   ping?(): Promise<string>;
   eval?(script: string, options: { keys: string[]; arguments: string[] }): Promise<unknown>;
   quit(): Promise<unknown>;
+}
+
+/** Metadata identifying the Redis client and pending list key backing a `createRedisQueue` instance. */
+export interface RedisQueueTarget {
+  readonly client: RedisClient;
+  readonly prefix: string;
+  readonly pendingKey: string;
+}
+
+const REDIS_QUEUE_TARGET = Symbol.for('plumbus.redisQueueTarget');
+
+/** Return the underlying Redis target when `queue` was created by `createRedisQueue()`. */
+export function getRedisQueueTarget(queue: EventQueue): RedisQueueTarget | undefined {
+  return (queue as EventQueue & { [REDIS_QUEUE_TARGET]?: RedisQueueTarget })[REDIS_QUEUE_TARGET];
 }
 
 export interface RedisQueueOptions extends Partial<RedisQueueConfig> {
@@ -570,9 +585,8 @@ export function createRedisQueue(client: RedisClient, config?: RedisQueueOptions
 
   const MAX_LPUSH_BATCH = 500;
 
-  return {
+  const queue: EventQueue = {
     durable: true,
-
     async publish(envelope) {
       if (closed) throw new DataInternalError('Queue is closed');
       await client.lpush(queueKey, JSON.stringify(envelope));
@@ -637,4 +651,9 @@ export function createRedisQueue(client: RedisClient, config?: RedisQueueOptions
       return closePromise;
     },
   };
+  Object.defineProperty(queue, REDIS_QUEUE_TARGET, {
+    value: Object.freeze<RedisQueueTarget>({ client, prefix, pendingKey: queueKey }),
+    enumerable: false,
+  });
+  return queue;
 }
