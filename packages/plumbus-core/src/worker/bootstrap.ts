@@ -218,6 +218,14 @@ export interface WorkerPoolConfig {
   scheduleMaxCatchUp?: number;
   /** Flow execution poll interval ms (default: 1000) */
   flowPollIntervalMs?: number;
+  /**
+   * Minimum interval in milliseconds between crash-recovery dead-letter sweeps
+   * in the flow runner loop (`sweepFailedFlows`). `failFlow()` already writes
+   * dead-letter rows inline; sweeping is a periodic crash-recovery safety net.
+   * Runs on the first poll cycle and at most once per interval thereafter.
+   * Default: 60,000.
+   */
+  deadLetterSweepIntervalMs?: number;
   /** Whether to start the outbox dispatcher (default: true) */
   enableDispatcher?: boolean;
   /** Whether to start the event worker (default: true) */
@@ -279,6 +287,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
     outboxPollIntervalMs = 1000,
     schedulerPollIntervalMs = 60_000,
     flowPollIntervalMs: flowPollIntervalMsConfig = 1000,
+    deadLetterSweepIntervalMs: deadLetterSweepIntervalMsConfig = 60_000,
     enableDispatcher = true,
     enableEventWorker = true,
     enableScheduler = poolConfig.config.workers?.enableScheduler ?? true,
@@ -291,6 +300,9 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
   const flowPollIntervalMs = poolConfig.queuesDurable
     ? Math.max(flowPollIntervalMsConfig, 30_000)
     : flowPollIntervalMsConfig;
+  const deadLetterSweepIntervalMs = Number.isFinite(deadLetterSweepIntervalMsConfig)
+    ? Math.max(0, deadLetterSweepIntervalMsConfig)
+    : 60_000;
   const rawFlowConcurrency =
     poolConfig.flowConcurrency ??
     poolConfig.config.workers?.flowConcurrency ??
@@ -444,6 +456,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
   const flowClaimBatchSize = poolConfig.flowClaimBatchSize ?? 50;
   let flowRunnerTimer: ReturnType<typeof setInterval> | null = null;
   let flowClaimInProgress = false;
+  let lastDeadLetterSweepAt = -Infinity;
   let activeFlowExecutions = 0;
   const flowSlotWaiters: Array<(granted: boolean) => void> = [];
   const inFlightFlowCycles = new Set<Promise<void>>();
@@ -504,7 +517,15 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
         let claimed: Awaited<ReturnType<typeof flowEngine.claimNext>>;
         let slotsAfterSweep = 0;
         try {
-          await sweepFailedFlows(db);
+          if (Date.now() - lastDeadLetterSweepAt >= deadLetterSweepIntervalMs) {
+            const swept = await sweepFailedFlows(db);
+            // Only throttle once a sweep returns fewer than a full batch (100 rows),
+            // so existing failed-flow backlogs drain at full poll speed instead of
+            // 100 rows per deadLetterSweepIntervalMs.
+            if (swept < 100) {
+              lastDeadLetterSweepAt = Date.now();
+            }
+          }
           if (stopping) return;
           slotsAfterSweep = Math.max(0, flowConcurrency - activeFlowExecutions);
           const claimLimit = Math.min(flowClaimBatchSize, slotsAfterSweep);
@@ -857,6 +878,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
 
       running = true;
       stopping = false;
+      lastDeadLetterSweepAt = -Infinity;
       jobRecoveryAbort = new AbortController();
       flowEngine.resumeClaims();
       if (poolConfig.capabilities?.getAll().some((capability) => capability.kind === 'job')) {

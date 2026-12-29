@@ -1154,6 +1154,7 @@ describe('Worker Bootstrap', () => {
           db: sweepDb as any,
           enableFlowRunner: true,
           flowPollIntervalMs: 15,
+          deadLetterSweepIntervalMs: 0,
           flowConcurrency: 3,
         }),
       );
@@ -1516,6 +1517,186 @@ describe('Worker Bootstrap', () => {
       expect(peakActive).toBe(1);
 
       await pool.stop();
+    });
+  });
+
+  describe('dead-letter sweep throttling', () => {
+    it('sweeps on the first flow poll tick and throttles subsequent ticks by default (60s)', async () => {
+      const db = makeDb();
+      const pool = createWorkerPool(
+        makePoolConfig({
+          db,
+          enableDispatcher: false,
+          enableEventWorker: false,
+          enableScheduler: false,
+          enableFlowRunner: true,
+          flowPollIntervalMs: 10,
+        }),
+      );
+
+      await pool.start();
+      await vi.waitFor(() =>
+        expect(mockFlowEngine.claimNext.mock.calls.length).toBeGreaterThanOrEqual(5),
+      );
+      await pool.stop();
+
+      // claimNext ran multiple times, while sweepFailedFlows (db.select) ran only once on tick #1
+      expect(mockFlowEngine.claimNext.mock.calls.length).toBeGreaterThanOrEqual(5);
+      expect(db.select).toHaveBeenCalledTimes(1);
+    });
+
+    it('sweeps again after deadLetterSweepIntervalMs elapses and supports 0 for every-tick sweeping', async () => {
+      const db = makeDb();
+      const pool = createWorkerPool(
+        makePoolConfig({
+          db,
+          enableDispatcher: false,
+          enableEventWorker: false,
+          enableScheduler: false,
+          enableFlowRunner: true,
+          flowPollIntervalMs: 10,
+          deadLetterSweepIntervalMs: 35,
+        }),
+      );
+
+      await pool.start();
+      await vi.waitFor(() => expect(db.select.mock.calls.length).toBeGreaterThanOrEqual(2));
+      await pool.stop();
+
+      const claims = mockFlowEngine.claimNext.mock.calls.length;
+      const sweeps = db.select.mock.calls.length;
+      expect(sweeps).toBeGreaterThanOrEqual(2);
+      expect(sweeps).toBeLessThan(claims);
+
+      // Restarting resets the throttle so tick #1 of the new run sweeps immediately
+      db.select.mockClear();
+      await pool.start();
+      await vi.waitFor(() => expect(db.select).toHaveBeenCalledTimes(1));
+      await pool.stop();
+
+      // deadLetterSweepIntervalMs: 0 sweeps on every cycle
+      mockFlowEngine.claimNext.mockClear();
+      const everyTickDb = makeDb();
+      const everyTickPool = createWorkerPool(
+        makePoolConfig({
+          db: everyTickDb,
+          enableDispatcher: false,
+          enableEventWorker: false,
+          enableScheduler: false,
+          enableFlowRunner: true,
+          flowPollIntervalMs: 10,
+          deadLetterSweepIntervalMs: 0,
+        }),
+      );
+      await everyTickPool.start();
+      await vi.waitFor(() =>
+        expect(everyTickDb.select.mock.calls.length).toBeGreaterThanOrEqual(3),
+      );
+      await everyTickPool.stop();
+      expect(everyTickDb.select.mock.calls.length).toBeGreaterThanOrEqual(3);
+    });
+
+    it('retries sweep on the next tick when a transient sweep error occurs', async () => {
+      let attempt = 0;
+      const db = {
+        execute: vi.fn(async () => undefined),
+        select: vi.fn(() => {
+          attempt++;
+          if (attempt === 1) {
+            throw new Error('transient db glitch');
+          }
+          return emptyQuery();
+        }),
+      };
+      const logger: LoggerService = {
+        debug: vi.fn(),
+        info: vi.fn(),
+        warn: vi.fn(),
+        error: vi.fn(),
+      };
+      const pool = createWorkerPool(
+        makePoolConfig({
+          db: db as any,
+          logger,
+          enableDispatcher: false,
+          enableEventWorker: false,
+          enableScheduler: false,
+          enableFlowRunner: true,
+          flowPollIntervalMs: 10,
+          deadLetterSweepIntervalMs: 60_000,
+        }),
+      );
+
+      await pool.start();
+      await vi.waitFor(() => expect(db.select.mock.calls.length).toBeGreaterThanOrEqual(2));
+      await vi.waitFor(() =>
+        expect(mockFlowEngine.claimNext.mock.calls.length).toBeGreaterThanOrEqual(3),
+      );
+      await pool.stop();
+
+      // Attempt 1 failed, attempt 2 succeeded and then throttled subsequent ticks
+      expect(db.select).toHaveBeenCalledTimes(2);
+    });
+
+    it('continues draining on consecutive cycles when a sweep returns a full 100-row batch, then throttles once drained', async () => {
+      let sweepNum = 0;
+      const makeRow = (i: number) => ({
+        id: `exec-${i}`,
+        flowName: 'f',
+        input: {},
+        state: {},
+        stepHistory: [],
+        lastError: 'err',
+        retryCount: 3,
+        actor: 'u',
+        tenantId: 't',
+        correlationId: 'c',
+        triggerEventId: null,
+        createdAt: new Date(),
+        completedAt: new Date(),
+      });
+      const db = {
+        execute: vi.fn(async () => undefined),
+        select: vi.fn(() => ({
+          from: () => ({
+            where: () => ({
+              limit: async () => {
+                sweepNum += 1;
+                // Cycle 1 returns a full batch of 100 -> must NOT throttle cycle 2.
+                // Cycle 2 returns 2 (< 100) -> backlog drained, must throttle cycle 3+.
+                if (sweepNum === 1) return Array.from({ length: 100 }, (_, i) => makeRow(i));
+                if (sweepNum === 2) return [makeRow(100), makeRow(101)];
+                return [];
+              },
+            }),
+          }),
+        })),
+        insert: vi.fn(() => ({
+          values: () => ({
+            onConflictDoNothing: async () => undefined,
+          }),
+        })),
+      };
+      const pool = createWorkerPool(
+        makePoolConfig({
+          db: db as any,
+          enableDispatcher: false,
+          enableEventWorker: false,
+          enableScheduler: false,
+          enableFlowRunner: true,
+          flowPollIntervalMs: 10,
+          deadLetterSweepIntervalMs: 60_000,
+        }),
+      );
+
+      await pool.start();
+      await vi.waitFor(() =>
+        expect(mockFlowEngine.claimNext.mock.calls.length).toBeGreaterThanOrEqual(5),
+      );
+      await pool.stop();
+
+      // Full batch on cycle 1 immediately swept cycle 2; partial batch on cycle 2 engaged the 60s throttle
+      expect(db.select).toHaveBeenCalledTimes(2);
     });
   });
 });
