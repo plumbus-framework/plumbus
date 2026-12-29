@@ -22,6 +22,7 @@ import type { ChatDefinition } from '../types/chat.js';
 import type { ChatSourceRef } from '../types/context.js';
 import type { ChatEvent } from '../types/event.js';
 import type { GuardState } from '../types/policy.js';
+import type { ChatTurnRow } from '../types/session.js';
 import type { ChatNestedAiCall, ToolExecutionRecord } from '../types/tool.js';
 import {
   type BoundChatTool,
@@ -131,6 +132,21 @@ function toolAiOverrideCompatibilityFailure(
     };
   }
   return undefined;
+}
+
+async function persistTurnPair(
+  sessionStore: ChatSessionStore,
+  ctx: ExecutionContext,
+  userTurn: Omit<ChatTurnRow, 'id'>,
+  assistantTurn: Omit<ChatTurnRow, 'id'>,
+  opts: { persistContent: boolean },
+): Promise<void> {
+  if (typeof sessionStore.appendTurnPair === 'function') {
+    await sessionStore.appendTurnPair(ctx, userTurn, assistantTurn, opts);
+    return;
+  }
+  await sessionStore.appendTurn(ctx, userTurn, opts);
+  await sessionStore.appendTurn(ctx, assistantTurn, opts);
 }
 
 export async function* runChatTurn(
@@ -313,6 +329,7 @@ export async function* runChatTurn(
         resolvedSources: new Set<string>(),
         clientHistory: saveToDb ? undefined : (args.clientHistory ?? []),
         saveToDb,
+        session: saveToDb ? session : undefined,
         sessionStore: opts?.sessionStore,
         budgetActionsPerSession: chat.budget?.actions?.perSession,
       };
@@ -874,7 +891,8 @@ export async function* runChatTurn(
           : `Per-turn cost cap exceeded (${perTurnBudget?.costUsd})`;
         guardState.lastBudgetOrGuardSignal = 'budget';
         if (saveToDb) {
-          await sessionStore.appendTurn(
+          await persistTurnPair(
+            sessionStore,
             ctx,
             {
               sessionId: args.sessionId,
@@ -891,10 +909,6 @@ export async function* runChatTurn(
               recordedAt: ctx.time.now(),
               userId: session.userId,
             },
-            { persistContent: persistence !== 'client' },
-          );
-          await sessionStore.appendTurn(
-            ctx,
             {
               sessionId: args.sessionId,
               ordinal: 0,
@@ -1141,7 +1155,8 @@ export async function* runChatTurn(
       // service's AICostContext (independent of this code path). Behavioral
       // state lives in clientHistory which the client re-sends each turn.
       if (saveToDb && !proposalCommitted) {
-        await sessionStore.appendTurn(
+        await persistTurnPair(
+          sessionStore,
           ctx,
           {
             sessionId: args.sessionId,
@@ -1158,11 +1173,6 @@ export async function* runChatTurn(
             recordedAt: ctx.time.now(),
             userId: session.userId,
           },
-          { persistContent: persistence !== 'client' },
-        );
-
-        await sessionStore.appendTurn(
-          ctx,
           {
             sessionId: args.sessionId,
             ordinal: 0,

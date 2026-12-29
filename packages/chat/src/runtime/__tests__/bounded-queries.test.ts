@@ -139,4 +139,45 @@ describe('chat bounded DB queries', () => {
     expect(findManySpy).toHaveBeenCalledWith({ sessionId: 's1', status: 'pending' });
     expect(findManySpy).not.toHaveBeenCalledWith({ sessionId: 's1' });
   });
+
+  it('persists user + assistant turns via appendTurnPair and falls back when custom store omits it', async () => {
+    const ctx = createTestContext({
+      auth: { userId: 'u1', roles: ['user'], scopes: [], provider: 'test' },
+    });
+    ctx.ai.streamGenerate = () =>
+      (async function* () {
+        yield {
+          type: 'done' as const,
+          data: { answer: 'batched answer', inScope: true, refusalReason: null },
+          usage: { inputTokens: 2, outputTokens: 3, totalTokens: 5 },
+          model: 'm',
+          provider: 'p',
+          cost: 0,
+        };
+      })();
+
+    const chat = defineChat({ name: 'help', access: { roles: ['user'] } });
+    const inner = createInMemoryChatSessionStore();
+    const { appendTurnPair: _omitted, ...legacyStore } = inner;
+    const appendTurnSpy = vi.spyOn(legacyStore, 'appendTurn');
+
+    const events = [];
+    for await (const evt of runChatTurn(
+      ctx,
+      {
+        chatDefinition: chat,
+        sessionId: '33333333-3333-4333-8333-333333333333',
+        userMessage: 'hello',
+        audience: 'user',
+        locale: 'en',
+      },
+      { sessionStore: legacyStore },
+    )) {
+      events.push(evt);
+    }
+
+    expect(events.some((e) => e.type === 'turn.completed')).toBe(true);
+    expect(appendTurnSpy).toHaveBeenCalledTimes(2);
+    expect(inner.__turns.map((t) => t.ordinal)).toEqual([0, 1]);
+  });
 });

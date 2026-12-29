@@ -125,6 +125,55 @@ export async function appendTurn(
   return row;
 }
 
+/**
+ * Append a user + assistant turn pair with a single ordinal count, batched insert
+ * (`createMany` when available, else parallel `create`), and a single `lastTurnAt` update.
+ */
+export async function appendTurnPair(
+  ctx: ExecutionContext,
+  userTurn: Omit<ChatTurnRow, 'id'>,
+  assistantTurn: Omit<ChatTurnRow, 'id'>,
+  opts: { persistContent: boolean },
+): Promise<[ChatTurnRow, ChatTurnRow]> {
+  const { sessions, turns } = repos(ctx);
+  const sessionId = userTurn.sessionId;
+  const baseOrdinal =
+    typeof turns.count === 'function'
+      ? await turns.count({ sessionId })
+      : (await turns.findMany({ sessionId })).length;
+
+  const userRow: Omit<ChatTurnRow, 'id'> = {
+    ...userTurn,
+    ordinal: baseOrdinal,
+    content: opts.persistContent ? userTurn.content : '',
+  };
+  const assistantRow: Omit<ChatTurnRow, 'id'> = {
+    ...assistantTurn,
+    ordinal: baseOrdinal + 1,
+    content: opts.persistContent ? assistantTurn.content : '',
+  };
+  const lastTurnAt = assistantTurn.recordedAt;
+
+  if (typeof turns.createMany === 'function') {
+    const [rows] = await Promise.all([
+      turns.createMany([userRow, assistantRow]),
+      sessions.update(sessionId, { lastTurnAt }),
+    ]);
+    const [first, second] = rows;
+    if (!first || !second) {
+      throw new Error('chat.append_turn_pair_incomplete');
+    }
+    return [first, second];
+  }
+
+  const [first, second] = await Promise.all([
+    turns.create(userRow),
+    turns.create(assistantRow),
+    sessions.update(sessionId, { lastTurnAt }),
+  ]);
+  return [first, second];
+}
+
 const BUDGET_TURN_FIELDS = [
   'sessionId',
   'role',

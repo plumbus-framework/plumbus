@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import type { AITool, CapabilityContract, ExecutionContext } from '@plumbus/core';
 import { zodToProviderJsonSchema } from '@plumbus/core/sdk';
 import type { z } from '@plumbus/core/zod';
+import { deepFreeze } from '../internal/deep-freeze.js';
 import { capabilityInputSchemaHashV2 } from '../policy/action-schema-hash.js';
 import { isConfirmCapability } from './tool-effects.js';
 
@@ -115,6 +116,85 @@ function computeBindingHash(parts: {
   return `tb1:${body}`;
 }
 
+const capabilityBindingCache = new WeakMap<
+  CapabilityContract<any, any>,
+  Map<string, BoundChatTool>
+>();
+
+/**
+ * Only cache deeply frozen contracts (e.g. from `defineCapability`). Unfrozen
+ * test stubs may be mutated between calls and must always be compiled fresh.
+ */
+function isCacheableCapability(cap: CapabilityContract<any, any>): boolean {
+  if (!Object.isFrozen(cap)) return false;
+  const e = cap.effects;
+  if (!e || !Object.isFrozen(e)) return false;
+  if (!Object.isFrozen(e.data) || !Object.isFrozen(e.events) || !Object.isFrozen(e.external)) {
+    return false;
+  }
+  if (e.flows !== undefined && !Object.isFrozen(e.flows)) return false;
+  if (e.capabilities !== undefined && !Object.isFrozen(e.capabilities)) return false;
+  return true;
+}
+
+function compileCapabilityBinding(
+  cap: CapabilityContract<any, any>,
+  targetName: string,
+  toolName: string,
+  freezeEntry: boolean,
+): BoundChatTool {
+  const { schema } = zodToProviderJsonSchema(cap.input, { promptName: toolName });
+  const inputSchemaHash = capabilityInputSchemaHashV2(schema);
+  const mode: BoundToolMode = isConfirmCapability(cap) ? 'confirm' : 'auto';
+  const targetVersion = cap.version ?? inputSchemaHash;
+  const tool: AITool = {
+    name: toolName,
+    description: cap.description ?? toolName,
+    parameters: schema,
+  };
+  const annotations = buildAnnotations(cap, mode);
+  const entry: BoundChatTool = {
+    tool: freezeEntry ? deepFreeze(tool) : tool,
+    kind: 'capability',
+    mode,
+    targetName,
+    targetVersion,
+    annotations: freezeEntry ? Object.freeze(annotations) : annotations,
+    inputSchemaHash,
+    toolBindingHash: computeBindingHash({
+      kind: 'capability',
+      targetName,
+      targetVersion,
+      mode,
+      inputSchemaHash,
+    }),
+    capability: cap,
+  };
+  return freezeEntry ? Object.freeze(entry) : entry;
+}
+
+function getOrCompileCapabilityBinding(
+  cap: CapabilityContract<any, any>,
+  targetName: string,
+  toolName: string,
+): BoundChatTool {
+  if (!isCacheableCapability(cap)) {
+    return compileCapabilityBinding(cap, targetName, toolName, false);
+  }
+  let byTarget = capabilityBindingCache.get(cap);
+  if (!byTarget) {
+    byTarget = new Map();
+    capabilityBindingCache.set(cap, byTarget);
+  }
+  const cacheKey = `${targetName}\0${toolName}`;
+  let entry = byTarget.get(cacheKey);
+  if (!entry) {
+    entry = compileCapabilityBinding(cap, targetName, toolName, true);
+    byTarget.set(cacheKey, entry);
+  }
+  return entry;
+}
+
 /**
  * Resolve configured capability names to bound provider tools. Confirm-mode tools
  * are included in the returned list (so Stage 4 can present + execute them); the
@@ -170,32 +250,7 @@ export function bindChatCapabilityTools(
       );
     }
     toolNames.add(toolName);
-    const { schema } = zodToProviderJsonSchema(cap.input, { promptName: toolName });
-    const inputSchemaHash = capabilityInputSchemaHashV2(schema);
-    const mode: BoundToolMode = isConfirmCapability(cap) ? 'confirm' : 'auto';
-    const targetVersion = cap.version ?? inputSchemaHash;
-    const tool: AITool = {
-      name: toolName,
-      description: cap.description ?? toolName,
-      parameters: schema,
-    };
-    bound.push({
-      tool,
-      kind: 'capability',
-      mode,
-      targetName: name,
-      targetVersion,
-      annotations: buildAnnotations(cap, mode),
-      inputSchemaHash,
-      toolBindingHash: computeBindingHash({
-        kind: 'capability',
-        targetName: name,
-        targetVersion,
-        mode,
-        inputSchemaHash,
-      }),
-      capability: cap,
-    });
+    bound.push(getOrCompileCapabilityBinding(cap, name, toolName));
   }
   return bound;
 }
@@ -221,20 +276,13 @@ export async function resolveToolBinding(
   if (!cap) {
     return { ok: false, code: 'chat.tool_unknown_capability' };
   }
-  const { schema } = zodToProviderJsonSchema(cap.input, { promptName: targetName });
-  const inputSchemaHash = capabilityInputSchemaHashV2(schema);
-  const mode: BoundToolMode = isConfirmCapability(cap) ? 'confirm' : 'auto';
-  const targetVersion = cap.version ?? inputSchemaHash;
+  const canonical = isCanonicalConfiguredName(targetName);
+  const toolName = canonical ? cap.name : targetName;
+  const bound = getOrCompileCapabilityBinding(cap, targetName, toolName);
   return {
     ok: true,
-    inputSchemaHash,
-    toolBindingHash: computeBindingHash({
-      kind: 'capability',
-      targetName,
-      targetVersion,
-      mode,
-      inputSchemaHash,
-    }),
+    inputSchemaHash: bound.inputSchemaHash,
+    toolBindingHash: bound.toolBindingHash,
   };
 }
 

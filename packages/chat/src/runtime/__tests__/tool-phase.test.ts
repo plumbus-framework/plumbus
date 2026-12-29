@@ -10,7 +10,7 @@ import type {
 } from '@plumbus/core';
 import { createTestContext } from '@plumbus/core/testing';
 import { bindChatCapabilityTools } from '../bind-tools.js';
-import { runToolPhase } from '../tool-phase.js';
+import { runToolPhase, truncateJson } from '../tool-phase.js';
 import type { ChatEvent } from '../../types/event.js';
 
 function ctxWithCaps(
@@ -586,6 +586,52 @@ describe('runToolPhase', () => {
       const toolNames = (tools as Array<{ name: string }>).map((t) => t.name);
       expect(toolNames).toContain('readAuto');
       expect(toolNames).toContain('writeConfirm');
+    }
+  });
+});
+
+describe('truncateJson', () => {
+  it('returns the serialized payload untouched when within maxBytes', () => {
+    const out = truncateJson({ ok: true, value: 'short' }, 1024);
+    expect(JSON.parse(out)).toEqual({ ok: true, value: 'short' });
+  });
+
+  it('truncates a 1 MB payload to valid JSON <= 8 KB with truncated envelope', () => {
+    const payload = {
+      rows: Array.from({ length: 4500 }, (_, i) => ({
+        id: `ord_${i}`,
+        note: `Order "quoted" detail #${i} ${'x'.repeat(120)}`,
+      })),
+    };
+    const out = truncateJson(payload, 8192);
+    expect(Buffer.byteLength(out, 'utf8')).toBeLessThanOrEqual(8192);
+    const parsed = JSON.parse(out) as { truncated: boolean; preview: string };
+    expect(parsed.truncated).toBe(true);
+    expect(parsed.preview.length).toBeGreaterThan(0);
+    expect(parsed.preview.isWellFormed()).toBe(true);
+  });
+
+  it('never splits UTF-16 surrogate pairs when multi-byte emojis sit on truncation boundaries', () => {
+    const emojiPayload = {
+      text: '🎉'.repeat(5000),
+      zwj: '👨‍👩‍👧‍👦'.repeat(500),
+    };
+    // Sweep odd and even byte budgets to hit every possible surrogate alignment
+    for (const maxBytes of [32, 33, 34, 35, 36, 37, 40, 64, 127, 128, 129, 255, 513, 8192]) {
+      const out = truncateJson(emojiPayload, maxBytes);
+      expect(Buffer.byteLength(out, 'utf8')).toBeLessThanOrEqual(Math.max(maxBytes, 18));
+      const parsed = JSON.parse(out) as { truncated: boolean; preview?: string };
+      expect(parsed.truncated).toBe(true);
+      if (parsed.preview !== undefined) {
+        expect(parsed.preview.isWellFormed()).toBe(true);
+      }
+    }
+  });
+
+  it('handles tiny and zero budgets cleanly without throwing', () => {
+    for (const maxBytes of [0, 10, 18, 30, 31]) {
+      const out = truncateJson({ large: 'a'.repeat(500) }, maxBytes);
+      expect(JSON.parse(out)).toEqual({ truncated: true });
     }
   });
 });

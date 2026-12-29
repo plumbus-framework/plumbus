@@ -153,20 +153,34 @@ export type ToolPhaseResult =
       cost: number;
     };
 
+const TRUNCATED_ENVELOPE_OVERHEAD = byteLength('{"truncated":true,"preview":""}');
+
 function byteLength(value: string): number {
   return Buffer.byteLength(value, 'utf8');
 }
 
+/** Slice a string up to `end` UTF-16 code units without splitting a surrogate pair. */
+function surrogateSafeSlice(value: string, end: number): string {
+  let limit = Math.min(value.length, Math.max(0, end));
+  if (limit > 0 && limit < value.length) {
+    const code = value.charCodeAt(limit - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      limit -= 1;
+    }
+  }
+  return value.slice(0, limit);
+}
+
 /** Bounded JSON string; always valid JSON (never raw slice + suffix). */
-function truncateJson(value: unknown, maxBytes: number): string {
+export function truncateJson(value: unknown, maxBytes: number): string {
   const json = safeJsonStringify(value);
   if (byteLength(json) <= maxBytes) return json;
 
-  let preview = json;
+  let preview = surrogateSafeSlice(json, maxBytes - TRUNCATED_ENVELOPE_OVERHEAD);
   while (preview.length > 0) {
     const candidate = safeJsonStringify({ truncated: true, preview });
     if (byteLength(candidate) <= maxBytes) return candidate;
-    preview = preview.slice(0, Math.floor(preview.length / 2));
+    preview = surrogateSafeSlice(preview, Math.floor(preview.length / 2));
   }
 
   return safeJsonStringify({ truncated: true });

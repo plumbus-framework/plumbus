@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { z } from '@plumbus/core/zod';
-import type { CapabilityContract, ExecutionContext } from '@plumbus/core';
+import { type CapabilityContract, defineCapability, type ExecutionContext } from '@plumbus/core';
 import { zodToProviderJsonSchema } from '@plumbus/core';
 import { createTestContext } from '@plumbus/core/testing';
 import { capabilityInputSchemaHashV2 } from '../../policy/action-schema-hash.js';
@@ -175,5 +175,87 @@ describe('bindChatCapabilityTools', () => {
     const bound = bindChatCapabilityTools(ctx, ['capA', 'capB', 'capC'], { maxTools: 2 });
     expect(bound).toHaveLength(2);
     expect(bound.map((b) => b.tool.name)).toEqual(['capA', 'capB']);
+  });
+
+  describe('binding cache safety', () => {
+    it('reuses frozen cached bindings for defineCapability contracts across bind and resolveToolBinding', async () => {
+      const cap = defineCapability({
+        name: 'lookupOrder',
+        kind: 'query',
+        domain: 'commerce',
+        description: 'Look up an order',
+        input: z.object({ orderId: z.string().uuid() }),
+        output: z.object({ ok: z.boolean() }),
+        effects: { data: [], events: [], external: [], ai: false },
+        access: { roles: ['user'] },
+        handler: async () => ({ ok: true }),
+      });
+      const ctx = createTestContext({ capabilities: [cap] });
+
+      const [first] = bindChatCapabilityTools(ctx, ['commerce.lookupOrder'], { maxTools: 32 });
+      const [second] = bindChatCapabilityTools(ctx, ['commerce.lookupOrder'], { maxTools: 32 });
+      expect(first).toBeDefined();
+      expect(second).toBe(first);
+      expect(Object.isFrozen(first)).toBe(true);
+      expect(Object.isFrozen(first?.tool)).toBe(true);
+      expect(Object.isFrozen(first?.annotations)).toBe(true);
+
+      const resolved = await resolveToolBinding(ctx, 'capability', 'commerce.lookupOrder');
+      expect(resolved).toEqual({
+        ok: true,
+        inputSchemaHash: first?.inputSchemaHash,
+        toolBindingHash: first?.toolBindingHash,
+      });
+    });
+
+    it('never serves stale hashes or schemas when an unfrozen capability is mutated in tests', async () => {
+      const mutableCap = makeCap('mutableCap', {
+        domain: 'test',
+        description: 'Initial description',
+        input: z.object({ a: z.string() }),
+      });
+      const ctx = ctxWithCaps([mutableCap]);
+
+      const [before] = bindChatCapabilityTools(ctx, ['mutableCap'], { maxTools: 32 });
+      const resolvedBefore = await resolveToolBinding(ctx, 'capability', 'mutableCap');
+
+      // Mutate schema, description, version, and effects in-place on the same object reference
+      (mutableCap as { input: unknown }).input = z.object({ a: z.string(), b: z.number() });
+      (mutableCap as { description?: string }).description = 'Updated description';
+      (mutableCap as { version?: string }).version = '2.0.0';
+      mutableCap.effects.data.push('Order');
+
+      const [after] = bindChatCapabilityTools(ctx, ['mutableCap'], { maxTools: 32 });
+      const resolvedAfter = await resolveToolBinding(ctx, 'capability', 'mutableCap');
+
+      expect(after?.tool.description).toBe('Updated description');
+      expect(after?.mode).toBe('confirm');
+      expect(after?.targetVersion).toBe('2.0.0');
+      expect(after?.inputSchemaHash).not.toBe(before?.inputSchemaHash);
+      expect(after?.toolBindingHash).not.toBe(before?.toolBindingHash);
+      expect(resolvedBefore).toEqual({
+        ok: true,
+        inputSchemaHash: before?.inputSchemaHash,
+        toolBindingHash: before?.toolBindingHash,
+      });
+      expect(resolvedAfter).toEqual({
+        ok: true,
+        inputSchemaHash: after?.inputSchemaHash,
+        toolBindingHash: after?.toolBindingHash,
+      });
+    });
+
+    it('does not cache shallowly frozen contracts whose effects arrays remain mutable', () => {
+      const shallowCap = Object.freeze(makeCap('shallowCap'));
+      const ctx = ctxWithCaps([shallowCap]);
+
+      const [before] = bindChatCapabilityTools(ctx, ['shallowCap'], { maxTools: 32 });
+      expect(before?.mode).toBe('auto');
+
+      shallowCap.effects.data.push('MutatedEntity');
+      const [after] = bindChatCapabilityTools(ctx, ['shallowCap'], { maxTools: 32 });
+      expect(after?.mode).toBe('confirm');
+      expect(after?.toolBindingHash).not.toBe(before?.toolBindingHash);
+    });
   });
 });

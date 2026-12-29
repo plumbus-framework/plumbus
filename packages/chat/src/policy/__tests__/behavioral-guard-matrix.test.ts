@@ -1,8 +1,16 @@
-import { describe, expect, it, vi } from 'vitest';
-import { createTestContext } from '@plumbus/core/testing';
-import { behavioralPostGuard, behavioralPreGuard } from '../behavioral-guard.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createTestContext, mockAI } from '@plumbus/core/testing';
+import { defineChat } from '../../define/defineChat.js';
+import { runChatTurn } from '../../runtime/run-turn.js';
+import { createInMemoryChatSessionStore } from '../../session/in-memory-session-store.js';
 import * as sessionService from '../../session/service.js';
+import type { GuardState } from '../../types/policy.js';
 import type { ChatSessionRow } from '../../types/session.js';
+import { behavioralPostGuard, behavioralPreGuard } from '../behavioral-guard.js';
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 describe('C8 behavioral cooldown matrix', () => {
   it('budget trigger records cooldown after post-guard', async () => {
@@ -243,5 +251,169 @@ describe('C8 behavioral cooldown matrix', () => {
     expect(saved['cooldown:budget:session:sess-1']).toBeUndefined();
 
     updateSpy.mockRestore();
+  });
+
+  it('skips redundant DB reads on normal no-trigger turns when session is attached', async () => {
+    const store = createInMemoryChatSessionStore();
+    const ctx = createTestContext();
+    const session = await store.createSession?.(ctx, {
+      chatName: 'help',
+      userId: 'user-1',
+      audience: 'user',
+      locale: 'en',
+    });
+    if (!session) throw new Error('expected session');
+    const loadSessionSpy = vi.spyOn(store, 'loadSession');
+    const loadMergedSpy = vi.spyOn(store, 'loadMergedUserBehavioralState');
+    const updateSpy = vi.spyOn(store, 'updateSessionBehavioralState');
+
+    const turnCtx = {
+      sessionId: session.id,
+      ordinal: 0,
+      userId: 'user-1',
+      audience: 'user',
+      locale: 'en',
+    };
+
+    // Session-scoped normal turn: 0 DB reads across pre + post
+    const sessionState: GuardState = {
+      ctx,
+      chatName: 'help',
+      policy: {
+        behavioral: {
+          cooldowns: [{ trigger: 'refusal', count: 2, durationSeconds: 60, scope: 'session' }],
+        },
+      },
+      saveToDb: true,
+      session,
+      sessionStore: store,
+      modelOutput: { inScope: true, answer: 'hello' },
+    };
+    expect((await behavioralPreGuard(turnCtx, sessionState)).decision).toBe('allow');
+    expect((await behavioralPostGuard(turnCtx, sessionState)).decision).toBe('allow');
+    expect(loadSessionSpy).not.toHaveBeenCalled();
+    expect(loadMergedSpy).not.toHaveBeenCalled();
+    expect(updateSpy).not.toHaveBeenCalled();
+
+    // User-scoped normal turn: 0 loadSession, 1 loadMergedUserBehavioralState in pre, 0 in post
+    const userState: GuardState = {
+      ctx,
+      chatName: 'help',
+      policy: {
+        behavioral: {
+          cooldowns: [{ trigger: 'refusal', count: 2, durationSeconds: 60, scope: 'user' }],
+        },
+      },
+      saveToDb: true,
+      session,
+      sessionStore: store,
+      modelOutput: { inScope: true, answer: 'hello' },
+    };
+    expect((await behavioralPreGuard(turnCtx, userState)).decision).toBe('allow');
+    expect((await behavioralPostGuard(turnCtx, userState)).decision).toBe('allow');
+    expect(loadSessionSpy).not.toHaveBeenCalled();
+    expect(loadMergedSpy).toHaveBeenCalledTimes(1);
+    expect(updateSpy).not.toHaveBeenCalled();
+  });
+
+  it('performs fresh reads and persists cooldown when a trigger fires in post-guard, then enforces on next turn', async () => {
+    const store = createInMemoryChatSessionStore();
+    const ctx = createTestContext({
+      auth: { userId: 'user-1', roles: ['user'], scopes: [], provider: 'test' },
+      ai: mockAI({
+        generate: {
+          inScope: false,
+          answer: '',
+          refusalReason: 'off_topic',
+          citedSources: [],
+          requestedAction: null,
+        },
+      }),
+    });
+    const chat = defineChat({
+      name: 'help',
+      access: {},
+      instructions: ['Be helpful'],
+      policy: {
+        behavioral: {
+          cooldowns: [{ trigger: 'refusal', count: 1, durationSeconds: 60, scope: 'user' }],
+        },
+      },
+    });
+    const sessionId = '22222222-2222-4222-8222-222222222222';
+    const loadSessionSpy = vi.spyOn(store, 'loadSession');
+    const updateSpy = vi.spyOn(store, 'updateSessionBehavioralState');
+
+    // Turn 1: refusal fires -> post-guard reads fresh and persists cooldown
+    const turn1Events = [];
+    for await (const evt of runChatTurn(
+      ctx,
+      { chatDefinition: chat, sessionId, userMessage: 'off topic', audience: 'user', locale: 'en' },
+      { sessionStore: store },
+    )) {
+      turn1Events.push(evt);
+    }
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+    expect(loadSessionSpy).toHaveBeenCalledTimes(1); // fresh read only in post-guard when trigger fired
+    const savedState = store.__sessions.get(sessionId)?.behavioralState ?? {};
+    expect(savedState['cooldown:refusal:user:user-1']).toBeDefined();
+
+    // Turn 2: pre-guard blocks with cooldown_active
+    const turn2Events = [];
+    for await (const evt of runChatTurn(
+      ctx,
+      { chatDefinition: chat, sessionId, userMessage: 'retry', audience: 'user', locale: 'en' },
+      { sessionStore: store },
+    )) {
+      turn2Events.push(evt);
+    }
+    expect(turn2Events).toContainEqual(
+      expect.objectContaining({ type: 'turn.failed', code: 'cooldown_active' }),
+    );
+  });
+
+  it('prunes expired cooldowns in post-guard when cooldown expires before or mid-turn', async () => {
+    const store = createInMemoryChatSessionStore();
+    const ctx = createTestContext();
+    const now = Date.now();
+    const session = await store.createSession?.(ctx, {
+      chatName: 'help',
+      userId: 'user-1',
+      audience: 'user',
+      locale: 'en',
+    });
+    if (!session) throw new Error('expected session');
+    // Cooldown expired right at pre-guard boundary (allowed by pre-guard, must be pruned by post-guard)
+    session.behavioralState = {
+      [`cooldown:refusal:session:${session.id}`]: { until: now - 10 },
+      [`refusal:session:${session.id}`]: { count: 0, windowStart: now - 5000 },
+    };
+
+    const turnCtx = {
+      sessionId: session.id,
+      ordinal: 1,
+      userId: 'user-1',
+      audience: 'user',
+      locale: 'en',
+    };
+    const state: GuardState = {
+      ctx,
+      chatName: 'help',
+      policy: {
+        behavioral: {
+          cooldowns: [{ trigger: 'refusal', count: 2, durationSeconds: 60, scope: 'session' }],
+        },
+      },
+      saveToDb: true,
+      session,
+      sessionStore: store,
+      modelOutput: { inScope: true, answer: 'back in scope' },
+    };
+
+    expect((await behavioralPreGuard(turnCtx, state)).decision).toBe('allow');
+    expect((await behavioralPostGuard(turnCtx, state)).decision).toBe('allow');
+
+    const stored = store.__sessions.get(session.id)?.behavioralState ?? {};
+    expect(stored[`cooldown:refusal:session:${session.id}`]).toBeUndefined();
   });
 });

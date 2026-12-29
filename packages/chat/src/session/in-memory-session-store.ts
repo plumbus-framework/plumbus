@@ -116,6 +116,31 @@ export function createInMemoryChatSessionStore(seed?: {
       return row;
     },
 
+    async appendTurnPair(
+      _ctx: ExecutionContext,
+      userTurn: Omit<ChatTurnRow, 'id'>,
+      assistantTurn: Omit<ChatTurnRow, 'id'>,
+      opts: { persistContent: boolean },
+    ): Promise<[ChatTurnRow, ChatTurnRow]> {
+      const baseOrdinal = turnsFor(userTurn.sessionId).length;
+      const uRow: ChatTurnRow = {
+        ...userTurn,
+        id: crypto.randomUUID(),
+        ordinal: baseOrdinal,
+        content: opts.persistContent ? userTurn.content : '',
+      };
+      const aRow: ChatTurnRow = {
+        ...assistantTurn,
+        id: crypto.randomUUID(),
+        ordinal: baseOrdinal + 1,
+        content: opts.persistContent ? assistantTurn.content : '',
+      };
+      turns.push(uRow, aRow);
+      const session = sessions.get(userTurn.sessionId);
+      if (session) session.lastTurnAt = assistantTurn.recordedAt;
+      return [uRow, aRow];
+    },
+
     async countTurns(_ctx: ExecutionContext, sessionId: string): Promise<number> {
       return turnsFor(sessionId).length;
     },

@@ -5,6 +5,7 @@ import type { ChatSessionRow, ChatTurnRow } from '../types/session.js';
 import {
   aggregateForBudget,
   appendTurn,
+  appendTurnPair,
   createSession,
   getOrCreateSession,
   loadMergedUserBehavioralState,
@@ -103,6 +104,18 @@ export interface ChatSessionStore {
     opts: { persistContent: boolean },
   ): Promise<ChatTurnRow>;
 
+  /**
+   * Optional batched variant for persisting a user + assistant turn pair in one
+   * round-trip budget. Stores that omit it automatically fall back to two
+   * `appendTurn` calls.
+   */
+  appendTurnPair?(
+    ctx: ExecutionContext,
+    userTurn: Omit<ChatTurnRow, 'id'>,
+    assistantTurn: Omit<ChatTurnRow, 'id'>,
+    opts: { persistContent: boolean },
+  ): Promise<[ChatTurnRow, ChatTurnRow]>;
+
   /** Number of turns stored for the session — drives the emitted turn ordinal. */
   countTurns(ctx: ExecutionContext, sessionId: string): Promise<number>;
 
@@ -189,6 +202,13 @@ export const dbChatSessionStore: ChatSessionStore = Object.freeze({
     turn: Omit<ChatTurnRow, 'id'>,
     opts: { persistContent: boolean },
   ) => appendTurn(ctx, turn, opts),
+
+  appendTurnPair: (
+    ctx: ExecutionContext,
+    userTurn: Omit<ChatTurnRow, 'id'>,
+    assistantTurn: Omit<ChatTurnRow, 'id'>,
+    opts: { persistContent: boolean },
+  ) => appendTurnPair(ctx, userTurn, assistantTurn, opts),
 
   updateSessionBehavioralState: (
     ctx: ExecutionContext,
