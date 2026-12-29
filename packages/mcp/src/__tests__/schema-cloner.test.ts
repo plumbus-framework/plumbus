@@ -1328,5 +1328,44 @@ describe('schema cloner: Round 6 isolation, cycles, toJSON nesting, and built-in
     expect(
       JSON.stringify(fieldDefault(cloneToolDefinition(makeDefinition(nonEnumDisabledDate)))),
     ).toBe('{"a":1}');
+
+    // (k) R18 regression: cyclic extra property (`n.self = n`) on a boxed primitive
+    //     with an enumerable one-shot `toJSON` getter must resolve the hidden ancestor
+    //     BEFORE inspecting `toJSON`, both directly and when returned from a parent `toJSON`
+    let cyclicBoxedReads = 0;
+    const cyclicBoxed = new Number(9) as number & { self?: unknown };
+    cyclicBoxed.self = cyclicBoxed;
+    Object.defineProperty(cyclicBoxed, 'toJSON', {
+      configurable: true,
+      enumerable: true,
+      get() {
+        cyclicBoxedReads += 1;
+        if (cyclicBoxedReads > 1) throw new Error('cyclic boxed read twice');
+        return undefined;
+      },
+    });
+    const clonedCyclicBoxed = fieldDefault(
+      cloneToolDefinition(makeDefinition({ n: cyclicBoxed })),
+    ) as { n: number & { self?: unknown } };
+    expect(cyclicBoxedReads).toBe(1);
+    expect(JSON.stringify(clonedCyclicBoxed)).toBe('{"n":9}');
+    expect(clonedCyclicBoxed.n.self).toBe(clonedCyclicBoxed.n);
+
+    const cyclicWrappedBoxed = new Number(9) as number & { self?: unknown };
+    cyclicWrappedBoxed.self = cyclicWrappedBoxed;
+    Object.defineProperty(cyclicWrappedBoxed, 'toJSON', {
+      configurable: true,
+      enumerable: true,
+      get() {
+        throw new Error('should not read toJSON on returned cyclic boxed primitive');
+      },
+    });
+    const clonedCyclicWrapped = fieldDefault(
+      cloneToolDefinition(
+        makeDefinition({ n: { raw: 'fallback', toJSON: () => cyclicWrappedBoxed } }),
+      ),
+    ) as { n: number & { self?: unknown } };
+    expect(JSON.stringify(clonedCyclicWrapped)).toBe('{"n":9}');
+    expect(clonedCyclicWrapped.n.self).toBe(clonedCyclicWrapped.n);
   });
 });

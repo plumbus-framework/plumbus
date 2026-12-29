@@ -883,6 +883,23 @@ function cloneSchemaValue(
   const proto = isArray ? null : Object.getPrototypeOf(value);
   const isPlain = proto === null || proto === Object.prototype;
 
+  // Inside hidden content (e.g. extra own properties of boxed primitives, Dates,
+  // Maps, Sets, Errors), resolve active ancestor back-references BEFORE inspecting
+  // `.toJSON` so cyclic extras like `boxedNum.self = boxedNum` never trigger a
+  // second read of a one-shot `toJSON` getter.
+  if (state.hidden && state.active.has(value)) {
+    state.reuse = true;
+    state.cyclic = true;
+    state.reuseMinSeq = 0;
+    if (state.clones.has(value)) {
+      return state.clones.get(value);
+    }
+    if (state.ancestorClones?.has(value)) {
+      return state.ancestorClones.get(value);
+    }
+    return undefined;
+  }
+
   // Before the cycle check: `toJSON(key)` may answer differently for this occurrence's key.
   // Inspect `.toJSON` at most once (and never when `skipToJson` is true).
   let dateUsesNativeToJson = false;
