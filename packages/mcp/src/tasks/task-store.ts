@@ -23,14 +23,18 @@ async function withClearSlot<T>(fn: () => Promise<T>): Promise<T> {
     await new Promise<void>((resolve) => {
       clearSlotWaiters.push(resolve);
     });
+  } else {
+    activeClearUpdates += 1;
   }
-  activeClearUpdates += 1;
   try {
     return await fn();
   } finally {
-    activeClearUpdates -= 1;
     const next = clearSlotWaiters.shift();
-    if (next) next();
+    if (next) {
+      next();
+    } else {
+      activeClearUpdates -= 1;
+    }
   }
 }
 

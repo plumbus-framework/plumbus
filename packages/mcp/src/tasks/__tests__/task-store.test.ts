@@ -166,6 +166,78 @@ describe('clearSessionBinding', () => {
     for (const r of rows.values()) {
       expect(r.sessionBinding).toBeNull();
     }
+
+    // Deterministic staggered microtask-only check: when 4 session A updates complete in the
+    // same turn while session B waiters are queued and session C arrives immediately,
+    // direct slot handoff must never let in-flight updates exceed 4.
+    let microInFlight = 0;
+    let microPeak = 0;
+    const sessionAGates: Array<() => void> = [];
+    const sessionCRows = new Map<
+      string,
+      { id: string; userId: string; sessionBinding: string | null }
+    >();
+    for (const sess of ['a', 'b', 'c']) {
+      for (let i = 0; i < 6; i++) {
+        sessionCRows.set(`${sess}-${i}`, {
+          id: `${sess}-${i}`,
+          userId: `u-${sess}`,
+          sessionBinding: `sha256:${sess}`,
+        });
+      }
+    }
+    let releaseSessionCLookup!: () => void;
+    const sessionCLookupGate = new Promise<void>((resolve) => {
+      releaseSessionCLookup = resolve;
+    });
+    const microRepo = {
+      async create() {
+        return {};
+      },
+      async findById() {
+        return null;
+      },
+      async findMany(q?: Record<string, unknown>, opts?: { limit?: number }) {
+        if (q?.sessionBinding === 'sha256:c') {
+          await sessionCLookupGate;
+        }
+        return [...sessionCRows.values()]
+          .filter((r) => r.userId === q?.userId && r.sessionBinding === q?.sessionBinding)
+          .slice(0, opts?.limit ?? 100);
+      },
+      async update(id: string, upd: Record<string, unknown>) {
+        microInFlight++;
+        if (microInFlight > microPeak) microPeak = microInFlight;
+        try {
+          if (id.startsWith('a-') && sessionAGates.length < 4) {
+            await new Promise<void>((resolve) => {
+              sessionAGates.push(resolve);
+            });
+          } else {
+            await Promise.resolve();
+          }
+          const r = sessionCRows.get(id);
+          if (r) Object.assign(r, upd);
+          return r ? { ...r } : null;
+        } finally {
+          microInFlight--;
+        }
+      },
+    };
+
+    const pA = clearSessionBinding(asCtx(microRepo), 'u-a', 'sha256:a');
+    const pB = clearSessionBinding(asCtx(microRepo), 'u-b', 'sha256:b');
+    const pC = clearSessionBinding(asCtx(microRepo), 'u-c', 'sha256:c');
+    await Promise.resolve();
+    await Promise.resolve();
+    for (const release of sessionAGates) release();
+    releaseSessionCLookup();
+    await Promise.all([pA, pB, pC]);
+
+    expect(microPeak).toBeLessThanOrEqual(4);
+    for (const r of sessionCRows.values()) {
+      expect(r.sessionBinding).toBeNull();
+    }
   });
 
   it('ignores speculative updateMany and still enforces maxRows via bounded per-row updates', async () => {
