@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { defineCapability } from '../../define/defineCapability.js';
+import { McpToolNameConflictError } from '../../errors/index.js';
 import { CapabilityRegistry } from '../../execution/capability-registry.js';
 import type { CapabilityContract } from '../../types/capability.js';
 import type { AuthContext } from '../../types/security.js';
@@ -217,5 +218,206 @@ describe('buildMcpManifest — idempotent tools', () => {
       properties: Record<string, unknown>;
     };
     expect(refundSchema.properties).not.toHaveProperty('idempotencyKey');
+  });
+});
+
+describe('buildMcpManifest — caching, invalidation, and mutation safety', () => {
+  const base = {
+    kind: 'query' as const,
+    domain: 'orders',
+    input: z.object({ id: z.string() }),
+    output: z.object({ ok: z.boolean() }),
+    effects: { data: [], events: [], external: [], ai: false },
+    access: { roles: ['agent'] },
+    handler: async () => ({ ok: true }),
+  };
+
+  it('prevents cache poisoning when caller mutates manifest.tools or attempts to mutate tool definitions', () => {
+    const cap = defineCapability({
+      ...base,
+      name: 'getOrder',
+      description: 'Get order',
+      exposeAs: ['mcp'],
+    });
+    const registry = new CapabilityRegistry();
+    registry.register(cap as unknown as CapabilityContract);
+
+    const m1 = buildMcpManifest(registry, { outputSchemas: true });
+    expect(m1.tools).toHaveLength(1);
+    expect(Object.isFrozen(m1.tools[0])).toBe(true);
+    expect(Object.isFrozen(m1.tools[0]?.annotations)).toBe(true);
+    expect(Object.isFrozen(m1.tools[0]?.inputSchema)).toBe(true);
+
+    // Mutating the returned manifest array cannot affect subsequent calls.
+    m1.tools.length = 0;
+    const m2 = buildMcpManifest(registry, { outputSchemas: true });
+    expect(m2.tools).toHaveLength(1);
+    expect(m2.tools[0]?.name).toBe('orders.getOrder');
+
+    // Mutating the tool itself fails in strict mode.
+    expect(() => {
+      (m2.tools[0] as unknown as Record<string, unknown>).description = 'poisoned';
+    }).toThrow(TypeError);
+    expect(buildMcpManifest(registry, { outputSchemas: true }).tools[0]?.description).toBe(
+      'Get order',
+    );
+
+    // outputSchemas: false vs true stay isolated.
+    expect(
+      buildMcpManifest(registry, { outputSchemas: false }).tools[0]?.outputSchema,
+    ).toBeUndefined();
+    expect(
+      buildMcpManifest(registry, { outputSchemas: true }).tools[0]?.outputSchema,
+    ).toBeDefined();
+  });
+
+  it('invalidates cached registry manifest when new capabilities are registered dynamically', () => {
+    const registry = new CapabilityRegistry();
+    const capA = defineCapability({
+      ...base,
+      name: 'first',
+      description: 'First',
+      exposeAs: ['mcp'],
+    });
+    registry.register(capA as unknown as CapabilityContract);
+    expect(buildMcpManifest(registry).tools.map((t) => t.name)).toEqual(['orders.first']);
+
+    const capB = defineCapability({
+      ...base,
+      name: 'second',
+      description: 'Second',
+      exposeAs: ['mcp'],
+    });
+    registry.register(capB as unknown as CapabilityContract);
+    expect(buildMcpManifest(registry).tools.map((t) => t.name)).toEqual([
+      'orders.first',
+      'orders.second',
+    ]);
+
+    // Adding a conflicting tool name after cache population still throws.
+    const conflict = defineCapability({
+      ...base,
+      name: 'third',
+      description: 'Conflict',
+      exposeAs: ['mcp'],
+      mcp: { name: 'orders.first' },
+    });
+    registry.register(conflict as unknown as CapabilityContract);
+    expect(() => buildMcpManifest(registry)).toThrow(McpToolNameConflictError);
+  });
+
+  it('falls back cleanly for mocked or subclassed registries with overridden getAll()', () => {
+    const capA = defineCapability({
+      ...base,
+      name: 'alpha',
+      description: 'Alpha',
+      exposeAs: ['mcp'],
+    }) as unknown as CapabilityContract;
+    const capB = defineCapability({
+      ...base,
+      name: 'beta',
+      description: 'Beta',
+      exposeAs: ['mcp'],
+    }) as unknown as CapabilityContract;
+
+    let current = [capA];
+    const mockRegistry = {
+      getAll: () => current,
+    } as unknown as CapabilityRegistry;
+
+    expect(buildMcpManifest(mockRegistry).tools.map((t) => t.name)).toEqual(['orders.alpha']);
+    current = [capA, capB];
+    expect(buildMcpManifest(mockRegistry).tools.map((t) => t.name)).toEqual([
+      'orders.alpha',
+      'orders.beta',
+    ]);
+
+    class CustomRegistry extends CapabilityRegistry {
+      extra: CapabilityContract[] = [];
+      override getAll(): CapabilityContract[] {
+        return [...super.getAll(), ...this.extra];
+      }
+    }
+    const sub = new CustomRegistry();
+    sub.register(capA);
+    expect(buildMcpManifest(sub).tools.map((t) => t.name)).toEqual(['orders.alpha']);
+    sub.extra.push(capB);
+    expect(buildMcpManifest(sub).tools.map((t) => t.name)).toEqual(['orders.alpha', 'orders.beta']);
+  });
+
+  it('does not cache unfrozen capabilities so post-register mutations are observed', () => {
+    const mutableCap: CapabilityContract = {
+      ...base,
+      name: 'mutableTool',
+      description: 'Initial',
+      exposeAs: ['mcp'],
+    } as unknown as CapabilityContract;
+    const registry = new CapabilityRegistry();
+    registry.register(mutableCap);
+
+    expect(buildMcpManifest(registry).tools[0]?.description).toBe('Initial');
+    (mutableCap as { description?: string }).description = 'Updated';
+    expect(buildMcpManifest(registry).tools[0]?.description).toBe('Updated');
+  });
+
+  it('evaluates auth roles, internal->system mapping, scopes, and serviceAccounts dynamically', () => {
+    const registry = new CapabilityRegistry();
+    registry.registerAll([
+      defineCapability({
+        ...base,
+        name: 'sysOnly',
+        description: 'System',
+        exposeAs: ['mcp'],
+        access: { roles: ['system'] },
+      }),
+      defineCapability({
+        ...base,
+        name: 'scoped',
+        description: 'Scoped',
+        exposeAs: ['mcp'],
+        access: { scopes: ['orders:read', 'orders:write'] },
+      }),
+      defineCapability({
+        ...base,
+        name: 'svcOnly',
+        description: 'Service account',
+        exposeAs: ['mcp'],
+        access: { serviceAccounts: ['svc-bot'], roles: ['nobody'] },
+      }),
+    ] as unknown as CapabilityContract[]);
+
+    const internalAuth: AuthContext = {
+      userId: 'u-int',
+      roles: [],
+      scopes: [],
+      provider: 'internal',
+      internal: true,
+    };
+    expect(buildMcpManifest(registry, { auth: internalAuth }).tools.map((t) => t.name)).toEqual([
+      'orders.sysOnly',
+    ]);
+
+    const scopedAuth: AuthContext = {
+      userId: 'u-scoped',
+      roles: [],
+      scopes: ['orders:read', 'orders:write'],
+      provider: 'jwt',
+    };
+    expect(buildMcpManifest(registry, { auth: scopedAuth }).tools.map((t) => t.name)).toEqual([
+      'orders.scoped',
+    ]);
+
+    const partialScopeAuth: AuthContext = { ...scopedAuth, scopes: ['orders:read'] };
+    expect(buildMcpManifest(registry, { auth: partialScopeAuth }).tools).toEqual([]);
+
+    const svcAuth: AuthContext = {
+      userId: 'svc-bot',
+      roles: [],
+      scopes: [],
+      provider: 'service',
+    };
+    expect(buildMcpManifest(registry, { auth: svcAuth }).tools.map((t) => t.name)).toEqual([
+      'orders.svcOnly',
+    ]);
   });
 });

@@ -67,3 +67,65 @@ export function evaluateAccess(
 
   return { allowed: true };
 }
+
+/**
+ * Allocation-free boolean access check using caller roles pre-resolved once via
+ * `resolveAuthRoles(auth)`. Semantics are identical to `evaluateAccess(policy, auth).allowed`.
+ */
+export function isAccessAllowedWithRoles(
+  policy: AccessPolicy | undefined,
+  auth: AuthContext,
+  resolvedRoles: readonly string[],
+): boolean {
+  if (!policy) {
+    return false;
+  }
+
+  if (policy.public) {
+    return true;
+  }
+
+  if (!auth.userId) {
+    return false;
+  }
+
+  if (policy.serviceAccounts && policy.serviceAccounts.length > 0) {
+    if (policy.serviceAccounts.includes(auth.userId)) {
+      return true;
+    }
+  }
+
+  if (policy.tenantScoped && !auth.tenantId) {
+    return false;
+  }
+
+  if (policy.roles && policy.roles.length > 0) {
+    if (resolvedRoles.length === 0) {
+      return false;
+    }
+    let hasRole = false;
+    if (resolvedRoles.length === 1) {
+      hasRole = policy.roles.includes(resolvedRoles[0] as string);
+    } else {
+      for (let i = 0; i < policy.roles.length; i += 1) {
+        if (resolvedRoles.includes(policy.roles[i] as string)) {
+          hasRole = true;
+          break;
+        }
+      }
+    }
+    if (!hasRole) {
+      return false;
+    }
+  }
+
+  if (policy.scopes && policy.scopes.length > 0) {
+    for (let i = 0; i < policy.scopes.length; i += 1) {
+      if (!auth.scopes.includes(policy.scopes[i] as string)) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}

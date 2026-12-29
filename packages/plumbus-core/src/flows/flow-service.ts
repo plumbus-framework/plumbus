@@ -1,6 +1,8 @@
 import { ProviderJsonSchemaError, zodToProviderJsonSchema } from '../ai/zod-to-provider-schema.js';
 import { zodToJsonSchema } from 'zod-to-json-schema';
 import type { FlowDescription, FlowExecution, FlowService } from '../types/context.js';
+import { deepFreeze } from '../types/deep-freeze.js';
+import type { FlowDefinition } from '../types/flow.js';
 import { resolveAuthRoles } from '../execution/auth-roles.js';
 import { createStructuredLogger } from '../observability/metrics.js';
 import { AuthRole } from '../types/enums.js';
@@ -9,6 +11,41 @@ import type { createFlowEngine } from './engine.js';
 import type { FlowRegistry } from './registry.js';
 
 let warnedUncheckedEngine = false;
+
+/**
+ * Per-definition cache for `ctx.flows.describe()` results.
+ * Only populated for frozen `FlowDefinition` objects (the output of `defineFlow()`),
+ * and cached values are deeply frozen so callers cannot poison the cache.
+ */
+const flowDescriptionCache = new WeakMap<FlowDefinition, FlowDescription>();
+
+function buildFlowDescription(flow: FlowDefinition): FlowDescription {
+  const inputSchema = zodToJsonSchema(flow.input, {
+    $refStrategy: 'none',
+    target: 'jsonSchema7',
+  }) as Record<string, unknown>;
+
+  // Provider tool parameters degrade to `undefined` when the flow input
+  // schema cannot be represented as a structured-output tool schema.
+  let parameters: Record<string, unknown> | undefined;
+  try {
+    parameters = zodToProviderJsonSchema(flow.input).schema;
+  } catch (err) {
+    if (err instanceof ProviderJsonSchemaError) {
+      parameters = undefined;
+    } else {
+      throw err;
+    }
+  }
+
+  return {
+    name: flow.name,
+    domain: flow.domain,
+    description: flow.description,
+    inputSchema,
+    parameters,
+  };
+}
 
 /**
  * Creates a FlowService that wraps the flow engine for use on ctx.flows.
@@ -111,31 +148,15 @@ export function createFlowService(
       const flow = registry.get(flowName);
       if (!flow) return undefined;
 
-      const inputSchema = zodToJsonSchema(flow.input, {
-        $refStrategy: 'none',
-        target: 'jsonSchema7',
-      }) as Record<string, unknown>;
-
-      // Provider tool parameters degrade to `undefined` when the flow input
-      // schema cannot be represented as a structured-output tool schema.
-      let parameters: Record<string, unknown> | undefined;
-      try {
-        parameters = zodToProviderJsonSchema(flow.input).schema;
-      } catch (err) {
-        if (err instanceof ProviderJsonSchemaError) {
-          parameters = undefined;
-        } else {
-          throw err;
-        }
+      if (Object.isFrozen(flow)) {
+        const cached = flowDescriptionCache.get(flow);
+        if (cached) return cached;
+        const description = deepFreeze(buildFlowDescription(flow));
+        flowDescriptionCache.set(flow, description);
+        return description;
       }
 
-      return {
-        name: flow.name,
-        domain: flow.domain,
-        description: flow.description,
-        inputSchema,
-        parameters,
-      };
+      return buildFlowDescription(flow);
     },
   };
 }

@@ -15,7 +15,7 @@ declare module 'redis' {
     on(event: string, handler: (...args: unknown[]) => void): unknown;
     disconnect(): Promise<void>;
     connect(): Promise<void>;
-    lPush(key: string, ...values: string[]): Promise<number>;
+    lPush(key: string, elements: string | string[]): Promise<number>;
     rPopLPush(source: string, dest: string): Promise<string | null>;
     lRem(key: string, count: number, value: string): Promise<number>;
     lRange(key: string, start: number, stop: number): Promise<string[]>;

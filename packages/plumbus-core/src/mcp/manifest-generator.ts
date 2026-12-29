@@ -1,8 +1,15 @@
+import { resolveAuthRoles } from '../execution/auth-roles.js';
+import { isAccessAllowedWithRoles } from '../execution/authorization.js';
 import { getCanonicalCapabilityName } from '../execution/canonical-name.js';
-import type { CapabilityRegistry } from '../execution/capability-registry.js';
+import {
+  CAPABILITY_REGISTRY_REVISION,
+  CAPABILITY_REGISTRY_SIZE,
+  CAPABILITY_REGISTRY_VALUES,
+  CapabilityRegistry,
+} from '../execution/capability-registry.js';
 import { zodToMcpInputSchema, zodToMcpOutputSchema } from '../schema/mcp-json-schema.js';
-import { evaluateAccess } from '../execution/authorization.js';
 import type { CapabilityContract } from '../types/capability.js';
+import { deepFreeze } from '../types/deep-freeze.js';
 import type { AuthContext } from '../types/security.js';
 import { isMcpEligible } from './exposure.js';
 import { injectMcpIdempotencyArgument } from './idempotency-argument.js';
@@ -80,6 +87,44 @@ const ANONYMOUS_AUTH: AuthContext = Object.freeze({
   provider: 'anonymous',
 }) as AuthContext;
 
+const toolDefCacheNoOutput = new WeakMap<CapabilityContract, McpToolDefinition>();
+const toolDefCacheWithOutput = new WeakMap<CapabilityContract, McpToolDefinition>();
+
+interface RegistryMcpCacheEntry {
+  readonly revision: number;
+  readonly size: number;
+  readonly eligible: readonly CapabilityContract[];
+  toolsNoOutput?: readonly McpToolDefinition[];
+  toolsWithOutput?: readonly McpToolDefinition[];
+}
+
+const registryMcpCache = new WeakMap<CapabilityRegistry, RegistryMcpCacheEntry>();
+
+function isFrozenIfDefined(value: unknown): boolean {
+  return (
+    value === undefined || value === null || typeof value !== 'object' || Object.isFrozen(value)
+  );
+}
+
+/**
+ * True when all metadata read by MCP manifest generation and access checks is frozen
+ * (always true for `defineCapability()` outputs, which are deeply frozen).
+ */
+function isImmutableMcpCapability(cap: CapabilityContract): boolean {
+  return (
+    Object.isFrozen(cap) &&
+    isFrozenIfDefined(cap.exposeAs) &&
+    isFrozenIfDefined(cap.mcp) &&
+    isFrozenIfDefined(cap.mcp?.annotations) &&
+    isFrozenIfDefined(cap.mcp?.agentTags) &&
+    isFrozenIfDefined(cap.idempotency) &&
+    isFrozenIfDefined(cap.access) &&
+    isFrozenIfDefined(cap.access?.roles) &&
+    isFrozenIfDefined(cap.access?.scopes) &&
+    isFrozenIfDefined(cap.access?.serviceAccounts)
+  );
+}
+
 /** Derived annotations with `mcp.annotations` merged over them; undefined values are ignored. */
 function buildAnnotations(cap: CapabilityContract): McpToolAnnotations {
   const explicit = Object.fromEntries(
@@ -92,9 +137,9 @@ function buildAnnotations(cap: CapabilityContract): McpToolAnnotations {
   };
 }
 
-export function buildMcpToolDefinition(
+function buildMcpToolDefinitionUncached(
   cap: CapabilityContract,
-  options: BuildMcpToolDefinitionOptions = {},
+  withOutputSchema: boolean,
 ): McpToolDefinition {
   const agentTags = cap.mcp?.agentTags;
   const canonicalName = getCanonicalCapabilityName(cap);
@@ -103,9 +148,7 @@ export function buildMcpToolDefinition(
   const inputSchema = zodToMcpInputSchema(cap.input);
   // A job can answer with its task instead of its output, which a published schema would refuse.
   const outputSchema =
-    options.outputSchema === true && cap.kind !== 'job'
-      ? zodToMcpOutputSchema(cap.output)
-      : undefined;
+    withOutputSchema && cap.kind !== 'job' ? zodToMcpOutputSchema(cap.output) : undefined;
   const tool: McpToolDefinition = {
     name,
     ...(name !== canonicalName && { canonicalName }),
@@ -124,6 +167,73 @@ export function buildMcpToolDefinition(
   return tool;
 }
 
+export function buildMcpToolDefinition(
+  cap: CapabilityContract,
+  options: BuildMcpToolDefinitionOptions = {},
+): McpToolDefinition {
+  const withOutputSchema = options.outputSchema === true;
+  if (isImmutableMcpCapability(cap)) {
+    const cache = withOutputSchema ? toolDefCacheWithOutput : toolDefCacheNoOutput;
+    const cached = cache.get(cap);
+    if (cached) return cached;
+    const tool = deepFreeze(buildMcpToolDefinitionUncached(cap, withOutputSchema));
+    cache.set(cap, tool);
+    return tool;
+  }
+  return buildMcpToolDefinitionUncached(cap, withOutputSchema);
+}
+
+function isStandardCapabilityRegistry(registry: CapabilityRegistry): boolean {
+  return (
+    registry instanceof CapabilityRegistry &&
+    registry.getAll === CapabilityRegistry.prototype.getAll &&
+    registry.register === CapabilityRegistry.prototype.register
+  );
+}
+
+function resolveValidatedEligible(registry: CapabilityRegistry): {
+  eligible: readonly CapabilityContract[];
+  entry?: RegistryMcpCacheEntry;
+} {
+  if (isStandardCapabilityRegistry(registry)) {
+    const revision = registry[CAPABILITY_REGISTRY_REVISION]();
+    const size = registry[CAPABILITY_REGISTRY_SIZE]();
+    const cached = registryMcpCache.get(registry);
+    if (cached && cached.revision === revision && cached.size === size) {
+      return { eligible: cached.eligible, entry: cached };
+    }
+
+    const eligible: CapabilityContract[] = [];
+    let allImmutable = true;
+    for (const cap of registry[CAPABILITY_REGISTRY_VALUES]()) {
+      if (allImmutable && !isImmutableMcpCapability(cap)) {
+        allImmutable = false;
+      }
+      if (isMcpEligible(cap)) {
+        eligible.push(cap);
+      }
+    }
+    assertUniqueMcpToolNames(eligible);
+
+    if (allImmutable) {
+      const entry: RegistryMcpCacheEntry = {
+        revision,
+        size,
+        eligible,
+      };
+      registryMcpCache.set(registry, entry);
+      return { eligible, entry };
+    }
+
+    registryMcpCache.delete(registry);
+    return { eligible };
+  }
+
+  const eligible = registry.getAll().filter(isMcpEligible);
+  assertUniqueMcpToolNames(eligible);
+  return { eligible };
+}
+
 /**
  * Build the MCP tool manifest from a registry. With no `options` the output lists
  * every MCP-eligible capability, unchanged from earlier releases. With `options`,
@@ -135,11 +245,51 @@ export function buildMcpManifest(
   options: BuildMcpManifestOptions = {},
 ): McpManifest {
   const { auth, isToolAvailable, outputSchemas } = options;
-  const eligible = registry.getAll().filter(isMcpEligible);
-  assertUniqueMcpToolNames(eligible);
-  const tools = eligible
-    .filter((cap) => auth === undefined || evaluateAccess(cap.access, auth).allowed)
-    .filter((cap) => isToolAvailable === undefined || isToolAvailable(cap, auth ?? ANONYMOUS_AUTH))
-    .map((cap) => buildMcpToolDefinition(cap, { outputSchema: outputSchemas === true }));
+  const withOutput = outputSchemas === true;
+  const { eligible, entry } = resolveValidatedEligible(registry);
+
+  let cachedTools: readonly McpToolDefinition[] | undefined;
+  if (entry) {
+    cachedTools = withOutput ? entry.toolsWithOutput : entry.toolsNoOutput;
+    if (!cachedTools) {
+      const built = eligible.map((cap) =>
+        buildMcpToolDefinition(cap, { outputSchema: withOutput }),
+      );
+      if (withOutput) {
+        entry.toolsWithOutput = built;
+      } else {
+        entry.toolsNoOutput = built;
+      }
+      cachedTools = built;
+    }
+  }
+
+  if (auth === undefined && isToolAvailable === undefined && cachedTools !== undefined) {
+    return { tools: cachedTools.slice() };
+  }
+
+  const resolvedRoles =
+    auth !== undefined ? (auth.internal === true ? resolveAuthRoles(auth) : auth.roles) : undefined;
+  const effectiveAuth = auth ?? ANONYMOUS_AUTH;
+  const tools: McpToolDefinition[] = [];
+
+  for (let i = 0; i < eligible.length; i += 1) {
+    const cap = eligible[i] as CapabilityContract;
+    if (
+      auth !== undefined &&
+      !isAccessAllowedWithRoles(cap.access, auth, resolvedRoles as readonly string[])
+    ) {
+      continue;
+    }
+    if (isToolAvailable !== undefined && !isToolAvailable(cap, effectiveAuth)) {
+      continue;
+    }
+    tools.push(
+      cachedTools
+        ? (cachedTools[i] as McpToolDefinition)
+        : buildMcpToolDefinition(cap, { outputSchema: withOutput }),
+    );
+  }
+
   return { tools };
 }

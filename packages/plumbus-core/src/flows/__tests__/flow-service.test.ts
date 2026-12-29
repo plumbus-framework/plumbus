@@ -121,5 +121,67 @@ describe('FlowService', () => {
     const desc = svc.describe?.('too-many-optionals');
     expect(desc?.inputSchema).toBeDefined();
     expect(desc?.parameters).toBeUndefined();
+    // Repeated call returns the same cached degraded description.
+    const desc2 = svc.describe?.('too-many-optionals');
+    expect(desc2).toBe(desc);
+    expect(desc2?.parameters).toBeUndefined();
+  });
+
+  it('describe() caches deeply frozen descriptions for frozen flows and prevents cache poisoning', () => {
+    const engine = mockEngine();
+    const registry = new FlowRegistry();
+    registry.register(
+      defineFlow({
+        name: 'cached-flow',
+        domain: 'orders',
+        description: 'Cached flow description',
+        input: z.object({ orderId: z.string(), count: z.number().int() }),
+        steps: [{ type: 'capability', name: 'stepA' }],
+      }),
+    );
+    const svc = createFlowService(engine as any, auth, registry);
+    const first = svc.describe?.('cached-flow');
+    const second = svc.describe?.('cached-flow');
+
+    expect(first).toBeDefined();
+    expect(second).toBe(first);
+    expect(Object.isFrozen(first)).toBe(true);
+    expect(Object.isFrozen(first?.inputSchema)).toBe(true);
+    expect(Object.isFrozen(first?.parameters)).toBe(true);
+
+    expect(() => {
+      (first as unknown as Record<string, unknown>).description = 'poisoned';
+    }).toThrow(TypeError);
+    expect(() => {
+      (first?.inputSchema as Record<string, unknown>).type = 'poisoned';
+    }).toThrow(TypeError);
+
+    expect(svc.describe?.('cached-flow')?.description).toBe('Cached flow description');
+    expect(svc.describe?.('cached-flow')?.inputSchema.type).toBe('object');
+  });
+
+  it('describe() does not cache unfrozen flow definitions so mutations are observed', () => {
+    const engine = mockEngine();
+    const registry = new FlowRegistry();
+    const mutableFlow = {
+      name: 'mutable-flow',
+      domain: 'orders',
+      description: 'v1',
+      input: z.object({ a: z.string() }),
+      steps: [{ type: 'capability' as const, name: 'stepA' }],
+    };
+    registry.register(mutableFlow as any);
+
+    const svc = createFlowService(engine as any, auth, registry);
+    const first = svc.describe?.('mutable-flow');
+    expect(first?.description).toBe('v1');
+    expect(first?.inputSchema).toMatchObject({ properties: { a: { type: 'string' } } });
+
+    mutableFlow.description = 'v2';
+    mutableFlow.input = z.object({ b: z.number() }) as any;
+
+    const second = svc.describe?.('mutable-flow');
+    expect(second?.description).toBe('v2');
+    expect(second?.inputSchema).toMatchObject({ properties: { b: { type: 'number' } } });
   });
 });

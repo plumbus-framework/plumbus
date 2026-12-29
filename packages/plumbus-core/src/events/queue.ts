@@ -11,6 +11,8 @@ import type { EventEnvelope } from '../types/event.js';
 export interface EventQueue {
   /** Enqueue an event for delivery to consumers */
   publish(envelope: EventEnvelope): Promise<void>;
+  /** Optional batch enqueue for high-throughput replay and dispatch */
+  publishBatch?(envelopes: EventEnvelope[]): Promise<void>;
   /** Subscribe to incoming events. Returns an unsubscribe function. */
   subscribe(handler: (envelope: EventEnvelope) => Promise<void>): () => void;
   /** Drain / shutdown the queue gracefully */
@@ -26,18 +28,27 @@ export function createInMemoryQueue(): EventQueue {
   let closed = false;
   const pending = new Set<Promise<void>>();
 
+  async function deliver(envelope: EventEnvelope): Promise<void> {
+    if (closed) throw new Error('Queue is closed');
+    for (const handler of subscribers) {
+      const p = handler(envelope)
+        .catch(() => {
+          /* delivery errors handled by worker */
+        })
+        .finally(() => {
+          pending.delete(p);
+        });
+      pending.add(p);
+    }
+  }
+
   return {
-    async publish(envelope: EventEnvelope): Promise<void> {
+    publish: deliver,
+
+    async publishBatch(envelopes: EventEnvelope[]): Promise<void> {
       if (closed) throw new Error('Queue is closed');
-      for (const handler of subscribers) {
-        const p = handler(envelope)
-          .catch(() => {
-            /* delivery errors handled by worker */
-          })
-          .finally(() => {
-            pending.delete(p);
-          });
-        pending.add(p);
+      for (const envelope of envelopes) {
+        await deliver(envelope);
       }
     },
 
@@ -364,10 +375,21 @@ export function createRedisQueue(client: RedisClient, config?: RedisQueueOptions
     }
   }
 
+  const REDIS_LPUSH_CHUNK_SIZE = 500;
+
   return {
     async publish(envelope) {
       if (closed) throw new DataInternalError('Queue is closed');
       await client.lpush(queueKey, JSON.stringify(envelope));
+    },
+    async publishBatch(envelopes) {
+      if (closed) throw new DataInternalError('Queue is closed');
+      if (envelopes.length === 0) return;
+      for (let i = 0; i < envelopes.length; i += REDIS_LPUSH_CHUNK_SIZE) {
+        const chunk = envelopes.slice(i, i + REDIS_LPUSH_CHUNK_SIZE);
+        const serialized = chunk.map((env) => JSON.stringify(env));
+        await client.lpush(queueKey, ...serialized);
+      }
     },
     subscribe(handler) {
       if (closed) throw new DataInternalError('Queue is closed');

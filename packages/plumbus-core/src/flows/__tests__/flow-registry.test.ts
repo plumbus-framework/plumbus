@@ -74,4 +74,41 @@ describe('FlowRegistry', () => {
     const result = await reg.discoverFlows('/tmp/non-existent-dir-plumbus');
     expect(result).toEqual([]);
   });
+
+  it('getByTriggerEvent() returns all matching flows in order and updates on subsequent registrations', () => {
+    const reg = new FlowRegistry();
+    const f1 = makeFlow('a', 'orders', { trigger: 'order.created' });
+    const f2 = makeFlow('b', 'orders', { trigger: 'order.created' });
+    reg.register(f1);
+    const snap1 = reg.getByTriggerEvent('order.created');
+    expect(snap1.map((f) => f.name)).toEqual(['a']);
+    expect(Object.isFrozen(snap1)).toBe(true);
+
+    // Caller mutation cannot poison the trigger index.
+    expect(() => {
+      snap1.push(f2);
+    }).toThrow(TypeError);
+
+    reg.register(f2);
+    const snap2 = reg.getByTriggerEvent('order.created');
+    expect(snap2.map((f) => f.name)).toEqual(['a', 'b']);
+    expect(snap1.map((f) => f.name)).toEqual(['a']);
+  });
+
+  it('getByTriggerEvent() observes trigger mutations on unfrozen flow objects', () => {
+    const reg = new FlowRegistry();
+    const mutableFlow = {
+      name: 'mutable-trigger',
+      domain: 'orders',
+      input: z.object({ id: z.string() }),
+      steps: [{ name: 'step1', type: FlowStepType.Capability }],
+      trigger: { event: 'order.created' },
+    };
+    reg.register(mutableFlow as any);
+    expect(reg.getByTriggerEvent('order.created')).toHaveLength(1);
+
+    mutableFlow.trigger.event = 'order.cancelled';
+    expect(reg.getByTriggerEvent('order.created')).toHaveLength(0);
+    expect(reg.getByTriggerEvent('order.cancelled')).toHaveLength(1);
+  });
 });

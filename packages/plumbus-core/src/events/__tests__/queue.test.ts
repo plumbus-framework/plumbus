@@ -101,6 +101,24 @@ describe('InMemoryQueue', () => {
     await queue.close();
     expect(count).toBe(2000);
   });
+
+  it('publishBatch delivers all envelopes in order and rejects after close', async () => {
+    const queue = createInMemoryQueue();
+    const received: string[] = [];
+    queue.subscribe(async (e) => {
+      received.push(e.id);
+    });
+
+    await queue.publishBatch?.([
+      makeEnvelope({ id: 'evt-a' }),
+      makeEnvelope({ id: 'evt-b' }),
+      makeEnvelope({ id: 'evt-c' }),
+    ]);
+    expect(received).toEqual(['evt-a', 'evt-b', 'evt-c']);
+
+    await queue.close();
+    await expect(queue.publishBatch?.([makeEnvelope({ id: 'evt-d' })])).rejects.toThrow('closed');
+  });
 });
 
 // Minimal Redis client over in-memory lists so the lease-renewal timer can be
