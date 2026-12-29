@@ -251,6 +251,26 @@ describe('CLI', () => {
       expect(capturedHosts).toEqual(['a.example.com', 'b.example.com']);
     });
 
+    it('parses and validates --query-cache-ttl on lazy ui generate', async () => {
+      const program = createCli();
+      let capturedTtl: unknown;
+      findSubcommand(program, 'ui', 'generate')?.action((opts: { queryCacheTtl?: unknown }) => {
+        capturedTtl = opts.queryCacheTtl;
+      });
+      program.exitOverride();
+      await program.parseAsync(['node', 'plumbus', 'ui', 'generate', '--query-cache-ttl', '5000']);
+      expect(capturedTtl).toBe(5000);
+
+      const badProgram = createCli();
+      badProgram.configureOutput({ writeErr: () => {}, writeOut: () => {} });
+      badProgram.exitOverride();
+      findSubcommand(badProgram, 'ui')?.exitOverride();
+      findSubcommand(badProgram, 'ui', 'generate')?.exitOverride();
+      await expect(
+        badProgram.parseAsync(['node', 'plumbus', 'ui', 'generate', '--query-cache-ttl', 'abc']),
+      ).rejects.toThrow(/non-negative integer/);
+    });
+
     it('dynamically imports and dispatches a real command on demand (upgrade --dry-run)', async () => {
       const mockedAssert = await getMockedAssert();
       const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});

@@ -1043,15 +1043,946 @@ describe('usage and purchases', () => {
     });
   });
 
-  it('uses an indexed limit:1 point lookup in hasFeature instead of listing all entitlements', async () => {
+  it('memoizes owner entitlements per ExecutionContext across repeated and distinct feature checks', async () => {
     const env = billingEnv();
     await subscribed(env, 'team', 1);
-    const findManySpy = vi.spyOn(env.data.PaymentEntitlement, 'findMany');
+    const customerSpy = vi.spyOn(env.data.PaymentBillingCustomer, 'findMany');
+    const entitlementSpy = vi.spyOn(env.data.PaymentEntitlement, 'findMany');
 
-    const granted = await env.payments.billing.hasFeature(env.ctx, 'sso');
-    expect(typeof granted).toBe('boolean');
-    expect(findManySpy).toHaveBeenCalledWith(expect.objectContaining({ feature: 'sso' }), {
-      limit: 1,
+    expect(await env.payments.billing.hasFeature(env.ctx, 'ai')).toBe(true);
+    expect(await env.payments.billing.hasFeature(env.ctx, 'ai')).toBe(true);
+    expect(await env.payments.billing.hasFeature(env.ctx, 'projects')).toBe(true);
+    expect(await env.payments.billing.hasFeature(env.ctx, 'sso')).toBe(false);
+    expect(await env.payments.billing.features(env.ctx)).toEqual(['ai', 'projects']);
+
+    expect(customerSpy).toHaveBeenCalledTimes(1);
+    expect(entitlementSpy).toHaveBeenCalledTimes(1);
+    expect(entitlementSpy).toHaveBeenCalledWith(expect.objectContaining({ tenantId: 'tenant-a' }), {
+      orderBy: 'feature',
+      orderDir: 'asc',
+      limit: 100,
+      offset: 0,
+    });
+  });
+
+  describe('hasFeature per-context memoization and isolation', () => {
+    it('coalesces concurrent Promise.all hasFeature checks into one DB load', async () => {
+      const env = billingEnv();
+      await subscribed(env, 'team', 1);
+      const customerSpy = vi.spyOn(env.data.PaymentBillingCustomer, 'findMany');
+      const entitlementSpy = vi.spyOn(env.data.PaymentEntitlement, 'findMany');
+
+      const results = await Promise.all([
+        env.payments.billing.hasFeature(env.ctx, 'ai'),
+        env.payments.billing.hasFeature(env.ctx, 'projects'),
+        env.payments.billing.hasFeature(env.ctx, 'sso'),
+      ]);
+      expect(results).toEqual([true, true, false]);
+      expect(customerSpy).toHaveBeenCalledTimes(1);
+      expect(entitlementSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('memoizes seller-owned billing lookups including merchant account resolution', async () => {
+      const env = await onboardedSeller({
+        billing: { ...plans, customer: 'seller' },
+        appId: 'myapp',
+      });
+      await env.payments.syncCatalog();
+      await env.run('subscribeToPlan', { plan: 'team', price: 'monthly', quantity: 1 });
+      const checkout = [...env.fake.subscriptionCheckouts.values()].at(-1);
+      if (!checkout) throw new Error('no checkout');
+      const sub = env.fake.completeSubscriptionCheckout(checkout.id);
+      await deliverTestWebhook(
+        env.payments,
+        env.ctx,
+        env.fake.event('subscription_checkout', checkout.id),
+      );
+      await deliverTestWebhook(
+        env.payments,
+        env.ctx,
+        env.fake.event('entitlements', sub.customerId),
+      );
+
+      const data = env.ctx.data as any;
+      const merchantSpy = vi.spyOn(data.PaymentMerchantAccount, 'findMany');
+      const customerSpy = vi.spyOn(data.PaymentBillingCustomer, 'findMany');
+      const entitlementSpy = vi.spyOn(data.PaymentEntitlement, 'findMany');
+
+      expect(await env.payments.billing.hasFeature(env.ctx, 'ai')).toBe(true);
+      expect(await env.payments.billing.hasFeature(env.ctx, 'projects')).toBe(true);
+      expect(await env.payments.billing.hasFeature(env.ctx, 'sso')).toBe(false);
+      expect(merchantSpy).toHaveBeenCalledTimes(1);
+      expect(customerSpy).toHaveBeenCalledTimes(1);
+      expect(entitlementSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('isolates cached entries across distinct contexts, tenants, users, and explicit owners', async () => {
+      const env = billingEnv();
+      await subscribed(env, 'team', 1);
+
+      // Warm cache on env.ctx (tenant-a)
+      expect(await env.payments.billing.hasFeature(env.ctx, 'ai')).toBe(true);
+
+      // 1. Distinct ctx for the same tenant queries DB independently (no cross-request staleness)
+      const secondCtxSameTenant = withAuth(env.ctx, { ...env.ctx.auth });
+      const entitlementSpy = vi.spyOn(env.data.PaymentEntitlement, 'findMany');
+      expect(await env.payments.billing.hasFeature(secondCtxSameTenant, 'ai')).toBe(true);
+      expect(entitlementSpy).toHaveBeenCalledTimes(1);
+
+      // 2. Different tenant ctx never sees tenant-a's entitlements
+      const tenantBCtx = withAuth(env.ctx, {
+        userId: 'admin-2',
+        tenantId: 'tenant-b',
+        roles: ['admin'],
+        scopes: [],
+        provider: 'test',
+      });
+      expect(await env.payments.billing.hasFeature(tenantBCtx, 'ai')).toBe(false);
+
+      // 3. In-place auth mutation on the same ctx never leaks tenant-a's entitlements to tenant-b
+      const mutableCtx = withAuth(env.ctx, { ...env.ctx.auth });
+      expect(await env.payments.billing.hasFeature(mutableCtx, 'ai')).toBe(true);
+      (mutableCtx as any).auth = { ...mutableCtx.auth, tenantId: 'tenant-b' };
+      expect(await env.payments.billing.hasFeature(mutableCtx, 'ai')).toBe(false);
+
+      // 4. Explicit owner override is isolated from implicit owner on the same ctx
+      expect(
+        await env.payments.billing.hasFeature(env.ctx, 'ai', {
+          ownerType: 'user',
+          ownerId: 'other-user',
+        }),
+      ).toBe(false);
+      expect(await env.payments.billing.hasFeature(env.ctx, 'ai')).toBe(true);
+    });
+
+    it('invalidates cached entitlements after applyEntitlements() via webhook or same ctx', async () => {
+      const env = billingEnv();
+      const { sub } = await subscribed(env, 'starter');
+
+      // Warm cache on env.ctx
+      expect(await env.payments.billing.hasFeature(env.ctx, 'projects')).toBe(true);
+      expect(await env.payments.billing.hasFeature(env.ctx, 'ai')).toBe(false);
+
+      // Upgrade plan and deliver entitlements webhook (runs in workerCtx)
+      await env.run('changePlan', { plan: 'team', price: 'monthly', quantity: 1 });
+      await env.deliver('entitlements', sub.customerId);
+
+      // Original env.ctx must immediately observe the updated entitlements
+      expect(await env.payments.billing.hasFeature(env.ctx, 'ai')).toBe(true);
+      expect(await env.payments.billing.features(env.ctx)).toEqual(['ai', 'projects']);
+
+      // Direct applyProviderState call in the same ctx also invalidates immediately
+      const customer = (await env.data.PaymentBillingCustomer.findMany({}))[0];
+      const ledger = (await env.data.PaymentProviderEvent.findMany({}))[0];
+      const serviceCtx = withAuth(env.ctx, {
+        userId: 'payments-webhook',
+        tenantId: 'tenant-a',
+        roles: ['system'],
+        scopes: [],
+        provider: 'test',
+      });
+      expect(await env.payments.billing.hasFeature(serviceCtx, 'ai')).toBe(true);
+      await env.run(
+        'applyProviderState',
+        {
+          ledgerId: ledger.id,
+          observedAt: new Date().toISOString(),
+          changes: [
+            {
+              kind: 'entitlements',
+              customerId: customer.providerCustomerId,
+              features: [],
+            },
+          ],
+        },
+        serviceCtx,
+      );
+      expect(await env.payments.billing.hasFeature(serviceCtx, 'ai')).toBe(false);
+      expect(await env.payments.billing.hasFeature(env.ctx, 'ai')).toBe(false);
+    });
+
+    it('does not cache stale values when applyEntitlements() runs while a read is in-flight', async () => {
+      const env = billingEnv();
+      const { sub } = await subscribed(env, 'starter');
+      const customer = (await env.data.PaymentBillingCustomer.findMany({}))[0];
+
+      const origFindMany = env.data.PaymentEntitlement.findMany.bind(env.data.PaymentEntitlement);
+      const gate = { release: () => {} };
+      const firstReadStarted = new Promise<void>((resolve) => {
+        vi.spyOn(env.data.PaymentEntitlement, 'findMany').mockImplementationOnce(
+          async (q, opts) => {
+            const rows = await origFindMany(q, opts);
+            resolve();
+            await new Promise<void>((r) => {
+              gate.release = r;
+            });
+            return rows;
+          },
+        );
+      });
+
+      const inFlight = env.payments.billing.hasFeature(env.ctx, 'ai');
+      await firstReadStarted;
+
+      // While first read is paused, apply new entitlements granting 'ai'
+      await env.run('changePlan', { plan: 'team', price: 'monthly', quantity: 1 });
+      await env.deliver('entitlements', sub.customerId);
+      expect(customer).toBeDefined();
+
+      // Release the paused initial read; it returns its snapshot (false) but must NOT poison cache
+      gate.release();
+      expect(await inFlight).toBe(false);
+
+      // Next call on the same ctx must re-query and see the newly granted 'ai' feature
+      expect(await env.payments.billing.hasFeature(env.ctx, 'ai')).toBe(true);
+    });
+
+    it('does not poison the cache when a DB lookup fails transiently', async () => {
+      const env = billingEnv();
+      await subscribed(env, 'team', 1);
+
+      const spy = vi
+        .spyOn(env.data.PaymentEntitlement, 'findMany')
+        .mockRejectedValueOnce(new Error('transient db timeout'));
+
+      await expect(env.payments.billing.hasFeature(env.ctx, 'ai')).rejects.toThrow(
+        'transient db timeout',
+      );
+      // Subsequent call on the exact same ctx retries and succeeds
+      expect(await env.payments.billing.hasFeature(env.ctx, 'ai')).toBe(true);
+      expect(spy).toHaveBeenCalledTimes(2);
+    });
+
+    it('returns a fresh copy from features() so caller mutations cannot corrupt the cache', async () => {
+      const env = billingEnv();
+      await subscribed(env, 'team', 1);
+
+      const first = await env.payments.billing.features(env.ctx);
+      first.push('tampered-feature');
+      expect(await env.payments.billing.features(env.ctx)).toEqual(['ai', 'projects']);
+      expect(await env.payments.billing.hasFeature(env.ctx, 'tampered-feature')).toBe(false);
+    });
+
+    it('paginates beyond core 100-row findMany clamp in hasFeature(), features(), and getPlanSubscription', async () => {
+      const env = billingEnv();
+      await subscribed(env, 'starter');
+      const [customer] = await env.data.PaymentBillingCustomer.findMany({});
+
+      // Replace existing entitlements with 250 features (`feature-001` .. `feature-250`)
+      const existingRows = await env.data.PaymentEntitlement.findMany({});
+      for (const row of existingRows) {
+        await env.data.PaymentEntitlement.delete(row.id);
+      }
+      const allFeatures = Array.from(
+        { length: 250 },
+        (_, i) => `feature-${String(i + 1).padStart(3, '0')}`,
+      );
+      await env.data.PaymentEntitlement.createMany(
+        allFeatures.map((feature, idx) => ({
+          id: `00000000-0000-4000-8000-${String(idx + 1).padStart(12, '0')}`,
+          tenantId: 'tenant-a',
+          billingCustomerId: customer.id,
+          provider: env.fake.id,
+          feature,
+          syncedAt: new Date(),
+        })),
+      );
+
+      // Wrap findMany to enforce production core's 100-row limit clamp
+      const origFindMany = env.data.PaymentEntitlement.findMany.bind(env.data.PaymentEntitlement);
+      const findManySpy = vi
+        .spyOn(env.data.PaymentEntitlement, 'findMany')
+        .mockImplementation(async (query: any, opts?: any) => {
+          const allMatching = await origFindMany(query, {});
+          const sorted = [...allMatching].sort((a: any, b: any) =>
+            opts?.orderDir === 'desc'
+              ? String(b.feature).localeCompare(String(a.feature))
+              : String(a.feature).localeCompare(String(b.feature)),
+          );
+          const clampedLimit = Math.min(opts?.limit ?? 100, 100);
+          const offset = opts?.offset ?? 0;
+          return sorted.slice(offset, offset + clampedLimit);
+        });
+
+      const freshCtx = withAuth(env.ctx, { ...env.ctx.auth });
+      expect(await env.payments.billing.hasFeature(freshCtx, 'feature-001')).toBe(true);
+      expect(await env.payments.billing.hasFeature(freshCtx, 'feature-150')).toBe(true);
+      expect(await env.payments.billing.hasFeature(freshCtx, 'feature-250')).toBe(true);
+      expect(await env.payments.billing.hasFeature(freshCtx, 'feature-251')).toBe(false);
+      expect(await env.payments.billing.features(freshCtx)).toEqual(allFeatures);
+      // 250 rows across 100-row pages = 3 pages (100, 100, 50) loaded once and memoized on freshCtx
+      expect(findManySpy).toHaveBeenCalledTimes(3);
+
+      const subView = await env.run<any>('getPlanSubscription', {}, freshCtx);
+      expect(subView.features).toEqual(allFeatures);
+    });
+
+    it('expires cached entitlements after the 5-second TTL on a long-lived context', async () => {
+      let nowMs = Date.parse('2026-12-29T12:00:00.000Z');
+      const fake = createFakePaymentProvider();
+      const payments = createPayments({
+        provider: fake,
+        billing: plans,
+        access: { billing: { roles: ['admin'] } },
+        urls,
+        appId: 'myapp',
+      });
+      const ctx = createPaymentsTestContext(payments, {
+        auth: { userId: 'admin-1', tenantId: 'tenant-a', roles: ['admin'] },
+        time: { now: () => new Date(nowMs) },
+      });
+      const run = async <T = any>(name: string, input: unknown): Promise<T> => {
+        const result = await executeCapability(
+          (payments.capabilities as Record<string, any>)[name],
+          ctx,
+          input,
+        );
+        if (!result.success) throw result.error;
+        return result.data as T;
+      };
+      await payments.syncCatalog();
+      await run('subscribeToPlan', { plan: 'team', price: 'monthly', quantity: 1 });
+      const checkout = [...fake.subscriptionCheckouts.values()].at(-1);
+      if (!checkout) throw new Error('no checkout');
+      const sub = fake.completeSubscriptionCheckout(checkout.id);
+      await deliverTestWebhook(payments, ctx, fake.event('subscription_checkout', checkout.id));
+      await deliverTestWebhook(payments, ctx, fake.event('entitlements', sub.customerId));
+
+      const data = ctx.data as any;
+      const entitlementSpy = vi.spyOn(data.PaymentEntitlement, 'findMany');
+
+      // Warm cache on long-lived context
+      expect(await payments.billing.hasFeature(ctx, 'ai')).toBe(true);
+      expect(entitlementSpy).toHaveBeenCalledTimes(1);
+
+      // Simulate another process revoking 'ai' directly in DB (no in-process invalidation)
+      const rows = await data.PaymentEntitlement.findMany({});
+      const aiRow = rows.find((r: any) => r.feature === 'ai');
+      expect(aiRow).toBeDefined();
+      await data.PaymentEntitlement.delete(aiRow.id);
+      entitlementSpy.mockClear();
+
+      // Still within 5s TTL -> returns cached value without querying DB
+      nowMs += 4_999;
+      expect(await payments.billing.hasFeature(ctx, 'ai')).toBe(true);
+      expect(entitlementSpy).not.toHaveBeenCalled();
+
+      // At 5s TTL boundary -> cache expires, re-queries DB, and denies revoked feature
+      nowMs += 1;
+      expect(await payments.billing.hasFeature(ctx, 'ai')).toBe(false);
+      expect(entitlementSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('invalidates concurrent readers on post-commit even when they read between in-tx write and commit', async () => {
+      const env = billingEnv();
+      await subscribed(env, 'team', 1);
+      const [customer] = await env.data.PaymentBillingCustomer.findMany({});
+      const [ledger] = await env.data.PaymentProviderEvent.findMany({});
+
+      const readerCtx = withAuth(env.ctx, { ...env.ctx.auth });
+      // Snapshot the committed rows before the transaction runs
+      const committedRows = await env.data.PaymentEntitlement.findMany({
+        tenantId: 'tenant-a',
+        billingCustomerId: customer.id,
+      });
+
+      // Set up a transaction wrapper where writes stay isolated in a pending queue until commit
+      const pendingDeletes: string[] = [];
+      let committed = false;
+      const txEntitlementRepo = {
+        ...env.data.PaymentEntitlement,
+        findMany: env.data.PaymentEntitlement.findMany.bind(env.data.PaymentEntitlement),
+        createMany: env.data.PaymentEntitlement.createMany.bind(env.data.PaymentEntitlement),
+        create: env.data.PaymentEntitlement.create.bind(env.data.PaymentEntitlement),
+        delete: async (id: string) => {
+          pendingDeletes.push(id);
+        },
+      };
+
+      const origFindMany = env.data.PaymentEntitlement.findMany.bind(env.data.PaymentEntitlement);
+      vi.spyOn(env.data.PaymentEntitlement, 'findMany').mockImplementation(async (q, opts) => {
+        if (!committed) return committedRows;
+        return origFindMany(q, opts);
+      });
+
+      let allowCommit!: () => void;
+      const beforeCommitReached = new Promise<void>((resolve) => {
+        const allowCommitPromise = new Promise<void>((r) => {
+          allowCommit = r;
+        });
+        const txCtx = {
+          ...withAuth(env.ctx, {
+            userId: 'payments-webhook',
+            tenantId: 'tenant-a',
+            roles: ['system'],
+            scopes: [],
+            provider: 'test',
+          }),
+          __runtime: {
+            ...env.ctx.__runtime,
+            withTransaction: async <T>(fn: (scope: any) => Promise<T>): Promise<T> => {
+              const deferred: Array<() => Promise<void>> = [];
+              const rollback: Array<() => Promise<void>> = [];
+              const scope = {
+                data: {
+                  ...env.ctx.data,
+                  PaymentEntitlement: txEntitlementRepo,
+                },
+                events: env.ctx.events,
+                deferred,
+                rollback,
+              };
+              const out = await fn(scope);
+              // Pause after handler finishes (immediate in-tx invalidation already ran)
+              // but BEFORE commit becomes visible
+              resolve();
+              await allowCommitPromise;
+              // Commit pending deletes to underlying store
+              for (const id of pendingDeletes) {
+                await env.data.PaymentEntitlement.delete(id);
+              }
+              committed = true;
+              for (const cb of deferred) await cb();
+              return out;
+            },
+          },
+        };
+
+        void env.run(
+          'applyProviderState',
+          {
+            ledgerId: ledger.id,
+            observedAt: new Date().toISOString(),
+            changes: [
+              {
+                kind: 'entitlements',
+                customerId: customer.providerCustomerId,
+                features: ['projects'], // revokes 'ai'
+              },
+            ],
+          },
+          txCtx as any,
+        );
+      });
+
+      // Wait until applyEntitlements wrote inside the tx (immediate invalidation fired) but before commit
+      await beforeCommitReached;
+
+      // Concurrent reader reads OLD committed rows (still has 'ai') and caches them under the post-write version
+      expect(await env.payments.billing.hasFeature(readerCtx, 'ai')).toBe(true);
+
+      // Now commit the transaction (fires deferredPostCommit invalidation)
+      allowCommit();
+      // Let commit + deferredPostCommit callbacks flush
+      await new Promise((r) => setTimeout(r, 10));
+
+      // Concurrent reader must NOT stay stale — post-commit invalidation forces reload and denies 'ai'
+      expect(await env.payments.billing.hasFeature(readerCtx, 'ai')).toBe(false);
+    });
+
+    it('invalidates cached uncommitted reads when an entitlement transaction rolls back', async () => {
+      const env = billingEnv();
+      await subscribed(env, 'starter'); // only 'projects', no 'ai'
+      const [customer] = await env.data.PaymentBillingCustomer.findMany({});
+      const [ledger] = await env.data.PaymentProviderEvent.findMany({});
+
+      const uncommittedRows: any[] = [];
+      let txHandlerCtx!: any;
+      const origFindMany = env.data.PaymentEntitlement.findMany.bind(env.data.PaymentEntitlement);
+      const txEntitlementRepo = {
+        ...env.data.PaymentEntitlement,
+        findMany: async (q: any, opts: any) => [
+          ...(await origFindMany(q, opts)),
+          ...uncommittedRows,
+        ],
+        create: async (row: any) => {
+          uncommittedRows.push(row);
+          return row;
+        },
+        createMany: async (rows: any[]) => {
+          uncommittedRows.push(...rows);
+          return rows;
+        },
+        delete: async () => {},
+      };
+
+      const txCtx = {
+        ...withAuth(env.ctx, {
+          userId: 'payments-webhook',
+          tenantId: 'tenant-a',
+          roles: ['system'],
+          scopes: [],
+          provider: 'test',
+        }),
+        __runtime: {
+          ...env.ctx.__runtime,
+          withTransaction: async <T>(fn: (scope: any) => Promise<T>): Promise<T> => {
+            const deferred: Array<() => Promise<void>> = [];
+            const rollback: Array<() => Promise<void>> = [];
+            const scope = {
+              data: {
+                ...env.ctx.data,
+                PaymentEntitlement: txEntitlementRepo,
+              },
+              events: env.ctx.events,
+              deferred,
+              rollback,
+            };
+            try {
+              await fn(scope);
+              // Simulate an in-tx reader caching the uncommitted 'ai' grant on a reused ctx
+              txHandlerCtx = {
+                ...env.ctx,
+                data: scope.data,
+              };
+              expect(await env.payments.billing.hasFeature(txHandlerCtx, 'ai')).toBe(true);
+              // Abort commit (rollback!)
+              throw new Error('simulated commit failure');
+            } catch (err) {
+              uncommittedRows.length = 0;
+              for (const cb of rollback) await cb();
+              throw err;
+            }
+          },
+        },
+      };
+
+      const failed = await env.tryRun(
+        'applyProviderState',
+        {
+          ledgerId: ledger.id,
+          observedAt: new Date().toISOString(),
+          changes: [
+            {
+              kind: 'entitlements',
+              customerId: customer.providerCustomerId,
+              features: ['projects', 'ai'],
+            },
+          ],
+        },
+        txCtx as any,
+      );
+      expect(failed.success).toBe(false);
+
+      // After rollback, neither txHandlerCtx nor env.ctx retains the rolled-back uncommitted 'ai' feature
+      expect(await env.payments.billing.hasFeature(txHandlerCtx, 'ai')).toBe(false);
+      expect(await env.payments.billing.hasFeature(env.ctx, 'ai')).toBe(false);
+    });
+
+    it('snapshots owner identity before awaiting resolveLivemode() so mid-await auth mutation cannot cross-contaminate cache', async () => {
+      const env = billingEnv({
+        billing: { ...plans, customer: 'user' },
+        access: {},
+      });
+      await env.payments.syncCatalog();
+
+      // Subscribe user-1 to 'team' (has 'ai')
+      const user1Ctx = withAuth(env.ctx, {
+        userId: 'user-1',
+        tenantId: 'tenant-a',
+        roles: ['user'],
+        scopes: [],
+        provider: 'test',
+      });
+      await env.run('subscribeToPlan', { plan: 'team', price: 'monthly', quantity: 1 }, user1Ctx);
+      const checkout = [...env.fake.subscriptionCheckouts.values()].at(-1);
+      if (!checkout) throw new Error('no checkout');
+      const sub = env.fake.completeSubscriptionCheckout(checkout.id);
+      await env.deliver('subscription_checkout', checkout.id);
+      await env.deliver('entitlements', sub.customerId);
+
+      // Wrap resolveLivemode to pause on demand
+      const origResolveLivemode = env.fake.resolveLivemode.bind(env.fake);
+      const livemodeGate: { release: (() => void) | null; waiting: (() => void) | null } = {
+        release: null,
+        waiting: null,
+      };
+      vi.spyOn(env.fake, 'resolveLivemode').mockImplementation(async () => {
+        if (livemodeGate.waiting) {
+          const notify = livemodeGate.waiting;
+          livemodeGate.waiting = null;
+          notify();
+          await new Promise<void>((resolve) => {
+            livemodeGate.release = resolve;
+          });
+        }
+        return origResolveLivemode();
+      });
+
+      // Direction 1: start as user-1 (has 'ai'), mutate ctx.auth to user-2 (no 'ai') mid-await
+      const mutableCtx = withAuth(env.ctx, {
+        userId: 'user-1',
+        tenantId: 'tenant-a',
+        roles: ['user'],
+        scopes: [],
+        provider: 'test',
+      });
+      const paused1 = new Promise<void>((r) => {
+        livemodeGate.waiting = r;
+      });
+      const call1 = env.payments.billing.hasFeature(mutableCtx, 'ai');
+      await paused1;
+      (mutableCtx as any).auth = { ...mutableCtx.auth, userId: 'user-2' };
+      livemodeGate.release?.();
+
+      // call1 must resolve using the snapshotted user-1 identity (true) and cache under user-1
+      expect(await call1).toBe(true);
+      // Subsequent call as user-2 must NOT see user-1's cached 'ai' entitlement
+      expect(await env.payments.billing.hasFeature(mutableCtx, 'ai')).toBe(false);
+      // Switching back to user-1 must still see user-1's true entitlement
+      (mutableCtx as any).auth = { ...mutableCtx.auth, userId: 'user-1' };
+      expect(await env.payments.billing.hasFeature(mutableCtx, 'ai')).toBe(true);
+
+      // Direction 2: fresh ctx starts as user-2 (no 'ai'), mutates to user-1 (has 'ai') mid-await
+      const mutableCtx2 = withAuth(env.ctx, {
+        userId: 'user-2',
+        tenantId: 'tenant-a',
+        roles: ['user'],
+        scopes: [],
+        provider: 'test',
+      });
+      const paused2 = new Promise<void>((r) => {
+        livemodeGate.waiting = r;
+      });
+      const call2 = env.payments.billing.hasFeature(mutableCtx2, 'ai');
+      await paused2;
+      (mutableCtx2 as any).auth = { ...mutableCtx2.auth, userId: 'user-1' };
+      livemodeGate.release?.();
+
+      // call2 must resolve using snapshotted user-2 (false), never querying user-1 and storing true under user-2
+      expect(await call2).toBe(false);
+      // Subsequent call as user-1 must resolve true
+      expect(await env.payments.billing.hasFeature(mutableCtx2, 'ai')).toBe(true);
+      // Switching back to user-2 must still be false (not poisoned with user-1's true)
+      (mutableCtx2 as any).auth = { ...mutableCtx2.auth, userId: 'user-2' };
+      expect(await env.payments.billing.hasFeature(mutableCtx2, 'ai')).toBe(false);
+    });
+
+    it('reads and caches from one data source when ctx.data is swapped mid-read', async () => {
+      const env = billingEnv();
+      await subscribed(env, 'starter'); // data source A grants 'projects', not 'ai'
+      const dataA = env.data;
+      const [customer] = await dataA.PaymentBillingCustomer.findMany({});
+      const findInB = vi.fn(async () => [
+        { id: 'ent-b', tenantId: 'tenant-a', billingCustomerId: customer.id, feature: 'ai' },
+      ]);
+      const dataB = {
+        ...dataA,
+        PaymentBillingCustomer: { findMany: async () => [customer] },
+        PaymentEntitlement: { findMany: findInB },
+      };
+
+      // Swap while the customer is being resolved.
+      const ctx = withAuth(env.ctx, { ...env.ctx.auth }) as any;
+      const findCustomers = dataA.PaymentBillingCustomer.findMany.bind(
+        dataA.PaymentBillingCustomer,
+      );
+      const customerSpy = vi
+        .spyOn(dataA.PaymentBillingCustomer, 'findMany')
+        .mockImplementationOnce(async (q: any, opts: any) => {
+          const rows = await findCustomers(q, opts);
+          ctx.data = dataB;
+          return rows;
+        });
+      expect(await env.payments.billing.features(ctx)).toEqual(['projects']);
+      expect(ctx.data).toBe(dataB);
+      expect(findInB).not.toHaveBeenCalled();
+
+      // A's entry is A's, and is still served from memory.
+      ctx.data = dataA;
+      expect(await env.payments.billing.features(ctx)).toEqual(['projects']);
+      expect(customerSpy).toHaveBeenCalledTimes(1);
+      // B gets its own load.
+      ctx.data = dataB;
+      expect(await env.payments.billing.features(ctx)).toEqual(['ai']);
+
+      // Swap while the livemode is being resolved, before any repository lookup.
+      const early = withAuth(env.ctx, { ...env.ctx.auth }) as any;
+      findInB.mockClear();
+      const resolveLivemode = env.fake.resolveLivemode.bind(env.fake);
+      vi.spyOn(env.fake, 'resolveLivemode').mockImplementationOnce(async () => {
+        early.data = dataB;
+        return resolveLivemode();
+      });
+      expect(await env.payments.billing.features(early)).toEqual(['projects']);
+      expect(findInB).not.toHaveBeenCalled();
+      expect(await env.payments.billing.features(early)).toEqual(['ai']);
+    });
+
+    /** A tenant without 'ai', and a transaction view of its data with an uncommitted 'ai' grant. */
+    async function uncommittedGrant() {
+      const env = billingEnv();
+      await subscribed(env, 'starter');
+      const uncommitted: any[] = [];
+      const base = env.data.PaymentEntitlement;
+      const findMany = vi.fn(async (q: any, opts: any) => [
+        ...(await base.findMany(q, opts)),
+        ...uncommitted,
+      ]);
+      const create = async (row: any) => {
+        uncommitted.push(row);
+        return row;
+      };
+      const data = {
+        ...env.data,
+        PaymentEntitlement: { findMany, create, delete: async () => {} },
+      };
+      return { env, uncommitted, findMany, data };
+    }
+
+    it('never memoizes inside a transaction without rollback callbacks (core 0.8.3-0.8.7)', async () => {
+      const { env, uncommitted, findMany, data } = await uncommittedGrant();
+      const [customer] = await env.data.PaymentBillingCustomer.findMany({});
+      const deferred: Array<() => Promise<void>> = [];
+      // The handler context core 0.8.3-0.8.7 builds: a scope and post-commit queue, no rollback.
+      const scope = { data, events: env.ctx.events, deferred };
+      const txCtx = {
+        ...withAuth(env.ctx, { ...env.ctx.auth }),
+        data,
+        __runtime: {
+          ...env.ctx.__runtime,
+          transactionScope: scope,
+          deferredPostCommit: deferred,
+        },
+      } as any;
+      expect(await env.payments.billing.hasFeature(txCtx, 'ai')).toBe(false);
+
+      const [ledger] = await env.data.PaymentProviderEvent.findMany({});
+      const systemAuth = {
+        userId: 'payments-webhook',
+        tenantId: 'tenant-a',
+        roles: ['system'],
+        scopes: [],
+        provider: 'test',
+      };
+      await env.run(
+        'applyProviderState',
+        {
+          ledgerId: ledger.id,
+          observedAt: new Date().toISOString(),
+          changes: [
+            {
+              kind: 'entitlements',
+              customerId: customer.providerCustomerId,
+              features: ['projects', 'ai'],
+            },
+          ],
+        },
+        { ...txCtx, auth: systemAuth },
+      );
+      expect(uncommitted.map((row) => row.feature)).toEqual(['ai']);
+      // Invalidation after commit is still registered.
+      expect(deferred.length).toBeGreaterThan(0);
+
+      // Read-after-write works, and each check reads the database.
+      findMany.mockClear();
+      expect(await env.payments.billing.hasFeature(txCtx, 'ai')).toBe(true);
+      expect(await env.payments.billing.hasFeature(txCtx, 'ai')).toBe(true);
+      expect(findMany).toHaveBeenCalledTimes(2);
+
+      // Roll back: old core runs no callback, yet no context remembers the grant.
+      uncommitted.length = 0;
+      expect(await env.payments.billing.hasFeature(txCtx, 'ai')).toBe(false);
+      expect(await env.payments.billing.hasFeature(env.ctx, 'ai')).toBe(false);
+    });
+
+    it('memoizes inside a transaction that provides rollback callbacks (core 0.8.8+)', async () => {
+      const { env, findMany, data } = await uncommittedGrant();
+      const deferred: Array<() => Promise<void>> = [];
+      const rollback: Array<() => Promise<void>> = [];
+      const txCtx = {
+        ...withAuth(env.ctx, { ...env.ctx.auth }),
+        data,
+        __runtime: {
+          ...env.ctx.__runtime,
+          transactionScope: { data, events: env.ctx.events, deferred, rollback },
+          deferredPostCommit: deferred,
+          deferredRollback: rollback,
+        },
+      } as any;
+      expect(await env.payments.billing.hasFeature(txCtx, 'projects')).toBe(true);
+      expect(await env.payments.billing.hasFeature(txCtx, 'ai')).toBe(false);
+      expect(findMany).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('getPlanSubscription parallelization', () => {
+    it('surfaces the subscription error without unhandled rejections when both entities are missing', async () => {
+      const env = billingEnv();
+      await subscribed(env, 'team', 1);
+      const { PaymentSubscription: _s, PaymentEntitlement: _e, ...data } = env.data;
+      const ctx = { ...withAuth(env.ctx, { ...env.ctx.auth }), data } as any;
+
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => {
+        unhandled.push(reason);
+      };
+      process.on('unhandledRejection', onUnhandled);
+      try {
+        const result = await env.tryRun('getPlanSubscription', {}, ctx);
+        await new Promise((r) => setTimeout(r, 25));
+        expect(result.success).toBe(false);
+        if (!result.success) {
+          expect(result.error.message).toContain('Entity "PaymentSubscription" is not registered');
+        }
+        expect(unhandled).toEqual([]);
+      } finally {
+        process.off('unhandledRejection', onUnhandled);
+      }
+    });
+
+    it('fetches subscription and entitlements concurrently and returns exact shape', async () => {
+      const env = billingEnv();
+      await subscribed(env, 'team', 2);
+
+      let inFlight = 0;
+      let maxConcurrent = 0;
+      const origSubFindMany = env.data.PaymentSubscription.findMany.bind(
+        env.data.PaymentSubscription,
+      );
+      const origEntFindMany = env.data.PaymentEntitlement.findMany.bind(
+        env.data.PaymentEntitlement,
+      );
+
+      let releaseBoth: (() => void) | null = null;
+      const bothStarted = new Promise<void>((resolve) => {
+        const enter = async () => {
+          inFlight++;
+          if (inFlight > maxConcurrent) maxConcurrent = inFlight;
+          if (inFlight === 2) resolve();
+          await new Promise<void>((r) => {
+            const check = () => {
+              if (releaseBoth) r();
+              else setTimeout(check, 1);
+            };
+            check();
+          });
+        };
+        vi.spyOn(env.data.PaymentSubscription, 'findMany').mockImplementation(async (q, opts) => {
+          await enter();
+          try {
+            return await origSubFindMany(q, opts);
+          } finally {
+            inFlight--;
+          }
+        });
+        vi.spyOn(env.data.PaymentEntitlement, 'findMany').mockImplementation(async (q, opts) => {
+          await enter();
+          try {
+            return await origEntFindMany(q, opts);
+          } finally {
+            inFlight--;
+          }
+        });
+      });
+
+      const call = env.run<any>('getPlanSubscription', {});
+      await bothStarted;
+      releaseBoth = () => {};
+      const result = await call;
+
+      expect(maxConcurrent).toBe(2);
+      expect(result.subscription).toMatchObject({
+        status: 'active',
+        plan: 'team',
+        planPrice: 'monthly',
+        quantity: 2,
+      });
+      expect(result.features).toEqual(['ai', 'projects']);
+      expect(Array.isArray(result.invoices)).toBe(true);
+    });
+
+    it('skips invoice lookup when customer exists without any subscription', async () => {
+      const env = billingEnv();
+      await env.payments.billing.purchase(env.ctx, {
+        description: 'One-off credits',
+        currency: 'usd',
+        amount: 500,
+      });
+      const invoiceSpy = vi.spyOn(env.data.PaymentInvoice, 'findMany');
+
+      const result = await env.run<any>('getPlanSubscription', {});
+      expect(result).toEqual({ subscription: null, invoices: [], features: [] });
+      expect(invoiceSpy).not.toHaveBeenCalled();
+    });
+
+    it('propagates errors cleanly without querying invoices when subscription lookup fails', async () => {
+      const env = billingEnv();
+      await subscribed(env, 'team', 1);
+
+      vi.spyOn(env.data.PaymentSubscription, 'findMany').mockRejectedValueOnce(
+        new PlumbusError(ErrorCode.Internal, 'subscription query failed'),
+      );
+      const invoiceSpy = vi.spyOn(env.data.PaymentInvoice, 'findMany');
+
+      const result = await env.tryRun('getPlanSubscription', {});
+      expect(result.success).toBe(false);
+      if (!result.success) {
+        expect(result.error.code).toBe(ErrorCode.Internal);
+        expect(result.error.message).toContain('subscription query failed');
+      }
+      expect(invoiceSpy).not.toHaveBeenCalled();
+    });
+
+    it('propagates errors cleanly without querying invoices when entitlement lookup fails', async () => {
+      const env = billingEnv();
+      await subscribed(env, 'team', 1);
+
+      vi.spyOn(env.data.PaymentEntitlement, 'findMany').mockRejectedValueOnce(
+        new PlumbusError(ErrorCode.Internal, 'entitlement query failed'),
+      );
+      const invoiceSpy = vi.spyOn(env.data.PaymentInvoice, 'findMany');
+
+      const result = await env.tryRun('getPlanSubscription', {});
+      expect(result.success).toBe(false);
+      if (!result.success) {
+        expect(result.error.code).toBe(ErrorCode.Internal);
+        expect(result.error.message).toContain('entitlement query failed');
+      }
+      expect(invoiceSpy).not.toHaveBeenCalled();
+    });
+
+    it('drains both parallel lookups and preserves deterministic subscription-first error precedence on simultaneous failure', async () => {
+      const env = billingEnv();
+      await subscribed(env, 'team', 1);
+
+      let rejectSubscription!: (err: Error) => void;
+      let subscriptionSettled = false;
+      vi.spyOn(env.data.PaymentSubscription, 'findMany').mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectSubscription = (err) => {
+              subscriptionSettled = true;
+              reject(err);
+            };
+          }),
+      );
+      // Entitlements fails immediately, before subscription settles
+      vi.spyOn(env.data.PaymentEntitlement, 'findMany').mockRejectedValueOnce(
+        new PlumbusError(ErrorCode.Internal, 'entitlement query failed'),
+      );
+      const invoiceSpy = vi.spyOn(env.data.PaymentInvoice, 'findMany');
+
+      let settled = false;
+      const runPromise = env.tryRun('getPlanSubscription', {}).then((res) => {
+        settled = true;
+        return res;
+      });
+
+      // Wait a turn to confirm getPlanSubscription waits for subscription to settle (draining both)
+      await new Promise((r) => setTimeout(r, 10));
+      expect(settled).toBe(false);
+
+      rejectSubscription(new PlumbusError(ErrorCode.Internal, 'subscription query failed'));
+      const result = await runPromise;
+
+      expect(subscriptionSettled).toBe(true);
+      expect(result.success).toBe(false);
+      if (!result.success) {
+        expect(result.error.code).toBe(ErrorCode.Internal);
+        expect(result.error.message).toContain('subscription query failed');
+      }
+      expect(invoiceSpy).not.toHaveBeenCalled();
     });
   });
 

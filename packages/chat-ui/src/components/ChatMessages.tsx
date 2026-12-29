@@ -15,18 +15,37 @@ const ChatMessageItem = memo(function ChatMessageItem({ message }: { message: Ch
   );
 });
 
-export function ChatMessages({
+const CommittedMessageList = memo(function CommittedMessageList({
   messages,
-  className,
 }: {
   messages: ChatUiMessage[];
-  className?: string;
 }) {
   return (
-    <div className={className}>
+    <>
       {messages.map((m, i) => (
         <ChatMessageItem key={`${m.role}-${i}`} message={m} />
       ))}
+    </>
+  );
+});
+
+export const ChatMessages = memo(function ChatMessages({
+  messages,
+  streamingMessage,
+  className,
+}: {
+  messages: ChatUiMessage[];
+  streamingMessage?: ChatUiMessage | null;
+  className?: string;
+}) {
+  // Keep committed history inside a memoized sibling component separate from
+  // the live streaming bubble so ChatMessages reconciles at most 2 children per
+  // streaming frame (true O(1) allocation and React fiber work). On
+  // turn.completed the final bubble commits into CommittedMessageList.
+  return (
+    <div className={className}>
+      <CommittedMessageList messages={messages} />
+      {streamingMessage ? <ChatMessageItem message={streamingMessage} /> : null}
     </div>
   );
-}
+});
