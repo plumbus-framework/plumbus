@@ -165,6 +165,77 @@ describe('Observability', () => {
         // Labels should be sorted: a="2",z="1"
         expect(output).toContain('test{a="2",z="1"} 1');
       });
+
+      it('produces deterministic keys and value parity for 0, 1, 2, 5, and >16 labels regardless of insertion order', () => {
+        const registry = createMetricsRegistry();
+        const c = registry.counter('multi_label_total', 'Multi-label counter');
+        const h = registry.histogram('multi_label_ms', 'Multi-label histogram');
+        const g = registry.gauge('multi_label_gauge', 'Multi-label gauge');
+
+        // 0 labels: undefined and empty object share the unlabeled series
+        c.inc();
+        c.inc({}, 2);
+        expect(c.get()).toBe(3);
+        expect(c.get({})).toBe(3);
+
+        // 1 label
+        c.inc({ consumer: 'orders.created' }, 4);
+        expect(c.get({ consumer: 'orders.created' })).toBe(4);
+
+        // 2 labels: both key orders map to the exact same series
+        c.inc({ kind: 'query', capability: 'orders.getOrder' }, 2);
+        c.inc({ capability: 'orders.getOrder', kind: 'query' }, 3);
+        expect(c.get({ capability: 'orders.getOrder', kind: 'query' })).toBe(5);
+        expect(c.get({ kind: 'query', capability: 'orders.getOrder' })).toBe(5);
+
+        // 5 labels: reversed insertion order maps to the same sorted series
+        const fiveA = {
+          tenant: 't1',
+          domain: 'orders',
+          status: '200',
+          route: '/api/orders/create',
+          method: 'POST',
+        };
+        const fiveB = {
+          method: 'POST',
+          route: '/api/orders/create',
+          status: '200',
+          domain: 'orders',
+          tenant: 't1',
+        };
+        c.inc(fiveA, 1);
+        c.inc(fiveB, 6);
+        h.observe(12, fiveA);
+        h.observe(18, fiveB);
+        g.set(42, fiveA);
+        expect(c.get(fiveB)).toBe(7);
+        expect(h.getCount(fiveB)).toBe(2);
+        expect(h.getSum(fiveA)).toBe(30);
+        expect(g.get(fiveB)).toBe(42);
+
+        // >16 labels (exercises Array.sort fallback path)
+        const manyA: Record<string, string> = {};
+        const manyB: Record<string, string> = {};
+        for (let i = 19; i >= 0; i--) {
+          manyA[`k${String(i).padStart(2, '0')}`] = `v${i}`;
+        }
+        for (let i = 0; i < 20; i++) {
+          manyB[`k${String(i).padStart(2, '0')}`] = `v${i}`;
+        }
+        c.inc(manyA, 2);
+        c.inc(manyB, 3);
+        expect(c.get(manyB)).toBe(5);
+
+        const serialized = registry.serialize();
+        expect(serialized).toContain('multi_label_total 3');
+        expect(serialized).toContain('multi_label_total{consumer="orders.created"} 4');
+        expect(serialized).toContain(
+          'multi_label_total{capability="orders.getOrder",kind="query"} 5',
+        );
+        expect(serialized).toContain(
+          'multi_label_total{domain="orders",method="POST",route="/api/orders/create",status="200",tenant="t1"} 7',
+        );
+      });
     });
   });
 

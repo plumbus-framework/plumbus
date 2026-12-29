@@ -10,6 +10,7 @@ import {
   buildSearchVectorIndexName,
   collectExtensionsForStatements,
   collectRequiredExtensions,
+  evaluateInMemoryTextSearch,
   resolveEntityIndexName,
 } from '../search-vector.js';
 
@@ -272,5 +273,143 @@ describe('Stage 2 search-vector helpers & Drizzle DDL', () => {
         searchVectors: { content: { config: 'english', columns: ['title'] } },
       }),
     ).toThrow(/collides with an existing index/);
+  });
+});
+
+describe('evaluateInMemoryTextSearch (cached tokenization & parity)', () => {
+  const vectorDef = {
+    config: 'english' as const,
+    columns: [
+      { field: 'title', weight: 'A' as const },
+      { field: 'summary', weight: 'B' as const },
+      { field: 'body', weight: 'D' as const },
+    ],
+  };
+
+  it('immediately invalidates cached tokens when a row is mutated in place', () => {
+    const row: Record<string, unknown> = {
+      id: 'row-1',
+      title: 'Quarterly billing report',
+      summary: 'Enterprise settlements',
+      body: 'No refunds recorded',
+    };
+    const rows = [row];
+
+    // Prime cache
+    expect(evaluateInMemoryTextSearch(rows, vectorDef, 'billing', 'websearch')).toHaveLength(1);
+    expect(evaluateInMemoryTextSearch(rows, vectorDef, 'refunds', 'websearch')).toHaveLength(1);
+
+    // Mutate title and body in place on the exact same object reference
+    row.title = 'Annual audit summary';
+    row.body = null;
+
+    expect(evaluateInMemoryTextSearch(rows, vectorDef, 'billing', 'websearch')).toHaveLength(0);
+    expect(evaluateInMemoryTextSearch(rows, vectorDef, 'refunds', 'websearch')).toHaveLength(0);
+    const auditHits = evaluateInMemoryTextSearch(rows, vectorDef, 'audit', 'websearch');
+    expect(auditHits).toHaveLength(1);
+    expect(auditHits[0]?.score).toBeCloseTo(1.0);
+  });
+
+  it('does not serve stale tokens when a field holds a mutated non-primitive object', () => {
+    const box = {
+      text: 'alpha',
+      toString() {
+        return this.text;
+      },
+    };
+    const rows = [{ id: 'obj-1', title: box, summary: null, body: undefined }];
+
+    expect(evaluateInMemoryTextSearch(rows, vectorDef, 'alpha', 'websearch')).toHaveLength(1);
+    box.text = 'omega';
+    expect(evaluateInMemoryTextSearch(rows, vectorDef, 'alpha', 'websearch')).toHaveLength(0);
+    expect(evaluateInMemoryTextSearch(rows, vectorDef, 'omega', 'websearch')).toHaveLength(1);
+  });
+
+  it('handles non-string, null, undefined, and boolean field values cleanly', () => {
+    const rows = [
+      { id: 'n1', title: 2026, summary: true, body: null },
+      { id: 'n2', title: undefined, summary: null, body: 'order 9981 confirmed' },
+    ];
+
+    const yearHits = evaluateInMemoryTextSearch(rows, vectorDef, '2026 true', 'plain');
+    expect(yearHits.map((m) => m.row.id)).toEqual(['n1']);
+    expect(yearHits[0]?.score).toBeCloseTo(1.4);
+
+    const numHits = evaluateInMemoryTextSearch(rows, vectorDef, '"order 9981"', 'websearch');
+    expect(numHits.map((m) => m.row.id)).toEqual(['n2']);
+    expect(numHits[0]?.score).toBeCloseTo(0.2);
+  });
+
+  it('maintains separate cached token views across multiple search vectors on the same rows', () => {
+    const titleOnly = {
+      config: 'simple' as const,
+      columns: [{ field: 'title', weight: 'A' as const }],
+    };
+    const bodyWeightedA = {
+      config: 'simple' as const,
+      columns: [{ field: 'body', weight: 'A' as const }],
+    };
+    const rows = [{ id: 'm1', title: 'postgres', body: 'drizzle' }];
+
+    expect(evaluateInMemoryTextSearch(rows, titleOnly, 'postgres', 'websearch')).toHaveLength(1);
+    expect(evaluateInMemoryTextSearch(rows, titleOnly, 'drizzle', 'websearch')).toHaveLength(0);
+    expect(evaluateInMemoryTextSearch(rows, bodyWeightedA, 'drizzle', 'websearch')).toHaveLength(1);
+    expect(evaluateInMemoryTextSearch(rows, bodyWeightedA, 'postgres', 'websearch')).toHaveLength(
+      0,
+    );
+    // Re-query first vector to confirm no cache thrash or overwrite
+    const again = evaluateInMemoryTextSearch(rows, titleOnly, 'postgres', 'websearch');
+    expect(again).toHaveLength(1);
+    expect(again[0]?.score).toBeCloseTo(1.0);
+  });
+
+  it('preserves phrase, negation, OR, and multi-field weighting parity across 2,000 rows', () => {
+    const rows = Array.from({ length: 2000 }, (_, i) => ({
+      id: `r-${i}`,
+      title:
+        i % 4 === 0
+          ? `Financial report ${i} for enterprise billing`
+          : `Operational update ${i} for region ${i % 10}`,
+      summary: i % 2 === 0 ? 'Billing reconciliation and invoice settlement' : 'General notes',
+      body:
+        i % 10 === 0
+          ? 'Contains refund notice and financial report archive.'
+          : 'Routine financial report processing for customers.',
+    }));
+
+    // Run twice to exercise both cold-build and warm-cache paths and assert exact parity
+    const cold = evaluateInMemoryTextSearch(
+      rows,
+      vectorDef,
+      '"financial report" billing -refund',
+      'websearch',
+    );
+    const warm = evaluateInMemoryTextSearch(
+      rows,
+      vectorDef,
+      '"financial report" billing -refund',
+      'websearch',
+    );
+
+    expect(warm).toEqual(cold);
+    // Rows with i % 2 === 0 (has billing in summary/title) AND i % 10 !== 0 (no refund) = 800 rows
+    expect(warm).toHaveLength(800);
+
+    // i = 4 has "financial", "report", "billing" all in A-weighted title -> score = 3.0
+    const row4 = warm.find((m) => m.row.id === 'r-4');
+    expect(row4?.score).toBeCloseTo(3.0);
+
+    // i = 2 has "financial report" in D-weighted body (0.1 + 0.1) and "billing" in B-weighted summary (0.4) -> 0.6
+    const row2 = warm.find((m) => m.row.id === 'r-2');
+    expect(row2?.score).toBeCloseTo(0.6);
+
+    // Phrase negation excludes exact phrase while keeping rows with separated terms
+    const negPhrase = evaluateInMemoryTextSearch(
+      rows,
+      vectorDef,
+      'billing -"financial report"',
+      'websearch',
+    );
+    expect(negPhrase).toHaveLength(0);
   });
 });

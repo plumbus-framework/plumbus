@@ -115,7 +115,7 @@ import { CapabilityRegistry } from '../../execution/capability-registry.js';
 import { FlowRegistry } from '../../flows/registry.js';
 import type { TranslationDefinition } from '../../types/translation.js';
 import type { ServerConfig } from '../bootstrap.js';
-import { createServer } from '../bootstrap.js';
+import { createServer, wrapAIServiceWithDynamicOverrides } from '../bootstrap.js';
 import { GENERIC_INTERNAL_MESSAGE } from '../../errors/http.js';
 
 // ── Helpers ──
@@ -667,6 +667,171 @@ describe('Server Bootstrap', () => {
       // Calling AI should trigger the resolver
       await deps.ai.generateWithUsage({ prompt: 'test', input: {} });
       expect(resolver).toHaveBeenCalledWith(db);
+    });
+
+    it('coalesces 50 concurrent withContext().generate() calls into 1 DB query via singleflight', async () => {
+      const db = { execute: vi.fn(async () => []) } as any;
+      let releaseResolver!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        releaseResolver = resolve;
+      });
+      const resolver = vi.fn(async () => {
+        await gate;
+        return {
+          defaultModel: 'gpt-4o',
+          promptOverrides: { summarize: { model: 'gpt-4o' } },
+        };
+      });
+
+      const baseConfig: any = {
+        providers: {},
+        defaultProvider: 'openai',
+        defaultModel: 'gpt-4o-mini',
+      };
+      const base = { ...mockAIService } as any;
+      const wrapped = wrapAIServiceWithDynamicOverrides(base, baseConfig, resolver, db);
+
+      // Fire 50 concurrent calls across distinct withContext() clones (default TTL = 0)
+      const calls = Array.from({ length: 50 }, (_, i) =>
+        wrapped
+          .withContext({ tenantId: 't1', actor: `u-${i}` })
+          .generate({ prompt: 'summarize', input: {} }),
+      );
+
+      releaseResolver();
+      await Promise.all(calls);
+
+      expect(resolver).toHaveBeenCalledTimes(1);
+      expect(baseConfig.defaultModel).toBe('gpt-4o');
+      expect(baseConfig.promptOverrides).toEqual({ summarize: { model: 'gpt-4o' } });
+    });
+
+    it('resolves fresh on sequential calls when aiOverridesCacheTtlMs is 0 (default)', async () => {
+      const db = { execute: vi.fn(async () => []) } as any;
+      let version = 0;
+      const resolver = vi.fn(async () => {
+        version++;
+        return { defaultModel: `model-v${version}` };
+      });
+      const baseConfig: any = {
+        providers: {},
+        defaultProvider: 'openai',
+        defaultModel: 'initial',
+      };
+      const wrapped = wrapAIServiceWithDynamicOverrides(
+        { ...mockAIService } as any,
+        baseConfig,
+        resolver,
+        db,
+        { cacheTtlMs: 0 },
+      );
+
+      await wrapped.withContext({ tenantId: 't1' }).generate({ prompt: 'p', input: {} });
+      expect(baseConfig.defaultModel).toBe('model-v1');
+
+      await wrapped.withContext({ tenantId: 't1' }).generate({ prompt: 'p', input: {} });
+      expect(baseConfig.defaultModel).toBe('model-v2');
+      expect(resolver).toHaveBeenCalledTimes(2);
+    });
+
+    it('caches overrides across withContext() clones within cacheTtlMs, refreshes after expiry, and never caches errors', async () => {
+      vi.useFakeTimers();
+      try {
+        vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
+        const db = { execute: vi.fn(async () => []) } as any;
+        const resolver = vi
+          .fn()
+          .mockResolvedValueOnce({
+            defaultModel: 'model-v1',
+            promptOverrides: { p1: { model: 'model-v1' } },
+          })
+          .mockRejectedValueOnce(new Error('db transient failure'))
+          .mockResolvedValueOnce({
+            defaultModel: 'model-v2',
+            promptOverrides: { p1: { model: 'model-v2' } },
+          });
+
+        const baseConfig: any = {
+          providers: {},
+          defaultProvider: 'openai',
+          defaultModel: 'env-default',
+        };
+        const wrapped = wrapAIServiceWithDynamicOverrides(
+          { ...mockAIService } as any,
+          baseConfig,
+          resolver,
+          db,
+          { cacheTtlMs: 5_000 },
+        );
+
+        // First call populates cache
+        await wrapped.withContext({ tenantId: 't1' }).generate({ prompt: 'p1', input: {} });
+        expect(resolver).toHaveBeenCalledTimes(1);
+        expect(baseConfig.defaultModel).toBe('model-v1');
+
+        // Within TTL: generate, generateWithUsage, and streamGenerate all hit cache
+        vi.advanceTimersByTime(2_000);
+        await wrapped.withContext({ tenantId: 't2' }).generate({ prompt: 'p1', input: {} });
+        await wrapped
+          .withContext({ tenantId: 't3' })
+          .generateWithUsage({ prompt: 'p1', input: {} });
+        for await (const _chunk of wrapped
+          .withContext({ tenantId: 't4' })
+          .streamGenerate({ prompt: 'p1', input: {} })) {
+          // drain
+        }
+        expect(resolver).toHaveBeenCalledTimes(1);
+
+        // Past TTL: resolver fails -> error propagates and is NOT cached
+        vi.advanceTimersByTime(3_500);
+        await expect(
+          wrapped.withContext({ tenantId: 't5' }).generate({ prompt: 'p1', input: {} }),
+        ).rejects.toThrow('db transient failure');
+        expect(resolver).toHaveBeenCalledTimes(2);
+
+        // Immediate retry after error calls resolver again and caches v2
+        await wrapped.withContext({ tenantId: 't6' }).generate({ prompt: 'p1', input: {} });
+        expect(resolver).toHaveBeenCalledTimes(3);
+        expect(baseConfig.defaultModel).toBe('model-v2');
+        expect(baseConfig.promptOverrides).toEqual({ p1: { model: 'model-v2' } });
+
+        // Subsequent call within new TTL hits v2 cache
+        await wrapped.withContext({ tenantId: 't7' }).generate({ prompt: 'p1', input: {} });
+        expect(resolver).toHaveBeenCalledTimes(3);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('forwards ServerConfig.aiOverridesCacheTtlMs from createServer', async () => {
+      const db = { execute: vi.fn(async () => []) } as any;
+      const resolver = vi.fn(async () => ({ defaultModel: 'gpt-4o' }));
+      createServer(
+        makeServerConfig({
+          config: makeConfig(makeAiConfig()),
+          db,
+          resolveAiOverrides: resolver,
+          aiOverridesCacheTtlMs: 30_000,
+        }),
+      );
+
+      const routeConfigArg = (registerAllRoutes as any).mock.calls.at(-1)?.[2];
+      const deps1 = routeConfigArg.createDependencies({
+        userId: 'u1',
+        tenantId: 't1',
+        roles: ['admin'],
+        permissions: [],
+      });
+      const deps2 = routeConfigArg.createDependencies({
+        userId: 'u2',
+        tenantId: 't1',
+        roles: ['admin'],
+        permissions: [],
+      });
+
+      await deps1.ai.generateWithUsage({ prompt: 'test', input: {} });
+      await deps2.ai.generateWithUsage({ prompt: 'test', input: {} });
+      expect(resolver).toHaveBeenCalledTimes(1);
     });
   });
 

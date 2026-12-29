@@ -38,10 +38,40 @@ export interface MetricsRegistry {
 /** Key for label lookup in maps */
 function labelKey(labels?: MetricLabels): string {
   if (!labels) return '';
-  return Object.entries(labels)
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([k, v]) => `${k}="${v}"`)
-    .join(',');
+  const keys = Object.keys(labels);
+  const len = keys.length;
+  if (len === 0) return '';
+  if (len === 1) {
+    const k = keys[0] as string;
+    return `${k}="${labels[k]}"`;
+  }
+  if (len === 2) {
+    const a = keys[0] as string;
+    const b = keys[1] as string;
+    return a < b
+      ? `${a}="${labels[a]}",${b}="${labels[b]}"`
+      : `${b}="${labels[b]}",${a}="${labels[a]}"`;
+  }
+  if (len <= 16) {
+    for (let i = 1; i < len; i++) {
+      const cur = keys[i] as string;
+      let j = i - 1;
+      while (j >= 0 && (keys[j] as string) > cur) {
+        keys[j + 1] = keys[j] as string;
+        j--;
+      }
+      keys[j + 1] = cur;
+    }
+  } else {
+    keys.sort();
+  }
+  const first = keys[0] as string;
+  let out = `${first}="${labels[first]}"`;
+  for (let i = 1; i < len; i++) {
+    const k = keys[i] as string;
+    out += `,${k}="${labels[k]}"`;
+  }
+  return out;
 }
 
 export interface MetricsRegistryOptions {
@@ -74,8 +104,13 @@ export function createMetricsRegistry(options?: MetricsRegistryOptions): Metrics
       return {
         inc(labels?: MetricLabels, value = 1) {
           const key = labelKey(labels);
-          if (!entry.values.has(key) && entry.values.size >= maxSeriesPerMetric) return;
-          entry.values.set(key, (entry.values.get(key) ?? 0) + value);
+          const existing = entry.values.get(key);
+          if (existing === undefined) {
+            if (entry.values.size >= maxSeriesPerMetric) return;
+            entry.values.set(key, value);
+          } else {
+            entry.values.set(key, existing + value);
+          }
         },
         get(labels?: MetricLabels) {
           return entry.values.get(labelKey(labels)) ?? 0;
@@ -117,7 +152,7 @@ export function createMetricsRegistry(options?: MetricsRegistryOptions): Metrics
       return {
         set(value: number, labels?: MetricLabels) {
           const key = labelKey(labels);
-          if (!entry.values.has(key) && entry.values.size >= maxSeriesPerMetric) return;
+          if (entry.values.size >= maxSeriesPerMetric && !entry.values.has(key)) return;
           entry.values.set(key, value);
         },
         get(labels?: MetricLabels) {
