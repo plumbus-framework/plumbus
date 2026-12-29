@@ -379,19 +379,59 @@ function doesObjectSlotMatch(
 
 function validateAncestorSlots(
   ancestorSlots: readonly AncestorSlotGuard[],
-  snapshottedShapes?: Map<unknown, unknown>,
+  liveRawShapes?: ReadonlyMap<unknown, Record<string, unknown>>,
 ): boolean {
   for (let i = 0; i < ancestorSlots.length; i += 1) {
     const slot = ancestorSlots[i];
     if (!slot) return false;
     if (slot.kind === 'array') {
       if (!doesArraySlotMatch(slot.ref, slot.index, slot.expected)) return false;
-    } else if (!doesObjectSlotMatch(slot.ref, slot.key, slot.expected)) {
-      snapshottedShapes?.delete(slot.def);
-      return false;
+    } else {
+      const target = liveRawShapes?.get(slot.def) ?? slot.ref;
+      if (!doesObjectSlotMatch(target, slot.key, slot.expected)) {
+        return false;
+      }
     }
   }
   return true;
+}
+
+/**
+ * Re-snapshot any prefetched/snapshotted object whose live `rawShape` was mutated
+ * after its `shapeFn()` ran (e.g. an earlier field removed/replaced a sibling on a
+ * parent or grandparent shape), without calling `shapeFn()` a second time.
+ */
+function refreshMutatedSnapshots(
+  snapshots: Map<unknown, ObjectShapeSnapshot>,
+  excludeShared: ReadonlySet<Record<string, unknown>>,
+): void {
+  for (const [def, snap] of snapshots) {
+    if (snap.rawShape === null || excludeShared.has(snap.rawShape)) continue;
+    const current = createObjectShapeSnapshot(snap.rawShape);
+    if (
+      snap.expectedFields === null ||
+      current.expectedFields === null ||
+      !doFieldsMatch(current.expectedFields, snap.expectedFields)
+    ) {
+      snapshots.set(def, current);
+    }
+  }
+}
+
+function collectSharedRawShapes(
+  snapshots: ReadonlyMap<unknown, ObjectShapeSnapshot>,
+): Set<Record<string, unknown>> {
+  const seen = new Set<Record<string, unknown>>();
+  const shared = new Set<Record<string, unknown>>();
+  for (const snap of snapshots.values()) {
+    if (snap.rawShape === null) continue;
+    if (seen.has(snap.rawShape)) {
+      shared.add(snap.rawShape);
+    } else {
+      seen.add(snap.rawShape);
+    }
+  }
+  return shared;
 }
 
 function doFieldsMatch(
@@ -422,19 +462,23 @@ function validateObjectGuards(
   if (hasCollections && !validateCollectionGuards(collectionGuards)) {
     return false;
   }
+  const liveRawShapes = new Map<unknown, Record<string, unknown>>();
   for (let i = 0; i < objectGuards.length; i += 1) {
     const guard = objectGuards[i];
     if (!guard) return false;
-    // Check only the active slot at each enclosing ancestor level (O(depth) = O(1) per guard)
-    // so an earlier `z.late.object()` getter removing a later union/tuple member or object
-    // sibling never invokes the removed getter, while keeping large unions/tuples O(N).
+    // Check only the active slot at each enclosing ancestor level (O(depth) = O(1) per guard),
+    // using this pass's `liveRawShapes` so fresh parent objects from `z.late.object()` are checked
+    // against their current instance rather than a prior call's obsolete object.
     if (
       guard.ancestorSlots.length > 0 &&
-      !validateAncestorSlots(guard.ancestorSlots, prefetchedShapes)
+      !validateAncestorSlots(guard.ancestorSlots, liveRawShapes)
     ) {
       return false;
     }
     const snap = createObjectShapeSnapshot(guard.shapeFn());
+    if (snap.rawShape !== null) {
+      liveRawShapes.set(guard.def, snap.rawShape);
+    }
     prefetchedShapes.set(guard.def, snap);
     if (snap.expectedFields === null || !doFieldsMatch(snap.expectedFields, guard.expectedFields)) {
       return false;
@@ -448,12 +492,12 @@ function validateObjectGuards(
   for (let i = 0; i < objectGuards.length; i += 1) {
     const guard = objectGuards[i];
     if (!guard || !guard.hasObjectChildren) continue;
-    const finalSnap = createObjectShapeSnapshot(guard.rawShape);
+    const liveParent = liveRawShapes.get(guard.def) ?? guard.rawShape;
+    const finalSnap = createObjectShapeSnapshot(liveParent);
     if (
       finalSnap.expectedFields === null ||
       !doFieldsMatch(finalSnap.expectedFields, guard.expectedFields)
     ) {
-      prefetchedShapes.delete(guard.def);
       return false;
     }
   }
@@ -576,7 +620,7 @@ function inspectSchemaForCache(
   schema: unknown,
   objectGuards: ObjectShapeGuard[],
   collectionGuards: CollectionGuard[],
-  snapshottedShapes: Map<unknown, unknown>,
+  snapshottedShapes: Map<unknown, ObjectShapeSnapshot>,
   prefetchedShapes: ReadonlyMap<unknown, ObjectShapeSnapshot>,
   seen = new Set<unknown>(),
   activeSlotStack: AncestorSlotGuard[] = [],
@@ -602,12 +646,9 @@ function inspectSchemaForCache(
     case 'ZodObject': {
       if (typeof def.shape !== 'function') return false;
       const shapeFn = def.shape as () => unknown;
-      const { snapshot, rawShape, expectedFields } = snapshotObjectShape(
-        def,
-        shapeFn,
-        prefetchedShapes,
-      );
-      snapshottedShapes.set(def, snapshot);
+      const snap = snapshotObjectShape(def, shapeFn, prefetchedShapes);
+      snapshottedShapes.set(def, snap);
+      const { rawShape, expectedFields } = snap;
       if (expectedFields === null || rawShape === null) {
         return false;
       }
@@ -615,10 +656,7 @@ function inspectSchemaForCache(
       // Immediately check ancestor slots before inspecting even the first field, so a
       // `z.late.object()` that detaches itself from its enclosing union/tuple/parent never
       // invokes a detached child getter on cold or invalidated caches.
-      if (
-        activeSlotStack.length > 0 &&
-        !validateAncestorSlots(activeSlotStack, snapshottedShapes)
-      ) {
+      if (activeSlotStack.length > 0 && !validateAncestorSlots(activeSlotStack)) {
         return false;
       }
 
@@ -637,14 +675,10 @@ function inspectSchemaForCache(
         const field = expectedFields[i];
         if (!field) return false;
         if (i > 0) {
-          if (
-            activeSlotStack.length > 0 &&
-            !validateAncestorSlots(activeSlotStack, snapshottedShapes)
-          ) {
+          if (activeSlotStack.length > 0 && !validateAncestorSlots(activeSlotStack)) {
             return false;
           }
           if (!doesObjectSlotMatch(rawShape, field[0], field[1])) {
-            snapshottedShapes.delete(def);
             return false;
           }
         }
@@ -674,10 +708,7 @@ function inspectSchemaForCache(
           return false;
         }
       }
-      if (
-        activeSlotStack.length > 0 &&
-        !validateAncestorSlots(activeSlotStack, snapshottedShapes)
-      ) {
+      if (activeSlotStack.length > 0 && !validateAncestorSlots(activeSlotStack)) {
         return false;
       }
       const catchallOk = inspectSchemaForCache(
@@ -745,10 +776,7 @@ function inspectSchemaForCache(
       });
       for (let i = 0; i < expectedItems.length; i += 1) {
         if (i > 0) {
-          if (
-            activeSlotStack.length > 0 &&
-            !validateAncestorSlots(activeSlotStack, snapshottedShapes)
-          ) {
+          if (activeSlotStack.length > 0 && !validateAncestorSlots(activeSlotStack)) {
             return false;
           }
           if (!doesArraySlotMatch(items, i, expectedItems[i])) {
@@ -774,10 +802,7 @@ function inspectSchemaForCache(
           return false;
         }
       }
-      if (
-        activeSlotStack.length > 0 &&
-        !validateAncestorSlots(activeSlotStack, snapshottedShapes)
-      ) {
+      if (activeSlotStack.length > 0 && !validateAncestorSlots(activeSlotStack)) {
         return false;
       }
       return inspectSchemaForCache(
@@ -802,10 +827,7 @@ function inspectSchemaForCache(
       });
       for (let i = 0; i < expectedOptions.length; i += 1) {
         if (i > 0) {
-          if (
-            activeSlotStack.length > 0 &&
-            !validateAncestorSlots(activeSlotStack, snapshottedShapes)
-          ) {
+          if (activeSlotStack.length > 0 && !validateAncestorSlots(activeSlotStack)) {
             return false;
           }
           if (!doesArraySlotMatch(options, i, expectedOptions[i])) {
@@ -963,18 +985,21 @@ export function zodToProviderJsonSchema(
   const prefetchedShapes = new Map<unknown, ObjectShapeSnapshot>();
   const cached = cache.get(zodSchema);
   if (cached) {
-    // Revalidate collection guards before each object shape getter and once after,
-    // so neither external mutations nor a live earlier `z.late.object()` getter can
-    // invoke a removed union/tuple member's getter or leave stale collection shapes.
+    // Revalidate collection guards at boundaries and O(1) active ancestor slots before
+    // each object shape getter so neither external mutations nor an earlier `z.late.object()`
+    // getter can invoke a removed union/tuple/object getter or return stale output.
     if (validateObjectGuards(cached.objectGuards, cached.collectionGuards, prefetchedShapes)) {
       return cached.result;
     }
     cache.delete(zodSchema);
+    // Any prefetched parent whose live `rawShape` was mutated by a child getter during
+    // warm validation must reflect its current live fields (without re-invoking `shapeFn()`).
+    refreshMutatedSnapshots(prefetchedShapes, collectSharedRawShapes(prefetchedShapes));
   }
 
   const objectGuards: ObjectShapeGuard[] = [];
   const collectionGuards: CollectionGuard[] = [];
-  const snapshottedShapes = new Map<unknown, unknown>();
+  const snapshottedShapes = new Map<unknown, ObjectShapeSnapshot>();
   const isCacheable = inspectSchemaForCache(
     zodSchema,
     objectGuards,
@@ -982,6 +1007,13 @@ export function zodToProviderJsonSchema(
     snapshottedShapes,
     prefetchedShapes,
   );
+  const sharedRawShapes = collectSharedRawShapes(snapshottedShapes);
+  if (!isCacheable) {
+    // Refresh every inspected parent/grandparent snapshot whose live `rawShape` was mutated
+    // before inspection exited (e.g. sibling removal or multi-level parent/grandparent edits).
+    refreshMutatedSnapshots(snapshottedShapes, sharedRawShapes);
+    refreshMutatedSnapshots(prefetchedShapes, collectSharedRawShapes(prefetchedShapes));
+  }
 
   const raw = zodToJsonSchema(zodSchema, {
     $refStrategy: 'none',
@@ -1006,19 +1038,26 @@ export function zodToProviderJsonSchema(
       ) {
         return ignoreOverride;
       }
-      let snapshottedShape: unknown;
+      let snap: ObjectShapeSnapshot | undefined;
       if (hasSnapshot) {
-        snapshottedShape = snapshottedShapes.get(def);
+        snap = snapshottedShapes.get(def);
       } else if (objectShapeFn !== null) {
-        const { snapshot } = snapshotObjectShape(def, objectShapeFn, prefetchedShapes);
-        snapshottedShapes.set(def, snapshot);
-        snapshottedShape = snapshot;
+        snap = snapshotObjectShape(def, objectShapeFn, prefetchedShapes);
+        snapshottedShapes.set(def, snap);
       }
+      // Pass the live `rawShape` directly unless two distinct objects share the same mutable
+      // shape reference (e.g. scratchpad reuse), so `parseObjectDef`'s per-field `def.shape()[k]`
+      // reads observe live sibling mutations on uncacheable schemas just like `origin/main`,
+      // without ever invoking `shapeFn()` a second time.
+      const shapeForConvert =
+        snap && snap.rawShape !== null && !sharedRawShapes.has(snap.rawShape)
+          ? snap.rawShape
+          : snap?.snapshot;
       const newItem: Seen = { def, path: refs.currentPath, jsonSchema: undefined };
       refs.seen.set(def, newItem);
       const overriddenDef = {
         ...(def as Parameters<typeof parseObjectDef>[0]),
-        shape: (() => snapshottedShape) as Parameters<typeof parseObjectDef>[0]['shape'],
+        shape: (() => shapeForConvert) as Parameters<typeof parseObjectDef>[0]['shape'],
       };
       const jsonSchema: JsonSchema7Type = parseObjectDef(overriddenDef, refs);
       if (def.description) {

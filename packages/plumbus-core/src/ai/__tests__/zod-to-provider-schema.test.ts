@@ -1176,4 +1176,116 @@ describe('zodToProviderJsonSchema', () => {
       );
     }
   });
+
+  it('handles simultaneous own-shape change + sibling removal, fresh z.late.object() parents, uncacheable ZodDefault parents, and multi-level parent/grandparent edits', () => {
+    for (const keepConstraints of [false, true]) {
+      const idSchema = z.string();
+
+      // 1. Warm: `a` changes its own fields AND deletes scalar `b` (Opus R11 repro)
+      let on1 = false;
+      const shape1: Record<string, z.ZodTypeAny> = {};
+      shape1.a = z.late.object(() => {
+        if (on1) {
+          delete shape1.b;
+          return { y: idSchema };
+        }
+        return { x: idSchema };
+      });
+      shape1.b = z.string();
+      const s1 = z.object(shape1);
+      zodToProviderJsonSchema(s1, { keepConstraints });
+      on1 = true;
+      const res1 = zodToProviderJsonSchema(s1, { keepConstraints });
+      expect(Object.keys((res1.schema.properties ?? {}) as object)).toEqual(['a']);
+
+      // 2. Fresh z.late.object() parent returning a new `{ a, b }` each call (Astra R11 #2)
+      let parentCalls = 0;
+      let b2Calls = 0;
+      let mutateFresh = false;
+      let currentParentShape: Record<string, z.ZodTypeAny> | null = null;
+      const lateA2 = z.late.object(() => {
+        if (mutateFresh && currentParentShape) {
+          currentParentShape.b = z.string();
+        }
+        return { x: idSchema };
+      });
+      const lateB2 = z.late.object(() => {
+        b2Calls += 1;
+        if (mutateFresh) throw new Error('removed fresh-parent sibling must not run');
+        return { y: idSchema };
+      });
+      const freshParent = z.late.object(() => {
+        parentCalls += 1;
+        currentParentShape = { a: lateA2, b: lateB2 };
+        return currentParentShape;
+      });
+      zodToProviderJsonSchema(freshParent, { keepConstraints });
+      parentCalls = 0;
+      b2Calls = 0;
+      mutateFresh = true;
+      const res2 = zodToProviderJsonSchema(freshParent, { keepConstraints });
+      expect(parentCalls).toBe(1);
+      expect(b2Calls).toBe(0);
+      expect((res2.schema.properties as Record<string, { type?: string }>).b?.type).toBe('string');
+
+      // 3. Uncacheable parent with early ZodDefault + sibling mutation (Astra R11 #3)
+      let b3Calls = 0;
+      const shape3: Record<string, z.ZodTypeAny> = {
+        early: z.string().default('x'),
+        a: z.late.object(() => {
+          shape3.b = z.string();
+          return { x: idSchema };
+        }),
+        b: z.late.object(() => {
+          b3Calls += 1;
+          throw new Error('removed uncacheable sibling must not run');
+        }),
+      };
+      const res3 = zodToProviderJsonSchema(z.object(shape3), { keepConstraints });
+      expect(b3Calls).toBe(0);
+      expect((res3.schema.properties as Record<string, { type?: string }>).b?.type).toBe('string');
+
+      // 4. Nested getter mutates BOTH parent and grandparent on cold and warm caches (Opus R11)
+      for (const warmFirst of [false, true]) {
+        let trigger = !warmFirst;
+        let removedParentSiblingCalls = 0;
+        let removedGrandSiblingCalls = 0;
+        const innerShape: Record<string, z.ZodTypeAny> = {};
+        const outerShape: Record<string, z.ZodTypeAny> = {};
+        innerShape.a = z.late.object(() => {
+          if (trigger) {
+            delete innerShape.b;
+            delete outerShape.c;
+          }
+          return { k: idSchema };
+        });
+        innerShape.b = z.late.object(() => {
+          removedParentSiblingCalls += 1;
+          if (trigger) throw new Error('removed parent sibling must not run');
+          return { m: idSchema };
+        });
+        outerShape.nested = z.object(innerShape);
+        outerShape.c = z.late.object(() => {
+          removedGrandSiblingCalls += 1;
+          if (trigger) throw new Error('removed grandparent sibling must not run');
+          return { n: idSchema };
+        });
+        const grandSchema = z.object(outerShape);
+        if (warmFirst) {
+          zodToProviderJsonSchema(grandSchema, { keepConstraints });
+          trigger = true;
+          removedParentSiblingCalls = 0;
+          removedGrandSiblingCalls = 0;
+        }
+        const grandRes = zodToProviderJsonSchema(grandSchema, { keepConstraints });
+        expect(removedParentSiblingCalls).toBe(0);
+        expect(removedGrandSiblingCalls).toBe(0);
+        expect(Object.keys((grandRes.schema.properties ?? {}) as object)).toEqual(['nested']);
+        const nestedProps = (
+          grandRes.schema.properties as Record<string, { properties?: Record<string, unknown> }>
+        ).nested?.properties;
+        expect(Object.keys(nestedProps ?? {})).toEqual(['a']);
+      }
+    }
+  });
 });
