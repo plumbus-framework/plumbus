@@ -1,9 +1,9 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from '@plumbus/core/zod';
 import { DecisionProviderError } from './errors/index.js';
-import { DecisionJsonSchema, DecisionJsonTextSchema } from './json.js';
-import type { DecisionHttpConfig, DecisionRequest } from './types.js';
-import { DecisionSignalSchema, DecisionTimeoutSchema } from './validation.js';
+import { DecisionJsonTextSchema, findDecisionJsonError, stringifyDecisionJson } from './json.js';
+import type { DecisionHttpConfig, DecisionJson, DecisionRequest } from './types.js';
+import { DecisionTimeoutSchema } from './validation.js';
 
 const MaxBodyBytes = 2 * 1024 * 1024;
 const RetryStatuses = new Set([429, 500, 502, 503, 504, 529]);
@@ -100,8 +100,11 @@ export function createDecisionHttpTransport(
   ): Promise<unknown> => {
     const timeoutMs = options.timeoutMs ?? settings.timeoutMs;
     if (
-      !DecisionTimeoutSchema.safeParse(timeoutMs).success ||
-      !DecisionSignalSchema.safeParse(options.signal).success
+      typeof timeoutMs !== 'number' ||
+      !Number.isInteger(timeoutMs) ||
+      timeoutMs < 1 ||
+      timeoutMs > 300_000 ||
+      (options.signal !== undefined && !(options.signal instanceof AbortSignal))
     )
       throw new DecisionProviderError(provider, 'invalid_request', 'Invalid decision deadline');
     const deadline = new AbortController();
@@ -120,7 +123,12 @@ export function createDecisionHttpTransport(
     try {
       let serialized: string;
       try {
-        serialized = z.string().parse(JSON.stringify(DecisionJsonSchema.parse(body)));
+        if (findDecisionJsonError(body) !== null) {
+          throw new Error('invalid');
+        }
+        const raw = stringifyDecisionJson(body as DecisionJson);
+        if (typeof raw !== 'string') throw new Error('invalid');
+        serialized = raw;
       } catch {
         throw new DecisionProviderError(
           provider,
@@ -203,8 +211,10 @@ export function createDecisionHttpTransport(
           reader.releaseLock();
         }
         try {
+          const payloadBytes =
+            chunks.length === 1 ? (chunks[0] as Uint8Array) : Buffer.concat(chunks);
           return DecisionJsonTextSchema.parse(
-            new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)),
+            new TextDecoder('utf-8', { fatal: true }).decode(payloadBytes),
           );
         } catch {
           throw new DecisionProviderError(

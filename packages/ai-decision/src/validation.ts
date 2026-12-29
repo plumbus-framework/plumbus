@@ -1,66 +1,381 @@
 import { z } from '@plumbus/core/zod';
 import { isDeepStrictEqual } from 'node:util';
 import { DecisionProviderError } from './errors/index.js';
-import { DecisionJsonSchema, jsonRecord } from './json.js';
+import {
+  cloneMutableDecisionJson,
+  cloneValidDecisionJson,
+  getValidatedFrozenJson,
+  INVALID_JSON,
+  isWellFormedString,
+  jsonRecord,
+} from './json.js';
 import type {
   DecisionAnswers,
+  DecisionDescription,
+  DecisionJson,
+  DecisionQuestion,
   DecisionQuestions,
   DecisionRequest,
   DecisionResult,
+  DecisionState,
   DecisionUsage,
 } from './types.js';
 
-const DescriptionSchema = DecisionJsonSchema.pipe(
-  z.union([z.string(), z.array(DecisionJsonSchema), jsonRecord(DecisionJsonSchema)]),
-);
-const QuestionSchema = z.discriminatedUnion('type', [
-  z
-    .object({
-      type: z.literal('choice'),
-      instructions: DescriptionSchema,
-      criteria: jsonRecord(DescriptionSchema.nullable()).refine(
-        (criteria) =>
-          Object.keys(criteria).length >= 2 &&
-          Object.keys(criteria).length <= 255 &&
-          Object.keys(criteria).every((key) => key.length > 0),
-        'Choice requires 2–255 options',
-      ),
-    })
-    .strict(),
-  z
-    .object({
-      type: z.literal('score'),
-      instructions: DescriptionSchema,
-      criteria: z.array(DescriptionSchema).min(2).max(10),
-    })
-    .strict(),
-  z
-    .object({
-      type: z.literal('probability'),
-      instructions: DescriptionSchema,
-      criteria: z
-        .object({ true: DescriptionSchema.optional(), false: DescriptionSchema.optional() })
-        .strict()
-        .optional(),
-    })
-    .strict(),
-]);
+const MAX_REQUEST_BYTES = 2 * 1024 * 1024;
+/** Byte length of `{"state":` (9) + `,"questions":` (13) + `}` (1). */
+const BASE_PAYLOAD_WRAPPER_BYTES = 23;
+/** Byte length of `,"model":` (9). */
+const MODEL_KEY_BYTES = 9;
 
 export const DecisionTimeoutSchema = z.number().int().min(1).max(300_000);
 export const DecisionSignalSchema = z.instanceof(AbortSignal).optional();
-const RequestSchema = z.object({
-  state: DescriptionSchema,
-  questions: jsonRecord(DecisionJsonSchema.pipe(QuestionSchema)).refine(
-    (questions) =>
-      Object.keys(questions).length > 0 &&
-      Object.keys(questions).length <= 256 &&
-      Object.keys(questions).every((key) => key.length > 0),
-    'Requests require 1–256 questions',
-  ),
-  model: z.string().trim().min(1).max(256).optional(),
-  timeoutMs: DecisionTimeoutSchema.optional(),
-  signal: DecisionSignalSchema,
-});
+export const DecisionRoundingSchema = z.number().positive().max(0.01);
+
+export function isValidRounding(rounding: unknown): rounding is number | undefined {
+  return (
+    rounding === undefined ||
+    (typeof rounding === 'number' && Number.isFinite(rounding) && rounding > 0 && rounding <= 0.01)
+  );
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return (
+    (prototype === Object.prototype || prototype === null) && !Object.hasOwn(value, '__proto__')
+  );
+}
+
+function cloneValidDescription(
+  value: unknown,
+  depth: number,
+  freeze: boolean,
+): { value: DecisionDescription; containerDepth: number } | typeof INVALID_JSON {
+  if (typeof value === 'string') {
+    return isWellFormedString(value) ? { value, containerDepth: 0 } : INVALID_JSON;
+  }
+  if (value === null || typeof value !== 'object') return INVALID_JSON;
+  const cloned = cloneValidDecisionJson(value, depth, freeze);
+  if (cloned === INVALID_JSON) return INVALID_JSON;
+  return cloned as { value: DecisionDescription; containerDepth: number };
+}
+
+function cloneValidQuestion(
+  value: unknown,
+  freeze: boolean,
+): DecisionQuestion | typeof INVALID_JSON {
+  if (!isPlainRecord(value)) return INVALID_JSON;
+  const type = value.type;
+  if (type !== 'choice' && type !== 'score' && type !== 'probability') return INVALID_JSON;
+
+  // Validate strict key set and reject unexpected or inherited keys.
+  let hasInstructions = false;
+  let hasCriteria = false;
+  for (const key in value) {
+    if (!Object.hasOwn(value, key)) continue;
+    if (key === 'type') continue;
+    if (key === 'instructions') {
+      hasInstructions = true;
+      continue;
+    }
+    if (key === 'criteria') {
+      hasCriteria = true;
+      continue;
+    }
+    return INVALID_JSON;
+  }
+  if (!hasInstructions) return INVALID_JSON;
+
+  // Question root is container #1 (depth 0 -> children start at depth 1).
+  const instructions = cloneValidDescription(value.instructions, 1, freeze);
+  if (instructions === INVALID_JSON) return INVALID_JSON;
+
+  if (type === 'choice') {
+    if (!hasCriteria || !isPlainRecord(value.criteria)) return INVALID_JSON;
+    const rawCriteria = value.criteria;
+    const criteria: Record<string, DecisionDescription | null> = {};
+    let count = 0;
+    for (const key in rawCriteria) {
+      if (!Object.hasOwn(rawCriteria, key)) continue;
+      if (key.length === 0 || !isWellFormedString(key)) return INVALID_JSON;
+      count++;
+      if (count > 255) return INVALID_JSON;
+      const entry = rawCriteria[key];
+      if (entry === null) {
+        criteria[key] = null;
+      } else {
+        const desc = cloneValidDescription(entry, 2, freeze);
+        if (desc === INVALID_JSON) return INVALID_JSON;
+        criteria[key] = desc.value;
+      }
+    }
+    if (count < 2) return INVALID_JSON;
+    const out: DecisionQuestion = {
+      type: 'choice',
+      instructions: instructions.value,
+      criteria: freeze ? Object.freeze(criteria) : criteria,
+    };
+    return freeze ? Object.freeze(out) : out;
+  }
+
+  if (type === 'score') {
+    if (!hasCriteria || !Array.isArray(value.criteria)) return INVALID_JSON;
+    const rawCriteria = value.criteria;
+    const len = rawCriteria.length;
+    if (len < 2 || len > 10) return INVALID_JSON;
+    const criteria: DecisionDescription[] = new Array(len);
+    for (let i = 0; i < len; i++) {
+      if (!(i in rawCriteria)) return INVALID_JSON;
+      const desc = cloneValidDescription(rawCriteria[i], 2, freeze);
+      if (desc === INVALID_JSON) return INVALID_JSON;
+      criteria[i] = desc.value;
+    }
+    const out: DecisionQuestion = {
+      type: 'score',
+      instructions: instructions.value,
+      criteria: freeze ? Object.freeze(criteria) : criteria,
+    };
+    return freeze ? Object.freeze(out) : out;
+  }
+
+  // probability
+  if (!hasCriteria) {
+    const out: DecisionQuestion = {
+      type: 'probability',
+      instructions: instructions.value,
+    };
+    return freeze ? Object.freeze(out) : out;
+  }
+
+  const rawCriteria = value.criteria;
+  if (!isPlainRecord(rawCriteria)) return INVALID_JSON;
+  const criteria: { true?: DecisionDescription; false?: DecisionDescription } = {};
+  for (const key in rawCriteria) {
+    if (!Object.hasOwn(rawCriteria, key)) continue;
+    if (key !== 'true' && key !== 'false') return INVALID_JSON;
+    const desc = cloneValidDescription(rawCriteria[key], 2, freeze);
+    if (desc === INVALID_JSON) return INVALID_JSON;
+    criteria[key] = desc.value;
+  }
+  const out: DecisionQuestion = {
+    type: 'probability',
+    instructions: instructions.value,
+    criteria: freeze ? Object.freeze(criteria) : criteria,
+  };
+  return freeze ? Object.freeze(out) : out;
+}
+
+interface ValidatedFrozenQuestionsMeta {
+  readonly json: string;
+  readonly bytes: number;
+}
+
+const validatedFrozenQuestions = new WeakMap<object, ValidatedFrozenQuestionsMeta>();
+
+function cloneValidQuestions<Q extends DecisionQuestions>(
+  value: unknown,
+  freeze: boolean,
+): { questions: Q; json: string; bytes: number } | typeof INVALID_JSON {
+  if (freeze && value !== null && typeof value === 'object') {
+    const cached = validatedFrozenQuestions.get(value as object);
+    if (cached !== undefined) {
+      return { questions: value as Q, json: cached.json, bytes: cached.bytes };
+    }
+  }
+  if (!isPlainRecord(value)) return INVALID_JSON;
+  const out: Record<string, DecisionQuestion> = {};
+  let count = 0;
+  for (const key in value) {
+    if (!Object.hasOwn(value, key)) continue;
+    if (key.length === 0 || !isWellFormedString(key)) return INVALID_JSON;
+    count++;
+    if (count > 256) return INVALID_JSON;
+    const question = cloneValidQuestion(value[key], freeze);
+    if (question === INVALID_JSON) return INVALID_JSON;
+    out[key] = question;
+  }
+  if (count === 0) return INVALID_JSON;
+  const questions = (freeze ? Object.freeze(out) : out) as Q;
+  const json = JSON.stringify(questions);
+  const bytes = Buffer.byteLength(json, 'utf8');
+  if (freeze) {
+    validatedFrozenQuestions.set(questions, { json, bytes });
+  }
+  return { questions, json, bytes };
+}
+
+/** Validates, snapshots, and optionally freezes a questions contract (used by defineDecision). */
+export function prepareDecisionQuestions<Q extends DecisionQuestions>(
+  questions: Q,
+  provider: string,
+  freeze = false,
+): { questions: Q; json: string; bytes: number } {
+  try {
+    const result = cloneValidQuestions<Q>(questions, freeze);
+    // Match defineDecision's 2 MiB payload check with state: '' (JSON.stringify('') === '""', 2 bytes).
+    if (
+      result !== INVALID_JSON &&
+      result.bytes + 2 + BASE_PAYLOAD_WRAPPER_BYTES <= MAX_REQUEST_BYTES
+    ) {
+      return result;
+    }
+  } catch {
+    // Cyclic/throwing accessors must never leak caller data.
+  }
+  throw new DecisionProviderError(provider, 'invalid_request', 'Invalid decision request');
+}
+
+export interface PreparedDecisionRequest<Q extends DecisionQuestions = DecisionQuestions> {
+  readonly request: DecisionRequest<Q>;
+  readonly stateJson: string;
+  readonly stateBytes: number;
+  readonly questionsJson: string;
+  readonly questionsBytes: number;
+}
+
+interface DispatchedRequestMeta {
+  readonly state: DecisionState;
+  readonly stateJson: string;
+  readonly stateBytes: number;
+  readonly model: string | undefined;
+  readonly timeoutMs: number | undefined;
+  readonly signal: AbortSignal | undefined;
+  readonly onRetry: DecisionRequest['onRetry'];
+}
+
+const validatedDispatchedRequests = new WeakMap<object, DispatchedRequestMeta>();
+
+function serializeValidatedState(state: DecisionState): { json: string; bytes: number } {
+  if (typeof state === 'string') {
+    const json = JSON.stringify(state);
+    return { json, bytes: Buffer.byteLength(json, 'utf8') };
+  }
+  const cached = getValidatedFrozenJson(state);
+  if (cached?.json !== undefined && cached.bytes !== undefined) {
+    return { json: cached.json, bytes: cached.bytes };
+  }
+  const json = JSON.stringify(state);
+  const bytes = Buffer.byteLength(json, 'utf8');
+  if (cached !== undefined) {
+    cached.json = json;
+    cached.bytes = bytes;
+  }
+  return { json, bytes };
+}
+
+function validateModelOption(value: unknown): string | undefined | typeof INVALID_JSON {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string') return INVALID_JSON;
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > 256) return INVALID_JSON;
+  return trimmed;
+}
+
+function validateTimeoutOption(value: unknown): number | undefined | typeof INVALID_JSON {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > 300_000) {
+    return INVALID_JSON;
+  }
+  return value;
+}
+
+function validateSignalOption(value: unknown): AbortSignal | undefined | typeof INVALID_JSON {
+  if (value === undefined) return undefined;
+  return value instanceof AbortSignal ? value : INVALID_JSON;
+}
+
+function payloadSizeWithinLimit(
+  stateBytes: number,
+  questionsBytes: number,
+  model: string | undefined,
+): boolean {
+  let total = BASE_PAYLOAD_WRAPPER_BYTES + stateBytes + questionsBytes;
+  if (model !== undefined) {
+    total += MODEL_KEY_BYTES + Buffer.byteLength(JSON.stringify(model), 'utf8');
+  }
+  return total <= MAX_REQUEST_BYTES;
+}
+
+/**
+ * Internal helper used by `runDecision()` that validates, snapshots, deeply freezes
+ * `state` and `questions`, and caches serialized byte counts so downstream hooks,
+ * budget estimation, adapters, and HTTP transport avoid redundant validation/serialization.
+ */
+export function prepareDecisionRequest<Q extends DecisionQuestions>(
+  request: DecisionRequest<Q>,
+  provider: string,
+): PreparedDecisionRequest<Q> {
+  try {
+    if (request !== null && typeof request === 'object' && !Array.isArray(request)) {
+      const model = validateModelOption(request.model);
+      const timeoutMs = validateTimeoutOption(request.timeoutMs);
+      const signal = validateSignalOption(request.signal);
+      if (model !== INVALID_JSON && timeoutMs !== INVALID_JSON && signal !== INVALID_JSON) {
+        const stateResult = cloneValidDescription(request.state, 0, true);
+        if (stateResult !== INVALID_JSON) {
+          const questionsResult = cloneValidQuestions<Q>(request.questions, true);
+          if (questionsResult !== INVALID_JSON) {
+            const { json: stateJson, bytes: stateBytes } = serializeValidatedState(
+              stateResult.value,
+            );
+            if (payloadSizeWithinLimit(stateBytes, questionsResult.bytes, model)) {
+              const prepared: DecisionRequest<Q> = {
+                state: stateResult.value,
+                questions: questionsResult.questions,
+                ...(model !== undefined ? { model } : {}),
+                ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+                signal,
+                ...(typeof request.onRetry === 'function' ? { onRetry: request.onRetry } : {}),
+              };
+              return {
+                request: prepared,
+                stateJson,
+                stateBytes,
+                questionsJson: questionsResult.json,
+                questionsBytes: questionsResult.bytes,
+              };
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // Cyclic/deep objects or throwing accessors are not JSON. Never include caller state in errors.
+  }
+  throw new DecisionProviderError(provider, 'invalid_request', 'Invalid decision request');
+}
+
+/**
+ * Builds the adapter-owned request object passed to `provider.decide()`.
+ * Shares the deeply-frozen validated `state` (zero copy for huge states) while giving
+ * the adapter a fresh mutable clone of `questions` so adapter mutations cannot alter
+ * the runtime's validation contract.
+ */
+export function createDispatchedRequest<Q extends DecisionQuestions>(
+  prepared: PreparedDecisionRequest<Q>,
+): DecisionRequest<Q> {
+  const { request, stateJson, stateBytes } = prepared;
+  const dispatched: DecisionRequest<Q> = {
+    state: request.state,
+    questions: cloneMutableDecisionJson(
+      request.questions as unknown as DecisionJson,
+    ) as unknown as Q,
+    ...(request.model !== undefined ? { model: request.model } : {}),
+    ...(request.timeoutMs !== undefined ? { timeoutMs: request.timeoutMs } : {}),
+    signal: request.signal,
+    ...(typeof request.onRetry === 'function' ? { onRetry: request.onRetry } : {}),
+  };
+  validatedDispatchedRequests.set(dispatched, {
+    state: request.state,
+    stateJson,
+    stateBytes,
+    model: request.model,
+    timeoutMs: request.timeoutMs,
+    signal: request.signal,
+    onRetry: request.onRetry,
+  });
+  return dispatched;
+}
 
 /** Validates and snapshots JSON data before asynchronous transport work. */
 export function validateDecisionRequest<Q extends DecisionQuestions>(
@@ -68,15 +383,57 @@ export function validateDecisionRequest<Q extends DecisionQuestions>(
   provider: string,
 ): DecisionRequest<Q> {
   try {
-    const parsed = RequestSchema.safeParse(request);
-    if (parsed.success) {
-      const { signal: _signal, timeoutMs: _timeout, ...payload } = parsed.data;
-      if (Buffer.byteLength(JSON.stringify(payload), 'utf8') <= 2 * 1024 * 1024)
-        return {
-          ...parsed.data,
-          signal: request.signal,
-          ...(typeof request.onRetry === 'function' ? { onRetry: request.onRetry } : {}),
-        } as DecisionRequest<Q>;
+    if (request !== null && typeof request === 'object' && !Array.isArray(request)) {
+      // Fast path for adapter-dispatched requests whose `state` is already validated & deeply frozen.
+      const meta = validatedDispatchedRequests.get(request);
+      if (
+        meta !== undefined &&
+        request.state === meta.state &&
+        request.model === meta.model &&
+        request.timeoutMs === meta.timeoutMs &&
+        request.signal === meta.signal &&
+        request.onRetry === meta.onRetry &&
+        (typeof meta.state === 'string' || getValidatedFrozenJson(meta.state) !== undefined)
+      ) {
+        const questionsResult = cloneValidQuestions<Q>(request.questions, false);
+        if (
+          questionsResult !== INVALID_JSON &&
+          payloadSizeWithinLimit(meta.stateBytes, questionsResult.bytes, meta.model)
+        ) {
+          return {
+            state: meta.state,
+            questions: questionsResult.questions,
+            ...(meta.model !== undefined ? { model: meta.model } : {}),
+            ...(meta.timeoutMs !== undefined ? { timeoutMs: meta.timeoutMs } : {}),
+            signal: meta.signal,
+            ...(typeof request.onRetry === 'function' ? { onRetry: request.onRetry } : {}),
+          };
+        }
+      } else {
+        const model = validateModelOption(request.model);
+        const timeoutMs = validateTimeoutOption(request.timeoutMs);
+        const signal = validateSignalOption(request.signal);
+        if (model !== INVALID_JSON && timeoutMs !== INVALID_JSON && signal !== INVALID_JSON) {
+          const stateResult = cloneValidDescription(request.state, 0, false);
+          if (stateResult !== INVALID_JSON) {
+            const questionsResult = cloneValidQuestions<Q>(request.questions, false);
+            if (questionsResult !== INVALID_JSON) {
+              const stateJson = JSON.stringify(stateResult.value);
+              const stateBytes = Buffer.byteLength(stateJson, 'utf8');
+              if (payloadSizeWithinLimit(stateBytes, questionsResult.bytes, model)) {
+                return {
+                  state: stateResult.value,
+                  questions: questionsResult.questions,
+                  ...(model !== undefined ? { model } : {}),
+                  ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+                  signal,
+                  ...(typeof request.onRetry === 'function' ? { onRetry: request.onRetry } : {}),
+                };
+              }
+            }
+          }
+        }
+      }
     }
   } catch {
     // Cyclic/deep objects are not JSON. Never include caller state in errors.
@@ -93,6 +450,11 @@ export function toSystemOneQuestions(questions: DecisionQuestions): Record<strin
   );
 }
 
+const DescriptionSchema = z.custom<DecisionDescription>((value): value is DecisionDescription => {
+  if (typeof value === 'string') return isWellFormedString(value);
+  if (value === null || typeof value !== 'object') return false;
+  return cloneValidDecisionJson(value, 0, false) !== INVALID_JSON;
+}, 'Expected a valid decision description');
 const ProbabilitySchema = z.number().finite().min(0).max(1);
 const DistributionSchema = jsonRecord(ProbabilitySchema);
 const AnswerSchema = z.discriminatedUnion('type', [
@@ -140,8 +502,6 @@ function sameKeys(actual: object, expected: readonly string[]): boolean {
   );
 }
 
-export const DecisionRoundingSchema = z.number().positive().max(0.01);
-
 /** Rounding allowances; the default fits Laya, which rounds to four decimal places. */
 function roundingTolerance(rounding: number | undefined): {
   step: number;
@@ -163,7 +523,7 @@ export function parseDecisionResponse<Q extends DecisionQuestions>(
   /** `rounding`: the provider's decimal step when coarser than four decimals (OpenAI: 0.01). */
   options: { rounding?: number } = {},
 ): Omit<DecisionResult<Q>, 'cost' | 'costAvailable' | 'latencyMs'> {
-  if (!OptionalDecisionRoundingSchema.safeParse(options.rounding).success)
+  if (!isValidRounding(options.rounding))
     throw new DecisionProviderError(provider, 'configuration', 'Invalid decision rounding');
   const { step, half, sumTerms } = roundingTolerance(options.rounding);
   const envelope = EnvelopeSchema.safeParse(value);
@@ -280,7 +640,6 @@ export const DecisionFailureMetadataSchema = z.object({
   cost: z.number().finite().nonnegative().max(Number.MAX_SAFE_INTEGER).nullable().optional(),
 });
 
-const OptionalDecisionRoundingSchema = DecisionRoundingSchema.optional();
 const FailureModelSchema = z.string().trim().min(1).max(512);
 const FailureCostSchema = z.number().finite().nonnegative().max(Number.MAX_SAFE_INTEGER).nullable();
 
@@ -333,15 +692,14 @@ export function validateDecisionResult<Q extends DecisionQuestions>(
   provider: string,
   options: { rounding?: number } = {},
 ): DecisionResult<Q> {
-  if (!OptionalDecisionRoundingSchema.safeParse(options.rounding).success)
+  if (!isValidRounding(options.rounding))
     throw new DecisionProviderError(provider, 'configuration', 'Invalid decision rounding');
-  const metadata = readDecisionFailureMetadata(value);
   const invalid = () =>
     new DecisionProviderError(
       provider,
       'invalid_response',
       'Invalid normalized decision result',
-      metadata,
+      readDecisionFailureMetadata(value),
     );
   const parsed = PublicResultSchema.safeParse(value);
   if (!parsed.success || parsed.data.provider !== provider) throw invalid();
