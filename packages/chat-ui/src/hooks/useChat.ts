@@ -15,10 +15,17 @@ import {
   type ChatUiPendingConfirmation,
   commitStreamingMessage,
   initialChatStreamState,
+  MAX_CHAT_NOTICES,
   pushUserMessageToStreamState,
 } from './useChat-helpers.js';
 
 export type { ChatUiMessage } from './useChat-helpers.js';
+
+interface OwnedChatStreamState {
+  ownerSessionId: string;
+  sourcePropSessionId: string;
+  stream: ChatStreamState;
+}
 
 const FRAME_FALLBACK_MS = 16;
 const RAF_FALLBACK_TIMEOUT_MS = 50;
@@ -142,12 +149,17 @@ export function useChat(args: {
   confirmUrl?: string;
 }) {
   const { chatName, sessionId, audience, locale, persistence, turnUrl, confirmUrl } = args;
-  const [state, setState] = useState<ChatStreamState>(initialChatStreamState);
+  const [ownedState, setOwnedState] = useState<OwnedChatStreamState>(() => ({
+    ownerSessionId: sessionId,
+    sourcePropSessionId: sessionId,
+    stream: initialChatStreamState,
+  }));
 
-  // Synchronously authoritative mirror of ChatStreamState. Every state update
-  // flows through `updateState`, so back-to-back `send()` or `cancel(); send()`
-  // calls in the same tick always include the latest messages in clientHistory.
-  const streamStateRef = useRef<ChatStreamState>(initialChatStreamState);
+  // Synchronously authoritative mirror of OwnedChatStreamState. Every state
+  // update flows through `updateOwnedState`, so back-to-back `send()` or
+  // `cancel(); send()` calls in the same tick always include the latest
+  // messages in clientHistory.
+  const ownedStateRef = useRef<OwnedChatStreamState>(ownedState);
 
   const activeAbortRef = useRef<AbortController | null>(null);
   const activeStreamFlushRef = useRef<(() => void) | null>(null);
@@ -161,18 +173,31 @@ export function useChat(args: {
   const sendGenRef = useRef(0);
   const confirmGenRef = useRef(0);
 
-  const updateState = useCallback(
-    (updater: ChatStreamState | ((prev: ChatStreamState) => ChatStreamState)): ChatStreamState => {
-      if (unmountedRef.current) return streamStateRef.current;
-      const prev = streamStateRef.current;
+  const updateOwnedState = useCallback(
+    (
+      updater: OwnedChatStreamState | ((prev: OwnedChatStreamState) => OwnedChatStreamState),
+    ): OwnedChatStreamState => {
+      if (unmountedRef.current) return ownedStateRef.current;
+      const prev = ownedStateRef.current;
       const next = typeof updater === 'function' ? updater(prev) : updater;
-      streamStateRef.current = next;
+      ownedStateRef.current = next;
       if (next !== prev) {
-        setState(next);
+        setOwnedState(next);
       }
       return next;
     },
     [],
+  );
+
+  const updateState = useCallback(
+    (updater: ChatStreamState | ((prev: ChatStreamState) => ChatStreamState)): ChatStreamState => {
+      const nextOwned = updateOwnedState((prev) => {
+        const nextStream = typeof updater === 'function' ? updater(prev.stream) : updater;
+        return nextStream === prev.stream ? prev : { ...prev, stream: nextStream };
+      });
+      return nextOwned.stream;
+    },
+    [updateOwnedState],
   );
 
   const cancelAllPendingTimers = useCallback(() => {
@@ -197,15 +222,13 @@ export function useChat(args: {
     };
   }, [cancelAllPendingTimers]);
 
-  // Synchronously derive empty state on the very first render where the
-  // sessionId prop switches away from the session owning current state, so
-  // React never commits even a single frame showing the previous session's
-  // messages, notices, or pending confirmation before the cleanup effect runs.
-  const isSessionSwitchRender =
-    prevSessionIdRef.current !== sessionId &&
-    activeRequestSessionIdRef.current !== sessionId &&
-    stateSessionIdRef.current !== undefined &&
-    stateSessionIdRef.current !== sessionId;
+  // Synchronously derive empty state purely from the committed React state's
+  // session ownership (never from eagerly-mutated refs) whenever the rendered
+  // `sessionId` prop does not match the state snapshot's owner or source prop.
+  // This prevents cross-session leaks both on normal prop switches and during
+  // interrupted React `startTransition` renders before state commits.
+  const isStateOwnedByCurrentSession =
+    ownedState.ownerSessionId === sessionId || ownedState.sourcePropSessionId === sessionId;
 
   // When the sessionId prop changes to a different session, reset all
   // session-scoped state, invalidate outstanding turn/confirm generations, and
@@ -222,6 +245,12 @@ export function useChat(args: {
       stateSessionIdRef.current === sessionId
     ) {
       stateSessionIdRef.current = sessionId === '' ? undefined : sessionId;
+      const nextOwned = updateOwnedState((prev) =>
+        prev.ownerSessionId === sessionId && prev.sourcePropSessionId === sessionId
+          ? prev
+          : { ...prev, ownerSessionId: sessionId, sourcePropSessionId: sessionId },
+      );
+      setOwnedState(nextOwned);
       return;
     }
 
@@ -234,12 +263,17 @@ export function useChat(args: {
     cancelAllPendingTimers();
     activeAbortRef.current?.abort();
     activeAbortRef.current = null;
-    updateState(initialChatStreamState);
-  }, [cancelAllPendingTimers, sessionId, updateState]);
+    updateOwnedState({
+      ownerSessionId: sessionId,
+      sourcePropSessionId: sessionId,
+      stream: initialChatStreamState,
+    });
+  }, [cancelAllPendingTimers, sessionId, updateOwnedState]);
 
   const beginRequest = useCallback(
     (
       effectiveSessionId: string,
+      currentPropSessionId: string,
     ): { controller: AbortController; requestGen: number; sessionGen: number } => {
       const isCrossSession =
         stateSessionIdRef.current !== undefined &&
@@ -255,13 +289,27 @@ export function useChat(args: {
         confirmGenRef.current += 1;
         cancelAllPendingTimers();
         activeAbortRef.current?.abort();
-        updateState(initialChatStreamState);
+        updateOwnedState({
+          ownerSessionId: effectiveSessionId,
+          sourcePropSessionId: currentPropSessionId,
+          stream: initialChatStreamState,
+        });
       } else {
         // Flush any already-received deltas before advancing requestGen and
         // aborting so partial streamed text in the same session is preserved.
         activeStreamFlushRef.current?.();
         activeStreamFlushRef.current = null;
         activeAbortRef.current?.abort();
+        updateOwnedState((prev) =>
+          prev.ownerSessionId === effectiveSessionId &&
+          prev.sourcePropSessionId === currentPropSessionId
+            ? prev
+            : {
+                ...prev,
+                ownerSessionId: effectiveSessionId,
+                sourcePropSessionId: currentPropSessionId,
+              },
+        );
       }
 
       const requestGen = ++requestGenRef.current;
@@ -272,7 +320,7 @@ export function useChat(args: {
       stateSessionIdRef.current = effectiveSessionId;
       return { controller, requestGen, sessionGen: sessionGenRef.current };
     },
-    [cancelAllPendingTimers, updateState],
+    [cancelAllPendingTimers, updateOwnedState],
   );
 
   const consumeEventStream = useCallback(
@@ -386,13 +434,13 @@ export function useChat(args: {
       },
     ) => {
       const effectiveSessionId = extras?.sessionId ?? sessionId;
-      const { controller, requestGen, sessionGen } = beginRequest(effectiveSessionId);
+      const { controller, requestGen, sessionGen } = beginRequest(effectiveSessionId, sessionId);
       const isStale = () =>
         unmountedRef.current ||
         sessionGen !== sessionGenRef.current ||
         requestGen !== requestGenRef.current;
 
-      const cur = streamStateRef.current;
+      const cur = ownedStateRef.current.stream;
       const snapshot: ChatUiMessage[] = cur.streamingMessage
         ? [...cur.committedMessages, cur.streamingMessage]
         : cur.committedMessages;
@@ -505,27 +553,206 @@ export function useChat(args: {
         sessionGen !== sessionGenRef.current ||
         confirmGen !== confirmGenRef.current;
       const hasSupersededByNewerSend = () => sendGenRef.current !== confirmSendGen;
+      const hasNewerActiveTurn = () =>
+        activeAbortRef.current !== null && requestGenRef.current !== confirmRequestGen;
+
+      // Local buffer used when a newer send() superseded this /confirm stream so
+      // confirm deltas never concatenate into the newer turn's streamingMessage,
+      // while confirm replies and nested confirmations are never lost (e.g. when
+      // a follow-up send() fails with HTTP 409 chat.session_busy).
+      let supersededText = '';
+      let supersededHasText = false;
+      let supersededSources: string[] = [];
+      let lastCommittedSupersededMsg: ChatUiMessage | null = null;
+
+      const commitSupersededBuffer = (
+        current: ChatStreamState,
+        meta?: { inScope?: boolean; refusalReason?: ChatUiMessage['refusalReason'] },
+      ): ChatStreamState => {
+        if (!supersededHasText) return current;
+        const msg: ChatUiMessage = {
+          role: 'assistant',
+          content: supersededText,
+          ...(supersededSources.length > 0 ? { sources: [...supersededSources] } : {}),
+          ...(meta ? { inScope: meta.inScope, refusalReason: meta.refusalReason ?? null } : {}),
+        };
+        supersededText = '';
+        supersededHasText = false;
+        supersededSources = [];
+        lastCommittedSupersededMsg = msg;
+        return {
+          ...current,
+          committedMessages: [...current.committedMessages, msg],
+        };
+      };
+
+      const appendBoundedNotice = (
+        notices: ChatStreamState['notices'],
+        notice: ChatStreamState['notices'][number],
+      ): ChatStreamState['notices'] => {
+        const next = [...notices, notice];
+        return next.length > MAX_CHAT_NOTICES ? next.slice(next.length - MAX_CHAT_NOTICES) : next;
+      };
+
+      const flushRemainingSupersededBuffer = () => {
+        if (!supersededHasText || isStale()) return;
+        updateState((prev) => commitSupersededBuffer(prev));
+      };
+
       const applyConfirmEvents = (events: readonly ChatEvent[]) => {
         updateState((prev) => {
-          if (hasSupersededByNewerSend()) {
-            let next = prev;
-            for (const evt of events) {
-              if (evt.type !== 'confirmation.resolved') continue;
-              const matchesPending = next.pendingConfirmation?.actionId === evt.actionId;
-              next = {
-                ...next,
-                pendingConfirmation: matchesPending ? null : next.pendingConfirmation,
-                lastConfirmResult: {
-                  actionId: evt.actionId,
-                  decision: evt.decision,
-                  pendingStatus: evt.pendingStatus,
-                  executionStatus: evt.executionStatus,
-                },
-              };
-            }
-            return next;
+          if (!hasSupersededByNewerSend()) {
+            return applyChatEventsToStreamState(prev, events);
           }
-          return applyChatEventsToStreamState(prev, events);
+
+          let next = prev;
+          const newerTurnActive = hasNewerActiveTurn();
+
+          for (const evt of events) {
+            switch (evt.type) {
+              case 'message.delta':
+                supersededText += evt.text;
+                supersededHasText = true;
+                break;
+
+              case 'source.added':
+                if (supersededHasText && !supersededSources.includes(evt.source.id)) {
+                  supersededSources.push(evt.source.id);
+                }
+                break;
+
+              case 'notice': {
+                const notices = appendBoundedNotice(next.notices, {
+                  code: evt.code,
+                  message: evt.message,
+                  retryAfterSeconds: evt.retryAfterSeconds,
+                });
+                const hasOtherPending =
+                  next.pendingConfirmation !== null &&
+                  next.pendingConfirmation.actionId !== actionId;
+                next = {
+                  ...next,
+                  notices,
+                  status:
+                    evt.code === 'chat.cooldown_active' && !newerTurnActive && !hasOtherPending
+                      ? 'cooldown'
+                      : next.status,
+                };
+                break;
+              }
+
+              case 'tool.completed':
+                next = {
+                  ...next,
+                  notices: appendBoundedNotice(next.notices, {
+                    code: 'chat.tool_completed',
+                    message: `Tool ${evt.name} completed`,
+                  }),
+                };
+                break;
+
+              case 'tool.failed':
+                next = {
+                  ...next,
+                  notices: appendBoundedNotice(next.notices, {
+                    code: evt.code,
+                    message: evt.message,
+                  }),
+                };
+                break;
+
+              case 'confirmation_required': {
+                next = commitSupersededBuffer(next);
+                const hasNewerPending =
+                  next.pendingConfirmation !== null &&
+                  next.pendingConfirmation.actionId !== actionId &&
+                  next.pendingConfirmation.actionId !== evt.actionId;
+                if (!hasNewerPending) {
+                  next = {
+                    ...next,
+                    pendingConfirmation: {
+                      actionId: evt.actionId,
+                      capabilityName: evt.capabilityName,
+                      confirmationMessage: evt.confirmationMessage,
+                      expiresAt: evt.expiresAt,
+                      schemaHash: evt.schemaHash,
+                      inputSchemaHash: evt.inputSchemaHash,
+                      projection: evt.projection,
+                    },
+                    status: newerTurnActive ? next.status : 'awaiting_confirmation',
+                  };
+                }
+                break;
+              }
+
+              case 'confirmation.resolved': {
+                next = commitSupersededBuffer(next);
+                const hasDifferentPending =
+                  next.pendingConfirmation !== null &&
+                  next.pendingConfirmation.actionId !== evt.actionId;
+                next = {
+                  ...next,
+                  pendingConfirmation: hasDifferentPending ? next.pendingConfirmation : null,
+                  status:
+                    newerTurnActive || hasDifferentPending || next.status === 'cooldown'
+                      ? next.status
+                      : 'idle',
+                  lastConfirmResult: {
+                    actionId: evt.actionId,
+                    decision: evt.decision,
+                    pendingStatus: evt.pendingStatus,
+                    executionStatus: evt.executionStatus,
+                  },
+                };
+                break;
+              }
+
+              case 'turn.completed': {
+                if (supersededHasText) {
+                  next = commitSupersededBuffer(next, {
+                    inScope: evt.inScope,
+                    refusalReason: evt.refusalReason ?? null,
+                  });
+                } else if (lastCommittedSupersededMsg) {
+                  const idx = next.committedMessages.lastIndexOf(lastCommittedSupersededMsg);
+                  if (idx >= 0) {
+                    const updated: ChatUiMessage = {
+                      ...lastCommittedSupersededMsg,
+                      inScope: evt.inScope,
+                      refusalReason: evt.refusalReason ?? null,
+                    };
+                    const committedMessages = next.committedMessages.slice();
+                    committedMessages[idx] = updated;
+                    lastCommittedSupersededMsg = updated;
+                    next = { ...next, committedMessages };
+                  }
+                }
+                const hasOtherPending =
+                  next.pendingConfirmation !== null &&
+                  next.pendingConfirmation.actionId !== actionId;
+                if (!newerTurnActive && !hasOtherPending && next.status !== 'cooldown') {
+                  next = { ...next, status: 'idle' };
+                }
+                break;
+              }
+
+              case 'turn.failed': {
+                next = commitSupersededBuffer(next);
+                const hasOtherPending =
+                  next.pendingConfirmation !== null &&
+                  next.pendingConfirmation.actionId !== actionId;
+                if (!newerTurnActive && !hasOtherPending) {
+                  next = { ...next, status: 'error' };
+                }
+                break;
+              }
+
+              default:
+                break;
+            }
+          }
+
+          return next;
         });
       };
 
@@ -573,6 +800,7 @@ export function useChat(args: {
           const payload = (await res.json()) as { events: ChatEvent[] };
           if (isStale()) return;
           applyConfirmEvents(payload.events);
+          flushRemainingSupersededBuffer();
           return;
         }
 
@@ -582,13 +810,32 @@ export function useChat(args: {
           canRegisterFlush: () => requestGenRef.current === confirmRequestGen,
           applyEvents: applyConfirmEvents,
         });
-        if (!isStale() && !sawTerminalEvent && !hasSupersededByNewerSend()) {
-          updateState((prev) => commitStreamingMessage(prev, 'error'));
+        if (!isStale()) {
+          flushRemainingSupersededBuffer();
+          if (!sawTerminalEvent) {
+            if (!hasSupersededByNewerSend()) {
+              updateState((prev) => commitStreamingMessage(prev, 'error'));
+            } else if (!hasNewerActiveTurn()) {
+              updateState((prev) => {
+                const hasOtherPending =
+                  prev.pendingConfirmation !== null &&
+                  prev.pendingConfirmation.actionId !== actionId;
+                return hasOtherPending ? prev : { ...prev, status: 'error' };
+              });
+            }
+          }
         }
       } catch (err) {
         if (isStale()) return;
+        flushRemainingSupersededBuffer();
         if (!hasSupersededByNewerSend()) {
           updateState((prev) => commitStreamingMessage(prev, 'error'));
+        } else if (!hasNewerActiveTurn()) {
+          updateState((prev) => {
+            const hasOtherPending =
+              prev.pendingConfirmation !== null && prev.pendingConfirmation.actionId !== actionId;
+            return hasOtherPending ? prev : { ...prev, status: 'error' };
+          });
         }
         throw err;
       }
@@ -598,7 +845,7 @@ export function useChat(args: {
 
   const confirm = useCallback(
     async (actionId?: string) => {
-      const pc = streamStateRef.current.pendingConfirmation;
+      const pc = ownedStateRef.current.stream.pendingConfirmation;
       if (!pc) return;
       await postDecision('confirm', pc, actionId ?? pc.actionId);
     },
@@ -607,7 +854,7 @@ export function useChat(args: {
 
   const decline = useCallback(
     async (actionId?: string) => {
-      const pc = streamStateRef.current.pendingConfirmation;
+      const pc = ownedStateRef.current.stream.pendingConfirmation;
       if (!pc) return;
       await postDecision('reject', pc, actionId ?? pc.actionId);
     },
@@ -626,7 +873,7 @@ export function useChat(args: {
     updateState((prev) => commitStreamingMessage(prev, 'idle'));
   }, [updateState]);
 
-  const visibleState = isSessionSwitchRender ? initialChatStreamState : state;
+  const visibleState = isStateOwnedByCurrentSession ? ownedState.stream : initialChatStreamState;
   const { committedMessages, streamingMessage } = visibleState;
 
   return {

@@ -256,6 +256,37 @@ describe('applyChatEvent — tool and confirmation.resolved', () => {
     });
     expect(streamAfterA1.lastConfirmResult?.actionId).toBe('a1');
   });
+
+  it('confirmation.resolved transitions status from streaming to idle when pendingConfirmation is null', () => {
+    const resolveA1: ChatEvent = {
+      type: 'confirmation.resolved',
+      actionId: 'a1',
+      decision: 'confirm',
+      pendingStatus: 'confirmed',
+      executionStatus: 'succeeded',
+    };
+
+    const uiStreaming = { ...initialChatUiState, status: 'streaming' as const };
+    const uiNext = applyChatEvent(uiStreaming, resolveA1);
+    expect(uiNext.status).toBe('idle');
+    expect(uiNext.pendingConfirmation).toBeNull();
+    expect(uiNext.lastConfirmResult?.actionId).toBe('a1');
+
+    const batchedNext = applyChatEvents(uiStreaming, [resolveA1]);
+    expect(batchedNext).toEqual(uiNext);
+
+    const streamStreaming: ChatStreamState = {
+      ...initialChatStreamState,
+      streamingMessage: { role: 'assistant', content: 'Confirmed.' },
+      status: 'streaming',
+    };
+    const streamNext = applyChatEventsToStreamState(streamStreaming, [resolveA1]);
+    expect(streamNext.status).toBe('idle');
+    expect(streamNext.pendingConfirmation).toBeNull();
+    expect(streamNext.streamingMessage).toBeNull();
+    expect(streamNext.committedMessages).toEqual([{ role: 'assistant', content: 'Confirmed.' }]);
+    expect(streamNext.lastConfirmResult?.actionId).toBe('a1');
+  });
 });
 
 describe('applyChatEvent — terminal events', () => {

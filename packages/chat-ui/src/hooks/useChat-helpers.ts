@@ -165,11 +165,12 @@ export function applyChatEvent(state: ChatUiState, evt: ChatEvent): ChatUiState 
       };
 
     case 'confirmation.resolved': {
-      const matchesPending = state.pendingConfirmation?.actionId === evt.actionId;
+      const hasDifferentPending =
+        state.pendingConfirmation !== null && state.pendingConfirmation.actionId !== evt.actionId;
       return {
         ...state,
-        pendingConfirmation: matchesPending ? null : state.pendingConfirmation,
-        status: matchesPending ? 'idle' : state.status,
+        pendingConfirmation: hasDifferentPending ? state.pendingConfirmation : null,
+        status: hasDifferentPending ? state.status : 'idle',
         lastConfirmResult: {
           actionId: evt.actionId,
           decision: evt.decision,
@@ -326,7 +327,7 @@ export function applyChatEvents(state: ChatUiState, events: readonly ChatEvent[]
         break;
 
       case 'confirmation.resolved':
-        if (pendingConfirmation?.actionId === evt.actionId) {
+        if (pendingConfirmation === null || pendingConfirmation.actionId === evt.actionId) {
           pendingConfirmation = null;
           status = 'idle';
         }
@@ -530,7 +531,7 @@ export function applyChatEventsToStreamState(
         break;
 
       case 'confirmation.resolved':
-        if (pendingConfirmation?.actionId === evt.actionId) {
+        if (pendingConfirmation === null || pendingConfirmation.actionId === evt.actionId) {
           flushDelta();
           if (streamingMessage) {
             ensureCommittedCloned();
