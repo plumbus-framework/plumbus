@@ -6,6 +6,7 @@ import type { ChatSessionRow, ChatTurnRow } from '../types/session.js';
 import {
   aggregateForBudget,
   appendTurn,
+  appendTurnPair,
   createSession,
   getOrCreateSession,
   loadMergedUserBehavioralState,
@@ -104,6 +105,29 @@ export interface ChatSessionStore {
     opts: { persistContent: boolean },
   ): Promise<ChatTurnRow>;
 
+  /**
+   * Optional pair-persistence hook for storing a user + assistant turn pair
+   * with a single ordinal count on the fast path and a single trailing
+   * `lastTurnAt` update. When turns on a session are serialized / uncontended,
+   * it assigns consecutive ordinals `N` (user) and `N + 1` (assistant); under
+   * concurrent contention without external serialization, bounded retries on
+   * SQLSTATE `23505` persist both rows at fresh monotonic ordinals (which may
+   * not be adjacent), matching two sequential `appendTurn` calls. Must honor
+   * `persistContent` on both rows, preserve sequential write safety (a failed
+   * user insert must not write an assistant row or advance `lastTurnAt`, and a
+   * failed assistant insert must not advance `lastTurnAt`), and preserve
+   * per-row audit records. Built-in stores also detect spread/wrapped
+   * `appendTurn` overrides and delegate sequentially to `this.appendTurn`.
+   * Stores that omit this method automatically fall back to two sequential
+   * `appendTurn` calls.
+   */
+  appendTurnPair?(
+    ctx: ExecutionContext,
+    userTurn: Omit<ChatTurnRow, 'id'>,
+    assistantTurn: Omit<ChatTurnRow, 'id'>,
+    opts: { persistContent: boolean },
+  ): Promise<[ChatTurnRow, ChatTurnRow]>;
+
   /** Number of turns stored for the session — drives the emitted turn ordinal. */
   countTurns(ctx: ExecutionContext, sessionId: string): Promise<number>;
 
@@ -170,6 +194,12 @@ export interface ChatSessionStore {
   createSession?(ctx: ExecutionContext, args: CreateChatSessionArgs): Promise<ChatSessionRow>;
 }
 
+const defaultDbAppendTurn: ChatSessionStore['appendTurn'] = (
+  ctx: ExecutionContext,
+  turn: Omit<ChatTurnRow, 'id'>,
+  opts: { persistContent: boolean },
+) => appendTurn(ctx, turn, opts);
+
 /**
  * The default tier-1 store: the `ctx.data.ChatSession` / `ctx.data.ChatTurn`
  * repositories. Used whenever no `sessionStore` is injected, so behavior for
@@ -185,11 +215,21 @@ export const dbChatSessionStore: ChatSessionStore = Object.freeze({
 
   loadSession: (ctx: ExecutionContext, sessionId: string) => loadSession(ctx, sessionId),
 
-  appendTurn: (
+  appendTurn: defaultDbAppendTurn,
+
+  async appendTurnPair(
     ctx: ExecutionContext,
-    turn: Omit<ChatTurnRow, 'id'>,
+    userTurn: Omit<ChatTurnRow, 'id'>,
+    assistantTurn: Omit<ChatTurnRow, 'id'>,
     opts: { persistContent: boolean },
-  ) => appendTurn(ctx, turn, opts),
+  ): Promise<[ChatTurnRow, ChatTurnRow]> {
+    if (this && this.appendTurn !== defaultDbAppendTurn) {
+      const first = await this.appendTurn(ctx, userTurn, opts);
+      const second = await this.appendTurn(ctx, assistantTurn, opts);
+      return [first, second];
+    }
+    return appendTurnPair(ctx, userTurn, assistantTurn, opts);
+  },
 
   updateSessionBehavioralState: (
     ctx: ExecutionContext,
