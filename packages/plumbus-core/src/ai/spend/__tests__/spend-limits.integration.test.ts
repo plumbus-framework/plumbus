@@ -45,9 +45,12 @@ afterAll(async () => {
 beforeEach(async () => {
   await pg.sql.unsafe('TRUNCATE plumbus_ai_spend, plumbus_ai_spend_reservation');
 });
-afterEach(() => {
+const trackedClients: ReturnType<typeof pg.connect>[] = [];
+afterEach(async () => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  const toClose = trackedClients.splice(0);
+  await Promise.all(toClose.map((c) => c.sql.end()));
 });
 
 const call: AISpendCall = { provider: 'scripted', model: 'm', operation: 'generate' };
@@ -59,7 +62,9 @@ const total = (usd: number | string, extra: Partial<AISpendLimit> = {}): AISpend
 });
 /** A limiter of its own connection and memory, like another process or a restart. */
 function limiterWith(limits: AISpendLimit[], options: Partial<PostgresSpendLimiterOptions> = {}) {
-  return createPostgresSpendLimiter(pg.connect({ max: 4 }).db, { limits, ...options });
+  const conn = pg.connect({ max: 4 });
+  trackedClients.push(conn);
+  return createPostgresSpendLimiter(conn.db, { limits, ...options });
 }
 const usd = (value: string | undefined) => Number(value);
 async function held() {
@@ -121,7 +126,7 @@ describe('createPostgresSpendLimiter', () => {
     expect((await summary([total(1)]))[0]?.[2]).toBeCloseTo(0.98, 10);
   });
 
-  it('never deadlocks under concurrent reserve() and record() across fresh tenant and shared limits, and re-ensures truncated known keys', async () => {
+  it('never deadlocks under concurrent reserve() and record() across fresh tenant and shared limits', async () => {
     const limits = [
       total(100),
       total('100', { name: 'tenant', scope: 'tenant', window: 'day' }),
@@ -152,28 +157,28 @@ describe('createPostgresSpendLimiter', () => {
       const finalStatus = await summary([limits[0] as AISpendLimit]);
       expect(finalStatus[0]?.[1]).toBeCloseTo(0.36, 10);
       expect(finalStatus[0]?.[2]).toBeCloseTo(0.9, 10);
-
-      // Re-ensuring known keys after external TRUNCATE when another key is unknown:
-      // warm tenant A, TRUNCATE tables, then reserve $0.75 each for fresh tenants B & C on a $1 global cap.
-      const tightLimits = [total(1), total(10, { name: 'tenant', scope: 'tenant', window: 'day' })];
-      const reused = makeOwnedLimiter(tightLimits);
-      await reused.reserve({ ...call, tenantId: 'warm-a' }, '0.10');
-      await pg.sql.unsafe('TRUNCATE plumbus_ai_spend, plumbus_ai_spend_reservation');
-
-      const afterTruncate = await Promise.allSettled([
-        reused.reserve({ ...call, tenantId: 'fresh-b' }, '0.75'),
-        reused.reserve({ ...call, tenantId: 'fresh-c' }, '0.75'),
-      ]);
-      expect(afterTruncate.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
-      expect(
-        afterTruncate.filter(
-          (r) => r.status === 'rejected' && r.reason instanceof AIBudgetExceededError,
-        ),
-      ).toHaveLength(1);
-      expect((await summary([total(1)]))[0]?.[2]).toBeCloseTo(0.75, 10);
     } finally {
       await Promise.all(clients.map((c) => c.sql.end()));
     }
+  });
+
+  it('re-ensures truncated known keys even when another limit key in the same call is unknown', async () => {
+    const tightLimits = [total(1), total(10, { name: 'tenant', scope: 'tenant', window: 'day' })];
+    const reused = limiterWith(tightLimits);
+    await reused.reserve({ ...call, tenantId: 'warm-a' }, '0.10');
+    await pg.sql.unsafe('TRUNCATE plumbus_ai_spend, plumbus_ai_spend_reservation');
+
+    const afterTruncate = await Promise.allSettled([
+      reused.reserve({ ...call, tenantId: 'fresh-b' }, '0.75'),
+      reused.reserve({ ...call, tenantId: 'fresh-c' }, '0.75'),
+    ]);
+    expect(afterTruncate.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    expect(
+      afterTruncate.filter(
+        (r) => r.status === 'rejected' && r.reason instanceof AIBudgetExceededError,
+      ),
+    ).toHaveLength(1);
+    expect((await summary([total(1)]))[0]?.[2]).toBeCloseTo(0.75, 10);
   });
 
   it('changes no limit when one refuses', async () => {
