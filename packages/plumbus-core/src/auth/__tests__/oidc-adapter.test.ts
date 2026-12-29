@@ -1,6 +1,16 @@
-import { generateKeyPairSync, sign } from 'node:crypto';
-import { describe, expect, it, vi } from 'vitest';
+import { generateKeyPairSync, sign, verify } from 'node:crypto';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createOidcAdapter } from '../oidc-adapter.js';
+
+vi.mock('node:crypto', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:crypto')>();
+  return {
+    ...actual,
+    verify: vi.fn(actual.verify),
+  };
+});
+
+const verifyMock = vi.mocked(verify);
 
 const ISSUER = 'https://auth.example.com';
 const AUDIENCE = 'my-app';
@@ -392,6 +402,23 @@ describe('createOidcAdapter temporal claims', () => {
 });
 
 describe('createOidcAdapter verified-token cache and JWKS indexing', () => {
+  beforeEach(() => {
+    verifyMock.mockClear();
+  });
+
+  it('reuses cached verification without calling crypto.verify again on cache hits', async () => {
+    const adapter = createOidcAdapter({
+      issuer: ISSUER,
+      audience: AUDIENCE,
+      jwksUri: `${ISSUER}/.well-known/jwks.json`,
+      fetchFn: mockFetch(),
+    });
+    const token = signEcJwt(validPayload());
+    expect((await adapter.authenticate(`Bearer ${token}`))?.userId).toBe('user-42');
+    expect((await adapter.authenticate(`Bearer ${token}`))?.userId).toBe('user-42');
+    expect(verifyMock).toHaveBeenCalledTimes(1);
+  });
+
   it('immediately rejects a cached token once its exp passes', async () => {
     const baseMs = Date.now();
     let nowMs = baseMs;
@@ -410,9 +437,11 @@ describe('createOidcAdapter verified-token cache and JWKS indexing', () => {
 
       // First request verifies & caches
       expect((await adapter.authenticate(`Bearer ${token}`))?.userId).toBe('user-42');
+      expect(verifyMock).toHaveBeenCalledTimes(1);
       // Still valid at +5s (cache hit)
       nowMs = baseMs + 5_000;
       expect((await adapter.authenticate(`Bearer ${token}`))?.userId).toBe('user-42');
+      expect(verifyMock).toHaveBeenCalledTimes(1);
       // Expired at exp + 1s (well within 60s tokenCacheTtlSeconds) -> MUST return null immediately
       nowMs = expSec * 1000 + 1_000;
       expect(await adapter.authenticate(`Bearer ${token}`)).toBeNull();
@@ -465,6 +494,90 @@ describe('createOidcAdapter verified-token cache and JWKS indexing', () => {
     }
   });
 
+  it('does not repopulate verified-token cache from a stale JWKS snapshot after a concurrent refresh removes that key', async () => {
+    const baseMs = Date.now();
+    let nowMs = baseMs;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+    try {
+      let fetchCount = 0;
+      let jsonStartedResolve!: () => void;
+      const jsonStarted = new Promise<void>((resolve) => {
+        jsonStartedResolve = resolve;
+      });
+      let resolveRefreshJson!: (body: { keys: Record<string, unknown>[] }) => void;
+      const refreshJsonPromise = new Promise<{ keys: Record<string, unknown>[] }>((resolve) => {
+        resolveRefreshJson = resolve;
+      });
+
+      const fetchFn = vi.fn(async () => {
+        fetchCount++;
+        if (fetchCount === 1) {
+          return new Response(JSON.stringify({ keys: [rsaJwk] }), { status: 200 });
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: () => {
+            jsonStartedResolve();
+            return refreshJsonPromise;
+          },
+        } as unknown as Response;
+      }) as typeof fetch;
+
+      const adapter = createOidcAdapter({
+        issuer: ISSUER,
+        audience: AUDIENCE,
+        jwksUri: `${ISSUER}/.well-known/jwks.json`,
+        tokenCacheTtlSeconds: 60,
+        fetchFn,
+      });
+
+      // Prime initial JWKS snapshot containing [rsaJwk]
+      const primingToken = signRsaJwt(
+        validPayload({
+          sub: 'priming-user',
+          exp: Math.floor(baseMs / 1000) + 3600,
+          iat: Math.floor(baseMs / 1000),
+        }),
+      );
+      expect((await adapter.authenticate(`Bearer ${primingToken}`))?.userId).toBe('priming-user');
+
+      // Advance past 30s JWKS refresh cooldown while keeping initial JWKS valid
+      nowMs = baseMs + 31_000;
+
+      // Start an unknown-kid EC request that triggers JWKS refresh replacing [rsaJwk] with [ecJwk]
+      const ecToken = signEcJwt(
+        validPayload({
+          sub: 'ec-user',
+          exp: Math.floor(baseMs / 1000) + 3600,
+          iat: Math.floor(baseMs / 1000),
+        }),
+      );
+      const refreshRequest = adapter.authenticate(`Bearer ${ecToken}`);
+      await jsonStarted;
+
+      // Queue refresh completion microtask FIRST, then start a known-kid RSA verification
+      // that synchronously snapshots the old jwksCache before the refresh commits.
+      const removedKeyToken = signRsaJwt(
+        validPayload({
+          sub: 'revoked-key-user',
+          exp: Math.floor(baseMs / 1000) + 3600,
+          iat: Math.floor(baseMs / 1000),
+        }),
+      );
+      resolveRefreshJson({ keys: [ecJwk] });
+      const overlappingRequest = adapter.authenticate(`Bearer ${removedKeyToken}`);
+
+      const [refreshAuth] = await Promise.all([refreshRequest, overlappingRequest]);
+      expect(refreshAuth?.userId).toBe('ec-user');
+
+      // Subsequent request with the removed-key token MUST be rejected (not served from cache)
+      expect(await adapter.authenticate(`Bearer ${removedKeyToken}`)).toBeNull();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it('prevents caller mutations of returned AuthContext from poisoning cached entries', async () => {
     const adapter = createOidcAdapter({
       issuer: ISSUER,
@@ -491,16 +604,36 @@ describe('createOidcAdapter verified-token cache and JWKS indexing', () => {
     expect(third?.roles).toEqual(['admin']);
   });
 
-  it('supports tokenCacheTtlSeconds: 0 to disable caching', async () => {
+  it('supports tokenCacheTtlSeconds: 0 and non-positive/non-finite values to disable caching', async () => {
+    for (const ttl of [0, -10, Number.NaN, Number.POSITIVE_INFINITY]) {
+      verifyMock.mockClear();
+      const adapter = createOidcAdapter({
+        issuer: ISSUER,
+        audience: AUDIENCE,
+        jwksUri: `${ISSUER}/.well-known/jwks.json`,
+        tokenCacheTtlSeconds: ttl,
+        fetchFn: mockFetch(),
+      });
+      const token = signEcJwt(validPayload());
+      expect((await adapter.authenticate(`Bearer ${token}`))?.userId).toBe('user-42');
+      expect((await adapter.authenticate(`Bearer ${token}`))?.userId).toBe('user-42');
+      expect(verifyMock).toHaveBeenCalledTimes(2);
+    }
+  });
+
+  it('skips malformed non-object entries in JWKS arrays such as [validKey, null]', async () => {
+    const malformedKeys = [null, 'invalid-entry', 123, {}, rsaJwk, null] as unknown as Record<
+      string,
+      unknown
+    >[];
     const adapter = createOidcAdapter({
       issuer: ISSUER,
       audience: AUDIENCE,
       jwksUri: `${ISSUER}/.well-known/jwks.json`,
-      tokenCacheTtlSeconds: 0,
-      fetchFn: mockFetch(),
+      fetchFn: mockFetch(malformedKeys),
     });
+
     const token = signRsaJwt(validPayload());
-    expect((await adapter.authenticate(`Bearer ${token}`))?.userId).toBe('user-42');
     expect((await adapter.authenticate(`Bearer ${token}`))?.userId).toBe('user-42');
   });
 
@@ -535,7 +668,7 @@ describe('createOidcAdapter verified-token cache and JWKS indexing', () => {
     expect((await adapter.authenticate(`Bearer ${withoutKid}`))?.userId).toBe('no-kid-user');
   });
 
-  it('stays bounded past 4,096 unique verified tokens without collision', async () => {
+  it('stays bounded past 4,096 unique verified tokens, evicting oldest while keeping newest cached', async () => {
     const adapter = createOidcAdapter({
       issuer: ISSUER,
       audience: AUDIENCE,
@@ -545,14 +678,24 @@ describe('createOidcAdapter verified-token cache and JWKS indexing', () => {
 
     const tokens: string[] = [];
     for (let i = 0; i < 4_120; i++) {
-      const token = signRsaJwt(validPayload({ sub: `user-${i}` }));
+      const token = signEcJwt(validPayload({ sub: `user-${i}` }));
       tokens.push(token);
       const auth = await adapter.authenticate(`Bearer ${token}`);
       expect(auth?.userId).toBe(`user-${i}`);
     }
 
-    // Oldest token (evicted) and newest token (cached) both authenticate accurately
-    expect((await adapter.authenticate(`Bearer ${tokens[0]}`))?.userId).toBe('user-0');
+    verifyMock.mockClear();
+
+    // Newest token stays cached (0 crypto.verify calls)
     expect((await adapter.authenticate(`Bearer ${tokens[4_119]}`))?.userId).toBe('user-4119');
-  });
+    expect(verifyMock).toHaveBeenCalledTimes(0);
+
+    // Oldest token was evicted and must re-verify (1 crypto.verify call)
+    expect((await adapter.authenticate(`Bearer ${tokens[0]}`))?.userId).toBe('user-0');
+    expect(verifyMock).toHaveBeenCalledTimes(1);
+
+    // Now re-cached -> subsequent call hits cache (still 1 crypto.verify call)
+    expect((await adapter.authenticate(`Bearer ${tokens[0]}`))?.userId).toBe('user-0');
+    expect(verifyMock).toHaveBeenCalledTimes(1);
+  }, 30_000);
 });

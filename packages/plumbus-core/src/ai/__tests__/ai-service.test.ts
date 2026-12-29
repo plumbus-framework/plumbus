@@ -7,7 +7,7 @@ import type { AICostRecord, AICostRecordInput, CostTracker } from '../cost-track
 import { createCostTracker } from '../cost-tracker.js';
 import { createExplainabilityTracker } from '../explainability.js';
 import { PromptRegistry } from '../prompt-registry.js';
-import type { AIProviderAdapter } from '../provider.js';
+import type { AIProviderAdapter, ProviderRequest } from '../provider.js';
 import { createInMemoryVectorStore, createRAGPipeline } from '../rag/pipeline.js';
 import { AIIncompleteOutputError, AIRefusalError } from '../refusal.js';
 import { createMockProvider } from './provider.test.js';
@@ -1459,7 +1459,7 @@ describe('AI Service (ctx.ai)', () => {
         prompt: 'bare_text',
         input: { text: 'שלום' },
       })) {
-        events.push(event as Record<string, unknown>);
+        events.push(event as unknown as Record<string, unknown>);
       }
 
       // Request went out in text mode with no schema attached.
@@ -1900,7 +1900,7 @@ describe('AI Service (ctx.ai)', () => {
             input: {},
             signal: controller.signal,
           })) {
-            if (event.type === 'delta') collected.push(event.text);
+            if (event.type === 'delta' && event.text !== undefined) collected.push(event.text);
           }
         })(),
       ).rejects.toThrow('stream aborted by caller');
@@ -1913,8 +1913,8 @@ describe('AI Service (ctx.ai)', () => {
       });
     });
 
-    it('classify() with strictStructuredOutputs passes valid array schema across repeated calls', async () => {
-      const complete = vi.fn(async () => ({
+    it('classify() with strictStructuredOutputs passes deep-frozen array schema across repeated calls', async () => {
+      const complete = vi.fn(async (_request: ProviderRequest) => ({
         content: '["billing","unknown"]',
         model: 'mock-model',
         usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
@@ -1934,10 +1934,21 @@ describe('AI Service (ctx.ai)', () => {
       expect(r1).toEqual(['billing']);
       expect(r2).toEqual(['billing']);
       expect(complete).toHaveBeenCalledTimes(2);
-      const schema1 = (complete.mock.calls[0]?.[0] as { responseSchema?: unknown })?.responseSchema;
-      const schema2 = (complete.mock.calls[1]?.[0] as { responseSchema?: unknown })?.responseSchema;
+      const schema1 = complete.mock.calls[0]?.[0]?.responseSchema;
+      const schema2 = complete.mock.calls[1]?.[0]?.responseSchema;
       expect(schema1).toBeDefined();
       expect(schema1).toBe(schema2);
+      expect(Object.isFrozen(schema1)).toBe(true);
+      expect(Object.isFrozen(schema1?.items)).toBe(true);
+      expect(() => {
+        if (schema1) schema1.type = 'object';
+      }).toThrow(TypeError);
+      expect(() => {
+        const items = schema1?.items as Record<string, unknown> | undefined;
+        if (items) items.type = 'number';
+      }).toThrow(TypeError);
+      expect(schema1?.type).toBe('array');
+      expect((schema1?.items as Record<string, unknown> | undefined)?.type).toBe('string');
     });
   });
 

@@ -1,4 +1,5 @@
 import { createPublicKey, hash, type KeyObject, verify } from 'node:crypto';
+import { z } from 'zod';
 import type { LoggerService } from '../types/context.js';
 import type { AuthContext } from '../types/security.js';
 import type { AuthAdapter, JwtClaimMapping } from './adapter.js';
@@ -90,10 +91,39 @@ const DEFAULT_CLOCK_SKEW_SECONDS = 60;
 const DEFAULT_TOKEN_CACHE_TTL_SECONDS = 60;
 const MAX_VERIFIED_TOKEN_CACHE_ENTRIES = 4_096;
 
-function buildJwksCache(keys: JsonWebKey[], expiresAt: number): JwksCache {
+const tokenCacheTtlSecondsSchema = z
+  .number()
+  .finite()
+  .positive()
+  .default(DEFAULT_TOKEN_CACHE_TTL_SECONDS);
+
+const jwkEntrySchema = z
+  .object({
+    kty: z.string(),
+    kid: z.string().optional(),
+    alg: z.string().optional(),
+    use: z.string().optional(),
+    n: z.string().optional(),
+    e: z.string().optional(),
+    x: z.string().optional(),
+    y: z.string().optional(),
+    crv: z.string().optional(),
+  })
+  .passthrough();
+
+const jwksResponseSchema = z.object({
+  keys: z.array(z.unknown()).optional(),
+});
+
+function buildJwksCache(rawKeys: readonly unknown[], expiresAt: number): JwksCache {
+  const keys: JsonWebKey[] = [];
   const keysByKid = new Map<string, JsonWebKey>();
   let defaultSigningKey: JsonWebKey | undefined;
-  for (const key of keys) {
+  for (const rawKey of rawKeys) {
+    const parsed = jwkEntrySchema.safeParse(rawKey);
+    if (!parsed.success) continue;
+    const key: JsonWebKey = parsed.data;
+    keys.push(key);
     if (key.kid && key.use !== 'enc' && !keysByKid.has(key.kid)) {
       keysByKid.set(key.kid, key);
     }
@@ -106,15 +136,6 @@ function buildJwksCache(keys: JsonWebKey[], expiresAt: number): JwksCache {
 
 function hashToken(token: string): string {
   return hash('sha256', token, 'base64');
-}
-
-function freezeAuthContext(auth: AuthContext): AuthContext {
-  return Object.freeze({
-    ...auth,
-    roles: Object.freeze([...auth.roles]) as unknown as string[],
-    scopes: Object.freeze([...auth.scopes]) as unknown as string[],
-    authenticatedAt: auth.authenticatedAt ? new Date(auth.authenticatedAt.getTime()) : undefined,
-  });
 }
 
 function cloneAuthContext(auth: AuthContext): AuthContext {
@@ -140,12 +161,8 @@ interface TemporalPolicy {
 export function createOidcAdapter(config: OidcAdapterConfig): AuthAdapter {
   const mapping = { ...defaultClaimMapping, ...config.claimMapping };
   const cacheTtl = (config.jwksCacheTtl ?? 3600) * 1000;
-  const tokenCacheTtlMs =
-    config.tokenCacheTtlSeconds === undefined
-      ? DEFAULT_TOKEN_CACHE_TTL_SECONDS * 1000
-      : Number.isFinite(config.tokenCacheTtlSeconds) && config.tokenCacheTtlSeconds > 0
-        ? config.tokenCacheTtlSeconds * 1000
-        : 0;
+  const parsedTokenCacheTtl = tokenCacheTtlSecondsSchema.safeParse(config.tokenCacheTtlSeconds);
+  const tokenCacheTtlMs = parsedTokenCacheTtl.success ? parsedTokenCacheTtl.data * 1000 : 0;
   const fetchFn = config.fetchFn ?? globalThis.fetch;
 
   let jwksCache: JwksCache | null = null;
@@ -195,9 +212,9 @@ export function createOidcAdapter(config: OidcAdapterConfig): AuthAdapter {
       const jwksUri = await discoverJwksUri();
       const response = await fetchFn(jwksUri, { signal: AbortSignal.timeout(10_000) });
       if (!response.ok) throw new Error(`JWKS fetch failed: ${response.status}`);
-      const jwks = (await response.json()) as { keys?: JsonWebKey[] };
-      const keys = jwks.keys ?? [];
-      const nextCache = buildJwksCache(keys, Date.now() + cacheTtl);
+      const parsedJwks = jwksResponseSchema.safeParse(await response.json());
+      const rawKeys = parsedJwks.success ? (parsedJwks.data.keys ?? []) : [];
+      const nextCache = buildJwksCache(rawKeys, Date.now() + cacheTtl);
       jwksCache = nextCache;
       verifiedTokenCache.clear();
       return nextCache;
@@ -242,7 +259,7 @@ export function createOidcAdapter(config: OidcAdapterConfig): AuthAdapter {
       }
     }
     verifiedTokenCache.set(key, {
-      auth: freezeAuthContext(verified.auth),
+      auth: cloneAuthContext(verified.auth),
       cachedAtMs: now,
       expiresAtMs,
     });
@@ -322,7 +339,9 @@ export function createOidcAdapter(config: OidcAdapterConfig): AuthAdapter {
       );
       if (!verified) return null;
 
-      cacheVerifiedToken(token, tokenHash, verified, jwks.expiresAt);
+      if (jwks === jwksCache) {
+        cacheVerifiedToken(token, tokenHash, verified, jwks.expiresAt);
+      }
       return verified.auth;
     },
   };

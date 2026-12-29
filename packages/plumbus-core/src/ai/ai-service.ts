@@ -25,6 +25,7 @@ import type {
   AIToolEnabledGenerateResult,
 } from '../types/context.js';
 import type { AIReasoningConfig, PromptDefinition, ReasoningEffort } from '../types/prompt.js';
+import { deepFreeze } from '../types/deep-freeze.js';
 import type { AICostRecord, AICostRecordInput, CostTracker } from './cost-tracker.js';
 import type { AIExplainabilityTracker } from './explainability.js';
 import { normalizeCost, validateTokenUsage } from './usage-validation.js';
@@ -160,9 +161,11 @@ const classifyParamsSchema = z.object({
 
 const classifyOutputSchema = z.array(z.string());
 
-const classifyOutputJsonSchema = zodToProviderJsonSchema(classifyOutputSchema, {
-  promptName: 'classify',
-}).schema;
+const classifyOutputJsonSchema = deepFreeze(
+  zodToProviderJsonSchema(classifyOutputSchema, {
+    promptName: 'classify',
+  }).schema,
+);
 
 /** Operations recorded after the fact by speech layers, not sent through a provider adapter. */
 const UNRESERVED_OPERATIONS = new Set<string>(['transcribe', 'synthesize', 'transport']);

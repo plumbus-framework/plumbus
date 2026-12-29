@@ -1,5 +1,13 @@
 # @plumbus/core changelog
 
+## Unreleased
+
+### Performance
+
+- **OIDC token and JWKS caching (`createOidcAdapter`).** Indexes JWKS keys by `kid` (caching parsed `KeyObject`s per JWK via `WeakMap`) and caches verified Bearer tokens in memory keyed by SHA-256 hash (`tokenCacheTtlSeconds`, default `60`; set `0` to disable). The cache is bounded to 4,096 entries, capped at the token's `exp` claim and JWKS cache expiry, cleared immediately on JWKS refresh, and guarded against stale concurrent repopulation.
+- **SAML replay-sweep and DOM parsing optimizations (`createSamlAdapter`).** Caches lazily loaded XML parser/signature dependencies, skips per-request full-map replay sweeps until the earliest tracked expiry is due (or when at the 10,000-entry replay cap), and replaces descendant XPath lookups with direct namespace-checked child traversal.
+- **AI `classify()` and `streamGenerate()` hot-path optimizations.** Reuses module-level Zod schemas and a deep-frozen JSON schema for `classify()`, avoids redundant event cloning on `streamGenerate()` chunks when `cost` is absent or already normalized, and skips token-estimation serialization when no token limit is configured.
+
 ## 0.8.12 — 2026-12-28
 
 Safer retries, hard AI spending limits, lossless schedules and exact decimals. Every new behaviour is opt-in, no migration is required, and stored schedule fingerprints do not change.
