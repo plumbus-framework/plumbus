@@ -344,10 +344,20 @@ function cloneJsonSchemaInternal(
     return value;
   }
   const proto = Object.getPrototypeOf(value);
-  if (value instanceof Date && proto === Date.prototype && !Object.hasOwn(value, 'toJSON')) {
+  if (
+    value instanceof Date &&
+    proto === Date.prototype &&
+    !Object.hasOwn(value, 'toJSON') &&
+    !Object.hasOwn(value, 'toISOString')
+  ) {
     return new Date(value.getTime());
   }
-  if (value instanceof RegExp && proto === RegExp.prototype && !Object.hasOwn(value, 'toJSON')) {
+  if (
+    value instanceof RegExp &&
+    proto === RegExp.prototype &&
+    !Object.hasOwn(value, 'toJSON') &&
+    Object.keys(value).length === 0
+  ) {
     return new RegExp(value.source, value.flags);
   }
   if (ancestors.has(value)) {
@@ -368,13 +378,13 @@ function cloneJsonSchemaInternal(
       }
     }
   }
-  if (value instanceof String && proto === String.prototype) {
+  if (value instanceof String) {
     return value.valueOf();
   }
-  if (value instanceof Number && proto === Number.prototype) {
+  if (value instanceof Number) {
     return value.valueOf();
   }
-  if (value instanceof Boolean && proto === Boolean.prototype) {
+  if (value instanceof Boolean) {
     return value.valueOf();
   }
   ancestors.add(value);

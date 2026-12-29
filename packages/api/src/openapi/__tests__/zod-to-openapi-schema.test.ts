@@ -469,5 +469,26 @@ describe('zodToOpenApiSchema', () => {
     expect(serialized.properties.boxedStr.default).toBe('hello');
     expect(serialized.properties.boxedNum.default).toBe(42);
     expect(serialized.properties.boxedBool.default).toBe(true);
+
+    // Date own toISOString override, RegExp enumerable metadata, and boxed Number subclass
+    const customIsoDate = new Date(0);
+    Object.defineProperty(customIsoDate, 'toISOString', {
+      value: () => 'custom-iso',
+    });
+    const taggedRegex = Object.assign(/abc/, { label: 'pattern-a' });
+    class BoxedNumSub extends Number {}
+    const edgeDefaultsSchema = z.object({
+      d: z.any().default(customIsoDate),
+      r: z.any().default(taggedRegex),
+      n: z.any().default(new BoxedNumSub(99)),
+    });
+    const edgeBody = JSON.parse(
+      JSON.stringify(buildRequestBodySchema(edgeDefaultsSchema, '/edge')),
+    );
+    const edgeDirect = JSON.parse(JSON.stringify(zodToOpenApiSchema(edgeDefaultsSchema)));
+    expect(edgeBody.properties.d.default).toBe('custom-iso');
+    expect(edgeBody.properties.r.default).toEqual({ label: 'pattern-a' });
+    expect(edgeBody.properties.n.default).toBe(99);
+    expect(edgeBody.properties).toEqual(edgeDirect.properties);
   });
 });

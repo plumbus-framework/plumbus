@@ -2643,6 +2643,77 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       data: { success: true, data: { tag: 'meta-v7' } },
     });
 
+    // R16 #1: frozen array subclass whose custom `map()` checks `Object.isFrozen(this)` preserves receiver.
+    class FrozenAwareArray extends Array<number> {
+      override map<U>(fn: (v: number, i: number, a: number[]) => U): U[] {
+        const subset = Object.isFrozen(this) ? [this[0] as number] : Array.from(this);
+        return subset.map(fn);
+      }
+    }
+    const frozenAware = Object.freeze(new FrozenAwareArray(1, 2));
+    await seedRecord('r16-frozen-arr-two', legacyIdempotencyPayloadHash([1, 2]), {
+      tag: 'wrong-unfrozen',
+    });
+    const frozenWrong = await executeIdempotent(getterLegacyCap, ctx, frozenAware, {
+      key: 'r16-frozen-arr-two',
+      store: r10Store,
+    });
+    expect(frozenWrong.success === false && frozenWrong.error.code).toBe('idempotency_conflict');
+    await seedRecord('r16-frozen-arr-one', legacyIdempotencyPayloadHash(frozenAware), {
+      tag: 'right-frozen',
+    });
+    const frozenRight = await executeIdempotent(getterLegacyCap, ctx, frozenAware, {
+      key: 'r16-frozen-arr-one',
+      store: r10Store,
+    });
+    expect(frozenRight).toMatchObject({
+      success: true,
+      replayed: true,
+      data: { success: true, data: { tag: 'right-frozen' } },
+    });
+
+    // R16 #2: non-enumerable hidden function & detached ArrayBuffer do not block >16 KiB v1 replay.
+    const hiddenUpload = new Upload('hidden.bin', new Uint8Array(20 * 1024).fill(3));
+    const detachedBuf = new ArrayBuffer(8);
+    structuredClone(detachedBuf, { transfer: [detachedBuf] });
+    Object.defineProperty(hiddenUpload, 'hiddenFn', { enumerable: false, value: () => 'ignored' });
+    Object.defineProperty(hiddenUpload, 'hiddenDetached', {
+      enumerable: false,
+      value: detachedBuf,
+    });
+    await seedRecord('r16-hidden-props', legacyIdempotencyPayloadHash(hiddenUpload), {
+      tag: 'hidden-replayed',
+    });
+    const hiddenReplay = await executeIdempotent(getterLegacyCap, ctx, hiddenUpload, {
+      key: 'r16-hidden-props',
+      store: r10Store,
+    });
+    expect(hiddenReplay).toMatchObject({
+      success: true,
+      replayed: true,
+      data: { success: true, data: { tag: 'hidden-replayed' } },
+    });
+
+    // R16 #3: ArrayBuffer subclass misreporting byteLength uses intrinsic backing length cleanly.
+    class LyingLengthBuffer extends ArrayBuffer {
+      override get byteLength(): number {
+        return 8;
+      }
+    }
+    const lyingAb = new LyingLengthBuffer(16);
+    const lyingView = new Uint8Array(lyingAb, 12, 4);
+    lyingView.set([1, 2, 3, 4]);
+    const lyingRes = await executeIdempotent(
+      getterLegacyCap,
+      ctx,
+      { v: lyingView },
+      {
+        key: 'r16-lying-ab-len',
+        store: r10Store,
+      },
+    );
+    expect(lyingRes.success).toBe(true);
+
     // 11c: Cumulative >16 KiB views, TypedArray subclass (+ clean sibling), and Buffer with own
     //      `parent` (+ clean sibling) skip eager v1 / full own-property enumeration on fresh v2 calls.
     class CustomUint8 extends Uint8Array {}

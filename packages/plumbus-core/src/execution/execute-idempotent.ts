@@ -227,6 +227,28 @@ const DATA_VIEW_BYTE_LENGTH_GETTER = Object.getOwnPropertyDescriptor(
   DataView.prototype,
   'byteLength',
 )?.get;
+const ARRAY_BUFFER_BYTE_LENGTH_GETTER = Object.getOwnPropertyDescriptor(
+  ArrayBuffer.prototype,
+  'byteLength',
+)?.get;
+const SHARED_ARRAY_BUFFER_BYTE_LENGTH_GETTER =
+  typeof SharedArrayBuffer !== 'undefined'
+    ? Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength')?.get
+    : undefined;
+
+function getIntrinsicBufferByteLength(buf: ArrayBufferLike): number {
+  if (buf instanceof ArrayBuffer && ARRAY_BUFFER_BYTE_LENGTH_GETTER) {
+    return ARRAY_BUFFER_BYTE_LENGTH_GETTER.call(buf) as number;
+  }
+  if (
+    typeof SharedArrayBuffer !== 'undefined' &&
+    buf instanceof SharedArrayBuffer &&
+    SHARED_ARRAY_BUFFER_BYTE_LENGTH_GETTER
+  ) {
+    return SHARED_ARRAY_BUFFER_BYTE_LENGTH_GETTER.call(buf) as number;
+  }
+  return buf.byteLength;
+}
 
 function getSafeViewByteLength(view: ArrayBufferView): number {
   try {
@@ -349,11 +371,11 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
   const cloneViewBuffer = (buf: ArrayBufferLike): ArrayBuffer => {
     const existing = clonedBuffers.get(buf);
     if (existing !== undefined) return existing;
-    // Always copy bytes via an intrinsic ArrayBuffer + Uint8Array view rather than
-    // calling `buf.slice(0)`, so custom ArrayBuffer subclasses overriding `slice()`
-    // cannot alter the copied bytes.
-    const copy = new ArrayBuffer(buf.byteLength);
-    new Uint8Array(copy).set(new Uint8Array(buf));
+    // Always read intrinsic byteLength and copy bytes via an intrinsic ArrayBuffer +
+    // Uint8Array view rather than calling `buf.slice(0)` or trusting overridden `byteLength`.
+    const byteLen = getIntrinsicBufferByteLength(buf);
+    const copy = new ArrayBuffer(byteLen);
+    new Uint8Array(copy).set(new Uint8Array(buf, 0, byteLen));
     clonedBuffers.set(buf, copy);
     return copy;
   };
@@ -674,7 +696,10 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
           enumerable: desc.enumerable,
           configurable: true,
           writable: true,
-          value: desc.get !== undefined ? undefined : wrap(desc.value),
+          // Neither v1 nor v2 hashes non-enumerable properties; skip wrapping them so hidden
+          // functions or detached buffers never trigger `uncapturedAlternateState` or errors.
+          value:
+            desc.get !== undefined ? undefined : desc.enumerable ? wrap(desc.value) : desc.value,
         };
       },
       get(_target, prop) {
@@ -699,6 +724,25 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
         // Always pass the real `obj` as receiver when reading properties so frozen-state checks,
         // private-field getters, and built-in slots match direct hashing.
         const raw = Reflect.get(obj, prop, obj);
+        if (isArray && !isCleanStandardArray && prop === 'map' && typeof raw === 'function') {
+          // Custom array subclasses overriding `map()` may inspect `Object.isFrozen(this)` or
+          // private fields; bind the real `obj` as receiver while wrapping yielded elements.
+          const boundMap = (cb: unknown, thisArg?: unknown): unknown =>
+            Reflect.apply(raw, obj, [
+              typeof cb === 'function'
+                ? (el: unknown, idx: number, arr: unknown) =>
+                    (cb as (v: unknown, i: number, a: unknown) => unknown).call(
+                      thisArg,
+                      wrap(el),
+                      idx,
+                      arr,
+                    )
+                : cb,
+              thisArg,
+            ]);
+          cachedProps.set(prop, boundMap);
+          return boundMap;
+        }
         if (prop === 'toJSON' && typeof raw === 'function') {
           // For plain objects, v2 hashes `toJSON` as `["fn"]` without invoking it, while v1
           // copies own properties onto a canonical object and calls `canonical.toJSON()`.

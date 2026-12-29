@@ -336,8 +336,35 @@ function constructorName(value: object, fallback: string): string {
   return typeof ctor?.name === 'string' && ctor.name !== '' ? ctor.name : fallback;
 }
 
+const ARRAY_BUFFER_BYTE_LENGTH_GETTER = Object.getOwnPropertyDescriptor(
+  ArrayBuffer.prototype,
+  'byteLength',
+)?.get;
+const SHARED_ARRAY_BUFFER_BYTE_LENGTH_GETTER =
+  typeof SharedArrayBuffer !== 'undefined'
+    ? Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength')?.get
+    : undefined;
+
+function intrinsicBufferByteLength(buffer: ArrayBufferLike): number {
+  if (buffer instanceof ArrayBuffer && ARRAY_BUFFER_BYTE_LENGTH_GETTER) {
+    return ARRAY_BUFFER_BYTE_LENGTH_GETTER.call(buffer) as number;
+  }
+  if (
+    typeof SharedArrayBuffer !== 'undefined' &&
+    buffer instanceof SharedArrayBuffer &&
+    SHARED_ARRAY_BUFFER_BYTE_LENGTH_GETTER
+  ) {
+    return SHARED_ARRAY_BUFFER_BYTE_LENGTH_GETTER.call(buffer) as number;
+  }
+  return buffer.byteLength;
+}
+
 function bytesOf(buffer: ArrayBufferLike, byteOffset: number, byteLength: number): string {
-  return Buffer.from(buffer, byteOffset, byteLength).toString('base64');
+  try {
+    return Buffer.from(buffer, byteOffset, byteLength).toString('base64');
+  } catch {
+    return Buffer.from(new Uint8Array(buffer, byteOffset, byteLength)).toString('base64');
+  }
 }
 
 /**
@@ -529,13 +556,13 @@ function writeBinary(value: object, sink: CanonicalSink): boolean {
   }
   if (value instanceof ArrayBuffer) {
     sink.writeAscii('["bytes","ArrayBuffer","');
-    sink.writeAscii(bytesOf(value, 0, value.byteLength));
+    sink.writeAscii(bytesOf(value, 0, intrinsicBufferByteLength(value)));
     sink.writeAscii('"]');
     return true;
   }
   if (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer) {
     sink.writeAscii('["bytes","SharedArrayBuffer","');
-    sink.writeAscii(bytesOf(value, 0, value.byteLength));
+    sink.writeAscii(bytesOf(value, 0, intrinsicBufferByteLength(value)));
     sink.writeAscii('"]');
     return true;
   }
