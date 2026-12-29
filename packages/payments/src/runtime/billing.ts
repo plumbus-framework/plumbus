@@ -17,6 +17,9 @@ import type { PlatformHelpers } from './platform.js';
 import { billingCustomers, entitlements, findOne, stableUuid, subscriptions } from './repos.js';
 import {
   type BillingOwner,
+  type CachedEntitlementSet,
+  type EntitlementCacheEntry,
+  entitlementCacheState,
   notifyUsageBridgeCaches,
   ownerMetadata,
   type PaymentsRuntime,
@@ -241,6 +244,115 @@ export function isLive(row: PaymentSubscriptionRow | null): row is PaymentSubscr
   return row !== null && LIVE.has(row.status);
 }
 
+const EMPTY_ENTITLEMENTS: CachedEntitlementSet = Object.freeze({
+  features: new Set<string>(),
+  sorted: Object.freeze([]),
+});
+
+function entitlementIdentityTuple(
+  ctx: ExecutionContext,
+  runtime: PaymentsRuntime,
+  explicit?: Omit<BillingOwner, 'tenantId'>,
+): readonly [string, string, string, string] {
+  const tenantId = ctx.auth.tenantId;
+  if (!tenantId) {
+    throw ctx.errors.forbidden('Payments need a tenant context (auth.tenantId)', {
+      reason: 'payments_tenant_required',
+    });
+  }
+  if (explicit) {
+    return ['explicit', tenantId, explicit.ownerType, explicit.ownerId];
+  }
+  const kind = runtime.config.billing?.customer ?? 'tenant';
+  if (kind === 'tenant') {
+    return ['tenant', tenantId, 'tenant', tenantId];
+  }
+  if (kind === 'user') {
+    const userId = ctx.auth.userId;
+    if (!userId) {
+      throw ctx.errors.forbidden('Payments need a signed-in user', {
+        reason: 'payments_user_required',
+      });
+    }
+    return ['user', tenantId, 'user', userId];
+  }
+  if (runtime.config.seller?.owner === 'tenant') {
+    return ['seller:tenant', tenantId, 'tenant', tenantId];
+  }
+  const userId = ctx.auth.userId;
+  if (!userId) {
+    throw ctx.errors.forbidden('Payments need a signed-in user', {
+      reason: 'payments_user_required',
+    });
+  }
+  return ['seller:user', tenantId, 'user', userId];
+}
+
+/**
+ * Load and memoize all entitlements for the caller (or explicit owner) within `ctx`.
+ * Scoped strictly to `(runtime, ctx, ctx.data, provider, livemode, tenantId, owner)`
+ * so distinct requests, tenants, users, and owners never share entries, and
+ * invalidated immediately by `applyEntitlements()`. Errors are never cached.
+ */
+export async function loadEntitlementsForContext(
+  ctx: ExecutionContext,
+  runtime: PaymentsRuntime,
+  explicit?: Omit<BillingOwner, 'tenantId'>,
+): Promise<CachedEntitlementSet> {
+  const [kind, tenantId, ownerType, ownerId] = entitlementIdentityTuple(ctx, runtime, explicit);
+  const livemode = await runtime.provider.resolveLivemode();
+  const providerId = runtime.provider.id;
+  // Length-prefixed segments prevent delimiter collisions across arbitrary ids.
+  const key = `${providerId.length}:${providerId}|${livemode ? '1' : '0'}|${kind}|${tenantId.length}:${tenantId}|${ownerType}|${ownerId.length}:${ownerId}`;
+  const state = entitlementCacheState(runtime);
+  const dataRef = ctx.data;
+  let ctxMap = state.byCtx.get(ctx);
+  const existing = ctxMap?.get(key);
+  if (existing && existing.version === state.version && existing.dataRef === dataRef) {
+    return existing.promise;
+  }
+  if (!ctxMap) {
+    ctxMap = new Map();
+    state.byCtx.set(ctx, ctxMap);
+  }
+  const startVersion = state.version;
+  const promise = (async (): Promise<CachedEntitlementSet> => {
+    const owner: BillingOwner = explicit
+      ? { tenantId, ...explicit }
+      : await resolveBillingOwner(ctx, runtime);
+    const customer = await findOne(billingCustomers(ctx), {
+      tenantId: owner.tenantId,
+      ownerType: owner.ownerType,
+      ownerId: owner.ownerId,
+      provider: runtime.provider.id,
+      livemode,
+    });
+    if (!customer) return EMPTY_ENTITLEMENTS;
+    const rows = await entitlements(ctx).findMany(
+      { tenantId: customer.tenantId, billingCustomerId: customer.id },
+      { limit: 1000 },
+    );
+    const sorted = rows.map((row) => row.feature).sort();
+    return { features: new Set(sorted), sorted };
+  })();
+
+  const entry: EntitlementCacheEntry = { version: startVersion, dataRef, promise };
+  ctxMap.set(key, entry);
+
+  try {
+    const result = await promise;
+    if (state.version !== startVersion && ctxMap.get(key) === entry) {
+      ctxMap.delete(key);
+    }
+    return result;
+  } catch (err) {
+    if (ctxMap.get(key) === entry) {
+      ctxMap.delete(key);
+    }
+    throw err;
+  }
+}
+
 export interface UsageInput {
   /** Key of `billing.meters`. */
   meter: string;
@@ -284,13 +396,8 @@ export function createBillingHelpers(runtime: PaymentsRuntime, platform: Platfor
     owner?: Omit<BillingOwner, 'tenantId'>,
   ): Promise<string[]> {
     requireBilling();
-    const customer = await findBillingCustomer(ctx, runtime, await ownerOf(ctx, owner));
-    if (!customer) return [];
-    const rows = await entitlements(ctx).findMany(
-      { tenantId: customer.tenantId, billingCustomerId: customer.id },
-      { limit: 1000 },
-    );
-    return rows.map((row) => row.feature).sort();
+    const loaded = await loadEntitlementsForContext(ctx, runtime, owner);
+    return [...loaded.sorted];
   }
 
   return {
@@ -304,13 +411,8 @@ export function createBillingHelpers(runtime: PaymentsRuntime, platform: Platfor
       owner?: Omit<BillingOwner, 'tenantId'>,
     ): Promise<boolean> {
       requireBilling();
-      const customer = await findBillingCustomer(ctx, runtime, await ownerOf(ctx, owner));
-      if (!customer) return false;
-      const rows = await entitlements(ctx).findMany(
-        { tenantId: customer.tenantId, billingCustomerId: customer.id, feature },
-        { limit: 1 },
-      );
-      return rows.length > 0;
+      const loaded = await loadEntitlementsForContext(ctx, runtime, owner);
+      return loaded.features.has(feature);
     },
 
     /** Set the seat count of the caller's per-seat plan (e.g. the tenant's member count). */

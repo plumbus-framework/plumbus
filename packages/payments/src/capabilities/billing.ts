@@ -16,6 +16,7 @@ import {
   ensureBillingCustomer,
   findBillingCustomer,
   isLive,
+  loadEntitlementsForContext,
   meterLookupKey,
   namespaceOf,
   planLookupKey,
@@ -272,17 +273,19 @@ export function createBillingCapabilities(runtime: PaymentsRuntime) {
       const owner = await resolveBillingOwner(ctx, runtime);
       const customer = await findBillingCustomer(ctx, runtime, owner);
       if (!customer) return { subscription: null, invoices: [], features: [] };
-      const row = await currentPlanSubscription(ctx, customer);
+      const [row, featureRows] = await Promise.all([
+        currentPlanSubscription(ctx, customer),
+        entitlements(ctx).findMany(
+          { tenantId: owner.tenantId, billingCustomerId: customer.id },
+          { limit: 1000 },
+        ),
+      ]);
       const invoiceRows = row
         ? await invoices(ctx).findMany(
             { tenantId: owner.tenantId, subscriptionId: row.id },
             { orderBy: 'createdAt', orderDir: 'desc', limit: 24 },
           )
         : [];
-      const featureRows = await entitlements(ctx).findMany(
-        { tenantId: owner.tenantId, billingCustomerId: customer.id },
-        { limit: 1000 },
-      );
       return {
         subscription: row ? subscriptionView(row) : null,
         invoices: invoiceRows.map(invoiceView),
@@ -440,14 +443,8 @@ export function createBillingCapabilities(runtime: PaymentsRuntime) {
       ai: false,
     },
     async handler(ctx) {
-      const owner = await resolveBillingOwner(ctx, runtime);
-      const customer = await findBillingCustomer(ctx, runtime, owner);
-      if (!customer) return { features: [] };
-      const rows = await entitlements(ctx).findMany(
-        { tenantId: owner.tenantId, billingCustomerId: customer.id },
-        { limit: 1000 },
-      );
-      return { features: rows.map((row) => row.feature).sort() };
+      const loaded = await loadEntitlementsForContext(ctx, runtime);
+      return { features: [...loaded.sorted] };
     },
   });
 

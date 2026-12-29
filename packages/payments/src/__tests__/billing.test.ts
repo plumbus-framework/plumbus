@@ -1043,15 +1043,334 @@ describe('usage and purchases', () => {
     });
   });
 
-  it('uses an indexed limit:1 point lookup in hasFeature instead of listing all entitlements', async () => {
+  it('memoizes owner entitlements per ExecutionContext across repeated and distinct feature checks', async () => {
     const env = billingEnv();
     await subscribed(env, 'team', 1);
-    const findManySpy = vi.spyOn(env.data.PaymentEntitlement, 'findMany');
+    const customerSpy = vi.spyOn(env.data.PaymentBillingCustomer, 'findMany');
+    const entitlementSpy = vi.spyOn(env.data.PaymentEntitlement, 'findMany');
 
-    const granted = await env.payments.billing.hasFeature(env.ctx, 'sso');
-    expect(typeof granted).toBe('boolean');
-    expect(findManySpy).toHaveBeenCalledWith(expect.objectContaining({ feature: 'sso' }), {
-      limit: 1,
+    expect(await env.payments.billing.hasFeature(env.ctx, 'ai')).toBe(true);
+    expect(await env.payments.billing.hasFeature(env.ctx, 'ai')).toBe(true);
+    expect(await env.payments.billing.hasFeature(env.ctx, 'projects')).toBe(true);
+    expect(await env.payments.billing.hasFeature(env.ctx, 'sso')).toBe(false);
+    expect(await env.payments.billing.features(env.ctx)).toEqual(['ai', 'projects']);
+
+    expect(customerSpy).toHaveBeenCalledTimes(1);
+    expect(entitlementSpy).toHaveBeenCalledTimes(1);
+    expect(entitlementSpy).toHaveBeenCalledWith(expect.objectContaining({ tenantId: 'tenant-a' }), {
+      limit: 1000,
+    });
+  });
+
+  describe('hasFeature per-context memoization and isolation', () => {
+    it('coalesces concurrent Promise.all hasFeature checks into one DB load', async () => {
+      const env = billingEnv();
+      await subscribed(env, 'team', 1);
+      const customerSpy = vi.spyOn(env.data.PaymentBillingCustomer, 'findMany');
+      const entitlementSpy = vi.spyOn(env.data.PaymentEntitlement, 'findMany');
+
+      const results = await Promise.all([
+        env.payments.billing.hasFeature(env.ctx, 'ai'),
+        env.payments.billing.hasFeature(env.ctx, 'projects'),
+        env.payments.billing.hasFeature(env.ctx, 'sso'),
+      ]);
+      expect(results).toEqual([true, true, false]);
+      expect(customerSpy).toHaveBeenCalledTimes(1);
+      expect(entitlementSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('memoizes seller-owned billing lookups including merchant account resolution', async () => {
+      const env = await onboardedSeller({
+        billing: { ...plans, customer: 'seller' },
+        appId: 'myapp',
+      });
+      await env.payments.syncCatalog();
+      await env.run('subscribeToPlan', { plan: 'team', price: 'monthly', quantity: 1 });
+      const checkout = [...env.fake.subscriptionCheckouts.values()].at(-1);
+      if (!checkout) throw new Error('no checkout');
+      const sub = env.fake.completeSubscriptionCheckout(checkout.id);
+      await deliverTestWebhook(
+        env.payments,
+        env.ctx,
+        env.fake.event('subscription_checkout', checkout.id),
+      );
+      await deliverTestWebhook(
+        env.payments,
+        env.ctx,
+        env.fake.event('entitlements', sub.customerId),
+      );
+
+      const data = env.ctx.data as any;
+      const merchantSpy = vi.spyOn(data.PaymentMerchantAccount, 'findMany');
+      const customerSpy = vi.spyOn(data.PaymentBillingCustomer, 'findMany');
+      const entitlementSpy = vi.spyOn(data.PaymentEntitlement, 'findMany');
+
+      expect(await env.payments.billing.hasFeature(env.ctx, 'ai')).toBe(true);
+      expect(await env.payments.billing.hasFeature(env.ctx, 'projects')).toBe(true);
+      expect(await env.payments.billing.hasFeature(env.ctx, 'sso')).toBe(false);
+      expect(merchantSpy).toHaveBeenCalledTimes(1);
+      expect(customerSpy).toHaveBeenCalledTimes(1);
+      expect(entitlementSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('isolates cached entries across distinct contexts, tenants, users, and explicit owners', async () => {
+      const env = billingEnv();
+      await subscribed(env, 'team', 1);
+
+      // Warm cache on env.ctx (tenant-a)
+      expect(await env.payments.billing.hasFeature(env.ctx, 'ai')).toBe(true);
+
+      // 1. Distinct ctx for the same tenant queries DB independently (no cross-request staleness)
+      const secondCtxSameTenant = withAuth(env.ctx, { ...env.ctx.auth });
+      const entitlementSpy = vi.spyOn(env.data.PaymentEntitlement, 'findMany');
+      expect(await env.payments.billing.hasFeature(secondCtxSameTenant, 'ai')).toBe(true);
+      expect(entitlementSpy).toHaveBeenCalledTimes(1);
+
+      // 2. Different tenant ctx never sees tenant-a's entitlements
+      const tenantBCtx = withAuth(env.ctx, {
+        userId: 'admin-2',
+        tenantId: 'tenant-b',
+        roles: ['admin'],
+        scopes: [],
+        provider: 'test',
+      });
+      expect(await env.payments.billing.hasFeature(tenantBCtx, 'ai')).toBe(false);
+
+      // 3. In-place auth mutation on the same ctx never leaks tenant-a's entitlements to tenant-b
+      const mutableCtx = withAuth(env.ctx, { ...env.ctx.auth });
+      expect(await env.payments.billing.hasFeature(mutableCtx, 'ai')).toBe(true);
+      (mutableCtx as any).auth = { ...mutableCtx.auth, tenantId: 'tenant-b' };
+      expect(await env.payments.billing.hasFeature(mutableCtx, 'ai')).toBe(false);
+
+      // 4. Explicit owner override is isolated from implicit owner on the same ctx
+      expect(
+        await env.payments.billing.hasFeature(env.ctx, 'ai', {
+          ownerType: 'user',
+          ownerId: 'other-user',
+        }),
+      ).toBe(false);
+      expect(await env.payments.billing.hasFeature(env.ctx, 'ai')).toBe(true);
+    });
+
+    it('invalidates cached entitlements after applyEntitlements() via webhook or same ctx', async () => {
+      const env = billingEnv();
+      const { sub } = await subscribed(env, 'starter');
+
+      // Warm cache on env.ctx
+      expect(await env.payments.billing.hasFeature(env.ctx, 'projects')).toBe(true);
+      expect(await env.payments.billing.hasFeature(env.ctx, 'ai')).toBe(false);
+
+      // Upgrade plan and deliver entitlements webhook (runs in workerCtx)
+      await env.run('changePlan', { plan: 'team', price: 'monthly', quantity: 1 });
+      await env.deliver('entitlements', sub.customerId);
+
+      // Original env.ctx must immediately observe the updated entitlements
+      expect(await env.payments.billing.hasFeature(env.ctx, 'ai')).toBe(true);
+      expect(await env.payments.billing.features(env.ctx)).toEqual(['ai', 'projects']);
+
+      // Direct applyProviderState call in the same ctx also invalidates immediately
+      const customer = (await env.data.PaymentBillingCustomer.findMany({}))[0];
+      const ledger = (await env.data.PaymentProviderEvent.findMany({}))[0];
+      const serviceCtx = withAuth(env.ctx, {
+        userId: 'payments-webhook',
+        tenantId: 'tenant-a',
+        roles: ['system'],
+        scopes: [],
+        provider: 'test',
+      });
+      expect(await env.payments.billing.hasFeature(serviceCtx, 'ai')).toBe(true);
+      await env.run(
+        'applyProviderState',
+        {
+          ledgerId: ledger.id,
+          observedAt: new Date().toISOString(),
+          changes: [
+            {
+              kind: 'entitlements',
+              customerId: customer.providerCustomerId,
+              features: [],
+            },
+          ],
+        },
+        serviceCtx,
+      );
+      expect(await env.payments.billing.hasFeature(serviceCtx, 'ai')).toBe(false);
+      expect(await env.payments.billing.hasFeature(env.ctx, 'ai')).toBe(false);
+    });
+
+    it('does not cache stale values when applyEntitlements() runs while a read is in-flight', async () => {
+      const env = billingEnv();
+      const { sub } = await subscribed(env, 'starter');
+      const customer = (await env.data.PaymentBillingCustomer.findMany({}))[0];
+
+      const origFindMany = env.data.PaymentEntitlement.findMany.bind(env.data.PaymentEntitlement);
+      const gate = { release: () => {} };
+      const firstReadStarted = new Promise<void>((resolve) => {
+        vi.spyOn(env.data.PaymentEntitlement, 'findMany').mockImplementationOnce(
+          async (q, opts) => {
+            const rows = await origFindMany(q, opts);
+            resolve();
+            await new Promise<void>((r) => {
+              gate.release = r;
+            });
+            return rows;
+          },
+        );
+      });
+
+      const inFlight = env.payments.billing.hasFeature(env.ctx, 'ai');
+      await firstReadStarted;
+
+      // While first read is paused, apply new entitlements granting 'ai'
+      await env.run('changePlan', { plan: 'team', price: 'monthly', quantity: 1 });
+      await env.deliver('entitlements', sub.customerId);
+      expect(customer).toBeDefined();
+
+      // Release the paused initial read; it returns its snapshot (false) but must NOT poison cache
+      gate.release();
+      expect(await inFlight).toBe(false);
+
+      // Next call on the same ctx must re-query and see the newly granted 'ai' feature
+      expect(await env.payments.billing.hasFeature(env.ctx, 'ai')).toBe(true);
+    });
+
+    it('does not poison the cache when a DB lookup fails transiently', async () => {
+      const env = billingEnv();
+      await subscribed(env, 'team', 1);
+
+      const spy = vi
+        .spyOn(env.data.PaymentEntitlement, 'findMany')
+        .mockRejectedValueOnce(new Error('transient db timeout'));
+
+      await expect(env.payments.billing.hasFeature(env.ctx, 'ai')).rejects.toThrow(
+        'transient db timeout',
+      );
+      // Subsequent call on the exact same ctx retries and succeeds
+      expect(await env.payments.billing.hasFeature(env.ctx, 'ai')).toBe(true);
+      expect(spy).toHaveBeenCalledTimes(2);
+    });
+
+    it('returns a fresh copy from features() so caller mutations cannot corrupt the cache', async () => {
+      const env = billingEnv();
+      await subscribed(env, 'team', 1);
+
+      const first = await env.payments.billing.features(env.ctx);
+      first.push('tampered-feature');
+      expect(await env.payments.billing.features(env.ctx)).toEqual(['ai', 'projects']);
+      expect(await env.payments.billing.hasFeature(env.ctx, 'tampered-feature')).toBe(false);
+    });
+  });
+
+  describe('getPlanSubscription parallelization', () => {
+    it('fetches subscription and entitlements concurrently and returns exact shape', async () => {
+      const env = billingEnv();
+      await subscribed(env, 'team', 2);
+
+      let inFlight = 0;
+      let maxConcurrent = 0;
+      const origSubFindMany = env.data.PaymentSubscription.findMany.bind(
+        env.data.PaymentSubscription,
+      );
+      const origEntFindMany = env.data.PaymentEntitlement.findMany.bind(
+        env.data.PaymentEntitlement,
+      );
+
+      let releaseBoth: (() => void) | null = null;
+      const bothStarted = new Promise<void>((resolve) => {
+        const enter = async () => {
+          inFlight++;
+          if (inFlight > maxConcurrent) maxConcurrent = inFlight;
+          if (inFlight === 2) resolve();
+          await new Promise<void>((r) => {
+            const check = () => {
+              if (releaseBoth) r();
+              else setTimeout(check, 1);
+            };
+            check();
+          });
+        };
+        vi.spyOn(env.data.PaymentSubscription, 'findMany').mockImplementation(async (q, opts) => {
+          await enter();
+          try {
+            return await origSubFindMany(q, opts);
+          } finally {
+            inFlight--;
+          }
+        });
+        vi.spyOn(env.data.PaymentEntitlement, 'findMany').mockImplementation(async (q, opts) => {
+          await enter();
+          try {
+            return await origEntFindMany(q, opts);
+          } finally {
+            inFlight--;
+          }
+        });
+      });
+
+      const call = env.run<any>('getPlanSubscription', {});
+      await bothStarted;
+      releaseBoth = () => {};
+      const result = await call;
+
+      expect(maxConcurrent).toBe(2);
+      expect(result.subscription).toMatchObject({
+        status: 'active',
+        plan: 'team',
+        planPrice: 'monthly',
+        quantity: 2,
+      });
+      expect(result.features).toEqual(['ai', 'projects']);
+      expect(Array.isArray(result.invoices)).toBe(true);
+    });
+
+    it('skips invoice lookup when customer exists without any subscription', async () => {
+      const env = billingEnv();
+      await env.payments.billing.purchase(env.ctx, {
+        description: 'One-off credits',
+        currency: 'usd',
+        amount: 500,
+      });
+      const invoiceSpy = vi.spyOn(env.data.PaymentInvoice, 'findMany');
+
+      const result = await env.run<any>('getPlanSubscription', {});
+      expect(result).toEqual({ subscription: null, invoices: [], features: [] });
+      expect(invoiceSpy).not.toHaveBeenCalled();
+    });
+
+    it('propagates errors cleanly without querying invoices when subscription lookup fails', async () => {
+      const env = billingEnv();
+      await subscribed(env, 'team', 1);
+
+      vi.spyOn(env.data.PaymentSubscription, 'findMany').mockRejectedValueOnce(
+        new PlumbusError(ErrorCode.Internal, 'subscription query failed'),
+      );
+      const invoiceSpy = vi.spyOn(env.data.PaymentInvoice, 'findMany');
+
+      const result = await env.tryRun('getPlanSubscription', {});
+      expect(result.success).toBe(false);
+      if (!result.success) {
+        expect(result.error.code).toBe(ErrorCode.Internal);
+        expect(result.error.message).toContain('subscription query failed');
+      }
+      expect(invoiceSpy).not.toHaveBeenCalled();
+    });
+
+    it('propagates errors cleanly without querying invoices when entitlement lookup fails', async () => {
+      const env = billingEnv();
+      await subscribed(env, 'team', 1);
+
+      vi.spyOn(env.data.PaymentEntitlement, 'findMany').mockRejectedValueOnce(
+        new PlumbusError(ErrorCode.Internal, 'entitlement query failed'),
+      );
+      const invoiceSpy = vi.spyOn(env.data.PaymentInvoice, 'findMany');
+
+      const result = await env.tryRun('getPlanSubscription', {});
+      expect(result.success).toBe(false);
+      if (!result.success) {
+        expect(result.error.code).toBe(ErrorCode.Internal);
+        expect(result.error.message).toContain('entitlement query failed');
+      }
+      expect(invoiceSpy).not.toHaveBeenCalled();
     });
   });
 

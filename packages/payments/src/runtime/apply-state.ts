@@ -47,7 +47,12 @@ import {
   writeIfUnchanged,
 } from './repos.js';
 import { chargeEventBase, emitChargeCreated, emitChargeStatus } from './charge-engine.js';
-import { notifyUsageBridgeCaches, type PaymentsRuntime, requiredCapabilities } from './runtime.js';
+import {
+  invalidateEntitlementCache,
+  notifyUsageBridgeCaches,
+  type PaymentsRuntime,
+  requiredCapabilities,
+} from './runtime.js';
 
 export interface ApplyResult {
   applied: number;
@@ -1152,17 +1157,21 @@ async function applyEntitlements(scope: ApplyScope, change: Change<'entitlements
   const have = new Set(current.map((row) => row.feature));
   const added = [...wanted].filter((feature) => !have.has(feature)).sort();
   const removed = current.filter((row) => !wanted.has(row.feature));
-  for (const feature of added) {
-    await repo.create({
-      id: stableUuid(`plumbus-entitlement:${customer.id}:${feature}`),
-      tenantId: tenant(scope),
-      billingCustomerId: customer.id,
-      provider: scope.provider,
-      feature,
-      syncedAt: scope.observedAt,
-    });
+  try {
+    for (const feature of added) {
+      await repo.create({
+        id: stableUuid(`plumbus-entitlement:${customer.id}:${feature}`),
+        tenantId: tenant(scope),
+        billingCustomerId: customer.id,
+        provider: scope.provider,
+        feature,
+        syncedAt: scope.observedAt,
+      });
+    }
+    for (const row of removed) await repo.delete(row.id);
+  } finally {
+    invalidateEntitlementCache(scope.runtime, scope.ctx);
   }
-  for (const row of removed) await repo.delete(row.id);
   scope.result.applied += 1;
   if (added.length > 0 || removed.length > 0) {
     await emit(scope, PaymentEventName.EntitlementsUpdated, {

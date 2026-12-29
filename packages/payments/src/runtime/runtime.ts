@@ -51,6 +51,45 @@ export interface UsageBridgeCacheHandle {
   onUsageRejected(providerCustomerId: string | null): void;
 }
 
+export interface CachedEntitlementSet {
+  readonly features: ReadonlySet<string>;
+  readonly sorted: readonly string[];
+}
+
+export interface EntitlementCacheEntry {
+  readonly version: number;
+  readonly dataRef: unknown;
+  readonly promise: Promise<CachedEntitlementSet>;
+}
+
+export interface RuntimeEntitlementCacheState {
+  version: number;
+  readonly byCtx: WeakMap<ExecutionContext, Map<string, EntitlementCacheEntry>>;
+}
+
+const entitlementCaches = new WeakMap<PaymentsRuntime, RuntimeEntitlementCacheState>();
+
+export function entitlementCacheState(runtime: PaymentsRuntime): RuntimeEntitlementCacheState {
+  let state = entitlementCaches.get(runtime);
+  if (!state) {
+    state = { version: 0, byCtx: new WeakMap() };
+    entitlementCaches.set(runtime, state);
+  }
+  return state;
+}
+
+/**
+ * Invalidate per-context memoized entitlements for `runtime`. Called when
+ * `applyEntitlements()` updates stored entitlement rows so subsequent
+ * `hasFeature()` / `features()` reads never return stale values.
+ */
+export function invalidateEntitlementCache(runtime: PaymentsRuntime, ctx?: ExecutionContext): void {
+  const state = entitlementCaches.get(runtime);
+  if (!state) return;
+  state.version += 1;
+  if (ctx) state.byCtx.delete(ctx);
+}
+
 /** Live bridge caches of `runtime`; collected ones are dropped from the set. */
 export function liveUsageBridgeCaches(runtime: PaymentsRuntime): UsageBridgeCacheHandle[] {
   const live: UsageBridgeCacheHandle[] = [];
