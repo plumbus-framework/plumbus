@@ -88,16 +88,24 @@ export interface RAGPipelineConfig {
   /** Max chunks to embed in a single batch (default: 100) */
   embeddingBatchSize?: number;
   /**
-   * When true, insert each embedding batch into the vector store immediately to
-   * reduce peak memory on huge documents. Defaults to false so all chunks are
-   * written only after all embedding calls succeed (preserving atomic ingest).
+   * Max concurrent `provider.embed()` batch requests during `ingest()` (default: 1, clamped >= 1).
+   * Opt in to values > 1 to hide embedding API round-trip latency while preserving deterministic
+   * chunk ordering and serialized `onEmbeddingCost` callbacks. Note that higher concurrency
+   * increases peak provider rate-limit usage and in-flight spend before a failure aborts siblings.
+   */
+  embedConcurrency?: number;
+  /**
+   * When true, insert each embedding batch into the vector store immediately in order
+   * using a bounded sliding window (at most `embedConcurrency` batches ahead of the next
+   * uninserted batch) to reduce peak memory on huge documents. Defaults to false so all chunks
+   * are written only after all embedding calls succeed (preserving atomic ingest).
    */
   insertPerBatch?: boolean;
   /**
    * Invoked after each `provider.embed(...)` call inside the pipeline. Lets
    * consumers record embedding-API spend (e.g. into a per-tenant cost ledger).
    * `operation` distinguishes ingest-batch embeds from retrieval-query embeds.
-   * Awaited if the callback returns a promise.
+   * Awaited in serialized order even when `embedConcurrency > 1`.
    */
   onEmbeddingCost?: (info: {
     operation: 'ingest' | 'retrieve';
@@ -109,71 +117,234 @@ export interface RAGPipelineConfig {
   }) => void | Promise<void>;
 }
 
+function abortErrorFromSignal(signal: AbortSignal): Error {
+  if (signal.reason instanceof Error) return signal.reason;
+  if (signal.reason !== undefined) return new Error(String(signal.reason));
+  return new DOMException('The operation was aborted', 'AbortError');
+}
+
 export function createRAGPipeline(config: RAGPipelineConfig): RAGPipeline {
   const { provider, vectorStore } = config;
-  const batchSize = config.embeddingBatchSize ?? 100;
+  const rawBatchSize = config.embeddingBatchSize ?? 100;
+  const batchSize = Number.isFinite(rawBatchSize) ? Math.max(1, Math.floor(rawBatchSize)) : 100;
+  const rawConcurrency = config.embedConcurrency ?? 1;
+  const embedConcurrency = Number.isFinite(rawConcurrency)
+    ? Math.max(1, Math.floor(rawConcurrency))
+    : 1;
 
   return {
     supportsProviderGuard: true,
     async ingest(input: IngestDocumentInput) {
+      if (input.signal?.aborted) {
+        throw abortErrorFromSignal(input.signal);
+      }
+
       // 1. Chunk the document
       const chunks: DocumentChunk[] = chunkDocument(input.content, config.chunkConfig);
+      if (chunks.length === 0) {
+        return { documentId: input.documentId, chunkCount: 0 };
+      }
 
-      // 2. Generate embeddings in bounded batches. By default, accumulate and
-      // insert once after all embedding batches succeed so a mid-document failure
-      // leaves no partial chunks; opt into `insertPerBatch: true` for streaming inserts.
+      // 2. Generate embeddings in bounded concurrent batches. By default, accumulate
+      // in deterministic batch order and insert once after all embedding batches succeed
+      // so a mid-document failure leaves no partial chunks; opt into `insertPerBatch: true`
+      // for bounded-window ordered streaming inserts.
       const insertPerBatch = config.insertPerBatch === true;
-      const bufferedChunks: StoredChunk[] = [];
-      let totalChunks = 0;
+      const batches: DocumentChunk[][] = [];
       for (let i = 0; i < chunks.length; i += batchSize) {
-        const batch = chunks.slice(i, i + batchSize);
-        const embeddingResponse = await provider.embed({
-          texts: batch.map((c) => c.content),
-          model: config.embeddingModel,
-          signal: input.signal,
+        batches.push(chunks.slice(i, i + batchSize));
+      }
+
+      const ingestAbort = new AbortController();
+      const batchResults: Array<StoredChunk[] | undefined> = insertPerBatch
+        ? []
+        : new Array(batches.length);
+      const readyForStreamInsert = new Map<number, StoredChunk[]>();
+      let nextStreamInsertIdx = 0;
+      let streamInsertChain: Promise<void> = Promise.resolve();
+      let costChain: Promise<void> = Promise.resolve();
+      let totalChunks = 0;
+
+      let nextBatchIdx = 0;
+      let hasError = false;
+      let firstError: unknown;
+      const streamWindowWaiters: Array<() => void> = [];
+
+      const wakeStreamWindow = (): void => {
+        while (streamWindowWaiters.length > 0) {
+          streamWindowWaiters.shift()?.();
+        }
+      };
+
+      const waitForStreamWindow = (): Promise<void> =>
+        new Promise((resolve) => {
+          streamWindowWaiters.push(resolve);
         });
 
-        if (config.onEmbeddingCost) {
-          await config.onEmbeddingCost({
-            operation: 'ingest',
-            model: embeddingResponse.model,
-            totalTokens: embeddingResponse.usage.totalTokens,
-            cost: embeddingResponse.cost ?? 0,
-            costAvailable: embeddingResponse.cost != null,
-          });
+      const recordError = (err: unknown): void => {
+        if (!hasError) {
+          hasError = true;
+          firstError = err;
+          if (!ingestAbort.signal.aborted) {
+            ingestAbort.abort(err);
+          }
+          wakeStreamWindow();
         }
+      };
 
-        const batchChunks: StoredChunk[] = [];
-        for (let j = 0; j < batch.length; j++) {
-          const chunk = batch[j];
-          const emb = embeddingResponse.embeddings[j];
-          if (!chunk || !emb) continue;
-          batchChunks.push({
-            id: crypto.randomUUID(),
-            documentId: input.documentId,
-            content: chunk.content,
-            chunkIndex: chunk.index,
-            embedding: emb,
-            source: input.source,
-            tenantId: input.tenantId,
-            classification: input.classification,
-            metadata: input.metadata,
-          });
-        }
+      const onExternalAbort = (): void => {
+        const err = input.signal ? abortErrorFromSignal(input.signal) : new Error('Aborted');
+        recordError(err);
+      };
+      input.signal?.addEventListener('abort', onExternalAbort, { once: true });
 
-        if (batchChunks.length > 0) {
+      const recordEmbeddingCostSerialized = (info: {
+        operation: 'ingest';
+        model: string;
+        totalTokens: number;
+        cost: number;
+        costAvailable: boolean;
+      }): Promise<void> => {
+        const callback = config.onEmbeddingCost;
+        if (!callback) return Promise.resolve();
+        const next = costChain.then(async () => {
+          await callback.call(config, info);
+        });
+        costChain = next.catch((err) => {
+          recordError(err);
+        });
+        return next;
+      };
+
+      const flushStreamInserts = (): Promise<void> => {
+        const next = streamInsertChain.then(async () => {
+          while (
+            !hasError &&
+            !ingestAbort.signal.aborted &&
+            readyForStreamInsert.has(nextStreamInsertIdx)
+          ) {
+            const batchChunks = readyForStreamInsert.get(nextStreamInsertIdx);
+            if (batchChunks && batchChunks.length > 0) {
+              await vectorStore.insert(batchChunks);
+              totalChunks += batchChunks.length;
+            }
+            readyForStreamInsert.delete(nextStreamInsertIdx);
+            nextStreamInsertIdx += 1;
+            wakeStreamWindow();
+          }
+        });
+        // Keep the chain settled so subsequent callers don't observe unhandled rejections
+        streamInsertChain = next.catch((err) => {
+          recordError(err);
+        });
+        return next;
+      };
+
+      const runWorker = async (): Promise<void> => {
+        while (!hasError && !ingestAbort.signal.aborted) {
           if (insertPerBatch) {
-            await vectorStore.insert(batchChunks);
-            totalChunks += batchChunks.length;
-          } else {
+            while (
+              !hasError &&
+              !ingestAbort.signal.aborted &&
+              nextBatchIdx < batches.length &&
+              nextBatchIdx >= nextStreamInsertIdx + embedConcurrency
+            ) {
+              await waitForStreamWindow();
+            }
+            if (hasError || ingestAbort.signal.aborted) break;
+          }
+          const batchIdx = nextBatchIdx;
+          if (batchIdx >= batches.length) break;
+          nextBatchIdx += 1;
+          const batch = batches[batchIdx];
+          if (!batch) break;
+
+          try {
+            const embeddingResponse = await provider.embed({
+              texts: batch.map((c) => c.content),
+              model: config.embeddingModel,
+              signal: ingestAbort.signal,
+            });
+
+            if (config.onEmbeddingCost) {
+              await recordEmbeddingCostSerialized({
+                operation: 'ingest',
+                model: embeddingResponse.model,
+                totalTokens: embeddingResponse.usage.totalTokens,
+                cost: embeddingResponse.cost ?? 0,
+                costAvailable: embeddingResponse.cost != null,
+              });
+            }
+
+            if (hasError || ingestAbort.signal.aborted) break;
+
+            const batchChunks: StoredChunk[] = [];
+            for (let j = 0; j < batch.length; j++) {
+              const chunk = batch[j];
+              const emb = embeddingResponse.embeddings[j];
+              if (!chunk || !emb) continue;
+              batchChunks.push({
+                id: crypto.randomUUID(),
+                documentId: input.documentId,
+                content: chunk.content,
+                chunkIndex: chunk.index,
+                embedding: emb,
+                source: input.source,
+                tenantId: input.tenantId,
+                classification: input.classification,
+                metadata: input.metadata,
+              });
+            }
+
+            if (insertPerBatch) {
+              readyForStreamInsert.set(batchIdx, batchChunks);
+              await flushStreamInserts();
+            } else {
+              batchResults[batchIdx] = batchChunks;
+            }
+          } catch (err) {
+            recordError(err);
+            break;
+          }
+        }
+      };
+
+      try {
+        const workerCount = Math.min(embedConcurrency, batches.length);
+        const workers: Promise<void>[] = [];
+        for (let w = 0; w < workerCount; w++) {
+          workers.push(runWorker());
+        }
+        // Wait for all in-flight workers, serialized cost callbacks, and any stream inserts
+        // to settle cleanly so there are zero unhandled rejections or dangling background work.
+        await Promise.all(workers);
+        await costChain;
+        if (insertPerBatch) {
+          await streamInsertChain;
+        }
+      } finally {
+        input.signal?.removeEventListener('abort', onExternalAbort);
+        wakeStreamWindow();
+      }
+
+      if (hasError) {
+        throw firstError;
+      }
+      if (ingestAbort.signal.aborted) {
+        throw abortErrorFromSignal(ingestAbort.signal);
+      }
+
+      if (!insertPerBatch) {
+        const bufferedChunks: StoredChunk[] = [];
+        for (const batchChunks of batchResults) {
+          if (batchChunks && batchChunks.length > 0) {
             bufferedChunks.push(...batchChunks);
           }
         }
-      }
-
-      if (!insertPerBatch && bufferedChunks.length > 0) {
-        await vectorStore.insert(bufferedChunks);
-        totalChunks = bufferedChunks.length;
+        if (bufferedChunks.length > 0) {
+          await vectorStore.insert(bufferedChunks);
+          totalChunks = bufferedChunks.length;
+        }
       }
 
       return { documentId: input.documentId, chunkCount: totalChunks };

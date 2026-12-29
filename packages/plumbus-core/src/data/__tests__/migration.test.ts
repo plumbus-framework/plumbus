@@ -2,13 +2,12 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { getTableName } from 'drizzle-orm';
 import type { SQL } from 'drizzle-orm';
-import { getTableConfig, PgDialect, pgTable, uuid } from 'drizzle-orm/pg-core';
+import { getTableName } from 'drizzle-orm';
 import type { PgTableWithColumns } from 'drizzle-orm/pg-core';
+import { getTableConfig, PgDialect, pgTable, uuid } from 'drizzle-orm/pg-core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { field } from '../../fields/index.js';
-import { generateDrizzleSchema } from '../schema-generator.js';
 import type { EntityDefinition } from '../../types/entity.js';
 import {
   applyMigrations,
@@ -17,6 +16,7 @@ import {
   reconcileMigrationHistory,
   rollbackLastMigration,
 } from '../migration.js';
+import { generateDrizzleSchema } from '../schema-generator.js';
 
 function makeEntity(name: string): EntityDefinition {
   return {
@@ -132,12 +132,55 @@ describe('collectSchemas', () => {
       ]),
     );
     expect(indexNames('__event_idempotency')).toEqual(['event_idempotency_event_consumer_idx']);
+    expect(indexNames('__event_dead_letter')).toEqual(
+      expect.arrayContaining(['event_dead_letter_failed_at_idx']),
+    );
     expect(indexNames('__flow_executions')).toEqual(
-      expect.arrayContaining(['flow_exec_waiting_event_idx']),
+      expect.arrayContaining([
+        'flow_exec_waiting_event_idx',
+        'flow_exec_waiting_event_tenant_idx',
+        'flow_exec_status_created_idx',
+        'flow_exec_waiting_wake_idx',
+      ]),
+    );
+    expect(indexNames('__flow_dead_letter')).toEqual(
+      expect.arrayContaining(['flow_dead_letter_failed_at_idx']),
+    );
+    expect(indexNames('__flow_schedules')).toEqual(
+      expect.arrayContaining(['flow_schedules_next_run_idx', 'flow_schedules_due_idx']),
     );
     expect(indexNames('__audit_records')).toEqual(
       expect.arrayContaining(['audit_records_tenant_timestamp_idx', 'audit_records_timestamp_idx']),
     );
+  });
+
+  it('keeps every framework index name within Postgres 63-byte limit and compiles partial predicates', () => {
+    const schemas = collectSchemas([]);
+    const dialect = new PgDialect();
+    const frameworkKeys = Object.keys(schemas).filter((k) => k.startsWith('__'));
+
+    for (const key of frameworkKeys) {
+      const cfg = getTableConfig(getSchema(schemas, key));
+      for (const idx of cfg.indexes) {
+        const name = idx.config.name;
+        expect(name, `index on ${key} must have a name`).toBeTruthy();
+        expect(
+          Buffer.byteLength(name as string, 'utf8'),
+          `index "${name}" on ${key} exceeds Postgres 63-byte identifier limit`,
+        ).toBeLessThanOrEqual(63);
+        if (idx.config.where) {
+          const compiled = dialect.sqlToQuery(idx.config.where);
+          expect(compiled.sql.length).toBeGreaterThan(0);
+        }
+      }
+    }
+
+    // Verify flow_dead_letter keeps its unique constraint on execution_id for NOT EXISTS probes
+    const flowDlq = getTableConfig(getSchema(schemas, '__flow_dead_letter'));
+    const hasExecutionIdUnique =
+      flowDlq.uniqueConstraints.some((u) => u.columns.some((c) => c.name === 'execution_id')) ||
+      flowDlq.columns.some((c) => c.name === 'execution_id' && c.isUnique);
+    expect(hasExecutionIdUnique).toBe(true);
   });
 
   it('throws when an extra schema collides with an entity table name', () => {
