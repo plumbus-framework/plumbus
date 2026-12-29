@@ -186,7 +186,13 @@ export function createAuthRuntime(
       }
       sweepTimer = setInterval(() => {
         const now = clock();
-        void sweepExpired('sessions', () => normalized.sessionStore.deleteExpired(now));
+        void sweepExpired('sessions', async () => {
+          try {
+            return await normalized.sessionStore.deleteExpired(now);
+          } finally {
+            sessions?.pruneExpiredPrincipalCache?.(now.getTime());
+          }
+        });
         void sweepExpired('login transactions', () =>
           normalized.transactionStore.deleteExpired(now),
         );

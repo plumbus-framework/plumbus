@@ -23,6 +23,10 @@ export function withTimeout<T>(promise: PromiseLike<T> | T, ms: number): Promise
         if (settled) return;
         settled = true;
         if (timer !== undefined) clearTimeout(timer);
+        if (ms > 0 && performance.now() >= deadline) {
+          reject(new Error('resolver_timeout'));
+          return;
+        }
         resolve(value);
       },
       (err) => {

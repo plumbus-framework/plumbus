@@ -23,6 +23,24 @@ import { createSessionManager } from '../manager.js';
 const KEY_1 = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 const KEY_2 = 'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210';
 
+/**
+ * Count actual session-principal JSON decryptions without mutating frozen
+ * `StorageProtection` instances.
+ */
+function spyOnPrincipalDecrypts() {
+  const spy = vi.spyOn(JSON, 'parse');
+  return {
+    count(): number {
+      return spy.mock.calls.filter(
+        ([text]) => typeof text === 'string' && text.includes('"csrfToken"'),
+      ).length;
+    },
+    restore(): void {
+      spy.mockRestore();
+    },
+  };
+}
+
 async function makeFixture(opts?: {
   applicationBaseUrl?: string;
   environment?: 'development' | 'production';
@@ -346,67 +364,71 @@ describe('SessionManager security, principal cache & CSRF parity', () => {
 
   it('bounds the principal cache at 4,096 distinct sessions via LRU eviction and skips decrypts on cache hits', async () => {
     const store = createMemorySessionStore({ maxEntries: 5_000 });
-    const { config, protection, manager } = await makeFixture({ store });
-    const openJsonSpy = vi.spyOn(protection, 'openJson');
-    const now = new Date('2026-01-01T00:00:00.000Z');
-    const total = 4_200;
-    const cookiesList: string[] = [];
+    const { config, manager } = await makeFixture({ store });
+    const decrypts = spyOnPrincipalDecrypts();
+    try {
+      const now = new Date('2026-01-01T00:00:00.000Z');
+      const total = 4_200;
+      const cookiesList: string[] = [];
 
-    for (let i = 0; i < total; i++) {
-      const created = await manager.createSession({
-        userId: `user-${i}`,
-        providerId: 'oidc',
-        issuer: 'https://idp.example.com',
-        subject: `sub-${i}`,
-        now,
-      });
-      cookiesList.push(created.cookieValue);
-      const res = await manager.authenticateSession({
-        cookies: { [config.session.cookieName]: created.cookieValue },
+      for (let i = 0; i < total; i++) {
+        const created = await manager.createSession({
+          userId: `user-${i}`,
+          providerId: 'oidc',
+          issuer: 'https://idp.example.com',
+          subject: `sub-${i}`,
+          now,
+        });
+        cookiesList.push(created.cookieValue);
+        const res = await manager.authenticateSession({
+          cookies: { [config.session.cookieName]: created.cookieValue },
+          method: 'GET',
+          now,
+        });
+        expect(res.status).toBe('authenticated');
+        if (res.status === 'authenticated') {
+          expect(res.auth.userId).toBe(`user-${i}`);
+        }
+      }
+      expect(decrypts.count()).toBe(total);
+
+      // Re-authenticating warm sessions inside the 4,096-entry LRU window must NOT decrypt again.
+      for (const warmIndex of [total - 1, total - 4_096]) {
+        const warm = await manager.authenticateSession({
+          cookies: { [config.session.cookieName]: cookiesList[warmIndex] ?? '' },
+          method: 'GET',
+          now,
+        });
+        expect(warm.status).toBe('authenticated');
+        if (warm.status === 'authenticated') {
+          expect(warm.auth.userId).toBe(`user-${warmIndex}`);
+        }
+      }
+      expect(decrypts.count()).toBe(total);
+
+      // Oldest session was evicted from the 4,096-entry LRU cache and must re-decrypt cleanly.
+      const firstReauth = await manager.authenticateSession({
+        cookies: { [config.session.cookieName]: cookiesList[0] ?? '' },
         method: 'GET',
         now,
       });
-      expect(res.status).toBe('authenticated');
-      if (res.status === 'authenticated') {
-        expect(res.auth.userId).toBe(`user-${i}`);
+      expect(firstReauth.status).toBe('authenticated');
+      if (firstReauth.status === 'authenticated') {
+        expect(firstReauth.auth.userId).toBe('user-0');
       }
-    }
-    expect(openJsonSpy).toHaveBeenCalledTimes(total);
+      expect(decrypts.count()).toBe(total + 1);
 
-    // Re-authenticating warm sessions inside the 4,096-entry LRU window must NOT decrypt again.
-    for (const warmIndex of [total - 1, total - 4_096]) {
-      const warm = await manager.authenticateSession({
-        cookies: { [config.session.cookieName]: cookiesList[warmIndex] ?? '' },
+      // Immediately re-authenticating session 0 hits the cache again.
+      const firstWarm = await manager.authenticateSession({
+        cookies: { [config.session.cookieName]: cookiesList[0] ?? '' },
         method: 'GET',
         now,
       });
-      expect(warm.status).toBe('authenticated');
-      if (warm.status === 'authenticated') {
-        expect(warm.auth.userId).toBe(`user-${warmIndex}`);
-      }
+      expect(firstWarm.status).toBe('authenticated');
+      expect(decrypts.count()).toBe(total + 1);
+    } finally {
+      decrypts.restore();
     }
-    expect(openJsonSpy).toHaveBeenCalledTimes(total);
-
-    // Oldest session was evicted from the 4,096-entry LRU cache and must re-decrypt cleanly.
-    const firstReauth = await manager.authenticateSession({
-      cookies: { [config.session.cookieName]: cookiesList[0] ?? '' },
-      method: 'GET',
-      now,
-    });
-    expect(firstReauth.status).toBe('authenticated');
-    if (firstReauth.status === 'authenticated') {
-      expect(firstReauth.auth.userId).toBe('user-0');
-    }
-    expect(openJsonSpy).toHaveBeenCalledTimes(total + 1);
-
-    // Immediately re-authenticating session 0 hits the cache again.
-    const firstWarm = await manager.authenticateSession({
-      cookies: { [config.session.cookieName]: cookiesList[0] ?? '' },
-      method: 'GET',
-      now,
-    });
-    expect(firstWarm.status).toBe('authenticated');
-    expect(openJsonSpy).toHaveBeenCalledTimes(total + 1);
   });
 
   it('evicts cached principals when a session is deleted or revoked', async () => {
@@ -417,52 +439,183 @@ describe('SessionManager security, principal cache & CSRF parity', () => {
           ? { status: 'revoked' }
           : { status: 'authorized', roles: ['member'], scopes: ['read'] },
     });
-    const openJsonSpy = vi.spyOn(protection, 'openJson');
-    const now = new Date('2026-01-01T00:00:00.000Z');
-    const created = await manager.createSession({
-      userId: 'user-evict',
-      providerId: 'oidc',
-      issuer: 'https://idp.example.com',
-      subject: 'sub-evict',
-      now,
-    });
-    const cookies = { [config.session.cookieName]: created.cookieValue };
-    const sessionIdHash = protection.hmac('session-id-hmac', created.cookieValue);
-    const savedRecord = await store.getByIdHash({ applicationId: 'test-app', sessionIdHash });
-    expect(savedRecord).not.toBeNull();
+    const decrypts = spyOnPrincipalDecrypts();
+    try {
+      const now = new Date('2026-01-01T00:00:00.000Z');
+      const created = await manager.createSession({
+        userId: 'user-evict',
+        providerId: 'oidc',
+        issuer: 'https://idp.example.com',
+        subject: 'sub-evict',
+        now,
+      });
+      const cookies = { [config.session.cookieName]: created.cookieValue };
+      const sessionIdHash = protection.hmac('session-id-hmac', created.cookieValue);
+      const savedRecord = await store.getByIdHash({ applicationId: 'test-app', sessionIdHash });
+      expect(savedRecord).not.toBeNull();
 
-    // First auth decrypts; second auth hits cache.
-    expect((await manager.authenticateSession({ cookies, method: 'GET', now })).status).toBe(
-      'authenticated',
-    );
-    expect((await manager.authenticateSession({ cookies, method: 'GET', now })).status).toBe(
-      'authenticated',
-    );
-    expect(openJsonSpy).toHaveBeenCalledTimes(1);
+      // First auth decrypts; second auth hits cache.
+      expect((await manager.authenticateSession({ cookies, method: 'GET', now })).status).toBe(
+        'authenticated',
+      );
+      expect((await manager.authenticateSession({ cookies, method: 'GET', now })).status).toBe(
+        'authenticated',
+      );
+      expect(decrypts.count()).toBe(1);
 
-    // Explicit deleteSession evicts cache entry (verified by restoring record and observing decrypt).
-    await manager.deleteSession(created.cookieValue);
-    if (savedRecord) {
-      await store.create(savedRecord);
+      // Explicit deleteSession evicts cache entry (verified by restoring record and observing decrypt).
+      await manager.deleteSession(created.cookieValue);
+      if (savedRecord) {
+        await store.create(savedRecord);
+      }
+      expect((await manager.authenticateSession({ cookies, method: 'GET', now })).status).toBe(
+        'authenticated',
+      );
+      expect(decrypts.count()).toBe(2);
+
+      // Revocation also evicts the cached principal entry.
+      revoked = true;
+      expect((await manager.authenticateSession({ cookies, method: 'GET', now })).status).toBe(
+        'anonymous',
+      );
+      revoked = false;
+      if (savedRecord) {
+        await store.create(savedRecord);
+      }
+      expect((await manager.authenticateSession({ cookies, method: 'GET', now })).status).toBe(
+        'authenticated',
+      );
+      expect(decrypts.count()).toBe(3);
+    } finally {
+      decrypts.restore();
     }
-    expect((await manager.authenticateSession({ cookies, method: 'GET', now })).status).toBe(
-      'authenticated',
-    );
-    expect(openJsonSpy).toHaveBeenCalledTimes(2);
+  });
 
-    // Revocation also evicts the cached principal entry.
-    revoked = true;
-    expect((await manager.authenticateSession({ cookies, method: 'GET', now })).status).toBe(
-      'anonymous',
-    );
-    revoked = false;
-    if (savedRecord) {
-      await store.create(savedRecord);
+  it('evicts cached principals on store miss, expiry pruning, and post-delete concurrent re-cache', async () => {
+    const innerStore = createMemorySessionStore();
+    let holdDelete: (() => void) | undefined;
+    let onDeleteStarted: (() => void) | undefined;
+    const wrappedStore: SessionStore = {
+      ...innerStore,
+      async deleteByIdHash(input) {
+        if (onDeleteStarted) {
+          const notify = onDeleteStarted;
+          onDeleteStarted = undefined;
+          await new Promise<void>((resolve) => {
+            holdDelete = resolve;
+            notify();
+          });
+        }
+        await innerStore.deleteByIdHash(input);
+      },
+    };
+    const { config, protection, manager } = await makeFixture({ store: wrappedStore });
+    const decrypts = spyOnPrincipalDecrypts();
+    try {
+      const now = new Date('2026-01-01T00:00:00.000Z');
+      const created = await manager.createSession({
+        userId: 'user-miss',
+        providerId: 'oidc',
+        issuer: 'https://idp.example.com',
+        subject: 'sub-miss',
+        now,
+      });
+      const cookies = { [config.session.cookieName]: created.cookieValue };
+      const sessionIdHash = protection.hmac('session-id-hmac', created.cookieValue);
+      const savedRecord = await innerStore.getByIdHash({
+        applicationId: 'test-app',
+        sessionIdHash,
+      });
+      expect(savedRecord).not.toBeNull();
+
+      // Warm cache (1 decrypt), then verify cache hit (still 1 decrypt).
+      expect((await manager.authenticateSession({ cookies, method: 'GET', now })).status).toBe(
+        'authenticated',
+      );
+      expect((await manager.authenticateSession({ cookies, method: 'GET', now })).status).toBe(
+        'authenticated',
+      );
+      expect(decrypts.count()).toBe(1);
+
+      // 1) Store miss must evict the cached principal for that sessionIdHash immediately.
+      await innerStore.deleteByIdHash({ applicationId: 'test-app', sessionIdHash });
+      expect((await manager.authenticateSession({ cookies, method: 'GET', now })).status).toBe(
+        'anonymous',
+      );
+      if (savedRecord) {
+        await innerStore.create(savedRecord);
+      }
+      expect((await manager.authenticateSession({ cookies, method: 'GET', now })).status).toBe(
+        'authenticated',
+      );
+      expect(decrypts.count()).toBe(2);
+
+      // 2) pruneExpiredPrincipalCache drops expired entries without dropping live ones.
+      if (savedRecord) {
+        manager.pruneExpiredPrincipalCache?.(savedRecord.expiresAt.getTime() - 1);
+        expect((await manager.authenticateSession({ cookies, method: 'GET', now })).status).toBe(
+          'authenticated',
+        );
+        expect(decrypts.count()).toBe(2);
+
+        manager.pruneExpiredPrincipalCache?.(savedRecord.expiresAt.getTime());
+        expect((await manager.authenticateSession({ cookies, method: 'GET', now })).status).toBe(
+          'authenticated',
+        );
+        expect(decrypts.count()).toBe(3);
+
+        // 3) Cache lookup drops expired entry immediately if nowMs >= entry.expiresAtMs.
+        const extendedRecord = {
+          ...savedRecord,
+          expiresAt: new Date(savedRecord.expiresAt.getTime() + 60_000),
+        };
+        await innerStore.create(extendedRecord);
+        expect(
+          (
+            await manager.authenticateSession({
+              cookies,
+              method: 'GET',
+              now: savedRecord.expiresAt,
+            })
+          ).status,
+        ).toBe('authenticated');
+        expect(decrypts.count()).toBe(4);
+        await innerStore.create(savedRecord);
+        expect((await manager.authenticateSession({ cookies, method: 'GET', now })).status).toBe(
+          'authenticated',
+        );
+      }
+
+      // 4) Concurrent re-cache while deleteByIdHash is awaiting must be evicted after delete completes.
+      const deleteStarted = new Promise<void>((resolve) => {
+        onDeleteStarted = resolve;
+      });
+      const deletePromise = manager.deleteSession(created.cookieValue);
+      await deleteStarted;
+
+      // Re-populate the cache while deleteByIdHash is still in flight.
+      expect((await manager.authenticateSession({ cookies, method: 'GET', now })).status).toBe(
+        'authenticated',
+      );
+      const countBeforeDeleteFinishes = decrypts.count();
+      expect((await manager.authenticateSession({ cookies, method: 'GET', now })).status).toBe(
+        'authenticated',
+      );
+      expect(decrypts.count()).toBe(countBeforeDeleteFinishes);
+
+      // Finish store delete -> post-await eviction must clear the re-cached entry.
+      holdDelete?.();
+      await deletePromise;
+      if (savedRecord) {
+        await innerStore.create(savedRecord);
+      }
+      expect((await manager.authenticateSession({ cookies, method: 'GET', now })).status).toBe(
+        'authenticated',
+      );
+      expect(decrypts.count()).toBe(countBeforeDeleteFinishes + 1);
+    } finally {
+      decrypts.restore();
     }
-    expect((await manager.authenticateSession({ cookies, method: 'GET', now })).status).toBe(
-      'authenticated',
-    );
-    expect(openJsonSpy).toHaveBeenCalledTimes(3);
   });
 
   it('preserves key rotation rejection parity when a retired key is removed from a new runtime', async () => {
@@ -676,11 +829,66 @@ describe('SessionManager security, principal cache & CSRF parity', () => {
     expect(warmAfter.status).toBe('authenticated');
     expect(coldAfter.status).toBe('authenticated');
   });
+
+  it('prevents warm-vs-cold divergence when caller mutates opts.applicationId after createStorageProtection', async () => {
+    const store = createMemorySessionStore();
+    const now = new Date('2026-01-01T00:00:00.000Z');
+    const mutableOpts = { applicationId: 'test-app', environment: 'production' };
+    const protection = await createStorageProtection(
+      { activeKey: { id: 'k1', value: KEY_1 } },
+      mutableOpts,
+    );
+    const { config, manager } = await makeFixture({ store, protection });
+
+    const warmSess = await manager.createSession({
+      userId: 'warm-app-user',
+      providerId: 'oidc',
+      issuer: 'https://idp.example.com',
+      subject: 'sub-warm-app',
+      now,
+    });
+    const coldSess = await manager.createSession({
+      userId: 'cold-app-user',
+      providerId: 'oidc',
+      issuer: 'https://idp.example.com',
+      subject: 'sub-cold-app',
+      now,
+    });
+
+    // Warm only `warmSess` in the principal cache.
+    expect(
+      (
+        await manager.authenticateSession({
+          cookies: { [config.session.cookieName]: warmSess.cookieValue },
+          method: 'GET',
+          now,
+        })
+      ).status,
+    ).toBe('authenticated');
+
+    // Mutate caller's opts.applicationId after construction.
+    mutableOpts.applicationId = 'mutated-other-app';
+
+    // Both warm and cold sessions must continue to authenticate identically.
+    const warmAfter = await manager.authenticateSession({
+      cookies: { [config.session.cookieName]: warmSess.cookieValue },
+      method: 'GET',
+      now,
+    });
+    const coldAfter = await manager.authenticateSession({
+      cookies: { [config.session.cookieName]: coldSess.cookieValue },
+      method: 'GET',
+      now,
+    });
+    expect(warmAfter.status).toBe('authenticated');
+    expect(coldAfter.status).toBe('authenticated');
+  });
 });
 
 describe('resolver execution & withTimeout parity', () => {
   it('resolves already-settled, synchronous non-promise, and async promises and enforces timeout on slow resolvers', async () => {
     await expect(withTimeout(Promise.resolve('fast'), 100)).resolves.toBe('fast');
+    await expect(withTimeout(Promise.resolve('fast-zero'), 0)).resolves.toBe('fast-zero');
     await expect(withTimeout('sync-finite', 100)).resolves.toBe('sync-finite');
     await expect(withTimeout('sync-infinite', Number.POSITIVE_INFINITY)).resolves.toBe(
       'sync-infinite',
@@ -709,6 +917,44 @@ describe('resolver execution & withTimeout parity', () => {
 
     // With a 10 ms budget, the 25 ms microtask stall already exhausted the deadline.
     await expect(withTimeout(slowPromise, 10)).rejects.toThrow('resolver_timeout');
+  });
+
+  it('rejects fulfillment that stalls past the deadline across two microtask yields before the timer callback fires', async () => {
+    const stalledMicrotaskPromise = (async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      const start = performance.now();
+      while (performance.now() - start < 25) {
+        // busy wait past the 10 ms budget inside the microtask drain
+      }
+      return 'late-microtask-result';
+    })();
+
+    await expect(withTimeout(stalledMicrotaskPromise, 10)).rejects.toThrow('resolver_timeout');
+
+    const principal: SessionPrincipal = {
+      userId: 'u1',
+      providerId: 'oidc',
+      issuer: 'https://idp.example.com',
+      subject: 's1',
+      sessionRef: randomToken(),
+      authenticatedAt: new Date(),
+    };
+    const authRes = await executeResolveAuthorization(
+      async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        const start = performance.now();
+        while (performance.now() - start < 25) {
+          // busy wait past the 10 ms budget inside the microtask drain
+        }
+        return { status: 'authorized', roles: ['member'], scopes: ['read'] };
+      },
+      principal,
+      10,
+      { maxRoles: 10, maxScopes: 10 },
+    );
+    expect(authRes).toEqual({ status: 'temporary' });
   });
 
   it('accepts synchronous non-promise resolveAuthorization and resolveIdentity return values', async () => {

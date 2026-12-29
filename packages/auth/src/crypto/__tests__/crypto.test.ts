@@ -2,7 +2,11 @@ import { describe, expect, it, vi } from 'vitest';
 import { EnvelopeError, open, seal } from '../envelope.js';
 import { constantTimeEqual, hmacLookup } from '../lookup.js';
 import { resolveKeyring } from '../keys.js';
-import { createStorageProtection, isStaticStorageProtection } from '../protection.js';
+import {
+  createStorageProtection,
+  isStaticStorageProtection,
+  type StorageProtection,
+} from '../protection.js';
 import { randomToken } from '../random.js';
 
 const TEST_KEY = randomToken();
@@ -419,6 +423,51 @@ describe('crypto', () => {
         userId: 'u1',
       });
       expect(protection.openJson('session-principal', 1, 'ref-1', FIXED_ENVELOPE)).toEqual({
+        userId: 'u1',
+      });
+    });
+
+    it('snapshots opts.applicationId and freezes the returned StorageProtection instance', async () => {
+      const opts = { applicationId: 'app-1', environment: 'production' };
+      const protection = await createStorageProtection(
+        { activeKey: { id: 'k1', value: FIXED_KEY } },
+        opts,
+      );
+      const sealedBefore = protection.sealJson('session-principal', 1, 'ref-1', { userId: 'u1' });
+
+      // Mutating caller opts.applicationId after construction must have zero effect.
+      opts.applicationId = 'mutated-app';
+      expect(protection.applicationId).toBe('app-1');
+      expect(protection.openJson('session-principal', 1, 'ref-1', sealedBefore)).toEqual({
+        userId: 'u1',
+      });
+      expect(protection.openJson('session-principal', 1, 'ref-1', FIXED_ENVELOPE)).toEqual({
+        userId: 'u1',
+      });
+      const sealedAfter = protection.sealJson('session-principal', 1, 'ref-1', { userId: 'u2' });
+      expect(protection.openJson('session-principal', 1, 'ref-1', sealedAfter)).toEqual({
+        userId: 'u2',
+      });
+
+      // The returned StorageProtection object must be frozen so openJson cannot be replaced.
+      expect(Object.isFrozen(protection)).toBe(true);
+      const originalOpenJson = protection.openJson;
+      expect(() => {
+        (protection as { openJson: StorageProtection['openJson'] }).openJson = () => {
+          throw new Error('strict override');
+        };
+      }).toThrow(TypeError);
+
+      // Sloppy-mode assignment fails silently without mutating openJson or behavior.
+      const sloppyMutate = new Function(
+        'target',
+        'target.openJson = function () { throw new Error("sloppy override"); };',
+      );
+      sloppyMutate(protection);
+
+      expect(protection.openJson).toBe(originalOpenJson);
+      expect(isStaticStorageProtection(protection)).toBe(true);
+      expect(protection.openJson('session-principal', 1, 'ref-1', sealedBefore)).toEqual({
         userId: 'u1',
       });
     });

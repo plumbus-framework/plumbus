@@ -27,6 +27,7 @@ const STATIC_OPEN_JSON_METHODS = new WeakMap<StorageProtection, StorageProtectio
 export function isStaticStorageProtection(protection: StorageProtection): boolean {
   return (
     STATIC_STORAGE_PROTECTIONS.has(protection) &&
+    Object.isFrozen(protection) &&
     STATIC_OPEN_JSON_METHODS.get(protection) === protection.openJson
   );
 }
@@ -84,9 +85,11 @@ export async function createStorageProtection(
   cfg: StorageProtectionConfig | undefined,
   opts: { applicationId: string; environment: string },
 ): Promise<StorageProtection> {
+  const applicationId = opts.applicationId;
+  const environment = opts.environment;
   let snapshotConfig: StorageProtectionConfig;
   if (!cfg) {
-    if (opts.environment !== 'development') {
+    if (environment !== 'development') {
       throw new Error('Storage protection configuration is required outside development');
     }
     const ephemeral = randomBytes(32).toString('base64url');
@@ -108,7 +111,7 @@ export async function createStorageProtection(
   // Keep a private copy of all key material inside the closure, completely isolated from
   // the exposed `protection.keyring` copy so external buffer mutations cannot alter
   // sealing, decryption, or HMAC behavior (preventing warm-vs-cold cache divergence).
-  const internalKeyring = await resolveKeyring(snapshotConfig, opts.applicationId);
+  const internalKeyring = await resolveKeyring(snapshotConfig, applicationId);
   const exposedKeyring = cloneKeyring(internalKeyring);
 
   const openJson: StorageProtection['openJson'] = (
@@ -120,13 +123,13 @@ export async function createStorageProtection(
     const plaintext = open(
       internalKeyring,
       envelope,
-      aad(opts.applicationId, recordType, schemaVersion, recordRef),
+      aad(applicationId, recordType, schemaVersion, recordRef),
     );
     return JSON.parse(plaintext) as unknown;
   };
 
   const protection: StorageProtection = {
-    applicationId: opts.applicationId,
+    applicationId,
     keyring: exposedKeyring,
     sealJson(recordType, schemaVersion, recordRef, value) {
       const plaintext = JSON.stringify(value);
@@ -137,7 +140,7 @@ export async function createStorageProtection(
       return seal(
         subkey,
         plaintext,
-        aad(opts.applicationId, recordType, schemaVersion, recordRef),
+        aad(applicationId, recordType, schemaVersion, recordRef),
         internalKeyring.activeKeyId,
       );
     },
@@ -151,20 +154,7 @@ export async function createStorageProtection(
     },
   };
 
-  Object.defineProperties(protection, {
-    applicationId: {
-      value: opts.applicationId,
-      writable: false,
-      enumerable: true,
-      configurable: false,
-    },
-    keyring: {
-      value: exposedKeyring,
-      writable: false,
-      enumerable: true,
-      configurable: false,
-    },
-  });
+  Object.freeze(protection);
 
   STATIC_STORAGE_PROTECTIONS.add(protection);
   STATIC_OPEN_JSON_METHODS.set(protection, openJson);
