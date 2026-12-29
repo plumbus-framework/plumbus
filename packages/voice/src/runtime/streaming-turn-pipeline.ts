@@ -47,6 +47,12 @@ const MAX_PREFETCH_BUFFER_BYTES = 256 * 1024;
  */
 const STREAM_TEARDOWN_TIMEOUT_MS = 500;
 
+/**
+ * Private sentinel distinguishing "no error recorded" from a rejected promise
+ * whose rejection reason is `undefined` (e.g. `Promise.reject()`).
+ */
+const NO_ERROR = Symbol('no-error');
+
 async function settleWithTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -68,7 +74,7 @@ interface PrefetchedAudioStream {
   readonly chunks: Uint8Array[];
   bufferedBytes: number;
   done: boolean;
-  error?: unknown;
+  error: unknown;
   notify?: () => void;
   notifySpace?: () => void;
   readonly abort: () => void;
@@ -138,12 +144,24 @@ export async function runStreamingTurnPipeline(
   let pendingDeltas = Promise.resolve();
 
   const pipelineAbort = new AbortController();
+  let audioOutputResetPromise: Promise<void> | undefined;
+  const resetAudioOutputOnce = (): void => {
+    if (audioOutputResetPromise) return;
+    const reset = args.transportProvider.resetAudioOutput;
+    if (!reset) return;
+    try {
+      audioOutputResetPromise = Promise.resolve(reset.call(args.transportProvider)).catch(() => {});
+    } catch {
+      audioOutputResetPromise = Promise.resolve();
+    }
+  };
   const wakeAllUtteranceWaiters = () => {
     while (utteranceWaiters.length > 0) {
       utteranceWaiters.shift()?.();
     }
   };
   const onExternalAbort = () => {
+    resetAudioOutputOnce();
     pipelineAbort.abort(args.abortSignal?.reason);
     wakeAllUtteranceWaiters();
   };
@@ -208,6 +226,7 @@ export async function runStreamingTurnPipeline(
       chunks: [],
       bufferedBytes: 0,
       done: false,
+      error: NO_ERROR,
       abort: () => {
         if (!sentenceAbort.signal.aborted) {
           sentenceAbort.abort();
@@ -312,6 +331,7 @@ export async function runStreamingTurnPipeline(
     .catch((error: unknown) => {
       brainError = error instanceof Error ? error : new Error('Voice brain failed');
       brainDone = true;
+      resetAudioOutputOnce();
       if (!pipelineAbort.signal.aborted) {
         pipelineAbort.abort(brainError);
       }
@@ -325,8 +345,8 @@ export async function runStreamingTurnPipeline(
     const inFlight: QueuedTtsWorkItem[] = [];
     const activePumpPromises = new Set<Promise<void>>();
     let prefetchDone = false;
-    let prefetchError: unknown;
-    let streamError: unknown;
+    let prefetchError: unknown = NO_ERROR;
+    let streamError: unknown = NO_ERROR;
     let notifyPublisher: (() => void) | undefined;
     let notifyPrefetcher: (() => void) | undefined;
 
@@ -356,9 +376,10 @@ export async function runStreamingTurnPipeline(
     };
     const handleStreamError = (error: unknown) => {
       if (pipelineAbort.signal.aborted) return;
-      if (streamError === undefined) {
+      if (streamError === NO_ERROR) {
         streamError = error;
       }
+      resetAudioOutputOnce();
       cancelAllInFlight();
     };
 
@@ -423,7 +444,10 @@ export async function runStreamingTurnPipeline(
         }
       } catch (error: unknown) {
         if (!pipelineAbort.signal.aborted) {
-          prefetchError = error;
+          if (prefetchError === NO_ERROR) {
+            prefetchError = error;
+          }
+          resetAudioOutputOnce();
         }
         cancelAllInFlight();
       } finally {
@@ -443,7 +467,7 @@ export async function runStreamingTurnPipeline(
 
         const item = inFlight[0];
         if (!item) {
-          if (prefetchError !== undefined) throw prefetchError;
+          if (prefetchError !== NO_ERROR) throw prefetchError;
           break;
         }
 
@@ -509,13 +533,16 @@ export async function runStreamingTurnPipeline(
                   Promise.resolve(args.transportProvider.publishAudio(audioChunk)),
                   pipelineAbort.signal,
                 );
-                if (published.aborted) break;
+                if (published.aborted) {
+                  resetAudioOutputOnce();
+                  break;
+                }
               }
             }
             continue;
           }
 
-          if (stream.error !== undefined) {
+          if (stream.error !== NO_ERROR) {
             throw stream.error;
           }
           if (stream.done) {
@@ -530,12 +557,15 @@ export async function runStreamingTurnPipeline(
       // Internal synthesis or prefetch errors abort pipelineAbort to stop in-flight work
       // immediately (even when a lookahead sentence fails while an earlier sentence is stalled),
       // but must still reject the turn unless cancelled externally.
-      if (streamError !== undefined && !args.abortSignal?.aborted) {
+      if (streamError !== NO_ERROR && !args.abortSignal?.aborted) {
         throw streamError;
       }
-      if (prefetchError !== undefined && !args.abortSignal?.aborted) {
+      if (prefetchError !== NO_ERROR && !args.abortSignal?.aborted) {
         throw prefetchError;
       }
+    } catch (error: unknown) {
+      resetAudioOutputOnce();
+      throw error;
     } finally {
       pipelineAbort.signal.removeEventListener('abort', onTtsPipelineAbort);
       cancelAllInFlight();
@@ -545,6 +575,9 @@ export async function runStreamingTurnPipeline(
           Promise.allSettled([...activePumpPromises]),
           STREAM_TEARDOWN_TIMEOUT_MS,
         );
+      }
+      if (audioOutputResetPromise) {
+        await settleWithTimeout(audioOutputResetPromise, STREAM_TEARDOWN_TIMEOUT_MS);
       }
     }
   })();
@@ -564,6 +597,9 @@ export async function runStreamingTurnPipeline(
     }
     wakeAllUtteranceWaiters();
     await ttsPromise.catch(() => {});
+    if (audioOutputResetPromise) {
+      await settleWithTimeout(audioOutputResetPromise, STREAM_TEARDOWN_TIMEOUT_MS);
+    }
     args.abortSignal?.removeEventListener('abort', onExternalAbort);
   }
 }

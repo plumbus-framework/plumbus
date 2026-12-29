@@ -718,6 +718,7 @@ export function createRoomTransport(
   let loggedFirstDataEvent = false;
   const sendEvent = createVoiceEventSender(() => room.localParticipant);
   let loggedFirstAudioPublish = false;
+  let outputGeneration = 0;
 
   const ensurePublished = async () => {
     if (localTrack) return;
@@ -735,9 +736,18 @@ export function createRoomTransport(
   };
 
   const publisher = createPcmAudioPublisher(parsePcmFormat(outputAudioFormat), async (frame) => {
+    const currentGeneration = outputGeneration;
     await ensurePublished();
+    if (currentGeneration !== outputGeneration) return;
     if (audioSource) await audioSource.captureFrame(frame);
   });
+
+  const resetAudioOutput = () => {
+    outputGeneration += 1;
+    publisher.reset();
+    const source = audioSource as (AudioSource & { clearQueue?: () => void }) | undefined;
+    source?.clearQueue?.();
+  };
 
   return {
     async mintSession(args): Promise<TransportProviderSession> {
@@ -758,6 +768,7 @@ export function createRoomTransport(
         });
       }
     },
+    resetAudioOutput,
     async sendData(payload) {
       const payloadType =
         typeof payload === 'object' && payload !== null
@@ -778,7 +789,7 @@ export function createRoomTransport(
       }
     },
     async disconnect() {
-      publisher.reset();
+      resetAudioOutput();
       if (localTrack) await localTrack.close();
       if (audioSource) await audioSource.close();
       localTrack = undefined;
