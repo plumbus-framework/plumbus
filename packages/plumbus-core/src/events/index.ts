@@ -28,8 +28,22 @@ export { createIdempotencyService } from './idempotency.js';
 export type { IdempotencyService } from './idempotency.js';
 
 // ── Queue ──
-export { createInMemoryQueue, createRedisQueue, getRedisQueueTarget } from './queue.js';
-export type { EventQueue, RedisClient, RedisQueueConfig, RedisQueueTarget } from './queue.js';
+export {
+  createInMemoryQueue,
+  createRedisQueue,
+  getAttemptedPublishCount,
+  getConfirmedPublishedCount,
+  getRedisQueueTarget,
+  isAmbiguousPublishError,
+  QueueBatchPublishError,
+} from './queue.js';
+export type {
+  EventQueue,
+  PublishManyOptions,
+  RedisClient,
+  RedisQueueConfig,
+  RedisQueueTarget,
+} from './queue.js';
 
 // ── Dispatcher ──
 export { createOutboxDispatcher } from './dispatcher.js';
