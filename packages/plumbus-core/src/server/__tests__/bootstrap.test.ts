@@ -262,6 +262,15 @@ describe('Server Bootstrap', () => {
       await server.stop();
       expect(server.app.close).toHaveBeenCalled();
     });
+
+    it('registers onSend compression hook by default and skips it when compression is false', () => {
+      const defaultServer = createServer(makeServerConfig());
+      expect(defaultServer.app.addHook).toHaveBeenCalledWith('onSend', expect.any(Function));
+
+      vi.clearAllMocks();
+      const disabledServer = createServer(makeServerConfig({ compression: false }));
+      expect(disabledServer.app.addHook).not.toHaveBeenCalledWith('onSend', expect.any(Function));
+    });
   });
 
   describe('/health handler', () => {

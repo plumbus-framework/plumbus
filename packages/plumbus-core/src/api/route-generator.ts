@@ -124,7 +124,7 @@ export function registerCapabilityRoute(
     supportedLocales: config.supportedLocales ?? [defaultLocale],
   };
 
-  const handler = async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
+  const handler = async (request: FastifyRequest, reply: FastifyReply): Promise<unknown> => {
     const requestId = resolveRequestCorrelationId(request.headers);
 
     let authContext: Awaited<ReturnType<AuthAdapter['authenticate']>>;
@@ -150,7 +150,7 @@ export function registerCapabilityRoute(
           reply.header('set-cookie', authResult.clearCookieHeader);
         }
         if (!capability.access?.public) {
-          reply
+          return reply
             .status(401)
             .header('www-authenticate', 'Bearer')
             .send({
@@ -160,7 +160,6 @@ export function registerCapabilityRoute(
                 ...(requestId ? { requestId } : {}),
               },
             });
-          return;
         }
         authContext = {
           userId: undefined,
@@ -176,8 +175,7 @@ export function registerCapabilityRoute(
             reply.header(key, value);
           }
         }
-        reply.send(httpFailure.body);
-        return;
+        return reply.send(httpFailure.body);
       }
     }
 
@@ -219,14 +217,13 @@ export function registerCapabilityRoute(
         auth: ctx.auth,
         source: JobExecutionSource.Http,
       });
-      reply.status(202).send({ data: { jobId, status: 'accepted' } });
-      return;
+      return reply.status(202).send({ data: { jobId, status: 'accepted' } });
     }
 
     const result = await runCapability(capability, ctx, input, request);
 
     if (result.success) {
-      reply.status(200).send({ data: result.data });
+      return reply.status(200).send({ data: result.data });
     } else {
       const httpError = errorToHttpResponse(result.error);
       reply.status(httpError.statusCode).send(httpError.body);
@@ -245,6 +242,7 @@ export function registerCapabilityRoute(
         db: config.db,
         source: 'http',
       });
+      return reply;
     }
   };
 
@@ -330,7 +328,7 @@ export function registerStreamingRoute(
           reply.header('set-cookie', authResult.clearCookieHeader);
         }
         if (!capability.access?.public) {
-          reply
+          return reply
             .status(401)
             .header('www-authenticate', 'Bearer')
             .send({
@@ -340,7 +338,6 @@ export function registerStreamingRoute(
                 ...(requestId ? { requestId } : {}),
               },
             });
-          return;
         }
         authContext = {
           userId: undefined,
@@ -356,8 +353,7 @@ export function registerStreamingRoute(
             reply.header(key, value);
           }
         }
-        reply.send(httpFailure.body);
-        return;
+        return reply.send(httpFailure.body);
       }
     }
 

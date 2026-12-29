@@ -411,12 +411,13 @@ export {
 } from './observability/index.js';
 export type {
   AuthComponentHealth,
+  CompressionOptions,
   HttpAuthenticationRuntime,
   PlumbusServer,
   ServerConfig,
 } from './server/index.js';
 // ── Server Bootstrap ──
-export { createServer } from './server/index.js';
+export { CompressionEncoding, createServer, registerCompression } from './server/index.js';
 // ── Translations ──
 export type {
   LocaleStatus,

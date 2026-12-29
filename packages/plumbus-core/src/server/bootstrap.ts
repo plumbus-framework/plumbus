@@ -7,6 +7,7 @@ import type { DecisionRuntimeConfig } from '@plumbus/ai-decision/types';
 import { sql } from 'drizzle-orm';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import type { FastifyInstance } from 'fastify';
+import { type CompressionOptions, registerCompression } from './compression.js';
 import { createFastify } from './fastify.js';
 import { createAIService, singleProviderConfig } from '../ai/ai-service.js';
 import { buildAISecurityConfig } from '../ai/security.js';
@@ -174,6 +175,12 @@ export interface ServerConfig {
   ) => void | Promise<void>;
   /** Enable provider-side constrained decoding for registered prompt output schemas. */
   enableStrictStructuredOutputs?: boolean;
+  /**
+   * HTTP response compression using Node's built-in `node:zlib` (Brotli + Gzip).
+   * Enabled by default (`threshold: 1024`, `encodings: ['br', 'gzip']`).
+   * Pass `false` to disable.
+   */
+  compression?: boolean | CompressionOptions;
 }
 
 // ── Server Instance ──
@@ -260,6 +267,9 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
     // Fastify 5.12 types drop `number`; at runtime a number is still accepted and trusts no proxy.
     ...(trustProxy != null && { trustProxy: trustProxy as boolean | string | string[] }),
   });
+
+  // Zero-dependency async HTTP response compression (br + gzip)
+  registerCompression(app, serverConfig.compression);
 
   // Health check endpoint
   app.get('/health', async () => {
