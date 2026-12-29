@@ -495,37 +495,34 @@ export function useLocale(): LocaleContextValue {
 export function TranslationProvider({
   children,
   initialLocale,
+  initialMessages,
 }: {
   children: ReactNode;
   initialLocale?: Locale;
+  /** The catalog for initialLocale (or the default locale) supplied by the server. */
+  initialMessages?: Record<string, unknown>;
 }) {
   const firstLocale = initialLocale ?? defaultLocale;
-  const [locale, setLocaleState] = useState<Locale>(firstLocale);
   const [shown, setShown] = useState<{ locale: Locale; messages: LocaleCatalog }>({
-    locale: defaultLocale,
-    messages: defaultMessages,
+    locale: initialMessages ? firstLocale : defaultLocale,
+    messages: (initialMessages ?? defaultMessages) as LocaleCatalog,
   });
-  // The latest switch wins when dynamically imported locale chunks resolve out of order.
+  // Only the latest successful selection can change the catalog or saved preference.
   const latest = useRef(0);
-  const show = useCallback((next: Locale) => {
-    setLocaleState(next);
+  const show = useCallback((next: Locale, persist: boolean) => {
     const request = ++latest.current;
+    const commit = (messages: LocaleCatalog) => {
+      if (request !== latest.current) return;
+      setShown({ locale: next, messages });
+      if (persist) persistLocale(next);
+    };
     if (next === defaultLocale) {
-      setShown({ locale: defaultLocale, messages: defaultMessages });
+      commit(defaultMessages);
       return;
     }
-    void loadCatalog[next]()
-      .then((catalog) => {
-        if (request === latest.current) setShown({ locale: next, messages: catalog });
-      })
-      .catch(() => {
-        // Chunk load failed (e.g. offline/network drop): fall back cleanly to defaultLocale
-        // so the provider stays usable and a subsequent switch retries the dynamic import.
-        if (request === latest.current) {
-          setLocaleState(defaultLocale);
-          setShown({ locale: defaultLocale, messages: defaultMessages });
-        }
-      });
+    void loadCatalog[next]().then(commit, () => {
+      // Keep the last working catalog and preference. Selecting the locale again retries.
+    });
   }, []);
 
   useEffect(() => {
@@ -535,41 +532,23 @@ export function TranslationProvider({
     } catch {
       // Ignore storage access failures in restricted environments.
     }
-    if (stored !== null && isLocale(stored)) {
-      if (initialLocale !== undefined && stored !== initialLocale) {
-        // Server rendered initialLocale but the client has a newer stored preference
-        // (e.g. the cookie was cleared or expired) — adopt it and re-sync the cookie.
-        persistLocale(stored);
-      }
-      if (stored !== defaultLocale || firstLocale !== defaultLocale) {
-        show(stored);
-      }
-    } else if (firstLocale !== defaultLocale) {
-      show(firstLocale);
+    if (stored !== null && isLocale(stored) && stored !== firstLocale) {
+      show(stored, initialLocale !== undefined);
+    } else if (!initialMessages && firstLocale !== defaultLocale) {
+      show(firstLocale, false);
     }
-  }, [firstLocale, initialLocale, show]);
-
-  // Cancel any in-flight dynamic import on unmount so it never updates unmounted state.
-  useEffect(() => {
     return () => {
       latest.current += 1;
     };
-  }, []);
+  }, [firstLocale, initialLocale, initialMessages, show]);
 
-  // lang/dir follow the catalog on screen, so the page's direction matches its text.
+  const locale = shown.locale;
   useEffect(() => {
-    document.documentElement.lang = shown.locale;
-    document.documentElement.dir = localeDir(shown.locale);
-  }, [shown.locale]);
+    document.documentElement.lang = locale;
+    document.documentElement.dir = localeDir(locale);
+  }, [locale]);
 
-  const setLocale = useCallback(
-    (newLocale: Locale) => {
-      persistLocale(newLocale);
-      show(newLocale);
-    },
-    [show],
-  );
-
+  const setLocale = useCallback((next: Locale) => show(next, true), [show]);
   const contextValue = useMemo(() => ({ locale, setLocale }), [locale, setLocale]);
 
   return (

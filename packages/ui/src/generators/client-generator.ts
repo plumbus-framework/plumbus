@@ -3,6 +3,7 @@
 // from capability contracts and flow definitions.
 
 import type { CapabilityContract } from '@plumbus/core';
+import { z } from 'zod';
 
 // ── Generated Client Types ──
 
@@ -32,8 +33,8 @@ export interface ClientGeneratorConfig {
    * Optional short-lived client-side TTL cache for GET query responses, in milliseconds.
    * When > 0, successful GET responses (without an AbortSignal) share in-flight requests
    * and are cached for up to `queryCacheTtlMs` ms (bounded to 256 entries, cloned on
-   * read/store for mutation safety, invalidated by mutations/flows via
-   * `forgetSharedQueries()`, and never caching rejections). Default: 0 (disabled).
+   * read/store for mutation safety, cleared on auth changes, mutations, flow starts
+   * and explicit `clearQueryCache()` calls). Default: 0 (disabled).
    */
   queryCacheTtlMs?: number;
   /**
@@ -88,9 +89,10 @@ function authImportPath(config?: ClientGeneratorConfig): string {
   return config?.authModuleImport ?? './auth';
 }
 
+const QueryCacheTtlMs = z.number().int().safe().min(0).catch(0);
+
 function resolveQueryCacheTtlMs(config?: ClientGeneratorConfig): number {
-  const ttl = config?.queryCacheTtlMs;
-  return typeof ttl === 'number' && Number.isFinite(ttl) && ttl > 0 ? ttl : 0;
+  return QueryCacheTtlMs.parse(config?.queryCacheTtlMs ?? 0);
 }
 
 function hasSharedQueries(config?: ClientGeneratorConfig): boolean {
@@ -102,7 +104,10 @@ const sharedQueryHelper = (exp: string, cacheTtlMs = 0) => {
     return `const inFlightQueries = new Map<string, Promise<unknown>>();
 
 // Concurrent identical GET calls share one request; each caller gets its own copy.
-${exp}function sharedQuery<T>(key: string, run: () => Promise<T>): Promise<T> {
+${exp}function sharedQuery<T>(url: string, headers: Record<string, string> | undefined, run: () => Promise<T>): Promise<T> {
+  // A server module can outlive the request and serve multiple users.
+  if (typeof window === "undefined") return run();
+  const key = JSON.stringify([url, headers, getStoredToken()]);
   const running = inFlightQueries.get(key) as Promise<T> | undefined;
   if (running) return running.then((value) => structuredClone(value));
   const request = run().finally(() => {
@@ -126,7 +131,10 @@ let queryCacheEpoch = 0;
 
 // Concurrent identical GET calls share one request; successful results are cached for
 // QUERY_CACHE_TTL_MS ms (bounded LRU). Each caller gets its own cloned copy.
-${exp}function sharedQuery<T>(key: string, run: () => Promise<T>): Promise<T> {
+${exp}function sharedQuery<T>(url: string, headers: Record<string, string> | undefined, run: () => Promise<T>): Promise<T> {
+  // A server module can outlive the request and serve multiple users.
+  if (typeof window === "undefined") return run();
+  const key = JSON.stringify([url, headers, getStoredToken()]);
   const cached = queryCache.get(key);
   if (cached !== undefined) {
     if (cached.expiresAt > Date.now()) {
@@ -170,65 +178,12 @@ ${exp}function forgetSharedQueries(): void {
 }`;
 };
 
-const stableInputKeyHelper = (exp: string) => `const hasOwnProp = Object.prototype.hasOwnProperty;
-
-function shallowEqualInput(a: unknown, b: unknown): boolean {
-  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
-  const ctorA = a.constructor;
-  if (ctorA !== b.constructor) return false;
-  if (ctorA === Array) {
-    const arrA = a as unknown[];
-    const arrB = b as unknown[];
-    const len = arrA.length;
-    if (len !== arrB.length) return false;
-    for (let i = 0; i < len; i++) {
-      const va = arrA[i];
-      const vb = arrB[i];
-      if (va !== vb && !(Number.isNaN(va) && Number.isNaN(vb))) return false;
-    }
-    return true;
-  }
-  if (ctorA !== Object && (Object.getPrototypeOf(a) !== null || Object.getPrototypeOf(b) !== null)) {
-    return false;
-  }
-  const recA = a as Record<string, unknown>;
-  const recB = b as Record<string, unknown>;
-  let countA = 0;
-  for (const k in recA) {
-    if (hasOwnProp.call(recA, k)) {
-      countA++;
-      const va = recA[k];
-      const vb = recB[k];
-      if (va === vb) {
-        if (va === undefined && !hasOwnProp.call(recB, k)) return false;
-      } else if (!(Number.isNaN(va) && Number.isNaN(vb))) {
-        return false;
-      }
-    }
-  }
-  let countB = 0;
-  for (const k in recB) {
-    if (hasOwnProp.call(recB, k)) countB++;
-  }
-  return countA === countB;
+// A client without GET endpoints has no query state to invalidate.
+function clientConfigFor(capabilities: CapabilityContract[], config?: ClientGeneratorConfig) {
+  return capabilities.some((cap) => cap.kind === 'query')
+    ? config
+    : { ...config, dedupeQueries: false, queryCacheTtlMs: 0 };
 }
-
-// Avoid re-running JSON.stringify(input) on every React render when input is
-// referentially identical or shallowly equal to the previous render.
-${exp}function useStableInputKey(input: unknown): string | undefined {
-  const cache = useRef<{ input: unknown; key: string | undefined } | null>(null);
-  const prev = cache.current;
-  if (prev !== null) {
-    if (Object.is(prev.input, input)) return prev.key;
-    if (shallowEqualInput(prev.input, input)) {
-      prev.input = input;
-      return prev.key;
-    }
-  }
-  const key = JSON.stringify(input);
-  cache.current = { input, key };
-  return key;
-}`;
 
 function generateClientFetchHelpers(
   config?: ClientGeneratorConfig,
@@ -237,11 +192,16 @@ function generateClientFetchHelpers(
 ): string {
   const transport = config?.authTransport ?? 'bearer';
   const exp = exportHelpers ? 'export ' : '';
-  const shared = hasSharedQueries(config)
-    ? `\n\n${sharedQueryHelper(exp, resolveQueryCacheTtlMs(config))}`
+  const share = hasSharedQueries(config);
+  const authExtras = share ? ', getStoredToken, registerQueryCacheInvalidator' : '';
+  const shared = share
+    ? `\n\n${sharedQueryHelper(exp, resolveQueryCacheTtlMs(config))}
+
+registerQueryCacheInvalidator(forgetSharedQueries);
+export { forgetSharedQueries as clearQueryCache };`
     : '';
   if (transport === 'session') {
-    return `import { csrfHeaders } from "${authImport}";
+    return `import { csrfHeaders${authExtras} } from "${authImport}";
 
 ${exp}function clientFetchInit(
   method: string,
@@ -258,7 +218,7 @@ ${exp}function clientFetchInit(
 }${shared}`;
   }
 
-  return `import { getAuthHeaders } from "${authImport}";
+  return `import { getAuthHeaders${authExtras} } from "${authImport}";
 
 ${exp}function clientFetchInit(
   method: string,
@@ -420,6 +380,18 @@ export type ${pascal}Output = ${outputType};`;
 
 // ── Client Function Generator ──
 
+// A GET can start before a POST or while it is running. Invalidate both groups,
+// including when the POST fails or its response body cannot be read.
+function mutationRequest(request: string, config?: ClientGeneratorConfig): string {
+  if (!hasSharedQueries(config)) return request;
+  return `forgetSharedQueries();
+  try {
+    ${request.replace(/\n/g, '\n  ')}
+  } finally {
+    forgetSharedQueries();
+  }`;
+}
+
 /** Generate a typed fetch-based API client function */
 export function generateTypedClient(
   cap: CapabilityContract,
@@ -461,7 +433,7 @@ export function generateTypedClient(
       metadata: err.metadata,
     });
   }
-  return response.json() as Promise<${pascal}Output>;`;
+  return await response.json() as ${pascal}Output;`;
 
   if (method === 'GET' && hasSharedQueries(config)) {
     return `${jsdoc}export async function ${fnName}(
@@ -473,16 +445,15 @@ export function generateTypedClient(
   };
   // A call with its own AbortSignal is never shared: aborting it must not abort others.
   if (options?.signal) return run();
-  return sharedQuery(options?.headers ? \`\${url} \${JSON.stringify(options.headers)}\` : url, run);
+  return sharedQuery(url, options?.headers, run);
 }`;
   }
 
-  const forget = method !== 'GET' && hasSharedQueries(config) ? '\n  forgetSharedQueries();' : '';
   return `${jsdoc}export async function ${fnName}(
   input: ${pascal}Input,
   options?: { headers?: Record<string, string>; signal?: AbortSignal },
-): Promise<${pascal}Output> {${queryParams}${forget}
-  ${request}
+): Promise<${pascal}Output> {${queryParams}
+  ${method === 'GET' ? request : mutationRequest(request, config)}
 }`;
 }
 
@@ -507,7 +478,7 @@ export function generateQueryHook(cap: CapabilityContract, config?: ClientGenera
   const [error, setError] = useState<Error | null>(null);
   const onErrorRef = useRef(options?.onError);
   onErrorRef.current = options?.onError;
-  const inputKey = useStableInputKey(input);
+  const inputKey = JSON.stringify(input);
 
   useEffect(() => {
     let cancelled = false;${abortInit}
@@ -598,11 +569,7 @@ export function generateFlowTrigger(
 
   const jsdoc = config?.includeJsDoc ? `/** Start flow: ${flow.description ?? flow.name} */\n` : '';
 
-  return `${jsdoc}export async function ${fnName}(
-  input: ${pascal}FlowInput,
-  options?: { headers?: Record<string, string> },
-): Promise<{ executionId: string; status: string }> {${hasSharedQueries(config) ? '\n  forgetSharedQueries();' : ''}
-  const response = await fetch("${base}${urlPath}", {
+  const request = `const response = await fetch("${base}${urlPath}", {
     method: "POST",
     ...clientFetchInit("POST", options?.headers),
     body: JSON.stringify(input),
@@ -615,7 +582,13 @@ export function generateFlowTrigger(
       code: err.code,
     });
   }
-  return response.json() as Promise<{ executionId: string; status: string }>;
+  return await response.json() as { executionId: string; status: string };`;
+
+  return `${jsdoc}export async function ${fnName}(
+  input: ${pascal}FlowInput,
+  options?: { headers?: Record<string, string> },
+): Promise<{ executionId: string; status: string }> {
+  ${mutationRequest(request, config)}
 }`;
 }
 
@@ -641,14 +614,15 @@ export function isPlumbusApiError(error: unknown): error is PlumbusApiError {
 export function generateClientModule(
   capabilities: CapabilityContract[],
   flows: FlowTriggerInput[],
-  config?: ClientGeneratorConfig,
+  options?: ClientGeneratorConfig,
 ): string {
+  const config = clientConfigFor(capabilities, options);
   const lines: string[] = [
     '// Auto-generated by @plumbus/ui — do not edit',
     '',
     generateErrorTypes(),
     '',
-    generateClientFetchHelpers(config),
+    ...(capabilities.length || flows.length ? [generateClientFetchHelpers(config)] : []),
     '',
   ];
 
@@ -683,9 +657,16 @@ export function generateHooksModule(
   config?: ClientGeneratorConfig,
 ): string {
   const toastPkg = config?.toastImport ?? 'sonner';
+  if (!capabilities.length) return `${GENERATED_HEADER}\nexport {};\n`;
+  const reactImports = [
+    'useState',
+    ...(capabilities.some((cap) => cap.kind === 'query') ? ['useEffect'] : []),
+    ...(capabilities.some((cap) => cap.kind !== 'query') ? ['useCallback'] : []),
+    'useRef',
+  ];
   const lines: string[] = [
-    '// Auto-generated by @plumbus/ui — do not edit',
-    'import { useState, useEffect, useCallback, useRef } from "react";',
+    GENERATED_HEADER,
+    `import { ${reactImports.join(', ')} } from "react";`,
     `import { toast } from "${toastPkg}";`,
     '',
   ];
@@ -697,11 +678,6 @@ export function generateHooksModule(
     lines.push(`import { ${toCamelCase(cap.name)} } from "../lib/client";`);
   }
   lines.push('');
-
-  if (capabilities.some((cap) => cap.kind === 'query')) {
-    lines.push(stableInputKeyHelper(''));
-    lines.push('');
-  }
 
   for (const cap of capabilities) {
     lines.push(generateReactHook(cap, config));
@@ -744,8 +720,9 @@ function capabilityTypeNames(cap: CapabilityContract): string[] {
 export function generateSplitClientFiles(
   capabilities: CapabilityContract[],
   flows: FlowTriggerInput[],
-  config?: ClientGeneratorConfig,
+  options?: ClientGeneratorConfig,
 ): GeneratedModuleFile[] {
+  const config = clientConfigFor(capabilities, options);
   const ext = config?.importExtension ?? '';
   const helpers = generateClientFetchHelpers(config, nestedImport(authImportPath(config)), true);
   const typeBlocks = [
@@ -783,6 +760,9 @@ export function generateSplitClientFiles(
   }
 
   const sharedQueries = hasSharedQueries(config);
+  if (sharedQueries) {
+    barrel.push(`export { clearQueryCache } from "./client/_runtime${ext}";`);
+  }
   for (const cap of capabilities) {
     const fnName = capabilityClientFnName(cap);
     const shared = sharedQueries
@@ -829,29 +809,15 @@ export function generateSplitHooksFiles(
 ): GeneratedModuleFile[] {
   const ext = config?.importExtension ?? '';
   const toastPkg = config?.toastImport ?? 'sonner';
-  const hasQuery = capabilities.some((cap) => cap.kind === 'query');
   const files: GeneratedModuleFile[] = [
     { path: 'hooks/generated/package.json', content: SIDE_EFFECT_FREE },
   ];
-  if (hasQuery) {
-    files.push({
-      path: 'hooks/generated/_runtime.ts',
-      content: [
-        GENERATED_HEADER,
-        'import { useRef } from "react";',
-        '',
-        stableInputKeyHelper('export '),
-        '',
-      ].join('\n'),
-    });
-  }
   const barrel = [GENERATED_HEADER];
   for (const cap of capabilities) {
     const hookName = `use${toPascalCase(cap.name)}`;
     const fnName = capabilityClientFnName(cap);
     const isQuery = cap.kind === 'query';
     const reactImports = isQuery ? 'useState, useEffect, useRef' : 'useState, useCallback, useRef';
-    const runtimeImport = isQuery ? [`import { useStableInputKey } from "./_runtime${ext}";`] : [];
     files.push({
       path: `hooks/generated/${hookName}.ts`,
       content: [
@@ -860,7 +826,6 @@ export function generateSplitHooksFiles(
         `import { toast } from "${toastPkg}";`,
         `import type { ${capabilityTypeNames(cap).join(', ')} } from "../../lib/client/_types${ext}";`,
         `import { ${fnName} } from "../../lib/client/${fnName}${ext}";`,
-        ...runtimeImport,
         '',
         generateReactHook(cap, config),
         '',

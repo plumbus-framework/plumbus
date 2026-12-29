@@ -107,6 +107,19 @@ export interface AuthConfig {
 }${providerInfo}`;
 }
 
+// Clients share this auth module, including when endpoints are split into separate files.
+// Register in this direction so auth never has to import the client.
+const queryCacheInvalidation = `const queryCacheInvalidators = new Set<() => void>();
+
+export function registerQueryCacheInvalidator(clear: () => void): () => void {
+  queryCacheInvalidators.add(clear);
+  return () => { queryCacheInvalidators.delete(clear); };
+}
+
+function invalidateQueryCaches(): void {
+  for (const clear of queryCacheInvalidators) clear();
+}`;
+
 // ── Token Management (bearer) ──
 
 /** Generate token storage utilities for bearer transport */
@@ -118,17 +131,21 @@ export function generateTokenUtils(config?: AuthHelperConfig): string {
 // (HttpOnly cookie via @plumbus/auth) for browser apps: plumbus ui generate --auth-transport session
 const TOKEN_KEY = "${key}";
 
+${queryCacheInvalidation}
+
 export function getStoredToken(): string | null {
   if (typeof window === "undefined") return null;
   return localStorage.getItem(TOKEN_KEY);
 }
 
 export function setStoredToken(token: string): void {
+  invalidateQueryCaches();
   if (typeof window === "undefined") return;
   localStorage.setItem(TOKEN_KEY, token);
 }
 
 export function clearStoredToken(): void {
+  invalidateQueryCaches();
   if (typeof window === "undefined") return;
   localStorage.removeItem(TOKEN_KEY);
 }
@@ -171,10 +188,13 @@ export function authErrorMessage(code: string | null | undefined): string | null
 
 /** Generate in-memory CSRF utilities for session transport */
 export function generateCsrfUtils(): string {
-  return `let csrfToken: string | null = null;
+  return `${queryCacheInvalidation}
+
+let csrfToken: string | null = null;
 
 export function setCsrfToken(token: string | null): void {
   csrfToken = token;
+  invalidateQueryCaches();
 }
 
 export function getCsrfToken(): string | null {
@@ -205,6 +225,7 @@ export function generateSessionAuthFunctions(config?: AuthHelperConfig): string 
 }
 
 export function startLogin(providerId: string, returnTo?: string): void {
+  invalidateQueryCaches();
   if (typeof window === "undefined") return;
   const params = new URLSearchParams();
   if (returnTo) params.set("returnTo", returnTo);
@@ -217,6 +238,7 @@ let inFlightSessionLoad: Promise<AuthUser | null> | null = null;
 
 export async function loadSession(): Promise<AuthUser | null> {
   if (inFlightSessionLoad) return inFlightSessionLoad;
+  invalidateQueryCaches();
   const run = (async () => {
     const response = await fetch("${sessionUrl}", { credentials: "include" });
     if (!response.ok) {
@@ -246,6 +268,7 @@ export async function login(credentials: LoginCredentials): Promise<AuthUser> {
 }
 
 export async function logout(): Promise<void> {
+  invalidateQueryCaches();
   const response = await fetch("${logoutUrl}", {
     method: "POST",
     credentials: "include",
@@ -282,6 +305,7 @@ export function generateBearerAuthFunctions(config?: AuthHelperConfig): string {
   const refreshUrl = config?.refreshEndpoint ?? '/api/auth/refresh';
 
   return `export async function login(credentials: LoginCredentials): Promise<AuthUser> {
+  invalidateQueryCaches();
   const response = await fetch("${loginUrl}", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -297,6 +321,7 @@ export function generateBearerAuthFunctions(config?: AuthHelperConfig): string {
 }
 
 export async function logout(): Promise<void> {
+  invalidateQueryCaches();
   const token = getStoredToken();
   if (token) {
     await fetch("${logoutUrl}", {
@@ -308,6 +333,7 @@ export async function logout(): Promise<void> {
 }
 
 export async function refreshSession(): Promise<AuthUser | null> {
+  invalidateQueryCaches();
   const token = getStoredToken();
   if (!token) return null;
   const response = await fetch("${refreshUrl}", {
