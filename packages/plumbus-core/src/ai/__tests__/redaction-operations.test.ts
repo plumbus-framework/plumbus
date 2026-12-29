@@ -2215,11 +2215,49 @@ describe('single-read explainability and prompt consistency', () => {
       const ok =
         mode === 'set'
           ? Reflect.set(partialView.arr, 'length', 0)
-          : Reflect.defineProperty(partialView.arr, 'length', { value: 0 });
+          : Reflect.defineProperty(partialView.arr, 'length', { value: 0, writable: false });
       expect(ok).toBe(false);
       expect(partialView.len).toBe(2);
       expect(partialView.third).toBeUndefined();
+      if (mode === 'defineProperty') {
+        expect(Object.getOwnPropertyDescriptor(partialView.arr, 'length')?.writable).toBe(false);
+      }
     }
+
+    // R15 regressions:
+    // (k) Truncating an array inside a getter immediately evicts removed cached index accessors
+    for (const mode of ['set', 'defineProperty'] as const) {
+      const a: unknown[] = [0, 1, 2];
+      Object.defineProperty(a, 1, { configurable: false });
+      Object.defineProperty(a, 2, { get: () => 30, configurable: true });
+      Object.defineProperty(a, 'probe', {
+        configurable: true,
+        get() {
+          void this[2];
+          if (mode === 'set') {
+            Reflect.set(this, 'length', 0);
+          } else {
+            Reflect.defineProperty(this, 'length', { value: 0 });
+          }
+          return this[2];
+        },
+      });
+      const v = createReadOnceView(a) as unknown[] & { probe: unknown };
+      expect(v.probe).toBeUndefined();
+      expect(v[2]).toBeUndefined();
+      expect(2 in v).toBe(false);
+    }
+
+    // (l) Frozen cycle referencing itself through a read-once proxy resolves to the allocated clone
+    const proxyCycleRaw: { box: unknown } = { box: null };
+    const proxyCycleView = createReadOnceView(proxyCycleRaw);
+    const selfViaProxy: Record<string, unknown> = {};
+    proxyCycleView.box = selfViaProxy;
+    selfViaProxy.self = proxyCycleView.box;
+    proxyCycleView.box = Object.freeze(selfViaProxy);
+    expect((proxyCycleRaw.box as { self: unknown }).self).toBe(proxyCycleRaw.box);
+    expect(Object.isFrozen(proxyCycleRaw.box)).toBe(true);
+    expect(() => structuredClone(proxyCycleRaw.box)).not.toThrow();
 
     const tracker3 = createExplainabilityTracker();
     let capturedPrompt3 = '';

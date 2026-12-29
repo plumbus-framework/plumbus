@@ -391,7 +391,7 @@ export function createReadOnceView<T>(root: T): T {
       if (val === null || typeof val !== 'object') return val;
       const childObj = val as object;
       const rawTarget = proxyTargets.get(childObj);
-      if (rawTarget !== undefined) return rawTarget;
+      if (rawTarget !== undefined) return clones.get(rawTarget) ?? rawTarget;
       return clones.get(childObj) ?? val;
     };
 
@@ -501,6 +501,28 @@ export function createReadOnceView<T>(root: T): T {
     ): void => {
       accessorCache.delete(prop);
       detachOwnerSubscription(obj, prop);
+      if (
+        isArr &&
+        prop === 'length' &&
+        opts?.prevArrayLength !== undefined &&
+        opts?.nextArrayLength !== undefined &&
+        opts.nextArrayLength < opts.prevArrayLength
+      ) {
+        for (const cachedKey of [...accessorCache.keys()]) {
+          if (typeof cachedKey === 'string') {
+            const idx = Number(cachedKey);
+            if (
+              Number.isInteger(idx) &&
+              idx >= opts.nextArrayLength &&
+              idx < opts.prevArrayLength &&
+              String(idx) === cachedKey
+            ) {
+              accessorCache.delete(cachedKey);
+              detachOwnerSubscription(obj, cachedKey);
+            }
+          }
+        }
+      }
       if (activeGetterDeps.length === 0) {
         if (kind === 'instance') {
           invalidateInstanceSubscribers();
@@ -714,18 +736,26 @@ export function createReadOnceView<T>(root: T): T {
               const ok = Reflect.defineProperty(obj, p, sourceDesc);
               const nextArrayLength = isArr ? (obj as unknown[]).length : undefined;
               if (!ok) {
-                if (
-                  isArr &&
-                  p === 'length' &&
-                  prevArrayLength !== undefined &&
-                  nextArrayLength !== undefined &&
-                  nextArrayLength < prevArrayLength
-                ) {
-                  invalidateAfterMutation(p, {
-                    structureChanged: false,
-                    prevArrayLength,
-                    nextArrayLength,
-                  });
+                if (isArr && p === 'length') {
+                  if (
+                    prevArrayLength !== undefined &&
+                    nextArrayLength !== undefined &&
+                    nextArrayLength < prevArrayLength
+                  ) {
+                    invalidateAfterMutation(p, {
+                      structureChanged: false,
+                      prevArrayLength,
+                      nextArrayLength,
+                    });
+                  }
+                  const lenDesc = Reflect.getOwnPropertyDescriptor(obj, 'length');
+                  const rsdLen = Reflect.getOwnPropertyDescriptor(receiverShadow, 'length');
+                  if (lenDesc && !lenDesc.writable && rsdLen?.writable) {
+                    Reflect.defineProperty(receiverShadow, 'length', {
+                      value: (obj as unknown[]).length,
+                      writable: false,
+                    });
+                  }
                 }
                 return false;
               }
@@ -817,7 +847,7 @@ export function createReadOnceView<T>(root: T): T {
               if (isArr && p === 'length') {
                 return {
                   value: (obj as unknown[]).length,
-                  writable: sd?.writable ?? desc.writable ?? true,
+                  writable: (desc.writable ?? true) && (sd?.writable ?? true),
                   enumerable: false,
                   configurable: false,
                 };
@@ -939,18 +969,26 @@ export function createReadOnceView<T>(root: T): T {
         const ok = Reflect.defineProperty(obj, prop, sourceDesc);
         const nextArrayLength = isArr ? (obj as unknown[]).length : undefined;
         if (!ok) {
-          if (
-            isArr &&
-            prop === 'length' &&
-            prevArrayLength !== undefined &&
-            nextArrayLength !== undefined &&
-            nextArrayLength < prevArrayLength
-          ) {
-            invalidateAfterMutation(prop, {
-              structureChanged: false,
-              prevArrayLength,
-              nextArrayLength,
-            });
+          if (isArr && prop === 'length') {
+            if (
+              prevArrayLength !== undefined &&
+              nextArrayLength !== undefined &&
+              nextArrayLength < prevArrayLength
+            ) {
+              invalidateAfterMutation(prop, {
+                structureChanged: false,
+                prevArrayLength,
+                nextArrayLength,
+              });
+            }
+            const lenDesc = Reflect.getOwnPropertyDescriptor(obj, 'length');
+            const sdLen = Reflect.getOwnPropertyDescriptor(shadow, 'length');
+            if (lenDesc && !lenDesc.writable && sdLen?.writable) {
+              Reflect.defineProperty(shadow, 'length', {
+                value: (obj as unknown[]).length,
+                writable: false,
+              });
+            }
           }
           return false;
         }
@@ -1040,7 +1078,7 @@ export function createReadOnceView<T>(root: T): T {
         if (isArr && prop === 'length') {
           return {
             value: (obj as unknown[]).length,
-            writable: shadowDesc?.writable ?? desc.writable ?? true,
+            writable: (desc.writable ?? true) && (shadowDesc?.writable ?? true),
             enumerable: false,
             configurable: false,
           };
