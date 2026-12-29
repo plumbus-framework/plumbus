@@ -1059,8 +1059,10 @@ function createAiUsageBridge(
     ownerId: string,
     livemode: boolean,
     allowInvalidatedRetry = true,
-  ): Promise<string | undefined> => {
-    const retryIndependentLookup = async (): Promise<string | undefined> => {
+  ): Promise<{ customerId: string; epoch: number } | undefined> => {
+    const retryIndependentLookup = async (): Promise<
+      { customerId: string; epoch: number } | undefined
+    > => {
       const retrySeq = state.seq;
       state.pendingLookups++;
       let retry: CustomerLookupResult;
@@ -1080,12 +1082,20 @@ function createAiUsageBridge(
       if (allowInvalidatedRetry && retry.status === 'found' && retryInvalidated) {
         return reResolveAfterInvalidation();
       }
-      return retry.status === 'found' ? retry.customerId : undefined;
+      return retry.status === 'found'
+        ? { customerId: retry.customerId, epoch: versionOf(state, cacheKey) }
+        : undefined;
     };
 
-    const reResolveAfterInvalidation = async (): Promise<string | undefined> => {
+    const reResolveAfterInvalidation = async (): Promise<
+      { customerId: string; epoch: number } | undefined
+    > => {
       const cached = getCachedCustomerId(state, cacheKey, Date.now());
-      if (cached !== undefined) return cached ?? undefined;
+      if (cached !== undefined) {
+        return cached === null
+          ? undefined
+          : { customerId: cached, epoch: versionOf(state, cacheKey) };
+      }
       return coalescedLookupCustomerId(db, state, cacheKey, tenantId, ownerId, livemode, false);
     };
 
@@ -1111,7 +1121,9 @@ function createAiUsageBridge(
       ) {
         return reResolveAfterInvalidation();
       }
-      return outcome.res.status === 'found' ? outcome.res.customerId : undefined;
+      return outcome.res.status === 'found'
+        ? { customerId: outcome.res.customerId, epoch: outcome.postFillSeq }
+        : undefined;
     }
     const lookupSeq = state.seq;
     state.pendingLookups++;
@@ -1142,7 +1154,9 @@ function createAiUsageBridge(
     ) {
       return reResolveAfterInvalidation();
     }
-    return outcome.res.status === 'found' ? outcome.res.customerId : undefined;
+    return outcome.res.status === 'found'
+      ? { customerId: outcome.res.customerId, epoch: outcome.postFillSeq }
+      : undefined;
   };
 
   // Cross-process staleness check: another process may create or replace a
@@ -1348,7 +1362,7 @@ function createAiUsageBridge(
     if (cached === null) return;
     let customerId = cached;
     if (customerId === undefined) {
-      customerId = await coalescedLookupCustomerId(
+      const lookedUp = await coalescedLookupCustomerId(
         db,
         state,
         cacheKey,
@@ -1356,7 +1370,31 @@ function createAiUsageBridge(
         ownerId,
         livemode,
       );
-      if (!customerId) return;
+      if (!lookedUp) return;
+      // Re-check epoch synchronously immediately before dispatch so an invalidation
+      // or change check completing across the async return boundary never meters an
+      // obsolete customer id.
+      if (versionOf(state, cacheKey) > lookedUp.epoch) {
+        const freshCached = getCachedCustomerId(state, cacheKey, Date.now());
+        if (freshCached === null) return;
+        if (freshCached !== undefined) {
+          customerId = freshCached;
+        } else {
+          const reResolved = await coalescedLookupCustomerId(
+            db,
+            state,
+            cacheKey,
+            tenantId,
+            ownerId,
+            livemode,
+            false,
+          );
+          if (!reResolved) return;
+          customerId = reResolved.customerId;
+        }
+      } else {
+        customerId = lookedUp.customerId;
+      }
     }
     const send = (customer: string) =>
       recordUsage({
@@ -1376,16 +1414,29 @@ function createAiUsageBridge(
     }
     // The provider no longer has the cached customer: another process may
     // have replaced it. Drop the entry, read the row again, and retry once.
-    const retryVersion = bumpKey(state, cacheKey);
+    let retryVersion = bumpKey(state, cacheKey);
     state.positiveCache.delete(cacheKey);
     state.negativeCache.delete(cacheKey);
     state.inFlightLookups.delete(cacheKey);
     let retried = false;
     state.pendingLookups++;
     try {
-      const freshRes = await lookupCustomerId(db, tenantId, ownerId, livemode).catch(
+      let freshRes = await lookupCustomerId(db, tenantId, ownerId, livemode).catch(
         () => ({ status: 'malformed' }) as const,
       );
+      if (freshRes.status === 'found' && versionOf(state, cacheKey) > retryVersion) {
+        retryVersion = versionOf(state, cacheKey);
+        const cachedAfter = getCachedCustomerId(state, cacheKey, Date.now());
+        if (typeof cachedAfter === 'string') {
+          freshRes = { status: 'found', customerId: cachedAfter };
+        } else if (cachedAfter === null) {
+          freshRes = { status: 'missing' };
+        } else {
+          freshRes = await lookupCustomerId(db, tenantId, ownerId, livemode).catch(
+            () => ({ status: 'malformed' }) as const,
+          );
+        }
+      }
       const fresh = freshRes.status === 'found' ? freshRes.customerId : undefined;
       retried = Boolean(fresh && fresh !== customerId);
       if (fresh && fresh !== customerId) {
@@ -1421,7 +1472,7 @@ function createAiUsageBridge(
     const livemode = await provider.resolveLivemode();
     const cacheKey = cacheKeyOf(tenantId, ownerId, livemode);
     const state = getDbState(db);
-    const resubmitVersion = bumpKey(state, cacheKey);
+    let resubmitVersion = bumpKey(state, cacheKey);
     state.positiveCache.delete(cacheKey);
     state.negativeCache.delete(cacheKey);
     state.inFlightLookups.delete(cacheKey);
@@ -1430,7 +1481,18 @@ function createAiUsageBridge(
     }
     state.pendingLookups++;
     try {
-      const currentRes = await lookupCustomerId(db, tenantId, ownerId, livemode);
+      let currentRes = await lookupCustomerId(db, tenantId, ownerId, livemode);
+      if (currentRes.status === 'found' && versionOf(state, cacheKey) > resubmitVersion) {
+        resubmitVersion = versionOf(state, cacheKey);
+        const cachedAfter = getCachedCustomerId(state, cacheKey, Date.now());
+        if (typeof cachedAfter === 'string') {
+          currentRes = { status: 'found', customerId: cachedAfter };
+        } else if (cachedAfter === null) {
+          currentRes = { status: 'missing' };
+        } else {
+          currentRes = await lookupCustomerId(db, tenantId, ownerId, livemode);
+        }
+      }
       if (currentRes.status !== 'found') return skipped;
       const current = currentRes.customerId;
       const rejected = resubmitOptions.rejectedCustomerId ?? null;

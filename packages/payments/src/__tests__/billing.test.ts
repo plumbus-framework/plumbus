@@ -2682,83 +2682,96 @@ describe('usage and purchases', () => {
           49,
         );
 
-        // 13b. Leader re-resolves when a change check completes between cache fill and leader resume
-        const envLead = billingEnv();
-        const hookLead = envLead.payments.billing.aiUsageBridge({
-          meter: 'aiTokens',
-          value: 'tokens',
-          customerRevalidateMs: 5_000,
-        });
-        const leadClock = vi.spyOn(Date, 'now').mockReturnValue(98_000_000);
-        try {
-          let releaseLeadLookup!: (rows: unknown[]) => void;
-          let leadLookupStarted!: () => void;
-          let releaseChangeCheck!: (rows: unknown[]) => void;
-          let changeCheckStarted!: () => void;
-          let targetLookups = 0;
-          const leadDb = {
-            async execute(query: unknown) {
-              const text = sqlTextOf(query);
-              if (text.includes('updated_at >')) {
-                changeCheckStarted();
-                return new Promise<unknown[]>((r) => {
-                  releaseChangeCheck = r;
-                });
-              }
-              const chunks = (query as { queryChunks?: unknown[] } | null)?.queryChunks ?? [];
-              if (chunks.includes('tenant-lead-seed')) {
-                return [{ provider_customer_id: 'cus_lead_seed' }];
-              }
-              targetLookups++;
-              if (targetLookups === 1) {
-                leadLookupStarted();
-                return new Promise<unknown[]>((r) => {
-                  releaseLeadLookup = r;
-                });
-              }
-              return [{ provider_customer_id: 'cus_lead_new' }];
-            },
-          };
-          await hookLead(makeRecord('lead-seed', 'tenant-lead-seed'), undefined, leadDb);
-          const ls = new Promise<void>((r) => {
-            leadLookupStarted = r;
+        // 13b. Leader re-resolves when a change check completes between cache fill and dispatch
+        //      (both 1-microtask and 5-microtask gaps, covering Astra R7 #1, Opus R8 #1, and Astra R8 #1)
+        for (const delayTicks of [1, 5]) {
+          const envLead = billingEnv();
+          const hookLead = envLead.payments.billing.aiUsageBridge({
+            meter: 'aiTokens',
+            value: 'tokens',
+            customerRevalidateMs: 5_000,
           });
-          const leadCall = hookLead(makeRecord('lead-1', 'tenant-lead'), undefined, leadDb);
-          await ls;
+          const leadClock = vi.spyOn(Date, 'now').mockReturnValue(98_000_000);
+          try {
+            let releaseLeadLookup!: (rows: unknown[]) => void;
+            let leadLookupStarted!: () => void;
+            let releaseChangeCheck!: (rows: unknown[]) => void;
+            let changeCheckStarted!: () => void;
+            let targetLookups = 0;
+            const leadDb = {
+              async execute(query: unknown) {
+                const text = sqlTextOf(query);
+                if (text.includes('updated_at >')) {
+                  changeCheckStarted();
+                  return new Promise<unknown[]>((r) => {
+                    releaseChangeCheck = r;
+                  });
+                }
+                const chunks = (query as { queryChunks?: unknown[] } | null)?.queryChunks ?? [];
+                if (chunks.includes('tenant-lead-seed')) {
+                  return [{ provider_customer_id: 'cus_lead_seed' }];
+                }
+                targetLookups++;
+                if (targetLookups === 1) {
+                  leadLookupStarted();
+                  return new Promise<unknown[]>((r) => {
+                    releaseLeadLookup = r;
+                  });
+                }
+                return [{ provider_customer_id: 'cus_lead_new' }];
+              },
+            };
+            await hookLead(makeRecord('lead-seed', 'tenant-lead-seed'), undefined, leadDb);
+            const ls = new Promise<void>((r) => {
+              leadLookupStarted = r;
+            });
+            const leadCall = hookLead(
+              makeRecord(`lead-${delayTicks}`, 'tenant-lead'),
+              undefined,
+              leadDb,
+            );
+            await ls;
 
-          // Trigger a change check while leadCall's lookup is in flight
-          const cs = new Promise<void>((r) => {
-            changeCheckStarted = r;
-          });
-          leadClock.mockReturnValue(98_000_000 + 5_000);
-          const checkCaller = hookLead(
-            makeRecord('lead-seed-2', 'tenant-lead-seed'),
-            undefined,
-            leadDb,
-          );
-          await cs;
+            // Trigger a change check while leadCall's lookup is in flight
+            const cs = new Promise<void>((r) => {
+              changeCheckStarted = r;
+            });
+            leadClock.mockReturnValue(98_000_000 + 5_000);
+            const checkCaller = hookLead(
+              makeRecord('lead-seed-2', 'tenant-lead-seed'),
+              undefined,
+              leadDb,
+            );
+            await cs;
 
-          // Resolve leader's DB query AND change check in the same tick so change check runs
-          // right after leader's `.then()` cache fill before leader's `await promise` resumes.
-          releaseLeadLookup([{ provider_customer_id: 'cus_lead_old' }]);
-          releaseChangeCheck([
-            {
-              tenant_id: 'tenant-lead',
-              owner_id: 'tenant-lead',
-              livemode: false,
-              provider_customer_id: 'cus_lead_new',
-            },
-          ]);
-          await Promise.all([leadCall, checkCaller]);
+            // Release leader lookup first, then wait `delayTicks` microtasks before completing
+            // the change check so it lands after cache fill (1 tick) and across the async return
+            // boundary (5 ticks).
+            releaseLeadLookup([{ provider_customer_id: 'cus_lead_old' }]);
+            for (let t = 0; t < delayTicks; t++) {
+              await Promise.resolve();
+            }
+            releaseChangeCheck([
+              {
+                tenant_id: 'tenant-lead',
+                owner_id: 'tenant-lead',
+                livemode: false,
+                provider_customer_id: 'cus_lead_new',
+              },
+            ]);
+            await Promise.all([leadCall, checkCaller]);
 
-          expect(envLead.fake.usage.some((u) => u.customerId === 'cus_lead_old')).toBe(false);
-          expect(
-            envLead.fake.usage.some(
-              (u) => u.customerId === 'cus_lead_new' && u.identifier === 'plumbus-ai:lead-1',
-            ),
-          ).toBe(true);
-        } finally {
-          leadClock.mockRestore();
+            expect(envLead.fake.usage.some((u) => u.customerId === 'cus_lead_old')).toBe(false);
+            expect(
+              envLead.fake.usage.some(
+                (u) =>
+                  u.customerId === 'cus_lead_new' &&
+                  u.identifier === `plumbus-ai:lead-${delayTicks}`,
+              ),
+            ).toBe(true);
+          } finally {
+            leadClock.mockRestore();
+          }
         }
 
         // 13c. Pending resubmit keeps revalidation eligible so unrelated call does not reset checkedAt
@@ -2833,6 +2846,164 @@ describe('usage and purchases', () => {
         } finally {
           resubSpy.mockRestore();
           resubClock.mockRestore();
+        }
+
+        // 13d. Resubmit re-resolves invalidated lookup BEFORE dispatching recordUsage (Astra R8 #2)
+        {
+          const envResubInv = billingEnv();
+          const hookResubInv = envResubInv.payments.billing.aiUsageBridge({
+            meter: 'aiTokens',
+            value: 'tokens',
+            customerRevalidateMs: 5_000,
+          });
+          const invClock = vi.spyOn(Date, 'now').mockReturnValue(101_000_000);
+          try {
+            let releaseLookup!: (rows: unknown[]) => void;
+            let lookupStarted!: () => void;
+            let lookups = 0;
+            const invDb = {
+              async execute(query: unknown) {
+                const text = sqlTextOf(query);
+                if (text.includes('updated_at >')) {
+                  return [
+                    {
+                      tenant_id: 'tenant-resub-inv',
+                      owner_id: 'tenant-resub-inv',
+                      livemode: false,
+                      provider_customer_id: 'cus_resub_inv_new',
+                    },
+                  ];
+                }
+                const chunks = (query as { queryChunks?: unknown[] } | null)?.queryChunks ?? [];
+                if (chunks.includes('tenant-resub-other')) return [];
+                lookups++;
+                if (lookups === 1) {
+                  lookupStarted();
+                  return new Promise<unknown[]>((r) => {
+                    releaseLookup = r;
+                  });
+                }
+                return [{ provider_customer_id: 'cus_resub_inv_new' }];
+              },
+            };
+            const gate = new Promise<void>((r) => {
+              lookupStarted = r;
+            });
+            const call = hookResubInv.resubmit(
+              makeRecord('resub-inv-1', 'tenant-resub-inv'),
+              invDb,
+            );
+            await gate;
+
+            invClock.mockReturnValue(101_000_000 + 6_000);
+            await hookResubInv(
+              makeRecord('resub-inv-other', 'tenant-resub-other'),
+              undefined,
+              invDb,
+            );
+
+            releaseLookup([{ provider_customer_id: 'cus_resub_inv_old' }]);
+            const out = await call;
+            expect(out.customerId).toBe('cus_resub_inv_new');
+            expect(envResubInv.fake.usage.some((u) => u.customerId === 'cus_resub_inv_old')).toBe(
+              false,
+            );
+            expect(
+              envResubInv.fake.usage.some(
+                (u) =>
+                  u.customerId === 'cus_resub_inv_new' &&
+                  u.identifier === 'plumbus-ai-resubmit:cus_resub_inv_new:resub-inv-1',
+              ),
+            ).toBe(true);
+          } finally {
+            invClock.mockRestore();
+          }
+        }
+
+        // 13e. Pending provider-error retry keeps revalidation eligible AND re-resolves before
+        //      dispatching send() (Astra R8 #2 & Opus R8 #2)
+        {
+          const envErr = billingEnv();
+          const hookErr = envErr.payments.billing.aiUsageBridge({
+            meter: 'aiTokens',
+            value: 'tokens',
+            customerRevalidateMs: 5_000,
+          });
+          const errClock = vi.spyOn(Date, 'now').mockReturnValue(102_000_000);
+          const rawErrRecord = envErr.fake.recordUsage;
+          if (!rawErrRecord) throw new Error('fake provider missing recordUsage');
+          const origErrRecord = rawErrRecord.bind(envErr.fake);
+          let failMissingOnce = true;
+          const errSpy = vi.spyOn(envErr.fake, 'recordUsage').mockImplementation(async (input) => {
+            if (failMissingOnce && input.customerId === 'cus_missing_initial') {
+              failMissingOnce = false;
+              throw new PlumbusError(ErrorCode.Conflict, 'No such customer', {
+                reason: 'payments_provider_customer_missing',
+              });
+            }
+            return origErrRecord(input);
+          });
+          try {
+            let releaseRetryLookup!: (rows: unknown[]) => void;
+            let retryLookupStarted!: () => void;
+            let errLookups = 0;
+            const errDb = {
+              async execute(query: unknown) {
+                const text = sqlTextOf(query);
+                if (text.includes('updated_at >')) {
+                  return [
+                    {
+                      tenant_id: 'tenant-err-retry',
+                      owner_id: 'tenant-err-retry',
+                      livemode: false,
+                      provider_customer_id: 'cus_err_newest',
+                    },
+                  ];
+                }
+                const chunks = (query as { queryChunks?: unknown[] } | null)?.queryChunks ?? [];
+                if (chunks.includes('tenant-err-other')) return [];
+                errLookups++;
+                if (errLookups === 1) {
+                  return [{ provider_customer_id: 'cus_missing_initial' }];
+                }
+                if (errLookups === 2) {
+                  retryLookupStarted();
+                  return new Promise<unknown[]>((r) => {
+                    releaseRetryLookup = r;
+                  });
+                }
+                return [{ provider_customer_id: 'cus_err_newest' }];
+              },
+            };
+            const rls = new Promise<void>((r) => {
+              retryLookupStarted = r;
+            });
+            const errCall = hookErr(
+              makeRecord('err-retry-1', 'tenant-err-retry'),
+              undefined,
+              errDb,
+            );
+            await rls;
+
+            // Unrelated call after revalidateMs runs change check because pendingLookups > 0
+            errClock.mockReturnValue(102_000_000 + 6_000);
+            await hookErr(makeRecord('err-other', 'tenant-err-other'), undefined, errDb);
+
+            // Release stale retry lookup -> must re-resolve to cus_err_newest BEFORE send()
+            releaseRetryLookup([{ provider_customer_id: 'cus_err_stale' }]);
+            await errCall;
+
+            expect(envErr.fake.usage.some((u) => u.customerId === 'cus_err_stale')).toBe(false);
+            expect(
+              envErr.fake.usage.some(
+                (u) =>
+                  u.customerId === 'cus_err_newest' && u.identifier === 'plumbus-ai:err-retry-1',
+              ),
+            ).toBe(true);
+          } finally {
+            errSpy.mockRestore();
+            errClock.mockRestore();
+          }
         }
       }
     });
