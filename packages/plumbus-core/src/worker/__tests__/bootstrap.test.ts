@@ -22,6 +22,7 @@ const mockFlowEngine = {
   start: vi.fn(async () => ({})),
   runNext: vi.fn(async () => ({ status: 'completed' })),
   claimNext: vi.fn(async () => []),
+  claimExecution: vi.fn(async () => undefined),
   releaseClaim: vi.fn(),
   abandonActiveSteps: vi.fn((): string[] => []),
   pauseClaims: vi.fn(),

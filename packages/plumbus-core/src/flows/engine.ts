@@ -479,13 +479,6 @@ export function createFlowEngine(config: FlowEngineConfig) {
       return [];
     }
     for (const row of rows) {
-      if (row.leaseToken) {
-        claims.set(row.id, row.leaseToken);
-        const cacheable = toCacheableFlowExecutionRow(row);
-        if (cacheable) {
-          claimedRows.set(row.id, { token: row.leaseToken, row: cacheable });
-        }
-      }
       if (audit) {
         const wasExpired = row.status === FlowStatus.Running;
         if (wasExpired) {
@@ -503,6 +496,17 @@ export function createFlowEngine(config: FlowEngineConfig) {
           workerId,
           step: row.currentStep,
         });
+      }
+    }
+    // Populate local claim maps only after all audit awaits succeed so a
+    // rejected audit never leaks unreturned claims into local state.
+    for (const row of rows) {
+      if (row.leaseToken) {
+        claims.set(row.id, row.leaseToken);
+        const cacheable = toCacheableFlowExecutionRow(row);
+        if (cacheable) {
+          claimedRows.set(row.id, { token: row.leaseToken, row: cacheable });
+        }
       }
     }
 
@@ -539,13 +543,6 @@ export function createFlowEngine(config: FlowEngineConfig) {
       if (row) await releaseUnstartedClaim(row.id, row.leaseToken ?? undefined);
       return undefined;
     }
-    if (row?.leaseToken) {
-      claims.set(row.id, row.leaseToken);
-      const cacheable = toCacheableFlowExecutionRow(row);
-      if (cacheable) {
-        claimedRows.set(row.id, { token: row.leaseToken, row: cacheable });
-      }
-    }
     if (row && audit) {
       await audit.record('flow.lease.claimed', {
         executionId: row.id,
@@ -554,6 +551,13 @@ export function createFlowEngine(config: FlowEngineConfig) {
         step: row.currentStep,
         source: 'claimExecution',
       });
+    }
+    if (row?.leaseToken) {
+      claims.set(row.id, row.leaseToken);
+      const cacheable = toCacheableFlowExecutionRow(row);
+      if (cacheable) {
+        claimedRows.set(row.id, { token: row.leaseToken, row: cacheable });
+      }
     }
     return row;
   }
@@ -1083,9 +1087,34 @@ export function createFlowEngine(config: FlowEngineConfig) {
       const history = Array.isArray(row.stepHistory) ? (row.stepHistory as StepHistoryEntry[]) : [];
       const newHistoryEntries: StepHistoryEntry[] = [historyEntry];
       history.push(historyEntry);
+      const stepHistoryUpdate = buildStepHistoryUpdate(history, newHistoryEntries, useSqlJsonb);
+
+      if (audit) {
+        await audit.record(`flow.step.${result.status}.${currentStepName}`, {
+          executionId,
+          flowName: row.flowName,
+          step: currentStepName,
+          status: result.status,
+          error: result.error,
+        });
+      }
+
+      // Handle failure BEFORE serializing/updating state so a failing step that
+      // left unserializable values (e.g. BigInt) in ctx.state still enters retry
+      // handling cleanly instead of throwing during state serialization.
+      if (result.status === StepStatus.Failed) {
+        return handleStepFailure(
+          executionId,
+          row,
+          flow,
+          stepHistoryUpdate,
+          result.error,
+          result.permanent,
+        );
+      }
+
       const stateMutated = useSqlJsonb ? safeJsonSnapshot(row.state) !== stateBeforeJson : false;
       const nextState = mergeExecutionState(row.state, result.data);
-      const stepHistoryUpdate = buildStepHistoryUpdate(history, newHistoryEntries, useSqlJsonb);
       const { update: stateUpdate, fullRewrite: stateFullRewrite } = buildStateUpdate(
         row.state,
         result.data,
@@ -1127,28 +1156,6 @@ export function createFlowEngine(config: FlowEngineConfig) {
           });
         }
       };
-
-      if (audit) {
-        await audit.record(`flow.step.${result.status}.${currentStepName}`, {
-          executionId,
-          flowName: row.flowName,
-          step: currentStepName,
-          status: result.status,
-          error: result.error,
-        });
-      }
-
-      // Handle result
-      if (result.status === StepStatus.Failed) {
-        return handleStepFailure(
-          executionId,
-          row,
-          flow,
-          stepHistoryUpdate,
-          result.error,
-          result.permanent,
-        );
-      }
 
       // Wait step — pause the flow
       if (result.waitEvent) {
@@ -1265,6 +1272,22 @@ export function createFlowEngine(config: FlowEngineConfig) {
           newHistoryEntries,
           useSqlJsonb,
         );
+        const anyFailed = branchResults.some(
+          (r) =>
+            r.status === 'rejected' ||
+            (r.status === 'fulfilled' && r.value.branchResult.status === StepStatus.Failed),
+        );
+
+        if (anyFailed) {
+          return handleStepFailure(
+            executionId,
+            row,
+            flow,
+            parallelHistoryUpdate,
+            'One or more parallel branches failed',
+          );
+        }
+
         const parallelStateMutated = useSqlJsonb
           ? safeJsonSnapshot(row.state) !== stateBeforeJson
           : false;
@@ -1285,22 +1308,6 @@ export function createFlowEngine(config: FlowEngineConfig) {
                 restorePersistedState(stateBeforeJson, row.state),
               )
           : parallelState;
-
-        const anyFailed = branchResults.some(
-          (r) =>
-            r.status === 'rejected' ||
-            (r.status === 'fulfilled' && r.value.branchResult.status === StepStatus.Failed),
-        );
-
-        if (anyFailed) {
-          return handleStepFailure(
-            executionId,
-            row,
-            flow,
-            parallelHistoryUpdate,
-            'One or more parallel branches failed',
-          );
-        }
 
         const nextStep = stepIndex.nextStepByName.get(currentStepName);
         if (!nextStep) {

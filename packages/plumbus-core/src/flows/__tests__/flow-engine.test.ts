@@ -1977,4 +1977,145 @@ describe('FlowEngine — step drain caching, JSONB append, and step indexing', (
     expect(observed.step3At).toBe('2026-01-01T00:00:00.000Z');
     expect(observed.step3HasExtra).toBe(false);
   });
+
+  it('does not retain local claims when audit.record throws in claimNext or claimExecution', async () => {
+    const registry = new FlowRegistry();
+    registry.register(makeTestFlow());
+    const db = mockDb();
+
+    let auditCalls = 0;
+    const audit = {
+      record: vi.fn(async () => {
+        auditCalls += 1;
+        if (auditCalls === 2) {
+          throw new Error('audit sink down');
+        }
+      }),
+    };
+
+    const engine = createFlowEngine({
+      db,
+      registry,
+      audit: audit as never,
+      stepDeps: makeStepDeps(),
+    });
+
+    db._state.executeResult = [
+      {
+        id: 'row-a',
+        flowName: 'order-processing',
+        status: FlowStatus.Created,
+        leaseToken: 'tok-a',
+      },
+      {
+        id: 'row-b',
+        flowName: 'order-processing',
+        status: FlowStatus.Created,
+        leaseToken: 'tok-b',
+      },
+      {
+        id: 'row-c',
+        flowName: 'order-processing',
+        status: FlowStatus.Created,
+        leaseToken: 'tok-c',
+      },
+    ];
+    await expect(engine.claimNext(3)).rejects.toThrow('audit sink down');
+    expect(await engine.releaseUnstartedClaims()).toEqual([]);
+
+    // Also verify claimExecution leaves no leaked local claim when audit rejects
+    audit.record.mockRejectedValueOnce(new Error('claimExecution audit fail'));
+    db._state.executeResult = [
+      {
+        id: 'row-q',
+        flowName: 'order-processing',
+        status: FlowStatus.Created,
+        leaseToken: 'tok-q',
+      },
+    ];
+    await expect(engine.claimExecution('row-q')).rejects.toThrow('claimExecution audit fail');
+    expect(await engine.releaseUnstartedClaims()).toEqual([]);
+  });
+
+  it('restores JSON-normalized pre-step state after parallel steps and preserves retries when a failing step writes BigInt into ctx.state', async () => {
+    const dialect = new PgDialect();
+    const registry = new FlowRegistry();
+    registry.register(
+      defineFlow({
+        name: 'parallel-restore-flow',
+        domain: 'orders',
+        input: z.object({}),
+        steps: [
+          { name: 'seed', type: FlowStepType.Capability },
+          { name: 'fanout', type: FlowStepType.Parallel, branches: ['branchA', 'branchB'] },
+          { name: 'branchA', type: FlowStepType.Capability },
+          { name: 'branchB', type: FlowStepType.Capability },
+          { name: 'after', type: FlowStepType.Capability },
+        ],
+      }),
+    );
+    registry.register(
+      defineFlow({
+        name: 'retry-bigint-flow',
+        domain: 'orders',
+        input: z.object({}),
+        retry: { attempts: 2, backoff: 'fixed' },
+        steps: [{ name: 'flaky', type: FlowStepType.Capability }],
+      }),
+    );
+
+    const db = mockDb();
+    db.dialect = dialect;
+    db.session = {};
+
+    const observed: Record<string, unknown> = {};
+    const engine = createFlowEngine({
+      db,
+      registry,
+      stepDeps: {
+        executeCapability: vi.fn(async (name: string, stepCtx: any) => {
+          if (name === 'seed') {
+            return { success: true, data: { at: '2026-01-01T00:00:00.000Z' } };
+          }
+          if (name === 'branchA') {
+            // Mutate ctx.state in a JSON-equivalent way inside a parallel branch
+            stepCtx.state.at = new Date('2026-01-01T00:00:00.000Z');
+            return { success: true, data: { a: 1 } };
+          }
+          if (name === 'branchB') {
+            return { success: true, data: { b: 2 } };
+          }
+          if (name === 'after') {
+            observed.afterAtType = typeof stepCtx.state?.at;
+            observed.afterAt = stepCtx.state?.at;
+            return { success: true, data: { done: true } };
+          }
+          if (name === 'flaky') {
+            stepCtx.state = { big: 123n };
+            return { success: false, error: 'transient' };
+          }
+          return { success: true };
+        }),
+        evaluateCondition: vi.fn(() => true),
+      },
+    });
+
+    const pExec = await engine.start('parallel-restore-flow', {}, makeAuth());
+    const [pClaim] = await engine.claimNext(1);
+    const pToken = pClaim?.leaseToken ?? undefined;
+    await engine.runNext(pExec.id, makeCtx(), pToken);
+    await engine.runNext(pExec.id, makeCtx(), pToken);
+    await engine.runNext(pExec.id, makeCtx(), pToken);
+    expect(observed.afterAtType).toBe('string');
+    expect(observed.afterAt).toBe('2026-01-01T00:00:00.000Z');
+
+    const rExec = await engine.start('retry-bigint-flow', {}, makeAuth());
+    const [rClaim] = await engine.claimNext(1);
+    const rToken = rClaim?.leaseToken ?? undefined;
+    db._state.executeResult = [{ now: new Date() }];
+    const retryRes = await engine.runNext(rExec.id, makeCtx(), rToken);
+    expect(retryRes.status).toBe(FlowStatus.Waiting);
+    expect(db._rows.get(rExec.id)?.retryCount).toBe(1);
+    expect(db._rows.get(rExec.id)?.lastError).toBe('transient');
+  });
 });

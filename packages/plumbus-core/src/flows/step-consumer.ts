@@ -70,10 +70,10 @@ export function createFlowStepConsumer(config: FlowStepConsumerConfig): {
         return;
       }
 
-      const baseCtx = buildContext();
       let stepsRun = 0;
       const started = Date.now();
       try {
+        const baseCtx = buildContext();
         while (stepsRun < maxSteps) {
           const result = await engine.runNext(
             executionId,

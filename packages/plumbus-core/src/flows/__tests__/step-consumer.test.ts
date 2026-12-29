@@ -90,6 +90,50 @@ describe('createFlowStepConsumer', () => {
     expect(releaseClaim).toHaveBeenCalledWith(executionId, 'tok-cap');
   });
 
+  it('releases the local claim when buildContext() throws after claimExecution succeeds', async () => {
+    const executionId = 'exec-ctx-throw';
+    const releaseClaim = vi.fn();
+    const markFailedFromRunner = vi.fn();
+    const engine = {
+      claimExecution: vi.fn().mockResolvedValue({
+        id: executionId,
+        flowName: 'f',
+        status: 'running',
+        leaseToken: 'tok-ctx-err',
+      }),
+      runNext: vi.fn(),
+      markFailedFromRunner,
+      releaseClaim,
+    } as never;
+
+    let handler: ((envelope: { eventType: string }) => Promise<void>) | undefined;
+    const queue = {
+      publish: vi.fn(),
+      subscribe: vi.fn((h: typeof handler) => {
+        handler = h;
+        return () => {};
+      }),
+      close: vi.fn(),
+    } as never;
+
+    const consumer = createFlowStepConsumer({
+      flowsQueue: queue,
+      engine,
+      buildContext: () => {
+        throw new Error('context build failed');
+      },
+    });
+    consumer.start();
+    await handler?.({ eventType: flowStepEventType(executionId) });
+
+    expect(markFailedFromRunner).toHaveBeenCalledWith(
+      executionId,
+      expect.any(Error),
+      'tok-ctx-err',
+    );
+    expect(releaseClaim).toHaveBeenCalledWith(executionId, 'tok-ctx-err');
+  });
+
   it('does not runNext when claimExecution returns undefined', async () => {
     const executionId = 'exec-locked';
     const claimExecution = vi.fn().mockResolvedValue(undefined);
