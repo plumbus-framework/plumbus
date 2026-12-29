@@ -99,6 +99,7 @@ export interface RedisClient {
     options?: { limit?: number },
   ): Promise<string[]>;
   zrem?(key: string, member: string): Promise<number>;
+  zcard?(key: string): Promise<number>;
   ping?(): Promise<string>;
   eval?(script: string, options: { keys: string[]; arguments: string[] }): Promise<unknown>;
   quit(): Promise<unknown>;
@@ -139,73 +140,303 @@ function unwrapEnvelope(raw: string): string {
   return raw;
 }
 
-// All transitions validate types before writing. Redis scripts are atomic, but
-// do not roll back earlier writes if a later command fails.
-const listCheck = `
-for _, key in ipairs(KEYS) do
+// All transitions validate key types before writing. Redis scripts are atomic,
+// but do not roll back earlier writes if a later command fails.
+const typeCheckHelper = `
+local function assertKeyType(key, expected)
   local kind = redis.call('TYPE', key).ok
-  if kind ~= 'none' and kind ~= 'list' then
-    return redis.error_reply('Queue key must be a list')
+  if kind ~= 'none' and kind ~= expected then
+    return redis.error_reply('Queue key must be a ' .. expected)
   end
+  return nil
 end
 `;
 export const RedisQueueScripts = {
-  claim: `${listCheck}
+  claim: `${typeCheckHelper}
+if #KEYS == 2 then
+  local err = assertKeyType(KEYS[1], 'list') or assertKeyType(KEYS[2], 'list')
+  if err then return err end
+  local raw = redis.call('LINDEX', KEYS[1], -1)
+  if not raw then return nil end
+  local clock = redis.call('TIME')
+  local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+  local wrapped = cjson.encode({ envelope = raw, dequeuedAt = now, deliveryId = ARGV[2] })
+  redis.call('LPUSH', KEYS[2], wrapped)
+  redis.call('RPOP', KEYS[1])
+  return wrapped
+end
+local err = assertKeyType(KEYS[1], 'list')
+  or assertKeyType(KEYS[2], 'hash')
+  or assertKeyType(KEYS[3], 'zset')
+if err then return err end
 local raw = redis.call('LINDEX', KEYS[1], -1)
 if not raw then return nil end
+local deliveryId = ARGV[2]
+if not deliveryId or deliveryId == '' then
+  return redis.error_reply('deliveryId is required')
+end
 local clock = redis.call('TIME')
 local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
-local wrapped = cjson.encode({ envelope = raw, dequeuedAt = now, deliveryId = ARGV[2] })
-redis.call('LPUSH', KEYS[2], wrapped)
+redis.call('HSET', KEYS[2], deliveryId, raw)
+redis.call('ZADD', KEYS[3], now, deliveryId)
 redis.call('RPOP', KEYS[1])
-return wrapped
+return raw
 `,
-  transfer: `${listCheck}
-for _, entry in ipairs(redis.call('LRANGE', KEYS[1], 0, -1)) do
-  if entry == ARGV[1] then
-    redis.call('LPUSH', KEYS[2], ARGV[2])
-    redis.call('LREM', KEYS[1], 1, ARGV[1])
+  ack: `${typeCheckHelper}
+local err = assertKeyType(KEYS[1], 'hash') or assertKeyType(KEYS[2], 'zset')
+if not err and KEYS[3] then err = assertKeyType(KEYS[3], 'list') end
+if err then return err end
+local deliveryId = ARGV[1]
+if deliveryId and deliveryId ~= '' then
+  local removedData = redis.call('HDEL', KEYS[1], deliveryId)
+  local removedExp = redis.call('ZREM', KEYS[2], deliveryId)
+  if removedData > 0 or removedExp > 0 then
     return 1
+  end
+end
+if KEYS[3] and redis.call('LLEN', KEYS[3]) > 0 then
+  local legacyTarget = ARGV[2]
+  if legacyTarget and legacyTarget ~= '' then
+    if redis.call('LREM', KEYS[3], 1, legacyTarget) > 0 then
+      return 1
+    end
+  end
+  if deliveryId and deliveryId ~= '' then
+    local entries = redis.call('LRANGE', KEYS[3], 0, -1)
+    for _, entry in ipairs(entries) do
+      local ok, decoded = pcall(cjson.decode, entry)
+      if ok and type(decoded) == 'table' and decoded.deliveryId == deliveryId then
+        redis.call('LREM', KEYS[3], 1, entry)
+        return 1
+      end
+    end
   end
 end
 return 0
 `,
-  reclaim: `${listCheck}
-local clock = redis.call('TIME')
-local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
-local timeout = tonumber(ARGV[1])
-local entries = redis.call('LRANGE', KEYS[1], 0, -1)
-local kept = {}
-local moved = 0
-for _, entry in ipairs(entries) do
-  local ok, decoded = pcall(cjson.decode, entry)
-  local wrapped = ok and type(decoded) == 'table' and type(decoded.envelope) == 'string'
-  local dequeuedAt = wrapped and tonumber(decoded.dequeuedAt) or 0
-  if not dequeuedAt or dequeuedAt == 0 or now - dequeuedAt >= timeout then
-    redis.call('LPUSH', KEYS[2], wrapped and decoded.envelope or entry)
-    moved = moved + 1
-  else
-    kept[#kept + 1] = entry
+  nack: `${typeCheckHelper}
+local err = assertKeyType(KEYS[1], 'hash')
+  or assertKeyType(KEYS[2], 'zset')
+  or assertKeyType(KEYS[3], 'list')
+if not err and KEYS[4] then err = assertKeyType(KEYS[4], 'list') end
+if err then return err end
+local deliveryId = ARGV[1]
+if deliveryId and deliveryId ~= '' then
+  local raw = redis.call('HGET', KEYS[1], deliveryId)
+  if raw then
+    redis.call('LPUSH', KEYS[3], raw)
+    redis.call('HDEL', KEYS[1], deliveryId)
+    redis.call('ZREM', KEYS[2], deliveryId)
+    return 1
   end
 end
-if moved > 0 then
-  redis.call('DEL', KEYS[1])
-  for i = 1, #kept, 500 do
-    local last = math.min(i + 499, #kept)
-    redis.call('RPUSH', KEYS[1], unpack(kept, i, last))
+if KEYS[4] and redis.call('LLEN', KEYS[4]) > 0 then
+  local legacyTarget = ARGV[2]
+  local entries = redis.call('LRANGE', KEYS[4], 0, -1)
+  for _, entry in ipairs(entries) do
+    local matched = legacyTarget and legacyTarget ~= '' and entry == legacyTarget
+    local ok = false
+    local decoded = nil
+    if not matched and deliveryId and deliveryId ~= '' then
+      ok, decoded = pcall(cjson.decode, entry)
+      if ok and type(decoded) == 'table' and decoded.deliveryId == deliveryId then
+        matched = true
+      end
+    end
+    if matched then
+      if not ok then
+        ok, decoded = pcall(cjson.decode, entry)
+      end
+      local payload = entry
+      if ok and type(decoded) == 'table' and type(decoded.envelope) == 'string' then
+        payload = decoded.envelope
+      end
+      redis.call('LPUSH', KEYS[3], payload)
+      redis.call('LREM', KEYS[4], 1, entry)
+      return 1
+    end
   end
+end
+return 0
+`,
+  transfer: `${typeCheckHelper}
+if #KEYS == 2 then
+  local err = assertKeyType(KEYS[1], 'list') or assertKeyType(KEYS[2], 'list')
+  if err then return err end
+  for _, entry in ipairs(redis.call('LRANGE', KEYS[1], 0, -1)) do
+    if entry == ARGV[1] then
+      redis.call('LPUSH', KEYS[2], ARGV[2])
+      redis.call('LREM', KEYS[1], 1, ARGV[1])
+      return 1
+    end
+  end
+  return 0
+end
+local err = assertKeyType(KEYS[1], 'hash')
+  or assertKeyType(KEYS[2], 'zset')
+  or assertKeyType(KEYS[3], 'list')
+if not err and KEYS[4] then err = assertKeyType(KEYS[4], 'list') end
+if err then return err end
+local deliveryId = ARGV[1]
+if deliveryId and deliveryId ~= '' and redis.call('HEXISTS', KEYS[1], deliveryId) == 1 then
+  redis.call('LPUSH', KEYS[3], ARGV[2])
+  redis.call('HDEL', KEYS[1], deliveryId)
+  redis.call('ZREM', KEYS[2], deliveryId)
+  return 1
+end
+if KEYS[4] and redis.call('LLEN', KEYS[4]) > 0 then
+  local legacyTarget = ARGV[3]
+  local entries = redis.call('LRANGE', KEYS[4], 0, -1)
+  for _, entry in ipairs(entries) do
+    local matched = legacyTarget and legacyTarget ~= '' and entry == legacyTarget
+    if not matched and deliveryId and deliveryId ~= '' then
+      local ok, decoded = pcall(cjson.decode, entry)
+      if ok and type(decoded) == 'table' and decoded.deliveryId == deliveryId then
+        matched = true
+      end
+    end
+    if matched then
+      redis.call('LPUSH', KEYS[3], ARGV[2])
+      redis.call('LREM', KEYS[4], 1, entry)
+      return 1
+    end
+  end
+end
+return 0
+`,
+  reclaim: `${typeCheckHelper}
+local function reclaimLegacyList(legacyKey, pendingKey, now, timeout)
+  if redis.call('LLEN', legacyKey) == 0 then
+    return 0
+  end
+  local entries = redis.call('LRANGE', legacyKey, 0, -1)
+  local kept = {}
+  local moved = 0
+  for _, entry in ipairs(entries) do
+    local ok, decoded = pcall(cjson.decode, entry)
+    local wrapped = ok and type(decoded) == 'table' and type(decoded.envelope) == 'string'
+    local dequeuedAt = wrapped and tonumber(decoded.dequeuedAt) or 0
+    if not dequeuedAt or dequeuedAt == 0 or now - dequeuedAt >= timeout then
+      redis.call('LPUSH', pendingKey, wrapped and decoded.envelope or entry)
+      moved = moved + 1
+    else
+      kept[#kept + 1] = entry
+    end
+  end
+  if moved > 0 then
+    redis.call('DEL', legacyKey)
+    for i = 1, #kept, 100 do
+      local last = math.min(i + 99, #kept)
+      redis.call('RPUSH', legacyKey, unpack(kept, i, last))
+    end
+  end
+  return moved
+end
+if #KEYS == 2 then
+  local err = assertKeyType(KEYS[1], 'list') or assertKeyType(KEYS[2], 'list')
+  if err then return err end
+  local timeout = tonumber(ARGV[1])
+  if not timeout then return redis.error_reply('timeout must be a number') end
+  local clock = redis.call('TIME')
+  local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+  return reclaimLegacyList(KEYS[1], KEYS[2], now, timeout)
+end
+local err = assertKeyType(KEYS[1], 'hash')
+  or assertKeyType(KEYS[2], 'zset')
+  or assertKeyType(KEYS[3], 'list')
+if not err and KEYS[4] then err = assertKeyType(KEYS[4], 'list') end
+if err then return err end
+local timeout = tonumber(ARGV[1])
+if not timeout then return redis.error_reply('timeout must be a number') end
+local batchLimit = tonumber(ARGV[2])
+if not batchLimit or batchLimit < 1 then
+  batchLimit = 500
+end
+local clock = redis.call('TIME')
+local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+local cutoff = now - timeout
+local moved = 0
+local expiredIds = redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', cutoff, 'LIMIT', 0, batchLimit)
+if #expiredIds > 0 then
+  for i = 1, #expiredIds, 100 do
+    local last = math.min(i + 99, #expiredIds)
+    local chunkLen = last - i + 1
+    local batchPayloads = redis.call('HMGET', KEYS[1], unpack(expiredIds, i, last))
+    local toPush = {}
+    for j = 1, chunkLen do
+      local payload = batchPayloads[j]
+      if payload ~= false and payload ~= nil then
+        toPush[#toPush + 1] = payload
+      end
+    end
+    if #toPush > 0 then
+      redis.call('LPUSH', KEYS[3], unpack(toPush))
+      moved = moved + #toPush
+    end
+    redis.call('HDEL', KEYS[1], unpack(expiredIds, i, last))
+    redis.call('ZREM', KEYS[2], unpack(expiredIds, i, last))
+  end
+end
+if KEYS[4] then
+  moved = moved + reclaimLegacyList(KEYS[4], KEYS[3], now, timeout)
 end
 return moved
 `,
-  renew: `${listCheck}
-for index, entry in ipairs(redis.call('LRANGE', KEYS[1], 0, -1)) do
-  if entry == ARGV[1] then
-    local decoded = cjson.decode(entry)
-    local clock = redis.call('TIME')
-    decoded.dequeuedAt = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
-    local renewed = cjson.encode(decoded)
-    redis.call('LSET', KEYS[1], index - 1, renewed)
-    return renewed
+  renew: `${typeCheckHelper}
+if #KEYS == 1 then
+  local err = assertKeyType(KEYS[1], 'list')
+  if err then return err end
+  for index, entry in ipairs(redis.call('LRANGE', KEYS[1], 0, -1)) do
+    if entry == ARGV[1] then
+      local ok, decoded = pcall(cjson.decode, entry)
+      if not ok or type(decoded) ~= 'table' then return 0 end
+      local clock = redis.call('TIME')
+      decoded.dequeuedAt = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+      local renewed = cjson.encode(decoded)
+      redis.call('LSET', KEYS[1], index - 1, renewed)
+      return renewed
+    end
+  end
+  return 0
+end
+local err = assertKeyType(KEYS[1], 'hash') or assertKeyType(KEYS[2], 'zset')
+if not err and KEYS[3] then err = assertKeyType(KEYS[3], 'list') end
+if err then return err end
+local deliveryId = ARGV[1]
+if deliveryId and deliveryId ~= ''
+  and redis.call('HEXISTS', KEYS[1], deliveryId) == 1
+  and redis.call('ZSCORE', KEYS[2], deliveryId) then
+  local clock = redis.call('TIME')
+  local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+  redis.call('ZADD', KEYS[2], now, deliveryId)
+  return tostring(now)
+end
+if KEYS[3] and redis.call('LLEN', KEYS[3]) > 0 then
+  local legacyTarget = ARGV[2]
+  local entries = redis.call('LRANGE', KEYS[3], 0, -1)
+  for index, entry in ipairs(entries) do
+    local matched = legacyTarget and legacyTarget ~= '' and entry == legacyTarget
+    local ok = false
+    local decoded = nil
+    if not matched and deliveryId and deliveryId ~= '' then
+      ok, decoded = pcall(cjson.decode, entry)
+      if ok and type(decoded) == 'table' and decoded.deliveryId == deliveryId then
+        matched = true
+      end
+    end
+    if matched then
+      if not ok then
+        ok, decoded = pcall(cjson.decode, entry)
+      end
+      if ok and type(decoded) == 'table' then
+        local clock = redis.call('TIME')
+        decoded.dequeuedAt = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+        local renewed = cjson.encode(decoded)
+        redis.call('LSET', KEYS[3], index - 1, renewed)
+        return renewed
+      end
+      return 0
+    end
   end
 end
 return 0
@@ -228,14 +459,16 @@ const envelopeSchema = z.object({
 /**
  * Create a Redis-backed event queue.
  *
- * Uses a simple list-based pattern:
- * - Publish: LPUSH events to the queue list
- * - Subscribe: Poll with RPOPLPUSH to a processing list
- * - Ack: LREM from processing list after successful handling
+ * Uses O(log M) in-flight tracking with zero-downtime rolling-upgrade support:
+ * - Publish: LPUSH events to `${prefix}:pending`
+ * - Claim: atomic Lua RPOP from `:pending` into `${prefix}:processing:data` (HASH)
+ *   and `${prefix}:processing:exp` (ZSET scored by server claim/renewal time)
+ * - Renew / Ack / Reclaim: O(log M) ZSET+HASH transitions with O(1) LLEN-gated
+ *   drain of any legacy `${prefix}:processing` LIST entries left by older workers
  *
  * This provides at-least-once delivery with crash recovery:
- * if the consumer crashes, unacknowledged events remain in the
- * processing list and can be recovered.
+ * if the consumer crashes, unacknowledged events remain in processing
+ * and are reclaimed after the visibility timeout.
  */
 export function createRedisQueue(client: RedisClient, config?: RedisQueueOptions): EventQueue {
   if (!client.eval) throw new DataValidationError('Redis queues require atomic script support');
@@ -255,6 +488,8 @@ export function createRedisQueue(client: RedisClient, config?: RedisQueueOptions
   const logger = config?.logger ?? console;
   const queueKey = `${prefix}:pending`;
   const processingKey = `${prefix}:processing`;
+  const processingDataKey = `${prefix}:processing:data`;
+  const processingExpKey = `${prefix}:processing:exp`;
   const subscribers: Array<(envelope: EventEnvelope) => Promise<void>> = [];
   let closed = false;
   let pollTimer: ReturnType<typeof setInterval> | undefined;
@@ -283,7 +518,7 @@ export function createRedisQueue(client: RedisClient, config?: RedisQueueOptions
     if (Date.now() < nextReclaim) return;
     nextReclaim = Date.now() + reclaimIntervalMs;
     await evaluate(RedisQueueScripts.reclaim, {
-      keys: [processingKey, queueKey],
+      keys: [processingDataKey, processingExpKey, queueKey, processingKey],
       arguments: [String(visibilityTimeoutMs)],
     });
   }
@@ -293,26 +528,28 @@ export function createRedisQueue(client: RedisClient, config?: RedisQueueOptions
       await recoverStaleProcessing();
       for (let processed = 0; processed < maxBatchPerTick; processed += 1) {
         if (closed || subscribers.length === 0) return;
+        const deliveryId = crypto.randomUUID();
         const claimed = await evaluate(RedisQueueScripts.claim, {
-          keys: [queueKey, processingKey],
-          arguments: [String(Date.now()), crypto.randomUUID()],
+          keys: [queueKey, processingDataKey, processingExpKey],
+          arguments: [String(Date.now()), deliveryId],
         });
         if (typeof claimed !== 'string') {
           failures = 0;
           return;
         }
-        let raw = claimed;
+        let legacyEntry = claimed;
+        const rawEnvelope = unwrapEnvelope(claimed);
         let decoded: unknown;
         try {
-          decoded = JSON.parse(unwrapEnvelope(raw));
+          decoded = JSON.parse(rawEnvelope);
         } catch {
           decoded = undefined;
         }
         const parsed = envelopeSchema.safeParse(decoded);
         if (!parsed.success) {
           await evaluate(RedisQueueScripts.transfer, {
-            keys: [processingKey, `${prefix}:invalid`],
-            arguments: [raw, unwrapEnvelope(raw)],
+            keys: [processingDataKey, processingExpKey, `${prefix}:invalid`, processingKey],
+            arguments: [deliveryId, rawEnvelope, legacyEntry],
           });
           logger.warn('Invalid queue envelope quarantined', { prefix });
           continue;
@@ -324,11 +561,14 @@ export function createRedisQueue(client: RedisClient, config?: RedisQueueOptions
           if (renewing || closed || lost) return;
           renewing = (async () => {
             const updated = await evaluate(RedisQueueScripts.renew, {
-              keys: [processingKey],
-              arguments: [raw],
+              keys: [processingDataKey, processingExpKey, processingKey],
+              arguments: [deliveryId, legacyEntry],
             });
-            if (typeof updated === 'string') raw = updated;
-            else lost = true;
+            if (typeof updated === 'string') {
+              if (updated.startsWith('{')) legacyEntry = updated;
+            } else if (updated !== 1) {
+              lost = true;
+            }
           })()
             .catch(() => {
               lost = true;
@@ -352,7 +592,10 @@ export function createRedisQueue(client: RedisClient, config?: RedisQueueOptions
           results.length > 0 &&
           results.every((result) => result.status === 'fulfilled')
         ) {
-          await client.lrem(processingKey, 1, raw);
+          await evaluate(RedisQueueScripts.ack, {
+            keys: [processingDataKey, processingExpKey, processingKey],
+            arguments: [deliveryId, legacyEntry],
+          });
           failures = 0;
         } else {
           report('delivery');

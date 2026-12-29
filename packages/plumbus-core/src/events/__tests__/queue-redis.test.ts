@@ -141,7 +141,8 @@ describe('Redis atomic queue transitions', () => {
     try {
       await queue.publish(envelope());
       await vi.waitFor(() => expect(failed).toHaveBeenCalledOnce());
-      expect(await client.lrange(`${prefix}:processing`, 0, -1)).toHaveLength(1);
+      expect(await admin.zCard(`${prefix}:processing:exp`)).toBe(1);
+      expect(await admin.hLen(`${prefix}:processing:data`)).toBe(1);
     } finally {
       await queue.close();
     }
@@ -168,9 +169,73 @@ describe('Redis atomic queue transitions', () => {
       await new Promise((resolve) => setTimeout(resolve, 400));
       expect(handler).toHaveBeenCalledOnce();
       expect(await client.lrange(`${prefix}:processing`, 0, -1)).toEqual([]);
+      expect(await admin.zCard(`${prefix}:processing:exp`)).toBe(0);
+      expect(await admin.hLen(`${prefix}:processing:data`)).toBe(0);
     } finally {
       await Promise.all([first.close(), second.close()]);
     }
+  });
+  it('executes ZSET+HASH claim, renew, ack, nack, fencing, and legacy :processing drain on live Redis', async () => {
+    const prefix = crypto.randomUUID();
+    const pendingKey = `${prefix}:pending`;
+    const dataKey = `${prefix}:processing:data`;
+    const expKey = `${prefix}:processing:exp`;
+    const legacyKey = `${prefix}:processing`;
+    const raw = JSON.stringify(envelope());
+
+    await client.lpush(pendingKey, raw);
+    const claimed = await client.eval?.(RedisQueueScripts.claim, {
+      keys: [pendingKey, dataKey, expKey],
+      arguments: [String(Date.now()), 'del-1'],
+    });
+    expect(claimed).toBe(raw);
+    expect(await admin.zCard(expKey)).toBe(1);
+    expect(await admin.hLen(dataKey)).toBe(1);
+
+    // Renew succeeds for active deliveryId and fences unknown deliveryId
+    const renewed = await client.eval?.(RedisQueueScripts.renew, {
+      keys: [dataKey, expKey, legacyKey],
+      arguments: ['del-1'],
+    });
+    expect(typeof renewed).toBe('string');
+    expect(
+      await client.eval?.(RedisQueueScripts.renew, {
+        keys: [dataKey, expKey, legacyKey],
+        arguments: ['stale-id'],
+      }),
+    ).toBe(0);
+
+    // Nack returns payload to pending and fences second nack/ack
+    expect(
+      await client.eval?.(RedisQueueScripts.nack, {
+        keys: [dataKey, expKey, pendingKey, legacyKey],
+        arguments: ['del-1'],
+      }),
+    ).toBe(1);
+    expect(
+      await client.eval?.(RedisQueueScripts.ack, {
+        keys: [dataKey, expKey, legacyKey],
+        arguments: ['del-1'],
+      }),
+    ).toBe(0);
+    expect(await client.lrange(pendingKey, 0, -1)).toEqual([raw]);
+
+    // Rolling upgrade: legacy :processing entry drained by 4-key reclaim
+    const legacyRaw = JSON.stringify(envelope());
+    const legacyWrapped = JSON.stringify({
+      envelope: legacyRaw,
+      dequeuedAt: Date.now() - 60_000,
+      deliveryId: 'legacy-1',
+    });
+    await client.lpush(legacyKey, legacyWrapped);
+    expect(
+      await client.eval?.(RedisQueueScripts.reclaim, {
+        keys: [dataKey, expKey, pendingKey, legacyKey],
+        arguments: ['1000'],
+      }),
+    ).toBe(1);
+    expect(await client.lrange(legacyKey, 0, -1)).toEqual([]);
+    expect(await client.lrange(pendingKey, 0, -1)).toEqual([legacyRaw, raw]);
   });
   it('distinguishes authentication and malformed connection configuration', async () => {
     await (admin as any).sendCommand(['CONFIG', 'SET', 'requirepass', 'test-password']);
