@@ -8,7 +8,7 @@ import { ObjectChecksumError, ObjectStorageError, ObjectTooLargeError } from './
 import type { ObjectBody, PutOptions } from './types.js';
 
 export const DEFAULT_MAX_BYTES = 100 * 1024 * 1024;
-/** Uploads up to this size stay in memory; larger ones are spooled to a file. */
+/** Streaming uploads up to this size stay in memory; larger streams are spooled to a file. */
 const MEMORY_LIMIT = 8 * 1024 * 1024;
 
 /** A fully received upload: its size and checksum are known before anything is stored. */
@@ -32,17 +32,6 @@ export async function writeAll(file: Pick<FileHandle, 'write'>, bytes: Uint8Arra
   }
 }
 
-/** The value of `promise`, unless `signal` aborts first. */
-export function abortable<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
-  if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(signal.reason);
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(signal.reason);
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
-  });
-}
-
 /**
  * Read the whole body, enforcing the size limit and the expected checksum, so that a source
  * that fails halfway, is too large or is wrong never reaches the store.
@@ -54,11 +43,11 @@ export async function receive(
   limits: { maxBytes: number; spoolDirectory?: string },
 ): Promise<ReceivedContent> {
   const signal = options?.signal;
-  if (signal?.aborted) throw signal.reason;
 
   // Payloads already resident in RAM never need temp-file spooling; copy Uint8Array once so
   // caller mutation during async uploads or retries cannot invalidate the computed SHA-256.
   if (typeof body === 'string' || body instanceof Uint8Array) {
+    if (signal?.aborted) throw signal.reason;
     const size = typeof body === 'string' ? Buffer.byteLength(body, 'utf8') : body.byteLength;
     if (size > limits.maxBytes) throw new ObjectTooLargeError(key, limits.maxBytes);
     const bytes = typeof body === 'string' ? Buffer.from(body, 'utf8') : Buffer.from(body);
@@ -99,7 +88,6 @@ export async function receive(
 
   const nextChunk = (): Promise<IteratorResult<Uint8Array>> => {
     if (!signal) return Promise.resolve(iterator.next());
-    if (signal.aborted) return Promise.reject(signal.reason);
     return new Promise<IteratorResult<Uint8Array>>((resolve, reject) => {
       rejectPending = reject;
       let pending: Promise<IteratorResult<Uint8Array>>;
@@ -176,8 +164,10 @@ export async function receive(
     };
   } catch (err) {
     await dispose();
-    // Let the source release what it holds; its own failure is not interesting any more.
-    void Promise.resolve(iterator.return?.()).catch(() => undefined);
+    // Let the source release what it holds without letting a synchronous throw mask `err`.
+    void Promise.resolve()
+      .then(() => iterator.return?.())
+      .catch(() => undefined);
     throw err;
   } finally {
     rejectPending = undefined;

@@ -42,7 +42,7 @@ function toObjectReference(head: BackendObjectHead): ObjectReference {
 }
 
 export interface CreateObjectStorageOptions extends ObjectStorageLimits {
-  /** Where uploads over 8 MiB are written while they are received. Default: the system's. */
+  /** Where streaming uploads over 8 MiB are written while they are received. Default: the system's. */
   spoolDirectory?: string;
 }
 
@@ -70,6 +70,7 @@ export function createObjectStorage(
         spoolDirectory: options.spoolDirectory,
       });
       try {
+        putOptions.signal?.throwIfAborted();
         const reference: ObjectReference = {
           key,
           size: content.size,
@@ -103,7 +104,7 @@ export function createObjectStorage(
         if (actual.sha256 !== reference.sha256 || actual.size !== reference.size) {
           throw new ObjectChecksumError(key, reference.sha256, actual.sha256);
         }
-        return { ...toObjectReference(existing), created: false };
+        return { ...toObjectReference(existing), size: actual.size, created: false };
       } finally {
         await content.dispose();
       }

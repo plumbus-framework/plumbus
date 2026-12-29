@@ -449,8 +449,19 @@ describe('S3 verified-checksum conflict fast path', () => {
       },
     };
     const invalidSizeStore = createObjectStorage(invalidSizeBackend, { spoolDirectory });
-    expect(await invalidSizeStore.put('k', 'abc')).toMatchObject({ created: false });
-    expect(openCalls).toBe(1);
+    const invalidSizeRetry = await invalidSizeStore.put('k', 'abc');
+    expect(invalidSizeRetry).toEqual({
+      key: 'k',
+      size: 3,
+      sha256: digest,
+      contentType: 'application/octet-stream',
+      created: false,
+    });
+    expect(await invalidSizeStore.verify(invalidSizeRetry)).toEqual({
+      valid: true,
+      actual: { size: 3, sha256: digest },
+    });
+    expect(openCalls).toBe(2);
 
     // 3. Backend without checksumVerified flag => MUST call open().
     let unverifiedOpenCalls = 0;
@@ -561,7 +572,9 @@ describe('receive() in-memory fast path and AbortSignal hygiene', () => {
     try {
       expect(readdirSync(spoolDirectory)).toHaveLength(1);
       expect(rec.size).toBe(9 * 1024 * 1024);
-      expect(rec.open()).not.toBeInstanceOf(Uint8Array);
+      const opened = rec.open();
+      expect(opened).not.toBeInstanceOf(Uint8Array);
+      if (!(opened instanceof Uint8Array)) opened.destroy();
     } finally {
       await rec.dispose();
     }
@@ -622,5 +635,73 @@ describe('receive() in-memory fast path and AbortSignal hygiene', () => {
       ),
     ).rejects.toBeInstanceOf(ObjectTooLargeError);
     expect(getEventListeners(errController.signal, 'abort')).toHaveLength(0);
+  });
+
+  it('destroys a pre-aborted Node Readable stream and preserves original errors when iterator.return throws synchronously', async () => {
+    const { Readable } = await import('node:stream');
+    const preAborted = new AbortController();
+    preAborted.abort(new Error('pre-aborted'));
+    const readable = Readable.from([Buffer.from('hello')]);
+
+    await expect(
+      receive('k-pre', readable, { signal: preAborted.signal }, { maxBytes: 1024, spoolDirectory }),
+    ).rejects.toThrow('pre-aborted');
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(readable.destroyed).toBe(true);
+    expect(getEventListeners(preAborted.signal, 'abort')).toHaveLength(0);
+
+    // Synchronously throwing iterator.return() must not mask ObjectTooLargeError or abort:
+    const throwingReturnSource: AsyncIterable<Uint8Array> = {
+      [Symbol.asyncIterator]() {
+        return {
+          async next() {
+            return { value: Buffer.from('123456'), done: false };
+          },
+          return() {
+            throw new Error('return cleanup exploded');
+          },
+        };
+      },
+    };
+    await expect(
+      receive('k-too-big', throwingReturnSource, undefined, { maxBytes: 4, spoolDirectory }),
+    ).rejects.toBeInstanceOf(ObjectTooLargeError);
+
+    const abortController = new AbortController();
+    const throwingReturnAbortSource: AsyncIterable<Uint8Array> = {
+      [Symbol.asyncIterator]() {
+        return {
+          next() {
+            return new Promise<IteratorResult<Uint8Array>>(() => {});
+          },
+          return() {
+            throw new Error('return cleanup exploded');
+          },
+        };
+      },
+    };
+    setTimeout(() => abortController.abort(new Error('cancelled-source')), 10);
+    await expect(
+      receive(
+        'k-abort-throw',
+        throwingReturnAbortSource,
+        { signal: abortController.signal },
+        { maxBytes: 1024, spoolDirectory },
+      ),
+    ).rejects.toThrow('cancelled-source');
+  });
+
+  it('rejects immediate cancellation after put() for in-memory strings and Uint8Arrays without storing', async () => {
+    const store = createMemoryObjectStorage({ spoolDirectory });
+    for (const [key, body] of [
+      ['cancel-str', 'hello world'],
+      ['cancel-u8', new Uint8Array([1, 2, 3, 4])],
+    ] as const) {
+      const controller = new AbortController();
+      const pending = store.put(key, body, { signal: controller.signal });
+      controller.abort(new Error('immediate cancel'));
+      await expect(pending).rejects.toThrow('immediate cancel');
+      expect(await store.head(key)).toBeNull();
+    }
   });
 });
