@@ -787,11 +787,6 @@ function bridgeOption(name: string, value: number | undefined, fallback: number)
   return fixed;
 }
 
-function rowsOf<T>(result: unknown): T[] {
-  if (Array.isArray(result)) return result as T[];
-  return ((result as { rows?: T[] } | null)?.rows ?? []) as T[];
-}
-
 /** Hard upper bound on negative-cache entry lifetime even when `customerCacheTtlMs` is `Infinity`. */
 const AI_USAGE_NEGATIVE_CACHE_MAX_TTL_MS = AI_USAGE_CUSTOMER_CACHE_TTL_MS;
 
@@ -923,9 +918,14 @@ function createAiUsageBridge(
     state.negativeCache.set(key, { expiresAt: now + negativeCacheTtlMs });
   };
 
-  // Write-through: a creation, discovery, or replacement in this process updates
-  // every active DB state at once and evicts any in-flight lookup for that key so
-  // subsequent calls never join a stale pre-upgrade miss.
+  // Invalidation & matched write-through:
+  // - When an existing provider customer is replaced (`previousProviderCustomerId !== null`),
+  //   only a DB state currently caching that exact previous customer id is written through
+  //   to the new id (preventing cross-DB contamination and preventing delayed callbacks from
+  //   overwriting a newer customer id); any pending lookup or negative entry is evicted.
+  // - When a billing customer is created or discovered (`previousProviderCustomerId === null`),
+  //   only negative entries and pending lookups are evicted (never writing a customer id across
+  //   DB handles or clobbering a newer positive entry); the next call reads its own DB cleanly.
   const cacheHandle: UsageBridgeCacheHandle = {
     onCustomerReplaced(change) {
       if (change.owner.ownerType !== ownerType) return;
@@ -934,9 +934,13 @@ function createAiUsageBridge(
       forEachLiveDbState((state) => {
         state.cacheVersion++;
         state.inFlightLookups.delete(key);
-        const hadEntry = state.positiveCache.has(key) || state.negativeCache.has(key);
-        if (!hadEntry) return;
-        setCachedPositive(state, key, change.providerCustomerId, now);
+        state.negativeCache.delete(key);
+        if (change.previousProviderCustomerId !== null) {
+          const existing = state.positiveCache.get(key);
+          if (existing && existing.customerId === change.previousProviderCustomerId) {
+            setCachedPositive(state, key, change.providerCustomerId, now);
+          }
+        }
       });
     },
     onUsageRejected(customerId) {
@@ -1054,53 +1058,106 @@ function createAiUsageBridge(
     now: number,
   ): Promise<void> => {
     // Never throws: metering must not fail because a cache check did.
+    const dropAll = () => {
+      state.cacheVersion++;
+      state.positiveCache.clear();
+      state.negativeCache.clear();
+      state.inFlightLookups.clear();
+    };
     try {
       const since = new Date((state.checkedAt ?? now) - CHANGE_CHECK_OVERLAP_MS);
+      const versionBefore = state.cacheVersion;
       state.checkedAt = now;
-      const rows = rowsOf<{
-        tenant_id: string;
-        owner_id: string;
-        livemode: boolean;
-        provider_customer_id: string;
-      }>(
-        await db.execute(sql`
+      const raw = await db.execute(sql`
           select tenant_id, owner_id, livemode, provider_customer_id
           from payment_billing_customer
           where provider = ${provider.id} and owner_type = ${ownerType}
             and updated_at > cast(${since.toISOString()} as timestamptz)
           order by updated_at desc
-          limit ${CHANGE_CHECK_LIMIT + 1}`),
-      );
-      if (rows.length > CHANGE_CHECK_LIMIT) {
-        state.cacheVersion++;
-        state.positiveCache.clear();
-        state.negativeCache.clear();
-        state.inFlightLookups.clear();
+          limit ${CHANGE_CHECK_LIMIT + 1}`);
+      let rawRows: unknown[];
+      if (Array.isArray(raw)) {
+        rawRows = raw;
+      } else if (
+        raw !== null &&
+        typeof raw === 'object' &&
+        Array.isArray((raw as { rows?: unknown }).rows)
+      ) {
+        rawRows = (raw as { rows: unknown[] }).rows;
+      } else {
+        dropAll();
         return;
       }
-      for (const row of rows) {
-        const key = cacheKeyOf(row.tenant_id, row.owner_id, row.livemode === true);
+      if (rawRows.length > CHANGE_CHECK_LIMIT) {
+        dropAll();
+        return;
+      }
+      // Validate every row before mutating cache state so malformed change-check
+      // responses can never poison positive entries.
+      const validated: Array<{
+        tenantId: string;
+        ownerId: string;
+        livemode: boolean;
+        providerCustomerId: string;
+      }> = [];
+      for (const item of rawRows) {
+        if (item === null || typeof item !== 'object') {
+          dropAll();
+          return;
+        }
+        const r = item as Record<string, unknown>;
+        if (
+          typeof r.tenant_id !== 'string' ||
+          r.tenant_id.length === 0 ||
+          typeof r.owner_id !== 'string' ||
+          r.owner_id.length === 0 ||
+          typeof r.livemode !== 'boolean' ||
+          typeof r.provider_customer_id !== 'string' ||
+          r.provider_customer_id.length === 0
+        ) {
+          dropAll();
+          return;
+        }
+        validated.push({
+          tenantId: r.tenant_id,
+          ownerId: r.owner_id,
+          livemode: r.livemode,
+          providerCustomerId: r.provider_customer_id,
+        });
+      }
+      const hadInterveningChange = state.cacheVersion !== versionBefore;
+      for (const row of validated) {
+        const key = cacheKeyOf(row.tenantId, row.ownerId, row.livemode);
+        // Always evict any matching pending lookup even when `key` is not yet cached,
+        // so calls arriving after a cross-process upgrade never join an older miss.
+        if (state.inFlightLookups.delete(key)) {
+          state.cacheVersion++;
+        }
         const pos = state.positiveCache.get(key);
         const neg = state.negativeCache.get(key);
-        if (pos && pos.customerId !== row.provider_customer_id) {
+        if (hadInterveningChange) {
+          // An in-process invalidation/replacement occurred while this query was in flight:
+          // never overwrite a newer positive entry with a potentially older snapshot.
+          if (neg) {
+            state.cacheVersion++;
+            state.negativeCache.delete(key);
+          }
+          continue;
+        }
+        if (pos && pos.customerId !== row.providerCustomerId) {
           state.cacheVersion++;
-          state.inFlightLookups.delete(key);
           state.positiveCache.set(key, {
-            customerId: row.provider_customer_id,
+            customerId: row.providerCustomerId,
             expiresAt: pos.expiresAt,
           });
         } else if (neg) {
           state.cacheVersion++;
-          state.inFlightLookups.delete(key);
-          setCachedPositive(state, key, row.provider_customer_id, now);
+          setCachedPositive(state, key, row.providerCustomerId, now);
         }
       }
     } catch (err) {
       // Cannot tell what changed: fall back to fresh lookups.
-      state.cacheVersion++;
-      state.positiveCache.clear();
-      state.negativeCache.clear();
-      state.inFlightLookups.clear();
+      dropAll();
       const msg = err instanceof Error ? err.message : String(err);
       console.warn(`[plumbus:payments] billing customer change check failed: ${msg}`);
     }
@@ -1216,6 +1273,7 @@ function createAiUsageBridge(
     // The provider no longer has the cached customer: another process may
     // have replaced it. Drop the entry, read the row again, and retry once.
     state.cacheVersion++;
+    const retryVersion = state.cacheVersion;
     state.positiveCache.delete(cacheKey);
     state.negativeCache.delete(cacheKey);
     state.inFlightLookups.delete(cacheKey);
@@ -1227,7 +1285,9 @@ function createAiUsageBridge(
     if (fresh && fresh !== customerId) {
       try {
         await send(fresh);
-        setCachedPositive(state, cacheKey, fresh, Date.now());
+        if (state.cacheVersion === retryVersion) {
+          setCachedPositive(state, cacheKey, fresh, Date.now());
+        }
         return;
       } catch (err) {
         if (!isMissingProviderCustomer(err)) throw err;
@@ -1253,6 +1313,7 @@ function createAiUsageBridge(
     const cacheKey = cacheKeyOf(tenantId, ownerId, livemode);
     const state = getDbState(db);
     state.cacheVersion++;
+    const resubmitVersion = state.cacheVersion;
     state.positiveCache.delete(cacheKey);
     state.negativeCache.delete(cacheKey);
     state.inFlightLookups.delete(cacheKey);
@@ -1295,7 +1356,9 @@ function createAiUsageBridge(
         `the provider has no customer ${current} either`,
       );
     }
-    setCachedPositive(state, cacheKey, current, Date.now());
+    if (state.cacheVersion === resubmitVersion) {
+      setCachedPositive(state, cacheKey, current, Date.now());
+    }
     return { status: 'resubmitted', customerId: current, identifier };
   };
 

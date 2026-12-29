@@ -1153,9 +1153,9 @@ describe('usage and purchases', () => {
       await subscribed(env, 'team', 1);
       const [customer] = await env.data.PaymentBillingCustomer.findMany({});
 
-      // Immediately meters usage without waiting for TTL or revalidateMs, and with 0 extra DB lookups.
+      // Immediately evicts the negative entry so the next call reads DB and meters immediately.
       await hook(makeRecord('paid-1'), undefined, db);
-      expect(lookups).toBe(1);
+      expect(lookups).toBe(2);
       expect(env.fake.usage).toHaveLength(1);
       expect(env.fake.usage[0]).toMatchObject({
         customerId: customer.providerCustomerId,
@@ -1532,6 +1532,15 @@ describe('usage and purchases', () => {
 
       // Run purchase inside a simulated transaction with deferredPostCommit.
       const deferredPostCommit: Array<() => Promise<void>> = [];
+      let committed = false;
+      const txDb = {
+        async execute() {
+          if (!committed) return [];
+          const rows = await env.data.PaymentBillingCustomer.findMany({});
+          return rows.map((row: any) => ({ provider_customer_id: row.providerCustomerId }));
+        },
+      };
+      await hook(makeRecord('tx-miss-2'), undefined, txDb);
       const txCtx = {
         ...env.ctx,
         __runtime: {
@@ -1551,12 +1560,13 @@ describe('usage and purchases', () => {
       });
 
       // Before commit (or on rollback when deferredPostCommit never runs), bridge must NOT meter.
-      await hook(makeRecord('tx-uncommitted'), undefined, db);
+      await hook(makeRecord('tx-uncommitted'), undefined, txDb);
       expect(env.fake.usage).toHaveLength(0);
 
-      // Once committed, deferredPostCommit publishes the customer and metering starts immediately.
+      // Once committed, deferredPostCommit evicts the negative entry and metering starts immediately.
+      committed = true;
       for (const fn of deferredPostCommit) await fn();
-      await hook(makeRecord('tx-committed'), undefined, db);
+      await hook(makeRecord('tx-committed'), undefined, txDb);
       expect(env.fake.usage).toHaveLength(1);
       expect(env.fake.usage[0]?.identifier).toBe('plumbus-ai:tx-committed');
     });
@@ -1582,9 +1592,9 @@ describe('usage and purchases', () => {
       try {
         // 1. Malformed lookup result must never be negative-cached.
         nextResult = { unexpected: true };
-        await hook(makeRecord('malformed-1'), undefined, db);
+        await hook(makeRecord('malformed-1', 'tenant-malformed'), undefined, db);
         nextResult = [{ provider_customer_id: 'cus_after_malformed' }];
-        await hook(makeRecord('after-malformed'), undefined, db);
+        await hook(makeRecord('after-malformed', 'tenant-malformed'), undefined, db);
         expect(lookups).toBe(2);
         expect(env.fake.usage).toHaveLength(1);
 
@@ -1627,6 +1637,7 @@ describe('usage and purchases', () => {
           currency: 'usd',
           amount: 500,
         });
+        nextResult = [{ provider_customer_id: 'cus_from_other_process' }];
         await hook(makeRecord('xproc-metered', 'tenant-a'), undefined, db);
         expect(
           env.fake.usage.some(
@@ -1692,6 +1703,108 @@ describe('usage and purchases', () => {
       await expect(leader).rejects.toThrow('transient leader failure');
       await waiter;
       expect(env.fake.usage.some((u) => u.identifier === 'plumbus-ai:flaky-waiter')).toBe(true);
+    });
+
+    it('prevents cross-DB purchase contamination, evicts pending lookups on change check, rejects malformed change-check rows, and guards delayed callbacks against overwriting newer ids', async () => {
+      const env = billingEnv();
+      const hook = env.payments.billing.aiUsageBridge({
+        meter: 'aiTokens',
+        value: 'tokens',
+        customerRevalidateMs: 5_000,
+      });
+
+      // 1. Cross-DB isolation: DB B caches a miss (and separately cus_B); purchase on DB A must NOT bill DB A's customer on DB B
+      const dbBEmpty = {
+        async execute() {
+          return [];
+        },
+      };
+      const dbBPaid = {
+        async execute() {
+          return [{ provider_customer_id: 'cus_db_b_only' }];
+        },
+      };
+      await hook(makeRecord('db-b-miss', 'tenant-a'), undefined, dbBEmpty);
+      await hook(makeRecord('db-b-paid-1', 'tenant-a'), undefined, dbBPaid);
+
+      await env.payments.billing.purchase(env.ctx, {
+        description: 'DB A credits',
+        currency: 'usd',
+        amount: 500,
+      });
+
+      // DB B empty still sees empty and bills nothing; DB B paid still bills cus_db_b_only
+      const usageBefore = env.fake.usage.length;
+      await hook(makeRecord('db-b-still-empty', 'tenant-a'), undefined, dbBEmpty);
+      expect(env.fake.usage.length).toBe(usageBefore);
+      await hook(makeRecord('db-b-paid-2', 'tenant-a'), undefined, dbBPaid);
+      expect(env.fake.usage.at(-1)).toMatchObject({
+        customerId: 'cus_db_b_only',
+        identifier: 'plumbus-ai:db-b-paid-2',
+      });
+
+      // 2. Delayed deferred existing-customer callback never overwrites a newer customer id
+      const deferredPostCommit: Array<() => Promise<void>> = [];
+      const txCtx = {
+        ...env.ctx,
+        __runtime: {
+          ...env.ctx.__runtime,
+          transactionScope: {
+            data: env.data,
+            events: env.ctx.events,
+            deferred: deferredPostCommit,
+          },
+          deferredPostCommit,
+        },
+      } as any;
+      await env.payments.billing.purchase(txCtx, {
+        description: 'Delayed tx purchase',
+        currency: 'usd',
+        amount: 500,
+      });
+      const dbNewer = {
+        async execute() {
+          return [{ provider_customer_id: 'cus_newer' }];
+        },
+      };
+      await hook(makeRecord('newer-1', 'tenant-a'), undefined, dbNewer);
+      for (const fn of deferredPostCommit) await fn();
+      await hook(makeRecord('newer-2', 'tenant-a'), undefined, dbNewer);
+      expect(env.fake.usage.at(-1)).toMatchObject({
+        customerId: 'cus_newer',
+        identifier: 'plumbus-ai:newer-2',
+      });
+
+      // 3. Malformed change-check row (empty provider_customer_id) drops cache instead of poisoning
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(50_000_000);
+      try {
+        let lookupCount = 0;
+        const dbMalformed = {
+          async execute(query: unknown) {
+            const text = sqlTextOf(query);
+            if (text.includes('updated_at >')) {
+              return [
+                {
+                  tenant_id: 'tenant-mal',
+                  owner_id: 'tenant-mal',
+                  livemode: false,
+                  provider_customer_id: '',
+                },
+              ];
+            }
+            lookupCount++;
+            return [];
+          },
+        };
+        await hook(makeRecord('mal-1', 'tenant-mal'), undefined, dbMalformed);
+        expect(lookupCount).toBe(1);
+        clock.mockReturnValue(50_000_000 + 5_000);
+        await hook(makeRecord('mal-2', 'tenant-mal'), undefined, dbMalformed);
+        expect(lookupCount).toBe(2);
+        expect(env.fake.usage.every((u) => u.customerId.length > 0)).toBe(true);
+      } finally {
+        clock.mockRestore();
+      }
     });
   });
 
