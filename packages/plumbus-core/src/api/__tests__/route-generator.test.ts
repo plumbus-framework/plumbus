@@ -831,6 +831,43 @@ describe('GET query param coercion', () => {
     // NaN stays as string "notanumber", Zod rejects it
     expect(reply.status).toHaveBeenCalledWith(400);
   });
+
+  it('coerces default/nullable/refined query fields and rejects invalid booleans', async () => {
+    const app = makeMockApp();
+    const config = makeMockConfig();
+    const handlerSpy = vi.fn().mockResolvedValue({ ok: true });
+    const cap = makeCapability({
+      kind: 'query',
+      name: 'filteredSearch',
+      input: z
+        .object({
+          page: z.number().int().default(1),
+          count: z.number().nullable().optional(),
+          includeArchived: z.boolean().default(false),
+        })
+        .refine((v) => v.page >= 1),
+      output: z.object({ ok: z.boolean() }),
+      handler: handlerSpy,
+    });
+
+    registerCapabilityRoute(app as any, cap, config);
+    const registeredHandler = app.get.mock.calls[0]?.[1];
+
+    const okReply = makeMockReply();
+    await registeredHandler(
+      makeMockRequest({ page: '3', count: '10', includeArchived: 'true' }),
+      okReply,
+    );
+    expect(okReply.status).toHaveBeenCalledWith(200);
+    expect(handlerSpy).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ page: 3, count: 10, includeArchived: true }),
+    );
+
+    const badBoolReply = makeMockReply();
+    await registeredHandler(makeMockRequest({ includeArchived: 'maybe' }), badBoolReply);
+    expect(badBoolReply.status).toHaveBeenCalledWith(400);
+  });
 });
 
 describe('onCapabilityError', () => {
@@ -900,6 +937,47 @@ describe('resolveRequestLocale', () => {
       { defaultLocale: 'en', supportedLocales: ['en', 'he'] },
     );
     expect(locale).toBe('he');
+  });
+
+  it('preserves tie-breaking, invalid q handling, custom cookieName, and >8 locales', () => {
+    // Equal q-values preserve left-to-right header order
+    expect(
+      resolveRequestLocale(
+        { 'accept-language': 'he;q=0.9, en;q=0.9' },
+        { defaultLocale: 'en', supportedLocales: ['en', 'he'] },
+      ),
+    ).toBe('he');
+
+    // Invalid q parses as 0, losing to a valid lower positive q
+    expect(
+      resolveRequestLocale(
+        { 'accept-language': 'en;q=bad, he;q=0.2' },
+        { defaultLocale: 'en', supportedLocales: ['en', 'he'] },
+      ),
+    ).toBe('he');
+
+    // Custom cookie name + unsupported cookie falls back to Accept-Language
+    expect(
+      resolveRequestLocale(
+        { cookie: 'my-locale=es', 'accept-language': 'en' },
+        { defaultLocale: 'en', supportedLocales: ['en', 'es'], cookieName: 'my-locale' },
+      ),
+    ).toBe('es');
+    expect(
+      resolveRequestLocale(
+        { cookie: 'my-locale=zz', 'accept-language': 'es-MX;q=0.7' },
+        { defaultLocale: 'en', supportedLocales: ['en', 'es'], cookieName: 'my-locale' },
+      ),
+    ).toBe('es');
+
+    // >8 supported locales exercises compiled Set + prefixMap path
+    const manyLocales = ['en', 'he', 'es', 'fr', 'de', 'it', 'pt', 'ja', 'ko', 'zh-hans'];
+    expect(
+      resolveRequestLocale(
+        { 'accept-language': 'zh-TW;q=0.9, fr;q=0.5' },
+        { defaultLocale: 'en', supportedLocales: manyLocales },
+      ),
+    ).toBe('zh-hans');
   });
 });
 

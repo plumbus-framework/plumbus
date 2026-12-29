@@ -1130,4 +1130,92 @@ describe('createRepository', () => {
       expect(chainable.orderBy).not.toHaveBeenCalled();
     });
   });
+
+  describe('findMany & findManyFields hot-path semantics', () => {
+    it('returns plain rows directly without losing falsy-filtering semantics', async () => {
+      const entity = makeEntity();
+      const table = generateDrizzleSchema(entity);
+      const rawRows = [{ id: '1', title: 'A' }, undefined, { id: '2', title: 'B' }];
+      const chainable = {
+        from: vi.fn().mockReturnThis(),
+        where: vi.fn().mockResolvedValue(rawRows),
+      };
+      const db = { select: vi.fn().mockReturnValue(chainable) };
+      const repo = createRepository({ entity, table, db: db as any, auth: makeAuth() });
+
+      const rows = await repo.findMany();
+      expect(rows).toEqual([
+        { id: '1', title: 'A' },
+        { id: '2', title: 'B' },
+      ]);
+      // findMany passes no projection object to db.select()
+      expect(db.select).toHaveBeenCalledWith();
+    });
+
+    it('projects selected columns repeatedly using cached table columns and rejects unknown fields', async () => {
+      const entity = makeEntity();
+      const table = generateDrizzleSchema(entity);
+      const chainable = {
+        from: vi.fn().mockReturnThis(),
+        where: vi.fn().mockResolvedValue([{ id: '1', title: 'A' }]),
+      };
+      const db = { select: vi.fn().mockReturnValue(chainable) };
+      const repo = createRepository({ entity, table, db: db as any, auth: makeAuth() });
+
+      const first = await repo.findManyFields({}, ['id', 'title']);
+      const second = await repo.findManyFields({}, ['id']);
+      expect(first).toEqual([{ id: '1', title: 'A' }]);
+      expect(second).toEqual([{ id: '1', title: 'A' }]);
+      expect(Object.keys(db.select.mock.calls[0]?.[0] ?? {})).toEqual(['id', 'title']);
+      expect(Object.keys(db.select.mock.calls[1]?.[0] ?? {})).toEqual(['id']);
+
+      await expect(repo.findManyFields({}, ['doesNotExist' as any])).rejects.toThrow(
+        /unknown entity field/,
+      );
+      await expect(repo.findManyFields({}, [] as any)).rejects.toThrow(/nonempty array/);
+    });
+
+    it('decrypts encrypted rows in findMany without mutating original row objects', async () => {
+      const { randomBytes } = await import('node:crypto');
+      const { encryptFieldValue } = await import('../field-encryption.js');
+      const key = randomBytes(32);
+      const entity = makeEntity({
+        fields: {
+          id: field.id(),
+          title: field.string({ required: true }),
+          secret: field.string({ encrypted: true }),
+        },
+      });
+      const table = generateDrizzleSchema(entity);
+      const cipher1 = encryptFieldValue('alpha', key);
+      const cipher2 = encryptFieldValue('beta', key);
+      const rawRows = [
+        { id: '1', title: 'One', secret: cipher1 },
+        { id: '2', title: 'Two', secret: cipher2 },
+        { id: '3', title: 'Plain', secret: 'unencrypted-legacy' },
+      ];
+      const chainable = {
+        from: vi.fn().mockReturnThis(),
+        where: vi.fn().mockResolvedValue(rawRows),
+      };
+      const db = { select: vi.fn().mockReturnValue(chainable) };
+      const repo = createRepository({
+        entity,
+        table,
+        db: db as any,
+        auth: makeAuth(),
+        encryptionKey: key,
+      });
+
+      const rows = await repo.findMany();
+      expect(rows).toEqual([
+        { id: '1', title: 'One', secret: 'alpha' },
+        { id: '2', title: 'Two', secret: 'beta' },
+        { id: '3', title: 'Plain', secret: 'unencrypted-legacy' },
+      ]);
+      // Original row objects remain unmodified
+      expect(rawRows[0]?.secret).toBe(cipher1);
+      expect(rawRows[1]?.secret).toBe(cipher2);
+    });
+  });
 });

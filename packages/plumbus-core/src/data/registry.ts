@@ -1,5 +1,6 @@
 import type { PgTableWithColumns } from 'drizzle-orm/pg-core';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
+import { type DecimalSize, exactDecimalFields } from '../fields/exact-decimal.js';
 import type { AuditService } from '../types/audit.js';
 import type { DataService, Repository } from '../types/context.js';
 import type { EntityDefinition } from '../types/entity.js';
@@ -10,10 +11,13 @@ import { collectMaskedFieldsFromEntities, getMaskedFields } from './mask-fields.
 import { generateDrizzleSchema } from './schema-generator.js';
 
 interface RegisteredEntityMeta {
+  index: number;
   entity: EntityDefinition;
   table: PgTableWithColumns<any>;
   maskedFields: string[];
+  maskedFieldSet: ReadonlySet<string> | undefined;
   encryptedFields: string[];
+  exactDecimals: ReadonlyMap<string, DecimalSize>;
 }
 
 /**
@@ -26,25 +30,43 @@ export class EntityRegistry {
   private tables = new Map<string, PgTableWithColumns<any>>();
   private meta = new Map<string, RegisteredEntityMeta>();
   private cachedMaskedFieldNames: string[] | null = null;
+  private cachedEntityNames: string[] | null = null;
 
   /**
    * Register an entity definition. Generates and caches its Drizzle schema
-   * plus precomputed masked and encrypted field lists.
+   * plus precomputed masked, encrypted, and exact-decimal field metadata.
    */
   register(entity: EntityDefinition): void {
     if (this.entities.has(entity.name)) {
       throw new Error(`Entity "${entity.name}" is already registered`);
     }
     const table = generateDrizzleSchema(entity);
+    const maskedFields = getMaskedFields(entity);
+    const maskedFieldSet = maskedFields.length > 0 ? new Set(maskedFields) : undefined;
+    const encryptedFields = getEncryptedFields(entity);
+    const exactDecimals = exactDecimalFields(entity.fields);
+    const index = this.meta.size;
+
     this.entities.set(entity.name, entity);
     this.tables.set(entity.name, table);
     this.meta.set(entity.name, {
+      index,
       entity,
       table,
-      maskedFields: getMaskedFields(entity),
-      encryptedFields: getEncryptedFields(entity),
+      maskedFields,
+      maskedFieldSet,
+      encryptedFields,
+      exactDecimals,
     });
     this.cachedMaskedFieldNames = null;
+    this.cachedEntityNames = null;
+  }
+
+  private getEntityNames(): string[] {
+    if (!this.cachedEntityNames) {
+      this.cachedEntityNames = Array.from(this.meta.keys());
+    }
+    return this.cachedEntityNames;
   }
 
   /**
@@ -106,35 +128,137 @@ export class EntityRegistry {
     /** AES-256-GCM key for encrypted string fields */
     encryptionKey?: Buffer;
   }): DataService {
-    const dataService: Record<string, Repository> = {};
+    const meta = this.meta;
+    const snapshotSize = meta.size;
+    const cache: Record<string, Repository> = {};
+    let deleted: Set<string> | undefined;
+    let hasCustomKeys = false;
+    const registry = this;
 
-    for (const [name, entry] of this.meta) {
-      Object.defineProperty(dataService, name, {
-        enumerable: true,
-        configurable: true,
-        get() {
-          const repo = createRepository({
-            entity: entry.entity,
-            table: entry.table,
-            db: options.db,
-            auth: options.auth,
-            audit: options.audit,
-            bypassTenantScope: options.bypassTenantScope,
-            encryptionKey: options.encryptionKey,
-            maskedFields: entry.maskedFields,
-            encryptedFields: entry.encryptedFields,
-          });
-          Object.defineProperty(dataService, name, {
-            value: repo,
-            enumerable: true,
-            writable: true,
-            configurable: true,
-          });
-          return repo;
-        },
+    const getEntry = (prop: string): RegisteredEntityMeta | undefined => {
+      if (deleted?.has(prop)) return undefined;
+      const entry = meta.get(prop);
+      return entry !== undefined && entry.index < snapshotSize ? entry : undefined;
+    };
+
+    const getOrCreate = (prop: string, entry: RegisteredEntityMeta): Repository => {
+      if (Object.hasOwn(cache, prop)) {
+        return cache[prop] as Repository;
+      }
+      const repo = createRepository({
+        entity: entry.entity,
+        table: entry.table,
+        db: options.db,
+        auth: options.auth,
+        audit: options.audit,
+        bypassTenantScope: options.bypassTenantScope,
+        encryptionKey: options.encryptionKey,
+        maskedFields: entry.maskedFields,
+        maskedFieldSet: entry.maskedFieldSet,
+        encryptedFields: entry.encryptedFields,
+        exactDecimals: entry.exactDecimals,
       });
-    }
+      cache[prop] = repo;
+      return repo;
+    };
 
-    return dataService;
+    return new Proxy(cache, {
+      get(target, prop, receiver) {
+        if (typeof prop === 'string') {
+          if (Object.hasOwn(target, prop)) {
+            return target[prop];
+          }
+          const entry = getEntry(prop);
+          if (entry !== undefined) {
+            return getOrCreate(prop, entry);
+          }
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+      has(target, prop) {
+        if (typeof prop === 'string') {
+          if (Object.hasOwn(target, prop)) return true;
+          if (getEntry(prop) !== undefined) return true;
+        }
+        return Reflect.has(target, prop);
+      },
+      set(target, prop, value) {
+        if (typeof prop === 'string') {
+          deleted?.delete(prop);
+          const entry = meta.get(prop);
+          if (entry === undefined || entry.index >= snapshotSize) {
+            hasCustomKeys = true;
+          }
+        } else {
+          hasCustomKeys = true;
+        }
+        return Reflect.set(target, prop, value);
+      },
+      defineProperty(target, prop, descriptor) {
+        if (typeof prop === 'string') {
+          deleted?.delete(prop);
+          const entry = meta.get(prop);
+          if (entry === undefined || entry.index >= snapshotSize) {
+            hasCustomKeys = true;
+          }
+        } else {
+          hasCustomKeys = true;
+        }
+        return Reflect.defineProperty(target, prop, descriptor);
+      },
+      deleteProperty(target, prop) {
+        if (typeof prop === 'string') {
+          const entry = meta.get(prop);
+          if (entry !== undefined && entry.index < snapshotSize) {
+            if (!deleted) deleted = new Set();
+            deleted.add(prop);
+          }
+        }
+        return Reflect.deleteProperty(target, prop);
+      },
+      ownKeys(target) {
+        const allNames = registry.getEntityNames();
+        if (!hasCustomKeys && !deleted && allNames.length === snapshotSize) {
+          return allNames;
+        }
+        const keys: (string | symbol)[] = [];
+        for (let i = 0; i < snapshotSize; i++) {
+          const name = allNames[i];
+          if (name !== undefined && !deleted?.has(name)) {
+            keys.push(name);
+          }
+        }
+        if (hasCustomKeys) {
+          for (const key of Reflect.ownKeys(target)) {
+            if (typeof key === 'string') {
+              const entry = meta.get(key);
+              if (entry !== undefined && entry.index < snapshotSize && !deleted?.has(key)) {
+                continue;
+              }
+            }
+            keys.push(key);
+          }
+        }
+        return keys;
+      },
+      getOwnPropertyDescriptor(target, prop) {
+        if (typeof prop === 'string') {
+          if (Object.hasOwn(target, prop)) {
+            return Reflect.getOwnPropertyDescriptor(target, prop);
+          }
+          const entry = getEntry(prop);
+          if (entry !== undefined) {
+            return {
+              enumerable: true,
+              configurable: true,
+              get() {
+                return getOrCreate(prop, entry);
+              },
+            };
+          }
+        }
+        return Reflect.getOwnPropertyDescriptor(target, prop);
+      },
+    });
   }
 }

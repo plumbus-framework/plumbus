@@ -127,4 +127,91 @@ describe('evaluateAccess', () => {
     expect(result.allowed).toBe(false);
     expect(result.reason).toContain('Tenant context required');
   });
+
+  it('never serves stale cache when an unfrozen policy or its arrays are mutated', () => {
+    const roles = ['admin', 'ops'];
+    const serviceAccounts = Array.from({ length: 12 }, (_, i) => `svc-${i}`);
+    const scopes = Array.from({ length: 12 }, (_, i) => `scope:${i}`);
+    const policy: AccessPolicy = { roles, serviceAccounts, scopes };
+    const auth = makeAuth({
+      userId: 'user-1',
+      roles: ['editor'],
+      scopes: Array.from({ length: 12 }, (_, i) => `scope:${i}`),
+    });
+
+    // Initially denied because caller lacks admin/ops
+    expect(evaluateAccess(policy, auth).allowed).toBe(false);
+
+    // Mutate unfrozen roles array in place → must immediately allow
+    roles.push('editor');
+    expect(evaluateAccess(policy, auth).allowed).toBe(true);
+
+    // Mutate unfrozen scopes array in place → must immediately deny
+    scopes.push('scope:extra');
+    const deniedScope = evaluateAccess(policy, auth);
+    expect(deniedScope.allowed).toBe(false);
+    expect(deniedScope.reason).toBe('Missing scopes: scope:extra');
+
+    // Mutate unfrozen serviceAccounts in place → must immediately allow service account
+    serviceAccounts.push('user-1');
+    expect(evaluateAccess(policy, auth).allowed).toBe(true);
+
+    // Shallowly frozen policy with unfrozen nested arrays must also never cache stale data
+    const nestedRoles = ['admin'];
+    const shallowFrozenPolicy = Object.freeze({ roles: nestedRoles });
+    expect(evaluateAccess(shallowFrozenPolicy, makeAuth({ roles: ['editor'] })).allowed).toBe(
+      false,
+    );
+    nestedRoles.push('editor');
+    expect(evaluateAccess(shallowFrozenPolicy, makeAuth({ roles: ['editor'] })).allowed).toBe(true);
+  });
+
+  it('handles deeply frozen large policies (250 roles, 250 scopes, 20 service accounts)', () => {
+    const roles = Object.freeze(Array.from({ length: 250 }, (_, i) => `role_${i}`));
+    const scopes = Object.freeze(Array.from({ length: 250 }, (_, i) => `scope:${i}`));
+    const serviceAccounts = Object.freeze(Array.from({ length: 20 }, (_, i) => `svc_${i}`));
+    const policy: AccessPolicy = Object.freeze({
+      tenantScoped: true,
+      roles,
+      scopes,
+      serviceAccounts,
+    });
+
+    // Service account hit via cached Set
+    expect(
+      evaluateAccess(
+        policy,
+        makeAuth({ userId: 'svc_19', roles: [], scopes: [], tenantId: undefined }),
+      ).allowed,
+    ).toBe(true);
+
+    // Role & scope allow via cached Set + scope Set
+    const fullAuth = makeAuth({
+      roles: ['unrelated', 'role_249'],
+      scopes: [...scopes].reverse(),
+    });
+    expect(evaluateAccess(policy, fullAuth).allowed).toBe(true);
+
+    // Missing two scopes reported in policy order
+    const missingAuth = makeAuth({
+      roles: ['role_0'],
+      scopes: scopes.filter((s) => s !== 'scope:10' && s !== 'scope:200'),
+    });
+    const missingResult = evaluateAccess(policy, missingAuth);
+    expect(missingResult.allowed).toBe(false);
+    expect(missingResult.reason).toBe('Missing scopes: scope:10, scope:200');
+
+    // Empty auth scopes reports all missing scopes
+    const emptyScopeResult = evaluateAccess(policy, makeAuth({ roles: ['role_0'], scopes: [] }));
+    expect(emptyScopeResult.allowed).toBe(false);
+    expect(emptyScopeResult.reason).toContain('Missing scopes: scope:0');
+
+    // Deprecated internal flag maps to system role on deeply frozen policy
+    const systemPolicy: AccessPolicy = Object.freeze({
+      roles: Object.freeze(['admin', 'system']),
+    });
+    expect(evaluateAccess(systemPolicy, makeAuth({ roles: [], internal: true })).allowed).toBe(
+      true,
+    );
+  });
 });
