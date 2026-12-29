@@ -1049,5 +1049,86 @@ describe('schema cloner: Round 6 isolation, cycles, toJSON nesting, and built-in
       cloneToolDefinition(makeDefinition({ m: rollbackMap, deep40 })),
     ) as { m: Map<string, unknown> };
     expect(clonedRollback.m.size).toBe(0);
+
+    // (g) R14 regressions:
+    // - Earlier clones (e.g. on Date extra props or prior sibling) do not bypass visible toJSON(key)
+    //   inside a later key-cyclic class instance
+    let r14Calls = 0;
+    const r14Shared = {
+      secret: 'RAW',
+      toJSON(k: string) {
+        return k === 'a' ? this : 'ok';
+      },
+    };
+    class R14Holder {
+      c = {
+        toJSON() {
+          r14Calls += 1;
+          return r14Calls === 1 ? { c: this } : {};
+        },
+      };
+      b = r14Shared;
+    }
+    const r14Cloned = fieldDefault(
+      cloneToolDefinition(
+        makeDefinition({
+          date: Object.assign(new Date(0), { a: r14Shared }),
+          o: new R14Holder(),
+        }),
+      ),
+    ) as { o: { b: unknown } };
+    expect(r14Cloned.o.b).toBe('ok');
+
+    // - Layered cyclic class graph stays O(N) (no exponential blowup across nested class frames)
+    let layeredReads = 0;
+    class Branch {
+      l?: Branch;
+      r?: Branch;
+      back?: Branch;
+      constructor(child?: Branch) {
+        this.l = child;
+        this.r = child;
+      }
+    }
+    const layeredLeaf = new Branch();
+    Object.defineProperty(layeredLeaf, 'count', {
+      enumerable: true,
+      get() {
+        layeredReads += 1;
+        return layeredReads;
+      },
+    });
+    let layeredRoot = layeredLeaf;
+    for (let i = 0; i < 20; i++) {
+      layeredRoot = new Branch(layeredRoot);
+    }
+    layeredLeaf.back = layeredRoot;
+    const tLayered = performance.now();
+    cloneToolDefinition(makeDefinition(layeredRoot));
+    expect(layeredReads).toBe(1);
+    expect(performance.now() - tLayered).toBeLessThan(500);
+
+    // - Failed hidden toJSON materialization rolls back partial clones cleanly
+    const badChild: Record<string, unknown> = {};
+    const badFromHook = {
+      child: badChild,
+      get boom() {
+        throw new Error('bad');
+      },
+    };
+    badChild.parent = badFromHook;
+    const badHook = {
+      toJSON() {
+        return badFromHook;
+      },
+    };
+    const badHookMap = new Map<unknown, unknown>([
+      ['first', new Set([badHook])],
+      ['second', badChild],
+    ]);
+    const clonedBadHookMap = fieldDefault(
+      cloneToolDefinition(makeDefinition({ m: badHookMap })),
+    ) as { m: Map<string, unknown> };
+    expect(clonedBadHookMap.m.has('second')).toBe(false);
   });
 });

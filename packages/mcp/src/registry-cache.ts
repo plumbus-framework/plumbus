@@ -309,16 +309,29 @@ function createToJsonContext(): ToJsonContext {
  */
 interface CloneState {
   readonly clones: WeakMap<object, unknown>;
+  readonly cloneSeqs?: WeakMap<object, number>;
   readonly ancestorClones?: WeakMap<object, unknown>;
   readonly active: Set<object>;
   readonly entryAdded?: object[];
   reuse: boolean;
+  cyclic: boolean;
+  reuseMinSeq: number;
+  nextSeq: number;
   nonPlainDepth: number;
   hidden?: boolean;
 }
 
 function createCloneState(): CloneState {
-  return { clones: new WeakMap(), active: new Set(), reuse: false, nonPlainDepth: 0 };
+  return {
+    clones: new WeakMap(),
+    cloneSeqs: new WeakMap(),
+    active: new Set(),
+    reuse: false,
+    cyclic: false,
+    reuseMinSeq: 0,
+    nextSeq: 0,
+    nonPlainDepth: 0,
+  };
 }
 
 /**
@@ -336,6 +349,9 @@ function hiddenContentState(state: CloneState): CloneState {
     active: state.active,
     entryAdded: [],
     reuse: true,
+    cyclic: true,
+    reuseMinSeq: 0,
+    nextSeq: 0,
     nonPlainDepth: state.nonPlainDepth,
     hidden: true,
   };
@@ -346,6 +362,9 @@ function recordClone(state: CloneState, source: object, cloned: unknown): void {
     state.entryAdded.push(source);
   }
   state.clones.set(source, cloned);
+  if (state.cloneSeqs !== undefined) {
+    state.cloneSeqs.set(source, ++state.nextSeq);
+  }
 }
 
 function rollbackHiddenEntry(state: CloneState, mark: number): void {
@@ -436,6 +455,7 @@ function tryInvokeToJson(
   }
   keySet.add(key);
   toJsonCtx.nestedDepth += 1;
+  const hiddenMark = state.entryAdded?.length;
   try {
     let resolved: unknown;
     try {
@@ -462,6 +482,9 @@ function tryInvokeToJson(
     }
     return materialized;
   } catch (err) {
+    if (hiddenMark !== undefined) {
+      rollbackHiddenEntry(state, hiddenMark);
+    }
     if (err === TO_JSON_LIMIT_EXCEEDED) throw err;
     if (toJsonCtx.nestedDepth === 1) {
       toJsonCtx.nestedExpansions = 0;
@@ -839,7 +862,9 @@ function cloneSchemaValue(
   if (value === null || typeof value !== 'object') return value;
 
   if (state.reuse && state.clones.has(value)) {
-    return state.clones.get(value);
+    if (state.cyclic || state.hidden || (state.cloneSeqs?.get(value) ?? -1) >= state.reuseMinSeq) {
+      return state.clones.get(value);
+    }
   }
 
   if (depth >= MAX_CLONE_DEPTH) {
@@ -858,6 +883,8 @@ function cloneSchemaValue(
 
   if (state.active.has(value)) {
     state.reuse = true;
+    state.cyclic = true;
+    state.reuseMinSeq = 0;
     if (state.clones.has(value)) {
       return state.clones.get(value);
     }
@@ -868,7 +895,11 @@ function cloneSchemaValue(
   }
 
   const prevReuse = state.reuse;
-  const scopeReuse = !isPlain && !state.hidden && !prevReuse;
+  const prevReuseMinSeq = state.reuseMinSeq;
+  const scopeReuse = !isPlain && !state.hidden && !prevReuse && !state.cyclic;
+  if (scopeReuse) {
+    state.reuseMinSeq = state.nextSeq + 1;
+  }
   if (!isPlain) state.nonPlainDepth += 1;
   state.active.add(value);
   try {
@@ -877,12 +908,14 @@ function cloneSchemaValue(
     return cloneNonPlainObject(value, depth, state, toJsonCtx);
   } catch (err) {
     state.clones.delete(value);
+    state.cloneSeqs?.delete(value);
     throw err;
   } finally {
     state.active.delete(value);
     if (!isPlain) state.nonPlainDepth -= 1;
-    if (scopeReuse) {
+    if (scopeReuse && !state.cyclic) {
       state.reuse = prevReuse;
+      state.reuseMinSeq = prevReuseMinSeq;
     }
   }
 }
