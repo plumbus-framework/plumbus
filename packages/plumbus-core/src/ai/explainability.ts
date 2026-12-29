@@ -106,6 +106,21 @@ function classifyWrappableForReadOnce(value: unknown): 'plain' | 'instance' | 'n
   }
 }
 
+const KEYS_DEP = Symbol('readOnceKeysDep');
+
+function isArrayIndex(prop: PropertyKey): boolean {
+  if (typeof prop !== 'string') return false;
+  const n = Number(prop);
+  return Number.isInteger(n) && n >= 0 && n < 0xffffffff && String(n) === prop;
+}
+
+interface DepSubscription {
+  ownerObj: object;
+  cache: Map<PropertyKey, CachedRead>;
+  prop: PropertyKey;
+  deps: Map<object, Set<PropertyKey>>;
+}
+
 /**
  * Wrap an input object graph in a lazy read-once caching view so security
  * scanning, prompt serialization, and explainability snapshotting share a
@@ -116,13 +131,12 @@ export function createReadOnceView<T>(root: T): T {
   const proxies = new WeakMap<object, object>();
   const proxyTargets = new WeakMap<object, object>();
   // Fine-grained dependency tracking: maps `(depTarget, depProp)` -> set of
-  // `{ cache, prop }` entries that read it while evaluating a getter. Only
-  // getters that actually depended on a mutated property are invalidated,
-  // avoiding cyclic recursion and preserving unrelated cached getter reads.
-  const depSubscribers = new WeakMap<
-    object,
-    Map<PropertyKey, Set<{ cache: Map<PropertyKey, CachedRead>; prop: PropertyKey }>>
-  >();
+  // `DepSubscription` entries that read it while evaluating a getter, and
+  // `ownerSubscriptions` maps `(ownerObj, ownerProp)` -> its active
+  // `DepSubscription` so stale subscriptions are detached before re-evaluation
+  // or upon invalidation. Propagation is transitive via an iterative worklist.
+  const depSubscribers = new WeakMap<object, Map<PropertyKey, Set<DepSubscription>>>();
+  const ownerSubscriptions = new WeakMap<object, Map<PropertyKey, DepSubscription>>();
   const activeGetterDeps: Map<object, Set<PropertyKey>>[] = [];
 
   function recordDepRead(target: object, prop: PropertyKey): void {
@@ -136,12 +150,52 @@ export function createReadOnceView<T>(root: T): T {
     props.add(prop);
   }
 
+  function detachSubscription(sub: DepSubscription): void {
+    for (const [depTarget, depProps] of sub.deps) {
+      const byProp = depSubscribers.get(depTarget);
+      if (!byProp) continue;
+      for (const dp of depProps) {
+        const subs = byProp.get(dp);
+        if (!subs) continue;
+        subs.delete(sub);
+        if (subs.size === 0) {
+          byProp.delete(dp);
+        }
+      }
+    }
+    const ownerMap = ownerSubscriptions.get(sub.ownerObj);
+    if (ownerMap && ownerMap.get(sub.prop) === sub) {
+      ownerMap.delete(sub.prop);
+    }
+  }
+
+  function detachOwnerSubscription(ownerObj: object, ownerProp: PropertyKey): void {
+    const ownerMap = ownerSubscriptions.get(ownerObj);
+    const existing = ownerMap?.get(ownerProp);
+    if (existing) {
+      detachSubscription(existing);
+    }
+  }
+
   function registerGetterDeps(
     deps: Map<object, Set<PropertyKey>>,
+    ownerObj: object,
     ownerCache: Map<PropertyKey, CachedRead>,
     ownerProp: PropertyKey,
   ): void {
-    const entry = { cache: ownerCache, prop: ownerProp };
+    detachOwnerSubscription(ownerObj, ownerProp);
+    const entry: DepSubscription = {
+      ownerObj,
+      cache: ownerCache,
+      prop: ownerProp,
+      deps,
+    };
+    let ownerMap = ownerSubscriptions.get(ownerObj);
+    if (ownerMap === undefined) {
+      ownerMap = new Map();
+      ownerSubscriptions.set(ownerObj, ownerMap);
+    }
+    ownerMap.set(ownerProp, entry);
     for (const [depTarget, depProps] of deps) {
       let byProp = depSubscribers.get(depTarget);
       if (byProp === undefined) {
@@ -159,63 +213,150 @@ export function createReadOnceView<T>(root: T): T {
     }
   }
 
-  function notifyDependents(target: object, prop: PropertyKey, isArrTarget: boolean): void {
-    const byProp = depSubscribers.get(target);
-    if (!byProp) return;
-    const keysToNotify: PropertyKey[] = [prop];
-    if (isArrTarget && prop !== 'length') {
-      keysToNotify.push('length');
+  function notifyKeys(startTarget: object, startKeys: PropertyKey[]): void {
+    const queue: [object, PropertyKey][] = [];
+    for (const key of startKeys) {
+      queue.push([startTarget, key]);
     }
-    for (const k of keysToNotify) {
-      const subs = byProp.get(k);
-      if (!subs) continue;
-      for (const sub of subs) {
-        sub.cache.delete(sub.prop);
+    const visited = new Map<object, Set<PropertyKey>>();
+    let head = 0;
+    while (head < queue.length) {
+      const item = queue[head++];
+      if (!item) continue;
+      const [target, prop] = item;
+      let seenProps = visited.get(target);
+      if (seenProps === undefined) {
+        seenProps = new Set();
+        visited.set(target, seenProps);
       }
-      byProp.delete(k);
+      if (seenProps.has(prop)) continue;
+      seenProps.add(prop);
+
+      const byProp = depSubscribers.get(target);
+      if (!byProp) continue;
+      const subs = byProp.get(prop);
+      if (!subs || subs.size === 0) continue;
+      const snapshot = [...subs];
+      for (const sub of snapshot) {
+        sub.cache.delete(sub.prop);
+        detachSubscription(sub);
+        queue.push([sub.ownerObj, sub.prop]);
+      }
     }
   }
 
+  function notifyDependents(
+    target: object,
+    prop: PropertyKey,
+    isArrTarget: boolean,
+    opts?: { structureChanged?: boolean; prevArrayLength?: number; nextArrayLength?: number },
+  ): void {
+    const keysToNotify: PropertyKey[] = [prop];
+    if (opts?.structureChanged) {
+      keysToNotify.push(KEYS_DEP);
+    }
+    if (isArrTarget) {
+      if (prop === 'length') {
+        const prevLen = opts?.prevArrayLength;
+        const nextLen = opts?.nextArrayLength;
+        if (prevLen !== undefined && nextLen !== undefined && nextLen < prevLen) {
+          keysToNotify.push(KEYS_DEP);
+          const byProp = depSubscribers.get(target);
+          if (byProp) {
+            for (const key of byProp.keys()) {
+              if (isArrayIndex(key) && Number(key) >= nextLen) {
+                keysToNotify.push(key);
+              }
+            }
+          }
+        }
+      } else if (isArrayIndex(prop)) {
+        keysToNotify.push('length');
+      }
+    }
+    notifyKeys(target, keysToNotify);
+  }
+
   // Unwrap any read-once proxies held directly or inside newly assigned plain
-  // arrays/objects IN PLACE (preserving object identity, alias sharing, cyclic
-  // references, and later caller writes, while inspecting descriptors so
-  // getters are never invoked during unwrapping).
-  function unwrapInPlace(value: unknown, seen: WeakSet<object>): void {
-    if (value === null || typeof value !== 'object') return;
+  // arrays/objects. Mutable or configurable properties are unwrapped IN PLACE
+  // (preserving object identity, alias sharing, cyclic references, and later
+  // caller writes, while inspecting descriptors so getters are never invoked).
+  // If an immutable (frozen / non-writable & non-configurable) plain container
+  // holds a proxy, return an unwrapped clone with matching prototype,
+  // descriptors, and extensibility so `structuredClone` never sees a proxy.
+  function unwrapPlain(value: unknown, seen: WeakMap<object, unknown>): unknown {
+    if (value === null || typeof value !== 'object') return value;
     const obj = value as object;
-    if (proxyTargets.has(obj) || seen.has(obj)) return;
+    const direct = proxyTargets.get(obj);
+    if (direct !== undefined) return direct;
+    if (seen.has(obj)) return seen.get(obj);
     let proto: object | null;
     try {
       proto = Object.getPrototypeOf(obj);
     } catch {
-      return;
+      return value;
     }
-    if (proto !== Array.prototype && proto !== Object.prototype && proto !== null) {
-      return;
+    const isArrObj = Array.isArray(obj);
+    if (isArrObj ? proto !== Array.prototype : proto !== Object.prototype && proto !== null) {
+      return value;
     }
-    seen.add(obj);
-    for (const key of Reflect.ownKeys(obj)) {
+    seen.set(obj, obj);
+    let needsClone = false;
+    const ownKeys = Reflect.ownKeys(obj);
+    const replacements = new Map<PropertyKey, unknown>();
+    for (const key of ownKeys) {
       const desc = Reflect.getOwnPropertyDescriptor(obj, key);
       if (!desc || !('value' in desc)) continue;
-      const val = desc.value;
-      if (val === null || typeof val !== 'object') continue;
-      const direct = proxyTargets.get(val as object);
-      if (direct !== undefined) {
-        if (desc.writable) {
-          Reflect.defineProperty(obj, key, { ...desc, value: direct });
+      const unwrappedChild = unwrapPlain(desc.value, seen);
+      if (unwrappedChild !== desc.value) {
+        if (desc.writable || desc.configurable) {
+          Reflect.defineProperty(obj, key, { ...desc, value: unwrappedChild });
+        } else {
+          needsClone = true;
+          replacements.set(key, unwrappedChild);
         }
-      } else {
-        unwrapInPlace(val, seen);
       }
     }
+    if (!needsClone) return obj;
+
+    const clone: object = isArrObj
+      ? []
+      : proto === Object.prototype
+        ? {}
+        : (Object.create(proto) as object);
+    seen.set(obj, clone);
+    for (const key of ownKeys) {
+      if (isArrObj && key === 'length') continue;
+      const desc = Reflect.getOwnPropertyDescriptor(obj, key);
+      if (!desc) continue;
+      if ('value' in desc) {
+        const val = replacements.has(key) ? replacements.get(key) : desc.value;
+        Reflect.defineProperty(clone, key, { ...desc, value: val });
+      } else {
+        Reflect.defineProperty(clone, key, desc);
+      }
+    }
+    if (isArrObj) {
+      const lenDesc = Reflect.getOwnPropertyDescriptor(obj, 'length');
+      (clone as unknown[]).length = (obj as unknown[]).length;
+      if (lenDesc && !lenDesc.writable) {
+        Reflect.defineProperty(clone, 'length', {
+          value: (obj as unknown[]).length,
+          writable: false,
+        });
+      }
+    }
+    if (!Reflect.isExtensible(obj)) {
+      Reflect.preventExtensions(clone);
+    }
+    return clone;
   }
 
   function unwrap<V>(value: V): V {
     if (value === null || typeof value !== 'object') return value;
     const direct = proxyTargets.get(value as unknown as object);
     if (direct !== undefined) return direct as V;
-    unwrapInPlace(value, new WeakSet<object>());
-    return value;
+    return unwrapPlain(value, new WeakMap<object, unknown>()) as V;
   }
 
   function wrap<V>(value: V): V {
@@ -248,11 +389,27 @@ export function createReadOnceView<T>(root: T): T {
     const accessorCache = new Map<PropertyKey, CachedRead>();
     const toJsonCache = new Map<unknown, CachedRead>();
 
-    const invalidateAfterMutation = (prop: PropertyKey): void => {
-      accessorCache.delete(prop);
-      if (activeGetterDeps.length === 0) {
-        notifyDependents(obj, prop, isArr);
+    const invalidateAllInstanceGetters = (): void => {
+      if (kind !== 'instance') return;
+      const cachedKeys = [...accessorCache.keys()];
+      if (cachedKeys.length === 0) return;
+      accessorCache.clear();
+      for (const k of cachedKeys) {
+        detachOwnerSubscription(obj, k);
       }
+      notifyKeys(obj, cachedKeys);
+    };
+
+    const invalidateAfterMutation = (
+      prop: PropertyKey,
+      opts?: { structureChanged?: boolean; prevArrayLength?: number; nextArrayLength?: number },
+    ): void => {
+      accessorCache.delete(prop);
+      detachOwnerSubscription(obj, prop);
+      if (kind === 'instance') {
+        invalidateAllInstanceGetters();
+      }
+      notifyDependents(obj, prop, isArr, opts);
     };
     const wrappedMethods = new Map<
       PropertyKey,
@@ -302,7 +459,14 @@ export function createReadOnceView<T>(root: T): T {
       let entry = wrappedMethods.get(prop);
       if (!entry || entry.fn !== fn) {
         const wrapped = function (this: unknown, ...args: unknown[]) {
-          return fn.apply(this === proxy ? obj : this, args);
+          const targetThis = this === proxy ? obj : this;
+          try {
+            return fn.apply(targetThis, args);
+          } finally {
+            if (targetThis === obj) {
+              invalidateAllInstanceGetters();
+            }
+          }
         };
         entry = { fn, wrapped };
         wrappedMethods.set(prop, entry);
@@ -367,12 +531,23 @@ export function createReadOnceView<T>(root: T): T {
       }
     };
 
+    const pruneShadowKeys = (targetShadow: object): void => {
+      if (Reflect.isExtensible(targetShadow)) return;
+      for (const key of Reflect.ownKeys(targetShadow)) {
+        if (isArr && key === 'length') continue;
+        if (Reflect.getOwnPropertyDescriptor(obj, key) === undefined) {
+          Reflect.deleteProperty(targetShadow, key);
+        }
+      }
+    };
+
     const getterReceiver: object =
       receiverShadow !== undefined
         ? new Proxy(receiverShadow, {
             get(_t, p) {
               const sd = Reflect.getOwnPropertyDescriptor(receiverShadow, p);
               if (sd && !sd.configurable && 'value' in sd && !sd.writable) {
+                recordDepRead(obj, p);
                 return sd.value;
               }
               return Reflect.get(proxy, p, proxy);
@@ -380,10 +555,17 @@ export function createReadOnceView<T>(root: T): T {
             set(_t, p, newVal) {
               const unwrapped = unwrap(newVal);
               const own = Reflect.getOwnPropertyDescriptor(obj, p);
+              const existed = own !== undefined;
+              const prevArrayLength = isArr ? (obj as unknown[]).length : undefined;
               const setReceiver = own && 'value' in own ? obj : getterReceiver;
               const ok = Reflect.set(obj, p, unwrapped, setReceiver);
               if (ok) {
-                invalidateAfterMutation(p);
+                const nextArrayLength = isArr ? (obj as unknown[]).length : undefined;
+                invalidateAfterMutation(p, {
+                  structureChanged: !existed,
+                  prevArrayLength,
+                  nextArrayLength,
+                });
                 const sd = Reflect.getOwnPropertyDescriptor(receiverShadow, p);
                 if (sd && 'value' in sd && sd.writable) {
                   Reflect.defineProperty(receiverShadow, p, {
@@ -402,12 +584,29 @@ export function createReadOnceView<T>(root: T): T {
               return ok;
             },
             defineProperty(_t, p, desc) {
+              const prevDesc = Reflect.getOwnPropertyDescriptor(obj, p);
+              const prevArrayLength = isArr ? (obj as unknown[]).length : undefined;
               const sourceDesc: PropertyDescriptor =
                 'value' in desc ? { ...desc, value: unwrap(desc.value) } : desc;
               const ok = Reflect.defineProperty(obj, p, sourceDesc);
               if (!ok) return false;
-              if ('value' in desc || 'get' in desc || 'set' in desc) {
-                invalidateAfterMutation(p);
+              const nextArrayLength = isArr ? (obj as unknown[]).length : undefined;
+              const enumerableChanged =
+                prevDesc !== undefined &&
+                'enumerable' in desc &&
+                desc.enumerable !== prevDesc.enumerable;
+              if (
+                'value' in desc ||
+                'get' in desc ||
+                'set' in desc ||
+                !prevDesc ||
+                enumerableChanged
+              ) {
+                invalidateAfterMutation(p, {
+                  structureChanged: !prevDesc || enumerableChanged,
+                  prevArrayLength,
+                  nextArrayLength,
+                });
               }
               const existingSd = Reflect.getOwnPropertyDescriptor(receiverShadow, p);
               if (
@@ -433,9 +632,12 @@ export function createReadOnceView<T>(root: T): T {
               return true;
             },
             deleteProperty(_t, p) {
+              const existed = Reflect.getOwnPropertyDescriptor(obj, p) !== undefined;
               const ok = Reflect.deleteProperty(obj, p);
               if (ok) {
-                invalidateAfterMutation(p);
+                if (existed) {
+                  invalidateAfterMutation(p, { structureChanged: true });
+                }
                 Reflect.deleteProperty(receiverShadow, p);
                 Reflect.deleteProperty(shadow, p);
               }
@@ -452,15 +654,25 @@ export function createReadOnceView<T>(root: T): T {
               return Reflect.isExtensible(receiverShadow);
             },
             has(_t, p) {
+              recordDepRead(obj, p);
+              recordDepRead(obj, KEYS_DEP);
               return Reflect.has(obj, p);
             },
             ownKeys() {
+              recordDepRead(obj, KEYS_DEP);
+              pruneShadowKeys(receiverShadow);
               return Reflect.ownKeys(obj);
             },
             getOwnPropertyDescriptor(_t, p) {
-              syncReceiverNonExtensible();
+              recordDepRead(obj, p);
               const desc = Reflect.getOwnPropertyDescriptor(obj, p);
-              if (!desc) return undefined;
+              if (!desc) {
+                if (!Reflect.isExtensible(obj)) syncReceiverNonExtensible();
+                return undefined;
+              }
+              if (!Reflect.isExtensible(obj) && !desc.configurable) {
+                syncReceiverNonExtensible();
+              }
               const sd = Reflect.getOwnPropertyDescriptor(receiverShadow, p);
               if (isArr && p === 'length') {
                 return {
@@ -516,7 +728,7 @@ export function createReadOnceView<T>(root: T): T {
             }
             accessorCache.set(prop, cached);
             if (deps.size > 0) {
-              registerGetterDeps(deps, accessorCache, prop);
+              registerGetterDeps(deps, obj, accessorCache, prop);
             }
           }
           if (!cached.ok) throw cached.error;
@@ -536,9 +748,18 @@ export function createReadOnceView<T>(root: T): T {
       },
       set(_target, prop, newVal) {
         const unwrapped = unwrap(newVal);
-        const ok = Reflect.set(obj, prop, unwrapped, obj);
+        const own = Reflect.getOwnPropertyDescriptor(obj, prop);
+        const existed = own !== undefined;
+        const prevArrayLength = isArr ? (obj as unknown[]).length : undefined;
+        const setReceiver = own && 'value' in own ? obj : getterReceiver;
+        const ok = Reflect.set(obj, prop, unwrapped, setReceiver);
         if (ok) {
-          invalidateAfterMutation(prop);
+          const nextArrayLength = isArr ? (obj as unknown[]).length : undefined;
+          invalidateAfterMutation(prop, {
+            structureChanged: !existed,
+            prevArrayLength,
+            nextArrayLength,
+          });
           const shadowDesc = Reflect.getOwnPropertyDescriptor(shadow, prop);
           if (shadowDesc && 'value' in shadowDesc && shadowDesc.writable) {
             Reflect.defineProperty(shadow, prop, {
@@ -559,15 +780,24 @@ export function createReadOnceView<T>(root: T): T {
         return ok;
       },
       defineProperty(_target, prop, desc) {
+        const prevDesc = Reflect.getOwnPropertyDescriptor(obj, prop);
+        const prevArrayLength = isArr ? (obj as unknown[]).length : undefined;
         const sourceDesc: PropertyDescriptor =
           'value' in desc ? { ...desc, value: unwrap(desc.value) } : desc;
         const ok = Reflect.defineProperty(obj, prop, sourceDesc);
         if (!ok) return false;
+        const nextArrayLength = isArr ? (obj as unknown[]).length : undefined;
+        const enumerableChanged =
+          prevDesc !== undefined && 'enumerable' in desc && desc.enumerable !== prevDesc.enumerable;
         // Only invalidate cached accessor reads when the descriptor actually
-        // replaces the value or accessor; freezing/sealing (`configurable: false`)
-        // leaves an unchanged getter's cached read intact.
-        if ('value' in desc || 'get' in desc || 'set' in desc) {
-          invalidateAfterMutation(prop);
+        // replaces the value/accessor or alters own-key structure; freezing/sealing
+        // (`configurable: false`) leaves an unchanged getter's cached read intact.
+        if ('value' in desc || 'get' in desc || 'set' in desc || !prevDesc || enumerableChanged) {
+          invalidateAfterMutation(prop, {
+            structureChanged: !prevDesc || enumerableChanged,
+            prevArrayLength,
+            nextArrayLength,
+          });
         }
 
         const existingShadowDesc = Reflect.getOwnPropertyDescriptor(shadow, prop);
@@ -594,9 +824,12 @@ export function createReadOnceView<T>(root: T): T {
         return true;
       },
       deleteProperty(_target, prop) {
+        const existed = Reflect.getOwnPropertyDescriptor(obj, prop) !== undefined;
         const ok = Reflect.deleteProperty(obj, prop);
         if (ok) {
-          invalidateAfterMutation(prop);
+          if (existed) {
+            invalidateAfterMutation(prop, { structureChanged: true });
+          }
           Reflect.deleteProperty(shadow, prop);
           if (receiverShadow !== undefined) {
             Reflect.deleteProperty(receiverShadow, prop);
@@ -615,15 +848,25 @@ export function createReadOnceView<T>(root: T): T {
         return Reflect.isExtensible(shadow);
       },
       has(_target, prop) {
+        recordDepRead(obj, prop);
+        recordDepRead(obj, KEYS_DEP);
         return Reflect.has(obj, prop);
       },
       ownKeys() {
+        recordDepRead(obj, KEYS_DEP);
+        pruneShadowKeys(shadow);
         return Reflect.ownKeys(obj);
       },
       getOwnPropertyDescriptor(_target, prop) {
-        syncShadowNonExtensible(shadow);
+        recordDepRead(obj, prop);
         const desc = Reflect.getOwnPropertyDescriptor(obj, prop);
-        if (!desc) return undefined;
+        if (!desc) {
+          if (!Reflect.isExtensible(obj)) syncShadowNonExtensible(shadow);
+          return undefined;
+        }
+        if (!Reflect.isExtensible(obj) && !desc.configurable) {
+          syncShadowNonExtensible(shadow);
+        }
         const shadowDesc = Reflect.getOwnPropertyDescriptor(shadow, prop);
         if (isArr && prop === 'length') {
           return {

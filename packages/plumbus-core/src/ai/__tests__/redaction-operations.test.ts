@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { definePrompt } from '../../define/definePrompt.js';
 import { createAIService, singleProviderConfig } from '../ai-service.js';
-import { createExplainabilityTracker } from '../explainability.js';
+import { createExplainabilityTracker, createReadOnceView } from '../explainability.js';
 import { PromptRegistry } from '../prompt-registry.js';
 import type { AIProviderAdapter, ProviderStreamEvent } from '../provider.js';
 import type { RAGPipeline } from '../rag/pipeline.js';
@@ -1799,6 +1799,298 @@ describe('single-read explainability and prompt consistency', () => {
     expect(pair[0]?.c).toBe(aliasHolder.child);
     expect(pair[1]?.c).toBe(aliasHolder.child);
     expect(() => structuredClone(pair)).not.toThrow();
+
+    // R12 regressions:
+    // 1. Transitive getter invalidation (outer -> inner -> n)
+    const transitive: Record<string, unknown> = {
+      _n: 3,
+      get inner() {
+        return this._n;
+      },
+      get outer() {
+        return this.inner;
+      },
+    };
+    Object.defineProperty(transitive, 'toJSON', {
+      enumerable: false,
+      configurable: true,
+      value() {
+        const before = this.outer;
+        this._n = 5;
+        const after = this.outer;
+        return { before, after };
+      },
+    });
+
+    // 2. Class instance getters invalidated on direct property write, setter write, and method call
+    class Counter {
+      _n = 1;
+      get dbl() {
+        return this._n * 2;
+      }
+      set val(v: number) {
+        this._n = v;
+      }
+      bump() {
+        this._n += 3;
+      }
+    }
+    const classParent: Record<string, unknown> = {
+      child: new Counter(),
+      get parentDbl() {
+        return (this.child as Counter).dbl;
+      },
+    };
+    Object.defineProperty(classParent, 'toJSON', {
+      enumerable: false,
+      configurable: true,
+      value() {
+        const c = this.child as Counter;
+        const a = this.parentDbl;
+        c._n = 5;
+        const b = this.parentDbl;
+        c.val = 7;
+        const d = this.parentDbl;
+        c.bump();
+        const e = this.parentDbl;
+        return { a, b, d, e };
+      },
+    });
+
+    // 3. Plain object setter write via proxy.set invalidates dependent getters
+    const setterParent: Record<string, unknown> = {
+      child: {
+        _n: 1,
+        get dbl() {
+          return this._n * 2;
+        },
+        set n(v: number) {
+          this._n = v;
+        },
+      },
+      get total() {
+        return (this.child as { dbl: number }).dbl;
+      },
+    };
+    Object.defineProperty(setterParent, 'toJSON', {
+      enumerable: false,
+      configurable: true,
+      value() {
+        const before = this.total;
+        (this.child as { n: number }).n = 5;
+        const after = this.total;
+        return { before, after };
+      },
+    });
+
+    // 4. Array non-index property write does NOT invalidate length; length truncation DOES invalidate removed index
+    let arrLenGetterReads = 0;
+    const arrSub: number[] & { memo?: number } = [10, 20, 30];
+    const arrayParent: Record<string, unknown> = {
+      arr: arrSub,
+      get lenTag() {
+        arrLenGetterReads += 1;
+        return `${(this.arr as number[]).length}-${arrLenGetterReads}`;
+      },
+      get third() {
+        return (this.arr as number[])[2];
+      },
+    };
+    Object.defineProperty(arrayParent, 'toJSON', {
+      enumerable: false,
+      configurable: true,
+      value() {
+        const tag1 = this.lenTag;
+        (this.arr as number[] & { memo?: number }).memo = 1;
+        const tag2 = this.lenTag;
+        const beforeThird = this.third;
+        (this.arr as number[]).length = 1;
+        const afterThird = this.third;
+        return { tag1, tag2, beforeThird, afterThird };
+      },
+    });
+
+    // 5. Conditional getter detaches obsolete subscriptions when switching branches
+    let condReads = 0;
+    const condObj: Record<string, unknown> = {
+      useA: true,
+      a: 'A1',
+      b: 'B1',
+      get picked() {
+        condReads += 1;
+        return this.useA ? this.a : this.b;
+      },
+    };
+    Object.defineProperty(condObj, 'toJSON', {
+      enumerable: false,
+      configurable: true,
+      value() {
+        const v1 = this.picked;
+        this.useA = false;
+        const v2 = this.picked;
+        this.a = 'A2'; // obsolete dependency — must NOT trigger a 3rd read
+        const v3 = this.picked;
+        return { v1, v2, v3 };
+      },
+    });
+
+    // 6. Object.keys / `in` / delete tracking
+    const keysObj: Record<string, unknown> = {
+      items: { a: 1 } as Record<string, number>,
+      get count() {
+        return Object.keys(this.items as Record<string, number>).length;
+      },
+      get hasB() {
+        return 'b' in (this.items as Record<string, number>);
+      },
+    };
+    Object.defineProperty(keysObj, 'toJSON', {
+      enumerable: false,
+      configurable: true,
+      value() {
+        const c1 = this.count;
+        const h1 = this.hasB;
+        (this.items as Record<string, number>).b = 2;
+        const c2 = this.count;
+        const h2 = this.hasB;
+        delete (this.items as Record<string, number>).a;
+        const c3 = this.count;
+        return { c1, h1, c2, h2, c3 };
+      },
+    });
+
+    // 7. Frozen & configurable-readonly container unwrapping + frozen array child check
+    const rawLeaf = { id: 'leaf' };
+    const frozenChildArr = Object.freeze([1, 2, 3]);
+    const freezeHolder: Record<string, unknown> = {
+      child: rawLeaf,
+      frozenChildArr,
+      box: null,
+      frozenBoxArr: null,
+      cfgReadonly: null,
+    };
+    Object.defineProperty(freezeHolder, 'toJSON', {
+      enumerable: false,
+      configurable: true,
+      value() {
+        this.box = Object.freeze({ c: this.child });
+        this.frozenBoxArr = Object.freeze([this.child]);
+        const cfgObj: Record<string, unknown> = {};
+        Object.defineProperty(cfgObj, 'c', {
+          value: this.child,
+          writable: false,
+          configurable: true,
+          enumerable: true,
+        });
+        this.cfgReadonly = cfgObj;
+        return {
+          childFrozen: Object.isFrozen(this.frozenChildArr),
+          boxId: (this.box as { c: { id: string } }).c.id,
+        };
+      },
+    });
+
+    // 8. Non-extensible class instance with own getter deleting a configurable own property
+    class DeletingNonExtensible {
+      tmp: string | undefined = 'gone';
+      constructor() {
+        Object.defineProperty(this, 'val', {
+          enumerable: true,
+          configurable: true,
+          get: () => {
+            delete this.tmp;
+            return 'ok';
+          },
+        });
+        Object.preventExtensions(this);
+      }
+    }
+    const nonExtInstance = new DeletingNonExtensible();
+
+    // 9. 24-level shared DAG with 1,000 mutations finishes fast without blowup
+    const dagLeaf: Record<string, unknown> = { v: 1 };
+    let dagRoot: Record<string, unknown> = dagLeaf;
+    for (let i = 0; i < 24; i++) {
+      dagRoot = { l: dagRoot, r: dagRoot };
+    }
+    const dagView = createReadOnceView(dagRoot);
+    let cursor: Record<string, unknown> = dagView;
+    for (let i = 0; i < 24; i++) {
+      cursor = cursor.l as Record<string, unknown>;
+    }
+    const tDag = performance.now();
+    for (let i = 0; i < 1000; i++) {
+      cursor.v = i;
+    }
+    expect(cursor.v).toBe(999);
+    expect(dagLeaf.v).toBe(999);
+    expect(performance.now() - tDag).toBeLessThan(500);
+
+    const tracker3 = createExplainabilityTracker();
+    let capturedPrompt3 = '';
+    const complete3 = vi.fn(async (req: { prompt: string }) => {
+      capturedPrompt3 = req.prompt;
+      return {
+        content: '{"ok":true}',
+        model: 'local',
+        usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+      };
+    });
+    const service3 = createAIService(
+      singleProviderConfig({ name: 'local', complete: complete3 } as unknown as AIProviderAdapter, {
+        explainability: tracker3,
+      }),
+    );
+
+    await service3.generate({
+      prompt: 'r12Check',
+      input: {
+        transitive,
+        classParent,
+        setterParent,
+        arrayParent,
+        condObj,
+        keysObj,
+        freezeHolder,
+        nonExtInstance,
+      },
+    });
+
+    expect(arrLenGetterReads).toBe(1);
+    expect(condReads).toBe(2);
+    expect(capturedPrompt3).toContain('"transitive":{"before":3,"after":5}');
+    expect(capturedPrompt3).toContain('"classParent":{"a":2,"b":10,"d":14,"e":20}');
+    expect(capturedPrompt3).toContain('"setterParent":{"before":2,"after":10}');
+    expect(capturedPrompt3).toContain('"arrayParent":{"tag1":"3-1","tag2":"3-1","beforeThird":30}');
+    expect(capturedPrompt3).toContain('"condObj":{"v1":"A1","v2":"B1","v3":"B1"}');
+    expect(capturedPrompt3).toContain('"keysObj":{"c1":1,"h1":false,"c2":2,"h2":true,"c3":1}');
+    expect(capturedPrompt3).toContain('"freezeHolder":{"childFrozen":true,"boxId":"leaf"}');
+    expect(capturedPrompt3).toContain('"nonExtInstance":{"tmp":"gone","val":"ok"}');
+
+    const rec3 = tracker3.getRecords()[0];
+    expect(rec3?.input.transitive).toEqual({ before: 3, after: 5 });
+    expect(rec3?.input.classParent).toEqual({ a: 2, b: 10, d: 14, e: 20 });
+    expect(rec3?.input.setterParent).toEqual({ before: 2, after: 10 });
+    expect(rec3?.input.arrayParent).toEqual({
+      tag1: '3-1',
+      tag2: '3-1',
+      beforeThird: 30,
+      afterThird: undefined,
+    });
+    expect(rec3?.input.condObj).toEqual({ v1: 'A1', v2: 'B1', v3: 'B1' });
+    expect(rec3?.input.keysObj).toEqual({ c1: 1, h1: false, c2: 2, h2: true, c3: 1 });
+    expect(rec3?.input.freezeHolder).toEqual({ childFrozen: true, boxId: 'leaf' });
+    expect(rec3?.input.nonExtInstance).toEqual({ val: 'ok' });
+
+    // Frozen & readonly containers were unwrapped cleanly (no proxies leaked)
+    expect((freezeHolder.box as { c: unknown }).c).toBe(rawLeaf);
+    expect(Object.isFrozen(freezeHolder.box)).toBe(true);
+    expect((freezeHolder.frozenBoxArr as unknown[])[0]).toBe(rawLeaf);
+    expect(Object.isFrozen(freezeHolder.frozenBoxArr)).toBe(true);
+    expect((freezeHolder.cfgReadonly as { c: unknown }).c).toBe(rawLeaf);
+    expect(() => structuredClone(freezeHolder.box)).not.toThrow();
+    expect(() => structuredClone(freezeHolder.frozenBoxArr)).not.toThrow();
+    expect(() => structuredClone(freezeHolder.cfgReadonly)).not.toThrow();
   });
 
   it.each([
