@@ -142,11 +142,15 @@ export function createReadOnceView<T>(root: T): T {
     }
 
     const isUserProxy = nodeTypes.isProxy(obj);
-    const shadow: object = isArr
-      ? []
-      : objProto === Object.prototype
-        ? {}
-        : (Object.create(objProto) as object);
+    const makeShadow = (): object =>
+      isArr
+        ? objProto === Array.prototype
+          ? []
+          : (Object.setPrototypeOf([], objProto) as object)
+        : objProto === Object.prototype
+          ? {}
+          : (Object.create(objProto) as object);
+    const shadow: object = makeShadow();
     const accessorCache = new Map<PropertyKey, CachedRead>();
     const toJsonCache = new Map<unknown, CachedRead>();
     const wrappedMethods = new Map<
@@ -215,21 +219,134 @@ export function createReadOnceView<T>(root: T): T {
       return wrap(raw);
     }
 
-    // For plain non-proxy objects, run getters with a lightweight receiver whose
-    // target is `obj` (so `Object.defineProperty(this, ..., { configurable: false })`,
-    // `Object.freeze(this)`, and `delete this.x` mutate `obj` directly without
-    // locking `shadow` or breaking nested read-once), while property reads on
-    // `this` (e.g. `this.child.tag`) still route through `proxy` for read-once caching.
+    // For plain non-proxy objects, run getters and `toJSON` with a lightweight
+    // receiver backed by its own fresh shadow (`receiverShadow`, distinct from
+    // `shadow`). Because `receiverShadow` is not pre-frozen, property reads on
+    // frozen parents (e.g. `this.child.tag`) still delegate through `proxy` for
+    // read-once caching without violating Proxy invariants; writes/defineProperty
+    // /deleteProperty unwrap values onto `obj` and invalidate `accessorCache`
+    // while keeping `shadow` unlocked for downstream serialization.
     let proxy: object;
+    const receiverShadow: object | undefined =
+      kind === 'plain' && !isUserProxy ? makeShadow() : undefined;
     const getterReceiver: object =
-      kind === 'plain' && !isUserProxy
-        ? new Proxy(obj, {
-            get(t, p) {
-              const d = Reflect.getOwnPropertyDescriptor(t, p);
-              if (d && !d.configurable && 'value' in d && !d.writable) {
-                return d.value;
+      receiverShadow !== undefined
+        ? new Proxy(receiverShadow, {
+            get(_t, p) {
+              const sd = Reflect.getOwnPropertyDescriptor(receiverShadow, p);
+              if (sd && !sd.configurable && 'value' in sd && !sd.writable) {
+                return sd.value;
               }
               return Reflect.get(proxy, p, proxy);
+            },
+            set(_t, p, newVal) {
+              const ok = Reflect.set(obj, p, unwrap(newVal), obj);
+              if (ok) {
+                accessorCache.delete(p);
+              }
+              return ok;
+            },
+            defineProperty(_t, p, desc) {
+              const sourceDesc: PropertyDescriptor =
+                'value' in desc ? { ...desc, value: unwrap(desc.value) } : desc;
+              const ok = Reflect.defineProperty(obj, p, sourceDesc);
+              if (!ok) return false;
+              if ('value' in desc || 'get' in desc || 'set' in desc) {
+                accessorCache.delete(p);
+              }
+              const existingSd = Reflect.getOwnPropertyDescriptor(receiverShadow, p);
+              if (
+                desc.configurable === false ||
+                !Reflect.isExtensible(receiverShadow) ||
+                (existingSd !== undefined && !existingSd.configurable)
+              ) {
+                const fullSource = Reflect.getOwnPropertyDescriptor(obj, p);
+                let mirrored: PropertyDescriptor;
+                if (isArr && p === 'length') {
+                  mirrored = { ...(fullSource ?? sourceDesc), value: (obj as unknown[]).length };
+                } else if ('value' in desc) {
+                  mirrored = { ...(fullSource ?? sourceDesc), value: desc.value };
+                } else if (existingSd !== undefined && 'value' in existingSd) {
+                  mirrored = desc;
+                } else if (fullSource && 'value' in fullSource) {
+                  mirrored = { ...fullSource, value: wrapForGet(p, fullSource.value) };
+                } else {
+                  mirrored = fullSource ?? sourceDesc;
+                }
+                Reflect.defineProperty(receiverShadow, p, mirrored);
+              }
+              return true;
+            },
+            deleteProperty(_t, p) {
+              const ok = Reflect.deleteProperty(obj, p);
+              if (ok) {
+                accessorCache.delete(p);
+                Reflect.deleteProperty(receiverShadow, p);
+              }
+              return ok;
+            },
+            preventExtensions() {
+              const ok = Reflect.preventExtensions(obj);
+              if (!ok) return false;
+              if (!Reflect.isExtensible(receiverShadow)) return true;
+              if (isArr && Reflect.getOwnPropertyDescriptor(receiverShadow, 'length')?.writable) {
+                (receiverShadow as unknown[]).length = (obj as unknown[]).length;
+              }
+              for (const key of Reflect.ownKeys(obj)) {
+                if (isArr && key === 'length') continue;
+                if (Reflect.getOwnPropertyDescriptor(receiverShadow, key) !== undefined) continue;
+                const sourceDesc = Reflect.getOwnPropertyDescriptor(obj, key);
+                if (sourceDesc) {
+                  const mirrored: PropertyDescriptor =
+                    'value' in sourceDesc
+                      ? { ...sourceDesc, value: wrapForGet(key, sourceDesc.value) }
+                      : sourceDesc;
+                  Reflect.defineProperty(receiverShadow, key, mirrored);
+                }
+              }
+              return Reflect.preventExtensions(receiverShadow);
+            },
+            isExtensible() {
+              return Reflect.isExtensible(receiverShadow);
+            },
+            has(_t, p) {
+              return Reflect.has(obj, p);
+            },
+            ownKeys() {
+              return Reflect.ownKeys(obj);
+            },
+            getOwnPropertyDescriptor(_t, p) {
+              const desc = Reflect.getOwnPropertyDescriptor(obj, p);
+              if (!desc) return undefined;
+              const sd = Reflect.getOwnPropertyDescriptor(receiverShadow, p);
+              if (isArr && p === 'length') {
+                return {
+                  value: (obj as unknown[]).length,
+                  writable: sd?.writable ?? desc.writable ?? true,
+                  enumerable: false,
+                  configurable: false,
+                };
+              }
+              if (sd && !sd.configurable) {
+                return sd;
+              }
+              if (!('value' in desc)) {
+                return {
+                  enumerable: desc.enumerable ?? false,
+                  configurable: true,
+                  get: desc.get,
+                  set: desc.set,
+                };
+              }
+              return {
+                enumerable: desc.enumerable ?? false,
+                configurable: true,
+                writable: desc.writable ?? true,
+                value: desc.value,
+              };
+            },
+            getPrototypeOf() {
+              return objProto;
             },
           })
         : obj;

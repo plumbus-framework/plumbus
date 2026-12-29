@@ -1459,6 +1459,132 @@ describe('single-read explainability and prompt consistency', () => {
   it.each([
     false,
     true,
+  ])('handles frozen-parent toJSON child caching, mutating/redefining toJSON without proxy leaks, and readonly Array subclasses (security=%s)', async (withSecurity) => {
+    let capturedPrompt = '';
+    const complete = vi.fn(async (req: { prompt: string }) => {
+      capturedPrompt = req.prompt;
+      return {
+        content: '{"ok":true}',
+        model: 'local',
+        usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+      };
+    });
+    const provider = { name: 'local', complete } as unknown as AIProviderAdapter;
+    const tracker = createExplainabilityTracker();
+    const service = createAIService(
+      singleProviderConfig(provider, {
+        explainability: tracker,
+        ...(withSecurity
+          ? {
+              security: {
+                mode: 'redact' as const,
+                entities: [
+                  {
+                    name: 'User',
+                    fields: {
+                      ssn: {
+                        type: 'string' as const,
+                        options: { classification: 'highly_sensitive' as const },
+                      },
+                    },
+                  },
+                ],
+              },
+            }
+          : {}),
+      }),
+    );
+
+    class Rows extends Array<number> {}
+    const rows = new Rows(1, 2);
+
+    let frozenChildReads = 0;
+    const frozenParent = Object.freeze({
+      child: {
+        get tag() {
+          frozenChildReads += 1;
+          if (frozenChildReads > 1) throw new Error('repeated child read');
+          return 'single';
+        },
+      },
+      toJSON() {
+        return { tag: this.child.tag, child: this.child };
+      },
+    });
+
+    const trimmedObj = {
+      _v: ' a ',
+      get v() {
+        return this._v;
+      },
+      set v(x: string) {
+        this._v = x;
+      },
+      toJSON() {
+        this.v = this.v.trim();
+        return this;
+      },
+    };
+
+    const redefinedObj = {
+      get v() {
+        return 'old';
+      },
+      toJSON() {
+        Object.defineProperty(this, 'v', {
+          get: () => 'new',
+          enumerable: true,
+          configurable: true,
+        });
+        return this;
+      },
+    };
+
+    const copyTarget: { child: { k: number }; copy?: { k: number }; toJSON(): unknown } = {
+      child: { k: 42 },
+      toJSON() {
+        this.copy = this.child;
+        return this;
+      },
+    };
+
+    const readonlySchema = z.object({
+      frozenParent: z.unknown().readonly(),
+      trimmedObj: z.unknown(),
+      redefinedObj: z.unknown(),
+      copyTarget: z.unknown(),
+      rows: z.unknown().readonly(),
+    });
+    const parsedInput = readonlySchema.parse({
+      frozenParent,
+      trimmedObj,
+      redefinedObj,
+      copyTarget,
+      rows,
+    });
+
+    await service.generate({ prompt: 'r9Check', input: parsedInput });
+
+    expect(frozenChildReads).toBe(1);
+    expect(capturedPrompt).toContain('"frozenParent":{"tag":"single","child":{"tag":"single"}}');
+    expect(capturedPrompt).toContain('"trimmedObj":{"_v":"a","v":"a"}');
+    expect(capturedPrompt).toContain('"redefinedObj":{"v":"new"}');
+    expect(capturedPrompt).toContain('"rows":[1,2]');
+
+    // Caller's input must NOT hold any read-once proxy after generate()
+    expect(copyTarget.copy).toBe(copyTarget.child);
+    expect(() => structuredClone(copyTarget.copy)).not.toThrow();
+
+    const record = tracker.getRecords()[0];
+    expect(record?.input.frozenParent).toEqual({ tag: 'single', child: { tag: 'single' } });
+    expect(record?.input.trimmedObj).toEqual({ _v: 'a', v: 'a' });
+    expect(record?.input.redefinedObj).toEqual({ v: 'new' });
+    expect(Array.from(record?.input.rows as number[])).toEqual([1, 2]);
+  });
+
+  it.each([
+    false,
+    true,
   ])('invokes a shared nested object getter once across direct properties, Map, and Set (security=%s)', async (withSecurity) => {
     let capturedPrompt = '';
     const complete = vi.fn(async (req: { prompt: string }) => {
