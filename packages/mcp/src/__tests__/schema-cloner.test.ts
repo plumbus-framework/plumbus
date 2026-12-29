@@ -786,6 +786,27 @@ describe('schema cloner: Round 6 isolation, cycles, toJSON nesting, and built-in
     expect(clonedRepeated.first.get('back')?.has(clonedRepeated.first)).toBe(true);
     expect(clonedRepeated.second.get('back')?.has(clonedRepeated.second)).toBe(true);
 
+    // Repeated indirect Map cycle across restart AND hidden hook returning `{ self: m }` across restart
+    const clonedRepeatedRestart = fieldDefault(
+      cloneToolDefinition(makeDefinition({ first: repeatedMap, second: repeatedMap, z: deep40 })),
+    ) as { first: Map<string, Set<unknown>>; second: Map<string, Set<unknown>> };
+    expect(clonedRepeatedRestart.first.get('back')?.has(clonedRepeatedRestart.first)).toBe(true);
+    expect(clonedRepeatedRestart.second.get('back')?.has(clonedRepeatedRestart.second)).toBe(true);
+
+    let selfHookCalls = 0;
+    const mapWithSelfHook = new Map<unknown, unknown>();
+    mapWithSelfHook.set('h', {
+      toJSON() {
+        selfHookCalls += 1;
+        return { self: mapWithSelfHook };
+      },
+    });
+    const clonedSelfHook = fieldDefault(
+      cloneToolDefinition(makeDefinition({ m: mapWithSelfHook, z: deep40 })),
+    ) as { m: Map<string, { self: unknown }> };
+    expect(selfHookCalls).toBe(1);
+    expect(clonedSelfHook.m.get('h')?.self).toBe(clonedSelfHook.m);
+
     // (c) Hidden references to visible ancestors preserved (Map, Set, Error.cause, RegExp.lastIndex)
     class Box {
       m: Map<string, unknown>;
@@ -820,23 +841,47 @@ describe('schema cloner: Round 6 isolation, cycles, toJSON nesting, and built-in
     };
     expect(clonedRe.re.lastIndex).toBe(clonedRe.re);
 
-    // (d) Failed hidden object entry is still omitted after restart (never leaked as partial object)
+    // (d) Failed hidden object entry is omitted even when referenced twice in the same Map (with or without restart)
     const failingHidden = {
       a: 1,
       get fail() {
         throw new Error('hidden getter boom');
       },
     };
+    const clonedFailMapNoRestart = fieldDefault(
+      cloneToolDefinition(
+        makeDefinition({
+          m: new Map<unknown, unknown>([
+            ['a', failingHidden],
+            ['b', failingHidden],
+          ]),
+        }),
+      ),
+    ) as { m: Map<string, unknown> };
+    expect(clonedFailMapNoRestart.m.size).toBe(0);
     const clonedFailMap = fieldDefault(
       cloneToolDefinition(
-        makeDefinition({ m: new Map<unknown, unknown>([['bad', failingHidden]]), deep40 }),
+        makeDefinition({
+          m: new Map<unknown, unknown>([
+            ['a', failingHidden],
+            ['b', failingHidden],
+          ]),
+          deep40,
+        }),
       ),
     ) as { m: Map<string, unknown> };
     expect(clonedFailMap.m.size).toBe(0);
 
-    // (e) Visible one-shot toJSON hook after a key-cycle is still replayed across restart without leaking raw fields
+    // (e) Visible one-shot toJSON hook (including repeated reference) after key-cycle/object-cycle
+    //     replays across restart without leaking raw fields, and hidden clones never bypass visible toJSON
     let cycleCalls = 0;
     let onceCalls = 0;
+    const keyAwareShared = {
+      secret: 'RAW',
+      toJSON(k: string) {
+        return k === '' ? this : 'ok';
+      },
+    };
     class Holder {
       c = {
         toJSON() {
@@ -844,6 +889,8 @@ describe('schema cloner: Round 6 isolation, cycles, toJSON nesting, and built-in
           return cycleCalls === 1 ? { c: this } : 'done';
         },
       };
+      m = new Map<unknown, unknown>([['k', keyAwareShared]]);
+      visible = keyAwareShared;
       once = {
         secret: 'RAW',
         toJSON() {
@@ -852,11 +899,31 @@ describe('schema cloner: Round 6 isolation, cycles, toJSON nesting, and built-in
           return 'ok';
         },
       };
+      second = this.once;
     }
     const clonedCycleHolder = fieldDefault(
       cloneToolDefinition(makeDefinition({ o: new Holder(), z: deep40 })),
-    ) as { o: { once: unknown } };
+    ) as { o: { once: unknown; second: unknown; visible: unknown } };
     expect(onceCalls).toBe(1);
     expect(clonedCycleHolder.o.once).toBe('ok');
+    expect(clonedCycleHolder.o.second).toBe('ok');
+    expect(clonedCycleHolder.o.visible).toBe('ok');
+
+    // Without restart: hidden clone of keyAwareShared must not short-circuit visible toJSON
+    let cycleCallsNoRestart = 0;
+    class HolderNoRestart {
+      c = {
+        toJSON() {
+          cycleCallsNoRestart += 1;
+          return cycleCallsNoRestart === 1 ? { c: this } : 'done';
+        },
+      };
+      m = new Map<unknown, unknown>([['k', keyAwareShared]]);
+      visible = keyAwareShared;
+    }
+    const clonedNoRestart = fieldDefault(
+      cloneToolDefinition(makeDefinition({ o: new HolderNoRestart() })),
+    ) as { o: { visible: unknown } };
+    expect(clonedNoRestart.o.visible).toBe('ok');
   });
 });

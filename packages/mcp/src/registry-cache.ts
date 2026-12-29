@@ -288,9 +288,9 @@ const TYPED_ARRAY_CTORS_BY_TAG: Record<
 };
 
 type FastPassToJsonOutcome =
-  | { kind: 'materialized'; value: unknown }
+  | { kind: 'materialized'; value: unknown; triggeredReuse?: boolean }
   | { kind: 'resolved'; value: unknown }
-  | { kind: 'none' };
+  | { kind: 'none'; triggeredReuse?: boolean };
 
 interface ToJsonContext {
   readonly resolving: Map<object, Set<string>>;
@@ -323,18 +323,32 @@ function createToJsonContext(): ToJsonContext {
  */
 interface CloneState {
   readonly clones: WeakMap<object, unknown>;
+  readonly ancestorClones?: WeakMap<object, unknown>;
   readonly active: Set<object>;
   reuse: boolean;
   hidden?: boolean;
+  referencedAncestor?: boolean;
 }
 
 function createCloneState(): CloneState {
   return { clones: new WeakMap(), active: new Set(), reuse: false };
 }
 
-/** State for content `JSON.stringify` never visits. Shares `clones` and `active` so hidden references to visible ancestors stay intact while cycles stay local and hook outcomes memoize in `toJsonCtx.hiddenOutcomes`. */
+/**
+ * State for content `JSON.stringify` never visits (`Map`/`Set` entries, `Error.cause`,
+ * `RegExp.lastIndex`). Uses its own `clones` map so hidden clones never leak into or
+ * short-circuit visible serialization or repeated container clones, while keeping a
+ * read-only fallback to `ancestorClones` + shared `active` so hidden references back
+ * to visible ancestors keep their cloned identity.
+ */
 function hiddenContentState(state: CloneState): CloneState {
-  return { clones: state.clones, active: state.active, reuse: true, hidden: true };
+  return {
+    clones: new WeakMap(),
+    ancestorClones: state.ancestorClones ?? state.clones,
+    active: state.active,
+    reuse: true,
+    hidden: true,
+  };
 }
 
 /**
@@ -405,8 +419,12 @@ function tryInvokeToJson(
     }
   }
   if (cachedOutcome !== undefined) {
-    if (cachedOutcome.kind === 'none') return NO_TO_JSON_RESULT;
+    if (cachedOutcome.kind === 'none') {
+      if (cachedOutcome.triggeredReuse && state !== undefined) state.reuse = true;
+      return NO_TO_JSON_RESULT;
+    }
     if (cachedOutcome.kind === 'materialized') {
+      if (cachedOutcome.triggeredReuse && state !== undefined) state.reuse = true;
       if (state?.reuse && cachedOutcome.value !== undefined) {
         state.clones.set(value, cachedOutcome.value);
       }
@@ -470,6 +488,8 @@ function tryInvokeToJson(
   }
   keySet.add(key);
   const logMark = toJsonCtx.fastPassLog.length;
+  const reuseBefore = state?.reuse === true;
+  const ancestorRefBefore = state?.referencedAncestor === true;
   toJsonCtx.nestedDepth += 1;
   try {
     let resolved: unknown;
@@ -480,18 +500,28 @@ function tryInvokeToJson(
         resolved = (value as { toJSON: (key: string) => unknown }).toJSON(key);
       } catch (err) {
         if (err === RESTART_WITH_STATE || err === TO_JSON_LIMIT_EXCEEDED) throw err;
-        recordOutcome({ kind: 'none' });
+        recordOutcome({
+          kind: 'none',
+          ...(!reuseBefore && state?.reuse === true ? { triggeredReuse: true } : {}),
+        });
         return NO_TO_JSON_RESULT;
       }
     }
     if (resolved === value) {
       if (toJsonCtx.nestedDepth === 1) toJsonCtx.nestedExpansions = 0;
-      recordOutcome({ kind: 'none' });
+      recordOutcome({
+        kind: 'none',
+        ...(!reuseBefore && state?.reuse === true ? { triggeredReuse: true } : {}),
+      });
       return NO_TO_JSON_RESULT;
     }
     if (typeof resolved === 'function' || typeof resolved === 'symbol') {
       if (toJsonCtx.nestedDepth === 1) toJsonCtx.nestedExpansions = 0;
-      recordOutcome({ kind: 'materialized', value: undefined });
+      recordOutcome({
+        kind: 'materialized',
+        value: undefined,
+        ...(!reuseBefore && state?.reuse === true ? { triggeredReuse: true } : {}),
+      });
       return undefined;
     }
     let materialized: unknown;
@@ -515,7 +545,20 @@ function tryInvokeToJson(
     // descending into its subtree, so discard any nested fast-pass outcomes recorded
     // inside this subtree to prevent stale entries from mis-replaying on later siblings.
     discardNestedFastPassSince(logMark);
-    recordOutcome({ kind: 'materialized', value: materialized });
+    const triggeredReuse = !reuseBefore && state?.reuse === true;
+    const touchedAncestor = !ancestorRefBefore && state?.referencedAncestor === true;
+    if (isHidden && touchedAncestor) {
+      // Hidden hook returned a reference back to an active visible ancestor (e.g. `{ self: m }`):
+      // store the raw resolved value so a depth-32 restart rebinds it to pass 2's ancestor clone
+      // without invoking `toJSON()` a second time.
+      recordOutcome({ kind: 'resolved', value: resolved });
+    } else {
+      recordOutcome({
+        kind: 'materialized',
+        value: materialized,
+        ...(triggeredReuse ? { triggeredReuse: true } : {}),
+      });
+    }
     if (state?.reuse && materialized !== undefined) {
       state.clones.set(value, materialized);
     }
@@ -526,7 +569,10 @@ function tryInvokeToJson(
       toJsonCtx.nestedExpansions = 0;
     }
     discardNestedFastPassSince(logMark);
-    recordOutcome({ kind: 'none' });
+    recordOutcome({
+      kind: 'none',
+      ...(!reuseBefore && state?.reuse === true ? { triggeredReuse: true } : {}),
+    });
     return NO_TO_JSON_RESULT;
   } finally {
     toJsonCtx.nestedDepth -= 1;
@@ -946,13 +992,23 @@ function cloneSchemaValue(
 
   if (activeState.active.has(value)) {
     activeState.reuse = true;
-    return activeState.clones.get(value);
+    if (activeState.clones.has(value)) {
+      return activeState.clones.get(value);
+    }
+    if (activeState.ancestorClones?.has(value)) {
+      activeState.referencedAncestor = true;
+      return activeState.ancestorClones.get(value);
+    }
+    return undefined;
   }
   activeState.active.add(value);
   try {
     if (isArray) return cloneArray(value, depth, activeState, toJsonCtx);
     if (isPlain) return clonePlainObjectProperties(value, depth, activeState, toJsonCtx);
     return cloneNonPlainObject(value, depth, activeState, toJsonCtx);
+  } catch (err) {
+    activeState.clones.delete(value);
+    throw err;
   } finally {
     activeState.active.delete(value);
   }
