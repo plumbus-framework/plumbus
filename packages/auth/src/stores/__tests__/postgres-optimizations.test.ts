@@ -116,10 +116,11 @@ function createSimPostgres(options: SimOptions = {}) {
     txSnapshot: SimTxRow[];
     mutatedSessions: boolean;
     mutatedTx: boolean;
+    abortedError?: unknown;
   }) {
     function unsafe(query: string, params: unknown[] = []) {
       let arrayMode = false;
-      const run = async () => {
+      const runInner = async () => {
         const normalized = query.replace(/\s+/g, ' ').trim();
         queryLog.push(normalized);
         options.onQuery?.(normalized, params);
@@ -617,6 +618,20 @@ function createSimPostgres(options: SimOptions = {}) {
         return [];
       };
 
+      const run = async () => {
+        try {
+          return await runInner();
+        } catch (err) {
+          // Model postgres.js 3.4.8 transaction error retention: any rejected query
+          // inside a transaction scope poisons that scope unless isolated by a driver
+          // savepoint (`tx.transaction(...)` / `client.savepoint(...)`).
+          if (txState && txState.abortedError === undefined) {
+            txState.abortedError = err;
+          }
+          throw err;
+        }
+      };
+
       let promise: Promise<unknown[]> | undefined;
       const getPromise = () => {
         if (!promise) promise = run();
@@ -639,7 +654,15 @@ function createSimPostgres(options: SimOptions = {}) {
       async begin<T>(fn: (client: ReturnType<typeof makeClient>) => Promise<T>): Promise<T> {
         queryLog.push('BEGIN');
         if (rttMs > 0) await sleep(rttMs);
-        const state = {
+        const state: {
+          isolation: string;
+          heldLocks: Set<string>;
+          sessionsSnapshot: SimSessionRow[];
+          txSnapshot: SimTxRow[];
+          mutatedSessions: boolean;
+          mutatedTx: boolean;
+          abortedError?: unknown;
+        } = {
           isolation: defaultIsolation,
           heldLocks: new Set<string>(),
           sessionsSnapshot: sessions.map((s) => ({ ...s })),
@@ -649,6 +672,9 @@ function createSimPostgres(options: SimOptions = {}) {
         };
         try {
           const result = await fn(makeClient(state));
+          if (state.abortedError !== undefined) {
+            throw state.abortedError;
+          }
           queryLog.push('COMMIT');
           commits += 1;
           if (rttMs > 0) await sleep(rttMs);
@@ -670,7 +696,32 @@ function createSimPostgres(options: SimOptions = {}) {
       },
       async savepoint<T>(fn: (client: ReturnType<typeof makeClient>) => Promise<T>): Promise<T> {
         queryLog.push('SAVEPOINT');
-        return fn(makeClient(txState));
+        const spState = {
+          isolation: txState?.isolation ?? defaultIsolation,
+          heldLocks: txState?.heldLocks ?? new Set<string>(),
+          sessionsSnapshot: sessions.map((s) => ({ ...s })),
+          txSnapshot: transactions.map((r) => ({ ...r })),
+          mutatedSessions: false,
+          mutatedTx: false,
+          abortedError: undefined as unknown,
+        };
+        try {
+          const res = await fn(makeClient(spState));
+          if (spState.abortedError !== undefined) {
+            throw spState.abortedError;
+          }
+          if (txState) {
+            txState.mutatedSessions ||= spState.mutatedSessions;
+            txState.mutatedTx ||= spState.mutatedTx;
+          }
+          queryLog.push('RELEASE SAVEPOINT');
+          return res;
+        } catch (err) {
+          if (spState.mutatedSessions) sessions = spState.sessionsSnapshot;
+          if (spState.mutatedTx) transactions = spState.txSnapshot;
+          queryLog.push('ROLLBACK TO SAVEPOINT');
+          throw err;
+        }
       },
     };
   }
@@ -2350,30 +2401,44 @@ describe('postgres login transaction store optimizations', () => {
     }
   });
 
-  it('falls back via savepoint on 42501 inside caller transactions without aborting the transaction', async () => {
+  it('falls back via nested savepoint transaction on 42501 inside caller transactions for both sweep and overflow eviction', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
-      const sim = createSimPostgres({ skipLockedDenied: true });
-      sim.transactions = seedTxRows('exp', 50, { expiresAtMs: 5_000 });
+      // Case 1: deleteExpired sweep inside caller transaction on a role without UPDATE
+      const simSweep = createSimPostgres({ skipLockedDenied: true });
+      simSweep.transactions = seedTxRows('exp', 50, { expiresAtMs: 5_000 });
+      await simSweep.db.transaction(async (tx) => {
+        expect(tx).toBeInstanceOf(PgTransaction);
+        const store = createPostgresLoginTransactionStore(tx as unknown as PostgresJsDatabase);
+        const deleted = await store.deleteExpired(new Date(BASE_MS + 10_000));
+        expect(deleted).toBe(50);
+        await store.create(makeTxRecord('after-sweep', 20_000, 'bucket-tx'));
+      });
+      expect(simSweep.transactions.map((r) => r.stateHash)).toEqual(['state-after-sweep']);
+      expect(simSweep.queryLog.includes('SAVEPOINT')).toBe(true);
+      expect(simSweep.queryLog.includes('ROLLBACK TO SAVEPOINT')).toBe(true);
+      expect(simSweep.stats().rollbacks).toBe(0);
+      expect(simSweep.stats().commits).toBe(1);
 
-      await sim.db.transaction(async (tx) => {
+      // Case 2: overflow eviction inside caller transaction on a role without UPDATE
+      // (rows are all live at capacity, so drainExpiredBatches deletes 0 and evictFair hits 42501 first)
+      const simOverflow = createSimPostgres({ skipLockedDenied: true });
+      simOverflow.transactions = seedTxRows('live', 40, { bucket: 'bucket-heavy' });
+      await simOverflow.db.transaction(async (tx) => {
         expect(tx).toBeInstanceOf(PgTransaction);
         const store = createPostgresLoginTransactionStore(tx as unknown as PostgresJsDatabase, {
           maxOutstandingTransactions: 40,
         });
-        const deleted = await store.deleteExpired(new Date(BASE_MS + 10_000));
-        expect(deleted).toBe(50);
-        // Caller transaction remains usable after savepoint rollback + plain fallback
-        await store.create(makeTxRecord('inside-tx', 20_000, 'bucket-tx'));
+        await store.create(makeTxRecord('overflow-in-tx', 20_000, 'bucket-new'));
       });
-
-      expect(sim.transactions.map((r) => r.stateHash)).toEqual(['state-inside-tx']);
-      expect(sim.queryLog.some((q) => q.toLowerCase().startsWith('savepoint '))).toBe(true);
-      expect(sim.queryLog.some((q) => q.toLowerCase().startsWith('rollback to savepoint '))).toBe(
+      expect(simOverflow.transactions).toHaveLength(40);
+      expect(simOverflow.transactions.some((r) => r.stateHash === 'state-overflow-in-tx')).toBe(
         true,
       );
-      expect(sim.stats().rollbacks).toBe(0);
-      expect(sim.stats().commits).toBe(1);
+      expect(simOverflow.queryLog.includes('SAVEPOINT')).toBe(true);
+      expect(simOverflow.queryLog.includes('ROLLBACK TO SAVEPOINT')).toBe(true);
+      expect(simOverflow.stats().rollbacks).toBe(0);
+      expect(simOverflow.stats().commits).toBe(1);
     } finally {
       warn.mockRestore();
     }

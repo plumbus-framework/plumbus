@@ -10,9 +10,9 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import { createAuthRuntime } from '../../runtime/create-runtime.js';
 import { startFakeOidcProvider } from '../../testing/fake-oidc-provider.js';
 import {
+  checkAuthSchemaCompatibility,
   createPostgresLoginTransactionStore,
   createPostgresSessionStore,
-  checkAuthSchemaCompatibility,
 } from '../postgres/index.js';
 import { describeLoginTransactionStoreContract, describeSessionStoreContract } from './contract.js';
 
@@ -398,6 +398,28 @@ describe.runIf(pgEnabled && Boolean(databaseUrl))('postgres auth stores', () => 
         expect(warn.mock.calls.map((call) => String(call[0]))).toEqual([
           expect.stringMatching(/FOR UPDATE SKIP LOCKED \(SQLSTATE 42501\)/),
         ]);
+
+        // Inside caller transactions (fresh store instances so 42501 triggers inside tx):
+        // both expiry sweep and overflow eviction must fall back via nested savepoint and commit.
+        const roleDb = drizzle(roleSql);
+        await sql`TRUNCATE auth_login_transactions`;
+        await seedRows('tx-exp-', 50, 5_000);
+        await roleDb.transaction(async (tx) => {
+          const txStore = createPostgresLoginTransactionStore(tx as unknown as typeof roleDb);
+          await expect(txStore.deleteExpired(new Date(base + 10_000))).resolves.toBe(50);
+          await txStore.create(pending('after-tx-sweep', 20_000, 'bucket-legit'));
+        });
+        expect(await rowCount()).toBe(1);
+
+        await sql`TRUNCATE auth_login_transactions`;
+        await seedRows('tx-live-', 40, 600_000);
+        await roleDb.transaction(async (tx) => {
+          const txStore = createPostgresLoginTransactionStore(tx as unknown as typeof roleDb, {
+            maxOutstandingTransactions: 40,
+          });
+          await txStore.create(pending('after-tx-overflow', 20_000, 'bucket-new'));
+        });
+        expect(await rowCount()).toBe(40);
       } finally {
         warn.mockRestore();
         await roleSql.end({ timeout: 5 });
