@@ -1061,6 +1061,265 @@ describe('syncClientPaymentMethods batching, ordering, and fallbacks', () => {
     expect((providerCall?.input as any)?.methodId).toBe('pm_card_101');
   });
 
+  it('clamps multi-card second-batch timestamps above prior batch so removals never fall back to older batch (A@1000, B/C/D@1001)', async () => {
+    let nowMs = 1000;
+    const env = await onboardedSeller({}, { time: { now: () => new Date(nowMs) } });
+    const saved = await env.run<any>('saveClientPaymentMethod', {
+      client: { reference: 'overlap-client', email: 'overlap@example.com' },
+    });
+    const clientId = saved.clientId as string;
+    const clientRow = await (env.ctx.data as any).PaymentClient.findById(clientId);
+    const repo = (env.ctx.data as any).PaymentMethod;
+
+    const addMethod = (id: string, last4: string) => {
+      env.fake.methods.set(id, {
+        id,
+        accountId: env.accountId,
+        customerId: clientRow.providerClientId,
+        type: 'card',
+        brand: 'visa',
+        last4,
+        expMonth: 12,
+        expYear: 2030,
+        detached: false,
+      });
+    };
+
+    // Batch 1 at t = 1000ms: sync A.
+    addMethod('pm_a', '1001');
+    await env.run<any>('syncClientPaymentMethods', { clientId });
+
+    // Batch 2 at t = 1001ms: sync B, C, D alongside A.
+    nowMs = 1001;
+    addMethod('pm_b', '2002');
+    addMethod('pm_c', '3003');
+    addMethod('pm_d', '4004');
+    const synced2 = await env.run<any>('syncClientPaymentMethods', { clientId });
+
+    const stored = await repo.findMany({ tenantId: 'tenant-a', clientId, status: 'active' });
+    const byProvider = new Map<string, any>(stored.map((r: any) => [r.providerMethodId, r]));
+    const tsA = new Date(byProvider.get('pm_a').createdAt).getTime();
+    const tsB = new Date(byProvider.get('pm_b').createdAt).getTime();
+    const tsC = new Date(byProvider.get('pm_c').createdAt).getTime();
+    const tsD = new Date(byProvider.get('pm_d').createdAt).getTime();
+
+    // Every card in batch 2 must be strictly > A (1000) and <= nowMs (1001).
+    expect(tsA).toBe(1000);
+    expect(tsB).toBe(1001);
+    expect(tsC).toBe(1001);
+    expect(tsD).toBe(1001);
+
+    // Before any removals: sync, list, and chargeSavedMethod all agree deterministically
+    // via (createdAt DESC, id DESC), and never select A.
+    const listedBefore = await env.run<any>('listClientPaymentMethods', { clientId });
+    expect(synced2.paymentMethods.map((m: any) => m.id)).toEqual(
+      listedBefore.paymentMethods.map((m: any) => m.id),
+    );
+    expect(listedBefore.paymentMethods[3]?.last4).toBe('1001');
+    expect(listedBefore.paymentMethods[0]?.last4).not.toBe('1001');
+
+    const expectedTopProviderId = stored.find(
+      (r: any) => r.id === listedBefore.paymentMethods[0].id,
+    ).providerMethodId;
+    await env.run<any>('chargeSavedMethod', {
+      clientId,
+      amount: 1000,
+      currency: 'usd',
+      description: 'Charge before removing C and D',
+    });
+    const callBeforeRemoval = [...env.fake.calls]
+      .reverse()
+      .find((c) => c.method === 'chargeSavedMethod');
+    expect((callBeforeRemoval?.input as any)?.methodId).toBe(expectedTopProviderId);
+    expect((callBeforeRemoval?.input as any)?.methodId).not.toBe('pm_a');
+
+    // Remove C and D; B must strictly beat A.
+    await env.run<any>('removeClientPaymentMethod', { paymentMethodId: byProvider.get('pm_c').id });
+    await env.run<any>('removeClientPaymentMethod', { paymentMethodId: byProvider.get('pm_d').id });
+
+    const listedAfter = await env.run<any>('listClientPaymentMethods', { clientId });
+    expect(listedAfter.paymentMethods.map((m: any) => m.last4)).toEqual(['2002', '1001']);
+
+    await env.run<any>('chargeSavedMethod', {
+      clientId,
+      amount: 1200,
+      currency: 'usd',
+      description: 'Charge after removing C and D',
+    });
+    const callAfterRemoval = [...env.fake.calls]
+      .reverse()
+      .find((c) => c.method === 'chargeSavedMethod');
+    expect((callAfterRemoval?.input as any)?.methodId).toBe('pm_b');
+  });
+
+  it('keeps latest card strictly newest in a multi-card second batch with partial gap (A@1000, B/C/D@1002)', async () => {
+    let nowMs = 1000;
+    const env = await onboardedSeller({}, { time: { now: () => new Date(nowMs) } });
+    const saved = await env.run<any>('saveClientPaymentMethod', {
+      client: { reference: 'partial-gap-client', email: 'partial-gap@example.com' },
+    });
+    const clientId = saved.clientId as string;
+    const clientRow = await (env.ctx.data as any).PaymentClient.findById(clientId);
+    const repo = (env.ctx.data as any).PaymentMethod;
+
+    const addMethod = (id: string, last4: string) => {
+      env.fake.methods.set(id, {
+        id,
+        accountId: env.accountId,
+        customerId: clientRow.providerClientId,
+        type: 'card',
+        brand: 'visa',
+        last4,
+        expMonth: 12,
+        expYear: 2030,
+        detached: false,
+      });
+    };
+
+    addMethod('pm_a', '1001');
+    await env.run<any>('syncClientPaymentMethods', { clientId });
+
+    nowMs = 1002;
+    addMethod('pm_b', '2002');
+    addMethod('pm_c', '3003');
+    addMethod('pm_d', '4004');
+    await env.run<any>('syncClientPaymentMethods', { clientId });
+
+    const stored = await repo.findMany({ tenantId: 'tenant-a', clientId, status: 'active' });
+    const byProvider = new Map<string, any>(stored.map((r: any) => [r.providerMethodId, r]));
+    expect(new Date(byProvider.get('pm_a').createdAt).getTime()).toBe(1000);
+    expect(new Date(byProvider.get('pm_b').createdAt).getTime()).toBe(1001);
+    expect(new Date(byProvider.get('pm_c').createdAt).getTime()).toBe(1001);
+    expect(new Date(byProvider.get('pm_d').createdAt).getTime()).toBe(1002);
+
+    // Without removals, D (1002) is strictly newest and selected by chargeSavedMethod.
+    await env.run<any>('chargeSavedMethod', {
+      clientId,
+      amount: 1000,
+      currency: 'usd',
+      description: 'Charge D without removals',
+    });
+    const firstCall = [...env.fake.calls].reverse().find((c) => c.method === 'chargeSavedMethod');
+    expect((firstCall?.input as any)?.methodId).toBe('pm_d');
+
+    // After removing C and D, B (1001) still strictly beats A (1000).
+    await env.run<any>('removeClientPaymentMethod', { paymentMethodId: byProvider.get('pm_c').id });
+    await env.run<any>('removeClientPaymentMethod', { paymentMethodId: byProvider.get('pm_d').id });
+    await env.run<any>('chargeSavedMethod', {
+      clientId,
+      amount: 1100,
+      currency: 'usd',
+      description: 'Charge B after removing C and D',
+    });
+    const secondCall = [...env.fake.calls].reverse().find((c) => c.method === 'chargeSavedMethod');
+    expect((secondCall?.input as any)?.methodId).toBe('pm_b');
+  });
+
+  it('assigns 998/999/1000 on a multi-card first sync at 1000ms and selects the latest card', async () => {
+    const env = await onboardedSeller({}, { time: { now: () => new Date(1000) } });
+    const saved = await env.run<any>('saveClientPaymentMethod', {
+      client: { reference: 'first-sync-client', email: 'first-sync@example.com' },
+    });
+    const clientId = saved.clientId as string;
+    const clientRow = await (env.ctx.data as any).PaymentClient.findById(clientId);
+    const repo = (env.ctx.data as any).PaymentMethod;
+
+    for (const [id, last4] of [
+      ['pm_1', '1111'],
+      ['pm_2', '2222'],
+      ['pm_3', '3333'],
+    ] as const) {
+      env.fake.methods.set(id, {
+        id,
+        accountId: env.accountId,
+        customerId: clientRow.providerClientId,
+        type: 'card',
+        brand: 'visa',
+        last4,
+        expMonth: 12,
+        expYear: 2030,
+        detached: false,
+      });
+    }
+
+    const synced = await env.run<any>('syncClientPaymentMethods', { clientId });
+    expect(synced.paymentMethods.map((m: any) => m.last4)).toEqual(['3333', '2222', '1111']);
+
+    const stored = await repo.findMany({ tenantId: 'tenant-a', clientId, status: 'active' });
+    const byProvider = new Map<string, any>(stored.map((r: any) => [r.providerMethodId, r]));
+    expect(new Date(byProvider.get('pm_1').createdAt).getTime()).toBe(998);
+    expect(new Date(byProvider.get('pm_2').createdAt).getTime()).toBe(999);
+    expect(new Date(byProvider.get('pm_3').createdAt).getTime()).toBe(1000);
+
+    await env.run<any>('chargeSavedMethod', {
+      clientId,
+      amount: 900,
+      currency: 'usd',
+      description: 'Charge latest from first sync',
+    });
+    const call = [...env.fake.calls].reverse().find((c) => c.method === 'chargeSavedMethod');
+    expect((call?.input as any)?.methodId).toBe('pm_3');
+  });
+
+  it('never backdates below existing rows on same-millisecond back-to-back syncs and tie-breaks deterministically', async () => {
+    const env = await onboardedSeller({}, { time: { now: () => new Date(1000) } });
+    const saved = await env.run<any>('saveClientPaymentMethod', {
+      client: { reference: 'same-ms-client', email: 'same-ms@example.com' },
+    });
+    const clientId = saved.clientId as string;
+    const clientRow = await (env.ctx.data as any).PaymentClient.findById(clientId);
+    const repo = (env.ctx.data as any).PaymentMethod;
+
+    const addMethod = (id: string, last4: string) => {
+      env.fake.methods.set(id, {
+        id,
+        accountId: env.accountId,
+        customerId: clientRow.providerClientId,
+        type: 'card',
+        brand: 'visa',
+        last4,
+        expMonth: 12,
+        expYear: 2030,
+        detached: false,
+      });
+    };
+
+    // Sync 1 at t = 1000ms.
+    addMethod('pm_same_a', '1001');
+    await env.run<any>('syncClientPaymentMethods', { clientId });
+
+    // Sync 2 at the exact same millisecond t = 1000ms with 3 additional cards.
+    addMethod('pm_same_b', '2002');
+    addMethod('pm_same_c', '3003');
+    addMethod('pm_same_d', '4004');
+    const synced2 = await env.run<any>('syncClientPaymentMethods', { clientId });
+
+    const stored = await repo.findMany({ tenantId: 'tenant-a', clientId, status: 'active' });
+    expect(stored).toHaveLength(4);
+    for (const row of stored) {
+      expect(new Date(row.createdAt).getTime()).toBe(1000);
+    }
+
+    // syncClientPaymentMethods, listClientPaymentMethods, and chargeSavedMethod
+    // must all agree on the exact same deterministic (createdAt DESC, id DESC) order.
+    const listed = await env.run<any>('listClientPaymentMethods', { clientId });
+    const expectedIds = [...stored]
+      .sort((a: any, b: any) => (b.id > a.id ? 1 : b.id < a.id ? -1 : 0))
+      .map((r: any) => r.id);
+    expect(synced2.paymentMethods.map((m: any) => m.id)).toEqual(expectedIds);
+    expect(listed.paymentMethods.map((m: any) => m.id)).toEqual(expectedIds);
+
+    await env.run<any>('chargeSavedMethod', {
+      clientId,
+      amount: 1000,
+      currency: 'usd',
+      description: 'Charge on same-ms tie',
+    });
+    const call = [...env.fake.calls].reverse().find((c) => c.method === 'chargeSavedMethod');
+    const expectedTopProviderId = stored.find((r: any) => r.id === expectedIds[0]).providerMethodId;
+    expect((call?.input as any)?.methodId).toBe(expectedTopProviderId);
+  });
+
   it('executes creates -> updates -> removals sequentially and never removes existing rows when createMany fails', async () => {
     const env = await onboardedSeller();
     const saved = await env.run<any>('saveClientPaymentMethod', {

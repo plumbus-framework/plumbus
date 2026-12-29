@@ -41,9 +41,30 @@ const sellerAccountOf = (merchant: PaymentMerchantAccountRow, client: PaymentCli
 
 function createdAtMs(row: PaymentMethodRow): number {
   if (!row.createdAt) return 0;
-  return row.createdAt instanceof Date
-    ? row.createdAt.getTime()
-    : new Date(row.createdAt).getTime();
+  const ms =
+    row.createdAt instanceof Date ? row.createdAt.getTime() : new Date(row.createdAt).getTime();
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function maxKnownCreatedAtMs(rows: readonly PaymentMethodRow[]): number | null {
+  let maxMs: number | null = null;
+  for (const row of rows) {
+    if (row.createdAt == null) continue;
+    const ms =
+      row.createdAt instanceof Date ? row.createdAt.getTime() : new Date(row.createdAt).getTime();
+    if (Number.isFinite(ms) && (maxMs === null || ms > maxMs)) {
+      maxMs = ms;
+    }
+  }
+  return maxMs;
+}
+
+function comparePaymentMethodsDesc(a: PaymentMethodRow, b: PaymentMethodRow): number {
+  const timeDiff = createdAtMs(b) - createdAtMs(a);
+  if (timeDiff !== 0) return timeDiff;
+  if (b.id > a.id) return 1;
+  if (b.id < a.id) return -1;
+  return 0;
 }
 
 export function createClientCapabilities(runtime: PaymentsRuntime) {
@@ -172,7 +193,13 @@ export function createClientCapabilities(runtime: PaymentsRuntime) {
       const { client } = await requireOwnClient(ctx, input.clientId);
       const rows = await paymentMethods(ctx).findMany(
         { tenantId: ctx.auth.tenantId, clientId: client.id, status: 'active' },
-        { orderBy: 'createdAt', orderDir: 'desc', limit: 50 },
+        {
+          orderBy: [
+            { column: 'createdAt', dir: 'desc' },
+            { column: 'id', dir: 'desc' },
+          ],
+          limit: 50,
+        },
       );
       return { paymentMethods: rows.map(paymentMethodView) };
     },
@@ -255,17 +282,27 @@ export function createClientCapabilities(runtime: PaymentsRuntime) {
             }
           }
 
-          // Assign strictly monotonic timestamps ending at `baseMs` (never in the
-          // future) so `createdAt DESC LIMIT 1` (chargeSavedMethod) picks the last
-          // created method deterministically and any subsequent sync gets a strictly
-          // newer timestamp.
+          // Assign non-future timestamps ending at `nowMs`, clamped above the
+          // latest existing row's `createdAt` (`maxExistingMs + 1`) whenever the
+          // clock has advanced past it (`nowMs > maxExistingMs`). Within a batch,
+          // earlier rows step back 1 ms per position only down to that floor, so
+          // every card in a later-millisecond sync sorts strictly newer than
+          // prior batches without writing future timestamps. When multiple cards
+          // land on the same millisecond (e.g. a narrow gap between syncs or two
+          // syncs in the same millisecond), queries and in-memory sorting
+          // tie-break deterministically by `id DESC`.
           if (toCreate.length > 0) {
-            const baseMs = ctx.time.now().getTime();
+            const nowMs = ctx.time.now().getTime();
+            const maxExistingMs = maxKnownCreatedAtMs(known);
+            const floorMs =
+              maxExistingMs === null
+                ? Number.NEGATIVE_INFINITY
+                : Math.min(nowMs, maxExistingMs + 1);
             const lastIdx = toCreate.length - 1;
             for (let i = 0; i < toCreate.length; i += 1) {
               const row = toCreate[i];
               if (row) {
-                row.createdAt = new Date(baseMs - (lastIdx - i));
+                row.createdAt = new Date(Math.max(floorMs, nowMs - (lastIdx - i)));
               }
             }
           }
@@ -302,7 +339,7 @@ export function createClientCapabilities(runtime: PaymentsRuntime) {
             ...createdRows,
             ...updatedRows,
           ];
-          activeRows.sort((a, b) => createdAtMs(b) - createdAtMs(a));
+          activeRows.sort(comparePaymentMethodsDesc);
           return { paymentMethods: activeRows.slice(0, 50).map(paymentMethodView) };
         },
       })
