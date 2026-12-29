@@ -208,7 +208,7 @@ export function createRAGPipeline(config: RAGPipelineConfig): RAGPipeline {
         const callback = config.onEmbeddingCost;
         if (!callback) return Promise.resolve();
         const next = costChain.then(async () => {
-          await callback(info);
+          await callback.call(config, info);
         });
         costChain = next.catch((err) => {
           recordError(err);

@@ -1138,5 +1138,40 @@ describe('RAG Pipeline bounded concurrent embedding batches', () => {
     ).rejects.toThrow('budget exceeded');
     expect(performance.now() - costThrowStart).toBeLessThan(250);
     expect(costAbortSiblings).toBeGreaterThanOrEqual(1);
+
+    // 6. Preserves `this` receiver when onEmbeddingCost is a method on a config class/object
+    class TrackingConfig {
+      spend = 0;
+      readonly provider = {
+        name: 'mock',
+        complete: async () => {
+          throw new Error('unused');
+        },
+        async *stream() {
+          yield { type: 'done' as const };
+        },
+        async embed(req: { texts: string[] }) {
+          return {
+            embeddings: req.texts.map(() => [1, 0]),
+            model: 'mock-embed',
+            usage: { totalTokens: req.texts.length * 5 },
+            cost: 5,
+          };
+        },
+      };
+      readonly vectorStore = createInMemoryVectorStore();
+      onEmbeddingCost(info: { cost: number }) {
+        this.spend += info.cost;
+      }
+    }
+    const trackingConfig = new TrackingConfig();
+    const trackingPipeline = createRAGPipeline(trackingConfig);
+    const trackingRes = await trackingPipeline.ingest({
+      documentId: 'doc-this-binding',
+      content: 'hello world',
+      source: 's.txt',
+    });
+    expect(trackingRes.chunkCount).toBe(1);
+    expect(trackingConfig.spend).toBe(5);
   });
 });
