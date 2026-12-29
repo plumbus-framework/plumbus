@@ -3314,7 +3314,7 @@ describe('ChatPanel & streaming performance / edge cases', () => {
       };
 
       await act(async () => {
-        turn.push({ type: 'turn.failed', error: 'model failed' });
+        turn.push({ type: 'turn.failed', code: 'internal', message: 'model failed' });
         if (order === 'before') {
           await finishConfirm();
         }
@@ -3323,6 +3323,41 @@ describe('ChatPanel & streaming performance / edge cases', () => {
         if (order === 'after') {
           await finishConfirm();
         }
+      });
+
+      expect(current().status).toBe('error');
+      expect(current().lastConfirmResult?.actionId).toBe('A1');
+    });
+
+    it.each([
+      ['chat.pending_action_exists', JSON.stringify({ code: 'chat.pending_action_exists' })],
+      ['application conflict', JSON.stringify({ code: 'order.already_cancelled' })],
+      ['non-JSON 409 body', 'conflict'],
+    ])('does not clear error status on late /confirm after non-busy HTTP 409 (%s)', async (_label, body) => {
+      const { current, fetchMock } = await mountWithProposal();
+      const confirm = createControlledSseStream();
+      fetchMock.mockResolvedValueOnce(confirm.response).mockResolvedValueOnce(
+        new Response(body, {
+          status: 409,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+
+      let confirming: Promise<void>;
+      await act(async () => {
+        confirming = current().confirm();
+        await Promise.resolve();
+        await current().send('conflict send');
+      });
+
+      expect(current().status).toBe('error');
+
+      await act(async () => {
+        confirm.push({ type: 'message.delta', text: 'Confirmed' });
+        confirm.push(resolved);
+        confirm.push({ ...completed, turnId: 't-confirm-nonbusy' });
+        confirm.close();
+        await confirming;
       });
 
       expect(current().status).toBe('error');

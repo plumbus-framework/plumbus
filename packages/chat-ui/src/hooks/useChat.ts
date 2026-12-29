@@ -530,9 +530,20 @@ export function useChat(args: {
         }
 
         if (!res.ok) {
-          await res.body?.cancel?.().catch(() => {});
+          let isBusyConflict = false;
+          if (res.status === 409) {
+            try {
+              const errBody = (await res.json()) as { code?: unknown } | null;
+              isBusyConflict = errBody?.code === 'chat.session_busy';
+            } catch {
+              // Non-JSON or unreadable 409 body — treat as non-busy error
+            }
+          }
+          if (!res.bodyUsed) {
+            await res.body?.cancel?.().catch(() => {});
+          }
           if (!controller.signal.aborted && !isStale()) {
-            lastSendFailedBusyRef.current = res.status === 409;
+            lastSendFailedBusyRef.current = isBusyConflict;
             updateState(failSend);
           }
           return;
