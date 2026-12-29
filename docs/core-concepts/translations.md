@@ -244,7 +244,6 @@ import {
   localeSchema,
   type Locale,
 } from "../i18n/config";
-import { messages } from "../i18n/messages";
 import { TranslationProvider } from "../i18n/provider";
 
 export default async function RootLayout({ children }: { children: React.ReactNode }) {
@@ -252,18 +251,24 @@ export default async function RootLayout({ children }: { children: React.ReactNo
   const locale: Locale =
     cookieLocale !== undefined && isLocale(cookieLocale) ? cookieLocale : defaultLocale;
   // Or: localeSchema.safeParse(cookieLocale).data ?? defaultLocale
-  // With --split-locale-bundles or --server-messages, also pass initialMessages={messages[locale]}
-  // so non-default locales render localized text on SSR first paint.
   return (
     <html lang={locale} dir={localeDir(locale)} suppressHydrationWarning>
       <body>
-        <TranslationProvider initialLocale={locale} initialMessages={messages[locale]}>
-          {children}
-        </TranslationProvider>
+        <TranslationProvider initialLocale={locale}>{children}</TranslationProvider>
       </body>
     </html>
   );
 }
+```
+
+When generated with `--split-locale-bundles` or `--server-messages`, also pass `initialMessages` from `../i18n/messages` so non-default locales render localized text on SSR first paint (default generation's `TranslationProvider` does not take `initialMessages`):
+
+```tsx
+import { messages } from "../i18n/messages";
+
+<TranslationProvider initialLocale={locale} initialMessages={messages[locale]}>
+  {children}
+</TranslationProvider>
 ```
 
 `isLocale` wraps `localeSchema.safeParse` (type guard). `localeDir(locale)` returns `"rtl" | "ltr"` via `rtlLocaleSchema` when the app has RTL locales. Prefer `localeSchema.safeParse` / `.parse` when you want Zod's result object directly.

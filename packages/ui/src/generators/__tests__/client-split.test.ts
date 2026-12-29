@@ -664,7 +664,7 @@ describe('queryCacheTtlMs', () => {
         const authExports: Record<string, any> = {};
         new Function('exports', 'require', 'fetch', authJs)(
           authExports,
-          (id: string) => (id === 'react' ? {} : {}),
+          (id: string) => (id === 'react' ? { createContext: () => ({}) } : {}),
           fetchMock,
         );
         const clientExports: Record<string, any> = {};
