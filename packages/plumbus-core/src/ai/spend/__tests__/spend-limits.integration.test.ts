@@ -121,30 +121,59 @@ describe('createPostgresSpendLimiter', () => {
     expect((await summary([total(1)]))[0]?.[2]).toBeCloseTo(0.98, 10);
   });
 
-  it('never deadlocks under concurrent reserve() and record() across fresh tenant and shared limits', async () => {
+  it('never deadlocks under concurrent reserve() and record() across fresh tenant and shared limits, and re-ensures truncated known keys', async () => {
     const limits = [
       total(100),
       total('100', { name: 'tenant', scope: 'tenant', window: 'day' }),
       total('100', { name: 'month', window: 'month', timezone: 'Asia/Jerusalem' }),
     ];
-    // Pre-seed only the shared month limit so concurrent workers race on missing tenant/total rows
-    await limiterWith([limits[2] as AISpendLimit]).record(call, '0.01');
+    const clients: ReturnType<typeof pg.connect>[] = [];
+    const makeOwnedLimiter = (l: AISpendLimit[]) => {
+      const conn = pg.connect({ max: 2 });
+      clients.push(conn);
+      return createPostgresSpendLimiter(conn.db, { limits: l });
+    };
+    try {
+      // Pre-seed only the shared month limit so concurrent workers race on missing tenant/total rows
+      await makeOwnedLimiter([limits[2] as AISpendLimit]).record(call, '0.01');
 
-    const workers = Array.from({ length: 6 }, (_, i) =>
-      limiterWith(i % 2 === 0 ? limits : [...limits].reverse()),
-    );
-    const results = await Promise.allSettled(
-      Array.from({ length: 36 }, (_, i) => {
-        const w = workers[i % workers.length] as ReturnType<typeof limiterWith>;
-        const ctx = { ...call, tenantId: `fresh-${i % 3}` };
-        return i % 2 === 0 ? w.reserve(ctx, '0.05') : w.record(ctx, '0.02');
-      }),
-    );
+      const workers = Array.from({ length: 6 }, (_, i) =>
+        makeOwnedLimiter(i % 2 === 0 ? limits : [...limits].reverse()),
+      );
+      const results = await Promise.allSettled(
+        Array.from({ length: 36 }, (_, i) => {
+          const w = workers[i % workers.length] as ReturnType<typeof makeOwnedLimiter>;
+          const ctx = { ...call, tenantId: `fresh-${i % 3}` };
+          return i % 2 === 0 ? w.reserve(ctx, '0.05') : w.record(ctx, '0.02');
+        }),
+      );
 
-    expect(results.filter((r) => r.status === 'rejected')).toEqual([]);
-    const finalStatus = await summary([limits[0] as AISpendLimit]);
-    expect(finalStatus[0]?.[1]).toBeCloseTo(0.36, 10);
-    expect(finalStatus[0]?.[2]).toBeCloseTo(0.9, 10);
+      expect(results.filter((r) => r.status === 'rejected')).toEqual([]);
+      const finalStatus = await summary([limits[0] as AISpendLimit]);
+      expect(finalStatus[0]?.[1]).toBeCloseTo(0.36, 10);
+      expect(finalStatus[0]?.[2]).toBeCloseTo(0.9, 10);
+
+      // Re-ensuring known keys after external TRUNCATE when another key is unknown:
+      // warm tenant A, TRUNCATE tables, then reserve $0.75 each for fresh tenants B & C on a $1 global cap.
+      const tightLimits = [total(1), total(10, { name: 'tenant', scope: 'tenant', window: 'day' })];
+      const reused = makeOwnedLimiter(tightLimits);
+      await reused.reserve({ ...call, tenantId: 'warm-a' }, '0.10');
+      await pg.sql.unsafe('TRUNCATE plumbus_ai_spend, plumbus_ai_spend_reservation');
+
+      const afterTruncate = await Promise.allSettled([
+        reused.reserve({ ...call, tenantId: 'fresh-b' }, '0.75'),
+        reused.reserve({ ...call, tenantId: 'fresh-c' }, '0.75'),
+      ]);
+      expect(afterTruncate.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+      expect(
+        afterTruncate.filter(
+          (r) => r.status === 'rejected' && r.reason instanceof AIBudgetExceededError,
+        ),
+      ).toHaveLength(1);
+      expect((await summary([total(1)]))[0]?.[2]).toBeCloseTo(0.75, 10);
+    } finally {
+      await Promise.all(clients.map((c) => c.sql.end()));
+    }
   });
 
   it('changes no limit when one refuses', async () => {

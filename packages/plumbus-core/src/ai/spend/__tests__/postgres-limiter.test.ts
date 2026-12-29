@@ -298,6 +298,10 @@ function createStatefulSpendMockDb(options: {
     stats,
     getSpend: (key: string) => spendState.get(key),
     getReservations: () => [...resState.values()],
+    clearSpendRows: () => {
+      spendState.clear();
+      resState.clear();
+    },
   };
 }
 
@@ -605,5 +609,38 @@ describe('createPostgresSpendLimiter optimizations & bad-condition stress tests'
 
     await limiter.reserve(sampleCall, '1.0000000000');
     expect(mock.getSpend(key)?.reserved).toBe('1.0000000000');
+  });
+
+  it('re-ensures truncated known keys even when another limit key in the same call is unknown', async () => {
+    const keyGlobal = '["global","","total",""]';
+    const keyTenantA = '["tenant","tA","day","2026-06-02"]';
+    const keyTenantB = '["tenant","tB","day","2026-06-02"]';
+    const mock = createStatefulSpendMockDb({
+      spendRows: [],
+      timezoneDates: { UTC: '2026-06-02' },
+    });
+
+    const limiter = createPostgresSpendLimiter(mock.db, {
+      limits: [
+        { name: 'global', usd: 1, window: 'total' },
+        { name: 'tenant', usd: 10, window: 'day', scope: 'tenant', timezone: 'UTC' },
+      ],
+    });
+
+    // Warm global + tenant A so global is recorded in knownKeys
+    await limiter.reserve({ ...sampleCall, tenantId: 'tA' }, '0.1000000000');
+    expect(mock.getSpend(keyGlobal)?.reserved).toBe('0.1000000000');
+    expect(mock.getSpend(keyTenantA)?.reserved).toBe('0.1000000000');
+
+    // Simulate external TRUNCATE removing the global row while knownKeys still has it
+    mock.clearSpendRows();
+    await limiter.reserve({ ...sampleCall, tenantId: 'tB' }, '0.7500000000');
+    expect(mock.getSpend(keyGlobal)?.reserved).toBe('0.7500000000');
+    expect(mock.getSpend(keyTenantB)?.reserved).toBe('0.7500000000');
+    // Second $0.75 reservation for fresh tenant C must be refused against the $1 global limit!
+    await expect(
+      limiter.reserve({ ...sampleCall, tenantId: 'tC' }, '0.7500000000'),
+    ).rejects.toThrow(AIBudgetExceededError);
+    expect(mock.getSpend(keyGlobal)?.reserved).toBe('0.7500000000');
   });
 });

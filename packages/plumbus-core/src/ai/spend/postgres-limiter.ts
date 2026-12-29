@@ -230,12 +230,12 @@ export function createPostgresSpendLimiter(
       // Always insert missing rows in sorted key order BEFORE acquiring any FOR UPDATE lock
       // so concurrent transactions never hold partial row locks while waiting on an insert.
       await ensureRows(tx, unknown);
-      return lockRows(tx, keys);
     }
     const locked = await lockRows(tx, keys);
     if (locked.length === keys.length) return locked;
 
-    // A previously committed spend row was removed externally (e.g., TRUNCATE in tests).
+    // A previously committed spend row was removed externally (e.g., TRUNCATE in tests),
+    // even if some other key in this call was unknown and freshly inserted above.
     const foundKeys = new Set(locked.map((row) => row.key));
     const missing = applied.filter((limit) => !foundKeys.has(limit.key));
     for (const limit of missing) {
@@ -244,10 +244,11 @@ export function createPostgresSpendLimiter(
     if (locked.length === 0) {
       // Zero row locks are held, so inserting missing rows before re-locking cannot deadlock.
       await ensureRows(tx, missing);
-      return lockRows(tx, keys);
+      const relocked = await lockRows(tx, keys);
+      if (relocked.length === keys.length) return relocked;
     }
-    // Partial locks are already held; abort this transaction to release them and retry cleanly
-    // with the evicted keys ensured before any FOR UPDATE lock is taken.
+    // Partial locks are already held (or a row disappeared again); abort this transaction
+    // to release all locks and retry cleanly with the evicted keys ensured up front.
     throw RETRY_MISSING_KEY;
   }
 
@@ -300,7 +301,12 @@ export function createPostgresSpendLimiter(
         markKnownKeys(committedKeys);
         return reservationId;
       } catch (err) {
-        if (err === RETRY_MISSING_KEY && attempt === 0) continue;
+        if (err === RETRY_MISSING_KEY) {
+          if (attempt === 0) continue;
+          throw new DataValidationError(
+            'AI spend reservation failed after retrying missing limit rows',
+          );
+        }
         throw err;
       }
     }
@@ -457,7 +463,12 @@ export function createPostgresSpendLimiter(
           markKnownKeys(committedKeys);
           return;
         } catch (err) {
-          if (err === RETRY_MISSING_KEY && attempt === 0) continue;
+          if (err === RETRY_MISSING_KEY) {
+            if (attempt === 0) continue;
+            throw new DataValidationError(
+              'AI spend recording failed after retrying missing limit rows',
+            );
+          }
           throw err;
         }
       }
