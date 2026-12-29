@@ -3,7 +3,7 @@ import { createReadStream } from 'node:fs';
 import { type FileHandle, open, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Readable } from 'node:stream';
+import { Readable } from 'node:stream';
 import { ObjectChecksumError, ObjectStorageError, ObjectTooLargeError } from './errors.js';
 import type { ObjectBody, PutOptions } from './types.js';
 
@@ -164,6 +164,15 @@ export async function receive(
     };
   } catch (err) {
     await dispose();
+    // Explicitly destroy stalled Node Readable streams so a pending iterator.next() cannot
+    // keep the file descriptor or socket open behind iterator.return().
+    if (body instanceof Readable && !body.destroyed) {
+      try {
+        body.destroy();
+      } catch {
+        // Ignore cleanup errors so the original failure is preserved.
+      }
+    }
     // Let the source release what it holds without letting a synchronous throw mask `err`.
     void Promise.resolve()
       .then(() => iterator.return?.())

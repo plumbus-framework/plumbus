@@ -650,6 +650,32 @@ describe('receive() in-memory fast path and AbortSignal hygiene', () => {
     expect(readable.destroyed).toBe(true);
     expect(getEventListeners(preAborted.signal, 'abort')).toHaveLength(0);
 
+    // Stalled Node Readable (never pushes data) must also be destroyed on pre-abort and mid-stream abort:
+    const stalledPre = new Readable({ read() {} });
+    await expect(
+      receive(
+        'k-stalled-pre',
+        stalledPre,
+        { signal: preAborted.signal },
+        { maxBytes: 1024, spoolDirectory },
+      ),
+    ).rejects.toThrow('pre-aborted');
+    expect(stalledPre.destroyed).toBe(true);
+
+    const stalledMidController = new AbortController();
+    const stalledMid = new Readable({ read() {} });
+    setTimeout(() => stalledMidController.abort(new Error('stalled-mid-abort')), 10);
+    await expect(
+      receive(
+        'k-stalled-mid',
+        stalledMid,
+        { signal: stalledMidController.signal },
+        { maxBytes: 1024, spoolDirectory },
+      ),
+    ).rejects.toThrow('stalled-mid-abort');
+    expect(stalledMid.destroyed).toBe(true);
+    expect(getEventListeners(stalledMidController.signal, 'abort')).toHaveLength(0);
+
     // Synchronously throwing iterator.return() must not mask ObjectTooLargeError or abort:
     const throwingReturnSource: AsyncIterable<Uint8Array> = {
       [Symbol.asyncIterator]() {
