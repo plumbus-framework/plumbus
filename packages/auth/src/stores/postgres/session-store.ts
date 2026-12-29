@@ -1,4 +1,4 @@
-import { and, eq, inArray, is, lte, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, is, lte, sql } from 'drizzle-orm';
 import { PgTransaction } from 'drizzle-orm/pg-core';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import type { ProtectedSessionRecord, SessionStore } from '../types.js';
@@ -42,7 +42,10 @@ const SERIALIZATION_UNSUPPORTED_STATES: ReadonlySet<string> = new Set([
   '22023', // invalid_parameter_value
 ]);
 
-type CapTx = Pick<PostgresJsDatabase, 'execute' | 'insert' | 'select' | 'delete'>;
+type CapTx = Pick<
+  PostgresJsDatabase,
+  'execute' | 'insert' | 'select' | 'delete' | '$with' | 'with'
+>;
 
 /** Internal signal: DB default isolation is snapshot-based, retry with explicit READ COMMITTED. */
 class RetryWithReadCommittedError extends Error {
@@ -132,39 +135,62 @@ async function lockUserSessions(
   }
 }
 
+/** Column values of one session row. */
+function sessionValues(record: ProtectedSessionRecord): typeof authSessions.$inferInsert {
+  return {
+    applicationId: record.applicationId,
+    sessionRef: record.sessionRef,
+    sessionIdHash: record.sessionIdHash,
+    userLookup: record.userLookup,
+    principalEnvelope: record.principalEnvelope,
+    csrfHash: record.csrfHash,
+    schemaVersion: record.schemaVersion,
+    createdAt: record.createdAt,
+    expiresAt: record.expiresAt,
+  };
+}
+
+/** IDs of one user's sessions beyond the `keep` newest (equal timestamps: highest `id` wins). */
+function overflowSessions(
+  tx: Pick<CapTx, 'select'>,
+  q: { applicationId: string; userLookup: string },
+  keep: number,
+) {
+  return tx
+    .select({ id: authSessions.id })
+    .from(authSessions)
+    .where(
+      and(
+        eq(authSessions.applicationId, q.applicationId),
+        eq(authSessions.userLookup, q.userLookup),
+      ),
+    )
+    .orderBy(desc(authSessions.createdAt), desc(authSessions.id))
+    .offset(keep);
+}
+
 /**
- * Evict the oldest sessions beyond `keep` in a single Postgres statement (no IDs pulled
- * to JS). Tie-breaks equal timestamps deterministically by `id` descending.
+ * Evict the oldest sessions beyond `keep` in a single Postgres statement.
+ *
+ * The eviction count is the number of `DELETE … RETURNING id` rows read through the query
+ * builder, like every other read of this store. A raw `execute()` count would be lost on
+ * drivers whose `execute()` result has an unknown shape, silencing `onSessionEvicted`.
  */
 async function evictOverflow(
-  tx: Pick<PostgresJsDatabase, 'execute'>,
+  tx: Pick<CapTx, 'select' | 'delete'>,
   q: { applicationId: string; userLookup: string; keep: number },
 ): Promise<number> {
-  const keep = Math.max(0, Math.floor(q.keep));
-  const rows = resultRows(
-    await tx.execute(sql`
-      with overflow as (
-        select ${authSessions.id}
-          from ${authSessions}
-         where ${authSessions.applicationId} = ${q.applicationId}
-           and ${authSessions.userLookup} = ${q.userLookup}
-         order by ${authSessions.createdAt} desc, ${authSessions.id} desc
-         offset ${keep}
-      ),
-      deleted as (
-        delete from ${authSessions}
-         where ${authSessions.id} in (select id from overflow)
-        returning ${authSessions.id}
-      )
-      select count(*)::int as evicted from deleted
-    `),
-  );
-  return Number(rows[0]?.evicted ?? 0);
+  const evicted = await tx
+    .delete(authSessions)
+    .where(inArray(authSessions.id, overflowSessions(tx, q, Math.max(0, Math.floor(q.keep)))))
+    .returning({ id: authSessions.id });
+  return evicted.length;
 }
 
 /**
  * Insert a new session and evict excess pre-existing oldest sessions in a single
- * data-modifying CTE (1 RTT, no session IDs sent over the wire).
+ * data-modifying CTE (1 RTT; only the IDs of evicted sessions, normally at most one, are
+ * returned — see `evictOverflow` for why).
  *
  * Because all CTEs in a PostgreSQL statement see the same pre-statement snapshot (taken
  * after the advisory lock statement completed), `overflow` sees only pre-existing rows;
@@ -173,86 +199,30 @@ async function evictOverflow(
  * session is never self-evicted by minor cross-node clock skew.
  */
 async function insertAndEvictOverflow(
-  tx: Pick<PostgresJsDatabase, 'execute'>,
+  tx: CapTx,
   record: ProtectedSessionRecord,
   keep: number,
 ): Promise<number> {
   const keepExisting = Math.floor(keep) - 1;
-  const createdAtIso = record.createdAt.toISOString();
-  const expiresAtIso = record.expiresAt.toISOString();
   if (keepExisting < 0) {
-    await tx.execute(sql`
-      insert into ${authSessions} (
-        application_id,
-        session_ref,
-        session_id_hash,
-        user_lookup,
-        principal_envelope,
-        csrf_hash,
-        schema_version,
-        created_at,
-        expires_at
-      ) values (
-        ${record.applicationId},
-        ${record.sessionRef},
-        ${record.sessionIdHash},
-        ${record.userLookup},
-        ${record.principalEnvelope},
-        ${record.csrfHash},
-        ${record.schemaVersion},
-        ${createdAtIso}::timestamptz,
-        ${expiresAtIso}::timestamptz
-      )
-    `);
+    await tx.insert(authSessions).values(sessionValues(record));
     return evictOverflow(tx, {
       applicationId: record.applicationId,
       userLookup: record.userLookup,
       keep: 0,
     });
   }
-  const rows = resultRows(
-    await tx.execute(sql`
-      with inserted as (
-        insert into ${authSessions} (
-          application_id,
-          session_ref,
-          session_id_hash,
-          user_lookup,
-          principal_envelope,
-          csrf_hash,
-          schema_version,
-          created_at,
-          expires_at
-        ) values (
-          ${record.applicationId},
-          ${record.sessionRef},
-          ${record.sessionIdHash},
-          ${record.userLookup},
-          ${record.principalEnvelope},
-          ${record.csrfHash},
-          ${record.schemaVersion},
-          ${createdAtIso}::timestamptz,
-          ${expiresAtIso}::timestamptz
-        )
-        returning ${authSessions.id}
-      ),
-      overflow as (
-        select ${authSessions.id}
-          from ${authSessions}
-         where ${authSessions.applicationId} = ${record.applicationId}
-           and ${authSessions.userLookup} = ${record.userLookup}
-         order by ${authSessions.createdAt} desc, ${authSessions.id} desc
-         offset ${keepExisting}
-      ),
-      deleted as (
-        delete from ${authSessions}
-         where ${authSessions.id} in (select id from overflow)
-        returning ${authSessions.id}
-      )
-      select count(*)::int as evicted from deleted
-    `),
-  );
-  return Number(rows[0]?.evicted ?? 0);
+  // PostgreSQL always runs a data-modifying CTE to completion, referenced or not.
+  const inserted = tx
+    .$with('inserted')
+    .as(tx.insert(authSessions).values(sessionValues(record)).returning({ id: authSessions.id }));
+  const overflow = tx.$with('overflow').as(overflowSessions(tx, record, keepExisting));
+  const evicted = await tx
+    .with(inserted, overflow)
+    .delete(authSessions)
+    .where(inArray(authSessions.id, tx.select({ id: overflow.id }).from(overflow)))
+    .returning({ id: authSessions.id });
+  return evicted.length;
 }
 
 export function createPostgresSessionStore(db: PostgresJsDatabase): SessionStore {
@@ -338,17 +308,7 @@ export function createPostgresSessionStore(db: PostgresJsDatabase): SessionStore
 
   return {
     async create(record) {
-      await db.insert(authSessions).values({
-        applicationId: record.applicationId,
-        sessionRef: record.sessionRef,
-        sessionIdHash: record.sessionIdHash,
-        userLookup: record.userLookup,
-        principalEnvelope: record.principalEnvelope,
-        csrfHash: record.csrfHash,
-        schemaVersion: record.schemaVersion,
-        createdAt: record.createdAt,
-        expiresAt: record.expiresAt,
-      });
+      await db.insert(authSessions).values(sessionValues(record));
     },
     async createWithSessionCap(record, keep) {
       return capped(

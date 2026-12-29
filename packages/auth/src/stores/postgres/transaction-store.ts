@@ -2,7 +2,7 @@ import { and, eq, gt, inArray, is, lte, sql } from 'drizzle-orm';
 import { PgTransaction } from 'drizzle-orm/pg-core';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import type { ConsumedLoginTransaction, LoginTransactionStore } from '../types.js';
-import { createWarnOnce, resultBoolean, resultRows, sqlState } from './driver.js';
+import { createWarnOnce, resultBoolean, resultCount, resultRows, sqlState } from './driver.js';
 import { authLoginTransactions, authLoginTransactionsWithClientBucket } from './schema.js';
 
 /** Default `maxOutstandingTransactions` for the PostgreSQL login-transaction store. */
@@ -26,14 +26,17 @@ export interface PostgresLoginTransactionStoreOptions {
    *
    * Whenever the store has no exact baseline, its headroom or TTL expires, or an upper-bound
    * probe reaches the cap, it runs an exact bounded count (`countUpTo`) and, if at/above the
-   * cap, drains expired rows in batches of 1,000 before recounting. If eviction is still
+   * cap, drains expired rows in batches of 1,000 (skipping rows another create or sweep is
+   * already deleting) before recounting. If the driver returns no readable count, the store
+   * grants no headroom and runs the self-validating eviction statement on every create until
+   * a count can be read. If eviction is still
    * required, it runs inside a `READ COMMITTED` transaction taking a **non-blocking**
    * `pg_try_advisory_xact_lock` (falling back cleanly when advisory locks are unavailable).
    * If another concurrent create already holds the eviction lock, this create skips the
    * eviction pass immediately instead of blocking the connection pool and proceeds to
    * insert, letting the in-flight eviction and subsequent uncontested creates converge the
    * table to the cap. The eviction itself executes a single SQL statement that revalidates
-   * the exact overflow budget inside the statement (`overflow_budget` CTE), deletes up to 64
+   * the exact overflow budget inside the statement (`overflow_budget` CTE), deletes up to 1,000
    * overflow rows, and always evicts expired rows (`expires_at <= now`) first so live rows
    * are never evicted while expired rows remain:
    *
@@ -83,8 +86,12 @@ function normalizeCap(value: PostgresLoginTransactionStoreOptions['maxOutstandin
   return cap;
 }
 
-/** Bounded evictions per create; the table only exceeds the cap by concurrent creates. */
-const MAX_EVICTIONS_PER_CREATE = 64;
+/**
+ * Bounded evictions per create. Creates that find the eviction lock taken insert without
+ * evicting, so one pass must be able to remove everything inserted while the previous pass
+ * ran; a small batch (64) lets a sustained flood outgrow the cap.
+ */
+const MAX_EVICTIONS_PER_CREATE = 1_000;
 
 /** Caps at or below this threshold always run an exact bounded count so small caps stay strict. */
 const EXACT_CAP_THRESHOLD = 256;
@@ -132,6 +139,24 @@ const SERIALIZATION_UNSUPPORTED_STATES: ReadonlySet<string> = new Set([
   '25001', // active_sql_transaction (SET TRANSACTION refused)
   '22023', // invalid_parameter_value
 ]);
+
+/** SQLSTATEs indicating `SELECT … FOR UPDATE SKIP LOCKED` cannot be used by this role/database. */
+const SKIP_LOCKED_UNSUPPORTED_STATES: ReadonlySet<string> = new Set([
+  '0A000', // feature_not_supported
+  '42501', // insufficient_privilege (row locks need UPDATE; the store otherwise does not)
+  '42601', // syntax_error (engines without SKIP LOCKED)
+]);
+
+/** Outcome of one eviction statement; `null` counts were not readable from the driver. */
+interface EvictionCounts {
+  countBefore: number | null;
+  evicted: number | null;
+}
+
+function evictionCounts(result: unknown): EvictionCounts {
+  const row = resultRows(result)[0];
+  return { countBefore: resultCount(row?.count_before), evicted: resultCount(row?.evicted) };
+}
 
 type TxExecutor = Pick<PostgresJsDatabase, 'execute'>;
 type EvictLockResult = 'acquired' | 'busy' | 'unreadable';
@@ -250,6 +275,8 @@ export function createPostgresLoginTransactionStore(
   let canUseCatalogEstimate = true;
   let serializeEviction = true;
   let needsExplicitReadCommitted = false;
+  /** False once the role or database refused `FOR UPDATE SKIP LOCKED`. */
+  let skipLockedDeletes = true;
   /** Exact bounded count from the most recent `countUpTo` or eviction; `null` until baseline runs. */
   let lastExactCount: number | null = null;
   /** Wall-clock timestamp when `lastExactCount` was anchored. */
@@ -348,32 +375,61 @@ export function createPostgresLoginTransactionStore(
     }
   }
 
-  /** Rows in the table, counting at most `limit` (stops scanning once the limit is reached). */
-  async function countUpTo(limit: number): Promise<number> {
+  /**
+   * Rows in the table, counting at most `limit` (stops scanning once the limit is reached).
+   * `null` when the driver returned no readable count — never treat that as an empty table.
+   */
+  async function countUpTo(limit: number): Promise<number | null> {
     const rows = resultRows(
       await db.execute(
         sql`select count(*)::int as count from (select 1 from ${t} limit ${limit}) as capped`,
       ),
     );
-    return Number(rows[0]?.count ?? 0);
+    return resultCount(rows[0]?.count);
   }
 
-  /** Delete up to `EXPIRED_DELETE_BATCH_SIZE` expired rows using `expires_at` index. */
+  /**
+   * Delete up to `EXPIRED_DELETE_BATCH_SIZE` expired rows using the `expires_at` index.
+   *
+   * Runs outside the eviction lock, so many creates and sweeps can do this at once.
+   * `FOR UPDATE SKIP LOCKED` makes each take rows nobody else is deleting: without it they
+   * lock the same rows in different orders and wait on, or deadlock (`40P01`) with, each
+   * other. A role without the UPDATE privilege cannot take row locks; it falls back to the
+   * plain delete.
+   */
   async function deleteExpiredBatch(now: Date): Promise<number> {
-    const deleted = await db
-      .delete(t)
-      .where(
-        inArray(
-          t.id,
-          db
-            .select({ id: t.id })
-            .from(t)
-            .where(lte(t.expiresAt, now))
-            .limit(EXPIRED_DELETE_BATCH_SIZE),
-        ),
-      )
-      .returning({ id: t.id });
-    return deleted.length;
+    const run = async (skipLocked: boolean): Promise<number> => {
+      const candidates = db
+        .select({ id: t.id })
+        .from(t)
+        .where(lte(t.expiresAt, now))
+        .limit(EXPIRED_DELETE_BATCH_SIZE);
+      const deleted = await db
+        .delete(t)
+        .where(
+          inArray(t.id, skipLocked ? candidates.for('update', { skipLocked: true }) : candidates),
+        )
+        .returning({ id: t.id });
+      return deleted.length;
+    };
+    if (!skipLockedDeletes) return run(false);
+    try {
+      return await run(true);
+    } catch (error) {
+      const state = sqlState(error);
+      // Inside a caller transaction the failed statement already aborted it: nothing to retry.
+      if (callerTx || state === undefined || !SKIP_LOCKED_UNSUPPORTED_STATES.has(state)) {
+        throw error;
+      }
+      skipLockedDeletes = false;
+      warnOnce(
+        'skip_locked_unsupported',
+        `login-transaction store cannot use FOR UPDATE SKIP LOCKED (SQLSTATE ${state}); expired ` +
+          'rows are deleted without it, so concurrent deletes can wait on or deadlock with each ' +
+          'other. Grant the application role UPDATE on auth_login_transactions.',
+      );
+      return run(false);
+    }
   }
 
   /**
@@ -413,11 +469,11 @@ export function createPostgresLoginTransactionStore(
     executor: TxExecutor,
     now: Date,
     limit: number,
-  ): Promise<{ countBefore: number; evicted: number }> {
+  ): Promise<EvictionCounts> {
     const maxBatch = MAX_EVICTIONS_PER_CREATE;
     const countLimit = limit + maxBatch - 1;
     const nowIso = now.toISOString();
-    const rows = resultRows(
+    return evictionCounts(
       await executor.execute(sql`
         with overflow_budget as (
           select capped_count,
@@ -505,11 +561,6 @@ export function createPostgresLoginTransactionStore(
                (select count(*)::int from deleted) as evicted
       `),
     );
-    const row = rows[0];
-    return {
-      countBefore: row?.count_before !== undefined ? Number(row.count_before) : limit,
-      evicted: Number(row?.evicted ?? 0),
-    };
   }
 
   /**
@@ -520,11 +571,11 @@ export function createPostgresLoginTransactionStore(
     executor: TxExecutor,
     now: Date,
     limit: number,
-  ): Promise<{ countBefore: number; evicted: number }> {
+  ): Promise<EvictionCounts> {
     const maxBatch = MAX_EVICTIONS_PER_CREATE;
     const countLimit = limit + maxBatch - 1;
     const nowIso = now.toISOString();
-    const rows = resultRows(
+    return evictionCounts(
       await executor.execute(sql`
         with overflow_budget as (
           select capped_count,
@@ -569,11 +620,6 @@ export function createPostgresLoginTransactionStore(
                (select count(*)::int from deleted) as evicted
       `),
     );
-    const row = rows[0];
-    return {
-      countBefore: row?.count_before !== undefined ? Number(row.count_before) : limit,
-      evicted: Number(row?.evicted ?? 0),
-    };
   }
 
   /**
@@ -587,7 +633,7 @@ export function createPostgresLoginTransactionStore(
     now: Date,
     limit: number,
     fair: boolean,
-  ): Promise<{ countBefore: number; evicted: number; skipped: boolean }> {
+  ): Promise<EvictionCounts & { skipped: boolean }> {
     const runStatement = (executor: TxExecutor) =>
       fair ? evictFair(executor, now, limit) : evictOldest(executor, now, limit);
 
@@ -674,8 +720,10 @@ export function createPostgresLoginTransactionStore(
       await drainExpiredBatches(now);
     }
 
+    // `null` (unreadable) is not "below the cap": it grants no headroom and falls through to
+    // the eviction statement, which computes the real overflow inside the database.
     let count = await countUpTo(countLimit);
-    if (count < limit) {
+    if (count !== null && count < limit) {
       applyExactBaseline(count, limit, checkNow);
       return;
     }
@@ -684,7 +732,7 @@ export function createPostgresLoginTransactionStore(
       const expiredDeleted = await drainExpiredBatches(now);
       if (expiredDeleted > 0) {
         count = await countUpTo(countLimit);
-        if (count < limit) {
+        if (count !== null && count < limit) {
           applyExactBaseline(count, limit, checkNow);
           return;
         }
@@ -695,7 +743,12 @@ export function createPostgresLoginTransactionStore(
     if (skipped) {
       // Another concurrent create is already evicting; stay anchored at/above the cap so
       // our next create runs an exact check instead of granting headroom.
-      applyExactBaseline(Math.max(limit, count), limit, checkNow);
+      applyExactBaseline(Math.max(limit, count ?? limit), limit, checkNow);
+      return;
+    }
+    if (countBefore === null || evicted === null) {
+      // The remaining row count is unknown: drop the baseline so the next create counts again.
+      resetHeadroom();
       return;
     }
     const remainingAfterEvict = Math.max(0, countBefore - evicted);
@@ -842,20 +895,11 @@ export function createPostgresLoginTransactionStore(
       return Number(rows[0]?.evicted ?? 0);
     },
     async deleteExpired(now) {
-      const batchSize = EXPIRED_DELETE_BATCH_SIZE;
       let totalDeleted = 0;
       for (;;) {
-        const expiredBatch = db
-          .select({ id: t.id })
-          .from(t)
-          .where(lte(t.expiresAt, now))
-          .limit(batchSize);
-        const deleted = await db
-          .delete(t)
-          .where(inArray(t.id, expiredBatch))
-          .returning({ id: t.id });
-        totalDeleted += deleted.length;
-        if (deleted.length < batchSize) break;
+        const deleted = await deleteExpiredBatch(now);
+        totalDeleted += deleted;
+        if (deleted < EXPIRED_DELETE_BATCH_SIZE) break;
       }
       return totalDeleted;
     },

@@ -1,9 +1,12 @@
-import { PgTransaction } from 'drizzle-orm/pg-core';
+import type { SQL } from 'drizzle-orm';
+import { PgDialect, PgTransaction } from 'drizzle-orm/pg-core';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import { describe, expect, it, vi } from 'vitest';
 import { createStorageProtection } from '../../crypto/protection.js';
+import { createSessionManager } from '../../sessions/manager.js';
 import { createTransactionManager } from '../../transactions/manager.js';
+import { resultCount } from '../postgres/driver.js';
 import { createPostgresSessionStore } from '../postgres/session-store.js';
 import { createPostgresLoginTransactionStore } from '../postgres/transaction-store.js';
 import type { ProtectedLoginTransaction, ProtectedSessionRecord } from '../types.js';
@@ -24,6 +27,8 @@ interface SimOptions {
   catalogStats?: { liveTuples: number; reltuples: number } | null;
   trackCounts?: 'on' | 'off';
   advisoryLockUnsupported?: boolean;
+  /** `FOR UPDATE SKIP LOCKED` fails with 42501, as for a role without the UPDATE privilege. */
+  skipLockedDenied?: boolean;
   rttMs?: number;
   onQuery?: (sql: string, params: unknown[]) => void;
 }
@@ -42,6 +47,8 @@ function createSimPostgres(options: SimOptions = {}) {
   let totalLocksAcquired = 0;
   let totalLocksReleased = 0;
   let rollbacks = 0;
+  /** Login-transaction rows currently row-locked by some other, unfinished transaction. */
+  const lockedTxIds = new Set<string>();
   let commits = 0;
   const queryLog: string[] = [];
   let failNextQuery: { match: RegExp; error: Error } | null = null;
@@ -187,7 +194,7 @@ function createSimPostgres(options: SimOptions = {}) {
         }
 
         // Combined CTE: insert + overflow delete on auth_sessions
-        if (lower.includes('with inserted as') && lower.includes('"auth_sessions"')) {
+        if (lower.includes('with "inserted" as') && lower.includes('"auth_sessions"')) {
           const record: SimSessionRow = {
             id: makeId(),
             applicationId: String(params[0]),
@@ -227,14 +234,17 @@ function createSimPostgres(options: SimOptions = {}) {
           sessions = sessions.filter((s) => !victimIds.has(s.id));
           sessions.push(record);
           if (txState) txState.mutatedSessions = true;
-          return [{ evicted: victimIds.size }];
+          return [...victimIds].map((id) => (arrayMode ? [id] : { id }));
         }
 
-        // Standalone overflow delete on auth_sessions
-        if (lower.includes('with overflow as') && lower.includes('"auth_sessions"')) {
+        // Standalone overflow delete on auth_sessions (Drizzle omits `OFFSET` when keep === 0)
+        if (
+          lower.startsWith('delete from "auth_sessions"') &&
+          (lower.includes(' offset ') || lower.includes('order by'))
+        ) {
           const appId = String(params[0]);
           const userLookup = String(params[1]);
-          const keep = Number(params[2]);
+          const keep = lower.includes(' offset ') ? Number(params[2]) : 0;
           const matching = sessions
             .filter((s) => s.applicationId === appId && s.userLookup === userLookup)
             .sort((a, b) => {
@@ -244,7 +254,7 @@ function createSimPostgres(options: SimOptions = {}) {
           const victimIds = new Set(matching.slice(keep).map((s) => s.id));
           sessions = sessions.filter((s) => !victimIds.has(s.id));
           if (txState) txState.mutatedSessions = true;
-          return [{ evicted: victimIds.size }];
+          return [...victimIds].map((id) => (arrayMode ? [id] : { id }));
         }
 
         // Standalone insert into auth_sessions (used for keep <= 0 or create())
@@ -463,7 +473,16 @@ function createSimPostgres(options: SimOptions = {}) {
           if (lower.includes('expires_at" <=')) {
             const now = new Date(String(params[0])).getTime();
             const lim = Number(params[1] ?? 1000);
-            const expired = transactions.filter((r) => r.expiresAt.getTime() <= now).slice(0, lim);
+            const skipLocked = lower.includes('for update skip locked');
+            if (skipLocked && options.skipLockedDenied) {
+              throw Object.assign(new Error('permission denied for table'), { code: '42501' });
+            }
+            const candidates = transactions.filter((r) => r.expiresAt.getTime() <= now);
+            // Rows another transaction is deleting: skipped, or (without SKIP LOCKED) a deadlock.
+            if (!skipLocked && candidates.slice(0, lim).some((r) => lockedTxIds.has(r.id))) {
+              throw Object.assign(new Error('deadlock detected'), { code: '40P01' });
+            }
+            const expired = candidates.filter((r) => !lockedTxIds.has(r.id)).slice(0, lim);
             const ids = new Set(expired.map((r) => r.id));
             transactions = transactions.filter((r) => !ids.has(r.id));
             return arrayMode ? expired.map((r) => [r.id]) : expired.map((r) => ({ id: r.id }));
@@ -608,6 +627,7 @@ function createSimPostgres(options: SimOptions = {}) {
 
   return {
     db,
+    lockedTxIds,
     get sessions() {
       return sessions;
     },
@@ -690,8 +710,52 @@ function makeTxRecord(
   };
 }
 
+type ExecuteHook = (sqlText: string, run: () => Promise<unknown>) => Promise<unknown>;
+
+const dialect = new PgDialect();
+
+/** Routes `execute` (also inside transactions) through `hook`, to reshape its results. */
+function withExecuteHook<T extends object>(target: T, hook: ExecuteHook): T {
+  return new Proxy(target, {
+    get(obj, prop, receiver) {
+      const value = Reflect.get(obj, prop, receiver) as unknown;
+      if (typeof value !== 'function') return value;
+      if (prop === 'execute') {
+        return (query: SQL) =>
+          hook(dialect.sqlToQuery(query).sql, () => value.call(obj, query) as Promise<unknown>);
+      }
+      if (prop === 'transaction') {
+        return (fn: (tx: unknown) => Promise<unknown>, config?: unknown) =>
+          value.call(obj, (tx: object) => fn(withExecuteHook(tx, hook)), config);
+      }
+      return value.bind(obj);
+    },
+  });
+}
+
+/** A driver whose `execute()` result exposes no rows at all. */
+const opaqueExecute: ExecuteHook = async (_sqlText, run) => {
+  await run();
+  return { command: 'SELECT' };
+};
+
+const BASE_MS = Date.parse('2026-01-01T00:00:00.000Z');
+
+/** Login-transaction rows seeded directly; `expiresAtMs` is relative to `BASE_MS`. */
+function seedTxRows(
+  prefix: string,
+  count: number,
+  opts: { bucket?: string | null; createdAtMs?: number; expiresAtMs?: number } = {},
+): SimTxRow[] {
+  return Array.from({ length: count }, (_, i) => ({
+    ...makeTxRecord(`${prefix}-${i}`, (opts.createdAtMs ?? 0) + i, null, opts.expiresAtMs),
+    id: `${prefix}-${String(i).padStart(6, '0')}`,
+    clientBucket: opts.bucket ?? null,
+  }));
+}
+
 describe('postgres session store optimizations', () => {
-  it('createWithSessionCap runs in 4 RTTs on default READ COMMITTED without SET TRANSACTION or JS ID fetch', async () => {
+  it('createWithSessionCap runs in 4 RTTs on default READ COMMITTED without SET TRANSACTION or a separate ID fetch', async () => {
     const sim = createSimPostgres();
     const store = createPostgresSessionStore(sim.db);
 
@@ -708,7 +772,7 @@ describe('postgres session store optimizations', () => {
     expect(sim.queryLog).toHaveLength(4);
     expect(sim.queryLog[0]).toBe('BEGIN');
     expect(sim.queryLog[1]).toContain('pg_advisory_xact_lock');
-    expect(sim.queryLog[2]).toContain('with inserted as');
+    expect(sim.queryLog[2]).toContain('with "inserted" as');
     expect(sim.queryLog[3]).toBe('COMMIT');
     expect(sim.queryLog.some((q) => q.toLowerCase().includes('set transaction'))).toBe(false);
     expect(sim.stats().activeLocks).toBe(0);
@@ -768,7 +832,7 @@ describe('postgres session store optimizations', () => {
     );
     expect(sim.queryLog[2]).toContain('pg_advisory_xact_lock');
     expect(sim.queryLog[2]).not.toContain('current_setting');
-    expect(sim.queryLog[3]).toContain('with inserted as');
+    expect(sim.queryLog[3]).toContain('with "inserted" as');
     expect(sim.stats().activeLocks).toBe(0);
   });
 
@@ -806,7 +870,7 @@ describe('postgres session store optimizations', () => {
       expect(sim.sessions).toHaveLength(2);
       // Single atomic SQL statement — no BEGIN/COMMIT overhead once serialize=false!
       expect(sim.queryLog).toHaveLength(1);
-      expect(sim.queryLog[0]).toContain('with inserted as');
+      expect(sim.queryLog[0]).toContain('with "inserted" as');
       expect(warn).toHaveBeenCalledTimes(1);
       expect(String(warn.mock.calls[0]?.[0])).toMatch(/SQLSTATE 42883/);
     } finally {
@@ -822,7 +886,10 @@ describe('postgres session store optimizations', () => {
     const beforeCommits = sim.stats().commits;
 
     // Simulate connection drop AFTER lock was acquired (during the CTE insert+delete)
-    sim.failNext(/with inserted as/i, new Error('ECONNRESET: connection terminated unexpectedly'));
+    sim.failNext(
+      /with "inserted" as/i,
+      new Error('ECONNRESET: connection terminated unexpectedly'),
+    );
     let dropErr: unknown;
     try {
       await store.createWithSessionCap?.(makeSessionRecord('app-drop', 'u-1', 2), 2);
@@ -858,27 +925,7 @@ describe('postgres session store optimizations', () => {
 
   it('retries with explicit READ COMMITTED and enforces cap when opaque driver hides isolation on REPEATABLE READ DB', async () => {
     const sim = createSimPostgres({ defaultIsolation: 'repeatable read', rttMs: 1 });
-    function withOpaqueExecute<T extends object>(target: T): T {
-      return new Proxy(target, {
-        get(obj, prop, receiver) {
-          const value = Reflect.get(obj, prop, receiver) as unknown;
-          if (typeof value !== 'function') return value;
-          if (prop === 'execute') {
-            return async (query: unknown) => {
-              await value.call(obj, query);
-              return { command: 'SELECT' };
-            };
-          }
-          if (prop === 'transaction') {
-            return (fn: (tx: unknown) => Promise<unknown>, config?: unknown) =>
-              value.call(obj, (tx: object) => fn(withOpaqueExecute(tx)), config);
-          }
-          return value.bind(obj);
-        },
-      });
-    }
-
-    const store = createPostgresSessionStore(withOpaqueExecute(sim.db));
+    const store = createPostgresSessionStore(withExecuteHook(sim.db, opaqueExecute));
 
     // First call receives unreadable isolation ({ command: 'SELECT' }) while DB default is REPEATABLE READ:
     // must NOT silently skip the lock — must roll back and retry with explicit READ COMMITTED.
@@ -894,16 +941,66 @@ describe('postgres session store optimizations', () => {
 
     // Subsequent concurrent logins go straight to explicit READ COMMITTED + direct advisory lock and hold cap=3
     sim.clearLog();
-    await Promise.all(
+    const evictions = await Promise.all(
       Array.from({ length: 24 }, (_, i) =>
         store.createWithSessionCap?.(makeSessionRecord('app-opaque-rr', 'u-1', i + 2), 3),
       ),
     );
     expect(sim.sessions).toHaveLength(3);
+    // 25 sessions created, 3 left: every eviction is reported although `execute` is opaque.
+    expect(evictions.reduce<number>((sum, n) => sum + (n ?? 0), 0)).toBe(22);
     expect(sim.stats().activeLocks).toBe(0);
     expect(sim.stats().totalLocksAcquired).toBe(25);
     expect(sim.stats().totalLocksReleased).toBe(25);
     expect(sim.queryLog.some((q) => q.includes('current_setting'))).toBe(false);
+  });
+
+  it('opaque drivers report exact eviction counts and fire onSessionEvicted', async () => {
+    const sim = createSimPostgres();
+    const store = createPostgresSessionStore(withExecuteHook(sim.db, opaqueExecute));
+
+    // keep >= 1 (insert + evict in one statement), keep = 0, and evictOldestForUser.
+    for (let i = 0; i < 5; i++) {
+      await store.createWithSessionCap?.(makeSessionRecord('app-op', 'u-1', i), 5);
+    }
+    expect(await store.createWithSessionCap?.(makeSessionRecord('app-op', 'u-1', 5), 2)).toBe(4);
+    expect(sim.sessions.map((s) => s.sessionIdHash).sort()).toEqual(['hash-4', 'hash-5']);
+    expect(
+      await store.evictOldestForUser({ applicationId: 'app-op', userLookup: 'u-1', keep: 1 }),
+    ).toBe(1);
+    expect(
+      await store.evictOldestForUser({ applicationId: 'app-op', userLookup: 'u-1', keep: 1 }),
+    ).toBe(0);
+    expect(await store.createWithSessionCap?.(makeSessionRecord('app-op', 'u-1', 6), 0)).toBe(2);
+    expect(sim.sessions).toHaveLength(0);
+
+    const onSessionEvicted = vi.fn();
+    const protection = await createStorageProtection(
+      { activeKey: { id: 'k1', value: '0123456789abcdef'.repeat(4) } },
+      { applicationId: 'app-op', environment: 'development' },
+    );
+    const manager = createSessionManager({
+      config: {
+        applicationId: 'app-op',
+        environment: 'development',
+        applicationBaseUrl: new URL('http://localhost:3000'),
+        session: { ttlMs: 3_600_000, maxSessionsPerUser: 2, cookieName: 'sid' },
+      } as never,
+      store,
+      protection,
+      onSessionEvicted,
+    });
+    for (let i = 0; i < 5; i++) {
+      await manager.createSession({
+        userId: 'user-1',
+        providerId: 'oidc',
+        issuer: 'https://idp.example.com',
+        subject: 'sub-1',
+        now: new Date(BASE_MS + i * 1_000),
+      });
+    }
+    expect(sim.sessions).toHaveLength(2);
+    expect(onSessionEvicted.mock.calls).toEqual([[1], [1], [1]]);
   });
 });
 
@@ -997,7 +1094,7 @@ describe('postgres login transaction store optimizations', () => {
     expect(sim.queryLog.some((q) => q.includes('from (select 1 from'))).toBe(true);
   });
 
-  it('at-cap single-IP flood (100,064 rows) evicts 64 flood rows in ONE index-friendly batch and protects legitimate users', async () => {
+  it('at-cap single-IP flood (101,500 rows) evicts 1,000 flood rows in ONE index-friendly batch and protects legitimate users', async () => {
     const sim = createSimPostgres();
     const base = Date.parse('2026-01-01T00:00:00.000Z');
     const seeded: SimTxRow[] = [
@@ -1026,7 +1123,7 @@ describe('postgres login transaction store optimizations', () => {
         expiresAt: new Date(base + 600_000),
       },
     ];
-    for (let i = 0; i < 100_062; i++) {
+    for (let i = 0; i < 101_498; i++) {
       seeded.push({
         id: `flood-${i}`,
         applicationId: 'app-1',
@@ -1065,21 +1162,21 @@ describe('postgres login transaction store optimizations', () => {
     expect(sim.queryLog[4]).toContain('where client_bucket is not null');
     expect(sim.queryLog[4]).not.toContain('coalesce(client_bucket');
     expect(sim.stats().activeLocks).toBe(0);
-    // 100,064 - 64 evicted + 1 inserted = 100,001
-    expect(sim.transactions).toHaveLength(100_001);
+    // 101,500 - 1,000 evicted + 1 inserted = 100,501
+    expect(sim.transactions).toHaveLength(100_501);
     // Legitimate user and legacy NULL row were NEVER touched
     expect(sim.transactions.some((r) => r.stateHash === 'state-alice')).toBe(true);
     expect(sim.transactions.some((r) => r.stateHash === 'state-legacy')).toBe(true);
-    // Oldest 64 attacker rows were evicted
+    // Oldest 1,000 attacker rows were evicted
     expect(sim.transactions.some((r) => r.stateHash === 'state-flood-0')).toBe(false);
-    expect(sim.transactions.some((r) => r.stateHash === 'state-flood-63')).toBe(false);
-    expect(sim.transactions.some((r) => r.stateHash === 'state-flood-64')).toBe(true);
+    expect(sim.transactions.some((r) => r.stateHash === 'state-flood-999')).toBe(false);
+    expect(sim.transactions.some((r) => r.stateHash === 'state-flood-1000')).toBe(true);
   });
 
-  it('at-cap NULL client_bucket flood (100,064 rows) evicts 64 oldest rows in ONE batch', async () => {
+  it('at-cap NULL client_bucket flood (101,500 rows) evicts 1,000 oldest rows in ONE batch', async () => {
     const sim = createSimPostgres();
     const base = Date.parse('2026-01-01T00:00:00.000Z');
-    sim.transactions = Array.from({ length: 100_064 }, (_, i) => ({
+    sim.transactions = Array.from({ length: 101_500 }, (_, i) => ({
       id: `null-${i}`,
       applicationId: 'app-1',
       stateHash: `state-null-${i}`,
@@ -1109,10 +1206,10 @@ describe('postgres login transaction store optimizations', () => {
     expect(sim.queryLog[3]).toContain('pg_try_advisory_xact_lock');
     expect(sim.queryLog[4]).toContain('with overflow_budget as');
     expect(sim.stats().activeLocks).toBe(0);
-    expect(sim.transactions).toHaveLength(100_001);
+    expect(sim.transactions).toHaveLength(100_501);
     expect(sim.transactions.some((r) => r.stateHash === 'state-null-0')).toBe(false);
-    expect(sim.transactions.some((r) => r.stateHash === 'state-null-63')).toBe(false);
-    expect(sim.transactions.some((r) => r.stateHash === 'state-null-64')).toBe(true);
+    expect(sim.transactions.some((r) => r.stateHash === 'state-null-999')).toBe(false);
+    expect(sim.transactions.some((r) => r.stateHash === 'state-null-1000')).toBe(true);
   });
 
   it('stale-high catalog estimate after 60s sweep (2k live rows, cap 100k) never evicts live rows across 30 creates', async () => {
@@ -1217,7 +1314,7 @@ describe('postgres login transaction store optimizations', () => {
     expect(sim.queryLog.some((q) => q.includes('top_buckets as'))).toBe(false);
   });
 
-  it('stale-high catalog estimate with 63 rows over cap evicts exact overflow, never repeated 64-row batches', async () => {
+  it('stale-high catalog estimate with 63 rows over cap evicts exact overflow, never repeated full batches', async () => {
     const sim = createSimPostgres({
       catalogStats: { liveTuples: 100_500, reltuples: 100_500 },
     });
@@ -1250,7 +1347,7 @@ describe('postgres login transaction store optimizations', () => {
     await store.create(makeTxRecord('c1', 200_001, 'bucket-new'));
     expect(sim.transactions).toHaveLength(100_000);
 
-    // Create #2 (catalog STILL stale at 100,500!): exact count is 100,000 -> evicts ONLY 1 row, NOT 64!
+    // Create #2 (catalog STILL stale at 100,500!): exact count is 100,000 -> evicts ONLY 1 row, NOT a full batch!
     await store.create(makeTxRecord('c2', 200_002, 'bucket-new-2'));
     expect(sim.transactions).toHaveLength(100_000);
 
@@ -2009,7 +2106,7 @@ describe('postgres login transaction store optimizations', () => {
     );
     expect(remainingLiveHuge).toHaveLength(299); // ALL 299 live rows preserved!
     expect(simHuge.transactions.filter((r) => r.stateHash.startsWith('state-exp-')).length).toBe(
-      12_000 - 10_000 - 64,
+      12_000 - 10_000 - 1_000,
     );
 
     // Case 3 (pre-0002 schema without client_bucket): 12,000 expired + 299 live -> evictOldest ALSO preserves all 299 live rows!
@@ -2027,6 +2124,158 @@ describe('postgres login transaction store optimizations', () => {
       expect(remainingLiveLegacy).toHaveLength(299);
     } finally {
       warn.mockRestore();
+    }
+  });
+
+  it('a sustained flood that piles up behind one eviction is cleared by the next create', async () => {
+    const cap = 300;
+    const sim = createSimPostgres();
+    sim.transactions = seedTxRows('row', cap, { bucket: 'bucket-flood' });
+    const makeStore = () =>
+      createPostgresLoginTransactionStore(sim.db, { maxOutstandingTransactions: cap });
+    const holder = makeStore();
+    const flooders = Array.from({ length: 10 }, makeStore);
+
+    for (let round = 0; round < 3; round++) {
+      // 500 creates arrive while one eviction holds the lock: all insert without evicting.
+      const pause = sim.pauseNext(/with overflow_budget as/i);
+      const held = holder.create(makeTxRecord(`hold-${round}`, 10_000 + round, 'bucket-flood'));
+      await pause.entered;
+      await Promise.all(
+        Array.from({ length: 500 }, (_, i) =>
+          flooders[i % flooders.length]?.create(
+            makeTxRecord(`flood-${round}-${i}`, 20_000 + round * 1_000 + i, 'bucket-flood'),
+          ),
+        ),
+      );
+      expect(sim.transactions).toHaveLength(cap + 500);
+      pause.release();
+      await held;
+      // The holder's own pass already removes the whole overshoot; it never accumulates.
+      expect(sim.transactions).toHaveLength(cap);
+    }
+  });
+
+  it('expired-row deletes skip rows another transaction is deleting instead of deadlocking', async () => {
+    const cap = 300;
+    const sim = createSimPostgres();
+    const expired = seedTxRows('exp', 1_500, { expiresAtMs: 5_000 });
+    sim.transactions = [...expired, ...seedTxRows('live', 200, { createdAtMs: 6_000 })];
+    for (const row of expired.slice(0, 50)) sim.lockedTxIds.add(row.id);
+
+    // Cap enforcement: creates succeed, delete every unlocked expired row and no live row.
+    const stores = Array.from({ length: 8 }, () =>
+      createPostgresLoginTransactionStore(sim.db, { maxOutstandingTransactions: cap }),
+    );
+    await Promise.all(
+      stores.map((store, i) => store.create(makeTxRecord(`new-${i}`, 100_000 + i, `b-${i}`))),
+    );
+    const count = (prefix: string) =>
+      sim.transactions.filter((r) => r.stateHash.startsWith(`state-${prefix}-`)).length;
+    expect(count('exp')).toBe(50);
+    expect(count('live')).toBe(200);
+    expect(count('new')).toBe(8);
+
+    // Periodic sweep: same statement, returns only what it deleted itself.
+    const store = createPostgresLoginTransactionStore(sim.db);
+    await expect(store.deleteExpired(new Date(BASE_MS + 100_000))).resolves.toBe(0);
+    sim.lockedTxIds.clear();
+    await expect(store.deleteExpired(new Date(BASE_MS + 100_000))).resolves.toBe(50);
+
+    const deletes = sim.queryLog.filter((q) =>
+      q.toLowerCase().startsWith('delete from "auth_login_transactions"'),
+    );
+    expect(deletes.length).toBeGreaterThan(2);
+    expect(deletes.every((q) => q.includes('for update skip locked'))).toBe(true);
+  });
+
+  it('falls back to plain expired-row deletes when the role may not take row locks (42501)', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const sim = createSimPostgres({ skipLockedDenied: true });
+      sim.transactions = seedTxRows('exp', 1_200, { expiresAtMs: 5_000 });
+      const store = createPostgresLoginTransactionStore(sim.db);
+      await expect(store.deleteExpired(new Date(BASE_MS + 10_000))).resolves.toBe(1_200);
+      // One refused attempt, then the plain statement for good.
+      expect(sim.queryLog.filter((q) => q.includes('for update skip locked'))).toHaveLength(1);
+      expect(warn.mock.calls.map((call) => String(call[0]))).toEqual([
+        expect.stringMatching(/SQLSTATE 42501.*Grant the application role UPDATE/),
+      ]);
+
+      // Other failures are not swallowed.
+      sim.failNext(
+        /^delete from "auth_login_transactions"/i,
+        Object.assign(new Error('gone'), { code: '57P01' }),
+      );
+      await expect(store.deleteExpired(new Date(BASE_MS + 10_000))).rejects.toThrow();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('an unreadable row count never grants headroom', async () => {
+    const cap = 300;
+    const isCount = (q: string) => q.includes('from (select 1 from');
+    const unreadable: [string, ExecuteHook][] = [
+      ['every execute result is opaque', opaqueExecute],
+      [
+        'every count is null',
+        async (q, run) => {
+          const rows = await run();
+          if (!isCount(q)) return rows;
+          return q.includes('overflow_budget')
+            ? [{ count_before: null, evicted: null }]
+            : [{ count: null }];
+        },
+      ],
+      [
+        'only the plain count is unreadable',
+        async (q, run) => {
+          const rows = await run();
+          return isCount(q) && !q.includes('overflow_budget') ? {} : rows;
+        },
+      ],
+    ];
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      for (const [label, hook] of unreadable) {
+        const sim = createSimPostgres();
+        sim.transactions = seedTxRows('seed', cap, { bucket: 'bucket-heavy' });
+        const store = createPostgresLoginTransactionStore(withExecuteHook(sim.db, hook), {
+          maxOutstandingTransactions: cap,
+        });
+        for (let i = 0; i < 60; i++) {
+          await store.create(makeTxRecord(`new-${i}`, 10_000 + i, 'bucket-flood'));
+          expect(sim.transactions.length, label).toBe(cap);
+        }
+        // Every create counted again; none was skipped on the strength of an unknown count.
+        const plainCounts = sim.queryLog.filter(
+          (q) => isCount(q) && !q.includes('overflow_budget'),
+        );
+        expect(plainCounts.length, label).toBeGreaterThanOrEqual(60);
+      }
+
+      // Below the cap an unreadable count must not evict live rows either.
+      const sim = createSimPostgres();
+      sim.transactions = seedTxRows('seed', 100, { bucket: 'bucket-heavy' });
+      const store = createPostgresLoginTransactionStore(withExecuteHook(sim.db, opaqueExecute), {
+        maxOutstandingTransactions: cap,
+      });
+      for (let i = 0; i < 20; i++) {
+        await store.create(makeTxRecord(`below-${i}`, 10_000 + i, 'bucket-new'));
+      }
+      expect(sim.transactions).toHaveLength(120);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});
+
+describe('resultCount', () => {
+  it('reads numbers, bigints and numeric text; anything else is unknown, not zero', () => {
+    expect([0, 7, 7n, '0', '42'].map(resultCount)).toEqual([0, 7, 7, 0, 42]);
+    for (const value of [undefined, null, '', ' ', 'x', Number.NaN, -1, 1.5, true, {}, []]) {
+      expect(resultCount(value)).toBeNull();
     }
   });
 });

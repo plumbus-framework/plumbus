@@ -283,6 +283,148 @@ describe.runIf(pgEnabled && Boolean(databaseUrl))('postgres auth stores', () => 
       expect(remaining).toBeGreaterThanOrEqual(299);
       expect(remaining).toBeLessThanOrEqual(301);
     });
+
+    /** Bulk-insert `count` rows of one client bucket, `created_at` 1 ms apart. */
+    const seedRows = (prefix: string, count: number, expiresAtMs: number) => sql`
+      insert into auth_login_transactions (
+        application_id, state_hash, browser_binding_hash, provider_id,
+        payload_envelope, schema_version, created_at, expires_at, client_bucket
+      )
+      select
+        'app-cap', ${prefix}::text || g, ${prefix}::text || g, 'oidc', 'env', 1,
+        ${new Date(base).toISOString()}::timestamptz + (g * interval '1 millisecond'),
+        ${new Date(base + expiresAtMs).toISOString()}::timestamptz,
+        'bucket-flood'
+      from generate_series(1, ${count}::int) as g
+    `;
+
+    it('holds a 100,000-row cap flat under a sustained flood', async () => {
+      const cap = 100_000;
+      await seedRows('seed-', cap, 3_600_000);
+      await sql`ANALYZE auth_login_transactions`;
+      const floodSql = postgres(databaseUrl ?? '', { max: 40 });
+      try {
+        const floodDb = drizzle(floodSql);
+        const stores = Array.from({ length: 4 }, () =>
+          createPostgresLoginTransactionStore(floodDb, { maxOutstandingTransactions: cap }),
+        );
+        const deadline = Date.now() + 8_000;
+        let created = 0;
+        let flooding = true;
+        const workers = Array.from({ length: 160 }, async (_, w) => {
+          while (Date.now() < deadline) {
+            const id = created++;
+            await stores[w % stores.length]?.create({
+              ...pending(`sustained-${id}`, 200_000 + id, 'bucket-flood'),
+              expiresAt: new Date(base + 3_600_000),
+            });
+          }
+        });
+        let peak = 0;
+        const sampler = (async () => {
+          while (flooding) {
+            peak = Math.max(peak, await rowCount());
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+        })();
+        await Promise.all(workers);
+        flooding = false;
+        await sampler;
+
+        // Enough creates that inserts outrunning evictions would show up as growth.
+        expect(created).toBeGreaterThan(1_000);
+        // Soft cap: at most one eviction batch of overshoot at any moment, however long it runs.
+        expect(peak).toBeLessThanOrEqual(cap + 1_000);
+        await stores[0]?.create({
+          ...pending('sustained-last', 900_000, 'bucket-flood'),
+          expiresAt: new Date(base + 3_600_000),
+        });
+        expect(await rowCount()).toBe(cap);
+      } finally {
+        await floodSql.end({ timeout: 5 });
+      }
+    }, 60_000);
+
+    it('expired-row deletes never wait for rows another transaction is deleting', async () => {
+      await seedRows('exp-', 1_200, 5_000);
+      const store = createPostgresLoginTransactionStore(db, { maxOutstandingTransactions: 300 });
+      const now = new Date(base + 10_000);
+      await sql.begin(async (tx) => {
+        await tx`
+          delete from auth_login_transactions
+           where id in (select id from auth_login_transactions order by expires_at, id limit 100)`;
+        // Uncommitted: without SKIP LOCKED both statements would block until this commits.
+        await tx`set local idle_in_transaction_session_timeout = '10s'`;
+        await expect(store.deleteExpired(now)).resolves.toBe(1_100);
+        await store.create(pending('while-locked', 10_000, 'bucket-legit'));
+      });
+      expect(await rowCount()).toBe(1);
+    });
+
+    it('concurrent creates and sweeps over a backlog of expired rows never deadlock', async () => {
+      const cap = 300;
+      for (let round = 0; round < 3; round++) {
+        await sql`TRUNCATE auth_login_transactions`;
+        await seedRows(`exp-${round}-`, 30_000, 5_000);
+        const stores = Array.from({ length: 8 }, () =>
+          createPostgresLoginTransactionStore(db, { maxOutstandingTransactions: cap }),
+        );
+        const results = await Promise.allSettled([
+          ...Array.from({ length: 80 }, (_, i) =>
+            stores[i % stores.length]?.create(pending(`r${round}-${i}`, 10_000 + i, `b-${i}`)),
+          ),
+          ...stores.map((store) => store.deleteExpired(new Date(base + 10_000))),
+        ]);
+        expect(results.filter((r) => r.status === 'rejected')).toEqual([]);
+        // Every expired row is gone and every live login survived.
+        expect(await rowCount()).toBe(80);
+      }
+    }, 60_000);
+
+    it('a role without UPDATE keeps deleting expired rows (no row locks, one warning)', async () => {
+      const role = `auth_least_${process.pid}`;
+      await sql.unsafe(`create role ${role}; grant ${role} to current_user;
+        grant select, insert, delete on auth_login_transactions to ${role}`);
+      const roleSql = postgres(databaseUrl ?? '', { max: 2, connection: { role } });
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      try {
+        await seedRows('exp-', 1_200, 5_000);
+        const store = createPostgresLoginTransactionStore(drizzle(roleSql), {
+          maxOutstandingTransactions: 300,
+        });
+        await store.create(pending('least', 10_000, 'bucket-legit'));
+        expect(await rowCount()).toBe(1);
+        await expect(store.deleteExpired(new Date(base + 10_000))).resolves.toBe(0);
+        expect(warn.mock.calls.map((call) => String(call[0]))).toEqual([
+          expect.stringMatching(/FOR UPDATE SKIP LOCKED \(SQLSTATE 42501\)/),
+        ]);
+      } finally {
+        warn.mockRestore();
+        await roleSql.end({ timeout: 5 });
+        await sql.unsafe(`drop owned by ${role}; drop role ${role}`);
+      }
+    });
+
+    it('unreadable counts never grant headroom', async () => {
+      const cap = 300;
+      await seedRows('seed-', cap, 600_000);
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      try {
+        const opaque: ExecuteHook = async (_query, run) => {
+          await run();
+          return { command: 'SELECT' };
+        };
+        const store = createPostgresLoginTransactionStore(withExecuteHook(db, opaque), {
+          maxOutstandingTransactions: cap,
+        });
+        for (let i = 0; i < 40; i++) {
+          await store.create(pending(`opaque-${i}`, 10_000 + i, 'bucket-flood'));
+        }
+        expect(await rowCount()).toBe(cap);
+      } finally {
+        warn.mockRestore();
+      }
+    });
   });
 
   it('consume is single-winner under parallel contention', async () => {
@@ -439,19 +581,22 @@ describe.runIf(pgEnabled && Boolean(databaseUrl))('postgres auth stores', () => 
 
   describe('driver result shapes and databases without advisory locks', () => {
     async function raceCreates(store: ReturnType<typeof createPostgresSessionStore>, app: string) {
-      await Promise.all(
+      const evictions = await Promise.all(
         Array.from({ length: 16 }, (_, i) =>
           store.createWithSessionCap?.(sessionRecord(app, 'user-shape', i, app), 3),
         ),
       );
-      return sessionStore.countForUser({ applicationId: app, userLookup: 'user-shape' });
+      return {
+        kept: await sessionStore.countForUser({ applicationId: app, userLookup: 'user-shape' }),
+        evicted: evictions.reduce<number>((sum, n) => sum + (n ?? 0), 0),
+      };
     }
 
     it('node-postgres style { rows } results: the cap holds under parallel creates', async () => {
       const store = createPostgresSessionStore(withExecuteHook(db, rowsObjectShape));
       for (let round = 0; round < 3; round++) {
         await sql`TRUNCATE auth_sessions`;
-        expect(await raceCreates(store, `app-rows-${round}`)).toBe(3);
+        expect(await raceCreates(store, `app-rows-${round}`)).toEqual({ kept: 3, evicted: 13 });
       }
     });
 
@@ -463,7 +608,7 @@ describe.runIf(pgEnabled && Boolean(databaseUrl))('postgres auth stores', () => 
       const store = createPostgresSessionStore(withExecuteHook(db, opaque));
       for (let round = 0; round < 3; round++) {
         await sql`TRUNCATE auth_sessions`;
-        expect(await raceCreates(store, `app-opaque-${round}`)).toBe(3);
+        expect(await raceCreates(store, `app-opaque-${round}`)).toEqual({ kept: 3, evicted: 13 });
       }
 
       const rrSql = postgres(databaseUrl ?? '', {
@@ -474,7 +619,10 @@ describe.runIf(pgEnabled && Boolean(databaseUrl))('postgres auth stores', () => 
         const rrStore = createPostgresSessionStore(withExecuteHook(drizzle(rrSql), opaque));
         for (let round = 0; round < 3; round++) {
           await sql`TRUNCATE auth_sessions`;
-          expect(await raceCreates(rrStore, `app-opaque-rr-${round}`)).toBe(3);
+          expect(await raceCreates(rrStore, `app-opaque-rr-${round}`)).toEqual({
+            kept: 3,
+            evicted: 13,
+          });
         }
       } finally {
         await rrSql.end({ timeout: 5 });
@@ -762,7 +910,7 @@ describe('postgres auth store batched deleteExpired', () => {
         select: () => ({
           from: () => ({
             where: () => ({
-              limit: () => ({ __subquery: true }),
+              limit: () => ({ __subquery: true, for: () => ({ __subquery: true }) }),
             }),
           }),
         }),
