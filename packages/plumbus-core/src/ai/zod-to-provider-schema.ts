@@ -1,4 +1,4 @@
-import type { z } from 'zod';
+import { z } from 'zod';
 import { zodToJsonSchema } from 'zod-to-json-schema';
 
 const allowedStringFormats = new Set([
@@ -257,6 +257,17 @@ function normalizeSchemaNode(value: unknown, path: string, state: NormalizationS
 const defaultSchemaCache = new WeakMap<z.ZodTypeAny, ProviderJsonSchemaResult>();
 const keepConstraintsSchemaCache = new WeakMap<z.ZodTypeAny, ProviderJsonSchemaResult>();
 
+const STATIC_OBJECT_SHAPE_SOURCES = new Set<string>([
+  Function.prototype.toString.call(z.object({})._def.shape),
+  Function.prototype.toString.call(z.object({}).partial()._def.shape),
+]);
+
+function isStaticZodObjectShapeGetter(shapeGetter: unknown): boolean {
+  if (typeof shapeGetter !== 'function') return true;
+  if (shapeGetter.name !== 'shape') return false;
+  return STATIC_OBJECT_SHAPE_SOURCES.has(Function.prototype.toString.call(shapeGetter));
+}
+
 function hasDynamicSchemaDefinition(schema: unknown, seen = new Set<unknown>()): boolean {
   if (typeof schema !== 'object' || schema === null) return false;
   if (seen.has(schema)) return false;
@@ -266,12 +277,15 @@ function hasDynamicSchemaDefinition(schema: unknown, seen = new Set<unknown>()):
   if (!isRecord(def)) return false;
 
   const typeName = def.typeName;
-  if (typeName === 'ZodDefault' || typeName === 'ZodLazy') {
+  if (typeName === 'ZodDefault' || typeName === 'ZodLazy' || typeName === 'ZodEffects') {
     return true;
   }
 
   switch (typeName) {
     case 'ZodObject': {
+      if (!isStaticZodObjectShapeGetter(def.shape)) {
+        return true;
+      }
       const shape = typeof def.shape === 'function' ? (def.shape as () => unknown)() : def.shape;
       if (isRecord(shape)) {
         for (const field of Object.values(shape)) {
@@ -289,8 +303,6 @@ function hasDynamicSchemaDefinition(schema: unknown, seen = new Set<unknown>()):
     case 'ZodReadonly':
     case 'ZodCatch':
       return hasDynamicSchemaDefinition(def.innerType, seen);
-    case 'ZodEffects':
-      return hasDynamicSchemaDefinition(def.schema, seen);
     case 'ZodTuple': {
       if (Array.isArray(def.items)) {
         for (const item of def.items) {

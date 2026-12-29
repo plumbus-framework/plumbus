@@ -285,4 +285,87 @@ describe('zodToProviderJsonSchema', () => {
     expect(second).toBe(first);
     expect(Object.isFrozen(first)).toBe(true);
   });
+
+  it('bypasses caching for ZodEffects (e.g. z.preprocess) whose optionality changes across calls', () => {
+    let allowUndefined = false;
+    const schema = z.object({
+      title: z.preprocess(
+        (val) => (allowUndefined && val === undefined ? 'fallback' : val),
+        z.string(),
+      ),
+    });
+
+    const first = zodToProviderJsonSchema(schema);
+    expect(first.schema.required).toEqual(['title']);
+    expect(first.optionalParameterCount).toBe(0);
+    expect(Object.isFrozen(first)).toBe(false);
+
+    allowUndefined = true;
+    const second = zodToProviderJsonSchema(schema);
+    expect(second).not.toBe(first);
+    expect(second.schema.required).toBeUndefined();
+    expect(second.optionalParameterCount).toBe(1);
+    expect(Object.isFrozen(second)).toBe(false);
+  });
+
+  it('bypasses caching for z.late.object() while keeping ordinary z.object() cached', () => {
+    let current: 'v1' | 'v2' = 'v1';
+    const lateSchema = z.late.object(() => ({ v: z.literal(current) }));
+
+    const first = zodToProviderJsonSchema(lateSchema);
+    current = 'v2';
+    const second = zodToProviderJsonSchema(lateSchema);
+
+    expect(second).not.toBe(first);
+    expect(Object.isFrozen(first)).toBe(false);
+    expect(Object.isFrozen(second)).toBe(false);
+    expect((first.schema.properties as Record<string, Record<string, unknown>>).v?.const).toBe(
+      'v1',
+    );
+    expect((second.schema.properties as Record<string, Record<string, unknown>>).v?.const).toBe(
+      'v2',
+    );
+
+    // Also handles z.late.object() that mutates and returns the same shape object reference.
+    const sharedShape: Record<string, z.ZodTypeAny> = {};
+    let sharedCurrent: 'v1' | 'v2' = 'v1';
+    const mutatedLateSchema = z.late.object(() => {
+      sharedShape.v = z.literal(sharedCurrent);
+      return sharedShape;
+    });
+    const mutatedFirst = zodToProviderJsonSchema(mutatedLateSchema);
+    sharedCurrent = 'v2';
+    const mutatedSecond = zodToProviderJsonSchema(mutatedLateSchema);
+    expect(mutatedSecond).not.toBe(mutatedFirst);
+    expect(
+      (mutatedFirst.schema.properties as Record<string, Record<string, unknown>>).v?.const,
+    ).toBe('v1');
+    expect(
+      (mutatedSecond.schema.properties as Record<string, Record<string, unknown>>).v?.const,
+    ).toBe('v2');
+
+    // Also handles z.late.object(() => shape) referencing a variable literally named `shape`.
+    let shape: { v: z.ZodLiteral<'v1'> | z.ZodLiteral<'v2'> } = { v: z.literal('v1') };
+    const aliasedLateSchema = z.late.object(() => shape);
+    const aliasedFirst = zodToProviderJsonSchema(aliasedLateSchema);
+    shape = { v: z.literal('v2') };
+    const aliasedSecond = zodToProviderJsonSchema(aliasedLateSchema);
+    expect(aliasedSecond).not.toBe(aliasedFirst);
+    expect(
+      (aliasedFirst.schema.properties as Record<string, Record<string, unknown>>).v?.const,
+    ).toBe('v1');
+    expect(
+      (aliasedSecond.schema.properties as Record<string, Record<string, unknown>>).v?.const,
+    ).toBe('v2');
+
+    // Ordinary static z.object() (including derived static variants) still hits the cache.
+    const staticSchema = z.object({ v: z.literal('v1'), note: z.string() });
+    const staticFirst = zodToProviderJsonSchema(staticSchema);
+    const staticSecond = zodToProviderJsonSchema(staticSchema);
+    expect(staticSecond).toBe(staticFirst);
+    expect(Object.isFrozen(staticFirst)).toBe(true);
+
+    const partialStatic = staticSchema.partial();
+    expect(zodToProviderJsonSchema(partialStatic)).toBe(zodToProviderJsonSchema(partialStatic));
+  });
 });
