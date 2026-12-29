@@ -1415,6 +1415,284 @@ describe('usage and purchases', () => {
       await hook(makeRecord('evicted-0', 'tenant-free-0'), undefined, db);
       expect(lookups).toBe(5_001);
     });
+
+    it('isolates cache and singleflight lookups strictly per database handle', async () => {
+      const env = billingEnv();
+      const hook = env.payments.billing.aiUsageBridge({
+        meter: 'aiTokens',
+        value: 'tokens',
+        customerCacheTtlMs: 0, // even with caching disabled, singleflight must not cross DB handles
+        customerRevalidateMs: 0,
+      });
+
+      let releaseA!: () => void;
+      const gateA = new Promise<void>((resolve) => {
+        releaseA = resolve;
+      });
+      let lookupsA = 0;
+      let lookupsB = 0;
+      const dbA = {
+        async execute() {
+          lookupsA++;
+          await gateA;
+          return [{ provider_customer_id: 'cus_db_a' }];
+        },
+      };
+      const dbB = {
+        async execute() {
+          lookupsB++;
+          return [{ provider_customer_id: 'cus_db_b' }];
+        },
+      };
+
+      const callA = hook(makeRecord('iso-a', 'tenant-shared'), undefined, dbA);
+      await Promise.resolve();
+      await Promise.resolve();
+      const callB = hook(makeRecord('iso-b', 'tenant-shared'), undefined, dbB);
+      await callB;
+      releaseA();
+      await callA;
+
+      expect(lookupsA).toBe(1);
+      expect(lookupsB).toBe(1);
+      expect(env.fake.usage).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ customerId: 'cus_db_a', identifier: 'plumbus-ai:iso-a' }),
+          expect.objectContaining({ customerId: 'cus_db_b', identifier: 'plumbus-ai:iso-b' }),
+        ]),
+      );
+    });
+
+    it('evicts in-flight miss lookup on in-process upgrade so calls started after upgrade never join stale misses', async () => {
+      const env = billingEnv();
+      const hook = env.payments.billing.aiUsageBridge({
+        meter: 'aiTokens',
+        value: 'tokens',
+        customerRevalidateMs: 0,
+      });
+
+      let releaseStale!: () => void;
+      const staleGate = new Promise<void>((resolve) => {
+        releaseStale = resolve;
+      });
+      let lookups = 0;
+      const db = {
+        async execute() {
+          lookups++;
+          if (lookups === 1) {
+            await staleGate;
+            return [];
+          }
+          const rows = await env.data.PaymentBillingCustomer.findMany({});
+          return rows.map((row: any) => ({
+            provider_customer_id: row.providerCustomerId,
+          }));
+        },
+      };
+
+      const preUpgrade = hook(makeRecord('pre-1'), undefined, db);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      await subscribed(env, 'team', 1);
+      const [customer] = await env.data.PaymentBillingCustomer.findMany({});
+
+      // Started AFTER upgrade while preUpgrade's stale lookup is still in flight:
+      // must NOT join preUpgrade's stale promise; must start a fresh lookup and meter.
+      const postUpgrade = hook(makeRecord('post-1'), undefined, db);
+      await postUpgrade;
+      releaseStale();
+      await preUpgrade;
+
+      expect(lookups).toBe(2);
+      expect(env.fake.usage).toEqual([
+        expect.objectContaining({
+          customerId: customer.providerCustomerId,
+          identifier: 'plumbus-ai:post-1',
+        }),
+      ]);
+    });
+
+    it('defers bridge cache publication until transaction commit so rolled-back purchases never pollute the cache', async () => {
+      const env = billingEnv();
+      const hook = env.payments.billing.aiUsageBridge({
+        meter: 'aiTokens',
+        value: 'tokens',
+        customerRevalidateMs: 0,
+      });
+      const db = {
+        async execute() {
+          return [];
+        },
+      };
+
+      // Seed negative cache entry.
+      await hook(makeRecord('tx-miss-1'), undefined, db);
+      expect(env.fake.usage).toHaveLength(0);
+
+      // Run purchase inside a simulated transaction with deferredPostCommit.
+      const deferredPostCommit: Array<() => Promise<void>> = [];
+      const txCtx = {
+        ...env.ctx,
+        __runtime: {
+          ...env.ctx.__runtime,
+          transactionScope: {
+            data: env.data,
+            events: env.ctx.events,
+            deferred: deferredPostCommit,
+          },
+          deferredPostCommit,
+        },
+      } as any;
+      await env.payments.billing.purchase(txCtx, {
+        description: 'Credits',
+        currency: 'usd',
+        amount: 500,
+      });
+
+      // Before commit (or on rollback when deferredPostCommit never runs), bridge must NOT meter.
+      await hook(makeRecord('tx-uncommitted'), undefined, db);
+      expect(env.fake.usage).toHaveLength(0);
+
+      // Once committed, deferredPostCommit publishes the customer and metering starts immediately.
+      for (const fn of deferredPostCommit) await fn();
+      await hook(makeRecord('tx-committed'), undefined, db);
+      expect(env.fake.usage).toHaveLength(1);
+      expect(env.fake.usage[0]?.identifier).toBe('plumbus-ai:tx-committed');
+    });
+
+    it('clears negative cache when local purchase discovers a cross-process customer, caps negative TTL under Infinity, and never caches malformed DB responses', async () => {
+      const env = billingEnv();
+      const hook = env.payments.billing.aiUsageBridge({
+        meter: 'aiTokens',
+        value: 'tokens',
+        customerCacheTtlMs: Number.POSITIVE_INFINITY,
+        customerRevalidateMs: 0,
+      });
+      let lookups = 0;
+      let nextResult: unknown = [];
+      const db = {
+        async execute() {
+          lookups++;
+          return nextResult;
+        },
+      };
+
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(30_000_000);
+      try {
+        // 1. Malformed lookup result must never be negative-cached.
+        nextResult = { unexpected: true };
+        await hook(makeRecord('malformed-1'), undefined, db);
+        nextResult = [{ provider_customer_id: 'cus_after_malformed' }];
+        await hook(makeRecord('after-malformed'), undefined, db);
+        expect(lookups).toBe(2);
+        expect(env.fake.usage).toHaveLength(1);
+
+        // 2. Negative TTL is capped at 30s even when customerCacheTtlMs is Infinity.
+        nextResult = [];
+        await hook(makeRecord('inf-miss-1', 'tenant-inf'), undefined, db);
+        expect(lookups).toBe(3);
+        clock.mockReturnValue(30_000_000 + 29_999);
+        await hook(makeRecord('inf-miss-2', 'tenant-inf'), undefined, db);
+        expect(lookups).toBe(3);
+        clock.mockReturnValue(30_000_000 + 30_000);
+        nextResult = [{ provider_customer_id: 'cus_inf_upgraded' }];
+        await hook(makeRecord('inf-upgraded', 'tenant-inf'), undefined, db);
+        expect(lookups).toBe(4);
+        expect(env.fake.usage).toHaveLength(2);
+
+        // 3. Another process creates customer directly in DB while local process holds negative cache;
+        //    local purchase() discovers existing row via ensureBillingCustomer and clears negative cache.
+        nextResult = [];
+        await hook(makeRecord('xproc-miss', 'tenant-a'), undefined, db);
+        await env.data.PaymentBillingCustomer.create({
+          id: '00000000-0000-4000-8000-000000000099',
+          tenantId: 'tenant-a',
+          ownerType: 'tenant',
+          ownerId: 'tenant-a',
+          provider: env.fake.id,
+          providerCustomerId: 'cus_from_other_process',
+          email: null,
+          livemode: false,
+        });
+        env.fake.customers.set('cus_from_other_process', {
+          id: 'cus_from_other_process',
+          accountId: null,
+          email: null,
+          name: null,
+          metadata: {},
+        });
+        await env.payments.billing.purchase(env.ctx, {
+          description: 'Credits',
+          currency: 'usd',
+          amount: 500,
+        });
+        await hook(makeRecord('xproc-metered', 'tenant-a'), undefined, db);
+        expect(
+          env.fake.usage.some(
+            (u) =>
+              u.customerId === 'cus_from_other_process' &&
+              u.identifier === 'plumbus-ai:xproc-metered',
+          ),
+        ).toBe(true);
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it('isolates paid-customer LRU from free-tier floods and lets joined waiters retry on transient leader failure', async () => {
+      const env = billingEnv();
+      const hook = env.payments.billing.aiUsageBridge({
+        meter: 'aiTokens',
+        value: 'tokens',
+        customerCacheMaxEntries: 10,
+        customerRevalidateMs: 0,
+      });
+
+      // 1. Free-tier flood cannot evict paid customers from positive cache.
+      let paidLookups = 0;
+      const floodDb = {
+        async execute(query: unknown) {
+          const chunks = (query as { queryChunks?: unknown[] } | null)?.queryChunks ?? [];
+          if (chunks.includes('tenant-paid-vip')) {
+            paidLookups++;
+            return [{ provider_customer_id: 'cus_vip' }];
+          }
+          return [];
+        },
+      };
+      await hook(makeRecord('vip-1', 'tenant-paid-vip'), undefined, floodDb);
+      expect(paidLookups).toBe(1);
+      for (let i = 0; i < 50; i++) {
+        await hook(makeRecord(`noise-${i}`, `tenant-noise-${i}`), undefined, floodDb);
+      }
+      await hook(makeRecord('vip-2', 'tenant-paid-vip'), undefined, floodDb);
+      expect(paidLookups).toBe(1);
+      expect(env.fake.usage.filter((u) => u.customerId === 'cus_vip')).toHaveLength(2);
+
+      // 2. When the singleflight leader rejects transiently, joined waiters retry independently.
+      let attempts = 0;
+      let rejectLeader!: (err: Error) => void;
+      const leaderGate = new Promise<never>((_resolve, reject) => {
+        rejectLeader = reject;
+      });
+      const flakyDb = {
+        async execute() {
+          attempts++;
+          if (attempts === 1) return leaderGate;
+          return [{ provider_customer_id: 'cus_flaky_ok' }];
+        },
+      };
+      const leader = hook(makeRecord('flaky-leader', 'tenant-flaky'), undefined, flakyDb);
+      await Promise.resolve();
+      await Promise.resolve();
+      const waiter = hook(makeRecord('flaky-waiter', 'tenant-flaky'), undefined, flakyDb);
+      await Promise.resolve();
+      rejectLeader(new Error('transient leader failure'));
+      await expect(leader).rejects.toThrow('transient leader failure');
+      await waiter;
+      expect(env.fake.usage.some((u) => u.identifier === 'plumbus-ai:flaky-waiter')).toBe(true);
+    });
   });
 
   it('memoizes owner entitlements per ExecutionContext across repeated and distinct feature checks', async () => {
