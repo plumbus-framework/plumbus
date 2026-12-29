@@ -296,7 +296,7 @@ interface ToJsonContext {
   readonly resolving: Map<object, Set<string>>;
   readonly fastPassResults: Map<object, Map<string, FastPassToJsonOutcome[]>>;
   readonly fastPassLog: FastPassToJsonOutcome[][];
-  readonly hiddenClones: WeakMap<object, unknown>;
+  readonly hiddenOutcomes: Map<object, Map<string, FastPassToJsonOutcome>>;
   replaying: boolean;
   nestedDepth: number;
   nestedExpansions: number;
@@ -307,7 +307,7 @@ function createToJsonContext(): ToJsonContext {
     resolving: new Map(),
     fastPassResults: new Map(),
     fastPassLog: [],
-    hiddenClones: new WeakMap(),
+    hiddenOutcomes: new Map(),
     replaying: false,
     nestedDepth: 0,
     nestedExpansions: 0,
@@ -325,15 +325,16 @@ interface CloneState {
   readonly clones: WeakMap<object, unknown>;
   readonly active: Set<object>;
   reuse: boolean;
+  hidden?: boolean;
 }
 
 function createCloneState(): CloneState {
   return { clones: new WeakMap(), active: new Set(), reuse: false };
 }
 
-/** State for content `JSON.stringify` never visits. Cycles found there stay local to it, while memoized clones persist across depth-32 restart via `toJsonCtx.hiddenClones`. */
-function hiddenContentState(state: CloneState, toJsonCtx: ToJsonContext): CloneState {
-  return { clones: toJsonCtx.hiddenClones, active: state.active, reuse: true };
+/** State for content `JSON.stringify` never visits. Shares `clones` and `active` so hidden references to visible ancestors stay intact while cycles stay local and hook outcomes memoize in `toJsonCtx.hiddenOutcomes`. */
+function hiddenContentState(state: CloneState): CloneState {
+  return { clones: state.clones, active: state.active, reuse: true, hidden: true };
 }
 
 /**
@@ -390,12 +391,14 @@ function tryInvokeToJson(
   toJsonCtx: ToJsonContext,
   key: string,
 ): unknown {
-  // Check depth-32 restart replay FIRST (before cycle/expansion checks) so completed
-  // fast-pass outcomes are always replayed without invoking hooks twice or hitting caps.
-  // Hidden content (`state?.reuse === true`) is memoized directly in `toJsonCtx.hiddenClones`
-  // across passes and never reads or writes `fastPassResults`.
+  const isHidden = state?.hidden === true;
+  // Check memoized hidden outcomes (for Map/Set/Error.cause/RegExp.lastIndex) or
+  // depth-32 restart replay FIRST (before cycle/expansion checks) so completed
+  // outcomes are always replayed without invoking hooks twice or hitting caps.
   let cachedOutcome: FastPassToJsonOutcome | undefined;
-  if (toJsonCtx.replaying && !state?.reuse) {
+  if (isHidden) {
+    cachedOutcome = toJsonCtx.hiddenOutcomes.get(value)?.get(key);
+  } else if (toJsonCtx.replaying) {
     const queue = toJsonCtx.fastPassResults.get(value)?.get(key);
     if (queue !== undefined && queue.length > 0) {
       cachedOutcome = queue.shift();
@@ -428,8 +431,17 @@ function tryInvokeToJson(
     }
   }
 
-  const recordFastPass = (outcome: FastPassToJsonOutcome): void => {
-    if (toJsonCtx.replaying || state?.reuse) return;
+  const recordOutcome = (outcome: FastPassToJsonOutcome): void => {
+    if (isHidden) {
+      let byKey = toJsonCtx.hiddenOutcomes.get(value);
+      if (byKey === undefined) {
+        byKey = new Map();
+        toJsonCtx.hiddenOutcomes.set(value, byKey);
+      }
+      byKey.set(key, outcome);
+      return;
+    }
+    if (toJsonCtx.replaying) return;
     let byKey = toJsonCtx.fastPassResults.get(value);
     if (byKey === undefined) {
       byKey = new Map();
@@ -445,7 +457,7 @@ function tryInvokeToJson(
   };
 
   const discardNestedFastPassSince = (mark: number): void => {
-    if (toJsonCtx.replaying || state?.reuse) return;
+    if (toJsonCtx.replaying || isHidden) return;
     while (toJsonCtx.fastPassLog.length > mark) {
       toJsonCtx.fastPassLog.pop()?.pop();
     }
@@ -468,18 +480,18 @@ function tryInvokeToJson(
         resolved = (value as { toJSON: (key: string) => unknown }).toJSON(key);
       } catch (err) {
         if (err === RESTART_WITH_STATE || err === TO_JSON_LIMIT_EXCEEDED) throw err;
-        recordFastPass({ kind: 'none' });
+        recordOutcome({ kind: 'none' });
         return NO_TO_JSON_RESULT;
       }
     }
     if (resolved === value) {
       if (toJsonCtx.nestedDepth === 1) toJsonCtx.nestedExpansions = 0;
-      recordFastPass({ kind: 'none' });
+      recordOutcome({ kind: 'none' });
       return NO_TO_JSON_RESULT;
     }
     if (typeof resolved === 'function' || typeof resolved === 'symbol') {
       if (toJsonCtx.nestedDepth === 1) toJsonCtx.nestedExpansions = 0;
-      recordFastPass({ kind: 'materialized', value: undefined });
+      recordOutcome({ kind: 'materialized', value: undefined });
       return undefined;
     }
     let materialized: unknown;
@@ -489,7 +501,7 @@ function tryInvokeToJson(
       if (err === RESTART_WITH_STATE) {
         // This hook was an ancestor of the depth-32 restart trigger: preserve its raw
         // return value so restart clones it with CloneState without re-invoking toJSON().
-        recordFastPass({ kind: 'resolved', value: resolved });
+        recordOutcome({ kind: 'resolved', value: resolved });
       }
       throw err;
     }
@@ -503,7 +515,7 @@ function tryInvokeToJson(
     // descending into its subtree, so discard any nested fast-pass outcomes recorded
     // inside this subtree to prevent stale entries from mis-replaying on later siblings.
     discardNestedFastPassSince(logMark);
-    recordFastPass({ kind: 'materialized', value: materialized });
+    recordOutcome({ kind: 'materialized', value: materialized });
     if (state?.reuse && materialized !== undefined) {
       state.clones.set(value, materialized);
     }
@@ -514,7 +526,7 @@ function tryInvokeToJson(
       toJsonCtx.nestedExpansions = 0;
     }
     discardNestedFastPassSince(logMark);
-    recordFastPass({ kind: 'none' });
+    recordOutcome({ kind: 'none' });
     return NO_TO_JSON_RESULT;
   } finally {
     toJsonCtx.nestedDepth -= 1;
@@ -706,7 +718,7 @@ function cloneError(
         clonedCause = cloneSchemaValue(
           rawCause,
           depth + 1,
-          hiddenContentState(state, toJsonCtx),
+          hiddenContentState(state),
           toJsonCtx,
           false,
           'cause',
@@ -752,7 +764,7 @@ function cloneRegExp(
       cloned.lastIndex = cloneSchemaValue(
         lastIndex,
         depth + 1,
-        hiddenContentState(state, toJsonCtx),
+        hiddenContentState(state),
         toJsonCtx,
         false,
         'lastIndex',
@@ -776,8 +788,7 @@ function cloneMap(
   if (entries === undefined) return undefined;
   const cloned = new Map<unknown, unknown>();
   state.clones.set(value, cloned);
-  const hidden = hiddenContentState(state, toJsonCtx);
-  hidden.clones.set(value, cloned);
+  const hidden = hiddenContentState(state);
   for (const [k, v] of entries) {
     if (typeof k === 'function' || typeof v === 'function') continue;
     try {
@@ -804,8 +815,7 @@ function cloneSet(
   if (items === undefined) return undefined;
   const cloned = new Set<unknown>();
   state.clones.set(value, cloned);
-  const hidden = hiddenContentState(state, toJsonCtx);
-  hidden.clones.set(value, cloned);
+  const hidden = hiddenContentState(state);
   for (const item of items) {
     if (typeof item === 'function') continue;
     try {

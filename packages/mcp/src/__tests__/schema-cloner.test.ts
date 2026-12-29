@@ -744,6 +744,119 @@ describe('schema cloner: Round 6 isolation, cycles, toJSON nesting, and built-in
         return { a: makeSmallHooks(3000), d: deep40, b: makeSmallHooks(3000) };
       },
     };
-    expect(() => cloneToolDefinition(makeDefinition(overBudgetRestart))).toThrow(RangeError);
+    expect(() => cloneToolDefinition(makeDefinition(overBudgetRestart))).toThrow(
+      /Maximum schema clone depth or nested toJSON expansion exceeded/,
+    );
+
+    // 7. R11 regressions:
+    // (a) Hidden hook returning undefined on first call is memoized across restart (not called twice)
+    let undefHookCalls = 0;
+    const undefHook = {
+      toJSON() {
+        undefHookCalls += 1;
+        return undefHookCalls === 1 ? undefined : undefHookCalls;
+      },
+    };
+    const clonedUndef = fieldDefault(
+      cloneToolDefinition(
+        makeDefinition({
+          m: new Map<unknown, unknown>([['k', undefHook]]),
+          deep40,
+          visible: undefHook,
+        }),
+      ),
+    ) as { m: Map<string, unknown>; visible: number };
+    expect(undefHookCalls).toBe(2);
+    expect(clonedUndef.m.get('k')).toBeUndefined();
+    expect(clonedUndef.visible).toBe(2);
+
+    // (b) Indirect Map/Set cycle preserved across depth-32 restart and repeated visible references
+    const indirectMap = new Map<unknown, unknown>();
+    indirectMap.set('back', new Set([indirectMap]));
+    const clonedIndirect = fieldDefault(
+      cloneToolDefinition(makeDefinition({ m: indirectMap, deep40 })),
+    ) as { m: Map<string, Set<unknown>> };
+    expect(clonedIndirect.m.get('back')?.has(clonedIndirect.m)).toBe(true);
+
+    const repeatedMap = new Map<unknown, unknown>();
+    repeatedMap.set('back', new Set([repeatedMap]));
+    const clonedRepeated = fieldDefault(
+      cloneToolDefinition(makeDefinition({ first: repeatedMap, second: repeatedMap })),
+    ) as { first: Map<string, Set<unknown>>; second: Map<string, Set<unknown>> };
+    expect(clonedRepeated.first.get('back')?.has(clonedRepeated.first)).toBe(true);
+    expect(clonedRepeated.second.get('back')?.has(clonedRepeated.second)).toBe(true);
+
+    // (c) Hidden references to visible ancestors preserved (Map, Set, Error.cause, RegExp.lastIndex)
+    class Box {
+      m: Map<string, unknown>;
+      s: Set<unknown>;
+      constructor() {
+        this.m = new Map([['parent', this]]);
+        this.s = new Set([this]);
+      }
+    }
+    const box = new Box();
+    const clonedBox = fieldDefault(cloneToolDefinition(makeDefinition({ box }))) as {
+      box: { m: Map<string, unknown>; s: Set<unknown> };
+    };
+    expect(clonedBox.box.m.get('parent')).toBe(clonedBox.box);
+    expect(clonedBox.box.s.has(clonedBox.box)).toBe(true);
+
+    const selfErr = new Error('loop');
+    Object.defineProperty(selfErr, 'cause', {
+      value: selfErr,
+      enumerable: false,
+      configurable: true,
+    });
+    const clonedErr = fieldDefault(cloneToolDefinition(makeDefinition({ err: selfErr }))) as {
+      err: Error & { cause?: unknown };
+    };
+    expect(clonedErr.err.cause).toBe(clonedErr.err);
+
+    const selfRe = /abc/g;
+    (selfRe as unknown as { lastIndex: unknown }).lastIndex = selfRe;
+    const clonedRe = fieldDefault(cloneToolDefinition(makeDefinition({ re: selfRe }))) as {
+      re: RegExp & { lastIndex: unknown };
+    };
+    expect(clonedRe.re.lastIndex).toBe(clonedRe.re);
+
+    // (d) Failed hidden object entry is still omitted after restart (never leaked as partial object)
+    const failingHidden = {
+      a: 1,
+      get fail() {
+        throw new Error('hidden getter boom');
+      },
+    };
+    const clonedFailMap = fieldDefault(
+      cloneToolDefinition(
+        makeDefinition({ m: new Map<unknown, unknown>([['bad', failingHidden]]), deep40 }),
+      ),
+    ) as { m: Map<string, unknown> };
+    expect(clonedFailMap.m.size).toBe(0);
+
+    // (e) Visible one-shot toJSON hook after a key-cycle is still replayed across restart without leaking raw fields
+    let cycleCalls = 0;
+    let onceCalls = 0;
+    class Holder {
+      c = {
+        toJSON() {
+          cycleCalls += 1;
+          return cycleCalls === 1 ? { c: this } : 'done';
+        },
+      };
+      once = {
+        secret: 'RAW',
+        toJSON() {
+          onceCalls += 1;
+          if (onceCalls > 1) throw new Error('called twice');
+          return 'ok';
+        },
+      };
+    }
+    const clonedCycleHolder = fieldDefault(
+      cloneToolDefinition(makeDefinition({ o: new Holder(), z: deep40 })),
+    ) as { o: { once: unknown } };
+    expect(onceCalls).toBe(1);
+    expect(clonedCycleHolder.o.once).toBe('ok');
   });
 });
