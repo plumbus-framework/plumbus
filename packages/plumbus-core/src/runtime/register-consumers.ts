@@ -1,7 +1,7 @@
 import {
-  DataValidationError,
   DataForbiddenError,
   DataInternalError,
+  DataValidationError,
   isWorkerAbandonment,
   PlumbusError,
 } from '../errors/index.js';
@@ -10,32 +10,33 @@ import {
 
 import { eq } from 'drizzle-orm';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
+import { z } from 'zod';
 import { resolveEncryptionKey } from '../data/field-encryption.js';
+import type { EntityRegistry } from '../data/registry.js';
 import type { ConsumerRegistry } from '../events/consumer-registry.js';
-import type { EventRegistry } from '../events/registry.js';
 import { outboxTable } from '../events/outbox.js';
-import { TrustedReplayActor, type EventEnvelope } from '../types/event.js';
-import { CapabilityKind } from '../types/enums.js';
-import { buildCapabilityRuntimeDeps } from '../execution/capability-invocation.js';
-import { wireContextDependencies } from '../execution/context-deps.js';
+import type { EventRegistry } from '../events/registry.js';
+import { evaluateAccess } from '../execution/authorization.js';
 import {
   type CapabilityErrorInfo,
   fireCapabilityErrorHook,
 } from '../execution/capability-error-hook.js';
 import { executeCapability } from '../execution/capability-executor.js';
-import { evaluateAccess } from '../execution/authorization.js';
+import { buildCapabilityRuntimeDeps } from '../execution/capability-invocation.js';
 import type { CapabilityRegistry } from '../execution/capability-registry.js';
+import { wireContextDependencies } from '../execution/context-deps.js';
 import { createExecutionContext } from '../execution/context-factory.js';
-import { createFlowService } from '../flows/flow-service.js';
 import type { createFlowEngine } from '../flows/engine.js';
+import { createFlowService } from '../flows/flow-service.js';
 import type { FlowRegistry } from '../flows/registry.js';
 import { createJobService, JobClaimResult } from '../jobs/service.js';
-import { jobEventType, type JobQueuePayload } from '../jobs/types.js';
-import type { EntityRegistry } from '../data/registry.js';
+import { type JobQueuePayload, jobEventType } from '../jobs/types.js';
+import type { PlumbusMetrics } from '../observability/metrics.js';
 import type { PlumbusConfig } from '../types/config.js';
 import type { AIService, ExecutionContext, LoggerService } from '../types/context.js';
+import { CapabilityKind } from '../types/enums.js';
 import type { PlumbusErrorLike } from '../types/errors.js';
-import type { PlumbusMetrics } from '../observability/metrics.js';
+import { type EventEnvelope, TrustedReplayActor } from '../types/event.js';
 import type { AuthContext } from '../types/security.js';
 
 export interface RegisterCapabilityConsumersOptions {
@@ -268,56 +269,51 @@ export function registerCapabilityConsumers(opts: RegisterCapabilityConsumersOpt
         continue;
       }
 
+      const jobPayloadSchema = z.object({
+        jobExecutionId: z.string().uuid(),
+        capability: z.object({
+          domain: z.string().min(1),
+          name: z.string().min(1),
+        }),
+        input: z.unknown().optional(),
+      });
+
       opts.consumers.register({
         id: consumerId,
         eventTypes: [eventType],
+        jobCapability: { domain: cap.domain, name: cap.name },
         handler: async (envelope, delivery) => {
           const signal = delivery?.signal;
-          const payload = envelope.payload as JobQueuePayload;
+          const parsedPayload = jobPayloadSchema.safeParse(envelope.payload);
+          if (!parsedPayload.success) {
+            throw new DataValidationError('Invalid job queue payload at dequeue', {
+              skipJobDeadLetter: true,
+            });
+          }
+          const payload = parsedPayload.data as JobQueuePayload;
+          if (payload.capability.domain !== cap.domain || payload.capability.name !== cap.name) {
+            throw new DataValidationError('Job capability mismatch at dequeue', {
+              skipJobDeadLetter: true,
+            });
+          }
           const started = Date.now();
-
-          const record = await jobs.getById(payload.jobExecutionId);
-          if (!record) {
-            throw new Error(`Job execution "${payload.jobExecutionId}" not found`);
-          }
-          if (
-            record.capabilityDomain !== cap.domain ||
-            record.capabilityName !== cap.name ||
-            payload.capability.domain !== cap.domain ||
-            payload.capability.name !== cap.name
-          ) {
-            await jobs.markFailed(payload.jobExecutionId, {
-              code: 'capability_mismatch',
-              message: 'Job capability mismatch at dequeue',
-            });
-            throw new Error('Job capability mismatch at dequeue');
-          }
-
-          const auth = record.authSnapshotJson;
-          if (!auth) {
-            await jobs.markFailed(payload.jobExecutionId, {
-              code: 'missing_auth_snapshot',
-              message: 'Job auth snapshot missing at dequeue',
-            });
-            throw new Error('Job auth snapshot missing at dequeue');
-          }
-
-          const authz = evaluateAccess(cap.access, auth);
-          if (!authz.allowed) {
-            await jobs.markFailed(payload.jobExecutionId, {
-              code: 'forbidden',
-              message: authz.reason ?? 'Job access denied at dequeue',
-            });
-            throw new Error(authz.reason ?? 'Job access denied');
-          }
 
           const staleAfterMs = (opts.config.queue?.visibilityTimeoutSec ?? 30) * 1000;
           throwIfAbandoned(signal);
-          const { result: claimResult, claimedAt } = await jobs.claimForExecution(
-            payload.jobExecutionId,
-            staleAfterMs,
-          );
+          const {
+            result: claimResult,
+            claimedAt,
+            record: claimedRecord,
+          } = await jobs.claimForExecution(payload.jobExecutionId, staleAfterMs, {
+            domain: cap.domain,
+            name: cap.name,
+          });
           const fence = { claimedAt };
+          if (claimResult === JobClaimResult.Mismatch) {
+            throw new DataValidationError('Job capability mismatch at dequeue', {
+              skipJobDeadLetter: true,
+            });
+          }
           if (claimResult === JobClaimResult.Claimed && signal?.aborted && claimedAt) {
             // Shutdown between claim and execution: nothing ran, so hand the job back for
             // the next delivery instead of leaving it "running" until it goes stale.
@@ -337,6 +333,50 @@ export function registerCapabilityConsumers(opts: RegisterCapabilityConsumersOpt
             );
           }
 
+          const record = claimedRecord ?? (await jobs.getById(payload.jobExecutionId));
+          if (!record) {
+            throw new Error(`Job execution "${payload.jobExecutionId}" not found`);
+          }
+          if (
+            record.capabilityDomain !== cap.domain ||
+            record.capabilityName !== cap.name ||
+            payload.capability.domain !== cap.domain ||
+            payload.capability.name !== cap.name
+          ) {
+            if (claimedAt) {
+              await jobs.releaseClaim(payload.jobExecutionId, claimedAt);
+            }
+            throw new DataValidationError('Job capability mismatch at dequeue', {
+              skipJobDeadLetter: true,
+            });
+          }
+
+          const auth = record.authSnapshotJson;
+          if (!auth) {
+            await jobs.markFailed(
+              payload.jobExecutionId,
+              {
+                code: 'missing_auth_snapshot',
+                message: 'Job auth snapshot missing at dequeue',
+              },
+              fence,
+            );
+            throw new DataForbiddenError('Job auth snapshot missing at dequeue');
+          }
+
+          const authz = evaluateAccess(cap.access, auth);
+          if (!authz.allowed) {
+            await jobs.markFailed(
+              payload.jobExecutionId,
+              {
+                code: 'forbidden',
+                message: authz.reason ?? 'Job access denied at dequeue',
+              },
+              fence,
+            );
+            throw new DataForbiddenError(authz.reason ?? 'Job access denied');
+          }
+
           const ctx = buildConsumerContext(
             opts,
             auth,
@@ -351,7 +391,7 @@ export function registerCapabilityConsumers(opts: RegisterCapabilityConsumersOpt
               { code: 'validation', message: 'Invalid job input at dequeue' },
               fence,
             );
-            throw new Error('Invalid job input');
+            throw new DataValidationError('Invalid job input');
           }
 
           const result = await executeCapability(cap, ctx, parsed.data);

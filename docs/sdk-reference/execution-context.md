@@ -473,6 +473,8 @@ await auditWriter.close();
 
 `flush()` forces an immediate multi-row insert of buffered rows, and `close()` stops the background timer and drains all remaining batches (attempting subsequent batches even if an earlier batch fails). Keep the default synchronous `createDatabaseAuditWriter(db)` for endpoints that require strict synchronous audit durability before responding.
 
+When using `createServer(...)` directly, you can wire batching via `createServer({ audit: { batched: true } })` (or pass `BatchedAuditWriterOptions`), or inject a shared writer via `createServer({ auditWriter })`. By default, `createServer()` reuses a single synchronous `createDatabaseAuditWriter(db)` across requests. During `server.stop()`, a server-owned batched writer is closed automatically, while a caller-supplied `auditWriter` exposing `flush()` (or `close()`) is drained before shutdown completes. Note that CLI entrypoints (`plumbus start`, `plumbus dev`) and background workers continue to use the synchronous database audit writer by default.
+
 ---
 
 ## ctx.errors
