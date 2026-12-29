@@ -170,6 +170,7 @@ export function useChat(args: {
   const activeAbortRef = useRef<AbortController | null>(null);
   const activeStreamFlushRef = useRef<(() => void) | null>(null);
   const activeRequestSessionIdRef = useRef<string | null>(null);
+  const lastSendFailedBusyRef = useRef(false);
   const stateSessionIdRef = useRef<string | undefined>(sessionId === '' ? undefined : sessionId);
   const prevSessionIdRef = useRef(sessionId);
   const pendingTimersRef = useRef<Set<() => void>>(new Set());
@@ -452,6 +453,7 @@ export function useChat(args: {
     ) => {
       const effectiveSessionId = extras?.sessionId ?? sessionId;
       const { controller, requestGen, sessionGen } = beginRequest(effectiveSessionId, sessionId);
+      lastSendFailedBusyRef.current = false;
       const isStale = () =>
         unmountedRef.current ||
         sessionGen !== sessionGenRef.current ||
@@ -530,6 +532,7 @@ export function useChat(args: {
         if (!res.ok) {
           await res.body?.cancel?.().catch(() => {});
           if (!controller.signal.aborted && !isStale()) {
+            lastSendFailedBusyRef.current = res.status === 409;
             updateState(failSend);
           }
           return;
@@ -830,11 +833,18 @@ export function useChat(args: {
                 const hasDifferentPending =
                   next.pendingConfirmation !== null &&
                   next.pendingConfirmation.actionId !== evt.actionId;
+                const preserveNewerSendError =
+                  hasSupersededByNewerSend() &&
+                  next.status === 'error' &&
+                  !lastSendFailedBusyRef.current;
                 next = {
                   ...next,
                   pendingConfirmation: hasDifferentPending ? next.pendingConfirmation : null,
                   status:
-                    newerTurnActive || hasDifferentPending || next.status === 'cooldown'
+                    newerTurnActive ||
+                    hasDifferentPending ||
+                    preserveNewerSendError ||
+                    next.status === 'cooldown'
                       ? next.status
                       : 'idle',
                   lastConfirmResult: {
@@ -855,7 +865,16 @@ export function useChat(args: {
                 const hasOtherPending =
                   next.pendingConfirmation !== null &&
                   next.pendingConfirmation.actionId !== actionId;
-                if (!newerTurnActive && !hasOtherPending && next.status !== 'cooldown') {
+                const preserveNewerSendError =
+                  hasSupersededByNewerSend() &&
+                  next.status === 'error' &&
+                  !lastSendFailedBusyRef.current;
+                if (
+                  !newerTurnActive &&
+                  !hasOtherPending &&
+                  !preserveNewerSendError &&
+                  next.status !== 'cooldown'
+                ) {
                   next = { ...next, status: 'idle' };
                 }
                 break;

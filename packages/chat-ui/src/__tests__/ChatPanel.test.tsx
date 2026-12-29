@@ -3287,5 +3287,46 @@ describe('ChatPanel & streaming performance / edge cases', () => {
         { role: 'assistant', content: 'Answer', inScope: true, refusalReason: null },
       ]);
     });
+
+    it.each([
+      'before',
+      'after',
+    ])('preserves a newer send turn.failed error when an older /confirm resolves %s EOF', async (order) => {
+      const { current, fetchMock } = await mountWithProposal();
+      const confirm = createControlledSseStream();
+      const turn = createControlledSseStream();
+      fetchMock.mockResolvedValueOnce(confirm.response).mockResolvedValueOnce(turn.response);
+
+      let confirming: Promise<void>;
+      let sending: Promise<void>;
+      await act(async () => {
+        confirming = current().confirm();
+        sending = current().send('next');
+        await Promise.resolve();
+      });
+
+      const finishConfirm = async () => {
+        confirm.push({ type: 'message.delta', text: 'Confirmed' });
+        confirm.push(resolved);
+        confirm.push({ ...completed, turnId: 't-confirm' });
+        confirm.close();
+        await confirming;
+      };
+
+      await act(async () => {
+        turn.push({ type: 'turn.failed', error: 'model failed' });
+        if (order === 'before') {
+          await finishConfirm();
+        }
+        turn.close();
+        await sending;
+        if (order === 'after') {
+          await finishConfirm();
+        }
+      });
+
+      expect(current().status).toBe('error');
+      expect(current().lastConfirmResult?.actionId).toBe('A1');
+    });
   });
 });
