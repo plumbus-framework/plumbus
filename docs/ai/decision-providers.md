@@ -320,9 +320,14 @@ distributions within provider rounding tolerance. JSON objects must be plain or
 null-prototype records; class instances and `__proto__` fields are rejected rather
 than silently transformed.
 The public `DecisionJsonSchema` also validates configuration JSON: finite numbers,
-valid Unicode in keys and values, and at most 64 nested containers. Response JSON
-rejects duplicate keys, including escaped spellings of the same key. Score legends
-must reproduce the requested rubric; object key order does not matter.
+valid Unicode in keys and values, and at most 64 nested containers, returning an
+isolated plain JSON copy (normalizing null-prototype records and stripping
+non-enumerable or array `toJSON` hooks). Response JSON rejects duplicate keys,
+including escaped spellings of the same key. Score legends are cloned into plain
+JSON and must reproduce the requested rubric; object key order does not matter.
+Request validation and `runDecision()` hand mutable validated snapshots to
+security hooks and adapters, while caching unchanged frozen `defineDecision()`
+entries from `decisions.definitions` across calls.
 
 ## Configuration and failures
 
