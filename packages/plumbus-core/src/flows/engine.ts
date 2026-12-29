@@ -350,9 +350,13 @@ export function createFlowEngine(config: FlowEngineConfig) {
     return results.filter((id): id is string => id !== null);
   }
 
+  /** Monotonic generation incremented on pauseClaims/abandonActiveSteps to fence in-flight claims. */
+  let claimGeneration = 0;
+
   /** Worker shutdown begins: claim nothing more and start no new step (running ones go on). */
   function pauseClaims(): void {
     claimsPaused = true;
+    claimGeneration += 1;
   }
 
   function releaseClaim(executionId: string, leaseToken?: string): void {
@@ -377,6 +381,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
   function abandonActiveSteps(): string[] {
     claimsSuspended = true;
     claimsPaused = true;
+    claimGeneration += 1;
     claimedRows.clear();
     const abandoned = new Set<string>();
     for (const [executionId, token] of claims) {
@@ -445,6 +450,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
    */
   async function claimNext(batchSize?: number): Promise<FlowExecutionRow[]> {
     if (claimsSuspended || claimsPaused) return [];
+    const gen = claimGeneration;
     const limit = batchSize ?? claimBatchSize;
     const leaseDurationInterval = `${leaseDurationMs} milliseconds`;
 
@@ -470,7 +476,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
     `);
 
     const rows = result as unknown as FlowExecutionRow[];
-    if (claimsSuspended || claimsPaused) {
+    if (claimsSuspended || claimsPaused || gen !== claimGeneration) {
       // Shutdown began while the claim was in flight: do not run these rows. Nothing ran
       // under their leases, so hand them back for another worker to claim at once.
       await Promise.all(
@@ -478,28 +484,9 @@ export function createFlowEngine(config: FlowEngineConfig) {
       );
       return [];
     }
-    for (const row of rows) {
-      if (audit) {
-        const wasExpired = row.status === FlowStatus.Running;
-        if (wasExpired) {
-          await audit.record('flow.lease.expired', {
-            executionId: row.id,
-            flowName: row.flowName,
-            workerId,
-            previousOwner: row.leaseOwner,
-            step: row.currentStep,
-          });
-        }
-        await audit.record('flow.lease.claimed', {
-          executionId: row.id,
-          flowName: row.flowName,
-          workerId,
-          step: row.currentStep,
-        });
-      }
-    }
-    // Populate local claim maps only after all audit awaits succeed so a
-    // rejected audit never leaks unreturned claims into local state.
+    // Register local claims BEFORE awaiting audit so shutdown/releaseUnstartedClaims()
+    // sees acquired leases immediately; roll back local entries if audit rejects, and
+    // re-check the shutdown generation after audit settles.
     for (const row of rows) {
       if (row.leaseToken) {
         claims.set(row.id, row.leaseToken);
@@ -508,6 +495,46 @@ export function createFlowEngine(config: FlowEngineConfig) {
           claimedRows.set(row.id, { token: row.leaseToken, row: cacheable });
         }
       }
+    }
+    try {
+      for (const row of rows) {
+        if (audit) {
+          const wasExpired = row.status === FlowStatus.Running;
+          if (wasExpired) {
+            await audit.record('flow.lease.expired', {
+              executionId: row.id,
+              flowName: row.flowName,
+              workerId,
+              previousOwner: row.leaseOwner,
+              step: row.currentStep,
+            });
+          }
+          await audit.record('flow.lease.claimed', {
+            executionId: row.id,
+            flowName: row.flowName,
+            workerId,
+            step: row.currentStep,
+          });
+        }
+      }
+    } catch (err) {
+      for (const row of rows) {
+        releaseClaim(row.id, row.leaseToken ?? undefined);
+      }
+      throw err;
+    }
+    if (claimsSuspended || claimsPaused || gen !== claimGeneration) {
+      await Promise.all(
+        rows.map((row) =>
+          row.leaseToken && claims.get(row.id) === row.leaseToken
+            ? releaseUnstartedClaim(row.id, row.leaseToken)
+            : Promise.resolve(false),
+        ),
+      );
+      for (const row of rows) {
+        releaseClaim(row.id, row.leaseToken ?? undefined);
+      }
+      return [];
     }
 
     return rows;
@@ -519,6 +546,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
    */
   async function claimExecution(executionId: string): Promise<FlowExecutionRow | undefined> {
     if (claimsSuspended || claimsPaused) return undefined;
+    const gen = claimGeneration;
     const leaseDurationInterval = `${leaseDurationMs} milliseconds`;
 
     const result = await db.execute<Record<string, unknown>>(sql`
@@ -539,18 +567,9 @@ export function createFlowEngine(config: FlowEngineConfig) {
 
     const rows = result as unknown as FlowExecutionRow[];
     const row = rows[0];
-    if (claimsSuspended || claimsPaused) {
+    if (claimsSuspended || claimsPaused || gen !== claimGeneration) {
       if (row) await releaseUnstartedClaim(row.id, row.leaseToken ?? undefined);
       return undefined;
-    }
-    if (row && audit) {
-      await audit.record('flow.lease.claimed', {
-        executionId: row.id,
-        flowName: row.flowName,
-        workerId,
-        step: row.currentStep,
-        source: 'claimExecution',
-      });
     }
     if (row?.leaseToken) {
       claims.set(row.id, row.leaseToken);
@@ -558,6 +577,29 @@ export function createFlowEngine(config: FlowEngineConfig) {
       if (cacheable) {
         claimedRows.set(row.id, { token: row.leaseToken, row: cacheable });
       }
+    }
+    try {
+      if (row && audit) {
+        await audit.record('flow.lease.claimed', {
+          executionId: row.id,
+          flowName: row.flowName,
+          workerId,
+          step: row.currentStep,
+          source: 'claimExecution',
+        });
+      }
+    } catch (err) {
+      if (row) releaseClaim(row.id, row.leaseToken ?? undefined);
+      throw err;
+    }
+    if (claimsSuspended || claimsPaused || gen !== claimGeneration) {
+      if (row) {
+        if (row.leaseToken && claims.get(row.id) === row.leaseToken) {
+          await releaseUnstartedClaim(row.id, row.leaseToken);
+        }
+        releaseClaim(row.id, row.leaseToken ?? undefined);
+      }
+      return undefined;
     }
     return row;
   }

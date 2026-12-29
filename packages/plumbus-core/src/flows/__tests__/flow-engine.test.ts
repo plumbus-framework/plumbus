@@ -2035,9 +2035,41 @@ describe('FlowEngine — step drain caching, JSONB append, and step indexing', (
     ];
     await expect(engine.claimExecution('row-q')).rejects.toThrow('claimExecution audit fail');
     expect(await engine.releaseUnstartedClaims()).toEqual([]);
+
+    // Verify shutdown (pauseClaims + releaseUnstartedClaims + abandon + resumeClaims) while
+    // audit.record is awaiting sees the acquired lease immediately and fences the claim across generations.
+    let releaseAudit!: () => void;
+    let auditEntered!: () => void;
+    const auditEnteredPromise = new Promise<void>((r) => {
+      auditEntered = r;
+    });
+    audit.record.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseAudit = resolve;
+          auditEntered();
+        }),
+    );
+    db._state.executeResult = [
+      {
+        id: 'row-shut',
+        flowName: 'order-processing',
+        status: FlowStatus.Created,
+        leaseToken: 'tok-shut',
+      },
+    ];
+    const pendingClaim = engine.claimExecution('row-shut');
+    await auditEnteredPromise;
+    engine.pauseClaims();
+    const released = await engine.releaseUnstartedClaims();
+    expect(released).toEqual(['row-shut']);
+    engine.abandonActiveSteps();
+    engine.resumeClaims();
+    releaseAudit();
+    expect(await pendingClaim).toBeUndefined();
   });
 
-  it('restores JSON-normalized pre-step state after parallel steps and preserves retries when a failing step writes BigInt into ctx.state', async () => {
+  it('restores JSON-normalized pre-step state after parallel steps and preserves retries when a failing sequential or parallel step mutates ctx.state with BigInt', async () => {
     const dialect = new PgDialect();
     const registry = new FlowRegistry();
     registry.register(
@@ -2060,7 +2092,28 @@ describe('FlowEngine — step drain caching, JSONB append, and step indexing', (
         domain: 'orders',
         input: z.object({}),
         retry: { attempts: 2, backoff: 'fixed' },
-        steps: [{ name: 'flaky', type: FlowStepType.Capability }],
+        steps: [
+          { name: 'init', type: FlowStepType.Capability },
+          { name: 'flaky', type: FlowStepType.Capability },
+        ],
+      }),
+    );
+    registry.register(
+      defineFlow({
+        name: 'parallel-retry-bigint-flow',
+        domain: 'orders',
+        input: z.object({}),
+        retry: { attempts: 2, backoff: 'fixed' },
+        steps: [
+          { name: 'init', type: FlowStepType.Capability },
+          {
+            name: 'fanoutFail',
+            type: FlowStepType.Parallel,
+            branches: ['bigBranch', 'failBranch'],
+          },
+          { name: 'bigBranch', type: FlowStepType.Capability },
+          { name: 'failBranch', type: FlowStepType.Capability },
+        ],
       }),
     );
 
@@ -2077,6 +2130,9 @@ describe('FlowEngine — step drain caching, JSONB append, and step indexing', (
           if (name === 'seed') {
             return { success: true, data: { at: '2026-01-01T00:00:00.000Z' } };
           }
+          if (name === 'init') {
+            return { success: true, data: { ready: true } };
+          }
           if (name === 'branchA') {
             // Mutate ctx.state in a JSON-equivalent way inside a parallel branch
             stepCtx.state.at = new Date('2026-01-01T00:00:00.000Z');
@@ -2091,8 +2147,16 @@ describe('FlowEngine — step drain caching, JSONB append, and step indexing', (
             return { success: true, data: { done: true } };
           }
           if (name === 'flaky') {
-            stepCtx.state = { big: 123n };
+            // Mutate existing object state IN PLACE (so row.state itself holds BigInt)
+            stepCtx.state.big = 123n;
             return { success: false, error: 'transient' };
+          }
+          if (name === 'bigBranch') {
+            stepCtx.state.big = 123n;
+            return { success: true, data: { big: 123n } };
+          }
+          if (name === 'failBranch') {
+            return { success: false, error: 'branch-transient' };
           }
           return { success: true };
         }),
@@ -2109,13 +2173,27 @@ describe('FlowEngine — step drain caching, JSONB append, and step indexing', (
     expect(observed.afterAtType).toBe('string');
     expect(observed.afterAt).toBe('2026-01-01T00:00:00.000Z');
 
+    // Sequential failing step with in-place BigInt mutation on row.state
     const rExec = await engine.start('retry-bigint-flow', {}, makeAuth());
     const [rClaim] = await engine.claimNext(1);
     const rToken = rClaim?.leaseToken ?? undefined;
+    await engine.runNext(rExec.id, makeCtx(), rToken); // init -> row.state = { ready: true }
     db._state.executeResult = [{ now: new Date() }];
     const retryRes = await engine.runNext(rExec.id, makeCtx(), rToken);
     expect(retryRes.status).toBe(FlowStatus.Waiting);
     expect(db._rows.get(rExec.id)?.retryCount).toBe(1);
     expect(db._rows.get(rExec.id)?.lastError).toBe('transient');
+
+    // Parallel failing step where sibling branch mutates/returns BigInt
+    db._state.executeResult = undefined;
+    const prExec = await engine.start('parallel-retry-bigint-flow', {}, makeAuth());
+    const [prClaim] = await engine.claimNext(1);
+    const prToken = prClaim?.leaseToken ?? undefined;
+    await engine.runNext(prExec.id, makeCtx(), prToken); // init -> row.state = { ready: true }
+    db._state.executeResult = [{ now: new Date() }];
+    const parRetryRes = await engine.runNext(prExec.id, makeCtx(), prToken);
+    expect(parRetryRes.status).toBe(FlowStatus.Waiting);
+    expect(db._rows.get(prExec.id)?.retryCount).toBe(1);
+    expect(db._rows.get(prExec.id)?.lastError).toBe('One or more parallel branches failed');
   });
 });
