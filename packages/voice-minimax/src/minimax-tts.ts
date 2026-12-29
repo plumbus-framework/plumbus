@@ -1,4 +1,5 @@
 import { ErrorCode, PlumbusError } from '@plumbus/core/errors';
+import { z } from '@plumbus/core/zod';
 import {
   assertOkResponse,
   type DeliveryTone,
@@ -63,6 +64,8 @@ const MAX_WS_QUEUE_BYTES = 1024 * 1024;
 const WS_QUEUE_PAUSE_HIGH_WATER_BYTES = 256 * 1024;
 /** Low-water mark (128 KiB) to resume the underlying WebSocket once drained. */
 const WS_QUEUE_RESUME_LOW_WATER_BYTES = 128 * 1024;
+/** MiniMax WebSocket frames must decode to a plain JSON object (not null, array, or primitive). */
+const miniMaxWsFrameSchema = z.record(z.unknown());
 
 class MiniMaxTTSProvider implements TTSProvider {
   readonly capabilities: TTSProviderCapabilities;
@@ -1005,18 +1008,9 @@ class MiniMaxWsSession {
         this.close(false);
         return;
       }
+      let parsedRaw: unknown;
       try {
-        const parsed = JSON.parse(socketMessageToString(data)) as Record<string, unknown>;
-        this.#queue.push({ message: parsed, bytes: frameBytes });
-        this.#queuedBytes += frameBytes;
-        if (!this.#paused && this.#queuedBytes >= WS_QUEUE_PAUSE_HIGH_WATER_BYTES) {
-          this.#paused = true;
-          try {
-            this.socket.pause?.();
-          } catch {
-            // Socket may not support pause or may already be closing
-          }
-        }
+        parsedRaw = JSON.parse(socketMessageToString(data));
       } catch (err) {
         this.#failure = new PlumbusError(
           ErrorCode.Internal,
@@ -1028,6 +1022,31 @@ class MiniMaxWsSession {
         );
         this.close(false);
         return;
+      }
+
+      const validated = miniMaxWsFrameSchema.safeParse(parsedRaw);
+      if (!validated.success) {
+        this.#failure = new PlumbusError(
+          ErrorCode.Internal,
+          'MiniMax TTS websocket received non-object JSON frame',
+          {
+            category: 'protocol',
+            details: validated.error.message,
+          },
+        );
+        this.close(false);
+        return;
+      }
+
+      this.#queue.push({ message: validated.data, bytes: frameBytes });
+      this.#queuedBytes += frameBytes;
+      if (!this.#paused && this.#queuedBytes >= WS_QUEUE_PAUSE_HIGH_WATER_BYTES) {
+        this.#paused = true;
+        try {
+          this.socket.pause?.();
+        } catch {
+          // Socket may not support pause or may already be closing
+        }
       }
       this.#wakeMessage();
     });
@@ -1257,9 +1276,16 @@ class MiniMaxWsSession {
       }
     }
     this.#closed = true;
+    if (this.#paused) {
+      this.#paused = false;
+      try {
+        this.socket.resume?.();
+      } catch {
+        // Socket may already be closing
+      }
+    }
     this.#queue.length = 0;
     this.#queuedBytes = 0;
-    this.#paused = false;
     this.#openReject?.(new Error('MiniMax websocket closed before opening'));
     this.#openResolve = undefined;
     this.#openReject = undefined;

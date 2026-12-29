@@ -221,10 +221,13 @@ export async function runStreamingTurnPipeline(
       donePromise: Promise.resolve(),
     };
 
-    const waitForBufferSpace = async (signal: AbortSignal): Promise<void> => {
+    const waitForBufferSpace = async (
+      incomingBytes: number,
+      signal: AbortSignal,
+    ): Promise<void> => {
       while (
-        entry.chunks.length > 0 &&
-        entry.bufferedBytes >= MAX_PREFETCH_BUFFER_BYTES &&
+        entry.bufferedBytes > 0 &&
+        entry.bufferedBytes + incomingBytes > MAX_PREFETCH_BUFFER_BYTES &&
         !signal.aborted
       ) {
         await new Promise<void>((resolve) => {
@@ -251,11 +254,14 @@ export async function runStreamingTurnPipeline(
           sentenceAbort.signal,
         )) {
           if (sentenceAbort.signal.aborted) return;
+          // Wait before snapshotting/pushing so buffered bytes never exceed the
+          // 256 KiB ceiling when any prior chunk is already queued (a single
+          // oversized chunk still enters when the queue is empty to avoid deadlock).
+          await waitForBufferSpace(audioChunk.byteLength, sentenceAbort.signal);
+          if (sentenceAbort.signal.aborted) return;
           // Copy before buffering so providers reusing a mutable output buffer
           // cannot overwrite previously queued audio bytes.
           const snapshot = new Uint8Array(audioChunk);
-          await waitForBufferSpace(sentenceAbort.signal);
-          if (sentenceAbort.signal.aborted) return;
           entry.chunks.push(snapshot);
           entry.bufferedBytes += snapshot.byteLength;
           wakeConsumer();
@@ -442,10 +448,22 @@ export async function runStreamingTurnPipeline(
         }
 
         if (item.kind === 'client') {
-          await args.onEvent?.({ type: 'tts.speak', text: item.text });
+          if (args.onEvent) {
+            const spoke = await raceWithAbort(
+              Promise.resolve(args.onEvent({ type: 'tts.speak', text: item.text })),
+              pipelineAbort.signal,
+            );
+            if (spoke.aborted) break;
+          }
           if (pipelineAbort.signal.aborted) break;
           if (!playingEmitted) {
-            await args.onEvent?.(createAgentStateEvent('Playing'));
+            if (args.onEvent) {
+              const playing = await raceWithAbort(
+                Promise.resolve(args.onEvent(createAgentStateEvent('Playing'))),
+                pipelineAbort.signal,
+              );
+              if (playing.aborted) break;
+            }
             playingEmitted = true;
           }
           inFlight.shift();
@@ -468,13 +486,31 @@ export async function runStreamingTurnPipeline(
               stream.bufferedBytes = Math.max(0, stream.bufferedBytes - audioChunk.byteLength);
               stream.notifySpace?.();
               if (!playingEmitted) {
-                await args.onEvent?.(createAgentStateEvent('Playing'));
+                if (args.onEvent) {
+                  const playing = await raceWithAbort(
+                    Promise.resolve(args.onEvent(createAgentStateEvent('Playing'))),
+                    pipelineAbort.signal,
+                  );
+                  if (playing.aborted) break;
+                }
                 playingEmitted = true;
                 if (pipelineAbort.signal.aborted) break;
               }
-              await args.onAudioChunk?.(audioChunk);
+              if (args.onAudioChunk) {
+                const chunked = await raceWithAbort(
+                  Promise.resolve(args.onAudioChunk(audioChunk)),
+                  pipelineAbort.signal,
+                );
+                if (chunked.aborted) break;
+              }
               if (pipelineAbort.signal.aborted) break;
-              await args.transportProvider.publishAudio?.(audioChunk);
+              if (args.transportProvider.publishAudio) {
+                const published = await raceWithAbort(
+                  Promise.resolve(args.transportProvider.publishAudio(audioChunk)),
+                  pipelineAbort.signal,
+                );
+                if (published.aborted) break;
+              }
             }
             continue;
           }

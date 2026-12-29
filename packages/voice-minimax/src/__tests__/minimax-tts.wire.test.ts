@@ -1,5 +1,9 @@
+import { createHash } from 'node:crypto';
+import { createServer } from 'node:http';
+import type { Duplex } from 'node:stream';
 import { ErrorCode, PlumbusError } from '@plumbus/core';
 import { createProviderRegistry, createTTSProvider } from '@plumbus/voice';
+import { resolveTtsWebSocketFactory } from '@plumbus/voice/provider-kit';
 import { describe, expect, it, vi } from 'vitest';
 import { MINIMAX_TTS_REGISTRATION } from '../minimax-tts.js';
 
@@ -1757,6 +1761,412 @@ describe('MiniMax TTS wire protocol', () => {
     }
     expect(remaining).toHaveLength(4);
     expect(resumeSpy).toHaveBeenCalledTimes(1);
+    await provider.flush?.();
+  });
+
+  it('calls resume() before close() when aborting a paused WebSocket session', async () => {
+    const callOrder: string[] = [];
+    let emitMessage!: (data: string) => void;
+
+    const webSocketFactory = vi.fn(() => {
+      const listeners = new Map<string, Array<(data?: unknown) => void>>();
+      const emit = (event: string, data?: unknown) => {
+        for (const fn of [...(listeners.get(event) ?? [])]) fn(data);
+      };
+      emitMessage = (data: string) => emit('message', data);
+      return {
+        send(data: string) {
+          const payload = JSON.parse(data) as { event?: string };
+          if (payload.event === 'task_start') {
+            queueMicrotask(() =>
+              emit(
+                'message',
+                JSON.stringify({ event: 'task_started', base_resp: { status_code: 0 } }),
+              ),
+            );
+          } else if (payload.event === 'task_continue') {
+            queueMicrotask(() =>
+              emit(
+                'message',
+                JSON.stringify({
+                  event: 'task_continued',
+                  data: { audio: '0102' },
+                  is_final: false,
+                  base_resp: { status_code: 0 },
+                }),
+              ),
+            );
+          }
+        },
+        pause() {
+          callOrder.push('pause');
+        },
+        resume() {
+          callOrder.push('resume');
+        },
+        close() {
+          callOrder.push('close');
+          emit('close');
+        },
+        on(event: string, listener: (data?: unknown) => void) {
+          const bucket = listeners.get(event) ?? [];
+          bucket.push(listener);
+          listeners.set(event, bucket);
+          if (event === 'open') queueMicrotask(() => listener());
+          if (event === 'message') {
+            queueMicrotask(() =>
+              listener(
+                JSON.stringify({ event: 'connected_success', base_resp: { status_code: 0 } }),
+              ),
+            );
+          }
+        },
+      };
+    });
+
+    const registry = createProviderRegistry({ tts: { minimax: MINIMAX_TTS_REGISTRATION } });
+    const provider = createTTSProvider({
+      registry,
+      providers: {
+        providers: {
+          minimax: {
+            apiKey: 'minimax-key',
+            baseUrl: 'https://api.minimax.test',
+            options: { webSocketFactory },
+          },
+        },
+      },
+      voiceSlice: {
+        provider: 'minimax',
+        model: 'speech-2.8-turbo',
+        voiceId: 'voice-1',
+        options: { streamingMode: 'websocket' },
+      },
+    });
+
+    const ac = new AbortController();
+    const iter = provider
+      .synthesizeStream('paused-then-aborted', provider.mapDeliveryTone({}), ac.signal)
+      [Symbol.asyncIterator]();
+
+    const first = await iter.next();
+    expect(first.done).toBe(false);
+
+    // Push 3 × 128 KiB frames to trigger pause() without hitting the 1 MiB overflow ceiling.
+    const largeFrame = JSON.stringify({
+      event: 'task_continued',
+      data: { audio: 'ab'.repeat(64 * 1024) },
+      is_final: false,
+      base_resp: { status_code: 0 },
+    });
+    emitMessage(largeFrame);
+    emitMessage(largeFrame);
+    emitMessage(largeFrame);
+    expect(callOrder).toEqual(['pause']);
+
+    // Aborting while paused must resume() the socket BEFORE calling close().
+    ac.abort();
+    const afterAbort = await iter.next();
+    expect(afterAbort.done).toBe(true);
+    expect(callOrder).toEqual(['pause', 'resume', 'close']);
+  });
+
+  it('completes real ws close handshake promptly (< 500 ms) when aborted while paused', async () => {
+    // Minimal RFC 6455 loopback server so the real `ws` client from `@plumbus/voice` is exercised.
+    const encodeServerTextFrame = (text: string): Buffer => {
+      const payload = Buffer.from(text, 'utf8');
+      if (payload.length < 126) {
+        return Buffer.concat([Buffer.from([0x81, payload.length]), payload]);
+      }
+      if (payload.length < 65_536) {
+        const header = Buffer.alloc(4);
+        header[0] = 0x81;
+        header[1] = 126;
+        header.writeUInt16BE(payload.length, 2);
+        return Buffer.concat([header, payload]);
+      }
+      const header = Buffer.alloc(10);
+      header[0] = 0x81;
+      header[1] = 127;
+      header.writeBigUInt64BE(BigInt(payload.length), 2);
+      return Buffer.concat([header, payload]);
+    };
+
+    const serverSockets = new Set<Duplex>();
+    const server = createServer();
+    server.on('upgrade', (req, socket) => {
+      serverSockets.add(socket);
+      socket.on('close', () => {
+        serverSockets.delete(socket);
+      });
+
+      const key = req.headers['sec-websocket-key'];
+      const accept = createHash('sha1')
+        .update(`${String(key)}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+        .digest('base64');
+      socket.write(
+        'HTTP/1.1 101 Switching Protocols\r\n' +
+          'Upgrade: websocket\r\n' +
+          'Connection: Upgrade\r\n' +
+          `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+      );
+      socket.write(
+        encodeServerTextFrame(
+          JSON.stringify({ event: 'connected_success', base_resp: { status_code: 0 } }),
+        ),
+      );
+
+      let recvBuf = Buffer.alloc(0);
+      socket.on('data', (chunk: Buffer) => {
+        recvBuf = Buffer.concat([recvBuf, chunk]);
+        while (recvBuf.length >= 2) {
+          const byte0 = recvBuf[0] ?? 0;
+          const byte1 = recvBuf[1] ?? 0;
+          const opcode = byte0 & 0x0f;
+          const masked = (byte1 & 0x80) !== 0;
+          let payloadLen = byte1 & 0x7f;
+          let offset = 2;
+          if (payloadLen === 126) {
+            if (recvBuf.length < 4) return;
+            payloadLen = recvBuf.readUInt16BE(2);
+            offset = 4;
+          } else if (payloadLen === 127) {
+            if (recvBuf.length < 10) return;
+            payloadLen = Number(recvBuf.readBigUInt64BE(2));
+            offset = 10;
+          }
+          const maskLen = masked ? 4 : 0;
+          if (recvBuf.length < offset + maskLen + payloadLen) return;
+          const mask = masked ? recvBuf.subarray(offset, offset + 4) : undefined;
+          const payload = Buffer.from(
+            recvBuf.subarray(offset + maskLen, offset + maskLen + payloadLen),
+          );
+          if (mask) {
+            for (let i = 0; i < payload.length; i += 1) {
+              payload[i] = (payload[i] ?? 0) ^ (mask[i % 4] ?? 0);
+            }
+          }
+          recvBuf = recvBuf.subarray(offset + maskLen + payloadLen);
+
+          if (opcode === 0x08) {
+            // Echo close frame so the client's `ws` closing handshake completes cleanly.
+            socket.write(Buffer.from([0x88, 0x00]));
+            socket.end();
+            return;
+          }
+          if (opcode === 0x01) {
+            const msg = JSON.parse(payload.toString('utf8')) as { event?: string };
+            if (msg.event === 'task_start') {
+              socket.write(
+                encodeServerTextFrame(
+                  JSON.stringify({ event: 'task_started', base_resp: { status_code: 0 } }),
+                ),
+              );
+            } else if (msg.event === 'task_continue') {
+              // Send one small chunk + 3 × 128 KiB frames so the real `ws` socket hits pause().
+              socket.write(
+                encodeServerTextFrame(
+                  JSON.stringify({
+                    event: 'task_continued',
+                    data: { audio: '0102' },
+                    is_final: false,
+                    base_resp: { status_code: 0 },
+                  }),
+                ),
+              );
+              const largeFrame = encodeServerTextFrame(
+                JSON.stringify({
+                  event: 'task_continued',
+                  data: { audio: 'ab'.repeat(64 * 1024) },
+                  is_final: false,
+                  base_resp: { status_code: 0 },
+                }),
+              );
+              socket.write(largeFrame);
+              socket.write(largeFrame);
+              socket.write(largeFrame);
+            }
+          }
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    const port = typeof address === 'object' && address ? address.port : 0;
+
+    try {
+      const defaultFactory = resolveTtsWebSocketFactory({});
+      let clientWsClosed!: () => void;
+      const clientWsClosedPromise = new Promise<void>((resolve) => {
+        clientWsClosed = resolve;
+      });
+      let clientPaused!: () => void;
+      const clientPausedPromise = new Promise<void>((resolve) => {
+        clientPaused = resolve;
+      });
+      const webSocketFactory = (url: string, opts?: { headers?: Record<string, string> }) => {
+        const realSocket = defaultFactory(url, opts);
+        realSocket.on('close', () => clientWsClosed());
+        const origPause = realSocket.pause?.bind(realSocket);
+        if (origPause) {
+          realSocket.pause = () => {
+            origPause();
+            clientPaused();
+          };
+        }
+        return realSocket;
+      };
+
+      const registry = createProviderRegistry({ tts: { minimax: MINIMAX_TTS_REGISTRATION } });
+      const provider = createTTSProvider({
+        registry,
+        providers: {
+          providers: {
+            minimax: {
+              apiKey: 'minimax-key',
+              baseUrl: `http://127.0.0.1:${port}`,
+              options: { webSocketFactory },
+            },
+          },
+        },
+        voiceSlice: {
+          provider: 'minimax',
+          model: 'speech-2.8-turbo',
+          voiceId: 'voice-1',
+          options: { streamingMode: 'websocket' },
+        },
+      });
+
+      const ac = new AbortController();
+      const iter = provider
+        .synthesizeStream('real-ws-paused-close', provider.mapDeliveryTone({}), ac.signal)
+        [Symbol.asyncIterator]();
+
+      const first = await iter.next();
+      expect(first.done).toBe(false);
+      // Wait deterministically until the real `ws` client hits the 256 KiB high-water mark and pauses.
+      await clientPausedPromise;
+
+      const closeStart = Date.now();
+      ac.abort();
+      const done = await iter.next();
+      expect(done.done).toBe(true);
+      await clientWsClosedPromise;
+      const closeElapsedMs = Date.now() - closeStart;
+      expect(closeElapsedMs).toBeLessThan(500);
+      await provider.flush?.();
+    } finally {
+      for (const s of serverSockets) s.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it.each([
+    'null',
+    'false',
+    '[]',
+  ])('fails with category "protocol" and does NOT retry when a reused WebSocket receives non-object JSON frame %s', async (badFrame) => {
+    let socketIndex = 0;
+    const submittedTexts: string[] = [];
+
+    const webSocketFactory = vi.fn(() => {
+      const id = ++socketIndex;
+      let continueCount = 0;
+      const listeners = new Map<string, Array<(data?: unknown) => void>>();
+      const emit = (event: string, data?: unknown) => {
+        for (const fn of [...(listeners.get(event) ?? [])]) fn(data);
+      };
+      return {
+        send(data: string) {
+          const payload = JSON.parse(data) as { event?: string; text?: string };
+          if (payload.event === 'task_start') {
+            queueMicrotask(() =>
+              emit(
+                'message',
+                JSON.stringify({ event: 'task_started', base_resp: { status_code: 0 } }),
+              ),
+            );
+          } else if (payload.event === 'task_continue') {
+            continueCount += 1;
+            submittedTexts.push(payload.text ?? '');
+            if (id === 1 && continueCount === 2) {
+              queueMicrotask(() => emit('message', badFrame));
+              return;
+            }
+            queueMicrotask(() =>
+              emit(
+                'message',
+                JSON.stringify({
+                  event: 'task_continued',
+                  data: { audio: '0102' },
+                  is_final: true,
+                  base_resp: { status_code: 0 },
+                }),
+              ),
+            );
+          }
+        },
+        close() {
+          emit('close');
+        },
+        on(event: string, listener: (data?: unknown) => void) {
+          const bucket = listeners.get(event) ?? [];
+          bucket.push(listener);
+          listeners.set(event, bucket);
+          if (event === 'open') queueMicrotask(() => listener());
+          if (event === 'message') {
+            queueMicrotask(() =>
+              listener(
+                JSON.stringify({ event: 'connected_success', base_resp: { status_code: 0 } }),
+              ),
+            );
+          }
+        },
+      };
+    });
+
+    const registry = createProviderRegistry({ tts: { minimax: MINIMAX_TTS_REGISTRATION } });
+    const provider = createTTSProvider({
+      registry,
+      providers: {
+        providers: {
+          minimax: {
+            apiKey: 'minimax-key',
+            baseUrl: 'https://api.minimax.test',
+            options: { webSocketFactory },
+          },
+        },
+      },
+      voiceSlice: {
+        provider: 'minimax',
+        model: 'speech-2.8-turbo',
+        voiceId: 'voice-1',
+        options: { streamingMode: 'websocket' },
+      },
+    });
+
+    const tone = provider.mapDeliveryTone({});
+    // Prime socket #1 in the idle pool.
+    for await (const _chunk of provider.synthesizeStream('prime', tone)) {
+      // drain
+    }
+    expect(webSocketFactory).toHaveBeenCalledTimes(1);
+
+    // Reused socket #1 returns a non-object JSON frame -> must fail as protocol error with NO retry.
+    await expect(async () => {
+      for await (const _chunk of provider.synthesizeStream('bad-frame-sentence', tone)) {
+        // drain
+      }
+    }).rejects.toSatisfy(
+      (error: unknown) =>
+        error instanceof PlumbusError &&
+        error.code === ErrorCode.Internal &&
+        error.metadata?.category === 'protocol',
+    );
+
+    expect(webSocketFactory).toHaveBeenCalledTimes(1);
+    expect(submittedTexts.filter((t) => t === 'bad-frame-sentence')).toHaveLength(1);
     await provider.flush?.();
   });
 });

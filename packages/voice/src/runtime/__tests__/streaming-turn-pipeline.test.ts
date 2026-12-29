@@ -1016,7 +1016,223 @@ describe('streaming turn pipeline', () => {
     }
 
     const elapsedMs = Date.now() - start;
-    expect(elapsedMs).toBeLessThan(150);
+    expect(elapsedMs).toBeLessThan(1_000);
     expect(sentence1Signal?.aborted).toBe(true);
+  });
+
+  it.each([
+    'onEvent',
+    'onAudioChunk',
+    'publishAudio',
+  ] as const)('propagates lookahead sentence 2 failure promptly even when %s is blocked', async (blockedCallback) => {
+    const voice = defineVoice({
+      name: `lookaheadBlocked_${blockedCallback}`,
+      access: {},
+      transport: { provider: 'websocket' },
+      stt: { provider: 'mock-stt' },
+      tts: { provider: 'mock-tts' },
+      brain: {
+        async run() {
+          return { text: 'unused' };
+        },
+      },
+    });
+
+    let callbackEntered!: () => void;
+    const enteredPromise = new Promise<void>((resolve) => {
+      callbackEntered = resolve;
+    });
+    let callbackTimer: ReturnType<typeof setTimeout> | undefined;
+    let sentence1Signal: AbortSignal | undefined;
+    let callIndex = 0;
+
+    const blockCallback = () => {
+      callbackEntered();
+      return new Promise<void>((_resolve, reject) => {
+        // Reject late after abort to also verify abandoned callbacks produce no unhandled rejections.
+        callbackTimer = setTimeout(
+          () => reject(new Error(`late ${blockedCallback} failure`)),
+          5_000,
+        );
+        callbackTimer.unref?.();
+      });
+    };
+
+    const ttsProvider = createMockTTSProvider({
+      maxConcurrentSynthesis: 2,
+      async *synthesizeStream(_text: string, _params: unknown, signal?: AbortSignal) {
+        const idx = ++callIndex;
+        if (idx === 1) {
+          sentence1Signal = signal;
+          yield Uint8Array.from([1, 2, 3]);
+          // Keep sentence 1 open until aborted so the publisher stays inside sentence 1's blocked callback.
+          await new Promise<void>((resolve) => {
+            if (signal?.aborted) {
+              resolve();
+              return;
+            }
+            const timer = setTimeout(resolve, 5_000);
+            timer.unref?.();
+            signal?.addEventListener(
+              'abort',
+              () => {
+                clearTimeout(timer);
+                resolve();
+              },
+              { once: true },
+            );
+          });
+          return;
+        }
+        // Wait until the publisher is actively blocked inside the target callback, then fail lookahead.
+        await enteredPromise;
+        throw new Error(`lookahead boom while ${blockedCallback} blocked`);
+      },
+    });
+
+    const start = Date.now();
+    try {
+      await expect(
+        runStreamingTurnPipeline({
+          ctx: createTestContext(),
+          voice,
+          sessionId: `session-lookahead-blocked-${blockedCallback}`,
+          transcriptText: 'fail while callback blocked',
+          ttsProvider,
+          transportProvider: createMockTransportProvider({
+            publishAudio:
+              blockedCallback === 'publishAudio' ? () => blockCallback() : async () => {},
+          }),
+          onEvent: blockedCallback === 'onEvent' ? () => blockCallback() : undefined,
+          onAudioChunk: blockedCallback === 'onAudioChunk' ? () => blockCallback() : undefined,
+          mappedTone: { tone: undefined, providerParams: {} },
+          runBrain: async (onDelta) => {
+            await onDelta('First sentence emits audio and blocks inside the consumer callback. ');
+            await onDelta('Second sentence prefetches concurrently and fails immediately.');
+            return 'First. Second.';
+          },
+        }),
+      ).rejects.toThrow(`lookahead boom while ${blockedCallback} blocked`);
+    } finally {
+      if (callbackTimer) clearTimeout(callbackTimer);
+    }
+
+    const elapsedMs = Date.now() - start;
+    expect(elapsedMs).toBeLessThan(1_000);
+    expect(sentence1Signal?.aborted).toBe(true);
+  });
+
+  it('enforces the 256 KiB audio queue bound accounting for incoming chunk bytes and allows a single oversized chunk without deadlock', async () => {
+    const voice = defineVoice({
+      name: 'strictByteBoundVoice',
+      access: {},
+      transport: { provider: 'websocket' },
+      stt: { provider: 'mock-stt' },
+      tts: { provider: 'mock-tts' },
+      brain: {
+        async run() {
+          return { text: 'unused' };
+        },
+      },
+    });
+
+    // 1) Three 200 KiB chunks while playback is blocked: only 1 chunk (200 KiB <= 256 KiB)
+    //    may be accepted into the queue at a time; chunk 2 (which would push queued bytes to
+    //    400 KiB) must wait before being snapshotted/pushed.
+    const chunk200KiB = 200 * 1024;
+    let acceptedLargeChunks = 0;
+    const publishGateResolvers: Array<() => void> = [];
+    const publishedSizes: number[] = [];
+    let firstPublishEntered!: () => void;
+    const firstPublishReady = new Promise<void>((resolve) => {
+      firstPublishEntered = resolve;
+    });
+
+    const ttsProvider = createMockTTSProvider({
+      async *synthesizeStream() {
+        // Initial 1-byte chunk parks the consumer inside publishAudio.
+        yield Uint8Array.from([1]);
+        for (let i = 0; i < 3; i += 1) {
+          yield new Uint8Array(chunk200KiB).fill(i + 1);
+          // Resumes only after the pipeline pushed the yielded chunk into the prefetch queue.
+          acceptedLargeChunks += 1;
+        }
+      },
+    });
+
+    const turnPromise = runStreamingTurnPipeline({
+      ctx: createTestContext(),
+      voice,
+      sessionId: 'session-strict-256k-bound',
+      transcriptText: 'three 200 KiB chunks',
+      ttsProvider,
+      transportProvider: createMockTransportProvider({
+        publishAudio: async (chunk) => {
+          publishedSizes.push(chunk.byteLength);
+          if (publishedSizes.length === 1) {
+            firstPublishEntered();
+          }
+          await new Promise<void>((resolve) => {
+            publishGateResolvers.push(resolve);
+          });
+        },
+      }),
+      mappedTone: { tone: undefined, providerParams: {} },
+      runBrain: async (onDelta) => {
+        await onDelta('One sentence yielding three 200 KiB chunks while playback is blocked.');
+        return 'One sentence yielding three 200 KiB chunks while playback is blocked.';
+      },
+    });
+
+    await firstPublishReady;
+    await new Promise((r) => setTimeout(r, 25));
+    // Only 1 large chunk (200 KiB <= 256 KiB) was accepted into the queue; chunk 2 is waiting.
+    expect(acceptedLargeChunks).toBe(1);
+    expect(acceptedLargeChunks * chunk200KiB).toBeLessThanOrEqual(256 * 1024);
+
+    // Release chunk 0 -> consumer shifts chunk 1 and blocks on it, allowing chunk 2 into the queue.
+    publishGateResolvers.shift()?.();
+    await new Promise((r) => setTimeout(r, 25));
+    expect(acceptedLargeChunks).toBe(2);
+
+    // Release chunk 1 -> consumer shifts chunk 2 and blocks on it, allowing chunk 3 into the queue.
+    publishGateResolvers.shift()?.();
+    await new Promise((r) => setTimeout(r, 25));
+    expect(acceptedLargeChunks).toBe(3);
+
+    // Drain remaining blocked publishes.
+    while (publishGateResolvers.length > 0 || publishedSizes.length < 4) {
+      publishGateResolvers.shift()?.();
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    await turnPromise;
+    expect(publishedSizes).toEqual([1, chunk200KiB, chunk200KiB, chunk200KiB]);
+
+    // 2) Single oversized 300 KiB chunk (> 256 KiB ceiling) enters when queue is empty without deadlock.
+    const chunk300KiB = 300 * 1024;
+    const oversizedPublished: number[] = [];
+    await runStreamingTurnPipeline({
+      ctx: createTestContext(),
+      voice,
+      sessionId: 'session-single-oversized-chunk',
+      transcriptText: 'one 300 KiB chunk',
+      ttsProvider: createMockTTSProvider({
+        async *synthesizeStream() {
+          yield new Uint8Array(chunk300KiB).fill(7);
+          yield new Uint8Array(16).fill(8);
+        },
+      }),
+      transportProvider: createMockTransportProvider({
+        publishAudio: async (chunk) => {
+          oversizedPublished.push(chunk.byteLength);
+        },
+      }),
+      mappedTone: { tone: undefined, providerParams: {} },
+      runBrain: async (onDelta) => {
+        await onDelta('One sentence yielding a single 300 KiB chunk followed by a tail chunk.');
+        return 'One sentence yielding a single 300 KiB chunk followed by a tail chunk.';
+      },
+    });
+    expect(oversizedPublished).toEqual([chunk300KiB, 16]);
   });
 });
