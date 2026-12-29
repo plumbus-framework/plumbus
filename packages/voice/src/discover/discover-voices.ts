@@ -241,7 +241,9 @@ async function scanVoicesDir(
             if (!javascriptOnly && !hadTsxBefore && shouldFallbackToTsx(error)) {
               const registered = await ensureVoiceTsxRegistered(tsconfigPath);
               if (registered) {
-                mod = (await import(fileUrl)) as Record<string, unknown>;
+                // Append a query param so Node 22/24's ESM module cache does not
+                // replay the pre-tsx failed ModuleJob for the same URL.
+                mod = (await import(`${fileUrl}?plumbus_tsx_retry=1`)) as Record<string, unknown>;
               } else {
                 throw error;
               }

@@ -221,7 +221,9 @@ export async function importModuleWithTsxFallback(
     if (!hadTsxBefore && shouldFallbackToTsx(err)) {
       const registered = await ensureTsxRegistered(appRoot);
       if (registered) {
-        return (await import(fileUrl)) as Record<string, unknown>;
+        // Append a query param so Node 22/24's ESM module cache does not
+        // replay the pre-tsx failed ModuleJob for the same URL.
+        return (await import(`${fileUrl}?plumbus_tsx_retry=1`)) as Record<string, unknown>;
       }
     }
     throw err;
