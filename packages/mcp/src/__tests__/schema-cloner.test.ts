@@ -683,5 +683,67 @@ describe('schema cloner: Round 6 isolation, cycles, toJSON nesting, and built-in
       }
     }
     expect(() => cloneToolDefinition(makeDefinition(new LinearChain()))).toThrow(RangeError);
+
+    // 5. Shared hiddenClones across Map/Set entries and depth-32 restart (no double calls, no stale visible replay)
+    let mapSharedCalls = 0;
+    const mapShared = {
+      secret: 'must-not-expose',
+      toJSON() {
+        mapSharedCalls += 1;
+        if (mapSharedCalls > 1) throw new Error('second call in Map');
+        return { n: mapSharedCalls };
+      },
+    };
+    const outerMapHook = {
+      toJSON() {
+        return { x: mapShared };
+      },
+    };
+    const sharedMap = new Map<unknown, unknown>([
+      ['first', outerMapHook],
+      ['second', { x: mapShared }],
+    ]);
+    const clonedSharedMap = fieldDefault(
+      cloneToolDefinition(makeDefinition({ sharedMap, deep40 })),
+    ) as { sharedMap: Map<string, { x: { n: number } }> };
+    expect(mapSharedCalls).toBe(1);
+    expect(clonedSharedMap.sharedMap.get('first')?.x).toEqual({ n: 1 });
+    expect(clonedSharedMap.sharedMap.get('second')?.x).toEqual({ n: 1 });
+
+    let msCounter = 0;
+    const msShared = {
+      toJSON() {
+        msCounter += 1;
+        return { n: msCounter };
+      },
+    };
+    const msMap = new Map<unknown, unknown>([['a', { x: msShared }]]);
+    const msSet = new Set<unknown>([{ x: msShared }]);
+    const clonedMs = fieldDefault(
+      cloneToolDefinition(makeDefinition({ msMap, msSet, visible: { x: msShared }, deep40 })),
+    ) as { visible: { x: { n: number } } };
+    expect(msCounter).toBe(2);
+    expect(clonedMs.visible.x).toEqual({ n: 2 });
+
+    // 6. Wide array of 4,097 siblings each with a nested toJSON hook succeeds, while a single
+    //    hook exceeding the budget across a depth-32 restart throws RangeError.
+    const wideNested = Array.from({ length: 4097 }, (_, i) => ({
+      toJSON() {
+        return { inner: { toJSON: () => i } };
+      },
+    }));
+    const clonedWideNested = fieldDefault(
+      cloneToolDefinition(makeDefinition(wideNested)),
+    ) as Array<{ inner: number }>;
+    expect(clonedWideNested).toHaveLength(4097);
+    expect(clonedWideNested[4096]).toEqual({ inner: 4096 });
+
+    const makeSmallHooks = (n: number) => Array.from({ length: n }, () => ({ toJSON: () => 'v' }));
+    const overBudgetRestart = {
+      toJSON() {
+        return { a: makeSmallHooks(3000), d: deep40, b: makeSmallHooks(3000) };
+      },
+    };
+    expect(() => cloneToolDefinition(makeDefinition(overBudgetRestart))).toThrow(RangeError);
   });
 });
