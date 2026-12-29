@@ -1,0 +1,412 @@
+import { type ExecutionContext, generateDrizzleSchema } from '@plumbus/core';
+import { getTableConfig } from 'drizzle-orm/pg-core';
+import { describe, expect, it } from 'vitest';
+import { mcpTaskEntity, mcpTaskEntityWithSessionBinding } from '../mcp-task-entity.js';
+import {
+  clearSessionBinding,
+  findLiveTaskIds,
+  type McpTaskRow,
+  markStatus,
+} from '../task-store.js';
+
+const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+function asCtx(repo: Record<string, unknown>): ExecutionContext {
+  return { data: { McpTask: repo } } as unknown as ExecutionContext;
+}
+
+describe('mcpTaskEntity & mcpTaskEntityWithSessionBinding indexes', () => {
+  it('compiles default mcpTaskEntity with composite userId indexes and all names <= 63 bytes', () => {
+    const table = generateDrizzleSchema(mcpTaskEntity);
+    const config = getTableConfig(table);
+    const indexNames = config.indexes.map((i) => i.config.name);
+
+    expect(config.columns.map((c) => c.name)).not.toContain('session_binding');
+    expect(indexNames).toContain('mcp_task_tenant_id_idx');
+    expect(indexNames).toContain('mcp_task_user_id_status_idx');
+    expect(indexNames).toContain('mcp_task_user_id_created_at_idx');
+    expect(indexNames.some((n) => n.includes('session_binding'))).toBe(false);
+    expect(new Set(indexNames).size).toBe(indexNames.length);
+    for (const name of indexNames) {
+      expect(Buffer.byteLength(name, 'utf8')).toBeLessThanOrEqual(63);
+    }
+  });
+
+  it('compiles mcpTaskEntityWithSessionBinding with sessionBinding indexes and all names <= 63 bytes', () => {
+    const table = generateDrizzleSchema(mcpTaskEntityWithSessionBinding);
+    const config = getTableConfig(table);
+    const indexNames = config.indexes.map((i) => i.config.name);
+
+    expect(config.columns.map((c) => c.name)).toContain('session_binding');
+    expect(indexNames).toContain('mcp_task_tenant_id_idx');
+    expect(indexNames).toContain('mcp_task_user_id_status_idx');
+    expect(indexNames).toContain('mcp_task_user_id_created_at_idx');
+    expect(indexNames).toContain('mcp_task_user_id_session_binding_idx');
+    expect(indexNames).toContain('mcp_task_session_binding_idx');
+    expect(new Set(indexNames).size).toBe(indexNames.length);
+    for (const name of indexNames) {
+      expect(Buffer.byteLength(name, 'utf8')).toBeLessThanOrEqual(63);
+    }
+  });
+});
+
+describe('clearSessionBinding', () => {
+  it('clears a huge session (500 bound tasks) across pages with bounded concurrency <= 25', async () => {
+    const rows = new Map<string, { id: string; userId: string; sessionBinding: string | null }>();
+    for (let i = 0; i < 500; i++) {
+      rows.set(`t-${i}`, { id: `t-${i}`, userId: 'u1', sessionBinding: 'sha256:target' });
+    }
+    // Decoys that must stay untouched
+    rows.set('other-session', {
+      id: 'other-session',
+      userId: 'u1',
+      sessionBinding: 'sha256:other',
+    });
+    rows.set('other-user', { id: 'other-user', userId: 'u2', sessionBinding: 'sha256:target' });
+
+    let inFlight = 0;
+    let peakConcurrency = 0;
+    let findManyCalls = 0;
+    let updateCalls = 0;
+
+    // Minimal mock repo lacking updateWhere / updateMany
+    const minimalRepo = {
+      async create() {
+        return {};
+      },
+      async findById() {
+        return null;
+      },
+      async findMany(q?: Record<string, unknown>, opts?: { limit?: number }) {
+        findManyCalls++;
+        const out = [];
+        for (const r of rows.values()) {
+          if (r.userId === q?.userId && r.sessionBinding === q?.sessionBinding) {
+            out.push({ ...r });
+            if (out.length >= (opts?.limit ?? 100)) break;
+          }
+        }
+        return out;
+      },
+      async update(id: string, upd: Record<string, unknown>) {
+        updateCalls++;
+        inFlight++;
+        if (inFlight > peakConcurrency) peakConcurrency = inFlight;
+        try {
+          await delay(1);
+          const r = rows.get(id);
+          if (r) Object.assign(r, upd);
+          return r ? { ...r } : null;
+        } finally {
+          inFlight--;
+        }
+      },
+    };
+
+    await clearSessionBinding(asCtx(minimalRepo), 'u1', 'sha256:target');
+
+    expect(updateCalls).toBe(500);
+    expect(findManyCalls).toBe(6); // 5 full pages of 100 + 1 empty trailing page
+    expect(peakConcurrency).toBeGreaterThan(1);
+    expect(peakConcurrency).toBeLessThanOrEqual(25);
+    for (let i = 0; i < 500; i++) {
+      expect(rows.get(`t-${i}`)?.sessionBinding).toBeNull();
+    }
+    expect(rows.get('other-session')?.sessionBinding).toBe('sha256:other');
+    expect(rows.get('other-user')?.sessionBinding).toBe('sha256:target');
+  });
+
+  it('uses updateMany single-RTT fast path when the repository provides it', async () => {
+    let updateManyArgs: unknown[] | undefined;
+    let findManyCalled = false;
+    const repo = {
+      async create() {
+        return {};
+      },
+      async findById() {
+        return null;
+      },
+      async findMany() {
+        findManyCalled = true;
+        return [];
+      },
+      async update() {
+        throw new Error('should not call per-row update');
+      },
+      async updateMany(query: Record<string, unknown>, updates: Record<string, unknown>) {
+        updateManyArgs = [query, updates];
+        return 42;
+      },
+    };
+
+    await clearSessionBinding(asCtx(repo), 'u1', 'sha256:fast');
+
+    expect(findManyCalled).toBe(false);
+    expect(updateManyArgs).toEqual([
+      { userId: 'u1', sessionBinding: 'sha256:fast' },
+      { sessionBinding: null },
+    ]);
+  });
+
+  it('does not misuse Plumbus single-row updateWhere as a bulk update', async () => {
+    const rows = new Map([
+      ['t-1', { id: 't-1', userId: 'u1', sessionBinding: 'sha256:cas' as string | null }],
+    ]);
+    let updateWhereCalled = false;
+    const repo = {
+      async create() {
+        return {};
+      },
+      async findById() {
+        return null;
+      },
+      async findMany(q?: Record<string, unknown>) {
+        return [...rows.values()].filter(
+          (r) => r.userId === q?.userId && r.sessionBinding === q?.sessionBinding,
+        );
+      },
+      async update(id: string, upd: Record<string, unknown>) {
+        const r = rows.get(id);
+        if (r) Object.assign(r, upd);
+        return r;
+      },
+      async updateWhere(id: string) {
+        updateWhereCalled = true;
+        if (typeof id !== 'string') throw new Error('updateWhere requires string id');
+        return { matched: false, row: null };
+      },
+    };
+
+    await clearSessionBinding(asCtx(repo), 'u1', 'sha256:cas');
+
+    expect(updateWhereCalled).toBe(false);
+    expect(rows.get('t-1')?.sessionBinding).toBeNull();
+  });
+
+  it('respects maxRows cap including partial pages and non-positive maxRows', async () => {
+    const rows = new Map<string, { id: string; userId: string; sessionBinding: string | null }>();
+    for (let i = 0; i < 200; i++) {
+      rows.set(`t-${i}`, { id: `t-${i}`, userId: 'u1', sessionBinding: 'sha256:cap' });
+    }
+    let updates = 0;
+    const repo = {
+      async create() {
+        return {};
+      },
+      async findById() {
+        return null;
+      },
+      async findMany(q?: Record<string, unknown>, opts?: { limit?: number }) {
+        return [...rows.values()]
+          .filter((r) => r.userId === q?.userId && r.sessionBinding === q?.sessionBinding)
+          .slice(0, opts?.limit ?? 100);
+      },
+      async update(id: string, upd: Record<string, unknown>) {
+        updates++;
+        const r = rows.get(id);
+        if (r) Object.assign(r, upd);
+        return r;
+      },
+    };
+
+    await clearSessionBinding(asCtx(repo), 'u1', 'sha256:cap', 0);
+    expect(updates).toBe(0);
+
+    await clearSessionBinding(asCtx(repo), 'u1', 'sha256:cap', 135);
+    expect(updates).toBe(135);
+    const remaining = [...rows.values()].filter((r) => r.sessionBinding !== null).length;
+    expect(remaining).toBe(65);
+  });
+
+  it('propagates DB errors cleanly on dropped connection with 0 unhandled rejections and settles in-flight updates', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+
+    let inFlight = 0;
+    let startedUpdates = 0;
+    const rows = Array.from({ length: 100 }, (_, i) => ({
+      id: `t-${i}`,
+      userId: 'u1',
+      sessionBinding: 'sha256:drop',
+    }));
+
+    const repo = {
+      async create() {
+        return {};
+      },
+      async findById() {
+        return null;
+      },
+      async findMany() {
+        return rows;
+      },
+      async update(id: string) {
+        startedUpdates++;
+        inFlight++;
+        const idx = Number(id.slice(2));
+        try {
+          if (idx === 5) {
+            await delay(2);
+            throw new Error('DB connection dropped');
+          }
+          if (idx >= 6 && idx < 25) {
+            // Secondary concurrent rejections arriving after the first failure
+            await delay(8);
+            throw new Error(`Secondary failure on ${id}`);
+          }
+          await delay(6);
+          return {};
+        } finally {
+          inFlight--;
+        }
+      },
+    };
+
+    try {
+      await expect(clearSessionBinding(asCtx(repo), 'u1', 'sha256:drop')).rejects.toThrow(
+        'DB connection dropped',
+      );
+      // Every in-flight promise must already be settled when clearSessionBinding rejects
+      expect(inFlight).toBe(0);
+      // Should have stopped scheduling remaining rows out of 100
+      expect(startedUpdates).toBeLessThan(60);
+      await delay(20);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+});
+
+describe('findLiveTaskIds', () => {
+  it('returns empty set without querying when ids is empty', async () => {
+    let called = false;
+    const repo = {
+      async findMany() {
+        called = true;
+        return [];
+      },
+    };
+    const res = await findLiveTaskIds(asCtx(repo), 'u1', []);
+    expect(res.size).toBe(0);
+    expect(called).toBe(false);
+  });
+
+  it('queries 1,000 IDs across 10 chunks with bounded concurrency <= 8 and filters accurately', async () => {
+    const ids = Array.from({ length: 1000 }, (_, i) => `task-${i}`);
+    let inFlight = 0;
+    let peakConcurrency = 0;
+    let queries = 0;
+
+    const repo = {
+      async findMany(_q?: Record<string, unknown>, opts?: { in?: Record<string, string[]> }) {
+        queries++;
+        inFlight++;
+        if (inFlight > peakConcurrency) peakConcurrency = inFlight;
+        try {
+          await delay(2);
+          const chunkIds = opts?.in?.id ?? [];
+          const out: Array<{ id: string; status: McpTaskRow['status'] }> = [];
+          for (const id of chunkIds) {
+            const n = Number(id.slice(5));
+            if (n % 5 === 0) out.push({ id, status: 'working' });
+            else if (n % 11 === 0) out.push({ id, status: 'input_required' });
+            else if (n % 13 === 0) out.push({ id, status: 'completed' }); // should be ignored
+          }
+          // Out-of-chunk bogus row should be ignored
+          out.push({ id: 'unrelated-task', status: 'working' });
+          return out;
+        } finally {
+          inFlight--;
+        }
+      },
+    };
+
+    const live = await findLiveTaskIds(asCtx(repo), 'u1', ids);
+    const expected = ids.filter((_, i) => i % 5 === 0 || i % 11 === 0);
+
+    expect(queries).toBe(10);
+    expect(peakConcurrency).toBeGreaterThan(1);
+    expect(peakConcurrency).toBeLessThanOrEqual(8);
+    expect(live.size).toBe(expected.length);
+    for (const id of expected) expect(live.has(id)).toBe(true);
+    expect(live.has('unrelated-task')).toBe(false);
+  });
+
+  it('propagates DB errors cleanly mid-findLiveTaskIds with 0 unhandled rejections and settles in-flight chunks', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+
+    const ids = Array.from({ length: 1000 }, (_, i) => `task-${i}`);
+    let inFlight = 0;
+    let startedChunks = 0;
+
+    const repo = {
+      async findMany() {
+        const chunkNo = startedChunks++;
+        inFlight++;
+        try {
+          if (chunkNo === 2) {
+            await delay(2);
+            throw new Error('DB read connection reset');
+          }
+          if (chunkNo >= 3 && chunkNo < 8) {
+            await delay(8);
+            throw new Error(`Secondary chunk error ${chunkNo}`);
+          }
+          await delay(6);
+          return [];
+        } finally {
+          inFlight--;
+        }
+      },
+    };
+
+    try {
+      await expect(findLiveTaskIds(asCtx(repo), 'u1', ids)).rejects.toThrow(
+        'DB read connection reset',
+      );
+      expect(inFlight).toBe(0);
+      // Should not have scheduled chunks beyond the initial wave once chunk 2 failed
+      expect(startedChunks).toBeLessThanOrEqual(8);
+      await delay(20);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+});
+
+describe('markStatus', () => {
+  it('returns the updated McpTaskRow when repo.update returns a row', async () => {
+    const now = new Date();
+    const repo = {
+      async update(id: string, updates: Record<string, unknown>) {
+        return {
+          id,
+          userId: 'u1',
+          capabilityName: 'reports.run',
+          capabilityDomain: 'reports',
+          status: updates.status,
+          createdAt: now,
+          updatedAt: updates.updatedAt,
+        };
+      },
+    };
+    const row = await markStatus(asCtx(repo), 't-1', 'cancelled');
+    expect(row?.id).toBe('t-1');
+    expect(row?.status).toBe('cancelled');
+  });
+
+  it('returns undefined when a minimal mock repo.update returns void', async () => {
+    const repo = {
+      async update() {
+        return undefined;
+      },
+    };
+    const row = await markStatus(asCtx(repo), 't-1', 'cancelled');
+    expect(row).toBeUndefined();
+  });
+});

@@ -3,12 +3,56 @@ import type { ExecutionContext } from '@plumbus/core';
 type McpTaskRepository = {
   create: (data: Record<string, unknown>) => Promise<unknown>;
   update: (id: string, updates: Record<string, unknown>) => Promise<unknown>;
+  /** Optional bulk update (single DB round-trip) when supported by a repository implementation. */
+  updateMany?: (
+    query: Record<string, unknown>,
+    updates: Record<string, unknown>,
+  ) => Promise<unknown>;
   findById: (id: string) => Promise<unknown | null>;
   findMany: (
     query?: Record<string, unknown>,
     options?: { limit?: number; in?: Record<string, Array<string | number>> },
   ) => Promise<unknown[]>;
 };
+
+const PAGE_SIZE = 100;
+const FIND_LIVE_CONCURRENCY = 8;
+const CLEAR_BINDING_CONCURRENCY = 25;
+
+/**
+ * Run `fn` over `items` with at most `concurrency` in-flight promises.
+ * On the first rejection, stops scheduling remaining items, waits for every
+ * in-flight promise to settle cleanly (zero unhandled rejections), and rethrows
+ * the first error.
+ */
+async function runBounded<T>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return;
+  let nextIndex = 0;
+  let hasError = false;
+  let firstError: unknown;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (!hasError) {
+      const idx = nextIndex++;
+      if (idx >= items.length) return;
+      try {
+        await fn(items[idx] as T);
+      } catch (err) {
+        if (!hasError) {
+          hasError = true;
+          firstError = err;
+        }
+        return;
+      }
+    }
+  });
+  await Promise.all(workers);
+  if (hasError) throw firstError;
+}
 
 function mcpTaskRepo(ctx: ExecutionContext): McpTaskRepository {
   const repo = (ctx.data as Record<string, McpTaskRepository | undefined>).McpTask;
@@ -75,12 +119,15 @@ export async function markStatus(
   id: string,
   status: McpTaskStatus,
   extras?: { statusMessage?: string; payloadJson?: unknown; errorJson?: unknown },
-): Promise<void> {
-  await mcpTaskRepo(ctx).update(id, {
+): Promise<McpTaskRow | undefined> {
+  const row = await mcpTaskRepo(ctx).update(id, {
     status,
     ...extras,
     updatedAt: new Date(),
   });
+  return row && typeof row === 'object' && 'id' in row && 'status' in row
+    ? (row as McpTaskRow)
+    : undefined;
 }
 
 export async function recordProgress(
@@ -104,15 +151,17 @@ export async function getByIdScoped(
 
 /** Task statuses that are not final: the task still counts against its session's live cap. */
 export const LIVE_TASK_STATUSES: readonly McpTaskStatus[] = ['working', 'input_required'];
+const LIVE_TASK_STATUS_SET: ReadonlySet<McpTaskStatus> = new Set(LIVE_TASK_STATUSES);
 
 /** Whether `status` is final (completed, failed or cancelled). */
 export function isTerminalTaskStatus(status: McpTaskStatus): boolean {
-  return !LIVE_TASK_STATUSES.includes(status);
+  return !LIVE_TASK_STATUS_SET.has(status);
 }
 
 /**
  * Of `ids`, the ones whose row is still live (not terminal). Queries by id only (columns every
- * `McpTask` table has), in chunks of 100 (the repository page limit), so every id is checked.
+ * `McpTask` table has), in chunks of 100 (the repository page limit), with bounded concurrency
+ * so every id is checked without exhausting the connection pool.
  */
 export async function findLiveTaskIds(
   ctx: ExecutionContext,
@@ -120,22 +169,29 @@ export async function findLiveTaskIds(
   ids: readonly string[],
 ): Promise<Set<string>> {
   const live = new Set<string>();
-  for (let i = 0; i < ids.length; i += 100) {
-    const chunk = ids.slice(i, i + 100);
-    const rows = (await mcpTaskRepo(ctx).findMany(
-      { userId },
-      { in: { id: [...chunk], status: [...LIVE_TASK_STATUSES] }, limit: 100 },
-    )) as McpTaskRow[];
-    for (const row of rows) {
-      if (chunk.includes(row.id) && LIVE_TASK_STATUSES.includes(row.status)) live.add(row.id);
-    }
+  if (ids.length === 0) return live;
+  const repo = mcpTaskRepo(ctx);
+  const chunks: string[][] = [];
+  for (let i = 0; i < ids.length; i += PAGE_SIZE) {
+    chunks.push(ids.slice(i, i + PAGE_SIZE));
   }
+  await runBounded(chunks, FIND_LIVE_CONCURRENCY, async (chunk) => {
+    const rows = (await repo.findMany(
+      { userId },
+      { in: { id: [...chunk], status: [...LIVE_TASK_STATUSES] }, limit: PAGE_SIZE },
+    )) as McpTaskRow[];
+    const chunkSet = new Set(chunk);
+    for (const row of rows) {
+      if (chunkSet.has(row.id) && LIVE_TASK_STATUS_SET.has(row.status)) live.add(row.id);
+    }
+  });
   return live;
 }
 
 /**
  * Durable mode only: clear `sessionBinding` on the rows bound to `sessionBinding` (a session
- * ended cleanly), so they fall back to the user + tenant check. Pages of 100; bounded.
+ * ended cleanly), so they fall back to the user + tenant check. Uses `repo.updateMany` when
+ * available; otherwise clears pages of 100 with bounded concurrency (25 in-flight updates).
  */
 export async function clearSessionBinding(
   ctx: ExecutionContext,
@@ -143,12 +199,24 @@ export async function clearSessionBinding(
   sessionBinding: string,
   maxRows = 10_000,
 ): Promise<void> {
+  if (maxRows <= 0) return;
   const repo = mcpTaskRepo(ctx);
+  // Fast path for repositories exposing bulk `updateMany(query, updates)`.
+  // Standard Plumbus `Repository.updateWhere(id, predicate, updates)` is single-row CAS,
+  // so standard repositories use the bounded-concurrency loop below.
+  if (typeof repo.updateMany === 'function') {
+    await repo.updateMany({ userId, sessionBinding }, { sessionBinding: null });
+    return;
+  }
   for (let cleared = 0; cleared < maxRows; ) {
-    const rows = (await repo.findMany({ userId, sessionBinding }, { limit: 100 })) as McpTaskRow[];
-    const bound = rows.filter((row) => row.sessionBinding === sessionBinding);
-    for (const row of bound) await repo.update(row.id, { sessionBinding: null });
+    const remaining = maxRows - cleared;
+    const limit = Math.min(PAGE_SIZE, remaining);
+    const rows = (await repo.findMany({ userId, sessionBinding }, { limit })) as McpTaskRow[];
+    const bound = rows.filter((row) => row.sessionBinding === sessionBinding).slice(0, remaining);
+    await runBounded(bound, CLEAR_BINDING_CONCURRENCY, async (row) => {
+      await repo.update(row.id, { sessionBinding: null });
+    });
     cleared += bound.length;
-    if (rows.length < 100 || bound.length === 0) return;
+    if (rows.length < limit || bound.length === 0) return;
   }
 }

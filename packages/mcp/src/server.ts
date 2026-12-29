@@ -954,17 +954,21 @@ export function createMcpServer(
     const { ctx, authContext } = await resolveCtx(config, extra as McpExtra, { taskAccess: true });
     const task = await getVisibleTask(config, ctx, request.params.taskId, extra as McpExtra);
     assertTaskOwnership(task, authContext);
+    let updated: McpTaskRow = task;
     if (task.status === 'working') {
-      await markStatus(ctx, task.id, 'cancelled');
+      const result = await markStatus(ctx, task.id, 'cancelled');
       const controller = taskAbortRegistry.get(task.id);
       if (controller) {
         taskAbortRegistry.delete(task.id);
         controller.abort();
       }
       markTaskTerminal(task.id);
+      updated =
+        result && result.createdAt instanceof Date && result.updatedAt instanceof Date
+          ? result
+          : ((await getByIdScoped(ctx, request.params.taskId)) ?? task);
     }
-    const updated = await getByIdScoped(ctx, request.params.taskId);
-    return taskRowToWire(updated ?? task);
+    return taskRowToWire(updated);
   });
 
   server.setRequestHandler(ListTasksRequestSchema, async (_request, extra) => {
@@ -979,18 +983,22 @@ export function createMcpServer(
     }
     const sessionId = (extra as McpExtra).sessionId;
     const owner = { userId: authContext.userId, tenantId: authContext.tenantId ?? null };
-    const rows = (await mcpTask.findMany(owner, { limit: 100 })) as McpTaskRow[];
     // Durable mode: the session's own rows may be crowded out of the principal's first page
-    // by other sessions' rows, so they are read separately and listed first.
+    // by other sessions' rows, so they are read separately and listed first — run both
+    // queries concurrently when durable session binding is active.
     const sessionBinding = durableBinding ? mcpSessionBinding(sessionId) : undefined;
-    const own =
+    const [rows, own] =
       sessionBinding !== undefined
-        ? ((await mcpTask.findMany({ ...owner, sessionBinding }, { limit: 100 })) as McpTaskRow[])
-        : [];
+        ? ((await Promise.all([
+            mcpTask.findMany(owner, { limit: 100 }),
+            mcpTask.findMany({ ...owner, sessionBinding }, { limit: 100 }),
+          ])) as [McpTaskRow[], McpTaskRow[]])
+        : [(await mcpTask.findMany(owner, { limit: 100 })) as McpTaskRow[], [] as McpTaskRow[]];
     const seen = new Set<string>();
     const tasks: ReturnType<typeof taskRowToWire>[] = [];
     for (const row of [...own, ...rows]) {
-      if (seen.has(row.id) || tasks.length >= 100) continue;
+      if (tasks.length >= 100) break;
+      if (seen.has(row.id)) continue;
       seen.add(row.id);
       if ((row.tenantId ?? undefined) !== (authContext.tenantId ?? undefined)) continue;
       if (!isRowVisibleToSession(config, row, sessionId)) continue;

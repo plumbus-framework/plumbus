@@ -30,6 +30,10 @@ export const mcpTaskEntity = defineEntity({
   description: DESCRIPTION,
   tenantScoped: true,
   fields: baseFields(),
+  indexes: [
+    ['userId', 'status'],
+    ['userId', 'createdAt'],
+  ],
 });
 
 /**
@@ -46,4 +50,10 @@ export const mcpTaskEntityWithSessionBinding = defineEntity({
     ...baseFields(),
     sessionBinding: field.string({ optional: true }),
   },
+  indexes: [
+    ['userId', 'status'],
+    ['userId', 'createdAt'],
+    ['userId', 'sessionBinding'],
+    ['sessionBinding'],
+  ],
 });
