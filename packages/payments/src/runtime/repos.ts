@@ -26,6 +26,8 @@ export interface TypedRepo<T> {
   findById(id: string): Promise<T | null>;
   findMany(query?: Partial<T>, options?: QueryOptions): Promise<T[]>;
   create(data: Partial<T>): Promise<T>;
+  /** Bulk-create records in a single DB round-trip (framework repositories always provide it). */
+  createMany?(records: Partial<T>[]): Promise<T[]>;
   update(id: string, updates: Partial<T>): Promise<T>;
   /** Compare-and-set update (framework repositories always provide it). */
   updateWhere?(
@@ -34,6 +36,84 @@ export interface TypedRepo<T> {
     updates: Partial<T>,
   ): Promise<{ matched: boolean; row: T | null }>;
   delete(id: string): Promise<void>;
+  /** Optional bulk-delete by id for repositories that support it. */
+  deleteMany?(ids: string[]): Promise<void>;
+}
+
+/** Max concurrent single-row repository writes when a bulk method is unavailable. */
+export const BATCH_CONCURRENCY = 32;
+
+/**
+ * Run `fn` across `items` with bounded concurrency. Stops launching new work on
+ * the first failure, waits for all already-in-flight operations to settle so no
+ * unhandled rejections leak, and re-throws the first error.
+ */
+export async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  let firstError: unknown;
+  let hasError = false;
+
+  const workers = Array.from({ length: limit }, async () => {
+    while (!hasError) {
+      const index = nextIndex;
+      nextIndex += 1;
+      if (index >= items.length) return;
+      try {
+        results[index] = await fn(items[index] as T, index);
+      } catch (err) {
+        if (!hasError) {
+          hasError = true;
+          firstError = err;
+        }
+        return;
+      }
+    }
+  });
+
+  await Promise.all(workers);
+  if (hasError) throw firstError;
+  return results;
+}
+
+/**
+ * Insert multiple rows using `createMany` when available, falling back to
+ * bounded concurrent `create` calls for minimal custom repositories.
+ */
+export async function createRows<T>(target: TypedRepo<T>, records: Partial<T>[]): Promise<T[]> {
+  if (records.length === 0) return [];
+  if (records.length === 1) {
+    const [first] = records;
+    return first ? [await target.create(first)] : [];
+  }
+  if (typeof target.createMany === 'function') {
+    return target.createMany(records);
+  }
+  return mapWithConcurrency(records, BATCH_CONCURRENCY, (record) => target.create(record));
+}
+
+/**
+ * Delete multiple rows using `deleteMany` when available, falling back to
+ * bounded concurrent `delete` calls.
+ */
+export async function deleteRows<T>(target: TypedRepo<T>, ids: readonly string[]): Promise<void> {
+  if (ids.length === 0) return;
+  if (ids.length === 1) {
+    const [first] = ids;
+    if (first !== undefined) await target.delete(first);
+    return;
+  }
+  if (typeof target.deleteMany === 'function') {
+    await target.deleteMany([...ids]);
+    return;
+  }
+  await mapWithConcurrency(ids, BATCH_CONCURRENCY, (id) => target.delete(id));
 }
 
 function repo<T>(ctx: ExecutionContext, name: string): TypedRepo<T> {

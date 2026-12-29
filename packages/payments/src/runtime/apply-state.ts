@@ -29,6 +29,8 @@ import {
   billingCustomers,
   charges,
   clients,
+  createRows,
+  deleteRows,
   disputes,
   entitlements,
   findOne,
@@ -46,7 +48,7 @@ import {
   transfers,
   writeIfUnchanged,
 } from './repos.js';
-import { chargeEventBase, emitChargeCreated, emitChargeStatus } from './charge-engine.js';
+import { chargeCreatedEvent, chargeEventBase, chargeStatusEvent } from './charge-engine.js';
 import { notifyUsageBridgeCaches, type PaymentsRuntime, requiredCapabilities } from './runtime.js';
 
 export interface ApplyResult {
@@ -55,12 +57,18 @@ export interface ApplyResult {
   events: number;
 }
 
+interface PendingEvent {
+  eventName: string;
+  payload: Record<string, unknown>;
+}
+
 interface ApplyScope {
   ctx: ExecutionContext;
   runtime: PaymentsRuntime;
   provider: string;
   observedAt: Date;
   result: ApplyResult;
+  pendingEvents: PendingEvent[];
 }
 
 type Change<K extends SerializedStateChange['kind']> = Extract<SerializedStateChange, { kind: K }>;
@@ -160,6 +168,7 @@ export async function applyStateChanges(
     provider: runtime.provider.id,
     observedAt,
     result: { applied: 0, skipped: 0, events: 0 },
+    pendingEvents: [],
   };
   for (const change of changes) {
     switch (change.kind) {
@@ -201,6 +210,7 @@ export async function applyStateChanges(
         break;
     }
   }
+  await flushPendingEvents(scope);
   return scope.result;
 }
 
@@ -213,8 +223,30 @@ function skip(scope: ApplyScope): void {
 }
 
 async function emit(scope: ApplyScope, name: string, payload: Record<string, unknown>) {
-  await scope.ctx.events.emit(name, payload);
+  scope.pendingEvents.push({ eventName: name, payload });
   scope.result.events += 1;
+}
+
+async function flushPendingEvents(scope: ApplyScope): Promise<void> {
+  const pending = scope.pendingEvents;
+  if (pending.length === 0) return;
+  scope.pendingEvents = [];
+  if (pending.length === 1) {
+    const [single] = pending;
+    if (single) await scope.ctx.events.emit(single.eventName, single.payload);
+    return;
+  }
+  const eventService = scope.ctx.events as {
+    emit: (eventName: string, payload: unknown) => Promise<void>;
+    emitMany?: (events: PendingEvent[]) => Promise<void>;
+  };
+  if (typeof eventService.emitMany === 'function') {
+    await eventService.emitMany(pending);
+    return;
+  }
+  for (const event of pending) {
+    await eventService.emit(event.eventName, event.payload);
+  }
 }
 
 const tenant = (scope: ApplyScope) => scope.ctx.auth.tenantId;
@@ -400,8 +432,8 @@ async function chargeFromLink(
     livemode: charge.livemode,
     syncedAt: null,
   });
-  await emitChargeCreated(scope.ctx, row, merchant);
-  scope.result.events += 1;
+  const created = chargeCreatedEvent(row, merchant);
+  await emit(scope, created.eventName, created.payload);
   return row;
 }
 
@@ -469,7 +501,10 @@ async function applyCharge(scope: ApplyScope, change: Change<'charge'>): Promise
     scope.result.applied += 1;
 
     const updated = { ...row, ...updates } as PaymentChargeRow;
-    scope.result.events += await emitChargeStatus(scope.ctx, updated, row.status, merchant);
+    const statusEvent = chargeStatusEvent(scope.ctx, updated, row.status, merchant);
+    if (statusEvent) {
+      await emit(scope, statusEvent.eventName, statusEvent.payload);
+    }
     if (amountRefunded > previousRefunded) {
       await emit(scope, PaymentEventName.ChargeRefunded, {
         ...chargeEventBase(updated, merchant),
@@ -845,6 +880,7 @@ export async function recordSubscription(
   row: PaymentSubscriptionRow,
   subscription: Change<'subscription'>['subscription'],
   observedAt: Date,
+  pendingEvents?: PendingEvent[],
 ): Promise<{ written: boolean; row: PaymentSubscriptionRow; events: number }> {
   const licensed = subscription.items.filter((item) => !item.metered);
   const plan = planFromLookupKey(licensed[0]?.lookupKey ?? null);
@@ -876,8 +912,10 @@ export async function recordSubscription(
     provider: runtime.provider.id,
     observedAt,
     result: { applied: 0, skipped: 0, events: 0 },
+    pendingEvents: pendingEvents ?? [],
   };
   await emitSubscriptionTransition(scope, row, after);
+  if (!pendingEvents) await flushPendingEvents(scope);
   return { written: true, row: after, events: scope.result.events };
 }
 
@@ -901,6 +939,7 @@ async function applySubscription(scope: ApplyScope, change: Change<'subscription
       row,
       subscription,
       scope.observedAt,
+      scope.pendingEvents,
     );
     if (!outcome.written) continue;
     scope.result.applied += 1;
@@ -916,6 +955,7 @@ export async function expireSubscriptionCheckout(
   runtime: PaymentsRuntime,
   row: PaymentSubscriptionRow,
   observedAt: Date,
+  pendingEvents?: PendingEvent[],
 ): Promise<{ written: boolean; row: PaymentSubscriptionRow; events: number }> {
   if (row.status !== 'incomplete') return { written: false, row, events: 0 };
   const updates = { status: 'incomplete_expired' as const, checkoutUrl: null, endedAt: observedAt };
@@ -929,8 +969,10 @@ export async function expireSubscriptionCheckout(
     provider: runtime.provider.id,
     observedAt,
     result: { applied: 0, skipped: 0, events: 0 },
+    pendingEvents: pendingEvents ?? [],
   };
   await emitSubscriptionTransition(scope, row, after);
+  if (!pendingEvents) await flushPendingEvents(scope);
   return { written: true, row: after, events: scope.result.events };
 }
 
@@ -946,7 +988,13 @@ async function applySubscriptionCheckoutExpired(
   );
   const merchant = row ? await merchantById(scope, row.merchantAccountId) : null;
   if (!row || !livesWhere(row.flow, merchant, change.accountId)) return skip(scope);
-  const outcome = await expireSubscriptionCheckout(scope.ctx, scope.runtime, row, scope.observedAt);
+  const outcome = await expireSubscriptionCheckout(
+    scope.ctx,
+    scope.runtime,
+    row,
+    scope.observedAt,
+    scope.pendingEvents,
+  );
   if (!outcome.written) return skip(scope);
   scope.result.applied += 1;
   scope.result.events += outcome.events;
@@ -1152,17 +1200,21 @@ async function applyEntitlements(scope: ApplyScope, change: Change<'entitlements
   const have = new Set(current.map((row) => row.feature));
   const added = [...wanted].filter((feature) => !have.has(feature)).sort();
   const removed = current.filter((row) => !wanted.has(row.feature));
-  for (const feature of added) {
-    await repo.create({
-      id: stableUuid(`plumbus-entitlement:${customer.id}:${feature}`),
-      tenantId: tenant(scope),
-      billingCustomerId: customer.id,
-      provider: scope.provider,
-      feature,
-      syncedAt: scope.observedAt,
-    });
-  }
-  for (const row of removed) await repo.delete(row.id);
+  const addedRows = added.map((feature) => ({
+    id: stableUuid(`plumbus-entitlement:${customer.id}:${feature}`),
+    tenantId: tenant(scope),
+    billingCustomerId: customer.id,
+    provider: scope.provider,
+    feature,
+    syncedAt: scope.observedAt,
+  }));
+  const removedIds = removed.map((row) => row.id);
+  const [createResult, deleteResult] = await Promise.allSettled([
+    createRows(repo, addedRows),
+    deleteRows(repo, removedIds),
+  ]);
+  if (createResult.status === 'rejected') throw createResult.reason;
+  if (deleteResult.status === 'rejected') throw deleteResult.reason;
   scope.result.applied += 1;
   if (added.length > 0 || removed.length > 0) {
     await emit(scope, PaymentEventName.EntitlementsUpdated, {
