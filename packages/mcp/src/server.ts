@@ -36,13 +36,7 @@ import {
   type McpValidationIssue,
   toMcpValidationIssues,
 } from '@plumbus/core/mcp';
-import {
-  ensureIdempotentToolsValid,
-  ensureUniqueMcpToolNames,
-  getMcpRegistrySnapshot,
-  type McpRegistrySnapshot,
-  resolveMcpToolCapabilityCached,
-} from './registry-cache.js';
+import { resolveMcpToolCapabilityCached, validateMcpRegistryForServer } from './registry-cache.js';
 import {
   buildServerInfo,
   resolveMcpServerInstructions,
@@ -276,20 +270,22 @@ function isProductionEnvironment(): boolean {
  * whose input already has an `idempotencyKey` field (it would collide with the injected
  * argument), refuse a store that cannot commit with a capability that demands it
  * (`idempotency.commit: 'transactional'`), and warn once in production when their store is in
- * memory. Static per-capability and per-store checks are cached on the registry snapshot so
- * stateless HTTP requests do not recompile every tool's Zod schema on each call.
+ * memory. Static per-capability checks are cached on the registry snapshot for standard
+ * immutable registries while store compatibility is always checked live.
  */
-function checkIdempotentTools(config: McpServerConfig, snapshot: McpRegistrySnapshot): void {
-  ensureIdempotentToolsValid(snapshot, config.idempotencyStore);
+function checkIdempotentTools(
+  config: McpServerConfig,
+  idempotentTools: readonly CapabilityContract[],
+): void {
   if (
-    snapshot.idempotentTools.length > 0 &&
+    idempotentTools.length > 0 &&
     !inMemoryIdempotencyProductionWarned &&
     isProductionEnvironment() &&
     (config.idempotencyStore === undefined || isInMemoryIdempotencyStore(config.idempotencyStore))
   ) {
     inMemoryIdempotencyProductionWarned = true;
     console.warn(
-      `[plumbus:mcp] Idempotent tools (${snapshot.idempotentTools
+      `[plumbus:mcp] Idempotent tools (${idempotentTools
         .map((cap) => getCanonicalCapabilityName(cap))
         .join(
           ', ',
@@ -548,9 +544,8 @@ export function createMcpServer(
   const maxToolInputElements = resolveMaxToolInputElements(config.maxToolInputElements);
   const maxLiveTasksPerSession = resolveMaxLiveTasksPerSession(config.maxLiveTasksPerSession);
   const identity = validateMcpServerIdentity(config.server);
-  const registrySnapshot = getMcpRegistrySnapshot(config.registry);
-  ensureUniqueMcpToolNames(registrySnapshot);
-  checkIdempotentTools(config, registrySnapshot);
+  const idempotentTools = validateMcpRegistryForServer(config.registry, config.idempotencyStore);
+  checkIdempotentTools(config, idempotentTools);
   const idempotencyStore = resolveIdempotencyStore(config);
   const instructions = options.instructions ?? staticInstructions(identity);
   const server = new Server(

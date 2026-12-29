@@ -1,5 +1,14 @@
 # @plumbus/mcp changelog
 
+## Unreleased
+
+### Performance & Reliability
+
+- **Single-pass stateful session eviction.** Capacity eviction at `maxSessions` now selects a victim in one pass over active sessions (`O(S + P)`) while preserving exact LRU and per-principal fairness order.
+- **Dropped-connection cleanup on `initialize` and SSE streams.** Already-closed sockets bail out before `admitSession` (preventing a disconnected client from evicting a live idle session), and mid-handshake or mid-stream disconnects always release pending reservations and `inFlight` tracking.
+- **Concurrent OAuth batch scope checks.** `missingScopeRequirement` now evaluates `isToolAvailable` concurrently across distinct tools in a JSON-RPC batch (up to `MCP_MAX_BATCH_SIZE`, 100 calls at once) while preserving deterministic scope ordering.
+- **Registry snapshot caching.** Standard immutable `CapabilityRegistry` instances cache canonical/alias tool lookup indexes, static unique-name and idempotency-field checks, and lazy per-tool JSON Schema definitions (built only after access and `isToolAvailable` filtering, deep-cloned per response, and automatically invalidated when capabilities are added). Transactional idempotency store compatibility is always rechecked live, and custom/subclassed or mutable registries fall back directly to live lookups.
+
 ## 0.7.5 — 2026-12-28
 
 Needs `@plumbus/core` 0.8.12 (peer `">=0.8.12 <0.9.0"`).

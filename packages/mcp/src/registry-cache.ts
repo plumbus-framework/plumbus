@@ -5,6 +5,7 @@ import {
   getCanonicalCapabilityName,
   IdempotencyConfigError,
   type IdempotencyStore,
+  requiresTransactionalIdempotency,
 } from '@plumbus/core';
 import {
   assertUniqueMcpToolNames,
@@ -14,29 +15,36 @@ import {
   isMcpEligible,
   MCP_IDEMPOTENCY_KEY_ARGUMENT,
   type McpToolDefinition,
+  resolveMcpToolCapability,
 } from '@plumbus/core/mcp';
 
+const STANDARD_GET = CapabilityRegistry.prototype.get;
+const STANDARD_GET_ALL = CapabilityRegistry.prototype.getAll;
+const STANDARD_REGISTER = CapabilityRegistry.prototype.register;
+
 /**
- * Cached validation and lookup index for one snapshot of a {@link CapabilityRegistry}.
+ * Cached validation and lookup index for one snapshot of a standard, immutable
+ * {@link CapabilityRegistry}.
  *
- * Automatically invalidated whenever capabilities are added to the registry (or changed in
- * a custom/mocked registry implementation). Keeps stateless HTTP requests, renamed tool
- * lookups, and `tools/list` schema generation O(1) instead of rescanning and recompiling
- * Zod schemas on every request.
+ * Automatically invalidated whenever capabilities are added to the registry. Keeps stateless
+ * HTTP requests, renamed tool lookups, and `tools/list` schema generation fast without
+ * rescanning or recompiling Zod schemas on every request.
+ *
+ * Custom/subclassed registries, registries with overridden `get`/`getAll`/`register`, and
+ * registries containing unfrozen contracts bypass snapshot caching and fall back directly
+ * to live registry lookups.
  */
 export interface McpRegistrySnapshot {
   readonly size: number;
-  readonly rawMap: ReadonlyMap<string, CapabilityContract> | undefined;
-  readonly allCaps: readonly CapabilityContract[];
+  readonly rawMap: ReadonlyMap<string, CapabilityContract>;
   readonly eligibleCaps: readonly CapabilityContract[];
   readonly idempotentTools: readonly CapabilityContract[];
+  readonly transactionalIdempotentTools: readonly CapabilityContract[];
   readonly toolByName: ReadonlyMap<string, CapabilityContract>;
   uniqueNamesValidated: boolean;
   idempotentFieldsValidated: boolean;
-  readonly validatedStores: WeakSet<IdempotencyStore>;
-  validatedUndefinedStore: boolean;
-  definitionsWithoutOutput?: readonly McpToolDefinition[];
-  definitionsWithOutput?: readonly McpToolDefinition[];
+  readonly definitionWithoutOutput: Map<CapabilityContract, McpToolDefinition>;
+  readonly definitionWithOutput: Map<CapabilityContract, McpToolDefinition>;
 }
 
 const snapshots = new WeakMap<CapabilityRegistry, McpRegistrySnapshot>();
@@ -47,15 +55,17 @@ const snapshots = new WeakMap<CapabilityRegistry, McpRegistrySnapshot>();
  *
  * `CapabilityRegistry.register` only inserts new unique canonical keys and never deletes or
  * overwrites, so `map.size` strictly increases on every mutation. Subclassed, mocked, or
- * spied registries return `undefined` and fall back to comparing `registry.getAll()`.
+ * spied registries (or any instance overriding `get`, `getAll`, or `register`) return
+ * `undefined` and bypass snapshot caching.
  */
 function getStandardRegistryMap(
   registry: CapabilityRegistry,
 ): ReadonlyMap<string, CapabilityContract> | undefined {
   if (
     Object.getPrototypeOf(registry) !== CapabilityRegistry.prototype ||
-    Object.hasOwn(registry, 'getAll') ||
-    Object.hasOwn(registry, 'get')
+    registry.get !== STANDARD_GET ||
+    registry.getAll !== STANDARD_GET_ALL ||
+    registry.register !== STANDARD_REGISTER
   ) {
     return undefined;
   }
@@ -65,13 +75,32 @@ function getStandardRegistryMap(
     : undefined;
 }
 
+/**
+ * Snapshot caching relies on contracts not mutating exposure, metadata, access, or
+ * idempotency fields after registration (guaranteed for `defineCapability()` outputs,
+ * which are deeply frozen). Any unfrozen contract opts the registry out of caching.
+ */
+function isImmutableContract(cap: CapabilityContract): boolean {
+  if (!Object.isFrozen(cap)) return false;
+  if (cap.exposeAs !== undefined && !Object.isFrozen(cap.exposeAs)) return false;
+  if (cap.mcp !== undefined) {
+    if (!Object.isFrozen(cap.mcp)) return false;
+    if (cap.mcp.annotations !== undefined && !Object.isFrozen(cap.mcp.annotations)) return false;
+    if (cap.mcp.agentTags !== undefined && !Object.isFrozen(cap.mcp.agentTags)) return false;
+  }
+  if (cap.idempotency !== undefined && !Object.isFrozen(cap.idempotency)) return false;
+  if (cap.access !== undefined && !Object.isFrozen(cap.access)) return false;
+  return true;
+}
+
 function buildSnapshot(
   registry: CapabilityRegistry,
-  rawMap: ReadonlyMap<string, CapabilityContract> | undefined,
+  rawMap: ReadonlyMap<string, CapabilityContract>,
   allCaps: readonly CapabilityContract[],
 ): McpRegistrySnapshot {
   const eligibleCaps: CapabilityContract[] = [];
   const idempotentTools: CapabilityContract[] = [];
+  const transactionalIdempotentTools: CapabilityContract[] = [];
   const toolByName = new Map<string, CapabilityContract>();
 
   for (const cap of allCaps) {
@@ -79,6 +108,9 @@ function buildSnapshot(
     eligibleCaps.push(cap);
     if (hasMcpIdempotencyArgument(cap)) {
       idempotentTools.push(cap);
+      if (requiresTransactionalIdempotency(cap)) {
+        transactionalIdempotentTools.push(cap);
+      }
     }
     toolByName.set(getCanonicalCapabilityName(cap), cap);
   }
@@ -93,53 +125,62 @@ function buildSnapshot(
   }
 
   const snapshot: McpRegistrySnapshot = {
-    size: rawMap ? rawMap.size : allCaps.length,
+    size: rawMap.size,
     rawMap,
-    allCaps,
     eligibleCaps,
     idempotentTools,
+    transactionalIdempotentTools,
     toolByName,
     uniqueNamesValidated: false,
     idempotentFieldsValidated: false,
-    validatedStores: new WeakSet<IdempotencyStore>(),
-    validatedUndefinedStore: false,
+    definitionWithoutOutput: new Map(),
+    definitionWithOutput: new Map(),
   };
   snapshots.set(registry, snapshot);
   return snapshot;
 }
 
-/** Return the current cached snapshot for `registry`, rebuilding automatically if mutated. */
-export function getMcpRegistrySnapshot(registry: CapabilityRegistry): McpRegistrySnapshot {
-  const cached = snapshots.get(registry);
+/**
+ * Return the current cached snapshot for a genuine, standard {@link CapabilityRegistry}
+ * whose registered capabilities are frozen, rebuilding automatically if new capabilities
+ * were registered. Returns `undefined` for custom/subclassed registries, registries with
+ * overridden `get`/`getAll`/`register`, or registries containing mutable contracts.
+ */
+export function getMcpRegistrySnapshot(
+  registry: CapabilityRegistry,
+): McpRegistrySnapshot | undefined {
   const rawMap = getStandardRegistryMap(registry);
-  if (rawMap !== undefined) {
-    if (cached !== undefined && cached.rawMap === rawMap && cached.size === rawMap.size) {
-      return cached;
-    }
-    return buildSnapshot(registry, rawMap, Array.from(rawMap.values()));
+  if (rawMap === undefined) {
+    snapshots.delete(registry);
+    return undefined;
   }
-
-  const allCaps = registry.getAll();
-  if (
-    cached !== undefined &&
-    cached.rawMap === undefined &&
-    cached.allCaps.length === allCaps.length &&
-    allCaps.every((cap, index) => cap === cached.allCaps[index])
-  ) {
+  const cached = snapshots.get(registry);
+  if (cached !== undefined && cached.rawMap === rawMap && cached.size === rawMap.size) {
     return cached;
   }
-  return buildSnapshot(registry, undefined, allCaps);
+  const allCaps = Array.from(rawMap.values());
+  if (!allCaps.every(isImmutableContract)) {
+    snapshots.delete(registry);
+    return undefined;
+  }
+  return buildSnapshot(registry, rawMap, allCaps);
 }
 
 /**
  * O(1) equivalent of `resolveMcpToolCapability(registry, toolName)` backed by the registry
  * snapshot's `toolByName` index (handles both canonical and renamed `mcp.name` tools).
+ * Falls back directly to core's `resolveMcpToolCapability` for custom/subclassed registries
+ * or registries containing unfrozen contracts.
  */
 export function resolveMcpToolCapabilityCached(
   registry: CapabilityRegistry,
   toolName: string,
 ): CapabilityContract | undefined {
-  return getMcpRegistrySnapshot(registry).toolByName.get(toolName);
+  const snapshot = getMcpRegistrySnapshot(registry);
+  if (snapshot !== undefined) {
+    return snapshot.toolByName.get(toolName);
+  }
+  return resolveMcpToolCapability(registry, toolName);
 }
 
 /** Validate unique MCP tool names once per registry snapshot. */
@@ -149,56 +190,79 @@ export function ensureUniqueMcpToolNames(snapshot: McpRegistrySnapshot): void {
   snapshot.uniqueNamesValidated = true;
 }
 
+function assertIdempotentKeyFields(idempotentTools: readonly CapabilityContract[]): void {
+  for (const cap of idempotentTools) {
+    if (declaresMcpIdempotencyKeyField(cap)) {
+      throw new IdempotencyConfigError(
+        `MCP tool "${getCanonicalCapabilityName(cap)}" declares an input field "${MCP_IDEMPOTENCY_KEY_ARGUMENT}", which is reserved for the idempotency key argument injected into tools with an idempotency policy. Rename the field.`,
+        { capability: getCanonicalCapabilityName(cap), field: MCP_IDEMPOTENCY_KEY_ARGUMENT },
+      );
+    }
+  }
+}
+
 /**
- * Validate idempotent tool input-field collisions (once per snapshot) and transactional store
- * compatibility (once per `(snapshot, store)` pair).
+ * Validate idempotent tool input-field collisions (cached once per snapshot) and
+ * transactional store compatibility (always rechecked live against `store`).
  */
 export function ensureIdempotentToolsValid(
   snapshot: McpRegistrySnapshot,
   store: IdempotencyStore | undefined,
 ): void {
   if (!snapshot.idempotentFieldsValidated) {
-    for (const cap of snapshot.idempotentTools) {
-      if (declaresMcpIdempotencyKeyField(cap)) {
-        throw new IdempotencyConfigError(
-          `MCP tool "${getCanonicalCapabilityName(cap)}" declares an input field "${MCP_IDEMPOTENCY_KEY_ARGUMENT}", which is reserved for the idempotency key argument injected into tools with an idempotency policy. Rename the field.`,
-          { capability: getCanonicalCapabilityName(cap), field: MCP_IDEMPOTENCY_KEY_ARGUMENT },
-        );
-      }
-    }
+    assertIdempotentKeyFields(snapshot.idempotentTools);
     snapshot.idempotentFieldsValidated = true;
   }
 
-  const storeValidated =
-    store === undefined ? snapshot.validatedUndefinedStore : snapshot.validatedStores.has(store);
-  if (!storeValidated) {
-    assertTransactionalIdempotency(snapshot.idempotentTools, store);
-    if (store === undefined) snapshot.validatedUndefinedStore = true;
-    else snapshot.validatedStores.add(store);
+  if (snapshot.transactionalIdempotentTools.length > 0) {
+    assertTransactionalIdempotency(snapshot.transactionalIdempotentTools, store);
   }
 }
 
 /**
- * Return cached {@link McpToolDefinition} entries aligned 1-to-1 with `snapshot.eligibleCaps`,
- * building each mode (`outputSchemas` false/true) at most once per registry snapshot.
+ * Validate unique MCP tool names, idempotency key field collisions, and transactional
+ * idempotency store compatibility for `createMcpServer`. Uses the registry snapshot cache
+ * for static checks on standard immutable registries while always checking `store` live.
+ * Returns the MCP-eligible idempotent tools for startup warning reporting.
  */
-export function getCachedToolDefinitions(
+export function validateMcpRegistryForServer(
+  registry: CapabilityRegistry,
+  store: IdempotencyStore | undefined,
+): readonly CapabilityContract[] {
+  const snapshot = getMcpRegistrySnapshot(registry);
+  if (snapshot !== undefined) {
+    ensureUniqueMcpToolNames(snapshot);
+    ensureIdempotentToolsValid(snapshot, store);
+    return snapshot.idempotentTools;
+  }
+  const allCaps = registry.getAll();
+  assertUniqueMcpToolNames(allCaps);
+  const idempotentTools = allCaps.filter(
+    (cap) => isMcpEligible(cap) && hasMcpIdempotencyArgument(cap),
+  );
+  assertIdempotentKeyFields(idempotentTools);
+  assertTransactionalIdempotency(idempotentTools, store);
+  return idempotentTools;
+}
+
+/**
+ * Lazily build and cache one tool's {@link McpToolDefinition} on `snapshot`, returning an
+ * isolated deep clone so per-request mutations (for example Fastify `preSerialization`
+ * hooks) cannot contaminate other callers.
+ *
+ * Callers must filter by access policy and `isToolAvailable` before invoking this so
+ * inaccessible tools never undergo schema conversion.
+ */
+export function getCachedToolDefinition(
   snapshot: McpRegistrySnapshot,
+  cap: CapabilityContract,
   outputSchemas: boolean,
-): readonly McpToolDefinition[] {
-  ensureUniqueMcpToolNames(snapshot);
-  if (outputSchemas) {
-    if (!snapshot.definitionsWithOutput) {
-      snapshot.definitionsWithOutput = snapshot.eligibleCaps.map((cap) =>
-        buildMcpToolDefinition(cap, { outputSchema: true }),
-      );
-    }
-    return snapshot.definitionsWithOutput;
+): McpToolDefinition {
+  const cache = outputSchemas ? snapshot.definitionWithOutput : snapshot.definitionWithoutOutput;
+  let def = cache.get(cap);
+  if (def === undefined) {
+    def = buildMcpToolDefinition(cap, { outputSchema: outputSchemas });
+    cache.set(cap, def);
   }
-  if (!snapshot.definitionsWithoutOutput) {
-    snapshot.definitionsWithoutOutput = snapshot.eligibleCaps.map((cap) =>
-      buildMcpToolDefinition(cap, { outputSchema: false }),
-    );
-  }
-  return snapshot.definitionsWithoutOutput;
+  return structuredClone(def);
 }

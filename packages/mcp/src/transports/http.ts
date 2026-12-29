@@ -655,6 +655,12 @@ export async function registerMcpOnFastify(
       return sendJsonRpcError(reply, 400, -32000, 'Bad Request: No valid session ID provided');
     }
 
+    // If the client already disconnected during auth or scope checks, bail out before
+    // evicting any live idle session or reserving capacity.
+    if (reply.raw.closed || reply.raw.destroyed) {
+      return;
+    }
+
     const principal = principalKey(auth);
     const fairKey = fairnessKey(auth);
     const refused = admitSession({ principal, fairKey });
@@ -672,10 +678,6 @@ export async function registerMcpOnFastify(
       if (left > 0) pending.set(fairKey, left);
       else pending.delete(fairKey);
     };
-    if (reply.raw.closed || reply.raw.destroyed) {
-      releaseReservation();
-      return;
-    }
     reply.raw.once('close', releaseReservation);
 
     // One server per session, created after auth: instructions are resolved for its principal.

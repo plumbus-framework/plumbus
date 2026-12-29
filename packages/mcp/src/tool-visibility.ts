@@ -3,9 +3,20 @@ import {
   type CapabilityContract,
   type CapabilityRegistry,
   evaluateAccess,
+  getCanonicalCapabilityName,
 } from '@plumbus/core';
-import type { McpManifest, McpToolDefinition } from '@plumbus/core/mcp';
-import { getCachedToolDefinitions, getMcpRegistrySnapshot } from './registry-cache.js';
+import {
+  assertUniqueMcpToolNames,
+  buildMcpManifest,
+  buildMcpToolDefinition,
+  isMcpEligible,
+  type McpManifest,
+} from '@plumbus/core/mcp';
+import {
+  ensureUniqueMcpToolNames,
+  getCachedToolDefinition,
+  getMcpRegistrySnapshot,
+} from './registry-cache.js';
 import type { McpServerConfig } from './types.js';
 
 /** Identity used for callers that sent no valid credentials. */
@@ -29,51 +40,93 @@ export async function isToolAvailableFor(
   }
 }
 
-/** Unfiltered manifest backed by the cached registry snapshot's tool definitions. */
+/**
+ * Unfiltered manifest backed by the cached registry snapshot's lazy tool definitions
+ * (for standard immutable registries) or live `buildMcpManifest` (for custom/mutable ones).
+ * Always returns deep-cloned tool definitions so callers cannot mutate shared cache state.
+ */
 export function getCachedFullManifest(
   registry: CapabilityRegistry,
   outputSchemas: boolean,
 ): McpManifest {
   const snapshot = getMcpRegistrySnapshot(registry);
-  const definitions = getCachedToolDefinitions(snapshot, outputSchemas);
-  return { tools: [...definitions] };
+  if (snapshot !== undefined) {
+    ensureUniqueMcpToolNames(snapshot);
+    return {
+      tools: snapshot.eligibleCaps.map((cap) =>
+        getCachedToolDefinition(snapshot, cap, outputSchemas),
+      ),
+    };
+  }
+  const manifest = buildMcpManifest(registry, { outputSchemas });
+  return { tools: manifest.tools.map((tool) => structuredClone(tool)) };
 }
 
-/** The manifest filtered for one caller (access policy, then `isToolAvailable`). */
+/**
+ * The manifest filtered for one caller (access policy, then `isToolAvailable`).
+ *
+ * Tool definitions (and their JSON Schemas) are built lazily only after access and
+ * availability checks pass, so inaccessible tools never trigger schema conversion errors
+ * and every caller receives deep-cloned definitions isolated from other requests.
+ */
 export async function buildManifestFor(
   config: Pick<McpServerConfig, 'registry' | 'isToolAvailable' | 'structuredOutput'>,
   auth: AuthContext,
 ): Promise<McpManifest> {
+  const outputSchemas = config.structuredOutput === true;
   const snapshot = getMcpRegistrySnapshot(config.registry);
-  const definitions = getCachedToolDefinitions(snapshot, config.structuredOutput === true);
-  const eligibleCaps = snapshot.eligibleCaps;
 
-  if (!config.isToolAvailable) {
-    const tools: McpToolDefinition[] = [];
-    for (let i = 0; i < eligibleCaps.length; i++) {
-      const cap = eligibleCaps[i];
-      const def = definitions[i];
-      if (cap && def && evaluateAccess(cap.access, auth).allowed) {
-        tools.push(def);
+  if (snapshot !== undefined) {
+    ensureUniqueMcpToolNames(snapshot);
+    const allowed: CapabilityContract[] = [];
+    for (const cap of snapshot.eligibleCaps) {
+      if (evaluateAccess(cap.access, auth).allowed) {
+        allowed.push(cap);
       }
     }
-    return { tools };
+
+    const visible = config.isToolAvailable
+      ? (
+          await Promise.all(
+            allowed.map(async (cap) =>
+              (await isToolAvailableFor(config, cap, auth)) ? cap : undefined,
+            ),
+          )
+        ).filter((cap): cap is CapabilityContract => cap !== undefined)
+      : allowed;
+
+    return {
+      tools: visible.map((cap) => getCachedToolDefinition(snapshot, cap, outputSchemas)),
+    };
   }
 
-  const allowed: Array<{ cap: CapabilityContract; def: McpToolDefinition }> = [];
-  for (let i = 0; i < eligibleCaps.length; i++) {
-    const cap = eligibleCaps[i];
-    const def = definitions[i];
-    if (cap && def && evaluateAccess(cap.access, auth).allowed) {
-      allowed.push({ cap, def });
-    }
+  // Fallback for custom/subclassed registries or registries with unfrozen contracts:
+  // read live from `getAll()` and recheck `registry.get(canonical)` before availability
+  // and schema conversion, without caching mutable arrays or definitions by reference.
+  const eligibleCaps = config.registry.getAll().filter(isMcpEligible);
+  assertUniqueMcpToolNames(eligibleCaps);
+  const allowed: CapabilityContract[] = [];
+  for (const cap of eligibleCaps) {
+    if (!evaluateAccess(cap.access, auth).allowed) continue;
+    const resolved = config.registry.get(getCanonicalCapabilityName(cap));
+    if (!resolved || !isMcpEligible(resolved)) continue;
+    if (resolved !== cap && !evaluateAccess(resolved.access, auth).allowed) continue;
+    allowed.push(resolved);
   }
 
-  const kept = await Promise.all(
-    allowed.map(
-      async ({ cap, def }): Promise<McpToolDefinition | undefined> =>
-        (await isToolAvailableFor(config, cap, auth)) ? def : undefined,
+  const visible = config.isToolAvailable
+    ? (
+        await Promise.all(
+          allowed.map(async (cap) =>
+            (await isToolAvailableFor(config, cap, auth)) ? cap : undefined,
+          ),
+        )
+      ).filter((cap): cap is CapabilityContract => cap !== undefined)
+    : allowed;
+
+  return {
+    tools: visible.map((cap) =>
+      structuredClone(buildMcpToolDefinition(cap, { outputSchema: outputSchemas })),
     ),
-  );
-  return { tools: kept.filter((tool): tool is McpToolDefinition => tool !== undefined) };
+  };
 }
