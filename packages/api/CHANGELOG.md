@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Performance
+
+- **Single-pass input validation on live partner API routes.** `registerApiRoutes` now forwards the merged raw route input directly to `executeIdempotent` / `executeCapability` (parsing in the route handler only for test-intent requests), avoiding duplicate `input.safeParse` calls on both idempotent and non-idempotent routes. Transforming schemas (such as `.transform(...)`) now execute once per request, matching MCP and in-process calls.
+- **OpenAPI schema caching and O(1) manifest indexing.** `zodToOpenApiSchema` caches converted JSON Schemas per static Zod schema instance in a `WeakMap` and deep-clones returned documents (preserving `Date` and `toJSON()` values), while bypassing the cache for dynamic schemas (`ZodDefault`, `ZodLazy`, `ZodEffects`, `ZodCatch`, and accessor-backed `ZodObject` shapes). `generateOpenApi` and `generateApiDocs` index `manifest.expose` once in O(1).
+
 ## 0.3.4 — 2026-12-28
 
 Needs `@plumbus/core` 0.8.12 (peer `">=0.8.12 <0.9.0"`).

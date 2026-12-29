@@ -33,46 +33,39 @@ export interface ExecutionFailure {
 export type CapabilityResult<T = unknown> = ExecutionResult<T> | ExecutionFailure;
 
 /**
- * @internal Symbol key used by trusted framework callers (`executeIdempotent`, `@plumbus/api`)
- * to forward already-validated input and/or already-evaluated access results so `input.safeParse`
- * and `evaluateAccess` are not repeated on the same request.
+ * @internal Validated input (or validation failure) attached by core's `runIdempotent` so
+ * `executeCapability` does not re-run `input.safeParse` on the same request.
  */
-export const PREVALIDATED_EXECUTION = Symbol.for('plumbus.execution.prevalidated');
+export type PrevalidatedInputEntry =
+  | { status: 'valid'; capability: unknown; input: unknown }
+  | { status: 'invalid'; capability: unknown; issues: z.ZodIssue[] };
 
-/** @internal Payload attached under {@link PREVALIDATED_EXECUTION}. */
-export interface PrevalidatedExecutionState {
-  capability: unknown;
-  auth: unknown;
-  input?: unknown;
-  hasInput?: boolean;
-  hashData?: unknown;
-  hasHashData?: boolean;
-  accessAllowed?: boolean;
-}
+const prevalidatedInputs = new WeakMap<ExecuteCapabilityOptions, PrevalidatedInputEntry>();
 
-/** @internal Read prevalidated execution state if it matches this capability and auth reference. */
-export function readPrevalidatedExecution(
-  options: unknown,
-  capability: unknown,
-  auth: unknown,
-): PrevalidatedExecutionState | undefined {
-  if (options === null || typeof options !== 'object') return undefined;
-  const state = (options as Record<symbol, unknown>)[PREVALIDATED_EXECUTION] as
-    | PrevalidatedExecutionState
-    | undefined;
-  if (state === undefined || state.capability !== capability || state.auth !== auth) {
-    return undefined;
-  }
-  return state;
-}
-
-/** @internal Attach prevalidated execution state to an options object. */
-export function withPrevalidatedExecution<T extends object>(
+/**
+ * @internal Attach a core-validated, mutation-isolated input (or validation failure) to an
+ * options object for a single `executeCapability` call. Stored in a module-private `WeakMap`
+ * and consumed once on read so callers cannot forge or replay it. Authorization
+ * (`evaluateAccess`) is never skipped.
+ */
+export function attachPrevalidatedInput<T extends ExecuteCapabilityOptions>(
   options: T,
-  state: PrevalidatedExecutionState,
+  entry: PrevalidatedInputEntry,
 ): T {
-  (options as Record<symbol, unknown>)[PREVALIDATED_EXECUTION] = state;
+  prevalidatedInputs.set(options, entry);
   return options;
+}
+
+function consumePrevalidatedInput(
+  options: ExecuteCapabilityOptions | undefined,
+  capability: unknown,
+): PrevalidatedInputEntry | undefined {
+  if (options === undefined) return undefined;
+  const entry = prevalidatedInputs.get(options);
+  if (entry === undefined) return undefined;
+  prevalidatedInputs.delete(options);
+  if (entry.capability !== capability) return undefined;
+  return entry;
 }
 
 /** Options of {@link executeCapability}. */
@@ -224,12 +217,19 @@ export async function executeCapability<TInput extends z.ZodTypeAny, TOutput ext
   options?: ExecuteCapabilityOptions,
 ): Promise<CapabilityResult<z.infer<TOutput>>> {
   const canonicalName = getCanonicalCapabilityName(capability);
-  const prevalidated = readPrevalidatedExecution(options, capability, ctx.auth);
+  const prevalidated = consumePrevalidatedInput(options, capability);
 
   // 1. Validate input against schema
   let input: z.infer<TInput>;
-  if (prevalidated?.hasInput) {
+  if (prevalidated?.status === 'valid') {
     input = prevalidated.input as z.infer<TInput>;
+  } else if (prevalidated?.status === 'invalid') {
+    const error = ctx.errors.validation('Invalid input', {
+      capability: canonicalName,
+      issues: prevalidated.issues,
+    });
+    await recordAudit(ctx, capability, canonicalName, 'failure', { error });
+    return { success: false, error };
   } else {
     const inputResult = capability.input.safeParse(rawInput);
     if (!inputResult.success) {
@@ -243,16 +243,14 @@ export async function executeCapability<TInput extends z.ZodTypeAny, TOutput ext
     input = inputResult.data as z.infer<TInput>;
   }
 
-  // 2. Evaluate access policy (deny-by-default)
-  if (!prevalidated?.accessAllowed) {
-    const authResult = evaluateAccess(capability.access, ctx.auth);
-    if (!authResult.allowed) {
-      const error = ctx.errors.forbidden(authResult.reason ?? 'Access denied', {
-        capability: canonicalName,
-      });
-      await recordAudit(ctx, capability, canonicalName, 'denied', { error });
-      return { success: false, error };
-    }
+  // 2. Evaluate access policy (deny-by-default) — always checked before running the handler.
+  const authResult = evaluateAccess(capability.access, ctx.auth);
+  if (!authResult.allowed) {
+    const error = ctx.errors.forbidden(authResult.reason ?? 'Access denied', {
+      capability: canonicalName,
+    });
+    await recordAudit(ctx, capability, canonicalName, 'denied', { error });
+    return { success: false, error };
   }
 
   // 3. Execute handler with scoped capabilities service (invoker not exposed on __runtime)

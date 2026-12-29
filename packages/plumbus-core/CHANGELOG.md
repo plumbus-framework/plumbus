@@ -1,5 +1,13 @@
 # @plumbus/core changelog
 
+## Unreleased
+
+### Performance
+
+- **Streaming canonical SHA-256 hashing (`hashIdempotencyPayload`).** Streams the type-tagged canonical UTF-8 payload directly into SHA-256 without allocating a full intermediate canonical JSON string, while remaining byte-for-byte identical to hashing `canonicalIdempotencyJson(value)` (including Unicode in `Map`, `Set`, and symbol keys).
+- **Single-pass input parsing in `executeIdempotent`.** Validates the input once, snapshots it into a detached copy before claiming the key so in-process mutations of reference-preserving schemas across async claims cannot reach the handler, and forwards the isolated input to `executeCapability` via a core-private `WeakMap` (never skipping `evaluateAccess`).
+- **Faster detached result codecs.** `encodeIdempotencyResult` and `decodeIdempotencyResult` avoid intermediate entry-tuple allocations while continuing to return fresh, mutation-isolated clones and preserving `toJSON()` semantics.
+
 ## 0.8.12 — 2026-12-28
 
 Safer retries, hard AI spending limits, lossless schedules and exact decimals. Every new behaviour is opt-in, no migration is required, and stored schedule fingerprints do not change.

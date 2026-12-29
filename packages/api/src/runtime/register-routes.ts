@@ -104,14 +104,6 @@ function warnInMemoryIdempotencyInProduction(app: FastifyInstance, operationIds:
 /** Default HTTP header carrying the idempotency key. */
 const DEFAULT_IDEMPOTENCY_HEADER = 'Idempotency-Key';
 
-/**
- * Shared global symbol recognized by `@plumbus/core`'s `executeCapability` and
- * `executeIdempotent` to avoid re-running `input.safeParse` and `evaluateAccess`
- * when the HTTP route handler already performed both checks on the same request.
- * Older core versions ignore this symbol and fall back seamlessly.
- */
-const PREVALIDATED_EXECUTION = Symbol.for('plumbus.execution.prevalidated');
-
 interface HttpIdempotency {
   header: string;
   required: boolean;
@@ -408,19 +400,18 @@ export function registerApiRoutes(
           throw err;
         }
 
-        const parsed = cap.input.safeParse(rawInput);
-        if (!parsed.success) {
-          const validationErr = ctx.errors.validation('Invalid input', {
-            capability: cap.name,
-            issues: parsed.error.issues,
-          });
-          const mapped = mapCoreError(validationErr, requestId, apiVersion);
-          return reply.status(mapped.status).send(mapped.body);
-        }
-
         const testRequested = isTestIntent(headers, query, allowQueryIntent);
 
         if (testRequested) {
+          const parsed = cap.input.safeParse(rawInput);
+          if (!parsed.success) {
+            const validationErr = ctx.errors.validation('Invalid input', {
+              capability: cap.name,
+              issues: parsed.error.issues,
+            });
+            const mapped = mapCoreError(validationErr, requestId, apiVersion);
+            return reply.status(mapped.status).send(mapped.body);
+          }
           if (isPublic && resolved.test?.enabled === true) {
             return reply.status(400).send({
               ok: false,
@@ -529,27 +520,13 @@ export function registerApiRoutes(
         }
 
         if (idempotency !== undefined && idemKey !== undefined && !anonymousCaller) {
-          // Both `evaluateAccess(cap.access, ctx.auth)` and `cap.input.safeParse(rawInput)`
-          // have already succeeded above. Forward the validated input & hash data via
-          // `PREVALIDATED_EXECUTION` so `executeIdempotent` and `executeCapability` do not
-          // re-run Zod parsing or access checks; `hashInput: rawInput` remains set as a
-          // seamless fallback if paired with an older `@plumbus/core` runtime.
-          const idemOptions = {
+          // Pass the merged raw input directly so `executeIdempotent` parses it once
+          // (including transforming schemas) for both payload hashing and handler execution.
+          const idemResult = await executeIdempotent(cap, ctx, rawInput, {
             key: idemKey,
             store: idempotencyStore,
-            hashInput: rawInput,
             ...(idempotency.ttlMs !== undefined ? { ttlMs: idempotency.ttlMs } : {}),
-          };
-          (idemOptions as Record<symbol, unknown>)[PREVALIDATED_EXECUTION] = {
-            capability: cap,
-            auth: ctx.auth,
-            input: parsed.data,
-            hasInput: true,
-            hashData: parsed.data,
-            hasHashData: true,
-            accessAllowed: true,
-          };
-          const idemResult = await executeIdempotent(cap, ctx, parsed.data, idemOptions);
+          });
           if (!idemResult.success) {
             const mapped = mapCoreError(idemResult.error, requestId, apiVersion);
             return reply.status(mapped.status).send(mapped.body);
@@ -562,16 +539,7 @@ export function registerApiRoutes(
             .send(buildSuccessEnvelope(idemResult.data, requestId, apiVersion));
         }
 
-        const execOptions: Record<symbol, unknown> = {
-          [PREVALIDATED_EXECUTION]: {
-            capability: cap,
-            auth: ctx.auth,
-            input: parsed.data,
-            hasInput: true,
-            accessAllowed: true,
-          },
-        };
-        const result = await executeCapability(cap, ctx, parsed.data, execOptions);
+        const result = await executeCapability(cap, ctx, rawInput);
         if (result.success) {
           await ctx.audit.record(`api.${resolved.operationId}`, { requestId, live: true });
           return reply.status(200).send(buildSuccessEnvelope(result.data, requestId, apiVersion));

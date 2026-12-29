@@ -357,6 +357,7 @@ class CanonicalPathError extends Error {
 
 interface CanonicalSink {
   writeAscii(text: string): void;
+  writeUtf8(text: string): void;
   writeQuoted(text: string): void;
   writeByte(byte: number): void;
   writeBytes2(b0: number, b1: number): void;
@@ -395,6 +396,17 @@ function createHashSink(
     }
   };
 
+  const writeUtf8 = (text: string): void => {
+    if (text.length === 0) return;
+    const byteLen = Buffer.byteLength(text, 'utf8');
+    if (pos + byteLen > HASH_BUF_SIZE) flush();
+    if (byteLen > HASH_BUF_SIZE) {
+      hash.update(text, 'utf8');
+    } else {
+      pos += buf.write(text, pos, 'utf8');
+    }
+  };
+
   const writeQuoted = (text: string): void => {
     const len = text.length;
     if (pos + len + 2 <= HASH_BUF_SIZE) {
@@ -415,19 +427,13 @@ function createHashSink(
       }
       pos = startPos;
     }
-    const quoted = JSON.stringify(text);
-    const byteLen = Buffer.byteLength(quoted, 'utf8');
-    if (pos + byteLen > HASH_BUF_SIZE) flush();
-    if (byteLen > HASH_BUF_SIZE) {
-      hash.update(quoted, 'utf8');
-    } else {
-      pos += buf.write(quoted, pos, 'utf8');
-    }
+    writeUtf8(JSON.stringify(text));
   };
 
   return {
     flush,
     writeAscii,
+    writeUtf8,
     writeQuoted,
     writeByte(byte: number): void {
       if (pos >= HASH_BUF_SIZE) flush();
@@ -481,6 +487,9 @@ function createStringSink(): CanonicalSink & { value(): string } {
       return out;
     },
     writeAscii(text: string): void {
+      out += text;
+    },
+    writeUtf8(text: string): void {
       out += text;
     },
     writeQuoted(text: string): void {
@@ -606,7 +615,7 @@ function writeOwnProperties(
         sink.writeAscii(',["symkeys"');
         for (const entry of symbolEntries) {
           sink.writeByte(44);
-          sink.writeAscii(entry);
+          sink.writeUtf8(entry);
         }
         sink.writeByte(93);
       }
@@ -771,7 +780,7 @@ function writeCanonical(
         sink.writeAscii('["map"');
         for (const entry of entries) {
           sink.writeByte(44);
-          sink.writeAscii(entry);
+          sink.writeUtf8(entry);
         }
         sink.writeByte(93);
       } catch (err) {
@@ -794,7 +803,7 @@ function writeCanonical(
         sink.writeAscii('["set"');
         for (const item of items) {
           sink.writeByte(44);
-          sink.writeAscii(item);
+          sink.writeUtf8(item);
         }
         sink.writeByte(93);
       } catch (err) {
@@ -970,19 +979,12 @@ function encodeValue(value: unknown, ancestors: Set<object>): unknown {
   ancestors.add(objVal);
   try {
     if (Array.isArray(objVal)) {
-      let out: unknown[] | null = null;
       const len = objVal.length;
+      const out = new Array<unknown>(len);
       for (let i = 0; i < len; i++) {
-        const orig = objVal[i];
-        const next = encodeValue(orig, ancestors);
-        if (next !== orig) {
-          if (out === null) {
-            out = objVal.slice();
-          }
-          out[i] = next;
-        }
+        out[i] = encodeValue(objVal[i], ancestors);
       }
-      return out ?? objVal;
+      return out;
     }
     if (objVal instanceof Map) {
       return {
@@ -995,8 +997,7 @@ function encodeValue(value: unknown, ancestors: Set<object>): unknown {
     if (objVal instanceof Set) {
       return { $set: [...objVal].map((item) => encodeValue(item, ancestors)) };
     }
-    const proto = Object.getPrototypeOf(objVal);
-    if (proto !== Object.prototype && proto !== null) {
+    if (!isPlainObject(objVal)) {
       const toJSON = (objVal as { toJSON?: unknown }).toJSON;
       if (typeof toJSON === 'function') {
         return encodeValue(toJSON.call(objVal), ancestors);
@@ -1004,30 +1005,14 @@ function encodeValue(value: unknown, ancestors: Set<object>): unknown {
     }
     const record = objVal as Record<string, unknown>;
     const keys = Object.keys(record);
-    // Preserve plain-object return semantics for non-Object.prototype instances (class / null-proto).
-    let out: Record<string, unknown> | null = proto === Object.prototype ? null : {};
+    const out: Record<string, unknown> = {};
     for (let i = 0; i < keys.length; i++) {
       const key = keys[i];
       if (key === undefined) continue;
-      const orig = record[key];
       const escapedKey = key.charCodeAt(0) === 36 ? `$${key}` : key;
-      const next = encodeValue(orig, ancestors);
-      if (escapedKey !== key || next !== orig) {
-        if (out === null) {
-          out = {};
-          for (let j = 0; j < i; j++) {
-            const prevKey = keys[j];
-            if (prevKey !== undefined) {
-              setOwnProperty(out, prevKey, record[prevKey]);
-            }
-          }
-        }
-        setOwnProperty(out, escapedKey, next);
-      } else if (out !== null) {
-        setOwnProperty(out, key, orig);
-      }
+      setOwnProperty(out, escapedKey, encodeValue(record[key], ancestors));
     }
-    return out ?? record;
+    return out;
   } finally {
     ancestors.delete(objVal);
   }
@@ -1057,19 +1042,12 @@ function decodeValue(value: unknown): unknown {
     return value;
   }
   if (Array.isArray(value)) {
-    let out: unknown[] | null = null;
     const len = value.length;
+    const out = new Array<unknown>(len);
     for (let i = 0; i < len; i++) {
-      const orig = value[i];
-      const next = decodeValue(orig);
-      if (next !== orig) {
-        if (out === null) {
-          out = value.slice();
-        }
-        out[i] = next;
-      }
+      out[i] = decodeValue(value[i]);
     }
-    return out ?? value;
+    return out;
   }
   const obj = value as Record<string, unknown>;
   const keys = Object.keys(obj);
@@ -1080,29 +1058,14 @@ function decodeValue(value: unknown): unknown {
     }
   }
   // Plain keys starting with `$` were escaped with one more `$` (see escapeKey).
-  let out: Record<string, unknown> | null = null;
+  const out: Record<string, unknown> = {};
   for (let i = 0; i < keys.length; i++) {
     const key = keys[i];
     if (key === undefined) continue;
-    const orig = obj[key];
     const decodedKey = key.charCodeAt(0) === 36 ? key.slice(1) : key;
-    const next = decodeValue(orig);
-    if (decodedKey !== key || next !== orig) {
-      if (out === null) {
-        out = {};
-        for (let j = 0; j < i; j++) {
-          const prevKey = keys[j];
-          if (prevKey !== undefined) {
-            setOwnProperty(out, prevKey, obj[prevKey]);
-          }
-        }
-      }
-      setOwnProperty(out, decodedKey, next);
-    } else if (out !== null) {
-      setOwnProperty(out, key, orig);
-    }
+    setOwnProperty(out, decodedKey, decodeValue(obj[key]));
   }
-  return out ?? obj;
+  return out;
 }
 
 /**

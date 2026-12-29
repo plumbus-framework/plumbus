@@ -35,11 +35,9 @@ import {
   type ExecuteCapabilityOptions,
   type ExecutionFailure,
   type ExecutionResult,
-  type PrevalidatedExecutionState,
+  attachPrevalidatedInput,
   executeCapability,
-  readPrevalidatedExecution,
   recordAudit,
-  withPrevalidatedExecution,
 } from './capability-executor.js';
 
 /** Longest idempotency key accepted (characters). */
@@ -154,6 +152,126 @@ function transactionProblem(
 
 type PendingOutcome = Awaited<PendingIdempotentCall['result']>;
 
+type IsolateResult = { ok: true; value: unknown } | { ok: false };
+
+function setOwnDataProperty(target: Record<string, unknown>, key: string, value: unknown): void {
+  if (key === '__proto__') {
+    Object.defineProperty(target, key, {
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  } else {
+    target[key] = value;
+  }
+}
+
+/**
+ * Snapshot a validated input into a detached copy so in-process caller mutations of
+ * reference-preserving schemas (such as `z.custom` or `z.any().refine`) across an async
+ * `store.claim()` cannot alter the payload between hashing and handler execution.
+ * Returns `{ ok: false }` for values that cannot be safely detached without changing runtime
+ * semantics (custom class instances, functions, symbol keys, non-Buffer binary views, cycles);
+ * in those cases `executeCapability` re-validates `rawInput` right before running the handler.
+ */
+function tryIsolateValidatedInput(value: unknown, ancestors: Set<object>): IsolateResult {
+  if (value === null) return { ok: true, value: null };
+  const t = typeof value;
+  if (
+    t === 'string' ||
+    t === 'number' ||
+    t === 'boolean' ||
+    t === 'undefined' ||
+    t === 'bigint' ||
+    t === 'symbol'
+  ) {
+    return { ok: true, value };
+  }
+  if (t !== 'object') {
+    return { ok: false };
+  }
+  const obj = value as object;
+  if (ancestors.has(obj)) {
+    return { ok: false };
+  }
+  if (obj instanceof Date) {
+    return { ok: true, value: new Date(obj.getTime()) };
+  }
+  if (obj instanceof RegExp) {
+    return { ok: true, value: new RegExp(obj.source, obj.flags) };
+  }
+  if (obj instanceof URL) {
+    return { ok: true, value: new URL(obj.href) };
+  }
+  if (Buffer.isBuffer(obj)) {
+    return { ok: true, value: Buffer.from(obj) };
+  }
+  if (ArrayBuffer.isView(obj) || obj instanceof ArrayBuffer) {
+    return { ok: false };
+  }
+  if (typeof SharedArrayBuffer !== 'undefined' && obj instanceof SharedArrayBuffer) {
+    return { ok: false };
+  }
+
+  ancestors.add(obj);
+  try {
+    if (Array.isArray(obj)) {
+      const len = obj.length;
+      const copy = new Array<unknown>(len);
+      for (let i = 0; i < len; i++) {
+        if (i in obj) {
+          const item = tryIsolateValidatedInput(obj[i], ancestors);
+          if (!item.ok) return item;
+          copy[i] = item.value;
+        }
+      }
+      return { ok: true, value: Object.isFrozen(obj) ? Object.freeze(copy) : copy };
+    }
+    if (obj instanceof Map) {
+      const copy = new Map<unknown, unknown>();
+      for (const [k, v] of obj) {
+        const ik = tryIsolateValidatedInput(k, ancestors);
+        if (!ik.ok) return ik;
+        const iv = tryIsolateValidatedInput(v, ancestors);
+        if (!iv.ok) return iv;
+        copy.set(ik.value, iv.value);
+      }
+      return { ok: true, value: copy };
+    }
+    if (obj instanceof Set) {
+      const copy = new Set<unknown>();
+      for (const item of obj) {
+        const ii = tryIsolateValidatedInput(item, ancestors);
+        if (!ii.ok) return ii;
+        copy.add(ii.value);
+      }
+      return { ok: true, value: copy };
+    }
+    const proto = Object.getPrototypeOf(obj);
+    if (proto !== Object.prototype && proto !== null) {
+      return { ok: false };
+    }
+    if (Object.getOwnPropertySymbols(obj).length > 0) {
+      return { ok: false };
+    }
+    const record = obj as Record<string, unknown>;
+    const keys = Object.keys(record);
+    const copy: Record<string, unknown> =
+      proto === null ? (Object.create(null) as Record<string, unknown>) : {};
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      if (key === undefined) continue;
+      const iv = tryIsolateValidatedInput(record[key], ancestors);
+      if (!iv.ok) return iv;
+      setOwnDataProperty(copy, key, iv.value);
+    }
+    return { ok: true, value: Object.isFrozen(obj) ? Object.freeze(copy) : copy };
+  } finally {
+    ancestors.delete(obj);
+  }
+}
+
 /**
  * @internal Shared by {@link executeIdempotent} and nested `ctx.capabilities.invoke`.
  * `execute` runs the capability (with the context and options it is given) when the key is new.
@@ -183,26 +301,25 @@ export async function runIdempotent<T>(
   // Invalid input and denied access never touch the store; the executor reports (and audits)
   // them exactly as for a call without a key. A stored result is only replayed to a caller
   // that is still allowed to run the capability.
-  const prevalidated = readPrevalidatedExecution(options, capability, ctx.auth);
-
-  let parsedInput: unknown;
-  if (prevalidated?.hasInput) {
-    parsedInput = prevalidated.input;
-  } else {
-    const parsed = capability.input.safeParse(rawInput);
-    if (!parsed.success) {
-      const result = await execute(ctx);
-      return result.success ? { ...result, replayed: false } : result;
-    }
-    parsedInput = parsed.data;
+  const parsed = capability.input.safeParse(rawInput);
+  if (!parsed.success) {
+    const result = await execute(
+      ctx,
+      attachPrevalidatedInput({}, { status: 'invalid', capability, issues: parsed.error.issues }),
+    );
+    return result.success ? { ...result, replayed: false } : result;
   }
 
+  const isolated = tryIsolateValidatedInput(parsed.data, new Set());
+  const attachValidInput = <TOpts extends ExecuteCapabilityOptions>(opts: TOpts): TOpts =>
+    isolated.ok
+      ? attachPrevalidatedInput(opts, { status: 'valid', capability, input: isolated.value })
+      : opts;
+
   // The hash covers one parse of what the transport received, whatever `rawInput` is.
-  // Skip parsing `hashInput` separately when it is identical to `rawInput` or pre-validated.
+  // Skip parsing `hashInput` separately when it is identical to `rawInput`.
   let hashedData: unknown;
-  if (prevalidated?.hasHashData) {
-    hashedData = prevalidated.hashData;
-  } else if ('hashInput' in options && !Object.is(options.hashInput, rawInput)) {
+  if ('hashInput' in options && !Object.is(options.hashInput, rawInput)) {
     const hashed = capability.input.safeParse(options.hashInput);
     if (!hashed.success) {
       const result = await execute(ctx);
@@ -210,21 +327,13 @@ export async function runIdempotent<T>(
     }
     hashedData = hashed.data;
   } else {
-    hashedData = parsedInput;
+    hashedData = isolated.ok ? isolated.value : parsed.data;
   }
 
-  if (!prevalidated?.accessAllowed && !evaluateAccess(capability.access, ctx.auth).allowed) {
-    const result = await execute(ctx);
+  if (!evaluateAccess(capability.access, ctx.auth).allowed) {
+    const result = await execute(ctx, attachValidInput({}));
     return result.success ? { ...result, replayed: false } : result;
   }
-
-  const prevalidatedExecState: PrevalidatedExecutionState = {
-    capability,
-    auth: ctx.auth,
-    input: parsedInput,
-    hasInput: true,
-    accessAllowed: true,
-  };
 
   const principal: IdempotencyPrincipal = {
     userId: ctx.auth.userId,
@@ -240,7 +349,7 @@ export async function runIdempotent<T>(
         }),
       );
     }
-    const result = await execute(ctx, withPrevalidatedExecution({}, prevalidatedExecState));
+    const result = await execute(ctx, attachValidInput({}));
     return result.success ? { ...result, replayed: false } : result;
   }
 
@@ -390,6 +499,10 @@ export async function runIdempotent<T>(
   if (claim.status !== 'new') release({ status: 'released' });
 
   if (claim.status === 'replay') {
+    if (!evaluateAccess(capability.access, ctx.auth).allowed) {
+      const result = await execute(ctx, attachValidInput({}));
+      return result.success ? { ...result, replayed: false } : result;
+    }
     return replay(ctx, capability, canonicalName, claim.record);
   }
   if (claim.status === 'conflict') {
@@ -403,6 +516,10 @@ export async function runIdempotent<T>(
       return failure(
         isPlumbusError(err) ? err : new IdempotencyAbortedError({ capability: canonicalName }),
       );
+    }
+    if (!evaluateAccess(capability.access, ctx.auth).allowed) {
+      const result = await execute(ctx, attachValidInput({}));
+      return result.success ? { ...result, replayed: false } : result;
     }
     return replay(ctx, capability, canonicalName, record);
   }
@@ -458,10 +575,7 @@ export async function runIdempotent<T>(
 
   let result: CapabilityResult<T>;
   try {
-    result = await execute(
-      execCtx,
-      withPrevalidatedExecution({ beforeCommit: storeInTransaction }, prevalidatedExecState),
-    );
+    result = await execute(execCtx, attachValidInput({ beforeCommit: storeInTransaction }));
     // Inside its caller's transaction the call has no commit of its own.
     if (result.success && deferred !== undefined && sharedScope !== undefined) {
       try {

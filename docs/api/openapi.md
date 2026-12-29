@@ -129,6 +129,8 @@ Request and response schemas are produced via `zod-to-json-schema` with OpenAPI 
 
 Unlike Anthropic structured-output conversion, there are no artificial limits on schema depth for OpenAPI export.
 
+Static Zod schemas are cached per schema instance in a `WeakMap` and deep-cloned on return (preserving `Date` and `toJSON()` default values) so caller mutations cannot poison cached entries. Dynamic schemas (`ZodDefault`, `ZodLazy`, `ZodEffects`, `ZodCatch`, and accessor-backed `ZodObject` shapes) bypass the cache and convert fresh on every call.
+
 ---
 
 ## Security schemes

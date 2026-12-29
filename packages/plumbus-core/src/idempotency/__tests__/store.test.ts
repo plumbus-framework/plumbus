@@ -906,6 +906,94 @@ describe('streaming hashIdempotencyPayload parity & edge cases', () => {
     }
   });
 
+  it('matches canonical UTF-8 SHA-256 and fixed 0.8.12 golden vectors for non-ASCII Map, Set, and symbol keys', () => {
+    // Fixed golden hashes computed from sha256("plumbus.idempotency.payload.v2\0" + canonicalIdempotencyJson(v))
+    const goldenVectors: [string, unknown, string][] = [
+      [
+        'Set with accented é (U+00E9)',
+        new Set(['é']),
+        '09e08c1e95d766a5428e901c931daa38a369a490d283c387b9776bd6ec6c8969',
+      ],
+      [
+        'Set with accented ǩ (U+01E9 — low byte collides with é under & 0xff)',
+        new Set(['ǩ']),
+        '5f8f9656fdb8f2daf7ccb992f6f18acac17f6f156395f9847069481541d81170',
+      ],
+      [
+        'Set with U+0122 (low byte 0x22 matches ASCII quote)',
+        new Set(['\u0122']),
+        'ab5463f9137bad36f89d4aa83d9318b7be464f983bd183954f74a3d9d0d66530',
+      ],
+      [
+        'Set with literal double quote',
+        new Set(['"']),
+        '0cb53812a760dac2ec568ea88ade6febe88a0eaefb2a6b745bf28fb3555f6bf8',
+      ],
+      [
+        'Map with accented, CJK, and multi-codepoint emoji keys/values',
+        new Map([
+          ['café', '🚀'],
+          ['日本語', '👨‍👩‍👧‍👦'],
+        ]),
+        '2d9c7493b2fb1b1f5825324fc670371b9e0f9355a094e52f6d928f735b5727af',
+      ],
+      [
+        'Symbol-keyed property with accented & emoji description and value',
+        { [Symbol('clé-🔑')]: 'val-é-🎉' },
+        'a11c084d13cb797a53254918534b92b378962f9c8f553cd57b175887e34ea599',
+      ],
+    ];
+
+    for (const [label, value, expectedGolden] of goldenVectors) {
+      const expectedFromCanonical = createHash('sha256')
+        .update('plumbus.idempotency.payload.v2\0')
+        .update(canonicalIdempotencyJson(value), 'utf8')
+        .digest('hex');
+      expect(expectedFromCanonical, label).toBe(expectedGolden);
+      expect(hashIdempotencyPayload(value), label).toBe(expectedGolden);
+    }
+
+    // Distinctness checks for byte-truncation collision pairs
+    expect(hashIdempotencyPayload({ tags: new Set(['é']) })).not.toBe(
+      hashIdempotencyPayload({ tags: new Set(['ǩ']) }),
+    );
+    expect(hashIdempotencyPayload(new Map([['é', 1]]))).not.toBe(
+      hashIdempotencyPayload(new Map([['ǩ', 1]])),
+    );
+    expect(hashIdempotencyPayload({ [Symbol('é')]: 'é' })).not.toBe(
+      hashIdempotencyPayload({ [Symbol('ǩ')]: 'ǩ' }),
+    );
+    expect(hashIdempotencyPayload(new Set(['\u0122']))).not.toBe(
+      hashIdempotencyPayload(new Set(['"'])),
+    );
+
+    // Lone surrogates, astral pairs, and 64 KiB hash-buffer boundary crossings inside Map, Set, and symbol keys
+    const boundaryPrefix = 'x'.repeat(65_500);
+    const largeUnicode = 'éǩĢ🚀👨‍👩‍👧‍👦日本語𝄞\uD800\uDFFF'.repeat(3_500);
+    const complexUnicodePayloads: unknown[] = [
+      new Set(['é', 'ǩ', '\u0122', '🚀', '👨‍👩‍👧‍👦', '𝄞', '\uD800', '\uDFFF']),
+      new Map<unknown, unknown>([
+        ['k-\uD800', 'v-\uDFFF'],
+        ['emoji-🚀', 'astral-𝄞'],
+        [boundaryPrefix, 'éǩĢ🚀'],
+        ['large', largeUnicode],
+      ]),
+      {
+        pad: boundaryPrefix,
+        tags: new Set([`${'é'.repeat(20)}`, largeUnicode]),
+        [Symbol('sym-\uD800-🔑')]: largeUnicode,
+        [Symbol('sym-é- boundary')]: 'ǩ-🎉-\uDFFF',
+      },
+    ];
+    for (const payload of complexUnicodePayloads) {
+      const expected = createHash('sha256')
+        .update('plumbus.idempotency.payload.v2\0')
+        .update(canonicalIdempotencyJson(payload), 'utf8')
+        .digest('hex');
+      expect(hashIdempotencyPayload(payload)).toBe(expected);
+    }
+  });
+
   it('reports exact nested paths for circular references inside Map, Set, and symbol keys', () => {
     const map = new Map<unknown, unknown>();
     map.set('k', map);
@@ -939,10 +1027,28 @@ describe('streaming hashIdempotencyPayload parity & edge cases', () => {
     );
   });
 
-  it('copy-on-write codecs preserve plain values without cloning and still escape/decode nested special values', () => {
+  it('encodeIdempotencyResult and decodeIdempotencyResult always return detached, mutation-isolated clones', () => {
     const plain = { ok: true, items: [{ id: '1', count: 2 }] };
-    expect(encodeIdempotencyResult(plain)).toBe(plain);
-    expect(decodeIdempotencyResult(plain)).toBe(plain);
+    const encodedPlain = encodeIdempotencyResult(plain) as typeof plain;
+    expect(encodedPlain).toEqual(plain);
+    expect(encodedPlain).not.toBe(plain);
+    expect(encodedPlain.items).not.toBe(plain.items);
+    expect(encodedPlain.items[0]).not.toBe(plain.items[0]);
+
+    plain.ok = false;
+    const firstPlainItem = plain.items[0];
+    if (firstPlainItem) firstPlainItem.count = 999;
+    expect(encodedPlain).toEqual({ ok: true, items: [{ id: '1', count: 2 }] });
+
+    const decodedPlain = decodeIdempotencyResult(encodedPlain) as typeof plain;
+    expect(decodedPlain).toEqual(encodedPlain);
+    expect(decodedPlain).not.toBe(encodedPlain);
+    expect(decodedPlain.items).not.toBe(encodedPlain.items);
+    expect(decodedPlain.items[0]).not.toBe(encodedPlain.items[0]);
+
+    const firstEncodedItem = encodedPlain.items[0];
+    if (firstEncodedItem) firstEncodedItem.id = 'mutated';
+    expect(decodedPlain.items[0]?.id).toBe('1');
 
     const mixed = {
       plain: { a: 1 },
@@ -952,9 +1058,58 @@ describe('streaming hashIdempotencyPayload parity & edge cases', () => {
     };
     const encoded = encodeIdempotencyResult(mixed) as Record<string, unknown>;
     expect(encoded).not.toBe(mixed);
-    expect(encoded.plain).toBe(mixed.plain);
+    expect(encoded.plain).not.toBe(mixed.plain);
     expect(encoded.$$tag).toBe('literal');
+    mixed.plain.a = 42;
+    expect((encoded.plain as { a: number }).a).toBe(1);
     const decoded = decodeIdempotencyResult(JSON.parse(JSON.stringify(encoded))) as typeof mixed;
-    expect(decoded).toEqual(mixed);
+    expect(decoded).toEqual({
+      plain: { a: 1 },
+      when: new Date('2026-01-01T00:00:00.000Z'),
+      $tag: 'literal',
+      arr: [1, undefined, Number.NaN],
+    });
+  });
+
+  it('preserves baseline non-enumerable toJSON semantics in encodeIdempotencyResult', () => {
+    // Plain object with non-enumerable toJSON: ignored (does not call toJSON and does not leak it to JSON.stringify).
+    const plainWithToJson: Record<string, unknown> = { a: 1 };
+    Object.defineProperty(plainWithToJson, 'toJSON', {
+      value: () => ({ hijacked: true }),
+      enumerable: false,
+    });
+    const encodedPlain = encodeIdempotencyResult(plainWithToJson);
+    expect(encodedPlain).toEqual({ a: 1 });
+    expect(JSON.stringify(encodedPlain)).toBe('{"a":1}');
+
+    // Null-prototype object with non-enumerable toJSON: ignored the same way.
+    const nullProto = Object.assign(Object.create(null) as Record<string, unknown>, { a: 2 });
+    Object.defineProperty(nullProto, 'toJSON', {
+      value: () => ({ hijacked: true }),
+      enumerable: false,
+    });
+    const encodedNullProto = encodeIdempotencyResult(nullProto);
+    expect(encodedNullProto).toEqual({ a: 2 });
+    expect(JSON.stringify(encodedNullProto)).toBe('{"a":2}');
+
+    // Class instance with prototype (non-enumerable) toJSON: invokes toJSON().
+    class Amount {
+      constructor(readonly cents: number) {}
+      toJSON() {
+        return { cents: this.cents, currency: 'USD' };
+      }
+    }
+    expect(encodeIdempotencyResult(new Amount(500))).toEqual({ cents: 500, currency: 'USD' });
+
+    // Class instance with own non-enumerable toJSON: invokes toJSON().
+    class CustomBox {
+      constructor(readonly raw: string) {
+        Object.defineProperty(this, 'toJSON', {
+          value: () => ({ boxed: this.raw }),
+          enumerable: false,
+        });
+      }
+    }
+    expect(encodeIdempotencyResult(new CustomBox('ok'))).toEqual({ boxed: 'ok' });
   });
 });

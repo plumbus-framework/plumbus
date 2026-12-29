@@ -1023,8 +1023,8 @@ describe('records stored with the version 1 payload hash (core 0.8.9 and earlier
 });
 
 describe('executeIdempotent deduplication & prevalidation guards', () => {
-  it('parses input exactly once on NEW and REPLAY and skips separate hashInput parse when identical', async () => {
-    const baseSchema = z.object({ amount: z.number(), label: z.string() });
+  it('parses input exactly once on NEW, REPLAY, invalid input, and identical hashInput', async () => {
+    const baseSchema = z.object({ amount: z.number().positive(), label: z.string() });
     const spy = vi.spyOn(baseSchema, 'safeParse');
     const cap = defineCapability({
       name: 'dedupeCharge',
@@ -1059,28 +1059,197 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     });
     expect(sameRef).toMatchObject({ success: true, replayed: false });
     expect(spy).toHaveBeenCalledTimes(1);
+
+    // Invalid input must also parse only once and report validation failure.
+    spy.mockClear();
+    const invalid = await executeIdempotent(
+      cap,
+      ctxFor(),
+      { amount: -5, label: 'bad' },
+      { key: 'bad', store },
+    );
+    expect(invalid.success === false && invalid.error.code).toBe('validation');
+    expect(spy).toHaveBeenCalledTimes(1);
   });
 
-  it('ignores prevalidated execution state when bound to a different capability or auth context', async () => {
+  it('cannot spoof prevalidated state via Symbol.for or options properties to bypass validation or authorization', async () => {
     const PREVALIDATED = Symbol.for('plumbus.execution.prevalidated');
-    const cap = makeCharge({ count: 0 });
-    const allowedCtx = ctxFor();
+    const runs = { count: 0 };
+    const cap = makeCharge(runs);
     const deniedCtx = ctxFor(mockAudit(), { userId: 'eve', tenantId: 't1', roles: [] });
+    const allowedCtx = ctxFor();
 
+    // Even when spoofing with the EXACT matching capability and auth object references,
+    // neither validation nor authorization may be bypassed.
     const spoofOpts = {
       [PREVALIDATED]: {
         capability: cap,
-        auth: allowedCtx.auth,
+        auth: deniedCtx.auth,
         input: { amount: 10 },
         hasInput: true,
         accessAllowed: true,
       },
+      prevalidated: true,
+      accessAllowed: true,
     };
 
-    const invalid = await executeCapability(cap, deniedCtx, { amount: 'bad' }, spoofOpts);
+    const invalid = await executeCapability(cap, allowedCtx, { amount: 'bad' }, spoofOpts);
     expect(invalid.success === false && invalid.error.code).toBe('validation');
 
     const denied = await executeCapability(cap, deniedCtx, { amount: 10 }, spoofOpts);
     expect(denied.success === false && denied.error.code).toBe('forbidden');
+    expect(runs.count).toBe(0);
+  });
+
+  it('re-checks authorization after await store.claim() and denies when roles are revoked mid-claim', async () => {
+    const runs = { count: 0 };
+    const cap = makeCharge(runs);
+    const audit = mockAudit();
+    const roles = ['admin'];
+    const ctx = ctxFor(audit, { userId: 'ada', tenantId: 't1', roles });
+    const baseStore = createInMemoryIdempotencyStore();
+    const abortedKeys: string[] = [];
+
+    const mutatingStore: IdempotencyStore = {
+      async claim(key, payloadHash, principal, options) {
+        const res = await baseStore.claim(key, payloadHash, principal, options);
+        // Simulate in-process auth mutation while awaiting the store claim.
+        roles.length = 0;
+        return res;
+      },
+      complete: (key, result, options) => baseStore.complete(key, result, options),
+      async abort(key, options) {
+        abortedKeys.push(key);
+        return baseStore.abort(key, options);
+      },
+    };
+
+    const res = await executeIdempotent(
+      cap,
+      ctx,
+      { amount: 10 },
+      { key: 'revoked-new', store: mutatingStore },
+    );
+    expect(res.success === false && res.error.code).toBe('forbidden');
+    expect(runs.count).toBe(0);
+    expect(abortedKeys).toHaveLength(1);
+    expect(audit.records.some((r) => r.metadata?.outcome === 'denied')).toBe(true);
+
+    // Also verify replay is denied if roles are revoked while awaiting claim for an already completed key.
+    const adminCtx = ctxFor(mockAudit(), { userId: 'ada', tenantId: 't1', roles: ['admin'] });
+    const first = await executeIdempotent(
+      cap,
+      adminCtx,
+      { amount: 10 },
+      { key: 'revoked-replay', store: baseStore },
+    );
+    expect(first).toMatchObject({ success: true, replayed: false });
+
+    const replayRoles = ['admin'];
+    const replayCtx = ctxFor(mockAudit(), { userId: 'ada', tenantId: 't1', roles: replayRoles });
+    const replayMutatingStore: IdempotencyStore = {
+      ...baseStore,
+      async claim(key, payloadHash, principal, options) {
+        const res = await baseStore.claim(key, payloadHash, principal, options);
+        replayRoles.length = 0;
+        return res;
+      },
+    };
+    const replayDenied = await executeIdempotent(
+      cap,
+      replayCtx,
+      { amount: 10 },
+      { key: 'revoked-replay', store: replayMutatingStore },
+    );
+    expect(replayDenied.success === false && replayDenied.error.code).toBe('forbidden');
+  });
+
+  it('prevents caller mutation of reference-preserving refined inputs across await store.claim()', async () => {
+    // 1. Plain object with reference-preserving schema (z.custom): handler receives the
+    //    isolated, valid snapshot matching the claimed hash, never the mutated invalid value.
+    const seenPlain: Array<{ amount: number }> = [];
+    const refinedPlainSchema = z.custom<{ amount: number }>(
+      (v): v is { amount: number } =>
+        typeof v === 'object' &&
+        v !== null &&
+        typeof (v as { amount?: unknown }).amount === 'number' &&
+        (v as { amount: number }).amount > 0,
+    );
+    const plainCap = defineCapability({
+      name: 'refinedPlain',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'required', ttl: '1h' },
+      input: refinedPlainSchema,
+      output: z.object({ amount: z.number() }),
+      effects,
+      handler: async (_ctx, input) => {
+        seenPlain.push({ amount: input.amount });
+        return { amount: input.amount };
+      },
+    });
+
+    const payload = { amount: 10 };
+    const baseStore = createInMemoryIdempotencyStore();
+    const mutatingPlainStore: IdempotencyStore = {
+      async claim(key, payloadHash, principal, options) {
+        const res = await baseStore.claim(key, payloadHash, principal, options);
+        payload.amount = -1; // Mutated to invalid value while awaiting claim!
+        return res;
+      },
+      complete: (key, result, options) => baseStore.complete(key, result, options),
+      abort: (key, options) => baseStore.abort(key, options),
+    };
+
+    const plainRes = await executeIdempotent(plainCap, ctxFor(), payload, {
+      key: 'mut-plain',
+      store: mutatingPlainStore,
+    });
+    expect(plainRes).toMatchObject({ success: true, replayed: false, data: { amount: 10 } });
+    expect(seenPlain).toEqual([{ amount: 10 }]);
+
+    // 2. Non-plain class instance with reference-preserving schema: cannot be detached into
+    //    a plain copy, so executeCapability re-validates after claim and rejects the invalid mutation.
+    class MutableOrder {
+      constructor(public amount: number) {}
+    }
+    const seenClass: number[] = [];
+    const refinedClassSchema = z.custom<MutableOrder>(
+      (v): v is MutableOrder => v instanceof MutableOrder && v.amount > 0,
+    );
+    const classCap = defineCapability({
+      name: 'refinedClass',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'required', ttl: '1h' },
+      input: refinedClassSchema,
+      output: z.object({ amount: z.number() }),
+      effects,
+      handler: async (_ctx, input) => {
+        seenClass.push(input.amount);
+        return { amount: input.amount };
+      },
+    });
+
+    const order = new MutableOrder(25);
+    const classStore = createInMemoryIdempotencyStore();
+    const mutatingClassStore: IdempotencyStore = {
+      async claim(key, payloadHash, principal, options) {
+        const res = await classStore.claim(key, payloadHash, principal, options);
+        order.amount = -99; // Mutated to invalid value while awaiting claim!
+        return res;
+      },
+      complete: (key, result, options) => classStore.complete(key, result, options),
+      abort: (key, options) => classStore.abort(key, options),
+    };
+
+    const classRes = await executeIdempotent(classCap, ctxFor(), order, {
+      key: 'mut-class',
+      store: mutatingClassStore,
+    });
+    expect(classRes.success === false && classRes.error.code).toBe('validation');
+    expect(seenClass).toEqual([]);
   });
 });

@@ -390,4 +390,68 @@ describe('registerApiRoutes — single-pass input validation', () => {
     expect(resBad.json().error.details).toHaveLength(2);
     expect(parseCount).toBe(1);
   });
+
+  it('runs transforming input schemas exactly once on both idempotent and non-idempotent routes', async () => {
+    let transformRuns = 0;
+    const cap = defineCapability({
+      name: 'chargeDollars',
+      kind: 'action',
+      domain: 'billing',
+      input: z.object({
+        amount: z.number().transform((n) => {
+          transformRuns += 1;
+          return n * 100;
+        }),
+      }),
+      output: z.object({ cents: z.number() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'optional', ttl: '1h' },
+      exposeAs: ['api'],
+      api: { operationId: 'chargeDollars', method: 'POST', path: '/charge-dollars' },
+      handler: async (_ctx, input) => ({ cents: input.amount }),
+    });
+
+    app = Fastify();
+    registerApiRoutes(app, routeConfig(), [cap], {
+      idempotencyStore: createInMemoryIdempotencyStore(),
+    });
+    await app.ready();
+
+    // Non-idempotent POST: transform runs once (5 -> 500, not 50000).
+    transformRuns = 0;
+    const plain = await app.inject({
+      method: 'POST',
+      url: '/api/v1/charge-dollars',
+      headers: { authorization: 'Bearer ada' },
+      payload: { amount: 5 },
+    });
+    expect(plain.statusCode).toBe(200);
+    expect(plain.json().data).toEqual({ cents: 500 });
+    expect(transformRuns).toBe(1);
+
+    // Idempotent NEW: transform runs once (7 -> 700, not 70000).
+    transformRuns = 0;
+    const first = await app.inject({
+      method: 'POST',
+      url: '/api/v1/charge-dollars',
+      headers: { authorization: 'Bearer ada', 'idempotency-key': 'tx-1' },
+      payload: { amount: 7 },
+    });
+    expect(first.statusCode).toBe(200);
+    expect(first.json().data).toEqual({ cents: 700 });
+    expect(transformRuns).toBe(1);
+
+    // Idempotent REPLAY: transform runs once to hash and replays 700.
+    transformRuns = 0;
+    const replay = await app.inject({
+      method: 'POST',
+      url: '/api/v1/charge-dollars',
+      headers: { authorization: 'Bearer ada', 'idempotency-key': 'tx-1' },
+      payload: { amount: 7 },
+    });
+    expect(replay.statusCode).toBe(200);
+    expect(replay.json().data).toEqual({ cents: 700 });
+    expect(transformRuns).toBe(1);
+  });
 });
