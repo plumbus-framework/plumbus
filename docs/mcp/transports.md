@@ -164,7 +164,7 @@ A call to a tool the caller cannot see — its access policy denies the caller, 
 
 For standard `CapabilityRegistry` instances whose registered capabilities are deeply frozen (as returned by `defineCapability()`), `@plumbus/mcp` caches an internal registry snapshot holding canonical/alias tool indexes, static unique-name and idempotency-field validation state, and lazily compiled per-tool JSON Schema definitions. The snapshot is invalidated automatically whenever a new capability is registered on the registry.
 
-- **Lazy schema conversion after access filtering:** tool schemas are compiled only for capabilities that pass the caller's access policy and `isToolAvailable`, and each response receives a `structuredClone` copy so per-request serialization hooks cannot mutate shared cache state across callers.
+- **Lazy schema conversion after access filtering:** tool schemas are compiled only for capabilities that pass the caller's access policy and `isToolAvailable`, and each response receives a deep-cloned copy so per-request serialization hooks cannot mutate shared cache state across callers.
 - **Live store validation:** transactional idempotency store compatibility (`completeInTransaction`, non-in-memory store) is always rechecked live on server creation rather than cached by store reference.
 - **Custom or mutable registries:** subclassed registries, registries that override `get`/`getAll`/`register`, and registries holding unfrozen contracts bypass snapshot caching and resolve directly against `registry.get()` / `registry.getAll()` on every request.
 

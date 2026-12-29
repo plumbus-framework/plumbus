@@ -246,50 +246,42 @@ export function validateMcpRegistryForServer(
 }
 
 const MAX_FAST_CLONE_DEPTH = 32;
+const MAX_TO_JSON_DEPTH = 16;
+const NO_TO_JSON_RESULT = Symbol('noToJsonResult');
 
-/**
- * Fast pure-JS deep clone for JSON Schema trees inside {@link McpToolDefinition}.
- *
- * Avoids V8 `structuredClone` overhead while preserving complete mutation isolation for
- * nested schema objects and arrays. Non-JSON values (such as function or symbol properties
- * on a Zod `.default()` object) are gracefully omitted instead of throwing `DataCloneError`.
- * Falls back to cycle tracking only beyond `MAX_FAST_CLONE_DEPTH` so typical schema trees
- * pay zero `WeakMap` allocation overhead.
- */
-function cloneSchemaValue(value: unknown, depth = 0, seen?: WeakMap<object, unknown>): unknown {
-  if (value === null || typeof value !== 'object') return value;
-
-  if (seen !== undefined) {
-    const existing = seen.get(value);
-    if (existing !== undefined) return existing;
-  }
-  const activeSeen =
-    seen ?? (depth >= MAX_FAST_CLONE_DEPTH ? new WeakMap<object, unknown>() : undefined);
-
-  if (Array.isArray(value)) {
-    const len = value.length;
-    const out = new Array<unknown>(len);
-    if (activeSeen !== undefined) activeSeen.set(value, out);
-    for (let i = 0; i < len; i++) {
-      const el = value[i];
-      if (el !== null && typeof el === 'object') {
-        out[i] = cloneSchemaValue(el, depth + 1, activeSeen);
-      } else if (typeof el === 'function' || typeof el === 'symbol') {
-        out[i] = null;
-      } else {
-        out[i] = el;
-      }
+function tryInvokeToJson(
+  value: object,
+  depth: number,
+  activeSeen: WeakMap<object, unknown> | undefined,
+  resolvingToJson: Set<object> | undefined,
+): unknown {
+  if (resolvingToJson !== undefined) {
+    if (resolvingToJson.has(value) || resolvingToJson.size >= MAX_TO_JSON_DEPTH) {
+      return NO_TO_JSON_RESULT;
     }
-    return out;
   }
-
-  const proto = Object.getPrototypeOf(value);
-  if (proto !== Object.prototype && proto !== null) {
-    if (value instanceof Date) return new Date(value.getTime());
-    if (value instanceof RegExp) return new RegExp(value.source, value.flags);
-    return value;
+  const activeResolving = resolvingToJson ?? new Set<object>();
+  activeResolving.add(value);
+  try {
+    const resolved = (value as { toJSON: (key: string) => unknown }).toJSON('');
+    if (resolved === value) return NO_TO_JSON_RESULT;
+    if (typeof resolved === 'function' || typeof resolved === 'symbol') {
+      return undefined;
+    }
+    return cloneSchemaValue(resolved, depth + 1, activeSeen, activeResolving, true);
+  } catch {
+    return NO_TO_JSON_RESULT;
+  } finally {
+    activeResolving.delete(value);
   }
+}
 
+function clonePlainObjectProperties(
+  value: object,
+  depth: number,
+  activeSeen: WeakMap<object, unknown> | undefined,
+  resolvingToJson: Set<object> | undefined,
+): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   if (activeSeen !== undefined) activeSeen.set(value, out);
   const record = value as Record<string, unknown>;
@@ -299,8 +291,9 @@ function cloneSchemaValue(value: unknown, depth = 0, seen?: WeakMap<object, unkn
     if (typeof prop === 'function' || typeof prop === 'symbol') continue;
     const cloned =
       prop !== null && typeof prop === 'object'
-        ? cloneSchemaValue(prop, depth + 1, activeSeen)
+        ? cloneSchemaValue(prop, depth + 1, activeSeen, resolvingToJson)
         : prop;
+    if (cloned === undefined && prop !== undefined) continue;
     if (key === '__proto__') {
       Object.defineProperty(out, key, {
         value: cloned,
@@ -315,11 +308,120 @@ function cloneSchemaValue(value: unknown, depth = 0, seen?: WeakMap<object, unkn
   return out;
 }
 
+function cloneNonPlainFallback(
+  value: object,
+  depth: number,
+  activeSeen: WeakMap<object, unknown> | undefined,
+  resolvingToJson: Set<object> | undefined,
+): unknown {
+  try {
+    return structuredClone(value);
+  } catch {
+    try {
+      return JSON.parse(JSON.stringify(value));
+    } catch {
+      return clonePlainObjectProperties(value, depth, activeSeen, resolvingToJson);
+    }
+  }
+}
+
 /**
- * Return an isolated, JSON-safe clone of a {@link McpToolDefinition}.
+ * Fast-path pure-JS JSON-safe deep cloner for JSON Schema trees inside
+ * {@link McpToolDefinition}, with targeted fallbacks for exceptional non-plain objects.
+ *
+ * Plain objects and arrays are cloned directly in pure JS with zero `WeakMap`/`Set`
+ * allocation below `MAX_FAST_CLONE_DEPTH`. Callable `toJSON()` hooks on both plain
+ * objects and class instances are materialized and deep-cloned (preserving JSON
+ * serialization semantics while guarding against self-returning, cyclic, or throwing
+ * `toJSON()` calls). Non-JSON function/symbol properties are omitted instead of throwing
+ * `DataCloneError`. Built-in exotic objects (`Date`, `RegExp`, `Map`, `Set`, buffers,
+ * typed arrays, `Error`, boxed primitives) use targeted cloning (`structuredClone` with
+ * JSON and own-property fallbacks), and arbitrary class instances have their own
+ * enumerable properties recursively cloned so no object reference is ever shared across
+ * callers.
+ */
+function cloneSchemaValue(
+  value: unknown,
+  depth = 0,
+  seen?: WeakMap<object, unknown>,
+  resolvingToJson?: Set<object>,
+  skipToJson = false,
+): unknown {
+  if (value === null || typeof value !== 'object') return value;
+
+  if (seen !== undefined) {
+    const existing = seen.get(value);
+    if (existing !== undefined) return existing;
+  }
+  const activeSeen =
+    seen ?? (depth >= MAX_FAST_CLONE_DEPTH ? new WeakMap<object, unknown>() : undefined);
+
+  if (Array.isArray(value)) {
+    if (!skipToJson && typeof (value as { toJSON?: unknown }).toJSON === 'function') {
+      const materialized = tryInvokeToJson(value, depth, activeSeen, resolvingToJson);
+      if (materialized !== NO_TO_JSON_RESULT) return materialized;
+    }
+    const len = value.length;
+    const out = new Array<unknown>(len);
+    if (activeSeen !== undefined) activeSeen.set(value, out);
+    for (let i = 0; i < len; i++) {
+      const el = value[i];
+      if (el !== null && typeof el === 'object') {
+        const cloned = cloneSchemaValue(el, depth + 1, activeSeen, resolvingToJson);
+        out[i] = cloned === undefined ? null : cloned;
+      } else if (typeof el === 'function' || typeof el === 'symbol') {
+        out[i] = null;
+      } else {
+        out[i] = el;
+      }
+    }
+    return out;
+  }
+
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) {
+    if (value instanceof Date && value.toJSON === Date.prototype.toJSON) {
+      return new Date(value.getTime());
+    }
+    if (value instanceof RegExp && (value as { toJSON?: unknown }).toJSON === undefined) {
+      return new RegExp(value.source, value.flags);
+    }
+    if (!skipToJson && typeof (value as { toJSON?: unknown }).toJSON === 'function') {
+      const materialized = tryInvokeToJson(value, depth, activeSeen, resolvingToJson);
+      if (materialized !== NO_TO_JSON_RESULT) return materialized;
+    }
+    if (
+      value instanceof Map ||
+      value instanceof Set ||
+      value instanceof ArrayBuffer ||
+      ArrayBuffer.isView(value) ||
+      value instanceof Error ||
+      value instanceof String ||
+      value instanceof Number ||
+      value instanceof Boolean
+    ) {
+      return cloneNonPlainFallback(value, depth, activeSeen, resolvingToJson);
+    }
+    return clonePlainObjectProperties(value, depth, activeSeen, resolvingToJson);
+  }
+
+  if (!skipToJson) {
+    const toJson = (value as { toJSON?: unknown }).toJSON;
+    if (toJson !== undefined && typeof toJson === 'function') {
+      const materialized = tryInvokeToJson(value, depth, activeSeen, resolvingToJson);
+      if (materialized !== NO_TO_JSON_RESULT) return materialized;
+    }
+  }
+
+  return clonePlainObjectProperties(value, depth, activeSeen, resolvingToJson);
+}
+
+/**
+ * Return an isolated, JSON-safe deep clone of a {@link McpToolDefinition}.
  * Shallow-copies top-level metadata, `annotations`, and `agentTags`, and deep-clones
- * `inputSchema` / `outputSchema` in pure JS without `structuredClone` overhead or
- * `DataCloneError` on non-cloneable Zod `.default()` properties.
+ * `inputSchema` / `outputSchema` via the fast-path pure-JS cloner with targeted
+ * exceptional-object fallbacks (avoiding `DataCloneError` on non-cloneable Zod
+ * `.default()` properties).
  */
 export function cloneToolDefinition(def: McpToolDefinition): McpToolDefinition {
   const cloned: McpToolDefinition = {

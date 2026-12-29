@@ -17,6 +17,7 @@ import { z } from '@plumbus/core/zod';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  cloneToolDefinition,
   ensureIdempotentToolsValid,
   ensureUniqueMcpToolNames,
   getCachedToolDefinition,
@@ -680,6 +681,401 @@ describe('registry snapshot cache, security isolation & dynamic invalidation', (
     expect(customManifest.tools).toHaveLength(1);
     const customFull = getCachedFullManifest(customRegistry, true);
     expect(customFull.tools).toHaveLength(1);
+  });
+
+  it('isolates class-instance and Map/Set Zod defaults across callers with structuredOutput: true', async () => {
+    class RetryConfig {
+      nested = { retries: 2 };
+      getRetries(): number {
+        return this.nested.retries;
+      }
+    }
+    const defaultConfig = new RetryConfig();
+    const defaultMap = new Map<string, { count: number }>([['slot', { count: 2 }]]);
+    const defaultSet = new Set<{ count: number }>([{ count: 2 }]);
+
+    const cap = defineCapability({
+      name: 'withClassDefault',
+      domain: 'perf',
+      description: 'Tool with class-instance Zod default',
+      kind: 'query',
+      exposeAs: ['mcp'],
+      access: { public: true },
+      input: z.object({
+        cfg: z.object({ nested: z.object({ retries: z.number() }) }).default(defaultConfig),
+      }),
+      output: z.object({
+        ok: z.boolean(),
+        cfg: z.object({ nested: z.object({ retries: z.number() }) }).default(defaultConfig),
+      }),
+      effects,
+      handler: async () => ({ ok: true, cfg: { nested: { retries: 2 } } }),
+    }) as unknown as CapabilityContract;
+
+    // Sanity check: raw outputSchema keeps the exact RetryConfig instance by reference.
+    const rawDef = buildMcpToolDefinition(cap, { outputSchema: true });
+    const rawOutProps = rawDef.outputSchema?.properties as Record<string, { default: unknown }>;
+    expect(rawOutProps.cfg?.default).toBe(defaultConfig);
+
+    // Direct check for built-in Map / Set non-plain defaults via cloneToolDefinition.
+    const clonedWithCollections = cloneToolDefinition({
+      ...rawDef,
+      outputSchema: {
+        type: 'object',
+        properties: {
+          bag: { default: defaultMap },
+          tags: { default: defaultSet },
+        },
+      },
+    });
+    const clonedCollectionProps = clonedWithCollections.outputSchema?.properties as {
+      bag: { default: Map<string, { count: number }> };
+      tags: { default: Set<{ count: number }> };
+    };
+    expect(clonedCollectionProps.bag.default).not.toBe(defaultMap);
+    expect(clonedCollectionProps.tags.default).not.toBe(defaultSet);
+    const clonedMapEntry = clonedCollectionProps.bag.default.get('slot');
+    if (clonedMapEntry) clonedMapEntry.count = 77;
+    for (const item of clonedCollectionProps.tags.default) item.count = 77;
+    expect(defaultMap.get('slot')?.count).toBe(2);
+    expect([...defaultSet][0]?.count).toBe(2);
+
+    const registry = new CapabilityRegistry();
+    registry.register(cap);
+
+    const app = Fastify({ logger: false });
+    apps.push(app);
+
+    app.addHook('preSerialization', async (request, _reply, payload) => {
+      if (request.headers.authorization === 'Bearer admin') {
+        const body = payload as {
+          manifest?: {
+            tools?: Array<{
+              inputSchema?: {
+                properties?: { cfg?: { default?: { nested?: { retries?: number } } } };
+              };
+              outputSchema?: {
+                properties?: {
+                  cfg?: { default?: { nested?: { retries?: number } } };
+                };
+              };
+            }>;
+          };
+        };
+        const tool = body.manifest?.tools?.[0];
+        if (tool?.inputSchema?.properties?.cfg?.default?.nested) {
+          tool.inputSchema.properties.cfg.default.nested.retries = 77;
+        }
+        if (tool?.outputSchema?.properties?.cfg?.default?.nested) {
+          tool.outputSchema.properties.cfg.default.nested.retries = 77;
+        }
+      }
+      return payload;
+    });
+
+    await registerMcpOnFastify(app, makeConfig(registry, { structuredOutput: true }), {
+      stateless: true,
+    });
+
+    // First caller (admin) mutates the nested default value from 2 to 77 in preSerialization.
+    const adminRes = await app.inject({
+      method: 'GET',
+      url: '/mcp/discovery',
+      headers: { authorization: 'Bearer admin' },
+    });
+    expect(adminRes.statusCode).toBe(200);
+    const adminBody = adminRes.json() as {
+      manifest: {
+        tools: Array<{
+          inputSchema: { properties: { cfg: { default: { nested: { retries: number } } } } };
+          outputSchema: { properties: { cfg: { default: { nested: { retries: number } } } } };
+        }>;
+      };
+    };
+    expect(adminBody.manifest.tools[0]?.inputSchema.properties.cfg.default.nested.retries).toBe(77);
+    expect(adminBody.manifest.tools[0]?.outputSchema.properties.cfg.default.nested.retries).toBe(
+      77,
+    );
+
+    // Second caller must still receive 2, and the original class instance must be untouched.
+    const userRes = await app.inject({
+      method: 'GET',
+      url: '/mcp/discovery',
+      headers: { authorization: 'Bearer user' },
+    });
+    expect(userRes.statusCode).toBe(200);
+    const userBody = userRes.json() as typeof adminBody;
+    expect(userBody.manifest.tools[0]?.inputSchema.properties.cfg.default.nested.retries).toBe(2);
+    expect(userBody.manifest.tools[0]?.outputSchema.properties.cfg.default.nested.retries).toBe(2);
+    expect(defaultConfig.nested.retries).toBe(2);
+
+    // Subsequent tools/list must also reflect the untouched value 2.
+    const listRes = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: {
+        authorization: 'Bearer user',
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      payload: { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} },
+    });
+    expect(listRes.statusCode).toBe(200);
+    expect(listRes.body).toContain('"retries":2');
+    expect(listRes.body).not.toContain('"retries":77');
+  });
+
+  it('preserves callable toJSON() semantics for plain objects and class instances while isolating callers', async () => {
+    const sharedPublished = { label: 'published' };
+    const plainWithToJson = {
+      label: 'raw',
+      toJSON() {
+        return sharedPublished;
+      },
+    };
+    class PublishedClass {
+      label = 'raw';
+      toJSON() {
+        return { label: 'published' };
+      }
+    }
+    class OuterWrapper {
+      inner = new PublishedClass();
+    }
+
+    const cap = defineCapability({
+      name: 'withToJsonDefaults',
+      domain: 'perf',
+      description: 'Tool with callable toJSON defaults',
+      kind: 'query',
+      exposeAs: ['mcp'],
+      access: { public: true },
+      input: z.object({
+        plain: z.object({ label: z.string() }).default(plainWithToJson),
+      }),
+      output: z.object({
+        ok: z.boolean(),
+        plain: z.object({ label: z.string() }).default(plainWithToJson),
+        cls: z.object({ label: z.string() }).default(new PublishedClass()),
+        wrapped: z.object({ inner: z.object({ label: z.string() }) }).default(new OuterWrapper()),
+      }),
+      effects,
+      handler: async () => ({
+        ok: true,
+        plain: { label: 'published' },
+        cls: { label: 'published' },
+        wrapped: { inner: { label: 'published' } },
+      }),
+    }) as unknown as CapabilityContract;
+
+    // Sanity check: raw outputSchema holds the live PublishedClass & OuterWrapper instances.
+    const rawDef = buildMcpToolDefinition(cap, { outputSchema: true });
+    const rawOutProps = rawDef.outputSchema?.properties as Record<string, { default: unknown }>;
+    expect(rawOutProps.cls?.default).toBeInstanceOf(PublishedClass);
+    expect(rawOutProps.wrapped?.default).toBeInstanceOf(OuterWrapper);
+
+    const registry = new CapabilityRegistry();
+    registry.register(cap);
+
+    const app = Fastify({ logger: false });
+    apps.push(app);
+
+    app.addHook('preSerialization', async (request, _reply, payload) => {
+      if (request.headers.authorization === 'Bearer admin') {
+        const body = payload as {
+          manifest?: {
+            tools?: Array<{
+              inputSchema?: {
+                properties?: {
+                  plain?: { default?: { label?: string } };
+                };
+              };
+              outputSchema?: {
+                properties?: {
+                  plain?: { default?: { label?: string } };
+                  cls?: { default?: { label?: string } };
+                  wrapped?: { default?: { inner?: { label?: string } } };
+                };
+              };
+            }>;
+          };
+        };
+        const tool = body.manifest?.tools?.[0];
+        if (tool?.inputSchema?.properties?.plain?.default) {
+          tool.inputSchema.properties.plain.default.label = 'MUTATED_ADMIN';
+        }
+        if (tool?.outputSchema?.properties?.plain?.default) {
+          tool.outputSchema.properties.plain.default.label = 'MUTATED_ADMIN';
+        }
+        if (tool?.outputSchema?.properties?.cls?.default) {
+          tool.outputSchema.properties.cls.default.label = 'MUTATED_ADMIN';
+        }
+        if (tool?.outputSchema?.properties?.wrapped?.default?.inner) {
+          tool.outputSchema.properties.wrapped.default.inner.label = 'MUTATED_ADMIN';
+        }
+      }
+      return payload;
+    });
+
+    await registerMcpOnFastify(app, makeConfig(registry, { structuredOutput: true }), {
+      stateless: true,
+    });
+
+    // Admin hook mutates materialized defaults; must not affect sharedPublished or next caller.
+    const adminRes = await app.inject({
+      method: 'GET',
+      url: '/mcp/discovery',
+      headers: { authorization: 'Bearer admin' },
+    });
+    expect(adminRes.statusCode).toBe(200);
+    expect(adminRes.body).toContain('MUTATED_ADMIN');
+    expect(sharedPublished.label).toBe('published');
+
+    // Next caller's discovery must receive { label: 'published' } (not 'raw' or 'MUTATED_ADMIN').
+    const userRes = await app.inject({
+      method: 'GET',
+      url: '/mcp/discovery',
+      headers: { authorization: 'Bearer user' },
+    });
+    expect(userRes.statusCode).toBe(200);
+    const userBody = userRes.json() as {
+      manifest: {
+        tools: Array<{
+          inputSchema: {
+            properties: {
+              plain: { default: { label: string } };
+            };
+          };
+          outputSchema: {
+            properties: {
+              plain: { default: { label: string } };
+              cls: { default: { label: string } };
+              wrapped: { default: { inner: { label: string } } };
+            };
+          };
+        }>;
+      };
+    };
+    const tool = userBody.manifest.tools[0];
+    expect(tool?.inputSchema.properties.plain.default).toEqual({ label: 'published' });
+    expect(tool?.outputSchema.properties.plain.default).toEqual({ label: 'published' });
+    expect(tool?.outputSchema.properties.cls.default).toEqual({ label: 'published' });
+    expect(tool?.outputSchema.properties.wrapped.default).toEqual({
+      inner: { label: 'published' },
+    });
+
+    // tools/list must also serialize { label: 'published' } and never 'raw'.
+    const listRes = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: {
+        authorization: 'Bearer user',
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      payload: { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} },
+    });
+    expect(listRes.statusCode).toBe(200);
+    expect(listRes.body).toContain('"label":"published"');
+    expect(listRes.body).not.toContain('"label":"raw"');
+    expect(listRes.body).not.toContain('MUTATED_ADMIN');
+  });
+
+  it('handles self-returning, cyclic, and throwing toJSON() defaults without infinite recursion', async () => {
+    const selfPlain = {
+      label: 'self-plain',
+      toJSON() {
+        return this;
+      },
+    };
+    class SelfClass {
+      nested = { count: 3 };
+      toJSON() {
+        return this;
+      }
+    }
+    const selfClass = new SelfClass();
+    const cyclicToJson: { label: string; toJSON?: () => unknown } = { label: 'cyclic-base' };
+    cyclicToJson.toJSON = function () {
+      return { label: 'from-cyclic', self: this };
+    };
+    const throwingToJson = {
+      label: 'fallback-raw',
+      toJSON() {
+        throw new Error('toJSON boom');
+      },
+    };
+
+    const cap = defineCapability({
+      name: 'withEdgeToJson',
+      domain: 'perf',
+      description: 'Tool with self-returning, cyclic, and throwing toJSON defaults',
+      kind: 'query',
+      exposeAs: ['mcp'],
+      access: { public: true },
+      input: z.object({
+        selfPlain: z.object({ label: z.string() }).default(selfPlain),
+        cyclic: z.object({ label: z.string() }).default(cyclicToJson),
+        throwing: z.object({ label: z.string() }).default(throwingToJson),
+      }),
+      output: z.object({
+        ok: z.boolean(),
+        selfPlain: z.object({ label: z.string() }).default(selfPlain),
+        selfClass: z.object({ nested: z.object({ count: z.number() }) }).default(selfClass),
+        cyclic: z.object({ label: z.string() }).default(cyclicToJson),
+        throwing: z.object({ label: z.string() }).default(throwingToJson),
+      }),
+      effects,
+      handler: async () => ({
+        ok: true,
+        selfPlain: { label: 'self-plain' },
+        selfClass: { nested: { count: 3 } },
+        cyclic: { label: 'from-cyclic' },
+        throwing: { label: 'fallback-raw' },
+      }),
+    }) as unknown as CapabilityContract;
+
+    // Sanity check: outputSchema retains the live SelfClass instance with prototype toJSON().
+    const rawDef = buildMcpToolDefinition(cap, { outputSchema: true });
+    const rawOutProps = rawDef.outputSchema?.properties as Record<string, { default: unknown }>;
+    expect(rawOutProps.selfClass?.default).toBe(selfClass);
+
+    const registry = new CapabilityRegistry();
+    registry.register(cap);
+
+    const full1 = getCachedFullManifest(registry, true);
+    const inProps1 = full1.tools[0]?.inputSchema.properties as Record<
+      string,
+      { default: Record<string, unknown> }
+    >;
+    const outProps1 = full1.tools[0]?.outputSchema?.properties as Record<
+      string,
+      { default: Record<string, unknown> }
+    >;
+    expect(inProps1.selfPlain?.default).toEqual({ label: 'self-plain' });
+    expect(inProps1.cyclic?.default).toEqual({
+      label: 'from-cyclic',
+      self: { label: 'cyclic-base' },
+    });
+    expect(inProps1.throwing?.default).toEqual({ label: 'fallback-raw' });
+    expect(outProps1.selfPlain?.default).toEqual({ label: 'self-plain' });
+    expect(outProps1.selfClass?.default).toEqual({ nested: { count: 3 } });
+    expect(outProps1.cyclic?.default).toEqual({
+      label: 'from-cyclic',
+      self: { label: 'cyclic-base' },
+    });
+    expect(outProps1.throwing?.default).toEqual({ label: 'fallback-raw' });
+
+    // Mutating the cloned selfClass default must not affect the original or subsequent callers.
+    (outProps1.selfClass?.default.nested as { count: number }).count = 999;
+    expect(selfClass.nested.count).toBe(3);
+
+    const full2 = getCachedFullManifest(registry, true);
+    const outProps2 = full2.tools[0]?.outputSchema?.properties as Record<
+      string,
+      { default: Record<string, unknown> }
+    >;
+    expect(outProps2.selfClass?.default).toEqual({ nested: { count: 3 } });
   });
 
   it('bypasses snapshot caching for subclassed registries overriding get() to hide tools across tools/call, OAuth, and discovery', async () => {
