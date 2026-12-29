@@ -1,3 +1,4 @@
+import { types as nodeTypes } from 'node:util';
 import type { z } from 'zod';
 import { ignoreOverride, parseDef, zodToJsonSchema } from 'zod-to-json-schema';
 
@@ -427,6 +428,11 @@ function cloneJsonSchemaInternal(
   ancestors: Set<object>,
   allowToJson: boolean,
 ): unknown {
+  if (typeof value === 'function') {
+    // Functions returned by an outer `toJSON()` are omitted by `JSON.stringify` (never invoking
+    // any `toJSON` property attached to the function itself).
+    return allowToJson ? value : undefined;
+  }
   if (value === null || typeof value !== 'object') {
     return value;
   }
@@ -470,14 +476,14 @@ function cloneJsonSchemaInternal(
       }
     }
   }
-  // Match ECMA-262 SerializeJSONProperty for boxed primitives and their subclasses.
-  if (value instanceof String) {
+  // Match ECMA-262 SerializeJSONProperty for boxed primitives and their subclasses (including cross-realm).
+  if (value instanceof String || nodeTypes.isStringObject(value)) {
     return String(value);
   }
-  if (value instanceof Number) {
+  if (value instanceof Number || nodeTypes.isNumberObject(value)) {
     return Number(value);
   }
-  if (value instanceof Boolean) {
+  if (value instanceof Boolean || nodeTypes.isBooleanObject(value)) {
     return Boolean.prototype.valueOf.call(value);
   }
   ancestors.add(value);

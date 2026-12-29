@@ -2946,6 +2946,145 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       data: { success: true, data: { tag: 'cross-realm-ok' } },
     });
 
+    // R19 #1: Sibling getter mutating an ordinary element of a custom-map array after v2 reads it
+    // must NOT replay a mismatched v1 record.
+    class LiveReadMapArray extends Array<number> {
+      override map<U>(cb: (v: number, i: number, a: number[]) => U): U[] {
+        return super.map(cb);
+      }
+    }
+    const mutatedArr = new LiveReadMapArray(1, 2);
+    const siblingMutInput = {
+      a: mutatedArr,
+      get b() {
+        mutatedArr[0] = 2;
+        return 0;
+      },
+    };
+    await seedRecord(
+      'r19-sibling-mut-custom-map',
+      legacyIdempotencyPayloadHash({ a: [2, 2], b: 0 }),
+      { tag: 'wrong-sibling-mut' },
+    );
+    const siblingMutRes = await executeIdempotent(getterLegacyCap, ctx, siblingMutInput, {
+      key: 'r19-sibling-mut-custom-map',
+      store: r10Store,
+    });
+    expect(siblingMutRes.success === false && siblingMutRes.error.code).toBe(
+      'idempotency_conflict',
+    );
+
+    // R19 #2 / Opus R19 #1 & #2: Large binary view in Map/Set property and 64x repeated [Map]
+    // defer eager v1, while a 10 KiB Map still replays v1.
+    let mapSetV1Probes = 0;
+    const makeMapSetSentinel = () =>
+      Object.assign(new Date(1000), {
+        toISOString() {
+          mapSetV1Probes += 1;
+          return '1970-01-01T00:00:01.000Z';
+        },
+      });
+    const bigMapRes = await executeIdempotent(
+      getterLegacyCap,
+      ctx,
+      {
+        meta: new TagMeta('map-1m'),
+        sentinel: makeMapSetSentinel(),
+        data: new Map([['k', new Uint8Array(64 * 1024)]]),
+      },
+      { key: 'r19-map-64k', store: r10Store },
+    );
+    expect(bigMapRes.success).toBe(true);
+    expect(mapSetV1Probes).toBe(0);
+
+    const bigSetRes = await executeIdempotent(
+      getterLegacyCap,
+      ctx,
+      {
+        meta: new TagMeta('set-1m'),
+        sentinel: makeMapSetSentinel(),
+        data: new Set([new Uint8Array(64 * 1024)]),
+      },
+      { key: 'r19-set-64k', store: r10Store },
+    );
+    expect(bigSetRes.success).toBe(true);
+    expect(mapSetV1Probes).toBe(0);
+
+    const nestedMap8k = [new Map([['k', new Uint8Array(8_192)]])];
+    const repeatedMapRes = await executeIdempotent(
+      getterLegacyCap,
+      ctx,
+      {
+        meta: new TagMeta('rep-map'),
+        sentinel: makeMapSetSentinel(),
+        chunks: Array.from({ length: 64 }, () => nestedMap8k),
+      },
+      { key: 'r19-rep-map-64x', store: r10Store },
+    );
+    expect(repeatedMapRes.success).toBe(true);
+    expect(mapSetV1Probes).toBe(0);
+
+    const tenKibMapInput = {
+      data: new Map([['k', new Uint8Array(10_240)]]),
+      tag: new Number(2),
+    };
+    await seedRecord('r19-10k-map', legacyIdempotencyPayloadHash(tenKibMapInput), {
+      tag: 'replayed-10k-map',
+    });
+    const tenKibMapRes = await executeIdempotent(getterLegacyCap, ctx, tenKibMapInput, {
+      key: 'r19-10k-map',
+      store: r10Store,
+    });
+    expect(tenKibMapRes).toMatchObject({
+      success: true,
+      replayed: true,
+      data: { success: true, data: { tag: 'replayed-10k-map' } },
+    });
+
+    // R19 #3: Class instance with enumerable 10 KiB binary property named `toJSON` or `constructor`
+    // is not double-counted and still replays v1 cleanly.
+    class BinaryMetaHolder {
+      toJSON: Uint8Array;
+      constructor(buf: Uint8Array) {
+        this.toJSON = buf;
+      }
+    }
+    const metaToJsonHolder = new BinaryMetaHolder(new Uint8Array(10_240));
+    await seedRecord('r19-tojson-bin-10k', legacyIdempotencyPayloadHash(metaToJsonHolder), {
+      tag: 'tojson-10k-ok',
+    });
+    const metaToJsonRes = await executeIdempotent(getterLegacyCap, ctx, metaToJsonHolder, {
+      key: 'r19-tojson-bin-10k',
+      store: r10Store,
+    });
+    expect(metaToJsonRes).toMatchObject({
+      success: true,
+      replayed: true,
+      data: { success: true, data: { tag: 'tojson-10k-ok' } },
+    });
+
+    // R19 #4: Key `4294967295` (2^32 - 1) is outside JS array-index range and must not block replay.
+    const maxKeyArr = new LiveReadMapArray(5, 6);
+    Object.defineProperty(maxKeyArr, '4294967295', {
+      enumerable: false,
+      configurable: true,
+      get() {
+        return 'not-an-index';
+      },
+    });
+    await seedRecord('r19-max-uint32-key', legacyIdempotencyPayloadHash(maxKeyArr), {
+      tag: 'max-key-ok',
+    });
+    const maxKeyRes = await executeIdempotent(getterLegacyCap, ctx, maxKeyArr, {
+      key: 'r19-max-uint32-key',
+      store: r10Store,
+    });
+    expect(maxKeyRes).toMatchObject({
+      success: true,
+      replayed: true,
+      data: { success: true, data: { tag: 'max-key-ok' } },
+    });
+
     // 11c: Cumulative >16 KiB views, TypedArray subclass (+ clean sibling), and Buffer with own
     //      `parent` (+ clean sibling) skip eager v1 / full own-property enumeration on fresh v2 calls.
     class CustomUint8 extends Uint8Array {}

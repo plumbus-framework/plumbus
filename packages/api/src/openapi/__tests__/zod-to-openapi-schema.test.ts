@@ -1,3 +1,4 @@
+import { runInNewContext } from 'node:vm';
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { buildRequestBodySchema } from '../schema-params.js';
@@ -565,5 +566,19 @@ describe('zodToOpenApiSchema', () => {
     const pEntry1 = getCachedOpenApiEntry(promiseSchema);
     const pEntry2 = getCachedOpenApiEntry(promiseSchema);
     expect(pEntry2).toBe(pEntry1);
+
+    // R19 #5: Outer `toJSON()` returning a function with its own `toJSON()` is omitted like JSON.stringify,
+    // and cross-realm boxed numbers serialize to their numeric value.
+    const fnWithToJson = Object.assign(() => {}, { toJSON: () => 'leaked-fn-tojson' });
+    const crossRealmBoxedNum = runInNewContext('new Number(42)');
+    const r19ApiSchema = z.object({
+      fnRet: z.any().default({ toJSON: () => fnWithToJson }),
+      xrNum: z.any().default(crossRealmBoxedNum),
+    });
+    const r19ApiBody = JSON.parse(JSON.stringify(buildRequestBodySchema(r19ApiSchema, '/r19-api')));
+    const r19ApiDirect = JSON.parse(JSON.stringify(zodToOpenApiSchema(r19ApiSchema)));
+    expect(r19ApiBody.properties.fnRet.default).toBeUndefined();
+    expect(r19ApiBody.properties.xrNum.default).toBe(42);
+    expect(r19ApiBody.properties).toEqual(r19ApiDirect.properties);
   });
 });
