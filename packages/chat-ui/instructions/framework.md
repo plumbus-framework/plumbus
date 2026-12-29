@@ -34,7 +34,7 @@ useChat({ chatName, sessionId, audience, locale, persistence?, turnUrl?, confirm
                                                   // → { messages, committedMessages, streamingMessage, status, notices, pendingConfirmation, lastConfirmResult, send, confirm, decline, cancel }
 
 ChatPanel                                          // pre-wired: messages + notices + input + confirmation dialog
-ChatMessages                                       // message list with cited sources; accepts optional `streamingMessage` for O(1) streaming updates and stable DOM identity
+ChatMessages                                       // message list with cited sources; accepts optional `streamingMessage` so committed history renders in a memoized sibling list for O(1) streaming updates
 ChatInput                                          // just the textarea + send button
 ConfirmationDialog                                 // renders pendingConfirmation; onConfirm / onReject callbacks + optional `busy` to disable both buttons in flight
 SourceCitation                                     // single cited-source pill

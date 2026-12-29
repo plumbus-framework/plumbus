@@ -10,12 +10,12 @@ import { readChatStream } from '../client/event-stream.js';
 import {
   applyChatEventsToStreamState,
   buildTurnRequestBody,
-  commitStreamingMessage,
-  initialChatStreamState,
-  pushUserMessageToStreamState,
   type ChatStreamState,
   type ChatUiMessage,
   type ChatUiPendingConfirmation,
+  commitStreamingMessage,
+  initialChatStreamState,
+  pushUserMessageToStreamState,
 } from './useChat-helpers.js';
 
 export type { ChatUiMessage } from './useChat-helpers.js';
@@ -86,11 +86,12 @@ function scheduleFrame(cb: () => void): () => void {
       cb();
     };
 
-    rafId = requestAnimationFrame(() => {
+    const id = requestAnimationFrame(() => {
       rafId = null;
       run();
     });
     if (!settled) {
+      rafId = id;
       timeoutId = setTimeout(() => {
         timeoutId = null;
         run();
@@ -151,12 +152,13 @@ export function useChat(args: {
   const activeAbortRef = useRef<AbortController | null>(null);
   const activeStreamFlushRef = useRef<(() => void) | null>(null);
   const activeRequestSessionIdRef = useRef<string | null>(null);
-  const stateSessionIdRef = useRef<string>(sessionId);
+  const stateSessionIdRef = useRef<string | undefined>(sessionId === '' ? undefined : sessionId);
   const prevSessionIdRef = useRef(sessionId);
   const pendingTimersRef = useRef<Set<() => void>>(new Set());
   const unmountedRef = useRef(false);
   const sessionGenRef = useRef(0);
   const requestGenRef = useRef(0);
+  const confirmGenRef = useRef(0);
 
   const updateState = useCallback(
     (updater: ChatStreamState | ((prev: ChatStreamState) => ChatStreamState)): ChatStreamState => {
@@ -184,6 +186,7 @@ export function useChat(args: {
     return () => {
       unmountedRef.current = true;
       requestGenRef.current += 1;
+      confirmGenRef.current += 1;
       sessionGenRef.current += 1;
       activeStreamFlushRef.current = null;
       activeRequestSessionIdRef.current = null;
@@ -192,6 +195,16 @@ export function useChat(args: {
       activeAbortRef.current = null;
     };
   }, [cancelAllPendingTimers]);
+
+  // Synchronously derive empty state on the very first render where the
+  // sessionId prop switches away from the session owning current state, so
+  // React never commits even a single frame showing the previous session's
+  // messages, notices, or pending confirmation before the cleanup effect runs.
+  const isSessionSwitchRender =
+    prevSessionIdRef.current !== sessionId &&
+    activeRequestSessionIdRef.current !== sessionId &&
+    stateSessionIdRef.current !== undefined &&
+    stateSessionIdRef.current !== sessionId;
 
   // When the sessionId prop changes to a different session, reset all
   // session-scoped state, invalidate outstanding turn/confirm generations, and
@@ -207,12 +220,13 @@ export function useChat(args: {
       activeRequestSessionIdRef.current === sessionId ||
       stateSessionIdRef.current === sessionId
     ) {
-      stateSessionIdRef.current = sessionId;
+      stateSessionIdRef.current = sessionId === '' ? undefined : sessionId;
       return;
     }
 
-    stateSessionIdRef.current = sessionId;
+    stateSessionIdRef.current = sessionId === '' ? undefined : sessionId;
     sessionGenRef.current += 1;
+    confirmGenRef.current += 1;
     requestGenRef.current += 1;
     activeStreamFlushRef.current = null;
     activeRequestSessionIdRef.current = null;
@@ -226,19 +240,37 @@ export function useChat(args: {
     (
       effectiveSessionId: string,
     ): { controller: AbortController; requestGen: number; sessionGen: number } => {
-      // Flush any already-received deltas before advancing requestGen and
-      // aborting so partial streamed text is preserved.
-      activeStreamFlushRef.current?.();
-      activeStreamFlushRef.current = null;
+      const isCrossSession =
+        stateSessionIdRef.current !== undefined &&
+        effectiveSessionId !== undefined &&
+        effectiveSessionId !== stateSessionIdRef.current;
+
+      if (isCrossSession) {
+        // Switching sessions via send(text, { sessionId: other }) must wipe
+        // prior session state and invalidate prior turn/confirm generations
+        // BEFORE send() snapshots clientHistory.
+        activeStreamFlushRef.current = null;
+        sessionGenRef.current += 1;
+        confirmGenRef.current += 1;
+        cancelAllPendingTimers();
+        activeAbortRef.current?.abort();
+        updateState(initialChatStreamState);
+      } else {
+        // Flush any already-received deltas before advancing requestGen and
+        // aborting so partial streamed text in the same session is preserved.
+        activeStreamFlushRef.current?.();
+        activeStreamFlushRef.current = null;
+        activeAbortRef.current?.abort();
+      }
+
       const requestGen = ++requestGenRef.current;
-      activeAbortRef.current?.abort();
       const controller = new AbortController();
       activeAbortRef.current = controller;
       activeRequestSessionIdRef.current = effectiveSessionId;
       stateSessionIdRef.current = effectiveSessionId;
       return { controller, requestGen, sessionGen: sessionGenRef.current };
     },
-    [],
+    [cancelAllPendingTimers, updateState],
   );
 
   const consumeEventStream = useCallback(
@@ -246,20 +278,16 @@ export function useChat(args: {
       res: Response,
       options: {
         controller?: AbortController;
-        requestGen: number;
-        sessionGen: number;
+        isStale: () => boolean;
         registerFlush: boolean;
+        canRegisterFlush?: () => boolean;
+        applyEvents?: (events: readonly ChatEvent[]) => void;
       },
     ): Promise<{ sawTerminalEvent: boolean }> => {
-      const { controller, requestGen, sessionGen, registerFlush } = options;
+      const { controller, isStale, registerFlush, canRegisterFlush, applyEvents } = options;
       let queued: ChatEvent[] = [];
       let cancelScheduledFlush: (() => void) | null = null;
       let sawTerminalEvent = false;
-
-      const isStale = () =>
-        unmountedRef.current ||
-        sessionGen !== sessionGenRef.current ||
-        requestGen !== requestGenRef.current;
 
       const clearScheduled = () => {
         if (cancelScheduledFlush) {
@@ -278,7 +306,11 @@ export function useChat(args: {
         }
         const batch = queued;
         queued = [];
-        updateState((prev) => applyChatEventsToStreamState(prev, batch));
+        if (applyEvents) {
+          applyEvents(batch);
+        } else {
+          updateState((prev) => applyChatEventsToStreamState(prev, batch));
+        }
       };
 
       const onAbort = () => {
@@ -289,7 +321,13 @@ export function useChat(args: {
       controller?.signal.addEventListener('abort', onAbort, { once: true });
 
       const flushNow = () => flush(true);
-      if (registerFlush && !isStale() && (!controller || activeAbortRef.current === controller)) {
+      if (
+        registerFlush &&
+        !isStale() &&
+        (canRegisterFlush
+          ? canRegisterFlush()
+          : !controller || activeAbortRef.current === controller)
+      ) {
         activeStreamFlushRef.current = flushNow;
       }
 
@@ -305,15 +343,22 @@ export function useChat(args: {
           if (IMMEDIATE_FLUSH_EVENT_TYPES.has(evt.type)) {
             flush();
           } else if (!cancelScheduledFlush) {
-            const cancelFn = scheduleFrame(() => {
-              if (cancelScheduledFlush === cancelFn) {
+            let fired = false;
+            let cancelFn: (() => void) | undefined;
+            cancelFn = scheduleFrame(() => {
+              fired = true;
+              if (cancelFn && cancelScheduledFlush === cancelFn) {
                 cancelScheduledFlush = null;
               }
-              pendingTimersRef.current.delete(cancelFn);
+              if (cancelFn) {
+                pendingTimersRef.current.delete(cancelFn);
+              }
               flush();
             });
-            cancelScheduledFlush = cancelFn;
-            pendingTimersRef.current.add(cancelFn);
+            if (!fired) {
+              cancelScheduledFlush = cancelFn;
+              pendingTimersRef.current.add(cancelFn);
+            }
           }
         }
       } finally {
@@ -399,8 +444,7 @@ export function useChat(args: {
 
         const { sawTerminalEvent } = await consumeEventStream(res, {
           controller,
-          requestGen,
-          sessionGen,
+          isStale,
           registerFlush: true,
         });
         if (!controller.signal.aborted && !isStale() && !sawTerminalEvent) {
@@ -441,14 +485,29 @@ export function useChat(args: {
 
       // Flush any buffered deltas from a still-open turn stream before advancing
       // requestGen so a superseded turn's EOF cannot overwrite this confirmation.
+      // Confirmations are gated by their own confirmGenRef (not requestGenRef)
+      // so cancel() or a follow-up send() in the same session never discards
+      // the server's confirmation outcome.
       activeStreamFlushRef.current?.();
       activeStreamFlushRef.current = null;
       const sessionGen = sessionGenRef.current;
-      const requestGen = ++requestGenRef.current;
+      const confirmGen = ++confirmGenRef.current;
+      const confirmRequestGen = ++requestGenRef.current;
       const isStale = () =>
         unmountedRef.current ||
         sessionGen !== sessionGenRef.current ||
-        requestGen !== requestGenRef.current;
+        confirmGen !== confirmGenRef.current;
+      const hasNewerActiveTurn = () =>
+        activeAbortRef.current !== null && requestGenRef.current !== confirmRequestGen;
+      const applyConfirmEvents = (events: readonly ChatEvent[]) => {
+        updateState((prev) => {
+          const next = applyChatEventsToStreamState(prev, events);
+          if (hasNewerActiveTurn() && next.status !== prev.status) {
+            return { ...next, status: prev.status };
+          }
+          return next;
+        });
+      };
 
       // Do not tie confirm/reject fetch to activeAbortRef so unmounting,
       // calling cancel(), or switching sessions never aborts a confirmed server
@@ -475,10 +534,17 @@ export function useChat(args: {
         if (!res.ok) {
           await res.body?.cancel?.().catch(() => {});
           if (!isStale()) {
-            updateState((prev) => ({
-              ...commitStreamingMessage(prev, 'error'),
-              pendingConfirmation: null,
-            }));
+            updateState((prev) => {
+              if (hasNewerActiveTurn()) {
+                return prev.pendingConfirmation === null
+                  ? prev
+                  : { ...prev, pendingConfirmation: null };
+              }
+              return {
+                ...commitStreamingMessage(prev, 'error'),
+                pendingConfirmation: null,
+              };
+            });
           }
           return;
         }
@@ -487,21 +553,24 @@ export function useChat(args: {
         if (contentType.startsWith('application/json')) {
           const payload = (await res.json()) as { events: ChatEvent[] };
           if (isStale()) return;
-          updateState((prev) => applyChatEventsToStreamState(prev, payload.events));
+          applyConfirmEvents(payload.events);
           return;
         }
 
         const { sawTerminalEvent } = await consumeEventStream(res, {
-          requestGen,
-          sessionGen,
+          isStale,
           registerFlush: true,
+          canRegisterFlush: () => requestGenRef.current === confirmRequestGen,
+          applyEvents: applyConfirmEvents,
         });
-        if (!isStale() && !sawTerminalEvent) {
+        if (!isStale() && !sawTerminalEvent && !hasNewerActiveTurn()) {
           updateState((prev) => commitStreamingMessage(prev, 'error'));
         }
       } catch (err) {
         if (isStale()) return;
-        updateState((prev) => commitStreamingMessage(prev, 'error'));
+        if (!hasNewerActiveTurn()) {
+          updateState((prev) => commitStreamingMessage(prev, 'error'));
+        }
         throw err;
       }
     },
@@ -538,7 +607,8 @@ export function useChat(args: {
     updateState((prev) => commitStreamingMessage(prev, 'idle'));
   }, [updateState]);
 
-  const { committedMessages, streamingMessage } = state;
+  const visibleState = isSessionSwitchRender ? initialChatStreamState : state;
+  const { committedMessages, streamingMessage } = visibleState;
 
   return {
     get messages(): ChatUiMessage[] {
@@ -546,10 +616,10 @@ export function useChat(args: {
     },
     committedMessages,
     streamingMessage,
-    status: state.status,
-    notices: state.notices,
-    pendingConfirmation: state.pendingConfirmation,
-    lastConfirmResult: state.lastConfirmResult,
+    status: visibleState.status,
+    notices: visibleState.notices,
+    pendingConfirmation: visibleState.pendingConfirmation,
+    lastConfirmResult: visibleState.lastConfirmResult,
     send,
     confirm,
     decline,

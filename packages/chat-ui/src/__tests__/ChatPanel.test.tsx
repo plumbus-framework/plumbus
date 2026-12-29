@@ -1416,9 +1416,56 @@ describe('ChatPanel & streaming performance / edge cases', () => {
     });
   });
 
-  it('preserves assistant DOM node identity when a streaming message commits on turn.completed', async () => {
-    const sse = createControlledSseStream();
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(sse.response));
+  it('keeps CommittedMessageList memoized with O(1) children during streaming regardless of history length', async () => {
+    // Directly verify ChatMessages returns a constant 2-child tuple
+    // [CommittedMessageList, streamingItem] independent of history length (2 vs 100).
+    const renderChatMessagesFn = (
+      ChatMessages as unknown as {
+        type: (props: {
+          messages: Array<{ role: 'user' | 'assistant'; content: string }>;
+          streamingMessage?: { role: 'user' | 'assistant'; content: string } | null;
+        }) => { props: { children: unknown[] } };
+      }
+    ).type;
+
+    const smallHistory = [
+      { role: 'user' as const, content: 'u0' },
+      { role: 'assistant' as const, content: 'a0' },
+    ];
+    const largeHistory = Array.from({ length: 100 }, (_, i) => ({
+      role: (i % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+      content: `msg-${i}`,
+    }));
+    const liveBubble = { role: 'assistant' as const, content: 'streaming...' };
+
+    const smallTree = renderChatMessagesFn({
+      messages: smallHistory,
+      streamingMessage: liveBubble,
+    });
+    const largeTree = renderChatMessagesFn({
+      messages: largeHistory,
+      streamingMessage: liveBubble,
+    });
+
+    expect(Array.isArray(smallTree.props.children)).toBe(true);
+    expect(Array.isArray(largeTree.props.children)).toBe(true);
+    expect(smallTree.props.children).toHaveLength(2);
+    expect(largeTree.props.children).toHaveLength(2);
+
+    // Mount ChatMessages with a 100-message committed history where reading any
+    // committed message's `content` increments a counter. Across 20 streaming
+    // frames, CommittedMessageList must bail out completely (0 committed reads).
+    let committedContentReads = 0;
+    const trackedCommitted = Array.from({ length: 100 }, (_, i) => {
+      const text = `committed-${i}`;
+      return {
+        role: (i % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+        get content() {
+          committedContentReads++;
+          return text;
+        },
+      };
+    });
 
     container = document.createElement('div');
     document.body.appendChild(container);
@@ -1426,56 +1473,506 @@ describe('ChatPanel & streaming performance / edge cases', () => {
 
     await act(async () => {
       root?.render(
-        createElement(ChatPanel, {
-          chatName: 'help',
-          audience: 'user',
-          locale: 'en',
-          sessionId: 'sess-dom-identity',
+        createElement(ChatMessages, {
+          messages: trackedCommitted,
+          streamingMessage: null,
         }),
       );
     });
 
-    const form = container.querySelector('form') as HTMLFormElement;
-    const textarea = container.querySelector('textarea') as HTMLTextAreaElement;
+    expect(committedContentReads).toBe(100);
+    const firstCommittedNode = container.querySelector('[data-role="user"]');
+    expect(firstCommittedNode).not.toBeNull();
+
+    // Stream 20 token frames with the same committedMessages array reference.
+    for (let frame = 1; frame <= 20; frame++) {
+      await act(async () => {
+        root?.render(
+          createElement(ChatMessages, {
+            messages: trackedCommitted,
+            streamingMessage: { role: 'assistant', content: `stream-frame-${frame}` },
+          }),
+        );
+      });
+    }
+
+    // CommittedMessageList did NOT re-render during any of the 20 streaming frames!
+    expect(committedContentReads).toBe(100);
+    expect(container.querySelector('[data-role="user"]')).toBe(firstCommittedNode);
+    expect(container.querySelectorAll('[data-role]')).toHaveLength(101);
+    expect(container.querySelectorAll('[data-role]')[100]?.textContent).toBe('stream-frame-20');
+
+    // On turn.completed, the final bubble commits into committedMessages.
+    const nextCommitted = [
+      ...trackedCommitted,
+      { role: 'assistant' as const, content: 'stream-frame-20 final' },
+    ];
+    await act(async () => {
+      root?.render(
+        createElement(ChatMessages, {
+          messages: nextCommitted,
+          streamingMessage: null,
+        }),
+      );
+    });
+
+    expect(container.querySelectorAll('[data-role]')).toHaveLength(101);
+    expect(container.querySelectorAll('[data-role]')[100]?.textContent).toBe(
+      'stream-frame-20 final',
+    );
+  });
+
+  it('retains confirmation resolution and reply when cancel() is called while /confirm is in-flight', async () => {
+    const sseTurn = createControlledSseStream();
+    let resolveConfirm: ((res: Response) => void) | undefined;
+    const confirmResponsePromise = new Promise<Response>((resolve) => {
+      resolveConfirm = resolve;
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(sseTurn.response).mockReturnValueOnce(confirmResponsePromise),
+    );
+
+    let chat: ReturnType<typeof useChat> | undefined;
+    function Host() {
+      chat = useChat({
+        chatName: 'help',
+        sessionId: 'sess-confirm-cancel',
+        audience: 'user',
+        locale: 'en',
+      });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
 
     await act(async () => {
-      textarea.value = 'keep my DOM node';
-      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      root?.render(createElement(Host));
+    });
+
+    await act(async () => {
+      const p = chat?.send('run action');
+      await Promise.resolve();
+      sseTurn.push({
+        type: 'confirmation_required',
+        actionId: 'act-cancel',
+        capabilityName: 'doThing',
+        confirmationMessage: 'Approve?',
+        expiresAt: '2099-01-01T00:00:00Z',
+        inputSchemaHash: 'hash-cancel',
+      });
+      sseTurn.close();
+      await p;
+    });
+
+    expect(chat?.pendingConfirmation?.actionId).toBe('act-cancel');
+
+    // Start confirm(), then immediately call cancel() before the server replies.
+    let confirmPromise: Promise<void> | undefined;
+    await act(async () => {
+      confirmPromise = chat?.confirm('act-cancel');
+      await Promise.resolve();
+      chat?.cancel();
+    });
+
+    // Server still executed the action and replies with confirmation.resolved + text.
+    const sseConfirm = createControlledSseStream();
+    sseConfirm.push({
+      type: 'confirmation.resolved',
+      actionId: 'act-cancel',
+      decision: 'confirm',
+      pendingStatus: 'confirmed',
+      executionStatus: 'succeeded',
+    });
+    sseConfirm.push({ type: 'message.delta', text: 'Action completed cleanly.' });
+    sseConfirm.push({
+      type: 'turn.completed',
+      turnId: 't-confirm-cancel',
+      usage: { tokensIn: 1, tokensOut: 3 },
+      cost: 0,
+    });
+    sseConfirm.close();
+
+    await act(async () => {
+      resolveConfirm?.(sseConfirm.response);
+      await confirmPromise;
+    });
+
+    expect(chat?.pendingConfirmation).toBeNull();
+    expect(chat?.lastConfirmResult).toEqual({
+      actionId: 'act-cancel',
+      decision: 'confirm',
+      pendingStatus: 'confirmed',
+      executionStatus: 'succeeded',
+    });
+    expect(chat?.messages.some((m) => m.content.includes('Action completed cleanly.'))).toBe(true);
+    expect(chat?.status).toBe('idle');
+  });
+
+  it('retains confirmation resolution when send() is called in the same session while /confirm is in-flight', async () => {
+    const sseTurn1 = createControlledSseStream();
+    let resolveConfirm: ((res: Response) => void) | undefined;
+    const confirmResponsePromise = new Promise<Response>((resolve) => {
+      resolveConfirm = resolve;
+    });
+    const sseTurn2 = createControlledSseStream();
+
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(sseTurn1.response)
+        .mockReturnValueOnce(confirmResponsePromise)
+        .mockResolvedValueOnce(sseTurn2.response),
+    );
+
+    let chat: ReturnType<typeof useChat> | undefined;
+    function Host() {
+      chat = useChat({
+        chatName: 'help',
+        sessionId: 'sess-confirm-send',
+        audience: 'user',
+        locale: 'en',
+      });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(createElement(Host));
+    });
+
+    await act(async () => {
+      const p = chat?.send('delete record');
+      await Promise.resolve();
+      sseTurn1.push({
+        type: 'confirmation_required',
+        actionId: 'act-send',
+        capabilityName: 'deleteRecord',
+        confirmationMessage: 'Delete?',
+        expiresAt: '2099-01-01T00:00:00Z',
+        inputSchemaHash: 'hash-send',
+      });
+      sseTurn1.close();
+      await p;
+    });
+
+    expect(chat?.pendingConfirmation?.actionId).toBe('act-send');
+
+    // Start confirm(), then fire a follow-up send() in the same session before /confirm replies.
+    let confirmPromise: Promise<void> | undefined;
+    let send2Promise: Promise<void> | undefined;
+    await act(async () => {
+      confirmPromise = chat?.confirm('act-send');
+      await Promise.resolve();
+      send2Promise = chat?.send('follow up question');
+      await Promise.resolve();
+    });
+
+    expect(chat?.status).toBe('streaming');
+
+    // /confirm replies while send2 is still in-flight.
+    const sseConfirm = createControlledSseStream();
+    sseConfirm.push({
+      type: 'confirmation.resolved',
+      actionId: 'act-send',
+      decision: 'confirm',
+      pendingStatus: 'confirmed',
+      executionStatus: 'succeeded',
+    });
+    sseConfirm.push({ type: 'message.delta', text: 'Deleted.' });
+    sseConfirm.push({
+      type: 'turn.completed',
+      turnId: 't-confirm-send',
+      usage: { tokensIn: 1, tokensOut: 1 },
+      cost: 0,
+    });
+    sseConfirm.close();
+
+    await act(async () => {
+      resolveConfirm?.(sseConfirm.response);
+      await confirmPromise;
+    });
+
+    // Confirmation resolved and cleared pendingConfirmation while follow-up send() stays streaming.
+    expect(chat?.pendingConfirmation).toBeNull();
+    expect(chat?.lastConfirmResult).toEqual({
+      actionId: 'act-send',
+      decision: 'confirm',
+      pendingStatus: 'confirmed',
+      executionStatus: 'succeeded',
+    });
+    expect(chat?.status).toBe('streaming');
+
+    // Follow-up send() completes cleanly.
+    await act(async () => {
+      sseTurn2.push({ type: 'message.delta', text: 'Follow up answer.' });
+      sseTurn2.push({
+        type: 'turn.completed',
+        turnId: 't-send-2',
+        usage: { tokensIn: 1, tokensOut: 2 },
+        cost: 0,
+      });
+      sseTurn2.close();
+      await send2Promise;
+    });
+
+    expect(chat?.status).toBe('idle');
+    expect(chat?.pendingConfirmation).toBeNull();
+    expect(chat?.lastConfirmResult?.actionId).toBe('act-send');
+    expect(chat?.messages.some((m) => m.content.includes('Follow up answer.'))).toBe(true);
+  });
+
+  it('resets session state and excludes Session A from clientHistory when send() targets a different sessionId', async () => {
+    const sseA = createControlledSseStream();
+    const sseB = createControlledSseStream();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(sseA.response)
+      .mockResolvedValueOnce(sseB.response);
+    vi.stubGlobal('fetch', fetchMock);
+
+    let chat: ReturnType<typeof useChat> | undefined;
+    function Host() {
+      chat = useChat({
+        chatName: 'help',
+        sessionId: 'sess-A',
+        audience: 'user',
+        locale: 'en',
+        persistence: 'client',
+      });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(createElement(Host));
+    });
+
+    // Complete a turn in Session A with notices and pending confirmation.
+    await act(async () => {
+      const pA = chat?.send('secret message in A');
+      await Promise.resolve();
+      sseA.push({ type: 'notice', code: 'chat.info', message: 'Notice from A' });
+      sseA.push({ type: 'message.delta', text: 'Secret reply in A' });
+      sseA.push({
+        type: 'confirmation_required',
+        actionId: 'act-cross-A',
+        capabilityName: 'capA',
+        confirmationMessage: 'Confirm A?',
+        expiresAt: '2099-01-01T00:00:00Z',
+        inputSchemaHash: 'hash-cross-A',
+      });
+      sseA.close();
+      await pA;
+    });
+
+    expect(chat?.messages).toHaveLength(2);
+    expect(chat?.notices).toHaveLength(1);
+    expect(chat?.pendingConfirmation?.actionId).toBe('act-cross-A');
+
+    // Call send('hi B', { sessionId: 'B' }) directly without first changing sessionId prop.
+    await act(async () => {
+      const pB = chat?.send('hi B', { sessionId: 'B' });
+      await Promise.resolve();
+      sseB.push({ type: 'message.delta', text: 'Reply for B' });
+      sseB.push({
+        type: 'turn.completed',
+        turnId: 't-cross-B',
+        usage: { tokensIn: 1, tokensOut: 2 },
+        cost: 0,
+      });
+      sseB.close();
+      await pB;
+    });
+
+    // POST body for Session B MUST contain ZERO messages from Session A!
+    const bodyB = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body));
+    expect(bodyB.sessionId).toBe('B');
+    expect(bodyB.clientHistory).toEqual([{ role: 'user', content: 'hi B' }]);
+
+    // Session A's messages, notices, and confirmation MUST be completely cleared!
+    expect(chat?.notices).toEqual([]);
+    expect(chat?.pendingConfirmation).toBeNull();
+    expect(chat?.messages).toEqual([
+      { role: 'user', content: 'hi B' },
+      { role: 'assistant', content: 'Reply for B', inScope: undefined, refusalReason: null },
+    ]);
+  });
+
+  it('never exposes Session A text even on the very first committed render when sessionId prop switches from A to B', async () => {
+    const sseA = createControlledSseStream();
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(sseA.response));
+
+    let chat: ReturnType<typeof useChat> | undefined;
+    const committedTextsBySession: Array<{ sessionId: string; domText: string }> = [];
+    const renderSnapshotsBySession: Array<{ sessionId: string; contents: string[] }> = [];
+
+    function Host({ sessionId }: { sessionId: string }) {
+      chat = useChat({
+        chatName: 'help',
+        sessionId,
+        audience: 'user',
+        locale: 'en',
+      });
+      renderSnapshotsBySession.push({
+        sessionId,
+        contents: chat.messages.map((m) => m.content),
+      });
+      return createElement(ChatMessages, {
+        messages: chat.committedMessages,
+        streamingMessage: chat.streamingMessage,
+      });
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(
+        createElement(
+          Profiler,
+          {
+            id: 'session-switch-profiler',
+            onRender: () => {
+              committedTextsBySession.push({
+                sessionId: 'sess-A',
+                domText: container?.textContent ?? '',
+              });
+            },
+          },
+          createElement(Host, { sessionId: 'sess-A' }),
+        ),
+      );
+    });
+
+    await act(async () => {
+      const p = chat?.send('TOP-SECRET-SESSION-A');
+      await Promise.resolve();
+      sseA.push({ type: 'message.delta', text: 'CONFIDENTIAL-REPLY-A' });
+      sseA.push({
+        type: 'turn.completed',
+        turnId: 't-secret-A',
+        usage: { tokensIn: 1, tokensOut: 1 },
+        cost: 0,
+      });
+      sseA.close();
+      await p;
+    });
+
+    expect(container.textContent).toContain('TOP-SECRET-SESSION-A');
+    expect(container.textContent).toContain('CONFIDENTIAL-REPLY-A');
+
+    // Clear recorded snapshots right before switching sessionId prop A -> B.
+    committedTextsBySession.length = 0;
+    renderSnapshotsBySession.length = 0;
+
+    await act(async () => {
+      root?.render(
+        createElement(
+          Profiler,
+          {
+            id: 'session-switch-profiler',
+            onRender: () => {
+              committedTextsBySession.push({
+                sessionId: 'sess-B',
+                domText: container?.textContent ?? '',
+              });
+            },
+          },
+          createElement(Host, { sessionId: 'sess-B' }),
+        ),
+      );
+    });
+
+    // At least one render and commit occurred for sess-B, and NOT A SINGLE ONE
+    // exposed Session A's text!
+    expect(renderSnapshotsBySession.length).toBeGreaterThanOrEqual(1);
+    expect(committedTextsBySession.length).toBeGreaterThanOrEqual(1);
+    for (const snap of renderSnapshotsBySession) {
+      expect(snap.sessionId).toBe('sess-B');
+      expect(snap.contents).toEqual([]);
+    }
+    for (const commit of committedTextsBySession) {
+      expect(commit.domText).not.toContain('TOP-SECRET-SESSION-A');
+      expect(commit.domText).not.toContain('CONFIDENTIAL-REPLY-A');
+    }
+  });
+
+  it('handles synchronous requestAnimationFrame stubs without TDZ ReferenceError or stalled flushes', async () => {
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+      cb(0);
+      return 1;
+    });
+    vi.stubGlobal('cancelAnimationFrame', () => {});
+
+    const sse = createControlledSseStream();
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(sse.response));
+
+    let chat: ReturnType<typeof useChat> | undefined;
+    function Host() {
+      chat = useChat({
+        chatName: 'help',
+        sessionId: 'sess-sync-raf',
+        audience: 'user',
+        locale: 'en',
+      });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(createElement(Host));
+    });
+
+    let caughtError: unknown;
+    let sendPromise: Promise<void> | undefined;
+    await act(async () => {
+      sendPromise = chat?.send('sync raf test').catch((err) => {
+        caughtError = err;
+      });
       await Promise.resolve();
     });
 
     await act(async () => {
-      sse.push({ type: 'message.delta', text: 'Hello ' });
-      await new Promise((r) => setTimeout(r, 25));
+      sse.push({ type: 'message.delta', text: 'First ' });
+      await new Promise((r) => setTimeout(r, 5));
     });
+    expect(chat?.streamingMessage?.content).toBe('First ');
 
-    const userNodeDuring = container.querySelector('[data-role="user"]');
-    const assistantNodeDuring = container.querySelector('[data-role="assistant"]');
-    const pNodeDuring = assistantNodeDuring?.querySelector('p');
-    expect(userNodeDuring).not.toBeNull();
-    expect(assistantNodeDuring).not.toBeNull();
-    expect(pNodeDuring?.textContent).toBe('Hello ');
-
-    // Complete turn so streamingMessage moves into committedMessages
+    // A second delta MUST also flush cleanly (proving cancelScheduledFlush was not left stuck).
     await act(async () => {
-      sse.push({ type: 'message.delta', text: 'world!' });
+      sse.push({ type: 'message.delta', text: 'Second!' });
+      await new Promise((r) => setTimeout(r, 5));
+    });
+    expect(chat?.streamingMessage?.content).toBe('First Second!');
+
+    await act(async () => {
       sse.push({
         type: 'turn.completed',
-        turnId: 't-dom',
+        turnId: 't-sync-raf',
         usage: { tokensIn: 1, tokensOut: 2 },
         cost: 0,
       });
       sse.close();
-      await new Promise((r) => setTimeout(r, 15));
+      await sendPromise;
     });
 
-    const userNodeAfter = container.querySelector('[data-role="user"]');
-    const assistantNodeAfter = container.querySelector('[data-role="assistant"]');
-    const pNodeAfter = assistantNodeAfter?.querySelector('p');
-
-    expect(userNodeAfter).toBe(userNodeDuring);
-    expect(assistantNodeAfter).toBe(assistantNodeDuring);
-    expect(pNodeAfter).toBe(pNodeDuring);
-    expect(pNodeAfter?.textContent).toBe('Hello world!');
+    expect(caughtError).toBeUndefined();
+    expect(chat?.status).toBe('idle');
+    expect(chat?.streamingMessage).toBeNull();
+    expect(chat?.messages.at(-1)?.content).toBe('First Second!');
   });
 });

@@ -1,6 +1,6 @@
 'use client';
 
-import { memo, useMemo } from 'react';
+import { memo } from 'react';
 import type { ChatUiMessage } from '../hooks/useChat.js';
 import { SourceCitation } from './SourceCitation.js';
 
@@ -15,6 +15,20 @@ const ChatMessageItem = memo(function ChatMessageItem({ message }: { message: Ch
   );
 });
 
+const CommittedMessageList = memo(function CommittedMessageList({
+  messages,
+}: {
+  messages: ChatUiMessage[];
+}) {
+  return (
+    <>
+      {messages.map((m, i) => (
+        <ChatMessageItem key={`${m.role}-${i}`} message={m} />
+      ))}
+    </>
+  );
+});
+
 export const ChatMessages = memo(function ChatMessages({
   messages,
   streamingMessage,
@@ -24,23 +38,14 @@ export const ChatMessages = memo(function ChatMessages({
   streamingMessage?: ChatUiMessage | null;
   className?: string;
 }) {
-  // Memoize committed item elements so streaming token updates skip committed
-  // rows while keeping committed and streaming items in ONE flat keyed list
-  // with identical keys — preserving DOM node identity when a turn commits.
-  const committedItems = useMemo(
-    () => messages.map((m, i) => <ChatMessageItem key={`${m.role}-${i}`} message={m} />),
-    [messages],
+  // Keep committed history inside a memoized sibling component separate from
+  // the live streaming bubble so ChatMessages reconciles at most 2 children per
+  // streaming frame (true O(1) allocation and React fiber work). On
+  // turn.completed the final bubble commits into CommittedMessageList.
+  return (
+    <div className={className}>
+      <CommittedMessageList messages={messages} />
+      {streamingMessage ? <ChatMessageItem message={streamingMessage} /> : null}
+    </div>
   );
-
-  const items = streamingMessage
-    ? [
-        ...committedItems,
-        <ChatMessageItem
-          key={`${streamingMessage.role}-${messages.length}`}
-          message={streamingMessage}
-        />,
-      ]
-    : committedItems;
-
-  return <div className={className}>{items}</div>;
 });
