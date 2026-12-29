@@ -1,3 +1,4 @@
+import { performance } from 'node:perf_hooks';
 import { IDENTIFIER_MAX_BYTES, USER_ID_MAX_BYTES } from '../config/constants.js';
 import type {
   AuthorizationResolution,
@@ -7,15 +8,17 @@ import type {
   ResolveIdentity,
 } from './types.js';
 
-export function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+export function withTimeout<T>(promise: PromiseLike<T> | T, ms: number): Promise<T> {
+  const input = Promise.resolve(promise);
   if (!Number.isFinite(ms)) {
-    return promise;
+    return input;
   }
+  const deadline = performance.now() + ms;
   return new Promise<T>((resolve, reject) => {
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
-    promise.then(
+    input.then(
       (value) => {
         if (settled) return;
         settled = true;
@@ -33,19 +36,28 @@ export function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
     // Defer timer registration by one microtask: already-settled promises (e.g. cached
     // or in-memory resolvers) resolve before the microtask runs, avoiding a libuv
     // Timeout handle allocation and immediate clearTimeout on every request. Pending
-    // promises still arm the exact timeout before the event loop reaches I/O or timers.
+    // promises strictly honor the entry monotonic deadline rather than extending it.
     queueMicrotask(() => {
       if (settled) return;
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) {
+        settled = true;
+        reject(new Error('resolver_timeout'));
+        return;
+      }
       timer = setTimeout(() => {
         if (settled) return;
         settled = true;
         reject(new Error('resolver_timeout'));
-      }, ms);
+      }, remaining);
     });
   });
 }
 
 function exceedsMaxBytes(value: string, maxBytes: number): boolean {
+  if (typeof value !== 'string') {
+    throw new TypeError('value must be a string');
+  }
   // Each UTF-16 code unit encodes to at most 3 UTF-8 bytes (surrogate pairs = 4 bytes / 2 units).
   return value.length * 3 > maxBytes && Buffer.byteLength(value, 'utf8') > maxBytes;
 }
@@ -99,8 +111,14 @@ export async function executeResolveIdentity(
 ): Promise<IdentityResolution | { status: 'temporary' }> {
   try {
     const result = await withTimeout(resolve(input, Object.freeze({ ...context })), timeoutMs);
+    if (!result || typeof result !== 'object') {
+      throw new Error('malformed identity resolution');
+    }
     if (result.status === 'admitted') {
-      if (!result.userId || exceedsMaxBytes(result.userId, USER_ID_MAX_BYTES)) {
+      if (typeof result.userId !== 'string') {
+        throw new Error('malformed identity resolution');
+      }
+      if (result.userId.length === 0 || exceedsMaxBytes(result.userId, USER_ID_MAX_BYTES)) {
         throw new Error('invalid userId');
       }
       return result;
@@ -128,6 +146,9 @@ export async function executeResolveAuthorization(
 ): Promise<AuthorizationResolution | { status: 'temporary' }> {
   try {
     const result = await withTimeout(resolve(input), timeoutMs);
+    if (!result || typeof result !== 'object') {
+      throw new Error('malformed authorization resolution');
+    }
     if (result.status === 'revoked') {
       return result;
     }

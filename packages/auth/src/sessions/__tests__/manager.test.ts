@@ -2,8 +2,17 @@ import { describe, expect, it, vi } from 'vitest';
 import { validateAuthRuntimeConfig } from '../../config/validate.js';
 import { createStorageProtection, type StorageProtection } from '../../crypto/protection.js';
 import { randomToken } from '../../crypto/random.js';
-import { executeResolveAuthorization, withTimeout } from '../../resolvers/execute.js';
-import type { ResolveAuthorization, SessionPrincipal } from '../../resolvers/types.js';
+import {
+  executeResolveAuthorization,
+  executeResolveIdentity,
+  withTimeout,
+} from '../../resolvers/execute.js';
+import type {
+  ResolveAuthorization,
+  ResolveIdentity,
+  SessionPrincipal,
+  VerifiedExternalIdentity,
+} from '../../resolvers/types.js';
 import {
   createMemoryLoginTransactionStore,
   createMemorySessionStore,
@@ -206,20 +215,22 @@ describe('SessionManager security, principal cache & CSRF parity', () => {
     expect(await store.getByIdHash({ applicationId: 'test-app', sessionIdHash: hash })).toBeNull();
   });
 
-  it('prevents cache poisoning when callers mutate returned AuthContext or attempt to mutate SessionPrincipal', async () => {
-    const observedPrincipals: SessionPrincipal[] = [];
+  it('allows per-request mutation of SessionPrincipal in resolveAuthorization without throwing or leaking across requests', async () => {
+    const observedSnapshots: Array<{ userId: string; amr?: readonly string[] }> = [];
+    let callCount = 0;
     const { config, manager } = await makeFixture({
       resolveAuthorization: async (principal) => {
-        observedPrincipals.push(principal);
-        // Attempt mutating both principal and nested amr array inside resolver.
-        expect(Object.isFrozen(principal)).toBe(true);
-        expect(Object.isFrozen(principal.amr)).toBe(true);
-        expect(() => {
-          (principal as { userId: string }).userId = 'evil-admin';
-        }).toThrow(TypeError);
-        expect(() => {
+        callCount += 1;
+        observedSnapshots.push({
+          userId: principal.userId,
+          amr: principal.amr ? [...principal.amr] : undefined,
+        });
+        if (callCount === 1) {
+          // SessionPrincipal is a public mutable type; mutating it must not throw and
+          // must never corrupt the cached payload seen by subsequent requests.
+          principal.userId = 'normalized-user-1';
           (principal.amr as string[]).push('forged');
-        }).toThrow(TypeError);
+        }
         return { status: 'authorized', roles: ['member'], scopes: ['read'] };
       },
     });
@@ -237,6 +248,7 @@ describe('SessionManager security, principal cache & CSRF parity', () => {
     const r1 = await manager.authenticateSession({ cookies, method: 'GET', now });
     expect(r1.status).toBe('authenticated');
     if (r1.status === 'authenticated') {
+      expect(r1.auth.userId).toBe('normalized-user-1');
       // Mutate returned AuthContext and its arrays.
       r1.auth.userId = 'mutated-user';
       r1.auth.roles.push('superadmin');
@@ -250,9 +262,10 @@ describe('SessionManager security, principal cache & CSRF parity', () => {
       expect(r2.auth.roles).toEqual(['member']);
       expect(r2.auth.scopes).toEqual(['read']);
     }
-    expect(observedPrincipals).toHaveLength(2);
-    expect(observedPrincipals[1]?.userId).toBe('user-1');
-    expect(observedPrincipals[1]?.amr).toEqual(['pwd']);
+    expect(observedSnapshots).toEqual([
+      { userId: 'user-1', amr: ['pwd'] },
+      { userId: 'user-1', amr: ['pwd'] },
+    ]);
   });
 
   it('enforces CSRF Origin checks identically across exact, default-port, uppercase, mismatched, malformed, missing, and GET vs mutating methods', async () => {
@@ -331,9 +344,10 @@ describe('SessionManager security, principal cache & CSRF parity', () => {
     }
   });
 
-  it('bounds the principal cache at 4,096 distinct sessions via LRU eviction without breaking older sessions', async () => {
+  it('bounds the principal cache at 4,096 distinct sessions via LRU eviction and skips decrypts on cache hits', async () => {
     const store = createMemorySessionStore({ maxEntries: 5_000 });
-    const { config, manager } = await makeFixture({ store });
+    const { config, protection, manager } = await makeFixture({ store });
+    const openJsonSpy = vi.spyOn(protection, 'openJson');
     const now = new Date('2026-01-01T00:00:00.000Z');
     const total = 4_200;
     const cookiesList: string[] = [];
@@ -357,8 +371,23 @@ describe('SessionManager security, principal cache & CSRF parity', () => {
         expect(res.auth.userId).toBe(`user-${i}`);
       }
     }
+    expect(openJsonSpy).toHaveBeenCalledTimes(total);
 
-    // Oldest session was evicted from the 4,096-entry LRU cache, but still decrypts cleanly on re-auth.
+    // Re-authenticating warm sessions inside the 4,096-entry LRU window must NOT decrypt again.
+    for (const warmIndex of [total - 1, total - 4_096]) {
+      const warm = await manager.authenticateSession({
+        cookies: { [config.session.cookieName]: cookiesList[warmIndex] ?? '' },
+        method: 'GET',
+        now,
+      });
+      expect(warm.status).toBe('authenticated');
+      if (warm.status === 'authenticated') {
+        expect(warm.auth.userId).toBe(`user-${warmIndex}`);
+      }
+    }
+    expect(openJsonSpy).toHaveBeenCalledTimes(total);
+
+    // Oldest session was evicted from the 4,096-entry LRU cache and must re-decrypt cleanly.
     const firstReauth = await manager.authenticateSession({
       cookies: { [config.session.cookieName]: cookiesList[0] ?? '' },
       method: 'GET',
@@ -368,6 +397,72 @@ describe('SessionManager security, principal cache & CSRF parity', () => {
     if (firstReauth.status === 'authenticated') {
       expect(firstReauth.auth.userId).toBe('user-0');
     }
+    expect(openJsonSpy).toHaveBeenCalledTimes(total + 1);
+
+    // Immediately re-authenticating session 0 hits the cache again.
+    const firstWarm = await manager.authenticateSession({
+      cookies: { [config.session.cookieName]: cookiesList[0] ?? '' },
+      method: 'GET',
+      now,
+    });
+    expect(firstWarm.status).toBe('authenticated');
+    expect(openJsonSpy).toHaveBeenCalledTimes(total + 1);
+  });
+
+  it('evicts cached principals when a session is deleted or revoked', async () => {
+    let revoked = false;
+    const { config, store, protection, manager } = await makeFixture({
+      resolveAuthorization: async () =>
+        revoked
+          ? { status: 'revoked' }
+          : { status: 'authorized', roles: ['member'], scopes: ['read'] },
+    });
+    const openJsonSpy = vi.spyOn(protection, 'openJson');
+    const now = new Date('2026-01-01T00:00:00.000Z');
+    const created = await manager.createSession({
+      userId: 'user-evict',
+      providerId: 'oidc',
+      issuer: 'https://idp.example.com',
+      subject: 'sub-evict',
+      now,
+    });
+    const cookies = { [config.session.cookieName]: created.cookieValue };
+    const sessionIdHash = protection.hmac('session-id-hmac', created.cookieValue);
+    const savedRecord = await store.getByIdHash({ applicationId: 'test-app', sessionIdHash });
+    expect(savedRecord).not.toBeNull();
+
+    // First auth decrypts; second auth hits cache.
+    expect((await manager.authenticateSession({ cookies, method: 'GET', now })).status).toBe(
+      'authenticated',
+    );
+    expect((await manager.authenticateSession({ cookies, method: 'GET', now })).status).toBe(
+      'authenticated',
+    );
+    expect(openJsonSpy).toHaveBeenCalledTimes(1);
+
+    // Explicit deleteSession evicts cache entry (verified by restoring record and observing decrypt).
+    await manager.deleteSession(created.cookieValue);
+    if (savedRecord) {
+      await store.create(savedRecord);
+    }
+    expect((await manager.authenticateSession({ cookies, method: 'GET', now })).status).toBe(
+      'authenticated',
+    );
+    expect(openJsonSpy).toHaveBeenCalledTimes(2);
+
+    // Revocation also evicts the cached principal entry.
+    revoked = true;
+    expect((await manager.authenticateSession({ cookies, method: 'GET', now })).status).toBe(
+      'anonymous',
+    );
+    revoked = false;
+    if (savedRecord) {
+      await store.create(savedRecord);
+    }
+    expect((await manager.authenticateSession({ cookies, method: 'GET', now })).status).toBe(
+      'authenticated',
+    );
+    expect(openJsonSpy).toHaveBeenCalledTimes(3);
   });
 
   it('preserves key rotation rejection parity when a retired key is removed from a new runtime', async () => {
@@ -458,11 +553,138 @@ describe('SessionManager security, principal cache & CSRF parity', () => {
     await manager.authenticateSession({ cookies, method: 'GET', now });
     expect(openJsonSpy).toHaveBeenCalledTimes(2);
   });
+
+  it('bypasses principal cache when a static StorageProtection is spread with a custom openJson', async () => {
+    const baseProtection = await createStorageProtection(
+      { activeKey: { id: 'k1', value: KEY_1 } },
+      { applicationId: 'test-app', environment: 'production' },
+    );
+    let shouldFail = false;
+    const openJsonSpy = vi.fn<StorageProtection['openJson']>((...args) => {
+      if (shouldFail) {
+        throw new Error('custom openJson failure');
+      }
+      return baseProtection.openJson(...args);
+    });
+    const spreadProtection: StorageProtection = {
+      ...baseProtection,
+      openJson: openJsonSpy,
+    };
+
+    const { config, manager } = await makeFixture({ protection: spreadProtection });
+    const now = new Date('2026-01-01T00:00:00.000Z');
+    const created = await manager.createSession({
+      userId: 'user-spread',
+      providerId: 'oidc',
+      issuer: 'https://idp.example.com',
+      subject: 'sub-spread',
+      now,
+    });
+    const cookies = { [config.session.cookieName]: created.cookieValue };
+
+    expect((await manager.authenticateSession({ cookies, method: 'GET', now })).status).toBe(
+      'authenticated',
+    );
+    shouldFail = true;
+    // Spread object must not have enabled the principal cache; second call invokes custom openJson and fails.
+    expect(await manager.authenticateSession({ cookies, method: 'GET', now })).toEqual({
+      status: 'unavailable',
+      code: 'authentication_unavailable',
+    });
+    expect(openJsonSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('prevents warm-vs-cold divergence when caller mutates original keyring config or exposed key buffers', async () => {
+    const store = createMemorySessionStore();
+    const now = new Date('2026-01-01T00:00:00.000Z');
+
+    // Seal two sessions under k1, then load them into a k2 + decryptOnlyKeys:[k1] runtime.
+    const k1Protection = await createStorageProtection(
+      { activeKey: { id: 'k1', value: KEY_1 } },
+      { applicationId: 'test-app', environment: 'production' },
+    );
+    const k1Fixture = await makeFixture({ store, protection: k1Protection });
+    const warmSess = await k1Fixture.manager.createSession({
+      userId: 'warm-user',
+      providerId: 'oidc',
+      issuer: 'https://idp.example.com',
+      subject: 'sub-warm',
+      now,
+    });
+    const coldSess = await k1Fixture.manager.createSession({
+      userId: 'cold-user',
+      providerId: 'oidc',
+      issuer: 'https://idp.example.com',
+      subject: 'sub-cold',
+      now,
+    });
+
+    const mutableConfig = {
+      activeKey: { id: 'k2', value: KEY_2 },
+      decryptOnlyKeys: [{ id: 'k1', value: KEY_1 }],
+    };
+    const rotatedProtection = await createStorageProtection(mutableConfig, {
+      applicationId: 'test-app',
+      environment: 'production',
+    });
+
+    // Re-index both k1-sealed records under k2's session-id-hmac lookup hash.
+    for (const cookieValue of [warmSess.cookieValue, coldSess.cookieValue]) {
+      const oldHash = k1Protection.hmac('session-id-hmac', cookieValue);
+      const rec = await store.getByIdHash({ applicationId: 'test-app', sessionIdHash: oldHash });
+      if (rec) {
+        const newHash = rotatedProtection.hmac('session-id-hmac', cookieValue);
+        await store.create({ ...rec, sessionIdHash: newHash });
+      }
+    }
+
+    const { config, manager } = await makeFixture({ store, protection: rotatedProtection });
+
+    // Warm only `warmSess` in the principal cache; leave `coldSess` uncached.
+    const warmBefore = await manager.authenticateSession({
+      cookies: { [config.session.cookieName]: warmSess.cookieValue },
+      method: 'GET',
+      now,
+    });
+    expect(warmBefore.status).toBe('authenticated');
+
+    // Attempt to mutate original config array and zero out all exposed keyring buffers in place.
+    mutableConfig.decryptOnlyKeys.pop();
+    mutableConfig.activeKey.value = KEY_1;
+    for (const record of [
+      rotatedProtection.keyring.keysById,
+      rotatedProtection.keyring.subkeys,
+      rotatedProtection.keyring.envelopeAesByKeyId,
+    ]) {
+      if (!record) continue;
+      for (const key of Object.keys(record)) {
+        record[key]?.fill(0);
+      }
+    }
+
+    // Both warm and cold sessions must behave identically (no warm-vs-cold divergence).
+    const warmAfter = await manager.authenticateSession({
+      cookies: { [config.session.cookieName]: warmSess.cookieValue },
+      method: 'GET',
+      now,
+    });
+    const coldAfter = await manager.authenticateSession({
+      cookies: { [config.session.cookieName]: coldSess.cookieValue },
+      method: 'GET',
+      now,
+    });
+    expect(warmAfter.status).toBe('authenticated');
+    expect(coldAfter.status).toBe('authenticated');
+  });
 });
 
 describe('resolver execution & withTimeout parity', () => {
-  it('resolves already-settled and async promises and still enforces timeout on slow resolvers', async () => {
+  it('resolves already-settled, synchronous non-promise, and async promises and enforces timeout on slow resolvers', async () => {
     await expect(withTimeout(Promise.resolve('fast'), 100)).resolves.toBe('fast');
+    await expect(withTimeout('sync-finite', 100)).resolves.toBe('sync-finite');
+    await expect(withTimeout('sync-infinite', Number.POSITIVE_INFINITY)).resolves.toBe(
+      'sync-infinite',
+    );
     await expect(
       withTimeout(new Promise<string>((resolve) => setTimeout(() => resolve('async-ok'), 5)), 200),
     ).resolves.toBe('async-ok');
@@ -470,6 +692,94 @@ describe('resolver execution & withTimeout parity', () => {
     await expect(
       withTimeout(new Promise<string>((resolve) => setTimeout(() => resolve('too-slow'), 200)), 15),
     ).rejects.toThrow('resolver_timeout');
+  });
+
+  it('enforces the entry deadline strictly even when a queued microtask stalls past the timeout budget', async () => {
+    // Queue a synchronous 25 ms stall ahead of withTimeout's deferred timer registration.
+    queueMicrotask(() => {
+      const start = performance.now();
+      while (performance.now() - start < 25) {
+        // busy wait
+      }
+    });
+
+    const slowPromise = new Promise<string>((resolve) => {
+      setTimeout(() => resolve('late-result'), 30);
+    });
+
+    // With a 10 ms budget, the 25 ms microtask stall already exhausted the deadline.
+    await expect(withTimeout(slowPromise, 10)).rejects.toThrow('resolver_timeout');
+  });
+
+  it('accepts synchronous non-promise resolveAuthorization and resolveIdentity return values', async () => {
+    const principal: SessionPrincipal = {
+      userId: 'u1',
+      providerId: 'oidc',
+      issuer: 'https://idp.example.com',
+      subject: 's1',
+      sessionRef: randomToken(),
+      authenticatedAt: new Date(),
+    };
+    const externalIdentity: VerifiedExternalIdentity = {
+      providerId: 'oidc',
+      issuer: 'https://idp.example.com',
+      subject: 's1',
+      idTokenClaims: { sub: 's1' },
+    };
+
+    const syncAuth = (() => ({
+      status: 'authorized',
+      roles: ['member'],
+      scopes: ['read'],
+    })) as unknown as ResolveAuthorization;
+    const syncIdentity = (() => ({
+      status: 'admitted',
+      userId: 'u-sync',
+    })) as unknown as ResolveIdentity;
+
+    await expect(
+      executeResolveAuthorization(syncAuth, principal, 100, { maxRoles: 10, maxScopes: 10 }),
+    ).resolves.toEqual({
+      status: 'authorized',
+      roles: ['member'],
+      scopes: ['read'],
+      tenantId: undefined,
+    });
+    await expect(executeResolveIdentity(syncIdentity, externalIdentity, 100)).resolves.toEqual({
+      status: 'admitted',
+      userId: 'u-sync',
+    });
+  });
+
+  it('rejects malformed resolveIdentity userId values (number, object, array, empty string, oversized UTF-8)', async () => {
+    const externalIdentity: VerifiedExternalIdentity = {
+      providerId: 'oidc',
+      issuer: 'https://idp.example.com',
+      subject: 's1',
+      idTokenClaims: { sub: 's1' },
+    };
+
+    for (const badUserId of [123, {}, ['u1'], null, undefined]) {
+      const resolve = (async () => ({
+        status: 'admitted',
+        userId: badUserId,
+      })) as unknown as ResolveIdentity;
+      await expect(
+        executeResolveIdentity(resolve, externalIdentity, 100),
+        `non-string userId=${JSON.stringify(badUserId)}`,
+      ).resolves.toEqual({ status: 'temporary' });
+    }
+
+    for (const invalidStringUserId of ['', '\u2603'.repeat(200)]) {
+      const resolve: ResolveIdentity = async () => ({
+        status: 'admitted',
+        userId: invalidStringUserId,
+      });
+      await expect(
+        executeResolveIdentity(resolve, externalIdentity, 100),
+        `invalid string userId len=${invalidStringUserId.length}`,
+      ).resolves.toEqual({ status: 'denied' });
+    }
   });
 
   it('executeResolveAuthorization handles timeouts, single/empty/deduped lists, and UTF-8 byte limits', async () => {

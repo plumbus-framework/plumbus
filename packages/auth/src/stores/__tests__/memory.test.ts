@@ -406,7 +406,7 @@ describe('memory auth store bounds & eviction', () => {
     // Refill to capacity with a 60s entry.
     await store.create(session('s4', 'dave', t0, t60s));
 
-    // At t=2s: nothing is expired yet (s1 was deleted, s2 expires at 5s), so s2 (LRU) is evicted.
+    // At t=2s: nothing is expired yet (s1 was deleted, s2 expires at 5s), so deleteExpired sweeps 0 entries and refreshes minExpiresAt to 5s.
     const t2s = new Date(t0.getTime() + 2_000);
     expect(await store.deleteExpired(t2s)).toBe(0);
     // At t=6s: s2 is now expired and must be swept cleanly.
@@ -462,5 +462,42 @@ describe('memory auth store bounds & eviction', () => {
     expect(
       await store.getByIdHash({ applicationId: 'app', sessionIdHash: `sid-new-${churn - 1}` }),
     ).toBeNull();
+  });
+
+  it('defensively clones Date fields on insert and read so external expiresAt mutations cannot invalidate minExpiresAt', async () => {
+    const store = createMemorySessionStore({ maxEntries: 2 });
+    const t0 = new Date('2026-01-01T00:00:00.000Z');
+    const s1Created = new Date(t0.getTime());
+    const s1Expires = new Date(t0.getTime() + 60_000);
+    const s2Expires = new Date(t0.getTime() + 60_000);
+
+    await store.create(session('s1', 'alice', s1Created, s1Expires));
+    await store.create(session('s2', 'bob', new Date(t0.getTime() + 1), s2Expires));
+
+    // Mutate the original insertion Date arguments to shorten s1's expiry to t0+1s.
+    s1Expires.setTime(t0.getTime() + 1_000);
+    s1Created.setTime(t0.getTime() + 999_999);
+
+    const fetched = await store.getByIdHash({ applicationId: 'app', sessionIdHash: 'sid-s1' });
+    expect(fetched).not.toBeNull();
+    expect(fetched?.expiresAt.getTime()).toBe(t0.getTime() + 60_000);
+    expect(fetched?.createdAt.getTime()).toBe(t0.getTime());
+
+    // Mutate the returned record's Date fields and scalar properties.
+    if (fetched) {
+      fetched.expiresAt.setTime(t0.getTime() + 1_000);
+      fetched.createdAt.setTime(t0.getTime() + 999_999);
+      fetched.userLookup = 'tampered';
+    }
+
+    // Stored record and minExpiresAt remain intact.
+    const refetched = await store.getByIdHash({ applicationId: 'app', sessionIdHash: 'sid-s1' });
+    expect(refetched?.expiresAt.getTime()).toBe(t0.getTime() + 60_000);
+    expect(refetched?.createdAt.getTime()).toBe(t0.getTime());
+    expect(refetched?.userLookup).toBe('alice');
+
+    // At t0+2s neither session has expired, and minExpiresAt stays consistent with stored rows.
+    expect(await store.deleteExpired(new Date(t0.getTime() + 2_000))).toBe(0);
+    expect(await store.deleteExpired(new Date(t0.getTime() + 60_000))).toBe(2);
   });
 });

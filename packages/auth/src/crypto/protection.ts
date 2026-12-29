@@ -5,20 +5,53 @@ import {
   keyringEntry,
   resolveKeyring,
   type Keyring,
+  type KeyringRecord,
   type SecretSource,
   type StorageProtectionConfig,
 } from './keys.js';
 
-const STATIC_STORAGE_PROTECTION_BRAND = Symbol('plumbus.auth.staticStorageProtection');
+/**
+ * Module-private registry of genuine `StorageProtection` instances constructed by
+ * `createStorageProtection`. Because nothing is attached to the returned object itself,
+ * object spreads (`{ ...protection, openJson: custom }`) or `Object.create(protection)`
+ * cannot forge the static-protection identity.
+ */
+const STATIC_STORAGE_PROTECTIONS = new WeakSet<StorageProtection>();
+const STATIC_OPEN_JSON_METHODS = new WeakMap<StorageProtection, StorageProtection['openJson']>();
 
 /**
  * @internal Detect whether a `StorageProtection` was created by `createStorageProtection`
- * (meaning its keyring is frozen and immutable for the lifetime of the instance).
+ * (meaning its encapsulated keyring is immutable for the lifetime of the instance and its
+ * `openJson` method has not been replaced).
  */
 export function isStaticStorageProtection(protection: StorageProtection): boolean {
   return (
-    (protection as unknown as Record<symbol, unknown>)[STATIC_STORAGE_PROTECTION_BRAND] === true
+    STATIC_STORAGE_PROTECTIONS.has(protection) &&
+    STATIC_OPEN_JSON_METHODS.get(protection) === protection.openJson
   );
+}
+
+function cloneKeyringRecord(record: KeyringRecord): KeyringRecord {
+  const copy = Object.create(null) as KeyringRecord;
+  for (const key of Object.keys(record)) {
+    const value = keyringEntry(record, key);
+    if (value) {
+      copy[key] = Buffer.from(value);
+    }
+  }
+  return Object.freeze(copy);
+}
+
+function cloneKeyring(keyring: Keyring): Keyring {
+  return Object.freeze({
+    applicationId: keyring.applicationId,
+    activeKeyId: keyring.activeKeyId,
+    subkeys: cloneKeyringRecord(keyring.subkeys),
+    keysById: cloneKeyringRecord(keyring.keysById),
+    ...(keyring.envelopeAesByKeyId
+      ? { envelopeAesByKeyId: cloneKeyringRecord(keyring.envelopeAesByKeyId) }
+      : {}),
+  });
 }
 
 export interface StorageProtection {
@@ -51,24 +84,53 @@ export async function createStorageProtection(
   cfg: StorageProtectionConfig | undefined,
   opts: { applicationId: string; environment: string },
 ): Promise<StorageProtection> {
-  let config = cfg;
-  if (!config) {
+  let snapshotConfig: StorageProtectionConfig;
+  if (!cfg) {
     if (opts.environment !== 'development') {
       throw new Error('Storage protection configuration is required outside development');
     }
     const ephemeral = randomBytes(32).toString('base64url');
-    config = { activeKey: { id: 'dev-ephemeral', value: ephemeral } };
+    snapshotConfig = { activeKey: { id: 'dev-ephemeral', value: ephemeral } };
+  } else {
+    snapshotConfig = {
+      activeKey: { id: cfg.activeKey.id, value: cfg.activeKey.value },
+      ...(cfg.decryptOnlyKeys
+        ? {
+            decryptOnlyKeys: cfg.decryptOnlyKeys.map((entry) => ({
+              id: entry.id,
+              value: entry.value,
+            })),
+          }
+        : {}),
+    };
   }
 
-  const keyring = await resolveKeyring(config, opts.applicationId);
+  // Keep a private copy of all key material inside the closure, completely isolated from
+  // the exposed `protection.keyring` copy so external buffer mutations cannot alter
+  // sealing, decryption, or HMAC behavior (preventing warm-vs-cold cache divergence).
+  const internalKeyring = await resolveKeyring(snapshotConfig, opts.applicationId);
+  const exposedKeyring = cloneKeyring(internalKeyring);
 
-  const protection: StorageProtection & { [STATIC_STORAGE_PROTECTION_BRAND]: true } = {
-    [STATIC_STORAGE_PROTECTION_BRAND]: true,
+  const openJson: StorageProtection['openJson'] = (
+    recordType,
+    schemaVersion,
+    recordRef,
+    envelope,
+  ) => {
+    const plaintext = open(
+      internalKeyring,
+      envelope,
+      aad(opts.applicationId, recordType, schemaVersion, recordRef),
+    );
+    return JSON.parse(plaintext) as unknown;
+  };
+
+  const protection: StorageProtection = {
     applicationId: opts.applicationId,
-    keyring,
+    keyring: exposedKeyring,
     sealJson(recordType, schemaVersion, recordRef, value) {
       const plaintext = JSON.stringify(value);
-      const subkey = keyringEntry(keyring.subkeys, 'envelope-aes');
+      const subkey = keyringEntry(internalKeyring.subkeys, 'envelope-aes');
       if (!subkey) {
         throw new Error('Missing envelope encryption subkey');
       }
@@ -76,25 +138,36 @@ export async function createStorageProtection(
         subkey,
         plaintext,
         aad(opts.applicationId, recordType, schemaVersion, recordRef),
-        keyring.activeKeyId,
+        internalKeyring.activeKeyId,
       );
     },
-    openJson(recordType, schemaVersion, recordRef, envelope) {
-      const plaintext = open(
-        keyring,
-        envelope,
-        aad(opts.applicationId, recordType, schemaVersion, recordRef),
-      );
-      return JSON.parse(plaintext) as unknown;
-    },
+    openJson,
     hmac(purpose, value) {
-      const subkey = keyringEntry(keyring.subkeys, purpose);
+      const subkey = keyringEntry(internalKeyring.subkeys, purpose);
       if (!subkey) {
         throw new Error(`Missing HMAC subkey for ${purpose}`);
       }
       return hmacLookup(subkey, value);
     },
   };
+
+  Object.defineProperties(protection, {
+    applicationId: {
+      value: opts.applicationId,
+      writable: false,
+      enumerable: true,
+      configurable: false,
+    },
+    keyring: {
+      value: exposedKeyring,
+      writable: false,
+      enumerable: true,
+      configurable: false,
+    },
+  });
+
+  STATIC_STORAGE_PROTECTIONS.add(protection);
+  STATIC_OPEN_JSON_METHODS.set(protection, openJson);
   return protection;
 }
 

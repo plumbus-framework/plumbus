@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { EnvelopeError, open, seal } from '../envelope.js';
 import { constantTimeEqual, hmacLookup } from '../lookup.js';
 import { resolveKeyring } from '../keys.js';
-import { createStorageProtection } from '../protection.js';
+import { createStorageProtection, isStaticStorageProtection } from '../protection.js';
 import { randomToken } from '../random.js';
 
 const TEST_KEY = randomToken();
@@ -372,6 +372,55 @@ describe('crypto', () => {
       expect(() => open(keyring, envelope, { ...specialAad, schemaVersion: 2 })).toThrow(
         EnvelopeError,
       );
+    });
+
+    it('tracks static protection via WeakSet (no symbol brand) and isolates internal key material from caller mutations', async () => {
+      const cfg = {
+        activeKey: { id: 'k2', value: TEST_KEY },
+        decryptOnlyKeys: [{ id: 'k1', value: FIXED_KEY }],
+      };
+      const protection = await createStorageProtection(cfg, {
+        applicationId: 'app-1',
+        environment: 'production',
+      });
+
+      expect(isStaticStorageProtection(protection)).toBe(true);
+      expect(Object.getOwnPropertySymbols(protection)).toEqual([]);
+      expect(Object.isFrozen(protection.keyring)).toBe(true);
+
+      // Spreading protection must NOT inherit static-protection identity.
+      const spread = {
+        ...protection,
+        openJson: () => {
+          throw new Error('override');
+        },
+      };
+      expect(isStaticStorageProtection(spread)).toBe(false);
+
+      // Seal a fresh envelope before mutating caller config and exposed keyring buffers.
+      const sealedActive = protection.sealJson('session-principal', 1, 'ref-1', { userId: 'u1' });
+
+      // Mutate original config array/objects and zero out all exposed keyring Buffers.
+      cfg.decryptOnlyKeys.pop();
+      cfg.activeKey.value = FIXED_KEY;
+      for (const record of [
+        protection.keyring.keysById,
+        protection.keyring.subkeys,
+        protection.keyring.envelopeAesByKeyId,
+      ]) {
+        if (!record) continue;
+        for (const key of Object.keys(record)) {
+          record[key]?.fill(0);
+        }
+      }
+
+      // Internal key material must remain completely unaffected.
+      expect(protection.openJson('session-principal', 1, 'ref-1', sealedActive)).toEqual({
+        userId: 'u1',
+      });
+      expect(protection.openJson('session-principal', 1, 'ref-1', FIXED_ENVELOPE)).toEqual({
+        userId: 'u1',
+      });
     });
   });
 });

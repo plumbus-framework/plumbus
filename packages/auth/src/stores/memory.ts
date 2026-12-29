@@ -166,8 +166,16 @@ export function createMemorySessionStore(options?: MemoryStoreOptions): SessionS
     throw new AuthStoreCapacityError(AuthStoreErrorCode.SessionCapacity, maxEntries);
   }
 
+  function cloneSessionRecord(record: ProtectedSessionRecord): ProtectedSessionRecord {
+    return {
+      ...record,
+      createdAt: new Date(record.createdAt.getTime()),
+      expiresAt: new Date(record.expiresAt.getTime()),
+    };
+  }
+
   function insert(record: ProtectedSessionRecord): void {
-    const copy = { ...record };
+    const copy = cloneSessionRecord(record);
     const mapKey = key(copy.applicationId, copy.sessionIdHash);
     sessions.set(mapKey, copy);
     users(copy.applicationId).add(copy.userLookup, mapKey);
@@ -209,7 +217,7 @@ export function createMemorySessionStore(options?: MemoryStoreOptions): SessionS
       // Track use so fair-share eviction takes the least recently used session.
       usersByApp.get(record.applicationId)?.touch(record.userLookup, mapKey);
       byApp.touch(record.applicationId, mapKey);
-      return record;
+      return cloneSessionRecord(record);
     },
     async deleteByIdHash(q) {
       return removeEntry(key(q.applicationId, q.sessionIdHash));
@@ -297,6 +305,14 @@ export function createMemoryLoginTransactionStore(
     }
   }
 
+  function cloneLoginTransaction(record: ProtectedLoginTransaction): ProtectedLoginTransaction {
+    return {
+      ...record,
+      createdAt: new Date(record.createdAt.getTime()),
+      expiresAt: new Date(record.expiresAt.getTime()),
+    };
+  }
+
   const store: LoginTransactionStore & { [MEMORY_TRANSACTION_STORE_BRAND]: true } = {
     [MEMORY_TRANSACTION_STORE_BRAND]: true,
     supportsClientBucket: true,
@@ -307,7 +323,7 @@ export function createMemoryLoginTransactionStore(
       } else {
         makeRoom(record.createdAt);
       }
-      const copy = { ...record };
+      const copy = cloneLoginTransaction(record);
       transactions.set(mapKey, copy);
       byBinding.add(bindingKey(copy.applicationId, copy.browserBindingHash), mapKey);
       byClient.add(clientKey(copy, mapKey), mapKey);
@@ -323,7 +339,7 @@ export function createMemoryLoginTransactionStore(
         return null;
       }
       removeEntry(mapKey);
-      return record as ConsumedLoginTransaction;
+      return cloneLoginTransaction(record) as ConsumedLoginTransaction;
     },
     async countForBinding(q) {
       return byBinding.size(bindingKey(q.applicationId, q.browserBindingHash));
