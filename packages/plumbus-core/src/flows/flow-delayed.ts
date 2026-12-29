@@ -70,6 +70,15 @@ end
 return redis.call('ZREM', delayedKey, ARGV[1])
 `;
 
+/**
+ * Atomic Lua script: add ARGV[1] to the delayed ZSET (KEYS[1]) with score ARGV[2]
+ * only if it is not already there. Restores an entry after a failed publish without
+ * overwriting a newer deadline, and without relying on the client's `nx` option.
+ */
+export const FLOW_DELAYED_RESTORE_IF_ABSENT_SCRIPT = `
+return redis.call('ZADD', KEYS[1], 'NX', ARGV[2], ARGV[1])
+`;
+
 function isUnsupportedZaddOptionError(err: unknown): boolean {
   const message = err instanceof Error ? err.message : String(err);
   return (
@@ -121,6 +130,23 @@ export interface FlowDelayedPromoterConfig {
 /**
  * Poll the delayed sorted set and promote due executions to the flows queue.
  * Complements the DB poll loop — Redis provides timely wake for durable deployments.
+ *
+ * **Clients with `eval`** (including the built-in one): every conditional write is a
+ * single Lua script, so a deadline rescheduled concurrently is never removed or
+ * overwritten.
+ *
+ * **Legacy clients without `eval`** get a weaker, best-effort guarantee:
+ * - Removal is `ZSCORE` then `ZREM`. A reschedule landing between the two commands is
+ *   removed too. Without `zscore` the score is not checked at all.
+ * - Restoring after a failed publish uses `ZADD NX`, which is atomic. If the client
+ *   rejects `nx`, it is `ZSCORE` then a plain `ZADD`, so a reschedule landing between
+ *   the two is overwritten. Without `zscore` the plain `ZADD` is unconditional.
+ *   A client that ignores `nx` instead of rejecting it always overwrites.
+ *
+ * `WATCH`/`MULTI` is not used: `RedisClient` does not expose it, and `WATCH` state
+ * belongs to the connection, which the promoter shares with the queues. A deadline
+ * lost this way is still stored in `flow_executions.wake_at`, so the DB poll loop wakes
+ * the execution when it is due. Provide `eval` to avoid the race.
  */
 export function createFlowDelayedPromoter(config: FlowDelayedPromoterConfig): {
   start(): void;
@@ -148,18 +174,36 @@ export function createFlowDelayedPromoter(config: FlowDelayedPromoterConfig): {
   let inFlight = false;
   let stopped = false;
 
+  /** Best-effort: never throws, so the caller can rethrow the publish error. */
   async function restoreDelayedEntry(now: number, executionId: string): Promise<void> {
+    if (typeof client.eval === 'function') {
+      // Never fall back to a non-atomic write here: if the script fails, the DB poll
+      // loop recovers the execution, whereas a plain ZADD could overwrite a newer deadline.
+      try {
+        await client.eval(FLOW_DELAYED_RESTORE_IF_ABSENT_SCRIPT, {
+          keys: [delayedKey],
+          arguments: [executionId, String(now)],
+        });
+      } catch {
+        /* recovered by the DB poll loop */
+      }
+      return;
+    }
     if (!client.zadd) return;
     try {
-      // Use ZADD NX when supported so a failed publish never overwrites a newer
-      // wake deadline rescheduled concurrently for the same execution.
       await client.zadd(delayedKey, now, executionId, { nx: true });
     } catch (err) {
       // Only fall back to 3-arg zadd for unsupported-option / syntax / arity errors;
       // never on network, timeout, connection, or WRONGTYPE errors that could
       // overwrite a newer deadline on retry.
       if (!isUnsupportedZaddOptionError(err)) return;
-      await client.zadd(delayedKey, now, executionId).catch(() => {});
+      try {
+        // Legacy client with neither eval nor NX: not atomic (see createFlowDelayedPromoter).
+        if (client.zscore && (await client.zscore(delayedKey, executionId)) != null) return;
+        await client.zadd(delayedKey, now, executionId);
+      } catch {
+        /* recovered by the DB poll loop */
+      }
     }
   }
 
@@ -171,6 +215,7 @@ export function createFlowDelayedPromoter(config: FlowDelayedPromoterConfig): {
       });
       return typeof removed === 'number' ? removed : Number(removed ?? 0);
     }
+    // Legacy client without eval: not atomic (see createFlowDelayedPromoter).
     if (client.zscore) {
       const rawScore = await client.zscore(delayedKey, executionId);
       if (rawScore === null) return 0;

@@ -753,4 +753,125 @@ describe('batched resumeWaitingByEvent', () => {
     expect(rows[1]?.status).toBe(FlowStatus.Created);
     expect(rows[2]?.status).toBe(FlowStatus.Waiting);
   });
+
+  describe('failures on adapters without a usable .returning()', () => {
+    const makeRow = (id: string): MockRow => ({
+      id,
+      flowName: 'flow-a',
+      currentStep: 'wait_a',
+      status: FlowStatus.Waiting,
+      waitingForEvent: 'evt.ready',
+      tenantId: 'tenant-1',
+      leaseToken: null,
+      waitKind: 'event',
+      retryCount: 0,
+      correlationId: `corr-${id}`,
+      state: {},
+    });
+
+    function applyUpdate(rows: MockRow[], values: Record<string, unknown>, where: SQL) {
+      const params = new Set(dialect.sqlToQuery(where).params);
+      const hit = rows.filter((r) => params.has(r.id) && r.status === FlowStatus.Waiting);
+      for (const row of hit) Object.assign(row, values);
+      return { rowCount: hit.length };
+    }
+
+    function makeEngine(db: unknown, woken: string[]) {
+      return createFlowEngine({
+        db: db as any,
+        registry: makeRegistry(),
+        onFlowStepEnqueue: async (id) => {
+          woken.push(id);
+        },
+        stepDeps: { executeCapability: vi.fn(), evaluateCondition: () => true },
+      });
+    }
+
+    it.each([
+      ['throws', async () => Promise.reject(new Error('reconciliation query failed'))],
+      ['returns no row list', async () => undefined],
+    ])('fails instead of guessing when an eager partial update cannot be reconciled: query %s', async (label, reconcile) => {
+      const rows = [makeRow('exec-1'), makeRow('exec-2')];
+      let selects = 0;
+      const db = {
+        select: () => ({
+          from: () => ({
+            where: async () => {
+              selects++;
+              if (selects > 1) return reconcile();
+              const snapshot = rows.map((r) => ({ ...r }));
+              // exec-1 is cancelled between the SELECT and the UPDATE
+              if (rows[0]) rows[0].status = FlowStatus.Cancelled;
+              return snapshot;
+            },
+          }),
+        }),
+        update: () => ({
+          set: (values: Record<string, unknown>) => ({
+            returning: vi.fn(),
+            where: async (where: SQL) => applyUpdate(rows, values, where),
+          }),
+        }),
+      };
+      const woken: string[] = [];
+
+      await expect(
+        makeEngine(db, woken).resumeWaitingByEvent('evt.ready', {}, { tenantId: 'tenant-1' }),
+      ).rejects.toThrow(
+        label === 'throws'
+          ? 'reconciliation query failed'
+          : 'Could not determine which waiting flows were resumed',
+      );
+      expect(selects).toBe(2);
+      expect(woken).toEqual([]);
+      expect(rows.map((r) => r.status)).toEqual([FlowStatus.Cancelled, FlowStatus.Created]);
+    });
+
+    it.each([
+      ['.set() without .returning()', false],
+      ['lazy .where() without .returning()', true],
+    ])('wakes rows already committed one by one before a later row fails: %s', async (_label, lazy) => {
+      const rows = [makeRow('exec-1'), makeRow('exec-2'), makeRow('exec-3')];
+      const db = {
+        select: () => ({
+          from: () => ({ where: async () => rows.map((r) => ({ ...r })) }),
+        }),
+        update: () => ({
+          set: (values: Record<string, unknown>) => {
+            const run = async (where: SQL) => {
+              if (dialect.sqlToQuery(where).params.includes('exec-2')) {
+                throw new Error('DB connection lost on row 2');
+              }
+              return applyUpdate(rows, values, where);
+            };
+            if (!lazy) return { where: run };
+            return {
+              returning: vi.fn(),
+              where: (where: SQL) => ({
+                then: (res: (v: unknown) => void, rej: (e: unknown) => void) =>
+                  run(where).then(res, rej),
+              }),
+            };
+          },
+        }),
+      };
+      const woken: string[] = [];
+      let wokenAtRejection: string[] | undefined;
+
+      await expect(
+        makeEngine(db, woken)
+          .resumeWaitingByEvent('evt.ready', {}, { tenantId: 'tenant-1' })
+          .catch((err: unknown) => {
+            wokenAtRejection = [...woken];
+            throw err;
+          }),
+      ).rejects.toThrow('DB connection lost on row 2');
+      expect(wokenAtRejection).toEqual(['exec-1']);
+      expect(rows.map((r) => r.status)).toEqual([
+        FlowStatus.Created,
+        FlowStatus.Waiting,
+        FlowStatus.Waiting,
+      ]);
+    });
+  });
 });

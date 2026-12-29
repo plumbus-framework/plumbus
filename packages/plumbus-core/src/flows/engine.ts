@@ -11,7 +11,12 @@ import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import { parseDurationToMs, resolveRetryPolicy, retryDelay } from '../config/index.js';
-import { FlowCancelledError, FlowStepAbandonedError, LeaseLostError } from '../errors/index.js';
+import {
+  DataInternalError,
+  FlowCancelledError,
+  FlowStepAbandonedError,
+  LeaseLostError,
+} from '../errors/index.js';
 import { createStructuredLogger } from '../observability/metrics.js';
 import type { EventQueue } from '../events/queue.js';
 import type { AuditService } from '../types/audit.js';
@@ -1424,64 +1429,66 @@ export function createFlowEngine(config: FlowEngineConfig) {
           batchWhereSupportsReturning &&
           typeof (setBuilder as { returning?: unknown }).returning === 'function';
 
-        if (chunk.length === 1 && chunk[0]) {
-          await runSingleUpdate(chunk[0], setBuilder);
-        } else if (setSupportsReturning) {
-          const identityPredicate = group.isNullToken
-            ? and(
-                inArray(
-                  flowExecutionsTable.id,
-                  chunk.map((item) => item.id),
-                ),
-                isNull(flowExecutionsTable.leaseToken),
-              )
-            : sql`(${flowExecutionsTable.id}, ${flowExecutionsTable.leaseToken}) IN (${sql.join(
-                chunk.map((item) => sql`(${item.id}, ${item.leaseToken})`),
-                sql`, `,
-              )})`;
+        try {
+          if (chunk.length === 1 && chunk[0]) {
+            await runSingleUpdate(chunk[0], setBuilder);
+          } else if (setSupportsReturning) {
+            const identityPredicate = group.isNullToken
+              ? and(
+                  inArray(
+                    flowExecutionsTable.id,
+                    chunk.map((item) => item.id),
+                  ),
+                  isNull(flowExecutionsTable.leaseToken),
+                )
+              : sql`(${flowExecutionsTable.id}, ${flowExecutionsTable.leaseToken}) IN (${sql.join(
+                  chunk.map((item) => sql`(${item.id}, ${item.leaseToken})`),
+                  sql`, `,
+                )})`;
 
-          const whereResult = setBuilder.where(
-            and(
-              identityPredicate,
-              eq(flowExecutionsTable.status, FlowStatus.Waiting),
-              eq(flowExecutionsTable.waitingForEvent, eventType),
-              scope ? tenantPredicate(scope.tenantId) : undefined,
-            ),
-          );
+            const whereResult = setBuilder.where(
+              and(
+                identityPredicate,
+                eq(flowExecutionsTable.status, FlowStatus.Waiting),
+                eq(flowExecutionsTable.waitingForEvent, eventType),
+                scope ? tenantPredicate(scope.tenantId) : undefined,
+              ),
+            );
 
-          if (typeof (whereResult as { returning?: unknown })?.returning === 'function') {
-            const updated = await whereResult.returning({
-              id: flowExecutionsTable.id,
-              correlationId: flowExecutionsTable.correlationId,
-            });
-            for (const row of updated) {
-              chunkResumed.push({ id: row.id, correlationId: row.correlationId });
-            }
-          } else {
-            batchWhereSupportsReturning = false;
-            const isLazyQuery =
-              typeof (whereResult as { then?: unknown })?.then === 'function' &&
-              !(whereResult instanceof Promise);
-            if (isLazyQuery) {
-              // Lazy builder did not execute yet: run per-row guarded updates so
-              // partial updates are tracked accurately without dropping any row.
-              for (const item of chunk) {
-                await runSingleUpdate(item);
+            if (typeof (whereResult as { returning?: unknown })?.returning === 'function') {
+              const updated = await whereResult.returning({
+                id: flowExecutionsTable.id,
+                correlationId: flowExecutionsTable.correlationId,
+              });
+              for (const row of updated) {
+                chunkResumed.push({ id: row.id, correlationId: row.correlationId });
               }
             } else {
-              // Eager builder already executed the batch update: await its result and
-              // reconcile partial updates instead of silently dropping them.
-              const result = await whereResult;
-              const affected = getRowsAffected(result);
-              if (affected >= chunk.length) {
+              batchWhereSupportsReturning = false;
+              const isLazyQuery =
+                typeof (whereResult as { then?: unknown })?.then === 'function' &&
+                !(whereResult instanceof Promise);
+              if (isLazyQuery) {
+                // Lazy builder did not execute yet: run per-row guarded updates so
+                // partial updates are tracked accurately without dropping any row.
                 for (const item of chunk) {
-                  chunkResumed.push({ id: item.id, correlationId: item.correlationId });
+                  await runSingleUpdate(item);
                 }
-              } else if (affected > 0) {
-                const chunkById = new Map(chunk.map((item) => [item.id, item]));
-                let rechecked: unknown = null;
-                try {
-                  rechecked = await db
+              } else {
+                // Eager builder already executed the batch update: await its result and
+                // reconcile partial updates instead of silently dropping them.
+                const result = await whereResult;
+                const affected = getRowsAffected(result);
+                if (affected >= chunk.length) {
+                  for (const item of chunk) {
+                    chunkResumed.push({ id: item.id, correlationId: item.correlationId });
+                  }
+                } else if (affected > 0) {
+                  const chunkById = new Map(chunk.map((item) => [item.id, item]));
+                  // Only the database knows which candidates were updated. If this query
+                  // fails, let the error propagate: guessing would report and awaken
+                  // cancelled executions. The DB poll loop recovers the updated rows.
+                  const rechecked: unknown = await db
                     .select({
                       id: flowExecutionsTable.id,
                       correlationId: flowExecutionsTable.correlationId,
@@ -1498,10 +1505,12 @@ export function createFlowEngine(config: FlowEngineConfig) {
                         eq(flowExecutionsTable.updatedAt, now),
                       ),
                     );
-                } catch {
-                  rechecked = null;
-                }
-                if (Array.isArray(rechecked)) {
+                  if (!Array.isArray(rechecked)) {
+                    throw new DataInternalError(
+                      'Could not determine which waiting flows were resumed',
+                      { eventType, candidates: chunk.length, affected },
+                    );
+                  }
                   const seen = new Set<string>();
                   for (const row of rechecked) {
                     const item = chunkById.get(row.id);
@@ -1519,25 +1528,23 @@ export function createFlowEngine(config: FlowEngineConfig) {
                       correlationId: row.correlationId ?? item.correlationId,
                     });
                   }
-                } else {
-                  for (const item of chunk) {
-                    chunkResumed.push({ id: item.id, correlationId: item.correlationId });
-                  }
                 }
               }
             }
+          } else {
+            // Adapter lacks .returning(): fall back to individual guarded updates so concurrently
+            // cancelled/superseded executions are never falsely reported or awakened.
+            for (let j = 0; j < chunk.length; j++) {
+              const item = chunk[j];
+              if (!item) continue;
+              await runSingleUpdate(item, j === 0 ? setBuilder : undefined);
+            }
           }
-        } else {
-          // Adapter lacks .returning(): fall back to individual guarded updates so concurrently
-          // cancelled/superseded executions are never falsely reported or awakened.
-          for (let j = 0; j < chunk.length; j++) {
-            const item = chunk[j];
-            if (!item) continue;
-            await runSingleUpdate(item, j === 0 ? setBuilder : undefined);
-          }
+        } finally {
+          // Per-row updates commit one by one: wake the rows already committed even
+          // when a later row in the chunk fails, then let the error propagate.
+          await wakeChunk(chunkResumed);
         }
-
-        await wakeChunk(chunkResumed);
       }
     }
 

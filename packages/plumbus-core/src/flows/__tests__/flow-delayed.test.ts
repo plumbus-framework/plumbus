@@ -5,6 +5,7 @@ import {
   createFlowDelayedPromoter,
   FLOW_DELAYED_PROMOTE_SCRIPT,
   FLOW_DELAYED_REMOVE_IF_DUE_SCRIPT,
+  FLOW_DELAYED_RESTORE_IF_ABSENT_SCRIPT,
   flowDelayedKey,
   scheduleDelayedFlowWake,
 } from '../flow-delayed.js';
@@ -582,5 +583,106 @@ describe('flow-delayed', () => {
     expect(await promoterEval.promoteOnce()).toBe(1);
     expect(publishedEval).toEqual(['exec-first']);
     expect(evalClient.store.get(delayedKey)?.get('exec-rescheduled')).toBe(futureDeadline);
+  });
+
+  describe('restore after a failed publish on clients with eval or without NX', () => {
+    const prefix = 'plumbus:test:flows';
+    const delayedKey = flowDelayedKey(prefix);
+
+    function addEval(client: ReturnType<typeof mockRedisClient>, restoreError?: Error) {
+      const scripts: string[] = [];
+      client.eval = async (script, { keys, arguments: args }) => {
+        scripts.push(script);
+        const bucket = client.store.get(keys[0] ?? '');
+        const member = args[0] ?? '';
+        const score = Number(args[1]);
+        const current = bucket?.get(member);
+        if (script === FLOW_DELAYED_REMOVE_IF_DUE_SCRIPT) {
+          if (current === undefined || current > score) return 0;
+          bucket?.delete(member);
+          return 1;
+        }
+        expect(script).toBe(FLOW_DELAYED_RESTORE_IF_ABSENT_SCRIPT);
+        if (restoreError) throw restoreError;
+        if (current !== undefined) return 0;
+        bucket?.set(member, score);
+        return 1;
+      };
+      return scripts;
+    }
+
+    function promoterFailingAfter(client: RedisClient, beforeFailure: () => void = () => {}) {
+      return createFlowDelayedPromoter({
+        client,
+        flowsPrefix: prefix,
+        flowsQueue: {
+          async publish() {
+            beforeFailure();
+            throw new Error('EPIPE');
+          },
+          subscribe: () => () => {},
+          close: async () => {},
+        },
+      });
+    }
+
+    it('restores through Lua only, so a wrapper rejecting NX never overwrites a newer deadline', async () => {
+      const client = mockRedisClient();
+      const newer = Date.now() + 300_000;
+      await client.zadd?.(delayedKey, Date.now() - 1_000, 'exec-1');
+      const scripts = addEval(client);
+      const zadd = vi.fn().mockRejectedValue(new Error('ERR syntax error'));
+      client.zadd = zadd;
+
+      const promoter = promoterFailingAfter(client, () => {
+        client.store.get(delayedKey)?.set('exec-1', newer);
+      });
+      await expect(promoter.promoteOnce()).rejects.toThrow('EPIPE');
+
+      expect(scripts).toEqual([
+        FLOW_DELAYED_REMOVE_IF_DUE_SCRIPT,
+        FLOW_DELAYED_RESTORE_IF_ABSENT_SCRIPT,
+      ]);
+      expect(zadd).not.toHaveBeenCalled();
+      expect(client.store.get(delayedKey)?.get('exec-1')).toBe(newer);
+    });
+
+    it('restores an absent entry through Lua', async () => {
+      const client = mockRedisClient();
+      await client.zadd?.(delayedKey, Date.now() - 1_000, 'exec-1');
+      addEval(client);
+
+      await expect(promoterFailingAfter(client).promoteOnce()).rejects.toThrow('EPIPE');
+      expect(client.store.get(delayedKey)?.has('exec-1')).toBe(true);
+    });
+
+    it('keeps the publish error and does not use a plain ZADD when the Lua restore fails', async () => {
+      const client = mockRedisClient();
+      await client.zadd?.(delayedKey, Date.now() - 1_000, 'exec-1');
+      addEval(client, new Error('ERR syntax error'));
+      const zadd = vi.fn(async () => 1);
+      client.zadd = zadd;
+
+      await expect(promoterFailingAfter(client).promoteOnce()).rejects.toThrow('EPIPE');
+      expect(zadd).not.toHaveBeenCalled();
+    });
+
+    it('checks for a newer deadline before the plain ZADD on a client with neither eval nor NX', async () => {
+      const client = mockRedisClient();
+      const newer = Date.now() + 300_000;
+      await client.zadd?.(delayedKey, Date.now() - 1_000, 'exec-1');
+      const zadd = vi.fn(async (_key, _score, _member, options?: { nx?: boolean }) => {
+        if (options?.nx) throw new Error('Unsupported option: nx');
+        return 1;
+      });
+      client.zadd = zadd;
+
+      const promoter = promoterFailingAfter(client, () => {
+        client.store.get(delayedKey)?.set('exec-1', newer);
+      });
+      await expect(promoter.promoteOnce()).rejects.toThrow('EPIPE');
+      expect(zadd).toHaveBeenCalledTimes(1);
+      expect(client.store.get(delayedKey)?.get('exec-1')).toBe(newer);
+    });
   });
 });

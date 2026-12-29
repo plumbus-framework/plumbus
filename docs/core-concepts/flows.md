@@ -159,6 +159,11 @@ one. Since core 0.8.5. Direct calls to the engine's
 `resumeWaitingByEvent(eventType, signal)` without the third `{ tenantId }`
 argument keep the old all-tenant behaviour and log a one-time warning.
 
+If a database update fails part-way through `resumeWaitingByEvent`, the call
+throws, but executions it already resumed are still woken first. If the call
+cannot determine which executions a partial update resumed, it throws without
+waking any of that batch, and the database poll picks up the resumed ones.
+
 ### Delay Step
 
 Pauses for a fixed duration:
