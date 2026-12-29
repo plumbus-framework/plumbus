@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Performance
+
+- Wrap inbound LiveKit `AudioFrame.data` with zero-copy `Uint8Array` views in `forwardRemoteAudio` and `LiveKitTransportProvider`, eliminating per-frame `ArrayBuffer.slice` copies (views share the frame buffer and are non-transferable via `structuredClone(..., { transfer })`).
+- Cache parsed output PCM format once per LiveKit room transport instead of reparsing on every published audio block.
+- Fuse float32 clamping, `NaN`-to-`0` normalization, resampling, and PCM16 quantization into a single pass in `normalizeBrowserCapturedPcm16()`, and remove the unused internal `client/pcm-resample.ts` helper.
+
 ## 0.3.2 — 2026-12-11
 
 Memory-safety and audio cleanup fixes. No peer range changes.

@@ -719,22 +719,23 @@ export function createRoomTransport(
   const sendEvent = createVoiceEventSender(() => room.localParticipant);
   let loggedFirstAudioPublish = false;
 
+  const outputFormat = parsePcmFormat(outputAudioFormat);
+
   const ensurePublished = async () => {
     if (localTrack) return;
-    const format = parsePcmFormat(outputAudioFormat);
-    audioSource = new AudioSource(format.sampleRate, format.channels);
+    audioSource = new AudioSource(outputFormat.sampleRate, outputFormat.channels);
     localTrack = LocalAudioTrack.createAudioTrack(trackName, audioSource);
     const publishOptions = new TrackPublishOptions() as TrackPublishOptions & { name?: string };
     publishOptions.name = trackName;
     await room.localParticipant?.publishTrack(localTrack, publishOptions);
     console.info('[voice-agent] audio track published', {
       trackName,
-      sampleRate: format.sampleRate,
-      channels: format.channels,
+      sampleRate: outputFormat.sampleRate,
+      channels: outputFormat.channels,
     });
   };
 
-  const publisher = createPcmAudioPublisher(parsePcmFormat(outputAudioFormat), async (frame) => {
+  const publisher = createPcmAudioPublisher(outputFormat, async (frame) => {
     await ensurePublished();
     if (audioSource) await audioSource.captureFrame(frame);
   });
@@ -748,13 +749,12 @@ export function createRoomTransport(
     },
     async publishAudio(audio) {
       await publisher.publish(audio);
-      const format = parsePcmFormat(outputAudioFormat);
       if (!loggedFirstAudioPublish) {
         loggedFirstAudioPublish = true;
         console.info('[voice-agent] first agent audio block published', {
           trackName,
           bytes: audio.byteLength,
-          samplesPerChannel: Math.max(1, audio.byteLength / (2 * format.channels)),
+          samplesPerChannel: Math.max(1, audio.byteLength / (2 * outputFormat.channels)),
         });
       }
     },
@@ -800,12 +800,7 @@ async function forwardRemoteAudio(
     stream,
     async (frame) => {
       await onAudio(
-        new Uint8Array(
-          frame.data.buffer.slice(
-            frame.data.byteOffset,
-            frame.data.byteOffset + frame.data.byteLength,
-          ),
-        ),
+        new Uint8Array(frame.data.buffer, frame.data.byteOffset, frame.data.byteLength),
       );
     },
     signal,

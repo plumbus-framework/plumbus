@@ -73,9 +73,15 @@ describe('createRoomTransport output audio rate', () => {
     );
 
     await transport.publishAudio?.(new Uint8Array(960));
+    await transport.publishAudio?.(new Uint8Array(960));
+    await transport.publishAudio?.(new Uint8Array(960));
 
     expect(audioSourceCalls).toEqual([{ sampleRate: 48000, channels: 1 }]);
-    expect(audioFrameCalls).toEqual([{ sampleRate: 48000, channels: 1 }]);
+    expect(audioFrameCalls).toEqual([
+      { sampleRate: 48000, channels: 1 },
+      { sampleRate: 48000, channels: 1 },
+      { sampleRate: 48000, channels: 1 },
+    ]);
   });
 
   it('defaults output rate to the transport audioFormat when outputAudioFormat is omitted', async () => {

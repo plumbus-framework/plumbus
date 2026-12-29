@@ -5,6 +5,9 @@
 ### Performance
 
 - `ConsumedVoiceTokenStore` (`singleUseSessionTokens`) and the provider options cache skip the full expiry sweep at capacity when no entry can have expired (tracking the earliest expiry lower bound). Replay rejection and eviction order are unchanged.
+- `createVoiceSessionBudget()` validates config and usage payloads through a module-hoisted Zod schema with single-read snapshotting, checks caps directly without per-frame state cloning, and returns a frozen `{ allowed: true }` singleton; `VoiceSessionController` caches formatted wire `contentType` strings and always invokes `budget.check()` followed by `budget.record()` so decorated budgets keep custom enforcement.
+- `validateVoiceProviders()` pre-indexes descriptors once per call into O(1) lookup maps (matching explicit catalog builtin priority and last-wins registry precedence without catalog deep-freezing).
+- `parseAudioFormat()` caches frozen `AudioFormatInfo` descriptors in a bounded 64-entry FIFO cache, and `decodeBase64Audio()` / `decodeHexAudio()` decode into a single unpooled buffer to avoid intermediate copies.
 
 ## 0.6.4 — 2026-12-13
 

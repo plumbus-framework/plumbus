@@ -59,7 +59,9 @@ Typical use:
 - admin drills into a provider to fetch voices/models from the live provider API
 - UI stores only the chosen provider/model/voice ids in app config
 
-`validateVoiceProviders({ voices, providers, registry })` reports an issue with `field: 'package'` when a voice references an add-on provider that is not installed or not loaded into `registry`. When the package is present but failed to import (for example a missing LiveKit native binding), factory/HTTP errors include `metadata.loadError` / `voice.provider_package_load_failed` instead of a misleading “run pnpm add” hint.
+`validateVoiceProviders({ voices, providers, registry })` reports an issue with `field: 'package'` when a voice references an add-on provider that is not installed or not loaded into `registry`. When no explicit `catalog` is passed, `validateVoiceProviders` pre-indexes descriptors once per call into O(1) lookup maps (preserving built-in priority and last-wins registry precedence without constructing or deep-freezing a full catalog snapshot). When the package is present but failed to import (for example a missing LiveKit native binding), factory/HTTP errors include `metadata.loadError` / `voice.provider_package_load_failed` instead of a misleading “run pnpm add” hint.
+
+In `@plumbus/voice/provider-kit`, `parseAudioFormat()` caches parsed `AudioFormatInfo` descriptors in a bounded 64-entry FIFO cache and returns deeply frozen objects so hot audio-chunk paths avoid repeated regex parsing and callers cannot mutate shared cache entries.
 
 ## Custom provider registration
 
