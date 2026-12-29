@@ -831,5 +831,308 @@ describe('Deepdub TTS via @deepdub/node SDK', () => {
       }
       expect(received).toBe(BURST);
     });
+
+    it('re-acquires cleanly across 3 overlapping streams so a stale client never disconnects a newer replacement client', async () => {
+      interface FakeClientStats {
+        id: number;
+        connected: boolean;
+        disconnects: number;
+        generates: string[];
+      }
+      const clients: FakeClientStats[] = [];
+      let releaseConnect1: (() => void) | undefined;
+      let releaseStream3: (() => void) | undefined;
+      let s3AllPromise: Promise<Uint8Array[]> | undefined;
+      const controller1 = new AbortController();
+
+      const factory = () => {
+        const stats: FakeClientStats = {
+          id: clients.length + 1,
+          connected: false,
+          disconnects: 0,
+          generates: [],
+        };
+        clients.push(stats);
+        return {
+          async connect() {
+            if (stats.id === 1) {
+              await new Promise<void>((resolve) => {
+                releaseConnect1 = resolve;
+              });
+            }
+            stats.connected = true;
+            return {};
+          },
+          generateToBuffer(text: string, params: Record<string, unknown> = {}) {
+            stats.generates.push(text);
+            if (!stats.connected) {
+              throw new Error('WebSocket is not connected. Call connect() first.');
+            }
+            const onChunk = params.onChunk as (c: Uint8Array) => void;
+            if (text === 'stream-1') {
+              onChunk(new Uint8Array([stats.id, 1]));
+              // Synchronously abort stream 1 and launch stream 3 BEFORE stream 2's
+              // already-queued await continuation for client 1 runs.
+              controller1.abort();
+              const stream3 = provider.synthesizeStream('stream-3', undefined);
+              s3AllPromise = (async () => {
+                const out: Uint8Array[] = [];
+                for await (const chunk of stream3) {
+                  out.push(chunk);
+                }
+                return out;
+              })();
+              return new Promise(() => undefined);
+            }
+            if (text === 'stream-3') {
+              onChunk(new Uint8Array([stats.id, 3]));
+              return new Promise<Uint8Array>((resolve) => {
+                releaseStream3 = () => {
+                  onChunk(new Uint8Array([stats.id, 33]));
+                  resolve(new Uint8Array([stats.id, 33]));
+                };
+              });
+            }
+            onChunk(new Uint8Array([stats.id, 2]));
+            return Promise.resolve(new Uint8Array([stats.id, 2]));
+          },
+          disconnect() {
+            stats.connected = false;
+            stats.disconnects += 1;
+          },
+        };
+      };
+
+      const provider = createDeepdubProvider(factory, { targetGender: 'female' });
+
+      // Stream 1 and Stream 2 both await the same initial connect (client 1).
+      const stream1 = provider.synthesizeStream('stream-1', undefined, controller1.signal);
+      const stream2 = provider.synthesizeStream('stream-2', undefined);
+
+      const s1FirstPromise = stream1.next();
+      const s2AllPromise = (async () => {
+        const out: Uint8Array[] = [];
+        for await (const chunk of stream2) {
+          out.push(chunk);
+        }
+        return out;
+      })();
+
+      // Allow both streams to attach to client 1's connectPromise.
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(releaseConnect1).toBeDefined();
+
+      releaseConnect1?.();
+
+      const [s1First, s2Chunks] = await Promise.all([s1FirstPromise, s2AllPromise]);
+      expect(s3AllPromise).toBeDefined();
+      releaseStream3?.();
+      const s3Chunks = await s3AllPromise;
+
+      expect(s1First.done).toBe(true);
+      // Stream 2 must NOT have generated on dead client 1 or disconnected client 2.
+      expect(clients).toHaveLength(2);
+      expect(clients[0]?.disconnects).toBe(1);
+      expect(clients[0]?.generates).toEqual(['stream-1']);
+      expect(clients[1]?.disconnects).toBe(0);
+      expect(clients[1]?.generates).toContain('stream-2');
+      expect(clients[1]?.generates).toContain('stream-3');
+      // Both stream 2 and stream 3 succeeded cleanly on client 2 with no retry exhaustion.
+      expect(s2Chunks.map((c) => Array.from(c))).toEqual([[2, 2]]);
+      expect(s3Chunks?.map((c) => Array.from(c))).toEqual([
+        [2, 3],
+        [2, 33],
+      ]);
+    });
+
+    it('stale retry backoff never disconnects a newer replacement client owned by another stream', async () => {
+      interface FakeClientStats {
+        id: number;
+        disconnects: number;
+        generates: string[];
+      }
+      const clients: FakeClientStats[] = [];
+      let releaseStream3: (() => void) | undefined;
+      let stream1EnteredBackoff: (() => void) | undefined;
+      const stream1BackoffPromise = new Promise<void>((resolve) => {
+        stream1EnteredBackoff = resolve;
+      });
+
+      const factory = () => {
+        const stats: FakeClientStats = {
+          id: clients.length + 1,
+          disconnects: 0,
+          generates: [],
+        };
+        clients.push(stats);
+        return {
+          async connect() {
+            return {};
+          },
+          generateToBuffer(text: string, params: Record<string, unknown> = {}) {
+            stats.generates.push(text);
+            const onChunk = params.onChunk as (c: Uint8Array) => void;
+            // Client 1 and client 2 fail stream-1 with disconnect; client 2 also hosts stream-2 which aborts.
+            if (text === 'stream-1' && stats.id <= 2) {
+              if (stats.id === 2) {
+                stream1EnteredBackoff?.();
+              }
+              throw new Error('WebSocket is not connected. Call connect() first.');
+            }
+            if (text === 'stream-2') {
+              onChunk(new Uint8Array([stats.id, 2]));
+              return new Promise(() => undefined);
+            }
+            if (text === 'stream-3') {
+              onChunk(new Uint8Array([stats.id, 3]));
+              return new Promise<Uint8Array>((resolve) => {
+                releaseStream3 = () => {
+                  onChunk(new Uint8Array([stats.id, 33]));
+                  resolve(new Uint8Array([stats.id, 33]));
+                };
+              });
+            }
+            onChunk(new Uint8Array([stats.id, 1]));
+            return Promise.resolve(new Uint8Array([stats.id, 1]));
+          },
+          disconnect() {
+            stats.disconnects += 1;
+          },
+        };
+      };
+
+      const provider = createDeepdubProvider(
+        factory,
+        { targetGender: 'female' },
+        { reconnectDelayMs: 30 },
+      );
+
+      const s1Promise = (async () => {
+        const out: Uint8Array[] = [];
+        for await (const chunk of provider.synthesizeStream('stream-1', undefined)) {
+          out.push(chunk);
+        }
+        return out;
+      })();
+
+      // Wait until stream-1 failed on client 2 and is sleeping before retry attempt 2.
+      await stream1BackoffPromise;
+      // Stream 2 attaches to client 2 and aborts, replacing client 2.
+      const c2 = new AbortController();
+      const stream2 = provider.synthesizeStream('stream-2', undefined, c2.signal);
+      expect((await stream2.next()).done).toBe(false);
+      c2.abort();
+      expect((await stream2.next()).done).toBe(true);
+
+      // Stream 3 connects healthy client 3 BEFORE stream-1 wakes from backoff.
+      const stream3 = provider.synthesizeStream('stream-3', undefined);
+      const s3First = await stream3.next();
+      expect(s3First.done).toBe(false);
+      expect(Array.from(s3First.value as Uint8Array)).toEqual([3, 3]);
+
+      // Stream-1 wakes from backoff with stale failedClient = client 2:
+      // #resetClient(client 2) must NOT disconnect healthy client 3!
+      const s1Chunks = await s1Promise;
+      releaseStream3?.();
+      const s3Rest: Uint8Array[] = [];
+      for await (const chunk of stream3) {
+        s3Rest.push(chunk);
+      }
+
+      expect(clients).toHaveLength(3);
+      expect(clients[0]?.disconnects).toBe(1);
+      expect(clients[1]?.disconnects).toBe(1);
+      expect(clients[2]?.disconnects).toBe(0);
+      expect(s1Chunks.map((c) => Array.from(c))).toEqual([[3, 1]]);
+      expect(s3Rest.map((c) => Array.from(c))).toEqual([[3, 33]]);
+    });
+
+    it('refreshes lastUsedAt on connect and does not discard an idle-aged socket while an unsettled stream is bound to it', async () => {
+      vi.useFakeTimers();
+      try {
+        let connects = 0;
+        let disconnects = 0;
+        let releaseFirst: (() => void) | undefined;
+        let failSecond = true;
+
+        const factory = () => ({
+          async connect() {
+            connects += 1;
+            return {};
+          },
+          generateToBuffer(text: string, params: Record<string, unknown> = {}) {
+            const onChunk = params.onChunk as (c: Uint8Array) => void;
+            if (text === 'long-running') {
+              onChunk(new Uint8Array([1]));
+              return new Promise<Uint8Array>((resolve) => {
+                releaseFirst = () => {
+                  onChunk(new Uint8Array([2]));
+                  resolve(new Uint8Array([2]));
+                };
+              });
+            }
+            if (text === 'failing-turn' && failSecond) {
+              failSecond = false;
+              return Promise.reject(new Error('invalid voice prompt'));
+            }
+            onChunk(new Uint8Array([9]));
+            return Promise.resolve(new Uint8Array([9]));
+          },
+          disconnect() {
+            disconnects += 1;
+          },
+        });
+
+        const provider = createDeepdubProvider(
+          factory,
+          { targetGender: 'female' },
+          { idleReconnectMs: 20 },
+        );
+
+        // Start a long-running stream on client 1, then advance past idleReconnectMs.
+        const longStream = provider.synthesizeStream('long-running', undefined);
+        const firstChunk = await longStream.next();
+        expect(firstChunk.done).toBe(false);
+        expect(connects).toBe(1);
+
+        await vi.advanceTimersByTimeAsync(40);
+
+        // Starting another stream while longStream is still unsettled must NOT discard client 1.
+        const overlapChunks: Uint8Array[] = [];
+        for await (const chunk of provider.synthesizeStream('overlap', undefined)) {
+          overlapChunks.push(chunk);
+        }
+        expect(overlapChunks).toHaveLength(1);
+        expect(connects).toBe(1);
+        expect(disconnects).toBe(0);
+
+        // Finish longStream cleanly.
+        releaseFirst?.();
+        const secondChunk = await longStream.next();
+        expect(secondChunk.done).toBe(false);
+        expect((await longStream.next()).done).toBe(true);
+
+        // Now go idle past idleReconnectMs with NO unsettled streams -> next turn reconnects.
+        await vi.advanceTimersByTimeAsync(40);
+        // Even if the new turn fails before #startGeneration finishes, connect() refreshed
+        // #lastUsedAt so an immediate follow-up turn reuses client 2 instead of reconnecting again.
+        await expect(async () => {
+          for await (const _chunk of provider.synthesizeStream('failing-turn', undefined)) {
+            // drain
+          }
+        }).rejects.toThrow('invalid voice prompt');
+        expect(connects).toBe(2);
+        expect(disconnects).toBe(1);
+
+        for await (const _chunk of provider.synthesizeStream('after-failure', undefined)) {
+          // drain
+        }
+        expect(connects).toBe(2);
+        expect(disconnects).toBe(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 });

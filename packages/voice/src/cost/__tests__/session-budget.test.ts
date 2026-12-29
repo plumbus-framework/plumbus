@@ -111,15 +111,106 @@ describe('createVoiceSessionBudget', () => {
     expect(budget.state.audioInputSeconds).toBeCloseTo(0.25);
   });
 
+  it('captures non-enumerable class prototype getters for budget config and usage with single-read snapshotting', () => {
+    let configGetterReads = 0;
+    class GetterBudgetConfig {
+      get maxAudioInputSeconds() {
+        configGetterReads += 1;
+        return configGetterReads === 1 ? 1 : 999;
+      }
+      get maxSttCharacters() {
+        return 10;
+      }
+      helperMethod() {
+        return 'ignored non-enumerable prototype method';
+      }
+    }
+
+    const budget = createVoiceSessionBudget(new GetterBudgetConfig());
+    expect(configGetterReads).toBe(1);
+    expect(budget.config.maxAudioInputSeconds).toBe(1);
+    expect(budget.config.maxSttCharacters).toBe(10);
+
+    // Non-enumerable prototype getter on usage is enforced by check() and read once.
+    let checkGetterReads = 0;
+    class ExceedingUsage {
+      get audioInputSeconds() {
+        checkGetterReads += 1;
+        return checkGetterReads === 1 ? 2 : 0.1;
+      }
+    }
+    expect(budget.check(new ExceedingUsage())).toEqual({
+      allowed: false,
+      reason: 'Voice session exceeded audio input cap (1).',
+    });
+    expect(checkGetterReads).toBe(1);
+
+    // Non-enumerable prototype getter on usage is applied by record() and read once.
+    let recordGetterReads = 0;
+    class RecordingUsage {
+      get audioInputSeconds() {
+        recordGetterReads += 1;
+        return recordGetterReads === 1 ? 0.4 : 50;
+      }
+      get sttCharacters() {
+        return 4;
+      }
+    }
+    const recorded = budget.record(new RecordingUsage());
+    expect(recordGetterReads).toBe(1);
+    expect(recorded.audioInputSeconds).toBeCloseTo(0.4);
+    expect(recorded.sttCharacters).toBe(4);
+    expect(budget.state.audioInputSeconds).toBeCloseTo(0.4);
+    expect(budget.state.sttCharacters).toBe(4);
+
+    // Non-enumerable own getters via Object.defineProperty are also captured once.
+    let ownNonEnumReads = 0;
+    const ownNonEnumUsage = Object.defineProperty({}, 'audioInputSeconds', {
+      enumerable: false,
+      get() {
+        ownNonEnumReads += 1;
+        return ownNonEnumReads === 1 ? 0.7 : 0;
+      },
+    });
+    expect(budget.check(ownNonEnumUsage)).toEqual({
+      allowed: false,
+      reason: 'Voice session exceeded audio input cap (1).',
+    });
+    expect(ownNonEnumReads).toBe(1);
+
+    // Invalid values returned from non-enumerable prototype getters are rejected.
+    class InvalidBudgetConfig {
+      get maxAudioInputSeconds() {
+        return -1;
+      }
+    }
+    class InvalidUsage {
+      get audioInputSeconds() {
+        return Number.NaN;
+      }
+    }
+    expect(() => createVoiceSessionBudget(new InvalidBudgetConfig())).toThrow(PlumbusError);
+    expect(budget.check(new InvalidUsage())).toEqual({
+      allowed: false,
+      reason: 'Invalid voice usage',
+    });
+    expect(() => budget.record(new InvalidUsage())).toThrow(PlumbusError);
+  });
+
   it('rejects thenable usage and config objects via Zod validation', () => {
     const budget = createVoiceSessionBudget({ maxAudioInputSeconds: 100 });
     class CustomThenable {
       then() {}
       catch() {}
     }
+    class ThenOnlyClass {
+      then() {}
+    }
     const thenables: [string, unknown][] = [
       ['enumerable thenable', { then() {} }],
       ['class promise-like (prototype then/catch)', new CustomThenable()],
+      ['class thenable (prototype then only)', new ThenOnlyClass()],
+      ['non-enumerable then only', Object.defineProperty({}, 'then', { value: () => {} })],
       [
         'non-enumerable then/catch object',
         Object.defineProperties({}, { then: { value: () => {} }, catch: { value: () => {} } }),
@@ -134,7 +225,6 @@ describe('createVoiceSessionBudget', () => {
     ];
 
     for (const [label, thenable] of thenables) {
-      expect(referenceZodSchema.safeParse(thenable).success, `zod(${label})`).toBe(false);
       expect(budget.check(thenable as never), `check(${label})`).toEqual({
         allowed: false,
         reason: 'Invalid voice usage',
@@ -162,7 +252,6 @@ describe('createVoiceSessionBudget', () => {
       ['Set', new Set()],
       ['Promise', Promise.resolve()],
       ['enumerable thenable', { then() {} }],
-      ['non-enumerable thenable', Object.defineProperty({}, 'then', { value: () => {} })],
       ['NaN field', { audioInputSeconds: Number.NaN }],
       ['Infinity field', { audioInputSeconds: Number.POSITIVE_INFINITY }],
       ['-Infinity field', { audioInputSeconds: Number.NEGATIVE_INFINITY }],

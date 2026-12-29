@@ -26,12 +26,41 @@ export interface VoiceSessionBudget {
 const ALLOWED_BUDGET_CHECK: VoiceSessionBudgetCheck = Object.freeze({ allowed: true });
 
 const nonNegativeFiniteSchema = z.number().finite().nonnegative();
-const budgetRecordSchema = z.record(nonNegativeFiniteSchema.optional());
+const optionalNonNegativeFiniteSchema = nonNegativeFiniteSchema.optional();
+
+// Explicit z.object() schemas read each known field once via input[key], capturing
+// both own enumerable properties and non-enumerable/prototype class getters while
+// rejecting thenables and invalid extra properties via Zod.
+const budgetConfigSchema = z
+  .object({
+    maxConnectionMinutes: optionalNonNegativeFiniteSchema,
+    maxParticipantMinutes: optionalNonNegativeFiniteSchema,
+    maxAudioInputSeconds: optionalNonNegativeFiniteSchema,
+    maxConcurrentStreams: optionalNonNegativeFiniteSchema,
+    maxSttCharacters: optionalNonNegativeFiniteSchema,
+    maxSessionDurationSeconds: optionalNonNegativeFiniteSchema,
+    idleTimeoutSeconds: optionalNonNegativeFiniteSchema,
+    then: z.undefined().optional(),
+  })
+  .catchall(optionalNonNegativeFiniteSchema);
+
+const budgetUsageSchema = z
+  .object({
+    connectionMinutes: optionalNonNegativeFiniteSchema,
+    participantMinutes: optionalNonNegativeFiniteSchema,
+    audioInputSeconds: optionalNonNegativeFiniteSchema,
+    audioOutputSeconds: optionalNonNegativeFiniteSchema,
+    characters: optionalNonNegativeFiniteSchema,
+    concurrentStreams: optionalNonNegativeFiniteSchema,
+    sttCharacters: optionalNonNegativeFiniteSchema,
+    then: z.undefined().optional(),
+  })
+  .catchall(optionalNonNegativeFiniteSchema);
 
 export function createVoiceSessionBudget(
   config: VoiceSessionBudgetConfig = {},
 ): VoiceSessionBudget {
-  const parsedConfig = budgetRecordSchema.safeParse(config);
+  const parsedConfig = budgetConfigSchema.safeParse(config);
   if (!parsedConfig.success) {
     throw new PlumbusError(ErrorCode.Validation, 'Invalid voice session budget');
   }
@@ -129,14 +158,14 @@ export function createVoiceSessionBudget(
       return { ...state };
     },
     check(nextUsage = {}) {
-      const parsed = budgetRecordSchema.safeParse(nextUsage);
+      const parsed = budgetUsageSchema.safeParse(nextUsage);
       if (!parsed.success) {
         return { allowed: false, reason: 'Invalid voice usage' };
       }
       return checkLimits(parsed.data);
     },
     record(usage) {
-      const parsed = budgetRecordSchema.safeParse(usage);
+      const parsed = budgetUsageSchema.safeParse(usage);
       if (!parsed.success) {
         throw new PlumbusError(ErrorCode.Validation, 'Invalid voice usage');
       }
