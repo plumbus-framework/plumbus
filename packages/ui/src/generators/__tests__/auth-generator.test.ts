@@ -338,6 +338,7 @@ function loadAuthModule(transport: 'bearer' | 'session', fetchImpl: typeof fetch
 
   let hookState: Record<string, unknown> | undefined;
   let stateInitialized = false;
+  let refObj: { current: unknown } | undefined;
   const pendingEffects: Array<() => undefined | (() => void)> = [];
   const fakeReact = {
     createContext: () => ({ Provider: () => null }),
@@ -347,6 +348,12 @@ function loadAuthModule(transport: 'bearer' | 'session', fetchImpl: typeof fetch
       pendingEffects.push(fn);
     },
     useMemo: <T>(fn: () => T) => fn(),
+    useRef: <T>(initial: T) => {
+      if (!refObj) {
+        refObj = { current: initial };
+      }
+      return refObj as { current: T };
+    },
     useState: <T>(initial: T) => {
       if (!stateInitialized) {
         hookState = initial as Record<string, unknown>;
@@ -610,6 +617,199 @@ describe('bearer refreshSession runtime coalescing and generation guards', () =>
     expect(await refreshAPromise).toBeNull();
     expect(mod.getStoredToken?.()).toBe(tokB);
   });
+
+  it('keeps pending login(B) alive when an overlapping refresh of token A completes first', async () => {
+    const refreshADeferred = createDeferred<Response>();
+    const loginBDeferred = createDeferred<Response>();
+    const tokA = makeFutureJwt('user-a');
+    const tokARotated = makeFutureJwt('user-a-rotated');
+    const tokB = makeFutureJwt('user-b');
+    let refreshFetches = 0;
+
+    const { mod, mountUseAuth, getHookState } = loadAuthModule('bearer', (async (
+      url: string | URL | Request,
+    ) => {
+      const target = String(url);
+      if (target.endsWith('/api/auth/refresh')) {
+        refreshFetches += 1;
+        return refreshADeferred.promise;
+      }
+      if (target.endsWith('/api/auth/login')) {
+        return loginBDeferred.promise;
+      }
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch);
+
+    mod.setStoredToken?.(tokA);
+    const auth = mountUseAuth();
+    // Mount started Refresh A for tokA
+    expect(refreshFetches).toBe(1);
+
+    // Start login('B') while token A is still stored and Refresh A is in flight
+    const loginPromise = auth.login({ email: 'b@example.com', password: 'secret' });
+
+    // A refresh triggered during pending login is also suppressed (does not invalidate login B)
+    const midLoginRefresh = await (mod.refreshSession?.() as Promise<{ userId: string } | null>);
+    expect(midLoginRefresh).toBeNull();
+    expect(refreshFetches).toBe(1);
+
+    // Refresh A completes BEFORE login('B') completes
+    refreshADeferred.resolve(
+      new Response(
+        JSON.stringify({
+          token: tokARotated,
+          user: { userId: 'user-a', roles: [], scopes: [], provider: 'jwt' },
+        }),
+        { status: 200 },
+      ),
+    );
+    await new Promise((r) => setTimeout(r, 0));
+
+    // Now login('B') resolves — must commit tokB and update React state to user-b
+    loginBDeferred.resolve(
+      new Response(
+        JSON.stringify({
+          token: tokB,
+          user: { userId: 'user-b', roles: ['member'], scopes: [], provider: 'jwt' },
+        }),
+        { status: 200 },
+      ),
+    );
+    await loginPromise;
+
+    expect(mod.getStoredToken?.()).toBe(tokB);
+    expect(getHookState()?.isLoading).toBe(false);
+    expect(getHookState()?.isAuthenticated).toBe(true);
+    expect((getHookState()?.user as { userId: string } | null)?.userId).toBe('user-b');
+  });
+
+  it('settles bearer mount isLoading to false and authenticates Tab 1 user after two-tab token rotation', async () => {
+    const firstRefresh = createDeferred<Response>();
+    const secondRefresh = createDeferred<Response>();
+    const tok1 = makeFutureJwt('tab1-initial');
+    const tok2 = makeFutureJwt('tab1-rotated');
+    const tok3 = makeFutureJwt('tab2-synced');
+    const seenHeaders: string[] = [];
+
+    const { mod, store, mountUseAuth, getHookState } = loadAuthModule('bearer', (async (
+      url: string | URL | Request,
+      init?: RequestInit,
+    ) => {
+      if (String(url).endsWith('/api/auth/refresh')) {
+        const authHeader = String((init?.headers as Record<string, string>)?.Authorization ?? '');
+        seenHeaders.push(authHeader);
+        return authHeader === `Bearer ${tok1}` ? firstRefresh.promise : secondRefresh.promise;
+      }
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch);
+
+    mod.setStoredToken?.(tok1);
+    mountUseAuth();
+    expect(getHookState()?.isLoading).toBe(true);
+    expect(seenHeaders).toEqual([`Bearer ${tok1}`]);
+
+    // Simulate Tab 1 rotating localStorage while Tab 2's mount refresh of tok1 is in flight
+    store.set('plumbus_auth_token', tok2);
+
+    // Tab 2's refresh with already-consumed tok1 returns 401 -> stale because storage now holds tok2
+    firstRefresh.resolve(new Response('{}', { status: 401 }));
+    await new Promise((r) => setTimeout(r, 0));
+
+    // Tab 2 automatically retries with Tab 1's rotated token tok2
+    expect(seenHeaders).toEqual([`Bearer ${tok1}`, `Bearer ${tok2}`]);
+    secondRefresh.resolve(
+      new Response(
+        JSON.stringify({
+          token: tok3,
+          user: { userId: 'tab1-user', roles: ['member'], scopes: [], provider: 'jwt' },
+        }),
+        { status: 200 },
+      ),
+    );
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(getHookState()?.isLoading).toBe(false);
+    expect(getHookState()?.isAuthenticated).toBe(true);
+    expect((getHookState()?.user as { userId: string } | null)?.userId).toBe('tab1-user');
+    expect(mod.getStoredToken?.()).toBe(tok3);
+  });
+
+  it('settles bearer mount isLoading to false when exported logout() runs during mount refresh', async () => {
+    const mountRefresh = createDeferred<Response>();
+    const tokA = makeFutureJwt('user-a');
+
+    const { mod, mountUseAuth, getHookState } = loadAuthModule('bearer', (async (
+      url: string | URL | Request,
+    ) => {
+      if (String(url).endsWith('/api/auth/refresh')) {
+        return mountRefresh.promise;
+      }
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch);
+
+    mod.setStoredToken?.(tokA);
+    mountUseAuth();
+    expect(getHookState()?.isLoading).toBe(true);
+
+    // Call exported logout() outside the hook while mount refresh is in flight
+    await mod.logout?.();
+
+    // Delayed mount refresh finishes after logout — must settle isLoading: false and stay logged out
+    mountRefresh.resolve(
+      new Response(
+        JSON.stringify({
+          token: makeFutureJwt('user-a-stale'),
+          user: { userId: 'user-a', roles: [], scopes: [], provider: 'jwt' },
+        }),
+        { status: 200 },
+      ),
+    );
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(mod.getStoredToken?.()).toBeNull();
+    expect(getHookState()?.isLoading).toBe(false);
+    expect(getHookState()?.isAuthenticated).toBe(false);
+    expect(getHookState()?.user).toBeNull();
+  });
+
+  it('settles handleLogin isLoading to false when exported logout() supersedes an in-flight login', async () => {
+    const loginDeferred = createDeferred<Response>();
+
+    const { mod, mountUseAuth, getHookState } = loadAuthModule('bearer', (async (
+      url: string | URL | Request,
+    ) => {
+      if (String(url).endsWith('/api/auth/login')) {
+        return loginDeferred.promise;
+      }
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch);
+
+    const auth = mountUseAuth();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(getHookState()?.isLoading).toBe(false);
+
+    const loginPromise = auth.login({ email: 'b@example.com', password: 'secret' });
+    expect(getHookState()?.isLoading).toBe(true);
+
+    // Exported logout() runs while handleLogin is still in flight
+    await mod.logout?.();
+
+    loginDeferred.resolve(
+      new Response(
+        JSON.stringify({
+          token: makeFutureJwt('user-b'),
+          user: { userId: 'user-b', roles: [], scopes: [], provider: 'jwt' },
+        }),
+        { status: 200 },
+      ),
+    );
+    await loginPromise;
+
+    expect(mod.getStoredToken?.()).toBeNull();
+    expect(getHookState()?.isLoading).toBe(false);
+    expect(getHookState()?.isAuthenticated).toBe(false);
+    expect(getHookState()?.user).toBeNull();
+  });
 });
 
 describe('session transport loadSession/logout generation guards', () => {
@@ -712,6 +912,145 @@ describe('session transport loadSession/logout generation guards', () => {
     );
     expect(await p1).toBeNull();
     expect(await p2).toBeNull();
+    expect(mod.getCsrfToken?.()).toBe('fresh-csrf');
+  });
+
+  it('suppresses loadSession() while logout() is in flight so delayed responses never restore user or CSRF', async () => {
+    const logoutDeferred = createDeferred<Response>();
+    let sessionFetches = 0;
+
+    const { mod } = loadAuthModule('session', (async (url: string | URL | Request) => {
+      const target = String(url);
+      if (target.endsWith('/auth/logout')) {
+        return logoutDeferred.promise;
+      }
+      if (target.endsWith('/auth/session')) {
+        sessionFetches += 1;
+        return new Response(
+          JSON.stringify({
+            authenticated: true,
+            user: { userId: 'restored-user', roles: ['admin'], scopes: [], provider: 'oidc' },
+            csrfToken: 'restored-csrf',
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch);
+
+    mod.setCsrfToken?.('initial-csrf');
+    const logoutPromise = mod.logout?.() as Promise<void>;
+    expect(mod.getCsrfToken?.()).toBeNull();
+
+    // Calling loadSession() while logout() is in flight must return null immediately without fetching
+    const midLogoutUser = await (mod.loadSession?.() as Promise<{ userId: string } | null>);
+    expect(midLogoutUser).toBeNull();
+    expect(sessionFetches).toBe(0);
+    expect(mod.getCsrfToken?.()).toBeNull();
+
+    logoutDeferred.resolve(new Response('{}', { status: 200 }));
+    await logoutPromise;
+
+    expect(sessionFetches).toBe(0);
+    expect(mod.getCsrfToken?.()).toBeNull();
+
+    // After logout completes, a subsequent loadSession() works normally
+    const afterLogoutUser = await (mod.loadSession?.() as Promise<{ userId: string } | null>);
+    expect(sessionFetches).toBe(1);
+    expect(afterLogoutUser?.userId).toBe('restored-user');
+    expect(mod.getCsrfToken?.()).toBe('restored-csrf');
+  });
+
+  it('settles session mount isLoading to false when exported logout() runs during mount loadSession()', async () => {
+    const mountSession = createDeferred<Response>();
+    let sessionFetches = 0;
+
+    const { mod, mountUseAuth, getHookState } = loadAuthModule('session', (async (
+      url: string | URL | Request,
+    ) => {
+      if (String(url).endsWith('/auth/session')) {
+        sessionFetches += 1;
+        return mountSession.promise;
+      }
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch);
+
+    mountUseAuth();
+    expect(getHookState()?.isLoading).toBe(true);
+    expect(sessionFetches).toBe(1);
+
+    // Exported logout() runs outside the hook while mount loadSession() is in flight
+    await mod.logout?.();
+
+    // Stale mount loadSession() resolves — must not restore user/CSRF or reload, and must settle isLoading: false
+    mountSession.resolve(
+      new Response(
+        JSON.stringify({
+          authenticated: true,
+          user: { userId: 'stale-user', roles: [], scopes: [], provider: 'oidc' },
+          csrfToken: 'stale-csrf',
+        }),
+        { status: 200 },
+      ),
+    );
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(sessionFetches).toBe(1);
+    expect(mod.getCsrfToken?.()).toBeNull();
+    expect(getHookState()?.isLoading).toBe(false);
+    expect(getHookState()?.isAuthenticated).toBe(false);
+    expect(getHookState()?.user).toBeNull();
+  });
+
+  it('reloads once (bounded) and settles session mount isLoading to false on non-logout invalidation', async () => {
+    const firstSession = createDeferred<Response>();
+    const secondSession = createDeferred<Response>();
+    let sessionFetches = 0;
+
+    const { mod, mountUseAuth, getHookState } = loadAuthModule('session', (async (
+      url: string | URL | Request,
+    ) => {
+      if (String(url).endsWith('/auth/session')) {
+        sessionFetches += 1;
+        return sessionFetches === 1 ? firstSession.promise : secondSession.promise;
+      }
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch);
+
+    mountUseAuth();
+    expect(getHookState()?.isLoading).toBe(true);
+
+    // Non-logout generation bump while mount loadSession() is in flight
+    mod.startLogin?.('oidc');
+
+    firstSession.resolve(
+      new Response(
+        JSON.stringify({
+          authenticated: true,
+          user: { userId: 'stale-user', roles: [], scopes: [], provider: 'oidc' },
+          csrfToken: 'stale-csrf',
+        }),
+        { status: 200 },
+      ),
+    );
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(sessionFetches).toBe(2);
+    secondSession.resolve(
+      new Response(
+        JSON.stringify({
+          authenticated: true,
+          user: { userId: 'fresh-user', roles: ['member'], scopes: [], provider: 'oidc' },
+          csrfToken: 'fresh-csrf',
+        }),
+        { status: 200 },
+      ),
+    );
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(getHookState()?.isLoading).toBe(false);
+    expect(getHookState()?.isAuthenticated).toBe(true);
+    expect((getHookState()?.user as { userId: string } | null)?.userId).toBe('fresh-user');
     expect(mod.getCsrfToken?.()).toBe('fresh-csrf');
   });
 });

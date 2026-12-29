@@ -78,7 +78,7 @@ async function refreshAuthOnce(
     headers: { Authorization: \`Bearer \${token}\` },
   });
 
-  if (generation !== authGeneration || (await readToken()) !== token) {
+  if ((await readToken()) !== token || generation !== authGeneration) {
     return getAuthState();
   }
 
@@ -88,7 +88,7 @@ async function refreshAuthOnce(
   }
 
   const data = (await response.json()) as { token: string; user?: unknown };
-  if (generation !== authGeneration || (await readToken()) !== token) {
+  if ((await readToken()) !== token || generation !== authGeneration) {
     return getAuthState();
   }
 
@@ -97,7 +97,9 @@ async function refreshAuthOnce(
 }
 
 export async function refreshAuth(): Promise<AuthState> {
+  const generation = authGeneration;
   const { token, user } = await readStorage();
+  if (generation !== authGeneration) return getAuthState();
   if (!token) return { status: 'anonymous' };
   if (
     refreshInFlight &&
@@ -106,7 +108,6 @@ export async function refreshAuth(): Promise<AuthState> {
   ) {
     return refreshInFlight;
   }
-  const generation = authGeneration;
   const run = refreshAuthOnce(token, user, generation).finally(() => {
     if (refreshInFlight === run) {
       refreshInFlight = null;

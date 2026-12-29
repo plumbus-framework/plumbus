@@ -282,6 +282,123 @@ describe('generateAuthStore', () => {
     });
     expect(await store2.authHeaders?.()).toEqual({ Authorization: 'Bearer tok-b-rotated' });
   });
+
+  it('rechecks authGeneration after await readToken() when clearAuth() or setAuthToken() runs mid-read', async () => {
+    const file = generateAuthStore({
+      appName: 'Demo',
+      apiBaseUrl: 'https://api.example.com',
+      registryEntries: [],
+    });
+    const js = ts.transpileModule(file.content, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+
+    const createDeferred = <T>() => {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    };
+
+    const makeHarness = (
+      suspendOnReadTokenCall: number,
+      fetchImpl: (url: string, init?: { headers?: Record<string, string> }) => Promise<Response>,
+    ) => {
+      const backing: Record<string, unknown> = {
+        plumbus_auth_token: 'tok-a',
+        plumbus_auth_user: { id: 'user-a' },
+      };
+      let readTokenCalls = 0;
+      const readTokenStarted = createDeferred<void>();
+      const readTokenGate = createDeferred<Record<string, unknown>>();
+
+      const browserMock = {
+        storage: {
+          local: {
+            async get(keys: string | string[]) {
+              const list = Array.isArray(keys) ? keys : [keys];
+              const isReadToken = list.length === 1 && list[0] === 'plumbus_auth_token';
+              if (isReadToken) {
+                readTokenCalls += 1;
+                if (readTokenCalls === suspendOnReadTokenCall) {
+                  readTokenStarted.resolve();
+                  return readTokenGate.promise;
+                }
+              }
+              const out: Record<string, unknown> = {};
+              for (const k of list) {
+                if (k in backing) out[k] = backing[k];
+              }
+              return out;
+            },
+            async set(items: Record<string, unknown>) {
+              Object.assign(backing, items);
+            },
+            async remove(keys: string | string[]) {
+              for (const k of Array.isArray(keys) ? keys : [keys]) {
+                delete backing[k];
+              }
+            },
+          },
+        },
+      };
+
+      const store: Record<string, (...args: unknown[]) => Promise<unknown>> = {};
+      new Function('exports', 'browser', 'fetch', js)(store, browserMock, fetchImpl);
+      return { store, readTokenStarted, readTokenGate };
+    };
+
+    // Case 1: clearAuth() runs while the 2nd await readToken() (post-json, pre-setAuthToken) is suspended
+    const h1 = makeHarness(
+      2,
+      async () =>
+        new Response(JSON.stringify({ token: 'tok-a-rotated', user: { id: 'user-a' } }), {
+          status: 200,
+        }),
+    );
+    const refresh1 = h1.store.refreshAuth?.();
+    await h1.readTokenStarted.promise;
+    await h1.store.clearAuth?.();
+    // Resolve the suspended readToken() with the stale pre-clear token snapshot
+    h1.readTokenGate.resolve({ plumbus_auth_token: 'tok-a' });
+    expect(await refresh1).toEqual({ status: 'anonymous' });
+    expect(await h1.store.getAuthState?.()).toEqual({ status: 'anonymous' });
+    expect(await h1.store.authHeaders?.()).toEqual({});
+
+    // Case 2: setAuthToken('tok-b') runs while the 1st await readToken() (post-fetch 401, pre-clearAuth) is suspended
+    const h2 = makeHarness(1, async () => new Response('{}', { status: 401 }));
+    const refresh2 = h2.store.refreshAuth?.();
+    await h2.readTokenStarted.promise;
+    await h2.store.setAuthToken?.('tok-b', { id: 'user-b' });
+    // Resolve the suspended readToken() with the stale pre-switch token snapshot
+    h2.readTokenGate.resolve({ plumbus_auth_token: 'tok-a' });
+    expect(await refresh2).toEqual({
+      status: 'authenticated',
+      token: 'tok-b',
+      user: { id: 'user-b' },
+    });
+    expect(await h2.store.authHeaders?.()).toEqual({ Authorization: 'Bearer tok-b' });
+
+    // Case 3: setAuthToken('tok-b') runs while the 2nd await readToken() (post-json 200, pre-setAuthToken) is suspended
+    const h3 = makeHarness(
+      2,
+      async () =>
+        new Response(JSON.stringify({ token: 'tok-a-rotated', user: { id: 'user-a' } }), {
+          status: 200,
+        }),
+    );
+    const refresh3 = h3.store.refreshAuth?.();
+    await h3.readTokenStarted.promise;
+    await h3.store.setAuthToken?.('tok-b', { id: 'user-b' });
+    h3.readTokenGate.resolve({ plumbus_auth_token: 'tok-a' });
+    expect(await refresh3).toEqual({
+      status: 'authenticated',
+      token: 'tok-b',
+      user: { id: 'user-b' },
+    });
+    expect(await h3.store.authHeaders?.()).toEqual({ Authorization: 'Bearer tok-b' });
+  });
 });
 
 describe('generateBackground', () => {
