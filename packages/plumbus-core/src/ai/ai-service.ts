@@ -151,23 +151,55 @@ function resolveReasoningOverride(
 // Module-level WeakMap so `AIService.withContext()` and sibling service instances
 // reuse converted Zod→JSON provider schemas for static schemas without leaking
 // unreachable schemas. Dynamic schemas (z.lazy, z.default, z.catch, z.effects, or
-// accessor-backed object shapes) bypass the cache, live shape guards invalidate
-// mutated `z.late.object()` schemas, and cached schemas are deeply frozen so
-// custom adapters cannot mutate shared state across tenants/services.
+// accessor-backed object shapes) bypass the cache, live guards invalidate mutated
+// `z.late.object()` shapes and mutable union/enum/tuple collections, and cached
+// JSON schemas are recursively frozen so custom adapters cannot mutate shared state
+// across tenants/services.
 interface CachedProviderSchemaEntry {
   schema: Record<string, unknown>;
   shapeGuards?: Array<{
     shapeFn: () => unknown;
     expectedFields: [string, unknown][];
   }>;
+  arrayGuards?: Array<{
+    source: readonly unknown[];
+    expectedItems: unknown[];
+  }>;
+  recordGuards?: Array<{
+    source: Record<string, unknown>;
+    expectedEntries: [string, unknown][];
+  }>;
 }
 
 const sharedResponseSchemaCache = new WeakMap<z.ZodTypeAny, CachedProviderSchemaEntry>();
 
+function freezeJsonSchema<T>(value: T, seen = new Set<object>()): T {
+  if (value === null || typeof value !== 'object') return value;
+  const obj = value as object;
+  if (seen.has(obj)) return value;
+  seen.add(obj);
+  if (Array.isArray(obj)) {
+    for (let i = 0; i < obj.length; i++) {
+      freezeJsonSchema(obj[i], seen);
+    }
+  } else {
+    for (const key of Object.keys(obj)) {
+      freezeJsonSchema((obj as Record<string, unknown>)[key], seen);
+    }
+  }
+  return Object.freeze(value);
+}
+
+interface ProviderSchemaGuards {
+  shapeGuards: NonNullable<CachedProviderSchemaEntry['shapeGuards']>;
+  arrayGuards: NonNullable<CachedProviderSchemaEntry['arrayGuards']>;
+  recordGuards: NonNullable<CachedProviderSchemaEntry['recordGuards']>;
+}
+
 function isCacheableProviderZodSchema(
   schema: unknown,
   seen: Set<unknown>,
-  guards: NonNullable<CachedProviderSchemaEntry['shapeGuards']>,
+  guards: ProviderSchemaGuards,
 ): boolean {
   if (!schema || typeof schema !== 'object') return false;
   if (seen.has(schema)) return true;
@@ -199,7 +231,7 @@ function isCacheableProviderZodSchema(
       expectedFields.push([key, desc.value]);
       if (!isCacheableProviderZodSchema(desc.value, seen, guards)) return false;
     }
-    guards.push({ shapeFn: shapeFn as () => unknown, expectedFields });
+    guards.shapeGuards.push({ shapeFn: shapeFn as () => unknown, expectedFields });
     if (def.catchall && !isCacheableProviderZodSchema(def.catchall, seen, guards)) return false;
     return true;
   }
@@ -214,8 +246,26 @@ function isCacheableProviderZodSchema(
   ) {
     return isCacheableProviderZodSchema(def.innerType ?? def.type, seen, guards);
   }
+  if (typeName === 'ZodEnum') {
+    if (!Array.isArray(def.values)) return false;
+    guards.arrayGuards.push({ source: def.values, expectedItems: [...def.values] });
+    return true;
+  }
+  if (typeName === 'ZodNativeEnum') {
+    if (!def.values || typeof def.values !== 'object') return false;
+    const source = def.values as Record<string, unknown>;
+    const expectedEntries: [string, unknown][] = [];
+    for (const key of Object.keys(source)) {
+      const desc = Object.getOwnPropertyDescriptor(source, key);
+      if (!desc || desc.get !== undefined || desc.set !== undefined) return false;
+      expectedEntries.push([key, desc.value]);
+    }
+    guards.recordGuards.push({ source, expectedEntries });
+    return true;
+  }
   if (typeName === 'ZodTuple') {
     const items = Array.isArray(def.items) ? def.items : [];
+    guards.arrayGuards.push({ source: items, expectedItems: [...items] });
     for (const item of items) {
       if (!isCacheableProviderZodSchema(item, seen, guards)) return false;
     }
@@ -237,6 +287,7 @@ function isCacheableProviderZodSchema(
   }
   if (typeName === 'ZodUnion' || typeName === 'ZodDiscriminatedUnion') {
     const options = Array.isArray(def.options) ? def.options : [];
+    guards.arrayGuards.push({ source: options, expectedItems: [...options] });
     for (const opt of options) {
       if (!isCacheableProviderZodSchema(opt, seen, guards)) return false;
     }
@@ -257,27 +308,55 @@ function isCacheableProviderZodSchema(
   return true;
 }
 
-function areProviderShapeGuardsValid(guards: CachedProviderSchemaEntry['shapeGuards']): boolean {
-  if (!guards || guards.length === 0) return true;
-  for (const guard of guards) {
-    const shape = guard.shapeFn();
-    if (!shape || typeof shape !== 'object') return false;
-    const proto = Object.getPrototypeOf(shape);
-    if (proto !== Object.prototype && proto !== null) return false;
-    if (Object.getOwnPropertySymbols(shape).length > 0) return false;
-    const keys = Object.keys(shape);
-    if (keys.length !== guard.expectedFields.length) return false;
-    for (let i = 0; i < keys.length; i++) {
-      const pair = guard.expectedFields[i];
-      if (!pair || keys[i] !== pair[0]) return false;
-      const desc = Object.getOwnPropertyDescriptor(shape, pair[0]);
-      if (
-        !desc ||
-        desc.get !== undefined ||
-        desc.set !== undefined ||
-        !Object.is(desc.value, pair[1])
-      ) {
-        return false;
+function areProviderSchemaGuardsValid(entry: CachedProviderSchemaEntry): boolean {
+  if (entry.shapeGuards) {
+    for (const guard of entry.shapeGuards) {
+      const shape = guard.shapeFn();
+      if (!shape || typeof shape !== 'object') return false;
+      const proto = Object.getPrototypeOf(shape);
+      if (proto !== Object.prototype && proto !== null) return false;
+      if (Object.getOwnPropertySymbols(shape).length > 0) return false;
+      const keys = Object.keys(shape);
+      if (keys.length !== guard.expectedFields.length) return false;
+      for (let i = 0; i < keys.length; i++) {
+        const pair = guard.expectedFields[i];
+        if (!pair || keys[i] !== pair[0]) return false;
+        const desc = Object.getOwnPropertyDescriptor(shape, pair[0]);
+        if (
+          !desc ||
+          desc.get !== undefined ||
+          desc.set !== undefined ||
+          !Object.is(desc.value, pair[1])
+        ) {
+          return false;
+        }
+      }
+    }
+  }
+  if (entry.arrayGuards) {
+    for (const guard of entry.arrayGuards) {
+      if (guard.source.length !== guard.expectedItems.length) return false;
+      for (let i = 0; i < guard.expectedItems.length; i++) {
+        if (!Object.is(guard.source[i], guard.expectedItems[i])) return false;
+      }
+    }
+  }
+  if (entry.recordGuards) {
+    for (const guard of entry.recordGuards) {
+      const keys = Object.keys(guard.source);
+      if (keys.length !== guard.expectedEntries.length) return false;
+      for (let i = 0; i < keys.length; i++) {
+        const pair = guard.expectedEntries[i];
+        if (!pair || keys[i] !== pair[0]) return false;
+        const desc = Object.getOwnPropertyDescriptor(guard.source, pair[0]);
+        if (
+          !desc ||
+          desc.get !== undefined ||
+          desc.set !== undefined ||
+          !Object.is(desc.value, pair[1])
+        ) {
+          return false;
+        }
       }
     }
   }
@@ -290,22 +369,23 @@ function getCachedProviderJsonSchema(
 ): Record<string, unknown> {
   const cached = sharedResponseSchemaCache.get(schema);
   if (cached) {
-    if (areProviderShapeGuardsValid(cached.shapeGuards)) {
+    if (areProviderSchemaGuardsValid(cached)) {
       return cached.schema;
     }
     sharedResponseSchemaCache.delete(schema);
   }
-  const guards: NonNullable<CachedProviderSchemaEntry['shapeGuards']> = [];
+  const guards: ProviderSchemaGuards = { shapeGuards: [], arrayGuards: [], recordGuards: [] };
   const cacheable = isCacheableProviderZodSchema(schema, new Set(), guards);
   const converted = zodToProviderJsonSchema(schema, { promptName });
   if (!cacheable) {
     return converted.schema;
   }
-  const frozen = deepFreeze(converted.schema);
-  sharedResponseSchemaCache.set(
-    schema,
-    guards.length > 0 ? { schema: frozen, shapeGuards: guards } : { schema: frozen },
-  );
+  const frozen = freezeJsonSchema(converted.schema);
+  const entry: CachedProviderSchemaEntry = { schema: frozen };
+  if (guards.shapeGuards.length > 0) entry.shapeGuards = guards.shapeGuards;
+  if (guards.arrayGuards.length > 0) entry.arrayGuards = guards.arrayGuards;
+  if (guards.recordGuards.length > 0) entry.recordGuards = guards.recordGuards;
+  sharedResponseSchemaCache.set(schema, entry);
   return frozen;
 }
 

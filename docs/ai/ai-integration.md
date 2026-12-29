@@ -1084,7 +1084,7 @@ await rag.ingest({
 });
 ```
 
-> **Tuning `embedConcurrency`:** Defaults to `1` (sequential batches) to preserve predictable provider rate-limit and spend behavior — especially with providers that already fan out internally (such as Bedrock's default concurrency of 4, where `embedConcurrency: 8` can reach 32 in-flight requests). Setting `embedConcurrency > 1` runs up to N `provider.embed()` batches concurrently while preserving deterministic chunk order, serializing `onEmbeddingCost` callbacks, and aborting sibling batches immediately on the first error or caller abort. When combined with `insertPerBatch: true`, scheduling is bounded to a sliding window of `embedConcurrency` batches ahead of the next uninserted batch so slow early batches cannot cause unbounded memory growth.
+> **Tuning `embedConcurrency`:** Defaults to `1` (sequential batches) to preserve predictable provider rate-limit and spend behavior — especially with providers that already fan out internally (such as Bedrock's default concurrency of 4, where `embedConcurrency: 8` can reach 32 in-flight requests). Setting `embedConcurrency > 1` runs up to N `provider.embed()` batches concurrently while preserving deterministic chunk order, serializing `onEmbeddingCost` callbacks, and aborting the shared `AbortSignal` on the first error or caller abort (in-flight sibling cancellation depends on the provider adapter honoring `request.signal`; adapters that ignore `signal`, such as Bedrock's `embed()`, still complete already-dispatched batches). When combined with `insertPerBatch: true`, scheduling is bounded to a sliding window of `embedConcurrency` batches ahead of the next uninserted batch so slow early batches cannot cause unbounded memory growth.
 
 ### Chunking
 

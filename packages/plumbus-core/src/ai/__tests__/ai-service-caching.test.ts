@@ -189,6 +189,57 @@ describe('AI Service caching optimizations', () => {
       expect(() => {
         ((seenSchemas[0] as any).properties.nested as Record<string, unknown>).tampered = true;
       }).toThrow(TypeError);
+
+      // 5. Mutating a z.union() options array in place invalidates the cache
+      seenSchemas.length = 0;
+      const unionOptions: [z.ZodLiteral<string>, z.ZodLiteral<string>] = [
+        z.literal('tenant-a'),
+        z.literal('shared'),
+      ];
+      const unionSchema = z.object({ tag: z.union(unionOptions) });
+      const unionProvider = createMockProvider({
+        complete: vi.fn(async (req) => {
+          seenSchemas.push(req.responseSchema);
+          return {
+            content: JSON.stringify({ tag: 'shared' }),
+            model: 'gpt-4o',
+            usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+            finishReason: 'stop',
+          };
+        }),
+      });
+      const unionService = createAIService(
+        singleProviderConfig(unionProvider, { enableStrictStructuredOutputs: true }),
+      );
+      await unionService.extract({ schema: unionSchema, text: 'a' });
+      unionOptions[0] = z.literal('tenant-b');
+      await unionService.extract({ schema: unionSchema, text: 'b' });
+      expect(JSON.stringify(seenSchemas[0])).toContain('tenant-a');
+      expect(JSON.stringify(seenSchemas[1])).toContain('tenant-b');
+      expect(JSON.stringify(seenSchemas[1])).not.toContain('tenant-a');
+
+      // 6. Schema with properties literally named `_def` and `safeParse` is still deeply frozen
+      seenSchemas.length = 0;
+      const trickySchema = z.object({ _def: z.string(), safeParse: z.string() });
+      const trickyProvider = createMockProvider({
+        complete: vi.fn(async (req) => {
+          seenSchemas.push(req.responseSchema);
+          return {
+            content: '{"_def":"a","safeParse":"b"}',
+            model: 'gpt-4o',
+            usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+            finishReason: 'stop',
+          };
+        }),
+      });
+      const trickyService = createAIService(
+        singleProviderConfig(trickyProvider, { enableStrictStructuredOutputs: true }),
+      );
+      await trickyService.extract({ schema: trickySchema, text: 'ok' });
+      expect(Object.isFrozen((seenSchemas[0] as any).properties)).toBe(true);
+      expect(() => {
+        ((seenSchemas[0] as any).properties as Record<string, unknown>).tampered = true;
+      }).toThrow(TypeError);
     });
   });
 

@@ -1076,5 +1076,67 @@ describe('RAG Pipeline bounded concurrent embedding batches', () => {
     ).rejects.toThrow('mid-flight cancel');
     expect(midInsertSpy).not.toHaveBeenCalled();
     expect(midCostCalls).toBeGreaterThanOrEqual(1);
+
+    // 5. Throwing onEmbeddingCost immediately aborts sibling in-flight embed requests
+    let costAbortSiblings = 0;
+    let costStarted = 0;
+    const costThrowStart = performance.now();
+    const costThrowPipeline = createRAGPipeline({
+      provider: {
+        name: 'mock',
+        complete: async () => {
+          throw new Error('unused');
+        },
+        async *stream() {
+          yield { type: 'done' as const };
+        },
+        embed(req: { texts: string[]; signal?: AbortSignal }) {
+          const idx = costStarted++;
+          if (idx === 0) {
+            return Promise.resolve({
+              embeddings: req.texts.map(() => [1]),
+              model: 'mock-embed',
+              usage: { totalTokens: 1 },
+              cost: 5,
+            });
+          }
+          return new Promise((resolve, reject) => {
+            const onAbort = () => {
+              costAbortSiblings++;
+              reject(new Error('aborted by cost throw'));
+            };
+            if (req.signal?.aborted) {
+              onAbort();
+              return;
+            }
+            req.signal?.addEventListener('abort', onAbort, { once: true });
+            setTimeout(() => {
+              req.signal?.removeEventListener('abort', onAbort);
+              resolve({
+                embeddings: req.texts.map(() => [1]),
+                model: 'mock-embed',
+                usage: { totalTokens: 1 },
+              });
+            }, 500);
+          });
+        },
+      },
+      vectorStore: createInMemoryVectorStore(),
+      chunkConfig: { strategy: 'fixed', maxChunkSize: 10, overlap: 0 },
+      embeddingBatchSize: 1,
+      embedConcurrency: 4,
+      onEmbeddingCost() {
+        throw new Error('budget exceeded');
+      },
+    });
+    await expect(
+      costThrowPipeline.ingest({
+        documentId: 'doc-cost-throw',
+        content: 'x'.repeat(80),
+        source: 's.txt',
+      }),
+    ).rejects.toThrow('budget exceeded');
+    expect(performance.now() - costThrowStart).toBeLessThan(250);
+    expect(costAbortSiblings).toBeGreaterThanOrEqual(1);
   });
 });
