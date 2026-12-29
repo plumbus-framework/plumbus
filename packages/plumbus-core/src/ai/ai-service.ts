@@ -146,6 +146,56 @@ function resolveReasoningOverride(
 // Module-level WeakMap so `AIService.withContext()` and sibling service instances
 // reuse converted Zod→JSON provider schemas without leaking unreachable schemas.
 const sharedResponseSchemaCache = new WeakMap<z.ZodTypeAny, Record<string, unknown>>();
+const CLASSIFY_LABELS_SCHEMA = z.array(z.string());
+
+function getCachedProviderJsonSchema(
+  schema: z.ZodTypeAny,
+  promptName: string,
+): Record<string, unknown> {
+  const cached = sharedResponseSchemaCache.get(schema);
+  if (cached) return cached;
+  const converted = zodToProviderJsonSchema(schema, { promptName });
+  sharedResponseSchemaCache.set(schema, converted.schema);
+  return converted.schema;
+}
+
+let cachedDecisionRuntime: DecisionRuntimeModule | undefined;
+let cachedDecisionRuntimePromise: Promise<DecisionRuntimeModule> | undefined;
+
+function defaultLoadDecisionRuntime(): Promise<DecisionRuntimeModule> {
+  // Runtime loading keeps the shared package's core error/Zod imports out of initialization.
+  const packageName = '@plumbus/ai-decision';
+  return import(packageName) as Promise<DecisionRuntimeModule>;
+}
+
+/**
+ * @internal Memoizes dynamic loading of `@plumbus/ai-decision`, clearing the
+ * cached promise on rejection so transient load errors can retry cleanly.
+ */
+export function loadDecisionRuntime(
+  loader: () => Promise<DecisionRuntimeModule> = defaultLoadDecisionRuntime,
+): Promise<DecisionRuntimeModule> {
+  if (cachedDecisionRuntime) return Promise.resolve(cachedDecisionRuntime);
+  if (!cachedDecisionRuntimePromise) {
+    cachedDecisionRuntimePromise = loader().then(
+      (mod) => {
+        cachedDecisionRuntime = mod;
+        return mod;
+      },
+      (err) => {
+        cachedDecisionRuntimePromise = undefined;
+        throw err;
+      },
+    );
+  }
+  return cachedDecisionRuntimePromise;
+}
+
+/** @internal Clears cached `@plumbus/ai-decision` runtime (for tests). */
+export function resetDecisionRuntimeCache(): void {
+  cachedDecisionRuntime = undefined;
+  cachedDecisionRuntimePromise = undefined;
+}
 
 /** Operations recorded after the fact by speech layers, not sent through a provider adapter. */
 const UNRESERVED_OPERATIONS = new Set<string>(['transcribe', 'synthesize', 'transport']);
@@ -162,7 +212,6 @@ export function createAIService(config: AIServiceConfig): AIService {
     onAICostRecorded,
     spendLimiter,
   } = config;
-  const responseSchemaCache = sharedResponseSchemaCache;
 
   /** Who a call is for, as spending limits see it. */
   function spendContext(operation: string, costContext: AICostContext | undefined) {
@@ -269,12 +318,7 @@ export function createAIService(config: AIServiceConfig): AIService {
       return undefined;
     }
 
-    const cached = responseSchemaCache.get(promptDef.output);
-    if (cached) return cached;
-
-    const converted = zodToProviderJsonSchema(promptDef.output, { promptName });
-    responseSchemaCache.set(promptDef.output, converted.schema);
-    return converted.schema;
+    return getCachedProviderJsonSchema(promptDef.output, promptName);
   }
 
   function getTypedAIErrorStatus(err: unknown): 'refused' | 'incomplete' | 'failed' {
@@ -834,9 +878,7 @@ export function createAIService(config: AIServiceConfig): AIService {
     project: (result: DecisionResult<Q>) => unknown = (result) => result.answers,
   ): Promise<DecisionResult<Q>> {
     const costContext = params.costContext ? { ...params.costContext } : undefined;
-    // Runtime loading keeps the shared package's core error/Zod imports out of initialization.
-    const packageName = '@plumbus/ai-decision';
-    const runtime = (await import(packageName)) as DecisionRuntimeModule;
+    const runtime = cachedDecisionRuntime ?? (await loadDecisionRuntime());
     let securedInput: Record<string, unknown> = {};
     let warnings: string[] | undefined;
     let decisionName: string | undefined;
@@ -1439,7 +1481,7 @@ export function createAIService(config: AIServiceConfig): AIService {
         model: config.defaultModel,
         responseFormat: 'json',
         responseSchema: config.enableStrictStructuredOutputs
-          ? zodToProviderJsonSchema(params.schema, { promptName: 'extract' }).schema
+          ? getCachedProviderJsonSchema(params.schema, 'extract')
           : undefined,
         signal: params.signal,
       };
@@ -1598,12 +1640,12 @@ export function createAIService(config: AIServiceConfig): AIService {
         model: requestedModel,
         responseFormat: 'json',
         responseSchema: config.enableStrictStructuredOutputs
-          ? zodToProviderJsonSchema(z.array(z.string()), { promptName: 'classify' }).schema
+          ? getCachedProviderJsonSchema(CLASSIFY_LABELS_SCHEMA, 'classify')
           : undefined,
         signal: params.signal,
       };
 
-      const schema = z.array(z.string());
+      const schema = CLASSIFY_LABELS_SCHEMA;
       let validated: Awaited<ReturnType<typeof generateWithValidation<string[]>>>;
       try {
         validated = await generateWithValidation(activeProvider, request, schema, {

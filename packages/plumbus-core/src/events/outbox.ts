@@ -54,14 +54,21 @@ export const idempotencyTable = pgTable(
 /**
  * Dead-letter table — events that exhausted retries.
  */
-export const deadLetterTable = pgTable('event_dead_letter', {
-  id: uuid('id').defaultRandom().primaryKey(),
-  eventId: text('event_id').notNull(),
-  eventType: text('event_type').notNull(),
-  payload: jsonb('payload').notNull(),
-  consumerId: text('consumer_id'),
-  lastError: text('last_error'),
-  retryCount: text('retry_count').notNull(),
-  failedAt: timestamp('failed_at', { withTimezone: true }).defaultNow().notNull(),
-  metadata: jsonb('metadata'),
-});
+export const deadLetterTable = pgTable(
+  'event_dead_letter',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    eventId: text('event_id').notNull(),
+    eventType: text('event_type').notNull(),
+    payload: jsonb('payload').notNull(),
+    consumerId: text('consumer_id'),
+    lastError: text('last_error'),
+    retryCount: text('retry_count').notNull(),
+    failedAt: timestamp('failed_at', { withTimezone: true }).defaultNow().notNull(),
+    metadata: jsonb('metadata'),
+  },
+  (table) => [
+    index('event_dead_letter_failed_at_idx').on(table.failedAt),
+    index('event_dead_letter_event_id_idx').on(table.eventId),
+  ],
+);
