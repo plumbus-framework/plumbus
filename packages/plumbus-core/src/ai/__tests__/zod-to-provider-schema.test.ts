@@ -132,4 +132,157 @@ describe('zodToProviderJsonSchema', () => {
       'second.prompt: empty enum',
     );
   });
+
+  it('bypasses caching for counter-based dynamic ZodDefault schemas', () => {
+    let i = 0;
+    const schema = z.object({ n: z.number().default(() => ++i) });
+
+    const first = zodToProviderJsonSchema(schema);
+    const second = zodToProviderJsonSchema(schema);
+
+    expect(second).not.toBe(first);
+    const firstDefault = (first.schema.properties as Record<string, Record<string, unknown>>).n
+      ?.default as number;
+    const secondDefault = (second.schema.properties as Record<string, Record<string, unknown>>).n
+      ?.default as number;
+    expect(firstDefault).toBeGreaterThan(0);
+    expect(secondDefault).toBeGreaterThan(firstDefault);
+    expect(Object.isFrozen(first)).toBe(false);
+    expect(Object.isFrozen(second)).toBe(false);
+  });
+
+  it('bypasses caching for nested dynamic ZodDefault inside arrays, objects, optionals, and unions', () => {
+    let arrayVal = 1;
+    const arraySchema = z.object({
+      items: z.array(z.number().default(() => arrayVal)),
+    });
+    const arrayFirst = zodToProviderJsonSchema(arraySchema);
+    arrayVal = 2;
+    const arraySecond = zodToProviderJsonSchema(arraySchema);
+    expect(
+      (
+        (arrayFirst.schema.properties as Record<string, Record<string, unknown>>).items
+          ?.items as Record<string, unknown>
+      )?.default,
+    ).toBe(1);
+    expect(
+      (
+        (arraySecond.schema.properties as Record<string, Record<string, unknown>>).items
+          ?.items as Record<string, unknown>
+      )?.default,
+    ).toBe(2);
+
+    let nestedVal = 1;
+    const nestedObjectSchema = z.object({
+      inner: z.object({ n: z.number().default(() => nestedVal) }),
+    });
+    const nestedFirst = zodToProviderJsonSchema(nestedObjectSchema);
+    nestedVal = 2;
+    const nestedSecond = zodToProviderJsonSchema(nestedObjectSchema);
+    expect(
+      (
+        (nestedFirst.schema.properties as Record<string, Record<string, unknown>>).inner
+          ?.properties as Record<string, Record<string, unknown>>
+      )?.n?.default,
+    ).toBe(1);
+    expect(
+      (
+        (nestedSecond.schema.properties as Record<string, Record<string, unknown>>).inner
+          ?.properties as Record<string, Record<string, unknown>>
+      )?.n?.default,
+    ).toBe(2);
+
+    let optionalVal = 1;
+    const optionalSchema = z.object({
+      opt: z
+        .number()
+        .default(() => optionalVal)
+        .optional(),
+    });
+    const optFirst = zodToProviderJsonSchema(optionalSchema);
+    optionalVal = 2;
+    const optSecond = zodToProviderJsonSchema(optionalSchema);
+    expect(
+      (optFirst.schema.properties as Record<string, Record<string, unknown>>).opt?.default,
+    ).toBe(1);
+    expect(
+      (optSecond.schema.properties as Record<string, Record<string, unknown>>).opt?.default,
+    ).toBe(2);
+
+    let unionVal = 1;
+    const unionSchema = z.object({
+      choice: z.union([z.string(), z.number().default(() => unionVal)]),
+    });
+    const unionFirst = zodToProviderJsonSchema(unionSchema);
+    unionVal = 2;
+    const unionSecond = zodToProviderJsonSchema(unionSchema);
+    expect(
+      (
+        (unionFirst.schema.properties as Record<string, Record<string, unknown>>).choice
+          ?.anyOf as Record<string, unknown>[]
+      )?.[1]?.default,
+    ).toBe(1);
+    expect(
+      (
+        (unionSecond.schema.properties as Record<string, Record<string, unknown>>).choice
+          ?.anyOf as Record<string, unknown>[]
+      )?.[1]?.default,
+    ).toBe(2);
+  });
+
+  it('bypasses caching for z.lazy schemas returning dynamic definitions', () => {
+    let version = 'v1';
+    const lazySchema = z.object({
+      payload: z.lazy(() => z.object({ rev: z.literal(version) })),
+    });
+
+    const first = zodToProviderJsonSchema(lazySchema);
+    version = 'v2';
+    const second = zodToProviderJsonSchema(lazySchema);
+
+    expect(second).not.toBe(first);
+    expect(
+      (
+        (first.schema.properties as Record<string, Record<string, unknown>>).payload
+          ?.properties as Record<string, Record<string, unknown>>
+      )?.rev?.const,
+    ).toBe('v1');
+    expect(
+      (
+        (second.schema.properties as Record<string, Record<string, unknown>>).payload
+          ?.properties as Record<string, Record<string, unknown>>
+      )?.rev?.const,
+    ).toBe('v2');
+  });
+
+  it('does not freeze app-owned objects or arrays nested inside .default()', () => {
+    const appDefault = { properties: [{ q: 1 }] };
+    const schema = z.object({
+      filter: z
+        .object({
+          properties: z.array(z.object({ q: z.number() })),
+        })
+        .default(appDefault),
+    });
+
+    const result = zodToProviderJsonSchema(schema);
+    expect(Object.isFrozen(result)).toBe(false);
+    expect(Object.isFrozen(appDefault)).toBe(false);
+    expect(Object.isFrozen(appDefault.properties)).toBe(false);
+    expect(Object.isFrozen(appDefault.properties[0])).toBe(false);
+
+    appDefault.properties.push({ q: 2 });
+    if (appDefault.properties[0]) {
+      appDefault.properties[0].q = 99;
+    }
+    expect(appDefault.properties).toEqual([{ q: 99 }, { q: 2 }]);
+  });
+
+  it('still caches static schemas that have a property literally named "default"', () => {
+    const schema = z.object({ default: z.string() });
+    const first = zodToProviderJsonSchema(schema);
+    const second = zodToProviderJsonSchema(schema);
+    expect(second).toBe(first);
+    expect(Object.isFrozen(first)).toBe(true);
+  });
 });

@@ -220,6 +220,9 @@ describe('toMcpValidationIssues', () => {
     expect(
       toMcpValidationIssues([Object.assign(new Date(), { path: ['a'], code: 'x' })]),
     ).toBeUndefined();
+    expect(
+      toMcpValidationIssues([{ then() {}, catch() {}, path: ['a'], code: 'x', message: 'secret' }]),
+    ).toBeUndefined();
     // Mixed valid + invalid elements fail the entire list (all-or-nothing parity with z.array)
     expect(
       toMcpValidationIssues([

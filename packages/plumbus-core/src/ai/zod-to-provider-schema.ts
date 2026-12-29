@@ -44,6 +44,7 @@ interface NormalizationState {
   keepConstraints: boolean;
   optionalParameterCount: number;
   unionParameterCount: number;
+  hasDefault: boolean;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -126,6 +127,10 @@ function normalizeSchemaNode(value: unknown, path: string, state: NormalizationS
   for (const [key, child] of Object.entries(value)) {
     if (key === '$schema') continue;
     schema[key] = child;
+  }
+
+  if ('default' in schema) {
+    state.hasDefault = true;
   }
 
   if (Array.isArray(schema.enum)) {
@@ -236,7 +241,8 @@ function normalizeSchemaNode(value: unknown, path: string, state: NormalizationS
       key === 'items' ||
       key === 'prefixItems' ||
       key === 'anyOf' ||
-      key === 'allOf'
+      key === 'allOf' ||
+      key === 'default'
     ) {
       continue;
     }
@@ -250,6 +256,80 @@ function normalizeSchemaNode(value: unknown, path: string, state: NormalizationS
 
 const defaultSchemaCache = new WeakMap<z.ZodTypeAny, ProviderJsonSchemaResult>();
 const keepConstraintsSchemaCache = new WeakMap<z.ZodTypeAny, ProviderJsonSchemaResult>();
+
+function hasDynamicSchemaDefinition(schema: unknown, seen = new Set<unknown>()): boolean {
+  if (typeof schema !== 'object' || schema === null) return false;
+  if (seen.has(schema)) return false;
+  seen.add(schema);
+
+  const def = (schema as { _def?: unknown })._def;
+  if (!isRecord(def)) return false;
+
+  const typeName = def.typeName;
+  if (typeName === 'ZodDefault' || typeName === 'ZodLazy') {
+    return true;
+  }
+
+  switch (typeName) {
+    case 'ZodObject': {
+      const shape = typeof def.shape === 'function' ? (def.shape as () => unknown)() : def.shape;
+      if (isRecord(shape)) {
+        for (const field of Object.values(shape)) {
+          if (hasDynamicSchemaDefinition(field, seen)) return true;
+        }
+      }
+      return hasDynamicSchemaDefinition(def.catchall, seen);
+    }
+    case 'ZodArray':
+    case 'ZodBranded':
+    case 'ZodPromise':
+      return hasDynamicSchemaDefinition(def.type, seen);
+    case 'ZodOptional':
+    case 'ZodNullable':
+    case 'ZodReadonly':
+    case 'ZodCatch':
+      return hasDynamicSchemaDefinition(def.innerType, seen);
+    case 'ZodEffects':
+      return hasDynamicSchemaDefinition(def.schema, seen);
+    case 'ZodTuple': {
+      if (Array.isArray(def.items)) {
+        for (const item of def.items) {
+          if (hasDynamicSchemaDefinition(item, seen)) return true;
+        }
+      }
+      return hasDynamicSchemaDefinition(def.rest, seen);
+    }
+    case 'ZodUnion':
+    case 'ZodDiscriminatedUnion': {
+      if (Array.isArray(def.options)) {
+        for (const option of def.options) {
+          if (hasDynamicSchemaDefinition(option, seen)) return true;
+        }
+      }
+      return false;
+    }
+    case 'ZodIntersection':
+      return (
+        hasDynamicSchemaDefinition(def.left, seen) || hasDynamicSchemaDefinition(def.right, seen)
+      );
+    case 'ZodRecord':
+    case 'ZodMap':
+      return (
+        hasDynamicSchemaDefinition(def.keyType, seen) ||
+        hasDynamicSchemaDefinition(def.valueType, seen)
+      );
+    case 'ZodSet':
+      return hasDynamicSchemaDefinition(def.valueType, seen);
+    case 'ZodPipeline':
+      return hasDynamicSchemaDefinition(def.in, seen) || hasDynamicSchemaDefinition(def.out, seen);
+    case 'ZodFunction':
+      return (
+        hasDynamicSchemaDefinition(def.args, seen) || hasDynamicSchemaDefinition(def.returns, seen)
+      );
+    default:
+      return false;
+  }
+}
 
 function deepFreeze<T>(value: T): T {
   if (typeof value !== 'object' || value === null || Object.isFrozen(value)) {
@@ -276,6 +356,8 @@ export function zodToProviderJsonSchema(
   const cached = cache.get(zodSchema);
   if (cached) return cached;
 
+  const isDynamic = hasDynamicSchemaDefinition(zodSchema);
+
   const raw = zodToJsonSchema(zodSchema, {
     $refStrategy: 'none',
     target: 'jsonSchema7',
@@ -286,6 +368,7 @@ export function zodToProviderJsonSchema(
     keepConstraints,
     optionalParameterCount: 0,
     unionParameterCount: 0,
+    hasDefault: false,
   };
   const normalized = normalizeSchemaNode(raw, '#', state);
 
@@ -305,11 +388,15 @@ export function zodToProviderJsonSchema(
     );
   }
 
-  const result: ProviderJsonSchemaResult = deepFreeze({
+  const result: ProviderJsonSchemaResult = {
     schema: normalized,
     optionalParameterCount: state.optionalParameterCount,
     unionParameterCount: state.unionParameterCount,
-  });
-  cache.set(zodSchema, result);
-  return result;
+  };
+  if (isDynamic || state.hasDefault) {
+    return result;
+  }
+  const frozen = deepFreeze(result);
+  cache.set(zodSchema, frozen);
+  return frozen;
 }

@@ -32,12 +32,22 @@ describe('isPermanentFailure', () => {
     expect(isPermanentFailure({ code: 'forbidden', metadata: { extra: 1 } })).toBe(true);
   });
 
-  it('returns false for non-object, null, primitive, array, and built-in non-record inputs', () => {
+  it('returns false for non-object, null, primitive, array, thenable, and built-in non-record inputs', () => {
     const arrayWithCode = Object.assign([], { code: 'validation' });
     const dateWithCode = Object.assign(new Date(), { code: 'validation' });
     const mapWithCode = Object.assign(new Map(), { code: 'validation' });
     const setWithCode = Object.assign(new Set(), { code: 'validation' });
     const promiseWithCode = Object.assign(Promise.resolve(), { code: 'validation' });
+    const thenableWithCode = { then() {}, catch() {}, code: 'validation' };
+    const thenableWithMetadata = {
+      then() {},
+      catch() {},
+      metadata: { retryable: false },
+    };
+    const metaThenable = {
+      code: 'validation',
+      metadata: { then() {}, catch() {}, retryable: false },
+    };
     const fnWithCode = Object.assign(() => {}, { code: 'validation' });
 
     for (const bad of [
@@ -52,6 +62,9 @@ describe('isPermanentFailure', () => {
       mapWithCode,
       setWithCode,
       promiseWithCode,
+      thenableWithCode,
+      thenableWithMetadata,
+      metaThenable,
       fnWithCode,
     ]) {
       expect(isPermanentFailure(bad)).toBe(false);
@@ -121,10 +134,18 @@ describe('isDeferredDelivery', () => {
     expect(isDeferredDelivery({ metadata: {} })).toBe(false);
   });
 
-  it('returns false for non-object, array, built-in, and throwing-getter errors', () => {
+  it('returns false for non-object, array, thenable, built-in, and throwing-getter errors', () => {
     const arrayDeferred = Object.assign([], { metadata: { deliveryDeferred: true } });
     const metaArray = { metadata: Object.assign([], { deliveryDeferred: true }) };
     const dateDeferred = Object.assign(new Date(), { metadata: { deliveryDeferred: true } });
+    const thenableDeferred = {
+      then() {},
+      catch() {},
+      metadata: { deliveryDeferred: true },
+    };
+    const metaThenableDeferred = {
+      metadata: { then() {}, catch() {}, deliveryDeferred: true },
+    };
     const throwingMeta = {
       get metadata() {
         throw new Error('boom');
@@ -146,6 +167,8 @@ describe('isDeferredDelivery', () => {
       arrayDeferred,
       metaArray,
       dateDeferred,
+      thenableDeferred,
+      metaThenableDeferred,
       { metadata: null },
       { metadata: new Map() },
       throwingMeta,

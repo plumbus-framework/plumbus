@@ -50,6 +50,23 @@ describe('mergeConfig', () => {
     expect(merged.box).toEqual(['array-replaces-obj']);
   });
 
+  it('replaces thenables instead of deep-merging them (Zod promise classification parity)', () => {
+    const overrideThenable = { then() {}, catch() {}, port: 5433 };
+    const baseThenable = { then() {}, catch() {}, host: 'db.local' };
+
+    const overrideReplaces = mergeConfig(
+      { database: { host: 'db.local', port: 5432 } as unknown },
+      { database: overrideThenable },
+    );
+    expect(overrideReplaces.database).toBe(overrideThenable);
+
+    const baseReplaced = mergeConfig(
+      { database: baseThenable as unknown },
+      { database: { port: 5433 } },
+    );
+    expect(baseReplaced.database).toEqual({ port: 5433 });
+  });
+
   it('merges null-prototype objects cleanly', () => {
     const base = { nested: Object.assign(Object.create(null), { a: 1, b: 2 }) };
     const override = { nested: Object.assign(Object.create(null), { b: 3, c: 4 }) };

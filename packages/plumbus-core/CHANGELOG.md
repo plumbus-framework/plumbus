@@ -1,5 +1,13 @@
 # @plumbus/core changelog
 
+## Unreleased
+
+### Changed
+
+- **Cached provider JSON Schema conversion (`zodToProviderJsonSchema`).** Static Zod schemas are cached by schema identity and `keepConstraints` mode and returned as deeply frozen read-only results (callers must clone before mutating). Schemas containing `ZodDefault` or `ZodLazy` nodes bypass caching and freezing so dynamic defaults and lazy definitions are re-evaluated on every call without freezing app-owned default values.
+- **Hoisted hot-path Zod validation schemas.** `isPermanentFailure`, `isDeferredDelivery`, `mergeConfig`, and `toMcpValidationIssues` reuse module-scoped Zod schemas instead of constructing schemas on every call.
+- **Single-load `plumbus doctor`.** `runFullDoctorChecks()` loads app configuration and discovers resources once per invocation and shares them across diagnostic checks.
+
 ## 0.8.12 — 2026-12-28
 
 Safer retries, hard AI spending limits, lossless schedules and exact decimals. Every new behaviour is opt-in, no migration is required, and stored schedule fingerprints do not change.

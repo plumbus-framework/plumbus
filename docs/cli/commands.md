@@ -400,6 +400,8 @@ plumbus doctor [options]
 |--------|------|---------|-------------|
 | `--json` | `boolean` | `false` | Output in JSON format |
 
+`plumbus doctor` loads app configuration and discovers app resources once per invocation, sharing the resolved config and discovered resources across all diagnostic checks.
+
 Checks performed:
 - Node.js version (22.12+ on 22.x, 24.x, or 26+)
 - `@plumbus/core` installed

@@ -147,17 +147,7 @@ export function parseConfigOverrides(input: unknown): ConfigOverrides {
   return parsed.data as ConfigOverrides;
 }
 
-function isRecordObject(value: unknown): value is Record<string, unknown> {
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    !Array.isArray(value) &&
-    !(value instanceof Date) &&
-    !(value instanceof Map) &&
-    !(value instanceof Set) &&
-    !(value instanceof Promise)
-  );
-}
+const plainRecordSchema = z.record(z.unknown());
 
 export function mergeConfig<T extends object>(base: T, override: object): T {
   const result: Record<string, unknown> = { ...base } as Record<string, unknown>;
@@ -167,7 +157,9 @@ export function mergeConfig<T extends object>(base: T, override: object): T {
     if (value === undefined) continue;
     const previous = result[key];
     result[key] =
-      isRecordObject(value) && isRecordObject(previous) ? mergeConfig(previous, value) : value;
+      plainRecordSchema.safeParse(value).success && plainRecordSchema.safeParse(previous).success
+        ? mergeConfig(previous as Record<string, unknown>, value as Record<string, unknown>)
+        : value;
   }
   return result as T;
 }
