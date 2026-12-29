@@ -64,15 +64,43 @@ function isRawJSONValue(value: unknown): boolean {
   return typeof jsonWithRaw.isRawJSON === 'function' && jsonWithRaw.isRawJSON(value);
 }
 
-function isWrappableForReadOnce(value: unknown): value is object {
-  if (value === null || typeof value !== 'object') return false;
+function isBuiltinExotic(value: object): boolean {
+  if (isRawJSONValue(value)) return true;
+  if (
+    value instanceof Date ||
+    value instanceof RegExp ||
+    value instanceof Map ||
+    value instanceof Set ||
+    value instanceof WeakMap ||
+    value instanceof WeakSet ||
+    value instanceof Promise ||
+    value instanceof Error ||
+    value instanceof URL ||
+    value instanceof ArrayBuffer ||
+    (typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer) ||
+    ArrayBuffer.isView(value) ||
+    value instanceof String ||
+    value instanceof Number ||
+    value instanceof Boolean
+  ) {
+    return true;
+  }
+  const tag = Object.prototype.toString.call(value);
+  return tag !== '[object Object]' && tag !== '[object Array]';
+}
+
+function classifyWrappableForReadOnce(value: unknown): 'plain' | 'instance' | 'none' {
+  if (value === null || typeof value !== 'object') return 'none';
   try {
-    if (isRawJSONValue(value)) return false;
-    if (Array.isArray(value)) return true;
+    if (isBuiltinExotic(value)) return 'none';
+    const isArr = Array.isArray(value);
     const proto = Object.getPrototypeOf(value);
-    return proto === Object.prototype || proto === null;
+    if (isArr) {
+      return proto === Array.prototype ? 'plain' : 'instance';
+    }
+    return proto === Object.prototype || proto === null ? 'plain' : 'instance';
   } catch {
-    return false;
+    return 'none';
   }
 }
 
@@ -95,44 +123,99 @@ export function createReadOnceView<T>(root: T): T {
   }
 
   function wrap<V>(value: V): V {
-    if (!isWrappableForReadOnce(value)) return value;
-    if (proxyTargets.has(value) || readOnceWrappers.has(value)) return value;
-    const existing = proxies.get(value);
+    const kind = classifyWrappableForReadOnce(value);
+    if (kind === 'none') return value;
+    const obj = value as unknown as object;
+    if (proxyTargets.has(obj) || readOnceWrappers.has(obj)) return value;
+    const existing = proxies.get(obj);
     if (existing !== undefined) return existing as V;
 
     let isArr = false;
     try {
-      isArr = Array.isArray(value);
+      isArr = Array.isArray(obj);
     } catch {
       return value;
     }
 
     const shadow: object = isArr ? [] : {};
     const propCache = new Map<PropertyKey, CachedRead>();
+    const toJsonCache = new Map<unknown, CachedRead>();
+    const boundMethods = new Map<PropertyKey, { fn: unknown; bound: unknown }>();
+    let cachedToJsonWrapper: { fn: unknown; wrapper: (key?: unknown) => unknown } | undefined;
+
+    function getMemoizedToJson(fn: (key?: unknown) => unknown, thisArg: unknown) {
+      if (cachedToJsonWrapper && cachedToJsonWrapper.fn === fn) {
+        return cachedToJsonWrapper.wrapper;
+      }
+      const wrapper = (key?: unknown) => {
+        const hit = toJsonCache.get(key);
+        if (hit !== undefined) {
+          if (hit.ok) return wrap(hit.value);
+          throw hit.error;
+        }
+        try {
+          const result = fn.call(thisArg, key);
+          toJsonCache.set(key, { ok: true, value: result });
+          return wrap(result);
+        } catch (error) {
+          toJsonCache.set(key, { ok: false, error });
+          throw error;
+        }
+      };
+      cachedToJsonWrapper = { fn, wrapper };
+      return wrapper;
+    }
 
     const proxy = new Proxy(shadow, {
       get(_target, prop, receiver) {
-        const cached = propCache.get(prop);
-        if (cached !== undefined) {
-          if (cached.ok) return wrap(cached.value);
-          throw cached.error;
+        let cached = propCache.get(prop);
+        if (cached === undefined) {
+          try {
+            const val = Reflect.get(obj, prop, kind === 'instance' ? obj : receiver);
+            cached = { ok: true, value: val };
+          } catch (error) {
+            cached = { ok: false, error };
+          }
+          propCache.set(prop, cached);
         }
-        try {
-          const val = Reflect.get(value, prop, receiver);
-          propCache.set(prop, { ok: true, value: val });
-          return wrap(val);
-        } catch (error) {
-          propCache.set(prop, { ok: false, error });
-          throw error;
+        if (!cached.ok) throw cached.error;
+
+        const shadowDesc = Reflect.getOwnPropertyDescriptor(shadow, prop);
+        if (
+          shadowDesc &&
+          !shadowDesc.configurable &&
+          !shadowDesc.writable &&
+          'value' in shadowDesc
+        ) {
+          return shadowDesc.value;
         }
+
+        const raw = cached.value;
+        if (prop === 'toJSON' && typeof raw === 'function') {
+          return getMemoizedToJson(
+            raw as (key?: unknown) => unknown,
+            kind === 'instance' ? obj : proxy,
+          );
+        }
+        if (kind === 'instance' && typeof raw === 'function') {
+          let entry = boundMethods.get(prop);
+          if (!entry || entry.fn !== raw) {
+            entry = { fn: raw, bound: (raw as (...args: unknown[]) => unknown).bind(obj) };
+            boundMethods.set(prop, entry);
+          }
+          return entry.bound;
+        }
+        return wrap(raw);
       },
       set(_target, prop, newVal, receiver) {
         const rawVal = unwrap(newVal);
-        const ok = Reflect.set(value, prop, rawVal, receiver);
+        const ok = Reflect.set(obj, prop, rawVal, kind === 'instance' ? obj : receiver);
         if (ok) {
-          const desc = Reflect.getOwnPropertyDescriptor(value, prop);
+          const desc = Reflect.getOwnPropertyDescriptor(obj, prop);
           if (desc && !('value' in desc)) {
             propCache.delete(prop);
+          } else if (desc && 'value' in desc) {
+            propCache.set(prop, { ok: true, value: desc.value });
           }
         }
         return ok;
@@ -140,7 +223,7 @@ export function createReadOnceView<T>(root: T): T {
       defineProperty(_target, prop, desc) {
         const sourceDesc: PropertyDescriptor =
           'value' in desc ? { ...desc, value: unwrap(desc.value) } : desc;
-        const ok = Reflect.defineProperty(value, prop, sourceDesc);
+        const ok = Reflect.defineProperty(obj, prop, sourceDesc);
         if (!ok) return false;
 
         if ('value' in sourceDesc) {
@@ -151,7 +234,7 @@ export function createReadOnceView<T>(root: T): T {
 
         if (isArr) {
           if (prop === 'length') {
-            const newLen = (value as unknown[]).length;
+            const newLen = (obj as unknown[]).length;
             propCache.set('length', { ok: true, value: newLen });
             for (const k of propCache.keys()) {
               if (typeof k === 'string') {
@@ -169,33 +252,55 @@ export function createReadOnceView<T>(root: T): T {
         const existingShadowDesc = Reflect.getOwnPropertyDescriptor(shadow, prop);
         if (
           desc.configurable === false ||
+          !Reflect.isExtensible(shadow) ||
           (existingShadowDesc !== undefined && !existingShadowDesc.configurable)
         ) {
+          const fullSource = Reflect.getOwnPropertyDescriptor(obj, prop);
           const shadowDesc: PropertyDescriptor =
             isArr && prop === 'length'
-              ? { ...sourceDesc, value: (value as unknown[]).length }
-              : 'value' in sourceDesc
-                ? { ...sourceDesc, value: wrap(sourceDesc.value) }
-                : sourceDesc;
+              ? { ...(fullSource ?? sourceDesc), value: (obj as unknown[]).length }
+              : 'value' in desc
+                ? { ...(fullSource ?? sourceDesc), value: desc.value }
+                : (fullSource ?? sourceDesc);
           Reflect.defineProperty(shadow, prop, shadowDesc);
         }
         return true;
       },
       deleteProperty(_target, prop) {
-        const ok = Reflect.deleteProperty(value, prop);
+        const ok = Reflect.deleteProperty(obj, prop);
         if (ok) {
           propCache.delete(prop);
+          Reflect.deleteProperty(shadow, prop);
         }
         return ok;
       },
+      preventExtensions() {
+        const ok = Reflect.preventExtensions(obj);
+        if (!ok) return false;
+        if (isArr) {
+          (shadow as unknown[]).length = (obj as unknown[]).length;
+        }
+        for (const key of Reflect.ownKeys(obj)) {
+          if (isArr && key === 'length') continue;
+          if (Reflect.getOwnPropertyDescriptor(shadow, key) !== undefined) continue;
+          const sourceDesc = Reflect.getOwnPropertyDescriptor(obj, key);
+          if (sourceDesc) {
+            Reflect.defineProperty(shadow, key, sourceDesc);
+          }
+        }
+        return Reflect.preventExtensions(shadow);
+      },
+      isExtensible() {
+        return Reflect.isExtensible(shadow);
+      },
       has(_target, prop) {
-        return Reflect.has(value, prop);
+        return Reflect.has(obj, prop);
       },
       ownKeys() {
-        return Reflect.ownKeys(value);
+        return Reflect.ownKeys(obj);
       },
       getOwnPropertyDescriptor(_target, prop) {
-        const desc = Reflect.getOwnPropertyDescriptor(value, prop);
+        const desc = Reflect.getOwnPropertyDescriptor(obj, prop);
         if (!desc) return undefined;
         const shadowDesc = Reflect.getOwnPropertyDescriptor(shadow, prop);
         if (isArr && prop === 'length') {
@@ -203,10 +308,10 @@ export function createReadOnceView<T>(root: T): T {
           const len =
             cachedLen?.ok && typeof cachedLen.value === 'number'
               ? cachedLen.value
-              : (value as unknown[]).length;
+              : (obj as unknown[]).length;
           return {
             value: len,
-            writable: shadowDesc?.writable ?? true,
+            writable: shadowDesc?.writable ?? desc.writable ?? true,
             enumerable: false,
             configurable: false,
           };
@@ -217,7 +322,7 @@ export function createReadOnceView<T>(root: T): T {
         if ('value' in desc) {
           return {
             value: wrap(desc.value),
-            writable: true,
+            writable: desc.writable ?? true,
             enumerable: desc.enumerable,
             configurable: true,
           };
@@ -230,12 +335,12 @@ export function createReadOnceView<T>(root: T): T {
         };
       },
       getPrototypeOf() {
-        return Reflect.getPrototypeOf(value);
+        return Reflect.getPrototypeOf(obj);
       },
     });
 
-    proxies.set(value, proxy);
-    proxyTargets.set(proxy, value);
+    proxies.set(obj, proxy);
+    proxyTargets.set(proxy, obj);
     readOnceWrappers.set(proxy, wrap);
     return proxy as V;
   }
@@ -261,9 +366,13 @@ function snapshotValueInternal<T>(
   seen: WeakMap<object, unknown>,
   depth: number,
   activeWrap?: ReadOnceWrap,
+  propKey = '',
 ): T {
   try {
     if (value === null || typeof value !== 'object') {
+      return value;
+    }
+    if (isRawJSONValue(value)) {
       return value;
     }
     const wrap = activeWrap ?? readOnceWrappers.get(value);
@@ -307,18 +416,8 @@ function snapshotValueInternal<T>(
     if (current instanceof ArrayBuffer) {
       return current.slice(0) as T;
     }
-    if (Array.isArray(current)) {
-      const len = current.length;
-      const copy: unknown[] = new Array(len);
-      seen.set(current, copy);
-      for (let i = 0; i < len; i++) {
-        try {
-          copy[i] = snapshotValueInternal(current[i], seen, depth + 1, wrap);
-        } catch {
-          copy[i] = '[uncloneable]';
-        }
-      }
-      return copy as T;
+    if (current instanceof Number || current instanceof String || current instanceof Boolean) {
+      return current.valueOf() as unknown as T;
     }
     if (current instanceof Map) {
       const copy = new Map();
@@ -340,6 +439,37 @@ function snapshotValueInternal<T>(
       return copy as T;
     }
 
+    let toJsonFn: unknown;
+    try {
+      toJsonFn = (current as { toJSON?: unknown }).toJSON;
+    } catch {
+      toJsonFn = undefined;
+    }
+    if (typeof toJsonFn === 'function') {
+      try {
+        const serialized = (toJsonFn as (key: string) => unknown).call(current, propKey);
+        if (serialized !== current && serialized !== value) {
+          return snapshotValueInternal(serialized, seen, depth + 1, wrap, propKey) as T;
+        }
+      } catch {
+        // Fall through to structural snapshot if toJSON throws
+      }
+    }
+
+    if (Array.isArray(current)) {
+      const len = current.length;
+      const copy: unknown[] = new Array(len);
+      seen.set(current, copy);
+      for (let i = 0; i < len; i++) {
+        try {
+          copy[i] = snapshotValueInternal(current[i], seen, depth + 1, wrap, String(i));
+        } catch {
+          copy[i] = '[uncloneable]';
+        }
+      }
+      return copy as T;
+    }
+
     const proto = Object.getPrototypeOf(current);
     const copy: Record<string, unknown> = proto === null ? Object.create(null) : {};
     seen.set(current, copy);
@@ -353,7 +483,7 @@ function snapshotValueInternal<T>(
         setOwnProperty(copy, key, '[uncloneable]');
         continue;
       }
-      setOwnProperty(copy, key, snapshotValueInternal(propValue, seen, depth + 1, wrap));
+      setOwnProperty(copy, key, snapshotValueInternal(propValue, seen, depth + 1, wrap, key));
     }
     return copy as T;
   } catch {

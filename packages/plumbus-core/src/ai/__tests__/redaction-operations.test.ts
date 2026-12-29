@@ -700,6 +700,194 @@ describe('single-read explainability and prompt consistency', () => {
     expect(ddOn.capturedPrompt).toBe(ddOff.capturedPrompt);
     expect(ddOn.record?.input.meta).toEqual({ computed: 'memoized' });
     expect('temp' in (ddOn.input.meta as Record<string, unknown>)).toBe(false);
+
+    // Self-defining non-configurable object-valued and array-valued memoizing getters
+    const buildObjectMemoize = () => ({
+      meta: {
+        get obj() {
+          const val = { nested: 'ok' };
+          Object.defineProperty(this, 'obj', {
+            value: val,
+            enumerable: true,
+            configurable: false,
+            writable: false,
+          });
+          return val;
+        },
+        get arr() {
+          const val = [1, 2, 3];
+          Object.defineProperty(this, 'arr', {
+            value: val,
+            enumerable: true,
+            configurable: false,
+            writable: false,
+          });
+          return val;
+        },
+      },
+    });
+    const omOff = await runCase(buildObjectMemoize, false);
+    const omOn = await runCase(buildObjectMemoize, true);
+    expect(omOn.capturedPrompt).toBe(omOff.capturedPrompt);
+    expect(omOn.record?.input.meta).toEqual({ obj: { nested: 'ok' }, arr: [1, 2, 3] });
+
+    // Object.freeze(this) / Object.seal(this) / Object.preventExtensions(this) inside getter
+    const buildFreezeInsideGetter = () => ({
+      meta: {
+        a: { k: 1 },
+        get locked() {
+          Object.freeze(this);
+          return 'frozen';
+        },
+      },
+      sealed: {
+        b: 2,
+        get tag() {
+          Object.seal(this);
+          return 'sealed';
+        },
+      },
+    });
+    const frOff = await runCase(buildFreezeInsideGetter, false);
+    const frOn = await runCase(buildFreezeInsideGetter, true);
+    expect(frOn.capturedPrompt).toBe(frOff.capturedPrompt);
+    expect(Object.isFrozen(frOn.input.meta)).toBe(true);
+    expect(Object.isSealed(frOn.input.sealed)).toBe(true);
+    expect(frOn.record?.input.meta).toEqual({ a: { k: 1 }, locked: 'frozen' });
+    expect(frOn.record?.input.sealed).toEqual({ b: 2, tag: 'sealed' });
+  });
+
+  it.each([
+    false,
+    true,
+  ])('reads class-container getters and private-field toJSON once and preserves explainability fidelity (security=%s)', async (withSecurity) => {
+    const securityConfig = withSecurity
+      ? {
+          mode: 'redact' as const,
+          entities: [
+            {
+              name: 'User',
+              fields: {
+                ssn: {
+                  type: 'string' as const,
+                  options: { classification: 'highly_sensitive' as const },
+                },
+              },
+            },
+          ],
+        }
+      : undefined;
+
+    class Box {
+      meta: { readonly tag: string };
+      constructor(meta: { readonly tag: string }) {
+        this.meta = meta;
+      }
+    }
+    class Secret {
+      #s = 'ok';
+      calls = 0;
+      toJSON() {
+        this.calls += 1;
+        return { s: this.#s, count: this.calls };
+      }
+    }
+    class TaggedList extends Array<string> {
+      #prefix = 'tag';
+      calls = 0;
+      toJSON() {
+        this.calls += 1;
+        return [this.#prefix, ...this];
+      }
+    }
+
+    const temporalGlobal = (
+      globalThis as {
+        Temporal?: { Instant?: { from: (iso: string) => unknown } };
+      }
+    ).Temporal;
+    const jsonWithRaw = JSON as typeof JSON & { rawJSON?: (raw: string) => unknown };
+
+    const runCase = async (withExplainability: boolean) => {
+      let capturedPrompt = '';
+      const complete = vi.fn(async (req: { prompt: string }) => {
+        capturedPrompt = req.prompt;
+        return {
+          content: '{"ok":true}',
+          model: 'local',
+          usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+        };
+      });
+      const provider = { name: 'local', complete } as unknown as AIProviderAdapter;
+      const tracker = withExplainability ? createExplainabilityTracker() : undefined;
+      const service = createAIService(
+        singleProviderConfig(provider, {
+          explainability: tracker,
+          security: securityConfig,
+        }),
+      );
+
+      let tagReads = 0;
+      const secret = new Secret();
+      const list = new TaggedList('a', 'b');
+      const input: Record<string, unknown> = {
+        ssn: '123-45-6789',
+        box: new Box({
+          get tag() {
+            tagReads += 1;
+            return tagReads === 1 ? 'v1' : 'v2';
+          },
+        }),
+        secret,
+        list,
+        boxedNum: new Number(42),
+        boxedStr: new String('hi'),
+        boxedBool: new Boolean(true),
+      };
+      if (temporalGlobal?.Instant) {
+        input.instant = temporalGlobal.Instant.from('2025-01-01T00:00:00Z');
+      }
+      if (typeof jsonWithRaw.rawJSON === 'function') {
+        input.raw = jsonWithRaw.rawJSON('12345');
+      }
+
+      await service.generate({ prompt: 'inspect', input });
+      return {
+        capturedPrompt,
+        record: tracker?.getRecords()[0],
+        tagReads,
+        secretCalls: secret.calls,
+        listCalls: list.calls,
+      };
+    };
+
+    const off = await runCase(false);
+    const on = await runCase(true);
+
+    if (!withSecurity) {
+      expect(on.capturedPrompt).toBe(off.capturedPrompt);
+    } else {
+      // With explainability on, the read-once view shares the single getter read across
+      // security scanning, prompt serialization, and explainability snapshotting.
+      expect(on.capturedPrompt).toContain('"tag":"v1"');
+      expect(on.capturedPrompt).not.toContain('"tag":"v2"');
+      expect(on.capturedPrompt.replace('"tag":"v1"', '"tag":"v2"')).toBe(off.capturedPrompt);
+    }
+    expect(on.tagReads).toBe(1);
+    expect(on.secretCalls).toBe(1);
+    expect(on.listCalls).toBe(1);
+    expect(on.record?.input.box).toEqual({ meta: { tag: 'v1' } });
+    expect(on.record?.input.secret).toEqual({ s: 'ok', count: 1 });
+    expect(on.record?.input.list).toEqual(['tag', 'a', 'b']);
+    expect(on.record?.input.boxedNum).toBe(42);
+    expect(on.record?.input.boxedStr).toBe('hi');
+    expect(on.record?.input.boxedBool).toBe(true);
+    if (temporalGlobal?.Instant) {
+      expect(on.record?.input.instant).toBe('2025-01-01T00:00:00Z');
+    }
+    if (typeof jsonWithRaw.rawJSON === 'function') {
+      expect(JSON.stringify(on.record?.input.raw)).toBe('12345');
+    }
   });
 
   it.each([
