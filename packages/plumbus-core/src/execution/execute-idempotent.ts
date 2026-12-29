@@ -338,6 +338,24 @@ interface SingleReadHashViewResult<T> {
   view: T;
   hasUncapturedAlternateState: () => boolean;
   shouldDeferAlternateHash: () => boolean;
+  shouldDisallowAlternateHash: () => boolean;
+}
+
+function hasArrayAccessorElement(arr: object): boolean {
+  let cur: object | null = arr;
+  while (cur !== null && cur !== Array.prototype && cur !== Object.prototype) {
+    const names = Object.getOwnPropertyNames(cur);
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i];
+      if (name === undefined) continue;
+      const desc = Object.getOwnPropertyDescriptor(cur, name);
+      if (desc && (desc.get !== undefined || desc.set !== undefined)) {
+        return true;
+      }
+    }
+    cur = Object.getPrototypeOf(cur);
+  }
+  return false;
 }
 
 /**
@@ -366,6 +384,7 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
   // risking a post-claim mutation replaying a different stored record.
   let uncapturedAlternateState = false;
   let deferAlternateHash = false;
+  let disallowAlternateHash = false;
   let binaryBytes = 0;
 
   const cloneViewBuffer = (buf: ArrayBufferLike): ArrayBuffer => {
@@ -393,12 +412,6 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
     v instanceof URL;
 
   const snapshotLeaf = (obj: object): object | undefined => {
-    if (ArrayBuffer.isView(obj)) {
-      binaryBytes += getSafeViewByteLength(obj);
-      if (binaryBytes > LARGE_V1_BINARY_LENGTH) {
-        deferAlternateHash = true;
-      }
-    }
     if (nodeTypes.isProxy(obj)) {
       uncapturedAlternateState = true;
       return undefined;
@@ -496,6 +509,14 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
     }
     if (val === null || typeof val !== 'object') return val;
     const obj = val as object;
+    if (ArrayBuffer.isView(obj)) {
+      // Count binary bytes on EVERY encounter (including repeated references to the same
+      // view) so repeating one 16 KiB view N times still defers eager v1 enumeration.
+      binaryBytes += getSafeViewByteLength(obj);
+      if (binaryBytes > LARGE_V1_BINARY_LENGTH) {
+        deferAlternateHash = true;
+      }
+    }
     const existing = proxyCache.get(obj);
     if (existing !== undefined) return existing as V;
     if (isLeafUnwrapped(obj)) {
@@ -724,22 +745,35 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
         // Always pass the real `obj` as receiver when reading properties so frozen-state checks,
         // private-field getters, and built-in slots match direct hashing.
         const raw = Reflect.get(obj, prop, obj);
-        if (isArray && !isCleanStandardArray && prop === 'map' && typeof raw === 'function') {
-          // Custom array subclasses overriding `map()` may inspect `Object.isFrozen(this)` or
-          // private fields; bind the real `obj` as receiver while wrapping yielded elements.
-          const boundMap = (cb: unknown, thisArg?: unknown): unknown =>
-            Reflect.apply(raw, obj, [
+        if (
+          isArray &&
+          !isCleanStandardArray &&
+          prop === 'map' &&
+          typeof raw === 'function' &&
+          raw !== Array.prototype.map
+        ) {
+          // Only custom `map()` overrides bind to `obj` (native `Array.prototype.map` on
+          // subclasses / own-constructor arrays stays on the proxy so cached index reads
+          // preserve the single-read guarantee). If the array has accessor elements, forbid
+          // cross-version fallback because custom `map()` reads raw `obj` directly.
+          if (hasArrayAccessorElement(obj)) {
+            disallowAlternateHash = true;
+          }
+          const boundMap = (cb: unknown, ...rest: unknown[]): unknown => {
+            const wrappedCb =
               typeof cb === 'function'
                 ? (el: unknown, idx: number, arr: unknown) =>
                     (cb as (v: unknown, i: number, a: unknown) => unknown).call(
-                      thisArg,
+                      rest[0],
                       wrap(el),
                       idx,
                       arr,
                     )
-                : cb,
-              thisArg,
-            ]);
+                : cb;
+            return rest.length > 0
+              ? Reflect.apply(raw, obj, [wrappedCb, ...rest])
+              : Reflect.apply(raw, obj, [wrappedCb]);
+          };
           cachedProps.set(prop, boundMap);
           return boundMap;
         }
@@ -802,6 +836,7 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
     view: wrap(root),
     hasUncapturedAlternateState: () => uncapturedAlternateState,
     shouldDeferAlternateHash: () => deferAlternateHash,
+    shouldDisallowAlternateHash: () => disallowAlternateHash,
   };
 }
 
@@ -1180,6 +1215,7 @@ export async function runIdempotent<T>(
   let hashView: unknown;
   let viewHasUncapturedAlternateState = () => false;
   let viewDefersAlternateHash = () => false;
+  let viewDisallowsAlternateHash = () => false;
   let payloadHash: string;
   let executionHash: string;
   try {
@@ -1190,6 +1226,7 @@ export async function runIdempotent<T>(
       hashView = created.view;
       viewHasUncapturedAlternateState = created.hasUncapturedAlternateState;
       viewDefersAlternateHash = created.shouldDeferAlternateHash;
+      viewDisallowsAlternateHash = created.shouldDisallowAlternateHash;
     }
     payloadHash = computePayloadHash(hashView);
     executionHash =
@@ -1207,8 +1244,11 @@ export async function runIdempotent<T>(
   // (avoiding symbol-keyed / uncaptured v1-primary races). When deferred, cross-version
   // fallback only runs if every visited node was cleanly snapshotted.
   const deferAlternate = !legacyPrimary && viewDefersAlternateHash();
-  const eagerFallbackHash =
-    !hashSnapshot.ok && !deferAlternate ? alternateHash(hashView, legacyPrimary) : undefined;
+  let eagerFallbackHash: string | undefined;
+  if (!hashSnapshot.ok && !deferAlternate && !viewDisallowsAlternateHash()) {
+    const computed = alternateHash(hashView, legacyPrimary);
+    eagerFallbackHash = viewDisallowsAlternateHash() ? undefined : computed;
+  }
 
   const verify = (_input?: unknown): void => {
     let current: string;
@@ -1328,6 +1368,8 @@ export async function runIdempotent<T>(
       let alternate: string | undefined;
       if (hashSnapshot.ok) {
         alternate = alternateHash(hashSnapshot.value, legacyPrimary);
+      } else if (viewDisallowsAlternateHash()) {
+        alternate = undefined;
       } else if (!deferAlternate) {
         alternate = eagerFallbackHash;
       } else {
@@ -1338,6 +1380,9 @@ export async function runIdempotent<T>(
         alternate = viewHasUncapturedAlternateState()
           ? undefined
           : alternateHash(hashView, legacyPrimary);
+        if (viewDisallowsAlternateHash()) {
+          alternate = undefined;
+        }
       }
       if (alternate !== undefined) {
         const retried = await store.claim(storeKey, alternate, principal, claimArgs);

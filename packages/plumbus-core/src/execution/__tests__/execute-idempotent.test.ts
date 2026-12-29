@@ -2694,7 +2694,8 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       data: { success: true, data: { tag: 'hidden-replayed' } },
     });
 
-    // R16 #3: ArrayBuffer subclass misreporting byteLength uses intrinsic backing length cleanly.
+    // R16 #3 & R17 #2: ArrayBuffer subclass misreporting or mutating on byteLength getter uses
+    // intrinsic backing length without invoking the overridden getter.
     class LyingLengthBuffer extends ArrayBuffer {
       override get byteLength(): number {
         return 8;
@@ -2713,6 +2714,134 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       },
     );
     expect(lyingRes.success).toBe(true);
+
+    class SideEffectLengthBuffer extends ArrayBuffer {
+      override get byteLength(): number {
+        const view = new Uint8Array(this);
+        view[0] = (view[0] ?? 0) + 1;
+        return super.byteLength;
+      }
+    }
+    const sideEffectAb = new SideEffectLengthBuffer(8);
+    const sideEffectView = new Uint8Array(sideEffectAb);
+    sideEffectView[0] = 7;
+    const sideEffectRes = await executeIdempotent(
+      getterLegacyCap,
+      ctx,
+      { v: sideEffectView },
+      { key: 'r17-side-effect-byte-len', store: r10Store },
+    );
+    expect(sideEffectRes.success).toBe(true);
+    expect(sideEffectView[0]).toBe(7);
+
+    // R17 #1: Array subclass & own-constructor array with native map() preserve single-read
+    // on index getters; custom map() preserves arguments.length and blocks wrong v1 replay with getters.
+    class NativeSubArray extends Array<unknown> {}
+    const makeGetterSubArray = (kind: 'subclass' | 'ownCtor') => {
+      let reads = 0;
+      const arr: unknown[] = kind === 'subclass' ? new NativeSubArray(1) : new Array(1);
+      if (kind === 'ownCtor') {
+        Object.defineProperty(arr, 'constructor', { value: Array, configurable: true });
+      }
+      Object.defineProperty(arr, 0, {
+        enumerable: true,
+        configurable: true,
+        get() {
+          reads += 1;
+          return reads;
+        },
+      });
+      return arr;
+    };
+    for (const kind of ['subclass', 'ownCtor'] as const) {
+      await seedRecord(`r17-native-map-1-${kind}`, legacyIdempotencyPayloadHash([1]), {
+        tag: `replayed-1-${kind}`,
+      });
+      const r1 = await executeIdempotent(getterLegacyCap, ctx, makeGetterSubArray(kind), {
+        key: `r17-native-map-1-${kind}`,
+        store: r10Store,
+      });
+      expect(r1).toMatchObject({
+        success: true,
+        replayed: true,
+        data: { success: true, data: { tag: `replayed-1-${kind}` } },
+      });
+
+      await seedRecord(`r17-native-map-2-${kind}`, legacyIdempotencyPayloadHash([2]), {
+        tag: `wrong-2-${kind}`,
+      });
+      const r2 = await executeIdempotent(getterLegacyCap, ctx, makeGetterSubArray(kind), {
+        key: `r17-native-map-2-${kind}`,
+        store: r10Store,
+      });
+      expect(r2.success === false && r2.error.code).toBe('idempotency_conflict');
+    }
+
+    class ArgCountSubArray extends Array<number> {
+      override map<U>(...args: [(v: number, i: number, a: number[]) => U, unknown?]): U[] {
+        return super.map(args[0], args[1]).concat(args.length as unknown as U);
+      }
+    }
+    const argCountArr = new ArgCountSubArray(10);
+    await seedRecord('r17-argcount-v1', legacyIdempotencyPayloadHash(argCountArr), {
+      tag: 'argcount-ok',
+    });
+    const argCountReplay = await executeIdempotent(getterLegacyCap, ctx, argCountArr, {
+      key: 'r17-argcount-v1',
+      store: r10Store,
+    });
+    expect(argCountReplay).toMatchObject({
+      success: true,
+      replayed: true,
+      data: { success: true, data: { tag: 'argcount-ok' } },
+    });
+
+    class CustomMapGetterArray extends Array<unknown> {
+      override map<U>(cb: (v: unknown, i: number, a: unknown[]) => U): U[] {
+        return [cb(this[0], 0, this)];
+      }
+    }
+    let customMapReads = 0;
+    const customMapGetterArr = new CustomMapGetterArray(1);
+    Object.defineProperty(customMapGetterArr, 0, {
+      enumerable: true,
+      configurable: true,
+      get() {
+        customMapReads += 1;
+        return customMapReads;
+      },
+    });
+    await seedRecord('r17-custom-map-getter', legacyIdempotencyPayloadHash([2]), {
+      tag: 'wrong-custom-map',
+    });
+    const customMapGetterRes = await executeIdempotent(getterLegacyCap, ctx, customMapGetterArr, {
+      key: 'r17-custom-map-getter',
+      store: r10Store,
+    });
+    expect(customMapGetterRes.success === false && customMapGetterRes.error.code).toBe(
+      'idempotency_conflict',
+    );
+
+    // R17 #4: Repeating a single 16 KiB view 64 times accumulates binaryBytes and defers eager v1.
+    const single16k = new Uint8Array(16_384);
+    let repeatedV1Count = 0;
+    const repeatedRes = await executeIdempotent(
+      getterLegacyCap,
+      ctx,
+      {
+        meta: new TagMeta('repeat'),
+        sentinel: Object.assign(new Date(1000), {
+          toISOString() {
+            repeatedV1Count += 1;
+            return '1970-01-01T00:00:01.000Z';
+          },
+        }),
+        chunks: Array.from({ length: 64 }, () => single16k),
+      },
+      { key: 'r17-repeated-view-64x', store: r10Store },
+    );
+    expect(repeatedRes.success).toBe(true);
+    expect(repeatedV1Count).toBe(0);
 
     // 11c: Cumulative >16 KiB views, TypedArray subclass (+ clean sibling), and Buffer with own
     //      `parent` (+ clean sibling) skip eager v1 / full own-property enumeration on fresh v2 calls.

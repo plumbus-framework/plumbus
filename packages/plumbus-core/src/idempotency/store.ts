@@ -360,11 +360,17 @@ function intrinsicBufferByteLength(buffer: ArrayBufferLike): number {
 }
 
 function bytesOf(buffer: ArrayBufferLike, byteOffset: number, byteLength: number): string {
-  try {
+  const proto = Object.getPrototypeOf(buffer);
+  if (
+    (proto === ArrayBuffer.prototype ||
+      (typeof SharedArrayBuffer !== 'undefined' && proto === SharedArrayBuffer.prototype)) &&
+    !Object.hasOwn(buffer, 'byteLength')
+  ) {
     return Buffer.from(buffer, byteOffset, byteLength).toString('base64');
-  } catch {
-    return Buffer.from(new Uint8Array(buffer, byteOffset, byteLength)).toString('base64');
   }
+  // Construct the intrinsic byte view directly so overridden `byteLength` getters
+  // on ArrayBuffer/SharedArrayBuffer subclasses or instances are never invoked.
+  return Buffer.from(new Uint8Array(buffer, byteOffset, byteLength)).toString('base64');
 }
 
 /**

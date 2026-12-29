@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { buildRequestBodySchema } from '../schema-params.js';
-import { cloneJsonSchema, zodToOpenApiSchema } from '../zod-to-openapi-schema.js';
+import {
+  cloneJsonSchema,
+  getCachedOpenApiEntry,
+  zodToOpenApiSchema,
+} from '../zod-to-openapi-schema.js';
 
 describe('zodToOpenApiSchema', () => {
   it('handles many optional fields without Anthropic limits', () => {
@@ -490,5 +494,54 @@ describe('zodToOpenApiSchema', () => {
     expect(edgeBody.properties.r.default).toEqual({ label: 'pattern-a' });
     expect(edgeBody.properties.n.default).toBe(99);
     expect(edgeBody.properties).toEqual(edgeDirect.properties);
+
+    // R17 #3: toJSON returning Date, overridden Date.getTime(), and boxed subclasses with
+    // custom toString()/valueOf() match direct JSON.stringify serialization.
+    const dateWithFakeGetTime = new Date(0);
+    Object.defineProperty(dateWithFakeGetTime, 'getTime', {
+      value: () => 86_400_000,
+    });
+    class CustomStringBox extends String {
+      override toString() {
+        return 'custom-str';
+      }
+    }
+    class CustomNumberBox extends Number {
+      override valueOf() {
+        return 77;
+      }
+    }
+    class CustomBoolBox extends Boolean {
+      override valueOf() {
+        return false;
+      }
+    }
+    const r17DefaultsSchema = z.object({
+      toJsonDate: z.any().default({ toJSON: () => new Date(0) }),
+      fakeGetTime: z.any().default(dateWithFakeGetTime),
+      strSub: z.any().default(new CustomStringBox('orig')),
+      numSub: z.any().default(new CustomNumberBox(1)),
+      boolSub: z.any().default(new CustomBoolBox(true)),
+    });
+    const r17Body = JSON.parse(
+      JSON.stringify(buildRequestBodySchema(r17DefaultsSchema, '/r17-edge')),
+    );
+    const r17Direct = JSON.parse(JSON.stringify(zodToOpenApiSchema(r17DefaultsSchema)));
+    expect(r17Body.properties.toJsonDate.default).toEqual({});
+    expect(r17Body.properties.fakeGetTime.default).toBe('1970-01-01T00:00:00.000Z');
+    expect(r17Body.properties.strSub.default).toBe('custom-str');
+    expect(r17Body.properties.numSub.default).toBe(77);
+    expect(r17Body.properties.boolSub.default).toBe(true);
+    expect(r17Body.properties).toEqual(r17Direct.properties);
+
+    // R17 #5: Reusing a shared static schema across multiple fields remains cached (not a cycle).
+    const sharedUuid = z.string().uuid();
+    const sharedDagSchema = z.object({
+      id: sharedUuid,
+      parentId: sharedUuid,
+    });
+    const dagEntry1 = getCachedOpenApiEntry(sharedDagSchema);
+    const dagEntry2 = getCachedOpenApiEntry(sharedDagSchema);
+    expect(dagEntry2).toBe(dagEntry1);
   });
 });

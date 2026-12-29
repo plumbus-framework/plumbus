@@ -161,7 +161,8 @@ function areCollectionGuardsValid(guards: readonly CollectionGuard[] | undefined
  */
 function isCacheableZodSchema(
   schema: unknown,
-  visited: Set<unknown>,
+  ancestors: Set<unknown>,
+  verified: Set<unknown>,
   guards: ObjectShapeGuard[],
   collectionGuards: CollectionGuard[],
   snapshots: ShapeSnapshots,
@@ -169,10 +170,12 @@ function isCacheableZodSchema(
   if (schema === null || typeof schema !== 'object') {
     return false;
   }
-  if (visited.has(schema)) {
+  if (ancestors.has(schema)) {
     return false;
   }
-  visited.add(schema);
+  if (verified.has(schema)) {
+    return true;
+  }
 
   const def = (schema as { _def?: Record<string, unknown> })._def;
   if (def === null || typeof def !== 'object') {
@@ -183,119 +186,203 @@ function isCacheableZodSchema(
     return false;
   }
   if (STATIC_LEAF_TYPE_NAMES.has(typeName)) {
+    verified.add(schema);
     return true;
   }
 
-  switch (typeName) {
-    case 'ZodEnum': {
-      const expected = snapshotPlainArray(def.values);
-      if (expected === null) return false;
-      collectionGuards.push({ kind: 'array', ref: def.values as unknown[], expected });
-      return true;
-    }
-    case 'ZodNativeEnum': {
-      const expected = snapshotPlainRecord(def.values);
-      if (expected === null) return false;
-      collectionGuards.push({
-        kind: 'record',
-        ref: def.values as Record<string, unknown>,
-        expected,
-      });
-      return true;
-    }
-    case 'ZodArray':
-    case 'ZodBranded':
-      return isCacheableZodSchema(def.type, visited, guards, collectionGuards, snapshots);
-    case 'ZodOptional':
-    case 'ZodNullable':
-    case 'ZodReadonly':
-    case 'ZodPromise':
-      return isCacheableZodSchema(def.innerType, visited, guards, collectionGuards, snapshots);
-    case 'ZodPipeline':
-      return (
-        isCacheableZodSchema(def.in, visited, guards, collectionGuards, snapshots) &&
-        isCacheableZodSchema(def.out, visited, guards, collectionGuards, snapshots)
-      );
-    case 'ZodIntersection':
-      return (
-        isCacheableZodSchema(def.left, visited, guards, collectionGuards, snapshots) &&
-        isCacheableZodSchema(def.right, visited, guards, collectionGuards, snapshots)
-      );
-    case 'ZodUnion':
-    case 'ZodDiscriminatedUnion': {
-      const expected = snapshotPlainArray(def.options);
-      if (expected === null) return false;
-      collectionGuards.push({ kind: 'array', ref: def.options as unknown[], expected });
-      for (const option of expected) {
-        if (!isCacheableZodSchema(option, visited, guards, collectionGuards, snapshots)) {
+  ancestors.add(schema);
+  try {
+    let ok = false;
+    switch (typeName) {
+      case 'ZodEnum': {
+        const expected = snapshotPlainArray(def.values);
+        if (expected === null) return false;
+        collectionGuards.push({ kind: 'array', ref: def.values as unknown[], expected });
+        ok = true;
+        break;
+      }
+      case 'ZodNativeEnum': {
+        const expected = snapshotPlainRecord(def.values);
+        if (expected === null) return false;
+        collectionGuards.push({
+          kind: 'record',
+          ref: def.values as Record<string, unknown>,
+          expected,
+        });
+        ok = true;
+        break;
+      }
+      case 'ZodArray':
+      case 'ZodBranded':
+        ok = isCacheableZodSchema(
+          def.type,
+          ancestors,
+          verified,
+          guards,
+          collectionGuards,
+          snapshots,
+        );
+        break;
+      case 'ZodOptional':
+      case 'ZodNullable':
+      case 'ZodReadonly':
+      case 'ZodPromise':
+        ok = isCacheableZodSchema(
+          def.innerType,
+          ancestors,
+          verified,
+          guards,
+          collectionGuards,
+          snapshots,
+        );
+        break;
+      case 'ZodPipeline':
+        ok =
+          isCacheableZodSchema(def.in, ancestors, verified, guards, collectionGuards, snapshots) &&
+          isCacheableZodSchema(def.out, ancestors, verified, guards, collectionGuards, snapshots);
+        break;
+      case 'ZodIntersection':
+        ok =
+          isCacheableZodSchema(
+            def.left,
+            ancestors,
+            verified,
+            guards,
+            collectionGuards,
+            snapshots,
+          ) &&
+          isCacheableZodSchema(def.right, ancestors, verified, guards, collectionGuards, snapshots);
+        break;
+      case 'ZodUnion':
+      case 'ZodDiscriminatedUnion': {
+        const expected = snapshotPlainArray(def.options);
+        if (expected === null) return false;
+        collectionGuards.push({ kind: 'array', ref: def.options as unknown[], expected });
+        ok = true;
+        for (const option of expected) {
+          if (
+            !isCacheableZodSchema(option, ancestors, verified, guards, collectionGuards, snapshots)
+          ) {
+            ok = false;
+            break;
+          }
+        }
+        break;
+      }
+      case 'ZodTuple': {
+        const expected = snapshotPlainArray(def.items);
+        if (expected === null) return false;
+        collectionGuards.push({ kind: 'array', ref: def.items as unknown[], expected });
+        ok = true;
+        for (const item of expected) {
+          if (
+            !isCacheableZodSchema(item, ancestors, verified, guards, collectionGuards, snapshots)
+          ) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok && def.rest != null) {
+          ok = isCacheableZodSchema(
+            def.rest,
+            ancestors,
+            verified,
+            guards,
+            collectionGuards,
+            snapshots,
+          );
+        }
+        break;
+      }
+      case 'ZodRecord':
+      case 'ZodMap':
+        ok =
+          isCacheableZodSchema(
+            def.keyType,
+            ancestors,
+            verified,
+            guards,
+            collectionGuards,
+            snapshots,
+          ) &&
+          isCacheableZodSchema(
+            def.valueType,
+            ancestors,
+            verified,
+            guards,
+            collectionGuards,
+            snapshots,
+          );
+        break;
+      case 'ZodSet':
+        ok = isCacheableZodSchema(
+          def.valueType,
+          ancestors,
+          verified,
+          guards,
+          collectionGuards,
+          snapshots,
+        );
+        break;
+      case 'ZodObject': {
+        if (typeof def.shape !== 'function') return false;
+        const objectDef = (schema as z.AnyZodObject)._def;
+        const shape = readShape(objectDef, snapshots);
+        if (shape === null || typeof shape !== 'object') {
           return false;
         }
-      }
-      return true;
-    }
-    case 'ZodTuple': {
-      const expected = snapshotPlainArray(def.items);
-      if (expected === null) return false;
-      collectionGuards.push({ kind: 'array', ref: def.items as unknown[], expected });
-      for (const item of expected) {
-        if (!isCacheableZodSchema(item, visited, guards, collectionGuards, snapshots)) {
+        const proto = Object.getPrototypeOf(shape);
+        if (proto !== Object.prototype && proto !== null) {
           return false;
         }
-      }
-      return (
-        def.rest == null ||
-        isCacheableZodSchema(def.rest, visited, guards, collectionGuards, snapshots)
-      );
-    }
-    case 'ZodRecord':
-    case 'ZodMap':
-      return (
-        isCacheableZodSchema(def.keyType, visited, guards, collectionGuards, snapshots) &&
-        isCacheableZodSchema(def.valueType, visited, guards, collectionGuards, snapshots)
-      );
-    case 'ZodSet':
-      return isCacheableZodSchema(def.valueType, visited, guards, collectionGuards, snapshots);
-    case 'ZodObject': {
-      if (typeof def.shape !== 'function') return false;
-      const objectDef = (schema as z.AnyZodObject)._def;
-      const shape = readShape(objectDef, snapshots);
-      if (shape === null || typeof shape !== 'object') {
-        return false;
-      }
-      const proto = Object.getPrototypeOf(shape);
-      if (proto !== Object.prototype && proto !== null) {
-        return false;
-      }
-      if (Object.getOwnPropertySymbols(shape).length > 0) {
-        return false;
-      }
-      const keys = Object.keys(shape);
-      const expectedFields: [string, z.ZodTypeAny][] = [];
-      for (let i = 0; i < keys.length; i++) {
-        const key = keys[i];
-        if (key === undefined) continue;
-        const desc = Object.getOwnPropertyDescriptor(shape, key);
-        if (!desc || desc.get !== undefined || desc.set !== undefined) {
+        if (Object.getOwnPropertySymbols(shape).length > 0) {
           return false;
         }
-        expectedFields.push([key, desc.value]);
-      }
-      // Pin the same field references for conversion and for the next cache lookup.
-      snapshots.set(objectDef, Object.fromEntries(expectedFields));
-      guards.push({ def: objectDef, expectedFields });
-      for (const [, field] of expectedFields) {
-        if (!isCacheableZodSchema(field, visited, guards, collectionGuards, snapshots)) {
-          return false;
+        const keys = Object.keys(shape);
+        const expectedFields: [string, z.ZodTypeAny][] = [];
+        for (let i = 0; i < keys.length; i++) {
+          const key = keys[i];
+          if (key === undefined) continue;
+          const desc = Object.getOwnPropertyDescriptor(shape, key);
+          if (!desc || desc.get !== undefined || desc.set !== undefined) {
+            return false;
+          }
+          expectedFields.push([key, desc.value]);
         }
+        // Pin the same field references for conversion and for the next cache lookup.
+        snapshots.set(objectDef, Object.fromEntries(expectedFields));
+        guards.push({ def: objectDef, expectedFields });
+        ok = true;
+        for (const [, field] of expectedFields) {
+          if (
+            !isCacheableZodSchema(field, ancestors, verified, guards, collectionGuards, snapshots)
+          ) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok && def.catchall != null) {
+          ok = isCacheableZodSchema(
+            def.catchall,
+            ancestors,
+            verified,
+            guards,
+            collectionGuards,
+            snapshots,
+          );
+        }
+        break;
       }
-      return (
-        def.catchall == null ||
-        isCacheableZodSchema(def.catchall, visited, guards, collectionGuards, snapshots)
-      );
+      default:
+        // Includes ZodDefault, ZodLazy, ZodEffects, ZodCatch, ZodFunction, and any custom/unknown types.
+        ok = false;
     }
-    default:
-      // Includes ZodDefault, ZodLazy, ZodEffects, ZodCatch, ZodFunction, and any custom/unknown types.
-      return false;
+    if (ok) {
+      verified.add(schema);
+    }
+    return ok;
+  } finally {
+    ancestors.delete(schema);
   }
 }
 
@@ -345,14 +432,19 @@ function cloneJsonSchemaInternal(
   }
   const proto = Object.getPrototypeOf(value);
   if (
+    allowToJson &&
     value instanceof Date &&
     proto === Date.prototype &&
     !Object.hasOwn(value, 'toJSON') &&
-    !Object.hasOwn(value, 'toISOString')
+    !Object.hasOwn(value, 'toISOString') &&
+    !Object.hasOwn(value, 'valueOf') &&
+    !Object.hasOwn(value, Symbol.toPrimitive)
   ) {
-    return new Date(value.getTime());
+    // Use intrinsic Date.prototype.getTime so overridden `date.getTime()` never alters the clone.
+    return new Date(Date.prototype.getTime.call(value));
   }
   if (
+    allowToJson &&
     value instanceof RegExp &&
     proto === RegExp.prototype &&
     !Object.hasOwn(value, 'toJSON') &&
@@ -378,14 +470,15 @@ function cloneJsonSchemaInternal(
       }
     }
   }
+  // Match ECMA-262 SerializeJSONProperty for boxed primitives and their subclasses.
   if (value instanceof String) {
-    return value.valueOf();
+    return String(value);
   }
   if (value instanceof Number) {
-    return value.valueOf();
+    return Number(value);
   }
   if (value instanceof Boolean) {
-    return value.valueOf();
+    return Boolean.prototype.valueOf.call(value);
   }
   ancestors.add(value);
   try {
@@ -698,7 +791,14 @@ function resolveOpenApiEntry(schema: z.ZodTypeAny): {
   }
   const guards: ObjectShapeGuard[] = [];
   const collectionGuards: CollectionGuard[] = [];
-  const cacheable = isCacheableZodSchema(schema, new Set(), guards, collectionGuards, snapshots);
+  const cacheable = isCacheableZodSchema(
+    schema,
+    new Set(),
+    new Set(),
+    guards,
+    collectionGuards,
+    snapshots,
+  );
   const entry = buildOpenApiEntry(schema, snapshots);
   if (cacheable && areCollectionGuardsValid(collectionGuards)) {
     if (guards.length > 0) {
