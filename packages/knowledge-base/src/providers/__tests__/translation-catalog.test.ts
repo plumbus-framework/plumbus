@@ -375,4 +375,179 @@ describe('translationCatalog', () => {
     const frBlock = await provider.getBlock(ctx, { locale: 'fr' });
     expect(frBlock).toBe('greeting: Hello\n\nfallbackOnly: Fallback EN');
   });
+
+  it('stops immediately on exact budget fit across all bounded packing paths without touching trailing keys', async () => {
+    const trailingCount = 10_000;
+    const hugeMessages: Record<string, string> = { a: 'x' };
+    for (let i = 0; i < trailingCount; i++) {
+      hugeMessages[`k_${i}`] = `v_${i}`;
+    }
+
+    // 1. Live path (useLive === true): maxTokens: 1 exact fit ("a: x" = 4 chars = 1 token).
+    const liveFilterRejectTrailing = vi.fn((key: string) => key === 'a');
+    const liveFilterAllowAll = vi.fn(() => true);
+    const liveT = vi.fn((fullKey: string) => {
+      if (fullKey !== 'big.a') {
+        throw new Error(`unexpected translate call for ${fullKey}`);
+      }
+      return 'x';
+    });
+    const liveCtx = createExecutionContext({
+      auth: createTestAuth(),
+      data: createTestData(),
+      translations: { locale: 'en', t: liveT },
+    });
+    const bigDef: TranslationDefinition = {
+      name: 'big',
+      defaultLocale: 'en',
+      locales: ['en', 'he'],
+      messages: { en: hugeMessages, he: hugeMessages },
+    };
+    const liveProviderReject = translationCatalog({
+      namespaces: ['big'],
+      definitions: [bigDef],
+      keyFilter: liveFilterRejectTrailing,
+    });
+    expect(await liveProviderReject.getBlock(liveCtx, { locale: 'en' }, { maxTokens: 1 })).toBe(
+      'a: x',
+    );
+    expect(liveFilterRejectTrailing).toHaveBeenCalledTimes(1);
+    expect(liveT).toHaveBeenCalledTimes(1);
+
+    // Same exact fit with allow-all filter: key #2 would throw in liveT if reached.
+    liveT.mockClear();
+    const liveProviderAllowAll = translationCatalog({
+      namespaces: ['big'],
+      definitions: [bigDef],
+      keyFilter: liveFilterAllowAll,
+    });
+    expect(await liveProviderAllowAll.getBlock(liveCtx, { locale: 'en' }, { maxTokens: 1 })).toBe(
+      'a: x',
+    );
+    expect(liveFilterAllowAll).toHaveBeenCalledTimes(1);
+    expect(liveT).toHaveBeenCalledTimes(1);
+
+    // Live path with maxTokens: 2 also stops immediately (next entry needs separator + >=1 token = 2).
+    liveFilterAllowAll.mockClear();
+    liveT.mockClear();
+    expect(await liveProviderAllowAll.getBlock(liveCtx, { locale: 'en' }, { maxTokens: 2 })).toBe(
+      'a: x',
+    );
+    expect(liveFilterAllowAll).toHaveBeenCalledTimes(1);
+    expect(liveT).toHaveBeenCalledTimes(1);
+
+    // 2. Static fallback path (!useLive && !hasDot): stops immediately after exact fit.
+    const staticFilter = vi.fn((key: string) => key === 'a');
+    const staticProvider = translationCatalog({
+      namespaces: ['big'],
+      definitions: [bigDef],
+      keyFilter: staticFilter,
+    });
+    expect(await staticProvider.getBlock(liveCtx, { locale: 'he' }, { maxTokens: 1 })).toBe('a: x');
+    expect(staticFilter).toHaveBeenCalledTimes(1);
+
+    // 3. Dotted namespace static resolver path (!useLive && hasDot): stops immediately after exact fit.
+    const dottedDef: TranslationDefinition = {
+      name: 'app.big',
+      defaultLocale: 'en',
+      locales: ['en', 'he'],
+      messages: { en: hugeMessages, he: hugeMessages },
+    };
+    const rootAppDef: TranslationDefinition = {
+      name: 'app',
+      defaultLocale: 'en',
+      locales: ['en', 'he'],
+      messages: { en: { 'big.a': 'x' }, he: { 'big.a': 'x' } },
+    };
+    const dottedFilter = vi.fn((key: string) => key === 'a');
+    const dottedProvider = translationCatalog({
+      namespaces: ['app.big'],
+      definitions: [dottedDef, rootAppDef],
+      keyFilter: dottedFilter,
+    });
+    expect(await dottedProvider.getBlock(liveCtx, { locale: 'he' }, { maxTokens: 1 })).toBe('a: x');
+    expect(dottedFilter).toHaveBeenCalledTimes(1);
+
+    // 4. Custom getCatalog path: stops immediately after exact fit.
+    const customFilter = vi.fn((key: string) => key === 'a');
+    const customProvider = translationCatalog({
+      namespaces: ['big'],
+      getCatalog: () => ({ big: hugeMessages }),
+      keyFilter: customFilter,
+    });
+    expect(await customProvider.getBlock(liveCtx, { locale: 'en' }, { maxTokens: 1 })).toBe('a: x');
+    expect(customFilter).toHaveBeenCalledTimes(1);
+  });
+
+  it('handles maxTokens edge cases (0, negative, fractional < 1, empty values, multi-entry exact fit)', async () => {
+    const tSpy = vi.fn((fullKey: string) => {
+      if (fullKey === 'edge.a') return 'x';
+      if (fullKey === 'edge.b') return 'y';
+      if (fullKey === 'edge.empty') return '';
+      throw new Error(`unexpected translate call for ${fullKey}`);
+    });
+    const ctx = createExecutionContext({
+      auth: createTestAuth(),
+      data: createTestData(),
+      translations: { locale: 'en', t: tSpy },
+    });
+
+    // maxTokens: 3 fits two 1-token entries ("a: x" + separator + "b: y" = 3) and stops before "c".
+    const multiFilter = vi.fn(() => true);
+    const multiProvider = translationCatalog({
+      namespaces: ['edge'],
+      keysByNamespace: { edge: ['a', 'b', 'c'] },
+      keyFilter: multiFilter,
+    });
+    expect(await multiProvider.getBlock(ctx, { locale: 'en' }, { maxTokens: 3 })).toBe(
+      'a: x\n\nb: y',
+    );
+    expect(multiFilter).toHaveBeenCalledTimes(2);
+    expect(tSpy).toHaveBeenCalledTimes(2);
+
+    // Empty string value ("empty: " = 7 chars -> 2 tokens) with maxTokens: 2 stops before "c".
+    multiFilter.mockClear();
+    tSpy.mockClear();
+    const emptyValProvider = translationCatalog({
+      namespaces: ['edge'],
+      keysByNamespace: { edge: ['empty', 'c'] },
+      keyFilter: multiFilter,
+    });
+    expect(await emptyValProvider.getBlock(ctx, { locale: 'en' }, { maxTokens: 2 })).toBe(
+      'empty: ',
+    );
+    expect(multiFilter).toHaveBeenCalledTimes(1);
+    expect(tSpy).toHaveBeenCalledTimes(1);
+
+    // Fractional 0 < maxTokens < 1 cannot fit any `${key}: ${value}` entry (min 1 token).
+    multiFilter.mockClear();
+    tSpy.mockClear();
+    expect(await multiProvider.getBlock(ctx, { locale: 'en' }, { maxTokens: 0.5 })).toBe('');
+    expect(multiFilter).not.toHaveBeenCalled();
+    expect(tSpy).not.toHaveBeenCalled();
+
+    const customFilter = vi.fn(() => true);
+    const customProvider = translationCatalog({
+      namespaces: ['edge'],
+      getCatalog: () => ({ edge: { a: 'x', b: 'y' } }),
+      keyFilter: customFilter,
+    });
+    expect(await customProvider.getBlock(ctx, { locale: 'en' }, { maxTokens: 0.5 })).toBe('');
+    expect(customFilter).not.toHaveBeenCalled();
+
+    // maxTokens: 0 and negative values match packBlocks unbounded behavior.
+    const smallProvider = translationCatalog({
+      namespaces: ['edge'],
+      keysByNamespace: { edge: ['a', 'b'] },
+    });
+    expect(await smallProvider.getBlock(ctx, { locale: 'en' }, { maxTokens: 0 })).toBe(
+      'a: x\n\nb: y',
+    );
+    expect(await smallProvider.getBlock(ctx, { locale: 'en' }, { maxTokens: -5 })).toBe(
+      'a: x\n\nb: y',
+    );
+    expect(await customProvider.getBlock(ctx, { locale: 'en' }, { maxTokens: 0 })).toBe(
+      'a: x\n\nb: y',
+    );
+  });
 });

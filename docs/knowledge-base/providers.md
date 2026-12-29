@@ -82,6 +82,8 @@ const helpKb = defineKnowledgeSource({
 | `keysByNamespace` only | Tests or minimal catalogs without full `TranslationDefinition` objects — you must list keys explicitly |
 | `getCatalog: (locale, ctx) => …` | Catalog comes from DB, CMS, or another service; you own the full namespace → key → string map per call |
 
+`namespaces`, `definitions`, `keysByNamespace`, and `getCatalog` are captured at provider creation, while `keyFilter` is evaluated dynamically on each request.
+
 **Default resolution (no `getCatalog`):**
 
 1. Precompute normalized namespace/key entries once at factory time from `definitions` or `keysByNamespace` (preserving JavaScript object key enumeration order, including ascending integer keys).

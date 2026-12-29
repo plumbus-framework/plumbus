@@ -61,6 +61,10 @@ export function translationCatalog(opts: {
           }
         }
 
+        if (bounded && maxTokens < 1) {
+          return '';
+        }
+
         const parts: string[] = [];
         let used = 0;
 
@@ -79,6 +83,9 @@ export function translationCatalog(opts: {
               used += separatorTokens + blockTokens;
             }
             parts.push(text);
+            if (bounded && used + 2 > maxTokens) {
+              return parts.join('\n\n');
+            }
           }
         }
         return parts.join('\n\n');
@@ -251,6 +258,10 @@ function packPrecomputedBounded(
   staticResolver: ReturnType<typeof createTranslationResolver> | null,
   maxTokens: number,
 ): string {
+  // Every formatted entry `${key}: ${value}` is at least 2 chars (1 token), and any subsequent
+  // entry adds a 1-token `\n\n` separator plus at least 1 token (>= 2 tokens total).
+  if (maxTokens < 1) return '';
+
   const parts: string[] = [];
   let used = 0;
 
@@ -270,6 +281,9 @@ function packPrecomputedBounded(
         }
         used += separatorTokens + blockTokens;
         parts.push(text);
+        if (used + 2 > maxTokens) {
+          return parts.join('\n\n');
+        }
       }
     }
     return parts.join('\n\n');
@@ -291,6 +305,9 @@ function packPrecomputedBounded(
         }
         used += separatorTokens + blockTokens;
         parts.push(text);
+        if (used + 2 > maxTokens) {
+          return parts.join('\n\n');
+        }
       }
       continue;
     }
@@ -313,6 +330,9 @@ function packPrecomputedBounded(
       }
       used += separatorTokens + blockTokens;
       parts.push(text);
+      if (used + 2 > maxTokens) {
+        return parts.join('\n\n');
+      }
     }
   }
 
