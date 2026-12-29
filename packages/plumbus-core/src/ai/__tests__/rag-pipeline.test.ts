@@ -361,7 +361,37 @@ describe('In-Memory Vector Store', () => {
     ).toEqual([]);
   });
 
-  it('truncates fractional limits matching Array.prototype.slice(0, limit)', async () => {
+  it('excludes zero-vs-overflowing vectors (NaN score) on both linear and min-heap paths', async () => {
+    // [0] vs [1e200] -> denom = 0 * Infinity = NaN -> excluded on both paths
+    const overflowStore = createInMemoryVectorStore();
+    await overflowStore.insert(
+      Array.from({ length: 70 }, (_, i) => ({
+        id: `ov-${i}`,
+        documentId: `doc-ov-${i}`,
+        content: `overflow ${i}`,
+        chunkIndex: i,
+        embedding: [1e200],
+      })),
+    );
+    expect(await overflowStore.search([0], { limit: 1, minScore: -Infinity })).toEqual([]);
+    expect(await overflowStore.search([0], { limit: 65, minScore: -Infinity })).toEqual([]);
+
+    // [1e200] vs [0] -> denom = Infinity * 0 = NaN -> excluded on both paths
+    const zeroStore = createInMemoryVectorStore();
+    await zeroStore.insert(
+      Array.from({ length: 70 }, (_, i) => ({
+        id: `z-${i}`,
+        documentId: `doc-z-${i}`,
+        content: `zero ${i}`,
+        chunkIndex: i,
+        embedding: [0],
+      })),
+    );
+    expect(await zeroStore.search([1e200], { limit: 1, minScore: -Infinity })).toEqual([]);
+    expect(await zeroStore.search([1e200], { limit: 65, minScore: -Infinity })).toEqual([]);
+  });
+
+  it('truncates positive fractional limits and returns [] for non-positive or NaN limits', async () => {
     const store = createInMemoryVectorStore();
     await store.insert([
       { id: 'a', documentId: 'd1', content: 'a', chunkIndex: 0, embedding: [1, 0] },
@@ -369,6 +399,7 @@ describe('In-Memory Vector Store', () => {
     ]);
 
     expect(await store.search([1, 0], { limit: 0.5, minScore: 0 })).toEqual([]);
+    expect(await store.search([1, 0], { limit: -1, minScore: 0 })).toEqual([]);
     const one = await store.search([1, 0], { limit: 1.5, minScore: 0 });
     expect(one).toHaveLength(1);
     expect(one[0]?.id).toBe('a');

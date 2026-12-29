@@ -410,6 +410,104 @@ describe('runToolLoop', () => {
     expect(cycleGetterCalls).toBe(1);
   });
 
+  it('safeJsonStringify captures array length once so a shrinking getter cannot emit invalid JSON', () => {
+    const arr: unknown[] = [undefined, 2];
+    Object.defineProperty(arr, 0, {
+      enumerable: true,
+      get() {
+        arr.length = 1;
+        return 1;
+      },
+    });
+    const text = safeJsonStringify(arr);
+    expect(() => JSON.parse(text)).not.toThrow();
+    expect(JSON.parse(text)).toEqual([1, null]);
+  });
+
+  it('safeJsonStringify invokes an enumerable non-callable toJSON getter only once', () => {
+    let calls = 0;
+    const obj = {
+      get toJSON() {
+        calls += 1;
+        return `read-${calls}`;
+      },
+      other: 'ok',
+    };
+    const text = safeJsonStringify(obj);
+    expect(calls).toBe(1);
+    expect(JSON.parse(text)).toEqual({ toJSON: 'read-1', other: 'ok' });
+  });
+
+  it('bounds observation JSON strictly to maxObservationBytes even when callId alone exceeds the cap', async () => {
+    const hugeCallId = 'c'.repeat(512);
+    const cap = 512;
+
+    // 1. Successful observation with normal result
+    const okRun = await runToolLoop(
+      createScriptedAI([
+        toolCallsResult([parsedCall(hugeCallId, 'do_thing', { x: 1 })]),
+        stopResult({ done: true }),
+      ]).ai,
+      {
+        ...baseParams,
+        maxObservationBytes: cap,
+        execute: async () => ({ answer: 'hello' }),
+      },
+    );
+    const okMsg = okRun.messages.find((m) => m.role === 'tool')?.content ?? '';
+    expect(Buffer.byteLength(okMsg, 'utf8')).toBeLessThanOrEqual(cap);
+    const okParsed = JSON.parse(okMsg) as { ok?: boolean; truncated?: boolean; name?: string };
+    expect(okParsed.ok).toBe(true);
+    expect(okParsed.truncated).toBe(true);
+    expect(okParsed.name).toBe('do_thing');
+
+    // 2. Successful observation with undefined result
+    const undefRun = await runToolLoop(
+      createScriptedAI([
+        toolCallsResult([parsedCall(hugeCallId, 'do_thing', { x: 1 })]),
+        stopResult({ done: true }),
+      ]).ai,
+      {
+        ...baseParams,
+        maxObservationBytes: cap,
+        execute: async () => undefined,
+      },
+    );
+    const undefMsg = undefRun.messages.find((m) => m.role === 'tool')?.content ?? '';
+    expect(Buffer.byteLength(undefMsg, 'utf8')).toBeLessThanOrEqual(cap);
+    const undefParsed = JSON.parse(undefMsg) as { ok?: boolean; truncated?: boolean };
+    expect(undefParsed.ok).toBe(true);
+    expect(undefParsed.truncated).toBe(true);
+
+    // 3. Failed observation (executor throws)
+    const failRun = await runToolLoop(
+      createScriptedAI([
+        toolCallsResult([parsedCall(hugeCallId, 'do_thing', { x: 1 })]),
+        stopResult({ done: true }),
+      ]).ai,
+      {
+        ...baseParams,
+        maxObservationBytes: cap,
+        execute: async () => {
+          throw new Error('sensitive internal detail');
+        },
+      },
+    );
+    const failMsg = failRun.messages.find((m) => m.role === 'tool')?.content ?? '';
+    expect(Buffer.byteLength(failMsg, 'utf8')).toBeLessThanOrEqual(cap);
+    expect(failMsg).not.toContain('sensitive internal detail');
+    const failParsed = JSON.parse(failMsg) as {
+      ok?: boolean;
+      code?: string;
+      truncated?: boolean;
+      name?: string;
+    };
+    expect(failParsed.ok).toBe(false);
+    expect(failParsed.code).toBe('tool_execution_failed');
+    expect(failParsed.truncated).toBe(true);
+    expect(failParsed.name).toBe('do_thing');
+  });
+
   it('truncates multi-byte UTF-8 emojis at the observation cap without splitting surrogate pairs', async () => {
     const emojis = '😀🚀🎉🔥'.repeat(500);
     const execute = vi.fn(async () => ({ text: emojis }));

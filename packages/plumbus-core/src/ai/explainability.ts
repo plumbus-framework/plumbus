@@ -52,75 +52,121 @@ export interface ExplainabilityConfig {
 }
 
 const DEFAULT_MAX_EXPLAINABILITY_RECORDS = 1_000;
+const MAX_SNAPSHOT_DEPTH = 64;
+
+function setOwnProperty(target: Record<string, unknown>, key: string, value: unknown): void {
+  if (key === '__proto__') {
+    Object.defineProperty(target, key, {
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  } else {
+    target[key] = value;
+  }
+}
 
 /**
  * Create an independent deep snapshot for explainability records so post-record
- * caller mutations (including untouched subtrees shared by copy-on-write
- * redaction) cannot alter stored invocations. Cycle-safe and tolerant of
- * non-cloneable values such as functions or symbols.
+ * or in-flight caller mutations (including untouched subtrees shared by
+ * copy-on-write redaction) cannot alter stored invocations. Cycle-safe,
+ * depth-bounded, and never throws (replacing inaccessible/throwing values with
+ * safe placeholders so explainability recording cannot discard a billed AI
+ * provider response).
  */
-function snapshotValue<T>(value: T, seen = new WeakMap<object, unknown>()): T {
-  if (value === null || typeof value !== 'object') {
-    return value;
-  }
-  const existing = seen.get(value);
-  if (existing !== undefined) {
-    return existing as T;
-  }
-  if (value instanceof Date) {
-    return new Date(value.getTime()) as T;
-  }
-  if (value instanceof RegExp) {
-    return new RegExp(value.source, value.flags) as T;
-  }
-  if (typeof Buffer !== 'undefined' && Buffer.isBuffer(value)) {
-    return Buffer.from(value) as T;
-  }
-  if (ArrayBuffer.isView(value)) {
-    if (value instanceof DataView) {
-      return new DataView(
-        value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength),
-      ) as T;
+export function snapshotValue<T>(value: T, seen = new WeakMap<object, unknown>(), depth = 0): T {
+  try {
+    if (value === null || typeof value !== 'object') {
+      return value;
     }
-    return (value as unknown as Uint8Array).slice() as T;
-  }
-  if (value instanceof ArrayBuffer) {
-    return value.slice(0) as T;
-  }
-  if (Array.isArray(value)) {
-    const copy: unknown[] = new Array(value.length);
-    seen.set(value, copy);
-    for (let i = 0; i < value.length; i++) {
-      copy[i] = snapshotValue(value[i], seen);
+    const existing = seen.get(value);
+    if (existing !== undefined) {
+      return existing as T;
     }
-    return copy as T;
-  }
-  if (value instanceof Map) {
-    const copy = new Map();
-    seen.set(value, copy);
-    for (const [k, v] of value.entries()) {
-      copy.set(snapshotValue(k, seen), snapshotValue(v, seen));
+    if (depth >= MAX_SNAPSHOT_DEPTH) {
+      return '[max depth]' as unknown as T;
     }
-    return copy as T;
-  }
-  if (value instanceof Set) {
-    const copy = new Set();
-    seen.set(value, copy);
-    for (const v of value.values()) {
-      copy.add(snapshotValue(v, seen));
+    if (value instanceof Date) {
+      return new Date(value.getTime()) as T;
     }
-    return copy as T;
-  }
+    if (value instanceof RegExp) {
+      return new RegExp(value.source, value.flags) as T;
+    }
+    if (value instanceof Error) {
+      const errCopy: Record<string, unknown> = {
+        name: value.name,
+        message: value.message,
+      };
+      seen.set(value, errCopy);
+      return errCopy as T;
+    }
+    if (value instanceof URL) {
+      return value.href as unknown as T;
+    }
+    if (typeof Buffer !== 'undefined' && Buffer.isBuffer(value)) {
+      return Buffer.from(value) as T;
+    }
+    if (ArrayBuffer.isView(value)) {
+      if (value instanceof DataView) {
+        return new DataView(
+          value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength),
+        ) as T;
+      }
+      return (value as unknown as Uint8Array).slice() as T;
+    }
+    if (value instanceof ArrayBuffer) {
+      return value.slice(0) as T;
+    }
+    if (Array.isArray(value)) {
+      const len = value.length;
+      const copy: unknown[] = new Array(len);
+      seen.set(value, copy);
+      for (let i = 0; i < len; i++) {
+        try {
+          copy[i] = snapshotValue(value[i], seen, depth + 1);
+        } catch {
+          copy[i] = '[uncloneable]';
+        }
+      }
+      return copy as T;
+    }
+    if (value instanceof Map) {
+      const copy = new Map();
+      seen.set(value, copy);
+      for (const [k, v] of value.entries()) {
+        copy.set(snapshotValue(k, seen, depth + 1), snapshotValue(v, seen, depth + 1));
+      }
+      return copy as T;
+    }
+    if (value instanceof Set) {
+      const copy = new Set();
+      seen.set(value, copy);
+      for (const v of value.values()) {
+        copy.add(snapshotValue(v, seen, depth + 1));
+      }
+      return copy as T;
+    }
 
-  const proto = Object.getPrototypeOf(value);
-  const copy: Record<string, unknown> = proto === null ? Object.create(null) : {};
-  seen.set(value, copy);
-  const keys = Object.keys(value);
-  for (let i = 0; i < keys.length; i++) {
-    const key = keys[i] as string;
-    copy[key] = snapshotValue((value as Record<string, unknown>)[key], seen);
+    const proto = Object.getPrototypeOf(value);
+    const copy: Record<string, unknown> = proto === null ? Object.create(null) : {};
+    seen.set(value, copy);
+    const keys = Object.keys(value);
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i] as string;
+      let propValue: unknown;
+      try {
+        propValue = (value as Record<string, unknown>)[key];
+      } catch {
+        setOwnProperty(copy, key, '[uncloneable]');
+        continue;
+      }
+      setOwnProperty(copy, key, snapshotValue(propValue, seen, depth + 1));
+    }
+    return copy as T;
+  } catch {
+    return '[uncloneable]' as unknown as T;
   }
-  return copy as T;
 }
 
 export function createExplainabilityTracker(

@@ -198,4 +198,99 @@ describe('AI Explainability Tracker', () => {
     expect(stored?.retrievalSources?.[0]?.metadata?.k).toBe('v1');
     expect(stored?.securityWarnings).toEqual(['warn-1']);
   });
+
+  it('caps recursion depth at deep chains (depth 3,000) without throwing RangeError', () => {
+    const tracker = createExplainabilityTracker();
+    const root: Record<string, unknown> = {};
+    let current = root;
+    for (let i = 0; i < 3_000; i++) {
+      const next: Record<string, unknown> = {};
+      current.child = next;
+      current = next;
+    }
+    current.leaf = 'deep';
+
+    const record = tracker.record({
+      operation: 'generate',
+      input: root,
+      output: root,
+      latencyMs: 1,
+    });
+
+    let cursor: unknown = record.input;
+    let steps = 0;
+    while (cursor && typeof cursor === 'object' && 'child' in cursor) {
+      cursor = (cursor as Record<string, unknown>).child;
+      steps++;
+    }
+    expect(cursor).toBe('[max depth]');
+    expect(steps).toBeGreaterThan(0);
+    expect(steps).toBeLessThan(3_000);
+  });
+
+  it('never throws on throwing getters or hostile proxies during snapshotting', () => {
+    const tracker = createExplainabilityTracker();
+    const withThrowingGetter: Record<string, unknown> = {
+      ok: 'preserved',
+      get boom() {
+        throw new Error('getter exploded');
+      },
+    };
+    const hostileProxy = new Proxy(
+      {},
+      {
+        ownKeys() {
+          throw new Error('proxy ownKeys exploded');
+        },
+      },
+    );
+
+    const record = tracker.record({
+      operation: 'generate',
+      input: withThrowingGetter,
+      output: hostileProxy,
+      latencyMs: 2,
+    });
+
+    expect(record.input.ok).toBe('preserved');
+    expect(record.input.boom).toBe('[uncloneable]');
+    expect(record.output).toBe('[uncloneable]');
+  });
+
+  it('preserves own __proto__ properties without prototype mutation, and captures Error and URL cleanly', () => {
+    const tracker = createExplainabilityTracker();
+    const protoInput = JSON.parse('{"__proto__":{"polluted":true},"safe":1}') as Record<
+      string,
+      unknown
+    >;
+    const err = new TypeError('bad field');
+    const url = new URL('https://example.com/docs?q=1#top');
+
+    const record = tracker.record({
+      operation: 'generate',
+      input: {
+        parsed: protoInput,
+        err,
+        url,
+      },
+      output: { err, url },
+      latencyMs: 3,
+    });
+
+    const parsedCopy = record.input.parsed as Record<string, unknown>;
+    expect(Object.hasOwn(parsedCopy, '__proto__')).toBe(true);
+    expect(Object.getOwnPropertyDescriptor(parsedCopy, '__proto__')?.value).toEqual({
+      polluted: true,
+    });
+    expect(Object.getPrototypeOf(parsedCopy)).toBe(Object.prototype);
+    expect(parsedCopy.safe).toBe(1);
+    expect(({} as { polluted?: boolean }).polluted).toBeUndefined();
+
+    expect(record.input.err).toEqual({ name: 'TypeError', message: 'bad field' });
+    expect(record.input.url).toBe('https://example.com/docs?q=1#top');
+    expect(record.output).toEqual({
+      err: { name: 'TypeError', message: 'bad field' },
+      url: 'https://example.com/docs?q=1#top',
+    });
+  });
 });

@@ -1106,7 +1106,7 @@ Documents are split into overlapping **character**-sized chunks:
 
 `createExecutionContext` binds framework AI services to the executing `auth.tenantId` and `auth.userId` for retrieval, budgets, and ledger attribution, using a fresh service rather than mutating shared state. Custom AI service wrappers must preserve `withContext` if they wrap a framework service. Caller-supplied metadata filters cannot override the tenant namespace. The shipped vector store and pipeline both enforce exact tenant matching; a missing tenant retrieves only documents ingested without a tenant, never all tenants. Tag tenant-owned documents at ingest (`tenantId` or CLI `--tenant-id`). No production pgvector search adapter is shipped; custom stores must apply the same predicate before ranking/limiting results, and the pipeline rechecks returned chunks.
 
-The shipped `createInMemoryVectorStore()` precomputes `Float64Array` vectors and norms on insert (snapshotting embeddings on insert and cloning returned embeddings so caller mutations cannot corrupt stored vectors), drops non-finite/`NaN` scores, truncates fractional limits to match `Array.prototype.slice(0, limit)`, and ranks matches with bounded insertion for small top-K (`<= 64`) or a min-heap for larger limits.
+The shipped `createInMemoryVectorStore()` precomputes `Float64Array` vectors and norms on insert (snapshotting embeddings on insert and cloning returned embeddings so caller mutations cannot corrupt stored vectors), drops non-finite/`NaN` scores, truncates positive fractional limits (returning `[]` for `<= 0` or `NaN`), and ranks matches with bounded insertion for small top-K (`<= 64`) or a min-heap for larger limits.
 
 ```typescript
 const results = await ctx.ai.retrieve({

@@ -358,34 +358,33 @@ export function createInMemoryVectorStore(): VectorStore {
         const c = chunks[i];
         if (!c || (c.tenantId ?? undefined) !== tenantId) continue;
 
+        const cVec = vectors[i] as Float64Array;
         let score: number;
-        if (qNorm === 0) {
-          score = 0;
-        } else {
-          const cVec = vectors[i] as Float64Array;
-          if (cVec.length === qLen) {
-            const cNorm = norms[i] as number;
-            if (cNorm === 0) {
-              score = 0;
-            } else {
-              let dot = 0;
-              for (let d = 0; d < qLen; d++) {
-                dot += (qVec[d] as number) * (cVec[d] as number);
-              }
-              score = dot / (qNorm * cNorm);
-            }
+        if (cVec.length === qLen) {
+          const cNorm = norms[i] as number;
+          const denom = qNorm * cNorm;
+          if (denom === 0) {
+            score = 0;
+          } else if (Number.isNaN(denom)) {
+            score = Number.NaN;
           } else {
             let dot = 0;
-            let magB = 0;
-            const overlap = Math.min(qLen, cVec.length);
-            for (let d = 0; d < overlap; d++) {
-              const bi = cVec[d] as number;
-              dot += (qVec[d] as number) * bi;
-              magB += bi * bi;
+            for (let d = 0; d < qLen; d++) {
+              dot += (qVec[d] as number) * (cVec[d] as number);
             }
-            const denom = qNorm * Math.sqrt(magB);
-            score = denom === 0 ? 0 : dot / denom;
+            score = dot / denom;
           }
+        } else {
+          let dot = 0;
+          let magB = 0;
+          const overlap = Math.min(qLen, cVec.length);
+          for (let d = 0; d < overlap; d++) {
+            const bi = cVec[d] as number;
+            dot += (qVec[d] as number) * bi;
+            magB += bi * bi;
+          }
+          const denom = qNorm * Math.sqrt(magB);
+          score = denom === 0 ? 0 : dot / denom;
         }
 
         if (!(score >= minScore)) continue;

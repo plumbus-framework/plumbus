@@ -386,7 +386,7 @@ const finiteRateSchema = z.number().finite().nonnegative();
 const bedrockModelRateSchema = z.object({
   inputPerMTok: finiteRateSchema,
   outputPerMTok: finiteRateSchema,
-  kind: z.enum(['text', 'embedding', 'moderation', 'image', 'audio']).optional(),
+  kind: z.enum(['text', 'embedding', 'moderation', 'image', 'audio']).optional().catch(undefined),
   cacheReadPerMTok: finiteRateSchema.optional(),
   cacheWritePerMTok: finiteRateSchema.optional(),
   globalInputPerMTok: finiteRateSchema.optional(),

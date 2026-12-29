@@ -95,3 +95,59 @@ it('isolates explainability snapshots when copy-on-write redaction shares untouc
   expect(recorded?.input.ssn).toBe('[REDACTED]');
   expect((recorded?.input.meta as { tag: string }).tag).toBe('original');
 });
+
+it('captures explainability input before async provider work so in-flight mutations cannot alter stored records', async () => {
+  let resolveProvider!: (value: {
+    content: string;
+    model: string;
+    usage: { inputTokens: number; outputTokens: number; totalTokens: number };
+  }) => void;
+  let capturedPrompt = '';
+  const complete = vi.fn(async (req: { prompt: string }) => {
+    capturedPrompt = req.prompt;
+    return await new Promise<{
+      content: string;
+      model: string;
+      usage: { inputTokens: number; outputTokens: number; totalTokens: number };
+    }>((resolve) => {
+      resolveProvider = resolve;
+    });
+  });
+  const provider = { name: 'local', complete } as unknown as AIProviderAdapter;
+  const tracker = createExplainabilityTracker();
+  const service = createAIService(
+    singleProviderConfig(provider, {
+      explainability: tracker,
+      security: {
+        mode: 'redact',
+        entities: [
+          {
+            name: 'User',
+            fields: { ssn: { type: 'string', options: { classification: 'highly_sensitive' } } },
+          },
+        ],
+      },
+    }),
+  );
+
+  const meta = { tag: 'original' };
+  const input = { ssn: '123-45-6789', meta };
+  const pending = service.generate({ prompt: 'summarize', input });
+
+  // Mutate the caller-owned object while the provider call is still in flight
+  meta.tag = 'updated';
+  resolveProvider({
+    content: '{"summary":"ok"}',
+    model: 'local',
+    usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+  });
+  await pending;
+
+  expect(capturedPrompt).toContain('original');
+  expect(capturedPrompt).not.toContain('updated');
+  expect(capturedPrompt).toContain('[REDACTED]');
+
+  const recorded = tracker.getRecords()[0];
+  expect(recorded?.input.ssn).toBe('[REDACTED]');
+  expect((recorded?.input.meta as { tag: string }).tag).toBe('original');
+});
