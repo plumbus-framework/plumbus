@@ -81,8 +81,8 @@ describe('generateAuthStore', () => {
       registryEntries: [],
     });
     expect(file.content).toContain('let authGeneration = 0;');
-    expect(file.content).toContain('let refreshInFlight');
-    expect(file.content).toContain('let refreshInFlightToken');
+    expect(file.content).toContain('const refreshInFlightByToken = new Map');
+    expect(file.content).toContain('const rotatedFromTo = new Map');
     expect(file.content).toContain('async function withAuthStorageLock');
     expect(file.content).toContain("Symbol.for('plumbus.extension.authStorageLocks')");
     expect(file.content).toContain("locks.request('plumbus:auth-store'");
@@ -1189,6 +1189,313 @@ describe('generateBackground', () => {
     await h2.authStore.clearAuth?.();
     callGate.resolve();
     expect(await pLogout).toEqual(expectedExpired);
+  });
+
+  it('revalidates completed rotations after a delayed initial storage read without issuing a duplicate refresh', async () => {
+    const authStoreFile = generateAuthStore({
+      appName: 'Demo',
+      apiBaseUrl: 'https://api.example.com',
+      registryEntries: [{ messageKey: 'listItems', exportName: 'listItems' }],
+    });
+    const backgroundFile = generateBackground({
+      appName: 'Demo',
+      apiBaseUrl: 'https://api.example.com',
+      registryEntries: [{ messageKey: 'listItems', exportName: 'listItems' }],
+    });
+
+    const authStoreJs = ts.transpileModule(authStoreFile.content, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+    const backgroundJs = ts.transpileModule(backgroundFile.content, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+
+    const createDeferred = <T>() => {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    };
+
+    const backing: Record<string, unknown> = {
+      plumbus_auth_token: 'tok-a',
+      plumbus_auth_user: { id: 'user-a' },
+    };
+
+    type MessageListener = (
+      message: unknown,
+      sender: unknown,
+      sendResponse: (response: unknown) => void,
+    ) => unknown;
+    let listener: MessageListener | null = null;
+    let fullReadCount = 0;
+    const caller1ReadStarted = createDeferred<void>();
+    const caller1ReadGate = createDeferred<void>();
+    let refreshCalls = 0;
+
+    const browserMock = {
+      storage: {
+        local: {
+          async get(keys: string | string[]) {
+            const list = Array.isArray(keys) ? keys : [keys];
+            const snapshot: Record<string, unknown> = {};
+            for (const k of list) {
+              if (k in backing) snapshot[k] = backing[k];
+            }
+            const isFullRead =
+              list.includes('plumbus_auth_token') && list.includes('plumbus_auth_user');
+            if (isFullRead) {
+              fullReadCount += 1;
+              if (fullReadCount === 1) {
+                // Suspend Caller 1's initial readStorageRaw() with the stale tok-a snapshot
+                caller1ReadStarted.resolve();
+                await caller1ReadGate.promise;
+                return snapshot;
+              }
+            }
+            return snapshot;
+          },
+          async set(items: Record<string, unknown>) {
+            Object.assign(backing, items);
+          },
+          async remove(keys: string | string[]) {
+            for (const k of Array.isArray(keys) ? keys : [keys]) {
+              delete backing[k];
+            }
+          },
+        },
+      },
+      runtime: {
+        onMessage: {
+          addListener(fn: MessageListener) {
+            listener = fn;
+          },
+        },
+      },
+    };
+
+    const authStore: Record<string, (...args: unknown[]) => Promise<unknown>> = {};
+    new Function('exports', 'browser', 'fetch', authStoreJs)(authStore, browserMock, async () => {
+      refreshCalls += 1;
+      return new Response(JSON.stringify({ token: 'tok-a2', user: { id: 'user-a' } }), {
+        status: 200,
+      });
+    });
+
+    const clientImpl = async (input: unknown, options: { headers?: Record<string, string> }) => {
+      const auth = options.headers?.Authorization ?? '';
+      const tag = (input as { tag?: string })?.tag ?? 'req';
+      if (auth === 'Bearer tok-a') {
+        throw { status: 401, code: 'UNAUTHORIZED', message: 'Token expired' };
+      }
+      return { tag, tokenUsed: auth };
+    };
+
+    const bgExports: { default?: () => void } = {};
+    const req = (id: string) => {
+      if (id === 'wxt/utils/define-background') {
+        return { defineBackground: (fn: () => void) => fn };
+      }
+      if (id === '../src/client/api.js') return { listItems: clientImpl };
+      if (id === '../src/auth-store.js') return authStore;
+      if (id === '../src/invoke.js') return { INVOKE_MESSAGE_TYPE: 'plumbus:invoke' };
+      throw new Error(`Unexpected import: ${id}`);
+    };
+    new Function('exports', 'require', 'browser', backgroundJs)(bgExports, req, browserMock);
+    bgExports.default?.();
+
+    const invokeBackground = (input: unknown) =>
+      new Promise<Record<string, unknown>>((resolve) => {
+        listener?.({ type: 'plumbus:invoke', messageKey: 'listItems', input }, {}, (resp) =>
+          resolve(resp as Record<string, unknown>),
+        );
+      });
+
+    // Caller 1 starts and suspends inside its initial storage.get returning tok-a
+    const p1 = invokeBackground({ tag: 'caller1' });
+    await caller1ReadStarted.promise;
+
+    // Caller 2 completes tok-a -> tok-a2 AND clears the in-flight refresh entry
+    const r2 = await invokeBackground({ tag: 'caller2' });
+    expect(r2).toEqual({ ok: true, data: { tag: 'caller2', tokenUsed: 'Bearer tok-a2' } });
+    expect(refreshCalls).toBe(1);
+    await new Promise((r) => setTimeout(r, 0));
+
+    // Caller 1's delayed initial read now resumes with stale tok-a
+    caller1ReadGate.resolve();
+    const r1 = await p1;
+    expect(r1).toEqual({ ok: true, data: { tag: 'caller1', tokenUsed: 'Bearer tok-a2' } });
+    expect(refreshCalls).toBe(1);
+  });
+
+  it('keeps an in-flight tok-a refresh joinable when tok-a2 starts a concurrent refresh mid-write and resolves transitive rotations', async () => {
+    const authStoreFile = generateAuthStore({
+      appName: 'Demo',
+      apiBaseUrl: 'https://api.example.com',
+      registryEntries: [{ messageKey: 'listItems', exportName: 'listItems' }],
+    });
+    const backgroundFile = generateBackground({
+      appName: 'Demo',
+      apiBaseUrl: 'https://api.example.com',
+      registryEntries: [{ messageKey: 'listItems', exportName: 'listItems' }],
+    });
+
+    const authStoreJs = ts.transpileModule(authStoreFile.content, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+    const backgroundJs = ts.transpileModule(backgroundFile.content, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+
+    const createDeferred = <T>() => {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    };
+
+    const backing: Record<string, unknown> = {
+      plumbus_auth_token: 'tok-a',
+      plumbus_auth_user: { id: 'user-a' },
+    };
+
+    type MessageListener = (
+      message: unknown,
+      sender: unknown,
+      sendResponse: (response: unknown) => void,
+    ) => unknown;
+    let listener: MessageListener | null = null;
+    const setA2Started = createDeferred<void>();
+    const setA2Gate = createDeferred<void>();
+    const fetchA2Started = createDeferred<void>();
+    const fetchA2Gate = createDeferred<Response>();
+    const req3Should401 = createDeferred<void>();
+    const req4Should401 = createDeferred<void>();
+    const seenRefreshAuth: string[] = [];
+
+    const browserMock = {
+      storage: {
+        local: {
+          async get(keys: string | string[]) {
+            const list = Array.isArray(keys) ? keys : [keys];
+            const out: Record<string, unknown> = {};
+            for (const k of list) {
+              if (k in backing) out[k] = backing[k];
+            }
+            return out;
+          },
+          async set(items: Record<string, unknown>) {
+            // Make tok-a2 visible immediately, then suspend before storage.set resolves
+            Object.assign(backing, items);
+            if (items.plumbus_auth_token === 'tok-a2') {
+              setA2Started.resolve();
+              await setA2Gate.promise;
+            }
+          },
+          async remove(keys: string | string[]) {
+            for (const k of Array.isArray(keys) ? keys : [keys]) {
+              delete backing[k];
+            }
+          },
+        },
+      },
+      runtime: {
+        onMessage: {
+          addListener(fn: MessageListener) {
+            listener = fn;
+          },
+        },
+      },
+    };
+
+    const authStore: Record<string, (...args: unknown[]) => Promise<unknown>> = {};
+    new Function('exports', 'browser', 'fetch', authStoreJs)(
+      authStore,
+      browserMock,
+      async (_url: string, init?: { headers?: Record<string, string> }) => {
+        const auth = init?.headers?.Authorization ?? '';
+        seenRefreshAuth.push(auth);
+        if (auth === 'Bearer tok-a') {
+          return new Response(JSON.stringify({ token: 'tok-a2', user: { id: 'user-a' } }), {
+            status: 200,
+          });
+        }
+        if (auth === 'Bearer tok-a2') {
+          fetchA2Started.resolve();
+          return fetchA2Gate.promise;
+        }
+        return new Response('{}', { status: 401 });
+      },
+    );
+
+    const clientImpl = async (input: unknown, options: { headers?: Record<string, string> }) => {
+      const auth = options.headers?.Authorization ?? '';
+      const tag = (input as { tag?: string })?.tag ?? 'req';
+      if (auth === 'Bearer tok-a') {
+        if (tag === 'req3') await req3Should401.promise;
+        if (tag === 'req4') await req4Should401.promise;
+        throw { status: 401, code: 'UNAUTHORIZED', message: 'Token expired' };
+      }
+      if (tag === 'reqA2' && auth === 'Bearer tok-a2') {
+        throw { status: 401, code: 'UNAUTHORIZED', message: 'Token A2 expired' };
+      }
+      return { tag, tokenUsed: auth };
+    };
+
+    const bgExports: { default?: () => void } = {};
+    const req = (id: string) => {
+      if (id === 'wxt/utils/define-background') {
+        return { defineBackground: (fn: () => void) => fn };
+      }
+      if (id === '../src/client/api.js') return { listItems: clientImpl };
+      if (id === '../src/auth-store.js') return authStore;
+      if (id === '../src/invoke.js') return { INVOKE_MESSAGE_TYPE: 'plumbus:invoke' };
+      throw new Error(`Unexpected import: ${id}`);
+    };
+    new Function('exports', 'require', 'browser', backgroundJs)(bgExports, req, browserMock);
+    bgExports.default?.();
+
+    const invokeBackground = (input: unknown) =>
+      new Promise<Record<string, unknown>>((resolve) => {
+        listener?.({ type: 'plumbus:invoke', messageKey: 'listItems', input }, {}, (resp) =>
+          resolve(resp as Record<string, unknown>),
+        );
+      });
+
+    // Launch req1, req3, req4 while storage still holds tok-a
+    const p1 = invokeBackground({ tag: 'req1' });
+    const p3 = invokeBackground({ tag: 'req3' });
+    const p4 = invokeBackground({ tag: 'req4' });
+
+    // Wait until tok-a -> tok-a2 is suspended mid-storage.set (backing already has tok-a2)
+    await setA2Started.promise;
+
+    // A request using already-visible tok-a2 starts a concurrent tok-a2 -> tok-a3 refresh
+    const pA2 = invokeBackground({ tag: 'reqA2' });
+    await fetchA2Started.promise;
+
+    // Staggered 401 for tok-a arrives while tok-a's flight is still mid-write AND tok-a2's flight is active
+    req3Should401.resolve();
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Complete tok-a -> tok-a2 write, then complete tok-a2 -> tok-a3 refresh
+    setA2Gate.resolve();
+    fetchA2Gate.resolve(
+      new Response(JSON.stringify({ token: 'tok-a3', user: { id: 'user-a' } }), { status: 200 }),
+    );
+
+    const [r1, r3, rA2] = await Promise.all([p1, p3, pA2]);
+    expect(r1).toEqual({ ok: true, data: { tag: 'req1', tokenUsed: 'Bearer tok-a2' } });
+    expect(r3).toEqual({ ok: true, data: { tag: 'req3', tokenUsed: 'Bearer tok-a2' } });
+    expect(rA2).toEqual({ ok: true, data: { tag: 'reqA2', tokenUsed: 'Bearer tok-a3' } });
+
+    // Even after both tok-a -> tok-a2 and tok-a2 -> tok-a3 finish, a late tok-a 401 resolves transitively to tok-a3
+    req4Should401.resolve();
+    const r4 = await p4;
+    expect(r4).toEqual({ ok: true, data: { tag: 'req4', tokenUsed: 'Bearer tok-a3' } });
+    expect(seenRefreshAuth).toEqual(['Bearer tok-a', 'Bearer tok-a2']);
   });
 });
 

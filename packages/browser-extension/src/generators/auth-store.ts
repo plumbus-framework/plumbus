@@ -10,6 +10,7 @@ const API_BASE_URL = ${JSON.stringify(base)};
 const TOKEN_STORAGE_KEY = 'plumbus_auth_token';
 const USER_STORAGE_KEY = 'plumbus_auth_user';
 const AUTH_STORAGE_LOCKS_KEY = Symbol.for('plumbus.extension.authStorageLocks');
+const MAX_ROTATION_HISTORY = 16;
 
 export type AuthState =
   | { status: 'anonymous' }
@@ -32,15 +33,85 @@ type WebLockManager = {
   request<T>(name: string, callback: () => Promise<T>): Promise<T>;
 };
 
-let authGeneration = 0;
-let lastRefreshedFromToken: string | null = null;
-let lastRefreshedToToken: string | null = null;
-let lastRefreshedUser: unknown = undefined;
+type RefreshFlight = {
+  generation: number;
+  promise: Promise<RefreshAttempt>;
+};
 
-/** Coalesce concurrent refresh calls (avoids double-refresh on rotating backends). */
-let refreshInFlight: Promise<RefreshAttempt> | null = null;
-let refreshInFlightToken: string | null = null;
-let refreshInFlightGeneration = -1;
+type RotatedTarget = {
+  token: string;
+  user?: unknown;
+};
+
+let authGeneration = 0;
+const rotatedFromTo = new Map<string, RotatedTarget>();
+
+/** Coalesce concurrent refresh calls per source token (avoids double-refresh on rotating backends). */
+const refreshInFlightByToken = new Map<string, RefreshFlight>();
+
+function resetRefreshTracking(): void {
+  refreshInFlightByToken.clear();
+  rotatedFromTo.clear();
+}
+
+function recordRotation(fromToken: string, toToken: string, user?: unknown): void {
+  if (fromToken === toToken) return;
+  rotatedFromTo.delete(fromToken);
+  rotatedFromTo.set(fromToken, { token: toToken, user });
+  while (rotatedFromTo.size > MAX_ROTATION_HISTORY) {
+    const oldest = rotatedFromTo.keys().next().value;
+    if (oldest === undefined) break;
+    rotatedFromTo.delete(oldest);
+  }
+}
+
+function resolveRotatedTarget(fromToken: string): RotatedTarget | null {
+  let current = rotatedFromTo.get(fromToken);
+  if (!current) return null;
+  const visited = new Set<string>([fromToken]);
+  while (!visited.has(current.token)) {
+    visited.add(current.token);
+    const next = rotatedFromTo.get(current.token);
+    if (!next) break;
+    current = next;
+  }
+  return current;
+}
+
+function isRotatedFromTo(fromToken: string, toToken: string): RotatedTarget | null {
+  let current = rotatedFromTo.get(fromToken);
+  const visited = new Set<string>([fromToken]);
+  while (current) {
+    if (current.token === toToken) return current;
+    if (visited.has(current.token)) break;
+    visited.add(current.token);
+    current = rotatedFromTo.get(current.token);
+  }
+  return null;
+}
+
+function getActiveFlight(token: string, generation: number = authGeneration): RefreshFlight | null {
+  const flight = refreshInFlightByToken.get(token);
+  if (!flight || flight.generation !== generation || generation !== authGeneration) {
+    return null;
+  }
+  return flight;
+}
+
+function findActiveFlightForLineage(
+  fromToken: string,
+  generation: number = authGeneration,
+): RefreshFlight | null {
+  if (generation !== authGeneration) return null;
+  const direct = getActiveFlight(fromToken, generation);
+  if (direct) return direct;
+  const rotated = resolveRotatedTarget(fromToken);
+  if (rotated) {
+    const downstream = getActiveFlight(rotated.token, generation);
+    if (downstream) return downstream;
+  }
+  return null;
+}
 
 function getStorageQueueMap(): WeakMap<object, Promise<void>> {
   const host = globalThis as Record<symbol, unknown>;
@@ -139,41 +210,21 @@ export async function getAuthState(): Promise<AuthState> {
 
 export async function setAuthToken(token: string, user?: unknown): Promise<void> {
   authGeneration += 1;
-  refreshInFlight = null;
-  refreshInFlightToken = null;
-  refreshInFlightGeneration = -1;
-  lastRefreshedFromToken = null;
-  lastRefreshedToToken = null;
-  lastRefreshedUser = undefined;
+  resetRefreshTracking();
   await withAuthStorageLock(async () => {
     await writeStorageRaw(token, user);
     authGeneration += 1;
-    refreshInFlight = null;
-    refreshInFlightToken = null;
-    refreshInFlightGeneration = -1;
-    lastRefreshedFromToken = null;
-    lastRefreshedToToken = null;
-    lastRefreshedUser = undefined;
+    resetRefreshTracking();
   });
 }
 
 export async function clearAuth(): Promise<void> {
   authGeneration += 1;
-  refreshInFlight = null;
-  refreshInFlightToken = null;
-  refreshInFlightGeneration = -1;
-  lastRefreshedFromToken = null;
-  lastRefreshedToToken = null;
-  lastRefreshedUser = undefined;
+  resetRefreshTracking();
   await withAuthStorageLock(async () => {
     await removeStorageRaw();
     authGeneration += 1;
-    refreshInFlight = null;
-    refreshInFlightToken = null;
-    refreshInFlightGeneration = -1;
-    lastRefreshedFromToken = null;
-    lastRefreshedToToken = null;
-    lastRefreshedUser = undefined;
+    resetRefreshTracking();
   });
 }
 
@@ -188,12 +239,7 @@ export async function clearAuthIfToken(expectedToken: string): Promise<boolean> 
       return false;
     }
     authGeneration += 1;
-    refreshInFlight = null;
-    refreshInFlightToken = null;
-    refreshInFlightGeneration = -1;
-    lastRefreshedFromToken = null;
-    lastRefreshedToToken = null;
-    lastRefreshedUser = undefined;
+    resetRefreshTracking();
     await removeStorageRaw();
     return true;
   });
@@ -213,6 +259,35 @@ async function readPostMutationAttempt(): Promise<RefreshAttempt> {
     outcome: 'superseded',
     state: { status: 'authenticated', token: after.token, user: after.user },
   };
+}
+
+async function resolveExistingRotation(
+  expectedToken: string,
+  generation: number,
+): Promise<RefreshAttempt> {
+  const activeFlight = findActiveFlightForLineage(expectedToken, generation);
+  if (activeFlight) {
+    return activeFlight.promise;
+  }
+  const current = await readAuthStateLocked();
+  if (current.status !== 'authenticated') {
+    return { outcome: 'expired', state: current };
+  }
+  if (generation !== authGeneration) {
+    return { outcome: 'superseded', state: current };
+  }
+  const activeAfterRead = findActiveFlightForLineage(expectedToken, generation);
+  if (activeAfterRead) {
+    return activeAfterRead.promise;
+  }
+  const matched = isRotatedFromTo(expectedToken, current.token);
+  if (matched) {
+    return {
+      outcome: 'refreshed',
+      state: { status: 'authenticated', token: current.token, user: matched.user ?? current.user },
+    };
+  }
+  return { outcome: 'superseded', state: current };
 }
 
 async function clearRefreshOnFailure(
@@ -235,6 +310,13 @@ async function clearRefreshOnFailure(
       return { outcome: 'expired', state: { status: 'anonymous' } };
     }
     if (current.token !== startToken) {
+      const matched = isRotatedFromTo(startToken, current.token);
+      if (matched) {
+        return {
+          outcome: 'refreshed',
+          state: { status: 'authenticated', token: current.token, user: matched.user ?? current.user },
+        };
+      }
       return {
         outcome: 'superseded',
         state: { status: 'authenticated', token: current.token, user: current.user },
@@ -245,9 +327,7 @@ async function clearRefreshOnFailure(
       needsPostLockRead = true;
       return null;
     }
-    lastRefreshedFromToken = null;
-    lastRefreshedToToken = null;
-    lastRefreshedUser = undefined;
+    rotatedFromTo.clear();
     return {
       outcome: 'expired',
       state: { status: 'expired', token: startToken, user: startUser },
@@ -264,6 +344,13 @@ async function refreshAuthOnce(
   user: unknown,
   generation: number,
 ): Promise<RefreshAttempt> {
+  if (generation !== authGeneration) {
+    return readPostMutationAttempt();
+  }
+  if (resolveRotatedTarget(token)) {
+    return resolveExistingRotation(token, generation);
+  }
+
   const response = await fetch(\`\${API_BASE_URL}/api/auth/refresh\`, {
     method: 'POST',
     headers: { Authorization: \`Bearer \${token}\` },
@@ -294,6 +381,13 @@ async function refreshAuthOnce(
       return { outcome: 'expired', state: { status: 'anonymous' } };
     }
     if (current.token !== token) {
+      const matched = isRotatedFromTo(token, current.token);
+      if (matched) {
+        return {
+          outcome: 'refreshed',
+          state: { status: 'authenticated', token: current.token, user: matched.user ?? current.user },
+        };
+      }
       return {
         outcome: 'superseded',
         state: { status: 'authenticated', token: current.token, user: current.user },
@@ -305,9 +399,7 @@ async function refreshAuthOnce(
       needsPostLockRead = true;
       return null;
     }
-    lastRefreshedFromToken = token;
-    lastRefreshedToToken = nextToken;
-    lastRefreshedUser = nextUser;
+    recordRotation(token, nextToken, nextUser);
     return {
       outcome: 'refreshed',
       state: { status: 'authenticated', token: nextToken, user: nextUser },
@@ -325,23 +417,27 @@ function startOrJoinRefresh(
   user: unknown,
   generation: number,
 ): Promise<RefreshAttempt> {
-  if (
-    refreshInFlight &&
-    refreshInFlightToken === token &&
-    refreshInFlightGeneration === authGeneration
-  ) {
-    return refreshInFlight;
+  if (generation !== authGeneration) {
+    return readPostMutationAttempt();
   }
+  const existing = findActiveFlightForLineage(token, generation);
+  if (existing) {
+    return existing.promise;
+  }
+  if (resolveRotatedTarget(token)) {
+    return resolveExistingRotation(token, generation);
+  }
+  const flight: RefreshFlight = {
+    generation,
+    promise: Promise.resolve({ outcome: 'expired', state: { status: 'anonymous' } }),
+  };
   const run = refreshAuthOnce(token, user, generation).finally(() => {
-    if (refreshInFlight === run) {
-      refreshInFlight = null;
-      refreshInFlightToken = null;
-      refreshInFlightGeneration = -1;
+    if (refreshInFlightByToken.get(token) === flight) {
+      refreshInFlightByToken.delete(token);
     }
   });
-  refreshInFlight = run;
-  refreshInFlightToken = token;
-  refreshInFlightGeneration = generation;
+  flight.promise = run;
+  refreshInFlightByToken.set(token, flight);
   return run;
 }
 
@@ -355,23 +451,20 @@ export async function refreshAuth(): Promise<AuthState> {
 }
 
 export async function refreshAuthForToken(expectedToken: string): Promise<RefreshTokenResult> {
-  if (
-    refreshInFlight &&
-    refreshInFlightToken === expectedToken &&
-    refreshInFlightGeneration === authGeneration
-  ) {
-    return toRefreshTokenResult(await refreshInFlight);
+  const generation = authGeneration;
+  const initialFlight = findActiveFlightForLineage(expectedToken, generation);
+  if (initialFlight) {
+    return toRefreshTokenResult(await initialFlight.promise);
+  }
+  if (resolveRotatedTarget(expectedToken)) {
+    return toRefreshTokenResult(await resolveExistingRotation(expectedToken, generation));
   }
 
-  const generation = authGeneration;
   const { token, user } = await readStorageRaw();
 
-  if (
-    refreshInFlight &&
-    refreshInFlightToken === expectedToken &&
-    refreshInFlightGeneration === authGeneration
-  ) {
-    return toRefreshTokenResult(await refreshInFlight);
+  const postReadFlight = findActiveFlightForLineage(expectedToken, generation);
+  if (postReadFlight) {
+    return toRefreshTokenResult(await postReadFlight.promise);
   }
 
   if (generation !== authGeneration) {
@@ -379,10 +472,11 @@ export async function refreshAuthForToken(expectedToken: string): Promise<Refres
     if (current.status !== 'authenticated') {
       return { status: 'expired', state: current };
     }
-    if (lastRefreshedFromToken === expectedToken && lastRefreshedToToken === current.token) {
-      return { status: 'refreshed', token: current.token, user: lastRefreshedUser ?? current.user };
-    }
     return { status: 'superseded', state: current };
+  }
+
+  if (resolveRotatedTarget(expectedToken)) {
+    return toRefreshTokenResult(await resolveExistingRotation(expectedToken, generation));
   }
 
   if (!token) {
@@ -390,9 +484,6 @@ export async function refreshAuthForToken(expectedToken: string): Promise<Refres
   }
 
   if (token !== expectedToken) {
-    if (lastRefreshedFromToken === expectedToken && lastRefreshedToToken === token) {
-      return { status: 'refreshed', token, user: lastRefreshedUser ?? user };
-    }
     return { status: 'superseded', state: { status: 'authenticated', token, user } };
   }
 

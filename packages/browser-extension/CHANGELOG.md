@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- **Refresh vs. `clearAuth()` / token-switch race guard.** Generated `src/auth-store.ts` now tracks a monotonic `authGeneration` counter (incremented in `setAuthToken()` and `clearAuth()`) and token-identity checks on `refreshAuth()`, preventing a delayed refresh response from restoring cleared credentials after `clearAuth()`/`logout()` or overwriting a newer user's token.
+- **Refresh vs. `clearAuth()` / token-switch race guard and cross-context locking.** Generated `src/auth-store.ts` now tracks a monotonic `authGeneration` counter (incremented in `setAuthToken()`, `clearAuth()`, and `clearAuthIfToken()`), serializes auth storage mutations across extension contexts via `withAuthStorageLock` (Web Locks API with a per-storage queue fallback), and coalesces concurrent/chained same-account refreshes per source token with bounded rotation history. Generated `entrypoints/background.ts` cancels in-flight retries with `AUTH_CHANGED` when the session switches to another account mid-request or mid-refresh (distinct from `AUTH_EXPIRED` on logout/expiry), preventing delayed refresh responses from restoring cleared credentials or retrying under a replacement account.
 
 ## 0.3.0 — Stabilization compatibility family
 
