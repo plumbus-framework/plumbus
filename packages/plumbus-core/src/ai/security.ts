@@ -21,13 +21,13 @@ export interface SecurityWarning {
 }
 
 // ── Classification thresholds ──
-const CLASSIFICATION_ORDER: FieldClassification[] = [
-  'public',
-  'internal',
-  'personal',
-  'sensitive',
-  'highly_sensitive',
-];
+const CLASSIFICATION_LEVEL: Record<FieldClassification, number> = {
+  public: 0,
+  internal: 1,
+  personal: 2,
+  sensitive: 3,
+  highly_sensitive: 4,
+};
 
 export type AISecurityMode = 'block' | 'redact';
 
@@ -62,10 +62,16 @@ export function buildAISecurityConfig(
 }
 
 function classificationLevel(c: FieldClassification): number {
-  return CLASSIFICATION_ORDER.indexOf(c);
+  return CLASSIFICATION_LEVEL[c] ?? -1;
 }
 
-type FieldClassificationMap = Map<string, { classification: FieldClassification; entity: string }>;
+type FieldClassificationEntry = {
+  classification: FieldClassification;
+  level: number;
+  entity: string;
+};
+
+type FieldClassificationMap = Map<string, FieldClassificationEntry>;
 
 interface CachedFieldClassification {
   snapshot: EntityDefinition[];
@@ -92,9 +98,10 @@ function buildFieldClassificationMap(entities: EntityDefinition[]): FieldClassif
     for (const [fieldName, descriptor] of Object.entries(entity.fields)) {
       const cls = descriptor.options?.classification;
       if (!cls) continue;
+      const level = classificationLevel(cls);
       const existing = map.get(fieldName);
-      if (!existing || classificationLevel(cls) > classificationLevel(existing.classification)) {
-        map.set(fieldName, { classification: cls, entity: entity.name });
+      if (!existing || level > existing.level) {
+        map.set(fieldName, { classification: cls, level, entity: entity.name });
       }
     }
   }
@@ -105,7 +112,8 @@ function buildFieldClassificationMap(entities: EntityDefinition[]): FieldClassif
 /**
  * Check prompt input values against known field classifications.
  * Recursively scans nested objects for sensitive fields.
- * Returns warnings for sensitive data and optionally redacts.
+ * Returns warnings for sensitive data and optionally redacts via single-pass
+ * copy-on-write cloning (leaving caller input immutable and untouched subtrees shared).
  */
 export function checkPromptSecurity(
   input: Record<string, unknown>,
@@ -125,32 +133,45 @@ export function checkPromptSecurity(
   const redactLevel = classificationLevel(config?.redactThreshold ?? 'highly_sensitive');
   const mode = config?.mode ?? 'redact';
   const warnings: SecurityWarning[] = [];
-  let needsRedaction = false;
 
-  // First pass: scan without cloning so clean inputs incur zero allocation.
-  function scanArray(arr: unknown[], path: string): void {
+  function processArray(arr: unknown[], path: string): unknown[] {
+    let cloned: unknown[] | null = null;
     for (let i = 0; i < arr.length; i++) {
       const item = arr[i];
-      const itemPath = `${path}[${i}]`;
       if (item !== null && typeof item === 'object') {
-        if (Array.isArray(item)) {
-          scanArray(item, itemPath);
-        } else {
-          scanObject(item as Record<string, unknown>, itemPath);
+        const itemPath = `${path}[${i}]`;
+        const next = Array.isArray(item)
+          ? processArray(item, itemPath)
+          : processObject(item as Record<string, unknown>, itemPath);
+        if (next !== item) {
+          if (!cloned) cloned = arr.slice();
+          cloned[i] = next;
         }
       }
     }
+    return cloned ?? arr;
   }
 
-  function scanObject(obj: Record<string, unknown>, path: string): void {
-    for (const key of Object.keys(obj)) {
+  function cloneForRedaction(obj: Record<string, unknown>): Record<string, unknown> {
+    const copy = { ...obj };
+    // Drop any own function-valued `toJSON` (method, arrow, bound, or closure) so
+    // JSON serialization and explainability use the redacted fields rather than
+    // invoking a function that may close over the unredacted original object.
+    if (typeof copy.toJSON === 'function') {
+      delete copy.toJSON;
+    }
+    return copy;
+  }
+
+  function processObject(obj: Record<string, unknown>, path: string): Record<string, unknown> {
+    let cloned: Record<string, unknown> | null = null;
+    for (const key in obj) {
+      if (!Object.hasOwn(obj, key)) continue;
       const fieldInfo = fieldMap.get(key);
-      const fullPath = path ? `${path}.${key}` : key;
 
       if (fieldInfo) {
-        const level = classificationLevel(fieldInfo.classification);
-
-        if (level >= warnLevel) {
+        if (fieldInfo.level >= warnLevel) {
+          const fullPath = path ? `${path}.${key}` : key;
           warnings.push({
             field: fullPath,
             classification: fieldInfo.classification,
@@ -159,54 +180,33 @@ export function checkPromptSecurity(
           });
         }
 
-        if (level >= redactLevel) {
-          needsRedaction = true;
+        if (fieldInfo.level >= redactLevel) {
+          if (mode !== 'block' || warnings.length === 0) {
+            if (!cloned) cloned = cloneForRedaction(obj);
+            cloned[key] = '[REDACTED]';
+          }
           continue;
         }
       }
 
       const value = obj[key];
       if (value !== null && typeof value === 'object') {
-        if (Array.isArray(value)) {
-          scanArray(value, fullPath);
-        } else {
-          scanObject(value as Record<string, unknown>, fullPath);
+        const fullPath = path ? `${path}.${key}` : key;
+        const next = Array.isArray(value)
+          ? processArray(value, fullPath)
+          : processObject(value as Record<string, unknown>, fullPath);
+        if (next !== value) {
+          if (!cloned) cloned = cloneForRedaction(obj);
+          cloned[key] = next;
         }
       }
     }
+    return cloned ?? obj;
   }
 
-  scanObject(input, '');
-
+  const processed = processObject(input, '');
   const blocked = mode === 'block' && warnings.length > 0;
-  let redactedInput: Record<string, unknown> | undefined;
-
-  if (!blocked && needsRedaction) {
-    redactedInput = structuredClone(input);
-    const redactArray = (arr: unknown[]): void => {
-      for (const item of arr) {
-        if (item !== null && typeof item === 'object') {
-          if (Array.isArray(item)) redactArray(item);
-          else redactObject(item as Record<string, unknown>);
-        }
-      }
-    };
-    const redactObject = (obj: Record<string, unknown>): void => {
-      for (const key of Object.keys(obj)) {
-        const fieldInfo = fieldMap.get(key);
-        if (fieldInfo && classificationLevel(fieldInfo.classification) >= redactLevel) {
-          obj[key] = '[REDACTED]';
-          continue;
-        }
-        const value = obj[key];
-        if (value !== null && typeof value === 'object') {
-          if (Array.isArray(value)) redactArray(value);
-          else redactObject(value as Record<string, unknown>);
-        }
-      }
-    };
-    redactObject(redactedInput);
-  }
+  const redactedInput = !blocked && processed !== input ? processed : undefined;
 
   return {
     safe: warnings.length === 0,

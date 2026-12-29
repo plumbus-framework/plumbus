@@ -2,8 +2,8 @@
 // Provides metric counters, histograms, structured logger factory,
 // and tracing context propagation for the Plumbus runtime.
 
-import type { LoggerService } from '../types/context.js';
 import { maskSensitiveValues } from '../data/mask-fields.js';
+import type { LoggerService } from '../types/context.js';
 
 // ── Metrics ──
 
@@ -35,7 +35,14 @@ export interface MetricsRegistry {
   serialize(): string;
 }
 
-/** Key for label lookup in maps */
+function escapeLabelValue(value: string): string {
+  if (!value.includes('\\') && !value.includes('"') && !value.includes('\n')) {
+    return value;
+  }
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n');
+}
+
+/** Key for label lookup in maps (Prometheus-escaped so arbitrary values never collide) */
 function labelKey(labels?: MetricLabels): string {
   if (!labels) return '';
   const keys = Object.keys(labels);
@@ -43,14 +50,14 @@ function labelKey(labels?: MetricLabels): string {
   if (len === 0) return '';
   if (len === 1) {
     const k = keys[0] as string;
-    return `${k}="${labels[k]}"`;
+    return `${k}="${escapeLabelValue(String(labels[k]))}"`;
   }
   if (len === 2) {
     const a = keys[0] as string;
     const b = keys[1] as string;
     return a < b
-      ? `${a}="${labels[a]}",${b}="${labels[b]}"`
-      : `${b}="${labels[b]}",${a}="${labels[a]}"`;
+      ? `${a}="${escapeLabelValue(String(labels[a]))}",${b}="${escapeLabelValue(String(labels[b]))}"`
+      : `${b}="${escapeLabelValue(String(labels[b]))}",${a}="${escapeLabelValue(String(labels[a]))}"`;
   }
   if (len <= 16) {
     for (let i = 1; i < len; i++) {
@@ -66,10 +73,10 @@ function labelKey(labels?: MetricLabels): string {
     keys.sort();
   }
   const first = keys[0] as string;
-  let out = `${first}="${labels[first]}"`;
+  let out = `${first}="${escapeLabelValue(String(labels[first]))}"`;
   for (let i = 1; i < len; i++) {
     const k = keys[i] as string;
-    out += `,${k}="${labels[k]}"`;
+    out += `,${k}="${escapeLabelValue(String(labels[k]))}"`;
   }
   return out;
 }
@@ -290,7 +297,18 @@ export interface StructuredLoggerConfig {
   /** Minimum log level to emit (default: "info") */
   minLevel?: 'debug' | 'info' | 'warn' | 'error';
   /** Metadata keys to redact (values replaced with `***MASKED***`, including nested keys) */
-  maskKeys?: string[];
+  maskKeys?: readonly string[] | ReadonlySet<string>;
+}
+
+function resolveMaskKeySet(
+  maskKeys: readonly string[] | ReadonlySet<string> | undefined,
+): ReadonlySet<string> | undefined {
+  if (!maskKeys) return undefined;
+  if (!Array.isArray(maskKeys)) {
+    const set = maskKeys as ReadonlySet<string>;
+    return set.size > 0 ? set : undefined;
+  }
+  return maskKeys.length > 0 ? new Set(maskKeys) : undefined;
 }
 
 function maskLogMetadata(
@@ -302,9 +320,12 @@ function maskLogMetadata(
 }
 
 /** Wrap a logger so metadata keys in `maskKeys` are redacted before emit. */
-export function withLogMasking(logger: LoggerService, maskKeys?: string[]): LoggerService {
-  if (!maskKeys?.length) return logger;
-  const maskKeySet = new Set(maskKeys);
+export function withLogMasking(
+  logger: LoggerService,
+  maskKeys?: readonly string[] | ReadonlySet<string>,
+): LoggerService {
+  const maskKeySet = resolveMaskKeySet(maskKeys);
+  if (!maskKeySet) return logger;
   return {
     debug: (message, metadata) => logger.debug(message, maskLogMetadata(metadata, maskKeySet)),
     info: (message, metadata) => logger.info(message, maskLogMetadata(metadata, maskKeySet)),
@@ -324,7 +345,7 @@ export function createStructuredLogger(config?: StructuredLoggerConfig): LoggerS
     actorId: config?.actorId,
   };
   const minLevel = LOG_LEVEL_ORDER[config?.minLevel ?? 'info'];
-  const maskKeySet = config?.maskKeys?.length ? new Set(config.maskKeys) : undefined;
+  const maskKeySet = resolveMaskKeySet(config?.maskKeys);
 
   function emit(
     level: StructuredLogEntry['level'],

@@ -65,8 +65,13 @@ const tts = createTTSProvider({
     model: 'tts-rt-v1',
   },
 });
-for await (const chunk of tts.synthesizeStream!(chapterText, tts.mapDeliveryTone({}))) {
-  // write chapter audio
+try {
+  for await (const chunk of tts.synthesizeStream!(chapterText, tts.mapDeliveryTone({}))) {
+    // write chapter audio
+  }
+} finally {
+  // Release pooled connections (e.g. MiniMax WebSocket sessions) when using a TTS provider directly.
+  await tts.flush?.();
 }
 ```
 

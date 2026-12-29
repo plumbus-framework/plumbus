@@ -1,5 +1,5 @@
-import type { AISpendLimiter } from '../ai/spend/types.js';
 import type { DecisionRuntimeConfig } from '@plumbus/ai-decision/types';
+import type { AISpendLimiter } from '../ai/spend/types.js';
 // ── Fastify Server Bootstrap ──
 // Wires together all runtime components into a running Fastify server:
 // config loading, database, queue, registries, routes, auth, audit, health check.
@@ -7,53 +7,61 @@ import type { DecisionRuntimeConfig } from '@plumbus/ai-decision/types';
 import { sql } from 'drizzle-orm';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import type { FastifyInstance } from 'fastify';
-import { createFastify } from './fastify.js';
-import { createAIService, singleProviderConfig } from '../ai/ai-service.js';
-import { buildAISecurityConfig } from '../ai/security.js';
+import { z } from 'zod';
 import type { AICostRecord } from '../ai/cost-tracker.js';
 import { createCostTracker } from '../ai/cost-tracker.js';
-import type { AICostContext } from '../types/context.js';
+import { type AIServiceConfig, createAIService, singleProviderConfig } from '../ai/index.js';
 import type { PromptRegistry } from '../ai/prompt-registry.js';
 import { createProviderAdapter } from '../ai/provider.js';
+import { buildAISecurityConfig } from '../ai/security.js';
 import type { RouteGeneratorConfig } from '../api/route-generator.js';
 import { registerAllRoutes } from '../api/route-generator.js';
-import { GENERIC_INTERNAL_MESSAGE } from '../errors/http.js';
-import { logHookError } from '../errors/hook-log.js';
+import {
+  type BatchedAuditWriter,
+  type BatchedAuditWriterOptions,
+  createBatchedAuditWriter,
+  createDatabaseAuditWriter,
+} from '../audit/index.js';
 import type { AuthAdapter } from '../auth/adapter.js';
 import { createJwtAdapter } from '../auth/adapter.js';
-import type { HttpAuthenticationRuntime } from './authentication-runtime.js';
-import { assertTransactionalIdempotency, type IdempotencyStore } from '../idempotency/index.js';
+import { resolveEncryptionKey } from '../data/field-encryption.js';
 import type { EntityRegistry } from '../data/registry.js';
+import { DataValidationError } from '../errors/data-errors.js';
+import { logHookError } from '../errors/hook-log.js';
+import { GENERIC_INTERNAL_MESSAGE } from '../errors/http.js';
 import type { ConsumerRegistry } from '../events/consumer-registry.js';
 import type { EventQueue } from '../events/queue.js';
 import type { EventRegistry } from '../events/registry.js';
-import { registerJobStatusRoute } from '../jobs/routes.js';
-import { createJobDispatchService } from '../jobs/job-dispatch-service.js';
-import { JobExecutionSource } from '../jobs/schema.js';
-import type { CapabilityRegistry } from '../execution/capability-registry.js';
 import type { CapabilityErrorInfo } from '../execution/capability-error-hook.js';
 import { buildCapabilityRuntimeDeps } from '../execution/capability-invocation.js';
+import type { CapabilityRegistry } from '../execution/capability-registry.js';
 import { wireContextDependencies } from '../execution/context-deps.js';
+import type { ContextDependencies } from '../execution/context-factory.js';
 import {
   createInvocationEmitScope,
   resolveInvocationCausationId,
 } from '../execution/invocation-emit-scope.js';
-import type { ContextDependencies } from '../execution/context-factory.js';
 import { createFlowEngine } from '../flows/engine.js';
 import { createFlowService } from '../flows/flow-service.js';
 import type { FlowRegistry } from '../flows/registry.js';
-import { createTranslationService, TranslationRegistry } from '../translations/index.js';
-import type { PlumbusConfig } from '../types/config.js';
-import type { AIService, LoggerService } from '../types/context.js';
-import type { AuthContext } from '../types/security.js';
-import type { TranslationDefinition } from '../types/translation.js';
+import { assertTransactionalIdempotency, type IdempotencyStore } from '../idempotency/index.js';
+import { createJobDispatchService } from '../jobs/job-dispatch-service.js';
+import { registerJobStatusRoute } from '../jobs/routes.js';
+import { JobExecutionSource } from '../jobs/schema.js';
 import type { PlumbusMetrics } from '../observability/metrics.js';
 import { createStructuredLogger, withLogMasking } from '../observability/metrics.js';
-import { resolveEncryptionKey } from '../data/field-encryption.js';
 import {
   warnAiSecurityBlockMode,
   warnEncryptedFieldsWithoutKey,
 } from '../runtime/startup-warnings.js';
+import { createTranslationService, TranslationRegistry } from '../translations/index.js';
+import type { AuditWriter } from '../types/audit.js';
+import type { PlumbusConfig } from '../types/config.js';
+import type { AICostContext, AIService, LoggerService } from '../types/context.js';
+import type { AuthContext } from '../types/security.js';
+import type { TranslationDefinition } from '../types/translation.js';
+import type { HttpAuthenticationRuntime } from './authentication-runtime.js';
+import { createFastify } from './fastify.js';
 
 // ── Server Config ──
 
@@ -96,6 +104,22 @@ export interface ServerConfig {
    * `createPostgresSpendLimiter(db, { limits })`. Give the workers the same one.
    */
   aiSpendLimiter?: AISpendLimiter;
+  /**
+   * Optional shared AuditWriter for HTTP request audit records (e.g., `createBatchedAuditWriter(db)`).
+   * When omitted (and `audit.batched` is not enabled), a single synchronous
+   * `createDatabaseAuditWriter(db)` instance is reused across requests so default per-request
+   * durability is unchanged. If a caller-supplied writer exposes `flush()` (or `close()`),
+   * `server.stop()` drains it cleanly during shutdown.
+   */
+  auditWriter?: AuditWriter;
+  /**
+   * Optional audit configuration used when `auditWriter` is not provided directly.
+   * Set `batched: true` or pass `BatchedAuditWriterOptions` to use a server-owned
+   * `createBatchedAuditWriter(db, ...)` that is automatically closed on `server.stop()`.
+   */
+  audit?: {
+    batched?: boolean | BatchedAuditWriterOptions;
+  };
   /** Optional custom logger */
   logger?: LoggerService;
   /** Fastify listen host (default: "0.0.0.0") */
@@ -216,6 +240,9 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
   const supportedLocales = translationRegistry.getSupportedLocales();
   const resolvedSupportedLocales = supportedLocales.length > 0 ? supportedLocales : [defaultLocale];
   const maskKeys = entities.getMaskedFieldNames();
+  const maskKeySet: ReadonlySet<string> | undefined =
+    maskKeys.length > 0 ? new Set(maskKeys) : undefined;
+  const capRuntime = buildCapabilityRuntimeDeps(capabilities);
   const encryptionKey = resolveEncryptionKey();
   warnEncryptedFieldsWithoutKey(entities, encryptionKey, logger);
   warnAiSecurityBlockMode(config, logger);
@@ -323,7 +350,7 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
       dailyCostLimit: Object.values(config.aiProviders.providers)[0]?.dailyCostLimit,
       ...serverConfig.decisions?.budget,
     });
-    const aiServiceConfig: import('../ai/ai-service.js').AIServiceConfig = {
+    const aiServiceConfig: AIServiceConfig = {
       providers: providerAdapters,
       decisions: serverConfig.decisions,
       defaultProvider: config.aiProviders.defaultProvider,
@@ -400,6 +427,16 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
     });
   }
 
+  const ownedBatchedAuditWriter: BatchedAuditWriter | undefined =
+    !serverConfig.auditWriter && serverConfig.audit?.batched
+      ? createBatchedAuditWriter(
+          db,
+          typeof serverConfig.audit.batched === 'object' ? serverConfig.audit.batched : {},
+        )
+      : undefined;
+  const auditWriter: AuditWriter =
+    serverConfig.auditWriter ?? ownedBatchedAuditWriter ?? createDatabaseAuditWriter(db);
+
   // Route generator config
   const requestFlowEngine = createFlowEngine({
     db,
@@ -427,20 +464,20 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
       const invocationEmitScope = createInvocationEmitScope();
       const locale = options?.locale ?? defaultLocale;
       const requestLogger = serverConfig.logger
-        ? withLogMasking(serverConfig.logger, maskKeys)
+        ? withLogMasking(serverConfig.logger, maskKeySet)
         : createStructuredLogger({
             component: 'capability',
             tenantId: auth.tenantId,
             actorId: auth.userId,
-            maskKeys,
+            maskKeys: maskKeySet,
           });
-      const capRuntime = buildCapabilityRuntimeDeps(capabilities);
       return wireContextDependencies(
         {
           db,
           auth,
           entities,
           events,
+          auditWriter,
           bypassTenantScope: options?.bypassTenantScope,
           getCausationId: () => resolveInvocationCausationId(invocationEmitScope),
           encryptionKey,
@@ -580,7 +617,35 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
     },
     async stop() {
       logger.info('Shutting down Plumbus server...');
-      await app.close();
+      let closeError: unknown;
+      let hasCloseError = false;
+      try {
+        await app.close();
+      } catch (err) {
+        closeError = err;
+        hasCloseError = true;
+      }
+      try {
+        if (ownedBatchedAuditWriter) {
+          await ownedBatchedAuditWriter.close();
+        } else if (serverConfig.auditWriter) {
+          const lifecycleWriter = serverConfig.auditWriter as AuditWriter & {
+            flush?: () => Promise<void>;
+            close?: () => Promise<void>;
+          };
+          if (typeof lifecycleWriter.flush === 'function') {
+            await lifecycleWriter.flush();
+          } else if (typeof lifecycleWriter.close === 'function') {
+            await lifecycleWriter.close();
+          }
+        }
+      } catch (err) {
+        if (!hasCloseError) throw err;
+        logger.error('Failed to flush audit writer during server shutdown', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      if (hasCloseError) throw closeError;
       logger.info('Server stopped');
     },
   };
@@ -588,67 +653,95 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
 
 // ── Dynamic Prompt Overrides Wrapper ──
 
+const dynamicOverridesOptionsSchema = z
+  .object({
+    cacheTtlMs: z.number().finite().min(0).optional(),
+  })
+  .optional();
+
 export interface DynamicOverridesOptions {
   /**
    * Cache TTL in milliseconds for resolved dynamic overrides (default: `0`, disabled).
-   * Concurrent calls always coalesce onto a single in-flight resolver call, and errors
-   * are never cached.
+   * Must be a non-negative finite number. Concurrent calls always coalesce onto a single
+   * in-flight resolver call, and errors are never cached.
    */
   cacheTtlMs?: number;
 }
 
 type DynamicOverridesResult = Awaited<ReturnType<NonNullable<ServerConfig['resolveAiOverrides']>>>;
 
+interface BaseOverrideSnapshot {
+  baseConfig: AIServiceConfig;
+  defaultModel: AIServiceConfig['defaultModel'];
+  defaultProvider: AIServiceConfig['defaultProvider'];
+  promptOverrides: AIServiceConfig['promptOverrides'];
+}
+
 interface DynamicOverridesState {
-  rootConfig: import('../ai/ai-service.js').AIServiceConfig;
+  baseSnapshot: BaseOverrideSnapshot;
   cacheTtlMs: number;
   cachedResult: DynamicOverridesResult | undefined;
   expiresAt: number;
   inFlight: Promise<DynamicOverridesResult> | null;
-  lastAppliedToRoot: DynamicOverridesResult | undefined;
+}
+
+function cloneDynamicOverridesResult(dynamic: DynamicOverridesResult): DynamicOverridesResult {
+  if (!dynamic || typeof dynamic !== 'object') return {};
+  return {
+    ...(dynamic.defaultModel !== undefined ? { defaultModel: dynamic.defaultModel } : {}),
+    ...(dynamic.defaultProvider !== undefined ? { defaultProvider: dynamic.defaultProvider } : {}),
+    ...(dynamic.promptOverrides !== undefined
+      ? { promptOverrides: { ...dynamic.promptOverrides } }
+      : {}),
+  };
 }
 
 function applyDynamicOverrides(
-  targetConfig: import('../ai/ai-service.js').AIServiceConfig,
-  dynamic: DynamicOverridesResult,
+  targetConfig: AIServiceConfig,
+  baseSnapshot: BaseOverrideSnapshot,
+  dynamic: DynamicOverridesResult | undefined,
 ): void {
-  if (dynamic.defaultModel) {
-    targetConfig.defaultModel = dynamic.defaultModel;
-  }
-  if (dynamic.defaultProvider) {
-    targetConfig.defaultProvider = dynamic.defaultProvider;
-  }
-  if (dynamic.promptOverrides) {
+  // Always compute fresh from the untouched immutable base snapshot so removing an override
+  // (e.g. resolver returning `{}`) reverts cleanly to env/base config rather than staying stuck.
+  targetConfig.defaultModel = dynamic?.defaultModel || baseSnapshot.defaultModel;
+  targetConfig.defaultProvider = dynamic?.defaultProvider || baseSnapshot.defaultProvider;
+  if (dynamic?.promptOverrides) {
     targetConfig.promptOverrides = {
-      ...targetConfig.promptOverrides,
+      ...baseSnapshot.promptOverrides,
       ...dynamic.promptOverrides,
     };
+  } else {
+    targetConfig.promptOverrides = baseSnapshot.promptOverrides
+      ? { ...baseSnapshot.promptOverrides }
+      : undefined;
   }
 }
 
 function createDynamicOverridesWrapper(
   base: AIService,
-  aiServiceConfig: import('../ai/ai-service.js').AIServiceConfig,
+  aiServiceConfig: AIServiceConfig,
   resolver: NonNullable<ServerConfig['resolveAiOverrides']>,
   db: PostgresJsDatabase,
   state: DynamicOverridesState,
-  initialApplied: DynamicOverridesResult | undefined,
 ): AIService {
-  let lastAppliedResult: DynamicOverridesResult | undefined = initialApplied;
-
   async function resolveDynamicOverrides(): Promise<DynamicOverridesResult> {
     if (state.cacheTtlMs > 0 && state.cachedResult !== undefined && Date.now() < state.expiresAt) {
       return state.cachedResult;
     }
 
     if (!state.inFlight) {
-      const pending = resolver(db).then((dynamic) => {
-        if (state.cacheTtlMs > 0) {
-          state.cachedResult = dynamic;
-          state.expiresAt = Date.now() + state.cacheTtlMs;
-        }
-        return dynamic;
-      });
+      // Wrap via `Promise.resolve().then(...)` so both synchronous plain-JS resolvers and
+      // synchronous throws normalize cleanly into a settled promise and always clear `inFlight`.
+      const pending = Promise.resolve()
+        .then(() => resolver(db))
+        .then((dynamic) => {
+          const snapshot = cloneDynamicOverridesResult(dynamic);
+          if (state.cacheTtlMs > 0) {
+            state.cachedResult = snapshot;
+            state.expiresAt = Date.now() + state.cacheTtlMs;
+          }
+          return snapshot;
+        });
       state.inFlight = pending;
       pending.then(
         () => {
@@ -665,30 +758,25 @@ function createDynamicOverridesWrapper(
 
   async function refreshOverrides(): Promise<void> {
     const dynamic = await resolveDynamicOverrides();
-    if (state.lastAppliedToRoot !== dynamic) {
-      applyDynamicOverrides(state.rootConfig, dynamic);
-      state.lastAppliedToRoot = dynamic;
-    }
-    if (aiServiceConfig !== state.rootConfig) {
-      if (lastAppliedResult !== dynamic) {
-        applyDynamicOverrides(aiServiceConfig, dynamic);
-        lastAppliedResult = dynamic;
-      }
-    } else {
-      lastAppliedResult = dynamic;
-    }
+    // Apply strictly to this service instance's own config (never mutating `state.baseSnapshot`
+    // or polluting sibling `withContext()` scopes or `classify()`/`extract()`).
+    applyDynamicOverrides(aiServiceConfig, state.baseSnapshot, dynamic);
   }
 
   return {
     withContext(identity) {
-      const scopedConfig = { ...aiServiceConfig, budget: { ...identity } };
+      const { baseConfig, promptOverrides } = state.baseSnapshot;
+      const scopedConfig: AIServiceConfig = {
+        ...baseConfig,
+        promptOverrides: promptOverrides ? { ...promptOverrides } : undefined,
+        budget: { ...identity },
+      };
       return createDynamicOverridesWrapper(
         createAIService(scopedConfig),
         scopedConfig,
         resolver,
         db,
         state,
-        lastAppliedResult,
       );
     },
     features: base.features,
@@ -726,7 +814,7 @@ function createDynamicOverridesWrapper(
 /**
  * Wraps an AI service to call a resolver before each AI invocation.
  * The resolver returns dynamic overrides (e.g. from DB) that are merged
- * into the AI service config, taking priority over env-based config.
+ * into the calling scope's AI service config, taking priority over env-based config.
  *
  * Concurrent calls (including across `withContext()` clones) coalesce onto a single
  * in-flight resolver call. Optional `options.cacheTtlMs` caches resolved overrides
@@ -734,23 +822,39 @@ function createDynamicOverridesWrapper(
  */
 export function wrapAIServiceWithDynamicOverrides(
   base: AIService,
-  aiServiceConfig: import('../ai/ai-service.js').AIServiceConfig,
+  aiServiceConfig: AIServiceConfig,
   resolver: NonNullable<ServerConfig['resolveAiOverrides']>,
   db: PostgresJsDatabase,
   options?: DynamicOverridesOptions,
 ): AIService {
-  const rawTtl = options?.cacheTtlMs;
-  const cacheTtlMs =
-    typeof rawTtl === 'number' && Number.isFinite(rawTtl) && rawTtl > 0 ? rawTtl : 0;
+  const parsed = dynamicOverridesOptionsSchema.safeParse(options);
+  if (!parsed.success) {
+    throw new DataValidationError('aiOverridesCacheTtlMs must be a non-negative finite number', {
+      field: 'aiOverridesCacheTtlMs',
+      issues: parsed.error.issues,
+    });
+  }
+  const cacheTtlMs = parsed.data?.cacheTtlMs ?? 0;
+  const basePromptOverrides = aiServiceConfig.promptOverrides
+    ? { ...aiServiceConfig.promptOverrides }
+    : undefined;
+  const baseSnapshot: BaseOverrideSnapshot = {
+    baseConfig: {
+      ...aiServiceConfig,
+      promptOverrides: basePromptOverrides,
+    },
+    defaultModel: aiServiceConfig.defaultModel,
+    defaultProvider: aiServiceConfig.defaultProvider,
+    promptOverrides: basePromptOverrides,
+  };
   const state: DynamicOverridesState = {
-    rootConfig: aiServiceConfig,
+    baseSnapshot,
     cacheTtlMs,
     cachedResult: undefined,
     expiresAt: 0,
     inFlight: null,
-    lastAppliedToRoot: undefined,
   };
-  return createDynamicOverridesWrapper(base, aiServiceConfig, resolver, db, state, undefined);
+  return createDynamicOverridesWrapper(base, aiServiceConfig, resolver, db, state);
 }
 
 // ── Console Logger ──

@@ -44,45 +44,19 @@ function maskArray(
   arr: unknown[],
   keySet: ReadonlySet<string>,
   token: string,
-  ancestors: WeakSet<object> | undefined,
+  ancestors: WeakSet<object>,
 ): unknown[] {
   const len = arr.length;
-  if (len === 0) return arr;
-
-  let copy: unknown[] | undefined;
-  let addedToAncestors = false;
-  let activeAncestors = ancestors;
-
+  const copy = new Array<unknown>(len);
+  ancestors.add(arr);
   try {
     for (let i = 0; i < len; i++) {
       const entry = arr[i];
-      let masked: unknown;
-      if (isTraversableObject(entry)) {
-        if (activeAncestors === undefined) {
-          activeAncestors = new WeakSet<object>();
-        }
-        if (!addedToAncestors) {
-          activeAncestors.add(arr);
-          addedToAncestors = true;
-        }
-        masked = maskNode(entry, keySet, token, activeAncestors);
-      } else {
-        masked = entry;
-      }
-
-      if (copy !== undefined) {
-        copy[i] = masked;
-      } else if (!Object.is(masked, entry)) {
-        copy = arr.slice(0, i);
-        copy.length = len;
-        copy[i] = masked;
-      }
+      copy[i] = isTraversableObject(entry) ? maskNode(entry, keySet, token, ancestors) : entry;
     }
-    return copy ?? arr;
+    return copy;
   } finally {
-    if (addedToAncestors && activeAncestors !== undefined) {
-      activeAncestors.delete(arr);
-    }
+    ancestors.delete(arr);
   }
 }
 
@@ -90,50 +64,34 @@ function maskObject(
   record: Record<string, unknown>,
   keySet: ReadonlySet<string>,
   token: string,
-  ancestors: WeakSet<object> | undefined,
+  ancestors: WeakSet<object>,
 ): Record<string, unknown> {
-  let copy: Record<string, unknown> | undefined;
-  let addedToAncestors = false;
-  let activeAncestors = ancestors;
-
+  const copy: Record<string, unknown> = {};
+  ancestors.add(record);
   try {
     for (const key in record) {
       if (!Object.hasOwn(record, key)) continue;
-      const entry = record[key];
       let masked: unknown;
       if (keySet.has(key)) {
         masked = token;
-      } else if (isTraversableObject(entry)) {
-        if (activeAncestors === undefined) {
-          activeAncestors = new WeakSet<object>();
-        }
-        if (!addedToAncestors) {
-          activeAncestors.add(record);
-          addedToAncestors = true;
-        }
-        masked = maskNode(entry, keySet, token, activeAncestors);
       } else {
-        masked = entry;
+        const entry = record[key];
+        masked = isTraversableObject(entry) ? maskNode(entry, keySet, token, ancestors) : entry;
       }
-
-      if (copy !== undefined) {
-        copy[key] = masked;
-      } else if (!Object.is(masked, entry)) {
-        copy = {};
-        for (const prevKey in record) {
-          if (prevKey === key) break;
-          if (Object.hasOwn(record, prevKey)) {
-            copy[prevKey] = record[prevKey];
-          }
-        }
+      if (key === '__proto__') {
+        Object.defineProperty(copy, key, {
+          value: masked,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      } else {
         copy[key] = masked;
       }
     }
-    return copy ?? record;
+    return copy;
   } finally {
-    if (addedToAncestors && activeAncestors !== undefined) {
-      activeAncestors.delete(record);
-    }
+    ancestors.delete(record);
   }
 }
 
@@ -153,8 +111,8 @@ function maskNode(
 
 /**
  * Deep-mask values whose keys appear in `maskKeys` (top-level or nested objects).
- * Copy-on-write: returns clean subtrees by reference without cloning; allocates only along
- * paths where a sensitive key or circular reference is replaced.
+ * Returns a fresh plain-object/array snapshot so post-log mutations cannot alter
+ * retained log metadata and custom `toJSON()`/getter hooks never bypass masking.
  * Safe on circular references and constructs the key lookup set once per top-level call.
  */
 export function maskSensitiveValues(
@@ -165,10 +123,11 @@ export function maskSensitiveValues(
   const keySet = maskKeys instanceof Set ? maskKeys : new Set(maskKeys);
   if (keySet.size === 0) return value;
   if (!isTraversableObject(value)) return value;
+  const ancestors = new WeakSet<object>();
   if (Array.isArray(value)) {
-    return maskArray(value, keySet, token, undefined);
+    return maskArray(value, keySet, token, ancestors);
   }
-  return maskObject(value as Record<string, unknown>, keySet, token, undefined);
+  return maskObject(value as Record<string, unknown>, keySet, token, ancestors);
 }
 
 /** Collect unique masked field names across all registered entities. */

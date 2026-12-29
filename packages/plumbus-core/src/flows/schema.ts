@@ -1,3 +1,4 @@
+import { sql } from 'drizzle-orm';
 import {
   boolean,
   index,
@@ -57,24 +58,37 @@ export const flowExecutionsTable = pgTable(
     index('flow_exec_schedule_idx').on(table.scheduleId, table.status),
     index('flow_exec_lease_idx').on(table.status, table.leaseExpiresAt),
     index('flow_exec_waiting_event_idx').on(table.status, table.waitingForEvent),
+    index('flow_exec_waiting_event_tenant_idx').on(
+      table.status,
+      table.waitingForEvent,
+      table.tenantId,
+    ),
+    index('flow_exec_status_created_idx').on(table.status, table.createdAt),
+    index('flow_exec_waiting_wake_idx')
+      .on(table.status, table.wakeAt)
+      .where(sql`${table.waitingForEvent} is null`),
   ],
 );
 
 /**
  * Flow dead-letter table — executions that exhausted retries.
  */
-export const flowDeadLetterTable = pgTable('flow_dead_letter', {
-  id: uuid('id').defaultRandom().primaryKey(),
-  executionId: text('execution_id').notNull().unique(),
-  flowName: text('flow_name').notNull(),
-  input: jsonb('input').notNull(),
-  state: jsonb('state'),
-  stepHistory: jsonb('step_history'),
-  lastError: text('last_error'),
-  retryCount: integer('retry_count').notNull().default(0),
-  failedAt: timestamp('failed_at', { withTimezone: true }).defaultNow().notNull(),
-  metadata: jsonb('metadata'),
-});
+export const flowDeadLetterTable = pgTable(
+  'flow_dead_letter',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    executionId: text('execution_id').notNull().unique(),
+    flowName: text('flow_name').notNull(),
+    input: jsonb('input').notNull(),
+    state: jsonb('state'),
+    stepHistory: jsonb('step_history'),
+    lastError: text('last_error'),
+    retryCount: integer('retry_count').notNull().default(0),
+    failedAt: timestamp('failed_at', { withTimezone: true }).defaultNow().notNull(),
+    metadata: jsonb('metadata'),
+  },
+  (table) => [index('flow_dead_letter_failed_at_idx').on(table.failedAt)],
+);
 
 /**
  * Flow schedules table — tracks scheduled flow run state to prevent duplicate runs.
@@ -96,7 +110,10 @@ export const flowSchedulesTable = pgTable(
     overlap: text('overlap').notNull().default('allow'),
     firstRun: text('first_run').notNull().default('immediate'),
   },
-  (table) => [index('flow_schedules_next_run_idx').on(table.nextRunAt)],
+  (table) => [
+    index('flow_schedules_next_run_idx').on(table.nextRunAt),
+    index('flow_schedules_due_idx').on(table.enabled, table.removed, table.nextRunAt),
+  ],
 );
 
 /** One durable disposition per scheduled tick, including overlap skips. */

@@ -22,16 +22,20 @@ function registeredCanonicalNames(capabilities: CapabilityContract[]): Set<strin
   return new Set(capabilities.map((c) => getCanonicalCapabilityName(c)));
 }
 
-function maxDeclaredDepth(graph: Map<string, string[]>, start: string): number {
-  const visited = new Set<string>();
-  function dfs(node: string): number {
-    if (visited.has(node)) return 0;
-    visited.add(node);
-    const deps = graph.get(node) ?? [];
-    if (deps.length === 0) return 1;
-    return 1 + Math.max(...deps.map((d) => dfs(d)));
-  }
-  return dfs(start);
+function reachesDepth(
+  graph: Map<string, string[]>,
+  node: string,
+  remaining: number,
+  path = new Set<string>(),
+): boolean {
+  if (path.has(node)) return false;
+  if (remaining <= 1) return true;
+  path.add(node);
+  const found = (graph.get(node) ?? []).some((dep) =>
+    reachesDepth(graph, dep, remaining - 1, path),
+  );
+  path.delete(node);
+  return found;
 }
 
 function findDeclaredCycle(graph: Map<string, string[]>): string[] | null {
@@ -117,19 +121,21 @@ export const ruleDeepCapabilityChain: GovernanceRule = {
   description: 'Deep declared capability chains may be better modeled as flows',
   evaluate(inventory) {
     const graph = buildDeclaredGraph(inventory.capabilities);
-    return inventory.capabilities
-      .filter((cap) => {
-        const canonical = getCanonicalCapabilityName(cap);
-        return maxDeclaredDepth(graph, canonical) >= DEEP_CHAIN_THRESHOLD;
-      })
-      .map((cap) => ({
-        severity: GovernanceSeverity.Info,
-        rule: 'architecture.deep-capability-chain',
-        description: `Capability "${getCanonicalCapabilityName(cap)}" has a declared dependency chain depth >= ${DEEP_CHAIN_THRESHOLD}`,
-        affectedComponent: `capability:${getCanonicalCapabilityName(cap)}`,
-        remediation:
-          'Consider a flow for multi-step orchestration instead of deep nested invocation',
-      }));
+    const signals = [];
+    for (const cap of inventory.capabilities) {
+      const canonical = getCanonicalCapabilityName(cap);
+      if (reachesDepth(graph, canonical, DEEP_CHAIN_THRESHOLD)) {
+        signals.push({
+          severity: GovernanceSeverity.Info,
+          rule: 'architecture.deep-capability-chain',
+          description: `Capability "${canonical}" has a declared dependency chain depth >= ${DEEP_CHAIN_THRESHOLD}`,
+          affectedComponent: `capability:${canonical}`,
+          remediation:
+            'Consider a flow for multi-step orchestration instead of deep nested invocation',
+        });
+      }
+    }
+    return signals;
   },
 };
 

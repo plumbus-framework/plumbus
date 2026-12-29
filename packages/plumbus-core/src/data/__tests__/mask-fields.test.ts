@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { LOG_MASK_TOKEN, AUDIT_MASK_TOKEN, maskSensitiveValues } from '../mask-fields.js';
+import { AUDIT_MASK_TOKEN, LOG_MASK_TOKEN, maskSensitiveValues } from '../mask-fields.js';
 
 describe('maskSensitiveValues', () => {
   it('masks top-level keys', () => {
@@ -36,7 +36,7 @@ describe('maskSensitiveValues', () => {
     expect(shared.email).toBe('a@b.com');
   });
 
-  it('returns clean objects and arrays by reference (copy-on-write) including NaN, null, Date, and RegExp', () => {
+  it('returns fresh plain-object and array snapshots (isolating buffered loggers from post-log mutation) while keeping Date and RegExp', () => {
     const createdAt = new Date('2026-01-01T00:00:00.000Z');
     const pattern = /^orders\./;
     const clean = {
@@ -50,14 +50,22 @@ describe('maskSensitiveValues', () => {
       nested: { status: 'ok', items: [{ sku: 'X1', qty: 2 }] },
     };
 
-    const result = maskSensitiveValues(clean, ['email', 'ssn', 'password']);
-    expect(result).toBe(clean);
-    expect((result as typeof clean).createdAt).toBe(createdAt);
-    expect((result as typeof clean).pattern).toBe(pattern);
-    expect((result as typeof clean).nested).toBe(clean.nested);
+    const result = maskSensitiveValues(clean, ['email', 'ssn', 'password']) as typeof clean;
+    expect(result).not.toBe(clean);
+    expect(result).toEqual(clean);
+    expect(result.createdAt).toBe(createdAt);
+    expect(result.pattern).toBe(pattern);
+    expect(result.nested).not.toBe(clean.nested);
+    expect(result.tags).not.toBe(clean.tags);
+
+    // Mutating caller input after masking must not mutate the buffered log snapshot
+    clean.nested.status = 'mutated';
+    clean.tags.push('c');
+    expect(result.nested.status).toBe('ok');
+    expect(result.tags).toEqual(['a', 'b']);
   });
 
-  it('masks deeply nested sensitive fields and arrays without mutating input while sharing clean siblings', () => {
+  it('masks deeply nested sensitive fields and arrays without mutating input or aliasing siblings', () => {
     const cleanSibling = { region: 'us-east-1', retries: 0 };
     const cleanItem = { sku: 'A-1', qty: 1 };
     const createdAt = new Date('2026-06-01T00:00:00.000Z');
@@ -74,15 +82,60 @@ describe('maskSensitiveValues', () => {
 
     expect(result).not.toBe(input);
     expect(result.users).not.toBe(input.users);
-    // Clean sibling subtrees are reused by reference
-    expect(result.meta).toBe(cleanSibling);
+    // Clean sibling subtrees are fresh snapshots isolated from post-log mutations
+    expect(result.meta).not.toBe(cleanSibling);
+    expect(result.meta).toEqual(cleanSibling);
     expect(result.createdAt).toBe(createdAt);
-    expect(result.users[1]).toBe(input.users[1]);
+    expect(result.users[1]).not.toBe(input.users[1]);
+    expect(result.users[1]).toEqual(input.users[1]);
     // Deeply nested sensitive field is masked
     expect(result.users[0]?.contacts?.[0]?.email).toBe(LOG_MASK_TOKEN);
     expect(result.users[0]?.contacts?.[0]?.primary).toBe(true);
     // Original input is completely untouched
     expect(input.users[0]?.contacts?.[0]?.email).toBe('ada@example.com');
+  });
+
+  it('prevents prototype toJSON() leaks, evaluates getters once, and preserves own __proto__ safely', () => {
+    // Prototype toJSON() on a class instance must not bypass masking during later JSON.stringify
+    class SecretBox {
+      publicField = 'ok';
+      secret = 'top-secret';
+      toJSON() {
+        return { leaked: this.secret };
+      }
+    }
+    const withToJson = new SecretBox();
+    const maskedToJson = maskSensitiveValues(withToJson, ['secret']) as Record<string, unknown>;
+    expect(JSON.parse(JSON.stringify(maskedToJson))).toEqual({
+      publicField: 'ok',
+      secret: LOG_MASK_TOKEN,
+    });
+
+    // Getters are evaluated once during masking (not re-evaluated by JSON.stringify)
+    let reads = 0;
+    const withGetter = {
+      get count() {
+        reads += 1;
+        return reads;
+      },
+    };
+    const maskedGetter = maskSensitiveValues(withGetter, ['secret']) as Record<string, unknown>;
+    expect(reads).toBe(1);
+    expect(maskedGetter.count).toBe(1);
+    expect(JSON.parse(JSON.stringify(maskedGetter))).toEqual({ count: 1 });
+    expect(reads).toBe(1);
+
+    // Own enumerable __proto__ property is preserved as data without mutating Object.prototype
+    const withProto = JSON.parse('{"__proto__":{"admin":true},"secret":"pw"}') as Record<
+      string,
+      unknown
+    >;
+    const maskedProto = maskSensitiveValues(withProto, ['secret']) as Record<string, unknown>;
+    expect(Object.hasOwn(maskedProto, '__proto__')).toBe(true);
+    expect(Object.getOwnPropertyDescriptor(maskedProto, '__proto__')?.value).toEqual({
+      admin: true,
+    });
+    expect(maskedProto.secret).toBe(LOG_MASK_TOKEN);
   });
 
   it('handles circular references even when no sensitive keys match, and handles null-prototype objects', () => {

@@ -34,7 +34,12 @@ import {
   type Repository,
 } from '../types/context.js';
 import type { EntityDefinition, SearchVectorDefinition } from '../types/entity.js';
-import { exactDecimalFields, requireDecimal, sumDecimals } from '../fields/exact-decimal.js';
+import {
+  type DecimalSize,
+  exactDecimalFields,
+  requireDecimal,
+  sumDecimals,
+} from '../fields/index.js';
 import { ErrorHints } from '../errors/hints.js';
 import {
   DataForbiddenError,
@@ -70,8 +75,34 @@ export interface RepositoryOptions {
   encryptionKey?: Buffer;
   /** Optional precomputed masked field names (from EntityRegistry) */
   maskedFields?: string[];
+  /** Optional precomputed masked field set (from EntityRegistry) */
+  maskedFieldSet?: ReadonlySet<string>;
   /** Optional precomputed encrypted field names (from EntityRegistry) */
   encryptedFields?: string[];
+  /** Optional precomputed exact decimal field map (from EntityRegistry) */
+  exactDecimals?: ReadonlyMap<string, DecimalSize>;
+}
+
+const VALID_TEXT_SEARCH_MODES = new Set<string>(Object.values(TextSearchMode));
+
+interface CachedTableColumns {
+  columns: Record<string, any>;
+  columnSet: ReadonlySet<string>;
+}
+
+const tableColumnsCache = new WeakMap<PgTableWithColumns<any>, CachedTableColumns>();
+
+function getCachedTableColumns(table: PgTableWithColumns<any>): CachedTableColumns {
+  let cached = tableColumnsCache.get(table);
+  if (!cached) {
+    const columns = getTableColumns(table) as Record<string, any>;
+    cached = {
+      columns,
+      columnSet: new Set(Object.keys(columns)),
+    };
+    tableColumnsCache.set(table, cached);
+  }
+  return cached;
 }
 
 /**
@@ -96,11 +127,16 @@ export function createRepository<
   } = options;
 
   const maskedFields = options.maskedFields ?? getMaskedFields(entity);
-  const maskedFieldSet = maskedFields.length > 0 ? new Set(maskedFields) : undefined;
+  const maskedFieldSet =
+    options.maskedFieldSet !== undefined
+      ? options.maskedFieldSet
+      : maskedFields.length > 0
+        ? new Set(maskedFields)
+        : undefined;
   const encryptedFields = options.encryptedFields ?? getEncryptedFields(entity);
   const isTenantScoped = entity.tenantScoped === true;
   const hasDeletedAt = 'deletedAt' in table;
-  const exactDecimals = exactDecimalFields(entity.fields);
+  const exactDecimals = options.exactDecimals ?? exactDecimalFields(entity.fields);
 
   async function assertTenantContext(operation: string): Promise<void> {
     if (!isTenantScoped || bypassTenantScope) return;
@@ -195,6 +231,7 @@ export function createRepository<
     options?: QueryOptions,
     operation = 'findMany',
   ): void {
+    if (!encryptionKey || encryptedFields.length === 0) return;
     for (const fieldName of collectQueryFieldNames(query, options)) {
       assertQueryableField(fieldName, operation);
     }
@@ -227,10 +264,14 @@ export function createRepository<
   function decryptRecordFields(record: Record<string, unknown>): Record<string, unknown> {
     if (encryptedFields.length === 0) return record;
     const decrypted = { ...record };
-    for (const field of encryptedFields) {
-      const value = decrypted[field];
-      if (typeof value === 'string' && isEncryptedValue(value)) {
-        decrypted[field] = encryptionKey ? decryptFieldValue(value, encryptionKey) : value;
+    if (encryptionKey) {
+      for (let i = 0; i < encryptedFields.length; i++) {
+        const field = encryptedFields[i];
+        if (field === undefined) continue;
+        const value = decrypted[field];
+        if (typeof value === 'string' && isEncryptedValue(value)) {
+          decrypted[field] = decryptFieldValue(value, encryptionKey);
+        }
       }
     }
     return decrypted;
@@ -248,8 +289,6 @@ export function createRepository<
       _maskedFields: maskedFields,
     });
   }
-
-  const VALID_TEXT_SEARCH_MODES = new Set<string>(Object.values(TextSearchMode));
 
   interface ResolvedTextSearch {
     vectorName: string;
@@ -434,11 +473,20 @@ export function createRepository<
     fields?: readonly unknown[],
   ): Promise<Record<string, unknown>[]> {
     await assertTenantContext('findMany');
-    const columns = getTableColumns(table);
-    const selected = resolveSelectedFields(fields, new Set(Object.keys(columns)));
-    const selection = selected
-      ? Object.fromEntries(selected.map((name) => [name, columns[name]]))
-      : undefined;
+    let selection: Record<string, unknown> | undefined;
+    if (fields !== undefined) {
+      const { columns, columnSet } = getCachedTableColumns(table);
+      const selected = resolveSelectedFields(fields, columnSet);
+      if (selected) {
+        selection = {};
+        for (let i = 0; i < selected.length; i++) {
+          const name = selected[i];
+          if (name !== undefined) {
+            selection[name] = columns[name];
+          }
+        }
+      }
+    }
     const { conditions, textSearch: activeTextSearch } = buildConditions(
       query,
       options,
@@ -455,10 +503,21 @@ export function createRepository<
     }
     const result = await qb;
     const rows = Array.isArray(result) ? result : [];
-    return rows.flatMap((row) => {
-      const decrypted = decryptRow(row as T);
-      return decrypted ? [decrypted] : [];
-    });
+    if (encryptedFields.length === 0) {
+      const out: Record<string, unknown>[] = [];
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        if (row) out.push(row as Record<string, unknown>);
+      }
+      return out;
+    }
+    const decryptedRows: Record<string, unknown>[] = [];
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i] as Record<string, unknown> | undefined;
+      if (!row) continue;
+      decryptedRows.push(decryptRecordFields(row));
+    }
+    return decryptedRows;
   }
 
   return {

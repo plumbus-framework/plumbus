@@ -236,6 +236,19 @@ describe('Observability', () => {
           'multi_label_total{domain="orders",method="POST",route="/api/orders/create",status="200",tenant="t1"} 7',
         );
       });
+
+      it('escapes Prometheus special characters in label values so distinct label sets never collide', () => {
+        const registry = createMetricsRegistry();
+        const c = registry.counter('escape_collision_total', 'Escape collision check');
+        c.inc({ Z: '1",a="2' }, 1);
+        c.inc({ a: '2', Z: '1' }, 4);
+        expect(c.get({ Z: '1",a="2' })).toBe(1);
+        expect(c.get({ a: '2', Z: '1' })).toBe(4);
+
+        const serialized = registry.serialize();
+        expect(serialized).toContain('escape_collision_total{Z="1\\",a=\\"2"} 1');
+        expect(serialized).toContain('escape_collision_total{Z="1",a="2"} 4');
+      });
     });
   });
 
@@ -464,6 +477,35 @@ describe('Observability', () => {
       logger.info('test', { ssn: '123', name: 'Alice' });
       expect(calls[0]?.ssn).toBe('***MASKED***');
       expect(calls[0]?.name).toBe('Alice');
+    });
+
+    it('accepts precomputed ReadonlySet<string> in withLogMasking and createStructuredLogger', () => {
+      const lines: string[] = [];
+      const spy = vi.spyOn(console, 'info').mockImplementation((line: string) => {
+        lines.push(line);
+      });
+      const keySet: ReadonlySet<string> = new Set(['secret', 'email']);
+
+      const structured = createStructuredLogger({ maskKeys: keySet });
+      structured.info('msg', { secret: 's', nested: { email: 'a@b.com' }, ok: 1 });
+      const parsed = JSON.parse(lines[0] ?? '{}') as { metadata?: Record<string, unknown> };
+      expect(parsed.metadata).toEqual({
+        secret: '***MASKED***',
+        nested: { email: '***MASKED***' },
+        ok: 1,
+      });
+
+      const base = {
+        debug: vi.fn(),
+        info: vi.fn(),
+        warn: vi.fn(),
+        error: vi.fn(),
+      };
+      expect(withLogMasking(base, new Set<string>())).toBe(base);
+      const wrapped = withLogMasking(base, keySet);
+      wrapped.info('hi', { secret: 'x', ok: true });
+      expect(base.info).toHaveBeenCalledWith('hi', { secret: '***MASKED***', ok: true });
+      spy.mockRestore();
     });
   });
 

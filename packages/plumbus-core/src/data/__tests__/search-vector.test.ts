@@ -1,5 +1,5 @@
-import { getTableColumns } from 'drizzle-orm';
 import { generateDrizzleJson, generateMigration } from 'drizzle-kit/api';
+import { getTableColumns } from 'drizzle-orm';
 import { describe, expect, it } from 'vitest';
 import { defineEntity } from '../../define/defineEntity.js';
 import { field } from '../../fields/index.js';
@@ -411,5 +411,33 @@ describe('evaluateInMemoryTextSearch (cached tokenization & parity)', () => {
       'websearch',
     );
     expect(negPhrase).toHaveLength(0);
+  });
+
+  it('produces permutation-invariant floating-point scores and handles many distinct vectors per row without unbounded growth', () => {
+    const row = {
+      id: 'perm-1',
+      title: 'alpha beta gamma',
+      summary: 'beta gamma',
+      body: 'alpha gamma',
+    };
+    const q1 = evaluateInMemoryTextSearch([row], vectorDef, 'alpha beta gamma', 'websearch');
+    const q2 = evaluateInMemoryTextSearch([row], vectorDef, 'gamma alpha beta', 'websearch');
+    const q3 = evaluateInMemoryTextSearch([row], vectorDef, 'beta gamma alpha', 'websearch');
+    expect(q1[0]?.score).toBe(q2[0]?.score);
+    expect(q2[0]?.score).toBe(q3[0]?.score);
+
+    // Query >20 distinct vector definitions against the same row cleanly (bounded extra cache)
+    for (let i = 0; i < 24; i++) {
+      const dynamicVec: SearchVectorDefinition = {
+        config: 'english',
+        columns: [
+          { field: 'title', weight: i % 2 === 0 ? 'A' : 'B' },
+          { field: 'body', weight: i % 3 === 0 ? 'C' : 'D' },
+        ],
+        indexName: `dyn_vec_${i}`,
+      };
+      const matches = evaluateInMemoryTextSearch([row], dynamicVec, 'alpha', 'websearch');
+      expect(matches).toHaveLength(1);
+    }
   });
 });

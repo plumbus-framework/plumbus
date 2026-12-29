@@ -1,15 +1,15 @@
 import * as crypto from 'node:crypto';
 import type { TextSearchMode } from '../types/context.js';
 import {
-  IndexMethod,
-  SearchConfig,
-  SearchWeight,
   type EntityDefinition,
   type EntityIndexDefinition,
+  IndexMethod,
   type IndexOpClass,
   type IndexWherePredicate,
   type IndexWhereValue,
+  SearchConfig,
   type SearchVectorDefinition,
+  SearchWeight,
 } from '../types/entity.js';
 import type { FieldDescriptor } from '../types/fields.js';
 
@@ -484,6 +484,9 @@ function getDocumentTokens(
     const rebuilt = buildCachedDocumentTokens(record, cols);
     if (!cached.extra) {
       cached.extra = new Map();
+    } else if (cached.extra.size >= 16) {
+      const oldestKey = cached.extra.keys().next().value;
+      if (oldestKey !== undefined) cached.extra.delete(oldestKey);
     }
     cached.extra.set(defKey, rebuilt);
     return rebuilt;
@@ -657,7 +660,9 @@ export function evaluateInMemoryTextSearch<T>(
       }
     }
   }
-  const positiveTokenList = Array.from(positiveTokens);
+  // Sort distinct positive query tokens canonically so floating-point weight summation
+  // is invariant under query word permutation (e.g. "x y z" === "z y x").
+  const positiveTokenList = Array.from(positiveTokens).sort();
   const { cols, defKey } = normalizeWeightedColumns(def);
 
   const matches: Array<{ row: T; score: number }> = [];

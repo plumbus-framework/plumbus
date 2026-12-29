@@ -30,7 +30,7 @@ interface TranslationGeneratorOptions {
 
 | Option | Behavior |
 |---|---|
-| `splitLocaleBundles` | When true, emits one bundle per locale under `i18n/locales/` and an aggregator at `i18n/messages.ts`. When false, emits one `i18n/messages.ts` file. |
+| `splitLocaleBundles` | When true, emits one bundle per locale under `i18n/locales/`, an aggregator at `i18n/messages.ts`, and a lazy `TranslationProvider` that bundles only `defaultLocale` synchronously and dynamically imports other locales on demand (accepting optional `initialMessages` for localized SSR first paint). When false, emits one `i18n/messages.ts` file. |
 | `serverLocaleCookie` | When true, generated request config reads the `plumbus-ui-locale` cookie server-side after `requestLocale`. |
 
 `serverLocaleCookie` uses a Next.js Dynamic API. It opts routes into dynamic rendering and should not be used with static export.

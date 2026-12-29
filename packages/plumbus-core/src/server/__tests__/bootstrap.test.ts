@@ -1,6 +1,6 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { defineCapability } from '../../define/defineCapability.js';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PlumbusConfig } from '../../types/config.js';
 import type { LoggerService } from '../../types/context.js';
 
@@ -108,15 +108,18 @@ vi.mock('../../ai/cost-tracker.js', () => ({
 
 import { createAIService } from '../../ai/ai-service.js';
 import { registerAllRoutes } from '../../api/route-generator.js';
+import { createAuditService } from '../../audit/service.js';
 import { EntityRegistry } from '../../data/registry.js';
+import { GENERIC_INTERNAL_MESSAGE } from '../../errors/http.js';
 import { ConsumerRegistry } from '../../events/consumer-registry.js';
 import { EventRegistry } from '../../events/registry.js';
 import { CapabilityRegistry } from '../../execution/capability-registry.js';
+import { wireContextDependencies } from '../../execution/context-deps.js';
+import { field } from '../../fields/index.js';
 import { FlowRegistry } from '../../flows/registry.js';
 import type { TranslationDefinition } from '../../types/translation.js';
 import type { ServerConfig } from '../bootstrap.js';
 import { createServer, wrapAIServiceWithDynamicOverrides } from '../bootstrap.js';
-import { GENERIC_INTERNAL_MESSAGE } from '../../errors/http.js';
 
 // ── Helpers ──
 
@@ -702,8 +705,8 @@ describe('Server Bootstrap', () => {
       await Promise.all(calls);
 
       expect(resolver).toHaveBeenCalledTimes(1);
-      expect(baseConfig.defaultModel).toBe('gpt-4o');
-      expect(baseConfig.promptOverrides).toEqual({ summarize: { model: 'gpt-4o' } });
+      // Root baseConfig is never mutated in place
+      expect(baseConfig.defaultModel).toBe('gpt-4o-mini');
     });
 
     it('resolves fresh on sequential calls when aiOverridesCacheTtlMs is 0 (default)', async () => {
@@ -727,11 +730,9 @@ describe('Server Bootstrap', () => {
       );
 
       await wrapped.withContext({ tenantId: 't1' }).generate({ prompt: 'p', input: {} });
-      expect(baseConfig.defaultModel).toBe('model-v1');
-
       await wrapped.withContext({ tenantId: 't1' }).generate({ prompt: 'p', input: {} });
-      expect(baseConfig.defaultModel).toBe('model-v2');
       expect(resolver).toHaveBeenCalledTimes(2);
+      expect(baseConfig.defaultModel).toBe('initial');
     });
 
     it('caches overrides across withContext() clones within cacheTtlMs, refreshes after expiry, and never caches errors', async () => {
@@ -767,7 +768,7 @@ describe('Server Bootstrap', () => {
         // First call populates cache
         await wrapped.withContext({ tenantId: 't1' }).generate({ prompt: 'p1', input: {} });
         expect(resolver).toHaveBeenCalledTimes(1);
-        expect(baseConfig.defaultModel).toBe('model-v1');
+        expect(baseConfig.defaultModel).toBe('env-default');
 
         // Within TTL: generate, generateWithUsage, and streamGenerate all hit cache
         vi.advanceTimersByTime(2_000);
@@ -792,8 +793,6 @@ describe('Server Bootstrap', () => {
         // Immediate retry after error calls resolver again and caches v2
         await wrapped.withContext({ tenantId: 't6' }).generate({ prompt: 'p1', input: {} });
         expect(resolver).toHaveBeenCalledTimes(3);
-        expect(baseConfig.defaultModel).toBe('model-v2');
-        expect(baseConfig.promptOverrides).toEqual({ p1: { model: 'model-v2' } });
 
         // Subsequent call within new TTL hits v2 cache
         await wrapped.withContext({ tenantId: 't7' }).generate({ prompt: 'p1', input: {} });
@@ -801,6 +800,47 @@ describe('Server Bootstrap', () => {
       } finally {
         vi.useRealTimers();
       }
+    });
+
+    it('validates cacheTtlMs and handles synchronous throwing resolvers cleanly', async () => {
+      const db = { execute: vi.fn(async () => []) } as any;
+      const baseConfig: any = {
+        providers: {},
+        defaultProvider: 'openai',
+        defaultModel: 'base-model',
+      };
+      const resolver = vi.fn(async () => ({}));
+
+      // Synchronous throwing resolver rejects cleanly via Promise (never throws synchronously)
+      const throwingWrapped = wrapAIServiceWithDynamicOverrides(
+        { ...mockAIService } as any,
+        baseConfig,
+        (() => {
+          throw new Error('sync boom');
+        }) as any,
+        db,
+        { cacheTtlMs: 5_000 },
+      );
+      await expect(
+        throwingWrapped.withContext({ tenantId: 't1' }).generate({ prompt: 'echo', input: {} }),
+      ).rejects.toThrow('sync boom');
+
+      // Invalid negative / NaN / Infinity cacheTtlMs throws DataValidationError
+      expect(() =>
+        wrapAIServiceWithDynamicOverrides({ ...mockAIService } as any, baseConfig, resolver, db, {
+          cacheTtlMs: -1,
+        }),
+      ).toThrow(/aiOverridesCacheTtlMs/);
+      expect(() =>
+        wrapAIServiceWithDynamicOverrides({ ...mockAIService } as any, baseConfig, resolver, db, {
+          cacheTtlMs: Number.NaN,
+        }),
+      ).toThrow(/aiOverridesCacheTtlMs/);
+      expect(() =>
+        wrapAIServiceWithDynamicOverrides({ ...mockAIService } as any, baseConfig, resolver, db, {
+          cacheTtlMs: Number.POSITIVE_INFINITY,
+        }),
+      ).toThrow(/aiOverridesCacheTtlMs/);
     });
 
     it('forwards ServerConfig.aiOverridesCacheTtlMs from createServer', async () => {
@@ -888,6 +928,152 @@ describe('Server Bootstrap', () => {
       expect(response.components.auth).toEqual({
         status: 'degraded',
         providers: { cognito: 'unavailable' },
+      });
+    });
+  });
+
+  describe('auditWriter and audit.batched wiring', () => {
+    const auth = {
+      userId: 'user-1',
+      tenantId: 'tenant-1',
+      roles: ['admin'],
+      scopes: [],
+      provider: 'test',
+    };
+
+    it('reuses a single default database audit writer across requests when auditWriter is omitted', () => {
+      createServer(makeServerConfig());
+      const routeConfigArg = (registerAllRoutes as any).mock.calls.at(-1)?.[2];
+
+      routeConfigArg.createDependencies(auth);
+      routeConfigArg.createDependencies(auth);
+
+      const calls = (createAuditService as any).mock.calls;
+      expect(calls).toHaveLength(2);
+      expect(calls[0]?.[0]?.writer).toBeDefined();
+      expect(calls[0]?.[0]?.writer).toBe(calls[1]?.[0]?.writer);
+    });
+
+    it('wires caller-supplied auditWriter into requests and calls flush() on stop() without closing it', async () => {
+      const auditWriter = {
+        write: vi.fn(async () => {}),
+        flush: vi.fn(async () => {}),
+        close: vi.fn(async () => {}),
+      };
+      const server = createServer(makeServerConfig({ auditWriter }));
+      const routeConfigArg = (registerAllRoutes as any).mock.calls.at(-1)?.[2];
+
+      routeConfigArg.createDependencies(auth);
+      expect(createAuditService).toHaveBeenCalledWith(
+        expect.objectContaining({ writer: auditWriter }),
+      );
+
+      await server.stop();
+      expect(auditWriter.flush).toHaveBeenCalledTimes(1);
+      expect(auditWriter.close).not.toHaveBeenCalled();
+    });
+
+    it('calls close() on stop() when caller-supplied auditWriter exposes close() without flush()', async () => {
+      const auditWriter = {
+        write: vi.fn(async () => {}),
+        close: vi.fn(async () => {}),
+      };
+      const server = createServer(makeServerConfig({ auditWriter }));
+      await server.stop();
+      expect(auditWriter.close).toHaveBeenCalledTimes(1);
+    });
+
+    it('creates a server-owned batched writer for audit.batched and closes it on stop()', async () => {
+      const inserted: unknown[] = [];
+      const db = {
+        insert: vi.fn().mockReturnValue({
+          values: vi.fn().mockImplementation((rows: unknown) => {
+            inserted.push(rows);
+            return { onConflictDoNothing: async () => [] };
+          }),
+        }),
+      } as any;
+
+      const server = createServer(
+        makeServerConfig({
+          db,
+          audit: { batched: { maxBatchSize: 10, flushIntervalMs: 60_000 } },
+        }),
+      );
+      const routeConfigArg = (registerAllRoutes as any).mock.calls.at(-1)?.[2];
+
+      routeConfigArg.createDependencies(auth);
+      const writer = (createAuditService as any).mock.calls.at(-1)?.[0]?.writer;
+      expect(writer).toBeDefined();
+      expect(typeof writer.flush).toBe('function');
+      expect(typeof writer.close).toBe('function');
+
+      await writer.write({ component: 'orders', action: 'create', outcome: 'success' });
+      expect(db.insert).not.toHaveBeenCalled();
+
+      await server.stop();
+      expect(db.insert).toHaveBeenCalledTimes(1);
+      expect(inserted[0]).toHaveLength(1);
+    });
+
+    it('passes auditWriter through wireContextDependencies when provided', () => {
+      const auditWriter = { write: vi.fn(async () => {}) };
+      wireContextDependencies({
+        db: {} as any,
+        auth,
+        entities: new EntityRegistry(),
+        events: new EventRegistry(),
+        auditWriter,
+      });
+      expect(createAuditService).toHaveBeenCalledWith(
+        expect.objectContaining({ writer: auditWriter }),
+      );
+    });
+  });
+
+  describe('per-request masked logger isolation', () => {
+    it('creates a distinct masked logger wrapper per request so handler mutations do not leak', () => {
+      const entities = new EntityRegistry();
+      entities.register({
+        name: 'Account',
+        fields: {
+          id: field.id(),
+          secretToken: field.string({ maskedInLogs: true }),
+        },
+      });
+      const customLogger: LoggerService = {
+        debug: vi.fn(),
+        info: vi.fn(),
+        warn: vi.fn(),
+        error: vi.fn(),
+      };
+
+      createServer(makeServerConfig({ entities, logger: customLogger }));
+
+      const routeConfigArg = (registerAllRoutes as any).mock.calls.at(-1)?.[2];
+      expect(routeConfigArg).toBeDefined();
+
+      const auth = {
+        userId: 'user-1',
+        tenantId: 'tenant-1',
+        roles: ['admin'],
+        scopes: [],
+        provider: 'jwt',
+      };
+      const req1Deps = routeConfigArg.createDependencies(auth);
+      const req2Deps = routeConfigArg.createDependencies(auth);
+
+      expect(req1Deps.logger).not.toBe(req2Deps.logger);
+
+      // Mutating req1's logger method must not affect req2
+      const hijackedInfo = vi.fn();
+      req1Deps.logger.info = hijackedInfo;
+
+      req2Deps.logger.info('request-two', { secretToken: 'shh', visible: 'ok' });
+      expect(hijackedInfo).not.toHaveBeenCalled();
+      expect(customLogger.info).toHaveBeenCalledWith('request-two', {
+        secretToken: '***MASKED***',
+        visible: 'ok',
       });
     });
   });
