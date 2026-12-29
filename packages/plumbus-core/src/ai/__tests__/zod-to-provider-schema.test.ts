@@ -618,4 +618,204 @@ describe('zodToProviderJsonSchema', () => {
     expect(recLastOrder.calls).toBe(1);
     expect(recFirstOrder.result.schema.properties).toEqual(recLastOrder.result.schema.properties);
   });
+
+  it('snapshots each guard shape immediately when distinct z.late.object() getters reuse one mutable shape object', () => {
+    const sharedShape: Record<string, z.ZodTypeAny> = {};
+    const litL = z.literal('L');
+    const litR = z.literal('R');
+    const litR2 = z.literal('R2');
+    let rightLiteral: z.ZodLiteral<'R'> | z.ZodLiteral<'R2'> = litR;
+    let leftCalls = 0;
+    let rightCalls = 0;
+
+    const left = z.late.object(() => {
+      leftCalls += 1;
+      sharedShape.v = litL;
+      return sharedShape;
+    });
+    const right = z.late.object(() => {
+      rightCalls += 1;
+      sharedShape.v = rightLiteral;
+      return sharedShape;
+    });
+    const schema = z.object({ left, right });
+
+    const r1 = zodToProviderJsonSchema(schema);
+    rightLiteral = litR2;
+    const r2 = zodToProviderJsonSchema(schema);
+    const r3 = zodToProviderJsonSchema(schema);
+
+    const getPair = (res: ReturnType<typeof zodToProviderJsonSchema>) => {
+      const props = res.schema.properties as Record<
+        string,
+        { properties?: Record<string, { const?: unknown }> }
+      >;
+      return [props.left?.properties?.v?.const, props.right?.properties?.v?.const];
+    };
+
+    expect(getPair(r1)).toEqual(['L', 'R']);
+    expect(getPair(r2)).toEqual(['L', 'R2']);
+    expect(getPair(r3)).toEqual(['L', 'R2']);
+    expect(r2).not.toBe(r1);
+    expect(r3).toBe(r2);
+    expect(leftCalls).toBe(3);
+    expect(rightCalls).toBe(3);
+  });
+
+  it('invalidates cached schemas when ZodEnum or ZodNativeEnum backing collections are mutated', () => {
+    const values = ['one', 'two'] as [string, ...string[]];
+    const enumSchema = z.object({ choice: z.enum(values) });
+
+    const e1 = zodToProviderJsonSchema(enumSchema);
+    const e2 = zodToProviderJsonSchema(enumSchema);
+    expect(e2).toBe(e1);
+    expect(Object.isFrozen(e1)).toBe(true);
+    expect((e1.schema.properties as Record<string, { enum?: unknown[] }>).choice?.enum).toEqual([
+      'one',
+      'two',
+    ]);
+
+    values.push('three');
+    const e3 = zodToProviderJsonSchema(enumSchema);
+    const e4 = zodToProviderJsonSchema(enumSchema);
+    expect(e3).not.toBe(e1);
+    expect(e4).toBe(e3);
+    expect((e3.schema.properties as Record<string, { enum?: unknown[] }>).choice?.enum).toEqual([
+      'one',
+      'two',
+      'three',
+    ]);
+
+    // Accessor-backed ZodEnum array bypasses caching cleanly.
+    let dynamicEnumVal = 'a';
+    const accessorValues = ['placeholder', 'b'] as [string, ...string[]];
+    Object.defineProperty(accessorValues, 0, {
+      enumerable: true,
+      configurable: true,
+      get: () => dynamicEnumVal,
+    });
+    const accessorEnumSchema = z.object({ choice: z.enum(accessorValues) });
+    const ae1 = zodToProviderJsonSchema(accessorEnumSchema);
+    dynamicEnumVal = 'c';
+    const ae2 = zodToProviderJsonSchema(accessorEnumSchema);
+    expect(ae2).not.toBe(ae1);
+    expect(Object.isFrozen(ae1)).toBe(false);
+    expect((ae1.schema.properties as Record<string, { enum?: unknown[] }>).choice?.enum).toEqual([
+      'a',
+      'b',
+    ]);
+    expect((ae2.schema.properties as Record<string, { enum?: unknown[] }>).choice?.enum).toEqual([
+      'c',
+      'b',
+    ]);
+
+    // ZodNativeEnum mutation invalidates cache cleanly.
+    const nativeValues: Record<string, string> = { ONE: 'one', TWO: 'two' };
+    const nativeEnumSchema = z.object({ choice: z.nativeEnum(nativeValues) });
+
+    const n1 = zodToProviderJsonSchema(nativeEnumSchema);
+    const n2 = zodToProviderJsonSchema(nativeEnumSchema);
+    expect(n2).toBe(n1);
+    expect(Object.isFrozen(n1)).toBe(true);
+    expect((n1.schema.properties as Record<string, { enum?: unknown[] }>).choice?.enum).toEqual([
+      'one',
+      'two',
+    ]);
+
+    nativeValues.THREE = 'three';
+    const n3 = zodToProviderJsonSchema(nativeEnumSchema);
+    const n4 = zodToProviderJsonSchema(nativeEnumSchema);
+    expect(n3).not.toBe(n1);
+    expect(n4).toBe(n3);
+    expect((n3.schema.properties as Record<string, { enum?: unknown[] }>).choice?.enum).toEqual([
+      'one',
+      'two',
+      'three',
+    ]);
+
+    // Accessor-backed ZodNativeEnum object bypasses caching cleanly.
+    let dynamicNativeVal = 'x';
+    const accessorNative = {
+      get FIRST() {
+        return dynamicNativeVal;
+      },
+      SECOND: 'y',
+    };
+    const accessorNativeSchema = z.object({ choice: z.nativeEnum(accessorNative) });
+    const an1 = zodToProviderJsonSchema(accessorNativeSchema);
+    dynamicNativeVal = 'z';
+    const an2 = zodToProviderJsonSchema(accessorNativeSchema);
+    expect(an2).not.toBe(an1);
+    expect(Object.isFrozen(an1)).toBe(false);
+    expect((an1.schema.properties as Record<string, { enum?: unknown[] }>).choice?.enum).toEqual([
+      'x',
+      'y',
+    ]);
+    expect((an2.schema.properties as Record<string, { enum?: unknown[] }>).choice?.enum).toEqual([
+      'z',
+      'y',
+    ]);
+  });
+
+  it('invalidates cached schemas when ZodUnion, ZodDiscriminatedUnion, or ZodTuple arrays are mutated', () => {
+    const unionOptions: [z.ZodTypeAny, z.ZodTypeAny, ...z.ZodTypeAny[]] = [z.string(), z.number()];
+    const unionSchema = z.object({ value: z.union(unionOptions) });
+    const u1 = zodToProviderJsonSchema(unionSchema);
+    expect(zodToProviderJsonSchema(unionSchema)).toBe(u1);
+    expect((u1.schema.properties as Record<string, { type?: unknown }>).value?.type).toEqual([
+      'string',
+      'number',
+    ]);
+
+    unionOptions.push(z.boolean());
+    const u2 = zodToProviderJsonSchema(unionSchema);
+    expect(u2).not.toBe(u1);
+    expect(zodToProviderJsonSchema(unionSchema)).toBe(u2);
+    expect((u2.schema.properties as Record<string, { type?: unknown }>).value?.type).toEqual([
+      'string',
+      'number',
+      'boolean',
+    ]);
+
+    const discOptions: [
+      z.ZodObject<{ kind: z.ZodLiteral<string> }>,
+      ...z.ZodObject<{ kind: z.ZodLiteral<string> }>[],
+    ] = [z.object({ kind: z.literal('a') }), z.object({ kind: z.literal('b') })];
+    const discSchema = z.object({ item: z.discriminatedUnion('kind', discOptions) });
+    const d1 = zodToProviderJsonSchema(discSchema);
+    expect(zodToProviderJsonSchema(discSchema)).toBe(d1);
+    expect(
+      ((d1.schema.properties as Record<string, { anyOf?: unknown[] }>).item?.anyOf ?? []).length,
+    ).toBe(2);
+
+    discOptions.push(z.object({ kind: z.literal('c') }));
+    const d2 = zodToProviderJsonSchema(discSchema);
+    expect(d2).not.toBe(d1);
+    expect(zodToProviderJsonSchema(discSchema)).toBe(d2);
+    expect(
+      ((d2.schema.properties as Record<string, { anyOf?: unknown[] }>).item?.anyOf ?? []).length,
+    ).toBe(3);
+
+    const tupleItems: [z.ZodTypeAny, ...z.ZodTypeAny[]] = [z.string(), z.number()];
+    const tupleSchema = z.object({ pair: z.tuple(tupleItems) });
+    const t1 = zodToProviderJsonSchema(tupleSchema);
+    expect(zodToProviderJsonSchema(tupleSchema)).toBe(t1);
+    expect(
+      (
+        (t1.schema.properties as Record<string, { prefixItems?: unknown[] }>).pair?.prefixItems ??
+        []
+      ).length,
+    ).toBe(2);
+
+    tupleItems.push(z.boolean());
+    const t2 = zodToProviderJsonSchema(tupleSchema);
+    expect(t2).not.toBe(t1);
+    expect(zodToProviderJsonSchema(tupleSchema)).toBe(t2);
+    expect(
+      (
+        (t2.schema.properties as Record<string, { prefixItems?: unknown[] }>).pair?.prefixItems ??
+        []
+      ).length,
+    ).toBe(3);
+  });
 });

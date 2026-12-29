@@ -266,9 +266,22 @@ interface ObjectShapeGuard {
   expectedFields: ReadonlyArray<readonly [string, unknown]>;
 }
 
+type CollectionGuard =
+  | {
+      kind: 'array';
+      ref: unknown[];
+      expected: readonly unknown[];
+    }
+  | {
+      kind: 'record';
+      ref: Record<string, unknown>;
+      expected: ReadonlyArray<readonly [string, unknown]>;
+    };
+
 interface CachedProviderSchemaEntry {
   result: ProviderJsonSchemaResult;
   objectGuards: readonly ObjectShapeGuard[];
+  collectionGuards: readonly CollectionGuard[];
 }
 
 const defaultSchemaCache = new WeakMap<z.ZodTypeAny, CachedProviderSchemaEntry>();
@@ -280,62 +293,12 @@ function isPlainShapeObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-function doesShapeMatchGuard(
-  liveShape: unknown,
-  expectedFields: ReadonlyArray<readonly [string, unknown]>,
-): boolean {
-  if (!isPlainShapeObject(liveShape)) return false;
-
-  const liveKeys = Object.keys(liveShape);
-  if (liveKeys.length !== expectedFields.length) return false;
-
-  for (let i = 0; i < expectedFields.length; i += 1) {
-    const field = expectedFields[i];
-    if (!field) return false;
-    const [key, expectedValue] = field;
-    if (liveKeys[i] !== key) return false;
-    const desc = Object.getOwnPropertyDescriptor(liveShape, key);
-    if (
-      !desc ||
-      !desc.enumerable ||
-      desc.get !== undefined ||
-      desc.set !== undefined ||
-      desc.value !== expectedValue
-    ) {
-      return false;
-    }
-  }
-
-  return true;
-}
-
-function validateObjectGuards(
-  objectGuards: readonly ObjectShapeGuard[],
-  prefetchedShapes: Map<unknown, unknown>,
-): boolean {
-  for (let i = 0; i < objectGuards.length; i += 1) {
-    const guard = objectGuards[i];
-    if (!guard) return false;
-    const liveShape = guard.shapeFn();
-    prefetchedShapes.set(guard.def, liveShape);
-    if (!doesShapeMatchGuard(liveShape, guard.expectedFields)) {
-      return false;
-    }
-  }
-  return true;
-}
-
 interface ObjectShapeSnapshot {
   snapshot: unknown;
   expectedFields: Array<readonly [string, unknown]> | null;
 }
 
-function snapshotObjectShape(
-  def: unknown,
-  shapeFn: () => unknown,
-  prefetchedShapes: ReadonlyMap<unknown, unknown>,
-): ObjectShapeSnapshot {
-  const shape = prefetchedShapes.has(def) ? prefetchedShapes.get(def) : shapeFn();
+function createObjectShapeSnapshot(shape: unknown): ObjectShapeSnapshot {
   if (!isPlainShapeObject(shape)) {
     return { snapshot: shape, expectedFields: null };
   }
@@ -359,11 +322,157 @@ function snapshotObjectShape(
   return { snapshot: snapshotShape, expectedFields };
 }
 
+function doFieldsMatch(
+  actualFields: ReadonlyArray<readonly [string, unknown]>,
+  expectedFields: ReadonlyArray<readonly [string, unknown]>,
+): boolean {
+  if (actualFields.length !== expectedFields.length) return false;
+
+  for (let i = 0; i < expectedFields.length; i += 1) {
+    const expected = expectedFields[i];
+    const actual = actualFields[i];
+    if (!expected || !actual || actual[0] !== expected[0] || !Object.is(actual[1], expected[1])) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+function validateObjectGuards(
+  objectGuards: readonly ObjectShapeGuard[],
+  prefetchedShapes: Map<unknown, ObjectShapeSnapshot>,
+): boolean {
+  for (let i = 0; i < objectGuards.length; i += 1) {
+    const guard = objectGuards[i];
+    if (!guard) return false;
+    const snap = createObjectShapeSnapshot(guard.shapeFn());
+    prefetchedShapes.set(guard.def, snap);
+    if (snap.expectedFields === null || !doFieldsMatch(snap.expectedFields, guard.expectedFields)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function snapshotObjectShape(
+  def: unknown,
+  shapeFn: () => unknown,
+  prefetchedShapes: ReadonlyMap<unknown, ObjectShapeSnapshot>,
+): ObjectShapeSnapshot {
+  const prefetched = prefetchedShapes.get(def);
+  if (prefetched !== undefined) {
+    return prefetched;
+  }
+  return createObjectShapeSnapshot(shapeFn());
+}
+
+function snapshotPlainArray(arr: unknown): unknown[] | null {
+  if (
+    !Array.isArray(arr) ||
+    Object.getPrototypeOf(arr) !== Array.prototype ||
+    Object.getOwnPropertyDescriptor(arr, Symbol.iterator) !== undefined
+  ) {
+    return null;
+  }
+
+  const len = arr.length;
+  const expected: unknown[] = new Array(len);
+  for (let i = 0; i < len; i += 1) {
+    const desc = Object.getOwnPropertyDescriptor(arr, i);
+    if (!desc || !desc.enumerable || desc.get !== undefined || desc.set !== undefined) {
+      return null;
+    }
+    expected[i] = desc.value;
+  }
+  return expected;
+}
+
+function doesArrayMatchGuard(arr: unknown[], expected: readonly unknown[]): boolean {
+  if (
+    Object.getPrototypeOf(arr) !== Array.prototype ||
+    Object.getOwnPropertyDescriptor(arr, Symbol.iterator) !== undefined ||
+    arr.length !== expected.length
+  ) {
+    return false;
+  }
+
+  for (let i = 0; i < expected.length; i += 1) {
+    const desc = Object.getOwnPropertyDescriptor(arr, i);
+    if (
+      !desc ||
+      !desc.enumerable ||
+      desc.get !== undefined ||
+      desc.set !== undefined ||
+      !Object.is(desc.value, expected[i])
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function snapshotPlainRecord(value: unknown): Array<readonly [string, unknown]> | null {
+  if (!isPlainShapeObject(value)) return null;
+
+  const keys = Object.getOwnPropertyNames(value);
+  const expected: Array<readonly [string, unknown]> = [];
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
+    if (key === undefined) return null;
+    const desc = Object.getOwnPropertyDescriptor(value, key);
+    if (!desc || !desc.enumerable || desc.get !== undefined || desc.set !== undefined) {
+      return null;
+    }
+    expected.push([key, desc.value]);
+  }
+  return expected;
+}
+
+function doesRecordMatchGuard(
+  ref: Record<string, unknown>,
+  expected: ReadonlyArray<readonly [string, unknown]>,
+): boolean {
+  if (!isPlainShapeObject(ref)) return false;
+
+  const keys = Object.getOwnPropertyNames(ref);
+  if (keys.length !== expected.length) return false;
+  for (let i = 0; i < expected.length; i += 1) {
+    const entry = expected[i];
+    if (!entry || keys[i] !== entry[0]) return false;
+    const desc = Object.getOwnPropertyDescriptor(ref, entry[0]);
+    if (
+      !desc ||
+      !desc.enumerable ||
+      desc.get !== undefined ||
+      desc.set !== undefined ||
+      !Object.is(desc.value, entry[1])
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function validateCollectionGuards(collectionGuards: readonly CollectionGuard[]): boolean {
+  for (let i = 0; i < collectionGuards.length; i += 1) {
+    const guard = collectionGuards[i];
+    if (!guard) return false;
+    if (guard.kind === 'array') {
+      if (!doesArrayMatchGuard(guard.ref, guard.expected)) return false;
+    } else if (!doesRecordMatchGuard(guard.ref, guard.expected)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function inspectSchemaForCache(
   schema: unknown,
   objectGuards: ObjectShapeGuard[],
+  collectionGuards: CollectionGuard[],
   snapshottedShapes: Map<unknown, unknown>,
-  prefetchedShapes: ReadonlyMap<unknown, unknown>,
+  prefetchedShapes: ReadonlyMap<unknown, ObjectShapeSnapshot>,
   seen = new Set<unknown>(),
 ): boolean {
   if (typeof schema !== 'object' || schema === null) return true;
@@ -399,7 +508,14 @@ function inspectSchemaForCache(
         const field = expectedFields[i];
         if (!field) return false;
         if (
-          !inspectSchemaForCache(field[1], objectGuards, snapshottedShapes, prefetchedShapes, seen)
+          !inspectSchemaForCache(
+            field[1],
+            objectGuards,
+            collectionGuards,
+            snapshottedShapes,
+            prefetchedShapes,
+            seen,
+          )
         ) {
           return false;
         }
@@ -407,10 +523,27 @@ function inspectSchemaForCache(
       return inspectSchemaForCache(
         def.catchall,
         objectGuards,
+        collectionGuards,
         snapshottedShapes,
         prefetchedShapes,
         seen,
       );
+    }
+    case 'ZodEnum': {
+      const expected = snapshotPlainArray(def.values);
+      if (expected === null) return false;
+      collectionGuards.push({ kind: 'array', ref: def.values as unknown[], expected });
+      return true;
+    }
+    case 'ZodNativeEnum': {
+      const expected = snapshotPlainRecord(def.values);
+      if (expected === null) return false;
+      collectionGuards.push({
+        kind: 'record',
+        ref: def.values as Record<string, unknown>,
+        expected,
+      });
+      return true;
     }
     case 'ZodArray':
     case 'ZodBranded':
@@ -418,6 +551,7 @@ function inspectSchemaForCache(
       return inspectSchemaForCache(
         def.type,
         objectGuards,
+        collectionGuards,
         snapshottedShapes,
         prefetchedShapes,
         seen,
@@ -428,23 +562,37 @@ function inspectSchemaForCache(
       return inspectSchemaForCache(
         def.innerType,
         objectGuards,
+        collectionGuards,
         snapshottedShapes,
         prefetchedShapes,
         seen,
       );
     case 'ZodTuple': {
-      if (Array.isArray(def.items)) {
-        for (const item of def.items) {
-          if (
-            !inspectSchemaForCache(item, objectGuards, snapshottedShapes, prefetchedShapes, seen)
-          ) {
-            return false;
-          }
+      const expectedItems = snapshotPlainArray(def.items);
+      if (expectedItems === null) return false;
+      collectionGuards.push({
+        kind: 'array',
+        ref: def.items as unknown[],
+        expected: expectedItems,
+      });
+      for (let i = 0; i < expectedItems.length; i += 1) {
+        if (
+          !inspectSchemaForCache(
+            expectedItems[i],
+            objectGuards,
+            collectionGuards,
+            snapshottedShapes,
+            prefetchedShapes,
+            seen,
+          )
+        ) {
+          return false;
         }
       }
       return inspectSchemaForCache(
         def.rest,
         objectGuards,
+        collectionGuards,
         snapshottedShapes,
         prefetchedShapes,
         seen,
@@ -452,21 +600,47 @@ function inspectSchemaForCache(
     }
     case 'ZodUnion':
     case 'ZodDiscriminatedUnion': {
-      if (Array.isArray(def.options)) {
-        for (const option of def.options) {
-          if (
-            !inspectSchemaForCache(option, objectGuards, snapshottedShapes, prefetchedShapes, seen)
-          ) {
-            return false;
-          }
+      const expectedOptions = snapshotPlainArray(def.options);
+      if (expectedOptions === null) return false;
+      collectionGuards.push({
+        kind: 'array',
+        ref: def.options as unknown[],
+        expected: expectedOptions,
+      });
+      for (let i = 0; i < expectedOptions.length; i += 1) {
+        if (
+          !inspectSchemaForCache(
+            expectedOptions[i],
+            objectGuards,
+            collectionGuards,
+            snapshottedShapes,
+            prefetchedShapes,
+            seen,
+          )
+        ) {
+          return false;
         }
       }
       return true;
     }
     case 'ZodIntersection':
       return (
-        inspectSchemaForCache(def.left, objectGuards, snapshottedShapes, prefetchedShapes, seen) &&
-        inspectSchemaForCache(def.right, objectGuards, snapshottedShapes, prefetchedShapes, seen)
+        inspectSchemaForCache(
+          def.left,
+          objectGuards,
+          collectionGuards,
+          snapshottedShapes,
+          prefetchedShapes,
+          seen,
+        ) &&
+        inspectSchemaForCache(
+          def.right,
+          objectGuards,
+          collectionGuards,
+          snapshottedShapes,
+          prefetchedShapes,
+          seen,
+        )
       );
     case 'ZodRecord':
     case 'ZodMap':
@@ -474,6 +648,7 @@ function inspectSchemaForCache(
         inspectSchemaForCache(
           def.keyType,
           objectGuards,
+          collectionGuards,
           snapshottedShapes,
           prefetchedShapes,
           seen,
@@ -481,6 +656,7 @@ function inspectSchemaForCache(
         inspectSchemaForCache(
           def.valueType,
           objectGuards,
+          collectionGuards,
           snapshottedShapes,
           prefetchedShapes,
           seen,
@@ -490,19 +666,48 @@ function inspectSchemaForCache(
       return inspectSchemaForCache(
         def.valueType,
         objectGuards,
+        collectionGuards,
         snapshottedShapes,
         prefetchedShapes,
         seen,
       );
     case 'ZodPipeline':
       return (
-        inspectSchemaForCache(def.in, objectGuards, snapshottedShapes, prefetchedShapes, seen) &&
-        inspectSchemaForCache(def.out, objectGuards, snapshottedShapes, prefetchedShapes, seen)
+        inspectSchemaForCache(
+          def.in,
+          objectGuards,
+          collectionGuards,
+          snapshottedShapes,
+          prefetchedShapes,
+          seen,
+        ) &&
+        inspectSchemaForCache(
+          def.out,
+          objectGuards,
+          collectionGuards,
+          snapshottedShapes,
+          prefetchedShapes,
+          seen,
+        )
       );
     case 'ZodFunction':
       return (
-        inspectSchemaForCache(def.args, objectGuards, snapshottedShapes, prefetchedShapes, seen) &&
-        inspectSchemaForCache(def.returns, objectGuards, snapshottedShapes, prefetchedShapes, seen)
+        inspectSchemaForCache(
+          def.args,
+          objectGuards,
+          collectionGuards,
+          snapshottedShapes,
+          prefetchedShapes,
+          seen,
+        ) &&
+        inspectSchemaForCache(
+          def.returns,
+          objectGuards,
+          collectionGuards,
+          snapshottedShapes,
+          prefetchedShapes,
+          seen,
+        )
       );
     default:
       return true;
@@ -531,20 +736,25 @@ export function zodToProviderJsonSchema(
 ): ProviderJsonSchemaResult {
   const keepConstraints = options.keepConstraints === true;
   const cache = keepConstraints ? keepConstraintsSchemaCache : defaultSchemaCache;
-  const prefetchedShapes = new Map<unknown, unknown>();
+  const prefetchedShapes = new Map<unknown, ObjectShapeSnapshot>();
   const cached = cache.get(zodSchema);
   if (cached) {
-    if (validateObjectGuards(cached.objectGuards, prefetchedShapes)) {
+    if (
+      validateObjectGuards(cached.objectGuards, prefetchedShapes) &&
+      validateCollectionGuards(cached.collectionGuards)
+    ) {
       return cached.result;
     }
     cache.delete(zodSchema);
   }
 
   const objectGuards: ObjectShapeGuard[] = [];
+  const collectionGuards: CollectionGuard[] = [];
   const snapshottedShapes = new Map<unknown, unknown>();
   const isCacheable = inspectSchemaForCache(
     zodSchema,
     objectGuards,
+    collectionGuards,
     snapshottedShapes,
     prefetchedShapes,
   );
@@ -629,6 +839,6 @@ export function zodToProviderJsonSchema(
     return result;
   }
   const frozen = deepFreeze(result);
-  cache.set(zodSchema, { result: frozen, objectGuards });
+  cache.set(zodSchema, { result: frozen, objectGuards, collectionGuards });
   return frozen;
 }
