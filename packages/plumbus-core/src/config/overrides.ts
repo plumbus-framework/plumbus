@@ -1,7 +1,7 @@
-import { retryPolicySchema } from './retry.js';
 import { z } from 'zod';
 import { DataValidationError } from '../errors/index.js';
 import type { PlumbusConfig } from '../types/config.js';
+import { retryPolicySchema } from './retry.js';
 
 export type ConfigOverrides = {
   [K in keyof PlumbusConfig]?: NonNullable<PlumbusConfig[K]> extends object
@@ -70,6 +70,7 @@ export const configOverridesSchema = z
         startupTimeoutMs: positive,
         operationTimeoutMs: positive,
         shutdownTimeoutMs: positive,
+        concurrency: positive.int(),
       })
       .partial()
       .strict(),
@@ -117,6 +118,7 @@ export const configOverridesSchema = z
       .object({
         enableScheduler: z.boolean().optional(),
         scheduleMaxCatchUp: z.number().int().positive().optional(),
+        flowConcurrency: z.number().int().positive().optional(),
         eventDelivery: z
           .object({
             retry: retryPolicySchema.optional(),

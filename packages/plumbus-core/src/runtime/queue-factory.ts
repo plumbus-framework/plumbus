@@ -1,11 +1,11 @@
 // ── Runtime Queue Factory ──
 // Resolves events/flows/jobs queues with in-memory (default) or Redis backends.
 
+import { z } from 'zod';
+import { DataInternalError, DataValidationError } from '../errors/index.js';
 import type { EventQueue } from '../events/queue.js';
 import { createInMemoryQueue, createRedisQueue, type RedisClient } from '../events/queue.js';
 import type { PlumbusConfig, QueueConfig } from '../types/config.js';
-import { DataInternalError, DataValidationError } from '../errors/index.js';
-import { z } from 'zod';
 
 export const QueueBackend = {
   Memory: 'memory',
@@ -159,12 +159,14 @@ export async function tryCreateRedisClient(
     bounded(operation, operationTimeoutMs, 'redis_operation_timeout');
   let closing: Promise<unknown> | undefined;
   return {
-    lpush: (key, ...values) => call(client.lPush(key, ...values)),
+    lpush: (key, ...values) =>
+      values.length === 0 ? Promise.resolve(0) : call(client.lPush(key, values)),
     rpoplpush: (source, dest) => call(client.rPopLPush(source, dest)),
     lrem: (key, count, value) => call(client.lRem(key, count, value)),
     lrange: (key, start, stop) => call(client.lRange(key, start, stop)),
     llen: (key) => call(client.lLen(key)),
-    zadd: (key, score, member) => call(client.zAdd(key, [{ score, value: member }])),
+    zadd: (key, score, member, options) =>
+      call(client.zAdd(key, [{ score, value: member }], options?.nx ? { NX: true } : undefined)),
     zrangebyscore: (key, min, max, options) =>
       call(
         client.zRangeByScore(
@@ -175,6 +177,8 @@ export async function tryCreateRedisClient(
         ),
       ),
     zrem: (key, member) => call(client.zRem(key, member)),
+    zcard: (key) => call(client.zCard(key)),
+    zscore: (key, member) => call(client.zScore(key, member)),
     ping: () => {
       if (!client.isReady) return Promise.reject(new DataInternalError('Redis is not ready'));
       return call(client.ping());
@@ -207,6 +211,17 @@ function memoryQueues(): RuntimeQueues {
       await Promise.all([events.close(), flows.close(), jobs.close()]);
     },
   };
+}
+
+/** Compute total queued + in-flight depth across pending, legacy list, and ZSET processing keys. */
+export async function readRedisQueueDepth(client: RedisClient, prefix: string): Promise<number> {
+  if (!client.llen) return 0;
+  const [pending, legacyProcessing, activeProcessing] = await Promise.all([
+    client.llen(`${prefix}:pending`),
+    client.llen(`${prefix}:processing`),
+    client.zcard ? client.zcard(`${prefix}:processing:exp`) : Promise.resolve(0),
+  ]);
+  return pending + legacyProcessing + activeProcessing;
 }
 
 /**
@@ -246,6 +261,7 @@ export async function resolveRuntimeQueues(
     pollIntervalMs: config.queue.pollIntervalMs,
     reclaimIntervalMs: config.queue.reclaimIntervalMs,
     shutdownTimeoutMs: config.queue.shutdownTimeoutMs,
+    concurrency: config.queue.concurrency,
     ownsClient: false,
   };
   const eventsPrefix = `${basePrefix}:events`;
@@ -255,12 +271,7 @@ export async function resolveRuntimeQueues(
   const flows = createRedisQueue(client, { prefix: flowsPrefix, ...queueOpts });
   const jobs = createRedisQueue(client, { prefix: jobsPrefix, ...queueOpts });
 
-  async function depthFor(prefix: string): Promise<number> {
-    if (!client.llen) return 0;
-    const pending = await client.llen(`${prefix}:pending`);
-    const processing = await client.llen(`${prefix}:processing`);
-    return pending + processing;
-  }
+  const depthFor = (prefix: string): Promise<number> => readRedisQueueDepth(client, prefix);
 
   return {
     events,

@@ -21,7 +21,6 @@ import type {
   PaymentChargeRow,
   PaymentClientRow,
   PaymentDisputeRow,
-  PaymentEntitlementRow,
   PaymentMerchantAccountRow,
   PaymentRefundRow,
   PaymentSubscriptionRow,
@@ -39,6 +38,7 @@ import {
   isPendingProviderId,
   isUuid,
   links,
+  listAllEntitlements,
   merchantAccounts,
   paymentMethods,
   payouts,
@@ -50,7 +50,12 @@ import {
   writeIfUnchanged,
 } from './repos.js';
 import { chargeEventBase, emitChargeCreated, emitChargeStatus } from './charge-engine.js';
-import { notifyUsageBridgeCaches, type PaymentsRuntime, requiredCapabilities } from './runtime.js';
+import {
+  invalidateEntitlementCache,
+  notifyUsageBridgeCaches,
+  type PaymentsRuntime,
+  requiredCapabilities,
+} from './runtime.js';
 
 export interface ApplyResult {
   applied: number;
@@ -1139,39 +1144,6 @@ async function applyPayout(scope: ApplyScope, change: Change<'payout'>): Promise
 
 // ── Entitlements ──
 
-const ENTITLEMENT_PAGE_SIZE = 100;
-
-/**
- * Read every entitlement row for a billing customer in pages matching core's
- * 100-row repository limit cap, ordered by the `(billingCustomerId, feature)` index.
- */
-async function listAllEntitlements(
-  repo: TypedRepo<PaymentEntitlementRow>,
-  query: { tenantId: string | undefined; billingCustomerId: string },
-): Promise<PaymentEntitlementRow[]> {
-  const all: PaymentEntitlementRow[] = [];
-  const seenIds = new Set<string>();
-  for (let offset = 0; ; ) {
-    const page = await repo.findMany(query, {
-      orderBy: 'feature',
-      orderDir: 'asc',
-      limit: ENTITLEMENT_PAGE_SIZE,
-      offset,
-    });
-    let added = 0;
-    for (const row of page) {
-      if (!seenIds.has(row.id)) {
-        seenIds.add(row.id);
-        all.push(row);
-        added += 1;
-      }
-    }
-    if (page.length < ENTITLEMENT_PAGE_SIZE || added === 0) break;
-    offset += page.length;
-  }
-  return all;
-}
-
 async function applyEntitlements(scope: ApplyScope, change: Change<'entitlements'>): Promise<void> {
   const customer = await findOne(billingCustomers(scope.ctx), {
     tenantId: tenant(scope),
@@ -1199,8 +1171,12 @@ async function applyEntitlements(scope: ApplyScope, change: Change<'entitlements
   const removedIds = removed.map((row) => row.id);
   // Run creates then deletes sequentially so a failing statement inside a
   // Postgres transaction never races another query into "current transaction is aborted".
-  await createRows(repo, addedRows);
-  await deleteRows(repo, removedIds);
+  try {
+    await createRows(repo, addedRows);
+    await deleteRows(repo, removedIds);
+  } finally {
+    invalidateEntitlementCache(scope.runtime, scope.ctx);
+  }
   scope.result.applied += 1;
   if (added.length > 0 || removed.length > 0) {
     await emit(scope, PaymentEventName.EntitlementsUpdated, {

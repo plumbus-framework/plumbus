@@ -6,7 +6,7 @@
 |---|---|
 | A user acts on another seller's account | The seller is derived from `ctx.auth` (user or tenant), never from input; charges, refunds, clients, links, subscriptions, and payouts are looked up by id **and** seller; entities are tenant-scoped |
 | A webhook applied to the wrong tenant | Seller events are routed by their Stripe account; platform events by the tenant stamped in the object's metadata (or its local row); each change applies only to a row that lives on the account the change was read from |
-| Using a paid feature without paying | `payments.billing.hasFeature` reads entitlements that only webhooks (from a fresh Stripe read) write; plan changes need `access.billing` |
+| Using a paid feature without paying | `payments.billing.hasFeature` reads entitlements that only webhooks (from a fresh Stripe read) write; results are memoized per `ExecutionContext` (scoped to tenant, owner, provider, and livemode) with a 5-second TTL and immediate plus post-commit/post-rollback invalidation on in-process `applyEntitlements` updates (bounding revocation lag on long-lived contexts or cross-process webhook workers to at most 5 seconds); plan changes need `access.billing` |
 | A browser sets its own price or fee | `createCharge` takes the amount from the caller but computes the fee on the server; for fixed prices, call it from your own capability with the server-side amount |
 | Forged or replayed webhooks | Stripe signature over the exact raw bytes, 300 s timestamp tolerance, unique ledger per event id |
 | Test events hitting production (or the reverse) | Events whose `livemode` differs from the key's mode are ignored |

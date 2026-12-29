@@ -159,6 +159,11 @@ one. Since core 0.8.5. Direct calls to the engine's
 `resumeWaitingByEvent(eventType, signal)` without the third `{ tenantId }`
 argument keep the old all-tenant behaviour and log a one-time warning.
 
+If a database update fails part-way through `resumeWaitingByEvent`, the call
+throws, but executions it already resumed are still woken first. If the call
+cannot determine which executions a partial update resumed, it throws without
+waking any of that batch, and the database poll picks up the resumed ones.
+
 ### Delay Step
 
 Pauses for a fixed duration:
@@ -187,7 +192,7 @@ The emitted payload is built from the original flow input merged with the curren
 
 ## Passing large payloads by reference
 
-Flow state is stored as a single `jsonb` column on `flow_executions`. After each step, the engine **merges** the step's successful output into that column and rewrites the **entire** value on every subsequent step boundary (and copies it into `flow_dead_letter` if the run is dead-lettered). A large string or object in a step's **return value** is therefore re-serialized and written to the database on every later step — even though the in-memory merge is only a shallow spread.
+Flow state is stored as a single `jsonb` column on `flow_executions`. After each step, the engine **merges** the step's successful output into that column (using O(delta) PostgreSQL JSONB `||` for plain-object outputs, or rewriting the full column when a step mutates `ctx.state` in place, writes `undefined` keys, or replaces state with a non-object value) and copies the full accumulated state into `flow_dead_letter` if the run is dead-lettered. Large values placed in flow state still bloat the row, in-memory execution cache, and dead-letter copies.
 
 **Convention:** store the bytes once in an app-defined entity via `ctx.data`, and pass only an **id** through flow state. `ctx.data` inside flow steps is tenant-scoped and audited like any other capability (see [Entities](./entities.md)).
 
@@ -339,7 +344,7 @@ User-scoped data in scheduled steps still respects tenant rules on `ctx.data`; t
 - Default poll interval: `schedulerPollIntervalMs` = 60_000 (1 minute). Tune in worker config — see [configuration](../sdk-reference/configuration.md#worker-pool-configuration).
 - New schedules default to `firstRun: 'immediate'`: the first run is due on the next poll. Set `firstRun: 'next'` to wait for the first cron boundary, as in the example above.
 - Default overlap is `allow`; `overlap: 'skip'` records a skipped tick while a previous scheduled execution is created, running, or waiting. An expired lease is still recoverable work. Overdue ticks coalesce into one run before computing the next future occurrence, unless the schedule [catches up](#missed-runs-and-end-dates).
-- Tick creation, execution creation, and schedule advancement share one database transaction. Queue notifications are recoverable hints. Operator-disabled schedules stay disabled during reconciliation, and removals retain tombstones and history.
+- Tick creation, execution creation, and schedule advancement share one database transaction per batch, using batched active-run checks, chunked tick/execution inserts, and a single bulk `UPDATE ... FROM (VALUES ...)` for schedule advancement. Each `poll()` drains consecutive 50-schedule batches (up to 200 batches per poll, using a single poll-wide timestamp cutoff) while ensuring every individual schedule advances at most once per poll (`maxCatchUp` runs at most for `catch-up` schedules). Post-commit wake fan-out uses a bounded pool of 16 concurrent workers, and queue notifications remain recoverable hints. Operator-disabled schedules stay disabled during reconciliation, and removals retain tombstones and history.
 - Verify the scheduler is active: `plumbus worker status` reports a `scheduler` component when scheduled flows are registered.
 - Split deployments (API-only + worker-only) need Redis for durable queues when running multiple replicas — see [upgrading-workers](../upgrading-workers.md).
 
@@ -361,7 +366,7 @@ schedule: {
 |---|---|
 | `catchUpPolicy: "skip"` (default) | One run for all missed ticks. |
 | `catchUpPolicy: "catch-up"` | One run per missed tick, at most `maxCatchUp` (default 3) per poll. The rest is **dropped**. |
-| `preserveBacklog: true` | With `catch-up`: nothing is dropped. `maxCatchUp` becomes the batch size, and the next missed tick stays due for the following poll. With `overlap: "skip"` the runs start one at a time, each after the previous one ended. |
+| `preserveBacklog: true` | With `catch-up`: nothing is dropped. `maxCatchUp` becomes the per-poll batch size for each schedule (even when a poll drains multiple 50-schedule batches), and the next missed tick stays due for the following poll. With `overlap: "skip"` the runs start one at a time, each after the previous one ended. |
 | `until` | Last moment, inclusive, a tick may be scheduled for; the schedule then finishes. A `Date`, or an ISO date-time with an offset. |
 
 Set the batch size with `workers.scheduleMaxCatchUp` or `PLUMBUS_SCHEDULE_MAX_CATCH_UP`.
