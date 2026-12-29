@@ -51,8 +51,8 @@ class DeepdubTTSProvider implements TTSProvider {
   #client: DeepdubSdkClient | undefined;
   #connectPromise: Promise<DeepdubSdkClient> | undefined;
   #lastUsedAt = 0;
-  /** Cancels the reply being synthesized; set while one is in progress. */
-  #retireActive: (() => void) | undefined;
+  /** Cancels any replies currently being synthesized (including lookahead streams). */
+  readonly #activeRetires = new Set<() => void>();
   readonly #reconnectDelayMs: number;
   readonly #idleReconnectMs: number;
 
@@ -140,7 +140,8 @@ class DeepdubTTSProvider implements TTSProvider {
 
     const options = this.#buildGenerationParams(params);
 
-    const queue: Uint8Array[] = [];
+    const queue: Array<Uint8Array | undefined> = [];
+    let queueHead = 0;
     let wake: (() => void) | undefined;
     let finished = false;
     let failure: Error | undefined;
@@ -158,13 +159,15 @@ class DeepdubTTSProvider implements TTSProvider {
       retired = true;
       finished = true;
       queue.length = 0;
+      queueHead = 0;
+      this.#activeRetires.delete(retire);
       wake?.();
       if (activeClient && this.#client === activeClient) {
         this.#resetClient();
       }
     };
     signal?.addEventListener('abort', retire, { once: true });
-    this.#retireActive = retire;
+    this.#activeRetires.add(retire);
 
     const pushChunk = (chunk: Uint8Array) => {
       if (!chunk || chunk.length === 0) return;
@@ -187,13 +190,13 @@ class DeepdubTTSProvider implements TTSProvider {
       client = await this.#connectWithRetry(signal);
     } catch (error) {
       signal?.removeEventListener('abort', retire);
-      if (this.#retireActive === retire) this.#retireActive = undefined;
+      this.#activeRetires.delete(retire);
       throw error;
     }
     // Cancelled while connecting: nothing was requested, so the socket stays for reuse.
     if (retired || signal?.aborted) {
       signal?.removeEventListener('abort', retire);
-      if (this.#retireActive === retire) this.#retireActive = undefined;
+      this.#activeRetires.delete(retire);
       return;
     }
     activeClient = client;
@@ -270,8 +273,21 @@ class DeepdubTTSProvider implements TTSProvider {
     try {
       while (true) {
         if (signal?.aborted) return;
-        if (queue.length > 0) {
-          const chunk = queue.shift();
+        if (queueHead < queue.length) {
+          const chunk = queue[queueHead];
+          queue[queueHead] = undefined;
+          queueHead += 1;
+          if (queueHead === queue.length) {
+            queue.length = 0;
+            queueHead = 0;
+          } else if (queueHead >= 1024 && queueHead * 2 >= queue.length) {
+            const remaining = queue.length - queueHead;
+            for (let index = 0; index < remaining; index += 1) {
+              queue[index] = queue[queueHead + index];
+            }
+            queue.length = remaining;
+            queueHead = 0;
+          }
           if (chunk) {
             yield chunk;
           }
@@ -292,7 +308,7 @@ class DeepdubTTSProvider implements TTSProvider {
     } finally {
       if (!generationSettled) retire();
       signal?.removeEventListener('abort', retire);
-      if (this.#retireActive === retire) this.#retireActive = undefined;
+      this.#activeRetires.delete(retire);
       void generation.catch(() => undefined);
     }
   }
@@ -300,7 +316,9 @@ class DeepdubTTSProvider implements TTSProvider {
   abortGeneration(): void {}
 
   abortAll(): void {
-    this.#retireActive?.();
+    for (const retire of [...this.#activeRetires]) {
+      retire();
+    }
   }
 
   async flush(): Promise<void> {

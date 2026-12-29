@@ -1,4 +1,3 @@
-import { z } from '@plumbus/core/zod';
 import { PlumbusError, ErrorCode } from '@plumbus/core/errors';
 import type {
   VoiceMediaUsage,
@@ -11,24 +10,55 @@ export interface VoiceSessionBudgetCheck {
   reason?: string;
 }
 
+type VoiceSessionBudgetUsage = Partial<VoiceMediaUsage> & {
+  concurrentStreams?: number;
+  sttCharacters?: number;
+};
+
 export interface VoiceSessionBudget {
   readonly config: VoiceSessionBudgetConfig;
   readonly state: Readonly<VoiceSessionBudgetState>;
-  check(
-    nextUsage?: Partial<VoiceMediaUsage> & { concurrentStreams?: number; sttCharacters?: number },
-  ): VoiceSessionBudgetCheck;
-  record(
-    usage: Partial<VoiceMediaUsage> & { concurrentStreams?: number; sttCharacters?: number },
-  ): VoiceSessionBudgetState;
+  check(nextUsage?: VoiceSessionBudgetUsage): VoiceSessionBudgetCheck;
+  record(usage: VoiceSessionBudgetUsage): VoiceSessionBudgetState;
+  checkAndRecord?(usage: VoiceSessionBudgetUsage): VoiceSessionBudgetCheck;
 }
 
-const nonNegativeFiniteSchema = z.number().finite().nonnegative();
-const budgetRecordSchema = z.record(nonNegativeFiniteSchema.optional());
+const ALLOWED_BUDGET_CHECK: VoiceSessionBudgetCheck = Object.freeze({ allowed: true });
+
+function isValidBudgetRecord(value: unknown): value is Record<string, number | undefined> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return false;
+  }
+  if ((value as { constructor?: unknown }).constructor !== Object) {
+    const proto = Object.getPrototypeOf(value);
+    if (
+      proto !== Object.prototype &&
+      proto !== null &&
+      (value instanceof Date ||
+        value instanceof Map ||
+        value instanceof Set ||
+        value instanceof Promise)
+    ) {
+      return false;
+    }
+  }
+  const record = value as Record<string, unknown>;
+  for (const key in record) {
+    const entry = record[key];
+    if (
+      entry !== undefined &&
+      (typeof entry !== 'number' || !Number.isFinite(entry) || entry < 0)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 
 export function createVoiceSessionBudget(
   config: VoiceSessionBudgetConfig = {},
 ): VoiceSessionBudget {
-  if (!budgetRecordSchema.safeParse(config).success)
+  if (!isValidBudgetRecord(config))
     throw new PlumbusError(ErrorCode.Validation, 'Invalid voice session budget');
   const state: VoiceSessionBudgetState = {
     connectionMinutes: 0,
@@ -38,91 +68,110 @@ export function createVoiceSessionBudget(
     sttCharacters: 0,
   };
 
+  const checkLimits = (nextUsage: VoiceSessionBudgetUsage): VoiceSessionBudgetCheck => {
+    if (
+      config.maxConnectionMinutes !== undefined &&
+      state.connectionMinutes + (nextUsage.connectionMinutes ?? 0) > config.maxConnectionMinutes
+    ) {
+      return {
+        allowed: false,
+        reason: `Voice session exceeded connection minute cap (${config.maxConnectionMinutes}).`,
+      };
+    }
+
+    if (
+      config.maxParticipantMinutes !== undefined &&
+      state.participantMinutes + (nextUsage.participantMinutes ?? 0) > config.maxParticipantMinutes
+    ) {
+      return {
+        allowed: false,
+        reason: `Voice session exceeded participant minute cap (${config.maxParticipantMinutes}).`,
+      };
+    }
+
+    if (
+      config.maxAudioInputSeconds !== undefined &&
+      state.audioInputSeconds + (nextUsage.audioInputSeconds ?? 0) > config.maxAudioInputSeconds
+    ) {
+      return {
+        allowed: false,
+        reason: `Voice session exceeded audio input cap (${config.maxAudioInputSeconds}).`,
+      };
+    }
+
+    if (
+      config.maxConcurrentStreams !== undefined &&
+      Math.max(state.concurrentStreams, nextUsage.concurrentStreams ?? 0) >
+        config.maxConcurrentStreams
+    ) {
+      return {
+        allowed: false,
+        reason: `Voice session exceeded concurrent stream cap (${config.maxConcurrentStreams}).`,
+      };
+    }
+
+    if (
+      config.maxSttCharacters !== undefined &&
+      state.sttCharacters + (nextUsage.sttCharacters ?? 0) > config.maxSttCharacters
+    ) {
+      return {
+        allowed: false,
+        reason: `Voice session exceeded STT character cap (${config.maxSttCharacters}).`,
+      };
+    }
+
+    return ALLOWED_BUDGET_CHECK;
+  };
+
+  const applyUsage = (usage: VoiceSessionBudgetUsage): void => {
+    if (usage.connectionMinutes !== undefined) {
+      state.connectionMinutes += usage.connectionMinutes;
+    }
+    if (usage.participantMinutes !== undefined) {
+      state.participantMinutes += usage.participantMinutes;
+    }
+    if (usage.audioInputSeconds !== undefined) {
+      state.audioInputSeconds += usage.audioInputSeconds;
+    }
+    if (
+      usage.concurrentStreams !== undefined &&
+      usage.concurrentStreams > state.concurrentStreams
+    ) {
+      state.concurrentStreams = usage.concurrentStreams;
+    }
+    if (usage.sttCharacters !== undefined) {
+      state.sttCharacters += usage.sttCharacters;
+    }
+  };
+
   return {
     config,
     get state() {
       return { ...state };
     },
     check(nextUsage = {}) {
-      if (!budgetRecordSchema.safeParse(nextUsage).success)
+      if (!isValidBudgetRecord(nextUsage)) {
         return { allowed: false, reason: 'Invalid voice usage' };
-      const nextState = mergeUsage(state, nextUsage);
-
-      if (
-        config.maxConnectionMinutes !== undefined &&
-        nextState.connectionMinutes > config.maxConnectionMinutes
-      ) {
-        return {
-          allowed: false,
-          reason: `Voice session exceeded connection minute cap (${config.maxConnectionMinutes}).`,
-        };
       }
-
-      if (
-        config.maxParticipantMinutes !== undefined &&
-        nextState.participantMinutes > config.maxParticipantMinutes
-      ) {
-        return {
-          allowed: false,
-          reason: `Voice session exceeded participant minute cap (${config.maxParticipantMinutes}).`,
-        };
-      }
-
-      if (
-        config.maxAudioInputSeconds !== undefined &&
-        nextState.audioInputSeconds > config.maxAudioInputSeconds
-      ) {
-        return {
-          allowed: false,
-          reason: `Voice session exceeded audio input cap (${config.maxAudioInputSeconds}).`,
-        };
-      }
-
-      if (
-        config.maxConcurrentStreams !== undefined &&
-        nextState.concurrentStreams > config.maxConcurrentStreams
-      ) {
-        return {
-          allowed: false,
-          reason: `Voice session exceeded concurrent stream cap (${config.maxConcurrentStreams}).`,
-        };
-      }
-
-      if (
-        config.maxSttCharacters !== undefined &&
-        nextState.sttCharacters > config.maxSttCharacters
-      ) {
-        return {
-          allowed: false,
-          reason: `Voice session exceeded STT character cap (${config.maxSttCharacters}).`,
-        };
-      }
-
-      return { allowed: true };
+      return checkLimits(nextUsage);
     },
     record(usage) {
-      if (!budgetRecordSchema.safeParse(usage).success)
+      if (!isValidBudgetRecord(usage)) {
         throw new PlumbusError(ErrorCode.Validation, 'Invalid voice usage');
-      const nextState = mergeUsage(state, usage);
-      state.connectionMinutes = nextState.connectionMinutes;
-      state.participantMinutes = nextState.participantMinutes;
-      state.audioInputSeconds = nextState.audioInputSeconds;
-      state.concurrentStreams = nextState.concurrentStreams;
-      state.sttCharacters = nextState.sttCharacters;
+      }
+      applyUsage(usage);
       return { ...state };
     },
-  };
-}
-
-function mergeUsage(
-  current: VoiceSessionBudgetState,
-  next: Partial<VoiceMediaUsage> & { concurrentStreams?: number; sttCharacters?: number },
-): VoiceSessionBudgetState {
-  return {
-    connectionMinutes: current.connectionMinutes + (next.connectionMinutes ?? 0),
-    participantMinutes: current.participantMinutes + (next.participantMinutes ?? 0),
-    audioInputSeconds: current.audioInputSeconds + (next.audioInputSeconds ?? 0),
-    concurrentStreams: Math.max(current.concurrentStreams, next.concurrentStreams ?? 0),
-    sttCharacters: current.sttCharacters + (next.sttCharacters ?? 0),
+    checkAndRecord(usage) {
+      if (!isValidBudgetRecord(usage)) {
+        return { allowed: false, reason: 'Invalid voice usage' };
+      }
+      const result = checkLimits(usage);
+      if (!result.allowed) {
+        return result;
+      }
+      applyUsage(usage);
+      return ALLOWED_BUDGET_CHECK;
+    },
   };
 }

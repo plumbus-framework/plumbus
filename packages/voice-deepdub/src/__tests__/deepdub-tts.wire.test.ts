@@ -602,5 +602,74 @@ describe('Deepdub TTS via @deepdub/node SDK', () => {
       await provider.abortAll?.();
       expect(disconnects).toBe(0);
     });
+
+    it('abortAll retires BOTH overlapping lookahead streams cleanly on barge-in', async () => {
+      const state = {
+        disconnects: 0,
+        onChunks: [] as Array<(c: Uint8Array) => void>,
+      };
+      const factory = () => ({
+        async connect() {
+          return {};
+        },
+        generateToBuffer(_text: string, params: Record<string, unknown> = {}) {
+          const onChunk = params.onChunk as (c: Uint8Array) => void;
+          state.onChunks.push(onChunk);
+          onChunk(new Uint8Array([state.onChunks.length, 1, 2, 3]));
+          return new Promise(() => undefined);
+        },
+        disconnect() {
+          state.disconnects += 1;
+        },
+      });
+
+      const provider = createDeepdubProvider(factory, { targetGender: 'female' });
+      const stream1 = provider.synthesizeStream('sentence one', undefined);
+      const stream2 = provider.synthesizeStream('sentence two', undefined);
+
+      // Pull the first chunk from each overlapping stream so both are active concurrently.
+      const first1 = await stream1.next();
+      const first2 = await stream2.next();
+      expect(first1.done).toBe(false);
+      expect(first2.done).toBe(false);
+      expect(state.onChunks).toHaveLength(2);
+
+      // Barge-in: abortAll must retire BOTH active streams, not only the most recent one.
+      await provider.abortAll?.();
+      for (const push of state.onChunks) {
+        push(new Uint8Array(4096));
+      }
+
+      const [next1, next2] = await Promise.all([stream1.next(), stream2.next()]);
+      expect(next1.done).toBe(true);
+      expect(next2.done).toBe(true);
+      expect(state.disconnects).toBe(1);
+    });
+
+    it('drains a 5,000-chunk burst in exact FIFO order through the head-index queue', async () => {
+      const BURST = 5_000;
+      const factory = () => ({
+        async connect() {
+          return {};
+        },
+        async generateToBuffer(_text: string, params: Record<string, unknown> = {}) {
+          const onChunk = params.onChunk as (c: Uint8Array) => void;
+          for (let index = 0; index < BURST; index += 1) {
+            onChunk(new Uint8Array([index & 0xff, (index >> 8) & 0xff]));
+          }
+          return new Uint8Array(0);
+        },
+        disconnect() {},
+      });
+
+      const provider = createDeepdubProvider(factory, { targetGender: 'female' });
+      let received = 0;
+      for await (const chunk of provider.synthesizeStream('burst test', undefined)) {
+        expect(chunk[0]).toBe(received & 0xff);
+        expect(chunk[1]).toBe((received >> 8) & 0xff);
+        received += 1;
+      }
+      expect(received).toBe(BURST);
+    });
   });
 });

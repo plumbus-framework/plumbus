@@ -49,4 +49,47 @@ describe('LiveKit client session helpers', () => {
     expect(float32SamplesToPcm16(samples).byteLength).toBe(pcm.byteLength);
     expect(CLIENT_AGENT_AUDIO_FORMAT.sampleRate).toBe(16_000);
   });
+
+  it('fuses 48kHz->16kHz resampling and clamps clipping, NaN, and Infinity samples safely', () => {
+    const sine48k = new Float32Array(4096);
+    for (let index = 0; index < sine48k.length; index += 1) {
+      sine48k[index] = Math.sin(index * 0.05) * 0.8;
+    }
+    const resampled = normalizeBrowserCapturedPcm16(sine48k, 48_000);
+    expect(resampled.byteLength).toBe(Math.round((4096 * 16_000) / 48_000) * 2);
+
+    const adversarial = new Float32Array([
+      -1.5,
+      -1,
+      0,
+      Number.NaN,
+      1,
+      1.5,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ]);
+    const sameRate = float32SamplesToPcm16(adversarial);
+    const sameRateView = new Int16Array(
+      sameRate.buffer,
+      sameRate.byteOffset,
+      sameRate.byteLength / 2,
+    );
+    expect(Array.from(sameRateView)).toEqual([-32768, -32768, 0, 0, 32767, 32767, 32767, -32768]);
+
+    const resampledAdversarial = normalizeBrowserCapturedPcm16(adversarial, 48_000);
+    const resampledView = new Int16Array(
+      resampledAdversarial.buffer,
+      resampledAdversarial.byteOffset,
+      resampledAdversarial.byteLength / 2,
+    );
+    expect(resampledView.length).toBeGreaterThan(0);
+    for (const sample of resampledView) {
+      expect(sample).toBeGreaterThanOrEqual(-32768);
+      expect(sample).toBeLessThanOrEqual(32767);
+    }
+
+    const emptyResampled = normalizeBrowserCapturedPcm16(new Float32Array(0), 48_000);
+    expect(emptyResampled.byteLength).toBe(2);
+    expect(Array.from(emptyResampled)).toEqual([0, 0]);
+  });
 });
