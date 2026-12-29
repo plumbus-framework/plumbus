@@ -30,7 +30,7 @@ Cloud/vendor adapters (including OpenAI) ship as separate packages. Install the 
 | STT | `soniox` | `@plumbus/voice-soniox` | multilingual streaming STT |
 | TTS | `soniox` | `@plumbus/voice-soniox` | REST streaming TTS (`pcm_s16le` @ 16 kHz); same package as STT; persisted voice cloning via `tts.voices` (`@soniox/node` ^2.2.0); UUID `voice` = clone id |
 | TTS | `deepdub` | `@plumbus/voice-deepdub` | streaming server TTS; persisted cloning (`addVoice` + REST get/delete); instant `voiceReference` preview only |
-| TTS | `minimax` | `@plumbus/voice-minimax` | richer delivery-axis mapping; maps `base_resp` API errors; validates audio enums; optional `textNormalization` / `forceCbr` / `voiceModify`; catalog includes system/cloned/generated voices |
+| TTS | `minimax` | `@plumbus/voice-minimax` | richer delivery-axis mapping; maps `base_resp` API errors; validates audio enums; optional `textNormalization` / `forceCbr` / `voiceModify`; catalog includes system/cloned/generated voices; custom `webSocketFactory` sockets in `websocket` mode should implement `pause()`/`resume()` to avoid hitting the 1 MiB incoming frame backpressure cap |
 | TTS | `elevenlabs` | `@plumbus/voice-elevenlabs` | flash + v3 via official SDK |
 
 ## How to choose

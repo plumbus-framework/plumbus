@@ -36,6 +36,8 @@ export type TTSFetch = (
 export interface TTSWebSocket {
   send(data: string): void;
   close(code?: number): void;
+  pause?(): void;
+  resume?(): void;
   on(event: 'open', listener: () => void): void;
   on(event: 'message', listener: (data: WebSocket.RawData) => void): void;
   on(event: 'error', listener: (error: Error) => void): void;
