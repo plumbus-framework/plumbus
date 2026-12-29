@@ -192,7 +192,7 @@ The emitted payload is built from the original flow input merged with the curren
 
 ## Passing large payloads by reference
 
-Flow state is stored as a single `jsonb` column on `flow_executions`. After each step, the engine **merges** the step's successful output into that column and rewrites the **entire** value on every subsequent step boundary (and copies it into `flow_dead_letter` if the run is dead-lettered). A large string or object in a step's **return value** is therefore re-serialized and written to the database on every later step — even though the in-memory merge is only a shallow spread.
+Flow state is stored as a single `jsonb` column on `flow_executions`. After each step, the engine **merges** the step's successful output into that column (using O(delta) PostgreSQL JSONB `||` for plain-object outputs, or rewriting the full column when a step mutates `ctx.state` in place, writes `undefined` keys, or replaces state with a non-object value) and copies the full accumulated state into `flow_dead_letter` if the run is dead-lettered. Large values placed in flow state still bloat the row, in-memory execution cache, and dead-letter copies.
 
 **Convention:** store the bytes once in an app-defined entity via `ctx.data`, and pass only an **id** through flow state. `ctx.data` inside flow steps is tenant-scoped and audited like any other capability (see [Entities](./entities.md)).
 

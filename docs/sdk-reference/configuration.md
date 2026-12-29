@@ -9,7 +9,7 @@ interface PlumbusConfig {
   environment: "development" | "staging" | "production";
   database: DatabaseConfig;
   queue: QueueConfig;
-  workers?: { enableScheduler?: boolean; eventDelivery?: EventDeliveryOptions };
+  workers?: { enableScheduler?: boolean; scheduleMaxCatchUp?: number; flowConcurrency?: number; eventDelivery?: EventDeliveryOptions };
   execution?: {
     /** Global kill switch for transactional outbox (default: true). Env: PLUMBUS_TRANSACTIONAL_OUTBOX=false */
     transactionalOutbox?: boolean;
@@ -161,6 +161,7 @@ Timing environment variables are `QUEUE_VISIBILITY_TIMEOUT_SEC`, `QUEUE_POLL_INT
 workers: {
   enableScheduler: true, // PLUMBUS_ENABLE_SCHEDULER=false disables it during cutover
   scheduleMaxCatchUp: 3, // PLUMBUS_SCHEDULE_MAX_CATCH_UP; runs a catch-up schedule starts per poll
+  flowConcurrency: 16, // Max claimed flow executions processed concurrently per worker
   eventDelivery: {
     retry: { maxAttempts: 3, backoff: "exponential", baseDelayMs: 1000, maxDelayMs: 30000 },
     unrouted: "deadLetter", // default; "acknowledge" is explicit legacy behavior
@@ -610,6 +611,7 @@ interface WorkerPoolConfig {
   flowLeaseDurationMs?: number;       // Default: 300000 (5 min)
   flowHeartbeatIntervalMs?: number;   // Default: flowLeaseDurationMs / 3
   flowClaimBatchSize?: number;        // Default: 50
+  flowConcurrency?: number;           // Default: config.workers.flowConcurrency, else 16
   flowStopTimeoutMs?: number;         // 0.8.9+: max ms to wait for in-flight flow steps during stop() (default: queue.shutdownTimeoutMs or 10000); steps still running are then abandoned and fenced (see workers-and-queues.md#worker-shutdown-and-abandoned-flow-steps)
 }
 ```
@@ -624,7 +626,8 @@ The flow runner uses lease-based row claiming (`FOR UPDATE SKIP LOCKED`) so mult
 
 - **`flowLeaseDurationMs`** (default `300_000` = 5 min) — Upper bound on how long a worker can hold a claim without heartbeating. If a worker crashes, another worker can reclaim the row after this window elapses. Raise it if you run steps longer than the heartbeat interval can reliably cover (e.g. suspended VMs, long GC pauses); lower it to reduce crash-recovery latency.
 - **`flowHeartbeatIntervalMs`** (default `flowLeaseDurationMs / 3`) — How often a running worker automatically extends its lease. The 3× safety margin tolerates two missed ticks before the lease is considered expired.
-- **`flowClaimBatchSize`** (default `50`) — Max executions a single `claimNext()` poll cycle will lock. Larger batches amortize the poll cost; smaller batches spread work more evenly across workers.
+- **`flowClaimBatchSize`** (default `50`) — Max executions a single `claimNext()` poll cycle will lock (further bounded by remaining `flowConcurrency` capacity in the worker). Larger batches amortize the poll cost; smaller batches spread work more evenly across workers.
+- **`flowConcurrency`** (default `16`, also configurable via `workers.flowConcurrency`) — Maximum number of claimed flow executions this worker processes concurrently across poll cycles. The runner caps each poll's claim size to the remaining available slots so in-flight concurrency never exceeds `flowConcurrency`.
 - **Worker identity** — Each worker auto-generates a unique `workerId` of the form `<hostname>:<pid>:<short-uuid>` via `generateWorkerId()`. The pool does not expose a `workerId` knob on `WorkerPoolConfig`; if you need stable identity for observability, pass a `workerId` directly when constructing the engine with `createFlowEngine()`.
 
 
