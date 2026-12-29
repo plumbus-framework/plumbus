@@ -416,6 +416,7 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
         );
       }
 
+      const mayPublish = (): boolean => !isAborted() && Date.now() < claimDeadlineMs;
       const items = claimedRows.map((row) => ({
         row,
         envelope: {
@@ -441,14 +442,17 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
         const unattempted: OutboxRow[] = [];
         let remainingItems = items;
 
-        if (preAuditAbortedOrExpired || isAborted() || Date.now() >= claimDeadlineMs) {
+        if (preAuditAbortedOrExpired || !mayPublish()) {
           for (const item of items) {
             unattempted.push(item.row);
           }
           remainingItems = [];
         } else if (items.length > 1 && queue.publishMany) {
           try {
-            await queue.publishMany(items.map((item) => item.envelope));
+            await queue.publishMany(
+              items.map((item) => item.envelope),
+              { shouldContinue: mayPublish },
+            );
             for (const item of items) succeeded.push(item.row);
             remainingItems = [];
           } catch (err) {
@@ -485,6 +489,8 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
             } else {
               // Definite non-ambiguous rejection (e.g. serialization or poison row):
               // isolate by falling back to per-row publish for unresolved rows only.
+              // A batch stopped by shutdown or lease expiry also lands here; the
+              // fallback re-checks both first and releases the unattempted rows.
               remainingItems = items.slice(confirmedCount);
             }
           }
@@ -494,7 +500,7 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
           for (let idx = 0; idx < remainingItems.length; idx++) {
             const item = remainingItems[idx];
             if (!item) continue;
-            if (isAborted() || Date.now() >= claimDeadlineMs) {
+            if (!mayPublish()) {
               for (let j = idx; j < remainingItems.length; j++) {
                 const rest = remainingItems[j];
                 if (rest) unattempted.push(rest.row);
@@ -750,7 +756,7 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
           }
         }
 
-        // 4. Release rows left unattempted because per-row fallback approached claimTimeoutMs.
+        // 4. Release rows left unattempted by shutdown, lease expiry, or a failed earlier chunk.
         if (unattempted.length > 0) {
           try {
             await executeFencedUpdate(

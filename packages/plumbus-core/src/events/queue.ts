@@ -3,6 +3,18 @@ import { DataInternalError, DataValidationError } from '../errors/index.js';
 import type { LoggerService } from '../types/context.js';
 import type { EventEnvelope } from '../types/event.js';
 
+/** Options for `EventQueue.publishMany`. */
+export interface PublishManyOptions {
+  /**
+   * Checked before each chunk is sent. When it returns `false`, the queue sends
+   * nothing more and throws `QueueBatchPublishError` with
+   * `attemptedCount === publishedCount`, so the caller can finalize the confirmed
+   * prefix and release the rest untouched. Dispatchers use it to stop on shutdown
+   * or when their claim lease is about to expire.
+   */
+  shouldContinue?: () => boolean;
+}
+
 /**
  * Abstract queue interface for publishing and consuming event envelopes.
  * Implementations can back this with in-memory arrays (dev/test),
@@ -14,7 +26,7 @@ export interface EventQueue {
   /** Enqueue an event for delivery to consumers */
   publish(envelope: EventEnvelope): Promise<void>;
   /** Optional batched enqueue for multiple events in a single round-trip, preserving FIFO order */
-  publishMany?(envelopes: EventEnvelope[]): Promise<void>;
+  publishMany?(envelopes: EventEnvelope[], options?: PublishManyOptions): Promise<void>;
   /** Subscribe to incoming events. Returns an unsubscribe function. */
   subscribe(handler: (envelope: EventEnvelope) => Promise<void>): () => void;
   /** Drain / shutdown the queue gracefully */
@@ -43,6 +55,33 @@ export class QueueBatchPublishError extends DataInternalError {
     this.attemptedCount = attemptedCount;
     this.cause = cause;
   }
+}
+
+function batchPublishFailure(
+  cause: unknown,
+  publishedCount: number,
+  attemptedCount: number,
+): QueueBatchPublishError {
+  return new QueueBatchPublishError(
+    cause instanceof Error ? cause.message : String(cause),
+    publishedCount,
+    cause,
+    attemptedCount,
+  );
+}
+
+/** Stop a batch between chunks: everything sent is confirmed, nothing else was attempted. */
+function assertBatchMayContinue(
+  options: PublishManyOptions | undefined,
+  publishedCount: number,
+): void {
+  if (!options?.shouldContinue || options.shouldContinue()) return;
+  throw new QueueBatchPublishError(
+    'Batch publish stopped before the remaining envelopes were attempted',
+    publishedCount,
+    undefined,
+    publishedCount,
+  );
 }
 
 /**
@@ -160,9 +199,10 @@ export function createInMemoryQueue(): EventQueue {
   let closed = false;
   const pending = new Set<Promise<void>>();
 
+  /** Throws only when a subscriber throws synchronously; rejections are left to the worker. */
   function deliver(envelope: EventEnvelope): void {
     for (const handler of subscribers) {
-      const p = handler(envelope)
+      const p = Promise.resolve(handler(envelope))
         .catch(() => {
           /* delivery errors handled by worker */
         })
@@ -181,10 +221,17 @@ export function createInMemoryQueue(): EventQueue {
       deliver(envelope);
     },
 
-    async publishMany(envelopes: EventEnvelope[]): Promise<void> {
+    async publishMany(envelopes: EventEnvelope[], options?: PublishManyOptions): Promise<void> {
       if (closed) throw new Error('Queue is closed');
-      for (const envelope of envelopes) {
-        deliver(envelope);
+      for (const [index, envelope] of envelopes.entries()) {
+        assertBatchMayContinue(options, index);
+        try {
+          deliver(envelope);
+        } catch (err) {
+          // Without the counts, callers would redeliver the envelopes before this
+          // one and penalize the ones after it.
+          throw batchPublishFailure(err, index, index + 1);
+        }
       }
     },
 
@@ -520,7 +567,7 @@ export function createRedisQueue(client: RedisClient, config?: RedisQueueOptions
       if (closed) throw new DataInternalError('Queue is closed');
       await client.lpush(queueKey, JSON.stringify(envelope));
     },
-    async publishMany(envelopes) {
+    async publishMany(envelopes, options) {
       if (closed) throw new DataInternalError('Queue is closed');
       if (envelopes.length === 0) return;
       // Serialize the entire batch first so a non-serializable payload rejects
@@ -531,18 +578,14 @@ export function createRedisQueue(client: RedisClient, config?: RedisQueueOptions
       // in the exact same FIFO order as sequential `publish()` calls.
       let publishedCount = 0;
       for (let i = 0; i < payloads.length; i += MAX_LPUSH_BATCH) {
+        assertBatchMayContinue(options, publishedCount);
         const chunk = payloads.slice(i, i + MAX_LPUSH_BATCH);
         const attemptedCount = publishedCount + chunk.length;
         try {
           await client.lpush(queueKey, ...chunk);
           publishedCount = attemptedCount;
         } catch (err) {
-          throw new QueueBatchPublishError(
-            err instanceof Error ? err.message : String(err),
-            publishedCount,
-            err,
-            attemptedCount,
-          );
+          throw batchPublishFailure(err, publishedCount, attemptedCount);
         }
       }
     },

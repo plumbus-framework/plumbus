@@ -1,7 +1,13 @@
+import type { SQL } from 'drizzle-orm';
+import { PgDialect } from 'drizzle-orm/pg-core';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { defineCapability } from '../../define/index.js';
-import { createInMemoryQueue, QueueBatchPublishError } from '../../events/queue.js';
+import {
+  createInMemoryQueue,
+  createRedisQueue,
+  QueueBatchPublishError,
+} from '../../events/queue.js';
 import { dispatchQueuedJob } from '../dispatch.js';
 import { publishPendingJobs } from '../pending-dispatch.js';
 import { JobExecutionStatus } from '../schema.js';
@@ -775,5 +781,67 @@ describe('publishPendingJobs', () => {
     expect(jobQueue.publishMany).not.toHaveBeenCalled();
     expect(jobQueue.publish).not.toHaveBeenCalled();
     expect(setPayloads).toEqual([{ dispatchLeaseToken: null, dispatchLeaseExpiresAt: null }]);
+  });
+
+  it('stops a Redis job batch before chunk 2 on shutdown, finalizing 500 and releasing 20', async () => {
+    const claimedRows = Array.from({ length: 520 }, (_, i) => ({
+      id: `halt-job-${i}`,
+      capability_domain: 'orders',
+      capability_name: 'processOrder',
+      input_json: { orderId: `o-${i}` },
+      auth_snapshot_json: { userId: 'u1' },
+      tenant_id: 't1',
+      correlation_id: `corr-${i}`,
+      source: 'http',
+      created_at: new Date('2026-01-01T00:00:00Z'),
+      dispatch_attempts: 0,
+    }));
+    const controller = new AbortController();
+    const updates: Array<{ payload: Record<string, unknown>; ids: string[] }> = [];
+    const db = {
+      execute: vi.fn().mockResolvedValue(claimedRows),
+      update: vi.fn().mockReturnValue({
+        set: vi.fn().mockImplementation((payload: Record<string, unknown>) => ({
+          where: vi.fn().mockImplementation((condition: SQL) => {
+            const ids = new PgDialect()
+              .sqlToQuery(condition)
+              .params.filter((p): p is string => String(p).startsWith('halt-job-'));
+            updates.push({ payload, ids });
+            return Promise.resolve({ rowCount: ids.length });
+          }),
+        })),
+      }),
+    } as never;
+    const lpush = vi.fn().mockImplementation(async (_key: string, ...values: string[]) => {
+      controller.abort();
+      return values.length;
+    });
+    const jobQueue = createRedisQueue(
+      { lpush, lrem: vi.fn(), lrange: vi.fn(), eval: vi.fn(), quit: vi.fn() },
+      { ownsClient: false },
+    );
+
+    const published = await publishPendingJobs(
+      db,
+      jobQueue,
+      undefined,
+      600,
+      { error: vi.fn() },
+      { signal: controller.signal },
+    );
+    await jobQueue.close();
+
+    expect(lpush).toHaveBeenCalledTimes(1);
+    expect(published).toBe(500);
+    expect(updates).toEqual([
+      {
+        payload: { dispatchPending: false, dispatchLeaseToken: null, dispatchLeaseExpiresAt: null },
+        ids: claimedRows.slice(0, 500).map((row) => row.id),
+      },
+      {
+        payload: { dispatchLeaseToken: null, dispatchLeaseExpiresAt: null },
+        ids: claimedRows.slice(500).map((row) => row.id),
+      },
+    ]);
   });
 });

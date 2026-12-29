@@ -460,4 +460,72 @@ describe('RedisQueue lease renewal', () => {
     );
     expect(isAmbiguousPublishError(new Error('WRONGTYPE Operation against wrong key'))).toBe(false);
   });
+
+  it('in-memory publishMany reports counts when a subscriber throws synchronously', async () => {
+    const queue = createInMemoryQueue();
+    const attempted: string[] = [];
+    const cause = new Error('sync boom');
+    queue.subscribe((envelope) => {
+      attempted.push(envelope.id);
+      if (envelope.id === 'evt-2') throw cause;
+      return Promise.resolve();
+    });
+
+    await expect(
+      queue.publishMany?.(['evt-1', 'evt-2', 'evt-3'].map((id) => makeEnvelope({ id }))),
+    ).rejects.toMatchObject({
+      name: 'QueueBatchPublishError',
+      message: 'sync boom',
+      publishedCount: 1,
+      attemptedCount: 2,
+      cause,
+    });
+    expect(attempted).toEqual(['evt-1', 'evt-2']);
+    // A single publish still surfaces the original error, so the caller can retry it.
+    await expect(queue.publish(makeEnvelope({ id: 'evt-2' }))).rejects.toBe(cause);
+    await queue.close();
+  });
+
+  it('in-memory publishMany stops before the next envelope when shouldContinue turns false', async () => {
+    const queue = createInMemoryQueue();
+    const received: string[] = [];
+    queue.subscribe(async (envelope) => {
+      received.push(envelope.id);
+    });
+
+    await expect(
+      queue.publishMany?.(
+        ['evt-1', 'evt-2', 'evt-3'].map((id) => makeEnvelope({ id })),
+        { shouldContinue: () => received.length < 2 },
+      ),
+    ).rejects.toMatchObject({ publishedCount: 2, attemptedCount: 2 });
+    expect(received).toEqual(['evt-1', 'evt-2']);
+    await queue.close();
+  });
+
+  it('Redis publishMany checks shouldContinue before every LPUSH chunk', async () => {
+    const client = createFakeRedisClient();
+    const queue = createRedisQueue(client, { prefix: 'batch-stop', ownsClient: false });
+    const envelopes = Array.from({ length: 520 }, (_, i) => makeEnvelope({ id: `evt-${i}` }));
+
+    await expect(
+      queue.publishMany?.(envelopes, { shouldContinue: () => false }),
+    ).rejects.toMatchObject({ publishedCount: 0, attemptedCount: 0 });
+    expect(client.lpushCalls()).toBe(0);
+
+    let caught: unknown;
+    try {
+      await queue.publishMany?.(envelopes, { shouldContinue: () => client.lpushCalls() < 1 });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(QueueBatchPublishError);
+    expect(caught).toMatchObject({ publishedCount: 500, attemptedCount: 500 });
+    expect(isAmbiguousPublishError(caught)).toBe(false);
+    expect(client.lpushCalls()).toBe(1);
+
+    await queue.publishMany?.(envelopes, { shouldContinue: () => true });
+    expect(client.lpushCalls()).toBe(3);
+    await queue.close();
+  });
 });

@@ -36,7 +36,7 @@ export {
   isAmbiguousPublishError,
   QueueBatchPublishError,
 } from './queue.js';
-export type { EventQueue, RedisClient, RedisQueueConfig } from './queue.js';
+export type { EventQueue, PublishManyOptions, RedisClient, RedisQueueConfig } from './queue.js';
 
 // ── Dispatcher ──
 export { createOutboxDispatcher } from './dispatcher.js';

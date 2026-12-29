@@ -89,7 +89,7 @@ const FINALIZE_UPDATE_MAX_ATTEMPTS = 3;
 export interface PublishPendingJobsOptions {
   /** Dispatch lease duration in milliseconds (default: 30_000). */
   leaseDurationMs?: number;
-  /** Optional abort signal to halt fallback publishing cleanly during shutdown. */
+  /** Optional abort signal to halt publishing cleanly during shutdown. */
   signal?: AbortSignal;
 }
 
@@ -234,14 +234,19 @@ export async function publishPendingJobs(
   let remainingItems = items;
   let confirmedBatchIds: string[] = [];
 
-  if (options?.signal?.aborted || Date.now() >= leaseDeadlineMs) {
+  const mayPublish = (): boolean => !options?.signal?.aborted && Date.now() < leaseDeadlineMs;
+
+  if (!mayPublish()) {
     for (const item of items) {
       unattemptedIds.push(item.id);
     }
     remainingItems = [];
   } else if (items.length > 1 && queue.publishMany) {
     try {
-      await queue.publishMany(items.map((item) => item.envelope));
+      await queue.publishMany(
+        items.map((item) => item.envelope),
+        { shouldContinue: mayPublish },
+      );
       confirmedBatchIds = items.map((item) => item.id);
       remainingItems = [];
     } catch (err) {
@@ -275,6 +280,8 @@ export async function publishPendingJobs(
       } else {
         // Definite non-ambiguous rejection: fall back to per-job publish for
         // unresolved rows only, finalizing each successful job incrementally.
+        // A batch stopped by shutdown or lease expiry also lands here; the
+        // fallback re-checks both first and releases the unattempted jobs.
         remainingItems = items.slice(confirmedCount);
       }
     }
@@ -290,7 +297,7 @@ export async function publishPendingJobs(
     for (let idx = 0; idx < remainingItems.length; idx++) {
       const item = remainingItems[idx];
       if (!item) continue;
-      if (options?.signal?.aborted || Date.now() >= leaseDeadlineMs) {
+      if (!mayPublish()) {
         for (let j = idx; j < remainingItems.length; j++) {
           const rest = remainingItems[j];
           if (rest) unattemptedIds.push(rest.id);

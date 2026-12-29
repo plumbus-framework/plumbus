@@ -5,7 +5,12 @@ import { createAuditService } from '../../audit/service.js';
 import { createPlumbusMetrics } from '../../observability/metrics.js';
 import { createOutboxDispatcher } from '../dispatcher.js';
 import { recordPipelineAuditBatch } from '../pipeline-audit.js';
-import { createInMemoryQueue, QueueBatchPublishError } from '../queue.js';
+import {
+  createInMemoryQueue,
+  createRedisQueue,
+  QueueBatchPublishError,
+  type RedisClient,
+} from '../queue.js';
 
 /**
  * Tests the dispatcher polling logic with mocked DB.
@@ -1451,5 +1456,157 @@ describe('OutboxDispatcher', () => {
       'Outbox retry status update failed',
       expect.objectContaining({ count: 1, error: 'group 2 db error' }),
     );
+  });
+
+  /** Outbox DB double that records which row IDs each finalization status was written to. */
+  function trackingDb(rows: ReturnType<typeof makeRow>[]) {
+    const rowIds = new Set(rows.map((row) => row.id));
+    const byStatus: Record<string, string[]> = {};
+    const releaseValues: Record<string, unknown>[] = [];
+    const deadLetterInserts: unknown[] = [];
+    const db = {
+      execute: vi.fn().mockResolvedValueOnce(rows),
+      update: vi.fn().mockReturnValue({
+        set: vi.fn().mockImplementation((values: Record<string, unknown>) => ({
+          where: vi.fn().mockImplementation((condition: SQL) => {
+            const { params } = new PgDialect().sqlToQuery(condition);
+            const ids = params.filter((p): p is string => typeof p === 'string' && rowIds.has(p));
+            // The stale-claim sweep also writes `pending`, but names no row IDs.
+            if (ids.length > 0) {
+              const status = String(values.status);
+              byStatus[status] = [...(byStatus[status] ?? []), ...ids];
+              if (status === 'pending') releaseValues.push(values);
+            }
+            return Object.assign(Promise.resolve({ rowCount: ids.length }), {
+              returning: vi.fn().mockResolvedValue(ids.map((id) => ({ id }))),
+            });
+          }),
+        })),
+      }),
+      insert: vi.fn().mockReturnValue({
+        values: vi.fn().mockImplementation(async (values: unknown) => {
+          deadLetterInserts.push(...(Array.isArray(values) ? values : [values]));
+        }),
+      }),
+    } as any;
+    return { db, byStatus, releaseValues, deadLetterInserts };
+  }
+
+  function silentLogger() {
+    return { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+  }
+
+  it('does not dead-letter an unattempted final-retry event when an in-memory subscriber throws synchronously', async () => {
+    const rows = ['sync-1', 'sync-2', 'sync-3'].map((id) => ({ ...makeRow(id), retryCount: '4' }));
+    const { db, byStatus, releaseValues, deadLetterInserts } = trackingDb(rows);
+    const queue = createInMemoryQueue();
+    const attempted: string[] = [];
+    queue.subscribe((envelope) => {
+      attempted.push(envelope.id);
+      if (envelope.id === 'sync-2') throw new Error('Command timed out');
+      return Promise.resolve();
+    });
+
+    const dispatcher = createOutboxDispatcher({ db, queue, maxRetries: 5, logger: silentLogger() });
+    const count = await dispatcher.poll();
+
+    expect(count).toBe(1);
+    expect(attempted).toEqual(['sync-1', 'sync-2']);
+    expect(byStatus).toEqual({
+      dispatched: ['sync-1'],
+      dead_lettered: ['sync-2'],
+      pending: ['sync-3'],
+    });
+    expect(deadLetterInserts).toEqual([expect.objectContaining({ eventId: 'sync-2' })]);
+    // Released with its retry count untouched.
+    expect(releaseValues).toEqual([{ status: 'pending' }]);
+  });
+
+  it('does not deliver earlier events twice when an in-memory subscriber throws an ordinary error synchronously', async () => {
+    const rows = ['ord-1', 'ord-2', 'ord-3'].map((id) => ({ ...makeRow(id), retryCount: '4' }));
+    const { db, byStatus } = trackingDb(rows);
+    const queue = createInMemoryQueue();
+    const attempted: string[] = [];
+    queue.subscribe((envelope) => {
+      attempted.push(envelope.id);
+      if (envelope.id === 'ord-2') throw new Error('bad payload');
+      return Promise.resolve();
+    });
+
+    const dispatcher = createOutboxDispatcher({ db, queue, maxRetries: 5, logger: silentLogger() });
+    const count = await dispatcher.poll();
+
+    expect(count).toBe(2);
+    // ord-2 is tried once more on its own to isolate it; ord-1 is never replayed.
+    expect(attempted).toEqual(['ord-1', 'ord-2', 'ord-2', 'ord-3']);
+    expect(byStatus).toEqual({ dispatched: ['ord-1', 'ord-3'], dead_lettered: ['ord-2'] });
+  });
+
+  it('delivers each event once when an in-memory subscriber rejects asynchronously', async () => {
+    const rows = ['async-1', 'async-2', 'async-3'].map((id) => makeRow(id));
+    const { db, byStatus } = trackingDb(rows);
+    const queue = createInMemoryQueue();
+    const attempted: string[] = [];
+    queue.subscribe(async (envelope) => {
+      attempted.push(envelope.id);
+      if (envelope.id === 'async-2') throw new Error('bad payload');
+    });
+
+    const dispatcher = createOutboxDispatcher({ db, queue, logger: silentLogger() });
+    expect(await dispatcher.poll()).toBe(3);
+    await queue.close();
+
+    expect(attempted).toEqual(['async-1', 'async-2', 'async-3']);
+    expect(byStatus).toEqual({ dispatched: ['async-1', 'async-2', 'async-3'] });
+  });
+
+  it.each([
+    'stop()',
+    'abort signal',
+    'lease expiry',
+  ] as const)('stops a 520-event Redis batch before chunk 2 on %s, finalizing 500 and releasing 20', async (trigger) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const rows = Array.from({ length: 520 }, (_, i) => makeRow(`halt-${i}`));
+      const { db, byStatus, releaseValues } = trackingDb(rows);
+      const controller = new AbortController();
+      const claimTimeoutMs = 10_000;
+      const chunks: number[] = [];
+      const client = {
+        lpush: vi.fn().mockImplementation(async (_key: string, ...values: string[]) => {
+          chunks.push(values.length);
+          if (trigger === 'stop()') dispatcher.stop();
+          else if (trigger === 'abort signal') controller.abort();
+          else vi.setSystemTime(Date.now() + claimTimeoutMs * 0.8);
+          return values.length;
+        }),
+        lrem: vi.fn(),
+        lrange: vi.fn(),
+        eval: vi.fn(),
+        quit: vi.fn().mockResolvedValue(undefined),
+      } as unknown as RedisClient;
+      const queue = createRedisQueue(client, { ownsClient: false });
+      const dispatcher = createOutboxDispatcher({
+        db,
+        queue,
+        batchSize: 600,
+        claimTimeoutMs,
+        signal: controller.signal,
+        logger: silentLogger(),
+      });
+
+      const count = await dispatcher.poll();
+      await queue.close();
+
+      expect(chunks).toEqual([500]);
+      expect(count).toBe(500);
+      expect(byStatus).toEqual({
+        dispatched: rows.slice(0, 500).map((row) => row.id),
+        pending: rows.slice(500).map((row) => row.id),
+      });
+      expect(releaseValues).toEqual([{ status: 'pending' }]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
