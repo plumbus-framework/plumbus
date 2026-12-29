@@ -11,6 +11,7 @@ import {
   getAttemptedPublishCount,
   getConfirmedPublishedCount,
   isAmbiguousPublishError,
+  safeErrorMessage,
 } from './queue.js';
 
 export interface DispatcherConfig {
@@ -580,7 +581,7 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
 
           for (const { row, error } of failed) {
             const retryCount = parseInt(row.retryCount, 10) + 1;
-            const errorMsg = error instanceof Error ? error.message : String(error);
+            const errorMsg = safeErrorMessage(error, 'Event dispatch failed');
             if (retryCount >= maxRetries) {
               toDeadLetter.push({ row, retryCount, errorMsg });
             } else {
@@ -725,7 +726,7 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
           // Emit terminal failure audits in original batch order for confirmed transitions.
           for (const { row, error } of failed) {
             const retryCount = parseInt(row.retryCount, 10) + 1;
-            const errorMsg = error instanceof Error ? error.message : String(error);
+            const errorMsg = safeErrorMessage(error, 'Event dispatch failed');
             if (confirmedDeadLetterIds.has(row.id)) {
               terminalAuditEntries.push({
                 action: 'event.dispatch.failed',

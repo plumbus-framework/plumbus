@@ -57,18 +57,18 @@ export class QueueBatchPublishError extends DataInternalError {
   }
 }
 
-function safeErrorMessage(cause: unknown): string {
+export function safeErrorMessage(cause: unknown, fallback = 'Batch publish failed'): string {
   if (cause instanceof Error) {
     try {
-      return typeof cause.message === 'string' ? cause.message : 'Batch publish failed';
+      return typeof cause.message === 'string' ? cause.message : fallback;
     } catch {
-      return 'Batch publish failed';
+      return fallback;
     }
   }
   try {
     return String(cause);
   } catch {
-    return 'Batch publish failed';
+    return fallback;
   }
 }
 
@@ -161,6 +161,14 @@ const AMBIGUOUS_PUBLISH_NAMES = new Set([
 const AMBIGUOUS_PUBLISH_MESSAGE =
   /\b(timed?\s*out|timeout|econnreset|etimedout|esockettimedout|econnaborted|epipe|socket\s+closed|connection\s+(lost|closed|reset|dropped|terminated|broken)|broken\s+pipe|network\s+error)\b/i;
 
+function safeReadProp(record: Record<string, unknown>, key: string): unknown {
+  try {
+    return record[key];
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * True when a batch publish failure is an ambiguous transport/timeout error where
  * the broker may already have received the failing chunk (or the connection died
@@ -171,26 +179,24 @@ export function isAmbiguousPublishError(err: unknown): boolean {
   let current: unknown = err;
   for (let depth = 0; depth < 5 && current != null; depth++) {
     if (typeof current === 'object') {
-      const record = current as {
-        code?: unknown;
-        errno?: unknown;
-        name?: unknown;
-        message?: unknown;
-        cause?: unknown;
-      };
-      if (typeof record.code === 'string' && AMBIGUOUS_PUBLISH_CODES.has(record.code)) {
+      const record = current as Record<string, unknown>;
+      const code = safeReadProp(record, 'code');
+      if (typeof code === 'string' && AMBIGUOUS_PUBLISH_CODES.has(code)) {
         return true;
       }
-      if (typeof record.errno === 'string' && AMBIGUOUS_PUBLISH_CODES.has(record.errno)) {
+      const errno = safeReadProp(record, 'errno');
+      if (typeof errno === 'string' && AMBIGUOUS_PUBLISH_CODES.has(errno)) {
         return true;
       }
-      if (typeof record.name === 'string' && AMBIGUOUS_PUBLISH_NAMES.has(record.name)) {
+      const name = safeReadProp(record, 'name');
+      if (typeof name === 'string' && AMBIGUOUS_PUBLISH_NAMES.has(name)) {
         return true;
       }
-      if (typeof record.message === 'string' && AMBIGUOUS_PUBLISH_MESSAGE.test(record.message)) {
+      const message = safeReadProp(record, 'message');
+      if (typeof message === 'string' && AMBIGUOUS_PUBLISH_MESSAGE.test(message)) {
         return true;
       }
-      current = record.cause;
+      current = safeReadProp(record, 'cause');
     } else if (typeof current === 'string') {
       return AMBIGUOUS_PUBLISH_MESSAGE.test(current);
     } else {

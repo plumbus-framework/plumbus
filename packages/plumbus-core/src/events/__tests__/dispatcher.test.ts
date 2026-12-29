@@ -1552,6 +1552,68 @@ describe('OutboxDispatcher', () => {
     expect(releaseValues).toEqual([{ status: 'pending' }]);
   });
 
+  it('transitions failed rows cleanly when a subscriber throws a non-timeout null-prototype object', async () => {
+    const rows = ['np-plain-1', 'np-plain-2', 'np-plain-3'].map((id) => ({
+      ...makeRow(id),
+      retryCount: '4',
+    }));
+    const { db, byStatus, deadLetterInserts } = trackingDb(rows);
+    const queue = createInMemoryQueue();
+    const attempted: string[] = [];
+    queue.subscribe((envelope) => {
+      attempted.push(envelope.id);
+      if (envelope.id === 'np-plain-2') {
+        throw Object.assign(Object.create(null), { reason: 'non-timeout' });
+      }
+      return Promise.resolve();
+    });
+
+    const dispatcher = createOutboxDispatcher({ db, queue, maxRetries: 5, logger: silentLogger() });
+    const count = await dispatcher.poll();
+
+    expect(count).toBe(2);
+    expect(attempted).toEqual(['np-plain-1', 'np-plain-2', 'np-plain-2', 'np-plain-3']);
+    expect(byStatus).toEqual({
+      dispatched: ['np-plain-1', 'np-plain-3'],
+      dead_lettered: ['np-plain-2'],
+    });
+    expect(deadLetterInserts).toEqual([expect.objectContaining({ eventId: 'np-plain-2' })]);
+  });
+
+  it('finalizes confirmed rows and transitions failures when a thrown error has a throwing message getter', async () => {
+    const rows = ['badmsg-1', 'badmsg-2', 'badmsg-3'].map((id) => ({
+      ...makeRow(id),
+      retryCount: '4',
+    }));
+    const { db, byStatus, deadLetterInserts } = trackingDb(rows);
+    const queue = createInMemoryQueue();
+    const attempted: string[] = [];
+    queue.subscribe((envelope) => {
+      attempted.push(envelope.id);
+      if (envelope.id === 'badmsg-2') {
+        const hostile: Record<string, unknown> = {};
+        Object.defineProperty(hostile, 'message', {
+          get() {
+            throw new Error('message getter exploded');
+          },
+        });
+        throw hostile;
+      }
+      return Promise.resolve();
+    });
+
+    const dispatcher = createOutboxDispatcher({ db, queue, maxRetries: 5, logger: silentLogger() });
+    const count = await dispatcher.poll();
+
+    expect(count).toBe(2);
+    expect(attempted).toEqual(['badmsg-1', 'badmsg-2', 'badmsg-2', 'badmsg-3']);
+    expect(byStatus).toEqual({
+      dispatched: ['badmsg-1', 'badmsg-3'],
+      dead_lettered: ['badmsg-2'],
+    });
+    expect(deadLetterInserts).toEqual([expect.objectContaining({ eventId: 'badmsg-2' })]);
+  });
+
   it('does not deliver earlier events twice when an in-memory subscriber throws an ordinary error synchronously', async () => {
     const rows = ['ord-1', 'ord-2', 'ord-3'].map((id) => ({ ...makeRow(id), retryCount: '4' }));
     const { db, byStatus } = trackingDb(rows);
