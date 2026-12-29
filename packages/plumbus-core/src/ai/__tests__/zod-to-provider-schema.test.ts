@@ -2127,6 +2127,143 @@ describe('zodToProviderJsonSchema', () => {
           expect((resDetach.schema.properties as Record<string, { type?: string }>).c?.type).toBe(
             'boolean',
           );
+
+          // 18e. Scalar trailing sibling after scalar-only collection (root & nested) on warm call (Opus R20 #1)
+          for (const nested of [false, true]) {
+            let armed = false;
+            const stableOk = z.string();
+            const scalarM: z.ZodTypeAny[] = [z.string(), z.number()];
+            const innerShape: Record<string, z.ZodTypeAny> = {};
+            innerShape.a = z.late.object(() => {
+              if (armed) {
+                scalarM[0] = z.late.object(() => {
+                  innerShape.c = z.boolean();
+                  return { n: z.number() };
+                });
+              }
+              return { ok: stableOk };
+            });
+            innerShape.u = makeCol(scalarM);
+            innerShape.c = z.string();
+            const targetSchema = nested
+              ? z.object({ box: z.object(innerShape), tail: z.object({ t: z.string() }) })
+              : z.object(innerShape);
+            zodToProviderJsonSchema(targetSchema, { keepConstraints });
+            armed = true;
+            const r = zodToProviderJsonSchema(targetSchema, { keepConstraints });
+            const props = nested
+              ? ((
+                  r.schema.properties as Record<
+                    string,
+                    { properties?: Record<string, { type?: string }> }
+                  >
+                ).box?.properties ?? {})
+              : (r.schema.properties as Record<string, { type?: string }>);
+            expect(props.c?.type).toBe('boolean');
+          }
+
+          // 18f. Hybrid views never mutate `col._def`: z.lazy() sees live array, frozen `_def`
+          //      keeps `required` without invoking accessor, shared backing arrays stay distinct,
+          //      and later `.push()` does not leak into completed collections (Astra R20 #1-#4).
+          {
+            // #1: z.lazy() sees live mutated slot 0
+            const lazyMembers: z.ZodTypeAny[] = [z.string(), z.number()];
+            const colLazy = makeCol(lazyMembers);
+            const sLazy = z.object({
+              u: colLazy,
+              mut: z.late.object(() => {
+                lazyMembers[0] = z.boolean();
+                return { ok: z.string() };
+              }),
+              after: z.lazy(() =>
+                kind === 'union'
+                  ? (colLazy as z.ZodUnion<[z.ZodTypeAny, z.ZodTypeAny]>).options[0]
+                  : (colLazy as z.ZodTuple<[z.ZodTypeAny, ...z.ZodTypeAny[]]>).items[0],
+              ),
+            });
+            const resLazy = zodToProviderJsonSchema(sLazy, { keepConstraints });
+            expect(
+              (resLazy.schema.properties as Record<string, { type?: string }>).after?.type,
+            ).toBe('boolean');
+
+            // #2: Two distinct collections sharing one backing array stay independent on warm call
+            let mutateShared = false;
+            const sharedBacking: z.ZodTypeAny[] = [z.string().min(1), z.number()];
+            const stableM = z.string();
+            const sShared = z.object({
+              first: makeCol(sharedBacking),
+              mid: z.late.object(() => {
+                if (mutateShared) sharedBacking[0] = z.boolean();
+                return { m: stableM };
+              }),
+              second: makeCol(sharedBacking),
+            });
+            zodToProviderJsonSchema(sShared, { keepConstraints });
+            mutateShared = true;
+            const resShared = zodToProviderJsonSchema(sShared, { keepConstraints });
+            expect(resShared.schema).toEqual(
+              zodToProviderJsonSchema(
+                z.object({
+                  first: makeCol([z.string().min(1), z.number()]),
+                  mid: z.object({ m: z.string() }),
+                  second: makeCol([z.boolean(), z.number()]),
+                }),
+                { keepConstraints },
+              ).schema,
+            );
+
+            // #3: Frozen collection `_def` still skips throwing accessor and keeps field required
+            let frozenGetterCalls = 0;
+            const frozenMembers: z.ZodTypeAny[] = [z.string()];
+            frozenMembers.push(
+              z.late.object(() => {
+                Object.defineProperty(frozenMembers, 0, {
+                  configurable: true,
+                  enumerable: true,
+                  get() {
+                    frozenGetterCalls += 1;
+                    throw new Error('frozen def visited accessor must not run');
+                  },
+                });
+                return { x: z.string() };
+              }),
+            );
+            const frozenCol = makeCol(frozenMembers);
+            Object.freeze(frozenCol._def);
+            const resFrozen = zodToProviderJsonSchema(z.object({ v: frozenCol }), {
+              keepConstraints,
+            });
+            expect(frozenGetterCalls).toBe(0);
+            expect((resFrozen.schema.required as string[]) ?? []).toContain('v');
+
+            // #4: Later sibling `.push()` does not leak into already-completed collection
+            for (const phase of ['cold', 'warm'] as const) {
+              let doPush = phase === 'cold';
+              const pushMembers: z.ZodTypeAny[] = [z.string().min(1), z.number()];
+              const stablePush = z.string();
+              const sPush = z.object({
+                u: makeCol(pushMembers),
+                later: z.late.object(() => {
+                  if (doPush) pushMembers.push(z.boolean());
+                  return { ok: stablePush };
+                }),
+              });
+              if (phase === 'warm') {
+                zodToProviderJsonSchema(sPush, { keepConstraints });
+                doPush = true;
+              }
+              const resPush = zodToProviderJsonSchema(sPush, { keepConstraints });
+              expect(resPush.schema).toEqual(
+                zodToProviderJsonSchema(
+                  z.object({
+                    u: makeCol([z.string().min(1), z.number()]),
+                    later: z.object({ ok: z.string() }),
+                  }),
+                  { keepConstraints },
+                ).schema,
+              );
+            }
+          }
         }
       }
     }
