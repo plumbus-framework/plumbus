@@ -212,7 +212,7 @@ export async function executeCapability<TInput extends z.ZodTypeAny, TOutput ext
   const canonicalName = getCanonicalCapabilityName(capability);
 
   // runIdempotent already validated before claiming the key. When the parsed value
-  // cannot be detached, wait until transaction setup finishes to parse the raw input again.
+  // cannot be detached, checked.verify re-checks its payload hash right before the handler runs.
   let checked = consumeInputValidation(options, capability);
   if (checked === undefined) {
     const result = capability.input.safeParse(rawInput);

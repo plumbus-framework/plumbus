@@ -183,7 +183,11 @@ function hasOnlyStandardOwnProps(obj: object, expectedNames?: readonly string[])
   return true;
 }
 
-type TypedArrayCtor = new (view: ArrayBufferView) => ArrayBufferView;
+type TypedArrayCtor = new (
+  buffer: ArrayBuffer,
+  byteOffset?: number,
+  length?: number,
+) => ArrayBufferView;
 
 const STANDARD_TYPED_ARRAY_CTORS = new Map<object, TypedArrayCtor>([
   [Uint8Array.prototype, Uint8Array as unknown as TypedArrayCtor],
@@ -198,70 +202,144 @@ const STANDARD_TYPED_ARRAY_CTORS = new Map<object, TypedArrayCtor>([
   [BigInt64Array.prototype, BigInt64Array as unknown as TypedArrayCtor],
   [BigUint64Array.prototype, BigUint64Array as unknown as TypedArrayCtor],
 ]);
+if (typeof globalThis.Float16Array === 'function') {
+  STANDARD_TYPED_ARRAY_CTORS.set(
+    globalThis.Float16Array.prototype,
+    globalThis.Float16Array as unknown as TypedArrayCtor,
+  );
+}
+
+const NO_TOJSON_KEY = Symbol('no-tojson-key');
 
 /**
- * Wrap a non-detachable object graph in a lightweight read-once Proxy for synchronous
+ * Wrap a non-detachable object graph in a lightweight read-once view for synchronous
  * hashing so computing both the primary hash and legacy fallback hash observes the
- * exact same single read of every accessor property and `toJSON()` hook.
+ * exact same single read of every accessor property and `toJSON()` hook, including
+ * inside frozen objects/arrays, class instances, Maps, and Sets.
  */
 function createSingleReadHashView<T>(root: T): T {
   const proxyCache = new WeakMap<object, object>();
   const propCache = new WeakMap<object, Map<PropertyKey, unknown>>();
-  const toJsonCache = new WeakMap<object, Map<string, unknown>>();
+  const hasCache = new WeakMap<object, Map<PropertyKey, boolean>>();
+  const descCache = new WeakMap<object, Map<PropertyKey, PropertyDescriptor | undefined>>();
+  const ownKeysCache = new WeakMap<object, (string | symbol)[]>();
+  const toJsonCache = new WeakMap<object, Map<string | symbol, unknown>>();
 
-  const isWrappable = (v: unknown): v is object => {
-    if (v === null || typeof v !== 'object') return false;
-    if (
-      nodeTypes.isDate(v) ||
-      nodeTypes.isRegExp(v) ||
-      nodeTypes.isMap(v) ||
-      nodeTypes.isSet(v) ||
-      nodeTypes.isArrayBuffer(v) ||
-      nodeTypes.isSharedArrayBuffer(v) ||
-      ArrayBuffer.isView(v) ||
-      nodeTypes.isBoxedPrimitive(v) ||
-      nodeTypes.isPromise(v) ||
-      nodeTypes.isWeakMap(v) ||
-      nodeTypes.isWeakSet(v) ||
-      nodeTypes.isNativeError(v) ||
-      v instanceof URL
-    ) {
-      return false;
-    }
-    return true;
-  };
+  const isLeafUnwrapped = (v: object): boolean =>
+    nodeTypes.isDate(v) ||
+    nodeTypes.isRegExp(v) ||
+    nodeTypes.isArrayBuffer(v) ||
+    nodeTypes.isSharedArrayBuffer(v) ||
+    ArrayBuffer.isView(v) ||
+    nodeTypes.isBoxedPrimitive(v) ||
+    nodeTypes.isPromise(v) ||
+    nodeTypes.isWeakMap(v) ||
+    nodeTypes.isWeakSet(v) ||
+    nodeTypes.isNativeError(v) ||
+    v instanceof URL;
 
   const wrap = <V>(val: V): V => {
-    if (!isWrappable(val)) return val;
-    const existing = proxyCache.get(val);
+    if (val === null || typeof val !== 'object') return val;
+    const obj = val as object;
+    const existing = proxyCache.get(obj);
     if (existing !== undefined) return existing as V;
-    let cachedProps = propCache.get(val);
-    if (!cachedProps) {
-      cachedProps = new Map();
-      propCache.set(val, cachedProps);
+    if (isLeafUnwrapped(obj)) return val;
+
+    const proto = Object.getPrototypeOf(obj);
+    if (nodeTypes.isMap(obj)) {
+      const copy = new Map<unknown, unknown>();
+      proxyCache.set(obj, copy);
+      for (const [k, v] of (obj as Map<unknown, unknown>).entries()) {
+        copy.set(wrap(k), wrap(v));
+      }
+      return copy as unknown as V;
     }
-    const proxy: object = new Proxy(val, {
-      get(target, prop, receiver) {
+    if (nodeTypes.isSet(obj)) {
+      const copy = new Set<unknown>();
+      proxyCache.set(obj, copy);
+      for (const item of obj as Set<unknown>) {
+        copy.add(wrap(item));
+      }
+      return copy as unknown as V;
+    }
+
+    const isArray = Array.isArray(obj);
+    const isPlain = proto === Object.prototype || proto === null || isArray;
+    // Use an unfrozen shadow target so wrapping frozen/non-configurable objects
+    // (such as Zod `.readonly()` outputs or `Object.freeze()` graphs) never trips
+    // JavaScript Proxy invariants when returning wrapped child views.
+    const shadow: object = isArray ? [] : Object.create(proto);
+    const cachedProps = new Map<PropertyKey, unknown>();
+    const cachedHas = new Map<PropertyKey, boolean>();
+    const cachedDescs = new Map<PropertyKey, PropertyDescriptor | undefined>();
+    propCache.set(obj, cachedProps);
+    hasCache.set(obj, cachedHas);
+    descCache.set(obj, cachedDescs);
+
+    const getCachedDesc = (prop: PropertyKey): PropertyDescriptor | undefined => {
+      if (cachedDescs.has(prop)) return cachedDescs.get(prop);
+      const desc = Reflect.getOwnPropertyDescriptor(obj, prop);
+      cachedDescs.set(prop, desc);
+      return desc;
+    };
+
+    const proxy: object = new Proxy(shadow, {
+      getPrototypeOf() {
+        return Reflect.getPrototypeOf(obj);
+      },
+      ownKeys() {
+        let keys = ownKeysCache.get(obj);
+        if (!keys) {
+          keys = Reflect.ownKeys(obj);
+          ownKeysCache.set(obj, keys);
+        }
+        return keys;
+      },
+      has(_target, prop) {
+        if (cachedHas.has(prop)) return cachedHas.get(prop) as boolean;
+        const result = Reflect.has(obj, prop);
+        cachedHas.set(prop, result);
+        return result;
+      },
+      getOwnPropertyDescriptor(target, prop) {
+        const desc = getCachedDesc(prop);
+        if (!desc) return undefined;
+        if (isArray && prop === 'length') {
+          const len = (obj as unknown[]).length;
+          (target as unknown[]).length = len;
+          return { value: len, writable: true, enumerable: false, configurable: false };
+        }
+        return {
+          enumerable: desc.enumerable,
+          configurable: true,
+          writable: true,
+          value: undefined,
+        };
+      },
+      get(_target, prop, receiver) {
         if (cachedProps.has(prop)) {
           return cachedProps.get(prop);
         }
-        // Read with `target` as receiver when reading private-field-backed class getters,
-        // or `receiver` for plain objects so nested `this.x` reads stay memoized.
-        const proto = Object.getPrototypeOf(target);
-        const isPlain = proto === Object.prototype || proto === null || Array.isArray(target);
-        const raw = Reflect.get(target, prop, isPlain ? receiver : target);
+        if (isArray && prop === 'length') {
+          const len = (obj as unknown[]).length;
+          cachedProps.set(prop, len);
+          return len;
+        }
+        // Read with `obj` as receiver for class instances so private-field getters work,
+        // or `receiver` for plain objects/arrays so nested `this.x` reads stay memoized.
+        const raw = Reflect.get(obj, prop, isPlain ? receiver : obj);
         if (prop === 'toJSON' && typeof raw === 'function') {
-          let perKey = toJsonCache.get(target);
+          let perKey = toJsonCache.get(obj);
           if (!perKey) {
             perKey = new Map();
-            toJsonCache.set(target, perKey);
+            toJsonCache.set(obj, perKey);
           }
-          const memoToJson = (key = ''): unknown => {
-            const k = String(key);
-            if (perKey.has(k)) return perKey.get(k);
-            const converted = Reflect.apply(raw, isPlain ? receiver : target, [key]);
+          const memoToJson = (...args: unknown[]): unknown => {
+            const cacheKey: string | symbol = args.length === 0 ? NO_TOJSON_KEY : String(args[0]);
+            if (perKey.has(cacheKey)) return perKey.get(cacheKey);
+            const converted = Reflect.apply(raw, isPlain ? receiver : obj, args);
             const wrapped = wrap(converted);
-            perKey.set(k, wrapped);
+            perKey.set(cacheKey, wrapped);
             return wrapped;
           };
           cachedProps.set(prop, memoToJson);
@@ -272,7 +350,7 @@ function createSingleReadHashView<T>(root: T): T {
         return wrapped;
       },
     });
-    proxyCache.set(val, proxy);
+    proxyCache.set(obj, proxy);
     return proxy as V;
   };
 
@@ -282,9 +360,17 @@ function createSingleReadHashView<T>(root: T): T {
 function isolateValidatedValue(
   value: unknown,
   seen: Map<object, unknown>,
+  clonedBuffers: Map<ArrayBuffer, ArrayBuffer>,
   ancestors: Set<object>,
   depth: number,
 ): IsolateResult {
+  const cloneArrayBuffer = (buf: ArrayBuffer): ArrayBuffer => {
+    const existing = clonedBuffers.get(buf);
+    if (existing !== undefined) return existing;
+    const copy = buf.slice(0);
+    clonedBuffers.set(buf, copy);
+    return copy;
+  };
   if (value === null) return { ok: true, value: null };
   const t = typeof value;
   if (
@@ -341,10 +427,11 @@ function isolateValidatedValue(
       return { ok: false };
     }
     if (Object.getOwnPropertySymbols(obj).length > 0) return { ok: false };
-    if (obj.byteLength <= 1024 && Object.getOwnPropertyNames(obj).length !== obj.length) {
+    if (Object.getOwnPropertyNames(obj).length !== obj.length) {
       return { ok: false };
     }
-    const copy = Buffer.from(obj);
+    const clonedBuf = cloneArrayBuffer(obj.buffer as ArrayBuffer);
+    const copy = Buffer.from(clonedBuf, obj.byteOffset, obj.byteLength);
     seen.set(obj, copy);
     return { ok: true, value: copy };
   }
@@ -353,8 +440,8 @@ function isolateValidatedValue(
       return { ok: false };
     }
     if (!hasOnlyStandardOwnProps(obj)) return { ok: false };
-    const sliced = obj.buffer.slice(obj.byteOffset, obj.byteOffset + obj.byteLength);
-    const copy = new DataView(sliced);
+    const clonedBuf = cloneArrayBuffer(obj.buffer as ArrayBuffer);
+    const copy = new DataView(clonedBuf, obj.byteOffset, obj.byteLength);
     const result = Object.isFrozen(obj) ? Object.freeze(copy) : copy;
     seen.set(obj, result);
     return { ok: true, value: result };
@@ -367,16 +454,17 @@ function isolateValidatedValue(
     if (!TypedCtor) return { ok: false };
     if (Object.getOwnPropertySymbols(obj).length > 0) return { ok: false };
     const typed = obj as Uint8Array;
-    if (typed.length <= 1024 && Object.getOwnPropertyNames(obj).length !== typed.length) {
+    if (Object.getOwnPropertyNames(obj).length !== typed.length) {
       return { ok: false };
     }
-    const copy = new TypedCtor(typed);
+    const clonedBuf = cloneArrayBuffer(typed.buffer as ArrayBuffer);
+    const copy = new TypedCtor(clonedBuf, typed.byteOffset, typed.length);
     seen.set(obj, copy);
     return { ok: true, value: copy };
   }
   if (proto === ArrayBuffer.prototype && obj instanceof ArrayBuffer) {
     if (!hasOnlyStandardOwnProps(obj)) return { ok: false };
-    const copy = obj.slice(0);
+    const copy = cloneArrayBuffer(obj);
     const result = Object.isFrozen(obj) ? Object.freeze(copy) : copy;
     seen.set(obj, result);
     return { ok: true, value: result };
@@ -407,7 +495,7 @@ function isolateValidatedValue(
         if (!desc || desc.get !== undefined || desc.set !== undefined) {
           return { ok: false };
         }
-        const item = isolateValidatedValue(desc.value, seen, ancestors, depth + 1);
+        const item = isolateValidatedValue(desc.value, seen, clonedBuffers, ancestors, depth + 1);
         if (!item.ok) return item;
         copy[idx] = item.value;
       }
@@ -418,9 +506,9 @@ function isolateValidatedValue(
       const copy = new Map<unknown, unknown>();
       seen.set(obj, copy);
       for (const [k, v] of obj) {
-        const ik = isolateValidatedValue(k, seen, ancestors, depth + 1);
+        const ik = isolateValidatedValue(k, seen, clonedBuffers, ancestors, depth + 1);
         if (!ik.ok) return ik;
-        const iv = isolateValidatedValue(v, seen, ancestors, depth + 1);
+        const iv = isolateValidatedValue(v, seen, clonedBuffers, ancestors, depth + 1);
         if (!iv.ok) return iv;
         copy.set(ik.value, iv.value);
       }
@@ -431,7 +519,7 @@ function isolateValidatedValue(
       const copy = new Set<unknown>();
       seen.set(obj, copy);
       for (const item of obj) {
-        const ii = isolateValidatedValue(item, seen, ancestors, depth + 1);
+        const ii = isolateValidatedValue(item, seen, clonedBuffers, ancestors, depth + 1);
         if (!ii.ok) return ii;
         copy.add(ii.value);
       }
@@ -457,7 +545,7 @@ function isolateValidatedValue(
       if (!desc || desc.get !== undefined || desc.set !== undefined) {
         return { ok: false };
       }
-      const iv = isolateValidatedValue(desc.value, seen, ancestors, depth + 1);
+      const iv = isolateValidatedValue(desc.value, seen, clonedBuffers, ancestors, depth + 1);
       if (!iv.ok) return iv;
       setOwnDataProperty(copy, key, iv.value);
     }
@@ -470,15 +558,16 @@ function isolateValidatedValue(
 /**
  * Snapshot a validated input into a detached copy so in-process caller mutations of
  * reference-preserving schemas (such as `z.custom` or `z.any().refine`) across an async
- * `store.claim()` cannot alter the payload between hashing and handler execution.
- * Requires exact built-in prototypes, preserves shared object references, and rejects
- * non-enumerable/symbol/accessor properties, subclasses, binary views (including Buffers), cycles,
- * and excessive nesting depth (`{ ok: false }`). Those values require fresh validation
- * and hash verification immediately before invoking the handler.
+ * `store.claim()` or handler await cannot alter the payload between hashing and handler execution.
+ * Requires exact built-in prototypes, preserves shared object and backing `ArrayBuffer`
+ * references as well as view offsets, and rejects non-enumerable/symbol/accessor/custom
+ * properties, subclasses, `SharedArrayBuffer`, cycles, and excessive nesting depth
+ * (`{ ok: false }`). Non-detachable values run a single-pass hash verification immediately
+ * before invoking the handler.
  */
 function tryIsolateValidatedInput(value: unknown): IsolateResult {
   try {
-    return isolateValidatedValue(value, new Map(), new Set(), 0);
+    return isolateValidatedValue(value, new Map(), new Map(), new Set(), 0);
   } catch {
     return { ok: false };
   }
@@ -837,7 +926,7 @@ export async function runIdempotent<T>(
   };
 
   // Preserve the payload conflict for mutations during claim. Transaction setup can
-  // yield again, so the executor also verifies the freshly parsed handler input.
+  // yield again, so the executor also re-verifies the handler input right before invocation.
   if (!isolated.ok) {
     try {
       verify(parsed.data);

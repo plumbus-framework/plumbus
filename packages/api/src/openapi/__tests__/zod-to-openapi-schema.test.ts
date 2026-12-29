@@ -269,5 +269,37 @@ describe('zodToOpenApiSchema', () => {
     const lazyProps = convertedWithLazy.properties as Record<string, Record<string, unknown>>;
     expect(lazyProps.a).toEqual(lazyProps.b);
     expect(lazyProps.a?.type).toBe('string');
+
+    // Wrapped z.lazy() (e.g. .nullable(), .readonly(), nested z.lazy()) runs once and keeps required metadata consistent.
+    let wrappedLazyCalls = 0;
+    const altLazy = z.lazy(() => {
+      wrappedLazyCalls += 1;
+      return wrappedLazyCalls % 2 === 1 ? z.string().optional() : z.number();
+    });
+    const withWrappedLazy = z.object({
+      a: altLazy.nullable(),
+      b: altLazy.nullable(),
+    });
+    const convertedWrapped = zodToOpenApiSchema(withWrappedLazy);
+    expect(wrappedLazyCalls).toBe(1);
+    expect(convertedWrapped.required).toBeUndefined();
+
+    // Accessor-backed shape property is read once per conversion, and inherited enumerable fields are preserved.
+    let accessorReads = 0;
+    const shapeProto = { inherited: z.boolean() };
+    const accessorShape = Object.create(shapeProto) as Record<string, z.ZodTypeAny>;
+    Object.defineProperty(accessorShape, 'dyn', {
+      enumerable: true,
+      get() {
+        accessorReads += 1;
+        return z.string();
+      },
+    });
+    const accessorSchema = z.late.object(() => accessorShape);
+    const convertedAccessor = zodToOpenApiSchema(accessorSchema);
+    expect(accessorReads).toBe(1);
+    expect(Object.keys((convertedAccessor.properties ?? {}) as object)).toEqual(
+      expect.arrayContaining(['dyn', 'inherited']),
+    );
   });
 });

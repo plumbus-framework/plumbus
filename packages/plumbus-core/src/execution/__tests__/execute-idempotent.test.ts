@@ -1502,6 +1502,188 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     // Must conflict (primary and fallback both hashed { n: 1 }), NEVER replay { tag: 'wrong-v1-record-for-2' }.
     expect(legacyRes.success === false && legacyRes.error.code).toBe('idempotency_conflict');
     expect(reads).toBe(1);
+
+    // 6. Frozen non-detachable inputs (.readonly() objects/arrays, self-freezing classes),
+    //    toJSON(key) distinguishing undefined vs '', Map/Set legacy fallback, custom props on
+    //    large Buffers (> 1024 bytes), and shared backing ArrayBuffer / view offsets all work.
+    class FrozenBox {
+      readonly items: number[];
+      constructor(n: number) {
+        this.items = Object.freeze([n]) as number[];
+        Object.freeze(this);
+      }
+    }
+    const frozenObjCap = defineCapability({
+      name: 'frozenObj',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'required', ttl: '1h' },
+      input: z.object({ box: z.number().transform((n) => new FrozenBox(n)) }).readonly(),
+      output: z.object({ val: z.number() }),
+      effects,
+      handler: async (_ctx, input) => ({ val: input.box.items[0] ?? 0 }),
+    });
+    const frozenArrCap = defineCapability({
+      name: 'frozenArr',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'required', ttl: '1h' },
+      input: z.array(z.number().transform((n) => new FrozenBox(n))).readonly(),
+      output: z.object({ val: z.number() }),
+      effects,
+      handler: async (_ctx, input) => ({ val: input[0]?.items[0] ?? 0 }),
+    });
+    const r5Store = createInMemoryIdempotencyStore();
+    const froObj1 = await executeIdempotent(
+      frozenObjCap,
+      ctxFor(),
+      { box: 7 },
+      {
+        key: 'fro-obj',
+        store: r5Store,
+      },
+    );
+    expect(froObj1).toMatchObject({ success: true, replayed: false, data: { val: 7 } });
+    const froObj2 = await executeIdempotent(
+      frozenObjCap,
+      ctxFor(),
+      { box: 7 },
+      {
+        key: 'fro-obj',
+        store: r5Store,
+      },
+    );
+    expect(froObj2).toMatchObject({ success: true, replayed: true, data: { val: 7 } });
+
+    const froArr1 = await executeIdempotent(frozenArrCap, ctxFor(), [9], {
+      key: 'fro-arr',
+      store: r5Store,
+    });
+    expect(froArr1).toMatchObject({ success: true, replayed: false, data: { val: 9 } });
+
+    // Class whose toJSON(key) distinguishes undefined (0 args) from '' must not false-409
+    class KeySensitive {
+      constructor(private readonly n: number) {}
+      toJSON(key?: string) {
+        return key === undefined ? `undef:${this.n}` : `key:${key}:${this.n}`;
+      }
+    }
+    const keySensCap = defineCapability({
+      name: 'keySens',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'required', ttl: '1h' },
+      input: z.instanceof(KeySensitive),
+      output: z.object({ ok: z.boolean() }),
+      effects,
+      handler: async () => ({ ok: true }),
+    });
+    const ksRes = await executeIdempotent(keySensCap, ctxFor(), new KeySensitive(42), {
+      key: 'key-sens',
+      store: r5Store,
+    });
+    expect(ksRes).toMatchObject({ success: true, replayed: false, data: { ok: true } });
+
+    // Map/Set wrapping flipping getters must also read once across primary + legacy v1 fallback
+    const mapSeedKey = buildIdempotencyStoreKey(
+      'billing.getterLegacy',
+      { tenantId: ctx.auth.tenantId ?? null, userId: ctx.auth.userId ?? null },
+      'map-legacy-key',
+    );
+    const mapV1Of2 = legacyIdempotencyPayloadHash(new Map([['a', { n: 2 }]]));
+    const mapClaim = await legacyStore.claim(
+      mapSeedKey,
+      mapV1Of2,
+      { tenantId: ctx.auth.tenantId ?? null, userId: ctx.auth.userId ?? null },
+      { leaseMs: 30_000 },
+    );
+    if (mapClaim.status === 'new') {
+      await legacyStore.complete(
+        mapSeedKey,
+        { success: true, data: { tag: 'wrong-map-v1' } },
+        { claimToken: mapClaim.claimToken, ttlMs: 60_000 },
+      );
+    }
+    let mapReads = 0;
+    const mapFlip = new Map([
+      [
+        'a',
+        {
+          get n() {
+            mapReads += 1;
+            return mapReads === 1 ? 1 : 2;
+          },
+        },
+      ],
+    ]);
+    const mapRes = await executeIdempotent(getterLegacyCap, ctx, mapFlip, {
+      key: 'map-legacy-key',
+      store: legacyStore,
+    });
+    expect(mapRes.success === false && mapRes.error.code).toBe('idempotency_conflict');
+    expect(mapReads).toBe(1);
+
+    // Buffers > 1024 bytes preserve custom own properties, and sibling views preserve backing buffer + byteOffset
+    const customBufCap = defineCapability({
+      name: 'customBuf',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'required', ttl: '1h' },
+      input: z.instanceof(Buffer),
+      output: z.object({ fileName: z.string().optional(), len: z.number() }),
+      effects,
+      handler: async (_ctx, input) => ({
+        fileName: (input as Buffer & { fileName?: string }).fileName,
+        len: input.length,
+      }),
+    });
+    const bigTaggedBuf = Object.assign(Buffer.alloc(2048, 0x2a), { fileName: 'report.pdf' });
+    const bigTaggedRes = await executeIdempotent(customBufCap, ctxFor(), bigTaggedBuf, {
+      key: 'big-tagged-buf',
+      store: r5Store,
+    });
+    expect(bigTaggedRes).toMatchObject({
+      success: true,
+      replayed: false,
+      data: { fileName: 'report.pdf', len: 2048 },
+    });
+
+    const sharedViewsCap = defineCapability({
+      name: 'sharedViews',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'required', ttl: '1h' },
+      input: z.object({ a: z.instanceof(Uint8Array), b: z.instanceof(Uint8Array) }),
+      output: z.object({ sameBacking: z.boolean(), offsetA: z.number(), offsetB: z.number() }),
+      effects,
+      handler: async (_ctx, input) => ({
+        sameBacking: input.a.buffer === input.b.buffer,
+        offsetA: input.a.byteOffset,
+        offsetB: input.b.byteOffset,
+      }),
+    });
+    const backing = new ArrayBuffer(16);
+    const vA = new Uint8Array(backing, 4, 4);
+    const vB = new Uint8Array(backing, 8, 4);
+    const viewsRes = await executeIdempotent(
+      sharedViewsCap,
+      ctxFor(),
+      { a: vA, b: vB },
+      {
+        key: 'shared-views',
+        store: r5Store,
+      },
+    );
+    expect(viewsRes).toMatchObject({
+      success: true,
+      replayed: false,
+      data: { sameBacking: true, offsetA: 4, offsetB: 8 },
+    });
   });
 
   it('handles deeply nested inputs (depth 3,000 and 8,000) without RangeError for allowed, denied, and anonymous callers', async () => {
