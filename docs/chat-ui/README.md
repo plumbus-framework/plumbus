@@ -104,7 +104,7 @@ By default the panel POSTs to `/chat/help/turn` with `credentials: 'include'` (c
 | `applyChatEvents` | helper | Pure single-pass batch reducer: `(state, readonly ChatEvent[]) → state`. Coalesces consecutive `message.delta` tokens and clones arrays at most once per batch. |
 | `buildTurnRequestBody` | helper | Pure: builds the POST body, including capped `clientHistory` for `persistence: 'client'`. |
 | `pushUserMessage`, `initialChatUiState` | helpers | Building blocks for custom hooks. |
-| `readChatStream` | helper | `(Response) → AsyncIterable<ChatEvent>` SSE parser. Use directly if you're writing a non-React client. |
+| `readChatStream` | helper | `(Response, options?) → AsyncIterable<ChatEvent>` incremental SSE parser. Scans arriving chunks for `\n\n` frame boundaries without rescanning buffered text, enforces `maxBufferChars` (default 1 MiB) before materializing frames, drops any unterminated trailing frame at EOF, and cancels/releases the reader on error or completion. Use directly if you're writing a non-React client. |
 | `ChatUiState`, `ChatUiMessage`, `ChatUiNotice`, `ChatUiPendingConfirmation`, `ChatUiStatus`, `TurnRequestBody`, `BuildTurnBodyArgs` | types | The hook's shapes. |
 
 ## The `ChatEvent` vocabulary
