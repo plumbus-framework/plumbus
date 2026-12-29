@@ -1109,7 +1109,17 @@ describe('registerCapabilityConsumers — abandonment at worker shutdown', () =>
           sets.push(values);
           return {
             where: vi.fn().mockReturnValue({
-              returning: vi.fn().mockImplementation(async () => [{ ...currentRow, ...values }]),
+              returning: vi.fn().mockImplementation(async () => {
+                // Honor the SQL capability fence so mismatched rows are not claimed
+                if (
+                  values.status === JobExecutionStatus.Running &&
+                  (currentRow.capabilityDomain !== 'ops' ||
+                    currentRow.capabilityName !== 'restrictedSync')
+                ) {
+                  return [];
+                }
+                return [{ ...currentRow, ...values }];
+              }),
             }),
           };
         }),

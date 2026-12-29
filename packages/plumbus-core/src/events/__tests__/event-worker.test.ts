@@ -579,4 +579,33 @@ describe('EventWorker — abandonment at worker shutdown', () => {
       );
     }
   });
+
+  it('captures validated consumerConcurrency at construction so post-construction config mutations cannot drop deliveries', async () => {
+    const consumers = new ConsumerRegistry();
+    const ran: string[] = [];
+    for (const id of ['c-mut-1', 'c-mut-2']) {
+      consumers.register({
+        id,
+        eventTypes: ['order.created'],
+        handler: async () => {
+          ran.push(id);
+        },
+      });
+    }
+    const config = {
+      db: mockDb(),
+      queue: createInMemoryQueue(),
+      consumers,
+      idempotency: {
+        isProcessed: vi.fn().mockResolvedValue(false),
+        markProcessed: vi.fn().mockResolvedValue(undefined),
+      },
+      consumerConcurrency: 2,
+    };
+    const worker = createEventWorker(config);
+    // Mutate the config object after construction — must NOT bypass validation or drop consumers
+    config.consumerConcurrency = 0;
+    await worker.deliver(makeEnvelope({ id: 'evt-mut-1' }));
+    expect(ran.sort()).toEqual(['c-mut-1', 'c-mut-2']);
+  });
 });

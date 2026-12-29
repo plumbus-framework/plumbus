@@ -323,6 +323,35 @@ describe('createJobService claim fencing', () => {
       ]),
     );
     expect(calls[0]?.where.params).not.toContain(JobExecutionStatus.Completed);
+
+    // When expectedCapability is supplied, markDeadLettered also fences by domain and name
+    calls.length = 0;
+    await createJobService(db).markDeadLettered(
+      jobId,
+      { code: 'delivery_exhausted', message: 'exhausted' },
+      { domain: 'ops', name: 'restrictedSync' },
+    );
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.where.sql).toContain('"capability_domain" =');
+    expect(calls[0]?.where.sql).toContain('"capability_name" =');
+    expect(calls[0]?.where.params).toEqual(
+      expect.arrayContaining([jobId, 'ops', 'restrictedSync']),
+    );
+  });
+
+  it('reclaimStaleRunning fences stale reclaims by expectedCapability', async () => {
+    const jobId = '00000000-0000-4000-8000-000000000089';
+    const { db, calls } = recordingDb(0);
+    await createJobService(db).reclaimStaleRunning(jobId, 30_000, new Date(), {
+      domain: 'ops',
+      name: 'restrictedSync',
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.where.sql).toContain('"capability_domain" =');
+    expect(calls[0]?.where.sql).toContain('"capability_name" =');
+    expect(calls[0]?.where.params).toEqual(
+      expect.arrayContaining([jobId, JobExecutionStatus.Running, 'ops', 'restrictedSync']),
+    );
   });
 
   it('claimForExecution fences claim and stale reclaim by expectedCapability and returns Mismatch without modifying unrelated jobs', async () => {

@@ -90,6 +90,7 @@ export function createEventWorker(config: WorkerConfig) {
   ) {
     throw new DataValidationError('EventWorker consumerConcurrency must be a positive integer');
   }
+  const consumerConcurrency = config.consumerConcurrency ?? 1;
   const defaults = resolveRetryPolicy(config.retry, {
     maxAttempts: defaultMaxRetries,
     backoff: 'exponential',
@@ -353,10 +354,19 @@ export function createEventWorker(config: WorkerConfig) {
               UUID_PATTERN.test(payload.jobExecutionId)
             ) {
               const jobs = createJobService(db);
-              await jobs.markDeadLettered(payload.jobExecutionId, {
-                code: 'delivery_exhausted',
-                message: lastError ?? 'Job delivery exhausted retries',
-              });
+              const jobIdParts = consumer.id.split(':');
+              const expectedCapability =
+                jobIdParts.length === 3 && jobIdParts[1] && jobIdParts[2]
+                  ? { domain: jobIdParts[1], name: jobIdParts[2] }
+                  : undefined;
+              await jobs.markDeadLettered(
+                payload.jobExecutionId,
+                {
+                  code: 'delivery_exhausted',
+                  message: lastError ?? 'Job delivery exhausted retries',
+                },
+                expectedCapability,
+              );
             }
           }
         }
@@ -373,7 +383,6 @@ export function createEventWorker(config: WorkerConfig) {
     // simultaneously (each transactional handler holds one pool connection while
     // outer audit/emit writes borrow a second). Callers may opt into bounded
     // fan-out via `consumerConcurrency > 1`.
-    const consumerConcurrency = config.consumerConcurrency ?? 1;
     const rejections: unknown[] = [];
     if (consumerConcurrency === 1 || matched.length === 1) {
       for (const consumer of matched) {

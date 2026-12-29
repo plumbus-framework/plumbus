@@ -1,3 +1,4 @@
+import { PgDialect } from 'drizzle-orm/pg-core';
 import { describe, expect, it, vi } from 'vitest';
 import { JobExecutionStatus } from '../../jobs/schema.js';
 import { ConsumerRegistry } from '../consumer-registry.js';
@@ -64,6 +65,17 @@ describe('createEventWorker job dead-letter', () => {
     expect(db.update).toHaveBeenCalled();
     const setCall = db.update.mock.results[0]?.value.set.mock.calls[0]?.[0];
     expect(setCall?.status).toBe(JobExecutionStatus.DeadLettered);
+
+    // Terminal markDeadLettered update must fence by expected capability (ops.sync)
+    // so a transient lookup failure on the final attempt cannot dead-letter an unrelated job UUID.
+    const whereExpr =
+      db.update.mock.results[0]?.value.set.mock.results[0]?.value.where.mock.calls[0]?.[0];
+    const query = new PgDialect().sqlToQuery(whereExpr);
+    expect(query.sql).toContain('"capability_domain" =');
+    expect(query.sql).toContain('"capability_name" =');
+    expect(query.params).toEqual(
+      expect.arrayContaining(['00000000-0000-4000-8000-000000000099', 'ops', 'sync']),
+    );
   });
 
   it('skips markDeadLettered for non-UUID jobExecutionId and stores non-null {} for null dead-letter payload', async () => {

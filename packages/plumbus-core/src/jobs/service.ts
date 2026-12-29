@@ -368,7 +368,25 @@ export function createJobService(db: PostgresJsDatabase) {
       await this.recordFailed(id, error, fence);
     },
 
-    async markDeadLettered(id: string, error: { code: string; message: string }): Promise<void> {
+    async markDeadLettered(
+      id: string,
+      error: { code: string; message: string },
+      expectedCapability?: { domain: string; name: string },
+    ): Promise<void> {
+      const predicates = [
+        eq(jobExecutionsTable.id, id),
+        inArray(jobExecutionsTable.status, [
+          JobExecutionStatus.Queued,
+          JobExecutionStatus.Running,
+          JobExecutionStatus.Failed,
+        ]),
+      ];
+      if (expectedCapability) {
+        predicates.push(
+          eq(jobExecutionsTable.capabilityDomain, expectedCapability.domain),
+          eq(jobExecutionsTable.capabilityName, expectedCapability.name),
+        );
+      }
       await db
         .update(jobExecutionsTable)
         .set({
@@ -376,16 +394,7 @@ export function createJobService(db: PostgresJsDatabase) {
           errorJson: error,
           completedAt: new Date(),
         })
-        .where(
-          and(
-            eq(jobExecutionsTable.id, id),
-            inArray(jobExecutionsTable.status, [
-              JobExecutionStatus.Queued,
-              JobExecutionStatus.Running,
-              JobExecutionStatus.Failed,
-            ]),
-          ),
-        );
+        .where(and(...predicates));
     },
   };
 }
