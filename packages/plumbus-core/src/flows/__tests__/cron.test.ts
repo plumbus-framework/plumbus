@@ -308,4 +308,29 @@ describe('cron evaluator parity with cron-parser', () => {
       validateSchedule({ cron: '*/15 * * * *', timezone: 'Invalid/Zone' }, 'flow-3'),
     ).toThrow('Invalid flow schedule expression or timezone');
   });
+
+  it('never collides empty string timezone "" with omitted timezone undefined in either order', () => {
+    const from = new Date('2026-01-15T12:00:00.000Z');
+    // Match cron-parser parity: empty string timezone is rejected, undefined succeeds
+    expect(() => expectedNext('*/7 * * * *', from, '')).toThrow();
+    expect(() => computeNextRun('*/7 * * * *', from, '')).toThrow();
+    expect(computeNextRun('*/7 * * * *', from, undefined).getTime()).toBe(
+      expectedNext('*/7 * * * *', from, undefined).getTime(),
+    );
+
+    // Order 1: omitted (undefined) cached first, then empty string "" must still be rejected
+    expect(() => validateSchedule({ cron: '*/7 * * * *' }, 'flow-undef-first')).not.toThrow();
+    expect(() =>
+      validateSchedule({ cron: '*/7 * * * *', timezone: '' }, 'flow-empty-second'),
+    ).toThrow('Invalid flow schedule expression or timezone');
+
+    // Order 2: empty string "" rejected first, then omitted (undefined) succeeds, then "" still rejected
+    expect(() =>
+      validateSchedule({ cron: '*/11 * * * *', timezone: '' }, 'flow-empty-first'),
+    ).toThrow('Invalid flow schedule expression or timezone');
+    expect(() => validateSchedule({ cron: '*/11 * * * *' }, 'flow-undef-second')).not.toThrow();
+    expect(() =>
+      validateSchedule({ cron: '*/11 * * * *', timezone: '' }, 'flow-empty-third'),
+    ).toThrow('Invalid flow schedule expression or timezone');
+  });
 });

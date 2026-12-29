@@ -176,6 +176,7 @@ export async function tryCreateRedisClient(
         ),
       ),
     zrem: (key, member) => call(client.zRem(key, member)),
+    zscore: (key, member) => call(client.zScore(key, member)),
     ping: () => {
       if (!client.isReady) return Promise.reject(new DataInternalError('Redis is not ready'));
       return call(client.ping());

@@ -32,6 +32,7 @@ declare module 'redis' {
       options?: { LIMIT?: { offset: number; count: number } },
     ): Promise<string[]>;
     zRem(key: string, member: string): Promise<number>;
+    zScore(key: string, member: string): Promise<number | null>;
     ping(): Promise<string>;
     eval(script: string, options: { keys: string[]; arguments: string[] }): Promise<unknown>;
     quit(): Promise<unknown>;

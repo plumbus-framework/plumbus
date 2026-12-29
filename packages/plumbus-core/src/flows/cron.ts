@@ -468,7 +468,11 @@ export function computeNextRun(cron: string, from: Date, timezone?: string): Dat
     return fallbackCronParser(cron, from, timezone);
   }
 
-  const effectiveTz = timezone || getSystemTimeZone();
+  if (timezone === '') {
+    return fallbackCronParser(cron, from, timezone);
+  }
+
+  const effectiveTz = timezone ?? getSystemTimeZone();
   const nextMinuteUtc = Math.floor(fromMs / MS_PER_MINUTE) * MS_PER_MINUTE + MS_PER_MINUTE;
 
   // Pure UTC fast path: zero Intl / Luxon allocations
@@ -518,7 +522,8 @@ export function validateSchedule(schedule: FlowSchedule, flowName: string): void
       flowName,
       issues: parsed.error.issues,
     });
-  const cacheKey = `${schedule.cron}\0${schedule.timezone ?? ''}`;
+  const tzCacheKey = schedule.timezone === undefined ? '\0' : `tz:${schedule.timezone}`;
+  const cacheKey = `${schedule.cron}\0${tzCacheKey}`;
   if (VALIDATED_SCHEDULE_CACHE.has(cacheKey)) return;
   try {
     computeNextRun(schedule.cron, new Date(), schedule.timezone);

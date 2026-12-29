@@ -1351,11 +1351,28 @@ export function createFlowEngine(config: FlowEngineConfig) {
 
     const RESUME_BATCH_SIZE = 500;
     const WAKE_CONCURRENCY = 64;
-    const resumedRows: Array<{ id: string; correlationId: string | null }> = [];
+    const resumedIds: string[] = [];
+    let batchWhereSupportsReturning = true;
+
+    async function wakeChunk(
+      chunkResumed: Array<{ id: string; correlationId: string | null }>,
+    ): Promise<void> {
+      for (const item of chunkResumed) {
+        resumedIds.push(item.id);
+      }
+      if (!onFlowStepEnqueue || chunkResumed.length === 0) return;
+      for (let j = 0; j < chunkResumed.length; j += WAKE_CONCURRENCY) {
+        const wakeBatch = chunkResumed.slice(j, j + WAKE_CONCURRENCY);
+        await Promise.all(
+          wakeBatch.map((item) => maybeEnqueueFlowStep(item.id, item.correlationId)),
+        );
+      }
+    }
 
     for (const group of groups.values()) {
       for (let i = 0; i < group.rows.length; i += RESUME_BATCH_SIZE) {
         const chunk = group.rows.slice(i, i + RESUME_BATCH_SIZE);
+        const chunkResumed: Array<{ id: string; correlationId: string | null }> = [];
         const now = new Date();
         const setPayload: FlowExecutionUpdate & { updatedAt: Date } = {
           status: FlowStatus.Created,
@@ -1392,18 +1409,19 @@ export function createFlowEngine(config: FlowEngineConfig) {
               correlationId: flowExecutionsTable.correlationId,
             });
             for (const row of updated) {
-              resumedRows.push({ id: row.id, correlationId: row.correlationId });
+              chunkResumed.push({ id: row.id, correlationId: row.correlationId });
             }
           } else {
             const result = await singleQuery;
             if (getRowsAffected(result) > 0) {
-              resumedRows.push({ id: item.id, correlationId: item.correlationId });
+              chunkResumed.push({ id: item.id, correlationId: item.correlationId });
             }
           }
         };
 
         const setBuilder = db.update(flowExecutionsTable).set(setPayload);
         const setSupportsReturning =
+          batchWhereSupportsReturning &&
           typeof (setBuilder as { returning?: unknown }).returning === 'function';
 
         if (chunk.length === 1 && chunk[0]) {
@@ -1422,7 +1440,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
                 sql`, `,
               )})`;
 
-          const updateQuery = setBuilder.where(
+          const whereResult = setBuilder.where(
             and(
               identityPredicate,
               eq(flowExecutionsTable.status, FlowStatus.Waiting),
@@ -1431,20 +1449,81 @@ export function createFlowEngine(config: FlowEngineConfig) {
             ),
           );
 
-          if (typeof (updateQuery as { returning?: unknown }).returning === 'function') {
-            const updated = await updateQuery.returning({
+          if (typeof (whereResult as { returning?: unknown })?.returning === 'function') {
+            const updated = await whereResult.returning({
               id: flowExecutionsTable.id,
               correlationId: flowExecutionsTable.correlationId,
             });
             for (const row of updated) {
-              resumedRows.push({ id: row.id, correlationId: row.correlationId });
+              chunkResumed.push({ id: row.id, correlationId: row.correlationId });
             }
           } else {
-            // Safe fallback if a custom builder advertised .returning() on .set() but not .where()
-            const result = await updateQuery;
-            if (getRowsAffected(result) === chunk.length) {
+            batchWhereSupportsReturning = false;
+            const isLazyQuery =
+              typeof (whereResult as { then?: unknown })?.then === 'function' &&
+              !(whereResult instanceof Promise);
+            if (isLazyQuery) {
+              // Lazy builder did not execute yet: run per-row guarded updates so
+              // partial updates are tracked accurately without dropping any row.
               for (const item of chunk) {
-                resumedRows.push({ id: item.id, correlationId: item.correlationId });
+                await runSingleUpdate(item);
+              }
+            } else {
+              // Eager builder already executed the batch update: await its result and
+              // reconcile partial updates instead of silently dropping them.
+              const result = await whereResult;
+              const affected = getRowsAffected(result);
+              if (affected >= chunk.length) {
+                for (const item of chunk) {
+                  chunkResumed.push({ id: item.id, correlationId: item.correlationId });
+                }
+              } else if (affected > 0) {
+                const chunkById = new Map(chunk.map((item) => [item.id, item]));
+                let rechecked: unknown = null;
+                try {
+                  rechecked = await db
+                    .select({
+                      id: flowExecutionsTable.id,
+                      correlationId: flowExecutionsTable.correlationId,
+                      status: flowExecutionsTable.status,
+                      waitingForEvent: flowExecutionsTable.waitingForEvent,
+                      updatedAt: flowExecutionsTable.updatedAt,
+                    })
+                    .from(flowExecutionsTable)
+                    .where(
+                      and(
+                        inArray(flowExecutionsTable.id, [...chunkById.keys()]),
+                        eq(flowExecutionsTable.status, FlowStatus.Created),
+                        isNull(flowExecutionsTable.waitingForEvent),
+                        eq(flowExecutionsTable.updatedAt, now),
+                      ),
+                    );
+                } catch {
+                  rechecked = null;
+                }
+                if (Array.isArray(rechecked)) {
+                  const seen = new Set<string>();
+                  for (const row of rechecked) {
+                    const item = chunkById.get(row.id);
+                    if (!item || seen.has(row.id)) continue;
+                    if (row.status !== FlowStatus.Created || row.waitingForEvent != null) continue;
+                    if (
+                      row.updatedAt != null &&
+                      new Date(row.updatedAt).getTime() !== now.getTime()
+                    ) {
+                      continue;
+                    }
+                    seen.add(row.id);
+                    chunkResumed.push({
+                      id: item.id,
+                      correlationId: row.correlationId ?? item.correlationId,
+                    });
+                  }
+                } else {
+                  for (const item of chunk) {
+                    chunkResumed.push({ id: item.id, correlationId: item.correlationId });
+                  }
+                }
               }
             }
           }
@@ -1457,15 +1536,8 @@ export function createFlowEngine(config: FlowEngineConfig) {
             await runSingleUpdate(item, j === 0 ? setBuilder : undefined);
           }
         }
-      }
-    }
 
-    if (onFlowStepEnqueue && resumedRows.length > 0) {
-      for (let i = 0; i < resumedRows.length; i += WAKE_CONCURRENCY) {
-        const wakeBatch = resumedRows.slice(i, i + WAKE_CONCURRENCY);
-        await Promise.all(
-          wakeBatch.map((item) => maybeEnqueueFlowStep(item.id, item.correlationId)),
-        );
+        await wakeChunk(chunkResumed);
       }
     }
 
@@ -1473,7 +1545,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
       throw new Error(`Flow "${firstUnregisteredFlow}" not registered`);
     }
 
-    return resumedRows.map((item) => item.id);
+    return resumedIds;
   }
 
   /**

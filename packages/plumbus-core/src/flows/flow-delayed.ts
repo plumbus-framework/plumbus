@@ -52,6 +52,36 @@ end
 return #due
 `;
 
+/**
+ * Atomic Lua script: remove ARGV[1] from the delayed ZSET (KEYS[1]) only if its
+ * current score is still <= ARGV[2]. Prevents fallback promotion from deleting an
+ * entry concurrently rescheduled to a newer future deadline.
+ */
+export const FLOW_DELAYED_REMOVE_IF_DUE_SCRIPT = `
+local delayedKey = KEYS[1]
+local delayedType = redis.call('TYPE', delayedKey).ok
+if delayedType ~= 'none' and delayedType ~= 'zset' then
+  return redis.error_reply('Delayed key must be a zset')
+end
+local score = redis.call('ZSCORE', delayedKey, ARGV[1])
+if not score or tonumber(score) > tonumber(ARGV[2]) then
+  return 0
+end
+return redis.call('ZREM', delayedKey, ARGV[1])
+`;
+
+function isUnsupportedZaddOptionError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return (
+    /\b(?:wrong|invalid|unexpected|too many)\s+(?:number of\s+)?arguments?\b/i.test(message) ||
+    /\bsyntax error\b/i.test(message) ||
+    /\b(?:unsupported|unknown|invalid|unexpected)\s+(?:zadd\s+)?(?:option|flag|argument)/i.test(
+      message,
+    ) ||
+    /\bnx\b.*not supported/i.test(message)
+  );
+}
+
 export function flowDelayedKey(queuePrefix: string): string {
   return `${queuePrefix}${FLOW_DELAYED_KEY_SUFFIX}`;
 }
@@ -124,21 +154,41 @@ export function createFlowDelayedPromoter(config: FlowDelayedPromoterConfig): {
       // Use ZADD NX when supported so a failed publish never overwrites a newer
       // wake deadline rescheduled concurrently for the same execution.
       await client.zadd(delayedKey, now, executionId, { nx: true });
-    } catch {
-      // Fall back to 3-arg zadd for minimal/custom clients that reject extra options.
+    } catch (err) {
+      // Only fall back to 3-arg zadd for unsupported-option / syntax / arity errors;
+      // never on network, timeout, connection, or WRONGTYPE errors that could
+      // overwrite a newer deadline on retry.
+      if (!isUnsupportedZaddOptionError(err)) return;
       await client.zadd(delayedKey, now, executionId).catch(() => {});
     }
   }
 
+  async function removeIfStillDue(now: number, executionId: string): Promise<number> {
+    if (typeof client.eval === 'function') {
+      const removed = await client.eval(FLOW_DELAYED_REMOVE_IF_DUE_SCRIPT, {
+        keys: [delayedKey],
+        arguments: [executionId, String(now)],
+      });
+      return typeof removed === 'number' ? removed : Number(removed ?? 0);
+    }
+    if (client.zscore) {
+      const rawScore = await client.zscore(delayedKey, executionId);
+      if (rawScore === null) return 0;
+      const score = typeof rawScore === 'number' ? rawScore : Number(rawScore);
+      if (!Number.isFinite(score) || score > now) return 0;
+    }
+    return client.zrem ? client.zrem(delayedKey, executionId) : 0;
+  }
+
   async function promoteBatchFallback(now: number): Promise<number> {
-    if (!client.zrangebyscore || !client.zrem) {
+    if (!client.zrangebyscore || (!client.zrem && typeof client.eval !== 'function')) {
       return 0;
     }
     const due = await client.zrangebyscore(delayedKey, 0, now, { limit: batchSize });
     let promoted = 0;
     for (const executionId of due) {
       if (stopped) break;
-      const removed = await client.zrem(delayedKey, executionId);
+      const removed = await removeIfStillDue(now, executionId);
       if (removed > 0) {
         try {
           await enqueueFlowStep(flowsQueue, executionId);
@@ -162,7 +212,10 @@ export function createFlowDelayedPromoter(config: FlowDelayedPromoterConfig): {
   }
 
   async function promoteOnce(): Promise<number> {
-    if (!canUseAtomicLua && (!client.zrangebyscore || !client.zrem)) {
+    if (
+      !canUseAtomicLua &&
+      (!client.zrangebyscore || (!client.zrem && typeof client.eval !== 'function'))
+    ) {
       return 0;
     }
 

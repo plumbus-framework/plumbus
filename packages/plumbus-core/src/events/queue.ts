@@ -99,6 +99,7 @@ export interface RedisClient {
     options?: { limit?: number },
   ): Promise<string[]>;
   zrem?(key: string, member: string): Promise<number>;
+  zscore?(key: string, member: string): Promise<number | string | null>;
   ping?(): Promise<string>;
   eval?(script: string, options: { keys: string[]; arguments: string[] }): Promise<unknown>;
   quit(): Promise<unknown>;

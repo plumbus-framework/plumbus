@@ -498,4 +498,259 @@ describe('batched resumeWaitingByEvent', () => {
     expect(rows[1]?.status).toBe(FlowStatus.Created);
     expect(rows[2]?.status).toBe(FlowStatus.Waiting);
   });
+
+  it('does not drop partial updates when .set() exposes .returning() but .where() does not (lazy and eager builders)', async () => {
+    const makeRows = (): MockRow[] => [
+      {
+        id: 'exec-1',
+        flowName: 'flow-a',
+        currentStep: 'wait_a',
+        status: FlowStatus.Waiting,
+        waitingForEvent: 'evt.ready',
+        tenantId: 'tenant-1',
+        leaseToken: null,
+        waitKind: 'event',
+        retryCount: 0,
+        correlationId: 'c1',
+        state: {},
+      },
+      {
+        id: 'exec-2',
+        flowName: 'flow-a',
+        currentStep: 'wait_a',
+        status: FlowStatus.Waiting,
+        waitingForEvent: 'evt.ready',
+        tenantId: 'tenant-1',
+        leaseToken: null,
+        waitKind: 'event',
+        retryCount: 0,
+        correlationId: 'c2',
+        state: {},
+      },
+      {
+        id: 'exec-3',
+        flowName: 'flow-a',
+        currentStep: 'wait_a',
+        status: FlowStatus.Waiting,
+        waitingForEvent: 'evt.ready',
+        tenantId: 'tenant-1',
+        leaseToken: null,
+        waitKind: 'event',
+        retryCount: 0,
+        correlationId: 'c3',
+        state: {},
+      },
+    ];
+
+    // 1. Lazy builder: .set() advertises .returning(), .where() returns a thenable WITHOUT .returning()
+    {
+      const rows = makeRows();
+      let executedUpdates = 0;
+      const lazyStubDb = {
+        select: vi.fn().mockReturnValue({
+          from: vi.fn().mockReturnValue({
+            where: vi.fn().mockImplementation(async () => {
+              const snapshot = rows.map((r) => ({ ...r }));
+              // Concurrently cancel exec-1 right after SELECT
+              if (rows[0]) rows[0].status = FlowStatus.Cancelled;
+              return snapshot;
+            }),
+          }),
+        }),
+        update: vi.fn().mockReturnValue({
+          set: vi.fn().mockImplementation((values: Record<string, unknown>) => ({
+            returning: vi.fn(),
+            where: vi.fn().mockImplementation((where: SQL) => ({
+              // Lazy thenable without .returning()
+              then: (res: (v: unknown) => void, rej: (e: unknown) => void) =>
+                Promise.resolve()
+                  .then(() => {
+                    executedUpdates++;
+                    const { sql, params } = dialect.sqlToQuery(where);
+                    const paramSet = new Set(params);
+                    const requireNullToken = sql.includes('"lease_token" is null');
+                    let matched = 0;
+                    for (const row of rows) {
+                      if (!paramSet.has(row.id)) continue;
+                      if (row.status !== FlowStatus.Waiting) continue;
+                      if (requireNullToken && row.leaseToken !== null) continue;
+                      Object.assign(row, values);
+                      matched++;
+                    }
+                    return { rowCount: matched };
+                  })
+                  .then(res, rej),
+            })),
+          })),
+        }),
+      };
+
+      const woken: string[] = [];
+      const engine = createFlowEngine({
+        db: lazyStubDb as any,
+        registry: makeRegistry(),
+        onFlowStepEnqueue: async (id) => {
+          woken.push(id);
+        },
+        stepDeps: { executeCapability: vi.fn(), evaluateCondition: () => true },
+      });
+
+      const resumed = await engine.resumeWaitingByEvent(
+        'evt.ready',
+        { ok: true },
+        { tenantId: 'tenant-1' },
+      );
+
+      expect(executedUpdates).toBe(3); // Batch thenable never executed; fell back cleanly to 3 single updates
+      expect(resumed).toEqual(['exec-2', 'exec-3']);
+      expect(woken).toEqual(['exec-2', 'exec-3']);
+      expect(rows[0]?.status).toBe(FlowStatus.Cancelled);
+      expect(rows[1]?.status).toBe(FlowStatus.Created);
+      expect(rows[2]?.status).toBe(FlowStatus.Created);
+    }
+
+    // 2. Eager async builder: .set() advertises .returning(), .where() eagerly mutates and returns a Promise
+    {
+      const rows = makeRows();
+      let initialSelectDone = false;
+      const eagerStubDb = {
+        select: vi.fn().mockReturnValue({
+          from: vi.fn().mockReturnValue({
+            where: vi.fn().mockImplementation(async () => {
+              const snapshot = rows.map((r) => ({ ...r }));
+              if (!initialSelectDone) {
+                initialSelectDone = true;
+                // Concurrently cancel exec-1 right after initial SELECT
+                if (rows[0]) rows[0].status = FlowStatus.Cancelled;
+              }
+              return snapshot;
+            }),
+          }),
+        }),
+        update: vi.fn().mockReturnValue({
+          set: vi.fn().mockImplementation((values: Record<string, unknown>) => ({
+            returning: vi.fn(),
+            where: vi.fn().mockImplementation(async (where: SQL) => {
+              const { sql, params } = dialect.sqlToQuery(where);
+              const paramSet = new Set(params);
+              const requireNullToken = sql.includes('"lease_token" is null');
+              let matched = 0;
+              for (const row of rows) {
+                if (!paramSet.has(row.id)) continue;
+                if (row.status !== FlowStatus.Waiting) continue;
+                if (requireNullToken && row.leaseToken !== null) continue;
+                Object.assign(row, values);
+                matched++;
+              }
+              return { rowCount: matched };
+            }),
+          })),
+        }),
+      };
+
+      const woken: string[] = [];
+      const engine = createFlowEngine({
+        db: eagerStubDb as any,
+        registry: makeRegistry(),
+        onFlowStepEnqueue: async (id) => {
+          woken.push(id);
+        },
+        stepDeps: { executeCapability: vi.fn(), evaluateCondition: () => true },
+      });
+
+      const resumed = await engine.resumeWaitingByEvent(
+        'evt.ready',
+        { ok: true },
+        { tenantId: 'tenant-1' },
+      );
+
+      expect(resumed).toEqual(['exec-2', 'exec-3']);
+      expect(woken).toEqual(['exec-2', 'exec-3']);
+      expect(rows[0]?.status).toBe(FlowStatus.Cancelled);
+      expect(rows[1]?.status).toBe(FlowStatus.Created);
+      expect(rows[2]?.status).toBe(FlowStatus.Created);
+    }
+  });
+
+  it('wakes each committed chunk immediately even if a subsequent chunk update fails', async () => {
+    const rows: MockRow[] = [
+      {
+        id: 'exec-a1',
+        flowName: 'flow-a',
+        currentStep: 'wait_a',
+        status: FlowStatus.Waiting,
+        waitingForEvent: 'evt.ready',
+        tenantId: 'tenant-1',
+        leaseToken: null,
+        waitKind: 'event',
+        retryCount: 0,
+        correlationId: 'ca1',
+        state: {},
+      },
+      {
+        id: 'exec-a2',
+        flowName: 'flow-a',
+        currentStep: 'wait_a',
+        status: FlowStatus.Waiting,
+        waitingForEvent: 'evt.ready',
+        tenantId: 'tenant-1',
+        leaseToken: null,
+        waitKind: 'event',
+        retryCount: 0,
+        correlationId: 'ca2',
+        state: {},
+      },
+      {
+        id: 'exec-b1',
+        flowName: 'flow-b',
+        currentStep: 'wait_b',
+        status: FlowStatus.Waiting,
+        waitingForEvent: 'evt.ready',
+        tenantId: 'tenant-1',
+        leaseToken: null,
+        waitKind: 'event',
+        retryCount: 0,
+        correlationId: 'cb1',
+        state: {},
+      },
+    ];
+
+    const { db } = createBatchMockDb(rows);
+    const origUpdate = db.update;
+    let updateAttempt = 0;
+    db.update = vi.fn().mockImplementation((...args: unknown[]) => {
+      updateAttempt++;
+      if (updateAttempt === 2) {
+        return {
+          set: vi.fn().mockReturnValue({
+            returning: vi.fn(),
+            where: vi.fn().mockReturnValue({
+              returning: vi.fn().mockRejectedValue(new Error('DB connection lost on chunk 2')),
+            }),
+          }),
+        };
+      }
+      return origUpdate(...args);
+    });
+
+    const woken: string[] = [];
+    const engine = createFlowEngine({
+      db,
+      registry: makeRegistry(),
+      onFlowStepEnqueue: async (id) => {
+        woken.push(id);
+      },
+      stepDeps: { executeCapability: vi.fn(), evaluateCondition: () => true },
+    });
+
+    await expect(
+      engine.resumeWaitingByEvent('evt.ready', { ok: true }, { tenantId: 'tenant-1' }),
+    ).rejects.toThrow('DB connection lost on chunk 2');
+
+    // Chunk 1 (flow-a) was already committed and awakened before chunk 2 failed
+    expect(woken).toEqual(['exec-a1', 'exec-a2']);
+    expect(rows[0]?.status).toBe(FlowStatus.Created);
+    expect(rows[1]?.status).toBe(FlowStatus.Created);
+    expect(rows[2]?.status).toBe(FlowStatus.Waiting);
+  });
 });

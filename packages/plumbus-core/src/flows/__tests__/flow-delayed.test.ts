@@ -4,6 +4,7 @@ import type { RedisClient } from '../../events/index.js';
 import {
   createFlowDelayedPromoter,
   FLOW_DELAYED_PROMOTE_SCRIPT,
+  FLOW_DELAYED_REMOVE_IF_DUE_SCRIPT,
   flowDelayedKey,
   scheduleDelayedFlowWake,
 } from '../flow-delayed.js';
@@ -43,6 +44,11 @@ function mockRedisClient(): RedisClient & {
       if (!bucket?.has(member)) return 0;
       bucket.delete(member);
       return 1;
+    },
+    async zscore(key, member) {
+      const bucket = store.get(key);
+      if (!bucket?.has(member)) return null;
+      return bucket.get(member) ?? null;
     },
     async quit() {
       return 'OK';
@@ -275,7 +281,20 @@ describe('flow-delayed', () => {
 
   it('never bypasses a custom flowsQueue even when client.eval exists', async () => {
     const client = mockRedisClient();
-    const evalSpy = vi.fn(async () => 0);
+    const evalSpy = vi.fn(
+      async (script: string, options: { keys: string[]; arguments: string[] }) => {
+        if (script === FLOW_DELAYED_REMOVE_IF_DUE_SCRIPT) {
+          const bucket = client.store.get(options.keys[0] ?? '');
+          const member = options.arguments[0] ?? '';
+          const maxScore = Number(options.arguments[1]);
+          const score = bucket?.get(member);
+          if (score === undefined || score > maxScore) return 0;
+          bucket?.delete(member);
+          return 1;
+        }
+        return 0;
+      },
+    );
     client.eval = evalSpy;
     const prefix = 'plumbus:test:flows';
     const past = Date.now() - 1_000;
@@ -297,11 +316,13 @@ describe('flow-delayed', () => {
     });
 
     expect(await promoter.promoteOnce()).toBe(1);
-    expect(evalSpy).not.toHaveBeenCalled();
+    expect(evalSpy.mock.calls.some(([script]) => script === FLOW_DELAYED_PROMOTE_SCRIPT)).toBe(
+      false,
+    );
     expect(published).toEqual(['exec-custom-1']);
     expect(client.store.get(flowDelayedKey(prefix))?.size).toBe(0);
 
-    // Also verify a Redis queue with a mismatched prefix does not use the atomic Lua fast path
+    // Also verify a Redis queue with a mismatched prefix does not use the atomic Lua promote fast path
     await client.zadd?.(flowDelayedKey(prefix), past, 'exec-mismatch-1');
     const mismatchedQueue = createRedisQueue(client, { prefix: 'other:prefix:flows' });
     const mismatchedPublish = vi.spyOn(mismatchedQueue, 'publish');
@@ -312,7 +333,9 @@ describe('flow-delayed', () => {
     });
 
     expect(await mismatchedPromoter.promoteOnce()).toBe(1);
-    expect(evalSpy).not.toHaveBeenCalled();
+    expect(evalSpy.mock.calls.some(([script]) => script === FLOW_DELAYED_PROMOTE_SCRIPT)).toBe(
+      false,
+    );
     expect(mismatchedPublish).toHaveBeenCalledTimes(1);
   });
 
@@ -385,5 +408,179 @@ describe('flow-delayed', () => {
     expect(await promoter.promoteOnce()).toBe(2);
     expect(published.sort()).toEqual(['exec-1', 'exec-2']);
     expect(client.store.get(flowDelayedKey(prefix))?.size).toBe(0);
+  });
+
+  it('does not fall back from ZADD NX to unconditional ZADD on network, timeout, or WRONGTYPE errors', async () => {
+    for (const errMsg of [
+      'ECONNRESET',
+      'Redis operation timed out',
+      'WRONGTYPE Operation against a key holding the wrong kind of value',
+    ]) {
+      const client = mockRedisClient();
+      const prefix = 'plumbus:test:flows';
+      const delayedKey = flowDelayedKey(prefix);
+      const past = Date.now() - 1_000;
+      const newerDeadline = Date.now() + 300_000;
+      await client.zadd?.(delayedKey, past, 'exec-1');
+
+      const zaddCalls: Array<{ options?: { nx?: boolean } }> = [];
+      const baseZadd = client.zadd?.bind(client);
+      client.zadd = vi.fn(async (key, score, member, options) => {
+        zaddCalls.push({ options });
+        if (options?.nx) {
+          throw new Error(errMsg);
+        }
+        return baseZadd ? baseZadd(key, score, member, options) : 0;
+      });
+
+      const failingQueue = {
+        async publish() {
+          // Concurrent reschedule writes a newer deadline directly into the store
+          client.store.get(delayedKey)?.set('exec-1', newerDeadline);
+          throw new Error('EPIPE');
+        },
+        subscribe: () => () => {},
+        close: async () => {},
+      };
+
+      const promoter = createFlowDelayedPromoter({
+        client,
+        flowsPrefix: prefix,
+        flowsQueue: failingQueue,
+      });
+
+      await expect(promoter.promoteOnce()).rejects.toThrow('EPIPE');
+      // Only the ZADD NX attempt ran; unconditional 3-arg ZADD was never called
+      expect(zaddCalls).toEqual([{ options: { nx: true } }]);
+      expect(client.store.get(delayedKey)?.get('exec-1')).toBe(newerDeadline);
+    }
+  });
+
+  it('falls back to 3-arg ZADD only when ZADD NX fails with an unsupported-option or syntax/arity error', async () => {
+    for (const errMsg of [
+      'ERR syntax error',
+      "ERR wrong number of arguments for 'zadd' command",
+      'Unsupported option: nx',
+    ]) {
+      const client = mockRedisClient();
+      const prefix = 'plumbus:test:flows';
+      const delayedKey = flowDelayedKey(prefix);
+      const past = Date.now() - 1_000;
+      await client.zadd?.(delayedKey, past, 'exec-1');
+
+      const zaddCalls: Array<{ options?: { nx?: boolean } }> = [];
+      const baseZadd = client.zadd?.bind(client);
+      client.zadd = vi.fn(async (key, score, member, options) => {
+        zaddCalls.push({ options });
+        if (options?.nx) {
+          throw new Error(errMsg);
+        }
+        return baseZadd ? baseZadd(key, score, member) : 0;
+      });
+
+      const failingQueue = {
+        async publish() {
+          throw new Error('EPIPE');
+        },
+        subscribe: () => () => {},
+        close: async () => {},
+      };
+
+      const promoter = createFlowDelayedPromoter({
+        client,
+        flowsPrefix: prefix,
+        flowsQueue: failingQueue,
+      });
+
+      await expect(promoter.promoteOnce()).rejects.toThrow('EPIPE');
+      expect(zaddCalls).toEqual([{ options: { nx: true } }, { options: undefined }]);
+      expect(client.store.get(delayedKey)?.has('exec-1')).toBe(true);
+    }
+  });
+
+  it('does not remove a concurrently rescheduled future entry during fallback promotion (zscore and Lua paths)', async () => {
+    const prefix = 'plumbus:test:flows';
+    const delayedKey = flowDelayedKey(prefix);
+    const past = Date.now() - 2_000;
+    const futureDeadline = Date.now() + 120_000;
+
+    // 1. No-eval client guarded by zscore
+    const noEvalClient = mockRedisClient();
+    await noEvalClient.zadd?.(delayedKey, past, 'exec-first');
+    await noEvalClient.zadd?.(delayedKey, past + 1, 'exec-rescheduled');
+
+    const publishedNoEval: string[] = [];
+    const customQueueNoEval = {
+      async publish(env: { payload: unknown }) {
+        const id = (env.payload as { executionId: string }).executionId;
+        publishedNoEval.push(id);
+        if (id === 'exec-first') {
+          // While promoting exec-first, another worker reschedules exec-rescheduled into the future
+          await scheduleDelayedFlowWake({
+            client: noEvalClient,
+            flowsPrefix: prefix,
+            executionId: 'exec-rescheduled',
+            wakeAt: new Date(futureDeadline),
+          });
+        }
+      },
+      subscribe: () => () => {},
+      close: async () => {},
+    };
+
+    const promoterNoEval = createFlowDelayedPromoter({
+      client: noEvalClient,
+      flowsPrefix: prefix,
+      flowsQueue: customQueueNoEval,
+    });
+
+    expect(await promoterNoEval.promoteOnce()).toBe(1);
+    expect(publishedNoEval).toEqual(['exec-first']);
+    expect(noEvalClient.store.get(delayedKey)?.get('exec-rescheduled')).toBe(futureDeadline);
+
+    // 2. Client with eval (custom flowsQueue) guarded atomically by FLOW_DELAYED_REMOVE_IF_DUE_SCRIPT
+    const evalClient = mockRedisClient();
+    await evalClient.zadd?.(delayedKey, past, 'exec-first');
+    await evalClient.zadd?.(delayedKey, past + 1, 'exec-rescheduled');
+    evalClient.eval = vi.fn(
+      async (script: string, options: { keys: string[]; arguments: string[] }) => {
+        expect(script).toBe(FLOW_DELAYED_REMOVE_IF_DUE_SCRIPT);
+        const bucket = evalClient.store.get(options.keys[0] ?? '');
+        const member = options.arguments[0] ?? '';
+        const maxScore = Number(options.arguments[1]);
+        const score = bucket?.get(member);
+        if (score === undefined || score > maxScore) return 0;
+        bucket?.delete(member);
+        return 1;
+      },
+    );
+
+    const publishedEval: string[] = [];
+    const customQueueEval = {
+      async publish(env: { payload: unknown }) {
+        const id = (env.payload as { executionId: string }).executionId;
+        publishedEval.push(id);
+        if (id === 'exec-first') {
+          await scheduleDelayedFlowWake({
+            client: evalClient,
+            flowsPrefix: prefix,
+            executionId: 'exec-rescheduled',
+            wakeAt: new Date(futureDeadline),
+          });
+        }
+      },
+      subscribe: () => () => {},
+      close: async () => {},
+    };
+
+    const promoterEval = createFlowDelayedPromoter({
+      client: evalClient,
+      flowsPrefix: prefix,
+      flowsQueue: customQueueEval,
+    });
+
+    expect(await promoterEval.promoteOnce()).toBe(1);
+    expect(publishedEval).toEqual(['exec-first']);
+    expect(evalClient.store.get(delayedKey)?.get('exec-rescheduled')).toBe(futureDeadline);
   });
 });
