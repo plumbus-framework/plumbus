@@ -101,15 +101,25 @@ class DeepdubTTSProvider implements TTSProvider {
    * Opens the websocket, retrying a refused connection on the same schedule as
    * a dropped one. Surfaces the last error when every attempt fails.
    */
-  async #connectWithRetry(signal?: AbortSignal): Promise<DeepdubSdkClient> {
+  async #connectWithRetry(signal?: AbortSignal): Promise<DeepdubSdkClient | undefined> {
     let lastError: unknown;
     let attempt = 1;
     let resetSwaps = 0;
     while (attempt <= RECONNECT_ATTEMPTS) {
+      if (signal?.aborted) {
+        return undefined;
+      }
       try {
-        return await this.#getClient();
+        const client = await raceWithAbort(this.#getClient(), signal);
+        if (!client || signal?.aborted) {
+          return undefined;
+        }
+        return client;
       } catch (error: unknown) {
-        if (error instanceof DeepdubClientResetError && !signal?.aborted) {
+        if (signal?.aborted) {
+          return undefined;
+        }
+        if (error instanceof DeepdubClientResetError) {
           resetSwaps += 1;
           if (resetSwaps <= MAX_CLIENT_SWAP_RETRIES) {
             continue;
@@ -125,7 +135,7 @@ class DeepdubTTSProvider implements TTSProvider {
         if (attempt <= RECONNECT_ATTEMPTS) {
           await sleep(this.#reconnectDelayMs, signal);
           if (signal?.aborted) {
-            break;
+            return undefined;
           }
         }
       }
@@ -181,9 +191,11 @@ class DeepdubTTSProvider implements TTSProvider {
     let retired = false;
     let activeClient: DeepdubSdkClient | undefined;
     let onClientDisconnect: (() => void) | undefined;
+    const streamAbort = new AbortController();
+    const cancelSignal = streamAbort.signal;
 
-    // A cancelled reply (barge-in, abortAll, or the consumer leaving early) drops
-    // its queued audio and closes its socket if generation is still in flight.
+    // A cancelled reply (barge-in, abortAll, flush, or the consumer leaving early)
+    // drops its queued audio and closes its socket if generation is still in flight.
     // The SDK keeps buffering a whole reply until the server finishes it and has
     // no cancel call, so closing the socket is what stops late audio piling up;
     // the next reply reconnects.
@@ -208,6 +220,7 @@ class DeepdubTTSProvider implements TTSProvider {
       queueHead = 0;
       signal?.removeEventListener('abort', retire);
       this.#activeStreams.delete(streamEntry);
+      streamAbort.abort();
       wake?.();
       if (!generationSettled && activeClient) {
         this.#resetClient(activeClient, 'abort');
@@ -234,10 +247,10 @@ class DeepdubTTSProvider implements TTSProvider {
     let client: DeepdubSdkClient | undefined;
     try {
       let acquireSwaps = 0;
-      while (!retired && !signal?.aborted) {
+      while (!retired && !cancelSignal.aborted) {
         this.#discardIfStale();
-        const candidate = await this.#connectWithRetry(signal);
-        if (retired || signal?.aborted) {
+        const candidate = await this.#connectWithRetry(cancelSignal);
+        if (!candidate || retired || cancelSignal.aborted) {
           break;
         }
         if (this.#client === candidate) {
@@ -256,10 +269,13 @@ class DeepdubTTSProvider implements TTSProvider {
     } catch (error) {
       signal?.removeEventListener('abort', retire);
       this.#activeStreams.delete(streamEntry);
+      if (retired || cancelSignal.aborted) {
+        return;
+      }
       throw error;
     }
     // Cancelled while connecting: nothing was requested, so the socket stays for reuse.
-    if (retired || signal?.aborted || !client) {
+    if (retired || cancelSignal.aborted || !client) {
       signal?.removeEventListener('abort', retire);
       this.#activeStreams.delete(streamEntry);
       return;
@@ -341,9 +357,9 @@ class DeepdubTTSProvider implements TTSProvider {
         let failedClient: DeepdubSdkClient | undefined = client;
         for (let attempt = 1; attempt <= RECONNECT_ATTEMPTS; attempt += 1) {
           if (attempt > 1) {
-            await sleep(this.#reconnectDelayMs, signal);
+            await sleep(this.#reconnectDelayMs, cancelSignal);
           }
-          if (signal?.aborted || retired) {
+          if (cancelSignal.aborted || retired) {
             settle();
             return;
           }
@@ -360,15 +376,15 @@ class DeepdubTTSProvider implements TTSProvider {
           try {
             let retryClient: DeepdubSdkClient | undefined;
             let acquireSwaps = 0;
-            while (!retired && !signal?.aborted) {
-              let candidate: DeepdubSdkClient;
+            while (!retired && !cancelSignal.aborted) {
+              let candidate: DeepdubSdkClient | undefined;
               try {
-                candidate = await this.#getClient();
+                candidate = await raceWithAbort(this.#getClient(), cancelSignal);
               } catch (acquireError: unknown) {
                 if (
                   acquireError instanceof DeepdubClientResetError &&
                   !retired &&
-                  !signal?.aborted
+                  !cancelSignal.aborted
                 ) {
                   acquireSwaps += 1;
                   if (acquireSwaps <= MAX_CLIENT_SWAP_RETRIES) {
@@ -377,7 +393,7 @@ class DeepdubTTSProvider implements TTSProvider {
                 }
                 throw acquireError;
               }
-              if (retired || signal?.aborted) {
+              if (!candidate || retired || cancelSignal.aborted) {
                 settle();
                 return;
               }
@@ -394,7 +410,7 @@ class DeepdubTTSProvider implements TTSProvider {
                 );
               }
             }
-            if (!retryClient || retired || signal?.aborted) {
+            if (!retryClient || retired || cancelSignal.aborted) {
               settle();
               return;
             }
@@ -404,6 +420,10 @@ class DeepdubTTSProvider implements TTSProvider {
             return;
           } catch (retryError: unknown) {
             activeClient = undefined;
+            if (retired || cancelSignal.aborted) {
+              settle();
+              return;
+            }
             lastError = retryError instanceof Error ? retryError : new Error(String(retryError));
             if (firstChunkLogged) {
               settle(lastError);
@@ -488,7 +508,11 @@ class DeepdubTTSProvider implements TTSProvider {
     this.#client = undefined;
     this.#connectPromise = undefined;
     this.#lastUsedAt = 0;
-    if (client) {
+    if (expectedClient === undefined) {
+      for (const stream of [...this.#activeStreams]) {
+        stream.retire();
+      }
+    } else if (client) {
       for (const stream of [...this.#activeStreams]) {
         if (stream.getClient() === client && !stream.isSettled()) {
           if (reason === 'disconnect') {
@@ -589,6 +613,9 @@ class DeepdubTTSProvider implements TTSProvider {
     const generation = ++this.#clientGeneration;
     const connectPromise = (async () => {
       const factory = await resolveDeepdubClientFactory(this.credentials);
+      if (generation !== this.#clientGeneration) {
+        throw new DeepdubClientResetError();
+      }
       const client = factory(this.credentials.apiKey ?? '', { protocol: 'websocket' });
       await client.connect();
       if (generation !== this.#clientGeneration) {
@@ -765,6 +792,37 @@ function resolveOutputSampleRate(options: VoiceTtsConfig['options']): number {
 function resolveIdleReconnectMs(credentials: VoiceProviderCredentials): number {
   const configured = (credentials.options as Record<string, unknown> | undefined)?.idleReconnectMs;
   return typeof configured === 'number' && configured >= 0 ? configured : IDLE_RECONNECT_MS;
+}
+
+/** Races a shared connection promise against a stream's cancellation signal without leaking rejections. */
+function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T | undefined> {
+  if (signal?.aborted) {
+    void promise.catch(() => undefined);
+    return Promise.resolve(undefined);
+  }
+  if (!signal) {
+    return promise;
+  }
+  return new Promise<T | undefined>((resolve, reject) => {
+    const onAbort = () => {
+      resolve(undefined);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        if (signal.aborted) {
+          resolve(undefined);
+          return;
+        }
+        reject(error);
+      },
+    );
+  });
 }
 
 /** Abort-aware sleep: a barged-into turn must not wait out the backoff. */

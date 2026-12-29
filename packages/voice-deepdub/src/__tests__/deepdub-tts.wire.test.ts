@@ -1317,5 +1317,166 @@ describe('Deepdub TTS via @deepdub/node SDK', () => {
       expect(connects).toBe(2);
       expect(lateChunks.map((c) => Array.from(c))).toEqual([[2, 4]]);
     });
+
+    it('flush() during a pending reconnect retires waiting streams and never opens a third socket or generates audio', async () => {
+      interface FakeClientStats {
+        id: number;
+        disconnects: number;
+        generates: string[];
+      }
+      const clients: FakeClientStats[] = [];
+      let client1Dropped = false;
+      let connect2Started!: () => void;
+      const connect2StartedPromise = new Promise<void>((resolve) => {
+        connect2Started = resolve;
+      });
+      let releaseConnect2: (() => void) | undefined;
+
+      const factory = () => {
+        const stats: FakeClientStats = {
+          id: clients.length + 1,
+          disconnects: 0,
+          generates: [],
+        };
+        clients.push(stats);
+        return {
+          async connect() {
+            if (stats.id === 2) {
+              connect2Started();
+              await new Promise<void>((resolve) => {
+                releaseConnect2 = resolve;
+              });
+            }
+            return {};
+          },
+          // Deliberately non-async to mirror @deepdub/node synchronous readyState throws.
+          generateToBuffer(text: string, params: Record<string, unknown> = {}) {
+            stats.generates.push(text);
+            if (stats.id === 1 && client1Dropped) {
+              throw new Error('WebSocket is not connected. Call connect() first.');
+            }
+            const chunk = new Uint8Array([stats.id, text.length]);
+            (params.onChunk as ((c: Uint8Array) => void) | undefined)?.(chunk);
+            return Promise.resolve(chunk);
+          },
+          disconnect() {
+            stats.disconnects += 1;
+          },
+        };
+      };
+
+      const provider = createDeepdubProvider(factory, { targetGender: 'female' });
+
+      // Warm up client 1 so both overlapping streams start on the shared socket.
+      for await (const _chunk of provider.synthesizeStream('warmup', undefined)) {
+        // drain
+      }
+      expect(clients).toHaveLength(1);
+
+      // Client 1 drops before two overlapping streams start; both enter reconnect on client 2.
+      client1Dropped = true;
+
+      const collect = async (text: string) => {
+        const out: Uint8Array[] = [];
+        for await (const chunk of provider.synthesizeStream(text, undefined)) {
+          out.push(chunk);
+        }
+        return out;
+      };
+
+      const streamAPromise = collect('first');
+      const streamBPromise = collect('second!');
+
+      // Wait until reconnect has opened client 2 and is awaiting its connect().
+      await connect2StartedPromise;
+      expect(clients).toHaveLength(2);
+
+      // Teardown while client 2 is still connecting: must retire both waiting streams
+      // and invalidate client 2 so neither stream opens client 3 or synthesizes audio.
+      await provider.flush?.();
+
+      const [chunksA, chunksB] = await Promise.all([streamAPromise, streamBPromise]);
+      expect(chunksA).toEqual([]);
+      expect(chunksB).toEqual([]);
+
+      // Let stale client 2 finish connecting and verify no detached retry opens client 3.
+      releaseConnect2?.();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      expect(clients).toHaveLength(2);
+      expect(clients[0]?.disconnects).toBe(1);
+      expect(clients[1]?.disconnects).toBe(1);
+      expect(clients[1]?.generates).toEqual([]);
+
+      // A brand new turn started AFTER flush() still works cleanly on client 3.
+      const freshChunks = await collect('after-flush');
+      expect(clients).toHaveLength(3);
+      expect(freshChunks.map((c) => Array.from(c))).toEqual([[3, 11]]);
+    });
+
+    it('flush() during an initial pending connect retires the waiting stream without opening a replacement socket', async () => {
+      interface FakeClientStats {
+        id: number;
+        disconnects: number;
+        generates: string[];
+      }
+      const clients: FakeClientStats[] = [];
+      let connect1Started!: () => void;
+      const connect1StartedPromise = new Promise<void>((resolve) => {
+        connect1Started = resolve;
+      });
+      let releaseConnect1: (() => void) | undefined;
+
+      const factory = () => {
+        const stats: FakeClientStats = {
+          id: clients.length + 1,
+          disconnects: 0,
+          generates: [],
+        };
+        clients.push(stats);
+        return {
+          async connect() {
+            if (stats.id === 1) {
+              connect1Started();
+              await new Promise<void>((resolve) => {
+                releaseConnect1 = resolve;
+              });
+            }
+            return {};
+          },
+          generateToBuffer(text: string, params: Record<string, unknown> = {}) {
+            stats.generates.push(text);
+            const chunk = new Uint8Array([stats.id, text.length]);
+            (params.onChunk as ((c: Uint8Array) => void) | undefined)?.(chunk);
+            return Promise.resolve(chunk);
+          },
+          disconnect() {
+            stats.disconnects += 1;
+          },
+        };
+      };
+
+      const provider = createDeepdubProvider(factory, { targetGender: 'female' });
+      const streamPromise = (async () => {
+        const out: Uint8Array[] = [];
+        for await (const chunk of provider.synthesizeStream('pending-initial', undefined)) {
+          out.push(chunk);
+        }
+        return out;
+      })();
+
+      await connect1StartedPromise;
+      await provider.flush?.();
+
+      const chunks = await streamPromise;
+      expect(chunks).toEqual([]);
+
+      releaseConnect1?.();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      expect(clients).toHaveLength(1);
+      expect(clients[0]?.disconnects).toBe(1);
+      expect(clients[0]?.generates).toEqual([]);
+    });
   });
 });
