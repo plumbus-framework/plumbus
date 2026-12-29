@@ -1,9 +1,9 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from '@plumbus/core/zod';
 import { DecisionProviderError } from './errors/index.js';
-import { DecisionJsonSchema, DecisionJsonTextSchema } from './json.js';
+import { cloneValidDecisionJson, DecisionJsonTextSchema, INVALID_JSON } from './json.js';
 import type { DecisionHttpConfig, DecisionRequest } from './types.js';
-import { DecisionSignalSchema, DecisionTimeoutSchema } from './validation.js';
+import { DecisionTimeoutSchema } from './validation.js';
 
 const MaxBodyBytes = 2 * 1024 * 1024;
 const RetryStatuses = new Set([429, 500, 502, 503, 504, 529]);
@@ -100,8 +100,11 @@ export function createDecisionHttpTransport(
   ): Promise<unknown> => {
     const timeoutMs = options.timeoutMs ?? settings.timeoutMs;
     if (
-      !DecisionTimeoutSchema.safeParse(timeoutMs).success ||
-      !DecisionSignalSchema.safeParse(options.signal).success
+      typeof timeoutMs !== 'number' ||
+      !Number.isInteger(timeoutMs) ||
+      timeoutMs < 1 ||
+      timeoutMs > 300_000 ||
+      (options.signal !== undefined && !(options.signal instanceof AbortSignal))
     )
       throw new DecisionProviderError(provider, 'invalid_request', 'Invalid decision deadline');
     const deadline = new AbortController();
@@ -118,10 +121,19 @@ export function createDecisionHttpTransport(
     /** Set when the caller stopped a retry; its reason is reported unchanged. */
     let stopped: { reason: unknown } | undefined;
     try {
-      let serialized: string;
+      let serialized: string | undefined;
       try {
-        serialized = z.string().parse(JSON.stringify(DecisionJsonSchema.parse(body)));
+        const cloned = cloneValidDecisionJson(body, 0, false, true);
+        if (cloned !== INVALID_JSON) {
+          const raw = JSON.stringify(cloned.value);
+          if (typeof raw === 'string') {
+            serialized = raw;
+          }
+        }
       } catch {
+        // Normalize all cloning/serialization errors so untrusted getters cannot smuggle DecisionProviderError.
+      }
+      if (serialized === undefined) {
         throw new DecisionProviderError(
           provider,
           'invalid_request',
@@ -203,8 +215,10 @@ export function createDecisionHttpTransport(
           reader.releaseLock();
         }
         try {
+          const payloadBytes =
+            chunks.length === 1 ? (chunks[0] as Uint8Array) : Buffer.concat(chunks);
           return DecisionJsonTextSchema.parse(
-            new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)),
+            new TextDecoder('utf-8', { fatal: true }).decode(payloadBytes),
           );
         } catch {
           throw new DecisionProviderError(
