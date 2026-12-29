@@ -1,5 +1,6 @@
 import type { ExecutionContext } from '@plumbus/core';
 import { chatPendingActionRepo, chatTurnRepo } from '../internal/chat-repos.js';
+import { runWithConcurrency } from '../internal/concurrency.js';
 import type { ChatBudget } from '../types/budget.js';
 import type { ChatSessionRow, ChatTurnRow } from '../types/session.js';
 import {
@@ -261,16 +262,38 @@ export const dbChatSessionStore: ChatSessionStore = Object.freeze({
     args: { sessionId: string; now: Date },
   ): Promise<number> {
     const repo = chatPendingActionRepo(ctx);
-    const rows = await repo.findMany({ sessionId: args.sessionId, status: 'pending' });
+    const rows =
+      typeof repo.findManyFields === 'function'
+        ? await repo.findManyFields({ sessionId: args.sessionId, status: 'pending' }, [
+            'id',
+            'expiresAt',
+          ])
+        : await repo.findMany({ sessionId: args.sessionId, status: 'pending' });
     const now = args.now.getTime();
+    const nowIso = args.now.toISOString();
+    const expiredIds: string[] = [];
     let active = 0;
     for (const row of rows) {
       // Lazy expiry: a lapsed row is retired here rather than counted against the cap.
       if (new Date(row.expiresAt).getTime() <= now) {
-        await repo.update(row.id, { status: 'expired' });
+        expiredIds.push(row.id);
         continue;
       }
       active += 1;
+    }
+    if (expiredIds.length > 0) {
+      if (typeof repo.updateWhere !== 'function') {
+        throw ctx.errors.internal('Chat storage adapter lacks a conditional-write path', {
+          code: 'chat.storage_unsupported',
+        });
+      }
+      await runWithConcurrency(expiredIds, 16, async (id) => {
+        await repo.updateWhere(
+          id,
+          { status: 'pending' },
+          { status: 'expired', completedAt: nowIso },
+        );
+      });
     }
     return active;
   },

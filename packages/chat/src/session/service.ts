@@ -1,6 +1,64 @@
-import type { ExecutionContext } from '@plumbus/core';
+import type { AggregateOptions, ExecutionContext, QueryOptions } from '@plumbus/core';
+import { z } from '@plumbus/core/zod';
 import { chatSessionRepo, chatTurnRepo } from '../internal/chat-repos.js';
 import type { ChatSessionRow, ChatTurnRow } from '../types/session.js';
+
+const nonNegativeNumericSchema = z
+  .union([z.number(), z.string().trim().min(1)])
+  .transform((value) => Number(value))
+  .pipe(z.number().finite().nonnegative());
+
+const nonNegativeIntSchema = z
+  .union([z.number(), z.string().trim().min(1)])
+  .transform((value) => Number(value))
+  .pipe(z.number().finite().int().nonnegative());
+
+const nullableNonNegativeNumericSchema = z.union([z.null(), nonNegativeNumericSchema]);
+
+const validChatRoleSchema = z.enum(['user', 'assistant', 'system']);
+
+const budgetAggregateRowSchema = z
+  .object({
+    role: validChatRoleSchema.nullable().optional(),
+    count: nonNegativeIntSchema,
+    sum_tokensIn: nullableNonNegativeNumericSchema,
+    sum_tokensOut: nullableNonNegativeNumericSchema,
+    sum_costUsd: nullableNonNegativeNumericSchema,
+  })
+  .superRefine((row, issueCtx) => {
+    if (row.count > 0) {
+      if (row.role === null || row.role === undefined) {
+        issueCtx.addIssue({
+          code: 'custom',
+          path: ['role'],
+          message: "role must be 'user', 'assistant', or 'system' when count > 0",
+        });
+      }
+      if (row.sum_tokensIn === null) {
+        issueCtx.addIssue({
+          code: 'custom',
+          path: ['sum_tokensIn'],
+          message: 'sum_tokensIn must not be null when count > 0',
+        });
+      }
+      if (row.sum_tokensOut === null) {
+        issueCtx.addIssue({
+          code: 'custom',
+          path: ['sum_tokensOut'],
+          message: 'sum_tokensOut must not be null when count > 0',
+        });
+      }
+      if (row.sum_costUsd === null) {
+        issueCtx.addIssue({
+          code: 'custom',
+          path: ['sum_costUsd'],
+          message: 'sum_costUsd must not be null when count > 0',
+        });
+      }
+    }
+  });
+
+const budgetAggregateRowsSchema = z.array(budgetAggregateRowSchema);
 
 function repos(ctx: ExecutionContext) {
   return { sessions: chatSessionRepo(ctx), turns: chatTurnRepo(ctx) };
@@ -120,7 +178,13 @@ export async function appendTurn(
       ? await turns.count({ sessionId: turn.sessionId })
       : (await turns.findMany({ sessionId: turn.sessionId })).length;
   const content = opts.persistContent ? turn.content : '';
-  const row = await turns.create({ ...turn, ordinal, content });
+  const tenantId = turn.tenantId ?? (ctx.auth as { tenantId?: string } | undefined)?.tenantId;
+  const row = await turns.create({
+    ...turn,
+    ...(tenantId ? { tenantId } : {}),
+    ordinal,
+    content,
+  });
   await sessions.update(turn.sessionId, { lastTurnAt: turn.recordedAt });
   return row;
 }
@@ -142,13 +206,18 @@ export async function appendTurnPair(
       ? await turns.count({ sessionId })
       : (await turns.findMany({ sessionId })).length;
 
+  const authTenantId = (ctx.auth as { tenantId?: string } | undefined)?.tenantId;
+  const userTenantId = userTurn.tenantId ?? authTenantId;
+  const assistantTenantId = assistantTurn.tenantId ?? authTenantId;
   const userRow: Omit<ChatTurnRow, 'id'> = {
     ...userTurn,
+    ...(userTenantId ? { tenantId: userTenantId } : {}),
     ordinal: baseOrdinal,
     content: opts.persistContent ? userTurn.content : '',
   };
   const assistantRow: Omit<ChatTurnRow, 'id'> = {
     ...assistantTurn,
+    ...(assistantTenantId ? { tenantId: assistantTenantId } : {}),
     ordinal: baseOrdinal + 1,
     content: opts.persistContent ? assistantTurn.content : '',
   };
@@ -176,6 +245,7 @@ export async function appendTurnPair(
 
 const BUDGET_TURN_FIELDS = [
   'sessionId',
+  'tenantId',
   'role',
   'tokensIn',
   'tokensOut',
@@ -191,20 +261,78 @@ export async function aggregateForBudget(
   const query: Partial<ChatTurnRow> = {};
   if (args.sessionId) query.sessionId = args.sessionId;
   if (args.userId) query.userId = args.userId;
+  // ALWAYS include an explicit tenantId predicate when requested. Omitting it
+  // when args.tenantId === ctx.auth.tenantId would aggregate ALL tenants' spend
+  // whenever `bypassTenantScope` is active.
+  if (args.tenantId) query.tenantId = args.tenantId;
   const queryArg = Object.keys(query).length > 0 ? query : undefined;
-  const findOptions = args.since ? { dateFilters: { recordedAt: { gte: args.since } } } : undefined;
+
+  // Primary path: push SUM/COUNT/GROUP BY into SQL (returns <= 3 rows instead of
+  // scanning and hydrating every ChatTurn row in JS).
+  if (typeof turns.aggregate === 'function') {
+    const aggOptions: AggregateOptions = {
+      groupBy: 'role',
+      sum: ['tokensIn', 'tokensOut', 'costUsd'],
+      count: true,
+      ...(args.since ? { dateFilters: { recordedAt: { gte: args.since } } } : {}),
+    };
+    const aggRows = await turns.aggregate(queryArg, aggOptions);
+    const parsedRows = budgetAggregateRowsSchema.safeParse(aggRows);
+    if (!parsedRows.success) {
+      throw ctx.errors.internal('ChatTurn aggregate() returned malformed budget aggregate rows', {
+        code: 'chat.budget_invalid_aggregate',
+      });
+    }
+    let totalTurns = 0;
+    let tokens = 0;
+    let costUsd = 0;
+    let userMessages = 0;
+    for (const r of parsedRows.data) {
+      totalTurns += r.count;
+      tokens += (r.sum_tokensIn ?? 0) + (r.sum_tokensOut ?? 0);
+      costUsd += r.sum_costUsd ?? 0;
+      if (r.role === 'user') userMessages += r.count;
+    }
+    return {
+      turns: totalTurns,
+      tokens,
+      costUsd,
+      userMessages,
+    };
+  }
+
+  // Fallback path for custom test/mock repositories that do not implement aggregate().
+  const findOptions: QueryOptions | undefined = args.since
+    ? { dateFilters: { recordedAt: { gte: args.since } } }
+    : undefined;
   let rows: Pick<
     ChatTurnRow,
-    'sessionId' | 'role' | 'tokensIn' | 'tokensOut' | 'costUsd' | 'recordedAt'
+    'sessionId' | 'tenantId' | 'role' | 'tokensIn' | 'tokensOut' | 'costUsd' | 'recordedAt'
   >[] =
     typeof turns.findManyFields === 'function'
       ? await turns.findManyFields(queryArg, BUDGET_TURN_FIELDS, findOptions)
       : await turns.findMany(queryArg, findOptions);
   if (args.tenantId) {
-    const tenantSessionIds = new Set(
-      (await sessions.findMany({ tenantId: args.tenantId })).map((s) => s.id),
-    );
-    rows = rows.filter((r) => tenantSessionIds.has(r.sessionId));
+    // Defense-in-depth for custom/mock repositories that may ignore query.tenantId:
+    // enforce explicit tenantId matches on rows that carry tenantId, and fall back
+    // to session-based tenant filtering for rows whose repository omitted tenantId.
+    const requestedTenantId = args.tenantId;
+    const rowsWithTenant = rows.filter((r) => r.tenantId !== undefined);
+    const rowsWithoutTenant = rows.filter((r) => r.tenantId === undefined);
+    const matchedWithTenant = rowsWithTenant.filter((r) => r.tenantId === requestedTenantId);
+    if (rowsWithoutTenant.length > 0) {
+      const sessionRows =
+        typeof sessions.findManyFields === 'function'
+          ? await sessions.findManyFields({ tenantId: requestedTenantId }, ['id'])
+          : await sessions.findMany({ tenantId: requestedTenantId });
+      const tenantSessionIds = new Set(sessionRows.map((s) => s.id));
+      rows = [
+        ...matchedWithTenant,
+        ...rowsWithoutTenant.filter((r) => tenantSessionIds.has(r.sessionId)),
+      ];
+    } else {
+      rows = matchedWithTenant;
+    }
   }
   const since = args.since;
   const filtered = since ? rows.filter((r) => new Date(r.recordedAt) >= since) : rows;

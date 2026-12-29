@@ -99,44 +99,55 @@ export function createInMemoryChatSessionStore(seed?: {
     },
 
     async appendTurn(
-      _ctx: ExecutionContext,
+      ctx: ExecutionContext,
       turn: Omit<ChatTurnRow, 'id'>,
       opts: { persistContent: boolean },
     ): Promise<ChatTurnRow> {
+      const session = sessions.get(turn.sessionId);
+      const tenantId =
+        turn.tenantId ??
+        session?.tenantId ??
+        (ctx.auth as { tenantId?: string } | undefined)?.tenantId;
       // The store owns the ordinal; the caller's value is a placeholder.
       const row: ChatTurnRow = {
         ...turn,
+        ...(tenantId ? { tenantId } : {}),
         id: crypto.randomUUID(),
         ordinal: turnsFor(turn.sessionId).length,
         content: opts.persistContent ? turn.content : '',
       };
       turns.push(row);
-      const session = sessions.get(turn.sessionId);
       if (session) session.lastTurnAt = turn.recordedAt;
       return row;
     },
 
     async appendTurnPair(
-      _ctx: ExecutionContext,
+      ctx: ExecutionContext,
       userTurn: Omit<ChatTurnRow, 'id'>,
       assistantTurn: Omit<ChatTurnRow, 'id'>,
       opts: { persistContent: boolean },
     ): Promise<[ChatTurnRow, ChatTurnRow]> {
+      const session = sessions.get(userTurn.sessionId);
+      const fallbackTenantId =
+        session?.tenantId ?? (ctx.auth as { tenantId?: string } | undefined)?.tenantId;
+      const userTenantId = userTurn.tenantId ?? fallbackTenantId;
+      const assistantTenantId = assistantTurn.tenantId ?? fallbackTenantId;
       const baseOrdinal = turnsFor(userTurn.sessionId).length;
       const uRow: ChatTurnRow = {
         ...userTurn,
+        ...(userTenantId ? { tenantId: userTenantId } : {}),
         id: crypto.randomUUID(),
         ordinal: baseOrdinal,
         content: opts.persistContent ? userTurn.content : '',
       };
       const aRow: ChatTurnRow = {
         ...assistantTurn,
+        ...(assistantTenantId ? { tenantId: assistantTenantId } : {}),
         id: crypto.randomUUID(),
         ordinal: baseOrdinal + 1,
         content: opts.persistContent ? assistantTurn.content : '',
       };
       turns.push(uRow, aRow);
-      const session = sessions.get(userTurn.sessionId);
       if (session) session.lastTurnAt = assistantTurn.recordedAt;
       return [uRow, aRow];
     },
@@ -204,7 +215,11 @@ export function createInMemoryChatSessionStore(seed?: {
         const tenantSessionIds = new Set(
           [...sessions.values()].filter((s) => s.tenantId === query.tenantId).map((s) => s.id),
         );
-        rows = rows.filter((t) => tenantSessionIds.has(t.sessionId));
+        rows = rows.filter((t) =>
+          t.tenantId !== undefined
+            ? t.tenantId === query.tenantId
+            : tenantSessionIds.has(t.sessionId),
+        );
       }
       const since = query.since;
       if (since) rows = rows.filter((t) => new Date(t.recordedAt) >= since);
