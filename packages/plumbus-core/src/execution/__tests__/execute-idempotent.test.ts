@@ -3642,21 +3642,33 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       handler: async () => ({ ok: true }),
     }) as unknown as CapabilityContract;
 
-    const spy = vi.spyOn(store, 'claim');
+    // Use a v1-only Date.toISOString() sentinel (v2 reads getTime() without calling toISOString())
+    // to prove v1 hashing is actually deferred on fresh calls when >16 KiB binary bytes are present.
+    let v1Probes = 0;
+    const makeSentinel = () =>
+      Object.assign(new Date(1000), {
+        toISOString() {
+          v1Probes += 1;
+          return '1970-01-01T00:00:01.000Z';
+        },
+      });
 
     // 1. Plain and null-prototype objects with >16 KiB under `toJSON` / `constructor` defer v1.
     const big = new Uint8Array(20_000);
     big[0] = 7;
-    const nullProtoCtor = Object.assign(Object.create(null), { constructor: big });
+    const nullProtoCtor = Object.assign(Object.create(null), {
+      constructor: big,
+      sentinel: makeSentinel(),
+    });
     for (const [key, payload] of [
-      ['r20-plain-tojson', { toJSON: big }],
-      ['r20-plain-ctor', { constructor: big }],
+      ['r20-plain-tojson', { toJSON: big, sentinel: makeSentinel() }],
+      ['r20-plain-ctor', { constructor: big, sentinel: makeSentinel() }],
       ['r20-null-ctor', nullProtoCtor],
     ] as const) {
-      spy.mockClear();
+      v1Probes = 0;
       const res = await executeIdempotent(cap, ctxFor(audit), payload, { key, store });
       expect(res).toMatchObject({ success: true, replayed: false });
-      expect(spy.mock.calls[0]?.[3]?.alternatePayloadHash).toBeUndefined();
+      expect(v1Probes).toBe(0);
     }
 
     // 2. Three references to the same 8 KiB custom Map, custom Set, or memoized toJSON result
@@ -3678,17 +3690,18 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     const directInst = new DirectBinaryJson();
 
     for (const [key, payload] of [
-      ['r20-custom-map-3x', [customMap, customMap, customMap]],
-      ['r20-custom-set-3x', [customSet, customSet, customSet]],
-      ['r20-memo-tojson-3x', [directInst, directInst, directInst]],
+      ['r20-custom-map-3x', { items: [customMap, customMap, customMap], sentinel: makeSentinel() }],
+      ['r20-custom-set-3x', { items: [customSet, customSet, customSet], sentinel: makeSentinel() }],
+      [
+        'r20-memo-tojson-3x',
+        { items: [directInst, directInst, directInst], sentinel: makeSentinel() },
+      ],
     ] as const) {
-      spy.mockClear();
+      v1Probes = 0;
       const res = await executeIdempotent(cap, ctxFor(audit), payload, { key, store });
       expect(res).toMatchObject({ success: true, replayed: false });
-      expect(spy.mock.calls[0]?.[3]?.alternatePayloadHash).toBeUndefined();
+      expect(v1Probes).toBe(0);
     }
-
-    spy.mockRestore();
   });
 
   it('rejects sparse hole-filling and v1-primary sibling mutations on custom-map arrays while preserving inherited data index replay', async () => {
@@ -3804,6 +3817,83 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
         store,
       });
       expect(v1Res.success === false && v1Res.error.code).toBe('idempotency_conflict');
+
+      // 4. In v1-primary mode, a custom-map array with a stable accessor index `[42]` must NOT
+      //    replay a stored `{ a: [] }` record, must run & replay on a fresh key, and a shared
+      //    mutated custom-map array `{ a: x, b: mutGetter, c: x }` must NOT replay `{ a: [1,2], b: 0, c: [] }`.
+      await seed('r21-v1-acc-vs-empty', legacyIdempotencyPayloadHash({ a: [] }), {
+        tag: 'wrong-empty',
+      });
+      const accArr: unknown[] = new Array(1);
+      Object.defineProperty(accArr, '0', {
+        enumerable: true,
+        configurable: true,
+        get: () => 42,
+      });
+      Object.defineProperty(accArr, 'map', {
+        value(fn: (v: unknown, i: number, a: unknown[]) => unknown) {
+          return Array.prototype.map.call(this, fn);
+        },
+        configurable: true,
+      });
+      const vsEmptyRes = await executeIdempotent(
+        cap,
+        ctxFor(audit),
+        { a: accArr },
+        {
+          key: 'r21-v1-acc-vs-empty',
+          store,
+        },
+      );
+      expect(vsEmptyRes.success === false && vsEmptyRes.error.code).toBe('idempotency_conflict');
+
+      const freshAccRes = await executeIdempotent(
+        cap,
+        ctxFor(audit),
+        { a: accArr },
+        {
+          key: 'r21-v1-acc-fresh',
+          store,
+        },
+      );
+      expect(freshAccRes).toMatchObject({ success: true, replayed: false, data: { tag: 'fresh' } });
+      const replayAccRes = await executeIdempotent(
+        cap,
+        ctxFor(audit),
+        { a: accArr },
+        {
+          key: 'r21-v1-acc-fresh',
+          store,
+        },
+      );
+      expect(replayAccRes).toMatchObject({ success: true, replayed: true, data: { tag: 'fresh' } });
+
+      await seed('r21-v1-shared-mut', legacyIdempotencyPayloadHash({ a: [1, 2], b: 0, c: [] }), {
+        tag: 'wrong-shared-empty',
+      });
+      const sharedMutArr = [1, 2];
+      Object.defineProperty(sharedMutArr, 'map', {
+        value(fn: (v: unknown, i: number, a: unknown[]) => unknown) {
+          return Array.prototype.map.call(this, fn);
+        },
+        configurable: true,
+      });
+      const sharedMutInput: Record<string, unknown> = { a: sharedMutArr };
+      Object.defineProperty(sharedMutInput, 'b', {
+        enumerable: true,
+        get() {
+          sharedMutArr[0] = 9;
+          return 0;
+        },
+      });
+      sharedMutInput.c = sharedMutArr;
+      const sharedMutRes = await executeIdempotent(cap, ctxFor(audit), sharedMutInput, {
+        key: 'r21-v1-shared-mut',
+        store,
+      });
+      expect(sharedMutRes.success === false && sharedMutRes.error.code).toBe(
+        'idempotency_conflict',
+      );
     } finally {
       if (prevVersion === undefined) {
         delete process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION;

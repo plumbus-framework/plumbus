@@ -908,7 +908,9 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
             // Verify no sibling getter mutated the live array's length, holes, or own/inherited
             // elements between v2 traversal and v1's custom `map()` invocation (and snapshot
             // current elements before calling custom `map()` so v1-primary mode catches later
-            // mutations before v2 reads them).
+            // mutations before v2 reads them). Never short-circuit with `[]`: in v1-primary
+            // mode this call produces the primary hash, so we only set `disallowAlternateHash`
+            // and always delegate to the real `map()`.
             if (cachedRawArrayElements) {
               const currentLen = (obj as unknown[]).length;
               const cachedLen = cachedProps.get('length');
@@ -917,23 +919,22 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
                 (capturedBoundMapLength !== undefined && currentLen !== capturedBoundMapLength)
               ) {
                 disallowAlternateHash = true;
-                return [];
               }
-              capturedBoundMapLength = currentLen;
+              if (capturedBoundMapLength === undefined) {
+                capturedBoundMapLength = currentLen;
+              }
               for (const [idxKey, expectedRaw] of cachedRawArrayElements) {
                 const live = readArrayIndexRawNoAccessor(idxKey);
                 if (!live.ok) {
                   disallowAlternateHash = true;
-                  return [];
+                  continue;
                 }
                 if (expectedRaw === HOLE_SENTINEL) {
                   if (live.present) {
                     disallowAlternateHash = true;
-                    return [];
                   }
                 } else if (!live.present || !Object.is(live.value, expectedRaw)) {
                   disallowAlternateHash = true;
-                  return [];
                 }
               }
               if (!boundMapSnapshotted) {
@@ -947,7 +948,7 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
                     const live = readArrayIndexRawNoAccessor(key);
                     if (!live.ok) {
                       disallowAlternateHash = true;
-                      return [];
+                      continue;
                     }
                     if (!cachedRawArrayElements.has(key)) {
                       cachedRawArrayElements.set(key, live.present ? live.value : HOLE_SENTINEL);
