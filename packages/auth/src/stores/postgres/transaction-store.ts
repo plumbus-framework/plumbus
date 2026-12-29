@@ -1,4 +1,4 @@
-import { and, eq, gt, inArray, is, lte, sql } from 'drizzle-orm';
+import { and, desc, eq, gt, inArray, is, lte, sql } from 'drizzle-orm';
 import { PgTransaction } from 'drizzle-orm/pg-core';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import type { ConsumedLoginTransaction, LoginTransactionStore } from '../types.js';
@@ -388,6 +388,90 @@ export function createPostgresLoginTransactionStore(
     return resultCount(rows[0]?.count);
   }
 
+  const SKIP_LOCKED_SAVEPOINT = 'plumbus_auth_skip_locked';
+
+  function disableSkipLocked(state: string): void {
+    skipLockedDeletes = false;
+    warnOnce(
+      'skip_locked_unsupported',
+      `login-transaction store cannot use FOR UPDATE SKIP LOCKED (SQLSTATE ${state}); expired ` +
+        'rows are deleted without it, so concurrent deletes can wait on or deadlock with each ' +
+        'other. Grant the application role UPDATE on auth_login_transactions.',
+    );
+  }
+
+  /**
+   * Run a statement with `FOR UPDATE SKIP LOCKED`, falling back to a plain query if the role
+   * lacks `UPDATE` privilege (`42501`) or the backend rejects the clause. Inside a caller
+   * transaction, guards the attempt with a savepoint so a rejected lock clause never aborts
+   * the enclosing transaction.
+   */
+  async function runWithSkipLockedFallback<T>(
+    executor: TxExecutor,
+    inTransaction: boolean,
+    run: (skipLocked: boolean) => Promise<T>,
+  ): Promise<T> {
+    if (!skipLockedDeletes) return run(false);
+
+    if (!inTransaction) {
+      try {
+        return await run(true);
+      } catch (error) {
+        const state = sqlState(error);
+        if (state === undefined || !SKIP_LOCKED_UNSUPPORTED_STATES.has(state)) {
+          throw error;
+        }
+        disableSkipLocked(state);
+        return run(false);
+      }
+    }
+
+    let hasSavepoint = false;
+    let inActiveTx = true;
+    if (typeof executor.execute === 'function') {
+      try {
+        await executor.execute(sql.raw(`savepoint ${SKIP_LOCKED_SAVEPOINT}`));
+        hasSavepoint = true;
+      } catch (spError) {
+        const spState = sqlState(spError);
+        if (spState === '25P01') {
+          inActiveTx = false;
+        } else {
+          throw spError;
+        }
+      }
+    }
+
+    try {
+      const result = await run(true);
+      if (hasSavepoint) {
+        await executor.execute(sql.raw(`release savepoint ${SKIP_LOCKED_SAVEPOINT}`));
+      }
+      return result;
+    } catch (error) {
+      const state = sqlState(error);
+      if (state === undefined || !SKIP_LOCKED_UNSUPPORTED_STATES.has(state)) {
+        if (hasSavepoint) {
+          try {
+            await executor.execute(sql.raw(`rollback to savepoint ${SKIP_LOCKED_SAVEPOINT}`));
+            await executor.execute(sql.raw(`release savepoint ${SKIP_LOCKED_SAVEPOINT}`));
+          } catch {
+            // Enclosing transaction may already be broken; propagate the original error.
+          }
+        }
+        throw error;
+      }
+      if (hasSavepoint) {
+        await executor.execute(sql.raw(`rollback to savepoint ${SKIP_LOCKED_SAVEPOINT}`));
+        await executor.execute(sql.raw(`release savepoint ${SKIP_LOCKED_SAVEPOINT}`));
+      } else if (inActiveTx) {
+        throw error;
+      }
+      disableSkipLocked(state);
+      return run(false);
+    }
+  }
+
   /**
    * Delete up to `EXPIRED_DELETE_BATCH_SIZE` expired rows using the `expires_at` index.
    *
@@ -395,7 +479,7 @@ export function createPostgresLoginTransactionStore(
    * `FOR UPDATE SKIP LOCKED` makes each take rows nobody else is deleting: without it they
    * lock the same rows in different orders and wait on, or deadlock (`40P01`) with, each
    * other. A role without the UPDATE privilege cannot take row locks; it falls back to the
-   * plain delete.
+   * plain delete (using a savepoint when inside a caller transaction).
    */
   async function deleteExpiredBatch(now: Date): Promise<number> {
     const run = async (skipLocked: boolean): Promise<number> => {
@@ -412,24 +496,7 @@ export function createPostgresLoginTransactionStore(
         .returning({ id: t.id });
       return deleted.length;
     };
-    if (!skipLockedDeletes) return run(false);
-    try {
-      return await run(true);
-    } catch (error) {
-      const state = sqlState(error);
-      // Inside a caller transaction the failed statement already aborted it: nothing to retry.
-      if (callerTx || state === undefined || !SKIP_LOCKED_UNSUPPORTED_STATES.has(state)) {
-        throw error;
-      }
-      skipLockedDeletes = false;
-      warnOnce(
-        'skip_locked_unsupported',
-        `login-transaction store cannot use FOR UPDATE SKIP LOCKED (SQLSTATE ${state}); expired ` +
-          'rows are deleted without it, so concurrent deletes can wait on or deadlock with each ' +
-          'other. Grant the application role UPDATE on auth_login_transactions.',
-      );
-      return run(false);
-    }
+    return runWithSkipLockedFallback(db, callerTx, run);
   }
 
   /**
@@ -469,10 +536,12 @@ export function createPostgresLoginTransactionStore(
     executor: TxExecutor,
     now: Date,
     limit: number,
+    skipLocked: boolean,
   ): Promise<EvictionCounts> {
     const maxBatch = MAX_EVICTIONS_PER_CREATE;
     const countLimit = limit + maxBatch - 1;
     const nowIso = now.toISOString();
+    const expiredLockClause = skipLocked ? sql.raw('for update skip locked') : sql.empty();
     return evictionCounts(
       await executor.execute(sql`
         with overflow_budget as (
@@ -493,6 +562,7 @@ export function createPostgresLoginTransactionStore(
              and r.expires_at <= ${nowIso}::timestamptz
            order by r.expires_at asc, r.id asc
            limit (select to_evict from overflow_budget)
+           ${expiredLockClause}
         ),
         live_budget as (
           select greatest(
@@ -571,10 +641,12 @@ export function createPostgresLoginTransactionStore(
     executor: TxExecutor,
     now: Date,
     limit: number,
+    skipLocked: boolean,
   ): Promise<EvictionCounts> {
     const maxBatch = MAX_EVICTIONS_PER_CREATE;
     const countLimit = limit + maxBatch - 1;
     const nowIso = now.toISOString();
+    const expiredLockClause = skipLocked ? sql.raw('for update skip locked') : sql.empty();
     return evictionCounts(
       await executor.execute(sql`
         with overflow_budget as (
@@ -595,6 +667,7 @@ export function createPostgresLoginTransactionStore(
              and ${t.expiresAt} <= ${nowIso}::timestamptz
            order by ${t.expiresAt} asc, ${t.id} asc
            limit (select to_evict from overflow_budget)
+           ${expiredLockClause}
         ),
         live_victims as (
           select ${t.id}
@@ -634,13 +707,16 @@ export function createPostgresLoginTransactionStore(
     limit: number,
     fair: boolean,
   ): Promise<EvictionCounts & { skipped: boolean }> {
-    const runStatement = (executor: TxExecutor) =>
-      fair ? evictFair(executor, now, limit) : evictOldest(executor, now, limit);
+    const runStatement = (executor: TxExecutor, skipLocked: boolean) =>
+      fair
+        ? evictFair(executor, now, limit, skipLocked)
+        : evictOldest(executor, now, limit, skipLocked);
 
     if (serializeEviction && typeof db.transaction === 'function') {
-      for (let attempt = 0; attempt < 2; attempt++) {
+      for (let attempt = 0; attempt < 3; attempt++) {
         let prepared = false;
         const explicitReadCommitted = !callerTx && needsExplicitReadCommitted;
+        const attemptedSkipLocked = skipLockedDeletes;
         try {
           return await db.transaction(
             async (tx) => {
@@ -655,7 +731,9 @@ export function createPostgresLoginTransactionStore(
               if (lockStatus === 'busy') {
                 return { countBefore: 0, evicted: 0, skipped: true };
               }
-              const res = await runStatement(tx);
+              const res = callerTx
+                ? await runWithSkipLockedFallback(tx, true, (sl) => runStatement(tx, sl))
+                : await runStatement(tx, attemptedSkipLocked);
               return { ...res, skipped: false };
             },
             explicitReadCommitted ? EVICT_TRANSACTION : undefined,
@@ -664,8 +742,19 @@ export function createPostgresLoginTransactionStore(
           if (error instanceof RetryWithReadCommittedError) {
             continue;
           }
-          if (prepared) throw error;
           const state = sqlState(error);
+          if (prepared) {
+            if (
+              !callerTx &&
+              attemptedSkipLocked &&
+              state !== undefined &&
+              SKIP_LOCKED_UNSUPPORTED_STATES.has(state)
+            ) {
+              disableSkipLocked(state);
+              continue;
+            }
+            throw error;
+          }
           if (state !== undefined && SERIALIZATION_UNSUPPORTED_STATES.has(state)) {
             serializeEviction = false;
           }
@@ -674,7 +763,7 @@ export function createPostgresLoginTransactionStore(
       }
     }
 
-    const res = await runStatement(db);
+    const res = await runWithSkipLockedFallback(db, callerTx, (sl) => runStatement(db, sl));
     return { ...res, skipped: false };
   }
 
@@ -874,25 +963,16 @@ export function createPostgresLoginTransactionStore(
     },
     async evictOldestForBinding(q) {
       const keep = Math.max(0, Math.floor(q.keep));
-      const rows = resultRows(
-        await db.execute(sql`
-          with overflow as (
-            select ${t.id}
-              from ${t}
-             where ${t.applicationId} = ${q.applicationId}
-               and ${t.browserBindingHash} = ${q.browserBindingHash}
-             order by ${t.createdAt} desc, ${t.id} desc
-             offset ${keep}
-          ),
-          deleted as (
-            delete from ${t}
-             where ${t.id} in (select id from overflow)
-            returning ${t.id}
-          )
-          select count(*)::int as evicted from deleted
-        `),
-      );
-      return Number(rows[0]?.evicted ?? 0);
+      const overflow = db
+        .select({ id: t.id })
+        .from(t)
+        .where(
+          and(eq(t.applicationId, q.applicationId), eq(t.browserBindingHash, q.browserBindingHash)),
+        )
+        .orderBy(desc(t.createdAt), desc(t.id))
+        .offset(keep);
+      const evicted = await db.delete(t).where(inArray(t.id, overflow)).returning({ id: t.id });
+      return evicted.length;
     },
     async deleteExpired(now) {
       let totalDeleted = 0;

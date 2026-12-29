@@ -1,7 +1,7 @@
 import type { SQL } from 'drizzle-orm';
 import { PgDialect, PgTransaction } from 'drizzle-orm/pg-core';
-import { drizzle } from 'drizzle-orm/postgres-js';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
+import { drizzle } from 'drizzle-orm/postgres-js';
 import { describe, expect, it, vi } from 'vitest';
 import { createStorageProtection } from '../../crypto/protection.js';
 import { createSessionManager } from '../../sessions/manager.js';
@@ -312,12 +312,29 @@ function createSimPostgres(options: SimOptions = {}) {
           return [{ estimate: Math.max(liveTuples, Math.trunc(reltuples)) }];
         }
 
+        // SAVEPOINT / RELEASE SAVEPOINT / ROLLBACK TO SAVEPOINT
+        if (lower.startsWith('savepoint ')) {
+          if (!txState) {
+            throw Object.assign(new Error('SAVEPOINT can only be used in transaction blocks'), {
+              code: '25P01',
+            });
+          }
+          return [];
+        }
+        if (lower.startsWith('release savepoint ') || lower.startsWith('rollback to savepoint ')) {
+          return [];
+        }
+
         // Single-statement expired-first multi-bucket fair eviction with in-statement overflow_budget CTE
         if (
           lower.includes('with overflow_budget as') &&
           lower.includes('top_buckets as') &&
           lower.includes('"auth_login_transactions"')
         ) {
+          const skipLocked = lower.includes('for update skip locked');
+          if (skipLocked && options.skipLockedDenied) {
+            throw Object.assign(new Error('permission denied for table'), { code: '42501' });
+          }
           const maxBatch = Number(params[0]);
           const cap = Number(params[1]);
           const countLimit = Number(params[2]);
@@ -329,13 +346,21 @@ function createSimPostgres(options: SimOptions = {}) {
           }
 
           // 1. Always evict expired rows first (expires_at <= now)
-          const expiredVictims = transactions
+          const expiredCandidates = transactions
             .filter((row) => row.expiresAt.getTime() <= nowMs)
             .sort((a, b) => {
               const dt = a.expiresAt.getTime() - b.expiresAt.getTime();
               return dt !== 0 ? dt : a.id.localeCompare(b.id);
-            })
-            .slice(0, toEvict);
+            });
+          if (
+            !skipLocked &&
+            expiredCandidates.slice(0, toEvict).some((r) => lockedTxIds.has(r.id))
+          ) {
+            throw Object.assign(new Error('deadlock detected'), { code: '40P01' });
+          }
+          const expiredVictims = (
+            skipLocked ? expiredCandidates.filter((r) => !lockedTxIds.has(r.id)) : expiredCandidates
+          ).slice(0, toEvict);
           const victimIds = new Set(expiredVictims.map((v) => v.id));
           const liveBudget = Math.max(0, toEvict - expiredVictims.length);
 
@@ -413,6 +438,10 @@ function createSimPostgres(options: SimOptions = {}) {
           lower.includes('live_victims as') &&
           lower.includes('"auth_login_transactions"')
         ) {
+          const skipLocked = lower.includes('for update skip locked');
+          if (skipLocked && options.skipLockedDenied) {
+            throw Object.assign(new Error('permission denied for table'), { code: '42501' });
+          }
           const maxBatch = Number(params[0]);
           const cap = Number(params[1]);
           const countLimit = Number(params[2]);
@@ -422,13 +451,21 @@ function createSimPostgres(options: SimOptions = {}) {
           if (toEvict <= 0) {
             return [{ count_before: cappedCount, evicted: 0 }];
           }
-          const expiredVictims = transactions
+          const expiredCandidates = transactions
             .filter((row) => row.expiresAt.getTime() <= nowMs)
             .sort((a, b) => {
               const dt = a.expiresAt.getTime() - b.expiresAt.getTime();
               return dt !== 0 ? dt : a.id.localeCompare(b.id);
-            })
-            .slice(0, toEvict);
+            });
+          if (
+            !skipLocked &&
+            expiredCandidates.slice(0, toEvict).some((r) => lockedTxIds.has(r.id))
+          ) {
+            throw Object.assign(new Error('deadlock detected'), { code: '40P01' });
+          }
+          const expiredVictims = (
+            skipLocked ? expiredCandidates.filter((r) => !lockedTxIds.has(r.id)) : expiredCandidates
+          ).slice(0, toEvict);
           const victimIds = new Set(expiredVictims.map((v) => v.id));
           const liveBudget = Math.max(0, toEvict - expiredVictims.length);
           if (liveBudget > 0) {
@@ -468,8 +505,23 @@ function createSimPostgres(options: SimOptions = {}) {
           return [{ evicted: victimIds.size }];
         }
 
-        // delete expired or evictOldest on auth_login_transactions
+        // delete expired, evictOldestForBinding, or consume on auth_login_transactions
         if (lower.startsWith('delete from "auth_login_transactions"')) {
+          if (lower.includes('browser_binding_hash" =') && lower.includes('order by')) {
+            const appId = String(params[0]);
+            const bindingHash = String(params[1]);
+            const keep = lower.includes(' offset ') ? Number(params[2]) : 0;
+            const matching = transactions
+              .filter((r) => r.applicationId === appId && r.browserBindingHash === bindingHash)
+              .sort((a, b) => {
+                const dt = b.createdAt.getTime() - a.createdAt.getTime();
+                return dt !== 0 ? dt : b.id.localeCompare(a.id);
+              });
+            const victims = matching.slice(keep);
+            const victimIds = new Set(victims.map((r) => r.id));
+            transactions = transactions.filter((r) => !victimIds.has(r.id));
+            return arrayMode ? victims.map((r) => [r.id]) : victims.map((r) => ({ id: r.id }));
+          }
           if (lower.includes('expires_at" <=')) {
             const now = new Date(String(params[0])).getTime();
             const lim = Number(params[1] ?? 1000);
@@ -1711,7 +1763,9 @@ describe('postgres login transaction store optimizations', () => {
       now: new Date(now.getTime() + 10_000),
     });
     expect(sim.queryLog).toHaveLength(2);
-    expect(sim.queryLog[0]).toContain('with overflow as');
+    expect(sim.queryLog[0]?.toLowerCase()).toMatch(
+      /^delete from "auth_login_transactions".*returning "id"$/,
+    );
     expect(sim.queryLog[1]?.toLowerCase()).toMatch(/^insert into/);
     const bindingHash = protection.hmac('binding-hmac', 'returning-browser');
     expect(sim.transactions.filter((r) => r.browserBindingHash === bindingHash)).toHaveLength(3);
@@ -2268,6 +2322,97 @@ describe('postgres login transaction store optimizations', () => {
     } finally {
       warn.mockRestore();
     }
+  });
+
+  it('overflow eviction skips locked expired rows at capacity instead of blocking (both fair and legacy paths)', async () => {
+    const cap = 100;
+    for (const hasClientBucket of [true, false]) {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      try {
+        const sim = createSimPostgres({ hasClientBucket });
+        const lockedExpired = seedTxRows('locked-exp', cap, { expiresAtMs: 5_000 });
+        sim.transactions = [...lockedExpired];
+        for (const row of lockedExpired) sim.lockedTxIds.add(row.id);
+
+        const store = createPostgresLoginTransactionStore(sim.db, {
+          maxOutstandingTransactions: cap,
+        });
+        // Locked expired rows hold the table at capacity (100/100); create() must not
+        // select those locked rows again in evictFair/evictOldest.
+        await store.create(makeTxRecord('after-locked', 100_000, 'bucket-ok'));
+        expect(sim.transactions).toHaveLength(cap + 1);
+        const evictQueries = sim.queryLog.filter((q) => q.includes('with overflow_budget as'));
+        expect(evictQueries.length).toBeGreaterThanOrEqual(1);
+        expect(evictQueries.every((q) => q.includes('for update skip locked'))).toBe(true);
+      } finally {
+        warn.mockRestore();
+      }
+    }
+  });
+
+  it('falls back via savepoint on 42501 inside caller transactions without aborting the transaction', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const sim = createSimPostgres({ skipLockedDenied: true });
+      sim.transactions = seedTxRows('exp', 50, { expiresAtMs: 5_000 });
+
+      await sim.db.transaction(async (tx) => {
+        expect(tx).toBeInstanceOf(PgTransaction);
+        const store = createPostgresLoginTransactionStore(tx as unknown as PostgresJsDatabase, {
+          maxOutstandingTransactions: 40,
+        });
+        const deleted = await store.deleteExpired(new Date(BASE_MS + 10_000));
+        expect(deleted).toBe(50);
+        // Caller transaction remains usable after savepoint rollback + plain fallback
+        await store.create(makeTxRecord('inside-tx', 20_000, 'bucket-tx'));
+      });
+
+      expect(sim.transactions.map((r) => r.stateHash)).toEqual(['state-inside-tx']);
+      expect(sim.queryLog.some((q) => q.toLowerCase().startsWith('savepoint '))).toBe(true);
+      expect(sim.queryLog.some((q) => q.toLowerCase().startsWith('rollback to savepoint '))).toBe(
+        true,
+      );
+      expect(sim.stats().rollbacks).toBe(0);
+      expect(sim.stats().commits).toBe(1);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('evictOldestForBinding reports exact evicted counts on opaque drivers (keep > 0 and keep = 0)', async () => {
+    const sim = createSimPostgres();
+    for (let i = 0; i < 5; i++) {
+      sim.transactions.push({
+        id: `b-${i}`,
+        applicationId: 'app-1',
+        stateHash: `state-b-${i}`,
+        browserBindingHash: 'bind-opaque',
+        providerId: 'oidc',
+        payloadEnvelope: 'env',
+        clientBucket: 'bucket-1',
+        schemaVersion: 1,
+        createdAt: new Date(BASE_MS + i * 1_000),
+        expiresAt: new Date(BASE_MS + 600_000),
+      });
+    }
+    const store = createPostgresLoginTransactionStore(withExecuteHook(sim.db, opaqueExecute));
+    await expect(
+      store.evictOldestForBinding({
+        applicationId: 'app-1',
+        browserBindingHash: 'bind-opaque',
+        keep: 2,
+      }),
+    ).resolves.toBe(3);
+    expect(sim.transactions).toHaveLength(2);
+
+    await expect(
+      store.evictOldestForBinding({
+        applicationId: 'app-1',
+        browserBindingHash: 'bind-opaque',
+        keep: 0,
+      }),
+    ).resolves.toBe(2);
+    expect(sim.transactions).toHaveLength(0);
   });
 });
 
