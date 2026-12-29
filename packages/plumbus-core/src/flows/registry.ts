@@ -3,15 +3,9 @@ import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { FlowDefinition } from '../types/flow.js';
 
-const EMPTY_FLOWS: readonly FlowDefinition[] = Object.freeze([]);
-
-/**
- * Registry that holds all discovered/registered flow definitions,
- * indexed by name for lookup during execution and event triggering.
- */
 export class FlowRegistry {
   private flows = new Map<string, FlowDefinition>();
-  private flowsByTriggerEvent = new Map<string, readonly FlowDefinition[]>();
+  private flowsByTriggerEvent = new Map<string, FlowDefinition[]>();
   private hasUnfrozenFlows = false;
 
   /**
@@ -28,10 +22,11 @@ export class FlowRegistry {
     const triggerEvent = flow.trigger?.event;
     if (triggerEvent !== undefined) {
       const existing = this.flowsByTriggerEvent.get(triggerEvent);
-      this.flowsByTriggerEvent.set(
-        triggerEvent,
-        Object.freeze(existing ? [...existing, flow] : [flow]),
-      );
+      if (existing) {
+        existing.push(flow);
+      } else {
+        this.flowsByTriggerEvent.set(triggerEvent, [flow]);
+      }
     }
   }
 
@@ -79,7 +74,8 @@ export class FlowRegistry {
     if (this.hasUnfrozenFlows) {
       return this.getAll().filter((f) => f.trigger?.event === eventType);
     }
-    return (this.flowsByTriggerEvent.get(eventType) ?? EMPTY_FLOWS) as FlowDefinition[];
+    const indexed = this.flowsByTriggerEvent.get(eventType);
+    return indexed ? indexed.slice() : [];
   }
 
   /**

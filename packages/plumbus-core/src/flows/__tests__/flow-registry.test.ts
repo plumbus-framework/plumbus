@@ -82,17 +82,16 @@ describe('FlowRegistry', () => {
     reg.register(f1);
     const snap1 = reg.getByTriggerEvent('order.created');
     expect(snap1.map((f) => f.name)).toEqual(['a']);
-    expect(Object.isFrozen(snap1)).toBe(true);
 
-    // Caller mutation cannot poison the trigger index.
-    expect(() => {
-      snap1.push(f2);
-    }).toThrow(TypeError);
+    // Caller mutation (push/sort) works on the returned mutable array and cannot poison the index.
+    snap1.push(f2);
+    expect(reg.getByTriggerEvent('order.created').map((f) => f.name)).toEqual(['a']);
 
     reg.register(f2);
     const snap2 = reg.getByTriggerEvent('order.created');
     expect(snap2.map((f) => f.name)).toEqual(['a', 'b']);
-    expect(snap1.map((f) => f.name)).toEqual(['a']);
+    snap2.reverse();
+    expect(reg.getByTriggerEvent('order.created').map((f) => f.name)).toEqual(['a', 'b']);
   });
 
   it('getByTriggerEvent() observes trigger mutations on unfrozen flow objects', () => {

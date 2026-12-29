@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { defineFlow } from '../../define/defineFlow.js';
-import { FlowRegistry } from '../registry.js';
 import { createFlowService } from '../flow-service.js';
+import { FlowRegistry } from '../registry.js';
 
 describe('FlowService', () => {
   function mockEngine() {
@@ -121,9 +121,10 @@ describe('FlowService', () => {
     const desc = svc.describe?.('too-many-optionals');
     expect(desc?.inputSchema).toBeDefined();
     expect(desc?.parameters).toBeUndefined();
-    // Repeated call returns the same cached degraded description.
+    // Repeated call returns an equivalent cloned degraded description.
     const desc2 = svc.describe?.('too-many-optionals');
-    expect(desc2).toBe(desc);
+    expect(desc2).toEqual(desc);
+    expect(desc2).not.toBe(desc);
     expect(desc2?.parameters).toBeUndefined();
   });
 
@@ -144,20 +145,87 @@ describe('FlowService', () => {
     const second = svc.describe?.('cached-flow');
 
     expect(first).toBeDefined();
-    expect(second).toBe(first);
-    expect(Object.isFrozen(first)).toBe(true);
-    expect(Object.isFrozen(first?.inputSchema)).toBe(true);
-    expect(Object.isFrozen(first?.parameters)).toBe(true);
+    expect(second).toEqual(first);
+    expect(second).not.toBe(first);
 
-    expect(() => {
-      (first as unknown as Record<string, unknown>).description = 'poisoned';
-    }).toThrow(TypeError);
-    expect(() => {
-      (first?.inputSchema as Record<string, unknown>).type = 'poisoned';
-    }).toThrow(TypeError);
+    // Mutating the returned object/schema must NOT poison subsequent calls.
+    (first as unknown as Record<string, unknown>).description = 'poisoned';
+    (first?.inputSchema as Record<string, unknown>).type = 'poisoned';
 
     expect(svc.describe?.('cached-flow')?.description).toBe('Cached flow description');
     expect(svc.describe?.('cached-flow')?.inputSchema.type).toBe('object');
+  });
+
+  it('describe() bypasses cache for dynamic defaults, never freezes app-owned defaults or TypedArrays, and isolates _def/safeParse fields', () => {
+    const engine = mockEngine();
+    const registry = new FlowRegistry();
+
+    let activeTenant = 'tenant-a';
+    registry.register(
+      defineFlow({
+        name: 'tenant-default-flow',
+        domain: 'orders',
+        input: z.object({
+          tenant: z.string().default(() => activeTenant),
+        }),
+        steps: [{ type: 'capability', name: 'stepA' }],
+      }),
+    );
+
+    const appOwnedDefault = { list: [1] };
+    const typedDefault = new Uint8Array([1, 2, 3]);
+    registry.register(
+      defineFlow({
+        name: 'object-default-flow',
+        domain: 'orders',
+        input: z.object({
+          cfg: z.any().default(appOwnedDefault),
+          bytes: z.any().default(typedDefault),
+        }),
+        steps: [{ type: 'capability', name: 'stepA' }],
+      }),
+    );
+
+    registry.register(
+      defineFlow({
+        name: 'zod-named-props-flow',
+        domain: 'orders',
+        input: z.object({
+          _def: z.string(),
+          safeParse: z.string(),
+          other: z.number(),
+        }),
+        steps: [{ type: 'capability', name: 'stepA' }],
+      }),
+    );
+
+    const svc = createFlowService(engine as any, auth, registry);
+
+    // Tenant-dependent default function is evaluated fresh per call (no cross-tenant leak).
+    const descA = svc.describe?.('tenant-default-flow');
+    activeTenant = 'tenant-b';
+    const descB = svc.describe?.('tenant-default-flow');
+    expect(
+      (descA?.inputSchema.properties as Record<string, Record<string, unknown>>)?.tenant?.default,
+    ).toBe('tenant-a');
+    expect(
+      (descB?.inputSchema.properties as Record<string, Record<string, unknown>>)?.tenant?.default,
+    ).toBe('tenant-b');
+
+    // App-owned defaults and non-empty TypedArray defaults never throw or get frozen.
+    const objDesc = svc.describe?.('object-default-flow');
+    expect(objDesc).toBeDefined();
+    expect(Object.isFrozen(appOwnedDefault)).toBe(false);
+    appOwnedDefault.list.push(2);
+    expect(appOwnedDefault.list).toEqual([1, 2]);
+
+    // Properties named `_def` and `safeParse` are properly cloned and isolated.
+    const named1 = svc.describe?.('zod-named-props-flow');
+    const namedProps1 = named1?.inputSchema.properties as Record<string, Record<string, unknown>>;
+    namedProps1.other = { type: 'poisoned' };
+    const named2 = svc.describe?.('zod-named-props-flow');
+    const namedProps2 = named2?.inputSchema.properties as Record<string, Record<string, unknown>>;
+    expect(namedProps2.other?.type).toBe('number');
   });
 
   it('describe() does not cache unfrozen flow definitions so mutations are observed', () => {

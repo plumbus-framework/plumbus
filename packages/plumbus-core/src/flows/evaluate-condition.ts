@@ -30,8 +30,8 @@ export function normalizeFlowConditionExpression(expression: string): string {
 type CompareOp = '===' | '!==' | '==' | '!=' | '>=' | '<=' | '>' | '<';
 
 type ConditionNode =
-  | { readonly kind: 'or'; readonly left: ConditionNode; readonly right: ConditionNode }
-  | { readonly kind: 'and'; readonly left: ConditionNode; readonly right: ConditionNode }
+  | { readonly kind: 'or'; readonly operands: readonly ConditionNode[] }
+  | { readonly kind: 'and'; readonly operands: readonly ConditionNode[] }
   | { readonly kind: 'not'; readonly arg: ConditionNode }
   | {
       readonly kind: 'cmp';
@@ -82,6 +82,23 @@ function compileFlowCondition(expression: string): ConditionNode {
   }
 }
 
+function evalCompiledCondition(ast: ConditionNode, state: unknown, expression: string): boolean {
+  const stateRoot =
+    state !== null && typeof state === 'object' ? (state as Record<string, unknown>) : {};
+  try {
+    return Boolean(evalNode(ast, stateRoot));
+  } catch (err) {
+    if (err instanceof FlowConditionError) {
+      throw err;
+    }
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new FlowConditionError(
+      `Invalid flow condition: ${detail}. ${FLOW_CONDITION_SYNTAX_HINT}`,
+      expression,
+    );
+  }
+}
+
 /**
  * Evaluate a boolean flow condition against flow state.
  * Returns false on empty expression. Throws FlowConditionError on invalid syntax.
@@ -89,9 +106,7 @@ function compileFlowCondition(expression: string): ConditionNode {
 export function evaluateFlowCondition(expression: string, state: unknown): boolean {
   const cached = conditionAstCache.get(expression);
   if (cached !== undefined) {
-    const stateRoot =
-      state !== null && typeof state === 'object' ? (state as Record<string, unknown>) : {};
-    return Boolean(evalNode(cached, stateRoot));
+    return evalCompiledCondition(cached, state, expression);
   }
 
   const trimmed = expression.trim();
@@ -111,9 +126,7 @@ export function evaluateFlowCondition(expression: string, state: unknown): boole
     conditionAstCache.set(expression, ast);
   }
 
-  const stateRoot =
-    state !== null && typeof state === 'object' ? (state as Record<string, unknown>) : {};
-  return Boolean(evalNode(ast, stateRoot));
+  return evalCompiledCondition(ast, state, expression);
 }
 
 type Token =
@@ -148,21 +161,27 @@ class ConditionParser {
   }
 
   private parseOr(): ConditionNode {
-    let left = this.parseAnd();
-    while (this.matchOp('||')) {
-      const right = this.parseAnd();
-      left = { kind: 'or', left, right };
+    const first = this.parseAnd();
+    if (!this.matchOp('||')) {
+      return first;
     }
-    return left;
+    const operands: ConditionNode[] = [first, this.parseAnd()];
+    while (this.matchOp('||')) {
+      operands.push(this.parseAnd());
+    }
+    return { kind: 'or', operands };
   }
 
   private parseAnd(): ConditionNode {
-    let left = this.parseNot();
-    while (this.matchOp('&&')) {
-      const right = this.parseNot();
-      left = { kind: 'and', left, right };
+    const first = this.parseNot();
+    if (!this.matchOp('&&')) {
+      return first;
     }
-    return left;
+    const operands: ConditionNode[] = [first, this.parseNot()];
+    while (this.matchOp('&&')) {
+      operands.push(this.parseNot());
+    }
+    return { kind: 'and', operands };
   }
 
   private parseNot(): ConditionNode {
@@ -343,10 +362,25 @@ function tokenize(source: string): Token[] {
 
 function evalNode(node: ConditionNode, state: Record<string, unknown>): unknown {
   switch (node.kind) {
-    case 'or':
-      return Boolean(evalNode(node.left, state)) || Boolean(evalNode(node.right, state));
-    case 'and':
-      return Boolean(evalNode(node.left, state)) && Boolean(evalNode(node.right, state));
+    case 'or': {
+      // Evaluate iteratively (avoiding deep recursion on long chains) and eagerly
+      // across all operands so evaluation errors match the original recursive-descent
+      // evaluator semantics.
+      let result = false;
+      for (let i = 0; i < node.operands.length; i += 1) {
+        const rhs = evalNode(node.operands[i] as ConditionNode, state);
+        result = result || Boolean(rhs);
+      }
+      return result;
+    }
+    case 'and': {
+      let result = true;
+      for (let i = 0; i < node.operands.length; i += 1) {
+        const rhs = evalNode(node.operands[i] as ConditionNode, state);
+        result = result && Boolean(rhs);
+      }
+      return result;
+    }
     case 'not':
       return !evalNode(node.arg, state);
     case 'cmp':

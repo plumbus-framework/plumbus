@@ -2,7 +2,7 @@
 // Outbox backlog, dead-letter management, and event replay.
 
 import type { Command } from 'commander';
-import { and, desc, eq, gte, inArray, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, sql } from 'drizzle-orm';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import { loadAppConfig } from '../../config/index.js';
 import { closeDatabaseConnection, resolveDatabaseConnection } from '../../data/connection.js';
@@ -12,7 +12,6 @@ import { resolveRuntimeQueues } from '../../runtime/queue-factory.js';
 import { type EventEnvelope, TrustedReplayActor } from '../../types/event.js';
 import { info, error as logError } from '../utils.js';
 
-const IDEMPOTENCY_DELETE_CHUNK_SIZE = 500;
 const FALLBACK_PUBLISH_CONCURRENCY = 10;
 
 async function publishEnvelopesBatched(
@@ -62,7 +61,9 @@ export interface ReplayOutboxOptions {
 
 /**
  * Re-dispatch one outbox event by ID or a bulk range of dispatched events (`from`).
- * Batches idempotency clears and queue publishes to avoid 2N round-trips on bulk replay.
+ * Batches queue publishes via `publishMany` when `--consumer` is not set; when
+ * `--consumer` is set, clears idempotency and publishes sequentially per event so
+ * a mid-batch publish failure never deletes idempotency records for unattempted events.
  */
 export async function replayOutboxEvents(
   db: PostgresJsDatabase,
@@ -82,21 +83,6 @@ export async function replayOutboxEvents(
       return 0;
     }
 
-    if (opts.consumer) {
-      const eventIds = rows.map((row) => row.id);
-      for (let i = 0; i < eventIds.length; i += IDEMPOTENCY_DELETE_CHUNK_SIZE) {
-        const chunk = eventIds.slice(i, i + IDEMPOTENCY_DELETE_CHUNK_SIZE);
-        await db
-          .delete(idempotencyTable)
-          .where(
-            and(
-              inArray(idempotencyTable.eventId, chunk),
-              eq(idempotencyTable.consumerId, opts.consumer),
-            ),
-          );
-      }
-    }
-
     const envelopes: EventEnvelope[] = rows.map((row) => ({
       id: row.id,
       eventType: row.eventType,
@@ -107,6 +93,21 @@ export async function replayOutboxEvents(
       correlationId: row.correlationId,
       payload: row.payload as Record<string, unknown>,
     }));
+
+    if (opts.consumer) {
+      for (const envelope of envelopes) {
+        await db
+          .delete(idempotencyTable)
+          .where(
+            and(
+              eq(idempotencyTable.eventId, envelope.id),
+              eq(idempotencyTable.consumerId, opts.consumer),
+            ),
+          );
+        await queue.publish(envelope);
+      }
+      return rows.length;
+    }
 
     await publishEnvelopesBatched(queue, envelopes);
     return rows.length;

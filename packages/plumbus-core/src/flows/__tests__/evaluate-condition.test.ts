@@ -126,11 +126,32 @@ describe('evaluateFlowCondition', () => {
     expect(getFlowConditionCacheSize()).toBeLessThanOrEqual(1024);
   });
 
-  it('evaluates very long valid expressions without caching them', () => {
+  it('evaluates very long valid expressions without caching them or overflowing the call stack', () => {
     clearFlowConditionCache();
     const longExpr = Array.from({ length: 400 }, (_, i) => `state.k${i} === ${i}`).join(' || ');
     expect(longExpr.length).toBeGreaterThan(4096);
     expect(evaluateFlowCondition(longExpr, { k399: 399 })).toBe(true);
     expect(getFlowConditionCacheSize()).toBe(0);
+
+    const hugeOrChain = Array.from({ length: 20_000 }, () => 'false').join(' || ');
+    expect(evaluateFlowCondition(hugeOrChain, {})).toBe(false);
+    expect(getFlowConditionCacheSize()).toBe(0);
+  });
+
+  it('wraps runtime comparison TypeErrors in FlowConditionError on both cache miss and cache hit, and evaluates boolean operands eagerly', () => {
+    clearFlowConditionCache();
+    const brokenPrimitive = { x: { valueOf: 1, toString: 1 } };
+    // Cache miss
+    expect(() => evaluateFlowCondition('state.x > 1', brokenPrimitive)).toThrow(FlowConditionError);
+    // Cache hit
+    expect(getFlowConditionCacheSize()).toBe(1);
+    expect(() => evaluateFlowCondition('state.x > 1', brokenPrimitive)).toThrow(FlowConditionError);
+    // Eager boolean evaluation matches original recursive-descent behavior
+    expect(() => evaluateFlowCondition('true || state.x > 1', brokenPrimitive)).toThrow(
+      FlowConditionError,
+    );
+    expect(() => evaluateFlowCondition('false && state.x > 1', brokenPrimitive)).toThrow(
+      FlowConditionError,
+    );
   });
 });

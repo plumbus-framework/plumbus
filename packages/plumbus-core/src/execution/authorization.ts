@@ -182,8 +182,9 @@ export function evaluateAccess(
 }
 
 /**
- * Allocation-free boolean access check using caller roles pre-resolved once via
- * `resolveAuthRoles(auth)`. Semantics are identical to `evaluateAccess(policy, auth).allowed`.
+ * Allocation-free boolean access check using caller roles pre-resolved once (with
+ * `AuthRole.System` included when `auth.internal === true`). Semantics are identical
+ * to `evaluateAccess(policy, auth).allowed`.
  */
 export function isAccessAllowedWithRoles(
   policy: AccessPolicy | undefined,

@@ -2,8 +2,13 @@ import { zodToJsonSchema } from 'zod-to-json-schema';
 import { ProviderJsonSchemaError, zodToProviderJsonSchema } from '../ai/zod-to-provider-schema.js';
 import { hasAuthRole } from '../execution/index.js';
 import { createStructuredLogger } from '../observability/metrics.js';
+import {
+  areStaticZodSchemaGuardsValid,
+  canCacheZodSchemas,
+  cloneJsonValue,
+  type StaticZodSchemaGuards,
+} from '../schema/static-schema-cache.js';
 import type { FlowDescription, FlowExecution, FlowService } from '../types/context.js';
-import { deepFreeze } from '../types/deep-freeze.js';
 import type { FlowDefinition } from '../types/flow.js';
 import { AuthRole } from '../types/index.js';
 import type { AuthContext } from '../types/security.js';
@@ -12,12 +17,31 @@ import type { FlowRegistry } from './registry.js';
 
 let warnedUncheckedEngine = false;
 
+interface CachedFlowDescriptionEntry {
+  readonly description: FlowDescription;
+  readonly guards: StaticZodSchemaGuards;
+}
+
 /**
  * Per-definition cache for `ctx.flows.describe()` results.
- * Only populated for frozen `FlowDefinition` objects (the output of `defineFlow()`),
- * and cached values are deeply frozen so callers cannot poison the cache.
+ * Populated only for frozen `FlowDefinition` objects whose input Zod schema is
+ * provably static (no `.default()`, `.catch()`, `.lazy()`, `.effects()`, or
+ * accessor-backed shapes). Returns a fresh JSON clone on every call so callers
+ * can mutate the returned object without poisoning the cache and application-owned
+ * defaults are never frozen.
  */
-const flowDescriptionCache = new WeakMap<FlowDefinition, FlowDescription>();
+const flowDescriptionCache = new WeakMap<FlowDefinition, CachedFlowDescriptionEntry>();
+
+function cloneFlowDescription(description: FlowDescription): FlowDescription {
+  return {
+    name: description.name,
+    domain: description.domain,
+    description: description.description,
+    inputSchema: cloneJsonValue(description.inputSchema),
+    parameters:
+      description.parameters !== undefined ? cloneJsonValue(description.parameters) : undefined,
+  };
+}
 
 function buildFlowDescription(flow: FlowDefinition): FlowDescription {
   const inputSchema = zodToJsonSchema(flow.input, {
@@ -150,10 +174,18 @@ export function createFlowService(
 
       if (Object.isFrozen(flow)) {
         const cached = flowDescriptionCache.get(flow);
-        if (cached) return cached;
-        const description = deepFreeze(buildFlowDescription(flow));
-        flowDescriptionCache.set(flow, description);
-        return description;
+        if (cached && areStaticZodSchemaGuardsValid(cached.guards)) {
+          return cloneFlowDescription(cached.description);
+        }
+        if (cached) {
+          flowDescriptionCache.delete(flow);
+        }
+        const guards = canCacheZodSchemas([flow.input]);
+        if (guards !== null) {
+          const description = buildFlowDescription(flow);
+          flowDescriptionCache.set(flow, { description, guards });
+          return cloneFlowDescription(description);
+        }
       }
 
       return buildFlowDescription(flow);

@@ -244,22 +244,20 @@ describe('buildMcpManifest — caching, invalidation, and mutation safety', () =
 
     const m1 = buildMcpManifest(registry, { outputSchemas: true });
     expect(m1.tools).toHaveLength(1);
-    expect(Object.isFrozen(m1.tools[0])).toBe(true);
-    expect(Object.isFrozen(m1.tools[0]?.annotations)).toBe(true);
-    expect(Object.isFrozen(m1.tools[0]?.inputSchema)).toBe(true);
 
-    // Mutating the returned manifest array cannot affect subsequent calls.
+    // Mutating the returned manifest array and nested tool/schema properties cannot poison cache.
     m1.tools.length = 0;
     const m2 = buildMcpManifest(registry, { outputSchemas: true });
     expect(m2.tools).toHaveLength(1);
     expect(m2.tools[0]?.name).toBe('orders.getOrder');
 
-    // Mutating the tool itself fails in strict mode.
-    expect(() => {
-      (m2.tools[0] as unknown as Record<string, unknown>).description = 'poisoned';
-    }).toThrow(TypeError);
+    (m2.tools[0] as unknown as Record<string, unknown>).description = 'poisoned';
+    (m2.tools[0]?.inputSchema as Record<string, unknown>).type = 'poisoned';
     expect(buildMcpManifest(registry, { outputSchemas: true }).tools[0]?.description).toBe(
       'Get order',
+    );
+    expect(buildMcpManifest(registry, { outputSchemas: true }).tools[0]?.inputSchema.type).toBe(
+      'object',
     );
 
     // outputSchemas: false vs true stay isolated.
@@ -419,5 +417,122 @@ describe('buildMcpManifest — caching, invalidation, and mutation safety', () =
     expect(buildMcpManifest(registry, { auth: svcAuth }).tools.map((t) => t.name)).toEqual([
       'orders.svcOnly',
     ]);
+  });
+
+  it('filters auth and isToolAvailable before converting schemas and snapshots caller roles before callbacks', () => {
+    const registry = new CapabilityRegistry();
+    registry.registerAll([
+      defineCapability({
+        ...base,
+        name: 'publicTool',
+        description: 'Public',
+        exposeAs: ['mcp'],
+        access: { public: true },
+      }),
+      defineCapability({
+        ...base,
+        name: 'hiddenBrokenAdmin',
+        description: 'Admin only with z.record()',
+        exposeAs: ['mcp'],
+        access: { roles: ['admin'] },
+        input: z.object({ extra: z.record(z.string()) }),
+      }),
+      defineCapability({
+        ...base,
+        name: 'restrictedAfterPublic',
+        description: 'Admin only',
+        exposeAs: ['mcp'],
+        access: { roles: ['admin'] },
+      }),
+    ] as unknown as CapabilityContract[]);
+
+    const ordinaryAuth: AuthContext = {
+      userId: 'u-1',
+      roles: ['member'],
+      scopes: [],
+      provider: 'jwt',
+    };
+
+    // Hidden admin tool with z.record() must NOT fail conversion for an ordinary caller.
+    expect(buildMcpManifest(registry, { auth: ordinaryAuth }).tools.map((t) => t.name)).toEqual([
+      'orders.publicTool',
+    ]);
+
+    // An isToolAvailable callback mutating auth.roles must NOT unlock later restricted tools.
+    const mutatingAuth: AuthContext = {
+      userId: 'u-2',
+      roles: ['member'],
+      scopes: [],
+      provider: 'jwt',
+    };
+    const manifest = buildMcpManifest(registry, {
+      auth: mutatingAuth,
+      isToolAvailable: (cap, caller) => {
+        if (cap.name === 'publicTool') {
+          caller.roles.push('admin');
+        }
+        return true;
+      },
+    });
+    expect(manifest.tools.map((t) => t.name)).toEqual(['orders.publicTool']);
+
+    // Excluding the broken tool via isToolAvailable also prevents schema conversion.
+    const adminAuth: AuthContext = {
+      userId: 'u-admin',
+      roles: ['admin'],
+      scopes: [],
+      provider: 'jwt',
+    };
+    expect(
+      buildMcpManifest(registry, {
+        auth: adminAuth,
+        isToolAvailable: (cap) => cap.name !== 'hiddenBrokenAdmin',
+      }).tools.map((t) => t.name),
+    ).toEqual(['orders.publicTool', 'orders.restrictedAfterPublic']);
+  });
+
+  it('does not freeze TypedArray or object defaults and isolates properties named _def and safeParse', () => {
+    const sabView = new Uint8Array(new SharedArrayBuffer(4));
+    const appDefault = { items: [1] };
+    const capWithTypedDefault = defineCapability({
+      ...base,
+      name: 'typedDefault',
+      description: 'Typed default',
+      exposeAs: ['mcp'],
+      input: z.object({ raw: z.any().default(sabView), cfg: z.any().default(appDefault) }),
+    });
+    const capWithZodPropNames = defineCapability({
+      ...base,
+      name: 'zodNamedProps',
+      description: 'Zod named props',
+      exposeAs: ['mcp'],
+      input: z.object({
+        _def: z.string(),
+        safeParse: z.string(),
+        count: z.number(),
+      }),
+    });
+    const registry = new CapabilityRegistry();
+    registry.registerAll([
+      capWithTypedDefault,
+      capWithZodPropNames,
+    ] as unknown as CapabilityContract[]);
+
+    const first = buildMcpManifest(registry);
+    const typedTool = first.tools.find((t) => t.name === 'orders.typedDefault');
+    expect(typedTool).toBeDefined();
+    expect(Object.isFrozen(appDefault)).toBe(false);
+    appDefault.items.push(2);
+    expect(appDefault.items).toEqual([1, 2]);
+
+    const namedTool = first.tools.find((t) => t.name === 'orders.zodNamedProps');
+    (namedTool?.inputSchema.properties as Record<string, Record<string, unknown>>).count = {
+      type: 'poisoned',
+    };
+    const second = buildMcpManifest(registry);
+    const namedTool2 = second.tools.find((t) => t.name === 'orders.zodNamedProps');
+    expect(
+      (namedTool2?.inputSchema.properties as Record<string, Record<string, unknown>>)?.count?.type,
+    ).toBe('number');
   });
 });

@@ -57,7 +57,7 @@ function createFakeOutboxDb(rowsToSelect: unknown[][]) {
 }
 
 describe('replayOutboxEvents', () => {
-  it('batches idempotency DELETE and uses publishMany for bulk --from replay', async () => {
+  it('uses publishMany for bulk --from replay when --consumer is omitted', async () => {
     const rows = Array.from({ length: 50 }, (_, i) => makeOutboxArrayRow(i));
     const { db, queries } = createFakeOutboxDb(rows);
     const publishedBatches: EventEnvelope[][] = [];
@@ -71,15 +71,10 @@ describe('replayOutboxEvents', () => {
 
     const count = await replayOutboxEvents(db, queue, {
       from: '2026-01-01T00:00:00Z',
-      consumer: 'consumer-1',
     });
 
     expect(count).toBe(50);
-    // 1 SELECT + 1 batched DELETE (not 50 sequential DELETEs)
-    expect(queries).toHaveLength(2);
-    expect(queries[1]?.sql.toLowerCase()).toContain('delete from "event_idempotency"');
-    expect(queries[1]?.sql.toLowerCase()).toContain(' in ');
-    expect(queries[1]?.params).toContain('consumer-1');
+    expect(queries).toHaveLength(1);
 
     // 1 publishMany call containing all 50 envelopes with TrustedReplayActor.OutboxReplay
     expect(publish).not.toHaveBeenCalled();
@@ -96,29 +91,34 @@ describe('replayOutboxEvents', () => {
     });
   });
 
-  it('chunks idempotency DELETE statements when >500 events are returned', async () => {
-    const rows = Array.from({ length: 650 }, (_, i) => makeOutboxArrayRow(i));
+  it('clears consumer idempotency sequentially per event so mid-replay publish failures preserve unattempted rows', async () => {
+    const rows = Array.from({ length: 5 }, (_, i) => makeOutboxArrayRow(i));
     const { db, queries } = createFakeOutboxDb(rows);
-    const published: EventEnvelope[] = [];
+    const publishedIds: string[] = [];
+    const publishMany = vi.fn(async () => {});
     const queue: Pick<EventQueue, 'publish' | 'publishMany'> = {
-      async publish() {},
-      async publishMany(envelopes) {
-        published.push(...envelopes);
+      async publish(envelope) {
+        publishedIds.push(envelope.id);
+        if (publishedIds.length === 2) {
+          throw new Error('broker down on second event');
+        }
       },
+      publishMany,
     };
 
-    const count = await replayOutboxEvents(db, queue, {
-      from: '2026-01-01T00:00:00Z',
-      consumer: 'consumer-chunk',
-    });
+    await expect(
+      replayOutboxEvents(db, queue, {
+        from: '2026-01-01T00:00:00Z',
+        consumer: 'consumer-seq',
+      }),
+    ).rejects.toThrow('broker down on second event');
 
-    expect(count).toBe(650);
-    expect(published).toHaveLength(650);
+    expect(publishMany).not.toHaveBeenCalled();
     const deleteQueries = queries.filter((q) => q.sql.toLowerCase().startsWith('delete'));
+    // Only the 2 attempted events had their idempotency cleared; events 3..5 remain protected.
     expect(deleteQueries).toHaveLength(2);
-    // 500 event IDs + 1 consumerId, then 150 event IDs + 1 consumerId
-    expect(deleteQueries[0]?.params).toHaveLength(501);
-    expect(deleteQueries[1]?.params).toHaveLength(151);
+    expect(deleteQueries[0]?.params).toContain('consumer-seq');
+    expect(deleteQueries[1]?.params).toContain('consumer-seq');
   });
 
   it('is a no-op with zero deletes or publishes when --from matches no rows', async () => {
