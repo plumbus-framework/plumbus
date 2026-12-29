@@ -21,11 +21,7 @@ export interface ReceivedContent {
   dispose(): Promise<void>;
 }
 
-async function* chunksOf(body: ObjectBody): AsyncIterable<Uint8Array> {
-  if (typeof body === 'string') yield Buffer.from(body, 'utf8');
-  else if (body instanceof Uint8Array) yield body;
-  else yield* body;
-}
+const noopDispose = async (): Promise<void> => undefined;
 
 /** One `write` may store only part of the bytes. */
 export async function writeAll(file: Pick<FileHandle, 'write'>, bytes: Uint8Array): Promise<void> {
@@ -57,6 +53,27 @@ export async function receive(
   options: PutOptions | undefined,
   limits: { maxBytes: number; spoolDirectory?: string },
 ): Promise<ReceivedContent> {
+  const signal = options?.signal;
+  if (signal?.aborted) throw signal.reason;
+
+  // Payloads already resident in RAM never need temp-file spooling; copy Uint8Array once so
+  // caller mutation during async uploads or retries cannot invalidate the computed SHA-256.
+  if (typeof body === 'string' || body instanceof Uint8Array) {
+    const size = typeof body === 'string' ? Buffer.byteLength(body, 'utf8') : body.byteLength;
+    if (size > limits.maxBytes) throw new ObjectTooLargeError(key, limits.maxBytes);
+    const bytes = typeof body === 'string' ? Buffer.from(body, 'utf8') : Buffer.from(body);
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    if (options?.sha256 !== undefined && options.sha256.toLowerCase() !== sha256) {
+      throw new ObjectChecksumError(key, options.sha256.toLowerCase(), sha256);
+    }
+    return {
+      size: bytes.byteLength,
+      sha256,
+      open: () => bytes,
+      dispose: noopDispose,
+    };
+  }
+
   const hash = createHash('sha256');
   const buffered: Uint8Array[] = [];
   let size = 0;
@@ -68,10 +85,57 @@ export async function receive(
     if (filePath !== undefined) await rm(filePath, { force: true });
   };
 
-  const iterator = chunksOf(body)[Symbol.asyncIterator]();
+  const iterator = body[Symbol.asyncIterator]();
+  let rejectPending: ((reason: unknown) => void) | undefined;
+  let onAbort: (() => void) | undefined;
+  if (signal) {
+    onAbort = () => {
+      const reject = rejectPending;
+      rejectPending = undefined;
+      reject?.(signal.reason);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  }
+
+  const nextChunk = (): Promise<IteratorResult<Uint8Array>> => {
+    if (!signal) return Promise.resolve(iterator.next());
+    if (signal.aborted) return Promise.reject(signal.reason);
+    return new Promise<IteratorResult<Uint8Array>>((resolve, reject) => {
+      rejectPending = reject;
+      let pending: Promise<IteratorResult<Uint8Array>>;
+      try {
+        pending = Promise.resolve(iterator.next());
+      } catch (err) {
+        rejectPending = undefined;
+        reject(err);
+        return;
+      }
+      if (signal.aborted) {
+        rejectPending = undefined;
+        pending.catch(() => undefined);
+        reject(signal.reason);
+        return;
+      }
+      pending.then(
+        (res) => {
+          if (rejectPending === reject) {
+            rejectPending = undefined;
+            resolve(res);
+          }
+        },
+        (err) => {
+          if (rejectPending === reject) {
+            rejectPending = undefined;
+            reject(err);
+          }
+        },
+      );
+    });
+  };
+
   try {
     for (;;) {
-      const next = await abortable(Promise.resolve(iterator.next()), options?.signal);
+      const next = await nextChunk();
       if (next.done) break;
       const chunk = next.value;
       size += chunk.byteLength;
@@ -84,8 +148,9 @@ export async function receive(
       }
       if (file) await writeAll(file, chunk);
       // Copied: the source may reuse its buffer for the next chunk.
-      else buffered.push(Uint8Array.from(chunk));
+      else buffered.push(Buffer.from(chunk));
     }
+    if (signal?.aborted) throw signal.reason;
     await file?.close();
     file = undefined;
     const sha256 = hash.digest('hex');
@@ -93,10 +158,20 @@ export async function receive(
       throw new ObjectChecksumError(key, options.sha256.toLowerCase(), sha256);
     }
     const spooled = filePath;
+    if (spooled !== undefined) {
+      return {
+        size,
+        sha256,
+        open: () => createReadStream(spooled),
+        dispose,
+      };
+    }
+    const single = buffered.length === 1 ? buffered[0] : undefined;
+    const inMemory = single ?? Buffer.concat(buffered, size);
     return {
       size,
       sha256,
-      open: () => (spooled !== undefined ? createReadStream(spooled) : Buffer.concat(buffered)),
+      open: () => inMemory,
       dispose,
     };
   } catch (err) {
@@ -104,6 +179,9 @@ export async function receive(
     // Let the source release what it holds; its own failure is not interesting any more.
     void Promise.resolve(iterator.return?.()).catch(() => undefined);
     throw err;
+  } finally {
+    rejectPending = undefined;
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
   }
 }
 
