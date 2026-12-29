@@ -62,12 +62,16 @@ dispatched when the browser joins. Worker participant tokens from
 
 ## Participant context
 
-The worker parses LiveKit participant metadata into a typed session context and
-forwards a small set of well-known fields to the brain when present:
-`sessionId`, `tenantId`, `language`, and `projectId`. Anything else you put in
-`metadata` is preserved and passed through. Use these to thread app identifiers
-(such as a session or project id) and the recognition language into your brain
-hook without coupling the framework to your domain.
+For tokens minted by `mintSession()`, the worker receives the minted `sessionId`
+and the server-supplied `userId` and `tenantId` through signed participant
+attributes. Two tokens for the same user and room have separate session IDs by
+default. Explicit nonempty string mappings from `beforeSession.room` take
+precedence, first in `metadata`, then in `attributes`. Supply these values from
+trusted server state. Participant attributes are visible to other room participants.
+
+The worker uses `userId` and `tenantId` for execution context and forwards
+`sessionId`, plus any `language` and `projectId`, to the brain. External tokens
+that omit these fields retain the room-name and participant-identity fallbacks.
 
 ## Agent child-process bootstrap
 
@@ -246,14 +250,20 @@ STT token `confidence` and `language` metadata are forwarded on `stt.partial` /
 streaming. Assistant deltas are sentence-chunked (sentence terminators,
 paragraphs, approximately 200-character word-boundary fallback) and synthesized concurrently.
 
-TTS providers stream PCM. When a provider's SDK emits a container format (such as
-`wav`), the adapter strips the container header and forwards raw PCM frames — the
-LiveKit agent track publishes PCM, so container formats must never be forwarded
-directly as realtime room audio. The agent's output track sample rate is taken
-from `tts.options.sampleRate` (decoupled from the STT input rate); the worker
-builds `pcm16;rate=<sampleRate>;channels=1` for the published track and defaults
-to 16 kHz when unset. Set `sampleRate` to the provider's native synthesis rate
-to avoid resampling artifacts.
+The agent track requires raw PCM16. Both the dispatched agent and
+`joinVoiceRoomSession()` select mono PCM for these providers and publish it at
+the synthesis rate, independently of the microphone format.
+
+| TTS provider | LiveKit defaults | Explicit options |
+|---|---|---|
+| `openai` | `responseFormat: 'pcm'`, 24 kHz | If set, `sampleRate` must be `24000`. |
+| `elevenlabs` | `outputFormat: 'pcm_16000'`, 16 kHz | Set `sampleRate` or `outputFormat` (for example, `pcm_24000`). If both are present, the rates must match. |
+
+These workers reject encoded formats and conflicting rates before joining a room.
+Standalone synthesis retains the providers' MP3 defaults and explicit format
+options. When using another TTS adapter, ensure that it emits raw PCM at the
+track rate. The dispatched agent uses `tts.options.sampleRate` for mono output
+when supplied and otherwise uses the transport format (16 kHz mono by default).
 
 ## Workers
 

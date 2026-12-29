@@ -1,4 +1,4 @@
-import { generateKeyPairSync, sign } from 'node:crypto';
+import { generateKeyPairSync, sign, webcrypto } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { createOidcAdapter } from '../oidc-adapter.js';
 
@@ -35,14 +35,12 @@ function signRsaJwt(payload: Record<string, unknown>, kid = 'test-rsa-key'): str
   return `${header}.${body}.${signature.toString('base64url')}`;
 }
 
-/** Sign a JWT with the EC private key. */
-function signEcJwt(payload: Record<string, unknown>, kid = 'test-ec-key'): string {
+function ecSigningInput(payload: Record<string, unknown>, kid = 'test-ec-key'): string {
   const header = Buffer.from(JSON.stringify({ alg: 'ES256', typ: 'JWT', kid })).toString(
     'base64url',
   );
   const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
-  const signature = sign('SHA256', Buffer.from(`${header}.${body}`), ecPrivateKey);
-  return `${header}.${body}.${signature.toString('base64url')}`;
+  return `${header}.${body}`;
 }
 
 /** Build a mock fetch that serves discovery + JWKS. */
@@ -116,12 +114,34 @@ describe('createOidcAdapter', () => {
   it('validates ES256-signed tokens', async () => {
     const adapter = createOidcAdapter({ issuer: ISSUER, audience: AUDIENCE, fetchFn: mockFetch() });
 
-    const token = signEcJwt(validPayload());
+    // Web Crypto emits the fixed-width JWS signature independently of Node's verify options.
+    const key = await webcrypto.subtle.importKey(
+      'jwk',
+      ecPrivateKey.export({ format: 'jwk' }),
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      false,
+      ['sign'],
+    );
+    const input = ecSigningInput(validPayload());
+    const signature = await webcrypto.subtle.sign(
+      { name: 'ECDSA', hash: 'SHA-256' },
+      key,
+      Buffer.from(input),
+    );
+    expect(signature.byteLength).toBe(64);
+    const token = `${input}.${Buffer.from(signature).toString('base64url')}`;
     const result = await adapter.authenticate(`Bearer ${token}`);
 
     expect(result).not.toBeNull();
     expect(result?.userId).toBe('user-42');
     expect(result?.provider).toBe('oidc');
+  });
+
+  it('rejects DER signatures for ES256', async () => {
+    const adapter = createOidcAdapter({ issuer: ISSUER, audience: AUDIENCE, fetchFn: mockFetch() });
+    const input = ecSigningInput(validPayload());
+    const der = sign('SHA256', Buffer.from(input), ecPrivateKey);
+    expect(await adapter.authenticate(`Bearer ${input}.${der.toString('base64url')}`)).toBeNull();
   });
 
   it('rejects expired tokens', async () => {

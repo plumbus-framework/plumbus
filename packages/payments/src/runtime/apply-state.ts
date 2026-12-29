@@ -462,7 +462,11 @@ async function applyCharge(scope: ApplyScope, change: Change<'charge'>): Promise
     const written = await writeIfUnchanged(
       repo,
       row.id,
-      { status: row.status, amountRefunded: row.amountRefunded ?? null },
+      {
+        status: row.status,
+        amountRefunded: row.amountRefunded ?? null,
+        providerChargeId: row.providerChargeId,
+      },
       updates,
     );
     if (!written) continue;
@@ -836,7 +840,7 @@ async function emitSubscriptionTransition(
 
 /**
  * Write a fresh provider read of a subscription to its row (compare-and-set on
- * status) and emit its transition. Returns false when another writer changed the
+ * status and provider id) and emit its transition. Returns false when another writer changed the
  * row first; callers re-read and retry.
  */
 export async function recordSubscription(
@@ -863,10 +867,18 @@ export async function recordSubscription(
     applicationFeePercent: subscription.applicationFeePercent,
     ...(plan ? { plan: plan.plan, planPrice: plan.price } : {}),
     ...(subscription.status !== 'incomplete' ? { checkoutUrl: null } : {}),
+    clientSecret: null,
     syncedAt: observedAt,
   };
   const repo = subscriptions(ctx);
-  if (!(await writeIfUnchanged(repo, row.id, { status: row.status }, updates))) {
+  if (
+    !(await writeIfUnchanged(
+      repo,
+      row.id,
+      { status: row.status, providerSubscriptionId: row.providerSubscriptionId },
+      updates,
+    ))
+  ) {
     return { written: false, row, events: 0 };
   }
   const after = { ...row, ...updates } as PaymentSubscriptionRow;
@@ -918,7 +930,12 @@ export async function expireSubscriptionCheckout(
   observedAt: Date,
 ): Promise<{ written: boolean; row: PaymentSubscriptionRow; events: number }> {
   if (row.status !== 'incomplete') return { written: false, row, events: 0 };
-  const updates = { status: 'incomplete_expired' as const, checkoutUrl: null, endedAt: observedAt };
+  const updates = {
+    status: 'incomplete_expired' as const,
+    checkoutUrl: null,
+    clientSecret: null,
+    endedAt: observedAt,
+  };
   if (!(await writeIfUnchanged(subscriptions(ctx), row.id, { status: row.status }, updates))) {
     return { written: false, row, events: 0 };
   }
@@ -1055,7 +1072,7 @@ async function applyTransfer(scope: ApplyScope, change: Change<'transfer'>): Pro
   const written = await writeIfUnchanged(
     repo,
     row.id,
-    { amountReversed: row.amountReversed ?? null },
+    { amountReversed: row.amountReversed ?? null, providerTransferId: row.providerTransferId },
     {
       providerTransferId: transfer.id,
       amountReversed: transfer.amountReversed,

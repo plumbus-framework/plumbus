@@ -250,6 +250,96 @@ describe('migration history helpers', () => {
   });
 });
 
+describe('repeated migration SQL', () => {
+  const add = 'CREATE INDEX "orders_slug_idx" ON "orders" ("slug");';
+  const drop = 'DROP INDEX "orders_slug_idx";';
+  const first = { id: 1, hash: sha256(add), created_at: '1000' };
+  const second = { id: 2, hash: sha256(drop), created_at: '2000' };
+  const third = { id: 3, hash: sha256(add), created_at: '3000' };
+
+  function fixture(history: Array<{ id: number; hash: string; created_at: string | null }>) {
+    const migrationsFolder = fs.mkdtempSync(path.join(os.tmpdir(), 'plumbus-repeat-'));
+    tempDirs.push(migrationsFolder);
+    writeMigrationFixture(migrationsFolder, [
+      { tag: '0001_add', sql: add, when: 1000 },
+      { tag: '0002_drop', sql: drop, when: 2000 },
+      { tag: '0003_restore', sql: add, when: 3000 },
+    ]);
+
+    const dialect = new PgDialect();
+    const executed: Array<{ sql: string; params: unknown[] }> = [];
+    const tx = { execute: async (query: SQL) => executed.push(dialect.sqlToQuery(query)) };
+    const db = {
+      execute: async (query: SQL) => {
+        const { sql, params } = dialect.sqlToQuery(query);
+        if (sql.startsWith('SELECT') && sql.includes('FROM "drizzle"."__drizzle_migrations"')) {
+          expect(sql).toContain('created_at');
+          return history;
+        }
+        if (sql.startsWith('DELETE')) {
+          expect(params).toEqual([history[0]?.id]);
+          history.shift();
+        }
+        return [];
+      },
+      transaction: async (callback: (client: typeof tx) => Promise<void>) => callback(tx),
+    };
+    return { config: { db: db as any, migrationsFolder }, executed };
+  }
+
+  it('applies the same final index creation on fresh and incremental installs', async () => {
+    const fresh = fixture([]);
+    expect((await applyMigrations(fresh.config)).tags).toEqual([
+      '0001_add',
+      '0002_drop',
+      '0003_restore',
+    ]);
+    const upgrade = fixture([second, first]);
+    expect(await applyMigrations(upgrade.config)).toEqual({ applied: 1, tags: ['0003_restore'] });
+    expect(upgrade.executed).toEqual(fresh.executed.slice(-2));
+    expect(upgrade.executed[0]?.sql).toBe(add);
+    expect(upgrade.executed[1]?.params).toEqual([third.hash, 3000]);
+  });
+
+  it('reconciles only the missing occurrence even if the later one is already recorded', async () => {
+    const { config, executed } = fixture([third, second]);
+    expect(await reconcileMigrationHistory(config)).toEqual({
+      adopted: 1,
+      alreadyApplied: 2,
+      adoptedTags: ['0001_add'],
+    });
+    expect(executed.map((query) => query.params)).toEqual([[first.hash, 1000]]);
+  });
+
+  it('uses a legacy row without a timestamp once, in journal order', async () => {
+    const { config } = fixture([second, { ...first, created_at: null }]);
+    expect((await readPendingMigrations(config)).map((entry) => entry.tag)).toEqual([
+      '0003_restore',
+    ]);
+  });
+
+  it('matches timestamp ties by occurrence, including legacy rows without timestamps', async () => {
+    const { config } = fixture([
+      { ...third, created_at: null },
+      { ...second, created_at: null },
+      { ...first, created_at: null },
+    ]);
+    expect(await readPendingMigrations(config)).toEqual([]);
+    expect((await rollbackLastMigration(config)).tag).toBe('0003_restore');
+    expect((await readPendingMigrations(config)).map((entry) => entry.tag)).toEqual([
+      '0003_restore',
+    ]);
+  });
+
+  it('reports the rolled-back tag and makes only that occurrence pending again', async () => {
+    const { config } = fixture([third, second, first]);
+    expect((await rollbackLastMigration(config)).tag).toBe('0003_restore');
+    expect((await readPendingMigrations(config)).map((entry) => entry.tag)).toEqual([
+      '0003_restore',
+    ]);
+  });
+});
+
 describe('rollbackLastMigration', () => {
   const dialect = new PgDialect();
 

@@ -2,6 +2,7 @@
 // Abstract interface for AI provider adapters (OpenAI, Anthropic, etc.)
 
 import { createRequire } from 'node:module';
+import { z } from 'zod';
 import type { AIProviderSlotConfig } from '../types/config.js';
 import type { AIReasoningConfig, ReasoningEffort, ReasoningLevel } from '../types/prompt.js';
 import {
@@ -405,6 +406,9 @@ export interface AIProviderAdapter {
    * could not count its hidden attempts.
    */
   readonly reportsRetries?: boolean;
+
+  /** Model used for completions and streams when the request names none. */
+  readonly defaultModel?: string;
 
   /** The model `embed` uses when the request names none. Hard spending limits price it. */
   readonly defaultEmbeddingModel?: string;
@@ -1505,6 +1509,7 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
   return {
     name: 'openai',
     reportsRetries: true,
+    defaultModel,
     defaultEmbeddingModel,
     capabilities: {
       tools: true,
@@ -1824,6 +1829,7 @@ export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProvid
   return {
     name: 'anthropic',
     reportsRetries: true,
+    defaultModel,
     capabilities: {
       tools: true,
       streamingTools: false,
@@ -2135,13 +2141,17 @@ async function* parseSSEStream(
       buffer = lines.pop() ?? ''; // Keep incomplete line in buffer
 
       for (const line of lines) {
-        if (line.startsWith('event: ')) {
-          currentEvent = line.slice(7).trim();
+        if (!line.trim()) {
+          currentEvent = '';
+          continue;
+        }
+        if (line.startsWith('event:')) {
+          currentEvent = line.slice(6).trim();
           continue;
         }
 
-        if (line.startsWith('data: ')) {
-          const data = line.slice(6);
+        if (line.startsWith('data:')) {
+          const data = line.slice(5).trim();
           if (data === '[DONE]') {
             yield { type: 'done' };
             return;
@@ -2149,10 +2159,9 @@ async function* parseSSEStream(
 
           const event = parseChunk(currentEvent, data);
           if (!event) continue;
-          if (Array.isArray(event)) {
-            for (const e of event) yield e;
-          } else {
-            yield event;
+          for (const part of Array.isArray(event) ? event : [event]) {
+            yield part;
+            if (part.type === 'error') return;
           }
         }
       }
@@ -2165,13 +2174,26 @@ async function* parseSSEStream(
   }
 }
 
+const streamError = z.union([z.string(), z.object({ message: z.string() })]);
+
+function providerStreamError(error: unknown, fallback: string): ProviderStreamEvent {
+  const parsed = streamError.safeParse(error);
+  const message = parsed.success
+    ? typeof parsed.data === 'string'
+      ? parsed.data
+      : parsed.data.message
+    : undefined;
+  return { type: 'error', error: message || fallback };
+}
+
 function parseOpenAISSEChunk(
-  _eventType: string,
+  eventType: string,
   data: string,
   model: string,
 ): ProviderStreamEvent | ProviderStreamEvent[] | null {
   try {
     const parsed = JSON.parse(data) as {
+      error?: unknown;
       choices?: Array<{ delta?: { content?: string }; finish_reason?: string | null }>;
       usage?: {
         prompt_tokens: number;
@@ -2181,25 +2203,23 @@ function parseOpenAISSEChunk(
       };
     };
 
-    // Usage-only chunk (sent when stream_options.include_usage is true)
-    if (
-      parsed.usage &&
-      (!parsed.choices || parsed.choices.length === 0 || !parsed.choices[0]?.delta?.content)
-    ) {
-      return { type: 'usage', usage: openAIUsageToTokenUsage(parsed.usage, model) };
+    if (parsed.error != null || eventType === 'error') {
+      return providerStreamError(parsed.error ?? parsed, 'OpenAI stream error');
     }
 
     const choice = parsed.choices?.[0];
-    if (!choice) return null;
-
     const events: ProviderStreamEvent[] = [];
     // Bedrock Mantle (and some gateways) put the last text delta on the same
     // chunk as finish_reason. Emit content first so callers still see deltas.
-    if (choice.delta?.content) {
+    if (choice?.delta?.content) {
       events.push({ type: 'content_delta', delta: choice.delta.content });
     }
-    if (choice.finish_reason) {
+    if (choice?.finish_reason) {
       events.push({ type: 'done', finishReason: choice.finish_reason });
+    }
+    // Gateways may combine usage with the final choice or send it afterwards.
+    if (parsed.usage) {
+      events.push({ type: 'usage', usage: openAIUsageToTokenUsage(parsed.usage, model) });
     }
 
     if (events.length === 0) return null;
@@ -2214,6 +2234,9 @@ function parseAnthropicSSEChunk(eventType: string, data: string): ProviderStream
   try {
     const parsed = JSON.parse(data) as Record<string, unknown>;
 
+    if (eventType === 'error' || parsed.type === 'error') {
+      return providerStreamError(parsed.error ?? parsed, 'Anthropic stream error');
+    }
     switch (eventType) {
       case 'content_block_delta': {
         const delta = parsed.delta as { type?: string; text?: string } | undefined;

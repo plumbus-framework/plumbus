@@ -44,12 +44,13 @@ import {
   type TokenUsage,
 } from './provider.js';
 import type { RAGPipeline } from './rag/pipeline.js';
-import { AIIncompleteOutputError, AIRefusalError } from './refusal.js';
+import { AIIncompleteOutputError, AIInvalidRequestError, AIRefusalError } from './refusal.js';
 import type { AISecurityConfig } from './security.js';
 import { checkPromptSecurity } from './security.js';
 import {
   AIValidationError,
   generateWithValidation,
+  sumUsage,
   type ValidationRetryConfig,
 } from './validation.js';
 import { zodToProviderJsonSchema } from './zod-to-provider-schema.js';
@@ -180,17 +181,97 @@ export function createAIService(config: AIServiceConfig): AIService {
     providerName: string | undefined,
     operation: 'generate' | 'extract' | 'classify',
     costContext: AICostContext | undefined,
-  ): AIProviderAdapter {
+  ) {
     const name = providerName ?? defaultProvider;
     const registered = providers[name];
-    const adapter =
-      registered && spendLimiter
-        ? withSpendLimits(registered, spendLimiter, spendContext(operation, costContext))
-        : registered;
-    if (!adapter) {
+    if (!registered) {
       const available = Object.keys(providers).join(', ');
       throw new Error(`AI provider "${name}" not configured. Available: ${available}`);
     }
+
+    // One instance per logical call. Mark dispatch *inside* both budget guards:
+    // a denied reservation or token check must never create an unknown-cost row.
+    let dispatched = false;
+    const tracked: AIProviderAdapter = {
+      ...registered,
+      name: registered.name,
+      reportsRetries: registered.reportsRetries,
+      defaultModel: registered.defaultModel,
+      complete(request) {
+        dispatched = true;
+        return registered.complete(request);
+      },
+      stream(request) {
+        dispatched = true;
+        return registered.stream(request);
+      },
+      embed: (request) => registered.embed(request),
+    };
+    const adapter = spendLimiter
+      ? withSpendLimits(tracked, spendLimiter, {
+          ...spendContext(operation, costContext),
+          defaultModel: config.defaultModel ?? registered.defaultModel,
+        })
+      : tracked;
+
+    // Keep completed attempts independently of the final error. A validation
+    // retry can throw any value, including an error with no accounting fields.
+    let responseModel: string | undefined;
+    type Attempts = { model: string; usage: TokenUsage; cost: number | null };
+    let priced: Attempts | undefined;
+    let unpriced: Attempts | undefined;
+
+    function modelFor(request: ProviderRequest) {
+      return request.model ?? responseModel ?? adapter.defaultModel ?? adapter.name;
+    }
+
+    function account(usage: TokenUsage, cost: number | undefined, model: string) {
+      const previous = cost == null ? unpriced : priced;
+      const total = {
+        model,
+        usage: previous ? sumUsage(previous.usage, usage) : usage,
+        cost: cost == null ? null : (previous?.cost ?? 0) + cost,
+      };
+      if (cost == null) unpriced = total;
+      else priced = total;
+    }
+
+    async function recordFailure(
+      err: unknown,
+      request: ProviderRequest,
+      start: number,
+      promptName?: string,
+      stream?: { usage?: TokenUsage; cost?: number },
+    ) {
+      // Keep unknown charges separate so a failed retry cannot erase earlier
+      // spend, or make an opaque failure look free under a dollar budget.
+      const fallbackUsed = stream && (priced || unpriced || dispatched) ? true : undefined;
+      const zero = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+      if (dispatched && !(err instanceof AIInvalidRequestError)) {
+        account(zero, undefined, modelFor(request));
+      }
+      if (stream) {
+        account(
+          stream.usage ?? zero,
+          stream.cost,
+          request.model ?? adapter.defaultModel ?? adapter.name,
+        );
+      }
+      if (!priced && !unpriced) return;
+      const entry = {
+        provider: adapter.name,
+        promptName,
+        operation,
+        latencyMs: performance.now() - start,
+        status: getTypedAIErrorStatus(err),
+        errorMessage: err instanceof Error ? err.message : String(err),
+        fallbackUsed,
+      };
+      for (const attempts of [priced, unpriced]) {
+        if (attempts) await recordProviderCost({ ...entry, ...attempts }, costContext, false);
+      }
+    }
+
     // Every provider attempt, including validation retries, checks the budget.
     // Skip expensive JSON.stringify token estimation when no costTracker or token limit is active.
     const checkRequest = (request: ProviderRequest): void => {
@@ -211,12 +292,43 @@ export function createAIService(config: AIServiceConfig): AIService {
     return {
       ...adapter,
       name: adapter.name,
+      modelFor,
+      recordFailure,
+      get dispatched() {
+        return dispatched;
+      },
       embed: (request) => adapter.embed(request),
       async complete(request) {
+        dispatched = false;
         checkRequest(request);
-        const response = await adapter.complete(request);
-        validateTokenUsage(response.usage);
-        return { ...response, cost: normalizeCost(response.cost) ?? undefined };
+        try {
+          const response = await adapter.complete(request);
+          validateTokenUsage(response.usage);
+          responseModel = response.model;
+          const model = modelFor(request);
+          const { usage } = response;
+          const cost =
+            normalizeCost(response.cost) ??
+            calculateModelCost(usage.inputTokens, usage.outputTokens, model, usage);
+          account(usage, cost, model);
+          dispatched = false;
+          return { ...response, cost };
+        } catch (err) {
+          if (err instanceof AIRefusalError || err instanceof AIIncompleteOutputError) {
+            responseModel = err.model;
+            if (err.usage.totalTokens > 0) {
+              const model = modelFor(request);
+              const { usage } = err;
+              account(
+                usage,
+                calculateModelCost(usage.inputTokens, usage.outputTokens, model, usage),
+                model,
+              );
+              dispatched = false;
+            }
+          }
+          throw err;
+        }
       },
       async *stream(request) {
         checkRequest(request);
@@ -224,7 +336,12 @@ export function createAIService(config: AIServiceConfig): AIService {
           if (event.usage) validateTokenUsage(event.usage);
           yield { ...event, cost: normalizeCost(event.cost) ?? undefined };
         }
+        dispatched = false;
       },
+    } satisfies AIProviderAdapter & {
+      modelFor: typeof modelFor;
+      recordFailure: typeof recordFailure;
+      readonly dispatched: boolean;
     };
   }
 
@@ -354,18 +471,6 @@ export function createAIService(config: AIServiceConfig): AIService {
         console.error(`[plumbus:ai] onAICostRecorded hook threw: ${msg}`);
       }
     }
-  }
-
-  function sumUsage(a: TokenUsage | undefined, b: TokenUsage | undefined): TokenUsage {
-    const left = a ?? { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
-    const right = b ?? { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
-    return {
-      inputTokens: left.inputTokens + right.inputTokens,
-      outputTokens: left.outputTokens + right.outputTokens,
-      totalTokens: left.totalTokens + right.totalTokens,
-      cachedInputTokens: (left.cachedInputTokens ?? 0) + (right.cachedInputTokens ?? 0),
-      cacheWriteTokens: (left.cacheWriteTokens ?? 0) + (right.cacheWriteTokens ?? 0),
-    };
   }
 
   function checkBudget(estimatedTokens?: number, estimatedCostUsd?: number): void {
@@ -578,12 +683,9 @@ export function createAIService(config: AIServiceConfig): AIService {
       if (params.toolExecution !== undefined) request.toolExecution = params.toolExecution;
     }
 
-    const resolvedModel =
-      params.model ?? promptInfo.model ?? config.defaultModel ?? activeProvider.name;
-
     let result: any;
     let totalUsage: TokenUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
-    let providerCost: number | undefined;
+    let cost: number | undefined;
     let validationAttempts = 1;
     let validationPassed = true;
     let finalFinishReason: 'stop' | 'length' | 'refusal' | 'other' = 'stop';
@@ -599,7 +701,7 @@ export function createAIService(config: AIServiceConfig): AIService {
         const response = await activeProvider.complete(request);
         result = { content: response.content };
         totalUsage = response.usage;
-        providerCost = response.cost;
+        cost = response.cost;
         toolCallsResult = response.toolCalls;
         toolProviderState = response.providerState;
         toolFinishNormalized = normalizeFinishReason(response.finishReason);
@@ -610,7 +712,7 @@ export function createAIService(config: AIServiceConfig): AIService {
                 partialText: response.content,
                 finishReason: response.finishReason ?? 'other',
                 usage: response.usage,
-                model: resolvedModel,
+                model: activeProvider.modelFor(request),
                 provider: activeProvider.name,
               });
             }
@@ -625,7 +727,7 @@ export function createAIService(config: AIServiceConfig): AIService {
               rawOutput: response.content,
               lastError: error instanceof Error ? error : null,
               usage: response.usage,
-              model: resolvedModel,
+              model: activeProvider.modelFor(request),
               provider: activeProvider.name,
             });
           }
@@ -635,7 +737,7 @@ export function createAIService(config: AIServiceConfig): AIService {
         const response = await activeProvider.complete(request);
         result = { content: response.content };
         totalUsage = response.usage;
-        providerCost = response.cost;
+        cost = response.cost;
         const nf = normalizeFinishReason(response.finishReason);
         finalFinishReason = nf === 'tool_calls' ? 'other' : nf;
       } else if (promptDef) {
@@ -643,12 +745,12 @@ export function createAIService(config: AIServiceConfig): AIService {
         const validated = await generateWithValidation(activeProvider, request, promptDef.output, {
           ...config.validation,
           ...params.validation,
-          model: resolvedModel,
+          model: request.model,
           provider: activeProvider.name,
         });
         result = validated.data;
         totalUsage = validated.usage;
-        providerCost = validated.cost;
+        cost = validated.cost;
         validationAttempts = validated.attempts;
         validationPassed = validated.attempts === 1;
         finalFinishReason = 'stop';
@@ -657,61 +759,22 @@ export function createAIService(config: AIServiceConfig): AIService {
         const response = await activeProvider.complete(request);
         result = response.content;
         totalUsage = response.usage;
-        providerCost = response.cost;
+        cost = response.cost;
         const nf = normalizeFinishReason(response.finishReason);
         finalFinishReason = nf === 'tool_calls' ? 'other' : nf;
       }
     } catch (err) {
-      // Failure-path cost recording: capture whatever usage we know about
-      // (from AIValidationError or zero for opaque fetch errors) so the
-      // sunk provider-side spend is still visible to budgets and ledgers.
-      const latencyMs = performance.now() - start;
-      const failureUsage: TokenUsage =
-        err instanceof AIValidationError
-          ? err.usage
-          : (getTypedAIErrorUsage(err) ?? { inputTokens: 0, outputTokens: 0, totalTokens: 0 });
-      const errorMessage = err instanceof Error ? err.message : String(err);
-      const failureCost =
-        err instanceof AIValidationError && err.cost != null
-          ? err.cost
-          : failureUsage.totalTokens > 0
-            ? calculateModelCost(
-                failureUsage.inputTokens,
-                failureUsage.outputTokens,
-                resolvedModel,
-                {
-                  cachedInputTokens: failureUsage.cachedInputTokens,
-                  cacheWriteTokens: failureUsage.cacheWriteTokens,
-                },
-              )
-            : null;
-      await recordProviderCost(
-        {
-          model: resolvedModel,
-          provider: activeProvider.name,
-          promptName: hasPromptDef ? params.prompt : undefined,
-          operation: 'generate',
-          usage: failureUsage,
-          cost: failureCost,
-          latencyMs,
-          tenantId: config.budget?.tenantId,
-          actor: config.budget?.actor,
-          status: getTypedAIErrorStatus(err),
-          errorMessage,
-        },
-        params.costContext,
+      await activeProvider.recordFailure(
+        err,
+        request,
+        start,
+        hasPromptDef ? params.prompt : undefined,
       );
       throw err;
     }
 
     const latencyMs = performance.now() - start;
-
-    const cost =
-      providerCost ??
-      calculateModelCost(totalUsage.inputTokens, totalUsage.outputTokens, resolvedModel, {
-        cachedInputTokens: totalUsage.cachedInputTokens,
-        cacheWriteTokens: totalUsage.cacheWriteTokens,
-      });
+    const resolvedModel = activeProvider.modelFor(request);
 
     // Track cost (success path)
     await recordProviderCost(
@@ -728,6 +791,7 @@ export function createAIService(config: AIServiceConfig): AIService {
         status: 'success',
       },
       params.costContext,
+      false,
     );
 
     // Explainability
@@ -735,7 +799,7 @@ export function createAIService(config: AIServiceConfig): AIService {
       explainability.record({
         operation: 'generate',
         promptName: hasPromptDef ? params.prompt : undefined,
-        model: promptInfo.model ?? config.defaultModel,
+        model: resolvedModel,
         provider: activeProvider.name,
         input: inputForAI,
         output: result,
@@ -1040,11 +1104,11 @@ export function createAIService(config: AIServiceConfig): AIService {
         cache: params.cache ?? config.cache,
       };
 
-      const resolvedModel =
-        params.model ?? promptInfo.model ?? config.defaultModel ?? activeProvider.name;
+      const resolvedModel = activeProvider.modelFor(request);
 
       // Stream from provider, collecting full text and usage
       let fullText = '';
+      let ended = false;
       let streamUsage: import('../types/context.js').AITokenUsage | undefined;
       let providerFinishReason: string | undefined;
       let streamProviderCost: number | undefined;
@@ -1053,47 +1117,15 @@ export function createAIService(config: AIServiceConfig): AIService {
           if (event.type === 'content_delta' && event.delta) {
             fullText += event.delta;
             yield { type: 'delta', text: event.delta };
-          } else if (event.type === 'usage' && event.usage) {
-            streamUsage = {
-              inputTokens: event.usage.inputTokens,
-              outputTokens: event.usage.outputTokens,
-              totalTokens: event.usage.totalTokens,
-              cachedInputTokens: event.usage.cachedInputTokens,
-              cacheWriteTokens: event.usage.cacheWriteTokens,
-            };
-            if (event.cost != null) streamProviderCost = event.cost;
-          } else if (event.type === 'done') {
-            // Capture the provider's finish_reason so downstream callers can
-            // distinguish natural completion ('stop') from truncation
-            // ('length') — essential when diagnosing short-output compression
-            // vs a hit max_tokens ceiling.
-            if (event.finishReason) {
-              providerFinishReason = event.finishReason;
+          } else if (event.type === 'usage' || event.type === 'done') {
+            // A finish reason may precede a separate OpenAI usage event.
+            if (event.type === 'done') {
+              ended = true;
+              if (event.finishReason) providerFinishReason = event.finishReason;
             }
             if (event.cost != null) streamProviderCost = event.cost;
-            if (event.usage) {
-              streamUsage = {
-                inputTokens: event.usage.inputTokens,
-                outputTokens: event.usage.outputTokens,
-                totalTokens: event.usage.totalTokens,
-                cachedInputTokens: event.usage.cachedInputTokens,
-                cacheWriteTokens: event.usage.cacheWriteTokens,
-              };
-            }
+            if (event.usage) streamUsage = { ...event.usage };
           } else if (event.type === 'error') {
-            // Provider-reported mid-stream error — record whatever usage we
-            // have so the sunk spend is visible, then yield error to caller.
-            const errCost = streamUsage
-              ? calculateModelCost(
-                  streamUsage.inputTokens,
-                  streamUsage.outputTokens,
-                  resolvedModel,
-                  {
-                    cachedInputTokens: streamUsage.cachedInputTokens,
-                    cacheWriteTokens: streamUsage.cacheWriteTokens,
-                  },
-                )
-              : null;
             await recordProviderCost(
               {
                 model: resolvedModel,
@@ -1101,8 +1133,8 @@ export function createAIService(config: AIServiceConfig): AIService {
                 promptName: hasPromptDef ? params.prompt : undefined,
                 operation: 'generate',
                 usage: streamUsage ?? { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
-                cost: errCost,
-                latencyMs: 0,
+                cost: streamProviderCost ?? null,
+                latencyMs: performance.now() - streamStart,
                 tenantId: config.budget?.tenantId,
                 actor: config.budget?.actor,
                 status: 'failed',
@@ -1115,16 +1147,10 @@ export function createAIService(config: AIServiceConfig): AIService {
           }
         }
       } catch (err) {
+        if (!activeProvider.dispatched || err instanceof AIInvalidRequestError) throw err;
         // Transport-level failure mid-stream (fetch error, abort, etc.).
         const errUsage = getTypedAIErrorUsage(err) ??
           streamUsage ?? { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
-        const errCost =
-          errUsage.totalTokens > 0
-            ? calculateModelCost(errUsage.inputTokens, errUsage.outputTokens, resolvedModel, {
-                cachedInputTokens: errUsage.cachedInputTokens,
-                cacheWriteTokens: errUsage.cacheWriteTokens,
-              })
-            : null;
         await recordProviderCost(
           {
             model: resolvedModel,
@@ -1132,8 +1158,8 @@ export function createAIService(config: AIServiceConfig): AIService {
             promptName: hasPromptDef ? params.prompt : undefined,
             operation: 'generate',
             usage: errUsage,
-            cost: errCost,
-            latencyMs: 0,
+            cost: streamProviderCost ?? null,
+            latencyMs: performance.now() - streamStart,
             tenantId: config.budget?.tenantId,
             actor: config.budget?.actor,
             status: getTypedAIErrorStatus(err),
@@ -1164,9 +1190,11 @@ export function createAIService(config: AIServiceConfig): AIService {
       };
 
       if (
-        request.responseSchema &&
-        (providerFinishReason === 'length' || providerFinishReason === 'max_tokens')
+        !ended ||
+        (request.responseSchema &&
+          (providerFinishReason === 'length' || providerFinishReason === 'max_tokens'))
       ) {
+        const reason = providerFinishReason ?? 'unexpected EOF';
         const failureUsage = streamUsage ?? { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
         await recordProviderCost(
           {
@@ -1180,7 +1208,7 @@ export function createAIService(config: AIServiceConfig): AIService {
             tenantId: config.budget?.tenantId,
             actor: config.budget?.actor,
             status: 'incomplete',
-            errorMessage: `stream stopped before completing structured output: ${providerFinishReason}`,
+            errorMessage: `stream stopped before completing output: ${reason}`,
           },
           params.costContext,
         );
@@ -1189,7 +1217,7 @@ export function createAIService(config: AIServiceConfig): AIService {
           model: resolvedModel,
           partialText: fullText,
           usage: failureUsage,
-          finishReason: providerFinishReason,
+          finishReason: reason,
         });
       }
 
@@ -1256,18 +1284,6 @@ export function createAIService(config: AIServiceConfig): AIService {
               `[stream:${params.prompt}] validation-fallback SKIPPED by prompt config — stream produced invalid JSON (${errMsg}); throwing. streamedChars=${fullText.length} finishReason=${providerFinishReason ?? 'unknown'}`,
             );
             const failureUsage = streamUsage ?? { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
-            const failureCost =
-              failureUsage.totalTokens > 0
-                ? calculateModelCost(
-                    failureUsage.inputTokens,
-                    failureUsage.outputTokens,
-                    resolvedModel,
-                    {
-                      cachedInputTokens: failureUsage.cachedInputTokens,
-                      cacheWriteTokens: failureUsage.cacheWriteTokens,
-                    },
-                  )
-                : null;
             await recordProviderCost(
               {
                 model: resolvedModel,
@@ -1275,7 +1291,7 @@ export function createAIService(config: AIServiceConfig): AIService {
                 promptName: hasPromptDef ? params.prompt : undefined,
                 operation: 'generate',
                 usage: failureUsage,
-                cost: failureCost,
+                cost: streamCost ?? null,
                 latencyMs: 0,
                 tenantId: config.budget?.tenantId,
                 actor: config.budget?.actor,
@@ -1301,64 +1317,16 @@ export function createAIService(config: AIServiceConfig): AIService {
               activeProvider,
               { ...request, responseFormat: 'json' },
               promptDef.output,
-              { ...config.validation, model: resolvedModel, provider: activeProvider.name },
+              { ...config.validation, model: request.model, provider: activeProvider.name },
             );
             validatedData = validated.data;
             fallbackUsage = validated.usage;
-            fallbackCost =
-              validated.cost ??
-              calculateModelCost(
-                validated.usage.inputTokens,
-                validated.usage.outputTokens,
-                resolvedModel,
-                validated.usage,
-              );
+            fallbackCost = validated.cost;
           } catch (fallbackErr) {
-            // Bill the caller for the combined streamUsage + whatever the
-            // fallback provider ate before giving up (AIValidationError
-            // carries the accumulated retry usage since A1).
-            const fallbackErrorUsage =
-              fallbackErr instanceof AIValidationError
-                ? fallbackErr.usage
-                : (getTypedAIErrorUsage(fallbackErr) ?? {
-                    inputTokens: 0,
-                    outputTokens: 0,
-                    totalTokens: 0,
-                  });
-            const combinedUsage = sumUsage(streamUsage, fallbackErrorUsage);
-            const fallbackErrorCost =
-              fallbackErr instanceof AIValidationError ? fallbackErr.cost : undefined;
-            const combinedCost =
-              streamCost != null && fallbackErrorCost != null
-                ? streamCost + fallbackErrorCost
-                : combinedUsage.totalTokens > 0
-                  ? calculateModelCost(
-                      combinedUsage.inputTokens,
-                      combinedUsage.outputTokens,
-                      resolvedModel,
-                      {
-                        cachedInputTokens: combinedUsage.cachedInputTokens,
-                        cacheWriteTokens: combinedUsage.cacheWriteTokens,
-                      },
-                    )
-                  : null;
-            await recordProviderCost(
-              {
-                model: resolvedModel,
-                provider: activeProvider.name,
-                promptName: hasPromptDef ? params.prompt : undefined,
-                operation: 'generate',
-                usage: combinedUsage,
-                cost: combinedCost,
-                latencyMs: 0,
-                tenantId: config.budget?.tenantId,
-                actor: config.budget?.actor,
-                status: getTypedAIErrorStatus(fallbackErr),
-                errorMessage:
-                  fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
-              },
-              params.costContext,
-            );
+            await activeProvider.recordFailure(fallbackErr, request, streamStart, params.prompt, {
+              usage: streamUsage,
+              cost: streamCost,
+            });
             throw fallbackErr;
           }
         }
@@ -1385,6 +1353,7 @@ export function createAIService(config: AIServiceConfig): AIService {
             status: 'success',
           },
           params.costContext,
+          false,
         );
         yield {
           type: 'done',
@@ -1429,7 +1398,6 @@ export function createAIService(config: AIServiceConfig): AIService {
 
       // extract uses default provider (no prompt-level routing)
       const activeProvider = resolveProvider(undefined, 'extract', params.costContext);
-      const resolvedModel = config.defaultModel ?? activeProvider.name;
 
       const systemPrompt =
         'Extract structured data from the following text. Return valid JSON matching the required schema.';
@@ -1448,33 +1416,15 @@ export function createAIService(config: AIServiceConfig): AIService {
       try {
         validated = (await generateWithValidation(activeProvider, request, params.schema, {
           ...config.validation,
-          model: resolvedModel,
+          model: request.model,
           provider: activeProvider.name,
         })) as import('./validation.js').ValidatedResponse<Record<string, any>>;
       } catch (err) {
-        const latencyMs = performance.now() - start;
-        const failureUsage: TokenUsage =
-          err instanceof AIValidationError
-            ? err.usage
-            : (getTypedAIErrorUsage(err) ?? { inputTokens: 0, outputTokens: 0, totalTokens: 0 });
-        await recordProviderCost(
-          {
-            model: resolvedModel,
-            provider: activeProvider.name,
-            operation: 'extract',
-            usage: failureUsage,
-            cost: err instanceof AIValidationError ? (err.cost ?? null) : null,
-            latencyMs,
-            tenantId: config.budget?.tenantId,
-            actor: config.budget?.actor,
-            status: getTypedAIErrorStatus(err),
-            errorMessage: err instanceof Error ? err.message : String(err),
-          },
-          params.costContext,
-        );
+        await activeProvider.recordFailure(err, request, start);
         throw err;
       }
 
+      const resolvedModel = activeProvider.modelFor(request);
       const latencyMs = performance.now() - start;
 
       await recordProviderCost(
@@ -1483,27 +1433,20 @@ export function createAIService(config: AIServiceConfig): AIService {
           provider: activeProvider.name,
           operation: 'extract',
           usage: validated.usage,
-          cost:
-            validated.cost ??
-            calculateModelCost(
-              validated.usage.inputTokens,
-              validated.usage.outputTokens,
-              resolvedModel,
-              validated.usage,
-            ) ??
-            null,
+          cost: validated.cost ?? null,
           latencyMs,
           tenantId: config.budget?.tenantId,
           actor: config.budget?.actor,
           status: 'success',
         },
         params.costContext,
+        false,
       );
 
       if (explainability) {
         explainability.record({
           operation: 'extract',
-          model: config.defaultModel,
+          model: resolvedModel,
           provider: activeProvider.name,
           input: inputForAI,
           securityWarnings: securityResult?.warnings.map((warning) => warning.message),
@@ -1588,7 +1531,6 @@ export function createAIService(config: AIServiceConfig): AIService {
       // Text classification retains its existing path, with optional per-call routing.
       const activeProvider = resolveProvider(provider, 'classify', params.costContext);
       const requestedModel = model ?? config.defaultModel;
-      const resolvedModel = requestedModel ?? activeProvider.name;
 
       const systemPrompt =
         'Classify the following text into one or more of the provided labels. Return a JSON array of matching label strings.';
@@ -1608,33 +1550,15 @@ export function createAIService(config: AIServiceConfig): AIService {
       try {
         validated = await generateWithValidation(activeProvider, request, schema, {
           ...config.validation,
-          model: resolvedModel,
+          model: request.model,
           provider: activeProvider.name,
         });
       } catch (err) {
-        const latencyMs = performance.now() - start;
-        const failureUsage: TokenUsage =
-          err instanceof AIValidationError
-            ? err.usage
-            : (getTypedAIErrorUsage(err) ?? { inputTokens: 0, outputTokens: 0, totalTokens: 0 });
-        await recordProviderCost(
-          {
-            model: resolvedModel,
-            provider: activeProvider.name,
-            operation: 'classify',
-            usage: failureUsage,
-            cost: err instanceof AIValidationError ? (err.cost ?? null) : null,
-            latencyMs,
-            tenantId: config.budget?.tenantId,
-            actor: config.budget?.actor,
-            status: getTypedAIErrorStatus(err),
-            errorMessage: err instanceof Error ? err.message : String(err),
-          },
-          params.costContext,
-        );
+        await activeProvider.recordFailure(err, request, start);
         throw err;
       }
 
+      const resolvedModel = activeProvider.modelFor(request);
       const latencyMs = performance.now() - start;
 
       // Filter to only valid labels
@@ -1646,27 +1570,20 @@ export function createAIService(config: AIServiceConfig): AIService {
           provider: activeProvider.name,
           operation: 'classify',
           usage: validated.usage,
-          cost:
-            validated.cost ??
-            calculateModelCost(
-              validated.usage.inputTokens,
-              validated.usage.outputTokens,
-              resolvedModel,
-              validated.usage,
-            ) ??
-            null,
+          cost: validated.cost ?? null,
           latencyMs,
           tenantId: config.budget?.tenantId,
           actor: config.budget?.actor,
           status: 'success',
         },
         params.costContext,
+        false,
       );
 
       if (explainability) {
         explainability.record({
           operation: 'classify',
-          model: requestedModel,
+          model: resolvedModel,
           provider: activeProvider.name,
           input: { labels: params.labels, ...inputForAI },
           securityWarnings: securityResult?.warnings.map((warning) => warning.message),

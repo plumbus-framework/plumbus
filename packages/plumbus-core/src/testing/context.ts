@@ -378,6 +378,19 @@ export function createInMemoryRepository<
     return row !== undefined && isVisible(row) ? row : undefined;
   }
 
+  function prepareUpdate(updates: Record<string, unknown>) {
+    const record = { ...updates };
+    if (tenantScope) {
+      if (record.tenantId !== undefined && record.tenantId !== tenantScope.tenantId) {
+        throw new DataForbiddenError('Cannot change the tenant of a scoped record', {
+          entity: scopedEntity,
+        });
+      }
+      delete record.tenantId;
+    }
+    return toStored(record);
+  }
+
   function insertRow(data: unknown): T {
     const id = (data as { id?: string }).id ?? `test-${++idCounter}`;
     const taken = store.get(id);
@@ -590,7 +603,7 @@ export function createInMemoryRepository<
       assertTenant('update');
       const existing = visibleRow(id);
       if (!existing) throw new Error(`Record not found: ${id}`);
-      const updated = { ...existing, ...toStored(updates as Record<string, unknown>) } as T;
+      const updated = { ...existing, ...prepareUpdate(updates as Record<string, unknown>) } as T;
       store.set(id, updated);
       return updated;
     },
@@ -604,7 +617,7 @@ export function createInMemoryRepository<
         return actual === toComparable(k, v);
       });
       if (!ok) return { matched: false, row: null };
-      const updated = { ...existing, ...toStored(updates as Record<string, unknown>) } as T;
+      const updated = { ...existing, ...prepareUpdate(updates as Record<string, unknown>) } as T;
       store.set(id, updated);
       return { matched: true, row: updated };
     },

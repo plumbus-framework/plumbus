@@ -231,12 +231,15 @@ export function registerMcpCommand(program: Command): void {
         hardening = resolved.value;
       }
 
-      const ctx = await buildMcpServeContext();
+      const ctx = await buildMcpServeContext({ stdio: useStdio });
+      // The stdio transport owns stdout from the very first byte.
+      const serveInfo = useStdio ? console.error : info;
+      const serveWarn = useStdio ? console.warn : warn;
       const exposed = ctx.capabilities.getAll().filter(isMcpExposed);
       if (exposed.length === 0) {
-        warn('No capabilities with exposeAs: ["mcp"] — MCP server will expose zero tools');
+        serveWarn('No capabilities with exposeAs: ["mcp"] — MCP server will expose zero tools');
       } else {
-        info(`Exposing ${exposed.length} MCP tool(s)`);
+        serveInfo(`Exposing ${exposed.length} MCP tool(s)`);
       }
 
       const runtime = await loadMcpRuntime();
@@ -258,7 +261,7 @@ export function registerMcpCommand(program: Command): void {
       };
 
       if (useStdio) {
-        info('MCP stdio server running (PLUMBUS_MCP_TOKEN / Bearer for auth)');
+        serveInfo('MCP stdio server running (PLUMBUS_MCP_TOKEN / Bearer for auth)');
         await startMcpStdio(runtime, mcpConfig);
         process.on('SIGINT', () => {
           void shutdown().then(() => process.exit(0));

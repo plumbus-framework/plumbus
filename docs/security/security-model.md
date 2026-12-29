@@ -180,7 +180,7 @@ Unknown JWKS key IDs share a 30-second refresh cooldown; concurrent lookups shar
 The adapter:
 - Fetches the OIDC discovery document from `{issuer}/.well-known/openid-configuration`
 - Retrieves JWKS public keys from the provider's `jwks_uri`
-- Verifies RS256/ES256 token signatures using the matching `kid`
+- Verifies RS256/ES256 token signatures using the matching `kid`. ES256 requires a P-256 key and a 64-byte JWS signature (`R || S`). Issuers that previously sent DER signatures must switch to JWS encoding.
 - Validates `iss`, `aud`, and `exp` claims
 - Rejects tokens whose `nbf` or `iat` lies more than `clockSkewSeconds` (default 60) in the future (0.8.5+)
 - Accepts tokens without a numeric `exp` by default (0.8 compatibility) and logs a one-time warning; set `requireExp: true` to reject them
@@ -251,6 +251,10 @@ SCIM endpoints authenticate using a bearer token provided by the IdP. The servic
 - `PATCH /Users/:id` — partial updates (supports `replace` operations)
 - `DELETE /Users/:id` — deactivate user
 - `GET /Users` — paginated user listing
+
+Send `active` as a JSON boolean. POST defaults it to `true` and PUT preserves the existing status when omitted. Strings such as `"false"` return a SCIM 400 error.
+
+PATCH requires a nonempty `Operations` array. Each operation uses `replace` (case-insensitive) with a path of `active` (boolean), `userName` (nonempty string), or `displayName` (string). A pathless replacement accepts `value: { active: false }` or `value: { active: true }`. The service validates the whole array before writing and returns SCIM 400 for malformed or unsupported operations. Send deactivation as a separate PATCH because it calls the repository's `deactivate` method and ends the request without applying other updates.
 
 ## Tenant Isolation
 

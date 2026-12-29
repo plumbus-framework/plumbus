@@ -7,6 +7,7 @@
 
 // ── Flow Registry ──
 export { FlowRegistry } from './registry.js';
+export { validateFlowSteps } from './step-validation.js';
 
 // ── Flow State Machine ──
 export {

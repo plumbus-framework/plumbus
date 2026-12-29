@@ -273,40 +273,68 @@ describe('createRepository', () => {
     await repo.create({ title: 'No audit' } as any);
   });
 
-  it('refuses update without WHERE when entity has no id and is not tenant-scoped', async () => {
-    const entity = makeEntity({
-      tenantScoped: false,
-      fields: { title: field.string({ required: true }) },
-    });
-    const table = {} as ReturnType<typeof generateDrizzleSchema>;
+  it.each([
+    false,
+    true,
+  ])('requires an id column for all by-id operations (tenantScoped=%s)', async (tenantScoped) => {
+    const entity = makeEntity({ tenantScoped, fields: { key: field.id(), title: field.string() } });
     const db = makeMockDb();
     const repo = createRepository({
       entity,
-      table,
+      table: generateDrizzleSchema(entity),
       db: db as any,
       auth: makeAuth(),
     });
-
-    await expect(repo.update('any', { title: 'x' } as any)).rejects.toThrow(/Refusing to update/);
+    await expect(repo.findById('any')).rejects.toThrow(/id column/);
+    await expect(repo.update('any', { title: 'x' })).rejects.toThrow(/id column/);
+    await expect(repo.updateWhere('any', { title: 'old' }, { title: 'x' })).rejects.toThrow(
+      /id column/,
+    );
+    await expect(repo.delete('any')).rejects.toThrow(/id column/);
+    expect(db.select).not.toHaveBeenCalled();
     expect(db.update).not.toHaveBeenCalled();
+    expect(db.delete).not.toHaveBeenCalled();
   });
 
-  it('refuses delete without WHERE when entity has no id and is not tenant-scoped', async () => {
-    const entity = makeEntity({
-      tenantScoped: false,
-      fields: { title: field.string({ required: true }) },
-    });
-    const table = {} as ReturnType<typeof generateDrizzleSchema>;
+  it('refuses changes to the scoped tenant in both update paths', async () => {
+    const entity = makeEntity({ tenantScoped: true });
     const db = makeMockDb();
     const repo = createRepository({
       entity,
-      table,
+      table: generateDrizzleSchema(entity),
       db: db as any,
       auth: makeAuth(),
     });
+    await expect(repo.update('row-1', { tenantId: 'another' })).rejects.toMatchObject({
+      code: 'forbidden',
+    });
+    await expect(repo.updateWhere('row-1', {}, { tenantId: null })).rejects.toMatchObject({
+      code: 'forbidden',
+    });
+    expect(db.update).not.toHaveBeenCalled();
+    await repo.update('row-1', { tenantId: 'tenant-1', title: 'new' });
+    expect(db._chainable.set).toHaveBeenCalledWith(expect.objectContaining({ title: 'new' }));
+  });
 
-    await expect(repo.delete('any')).rejects.toThrow(/Refusing to delete/);
-    expect(db.delete).not.toHaveBeenCalled();
+  it('uses IS NULL for a nullable party in a retry lookup', async () => {
+    const entity = makeEntity({
+      fields: {
+        id: field.id(),
+        requestId: field.string(),
+        merchantAccountId: field.string({ nullable: true }),
+      },
+    });
+    const db = makeMockDb();
+    const repo = createRepository({
+      entity,
+      table: generateDrizzleSchema(entity),
+      db: db as any,
+      auth: makeAuth(),
+    });
+    await repo.findMany({ requestId: 'retry', merchantAccountId: null }, { limit: 1 });
+    const query = new PgDialect().sqlToQuery(db._chainable.where.mock.calls[0]?.[0]);
+    expect(query.sql).toContain('"merchant_account_id" is null');
+    expect(query.params).toEqual(['retry']);
   });
 
   it('bypassTenantScope skips tenant filtering for tenant-scoped entities', async () => {

@@ -188,6 +188,23 @@ describe('plumbus ui helpers', () => {
     expect(files.map((f) => f.path)).toContain('i18n/messages.ts');
   });
 
+  it('propagates only the explicit client base URL to session auth', () => {
+    const generateAuthModule = vi.fn(() => 'auth-module');
+    const generators = { ...mockUiGenerators(), generateAuthModule };
+    const baseUrl = 'https://api.example.test:8443';
+    generateUiModuleFiles([], [], generators, { authTransport: 'session', baseUrl });
+    expect(generateAuthModule).toHaveBeenLastCalledWith(expect.objectContaining({ baseUrl }));
+    generateNextjsAppFiles('App', [], [], generators, {
+      authTransport: 'session',
+      apiBaseUrl: baseUrl,
+    });
+    expect(generateAuthModule).toHaveBeenLastCalledWith(expect.not.objectContaining({ baseUrl }));
+    generateNextjsAppFiles('App', [], [], generators, { authTransport: 'session', baseUrl });
+    expect(generateAuthModule).toHaveBeenLastCalledWith(expect.objectContaining({ baseUrl }));
+    generateUiModuleFiles([], [], generators, { authTransport: 'bearer', baseUrl });
+    expect(generateAuthModule).toHaveBeenLastCalledWith(expect.not.objectContaining({ baseUrl }));
+  });
+
   it('passes authTransport to auth and client generators', () => {
     let authConfig: { transport?: string } | undefined;
     let clientConfig: { authTransport?: string } | undefined;

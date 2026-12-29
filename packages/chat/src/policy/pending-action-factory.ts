@@ -1,4 +1,5 @@
-import type { ExecutionContext, RegisteredCapabilityName } from '@plumbus/core';
+import { isDeepStrictEqual } from 'node:util';
+import type { CapabilityContract, ExecutionContext, RegisteredCapabilityName } from '@plumbus/core';
 import type { ChatPendingActionV2, ChatToolResumePayloadV1 } from '../session/pending-action-v2.js';
 import { resumePayloadWithinLimit } from '../session/pending-action-v2.js';
 import { capabilityActionHashV2 } from './action-schema-hash.js';
@@ -32,6 +33,17 @@ export type BuildNormalizedPendingResult =
     };
 
 /**
+ * Add an equality check to the live validator used by core. A changed transform
+ * must fail inside the execution pipeline, before the handler sees new values.
+ */
+export function confirmedCapability(cap: CapabilityContract, input: unknown): CapabilityContract {
+  return {
+    ...cap,
+    input: cap.input.refine((parsed: unknown) => isDeepStrictEqual(parsed, input)),
+  };
+}
+
+/**
  * C3 normalize-before-confirm. Resolves the contract, validates rawInput with the
  * capability Zod input validator (applying defaults/coercions), and stores ONLY the
  * normalized value as pending.input. Confirm never re-reads input from the client.
@@ -49,6 +61,19 @@ export function buildNormalizedPending(
   const parsed = cap.input.safeParse(rawInput);
   if (!parsed.success) return { ok: false, code: 'chat.tool_arguments_invalid' };
   const normalizedInput = parsed.data;
+  // JSON storage and core's second parse must both preserve the reviewed value.
+  // Parse a detached copy so even a mutating transform cannot change the witness.
+  try {
+    const stored = JSON.parse(JSON.stringify(normalizedInput));
+    if (
+      !isDeepStrictEqual(stored, normalizedInput) ||
+      !confirmedCapability(cap, normalizedInput).input.safeParse(stored).success
+    ) {
+      return { ok: false, code: 'chat.tool_arguments_invalid' };
+    }
+  } catch {
+    return { ok: false, code: 'chat.tool_arguments_invalid' };
+  }
 
   // 3. Payload-bound hash (audit) and schema-only hash (claim / client echo).
   const described = ctx.capabilities.describe?.(capabilityName as RegisteredCapabilityName);

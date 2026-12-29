@@ -263,7 +263,7 @@ describe('buildTurnRequestBody', () => {
     expect(body.userMessage).toBe('hi');
   });
 
-  it('client-persistence: sends local history plus the new user message, capped at 20', () => {
+  it('client-persistence: sends the last 20 prior messages', () => {
     const longHistory = Array.from({ length: 30 }, (_, i) => ({
       role: (i % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
       content: `m${i}`,
@@ -276,13 +276,11 @@ describe('buildTurnRequestBody', () => {
       persistence: 'client',
       currentMessages: longHistory,
     });
-    expect(body.clientHistory).toBeDefined();
-    expect(body.clientHistory).toHaveLength(20);
-    // Last entry should always be the new user message.
-    expect(body.clientHistory?.[19]).toEqual({ role: 'user', content: 'new' });
+    expect(body.clientHistory).toEqual(longHistory.slice(-20));
+    expect(body.userMessage).toBe('new');
   });
 
-  it('client-persistence with short history: includes everything plus the new message', () => {
+  it('client-persistence with short history: keeps the new message separate', () => {
     const body = buildTurnRequestBody({
       sessionId: 's1',
       userMessage: 'new',
@@ -291,10 +289,8 @@ describe('buildTurnRequestBody', () => {
       persistence: 'client',
       currentMessages: [{ role: 'assistant', content: 'one' }],
     });
-    expect(body.clientHistory).toEqual([
-      { role: 'assistant', content: 'one' },
-      { role: 'user', content: 'new' },
-    ]);
+    expect(body.clientHistory).toEqual([{ role: 'assistant', content: 'one' }]);
+    expect(body.userMessage).toBe('new');
   });
 
   it('persistence undefined defaults to server-style (no clientHistory)', () => {

@@ -397,6 +397,8 @@ export function stripeProvider(options: StripeProviderOptions): StripePaymentPro
       return { clientId: customer.id };
     }),
 
+    checkoutExpiry: (requested, now) => new Date(checkoutExpiry(requested, now) * 1000),
+
     createCharge: withStripeErrors(async (input) => createCheckoutCharge(await client(), input)),
 
     createInvoiceCharge: withStripeErrors(async (input) =>
@@ -554,7 +556,9 @@ export function stripeProvider(options: StripeProviderOptions): StripePaymentPro
           ...(input.ui === 'embedded'
             ? { return_url: input.returnUrl }
             : { success_url: input.successUrl, cancel_url: input.cancelUrl }),
-          expires_at: checkoutExpiry(input.expiresAt),
+          expires_at: input.expiryPrepared
+            ? Math.floor(input.expiresAt.getTime() / 1000)
+            : checkoutExpiry(input.expiresAt),
           ...checkoutOptionParams(input.options, 'subscription', true),
         },
         { ...onIt, idempotencyKey: input.idempotencyKey },

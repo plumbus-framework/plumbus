@@ -12,6 +12,7 @@ import type { PlumbusConfig } from '../types/config.js';
 import type { WorkerPool } from '../worker/bootstrap.js';
 import { createWorkerPool } from '../worker/bootstrap.js';
 import { buildStepDeps, buildWorkerAiService, type ServerExtensions } from './bootstrap.js';
+import { resolveIdempotencyStoreExtension } from './idempotency-store-extension.js';
 import { resolveAISpendLimiterExtension } from './spend-limiter-extension.js';
 import type { PlumbusMetrics } from '../observability/metrics.js';
 import type { RuntimeQueues } from './queue-factory.js';
@@ -130,6 +131,7 @@ export async function startWorkerPool(options: StartWorkerPoolOptions): Promise<
     consumers,
     flows,
     stepDeps,
+    idempotencyStore: resolveIdempotencyStoreExtension(extensions?.idempotencyStore, db),
     aiService,
     createDataService: (auth) => {
       const effectiveAuth = auth ?? {

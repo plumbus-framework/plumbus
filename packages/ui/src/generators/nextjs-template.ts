@@ -244,13 +244,22 @@ export default function ${pascal}Page() {
 
 /** Generate AuthProvider component */
 export function generateAuthProvider(config?: NextjsTemplateConfig): GeneratedFile {
-  const session = config?.authTransport === 'session';
-  const sessionInit = session
-    ? `    loadSession()
-      .then((user: AuthUser | null) => {
-        setState({ user, isAuthenticated: !!user, isLoading: false, error: null });
-      })`
-    : `    const token = getStoredToken();
+  if (config?.authTransport === 'session') {
+    return {
+      path: 'components/AuthProvider.tsx',
+      content: `"use client";
+
+import { useAuth } from "@/lib/auth";
+export { AuthProvider } from "@/lib/auth";
+
+export function useAuthContext() {
+  return useAuth();
+}
+`,
+    };
+  }
+
+  const sessionInit = `    const token = getStoredToken();
     if (!token || isTokenExpired(token)) {
       setState({ user: null, isAuthenticated: false, isLoading: false, error: null });
       return;
@@ -260,10 +269,7 @@ export function generateAuthProvider(config?: NextjsTemplateConfig): GeneratedFi
         setState({ user, isAuthenticated: !!user, isLoading: false, error: null });
       })`;
 
-  const imports = session
-    ? `import { loadSession } from "@/lib/auth";
-import type { AuthUser, AuthState } from "@/lib/auth";`
-    : `import { getStoredToken, isTokenExpired, refreshSession } from "@/lib/auth";
+  const imports = `import { getStoredToken, isTokenExpired, refreshSession } from "@/lib/auth";
 import type { AuthUser, AuthState } from "@/lib/auth";`;
 
   return {

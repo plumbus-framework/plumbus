@@ -191,6 +191,18 @@ describe.runIf(pgEnabled && Boolean(databaseUrl))('postgres auth stores', () => 
       }
     });
 
+    it('makes room for the new login even when the table already exceeds the cap', async () => {
+      const uncapped = createPostgresLoginTransactionStore(db, {
+        maxOutstandingTransactions: false,
+      });
+      await uncapped.create(pending('alice', 0, 'alice'));
+      for (let i = 1; i <= 4; i++) await uncapped.create(pending(String(i), i, 'other'));
+      const store = createPostgresLoginTransactionStore(db, { maxOutstandingTransactions: 3 });
+      await store.create(pending('new', 5, 'new'));
+      expect(await rowCount()).toBe(3);
+      for (const id of ['alice', '4', 'new']) expect(await consume(store, id)).not.toBeNull();
+    });
+
     it('false disables the cap; invalid caps are rejected', async () => {
       const store = createPostgresLoginTransactionStore(db, { maxOutstandingTransactions: false });
       for (let i = 0; i < 30; i++) await store.create(pending(`n-${i}`, i, 'bucket'));
@@ -564,7 +576,7 @@ describe.runIf(pgEnabled && Boolean(databaseUrl))(
             headers: { cookie: binding },
           });
           expect(callbackRes.statusCode).toBe(303);
-          expect(callbackRes.headers.location).toBe('/');
+          expect(callbackRes.headers.location).toBe('http://127.0.0.1:5173/');
           const sessionCookie = String(callbackRes.headers['set-cookie'] ?? '').split(';')[0] ?? '';
           const session = (
             await app.inject({

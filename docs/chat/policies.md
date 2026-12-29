@@ -28,7 +28,7 @@ type GuardVerdict =
   | { decision: 'require_confirmation'; pendingAction: PendingAction };
 ```
 
-A `'block'` verdict from a **pre-turn** guard ends the turn with a `turn.failed` event (plus the optional `emit` notice) before the model runs. Post-turn `'block'` verdicts emit their `emit` notice but do **not** emit `turn.failed` — mutate `state.modelOutput.answer` (or rely on built-ins like `scope-classifier`) to change what the client sees. A `'require_confirmation'` verdict stores a pending action and emits `confirmation_required`; the client then calls the `chatConfirmAction` capability with the pending action ID (see [action-guard](#action-guard-post-turn) below).
+A `'block'` verdict from a **pre-turn** guard ends the turn with a `turn.failed` event (plus the optional `emit` notice) before the model runs. Post-turn `'block'` verdicts emit their `emit` notice but do **not** emit `turn.failed` — mutate `state.modelOutput.answer` to change what the client sees. A `'require_confirmation'` verdict stores a pending action and emits `confirmation_required`; the client then calls the `chatConfirmAction` capability with the pending action ID (see [action-guard](#action-guard-post-turn) below).
 
 ## Built-in guards in detail
 
@@ -73,7 +73,7 @@ policy: {
 State lives on `ChatSession.behavioralState` (jsonb). Pre-turn the guard reads it; if any cooldown is active, the turn is `block`ed with a `notice: chat.cooldown_active` carrying `retryAfterSeconds`. Post-turn the guard increments counters for whichever triggers fired this turn.
 
 Triggers:
-- `'refusal'` — the model returned `inScope: false`.
+- `'refusal'` — the answer is out of scope after applying any preflight decision.
 - `'guardFailure'` — a guard returned `block` (pre-turn or post-turn; provenance/action budget blocks count as `'budget'`).
 - `'budget'` — a per-turn token/cost cap fired or an action/provenance budget guard blocked.
 
@@ -91,7 +91,13 @@ When `persistence.saveToDb: false`, the pre-turn guard enforces refusal cooldown
 policy: { scope: { description: 'Caller\'s own billing only.', classifier: 'inline' } }
 ```
 
-Reads the model's `inScope` boolean. If `false`, emits `notice: chat.out_of_scope` with localized refusal copy — it does **not** replace `answer`; the model's response text is already streamed to the client. The classifier is **inline** — the model classifies and answers in one call (Decision 0001). No preflight LLM call, no second roundtrip. Tradeoff: refusal turns spend generation tokens. Empirically cheaper than preflight because most turns are in-scope.
+Reads the model's `inScope` boolean. If `false`, emits `notice: chat.out_of_scope` with localized refusal copy and leaves `answer` unchanged for the remaining guards. The classifier is **inline** — the model classifies and answers in one call (Decision 0001). No preflight LLM call, no second roundtrip. Tradeoff: refusal turns spend generation tokens. Empirically cheaper than preflight because most turns are in-scope.
+
+When a tool-enabled turn passes scope preflight, Chat resolves a conflicting
+`off_topic` answer as in scope before any post-turn guard runs. This also applies
+after confirmation. The conflict produces no refusal notice, event or cooldown.
+Without preflight, the answer's own scope decision stands. Safety and PII
+refusals always stand.
 
 `policy.scope.classifier` accepts `'inline'` (the default) or `'custom'`, but the runtime only implements the inline path — `'custom'` is accepted by the schema and behaves identically to `'inline'` today.
 
@@ -127,27 +133,30 @@ chat = defineChat({
 });
 ```
 
-When the model returns `output.requestedAction = { capabilityName, input, confirmationMessage }`:
+A model's `requestedAction` must name a member of `policy.action.allowedCapabilities`.
+An omitted or empty list denies all model proposals. The top-level `actions` list
+is shorthand when the policy list is absent. A trusted `customPostTurn` guard can
+still request confirmation independently.
 
-1. Look up `capabilityName` against `policy.action.allowedCapabilities` (deny by default).
-2. Re-validate `input` against the capability's current Zod input schema when the capability is resolvable (`notice: chat.action_input_invalid` on failure).
-3. Compute `schemaHash` and store it on the `ChatPendingAction` row:
-   - **v2 (preferred):** `v2:` + sha256 of `ctx.capabilities.describe(name).inputSchema` when describe is available.
-   - **Legacy fallback:** sha1 of `JSON.stringify(input)` when describe is unavailable (warns once per capability).
-4. Enforce `budget.actions.perSession` by counting pending rows for the session before storing a new one.
-5. Return `decision: 'require_confirmation'` — the runtime emits `confirmation_required` with the action ID and `schemaHash`.
+The guard checks the per-session pending action budget and validates the input
+against the resolved capability. Invalid input produces `chat.action_input_invalid`.
+The runtime normalizes the proposal, stores the server-owned action and binding,
+and emits `confirmation_required`. See [confirmation persistence](./confirmation-persistence.md)
+for the requirements on input transforms.
 
-The server-side confirmation capability (`chatConfirmAction`, auto-routed at `POST /api/chat/chat-confirm-action`) takes `{ actionId, capabilityName, schemaHash, execute }`. The client gets all three from the `confirmation_required` event. On confirm (`execute: true`) the capability:
+**Path A records a decision only.** Send `{ actionId, inputSchemaHash, decision }`
+to `POST /chat/:name/confirm`, using the hash from the proposal and a decision of
+`confirm` or `reject`. The server checks ownership and the binding before claiming
+a confirmation. A valid confirmation checks target access and stored input,
+marks the action confirmed and emits `chat.action.confirmed`. Both execution and
+resume have status `not_requested`. No target handler or follow-up model call runs.
+The `frameworkExecuteOnConfirm` flag remains reserved.
 
-1. Loads the pending action and verifies session ownership.
-2. Compares the client-echoed `schemaHash` to the stored row (`chat.action_schema_mismatch` on mismatch).
-3. For **v2** hashes, re-derives the live capability input schema via `ctx.capabilities.describe` and rejects with `chat.action_schema_changed` when the schema drifted since propose.
-4. Re-validates stored input against the current Zod schema.
-5. Marks the action `confirmed` and emits `chat.action.confirmed`.
-
-**`chatConfirmAction` (Path A) is decision-only in this release.** A confirmed Path-A action validates, marks the pending row confirmed, emits domain events, and returns without executing the target capability through the framework; the outcome is driven by the confirm request's `execute` flag (`execute: true` records a confirm, `false` a decline). `policy.action.frameworkExecuteOnConfirm` is **reserved and not yet enforced** — no code reads it, so setting it has no effect in this release. Provider-native tool calling (Path B, below) always executes on confirm and resumes the turn for a single answer-only completion (no further tool rounds or nested confirmation).
-
-This `schemaHash` check is still load-bearing: it guarantees the user confirmed against the schema that was live at propose time. The client carries `schemaHash` as a witness — the server re-derives v2 hashes from the live schema.
+The separate `chatConfirmAction` capability accepts
+`{ actionId, chatName, decision, inputSchemaHash, toolBindingHash, execute }`.
+Its `execute` flag applies only to provider-native tool proposals. It cannot turn a
+Path A confirmation into a capability invocation. Use the HTTP route for Path B
+execution with answer resumption.
 
 > **UI wiring.** `useChat`'s `confirm(actionId)` in `@plumbus/chat-ui` performs the real `POST /chat/:name/confirm` round-trip (it also exposes `decline` and `lastConfirmResult`). Apps no longer hand-wire the confirm call; see [`packages/chat-ui/src/hooks/useChat.ts`](../../packages/chat-ui/src/hooks/useChat.ts) and [chat-ui docs](../chat-ui/README.md).
 
@@ -176,7 +185,20 @@ defineChat({ policy: { custom: [blockBannedTerms] } });
 
 ### `policy.customPostTurn` — post-turn (output moderation)
 
-Runs after all post-turn built-ins, with `state.modelOutput` available. Use it to inspect, redact, or require confirmation based on the model's answer.
+`policy.customPostTurn` runs after all built-ins with `state.modelOutput`
+available. Use it to inspect, redact, or require confirmation based on the
+model's answer.
+
+Chat buffers the draft through all post-turn guards. The client receives one
+`message.delta` with the final answer, including an empty string for an empty
+refusal. When the server stores answer text, it stores that same value. A guard
+that throws fails the turn without sending the draft.
+
+The same guards run after a confirmed tool in both staged and agent modes.
+Refusal events and cooldowns apply on resume. The continuation can only answer,
+so Chat discards any new `requestedAction` or `require_confirmation` verdict.
+`turn.completed.sources` and the stored answer contain only cited handles from
+the original retrieval. Agent answers have no citations.
 
 **Important — to change the response, mutate `state.modelOutput.answer`.** In the post-turn phase a `block` verdict emits its `emit` notice but does **not** suppress the answer (this is the same contract the built-in `privacy` and `scope` guards use). To redact or replace output, mutate `state.modelOutput.answer` directly:
 
@@ -256,7 +278,7 @@ once before reaping, and the reap CAS is scoped to `{ status: 'confirming', atte
 | `chat.prompt_not_registered` | `chat.toolRound` or `chat.scopeCheck` absent from the prompt registry; Path B fails before provider I/O. |
 | `chat.pending_action_exists` | A live `pending` action already exists for the session. |
 | `chat.session_busy` | Another turn/confirm mutation owns the session lease, or a `confirming` action is in flight. |
-| `chat.storage_unsupported` | Store adapter lacks the transactional/conditional-write path; startup fail-closed. Also raised when a chat that can request confirmations runs on an injected `sessionStore` with no `conversationStore` — see [session-store.md](./session-store.md). |
+| `chat.storage_unsupported` | [Client-owned content](./confirmation-persistence.md#message-retention) prevents a durable confirmation proposal, or the store lacks atomic conditional writes. Startup validation also rejects a confirmation-capable chat with an injected `sessionStore` and no `conversationStore`. See [session-store.md](./session-store.md). |
 | `chat.budget_unsupported` | A chat declares a `budget` (or `budget.actions.perSession`) but the injected session store cannot aggregate the stored turns needed to **enforce** it. Fail-closed, so a cap is never silently unenforced. Concerns cap enforcement only — AI cost recording (`onAICostRecorded`, the cost ledger) is core's and is unaffected. Unreachable unless a `sessionStore` is injected. |
 | `chat.turn_aborted` | Request disconnect or timeout aborted the turn. |
 | `chat.action_not_found` | Pending action does not exist for the authenticated owner. |
@@ -295,6 +317,12 @@ with a caller-facing code (`validation`, `notFound`, `conflict`, `unauthorized`,
 database errors, `ctx.errors.internal`, plain `Error`s from app code — is sent as
 `The chat turn could not be completed`, and the full message and stack are logged with
 `ctx.logger.error('chat turn failed', …)`. The `code` is unchanged.
+
+**Capability errors on `tool.failed`.** Auto tools, resumed tools and
+`chatConfirmAction` apply the same message masking. A forbidden error emits
+`chat.tool_access_denied` with `Access denied`. Other capability failures emit
+`chat.tool_failed`, retaining only caller-facing messages. Internal details stay
+in the server log.
 
 ## Flow tools (`toolCalling.autoStartFlows`) and the confirm/auto asymmetry
 

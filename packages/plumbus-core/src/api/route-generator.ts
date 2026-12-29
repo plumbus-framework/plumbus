@@ -20,7 +20,7 @@ import {
 } from '../execution/capability-error-hook.js';
 import { type CapabilityResult, executeCapability } from '../execution/capability-executor.js';
 import { executeIdempotent } from '../execution/execute-idempotent.js';
-import { IdempotencyConfigError } from '../errors/index.js';
+import { DataValidationError, IdempotencyConfigError } from '../errors/index.js';
 import { requiresTransactionalIdempotency } from '../idempotency/index.js';
 import type { ContextDependencies } from '../execution/context-factory.js';
 import { createExecutionContext } from '../execution/context-factory.js';
@@ -197,12 +197,6 @@ export function registerCapabilityRoute(
 
     // 4. Execute capability (jobs dispatched async via queue if available)
     if (capability.kind === 'job' && config.jobQueue) {
-      const parsed = capability.input.safeParse(input);
-      if (!parsed.success) {
-        const err = ctx.errors.validation('Invalid input', { capability: canonicalName });
-        const { statusCode, body } = errorToHttpResponse(err);
-        return reply.status(statusCode).send(body);
-      }
       const authz = evaluateAccess(capability.access, ctx.auth);
       if (!authz.allowed) {
         const err = ctx.errors.forbidden(authz.reason ?? 'Access denied', {
@@ -211,15 +205,22 @@ export function registerCapabilityRoute(
         const { statusCode, body } = errorToHttpResponse(err);
         return reply.status(statusCode).send(body);
       }
-      const jobId = await dispatchQueuedJob({
-        db: config.db,
-        jobQueue: config.jobQueue,
-        capability,
-        input: parsed.data as Record<string, unknown>,
-        auth: ctx.auth,
-        source: JobExecutionSource.Http,
-      });
-      reply.status(202).send({ data: { jobId, status: 'accepted' } });
+      try {
+        const jobId = await dispatchQueuedJob({
+          db: config.db,
+          jobQueue: config.jobQueue,
+          capability,
+          input: input as Record<string, unknown>,
+          auth: ctx.auth,
+          source: JobExecutionSource.Http,
+        });
+        reply.status(202).send({ data: { jobId, status: 'accepted' } });
+      } catch (error) {
+        if (!(error instanceof DataValidationError)) throw error;
+        const err = ctx.errors.validation('Invalid input', { capability: canonicalName });
+        const { statusCode, body } = errorToHttpResponse(err);
+        return reply.status(statusCode).send(body);
+      }
       return;
     }
 

@@ -51,18 +51,52 @@ export type ChatTurnRepo = {
   count(query?: Partial<ChatTurnRow>): Promise<number>;
 };
 
-export type ChatPendingActionRepo = {
-  create(data: ChatPendingActionV2): Promise<ChatPendingActionV2>;
-  findById(id: string): Promise<ChatPendingActionV2 | null>;
-  update(id: string, data: Partial<ChatPendingActionV2>): Promise<ChatPendingActionV2>;
+type PendingTimestamp = 'expiresAt' | 'claimedAt' | 'executionStartedAt' | 'completedAt';
+type StoredPendingAction = Omit<ChatPendingActionV2, PendingTimestamp> & {
+  expiresAt: Date;
+  claimedAt?: Date | null;
+  executionStartedAt?: Date | null;
+  completedAt?: Date | null;
+};
+
+export type ChatPendingActionRepo<Row = ChatPendingActionV2> = {
+  create(data: Row): Promise<Row>;
+  findById(id: string): Promise<Row | null>;
+  update(id: string, data: Partial<Row>): Promise<Row>;
   updateWhere(
     id: string,
-    predicate: Partial<ChatPendingActionV2>,
-    updates: Partial<ChatPendingActionV2>,
-  ): Promise<ConditionalUpdateResult<ChatPendingActionV2>>;
-  findMany(query?: Partial<ChatPendingActionV2>): Promise<ChatPendingActionV2[]>;
-  count(query?: Partial<ChatPendingActionV2>): Promise<number>;
+    predicate: Partial<Row>,
+    updates: Partial<Row>,
+  ): Promise<ConditionalUpdateResult<Row>>;
+  findMany(query?: Partial<Row>): Promise<Row[]>;
+  count(query?: Partial<Row>): Promise<number>;
 };
+
+// Keep ISO strings in the conversation protocol. Drizzle's field.timestamp
+// columns require Dates, including in partial writes and CAS predicates.
+function toStoredPending(row: ChatPendingActionV2): StoredPendingAction;
+function toStoredPending(row: Partial<ChatPendingActionV2>): Partial<StoredPendingAction>;
+function toStoredPending(row: Partial<ChatPendingActionV2>): Partial<StoredPendingAction> {
+  const { expiresAt, claimedAt, executionStartedAt, completedAt, ...fields } = row;
+  return {
+    ...fields,
+    ...(expiresAt != null && { expiresAt: new Date(expiresAt) }),
+    ...(claimedAt != null && { claimedAt: new Date(claimedAt) }),
+    ...(executionStartedAt != null && { executionStartedAt: new Date(executionStartedAt) }),
+    ...(completedAt != null && { completedAt: new Date(completedAt) }),
+  };
+}
+
+function fromStoredPending(row: StoredPendingAction): ChatPendingActionV2 {
+  return {
+    ...row,
+    expiresAt: new Date(row.expiresAt).toISOString(),
+    claimedAt: row.claimedAt == null ? undefined : new Date(row.claimedAt).toISOString(),
+    executionStartedAt:
+      row.executionStartedAt == null ? undefined : new Date(row.executionStartedAt).toISOString(),
+    completedAt: row.completedAt == null ? undefined : new Date(row.completedAt).toISOString(),
+  };
+}
 
 function dataMap(ctx: ExecutionContext): Record<string, unknown> {
   return ctx.data as Record<string, unknown>;
@@ -76,6 +110,35 @@ export function chatTurnRepo(ctx: ExecutionContext): ChatTurnRepo {
   return dataMap(ctx).ChatTurn as ChatTurnRepo;
 }
 
-export function chatPendingActionRepo(ctx: ExecutionContext): ChatPendingActionRepo {
-  return dataMap(ctx).ChatPendingAction as ChatPendingActionRepo;
+export function chatPendingActionRepo({
+  data,
+}: Pick<ExecutionContext, 'data'>): ChatPendingActionRepo {
+  const repo = (data as Record<string, unknown>)
+    .ChatPendingAction as ChatPendingActionRepo<StoredPendingAction>;
+  return {
+    async create(row) {
+      return fromStoredPending(await repo.create(toStoredPending(row)));
+    },
+    async findById(id) {
+      const row = await repo.findById(id);
+      return row && fromStoredPending(row);
+    },
+    async update(id, changes) {
+      return fromStoredPending(await repo.update(id, toStoredPending(changes)));
+    },
+    async updateWhere(id, predicate, changes) {
+      const result = await repo.updateWhere(
+        id,
+        toStoredPending(predicate),
+        toStoredPending(changes),
+      );
+      return { matched: result.matched, row: result.row && fromStoredPending(result.row) };
+    },
+    async findMany(query) {
+      return (await repo.findMany(query && toStoredPending(query))).map(fromStoredPending);
+    },
+    count(query) {
+      return repo.count(query && toStoredPending(query));
+    },
+  };
 }

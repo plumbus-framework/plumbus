@@ -1,4 +1,5 @@
 import { ErrorCode, PlumbusError } from '@plumbus/core/errors';
+import { z } from '@plumbus/core/zod';
 import {
   assertOkResponse,
   type DeliveryTone,
@@ -69,6 +70,20 @@ class MiniMaxTTSProvider implements TTSProvider {
   async *synthesizeStream(text: string, params: unknown, signal?: AbortSignal) {
     if (signal?.aborted) return;
     assertMiniMaxAudioOptions(this.voiceSlice.options);
+    const parsed = miniMaxToneParamsSchema.safeParse(params ?? {});
+    if (!parsed.success) {
+      throw new PlumbusError(ErrorCode.Validation, 'Invalid MiniMax TTS parameters');
+    }
+    const defaults = this.mapDeliveryTone({});
+    const mapped = {
+      model: parsed.data.model ?? defaults.model,
+      voiceId: parsed.data.voiceId ?? defaults.voiceId,
+      speed: parsed.data.speed ?? defaults.speed,
+      pitch: parsed.data.pitch ?? defaults.pitch,
+      vol: parsed.data.vol ?? defaults.vol,
+      emotion: parsed.data.emotion ?? defaults.emotion,
+      languageBoost: parsed.data.languageBoost ?? defaults.languageBoost,
+    };
     const fallbackChars = text.length;
     let reportedChars = fallbackChars;
     this.#characters += fallbackChars;
@@ -79,15 +94,15 @@ class MiniMaxTTSProvider implements TTSProvider {
 
     const mode = resolveStreamingMode(this.voiceSlice.options);
     if (mode === 'websocket') {
-      yield* this.synthesizeStreamWebSocket(text, params, applyUsageCharacters, signal);
+      yield* this.synthesizeStreamWebSocket(text, mapped, applyUsageCharacters, signal);
       return;
     }
-    yield* this.synthesizeStreamHttp(text, params, applyUsageCharacters, signal);
+    yield* this.synthesizeStreamHttp(text, mapped, applyUsageCharacters, signal);
   }
 
   async *synthesizeStreamHttp(
     text: string,
-    params: unknown,
+    mapped: MiniMaxToneParams,
     applyUsageCharacters: (usageChars: number) => void,
     signal?: AbortSignal,
   ) {
@@ -96,7 +111,6 @@ class MiniMaxTTSProvider implements TTSProvider {
       joinUrl(this.credentials.baseUrl ?? 'https://api.minimax.io', 'v1/t2a_v2'),
       this.credentials,
     );
-    const mapped = isMiniMaxToneParams(params) ? params : this.mapDeliveryTone({});
     const response = await request(url, {
       method: 'POST',
       headers: {
@@ -114,11 +128,10 @@ class MiniMaxTTSProvider implements TTSProvider {
 
   async *synthesizeStreamWebSocket(
     text: string,
-    params: unknown,
+    mapped: MiniMaxToneParams,
     applyUsageCharacters: (usageChars: number) => void,
     signal?: AbortSignal,
   ) {
-    const mapped = isMiniMaxToneParams(params) ? params : this.mapDeliveryTone({});
     const baseUrl = this.credentials.baseUrl ?? 'https://api.minimax.io';
     const wsUrl = withMiniMaxGroupId(
       `${httpToWebSocketUrl(baseUrl).replace(/\/+$/, '')}/ws/v1/t2a_v2`,
@@ -349,7 +362,7 @@ function buildT2aRequestBody(
   options: VoiceTtsConfig['options'],
 ): Record<string, unknown> {
   const body: Record<string, unknown> = {
-    model: mapped.model ?? MINIMAX_TTS_MODELS[0]?.id ?? 'speech-2.8-turbo',
+    model: mapped.model,
     text,
     stream: true,
     output_format: 'hex',
@@ -372,7 +385,7 @@ function buildT2aTaskStartBody(
   options: VoiceTtsConfig['options'],
 ): Record<string, unknown> {
   const body: Record<string, unknown> = {
-    model: mapped.model ?? MINIMAX_TTS_MODELS[0]?.id ?? 'speech-2.8-turbo',
+    model: mapped.model,
     language_boost: mapped.languageBoost,
     voice_setting: buildVoiceSetting(mapped, options),
     audio_setting: buildAudioSetting(options),
@@ -496,19 +509,17 @@ function mapEnergy(energy: DeliveryTone['energy']): number {
   }
 }
 
-interface MiniMaxToneParams {
-  model?: string;
-  voiceId?: string;
-  speed?: number;
-  pitch?: number;
-  vol?: number;
-  emotion?: string;
-  languageBoost?: string;
-}
+const miniMaxToneParamsSchema = z.object({
+  model: z.string().min(1).optional(),
+  voiceId: z.string().min(1).optional(),
+  speed: z.number().finite().optional(),
+  pitch: z.number().finite().optional(),
+  vol: z.number().finite().optional(),
+  emotion: z.string().optional(),
+  languageBoost: z.string().optional(),
+});
 
-function isMiniMaxToneParams(value: unknown): value is MiniMaxToneParams {
-  return typeof value === 'object' && value !== null;
-}
+type MiniMaxToneParams = ReturnType<MiniMaxTTSProvider['mapDeliveryTone']>;
 
 function resolveMiniMaxEmotion(tone: DeliveryTone, model: string | undefined): string | undefined {
   const explicit = normalizeEmotionLabel(tone.emotion, model);

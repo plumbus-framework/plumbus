@@ -6,7 +6,7 @@ import {
 import { recordVoiceCost } from '../cost/record-voice-cost.js';
 import type { STTProvider } from '../providers/base/stt-provider.js';
 import type { TTSProvider } from '../providers/base/tts-provider.js';
-import type { VoiceCostOperation, VoiceMediaUsage } from '../types/cost.js';
+import type { VoiceCostOperation, VoiceMediaUsage, VoiceUsageRecord } from '../types/cost.js';
 import type { VoiceModelOption } from '../types/provider.js';
 import type { VoiceSttConfig, VoiceTtsConfig } from '../types/voice.js';
 
@@ -15,13 +15,58 @@ export type DirectUtteranceCostOperation =
   | 'voice.hearing_repair'
   | 'voice.replay';
 
+type UsageProvider = Pick<STTProvider | TTSProvider, 'usage' | 'capabilities'>;
+
+// Released add-ons predate usageMode. Their usage() is a non-destructive lifetime
+// snapshot. Preserve the existing incremental contract for other adapters.
+const cumulativeProviders = new Set([
+  'openai-whisper',
+  'openai-realtime',
+  'openai',
+  'soniox',
+  'elevenlabs',
+  'minimax',
+  'deepdub',
+]);
+
+// Counters belong to the provider instance, including when runVoiceTurn is used
+// directly. A session's providers and their cursors can be collected together.
+const usageCursors = new WeakMap<UsageProvider, Map<string, number>>();
+
+export function takeProviderUsage(provider: UsageProvider): VoiceUsageRecord[] {
+  const records = provider.usage?.() ?? [];
+  const mode = provider.capabilities.usageMode;
+  if (mode === 'incremental') return records;
+
+  const deltas: VoiceUsageRecord[] = [];
+  for (const record of records) {
+    if (mode !== 'cumulative' && !cumulativeProviders.has(record.provider)) {
+      deltas.push(record);
+      continue;
+    }
+    let cursor = usageCursors.get(provider);
+    if (!cursor) {
+      cursor = new Map();
+      usageCursors.set(provider, cursor);
+    }
+    const key = JSON.stringify([record.provider, record.kind, record.model, record.unit]);
+    const previous = cursor.get(key) ?? 0;
+    cursor.set(key, record.quantity);
+    // A lower snapshot starts a fresh counter after e.g. a reconnect.
+    const quantity = record.quantity < previous ? record.quantity : record.quantity - previous;
+    if (quantity > 0) deltas.push({ ...record, quantity });
+  }
+  return deltas;
+}
+
 export async function recordProviderUsage(
   ctx: ExecutionContext,
-  provider: Pick<STTProvider | TTSProvider, 'usage' | 'capabilities'>,
+  provider: UsageProvider,
   billable: boolean,
   args: {
     sessionId: string;
     turnId: string;
+    records?: VoiceUsageRecord[];
     text?: string;
     projectId?: string;
     stt?: VoiceSttConfig;
@@ -30,9 +75,8 @@ export async function recordProviderUsage(
 ): Promise<void> {
   if (!billable) return;
 
-  const usageRecords = provider.usage?.() ?? [];
-  const capabilities = provider.capabilities as { knownModels?: readonly VoiceModelOption[] };
-  const knownModels = capabilities.knownModels;
+  const usageRecords = args.records ?? takeProviderUsage(provider);
+  const knownModels = provider.capabilities.knownModels;
   for (const record of usageRecords) {
     const operation = mapUsageKind(record.kind);
     const mediaUsage = mapMediaUsage(record, args.text);
@@ -65,6 +109,7 @@ export async function recordDirectUtteranceCost(
     operationName: DirectUtteranceCostOperation;
     tts: VoiceTtsConfig;
     provider: string;
+    knownModels?: readonly VoiceModelOption[];
   },
 ): Promise<void> {
   const characters = args.text.trim().length;
@@ -72,7 +117,7 @@ export async function recordDirectUtteranceCost(
     return;
   }
 
-  const model = resolveTtsCostModelKey(args.tts) ?? args.tts.model;
+  const model = resolveTtsCostModelKey(args.tts, args.knownModels) ?? args.tts.model;
   if (!model) {
     return;
   }

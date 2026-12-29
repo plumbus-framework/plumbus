@@ -132,6 +132,8 @@ vi.mock('postgres', () => ({
 }));
 
 import { Command } from 'commander';
+import { drizzle } from 'drizzle-orm/postgres-js';
+import postgres from 'postgres';
 import { generateDrizzleJson, generateMigration, pushSchema } from 'drizzle-kit/api';
 import {
   extractUnconditionalCreateTableNames,
@@ -158,6 +160,14 @@ function createTestProgram() {
   return program;
 }
 
+beforeEach(() => {
+  const previous = process.exitCode;
+  process.exitCode = undefined;
+  return () => {
+    process.exitCode = previous;
+  };
+});
+
 describe('plumbus migrate', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -167,6 +177,52 @@ describe('plumbus migrate', () => {
     mockExistsSync.mockReturnValue(false);
     mockReaddirSync.mockReturnValue([]);
     mockReadFileSync.mockReturnValue('{}');
+  });
+
+  it.each([
+    'apply',
+    'push',
+    'rollback',
+    'reconcile',
+  ])('fails %s on connection errors', async (command) => {
+    vi.mocked(postgres).mockImplementationOnce(() => {
+      throw new Error('connection failed');
+    });
+    await createTestProgram().parseAsync(['node', 'plumbus', 'migrate', command, '--json']);
+    expect(process.exitCode).toBe(1);
+    expect(console.log).toHaveBeenCalledWith(
+      expect.stringContaining('Could not connect to database'),
+    );
+  });
+
+  it.each([
+    'apply',
+    'push',
+  ])('signals database creation failure for %s --create-db', async (command) => {
+    vi.mocked(postgres).mockImplementationOnce(() => {
+      throw new Error('creation failed');
+    });
+    await createTestProgram().parseAsync([
+      'node',
+      'plumbus',
+      'migrate',
+      command,
+      '--create-db',
+      '--json',
+    ]);
+    expect(process.exitCode).toBe(1);
+    expect(console.log).toHaveBeenCalledWith(expect.stringContaining('creation failed'));
+    expect(applyMigrations).not.toHaveBeenCalled();
+    expect(pushSchema).not.toHaveBeenCalled();
+  });
+
+  it('signals SQL failure in human-readable mode and closes the connection', async () => {
+    mockExistsSync.mockReturnValue(true);
+    vi.mocked(applyMigrations).mockRejectedValueOnce(new Error('statement failed'));
+    await createTestProgram().parseAsync(['node', 'plumbus', 'migrate', 'apply']);
+    expect(process.exitCode).toBe(1);
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining('statement failed'));
+    expect(vi.mocked(postgres).mock.results[0]?.value.end).toHaveBeenCalledOnce();
   });
 
   describe('migrate generate', () => {
@@ -230,6 +286,7 @@ describe('plumbus migrate', () => {
       expect(output).toBeDefined();
       const parsed = JSON.parse(output?.[0] as string);
       expect(parsed.status).toBe('generated');
+      expect(process.exitCode).toBeUndefined();
       expect(parsed.statements).toBe(1);
     });
 
@@ -241,6 +298,7 @@ describe('plumbus migrate', () => {
         .mocked(console.log)
         .mock.calls.find((c) => typeof c[0] === 'string' && c[0].includes('"no_changes"'));
       expect(output).toBeDefined();
+      expect(process.exitCode).toBeUndefined();
     });
 
     it('writes migration file and snapshot to drizzle/', async () => {
@@ -259,6 +317,7 @@ describe('plumbus migrate', () => {
       const program = createTestProgram();
       await program.parseAsync(['node', 'plumbus', 'migrate', 'apply']);
       expect(applyMigrations).toHaveBeenCalled();
+      expect(process.exitCode).toBeUndefined();
     });
 
     it('warns when no drizzle/ folder exists', async () => {
@@ -269,6 +328,7 @@ describe('plumbus migrate', () => {
         .mocked(console.log)
         .mock.calls.find((c) => typeof c[0] === 'string' && c[0].includes('"no_migrations"'));
       expect(output).toBeDefined();
+      expect(process.exitCode).toBeUndefined();
     });
 
     it('aborts with drift error when framework tables already exist', async () => {
@@ -295,6 +355,7 @@ describe('plumbus migrate', () => {
       expect(output).toBeDefined();
       const parsed = JSON.parse(output?.[0] as string);
       expect(parsed.status).toBe('drift');
+      expect(process.exitCode).toBe(1);
       expect(parsed.conflictingTables).toContain('event_outbox');
       expect(parsed.error).toContain('plumbus migrate reconcile');
     });
@@ -320,6 +381,7 @@ describe('plumbus migrate', () => {
       expect(output).toBeDefined();
       const parsed = JSON.parse(output?.[0] as string);
       expect(parsed.status).toBe('reconciled');
+      expect(process.exitCode).toBeUndefined();
       expect(parsed.adopted).toBe(1);
     });
 
@@ -351,6 +413,7 @@ describe('plumbus migrate', () => {
       expect(output).toBeDefined();
       const parsed = JSON.parse(output?.[0] as string);
       expect(parsed.status).toBe('dry_run');
+      expect(process.exitCode).toBeUndefined();
       expect(parsed.wouldAdopt).toBe(1);
     });
 
@@ -373,6 +436,7 @@ describe('plumbus migrate', () => {
       expect(output).toBeDefined();
       const parsed = JSON.parse(output?.[0] as string);
       expect(parsed.status).toBe('schema_mismatch');
+      expect(process.exitCode).toBe(1);
       expect(parsed.statementCount).toBe(1);
     });
   });
@@ -409,6 +473,7 @@ describe('plumbus migrate', () => {
         .mocked(console.log)
         .mock.calls.find((c) => typeof c[0] === 'string' && c[0].includes('"no_changes"'));
       expect(output).toBeDefined();
+      expect(process.exitCode).toBeUndefined();
     });
 
     it('outputs JSON with statement count', async () => {
@@ -420,6 +485,7 @@ describe('plumbus migrate', () => {
       expect(output).toBeDefined();
       const parsed = JSON.parse(output?.[0] as string);
       expect(parsed.status).toBe('pushed');
+      expect(process.exitCode).toBeUndefined();
       expect(parsed.statements).toBe(1);
     });
 
@@ -447,6 +513,7 @@ describe('plumbus migrate', () => {
       expect(output).toBeDefined();
       const parsed = JSON.parse(output?.[0] as string);
       expect(parsed.status).toBe('drift');
+      expect(process.exitCode).toBe(1);
     });
 
     it('normalizes TTY prompt errors from Drizzle', async () => {
@@ -463,6 +530,7 @@ describe('plumbus migrate', () => {
       expect(output).toBeDefined();
       const parsed = JSON.parse(output?.[0] as string);
       expect(parsed.error).toContain('interactive resolution');
+      expect(process.exitCode).toBe(1);
       expect(parsed.error).toContain('plumbus migrate reconcile');
     });
 
@@ -551,6 +619,7 @@ describe('plumbus migrate', () => {
         .mocked(console.log)
         .mock.calls.find((c) => typeof c[0] === 'string' && c[0].includes('No migrations'));
       expect(output).toBeDefined();
+      expect(process.exitCode).toBeUndefined();
     });
   });
 });
@@ -560,6 +629,28 @@ describe('plumbus db', () => {
     vi.clearAllMocks();
     vi.spyOn(console, 'log').mockImplementation(() => {});
     vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+
+  it.each(['create', 'reset'])('signals database %s failures', async (command) => {
+    vi.mocked(postgres).mockImplementationOnce(() => {
+      throw new Error('maintenance connection failed');
+    });
+    await createTestProgram().parseAsync(['node', 'plumbus', 'db', command, '--json']);
+    expect(process.exitCode).toBe(1);
+    expect(console.log).toHaveBeenCalledWith(
+      expect.stringContaining('maintenance connection failed'),
+    );
+  });
+
+  it('fails reset when it cannot reconnect to apply migrations', async () => {
+    mockExistsSync.mockReturnValue(true);
+    vi.mocked(drizzle).mockImplementationOnce(() => {
+      throw new Error('connection failed');
+    });
+    await createTestProgram().parseAsync(['node', 'plumbus', 'db', 'reset', '--json']);
+    expect(process.exitCode).toBe(1);
+    expect(console.log).toHaveBeenCalledWith(expect.stringContaining('"status": "error"'));
+    expect(console.log).not.toHaveBeenCalledWith(expect.stringContaining('"status": "reset"'));
   });
 
   describe('db create', () => {
@@ -572,6 +663,7 @@ describe('plumbus db', () => {
       expect(output).toBeDefined();
       const parsed = JSON.parse(output?.[0] as string);
       expect(parsed.database).toBe('test_db');
+      expect(process.exitCode).toBeUndefined();
     });
 
     it('creates test database when --test is passed', async () => {
@@ -597,6 +689,7 @@ describe('plumbus db', () => {
       expect(output).toBeDefined();
       const parsed = JSON.parse(output?.[0] as string);
       expect(parsed.database).toBe('test_db');
+      expect(process.exitCode).toBeUndefined();
     });
 
     it('resets test database when --test is passed', async () => {

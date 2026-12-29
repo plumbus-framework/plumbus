@@ -257,6 +257,12 @@ export const subscriptionViewSchema = z.object({
   livemode: z.boolean(),
 });
 
+/** Only the checkout actions return mount credentials, never general subscription reads. */
+export const subscriptionCheckoutSchema = z.object({
+  subscription: subscriptionViewSchema.extend({ checkout: chargeViewSchema.shape.checkout }),
+  created: z.boolean(),
+});
+
 export const invoiceViewSchema = z.object({
   id: z.string(),
   subscriptionId: z.string().nullable(),

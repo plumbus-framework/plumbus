@@ -1,6 +1,7 @@
 // packages/chat/src/runtime/tool-phase.ts
 import type { AIService, AIToolCall, ChatMessage, ExecutionContext } from '@plumbus/core';
 import { executeCapability, safeJsonStringify } from '@plumbus/core/sdk';
+import { clientToolFailure } from './client-error.js';
 import type { BoundChatTool } from './bind-tools.js';
 import {
   runFlowToolCall,
@@ -420,8 +421,7 @@ export async function runToolPhase(args: RunToolPhaseArgs): Promise<ToolPhaseRes
       return truncateJson({ ok: true, value: result.data }, MAX_OBSERVATION_BYTES);
     }
 
-    const denied = result.error.code === 'forbidden';
-    const code = denied ? 'chat.tool_access_denied' : 'chat.tool_failed';
+    const { code, message } = clientToolFailure(ctx, result.error, 'auto_tool');
     toolsExecuted.push({
       toolCallId: call.id,
       name: call.name,
@@ -437,7 +437,7 @@ export async function runToolPhase(args: RunToolPhaseArgs): Promise<ToolPhaseRes
       name: call.name,
       kind: capKind,
       code,
-      message: result.error.message,
+      message,
     });
     answerObs.push({ name: call.name, ok: false, code });
     return safeJsonStringify({ ok: false, code });

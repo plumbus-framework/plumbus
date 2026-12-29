@@ -23,8 +23,8 @@ export interface ValidatedResponse<T> {
   /**
    * Sum of per-attempt costs: each attempt's `ProviderResponse.cost`, else the
    * catalog price of that attempt's own usage, so long-context tiers apply per
-   * request. Omitted when an attempt's cost is unknown so callers fall back to
-   * `calculateModelCost`.
+   * request. Omitted when an attempt's cost is unknown. Repricing the combined
+   * usage could apply the wrong model or long-context tier.
    */
   cost?: number;
 }
@@ -246,6 +246,18 @@ function parseStructuredResponse(content: string): unknown {
   }
 }
 
+export function sumUsage(a: TokenUsage | undefined, b: TokenUsage | undefined): TokenUsage {
+  const left = a ?? { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+  const right = b ?? { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+  return {
+    inputTokens: left.inputTokens + right.inputTokens,
+    outputTokens: left.outputTokens + right.outputTokens,
+    totalTokens: left.totalTokens + right.totalTokens,
+    cachedInputTokens: (left.cachedInputTokens ?? 0) + (right.cachedInputTokens ?? 0),
+    cacheWriteTokens: (left.cacheWriteTokens ?? 0) + (right.cacheWriteTokens ?? 0),
+  };
+}
+
 export async function generateWithValidation<T>(
   provider: AIProviderAdapter,
   request: ProviderRequest,
@@ -274,6 +286,7 @@ export async function generateWithValidation<T>(
   let totalCost: number | undefined = 0;
   let lastError: Error | null = null;
   let lastRawOutput: string | null = null;
+  let lastModel = config?.model ?? request.model;
   let currentPrompt = request.prompt;
 
   for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
@@ -294,27 +307,21 @@ export async function generateWithValidation<T>(
     });
     lastRawOutput = response.content;
 
+    lastModel = config?.model ?? request.model ?? response.model;
+    totalUsage = sumUsage(totalUsage, response.usage);
     if (
       !textOutput &&
       (response.finishReason === 'length' || response.finishReason === 'max_tokens')
     ) {
       throw new AIIncompleteOutputError({
         provider: config?.provider ?? provider.name,
-        model: config?.model ?? response.model,
+        model: lastModel,
         partialText: response.content,
-        usage: response.usage,
+        usage: totalUsage,
         finishReason: response.finishReason,
       });
     }
 
-    totalUsage = {
-      inputTokens: totalUsage.inputTokens + response.usage.inputTokens,
-      outputTokens: totalUsage.outputTokens + response.usage.outputTokens,
-      totalTokens: totalUsage.totalTokens + response.usage.totalTokens,
-      cachedInputTokens:
-        (totalUsage.cachedInputTokens ?? 0) + (response.usage.cachedInputTokens ?? 0),
-      cacheWriteTokens: (totalUsage.cacheWriteTokens ?? 0) + (response.usage.cacheWriteTokens ?? 0),
-    };
     // Price each attempt on its own usage: a long-context threshold applies per
     // request, so pricing the summed usage once could cross one no request crossed.
     const attemptCost =
@@ -322,7 +329,7 @@ export async function generateWithValidation<T>(
       estimateModelCost(
         response.usage.inputTokens,
         response.usage.outputTokens,
-        config?.model ?? response.model,
+        lastModel,
         response.usage,
       );
     totalCost = totalCost == null || attemptCost == null ? undefined : totalCost + attemptCost;
@@ -352,7 +359,8 @@ export async function generateWithValidation<T>(
     rawOutput: lastRawOutput,
     lastError,
     usage: totalUsage,
-    model: config?.model ?? '',
+    // Standalone calls without metadata historically leave the model blank.
+    model: config?.provider == null ? (config?.model ?? '') : lastModel,
     provider: config?.provider ?? provider.name,
     cost: totalCost,
   });

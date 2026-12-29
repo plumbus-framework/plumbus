@@ -253,7 +253,10 @@ function verifyAndMap(
     const algorithm = alg === 'RS256' ? 'RSA-SHA256' : 'SHA256';
     const signatureBuffer = Buffer.from(signatureStr, 'base64url');
     const data = `${headerStr}.${payloadStr}`;
-    const valid = verify(algorithm, Buffer.from(data), publicKey, signatureBuffer);
+    // JWS ES256 uses fixed-width R || S, while Node defaults to ASN.1 DER.
+    const key =
+      alg === 'ES256' ? { key: publicKey, dsaEncoding: 'ieee-p1363' as const } : publicKey;
+    const valid = verify(algorithm, Buffer.from(data), key, signatureBuffer);
     if (!valid) return null;
   } catch {
     return null;

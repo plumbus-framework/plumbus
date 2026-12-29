@@ -9,6 +9,7 @@ CLI startup resolves `PLUMBUS_ENV`, then `NODE_ENV`, defaulting to `development`
 **Command:** `plumbus mcp serve` (default when `--http` is omitted) or `plumbus mcp serve --stdio`
 
 - Uses the MCP SDK `StdioServerTransport`.
+- Stdout carries JSON-RPC messages. The CLI sends startup diagnostics, authentication warnings and `ctx.logger` output to stderr. Keep direct writes to stdout (including `console.log`) out of app modules and hooks, and keep stderr separate when launching the server.
 - Typical for Claude Desktop, Cursor, and local agent runners that spawn a child process.
 - **Auth:** with an application-wired agent-map adapter, set `PLUMBUS_MCP_TOKEN` to a configured agent key (see [agent-authentication.md](./agent-authentication.md)). CLI JWT authentication requires the runner to forward an Authorization header in request metadata.
 
@@ -326,7 +327,7 @@ Framework apps should prefer `plumbus mcp serve`; the package API is for advance
 
 ## Capabilities advertisement (with tasks)
 
-The server now advertises:
+A server running jobs in process advertises the following capabilities. With `jobQueue`, it omits `tasks.cancel` because the worker cannot be stopped through MCP. See [Cancellation](./tasks-and-jobs.md#cancellation).
 
 ```ts
 {

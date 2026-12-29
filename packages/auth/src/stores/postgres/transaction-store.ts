@@ -178,18 +178,19 @@ export function createPostgresLoginTransactionStore(
   }
 
   async function makeRoom(now: Date, limit: number, fair: boolean): Promise<void> {
-    let count = await countUpTo(limit);
-    if (count < limit) return;
+    if ((await countUpTo(limit)) < limit) return;
     await db
       .delete(t)
       .where(
         inArray(t.id, db.select({ id: t.id }).from(t).where(lte(t.expiresAt, now)).limit(1_000)),
       );
-    count = await countUpTo(limit);
+    // Count enough excess rows to make progress after concurrent creates or a cap reduction.
+    const scanLimit = limit + MAX_EVICTIONS_PER_CREATE;
+    let count = await countUpTo(scanLimit);
     for (let i = 0; count >= limit && i < MAX_EVICTIONS_PER_CREATE; i++) {
       const evicted = fair ? await evictFromHeaviestBucket() : await evictOldest();
-      if (evicted === 0) break;
-      count -= 1;
+      // A competing writer can take our victim and insert a replacement.
+      count = evicted === 0 ? await countUpTo(scanLimit) : count - evicted;
     }
   }
 

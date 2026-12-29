@@ -3,9 +3,11 @@ import { networkInterfaces } from 'node:os';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import {
+  CancelTaskResultSchema,
   GetTaskPayloadResultSchema,
   GetTaskResultSchema,
   ListTasksResultSchema,
+  TaskStatusNotificationSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import {
   type AuthContext,
@@ -109,6 +111,7 @@ const charge = defineCapability({
  * `Bearer u-<name>` is user `<name>` (many distinct principals).
  */
 const PRINCIPALS: Record<string, AuthContext> = {
+  'Bearer tenantless': { userId: 'alice', roles: ['user'], scopes: [], provider: 'mcp' },
   'Bearer a1': { userId: 'alice', tenantId: 't1', roles: ['user'], scopes: [], provider: 'mcp' },
   'Bearer a2': { userId: 'alice', tenantId: 't1', roles: ['user'], scopes: [], provider: 'mcp' },
   'Bearer a3': { userId: 'alice', tenantId: 't1', roles: ['user'], scopes: [], provider: 'mcp' },
@@ -1034,6 +1037,7 @@ function unmigratedTaskStore(): {
     return {
       create: call('create'),
       update: call('update'),
+      updateWhere: call('updateWhere'),
       findById: call('findById'),
       findMany: call('findMany'),
     };
@@ -1057,6 +1061,180 @@ function unmigratedTaskStore(): {
 }
 
 describe('task session binding (default: in process memory, no migration)', () => {
+  it.each([
+    mcpTaskEntity,
+    mcpTaskEntityWithSessionBinding,
+  ])('keeps tenant scoping with a nullable tenant_id for authenticated tenantless jobs', (entity) => {
+    expect(entity.tenantScoped).toBe(true);
+    const columns = getTableConfig(generateDrizzleSchema(entity)).columns;
+    expect(columns.find((c) => c.name === 'tenant_id')?.notNull).toBe(false);
+  });
+
+  it('refuses task creation before writing to a repository without atomic updates', async () => {
+    const url = await startServer({ stateless: false });
+    const { client } = await connect(url, 'Bearer a1');
+    try {
+      const repo = taskRepo();
+      repo.updateWhere = undefined;
+      const create = vi.spyOn(repo, 'create');
+      await expect(startTask(client)).rejects.toThrow(/atomic updateWhere/);
+      expect(create).not.toHaveBeenCalled();
+      expect(getMcpTaskRegistryStats().boundTasks).toBe(0);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('validates task notifications and reads with a database-null status message', async () => {
+    const url = await startServer({ stateless: false });
+    const { client } = await connect(url, 'Bearer a1');
+    try {
+      const received = vi.fn();
+      client.setNotificationHandler(TaskStatusNotificationSchema, received);
+      const taskId = await startGatedTask(client);
+      await taskRepo().update(taskId, { statusMessage: null });
+      const get = await client.request(
+        { method: 'tasks/get', params: { taskId } },
+        GetTaskResultSchema,
+      );
+      expect(get).not.toHaveProperty('statusMessage');
+      openGates();
+      await waitFor(() => received.mock.calls.length > 0);
+      expect(received.mock.calls[0]?.[0].params).toMatchObject({ taskId, status: 'completed' });
+      await taskRepo().update(taskId, { statusMessage: 'Ready' });
+      const list = await client.request(
+        { method: 'tasks/list', params: {} },
+        ListTasksResultSchema,
+      );
+      expect(list.tasks[0]?.statusMessage).toBe('Ready');
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('lists SQL-null tasks only for their tenantless owner and omits null status messages', async () => {
+    const { store, sql, createDependencies } = unmigratedTaskStore();
+    const url = await startServer({ stateless: true }, { createDependencies }, store);
+    await insertLegacyRow(store);
+    const { client } = await connect(url, 'Bearer tenantless');
+    const tenant = await connect(url, 'Bearer a1');
+    try {
+      const taskId = await startGatedTask(client);
+      const repo = taskRepo(store);
+      const row = await repo.findById(taskId);
+      expect(row.tenantId).toBeNull();
+      await repo.update(taskId, { statusMessage: null, ttlMs: null });
+      const get = await client.request(
+        { method: 'tasks/get', params: { taskId } },
+        GetTaskResultSchema,
+      );
+      expect(get).not.toHaveProperty('statusMessage');
+      expect(get.ttl).toBeNull();
+      const list = await client.request(
+        { method: 'tasks/list', params: {} },
+        ListTasksResultSchema,
+      );
+      expect(list.tasks).toEqual([get]);
+      // Keep this query compatible with core 0.8.12, which binds null with equality.
+      const listing = sql.find((q) => q.includes('where') && q.includes('"user_id" ='));
+      expect(listing).toMatch(/order by .*"tenant_id" desc/);
+      expect(listing).not.toMatch(/"tenant_id" =/);
+      await expectTaskReadable(tenant.client, 'legacy-task');
+      for (const [caller, id] of [
+        [tenant.client, taskId],
+        [client, 'legacy-task'],
+      ] as const) {
+        await expect(
+          caller.request(
+            { method: 'tasks/cancel', params: { taskId: id } },
+            CancelTaskResultSchema,
+          ),
+        ).rejects.toThrow(/task\.forbidden/);
+        const listed = await caller.request(
+          { method: 'tasks/list', params: {} },
+          ListTasksResultSchema,
+        );
+        expect(listed.tasks.map((t) => t.taskId)).not.toContain(id);
+      }
+      const cancelled = await client.request(
+        { method: 'tasks/cancel', params: { taskId } },
+        CancelTaskResultSchema,
+      );
+      expect(cancelled.status).toBe('cancelled');
+      expect(
+        sql.some(
+          (q) =>
+            q.includes('update "mcp_task"') && /where .*"status" = .*"tenant_id" is null/.test(q),
+        ),
+      ).toBe(true);
+    } finally {
+      await client.close();
+      await tenant.client.close();
+    }
+  });
+
+  it.each([
+    'completed',
+    'cancelled',
+  ])('preserves the first terminal write when %s loses a race', async (loser) => {
+    const onMcpToolCall = vi.fn();
+    const url = await startServer({ stateless: false }, { onMcpToolCall });
+    const { client } = await connect(url, 'Bearer a1');
+    const repo = taskRepo();
+    const entered = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const done = Promise.withResolvers<void>();
+    // Pause the losing write after its caller has already observed "working".
+    for (const method of ['update', 'updateWhere']) {
+      const write = repo[method].bind(repo);
+      vi.spyOn(repo, method).mockImplementation(async (...args: any[]) => {
+        if (args.at(-1).status !== loser) return write(...args);
+        entered.resolve();
+        await resume.promise;
+        try {
+          return await write(...args);
+        } finally {
+          done.resolve();
+        }
+      });
+    }
+    try {
+      const taskId = await startGatedTask(client);
+      const cancel = () =>
+        client.request({ method: 'tasks/cancel', params: { taskId } }, CancelTaskResultSchema);
+      if (loser === 'completed') {
+        openGates();
+        await entered.promise;
+        expect((await cancel()).status).toBe('cancelled');
+      } else {
+        const pending = cancel();
+        await entered.promise;
+        openGates();
+        await waitCompleted(client, taskId);
+        resume.resolve();
+        expect((await pending).status).toBe('completed');
+      }
+      resume.resolve();
+      await done.promise;
+      await waitFor(() => onMcpToolCall.mock.calls.length > 0);
+      const row = await repo.findById(taskId);
+      if (loser === 'completed') {
+        expect(row.status).toBe('cancelled');
+        expect(row.payloadJson).toBeUndefined();
+        expect(onMcpToolCall.mock.calls[0]?.[0]).toMatchObject({
+          status: 'error',
+          errorCode: 'cancelled',
+        });
+      } else {
+        expect(row.status).toBe('completed');
+        expect(row.payloadJson).toEqual({ done: true });
+      }
+    } finally {
+      resume.resolve();
+      await client.close();
+    }
+  });
+
   it('generates no session_binding column for the default entity', () => {
     const columns = getTableConfig(generateDrizzleSchema(mcpTaskEntity)).columns.map((c) => c.name);
     expect(columns).not.toContain('session_binding');
@@ -1444,15 +1622,6 @@ describe('session live-task cap', () => {
     update: () => ({ set: () => ({ where: async () => [] }) }),
   };
 
-  async function queueTask(client: Client): Promise<string> {
-    const queued = (await client.callTool({
-      name: 'test.quickJob',
-      arguments: {},
-      _meta: { taskMetadata: {} },
-    } as never)) as { content: Array<{ text: string }> };
-    return (JSON.parse(queued.content[0]?.text ?? '{}') as { taskId?: string }).taskId ?? '';
-  }
-
   it('rejects new tasks with task.session_capacity when the session is full of running tasks', async () => {
     setMcpMaxLiveTasksPerSessionForTests(2);
     const url = await startServer({ stateless: false });
@@ -1513,9 +1682,9 @@ describe('session live-task cap', () => {
     const one = await connect(url, 'Bearer a1');
     const two = await connect(url, 'Bearer a2');
     try {
-      const queuedId = await queueTask(one.client);
+      const queuedId = await startTask(one.client);
       expect(queuedId).not.toBe('');
-      await expect(queueTask(one.client)).rejects.toThrow(/task\.session_capacity/);
+      await expect(startTask(one.client)).rejects.toThrow(/task\.session_capacity/);
       await expect(
         two.client.request(
           { method: 'tasks/get', params: { taskId: queuedId } },
@@ -1525,7 +1694,7 @@ describe('session live-task cap', () => {
 
       // A worker completes the job (row becomes terminal): the slot is reclaimed.
       await taskRepo().update(queuedId, { status: 'completed', updatedAt: new Date() });
-      expect(await queueTask(one.client)).not.toBe('');
+      expect(await startTask(one.client)).not.toBe('');
     } finally {
       await one.client.close();
       await two.client.close();
@@ -1541,15 +1710,15 @@ describe('session live-task cap', () => {
     const { client } = await connect(url, 'Bearer a1');
     try {
       const ids: string[] = [];
-      for (let i = 0; i < 120; i++) ids.push(await queueTask(client));
-      await expect(queueTask(client)).rejects.toThrow(/task\.session_capacity/);
+      for (let i = 0; i < 120; i++) ids.push(await startTask(client));
+      await expect(startTask(client)).rejects.toThrow(/task\.session_capacity/);
       // The first 100 are long-running; the 20 created after them finish in a worker.
       for (const id of ids.slice(100)) {
         await taskRepo().update(id, { status: 'completed', updatedAt: new Date() });
       }
       // All 20 slots come back.
-      for (let i = 0; i < 20; i++) expect(await queueTask(client)).not.toBe('');
-      await expect(queueTask(client)).rejects.toThrow(/task\.session_capacity/);
+      for (let i = 0; i < 20; i++) expect(await startTask(client)).not.toBe('');
+      await expect(startTask(client)).rejects.toThrow(/task\.session_capacity/);
     } finally {
       await client.close();
     }

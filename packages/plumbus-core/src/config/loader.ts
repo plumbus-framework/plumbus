@@ -33,9 +33,10 @@ export interface ConfigLoadOptions extends ConfigOverrides {
 /** Load PlumbusConfig from environment variables */
 export function loadConfig(options?: ConfigLoadOptions): PlumbusConfig {
   const { env, ...overrides } = options ?? {};
+  const parsed = parseConfigOverrides(overrides);
   const config = mergeConfig(
-    loadEnvironmentConfig({ env, environment: options?.environment }),
-    parseConfigOverrides(overrides),
+    loadEnvironmentConfig({ env, environment: options?.environment }, parsed),
+    parsed,
   );
   parseConfigOverrides({ environment: config.environment, queue: config.queue });
   return config;
@@ -43,6 +44,8 @@ export function loadConfig(options?: ConfigLoadOptions): PlumbusConfig {
 
 export function loadEnvironmentConfig(
   options?: Pick<ConfigLoadOptions, 'env' | 'environment'>,
+  // A file or explicit options can supply the fields needed for provider discovery.
+  configured: Pick<ConfigOverrides, 'ai' | 'aiProviders'> = {},
 ): PlumbusConfig {
   const env = options?.env ?? process.env;
 
@@ -68,8 +71,8 @@ export function loadEnvironmentConfig(
           },
         }
       : {}),
-    ai: loadAIConfig(env),
-    aiProviders: loadMultiProviderConfig(env),
+    ai: loadAIConfig(env, configured.ai),
+    aiProviders: readMultiProviderConfig(env, configured.aiProviders),
     auth: loadAuthConfig(env),
     complianceProfiles: loadComplianceProfiles(env),
   };
@@ -158,15 +161,22 @@ function loadQueueConfig(
 
 // ── AI Config ──
 
-function loadAIConfig(env: Record<string, string | undefined>): AIProviderConfig | undefined {
-  const provider = env.AI_PROVIDER;
-  const apiKey = env.AI_API_KEY;
+function loadAIConfig(
+  env: Record<string, string | undefined>,
+  configured?: ConfigOverrides['ai'],
+): PlumbusConfig['ai'] {
+  const envKey = env.AI_API_KEY?.trim() ? env.AI_API_KEY : undefined;
+  // A lone AI_PROVIDER must not redirect a configured key to a different vendor.
+  const provider = (!envKey && configured?.provider) || env.AI_PROVIDER || configured?.provider;
+  const apiKey =
+    envKey ?? configured?.apiKey ?? (configured?.provider === 'bedrock' ? '' : undefined);
 
-  if (!provider || !apiKey) return undefined;
+  if (!provider || apiKey === undefined) return undefined;
 
   return {
     provider,
     apiKey,
+    security: loadAiSecurityConfig(env, configured?.security),
     model: env.AI_MODEL ?? undefined,
     baseUrl: env.AI_BASE_URL ?? undefined,
     maxTokensPerRequest: env.AI_MAX_TOKENS ? parseInt(env.AI_MAX_TOKENS, 10) : undefined,
@@ -215,14 +225,14 @@ function isSupportedAiProvider(name: string): name is SupportedAiProvider {
 function readOpenAiOrAnthropicConfig(
   env: Record<string, string | undefined>,
   name: 'openai' | 'anthropic',
+  configured?: AIProviderConfig,
 ): AIProviderConfig | undefined {
   const prefix = `AI_${name.toUpperCase()}_`;
-  const apiKey = env[`${prefix}API_KEY`];
+  const key = env[`${prefix}API_KEY`];
+  const apiKey = key?.trim() ? key : configured?.apiKey;
   // An empty key is a placeholder line, not a configured provider — building a
   // slot from it would fail createProviderAdapter's boot-time key validation.
-  if (apiKey == null || apiKey.trim() === '') {
-    return undefined;
-  }
+  if (!apiKey?.trim()) return undefined;
 
   const maxTokensRaw = env[`${prefix}MAX_TOKENS`];
   const dailyCostRaw = env[`${prefix}DAILY_COST_LIMIT`];
@@ -239,15 +249,17 @@ function readOpenAiOrAnthropicConfig(
   };
 }
 
-function readBedrockConfig(env: Record<string, string | undefined>): AIProviderConfig | undefined {
+function readBedrockConfig(
+  env: Record<string, string | undefined>,
+  configured?: AIProviderConfig,
+): AIProviderConfig | undefined {
   const region =
-    env.AI_BEDROCK_REGION ??
+    env.AI_BEDROCK_REGION ||
     (env.AI_BEDROCK_ENABLED === '1' || env.AI_BEDROCK_ENABLED === 'true'
       ? (env.AWS_REGION ?? env.AWS_DEFAULT_REGION)
-      : undefined);
-  if (region == null || region === '') {
-    return undefined;
-  }
+      : undefined) ||
+    configured?.region;
+  if (!region && !configured) return undefined;
 
   const maxTokensRaw = env.AI_BEDROCK_MAX_TOKENS;
   const dailyCostRaw = env.AI_BEDROCK_DAILY_COST_LIMIT;
@@ -274,21 +286,29 @@ function readBedrockConfig(env: Record<string, string | undefined>): AIProviderC
 function readProviderConfig(
   env: Record<string, string | undefined>,
   name: SupportedAiProvider,
+  configured?: AIProviderConfig,
 ): AIProviderConfig | undefined {
-  if (name === 'bedrock') return readBedrockConfig(env);
-  return readOpenAiOrAnthropicConfig(env, name);
+  if (name === 'bedrock') return readBedrockConfig(env, configured);
+  return readOpenAiOrAnthropicConfig(env, name, configured);
 }
 
 /** Load openai + anthropic + bedrock provider slots from env. */
 export function loadMultiProviderConfig(
   env: Record<string, string | undefined>,
 ): AIProvidersConfig | undefined {
-  const defaultProvider = env.AI_DEFAULT_PROVIDER;
+  return readMultiProviderConfig(env);
+}
+
+function readMultiProviderConfig(
+  env: Record<string, string | undefined>,
+  configured?: Partial<AIProvidersConfig>,
+): AIProvidersConfig | undefined {
+  const defaultProvider = env.AI_DEFAULT_PROVIDER || configured?.defaultProvider;
   if (!defaultProvider) return undefined;
 
   const providers: Record<string, AIProviderConfig> = {};
   for (const name of SUPPORTED_AI_PROVIDERS) {
-    const config = readProviderConfig(env, name);
+    const config = readProviderConfig(env, name, configured?.providers?.[name]);
     if (config) {
       providers[name] = config;
     }
@@ -307,14 +327,15 @@ export function loadMultiProviderConfig(
     }
   }
 
-  if (Object.keys(providers).length === 0) return undefined;
+  if (!Object.keys(providers).length && !Object.keys(configured?.providers ?? {}).length)
+    return undefined;
 
   return {
     defaultProvider,
     defaultModel: env.AI_DEFAULT_MODEL ?? undefined,
     providers,
     promptOverrides: loadPromptOverrides(env),
-    security: loadAiSecurityConfig(env),
+    security: loadAiSecurityConfig(env, configured?.security),
     cache: loadPromptCacheConfig(env),
   };
 }
@@ -337,6 +358,7 @@ function parseFieldClassificationEnv(
 
 function loadAiSecurityConfig(
   env: Record<string, string | undefined>,
+  configured?: AISecurityConfig,
 ): AISecurityConfig | undefined {
   const modeRaw = env.AI_SECURITY_MODE?.trim().toLowerCase();
   const warnThreshold = parseFieldClassificationEnv(
@@ -359,7 +381,7 @@ function loadAiSecurityConfig(
   }
 
   return {
-    mode: modeRaw === 'block' ? 'block' : 'redact',
+    mode: modeRaw ? (modeRaw === 'block' ? 'block' : 'redact') : (configured?.mode ?? 'redact'),
     warnThreshold,
     redactThreshold,
   };

@@ -35,8 +35,9 @@ import {
   type ExecuteCapabilityOptions,
   type ExecutionFailure,
   type ExecutionResult,
-  executeCapability,
+  executeParsedCapability,
   recordAudit,
+  rejectCapabilityCall,
 } from './capability-executor.js';
 
 /** Longest idempotency key accepted (characters). */
@@ -50,11 +51,9 @@ export interface ExecuteIdempotentOptions {
   /** Stored-result lifetime. Default: the capability policy `ttl`, else the store default. */
   ttlMs?: number;
   /**
-   * The input exactly as the transport received it, before any parsing, when `input` is not
-   * that (for example `@plumbus/api` hands the capability its already-parsed input, as it
-   * did in 0.3.1). The payload hash is computed from `capability.input.parse(hashInput)`, so
-   * a key sent over HTTP and retried over MCP hashes the same value even when the input
-   * schema transforms it. The capability still runs with `input`. Default: `input`.
+   * Compatibility option for custom transports with a separate raw payload. Both inputs
+   * must validate. The hash uses the parsed hashInput and the handler uses the parsed input.
+   * Built-in transports, including HTTP, pass the raw input and omit this option.
    */
   hashInput?: unknown;
 }
@@ -153,14 +152,14 @@ type PendingOutcome = Awaited<PendingIdempotentCall['result']>;
 
 /**
  * @internal Shared by {@link executeIdempotent} and nested `ctx.capabilities.invoke`.
- * `execute` runs the capability (with the context and options it is given) when the key is new.
+ * Custom invokers retain their raw-input contract. Core reuses the parse used for hashing.
  */
 export async function runIdempotent<T>(
   capability: CapabilityContract,
   ctx: ExecutionContext,
   rawInput: unknown,
   options: ExecuteIdempotentOptions,
-  execute: (
+  customExecute?: (
     execCtx: ExecutionContext,
     execOptions?: ExecuteCapabilityOptions,
   ) => Promise<CapabilityResult<T>>,
@@ -177,16 +176,19 @@ export async function runIdempotent<T>(
     );
   }
 
-  // Invalid input and denied access never touch the store; the executor reports (and audits)
-  // them exactly as for a call without a key. A stored result is only replayed to a caller
-  // that is still allowed to run the capability.
+  // Never retry a failed parse through unkeyed execution. Even a valid execution input
+  // cannot authorize a mutation if the transport supplied an invalid hash input.
   const parsed = capability.input.safeParse(rawInput);
-  // The hash covers one parse of what the transport received, whatever `rawInput` is.
+  if (!parsed.success) return rejectCapabilityCall(capability, ctx, parsed);
   const hashed = 'hashInput' in options ? capability.input.safeParse(options.hashInput) : parsed;
-  if (!parsed.success || !hashed.success || !evaluateAccess(capability.access, ctx.auth).allowed) {
-    const result = await execute(ctx);
-    return result.success ? { ...result, replayed: false } : result;
-  }
+  if (!hashed.success) return rejectCapabilityCall(capability, ctx, hashed);
+  const auth = evaluateAccess(capability.access, ctx.auth);
+  if (!auth.allowed) return rejectCapabilityCall(capability, ctx, auth);
+
+  const execute =
+    customExecute ??
+    ((execCtx: ExecutionContext, execOptions?: ExecuteCapabilityOptions) =>
+      executeParsedCapability(capability, execCtx, parsed, execOptions));
 
   const principal: IdempotencyPrincipal = {
     userId: ctx.auth.userId,
@@ -248,7 +250,7 @@ export async function runIdempotent<T>(
   // Nested inside a transactional parent and sharing its transaction scope: the child's writes
   // only stand once the parent commits, so the result is stored on commit and the claim is
   // released on rollback. A child that does not share the scope (it declares external or AI
-  // effects, or is not an action/event handler) has already done its work for good, so its
+  // effects, opts out, or is not an action/event handler) has already done its work for good, so its
   // result is stored now: a parent rollback must not let a retry run those effects again.
   const sharedScope = ctx.__runtime?.transactionScope;
   const postCommit = sharedScope ? ctx.__runtime?.deferredPostCommit : undefined;
@@ -499,7 +501,5 @@ export async function executeIdempotent<TInput extends z.ZodTypeAny, TOutput ext
   options: ExecuteIdempotentOptions,
 ): Promise<IdempotentCapabilityResult<z.infer<TOutput>>> {
   const anyCap = capability as unknown as CapabilityContract;
-  return runIdempotent<z.infer<TOutput>>(anyCap, ctx, input, options, (execCtx, execOptions) =>
-    executeCapability(capability, execCtx, input, execOptions),
-  );
+  return runIdempotent<z.infer<TOutput>>(anyCap, ctx, input, options);
 }

@@ -19,7 +19,7 @@ import { applyDeliveryToneToText, mapDeliveryToneForProvider } from './tone-mapp
 import type { TranscriptSource } from '../security/transcript-trust.js';
 import { assessTranscriptTrust } from '../security/transcript-trust.js';
 import { estimateVoiceTurnCost } from '../cost/estimate-voice-turn-cost.js';
-import { recordProviderUsage } from './record-provider-usage.js';
+import { recordProviderUsage, takeProviderUsage } from './record-provider-usage.js';
 import { runStreamingTurnPipeline } from './streaming-turn-pipeline.js';
 import { stripVoiceAssistantMarkers } from './assistant-text.js';
 
@@ -66,6 +66,8 @@ export async function* runVoiceTurn(
 
     const budgetEstimate = estimateVoiceTurnCost({
       voice,
+      sttModels: sttProvider.capabilities.knownModels,
+      ttsModels: ttsProvider.capabilities.knownModels,
       estimatedResponseCharacters: args.transcript?.length
         ? Math.max(50, args.transcript.length * 2)
         : undefined,
@@ -111,12 +113,16 @@ export async function* runVoiceTurn(
     }
 
     const finalizedTranscript = hasSuppliedTranscript ? undefined : await sttProvider.finalize?.();
+    if (args.abortSignal?.aborted) return;
     const transcriptText = finalizedTranscript?.text ?? args.transcript ?? '';
     const transcriptLanguage = finalizedTranscript?.language ?? args.language;
     const transcriptSource =
       finalizedTranscript?.text && finalizedTranscript.text.length > 0
         ? 'server-stt'
         : (args.transcriptSource ?? 'server-stt');
+
+    // Continuous STT can count speech for the next turn while the brain runs.
+    const sttRecords = transcriptSource === 'server-stt' ? takeProviderUsage(sttProvider) : [];
 
     yield* emit(args, createTurnStartedEvent(args.sessionId));
     yield* emit(args, createAgentStateEvent('Transcribing'));
@@ -160,6 +166,7 @@ export async function* runVoiceTurn(
     }
     yield* emit(args, createAgentStateEvent('AwaitingLLM'));
 
+    if (args.abortSignal?.aborted) return;
     let completeReply: string | undefined;
     let completedBrainResult: unknown;
     const brainArgs = {
@@ -195,6 +202,7 @@ export async function* runVoiceTurn(
       assistantText: completeReply,
       brainResult: completedBrainResult,
     });
+    if (args.abortSignal?.aborted) return;
     const mappedTone = mapDeliveryToneForProvider(ttsProvider, resolvedTone);
 
     if (mappedTone.profileId) {
@@ -203,6 +211,7 @@ export async function* runVoiceTurn(
 
     yield* emit(args, createAgentStateEvent('Synthesizing'));
 
+    if (args.abortSignal?.aborted) return;
     const useStreamingPipeline = Boolean(
       voice.tts.responseMode !== 'reply' &&
         ttsProvider.capabilities.streaming &&
@@ -210,49 +219,46 @@ export async function* runVoiceTurn(
     );
 
     let responseText = '';
-    if (useStreamingPipeline) {
-      const pipelineResult = await runStreamingTurnPipeline({
-        ctx,
-        voice,
-        sessionId: args.sessionId,
-        transcriptText: transcript.text,
-        ttsProvider,
-        transportProvider,
-        mappedTone,
-        abortSignal: args.abortSignal,
-        onEvent: args.onEvent,
-        onAudioChunk: args.onAudioChunk,
-        onAssistantDelta: args.onAssistantDelta,
-        preprocessForTts: (text) => maybePreprocessForTts(ctx, voice, text),
-        runBrain: async (onDelta) => runBrainWithDeltas(ctx, voice, brainArgs, transcript, onDelta),
-      });
-      responseText = pipelineResult.responseText;
-      yield* emit(
-        args,
-        createTurnCompletedEvent({
+    let ttsRecords: ReturnType<typeof takeProviderUsage>;
+    try {
+      if (useStreamingPipeline) {
+        const pipelineResult = await runStreamingTurnPipeline({
+          ctx,
+          voice,
           sessionId: args.sessionId,
-          transcript: transcript.text,
-          responseText,
-        }),
-      );
-      yield* emit(args, createAgentStateEvent('Idle'));
-    } else {
-      const batchResult = await runBatchBrainAndTts({
-        ctx,
-        voice,
-        args: brainArgs,
-        transcript,
-        ttsProvider,
-        transportProvider,
-        mappedTone,
-        completeReply,
-      });
-      responseText = batchResult.responseText;
-      for (const event of batchResult.events) {
-        yield event;
+          transcriptText: transcript.text,
+          ttsProvider,
+          transportProvider,
+          mappedTone,
+          abortSignal: args.abortSignal,
+          onEvent: args.onEvent,
+          onAudioChunk: args.onAudioChunk,
+          onAssistantDelta: args.onAssistantDelta,
+          preprocessForTts: (text) => maybePreprocessForTts(ctx, voice, text),
+          runBrain: async (onDelta) =>
+            runBrainWithDeltas(ctx, voice, brainArgs, transcript, onDelta),
+        });
+        responseText = pipelineResult.responseText;
+      } else {
+        const batchResult = await runBatchBrainAndTts({
+          ctx,
+          voice,
+          args: brainArgs,
+          transcript,
+          ttsProvider,
+          transportProvider,
+          mappedTone,
+          completeReply,
+        });
+        responseText = batchResult.responseText;
+        for (const event of batchResult.events) {
+          yield event;
+        }
       }
+    } finally {
+      // A failed synthesis must not be counted again on the next successful reply.
+      ttsRecords = takeProviderUsage(ttsProvider);
     }
-
     if (args.abortSignal?.aborted) {
       return;
     }
@@ -270,18 +276,6 @@ export async function* runVoiceTurn(
       return;
     }
 
-    if (!useStreamingPipeline) {
-      yield* emit(
-        args,
-        createTurnCompletedEvent({
-          sessionId: args.sessionId,
-          transcript: transcript.text,
-          responseText,
-        }),
-      );
-      yield* emit(args, createAgentStateEvent('Idle'));
-    }
-
     const projectId = readBrainProjectId(args.input);
     await recordProviderUsage(ctx, sttProvider, transcript.billable, {
       sessionId: args.sessionId,
@@ -289,6 +283,7 @@ export async function* runVoiceTurn(
       text: transcript.text,
       projectId,
       stt: voice.stt,
+      records: sttRecords,
     });
     await recordProviderUsage(ctx, ttsProvider, true, {
       sessionId: args.sessionId,
@@ -296,7 +291,19 @@ export async function* runVoiceTurn(
       text: responseText,
       projectId,
       tts: voice.tts,
+      records: ttsRecords,
     });
+
+    if (args.abortSignal?.aborted) return;
+    yield* emit(
+      args,
+      createTurnCompletedEvent({
+        sessionId: args.sessionId,
+        transcript: transcript.text,
+        responseText,
+      }),
+    );
+    yield* emit(args, createAgentStateEvent('Idle'));
   } catch (error) {
     if (args.abortSignal?.aborted) {
       return;
@@ -425,11 +432,12 @@ async function runBatchBrainAndTts(args: {
   }
 
   const responseText = stripVoiceAssistantMarkers(capturedDeltas.join(''));
-  if (!responseText.trim()) {
+  if (args.args.abortSignal?.aborted || !responseText.trim()) {
     return { responseText: '', events };
   }
 
   const preparedText = await maybePreprocessForTts(args.ctx, args.voice, responseText);
+  if (args.args.abortSignal?.aborted) return { responseText, events };
   if (args.ttsProvider.capabilities.execution === 'client') {
     await pushEvent({ type: 'tts.speak', text: preparedText });
     await pushEvent(createAgentStateEvent('Playing'));

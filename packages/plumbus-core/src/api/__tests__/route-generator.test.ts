@@ -191,7 +191,7 @@ describe('job capability with jobQueue', () => {
     const cap = makeCapability({
       kind: 'job',
       name: 'processReport',
-      input: z.object({ reportId: z.string() }),
+      input: z.object({ reportId: z.string().transform((id) => id.toUpperCase()) }),
       output: z.object({ ok: z.boolean() }),
       access: { roles: ['admin'] },
       handler: async () => ({ ok: true }),
@@ -226,14 +226,43 @@ describe('job capability with jobQueue', () => {
     expect(publish).not.toHaveBeenCalled();
   });
 
-  it('returns 202 and publishes when authorized with valid input', async () => {
+  it('isolates in-place preprocessing from the submitted and published input', async () => {
+    const { handler, cap, publish } = makeJobSetup();
+    cap.input = z.preprocess(
+      (input) => {
+        const value = input as { n: number };
+        value.n += 1;
+        return value;
+      },
+      z.object({ n: z.number() }),
+    );
+    const body = { n: 1, token: 'secret' };
+    const reply = makeMockReply();
+    await handler(makeMockRequest({}, body), reply);
+    expect(reply.status).toHaveBeenCalledWith(202);
+    expect(body.n).toBe(1);
+    const stored = publish.mock.calls[0]?.[0].payload.input;
+    expect(stored).toEqual({ n: 1 });
+    expect(cap.input.parse(stored)).toEqual({ n: 2 });
+  });
+
+  it('returns 400 when restoring the transformed input would require a removed field', async () => {
+    const { handler, cap, publish } = makeJobSetup();
+    cap.input = z.object({ token: z.string() }).transform(() => ({ ok: true }));
+    const reply = makeMockReply();
+    await handler(makeMockRequest({}, { token: 'secret' }), reply);
+    expect(reply.status).toHaveBeenCalledWith(400);
+    expect(publish).not.toHaveBeenCalled();
+  });
+
+  it('returns 202 and publishes normalized input without stripped fields', async () => {
     const { handler, publish } = makeJobSetup();
     const reply = makeMockReply();
-    await handler(makeMockRequest({}, { reportId: 'r1' }), reply);
+    await handler(makeMockRequest({}, { reportId: 'r1', token: 'secret' }), reply);
     expect(reply.status).toHaveBeenCalledWith(202);
     expect(publish).toHaveBeenCalledTimes(1);
     const envelope = publish.mock.calls[0]?.[0];
-    expect(envelope?.payload?.input).toEqual({ reportId: 'r1' });
+    expect(envelope?.payload?.input).toEqual({ reportId: 'R1' });
     expect(envelope?.payload?.jobExecutionId).toBeDefined();
     expect(envelope?.payload?.auth).toBeUndefined();
   });

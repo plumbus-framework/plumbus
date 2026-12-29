@@ -6,6 +6,7 @@ import { EntityRegistry } from '../../data/registry.js';
 import { CapabilityRegistry } from '../../execution/capability-registry.js';
 import { defineCapability } from '../../define/index.js';
 import { DeliveryAbandonedError } from '../../errors/index.js';
+import { createInMemoryIdempotencyStore } from '../../idempotency/index.js';
 import { JobExecutionStatus } from '../../jobs/schema.js';
 import { TrustedReplayActor } from '../../types/event.js';
 import {
@@ -81,6 +82,114 @@ function mockOutboxDb(outboxRow: Record<string, unknown> | null) {
   };
   return stub as never;
 }
+
+describe('event handler consumer IDs', () => {
+  function options() {
+    const capabilities = new CapabilityRegistry();
+    capabilities.registerAll([
+      eventHandlerCap,
+      { ...eventHandlerCap, domain: 'billing', trigger: { event: 'billing.paid' } },
+    ]);
+    return {
+      capabilities,
+      consumers: new ConsumerRegistry(),
+      entities: new EntityRegistry(),
+      events: new EventRegistry(),
+      db: mockOutboxDb(null),
+      config: { environment: 'test' } as never,
+    };
+  }
+
+  it('rejects ambiguous auto-registration before installing either handler', () => {
+    const opts = options();
+    expect(() => registerCapabilityConsumers(opts)).toThrow(
+      /orders\.onOrderPlaced.*billing\.onOrderPlaced/,
+    );
+    expect(opts.consumers.getAll()).toHaveLength(0);
+  });
+
+  it('keeps explicit short-name overrides and their delivery IDs', () => {
+    const opts = options();
+    const manual = {
+      id: 'onOrderPlaced',
+      eventTypes: ['order.placed', 'billing.paid'],
+      handler: vi.fn(),
+    };
+    opts.consumers.register(manual);
+    registerCapabilityConsumers(opts);
+    expect(opts.consumers.getAll()).toEqual([manual]);
+  });
+});
+
+it.each([
+  'job',
+  'eventHandler',
+] as const)('replays keyed nested calls from %s deliveries', async (kind) => {
+  const capabilities = new CapabilityRegistry();
+  const charge = vi.fn(async () => ({ ok: true }));
+  const checkout = vi.fn();
+  const contract = {
+    domain: 'billing',
+    input: z.object({}),
+    output: z.object({ ok: z.boolean() }),
+    access: { public: true },
+    effects: { data: [], events: [], external: [] },
+  };
+  capabilities.register(
+    defineCapability({ ...contract, kind: 'action', name: 'charge', handler: charge }),
+  );
+  capabilities.register(
+    defineCapability({
+      ...contract,
+      kind,
+      name: 'checkout',
+      ...(kind === 'eventHandler' ? { trigger: { event: 'order.placed' } } : {}),
+      effects: { ...contract.effects, capabilities: ['billing.charge'] },
+      handler: async (ctx) => {
+        checkout();
+        await ctx.capabilities.invoke('billing.charge', {}, { idempotencyKey: 'order-1' });
+        return { ok: true };
+      },
+    }),
+  );
+  const consumers = new ConsumerRegistry();
+  const capability = { domain: 'billing', name: 'checkout' };
+  const db =
+    kind === 'job'
+      ? mockDb({
+          id: 'job-1',
+          capabilityDomain: capability.domain,
+          capabilityName: capability.name,
+          status: JobExecutionStatus.Queued,
+          inputJson: {},
+          authSnapshotJson: { userId: 'u1', roles: [], scopes: [], provider: 'test' },
+        })
+      : mockOutboxDb({ tenantId: 't1', eventType: 'order.placed' });
+  registerCapabilityConsumers({
+    capabilities,
+    consumers,
+    entities: new EntityRegistry(),
+    events: new EventRegistry(),
+    db,
+    config: { environment: 'test' } as never,
+    idempotencyStore: createInMemoryIdempotencyStore(),
+  });
+  const consumer = consumers.getById(kind === 'job' ? 'job:billing:checkout' : 'checkout');
+  for (const id of ['first', 'retry']) {
+    await consumer?.handler({
+      id,
+      eventType: kind === 'job' ? 'job.billing.checkout' : 'order.placed',
+      version: '1',
+      occurredAt: new Date(),
+      actor: 'system',
+      correlationId: 'c1',
+      payload:
+        kind === 'job' ? { jobExecutionId: 'job-1', capability, input: {}, source: 'http' } : {},
+    });
+  }
+  expect(checkout).toHaveBeenCalledTimes(2);
+  expect(charge).toHaveBeenCalledTimes(1);
+});
 
 describe('registerCapabilityConsumers eventHandler tenant binding', () => {
   it('rejects delivery when outbox row is missing (fail closed)', async () => {
@@ -391,7 +500,7 @@ describe('registerCapabilityConsumers onCapabilityError', () => {
   });
 
   function registerEventHandler(
-    cap: typeof eventHandlerCap,
+    cap: Parameters<CapabilityRegistry['register']>[0],
     onCapabilityError: NonNullable<RegisterCapabilityConsumersOptions['onCapabilityError']>,
   ) {
     const capabilities = new CapabilityRegistry();
@@ -428,6 +537,25 @@ describe('registerCapabilityConsumers onCapabilityError', () => {
       db,
       source: 'event',
     });
+  });
+
+  it('runs an event input transform once and hands its result to the handler', async () => {
+    const transform = vi.fn((id: string) => `order:${id}`);
+    const received: string[] = [];
+    const { handler } = registerEventHandler(
+      {
+        ...eventHandlerCap,
+        input: z.object({ orderId: z.string().transform(transform) }),
+        handler: async (_ctx, input) => {
+          received.push(input.orderId);
+          return { ok: true };
+        },
+      },
+      vi.fn(),
+    );
+    await handler?.(delivery({ orderId: 'o1' }));
+    expect(received).toEqual(['order:o1']);
+    expect(transform).toHaveBeenCalledTimes(1);
   });
 
   it('does not fire on success or when the payload is rejected before execution', async () => {

@@ -132,6 +132,33 @@ export function createRepository<
     return eq(tenantCol, auth.tenantId);
   }
 
+  function byId(id: string, operation: string): SQL[] {
+    const column = table.id;
+    if (!column) {
+      throw new DataInternalError(
+        `Refusing to ${operation} "${entity.name}" without an id column`,
+        { entity: entity.name, operation },
+      );
+    }
+    const conditions = [eq(column, id)];
+    const tenant = tenantFilter();
+    if (tenant) conditions.push(tenant);
+    return conditions;
+  }
+
+  function prepareUpdate(updates: Record<string, unknown>): Record<string, unknown> {
+    const record: Record<string, unknown> = { ...updates, updatedAt: new Date() };
+    if (isTenantScoped && !bypassTenantScope) {
+      if (record.tenantId !== undefined && record.tenantId !== auth.tenantId) {
+        throw new DataForbiddenError('Cannot change the tenant of a scoped record', {
+          entity: entity.name,
+        });
+      }
+      delete record.tenantId;
+    }
+    return toStoredFields(record);
+  }
+
   /** Filter out soft-deleted records when soft-delete is enabled */
   function softDeleteFilter(): SQL | undefined {
     if (!softDelete || !hasDeletedAt) return undefined;
@@ -349,7 +376,7 @@ export function createRepository<
     if (query) {
       for (const [k, v] of Object.entries(query)) {
         const c = (table as any)[k];
-        if (c) conditions.push(eq(c, v as any));
+        if (c) conditions.push(v === null ? isNull(c) : eq(c, v as any));
       }
     }
     if (options?.dateFilters) {
@@ -464,13 +491,7 @@ export function createRepository<
   return {
     async findById(id: string): Promise<T | null> {
       await assertTenantContext('findById');
-      const conditions: SQL[] = [];
-      const idCol = (table as any).id;
-      if (idCol) {
-        conditions.push(eq(idCol, id));
-      }
-      const tf = tenantFilter();
-      if (tf) conditions.push(tf);
+      const conditions = byId(id, 'findById');
       const sdf = softDeleteFilter();
       if (sdf) conditions.push(sdf);
 
@@ -556,27 +577,10 @@ export function createRepository<
 
     async update(id: string, updates: TUpdate): Promise<T> {
       await assertTenantContext('update');
-      const conditions: SQL[] = [];
-      const idCol = (table as any).id;
-      if (idCol) {
-        conditions.push(eq(idCol, id));
-      }
-      const tf = tenantFilter();
-      if (tf) conditions.push(tf);
+      const conditions = byId(id, 'update');
 
-      const where = conditions.length > 1 ? and(...conditions) : conditions[0];
-      if (!where) {
-        throw new DataInternalError(
-          `Refusing to update "${entity.name}" without a WHERE predicate (no id and no tenant filter)`,
-          { entity: entity.name, id },
-        );
-      }
-
-      const updateData: Record<string, unknown> = toStoredFields({
-        ...updates,
-        updatedAt: new Date(),
-      });
-
+      const where = combine(conditions);
+      const updateData = prepareUpdate(updates);
       const rows = await db.update(table).set(updateData).where(where).returning();
 
       const updated = decryptRow(rows[0] as T | undefined);
@@ -596,34 +600,15 @@ export function createRepository<
       updates: Record<string, unknown>,
     ): Promise<ConditionalUpdateResult<T>> {
       await assertTenantContext('updateWhere');
-      const conditions: SQL[] = [];
-      const idCol = (table as any).id;
-      if (idCol) {
-        conditions.push(eq(idCol, id));
-      }
-      const tf = tenantFilter();
-      if (tf) conditions.push(tf);
-      // Equality predicate; a `null` value maps to SQL `IS NULL` (drizzle `eq`
-      // never renders `col = NULL`). Unknown columns are ignored.
+      const conditions = byId(id, 'updateWhere');
       for (const [k, v] of Object.entries(predicate)) {
         const c = (table as any)[k];
         if (!c) continue;
         conditions.push(v === null ? isNull(c) : eq(c, v as any));
       }
 
-      const where = conditions.length > 1 ? and(...conditions) : conditions[0];
-      if (!where) {
-        throw new DataInternalError(
-          `Refusing to updateWhere "${entity.name}" without a WHERE predicate (no id and no tenant filter)`,
-          { entity: entity.name, id },
-        );
-      }
-
-      const updateData: Record<string, unknown> = toStoredFields({
-        ...updates,
-        updatedAt: new Date(),
-      });
-
+      const where = combine(conditions);
+      const updateData = prepareUpdate(updates);
       const rows = await db.update(table).set(updateData).where(where).returning();
       const updated = decryptRow(rows[0] as T | undefined);
       if (!updated) {
@@ -635,22 +620,9 @@ export function createRepository<
 
     async delete(id: string): Promise<void> {
       await assertTenantContext('delete');
-      const conditions: SQL[] = [];
-      const idCol = (table as any).id;
-      if (idCol) {
-        conditions.push(eq(idCol, id));
-      }
-      const tf = tenantFilter();
-      if (tf) conditions.push(tf);
+      const conditions = byId(id, 'delete');
 
-      const where = conditions.length > 1 ? and(...conditions) : conditions[0];
-      if (!where) {
-        throw new DataInternalError(
-          `Refusing to delete "${entity.name}" without a WHERE predicate (no id and no tenant filter)`,
-          { entity: entity.name, id },
-        );
-      }
-
+      const where = combine(conditions);
       if (softDelete && hasDeletedAt) {
         await db
           .update(table)

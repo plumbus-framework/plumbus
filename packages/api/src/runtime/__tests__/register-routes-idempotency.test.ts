@@ -3,10 +3,18 @@ import {
   buildIdempotencyStoreKey,
   createInMemoryIdempotencyStore,
   defineCapability,
+  executeIdempotent,
   type IdempotencyStore,
   type RouteGeneratorConfig,
 } from '@plumbus/core';
-import { mockAudit, mockEvents, mockFlows, mockLogger, mockAI } from '@plumbus/core/testing';
+import {
+  createTestContext,
+  mockAudit,
+  mockEvents,
+  mockFlows,
+  mockLogger,
+  mockAI,
+} from '@plumbus/core/testing';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { afterEach, describe, expect, it } from 'vitest';
 import { z } from 'zod';
@@ -103,6 +111,96 @@ describe('registerApiRoutes — capability idempotency policy', () => {
   function charge(headers: Record<string, string>, amount = 10) {
     return app.inject({ method: 'POST', url: '/api/v1/charges', headers, payload: { amount } });
   }
+
+  it.each([
+    { label: 'changes type', schema: z.string().transform(Number), amount: '7', expected: 7 },
+    { label: 'doubles', schema: z.number().transform((n) => n * 2), amount: 7, expected: 14 },
+  ])('applies a transform that $label once to the live input with and without a key', async ({
+    schema,
+    amount,
+    expected,
+  }) => {
+    const store = createInMemoryIdempotencyStore();
+    const sideEffects: string[] = [];
+    const cap = defineCapability<z.ZodTypeAny, z.ZodTypeAny>({
+      ...chargeCapability('optional', sideEffects),
+      input: z.object({ amount: schema }),
+      api: {
+        operationId: 'charge',
+        method: 'POST',
+        path: '/charges',
+        test: { enabled: true, modes: ['validate-only'] },
+      },
+    });
+    app = Fastify();
+    registerApiRoutes(app, routeConfig(), [cap], { idempotencyStore: store });
+    const post = (headers: Record<string, string>, value: unknown = amount) =>
+      app.inject({
+        method: 'POST',
+        url: '/api/v1/charges',
+        headers: { authorization: 'Bearer ada', ...headers },
+        payload: { amount: value },
+      });
+    const keyed = { 'idempotency-key': 'retry' };
+    const test = { 'x-plumbus-intent': 'test' };
+    expect((await post(test)).json().data).toEqual({ valid: true });
+    for (const headers of [test, {}, keyed]) {
+      expect((await post(headers, null)).json().error).toMatchObject({
+        code: 'validation_failed',
+        details: [{ path: 'amount' }],
+      });
+    }
+    expect(sideEffects).toEqual([]);
+    expect((await post({})).json().data).toEqual({ chargeId: 'ch_1', amount: expected });
+    const stored = { chargeId: 'ch_2', amount: expected };
+    expect((await post(keyed)).json().data).toEqual(stored);
+    expect((await post(keyed)).json().data).toEqual(stored);
+    const ctx = createTestContext({ auth: principals['Bearer ada'] });
+    expect(await executeIdempotent(cap, ctx, { amount }, { key: 'retry', store })).toMatchObject({
+      success: true,
+      replayed: true,
+      data: stored,
+    });
+    expect(sideEffects).toHaveLength(2);
+  });
+
+  it('replays an earlier double-transformed result without repeating its side effect', async () => {
+    const store = createInMemoryIdempotencyStore();
+    const sideEffects: string[] = [];
+    const cap = defineCapability<z.ZodTypeAny, z.ZodTypeAny>({
+      ...chargeCapability('required', sideEffects),
+      input: z.object({ amount: z.number().transform((n) => n * 2) }),
+    });
+    const ctx = createTestContext({ auth: principals['Bearer ada'] });
+    const raw = { amount: 7 };
+    const previous = await executeIdempotent(cap, ctx, cap.input.parse(raw), {
+      key: 'old',
+      store,
+      hashInput: raw,
+    });
+    expect(previous).toMatchObject({ success: true, data: { amount: 28 } });
+    app = Fastify();
+    registerApiRoutes(app, routeConfig(), [cap], { idempotencyStore: store });
+    const retry = await charge({ authorization: 'Bearer ada', 'idempotency-key': 'old' }, 7);
+    expect(retry.json().data).toEqual({ chargeId: 'ch_1', amount: 28 });
+    expect(sideEffects).toHaveLength(1);
+  });
+
+  it('reports invalid input before a missing required key', async () => {
+    const sideEffects = await setup('required');
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/charges',
+      headers: { authorization: 'Bearer ada' },
+      payload: {},
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error).toMatchObject({
+      code: 'validation_failed',
+      details: [{ path: 'amount' }],
+    });
+    expect(sideEffects).toEqual([]);
+  });
 
   it('requires the default Idempotency-Key header for mode: required', async () => {
     const sideEffects = await setup('required');

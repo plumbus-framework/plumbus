@@ -1566,7 +1566,7 @@ export function createStripeSimulator({ Fastify, baseUrl, log = () => {} }) {
     if (inv.customer !== body.customer) throw invalid('The invoice belongs to another customer.');
     const quantity = int(body.quantity, 1);
     const unit = Number(body.unit_amount_decimal ?? body.amount ?? 0);
-    const line = { id: id('il'), amount: Math.round(unit * quantity), quantity, description: body.description ?? null };
+    const line = { id: id('il'), amount: Math.round(unit * quantity), quantity, description: body.description ?? null, currency: body.currency ?? inv.currency, metadata: body.metadata ?? {} };
     inv.lines.push(line);
     inv.subtotal += line.amount;
     return { id: id('ii'), object: 'invoiceitem', invoice: inv.id, amount: line.amount, quantity, description: line.description };

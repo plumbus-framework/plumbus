@@ -25,6 +25,31 @@ function ctxWithRegistry(registry: CapabilityRegistry) {
 }
 
 describe('C6 action-guard matrix extensions', () => {
+  it.each([
+    {},
+    { action: {} },
+    { action: { allowedCapabilities: [] } },
+  ])('denies model proposals without explicit membership in %j', async (policy) => {
+    const verdict = await actionGuard(
+      { sessionId: 's1', ordinal: 0, userId: 'u1', audience: 'user', locale: 'en' },
+      {
+        ctx: createTestContext(),
+        chatName: 'help',
+        policy,
+        resolvedSources: new Set(),
+        saveToDb: true,
+        modelOutput: {
+          requestedAction: {
+            capabilityName: 'orders.ship',
+            input: { orderId: 'o-1' },
+            confirmationMessage: 'Ship?',
+          },
+        },
+      },
+    );
+    expect(verdict).toEqual({ decision: 'block', reason: 'action_not_allowed' });
+  });
+
   it('blocks invalid propose input with action_input_invalid', async () => {
     const cap = defineCapability({
       name: 'ship',
@@ -44,7 +69,7 @@ describe('C6 action-guard matrix extensions', () => {
       {
         ctx,
         chatName: 'help',
-        policy: {},
+        policy: { action: { allowedCapabilities: ['orders.ship'] } },
         resolvedSources: new Set(),
         saveToDb: true,
         modelOutput: {
@@ -119,7 +144,7 @@ describe('C6 action-guard matrix extensions', () => {
       {
         ctx,
         chatName: 'help',
-        policy: {},
+        policy: { action: { allowedCapabilities: ['orders.ship'] } },
         resolvedSources: new Set(),
         saveToDb: true,
         budgetActionsPerSession: 1,
@@ -146,7 +171,7 @@ describe('C6 action-guard matrix extensions', () => {
       {
         ctx,
         chatName: 'help',
-        policy: {},
+        policy: { action: { allowedCapabilities: ['missing.cap'] } },
         resolvedSources: new Set(),
         saveToDb: true,
         modelOutput: {

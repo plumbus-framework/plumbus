@@ -398,17 +398,35 @@ export function registerApiRoutes(
           throw err;
         }
 
-        const parsed = cap.input.safeParse(rawInput);
-        if (!parsed.success) {
-          const validationErr = ctx.errors.validation('Invalid input', {
-            capability: cap.name,
-            issues: parsed.error.issues,
-          });
-          const mapped = mapCoreError(validationErr, requestId, apiVersion);
-          return reply.status(mapped.status).send(mapped.body);
-        }
-
         const testRequested = isTestIntent(headers, query, allowQueryIntent);
+
+        const idemHeaderValue =
+          idempotency !== undefined ? request.headers[idempotency.header.toLowerCase()] : undefined;
+        const idemKey =
+          typeof idemHeaderValue === 'string' && idemHeaderValue.length > 0
+            ? idemHeaderValue
+            : undefined;
+        const anonymousCaller = isAnonymousIdempotencyPrincipal({
+          userId: ctx.auth.userId,
+          tenantId: ctx.auth.tenantId,
+        });
+
+        // Only pre-validate requests that won't reach core. Keep input errors ahead of
+        // missing-key and anonymous-caller errors, including on test requests.
+        if (
+          testRequested ||
+          (idempotency?.required && (idemKey === undefined || anonymousCaller))
+        ) {
+          const parsed = cap.input.safeParse(rawInput);
+          if (!parsed.success) {
+            const validationErr = ctx.errors.validation('Invalid input', {
+              capability: cap.name,
+              issues: parsed.error.issues,
+            });
+            const mapped = mapCoreError(validationErr, requestId, apiVersion);
+            return reply.status(mapped.status).send(mapped.body);
+          }
+        }
 
         if (testRequested) {
           if (isPublic && resolved.test?.enabled === true) {
@@ -487,12 +505,6 @@ export function registerApiRoutes(
           }
         }
 
-        const idemHeaderValue =
-          idempotency !== undefined ? request.headers[idempotency.header.toLowerCase()] : undefined;
-        const idemKey =
-          typeof idemHeaderValue === 'string' && idemHeaderValue.length > 0
-            ? idemHeaderValue
-            : undefined;
         if (idempotency?.required === true && idemKey === undefined) {
           return reply.status(400).send({
             ok: false,
@@ -509,24 +521,16 @@ export function registerApiRoutes(
         // that requires a key that is a 401 (as in 0.3.1); on an optional route the key is
         // ignored and the call runs normally, so public routes keep working for clients
         // that always send the header.
-        const anonymousCaller = isAnonymousIdempotencyPrincipal({
-          userId: ctx.auth.userId,
-          tenantId: ctx.auth.tenantId,
-        });
         if (idempotency?.required === true && anonymousCaller) {
           const mapped = mapUnauthenticated(requestId, apiVersion);
           return reply.status(mapped.status).send(mapped.body);
         }
 
         if (idempotency !== undefined && idemKey !== undefined && !anonymousCaller) {
-          // The capability gets `parsed.data`, exactly as on the non-idempotent path below (and
-          // as in 0.3.1). The payload hash is computed from one parse of `rawInput`, the input
-          // the route received, as MCP and in-process callers do, so a key retried across
-          // transports hashes the same value even when the schema transforms it.
-          const idemResult = await executeIdempotent(cap, ctx, parsed.data, {
+          // Core hashes and executes from the same merged input, just as on other transports.
+          const idemResult = await executeIdempotent(cap, ctx, rawInput, {
             key: idemKey,
             store: idempotencyStore,
-            hashInput: rawInput,
             ...(idempotency.ttlMs !== undefined ? { ttlMs: idempotency.ttlMs } : {}),
           });
           if (!idemResult.success) {
@@ -541,7 +545,7 @@ export function registerApiRoutes(
             .send(buildSuccessEnvelope(idemResult.data, requestId, apiVersion));
         }
 
-        const result = await executeCapability(cap, ctx, parsed.data);
+        const result = await executeCapability(cap, ctx, rawInput);
         if (result.success) {
           await ctx.audit.record(`api.${resolved.operationId}`, { requestId, live: true });
           return reply.status(200).send(buildSuccessEnvelope(result.data, requestId, apiVersion));

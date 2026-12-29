@@ -41,6 +41,7 @@ import { recordLiveKitTransportCost } from '../cost/record-livekit-transport.js'
 import { createInboundAudioStream } from '../noise-cancellation/create-inbound-audio-stream.js';
 import type { StartVoiceAgentWorkerOptions, VoiceAgentWorkerHandle } from '../types.js';
 import { consumeAudioStream } from './consume-audio-stream.js';
+import { resolveLiveKitTts } from './livekit-tts.js';
 import {
   buildBrainInputFromParticipantContext,
   parseLiveKitParticipantContext,
@@ -337,6 +338,7 @@ function applySessionLanguageToVoice(
 async function runVoiceAgentEntry(ctx: JobContext, config: VoiceAgentRuntimeConfig): Promise<void> {
   const { voice, providers, createDependencies, sessionBudget } = config;
   const registry = assertLiveKitTransport(config.registry);
+  const output = resolveLiveKitTts(voice.tts, registry);
 
   await ctx.connect(undefined, AutoSubscribe.AUDIO_ONLY);
   const connectedAt = new Date();
@@ -377,13 +379,12 @@ async function runVoiceAgentEntry(ctx: JobContext, config: VoiceAgentRuntimeConf
   );
 
   const trackName = resolveAgentTrackName(sessionVoice);
-  const ttsSampleRate =
-    typeof sessionVoice.tts.options?.sampleRate === 'number'
-      ? sessionVoice.tts.options.sampleRate
-      : undefined;
-  const outputAudioFormat = ttsSampleRate
-    ? `pcm16;rate=${ttsSampleRate};channels=1`
-    : (sessionVoice.transport.audioFormat ?? 'pcm16-16k');
+  const ttsSampleRate = sessionVoice.tts.options?.sampleRate;
+  const outputAudioFormat =
+    output.outputAudioFormat ??
+    (typeof ttsSampleRate === 'number' && ttsSampleRate
+      ? `pcm16;rate=${ttsSampleRate};channels=1`
+      : sessionVoice.transport.audioFormat);
   const transport = createRoomTransport(
     ctx.room,
     sessionVoice.transport.audioFormat ?? 'pcm16-16k',
@@ -391,7 +392,7 @@ async function runVoiceAgentEntry(ctx: JobContext, config: VoiceAgentRuntimeConf
     outputAudioFormat,
   );
   const sttProvider = createSTTProvider({ registry, providers, voiceSlice: sessionVoice.stt });
-  const ttsProvider = createTTSProvider({ registry, providers, voiceSlice: sessionVoice.tts });
+  const ttsProvider = createTTSProvider({ registry, providers, voiceSlice: output.tts });
   const budget = createVoiceSessionBudget(sessionBudget);
 
   const controller = new VoiceSessionController({

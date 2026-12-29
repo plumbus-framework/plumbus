@@ -210,9 +210,11 @@ describe('generateAuthProvider', () => {
     expect(file.content).toContain('refreshSession');
   });
 
-  it('uses loadSession for session transport', () => {
+  it('shares the generated auth context for session transport', () => {
     const file = generateAuthProvider(makeConfig({ authTransport: 'session' }));
-    expect(file.content).toContain('loadSession');
+    expect(file.content).toContain('export { AuthProvider } from "@/lib/auth"');
+    expect(file.content).toContain('return useAuth()');
+    expect(file.content).not.toContain('createContext');
     expect(file.content).not.toContain('getStoredToken');
   });
 });

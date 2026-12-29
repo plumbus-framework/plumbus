@@ -244,6 +244,8 @@ export interface StructuredLogEntry {
 }
 
 export interface StructuredLoggerConfig {
+  /** Send all log levels to stderr when stdout carries a protocol such as MCP stdio. */
+  stderrOnly?: boolean;
   /** Base component name */
   component?: string;
   /** Correlation ID for request tracing */
@@ -315,7 +317,8 @@ export function createStructuredLogger(config?: StructuredLoggerConfig): LoggerS
         console.warn(line);
         break;
       default:
-        console.info(line);
+        if (config?.stderrOnly) console.error(line);
+        else console.info(line);
         break;
     }
   }

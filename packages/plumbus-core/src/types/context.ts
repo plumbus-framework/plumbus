@@ -234,6 +234,8 @@ export interface TransactionScope {
   db?: PostgresJsDatabase;
   data: DataService;
   events: EventService;
+  /** @internal One wrapper tracks pending flow starts for all handlers in this transaction. */
+  deferredFlows?: FlowService;
   /** Side effects queued during the transaction; run only after commit succeeds */
   deferred?: Array<() => Promise<void>>;
   /** @internal Callbacks run when the transaction rolls back (e.g. release idempotency claims). */
@@ -246,8 +248,7 @@ export interface TransactionScope {
   pendingIdempotency?: Map<string, PendingIdempotentCall>;
   /**
    * @internal Set when work inside this transaction must not be committed even if the handler
-   * catches the error (a nested keyed call whose result could not be stored). The transaction
-   * fails with it.
+   * catches a nested handler, output validation, or idempotency storage error.
    */
   rollbackOnly?: { reason: unknown };
   /** @internal Set by `requireFlowLease`: check the flow step's claim before committing. */

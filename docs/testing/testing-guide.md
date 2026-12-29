@@ -155,14 +155,14 @@ await ctx.capabilities.invoke("billing.getInvoice", { invoiceId: "inv_1" });
 
 ### simulateFlow
 
-Simulate a flow execution step by step:
+Simulate a flow execution step by step. The simulator validates step names and parallel branches before executing effects. For the [order flow](../core-concepts/flows.md#defining-a-flow), key `conditionResults` by the expression and check the complete history to catch accidental fallthrough. Unspecified conditions default to true.
 
 ```typescript
 import { simulateFlow } from "@plumbus/core/testing";
 import { orderFulfillment } from "../flows/orders/order-fulfillment/flow.js";
 
 describe("orderFulfillment", () => {
-  it("completes all steps when payment succeeds", async () => {
+  it("ships the order when payment succeeds", async () => {
     const result = await simulateFlow(orderFulfillment, { orderId: "o-1" }, {
       auth: { roles: ["admin"], tenantId: "t-1" },
       capabilityResults: {
@@ -171,12 +171,15 @@ describe("orderFulfillment", () => {
         "shipping.createShipment": { success: true, data: { shipmentId: "s-1" } },
       },
       conditionResults: {
-        checkInventory: true,
+        "state.paymentStatus === 'success'": true,
       },
     });
 
     expect(result.status).toBe("completed");
-    expect(result.history).toHaveLength(5);
+    expect(result.history.map(h => h.step)).toEqual([
+      "validateOrder", "processPayment", "checkPayment", "createShipment", "skipCancellation",
+      "notifyAll", "sendEmail", "sendSms", "updateDashboard",
+    ]);
   });
 
   it("cancels order when payment fails", async () => {
@@ -187,13 +190,15 @@ describe("orderFulfillment", () => {
         "orders.cancelOrder": { success: true },
       },
       conditionResults: {
-        checkInventory: false,
+        "state.paymentStatus === 'success'": false,
       },
     });
 
     expect(result.status).toBe("completed");
-    const cancelStep = result.history.find(h => h.stepName === "cancelOrder");
-    expect(cancelStep?.status).toBe("completed");
+    expect(result.history.map(h => h.step)).toEqual([
+      "validateOrder", "processPayment", "checkPayment", "cancelOrder",
+      "notifyAll", "sendEmail", "sendSms", "updateDashboard",
+    ]);
   });
 });
 ```

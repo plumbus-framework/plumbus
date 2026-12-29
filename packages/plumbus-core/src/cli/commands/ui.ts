@@ -56,6 +56,7 @@ interface ClientGeneratorConfig {
 }
 
 interface AuthHelperConfig {
+  baseUrl?: string;
   provider?: string;
   transport?: 'session' | 'bearer';
   tokenKey?: string;
@@ -273,6 +274,7 @@ export function generateUiModuleFiles(
   const authConfig = {
     provider: options.authProvider ?? 'jwt',
     transport: authTransport,
+    ...(authTransport === 'session' && options.baseUrl ? { baseUrl: options.baseUrl } : {}),
     tokenKey: options.tokenKey,
     multiTenant: options.multiTenant,
   } satisfies AuthHelperConfig;

@@ -2,6 +2,7 @@ import type { TTSProvider } from '../providers/base/tts-provider.js';
 import type { TransportProvider } from '../providers/base/transport-provider.js';
 import type { VoiceEvent } from '../types/event.js';
 import type { VoiceHearingRepairReason } from '../types/voice.js';
+import { takeProviderUsage } from './record-provider-usage.js';
 import { createAgentStateEvent } from './events.js';
 
 export type HearingRepairReason = VoiceHearingRepairReason;
@@ -89,20 +90,26 @@ export async function speakDirectUtterance(args: {
   }
 
   let playingEmitted = false;
-  for await (const audioChunk of args.ttsProvider.synthesizeStream(
-    args.text,
-    args.ttsParams ?? {},
-    args.abortSignal,
-  )) {
-    if (args.abortSignal?.aborted) {
-      return;
+  try {
+    for await (const audioChunk of args.ttsProvider.synthesizeStream(
+      args.text,
+      args.ttsParams ?? {},
+      args.abortSignal,
+    )) {
+      if (args.abortSignal?.aborted) {
+        return;
+      }
+      if (announcePlaying && !playingEmitted) {
+        await args.onEvent?.(createAgentStateEvent('Playing'));
+        playingEmitted = true;
+      }
+      await args.onAudioChunk?.(audioChunk);
+      await args.transportProvider.publishAudio?.(audioChunk);
     }
-    if (announcePlaying && !playingEmitted) {
-      await args.onEvent?.(createAgentStateEvent('Playing'));
-      playingEmitted = true;
-    }
-    await args.onAudioChunk?.(audioChunk);
-    await args.transportProvider.publishAudio?.(audioChunk);
+  } finally {
+    // Direct speech is metered separately, including replay. Even interrupted
+    // speech must not contribute to a later brain turn's usage.
+    takeProviderUsage(args.ttsProvider);
   }
 }
 

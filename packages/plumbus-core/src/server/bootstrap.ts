@@ -43,7 +43,7 @@ import { createFlowEngine } from '../flows/engine.js';
 import { createFlowService } from '../flows/flow-service.js';
 import type { FlowRegistry } from '../flows/registry.js';
 import { createTranslationService, TranslationRegistry } from '../translations/index.js';
-import type { PlumbusConfig } from '../types/config.js';
+import type { AIProvidersConfig, PlumbusConfig } from '../types/config.js';
 import type { AIService, LoggerService } from '../types/context.js';
 import type { AuthContext } from '../types/security.js';
 import type { TranslationDefinition } from '../types/translation.js';
@@ -312,8 +312,7 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
       providerAdapters[name] = createProviderAdapter(name, provCfg);
     }
     const costTracker = createCostTracker({
-      maxTokensPerRequest: Object.values(config.aiProviders.providers)[0]?.maxTokensPerRequest,
-      dailyCostLimit: Object.values(config.aiProviders.providers)[0]?.dailyCostLimit,
+      ...sharedProviderBudget(config.aiProviders),
       ...serverConfig.decisions?.budget,
     });
     const aiServiceConfig: import('../ai/ai-service.js').AIServiceConfig = {
@@ -361,9 +360,10 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
     aiService = createAIService(
       singleProviderConfig(adapter, {
         decisions: serverConfig.decisions,
-        security: serverConfig.decisions
-          ? buildAISecurityConfig(entities.getAllEntities(), {})
-          : undefined,
+        security: buildAISecurityConfig(
+          entities.getAllEntities(),
+          config.ai.security ?? (serverConfig.decisions ? {} : undefined),
+        ),
         costTracker,
         spendLimiter: serverConfig.aiSpendLimiter,
         promptRegistry: serverConfig.promptRegistry,
@@ -576,10 +576,23 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
   };
 }
 
+/** The API and workers each share a tracker across providers. Honor every configured cap. */
+export function sharedProviderBudget(config: AIProvidersConfig) {
+  const providers = Object.values(config.providers);
+  function minimum(field: 'maxTokensPerRequest' | 'dailyCostLimit') {
+    const values = providers.map((provider) => provider[field]).filter((value) => value != null);
+    return values.length ? Math.min(...values) : undefined;
+  }
+  return {
+    maxTokensPerRequest: minimum('maxTokensPerRequest'),
+    dailyCostLimit: minimum('dailyCostLimit'),
+  };
+}
+
 // ── Dynamic Prompt Overrides Wrapper ──
 
 /**
- * Wraps an AI service to call a resolver before each AI invocation.
+ * Wraps an AI service to call a resolver before each generation.
  * The resolver returns dynamic overrides (e.g. from DB) that are merged
  * into the AI service config, taking priority over env-based config.
  */
@@ -589,20 +602,18 @@ export function wrapAIServiceWithDynamicOverrides(
   resolver: NonNullable<ServerConfig['resolveAiOverrides']>,
   db: PostgresJsDatabase,
 ): AIService {
-  async function refreshOverrides(): Promise<void> {
+  async function serviceForCall(): Promise<AIService> {
     const dynamic = await resolver(db);
-    if (dynamic.defaultModel) {
-      aiServiceConfig.defaultModel = dynamic.defaultModel;
-    }
-    if (dynamic.defaultProvider) {
-      aiServiceConfig.defaultProvider = dynamic.defaultProvider;
-    }
-    if (dynamic.promptOverrides) {
-      aiServiceConfig.promptOverrides = {
-        ...aiServiceConfig.promptOverrides,
-        ...dynamic.promptOverrides,
-      };
-    }
+    // Provider selection is captured at construction. Keep overrides local to this
+    // invocation while sharing the adapters, cost tracker and scoped identity.
+    return createAIService({
+      ...aiServiceConfig,
+      defaultProvider: dynamic.defaultProvider || aiServiceConfig.defaultProvider,
+      defaultModel: dynamic.defaultModel || aiServiceConfig.defaultModel,
+      promptOverrides: dynamic.promptOverrides
+        ? { ...aiServiceConfig.promptOverrides, ...dynamic.promptOverrides }
+        : aiServiceConfig.promptOverrides,
+    });
   }
 
   return {
@@ -624,16 +635,13 @@ export function wrapAIServiceWithDynamicOverrides(
       return base.checkProviderCostBudget(config);
     },
     async generate(params) {
-      await refreshOverrides();
-      return base.generate(params);
+      return (await serviceForCall()).generate(params);
     },
     generateWithUsage: (async (config: Parameters<AIService['generateWithUsage']>[0]) => {
-      await refreshOverrides();
-      return base.generateWithUsage(config);
+      return (await serviceForCall()).generateWithUsage(config);
     }) as AIService['generateWithUsage'],
     async *streamGenerate(params) {
-      await refreshOverrides();
-      yield* base.streamGenerate(params);
+      yield* (await serviceForCall()).streamGenerate(params);
     },
     extract(params) {
       return base.extract(params);

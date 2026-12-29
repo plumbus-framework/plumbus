@@ -40,6 +40,7 @@ import {
   intervalSchema,
   invoiceViewSchema,
   metadataSchema,
+  subscriptionCheckoutSchema,
   subscriptionStatusSchema,
   subscriptionViewSchema,
 } from './schemas.js';
@@ -101,7 +102,7 @@ export function createSubscriptionCapabilities(runtime: PaymentsRuntime) {
       metadata: metadataSchema.optional(),
       requestId: z.string().min(1).max(100).optional(),
     }),
-    output: z.object({ subscription: subscriptionViewSchema, created: z.boolean() }),
+    output: subscriptionCheckoutSchema,
     access: config.access.sellers,
     effects: {
       data: [PaymentEntityName.Subscription, PaymentEntityName.Client],
@@ -136,10 +137,8 @@ export function createSubscriptionCapabilities(runtime: PaymentsRuntime) {
         owner,
         routing,
       };
-      if (input.requestId) {
-        const existing = await subscriptionForRequest(ctx, party, input.requestId);
-        if (existing) return { subscription: subscriptionView(existing), created: false };
-      }
+      const request = await subscriptionForRequest(ctx, runtime, party, input);
+      if (request.result) return request.result;
       const ui = input.ui ?? config.checkout.ui;
       const client = await ensureClient(
         ctx,
@@ -152,7 +151,7 @@ export function createSubscriptionCapabilities(runtime: PaymentsRuntime) {
         flow: routing.flow,
         merchant: feeMerchant(merchant),
       });
-      const row = await startSubscription(ctx, runtime, party, {
+      return startSubscription(ctx, runtime, party, request, {
         client,
         providerCustomerId: client.providerClientId,
         currency: input.currency,
@@ -187,7 +186,6 @@ export function createSubscriptionCapabilities(runtime: PaymentsRuntime) {
           return: ui === 'embedded' ? requireUrl(ctx, runtime, 'checkoutReturn') : '',
         },
         options: checkoutOptions(runtime, input.options),
-        requestId: input.requestId ?? null,
         metadata: input.metadata ?? null,
         providerMetadata: ownerMetadata(runtime, owner, {
           plumbus_merchant_account_id: merchant.id,
@@ -195,7 +193,6 @@ export function createSubscriptionCapabilities(runtime: PaymentsRuntime) {
         }),
         createdBy: ctx.auth.userId ?? null,
       });
-      return { subscription: subscriptionView(row), created: true };
     },
   });
 

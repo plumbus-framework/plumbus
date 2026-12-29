@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { isDeepStrictEqual } from 'node:util';
 import { and, eq, sql } from 'drizzle-orm';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import { z } from 'zod';
@@ -8,6 +7,7 @@ import { evaluateAccess } from '../execution/index.js';
 import type { LoggerService } from '../types/context.js';
 import type { EventQueue } from '../events/index.js';
 import type { DispatchJobOptions } from './dispatch.js';
+import { matchesJobInput, prepareJobInput } from './job-input.js';
 import { jobExecutionsTable } from './schema.js';
 import { jobEventType } from './types.js';
 
@@ -17,23 +17,7 @@ export async function persistJobIntent(options: DispatchJobOptions): Promise<str
   if (capability.kind !== 'job') throw new DataValidationError('Queued target must be a job');
   const access = evaluateAccess(capability.access, auth);
   if (!access.allowed) throw new DataForbiddenError(access.reason ?? 'Job access denied');
-  const input = capability.input.safeParse(options.input);
-  if (!input.success) throw new DataValidationError('Invalid job input');
-  let inputJson: unknown;
-  try {
-    inputJson = JSON.parse(
-      JSON.stringify(input.data, (_key, value) =>
-        typeof value === 'bigint' ? value.toString() : value,
-      ),
-    );
-  } catch {
-    throw new DataValidationError('Job input must be JSON serializable');
-  }
-  if (!capability.input.safeParse(inputJson).success) {
-    throw new DataValidationError(
-      'Job input schema must accept its JSON representation; use JSON-compatible coercing schemas',
-    );
-  }
+  const { inputJson, validated } = prepareJobInput(capability.input, options.input);
   const id = options.jobId ?? randomUUID();
   if (!z.string().uuid().safeParse(id).success)
     throw new DataValidationError('jobId must be a UUID');
@@ -68,7 +52,7 @@ export async function persistJobIntent(options: DispatchJobOptions): Promise<str
       existing.tenantId !== (auth.tenantId ?? null) ||
       existing.capabilityDomain !== capability.domain ||
       existing.capabilityName !== capability.name ||
-      !isDeepStrictEqual(existing.inputJson, inputJson)
+      !matchesJobInput(capability.input, existing.inputJson, validated)
     ) {
       throw new DataValidationError('Job ID conflicts with an existing request');
     }

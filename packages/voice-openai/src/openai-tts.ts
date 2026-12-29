@@ -1,4 +1,5 @@
 import { ErrorCode, PlumbusError } from '@plumbus/core/errors';
+import { z } from '@plumbus/core/zod';
 import {
   type DeliveryTone,
   readResponseChunks,
@@ -41,8 +42,12 @@ class OpenAITTSProvider implements TTSProvider {
 
   async *synthesizeStream(text: string, params: unknown, signal?: AbortSignal) {
     if (signal?.aborted) return;
+    const parsed = openAIToneParamsSchema.safeParse(params ?? {});
+    if (!parsed.success) {
+      throw new PlumbusError(ErrorCode.Validation, 'Invalid OpenAI TTS parameters');
+    }
+    const defaults = this.mapDeliveryTone({});
     this.#characters += text.length;
-    const mapped = isOpenAIToneParams(params) ? params : this.mapDeliveryTone({});
     const client = this.#getClient();
     const apiKey = this.credentials.apiKey;
     if (!apiKey) {
@@ -51,10 +56,10 @@ class OpenAITTSProvider implements TTSProvider {
 
     let response: Response;
     const body = {
-      model: mapped.model,
-      voice: mapped.voice,
+      model: parsed.data.model ?? defaults.model,
+      voice: parsed.data.voice ?? defaults.voice,
       input: text,
-      speed: mapped.speed,
+      speed: parsed.data.speed ?? defaults.speed,
       response_format: resolveOpenAIResponseFormat(this.voiceSlice.options),
       ...(resolveOpenAIInstructions(this.voiceSlice.options)
         ? { instructions: resolveOpenAIInstructions(this.voiceSlice.options) }
@@ -138,16 +143,11 @@ function mapPace(pace: DeliveryTone['pace']): number {
   }
 }
 
-interface OpenAIToneParams {
-  model: string;
-  voice: string;
-  speed: number;
-  locale?: string;
-}
-
-function isOpenAIToneParams(value: unknown): value is OpenAIToneParams {
-  return typeof value === 'object' && value !== null;
-}
+const openAIToneParamsSchema = z.object({
+  model: z.string().min(1).optional(),
+  voice: z.union([z.string().min(1), z.object({ id: z.string().min(1) })]).optional(),
+  speed: z.number().finite().optional(),
+});
 
 function resolveOpenAIResponseFormat(options: VoiceTtsConfig['options']): string {
   const configured = options?.responseFormat;

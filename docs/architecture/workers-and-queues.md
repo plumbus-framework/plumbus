@@ -124,7 +124,7 @@ When `PLUMBUS_RUNTIME_ROLE=api`, job capabilities enqueue to the shared jobs que
 
 ## What Starts the Worker Pool
 
-The worker pool starts when **both** conditions are true:
+In `plumbus dev` and `plumbus start`, the worker pool starts when **both** conditions are true:
 
 1. Runtime role allows workers (`all` or `worker`, not `api`).
 2. `needsWorkerPool()` detects background work:
@@ -132,11 +132,11 @@ The worker pool starts when **both** conditions are true:
 | Signal | Triggers worker pool |
 |--------|---------------------|
 | Any `defineEvent()` in `app/events/` | Yes (outbox dispatcher) |
-| Flow with `trigger.event` or `schedule` | Yes |
+| Any registered flow, including one started only through `ctx.flows.start()` | Yes |
 | `kind: 'eventHandler'` capability | Yes |
 | `kind: 'job'` capability | Yes |
 
-If none of the above exist, the worker pool is skipped (API-only apps pay no background cost).
+Without these signals, colocated startup skips the pool. The dedicated `plumbus worker` command still starts it.
 
 ## Queue Topology
 
@@ -150,7 +150,7 @@ Capability handler
     │                              │
     │                              ▼
     │                     events queue ──▶ eventHandler consumers
-    │                              │       flow triggers
+    │                              │       flow triggers and wait steps
     │                              │       manual ConsumerRegistry handlers
     │
     ├── POST job capability ──▶ job_executions row
@@ -158,7 +158,7 @@ Capability handler
     │                              ▼
     │                     jobs queue ──▶ job handler execution
     │
-    └── flow trigger/schedule ──▶ flow_executions row
+    └── flow start (any source) ──▶ flow_executions row
                                        │
                                        ▼
                               flows queue ──▶ step consumer
@@ -191,7 +191,9 @@ defineCapability({
 });
 ```
 
-When `trigger.event` is set, the framework registers a consumer keyed by the capability name. Manual `ConsumerRegistry` registrations with the same id take precedence (auto-registration is skipped).
+When `trigger.event` is set, the framework uses the short capability name as the consumer ID. A manual `ConsumerRegistry` registration with that ID takes precedence over all matching handlers. Otherwise, if two handlers in different domains share the name, startup reports both and stops before registering either, even if their events differ.
+
+Delivery records use the short ID for deduplication. When upgrading, keep the name of the handler that previously received deliveries and rename the skipped handler. A new ID has no delivery history, so check pending deliveries and replays before restarting workers.
 
 **Tenant binding (fail closed):** at dequeue, the worker loads the matching `event_outbox` row and uses its `tenant_id` as the authoritative tenant for the handler's service-account auth context. Envelope/queue tenant mismatches against the outbox row are rejected. Messages without a matching outbox row are **rejected** — Redis is a trust boundary and must not be treated as authoritative for tenant identity. Trusted ops replay (`plumbus events replay`, `plumbus events dead-letter retry`) sets actor `outbox-replay` or `ops-retry` and carries tenant from the outbox row or dead-letter metadata.
 
@@ -200,6 +202,12 @@ When `trigger.event` is set, the framework registers a consumer keyed by the cap
 ### `kind: 'job'`
 
 Job capabilities are registered as consumers on the jobs queue. HTTP `POST` and MCP task dispatch both create a `job_executions` row and publish to the same queue.
+
+HTTP, MCP tasks and `ctx.jobs.enqueue()` validate a detached copy of the request. They prefer the normalized JSON if parsing it on the worker reproduces the same handler input. When a transform needs the submitted value, the dispatcher can restore individual values at retained paths. For example, an increment transform stores `1` and gives the handler `2`. Fields stripped by the schema stay out of the job row and queue, including inside arrays.
+
+A job that needs a removed field or cannot safely reproduce the validated result is rejected before the job row is written. Keep schema transforms and defaults deterministic and free of side effects. Enqueue can try several representations, and the worker parses once per execution attempt. Event consumers likewise apply the handler's input schema once per delivery.
+
+When upgrading jobs with transforms, coordinate the API, MCP and worker rollout. Drain old jobs first and review any remaining rows before retrying them. Older releases persisted schema outputs, and the original inputs cannot always be recovered from those rows.
 
 **Security at dequeue:** the job consumer loads `job_executions` by ID, atomically claims `queued → running`, and uses `auth_snapshot_json` from the row for authorization and execution context. Queue payload `auth` is never trusted. Capability domain/name must match the row.
 
@@ -337,7 +345,9 @@ Flow commits are fenced by per-claim tokens, active status and lease validity. R
 6. **Non-durable queues** (the in-memory queue, or a custom queue passed to `createWorkerPool` without `queuesDurable: true`): only now do the dispatcher and delivery workers stop — a job a running flow step enqueues is still delivered, as before — and `stop()` then waits for every in-flight event and job delivery **without a bound**, logging a warning once `flowStopTimeoutMs` passes. These queues never redeliver, so an abandoned delivery would be lost; deliveries on them are never abandoned.
 7. **Close the queues** with the same bounded wait (`flowStopTimeoutMs`). Apart from step 6, `stop()` never blocks indefinitely on stuck work.
 
-Set `flowStopTimeoutMs` (or `queue.shutdownTimeoutMs`) to your platform's termination grace period minus a margin (Kubernetes `terminationGracePeriodSeconds`, ECS `stopTimeout`), so work that can finish does so before the platform kills the process.
+Allow time for all shutdown phases when setting the platform termination grace period (Kubernetes `terminationGracePeriodSeconds`, ECS `stopTimeout`). The CLI starts a watchdog on the first `SIGINT` or `SIGTERM`. With a worker pool, `dev`, `start` and `worker start` allow four `queue.shutdownTimeoutMs` intervals for the two possible claim releases, the drain and queue close. Memory queues get one additional interval for deliveries. The watchdog also allows up to 1 s for abandonment and 10 s for other cleanup. With default settings the deadline is 51 s for Redis, 61 s for memory and 10 s without a worker pool. Shutdown returns as soon as cleanup finishes.
+
+A second signal forces immediate exit. A forced exit, including the watchdog deadline or a platform kill, can lose in-memory deliveries even though `WorkerPool.stop()` itself waits indefinitely for them.
 
 **Flow steps** (`flowEngine.abandonActiveSteps()`): their `ctx.signal` is aborted with `FlowStepAbandonedError` (a `LeaseLostError`) and their lease tokens are fenced. A step that ignores the signal and returns later cannot commit its result, advance or finalize the flow, mark it failed, extend its lease or write `flow.*` audit rows; nothing is released as completed. The lease is left to expire (the step may still be running) and the crash-recovery branch of `claimNext` hands the execution to another worker, which re-runs the step. A queue-delivered wake whose step was abandoned is not acknowledged, so a durable queue redelivers it.
 

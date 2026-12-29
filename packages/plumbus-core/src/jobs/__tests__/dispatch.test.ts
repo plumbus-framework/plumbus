@@ -20,6 +20,58 @@ const jobCap = defineCapability({
 });
 
 describe('dispatchQueuedJob', () => {
+  it('keeps redactions and strips nested fields alongside a non-idempotent transform', async () => {
+    const input = z.object({
+      lines: z.array(
+        z.object({
+          number: z.number().transform((n) => n + 1),
+          code: z.string().transform(Number),
+          note: z.string().transform(() => '[hidden]'),
+          pin: z.number().transform(() => 0),
+          title: z.string().transform((title) => `Order ${title}`),
+        }),
+      ),
+    });
+    const values = vi.fn((_row: { inputJson: unknown }) => ({
+      returning: async () => [{ id: 'job-1' }],
+    }));
+    const jobQueue = createInMemoryQueue();
+    const publish = vi.spyOn(jobQueue, 'publish');
+    const raw = {
+      lines: [{ number: 1, code: '01', note: 'private', pin: 1234, title: 'A', token: 'secret' }],
+    };
+    await dispatchQueuedJob({
+      db: { insert: () => ({ values }) } as never,
+      jobQueue,
+      capability: { ...jobCap, input },
+      input: raw,
+      auth: { roles: [], scopes: [], provider: 'test' },
+    });
+    const expected = { lines: [{ number: 1, code: '01', note: '[hidden]', pin: 0, title: 'A' }] };
+    expect(values.mock.calls[0]?.[0].inputJson).toEqual(expected);
+    expect(publish.mock.calls[0]?.[0].payload).toEqual(
+      expect.objectContaining({ input: expected }),
+    );
+    expect(input.parse(expected)).toEqual(input.parse(raw));
+  });
+
+  it('refuses a lossy round trip even if the transformed values stringify alike', async () => {
+    const input = z.object({
+      value: z.union([z.date(), z.string()]).transform((v) => new Set([typeof v])),
+    });
+    const insert = vi.fn();
+    await expect(
+      dispatchQueuedJob({
+        db: { insert } as never,
+        jobQueue: createInMemoryQueue(),
+        capability: { ...jobCap, input },
+        input: { value: new Date(0) },
+        auth: { roles: [], scopes: [], provider: 'test' },
+      }),
+    ).rejects.toThrow('round trip');
+    expect(insert).not.toHaveBeenCalled();
+  });
+
   it('marks job failed when queue publish fails after DB insert', async () => {
     const db = {
       insert: vi.fn().mockReturnValue({

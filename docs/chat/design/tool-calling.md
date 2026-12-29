@@ -29,9 +29,9 @@ Two paths now coexist. Neither breaks the other.
 `policy.action.allowedCapabilities` + `output.requestedAction` still work exactly as
 before and remain **decision-only**. The optional field
 `policy.action.frameworkExecuteOnConfirm` is **reserved and not yet enforced** in this
-release — no code reads it, so setting it has no effect. Path A confirm records the
-decision (driven by the confirm request's `execute` flag) without executing the target
-capability through the framework.
+release. Path A records the `confirm` or `reject` decision without invoking the
+target capability or resuming the turn. The server persists the proposal kind so
+a client cannot opt into execution by sending an `execute` flag.
 
 ### Path B — provider-native tool calling (new, opt-in)
 

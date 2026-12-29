@@ -1,6 +1,19 @@
 import type { BrowserExtensionScaffoldConfig, GeneratedFile } from '../types.js';
 import { EDITABLE_HEADER } from './constants.js';
 
+export function generateClientAuth(): GeneratedFile {
+  return {
+    path: 'src/client/auth.ts',
+    content: `${EDITABLE_HEADER}
+// The background worker awaits authHeaders() and passes the current token to each
+// call, including retries. The synchronous client has no ambient credentials.
+export function getAuthHeaders(): Record<string, string> {
+  return {};
+}
+`,
+  };
+}
+
 export function generateAuthStore(config: BrowserExtensionScaffoldConfig): GeneratedFile {
   const base = config.apiBaseUrl.replace(/\/$/, '');
   return {

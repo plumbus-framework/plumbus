@@ -161,6 +161,10 @@ interface Repository<
 
 After running `plumbus generate`, the `TCreate` and `TUpdate` type parameters are populated with generated input types (e.g., `UserCreateInput`, `UserUpdateInput`), giving you compile-time validation on the data passed to `create()` / `createMany()` / `update()`.
 
+The PostgreSQL repository requires an `id` column for `findById`, `update`, `updateWhere` and `delete`. A tenant filter or a conditional predicate alone cannot identify a row. Scoped updates reject a different or null `tenantId` and leave the existing tenant unchanged when given the caller’s own ID. The test repository applies the same tenant rule with `enforceTenantScope` enabled.
+
+A literal `null` in the equality query for `findMany`, `findManyFields`, `count` or `aggregate` matches SQL `IS NULL`. Omit the field to leave it unconstrained.
+
 ### `updateWhere(id, predicate, updates)`
 
 A conditional (compare-and-set) write. The update lands only if the row identified by
@@ -419,13 +423,13 @@ Tenant-scoped entities automatically receive a `tenant_id TEXT NOT NULL` column.
 
 ### Generate
 
-Compares current entity definitions against database state and generates SQL migrations:
+Compares the discovered entities and extra schemas against the previous snapshot. An import failure in either directory stops generation before the diff.
 
 ```bash
 plumbus migrate generate
 ```
 
-Produces timestamped migration files in `migrations/`.
+Produces timestamped migration files in `drizzle/`.
 
 ### Apply
 
@@ -434,6 +438,10 @@ Applies all pending migrations in order:
 ```bash
 plumbus migrate apply
 ```
+
+Plumbus matches each journal entry to one history row using the SQL hash and the journal timestamp (`when`, stored as `created_at`). Creating, dropping and recreating the same index therefore runs both creation steps, even when the SQL is identical. Keep published timestamps and SQL unchanged. A legacy row with a null timestamp counts once toward the earliest unmatched entry with the same hash. Reconciliation and rollback use the same matching rules.
+
+If a repeated entry is missing before an already applied journal entry, `applyMigrations` raises a validation error naming the affected tags before executing any pending SQL. This protects later data changes from out-of-order replay. Use `readPendingMigrations` to inspect the gap. Only call `reconcileMigrationHistory` after independently verifying that the schema and data reflect the intended effects of every pending migration. It records all pending entries without executing their SQL.
 
 Before executing, a preflight check detects if any pending migration would `CREATE TABLE` for a framework-managed table that already exists in the database. If drift is detected, the command fails with a structured error listing the conflicting tables and recovery steps. On execution failure, error messages include the migration tag, statement index, and SQL preview.
 
@@ -446,6 +454,8 @@ plumbus migrate rollback
 ```
 
 **Rollback is history-only.** It deletes the newest row from `drizzle.__drizzle_migrations` so `plumbus migrate apply` treats that migration as pending again. It does **not** execute reverse DDL — Drizzle generates no down-migrations, so tables, columns, and indexes the migration created remain in the database. Drop or restore them yourself when the schema itself has to change. The CLI prints a warning saying so, and `--json` output carries `"schemaReverted": false`.
+
+When `public.__drizzle_migrations` exists, rollback allows deletion only if `drizzle` has more copies of that SQL hash and timestamp than `public`. Otherwise it raises a validation error before deletion because adoption would immediately restore the row. Plumbus leaves the legacy table unchanged.
 
 Running against a database with no migration history (or no history table yet) reports `no_migrations` rather than failing.
 

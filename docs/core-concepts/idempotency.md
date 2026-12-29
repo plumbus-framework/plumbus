@@ -39,9 +39,11 @@ The policy is validated with Zod and deeply frozen like the rest of the contract
 
 ## How a keyed call runs
 
-`executeIdempotent(capability, ctx, input, { key, store, ttlMs?, hashInput? })` (exported from `@plumbus/core`) wraps `executeCapability`. Every transport goes through it.
+`executeIdempotent(capability, ctx, input, { key, store, ttlMs?, hashInput? })` (exported from `@plumbus/core`) uses the same validation, access, execution and audit pipeline as `executeCapability`.
 
-The input hash is always computed from **one parse of the input the transport received** (`capability.input.parse(raw)`), so a key retried on another transport hashes the same value even when the input schema transforms it (`z.number().transform(…)`, defaults, coercion). MCP and `ctx.capabilities.invoke` pass the received input as `input`. `@plumbus/api` hands the capability its already-parsed input, as it did in 0.3.1, and passes what the route received (path params merged with the body, or the coerced query for `GET`) as `hashInput`; the handler gets exactly what a call without a key gets.
+HTTP, MCP and `ctx.capabilities.invoke` pass the input they received to core. HTTP merges path parameters with the body or coerced query first. Core parses that input once and uses the same value for the payload hash and the handler, including defaults, coercions and transforms. Custom transports can still supply a separate `hashInput`. In that case both values must validate. The parsed `hashInput` determines the hash and the parsed `input` goes to the handler. An invalid value fails before a claim or handler execution.
+
+**Upgrading HTTP callers.** Earlier versions of `@plumbus/api` passed already-parsed input for execution and raw input for hashing. If a transform ran twice, new calls can produce different results. The hash is unchanged, so a retry still replays the original stored result until expiry, including indefinitely for `ttl: 'never'`. Review affected operations before rollout and keep the original key for retries. A fresh key starts a new operation and can repeat side effects.
 
 1. **Input validation and access** run first. Invalid input or a denied caller never touches the store, and a stored result is never replayed to a caller who has since lost access.
 2. **Anonymous callers** cannot hold keys, because a key must be scoped to someone. When the capability's policy is `mode: 'required'` (or, over HTTP, the route requires a key), an anonymous call with a key is refused (`UnauthorizedError`, HTTP `401`, MCP `isError` `unauthorized`). Otherwise — `mode: 'optional'`, or a nested `ctx.capabilities.invoke` of a capability without a policy — the key is ignored and the call runs normally on every transport (see [API exposure model](../api/exposure-model.md#anonymous-guard)).
@@ -171,7 +173,7 @@ import { createPostgresIdempotencyStore } from '@plumbus/core';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 
-// `plumbus dev` / `plumbus start` / `plumbus mcp serve` call this factory (with the app
+// `plumbus dev`, `plumbus start`, `plumbus worker` and `plumbus mcp serve` call this factory (with the app
 // database, unused here) and wire the store into ctx.capabilities.invoke and the MCP server.
 // `url` is the app's database.
 export const idempotencyStore = () =>
@@ -179,6 +181,8 @@ export const idempotencyStore = () =>
 ```
 
 Why a separate pool: a keyed nested call whose capability runs **outside** its parent's transaction (it declares `effects.external` or `effects.ai`) claims its key while the parent's transaction holds a connection. On the app's pool that claim needs a second connection; when the pool has none free (a pool of one, or every connection held by a parent) it would wait for one forever. With its own pool the store never competes with the transactions it serves. Without one, the store still does not hang: each query gives up after `acquireTimeoutMs` (below) with a retryable error.
+
+Jobs, event handlers and flow steps use this store for keyed `ctx.capabilities.invoke` calls. Colocated workers share the API's store instance. Separate processes need a shared durable store to replay each other's keys. For a custom worker pool, pass the resolved store as `createWorkerPool({ idempotencyStore, ... })`.
 
 With `createServer` directly, pass `idempotencyStore` in `ServerConfig`; pass it to `registerApiRoutes(app, routeConfig, capabilities, { idempotencyStore })` and `McpServerConfig.idempotencyStore` yourself.
 
@@ -214,8 +218,10 @@ Leases and expiry use the application servers' clocks; keep them synchronized (N
 
 What happens to a nested keyed result depends on whether the nested capability runs **inside the parent's transaction**:
 
-- **Shares the parent's transaction** (an `action` or `eventHandler` without `effects.external` or `effects.ai`): the result is stored **in the parent's transaction** when the store can (core 0.8.12+), else right **after the parent commits**. If the parent rolls back, the claim is released, so a retry of the whole operation runs the nested capability again instead of replaying a result whose writes were rolled back. The Postgres store writes this claim through the parent's transaction (the store contract's optional `transaction` claim option; stores that cannot use it, like the in-memory one, ignore it): it uses the connection the parent already holds and becomes visible to other instances when the parent commits. A rollback removes it with the parent's writes. Storing the result after commit uses the store's own database. Until the parent commits, the same key arriving on another instance waits in Postgres on the uncommitted claim (bounded by that store's `acquireTimeoutMs`). The claim's lease counts from when it was written, so if the parent's transaction runs longer than `leaseMs` the claim commits already expired; the result is stored right after commit, and until then another caller with the same input could take the key over.
-- **Runs outside it** (it declares `effects.external` or `effects.ai`, or is a `query`): its effects already happened and a rollback cannot undo them, so the result is stored **as soon as it succeeds**. A retry of the parent with the same key replays it instead of, for example, charging the card again.
+- **Shares the parent's transaction** (a transactional `action` or `eventHandler`). The result is stored **in the parent's transaction** when the store can (core 0.8.12+), else right **after the parent commits**. If the parent rolls back, the claim is released, so a retry of the whole operation runs the nested capability again instead of replaying a result whose writes were rolled back. The Postgres store writes this claim through the parent's transaction (the store contract's optional `transaction` claim option; stores that cannot use it, like the in-memory one, ignore it): it uses the connection the parent already holds and becomes visible to other instances when the parent commits. A rollback removes it with the parent's writes. Storing the result after commit uses the store's own database. Until the parent commits, the same key arriving on another instance waits in Postgres on the uncommitted claim (bounded by that store's `acquireTimeoutMs`). The claim's lease counts from when it was written, so if the parent's transaction runs longer than `leaseMs` the claim commits already expired; the result is stored right after commit, and until then another caller with the same input could take the key over.
+- **Runs outside it** (external or AI effects, `transactional: false`, or a `query`). The child uses the ordinary data, event, flow and job services. Its effects survive a parent rollback and the result is stored **as soon as it succeeds**. A retry of the parent with the same key replays it instead of, for example, charging the card again.
+
+An independent child cannot see uncommitted parent writes. Its database work may need another connection and can block on locks the parent holds. Avoid invoking it against rows the parent is changing. When upgrading, check mixed external and database actions for any reliance on those uncommitted writes. Reconcile previous effects before retrying an operation whose stored success might outlive rolled-back writes.
 
 The same key used **twice inside one transaction** (sequentially or concurrently, for a nested capability that shares the transaction) is answered without the store, whose claim stays open until commit: the same input returns the first call's result (`replayed: true`) and runs the capability once; a different input is an `idempotency_conflict`. The pending results are dropped when the transaction commits or rolls back.
 

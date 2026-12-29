@@ -134,7 +134,7 @@ Exactly one of `turn.completed` or `turn.failed` (or `confirmation_required` fol
 | `sessionId` | `string` | yes | Caller generates (e.g. `crypto.randomUUID()`); persists across the conversation. For chats with `persistence.saveToDb: false`, this is the only handle the server has. |
 | `audience` | `string` | yes | Threaded to the server's audience guard and prompt anchor. |
 | `locale` | `string` | yes | BCP-47-ish. The server's locale guard validates against `policy.scope.locales` if set. |
-| `persistence` | `'server' \| 'client'` | no (default `'server'`) | When `'client'`, the panel ships the last 20 messages on every request via `clientHistory` — must match the chat's `persistence.messageContent`. |
+| `persistence` | `'server' \| 'client'` | no (default `'server'`) | When `'client'`, the panel sends up to 20 prior messages per turn via `clientHistory` — must match the chat's `persistence.messageContent`. |
 | `turnUrl` | `string` | no (default `/chat/{chatName}/turn`) | Override when your app namespaces routes under a prefix (e.g. `/api/chat/help/turn`). |
 | `className` | `string` | no | Applied to the outer wrapper div. |
 
@@ -160,7 +160,11 @@ Same arg shape as `<ChatPanel />` minus `className`. Returns:
 
 - `send(text, extras?)` POSTs a turn. Detects `Content-Type` on the response: `application/json` payloads are unmarshalled as `{ events: ChatEvent[] }`; anything else is read via `readChatStream`. The `extras.extraBody` map is merged into the POST body — use it to forward app-specific fields when `beforeTurn` on `registerChatRoutes` reads them.
 - `confirm(actionId)` performs the real confirmation round-trip: it POSTs to `confirmUrl` (default `/chat/{chatName}/confirm`), which the server authenticates like `/turn`, executes the confirmed capability/flow through the framework pipeline, and resumes the turn. The terminal outcome lands in `lastConfirmResult` and a `confirmation.resolved` event. `decline(actionId)` POSTs a reject decision. Cookie-authenticated apps must be served from the configured `externalBaseUrl` origin (exact-Origin + CSRF are enforced server-side).
-- `cancel()` resets `status` to `'idle'` without server interaction.
+- `cancel()` resets `status` to `'idle'` and aborts an active turn. A submitted confirmation or rejection can still execute on the server. The hook ignores late results from cancelled or superseded requests.
+
+### Request failures
+
+`send`, `confirm` and `decline` set `status` to `'error'` if an active request fails. Network errors, malformed CSRF cookies and response parsing errors also reject the promise. Catch these rejections in a custom UI. HTTP error responses and streams that end while still awaiting a terminal event set the error status without rejecting. `ChatPanel` handles rejections, displays an alert and re-enables the input. A failed confirmation request can leave the server outcome unknown. Check the action's status before retrying.
 
 ## Persistence pairing
 
@@ -169,9 +173,11 @@ Same arg shape as `<ChatPanel />` minus `className`. Returns:
 | Server (`defineChat`) | Client (`<ChatPanel persistence=… />` / `useChat`) | Wire effect | When to use |
 |---|---|---|---|
 | `persistence: { messageContent: 'server' }` (default) | `persistence="server"` (default) | `clientHistory` omitted; server reads turns from DB. | Audit trail, cross-device continuity. |
-| `persistence: { messageContent: 'client' }` | `persistence="client"` | Last 20 messages shipped as `clientHistory` on every turn. | Privacy-sensitive chats — message prose never lands in your DB. |
+| `persistence: { messageContent: 'client' }` | `persistence="client"` | Up to 20 prior messages sent as `clientHistory` on every turn. | Privacy-sensitive chats — message prose never lands in your DB. |
 | `persistence: { messageContent: 'client', saveToDb: false }` | `persistence="client"` | Same as above. Server keeps no `chat_session` row at all; cooldowns / per-session limits are enforced from `clientHistory`. | In-product help widgets where DB durability is overkill. |
 | `persistence: { messageContent: 'server', saveToDb: false }` | — | **Invalid** — rejected at `defineChat` time. | — |
+
+For client persistence, pass the conversation **before** the new message as `currentMessages` to `buildTurnRequestBody`. The first turn sends `clientHistory: []`. The server appends `userMessage` once and counts it toward the session cap. The hook keeps prior assistant refusal reasons even when the next `send()` runs before React renders the previous response. With `saveToDb: false`, only the supplied history window contributes to prior message counts and refusal cooldowns.
 
 If the client persistence value doesn't match the server's `messageContent`, the chat will still run but behave badly: `'server'` client on a `'client'` chat sends no history (model loses context); `'client'` client on a `'server'` chat ships history the server ignores (wasted bytes).
 

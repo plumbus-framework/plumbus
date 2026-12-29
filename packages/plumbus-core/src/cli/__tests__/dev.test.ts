@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
 
 // Mock discoverResources before importing dev module
 vi.mock('../discover.js', () => ({
@@ -52,6 +53,7 @@ vi.mock('../../runtime/start-worker-pool.js', () => ({
   })),
 }));
 
+import { createInMemoryIdempotencyStore } from '../../idempotency/index.js';
 import { createServer } from '../../server/bootstrap.js';
 import { loadServerExtensions } from '../../runtime/load-extensions.js';
 import { startWorkerPool } from '../../runtime/start-worker-pool.js';
@@ -195,9 +197,12 @@ describe('CLI dev command', () => {
       expect(serverConfig.authenticationRuntime).toBeUndefined();
     });
 
-    it('starts the worker pool when flows need background work (C1)', async () => {
-      // A flow with an event trigger forces the worker pool to start.
-      // evaluateFlowCondition wiring into stepDeps is covered in runtime/bootstrap.test.ts.
+    it.each([
+      undefined,
+      { event: 'test.event' },
+    ])('starts workers for a flow with trigger %j and shares the API store', async (trigger) => {
+      const store = createInMemoryIdempotencyStore();
+      vi.mocked(loadServerExtensions).mockResolvedValueOnce({ idempotencyStore: () => store });
       vi.mocked(discoverResources).mockResolvedValueOnce({
         capabilities: [],
         entities: [],
@@ -205,20 +210,23 @@ describe('CLI dev command', () => {
           {
             name: 'flowA',
             domain: 'test',
-            trigger: { type: 'event', event: 'test.event' },
-            steps: [],
-            input: { parse: (v: unknown) => v },
-          } as never,
+            trigger,
+            steps: [{ name: 'pause', type: 'delay', duration: '1s' }],
+            input: z.object({}),
+          },
         ],
         events: [],
         prompts: [],
         translations: [],
-        eventHandlers: [],
-      } as never);
+        schemas: {},
+      });
 
       await startDevServer({ db: { execute: vi.fn() } as never });
 
-      expect(startWorkerPool).toHaveBeenCalled();
+      expect(vi.mocked(createServer).mock.calls[0]?.[0].idempotencyStore).toBe(store);
+      expect(vi.mocked(startWorkerPool).mock.calls[0]?.[0].extensions?.idempotencyStore).toBe(
+        store,
+      );
     });
   });
 });

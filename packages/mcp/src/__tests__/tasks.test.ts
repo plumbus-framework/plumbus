@@ -1,5 +1,6 @@
 import {
   CancelTaskResultSchema,
+  CreateTaskResultSchema,
   GetTaskPayloadResultSchema,
   GetTaskResultSchema,
 } from '@modelcontextprotocol/sdk/types.js';
@@ -144,7 +145,19 @@ describe('MCP tasks for kind:job', () => {
       }),
     };
     const { client, close } = await createTestMcpServer({
-      capabilities: [slowReport],
+      capabilities: [
+        {
+          ...slowReport,
+          input: z.preprocess(
+            (input) => {
+              const value = input as { items: number };
+              value.items += 1;
+              return value;
+            },
+            z.object({ items: z.number() }),
+          ),
+        },
+      ],
       entities: [mcpTaskEntity],
       auth: { userId: 'u1', roles: ['user'], scopes: [], provider: 'mcp' },
       jobQueue: jobQueue as any,
@@ -153,11 +166,22 @@ describe('MCP tasks for kind:job', () => {
     try {
       const created = (await client.callTool({
         name: 'reports.slowReport',
-        arguments: { items: 2 },
+        arguments: { items: 2, token: 'secret' },
         _meta: { taskMetadata: {} },
       } as any)) as any;
       expect(created.isError).not.toBe(true);
-      expect(published).toHaveLength(1);
+      expect(published).toMatchObject([{ payload: { input: { items: 2 } } }]);
+      expect(published[0]).not.toHaveProperty('payload.input.token');
+      const { task } = CreateTaskResultSchema.parse(created);
+      expect(JSON.parse(created.content[0].text)).toEqual(task);
+      expect(client.getServerCapabilities()?.tasks?.cancel).toBeUndefined();
+      const params = { taskId: task.taskId };
+      await expect(
+        client.request({ method: 'tasks/cancel', params }, CancelTaskResultSchema),
+      ).rejects.toThrow(/task.cancel_unsupported/);
+      expect(await client.request({ method: 'tasks/get', params }, GetTaskResultSchema)).toEqual(
+        task,
+      );
       expect(getMcpTaskRegistryStats().activeAbortControllers).toBe(before);
     } finally {
       await close();

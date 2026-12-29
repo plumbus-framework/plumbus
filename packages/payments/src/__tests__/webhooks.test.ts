@@ -1,4 +1,4 @@
-import { executeCapability } from '@plumbus/core';
+import { ErrorCode, executeCapability, PlumbusError } from '@plumbus/core';
 import { describe, expect, it } from 'vitest';
 import { PaymentEventName } from '../events/index.js';
 import { deliverTestWebhook, withAuth } from '../testing/index.js';
@@ -408,9 +408,25 @@ describe('webhooks that race the provider response', () => {
     expect(env.emitted(PaymentEventName.ChargePaid)).toHaveLength(1);
   });
 
+  it('preserves a charge settled by a webhook even when the provider call throws', async () => {
+    const env = await onboardedSeller();
+    const create = env.fake.createCharge.bind(env.fake);
+    env.fake.createCharge = async (request) => {
+      const page = await create(request);
+      env.fake.payCharge(page.id);
+      await deliverTestWebhook(env.payments, env.ctx, env.fake.event('charge', page.id));
+      throw env.ctx.errors.validation('late provider error');
+    };
+    const input = { amount: 900, currency: 'usd', description: 'Lesson', requestId: 'lesson' };
+    expect((await env.tryRun('createCharge', input)).success).toBe(false);
+    const retry = await env.run('createCharge', input);
+    expect(retry).toMatchObject({ created: false, charge: { status: 'paid' } });
+    expect(env.fake.charges.size).toBe(1);
+  });
+
   it('leaves no local row when the provider rejects the charge or the refund', async () => {
     const env = await onboardedSeller();
-    env.fake.failNext('createCharge', new Error('card network down'));
+    env.fake.failNext('createCharge', new PlumbusError(ErrorCode.Validation, 'amount too small'));
     const failed = await env.tryRun('createCharge', {
       amount: 900,
       currency: 'usd',

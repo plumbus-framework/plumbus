@@ -1,4 +1,5 @@
 import {
+  assertNoSymlinkPath,
   assertScaffoldName,
   assertPathSegment,
   resolveGeneratedPath,
@@ -7,6 +8,8 @@ import {
 // Manage translation catalogs: scaffold, export, import, status
 
 import type { Command } from 'commander';
+import { z } from 'zod';
+import { DataValidationError } from '../../errors/index.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { TranslationDefinition } from '../../types/translation.js';
@@ -92,15 +95,21 @@ interface XliffEntry {
 
 function parseXliff(xml: string): { targetLocale: string; fileId: string; entries: XliffEntry[] } {
   const trgLangMatch = xml.match(/trgLang="([^"]+)"/);
-  const fileIdMatch = xml.match(/<file\s+id="([^"]+)"/);
-  const targetLocale = trgLangMatch?.[1] ?? '';
-  const fileId = fileIdMatch?.[1] ?? '';
+  const files = [...xml.matchAll(/<file\s+id="([^"]+)"[^>]*>([\s\S]*?)<\/file>/g)];
+  const targetLocale = trgLangMatch?.[1];
+  const fileId = files[0]?.[1];
+  const body = files[0]?.[2];
+  if (!targetLocale || !fileId || !body || files.length !== 1) {
+    throw new DataValidationError(
+      'Expected a single XLIFF file with a namespace and target locale',
+    );
+  }
 
   const entries: XliffEntry[] = [];
-  const unitRegex = /<unit\s+id="([^"]+)"[\s\S]*?<target>([\s\S]*?)<\/target>/g;
-  for (const match of xml.matchAll(unitRegex)) {
-    const id = match[1];
-    const target = match[2];
+  // A unit without a translation must never consume the next unit's target.
+  for (const unit of body.matchAll(/<unit\s+id="([^"]+)"[^>]*>([\s\S]*?)<\/unit>/g)) {
+    const id = unit[1];
+    const target = unit[2]?.match(/<target>([\s\S]*?)<\/target>/)?.[1];
     if (id && target !== undefined) {
       entries.push({ id: unescapeXml(id), target: unescapeXml(target) });
     }
@@ -124,6 +133,110 @@ function flattenToJson(
     }
   }
   return flat;
+}
+
+const importOutput = '.plumbus/translation-import.json';
+
+interface TranslationImportOptions {
+  format?: string;
+  file?: string;
+  dir?: string;
+}
+
+async function importTranslations(opts: TranslationImportOptions) {
+  if (Boolean(opts.file) === Boolean(opts.dir)) {
+    throw new DataValidationError('Specify exactly one of --file or --dir');
+  }
+  if (opts.format !== undefined && !['json', 'xliff'].includes(opts.format)) {
+    throw new DataValidationError('Expected --format json or xliff');
+  }
+  const root = findPlumbusProjectRoot();
+  if (!root) throw new DataValidationError('Run translation import from a Plumbus project');
+  const input = resolvePathWithinProject(opts.file ?? opts.dir ?? '', root);
+  assertNoSymlinkPath(input);
+  const files = opts.file
+    ? [input]
+    : fs
+        .readdirSync(input)
+        .filter((name) => /\.(json|xlf|xliff)$/.test(name))
+        .sort()
+        .map((name) => path.join(input, name));
+  if (!files.length)
+    throw new DataValidationError('No importable files found (.json, .xlf or .xliff)');
+
+  const output = resolveGeneratedPath(root, importOutput);
+  if (files.includes(output))
+    throw new DataValidationError('Import output cannot also be an input file');
+  const { translations } = await discoverResources(root, { strict: ['translations'] });
+  const merged: Record<string, TranslationDefinition['messages']> = Object.create(null);
+  let matched = 0;
+  let skipped = 0;
+
+  function merge(
+    def: TranslationDefinition | undefined,
+    locale: string,
+    key: string,
+    value: string,
+  ) {
+    const messages = def?.messages[locale];
+    if (
+      !def ||
+      !def.locales.includes(locale) ||
+      !messages ||
+      !Object.hasOwn(messages, key) ||
+      !value.trim()
+    ) {
+      skipped++;
+      return;
+    }
+    // Definitions are deeply frozen. Copy each affected locale once, retaining untranslated keys.
+    const locales: TranslationDefinition['messages'] = merged[def.name] ?? Object.create(null);
+    merged[def.name] = locales;
+    locales[locale] ??= { ...messages };
+    locales[locale][key] = value;
+    matched++;
+  }
+
+  for (const file of files) {
+    assertNoSymlinkPath(file);
+    const format = opts.format ?? (file.endsWith('.json') ? 'json' : 'xliff');
+    const content = fs.readFileSync(file, 'utf8');
+    if (format === 'xliff') {
+      const { fileId, targetLocale, entries } = parseXliff(content);
+      const def = translations.find((d) => d.name === fileId);
+      for (const { id, target } of entries) merge(def, targetLocale, id, target);
+    } else {
+      const locale = path.basename(file, path.extname(file));
+      const flat = z.record(z.string()).parse(JSON.parse(content));
+      // Match exactly the flat identifiers produced by export, including dotted keys.
+      const keys = new Map<string, { def: TranslationDefinition; key: string }>();
+      for (const def of translations) {
+        if (!def.locales.includes(locale)) continue;
+        for (const key of Object.keys(def.messages[locale] ?? {})) {
+          const id = `${def.name}.${key}`;
+          if (keys.has(id)) throw new DataValidationError(`Ambiguous translation key: ${id}`);
+          keys.set(id, { def, key });
+        }
+      }
+      for (const [id, value] of Object.entries(flat)) {
+        const match = keys.get(id);
+        merge(match?.def, locale, match?.key ?? '', value);
+      }
+    }
+  }
+
+  if (!matched)
+    throw new DataValidationError('No non-empty translations matched declared locales and keys');
+  // Publish only after all inputs validate. Replacing the file also avoids truncating hard links.
+  const temporary = `${output}.${crypto.randomUUID()}.tmp`;
+  writeFile(temporary, `${JSON.stringify(merged, null, 2)}\n`, true);
+  try {
+    fs.renameSync(temporary, output);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
+  success(`Merged ${matched} translation entries into ${importOutput} (${skipped} skipped)`);
+  info('Review and apply these messages to app/translations/. Source files are unchanged.');
 }
 
 export function registerTranslationCommand(program: Command): void {
@@ -232,107 +345,20 @@ export function registerTranslationCommand(program: Command): void {
   // ── plumbus translation import ──
   cmd
     .command('import')
-    .description('Import translations from external files')
+    .description('Merge translations into a JSON review file without editing app sources')
     .option(
       '--format <format>',
       'Input format: json or xliff (auto-detected from extension if omitted)',
     )
     .option('--file <path>', 'Import a single file')
     .option('--dir <path>', 'Import all files from a directory')
-    .action(async (opts: { format?: string; file?: string; dir?: string }) => {
-      if (!opts.file && !opts.dir) {
-        error('Specify --file or --dir');
-        process.exit(1);
-      }
-
-      const projectRoot = findPlumbusProjectRoot();
-      if (!projectRoot) {
-        error('Not in a Plumbus project — run from project root (config/app.config.ts required)');
-        process.exit(1);
-      }
-
-      const files: string[] = [];
+    .action(async (opts: TranslationImportOptions) => {
       try {
-        if (opts.file) {
-          files.push(resolvePathWithinProject(opts.file, projectRoot));
-        }
-        if (opts.dir) {
-          const dirPath = resolvePathWithinProject(opts.dir, projectRoot);
-          if (fs.existsSync(dirPath)) {
-            const entries = fs.readdirSync(dirPath);
-            for (const entry of entries) {
-              if (entry.endsWith('.json') || entry.endsWith('.xlf')) {
-                files.push(path.join(dirPath, entry));
-              }
-            }
-          }
-        }
-      } catch (pathErr) {
-        error(pathErr instanceof Error ? pathErr.message : String(pathErr));
-        process.exit(1);
+        await importTranslations(opts);
+      } catch (err) {
+        error(`Translation import failed: ${err instanceof Error ? err.message : String(err)}`);
+        process.exitCode = 1;
       }
-
-      if (files.length === 0) {
-        error('No importable files found (.json or .xlf)');
-        process.exit(1);
-      }
-
-      const resources = await discoverResources();
-      const definitions = resources.translations;
-      let updatedCount = 0;
-
-      for (const filePath of files) {
-        const ext = path.extname(filePath);
-        const format = opts.format ?? (ext === '.xlf' ? 'xliff' : 'json');
-        const content = fs.readFileSync(filePath, 'utf-8');
-
-        if (format === 'xliff') {
-          const parsed = parseXliff(content);
-          const def = definitions.find((d) => d.name === parsed.fileId);
-          if (!def) {
-            info(`Skipping ${path.basename(filePath)}: no matching namespace "${parsed.fileId}"`);
-            continue;
-          }
-          const localeMessages = def.messages[parsed.targetLocale];
-          if (!localeMessages) {
-            info(
-              `Skipping ${path.basename(filePath)}: locale "${parsed.targetLocale}" not declared`,
-            );
-            continue;
-          }
-          for (const entry of parsed.entries) {
-            if (entry.target && entry.id in localeMessages) {
-              localeMessages[entry.id] = entry.target;
-              updatedCount++;
-            }
-          }
-        } else {
-          // JSON format: flat dot-notation keys
-          const flat = JSON.parse(content) as Record<string, string>;
-          for (const [fullKey, value] of Object.entries(flat)) {
-            const dotIndex = fullKey.indexOf('.');
-            if (dotIndex === -1) continue;
-            const namespace = fullKey.substring(0, dotIndex);
-            const messageKey = fullKey.substring(dotIndex + 1);
-            const def = definitions.find((d) => d.name === namespace);
-            if (!def) continue;
-
-            // Detect locale from filename (e.g. "he.json")
-            const baseName = path.basename(filePath, '.json');
-            const localeMessages = def.messages[baseName];
-            if (!localeMessages) continue;
-            if (messageKey in localeMessages) {
-              localeMessages[messageKey] = value;
-              updatedCount++;
-            }
-          }
-        }
-      }
-
-      success(`Imported ${updatedCount} translation entries from ${files.length} file(s)`);
-      info(
-        'Note: Imported translations are held in memory. To persist, re-export or update source files manually.',
-      );
     });
 
   // ── plumbus translation status ──

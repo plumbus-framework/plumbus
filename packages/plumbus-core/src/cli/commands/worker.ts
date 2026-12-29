@@ -28,7 +28,7 @@ import { startWorkerPool } from '../../runtime/start-worker-pool.js';
 import { createWorkerHealthServer } from '../../runtime/worker-health.js';
 import { createPlumbusMetrics } from '../../observability/metrics.js';
 import type { WorkerPool } from '../../worker/bootstrap.js';
-import { logHookError } from '../../errors/hook-log.js';
+import { registerProcessLifecycle } from '../process-lifecycle.js';
 import { info, error as logError } from '../utils.js';
 
 export interface WorkerStartOptions {
@@ -115,62 +115,16 @@ export async function startWorkerProcess(
   info(`Worker health: ${healthAddress}/health`);
   info(`Worker metrics: ${healthAddress}/metrics`);
 
-  let shuttingDown = false;
-  const shutdown = async () => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    info('Graceful shutdown initiated...');
-    // In-flight work can hang indefinitely (e.g. a wedged provider socket
-    // inside a flow step keeps workerPool.stop() waiting forever). Never let
-    // that turn a termination signal into a headless zombie worker that
-    // keeps polling the shared DB: force-exit after a hard deadline.
-    const deadline = setTimeout(() => {
-      logError('Graceful shutdown timed out after 10s — forcing exit');
-      process.exit(1);
-    }, 10_000);
-    deadline.unref();
-    await health.stop();
-    await workerPool.stop();
-    await closeDatabaseConnection(dbConnection);
-    clearTimeout(deadline);
-    info('Worker stopped');
-  };
-
-  const onSignal = () => {
-    if (shuttingDown) {
-      logError('Second signal received during shutdown — forcing exit');
-      process.exit(130);
-    }
-    void shutdown();
-  };
-  process.on('SIGINT', onSignal);
-  process.on('SIGTERM', onSignal);
-
-  if (extensions.onProcessError) {
-    const errorHook = extensions.onProcessError;
-    process.on('uncaughtException', (err) => {
-      logError(`Uncaught exception: ${err.message}`);
-      Promise.resolve(
-        errorHook({ source: 'uncaughtException', message: err.message, stack: err.stack }),
-      ).catch((hookErr) => {
-        logHookError('onProcessError', hookErr);
-      });
-    });
-    process.on('unhandledRejection', (reason) => {
-      const message =
-        reason instanceof Error ? reason.message : String(reason ?? 'Unknown rejection');
-      logError(`Unhandled rejection: ${message}`);
-      Promise.resolve(
-        errorHook({
-          source: 'unhandledRejection',
-          message,
-          stack: reason instanceof Error ? reason.stack : undefined,
-        }),
-      ).catch((hookErr) => {
-        logHookError('onProcessError', hookErr);
-      });
-    });
-  }
+  const shutdown = registerProcessLifecycle({
+    onProcessError: extensions.onProcessError,
+    worker: { shutdownTimeoutMs: config.queue.shutdownTimeoutMs, durable: queues.isDurable },
+    stop: async () => {
+      await health.stop();
+      await workerPool.stop();
+      await closeDatabaseConnection(dbConnection);
+      info('Worker stopped');
+    },
+  });
 
   return { shutdown };
 }

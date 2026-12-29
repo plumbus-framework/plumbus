@@ -1,5 +1,5 @@
 import type { BrowserExtensionScaffoldInput, GeneratedFile } from '../types.js';
-import { generateAuthStore } from './auth-store.js';
+import { generateAuthStore, generateClientAuth } from './auth-store.js';
 import { generateBackground } from './background.js';
 import { generateContent } from './content.js';
 import { generateEnvExample } from './env.js';
@@ -20,6 +20,7 @@ export function generateBrowserExtensionScaffold(
     generateTsConfig(),
     generateEnvExample(config),
     generateAuthStore(config),
+    generateClientAuth(),
     generateInvoke(),
     generateBackground(config),
     generateContent(),

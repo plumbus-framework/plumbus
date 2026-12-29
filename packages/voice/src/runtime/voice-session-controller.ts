@@ -4,6 +4,7 @@ import type { ExecutionContext } from '@plumbus/core';
 import type { STTProvider, STTProviderTranscriptEvent } from '../providers/base/stt-provider.js';
 import type { TTSProvider } from '../providers/base/tts-provider.js';
 import type { TransportProvider } from '../providers/base/transport-provider.js';
+import { estimateVoiceTurnCost } from '../cost/estimate-voice-turn-cost.js';
 import type { VoiceSessionBudget } from '../cost/session-budget.js';
 import {
   normalizeAudioFrame,
@@ -89,6 +90,8 @@ export interface VoiceSessionControllerOptions {
   onEvent: (event: VoiceEvent) => Promise<void> | void;
   onAudioChunk?: (chunk: Uint8Array) => Promise<void> | void;
   onActivity?: () => void;
+  /** Serialized transports take ownership of admitted turns so interrupts can follow. */
+  onControlTurn?: (turn: Promise<void>) => void;
   brainInput?: Record<string, unknown>;
 }
 
@@ -311,7 +314,7 @@ export class VoiceSessionController {
           // with no hook): the transcript stands — proceed with the turn.
         }
         this.#resetListeningWindow();
-        await this.runTurn();
+        await this.#startControlTurn();
       }
       return;
     }
@@ -962,6 +965,7 @@ export class VoiceSessionController {
       operationName,
       tts: this.options.voice.tts,
       provider: this.options.voice.tts.provider,
+      knownModels: this.options.ttsProvider.capabilities.knownModels,
     });
   }
 
@@ -1076,6 +1080,23 @@ export class VoiceSessionController {
       return;
     }
 
+    const { ttsCostUsd } = estimateVoiceTurnCost({
+      voice: this.options.voice,
+      ttsModels: this.options.ttsProvider.capabilities.knownModels,
+      estimatedResponseCharacters: text.length,
+      estimatedAudioInputSeconds: 0,
+    });
+    try {
+      this.options.ctx.ai.checkProviderCostBudget({ estimatedCostUsd: ttsCostUsd });
+    } catch {
+      await this.options.onEvent({
+        type: 'error',
+        code: 'voice.session_budget_exceeded',
+        message: 'Voice replay exceeds the AI budget',
+      });
+      return;
+    }
+
     if (this.#turnInFlight) {
       await this.bargeIn('Client replay interrupted active turn');
     }
@@ -1112,6 +1133,7 @@ export class VoiceSessionController {
   }
 
   async handleControlMessage(payload: Record<string, unknown>): Promise<void> {
+    if (this.#disposed) return;
     this.options.onActivity?.();
     const type = typeof payload.type === 'string' ? payload.type : '';
 
@@ -1175,8 +1197,15 @@ export class VoiceSessionController {
     }
 
     if (type === 'ptt.up') {
-      await this.runTurn(payload);
+      await this.#startControlTurn(payload);
     }
+  }
+
+  #startControlTurn(payload?: Record<string, unknown>): Promise<void> | void {
+    if (this.#disposed) return;
+    const turn = this.runTurn(payload);
+    if (!this.options.onControlTurn) return turn;
+    this.options.onControlTurn(turn);
   }
 
   async bargeIn(reason = 'User interrupted assistant playback'): Promise<void> {
@@ -1209,7 +1238,7 @@ export class VoiceSessionController {
   }
 
   async runTurn(payload: Record<string, unknown> = {}): Promise<void> {
-    if (this.#turnInFlight) {
+    if (this.#disposed || this.#turnInFlight) {
       return;
     }
 
@@ -1239,8 +1268,10 @@ export class VoiceSessionController {
         pendingLanguage ?? (typeof payload.language === 'string' ? payload.language : undefined);
       const input =
         typeof payload.input === 'object' && payload.input !== null
-          ? (payload.input as Record<string, unknown>)
-          : undefined;
+          ? { ...(payload.input as Record<string, unknown>) }
+          : {};
+      // Control frames cannot supply identity or override server-owned brain context.
+      for (const key of ['projectId', 'sessionId', 'tenantId', 'userId']) delete input[key];
 
       for await (const _event of runVoiceTurn(this.options.ctx, {
         voiceDefinition: this.options.voice,
@@ -1252,8 +1283,8 @@ export class VoiceSessionController {
           this.options.voice.stt.provider === 'web-speech' ? 'client-stt' : 'server-stt',
         language,
         input: {
-          ...(this.options.brainInput ?? {}),
           ...input,
+          ...this.options.brainInput,
         },
         sttProvider: this.options.sttProvider,
         ttsProvider: this.options.ttsProvider,
@@ -1262,20 +1293,18 @@ export class VoiceSessionController {
         abortSignal,
         supersededTurnId,
         onEvent: async (event) => {
+          if (abortSignal.aborted) return;
           if (event.type === 'agent.state') {
             setVoiceSessionState(this.session, event.state);
             if (event.state === 'Synthesizing' || event.state === 'Playing') {
               this.#turnWriting = false;
             }
           }
-          // A superseded turn may still emit while its brain unwinds; its
-          // events must not reach the client after the replacement started.
-          if (abortSignal.reason === VOICE_TURN_SUPERSEDED_REASON) return;
           await this.options.onEvent(event);
         },
         onAudioChunk: this.options.onAudioChunk,
         onAssistantDelta: async (delta) => {
-          if (abortSignal.reason === VOICE_TURN_SUPERSEDED_REASON) return;
+          if (abortSignal.aborted) return;
           await this.options.onEvent({ type: 'assistant.delta', text: delta });
         },
       })) {

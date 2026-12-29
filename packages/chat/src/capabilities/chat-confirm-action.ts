@@ -1,4 +1,3 @@
-import type { CapabilityContract } from '@plumbus/core';
 import { defineCapability, executeCapability } from '@plumbus/core/sdk';
 import { z } from '@plumbus/core/zod';
 import { chatActionConfirmedEvent, chatActionRejectedEvent } from '../events/chat-events.js';
@@ -6,6 +5,10 @@ import {
   assertChatStorageSupported,
   createChatConversationStore,
 } from '../runtime/chat-conversation-store.js';
+import { confirmedCapability } from '../policy/pending-action-factory.js';
+import { clientToolFailure } from '../runtime/client-error.js';
+import { confirmDecision } from '../runtime/confirm-decision.js';
+import { isToolProposal } from '../session/pending-action-v2.js';
 import { rejectPending } from '../runtime/pending-actions.js';
 
 export const chatConfirmAction = defineCapability({
@@ -22,8 +25,7 @@ export const chatConfirmAction = defineCapability({
     // used ONLY as match keys — never to drive execution (C3).
     inputSchemaHash: z.string(),
     toolBindingHash: z.string(),
-    // Route sets true for Path B tools; false = decision-only. (Path A's
-    // policy.action.frameworkExecuteOnConfirm is RESERVED / not yet enforced.)
+    // Only a stored tool proposal can opt into execution.
     execute: z.boolean(),
   }),
 
@@ -222,33 +224,13 @@ export const chatConfirmAction = defineCapability({
 
       const pending = claim.pending;
 
-      // Decision-only (Path A with frameworkExecuteOnConfirm=false): mark confirmed, no pipeline.
-      if (!input.execute) {
-        await store.completePending({
-          actionId: input.actionId,
-          attemptId,
-          lease,
-          expectedRevision: lease.sessionRevision,
-          terminalStatus: 'confirmed',
-          completedAt: ctx.time.now().toISOString(),
-        });
-        await ctx.events.emit(chatActionConfirmedEvent.name, {
-          actionId: input.actionId,
-          capabilityName: pending.capabilityName, // from STORAGE, not client
-        });
+      if (!input.execute || !isToolProposal(pending.resumePayload)) {
+        const event = await confirmDecision(ctx, store, pending, lease, attemptId);
         return {
           decisionRecorded: true,
-          pendingStatus: 'confirmed' as const,
-          executionStatus: 'not_requested' as const,
-          events: [
-            {
-              type: 'confirmation.resolved',
-              actionId: input.actionId,
-              decision: 'confirm',
-              pendingStatus: 'confirmed',
-              executionStatus: 'not_requested',
-            },
-          ],
+          pendingStatus: event.pendingStatus,
+          executionStatus: event.executionStatus,
+          events: [event],
         };
       }
 
@@ -277,9 +259,9 @@ export const chatConfirmAction = defineCapability({
 
       // executeCapability runs evaluateAccess(cap.access, ctx.auth) internally (D4).
       const result = await executeCapability(
-        cap as CapabilityContract,
+        confirmedCapability(cap, pending.input),
         ctx,
-        pending.input, // normalized value from storage (C3)
+        structuredClone(pending.input),
       );
 
       if (result.success) {
@@ -320,8 +302,6 @@ export const chatConfirmAction = defineCapability({
         terminalStatus: 'failed',
         completedAt: ctx.time.now().toISOString(),
       });
-      const failCode =
-        result.error?.code === 'forbidden' ? 'chat.tool_access_denied' : 'chat.tool_failed';
       return {
         decisionRecorded: true,
         pendingStatus: 'failed' as const,
@@ -339,8 +319,7 @@ export const chatConfirmAction = defineCapability({
             toolCallId: input.actionId,
             name: pending.capabilityName,
             kind: 'capability',
-            code: failCode,
-            message: result.error?.message ?? 'Capability failed',
+            ...clientToolFailure(ctx, result.error, 'confirm_action'),
           },
         ],
       };

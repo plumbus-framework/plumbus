@@ -247,7 +247,9 @@ const onboarding = defineFlow({
       else: "sendSelfServeGuide",
     },
     { name: "assignAccountManager", type: "capability", capability: "users.assignAccountManager" },
+    { name: "skipGuide", type: "conditional", if: "true", then: "finishOnboarding" },
     { name: "sendSelfServeGuide", type: "capability", capability: "users.sendSelfServeGuide" },
+    { name: "finishOnboarding", type: "eventEmit", event: "customer.onboarded" },
   ],
   retry: { maxAttempts: 3, backoff: "exponential" },
 });
@@ -294,6 +296,8 @@ const nightlyCleanup = defineFlow({
 ```
 
 ### Flow Step Types
+
+Step names must be nonblank and unique within the flow. A [conditional](../core-concepts/flows.md#conditional-step) jumps to a named step, then execution continues in order. Use an explicit jump such as `skipGuide` above to skip the other action. Each parallel branch must reference a `capability` or `eventEmit` step.
 
 ```typescript
 // Capability step

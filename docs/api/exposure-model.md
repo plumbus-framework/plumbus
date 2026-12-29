@@ -167,7 +167,7 @@ Path template tokens must map to fields on the capability `input` Zod object:
 - `{refundId}` in `/refunds/{refundId}` requires `refundId` on `input`.
 - Duplicate `{param}` tokens in the same path are rejected (`manifest.path-param-collision`).
 - Unmapped tokens fail validation (`manifest.path-param-unmapped`).
-- At runtime, path params are merged into the parsed input; conflicting values between path and body/query raise a validation error.
+- The route merges path parameters with the body or coerced GET query before Zod validation. Conflicting values raise a validation error.
 
 See [manifest.md](./manifest.md) for the full path-param error catalog.
 
@@ -200,6 +200,12 @@ Store keys are built from the **canonical capability name**, not the HTTP `opera
 (a JSON array; a missing tenant or user is `null`). So the same key over HTTP and over MCP (sharing one store) refers to the same operation. The payload hash covers one parse of the input the route received (path params merged with the body, or the coerced query), as over MCP, so the retry replays even when the input schema transforms values; the handler gets the same input as a call without a key. `@plumbus/api` 0.3.1 keyed by `operationId` and stored the canonical JSON of the payload instead of its SHA-256 hash, so entries written by 0.3.1 — in any store, including a custom durable `IdempotencyStore` — are never found again after the upgrade. A request that was in flight, or a retry of one that completed, across the upgrade runs the handler again; let in-flight retries drain before upgrading if that matters. The same key from another user or tenant is a different store key and runs independently.
 
 Reuse of a key with a different body returns `409 idempotency_conflict` (`Idempotency key reused with different input`). Keys must be 1–255 characters.
+
+### Upgrading routes with input transforms
+
+Live routes pass the merged request to core for validation, with or without a key. The handler receives the result of one transformation. For example, `z.number().transform(n => n * 2)` maps `7` to `14`. Earlier partner routes passed the parsed value back through the schema, giving `28` or rejecting a valid type-changing transform. Keep transforms and defaults deterministic because core can validate the original input separately for hashing and execution.
+
+For deployments already using canonical capability keys and a single-parse hash, the key and hash stay unchanged. A retry still returns the original stored result, even if an earlier handler saw `28`. Keep those records for their configured lifetime, including permanent records. Deleting them or changing keys on retries can repeat side effects. Review any workarounds for double transforms, drain in-flight requests, and switch affected HTTP instances together so new operations use consistent semantics. Reconcile past side effects separately.
 
 ### Anonymous guard
 

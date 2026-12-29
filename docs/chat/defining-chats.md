@@ -258,6 +258,8 @@ The 20-message cap mirrors the server's `CLIENT_HISTORY_MAX_MESSAGES`. The serve
 
 Pick `'server'` for audit + cross-device continuity (the default). Pick `'client'` for privacy-sensitive chats where you don't want message text in the DB at all.
 
+**Confirmations require `messageContent: 'server'`.** A pending action needs the original transcript and may include custom prompt input. In client mode, the runtime refuses the proposal with `chat.storage_unsupported` before writing a pending row or emitting `confirmation_required`. Auto tools remain available on durable client-mode chats. See [confirmation persistence](./confirmation-persistence.md) for upgrade behavior.
+
 ### `persistence.saveToDb`
 
 `saveToDb` controls whether the runtime writes to the chat tables at all. Default `true`.

@@ -64,7 +64,7 @@ For a typical split deployment:
 - API + auth routes: `https://api.example.com`
 - Frontend: `https://app.example.com`
 
-Set `externalBaseUrl` to the API origin and `applicationBaseUrl` to the SPA origin. `returnTo` must be a **relative path** on the application origin (e.g. `/dashboard`), never an absolute off-site URL.
+Set `externalBaseUrl` to the API origin and `applicationBaseUrl` to the SPA origin. `returnTo` must be a **relative path** on the application origin (e.g. `/dashboard`), never an absolute off-site URL. The callback redirects both successful logins (including `defaultReturnPath`) and failures (`errorPath` with `code` and `requestId`) to the application origin, including its port. When both origins match, redirects stay relative.
 
 `assertSameSiteDeployment()` compares registrable domains unless `deployment.assumeSameSite: true`.
 
@@ -118,7 +118,7 @@ transactions: {
 
 ## PostgreSQL login-transaction cap
 
-`createPostgresLoginTransactionStore(db, { maxOutstandingTransactions })` bounds `auth_login_transactions` (default `100000`; `false` disables). A create that finds the table at the cap deletes up to 1000 expired rows, then evicts the oldest row of the `client_bucket` holding the most rows (rows written without a bucket each count as their own). The cap counts every application sharing the table, and it is soft under concurrency: parallel creates on several connections can overshoot it by the number of concurrent login starts. PostgreSQL session stores have no global entry cap.
+`createPostgresLoginTransactionStore(db, { maxOutstandingTransactions })` bounds `auth_login_transactions` (default `100000`; `false` disables). A create that finds the table at the cap deletes up to 1000 expired rows, then evicts the oldest row of the `client_bucket` holding the most rows (rows written without a bucket each count as their own). The cap counts every application sharing the table, and it is soft under concurrency: parallel creates on several connections can overshoot it by the number of concurrent login starts. After the expiry sweep, each create makes up to 64 eviction attempts to bring the table back under the cap before inserting. If another request removes the selected row first, the store checks the count again. Large overages can take several creates to clear. PostgreSQL session stores have no global entry cap.
 
 Per-client eviction needs the `client_bucket` column from migration `0002_auth_login_transaction_client_bucket.sql` (**recommended, not required**). The store checks for the column on first use. Without it, logins work exactly as before: the store never reads or writes the column, and at the cap it evicts the **oldest** pending logins, so a flood can then evict a legitimate pending login. A one-time warning recommends the migration. The check is repeated every 5 minutes while the column is missing, so applying `0002` to a running deployment takes effect without a restart. See [deployment.md](./deployment.md#postgresql-stores).
 

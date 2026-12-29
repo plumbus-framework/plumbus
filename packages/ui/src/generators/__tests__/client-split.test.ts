@@ -31,7 +31,12 @@ function cap(
 
 const getInvoice = cap('getInvoice', 'query');
 const approveRefund = cap('approveRefund', 'action');
-const capabilities = [getInvoice, cap('listInvoices', 'query'), approveRefund];
+const capabilities = [
+  getInvoice,
+  cap('listInvoices', 'query'),
+  approveRefund,
+  cap('runReport', 'job'),
+];
 const flows = [{ name: 'refundReview', domain: 'billing' }];
 
 const valueExports = (code: string) =>
@@ -140,6 +145,12 @@ describe('split output compiles', () => {
     const all = [
       ...generateSplitClientFiles(capabilities, flows, { dedupeQueries: true }),
       ...generateSplitHooksFiles(capabilities),
+      // An app can type-check cached extension clients before it has any capabilities.
+      { path: 'lib/empty.ts', content: generateClientModule([], []) },
+      {
+        path: 'lib/api.ts',
+        content: generateClientModule(capabilities, [], { authModuleImport: './auth.js' }),
+      },
       {
         path: 'lib/auth.ts',
         content: 'export function getAuthHeaders(): Record<string, string> { return {}; }\n',
@@ -152,6 +163,15 @@ describe('split output compiles', () => {
           'import { useApproveRefund, useGetInvoice } from "./hooks/hooks";',
           'export const used: unknown[] = [getInvoice, isPlumbusApiError, startRefundReview, useApproveRefund, useGetInvoice];',
           'export type Out = GetInvoiceOutput;',
+          'import { runReport, type RunReportOutput } from "./lib/client";',
+          'import { useRunReport } from "./hooks/hooks";',
+          'type Result = RunReportOutput | { jobId: string; status: "accepted" };',
+          'declare const result: Result;',
+          'export const job: Awaited<ReturnType<typeof runReport>> = result;',
+          'export const hook: ReturnType<typeof useRunReport>["data"] = result;',
+          'declare const response: Awaited<ReturnType<typeof runReport>>;',
+          'export const checked: Result = response;',
+          'export const handlerOutput: { ok: boolean } = {} as RunReportOutput;',
         ].join('\n'),
       },
     ];
@@ -163,6 +183,8 @@ describe('split output compiles', () => {
       all.filter((f) => f.path.endsWith('.ts')).map((f) => path.join(dir, f.path)),
       {
         strict: true,
+        noUnusedLocals: true,
+        noUnusedParameters: true,
         noEmit: true,
         target: ts.ScriptTarget.ES2022,
         module: ts.ModuleKind.ESNext,
@@ -182,8 +204,8 @@ describe('split output compiles', () => {
   });
 });
 
-describe('shared GETs at runtime', () => {
-  async function loadClient() {
+describe('generated client at runtime', () => {
+  async function loadClient(reply?: () => Response) {
     const code = generateClientModule(capabilities, flows, { dedupeQueries: true });
     const js = ts.transpileModule(code, {
       compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -192,13 +214,31 @@ describe('shared GETs at runtime', () => {
     const fetch = async (url: string, init: { method: string }) => {
       calls.push(`${init.method} ${url}`);
       await new Promise((r) => setTimeout(r, 5));
-      return new Response(JSON.stringify({ ok: true, at: calls.length }), { status: 200 });
+      return reply?.() ?? Response.json({ data: { ok: true } });
     };
     const exports: Record<string, any> = {};
     const require = (id: string) => (id === './auth' ? { getAuthHeaders: () => ({}) } : {});
     new Function('exports', 'require', 'fetch', js)(exports, require, fetch);
     return { client: exports, calls };
   }
+
+  it('returns the output of actions and inline jobs, or the receipt for queued jobs', async () => {
+    const { client } = await loadClient();
+    await expect(client.approveRefund({ id: '1' })).resolves.toEqual({ ok: true });
+    await expect(client.runReport({ id: '1' })).resolves.toEqual({ ok: true });
+    const receipt = { jobId: 'j1', status: 'accepted' };
+    const queued = await loadClient(() => Response.json({ data: receipt }, { status: 202 }));
+    await expect(queued.client.runReport({ id: '1' })).resolves.toEqual(receipt);
+  });
+
+  it('preserves structured HTTP errors', async () => {
+    const error = { message: 'Forbidden', code: 'forbidden', metadata: { id: '1' } };
+    const { client } = await loadClient(() => Response.json({ error }, { status: 403 }));
+    await expect(client.approveRefund({ id: '1' })).rejects.toMatchObject({
+      ...error,
+      status: 403,
+    });
+  });
 
   it('sends one request for concurrent identical GETs, and hands each caller its own copy', async () => {
     const { client, calls } = await loadClient();
@@ -207,6 +247,7 @@ describe('shared GETs at runtime', () => {
       client.getInvoice({ id: '1' }),
     ]);
     expect(calls).toEqual(['GET /api/billing/get-invoice?id=1']);
+    expect(a).toEqual({ ok: true });
     expect(a).toEqual(b);
     expect(a).not.toBe(b);
   });

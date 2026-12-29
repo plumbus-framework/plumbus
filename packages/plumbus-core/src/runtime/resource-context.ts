@@ -52,11 +52,12 @@ export async function buildResourceContext(options: {
   extensions: ServerExtensions;
   authAdapter: AuthAdapter;
   component: string;
+  stderrOnly?: boolean;
   openQueues: boolean;
   enableFlows: boolean;
   securityEntities?: EntityDefinition[];
 }): Promise<ResourceContext> {
-  const { config, resources, extensions, authAdapter, component } = options;
+  const { config, resources, extensions, authAdapter, component, stderrOnly } = options;
   const capabilities = new CapabilityRegistry();
   capabilities.registerAll(resources.capabilities);
 
@@ -135,6 +136,7 @@ export async function buildResourceContext(options: {
         const locale = options?.locale ?? defaultLocale;
         const requestLogger = createStructuredLogger({
           component,
+          stderrOnly,
           tenantId: auth.tenantId,
           actorId: auth.userId,
           maskKeys,

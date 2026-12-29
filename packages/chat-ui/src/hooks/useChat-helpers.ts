@@ -194,6 +194,7 @@ export interface BuildTurnBodyArgs {
   audience: string;
   locale: string;
   persistence?: 'server' | 'client';
+  /** Prior messages only. The server appends userMessage separately. */
   currentMessages: ChatUiMessage[];
 }
 
@@ -220,9 +221,8 @@ export interface TurnRequestBody {
 /**
  * Builds the POST body for `/chat/:name/turn`.
  *
- * In `client` persistence mode the body carries the last 20 messages plus the
- * about-to-send user message as `clientHistory` — the server has no message
- * content of its own and uses this to give the model conversational context
+ * In `client` persistence mode, `clientHistory` carries the last 20 prior
+ * messages. The server appends `userMessage` when building model context
  * (Decision 0009). Assistant messages also carry their `refusalReason` when
  * applicable so server-side behavioral cooldowns can run without DB state
  * (`defineChat({ persistence: { saveToDb: false } })`). In `server` mode
@@ -240,17 +240,13 @@ export function buildTurnRequestBody(args: BuildTurnBodyArgs): TurnRequestBody {
     locale: args.locale,
   };
   if (args.persistence === 'client') {
-    const all: WireHistoryMessage[] = [
-      ...args.currentMessages.map((m): WireHistoryMessage => {
-        const wire: WireHistoryMessage = { role: m.role, content: m.content };
-        if (m.role === 'assistant' && m.refusalReason) {
-          wire.refusalReason = m.refusalReason;
-        }
-        return wire;
-      }),
-      { role: 'user', content: args.userMessage },
-    ];
-    body.clientHistory = all.slice(-20);
+    body.clientHistory = args.currentMessages.slice(-20).map((m): WireHistoryMessage => {
+      const wire: WireHistoryMessage = { role: m.role, content: m.content };
+      if (m.role === 'assistant' && m.refusalReason) {
+        wire.refusalReason = m.refusalReason;
+      }
+      return wire;
+    });
   }
   return body;
 }

@@ -5,6 +5,11 @@ import { ChatInput } from './ChatInput.js';
 import { ChatMessages } from './ChatMessages.js';
 import { ConfirmationDialog } from './ConfirmationDialog.js';
 
+// The hook exposes failures through status as well as rejected promises.
+function handleRequest(request: Promise<void>) {
+  void request.catch(() => {});
+}
+
 export function ChatPanel({
   chatName,
   audience,
@@ -33,14 +38,15 @@ export function ChatPanel({
           {n.message}
         </div>
       ))}
+      {chat.status === 'error' && <div role="alert">Chat request failed.</div>}
       <ChatMessages messages={chat.messages} />
       <ConfirmationDialog
         pendingConfirmation={chat.pendingConfirmation}
-        onConfirm={() => void chat.confirm(chat.pendingConfirmation?.actionId ?? '')}
-        onReject={() => void chat.decline(chat.pendingConfirmation?.actionId ?? '')}
+        onConfirm={() => handleRequest(chat.confirm())}
+        onReject={() => handleRequest(chat.decline())}
         busy={chat.status === 'streaming'}
       />
-      <ChatInput pending={chat.status === 'streaming'} onSend={(t) => void chat.send(t)} />
+      <ChatInput pending={chat.status === 'streaming'} onSend={(t) => handleRequest(chat.send(t))} />
     </div>
   );
 }

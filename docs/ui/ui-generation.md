@@ -152,6 +152,10 @@ The generated client file starts with shared Plumbus API error helpers, then emi
 
 For a query capability named `getUser` in domain `users`, the generated client function is named `getUser` and sends a `GET` request to `/api/users/get-user`. Inputs are serialized through `URLSearchParams`. Action and job capabilities use `POST` and send `JSON.stringify(input)` in the request body.
 
+Capability clients unwrap the HTTP `{ data: ... }` envelope once. Queries, actions and jobs run inline return the handler output, including any `data` field in that output. When the server queues a job, HTTP 202 returns a receipt. The generated job function and mutation hook expose `JobNameOutput | { jobId: string; status: "accepted" }`. The `JobNameOutput` alias still describes the completed handler result. Use the receipt's `jobId` with `GET /api/jobs/:jobId` to check progress.
+
+After upgrading, rerun `plumbus ui generate` with your existing options. Remove any extra `.data` access added to work around older clients. The hook's own `data` property remains in place. The bearer client can also be type-checked in a Node-only project that includes the browser extension cache, where `Response.json()` returns `unknown`.
+
 Each generated client function accepts optional request headers and an abort signal:
 
 ```ts
@@ -272,7 +276,13 @@ When the backend uses **`@plumbus/auth`**, browser clients should **not** use th
 2. Load identity from **`GET /auth/session`** with `credentials: 'include'`.
 3. Send **`X-CSRF-Token`** on mutating API calls alongside the session cookie.
 
-Adapt generated `lib/client.ts` fetch wrappers to use `credentials: 'include'` and CSRF headers rather than `Authorization: Bearer` from `getAuthHeaders()`.
+For a separate API origin, pass `--auth-transport session --base-url https://api.example.com` to both `plumbus ui nextjs` and subsequent `plumbus ui generate` runs. The generated client includes credentials and sends the CSRF token on mutations. The same base URL prefixes provider discovery, login, session probes and logout. Without `--base-url`, those routes stay relative to the frontend origin. The Next.js `--api-base-url` setting writes the environment template only. Configure the API to allow credentialed requests from the application origin.
+
+Programmatic callers can set `generateAuthModule({ provider: "oidc", transport: "session", baseUrl })`. Individual overrides (`providersEndpoint`, `loginEndpoint`, `sessionEndpoint`, `logoutEndpoint`) take precedence over the base URL. `startLogin` appends the encoded provider id to the login endpoint and passes the local `returnTo` path as a query parameter.
+
+Await `logout()` and handle rejections before showing a signed-out screen. The endpoint must return HTTP 204 or a successful JSON response containing `"loggedOut": true`. A failed request leaves the in-memory CSRF token intact. On failure, `useAuth().logout()` also probes the session, updates the user and token when the server confirms the current state, and exposes the failure through `error`. If the probe fails too, the hook retains the last known state. Late session reads from before logout cannot restore a previous user or token. Standalone callers can use `loadSession()` to refresh a stale CSRF token before retrying.
+
+The session scaffold shares one provider across `useAuthContext()`, `useAuth()` and `RouteGuard`. When upgrading an existing app, regenerate `lib/auth.ts` and update the protected `components/AuthProvider.tsx` scaffold manually. Keep its `"use client"` directive, re-export `AuthProvider` from `@/lib/auth` and have `useAuthContext()` call `useAuth()` from that module. Preserve any app-specific wrappers.
 
 See [docs/auth/sessions-and-csrf.md](../auth/sessions-and-csrf.md) and [docs/auth/migration.md](../auth/migration.md).
 

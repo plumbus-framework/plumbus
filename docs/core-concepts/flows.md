@@ -18,13 +18,14 @@ export const orderFulfillment = defineFlow({
     { name: "validateOrder", type: "capability", capability: "orders.validateOrder" },
     { name: "processPayment", type: "capability", capability: "billing.processPayment" },
     {
-      name: "checkInventory",
+      name: "checkPayment",
       type: "conditional",
       if: "state.paymentStatus === 'success'",
       then: "createShipment",
       else: "cancelOrder",
     },
     { name: "createShipment", type: "capability", capability: "shipping.createShipment" },
+    { name: "skipCancellation", type: "conditional", if: "true", then: "notifyAll" },
     { name: "cancelOrder", type: "capability", capability: "orders.cancelOrder" },
     {
       name: "notifyAll",
@@ -38,6 +39,8 @@ export const orderFulfillment = defineFlow({
   retry: { attempts: 3, backoff: "exponential" },
 });
 ```
+
+Each step needs a unique, nonblank name. Plumbus stores the name of the next step in the execution record. Both `defineFlow` and the registry check names before execution.
 
 ## Step Types
 
@@ -82,9 +85,13 @@ Template syntax:
 └─────────────┘     └─────────────┘     └─────────────┘
 ```
 
+When a transactional capability starts a child with `ctx.flows.start()`, the returned ID identifies the child created after commit. The child inherits the parent flow's caller and tenant.
+
 ### Conditional Step
 
-Branches based on a condition:
+A conditional jumps to the named step in `then` or `else`. If the condition is false and there is no `else`, execution continues in order. After the target runs, ordinary sequential execution resumes. This means that placing the two targets side by side can run both.
+
+For mutually exclusive actions, jump past the other action to a shared step. In the order example, a successful payment runs `createShipment`, then `skipCancellation` jumps unconditionally to `notifyAll`. A failed payment jumps directly to `cancelOrder` and continues to `notifyAll`. Existing flows that use sequential fallthrough keep that behavior.
 
 ```typescript
 {
@@ -111,7 +118,7 @@ Branches based on a condition:
 
 ### Parallel Step
 
-Executes multiple branches concurrently via `Promise.allSettled()`:
+Executes multiple branches concurrently via `Promise.allSettled()`. Each branch must name an existing `capability` or `eventEmit` step. The flow waits for all branches and skips their definitions during sequential advancement. Put waits, delays and conditionals in the main sequence, for example immediately after the parallel group. Missing targets and branches that require their own control flow (including nested parallel groups) fail validation before any branch runs.
 
 ```typescript
 {
@@ -151,6 +158,8 @@ Pauses until a specific event is received:
 }
 ```
 
+Workers subscribe to every event named by a wait step, even when no flow starts on that event. A single subscription handles both triggers and waits for the same event type.
+
 The event resumes only executions in the **same tenant** as the event (the
 tenant of the caller that emitted it). A tenantless event (emitted with no
 tenant in its auth context) resumes only tenantless executions; it never
@@ -158,6 +167,8 @@ resumes a tenant's execution, and a tenant's event never resumes a tenantless
 one. Since core 0.8.5. Direct calls to the engine's
 `resumeWaitingByEvent(eventType, signal)` without the third `{ tenantId }`
 argument keep the old all-tenant behaviour and log a one-time warning.
+
+A final wait still requires the event or an explicit resume. The next worker claim then completes the flow without repeating the wait.
 
 ### Delay Step
 
@@ -170,6 +181,8 @@ Pauses for a fixed duration:
   duration: "5m",
 }
 ```
+
+If the delay is the last step, the flow completes on the first claim after its deadline.
 
 ### Event Emit Step
 
@@ -339,7 +352,7 @@ User-scoped data in scheduled steps still respects tenant rules on `ctx.data`; t
 - Default poll interval: `schedulerPollIntervalMs` = 60_000 (1 minute). Tune in worker config — see [configuration](../sdk-reference/configuration.md#worker-pool-configuration).
 - New schedules default to `firstRun: 'immediate'`: the first run is due on the next poll. Set `firstRun: 'next'` to wait for the first cron boundary, as in the example above.
 - Default overlap is `allow`; `overlap: 'skip'` records a skipped tick while a previous scheduled execution is created, running, or waiting. An expired lease is still recoverable work. Overdue ticks coalesce into one run before computing the next future occurrence, unless the schedule [catches up](#missed-runs-and-end-dates).
-- Tick creation, execution creation, and schedule advancement share one database transaction. Queue notifications are recoverable hints. Operator-disabled schedules stay disabled during reconciliation, and removals retain tombstones and history.
+- Tick creation, execution creation, and schedule advancement share one database transaction. Each schedule has its own savepoint. If one fails (for example, its input schema rejects `{}`), the worker logs the flow name, leaves its ticks due, and continues with the other schedules. A poll with failures rejects if no schedule advanced. Queue notifications are recoverable hints. Operator-disabled schedules stay disabled during reconciliation, and removals retain tombstones and history.
 - Verify the scheduler is active: `plumbus worker status` reports a `scheduler` component when scheduled flows are registered.
 - Split deployments (API-only + worker-only) need Redis for durable queues when running multiple replicas — see [upgrading-workers](../upgrading-workers.md).
 

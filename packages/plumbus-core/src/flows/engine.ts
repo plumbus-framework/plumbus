@@ -846,8 +846,9 @@ export function createFlowEngine(config: FlowEngineConfig) {
         // capability inside the inner flow would then reject with "Tenant
         // context required". Rebind `start` to use the current flowAuth so
         // nested flows inherit the calling flow's identity and tenant.
-        start: (flowName: string, input: unknown) =>
+        start: (flowName, input, opts) =>
           start(flowName, input, flowAuth, {
+            executionId: opts?.executionId,
             correlationId: row.correlationId ?? undefined,
             triggerEventId: executionId,
           }),
@@ -1054,7 +1055,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
           status: FlowStatus.Waiting,
           state: nextState,
           stepHistory: history,
-          currentStep: nextStep,
+          currentStep: nextStep ?? null,
           retryCount: 0,
           waitingForEvent: null,
           waitKind: 'delay',
@@ -1230,7 +1231,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
       .update(flowExecutionsTable)
       .set({
         status: FlowStatus.Created,
-        currentStep: nextStep,
+        currentStep: nextStep ?? null,
         retryCount: row.waitKind === 'retry' ? row.retryCount : 0,
         state: signal !== undefined ? signal : row.state,
         waitingForEvent: null,

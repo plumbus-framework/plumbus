@@ -33,7 +33,7 @@ import { resolveRuntimeQueues } from '../../runtime/queue-factory.js';
 import { startWorkerPool } from '../../runtime/start-worker-pool.js';
 import { createPlumbusMetrics } from '../../observability/metrics.js';
 import type { WorkerPool } from '../../worker/bootstrap.js';
-import { logHookError } from '../../errors/hook-log.js';
+import { registerProcessLifecycle } from '../process-lifecycle.js';
 import { info, error as logError } from '../utils.js';
 
 export interface StartOptions {
@@ -117,6 +117,7 @@ export async function startProductionServer(
   const workerNeeded = needsWorkerPool(resources) && shouldStartWorkerPool(runtimeRole);
   const jobQueueNeeded = shouldStartApiServer(runtimeRole) && needsJobQueuePublish(resources);
   const metrics = workerNeeded ? createPlumbusMetrics() : undefined;
+  const idempotencyStore = resolveIdempotencyStoreExtension(extensions.idempotencyStore, db);
 
   let server: PlumbusServer | undefined;
   if (shouldStartApiServer(runtimeRole)) {
@@ -140,7 +141,7 @@ export async function startProductionServer(
       decisions: extensions.decisions,
       enableStrictStructuredOutputs: extensions.enableStrictStructuredOutputs,
       authenticationRuntime: extensions.authenticationRuntime,
-      idempotencyStore: resolveIdempotencyStoreExtension(extensions.idempotencyStore, db),
+      idempotencyStore,
       aiSpendLimiter: resolveAISpendLimiterExtension(extensions.aiSpendLimiter, db),
       jobQueue: jobQueueNeeded ? queues.jobs : undefined,
       checkQueueReadiness: queues.isDurable ? queues.pingRedis : undefined,
@@ -151,7 +152,6 @@ export async function startProductionServer(
     });
   }
 
-  let shuttingDown = false;
   let workerPool: WorkerPool | undefined;
 
   if (workerNeeded) {
@@ -165,79 +165,31 @@ export async function startProductionServer(
       flows,
       consumers,
       promptRegistry,
-      extensions,
+      extensions: { ...extensions, idempotencyStore },
       metrics,
     });
     info('Worker pool started');
   }
 
-  const shutdown = async () => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    info('Graceful shutdown initiated...');
-    // In-flight work can hang indefinitely (e.g. a wedged provider socket
-    // inside a flow step keeps workerPool.stop() waiting forever). Never let
-    // that turn a termination signal into a headless zombie worker that
-    // keeps polling the shared DB: force-exit after a hard deadline.
-    const deadline = setTimeout(() => {
-      logError('Graceful shutdown timed out after 10s — forcing exit');
-      process.exit(1);
-    }, 10_000);
-    deadline.unref();
-    if (workerPool) {
-      await workerPool.stop();
-      info('Worker pool stopped');
-    }
-    if (server) {
-      await server.stop();
-    }
-    await queues.close();
-    await closeDatabaseConnection(dbConnection);
-    clearTimeout(deadline);
-    info('Server stopped');
-  };
-
-  const onSignal = () => {
-    if (shuttingDown) {
-      logError('Second signal received during shutdown — forcing exit');
-      process.exit(130);
-    }
-    void shutdown();
-  };
-  process.on('SIGINT', onSignal);
-  process.on('SIGTERM', onSignal);
-
-  if (extensions.onProcessError) {
-    const errorHook = extensions.onProcessError;
-    process.on('uncaughtException', (err) => {
-      logError(`Uncaught exception: ${err.message}`);
-      Promise.resolve(
-        errorHook({
-          source: 'uncaughtException',
-          message: err.message,
-          stack: err.stack,
-        }),
-      ).catch((hookErr) => {
-        logHookError('onProcessError', hookErr);
-      });
-    });
-    process.on('unhandledRejection', (reason) => {
-      const message =
-        reason instanceof Error ? reason.message : String(reason ?? 'Unknown rejection');
-      const stack = reason instanceof Error ? reason.stack : undefined;
-      logError(`Unhandled rejection: ${message}`);
-      Promise.resolve(
-        errorHook({
-          source: 'unhandledRejection',
-          message,
-          stack,
-        }),
-      ).catch((hookErr) => {
-        logHookError('onProcessError', hookErr);
-      });
-    });
-    info('Process-level error handlers registered');
-  }
+  const shutdown = registerProcessLifecycle({
+    onProcessError: extensions.onProcessError,
+    worker: workerPool && {
+      shutdownTimeoutMs: config.queue.shutdownTimeoutMs,
+      durable: queues.isDurable,
+    },
+    stop: async () => {
+      if (workerPool) {
+        await workerPool.stop();
+        info('Worker pool stopped');
+      }
+      if (server) {
+        await server.stop();
+      }
+      await queues.close();
+      await closeDatabaseConnection(dbConnection);
+      info('Server stopped');
+    },
+  });
 
   if (server) {
     const address = await server.start();

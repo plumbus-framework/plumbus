@@ -29,7 +29,7 @@ import {
 import { evaluateFlowCondition } from '../flows/evaluate-condition.js';
 import type { StepExecutorDeps } from '../flows/step-executor.js';
 import type { ServerConfig } from '../server/bootstrap.js';
-import { wrapAIServiceWithDynamicOverrides } from '../server/bootstrap.js';
+import { sharedProviderBudget, wrapAIServiceWithDynamicOverrides } from '../server/bootstrap.js';
 import type { PlumbusConfig } from '../types/config.js';
 import type { AIService, AICostContext } from '../types/context.js';
 import type { WorkerPoolConfig } from '../worker/bootstrap.js';
@@ -97,13 +97,9 @@ export function shouldStartApiServer(role: RuntimeRole): boolean {
  * should run (when role allows).
  */
 export function needsWorkerPool(resources: DiscoveredResources): boolean {
-  if (resources.events.length > 0) {
+  // Manual starts also persist an execution for the worker to advance.
+  if (resources.events.length > 0 || resources.flows.length > 0) {
     return true;
-  }
-  for (const flow of resources.flows) {
-    if (flow.trigger?.event || flow.schedule) {
-      return true;
-    }
   }
   for (const cap of resources.capabilities) {
     if (cap.kind === CapabilityKind.EventHandler || cap.kind === CapabilityKind.Job) {
@@ -192,8 +188,7 @@ export function buildWorkerAiService(options: BuildWorkerAiServiceOptions): AISe
       providerAdapters[name] = createProviderAdapter(name, provCfg);
     }
     const costTracker = createCostTracker({
-      maxTokensPerRequest: Object.values(config.aiProviders.providers)[0]?.maxTokensPerRequest,
-      dailyCostLimit: Object.values(config.aiProviders.providers)[0]?.dailyCostLimit,
+      ...sharedProviderBudget(config.aiProviders),
       ...decisions?.budget,
     });
     const workerAiServiceConfig: AIServiceConfig = {
@@ -201,6 +196,7 @@ export function buildWorkerAiService(options: BuildWorkerAiServiceOptions): AISe
       decisions,
       defaultProvider: config.aiProviders.defaultProvider,
       defaultModel: config.aiProviders.defaultModel,
+      promptOverrides: config.aiProviders.promptOverrides,
       costTracker,
       spendLimiter,
       promptRegistry,
@@ -234,7 +230,10 @@ export function buildWorkerAiService(options: BuildWorkerAiServiceOptions): AISe
     return createAIService(
       singleProviderConfig(adapter, {
         decisions,
-        security: decisions ? buildAISecurityConfig(classifiedEntities, {}) : undefined,
+        security: buildAISecurityConfig(
+          classifiedEntities,
+          config.ai.security ?? (decisions ? {} : undefined),
+        ),
         costTracker,
         spendLimiter,
         promptRegistry,

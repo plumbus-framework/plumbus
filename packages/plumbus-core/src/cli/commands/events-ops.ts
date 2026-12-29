@@ -5,21 +5,42 @@ import type { Command } from 'commander';
 import { and, desc, eq, gte, sql } from 'drizzle-orm';
 import { loadAppConfig } from '../../config/index.js';
 import { closeDatabaseConnection, resolveDatabaseConnection } from '../../data/connection.js';
+import { DataValidationError } from '../../errors/index.js';
 import { deadLetterTable, idempotencyTable, outboxTable } from '../../events/outbox.js';
 import { TrustedReplayActor } from '../../types/event.js';
-import { resolveRuntimeQueues } from '../../runtime/queue-factory.js';
+import { resolveRuntimeQueues, type RuntimeQueues } from '../../runtime/index.js';
+import type { PlumbusConfig } from '../../types/index.js';
 import { info, error as logError } from '../utils.js';
 
-async function withDb<T>(
-  fn: (db: Awaited<ReturnType<typeof resolveDatabaseConnection>>['db']) => Promise<T>,
-): Promise<T> {
+type Db = Awaited<ReturnType<typeof resolveDatabaseConnection>>['db'];
+
+async function withDb<T>(fn: (db: Db, config: PlumbusConfig) => Promise<T>): Promise<T> {
   const config = await loadAppConfig();
   const connection = await resolveDatabaseConnection(config.database, {});
   try {
-    return await fn(connection.db);
+    return await fn(connection.db, config);
   } finally {
     await closeDatabaseConnection(connection);
   }
+}
+
+async function withEventPublisher(
+  fn: (db: Db, events: RuntimeQueues['events']) => Promise<void>,
+): Promise<void> {
+  await withDb(async (db, config) => {
+    const queues = await resolveRuntimeQueues(config);
+    try {
+      // The CLI's own memory queue has no subscribers. Check before clearing idempotency.
+      if (!queues.isDurable) {
+        throw new DataValidationError(
+          'Event retry and replay require a durable queue. Configure Redis with the same queue prefix as the worker.',
+        );
+      }
+      await fn(db, queues.events);
+    } finally {
+      await queues.close();
+    }
+  });
 }
 
 export async function getEventsStatus(): Promise<Record<string, unknown>> {
@@ -109,7 +130,7 @@ export function registerEventsOpsCommands(eventsCmd: Command): void {
     .description('Re-publish a dead-letter event to the events queue')
     .action(async (id: string) => {
       try {
-        await withDb(async (db) => {
+        await withEventPublisher(async (db, events) => {
           const rows = await db
             .select()
             .from(deadLetterTable)
@@ -119,10 +140,8 @@ export function registerEventsOpsCommands(eventsCmd: Command): void {
           if (!row) {
             throw new Error(`Dead-letter row "${id}" not found`);
           }
-          const config = await loadAppConfig();
-          const queues = await resolveRuntimeQueues(config);
           const dlqMeta = row.metadata as { tenantId?: string | null } | null;
-          await queues.events.publish({
+          await events.publish({
             id: row.eventId,
             eventType: row.eventType,
             version: '1',
@@ -133,7 +152,6 @@ export function registerEventsOpsCommands(eventsCmd: Command): void {
             payload: row.payload as Record<string, unknown>,
             metadata: dlqMeta?.tenantId != null ? { tenantId: dlqMeta.tenantId } : undefined,
           });
-          await queues.close();
         });
         info(`Re-published dead-letter ${id} to events queue`);
       } catch (err) {
@@ -149,9 +167,7 @@ export function registerEventsOpsCommands(eventsCmd: Command): void {
     .option('--from <date>', 'Bulk replay dispatched events from ISO date')
     .action(async (eventId: string, opts: { consumer?: string; from?: string }) => {
       try {
-        await withDb(async (db) => {
-          const config = await loadAppConfig();
-          const queues = await resolveRuntimeQueues(config);
+        await withEventPublisher(async (db, events) => {
           if (opts.from) {
             const rows = await db
               .select()
@@ -174,7 +190,7 @@ export function registerEventsOpsCommands(eventsCmd: Command): void {
                     ),
                   );
               }
-              await queues.events.publish({
+              await events.publish({
                 id: row.id,
                 eventType: row.eventType,
                 version: row.version,
@@ -206,7 +222,7 @@ export function registerEventsOpsCommands(eventsCmd: Command): void {
                   ),
                 );
             }
-            await queues.events.publish({
+            await events.publish({
               id: row.id,
               eventType: row.eventType,
               version: row.version,
@@ -218,7 +234,6 @@ export function registerEventsOpsCommands(eventsCmd: Command): void {
             });
             info(`Replayed outbox event ${eventId}`);
           }
-          await queues.close();
         });
       } catch (err) {
         logError(err instanceof Error ? err.message : String(err));

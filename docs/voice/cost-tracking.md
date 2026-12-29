@@ -29,6 +29,22 @@ Use stable `costContext.operationName` values (not turn UUIDs):
 
 App-owned LLM adjuncts (for example `interview.classify_tone`) should pass the same `costContext` shape into `ctx.ai.generateWithUsage` or call `ctx.ai.recordProviderCost(entry, costContext)` directly.
 
+## Per-turn usage
+
+Use a separate STT and TTS provider instance for each session. The runtime
+reads STT usage after finalization, before the brain runs, and TTS usage after
+synthesis. The shipped cloud adapters report lifetime totals. The runtime
+tracks each provider instance, model, operation and unit separately and
+records only the increase since the preceding reading. An unchanged counter
+adds no row. A lower value starts a new counter. Direct speech advances the
+same counters so a replay, repair or backchannel is not charged again as
+part of the next reply.
+
+Custom adapters return increments by default. Set `capabilities.usageMode`
+to `'cumulative'` for lifetime counters, or explicitly to `'incremental'`
+when replacing a shipped adapter with one that drains usage on each read.
+Keep the counters independent across concurrent sessions.
+
 ## Model pricing keys
 
 Provider `usage()` may report vendor model IDs (`stt-rt-v5`, `dd-etts-3.2`). `recordProviderUsage()` maps them to ledger pricing keys via `resolveSttCostModelKey` / `resolveTtsCostModelKey` (for example `soniox-stt`, `deepdub-phantom-x`) so `calculateVoiceCost` returns non-null USD. Cloud/vendor add-on packages own their descriptor, static models, and pricing constants (`LIVEKIT_VOICE_PRICING`, `SONIOX_VOICE_PRICING`, …) and attach them on `*_REGISTRATION.pricing`. `createProviderRegistry()` registers those rows into `lookupVoicePricing` automatically — install + register is enough; no separate pricing bootstrap. Built-in providers keep pricing in `@plumbus/voice`. `recordVoiceCost` also accepts an optional `cost` override (LiveKit transport uses this).
@@ -109,7 +125,12 @@ ctx.ai.checkProviderCostBudget({
 });
 ```
 
-Use this to block runaway STT/TTS spend against the shared daily cap without waiting for post-hoc ledger rollups.
+The runtime uses the providers' `knownModels` to resolve pricing keys, including
+the default model when none is pinned. Client `tts.speak` replay also checks
+the shared budget before interrupting an active turn or sending text to TTS.
+The estimate covers only the trimmed replay text. A denial emits
+`voice.session_budget_exceeded` and skips synthesis and cost recording.
+Estimates depend on registered pricing and do not reserve funds.
 
 ## `cost: null`
 

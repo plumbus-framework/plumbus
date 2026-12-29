@@ -80,6 +80,25 @@ describe('buildNormalizedPending', () => {
     expect(built.pending.input).not.toEqual(raw);
   });
 
+  it.each([
+    ['scales a number twice', z.number().transform((amount) => amount * 100), 5],
+    ['changes the field type', z.string().transform(Number), '5'],
+    ['loses data in JSON', z.number().transform(() => Number.NaN), 5],
+  ] as const)('rejects a proposal whose normalized input %s', (_name, amount, value) => {
+    const ctx = ctxWithCap({ ...shipCap, input: z.object({ amount }) });
+    const built = buildNormalizedPending({
+      ctx,
+      sessionId: 's1',
+      expectedSessionRevision: 0,
+      capabilityName: 'orders.ship',
+      rawInput: { amount: value },
+      confirmationMessage: 'Ship?',
+      ttlMs: 60_000,
+      resumePayload: minimalResume(),
+    });
+    expect(built).toEqual({ ok: false, code: 'chat.tool_arguments_invalid' });
+  });
+
   it('returns chat.tool_arguments_invalid on parse failure with no pending built', () => {
     const ctx = ctxWithCap(shipCap);
     const built = buildNormalizedPending({

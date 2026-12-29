@@ -78,7 +78,7 @@ export const configOverridesSchema = z
       .partial()
       .strict(),
     execution: z.object({ transactionalOutbox: z.boolean() }).partial().strict(),
-    ai,
+    ai: ai.extend({ security: z.record(z.unknown()).optional() }),
     aiProviders: z
       .object({
         defaultProvider: text,
