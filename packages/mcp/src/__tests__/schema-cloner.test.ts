@@ -722,8 +722,8 @@ describe('schema cloner: Round 6 isolation, cycles, toJSON nesting, and built-in
     const clonedMs = fieldDefault(
       cloneToolDefinition(makeDefinition({ msMap, msSet, visible: { x: msShared }, deep40 })),
     ) as { visible: { x: { n: number } } };
-    expect(msCounter).toBe(2);
-    expect(clonedMs.visible.x).toEqual({ n: 2 });
+    expect(msCounter).toBe(3);
+    expect(clonedMs.visible.x).toEqual({ n: 3 });
 
     // 6. Wide array of 4,097 siblings each with a nested toJSON hook succeeds, while a single
     //    hook exceeding the budget across a depth-32 restart throws RangeError.
@@ -925,5 +925,129 @@ describe('schema cloner: Round 6 isolation, cycles, toJSON nesting, and built-in
       cloneToolDefinition(makeDefinition({ o: new HolderNoRestart() })),
     ) as { o: { visible: unknown } };
     expect(clonedNoRestart.o.visible).toBe('ok');
+
+    // (f) R13 regressions:
+    // - Sibling visible properties after a cyclic class instance do NOT inherit `reuse`
+    let sibCycleCalls = 0;
+    class SibCycleHolder {
+      c = {
+        toJSON() {
+          sibCycleCalls += 1;
+          return sibCycleCalls === 1 ? { c: this } : 'done';
+        },
+      };
+    }
+    const sibAware = {
+      secret: 'RAW',
+      toJSON(k: string) {
+        return k === 'a' ? this : 'ok';
+      },
+    };
+    const clonedSib = fieldDefault(
+      cloneToolDefinition(
+        makeDefinition({ o: new SibCycleHolder(), a: sibAware, b: sibAware, deep40 }),
+      ),
+    ) as { b: unknown };
+    expect(clonedSib.b).toBe('ok');
+
+    // - Repeated independent Maps stay distinct after a cyclic Holder
+    const clonedDistinctMaps = fieldDefault(
+      cloneToolDefinition(
+        makeDefinition({
+          o: new SibCycleHolder(),
+          m1: repeatedMap,
+          m2: repeatedMap,
+          deep40,
+        }),
+      ),
+    ) as { m1: Map<string, Set<unknown>>; m2: Map<string, Set<unknown>> };
+    expect(clonedDistinctMaps.m1).not.toBe(clonedDistinctMaps.m2);
+    expect(clonedDistinctMaps.m1.get('back')?.has(clonedDistinctMaps.m1)).toBe(true);
+    expect(clonedDistinctMaps.m2.get('back')?.has(clonedDistinctMaps.m2)).toBe(true);
+
+    // - Nested hidden containers preserve inner cycles AND shared hidden DAG stays O(N)
+    const innerMap = new Map<unknown, unknown>();
+    innerMap.set('back', new Set([innerMap]));
+    const outerMap = new Map<unknown, unknown>([['inner', innerMap]]);
+    const clonedNestedMap = fieldDefault(
+      cloneToolDefinition(makeDefinition({ outer: outerMap, deep40 })),
+    ) as { outer: Map<string, Map<string, Set<unknown>>> };
+    const clonedInner = clonedNestedMap.outer.get('inner');
+    expect(clonedInner?.get('back')?.has(clonedInner)).toBe(true);
+
+    let dagHiddenReads = 0;
+    let hiddenDag: unknown = {
+      get value() {
+        dagHiddenReads += 1;
+        return 1;
+      },
+    };
+    for (let i = 0; i < 12; i++) {
+      hiddenDag = new Map<unknown, unknown>([
+        ['l', new Set([hiddenDag])],
+        ['r', new Set([hiddenDag])],
+      ]);
+    }
+    cloneToolDefinition(makeDefinition(hiddenDag));
+    expect(dagHiddenReads).toBe(1);
+
+    // - Nested one-shot visible hook inside a cyclic hook runs once and does not leak raw fields
+    let nestedOnceCalls = 0;
+    const nestedOnce = {
+      secret: 'RAW',
+      toJSON() {
+        nestedOnceCalls += 1;
+        if (nestedOnceCalls > 1) throw new Error('twice');
+        return 'ok';
+      },
+    };
+    class NestedOnceHolder {
+      c = {
+        toJSON() {
+          return { c: this, once: nestedOnce };
+        },
+      };
+      second = nestedOnce;
+    }
+    const clonedNestedOnce = fieldDefault(
+      cloneToolDefinition(makeDefinition({ o: new NestedOnceHolder(), deep40 })),
+    ) as { o: { second: unknown } };
+    expect(nestedOnceCalls).toBe(1);
+    expect(clonedNestedOnce.o.second).toBe('ok');
+
+    // - Multiple ancestor-referencing hidden hooks ALL rebind to the final Map clone
+    const multiHookMap = new Map<unknown, unknown>();
+    for (const k of ['a', 'b']) {
+      multiHookMap.set(k, {
+        toJSON() {
+          return { self: multiHookMap };
+        },
+      });
+    }
+    const clonedMultiHook = fieldDefault(
+      cloneToolDefinition(makeDefinition({ m: multiHookMap, deep40 })),
+    ) as { m: Map<string, { self: unknown }> };
+    expect(clonedMultiHook.m.get('a')?.self).toBe(clonedMultiHook.m);
+    expect(clonedMultiHook.m.get('b')?.self).toBe(clonedMultiHook.m);
+
+    // - Failed hidden object is rolled back even when referenced through a child entry
+    const failChild: Record<string, unknown> = {};
+    const failParent = {
+      a: 1,
+      child: failChild,
+      get fail() {
+        throw new Error('fail');
+      },
+    };
+    failChild.parent = failParent;
+    const rollbackMap = new Map<unknown, unknown>([
+      ['a', failParent],
+      ['b', failParent],
+      ['c', failChild],
+    ]);
+    const clonedRollback = fieldDefault(
+      cloneToolDefinition(makeDefinition({ m: rollbackMap, deep40 })),
+    ) as { m: Map<string, unknown> };
+    expect(clonedRollback.m.size).toBe(0);
   });
 });

@@ -245,11 +245,9 @@ export function validateMcpRegistryForServer(
   return idempotentTools;
 }
 
-const MAX_FAST_CLONE_DEPTH = 32;
 const MAX_CLONE_DEPTH = 512;
 const MAX_NESTED_TO_JSON_EXPANSIONS = 4096;
 const NO_TO_JSON_RESULT = Symbol('noToJsonResult');
-const RESTART_WITH_STATE = Symbol('restartWithState');
 const TO_JSON_LIMIT_EXCEEDED = Symbol('toJsonLimitExceeded');
 const TYPED_ARRAY_PROTOTYPE = Object.getPrototypeOf(Uint8Array.prototype) as object;
 const TYPED_ARRAY_TO_STRING_TAG = Object.getOwnPropertyDescriptor(
@@ -287,17 +285,8 @@ const TYPED_ARRAY_CTORS_BY_TAG: Record<
   BigUint64Array,
 };
 
-type FastPassToJsonOutcome =
-  | { kind: 'materialized'; value: unknown; triggeredReuse?: boolean }
-  | { kind: 'resolved'; value: unknown }
-  | { kind: 'none'; triggeredReuse?: boolean };
-
 interface ToJsonContext {
   readonly resolving: Map<object, Set<string>>;
-  readonly fastPassResults: Map<object, Map<string, FastPassToJsonOutcome[]>>;
-  readonly fastPassLog: FastPassToJsonOutcome[][];
-  readonly hiddenOutcomes: Map<object, Map<string, FastPassToJsonOutcome>>;
-  replaying: boolean;
   nestedDepth: number;
   nestedExpansions: number;
 }
@@ -305,50 +294,67 @@ interface ToJsonContext {
 function createToJsonContext(): ToJsonContext {
   return {
     resolving: new Map(),
-    fastPassResults: new Map(),
-    fastPassLog: [],
-    hiddenOutcomes: new Map(),
-    replaying: false,
     nestedDepth: 0,
     nestedExpansions: 0,
   };
 }
 
 /**
- * Cycle and memo state for one clone. `active` holds only the objects currently being cloned
- * (ancestors), so a repeated but non-cyclic reference is cloned again, with its own key, exactly
- * as `JSON.stringify` visits it. `clones` is consulted for finished objects only when `reuse` is
- * set: after a real cycle (which `JSON.stringify` rejects anyway) or inside content JSON never
- * reads (`Map`/`Set` entries), where re-cloning could grow exponentially.
+ * Cycle and memo state for a single-pass clone. `active` holds only the objects currently being
+ * cloned (ancestors), so repeated non-cyclic visible references are cloned independently with
+ * their own key, matching `JSON.stringify`. `clones` is consulted for finished objects only when
+ * `reuse` is set: after a real cycle (scoped to the enclosing non-plain container) or inside
+ * content JSON never reads (`Map`/`Set` entries, `Error.cause`, `RegExp.lastIndex`), where
+ * re-cloning could grow exponentially.
  */
 interface CloneState {
   readonly clones: WeakMap<object, unknown>;
   readonly ancestorClones?: WeakMap<object, unknown>;
   readonly active: Set<object>;
+  readonly entryAdded?: object[];
   reuse: boolean;
+  nonPlainDepth: number;
   hidden?: boolean;
-  referencedAncestor?: boolean;
 }
 
 function createCloneState(): CloneState {
-  return { clones: new WeakMap(), active: new Set(), reuse: false };
+  return { clones: new WeakMap(), active: new Set(), reuse: false, nonPlainDepth: 0 };
 }
 
 /**
  * State for content `JSON.stringify` never visits (`Map`/`Set` entries, `Error.cause`,
- * `RegExp.lastIndex`). Uses its own `clones` map so hidden clones never leak into or
- * short-circuit visible serialization or repeated container clones, while keeping a
- * read-only fallback to `ancestorClones` + shared `active` so hidden references back
- * to visible ancestors keep their cloned identity.
+ * `RegExp.lastIndex`). Reuses the same hidden state across nested hidden containers so nested
+ * cycles and shared hidden DAGs stay O(N), while isolating hidden clones from visible siblings
+ * and repeated top-level containers. `ancestorClones` preserves references back to visible
+ * ancestors, and `entryAdded` lets failing hidden entries roll back partial clones cleanly.
  */
 function hiddenContentState(state: CloneState): CloneState {
+  if (state.hidden) return state;
   return {
     clones: new WeakMap(),
-    ancestorClones: state.ancestorClones ?? state.clones,
+    ancestorClones: state.clones,
     active: state.active,
+    entryAdded: [],
     reuse: true,
+    nonPlainDepth: state.nonPlainDepth,
     hidden: true,
   };
+}
+
+function recordClone(state: CloneState, source: object, cloned: unknown): void {
+  if (state.entryAdded !== undefined && !state.clones.has(source)) {
+    state.entryAdded.push(source);
+  }
+  state.clones.set(source, cloned);
+}
+
+function rollbackHiddenEntry(state: CloneState, mark: number): void {
+  const added = state.entryAdded;
+  if (!added) return;
+  while (added.length > mark) {
+    const key = added.pop();
+    if (key !== undefined) state.clones.delete(key);
+  }
 }
 
 /**
@@ -401,85 +407,27 @@ function hasCallableToJson(value: object): boolean {
 function tryInvokeToJson(
   value: object,
   depth: number,
-  state: CloneState | undefined,
+  state: CloneState,
   toJsonCtx: ToJsonContext,
   key: string,
 ): unknown {
-  const isHidden = state?.hidden === true;
-  // Check memoized hidden outcomes (for Map/Set/Error.cause/RegExp.lastIndex) or
-  // depth-32 restart replay FIRST (before cycle/expansion checks) so completed
-  // outcomes are always replayed without invoking hooks twice or hitting caps.
-  let cachedOutcome: FastPassToJsonOutcome | undefined;
-  if (isHidden) {
-    cachedOutcome = toJsonCtx.hiddenOutcomes.get(value)?.get(key);
-  } else if (toJsonCtx.replaying) {
-    const queue = toJsonCtx.fastPassResults.get(value)?.get(key);
-    if (queue !== undefined && queue.length > 0) {
-      cachedOutcome = queue.shift();
-    }
-  }
-  if (cachedOutcome !== undefined) {
-    if (cachedOutcome.kind === 'none') {
-      if (cachedOutcome.triggeredReuse && state !== undefined) state.reuse = true;
-      return NO_TO_JSON_RESULT;
-    }
-    if (cachedOutcome.kind === 'materialized') {
-      if (cachedOutcome.triggeredReuse && state !== undefined) state.reuse = true;
-      if (state?.reuse && cachedOutcome.value !== undefined) {
-        state.clones.set(value, cachedOutcome.value);
-      }
-      return cachedOutcome.value;
-    }
-  }
-
   const activeKeys = toJsonCtx.resolving.get(value);
   if (activeKeys?.has(key)) {
-    // True key-cycle: enable reuse so factorial self-references collapse immediately.
-    if (state !== undefined) state.reuse = true;
+    // Inside a non-plain container, collapse repeated key-cycles via scoped reuse;
+    // for standalone plain branching explosions, let the expansion cap throw RangeError.
+    if (state.nonPlainDepth > 0) state.reuse = true;
     return NO_TO_JSON_RESULT;
   }
 
   // Only bound nested toJSON expansion (toJSON calls triggered inside another toJSON),
   // so wide flat arrays of thousands of ordinary objects with toJSON never hit a cap.
   // Never fall back to raw own properties when the limit trips — fail explicitly.
-  if (cachedOutcome === undefined && toJsonCtx.nestedDepth > 0) {
+  if (toJsonCtx.nestedDepth > 0) {
     toJsonCtx.nestedExpansions += 1;
     if (toJsonCtx.nestedExpansions > MAX_NESTED_TO_JSON_EXPANSIONS) {
       throw TO_JSON_LIMIT_EXCEEDED;
     }
   }
-
-  const recordOutcome = (outcome: FastPassToJsonOutcome): void => {
-    if (isHidden) {
-      let byKey = toJsonCtx.hiddenOutcomes.get(value);
-      if (byKey === undefined) {
-        byKey = new Map();
-        toJsonCtx.hiddenOutcomes.set(value, byKey);
-      }
-      byKey.set(key, outcome);
-      return;
-    }
-    if (toJsonCtx.replaying) return;
-    let byKey = toJsonCtx.fastPassResults.get(value);
-    if (byKey === undefined) {
-      byKey = new Map();
-      toJsonCtx.fastPassResults.set(value, byKey);
-    }
-    let queue = byKey.get(key);
-    if (queue === undefined) {
-      queue = [];
-      byKey.set(key, queue);
-    }
-    queue.push(outcome);
-    toJsonCtx.fastPassLog.push(queue);
-  };
-
-  const discardNestedFastPassSince = (mark: number): void => {
-    if (toJsonCtx.replaying || isHidden) return;
-    while (toJsonCtx.fastPassLog.length > mark) {
-      toJsonCtx.fastPassLog.pop()?.pop();
-    }
-  };
 
   let keySet = toJsonCtx.resolving.get(value);
   if (keySet === undefined) {
@@ -487,92 +435,37 @@ function tryInvokeToJson(
     toJsonCtx.resolving.set(value, keySet);
   }
   keySet.add(key);
-  const logMark = toJsonCtx.fastPassLog.length;
-  const reuseBefore = state?.reuse === true;
-  const ancestorRefBefore = state?.referencedAncestor === true;
   toJsonCtx.nestedDepth += 1;
   try {
     let resolved: unknown;
-    if (cachedOutcome !== undefined) {
-      resolved = cachedOutcome.value;
-    } else {
-      try {
-        resolved = (value as { toJSON: (key: string) => unknown }).toJSON(key);
-      } catch (err) {
-        if (err === RESTART_WITH_STATE || err === TO_JSON_LIMIT_EXCEEDED) throw err;
-        recordOutcome({
-          kind: 'none',
-          ...(!reuseBefore && state?.reuse === true ? { triggeredReuse: true } : {}),
-        });
-        return NO_TO_JSON_RESULT;
-      }
+    try {
+      resolved = (value as { toJSON: (key: string) => unknown }).toJSON(key);
+    } catch (err) {
+      if (err === TO_JSON_LIMIT_EXCEEDED) throw err;
+      return NO_TO_JSON_RESULT;
     }
     if (resolved === value) {
       if (toJsonCtx.nestedDepth === 1) toJsonCtx.nestedExpansions = 0;
-      recordOutcome({
-        kind: 'none',
-        ...(!reuseBefore && state?.reuse === true ? { triggeredReuse: true } : {}),
-      });
       return NO_TO_JSON_RESULT;
     }
     if (typeof resolved === 'function' || typeof resolved === 'symbol') {
       if (toJsonCtx.nestedDepth === 1) toJsonCtx.nestedExpansions = 0;
-      recordOutcome({
-        kind: 'materialized',
-        value: undefined,
-        ...(!reuseBefore && state?.reuse === true ? { triggeredReuse: true } : {}),
-      });
+      if (state.reuse) recordClone(state, value, undefined);
       return undefined;
     }
-    let materialized: unknown;
-    try {
-      materialized = cloneSchemaValue(resolved, depth + 1, state, toJsonCtx, true, key);
-    } catch (err) {
-      if (err === RESTART_WITH_STATE) {
-        // This hook was an ancestor of the depth-32 restart trigger: preserve its raw
-        // return value so restart clones it with CloneState without re-invoking toJSON().
-        recordOutcome({ kind: 'resolved', value: resolved });
-      }
-      throw err;
-    }
-    // Reset the nested expansion budget whenever a top-level hook completes so wide
-    // arrays of sibling hooks with nested children never accumulate across siblings,
-    // while keeping the budget intact across a depth-32 restart inside a single hook.
+    const materialized = cloneSchemaValue(resolved, depth + 1, state, toJsonCtx, true, key);
     if (toJsonCtx.nestedDepth === 1) {
       toJsonCtx.nestedExpansions = 0;
     }
-    // Materializing an outer hook means restart will replay it directly without
-    // descending into its subtree, so discard any nested fast-pass outcomes recorded
-    // inside this subtree to prevent stale entries from mis-replaying on later siblings.
-    discardNestedFastPassSince(logMark);
-    const triggeredReuse = !reuseBefore && state?.reuse === true;
-    const touchedAncestor = !ancestorRefBefore && state?.referencedAncestor === true;
-    if (isHidden && touchedAncestor) {
-      // Hidden hook returned a reference back to an active visible ancestor (e.g. `{ self: m }`):
-      // store the raw resolved value so a depth-32 restart rebinds it to pass 2's ancestor clone
-      // without invoking `toJSON()` a second time.
-      recordOutcome({ kind: 'resolved', value: resolved });
-    } else {
-      recordOutcome({
-        kind: 'materialized',
-        value: materialized,
-        ...(triggeredReuse ? { triggeredReuse: true } : {}),
-      });
-    }
-    if (state?.reuse && materialized !== undefined) {
-      state.clones.set(value, materialized);
+    if (state.reuse) {
+      recordClone(state, value, materialized);
     }
     return materialized;
   } catch (err) {
-    if (err === RESTART_WITH_STATE || err === TO_JSON_LIMIT_EXCEEDED) throw err;
+    if (err === TO_JSON_LIMIT_EXCEEDED) throw err;
     if (toJsonCtx.nestedDepth === 1) {
       toJsonCtx.nestedExpansions = 0;
     }
-    discardNestedFastPassSince(logMark);
-    recordOutcome({
-      kind: 'none',
-      ...(!reuseBefore && state?.reuse === true ? { triggeredReuse: true } : {}),
-    });
     return NO_TO_JSON_RESULT;
   } finally {
     toJsonCtx.nestedDepth -= 1;
@@ -585,7 +478,7 @@ function copyOwnEnumerableProperties(
   source: object,
   target: object,
   depth: number,
-  state: CloneState | undefined,
+  state: CloneState,
   toJsonCtx: ToJsonContext,
   skipIndexLength?: number,
 ): void {
@@ -623,11 +516,11 @@ function copyOwnEnumerableProperties(
 function clonePlainObjectProperties(
   value: object,
   depth: number,
-  state: CloneState | undefined,
+  state: CloneState,
   toJsonCtx: ToJsonContext,
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {};
-  if (state !== undefined) state.clones.set(value, out);
+  recordClone(state, value, out);
   copyOwnEnumerableProperties(value, out, depth, state, toJsonCtx);
   return out;
 }
@@ -635,12 +528,12 @@ function clonePlainObjectProperties(
 function cloneArray(
   value: readonly unknown[],
   depth: number,
-  state: CloneState | undefined,
+  state: CloneState,
   toJsonCtx: ToJsonContext,
 ): unknown[] {
   const len = value.length;
   const out = new Array<unknown>(len);
-  if (state !== undefined) state.clones.set(value, out);
+  recordClone(state, value, out);
   for (let i = 0; i < len; i++) {
     const el = value[i];
     if (el !== null && typeof el === 'object') {
@@ -669,7 +562,7 @@ function cloneBufferObject(
   } catch {
     copy = new ArrayBuffer(0);
   }
-  state.clones.set(value, copy);
+  recordClone(state, value, copy);
   copyOwnEnumerableProperties(value, copy, depth, state, toJsonCtx);
   return copy;
 }
@@ -720,7 +613,7 @@ function cloneBufferView(
     copy = new ArrayBuffer(0);
   }
   const cloned = createViewOverCopy(value, copy);
-  state.clones.set(value, cloned);
+  recordClone(state, value, cloned);
   const skipIndexLength = isDataView ? undefined : (Reflect.get(proto, 'length', value) as number);
   copyOwnEnumerableProperties(value, cloned, depth, state, toJsonCtx, skipIndexLength);
   return cloned;
@@ -754,23 +647,19 @@ function cloneError(
     if (typeof name === 'string') defineHidden(cloned, 'name', name);
     if (typeof stack === 'string') defineHidden(cloned, 'stack', stack);
   }
-  state.clones.set(value, cloned);
+  recordClone(state, value, cloned);
   const causeDesc = Object.getOwnPropertyDescriptor(value, 'cause');
   if (causeDesc !== undefined && !causeDesc.enumerable) {
     const rawCause = readInternal(() => (value as { cause?: unknown }).cause);
     let clonedCause: unknown;
     if (typeof rawCause !== 'function' && typeof rawCause !== 'symbol') {
+      const hidden = hiddenContentState(state);
+      const mark = hidden.entryAdded?.length ?? 0;
       try {
-        clonedCause = cloneSchemaValue(
-          rawCause,
-          depth + 1,
-          hiddenContentState(state),
-          toJsonCtx,
-          false,
-          'cause',
-        );
+        clonedCause = cloneSchemaValue(rawCause, depth + 1, hidden, toJsonCtx, false, 'cause');
       } catch (err) {
-        if (err === RESTART_WITH_STATE || err === TO_JSON_LIMIT_EXCEEDED) throw err;
+        if (err === TO_JSON_LIMIT_EXCEEDED) throw err;
+        rollbackHiddenEntry(hidden, mark);
         clonedCause = undefined;
       }
     }
@@ -802,21 +691,24 @@ function cloneRegExp(
       ),
   );
   if (cloned === undefined) return undefined;
-  state.clones.set(value, cloned);
+  recordClone(state, value, cloned);
   // `lastIndex` accepts any value, so an object there must be cloned and a function dropped.
   const lastIndex = readInternal(() => (value as { lastIndex?: unknown }).lastIndex);
   if (lastIndex !== undefined && typeof lastIndex !== 'function') {
+    const hidden = hiddenContentState(state);
+    const mark = hidden.entryAdded?.length ?? 0;
     try {
       cloned.lastIndex = cloneSchemaValue(
         lastIndex,
         depth + 1,
-        hiddenContentState(state),
+        hidden,
         toJsonCtx,
         false,
         'lastIndex',
       ) as number;
     } catch (err) {
-      if (err === RESTART_WITH_STATE || err === TO_JSON_LIMIT_EXCEEDED) throw err;
+      if (err === TO_JSON_LIMIT_EXCEEDED) throw err;
+      rollbackHiddenEntry(hidden, mark);
     }
   }
   copyOwnEnumerableProperties(value, cloned, depth, state, toJsonCtx);
@@ -833,17 +725,19 @@ function cloneMap(
   const entries = readInternal(() => Map.prototype.entries.call(value));
   if (entries === undefined) return undefined;
   const cloned = new Map<unknown, unknown>();
-  state.clones.set(value, cloned);
+  recordClone(state, value, cloned);
   const hidden = hiddenContentState(state);
   for (const [k, v] of entries) {
     if (typeof k === 'function' || typeof v === 'function') continue;
+    const mark = hidden.entryAdded?.length ?? 0;
     try {
       cloned.set(
         cloneSchemaValue(k, depth + 1, hidden, toJsonCtx),
         cloneSchemaValue(v, depth + 1, hidden, toJsonCtx),
       );
     } catch (err) {
-      if (err === RESTART_WITH_STATE || err === TO_JSON_LIMIT_EXCEEDED) throw err;
+      if (err === TO_JSON_LIMIT_EXCEEDED) throw err;
+      rollbackHiddenEntry(hidden, mark);
     }
   }
   copyOwnEnumerableProperties(value, cloned, depth, state, toJsonCtx);
@@ -860,14 +754,16 @@ function cloneSet(
   const items = readInternal(() => Set.prototype.values.call(value));
   if (items === undefined) return undefined;
   const cloned = new Set<unknown>();
-  state.clones.set(value, cloned);
+  recordClone(state, value, cloned);
   const hidden = hiddenContentState(state);
   for (const item of items) {
     if (typeof item === 'function') continue;
+    const mark = hidden.entryAdded?.length ?? 0;
     try {
       cloned.add(cloneSchemaValue(item, depth + 1, hidden, toJsonCtx));
     } catch (err) {
-      if (err === RESTART_WITH_STATE || err === TO_JSON_LIMIT_EXCEEDED) throw err;
+      if (err === TO_JSON_LIMIT_EXCEEDED) throw err;
+      rollbackHiddenEntry(hidden, mark);
     }
   }
   copyOwnEnumerableProperties(value, cloned, depth, state, toJsonCtx);
@@ -923,7 +819,7 @@ function cloneNonPlainObject(
   } else {
     cloned = cloneDateOrBoxed(value);
     if (cloned !== undefined) {
-      state.clones.set(value, cloned);
+      recordClone(state, value, cloned);
       const skipIndexLength = value instanceof String ? value.length : undefined;
       copyOwnEnumerableProperties(value, cloned, depth, state, toJsonCtx, skipIndexLength);
     }
@@ -932,100 +828,71 @@ function cloneNonPlainObject(
   return cloned ?? clonePlainObjectProperties(value, depth, state, toJsonCtx);
 }
 
-/**
- * Fast-path pure-JS JSON-safe deep cloner for JSON Schema trees inside
- * {@link McpToolDefinition}, with targeted handlers for exceptional non-plain objects.
- *
- * Plain objects and arrays are cloned directly in pure JS with zero cycle-tracking
- * allocation below `MAX_FAST_CLONE_DEPTH`. Callable `toJSON(key)` hooks on both plain
- * objects and class instances are evaluated for every non-cyclic occurrence with the exact
- * property/index key matching `JSON.stringify` and deep-cloned (guarding against
- * self-returning, cyclic, or throwing `toJSON()` calls). Non-JSON function/symbol properties
- * are omitted instead of throwing `DataCloneError`. Non-plain objects immediately track
- * cycles via {@link CloneState}; built-in exotic objects (`Date`, `RegExp`, `Map`, `Set`,
- * `ArrayBuffer`/`SharedArrayBuffer`, typed arrays/`DataView`, `Error`, boxed primitives) are
- * isolated into fresh backing memory while preserving own enumerable properties, and
- * arbitrary class instances have their own enumerable properties recursively cloned so no
- * object or function reference is ever shared across callers.
- */
 function cloneSchemaValue(
   value: unknown,
   depth: number,
-  state: CloneState | undefined,
+  state: CloneState,
   toJsonCtx: ToJsonContext,
   skipToJson = false,
   key = '',
 ): unknown {
   if (value === null || typeof value !== 'object') return value;
 
-  if (state?.reuse) {
-    const existing = state.clones.get(value);
-    if (existing !== undefined) return existing;
+  if (state.reuse && state.clones.has(value)) {
+    return state.clones.get(value);
   }
 
   if (depth >= MAX_CLONE_DEPTH) {
     throw TO_JSON_LIMIT_EXCEEDED;
   }
 
-  if (state === undefined && depth >= MAX_FAST_CLONE_DEPTH) {
-    // Restart once from the root with a single shared CloneState so cyclic plain
-    // objects/arrays never expand exponentially across untracked branches.
-    throw RESTART_WITH_STATE;
-  }
-
   const isArray = Array.isArray(value);
   const proto = isArray ? null : Object.getPrototypeOf(value);
   const isPlain = proto === null || proto === Object.prototype;
-  const activeState = state ?? (!isPlain ? createCloneState() : undefined);
 
   // Before the cycle check: `toJSON(key)` may answer differently for this occurrence's key.
   if (!skipToJson && hasCallableToJson(value)) {
-    const materialized = tryInvokeToJson(value, depth, activeState, toJsonCtx, key);
+    const materialized = tryInvokeToJson(value, depth, state, toJsonCtx, key);
     if (materialized !== NO_TO_JSON_RESULT) return materialized;
   }
 
-  if (activeState === undefined) {
-    return isArray
-      ? cloneArray(value, depth, undefined, toJsonCtx)
-      : clonePlainObjectProperties(value, depth, undefined, toJsonCtx);
-  }
-
-  if (activeState.active.has(value)) {
-    activeState.reuse = true;
-    if (activeState.clones.has(value)) {
-      return activeState.clones.get(value);
+  if (state.active.has(value)) {
+    state.reuse = true;
+    if (state.clones.has(value)) {
+      return state.clones.get(value);
     }
-    if (activeState.ancestorClones?.has(value)) {
-      activeState.referencedAncestor = true;
-      return activeState.ancestorClones.get(value);
+    if (state.ancestorClones?.has(value)) {
+      return state.ancestorClones.get(value);
     }
     return undefined;
   }
-  activeState.active.add(value);
+
+  const prevReuse = state.reuse;
+  const scopeReuse = !isPlain && !state.hidden && !prevReuse;
+  if (!isPlain) state.nonPlainDepth += 1;
+  state.active.add(value);
   try {
-    if (isArray) return cloneArray(value, depth, activeState, toJsonCtx);
-    if (isPlain) return clonePlainObjectProperties(value, depth, activeState, toJsonCtx);
-    return cloneNonPlainObject(value, depth, activeState, toJsonCtx);
+    if (isArray) return cloneArray(value, depth, state, toJsonCtx);
+    if (isPlain) return clonePlainObjectProperties(value, depth, state, toJsonCtx);
+    return cloneNonPlainObject(value, depth, state, toJsonCtx);
   } catch (err) {
-    activeState.clones.delete(value);
+    state.clones.delete(value);
     throw err;
   } finally {
-    activeState.active.delete(value);
+    state.active.delete(value);
+    if (!isPlain) state.nonPlainDepth -= 1;
+    if (scopeReuse) {
+      state.reuse = prevReuse;
+    }
   }
 }
 
 function cloneSchemaRoot(value: unknown): unknown {
+  if (value === null || typeof value !== 'object') return value;
   const toJsonCtx = createToJsonContext();
+  const state = createCloneState();
   try {
-    try {
-      return cloneSchemaValue(value, 0, undefined, toJsonCtx);
-    } catch (err) {
-      if (err !== RESTART_WITH_STATE) throw err;
-      toJsonCtx.resolving.clear();
-      toJsonCtx.nestedDepth = 0;
-      toJsonCtx.replaying = true;
-      return cloneSchemaValue(value, 0, createCloneState(), toJsonCtx);
-    }
+    return cloneSchemaValue(value, 0, state, toJsonCtx);
   } catch (err) {
     if (err === TO_JSON_LIMIT_EXCEEDED) {
       throw new RangeError('Maximum schema clone depth or nested toJSON expansion exceeded');
