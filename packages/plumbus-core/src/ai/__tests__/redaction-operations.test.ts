@@ -970,7 +970,7 @@ describe('single-read explainability and prompt consistency', () => {
     expect(rootOn.capturedPrompt).toContain('[REDACTED]');
     expect(rootOn.record?.input).toEqual({ ssn: '[REDACTED]', name: 'bob' });
 
-    // 3. Class instance assigning this.toJSON in constructor
+    // 3. Class instance assigning this.toJSON in constructor (method, arrow, bound, closure)
     class OwnToJsonUser {
       ssn = '123-45-6789';
       name = 'carol';
@@ -981,10 +981,48 @@ describe('single-read explainability and prompt consistency', () => {
         };
       }
     }
-    const clsOn = await runCase({ user: new OwnToJsonUser() }, true);
-    expect(clsOn.capturedPrompt).not.toContain('123-45-6789');
-    expect(clsOn.capturedPrompt).toContain('[REDACTED]');
-    expect(clsOn.record?.input.user).toEqual({ ssn: '[REDACTED]', name: 'carol' });
+    class ArrowToJsonUser {
+      ssn = '123-45-6789';
+      name = 'dave';
+      toJSON = () => ({ ssn: this.ssn, name: this.name });
+    }
+    class BoundToJsonUser {
+      ssn = '123-45-6789';
+      name = 'erin';
+      constructor() {
+        this.toJSON = this.toJSON.bind(this);
+      }
+      toJSON() {
+        return { ssn: this.ssn, name: this.name };
+      }
+    }
+    const secretClosureVal = '123-45-6789';
+    let statefulCalls = 0;
+    const closureUser = {
+      ssn: secretClosureVal,
+      name: 'frank',
+      toJSON() {
+        statefulCalls += 1;
+        return { ssn: secretClosureVal, n: statefulCalls };
+      },
+    };
+    for (const [label, user] of [
+      ['method', new OwnToJsonUser()],
+      ['arrow', new ArrowToJsonUser()],
+      ['bound', new BoundToJsonUser()],
+      ['closure', closureUser],
+    ] as const) {
+      for (const withExp of [false, true]) {
+        const res = await runCase({ user }, withExp);
+        expect(res.capturedPrompt, `${label} (exp=${withExp})`).not.toContain('123-45-6789');
+        expect(res.capturedPrompt, `${label} (exp=${withExp})`).toContain('[REDACTED]');
+        if (withExp) {
+          expect(JSON.stringify(res.record?.input.user)).not.toContain('123-45-6789');
+          expect(JSON.stringify(res.record?.input.user)).toContain('[REDACTED]');
+        }
+      }
+    }
+    expect(statefulCalls).toBe(0);
 
     // 4. Array subclass element redaction preserves read-once on sibling elements
     class CustomList extends Array<unknown> {}
@@ -1085,23 +1123,77 @@ describe('single-read explainability and prompt consistency', () => {
 
     class Child {}
 
-    const nullProto = Object.assign(Object.create(null) as Record<string, unknown>, {
-      a: 1,
-      get lock() {
+    const nullProto = Object.create(null) as Record<string, unknown>;
+    nullProto.a = 1;
+    Object.defineProperty(nullProto, 'lock', {
+      enumerable: true,
+      configurable: true,
+      get() {
         Object.freeze(this);
         return 'locked';
       },
     });
 
-    const repeatFreezeArr = [1, 2];
-    Object.defineProperty(repeatFreezeArr, 'tag', {
+    const repeatFreezeArr: unknown[] = [0, 2];
+    Object.defineProperty(repeatFreezeArr, '0', {
       enumerable: true,
+      configurable: true,
       get() {
         Object.freeze(this);
         Object.freeze(this);
-        return 'arr-frozen';
+        return 1;
       },
     });
+
+    let depChildReads = 0;
+    const depParent = {
+      child: {
+        get tag() {
+          depChildReads += 1;
+          if (depChildReads > 1) throw new Error('second child read exploded');
+          return `dep-${depChildReads}`;
+        },
+      },
+      get combined() {
+        return `via-${this.child.tag}`;
+      },
+    };
+
+    const userProxyTarget = { field: 'old' };
+    const userProxy = new Proxy(userProxyTarget, {
+      get(target, prop, receiver) {
+        if (prop === 'field') return 'new';
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+
+    const keyRecursive = {
+      secret: 'raw',
+      toJSON(key: string): unknown {
+        return key === 'inner' ? 'ok' : { inner: this };
+      },
+    };
+
+    const toJsonFreezer: Record<string, unknown> = {
+      v: 1,
+      toJSON() {
+        Object.freeze(this);
+        return { v: this.v, froze: true };
+      },
+    };
+
+    const toJsonDefiner: Record<string, unknown> = {
+      v: 2,
+      toJSON() {
+        Object.defineProperty(this, 'pinned', {
+          value: { ok: true },
+          enumerable: true,
+          configurable: false,
+          writable: false,
+        });
+        return { v: this.v, pinned: (this as { pinned?: unknown }).pinned };
+      },
+    };
 
     const selfReturning: Record<string, unknown> = {
       v: 1,
@@ -1144,6 +1236,11 @@ describe('single-read explainability and prompt consistency', () => {
       },
       nullProto,
       repeatFreezeArr,
+      depParent,
+      userProxy,
+      keyRecursive,
+      toJsonFreezer,
+      toJsonDefiner,
       tagged: new TaggedSecret(),
       outer: new OuterWrapper(),
       cloneSelf: new CloneSelf(),
@@ -1166,6 +1263,10 @@ describe('single-read explainability and prompt consistency', () => {
     expect(memoNestedReads).toBe(1);
     expect(frozenNestedReads).toBe(1);
     expect(taggedCalls).toBe(1);
+    expect(depChildReads).toBe(1);
+    expect(Object.isFrozen(nullProto)).toBe(true);
+    expect(Object.isFrozen(repeatFreezeArr)).toBe(true);
+    expect(Object.isFrozen(toJsonFreezer)).toBe(true);
 
     const record = tracker.getRecords()[0];
     expect(record).toBeDefined();
@@ -1174,6 +1275,19 @@ describe('single-read explainability and prompt consistency', () => {
     expect(capturedPrompt).toContain('"frozenParent":{"child":{"tag":1},"lock":"ok"}');
     expect(record?.input.frozenParent).toEqual({ child: { tag: 1 }, lock: 'ok' });
     expect(record?.input.nullProto).toEqual({ a: 1, lock: 'locked' });
+    expect(record?.input.repeatFreezeArr).toEqual([1, 2]);
+    expect(capturedPrompt).toContain(
+      '"depParent":{"child":{"tag":"dep-1"},"combined":"via-dep-1"}',
+    );
+    expect(record?.input.depParent).toEqual({ child: { tag: 'dep-1' }, combined: 'via-dep-1' });
+    expect(capturedPrompt).toContain('"userProxy":{"field":"new"}');
+    expect(record?.input.userProxy).toEqual({ field: 'new' });
+    expect(capturedPrompt).toContain('"keyRecursive":{"inner":"ok"}');
+    expect(record?.input.keyRecursive).toEqual({ inner: 'ok' });
+    expect(capturedPrompt).toContain('"toJsonFreezer":{"v":1,"froze":true}');
+    expect(record?.input.toJsonFreezer).toEqual({ v: 1, froze: true });
+    expect(capturedPrompt).toContain('"toJsonDefiner":{"v":2,"pinned":{"ok":true}}');
+    expect(record?.input.toJsonDefiner).toEqual({ v: 2, pinned: { ok: true } });
     expect(capturedPrompt).toContain('"tagged":{"s":"hidden-ok","call":1}');
     expect(record?.input.tagged).toEqual({ s: 'hidden-ok', call: 1 });
     expect(capturedPrompt).toContain('"outer":{"shown":true}');
@@ -1185,6 +1299,56 @@ describe('single-read explainability and prompt consistency', () => {
     expect(record?.input.second).toBe('second');
     expect(capturedPrompt).toContain('"childHolder":{"ctor":"Child"}');
     expect(record?.input.childHolder).toEqual({ ctor: 'Child' });
+  });
+
+  it('supports z.unknown().readonly() prompt schemas and preserves boxed BigInt serialization failure', async () => {
+    let capturedPrompt = '';
+    const complete = vi.fn(async (req: { prompt: string }) => {
+      capturedPrompt = req.prompt;
+      return {
+        content: '{"summary":"ok"}',
+        model: 'local',
+        usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+      };
+    });
+    const provider = { name: 'local', complete } as unknown as AIProviderAdapter;
+    const promptRegistry = new PromptRegistry();
+    promptRegistry.register(
+      definePrompt({
+        name: 'readonlyPrompt',
+        description: 'Validate readonly unknown',
+        input: z.object({ u: z.unknown().readonly() }),
+        output: z.object({ summary: z.string() }),
+      }),
+    );
+    const tracker = createExplainabilityTracker();
+    const service = createAIService(
+      singleProviderConfig(provider, { promptRegistry, explainability: tracker }),
+    );
+
+    let nestedReads = 0;
+    const input = {
+      u: [
+        1,
+        {
+          a: 2,
+          get tag() {
+            nestedReads += 1;
+            return nestedReads;
+          },
+        },
+      ],
+    };
+
+    await service.generate({ prompt: 'readonlyPrompt', input });
+    expect(nestedReads).toBe(1);
+    expect(capturedPrompt).toContain('"u":[1,{"a":2,"tag":1}]');
+    expect(tracker.getRecords()[0]?.input.u).toEqual([1, { a: 2, tag: 1 }]);
+
+    // Boxed BigInt must still fail serialization identically to explainability-off
+    await expect(
+      service.generate({ prompt: 'inspect', input: { big: Object(1n) } }),
+    ).rejects.toThrow();
   });
 
   it.each([

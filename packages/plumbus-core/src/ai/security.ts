@@ -152,6 +152,17 @@ export function checkPromptSecurity(
     return cloned ?? arr;
   }
 
+  function cloneForRedaction(obj: Record<string, unknown>): Record<string, unknown> {
+    const copy = { ...obj };
+    // Drop any own function-valued `toJSON` (method, arrow, bound, or closure) so
+    // JSON serialization and explainability use the redacted fields rather than
+    // invoking a function that may close over the unredacted original object.
+    if (typeof copy.toJSON === 'function') {
+      delete copy.toJSON;
+    }
+    return copy;
+  }
+
   function processObject(obj: Record<string, unknown>, path: string): Record<string, unknown> {
     let cloned: Record<string, unknown> | null = null;
     for (const key in obj) {
@@ -171,7 +182,7 @@ export function checkPromptSecurity(
 
         if (fieldInfo.level >= redactLevel) {
           if (mode !== 'block' || warnings.length === 0) {
-            if (!cloned) cloned = { ...obj };
+            if (!cloned) cloned = cloneForRedaction(obj);
             cloned[key] = '[REDACTED]';
           }
           continue;
@@ -185,7 +196,7 @@ export function checkPromptSecurity(
           ? processArray(value, fullPath)
           : processObject(value as Record<string, unknown>, fullPath);
         if (next !== value) {
-          if (!cloned) cloned = { ...obj };
+          if (!cloned) cloned = cloneForRedaction(obj);
           cloned[key] = next;
         }
       }

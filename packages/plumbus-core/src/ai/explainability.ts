@@ -2,6 +2,7 @@
 // Record per AI invocation: prompt used, retrieval sources, response metadata, validation results
 // Links to audit trail for traceability
 
+import { types as nodeTypes } from 'node:util';
 import type { AuditService } from '../types/audit.js';
 import type { AIDocument } from '../types/context.js';
 import type { TokenUsage } from './provider.js';
@@ -81,7 +82,8 @@ function isBuiltinExotic(value: object): boolean {
     ArrayBuffer.isView(value) ||
     value instanceof String ||
     value instanceof Number ||
-    value instanceof Boolean
+    value instanceof Boolean ||
+    value instanceof BigInt
   ) {
     return true;
   }
@@ -131,16 +133,16 @@ export function createReadOnceView<T>(root: T): T {
     if (existing !== undefined) return existing as V;
 
     let isArr = false;
+    let objProto: object | null = Object.prototype;
     try {
       isArr = Array.isArray(obj);
+      objProto = Object.getPrototypeOf(obj);
     } catch {
       return value;
     }
 
-    // Keep shadow permanently extensible so getters calling Object.defineProperty
-    // (non-configurable), Object.freeze(this), or Object.seal(this) mutate `obj`
-    // directly without hitting Proxy target invariants or disabling nested wrapping.
-    const shadow: object = isArr ? [] : {};
+    const isUserProxy = nodeTypes.isProxy(obj);
+    const shadow: object = isArr ? [] : objProto === null ? Object.create(null) : {};
     const accessorCache = new Map<PropertyKey, CachedRead>();
     const toJsonCache = new Map<unknown, CachedRead>();
     const wrappedMethods = new Map<
@@ -156,9 +158,6 @@ export function createReadOnceView<T>(root: T): T {
         return cachedToJsonWrapper.wrapper;
       }
       const wrapper = function (this: unknown, key?: unknown) {
-        // Only apply the memo when invoked on this proxy itself. If a redaction
-        // clone (`{ ...proxy }`) copies an own `toJSON` method onto a new object,
-        // `this` is the redacted clone and must execute against `this` directly!
         if (this !== proxy) {
           return fn.call(this, key);
         }
@@ -182,9 +181,6 @@ export function createReadOnceView<T>(root: T): T {
     }
 
     function getInstanceMethod(prop: PropertyKey, fn: (...args: unknown[]) => unknown) {
-      // Never wrap `constructor` (preserves `child.constructor.name`) or intrinsic
-      // Array.prototype methods (so `arr.slice()` on Array subclasses reads elements
-      // through `proxy` and preserves read-once).
       if (prop === 'constructor') return fn;
       if (
         isArr &&
@@ -204,11 +200,34 @@ export function createReadOnceView<T>(root: T): T {
       return entry.wrapped;
     }
 
-    const proxy = new Proxy(shadow, {
+    function wrapForGet(prop: PropertyKey, raw: unknown): unknown {
+      if (prop === 'toJSON' && typeof raw === 'function') {
+        return getMemoizedToJson(raw as (key?: unknown) => unknown);
+      }
+      if (kind === 'instance' && typeof raw === 'function') {
+        return getInstanceMethod(prop, raw as (...args: unknown[]) => unknown);
+      }
+      return wrap(raw);
+    }
+
+    // For plain non-proxy objects, run getters with a lightweight receiver whose
+    // target is `obj` (so `Object.defineProperty(this, ..., { configurable: false })`,
+    // `Object.freeze(this)`, and `delete this.x` mutate `obj` directly without
+    // locking `shadow` or breaking nested read-once), while property reads on
+    // `this` (e.g. `this.child.tag`) still route through `proxy` for read-once caching.
+    let proxy: object;
+    const getterReceiver: object =
+      kind === 'plain' && !isUserProxy
+        ? new Proxy(obj, {
+            get(_t, p) {
+              return Reflect.get(proxy, p, proxy);
+            },
+          })
+        : obj;
+
+    proxy = new Proxy(shadow, {
       get(_target, prop) {
-        // Check own data properties directly: they have no getter side-effects and
-        // may be updated live by stateful getters (e.g. `this.reads += 1`, `this._c ??= 'v'`).
-        const ownDesc = Reflect.getOwnPropertyDescriptor(obj, prop);
+        const ownDesc = isUserProxy ? undefined : Reflect.getOwnPropertyDescriptor(obj, prop);
         let raw: unknown;
         if (ownDesc && 'value' in ownDesc) {
           raw = ownDesc.value;
@@ -216,11 +235,7 @@ export function createReadOnceView<T>(root: T): T {
           let cached = accessorCache.get(prop);
           if (cached === undefined) {
             try {
-              // Invoke getters with `receiver = obj` so `#private` fields,
-              // `Object.defineProperty(this, ..., { configurable: false })`,
-              // `Object.freeze(this)`, and `delete this.x` operate natively on `obj`
-              // without tripping Proxy target invariants.
-              const val = Reflect.get(obj, prop, obj);
+              const val = Reflect.get(obj, prop, getterReceiver);
               cached = { ok: true, value: val };
             } catch (error) {
               cached = { ok: false, error };
@@ -231,13 +246,16 @@ export function createReadOnceView<T>(root: T): T {
           raw = cached.value;
         }
 
-        if (prop === 'toJSON' && typeof raw === 'function') {
-          return getMemoizedToJson(raw as (key?: unknown) => unknown);
+        const shadowDesc = Reflect.getOwnPropertyDescriptor(shadow, prop);
+        if (
+          shadowDesc &&
+          !shadowDesc.configurable &&
+          !shadowDesc.writable &&
+          'value' in shadowDesc
+        ) {
+          return shadowDesc.value;
         }
-        if (kind === 'instance' && typeof raw === 'function') {
-          return getInstanceMethod(prop, raw as (...args: unknown[]) => unknown);
-        }
-        return wrap(raw);
+        return wrapForGet(prop, raw);
       },
       set(_target, prop, newVal) {
         const ok = Reflect.set(obj, prop, unwrap(newVal), obj);
@@ -250,17 +268,63 @@ export function createReadOnceView<T>(root: T): T {
         const sourceDesc: PropertyDescriptor =
           'value' in desc ? { ...desc, value: unwrap(desc.value) } : desc;
         const ok = Reflect.defineProperty(obj, prop, sourceDesc);
-        if (ok) {
-          accessorCache.delete(prop);
+        if (!ok) return false;
+        accessorCache.delete(prop);
+
+        const existingShadowDesc = Reflect.getOwnPropertyDescriptor(shadow, prop);
+        if (
+          desc.configurable === false ||
+          !Reflect.isExtensible(shadow) ||
+          (existingShadowDesc !== undefined && !existingShadowDesc.configurable)
+        ) {
+          const fullSource = Reflect.getOwnPropertyDescriptor(obj, prop);
+          let shadowDesc: PropertyDescriptor;
+          if (isArr && prop === 'length') {
+            shadowDesc = { ...(fullSource ?? sourceDesc), value: (obj as unknown[]).length };
+          } else if ('value' in desc) {
+            shadowDesc = { ...(fullSource ?? sourceDesc), value: desc.value };
+          } else if (existingShadowDesc !== undefined && 'value' in existingShadowDesc) {
+            shadowDesc = desc;
+          } else if (fullSource && 'value' in fullSource) {
+            shadowDesc = { ...fullSource, value: wrapForGet(prop, fullSource.value) };
+          } else {
+            shadowDesc = fullSource ?? sourceDesc;
+          }
+          Reflect.defineProperty(shadow, prop, shadowDesc);
         }
-        return ok;
+        return true;
       },
       deleteProperty(_target, prop) {
         const ok = Reflect.deleteProperty(obj, prop);
         if (ok) {
           accessorCache.delete(prop);
+          Reflect.deleteProperty(shadow, prop);
         }
         return ok;
+      },
+      preventExtensions() {
+        const ok = Reflect.preventExtensions(obj);
+        if (!ok) return false;
+        if (!Reflect.isExtensible(shadow)) return true;
+        if (isArr && Reflect.getOwnPropertyDescriptor(shadow, 'length')?.writable) {
+          (shadow as unknown[]).length = (obj as unknown[]).length;
+        }
+        for (const key of Reflect.ownKeys(obj)) {
+          if (isArr && key === 'length') continue;
+          if (Reflect.getOwnPropertyDescriptor(shadow, key) !== undefined) continue;
+          const sourceDesc = Reflect.getOwnPropertyDescriptor(obj, key);
+          if (sourceDesc) {
+            const mirrored: PropertyDescriptor =
+              'value' in sourceDesc
+                ? { ...sourceDesc, value: wrapForGet(key, sourceDesc.value) }
+                : sourceDesc;
+            Reflect.defineProperty(shadow, key, mirrored);
+          }
+        }
+        return Reflect.preventExtensions(shadow);
+      },
+      isExtensible() {
+        return Reflect.isExtensible(shadow);
       },
       has(_target, prop) {
         return Reflect.has(obj, prop);
@@ -271,18 +335,22 @@ export function createReadOnceView<T>(root: T): T {
       getOwnPropertyDescriptor(_target, prop) {
         const desc = Reflect.getOwnPropertyDescriptor(obj, prop);
         if (!desc) return undefined;
+        const shadowDesc = Reflect.getOwnPropertyDescriptor(shadow, prop);
         if (isArr && prop === 'length') {
           return {
             value: (obj as unknown[]).length,
-            writable: true,
+            writable: shadowDesc?.writable ?? desc.writable ?? true,
             enumerable: false,
             configurable: false,
           };
         }
+        if (shadowDesc && !shadowDesc.configurable) {
+          return shadowDesc;
+        }
         if ('value' in desc) {
           return {
-            value: wrap(desc.value),
-            writable: true,
+            value: wrapForGet(prop, desc.value),
+            writable: desc.writable ?? true,
             enumerable: desc.enumerable,
             configurable: true,
           };
@@ -325,6 +393,7 @@ function snapshotValueInternal<T>(
   value: T,
   seen: WeakMap<object, unknown>,
   active: Set<object>,
+  activeToJson: Map<object, Set<string>>,
   depth: number,
   activeWrap?: ReadOnceWrap,
   propKey = '',
@@ -386,8 +455,8 @@ function snapshotValueInternal<T>(
       seen.set(current, copy);
       for (const [k, v] of current.entries()) {
         copy.set(
-          snapshotValueInternal(k, seen, active, depth + 1, wrap),
-          snapshotValueInternal(v, seen, active, depth + 1, wrap),
+          snapshotValueInternal(k, seen, active, activeToJson, depth + 1, wrap),
+          snapshotValueInternal(v, seen, active, activeToJson, depth + 1, wrap),
         );
       }
       return copy as T;
@@ -398,13 +467,13 @@ function snapshotValueInternal<T>(
       const copy = new Set();
       seen.set(current, copy);
       for (const v of current.values()) {
-        copy.add(snapshotValueInternal(v, seen, active, depth + 1, wrap));
+        copy.add(snapshotValueInternal(v, seen, active, activeToJson, depth + 1, wrap));
       }
       return copy as T;
     }
 
-    // Check key-aware toJSON BEFORE consulting `seen` so a shared instance whose
-    // `toJSON(key)` varies by property key matches native JSON.stringify semantics.
+    // Check key-aware toJSON BEFORE consulting `seen` so a shared or self-wrapping
+    // instance whose `toJSON(key)` varies by property key matches JSON.stringify.
     let hasCallableToJson = false;
     if (!skipToJson) {
       let toJsonFn: unknown;
@@ -415,11 +484,16 @@ function snapshotValueInternal<T>(
       }
       if (typeof toJsonFn === 'function') {
         hasCallableToJson = true;
-        if (active.has(current)) {
+        let keySet = activeToJson.get(current);
+        if (keySet?.has(propKey)) {
           const existingCycle = seen.get(current);
           if (existingCycle !== undefined) return existingCycle as T;
         } else {
-          active.add(current);
+          if (!keySet) {
+            keySet = new Set<string>();
+            activeToJson.set(current, keySet);
+          }
+          keySet.add(propKey);
           try {
             const serialized = (toJsonFn as (key: string) => unknown).call(current, propKey);
             if (serialized !== current && serialized !== value) {
@@ -429,6 +503,7 @@ function snapshotValueInternal<T>(
                 serialized,
                 seen,
                 active,
+                activeToJson,
                 depth + 1,
                 wrap,
                 propKey,
@@ -438,7 +513,8 @@ function snapshotValueInternal<T>(
           } catch {
             // Fall through to structural snapshot if toJSON throws
           } finally {
-            active.delete(current);
+            keySet.delete(propKey);
+            if (keySet.size === 0) activeToJson.delete(current);
           }
         }
       }
@@ -459,7 +535,15 @@ function snapshotValueInternal<T>(
       try {
         for (let i = 0; i < len; i++) {
           try {
-            copy[i] = snapshotValueInternal(current[i], seen, active, depth + 1, wrap, String(i));
+            copy[i] = snapshotValueInternal(
+              current[i],
+              seen,
+              active,
+              activeToJson,
+              depth + 1,
+              wrap,
+              String(i),
+            );
           } catch {
             copy[i] = '[uncloneable]';
           }
@@ -494,7 +578,7 @@ function snapshotValueInternal<T>(
         setOwnProperty(
           copy,
           key,
-          snapshotValueInternal(propValue, seen, active, depth + 1, wrap, key),
+          snapshotValueInternal(propValue, seen, active, activeToJson, depth + 1, wrap, key),
         );
       }
     } finally {
@@ -524,7 +608,14 @@ export function snapshotValue<T>(
     readOnceSource !== null && typeof readOnceSource === 'object'
       ? readOnceWrappers.get(readOnceSource)
       : undefined;
-  return snapshotValueInternal(value, seen, new Set<object>(), depth, initialWrap);
+  return snapshotValueInternal(
+    value,
+    seen,
+    new Set<object>(),
+    new Map<object, Set<string>>(),
+    depth,
+    initialWrap,
+  );
 }
 
 export function createExplainabilityTracker(
