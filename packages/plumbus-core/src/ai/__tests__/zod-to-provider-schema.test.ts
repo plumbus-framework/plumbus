@@ -818,4 +818,83 @@ describe('zodToProviderJsonSchema', () => {
       ).length,
     ).toBe(3);
   });
+
+  it.each([
+    ['union', (members: [z.ZodTypeAny, z.ZodTypeAny]) => z.union(members)],
+    ['tuple', (members: [z.ZodTypeAny, z.ZodTypeAny]) => z.tuple(members)],
+  ] as const)('does not invoke the getter of a z.late.object() member removed from a cached %s', (_kind, build) => {
+    let getterCalls = 0;
+    let removed = false;
+    const idSchema = z.string();
+    const lateMember = z.late.object(() => {
+      getterCalls += 1;
+      if (removed) throw new Error('removed getter must not run');
+      return { id: idSchema };
+    });
+    const members: [z.ZodTypeAny, z.ZodTypeAny] = [lateMember, z.number()];
+    const schema = z.object({ value: build(members) });
+
+    const first = zodToProviderJsonSchema(schema);
+    expect(zodToProviderJsonSchema(schema)).toBe(first);
+
+    members[0] = z.string();
+    removed = true;
+    getterCalls = 0;
+
+    const second = zodToProviderJsonSchema(schema);
+    expect(getterCalls).toBe(0);
+    expect(second).not.toBe(first);
+    expect(second.schema).toEqual(
+      zodToProviderJsonSchema(z.object({ value: build([z.string(), z.number()]) })).schema,
+    );
+    expect(zodToProviderJsonSchema(schema)).toBe(second);
+  });
+
+  it('does not cache output when a z.late.object() getter mutates a sibling enum during conversion', () => {
+    const values: [string, ...string[]] = ['A', 'B'];
+    let mutate = true;
+    const idSchema = z.string();
+    const schema = z.object({
+      choice: z.enum(values),
+      late: z.late.object(() => {
+        if (mutate) values[1] = 'C';
+        return { id: idSchema };
+      }),
+    });
+    const choices = (result: ReturnType<typeof zodToProviderJsonSchema>) =>
+      (result.schema.properties as Record<string, { enum?: unknown[] }>).choice?.enum;
+
+    const first = zodToProviderJsonSchema(schema);
+    expect(choices(first)).toEqual(['A', 'C']);
+    expect(Object.isFrozen(first)).toBe(false);
+
+    values[1] = 'B';
+    mutate = false;
+    const second = zodToProviderJsonSchema(schema);
+    expect(choices(second)).toEqual(['A', 'B']);
+    expect(zodToProviderJsonSchema(schema)).toBe(second);
+  });
+
+  it('recomputes when a z.late.object() getter mutates a sibling enum during a cache hit', () => {
+    const values: [string, ...string[]] = ['A', 'B'];
+    let mutate = false;
+    const idSchema = z.string();
+    const schema = z.object({
+      choice: z.enum(values),
+      late: z.late.object(() => {
+        if (mutate) values[1] = 'C';
+        return { id: idSchema };
+      }),
+    });
+
+    const first = zodToProviderJsonSchema(schema);
+    expect(zodToProviderJsonSchema(schema)).toBe(first);
+
+    mutate = true;
+    const second = zodToProviderJsonSchema(schema);
+    expect(second).not.toBe(first);
+    expect((second.schema.properties as Record<string, { enum?: unknown[] }>).choice?.enum).toEqual(
+      ['A', 'C'],
+    );
+  });
 });

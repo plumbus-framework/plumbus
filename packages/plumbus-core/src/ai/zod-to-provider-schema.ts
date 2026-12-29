@@ -739,7 +739,10 @@ export function zodToProviderJsonSchema(
   const prefetchedShapes = new Map<unknown, ObjectShapeSnapshot>();
   const cached = cache.get(zodSchema);
   if (cached) {
+    // Collections first: a removed union/tuple member's shape getter must not run.
+    // Collections again afterwards: a live shape getter may itself mutate one.
     if (
+      validateCollectionGuards(cached.collectionGuards) &&
       validateObjectGuards(cached.objectGuards, prefetchedShapes) &&
       validateCollectionGuards(cached.collectionGuards)
     ) {
@@ -835,7 +838,9 @@ export function zodToProviderJsonSchema(
     optionalParameterCount: state.optionalParameterCount,
     unionParameterCount: state.unionParameterCount,
   };
-  if (!isCacheable || state.hasDefault) {
+  // Conversion reads live collections, so skip caching if a shape getter changed one after
+  // its guard was captured; otherwise the output would be stored under a mismatched guard.
+  if (!isCacheable || state.hasDefault || !validateCollectionGuards(collectionGuards)) {
     return result;
   }
   const frozen = deepFreeze(result);
