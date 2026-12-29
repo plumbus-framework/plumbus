@@ -459,7 +459,6 @@ const UNRESERVED_OPERATIONS = new Set<string>(['transcribe', 'synthesize', 'tran
 export function createAIService(config: AIServiceConfig): AIService {
   const {
     providers,
-    defaultProvider,
     promptRegistry,
     costTracker,
     ragPipeline,
@@ -486,7 +485,7 @@ export function createAIService(config: AIServiceConfig): AIService {
     operation: 'generate' | 'extract' | 'classify',
     costContext: AICostContext | undefined,
   ): AIProviderAdapter {
-    const name = providerName ?? defaultProvider;
+    const name = providerName ?? config.defaultProvider;
     const registered = providers[name];
     const adapter =
       registered && spendLimiter
