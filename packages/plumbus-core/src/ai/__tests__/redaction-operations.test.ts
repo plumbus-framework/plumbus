@@ -2007,7 +2007,7 @@ describe('single-read explainability and prompt consistency', () => {
     }
     const nonExtInstance = new DeletingNonExtensible();
 
-    // 9. 24-level shared getter DAG with 1,000 mutations & recomputations finishes fast
+    // 9. 24-level shared getter DAG (reading both l and r) with 1,000 mutations & recomputations finishes fast
     const dagLeaf: { v: number } = { v: 1 };
     let dagRoot: Record<string, unknown> = {
       leaf: dagLeaf,
@@ -2021,7 +2021,11 @@ describe('single-read explainability and prompt consistency', () => {
         l: child,
         r: child,
         get val() {
-          return (this.l as { val?: number; sum?: number }).val ?? (this.l as { sum: number }).sum;
+          const lv =
+            (this.l as { val?: number; sum?: number }).val ?? (this.l as { sum: number }).sum;
+          const rv =
+            (this.r as { val?: number; sum?: number }).val ?? (this.r as { sum: number }).sum;
+          return Math.max(lv, rv);
         },
       };
     }
@@ -2114,7 +2118,7 @@ describe('single-read explainability and prompt consistency', () => {
     rawFieldView.c.bump();
     expect(rawFieldView.total).toBe(8);
 
-    // (f) Non-extensible shadow prunes deleted keys in `in` (`has`) and `Object.hasOwn` (`getOwnPropertyDescriptor`)
+    // (f) Non-extensible shadow prunes deleted keys in `in` (`has`) and `Object.hasOwn` (`getOwnPropertyDescriptor`) independently
     class RemovableRow {
       tmp: number | undefined = 1;
       remove() {
@@ -2125,7 +2129,97 @@ describe('single-read explainability and prompt consistency', () => {
     expect(Object.isExtensible(nonExtRow)).toBe(false);
     nonExtRow.remove();
     expect('tmp' in nonExtRow).toBe(false);
-    expect(Object.hasOwn(nonExtRow, 'tmp')).toBe(false);
+
+    const nonExtRow2 = createReadOnceView(Object.preventExtensions(new RemovableRow()));
+    expect(Object.isExtensible(nonExtRow2)).toBe(false);
+    nonExtRow2.remove();
+    expect(Object.hasOwn(nonExtRow2, 'tmp')).toBe(false);
+
+    // R14 regressions:
+    // (g) Large frozen object & array stay O(N) (single-key pruning in has/getOwnPropertyDescriptor)
+    const largeFrozenObj: Record<string, number> = {};
+    for (let i = 0; i < 2000; i++) largeFrozenObj[`k${i}`] = i;
+    Object.freeze(largeFrozenObj);
+    const largeFrozenArr = Object.freeze(Array.from({ length: 2000 }, (_, i) => i));
+    const tFrozen = performance.now();
+    const frozenObjView = createReadOnceView(largeFrozenObj);
+    expect(Object.keys(frozenObjView).length).toBe(2000);
+    expect(JSON.stringify(frozenObjView).length).toBeGreaterThan(10000);
+    const frozenArrView = createReadOnceView(largeFrozenArr);
+    expect(Object.keys(frozenArrView).length).toBe(2000);
+    expect(performance.now() - tFrozen).toBeLessThan(1_000);
+
+    // (h) Unwrap updates writable properties in place even next to unrelated immutable properties
+    const mixedRaw: { child: { id: number }; a: unknown; b: unknown } = {
+      child: { id: 1 },
+      a: null,
+      b: null,
+    };
+    const mixedView = createReadOnceView(mixedRaw);
+    const mixedObj: Record<string, unknown> = {};
+    Object.defineProperty(mixedObj, 'id', { value: 7, enumerable: true });
+    mixedObj.child = mixedView.child;
+    mixedView.a = mixedObj;
+    mixedView.b = mixedObj;
+    mixedObj.later = 5;
+    expect(mixedRaw.a).toBe(mixedObj);
+    expect(mixedRaw.b).toBe(mixedObj);
+    expect((mixedRaw.a as { later: number }).later).toBe(5);
+    expect((mixedRaw.a as { child: unknown }).child).toBe(mixedRaw.child);
+
+    // (i) Nested frozen cycles preserve identity for both mutable and frozen intermediate children
+    const nestedCycleRaw: { child: { id: number }; box1: unknown; box2: unknown } = {
+      child: { id: 2 },
+      box1: null,
+      box2: null,
+    };
+    const nestedCycleView = createReadOnceView(nestedCycleRaw);
+    const aMutable: Record<string, unknown> = { m: { c: nestedCycleView.child } };
+    aMutable.b = Object.freeze({ a: aMutable });
+    nestedCycleView.box1 = Object.freeze(aMutable);
+    expect(nestedCycleRaw.box1).toBe(aMutable);
+    expect((nestedCycleRaw.box1 as { b: { a: unknown } }).b.a).toBe(nestedCycleRaw.box1);
+    expect((nestedCycleRaw.box1 as { m: { c: unknown } }).m.c).toBe(nestedCycleRaw.child);
+    expect(() => structuredClone(nestedCycleRaw.box1)).not.toThrow();
+
+    const aFrozen: Record<string, unknown> = { m: Object.freeze({ c: nestedCycleView.child }) };
+    aFrozen.b = Object.freeze({ a: aFrozen });
+    nestedCycleView.box2 = Object.freeze(aFrozen);
+    expect((nestedCycleRaw.box2 as { b: { a: unknown } }).b.a).toBe(nestedCycleRaw.box2);
+    expect((nestedCycleRaw.box2 as { m: { c: unknown } }).m.c).toBe(nestedCycleRaw.child);
+    expect(Object.isFrozen(nestedCycleRaw.box2)).toBe(true);
+    expect(Object.isFrozen((nestedCycleRaw.box2 as { b: unknown }).b)).toBe(true);
+    expect(Object.isFrozen((nestedCycleRaw.box2 as { m: unknown }).m)).toBe(true);
+    expect(() => structuredClone(nestedCycleRaw.box2)).not.toThrow();
+
+    // (j) Partially-failed array length truncation (Reflect.set and Reflect.defineProperty) clears removed cached index
+    for (const mode of ['set', 'defineProperty'] as const) {
+      const partialArr: unknown[] = [1, 2, 3];
+      Object.defineProperty(partialArr, 1, { value: 2, configurable: false, enumerable: true });
+      Object.defineProperty(partialArr, 2, {
+        configurable: true,
+        enumerable: true,
+        get: () => 30,
+      });
+      const partialView = createReadOnceView({
+        arr: partialArr,
+        get third() {
+          return (this.arr as unknown[])[2];
+        },
+        get len() {
+          return (this.arr as unknown[]).length;
+        },
+      });
+      expect(partialView.third).toBe(30);
+      expect(partialView.len).toBe(3);
+      const ok =
+        mode === 'set'
+          ? Reflect.set(partialView.arr, 'length', 0)
+          : Reflect.defineProperty(partialView.arr, 'length', { value: 0 });
+      expect(ok).toBe(false);
+      expect(partialView.len).toBe(2);
+      expect(partialView.third).toBeUndefined();
+    }
 
     const tracker3 = createExplainabilityTracker();
     let capturedPrompt3 = '';

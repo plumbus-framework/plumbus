@@ -297,120 +297,155 @@ export function createReadOnceView<T>(root: T): T {
     notifyKeys(target, keysToNotify);
   }
 
-  function containsReadOnceProxy(value: unknown, visited: WeakSet<object>): boolean {
-    if (value === null || typeof value !== 'object') return false;
-    const obj = value as object;
-    if (proxyTargets.has(obj)) return true;
-    if (visited.has(obj)) return false;
+  function getPlainOrArrayInfo(obj: object): { isArr: boolean; proto: object | null } | null {
     let proto: object | null;
     try {
       proto = Object.getPrototypeOf(obj);
     } catch {
-      return false;
+      return null;
     }
     const isArrObj = Array.isArray(obj);
     if (isArrObj ? proto !== Array.prototype : proto !== Object.prototype && proto !== null) {
-      return false;
+      return null;
     }
-    visited.add(obj);
-    for (const key of Reflect.ownKeys(obj)) {
-      const desc = Reflect.getOwnPropertyDescriptor(obj, key);
-      if (!desc || !('value' in desc)) continue;
-      if (containsReadOnceProxy(desc.value, visited)) return true;
-    }
-    return false;
-  }
-
-  function hasImmutableDataProperty(obj: object): boolean {
-    for (const key of Reflect.ownKeys(obj)) {
-      if (Array.isArray(obj) && key === 'length') continue;
-      const desc = Reflect.getOwnPropertyDescriptor(obj, key);
-      if (desc && 'value' in desc && !desc.writable && !desc.configurable) {
-        return true;
-      }
-    }
-    return false;
+    return { isArr: isArrObj, proto };
   }
 
   // Unwrap any read-once proxies held directly or inside newly assigned plain
-  // arrays/objects. Mutable or configurable properties are unwrapped IN PLACE
-  // (preserving object identity, alias sharing, cyclic references, and later
-  // caller writes, while inspecting descriptors so getters are never invoked).
-  // If an immutable (frozen / non-writable & non-configurable) plain container
-  // holds a proxy anywhere in its plain subgraph, allocate its clone upfront
-  // before recursing so self-referential frozen cycles stay self-consistent
-  // and `structuredClone` never encounters a proxy.
-  function unwrapPlain(value: unknown, seen: WeakMap<object, unknown>): unknown {
-    if (value === null || typeof value !== 'object') return value;
-    const obj = value as object;
-    const direct = proxyTargets.get(obj);
-    if (direct !== undefined) return direct;
-    if (seen.has(obj)) return seen.get(obj);
-    let proto: object | null;
-    try {
-      proto = Object.getPrototypeOf(obj);
-    } catch {
-      return value;
-    }
-    const isArrObj = Array.isArray(obj);
-    if (isArrObj ? proto !== Array.prototype : proto !== Object.prototype && proto !== null) {
-      return value;
-    }
+  // arrays/objects. Computes the exact minimal set of plain containers that
+  // MUST be cloned (only those with a non-writable, non-configurable own data
+  // property whose value is a read-once proxy, plus any ancestors reaching them
+  // through immutable edges). Every other container is unwrapped IN PLACE,
+  // preserving object identity, alias sharing, cyclic references, and later
+  // caller writes while never invoking getters.
+  function unwrapPlainGraph(root: object): object {
+    const nodeInfo = new Map<object, { isArr: boolean; proto: object | null }>();
+    const immutableParents = new Map<object, Set<object>>();
+    const mustClone = new Set<object>();
+    let hasAnyProxy = false;
 
-    const ownKeys = Reflect.ownKeys(obj);
-    if (hasImmutableDataProperty(obj) && containsReadOnceProxy(obj, new WeakSet<object>())) {
-      const clone: object = isArrObj
-        ? []
-        : proto === Object.prototype
-          ? {}
-          : (Object.create(proto) as object);
-      seen.set(obj, clone);
-      for (const key of ownKeys) {
-        if (isArrObj && key === 'length') continue;
+    const visit = (obj: object): void => {
+      if (nodeInfo.has(obj)) return;
+      const info = getPlainOrArrayInfo(obj);
+      if (!info) return;
+      nodeInfo.set(obj, info);
+      for (const key of Reflect.ownKeys(obj)) {
+        if (info.isArr && key === 'length') continue;
         const desc = Reflect.getOwnPropertyDescriptor(obj, key);
-        if (!desc) continue;
-        if ('value' in desc) {
-          Reflect.defineProperty(clone, key, {
-            ...desc,
-            value: unwrapPlain(desc.value, seen),
-          });
-        } else {
-          Reflect.defineProperty(clone, key, desc);
+        if (!desc || !('value' in desc)) continue;
+        const child = desc.value;
+        if (child === null || typeof child !== 'object') continue;
+        const childObj = child as object;
+        const isImmutable = !desc.writable && !desc.configurable;
+        if (proxyTargets.has(childObj)) {
+          hasAnyProxy = true;
+          if (isImmutable) {
+            mustClone.add(obj);
+          }
+          continue;
+        }
+        const childInfo = getPlainOrArrayInfo(childObj);
+        if (!childInfo) continue;
+        if (isImmutable) {
+          let parents = immutableParents.get(childObj);
+          if (!parents) {
+            parents = new Set<object>();
+            immutableParents.set(childObj, parents);
+          }
+          parents.add(obj);
+        }
+        visit(childObj);
+      }
+    };
+
+    visit(root);
+    if (!hasAnyProxy) return root;
+
+    const queue = [...mustClone];
+    for (let i = 0; i < queue.length; i++) {
+      const node = queue[i];
+      if (!node) continue;
+      const parents = immutableParents.get(node);
+      if (!parents) continue;
+      for (const parent of parents) {
+        if (!mustClone.has(parent)) {
+          mustClone.add(parent);
+          queue.push(parent);
         }
       }
-      if (isArrObj) {
-        const lenDesc = Reflect.getOwnPropertyDescriptor(obj, 'length');
-        (clone as unknown[]).length = (obj as unknown[]).length;
-        if (lenDesc && !lenDesc.writable) {
-          Reflect.defineProperty(clone, 'length', {
-            value: (obj as unknown[]).length,
-            writable: false,
-          });
-        }
-      }
-      if (!Reflect.isExtensible(obj)) {
-        Reflect.preventExtensions(clone);
-      }
-      return clone;
     }
 
-    seen.set(obj, obj);
-    for (const key of ownKeys) {
-      const desc = Reflect.getOwnPropertyDescriptor(obj, key);
-      if (!desc || !('value' in desc)) continue;
-      const unwrappedChild = unwrapPlain(desc.value, seen);
-      if (!Object.is(unwrappedChild, desc.value) && (desc.writable || desc.configurable)) {
-        Reflect.defineProperty(obj, key, { ...desc, value: unwrappedChild });
+    const clones = new Map<object, object>();
+    for (const node of mustClone) {
+      const info = nodeInfo.get(node);
+      if (!info) continue;
+      const clone: object = info.isArr
+        ? []
+        : info.proto === Object.prototype
+          ? {}
+          : (Object.create(info.proto) as object);
+      clones.set(node, clone);
+    }
+
+    const mapChild = (val: unknown): unknown => {
+      if (val === null || typeof val !== 'object') return val;
+      const childObj = val as object;
+      const rawTarget = proxyTargets.get(childObj);
+      if (rawTarget !== undefined) return rawTarget;
+      return clones.get(childObj) ?? val;
+    };
+
+    for (const [node, info] of nodeInfo) {
+      const clone = clones.get(node);
+      if (clone !== undefined) {
+        for (const key of Reflect.ownKeys(node)) {
+          if (info.isArr && key === 'length') continue;
+          const desc = Reflect.getOwnPropertyDescriptor(node, key);
+          if (!desc) continue;
+          if ('value' in desc) {
+            Reflect.defineProperty(clone, key, {
+              ...desc,
+              value: mapChild(desc.value),
+            });
+          } else {
+            Reflect.defineProperty(clone, key, desc);
+          }
+        }
+        if (info.isArr) {
+          const lenDesc = Reflect.getOwnPropertyDescriptor(node, 'length');
+          (clone as unknown[]).length = (node as unknown[]).length;
+          if (lenDesc && !lenDesc.writable) {
+            Reflect.defineProperty(clone, 'length', {
+              value: (node as unknown[]).length,
+              writable: false,
+            });
+          }
+        }
+        if (!Reflect.isExtensible(node)) {
+          Reflect.preventExtensions(clone);
+        }
+      } else {
+        for (const key of Reflect.ownKeys(node)) {
+          if (info.isArr && key === 'length') continue;
+          const desc = Reflect.getOwnPropertyDescriptor(node, key);
+          if (!desc || !('value' in desc)) continue;
+          const mapped = mapChild(desc.value);
+          if (!Object.is(mapped, desc.value) && (desc.writable || desc.configurable)) {
+            Reflect.defineProperty(node, key, { ...desc, value: mapped });
+          }
+        }
       }
     }
-    return obj;
+
+    return clones.get(root) ?? root;
   }
 
   function unwrap<V>(value: V): V {
     if (value === null || typeof value !== 'object') return value;
-    const direct = proxyTargets.get(value as unknown as object);
+    const obj = value as unknown as object;
+    const direct = proxyTargets.get(obj);
     if (direct !== undefined) return direct as V;
-    return unwrapPlain(value, new WeakMap<object, unknown>()) as V;
+    return unwrapPlainGraph(obj) as V;
   }
 
   function wrap<V>(value: V): V {
@@ -596,6 +631,17 @@ export function createReadOnceView<T>(root: T): T {
       }
     };
 
+    const pruneShadowKey = (targetShadow: object, key: PropertyKey): void => {
+      if (Reflect.isExtensible(targetShadow)) return;
+      if (isArr && key === 'length') return;
+      if (
+        Reflect.getOwnPropertyDescriptor(targetShadow, key) !== undefined &&
+        Reflect.getOwnPropertyDescriptor(obj, key) === undefined
+      ) {
+        Reflect.deleteProperty(targetShadow, key);
+      }
+    };
+
     const pruneShadowKeys = (targetShadow: object): void => {
       if (Reflect.isExtensible(targetShadow)) return;
       for (const key of Reflect.ownKeys(targetShadow)) {
@@ -624,8 +670,8 @@ export function createReadOnceView<T>(root: T): T {
               const prevArrayLength = isArr ? (obj as unknown[]).length : undefined;
               const setReceiver = own && 'value' in own ? obj : getterReceiver;
               const ok = Reflect.set(obj, p, unwrapped, setReceiver);
+              const nextArrayLength = isArr ? (obj as unknown[]).length : undefined;
               if (ok) {
-                const nextArrayLength = isArr ? (obj as unknown[]).length : undefined;
                 invalidateAfterMutation(p, {
                   structureChanged: !existed,
                   prevArrayLength,
@@ -645,6 +691,18 @@ export function createReadOnceView<T>(root: T): T {
                     value: wrapForGet(p, unwrapped),
                   });
                 }
+              } else if (
+                isArr &&
+                p === 'length' &&
+                prevArrayLength !== undefined &&
+                nextArrayLength !== undefined &&
+                nextArrayLength < prevArrayLength
+              ) {
+                invalidateAfterMutation(p, {
+                  structureChanged: false,
+                  prevArrayLength,
+                  nextArrayLength,
+                });
               }
               return ok;
             },
@@ -654,8 +712,23 @@ export function createReadOnceView<T>(root: T): T {
               const sourceDesc: PropertyDescriptor =
                 'value' in desc ? { ...desc, value: unwrap(desc.value) } : desc;
               const ok = Reflect.defineProperty(obj, p, sourceDesc);
-              if (!ok) return false;
               const nextArrayLength = isArr ? (obj as unknown[]).length : undefined;
+              if (!ok) {
+                if (
+                  isArr &&
+                  p === 'length' &&
+                  prevArrayLength !== undefined &&
+                  nextArrayLength !== undefined &&
+                  nextArrayLength < prevArrayLength
+                ) {
+                  invalidateAfterMutation(p, {
+                    structureChanged: false,
+                    prevArrayLength,
+                    nextArrayLength,
+                  });
+                }
+                return false;
+              }
               const enumerableChanged =
                 prevDesc !== undefined &&
                 'enumerable' in desc &&
@@ -721,7 +794,7 @@ export function createReadOnceView<T>(root: T): T {
             has(_t, p) {
               recordDepRead(obj, p);
               recordDepRead(obj, KEYS_DEP);
-              pruneShadowKeys(receiverShadow);
+              pruneShadowKey(receiverShadow, p);
               return Reflect.has(obj, p);
             },
             ownKeys() {
@@ -731,7 +804,7 @@ export function createReadOnceView<T>(root: T): T {
             },
             getOwnPropertyDescriptor(_t, p) {
               recordDepRead(obj, p);
-              pruneShadowKeys(receiverShadow);
+              pruneShadowKey(receiverShadow, p);
               const desc = Reflect.getOwnPropertyDescriptor(obj, p);
               if (!desc) {
                 if (!Reflect.isExtensible(obj)) syncReceiverNonExtensible();
@@ -820,8 +893,8 @@ export function createReadOnceView<T>(root: T): T {
         const prevArrayLength = isArr ? (obj as unknown[]).length : undefined;
         const setReceiver = own && 'value' in own ? obj : getterReceiver;
         const ok = Reflect.set(obj, prop, unwrapped, setReceiver);
+        const nextArrayLength = isArr ? (obj as unknown[]).length : undefined;
         if (ok) {
-          const nextArrayLength = isArr ? (obj as unknown[]).length : undefined;
           invalidateAfterMutation(prop, {
             structureChanged: !existed,
             prevArrayLength,
@@ -843,6 +916,18 @@ export function createReadOnceView<T>(root: T): T {
               });
             }
           }
+        } else if (
+          isArr &&
+          prop === 'length' &&
+          prevArrayLength !== undefined &&
+          nextArrayLength !== undefined &&
+          nextArrayLength < prevArrayLength
+        ) {
+          invalidateAfterMutation(prop, {
+            structureChanged: false,
+            prevArrayLength,
+            nextArrayLength,
+          });
         }
         return ok;
       },
@@ -852,8 +937,23 @@ export function createReadOnceView<T>(root: T): T {
         const sourceDesc: PropertyDescriptor =
           'value' in desc ? { ...desc, value: unwrap(desc.value) } : desc;
         const ok = Reflect.defineProperty(obj, prop, sourceDesc);
-        if (!ok) return false;
         const nextArrayLength = isArr ? (obj as unknown[]).length : undefined;
+        if (!ok) {
+          if (
+            isArr &&
+            prop === 'length' &&
+            prevArrayLength !== undefined &&
+            nextArrayLength !== undefined &&
+            nextArrayLength < prevArrayLength
+          ) {
+            invalidateAfterMutation(prop, {
+              structureChanged: false,
+              prevArrayLength,
+              nextArrayLength,
+            });
+          }
+          return false;
+        }
         const enumerableChanged =
           prevDesc !== undefined && 'enumerable' in desc && desc.enumerable !== prevDesc.enumerable;
         // Only invalidate cached accessor reads when the descriptor actually
@@ -917,7 +1017,7 @@ export function createReadOnceView<T>(root: T): T {
       has(_target, prop) {
         recordDepRead(obj, prop);
         recordDepRead(obj, KEYS_DEP);
-        pruneShadowKeys(shadow);
+        pruneShadowKey(shadow, prop);
         return Reflect.has(obj, prop);
       },
       ownKeys() {
@@ -927,7 +1027,7 @@ export function createReadOnceView<T>(root: T): T {
       },
       getOwnPropertyDescriptor(_target, prop) {
         recordDepRead(obj, prop);
-        pruneShadowKeys(shadow);
+        pruneShadowKey(shadow, prop);
         const desc = Reflect.getOwnPropertyDescriptor(obj, prop);
         if (!desc) {
           if (!Reflect.isExtensible(obj)) syncShadowNonExtensible(shadow);
