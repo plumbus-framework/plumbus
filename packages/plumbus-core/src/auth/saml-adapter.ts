@@ -92,6 +92,8 @@ export function createSamlAdapter(config: SamlAdapterConfig): AuthAdapter & {
 } {
   const mapping = { ...defaultAttributeMapping, ...config.attributeMapping };
   const consumed = new Map<string, number>();
+  let minExpiry = Number.POSITIVE_INFINITY;
+  let lastSweep = 0;
   const recipient = config.recipient ?? config.audience;
 
   function parseAssertion(xml: string, expectedRequestId?: string): SamlAuthResult | null {
@@ -124,11 +126,29 @@ export function createSamlAdapter(config: SamlAdapterConfig): AuthAdapter & {
         return null;
     }
     const expiry = Math.min(confirmation.expiresAt, conditions.notOnOrAfter);
-    for (const [id, expiresAt] of consumed) if (expiresAt <= Date.now()) consumed.delete(id);
-    if (consumed.has(assertionId) || consumed.size >= 10_000) return null;
+    const now = Date.now();
+    const existingExpiresAt = consumed.get(assertionId);
+    if (existingExpiresAt !== undefined && existingExpiresAt > now) return null;
+    if (
+      now >= minExpiry &&
+      (consumed.size >= CONSUMED_ASSERTION_CAP || now - lastSweep >= CONSUMED_SWEEP_INTERVAL_MS)
+    ) {
+      let nextMin = Number.POSITIVE_INFINITY;
+      for (const [id, expiresAt] of consumed) {
+        if (expiresAt <= now) {
+          consumed.delete(id);
+        } else if (expiresAt < nextMin) {
+          nextMin = expiresAt;
+        }
+      }
+      minExpiry = nextMin;
+      lastSweep = now;
+    }
+    if (consumed.size >= CONSUMED_ASSERTION_CAP) return null;
     if (config.consumeAssertion && config.consumeAssertion(assertionId, new Date(expiry)) !== true)
       return null;
     consumed.set(assertionId, expiry);
+    if (expiry < minExpiry) minExpiry = expiry;
 
     const nameId = childElements(confirmation.subject, 'NameID')[0]?.textContent?.trim() ?? '';
     const attributes = extractAttributes(assertion);
@@ -186,17 +206,24 @@ export function createSamlAdapter(config: SamlAdapterConfig): AuthAdapter & {
   };
 }
 
+const CONSUMED_ASSERTION_CAP = 10_000;
+const CONSUMED_SWEEP_INTERVAL_MS = 10_000;
 const SAML_ASSERTION_NS = 'urn:oasis:names:tc:SAML:2.0:assertion';
 /** The only SubjectConfirmation method accepted (SAML 2.0 Web Browser SSO profile). */
 const SAML_BEARER_CONFIRMATION_METHOD = 'urn:oasis:names:tc:SAML:2.0:cm:bearer';
 
 /** Direct element children of `parent` in the SAML assertion namespace named `localName`. */
 function childElements(parent: XmlElement, localName: string): XmlElement[] {
-  const { xpath } = loadXmlDependencies();
-  return xpath.select(
-    `./*[local-name()='${localName}' and namespace-uri()='${SAML_ASSERTION_NS}']`,
-    asDomNode(parent),
-  ) as unknown as XmlElement[];
+  const matches: XmlElement[] = [];
+  for (let node = parent.firstChild; node; node = node.nextSibling) {
+    if (node.nodeType === 1) {
+      const element = node as XmlElement;
+      if (element.localName === localName && element.namespaceURI === SAML_ASSERTION_NS) {
+        matches.push(element);
+      }
+    }
+  }
+  return matches;
 }
 
 /**
@@ -317,23 +344,34 @@ function validateConditions(
   return { notOnOrAfter: notOnOrAfterMs };
 }
 
+function collectAttributeValues(parent: XmlElement, values: string[]): void {
+  for (let node = parent.firstChild; node; node = node.nextSibling) {
+    if (node.nodeType !== 1) continue;
+    const element = node as XmlElement;
+    if (element.localName === 'AttributeValue') {
+      const text = element.textContent?.trim() ?? '';
+      if (text.length > 0) values.push(text);
+    }
+    if (
+      element.firstChild &&
+      (element.firstChild.nodeType === 1 || element.firstChild.nextSibling)
+    ) {
+      collectAttributeValues(element, values);
+    }
+  }
+}
+
 /** Attributes of the assertion's own `AttributeStatement`s (not ones nested elsewhere). */
 function extractAttributes(assertion: XmlElement): Record<string, string[]> {
-  const { xpath } = loadXmlDependencies();
   const attributes: Record<string, string[]> = {};
-  const attrNodes = childElements(assertion, 'AttributeStatement').flatMap((statement) =>
-    childElements(statement, 'Attribute'),
-  );
-
-  for (const attr of attrNodes) {
-    const name = attr.getAttribute('Name');
-    if (!name) continue;
-    const valueNodes = xpath.select(
-      ".//*[local-name()='AttributeValue']",
-      asDomNode(attr),
-    ) as Node[];
-    const values = valueNodes.map((n) => n.textContent?.trim() ?? '').filter((v) => v.length > 0);
-    attributes[name] = values;
+  for (const statement of childElements(assertion, 'AttributeStatement')) {
+    for (const attr of childElements(statement, 'Attribute')) {
+      const name = attr.getAttribute('Name');
+      if (!name) continue;
+      const values: string[] = [];
+      collectAttributeValues(attr, values);
+      attributes[name] = values;
+    }
   }
 
   return attributes;

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Performance
+
+- `ConsumedVoiceTokenStore` (`singleUseSessionTokens`) and the provider options cache skip the full expiry sweep at capacity when no entry can have expired (tracking the earliest expiry lower bound). Replay rejection and eviction order are unchanged.
+
 ## 0.6.4 — 2026-12-13
 
 ### Security

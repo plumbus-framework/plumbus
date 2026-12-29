@@ -59,6 +59,12 @@ export function createMemorySessionStore(options?: MemoryStoreOptions): SessionS
   const usersByApp = new Map<string, GroupIndex>();
   /** Application id → session map keys, least recently used first. */
   const byApp = new GroupIndex();
+  /**
+   * Lower bound on `expiresAt.getTime()` across all live entries in `sessions`.
+   * Updated on insert and refreshed to the exact minimum during `sweepExpired`.
+   * Lets `makeRoomFor` and `deleteExpired` skip O(N) scans in O(1) when `now < minExpiresAt`.
+   */
+  let minExpiresAt = Number.POSITIVE_INFINITY;
 
   function key(applicationId: string, sessionIdHash: string): string {
     return `${applicationId}:${sessionIdHash}`;
@@ -79,17 +85,29 @@ export function createMemorySessionStore(options?: MemoryStoreOptions): SessionS
     sessions.delete(mapKey);
     usersByApp.get(existing.applicationId)?.remove(existing.userLookup, mapKey);
     byApp.remove(existing.applicationId, mapKey);
+    if (sessions.size === 0) {
+      minExpiresAt = Number.POSITIVE_INFINITY;
+    }
     return true;
   }
 
   function sweepExpired(now: Date): number {
+    const nowMs = now.getTime();
+    if (nowMs < minExpiresAt) return 0;
     let deleted = 0;
+    let nextMin = Number.POSITIVE_INFINITY;
     // Deleting the current entry while iterating a Map is safe and avoids copying it.
     for (const [mapKey, record] of sessions) {
-      if (now >= record.expiresAt && removeEntry(mapKey)) {
-        deleted += 1;
+      const expMs = record.expiresAt.getTime();
+      if (nowMs >= expMs) {
+        if (removeEntry(mapKey)) {
+          deleted += 1;
+        }
+      } else if (expMs < nextMin) {
+        nextMin = expMs;
       }
     }
+    minExpiresAt = nextMin;
     return deleted;
   }
 
@@ -148,12 +166,24 @@ export function createMemorySessionStore(options?: MemoryStoreOptions): SessionS
     throw new AuthStoreCapacityError(AuthStoreErrorCode.SessionCapacity, maxEntries);
   }
 
+  function cloneSessionRecord(record: ProtectedSessionRecord): ProtectedSessionRecord {
+    return {
+      ...record,
+      createdAt: new Date(record.createdAt.getTime()),
+      expiresAt: new Date(record.expiresAt.getTime()),
+    };
+  }
+
   function insert(record: ProtectedSessionRecord): void {
-    const copy = { ...record };
+    const copy = cloneSessionRecord(record);
     const mapKey = key(copy.applicationId, copy.sessionIdHash);
     sessions.set(mapKey, copy);
     users(copy.applicationId).add(copy.userLookup, mapKey);
     byApp.add(copy.applicationId, mapKey);
+    const expMs = copy.expiresAt.getTime();
+    if (expMs < minExpiresAt) {
+      minExpiresAt = expMs;
+    }
   }
 
   const store: SessionStore & { [MEMORY_SESSION_STORE_BRAND]: true } = {
@@ -187,7 +217,7 @@ export function createMemorySessionStore(options?: MemoryStoreOptions): SessionS
       // Track use so fair-share eviction takes the least recently used session.
       usersByApp.get(record.applicationId)?.touch(record.userLookup, mapKey);
       byApp.touch(record.applicationId, mapKey);
-      return record;
+      return cloneSessionRecord(record);
     },
     async deleteByIdHash(q) {
       return removeEntry(key(q.applicationId, q.sessionIdHash));
@@ -275,6 +305,14 @@ export function createMemoryLoginTransactionStore(
     }
   }
 
+  function cloneLoginTransaction(record: ProtectedLoginTransaction): ProtectedLoginTransaction {
+    return {
+      ...record,
+      createdAt: new Date(record.createdAt.getTime()),
+      expiresAt: new Date(record.expiresAt.getTime()),
+    };
+  }
+
   const store: LoginTransactionStore & { [MEMORY_TRANSACTION_STORE_BRAND]: true } = {
     [MEMORY_TRANSACTION_STORE_BRAND]: true,
     supportsClientBucket: true,
@@ -285,7 +323,7 @@ export function createMemoryLoginTransactionStore(
       } else {
         makeRoom(record.createdAt);
       }
-      const copy = { ...record };
+      const copy = cloneLoginTransaction(record);
       transactions.set(mapKey, copy);
       byBinding.add(bindingKey(copy.applicationId, copy.browserBindingHash), mapKey);
       byClient.add(clientKey(copy, mapKey), mapKey);
@@ -301,7 +339,7 @@ export function createMemoryLoginTransactionStore(
         return null;
       }
       removeEntry(mapKey);
-      return record as ConsumedLoginTransaction;
+      return cloneLoginTransaction(record) as ConsumedLoginTransaction;
     },
     async countForBinding(q) {
       return byBinding.size(bindingKey(q.applicationId, q.browserBindingHash));
