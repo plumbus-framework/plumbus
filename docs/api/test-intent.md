@@ -89,6 +89,13 @@ After the same validation pipeline, reads a JSON fixture file, validates it agai
 }
 ```
 
+#### Fixture caching and invalidation
+
+`runSafeReply` caches parsed raw fixture JSON in a bounded **64-entry LRU** cache keyed by resolved fixture path so repeated sandbox requests avoid redundant disk reads and `JSON.parse` calls:
+
+- **Async `stat` validation & racy-mtime guard:** Each request checks file metadata asynchronously (`stat(..., { bigint: true })` comparing `mtimeNs`, `ctimeNs`, `size`, `ino`, and `dev`). A freshly written fixture is only cached when metadata is identical before and after reading and both `mtime` and `ctime` are outside a 10 ms racy-mtime window, preventing stale cache entries on coarse-tick same-length overwrites while immediately invalidating on-disk edits or deletions.
+- **Per-request schema evaluation:** Cached raw JSON is deep-cloned and passed through `cap.output.safeParse()` fresh on every request. Transforms (such as `Date`, `Buffer`, or class instances with `toJSON()`), dynamic `.default()` factories, and dynamic `.refine()` predicates run with identical semantics on cold and warm requests, and caller mutations never poison cached fixture data.
+
 Mode resolution order:
 
 1. `X-Plumbus-Test-Mode` header if it matches an entry in `test.modes`

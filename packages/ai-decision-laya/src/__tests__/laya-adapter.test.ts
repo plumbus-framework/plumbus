@@ -85,6 +85,75 @@ describe('Laya decision adapter', () => {
     ).toThrow();
   });
 
+  describe('routing identity validation and error metadata preservation', () => {
+    it('rejects missing routing while preserving model, usage, and configured cost', async () => {
+      const { routing: _omitted, ...withoutRouting } = wire;
+      const fetch = vi
+        .fn<typeof globalThis.fetch>()
+        .mockResolvedValue(Response.json(withoutRouting));
+      await expect(
+        createLayaDecisionAdapter({
+          baseUrl: 'http://localhost:8080/v1',
+          costPerRequestUsd: 0.002,
+          fetch,
+        }).decide(request),
+      ).rejects.toMatchObject({
+        kind: 'invalid_response',
+        provider: 'laya',
+        message: 'Laya response is missing checkpoint routing identity',
+        model: 'laya-rl-agent',
+        usage: { inputTokens: 90, outputTokens: 0, totalTokens: 90 },
+        cost: 0.002,
+      });
+    });
+
+    it.each<[string, unknown]>([
+      ['null', null],
+      ['array', []],
+      ['string primitive', 'multilingual'],
+      ['number primitive', 123],
+      ['boolean primitive', true],
+    ])('rejects %s routing in wire response while preserving billing metadata', async (_label, badRouting) => {
+      const fetch = vi
+        .fn<typeof globalThis.fetch>()
+        .mockResolvedValue(Response.json({ ...wire, routing: badRouting }));
+      await expect(
+        createLayaDecisionAdapter({
+          baseUrl: 'http://localhost:8080/v1',
+          costPerRequestUsd: 0.003,
+          fetch,
+        }).decide(request),
+      ).rejects.toMatchObject({
+        kind: 'invalid_response',
+        provider: 'laya',
+        model: 'laya-rl-agent',
+        usage: { inputTokens: 90, outputTokens: 0, totalTokens: 90 },
+        cost: 0.003,
+      });
+    });
+
+    it('preserves model, usage, and configured cost when provider answers fail validation', async () => {
+      const fetch = vi
+        .fn<typeof globalThis.fetch>()
+        .mockResolvedValue(
+          Response.json({ ...wire, answers: { cancel: { type: 'noul', noul: 2 } } }),
+        );
+      await expect(
+        createLayaDecisionAdapter({
+          baseUrl: 'http://localhost:8080/v1',
+          costPerRequestUsd: 0.005,
+          fetch,
+        }).decide(request),
+      ).rejects.toMatchObject({
+        kind: 'invalid_response',
+        provider: 'laya',
+        model: 'laya-rl-agent',
+        usage: { inputTokens: 90, outputTokens: 0, totalTokens: 90 },
+        cost: 0.005,
+      });
+    });
+  });
+
   // The subprocess runs the whole Python suite, including HTTP server shutdowns.
   // Let its own deadline report failures before Vitest's outer timeout fires.
   it('passes the Python service contract tests without downloading models', () => {

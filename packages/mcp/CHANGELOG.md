@@ -1,5 +1,11 @@
 # @plumbus/mcp changelog
 
+## Unreleased
+
+- **O(1) task session-binding eviction and terminal release.** Track force-evicted bindings and per-session terminal/collected bindings in dedicated insertion-ordered indexes instead of scanning all bindings at capacity or during periodic expiry sweeps.
+- **Guard `liveAmong` reconciliation against stale binding races.** Capture each unknown binding's object identity before awaiting `liveAmong` in `reserveTaskBinding` so a stale result cannot mark a newly re-reserved binding for the same `taskId` as terminal.
+- **Clarify release-order semantics.** Evicted task bindings past `MAX_RETAINED_EVICTED_BINDINGS` are released earliest-evicted first; at `maxLiveTasksPerSession`, collected (delivered) terminal bindings are released in collection order first, followed by other finished bindings in terminal transition order (the order the server learned they finished).
+
 ## 0.7.5 — 2026-12-28
 
 Needs `@plumbus/core` 0.8.12 (peer `">=0.8.12 <0.9.0"`).
