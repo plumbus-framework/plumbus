@@ -475,19 +475,11 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
         proxyCache.set(obj, leafCopy);
         return leafCopy as unknown as V;
       }
-      // Cross-realm / subclassed / custom-toJSON leaf: preserve object identity and mark
-      // uncapturedAlternateState so deferred (>16 KiB) cross-version fallback never runs
-      // against live mutable alternate-only state.
-      if (
-        nodeTypes.isDate(obj) ||
-        obj instanceof URL ||
-        nodeTypes.isRegExp(obj) ||
-        ArrayBuffer.isView(obj) ||
-        nodeTypes.isArrayBuffer(obj) ||
-        nodeTypes.isSharedArrayBuffer(obj)
-      ) {
-        uncapturedAlternateState = true;
-      }
+      // Any leaf that could not be safely cloned (boxed primitives, Promises, WeakMaps,
+      // WeakSets, cross-realm/subclassed/tagged leaves, custom Buffer.toJSON) keeps its
+      // identity and marks `uncapturedAlternateState` so deferred (>16 KiB) cross-version
+      // fallback never runs against live mutable alternate-only state.
+      uncapturedAlternateState = true;
       return val;
     }
 
@@ -1092,14 +1084,14 @@ export async function runIdempotent<T>(
   }
 
   // Compute the alternate version's hash synchronously before `store.claim()` for
-  // non-isolated graphs unless cumulative binary bytes exceed 16 KiB (where eager v1
-  // byte enumeration would stall the event loop). When deferred, cross-version fallback
-  // only runs if every visited node was cleanly snapshotted (zero uncaptured alternate-only
-  // state such as custom toJSON, custom Map/Set iterators, tagged views, or Date/URL subclasses).
+  // non-isolated graphs unless v2 is primary and cumulative binary bytes exceed 16 KiB
+  // (where eager v1 byte enumeration would stall the event loop). When `legacyPrimary`
+  // is true, the alternate hash is v2 (always fast O(N)), so always compute it pre-claim
+  // (avoiding symbol-keyed / uncaptured v1-primary races). When deferred, cross-version
+  // fallback only runs if every visited node was cleanly snapshotted.
+  const deferAlternate = !legacyPrimary && viewDefersAlternateHash();
   const eagerFallbackHash =
-    !hashSnapshot.ok && !viewDefersAlternateHash()
-      ? alternateHash(hashView, legacyPrimary)
-      : undefined;
+    !hashSnapshot.ok && !deferAlternate ? alternateHash(hashView, legacyPrimary) : undefined;
 
   const verify = (_input?: unknown): void => {
     let current: string;
@@ -1219,7 +1211,7 @@ export async function runIdempotent<T>(
       let alternate: string | undefined;
       if (hashSnapshot.ok) {
         alternate = alternateHash(hashSnapshot.value, legacyPrimary);
-      } else if (!viewDefersAlternateHash()) {
+      } else if (!deferAlternate) {
         alternate = eagerFallbackHash;
       } else {
         // Large cumulative binary views (>16 KiB) in a non-isolated graph: compute alternate
@@ -1300,11 +1292,6 @@ export async function runIdempotent<T>(
   /** The result is in the business transaction: stored if, and only if, that commits. */
   let storedInTransaction = false;
   const storeInTransaction = async (scope: TransactionScope, output: unknown): Promise<void> => {
-    // For non-isolated graphs, re-verify before committing so a mid-handler caller mutation
-    // rolls back the transaction instead of storing a result under the original input hash.
-    if (!isolated.ok) {
-      verify(parsed.data);
-    }
     storedInTransaction =
       scope.db !== undefined &&
       (await store.completeInTransaction?.(scope.db, storeKey, output, completion)) === true;
@@ -1360,19 +1347,6 @@ export async function runIdempotent<T>(
     release({ status: 'failed' });
     await abort();
     return result;
-  }
-
-  // For non-isolated graphs without a transactional commit hook, verify before storing the
-  // result so a caller mutating live input mid-handler never poisons future retries.
-  if (!isolated.ok && !storedInTransaction) {
-    try {
-      verify(parsed.data);
-    } catch (err) {
-      release({ status: 'failed' });
-      await abort();
-      if (isPlumbusError(err)) return failure(err);
-      throw err;
-    }
   }
 
   const complete = (): Promise<void> =>

@@ -2221,64 +2221,93 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     const mapRaceRes = await mapRacePromise;
     expect(mapRaceRes.success === false && mapRaceRes.error.code).toBe('idempotency_conflict');
 
-    // 11b: Non-isolated mixed graph preserves object/private-field/symbol/custom-Map/shared-buffer
-    //      identity AND rejects mid-handler caller mutation with idempotency_conflict without
-    //      storing the mutated result so a retry with the original input runs cleanly.
-    let mixedGateResolve!: () => void;
-    let mixedEnteredResolve!: () => void;
-    const mixedGate = new Promise<void>((r) => {
-      mixedGateResolve = r;
-    });
-    const mixedEntered = new Promise<void>((r) => {
-      mixedEnteredResolve = r;
-    });
-    const mixedPauseCap = defineCapability({
-      name: 'mixedPauseCap',
+    // 11b: Non-isolated mixed graphs preserve object/private-field/symbol/custom-Map/shared-buffer
+    //      identity AND allow handlers to mutate their own parsed input (e.g. sort/trim/lazy cache)
+    //      without rejecting after execution or re-running side effects on retries (R12 regressions).
+    class Money {
+      #cached?: number;
+      constructor(readonly raw: string) {}
+      get total(): number {
+        this.#cached ??= Number(this.raw);
+        return this.#cached;
+      }
+    }
+    let sortRuns = 0;
+    const sortCap = defineCapability({
+      name: 'moneySortCap',
       domain: 'billing',
       kind: 'action',
       access: { roles: ['admin'] },
       idempotency: { mode: 'required', ttl: '1h' },
       input: z.object({
-        meta: z.instanceof(TagMeta),
-        bytes: z.instanceof(Uint8Array),
-        byBytes: z.instanceof(Map),
+        amount: z.string().transform((s) => new Money(s)),
+        tags: z.array(z.string()),
+        email: z.string(),
       }),
-      output: z.object({ byte: z.number(), mapped: z.string().optional() }),
+      output: z.object({ total: z.number(), tags: z.array(z.string()), email: z.string() }),
       effects,
       handler: async (_ctx, input) => {
-        mixedEnteredResolve();
-        await mixedGate;
-        return {
-          byte: input.bytes[0] ?? -1,
-          mapped: input.byBytes.get(input.bytes) as string | undefined,
-        };
+        sortRuns += 1;
+        input.tags.sort();
+        input.email = input.email.trim();
+        return { total: input.amount.total, tags: [...input.tags], email: input.email };
       },
     });
-    const mixedBytes = new Uint8Array([7]);
-    const mixedPromise = executeIdempotent(
-      mixedPauseCap,
-      ctx,
-      { meta: new TagMeta('m'), bytes: mixedBytes, byBytes: new Map([[mixedBytes, 'ok']]) },
-      { key: 'r10-mixed-pause', store: r10Store },
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const res = await executeIdempotent(
+        sortCap,
+        ctx,
+        { amount: '42', tags: ['b', 'a'], email: ' a@b.com ' },
+        { key: 'r12-handler-mutates-own-input', store: r10Store },
+      );
+      expect(res).toMatchObject({
+        success: true,
+        replayed: attempt > 0,
+        data: { total: 42, tags: ['a', 'b'], email: 'a@b.com' },
+      });
+    }
+    expect(sortRuns).toBe(1);
+
+    // R12 cross-version probes: tagged boxed primitive / WeakMap alongside >16 KiB view, and
+    // v1-primary enumerable symbol key mutated during claim all conflict instead of replaying.
+    const boxedB = Object.assign(new Number(1), { tag: 'b' });
+    await seedRecord(
+      'r12-boxed-16k',
+      legacyIdempotencyPayloadHash({ b: boxedB, pad: new Uint8Array(16_385) }),
+      { tag: 'wrong-boxed' },
     );
-    await mixedEntered;
-    mixedBytes[0] = 9;
-    mixedGateResolve();
-    const mixedFirst = await mixedPromise;
-    expect(mixedFirst.success === false && mixedFirst.error.code).toBe('idempotency_conflict');
-    // Retry with the original byte 7 runs cleanly and stores [7, 'ok'] (never replaying 9).
-    const retryBytes = new Uint8Array([7]);
-    const mixedRetry = await executeIdempotent(
-      mixedPauseCap,
+    const boxedA = Object.assign(new Number(1), { tag: 'a' });
+    const boxedRace = executeIdempotent(
+      getterLegacyCap,
       ctx,
-      { meta: new TagMeta('m'), bytes: retryBytes, byBytes: new Map([[retryBytes, 'ok']]) },
-      { key: 'r10-mixed-pause', store: r10Store },
+      { b: boxedA, pad: new Uint8Array(16_385) },
+      { key: 'r12-boxed-16k', store: r10Store },
     );
-    expect(mixedRetry).toMatchObject({
-      success: true,
-      replayed: false,
-      data: { byte: 7, mapped: 'ok' },
-    });
+    boxedA.tag = 'b';
+    const boxedRes = await boxedRace;
+    expect(boxedRes.success === false && boxedRes.error.code).toBe('idempotency_conflict');
+
+    const prevV1Env = process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION;
+    process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION = 'v1';
+    try {
+      const sym = Symbol.for('r12-sym');
+      const symObjB = { pad: new Uint8Array(16_385), [sym]: 'b' };
+      await seedRecord('r12-v1-sym', hashIdempotencyPayload(symObjB), { tag: 'wrong-sym-v2' });
+      const symObjA = { pad: new Uint8Array(16_385), [sym]: 'a' };
+      const symRace = executeIdempotent(getterLegacyCap, ctx, symObjA, {
+        key: 'r12-v1-sym',
+        store: r10Store,
+      });
+      symObjA[sym] = 'b';
+      const symRes = await symRace;
+      expect(symRes.success === false && symRes.error.code).toBe('idempotency_conflict');
+    } finally {
+      if (prevV1Env === undefined) {
+        delete process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION;
+      } else {
+        process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION = prevV1Env;
+      }
+    }
 
     // R11 identity checks: private fields, symbol keys, custom-iterator Map subclasses, and
     // tagged+clean views sharing an ArrayBuffer keep exact identity inside the handler.
