@@ -1,6 +1,6 @@
 import type { CapabilityContract, ChatMessage, ExecutionContext } from '@plumbus/core';
 import { trimContextToBudget } from '../budget/context-budget.js';
-import { checkBudgetPreflight } from '../budget/enforcer.js';
+import { evaluateBudgetPreflight } from '../budget/enforcer.js';
 import { createTurnTimeout, type TurnTimeoutHandle } from '../budget/timeout.js';
 import { resolveContextSources } from '../context/resolver.js';
 import type { TraceRecorder } from '../eval/trace.js';
@@ -173,6 +173,7 @@ export async function* runChatTurn(
     const persistence = chat.persistence?.messageContent ?? 'server';
     const saveToDb = chat.persistence?.saveToDb ?? true;
     let turnTimeout: TurnTimeoutHandle | undefined;
+    let prefetchAbort: AbortController | undefined;
 
     try {
       // In ephemeral mode (`saveToDb: false`) there's no chat_session row to
@@ -225,55 +226,209 @@ export async function* runChatTurn(
         return;
       }
 
-      // Ordinal: when DB-backed, count existing rows. When ephemeral, the
-      // client-supplied history length is the best proxy (the new user message
-      // about to be sent makes this turn ordinal N = past message count).
-      const ordinal = saveToDb
-        ? await sessionStore.countTurns(ctx, args.sessionId)
-        : (args.clientHistory?.length ?? 0);
+      const policy = chat.policy ?? {};
+      const toolCallingEnabled = policy.toolCalling?.enabled === true;
+      const toolOrchestration = policy.toolCalling?.orchestration ?? 'staged';
+      const compatibilityFailure = toolAiOverrideCompatibilityFailure(ctx, chat);
+      const includeLastTurns = chat.history?.includeLastTurns ?? 8;
+      const summarizationEnabled = Boolean(saveToDb && chat.history?.summarize?.thresholdTurns);
+      const needsHistoryWindow =
+        !args.trustedHistory && persistence !== 'client' && !summarizationEnabled;
+      const hasPerSessionBudget = Boolean(
+        saveToDb &&
+          chat.budget?.perSession &&
+          (chat.budget.perSession.turns !== undefined ||
+            chat.budget.perSession.costUsd !== undefined ||
+            chat.budget.perSession.tokens !== undefined ||
+            chat.budget.perSession.userMessages !== undefined),
+      );
+
+      turnTimeout = createTurnTimeout(
+        args.signal,
+        (chat.budget?.timeout?.perTurnSeconds ?? 120) * 1000,
+      );
+
+      // Wrap concurrent pre-turn promises so a sibling rejection never triggers
+      // an unhandled rejection if budget preflight or a pre-turn guard short-circuits.
+      type SettledBox<T> = { ok: true; value: T } | { ok: false; error: unknown };
+      const settle = <T>(p: Promise<T>): Promise<SettledBox<T>> =>
+        p.then(
+          (value) => ({ ok: true as const, value }),
+          (error) => ({ ok: false as const, error }),
+        );
+
+      const ephemeralCap = !saveToDb ? chat.budget?.perSession?.userMessages : undefined;
+      const ephemeralCapExceeded =
+        ephemeralCap !== undefined &&
+        (args.clientHistory ?? []).filter((m) => m.role === 'user').length + 1 > ephemeralCap;
+
+      // Pure 0-RTT pre-check: only prefetch context sources concurrently with
+      // budget/history when no synchronous guard, cooldown, or custom pre-turn
+      // guard could block before context resolution.
+      const audiencePolicy = policy.audience;
+      const audienceLikelyAllowed =
+        !audiencePolicy ||
+        (audiencePolicy.mode ?? 'strict') === 'permissive' ||
+        (audiencePolicy.roles.includes(args.audience) && ctx.security.hasRole(args.audience));
+      const allowedLocales = policy.scope?.locales;
+      const localeLikelyAllowed =
+        !allowedLocales || allowedLocales.length === 0 || allowedLocales.includes(args.locale);
+      const canPrefetchContext =
+        !compatibilityFailure &&
+        !ephemeralCapExceeded &&
+        audienceLikelyAllowed &&
+        localeLikelyAllowed &&
+        !policy.behavioral?.cooldowns?.length &&
+        !policy.custom?.length &&
+        (chat.context?.length ?? 0) > 0;
+
+      // Wave 2: overlap independent read-only pre-turn I/O (budget scopes,
+      // turn count when not already covered by perSession/listTurns, history
+      // window / summarization list, and context source resolution).
+      const budgetPromise = saveToDb
+        ? settle(
+            evaluateBudgetPreflight(ctx, {
+              chatName: chat.name,
+              userId: session.userId,
+              tenantId: session.tenantId,
+              sessionId: args.sessionId,
+              budget: chat.budget,
+              sessionStore: opts?.sessionStore,
+            }),
+          )
+        : undefined;
+
+      const allTurnsPromise = summarizationEnabled
+        ? settle(sessionStore.listTurns(ctx, args.sessionId))
+        : undefined;
+
+      const historyPromise = needsHistoryWindow
+        ? settle(
+            loadHistoryWindow(
+              ctx,
+              args.sessionId,
+              includeLastTurns,
+              persistence,
+              opts?.sessionStore,
+            ),
+          )
+        : undefined;
+
+      const countTurnsPromise =
+        saveToDb && !hasPerSessionBudget && !summarizationEnabled
+          ? settle(sessionStore.countTurns(ctx, args.sessionId))
+          : undefined;
+
+      let contextPromise:
+        | Promise<SettledBox<Awaited<ReturnType<typeof resolveContextSources>>>>
+        | undefined;
+      if (canPrefetchContext) {
+        prefetchAbort = new AbortController();
+        const prefetchSignal =
+          typeof AbortSignal.any === 'function'
+            ? AbortSignal.any([turnTimeout.signal, prefetchAbort.signal])
+            : turnTimeout.signal;
+        contextPromise = settle(
+          resolveContextSources(
+            ctx,
+            chat.context ?? [],
+            {
+              sessionId: args.sessionId,
+              ordinal: 0,
+              userId: session.userId,
+              tenantId: session.tenantId,
+              audience: args.audience,
+              locale: args.locale,
+              signal: prefetchSignal,
+              traceId: turnId,
+              contextTokenBudget: chat.budget?.contextTokens,
+              userMessage: args.userMessage,
+              applyDefaultAudienceFilter: policy.audience !== undefined,
+            },
+            {
+              perSourceTimeoutMs: chat.contextResolution?.perSourceTimeoutMs ?? 5000,
+              onError: 'skip',
+            },
+          ),
+        );
+      }
+
+      // Resolve budget + ordinal first so budget denial always short-circuits
+      // BEFORE emitting `source.added` or making any LLM call.
+      const budgetBox = budgetPromise ? await budgetPromise : undefined;
+      let budgetError: unknown;
+      let sessionAggregateTurns: number | undefined;
+      if (budgetBox) {
+        if (!budgetBox.ok) {
+          budgetError = budgetBox.error;
+        } else {
+          if (budgetBox.value.sessionAggregate) {
+            sessionAggregateTurns = budgetBox.value.sessionAggregate.turns;
+          }
+          if (budgetBox.value.violation) {
+            budgetError = budgetBox.value.violation;
+          }
+        }
+      }
+
+      // Ordinal: when DB-backed, reuse perSession aggregate turns (when evaluated)
+      // or summarization's full turn list, falling back to countTurns. When
+      // ephemeral, clientHistory length is the proxy.
+      let ordinal: number;
+      let prefetchedAllTurns: Awaited<ReturnType<typeof sessionStore.listTurns>> | undefined;
+      if (!saveToDb) {
+        ordinal = args.clientHistory?.length ?? 0;
+      } else if (sessionAggregateTurns !== undefined) {
+        ordinal = sessionAggregateTurns;
+      } else if (allTurnsPromise) {
+        if (budgetError) {
+          ordinal = 0;
+        } else {
+          const allTurnsBox = await allTurnsPromise;
+          if (!allTurnsBox.ok) throw allTurnsBox.error;
+          prefetchedAllTurns = allTurnsBox.value;
+          ordinal = prefetchedAllTurns.length;
+        }
+      } else if (countTurnsPromise) {
+        const countBox = await countTurnsPromise;
+        if (countBox.ok) {
+          ordinal = countBox.value;
+        } else if (budgetError) {
+          ordinal = 0;
+        } else {
+          throw countBox.error;
+        }
+      } else {
+        ordinal = 0;
+      }
+
       emit({ type: 'turn.started', turnId, ordinal });
 
       // Per-tenant / per-user / per-day budgets aggregate across sessions —
       // they require DB. Per-session message-cap is enforced inline below
       // (against clientHistory) when ephemeral.
-      if (saveToDb) {
-        await checkBudgetPreflight(ctx, {
-          chatName: chat.name,
-          userId: session.userId,
-          tenantId: session.tenantId,
-          sessionId: args.sessionId,
-          budget: chat.budget,
-          sessionStore: opts?.sessionStore,
+      if (budgetError) {
+        prefetchAbort?.abort();
+        throw budgetError;
+      }
+      if (ephemeralCapExceeded && ephemeralCap !== undefined) {
+        prefetchAbort?.abort();
+        emit({
+          type: 'notice',
+          code: 'chat.budget_exceeded',
+          message: `Session message cap reached (${ephemeralCap})`,
         });
-      } else {
-        const cap = chat.budget?.perSession?.userMessages;
-        if (cap !== undefined) {
-          const priorUserMessages = (args.clientHistory ?? []).filter(
-            (m) => m.role === 'user',
-          ).length;
-          // +1 for the incoming turn's user message
-          if (priorUserMessages + 1 > cap) {
-            emit({
-              type: 'notice',
-              code: 'chat.budget_exceeded',
-              message: `Session message cap reached (${cap})`,
-            });
-            emit({
-              type: 'turn.failed',
-              code: 'chat.budget_exceeded',
-              message: `Session message cap reached (${cap})`,
-            });
-            emitter.end();
-            return;
-          }
-        }
+        emit({
+          type: 'turn.failed',
+          code: 'chat.budget_exceeded',
+          message: `Session message cap reached (${ephemeralCap})`,
+        });
+        emitter.end();
+        return;
       }
 
-      const policy = chat.policy ?? {};
-      const toolCallingEnabled = policy.toolCalling?.enabled === true;
-      const toolOrchestration = policy.toolCalling?.orchestration ?? 'staged';
-      const compatibilityFailure = toolAiOverrideCompatibilityFailure(ctx, chat);
       if (compatibilityFailure) {
+        prefetchAbort?.abort();
         emit(compatibilityFailure);
         return;
       }
@@ -288,10 +443,6 @@ export async function* runChatTurn(
       let skipAnswerGeneration = false;
       let proposalCommitted = false;
       const { preTurnGuards, postTurnGuards } = compilePolicy(policy);
-      turnTimeout = createTurnTimeout(
-        args.signal,
-        (chat.budget?.timeout?.perTurnSeconds ?? 120) * 1000,
-      );
       const turnCtx = {
         sessionId: args.sessionId,
         ordinal,
@@ -321,6 +472,7 @@ export async function* runChatTurn(
         const verdict = await guard(turnCtx, guardState);
         trace?.recordGuard(guard.name || 'anonymous', verdict);
         if (verdict.decision === 'block') {
+          prefetchAbort?.abort();
           if (verdict.emit) emit(verdict.emit as ChatEvent);
           // Do not re-record cooldown when the block itself is an active cooldown —
           // otherwise retries extend the lockout forever.
@@ -345,10 +497,17 @@ export async function* runChatTurn(
         }
       }
 
-      const resolvedRaw = await resolveContextSources(ctx, chat.context ?? [], turnCtx, {
-        perSourceTimeoutMs: chat.contextResolution?.perSourceTimeoutMs ?? 5000,
-        onError: 'skip',
-      });
+      let resolvedRaw: Awaited<ReturnType<typeof resolveContextSources>>;
+      if (contextPromise) {
+        const ctxBox = await contextPromise;
+        if (!ctxBox.ok) throw ctxBox.error;
+        resolvedRaw = ctxBox.value;
+      } else {
+        resolvedRaw = await resolveContextSources(ctx, chat.context ?? [], turnCtx, {
+          perSourceTimeoutMs: chat.contextResolution?.perSourceTimeoutMs ?? 5000,
+          onError: 'skip',
+        });
+      }
       trace?.recordResolved(resolvedRaw);
 
       for (const src of resolvedRaw.sourceRefs) {
@@ -362,13 +521,13 @@ export async function* runChatTurn(
         resolved = { ...trimmed, sourceRefs: resolvedRaw.sourceRefs };
       }
 
-      const includeLastTurns = chat.history?.includeLastTurns ?? 8;
-      const summarizationEnabled = Boolean(saveToDb && chat.history?.summarize?.thresholdTurns);
-
       // Summarizer reads chat_turn rows. Skip completely unless summarization is enabled.
-      const allTurns = summarizationEnabled
-        ? await sessionStore.listTurns(ctx, args.sessionId)
-        : undefined;
+      let allTurns = prefetchedAllTurns;
+      if (allTurns === undefined && allTurnsPromise) {
+        const allTurnsBox = await allTurnsPromise;
+        if (!allTurnsBox.ok) throw allTurnsBox.error;
+        allTurns = allTurnsBox.value;
+      }
       const summaryResult =
         allTurns && chat.history?.summarize?.thresholdTurns
           ? await maybeSummarize(
@@ -399,14 +558,12 @@ export async function* runChatTurn(
             ? Math.max(includeLastTurns, Math.max(0, allTurns.length - effectiveSummaryTurnCount))
             : includeLastTurns;
         historyMessages = selectHistoryWindow(allTurns, windowSize);
+      } else if (historyPromise) {
+        const histBox = await historyPromise;
+        if (!histBox.ok) throw histBox.error;
+        historyMessages = histBox.value;
       } else {
-        historyMessages = await loadHistoryWindow(
-          ctx,
-          args.sessionId,
-          includeLastTurns,
-          persistence,
-          opts?.sessionStore,
-        );
+        historyMessages = [];
       }
 
       const systemPrompt = buildSystemPrompt({
@@ -1206,6 +1363,7 @@ export async function* runChatTurn(
       const message = clientSafeErrorMessage(ctx, err, 'turn');
       emit({ type: 'turn.failed', code: 'chat.turn_error', message });
     } finally {
+      prefetchAbort?.abort();
       turnTimeout?.dispose();
       emitter.end();
     }

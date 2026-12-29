@@ -759,4 +759,210 @@ describe('registerChatRoutes', () => {
     expect(await runDisconnectCase(undefined)).toBe(false);
     expect(await runDisconnectCase(true)).toBe(true);
   });
+
+  it('applies SSE backpressure when client socket is paused so writableLength stays bounded', async () => {
+    const net = await import('node:net');
+    const app = Fastify();
+    let peakWritableLength = 0;
+    app.addHook('onRequest', async (_req, reply) => {
+      const origWrite = reply.raw.write.bind(reply.raw);
+      reply.raw.write = ((...args: Parameters<typeof origWrite>) => {
+        const ok = origWrite(...args);
+        if (reply.raw.writableLength > peakWritableLength) {
+          peakWritableLength = reply.raw.writableLength;
+        }
+        return ok;
+      }) as typeof reply.raw.write;
+    });
+
+    // ~4 MiB burst across 500 context sources
+    const manySources = Array.from({ length: 500 }, (_, i) => ({
+      kind: 'static' as const,
+      id: `src-${i}-${'S'.repeat(4000)}`,
+      resolve: async () => ({
+        items: [{ id: `item-${i}`, kind: 'text' as const, content: 'ok' }],
+        sources: [{ id: `src-${i}`, title: 'T'.repeat(4000) }],
+        estimatedTokens: 1,
+      }),
+    }));
+    const chat = defineChat({
+      name: 'bpChat',
+      access: {},
+      streaming: true,
+      persistence: { saveToDb: false, messageContent: 'client' },
+      context: manySources,
+    });
+
+    registerChatRoutes(
+      app,
+      {
+        authAdapter: {
+          authenticate: async () => ({
+            userId: 'u1',
+            roles: ['user'],
+            scopes: [],
+            provider: 'test',
+          }),
+        },
+        createDependencies: () =>
+          depsFromContext(
+            createTestContext({
+              auth: { userId: 'u1', roles: ['user'], scopes: [], provider: 'test' },
+              ai: mockAI({ generate: inScopeResponse }),
+            }),
+          ),
+      } as never,
+      [chat],
+    );
+
+    await app.listen({ port: 0, host: '127.0.0.1' });
+    const port = (app.server.address() as { port: number }).port;
+    const body = JSON.stringify({
+      sessionId: '00000000-0000-4000-8000-000000000091',
+      userMessage: 'hi',
+      audience: 'user',
+      locale: 'en',
+    });
+
+    let totalBytes = 0;
+    let tail = '';
+    await new Promise<void>((resolve, reject) => {
+      const sock = net.connect(port, '127.0.0.1', () => {
+        sock.write(
+          `POST /chat/bpChat/turn HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ok\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`,
+        );
+        sock.pause();
+        setTimeout(() => sock.resume(), 150);
+      });
+      sock.on('data', (chunk) => {
+        totalBytes += chunk.length;
+        tail = (tail + chunk.toString('utf8')).slice(-4096);
+        if (tail.includes('\r\n0\r\n\r\n')) {
+          sock.end();
+          resolve();
+        }
+      });
+      sock.on('end', resolve);
+      sock.on('error', reject);
+    });
+
+    await app.close();
+    // Entire ~2+ MiB stream arrived intact, while peak server buffer stayed well under 256 KiB.
+    expect(totalBytes).toBeGreaterThan(2_000_000);
+    expect(tail).toContain('"type":"turn.completed"');
+    expect(peakWritableLength).toBeLessThan(256 * 1024);
+  });
+
+  it('resolves cleanly without hanging or leaking listeners when client drops mid-SSE during backpressure drain wait', async () => {
+    const net = await import('node:net');
+    const app = Fastify();
+    let hitBackpressure = false;
+    let backpressureResolve!: () => void;
+    const backpressureHit = new Promise<void>((resolve) => {
+      backpressureResolve = resolve;
+    });
+    let capturedRaw: { listenerCount(event: string): number } | undefined;
+
+    app.addHook('onRequest', async (_req, reply) => {
+      capturedRaw = reply.raw;
+      const origWrite = reply.raw.write.bind(reply.raw);
+      reply.raw.write = ((...args: Parameters<typeof origWrite>) => {
+        const ok = origWrite(...args);
+        if (ok === false && !hitBackpressure) {
+          hitBackpressure = true;
+          backpressureResolve();
+        }
+        return ok;
+      }) as typeof reply.raw.write;
+    });
+
+    const manySources = Array.from({ length: 600 }, (_, i) => ({
+      kind: 'static' as const,
+      id: `drop-${i}-${'X'.repeat(4000)}`,
+      resolve: async () => ({
+        items: [{ id: `item-${i}`, kind: 'text' as const, content: 'ok' }],
+        sources: [],
+        estimatedTokens: 1,
+      }),
+    }));
+    const chat = defineChat({
+      name: 'dropBpChat',
+      access: {},
+      streaming: true,
+      persistence: { saveToDb: false, messageContent: 'client' },
+      context: manySources,
+    });
+
+    let afterTurnDoneResolve!: () => void;
+    const afterTurnDone = new Promise<void>((resolve) => {
+      afterTurnDoneResolve = resolve;
+    });
+
+    registerChatRoutes(
+      app,
+      {
+        authAdapter: {
+          authenticate: async () => ({
+            userId: 'u1',
+            roles: ['user'],
+            scopes: [],
+            provider: 'test',
+          }),
+        },
+        createDependencies: () =>
+          depsFromContext(
+            createTestContext({
+              auth: { userId: 'u1', roles: ['user'], scopes: [], provider: 'test' },
+              ai: mockAI({ generate: inScopeResponse }),
+            }),
+          ),
+      } as never,
+      [chat],
+      {
+        abortOnDisconnect: true,
+        afterTurn: async () => {
+          afterTurnDoneResolve();
+        },
+      },
+    );
+
+    await app.listen({ port: 0, host: '127.0.0.1' });
+    const port = (app.server.address() as { port: number }).port;
+    const body = JSON.stringify({
+      sessionId: '00000000-0000-4000-8000-000000000092',
+      userMessage: 'hi',
+      audience: 'user',
+      locale: 'en',
+    });
+
+    const sock = net.connect(port, '127.0.0.1', () => {
+      sock.write(
+        `POST /chat/dropBpChat/turn HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ok\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`,
+      );
+      sock.pause();
+    });
+    sock.on('error', () => {
+      // Expected on abrupt client reset
+    });
+
+    // Wait until the server is actively stalled in waitForSseDrain(), then drop the socket.
+    await backpressureHit;
+    sock.destroy();
+
+    // Server handler must resolve promptly (not hang waiting on drain).
+    await Promise.race([
+      afterTurnDone,
+      new Promise<never>((_, reject) =>
+        setTimeout(
+          () => reject(new Error('SSE handler hung after client drop during drain')),
+          3000,
+        ),
+      ),
+    ]);
+
+    expect(hitBackpressure).toBe(true);
+    // Drain listeners must all be cleaned up (zero drain listener leaks).
+    expect(capturedRaw?.listenerCount('drain')).toBe(0);
+    await app.close();
+  });
 });

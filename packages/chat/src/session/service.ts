@@ -1,4 +1,4 @@
-import type { ExecutionContext } from '@plumbus/core';
+import type { AggregateOptions, ExecutionContext, QueryOptions } from '@plumbus/core';
 import { chatSessionRepo, chatTurnRepo } from '../internal/chat-repos.js';
 import type { ChatSessionRow, ChatTurnRow } from '../types/session.js';
 
@@ -143,7 +143,73 @@ export async function aggregateForBudget(
   if (args.sessionId) query.sessionId = args.sessionId;
   if (args.userId) query.userId = args.userId;
   const queryArg = Object.keys(query).length > 0 ? query : undefined;
-  const findOptions = args.since ? { dateFilters: { recordedAt: { gte: args.since } } } : undefined;
+
+  // ChatTurn is `tenantScoped: true`, so when the requested tenant matches the
+  // active auth context (all normal requests), the repository already enforces
+  // `WHERE tenant_id = auth.tenantId`. Only resolve session IDs explicitly when
+  // querying a different tenant than `ctx.auth.tenantId` (e.g. cross-tenant or
+  // unscoped test contexts).
+  const authTenantId = (ctx.auth as { tenantId?: string } | undefined)?.tenantId;
+  const needsCrossTenantSessionLookup = Boolean(args.tenantId && args.tenantId !== authTenantId);
+
+  let tenantSessionIds: Set<string> | undefined;
+  let sessionIdInFilter: string[] | undefined;
+  if (needsCrossTenantSessionLookup && args.tenantId) {
+    const sessionRows =
+      typeof sessions.findManyFields === 'function'
+        ? await sessions.findManyFields({ tenantId: args.tenantId }, ['id'])
+        : await sessions.findMany({ tenantId: args.tenantId });
+    tenantSessionIds = new Set(sessionRows.map((s) => s.id));
+    if (tenantSessionIds.size === 0) {
+      return { turns: 0, tokens: 0, costUsd: 0, userMessages: 0 };
+    }
+    if (args.sessionId) {
+      if (!tenantSessionIds.has(args.sessionId)) {
+        return { turns: 0, tokens: 0, costUsd: 0, userMessages: 0 };
+      }
+    } else {
+      sessionIdInFilter = [...tenantSessionIds];
+    }
+  }
+
+  // Primary path: push SUM/COUNT/GROUP BY into SQL (returns <= 3 rows instead of
+  // scanning and hydrating every ChatTurn row in JS).
+  if (typeof turns.aggregate === 'function') {
+    const aggOptions: AggregateOptions = {
+      groupBy: 'role',
+      sum: ['tokensIn', 'tokensOut', 'costUsd'],
+      count: true,
+      ...(args.since ? { dateFilters: { recordedAt: { gte: args.since } } } : {}),
+      ...(sessionIdInFilter ? { in: { sessionId: sessionIdInFilter } } : {}),
+    };
+    const aggRows = await turns.aggregate(queryArg, aggOptions);
+    let totalTurns = 0;
+    let tokens = 0;
+    let costUsd = 0;
+    let userMessages = 0;
+    for (const r of aggRows) {
+      const rowCount = Number(r.count ?? 0);
+      totalTurns += rowCount;
+      tokens += Number(r.sum_tokensIn ?? 0) + Number(r.sum_tokensOut ?? 0);
+      costUsd += Number(r.sum_costUsd ?? 0);
+      if (r.role === 'user') userMessages += rowCount;
+    }
+    return {
+      turns: totalTurns,
+      tokens,
+      costUsd,
+      userMessages,
+    };
+  }
+
+  // Fallback path for custom test/mock repositories that do not implement aggregate().
+  const findOptions: QueryOptions | undefined =
+    args.since || sessionIdInFilter
+      ? {
+          ...(args.since ? { dateFilters: { recordedAt: { gte: args.since } } } : {}),
+          ...(sessionIdInFilter ? { in: { sessionId: sessionIdInFilter } } : {}),
+        }
+      : undefined;
   let rows: Pick<
     ChatTurnRow,
     'sessionId' | 'role' | 'tokensIn' | 'tokensOut' | 'costUsd' | 'recordedAt'
@@ -151,10 +217,7 @@ export async function aggregateForBudget(
     typeof turns.findManyFields === 'function'
       ? await turns.findManyFields(queryArg, BUDGET_TURN_FIELDS, findOptions)
       : await turns.findMany(queryArg, findOptions);
-  if (args.tenantId) {
-    const tenantSessionIds = new Set(
-      (await sessions.findMany({ tenantId: args.tenantId })).map((s) => s.id),
-    );
+  if (tenantSessionIds) {
     rows = rows.filter((r) => tenantSessionIds.has(r.sessionId));
   }
   const since = args.since;

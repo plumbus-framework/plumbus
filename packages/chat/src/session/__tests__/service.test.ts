@@ -1,5 +1,7 @@
-import { createTestContext, describe, expect, it } from '@plumbus/core/testing';
+import { createTestContext, describe, expect, it, vi } from '@plumbus/core/testing';
+import { chatSessionEntity } from '../entity.js';
 import { aggregateForBudget, appendTurn, createSession, getOrCreateSession } from '../service.js';
+import { chatTurnEntity } from '../turn-entity.js';
 
 describe('session service', () => {
   it('createSession round-trips', async () => {
@@ -175,5 +177,161 @@ describe('session service', () => {
     expect(agg.turns).toBe(1);
     expect(agg.tokens).toBe(30);
     expect(agg.costUsd).toBe(0.5);
+  });
+
+  it('aggregateForBudget uses turns.aggregate() and skips sessions.findMany for active tenant', async () => {
+    const ctx = createTestContext({
+      auth: {
+        userId: 'u1',
+        tenantId: 'tenant-1',
+        roles: ['user'],
+        scopes: [],
+        provider: 'test',
+      },
+      entities: [chatSessionEntity, chatTurnEntity],
+      enforceTenantScope: true,
+    });
+    const session = await createSession(ctx, {
+      chatName: 'help',
+      userId: 'u1',
+      audience: 'user',
+      locale: 'en',
+      tenantId: 'tenant-1',
+    });
+    const recordedAt = new Date();
+    await appendTurn(
+      ctx,
+      {
+        sessionId: session.id,
+        ordinal: 0,
+        role: 'user',
+        content: 'q',
+        inScope: true,
+        sources: [],
+        tokensIn: 100,
+        tokensOut: 0,
+        costUsd: 0.01,
+        model: 'm',
+        latencyMs: 1,
+        recordedAt,
+        userId: 'u1',
+      },
+      { persistContent: true },
+    );
+    await appendTurn(
+      ctx,
+      {
+        sessionId: session.id,
+        ordinal: 0,
+        role: 'assistant',
+        content: 'a',
+        inScope: true,
+        sources: [],
+        tokensIn: 50,
+        tokensOut: 25,
+        costUsd: 0.04,
+        model: 'm',
+        latencyMs: 1,
+        recordedAt,
+        userId: 'u1',
+      },
+      { persistContent: true },
+    );
+
+    const turnRepo = (ctx.data as Record<string, Record<string, (...args: unknown[]) => unknown>>)
+      .ChatTurn;
+    const sessionRepo = (
+      ctx.data as Record<string, Record<string, (...args: unknown[]) => unknown>>
+    ).ChatSession;
+    if (!turnRepo || !sessionRepo) throw new Error('expected chat repos');
+
+    const aggregateSpy = vi.spyOn(turnRepo, 'aggregate');
+    const findManySpy = vi.spyOn(turnRepo, 'findMany');
+    const findManyFieldsSpy = vi.spyOn(turnRepo, 'findManyFields');
+    const sessionsFindManySpy = vi.spyOn(sessionRepo, 'findMany');
+
+    const since = new Date(recordedAt.getTime() - 60_000);
+    const agg = await aggregateForBudget(ctx, { tenantId: 'tenant-1', since });
+
+    expect(agg).toEqual({ turns: 2, tokens: 175, costUsd: 0.05, userMessages: 1 });
+    expect(aggregateSpy).toHaveBeenCalledTimes(1);
+    expect(aggregateSpy).toHaveBeenCalledWith(undefined, {
+      groupBy: 'role',
+      sum: ['tokensIn', 'tokensOut', 'costUsd'],
+      count: true,
+      dateFilters: { recordedAt: { gte: since } },
+    });
+    expect(findManySpy).not.toHaveBeenCalled();
+    expect(findManyFieldsSpy).not.toHaveBeenCalled();
+    expect(sessionsFindManySpy).not.toHaveBeenCalled();
+  });
+
+  it('aggregateForBudget falls back to findManyFields/findMany when custom mock repo lacks aggregate()', async () => {
+    const now = new Date();
+    const old = new Date(now.getTime() - 48 * 60 * 60 * 1000);
+    const rows = [
+      {
+        sessionId: 's1',
+        role: 'user',
+        tokensIn: 20,
+        tokensOut: 0,
+        costUsd: 0.01,
+        recordedAt: now,
+      },
+      {
+        sessionId: 's1',
+        role: 'assistant',
+        tokensIn: 30,
+        tokensOut: 40,
+        costUsd: 0.04,
+        recordedAt: now,
+      },
+      {
+        sessionId: 's1',
+        role: 'user',
+        tokensIn: 999,
+        tokensOut: 999,
+        costUsd: 9.99,
+        recordedAt: old,
+      },
+    ];
+
+    // Mock with findManyFields only (no aggregate)
+    const ctxFieldsOnly = createTestContext({
+      auth: { userId: 'u1', tenantId: 't1', roles: ['user'], scopes: [], provider: 'test' },
+    });
+    const findManyFields = vi.fn(async () => rows);
+    (ctxFieldsOnly.data as Record<string, unknown>).ChatTurn = {
+      findManyFields,
+      findMany: vi.fn(async () => rows),
+    };
+    const since = new Date(now.getTime() - 60_000);
+    const resFields = await aggregateForBudget(ctxFieldsOnly, {
+      sessionId: 's1',
+      tenantId: 't1',
+      since,
+    });
+    expect(resFields).toEqual({ turns: 2, tokens: 90, costUsd: 0.05, userMessages: 1 });
+    expect(findManyFields).toHaveBeenCalledTimes(1);
+
+    // Mock with findMany only (neither aggregate nor findManyFields)
+    const ctxBare = createTestContext({
+      auth: { userId: 'u1', tenantId: 't1', roles: ['user'], scopes: [], provider: 'test' },
+    });
+    const findMany = vi.fn(async () => rows);
+    (ctxBare.data as Record<string, unknown>).ChatTurn = { findMany };
+    const resBare = await aggregateForBudget(ctxBare, {
+      sessionId: 's1',
+      tenantId: 't1',
+      since,
+    });
+    expect(resBare).toEqual({ turns: 2, tokens: 90, costUsd: 0.05, userMessages: 1 });
+    expect(findMany).toHaveBeenCalledTimes(1);
+  });
+
+  it('declares composite tenant-scoped indexes on ChatTurn and ChatSession', () => {
+    expect(chatTurnEntity.indexes).toContainEqual(['tenantId', 'recordedAt']);
+    expect(chatTurnEntity.indexes).toContainEqual(['tenantId', 'userId', 'recordedAt']);
+    expect(chatSessionEntity.indexes).toContainEqual(['tenantId', 'userId', 'lastTurnAt']);
   });
 });

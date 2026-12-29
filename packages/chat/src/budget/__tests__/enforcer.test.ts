@@ -1,7 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createTestContext } from '@plumbus/core/testing';
-import { checkBudgetPreflight } from '../enforcer.js';
+import { checkBudgetPreflight, evaluateBudgetPreflight } from '../enforcer.js';
 import { appendTurn, createSession } from '../../session/service.js';
+import { createInMemoryChatSessionStore } from '../../session/in-memory-session-store.js';
 
 describe('checkBudgetPreflight', () => {
   it('throws when perSession token limit is exceeded', async () => {
@@ -173,5 +174,122 @@ describe('checkBudgetPreflight', () => {
         budget: { perSession: { userMessages: 1 } },
       }),
     ).rejects.toMatchObject({ code: 'conflict' });
+  });
+
+  it('evaluates independent budget scopes concurrently via Promise.all', async () => {
+    const ctx = createTestContext();
+    let inFlight = 0;
+    let maxConcurrent = 0;
+    const store = {
+      ...createInMemoryChatSessionStore(),
+      aggregateForBudget: vi.fn(async () => {
+        inFlight += 1;
+        maxConcurrent = Math.max(maxConcurrent, inFlight);
+        await new Promise((r) => setTimeout(r, 25));
+        inFlight -= 1;
+        return { turns: 1, tokens: 10, costUsd: 0.01, userMessages: 1 };
+      }),
+    };
+
+    const t0 = performance.now();
+    const outcome = await evaluateBudgetPreflight(ctx, {
+      chatName: 'help',
+      userId: 'u1',
+      tenantId: 't1',
+      sessionId: 's1',
+      budget: {
+        perSession: { turns: 10 },
+        perUser: { turnsPerHour: 10, turnsPerDay: 100, costUsdPerDay: 5 },
+        perTenant: { costUsdPerDay: 50 },
+      },
+      sessionStore: store,
+    });
+    const elapsed = performance.now() - t0;
+
+    expect(outcome.violation).toBeNull();
+    expect(outcome.sessionAggregate).toEqual({
+      turns: 1,
+      tokens: 10,
+      costUsd: 0.01,
+      userMessages: 1,
+    });
+    expect(store.aggregateForBudget).toHaveBeenCalledTimes(4);
+    expect(maxConcurrent).toBe(4);
+    // 4 × 25ms serially would be >= 100ms; concurrently it completes in ~1 RTT.
+    expect(elapsed).toBeLessThan(90);
+  });
+
+  it('preserves deterministic error priority (session > user hourly > user daily > tenant) even when slower scopes finish last', async () => {
+    const ctx = createTestContext();
+    const makeStore = (delays: {
+      session: number;
+      hourly: number;
+      daily: number;
+      tenant: number;
+    }) => ({
+      ...createInMemoryChatSessionStore(),
+      aggregateForBudget: vi.fn(
+        async (
+          _ctx: unknown,
+          q: { sessionId?: string; userId?: string; tenantId?: string; since?: Date },
+        ) => {
+          const delay = q.sessionId
+            ? delays.session
+            : q.tenantId
+              ? delays.tenant
+              : q.since && Date.now() - q.since.getTime() < 2 * 60 * 60 * 1000
+                ? delays.hourly
+                : delays.daily;
+          await new Promise((r) => setTimeout(r, delay));
+          return { turns: 999, tokens: 999_999, costUsd: 999, userMessages: 999 };
+        },
+      ),
+    });
+
+    // Tenant resolves immediately (0ms), session resolves slowest (30ms) — session must still win.
+    await expect(
+      checkBudgetPreflight(ctx, {
+        chatName: 'help',
+        userId: 'u1',
+        tenantId: 't1',
+        sessionId: 's1',
+        budget: {
+          perSession: { turns: 5 },
+          perUser: { turnsPerHour: 5, turnsPerDay: 5, costUsdPerDay: 5 },
+          perTenant: { costUsdPerDay: 5 },
+        },
+        sessionStore: makeStore({ session: 30, hourly: 15, daily: 5, tenant: 0 }),
+      }),
+    ).rejects.toThrow('Session turn limit exceeded');
+
+    // Without perSession, hourly must beat daily and tenant even when slower.
+    await expect(
+      checkBudgetPreflight(ctx, {
+        chatName: 'help',
+        userId: 'u1',
+        tenantId: 't1',
+        sessionId: 's1',
+        budget: {
+          perUser: { turnsPerHour: 5, turnsPerDay: 5, costUsdPerDay: 5 },
+          perTenant: { costUsdPerDay: 5 },
+        },
+        sessionStore: makeStore({ session: 0, hourly: 25, daily: 5, tenant: 0 }),
+      }),
+    ).rejects.toThrow('User hourly turn limit exceeded');
+
+    // Without perSession/hourly, user daily must beat tenant daily even when slower.
+    await expect(
+      checkBudgetPreflight(ctx, {
+        chatName: 'help',
+        userId: 'u1',
+        tenantId: 't1',
+        sessionId: 's1',
+        budget: {
+          perUser: { turnsPerDay: 5, costUsdPerDay: 5 },
+          perTenant: { costUsdPerDay: 5 },
+        },
+        sessionStore: makeStore({ session: 0, hourly: 0, daily: 25, tenant: 0 }),
+      }),
+    ).rejects.toThrow('User daily turn limit exceeded');
   });
 });
