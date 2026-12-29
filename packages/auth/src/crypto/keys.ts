@@ -144,10 +144,18 @@ export async function resolveKeyring(
   cfg: StorageProtectionConfig,
   applicationId: string,
 ): Promise<Keyring> {
+  // Snapshot config entries synchronously before awaiting secret resolution so
+  // external mutations to `cfg` or `cfg.decryptOnlyKeys` cannot interfere.
+  const activeKeySnapshot = { id: cfg.activeKey.id, value: cfg.activeKey.value };
+  const decryptOnlySnapshot = (cfg.decryptOnlyKeys ?? []).map((entry) => ({
+    id: entry.id,
+    value: entry.value,
+  }));
+
   // 0.3.2 started with a decrypt-only key named `__proto__` but could never use it: skip
   // it with a warning instead of refusing to start. As the active key it broke every
   // login in 0.3.2, so it is still refused there.
-  const decryptOnly = (cfg.decryptOnlyKeys ?? []).filter((entry) => {
+  const decryptOnly = decryptOnlySnapshot.filter((entry) => {
     if (entry.id !== '__proto__') return true;
     console.warn(
       '[@plumbus/auth] ignoring decrypt-only storage protection key id "__proto__": it could ' +
@@ -155,7 +163,7 @@ export async function resolveKeyring(
     );
     return false;
   });
-  const entries = [cfg.activeKey, ...decryptOnly];
+  const entries = [activeKeySnapshot, ...decryptOnly];
   const keysById = new Map<string, Buffer>();
 
   for (const entry of entries) {
@@ -167,9 +175,9 @@ export async function resolveKeyring(
     keysById.set(entry.id, await resolveSecret(entry.value));
   }
 
-  const activeRoot = keysById.get(cfg.activeKey.id);
+  const activeRoot = keysById.get(activeKeySnapshot.id);
   if (!activeRoot) {
-    throw new Error(`Active storage protection key "${cfg.activeKey.id}" is missing`);
+    throw new Error(`Active storage protection key "${activeKeySnapshot.id}" is missing`);
   }
   const subkeys = new Map<KeyPurpose, Buffer>();
   for (const purpose of PURPOSES) {
@@ -183,19 +191,19 @@ export async function resolveKeyring(
   for (const [id, root] of keysById) {
     envelopeAesByKeyId.set(
       id,
-      id === cfg.activeKey.id && activeEnvelopeKey
-        ? activeEnvelopeKey
+      id === activeKeySnapshot.id && activeEnvelopeKey
+        ? Buffer.from(activeEnvelopeKey)
         : Buffer.from(hkdfSync('sha256', root, applicationId, 'plumbus-auth:envelope-aes:v1', 32)),
     );
   }
 
-  return {
+  return Object.freeze({
     applicationId,
-    activeKeyId: cfg.activeKey.id,
+    activeKeyId: activeKeySnapshot.id,
     subkeys: frozenRecord(subkeys),
     keysById: frozenRecord(keysById),
     envelopeAesByKeyId: frozenRecord(envelopeAesByKeyId),
-  };
+  });
 }
 
 export function deriveSubkey(keyring: Keyring, keyId: string, purpose: KeyPurpose): Buffer {

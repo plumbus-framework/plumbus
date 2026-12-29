@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Performance
+
+- Hoist adapter configuration validation to a module-scoped Zod schema and validate response envelopes in a single pass with module-scoped Zod schemas, falling back to lightweight metadata parsing only on envelope validation failures so billing attribution (`model`, `usage`, `cost`) is preserved on errors.
+
 ## 0.3.1 — 2026-12-28
 
 - Reports retries, so it can be used with the hard AI spending limits of core 0.8.12.

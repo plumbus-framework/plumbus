@@ -181,4 +181,176 @@ describe('diffOpenApi', () => {
     const diff = diffOpenApi(prev, next);
     expect(diff.breaking.some((b) => b.kind === 'tightened-scopes')).toBe(true);
   });
+
+  it('handles large 2,000-value enums and preserves exact removed value order', () => {
+    const prevEnum = Array.from({ length: 2000 }, (_, i) => `VAL_${i}`);
+    const nextEnum = prevEnum.filter((v) => v !== 'VAL_42' && v !== 'VAL_999' && v !== 'VAL_1999');
+    nextEnum.push('VAL_2000');
+
+    const prev: OpenApiDocument = {
+      ...baseDoc(),
+      paths: {
+        '/api/v1/items': {
+          post: {
+            operationId: 'createItem',
+            requestBody: {
+              content: {
+                'application/json': {
+                  schema: {
+                    type: 'object',
+                    properties: {
+                      code: { type: 'string', enum: prevEnum },
+                    },
+                    required: ['code'],
+                  },
+                },
+              },
+            },
+            responses: { '200': { description: 'ok' } },
+          },
+        },
+      },
+    };
+    const next: OpenApiDocument = {
+      ...prev,
+      paths: {
+        '/api/v1/items': {
+          post: {
+            operationId: 'createItem',
+            requestBody: {
+              content: {
+                'application/json': {
+                  schema: {
+                    type: 'object',
+                    properties: {
+                      code: { type: 'string', enum: nextEnum },
+                    },
+                    required: ['code'],
+                  },
+                },
+              },
+            },
+            responses: { '200': { description: 'ok' } },
+          },
+        },
+      },
+    };
+
+    const diff = diffOpenApi(prev, next);
+    const enumRemoved = diff.breaking.find((b) => b.kind === 'enum-value-removed');
+    expect(enumRemoved).toEqual({
+      kind: 'enum-value-removed',
+      message: 'Enum values removed from "code" in createItem: VAL_42, VAL_999, VAL_1999',
+      operationId: 'createItem',
+    });
+    expect(diff.breaking.some((b) => b.kind === 'changed-request-type')).toBe(true);
+  });
+
+  it('handles mixed primitive, null, NaN, and object enum values with SameValueZero parity', () => {
+    const sharedObj = { k: 1 };
+    const prevObjOnly = { k: 2 };
+    const nextObjSameShape = { k: 2 };
+
+    const prev: OpenApiDocument = {
+      ...baseDoc(),
+      paths: {
+        '/api/v1/items': {
+          post: {
+            operationId: 'mixedEnum',
+            requestBody: {
+              content: {
+                'application/json': {
+                  schema: {
+                    type: 'object',
+                    properties: {
+                      mixed: {
+                        enum: ['a', 1, true, null, Number.NaN, sharedObj, prevObjOnly],
+                      },
+                    },
+                  },
+                },
+              },
+            },
+            responses: { '200': { description: 'ok' } },
+          },
+        },
+      },
+    };
+    const next: OpenApiDocument = {
+      ...prev,
+      paths: {
+        '/api/v1/items': {
+          post: {
+            operationId: 'mixedEnum',
+            requestBody: {
+              content: {
+                'application/json': {
+                  schema: {
+                    type: 'object',
+                    properties: {
+                      // NaN and sharedObj are retained (SameValueZero); 1 and prevObjOnly are removed
+                      mixed: {
+                        enum: ['a', true, null, Number.NaN, sharedObj, nextObjSameShape],
+                      },
+                    },
+                  },
+                },
+              },
+            },
+            responses: { '200': { description: 'ok' } },
+          },
+        },
+      },
+    };
+
+    const diff = diffOpenApi(prev, next);
+    const enumRemoved = diff.breaking.find((b) => b.kind === 'enum-value-removed');
+    expect(enumRemoved?.message).toBe(
+      `Enum values removed from "mixed" in mixedEnum: 1, ${String(prevObjOnly)}`,
+    );
+  });
+
+  it('preserves scope finding order for additions and ignores removed scopes', () => {
+    const prev: OpenApiDocument = {
+      ...baseDoc(),
+      paths: {
+        '/api/v1/items': {
+          get: {
+            operationId: 'listItems',
+            security: [{ oauth2: ['scope:a', 'scope:removed'] }],
+            'x-plumbus-required-scopes': ['scope:b'],
+            responses: { '200': { description: 'ok' } },
+          },
+        },
+      },
+    };
+    const next: OpenApiDocument = {
+      ...baseDoc(),
+      paths: {
+        '/api/v1/items': {
+          get: {
+            operationId: 'listItems',
+            security: [{ oauth2: ['scope:a', 'scope:added-1', 'scope:added-1'] }],
+            'x-plumbus-required-scopes': ['scope:b', 'scope:added-2'],
+            responses: { '200': { description: 'ok' } },
+          },
+        },
+      },
+    };
+
+    const diff = diffOpenApi(prev, next);
+    const tightened = diff.breaking.filter((b) => b.kind === 'tightened-scopes');
+    expect(tightened).toEqual([
+      {
+        kind: 'tightened-scopes',
+        message: 'Scope "scope:added-1" added to listItems',
+        operationId: 'listItems',
+      },
+      {
+        kind: 'tightened-scopes',
+        message: 'Scope "scope:added-2" added to listItems',
+        operationId: 'listItems',
+      },
+    ]);
+  });
 });

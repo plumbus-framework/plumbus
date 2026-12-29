@@ -206,4 +206,55 @@ describe('checkLivePending', () => {
       await checkLivePending(ctx, session.id, { userId: 'owner', chatName: 'billing' }),
     ).toEqual({ blocked: false });
   });
+
+  it('handles custom mock repos that ignore options.in and expires 50 lapsed rows with bounded concurrency', async () => {
+    const ctx = createTestContext();
+    const session = await createSession(ctx, {
+      chatName: 'help',
+      userId: ctx.auth.userId ?? 'u1',
+      audience: 'user',
+      locale: 'en',
+    });
+    const past = new Date(Date.now() - 60_000).toISOString();
+    const expiredRows = Array.from({ length: 50 }, (_, i) =>
+      pending(session.id, {
+        id: `00000000-0000-4000-8000-${String(i + 1).padStart(12, '0')}`,
+        status: 'pending',
+        expiresAt: past,
+      }),
+    );
+    const terminalRows = [
+      pending(session.id, {
+        id: '00000000-0000-4000-8000-999999999991',
+        status: 'confirmed',
+      }),
+      pending(session.id, {
+        id: '00000000-0000-4000-8000-999999999992',
+        status: 'rejected',
+      }),
+    ];
+
+    let inFlight = 0;
+    let maxConcurrent = 0;
+    let updatedCount = 0;
+    (ctx.data as Record<string, unknown>).ChatPendingAction = {
+      findById: async () => null,
+      // Deliberately ignores 2nd `options` arg and returns all statuses.
+      findMany: async () => [...terminalRows, ...expiredRows],
+      updateWhere: async (_id: string, _pred: unknown, _upd: unknown) => {
+        inFlight += 1;
+        maxConcurrent = Math.max(maxConcurrent, inFlight);
+        await new Promise((r) => setTimeout(r, 5));
+        inFlight -= 1;
+        updatedCount += 1;
+        return { matched: true, row: expiredRows[0] };
+      },
+    };
+
+    const res = await checkLivePending(ctx, session.id);
+    expect(res).toEqual({ blocked: false });
+    expect(updatedCount).toBe(50);
+    expect(maxConcurrent).toBeGreaterThan(1);
+    expect(maxConcurrent).toBeLessThanOrEqual(16);
+  });
 });

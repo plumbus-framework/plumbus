@@ -3,8 +3,28 @@ import { createTranslationResolver } from '@plumbus/core';
 import type { KnowledgeProvider } from '../types/provider.js';
 import { unsupportedTiers } from './unsupported-tiers.js';
 import { KnowledgeError, KnowledgeErrorCode } from '../internal/knowledge-error.js';
-import { packBlocks } from '../ranker/pack-blocks.js';
-import type { ScoredBlock } from '../types/result.js';
+import { estimateTokens } from '../ranker/pack-blocks.js';
+
+interface PrecomputedEntry {
+  key: string;
+  fullKey: string;
+}
+
+interface PrecomputedNamespace {
+  ns: string;
+  /** Last matching definition in `opts.definitions` (matches `TranslationRegistry.registerAll`). */
+  resolverDef: TranslationDefinition | undefined;
+  /** True when namespace itself contains `.` and must defer to `staticResolver.t`. */
+  hasDot: boolean;
+  entries: PrecomputedEntry[];
+}
+
+interface PrecomputedPlan {
+  /** First namespace in `opts.namespaces` with zero keys, or null if all namespaces have keys. */
+  missingNamespace: string | null;
+  namespaces: PrecomputedNamespace[];
+  totalEntries: number;
+}
 
 export function translationCatalog(opts: {
   namespaces: string[];
@@ -20,111 +40,351 @@ export function translationCatalog(opts: {
   /** Explicit keys per namespace when `definitions` are not available (tests / custom catalogs). */
   keysByNamespace?: Record<string, string[]>;
 }): KnowledgeProvider {
+  const namespaces = [...opts.namespaces];
+  const customGetCatalog = opts.getCatalog;
+  const hasDefinitions = opts.definitions !== undefined;
   const staticResolver = opts.definitions ? createTranslationResolver(opts.definitions) : null;
-
-  const resolveCatalog =
-    opts.getCatalog ??
-    ((locale: string, ctx: ExecutionContext) =>
-      defaultCatalogFromTranslations(ctx, locale, opts, staticResolver));
+  const plan = customGetCatalog ? null : buildPrecomputedPlan(namespaces, opts);
 
   return {
     async getBlock(ctx, scope, { maxTokens } = {}) {
       const locale = scope.locale ?? 'en';
-      const catalog = resolveCatalog(locale, ctx);
-      const lines: ScoredBlock[] = [];
+      const bounded = maxTokens !== undefined && maxTokens > 0;
 
-      for (const ns of opts.namespaces) {
-        const block = catalog[ns];
-        if (!block) {
-          throw new KnowledgeError(
-            KnowledgeErrorCode.translationUnavailable,
-            `namespace "${ns}" unavailable for locale "${locale}"`,
-          );
+      if (customGetCatalog) {
+        const catalog = customGetCatalog(locale, ctx);
+        for (const ns of namespaces) {
+          if (!catalog[ns]) {
+            throw new KnowledgeError(
+              KnowledgeErrorCode.translationUnavailable,
+              `namespace "${ns}" unavailable for locale "${locale}"`,
+            );
+          }
         }
-        for (const [key, value] of Object.entries(block)) {
-          if (opts.keyFilter && !opts.keyFilter(key)) continue;
-          lines.push({ text: `${key}: ${value}`, score: 1 });
+
+        if (bounded && maxTokens < 1) {
+          return '';
         }
+
+        const parts: string[] = [];
+        let used = 0;
+
+        for (const ns of namespaces) {
+          const block = catalog[ns];
+          if (!block) continue;
+          for (const [key, value] of Object.entries(block)) {
+            if (opts.keyFilter && !opts.keyFilter(key)) continue;
+            const text = `${key}: ${value}`;
+            if (bounded) {
+              const blockTokens = estimateTokens(text);
+              const separatorTokens = parts.length > 0 ? 1 : 0;
+              if (used + separatorTokens + blockTokens > maxTokens) {
+                return parts.join('\n\n');
+              }
+              used += separatorTokens + blockTokens;
+            }
+            parts.push(text);
+            if (bounded && used + 2 > maxTokens) {
+              return parts.join('\n\n');
+            }
+          }
+        }
+        return parts.join('\n\n');
       }
 
-      return packBlocks(lines, maxTokens);
+      if (!plan) return '';
+
+      const useLive = ctx.translations.locale === locale;
+
+      if (!useLive && !hasDefinitions) {
+        if (hasFilteredKeysBeforeMissing(plan.namespaces, opts)) {
+          throw new KnowledgeError(
+            KnowledgeErrorCode.translationUnavailable,
+            `locale "${locale}" does not match ctx.translations.locale "${ctx.translations.locale}" and no definitions were provided for fallback`,
+          );
+        }
+        if (plan.missingNamespace !== null) {
+          throw new KnowledgeError(
+            KnowledgeErrorCode.translationUnavailable,
+            `no keys for namespace "${plan.missingNamespace}" — pass definitions, keysByNamespace, or getCatalog`,
+          );
+        }
+        return '';
+      }
+
+      if (plan.missingNamespace !== null) {
+        throw new KnowledgeError(
+          KnowledgeErrorCode.translationUnavailable,
+          `no keys for namespace "${plan.missingNamespace}" — pass definitions, keysByNamespace, or getCatalog`,
+        );
+      }
+
+      if (plan.totalEntries === 0) return '';
+
+      if (bounded) {
+        return packPrecomputedBounded(
+          plan.namespaces,
+          opts,
+          ctx,
+          locale,
+          useLive,
+          staticResolver,
+          maxTokens,
+        );
+      }
+
+      return packPrecomputedUnbounded(plan.namespaces, opts, ctx, locale, useLive, staticResolver);
     },
     ...unsupportedTiers,
   };
 }
 
-function defaultCatalogFromTranslations(
-  ctx: ExecutionContext,
-  locale: string,
+function hasFilteredKeysBeforeMissing(
+  namespaces: readonly PrecomputedNamespace[],
+  opts: { keyFilter?: (key: string) => boolean },
+): boolean {
+  for (let g = 0; g < namespaces.length; g++) {
+    const group = namespaces[g];
+    if (!group) continue;
+    const entries = group.entries;
+    if (!opts.keyFilter) {
+      if (entries.length > 0) return true;
+      continue;
+    }
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (entry && (!opts.keyFilter || opts.keyFilter(entry.key))) return true;
+    }
+  }
+  return false;
+}
+
+function buildPrecomputedPlan(
+  namespaces: readonly string[],
   opts: {
-    namespaces: string[];
     definitions?: TranslationDefinition[];
     keysByNamespace?: Record<string, string[]>;
-    keyFilter?: (key: string) => boolean;
   },
-  staticResolver: ReturnType<typeof createTranslationResolver> | null,
-): Record<string, Record<string, string>> {
-  const catalog: Record<string, Record<string, string>> = {};
-
-  for (const ns of opts.namespaces) {
-    const keys = listNamespaceKeys(ns, opts);
-    if (keys.length === 0) {
-      throw new KnowledgeError(
-        KnowledgeErrorCode.translationUnavailable,
-        `no keys for namespace "${ns}" — pass definitions, keysByNamespace, or getCatalog`,
-      );
-    }
-
-    catalog[ns] = {};
-    for (const key of keys) {
-      if (opts.keyFilter && !opts.keyFilter(key)) continue;
-      const fullKey = `${ns}.${key}`;
-      catalog[ns][key] = resolveTranslationValue(ctx, locale, fullKey, staticResolver);
+): PrecomputedPlan {
+  const firstDefByName = new Map<string, TranslationDefinition>();
+  const lastDefByName = new Map<string, TranslationDefinition>();
+  if (opts.definitions) {
+    for (const def of opts.definitions) {
+      if (!firstDefByName.has(def.name)) {
+        firstDefByName.set(def.name, def);
+      }
+      lastDefByName.set(def.name, def);
     }
   }
 
-  return catalog;
+  const precomputedNamespaces: PrecomputedNamespace[] = [];
+  let missingNamespace: string | null = null;
+  let totalEntries = 0;
+
+  for (const ns of namespaces) {
+    const rawKeys = listNamespaceKeys(ns, firstDefByName, opts.keysByNamespace);
+    if (rawKeys.length === 0) {
+      if (missingNamespace === null) {
+        missingNamespace = ns;
+      }
+      continue;
+    }
+
+    if (missingNamespace !== null) {
+      continue;
+    }
+
+    const entries: PrecomputedEntry[] = rawKeys.map((key) => ({
+      key,
+      fullKey: `${ns}.${key}`,
+    }));
+
+    precomputedNamespaces.push({
+      ns,
+      resolverDef: lastDefByName.get(ns),
+      hasDot: ns.includes('.'),
+      entries,
+    });
+    totalEntries += entries.length;
+  }
+
+  return {
+    missingNamespace,
+    namespaces: precomputedNamespaces,
+    totalEntries,
+  };
+}
+
+function normalizeKeyOrder(keys: readonly string[]): string[] {
+  if (keys.length <= 1) return [...keys];
+  return Object.keys(Object.fromEntries(keys.map((k) => [k, true])));
 }
 
 function listNamespaceKeys(
   namespace: string,
-  opts: {
-    definitions?: TranslationDefinition[];
-    keysByNamespace?: Record<string, string[]>;
-  },
+  firstDefByName: Map<string, TranslationDefinition>,
+  keysByNamespace?: Record<string, string[]>,
 ): string[] {
-  if (opts.keysByNamespace?.[namespace]) {
-    return opts.keysByNamespace[namespace];
+  const explicit = keysByNamespace?.[namespace];
+  if (explicit) {
+    return normalizeKeyOrder(explicit);
   }
-  const def = opts.definitions?.find((d) => d.name === namespace);
+
+  const def = firstDefByName.get(namespace);
   if (!def) return [];
-  const locales = Object.keys(def.messages);
-  const keys = new Set<string>();
-  for (const loc of locales) {
+
+  const keys: string[] = [];
+  for (const loc of Object.keys(def.messages)) {
     const messages = def.messages[loc];
     if (messages) {
       for (const key of Object.keys(messages)) {
-        keys.add(key);
+        keys.push(key);
       }
     }
   }
-  return [...keys];
+  return normalizeKeyOrder(keys);
 }
 
-function resolveTranslationValue(
+function packPrecomputedBounded(
+  namespaces: readonly PrecomputedNamespace[],
+  opts: { keyFilter?: (key: string) => boolean },
   ctx: ExecutionContext,
   locale: string,
-  fullKey: string,
+  useLive: boolean,
+  staticResolver: ReturnType<typeof createTranslationResolver> | null,
+  maxTokens: number,
+): string {
+  // Every formatted entry `${key}: ${value}` is at least 2 chars (1 token), and any subsequent
+  // entry adds a 1-token `\n\n` separator plus at least 1 token (>= 2 tokens total).
+  if (maxTokens < 1) return '';
+
+  const parts: string[] = [];
+  let used = 0;
+
+  if (useLive) {
+    for (let g = 0; g < namespaces.length; g++) {
+      const group = namespaces[g];
+      if (!group) continue;
+      const entries = group.entries;
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        if (!entry || (opts.keyFilter && !opts.keyFilter(entry.key))) continue;
+        const text = `${entry.key}: ${ctx.translations.t(entry.fullKey)}`;
+        const blockTokens = estimateTokens(text);
+        const separatorTokens = parts.length > 0 ? 1 : 0;
+        if (used + separatorTokens + blockTokens > maxTokens) {
+          return parts.join('\n\n');
+        }
+        used += separatorTokens + blockTokens;
+        parts.push(text);
+        if (used + 2 > maxTokens) {
+          return parts.join('\n\n');
+        }
+      }
+    }
+    return parts.join('\n\n');
+  }
+
+  for (let g = 0; g < namespaces.length; g++) {
+    const group = namespaces[g];
+    if (!group) continue;
+    const entries = group.entries;
+    if (group.hasDot && staticResolver) {
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        if (!entry || (opts.keyFilter && !opts.keyFilter(entry.key))) continue;
+        const text = `${entry.key}: ${staticResolver.t(locale, entry.fullKey)}`;
+        const blockTokens = estimateTokens(text);
+        const separatorTokens = parts.length > 0 ? 1 : 0;
+        if (used + separatorTokens + blockTokens > maxTokens) {
+          return parts.join('\n\n');
+        }
+        used += separatorTokens + blockTokens;
+        parts.push(text);
+        if (used + 2 > maxTokens) {
+          return parts.join('\n\n');
+        }
+      }
+      continue;
+    }
+
+    const def = group.resolverDef;
+    const defaultMessages = def?.messages[def.defaultLocale];
+    const messages = def ? (def.messages[locale] ?? defaultMessages) : undefined;
+
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (!entry || (opts.keyFilter && !opts.keyFilter(entry.key))) continue;
+      const value = messages
+        ? (messages[entry.key] ?? defaultMessages?.[entry.key] ?? entry.fullKey)
+        : entry.fullKey;
+      const text = `${entry.key}: ${value}`;
+      const blockTokens = estimateTokens(text);
+      const separatorTokens = parts.length > 0 ? 1 : 0;
+      if (used + separatorTokens + blockTokens > maxTokens) {
+        return parts.join('\n\n');
+      }
+      used += separatorTokens + blockTokens;
+      parts.push(text);
+      if (used + 2 > maxTokens) {
+        return parts.join('\n\n');
+      }
+    }
+  }
+
+  return parts.join('\n\n');
+}
+
+function packPrecomputedUnbounded(
+  namespaces: readonly PrecomputedNamespace[],
+  opts: { keyFilter?: (key: string) => boolean },
+  ctx: ExecutionContext,
+  locale: string,
+  useLive: boolean,
   staticResolver: ReturnType<typeof createTranslationResolver> | null,
 ): string {
-  if (ctx.translations.locale === locale) {
-    return ctx.translations.t(fullKey);
+  const parts: string[] = [];
+
+  if (useLive) {
+    for (let g = 0; g < namespaces.length; g++) {
+      const group = namespaces[g];
+      if (!group) continue;
+      const entries = group.entries;
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        if (!entry || (opts.keyFilter && !opts.keyFilter(entry.key))) continue;
+        parts.push(`${entry.key}: ${ctx.translations.t(entry.fullKey)}`);
+      }
+    }
+    return parts.join('\n\n');
   }
-  if (staticResolver) {
-    return staticResolver.t(locale, fullKey);
+
+  for (let g = 0; g < namespaces.length; g++) {
+    const group = namespaces[g];
+    if (!group) continue;
+    const entries = group.entries;
+    if (group.hasDot && staticResolver) {
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        if (!entry || (opts.keyFilter && !opts.keyFilter(entry.key))) continue;
+        parts.push(`${entry.key}: ${staticResolver.t(locale, entry.fullKey)}`);
+      }
+      continue;
+    }
+
+    const def = group.resolverDef;
+    const defaultMessages = def?.messages[def.defaultLocale];
+    const messages = def ? (def.messages[locale] ?? defaultMessages) : undefined;
+
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (!entry || (opts.keyFilter && !opts.keyFilter(entry.key))) continue;
+      const value = messages
+        ? (messages[entry.key] ?? defaultMessages?.[entry.key] ?? entry.fullKey)
+        : entry.fullKey;
+      parts.push(`${entry.key}: ${value}`);
+    }
   }
-  throw new KnowledgeError(
-    KnowledgeErrorCode.translationUnavailable,
-    `locale "${locale}" does not match ctx.translations.locale "${ctx.translations.locale}" and no definitions were provided for fallback`,
-  );
+
+  return parts.join('\n\n');
 }

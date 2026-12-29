@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createTestContext } from '@plumbus/core/testing';
+import { KnowledgeErrorCode } from '../../internal/knowledge-error.js';
 import {
   DOCUMENT_COLLECTION_DEFAULT_MAX_DEPTH,
   DOCUMENT_COLLECTION_DEFAULT_MAX_ENTRIES,
@@ -523,6 +524,188 @@ describe('documentCollection', () => {
       await documentCollection({ root: dir, maxTotalBytes: 30 }).getBlock(ctx, {});
       expect(handles.length).toBeGreaterThan(0);
       expect(handles.every((h) => h.fd === -1)).toBe(true);
+    });
+  });
+
+  describe('indexed cache, TTL reload, and error recovery', () => {
+    it('isolates tenants and preserves walk order for custom rankers', async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'kb-docs-index-'));
+      try {
+        await writeFile(join(dir, '01-global.md'), 'Global first', 'utf8');
+        await writeFile(
+          join(dir, '02-t1.md'),
+          '---\ntenantId: t1\nlocale: en\naudience: user\n---\nTenant 1 doc',
+          'utf8',
+        );
+        await writeFile(
+          join(dir, '03-t2.md'),
+          '---\ntenantId: t2\nlocale: en\naudience: user\n---\nTenant 2 secret',
+          'utf8',
+        );
+        await writeFile(join(dir, '04-global-last.md'), 'Global last', 'utf8');
+
+        const provider = documentCollection({ root: dir });
+        const scope = { tenantId: 't1', locale: 'en', audience: 'user' };
+
+        const defaultOut = await provider.getBlock(ctx, scope);
+        expect(defaultOut).toBe('Tenant 1 doc\n\nGlobal first\n\nGlobal last');
+        expect(defaultOut).not.toContain('Tenant 2 secret');
+
+        // Custom identity ranker must observe original walk order across buckets.
+        const customOut = await provider.getBlock(ctx, scope, {
+          ranker: (filtered) => filtered,
+        });
+        expect(customOut).toBe('Global first\n\nTenant 1 doc\n\nGlobal last');
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('prevents cross-request contamination when a custom ranker mutates cached document blocks', async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'kb-docs-ranker-iso-'));
+      try {
+        await writeFile(
+          join(dir, '01-shared.md'),
+          '---\nlocale: en\nplan: pro\n---\nShared doc body',
+          'utf8',
+        );
+        await writeFile(join(dir, '02-global.md'), 'Global doc body', 'utf8');
+
+        const provider = documentCollection({
+          root: dir,
+          frontmatterParser: (raw) => {
+            const locale = /locale:\s*(\S+)/u.exec(raw)?.[1];
+            const plan = /plan:\s*(\S+)/u.exec(raw)?.[1];
+            return {
+              scope: {
+                ...(locale ? { locale } : {}),
+                ...(plan ? { custom: { plan } } : {}),
+              },
+            };
+          },
+        });
+
+        const tenantAOut = await provider.getBlock(
+          ctx,
+          { tenantId: 'tenant-a', locale: 'en', custom: { plan: 'pro' } },
+          {
+            ranker: (filtered) => {
+              for (const block of filtered) {
+                block.text = `LEAKED-TO-A:${block.text}`;
+                block.score = -100;
+                if (block.scope) {
+                  block.scope.tenantId = 'tenant-a';
+                  if (block.scope.custom) block.scope.custom.plan = 'poisoned';
+                } else {
+                  block.scope = { tenantId: 'tenant-a' };
+                }
+              }
+              return filtered;
+            },
+          },
+        );
+        expect(tenantAOut).toBe('LEAKED-TO-A:Shared doc body\n\nLEAKED-TO-A:Global doc body');
+
+        // Tenant B must still see untouched cached blocks under default and custom rankers.
+        const tenantBScope = { tenantId: 'tenant-b', locale: 'en', custom: { plan: 'pro' } };
+        expect(await provider.getBlock(ctx, tenantBScope)).toBe(
+          'Shared doc body\n\nGlobal doc body',
+        );
+        expect(await provider.getBlock(ctx, tenantBScope, { ranker: (filtered) => filtered })).toBe(
+          'Shared doc body\n\nGlobal doc body',
+        );
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('isolates shared request scope.custom and handles null frontmatter scope with custom rankers', async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'kb-docs-req-scope-iso-'));
+      try {
+        await writeFile(join(dir, '01-shared.md'), '---\nkind: shared\n---\nShared body', 'utf8');
+        await writeFile(join(dir, '02-null.md'), '---\nkind: null\n---\nNull scoped body', 'utf8');
+
+        const sharedCustom: Record<string, string> = { plan: 'pro' };
+        const provider = documentCollection({
+          root: dir,
+          frontmatterParser: (raw) => {
+            if (raw.includes('kind: null')) {
+              return { scope: null as unknown as Record<string, never> };
+            }
+            return { scope: { locale: 'en', custom: sharedCustom } };
+          },
+        });
+
+        const firstOut = await provider.getBlock(
+          ctx,
+          { locale: 'en', custom: sharedCustom },
+          {
+            ranker: (filtered, reqScope) => {
+              if (reqScope.custom) {
+                reqScope.custom.plan = 'tampered';
+              }
+              return filtered;
+            },
+          },
+        );
+        expect(firstOut).toBe('Shared body\n\nNull scoped body');
+        expect(sharedCustom.plan).toBe('pro');
+
+        // Subsequent request still matches original cached custom scope and null-scoped doc.
+        expect(await provider.getBlock(ctx, { locale: 'en', custom: { plan: 'pro' } })).toBe(
+          'Shared body\n\nNull scoped body',
+        );
+        expect(await provider.getBlock(ctx, { locale: 'he' })).toBe('Null scoped body');
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('reloads indexed cache on TTL expiry and does not poison cache on loader errors', async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'kb-docs-ttl-err-'));
+      let now = 1_000_000;
+      const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+      try {
+        await writeFile(join(dir, 'doc.md'), '---\ntenantId: t1\n---\nVersion 1', 'utf8');
+
+        let failParse = true;
+        const provider = documentCollection({
+          root: dir,
+          ttlMs: 25,
+          frontmatterParser: (raw) => {
+            if (failParse) throw new Error('parse failure');
+            const m = /tenantId:\s*(\S+)/u.exec(raw);
+            return { scope: m?.[1] ? { tenantId: m[1] } : undefined };
+          },
+        });
+
+        // Initial error must not wedge or poison cache.
+        await expect(provider.getBlock(ctx, { tenantId: 't1' })).rejects.toMatchObject({
+          code: KnowledgeErrorCode.documentLoadFailed,
+        });
+
+        failParse = false;
+        expect(await provider.getBlock(ctx, { tenantId: 't1' })).toBe('Version 1');
+
+        // Update file before expiry (deterministic clock < cachedExpiresAt): cache still serves v1.
+        await writeFile(join(dir, 'doc.md'), '---\ntenantId: t1\n---\nVersion 2', 'utf8');
+        now = 1_000_024;
+        expect(await provider.getBlock(ctx, { tenantId: 't1' })).toBe('Version 1');
+
+        // At TTL expiry, reload failure throws without wedging subsequent recovery.
+        now = 1_000_025;
+        failParse = true;
+        await expect(provider.getBlock(ctx, { tenantId: 't1' })).rejects.toMatchObject({
+          code: KnowledgeErrorCode.documentLoadFailed,
+        });
+
+        // Subsequent call recovers and atomically replaces cached index with v2.
+        failParse = false;
+        expect(await provider.getBlock(ctx, { tenantId: 't1' })).toBe('Version 2');
+      } finally {
+        nowSpy.mockRestore();
+        await rm(dir, { recursive: true, force: true });
+      }
     });
   });
 });

@@ -1,5 +1,5 @@
-import type { MessageCatalog, TranslationDefinition } from '../types/translation.js';
 import { deepFreeze } from '../types/deep-freeze.js';
+import type { MessageCatalog, TranslationDefinition } from '../types/translation.js';
 import { throwDefineValidationError } from './validation-error.js';
 
 /** Union of message keys across every locale catalog in M */
@@ -88,48 +88,113 @@ export function defineTranslation<const M extends Record<string, MessageCatalog>
     }
   }
 
-  // Collect the reference key set from the default locale
-  const defaultMessages = config.messages[config.defaultLocale];
+  // Collect the reference key set from the default locale in a single pass
+  const messagesByLocale = config.messages as Record<string, Record<string, unknown> | undefined>;
+  const defaultMessages = messagesByLocale[config.defaultLocale];
   if (!defaultMessages) {
     throwDefineValidationError(
       `Translation "${config.name}": missing messages for default locale "${config.defaultLocale}"`,
     );
   }
-  const referenceKeys = Object.keys(defaultMessages).sort();
 
-  // Validate all locales have the same key set
+  const refKeys = Object.keys(defaultMessages);
+  const refSet = new Set<string>(refKeys);
+  const refCount = refKeys.length;
+  let nonStringErrors: Map<string, string> | undefined;
+
+  for (let i = 0; i < refCount; i++) {
+    const key = refKeys[i];
+    if (key !== undefined && typeof defaultMessages[key] !== 'string') {
+      nonStringErrors ??= new Map();
+      nonStringErrors.set(config.defaultLocale, key);
+      break;
+    }
+  }
+
+  // Validate all locales have the same key set and string values in O(L * K)
   for (const locale of config.locales) {
     if (locale === config.defaultLocale) continue;
-    const localeMessages = config.messages[locale];
+    const localeMessages = messagesByLocale[locale];
     if (!localeMessages) continue; // already caught above
-    const localeKeys = Object.keys(localeMessages).sort();
 
-    const missingKeys = referenceKeys.filter((k) => !localeKeys.includes(k));
-    const extraKeys = localeKeys.filter((k) => !referenceKeys.includes(k));
+    const localeKeys = Object.keys(localeMessages);
+    const keyCount = localeKeys.length;
+    let matched = 0;
+    let extraKeys: string[] | undefined;
 
-    if (missingKeys.length > 0) {
+    for (let i = 0; i < keyCount; i++) {
+      const key = localeKeys[i];
+      if (key === undefined) continue;
+      if (typeof localeMessages[key] !== 'string') {
+        nonStringErrors ??= new Map();
+        if (!nonStringErrors.has(locale)) {
+          nonStringErrors.set(locale, key);
+        }
+      }
+      if (refSet.has(key)) {
+        matched++;
+      } else {
+        extraKeys ??= [];
+        extraKeys.push(key);
+      }
+    }
+
+    if (matched !== refCount) {
+      const missingKeys: string[] = [];
+      for (let i = 0; i < refCount; i++) {
+        const key = refKeys[i];
+        if (key !== undefined && !Object.hasOwn(localeMessages, key)) {
+          missingKeys.push(key);
+        }
+      }
+      missingKeys.sort();
       throwDefineValidationError(
         `Translation "${config.name}": locale "${locale}" is missing keys: [${missingKeys.map((k) => `"${k}"`).join(', ')}]`,
       );
     }
-    if (extraKeys.length > 0) {
+
+    if (extraKeys !== undefined) {
+      extraKeys.sort();
       throwDefineValidationError(
         `Translation "${config.name}": locale "${locale}" has extra keys not in default locale: [${extraKeys.map((k) => `"${k}"`).join(', ')}]`,
       );
     }
   }
 
-  for (const locale of config.locales) {
-    const localeMessages = config.messages[locale];
-    if (!localeMessages) continue;
-    for (const [key, value] of Object.entries(localeMessages)) {
-      if (typeof value !== 'string') {
+  // Report any non-string values in declared locales order (matches key-check precedence)
+  if (nonStringErrors !== undefined) {
+    for (const locale of config.locales) {
+      const badKey = nonStringErrors.get(locale);
+      if (badKey !== undefined) {
         throwDefineValidationError(
-          `Translation "${config.name}": messages.${locale}.${key} must be a string`,
+          `Translation "${config.name}": messages.${locale}.${badKey} must be a string`,
         );
       }
     }
   }
 
-  return deepFreeze({ ...config });
+  // Declared locale catalogs are verified above to contain only primitive strings,
+  // so single-level freeze is exact for them; deeply freeze undeclared locales and extra properties.
+  const declaredLocales = new Set(config.locales);
+  const frozen: TranslationDefinition = { ...config };
+  Object.freeze(frozen);
+  deepFreeze(frozen.locales);
+  Object.freeze(frozen.messages);
+  for (const locale of Object.getOwnPropertyNames(frozen.messages)) {
+    const catalog = frozen.messages[locale];
+    if (catalog && typeof catalog === 'object') {
+      if (declaredLocales.has(locale)) {
+        Object.freeze(catalog);
+      } else {
+        deepFreeze(catalog);
+      }
+    }
+  }
+  const frozenRecord = frozen as unknown as Record<string, unknown>;
+  for (const key of Object.keys(frozenRecord)) {
+    if (key !== 'locales' && key !== 'messages') {
+      deepFreeze(frozenRecord[key]);
+    }
+  }
+  return frozen;
 }

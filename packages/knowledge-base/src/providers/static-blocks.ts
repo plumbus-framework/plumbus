@@ -2,7 +2,8 @@ import type { KnowledgeProvider } from '../types/provider.js';
 import { unsupportedTiers } from './unsupported-tiers.js';
 import type { ScoredBlock } from '../types/result.js';
 import type { KnowledgeScope } from '../types/scope.js';
-import { filterBlocksByScope, scopeSpecificityRanker } from '../ranker/scope-specificity.js';
+import { scopeSpecificityRanker } from '../ranker/scope-specificity.js';
+import { cloneScope, createScopeIndex } from '../ranker/scope-index.js';
 import { packBlocks } from '../ranker/pack-blocks.js';
 
 export function staticBlocks(opts: {
@@ -15,12 +16,16 @@ export function staticBlocks(opts: {
     score: opts.blocks.length - index,
     scope: b.scope,
   }));
+  const index = createScopeIndex(scored);
 
   return {
     async getBlock(_ctx, scope, { maxTokens, ranker: callRanker } = {}) {
-      const activeRanker = factoryRanker ?? callRanker ?? scopeSpecificityRanker;
-      const filtered = filterBlocksByScope(scored, scope);
-      const ranked = activeRanker(filtered, scope);
+      const activeRanker = factoryRanker ?? callRanker;
+      if (!activeRanker || activeRanker === scopeSpecificityRanker) {
+        return index.getPacked(scope, maxTokens);
+      }
+      const filtered = index.filter(scope);
+      const ranked = activeRanker(filtered, cloneScope(scope));
       return packBlocks(ranked, maxTokens);
     },
     ...unsupportedTiers,

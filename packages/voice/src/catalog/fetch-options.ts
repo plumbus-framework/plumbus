@@ -20,6 +20,14 @@ const providerOptionsCache = new Map<
     value: VoiceProviderOptionsResult;
   }
 >();
+// Sound lower bound: always <= min(expiresAt) across all entries in providerOptionsCache.
+let earliestProviderOptionsExpiry = Infinity;
+
+/** Clears the in-process provider options cache. */
+export function clearVoiceProviderOptionsCache(): void {
+  providerOptionsCache.clear();
+  earliestProviderOptionsExpiry = Infinity;
+}
 
 export interface FetchVoiceProviderOptionsArgs {
   kind: 'stt' | 'tts';
@@ -52,6 +60,9 @@ export async function fetchVoiceProviderOptions(
       };
     }
     providerOptionsCache.delete(cacheKey);
+    if (providerOptionsCache.size === 0) {
+      earliestProviderOptionsExpiry = Infinity;
+    }
   }
 
   const result =
@@ -61,10 +72,16 @@ export async function fetchVoiceProviderOptions(
 
   const writeTime = Date.now();
   if (providerOptionsCache.size >= MAX_PROVIDER_OPTIONS_CACHE_ENTRIES) {
-    for (const [key, entry] of providerOptionsCache.entries()) {
-      if (entry.expiresAt <= writeTime) {
-        providerOptionsCache.delete(key);
+    if (earliestProviderOptionsExpiry <= writeTime) {
+      let nextEarliest = Infinity;
+      for (const [key, entry] of providerOptionsCache) {
+        if (entry.expiresAt <= writeTime) {
+          providerOptionsCache.delete(key);
+        } else if (entry.expiresAt < nextEarliest) {
+          nextEarliest = entry.expiresAt;
+        }
       }
+      earliestProviderOptionsExpiry = nextEarliest;
     }
     while (providerOptionsCache.size >= MAX_PROVIDER_OPTIONS_CACHE_ENTRIES) {
       const oldestKey = providerOptionsCache.keys().next().value;
@@ -73,10 +90,17 @@ export async function fetchVoiceProviderOptions(
     }
   }
 
+  const expiresAt = writeTime + ttlMs;
+  if (providerOptionsCache.size === 0) {
+    earliestProviderOptionsExpiry = Infinity;
+  }
   providerOptionsCache.set(cacheKey, {
-    expiresAt: writeTime + ttlMs,
+    expiresAt,
     value: result,
   });
+  if (expiresAt < earliestProviderOptionsExpiry) {
+    earliestProviderOptionsExpiry = expiresAt;
+  }
 
   return result;
 }
