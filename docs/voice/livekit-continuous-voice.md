@@ -244,7 +244,17 @@ STT token `confidence` and `language` metadata are forwarded on `stt.partial` /
 
 `runVoiceTurn()` uses `runStreamingTurnPipeline()` when the TTS provider supports
 streaming. Assistant deltas are sentence-chunked (sentence terminators,
-paragraphs, approximately 200-character word-boundary fallback) and synthesized concurrently.
+paragraphs, approximately 200-character word-boundary fallback) and synthesized
+serially by default (`maxConcurrentSynthesis = 1`), protecting stateful
+single-socket providers such as Deepdub. Concurrency-safe providers can opt in
+to bounded 1-sentence lookahead prefetching by declaring
+`maxConcurrentSynthesis: 2` (for example, `@plumbus/voice-minimax` when
+`tts.options.streamingMode: 'websocket'` is enabled); playback order remains
+strictly ordered and buffered audio is bounded at 256 KiB per stream. Opt-in
+lookahead counts against vendor concurrency limits and may bill a prefetched
+sentence if barge-in cancels playback before that sentence is heard. When using
+MiniMax WebSocket pooling, idle sockets close after `idleTimeoutMs` (default
+`90_000` ms) and `flush()` tears down pooled sockets on turn/session shutdown.
 
 TTS providers stream PCM. When a provider's SDK emits a container format (such as
 `wav`), the adapter strips the container header and forwards raw PCM frames — the
@@ -312,7 +322,9 @@ a single hidden `HTMLMediaElement` attached to the subscribed agent track
 (canonical LiveKit playback). Reconnects and duplicate `TrackSubscribed` events
 remove stale sinks before attaching the next one. Optional `onAudioChunk`
 receives resampled 16 kHz mono PCM16 for diagnostics/visualization only — it must
-not be the audible playback path.
+not be the audible playback path. `normalizeBrowserCapturedPcm16()` fuses float32
+clamping, `NaN`-to-`0` normalization, linear resampling to 16 kHz mono, and PCM16
+quantization into a single pass without intermediate PCM buffers.
 
 ## Long answers and TTS word boundaries
 
@@ -333,3 +345,5 @@ The Soniox adapter reports connection and SDK errors, clears rejected connection
 Both worker transports divide provider PCM into at most 20 ms LiveKit frames. A provider can return several seconds of audio in one chunk; passing that chunk to one `AudioSource.captureFrame` can exceed the native queue capacity and stall permanently after the first audio block. Framing preserves PCM samples, rate, channels and ordering; incomplete sample bytes carry into the next chunk and reset on disconnect. It does not split TTS text, add silence or synthesize again. The bug reproduced in a real browser call with Deepdub 3.3 and a complete reply. Regression tests cover long chunks, odd byte boundaries, stereo alignment and concurrent publication.
 
 Each emitted frame owns its sample buffer: rtc-node marshals the underlying buffer from offset zero, so a subarray view would replay earlier samples. Regression checks exercise that native buffer contract as well as logical sample order.
+
+On the inbound path, `forwardRemoteAudio` and `LiveKitTransportProvider` wrap each received LiveKit `AudioFrame.data` buffer with a zero-copy `Uint8Array` view (`new Uint8Array(data.buffer, data.byteOffset, data.byteLength)`) rather than slicing/copying per frame. Because these views share the underlying `ArrayBuffer` (and may carry a non-zero `byteOffset`), they are **not** transferable via `structuredClone(chunk, { transfer: [chunk.buffer] })` — any downstream consumer that needs exclusive buffer ownership or transferability must copy first (for example `chunk.slice()`).

@@ -27,5 +27,6 @@ export const chatSessionEntity = defineEntity({
   indexes: [
     ['chatName', 'userId'],
     ['userId', 'lastTurnAt'],
+    ['tenantId', 'userId', 'lastTurnAt'],
   ],
 });

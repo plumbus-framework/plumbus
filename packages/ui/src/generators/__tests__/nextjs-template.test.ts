@@ -193,27 +193,25 @@ describe('generateCapabilityPage', () => {
 // ── generateAuthProvider ──
 
 describe('generateAuthProvider', () => {
-  it('generates AuthProvider component', () => {
+  it('generates AuthProvider component delegating to unified @/lib/auth context', () => {
     const file = generateAuthProvider(makeConfig());
     expect(file.path).toBe('components/AuthProvider.tsx');
     expect(file.content).toContain('"use client"');
-    expect(file.content).toContain('createContext');
+    expect(file.content).toContain('from "@/lib/auth"');
+    expect(file.content).toContain('AuthProvider as LibAuthProvider');
     expect(file.content).toContain('export function AuthProvider');
     expect(file.content).toContain('export function useAuthContext');
+    expect(file.content).toContain('return useAuth();');
+    expect(file.content).not.toContain('createContext');
   });
 
-  it('imports bearer helpers by default', () => {
-    const file = generateAuthProvider(makeConfig());
-    expect(file.content).toContain('@/lib/auth');
-    expect(file.content).toContain('getStoredToken');
-    expect(file.content).toContain('isTokenExpired');
-    expect(file.content).toContain('refreshSession');
-  });
-
-  it('uses loadSession for session transport', () => {
-    const file = generateAuthProvider(makeConfig({ authTransport: 'session' }));
-    expect(file.content).toContain('loadSession');
-    expect(file.content).not.toContain('getStoredToken');
+  it('delegates both bearer and session transports to @/lib/auth AuthProvider', () => {
+    const bearer = generateAuthProvider(makeConfig({ authTransport: 'bearer' }));
+    const session = generateAuthProvider(makeConfig({ authTransport: 'session' }));
+    expect(bearer.content).toContain('<LibAuthProvider>{children}</LibAuthProvider>');
+    expect(session.content).toContain('<LibAuthProvider>{children}</LibAuthProvider>');
+    expect(bearer.content).not.toContain('createContext');
+    expect(session.content).not.toContain('createContext');
   });
 });
 
