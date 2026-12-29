@@ -57,6 +57,12 @@ const DEFAULT_WS_CONNECT_TIMEOUT_MS = 15_000;
 const DEFAULT_WS_RESPONSE_TIMEOUT_MS = 30_000;
 /** Maximum idle WebSocket sessions retained per provider instance (matches concurrency-2 prefetch). */
 const MAX_IDLE_WS_SESSIONS = 2;
+/** Hard byte ceiling for buffered incoming WS frames while playback is blocked (1 MiB). */
+const MAX_WS_QUEUE_BYTES = 1024 * 1024;
+/** High-water mark (256 KiB) to pause the underlying WebSocket when supported. */
+const WS_QUEUE_PAUSE_HIGH_WATER_BYTES = 256 * 1024;
+/** Low-water mark (128 KiB) to resume the underlying WebSocket once drained. */
+const WS_QUEUE_RESUME_LOW_WATER_BYTES = 128 * 1024;
 
 class MiniMaxTTSProvider implements TTSProvider {
   readonly capabilities: TTSProviderCapabilities;
@@ -183,7 +189,7 @@ class MiniMaxTTSProvider implements TTSProvider {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       if (signal?.aborted) return;
 
-      const { session, reused } = this.#acquireWsSession(sessionKey, wsUrl);
+      const { session, reused } = this.#acquireWsSession(sessionKey, wsUrl, attempt > 0);
       let yieldedAudio = false;
       let completedCleanly = false;
       let retired = false;
@@ -239,13 +245,9 @@ class MiniMaxTTSProvider implements TTSProvider {
       } catch (error) {
         session.close(false);
         if (signal?.aborted || retired) return;
-        const nonRetryableApiError =
-          error instanceof PlumbusError &&
-          (error.code === ErrorCode.Unauthorized ||
-            error.code === ErrorCode.Validation ||
-            error.metadata?.category === 'timeout');
-        // Transparently reconnect once if a cached idle socket went stale before audio was emitted.
-        if (reused && !yieldedAudio && attempt === 0 && !nonRetryableApiError) {
+        // Transparently reconnect once on a fresh socket if a cached idle socket went stale
+        // (transport/close failure or silent timeout) before any audio was emitted.
+        if (reused && !yieldedAudio && attempt === 0 && isRetryableStaleSocketError(error)) {
           continue;
         }
         throw error;
@@ -291,8 +293,10 @@ class MiniMaxTTSProvider implements TTSProvider {
   #acquireWsSession(
     sessionKey: string,
     wsUrl: string,
+    forceFresh = false,
   ): { session: MiniMaxWsSession; reused: boolean } {
-    // Prune closed/errored/expired sessions and close any whose voice/audio parameters changed.
+    // Prune closed/errored/expired sessions, close any whose voice/audio parameters changed,
+    // and evict idle pooled sockets for this key when forcing a fresh reconnect on retry.
     let reusable: MiniMaxWsSession | undefined;
     for (let index = this.#idleSessions.length - 1; index >= 0; index -= 1) {
       const candidate = this.#idleSessions[index];
@@ -305,6 +309,11 @@ class MiniMaxTTSProvider implements TTSProvider {
       if (candidate.key !== sessionKey) {
         this.#idleSessions.splice(index, 1);
         candidate.close(true);
+        continue;
+      }
+      if (forceFresh) {
+        this.#idleSessions.splice(index, 1);
+        candidate.close(false);
         continue;
       }
       if (!reusable) {
@@ -919,10 +928,43 @@ function resolvePositiveTimeoutMs(
   return fallback;
 }
 
+function isRetryableStaleSocketError(error: unknown): boolean {
+  if (error instanceof PlumbusError) {
+    // Only a silent timeout on a reused socket indicates a dead/half-open connection.
+    // Application-level MiniMax API errors (auth, rateLimit e.g. 1002, validation, api),
+    // protocol parse errors, and backpressure errors must never trigger a retry.
+    return error.metadata?.category === 'timeout';
+  }
+  return true;
+}
+
+function rawMessageByteLength(data: unknown): number {
+  if (typeof data === 'string') {
+    return Buffer.byteLength(data, 'utf8');
+  }
+  if (Buffer.isBuffer(data) || data instanceof Uint8Array) {
+    return data.byteLength;
+  }
+  if (Array.isArray(data)) {
+    let total = 0;
+    for (const chunk of data) {
+      total +=
+        chunk instanceof Uint8Array ? chunk.byteLength : Buffer.byteLength(String(chunk), 'utf8');
+    }
+    return total;
+  }
+  if (data instanceof ArrayBuffer) {
+    return data.byteLength;
+  }
+  return 0;
+}
+
 class MiniMaxWsSession {
   readonly key: string;
   readonly socket: TTSWebSocket;
-  readonly #queue: Record<string, unknown>[] = [];
+  readonly #queue: Array<{ message: Record<string, unknown>; bytes: number }> = [];
+  #queuedBytes = 0;
+  #paused = false;
   #opened = false;
   #started = false;
   #closed = false;
@@ -946,10 +988,46 @@ class MiniMaxWsSession {
     });
 
     socket.on('message', (data) => {
+      if (this.#closed) return;
+      const frameBytes = rawMessageByteLength(data);
+      if (this.#queuedBytes + frameBytes > MAX_WS_QUEUE_BYTES) {
+        const overflowError = new PlumbusError(
+          ErrorCode.Internal,
+          'MiniMax TTS websocket incoming frame buffer exceeded limit',
+          {
+            category: 'backpressure',
+            maxQueueBytes: MAX_WS_QUEUE_BYTES,
+            queuedBytes: this.#queuedBytes,
+            frameBytes,
+          },
+        );
+        this.#failure = overflowError;
+        this.close(false);
+        return;
+      }
       try {
-        this.#queue.push(JSON.parse(socketMessageToString(data)) as Record<string, unknown>);
+        const parsed = JSON.parse(socketMessageToString(data)) as Record<string, unknown>;
+        this.#queue.push({ message: parsed, bytes: frameBytes });
+        this.#queuedBytes += frameBytes;
+        if (!this.#paused && this.#queuedBytes >= WS_QUEUE_PAUSE_HIGH_WATER_BYTES) {
+          this.#paused = true;
+          try {
+            this.socket.pause?.();
+          } catch {
+            // Socket may not support pause or may already be closing
+          }
+        }
       } catch (err) {
-        this.#failure = err instanceof Error ? err : new Error(String(err));
+        this.#failure = new PlumbusError(
+          ErrorCode.Internal,
+          'MiniMax TTS websocket received invalid JSON frame',
+          {
+            category: 'protocol',
+            details: err instanceof Error ? err.message : String(err),
+          },
+        );
+        this.close(false);
+        return;
       }
       this.#wakeMessage();
     });
@@ -1103,7 +1181,23 @@ class MiniMaxWsSession {
   ): Promise<Record<string, unknown> | undefined> {
     while (!signal?.aborted) {
       if (this.#queue.length > 0) {
-        return this.#queue.shift();
+        const entry = this.#queue.shift();
+        if (entry) {
+          this.#queuedBytes = Math.max(0, this.#queuedBytes - entry.bytes);
+          if (
+            this.#paused &&
+            !this.#closed &&
+            this.#queuedBytes <= WS_QUEUE_RESUME_LOW_WATER_BYTES
+          ) {
+            this.#paused = false;
+            try {
+              this.socket.resume?.();
+            } catch {
+              // Socket may already be closing
+            }
+          }
+          return entry.message;
+        }
       }
       if (this.#failure) {
         throw this.#failure;
@@ -1164,6 +1258,8 @@ class MiniMaxWsSession {
     }
     this.#closed = true;
     this.#queue.length = 0;
+    this.#queuedBytes = 0;
+    this.#paused = false;
     this.#openReject?.(new Error('MiniMax websocket closed before opening'));
     this.#openResolve = undefined;
     this.#openReject = undefined;

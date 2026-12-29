@@ -39,6 +39,31 @@ const MAX_TTS_PREFETCH_CONCURRENCY = 2;
  */
 const MAX_PREFETCH_BUFFER_BYTES = 256 * 1024;
 
+/**
+ * Bounded safety timeout when awaiting in-flight TTS stream cleanup on teardown
+ * (barge-in or failure). Ensures normal async cleanup finishes before the next
+ * turn starts on serial providers while preventing a provider that ignores
+ * AbortSignal from stalling teardown indefinitely.
+ */
+const STREAM_TEARDOWN_TIMEOUT_MS = 500;
+
+async function settleWithTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      promise,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 interface PrefetchedAudioStream {
   readonly chunks: Uint8Array[];
   bufferedBytes: number;
@@ -155,6 +180,7 @@ export async function runStreamingTurnPipeline(
   const startPrefetch = (
     synthesizeStream: NonNullable<TTSProvider['synthesizeStream']>,
     ttsText: string,
+    onError: (error: unknown) => void,
   ): PrefetchedAudioStream => {
     const sentenceAbort = new AbortController();
     const onPipelineAbort = () => {
@@ -237,6 +263,7 @@ export async function runStreamingTurnPipeline(
       } catch (error: unknown) {
         if (!sentenceAbort.signal.aborted) {
           entry.error = error;
+          onError(error);
         }
       } finally {
         pipelineAbort.signal.removeEventListener('abort', onPipelineAbort);
@@ -290,8 +317,10 @@ export async function runStreamingTurnPipeline(
 
   const ttsPromise = (async () => {
     const inFlight: QueuedTtsWorkItem[] = [];
+    const activePumpPromises = new Set<Promise<void>>();
     let prefetchDone = false;
     let prefetchError: unknown;
+    let streamError: unknown;
     let notifyPublisher: (() => void) | undefined;
     let notifyPrefetcher: (() => void) | undefined;
 
@@ -318,6 +347,13 @@ export async function runStreamingTurnPipeline(
       wakeAllUtteranceWaiters();
       wakePublisher();
       wakePrefetcher();
+    };
+    const handleStreamError = (error: unknown) => {
+      if (pipelineAbort.signal.aborted) return;
+      if (streamError === undefined) {
+        streamError = error;
+      }
+      cancelAllInFlight();
     };
 
     const onTtsPipelineAbort = () => {
@@ -366,7 +402,16 @@ export async function runStreamingTurnPipeline(
 
           if (!args.ttsProvider.synthesizeStream) continue;
 
-          const stream = startPrefetch(args.ttsProvider.synthesizeStream, ttsText);
+          const stream = startPrefetch(
+            args.ttsProvider.synthesizeStream,
+            ttsText,
+            handleStreamError,
+          );
+          const donePromise = stream.donePromise;
+          activePumpPromises.add(donePromise);
+          void donePromise.finally(() => {
+            activePumpPromises.delete(donePromise);
+          });
           inFlight.push({ kind: 'server', stream });
           wakePublisher();
         }
@@ -446,8 +491,12 @@ export async function runStreamingTurnPipeline(
         inFlight.shift();
         wakePrefetcher();
       }
-      // Internal prefetch errors (e.g. preprocessForTts failure) abort pipelineAbort
-      // to stop in-flight work, but must still reject the turn unless cancelled externally.
+      // Internal synthesis or prefetch errors abort pipelineAbort to stop in-flight work
+      // immediately (even when a lookahead sentence fails while an earlier sentence is stalled),
+      // but must still reject the turn unless cancelled externally.
+      if (streamError !== undefined && !args.abortSignal?.aborted) {
+        throw streamError;
+      }
       if (prefetchError !== undefined && !args.abortSignal?.aborted) {
         throw prefetchError;
       }
@@ -455,6 +504,12 @@ export async function runStreamingTurnPipeline(
       pipelineAbort.signal.removeEventListener('abort', onTtsPipelineAbort);
       cancelAllInFlight();
       await prefetcher;
+      if (activePumpPromises.size > 0) {
+        await settleWithTimeout(
+          Promise.allSettled([...activePumpPromises]),
+          STREAM_TEARDOWN_TIMEOUT_MS,
+        );
+      }
     }
   })();
 

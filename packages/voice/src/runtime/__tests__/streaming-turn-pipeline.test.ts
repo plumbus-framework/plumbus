@@ -761,4 +761,262 @@ describe('streaming turn pipeline', () => {
     expect(produced).toBe(totalChunks);
     expect(consumed).toBe(totalChunks);
   });
+
+  it('awaits in-flight TTS generator async cleanup on barge-in so the next turn never overlaps on a serial provider', async () => {
+    const voice = defineVoice({
+      name: 'serialBargeCleanupVoice',
+      access: {},
+      transport: { provider: 'websocket' },
+      stt: { provider: 'mock-stt' },
+      tts: { provider: 'mock-tts' },
+      brain: {
+        async run() {
+          return { text: 'unused' };
+        },
+      },
+    });
+
+    let active = 0;
+    let maxConcurrent = 0;
+    let cleanupFinished = false;
+    let callIndex = 0;
+
+    const ttsProvider = createMockTTSProvider({
+      async *synthesizeStream(_text: string, _params: unknown, signal?: AbortSignal) {
+        const idx = ++callIndex;
+        active += 1;
+        if (active > maxConcurrent) maxConcurrent = active;
+        try {
+          yield Uint8Array.from([idx]);
+          if (idx === 1) {
+            await new Promise<void>((resolve) => {
+              if (signal?.aborted) {
+                resolve();
+                return;
+              }
+              const timer = setTimeout(resolve, 2_000);
+              timer.unref?.();
+              signal?.addEventListener(
+                'abort',
+                () => {
+                  clearTimeout(timer);
+                  resolve();
+                },
+                { once: true },
+              );
+            });
+          }
+        } finally {
+          if (idx === 1) {
+            await new Promise((r) => setTimeout(r, 50));
+            cleanupFinished = true;
+          }
+          active -= 1;
+        }
+      },
+    });
+
+    const abortController = new AbortController();
+    await runStreamingTurnPipeline({
+      ctx: createTestContext(),
+      voice,
+      sessionId: 'session-serial-barge-1',
+      transcriptText: 'turn one',
+      ttsProvider,
+      transportProvider: createMockTransportProvider({
+        publishAudio: async () => {
+          abortController.abort();
+        },
+      }),
+      mappedTone: { tone: undefined, providerParams: {} },
+      abortSignal: abortController.signal,
+      runBrain: async (onDelta) => {
+        await onDelta('First turn sentence that gets barged in while streaming.');
+        return 'First turn sentence that gets barged in while streaming.';
+      },
+    });
+
+    // Turn 1 must not resolve until its provider generator finished async teardown.
+    expect(cleanupFinished).toBe(true);
+
+    const turn2Published: number[] = [];
+    await runStreamingTurnPipeline({
+      ctx: createTestContext(),
+      voice,
+      sessionId: 'session-serial-barge-2',
+      transcriptText: 'turn two',
+      ttsProvider,
+      transportProvider: createMockTransportProvider({
+        publishAudio: async (chunk) => {
+          turn2Published.push(chunk[0] ?? 0);
+        },
+      }),
+      mappedTone: { tone: undefined, providerParams: {} },
+      runBrain: async (onDelta) => {
+        await onDelta('Second turn sentence starts immediately after barge-in.');
+        return 'Second turn sentence starts immediately after barge-in.';
+      },
+    });
+
+    expect(maxConcurrent).toBe(1);
+    expect(turn2Published).toEqual([2]);
+  });
+
+  it('awaits in-flight TTS generator async cleanup after TTS failure so the next turn never overlaps on a serial provider', async () => {
+    const voice = defineVoice({
+      name: 'serialFailureCleanupVoice',
+      access: {},
+      transport: { provider: 'websocket' },
+      stt: { provider: 'mock-stt' },
+      tts: { provider: 'mock-tts' },
+      brain: {
+        async run() {
+          return { text: 'unused' };
+        },
+      },
+    });
+
+    let active = 0;
+    let maxConcurrent = 0;
+    let cleanupFinished = false;
+    let callIndex = 0;
+
+    const ttsProvider = createMockTTSProvider({
+      async *synthesizeStream() {
+        const idx = ++callIndex;
+        active += 1;
+        if (active > maxConcurrent) maxConcurrent = active;
+        try {
+          if (idx === 1) {
+            throw new Error('turn 1 tts boom');
+          }
+          yield Uint8Array.from([idx]);
+        } finally {
+          if (idx === 1) {
+            await new Promise((r) => setTimeout(r, 50));
+            cleanupFinished = true;
+          }
+          active -= 1;
+        }
+      },
+    });
+
+    await expect(
+      runStreamingTurnPipeline({
+        ctx: createTestContext(),
+        voice,
+        sessionId: 'session-serial-fail-1',
+        transcriptText: 'fail turn one',
+        ttsProvider,
+        transportProvider: createMockTransportProvider(),
+        mappedTone: { tone: undefined, providerParams: {} },
+        runBrain: async (onDelta) => {
+          await onDelta('First turn sentence triggers a failing TTS synthesis.');
+          return 'First turn sentence triggers a failing TTS synthesis.';
+        },
+      }),
+    ).rejects.toThrow('turn 1 tts boom');
+
+    expect(cleanupFinished).toBe(true);
+
+    const turn2Published: number[] = [];
+    await runStreamingTurnPipeline({
+      ctx: createTestContext(),
+      voice,
+      sessionId: 'session-serial-fail-2',
+      transcriptText: 'turn two after failure',
+      ttsProvider,
+      transportProvider: createMockTransportProvider({
+        publishAudio: async (chunk) => {
+          turn2Published.push(chunk[0] ?? 0);
+        },
+      }),
+      mappedTone: { tone: undefined, providerParams: {} },
+      runBrain: async (onDelta) => {
+        await onDelta('Second turn sentence starts immediately after turn one failure.');
+        return 'Second turn sentence starts immediately after turn one failure.';
+      },
+    });
+
+    expect(maxConcurrent).toBe(1);
+    expect(turn2Published).toEqual([2]);
+  });
+
+  it('rejects immediately when lookahead sentence 2 fails while sentence 1 is blocked', async () => {
+    const voice = defineVoice({
+      name: 'lookaheadImmediateErrorVoice',
+      access: {},
+      transport: { provider: 'websocket' },
+      stt: { provider: 'mock-stt' },
+      tts: { provider: 'mock-tts' },
+      brain: {
+        async run() {
+          return { text: 'unused' };
+        },
+      },
+    });
+
+    let sentence1Signal: AbortSignal | undefined;
+    let sentence1Timer: ReturnType<typeof setTimeout> | undefined;
+    let callIndex = 0;
+
+    const ttsProvider = createMockTTSProvider({
+      maxConcurrentSynthesis: 2,
+      async *synthesizeStream(_text: string, _params: unknown, signal?: AbortSignal) {
+        const idx = ++callIndex;
+        if (idx === 1) {
+          sentence1Signal = signal;
+          // Sentence 1 stalls waiting for its first chunk until aborted.
+          await new Promise<void>((resolve) => {
+            if (signal?.aborted) {
+              resolve();
+              return;
+            }
+            sentence1Timer = setTimeout(resolve, 3_000);
+            sentence1Timer.unref?.();
+            signal?.addEventListener(
+              'abort',
+              () => {
+                if (sentence1Timer) clearTimeout(sentence1Timer);
+                resolve();
+              },
+              { once: true },
+            );
+          });
+          if (!signal?.aborted) {
+            yield Uint8Array.from([1]);
+          }
+          return;
+        }
+        // Sentence 2 (lookahead) fails immediately!
+        throw new Error('lookahead sentence 2 boom');
+      },
+    });
+
+    const start = Date.now();
+    try {
+      await expect(
+        runStreamingTurnPipeline({
+          ctx: createTestContext(),
+          voice,
+          sessionId: 'session-lookahead-fail-fast',
+          transcriptText: 'fail lookahead',
+          ttsProvider,
+          transportProvider: createMockTransportProvider(),
+          mappedTone: { tone: undefined, providerParams: {} },
+          runBrain: async (onDelta) => {
+            await onDelta('First sentence is long enough to start synthesizing and stall. ');
+            await onDelta('Second sentence is long enough to prefetch and fail right away.');
+            return 'First. Second.';
+          },
+        }),
+      ).rejects.toThrow('lookahead sentence 2 boom');
+    } finally {
+      if (sentence1Timer) clearTimeout(sentence1Timer);
+    }
+
+    const elapsedMs = Date.now() - start;
+    expect(elapsedMs).toBeLessThan(150);
+    expect(sentence1Signal?.aborted).toBe(true);
+  });
 });
