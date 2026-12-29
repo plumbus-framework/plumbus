@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Performance
+
+- **Cached `runSafeReply` fixture JSON.** `runSafeReply` now caches parsed raw fixture JSON in a bounded 64-entry LRU cache keyed by resolved fixture path, validated asynchronously with `stat(..., { bigint: true })` (`mtimeNs`, `ctimeNs`, `size`, `ino`, `dev`) and a 10 ms racy-mtime guard (requiring matching pre/post-read `stat` metadata before caching). Cached JSON is deep-cloned and passed through `cap.output.safeParse()` fresh on every request so transforms, class instances with `toJSON()`, `Buffer`, dynamic `.default()` factories, and dynamic `.refine()` checks behave identically across cold and warm calls.
+- **O(E) OpenAPI enum and scope diffs.** `diffOpenApi` indexes enum values and security scopes into `Set`s instead of scanning arrays linearly.
+- **Bounded-concurrency fixture validation.** `validateTestFixtures` indexes manifest exposures in a `Map` and reads/validates fixture files concurrently with a bounded worker pool while preserving deterministic finding order.
+
 ## 0.3.4 — 2026-12-28
 
 Needs `@plumbus/core` 0.8.12 (peer `">=0.8.12 <0.9.0"`).

@@ -56,7 +56,7 @@ For OpenAI and ElevenLabs playback in LiveKit, see the
 Two catalog entry points power admin tooling:
 
 - `listVoiceProviderCatalog()` — static catalog (includes add-on descriptors even when packages are not installed)
-- `fetchVoiceProviderOptions(...)` — optional live model/voice discovery with cache fallback
+- `fetchVoiceProviderOptions(...)` — optional live model/voice discovery with an in-process 256-entry LRU cache (10-minute default TTL; at capacity, sweeps expired entries first only when the earliest tracked expiry has elapsed, then evicts the least-recently-used entry) and static catalog fallback
 
 The HTTP layer exposes matching admin routes under `/api/voice/catalog*`.
 

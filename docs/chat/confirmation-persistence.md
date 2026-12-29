@@ -1,6 +1,6 @@
 # Confirmation persistence and migration
 
-Pending chat actions are lease-committed with a session `revision` compare-and-set (CAS). The `/turn` route refuses a second turn while a `pending` or `confirming` action exists (HTTP 409 with `chat.pending_action_exists` or `chat.session_busy`). Expired `pending` rows are terminalized inline and the turn proceeds.
+Pending chat actions are lease-committed with a session `revision` compare-and-set (CAS). The `/turn` route refuses a second turn while a `pending` or `confirming` action exists (HTTP 409 with `chat.pending_action_exists` or `chat.session_busy`). Both `checkLivePending` and `ChatConversationStore.inspectSession` fetch active `confirming` and `pending` rows in a single merged query (`in: { status: ['confirming', 'pending'] }`), checking `confirming` rows before `pending` rows and conditionally retiring expired `pending` rows (`updateWhere({ status: 'pending' })`) with bounded concurrency so a concurrent claim transitioning `pending` → `confirming` is never overwritten.
 
 The server stores `resumePayload.proposalKind` in the existing JSON field. An `action` records a decision only. A `tool` confirmed over HTTP runs through `executeCapability` with access checks and resumes the answer. Removing a tool from the active list before confirmation returns `409 chat.binding_changed`. Older v1 payloads need no migration. Only provider-native proposals used a positive `counters.toolRoundsUsed` value, so zero rounds means decision-only.
 
@@ -30,8 +30,24 @@ After updating `@plumbus/chat` entity definitions, regenerate schema and run mig
 
 3. **`ChatPendingAction`** is a transient (≤15 min TTL) table: `schema_hash` is **retained** (nullable, superseded — not renamed or dropped), and `input_schema_hash` + `tool_binding_hash` are **added** as `NOT NULL DEFAULT ''`. This is an additive `ADD COLUMN` migration — no rename, no drop, no backfill. `status` gains `confirming` / `failed` / `indeterminate`, and `version` / `expected_session_revision` / `attempt_id` / `claimed_at` / `execution_started_at` / `completed_at` / `resume_payload` / `confirmation_projection` are added. Regenerate with `plumbus migrate` after `plumbus generate`; no data migration is required for rows that will expire.
 
+## Composite tenant indexes migration
+
+Three additive composite indexes support tenant-scoped SQL budget aggregation and recent-session queries:
+
+- `chat_turn (tenant_id, recorded_at)`
+- `chat_turn (tenant_id, user_id, recorded_at)`
+- `chat_session (tenant_id, user_id, last_turn_at)`
+
+Generate and apply the migration in your app:
+
+```bash
+plumbus migrate generate && plumbus migrate apply
+```
+
+> **Large-table warning:** Standard Drizzle migrations emit non-concurrent `CREATE INDEX` statements, which acquire a `SHARE` lock on `chat_turn` and `chat_session` and block concurrent writes while building. On large production tables, create the three indexes ahead of time with `CREATE INDEX CONCURRENTLY IF NOT EXISTS ...` (outside a transaction) or schedule the migration during a maintenance window.
+
 ## Storage requirements
 
-`ChatConversationStore` requires `Repository.updateWhere` on `ChatSession` and `ChatPendingAction`. Adapters without conditional writes fail closed on the first turn/confirmation with `chat.storage_unsupported` (the check runs in the turn/confirm handlers, not at server boot).
+`ChatConversationStore` requires `Repository.updateWhere` on `ChatSession` and `ChatPendingAction`. Adapters without conditional writes fail closed on the first turn/confirmation with `chat.storage_unsupported` (the check runs in the turn/confirm handlers, not at server boot). `dbChatSessionStore.countActivePendingActions` likewise requires `Repository.updateWhere` when retiring lapsed pending rows.
 
 The built-in repository adapter converts `expiresAt`, `claimedAt`, `executionStartedAt` and `completedAt` between ISO strings in `ChatPendingActionV2` and JavaScript `Date` values in the PostgreSQL timestamp columns. Custom `ChatConversationStore` implementations continue to exchange ISO strings. This conversion requires no schema migration.

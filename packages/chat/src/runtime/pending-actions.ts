@@ -1,5 +1,6 @@
 import type { ExecutionContext } from '@plumbus/core';
 import { chatPendingActionRepo, chatSessionRepo } from '../internal/chat-repos.js';
+import { runWithConcurrency } from '../internal/concurrency.js';
 import type { ChatPendingActionV2 } from '../session/pending-action-v2.js';
 import {
   confirmingReapPredicate,
@@ -47,11 +48,15 @@ export async function checkLivePending(
     }
   }
   const repo = chatPendingActionRepo(ctx);
-  const [confirmingRows, pendingRows] = await Promise.all([
-    repo.findMany({ sessionId, status: 'confirming' }),
-    repo.findMany({ sessionId, status: 'pending' }),
-  ]);
-  const rows = [...confirmingRows, ...pendingRows];
+  const fetched = await repo.findMany({ sessionId }, { in: { status: ['confirming', 'pending'] } });
+  // Partition in memory so confirming rows always take priority over pending rows
+  // and custom mock repositories that ignore `options.in` still behave identically.
+  const confirmingRows: ChatPendingActionV2[] = [];
+  const pendingRows: ChatPendingActionV2[] = [];
+  for (const r of fetched) {
+    if (r.status === 'confirming') confirmingRows.push(r);
+    else if (r.status === 'pending') pendingRows.push(r);
+  }
   const loadSessionLease = async () => {
     const sessionRow =
       cachedSession !== undefined ? cachedSession : await sessions.findById(sessionId);
@@ -59,15 +64,20 @@ export async function checkLivePending(
   };
   const now = Date.now();
   const nowIso = new Date(now).toISOString();
+  const expiredPending: ChatPendingActionV2[] = [];
+  const livePending: ChatPendingActionV2[] = [];
+  for (const r of pendingRows) {
+    if (new Date(r.expiresAt).getTime() <= now) {
+      expiredPending.push(r);
+    } else {
+      livePending.push(r);
+    }
+  }
   // If any row will need a conditional-write (reap a stale confirming row, or expire a
   // lapsed pending), fail closed with a clear chat.storage_unsupported error when the
   // store lacks updateWhere — e.g. a new @plumbus/chat resolved against an older
   // @plumbus/core predating Repository.updateWhere — instead of a raw "not a function".
-  const needsConditionalWrite = rows.some(
-    (r) =>
-      r.status === 'confirming' ||
-      (r.status === 'pending' && new Date(r.expiresAt).getTime() <= now),
-  );
+  const needsConditionalWrite = confirmingRows.length > 0 || expiredPending.length > 0;
   if (needsConditionalWrite) {
     const probe = (ctx.data as Record<string, unknown>).ChatPendingAction as
       | { updateWhere?: unknown }
@@ -78,42 +88,42 @@ export async function checkLivePending(
       });
     }
   }
-  for (const row of rows) {
-    if (row.status === 'confirming') {
-      const sessionLease = await sessionLeaseForConfirmingRow(row, loadSessionLease, now);
-      const reap = await shouldReapConfirming(row, now, sessionLease, () =>
-        fenceExpiredSessionLease(sessions, sessionId, sessionLease),
+  for (const row of confirmingRows) {
+    const sessionLease = await sessionLeaseForConfirmingRow(row, loadSessionLease, now);
+    const reap = await shouldReapConfirming(row, now, sessionLease, () =>
+      fenceExpiredSessionLease(sessions, sessionId, sessionLease),
+    );
+    if (reap) {
+      await repo.updateWhere(row.id, confirmingReapPredicate(row), {
+        status: terminalStatusForStaleConfirming(),
+        completedAt: nowIso,
+      });
+      continue;
+    }
+    return {
+      blocked: true,
+      code: 'chat.session_busy',
+      actionId: row.id,
+      expiresAt: row.expiresAt,
+    };
+  }
+  if (expiredPending.length > 0) {
+    await runWithConcurrency(expiredPending, 16, async (row) => {
+      await repo.updateWhere(
+        row.id,
+        { status: 'pending' },
+        { status: 'expired', completedAt: nowIso },
       );
-      if (reap) {
-        await repo.updateWhere(row.id, confirmingReapPredicate(row), {
-          status: terminalStatusForStaleConfirming(),
-          completedAt: nowIso,
-        });
-        continue;
-      }
-      return {
-        blocked: true,
-        code: 'chat.session_busy',
-        actionId: row.id,
-        expiresAt: row.expiresAt,
-      };
-    }
-    if (row.status === 'pending') {
-      if (new Date(row.expiresAt).getTime() <= now) {
-        await repo.updateWhere(
-          row.id,
-          { status: 'pending' },
-          { status: 'expired', completedAt: new Date(now).toISOString() },
-        );
-        continue;
-      }
-      return {
-        blocked: true,
-        code: 'chat.pending_action_exists',
-        actionId: row.id,
-        expiresAt: row.expiresAt,
-      };
-    }
+    });
+  }
+  const firstLive = livePending[0];
+  if (firstLive) {
+    return {
+      blocked: true,
+      code: 'chat.pending_action_exists',
+      actionId: firstLive.id,
+      expiresAt: firstLive.expiresAt,
+    };
   }
   return { blocked: false };
 }

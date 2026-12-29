@@ -63,6 +63,38 @@ function schemaTypeKey(schema: JsonSchema): string {
   return `${String(type)}${format}`;
 }
 
+function sameEnumValues(prevEnum: unknown[], nextEnum: unknown[]): boolean {
+  if (prevEnum === nextEnum) {
+    return true;
+  }
+  if (prevEnum.length !== nextEnum.length) {
+    return false;
+  }
+  for (let i = 0; i < prevEnum.length; i++) {
+    const a = prevEnum[i];
+    const b = nextEnum[i];
+    if (a === b) {
+      continue;
+    }
+    if (
+      (typeof a === 'string' && typeof b === 'string') ||
+      (typeof a === 'boolean' && typeof b === 'boolean') ||
+      (typeof a === 'number' && typeof b === 'number' && Number.isFinite(a) && Number.isFinite(b))
+    ) {
+      return false;
+    }
+    return JSON.stringify(prevEnum) === JSON.stringify(nextEnum);
+  }
+  return true;
+}
+
+function sameSchemaType(prevField: JsonSchema, nextField: JsonSchema): boolean {
+  if (Array.isArray(prevField.enum) && Array.isArray(nextField.enum)) {
+    return sameEnumValues(prevField.enum, nextField.enum);
+  }
+  return schemaTypeKey(prevField) === schemaTypeKey(nextField);
+}
+
 interface SchemaComparison {
   operationId: string;
   direction: 'request' | 'response';
@@ -80,7 +112,7 @@ function compareSchemas(
   const prev = inlineSchema(previousSchema);
   const next = inlineSchema(currentSchema);
   const location = path || (direction === 'request' ? 'body' : 'data');
-  if (schemaTypeKey(prev) !== schemaTypeKey(next)) {
+  if (!sameSchemaType(prev, next)) {
     breaking.push({
       kind: direction === 'response' ? 'changed-response-type' : 'changed-request-type',
       message: `${direction} field "${location}" type changed in ${operationId}`,
@@ -90,8 +122,9 @@ function compareSchemas(
 
   const prevEnum = Array.isArray(prev.enum) ? prev.enum : undefined;
   const nextEnum = Array.isArray(next.enum) ? next.enum : undefined;
-  if (prevEnum && nextEnum) {
-    const removed = prevEnum.filter((v) => !nextEnum.includes(v));
+  if (prevEnum && nextEnum && prevEnum !== nextEnum) {
+    const nextEnumSet = new Set(nextEnum);
+    const removed = prevEnum.filter((v) => !nextEnumSet.has(v));
     if (removed.length > 0) {
       breaking.push({
         kind: 'enum-value-removed',

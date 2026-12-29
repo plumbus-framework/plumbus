@@ -25,7 +25,7 @@ These docs are split in two:
 
 | You want… | Reach for |
 |---|---|
-| Stateless bearer JWT verified on every request (API-only, no browser login UI) | `createJwtAdapter()` or `createOidcAdapter()` in `@plumbus/core` |
+| Stateless bearer JWT for APIs (no browser login UI; `createOidcAdapter()` caches verified tokens by default for `tokenCacheTtlSeconds` — set `0` to disable and verify every request) | `createJwtAdapter()` or `createOidcAdapter()` in `@plumbus/core` |
 | Browser login redirect, opaque `__Host-` session cookie, CSRF for mutating requests | **`@plumbus/auth`** |
 | Amazon Cognito hosted UI with identity-provider pinning | **`@plumbus/auth`** + **`@plumbus/auth-cognito`** |
 | Your own passwordless sign-in (magic links, passkeys) with Cognito as the user directory | **`@plumbus/auth-cognito/server`** + **`/triggers`** |

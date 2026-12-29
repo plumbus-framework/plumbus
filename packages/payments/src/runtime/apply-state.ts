@@ -21,6 +21,7 @@ import type {
   PaymentChargeRow,
   PaymentClientRow,
   PaymentDisputeRow,
+  PaymentEntitlementRow,
   PaymentMerchantAccountRow,
   PaymentRefundRow,
   PaymentSubscriptionRow,
@@ -29,6 +30,8 @@ import {
   billingCustomers,
   charges,
   clients,
+  createRows,
+  deleteRows,
   disputes,
   entitlements,
   findOne,
@@ -1153,6 +1156,39 @@ async function applyPayout(scope: ApplyScope, change: Change<'payout'>): Promise
 
 // ── Entitlements ──
 
+const ENTITLEMENT_PAGE_SIZE = 100;
+
+/**
+ * Read every entitlement row for a billing customer in pages matching core's
+ * 100-row repository limit cap, ordered by the `(billingCustomerId, feature)` index.
+ */
+async function listAllEntitlements(
+  repo: TypedRepo<PaymentEntitlementRow>,
+  query: { tenantId: string | undefined; billingCustomerId: string },
+): Promise<PaymentEntitlementRow[]> {
+  const all: PaymentEntitlementRow[] = [];
+  const seenIds = new Set<string>();
+  for (let offset = 0; ; ) {
+    const page = await repo.findMany(query, {
+      orderBy: 'feature',
+      orderDir: 'asc',
+      limit: ENTITLEMENT_PAGE_SIZE,
+      offset,
+    });
+    let added = 0;
+    for (const row of page) {
+      if (!seenIds.has(row.id)) {
+        seenIds.add(row.id);
+        all.push(row);
+        added += 1;
+      }
+    }
+    if (page.length < ENTITLEMENT_PAGE_SIZE || added === 0) break;
+    offset += page.length;
+  }
+  return all;
+}
+
 async function applyEntitlements(scope: ApplyScope, change: Change<'entitlements'>): Promise<void> {
   const customer = await findOne(billingCustomers(scope.ctx), {
     tenantId: tenant(scope),
@@ -1161,25 +1197,27 @@ async function applyEntitlements(scope: ApplyScope, change: Change<'entitlements
   });
   if (!customer) return skip(scope);
   const repo = entitlements(scope.ctx);
-  const current = await repo.findMany(
-    { tenantId: tenant(scope), billingCustomerId: customer.id },
-    { limit: 1000 },
-  );
+  const current = await listAllEntitlements(repo, {
+    tenantId: tenant(scope),
+    billingCustomerId: customer.id,
+  });
   const wanted = new Set(change.features);
   const have = new Set(current.map((row) => row.feature));
   const added = [...wanted].filter((feature) => !have.has(feature)).sort();
   const removed = current.filter((row) => !wanted.has(row.feature));
-  for (const feature of added) {
-    await repo.create({
-      id: stableUuid(`plumbus-entitlement:${customer.id}:${feature}`),
-      tenantId: tenant(scope),
-      billingCustomerId: customer.id,
-      provider: scope.provider,
-      feature,
-      syncedAt: scope.observedAt,
-    });
-  }
-  for (const row of removed) await repo.delete(row.id);
+  const addedRows = added.map((feature) => ({
+    id: stableUuid(`plumbus-entitlement:${customer.id}:${feature}`),
+    tenantId: tenant(scope),
+    billingCustomerId: customer.id,
+    provider: scope.provider,
+    feature,
+    syncedAt: scope.observedAt,
+  }));
+  const removedIds = removed.map((row) => row.id);
+  // Run creates then deletes sequentially so a failing statement inside a
+  // Postgres transaction never races another query into "current transaction is aborted".
+  await createRows(repo, addedRows);
+  await deleteRows(repo, removedIds);
   scope.result.applied += 1;
   if (added.length > 0 || removed.length > 0) {
     await emit(scope, PaymentEventName.EntitlementsUpdated, {

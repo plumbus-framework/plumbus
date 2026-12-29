@@ -375,7 +375,13 @@ export function createChargeCapabilities(runtime: PaymentsRuntime) {
           : ((
               await paymentMethods(ctx).findMany(
                 { tenantId: owner.tenantId, clientId: client.id, status: 'active' },
-                { orderBy: 'createdAt', orderDir: 'desc', limit: 1 },
+                {
+                  orderBy: [
+                    { column: 'createdAt', dir: 'desc' },
+                    { column: 'id', dir: 'desc' },
+                  ],
+                  limit: 1,
+                },
               )
             )[0] ?? null);
       if (!method || method.clientId !== client.id || method.status !== 'active') {
