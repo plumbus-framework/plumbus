@@ -5,34 +5,35 @@ import type { DecisionRuntimeConfig } from '@plumbus/ai-decision/types';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import type { AIServiceConfig } from '../ai/ai-service.js';
 import { createAIService, singleProviderConfig } from '../ai/ai-service.js';
-import { buildAISecurityConfig } from '../ai/security.js';
 import type { AICostRecord } from '../ai/cost-tracker.js';
 import { createCostTracker } from '../ai/cost-tracker.js';
 import type { PromptRegistry } from '../ai/prompt-registry.js';
 import { createProviderAdapter } from '../ai/provider.js';
+import { buildAISecurityConfig } from '../ai/security.js';
 import type { DiscoveredResources, DiscoverResourcesOptions } from '../cli/discover.js';
+
 export type { DiscoverResourcesOptions, StrictDiscoveryDirectory } from '../cli/discover.js';
-import type { EntityDefinition } from '../types/entity.js';
-import type { McpServerIdentityConfig } from '../types/config.js';
+
 import type { AISpendLimiter } from '../ai/spend/types.js';
-import type { IdempotencyStoreExtension } from './idempotency-store-extension.js';
-import type { AISpendLimiterExtension } from './spend-limiter-extension.js';
 import type { EntityRegistry } from '../data/registry.js';
-import { CapabilityKind } from '../types/enums.js';
-import { executeCapability } from '../execution/capability-executor.js';
-import type { CapabilityRegistry } from '../execution/capability-registry.js';
 import { getCanonicalCapabilityName } from '../execution/canonical-name.js';
+import { executeCapability } from '../execution/capability-executor.js';
 import {
   buildDependencyViolationMessage,
   type DependencyViolationMetadata,
 } from '../execution/capability-invocation.js';
+import type { CapabilityRegistry } from '../execution/capability-registry.js';
 import { evaluateFlowCondition } from '../flows/evaluate-condition.js';
 import type { StepExecutorDeps } from '../flows/step-executor.js';
 import type { ServerConfig } from '../server/bootstrap.js';
 import { wrapAIServiceWithDynamicOverrides } from '../server/bootstrap.js';
-import type { PlumbusConfig } from '../types/config.js';
-import type { AIService, AICostContext } from '../types/context.js';
+import type { McpServerIdentityConfig, PlumbusConfig } from '../types/config.js';
+import type { AICostContext, AIService } from '../types/context.js';
+import type { EntityDefinition } from '../types/entity.js';
+import { CapabilityKind } from '../types/enums.js';
 import type { WorkerPoolConfig } from '../worker/bootstrap.js';
+import type { IdempotencyStoreExtension } from './idempotency-store-extension.js';
+import type { AISpendLimiterExtension } from './spend-limiter-extension.js';
 
 /** Runtime process role — controls which subsystems start in this process. */
 export const RuntimeRole = {
@@ -46,6 +47,7 @@ export type RuntimeRole = (typeof RuntimeRole)[keyof typeof RuntimeRole];
 export type RuntimeCommand = 'dev' | 'start' | 'worker';
 
 export { STRICT_DISCOVERY_ENV } from './strict-discovery.js';
+
 import { STRICT_DISCOVERY_DIRECTORIES, STRICT_DISCOVERY_ENV } from './strict-discovery.js';
 
 /**
@@ -159,6 +161,7 @@ export interface BuildWorkerAiServiceOptions {
   securityEntities?: EntityDefinition[];
   onAICostRecorded?: ServerConfig['onAICostRecorded'];
   resolveAiOverrides?: ServerConfig['resolveAiOverrides'];
+  aiOverridesCacheTtlMs?: ServerConfig['aiOverridesCacheTtlMs'];
   enableStrictStructuredOutputs?: ServerConfig['enableStrictStructuredOutputs'];
   /** Hard AI spending limits; the same limiter the API server uses. */
   spendLimiter?: AISpendLimiter;
@@ -175,6 +178,7 @@ export function buildWorkerAiService(options: BuildWorkerAiServiceOptions): AISe
     securityEntities,
     onAICostRecorded,
     resolveAiOverrides,
+    aiOverridesCacheTtlMs,
     enableStrictStructuredOutputs,
     spendLimiter,
   } = options;
@@ -219,6 +223,7 @@ export function buildWorkerAiService(options: BuildWorkerAiServiceOptions): AISe
         workerAiServiceConfig,
         resolveAiOverrides,
         db,
+        aiOverridesCacheTtlMs !== undefined ? { cacheTtlMs: aiOverridesCacheTtlMs } : undefined,
       );
     }
     return aiService;
@@ -264,6 +269,7 @@ export type ServerExtensions = Pick<
   ServerConfig,
   | 'onRoutesRegistered'
   | 'resolveAiOverrides'
+  | 'aiOverridesCacheTtlMs'
   | 'onCapabilityError'
   | 'onProcessError'
   | 'onAICostRecorded'
