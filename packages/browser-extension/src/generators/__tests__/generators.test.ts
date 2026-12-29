@@ -74,19 +74,22 @@ describe('generateAuthStore', () => {
     expect(file.content).not.toMatch(/fetch\("\/api\/auth/);
   });
 
-  it('single-flights concurrent refreshAuth calls', () => {
+  it('single-flights concurrent refreshAuth calls with generation and token guards, without an in-memory token cache', () => {
     const file = generateAuthStore({
       appName: 'Demo',
       apiBaseUrl: 'https://api.example.com',
       registryEntries: [],
     });
+    expect(file.content).toContain('let authGeneration = 0;');
     expect(file.content).toContain('let refreshInFlight');
-    expect(file.content).toContain('async function refreshAuthOnce()');
-    expect(file.content).toContain('if (refreshInFlight)');
-    expect(file.content).toContain('refreshInFlight = refreshAuthOnce().finally');
+    expect(file.content).toContain('let refreshInFlightToken');
+    expect(file.content).toContain('async function refreshAuthOnce(');
+    expect(file.content).toContain('refreshAuthOnce(token, user, generation).finally');
+    expect(file.content).not.toContain('cachedToken');
+    expect(file.content).not.toContain('storageListenerRegistered');
   });
 
-  it('caches authHeaders token in memory, reads token-only key, and reacts to storage.onChanged', async () => {
+  it('reads only the token key in authHeaders (never user profile) and observes storage updates immediately without caching', async () => {
     const file = generateAuthStore({
       appName: 'Demo',
       apiBaseUrl: 'https://api.example.com',
@@ -101,10 +104,6 @@ describe('generateAuthStore', () => {
       plumbus_auth_user: { id: 'u1', profile: 'x'.repeat(10_000) },
     };
     const requestedKeys: string[][] = [];
-    const changeListeners: Array<
-      (changes: Record<string, { oldValue?: unknown; newValue?: unknown }>, area: string) => void
-    > = [];
-    let shouldFailGet = false;
 
     const browserMock = {
       storage: {
@@ -112,7 +111,6 @@ describe('generateAuthStore', () => {
           async get(keys: string | string[]) {
             const list = Array.isArray(keys) ? keys : [keys];
             requestedKeys.push(list);
-            if (shouldFailGet) throw new Error('storage IPC failed');
             const out: Record<string, unknown> = {};
             for (const k of list) {
               if (k in backing) out[k] = backing[k];
@@ -128,76 +126,161 @@ describe('generateAuthStore', () => {
             }
           },
         },
-        onChanged: {
-          addListener(
-            fn: (
-              changes: Record<string, { oldValue?: unknown; newValue?: unknown }>,
-              area: string,
-            ) => void,
-          ) {
-            changeListeners.push(fn);
+      },
+    };
+
+    const store: Record<string, (...args: unknown[]) => Promise<unknown>> = {};
+    new Function('exports', 'browser', 'fetch', js)(store, browserMock, fetch);
+
+    // 1) Reads only TOKEN_STORAGE_KEY (never USER_STORAGE_KEY)
+    expect(await store.authHeaders?.()).toEqual({ Authorization: 'Bearer tok-1' });
+    expect(requestedKeys).toEqual([['plumbus_auth_token']]);
+
+    // 2) External/cross-context storage write is observed immediately even without storage.onChanged
+    backing.plumbus_auth_token = 'tok-2';
+    expect(await store.authHeaders?.()).toEqual({ Authorization: 'Bearer tok-2' });
+
+    // 3) External/cross-context logout is observed immediately
+    delete backing.plumbus_auth_token;
+    expect(await store.authHeaders?.()).toEqual({});
+    expect(requestedKeys).toEqual([
+      ['plumbus_auth_token'],
+      ['plumbus_auth_token'],
+      ['plumbus_auth_token'],
+    ]);
+  });
+
+  it('guards refreshAuth against concurrent clearAuth() and setAuthToken() races', async () => {
+    const file = generateAuthStore({
+      appName: 'Demo',
+      apiBaseUrl: 'https://api.example.com',
+      registryEntries: [],
+    });
+    const js = ts.transpileModule(file.content, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+
+    const backing: Record<string, unknown> = {
+      plumbus_auth_token: 'tok-a',
+      plumbus_auth_user: { id: 'user-a' },
+    };
+
+    const browserMock = {
+      storage: {
+        local: {
+          async get(keys: string | string[]) {
+            const list = Array.isArray(keys) ? keys : [keys];
+            const out: Record<string, unknown> = {};
+            for (const k of list) {
+              if (k in backing) out[k] = backing[k];
+            }
+            return out;
+          },
+          async set(items: Record<string, unknown>) {
+            Object.assign(backing, items);
+          },
+          async remove(keys: string | string[]) {
+            for (const k of Array.isArray(keys) ? keys : [keys]) {
+              delete backing[k];
+            }
           },
         },
       },
     };
 
-    const loadStore = (browserObj: unknown) => {
-      const exports: Record<string, (...args: unknown[]) => Promise<unknown>> = {};
-      new Function('exports', 'browser', js)(exports, browserObj);
-      return exports;
+    const createDeferred = <T>() => {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
     };
 
-    // 1) Cache hit + token-only read on miss
-    const store = loadStore(browserMock);
-    expect(changeListeners).toHaveLength(1);
-    expect(await store.authHeaders?.()).toEqual({ Authorization: 'Bearer tok-1' });
-    expect(await store.authHeaders?.()).toEqual({ Authorization: 'Bearer tok-1' });
-    expect(await store.authHeaders?.()).toEqual({ Authorization: 'Bearer tok-1' });
-    expect(requestedKeys).toEqual([['plumbus_auth_token']]);
+    const refreshADeferred = createDeferred<Response>();
+    const refreshBDeferred = createDeferred<Response>();
+    const refreshHeaders: string[] = [];
 
-    // 2) Cross-context token rotation via browser.storage.onChanged
-    backing.plumbus_auth_token = 'tok-2';
-    changeListeners[0]?.({ plumbus_auth_token: { oldValue: 'tok-1', newValue: 'tok-2' } }, 'local');
-    expect(await store.authHeaders?.()).toEqual({ Authorization: 'Bearer tok-2' });
-    expect(requestedKeys).toHaveLength(1);
+    const fetchMock = async (_url: string, init?: { headers?: Record<string, string> }) => {
+      const authHeader = init?.headers?.Authorization ?? '';
+      refreshHeaders.push(authHeader);
+      if (authHeader === 'Bearer tok-a') {
+        return refreshADeferred.promise;
+      }
+      return refreshBDeferred.promise;
+    };
 
-    // Non-local storage area changes are ignored
-    changeListeners[0]?.(
-      { plumbus_auth_token: { oldValue: 'tok-2', newValue: 'sync-tok' } },
-      'sync',
-    );
-    expect(await store.authHeaders?.()).toEqual({ Authorization: 'Bearer tok-2' });
+    const store: Record<string, (...args: unknown[]) => Promise<unknown>> = {};
+    new Function('exports', 'browser', 'fetch', js)(store, browserMock, fetchMock);
 
-    // 3) Cross-context logout via browser.storage.onChanged immediately invalidates cache
-    delete backing.plumbus_auth_token;
-    changeListeners[0]?.(
-      { plumbus_auth_token: { oldValue: 'tok-2', newValue: undefined } },
-      'local',
-    );
-    expect(await store.authHeaders?.()).toEqual({});
-    expect(requestedKeys).toHaveLength(1);
+    // Case 1: Concurrent same-token refresh coalesces into one fetch, and clearAuth() prevents restoration
+    const r1 = store.refreshAuth?.();
+    const r2 = store.refreshAuth?.();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(refreshHeaders).toEqual(['Bearer tok-a']);
 
-    // 4) setAuthToken and clearAuth update cache directly
-    await store.setAuthToken?.('tok-3', { id: 'u1' });
-    expect(await store.authHeaders?.()).toEqual({ Authorization: 'Bearer tok-3' });
     await store.clearAuth?.();
     expect(await store.authHeaders?.()).toEqual({});
-    expect(requestedKeys).toHaveLength(1);
 
-    // 5) storage.local.get throwing on cold cache does NOT poison cache
-    backing.plumbus_auth_token = 'tok-recovered';
-    shouldFailGet = true;
-    const coldStore = loadStore(browserMock);
-    await expect(coldStore.authHeaders?.()).rejects.toThrow('storage IPC failed');
-    shouldFailGet = false;
-    expect(await coldStore.authHeaders?.()).toEqual({ Authorization: 'Bearer tok-recovered' });
+    // Late refresh A resolves after clearAuth() — must NOT restore cleared credentials
+    refreshADeferred.resolve(
+      new Response(JSON.stringify({ token: 'tok-a-rotated', user: { id: 'user-a' } }), {
+        status: 200,
+      }),
+    );
+    const [res1, res2] = await Promise.all([r1, r2]);
+    expect(res1).toEqual({ status: 'anonymous' });
+    expect(res2).toEqual({ status: 'anonymous' });
+    expect(await store.getAuthState?.()).toEqual({ status: 'anonymous' });
+    expect(await store.authHeaders?.()).toEqual({});
 
-    // 6) Environment without browser.storage.onChanged works cleanly
-    const minimalBrowser = {
-      storage: { local: browserMock.storage.local },
-    };
-    const minimalStore = loadStore(minimalBrowser);
-    expect(await minimalStore.authHeaders?.()).toEqual({ Authorization: 'Bearer tok-recovered' });
+    // Case 2: Token switch mid-refresh does not reuse stale refresh and late refresh cannot overwrite new token
+    const staleDeferred = createDeferred<Response>();
+    let useStale = true;
+    const store2: Record<string, (...args: unknown[]) => Promise<unknown>> = {};
+    const refreshHeaders2: string[] = [];
+    new Function('exports', 'browser', 'fetch', js)(
+      store2,
+      browserMock,
+      async (_url: string, init?: { headers?: Record<string, string> }) => {
+        const authHeader = init?.headers?.Authorization ?? '';
+        refreshHeaders2.push(authHeader);
+        if (useStale) {
+          useStale = false;
+          return staleDeferred.promise;
+        }
+        return refreshBDeferred.promise;
+      },
+    );
+
+    await store2.setAuthToken?.('tok-old', { id: 'old' });
+    const oldRefresh = store2.refreshAuth?.();
+    await new Promise((r) => setTimeout(r, 0));
+
+    // Switch to user B before oldRefresh completes
+    await store2.setAuthToken?.('tok-b', { id: 'user-b' });
+    const newRefresh = store2.refreshAuth?.();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(refreshHeaders2).toEqual(['Bearer tok-old', 'Bearer tok-b']);
+
+    refreshBDeferred.resolve(
+      new Response(JSON.stringify({ token: 'tok-b-rotated', user: { id: 'user-b' } }), {
+        status: 200,
+      }),
+    );
+    expect(await newRefresh).toEqual({
+      status: 'authenticated',
+      token: 'tok-b-rotated',
+      user: { id: 'user-b' },
+    });
+
+    // Late stale refresh resolves (even with 401) — must NOT clear or overwrite tok-b-rotated
+    staleDeferred.resolve(new Response('{}', { status: 401 }));
+    expect(await oldRefresh).toEqual({
+      status: 'authenticated',
+      token: 'tok-b-rotated',
+      user: { id: 'user-b' },
+    });
+    expect(await store2.authHeaders?.()).toEqual({ Authorization: 'Bearer tok-b-rotated' });
   });
 });
 

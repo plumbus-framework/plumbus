@@ -117,6 +117,8 @@ export function generateTokenUtils(config?: AuthHelperConfig): string {
 // (including an XSS) can read and replay it until it expires. Prefer the session transport
 // (HttpOnly cookie via @plumbus/auth) for browser apps: plumbus ui generate --auth-transport session
 const TOKEN_KEY = "${key}";
+let authGeneration = 0;
+let onAuthTokenMutation: (() => void) | null = null;
 
 export function getStoredToken(): string | null {
   if (typeof window === "undefined") return null;
@@ -124,11 +126,15 @@ export function getStoredToken(): string | null {
 }
 
 export function setStoredToken(token: string): void {
+  authGeneration += 1;
+  onAuthTokenMutation?.();
   if (typeof window === "undefined") return;
   localStorage.setItem(TOKEN_KEY, token);
 }
 
 export function clearStoredToken(): void {
+  authGeneration += 1;
+  onAuthTokenMutation?.();
   if (typeof window === "undefined") return;
   localStorage.removeItem(TOKEN_KEY);
 }
@@ -195,7 +201,11 @@ export function generateSessionAuthFunctions(config?: AuthHelperConfig): string 
   const logoutUrl = config?.logoutEndpoint ?? '/auth/logout';
   const providersUrl = config?.providersEndpoint ?? '/auth/providers';
 
-  return `export async function fetchProviders(): Promise<AuthProviderInfo[]> {
+  return `let sessionAuthGeneration = 0;
+let inFlightSessionLoad: Promise<AuthUser | null> | null = null;
+let inFlightSessionLoadGeneration = -1;
+
+export async function fetchProviders(): Promise<AuthProviderInfo[]> {
   const response = await fetch("${providersUrl}", { credentials: "include" });
   if (!response.ok) {
     throw new Error("Failed to load auth providers");
@@ -205,6 +215,10 @@ export function generateSessionAuthFunctions(config?: AuthHelperConfig): string 
 }
 
 export function startLogin(providerId: string, returnTo?: string): void {
+  sessionAuthGeneration += 1;
+  inFlightSessionLoad = null;
+  inFlightSessionLoadGeneration = -1;
+  setCsrfToken(null);
   if (typeof window === "undefined") return;
   const params = new URLSearchParams();
   if (returnTo) params.set("returnTo", returnTo);
@@ -213,17 +227,24 @@ export function startLogin(providerId: string, returnTo?: string): void {
   window.location.assign(url);
 }
 
-let inFlightSessionLoad: Promise<AuthUser | null> | null = null;
-
 export async function loadSession(): Promise<AuthUser | null> {
-  if (inFlightSessionLoad) return inFlightSessionLoad;
+  if (inFlightSessionLoad && inFlightSessionLoadGeneration === sessionAuthGeneration) {
+    return inFlightSessionLoad;
+  }
+  const generation = sessionAuthGeneration;
   const run = (async () => {
     const response = await fetch("${sessionUrl}", { credentials: "include" });
+    if (generation !== sessionAuthGeneration) {
+      return null;
+    }
     if (!response.ok) {
       setCsrfToken(null);
       return null;
     }
     const data = await response.json() as SessionResponse;
+    if (generation !== sessionAuthGeneration) {
+      return null;
+    }
     if (!data.authenticated || !data.user) {
       setCsrfToken(null);
       return null;
@@ -231,13 +252,20 @@ export async function loadSession(): Promise<AuthUser | null> {
     setCsrfToken(data.csrfToken ?? null);
     return data.user;
   })().finally(() => {
-    if (inFlightSessionLoad === run) inFlightSessionLoad = null;
+    if (inFlightSessionLoad === run) {
+      inFlightSessionLoad = null;
+      inFlightSessionLoadGeneration = -1;
+    }
   });
   inFlightSessionLoad = run;
+  inFlightSessionLoadGeneration = generation;
   return run;
 }
 
 export async function login(credentials: LoginCredentials): Promise<AuthUser> {
+  sessionAuthGeneration += 1;
+  inFlightSessionLoad = null;
+  inFlightSessionLoadGeneration = -1;
   if (credentials.provider) {
     startLogin(credentials.provider);
     throw new Error("Redirecting to login provider");
@@ -246,13 +274,16 @@ export async function login(credentials: LoginCredentials): Promise<AuthUser> {
 }
 
 export async function logout(): Promise<void> {
+  const headers = { ...csrfHeaders("POST") };
+  sessionAuthGeneration += 1;
   inFlightSessionLoad = null;
+  inFlightSessionLoadGeneration = -1;
+  setCsrfToken(null);
   const response = await fetch("${logoutUrl}", {
     method: "POST",
     credentials: "include",
-    headers: { ...csrfHeaders("POST") },
+    headers,
   }).catch(() => undefined);
-  setCsrfToken(null);
   if (response?.ok) {
     const data = await response.json().catch(() => ({})) as { providerLogoutUrl?: string };
     if (data.providerLogoutUrl && typeof window !== "undefined") {
@@ -282,7 +313,24 @@ export function generateBearerAuthFunctions(config?: AuthHelperConfig): string {
   const logoutUrl = config?.logoutEndpoint ?? '/api/auth/logout';
   const refreshUrl = config?.refreshEndpoint ?? '/api/auth/refresh';
 
-  return `export async function login(credentials: LoginCredentials): Promise<AuthUser> {
+  return `let inFlightRefresh: Promise<{ user: AuthUser | null; stale: boolean; generation: number }> | null = null;
+let inFlightRefreshToken: string | null = null;
+let inFlightRefreshGeneration = -1;
+
+function resetInFlightRefresh(): void {
+  inFlightRefresh = null;
+  inFlightRefreshToken = null;
+  inFlightRefreshGeneration = -1;
+}
+
+onAuthTokenMutation = resetInFlightRefresh;
+
+async function runLogin(
+  credentials: LoginCredentials,
+): Promise<{ user: AuthUser; stale: boolean; generation: number }> {
+  authGeneration += 1;
+  resetInFlightRefresh();
+  const generation = authGeneration;
   const response = await fetch("${loginUrl}", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -293,45 +341,78 @@ export function generateBearerAuthFunctions(config?: AuthHelperConfig): string {
     throw new Error(body.message ?? "Login failed");
   }
   const data = await response.json() as { token: string; user: AuthUser };
+  if (generation !== authGeneration) {
+    return { user: data.user, stale: true, generation: authGeneration };
+  }
   setStoredToken(data.token);
-  return data.user;
+  return { user: data.user, stale: false, generation: authGeneration };
 }
 
-let inFlightRefresh: Promise<AuthUser | null> | null = null;
+export async function login(credentials: LoginCredentials): Promise<AuthUser> {
+  const result = await runLogin(credentials);
+  return result.user;
+}
 
 export async function logout(): Promise<void> {
-  inFlightRefresh = null;
   const token = getStoredToken();
+  clearStoredToken();
   if (token) {
     await fetch("${logoutUrl}", {
       method: "POST",
       headers: { Authorization: \`Bearer \${token}\` },
     }).catch(() => {});
   }
-  clearStoredToken();
 }
 
-export async function refreshSession(): Promise<AuthUser | null> {
-  if (inFlightRefresh) return inFlightRefresh;
-  const token = getStoredToken();
-  if (!token) return null;
+async function runRefreshSession(): Promise<{
+  user: AuthUser | null;
+  stale: boolean;
+  generation: number;
+}> {
+  const startedToken = getStoredToken();
+  if (!startedToken) {
+    return { user: null, stale: false, generation: authGeneration };
+  }
+  if (
+    inFlightRefresh &&
+    inFlightRefreshToken === startedToken &&
+    inFlightRefreshGeneration === authGeneration
+  ) {
+    return inFlightRefresh;
+  }
+  const generation = authGeneration;
   const run = (async () => {
     const response = await fetch("${refreshUrl}", {
       method: "POST",
-      headers: { Authorization: \`Bearer \${token}\` },
+      headers: { Authorization: \`Bearer \${startedToken}\` },
     });
+    if (generation !== authGeneration || getStoredToken() !== startedToken) {
+      return { user: null, stale: true, generation: authGeneration };
+    }
     if (!response.ok) {
       clearStoredToken();
-      return null;
+      return { user: null, stale: false, generation: authGeneration };
     }
     const data = await response.json() as { token: string; user: AuthUser };
+    if (generation !== authGeneration || getStoredToken() !== startedToken) {
+      return { user: null, stale: true, generation: authGeneration };
+    }
     setStoredToken(data.token);
-    return data.user;
+    return { user: data.user, stale: false, generation: authGeneration };
   })().finally(() => {
-    if (inFlightRefresh === run) inFlightRefresh = null;
+    if (inFlightRefresh === run) {
+      resetInFlightRefresh();
+    }
   });
   inFlightRefresh = run;
+  inFlightRefreshToken = startedToken;
+  inFlightRefreshGeneration = generation;
   return run;
+}
+
+export async function refreshSession(): Promise<AuthUser | null> {
+  const result = await runRefreshSession();
+  return result.user;
 }
 
 export function getAuthHeaders(): Record<string, string> {
@@ -354,33 +435,113 @@ export function generateAuthFunctions(config?: AuthHelperConfig): string {
 export function generateUseAuthHook(transport: AuthTransport = 'bearer'): string {
   const mountEffect =
     transport === 'session'
-      ? `    loadSession()
+      ? `    const generation = sessionAuthGeneration;
+    loadSession()
       .then((user) => {
-        if (cancelled) return;
+        if (cancelled || generation !== sessionAuthGeneration) return;
         setState({
           user,
           isAuthenticated: !!user,
           isLoading: false,
           error: null,
         });
-      })`
+      })
+      .catch((err) => {
+        if (cancelled || generation !== sessionAuthGeneration) return;
+        setState({
+          user: null,
+          isAuthenticated: false,
+          isLoading: false,
+          error: err instanceof Error ? err : new Error(String(err)),
+        });
+      });`
       : `    const token = getStoredToken();
     if (!token || isTokenExpired(token)) {
       setState({ user: null, isAuthenticated: false, isLoading: false, error: null });
       return;
     }
-    refreshSession()
-      .then((user) => {
-        if (cancelled) return;
+    const startGeneration = authGeneration;
+    runRefreshSession()
+      .then((result) => {
+        if (cancelled || result.stale || result.generation !== authGeneration) return;
         setState({
-          user,
-          isAuthenticated: !!user,
+          user: result.user,
+          isAuthenticated: !!result.user,
           isLoading: false,
           error: null,
         });
-      })`;
+      })
+      .catch((err) => {
+        if (cancelled || startGeneration !== authGeneration) return;
+        setState({
+          user: null,
+          isAuthenticated: false,
+          isLoading: false,
+          error: err instanceof Error ? err : new Error(String(err)),
+        });
+      });`;
 
-  const getTokenFn = transport === 'session' ? 'getStoredToken' : 'getStoredToken';
+  const handleLoginBody =
+    transport === 'session'
+      ? `    setState((s) => ({ ...s, isLoading: true, error: null }));
+    try {
+      const user = await login(credentials);
+      setState({ user, isAuthenticated: true, isLoading: false, error: null });
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      setState((s) => ({ ...s, isLoading: false, error }));
+      throw error;
+    }`
+      : `    const startGeneration = authGeneration;
+    setState((s) => ({ ...s, isLoading: true, error: null }));
+    try {
+      const result = await runLogin(credentials);
+      if (result.stale || result.generation !== authGeneration) return;
+      setState({ user: result.user, isAuthenticated: true, isLoading: false, error: null });
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      if (authGeneration === startGeneration + 1) {
+        setState((s) => ({ ...s, isLoading: false, error }));
+      }
+      throw error;
+    }`;
+
+  const handleLogoutBody =
+    transport === 'session'
+      ? `    const done = logout();
+    const generation = sessionAuthGeneration;
+    setState({ user: null, isAuthenticated: false, isLoading: false, error: null });
+    await done;
+    if (generation !== sessionAuthGeneration) return;
+    setState({ user: null, isAuthenticated: false, isLoading: false, error: null });`
+      : `    const done = logout();
+    const generation = authGeneration;
+    setState({ user: null, isAuthenticated: false, isLoading: false, error: null });
+    await done;
+    if (generation !== authGeneration) return;
+    setState({ user: null, isAuthenticated: false, isLoading: false, error: null });`;
+
+  const handleRefreshBody =
+    transport === 'session'
+      ? `    const generation = sessionAuthGeneration;
+    const user = await refreshSession();
+    if (generation !== sessionAuthGeneration) return;
+    setState({
+      user,
+      isAuthenticated: !!user,
+      isLoading: false,
+      error: null,
+    });`
+      : `    const result = await runRefreshSession();
+    if (result.stale || result.generation !== authGeneration) return;
+    setState({
+      user: result.user,
+      isAuthenticated: !!result.user,
+      isLoading: false,
+      error: null,
+    });`;
+
+  const getTokenFn = 'getStoredToken';
 
   return `const AuthContext = createContext<(AuthState & AuthActions) | null>(null);
 
@@ -396,43 +557,19 @@ function useAuthState(enabled = true): AuthState & AuthActions {
     if (!enabled) return;
     let cancelled = false;
 ${mountEffect}
-      .catch((err) => {
-        if (cancelled) return;
-        setState({
-          user: null,
-          isAuthenticated: false,
-          isLoading: false,
-          error: err instanceof Error ? err : new Error(String(err)),
-        });
-      });
     return () => { cancelled = true; };
   }, [enabled]);
 
   const handleLogin = useCallback(async (credentials: LoginCredentials) => {
-    setState((s) => ({ ...s, isLoading: true, error: null }));
-    try {
-      const user = await login(credentials);
-      setState({ user, isAuthenticated: true, isLoading: false, error: null });
-    } catch (err) {
-      const error = err instanceof Error ? err : new Error(String(err));
-      setState((s) => ({ ...s, isLoading: false, error }));
-      throw error;
-    }
+${handleLoginBody}
   }, []);
 
   const handleLogout = useCallback(async () => {
-    await logout();
-    setState({ user: null, isAuthenticated: false, isLoading: false, error: null });
+${handleLogoutBody}
   }, []);
 
   const handleRefreshSession = useCallback(async () => {
-    const user = await refreshSession();
-    setState({
-      user,
-      isAuthenticated: !!user,
-      isLoading: false,
-      error: null,
-    });
+${handleRefreshBody}
   }, []);
 
   return useMemo(

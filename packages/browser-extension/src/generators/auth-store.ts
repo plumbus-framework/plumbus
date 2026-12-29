@@ -17,67 +17,23 @@ export type AuthState =
   | { status: 'refreshing'; token: string; user?: unknown }
   | { status: 'error'; reason: string };
 
-/**
- * In-memory token cache for hot-path authHeaders() calls.
- * - undefined: cache cold (reads TOKEN_STORAGE_KEY from browser.storage.local)
- * - null: known unauthenticated
- * - string: known bearer token
- */
-let cachedToken: string | null | undefined = undefined;
-let tokenVersion = 0;
-let storageListenerRegistered = false;
+let authGeneration = 0;
 
-interface StorageChangeEvent {
-  addListener(
-    listener: (
-      changes: Record<string, { oldValue?: unknown; newValue?: unknown }>,
-      areaName: string,
-    ) => void,
-  ): void;
-}
-
-function ensureStorageChangeListener(): void {
-  if (storageListenerRegistered) return;
-  if (typeof browser === 'undefined') return;
-  const storage = browser.storage as unknown as { onChanged?: StorageChangeEvent } | undefined;
-  if (!storage?.onChanged?.addListener) return;
-  storageListenerRegistered = true;
-  storage.onChanged.addListener((changes, areaName) => {
-    if (areaName !== 'local') return;
-    if (TOKEN_STORAGE_KEY in changes) {
-      const next = changes[TOKEN_STORAGE_KEY]?.newValue;
-      tokenVersion++;
-      cachedToken = typeof next === 'string' && next.length > 0 ? next : null;
-    }
-  });
-}
-
-ensureStorageChangeListener();
+/** Coalesce concurrent refresh calls (avoids double-refresh on rotating backends). */
+let refreshInFlight: Promise<AuthState> | null = null;
+let refreshInFlightToken: string | null = null;
+let refreshInFlightGeneration = -1;
 
 async function readToken(): Promise<string | null> {
-  ensureStorageChangeListener();
-  if (cachedToken !== undefined) {
-    return cachedToken;
-  }
-  const version = tokenVersion;
   const data = await browser.storage.local.get([TOKEN_STORAGE_KEY]);
   const raw = data[TOKEN_STORAGE_KEY];
-  const token = typeof raw === 'string' && raw.length > 0 ? raw : null;
-  if (tokenVersion === version) {
-    cachedToken = token;
-  }
-  return token;
+  return typeof raw === 'string' && raw.length > 0 ? raw : null;
 }
 
 async function readStorage(): Promise<{ token?: string; user?: unknown }> {
-  ensureStorageChangeListener();
-  const version = tokenVersion;
   const data = await browser.storage.local.get([TOKEN_STORAGE_KEY, USER_STORAGE_KEY]);
   const rawToken = data[TOKEN_STORAGE_KEY];
   const token = typeof rawToken === 'string' && rawToken.length > 0 ? rawToken : undefined;
-  if (tokenVersion === version) {
-    cachedToken = token ?? null;
-  }
   const user = data[USER_STORAGE_KEY];
   return { token, user };
 }
@@ -89,20 +45,22 @@ export async function getAuthState(): Promise<AuthState> {
 }
 
 export async function setAuthToken(token: string, user?: unknown): Promise<void> {
-  ensureStorageChangeListener();
+  authGeneration += 1;
+  refreshInFlight = null;
+  refreshInFlightToken = null;
+  refreshInFlightGeneration = -1;
   await browser.storage.local.set({
     [TOKEN_STORAGE_KEY]: token,
     ...(user !== undefined ? { [USER_STORAGE_KEY]: user } : {}),
   });
-  tokenVersion++;
-  cachedToken = token.length > 0 ? token : null;
 }
 
 export async function clearAuth(): Promise<void> {
-  ensureStorageChangeListener();
+  authGeneration += 1;
+  refreshInFlight = null;
+  refreshInFlightToken = null;
+  refreshInFlightGeneration = -1;
   await browser.storage.local.remove([TOKEN_STORAGE_KEY, USER_STORAGE_KEY]);
-  tokenVersion++;
-  cachedToken = null;
 }
 
 export async function authHeaders(): Promise<Record<string, string>> {
@@ -110,17 +68,19 @@ export async function authHeaders(): Promise<Record<string, string>> {
   return token ? { Authorization: \`Bearer \${token}\` } : {};
 }
 
-/** Coalesce concurrent refresh calls (avoids double-refresh on rotating backends). */
-let refreshInFlight: Promise<AuthState> | null = null;
-
-async function refreshAuthOnce(): Promise<AuthState> {
-  const { token, user } = await readStorage();
-  if (!token) return { status: 'anonymous' };
-
+async function refreshAuthOnce(
+  token: string,
+  user: unknown,
+  generation: number,
+): Promise<AuthState> {
   const response = await fetch(\`\${API_BASE_URL}/api/auth/refresh\`, {
     method: 'POST',
     headers: { Authorization: \`Bearer \${token}\` },
   });
+
+  if (generation !== authGeneration || (await readToken()) !== token) {
+    return getAuthState();
+  }
 
   if (!response.ok) {
     await clearAuth();
@@ -128,22 +88,41 @@ async function refreshAuthOnce(): Promise<AuthState> {
   }
 
   const data = (await response.json()) as { token: string; user?: unknown };
+  if (generation !== authGeneration || (await readToken()) !== token) {
+    return getAuthState();
+  }
+
   await setAuthToken(data.token, data.user ?? user);
   return { status: 'authenticated', token: data.token, user: data.user ?? user };
 }
 
 export async function refreshAuth(): Promise<AuthState> {
-  if (refreshInFlight) {
+  const { token, user } = await readStorage();
+  if (!token) return { status: 'anonymous' };
+  if (
+    refreshInFlight &&
+    refreshInFlightToken === token &&
+    refreshInFlightGeneration === authGeneration
+  ) {
     return refreshInFlight;
   }
-  refreshInFlight = refreshAuthOnce().finally(() => {
-    refreshInFlight = null;
+  const generation = authGeneration;
+  const run = refreshAuthOnce(token, user, generation).finally(() => {
+    if (refreshInFlight === run) {
+      refreshInFlight = null;
+      refreshInFlightToken = null;
+      refreshInFlightGeneration = -1;
+    }
   });
-  return refreshInFlight;
+  refreshInFlight = run;
+  refreshInFlightToken = token;
+  refreshInFlightGeneration = generation;
+  return run;
 }
 
 export async function logout(): Promise<void> {
   const headers = await authHeaders();
+  await clearAuth();
   try {
     await fetch(\`\${API_BASE_URL}/api/auth/logout\`, {
       method: 'POST',
@@ -152,7 +131,6 @@ export async function logout(): Promise<void> {
   } catch {
     // best-effort
   }
-  await clearAuth();
 }
 `,
   };

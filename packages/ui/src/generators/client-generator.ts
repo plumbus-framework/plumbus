@@ -95,21 +95,9 @@ ${exp}function sharedQuery<T>(key: string, run: () => Promise<T>): Promise<T> {
   return request;
 }
 
-// A change (POST) may make running GETs in its domain stale: later GETs go to the server.
-// Calling with no argument clears all in-flight shared queries.
-${exp}function forgetSharedQueries(domain?: string): void {
-  if (!domain) {
-    inFlightQueries.clear();
-    return;
-  }
-  const segment = \`/api/\${domain}/\`;
-  for (const key of inFlightQueries.keys()) {
-    const pathEnd = key.search(/[? ]/);
-    const urlPath = pathEnd === -1 ? key : key.slice(0, pathEnd);
-    if (urlPath.startsWith(domain) || urlPath.includes(segment)) {
-      inFlightQueries.delete(key);
-    }
-  }
+// A change (POST) may make running GETs stale: later GETs go to the server.
+${exp}function forgetSharedQueries(): void {
+  inFlightQueries.clear();
 }`;
 
 function generateClientFetchHelpers(
@@ -361,10 +349,7 @@ export function generateTypedClient(
 }`;
   }
 
-  const forget =
-    method !== 'GET' && config?.dedupeQueries
-      ? `\n  forgetSharedQueries(${JSON.stringify(cap.domain)});`
-      : '';
+  const forget = method !== 'GET' && config?.dedupeQueries ? '\n  forgetSharedQueries();' : '';
   return `${jsdoc}export async function ${fnName}(
   input: ${pascal}Input,
   options?: { headers?: Record<string, string>; signal?: AbortSignal },

@@ -1,5 +1,8 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import ts from 'typescript';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AuthHelperConfig } from '../auth-generator.js';
 import {
   __resetTransportWarningForTests,
@@ -296,50 +299,101 @@ describe('generateAuthModule', () => {
   });
 });
 
-// ── Runtime regression tests for bearer refreshSession coalescing ──
+// ── Runtime regression tests for bearer & session auth coalescing and race guards ──
 
-describe('bearer refreshSession runtime coalescing', () => {
-  function loadBearerAuthModule(fetchImpl: typeof fetch) {
-    const code = generateAuthModule({ provider: 'jwt', transport: 'bearer' });
-    const js = ts.transpileModule(code, {
-      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-    }).outputText;
+function makeFutureJwt(sub: string): string {
+  const payload = btoa(JSON.stringify({ sub, exp: Math.floor(Date.now() / 1000) + 3600 }));
+  return `hdr.${payload}.sig`;
+}
 
-    const store = new Map<string, string>();
-    const storage = {
-      getItem: (k: string) => store.get(k) ?? null,
-      setItem: (k: string, v: string) => {
-        store.set(k, v);
-      },
-      removeItem: (k: string) => {
-        store.delete(k);
-      },
-    };
-    const fakeReact = {
-      createContext: () => ({ Provider: () => null }),
-      useCallback: <T>(fn: T) => fn,
-      useContext: () => null,
-      useEffect: () => {},
-      useMemo: <T>(fn: () => T) => fn(),
-      useState: <T>(v: T) => [v, () => {}],
-      createElement: () => null,
-    };
+function createDeferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
 
-    const exports: Record<string, (...args: unknown[]) => unknown> = {};
-    const req = (id: string) => (id === 'react' ? { default: fakeReact, ...fakeReact } : {});
-    new Function('exports', 'require', 'fetch', 'window', 'localStorage', js)(
-      exports,
-      req,
-      fetchImpl,
-      {},
-      storage,
-    );
-    return { mod: exports, store };
-  }
+function loadAuthModule(transport: 'bearer' | 'session', fetchImpl: typeof fetch) {
+  const code = generateAuthModule({
+    provider: transport === 'session' ? 'oidc' : 'jwt',
+    transport,
+  });
+  const js = ts.transpileModule(code, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
 
+  const store = new Map<string, string>();
+  const storage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      store.set(k, v);
+    },
+    removeItem: (k: string) => {
+      store.delete(k);
+    },
+  };
+
+  let hookState: Record<string, unknown> | undefined;
+  let stateInitialized = false;
+  const pendingEffects: Array<() => undefined | (() => void)> = [];
+  const fakeReact = {
+    createContext: () => ({ Provider: () => null }),
+    useCallback: <T>(fn: T) => fn,
+    useContext: () => null,
+    useEffect: (fn: () => undefined | (() => void)) => {
+      pendingEffects.push(fn);
+    },
+    useMemo: <T>(fn: () => T) => fn(),
+    useState: <T>(initial: T) => {
+      if (!stateInitialized) {
+        hookState = initial as Record<string, unknown>;
+        stateInitialized = true;
+      }
+      const setter = (next: unknown) => {
+        hookState = (
+          typeof next === 'function' ? (next as (prev: unknown) => unknown)(hookState) : next
+        ) as Record<string, unknown>;
+      };
+      return [hookState, setter];
+    },
+    createElement: () => null,
+  };
+
+  const exports: Record<string, (...args: unknown[]) => unknown> = {};
+  const req = (id: string) => (id === 'react' ? { default: fakeReact, ...fakeReact } : {});
+  new Function('exports', 'require', 'fetch', 'window', 'localStorage', js)(
+    exports,
+    req,
+    fetchImpl,
+    { location: { assign: () => {}, href: '' } },
+    storage,
+  );
+
+  return {
+    mod: exports,
+    store,
+    mountUseAuth: () => {
+      const actions = exports.useAuth?.() as {
+        login(creds: Record<string, unknown>): Promise<void>;
+        logout(): Promise<void>;
+        refreshSession(): Promise<void>;
+        getToken(): string | null;
+      };
+      const effects = pendingEffects.splice(0);
+      for (const effect of effects) effect();
+      return actions;
+    },
+    getHookState: () => hookState,
+  };
+}
+
+describe('bearer refreshSession runtime coalescing and generation guards', () => {
   it('coalesces 20 concurrent bearer refreshSession() calls into one fetch', async () => {
     let fetchCalls = 0;
-    const { mod } = loadBearerAuthModule((async () => {
+    const { mod } = loadAuthModule('bearer', (async () => {
       fetchCalls++;
       await new Promise((r) => setTimeout(r, 15));
       return new Response(
@@ -369,7 +423,7 @@ describe('bearer refreshSession runtime coalescing', () => {
 
   it('does not cache rejected promises on dropped network and retries cleanly on next call', async () => {
     let fetchCalls = 0;
-    const { mod } = loadBearerAuthModule((async () => {
+    const { mod } = loadAuthModule('bearer', (async () => {
       fetchCalls++;
       await new Promise((r) => setTimeout(r, 5));
       if (fetchCalls === 1) {
@@ -404,7 +458,7 @@ describe('bearer refreshSession runtime coalescing', () => {
 
   it('returns null without fetching when no token is stored', async () => {
     let fetchCalls = 0;
-    const { mod } = loadBearerAuthModule((async () => {
+    const { mod } = loadAuthModule('bearer', (async () => {
       fetchCalls++;
       return new Response('{}', { status: 200 });
     }) as typeof fetch);
@@ -412,5 +466,288 @@ describe('bearer refreshSession runtime coalescing', () => {
     const user = await mod.refreshSession?.();
     expect(user).toBeNull();
     expect(fetchCalls).toBe(0);
+  });
+
+  it('discards late Refresh A after logout() so token and React auth state stay cleared', async () => {
+    const refreshDeferred = createDeferred<Response>();
+    const { mod, mountUseAuth, getHookState } = loadAuthModule('bearer', (async (
+      url: string | URL | Request,
+    ) => {
+      const target = String(url);
+      if (target.endsWith('/api/auth/refresh')) {
+        return refreshDeferred.promise;
+      }
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch);
+
+    mod.setStoredToken?.(makeFutureJwt('user-a'));
+    const auth = mountUseAuth();
+    // Mount effect starts Refresh A; also invoke refreshSession directly
+    const directRefresh = mod.refreshSession?.() as Promise<{ userId: string } | null>;
+
+    await auth.logout();
+    expect(mod.getStoredToken?.()).toBeNull();
+    expect(getHookState()?.isAuthenticated).toBe(false);
+    expect(getHookState()?.user).toBeNull();
+
+    // Now late Refresh A resolves with user A's rotated token
+    refreshDeferred.resolve(
+      new Response(
+        JSON.stringify({
+          token: makeFutureJwt('user-a-rotated'),
+          user: { userId: 'user-a', roles: [], scopes: [], provider: 'jwt' },
+        }),
+        { status: 200 },
+      ),
+    );
+
+    const staleResult = await directRefresh;
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(staleResult).toBeNull();
+    expect(mod.getStoredToken?.()).toBeNull();
+    expect(getHookState()?.isAuthenticated).toBe(false);
+    expect(getHookState()?.user).toBeNull();
+  });
+
+  it('does not share Refresh A with User B after login(), and late Refresh A cannot overwrite B', async () => {
+    const refreshADeferred = createDeferred<Response>();
+    const refreshBDeferred = createDeferred<Response>();
+    const refreshHeaders: string[] = [];
+
+    const tokA = makeFutureJwt('user-a');
+    const tokB = makeFutureJwt('user-b');
+    const tokBRotated = makeFutureJwt('user-b-rotated');
+
+    const { mod, mountUseAuth, getHookState } = loadAuthModule('bearer', (async (
+      url: string | URL | Request,
+      init?: RequestInit,
+    ) => {
+      const target = String(url);
+      if (target.endsWith('/api/auth/login')) {
+        return new Response(
+          JSON.stringify({
+            token: tokB,
+            user: { userId: 'user-b', roles: ['member'], scopes: [], provider: 'jwt' },
+          }),
+          { status: 200 },
+        );
+      }
+      if (target.endsWith('/api/auth/refresh')) {
+        const authHeader = String((init?.headers as Record<string, string>)?.Authorization ?? '');
+        refreshHeaders.push(authHeader);
+        if (authHeader === `Bearer ${tokA}`) {
+          return refreshADeferred.promise;
+        }
+        return refreshBDeferred.promise;
+      }
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch);
+
+    mod.setStoredToken?.(tokA);
+    const auth = mountUseAuth();
+    const refreshAPromise = mod.refreshSession?.() as Promise<{ userId: string } | null>;
+
+    // User B logs in while Refresh A is still in flight
+    await auth.login({ email: 'b@example.com', password: 'secret' });
+    expect(mod.getStoredToken?.()).toBe(tokB);
+    expect((getHookState()?.user as { userId: string } | null)?.userId).toBe('user-b');
+
+    // Refresh B MUST NOT reuse Refresh A
+    const refreshBPromise = mod.refreshSession?.() as Promise<{ userId: string } | null>;
+    expect(refreshHeaders).toEqual([`Bearer ${tokA}`, `Bearer ${tokB}`]);
+
+    refreshBDeferred.resolve(
+      new Response(
+        JSON.stringify({
+          token: tokBRotated,
+          user: { userId: 'user-b', roles: ['member'], scopes: [], provider: 'jwt' },
+        }),
+        { status: 200 },
+      ),
+    );
+    const userB = await refreshBPromise;
+    expect(userB?.userId).toBe('user-b');
+    expect(mod.getStoredToken?.()).toBe(tokBRotated);
+
+    // Late Refresh A resolves with user A's token — must be discarded
+    refreshADeferred.resolve(
+      new Response(
+        JSON.stringify({
+          token: makeFutureJwt('user-a-stale'),
+          user: { userId: 'user-a', roles: [], scopes: [], provider: 'jwt' },
+        }),
+        { status: 200 },
+      ),
+    );
+    const staleA = await refreshAPromise;
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(staleA).toBeNull();
+    expect(mod.getStoredToken?.()).toBe(tokBRotated);
+    expect((getHookState()?.user as { userId: string } | null)?.userId).toBe('user-b');
+    expect(getHookState()?.isAuthenticated).toBe(true);
+  });
+
+  it('prevents a late failing Refresh A (401) from clearing User B token after setStoredToken', async () => {
+    const refreshADeferred = createDeferred<Response>();
+    const tokA = makeFutureJwt('user-a');
+    const tokB = makeFutureJwt('user-b');
+
+    const { mod } = loadAuthModule(
+      'bearer',
+      (async () => refreshADeferred.promise) as typeof fetch,
+    );
+
+    mod.setStoredToken?.(tokA);
+    const refreshAPromise = mod.refreshSession?.() as Promise<{ userId: string } | null>;
+
+    // Token switched directly while Refresh A is in flight
+    mod.setStoredToken?.(tokB);
+
+    // Refresh A fails with 401 — must NOT call clearStoredToken() on tokB
+    refreshADeferred.resolve(new Response('{}', { status: 401 }));
+    expect(await refreshAPromise).toBeNull();
+    expect(mod.getStoredToken?.()).toBe(tokB);
+  });
+});
+
+describe('session transport loadSession/logout generation guards', () => {
+  it('discards late session load after logout() so CSRF and React auth state stay cleared', async () => {
+    const sessionDeferred = createDeferred<Response>();
+    const logoutHeaders: Record<string, string>[] = [];
+
+    const { mod, mountUseAuth, getHookState } = loadAuthModule('session', (async (
+      url: string | URL | Request,
+      init?: RequestInit,
+    ) => {
+      const target = String(url);
+      if (target.endsWith('/auth/session')) {
+        return sessionDeferred.promise;
+      }
+      if (target.endsWith('/auth/logout')) {
+        logoutHeaders.push((init?.headers as Record<string, string>) ?? {});
+        return new Response('{}', { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch);
+
+    // Seed an existing CSRF token so we also verify logout sends it and clears it
+    mod.setCsrfToken?.('csrf-before-logout');
+    const auth = mountUseAuth();
+    // Mount effect initiated loadSession(); also grab the coalesced promise
+    const pendingLoad = mod.loadSession?.() as Promise<{ userId: string } | null>;
+
+    await auth.logout();
+    expect(logoutHeaders[0]?.['X-CSRF-Token']).toBe('csrf-before-logout');
+    expect(mod.getCsrfToken?.()).toBeNull();
+    expect(getHookState()?.isAuthenticated).toBe(false);
+    expect(getHookState()?.user).toBeNull();
+
+    // Delayed /auth/session response arrives after logout completed
+    sessionDeferred.resolve(
+      new Response(
+        JSON.stringify({
+          authenticated: true,
+          user: { userId: 'stale-user', roles: ['admin'], scopes: [], provider: 'oidc' },
+          csrfToken: 'stale-csrf-token',
+        }),
+        { status: 200 },
+      ),
+    );
+
+    const result = await pendingLoad;
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(result).toBeNull();
+    expect(mod.getCsrfToken?.()).toBeNull();
+    expect(getHookState()?.isAuthenticated).toBe(false);
+    expect(getHookState()?.user).toBeNull();
+  });
+
+  it('coalesces concurrent loadSession calls and does not reuse pre-logout load after logout', async () => {
+    const firstSession = createDeferred<Response>();
+    const secondSession = createDeferred<Response>();
+    let sessionFetches = 0;
+
+    const { mod } = loadAuthModule('session', (async (url: string | URL | Request) => {
+      if (String(url).endsWith('/auth/session')) {
+        sessionFetches++;
+        return sessionFetches === 1 ? firstSession.promise : secondSession.promise;
+      }
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch);
+
+    const p1 = mod.loadSession?.() as Promise<{ userId: string } | null>;
+    const p2 = mod.loadSession?.() as Promise<{ userId: string } | null>;
+    expect(sessionFetches).toBe(1);
+
+    await mod.logout?.();
+
+    const p3 = mod.loadSession?.() as Promise<{ userId: string } | null>;
+    expect(sessionFetches).toBe(2);
+
+    secondSession.resolve(
+      new Response(
+        JSON.stringify({
+          authenticated: true,
+          user: { userId: 'fresh-user', roles: [], scopes: [], provider: 'oidc' },
+          csrfToken: 'fresh-csrf',
+        }),
+        { status: 200 },
+      ),
+    );
+    expect((await p3)?.userId).toBe('fresh-user');
+    expect(mod.getCsrfToken?.()).toBe('fresh-csrf');
+
+    firstSession.resolve(
+      new Response(
+        JSON.stringify({
+          authenticated: true,
+          user: { userId: 'old-user', roles: [], scopes: [], provider: 'oidc' },
+          csrfToken: 'old-csrf',
+        }),
+        { status: 200 },
+      ),
+    );
+    expect(await p1).toBeNull();
+    expect(await p2).toBeNull();
+    expect(mod.getCsrfToken?.()).toBe('fresh-csrf');
+  });
+});
+
+describe('generated auth module compiles under strict TypeScript', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'plumbus-auth-gen-'));
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  it('typechecks both bearer and session outputs with noUnusedLocals and noUnusedParameters', () => {
+    const bearerPath = path.join(dir, 'auth-bearer.ts');
+    const sessionPath = path.join(dir, 'auth-session.ts');
+    writeFileSync(
+      bearerPath,
+      generateAuthModule({ provider: 'jwt', transport: 'bearer', multiTenant: true }),
+    );
+    writeFileSync(
+      sessionPath,
+      generateAuthModule({ provider: 'oidc', transport: 'session', multiTenant: true }),
+    );
+
+    const program = ts.createProgram([bearerPath, sessionPath], {
+      strict: true,
+      noEmit: true,
+      noUnusedLocals: true,
+      noUnusedParameters: true,
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ESNext,
+      moduleResolution: ts.ModuleResolutionKind.Bundler,
+      lib: ['lib.es2022.d.ts', 'lib.dom.d.ts'],
+      typeRoots: [path.resolve('node_modules/@types')],
+      types: ['react'],
+      skipLibCheck: true,
+    });
+    const diagnostics = ts
+      .getPreEmitDiagnostics(program)
+      .map((d) => ts.flattenDiagnosticMessageText(d.messageText, '\n'));
+    expect(diagnostics).toEqual([]);
   });
 });

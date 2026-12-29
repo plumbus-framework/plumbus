@@ -67,17 +67,18 @@ Generates HTTP-based auth functions:
 |---|---|
 | `login(credentials)` | POSTs to the login endpoint, stores the returned token, and returns the returned user. |
 | `logout()` | POSTs to the logout endpoint and clears the stored token. |
-| `refreshSession()` | POSTs to the refresh endpoint, updates the stored token, and returns `AuthUser | null`. |
+| `refreshSession()` | POSTs to the refresh endpoint, updates the stored token, and returns `AuthUser \| null`. Concurrent calls for the same stored token coalesce into one in-flight request; monotonic generation and token-identity checks invalidate stale refreshes on `login()`, `logout()`, or token writes/clears. |
 | `getAuthHeaders()` | Returns `{ Authorization: "Bearer ..." }` when a token exists, otherwise `{}`. |
 
 ### `generateUseAuthHook()`
 
-Generates `useAuth()`, which:
+Generates `AuthProvider` and `useAuth()`, which:
 
-- initializes auth state;
-- reads and validates the stored token on mount;
-- calls `refreshSession()` when a non-expired token exists;
-- exposes `login`, `logout`, `refreshSession`, and `getToken` actions.
+- share one React auth context across descendant callers when wrapped in `AuthProvider`;
+- initialize auth state;
+- read and validate the stored token on mount (or load `/auth/session` in session transport);
+- call `refreshSession()` when a non-expired token exists, coalescing concurrent same-token calls and ignoring stale results after `login()`, `logout()`, or token changes;
+- expose `login`, `logout`, `refreshSession`, and `getToken` actions.
 
 ### `generateUseCurrentUserHook()`
 

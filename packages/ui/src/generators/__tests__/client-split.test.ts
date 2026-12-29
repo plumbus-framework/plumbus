@@ -53,13 +53,15 @@ describe('dedupeQueries', () => {
     expect(get).toContain('if (options?.signal) return run();');
     expect(get).toContain('return sharedQuery(');
     expect(generateTypedClient(approveRefund, config)).not.toContain('sharedQuery(');
-    // A change makes running GETs in its domain stale: a POST clears that domain before it is sent.
-    expect(generateTypedClient(approveRefund, config)).toContain('forgetSharedQueries("billing");');
-    expect(generateTypedClient(trackEvent, config)).toContain('forgetSharedQueries("analytics");');
+    // Any POST clears all in-flight shared GETs globally so later GETs go to the server.
+    expect(generateTypedClient(approveRefund, config)).toContain('forgetSharedQueries();');
+    expect(generateTypedClient(trackEvent, config)).toContain('forgetSharedQueries();');
     expect(generateTypedClient(getInvoice, config)).not.toContain('forgetSharedQueries');
     const module = generateClientModule(capabilities, flows, config);
     expect(module.match(/function sharedQuery</g)).toHaveLength(1);
     expect(module).toContain('structuredClone(value)');
+    expect(module).toContain('function forgetSharedQueries(): void {');
+    expect(module).not.toContain('urlPath.startsWith');
   });
 });
 
@@ -228,18 +230,18 @@ describe('shared GETs at runtime', () => {
     expect(calls.filter((c) => c === 'GET /api/billing/get-invoice?id=4')).toHaveLength(2);
   });
 
-  it('preserves in-flight GETs when an unrelated domain mutation runs, while flow triggers clear all', async () => {
+  it('invalidates all in-flight shared GETs globally on any POST across domains and flow triggers', async () => {
     const { client, calls } = await loadClient();
 
-    // Unrelated domain POST (analytics) calls forgetSharedQueries("analytics") synchronously
-    // before awaiting fetch, so an in-flight billing GET must remain shared.
+    // Even a POST in another domain (analytics) calls forgetSharedQueries() globally
+    // so later GETs in billing go to the server instead of reusing pre-mutation data.
     const runningBilling = client.getInvoice({ id: '10' });
-    const unrelatedPost = client.trackEvent({ id: 'evt-1' });
-    const sharedBilling = client.getInvoice({ id: '10' });
-    await Promise.all([runningBilling, unrelatedPost, sharedBilling]);
-    expect(calls.filter((c) => c === 'GET /api/billing/get-invoice?id=10')).toHaveLength(1);
+    const crossDomainPost = client.trackEvent({ id: 'evt-1' });
+    const afterCrossDomainPost = client.getInvoice({ id: '10' });
+    await Promise.all([runningBilling, crossDomainPost, afterCrossDomainPost]);
+    expect(calls.filter((c) => c === 'GET /api/billing/get-invoice?id=10')).toHaveLength(2);
 
-    // No-arg forgetSharedQueries() (used by flow triggers) clears across all domains immediately.
+    // Flow triggers also clear all in-flight GETs globally.
     const runningBeforeFlow = client.getInvoice({ id: '11' });
     const flowCall = client.startRefundReview({});
     const afterFlow = client.getInvoice({ id: '11' });

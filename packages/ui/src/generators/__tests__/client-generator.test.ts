@@ -14,6 +14,7 @@ import {
   generateMutationHook,
   generateQueryHook,
   generateReactHook,
+  generateSplitClientFiles,
   generateTypedClient,
 } from '../client-generator.js';
 
@@ -446,7 +447,34 @@ describe('generateClientModule', () => {
       expect(recorded[2]?.method).toBe('GET');
       expect(recorded[2]?.headers['Content-Type']).toBeUndefined();
       expect(recorded[2]?.headers['X-Custom']).toBe('yes');
+
+      // Also verify HEAD directly via exported split runtime clientFetchInit
+      const runtimeFile = generateSplitClientFiles([makeCap()], [], { authTransport }).find(
+        (f) => f.path === 'lib/client/_runtime.ts',
+      );
+      const runtimeJs = ts.transpileModule(runtimeFile?.content ?? '', {
+        compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+      }).outputText;
+      const runtimeExports: Record<string, (...args: unknown[]) => unknown> = {};
+      new Function('exports', 'require', runtimeJs)(runtimeExports, (id: string) =>
+        id === '../auth' ? req('./auth') : {},
+      );
+      const headInit = runtimeExports.clientFetchInit?.('HEAD') as {
+        headers: Record<string, string>;
+      };
+      expect(headInit.headers['Content-Type']).toBeUndefined();
+      const postInit = runtimeExports.clientFetchInit?.('POST') as {
+        headers: Record<string, string>;
+      };
+      expect(postInit.headers['Content-Type']).toBe('application/json');
     }
+  });
+
+  it('uses global forgetSharedQueries() on POST when dedupeQueries is enabled', () => {
+    const code = generateClientModule([makeCap(), makeActionCap()], [], { dedupeQueries: true });
+    expect(code).toContain('function forgetSharedQueries(): void {');
+    expect(code).toContain('forgetSharedQueries();');
+    expect(code).not.toContain('forgetSharedQueries("billing")');
   });
 });
 
