@@ -45,6 +45,12 @@ export async function sweepExpired(label: string, sweep: () => Promise<number>):
   }
 }
 
+const ANONYMOUS_SESSION_AUTHENTICATOR: RequestAuthenticator = {
+  async authenticate() {
+    return { status: 'anonymous' };
+  },
+};
+
 export function createAuthRuntime(
   config: AuthRuntimeConfig,
   opts?: CreateAuthRuntimeOptions,
@@ -69,22 +75,18 @@ export function createAuthRuntime(
 
   let sessions: ReturnType<typeof createSessionManager> | undefined;
   let loginFlow: ReturnType<typeof createLoginFlow> | undefined;
+  let activeAuthenticator: RequestAuthenticator = createCompositeRequestAuthenticator({
+    bearer: opts?.bearer,
+    session: ANONYMOUS_SESSION_AUTHENTICATOR,
+  });
 
-  // Delegate to the live session authenticator at request time. `createServer`
+  // Delegate to the live composite authenticator at request time. `createServer`
   // captures `authenticator` synchronously, before `initialize()` runs, so the
-  // exposed authenticator must not be a snapshot of the pre-init stub.
+  // exposed authenticator forwards to `activeAuthenticator`, which is swapped once
+  // `initialize()` creates the session manager without per-request allocations.
   const authenticator: RequestAuthenticator = {
     authenticate(request) {
-      const session = sessions ? createSessionAuthenticator(sessions, clock) : undefined;
-      const delegate = createCompositeRequestAuthenticator({
-        bearer: opts?.bearer,
-        session: session ?? {
-          async authenticate() {
-            return { status: 'anonymous' };
-          },
-        },
-      });
-      return delegate.authenticate(request);
+      return activeAuthenticator.authenticate(request);
     },
   };
 
@@ -120,6 +122,10 @@ export function createAuthRuntime(
             metrics.onSessionEvent?.('replaced');
           }
         },
+      });
+      activeAuthenticator = createCompositeRequestAuthenticator({
+        bearer: opts?.bearer,
+        session: createSessionAuthenticator(sessions, clock),
       });
 
       const transactions = createTransactionManager({
@@ -180,7 +186,13 @@ export function createAuthRuntime(
       }
       sweepTimer = setInterval(() => {
         const now = clock();
-        void sweepExpired('sessions', () => normalized.sessionStore.deleteExpired(now));
+        void sweepExpired('sessions', async () => {
+          try {
+            return await normalized.sessionStore.deleteExpired(now);
+          } finally {
+            sessions?.pruneExpiredPrincipalCache?.(now.getTime());
+          }
+        });
         void sweepExpired('login transactions', () =>
           normalized.transactionStore.deleteExpired(now),
         );
