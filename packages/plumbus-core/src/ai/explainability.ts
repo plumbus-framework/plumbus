@@ -342,6 +342,18 @@ export function createReadOnceView<T>(root: T): T {
           if (isImmutable) {
             mustClone.add(obj);
           }
+          const rawTarget = proxyTargets.get(childObj);
+          if (rawTarget !== undefined && getPlainOrArrayInfo(rawTarget)) {
+            if (isImmutable) {
+              let parents = immutableParents.get(rawTarget);
+              if (!parents) {
+                parents = new Set<object>();
+                immutableParents.set(rawTarget, parents);
+              }
+              parents.add(obj);
+            }
+            visit(rawTarget);
+          }
           continue;
         }
         const childInfo = getPlainOrArrayInfo(childObj);
@@ -845,9 +857,15 @@ export function createReadOnceView<T>(root: T): T {
               }
               const sd = Reflect.getOwnPropertyDescriptor(receiverShadow, p);
               if (isArr && p === 'length') {
+                if (desc.writable === false && sd?.writable) {
+                  Reflect.defineProperty(receiverShadow, 'length', {
+                    value: (obj as unknown[]).length,
+                    writable: false,
+                  });
+                }
                 return {
                   value: (obj as unknown[]).length,
-                  writable: (desc.writable ?? true) && (sd?.writable ?? true),
+                  writable: desc.writable === false ? false : (sd?.writable ?? true),
                   enumerable: false,
                   configurable: false,
                 };
@@ -896,9 +914,11 @@ export function createReadOnceView<T>(root: T): T {
             } finally {
               activeGetterDeps.pop();
             }
-            accessorCache.set(prop, cached);
-            if (deps.size > 0) {
-              registerGetterDeps(deps, obj, accessorCache, prop);
+            if (isUserProxy || Reflect.has(obj, prop)) {
+              accessorCache.set(prop, cached);
+              if (deps.size > 0) {
+                registerGetterDeps(deps, obj, accessorCache, prop);
+              }
             }
           }
           if (!cached.ok) throw cached.error;
@@ -1076,9 +1096,15 @@ export function createReadOnceView<T>(root: T): T {
         }
         const shadowDesc = Reflect.getOwnPropertyDescriptor(shadow, prop);
         if (isArr && prop === 'length') {
+          if (desc.writable === false && shadowDesc?.writable) {
+            Reflect.defineProperty(shadow, 'length', {
+              value: (obj as unknown[]).length,
+              writable: false,
+            });
+          }
           return {
             value: (obj as unknown[]).length,
-            writable: (desc.writable ?? true) && (shadowDesc?.writable ?? true),
+            writable: desc.writable === false ? false : (shadowDesc?.writable ?? true),
             enumerable: false,
             configurable: false,
           };

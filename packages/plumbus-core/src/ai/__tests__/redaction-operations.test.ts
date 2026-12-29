@@ -2259,6 +2259,54 @@ describe('single-read explainability and prompt consistency', () => {
     expect(Object.isFrozen(proxyCycleRaw.box)).toBe(true);
     expect(() => structuredClone(proxyCycleRaw.box)).not.toThrow();
 
+    // R16 regressions:
+    // (m) Pre-locked array length and cross-proxy length locking preserve Proxy invariants
+    const preLocked = Object.defineProperty([1, 2], 'length', { writable: false });
+    const preLockedView = createReadOnceView(preLocked);
+    expect(Object.keys(preLockedView)).toEqual(['0', '1']);
+    expect(Object.getOwnPropertyDescriptor(preLockedView, 'length')?.writable).toBe(false);
+
+    const lockedInGetter: unknown[] = [0, 1, 2];
+    Object.defineProperty(lockedInGetter, 1, { configurable: false });
+    Object.defineProperty(lockedInGetter, 'lock', {
+      configurable: true,
+      get() {
+        Reflect.defineProperty(this, 'length', { value: 0, writable: false });
+        return 'locked';
+      },
+    });
+    const lockedInGetterView = createReadOnceView(lockedInGetter) as unknown[] & { lock: string };
+    expect(lockedInGetterView.lock).toBe('locked');
+    expect(Object.keys(lockedInGetterView)).toEqual(['0', '1']);
+    expect(Object.getOwnPropertyDescriptor(lockedInGetterView, 'length')?.writable).toBe(false);
+
+    // (n) Self-truncating array index getter does not repopulate cache for deleted index
+    const selfTrunc: unknown[] = [1];
+    Object.defineProperty(selfTrunc, 0, {
+      configurable: true,
+      get() {
+        this.length = 0;
+        return 30;
+      },
+    });
+    const selfTruncView = createReadOnceView(selfTrunc);
+    expect(selfTruncView[0]).toBe(30);
+    expect(selfTruncView.length).toBe(0);
+    expect(0 in selfTruncView).toBe(false);
+    expect(selfTruncView[0]).toBeUndefined();
+
+    // (o) Two-node proxy-mediated frozen cycle clones both nodes cleanly with no leaked proxies
+    const nodeA: Record<string, unknown> = {};
+    const nodeB: Record<string, unknown> = {};
+    const twoNodeRaw = { box: nodeA, other: nodeB };
+    const twoNodeView = createReadOnceView(twoNodeRaw);
+    nodeA.b = twoNodeView.other;
+    nodeB.a = twoNodeView.box;
+    Object.freeze(nodeB);
+    twoNodeView.box = Object.freeze(nodeA);
+    expect((twoNodeRaw.box as { b: { a: unknown } }).b.a).toBe(twoNodeRaw.box);
+    expect(() => structuredClone(twoNodeRaw.box)).not.toThrow();
+
     const tracker3 = createExplainabilityTracker();
     let capturedPrompt3 = '';
     const complete3 = vi.fn(async (req: { prompt: string }) => {
