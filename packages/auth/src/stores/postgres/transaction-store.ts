@@ -11,13 +11,22 @@ export interface PostgresLoginTransactionStoreOptions {
   /**
    * Upper bound on rows in `auth_login_transactions` (default 100_000; `false` disables).
    *
-   * When a create finds the table at the cap it deletes expired rows, then evicts:
+   * For caps above `256`, an O(1) PostgreSQL catalog estimate
+   * (`greatest(pg_stat_get_live_tuples, reltuples)`) and a short-lived in-process
+   * headroom budget skip table scans while the table is safely below the cap. Catalog
+   * estimates never authorize deleting live rows: whenever the estimate is unavailable,
+   * non-positive, or at/above the cap, the store deletes up to 1,000 expired rows and
+   * verifies an exact bounded count before evicting any live rows.
    *
-   * - with migration 0002 applied: the oldest transaction of the client bucket
-   *   (`client_bucket`) holding the most rows, so a client flooding login starts evicts
-   *   its own pending logins. Rows without a bucket each count as their own bucket; when
-   *   every bucket holds one row the oldest row is evicted.
-   * - without it: the oldest row (a one-time warning recommends migration 0002).
+   * When live eviction is needed, a single SQL statement evicts up to 64 overflow rows:
+   *
+   * - with migration 0002 applied: rows are ranked by descending remaining bucket depth
+   *   (`client_bucket` count minus per-bucket oldest-first rank + 1), tie-broken by
+   *   `created_at ASC, id ASC`, matching repeated single-row heaviest-bucket eviction
+   *   across multiple buckets so flooding clients evict their own pending logins. Rows
+   *   without a bucket each count as their own bucket; when every remaining bucket holds
+   *   one row the oldest rows overall are evicted.
+   * - without it: the oldest rows overall (a one-time warning recommends migration 0002).
    *
    * The cap is soft under concurrency: parallel creates on several connections can each
    * see `cap - 1` rows, so the table may briefly exceed the cap by the number of
@@ -163,22 +172,20 @@ export function createPostgresLoginTransactionStore(
   }
 
   /**
-   * O(1) catalog row-count estimate using live-tuple stats (falling back to `reltuples`
-   * only immediately after a stats reset when neither inserts nor deletes are recorded).
-   * Returns `null` when unavailable (e.g. non-PG mocks or restricted engines).
+   * O(1) catalog row-count estimate using `greatest(pg_stat_get_live_tuples, reltuples)`.
+   * Returns `null` when unavailable or non-positive (`<= 0`, e.g. unanalyzed `reltuples = -1`,
+   * empty table, or `track_counts = off`) so the caller falls back to exact `countUpTo`.
+   * Used ONLY as a fast-path skip when safely below the cap — never to authorize deleting
+   * live rows.
    */
   async function estimateRowCount(): Promise<number | null> {
     try {
       const rows = resultRows(
         await db.execute(sql`
-          select case
-            when pg_stat_get_live_tuples(c.oid) > 0 then pg_stat_get_live_tuples(c.oid)
-            when pg_stat_get_tuples_inserted(c.oid) = 0
-             and pg_stat_get_tuples_deleted(c.oid) = 0
-             and c.reltuples > 0
-              then c.reltuples::bigint
-            else pg_stat_get_live_tuples(c.oid)
-          end as estimate
+          select greatest(
+            pg_stat_get_live_tuples(c.oid),
+            c.reltuples::bigint
+          ) as estimate
             from pg_catalog.pg_class c
            where c.oid = to_regclass(${'auth_login_transactions'}::text)
         `),
@@ -186,7 +193,7 @@ export function createPostgresLoginTransactionStore(
       const raw = rows[0]?.estimate;
       if (raw === undefined || raw === null) return null;
       const parsed = Number(raw);
-      return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
     } catch (error) {
       const state = sqlState(error);
       if (state !== undefined && CATALOG_ESTIMATE_UNSUPPORTED_STATES.has(state)) {
@@ -226,42 +233,57 @@ export function createPostgresLoginTransactionStore(
   }
 
   /**
-   * Delete up to `limit` oldest rows of the non-null bucket holding the most rows
-   * (ties: oldest bucket), leaving that bucket with at least 1 row so multi-bucket
-   * floods evict fairly. Uses `(client_bucket, created_at)` index via `WHERE client_bucket
-   * IS NOT NULL`. When every bucket holds at most 1 row (including NULL buckets), falls
-   * back to deleting up to `limit` oldest rows overall in the same statement.
+   * Delete up to `limit` overflow rows in a single SQL statement matching repeated
+   * single-row heaviest-bucket eviction across multiple buckets.
+   *
+   * Each candidate row in a non-null bucket (`count > 1`) is ranked by descending
+   * remaining bucket depth `(bucket_count - rn + 1)`, tie-broken by `created_at ASC, id ASC`
+   * (stopping at `bucket_count - 1` rows per bucket so depth-1 rows compete fairly with
+   * singletons and NULL buckets). Any remaining slots up to `limit` fall back to the
+   * oldest remaining rows overall (including NULL and singleton buckets) in the same
+   * statement. Uses the `(client_bucket, created_at)` index via `WHERE client_bucket IS NOT NULL`.
    */
-  async function evictFromHeaviestBucket(limit: number): Promise<number> {
+  async function evictFair(limit: number): Promise<number> {
     const maxDelete = Math.max(1, Math.floor(limit));
     const deleted = resultRows(
       await db.execute(sql`
-        with heaviest as (
-          select client_bucket, count(*) as size
+        with top_buckets as (
+          select client_bucket, count(*) as bucket_count
             from ${t}
            where client_bucket is not null
            group by client_bucket
           having count(*) > 1
-           order by size desc, min(created_at) asc
-           limit 1
+           order by bucket_count desc, min(created_at) asc, client_bucket asc
+           limit ${maxDelete}
         ),
-        bucket_victims as (
-          select v.id
-            from heaviest h
+        ranked_bucket_rows as (
+          select v.id,
+                 v.created_at,
+                 (b.bucket_count - v.rn + 1) as remaining_depth
+            from top_buckets b
             cross join lateral (
-              select b.id
-                from ${t} b
-               where b.client_bucket = h.client_bucket
-               order by b.created_at asc, b.id asc
-               limit least(${maxDelete}::bigint, h.size - 1)
+              select r.id,
+                     r.created_at,
+                     row_number() over (order by r.created_at asc, r.id asc) as rn
+                from ${t} r
+               where r.client_bucket = b.client_bucket
+               order by r.created_at asc, r.id asc
+               limit least(${maxDelete}::bigint, b.bucket_count - 1)
             ) v
         ),
-        fallback_victims as (
-          select v.id
-            from ${t} v
-           where not exists (select 1 from heaviest)
-           order by v.created_at asc, v.id asc
+        bucket_victims as (
+          select id
+            from ranked_bucket_rows
+           order by remaining_depth desc, created_at asc, id asc
            limit ${maxDelete}
+        ),
+        fallback_victims as (
+          select r.id
+            from ${t} r
+           where (select count(*) from bucket_victims) < ${maxDelete}::bigint
+             and not exists (select 1 from bucket_victims bv where bv.id = r.id)
+           order by r.created_at asc, r.id asc
+           limit greatest(0::bigint, ${maxDelete}::bigint - (select count(*) from bucket_victims))
         )
         delete from ${t}
          where id in (
@@ -290,24 +312,31 @@ export function createPostgresLoginTransactionStore(
     return deleted.length;
   }
 
-  /** Evict up to `min(MAX_EVICTIONS_PER_CREATE, overflow)` rows using batched deletes. */
+  /** Evict up to `min(MAX_EVICTIONS_PER_CREATE, overflow)` rows in a single SQL statement. */
   async function evictOverflow(overflow: number, fair: boolean): Promise<number> {
-    let remaining = Math.min(MAX_EVICTIONS_PER_CREATE, Math.max(1, overflow));
-    let totalEvicted = 0;
-    while (remaining > 0) {
-      const evicted = fair
-        ? await evictFromHeaviestBucket(remaining)
-        : await evictOldest(remaining);
-      if (evicted <= 0) break;
-      totalEvicted += evicted;
-      remaining -= evicted;
+    const count = Math.min(MAX_EVICTIONS_PER_CREATE, Math.max(1, overflow));
+    return fair ? evictFair(count) : evictOldest(count);
+  }
+
+  function setHeadroomFromCount(
+    count: number,
+    limit: number,
+    checkNow: number,
+    catalogEstimate: number | null,
+  ): void {
+    const margin = limit - count;
+    const budget = Math.min(Math.floor(margin / 8), MAX_HEADROOM_BUDGET);
+    headroomRemaining = budget > 0 ? budget - 1 : 0;
+    headroomCheckedAt = checkNow;
+    if (catalogEstimate !== null) {
+      localInsertsOnSameEstimate = Math.max(0, count - catalogEstimate) + 1;
     }
-    return totalEvicted;
   }
 
   async function makeRoom(now: Date, limit: number, fair: boolean): Promise<void> {
+    const countLimit = limit + MAX_EVICTIONS_PER_CREATE - 1;
+
     if (limit <= EXACT_CAP_THRESHOLD) {
-      const countLimit = limit + MAX_EVICTIONS_PER_CREATE;
       let count = await countUpTo(countLimit);
       if (count < limit) return;
       const expiredDeleted = await deleteExpiredBatch(now);
@@ -322,7 +351,9 @@ export function createPostgresLoginTransactionStore(
     const checkNow = Date.now();
     if (headroomRemaining > 0 && checkNow - headroomCheckedAt < HEADROOM_TTL_MS) {
       headroomRemaining -= 1;
-      localInsertsOnSameEstimate += 1;
+      if (lastDbEstimate !== undefined) {
+        localInsertsOnSameEstimate += 1;
+      }
       return;
     }
 
@@ -335,38 +366,33 @@ export function createPostgresLoginTransactionStore(
       }
       const effectiveCount = estimate + localInsertsOnSameEstimate;
       if (effectiveCount < limit) {
-        const margin = limit - effectiveCount;
-        const budget = Math.min(Math.floor(margin / 8), MAX_HEADROOM_BUDGET);
-        headroomRemaining = budget > 0 ? budget - 1 : 0;
-        headroomCheckedAt = checkNow;
-        localInsertsOnSameEstimate += 1;
+        setHeadroomFromCount(effectiveCount, limit, checkNow, estimate);
         return;
       }
 
+      // Catalog estimates NEVER authorize evicting live rows: sweep expired rows and
+      // confirm the exact bounded count before evicting anything live.
       headroomRemaining = 0;
       headroomCheckedAt = 0;
-      const expiredDeleted = await deleteExpiredBatch(now);
-      const afterExpired = effectiveCount - expiredDeleted;
-      if (afterExpired < limit) {
-        localInsertsOnSameEstimate = Math.max(0, localInsertsOnSameEstimate - expiredDeleted + 1);
+      await deleteExpiredBatch(now);
+      const count = await countUpTo(countLimit);
+      if (count < limit) {
+        setHeadroomFromCount(count, limit, checkNow, estimate);
         return;
       }
-      const evicted = await evictOverflow(afterExpired - limit + 1, fair);
-      localInsertsOnSameEstimate = Math.max(
-        0,
-        localInsertsOnSameEstimate - expiredDeleted - evicted + 1,
-      );
+      const evicted = await evictOverflow(count - limit + 1, fair);
+      localInsertsOnSameEstimate = Math.max(0, count - evicted + 1 - estimate);
       return;
     }
 
-    // Fallback when catalog estimate is unavailable (e.g. non-PG mock or restricted DB).
-    const countLimit = limit + MAX_EVICTIONS_PER_CREATE;
+    // Fallback when catalog estimate is unavailable or non-positive (e.g. empty table,
+    // track_counts = off, non-PG mock, or restricted DB).
+    lastDbEstimate = undefined;
+    lastDbEstimateAt = 0;
+    localInsertsOnSameEstimate = 0;
     let count = await countUpTo(countLimit);
     if (count < limit) {
-      const margin = limit - count;
-      const budget = Math.min(Math.floor(margin / 8), MAX_HEADROOM_BUDGET);
-      headroomRemaining = budget > 0 ? budget - 1 : 0;
-      headroomCheckedAt = checkNow;
+      setHeadroomFromCount(count, limit, checkNow, null);
       return;
     }
     headroomRemaining = 0;
@@ -374,7 +400,10 @@ export function createPostgresLoginTransactionStore(
     const expiredDeleted = await deleteExpiredBatch(now);
     if (expiredDeleted > 0) {
       count = await countUpTo(countLimit);
-      if (count < limit) return;
+      if (count < limit) {
+        setHeadroomFromCount(count, limit, checkNow, null);
+        return;
+      }
     }
     await evictOverflow(count - limit + 1, fair);
   }

@@ -201,6 +201,55 @@ describe.runIf(pgEnabled && Boolean(databaseUrl))('postgres auth stores', () => 
         ).toThrow(/maxOutstandingTransactions/);
       }
     });
+
+    it('large cap (> 256) exercises catalog estimate path, exact verification, and multi-bucket fair eviction on live PG', async () => {
+      const cap = 300;
+      // Bulk-seed 1 legitimate row + 302 rows across two balanced attacker buckets before creating the store
+      // so the store has no pre-existing headroom cache and exercises estimateRowCount -> countUpTo -> evictFair.
+      await sql`
+        insert into auth_login_transactions (
+          application_id, state_hash, browser_binding_hash, provider_id,
+          payload_envelope, schema_version, created_at, expires_at, client_bucket
+        )
+        values (
+          'app-cap', 'state-alice', 'bind-alice', 'oidc', 'env', 1,
+          ${new Date(base).toISOString()}::timestamptz,
+          ${new Date(base + 600_000).toISOString()}::timestamptz,
+          'bucket-alice'
+        )
+      `;
+      await sql`
+        insert into auth_login_transactions (
+          application_id, state_hash, browser_binding_hash, provider_id,
+          payload_envelope, schema_version, created_at, expires_at, client_bucket
+        )
+        select
+          'app-cap',
+          'state-bulk-' || g,
+          'bind-bulk-' || g,
+          'oidc',
+          'env',
+          1,
+          ${new Date(base + 10).toISOString()}::timestamptz + (g * interval '1 millisecond'),
+          ${new Date(base + 600_000).toISOString()}::timestamptz,
+          case when g % 2 = 0 then 'bucket-bad-a' else 'bucket-bad-b' end
+        from generate_series(1, 302) as g
+      `;
+      await sql`ANALYZE auth_login_transactions`;
+
+      const store = createPostgresLoginTransactionStore(db, { maxOutstandingTransactions: cap });
+      // Table has 303 rows (3 over cap): 1 create evicts 4 rows (2 from bad-a, 2 from bad-b) and inserts 1 -> 300 rows.
+      await store.create(pending('bob', 5_000, 'bucket-bob'));
+      expect(await rowCount()).toBe(cap);
+      expect(await consume(store, 'alice')).not.toBeNull();
+      expect(await consume(store, 'bob')).not.toBeNull();
+      const [{ badA } = { badA: 0 }] =
+        await sql`select count(*)::int as "badA" from auth_login_transactions where client_bucket = 'bucket-bad-a'`;
+      const [{ badB } = { badB: 0 }] =
+        await sql`select count(*)::int as "badB" from auth_login_transactions where client_bucket = 'bucket-bad-b'`;
+      expect(badA).toBe(149);
+      expect(badB).toBe(149);
+    });
   });
 
   it('consume is single-winner under parallel contention', async () => {
@@ -373,7 +422,7 @@ describe.runIf(pgEnabled && Boolean(databaseUrl))('postgres auth stores', () => 
       }
     });
 
-    it('an unreadable isolation level is not an error: the lock is still taken and the cap holds', async () => {
+    it('an unreadable isolation level is not an error: retries in explicit READ COMMITTED and holds the cap even on REPEATABLE READ default', async () => {
       const opaque: ExecuteHook = async (_query, run) => {
         await run();
         return { command: 'SELECT' };
@@ -382,6 +431,20 @@ describe.runIf(pgEnabled && Boolean(databaseUrl))('postgres auth stores', () => 
       for (let round = 0; round < 3; round++) {
         await sql`TRUNCATE auth_sessions`;
         expect(await raceCreates(store, `app-opaque-${round}`)).toBe(3);
+      }
+
+      const rrSql = postgres(databaseUrl ?? '', {
+        max: 10,
+        connection: { default_transaction_isolation: 'repeatable read' },
+      });
+      try {
+        const rrStore = createPostgresSessionStore(withExecuteHook(drizzle(rrSql), opaque));
+        for (let round = 0; round < 3; round++) {
+          await sql`TRUNCATE auth_sessions`;
+          expect(await raceCreates(rrStore, `app-opaque-rr-${round}`)).toBe(3);
+        }
+      } finally {
+        await rrSql.end({ timeout: 5 });
       }
     });
 

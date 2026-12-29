@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Performance & Reliability
+
+- **PostgreSQL login-transaction cap — exact-checked eviction & O(1) headroom fast path.** For large caps (`maxOutstandingTransactions > 256`), `createPostgresLoginTransactionStore` uses an O(1) catalog estimate (`greatest(pg_stat_get_live_tuples, reltuples)`) and a short-lived in-process headroom budget strictly to skip table scans while safely below the cap. Catalog estimates never authorize deleting live rows: whenever the estimate is unavailable, non-positive (e.g. unanalyzed table or `track_counts = off`), or at/above the cap, the store sweeps up to 1,000 expired rows and verifies an exact bounded count before evicting any live rows, refreshing headroom from the exact count.
+- **Single-statement multi-bucket fair eviction & binding-cap CTE.** Overflow eviction deletes up to 64 rows per create in a single SQL statement ranked by descending remaining `client_bucket` depth (tie-broken by `created_at ASC, id ASC`), matching repeated single-row heaviest-bucket eviction across multiple buckets and falling back to oldest singleton/NULL rows in the same statement. `evictOldestForBinding` now runs in one CTE, and `TransactionManager` skips the redundant pre-check when creating a new browser binding.
+- **PostgreSQL session store — fewer round-trips & safe isolation verification.** `createPostgresSessionStore` combines `current_setting('transaction_isolation')` and conditional `pg_advisory_xact_lock` into one statement on default `READ COMMITTED` databases, and combines session `INSERT` + overflow `DELETE` into a single data-modifying CTE. On a database handle, any non-`read committed` or unreadable isolation result automatically switches to an explicit `READ COMMITTED` transaction retry before writing so `REPEATABLE READ` defaults can never silently skip session-cap serialization.
+
 ## 0.3.3 — 2026-12-13
 
 Security fixes. **No required migration and no required configuration:** an app upgraded from 0.3.2 without other changes keeps starting and logging in. **One behaviour change can reach legitimate traffic:** login starts above 60 per minute from one **public** client address now get `429` (see Behaviour changes; opt out with `transactions.loginStartLimit: false`). The other changes take effect only at store capacity limits. Migration `0002_auth_login_transaction_client_bucket.sql` is recommended (see Migration). Peer ranges are unchanged; upgrade `drizzle-orm` to 0.45.2+ for GHSA-gpj5-g38j-94v9 (the peer range `^0.45.1` still admits 0.45.1, so pinned installs keep resolving).

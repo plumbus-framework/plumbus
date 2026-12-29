@@ -82,7 +82,10 @@ function isCallerTransaction(db: unknown): boolean {
  *   `pg_advisory_xact_lock` in ONE statement (`LEFT JOIN LATERAL ... WHERE`). Under
  *   REPEATABLE READ or SERIALIZABLE the lock is skipped: for a caller transaction we
  *   warn once and proceed; for a database handle we flip to explicit READ COMMITTED and
- *   retry before any write executes.
+ *   retry before any write executes. Likewise, if a database handle receives an
+ *   unreadable/non-`read committed` isolation result from an opaque driver, it retries
+ *   with explicit READ COMMITTED so a REPEATABLE READ database default can never
+ *   silently skip the lock.
  */
 async function lockUserSessions(
   tx: Pick<PostgresJsDatabase, 'execute'>,
@@ -113,12 +116,17 @@ async function lockUserSessions(
         ) as lk on true
     `),
   );
-  const isolation = rows[0]?.isolation;
+  const rawIsolation = rows[0]?.isolation;
+  const isolation = typeof rawIsolation === 'string' ? rawIsolation.toLowerCase() : undefined;
   if (isolation === 'repeatable read' || isolation === 'serializable') {
     if (opts.callerTx) {
       opts.onSnapshotIsolation(isolation);
       return;
     }
+    opts.onNeedExplicitReadCommitted();
+    throw new RetryWithReadCommittedError();
+  }
+  if (!opts.callerTx && isolation !== 'read committed') {
     opts.onNeedExplicitReadCommitted();
     throw new RetryWithReadCommittedError();
   }
@@ -253,10 +261,11 @@ export function createPostgresSessionStore(db: PostgresJsDatabase): SessionStore
   /** False once the database refused the isolation level or advisory lock. */
   let serialize = true;
   /**
-   * True once a non-caller-tx connection was observed defaulting to REPEATABLE READ or
-   * SERIALIZABLE. On standard READ COMMITTED databases this stays false, saving the
-   * separate `SET TRANSACTION ISOLATION LEVEL READ COMMITTED` round-trip while still
-   * verifying the effective isolation on every transaction in the lock query itself.
+   * True once a non-caller-tx connection was observed defaulting to non-`read committed`
+   * isolation (REPEATABLE READ, SERIALIZABLE, or an unreadable driver result). On standard
+   * READ COMMITTED databases this stays false, saving the separate `SET TRANSACTION
+   * ISOLATION LEVEL READ COMMITTED` round-trip while still verifying the effective
+   * isolation on every transaction in the lock query itself.
    */
   let needsExplicitReadCommitted = false;
 
