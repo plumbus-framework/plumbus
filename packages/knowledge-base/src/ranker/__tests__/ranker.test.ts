@@ -104,6 +104,72 @@ describe('createScopeIndex', () => {
     expect(index.filter({ tenantId: 't1' })).toEqual([]);
     expect(index.getPacked({ tenantId: 't1' })).toBe('');
   });
+
+  it('returns request-local shallow copies from filter() including cloned scope and custom', () => {
+    const blocks: ScoredBlock[] = [
+      {
+        text: 'shared-doc',
+        score: 2,
+        scope: { locale: 'en', custom: { tier: 'pro' } },
+      },
+      { text: 'global-doc', score: 1 },
+    ];
+    const index = createScopeIndex(blocks);
+    const scope = { tenantId: 'tenant-a', locale: 'en', custom: { tier: 'pro' } };
+
+    const first = index.filter(scope);
+    expect(first).toHaveLength(2);
+    const mutated = first[0];
+    if (mutated) {
+      mutated.text = 'CONTAMINATED';
+      mutated.score = -999;
+      if (mutated.scope) {
+        mutated.scope.tenantId = 'tenant-a';
+        if (mutated.scope.custom) {
+          mutated.scope.custom.tier = 'evil';
+        }
+      }
+    }
+    if (first[1]) {
+      first[1].scope = { tenantId: 'tenant-a' };
+    }
+
+    // Tenant B must still observe untouched original blocks in both filter() and getPacked().
+    const tenantBScope = { tenantId: 'tenant-b', locale: 'en', custom: { tier: 'pro' } };
+    const second = index.filter(tenantBScope);
+    expect(second.map((b) => b.text)).toEqual(['shared-doc', 'global-doc']);
+    expect(second[0]?.score).toBe(2);
+    expect(second[0]?.scope).toEqual({ locale: 'en', custom: { tier: 'pro' } });
+    expect(second[1]?.scope).toBeUndefined();
+    expect(index.getPacked(tenantBScope)).toBe('shared-doc\n\nglobal-doc');
+  });
+
+  it('revalidates mutated block scopes and rebuilds stale buckets to prevent tenant leaks', () => {
+    const mutableScope: { tenantId?: string; locale?: string; audience?: string } = {};
+    const blocks: ScoredBlock[] = [
+      { text: 'initially-global', score: 2, scope: mutableScope },
+      { text: 'always-global', score: 1 },
+    ];
+    const index = createScopeIndex(blocks);
+
+    expect(index.getPacked({ tenantId: 'tenant-b' })).toBe('initially-global\n\nalways-global');
+
+    // Narrow the global block to tenant-a after indexing.
+    mutableScope.tenantId = 'tenant-a';
+
+    // Tenant B must never see the block (both getPacked and filter).
+    expect(index.getPacked({ tenantId: 'tenant-b' })).toBe('always-global');
+    expect(index.filter({ tenantId: 'tenant-b' }).map((b) => b.text)).toEqual(['always-global']);
+
+    // Tenant A sees it with updated specificity (ranked above always-global).
+    expect(index.getPacked({ tenantId: 'tenant-a' })).toBe('initially-global\n\nalways-global');
+
+    // Re-narrow to another tenant and verify tenant-a no longer sees it.
+    mutableScope.tenantId = 'tenant-c';
+    expect(index.getPacked({ tenantId: 'tenant-a' })).toBe('always-global');
+    expect(index.filter({ tenantId: 'tenant-a' }).map((b) => b.text)).toEqual(['always-global']);
+    expect(index.getPacked({ tenantId: 'tenant-c' })).toBe('initially-global\n\nalways-global');
+  });
 });
 
 describe('packBlocks', () => {

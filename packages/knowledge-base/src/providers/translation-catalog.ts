@@ -21,8 +21,6 @@ interface PrecomputedNamespace {
 interface PrecomputedPlan {
   /** First namespace in `opts.namespaces` with zero keys, or null if all namespaces have keys. */
   missingNamespace: string | null;
-  /** True if any filtered key appears before `missingNamespace` (preserves error precedence). */
-  hasFilteredKeysBeforeMissing: boolean;
   namespaces: PrecomputedNamespace[];
   totalEntries: number;
 }
@@ -91,11 +89,20 @@ export function translationCatalog(opts: {
 
       const useLive = ctx.translations.locale === locale;
 
-      if (!useLive && !hasDefinitions && plan.hasFilteredKeysBeforeMissing) {
-        throw new KnowledgeError(
-          KnowledgeErrorCode.translationUnavailable,
-          `locale "${locale}" does not match ctx.translations.locale "${ctx.translations.locale}" and no definitions were provided for fallback`,
-        );
+      if (!useLive && !hasDefinitions) {
+        if (hasFilteredKeysBeforeMissing(plan.namespaces, keyFilter)) {
+          throw new KnowledgeError(
+            KnowledgeErrorCode.translationUnavailable,
+            `locale "${locale}" does not match ctx.translations.locale "${ctx.translations.locale}" and no definitions were provided for fallback`,
+          );
+        }
+        if (plan.missingNamespace !== null) {
+          throw new KnowledgeError(
+            KnowledgeErrorCode.translationUnavailable,
+            `no keys for namespace "${plan.missingNamespace}" — pass definitions, keysByNamespace, or getCatalog`,
+          );
+        }
+        return '';
       }
 
       if (plan.missingNamespace !== null) {
@@ -110,6 +117,7 @@ export function translationCatalog(opts: {
       if (bounded) {
         return packPrecomputedBounded(
           plan.namespaces,
+          keyFilter,
           ctx,
           locale,
           useLive,
@@ -120,7 +128,7 @@ export function translationCatalog(opts: {
 
       return packPrecomputedUnbounded(
         plan.namespaces,
-        plan.totalEntries,
+        keyFilter,
         ctx,
         locale,
         useLive,
@@ -136,10 +144,29 @@ export function translationCatalog(opts: {
   };
 }
 
+function hasFilteredKeysBeforeMissing(
+  namespaces: readonly PrecomputedNamespace[],
+  keyFilter: ((key: string) => boolean) | undefined,
+): boolean {
+  for (let g = 0; g < namespaces.length; g++) {
+    const group = namespaces[g];
+    if (!group) continue;
+    const entries = group.entries;
+    if (!keyFilter) {
+      if (entries.length > 0) return true;
+      continue;
+    }
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (entry && keyFilter(entry.key)) return true;
+    }
+  }
+  return false;
+}
+
 function buildPrecomputedPlan(
   namespaces: readonly string[],
   opts: {
-    keyFilter?: (key: string) => boolean;
     definitions?: TranslationDefinition[];
     keysByNamespace?: Record<string, string[]>;
   },
@@ -155,10 +182,8 @@ function buildPrecomputedPlan(
     }
   }
 
-  const keyFilter = opts.keyFilter;
   const precomputedNamespaces: PrecomputedNamespace[] = [];
   let missingNamespace: string | null = null;
-  let hasFilteredKeysBeforeMissing = false;
   let totalEntries = 0;
 
   for (const ns of namespaces) {
@@ -174,30 +199,30 @@ function buildPrecomputedPlan(
       continue;
     }
 
-    const entries: PrecomputedEntry[] = [];
-    for (const key of rawKeys) {
-      if (keyFilter && !keyFilter(key)) continue;
-      hasFilteredKeysBeforeMissing = true;
-      entries.push({ key, fullKey: `${ns}.${key}` });
-    }
+    const entries: PrecomputedEntry[] = rawKeys.map((key) => ({
+      key,
+      fullKey: `${ns}.${key}`,
+    }));
 
-    if (entries.length > 0) {
-      precomputedNamespaces.push({
-        ns,
-        resolverDef: lastDefByName.get(ns),
-        hasDot: ns.includes('.'),
-        entries,
-      });
-      totalEntries += entries.length;
-    }
+    precomputedNamespaces.push({
+      ns,
+      resolverDef: lastDefByName.get(ns),
+      hasDot: ns.includes('.'),
+      entries,
+    });
+    totalEntries += entries.length;
   }
 
   return {
     missingNamespace,
-    hasFilteredKeysBeforeMissing,
     namespaces: precomputedNamespaces,
     totalEntries,
   };
+}
+
+function normalizeKeyOrder(keys: readonly string[]): string[] {
+  if (keys.length <= 1) return [...keys];
+  return Object.keys(Object.fromEntries(keys.map((k) => [k, true])));
 }
 
 function listNamespaceKeys(
@@ -207,35 +232,27 @@ function listNamespaceKeys(
 ): string[] {
   const explicit = keysByNamespace?.[namespace];
   if (explicit) {
-    if (explicit.length <= 1) return explicit;
-    const seen = new Set<string>();
-    const deduped: string[] = [];
-    for (const key of explicit) {
-      if (!seen.has(key)) {
-        seen.add(key);
-        deduped.push(key);
-      }
-    }
-    return deduped;
+    return normalizeKeyOrder(explicit);
   }
 
   const def = firstDefByName.get(namespace);
   if (!def) return [];
 
-  const keys = new Set<string>();
+  const keys: string[] = [];
   for (const loc of Object.keys(def.messages)) {
     const messages = def.messages[loc];
     if (messages) {
       for (const key of Object.keys(messages)) {
-        keys.add(key);
+        keys.push(key);
       }
     }
   }
-  return [...keys];
+  return normalizeKeyOrder(keys);
 }
 
 function packPrecomputedBounded(
   namespaces: readonly PrecomputedNamespace[],
+  keyFilter: ((key: string) => boolean) | undefined,
   ctx: ExecutionContext,
   locale: string,
   useLive: boolean,
@@ -252,7 +269,7 @@ function packPrecomputedBounded(
       const entries = group.entries;
       for (let i = 0; i < entries.length; i++) {
         const entry = entries[i];
-        if (!entry) continue;
+        if (!entry || (keyFilter && !keyFilter(entry.key))) continue;
         const text = `${entry.key}: ${ctx.translations.t(entry.fullKey)}`;
         const blockTokens = estimateTokens(text);
         const separatorTokens = parts.length > 0 ? 1 : 0;
@@ -273,7 +290,7 @@ function packPrecomputedBounded(
     if (group.hasDot && staticResolver) {
       for (let i = 0; i < entries.length; i++) {
         const entry = entries[i];
-        if (!entry) continue;
+        if (!entry || (keyFilter && !keyFilter(entry.key))) continue;
         const text = `${entry.key}: ${staticResolver.t(locale, entry.fullKey)}`;
         const blockTokens = estimateTokens(text);
         const separatorTokens = parts.length > 0 ? 1 : 0;
@@ -292,7 +309,7 @@ function packPrecomputedBounded(
 
     for (let i = 0; i < entries.length; i++) {
       const entry = entries[i];
-      if (!entry) continue;
+      if (!entry || (keyFilter && !keyFilter(entry.key))) continue;
       const value = messages
         ? (messages[entry.key] ?? defaultMessages?.[entry.key] ?? entry.fullKey)
         : entry.fullKey;
@@ -312,14 +329,13 @@ function packPrecomputedBounded(
 
 function packPrecomputedUnbounded(
   namespaces: readonly PrecomputedNamespace[],
-  totalEntries: number,
+  keyFilter: ((key: string) => boolean) | undefined,
   ctx: ExecutionContext,
   locale: string,
   useLive: boolean,
   staticResolver: ReturnType<typeof createTranslationResolver> | null,
 ): string {
-  const parts = new Array<string>(totalEntries);
-  let cursor = 0;
+  const parts: string[] = [];
 
   if (useLive) {
     for (let g = 0; g < namespaces.length; g++) {
@@ -328,7 +344,8 @@ function packPrecomputedUnbounded(
       const entries = group.entries;
       for (let i = 0; i < entries.length; i++) {
         const entry = entries[i];
-        if (entry) parts[cursor++] = `${entry.key}: ${ctx.translations.t(entry.fullKey)}`;
+        if (!entry || (keyFilter && !keyFilter(entry.key))) continue;
+        parts.push(`${entry.key}: ${ctx.translations.t(entry.fullKey)}`);
       }
     }
     return parts.join('\n\n');
@@ -341,7 +358,8 @@ function packPrecomputedUnbounded(
     if (group.hasDot && staticResolver) {
       for (let i = 0; i < entries.length; i++) {
         const entry = entries[i];
-        if (entry) parts[cursor++] = `${entry.key}: ${staticResolver.t(locale, entry.fullKey)}`;
+        if (!entry || (keyFilter && !keyFilter(entry.key))) continue;
+        parts.push(`${entry.key}: ${staticResolver.t(locale, entry.fullKey)}`);
       }
       continue;
     }
@@ -352,11 +370,11 @@ function packPrecomputedUnbounded(
 
     for (let i = 0; i < entries.length; i++) {
       const entry = entries[i];
-      if (!entry) continue;
+      if (!entry || (keyFilter && !keyFilter(entry.key))) continue;
       const value = messages
         ? (messages[entry.key] ?? defaultMessages?.[entry.key] ?? entry.fullKey)
         : entry.fullKey;
-      parts[cursor++] = `${entry.key}: ${value}`;
+      parts.push(`${entry.key}: ${value}`);
     }
   }
 

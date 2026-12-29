@@ -77,4 +77,78 @@ describe('staticBlocks', () => {
     );
     expect(out).toBe('first-global\n\nsecond-tenant\n\nfourth-full\n\nfifth-global');
   });
+
+  it('prevents cross-request contamination when a custom ranker mutates blocks or scopes', async () => {
+    const sharedProvider = staticBlocks({
+      blocks: [
+        { text: 'shared-policy', scope: { locale: 'en', custom: { plan: 'pro' } } },
+        { text: 'fallback-tip' },
+      ],
+    });
+
+    const tenantAOut = await sharedProvider.getBlock(
+      ctx,
+      { tenantId: 'tenant-a', locale: 'en', custom: { plan: 'pro' } },
+      {
+        ranker: (filtered) => {
+          for (const block of filtered) {
+            block.text = `MUTATED:${block.text}`;
+            block.score = -1;
+            if (block.scope) {
+              block.scope.tenantId = 'tenant-a';
+              if (block.scope.custom) block.scope.custom.plan = 'tampered';
+            } else {
+              block.scope = { tenantId: 'tenant-a' };
+            }
+          }
+          return filtered;
+        },
+      },
+    );
+    expect(tenantAOut).toBe('MUTATED:shared-policy\n\nMUTATED:fallback-tip');
+
+    // Tenant B must see clean, unmutated blocks under both default and custom rankers.
+    const tenantBDefault = await sharedProvider.getBlock(ctx, {
+      tenantId: 'tenant-b',
+      locale: 'en',
+      custom: { plan: 'pro' },
+    });
+    expect(tenantBDefault).toBe('shared-policy\n\nfallback-tip');
+
+    const tenantBCustom = await sharedProvider.getBlock(
+      ctx,
+      { tenantId: 'tenant-b', locale: 'en', custom: { plan: 'pro' } },
+      { ranker: (filtered) => filtered },
+    );
+    expect(tenantBCustom).toBe('shared-policy\n\nfallback-tip');
+  });
+
+  it('blocks tenant leaks when a caller mutates a block scope after staticBlocks() creation', async () => {
+    const scope: { tenantId?: string; locale?: string } = {};
+    const dynamicScopeProvider = staticBlocks({
+      blocks: [{ text: 'reclassified-doc', scope }, { text: 'public-doc' }],
+    });
+
+    expect(await dynamicScopeProvider.getBlock(ctx, { tenantId: 'tenant-b' })).toBe(
+      'reclassified-doc\n\npublic-doc',
+    );
+
+    // Caller narrows the previously global block to tenant-a.
+    scope.tenantId = 'tenant-a';
+
+    // Tenant B must no longer see it on default or custom ranker paths.
+    expect(await dynamicScopeProvider.getBlock(ctx, { tenantId: 'tenant-b' })).toBe('public-doc');
+    expect(
+      await dynamicScopeProvider.getBlock(
+        ctx,
+        { tenantId: 'tenant-b' },
+        { ranker: (filtered) => filtered },
+      ),
+    ).toBe('public-doc');
+
+    // Tenant A still receives it with tenant specificity.
+    expect(await dynamicScopeProvider.getBlock(ctx, { tenantId: 'tenant-a' })).toBe(
+      'reclassified-doc\n\npublic-doc',
+    );
+  });
 });

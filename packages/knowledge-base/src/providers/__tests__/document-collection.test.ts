@@ -558,8 +558,68 @@ describe('documentCollection', () => {
       }
     });
 
+    it('prevents cross-request contamination when a custom ranker mutates cached document blocks', async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'kb-docs-ranker-iso-'));
+      try {
+        await writeFile(
+          join(dir, '01-shared.md'),
+          '---\nlocale: en\nplan: pro\n---\nShared doc body',
+          'utf8',
+        );
+        await writeFile(join(dir, '02-global.md'), 'Global doc body', 'utf8');
+
+        const provider = documentCollection({
+          root: dir,
+          frontmatterParser: (raw) => {
+            const locale = /locale:\s*(\S+)/u.exec(raw)?.[1];
+            const plan = /plan:\s*(\S+)/u.exec(raw)?.[1];
+            return {
+              scope: {
+                ...(locale ? { locale } : {}),
+                ...(plan ? { custom: { plan } } : {}),
+              },
+            };
+          },
+        });
+
+        const tenantAOut = await provider.getBlock(
+          ctx,
+          { tenantId: 'tenant-a', locale: 'en', custom: { plan: 'pro' } },
+          {
+            ranker: (filtered) => {
+              for (const block of filtered) {
+                block.text = `LEAKED-TO-A:${block.text}`;
+                block.score = -100;
+                if (block.scope) {
+                  block.scope.tenantId = 'tenant-a';
+                  if (block.scope.custom) block.scope.custom.plan = 'poisoned';
+                } else {
+                  block.scope = { tenantId: 'tenant-a' };
+                }
+              }
+              return filtered;
+            },
+          },
+        );
+        expect(tenantAOut).toBe('LEAKED-TO-A:Shared doc body\n\nLEAKED-TO-A:Global doc body');
+
+        // Tenant B must still see untouched cached blocks under default and custom rankers.
+        const tenantBScope = { tenantId: 'tenant-b', locale: 'en', custom: { plan: 'pro' } };
+        expect(await provider.getBlock(ctx, tenantBScope)).toBe(
+          'Shared doc body\n\nGlobal doc body',
+        );
+        expect(await provider.getBlock(ctx, tenantBScope, { ranker: (filtered) => filtered })).toBe(
+          'Shared doc body\n\nGlobal doc body',
+        );
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
     it('reloads indexed cache on TTL expiry and does not poison cache on loader errors', async () => {
       const dir = await mkdtemp(join(tmpdir(), 'kb-docs-ttl-err-'));
+      let now = 1_000_000;
+      const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
       try {
         await writeFile(join(dir, 'doc.md'), '---\ntenantId: t1\n---\nVersion 1', 'utf8');
 
@@ -582,12 +642,13 @@ describe('documentCollection', () => {
         failParse = false;
         expect(await provider.getBlock(ctx, { tenantId: 't1' })).toBe('Version 1');
 
-        // Update file before expiry: cache still serves v1.
+        // Update file before expiry (deterministic clock < cachedExpiresAt): cache still serves v1.
         await writeFile(join(dir, 'doc.md'), '---\ntenantId: t1\n---\nVersion 2', 'utf8');
+        now = 1_000_024;
         expect(await provider.getBlock(ctx, { tenantId: 't1' })).toBe('Version 1');
 
-        // After TTL expiry, reload failure throws without wedging subsequent recovery.
-        await new Promise((resolve) => setTimeout(resolve, 40));
+        // At TTL expiry, reload failure throws without wedging subsequent recovery.
+        now = 1_000_025;
         failParse = true;
         await expect(provider.getBlock(ctx, { tenantId: 't1' })).rejects.toMatchObject({
           code: KnowledgeErrorCode.documentLoadFailed,
@@ -597,6 +658,7 @@ describe('documentCollection', () => {
         failParse = false;
         expect(await provider.getBlock(ctx, { tenantId: 't1' })).toBe('Version 2');
       } finally {
+        nowSpy.mockRestore();
         await rm(dir, { recursive: true, force: true });
       }
     });

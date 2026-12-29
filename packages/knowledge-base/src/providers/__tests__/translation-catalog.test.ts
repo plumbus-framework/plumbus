@@ -99,8 +99,8 @@ describe('translationCatalog', () => {
     expect(tSpy.mock.calls.length).toBeLessThan(20);
   });
 
-  it('evaluates keyFilter once per key at factory time on the default path', async () => {
-    const keyFilter = vi.fn((key: string) => key === 'greeting');
+  it('evaluates dynamic closure-based keyFilter per request across calls', async () => {
+    const allowed = new Set<string>(['greeting']);
     const ctx = createExecutionContext({
       auth: createTestAuth(),
       data: createTestData(),
@@ -110,16 +110,81 @@ describe('translationCatalog', () => {
     const provider = translationCatalog({
       namespaces: ['common'],
       definitions: [helpTranslations],
-      keyFilter,
+      keyFilter: (key) => allowed.has(key),
     });
 
-    const first = await provider.getBlock(ctx, { locale: 'en' });
-    const second = await provider.getBlock(ctx, { locale: 'he' });
+    expect(await provider.getBlock(ctx, { locale: 'en' })).toBe('greeting: live:common.greeting');
+    expect(await provider.getBlock(ctx, { locale: 'he' })).toBe('greeting: שלום');
 
-    expect(first).toBe('greeting: live:common.greeting');
-    expect(second).toBe('greeting: שלום');
-    // Only two keys ('greeting', 'farewell') evaluated once during factory setup.
-    expect(keyFilter).toHaveBeenCalledTimes(2);
+    // Mutate allowlist between calls: new selection takes effect immediately (bounded & unbounded).
+    allowed.clear();
+    allowed.add('farewell');
+    expect(await provider.getBlock(ctx, { locale: 'en' })).toBe('farewell: live:common.farewell');
+    expect(await provider.getBlock(ctx, { locale: 'he' }, { maxTokens: 50 })).toBe(
+      'farewell: להתראות',
+    );
+
+    // Empty allowlist yields empty output without extra separators.
+    allowed.clear();
+    expect(await provider.getBlock(ctx, { locale: 'en' })).toBe('');
+
+    // On keysByNamespace-only locale mismatch, dynamic keyFilter controls error precedence per call.
+    const keysOnlyAllowed = new Set<string>();
+    const keysOnlyProvider = translationCatalog({
+      namespaces: ['common'],
+      keysByNamespace: { common: ['greeting'] },
+      keyFilter: (key) => keysOnlyAllowed.has(key),
+    });
+    expect(await keysOnlyProvider.getBlock(ctx, { locale: 'he' })).toBe('');
+    keysOnlyAllowed.add('greeting');
+    await expect(keysOnlyProvider.getBlock(ctx, { locale: 'he' })).rejects.toMatchObject({
+      code: KnowledgeErrorCode.translationUnavailable,
+    });
+  });
+
+  it('preserves JavaScript object integer-key enumeration order for explicit and definition keys', async () => {
+    const ctx = createExecutionContext({
+      auth: createTestAuth(),
+      data: createTestData(),
+      translations: {
+        locale: 'en',
+        t: (fullKey) => fullKey.split('.').pop() ?? '',
+      },
+    });
+
+    // Explicit keysByNamespace: ['a', '1'] must enumerate as ['1', 'a'], so maxTokens: 1 picks '1: 1'.
+    const explicitBounded = translationCatalog({
+      namespaces: ['common'],
+      keysByNamespace: { common: ['a', '1'] },
+    });
+    expect(await explicitBounded.getBlock(ctx, { locale: 'en' }, { maxTokens: 1 })).toBe('1: 1');
+    expect(await explicitBounded.getBlock(ctx, { locale: 'en' })).toBe('1: 1\n\na: a');
+
+    // Multiple numeric keys sort ascending before non-numeric insertion order.
+    const explicitMulti = translationCatalog({
+      namespaces: ['common'],
+      keysByNamespace: { common: ['a', '2', '1', 'b', '2'] },
+    });
+    expect(await explicitMulti.getBlock(ctx, { locale: 'en' })).toBe(
+      '1: 1\n\n2: 2\n\na: a\n\nb: b',
+    );
+
+    // Definition-derived keys across locales also enumerate integer keys first.
+    const numericDef: TranslationDefinition = {
+      name: 'nums',
+      defaultLocale: 'en',
+      locales: ['en', 'he'],
+      messages: {
+        en: { a: 'A' },
+        he: { '1': '1' },
+      },
+    };
+    const defProvider = translationCatalog({
+      namespaces: ['nums'],
+      definitions: [numericDef],
+    });
+    expect(await defProvider.getBlock(ctx, { locale: 'he' }, { maxTokens: 1 })).toBe('1: 1');
+    expect(await defProvider.getBlock(ctx, { locale: 'he' })).toBe('1: 1\n\na: A');
   });
 
   it('throws translationUnavailable for empty namespace even when maxTokens is tiny', async () => {
