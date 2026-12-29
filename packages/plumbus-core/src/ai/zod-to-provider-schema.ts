@@ -325,6 +325,40 @@ function validateObjectGuards(
   return true;
 }
 
+interface ObjectShapeSnapshot {
+  snapshot: unknown;
+  expectedFields: Array<readonly [string, unknown]> | null;
+}
+
+function snapshotObjectShape(
+  def: unknown,
+  shapeFn: () => unknown,
+  prefetchedShapes: ReadonlyMap<unknown, unknown>,
+): ObjectShapeSnapshot {
+  const shape = prefetchedShapes.has(def) ? prefetchedShapes.get(def) : shapeFn();
+  if (!isPlainShapeObject(shape)) {
+    return { snapshot: shape, expectedFields: null };
+  }
+
+  const keys = Object.keys(shape);
+  const expectedFields: Array<readonly [string, unknown]> = [];
+  const snapshotShape: Record<string, unknown> = Object.create(null);
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
+    if (key === undefined) {
+      return { snapshot: shape, expectedFields: null };
+    }
+    const desc = Object.getOwnPropertyDescriptor(shape, key);
+    if (!desc || !desc.enumerable || desc.get !== undefined || desc.set !== undefined) {
+      return { snapshot: shape, expectedFields: null };
+    }
+    expectedFields.push([key, desc.value]);
+    snapshotShape[key] = desc.value;
+  }
+
+  return { snapshot: snapshotShape, expectedFields };
+}
+
 function inspectSchemaForCache(
   schema: unknown,
   objectGuards: ObjectShapeGuard[],
@@ -353,31 +387,12 @@ function inspectSchemaForCache(
     case 'ZodObject': {
       if (typeof def.shape !== 'function') return false;
       const shapeFn = def.shape as () => unknown;
-      const shape = prefetchedShapes.has(def) ? prefetchedShapes.get(def) : shapeFn();
-      if (!isPlainShapeObject(shape)) {
-        snapshottedShapes.set(def, shape);
+      const { snapshot, expectedFields } = snapshotObjectShape(def, shapeFn, prefetchedShapes);
+      snapshottedShapes.set(def, snapshot);
+      if (expectedFields === null) {
         return false;
       }
 
-      const keys = Object.keys(shape);
-      const expectedFields: Array<readonly [string, unknown]> = [];
-      const snapshotShape: Record<string, unknown> = Object.create(null);
-      for (let i = 0; i < keys.length; i += 1) {
-        const key = keys[i];
-        if (key === undefined) {
-          snapshottedShapes.set(def, shape);
-          return false;
-        }
-        const desc = Object.getOwnPropertyDescriptor(shape, key);
-        if (!desc || !desc.enumerable || desc.get !== undefined || desc.set !== undefined) {
-          snapshottedShapes.set(def, shape);
-          return false;
-        }
-        expectedFields.push([key, desc.value]);
-        snapshotShape[key] = desc.value;
-      }
-
-      snapshottedShapes.set(def, snapshotShape);
       objectGuards.push({ def, shapeFn, expectedFields });
 
       for (let i = 0; i < expectedFields.length; i += 1) {
@@ -538,7 +553,15 @@ export function zodToProviderJsonSchema(
     $refStrategy: 'none',
     target: 'jsonSchema7',
     override(def, refs, seenItem, forceResolution) {
-      if (!snapshottedShapes.has(def)) {
+      const hasSnapshot = snapshottedShapes.has(def);
+      const objectShapeFn =
+        !hasSnapshot &&
+        isRecord(def) &&
+        def.typeName === 'ZodObject' &&
+        typeof def.shape === 'function'
+          ? (def.shape as () => unknown)
+          : null;
+      if (!hasSnapshot && objectShapeFn === null) {
         return ignoreOverride;
       }
       if (
@@ -549,7 +572,14 @@ export function zodToProviderJsonSchema(
       ) {
         return ignoreOverride;
       }
-      const snapshottedShape = snapshottedShapes.get(def);
+      let snapshottedShape: unknown;
+      if (hasSnapshot) {
+        snapshottedShape = snapshottedShapes.get(def);
+      } else if (objectShapeFn !== null) {
+        const { snapshot } = snapshotObjectShape(def, objectShapeFn, prefetchedShapes);
+        snapshottedShapes.set(def, snapshot);
+        snapshottedShape = snapshot;
+      }
       const newItem: Seen = { def, path: refs.currentPath, jsonSchema: undefined };
       refs.seen.set(def, newItem);
       const overriddenDef = {

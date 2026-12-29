@@ -539,4 +539,83 @@ describe('zodToProviderJsonSchema', () => {
       },
     });
   });
+
+  it('snapshots shared z.late.object() once per call regardless of uncacheable field order', () => {
+    function runWithOrder(dynamicFirst: boolean) {
+      let calls = 0;
+      const late = z.late.object(() => {
+        calls += 1;
+        return { v: z.literal(calls % 2 === 1 ? 'A' : 'B') };
+      });
+      const schema = dynamicFirst
+        ? z.object({ dynamic: z.string().catch('abc'), a: late, b: late })
+        : z.object({ a: late, b: late, dynamic: z.string().catch('abc') });
+
+      const first = zodToProviderJsonSchema(schema);
+      const callsAfterFirst = calls;
+      const second = zodToProviderJsonSchema(schema);
+      const callsAfterSecond = calls;
+
+      return { first, second, callsAfterFirst, callsAfterSecond };
+    }
+
+    const dynamicFirst = runWithOrder(true);
+    const dynamicLast = runWithOrder(false);
+
+    expect(dynamicFirst.callsAfterFirst).toBe(1);
+    expect(dynamicLast.callsAfterFirst).toBe(1);
+    expect(dynamicFirst.callsAfterSecond).toBe(2);
+    expect(dynamicLast.callsAfterSecond).toBe(2);
+
+    const firstPropsDynamicFirst = dynamicFirst.first.schema.properties as Record<
+      string,
+      Record<string, Record<string, Record<string, unknown>>>
+    >;
+    const firstPropsDynamicLast = dynamicLast.first.schema.properties as Record<
+      string,
+      Record<string, Record<string, Record<string, unknown>>>
+    >;
+    expect(firstPropsDynamicFirst.a?.properties?.v?.const).toBe('A');
+    expect(firstPropsDynamicFirst.b?.properties?.v?.const).toBe('A');
+    expect(firstPropsDynamicLast.a?.properties?.v?.const).toBe('A');
+    expect(firstPropsDynamicLast.b?.properties?.v?.const).toBe('A');
+
+    const secondPropsDynamicFirst = dynamicFirst.second.schema.properties as Record<
+      string,
+      Record<string, Record<string, Record<string, unknown>>>
+    >;
+    const secondPropsDynamicLast = dynamicLast.second.schema.properties as Record<
+      string,
+      Record<string, Record<string, Record<string, unknown>>>
+    >;
+    expect(secondPropsDynamicFirst.a?.properties?.v?.const).toBe('B');
+    expect(secondPropsDynamicFirst.b?.properties?.v?.const).toBe('B');
+    expect(secondPropsDynamicLast.a?.properties?.v?.const).toBe('B');
+    expect(secondPropsDynamicLast.b?.properties?.v?.const).toBe('B');
+
+    expect(Object.isFrozen(dynamicFirst.first)).toBe(false);
+    expect(Object.isFrozen(dynamicLast.first)).toBe(false);
+    expect(dynamicFirst.first.schema.properties).toEqual(dynamicLast.first.schema.properties);
+    expect(dynamicFirst.second.schema.properties).toEqual(dynamicLast.second.schema.properties);
+
+    // Also handles shared recursive z.late.object() after vs before an uncacheable field.
+    function runRecursiveWithOrder(dynamicFirstOrder: boolean) {
+      let calls = 0;
+      const rec: z.ZodTypeAny = z.late.object(() => {
+        calls += 1;
+        return { value: z.string(), next: rec.optional() };
+      });
+      const schema = dynamicFirstOrder
+        ? z.object({ dynamic: z.string().catch('abc'), a: rec, b: rec })
+        : z.object({ a: rec, b: rec, dynamic: z.string().catch('abc') });
+      const result = zodToProviderJsonSchema(schema);
+      return { result, calls };
+    }
+
+    const recFirstOrder = runRecursiveWithOrder(true);
+    const recLastOrder = runRecursiveWithOrder(false);
+    expect(recFirstOrder.calls).toBe(1);
+    expect(recLastOrder.calls).toBe(1);
+    expect(recFirstOrder.result.schema.properties).toEqual(recLastOrder.result.schema.properties);
+  });
 });
