@@ -298,6 +298,7 @@ export function createReadOnceView<T>(root: T): T {
   }
 
   function getPlainOrArrayInfo(obj: object): { isArr: boolean; proto: object | null } | null {
+    if (nodeTypes.isProxy(obj)) return null;
     let proto: object | null;
     try {
       proto = Object.getPrototypeOf(obj);

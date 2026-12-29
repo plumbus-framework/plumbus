@@ -2332,15 +2332,19 @@ describe('single-read explainability and prompt consistency', () => {
         },
       },
     );
-    const userProxyHolder: { child: unknown; box: unknown } = {
+    const userProxyHolder: { child: unknown; a: unknown; b: unknown } = {
       child: throwingOwnKeysProxy,
-      box: null,
+      a: null,
+      b: null,
     };
     const userProxyHolderView = createReadOnceView(userProxyHolder);
     expect(() => {
-      userProxyHolderView.box = { c: userProxyHolderView.child };
+      const holder = { c: userProxyHolderView.child };
+      userProxyHolderView.a = holder;
+      userProxyHolderView.b = holder;
     }).not.toThrow();
-    expect((userProxyHolder.box as { c: unknown }).c).toBe(throwingOwnKeysProxy);
+    expect(userProxyHolder.a).toBe(userProxyHolder.b);
+    expect((userProxyHolder.a as { c: unknown }).c).toBe(throwingOwnKeysProxy);
 
     // (r) Self-deleting own `toString` getter falls back to inherited Object.prototype.toString on next read
     const selfDelToString: Record<string, unknown> = {};
