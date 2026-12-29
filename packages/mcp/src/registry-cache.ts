@@ -398,33 +398,23 @@ function isElementIndex(key: string, length: number): boolean {
   return Number.isInteger(n) && n >= 0 && n < length && String(n) === key;
 }
 
-function hasCallableToJson(value: object): boolean {
-  const toJson = (value as { toJSON?: unknown }).toJSON;
-  if (typeof toJson !== 'function') return false;
-  // Plain finite Dates with unmodified toJSON, Symbol.toPrimitive, valueOf, and
-  // toISOString keep their Date type; the clone serializes to the same ISO string.
-  // Invalid Dates or any override run toJSON so native JSON.stringify semantics hold
-  // (e.g. invalid Date with throwing toISOString getter still serializes as null).
-  if (value instanceof Date && toJson === Date.prototype.toJSON) {
-    const isPlainFiniteDate = readInternal(() => {
-      const time = Date.prototype.getTime.call(value);
-      return (
-        Number.isFinite(time) &&
-        (value as { [Symbol.toPrimitive]?: unknown })[Symbol.toPrimitive] ===
-          Date.prototype[Symbol.toPrimitive] &&
-        value.valueOf === Date.prototype.valueOf &&
-        (value as { toISOString?: unknown }).toISOString === Date.prototype.toISOString
-      );
-    });
-    if (isPlainFiniteDate === true) {
-      return false;
-    }
-  }
-  return true;
+function isPlainFiniteDate(value: Date): boolean {
+  const ok = readInternal(() => {
+    const time = Date.prototype.getTime.call(value);
+    return (
+      Number.isFinite(time) &&
+      (value as { [Symbol.toPrimitive]?: unknown })[Symbol.toPrimitive] ===
+        Date.prototype[Symbol.toPrimitive] &&
+      value.valueOf === Date.prototype.valueOf &&
+      (value as { toISOString?: unknown }).toISOString === Date.prototype.toISOString
+    );
+  });
+  return ok === true;
 }
 
 function tryInvokeToJson(
   value: object,
+  toJson: (key: string) => unknown,
   depth: number,
   state: CloneState,
   toJsonCtx: ToJsonContext,
@@ -459,7 +449,7 @@ function tryInvokeToJson(
   try {
     let resolved: unknown;
     try {
-      resolved = (value as { toJSON: (key: string) => unknown }).toJSON(key);
+      resolved = toJson.call(value, key);
     } catch (err) {
       if (err === TO_JSON_LIMIT_EXCEEDED) throw err;
       return NO_TO_JSON_RESULT;
@@ -825,6 +815,7 @@ function cloneNonPlainObject(
   depth: number,
   state: CloneState,
   toJsonCtx: ToJsonContext,
+  dateUsesNativeToJson: boolean,
 ): unknown {
   let cloned: object | undefined;
   if (value instanceof RegExp) {
@@ -844,10 +835,12 @@ function cloneNonPlainObject(
     if (cloned !== undefined) {
       recordClone(state, value, cloned);
       const skipIndexLength = value instanceof String ? value.length : undefined;
-      // Extra own properties on plain finite Dates and boxed primitives without a
-      // custom `toJSON` are never visited by `JSON.stringify`, so clone them in
-      // hidden state to avoid polluting visible reuse or `state.cyclic`.
-      const extraPropState = hasCallableToJson(value) ? state : hiddenContentState(state);
+      // Boxed primitives (Number/String/Boolean) never serialize extra own properties
+      // in JSON.stringify; plain finite Dates with unmodified Date.prototype.toJSON
+      // serialize as ISO strings (hidden extras), while Dates with disabled/bypassed
+      // toJSON serialize their own properties visibly.
+      const extraPropsHidden = value instanceof Date ? dateUsesNativeToJson : true;
+      const extraPropState = extraPropsHidden ? hiddenContentState(state) : state;
       copyOwnEnumerableProperties(value, cloned, depth, extraPropState, toJsonCtx, skipIndexLength);
     }
   }
@@ -880,9 +873,25 @@ function cloneSchemaValue(
   const isPlain = proto === null || proto === Object.prototype;
 
   // Before the cycle check: `toJSON(key)` may answer differently for this occurrence's key.
-  if (!skipToJson && hasCallableToJson(value)) {
-    const materialized = tryInvokeToJson(value, depth, state, toJsonCtx, key);
-    if (materialized !== NO_TO_JSON_RESULT) return materialized;
+  // Inspect `.toJSON` at most once (and never when `skipToJson` is true).
+  let dateUsesNativeToJson = false;
+  if (!skipToJson) {
+    const toJson = (value as { toJSON?: unknown }).toJSON;
+    if (typeof toJson === 'function') {
+      if (value instanceof Date && toJson === Date.prototype.toJSON && isPlainFiniteDate(value)) {
+        dateUsesNativeToJson = true;
+      } else {
+        const materialized = tryInvokeToJson(
+          value,
+          toJson as (key: string) => unknown,
+          depth,
+          state,
+          toJsonCtx,
+          key,
+        );
+        if (materialized !== NO_TO_JSON_RESULT) return materialized;
+      }
+    }
   }
 
   if (state.active.has(value)) {
@@ -909,7 +918,7 @@ function cloneSchemaValue(
   try {
     if (isArray) return cloneArray(value, depth, state, toJsonCtx);
     if (isPlain) return clonePlainObjectProperties(value, depth, state, toJsonCtx);
-    return cloneNonPlainObject(value, depth, state, toJsonCtx);
+    return cloneNonPlainObject(value, depth, state, toJsonCtx, dateUsesNativeToJson);
   } catch (err) {
     state.clones.delete(value);
     state.cloneSeqs?.delete(value);

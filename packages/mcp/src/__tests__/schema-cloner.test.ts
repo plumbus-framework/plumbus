@@ -1177,5 +1177,72 @@ describe('schema cloner: Round 6 isolation, cycles, toJSON nesting, and built-in
       cloneToolDefinition(makeDefinition({ o: new R15Holder() })),
     ) as { o: { b: unknown } };
     expect(clonedR15Holder.o.b).toBe('ok');
+
+    // (i) R16 regressions:
+    // - Date with disabled `toJSON: null` keeps own properties visible (distinct key-aware toJSON calls)
+    const keyEcho = {
+      toJSON(k: string) {
+        return k;
+      },
+    };
+    const disabledToJsonDate = Object.assign(new Date(0), {
+      toJSON: null,
+      a: keyEcho,
+      b: keyEcho,
+    });
+    const clonedDisabledDate = fieldDefault(
+      cloneToolDefinition(makeDefinition(disabledToJsonDate)),
+    ) as { toJSON: null; a: string; b: string };
+    expect(JSON.stringify(clonedDisabledDate)).toBe('{"toJSON":null,"a":"a","b":"b"}');
+
+    // - Boxed Number with one-shot throwing `toJSON` getter is only read once, and boxed Number
+    //   returned from another `toJSON` with throwing `toJSON` getter is never inspected
+    let boxedGetterReads = 0;
+    const oneShotBoxed = new Number(7);
+    Object.defineProperty(oneShotBoxed, 'toJSON', {
+      configurable: true,
+      enumerable: false,
+      get() {
+        boxedGetterReads += 1;
+        if (boxedGetterReads > 1) throw new Error('read twice');
+        return undefined;
+      },
+    });
+    const clonedOneShotBoxed = fieldDefault(
+      cloneToolDefinition(makeDefinition({ n: oneShotBoxed })),
+    ) as { n: number };
+    expect(boxedGetterReads).toBe(1);
+    expect(JSON.stringify(clonedOneShotBoxed)).toBe('{"n":7}');
+
+    const throwingBoxed = new Number(3);
+    Object.defineProperty(throwingBoxed, 'toJSON', {
+      configurable: true,
+      enumerable: false,
+      get() {
+        throw new Error('should not inspect');
+      },
+    });
+    const wrappedThrowingBoxed = {
+      toJSON() {
+        return throwingBoxed;
+      },
+    };
+    const clonedWrappedBoxed = fieldDefault(
+      cloneToolDefinition(makeDefinition({ n: wrappedThrowingBoxed })),
+    ) as { n: number };
+    expect(JSON.stringify(clonedWrappedBoxed)).toBe('{"n":3}');
+
+    // - Boxed primitive with self-returning toJSON and cyclic extras never pollutes visible siblings
+    const selfBoxed = Object.assign(new Number(1), {
+      a: r15Shared,
+      toJSON() {
+        return this;
+      },
+    }) as number & { a: unknown; self?: unknown };
+    selfBoxed.self = selfBoxed;
+    const clonedSelfBoxed = fieldDefault(
+      cloneToolDefinition(makeDefinition({ d: selfBoxed, b: r15Shared })),
+    ) as { b: unknown };
+    expect(clonedSelfBoxed.b).toBe('ok');
   });
 });
