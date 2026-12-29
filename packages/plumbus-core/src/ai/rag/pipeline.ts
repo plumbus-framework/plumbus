@@ -3,7 +3,7 @@
 
 import type { AIDocument } from '../../types/context.js';
 import type { AIProviderAdapter } from '../provider.js';
-import { chunkDocument, type ChunkConfig, type DocumentChunk } from './chunking.js';
+import { type ChunkConfig, chunkDocument, type DocumentChunk } from './chunking.js';
 
 // ── Ingestion Input ──
 export interface IngestDocumentInput {
@@ -386,10 +386,6 @@ export function createInMemoryVectorStore(): VectorStore {
           if (qLen > overlap) {
             for (let d = overlap; d < qLen; d++) {
               dot += (qVec[d] as number) * 0;
-            }
-          } else {
-            for (let d = overlap; d < cVec.length; d++) {
-              dot += (cVec[d] as number) * 0;
             }
           }
           if (Number.isNaN(dot)) {

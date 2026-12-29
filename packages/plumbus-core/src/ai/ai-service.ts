@@ -564,7 +564,9 @@ export function createAIService(config: AIServiceConfig): AIService {
     const responseSchema = getStrictResponseSchema(params.prompt, promptDef);
 
     const basePrompt = buildBasePrompt(promptInfo, inputForAI);
-    const explainabilityInput = explainability ? snapshotValue(inputForAI) : undefined;
+    const explainabilityInput = explainability
+      ? snapshotValue(inputForAI, undefined, 0, inputView)
+      : undefined;
     const useMultiTurn = Boolean(params.messages && params.messages.length > 0);
     const mergedSystem = useMultiTurn
       ? [promptInfo.system, basePrompt].filter((s) => s && String(s).trim().length > 0).join('\n\n')
@@ -875,7 +877,9 @@ export function createAIService(config: AIServiceConfig): AIService {
       secure(input) {
         const inputView = explainability ? createReadOnceView(input) : input;
         const checked = applyPromptSecurity(inputView);
-        securedInput = explainability ? snapshotValue(checked.inputForAI) : checked.inputForAI;
+        securedInput = explainability
+          ? snapshotValue(checked.inputForAI, undefined, 0, inputView)
+          : checked.inputForAI;
         warnings = checked.securityResult?.warnings.map((warning) => warning.message);
         return checked.inputForAI;
       },
@@ -1019,7 +1023,7 @@ export function createAIService(config: AIServiceConfig): AIService {
       const basePrompt = buildBasePrompt(promptInfo, inputForAI);
       const streamExplainabilityInput =
         explainability && streamTextMode && streamSecurityWarnings?.length
-          ? snapshotValue(inputForAI)
+          ? snapshotValue(inputForAI, undefined, 0, inputView)
           : undefined;
 
       // The text-mode brevity hint is the right default for Q&A-style prompts

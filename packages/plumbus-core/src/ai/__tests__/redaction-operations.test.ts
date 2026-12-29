@@ -508,4 +508,268 @@ describe('single-read explainability and prompt consistency', () => {
     expect(stream).toHaveBeenCalledTimes(1);
     expect(capturedPrompt).toContain('"tag":"v1"');
   });
+
+  it('preserves serialization for class instances with private fields, Temporal.Instant, boxed primitives, and JSON.rawJSON', async () => {
+    class Money {
+      #amount: number;
+      constructor(amount: number) {
+        this.#amount = amount;
+      }
+      toJSON() {
+        return { amount: this.#amount, currency: 'USD' };
+      }
+    }
+
+    const temporalGlobal = (
+      globalThis as unknown as {
+        Temporal?: { Instant?: { from(iso: string): unknown } };
+      }
+    ).Temporal;
+    const jsonWithRaw = JSON as typeof JSON & { rawJSON?: (raw: string) => unknown };
+
+    const makeInput = () => {
+      const base: Record<string, unknown> = {
+        money: new Money(42),
+        boxedStr: new String('hi'),
+        boxedNum: new Number(3),
+        boxedBool: new Boolean(false),
+        plainToJson: {
+          count: 0,
+          label: 'ok',
+          toJSON() {
+            this.count += 1;
+            return { label: this.label, count: this.count };
+          },
+        },
+      };
+      if (temporalGlobal?.Instant) {
+        base.instant = temporalGlobal.Instant.from('2025-01-01T00:00:00Z');
+      }
+      if (typeof jsonWithRaw.rawJSON === 'function') {
+        base.raw = jsonWithRaw.rawJSON('12345');
+      }
+      return base;
+    };
+
+    const runWith = async (withExplainability: boolean) => {
+      let capturedPrompt = '';
+      const complete = vi.fn(async (req: { prompt: string }) => {
+        capturedPrompt = req.prompt;
+        return {
+          content: '{"ok":true}',
+          model: 'local',
+          usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+        };
+      });
+      const provider = { name: 'local', complete } as unknown as AIProviderAdapter;
+      const tracker = withExplainability ? createExplainabilityTracker() : undefined;
+      const service = createAIService(singleProviderConfig(provider, { explainability: tracker }));
+      await service.generate({ prompt: 'inspect', input: makeInput() });
+      return { capturedPrompt, record: tracker?.getRecords()[0] };
+    };
+
+    const withoutExp = await runWith(false);
+    const withExp = await runWith(true);
+
+    expect(withExp.capturedPrompt).toBe(withoutExp.capturedPrompt);
+    expect(withExp.capturedPrompt).toContain('"money":{"amount":42,"currency":"USD"}');
+    expect(withExp.capturedPrompt).toContain('"boxedStr":"hi"');
+    expect(withExp.capturedPrompt).toContain('"boxedNum":3');
+    expect(withExp.capturedPrompt).toContain('"boxedBool":false');
+    expect(withExp.capturedPrompt).toContain('"plainToJson":{"label":"ok","count":1}');
+    if (temporalGlobal?.Instant) {
+      expect(withExp.capturedPrompt).toContain('"instant":"2025-01-01T00:00:00Z"');
+    }
+    if (typeof jsonWithRaw.rawJSON === 'function') {
+      expect(withExp.capturedPrompt).toContain('"raw":12345');
+    }
+    expect(withExp.record).toBeDefined();
+    expect(JSON.stringify(withExp.record?.input)).not.toContain('[uncloneable]');
+  });
+
+  it.each([
+    false,
+    true,
+  ])('handles memoizing and stateful plain-object getters identically with explainability on vs off (security=%s)', async (withSecurity) => {
+    const securityConfig = withSecurity
+      ? {
+          mode: 'redact' as const,
+          entities: [
+            {
+              name: 'User',
+              fields: {
+                ssn: {
+                  type: 'string' as const,
+                  options: { classification: 'highly_sensitive' as const },
+                },
+              },
+            },
+          ],
+        }
+      : undefined;
+
+    const runCase = async (
+      buildInput: () => Record<string, unknown>,
+      withExplainability: boolean,
+    ) => {
+      let capturedPrompt = '';
+      const complete = vi.fn(async (req: { prompt: string }) => {
+        capturedPrompt = req.prompt;
+        return {
+          content: '{"ok":true}',
+          model: 'local',
+          usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+        };
+      });
+      const provider = { name: 'local', complete } as unknown as AIProviderAdapter;
+      const tracker = withExplainability ? createExplainabilityTracker() : undefined;
+      const service = createAIService(
+        singleProviderConfig(provider, {
+          explainability: tracker,
+          security: securityConfig,
+        }),
+      );
+      const input = buildInput();
+      await service.generate({ prompt: 'inspect', input });
+      return { capturedPrompt, record: tracker?.getRecords()[0], input };
+    };
+
+    // Key order 1: getter before backing field
+    const buildGetterFirst = () => ({
+      meta: {
+        get full() {
+          (this as { _c?: string })._c ??= 'v';
+          return (this as { _c?: string })._c;
+        },
+        _c: undefined as string | undefined,
+      },
+    });
+    const gfOff = await runCase(buildGetterFirst, false);
+    const gfOn = await runCase(buildGetterFirst, true);
+    expect(gfOn.capturedPrompt).toBe(gfOff.capturedPrompt);
+    expect(gfOn.record?.input.meta).toEqual({ full: 'v', _c: 'v' });
+
+    // Key order 2: backing field before getter
+    const buildBackingFirst = () => ({
+      meta: {
+        _c: undefined as string | undefined,
+        get full() {
+          (this as { _c?: string })._c ??= 'v';
+          return (this as { _c?: string })._c;
+        },
+      },
+    });
+    const bfOff = await runCase(buildBackingFirst, false);
+    const bfOn = await runCase(buildBackingFirst, true);
+    expect(bfOn.capturedPrompt).toBe(bfOff.capturedPrompt);
+    expect(bfOn.record?.input.meta).toEqual({ _c: 'v', full: 'v' });
+
+    // Counter-incrementing getter
+    const buildCounter = () => ({
+      meta: {
+        reads: 0,
+        get v() {
+          this.reads += 1;
+          return 'x';
+        },
+      },
+    });
+    const cntOff = await runCase(buildCounter, false);
+    const cntOn = await runCase(buildCounter, true);
+    expect(cntOn.capturedPrompt).toBe(cntOff.capturedPrompt);
+    expect((cntOn.input.meta as { reads: number }).reads).toBe(1);
+    expect(cntOn.record?.input.meta).toEqual({ reads: 1, v: 'x' });
+
+    // Self-defining non-configurable property + deleting a temp property inside getter
+    const buildDefineAndDelete = () => ({
+      meta: {
+        temp: 'ephemeral' as string | undefined,
+        get computed() {
+          delete this.temp;
+          Object.defineProperty(this, 'computed', {
+            value: 'memoized',
+            enumerable: true,
+            configurable: false,
+          });
+          return 'memoized';
+        },
+      },
+    });
+    const ddOff = await runCase(buildDefineAndDelete, false);
+    const ddOn = await runCase(buildDefineAndDelete, true);
+    expect(ddOn.capturedPrompt).toBe(ddOff.capturedPrompt);
+    expect(ddOn.record?.input.meta).toEqual({ computed: 'memoized' });
+    expect('temp' in (ddOn.input.meta as Record<string, unknown>)).toBe(false);
+  });
+
+  it.each([
+    false,
+    true,
+  ])('invokes a shared nested object getter once across direct properties, Map, and Set (security=%s)', async (withSecurity) => {
+    let capturedPrompt = '';
+    const complete = vi.fn(async (req: { prompt: string }) => {
+      capturedPrompt = req.prompt;
+      return {
+        content: '{"ok":true}',
+        model: 'local',
+        usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+      };
+    });
+    const provider = { name: 'local', complete } as unknown as AIProviderAdapter;
+    const tracker = createExplainabilityTracker();
+    const service = createAIService(
+      singleProviderConfig(provider, {
+        explainability: tracker,
+        ...(withSecurity
+          ? {
+              security: {
+                mode: 'redact' as const,
+                entities: [
+                  {
+                    name: 'User',
+                    fields: {
+                      ssn: {
+                        type: 'string' as const,
+                        options: { classification: 'highly_sensitive' as const },
+                      },
+                    },
+                  },
+                ],
+              },
+            }
+          : {}),
+      }),
+    );
+
+    let reads = 0;
+    const shared = {
+      get tag() {
+        reads += 1;
+        return reads === 1 ? 'v1' : 'v2';
+      },
+    };
+    const input = {
+      ssn: '123-45-6789',
+      map: new Map([['k', shared]]),
+      set: new Set([shared]),
+      direct: shared,
+    };
+
+    await service.generate({ prompt: 'inspect', input });
+
+    expect(reads).toBe(1);
+    expect(capturedPrompt).toContain('"tag":"v1"');
+    expect(capturedPrompt).not.toContain('"tag":"v2"');
+
+    const recorded = tracker.getRecords()[0];
+    expect(recorded?.input.ssn).toBe(withSecurity ? '[REDACTED]' : '123-45-6789');
+    const recordedDirect = recorded?.input.direct as { tag: string };
+    const recordedMap = recorded?.input.map as Map<string, { tag: string }>;
+    const recordedSet = recorded?.input.set as Set<{ tag: string }>;
+    expect(recordedDirect.tag).toBe('v1');
+    expect(recordedMap.get('k')?.tag).toBe('v1');
+    expect([...recordedSet][0]?.tag).toBe('v1');
+    expect(recordedMap.get('k')).toBe(recordedDirect);
+    expect([...recordedSet][0]).toBe(recordedDirect);
+  });
 });
