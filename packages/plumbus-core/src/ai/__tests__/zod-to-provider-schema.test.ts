@@ -1770,8 +1770,10 @@ describe('zodToProviderJsonSchema', () => {
       if (retCyclic) retCyclic.count = 42;
       expect(cyclicDef.count).toBe(1);
 
-      // 16. Intervening non-object union/tuple slot replaced with a late object that detaches a later member (Astra R17 #1)
+      // 16. Intervening non-object union/tuple slot replaced with a late object that detaches a later member (Astra R17 #1 & R18 test fix)
       for (const kind of ['union', 'tuple'] as const) {
+        const stableA = z.string();
+        const stableC = z.string();
         let onIntervening = false;
         let detachedLateRuns = 0;
         const members: z.ZodTypeAny[] = [];
@@ -1783,7 +1785,7 @@ describe('zodToProviderJsonSchema', () => {
                 return { mid: z.number() };
               });
             }
-            return { a: z.string() };
+            return { a: stableA };
           }),
         );
         members.push(z.string());
@@ -1793,7 +1795,7 @@ describe('zodToProviderJsonSchema', () => {
               detachedLateRuns += 1;
               throw new Error('detached member getter must not run');
             }
-            return { c: z.string() };
+            return { c: stableC };
           }),
         );
         const colSchema =
@@ -1816,6 +1818,96 @@ describe('zodToProviderJsonSchema', () => {
         ).v;
         const entries = kind === 'union' ? prop?.anyOf : (prop?.prefixItems ?? prop?.items);
         expect(entries?.[2]?.type).toBe('boolean');
+      }
+
+      // 16b. Trailing union/tuple slot replaced with a late object that detaches an outer sibling (Astra R18 #1 & Opus R18 #1)
+      for (const kind of ['union', 'tuple'] as const) {
+        const stableA = z.string();
+        const stableC = z.string();
+        let onTrailing = false;
+        let detachedOuterRuns = 0;
+        const members: z.ZodTypeAny[] = [];
+        const outerShape: Record<string, z.ZodTypeAny> = {};
+        members.push(
+          z.late.object(() => {
+            if (onTrailing) {
+              members[1] = z.late.object(() => {
+                outerShape.later = z.boolean();
+                return { mid: z.number() };
+              });
+            }
+            return { a: stableA };
+          }),
+        );
+        members.push(z.string());
+        outerShape.v =
+          kind === 'union'
+            ? z.union(members as [z.ZodTypeAny, z.ZodTypeAny])
+            : z.tuple(members as [z.ZodTypeAny, ...z.ZodTypeAny[]]);
+        outerShape.later = z.late.object(() => {
+          if (onTrailing) {
+            detachedOuterRuns += 1;
+            throw new Error('detached outer getter must not run');
+          }
+          return { c: stableC };
+        });
+        const outerColSchema = z.object(outerShape);
+        zodToProviderJsonSchema(outerColSchema, { keepConstraints });
+        onTrailing = true;
+        const outerColRes = zodToProviderJsonSchema(outerColSchema, { keepConstraints });
+        expect(detachedOuterRuns).toBe(0);
+        expect(
+          (outerColRes.schema.properties as Record<string, { type?: string }>).later?.type,
+        ).toBe('boolean');
+      }
+
+      // 16c. Previously visited union/tuple member is preserved when a later member replaces slot 0 (Astra R18 #2)
+      for (const kind of ['union', 'tuple'] as const) {
+        for (const phase of ['cold', 'warm'] as const) {
+          const stableX = z.string();
+          let replaceSlot0 = phase === 'cold';
+          const members: z.ZodTypeAny[] = [z.string()];
+          members.push(
+            z.late.object(() => {
+              if (replaceSlot0) members[0] = z.boolean();
+              return { x: stableX };
+            }),
+          );
+          const colSchema =
+            kind === 'union'
+              ? z.object({ v: z.union(members as [z.ZodTypeAny, z.ZodTypeAny]) })
+              : z.object({ v: z.tuple(members as [z.ZodTypeAny, ...z.ZodTypeAny[]]) });
+          if (phase === 'warm') {
+            zodToProviderJsonSchema(colSchema, { keepConstraints });
+            replaceSlot0 = true;
+          }
+          const res1 = zodToProviderJsonSchema(colSchema, { keepConstraints });
+          const prop1 = (
+            res1.schema.properties as Record<
+              string,
+              {
+                anyOf?: { type?: string }[];
+                items?: { type?: string }[];
+                prefixItems?: { type?: string }[];
+              }
+            >
+          ).v;
+          const entries1 = kind === 'union' ? prop1?.anyOf : (prop1?.prefixItems ?? prop1?.items);
+          expect(entries1?.[0]?.type).toBe('string');
+          const res2 = zodToProviderJsonSchema(colSchema, { keepConstraints });
+          const prop2 = (
+            res2.schema.properties as Record<
+              string,
+              {
+                anyOf?: { type?: string }[];
+                items?: { type?: string }[];
+                prefixItems?: { type?: string }[];
+              }
+            >
+          ).v;
+          const entries2 = kind === 'union' ? prop2?.anyOf : (prop2?.prefixItems ?? prop2?.items);
+          expect(entries2?.[0]?.type).toBe('boolean');
+        }
       }
 
       // 17. Completed empty object retains empty snapshot when a later sibling adds a field (Astra R17 #2)
