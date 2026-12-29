@@ -1657,9 +1657,180 @@ describe('usage and purchases', () => {
       (mutableCtx2 as any).auth = { ...mutableCtx2.auth, userId: 'user-2' };
       expect(await env.payments.billing.hasFeature(mutableCtx2, 'ai')).toBe(false);
     });
+
+    it('reads and caches from one data source when ctx.data is swapped mid-read', async () => {
+      const env = billingEnv();
+      await subscribed(env, 'starter'); // data source A grants 'projects', not 'ai'
+      const dataA = env.data;
+      const [customer] = await dataA.PaymentBillingCustomer.findMany({});
+      const findInB = vi.fn(async () => [
+        { id: 'ent-b', tenantId: 'tenant-a', billingCustomerId: customer.id, feature: 'ai' },
+      ]);
+      const dataB = {
+        ...dataA,
+        PaymentBillingCustomer: { findMany: async () => [customer] },
+        PaymentEntitlement: { findMany: findInB },
+      };
+
+      // Swap while the customer is being resolved.
+      const ctx = withAuth(env.ctx, { ...env.ctx.auth }) as any;
+      const findCustomers = dataA.PaymentBillingCustomer.findMany.bind(
+        dataA.PaymentBillingCustomer,
+      );
+      const customerSpy = vi
+        .spyOn(dataA.PaymentBillingCustomer, 'findMany')
+        .mockImplementationOnce(async (q: any, opts: any) => {
+          const rows = await findCustomers(q, opts);
+          ctx.data = dataB;
+          return rows;
+        });
+      expect(await env.payments.billing.features(ctx)).toEqual(['projects']);
+      expect(ctx.data).toBe(dataB);
+      expect(findInB).not.toHaveBeenCalled();
+
+      // A's entry is A's, and is still served from memory.
+      ctx.data = dataA;
+      expect(await env.payments.billing.features(ctx)).toEqual(['projects']);
+      expect(customerSpy).toHaveBeenCalledTimes(1);
+      // B gets its own load.
+      ctx.data = dataB;
+      expect(await env.payments.billing.features(ctx)).toEqual(['ai']);
+
+      // Swap while the livemode is being resolved, before any repository lookup.
+      const early = withAuth(env.ctx, { ...env.ctx.auth }) as any;
+      findInB.mockClear();
+      const resolveLivemode = env.fake.resolveLivemode.bind(env.fake);
+      vi.spyOn(env.fake, 'resolveLivemode').mockImplementationOnce(async () => {
+        early.data = dataB;
+        return resolveLivemode();
+      });
+      expect(await env.payments.billing.features(early)).toEqual(['projects']);
+      expect(findInB).not.toHaveBeenCalled();
+      expect(await env.payments.billing.features(early)).toEqual(['ai']);
+    });
+
+    /** A tenant without 'ai', and a transaction view of its data with an uncommitted 'ai' grant. */
+    async function uncommittedGrant() {
+      const env = billingEnv();
+      await subscribed(env, 'starter');
+      const uncommitted: any[] = [];
+      const base = env.data.PaymentEntitlement;
+      const findMany = vi.fn(async (q: any, opts: any) => [
+        ...(await base.findMany(q, opts)),
+        ...uncommitted,
+      ]);
+      const create = async (row: any) => {
+        uncommitted.push(row);
+        return row;
+      };
+      const data = {
+        ...env.data,
+        PaymentEntitlement: { findMany, create, delete: async () => {} },
+      };
+      return { env, uncommitted, findMany, data };
+    }
+
+    it('never memoizes inside a transaction without rollback callbacks (core 0.8.3-0.8.7)', async () => {
+      const { env, uncommitted, findMany, data } = await uncommittedGrant();
+      const [customer] = await env.data.PaymentBillingCustomer.findMany({});
+      const deferred: Array<() => Promise<void>> = [];
+      // The handler context core 0.8.3-0.8.7 builds: a scope and post-commit queue, no rollback.
+      const scope = { data, events: env.ctx.events, deferred };
+      const txCtx = {
+        ...withAuth(env.ctx, { ...env.ctx.auth }),
+        data,
+        __runtime: {
+          ...env.ctx.__runtime,
+          transactionScope: scope,
+          deferredPostCommit: deferred,
+        },
+      } as any;
+      expect(await env.payments.billing.hasFeature(txCtx, 'ai')).toBe(false);
+
+      const [ledger] = await env.data.PaymentProviderEvent.findMany({});
+      const systemAuth = {
+        userId: 'payments-webhook',
+        tenantId: 'tenant-a',
+        roles: ['system'],
+        scopes: [],
+        provider: 'test',
+      };
+      await env.run(
+        'applyProviderState',
+        {
+          ledgerId: ledger.id,
+          observedAt: new Date().toISOString(),
+          changes: [
+            {
+              kind: 'entitlements',
+              customerId: customer.providerCustomerId,
+              features: ['projects', 'ai'],
+            },
+          ],
+        },
+        { ...txCtx, auth: systemAuth },
+      );
+      expect(uncommitted.map((row) => row.feature)).toEqual(['ai']);
+      // Invalidation after commit is still registered.
+      expect(deferred.length).toBeGreaterThan(0);
+
+      // Read-after-write works, and each check reads the database.
+      findMany.mockClear();
+      expect(await env.payments.billing.hasFeature(txCtx, 'ai')).toBe(true);
+      expect(await env.payments.billing.hasFeature(txCtx, 'ai')).toBe(true);
+      expect(findMany).toHaveBeenCalledTimes(2);
+
+      // Roll back: old core runs no callback, yet no context remembers the grant.
+      uncommitted.length = 0;
+      expect(await env.payments.billing.hasFeature(txCtx, 'ai')).toBe(false);
+      expect(await env.payments.billing.hasFeature(env.ctx, 'ai')).toBe(false);
+    });
+
+    it('memoizes inside a transaction that provides rollback callbacks (core 0.8.8+)', async () => {
+      const { env, findMany, data } = await uncommittedGrant();
+      const deferred: Array<() => Promise<void>> = [];
+      const rollback: Array<() => Promise<void>> = [];
+      const txCtx = {
+        ...withAuth(env.ctx, { ...env.ctx.auth }),
+        data,
+        __runtime: {
+          ...env.ctx.__runtime,
+          transactionScope: { data, events: env.ctx.events, deferred, rollback },
+          deferredPostCommit: deferred,
+          deferredRollback: rollback,
+        },
+      } as any;
+      expect(await env.payments.billing.hasFeature(txCtx, 'projects')).toBe(true);
+      expect(await env.payments.billing.hasFeature(txCtx, 'ai')).toBe(false);
+      expect(findMany).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe('getPlanSubscription parallelization', () => {
+    it('surfaces the subscription error without unhandled rejections when both entities are missing', async () => {
+      const env = billingEnv();
+      await subscribed(env, 'team', 1);
+      const { PaymentSubscription: _s, PaymentEntitlement: _e, ...data } = env.data;
+      const ctx = { ...withAuth(env.ctx, { ...env.ctx.auth }), data } as any;
+
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => {
+        unhandled.push(reason);
+      };
+      process.on('unhandledRejection', onUnhandled);
+      try {
+        const result = await env.tryRun('getPlanSubscription', {}, ctx);
+        await new Promise((r) => setTimeout(r, 25));
+        expect(result.success).toBe(false);
+        if (!result.success) {
+          expect(result.error.message).toContain('Entity "PaymentSubscription" is not registered');
+        }
+        expect(unhandled).toEqual([]);
+      } finally {
+        process.off('unhandledRejection', onUnhandled);
+      }
+    });
+
     it('fetches subscription and entitlements concurrently and returns exact shape', async () => {
       const env = billingEnv();
       await subscribed(env, 'team', 2);

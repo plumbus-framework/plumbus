@@ -273,12 +273,15 @@ export function createBillingCapabilities(runtime: PaymentsRuntime) {
       const owner = await resolveBillingOwner(ctx, runtime);
       const customer = await findBillingCustomer(ctx, runtime, owner);
       if (!customer) return { subscription: null, invoices: [], features: [] };
+      // Async wrappers turn a synchronous throw (an unregistered entity) into a
+      // settled rejection, so neither branch can leave the other one unhandled.
       const [subscriptionResult, entitlementsResult] = await Promise.allSettled([
-        currentPlanSubscription(ctx, customer),
-        listAllEntitlements(entitlements(ctx), {
-          tenantId: owner.tenantId,
-          billingCustomerId: customer.id,
-        }),
+        (async () => currentPlanSubscription(ctx, customer))(),
+        (async () =>
+          listAllEntitlements(entitlements(ctx), {
+            tenantId: owner.tenantId,
+            billingCustomerId: customer.id,
+          }))(),
       ]);
       if (subscriptionResult.status === 'rejected') {
         throw subscriptionResult.reason;

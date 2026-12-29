@@ -26,6 +26,7 @@ import {
 import {
   type BillingOwner,
   type CachedEntitlementSet,
+  canMemoizeEntitlements,
   ENTITLEMENT_CACHE_TTL_MS,
   type EntitlementCacheEntry,
   entitlementCacheState,
@@ -353,16 +354,65 @@ function captureEntitlementIdentity(
   };
 }
 
+/** Read the entitlement set of `identity` through `ctx.data`, without the cache. */
+async function readEntitlements(
+  ctx: ExecutionContext,
+  identity: EntitlementIdentitySnapshot,
+  providerId: string,
+  livemode: boolean,
+): Promise<CachedEntitlementSet> {
+  let owner: BillingOwner;
+  if ('merchantOwner' in identity) {
+    const merchant = await findOne(merchantAccounts(ctx), {
+      tenantId: identity.merchantOwner.tenantId,
+      ownerType: identity.merchantOwner.ownerType,
+      ownerId: identity.merchantOwner.ownerId,
+      provider: providerId,
+      livemode,
+    });
+    if (!merchant) {
+      throw ctx.errors.notFound('No payment account is connected yet', {
+        reason: 'payments_no_merchant_account',
+      });
+    }
+    owner = {
+      tenantId: identity.merchantOwner.tenantId,
+      ownerType: 'seller',
+      ownerId: merchant.id,
+    };
+  } else {
+    owner = identity.owner;
+  }
+  const customer = await findOne(billingCustomers(ctx), {
+    tenantId: owner.tenantId,
+    ownerType: owner.ownerType,
+    ownerId: owner.ownerId,
+    provider: providerId,
+    livemode,
+  });
+  if (!customer) return EMPTY_ENTITLEMENTS;
+  const rows = await listAllEntitlements(entitlements(ctx), {
+    tenantId: customer.tenantId,
+    billingCustomerId: customer.id,
+  });
+  const sorted = rows.map((row) => row.feature).sort();
+  return { features: new Set(sorted), sorted };
+}
+
 /**
  * Load and memoize all entitlements for the caller (or explicit owner) within `ctx`.
  *
  * Scoped strictly to `(runtime, ctx, ctx.data, provider, livemode, tenantId, owner)`
  * using a single immutable identity snapshot captured before `resolveLivemode()`,
- * so distinct requests, tenants, users, and owners never share entries.
+ * so distinct requests, tenants, users, and owners never share entries. `ctx.data`
+ * is pinned at the same point: every lookup of one load reads the data source the
+ * entry is stored under, even if `ctx.data` is replaced while the load is running.
  *
  * Entries expire after a short TTL (`ENTITLEMENT_CACHE_TTL_MS`, 5 seconds) to bound
  * staleness on long-lived contexts and across processes, and are invalidated
  * immediately plus on transaction commit/rollback by `applyEntitlements()`.
+ * Inside a transaction that cannot report a rollback (core 0.8.3-0.8.7) the cache is
+ * bypassed: every call reads the database.
  * Reads paginate through `listAllEntitlements()` in 100-row pages. Errors are never cached.
  */
 export async function loadEntitlementsForContext(
@@ -370,13 +420,17 @@ export async function loadEntitlementsForContext(
   runtime: PaymentsRuntime,
   explicit?: Omit<BillingOwner, 'tenantId'>,
 ): Promise<CachedEntitlementSet> {
+  // Everything the load depends on is captured before the first await.
   const identity = captureEntitlementIdentity(ctx, runtime, explicit);
+  const dataRef = ctx.data;
+  const pinned: ExecutionContext = { ...ctx, data: dataRef };
+  const memoize = canMemoizeEntitlements(ctx);
   const livemode = await runtime.provider.resolveLivemode();
   const providerId = runtime.provider.id;
+  if (!memoize) return readEntitlements(pinned, identity, providerId, livemode);
   // Length-prefixed segments prevent delimiter collisions across arbitrary ids.
   const key = `${providerId.length}:${providerId}|${livemode ? '1' : '0'}|${identity.kind}|${identity.tenantId.length}:${identity.tenantId}|${identity.cacheOwnerType}|${identity.cacheOwnerId.length}:${identity.cacheOwnerId}`;
   const state = entitlementCacheState(runtime);
-  const dataRef = ctx.data;
   const now = ctx.time?.now().getTime() ?? Date.now();
   let ctxMap = state.byCtx.get(ctx);
   const existing = ctxMap?.get(key);
@@ -394,44 +448,7 @@ export async function loadEntitlementsForContext(
     state.byCtx.set(ctx, ctxMap);
   }
   const startVersion = state.version;
-  const promise = (async (): Promise<CachedEntitlementSet> => {
-    let owner: BillingOwner;
-    if ('merchantOwner' in identity) {
-      const merchant = await findOne(merchantAccounts(ctx), {
-        tenantId: identity.merchantOwner.tenantId,
-        ownerType: identity.merchantOwner.ownerType,
-        ownerId: identity.merchantOwner.ownerId,
-        provider: providerId,
-        livemode,
-      });
-      if (!merchant) {
-        throw ctx.errors.notFound('No payment account is connected yet', {
-          reason: 'payments_no_merchant_account',
-        });
-      }
-      owner = {
-        tenantId: identity.merchantOwner.tenantId,
-        ownerType: 'seller',
-        ownerId: merchant.id,
-      };
-    } else {
-      owner = identity.owner;
-    }
-    const customer = await findOne(billingCustomers(ctx), {
-      tenantId: owner.tenantId,
-      ownerType: owner.ownerType,
-      ownerId: owner.ownerId,
-      provider: providerId,
-      livemode,
-    });
-    if (!customer) return EMPTY_ENTITLEMENTS;
-    const rows = await listAllEntitlements(entitlements(ctx), {
-      tenantId: customer.tenantId,
-      billingCustomerId: customer.id,
-    });
-    const sorted = rows.map((row) => row.feature).sort();
-    return { features: new Set(sorted), sorted };
-  })();
+  const promise = readEntitlements(pinned, identity, providerId, livemode);
 
   const entry: EntitlementCacheEntry = {
     version: startVersion,

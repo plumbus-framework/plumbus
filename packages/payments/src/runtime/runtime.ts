@@ -91,6 +91,22 @@ function bumpEntitlementCacheVersion(runtime: PaymentsRuntime, ctx?: ExecutionCo
 }
 
 /**
+ * Whether entitlements read through `ctx` may be memoized.
+ *
+ * Inside a transaction, a read can see uncommitted rows, so a memoized set must
+ * be dropped if the transaction rolls back. Core 0.8.8 added the rollback
+ * callbacks (`deferredRollback`) that do this. Core 0.8.3-0.8.7, and custom
+ * transaction runners without a `rollback` queue, cannot report a rollback, so
+ * reads inside their transactions are not memoized.
+ */
+export function canMemoizeEntitlements(ctx: ExecutionContext): boolean {
+  const runtime = ctx.__runtime;
+  const inTransaction =
+    runtime?.transactionScope !== undefined || runtime?.deferredPostCommit !== undefined;
+  return !inTransaction || Array.isArray(runtime?.deferredRollback);
+}
+
+/**
  * Invalidate per-context memoized entitlements for `runtime`.
  *
  * Bumps the cache version immediately (for read-after-write inside the same
@@ -98,8 +114,10 @@ function bumpEntitlementCacheVersion(runtime: PaymentsRuntime, ctx?: ExecutionCo
  * registers post-commit and post-rollback invalidation via
  * `ctx.__runtime.deferredPostCommit` and `ctx.__runtime.deferredRollback` so
  * concurrent readers never retain pre-commit rows after commit or uncommitted
- * writes after rollback. Long-lived contexts and cross-process updates are
- * further bounded by `ENTITLEMENT_CACHE_TTL_MS` (5 seconds).
+ * writes after rollback. Without `deferredRollback` (core 0.8.3-0.8.7), reads in
+ * the transaction are never memoized; see `canMemoizeEntitlements()`. Long-lived
+ * contexts and cross-process updates are further bounded by
+ * `ENTITLEMENT_CACHE_TTL_MS` (5 seconds).
  */
 export function invalidateEntitlementCache(runtime: PaymentsRuntime, ctx?: ExecutionContext): void {
   bumpEntitlementCacheVersion(runtime, ctx);
