@@ -1,3 +1,4 @@
+import { types as nodeTypes } from 'node:util';
 import {
   and,
   asc,
@@ -625,10 +626,12 @@ export function createRepository<
       }
 
       let rows: unknown[];
+      const preparedExecutor = getPreparedBulkExecutor(db);
       const bulkTableMeta =
         prepared.length >= BULK_INSERT_MIN_ROWS &&
-        typeof (db as { execute?: unknown }).execute === 'function' &&
-        !hasIncompatibleBulkDbOptions(db)
+        (preparedExecutor !== null ||
+          (typeof (db as { execute?: unknown }).execute === 'function' &&
+            !hasIncompatibleBulkDbOptions(db)))
           ? getCachedBulkTableMeta(table)
           : null;
       const bulkPlan = bulkTableMeta !== null ? buildBulkInsertPlan(bulkTableMeta, prepared) : null;
@@ -638,6 +641,34 @@ export function createRepository<
           executor: PostgresJsDatabase,
           jsonPayload: string,
         ): Promise<Record<string, unknown>[]> => {
+          const chunkPrepared = getPreparedBulkExecutor(executor);
+          if (chunkPrepared !== null) {
+            // Execute through Drizzle's prepared query in array mode (`RETURNING "col", ...`
+            // with no AS aliases) so transactions, Drizzle query-cache `onMutate` invalidation,
+            // and postgres.js column/row/value transforms all match Drizzle's own `.insert()`.
+            const query = sql`INSERT INTO ${sql.raw(bulkTableMeta.tableRef)} (${sql.raw(bulkPlan.insertColsSql)}) SELECT ${sql.raw(bulkPlan.selectColsSql)} FROM jsonb_to_recordset(${jsonPayload}::jsonb) AS _bulk(${sql.raw(bulkPlan.recordsetDefSql)}) RETURNING ${sql.raw(bulkTableMeta.returningPositionalColsSql)}`;
+            const rawResult = await chunkPrepared.session
+              .prepareQuery(
+                chunkPrepared.dialect.sqlToQuery(query),
+                undefined,
+                undefined,
+                true,
+                (rawRows: unknown) => rawRows,
+                { type: 'insert', tables: [bulkTableMeta.cacheTableName] },
+              )
+              .execute();
+            if (!Array.isArray(rawResult)) {
+              throw new DataInternalError(`Failed to create "${entity.name}" records in bulk`, {
+                entity: entity.name,
+              });
+            }
+            return mapPositionalBulkReturnedRows(
+              rawResult,
+              bulkTableMeta.allColumns,
+              bulkTableMeta.driverMapFlags,
+            );
+          }
+
           const query = sql`INSERT INTO ${sql.raw(bulkTableMeta.tableRef)} (${sql.raw(bulkPlan.insertColsSql)}) SELECT ${sql.raw(bulkPlan.selectColsSql)} FROM jsonb_to_recordset(${jsonPayload}::jsonb) AS _bulk(${sql.raw(bulkPlan.recordsetDefSql)}) RETURNING ${sql.raw(bulkTableMeta.returningColsSql)}`;
           const rawResult = await executor.execute(query);
           const rawRows = Array.isArray(rawResult)
@@ -1034,10 +1065,13 @@ interface BulkColumnInfo {
 
 interface BulkTableMeta {
   tableRef: string;
+  cacheTableName: string;
   allColumns: BulkColumnInfo[];
   columnsByProp: Map<string, BulkColumnInfo>;
   driverMapColumns: BulkColumnInfo[];
+  driverMapFlags: boolean[];
   returningColsSql: string;
+  returningPositionalColsSql: string;
   hasClientDefaultFn: boolean;
 }
 
@@ -1111,13 +1145,47 @@ function hasLoneSurrogateJsonEscape(json: string): boolean {
   return false;
 }
 
+interface PreparedBulkExecutor {
+  dialect: {
+    sqlToQuery(query: SQL): { sql: string; params: unknown[] };
+  };
+  session: {
+    prepareQuery(
+      query: { sql: string; params: unknown[] },
+      fields: undefined,
+      name: undefined,
+      isResponseInArrayMode: boolean,
+      customResultMapper: (rows: unknown) => unknown,
+      queryMetadata: { type: 'insert'; tables: string[] },
+    ): { execute(): Promise<unknown> };
+  };
+}
+
+function getPreparedBulkExecutor(db: PostgresJsDatabase): PreparedBulkExecutor | null {
+  const candidate = db as {
+    dialect?: { sqlToQuery?: unknown };
+    _?: { session?: { prepareQuery?: unknown } };
+    session?: { prepareQuery?: unknown };
+  };
+  const session = candidate._?.session ?? candidate.session;
+  if (
+    typeof candidate.dialect?.sqlToQuery === 'function' &&
+    typeof session?.prepareQuery === 'function'
+  ) {
+    return {
+      dialect: candidate.dialect as PreparedBulkExecutor['dialect'],
+      session: session as PreparedBulkExecutor['session'],
+    };
+  }
+  return null;
+}
+
 function hasIncompatibleBulkDbOptions(db: PostgresJsDatabase): boolean {
-  // Raw `db.execute()` bypasses Drizzle's query-cache invalidation hooks.
+  // Raw `db.execute()` (used only when Drizzle's `session.prepareQuery` is unavailable)
+  // bypasses Drizzle's query-cache invalidation hooks and postgres.js positional decoding.
   if ((db as { $cache?: unknown }).$cache !== undefined) {
     return true;
   }
-  // Postgres.js column/row transforms (e.g. `postgres.toPascal`) rename keys on raw
-  // `db.execute()` rows, whereas Drizzle's typed `.insert()` decodes positionally.
   const transform = (
     db as {
       $client?: {
@@ -1125,25 +1193,36 @@ function hasIncompatibleBulkDbOptions(db: PostgresJsDatabase): boolean {
           transform?: {
             column?: { from?: unknown };
             row?: { from?: unknown };
+            value?: { from?: unknown };
           };
         };
       };
     }
   ).$client?.options?.transform;
-  if (typeof transform?.column?.from === 'function' || typeof transform?.row?.from === 'function') {
+  if (
+    typeof transform?.column?.from === 'function' ||
+    typeof transform?.row?.from === 'function' ||
+    typeof transform?.value?.from === 'function'
+  ) {
     return true;
   }
   return false;
 }
 
 function isPlainDateWithDefaultSerialization(val: unknown): val is Date {
-  return (
-    val instanceof Date &&
-    Object.getPrototypeOf(val) === Date.prototype &&
-    !Object.hasOwn(val, 'toJSON') &&
-    !Object.hasOwn(val, 'toISOString') &&
-    !Number.isNaN(val.getTime())
-  );
+  if (!(val instanceof Date) || Object.getPrototypeOf(val) !== Date.prototype) {
+    return false;
+  }
+  if (
+    Object.hasOwn(val, 'toJSON') ||
+    Object.hasOwn(val, 'toISOString') ||
+    Object.hasOwn(val, 'valueOf') ||
+    Object.hasOwn(val, 'getTime') ||
+    Object.hasOwn(val, Symbol.toPrimitive)
+  ) {
+    return false;
+  }
+  return Number.isFinite(Date.prototype.getTime.call(val));
 }
 
 function isValidBulkColumnValue(columnType: string | undefined, val: unknown): boolean {
@@ -1176,10 +1255,10 @@ function isValidBulkColumnValue(columnType: string | undefined, val: unknown): b
       if (t === 'string') return !hasLoneSurrogate(val as string);
       if (t === 'boolean') return true;
       if (t === 'number') return Number.isFinite(val);
-      if (val instanceof Date) return isPlainDateWithDefaultSerialization(val);
-      if (val instanceof Number || val instanceof String || val instanceof Boolean) {
-        // Boxed primitives (e.g. `new Number(NaN)` -> JSON `null`) differ between
-        // `jsonb_to_recordset` (SQL NULL) and Drizzle's standalone JSONB bind.
+      if (nodeTypes.isDate(val)) return isPlainDateWithDefaultSerialization(val);
+      if (nodeTypes.isBoxedPrimitive(val)) {
+        // Boxed primitives (including cross-realm `new Number(NaN)` -> JSON `null`) differ
+        // between `jsonb_to_recordset` (SQL NULL) and Drizzle's standalone JSONB bind.
         return false;
       }
       if (t === 'object' && val !== null) {
@@ -1233,11 +1312,14 @@ function extractBulkTableMeta(table: PgTableWithColumns<any>): BulkTableMeta | n
     const tableRef = schema
       ? `${quotePgIdent(schema)}.${quotePgIdent(tableName)}`
       : quotePgIdent(tableName);
+    const cacheTableName = schema ? `${schema}.${tableName}` : tableName;
 
     const allColumns: BulkColumnInfo[] = [];
     const columnsByProp = new Map<string, BulkColumnInfo>();
     const driverMapColumns: BulkColumnInfo[] = [];
+    const driverMapFlags: boolean[] = [];
     const returningParts: string[] = [];
+    const returningPositionalParts: string[] = [];
     let hasClientDefaultFn = false;
 
     for (let index = 0; index < entries.length; index++) {
@@ -1248,8 +1330,8 @@ function extractBulkTableMeta(table: PgTableWithColumns<any>): BulkTableMeta | n
       // build time; raw `col.name` would bypass that transform. Fall back to Drizzle.
       if (col.keyAsName) return null;
 
-      // `RETURNING col AS "prop"` emits every column property as a PostgreSQL identifier;
-      // identifiers > 63 UTF-8 bytes are silently truncated by PG, losing the property name.
+      // `AS _bulk("prop" type)` and `RETURNING col AS "prop"` emit property names as PostgreSQL
+      // identifiers; identifiers > 63 UTF-8 bytes are silently truncated by PG.
       if (Buffer.byteLength(prop, 'utf8') > PG_MAX_IDENTIFIER_BYTES) return null;
 
       if (col.defaultFn || col.onUpdateFn || col.generated || col.generatedIdentity) {
@@ -1275,26 +1357,31 @@ function extractBulkTableMeta(table: PgTableWithColumns<any>): BulkTableMeta | n
       allColumns.push(info);
       columnsByProp.set(prop, info);
 
-      if (
+      const needsDriverMap =
         typeof col.mapFromDriverValue === 'function' &&
         (!columnType ||
           !IDENTITY_DRIVER_COLUMN_TYPES.has(columnType) ||
-          Object.hasOwn(col, 'mapFromDriverValue'))
-      ) {
+          Object.hasOwn(col, 'mapFromDriverValue'));
+      driverMapFlags.push(needsDriverMap);
+      if (needsDriverMap) {
         driverMapColumns.push(info);
       }
 
       returningParts.push(
         col.name === prop ? quotedSqlName : `${quotedSqlName} AS ${quotedPropName}`,
       );
+      returningPositionalParts.push(quotedSqlName);
     }
 
     return {
       tableRef,
+      cacheTableName,
       allColumns,
       columnsByProp,
       driverMapColumns,
+      driverMapFlags,
       returningColsSql: returningParts.join(', '),
+      returningPositionalColsSql: returningPositionalParts.join(', '),
       hasClientDefaultFn,
     };
   } catch {
@@ -1410,6 +1497,40 @@ function buildBulkInsertPlan(
   }
 
   return { insertColsSql, selectColsSql, recordsetDefSql, payloads };
+}
+
+function mapPositionalBulkReturnedRows(
+  rows: unknown[],
+  allColumns: readonly BulkColumnInfo[],
+  driverMapFlags: readonly boolean[],
+): Record<string, unknown>[] {
+  const mapped: Record<string, unknown>[] = new Array(rows.length);
+  for (let i = 0; i < rows.length; i++) {
+    const rawRow = rows[i];
+    if (Array.isArray(rawRow)) {
+      const obj: Record<string, unknown> = {};
+      for (let j = 0; j < allColumns.length; j++) {
+        const info = allColumns[j] as BulkColumnInfo;
+        const raw = rawRow[j];
+        obj[info.prop] = raw != null && driverMapFlags[j] ? info.col.mapFromDriverValue(raw) : raw;
+      }
+      mapped[i] = obj;
+    } else if (rawRow && typeof rawRow === 'object') {
+      const obj = { ...(rawRow as Record<string, unknown>) };
+      for (let j = 0; j < allColumns.length; j++) {
+        if (!driverMapFlags[j]) continue;
+        const info = allColumns[j] as BulkColumnInfo;
+        const raw = obj[info.prop];
+        if (raw != null) {
+          obj[info.prop] = info.col.mapFromDriverValue(raw);
+        }
+      }
+      mapped[i] = obj;
+    } else {
+      mapped[i] = {};
+    }
+  }
+  return mapped;
 }
 
 function mapBulkReturnedRows(

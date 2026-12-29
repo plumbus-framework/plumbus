@@ -199,4 +199,104 @@ describe.skipIf(!HAS_POSTGRES)('createMany jsonb_to_recordset PostgreSQL integra
     const bulkCalls = executedSql.filter((q) => q.includes('jsonb_to_recordset'));
     expect(bulkCalls.length).toBeGreaterThan(1);
   });
+
+  it('uses jsonb_to_recordset inside db.transaction(), invalidates Drizzle caches, and preserves postgres.js transforms', async () => {
+    executedSql.length = 0;
+    const baseTime = new Date('2026-05-02T00:00:00.000Z');
+    const makeRecords = (prefix: string) =>
+      Array.from({ length: 25 }, (_, i) => ({
+        title: `${prefix}-${i}`,
+        count: i,
+        bigVal: BigInt(1000 + i),
+        active: true,
+        status: 'draft',
+        occurredAt: baseTime,
+      }));
+
+    // 1. Standard Drizzle transaction uses jsonb_to_recordset
+    await db.transaction(async (tx) => {
+      const txRepo = createRepository({
+        entity: bulkEntity,
+        table: bulkItemsTable as any,
+        db: tx as any,
+        auth: makeAuth('tenant-pg-tx'),
+      });
+      const inserted = (await txRepo.createMany(makeRecords('tx') as any)) as Record<
+        string,
+        unknown
+      >[];
+      expect(inserted).toHaveLength(25);
+      expect(inserted[0]?.title).toBe('tx-0');
+    });
+    expect(executedSql.some((q) => q.includes('jsonb_to_recordset'))).toBe(true);
+
+    // 2. postgres.js toPascal + transform.value.from (keyed by SQL column name) + Drizzle cache onMutate
+    //    work identically both top-level and inside a transaction.
+    const onMutate = async (params: { tables?: string[] }) => {
+      mutatedTables.push(...(params.tables ?? []));
+    };
+    const mutatedTables: string[] = [];
+    const transformedSql: string[] = [];
+    const transformedClient = postgres({
+      host: root,
+      username: 'plumbus',
+      database: 'postgres',
+      max: 2,
+      transform: {
+        ...postgres.toPascal,
+        value: {
+          from: (val: unknown, col: { name?: string }) =>
+            col.name === 'title' && typeof val === 'string' ? val.toUpperCase() : val,
+        },
+      },
+      debug: (_conn, query) => {
+        transformedSql.push(query);
+      },
+      onnotice: () => {},
+    });
+    try {
+      const cachedDb = drizzle(transformedClient, {
+        cache: {
+          strategy: () => 'all',
+          get: async () => undefined,
+          put: async () => {},
+          onMutate,
+        } as any,
+      });
+      const topRepo = createRepository({
+        entity: bulkEntity,
+        table: bulkItemsTable as any,
+        db: cachedDb as any,
+        auth: makeAuth('tenant-pg-xform'),
+      });
+      const topCreated = (await topRepo.createMany(makeRecords('top') as any)) as Record<
+        string,
+        unknown
+      >[];
+      expect(topCreated[0]?.title).toBe('TOP-0');
+      expect(topCreated[0]?.bigVal).toBe(1000n);
+      expect(transformedSql.some((q) => q.includes('jsonb_to_recordset'))).toBe(true);
+      expect(mutatedTables).toEqual(['bulk_test_items']);
+
+      transformedSql.length = 0;
+      await cachedDb.transaction(async (tx) => {
+        const txRepo = createRepository({
+          entity: bulkEntity,
+          table: bulkItemsTable as any,
+          db: tx as any,
+          auth: makeAuth('tenant-pg-xform-tx'),
+        });
+        const txCreated = (await txRepo.createMany(makeRecords('inner') as any)) as Record<
+          string,
+          unknown
+        >[];
+        expect(txCreated[0]?.title).toBe('INNER-0');
+        expect(txCreated[0]?.bigVal).toBe(1000n);
+      });
+      expect(transformedSql.some((q) => q.includes('jsonb_to_recordset'))).toBe(true);
+      expect(mutatedTables).toEqual(['bulk_test_items', 'bulk_test_items']);
+    } finally {
+      await transformedClient.end({ timeout: 1 });
+    }
+  });
 });

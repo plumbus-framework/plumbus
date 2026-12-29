@@ -1496,25 +1496,27 @@ describe('createRepository', () => {
       const table = generateDrizzleSchema(entity);
       const nowIso = '2026-12-29T08:40:13.000Z';
 
-      const fake = makeFakePgDb((sqlStr, params) => {
+      // Returning positional array rows (matching Drizzle's arrayMode `.values()` path)
+      const fake = makeFakePgDb((sqlStr, params, meta) => {
         if (sqlStr.includes('jsonb_to_recordset')) {
+          expect(meta.arrayMode).toBe(true);
           const parsed = JSON.parse(params[0] as string) as Record<string, unknown>[];
           // Simulate postgres.js raw driver outputs (bigint/numeric as strings, timestamps as ISO strings)
-          return parsed.map((row, idx) => ({
-            id: `00000000-0000-4000-8000-${String(idx + 1).padStart(12, '0')}`,
-            title: row.title,
-            count: row.count ?? null,
-            bigNum: row.bigNum != null ? String(row.bigNum) : null,
-            amount: row.amount ?? null,
-            ratio: row.ratio != null ? String(row.ratio) : null,
-            active: true, // DB default (column omitted from INSERT)
-            occurredAt: row.occurredAt ?? null,
-            meta: row.meta ?? null,
-            status: row.status ?? null,
-            tenantId: row.tenantId,
-            createdAt: nowIso,
-            updatedAt: nowIso,
-          }));
+          return parsed.map((row, idx) => [
+            `00000000-0000-4000-8000-${String(idx + 1).padStart(12, '0')}`,
+            row.title,
+            row.count ?? null,
+            row.bigNum != null ? String(row.bigNum) : null,
+            row.amount ?? null,
+            row.ratio != null ? String(row.ratio) : null,
+            true, // DB default (column omitted from INSERT)
+            row.occurredAt ?? null,
+            row.meta ?? null,
+            row.status ?? null,
+            row.tenantId,
+            nowIso,
+            nowIso,
+          ]);
         }
         return [];
       });
@@ -1560,10 +1562,11 @@ describe('createRepository', () => {
       // Columns omitted from all rows (id, active, createdAt, updatedAt) must NOT be in INSERT list
       expect(q?.sql).not.toContain('"active" boolean');
       expect(q?.sql).not.toContain('"createdAt" timestamp');
-      // RETURNING must alias snake_case to camelCase
-      expect(q?.sql).toContain('"big_num" AS "bigNum"');
-      expect(q?.sql).toContain('"tenant_id" AS "tenantId"');
-      expect(q?.sql).toContain('"created_at" AS "createdAt"');
+      // RETURNING uses unaliased SQL column names in positional array mode (preserving
+      // postgres.js transform.value.from column names and avoiding column/row rename issues)
+      expect(q?.sql).toContain('RETURNING "id", "title", "count", "big_num"');
+      expect(q?.sql).not.toContain('"big_num" AS "bigNum"');
+      expect(q?.arrayMode).toBe(true);
 
       // Verify returned rows & driver mapping
       expect(created).toHaveLength(30);
@@ -2170,11 +2173,21 @@ describe('createRepository', () => {
       );
       expect(fakeOversizedRow.queries).toHaveLength(1);
 
-      // 6. Date with overridden toJSON/toISOString, boxed NaN, Drizzle $cache, and postgres.js column transform fall back
+      // 6. Date with overridden toJSON/toISOString/valueOf/getTime and boxed NaN (including cross-realm) fall back
+      const { runInNewContext } = await import('node:vm');
       const customToJsonDate = Object.assign(new Date('2026-01-01T00:00:00Z'), {
         toJSON: () => null,
       });
-      for (const badVal of [customToJsonDate, new Number(Number.NaN)]) {
+      const customValueOfDate = Object.assign(new Date('2026-01-01T00:00:00Z'), {
+        valueOf: () => Number.NaN,
+      });
+      const crossRealmBoxedNaN = runInNewContext('new Number(NaN)');
+      for (const badVal of [
+        customToJsonDate,
+        customValueOfDate,
+        new Number(Number.NaN),
+        crossRealmBoxedNaN,
+      ]) {
         const fakeEdge = makeFakePgDb((sqlStr) => {
           expect(sqlStr).not.toContain('jsonb_to_recordset');
           return Array.from({ length: 25 }, (_, i) => [`id-${i}`, `T ${i}`, null]);
@@ -2190,35 +2203,91 @@ describe('createRepository', () => {
         expect(fakeEdge.queries).toHaveLength(1);
       }
 
-      // Drizzle $cache present -> falls back to Drizzle so cache invalidation runs
-      const fakeCached = makeFakePgDb((sqlStr) => {
+      // Timestamp column with Date whose valueOf() returns NaN also falls back
+      const tsEntity: EntityDefinition = {
+        name: 'TsEdgeItem',
+        fields: { id: field.id(), occurredAt: field.timestamp({ required: true }) },
+      };
+      const tsTable = generateDrizzleSchema(tsEntity);
+      const fakeTsEdge = makeFakePgDb((sqlStr) => {
         expect(sqlStr).not.toContain('jsonb_to_recordset');
-        return Array.from({ length: 25 }, (_, i) => [`id-${i}`, `T ${i}`, null]);
+        return Array.from({ length: 25 }, (_, i) => [`id-${i}`, '2026-01-01T00:00:00.000Z']);
       });
-      (fakeCached.db as any).$cache = { invalidate: vi.fn() };
       await createRepository({
+        entity: tsEntity,
+        table: tsTable as any,
+        db: fakeTsEdge.db,
+        auth: makeAuth(),
+      }).createMany(Array.from({ length: 25 }, () => ({ occurredAt: customValueOfDate })) as any);
+      expect(fakeTsEdge.queries).toHaveLength(1);
+
+      // Bulk createMany works inside db.transaction() (even though Drizzle transactions carry a
+      // Noop $cache) AND triggers Drizzle query-cache onMutate invalidation on both db and tx
+      const onMutate = vi.fn().mockResolvedValue(undefined);
+      const customCache = {
+        strategy: () => 'all',
+        get: vi.fn().mockResolvedValue(undefined),
+        put: vi.fn().mockResolvedValue(undefined),
+        onMutate,
+      };
+      const fakeTx = makeFakePgDb((sqlStr, params, meta) => {
+        expect(sqlStr).toContain('jsonb_to_recordset');
+        expect(meta.arrayMode).toBe(true);
+        const parsed = JSON.parse(params[0] as string) as Array<{ title: string }>;
+        return parsed.map((r, i) => [`tx-id-${i}`, r.title, null]);
+      });
+      (fakeTx.db as any).session.cache = customCache;
+      (fakeTx.db as any).session.options = { cache: customCache };
+
+      const topRows = (await createRepository({
         entity: jsonbEntity,
         table: jsonbTable as any,
-        db: fakeCached.db,
+        db: fakeTx.db,
         auth: makeAuth(),
-      }).createMany(Array.from({ length: 25 }, (_, i) => ({ title: `T ${i}` })) as any);
-      expect(fakeCached.queries).toHaveLength(1);
+      }).createMany(
+        Array.from({ length: 25 }, (_, i) => ({ title: `Top ${i}` })) as any,
+      )) as Record<string, unknown>[];
+      expect(topRows).toHaveLength(25);
+      expect(topRows[0]?.id).toBe('tx-id-0');
+      expect(onMutate).toHaveBeenCalledTimes(1);
+      expect(onMutate).toHaveBeenLastCalledWith({ tables: ['jsonb_edge_items'] });
 
-      // postgres.js column transform (e.g. toPascal) -> falls back to Drizzle
-      const fakeTransformed = makeFakePgDb((sqlStr) => {
-        expect(sqlStr).not.toContain('jsonb_to_recordset');
-        return Array.from({ length: 25 }, (_, i) => [`id-${i}`, `T ${i}`, null]);
+      await fakeTx.db.transaction(async (tx) => {
+        const txRows = (await createRepository({
+          entity: jsonbEntity,
+          table: jsonbTable as any,
+          db: tx as any,
+          auth: makeAuth(),
+        }).createMany(
+          Array.from({ length: 25 }, (_, i) => ({ title: `Tx ${i}` })) as any,
+        )) as Record<string, unknown>[];
+        expect(txRows).toHaveLength(25);
+        expect(txRows[24]?.title).toBe('Tx 24');
       });
-      (fakeTransformed.db as any).$client = {
-        options: { transform: { column: { from: (c: string) => c } } },
+      expect(onMutate).toHaveBeenCalledTimes(2);
+      expect(onMutate).toHaveBeenLastCalledWith({ tables: ['jsonb_edge_items'] });
+
+      // Minimal mock db without session.prepareQuery still falls back safely when transforms/cache are set
+      const minimalInsertReturning = vi
+        .fn()
+        .mockResolvedValue(
+          Array.from({ length: 25 }, (_, i) => ({ id: `m-${i}`, title: `M ${i}`, data: null })),
+        );
+      const minimalDb = {
+        execute: vi.fn(),
+        insert: vi.fn().mockReturnValue({
+          values: vi.fn().mockReturnValue({ returning: minimalInsertReturning }),
+        }),
+        $client: { options: { transform: { value: { from: (v: unknown) => v } } } },
       };
       await createRepository({
         entity: jsonbEntity,
         table: jsonbTable as any,
-        db: fakeTransformed.db,
+        db: minimalDb as any,
         auth: makeAuth(),
-      }).createMany(Array.from({ length: 25 }, (_, i) => ({ title: `T ${i}` })) as any);
-      expect(fakeTransformed.queries).toHaveLength(1);
+      }).createMany(Array.from({ length: 25 }, (_, i) => ({ title: `M ${i}` })) as any);
+      expect(minimalDb.execute).not.toHaveBeenCalled();
+      expect(minimalDb.insert).toHaveBeenCalledTimes(1);
     });
   });
 });
