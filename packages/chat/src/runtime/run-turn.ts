@@ -974,6 +974,7 @@ export async function* runChatTurn(
             ctx,
             {
               sessionId: args.sessionId,
+              ...(session.tenantId ? { tenantId: session.tenantId } : {}),
               ordinal: 0,
               role: 'user',
               content: args.userMessage,
@@ -993,6 +994,7 @@ export async function* runChatTurn(
             ctx,
             {
               sessionId: args.sessionId,
+              ...(session.tenantId ? { tenantId: session.tenantId } : {}),
               ordinal: 0,
               role: 'assistant',
               content: '',
@@ -1241,6 +1243,7 @@ export async function* runChatTurn(
           ctx,
           {
             sessionId: args.sessionId,
+            ...(session.tenantId ? { tenantId: session.tenantId } : {}),
             ordinal: 0,
             role: 'user',
             content: args.userMessage,
@@ -1261,6 +1264,7 @@ export async function* runChatTurn(
           ctx,
           {
             sessionId: args.sessionId,
+            ...(session.tenantId ? { tenantId: session.tenantId } : {}),
             ordinal: 0,
             role: 'assistant',
             content: finalAnswer,

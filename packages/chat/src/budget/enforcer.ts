@@ -105,10 +105,18 @@ export async function evaluateBudgetPreflight(
         })
       : Promise.resolve(null),
     hasPerUserHourly && hourAgo
-      ? aggregateForBudget(ctx, { userId: args.userId, since: hourAgo })
+      ? aggregateForBudget(ctx, {
+          userId: args.userId,
+          tenantId: args.tenantId,
+          since: hourAgo,
+        })
       : Promise.resolve(null),
     hasPerUserDaily && dayAgo
-      ? aggregateForBudget(ctx, { userId: args.userId, since: dayAgo })
+      ? aggregateForBudget(ctx, {
+          userId: args.userId,
+          tenantId: args.tenantId,
+          since: dayAgo,
+        })
       : Promise.resolve(null),
     hasPerTenant && dayAgo && args.tenantId
       ? aggregateForBudget(ctx, { tenantId: args.tenantId, since: dayAgo })

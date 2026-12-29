@@ -480,6 +480,87 @@ describe('session service', () => {
     expect(resSessionFiltered).toEqual({ turns: 1, tokens: 20, costUsd: 1, userMessages: 0 });
   });
 
+  it('aggregateForBudget rejects malformed SQL aggregate rows and accepts legitimate empty/zero/string-numeric rows', async () => {
+    const malformedPayloads: unknown[] = [
+      [{}],
+      [{ count: 2, sum_tokensIn: 10, sum_tokensOut: 5 }],
+      [{ role: 'user', count: 2, sum_tokensIn: 10, sum_tokensOut: 5 }],
+      [{ role: 'user', count: 1, sum_tokensIn: 10, sum_tokensOut: 5, sum_costUsd: null }],
+      [
+        {
+          role: 'user',
+          count: 1,
+          sum_tokensIn: 'not-a-number',
+          sum_tokensOut: 5,
+          sum_costUsd: 0.1,
+        },
+      ],
+      [{ role: 'user', count: 1, sum_tokensIn: '   ', sum_tokensOut: 5, sum_costUsd: 0.1 }],
+      [{ count: 2, sum_tokensIn: 10, sum_tokensOut: 5, sum_costUsd: 0.1 }],
+      [{ role: 'user', count: -1, sum_tokensIn: 0, sum_tokensOut: 0, sum_costUsd: 0 }],
+      null,
+      {},
+    ];
+
+    for (const payload of malformedPayloads) {
+      const ctx = createTestContext();
+      (ctx.data as Record<string, unknown>).ChatTurn = {
+        aggregate: vi.fn(async () => payload),
+      };
+      await expect(aggregateForBudget(ctx, { sessionId: 's1' })).rejects.toMatchObject({
+        code: 'internal',
+        metadata: { code: 'chat.budget_invalid_aggregate' },
+      });
+    }
+
+    // Legitimate empty array (0 matching rows with GROUP BY role).
+    const ctxEmpty = createTestContext();
+    (ctxEmpty.data as Record<string, unknown>).ChatTurn = {
+      aggregate: vi.fn(async () => []),
+    };
+    await expect(aggregateForBudget(ctxEmpty, { sessionId: 's1' })).resolves.toEqual({
+      turns: 0,
+      tokens: 0,
+      costUsd: 0,
+      userMessages: 0,
+    });
+
+    // Legitimate zero-count row with NULL SQL SUMs.
+    const ctxZeroNullSums = createTestContext();
+    (ctxZeroNullSums.data as Record<string, unknown>).ChatTurn = {
+      aggregate: vi.fn(async () => [
+        { role: null, count: 0, sum_tokensIn: null, sum_tokensOut: null, sum_costUsd: null },
+      ]),
+    };
+    await expect(aggregateForBudget(ctxZeroNullSums, { sessionId: 's1' })).resolves.toEqual({
+      turns: 0,
+      tokens: 0,
+      costUsd: 0,
+      userMessages: 0,
+    });
+
+    // Legitimate PostgreSQL numeric-string aggregates.
+    const ctxNumericStrings = createTestContext();
+    (ctxNumericStrings.data as Record<string, unknown>).ChatTurn = {
+      aggregate: vi.fn(async () => [
+        { role: 'user', count: '2', sum_tokensIn: '10', sum_tokensOut: '5', sum_costUsd: '0.125' },
+        {
+          role: 'assistant',
+          count: '1',
+          sum_tokensIn: '20',
+          sum_tokensOut: '30',
+          sum_costUsd: '0.25',
+        },
+      ]),
+    };
+    await expect(aggregateForBudget(ctxNumericStrings, { sessionId: 's1' })).resolves.toEqual({
+      turns: 3,
+      tokens: 65,
+      costUsd: 0.375,
+      userMessages: 2,
+    });
+  });
+
   it('declares composite tenant-scoped indexes on ChatTurn and ChatSession', () => {
     expect(chatTurnEntity.indexes).toContainEqual(['tenantId', 'recordedAt']);
     expect(chatTurnEntity.indexes).toContainEqual(['tenantId', 'userId', 'recordedAt']);

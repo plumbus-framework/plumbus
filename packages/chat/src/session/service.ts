@@ -1,6 +1,62 @@
 import type { AggregateOptions, ExecutionContext, QueryOptions } from '@plumbus/core';
+import { z } from '@plumbus/core/zod';
 import { chatSessionRepo, chatTurnRepo } from '../internal/chat-repos.js';
 import type { ChatSessionRow, ChatTurnRow } from '../types/session.js';
+
+const nonNegativeNumericSchema = z
+  .union([z.number(), z.string().trim().min(1)])
+  .transform((value) => Number(value))
+  .pipe(z.number().finite().nonnegative());
+
+const nonNegativeIntSchema = z
+  .union([z.number(), z.string().trim().min(1)])
+  .transform((value) => Number(value))
+  .pipe(z.number().finite().int().nonnegative());
+
+const nullableNonNegativeNumericSchema = z.union([z.null(), nonNegativeNumericSchema]);
+
+const budgetAggregateRowSchema = z
+  .object({
+    role: z.string().nullable().optional(),
+    count: nonNegativeIntSchema,
+    sum_tokensIn: nullableNonNegativeNumericSchema,
+    sum_tokensOut: nullableNonNegativeNumericSchema,
+    sum_costUsd: nullableNonNegativeNumericSchema,
+  })
+  .superRefine((row, issueCtx) => {
+    if (row.count > 0) {
+      if (typeof row.role !== 'string' || row.role.length === 0) {
+        issueCtx.addIssue({
+          code: 'custom',
+          path: ['role'],
+          message: 'role must be a non-empty string when count > 0',
+        });
+      }
+      if (row.sum_tokensIn === null) {
+        issueCtx.addIssue({
+          code: 'custom',
+          path: ['sum_tokensIn'],
+          message: 'sum_tokensIn must not be null when count > 0',
+        });
+      }
+      if (row.sum_tokensOut === null) {
+        issueCtx.addIssue({
+          code: 'custom',
+          path: ['sum_tokensOut'],
+          message: 'sum_tokensOut must not be null when count > 0',
+        });
+      }
+      if (row.sum_costUsd === null) {
+        issueCtx.addIssue({
+          code: 'custom',
+          path: ['sum_costUsd'],
+          message: 'sum_costUsd must not be null when count > 0',
+        });
+      }
+    }
+  });
+
+const budgetAggregateRowsSchema = z.array(budgetAggregateRowSchema);
 
 function repos(ctx: ExecutionContext) {
   return { sessions: chatSessionRepo(ctx), turns: chatTurnRepo(ctx) };
@@ -165,16 +221,21 @@ export async function aggregateForBudget(
       ...(args.since ? { dateFilters: { recordedAt: { gte: args.since } } } : {}),
     };
     const aggRows = await turns.aggregate(queryArg, aggOptions);
+    const parsedRows = budgetAggregateRowsSchema.safeParse(aggRows);
+    if (!parsedRows.success) {
+      throw ctx.errors.internal('ChatTurn aggregate() returned malformed budget aggregate rows', {
+        code: 'chat.budget_invalid_aggregate',
+      });
+    }
     let totalTurns = 0;
     let tokens = 0;
     let costUsd = 0;
     let userMessages = 0;
-    for (const r of aggRows) {
-      const rowCount = Number(r.count ?? 0);
-      totalTurns += rowCount;
-      tokens += Number(r.sum_tokensIn ?? 0) + Number(r.sum_tokensOut ?? 0);
-      costUsd += Number(r.sum_costUsd ?? 0);
-      if (r.role === 'user') userMessages += rowCount;
+    for (const r of parsedRows.data) {
+      totalTurns += r.count;
+      tokens += (r.sum_tokensIn ?? 0) + (r.sum_tokensOut ?? 0);
+      costUsd += r.sum_costUsd ?? 0;
+      if (r.role === 'user') userMessages += r.count;
     }
     return {
       turns: totalTurns,

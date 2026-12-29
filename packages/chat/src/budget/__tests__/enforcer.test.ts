@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createTestContext } from '@plumbus/core/testing';
 import { checkBudgetPreflight, evaluateBudgetPreflight } from '../enforcer.js';
+import { chatSessionEntity } from '../../session/entity.js';
 import { appendTurn, createSession } from '../../session/service.js';
 import { createInMemoryChatSessionStore } from '../../session/in-memory-session-store.js';
+import { chatTurnEntity } from '../../session/turn-entity.js';
 
 describe('checkBudgetPreflight', () => {
   it('throws when perSession token limit is exceeded', async () => {
@@ -235,7 +237,7 @@ describe('checkBudgetPreflight', () => {
         ) => {
           const delay = q.sessionId
             ? delays.session
-            : q.tenantId
+            : !q.userId && q.tenantId
               ? delays.tenant
               : q.since && Date.now() - q.since.getTime() < 2 * 60 * 60 * 1000
                 ? delays.hourly
@@ -330,6 +332,149 @@ describe('checkBudgetPreflight', () => {
           sessionStore: store,
         }),
       ).rejects.toThrow(/invalid perTenant\.daily aggregate/i);
+    }
+  });
+
+  it('isolates perUser hourly and daily limits by tenantId when bypassTenantScope is active', async () => {
+    const ctx = createTestContext({
+      auth: {
+        userId: 'shared-user',
+        tenantId: 'tenant-a',
+        roles: ['user'],
+        scopes: [],
+        provider: 'test',
+      },
+      entities: [chatSessionEntity, chatTurnEntity],
+      enforceTenantScope: true,
+      bypassTenantScope: true,
+    });
+    const sessionA = await createSession(ctx, {
+      chatName: 'help',
+      userId: 'shared-user',
+      audience: 'user',
+      locale: 'en',
+      tenantId: 'tenant-a',
+    });
+    const sessionB = await createSession(ctx, {
+      chatName: 'help',
+      userId: 'shared-user',
+      audience: 'user',
+      locale: 'en',
+      tenantId: 'tenant-b',
+    });
+    const recordedAt = new Date();
+    // Tenant A has 1 cheap turn.
+    await appendTurn(
+      ctx,
+      {
+        sessionId: sessionA.id,
+        tenantId: 'tenant-a',
+        ordinal: 0,
+        role: 'assistant',
+        content: 'a',
+        inScope: true,
+        sources: [],
+        tokensIn: 10,
+        tokensOut: 10,
+        costUsd: 0.1,
+        model: 'm',
+        latencyMs: 1,
+        recordedAt,
+        userId: 'shared-user',
+      },
+      { persistContent: true },
+    );
+    // Tenant B has the SAME userId with heavy usage that exceeds all per-user limits.
+    for (let i = 0; i < 5; i += 1) {
+      await appendTurn(
+        ctx,
+        {
+          sessionId: sessionB.id,
+          tenantId: 'tenant-b',
+          ordinal: 0,
+          role: 'assistant',
+          content: `b-${i}`,
+          inScope: true,
+          sources: [],
+          tokensIn: 1000,
+          tokensOut: 1000,
+          costUsd: 5,
+          model: 'm',
+          latencyMs: 1,
+          recordedAt,
+          userId: 'shared-user',
+        },
+        { persistContent: true },
+      );
+    }
+
+    // Tenant A's identical userId must NOT be blocked by tenant B's hourly or daily usage.
+    await expect(
+      checkBudgetPreflight(ctx, {
+        chatName: 'help',
+        userId: 'shared-user',
+        tenantId: 'tenant-a',
+        sessionId: sessionA.id,
+        budget: {
+          perUser: {
+            turnsPerHour: 3,
+            turnsPerDay: 3,
+            costUsdPerDay: 1,
+          },
+        },
+      }),
+    ).resolves.toBeUndefined();
+
+    // Tenant B's own usage still trips its hourly and daily limits.
+    await expect(
+      checkBudgetPreflight(ctx, {
+        chatName: 'help',
+        userId: 'shared-user',
+        tenantId: 'tenant-b',
+        sessionId: sessionB.id,
+        budget: { perUser: { turnsPerHour: 3 } },
+      }),
+    ).rejects.toThrow('User hourly turn limit exceeded');
+
+    await expect(
+      checkBudgetPreflight(ctx, {
+        chatName: 'help',
+        userId: 'shared-user',
+        tenantId: 'tenant-b',
+        sessionId: sessionB.id,
+        budget: { perUser: { turnsPerDay: 3 } },
+      }),
+    ).rejects.toThrow('User daily turn limit exceeded');
+
+    await expect(
+      checkBudgetPreflight(ctx, {
+        chatName: 'help',
+        userId: 'shared-user',
+        tenantId: 'tenant-b',
+        sessionId: sessionB.id,
+        budget: { perUser: { costUsdPerDay: 1 } },
+      }),
+    ).rejects.toThrow('User daily cost limit exceeded');
+  });
+
+  it('fails closed in checkBudgetPreflight when SQL aggregate returns malformed rows', async () => {
+    for (const malformed of [[{}], [{ count: 2, sum_tokensIn: 10, sum_tokensOut: 5 }]]) {
+      const ctx = createTestContext();
+      (ctx.data as Record<string, unknown>).ChatTurn = {
+        aggregate: vi.fn(async () => malformed),
+      };
+      await expect(
+        checkBudgetPreflight(ctx, {
+          chatName: 'help',
+          userId: 'u1',
+          tenantId: 't1',
+          sessionId: 's1',
+          budget: { perSession: { costUsd: 1 } },
+        }),
+      ).rejects.toMatchObject({
+        code: 'internal',
+        metadata: { code: 'chat.budget_invalid_aggregate' },
+      });
     }
   });
 });
