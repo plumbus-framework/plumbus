@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Performance
+
+- **Batched entitlement reconciliation with full pagination.** `applyEntitlements` now paginates existing `PaymentEntitlement` reads in 100-row pages (matching `@plumbus/core`'s repository limit cap), batch-inserts added features via `createMany`, and sequentially deletes removed rows with bounded concurrency (`8`).
+- **Faster, deterministic saved payment-method sync.** `syncClientPaymentMethods` skips unchanged active rows, batch-inserts new methods via `createMany` with strictly monotonic `createdAt` timestamps (so `chargeSavedMethod` without `paymentMethodId` deterministically picks the most recently synced card), omits the redundant trailing `findMany`, and runs creates → updates → removals in strict sequential phases so an insert failure never leaves existing active methods removed.
+- **Parallel priority-ordered webhook tenant lookup.** `crossTenantLookups().findTenant()` queries candidate local tables concurrently and resolves results strictly in priority order (`PaymentBillingCustomer` → `PaymentClient` → `PaymentCharge` → `PaymentSubscription`), returning the first match without failing on lower-priority lookup errors.
+- **Composite indexes for hot queries.** Added indexes on `PaymentBillingCustomer(provider, ownerType, updatedAt)`, `PaymentCharge(merchantAccountId, createdAt)`, `PaymentCharge(merchantAccountId, status, createdAt)` (replacing the covered prefix `(merchantAccountId, status)`), `PaymentCharge(clientId)`, `PaymentSubscription(merchantAccountId, createdAt)`, and `PaymentSubscription(billingCustomerId, createdAt)`.
+  - **Migration note:** run `plumbus migrate generate` and apply the migration to create the new indexes and drop the superseded `PaymentCharge(merchantAccountId, status)` index. On large or high-traffic PostgreSQL tables, standard `CREATE INDEX` acquires a `SHARE` lock that blocks concurrent writes while building; create the new indexes with `CREATE INDEX CONCURRENTLY` outside a transaction block before applying the migration if zero-downtime writes are required.
+
 ## 0.3.3 — 2026-12-13
 
 No required configuration, setup, or migration. Existing `aiUsageBridge` options and error handling keep working.

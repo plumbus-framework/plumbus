@@ -13,7 +13,7 @@ import {
 import { PaymentEventName } from '../events/index.js';
 import { applyStateChanges } from '../runtime/apply-state.js';
 import { crossTenantLookups } from '../runtime/ingest.js';
-import { mapWithConcurrency } from '../runtime/repos.js';
+import { BATCH_CONCURRENCY, mapWithConcurrency } from '../runtime/repos.js';
 import { onboardedSeller, setup } from './helpers.js';
 
 function delay(ms: number): Promise<void> {
@@ -110,10 +110,14 @@ describe('applyEntitlements batching and fallbacks', () => {
     ]);
   });
 
-  it('uses deleteMany when the repository provides it', async () => {
+  it('paginates existing entitlements when the repository enforces core 100-row limit cap', async () => {
     const now = new Date('2026-10-01T12:00:00.000Z');
-    const deletedBatches: string[][] = [];
-    const createdBatches: unknown[][] = [];
+    const store = new Map<string, { id: string; feature: string }>();
+    for (let i = 0; i < 250; i += 1) {
+      const id = `70000000-0000-4000-8000-${String(i + 1).padStart(12, '0')}`;
+      store.set(id, { id, feature: `old_${String(i).padStart(3, '0')}` });
+    }
+    const findManyCalls: Array<{ limit?: number; offset?: number; orderBy?: unknown }> = [];
     const emitted: Array<{ eventName: string; payload: unknown }> = [];
 
     const ctx = {
@@ -122,32 +126,42 @@ describe('applyEntitlements batching and fallbacks', () => {
         PaymentBillingCustomer: {
           findMany: async () => [
             {
-              id: 'cust-1',
+              id: 'cust-cap',
               tenantId: 't-1',
               ownerType: 'tenant',
               ownerId: 't-1',
               provider: 'stripe',
-              providerCustomerId: 'cus_1',
+              providerCustomerId: 'cus_cap',
             },
           ],
         },
         PaymentEntitlement: {
-          findMany: async () => [
-            { id: 'e-1', feature: 'old_a' },
-            { id: 'e-2', feature: 'old_b' },
-          ],
-          create: async () => {
-            throw new Error('should use createMany');
+          // Mirrors @plumbus/core repository.ts: clamps limit to [1, 100].
+          findMany: async (
+            _query: unknown,
+            options?: { limit?: number; offset?: number; orderBy?: unknown },
+          ) => {
+            findManyCalls.push({
+              limit: options?.limit,
+              offset: options?.offset,
+              orderBy: options?.orderBy,
+            });
+            const rows = [...store.values()].sort((a, b) => a.feature.localeCompare(b.feature));
+            const offset = Math.max(0, options?.offset ?? 0);
+            const limit =
+              options?.limit != null ? Math.max(1, Math.min(100, options.limit)) : rows.length;
+            return rows.slice(offset, offset + limit);
           },
-          createMany: async (rows: unknown[]) => {
-            createdBatches.push(rows);
+          create: async (row: { id: string; feature: string }) => {
+            store.set(row.id, row);
+            return row;
+          },
+          createMany: async (rows: Array<{ id: string; feature: string }>) => {
+            for (const row of rows) store.set(row.id, row);
             return rows;
           },
-          delete: async () => {
-            throw new Error('should use deleteMany');
-          },
-          deleteMany: async (ids: string[]) => {
-            deletedBatches.push(ids);
+          delete: async (id: string) => {
+            store.delete(id);
           },
         },
       },
@@ -160,18 +174,91 @@ describe('applyEntitlements batching and fallbacks', () => {
     } as unknown as ExecutionContext;
 
     const runtime = { provider: { id: 'stripe' }, config: {}, usageBridgeCaches: new Set() } as any;
+    const keepFeatures = ['old_005', 'old_150', 'old_249'];
+    const wantedFeatures = [...keepFeatures, 'new_alpha', 'new_beta'];
+
     const result = await applyStateChanges(ctx, runtime, now, [
-      { kind: 'entitlements', customerId: 'cus_1', features: ['new_a', 'new_b'] },
+      { kind: 'entitlements', customerId: 'cus_cap', features: wantedFeatures },
     ]);
 
     expect(result).toEqual({ applied: 1, skipped: 0, events: 1 });
-    expect(createdBatches).toHaveLength(1);
-    expect(createdBatches[0]).toHaveLength(2);
-    expect(deletedBatches).toEqual([['e-1', 'e-2']]);
+    // 250 rows require 3 pages: offset 0 (100), offset 100 (100), offset 200 (50 < 100).
+    expect(findManyCalls).toEqual([
+      { limit: 100, offset: 0, orderBy: 'feature' },
+      { limit: 100, offset: 100, orderBy: 'feature' },
+      { limit: 100, offset: 200, orderBy: 'feature' },
+    ]);
+    expect([...store.values()].map((r) => r.feature).sort()).toEqual([...wantedFeatures].sort());
     expect(emitted).toHaveLength(1);
+    expect((emitted[0]?.payload as any).removed).toHaveLength(247);
+    expect((emitted[0]?.payload as any).added).toEqual(['new_alpha', 'new_beta']);
   });
 
-  it('falls back cleanly when a minimal mock repo lacks createMany and deleteMany', async () => {
+  it('runs entitlement creates strictly before deletes and never starts deletes on create failure', async () => {
+    const now = new Date('2026-10-01T12:00:00.000Z');
+    const order: string[] = [];
+    const deleteCalls: string[] = [];
+
+    const makeCtx = (failCreate: boolean) =>
+      ({
+        auth: { userId: 'sys', tenantId: 't-1', roles: ['system'], scopes: [], provider: 'test' },
+        data: {
+          PaymentBillingCustomer: {
+            findMany: async () => [
+              {
+                id: 'cust-seq',
+                tenantId: 't-1',
+                ownerType: 'tenant',
+                ownerId: 't-1',
+                provider: 'stripe',
+                providerCustomerId: 'cus_seq',
+              },
+            ],
+          },
+          PaymentEntitlement: {
+            findMany: async () => [
+              { id: 'e-1', feature: 'old_a' },
+              { id: 'e-2', feature: 'old_b' },
+            ],
+            create: async (row: unknown) => row,
+            createMany: async (rows: unknown[]) => {
+              order.push('create:start');
+              await delay(10);
+              if (failCreate) throw new Error('insert failed inside tx');
+              order.push('create:end');
+              return rows;
+            },
+            delete: async (id: string) => {
+              order.push(`delete:${id}`);
+              deleteCalls.push(id);
+            },
+          },
+        },
+        events: { emit: async () => {} },
+        time: { now: () => now },
+      }) as unknown as ExecutionContext;
+
+    const runtime = { provider: { id: 'stripe' }, config: {}, usageBridgeCaches: new Set() } as any;
+
+    await applyStateChanges(makeCtx(false), runtime, now, [
+      { kind: 'entitlements', customerId: 'cus_seq', features: ['new_a', 'new_b'] },
+    ]);
+    expect(order[0]).toBe('create:start');
+    expect(order[1]).toBe('create:end');
+    expect(order.slice(2).sort()).toEqual(['delete:e-1', 'delete:e-2']);
+
+    deleteCalls.length = 0;
+    await expectNoUnhandledRejections(async () => {
+      await expect(
+        applyStateChanges(makeCtx(true), runtime, now, [
+          { kind: 'entitlements', customerId: 'cus_seq', features: ['new_a', 'new_b'] },
+        ]),
+      ).rejects.toThrow('insert failed inside tx');
+    });
+    expect(deleteCalls).toEqual([]);
+  });
+
+  it('falls back cleanly when a minimal mock repo lacks createMany', async () => {
     const now = new Date('2026-10-01T12:00:00.000Z');
     const created: Record<string, unknown>[] = [];
     const deleted: string[] = [];
@@ -279,11 +366,11 @@ describe('applyEntitlements batching and fallbacks', () => {
   });
 });
 
-describe('applyStateChanges event batching', () => {
-  it('batches >1 events into a single emitMany call when available', async () => {
+describe('applyStateChanges immediate per-event emission', () => {
+  it('emits each event immediately via ctx.events.emit without buffering or calling emitMany', async () => {
     const now = new Date('2026-10-01T12:00:00.000Z');
-    const emitCalls: unknown[] = [];
-    const emitManyCalls: Array<Array<{ eventName: string; payload: unknown }>> = [];
+    const emitCalls: Array<{ eventName: string; payload: unknown }> = [];
+    const emitManySpy = vi.fn(async () => {});
 
     const ctx = {
       auth: { userId: 'sys', tenantId: 't-1', roles: ['system'], scopes: [], provider: 'test' },
@@ -292,9 +379,7 @@ describe('applyStateChanges event batching', () => {
         emit: async (eventName: string, payload: unknown) => {
           emitCalls.push({ eventName, payload });
         },
-        emitMany: async (events: Array<{ eventName: string; payload: unknown }>) => {
-          emitManyCalls.push(events);
-        },
+        emitMany: emitManySpy,
       },
       time: { now: () => now },
     } as unknown as ExecutionContext;
@@ -305,7 +390,7 @@ describe('applyStateChanges event batching', () => {
       usageBridgeCaches: new Set(),
     } as any;
 
-    const samples = Array.from({ length: 12 }, (_, i) => ({
+    const samples = Array.from({ length: 4 }, (_, i) => ({
       identifier: `plumbus-ai:cost-${i}`,
       customerId: `cus_${i}`,
       code: 'invalid_customer',
@@ -317,66 +402,100 @@ describe('applyStateChanges event batching', () => {
         kind: 'usage_rejected',
         eventName: 'ai_tokens',
         meterId: 'mtr_1',
-        errorCount: 12,
+        errorCount: 4,
         windowStart: now.toISOString(),
         windowEnd: now.toISOString(),
         samples,
       },
     ]);
 
-    expect(result).toEqual({ applied: 1, skipped: 0, events: 12 });
-    expect(emitCalls).toHaveLength(0);
-    expect(emitManyCalls).toHaveLength(1);
-    expect(emitManyCalls[0]).toHaveLength(12);
-    expect(emitManyCalls[0]?.[0]).toMatchObject({
-      eventName: PaymentEventName.UsageRejected,
-      payload: { aiCostRecordId: 'cost-0', providerCustomerId: 'cus_0' },
-    });
-    expect(emitManyCalls[0]?.[11]).toMatchObject({
-      eventName: PaymentEventName.UsageRejected,
-      payload: { aiCostRecordId: 'cost-11', providerCustomerId: 'cus_11' },
-    });
+    expect(result).toEqual({ applied: 1, skipped: 0, events: 4 });
+    expect(emitManySpy).not.toHaveBeenCalled();
+    expect(emitCalls.map((e) => (e.payload as any).aiCostRecordId)).toEqual([
+      'cost-0',
+      'cost-1',
+      'cost-2',
+      'cost-3',
+    ]);
   });
 
-  it('falls back to sequential emit when custom mock events omit emitMany', async () => {
+  it('already emits payments.charge.paid for change #1 when change #2 fails without a transaction (transactionalOutbox: false)', async () => {
+    const env = await onboardedSeller();
+    const { charge } = await env.run<any>('createCharge', {
+      amount: 5000,
+      currency: 'usd',
+      description: 'First charge',
+    });
+    const chargeRow = await (env.ctx.data as any).PaymentCharge.findById(charge.id);
     const now = new Date('2026-10-01T12:00:00.000Z');
-    const emitCalls: Array<{ eventName: string; payload: unknown }> = [];
 
-    const ctx = {
-      auth: { userId: 'sys', tenantId: 't-1', roles: ['system'], scopes: [], provider: 'test' },
-      data: {},
-      events: {
-        emit: async (eventName: string, payload: unknown) => {
-          emitCalls.push({ eventName, payload });
-        },
-      },
-      time: { now: () => now },
-    } as unknown as ExecutionContext;
+    // Inject a failure when the second state change tries to query refunds.
+    vi.spyOn((env.ctx.data as any).PaymentRefund, 'findMany').mockRejectedValueOnce(
+      new Error('simulated DB failure on second state change'),
+    );
 
     const runtime = {
-      provider: { id: 'stripe' },
-      config: { billing: { meters: {} } },
+      provider: env.payments.provider,
+      config: env.payments.config,
       usageBridgeCaches: new Set(),
     } as any;
 
-    const result = await applyStateChanges(ctx, runtime, now, [
-      {
-        kind: 'usage_rejected',
-        eventName: 'ai_tokens',
-        meterId: 'mtr_1',
-        errorCount: 3,
-        windowStart: now.toISOString(),
-        windowEnd: now.toISOString(),
-        samples: [
-          { identifier: 'plumbus-ai:1', customerId: 'c1', code: 'err', message: 'm1' },
-          { identifier: 'plumbus-ai:2', customerId: 'c2', code: 'err', message: 'm2' },
-          { identifier: 'plumbus-ai:3', customerId: 'c3', code: 'err', message: 'm3' },
-        ],
-      },
-    ]);
+    // Running applyStateChanges directly mirrors transactionalOutbox: false (no outer DB tx).
+    await expect(
+      applyStateChanges(env.ctx, runtime, now, [
+        {
+          kind: 'charge',
+          accountId: env.accountId,
+          charge: {
+            id: chargeRow.providerChargeId,
+            paymentId: 'pi_paid_1',
+            reference: chargeRow.id,
+            status: 'paid',
+            currency: 'usd',
+            amountSubtotal: 5000,
+            amountTotal: 5000,
+            amountDiscount: 0,
+            amountTax: 0,
+            amountRefunded: 0,
+            amountCapturable: 0,
+            captureBefore: null,
+            platformFeeAmount: 0,
+            url: null,
+            clientSecret: null,
+            expiresAt: null,
+            paidAt: now.toISOString(),
+            customerId: null,
+            clientEmail: null,
+            failureCode: null,
+            linkId: null,
+            savedMethod: null,
+            livemode: false,
+          },
+        },
+        {
+          kind: 'refund',
+          accountId: env.accountId,
+          chargeReference: chargeRow.id,
+          refund: {
+            id: 're_boom',
+            paymentId: 'pi_paid_1',
+            reference: null,
+            amount: 1000,
+            currency: 'usd',
+            status: 'failed',
+            reason: null,
+            failureReason: 'expired_or_canceled_card',
+          },
+        },
+      ]),
+    ).rejects.toThrow('simulated DB failure on second state change');
 
-    expect(result).toEqual({ applied: 1, skipped: 0, events: 3 });
-    expect(emitCalls.map((e) => (e.payload as any).aiCostRecordId)).toEqual(['1', '2', '3']);
+    // Change #1 was already persisted AND its payments.charge.paid event was already emitted!
+    const updatedCharge = await (env.ctx.data as any).PaymentCharge.findById(charge.id);
+    expect(updatedCharge.status).toBe('paid');
+    expect(env.emitted(PaymentEventName.ChargePaid)).toEqual([
+      expect.objectContaining({ chargeId: charge.id, amountTotal: 5000 }),
+    ]);
   });
 });
 
@@ -447,7 +566,70 @@ describe('crossTenantLookups.findTenant concurrency and priority', () => {
     expect(tenantId).toBe('tenant-billing');
   });
 
-  it('surfaces dropped DB errors during parallel findTenant without unhandled rejections', async () => {
+  it('returns priority-1 tenant when priority-1 succeeds and priority-2 rejects (no 500)', async () => {
+    const ctx = {
+      data: {
+        PaymentBillingCustomer: {
+          findMany: async () => {
+            await delay(10);
+            return [{ tenantId: 'tenant-billing' }];
+          },
+        },
+        PaymentClient: {
+          findMany: async () => {
+            await delay(2);
+            throw new Error('transient client table failure');
+          },
+        },
+        PaymentCharge: { findMany: async () => [] },
+        PaymentSubscription: { findMany: async () => [] },
+      },
+    } as unknown as ExecutionContext;
+
+    await expectNoUnhandledRejections(async () => {
+      const tenantId = await crossTenantLookups(ctx, 'stripe').findTenant({
+        tenantId: null,
+        customerId: 'cus_1',
+        paymentId: 'pi_1',
+        subscriptionId: 'sub_1',
+      });
+      expect(tenantId).toBe('tenant-billing');
+    });
+  });
+
+  it('throws priority-1 error when priority-1 rejects and priority-2 succeeds', async () => {
+    const ctx = {
+      data: {
+        PaymentBillingCustomer: {
+          findMany: async () => {
+            await delay(10);
+            throw new Error('billing customer lookup failed');
+          },
+        },
+        PaymentClient: {
+          findMany: async () => {
+            await delay(2);
+            return [{ tenantId: 'tenant-client' }];
+          },
+        },
+        PaymentCharge: { findMany: async () => [] },
+        PaymentSubscription: { findMany: async () => [] },
+      },
+    } as unknown as ExecutionContext;
+
+    await expectNoUnhandledRejections(async () => {
+      await expect(
+        crossTenantLookups(ctx, 'stripe').findTenant({
+          tenantId: null,
+          customerId: 'cus_1',
+          paymentId: 'pi_1',
+          subscriptionId: 'sub_1',
+        }),
+      ).rejects.toThrow('billing customer lookup failed');
+    });
+  });
+
+  it('surfaces dropped DB errors before any match during parallel findTenant without unhandled rejections', async () => {
     const ctx = {
       data: {
         PaymentBillingCustomer: {
@@ -757,7 +939,59 @@ describe('syncClientPaymentMethods batching, ordering, and fallbacks', () => {
     expect(synced.paymentMethods.map((m: any) => m.last4)).toEqual(['3333', '2222', '1111']);
   });
 
-  it('surfaces partial errors during syncClientPaymentMethods without unhandled rejections', async () => {
+  it('assigns strictly monotonic createdAt on batch-created methods so chargeSavedMethod deterministically picks the last one', async () => {
+    const env = await onboardedSeller();
+    const saved = await env.run<any>('saveClientPaymentMethod', {
+      client: { reference: 'mono-client', email: 'mono@example.com' },
+    });
+    const clientId = saved.clientId as string;
+    const clientRow = await (env.ctx.data as any).PaymentClient.findById(clientId);
+
+    for (const m of [
+      { id: 'pm_first', brand: 'visa', last4: '1111', expMonth: 1, expYear: 2029 },
+      { id: 'pm_second', brand: 'mastercard', last4: '2222', expMonth: 2, expYear: 2030 },
+      { id: 'pm_third', brand: 'amex', last4: '3333', expMonth: 3, expYear: 2031 },
+    ]) {
+      env.fake.methods.set(m.id, {
+        id: m.id,
+        accountId: env.accountId,
+        customerId: clientRow.providerClientId,
+        type: 'card',
+        brand: m.brand,
+        last4: m.last4,
+        expMonth: m.expMonth,
+        expYear: m.expYear,
+        detached: false,
+      });
+    }
+
+    const synced = await env.run<any>('syncClientPaymentMethods', { clientId });
+    expect(synced.paymentMethods.map((m: any) => m.last4)).toEqual(['3333', '2222', '1111']);
+
+    const repo = (env.ctx.data as any).PaymentMethod;
+    const stored = await repo.findMany({ tenantId: 'tenant-a', clientId, status: 'active' });
+    const byProvider = new Map(stored.map((r: any) => [r.providerMethodId, r]));
+    const t1 = new Date((byProvider.get('pm_first') as any).createdAt).getTime();
+    const t2 = new Date((byProvider.get('pm_second') as any).createdAt).getTime();
+    const t3 = new Date((byProvider.get('pm_third') as any).createdAt).getTime();
+    expect(t2).toBeGreaterThan(t1);
+    expect(t3).toBeGreaterThan(t2);
+
+    // Charging without paymentMethodId must deterministically select pm_third (most recently saved).
+    const { charge } = await env.run<any>('chargeSavedMethod', {
+      clientId,
+      amount: 2500,
+      currency: 'usd',
+      description: 'Default saved method charge',
+    });
+    expect(charge.status).toBe('paid');
+    const providerCall = [...env.fake.calls]
+      .reverse()
+      .find((c) => c.method === 'chargeSavedMethod');
+    expect((providerCall?.input as any)?.methodId).toBe('pm_third');
+  });
+
+  it('executes creates -> updates -> removals sequentially and never removes existing rows when createMany fails', async () => {
     const env = await onboardedSeller();
     const saved = await env.run<any>('saveClientPaymentMethod', {
       client: { reference: 'err-client' },
@@ -815,23 +1049,32 @@ describe('syncClientPaymentMethods batching, ordering, and fallbacks', () => {
       });
     }
 
-    vi.spyOn(repo, 'createMany').mockImplementation(async () => {
+    vi.spyOn(repo, 'createMany').mockImplementationOnce(async () => {
       await delay(10);
       throw new Error('connection terminated unexpectedly');
     });
-    vi.spyOn(repo, 'update').mockImplementation(async () => {
-      await delay(5);
-      throw new Error('update socket closed');
-    });
+    const updateSpy = vi.spyOn(repo, 'update');
 
     await expectNoUnhandledRejections(async () => {
       const outcome = await env.tryRun('syncClientPaymentMethods', { clientId });
       expect(outcome.success).toBe(false);
     });
+
+    // Neither updates nor destructive removals ran after createMany failed!
+    expect(updateSpy).not.toHaveBeenCalled();
+    const row1 = await repo.findById('34000000-0000-4000-8000-000000000001');
+    const row2 = await repo.findById('34000000-0000-4000-8000-000000000002');
+    expect(row1.status).toBe('active');
+    expect(row1.expYear).toBe(2027);
+    expect(row2.status).toBe('active');
   });
 });
 
-describe('mapWithConcurrency error safety', () => {
+describe('mapWithConcurrency error safety and pool bound', () => {
+  it('caps BATCH_CONCURRENCY at 8 to avoid monopolizing Postgres connection pools', () => {
+    expect(BATCH_CONCURRENCY).toBe(8);
+  });
+
   it('stops launching new items on error and settles all in-flight work cleanly', async () => {
     let started = 0;
     const items = Array.from({ length: 20 }, (_, i) => i);
@@ -867,6 +1110,7 @@ describe('payments entity composite indexes', () => {
     const chargeIndexes = indexColumnsOf(paymentChargeEntity);
     expect(chargeIndexes).toContainEqual(['merchantAccountId', 'createdAt']);
     expect(chargeIndexes).toContainEqual(['merchantAccountId', 'status', 'createdAt']);
+    expect(chargeIndexes).not.toContainEqual(['merchantAccountId', 'status']);
     expect(chargeIndexes).toContainEqual(['clientId']);
 
     const subIndexes = indexColumnsOf(paymentSubscriptionEntity);

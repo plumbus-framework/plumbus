@@ -125,62 +125,6 @@ export function chargeEventBase(row: PaymentChargeRow, merchant: PaymentMerchant
   };
 }
 
-/** Build the event for a status a charge just reached, or null if unchanged / non-terminal. */
-export function chargeStatusEvent(
-  ctx: ExecutionContext,
-  row: PaymentChargeRow,
-  previous: ChargeStatus,
-  merchant: PaymentMerchantAccountRow | null,
-): { eventName: string; payload: Record<string, unknown> } | null {
-  if (row.status === previous) return null;
-  const base = chargeEventBase(row, merchant);
-  switch (row.status) {
-    case 'paid':
-      return {
-        eventName: PaymentEventName.ChargePaid,
-        payload: {
-          ...base,
-          amountTotal: row.amountTotal ?? row.amount,
-          platformFeeAmount: row.platformFeeAmount ?? 0,
-          linkId: row.linkId ?? null,
-          paidAt: new Date(row.paidAt ?? ctx.time.now()).toISOString(),
-        },
-      };
-    case 'authorized':
-      return {
-        eventName: PaymentEventName.ChargeAuthorized,
-        payload: {
-          ...base,
-          amountCapturable: row.amountCapturable || row.amount,
-          captureBefore: row.captureBefore ? new Date(row.captureBefore).toISOString() : null,
-        },
-      };
-    case 'requires_action':
-      return {
-        eventName: PaymentEventName.ChargeActionRequired,
-        payload: {
-          ...base,
-          url: row.url ?? null,
-          failureCode: row.failureCode ?? null,
-        },
-      };
-    case 'failed':
-      return {
-        eventName: PaymentEventName.ChargeFailed,
-        payload: {
-          ...base,
-          failureCode: row.failureCode ?? null,
-        },
-      };
-    case 'expired':
-      return { eventName: PaymentEventName.ChargeExpired, payload: base };
-    case 'canceled':
-      return { eventName: PaymentEventName.ChargeCanceled, payload: base };
-    default:
-      return null;
-  }
-}
-
 /** Emit the event for a status a charge just reached; returns how many were emitted. */
 export async function emitChargeStatus(
   ctx: ExecutionContext,
@@ -188,25 +132,47 @@ export async function emitChargeStatus(
   previous: ChargeStatus,
   merchant: PaymentMerchantAccountRow | null,
 ): Promise<number> {
-  const event = chargeStatusEvent(ctx, row, previous, merchant);
-  if (!event) return 0;
-  await ctx.events.emit(event.eventName, event.payload);
-  return 1;
-}
-
-export function chargeCreatedEvent(
-  row: PaymentChargeRow,
-  merchant: PaymentMerchantAccountRow | null,
-): { eventName: string; payload: Record<string, unknown> } {
-  return {
-    eventName: PaymentEventName.ChargeCreated,
-    payload: {
-      ...chargeEventBase(row, merchant),
-      collection: row.collection ?? 'checkout',
-      platformFeeAmount: row.platformFeeAmount ?? 0,
-      createdBy: row.createdBy ?? null,
-    },
-  };
+  if (row.status === previous) return 0;
+  const base = chargeEventBase(row, merchant);
+  switch (row.status) {
+    case 'paid':
+      await ctx.events.emit(PaymentEventName.ChargePaid, {
+        ...base,
+        amountTotal: row.amountTotal ?? row.amount,
+        platformFeeAmount: row.platformFeeAmount ?? 0,
+        linkId: row.linkId ?? null,
+        paidAt: new Date(row.paidAt ?? ctx.time.now()).toISOString(),
+      });
+      return 1;
+    case 'authorized':
+      await ctx.events.emit(PaymentEventName.ChargeAuthorized, {
+        ...base,
+        amountCapturable: row.amountCapturable || row.amount,
+        captureBefore: row.captureBefore ? new Date(row.captureBefore).toISOString() : null,
+      });
+      return 1;
+    case 'requires_action':
+      await ctx.events.emit(PaymentEventName.ChargeActionRequired, {
+        ...base,
+        url: row.url ?? null,
+        failureCode: row.failureCode ?? null,
+      });
+      return 1;
+    case 'failed':
+      await ctx.events.emit(PaymentEventName.ChargeFailed, {
+        ...base,
+        failureCode: row.failureCode ?? null,
+      });
+      return 1;
+    case 'expired':
+      await ctx.events.emit(PaymentEventName.ChargeExpired, base);
+      return 1;
+    case 'canceled':
+      await ctx.events.emit(PaymentEventName.ChargeCanceled, base);
+      return 1;
+    default:
+      return 0;
+  }
 }
 
 export async function emitChargeCreated(
@@ -214,8 +180,12 @@ export async function emitChargeCreated(
   row: PaymentChargeRow,
   merchant: PaymentMerchantAccountRow | null,
 ): Promise<void> {
-  const event = chargeCreatedEvent(row, merchant);
-  await ctx.events.emit(event.eventName, event.payload);
+  await ctx.events.emit(PaymentEventName.ChargeCreated, {
+    ...chargeEventBase(row, merchant),
+    collection: row.collection ?? 'checkout',
+    platformFeeAmount: row.platformFeeAmount ?? 0,
+    createdBy: row.createdBy ?? null,
+  });
 }
 
 /** Save a charge before calling the provider: webhooks that race the call find this row. */

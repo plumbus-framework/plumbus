@@ -49,3 +49,12 @@ Agent recipes ship in `node_modules/@plumbus/payments/instructions/` and `node_m
 `@plumbus/payments/entities` exports the same payment entity definitions as the main
 package without importing payment operations. It is useful for worker data/security
 registries. See [voice worker footprint](../voice/worker-footprint.md).
+
+## Performance & database indexes
+
+- **Entitlement reconciliation:** `applyEntitlements` reads existing rows in 100-row pages (matching `@plumbus/core`'s repository limit cap), batch-inserts new features via `createMany`, and then removes stale rows sequentially with bounded concurrency (`8`).
+- **Saved payment-method sync:** `syncClientPaymentMethods` skips unchanged active rows, batch-inserts new methods with strictly monotonic `createdAt` timestamps (so `chargeSavedMethod` without `paymentMethodId` deterministically selects the most recently synced method), and executes creates → updates → removals in sequential phases so an insert failure never leaves existing active methods removed.
+- **Webhook tenant lookup:** platform webhook ingestion queries candidate local tables (`PaymentBillingCustomer`, `PaymentClient`, `PaymentCharge`, `PaymentSubscription`) in parallel and resolves results strictly in priority order (a lower-priority lookup failure never overrides a higher-priority tenant match).
+- **Composite indexes:** hot read paths are indexed on `PaymentBillingCustomer(provider, ownerType, updatedAt)`, `PaymentCharge(merchantAccountId, createdAt)`, `PaymentCharge(merchantAccountId, status, createdAt)` (replacing the covered prefix `(merchantAccountId, status)`), `PaymentCharge(clientId)`, `PaymentSubscription(merchantAccountId, createdAt)`, and `PaymentSubscription(billingCustomerId, createdAt)`.
+  - Run `plumbus migrate generate` and apply the migration to create the new indexes (and drop the superseded `PaymentCharge(merchantAccountId, status)` index).
+  - **Large tables:** standard `CREATE INDEX` statements acquire a `SHARE` lock that blocks concurrent writes while the index builds. On high-traffic or large production tables, consider creating the new indexes with `CREATE INDEX CONCURRENTLY` (outside a transaction block) during a maintenance window before running the generated migration.

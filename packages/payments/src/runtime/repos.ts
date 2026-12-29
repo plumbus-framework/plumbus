@@ -36,12 +36,10 @@ export interface TypedRepo<T> {
     updates: Partial<T>,
   ): Promise<{ matched: boolean; row: T | null }>;
   delete(id: string): Promise<void>;
-  /** Optional bulk-delete by id for repositories that support it. */
-  deleteMany?(ids: string[]): Promise<void>;
 }
 
 /** Max concurrent single-row repository writes when a bulk method is unavailable. */
-export const BATCH_CONCURRENCY = 32;
+export const BATCH_CONCURRENCY = 8;
 
 /**
  * Run `fn` across `items` with bounded concurrency. Stops launching new work on
@@ -99,18 +97,13 @@ export async function createRows<T>(target: TypedRepo<T>, records: Partial<T>[])
 }
 
 /**
- * Delete multiple rows using `deleteMany` when available, falling back to
- * bounded concurrent `delete` calls.
+ * Delete multiple rows with bounded concurrency.
  */
 export async function deleteRows<T>(target: TypedRepo<T>, ids: readonly string[]): Promise<void> {
   if (ids.length === 0) return;
   if (ids.length === 1) {
     const [first] = ids;
     if (first !== undefined) await target.delete(first);
-    return;
-  }
-  if (typeof target.deleteMany === 'function') {
-    await target.deleteMany([...ids]);
     return;
   }
   await mapWithConcurrency(ids, BATCH_CONCURRENCY, (id) => target.delete(id));

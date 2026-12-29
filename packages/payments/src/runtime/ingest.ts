@@ -85,13 +85,11 @@ export function crossTenantLookups(ctx: ExecutionContext, provider: string): Ing
       const settled = await Promise.allSettled(
         candidates.map((candidate) => Promise.resolve().then(candidate)),
       );
+      // Walk strictly in priority order: return the first successful tenant match,
+      // and only throw if a rejection occurred at a higher priority than any match.
       for (const result of settled) {
         if (result.status === 'rejected') throw result.reason;
-      }
-      for (const result of settled) {
-        if (result.status === 'fulfilled' && result.value?.tenantId) {
-          return result.value.tenantId;
-        }
+        if (result.value?.tenantId) return result.value.tenantId;
       }
       return null;
     },

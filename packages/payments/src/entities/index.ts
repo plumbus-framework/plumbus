@@ -188,7 +188,6 @@ export const paymentChargeEntity = defineEntity({
     { columns: ['provider', 'providerChargeId'], unique: true },
     { columns: ['merchantAccountId', 'requestId'], unique: true },
     ['providerPaymentId'],
-    ['merchantAccountId', 'status'],
     ['merchantAccountId', 'createdAt'],
     ['merchantAccountId', 'status', 'createdAt'],
     ['clientId'],

@@ -216,6 +216,7 @@ export function createClientCapabilities(runtime: PaymentsRuntime) {
             };
           }> = [];
           const toCreate: Partial<PaymentMethodRow>[] = [];
+          const baseMs = ctx.time.now().getTime();
 
           for (const method of found) {
             if (seen.has(method.id)) continue;
@@ -250,6 +251,9 @@ export function createClientCapabilities(runtime: PaymentsRuntime) {
                 merchantAccountId: merchant.id,
                 provider: provider.id,
                 providerMethodId: method.id,
+                // Monotonic timestamps preserve insertion order across createMany so
+                // `createdAt DESC LIMIT 1` (chargeSavedMethod) picks deterministically.
+                createdAt: new Date(baseMs + toCreate.length),
                 ...fields,
               });
             }
@@ -262,45 +266,31 @@ export function createClientCapabilities(runtime: PaymentsRuntime) {
             }
           }
 
-          const updateOps: Array<
-            | {
-                kind: 'active';
-                existing: PaymentMethodRow;
-                fields: (typeof toUpdate)[number]['fields'];
-              }
-            | { kind: 'remove'; id: string }
-          > = [
-            ...toUpdate.map((entry) => ({ kind: 'active' as const, ...entry })),
-            ...toRemoveIds.map((id) => ({ kind: 'remove' as const, id })),
+          // Execute phases strictly in safe order (creates -> updates -> removals):
+          // syncClientPaymentMethods has external effects so it runs outside an
+          // automatic transaction; a create failure must never destructively remove
+          // or mutate existing rows.
+          const createdRows = await createRows(repo, toCreate);
+          const updatedRows = await mapWithConcurrency(
+            toUpdate,
+            BATCH_CONCURRENCY,
+            async (entry): Promise<PaymentMethodRow> => {
+              const row = await repo.update(entry.existing.id, entry.fields);
+              return {
+                ...row,
+                createdAt: row.createdAt ?? entry.existing.createdAt,
+              };
+            },
+          );
+          await mapWithConcurrency(toRemoveIds, BATCH_CONCURRENCY, async (id) => {
+            await repo.update(id, { status: 'removed' });
+          });
+
+          const activeRows: PaymentMethodRow[] = [
+            ...unchangedActive,
+            ...createdRows,
+            ...updatedRows,
           ];
-
-          type UpdateOutcome = { kind: 'active'; row: PaymentMethodRow } | { kind: 'remove' };
-
-          const [createdResult, updatesResult] = await Promise.allSettled([
-            createRows(repo, toCreate),
-            mapWithConcurrency(updateOps, BATCH_CONCURRENCY, async (op): Promise<UpdateOutcome> => {
-              if (op.kind === 'active') {
-                const row = await repo.update(op.existing.id, op.fields);
-                return {
-                  kind: 'active',
-                  row: {
-                    ...row,
-                    createdAt: row.createdAt ?? op.existing.createdAt,
-                  },
-                };
-              }
-              await repo.update(op.id, { status: 'removed' });
-              return { kind: 'remove' };
-            }),
-          ]);
-          if (createdResult.status === 'rejected') throw createdResult.reason;
-          if (updatesResult.status === 'rejected') throw updatesResult.reason;
-
-          const activeRows: PaymentMethodRow[] = [...unchangedActive, ...createdResult.value];
-          for (const entry of updatesResult.value) {
-            if (entry.kind === 'active') activeRows.push(entry.row);
-          }
-
           activeRows.sort((a, b) => createdAtMs(b) - createdAtMs(a));
           return { paymentMethods: activeRows.slice(0, 50).map(paymentMethodView) };
         },
