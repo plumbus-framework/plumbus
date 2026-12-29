@@ -36,26 +36,40 @@ function getDefinitionsRegistry(
   const len = definitions.length;
   if (len === 0) return undefined;
   const cached = definitionsCache.get(definitions);
+  let snapshot: DecisionDefinition[];
   if (cached !== undefined && cached.snapshot.length === len) {
-    let same = true;
+    let mismatchIndex = -1;
+    let mismatchedValue: DecisionDefinition | undefined;
     for (let i = 0; i < len; i++) {
-      if (cached.snapshot[i] !== definitions[i]) {
-        same = false;
+      const def = definitions[i] as DecisionDefinition;
+      if (cached.snapshot[i] !== def) {
+        mismatchIndex = i;
+        mismatchedValue = def;
         break;
       }
     }
-    if (same) return cached.registry;
+    if (mismatchIndex === -1) return cached.registry;
+    // Reuse the matched prefix and the mismatched element so each definitions[i] is read at most once.
+    snapshot = new Array<DecisionDefinition>(len);
+    for (let i = 0; i < mismatchIndex; i++) {
+      snapshot[i] = cached.snapshot[i] as DecisionDefinition;
+    }
+    snapshot[mismatchIndex] = mismatchedValue as DecisionDefinition;
+    for (let i = mismatchIndex + 1; i < len; i++) {
+      snapshot[i] = definitions[i] as DecisionDefinition;
+    }
+  } else {
+    snapshot = new Array<DecisionDefinition>(len);
+    for (let i = 0; i < len; i++) {
+      snapshot[i] = definitions[i] as DecisionDefinition;
+    }
   }
 
   const registry = new DecisionRegistry();
-  const snapshot: DecisionDefinition[] = [];
   let allFrozenValidated = true;
-  const currentLen = definitions.length;
-  if (currentLen === 0) return undefined;
-  for (let i = 0; i < currentLen; i++) {
-    const def = definitions[i] as DecisionDefinition;
+  for (let i = 0; i < len; i++) {
+    const def = snapshot[i] as DecisionDefinition;
     if (!isValidatedDefinition(def)) allFrozenValidated = false;
-    snapshot.push(def);
     registry.register(def);
   }
   if (allFrozenValidated) {
@@ -89,23 +103,25 @@ function parseCallMeta(call: unknown): ParsedCallMeta | null {
   const model = parseOptionalBoundedString(call.model);
   if (model === null) return null;
 
+  const rawDecision = call.decision;
   let decision: string | Record<string, unknown> | undefined;
-  if (call.decision !== undefined) {
-    if (typeof call.decision === 'string') {
-      const trimmed = call.decision.trim();
+  if (rawDecision !== undefined) {
+    if (typeof rawDecision === 'string') {
+      const trimmed = rawDecision.trim();
       if (trimmed.length === 0 || trimmed.length > 256) return null;
       decision = trimmed;
-    } else if (isObjectRecord(call.decision)) {
-      decision = call.decision;
+    } else if (isObjectRecord(rawDecision)) {
+      decision = rawDecision;
     } else {
       return null;
     }
   }
 
+  const rawQuestions = call.questions;
   let questions: Record<string, unknown> | undefined;
-  if (call.questions !== undefined) {
-    if (!isObjectRecord(call.questions)) return null;
-    questions = call.questions;
+  if (rawQuestions !== undefined) {
+    if (!isObjectRecord(rawQuestions)) return null;
+    questions = rawQuestions;
   }
 
   if ((decision !== undefined) === (questions !== undefined)) return null;

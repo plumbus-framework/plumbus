@@ -26,10 +26,14 @@ const BASE_PAYLOAD_WRAPPER_BYTES = 23;
 /** Byte length of `,"model":` (9). */
 const MODEL_KEY_BYTES = 9;
 
+/** Shared timeout schema used by HTTP transport config validation. */
 export const DecisionTimeoutSchema = z.number().int().min(1).max(300_000);
-export const DecisionSignalSchema = z.instanceof(AbortSignal).optional();
-export const DecisionRoundingSchema = z.number().positive().max(0.01);
 
+/**
+ * Per-call request/option validators below use direct single-pass checks instead of Zod
+ * schemas on the hot path to avoid per-field schema allocations and double property reads
+ * while enforcing identical bounds and immutability guarantees.
+ */
 export function isValidRounding(rounding: unknown): rounding is number | undefined {
   return (
     rounding === undefined ||
@@ -616,32 +620,99 @@ export function validateDecisionResult<Q extends DecisionQuestions>(
 ): DecisionResult<Q> {
   if (!isValidRounding(options.rounding))
     throw new DecisionProviderError(provider, 'configuration', 'Invalid decision rounding');
-  const invalid = () =>
-    new DecisionProviderError(
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new DecisionProviderError(
       provider,
       'invalid_response',
       'Invalid normalized decision result',
       readDecisionFailureMetadata(value),
     );
-  const parsed = PublicResultSchema.safeParse(value);
-  if (!parsed.success || parsed.data.provider !== provider) throw invalid();
-  const result = parsed.data;
-  const answers = Object.fromEntries(
-    Object.entries(result.answers).map(([id, answer]) => {
-      if (questions[id]?.type !== 'probability') return [id, answer];
-      const probability = PublicProbabilitySchema.safeParse(answer);
-      if (!probability.success) throw invalid();
-      return [
-        id,
-        {
-          type: 'noul',
-          noul: probability.data.probability,
-          confidence: probability.data.confidence,
-        },
-      ];
-    }),
-  );
+  }
+
+  // Snapshot top-level result properties once before validating answers so billing
+  // metadata preserved on failure never re-reads getter-backed adapter properties.
+  const readField = (key: string): { ok: true; value: unknown } | { ok: false } => {
+    try {
+      return { ok: true, value: (value as Record<string, unknown>)[key] };
+    } catch {
+      return { ok: false };
+    }
+  };
+  const modelField = readField('model');
+  const usageField = readField('usage');
+  const costField = readField('cost');
+  const costAvailableField = readField('costAvailable');
+  const providerField = readField('provider');
+  const answersField = readField('answers');
+  const latencyMsField = readField('latencyMs');
+  const routingField = readField('routing');
+
+  const parsedModel = modelField.ok ? FailureModelSchema.safeParse(modelField.value) : null;
+  const parsedUsage = usageField.ok ? UsageSchema.safeParse(usageField.value) : null;
+  const parsedCost = costField.ok ? FailureCostSchema.safeParse(costField.value) : null;
+  const failureMetadata: { model?: string; usage?: DecisionUsage; cost?: number | null } = {
+    ...(parsedModel?.success ? { model: parsedModel.data } : {}),
+    ...(parsedUsage?.success ? { usage: parsedUsage.data } : {}),
+    ...(parsedCost?.success
+      ? {
+          cost:
+            costAvailableField.ok && costAvailableField.value === false ? null : parsedCost.data,
+        }
+      : {}),
+  };
+
+  const invalid = () =>
+    new DecisionProviderError(
+      provider,
+      'invalid_response',
+      'Invalid normalized decision result',
+      failureMetadata,
+    );
+
+  if (
+    !providerField.ok ||
+    !modelField.ok ||
+    !usageField.ok ||
+    !costField.ok ||
+    !costAvailableField.ok ||
+    !answersField.ok ||
+    !latencyMsField.ok ||
+    !routingField.ok ||
+    !parsedModel?.success ||
+    !parsedUsage?.success ||
+    !parsedCost?.success
+  ) {
+    throw invalid();
+  }
+
   try {
+    const parsed = PublicResultSchema.safeParse({
+      provider: providerField.value,
+      model: parsedModel.data,
+      usage: parsedUsage.data,
+      cost: parsedCost.data,
+      costAvailable: costAvailableField.value,
+      latencyMs: latencyMsField.value,
+      answers: answersField.value,
+      routing: routingField.value,
+    });
+    if (!parsed.success || parsed.data.provider !== provider) throw invalid();
+    const result = parsed.data;
+    const answers = Object.fromEntries(
+      Object.entries(result.answers).map(([id, answer]) => {
+        if (questions[id]?.type !== 'probability') return [id, answer];
+        const probability = PublicProbabilitySchema.safeParse(answer);
+        if (!probability.success) throw invalid();
+        return [
+          id,
+          {
+            type: 'noul',
+            noul: probability.data.probability,
+            confidence: probability.data.confidence,
+          },
+        ];
+      }),
+    );
     const normalized = parseDecisionResponse(
       {
         model: result.model,

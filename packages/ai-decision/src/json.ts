@@ -12,10 +12,8 @@ export function isWellFormedString(value: string): boolean {
   return (value as string & { isWellFormed(): boolean }).isWellFormed();
 }
 
-export interface ValidatedFrozenJsonMeta {
+interface ValidatedFrozenJsonMeta {
   readonly containerDepth: number;
-  json?: string;
-  bytes?: number;
 }
 
 const validatedFrozenJson = new WeakMap<object, ValidatedFrozenJsonMeta>();
@@ -202,50 +200,6 @@ export function cloneMutableDecisionJson<T extends DecisionJson>(value: T): T {
     out[key] = cloneMutableDecisionJson(record[key] as DecisionJson);
   }
   return out as T;
-}
-
-/**
- * Serializes an already-validated DecisionJson value, reusing cached JSON strings
- * for deeply-frozen validated subtrees (e.g. `{ state, questions, model }`).
- */
-export function stringifyDecisionJson(value: DecisionJson): string {
-  if (value !== null && typeof value === 'object') {
-    const cached = validatedFrozenJson.get(value);
-    if (cached?.json !== undefined) return cached.json;
-    if (!Array.isArray(value)) {
-      let hasCachedChild = false;
-      const record = value as Record<string, DecisionJson>;
-      for (const key in record) {
-        if (!Object.hasOwn(record, key)) continue;
-        const child = record[key];
-        if (
-          child !== null &&
-          typeof child === 'object' &&
-          validatedFrozenJson.get(child)?.json !== undefined
-        ) {
-          hasCachedChild = true;
-          break;
-        }
-      }
-      if (hasCachedChild) {
-        let out = '{';
-        let first = true;
-        for (const key in record) {
-          if (!Object.hasOwn(record, key)) continue;
-          if (!first) out += ',';
-          first = false;
-          const child = record[key] as DecisionJson;
-          const childJson =
-            child !== null && typeof child === 'object'
-              ? validatedFrozenJson.get(child)?.json
-              : undefined;
-          out += `${JSON.stringify(key)}:${childJson ?? JSON.stringify(child)}`;
-        }
-        return `${out}}`;
-      }
-    }
-  }
-  return JSON.stringify(value);
 }
 
 const UnicodeString = z

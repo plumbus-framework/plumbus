@@ -781,14 +781,17 @@ describe('runDecision cache invalidation, hooks.secure boundaries, and failure c
   it('snapshots accessor-backed definitions arrays without double-reading elements', async () => {
     const defA = defineDecision({ name: 'alpha', questions: baseQuestions, model: 'model-a' });
     const defB = defineDecision({ name: 'beta', questions: baseQuestions, model: 'model-b' });
+    const defC = defineDecision({ name: 'gamma', questions: baseQuestions, model: 'model-c' });
+    const sequence = [defA, defB, defC];
     let reads = 0;
     const definitions: DecisionDefinition[] = [];
     Object.defineProperty(definitions, '0', {
       enumerable: true,
       configurable: true,
       get() {
+        const next = sequence[reads] ?? defC;
         reads += 1;
-        return reads === 1 ? defA : defB;
+        return next;
       },
     });
     definitions.length = 1;
@@ -808,14 +811,227 @@ describe('runDecision cache invalidation, hooks.secure boundaries, and failure c
     };
     const config = { providers: { mock: adapter }, defaultProvider: 'mock', definitions };
 
-    // First call must read index 0 only once (snapshot must hold defA, matching the registry)
+    // Call 1 reads index 0 once -> A
     await runDecision({ decision: 'alpha', state: 's' }, config, hooks);
     expect(reads).toBe(1);
     expect(seenModels).toEqual(['model-a']);
 
-    // Second call sees defB from the getter, invalidates the defA snapshot, and resolves defB
+    // Call 2 reads index 0 once -> B (mismatch must reuse B, never re-read into C)
     await runDecision({ decision: 'beta', state: 's' }, config, hooks);
+    expect(reads).toBe(2);
     expect(seenModels).toEqual(['model-a', 'model-b']);
+
+    // Call 3 reads index 0 once -> C
+    await runDecision({ decision: 'gamma', state: 's' }, config, hooks);
+    expect(reads).toBe(3);
+    expect(seenModels).toEqual(['model-a', 'model-b', 'model-c']);
+
+    // Multi-element array: mismatch at index 1 must reuse matched index 0 without re-reading it
+    let idx0Reads = 0;
+    let idx1Reads = 0;
+    const multiDefs: DecisionDefinition[] = [];
+    Object.defineProperty(multiDefs, '0', {
+      enumerable: true,
+      configurable: true,
+      get() {
+        idx0Reads += 1;
+        return defA;
+      },
+    });
+    Object.defineProperty(multiDefs, '1', {
+      enumerable: true,
+      configurable: true,
+      get() {
+        idx1Reads += 1;
+        return idx1Reads === 1 ? defB : defC;
+      },
+    });
+    multiDefs.length = 2;
+    const multiConfig = {
+      providers: { mock: adapter },
+      defaultProvider: 'mock',
+      definitions: multiDefs,
+    };
+
+    await runDecision({ decision: 'beta', state: 's' }, multiConfig, hooks);
+    expect(idx0Reads).toBe(1);
+    expect(idx1Reads).toBe(1);
+
+    await runDecision({ decision: 'gamma', state: 's' }, multiConfig, hooks);
+    expect(idx0Reads).toBe(2);
+    expect(idx1Reads).toBe(2);
+    expect(seenModels.at(-1)).toBe('model-c');
+  });
+
+  it('reads call.decision and call.questions only once in runDecision', async () => {
+    const defA = defineDecision({ name: 'alpha', questions: baseQuestions, model: 'model-a' });
+    const adapter: DecisionProviderAdapter = {
+      name: 'mock',
+      async decide() {
+        return makeSuccessResult('mock');
+      },
+    };
+    const hooks: DecisionRuntimeHooks = {
+      secure: (x) => x,
+      checkBudget: () => {},
+      record: async () => {},
+    };
+    const config = { providers: { mock: adapter }, defaultProvider: 'mock', definitions: [defA] };
+
+    // Changing string decision getter (would throw TypeError on .trim() if read more than once)
+    let decisionReads = 0;
+    const callWithGetter = {
+      state: 's',
+      get decision() {
+        decisionReads += 1;
+        return (decisionReads === 1 ? 'alpha' : 123) as unknown as string;
+      },
+    };
+    await expect(runDecision(callWithGetter, config, hooks)).resolves.toMatchObject({
+      provider: 'mock',
+    });
+    expect(decisionReads).toBe(1);
+
+    // Changing questions getter (would fail validation if read more than once)
+    let questionsReads = 0;
+    const callWithQuestionsGetter = {
+      state: 's',
+      get questions() {
+        questionsReads += 1;
+        return (questionsReads === 1 ? baseQuestions : null) as unknown as typeof baseQuestions;
+      },
+    };
+    await expect(runDecision(callWithQuestionsGetter, config, hooks)).resolves.toMatchObject({
+      provider: 'mock',
+    });
+    expect(questionsReads).toBe(1);
+  });
+
+  it('preserves parsed billing metadata when answer validation fails with a changing cost getter', async () => {
+    let directCostReads = 0;
+    const makeInvalidAdapterResult = (onRead: () => void) => ({
+      provider: 'billing-test',
+      model: 'mock-1',
+      usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 },
+      get cost() {
+        onRead();
+        return directCostReads === 1 ? 0.5 : undefined;
+      },
+      costAvailable: true,
+      latencyMs: 5,
+      answers: {
+        route: {
+          type: 'choice',
+          choice: 'nonexistent',
+          probabilities: { billing: 0.8, support: 0.2 },
+          confidence: 0.85,
+        },
+        urgent: { type: 'probability', probability: 0.6, confidence: 0.9 },
+      },
+    });
+
+    let thrown: unknown;
+    try {
+      validateDecisionResult(
+        makeInvalidAdapterResult(() => {
+          directCostReads += 1;
+        }),
+        baseQuestions,
+        'billing-test',
+      );
+    } catch (error) {
+      thrown = error;
+    }
+    expect(directCostReads).toBe(1);
+    expect(thrown).toBeInstanceOf(DecisionProviderError);
+    expect(thrown).toMatchObject({
+      provider: 'billing-test',
+      kind: 'invalid_response',
+      model: 'mock-1',
+      usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 },
+      cost: 0.5,
+    });
+
+    // End-to-end through runDecision: hooks.record must receive cost: 0.5 (not null)
+    let runtimeCostReads = 0;
+    const records: DecisionCallRecord[] = [];
+    const adapter: DecisionProviderAdapter = {
+      name: 'billing-test',
+      async decide<const Q extends DecisionQuestions>() {
+        return {
+          provider: 'billing-test',
+          model: 'mock-1',
+          usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 },
+          get cost() {
+            runtimeCostReads += 1;
+            return runtimeCostReads === 1 ? 0.5 : undefined;
+          },
+          costAvailable: true,
+          latencyMs: 5,
+          answers: {
+            route: {
+              type: 'choice',
+              choice: 'nonexistent',
+              probabilities: { billing: 0.8, support: 0.2 },
+              confidence: 0.85,
+            },
+            urgent: { type: 'probability', probability: 0.6, confidence: 0.9 },
+          },
+        } as unknown as DecisionResult<Q>;
+      },
+    };
+    await expect(
+      runDecision(
+        { state: 's', questions: baseQuestions },
+        { providers: { 'billing-test': adapter }, defaultProvider: 'billing-test' },
+        {
+          secure: (x) => x,
+          checkBudget: () => {},
+          record: async (rec) => {
+            records.push(rec);
+          },
+        },
+      ),
+    ).rejects.toMatchObject({ kind: 'invalid_response', cost: 0.5 });
+    expect(runtimeCostReads).toBe(1);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({
+      status: 'failed',
+      model: 'mock-1',
+      usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 },
+      cost: 0.5,
+    });
+  });
+
+  it('normalizes DecisionProviderError thrown by a body getter during HTTP serialization', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    const post = createDecisionHttpTransport('trusted-provider', {
+      baseUrl: 'https://example.test/v1',
+      fetch,
+    });
+
+    const hostileBody = {
+      get state() {
+        throw new DecisionProviderError('spoofed', 'provider_error' as never, 'secret');
+      },
+    };
+
+    let caught: unknown;
+    try {
+      await post(hostileBody);
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(fetch).not.toHaveBeenCalled();
+    expect(caught).toBeInstanceOf(DecisionProviderError);
+    expect(caught).toMatchObject({
+      provider: 'trusted-provider',
+      kind: 'invalid_request',
+      message: 'Decision request is not serializable JSON',
+    });
+    expect(JSON.stringify(caught)).not.toContain('spoofed');
+    expect(JSON.stringify(caught)).not.toContain('secret');
   });
 
   it('handles aborted AbortSignal, slow adapter timeout, and dropped connection during runDecision', async () => {

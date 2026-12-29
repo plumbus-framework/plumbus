@@ -1,12 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from '@plumbus/core/zod';
 import { DecisionProviderError } from './errors/index.js';
-import {
-  cloneValidDecisionJson,
-  DecisionJsonTextSchema,
-  INVALID_JSON,
-  stringifyDecisionJson,
-} from './json.js';
+import { cloneValidDecisionJson, DecisionJsonTextSchema, INVALID_JSON } from './json.js';
 import type { DecisionHttpConfig, DecisionRequest } from './types.js';
 import { DecisionTimeoutSchema } from './validation.js';
 
@@ -126,27 +121,19 @@ export function createDecisionHttpTransport(
     /** Set when the caller stopped a retry; its reason is reported unchanged. */
     let stopped: { reason: unknown } | undefined;
     try {
-      let serialized: string;
+      let serialized: string | undefined;
       try {
         const cloned = cloneValidDecisionJson(body, 0, false, true);
-        if (cloned === INVALID_JSON) {
-          throw new DecisionProviderError(
-            provider,
-            'invalid_request',
-            'Decision request is not serializable JSON',
-          );
+        if (cloned !== INVALID_JSON) {
+          const raw = JSON.stringify(cloned.value);
+          if (typeof raw === 'string') {
+            serialized = raw;
+          }
         }
-        const raw = stringifyDecisionJson(cloned.value);
-        if (typeof raw !== 'string') {
-          throw new DecisionProviderError(
-            provider,
-            'invalid_request',
-            'Decision request is not serializable JSON',
-          );
-        }
-        serialized = raw;
-      } catch (error) {
-        if (error instanceof DecisionProviderError) throw error;
+      } catch {
+        // Normalize all cloning/serialization errors so untrusted getters cannot smuggle DecisionProviderError.
+      }
+      if (serialized === undefined) {
         throw new DecisionProviderError(
           provider,
           'invalid_request',
