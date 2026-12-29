@@ -950,4 +950,43 @@ describe('request-rate pacing and HTTP 429 retry', () => {
 
     expect(attempts).toBe(1 + STRIPE_CATALOG_MAX_RATE_LIMIT_RETRIES);
   });
+
+  it('propagates 429 immediately without retrying early when Retry-After exceeds retryMaxDelayMs', async () => {
+    const catalog = buildCatalog(1, 0, 0, 0);
+    let attempts = 0;
+    const env = createFakeCatalogStripe({
+      failOn: (req) => {
+        if (req.method === 'GET' && req.path === '/v1/entitlements/features') {
+          attempts += 1;
+          return {
+            status: 429,
+            headers: {
+              'Stripe-Rate-Limited-Reason': 'rate_limit',
+              'Retry-After': '60',
+            },
+            body: {
+              error: {
+                type: 'rate_limit_error',
+                code: 'rate_limit',
+                message: 'Retry in 60 seconds',
+              },
+            },
+          };
+        }
+        return null;
+      },
+    });
+
+    const startedAt = performance.now();
+    await expect(
+      reconcileCatalog(env.stripe, catalog, true, {
+        maxRequestsPerSecond: Number.POSITIVE_INFINITY,
+        retryMaxDelayMs: 10_000,
+      }),
+    ).rejects.toThrow('Retry in 60 seconds');
+    const elapsedMs = performance.now() - startedAt;
+
+    expect(attempts).toBe(1);
+    expect(elapsedMs).toBeLessThan(1_000);
+  });
 });

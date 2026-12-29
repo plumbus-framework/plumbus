@@ -37,7 +37,7 @@ export const STRIPE_CATALOG_MAX_RATE_LIMIT_RETRIES = 3;
 /** Default base backoff delay (ms) for 429 retries when `Retry-After` is absent. */
 const STRIPE_CATALOG_RETRY_BASE_DELAY_MS = 250;
 
-/** Maximum single backoff delay (ms) for 429 retries (including `Retry-After`). */
+/** Maximum single backoff delay (ms) for 429 retries; `Retry-After` values exceeding this propagate immediately. */
 const STRIPE_CATALOG_RETRY_MAX_DELAY_MS = 10_000;
 
 export interface RequestPacer {
@@ -96,7 +96,7 @@ export interface CatalogExecutionOptions {
   maxRateLimitRetries?: number;
   /** Base backoff delay (ms) for 429 retries without `Retry-After`. Defaults to 250. */
   retryBaseDelayMs?: number;
-  /** Maximum backoff delay (ms) for 429 retries. Defaults to 10_000. */
+  /** Maximum backoff delay (ms) for 429 retries; `Retry-After` values above this propagate immediately. Defaults to 10_000. */
   retryMaxDelayMs?: number;
 }
 
@@ -143,8 +143,11 @@ function parseRetryAfterMs(err: unknown): number | null {
 /**
  * Execute a Stripe API call with optional request pacing and bounded retry for
  * HTTP 429 rate-limit responses (which the `stripe` SDK does not automatically
- * retry). Respects `Retry-After` when present and otherwise applies exponential
- * backoff with equal jitter. Non-429 errors are rethrown immediately.
+ * retry). Respects `Retry-After` when present (propagating the 429 immediately
+ * when `Retry-After` exceeds `maxDelayMs` rather than retrying early) and
+ * otherwise applies exponential backoff with equal jitter. Non-429 errors are
+ * rethrown immediately by this wrapper (the `stripe` SDK still applies its own
+ * `maxNetworkRetries` for transient network/5xx errors).
  */
 export async function withStripeRateLimitRetry<T>(
   fn: () => Promise<T>,
@@ -165,6 +168,9 @@ export async function withStripeRateLimitRetry<T>(
         throw err;
       }
       const retryAfterMs = parseRetryAfterMs(err);
+      if (retryAfterMs !== null && retryAfterMs > maxDelayMs) {
+        throw err;
+      }
       const expDelay = Math.min(maxDelayMs, baseDelayMs * 2 ** attempt);
       const backoffMs =
         retryAfterMs !== null
