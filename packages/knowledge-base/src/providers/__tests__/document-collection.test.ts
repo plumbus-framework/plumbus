@@ -616,6 +616,48 @@ describe('documentCollection', () => {
       }
     });
 
+    it('isolates shared request scope.custom and handles null frontmatter scope with custom rankers', async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'kb-docs-req-scope-iso-'));
+      try {
+        await writeFile(join(dir, '01-shared.md'), '---\nkind: shared\n---\nShared body', 'utf8');
+        await writeFile(join(dir, '02-null.md'), '---\nkind: null\n---\nNull scoped body', 'utf8');
+
+        const sharedCustom: Record<string, string> = { plan: 'pro' };
+        const provider = documentCollection({
+          root: dir,
+          frontmatterParser: (raw) => {
+            if (raw.includes('kind: null')) {
+              return { scope: null as unknown as Record<string, never> };
+            }
+            return { scope: { locale: 'en', custom: sharedCustom } };
+          },
+        });
+
+        const firstOut = await provider.getBlock(
+          ctx,
+          { locale: 'en', custom: sharedCustom },
+          {
+            ranker: (filtered, reqScope) => {
+              if (reqScope.custom) {
+                reqScope.custom.plan = 'tampered';
+              }
+              return filtered;
+            },
+          },
+        );
+        expect(firstOut).toBe('Shared body\n\nNull scoped body');
+        expect(sharedCustom.plan).toBe('pro');
+
+        // Subsequent request still matches original cached custom scope and null-scoped doc.
+        expect(await provider.getBlock(ctx, { locale: 'en', custom: { plan: 'pro' } })).toBe(
+          'Shared body\n\nNull scoped body',
+        );
+        expect(await provider.getBlock(ctx, { locale: 'he' })).toBe('Null scoped body');
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
     it('reloads indexed cache on TTL expiry and does not poison cache on loader errors', async () => {
       const dir = await mkdtemp(join(tmpdir(), 'kb-docs-ttl-err-'));
       let now = 1_000_000;

@@ -49,9 +49,9 @@ await registry.get('help-kb').getBlock(ctx, { audience: 'user' }, { maxTokens: 5
 ```
 
 - Unscoped blocks match any request (wildcard).
-- Blocks are indexed in an in-memory 3-dimension scope index (`tenantId`, `locale`, `audience`) for O(1) bucket lookup and direct packing under the default `scopeSpecificityRanker`. If a caller mutates a block's `scope` object after creation, indexed dimensions are revalidated on lookup and the index is lazily rebuilt.
+- Blocks are indexed in an in-memory 3-dimension scope index (`tenantId`, `locale`, `audience`) for O(1) bucket lookup and direct packing under the default `scopeSpecificityRanker`. Block scopes are treated as immutable after registration: narrowing or revoking a block's scope in place fails closed immediately on visited buckets, while widening or reassigning a block to a different tenant/locale/audience requires creating a new provider.
 - Order matters as tie-breaker after specificity ranking. `documentCollection` loads files depth-first in byte order of their names within each directory (as in 0.3.1), so a numeric prefix such as `01-` controls which documents come first and survive `maxTokens`, `maxFiles` and `maxTotalBytes`.
-- Optional `ranker` on the provider factory replaces default `scopeSpecificityRanker` and receives request-local shallow copies of matching blocks (including cloned `scope` and `scope.custom`).
+- Optional `ranker` on the provider factory replaces default `scopeSpecificityRanker` and receives request-local shallow copies of matching blocks and the request `scope` (including cloned `scope.custom`).
 - Optional `ranker` on `defineKnowledgeSource` applies when the registry calls `getBlock` and the provider does not pass a per-call override (provider ranker wins).
 
 ---
@@ -85,7 +85,7 @@ const helpKb = defineKnowledgeSource({
 **Default resolution (no `getCatalog`):**
 
 1. Precompute normalized namespace/key entries once at factory time from `definitions` or `keysByNamespace` (preserving JavaScript object key enumeration order, including ascending integer keys).
-2. Stream entries per request, evaluating `keyFilter` on every call so dynamic closure-based filters take effect immediately without rebuilding the provider, and stop resolving once `maxTokens` is filled.
+2. Stream entries per request, reading `opts.keyFilter` dynamically on every call (preserving `this === opts` for method-based filters) so dynamic or replaced filters take effect immediately without rebuilding the provider, and stop resolving once `maxTokens` is filled.
 3. If `scope.locale === ctx.translations.locale` → resolve via `ctx.translations.t(key)`.
 4. Else → resolve from `definitions` (falling back to `defaultLocale`, or `createTranslationResolver(definitions).t(locale, key)` when a namespace contains `.`).
 
@@ -170,7 +170,8 @@ The **built-in** frontmatter parser recognizes only `audience`, `locale`, and `t
 - **Lazy** first read; cached in an indexed scope cache for provider instance lifetime (or until `ttlMs` expires).
 - Concurrent first load is promise-memoized.
 - Failed first load clears memo so retry works; TTL reload errors keep the loader unblocked for subsequent retries.
-- Custom rankers receive request-local shallow copies of matching blocks (including cloned `scope` and `scope.custom`), preventing cross-request contamination.
+- Block scopes are treated as immutable after load: narrowing or revoking a block's scope in place fails closed immediately on visited buckets, while widening or reassigning a block to a different tenant/locale/audience requires creating a new provider or reloading the document collection on `ttlMs` expiry.
+- Custom rankers receive request-local shallow copies of matching blocks and the request `scope` (including cloned `scope.custom`), preventing cross-request contamination.
 - **No file watching** — redeploy or recreate registry to pick up edits (or configure `ttlMs`).
 
 **Load limits** (treat `root` as untrusted when other people can write to it):

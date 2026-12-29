@@ -151,4 +151,69 @@ describe('staticBlocks', () => {
       'reclassified-doc\n\npublic-doc',
     );
   });
+
+  it('isolates cached block scope.custom when request scope shares the same custom reference', async () => {
+    const sharedCustom: Record<string, string> = { plan: 'pro' };
+    const sharedProvider = staticBlocks({
+      blocks: [
+        { text: 'pro-policy', scope: { locale: 'en', custom: sharedCustom } },
+        { text: 'public-doc' },
+      ],
+    });
+
+    const firstOut = await sharedProvider.getBlock(
+      ctx,
+      { locale: 'en', custom: sharedCustom },
+      {
+        ranker: (filtered, reqScope) => {
+          reqScope.tenantId = 'tampered-tenant';
+          if (reqScope.custom) {
+            reqScope.custom.plan = 'tampered';
+          }
+          return filtered;
+        },
+      },
+    );
+    expect(firstOut).toBe('pro-policy\n\npublic-doc');
+    expect(sharedCustom.plan).toBe('pro');
+
+    // Subsequent requests still observe the original cached block's scope.custom unchanged.
+    expect(await sharedProvider.getBlock(ctx, { locale: 'en', custom: { plan: 'pro' } })).toBe(
+      'pro-policy\n\npublic-doc',
+    );
+    expect(
+      await sharedProvider.getBlock(
+        ctx,
+        { locale: 'en', custom: { plan: 'pro' } },
+        {
+          ranker: (filtered) => {
+            expect(filtered[0]?.scope?.custom).toEqual({ plan: 'pro' });
+            return filtered;
+          },
+        },
+      ),
+    ).toBe('pro-policy\n\npublic-doc');
+  });
+
+  it('handles null block.scope with a custom ranker without throwing TypeError', async () => {
+    const providerWithNullScope = staticBlocks({
+      blocks: [
+        { text: 'yaml-null-scope', scope: null as unknown as Record<string, never> },
+        { text: 'scoped-doc', scope: { tenantId: 't1' } },
+      ],
+    });
+
+    const out = await providerWithNullScope.getBlock(
+      ctx,
+      { tenantId: 't1' },
+      {
+        ranker: (filtered) => {
+          expect(filtered[0]?.scope).toBeUndefined();
+          return filtered;
+        },
+      },
+    );
+    expect(out).toBe('yaml-null-scope\n\nscoped-doc');
+    expect(await providerWithNullScope.getBlock(ctx, { tenantId: 't2' })).toBe('yaml-null-scope');
+  });
 });

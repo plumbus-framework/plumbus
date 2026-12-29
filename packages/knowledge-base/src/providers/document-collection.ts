@@ -7,7 +7,7 @@ import type { ScoredBlock } from '../types/result.js';
 import type { KnowledgeScope } from '../types/scope.js';
 import { KnowledgeError, KnowledgeErrorCode } from '../internal/knowledge-error.js';
 import { scopeSpecificityRanker } from '../ranker/scope-specificity.js';
-import { type ScopeIndex, createScopeIndex } from '../ranker/scope-index.js';
+import { type ScopeIndex, cloneScope, createScopeIndex } from '../ranker/scope-index.js';
 import { packBlocks } from '../ranker/pack-blocks.js';
 
 interface ParsedDoc {
@@ -224,7 +224,7 @@ export function documentCollection(opts: {
         return index.getPacked(scope, maxTokens);
       }
       const filtered = index.filter(scope);
-      const ranked = activeRanker(filtered, scope);
+      const ranked = activeRanker(filtered, cloneScope(scope));
       return packBlocks(ranked, maxTokens);
     },
     async getTools() {

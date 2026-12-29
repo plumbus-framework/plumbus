@@ -17,9 +17,12 @@ type BucketRoot = Map<DimKey, Map<DimKey, Map<DimKey, ScoredBlock[]>>>;
  * 3-dimension inverted bucket index over `(tenantId, locale, audience)` with wildcard slots.
  * Every lookup probes at most 2 × 2 × 2 = 8 buckets in O(1) Map lookups.
  *
- * Indexed dimensions on every matched candidate are revalidated against live `block.scope`
- * values; if a caller mutates a block's scope after indexing, the index is lazily rebuilt
- * before returning results so stale bucket membership can never leak across tenants.
+ * Block scopes are treated as immutable after registration/load. As a fail-closed safeguard,
+ * indexed dimensions on every candidate in visited buckets are revalidated against live
+ * `block.scope` values so narrowing or revoking a block's scope in place fails closed
+ * immediately and never leaks to the old tenant, locale, or audience. Widening or reassigning
+ * a block to a different tenant/locale/audience is not tracked across unvisited buckets and
+ * requires creating a new provider (or reloading the document collection on TTL expiry).
  *
  * Precondition: `blocks` are inserted in descending `score` order with unique scores
  * (as produced by `staticBlocks` and `documentCollection`, where `score = total - index`).
@@ -40,13 +43,17 @@ const EMPTY_INDEX: ScopeIndex = {
   getPacked: () => '',
 };
 
+export function cloneScope(scope: KnowledgeScope): KnowledgeScope {
+  if (!scope) return scope;
+  return scope.custom ? { ...scope, custom: { ...scope.custom } } : { ...scope };
+}
+
 function cloneScoredBlock(block: ScoredBlock): ScoredBlock {
   const s = block.scope;
-  if (s === undefined) {
+  if (!s) {
     return { text: block.text, score: block.score };
   }
-  const clonedScope: KnowledgeScope = s.custom ? { ...s, custom: { ...s.custom } } : { ...s };
-  return { text: block.text, score: block.score, scope: clonedScope };
+  return { text: block.text, score: block.score, scope: cloneScope(s) };
 }
 
 function buildBuckets(blocks: readonly ScoredBlock[]): BucketRoot {

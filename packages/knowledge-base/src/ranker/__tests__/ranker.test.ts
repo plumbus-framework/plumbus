@@ -144,7 +144,7 @@ describe('createScopeIndex', () => {
     expect(index.getPacked(tenantBScope)).toBe('shared-doc\n\nglobal-doc');
   });
 
-  it('revalidates mutated block scopes and rebuilds stale buckets to prevent tenant leaks', () => {
+  it('fails closed on visited buckets when a block scope is narrowed or reassigned, without tracking unvisited buckets', () => {
     const mutableScope: { tenantId?: string; locale?: string; audience?: string } = {};
     const blocks: ScoredBlock[] = [
       { text: 'initially-global', score: 2, scope: mutableScope },
@@ -154,21 +154,50 @@ describe('createScopeIndex', () => {
 
     expect(index.getPacked({ tenantId: 'tenant-b' })).toBe('initially-global\n\nalways-global');
 
-    // Narrow the global block to tenant-a after indexing.
+    // Narrow the global block to tenant-a after indexing: tenant-b fails closed immediately.
     mutableScope.tenantId = 'tenant-a';
-
-    // Tenant B must never see the block (both getPacked and filter).
     expect(index.getPacked({ tenantId: 'tenant-b' })).toBe('always-global');
     expect(index.filter({ tenantId: 'tenant-b' }).map((b) => b.text)).toEqual(['always-global']);
-
-    // Tenant A sees it with updated specificity (ranked above always-global).
     expect(index.getPacked({ tenantId: 'tenant-a' })).toBe('initially-global\n\nalways-global');
 
-    // Re-narrow to another tenant and verify tenant-a no longer sees it.
+    // Reassign tenant-a -> tenant-c and query the NEW scope (tenant-c) FIRST:
+    // tenant-c does not visit tenant-a's bucket, so it fails closed rather than seeing the moved block.
     mutableScope.tenantId = 'tenant-c';
+    expect(index.getPacked({ tenantId: 'tenant-c' })).toBe('always-global');
+    expect(index.filter({ tenantId: 'tenant-c' }).map((b) => b.text)).toEqual(['always-global']);
+
+    // Querying the OLD scope (tenant-a) fails closed immediately with zero leak.
     expect(index.getPacked({ tenantId: 'tenant-a' })).toBe('always-global');
     expect(index.filter({ tenantId: 'tenant-a' }).map((b) => b.text)).toEqual(['always-global']);
-    expect(index.getPacked({ tenantId: 'tenant-c' })).toBe('initially-global\n\nalways-global');
+  });
+
+  it('prevents leaks on tenant-a immediately after reassigning tenant-a -> tenant-c', () => {
+    const mutableScope: { tenantId?: string } = { tenantId: 'tenant-a' };
+    const index = createScopeIndex([
+      { text: 'tenant-secret', score: 2, scope: mutableScope },
+      { text: 'always-global', score: 1 },
+    ]);
+
+    expect(index.getPacked({ tenantId: 'tenant-a' })).toBe('tenant-secret\n\nalways-global');
+
+    mutableScope.tenantId = 'tenant-c';
+
+    // Querying tenant-a directly after reassignment never leaks the block.
+    expect(index.getPacked({ tenantId: 'tenant-a' })).toBe('always-global');
+    expect(index.filter({ tenantId: 'tenant-a' }).map((b) => b.text)).toEqual(['always-global']);
+  });
+
+  it('treats null block.scope as unscoped without throwing in filter() or getPacked()', () => {
+    const index = createScopeIndex([
+      { text: 'null-scoped', score: 2, scope: null as unknown as ScoredBlock['scope'] },
+      { text: 'tenant-doc', score: 1, scope: { tenantId: 't1' } },
+    ]);
+
+    const filtered = index.filter({ tenantId: 't1' });
+    expect(filtered.map((b) => b.text)).toEqual(['null-scoped', 'tenant-doc']);
+    expect(filtered[0]?.scope).toBeUndefined();
+    expect(index.getPacked({ tenantId: 't1' })).toBe('tenant-doc\n\nnull-scoped');
+    expect(index.getPacked({ tenantId: 't2' })).toBe('null-scoped');
   });
 });
 

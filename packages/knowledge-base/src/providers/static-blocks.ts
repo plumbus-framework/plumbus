@@ -3,7 +3,7 @@ import type { ScoredBlock } from '../types/result.js';
 import type { KnowledgeScope } from '../types/scope.js';
 import { KnowledgeError, KnowledgeErrorCode } from '../internal/knowledge-error.js';
 import { scopeSpecificityRanker } from '../ranker/scope-specificity.js';
-import { createScopeIndex } from '../ranker/scope-index.js';
+import { cloneScope, createScopeIndex } from '../ranker/scope-index.js';
 import { packBlocks } from '../ranker/pack-blocks.js';
 
 export function staticBlocks(opts: {
@@ -25,7 +25,7 @@ export function staticBlocks(opts: {
         return index.getPacked(scope, maxTokens);
       }
       const filtered = index.filter(scope);
-      const ranked = activeRanker(filtered, scope);
+      const ranked = activeRanker(filtered, cloneScope(scope));
       return packBlocks(ranked, maxTokens);
     },
     async getTools() {

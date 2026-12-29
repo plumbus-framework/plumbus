@@ -142,6 +142,110 @@ describe('translationCatalog', () => {
     });
   });
 
+  it('preserves this-binding on method-based opts.keyFilter across default and custom catalog paths', async () => {
+    const ctx = createExecutionContext({
+      auth: createTestAuth(),
+      data: createTestData(),
+      translations: { locale: 'en', t: (k) => `live:${k}` },
+    });
+
+    const defOpts = {
+      namespaces: ['common'],
+      definitions: [helpTranslations],
+      prefix: 'gr',
+      keyFilter(this: { prefix: string }, key: string) {
+        return key.startsWith(this.prefix);
+      },
+    };
+    const defProvider = translationCatalog(defOpts);
+    expect(await defProvider.getBlock(ctx, { locale: 'en' })).toBe(
+      'greeting: live:common.greeting',
+    );
+    expect(await defProvider.getBlock(ctx, { locale: 'he' })).toBe('greeting: שלום');
+    expect(await defProvider.getBlock(ctx, { locale: 'he' }, { maxTokens: 50 })).toBe(
+      'greeting: שלום',
+    );
+
+    // Mutating property accessed via `this` takes effect immediately.
+    defOpts.prefix = 'fa';
+    expect(await defProvider.getBlock(ctx, { locale: 'en' })).toBe(
+      'farewell: live:common.farewell',
+    );
+    expect(await defProvider.getBlock(ctx, { locale: 'en' }, { maxTokens: 50 })).toBe(
+      'farewell: live:common.farewell',
+    );
+
+    const customOpts = {
+      namespaces: ['common'],
+      prefix: 'ok_',
+      getCatalog: () => ({ common: { ok_one: 'yes', skip_two: 'no' } }),
+      keyFilter(this: { prefix: string }, key: string) {
+        return key.startsWith(this.prefix);
+      },
+    };
+    const customProvider = translationCatalog(customOpts);
+    expect(await customProvider.getBlock(ctx, { locale: 'en' })).toBe('ok_one: yes');
+
+    const keysOnlyOpts = {
+      namespaces: ['common'],
+      keysByNamespace: { common: ['greeting'] },
+      allow: false,
+      keyFilter(this: { allow: boolean }) {
+        return this.allow;
+      },
+    };
+    const keysOnlyProvider = translationCatalog(keysOnlyOpts);
+    expect(await keysOnlyProvider.getBlock(ctx, { locale: 'he' })).toBe('');
+    keysOnlyOpts.allow = true;
+    await expect(keysOnlyProvider.getBlock(ctx, { locale: 'he' })).rejects.toMatchObject({
+      code: KnowledgeErrorCode.translationUnavailable,
+    });
+  });
+
+  it('reads replaced opts.keyFilter dynamically after construction (from undefined or allow-all)', async () => {
+    const ctx = createExecutionContext({
+      auth: createTestAuth(),
+      data: createTestData(),
+      translations: { locale: 'en', t: (k) => `live:${k}` },
+    });
+
+    // Starts with keyFilter omitted (undefined -> precomputed unfiltered entry list).
+    const defOpts: Parameters<typeof translationCatalog>[0] = {
+      namespaces: ['common'],
+      definitions: [helpTranslations],
+    };
+    const defProvider = translationCatalog(defOpts);
+    expect(await defProvider.getBlock(ctx, { locale: 'en' })).toBe(
+      'greeting: live:common.greeting\n\nfarewell: live:common.farewell',
+    );
+
+    // Replace undefined with a restrictive filter after construction.
+    defOpts.keyFilter = (key) => key === 'farewell';
+    expect(await defProvider.getBlock(ctx, { locale: 'en' })).toBe(
+      'farewell: live:common.farewell',
+    );
+    expect(await defProvider.getBlock(ctx, { locale: 'he' }, { maxTokens: 50 })).toBe(
+      'farewell: להתראות',
+    );
+
+    // Clearing opts.keyFilter back to undefined restores the unfiltered precomputed list.
+    defOpts.keyFilter = undefined;
+    expect(await defProvider.getBlock(ctx, { locale: 'he' })).toBe(
+      'greeting: שלום\n\nfarewell: להתראות',
+    );
+
+    // Also verify replacing allow-all keyFilter on custom getCatalog path.
+    const customOpts: Parameters<typeof translationCatalog>[0] = {
+      namespaces: ['common'],
+      getCatalog: () => ({ common: { keep: 'yes', drop: 'no' } }),
+      keyFilter: () => true,
+    };
+    const customProvider = translationCatalog(customOpts);
+    expect(await customProvider.getBlock(ctx, { locale: 'en' })).toBe('keep: yes\n\ndrop: no');
+    customOpts.keyFilter = (key) => key === 'keep';
+    expect(await customProvider.getBlock(ctx, { locale: 'en' })).toBe('keep: yes');
+  });
+
   it('preserves JavaScript object integer-key enumeration order for explicit and definition keys', async () => {
     const ctx = createExecutionContext({
       auth: createTestAuth(),
