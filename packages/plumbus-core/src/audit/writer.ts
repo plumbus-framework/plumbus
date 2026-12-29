@@ -89,30 +89,55 @@ export function createBatchedAuditWriter(
   );
 
   const queue: AuditInsertRow[] = [];
+  let head = 0;
   let timer: ReturnType<typeof setInterval> | null = null;
   let flushChain: Promise<void> = Promise.resolve();
+  let thresholdFlushQueued = false;
+  let timerFlushQueued = false;
   let closed = false;
+
+  function compactQueue(): void {
+    if (head === 0) return;
+    if (head >= queue.length) {
+      queue.length = 0;
+      head = 0;
+    } else if (head >= 1024 && head * 2 >= queue.length) {
+      queue.splice(0, head);
+      head = 0;
+    }
+  }
 
   function ensureTimer(): void {
     if (timer || closed) return;
     timer = setInterval(() => {
-      void flushInternal(false);
+      if (!timerFlushQueued) {
+        timerFlushQueued = true;
+        void flushInternal(false, true);
+      }
     }, flushIntervalMs);
     timer.unref?.();
   }
 
   function clearTimerIfIdle(): void {
-    if (timer && queue.length === 0) {
+    if (timer && queue.length - head === 0) {
       clearInterval(timer);
       timer = null;
     }
   }
 
-  async function drainQueue(rethrow: boolean): Promise<void> {
+  async function drainQueue(rethrow: boolean, drainAll: boolean): Promise<void> {
+    thresholdFlushQueued = false;
+    if (drainAll) {
+      timerFlushQueued = false;
+    }
     let firstError: unknown;
     let hasError = false;
-    while (queue.length > 0) {
-      const batch = queue.splice(0, maxBatchSize);
+    const minBatch = drainAll ? 1 : maxBatchSize;
+    while (queue.length - head >= minBatch) {
+      const end = Math.min(head + maxBatchSize, queue.length);
+      const batch = queue.slice(head, end);
+      head = end;
+      compactQueue();
       try {
         await db
           .insert(auditRecords)
@@ -126,16 +151,20 @@ export function createBatchedAuditWriter(
         }
       }
     }
-    clearTimerIfIdle();
+    if (queue.length - head > 0 && !closed) {
+      ensureTimer();
+    } else {
+      clearTimerIfIdle();
+    }
     if (hasError) {
       throw firstError;
     }
   }
 
-  function flushInternal(rethrow: boolean): Promise<void> {
+  function flushInternal(rethrow: boolean, drainAll: boolean): Promise<void> {
     const next = flushChain.then(
-      () => drainQueue(rethrow),
-      () => drainQueue(rethrow),
+      () => drainQueue(rethrow, drainAll),
+      () => drainQueue(rethrow, drainAll),
     );
     flushChain = next.catch(() => {});
     return next;
@@ -143,7 +172,7 @@ export function createBatchedAuditWriter(
 
   return {
     get pendingCount(): number {
-      return queue.length;
+      return queue.length - head;
     },
 
     async write(event: AuditEvent): Promise<void> {
@@ -153,22 +182,27 @@ export function createBatchedAuditWriter(
         return;
       }
 
-      if (queue.length >= maxQueueSize) {
-        const overflow = queue.length - maxQueueSize + 1;
-        queue.splice(0, overflow);
+      const pending = queue.length - head;
+      if (pending >= maxQueueSize) {
+        const overflow = pending - maxQueueSize + 1;
+        head += overflow;
+        compactQueue();
         options.onError?.(new Error('Batched audit queue overflow'), overflow);
       }
       queue.push(row);
 
-      if (queue.length >= maxBatchSize) {
-        void flushInternal(false);
+      if (queue.length - head >= maxBatchSize) {
+        if (!thresholdFlushQueued) {
+          thresholdFlushQueued = true;
+          void flushInternal(false, false);
+        }
       } else {
         ensureTimer();
       }
     },
 
     async flush(): Promise<void> {
-      await flushInternal(true);
+      await flushInternal(true, true);
     },
 
     async close(): Promise<void> {
@@ -177,7 +211,7 @@ export function createBatchedAuditWriter(
         clearInterval(timer);
         timer = null;
       }
-      await flushInternal(true);
+      await flushInternal(true, true);
     },
   };
 }

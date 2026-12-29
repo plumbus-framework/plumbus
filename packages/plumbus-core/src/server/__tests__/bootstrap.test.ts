@@ -108,10 +108,12 @@ vi.mock('../../ai/cost-tracker.js', () => ({
 
 import { createAIService } from '../../ai/ai-service.js';
 import { registerAllRoutes } from '../../api/route-generator.js';
+import { createAuditService } from '../../audit/service.js';
 import { EntityRegistry } from '../../data/registry.js';
 import { ConsumerRegistry } from '../../events/consumer-registry.js';
 import { EventRegistry } from '../../events/registry.js';
 import { CapabilityRegistry } from '../../execution/capability-registry.js';
+import { wireContextDependencies } from '../../execution/context-deps.js';
 import { FlowRegistry } from '../../flows/registry.js';
 import type { TranslationDefinition } from '../../types/translation.js';
 import type { ServerConfig } from '../bootstrap.js';
@@ -724,6 +726,105 @@ describe('Server Bootstrap', () => {
         status: 'degraded',
         providers: { cognito: 'unavailable' },
       });
+    });
+  });
+
+  describe('auditWriter and audit.batched wiring', () => {
+    const auth = {
+      userId: 'user-1',
+      tenantId: 'tenant-1',
+      roles: ['admin'],
+      scopes: [],
+      provider: 'test',
+    };
+
+    it('reuses a single default database audit writer across requests when auditWriter is omitted', () => {
+      createServer(makeServerConfig());
+      const routeConfigArg = (registerAllRoutes as any).mock.calls.at(-1)?.[2];
+
+      routeConfigArg.createDependencies(auth);
+      routeConfigArg.createDependencies(auth);
+
+      const calls = (createAuditService as any).mock.calls;
+      expect(calls).toHaveLength(2);
+      expect(calls[0]?.[0]?.writer).toBeDefined();
+      expect(calls[0]?.[0]?.writer).toBe(calls[1]?.[0]?.writer);
+    });
+
+    it('wires caller-supplied auditWriter into requests and calls flush() on stop() without closing it', async () => {
+      const auditWriter = {
+        write: vi.fn(async () => {}),
+        flush: vi.fn(async () => {}),
+        close: vi.fn(async () => {}),
+      };
+      const server = createServer(makeServerConfig({ auditWriter }));
+      const routeConfigArg = (registerAllRoutes as any).mock.calls.at(-1)?.[2];
+
+      routeConfigArg.createDependencies(auth);
+      expect(createAuditService).toHaveBeenCalledWith(
+        expect.objectContaining({ writer: auditWriter }),
+      );
+
+      await server.stop();
+      expect(auditWriter.flush).toHaveBeenCalledTimes(1);
+      expect(auditWriter.close).not.toHaveBeenCalled();
+    });
+
+    it('calls close() on stop() when caller-supplied auditWriter exposes close() without flush()', async () => {
+      const auditWriter = {
+        write: vi.fn(async () => {}),
+        close: vi.fn(async () => {}),
+      };
+      const server = createServer(makeServerConfig({ auditWriter }));
+      await server.stop();
+      expect(auditWriter.close).toHaveBeenCalledTimes(1);
+    });
+
+    it('creates a server-owned batched writer for audit.batched and closes it on stop()', async () => {
+      const inserted: unknown[] = [];
+      const db = {
+        insert: vi.fn().mockReturnValue({
+          values: vi.fn().mockImplementation((rows: unknown) => {
+            inserted.push(rows);
+            return { onConflictDoNothing: async () => [] };
+          }),
+        }),
+      } as any;
+
+      const server = createServer(
+        makeServerConfig({
+          db,
+          audit: { batched: { maxBatchSize: 10, flushIntervalMs: 60_000 } },
+        }),
+      );
+      const routeConfigArg = (registerAllRoutes as any).mock.calls.at(-1)?.[2];
+
+      routeConfigArg.createDependencies(auth);
+      const writer = (createAuditService as any).mock.calls.at(-1)?.[0]?.writer;
+      expect(writer).toBeDefined();
+      expect(typeof writer.flush).toBe('function');
+      expect(typeof writer.close).toBe('function');
+
+      await writer.write({ component: 'orders', action: 'create', outcome: 'success' });
+      expect(db.insert).not.toHaveBeenCalled();
+
+      await server.stop();
+      expect(db.insert).toHaveBeenCalledTimes(1);
+      expect(inserted[0]).toHaveLength(1);
+    });
+
+    it('passes auditWriter through wireContextDependencies when provided', () => {
+      const auditWriter = { write: vi.fn(async () => {}) };
+      wireContextDependencies({
+        db: {} as any,
+        auth,
+        entities: new EntityRegistry(),
+        events: new EventRegistry(),
+        auditWriter,
+      });
+      expect(createAuditService).toHaveBeenCalledWith(
+        expect.objectContaining({ writer: auditWriter }),
+      );
     });
   });
 });

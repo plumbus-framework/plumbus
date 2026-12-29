@@ -137,29 +137,50 @@ export function createPostgresSpendLimiter(
 
   /** The limits that apply to `call` now, by the database clock, in locking order. */
   async function appliedLimits(tx: Tx, call: Partial<AISpendCall>): Promise<AppliedLimit[]> {
-    const today = new Map<string, string>();
-    const applied: AppliedLimit[] = [];
+    const matched: Array<{ limit: (typeof limits)[number]; scope: string }> = [];
+    const distinctTimezones: string[] = [];
+    const seenTimezones = new Set<string>();
+
     for (const limit of limits) {
       const scope = scopeValue(limit, call);
       if (scope === undefined) continue;
-      let date = today.get(limit.timezone);
-      if (date === undefined && limit.window !== 'total') {
-        const rows = (await tx.execute(
-          sql`SELECT to_char(now() AT TIME ZONE ${limit.timezone}, 'YYYY-MM-DD') AS date`,
-        )) as unknown as Array<{ date: string }>;
-        date = rows[0]?.date ?? '';
-        today.set(limit.timezone, date);
+      matched.push({ limit, scope });
+      if (limit.window !== 'total' && !seenTimezones.has(limit.timezone)) {
+        seenTimezones.add(limit.timezone);
+        distinctTimezones.push(limit.timezone);
       }
+    }
+
+    const today = new Map<string, string>();
+    if (distinctTimezones.length === 1) {
+      const tz = distinctTimezones[0] as string;
+      const rows = (await tx.execute(
+        sql`SELECT to_char(now() AT TIME ZONE ${tz}, 'YYYY-MM-DD') AS date`,
+      )) as unknown as Array<{ date: string }>;
+      today.set(tz, rows[0]?.date ?? '');
+    } else if (distinctTimezones.length > 1) {
+      const tzParams = distinctTimezones.map((tz) => sql`${tz}`);
+      const rows = (await tx.execute(
+        sql`SELECT tz, to_char(now() AT TIME ZONE tz, 'YYYY-MM-DD') AS date FROM unnest(ARRAY[${sql.join(tzParams, sql`, `)}]::text[]) AS tz`,
+      )) as unknown as Array<{ tz: string; date: string }>;
+      for (const row of rows) {
+        today.set(row.tz, row.date ?? '');
+      }
+    }
+
+    const applied: AppliedLimit[] = matched.map(({ limit, scope }) => {
+      const date = today.get(limit.timezone) ?? '';
       const period =
-        limit.window === 'total' ? '' : limit.window === 'day' ? date : date?.slice(0, 7);
-      applied.push({
+        limit.window === 'total' ? '' : limit.window === 'day' ? date : date.slice(0, 7);
+      return {
         key: JSON.stringify([limit.name, scope, limit.window, period]),
         name: limit.name,
         scope,
         usd: limit.usd,
-      });
-    }
-    return applied.sort((a, b) => (a.key < b.key ? -1 : 1));
+      };
+    });
+
+    return applied.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
   }
 
   /** Lock the rows of `keys` in key order. */
@@ -184,8 +205,14 @@ export function createPostgresSpendLimiter(
       const applied = await appliedLimits(tx, call);
       const keys = applied.map((limit) => limit.key);
       if (applied.length > 0) {
-        await ensureRows(tx, applied);
-        const rows = new Map((await lockRows(tx, keys)).map((row) => [row.key, row]));
+        let locked = await lockRows(tx, keys);
+        if (locked.length < keys.length) {
+          const foundKeys = new Set(locked.map((row) => row.key));
+          const missing = applied.filter((limit) => !foundKeys.has(limit.key));
+          await ensureRows(tx, missing);
+          locked = await lockRows(tx, keys);
+        }
+        const rows = new Map(locked.map((row) => [row.key, row]));
         for (const limit of applied) {
           const row = rows.get(limit.key);
           const available = minus(limit.usd, row?.spent ?? '0', row?.reserved ?? '0');
@@ -231,18 +258,13 @@ export function createPostgresSpendLimiter(
     id: string,
     status: 'settled' | 'released',
     actualUsd: string,
-    onlyAbandoned = false,
   ): Promise<boolean> {
     return db.transaction(async (tx) => {
       const ended = (await tx
         .update(reservations)
         .set({ status, actualUsd, settledAt: DATABASE_NOW, updatedAt: DATABASE_NOW })
         .where(
-          and(
-            eq(reservations.id, id),
-            inArray(reservations.status, onlyAbandoned ? ['reserved'] : ['reserved', 'dispatched']),
-            onlyAbandoned ? abandoned : undefined,
-          ),
+          and(eq(reservations.id, id), inArray(reservations.status, ['reserved', 'dispatched'])),
         )
         .returning({ keys: reservations.limitKeys, max: reservations.maxUsd })) as Array<{
         keys: string[];
@@ -267,16 +289,62 @@ export function createPostgresSpendLimiter(
 
   /** Give back what workers reserved and never sent. `dispatch` refuses those afterwards. */
   async function releaseAbandoned(): Promise<number> {
-    const rows = (await db
-      .select({ id: reservations.id })
-      .from(reservations)
-      .where(and(eq(reservations.status, 'reserved'), abandoned))
-      .limit(100)) as Array<{ id: string }>;
-    let released = 0;
-    for (const { id } of rows) {
-      if (await finish(id, 'released', toUsd(0, 'actualUsd'), true)) released += 1;
-    }
-    return released;
+    const zeroUsd = toUsd(0, 'actualUsd');
+    return db.transaction(async (tx) => {
+      const released = (await tx.execute(sql`
+        WITH candidates AS (
+          SELECT id
+          FROM ${reservations}
+          WHERE status = 'reserved'
+            AND ${abandoned}
+          LIMIT 100
+          FOR UPDATE SKIP LOCKED
+        )
+        UPDATE ${reservations} AS r
+        SET status = 'released',
+            actual_usd = ${zeroUsd}::numeric,
+            settled_at = ${DATABASE_NOW},
+            updated_at = ${DATABASE_NOW}
+        FROM candidates
+        WHERE r.id = candidates.id
+          AND r.status = 'reserved'
+        RETURNING r.limit_keys, r.max_usd
+      `)) as unknown as Array<{ limit_keys: string[] | string; max_usd: string }>;
+
+      if (released.length === 0) return 0;
+
+      const deltasByKey = new Map<string, string[]>();
+      for (const row of released) {
+        const rowKeys = Array.isArray(row.limit_keys)
+          ? row.limit_keys
+          : typeof row.limit_keys === 'string'
+            ? (JSON.parse(row.limit_keys) as string[])
+            : [];
+        for (const key of rowKeys) {
+          const amounts = deltasByKey.get(key);
+          if (amounts) amounts.push(row.max_usd);
+          else deltasByKey.set(key, [row.max_usd]);
+        }
+      }
+
+      if (deltasByKey.size > 0) {
+        const sortedKeys = [...deltasByKey.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+        await lockRows(tx, sortedKeys);
+        const valueTuples = sortedKeys.map((key) => {
+          const delta = sumDecimals(deltasByKey.get(key) ?? [], USD.scale);
+          return sql`(${key}::text, ${delta}::numeric)`;
+        });
+        await tx.execute(sql`
+          UPDATE ${spend} AS s
+          SET reserved_usd = GREATEST(0::numeric, s.reserved_usd - v.delta),
+              updated_at = ${DATABASE_NOW}
+          FROM (VALUES ${sql.join(valueTuples, sql`, `)}) AS v(limit_key, delta)
+          WHERE s.limit_key = v.limit_key
+        `);
+      }
+
+      return released.length;
+    });
   }
 
   return {
@@ -316,8 +384,13 @@ export function createPostgresSpendLimiter(
         const applied = await appliedLimits(tx, call);
         if (applied.length === 0) return;
         const keys = applied.map((limit) => limit.key);
-        await ensureRows(tx, applied);
-        await lockRows(tx, keys);
+        const locked = await lockRows(tx, keys);
+        if (locked.length < keys.length) {
+          const foundKeys = new Set(locked.map((row) => row.key));
+          const missing = applied.filter((limit) => !foundKeys.has(limit.key));
+          await ensureRows(tx, missing);
+          await lockRows(tx, keys);
+        }
         await tx
           .update(spend)
           .set({ spentUsd: sql`${spend.spentUsd} + ${amount}::numeric`, updatedAt: DATABASE_NOW })

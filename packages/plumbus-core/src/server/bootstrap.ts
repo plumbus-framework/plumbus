@@ -21,6 +21,13 @@ import { GENERIC_INTERNAL_MESSAGE } from '../errors/http.js';
 import { logHookError } from '../errors/hook-log.js';
 import type { AuthAdapter } from '../auth/adapter.js';
 import { createJwtAdapter } from '../auth/adapter.js';
+import {
+  type BatchedAuditWriter,
+  type BatchedAuditWriterOptions,
+  createBatchedAuditWriter,
+  createDatabaseAuditWriter,
+} from '../audit/index.js';
+import type { AuditWriter } from '../types/audit.js';
 import type { HttpAuthenticationRuntime } from './authentication-runtime.js';
 import { assertTransactionalIdempotency, type IdempotencyStore } from '../idempotency/index.js';
 import type { EntityRegistry } from '../data/registry.js';
@@ -96,6 +103,22 @@ export interface ServerConfig {
    * `createPostgresSpendLimiter(db, { limits })`. Give the workers the same one.
    */
   aiSpendLimiter?: AISpendLimiter;
+  /**
+   * Optional shared AuditWriter for HTTP request audit records (e.g., `createBatchedAuditWriter(db)`).
+   * When omitted (and `audit.batched` is not enabled), a single synchronous
+   * `createDatabaseAuditWriter(db)` instance is reused across requests so default per-request
+   * durability is unchanged. If a caller-supplied writer exposes `flush()` (or `close()`),
+   * `server.stop()` drains it cleanly during shutdown.
+   */
+  auditWriter?: AuditWriter;
+  /**
+   * Optional audit configuration used when `auditWriter` is not provided directly.
+   * Set `batched: true` or pass `BatchedAuditWriterOptions` to use a server-owned
+   * `createBatchedAuditWriter(db, ...)` that is automatically closed on `server.stop()`.
+   */
+  audit?: {
+    batched?: boolean | BatchedAuditWriterOptions;
+  };
   /** Optional custom logger */
   logger?: LoggerService;
   /** Fastify listen host (default: "0.0.0.0") */
@@ -390,6 +413,16 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
     });
   }
 
+  const ownedBatchedAuditWriter: BatchedAuditWriter | undefined =
+    !serverConfig.auditWriter && serverConfig.audit?.batched
+      ? createBatchedAuditWriter(
+          db,
+          typeof serverConfig.audit.batched === 'object' ? serverConfig.audit.batched : {},
+        )
+      : undefined;
+  const auditWriter: AuditWriter =
+    serverConfig.auditWriter ?? ownedBatchedAuditWriter ?? createDatabaseAuditWriter(db);
+
   // Route generator config
   const requestFlowEngine = createFlowEngine({
     db,
@@ -431,6 +464,7 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
           auth,
           entities,
           events,
+          auditWriter,
           bypassTenantScope: options?.bypassTenantScope,
           getCausationId: () => resolveInvocationCausationId(invocationEmitScope),
           encryptionKey,
@@ -570,7 +604,32 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
     },
     async stop() {
       logger.info('Shutting down Plumbus server...');
-      await app.close();
+      let closeError: unknown;
+      let hasCloseError = false;
+      try {
+        await app.close();
+      } catch (err) {
+        closeError = err;
+        hasCloseError = true;
+      }
+      try {
+        if (ownedBatchedAuditWriter) {
+          await ownedBatchedAuditWriter.close();
+        } else if (serverConfig.auditWriter) {
+          const lifecycleWriter = serverConfig.auditWriter as AuditWriter & {
+            flush?: () => Promise<void>;
+            close?: () => Promise<void>;
+          };
+          if (typeof lifecycleWriter.flush === 'function') {
+            await lifecycleWriter.flush();
+          } else if (typeof lifecycleWriter.close === 'function') {
+            await lifecycleWriter.close();
+          }
+        }
+      } catch (err) {
+        if (!hasCloseError) throw err;
+      }
+      if (hasCloseError) throw closeError;
       logger.info('Server stopped');
     },
   };
