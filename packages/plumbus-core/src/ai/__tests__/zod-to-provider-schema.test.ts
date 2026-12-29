@@ -1288,4 +1288,66 @@ describe('zodToProviderJsonSchema', () => {
       }
     }
   });
+
+  it('tracks shared scratchpad shapes past ZodDefault, keeps cacheable snapshots pinned, and ignores ZodFunction args/returns', () => {
+    for (const keepConstraints of [false, true]) {
+      // 1. Shared mutable scratchpad after ZodDefault (Opus R12 #1 & Astra R12 #2)
+      const pad: Record<string, z.ZodTypeAny> = {};
+      const makeLate = (fields: Record<string, z.ZodTypeAny>) =>
+        z.late.object(() => {
+          for (const k of Object.keys(pad)) delete pad[k];
+          return Object.assign(pad, fields);
+        });
+      const A = makeLate({ x: z.string() });
+      const B = makeLate({ y: z.number() });
+      const scratchSchema = z.object({
+        early: z.string().default('q'),
+        a: A,
+        b: B,
+        c: A,
+      });
+      for (let call = 0; call < 2; call += 1) {
+        const res = zodToProviderJsonSchema(scratchSchema, { keepConstraints });
+        const props = res.schema.properties as Record<
+          string,
+          { properties?: Record<string, { type?: string }> }
+        >;
+        expect(props.a?.properties?.x?.type).toBe('string');
+        expect(props.b?.properties?.y?.type).toBe('number');
+        expect(props.c?.properties?.x?.type).toBe('string');
+      }
+
+      // 2. Cacheable schema whose child getter mutates an earlier parent field (Opus R12 #2 & Astra R12 #1)
+      let cur: Record<string, z.ZodTypeAny> | undefined;
+      let calls = 0;
+      const k = z.string();
+      const str = z.string();
+      const child = z.late.object(() => {
+        if (calls++ === 0 && cur) cur.first = z.number();
+        return { k };
+      });
+      const parent = z.late.object(() => {
+        cur = { first: str, a: child };
+        return cur;
+      });
+      for (let i = 0; i < 3; i += 1) {
+        const res = zodToProviderJsonSchema(parent, { keepConstraints });
+        const firstProp = (res.schema.properties as Record<string, { type?: string }>).first;
+        expect(firstProp?.type).toBe('string');
+      }
+
+      // 3. ZodFunction args/returns are ignored by zod-to-json-schema and must not be evaluated (Astra R12 #3)
+      const throwingReturn = z.late.object(() => {
+        throw new Error('ZodFunction return schema must not be inspected');
+      });
+      const fnSchema = z.object({
+        label: z.string(),
+        cb: z.function().returns(throwingReturn),
+      });
+      const fnRes = zodToProviderJsonSchema(fnSchema, { keepConstraints });
+      expect((fnRes.schema.properties as Record<string, { type?: string }>).label?.type).toBe(
+        'string',
+      );
+    }
+  });
 });

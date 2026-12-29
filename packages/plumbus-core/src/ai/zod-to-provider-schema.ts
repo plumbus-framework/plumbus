@@ -418,20 +418,26 @@ function refreshMutatedSnapshots(
   }
 }
 
-function collectSharedRawShapes(
-  snapshots: ReadonlyMap<unknown, ObjectShapeSnapshot>,
-): Set<Record<string, unknown>> {
-  const seen = new Set<Record<string, unknown>>();
+function collectSharedRawShapes(...maps: readonly ReadonlyMap<unknown, ObjectShapeSnapshot>[]): {
+  owners: Map<Record<string, unknown>, unknown>;
+  shared: Set<Record<string, unknown>>;
+} {
+  const owners = new Map<Record<string, unknown>, unknown>();
   const shared = new Set<Record<string, unknown>>();
-  for (const snap of snapshots.values()) {
-    if (snap.rawShape === null) continue;
-    if (seen.has(snap.rawShape)) {
-      shared.add(snap.rawShape);
-    } else {
-      seen.add(snap.rawShape);
+  for (let m = 0; m < maps.length; m += 1) {
+    const map = maps[m];
+    if (!map) continue;
+    for (const [def, snap] of map) {
+      if (snap.rawShape === null) continue;
+      const existingOwner = owners.get(snap.rawShape);
+      if (existingOwner === undefined) {
+        owners.set(snap.rawShape, def);
+      } else if (existingOwner !== def) {
+        shared.add(snap.rawShape);
+      }
     }
   }
-  return shared;
+  return { owners, shared };
 }
 
 function doFieldsMatch(
@@ -935,26 +941,9 @@ function inspectSchemaForCache(
         )
       );
     case 'ZodFunction':
-      return (
-        inspectSchemaForCache(
-          def.args,
-          objectGuards,
-          collectionGuards,
-          snapshottedShapes,
-          prefetchedShapes,
-          seen,
-          activeSlotStack,
-        ) &&
-        inspectSchemaForCache(
-          def.returns,
-          objectGuards,
-          collectionGuards,
-          snapshottedShapes,
-          prefetchedShapes,
-          seen,
-          activeSlotStack,
-        )
-      );
+      // `zod-to-json-schema` ignores `ZodFunction` completely without traversing `args` or
+      // `returns`, so inspection must not evaluate lazy/late schemas nested inside them.
+      return true;
     default:
       return true;
   }
@@ -994,7 +983,7 @@ export function zodToProviderJsonSchema(
     cache.delete(zodSchema);
     // Any prefetched parent whose live `rawShape` was mutated by a child getter during
     // warm validation must reflect its current live fields (without re-invoking `shapeFn()`).
-    refreshMutatedSnapshots(prefetchedShapes, collectSharedRawShapes(prefetchedShapes));
+    refreshMutatedSnapshots(prefetchedShapes, collectSharedRawShapes(prefetchedShapes).shared);
   }
 
   const objectGuards: ObjectShapeGuard[] = [];
@@ -1007,12 +996,15 @@ export function zodToProviderJsonSchema(
     snapshottedShapes,
     prefetchedShapes,
   );
-  const sharedRawShapes = collectSharedRawShapes(snapshottedShapes);
+  const { owners: rawShapeOwners, shared: sharedRawShapes } = collectSharedRawShapes(
+    prefetchedShapes,
+    snapshottedShapes,
+  );
   if (!isCacheable) {
     // Refresh every inspected parent/grandparent snapshot whose live `rawShape` was mutated
     // before inspection exited (e.g. sibling removal or multi-level parent/grandparent edits).
     refreshMutatedSnapshots(snapshottedShapes, sharedRawShapes);
-    refreshMutatedSnapshots(prefetchedShapes, collectSharedRawShapes(prefetchedShapes));
+    refreshMutatedSnapshots(prefetchedShapes, sharedRawShapes);
   }
 
   const raw = zodToJsonSchema(zodSchema, {
@@ -1044,13 +1036,21 @@ export function zodToProviderJsonSchema(
       } else if (objectShapeFn !== null) {
         snap = snapshotObjectShape(def, objectShapeFn, prefetchedShapes);
         snapshottedShapes.set(def, snap);
+        if (snap.rawShape !== null) {
+          const existingOwner = rawShapeOwners.get(snap.rawShape);
+          if (existingOwner === undefined) {
+            rawShapeOwners.set(snap.rawShape, def);
+          } else if (existingOwner !== def) {
+            sharedRawShapes.add(snap.rawShape);
+          }
+        }
       }
-      // Pass the live `rawShape` directly unless two distinct objects share the same mutable
-      // shape reference (e.g. scratchpad reuse), so `parseObjectDef`'s per-field `def.shape()[k]`
-      // reads observe live sibling mutations on uncacheable schemas just like `origin/main`,
-      // without ever invoking `shapeFn()` a second time.
+      // On uncacheable schemas, pass the live `rawShape` when it is not shared across distinct
+      // objects so `parseObjectDef`'s per-field `def.shape()[k]` reads observe live sibling
+      // mutations identically to `origin/main`. On cacheable schemas, always use `snap.snapshot`
+      // so the converted output matches the exact fields pinned in `objectGuards`.
       const shapeForConvert =
-        snap && snap.rawShape !== null && !sharedRawShapes.has(snap.rawShape)
+        !isCacheable && snap && snap.rawShape !== null && !sharedRawShapes.has(snap.rawShape)
           ? snap.rawShape
           : snap?.snapshot;
       const newItem: Seen = { def, path: refs.currentPath, jsonSchema: undefined };
@@ -1098,9 +1098,25 @@ export function zodToProviderJsonSchema(
     optionalParameterCount: state.optionalParameterCount,
     unionParameterCount: state.unionParameterCount,
   };
-  // Conversion reads live collections, so skip caching if a shape getter changed one after
-  // its guard was captured; otherwise the output would be stored under a mismatched guard.
-  if (!isCacheable || state.hasDefault || !validateCollectionGuards(collectionGuards)) {
+  // Conversion reads live collections, so skip caching if a shape getter changed a collection
+  // or mutated an ancestor object shape after its guard was captured.
+  const ancestorShapesStable = (): boolean => {
+    for (let i = 0; i < objectGuards.length; i += 1) {
+      const guard = objectGuards[i];
+      if (!guard || !guard.hasObjectChildren) continue;
+      const cur = createObjectShapeSnapshot(guard.rawShape);
+      if (cur.expectedFields === null || !doFieldsMatch(cur.expectedFields, guard.expectedFields)) {
+        return false;
+      }
+    }
+    return true;
+  };
+  if (
+    !isCacheable ||
+    state.hasDefault ||
+    !validateCollectionGuards(collectionGuards) ||
+    !ancestorShapesStable()
+  ) {
     return result;
   }
   const frozen = deepFreeze(result);
