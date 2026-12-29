@@ -1,12 +1,28 @@
 import type { z } from 'zod';
 import { ignoreOverride, zodToJsonSchema } from 'zod-to-json-schema';
-import { describeJsonContents } from './json-outcome.js';
 import { zodToProviderJsonSchema } from '../ai/zod-to-provider-schema.js';
+import { describeJsonContents } from './json-outcome.js';
+import {
+  areStaticZodSchemaGuardsValid,
+  canCacheZodSchemas,
+  cloneJsonValue,
+  type StaticZodSchemaGuards,
+} from './static-schema-cache.js';
 
 type JsonSchema = Record<string, unknown>;
 
-const inputCache = new WeakMap<z.ZodTypeAny, JsonSchema>();
-const outputCache = new WeakMap<z.ZodTypeAny, { schema: JsonSchema | undefined }>();
+interface CachedInputEntry {
+  readonly schema: JsonSchema;
+  readonly guards: StaticZodSchemaGuards;
+}
+
+interface CachedOutputEntry {
+  readonly schema: JsonSchema | undefined;
+  readonly guards: StaticZodSchemaGuards;
+}
+
+const inputCache = new WeakMap<z.ZodTypeAny, CachedInputEntry>();
+const outputCache = new WeakMap<z.ZodTypeAny, CachedOutputEntry>();
 
 /**
  * JSON Schema of an MCP tool's input. The same conversion as `zodInputToJsonSchema`, except
@@ -16,9 +32,18 @@ const outputCache = new WeakMap<z.ZodTypeAny, { schema: JsonSchema | undefined }
  */
 export function zodToMcpInputSchema(schema: z.ZodTypeAny): JsonSchema {
   const cached = inputCache.get(schema);
-  if (cached) return cached;
+  if (cached && areStaticZodSchemaGuardsValid(cached.guards)) {
+    return cloneJsonValue(cached.schema);
+  }
+  if (cached) {
+    inputCache.delete(schema);
+  }
+  const guards = canCacheZodSchemas([schema]);
   const converted = zodToProviderJsonSchema(schema, { keepConstraints: true }).schema;
-  inputCache.set(schema, converted);
+  if (guards !== null) {
+    inputCache.set(schema, { schema: converted, guards });
+    return cloneJsonValue(converted);
+  }
   return converted;
 }
 
@@ -83,7 +108,13 @@ function asObjectSchema(raw: unknown): JsonSchema | undefined {
  */
 export function zodToMcpOutputSchema(schema: z.ZodTypeAny): JsonSchema | undefined {
   const cached = outputCache.get(schema);
-  if (cached) return cached.schema;
+  if (cached && areStaticZodSchemaGuardsValid(cached.guards)) {
+    return cached.schema !== undefined ? cloneJsonValue(cached.schema) : undefined;
+  }
+  if (cached) {
+    outputCache.delete(schema);
+  }
+  const guards = canCacheZodSchemas([schema]);
   let converted: JsonSchema | undefined;
   try {
     converted = asObjectSchema(
@@ -114,6 +145,9 @@ export function zodToMcpOutputSchema(schema: z.ZodTypeAny): JsonSchema | undefin
     // A schema the converter cannot express: the tool is listed without `outputSchema`.
     converted = undefined;
   }
-  outputCache.set(schema, { schema: converted });
+  if (guards !== null) {
+    outputCache.set(schema, { schema: converted, guards });
+    return converted !== undefined ? cloneJsonValue(converted) : undefined;
+  }
   return converted;
 }

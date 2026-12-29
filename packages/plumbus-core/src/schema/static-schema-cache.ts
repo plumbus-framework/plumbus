@@ -6,6 +6,7 @@ import type { z } from 'zod';
  */
 export interface StaticZodSchemaGuards {
   shapeGuards: Array<{
+    def: Record<string, unknown>;
     shapeFn: () => unknown;
     expectedFields: [string, unknown][];
   }>;
@@ -57,7 +58,12 @@ export function isCacheableStaticZodSchema(
   if (typeName === 'ZodObject') {
     const shapeFn = def.shape;
     if (typeof shapeFn !== 'function') return false;
-    const shape = (shapeFn as () => unknown)();
+    let shape: unknown;
+    try {
+      shape = (shapeFn as () => unknown)();
+    } catch {
+      return false;
+    }
     if (!shape || typeof shape !== 'object') return false;
     const proto = Object.getPrototypeOf(shape);
     if (proto !== Object.prototype && proto !== null) return false;
@@ -69,7 +75,7 @@ export function isCacheableStaticZodSchema(
       expectedFields.push([key, desc.value]);
       if (!isCacheableStaticZodSchema(desc.value, seen, guards)) return false;
     }
-    guards.shapeGuards.push({ shapeFn: shapeFn as () => unknown, expectedFields });
+    guards.shapeGuards.push({ def, shapeFn: shapeFn as () => unknown, expectedFields });
     if (def.catchall && !isCacheableStaticZodSchema(def.catchall, seen, guards)) return false;
     return true;
   }
@@ -148,7 +154,13 @@ export function isCacheableStaticZodSchema(
 
 export function areStaticZodSchemaGuardsValid(guards: StaticZodSchemaGuards): boolean {
   for (const guard of guards.shapeGuards) {
-    const shape = guard.shapeFn();
+    if (guard.def.shape !== guard.shapeFn) return false;
+    let shape: unknown;
+    try {
+      shape = guard.shapeFn();
+    } catch {
+      return false;
+    }
     if (!shape || typeof shape !== 'object') return false;
     const proto = Object.getPrototypeOf(shape);
     if (proto !== Object.prototype && proto !== null) return false;
@@ -231,4 +243,31 @@ export function canCacheZodSchemas(
     }
   }
   return guards;
+}
+
+/**
+ * Returns true when `value` is either non-object/nullish or a frozen object/array
+ * whose own properties are all non-accessor data descriptors (no getter/setter traps).
+ */
+export function isFrozenDataObject(value: unknown): boolean {
+  if (value === undefined || value === null || typeof value !== 'object') {
+    return true;
+  }
+  if (!Object.isFrozen(value)) {
+    return false;
+  }
+  const obj = value as object;
+  for (const key of Object.getOwnPropertyNames(obj)) {
+    const desc = Object.getOwnPropertyDescriptor(obj, key);
+    if (desc && (desc.get !== undefined || desc.set !== undefined)) {
+      return false;
+    }
+  }
+  for (const sym of Object.getOwnPropertySymbols(obj)) {
+    const desc = Object.getOwnPropertyDescriptor(obj, sym);
+    if (desc && (desc.get !== undefined || desc.set !== undefined)) {
+      return false;
+    }
+  }
+  return true;
 }

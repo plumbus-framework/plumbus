@@ -1,8 +1,13 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { isFrozenDataObject } from '../schema/static-schema-cache.js';
 import type { FlowDefinition } from '../types/flow.js';
 
+/**
+ * Registry that holds all discovered/registered flow definitions,
+ * indexed by name for lookup during execution and event triggering.
+ */
 export class FlowRegistry {
   private flows = new Map<string, FlowDefinition>();
   private flowsByTriggerEvent = new Map<string, FlowDefinition[]>();
@@ -16,7 +21,7 @@ export class FlowRegistry {
       throw new Error(`Flow "${flow.name}" is already registered`);
     }
     this.flows.set(flow.name, flow);
-    if (!Object.isFrozen(flow) || (flow.trigger !== undefined && !Object.isFrozen(flow.trigger))) {
+    if (!isFrozenDataObject(flow) || !isFrozenDataObject(flow.trigger)) {
       this.hasUnfrozenFlows = true;
     }
     const triggerEvent = flow.trigger?.event;

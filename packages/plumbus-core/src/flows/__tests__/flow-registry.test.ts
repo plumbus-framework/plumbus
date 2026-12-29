@@ -110,4 +110,26 @@ describe('FlowRegistry', () => {
     expect(reg.getByTriggerEvent('order.created')).toHaveLength(0);
     expect(reg.getByTriggerEvent('order.cancelled')).toHaveLength(1);
   });
+
+  it('getByTriggerEvent() bypasses the trigger index for frozen flows with getter-backed trigger events', () => {
+    let currentEvent = 'order.created';
+    const trigger: { event: string } = Object.defineProperty({} as { event: string }, 'event', {
+      enumerable: true,
+      get: () => currentEvent,
+    });
+    const frozenGetterFlow = Object.freeze({
+      name: 'getter-trigger',
+      domain: 'orders',
+      input: z.object({ id: z.string() }),
+      steps: Object.freeze([{ name: 'step1', type: FlowStepType.Capability }]),
+      trigger: Object.freeze(trigger),
+    });
+    const reg = new FlowRegistry();
+    reg.register(frozenGetterFlow as any);
+    expect(reg.getByTriggerEvent('order.created').map((f) => f.name)).toEqual(['getter-trigger']);
+
+    currentEvent = 'order.shipped';
+    expect(reg.getByTriggerEvent('order.created')).toEqual([]);
+    expect(reg.getByTriggerEvent('order.shipped').map((f) => f.name)).toEqual(['getter-trigger']);
+  });
 });

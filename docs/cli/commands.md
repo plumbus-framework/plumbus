@@ -332,8 +332,8 @@ Re-dispatch an outbox event to the queue.
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `--from <date>` | `string` | — | Bulk replay: re-dispatch up to 100 dispatched events from ISO date |
-| `--consumer <id>` | `string` | — | Clear idempotency for this consumer before replay (single event or bulk `--from`) |
+| `--from <date>` | `string` | — | Bulk replay: re-dispatch up to 100 dispatched events from ISO date (batches queue publishes via `publishMany` when `--consumer` is omitted) |
+| `--consumer <id>` | `string` | — | Clear idempotency for this consumer before replay (single event or bulk `--from`; in bulk mode, clears idempotency and publishes sequentially per event so a mid-replay publish failure preserves idempotency for unattempted rows) |
 
 ---
 

@@ -11,6 +11,7 @@ import {
   areStaticZodSchemaGuardsValid,
   canCacheZodSchemas,
   cloneJsonValue,
+  isFrozenDataObject,
   type StaticZodSchemaGuards,
 } from '../schema/static-schema-cache.js';
 import type { CapabilityContract } from '../types/capability.js';
@@ -121,28 +122,22 @@ function cloneMcpToolDefinition(tool: McpToolDefinition): McpToolDefinition {
   };
 }
 
-function isFrozenIfDefined(value: unknown): boolean {
-  return (
-    value === undefined || value === null || typeof value !== 'object' || Object.isFrozen(value)
-  );
-}
-
 /**
  * True when all metadata read by MCP manifest generation and access checks is frozen
- * (always true for `defineCapability()` outputs, which are deeply frozen).
+ * with data-only own properties (no getters/setters that can change across reads).
  */
 function isImmutableMcpCapability(cap: CapabilityContract): boolean {
   return (
-    Object.isFrozen(cap) &&
-    isFrozenIfDefined(cap.exposeAs) &&
-    isFrozenIfDefined(cap.mcp) &&
-    isFrozenIfDefined(cap.mcp?.annotations) &&
-    isFrozenIfDefined(cap.mcp?.agentTags) &&
-    isFrozenIfDefined(cap.idempotency) &&
-    isFrozenIfDefined(cap.access) &&
-    isFrozenIfDefined(cap.access?.roles) &&
-    isFrozenIfDefined(cap.access?.scopes) &&
-    isFrozenIfDefined(cap.access?.serviceAccounts)
+    isFrozenDataObject(cap) &&
+    isFrozenDataObject(cap.exposeAs) &&
+    isFrozenDataObject(cap.mcp) &&
+    isFrozenDataObject(cap.mcp?.annotations) &&
+    isFrozenDataObject(cap.mcp?.agentTags) &&
+    isFrozenDataObject(cap.idempotency) &&
+    isFrozenDataObject(cap.access) &&
+    isFrozenDataObject(cap.access?.roles) &&
+    isFrozenDataObject(cap.access?.scopes) &&
+    isFrozenDataObject(cap.access?.serviceAccounts)
   );
 }
 
@@ -221,16 +216,13 @@ function isStandardCapabilityRegistry(registry: CapabilityRegistry): boolean {
   );
 }
 
-function resolveValidatedEligible(registry: CapabilityRegistry): {
-  eligible: readonly CapabilityContract[];
-  entry?: RegistryMcpCacheEntry;
-} {
+function resolveValidatedEligible(registry: CapabilityRegistry): readonly CapabilityContract[] {
   if (isStandardCapabilityRegistry(registry)) {
     const revision = registry[CAPABILITY_REGISTRY_REVISION]();
     const size = registry[CAPABILITY_REGISTRY_SIZE]();
     const cached = registryMcpCache.get(registry);
     if (cached && cached.revision === revision && cached.size === size) {
-      return { eligible: cached.eligible, entry: cached };
+      return cached.eligible;
     }
 
     const eligible: CapabilityContract[] = [];
@@ -246,22 +238,21 @@ function resolveValidatedEligible(registry: CapabilityRegistry): {
     assertUniqueMcpToolNames(eligible);
 
     if (allImmutable) {
-      const entry: RegistryMcpCacheEntry = {
+      registryMcpCache.set(registry, {
         revision,
         size,
         eligible,
-      };
-      registryMcpCache.set(registry, entry);
-      return { eligible, entry };
+      });
+      return eligible;
     }
 
     registryMcpCache.delete(registry);
-    return { eligible };
+    return eligible;
   }
 
   const eligible = registry.getAll().filter(isMcpEligible);
   assertUniqueMcpToolNames(eligible);
-  return { eligible };
+  return eligible;
 }
 
 /**
@@ -276,7 +267,7 @@ export function buildMcpManifest(
 ): McpManifest {
   const { auth, isToolAvailable, outputSchemas } = options;
   const withOutput = outputSchemas === true;
-  const { eligible } = resolveValidatedEligible(registry);
+  const eligible = resolveValidatedEligible(registry);
 
   // Two-phase filtering matching the original manifest semantics:
   // 1) Snapshot caller roles and filter ALL eligible capabilities by access policy first

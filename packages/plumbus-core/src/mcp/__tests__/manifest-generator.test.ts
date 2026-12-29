@@ -535,4 +535,110 @@ describe('buildMcpManifest — caching, invalidation, and mutation safety', () =
       (namedTool2?.inputSchema.properties as Record<string, Record<string, unknown>>)?.count?.type,
     ).toBe('number');
   });
+
+  it('refreshes dynamic defaults, invalidates mutated shapes, tolerates throwing output shapes, and observes getter-backed MCP metadata', () => {
+    // 1. Dynamic function default in both input & output refreshes across calls and never leaks mutations
+    let tenant = 'tenant-a';
+    const dynamicCap = defineCapability({
+      ...base,
+      name: 'dynDefaults',
+      description: 'Dynamic defaults',
+      exposeAs: ['mcp'],
+      input: z.object({ org: z.string().default(() => tenant) }),
+      output: z.object({ org: z.string().default(() => tenant) }),
+    }) as unknown as CapabilityContract;
+
+    const dynReg = new CapabilityRegistry();
+    dynReg.register(dynamicCap);
+
+    const d1 = buildMcpManifest(dynReg, { outputSchemas: true }).tools[0];
+    expect(
+      (d1?.inputSchema.properties as Record<string, Record<string, unknown>>)?.org?.default,
+    ).toBe('tenant-a');
+    expect(
+      (d1?.outputSchema?.properties as Record<string, Record<string, unknown>>)?.org?.default,
+    ).toBe('tenant-a');
+    // Mutating returned schema on a dynamic capability must not contaminate the next call
+    (d1?.inputSchema.properties as Record<string, Record<string, unknown>>).org = {
+      type: 'poisoned',
+    };
+
+    tenant = 'tenant-b';
+    const d2 = buildMcpManifest(dynReg, { outputSchemas: true }).tools[0];
+    expect(
+      (d2?.inputSchema.properties as Record<string, Record<string, unknown>>)?.org?.default,
+    ).toBe('tenant-b');
+    expect(
+      (d2?.outputSchema?.properties as Record<string, Record<string, unknown>>)?.org?.default,
+    ).toBe('tenant-b');
+
+    // 2. In-place ZodObject shape mutation invalidates both input and output schema caches
+    const mutableInput = z.object({ a: z.string() });
+    const mutableShapeCap = defineCapability({
+      ...base,
+      name: 'mutableShape',
+      description: 'Mutable shape',
+      exposeAs: ['mcp'],
+      input: mutableInput,
+      output: z.object({ ok: z.boolean() }),
+    }) as unknown as CapabilityContract;
+    const shapeReg = new CapabilityRegistry();
+    shapeReg.register(mutableShapeCap);
+
+    const s1 = buildMcpManifest(shapeReg).tools[0];
+    expect(Object.keys((s1?.inputSchema.properties ?? {}) as object)).toEqual(['a']);
+    (mutableInput._def as { shape: () => Record<string, z.ZodTypeAny> }).shape = () => ({
+      a: z.number(),
+      b: z.boolean(),
+    });
+    const s2 = buildMcpManifest(shapeReg).tools[0];
+    const s2Props = s2?.inputSchema.properties as Record<string, Record<string, unknown>>;
+    expect(s2Props.a?.type).toBe('number');
+    expect(s2Props.b?.type).toBe('boolean');
+
+    // 3. Throwing output z.late.object() degrades outputSchema to undefined instead of crashing manifest
+    const throwingOutputCap = defineCapability({
+      ...base,
+      name: 'throwingOutput',
+      description: 'Throwing output',
+      exposeAs: ['mcp'],
+      output: z.late.object(() => {
+        throw new Error('output not ready');
+      }),
+    }) as unknown as CapabilityContract;
+    const throwReg = new CapabilityRegistry();
+    throwReg.register(throwingOutputCap);
+    const throwManifest = buildMcpManifest(throwReg, { outputSchemas: true });
+    expect(throwManifest.tools).toHaveLength(1);
+    expect(throwManifest.tools[0]?.outputSchema).toBeUndefined();
+
+    // 4. Frozen capability with getter-backed mcp.name re-validates conflicts live
+    let dynamicAlias = 'custom_alias';
+    const mcpMeta: { name?: string } = {};
+    Object.defineProperty(mcpMeta, 'name', {
+      enumerable: true,
+      get: () => dynamicAlias,
+    });
+    const getterCap = defineCapability({
+      ...base,
+      name: 'getterTool',
+      description: 'Getter tool',
+      exposeAs: ['mcp'],
+      mcp: mcpMeta,
+    }) as unknown as CapabilityContract;
+    const otherCap = defineCapability({
+      ...base,
+      name: 'targetTool',
+      description: 'Target tool',
+      exposeAs: ['mcp'],
+    }) as unknown as CapabilityContract;
+    const getterReg = new CapabilityRegistry();
+    getterReg.registerAll([getterCap, otherCap]);
+    expect(buildMcpManifest(getterReg).tools.map((t) => t.name)).toEqual([
+      'custom_alias',
+      'orders.targetTool',
+    ]);
+    dynamicAlias = 'orders.targetTool';
+    expect(() => buildMcpManifest(getterReg)).toThrow(McpToolNameConflictError);
+  });
 });
