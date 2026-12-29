@@ -236,5 +236,38 @@ describe('zodToOpenApiSchema', () => {
     const second = zodToOpenApiSchema(flipping);
     expect(calls).toBe(2);
     expect(Object.keys((second.properties ?? {}) as object)).toEqual(['even']);
+
+    // Shared z.late.object() behind an uncacheable sibling (ZodDefault) still reads shape() once.
+    let siblingCalls = 0;
+    const sharedLate = z.late.object(() => {
+      siblingCalls += 1;
+      return siblingCalls % 2 === 1 ? { odd: z.string() } : { even: z.number() };
+    });
+    const withDefault = z.object({
+      x: z.string().default('a'),
+      a: sharedLate,
+      b: sharedLate,
+    });
+    const convertedWithDefault = zodToOpenApiSchema(withDefault);
+    expect(siblingCalls).toBe(1);
+    const props = convertedWithDefault.properties as Record<string, Record<string, unknown>>;
+    expect(props.a).toEqual(props.b);
+    expect(Object.keys((props.a?.properties ?? {}) as object)).toEqual(['odd']);
+
+    // Shared alternating z.lazy() getter also runs once per conversion and stays consistent.
+    let lazyCalls = 0;
+    const sharedLazy = z.lazy(() => {
+      lazyCalls += 1;
+      return lazyCalls % 2 === 1 ? z.string() : z.number();
+    });
+    const withLazy = z.object({
+      a: sharedLazy,
+      b: sharedLazy,
+    });
+    const convertedWithLazy = zodToOpenApiSchema(withLazy);
+    expect(lazyCalls).toBe(1);
+    const lazyProps = convertedWithLazy.properties as Record<string, Record<string, unknown>>;
+    expect(lazyProps.a).toEqual(lazyProps.b);
+    expect(lazyProps.a?.type).toBe('string');
   });
 });

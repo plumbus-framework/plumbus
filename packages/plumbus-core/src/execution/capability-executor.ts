@@ -32,11 +32,10 @@ export interface ExecutionFailure {
 
 export type CapabilityResult<T = unknown> = ExecutionResult<T> | ExecutionFailure;
 
-/** A shared reference must be parsed again, never treated as prevalidated input. */
+/** Validated input handed from runIdempotent to executeCapability, with optional boundary verification. */
 type InputValidation =
-  | { status: 'valid'; capability: unknown; input: unknown }
-  | { status: 'invalid'; capability: unknown; issues: z.ZodIssue[] }
-  | { status: 'revalidate'; capability: unknown; verify?: (input: unknown) => void };
+  | { status: 'valid'; capability: unknown; input: unknown; verify?: (input: unknown) => void }
+  | { status: 'invalid'; capability: unknown; issues: z.ZodIssue[] };
 
 const inputValidations = new WeakMap<ExecuteCapabilityOptions, InputValidation>();
 
@@ -256,16 +255,8 @@ export async function executeCapability<TInput extends z.ZodTypeAny, TOutput ext
   const anyCap = capability as unknown as CapabilityContract<z.ZodTypeAny, z.ZodTypeAny>;
 
   const inputAtHandler = (): unknown => {
-    if (checked.status === 'valid') return checked.input;
-    const result = capability.input.safeParse(rawInput);
-    if (!result.success) {
-      throw ctx.errors.validation('Invalid input', {
-        capability: canonicalName,
-        issues: result.error.issues,
-      });
-    }
-    checked.verify?.(result.data);
-    return result.data;
+    checked.verify?.(checked.input);
+    return checked.input;
   };
 
   const useTransactional = shouldUseTransactionalOutbox(anyCap, ctx);

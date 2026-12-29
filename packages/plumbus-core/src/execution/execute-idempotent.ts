@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { types as nodeTypes } from 'node:util';
 import type { z } from 'zod';
 import {
   IdempotencyAbortedError,
@@ -182,6 +183,102 @@ function hasOnlyStandardOwnProps(obj: object, expectedNames?: readonly string[])
   return true;
 }
 
+type TypedArrayCtor = new (view: ArrayBufferView) => ArrayBufferView;
+
+const STANDARD_TYPED_ARRAY_CTORS = new Map<object, TypedArrayCtor>([
+  [Uint8Array.prototype, Uint8Array as unknown as TypedArrayCtor],
+  [Int8Array.prototype, Int8Array as unknown as TypedArrayCtor],
+  [Uint8ClampedArray.prototype, Uint8ClampedArray as unknown as TypedArrayCtor],
+  [Int16Array.prototype, Int16Array as unknown as TypedArrayCtor],
+  [Uint16Array.prototype, Uint16Array as unknown as TypedArrayCtor],
+  [Int32Array.prototype, Int32Array as unknown as TypedArrayCtor],
+  [Uint32Array.prototype, Uint32Array as unknown as TypedArrayCtor],
+  [Float32Array.prototype, Float32Array as unknown as TypedArrayCtor],
+  [Float64Array.prototype, Float64Array as unknown as TypedArrayCtor],
+  [BigInt64Array.prototype, BigInt64Array as unknown as TypedArrayCtor],
+  [BigUint64Array.prototype, BigUint64Array as unknown as TypedArrayCtor],
+]);
+
+/**
+ * Wrap a non-detachable object graph in a lightweight read-once Proxy for synchronous
+ * hashing so computing both the primary hash and legacy fallback hash observes the
+ * exact same single read of every accessor property and `toJSON()` hook.
+ */
+function createSingleReadHashView<T>(root: T): T {
+  const proxyCache = new WeakMap<object, object>();
+  const propCache = new WeakMap<object, Map<PropertyKey, unknown>>();
+  const toJsonCache = new WeakMap<object, Map<string, unknown>>();
+
+  const isWrappable = (v: unknown): v is object => {
+    if (v === null || typeof v !== 'object') return false;
+    if (
+      nodeTypes.isDate(v) ||
+      nodeTypes.isRegExp(v) ||
+      nodeTypes.isMap(v) ||
+      nodeTypes.isSet(v) ||
+      nodeTypes.isArrayBuffer(v) ||
+      nodeTypes.isSharedArrayBuffer(v) ||
+      ArrayBuffer.isView(v) ||
+      nodeTypes.isBoxedPrimitive(v) ||
+      nodeTypes.isPromise(v) ||
+      nodeTypes.isWeakMap(v) ||
+      nodeTypes.isWeakSet(v) ||
+      nodeTypes.isNativeError(v) ||
+      v instanceof URL
+    ) {
+      return false;
+    }
+    return true;
+  };
+
+  const wrap = <V>(val: V): V => {
+    if (!isWrappable(val)) return val;
+    const existing = proxyCache.get(val);
+    if (existing !== undefined) return existing as V;
+    let cachedProps = propCache.get(val);
+    if (!cachedProps) {
+      cachedProps = new Map();
+      propCache.set(val, cachedProps);
+    }
+    const proxy: object = new Proxy(val, {
+      get(target, prop, receiver) {
+        if (cachedProps.has(prop)) {
+          return cachedProps.get(prop);
+        }
+        // Read with `target` as receiver when reading private-field-backed class getters,
+        // or `receiver` for plain objects so nested `this.x` reads stay memoized.
+        const proto = Object.getPrototypeOf(target);
+        const isPlain = proto === Object.prototype || proto === null || Array.isArray(target);
+        const raw = Reflect.get(target, prop, isPlain ? receiver : target);
+        if (prop === 'toJSON' && typeof raw === 'function') {
+          let perKey = toJsonCache.get(target);
+          if (!perKey) {
+            perKey = new Map();
+            toJsonCache.set(target, perKey);
+          }
+          const memoToJson = (key = ''): unknown => {
+            const k = String(key);
+            if (perKey.has(k)) return perKey.get(k);
+            const converted = Reflect.apply(raw, isPlain ? receiver : target, [key]);
+            const wrapped = wrap(converted);
+            perKey.set(k, wrapped);
+            return wrapped;
+          };
+          cachedProps.set(prop, memoToJson);
+          return memoToJson;
+        }
+        const wrapped = wrap(raw);
+        cachedProps.set(prop, wrapped);
+        return wrapped;
+      },
+    });
+    proxyCache.set(val, proxy);
+    return proxy as V;
+  };
+
+  return wrap(root);
+}
+
 function isolateValidatedValue(
   value: unknown,
   seen: Map<object, unknown>,
@@ -239,9 +336,50 @@ function isolateValidatedValue(
     seen.set(obj, result);
     return { ok: true, value: result };
   }
-  // Buffers are views too. Enumerating their property names allocates a string per byte.
-  if (ArrayBuffer.isView(obj) || obj instanceof ArrayBuffer) {
-    return { ok: false };
+  if (Buffer.isBuffer(obj) && proto === Buffer.prototype) {
+    if (typeof SharedArrayBuffer !== 'undefined' && obj.buffer instanceof SharedArrayBuffer) {
+      return { ok: false };
+    }
+    if (Object.getOwnPropertySymbols(obj).length > 0) return { ok: false };
+    if (obj.byteLength <= 1024 && Object.getOwnPropertyNames(obj).length !== obj.length) {
+      return { ok: false };
+    }
+    const copy = Buffer.from(obj);
+    seen.set(obj, copy);
+    return { ok: true, value: copy };
+  }
+  if (proto === DataView.prototype && obj instanceof DataView) {
+    if (typeof SharedArrayBuffer !== 'undefined' && obj.buffer instanceof SharedArrayBuffer) {
+      return { ok: false };
+    }
+    if (!hasOnlyStandardOwnProps(obj)) return { ok: false };
+    const sliced = obj.buffer.slice(obj.byteOffset, obj.byteOffset + obj.byteLength);
+    const copy = new DataView(sliced);
+    const result = Object.isFrozen(obj) ? Object.freeze(copy) : copy;
+    seen.set(obj, result);
+    return { ok: true, value: result };
+  }
+  if (ArrayBuffer.isView(obj)) {
+    if (typeof SharedArrayBuffer !== 'undefined' && obj.buffer instanceof SharedArrayBuffer) {
+      return { ok: false };
+    }
+    const TypedCtor = proto !== null ? STANDARD_TYPED_ARRAY_CTORS.get(proto) : undefined;
+    if (!TypedCtor) return { ok: false };
+    if (Object.getOwnPropertySymbols(obj).length > 0) return { ok: false };
+    const typed = obj as Uint8Array;
+    if (typed.length <= 1024 && Object.getOwnPropertyNames(obj).length !== typed.length) {
+      return { ok: false };
+    }
+    const copy = new TypedCtor(typed);
+    seen.set(obj, copy);
+    return { ok: true, value: copy };
+  }
+  if (proto === ArrayBuffer.prototype && obj instanceof ArrayBuffer) {
+    if (!hasOnlyStandardOwnProps(obj)) return { ok: false };
+    const copy = obj.slice(0);
+    const result = Object.isFrozen(obj) ? Object.freeze(copy) : copy;
+    seen.set(obj, result);
+    return { ok: true, value: result };
   }
   if (typeof SharedArrayBuffer !== 'undefined' && obj instanceof SharedArrayBuffer) {
     return { ok: false };
@@ -390,9 +528,11 @@ export async function runIdempotent<T>(
       ctx,
       attachInputValidation(
         {},
-        snapshot.ok
-          ? { status: 'valid', capability, input: snapshot.value }
-          : { status: 'revalidate', capability },
+        {
+          status: 'valid',
+          capability,
+          input: snapshot.ok ? snapshot.value : parsed.data,
+        },
       ),
     );
     return result.success ? { ...result, replayed: false } : result;
@@ -472,19 +612,23 @@ export async function runIdempotent<T>(
   const isolated = tryIsolateValidatedInput(parsed.data);
   const hashSnapshot = distinctHashInput ? tryIsolateValidatedInput(hashedData) : isolated;
   const hashData = hashSnapshot.ok ? hashSnapshot.value : hashedData;
+  const hashView = hashSnapshot.ok ? hashData : createSingleReadHashView(hashData);
   let payloadHash: string;
   let executionHash: string;
   try {
-    payloadHash = computePayloadHash(hashData);
+    payloadHash = computePayloadHash(hashView);
     executionHash =
-      !isolated.ok && distinctHashInput ? computePayloadHash(parsed.data) : payloadHash;
+      !isolated.ok && distinctHashInput
+        ? computePayloadHash(createSingleReadHashView(parsed.data))
+        : payloadHash;
   } catch (err) {
     return hashErrorFailure(err);
   }
 
   // Keep legacy encoding off the common path. If no snapshot is possible, capture
-  // the alternate digest now, before either a pending call or the store can yield.
-  const fallbackHash = hashSnapshot.ok ? undefined : alternateHash(hashData, legacyPrimary);
+  // the alternate digest from the same read-once view so getters and toJSON() hooks
+  // are never read twice with inconsistent values.
+  const fallbackHash = hashSnapshot.ok ? undefined : alternateHash(hashView, legacyPrimary);
   const verify = (input: unknown): void => {
     let current: string;
     try {
@@ -501,7 +645,7 @@ export async function runIdempotent<T>(
       opts,
       isolated.ok
         ? { status: 'valid', capability, input: isolated.value }
-        : { status: 'revalidate', capability, verify },
+        : { status: 'valid', capability, input: parsed.data, verify },
     );
 
   // Centralized authorization recheck across every replay path (transaction-local pending,

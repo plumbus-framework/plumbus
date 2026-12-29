@@ -286,19 +286,85 @@ function buildOpenApiEntry(
   schema: z.ZodTypeAny,
   snapshots: ShapeSnapshots,
 ): CachedOpenApiSchemaEntry {
-  // Redirect only captured definitions. parseDef handles metadata and recursion as usual,
-  // and the application-owned Zod definitions are never modified (they may be frozen).
+  // Redirect captured and lazily encountered object/lazy definitions so each dynamic
+  // `z.late.object()` or `z.lazy()` getter is invoked at most once per conversion, even
+  // when `isCacheableZodSchema` stopped early on an uncacheable sibling field or when
+  // `zod-to-json-schema` invokes `propDef.isOptional()` on a `ZodLazy` property.
+  // Application-owned Zod definitions and schemas are never modified (they may be frozen).
   const pinned = new Map<z.ZodTypeDef, z.ZodTypeDef>();
+  const pinnedCopies = new Set<z.ZodTypeDef>();
+  const pinnedLazySchemas = new Map<z.ZodTypeAny, z.ZodTypeAny>();
+  const registerPinned = (orig: z.ZodTypeDef, copy: z.ZodTypeDef): z.ZodTypeDef => {
+    pinned.set(orig, copy);
+    pinnedCopies.add(copy);
+    return copy;
+  };
+  const getOrPinLazyDef = (lazyDef: z.ZodLazyDef): z.ZodLazyDef => {
+    const existing = pinned.get(lazyDef);
+    if (existing) return existing as z.ZodLazyDef;
+    let resolved: z.ZodTypeAny | undefined;
+    let hasResolved = false;
+    return registerPinned(lazyDef, {
+      ...lazyDef,
+      getter: () => {
+        if (!hasResolved) {
+          resolved = lazyDef.getter();
+          hasResolved = true;
+        }
+        return resolved as z.ZodTypeAny;
+      },
+    } as z.ZodTypeDef) as z.ZodLazyDef;
+  };
+  const pinShape = (shape: Record<string, unknown>): Record<string, unknown> => {
+    let copied: Record<string, unknown> | undefined;
+    for (const [key, value] of Object.entries(shape)) {
+      if (
+        value &&
+        typeof value === 'object' &&
+        '_def' in value &&
+        (value as z.ZodTypeAny)._def &&
+        ((value as z.ZodTypeAny)._def as { typeName?: unknown }).typeName === 'ZodLazy' &&
+        typeof ((value as z.ZodTypeAny)._def as z.ZodLazyDef).getter === 'function'
+      ) {
+        const lazySchema = value as z.ZodTypeAny;
+        let schemaCopy = pinnedLazySchemas.get(lazySchema);
+        if (!schemaCopy) {
+          const lazyCopy = getOrPinLazyDef(lazySchema._def as z.ZodLazyDef);
+          const Ctor = lazySchema.constructor as new (def: z.ZodLazyDef) => z.ZodTypeAny;
+          schemaCopy = typeof Ctor === 'function' ? new Ctor(lazyCopy) : lazySchema;
+          pinnedLazySchemas.set(lazySchema, schemaCopy);
+        }
+        copied ??= { ...shape };
+        copied[key] = schemaCopy;
+      }
+    }
+    return copied ?? shape;
+  };
   for (const [def, shape] of snapshots) {
-    const copy = { ...def, shape: () => shape };
-    pinned.set(def, copy);
+    const pinnedShape = pinShape(shape);
+    registerPinned(def, { ...def, shape: () => pinnedShape } as z.ZodTypeDef);
   }
   const json = zodToJsonSchema(schema, {
     $refStrategy: 'none',
     target: 'openApi3',
     override: (def, refs, _seen, forceResolution) => {
-      const copy = pinned.get(def);
-      return copy ? parseDef(copy, refs, forceResolution) : ignoreOverride;
+      if (pinnedCopies.has(def)) return ignoreOverride;
+      const existing = pinned.get(def);
+      if (existing) return parseDef(existing, refs, forceResolution);
+      if (def && typeof def === 'object') {
+        const typeName = (def as { typeName?: unknown }).typeName;
+        if (typeName === 'ZodObject' && typeof (def as z.ZodObjectDef).shape === 'function') {
+          const objDef = def as z.ZodObjectDef;
+          const shape = pinShape(readShape(objDef, snapshots));
+          const copy = registerPinned(def, { ...objDef, shape: () => shape } as z.ZodTypeDef);
+          return parseDef(copy, refs, forceResolution);
+        }
+        if (typeName === 'ZodLazy' && typeof (def as z.ZodLazyDef).getter === 'function') {
+          const copy = getOrPinLazyDef(def as z.ZodLazyDef);
+          return parseDef(copy, refs, forceResolution);
+        }
+      }
+      return ignoreOverride;
     },
   }) as Record<string, unknown>;
   const isObject =

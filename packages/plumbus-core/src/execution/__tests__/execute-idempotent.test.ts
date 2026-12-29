@@ -12,6 +12,7 @@ import {
   buildIdempotencyStoreKey,
   createInMemoryIdempotencyStore,
   type IdempotencyStore,
+  legacyIdempotencyPayloadHash,
 } from '../../idempotency/index.js';
 import { createTestContext, type MockAuditService, mockAudit } from '../../testing/index.js';
 import type { CapabilityContract } from '../../types/capability.js';
@@ -1291,8 +1292,8 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     });
     expect(seenClass).toEqual([25]);
 
-    // 3. Non-detachable class-producing transform revalidates inside the execution boundary
-    //    so mutations during claim or transaction setup cannot slip through.
+    // 3. Non-detachable class-producing transform still runs ONCE (matching docs) and verifies
+    //    the parsed instance at the execution boundary without breaking generated defaults.
     class Box {
       constructor(public readonly value: number) {}
       triple(): number {
@@ -1306,15 +1307,21 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       kind: 'action',
       access: { roles: ['admin'] },
       idempotency: { mode: 'required', ttl: '1h' },
-      input: z.object({ n: z.number() }).transform((v) => {
-        boxTransformRuns += 1;
-        return new Box(v.n);
-      }),
-      output: z.object({ tripled: z.number(), isBox: z.boolean() }),
+      input: z
+        .object({
+          n: z.number(),
+          requestId: z.string().default(() => crypto.randomUUID()),
+        })
+        .transform((v) => {
+          boxTransformRuns += 1;
+          return { box: new Box(v.n), requestId: v.requestId };
+        }),
+      output: z.object({ tripled: z.number(), isBox: z.boolean(), requestId: z.string() }),
       effects,
       handler: async (_ctx, input) => ({
-        tripled: input.triple(),
-        isBox: input instanceof Box,
+        tripled: input.box.triple(),
+        isBox: input.box instanceof Box,
+        requestId: input.requestId,
       }),
     });
 
@@ -1329,32 +1336,172 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       replayed: false,
       data: { tripled: 21, isBox: true },
     });
-    expect(boxTransformRuns).toBe(2);
+    expect(boxTransformRuns).toBe(1);
 
-    // 4. Buffers return `{ ok: false }` directly from isolation without per-byte property enumeration
-    const bufCap = defineCapability({
+    // 4. Binary inputs (Buffer, Uint8Array, ArrayBuffer, DataView) are isolated without
+    //    per-byte property enumeration AND generated defaults succeed on fresh keys.
+    let releaseBinHandler!: () => void;
+    let binEntered!: () => void;
+    const binEnteredPromise = new Promise<void>((r) => {
+      binEntered = r;
+    });
+    const binGate = new Promise<void>((r) => {
+      releaseBinHandler = r;
+    });
+    const binCap = defineCapability({
+      name: 'binIsolation',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'required', ttl: '1h' },
+      input: z.object({
+        buf: z.instanceof(Buffer),
+        u8: z.instanceof(Uint8Array),
+        ab: z.instanceof(ArrayBuffer),
+        dv: z.instanceof(DataView),
+      }),
+      output: z.object({ bytes: z.array(z.number()) }),
+      effects,
+      handler: async (_ctx, input) => {
+        binEntered();
+        await binGate;
+        return {
+          bytes: [
+            input.buf[0] ?? -1,
+            input.u8[0] ?? -1,
+            new Uint8Array(input.ab)[0] ?? -1,
+            input.dv.getUint8(0),
+          ],
+        };
+      },
+    });
+    const callerBuf = Buffer.from([1]);
+    const callerU8 = new Uint8Array([1]);
+    const callerAb = new Uint8Array([1]).buffer;
+    const callerDvBuf = new Uint8Array([1]).buffer;
+    const callerDv = new DataView(callerDvBuf);
+    const binCallPromise = executeIdempotent(
+      binCap,
+      ctxFor(),
+      { buf: callerBuf, u8: callerU8, ab: callerAb, dv: callerDv },
+      { key: 'bin-iso-1', store: classStore },
+    );
+    await binEnteredPromise;
+    // Mutate all caller buffers in place while the handler is paused:
+    callerBuf[0] = 9;
+    callerU8[0] = 9;
+    new Uint8Array(callerAb)[0] = 9;
+    callerDv.setUint8(0, 9);
+    releaseBinHandler();
+    const binRes = await binCallPromise;
+    expect(binRes).toMatchObject({
+      success: true,
+      replayed: false,
+      data: { bytes: [1, 1, 1, 1] },
+    });
+
+    // Retrying with original [1] replays [1, 1, 1, 1].
+    const binReplay = await executeIdempotent(
+      binCap,
+      ctxFor(),
+      {
+        buf: Buffer.from([1]),
+        u8: new Uint8Array([1]),
+        ab: new Uint8Array([1]).buffer,
+        dv: new DataView(new Uint8Array([1]).buffer),
+      },
+      { key: 'bin-iso-1', store: classStore },
+    );
+    expect(binReplay).toMatchObject({
+      success: true,
+      replayed: true,
+      data: { bytes: [1, 1, 1, 1] },
+    });
+
+    // Large Buffer + generated default (transform + randomUUID) works on fresh keys.
+    const largeBufCap = defineCapability({
       name: 'bufAction',
       domain: 'billing',
       kind: 'action',
       access: { roles: ['admin'] },
       idempotency: { mode: 'required', ttl: '1h' },
-      input: z.object({ data: z.instanceof(Buffer) }),
-      output: z.object({ len: z.number() }),
+      input: z.object({
+        file: z.string().transform((s) => Buffer.from(s, 'base64')),
+        requestId: z.string().default(() => crypto.randomUUID()),
+      }),
+      output: z.object({ len: z.number(), requestId: z.string() }),
       effects,
-      handler: async (_ctx, input) => ({ len: input.data.byteLength }),
+      handler: async (_ctx, input) => ({
+        len: input.file.byteLength,
+        requestId: input.requestId,
+      }),
     });
-    const largeBuf = Buffer.alloc(65_536, 0x41);
-    const bufRes = await executeIdempotent(
-      bufCap,
+    const largeBufRes = await executeIdempotent(
+      largeBufCap,
       ctxFor(),
-      { data: largeBuf },
-      { key: 'buf-large', store: classStore },
+      { file: Buffer.alloc(65_536, 0x41).toString('base64') },
+      { key: 'buf-large-uuid', store: classStore },
     );
-    expect(bufRes).toMatchObject({
+    expect(largeBufRes).toMatchObject({
       success: true,
       replayed: false,
       data: { len: 65_536 },
     });
+
+    // 5. Legacy v1 fallback reads getter-backed non-detachable inputs only once so primary
+    //    and fallback hashes agree and never replay a record for a different payload.
+    const getterLegacyCap = defineCapability({
+      name: 'getterLegacy',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'required', ttl: '1h' },
+      input: z.any(),
+      output: z.object({ tag: z.string() }),
+      effects,
+      handler: async () => ({ tag: 'fresh' }),
+    });
+    const legacyStore = createInMemoryIdempotencyStore();
+    // Seed a v1 record for { n: 2 } directly via legacyIdempotencyPayloadHash.
+    const ctx = ctxFor();
+    const storeKey = buildIdempotencyStoreKey(
+      'billing.getterLegacy',
+      {
+        tenantId: ctx.auth.tenantId ?? null,
+        userId: ctx.auth.userId ?? null,
+      },
+      'getter-legacy-key',
+    );
+    const v1HashOf2 = legacyIdempotencyPayloadHash({ n: 2 });
+    const seedClaim = await legacyStore.claim(
+      storeKey,
+      v1HashOf2,
+      { tenantId: ctx.auth.tenantId ?? null, userId: ctx.auth.userId ?? null },
+      { leaseMs: 30_000 },
+    );
+    expect(seedClaim.status).toBe('new');
+    if (seedClaim.status === 'new') {
+      await legacyStore.complete(
+        storeKey,
+        { success: true, data: { tag: 'wrong-v1-record-for-2' } },
+        { claimToken: seedClaim.claimToken, ttlMs: 60_000 },
+      );
+    }
+
+    let reads = 0;
+    const flippingInput = {
+      get n() {
+        reads += 1;
+        return reads === 1 ? 1 : 2;
+      },
+    };
+    const legacyRes = await executeIdempotent(getterLegacyCap, ctx, flippingInput, {
+      key: 'getter-legacy-key',
+      store: legacyStore,
+    });
+    // Must conflict (primary and fallback both hashed { n: 1 }), NEVER replay { tag: 'wrong-v1-record-for-2' }.
+    expect(legacyRes.success === false && legacyRes.error.code).toBe('idempotency_conflict');
+    expect(reads).toBe(1);
   });
 
   it('handles deeply nested inputs (depth 3,000 and 8,000) without RangeError for allowed, denied, and anonymous callers', async () => {
