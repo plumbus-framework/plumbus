@@ -338,8 +338,10 @@ function loadAuthModule(transport: 'bearer' | 'session', fetchImpl: typeof fetch
 
   let hookState: Record<string, unknown> | undefined;
   let stateInitialized = false;
-  let refObj: { current: unknown } | undefined;
+  const refs: Array<{ current: unknown }> = [];
+  let refIndex = 0;
   const pendingEffects: Array<() => undefined | (() => void)> = [];
+  const effectCleanups: Array<() => void> = [];
   const fakeReact = {
     createContext: () => ({ Provider: () => null }),
     useCallback: <T>(fn: T) => fn,
@@ -349,10 +351,11 @@ function loadAuthModule(transport: 'bearer' | 'session', fetchImpl: typeof fetch
     },
     useMemo: <T>(fn: () => T) => fn(),
     useRef: <T>(initial: T) => {
-      if (!refObj) {
-        refObj = { current: initial };
+      const idx = refIndex++;
+      if (!refs[idx]) {
+        refs[idx] = { current: initial };
       }
-      return refObj as { current: T };
+      return refs[idx] as { current: T };
     },
     useState: <T>(initial: T) => {
       if (!stateInitialized) {
@@ -383,6 +386,7 @@ function loadAuthModule(transport: 'bearer' | 'session', fetchImpl: typeof fetch
     mod: exports,
     store,
     mountUseAuth: () => {
+      refIndex = 0;
       const actions = exports.useAuth?.() as {
         login(creds: Record<string, unknown>): Promise<void>;
         logout(): Promise<void>;
@@ -390,8 +394,17 @@ function loadAuthModule(transport: 'bearer' | 'session', fetchImpl: typeof fetch
         getToken(): string | null;
       };
       const effects = pendingEffects.splice(0);
-      for (const effect of effects) effect();
+      for (const effect of effects) {
+        const cleanup = effect();
+        if (typeof cleanup === 'function') {
+          effectCleanups.push(cleanup);
+        }
+      }
       return actions;
+    },
+    unmountUseAuth: () => {
+      const cleanups = effectCleanups.splice(0);
+      for (const cleanup of cleanups) cleanup();
     },
     getHookState: () => hookState,
   };
@@ -810,6 +823,180 @@ describe('bearer refreshSession runtime coalescing and generation guards', () =>
     expect(getHookState()?.isAuthenticated).toBe(false);
     expect(getHookState()?.user).toBeNull();
   });
+
+  it('settles isLoading to false and sets error when refreshSession() rejects during bearer mount', async () => {
+    const refreshDeferred = createDeferred<Response>();
+    const tokA = makeFutureJwt('user-a');
+
+    const { mod, mountUseAuth, getHookState } = loadAuthModule('bearer', (async (
+      url: string | URL | Request,
+    ) => {
+      if (String(url).endsWith('/api/auth/refresh')) {
+        return refreshDeferred.promise;
+      }
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch);
+
+    mod.setStoredToken?.(tokA);
+    const auth = mountUseAuth();
+    expect(getHookState()?.isLoading).toBe(true);
+
+    // Call refreshSession() while mount sync is still pending (coalesces onto the in-flight refresh)
+    const refreshPromise = auth.refreshSession();
+
+    const networkError = new TypeError('Bearer refresh network failure');
+    refreshDeferred.reject(networkError);
+
+    await expect(refreshPromise).rejects.toThrow('Bearer refresh network failure');
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(getHookState()?.isLoading).toBe(false);
+    expect(getHookState()?.isAuthenticated).toBe(false);
+    expect(getHookState()?.error).toBeInstanceOf(Error);
+    expect((getHookState()?.error as Error | null)?.message).toBe('Bearer refresh network failure');
+  });
+
+  it('allows refresh and mount auth for user B when an earlier login(A) hangs after login(B) completes', async () => {
+    const loginADeferred = createDeferred<Response>();
+    const loginBDeferred = createDeferred<Response>();
+    const tokA = makeFutureJwt('user-a');
+    const tokB = makeFutureJwt('user-b');
+    const tokBRotated = makeFutureJwt('user-b-rotated');
+    const refreshHeaders: string[] = [];
+
+    const { mod, mountUseAuth, getHookState } = loadAuthModule('bearer', (async (
+      url: string | URL | Request,
+      init?: RequestInit,
+    ) => {
+      const target = String(url);
+      if (target.endsWith('/api/auth/login')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { email?: string };
+        return body.email === 'a@example.com' ? loginADeferred.promise : loginBDeferred.promise;
+      }
+      if (target.endsWith('/api/auth/refresh')) {
+        const authHeader = String((init?.headers as Record<string, string>)?.Authorization ?? '');
+        refreshHeaders.push(authHeader);
+        return new Response(
+          JSON.stringify({
+            token: tokBRotated,
+            user: { userId: 'user-b', roles: ['member'], scopes: [], provider: 'jwt' },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch);
+
+    // Start login(A) which hangs indefinitely
+    const loginAPromise = mod.login?.({ email: 'a@example.com', password: 'secret' }) as Promise<{
+      userId: string;
+    }>;
+
+    // Start & complete login(B) while login(A) is still pending
+    const loginBPromise = mod.login?.({ email: 'b@example.com', password: 'secret' }) as Promise<{
+      userId: string;
+    }>;
+    loginBDeferred.resolve(
+      new Response(
+        JSON.stringify({
+          token: tokB,
+          user: { userId: 'user-b', roles: ['member'], scopes: [], provider: 'jwt' },
+        }),
+        { status: 200 },
+      ),
+    );
+    expect((await loginBPromise).userId).toBe('user-b');
+    expect(mod.getStoredToken?.()).toBe(tokB);
+
+    // Direct refreshSession() must NOT be blocked by the superseded hanging login(A)
+    const refreshedUser = (await mod.refreshSession?.()) as { userId: string } | null;
+    expect(refreshedUser?.userId).toBe('user-b');
+    expect(mod.getStoredToken?.()).toBe(tokBRotated);
+
+    // Mounting useAuth() while login(A) is STILL hanging must authenticate user B cleanly
+    mountUseAuth();
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(refreshHeaders).toEqual([`Bearer ${tokB}`, `Bearer ${tokBRotated}`]);
+    expect(getHookState()?.isLoading).toBe(false);
+    expect(getHookState()?.isAuthenticated).toBe(true);
+    expect((getHookState()?.user as { userId: string } | null)?.userId).toBe('user-b');
+
+    // Late resolution of hanging login(A) must not overwrite user B's token
+    loginADeferred.resolve(
+      new Response(
+        JSON.stringify({
+          token: tokA,
+          user: { userId: 'user-a', roles: [], scopes: [], provider: 'jwt' },
+        }),
+        { status: 200 },
+      ),
+    );
+    await loginAPromise;
+    expect(mod.getStoredToken?.()).toBe(tokBRotated);
+  });
+
+  it('allows mount auth for token C when an earlier login(A) hangs across logout() + setStoredToken(C)', async () => {
+    const loginADeferred = createDeferred<Response>();
+    const tokA = makeFutureJwt('user-a');
+    const tokC = makeFutureJwt('user-c');
+    const tokCRotated = makeFutureJwt('user-c-rotated');
+    const refreshHeaders: string[] = [];
+
+    const { mod, mountUseAuth, getHookState } = loadAuthModule('bearer', (async (
+      url: string | URL | Request,
+      init?: RequestInit,
+    ) => {
+      const target = String(url);
+      if (target.endsWith('/api/auth/login')) {
+        return loginADeferred.promise;
+      }
+      if (target.endsWith('/api/auth/refresh')) {
+        const authHeader = String((init?.headers as Record<string, string>)?.Authorization ?? '');
+        refreshHeaders.push(authHeader);
+        return new Response(
+          JSON.stringify({
+            token: tokCRotated,
+            user: { userId: 'user-c', roles: ['admin'], scopes: [], provider: 'jwt' },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch);
+
+    // Start login(A) which hangs
+    const loginAPromise = mod.login?.({ email: 'a@example.com', password: 'secret' }) as Promise<{
+      userId: string;
+    }>;
+
+    // Logout and inject a fresh valid token C while login(A) is still hanging
+    await mod.logout?.();
+    mod.setStoredToken?.(tokC);
+
+    // Mount useAuth() — must NOT be suppressed by superseded hanging login(A)
+    mountUseAuth();
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(refreshHeaders).toEqual([`Bearer ${tokC}`]);
+    expect(getHookState()?.isLoading).toBe(false);
+    expect(getHookState()?.isAuthenticated).toBe(true);
+    expect((getHookState()?.user as { userId: string } | null)?.userId).toBe('user-c');
+    expect(mod.getStoredToken?.()).toBe(tokCRotated);
+
+    // Late resolution of hanging login(A) must not overwrite token C
+    loginADeferred.resolve(
+      new Response(
+        JSON.stringify({
+          token: tokA,
+          user: { userId: 'user-a', roles: [], scopes: [], provider: 'jwt' },
+        }),
+        { status: 200 },
+      ),
+    );
+    await loginAPromise;
+    expect(mod.getStoredToken?.()).toBe(tokCRotated);
+  });
 });
 
 describe('session transport loadSession/logout generation guards', () => {
@@ -1052,6 +1239,38 @@ describe('session transport loadSession/logout generation guards', () => {
     expect(getHookState()?.isAuthenticated).toBe(true);
     expect((getHookState()?.user as { userId: string } | null)?.userId).toBe('fresh-user');
     expect(mod.getCsrfToken?.()).toBe('fresh-csrf');
+  });
+
+  it('settles isLoading to false and sets error when refreshSession() rejects during session mount', async () => {
+    const sessionDeferred = createDeferred<Response>();
+
+    const { mountUseAuth, getHookState } = loadAuthModule('session', (async (
+      url: string | URL | Request,
+    ) => {
+      if (String(url).endsWith('/auth/session')) {
+        return sessionDeferred.promise;
+      }
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch);
+
+    const auth = mountUseAuth();
+    expect(getHookState()?.isLoading).toBe(true);
+
+    // Call refreshSession() while mount loadSession() is still pending
+    const refreshPromise = auth.refreshSession();
+
+    const networkError = new TypeError('Session refresh network failure');
+    sessionDeferred.reject(networkError);
+
+    await expect(refreshPromise).rejects.toThrow('Session refresh network failure');
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(getHookState()?.isLoading).toBe(false);
+    expect(getHookState()?.isAuthenticated).toBe(false);
+    expect(getHookState()?.error).toBeInstanceOf(Error);
+    expect((getHookState()?.error as Error | null)?.message).toBe(
+      'Session refresh network failure',
+    );
   });
 });
 

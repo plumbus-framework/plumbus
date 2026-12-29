@@ -355,9 +355,12 @@ export function generateBearerAuthFunctions(config?: AuthHelperConfig): string {
   return `let inFlightRefresh: Promise<{ user: AuthUser | null; stale: boolean; generation: number }> | null = null;
 let inFlightRefreshToken: string | null = null;
 let inFlightRefreshGeneration = -1;
-let pendingLoginCount = 0;
 let inFlightLogin: Promise<{ user: AuthUser; stale: boolean; credentialGeneration: number }> | null = null;
 let inFlightLoginCredentialGeneration = -1;
+
+function hasActiveLogin(): boolean {
+  return inFlightLogin !== null && inFlightLoginCredentialGeneration === credentialGeneration;
+}
 
 function resetInFlightRefresh(): void {
   inFlightRefresh = null;
@@ -374,7 +377,6 @@ async function runLogin(
   authGeneration += 1;
   resetInFlightRefresh();
   const loginCredentialGen = credentialGeneration;
-  pendingLoginCount += 1;
   const run = (async () => {
     const response = await fetch("${loginUrl}", {
       method: "POST",
@@ -392,7 +394,6 @@ async function runLogin(
     writeStoredToken(data.token);
     return { user: data.user, stale: false, credentialGeneration };
   })().finally(() => {
-    pendingLoginCount -= 1;
     if (inFlightLogin === run) {
       inFlightLogin = null;
       inFlightLoginCredentialGeneration = -1;
@@ -424,7 +425,7 @@ async function runRefreshSession(): Promise<{
   stale: boolean;
   generation: number;
 }> {
-  if (pendingLoginCount > 0) {
+  if (hasActiveLogin()) {
     return { user: null, stale: true, generation: authGeneration };
   }
   const startedToken = getStoredToken();
@@ -445,7 +446,7 @@ async function runRefreshSession(): Promise<{
       headers: { Authorization: \`Bearer \${startedToken}\` },
     });
     if (
-      pendingLoginCount > 0 ||
+      hasActiveLogin() ||
       generation !== authGeneration ||
       getStoredToken() !== startedToken
     ) {
@@ -457,7 +458,7 @@ async function runRefreshSession(): Promise<{
     }
     const data = await response.json() as { token: string; user: AuthUser };
     if (
-      pendingLoginCount > 0 ||
+      hasActiveLogin() ||
       generation !== authGeneration ||
       getStoredToken() !== startedToken
     ) {
@@ -709,9 +710,25 @@ export function generateUseAuthHook(transport: AuthTransport = 'bearer'): string
   const handleRefreshBody =
     transport === 'session'
       ? `    const actionVersion = ++actionVersionRef.current;
-    await syncSessionAuth(actionVersion);`
+    try {
+      await syncSessionAuth(actionVersion);
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      if (isMountedRef.current && actionVersion === actionVersionRef.current) {
+        setState((s) => ({ ...s, isLoading: false, error }));
+      }
+      throw error;
+    }`
       : `    const actionVersion = ++actionVersionRef.current;
-    await syncBearerAuth(actionVersion);`;
+    try {
+      await syncBearerAuth(actionVersion);
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      if (isMountedRef.current && actionVersion === actionVersionRef.current) {
+        setState((s) => ({ ...s, isLoading: false, error }));
+      }
+      throw error;
+    }`;
 
   const handleRefreshDeps = transport === 'session' ? '[syncSessionAuth]' : '[syncBearerAuth]';
 
@@ -727,6 +744,14 @@ function useAuthState(enabled = true): AuthState & AuthActions {
     error: null,
   });
   const actionVersionRef = useRef(0);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
 ${syncHelper}
 
