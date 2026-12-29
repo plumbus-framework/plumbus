@@ -214,6 +214,7 @@ function isCacheableZodSchema(
       }
       case 'ZodArray':
       case 'ZodBranded':
+      case 'ZodPromise':
         ok = isCacheableZodSchema(
           def.type,
           ancestors,
@@ -226,7 +227,6 @@ function isCacheableZodSchema(
       case 'ZodOptional':
       case 'ZodNullable':
       case 'ZodReadonly':
-      case 'ZodPromise':
         ok = isCacheableZodSchema(
           def.innerType,
           ancestors,
@@ -499,6 +499,12 @@ function cloneJsonSchemaInternal(
     for (const propKey in src) {
       if (Object.hasOwn(src, propKey)) {
         const val = src[propKey];
+        // When cloning the object returned by an outer `toJSON()` (`allowToJson === false`),
+        // omit any own enumerable `toJSON` function so subsequent `JSON.stringify` does not
+        // invoke a second-level `toJSON()` hook (matching ECMA-262 SerializeJSONProperty).
+        if (!allowToJson && propKey === 'toJSON' && typeof val === 'function') {
+          continue;
+        }
         const cloned =
           val !== null && typeof val === 'object'
             ? cloneJsonSchemaInternal(val, propKey, ancestors, true)

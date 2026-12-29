@@ -543,5 +543,27 @@ describe('zodToOpenApiSchema', () => {
     const dagEntry1 = getCachedOpenApiEntry(sharedDagSchema);
     const dagEntry2 = getCachedOpenApiEntry(sharedDagSchema);
     expect(dagEntry2).toBe(dagEntry1);
+
+    // R18 #4: Nested enumerable `toJSON` returned by an outer `toJSON` is not executed a second time.
+    const nestedToJsonSchema = z.object({
+      v: z.any().default({
+        toJSON: () => ({
+          value: 10,
+          toJSON: () => 11,
+        }),
+      }),
+    });
+    const nestedBody = JSON.parse(
+      JSON.stringify(buildRequestBodySchema(nestedToJsonSchema, '/nested-tojson')),
+    );
+    const nestedDirect = JSON.parse(JSON.stringify(zodToOpenApiSchema(nestedToJsonSchema)));
+    expect(nestedBody.properties.v.default).toEqual({ value: 10 });
+    expect(nestedBody.properties).toEqual(nestedDirect.properties);
+
+    // R18 #6: Static ZodPromise uses `def.type` and stays cached.
+    const promiseSchema = z.object({ p: z.promise(z.string()) });
+    const pEntry1 = getCachedOpenApiEntry(promiseSchema);
+    const pEntry2 = getCachedOpenApiEntry(promiseSchema);
+    expect(pEntry2).toBe(pEntry1);
   });
 });

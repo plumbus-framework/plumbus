@@ -2843,6 +2843,109 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     expect(repeatedRes.success).toBe(true);
     expect(repeatedV1Count).toBe(0);
 
+    // R18 #1: Self-replacing index getter on custom-map array is captured before v2 traversal
+    let selfReplaceCalls = 0;
+    const selfReplacingArr = new CustomMapGetterArray(1);
+    Object.defineProperty(selfReplacingArr, 0, {
+      enumerable: true,
+      configurable: true,
+      get() {
+        selfReplaceCalls += 1;
+        Object.defineProperty(selfReplacingArr, 0, {
+          enumerable: true,
+          configurable: true,
+          writable: true,
+          value: 2,
+        });
+        return 1;
+      },
+    });
+    await seedRecord('r18-self-replace-getter', legacyIdempotencyPayloadHash([2]), {
+      tag: 'wrong-self-replace',
+    });
+    const selfReplaceRes = await executeIdempotent(getterLegacyCap, ctx, selfReplacingArr, {
+      key: 'r18-self-replace-getter',
+      store: r10Store,
+    });
+    expect(selfReplaceCalls).toBe(1);
+    expect(selfReplaceRes.success === false && selfReplaceRes.error.code).toBe(
+      'idempotency_conflict',
+    );
+
+    // R18 #2: Object property binary view <= 16 KiB (e.g. 10 KiB) is not double-counted
+    const tenKibObj = { v: new Uint8Array(10_240), tag: new Number(2) };
+    await seedRecord('r18-10k-prop', legacyIdempotencyPayloadHash(tenKibObj), {
+      tag: 'replayed-10k-prop',
+    });
+    const tenKibRes = await executeIdempotent(getterLegacyCap, ctx, tenKibObj, {
+      key: 'r18-10k-prop',
+      store: r10Store,
+    });
+    expect(tenKibRes).toMatchObject({
+      success: true,
+      replayed: true,
+      data: { success: true, data: { tag: 'replayed-10k-prop' } },
+    });
+
+    // R18 #3: Repeating a nested container `[new Uint8Array(8192)]` 64 times defers eager v1
+    const nested8k = [new Uint8Array(8_192)];
+    let nestedRepeatedV1Count = 0;
+    const nestedRepeatedRes = await executeIdempotent(
+      getterLegacyCap,
+      ctx,
+      {
+        meta: new TagMeta('nested-repeat'),
+        sentinel: Object.assign(new Date(1000), {
+          toISOString() {
+            nestedRepeatedV1Count += 1;
+            return '1970-01-01T00:00:01.000Z';
+          },
+        }),
+        chunks: Array.from({ length: 64 }, () => nested8k),
+      },
+      { key: 'r18-nested-repeated-64x', store: r10Store },
+    );
+    expect(nestedRepeatedRes.success).toBe(true);
+    expect(nestedRepeatedV1Count).toBe(0);
+
+    // R18 #5 / Opus #2: Unrelated prototype getter on custom-map array and cross-realm vm array still replay v1
+    class UnrelatedGetterArray extends Array<number> {
+      get total(): number {
+        return this.length;
+      }
+      override map<U>(cb: (v: number, i: number, a: number[]) => U): U[] {
+        return super.map(cb);
+      }
+    }
+    const unrelatedGetterArr = new UnrelatedGetterArray(3, 4);
+    await seedRecord('r18-unrelated-getter', legacyIdempotencyPayloadHash(unrelatedGetterArr), {
+      tag: 'unrelated-getter-ok',
+    });
+    const unrelatedGetterRes = await executeIdempotent(getterLegacyCap, ctx, unrelatedGetterArr, {
+      key: 'r18-unrelated-getter',
+      store: r10Store,
+    });
+    expect(unrelatedGetterRes).toMatchObject({
+      success: true,
+      replayed: true,
+      data: { success: true, data: { tag: 'unrelated-getter-ok' } },
+    });
+
+    const { runInNewContext } = await import('node:vm');
+    const crossRealmArr = runInNewContext('[1, 2, 3]') as number[];
+    await seedRecord('r18-cross-realm-arr', legacyIdempotencyPayloadHash(crossRealmArr), {
+      tag: 'cross-realm-ok',
+    });
+    const crossRealmRes = await executeIdempotent(getterLegacyCap, ctx, crossRealmArr, {
+      key: 'r18-cross-realm-arr',
+      store: r10Store,
+    });
+    expect(crossRealmRes).toMatchObject({
+      success: true,
+      replayed: true,
+      data: { success: true, data: { tag: 'cross-realm-ok' } },
+    });
+
     // 11c: Cumulative >16 KiB views, TypedArray subclass (+ clean sibling), and Buffer with own
     //      `parent` (+ clean sibling) skip eager v1 / full own-property enumeration on fresh v2 calls.
     class CustomUint8 extends Uint8Array {}
