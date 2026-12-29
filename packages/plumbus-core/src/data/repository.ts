@@ -1312,7 +1312,12 @@ function extractBulkTableMeta(table: PgTableWithColumns<any>): BulkTableMeta | n
     const tableRef = schema
       ? `${quotePgIdent(schema)}.${quotePgIdent(tableName)}`
       : quotePgIdent(tableName);
-    const cacheTableName = schema ? `${schema}.${tableName}` : tableName;
+    // Match Drizzle's `extractUsedTable(table)` which keys query-cache invalidation by
+    // `Table.Symbol.BaseName` (critical for `pgTableCreator`-prefixed tables).
+    const baseNameSymbol = Symbol.for('drizzle:BaseName');
+    const rawBaseName = (table as unknown as Record<symbol, unknown>)[baseNameSymbol];
+    const cacheBaseName = typeof rawBaseName === 'string' && rawBaseName ? rawBaseName : tableName;
+    const cacheTableName = schema ? `${schema}.${cacheBaseName}` : cacheBaseName;
 
     const allColumns: BulkColumnInfo[] = [];
     const columnsByProp = new Map<string, BulkColumnInfo>();
@@ -1507,23 +1512,16 @@ function mapPositionalBulkReturnedRows(
   const mapped: Record<string, unknown>[] = new Array(rows.length);
   for (let i = 0; i < rows.length; i++) {
     const rawRow = rows[i];
-    if (Array.isArray(rawRow)) {
+    if (rawRow && typeof rawRow === 'object') {
+      // Read positionally (`rawRow[j]`) for both plain arrays and array-like objects
+      // returned by `postgres.js` `transform.row.from` (e.g. `row => ({ ...row })`),
+      // matching Drizzle's own `mapResultRow`.
+      const positional = rawRow as Record<number, unknown>;
       const obj: Record<string, unknown> = {};
       for (let j = 0; j < allColumns.length; j++) {
         const info = allColumns[j] as BulkColumnInfo;
-        const raw = rawRow[j];
+        const raw = positional[j];
         obj[info.prop] = raw != null && driverMapFlags[j] ? info.col.mapFromDriverValue(raw) : raw;
-      }
-      mapped[i] = obj;
-    } else if (rawRow && typeof rawRow === 'object') {
-      const obj = { ...(rawRow as Record<string, unknown>) };
-      for (let j = 0; j < allColumns.length; j++) {
-        if (!driverMapFlags[j]) continue;
-        const info = allColumns[j] as BulkColumnInfo;
-        const raw = obj[info.prop];
-        if (raw != null) {
-          obj[info.prop] = info.col.mapFromDriverValue(raw);
-        }
       }
       mapped[i] = obj;
     } else {

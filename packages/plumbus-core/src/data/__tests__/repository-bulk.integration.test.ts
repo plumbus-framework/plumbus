@@ -230,8 +230,9 @@ describe.skipIf(!HAS_POSTGRES)('createMany jsonb_to_recordset PostgreSQL integra
     });
     expect(executedSql.some((q) => q.includes('jsonb_to_recordset'))).toBe(true);
 
-    // 2. postgres.js toPascal + transform.value.from (keyed by SQL column name) + Drizzle cache onMutate
-    //    work identically both top-level and inside a transaction.
+    // 2. postgres.js toPascal + transform.value.from (receives toPascal column name `Title`) +
+    //    transform.row.from returning a non-array spread object + Drizzle cache onMutate work
+    //    identically both top-level and inside a transaction.
     const onMutate = async (params: { tables?: string[] }) => {
       mutatedTables.push(...(params.tables ?? []));
     };
@@ -244,9 +245,12 @@ describe.skipIf(!HAS_POSTGRES)('createMany jsonb_to_recordset PostgreSQL integra
       max: 2,
       transform: {
         ...postgres.toPascal,
+        row: {
+          from: (row: Record<string, unknown>) => ({ ...row }),
+        },
         value: {
           from: (val: unknown, col: { name?: string }) =>
-            col.name === 'title' && typeof val === 'string' ? val.toUpperCase() : val,
+            col.name === 'Title' && typeof val === 'string' ? val.toUpperCase() : val,
         },
       },
       debug: (_conn, query) => {

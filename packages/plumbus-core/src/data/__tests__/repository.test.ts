@@ -1606,12 +1606,12 @@ describe('createRepository', () => {
       const fake = makeFakePgDb((sqlStr, params) => {
         if (sqlStr.includes('jsonb_to_recordset')) {
           const parsed = JSON.parse(params[0] as string) as Record<string, unknown>[];
-          return parsed.map((row, idx) => ({
-            id: `00000000-0000-4000-8000-${String(idx + 1).padStart(12, '0')}`,
-            cents: String(row.cents),
-            status: row.status,
-            note: row.note ?? null,
-          }));
+          return parsed.map((row, idx) => [
+            `00000000-0000-4000-8000-${String(idx + 1).padStart(12, '0')}`,
+            String(row.cents),
+            row.status,
+            row.note ?? null,
+          ]);
         }
         return [];
       });
@@ -1925,13 +1925,13 @@ describe('createRepository', () => {
       const fakeDecode = makeFakePgDb((sqlStr, params) => {
         expect(sqlStr).toContain('jsonb_to_recordset');
         const parsed = JSON.parse(params[0] as string) as Record<string, unknown>[];
-        return parsed.map((row, idx) => ({
-          id: `id-${idx}`,
-          title: row.title,
-          active: row.active ?? null,
-          happenedAt: row.happenedAt ?? null,
-          rate: '12.34',
-        }));
+        return parsed.map((row, idx) => [
+          `id-${idx}`,
+          row.title,
+          row.active ?? null,
+          row.happenedAt ?? null,
+          '12.34',
+        ]);
       });
       const repoDecode = createRepository({
         entity: richEntity,
@@ -1949,13 +1949,7 @@ describe('createRepository', () => {
       const fakeByteChunk = makeFakePgDb((sqlStr, params) => {
         expect(sqlStr).toContain('jsonb_to_recordset');
         const parsed = JSON.parse(params[0] as string) as Record<string, unknown>[];
-        return parsed.map((row, idx) => ({
-          id: `id-${idx}`,
-          title: row.title,
-          active: null,
-          happenedAt: null,
-          rate: '12.34',
-        }));
+        return parsed.map((row, idx) => [`id-${idx}`, row.title, null, null, '12.34']);
       });
       const repoBytes = createRepository({
         entity: richEntity,
@@ -2288,6 +2282,45 @@ describe('createRepository', () => {
       }).createMany(Array.from({ length: 25 }, (_, i) => ({ title: `M ${i}` })) as any);
       expect(minimalDb.execute).not.toHaveBeenCalled();
       expect(minimalDb.insert).toHaveBeenCalledTimes(1);
+
+      // pgTableCreator prefixed tables invalidate Drizzle cache by BaseName (not physical prefixed name),
+      // and array-like objects returned by transform.row.from (e.g. `row => ({ ...row })`) decode positionally
+      const { pgTableCreator } = await import('drizzle-orm/pg-core');
+      const createPrefixedTable = pgTableCreator((name) => `app_${name}`);
+      const prefixedTable = createPrefixedTable('prefixed_items', {
+        id: pgUuid('id').defaultRandom().primaryKey(),
+        title: pgText('title').notNull(),
+      });
+      const prefixedEntity: EntityDefinition = {
+        name: 'PrefixedItem',
+        fields: { id: field.id(), title: field.string({ required: true }) },
+      };
+      const prefixedOnMutate = vi.fn().mockResolvedValue(undefined);
+      const prefixedCache = {
+        strategy: () => 'all',
+        get: vi.fn().mockResolvedValue(undefined),
+        put: vi.fn().mockResolvedValue(undefined),
+        onMutate: prefixedOnMutate,
+      };
+      const fakePrefixed = makeFakePgDb((sqlStr, params) => {
+        expect(sqlStr).toContain('INSERT INTO "app_prefixed_items"');
+        expect(sqlStr).toContain('jsonb_to_recordset');
+        const parsed = JSON.parse(params[0] as string) as Array<{ title: string }>;
+        // Simulate `transform.row.from = row => ({ ...row })` producing numeric-indexed objects
+        return parsed.map((r, i) => ({ ...[`pref-id-${i}`, r.title] }));
+      });
+      (fakePrefixed.db as any).session.cache = prefixedCache;
+      const prefixedRows = (await createRepository({
+        entity: prefixedEntity,
+        table: prefixedTable as any,
+        db: fakePrefixed.db,
+        auth: makeAuth(),
+      }).createMany(
+        Array.from({ length: 25 }, (_, i) => ({ title: `Pref ${i}` })) as any,
+      )) as Record<string, unknown>[];
+      expect(prefixedRows[0]).toEqual({ id: 'pref-id-0', title: 'Pref 0' });
+      expect(prefixedRows[24]).toEqual({ id: 'pref-id-24', title: 'Pref 24' });
+      expect(prefixedOnMutate).toHaveBeenCalledWith({ tables: ['prefixed_items'] });
     });
   });
 });
