@@ -1,11 +1,11 @@
 // ── Runtime Queue Factory ──
 // Resolves events/flows/jobs queues with in-memory (default) or Redis backends.
 
+import { z } from 'zod';
+import { DataInternalError, DataValidationError } from '../errors/index.js';
 import type { EventQueue } from '../events/queue.js';
 import { createInMemoryQueue, createRedisQueue, type RedisClient } from '../events/queue.js';
 import type { PlumbusConfig, QueueConfig } from '../types/config.js';
-import { DataInternalError, DataValidationError } from '../errors/index.js';
-import { z } from 'zod';
 
 export const QueueBackend = {
   Memory: 'memory',
@@ -249,6 +249,7 @@ export async function resolveRuntimeQueues(
     pollIntervalMs: config.queue.pollIntervalMs,
     reclaimIntervalMs: config.queue.reclaimIntervalMs,
     shutdownTimeoutMs: config.queue.shutdownTimeoutMs,
+    concurrency: config.queue.concurrency,
     ownsClient: false,
   };
   const eventsPrefix = `${basePrefix}:events`;

@@ -137,6 +137,7 @@ interface QueueConfig {
   startupTimeoutMs?: number;
   operationTimeoutMs?: number;
   shutdownTimeoutMs?: number;
+  concurrency?: number;           // Max concurrent deliveries per Redis poller (default 1)
 }
 ```
 
@@ -153,7 +154,7 @@ QUEUE_BACKEND=redis                 # force memory or redis
 
 The runtime creates three logical queues (`events`, `flows`, `jobs`) sharing the same backend. `plumbus dev` always uses in-memory queues regardless of Redis configuration. Once Redis is selected outside that deliberate development mode, connection/driver failures fail startup; runtime disconnects never switch to memory. Redis readiness covers API and worker processes wired by the CLI.
 
-Timing environment variables are `QUEUE_VISIBILITY_TIMEOUT_SEC`, `QUEUE_POLL_INTERVAL_MS`, `QUEUE_RECLAIM_INTERVAL_MS`, `QUEUE_STARTUP_TIMEOUT_MS`, and `QUEUE_OPERATION_TIMEOUT_MS`. Configure `shutdownTimeoutMs` through the file or programmatic options. Timings must be positive. While a delivery is in flight, the worker renews its lease every `visibilityTimeoutSec / 3`, clamped to Node's maximum timer delay (~24.8 days) — so very large values (for example, a decade-long "never reclaim" timeout used to keep extra pollers from stealing stale messages) do not renew more often than once per ~24.8 days.
+Timing environment variables are `QUEUE_VISIBILITY_TIMEOUT_SEC`, `QUEUE_POLL_INTERVAL_MS`, `QUEUE_RECLAIM_INTERVAL_MS`, `QUEUE_STARTUP_TIMEOUT_MS`, and `QUEUE_OPERATION_TIMEOUT_MS`. Configure `shutdownTimeoutMs` and `concurrency` (default `1`; when raising above `1` for transactional handlers, set `database.poolEnforce: true` and `database.poolSize` to at least 2× `concurrency`) through the file or programmatic options. Timings must be positive. While a delivery is in flight, the worker renews its lease every `visibilityTimeoutSec / 3`, clamped to Node's maximum timer delay (~24.8 days) — so very large values (for example, a decade-long "never reclaim" timeout used to keep extra pollers from stealing stale messages) do not renew more often than once per ~24.8 days.
 
 ### Event delivery and scheduler activation
 
@@ -636,7 +637,7 @@ The flow runner uses lease-based row claiming (`FOR UPDATE SKIP LOCKED`) so mult
 
 `loadConfig({ queue: { prefix: 'app' } })` applies validated nested overrides. `loadAppConfig()` also imports `config/app.config.ts`/`.js`/`.mjs` (named `config` or default), as used by CLI API/worker/operational startup. Precedence: defaults < file < environment < explicit options; CLI-forced environment wins. Unknown keys are errors.
 
-Queue tuning: `pollIntervalMs`, `visibilityTimeoutSec`, `reclaimIntervalMs`, `startupTimeoutMs`, `operationTimeoutMs`, `shutdownTimeoutMs`, `url`, `backend`, `prefix`. `QUEUE_PREFIX` works across all three queues. `workers.enableScheduler` (or `PLUMBUS_ENABLE_SCHEDULER=false`) controls scheduler startup. `workers.eventDelivery` contains `retry`, `unrouted: 'deadLetter' | 'acknowledge'`, and `ignoredEventTypes`. `retry.maxAttempts` counts total calls. `onEventDeadLetter` is an `app/server.ts` worker extension hook.
+Queue tuning: `pollIntervalMs`, `visibilityTimeoutSec`, `reclaimIntervalMs`, `startupTimeoutMs`, `operationTimeoutMs`, `shutdownTimeoutMs`, `concurrency`, `url`, `backend`, `prefix`. `QUEUE_PREFIX` works across all three queues. `workers.enableScheduler` (or `PLUMBUS_ENABLE_SCHEDULER=false`) controls scheduler startup. `workers.eventDelivery` contains `retry`, `unrouted: 'deadLetter' | 'acknowledge'`, and `ignoredEventTypes`. `retry.maxAttempts` counts total calls. `onEventDeadLetter` is an `app/server.ts` worker extension hook.
 
 See [stabilization](../upgrading-stabilization.md) for defaults, legacy retry aliases, migrations, and durable dispatch/replay guarantees.
 

@@ -70,6 +70,7 @@ export const configOverridesSchema = z
         startupTimeoutMs: positive,
         operationTimeoutMs: positive,
         shutdownTimeoutMs: positive,
+        concurrency: positive.int(),
       })
       .partial()
       .strict(),
