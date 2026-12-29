@@ -509,9 +509,20 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
           slotsAfterSweep = Math.max(0, flowConcurrency - activeFlowExecutions);
           const claimLimit = Math.min(flowClaimBatchSize, slotsAfterSweep);
           if (claimLimit <= 0) return;
+          // Reserve slots before awaiting claimNext so queue wakes arriving
+          // while the claim query is in flight cannot oversubscribe flowConcurrency.
+          activeFlowExecutions += claimLimit;
+          pendingInCycle = claimLimit;
           claimed = await flowEngine.claimNext(claimLimit);
-          pendingInCycle = claimed.length;
-          activeFlowExecutions += pendingInCycle;
+          while (pendingInCycle > claimed.length) {
+            pendingInCycle -= 1;
+            releaseFlowSlot();
+          }
+          if (claimed.length > pendingInCycle) {
+            const extra = claimed.length - pendingInCycle;
+            activeFlowExecutions += extra;
+            pendingInCycle = claimed.length;
+          }
         } finally {
           flowClaimInProgress = false;
         }

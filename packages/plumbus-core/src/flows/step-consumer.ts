@@ -112,6 +112,7 @@ export function createFlowStepConsumer(config: FlowStepConsumerConfig): {
           });
         }
       } finally {
+        engine.releaseClaim?.(executionId, claimed.leaseToken ?? undefined);
         metrics?.flowStepDuration.observe(Date.now() - started, {
           source: 'queue',
         });

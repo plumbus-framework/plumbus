@@ -906,7 +906,14 @@ export function createFlowEngine(config: FlowEngineConfig) {
           enforce: flow.fenceWrites === true,
         },
       },
-      ...(scheduledFor !== undefined ? { schedule: { scheduledFor } } : {}),
+      ...(scheduledFor !== undefined
+        ? {
+            schedule: {
+              scheduledFor:
+                scheduledFor instanceof Date ? new Date(scheduledFor.getTime()) : scheduledFor,
+            },
+          }
+        : {}),
       auth: flowAuth,
       data: flowData,
       events: flowEvents,
@@ -1090,8 +1097,11 @@ export function createFlowEngine(config: FlowEngineConfig) {
         ? stateFullRewrite
           ? normalizeJsonbValue(nextState)
           : result.data === undefined
-            ? row.state
-            : mergeExecutionState(row.state, normalizeJsonbValue(result.data))
+            ? restorePersistedState(stateBeforeJson, row.state)
+            : mergeExecutionState(
+                restorePersistedState(stateBeforeJson, row.state),
+                normalizeJsonbValue(result.data),
+              )
         : nextState;
 
       const cacheNextRunningRow = (
@@ -1272,7 +1282,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
             : statePatches.reduce(
                 (acc, patch) =>
                   patch === undefined ? acc : mergeExecutionState(acc, normalizeJsonbValue(patch)),
-                row.state,
+                restorePersistedState(stateBeforeJson, row.state),
               )
           : parallelState;
 
@@ -2144,6 +2154,21 @@ function safeJsonSnapshot(value: unknown): string | typeof UNSERIALIZABLE_STATE 
   } catch {
     return UNSERIALIZABLE_STATE;
   }
+}
+
+/**
+ * Reconstruct the JSONB-persisted pre-step state from its pre-step JSON snapshot
+ * so mutations that preserve JSON stringification (e.g. replacing an ISO string
+ * with an equivalent `Date` or adding `undefined` properties) never leak into
+ * the cached state seen by subsequent steps when the DB row was not rewritten.
+ */
+function restorePersistedState(
+  snapshot: string | typeof UNSERIALIZABLE_STATE | undefined,
+  fallback: unknown,
+): unknown {
+  if (snapshot === 'undefined') return undefined;
+  if (typeof snapshot === 'string') return JSON.parse(snapshot);
+  return normalizeJsonbValue(fallback);
 }
 
 /**

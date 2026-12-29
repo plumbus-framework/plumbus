@@ -1426,5 +1426,95 @@ describe('Worker Bootstrap', () => {
       // Only 1 recovery call ran on startup (no back-to-back immediate drain on non-durable queue).
       expect(execute).toHaveBeenCalledTimes(1);
     });
+
+    it('reserves flowConcurrency slots before awaiting claimNext so concurrent queue wakes cannot oversubscribe', async () => {
+      let resolveClaim!: (rows: Array<{ id: string; leaseToken: string }>) => void;
+      const claimStarted = new Promise<void>((resolve) => {
+        mockFlowEngine.claimNext.mockImplementationOnce(
+          () =>
+            new Promise((res) => {
+              resolveClaim = res;
+              resolve();
+            }),
+        );
+      });
+      mockFlowEngine.claimNext.mockResolvedValue([]);
+
+      let active = 0;
+      let peakActive = 0;
+      let releaseFirst!: () => void;
+      const firstStarted = new Promise<void>((resolve) => {
+        mockFlowEngine.runNext.mockImplementation(async (id: string) => {
+          active += 1;
+          peakActive = Math.max(peakActive, active);
+          try {
+            if (id === 'poll-1') {
+              resolve();
+              await new Promise<void>((r) => {
+                releaseFirst = r;
+              });
+            } else {
+              await new Promise((r) => setTimeout(r, 15));
+            }
+            return { status: 'completed' };
+          } finally {
+            active -= 1;
+          }
+        });
+      });
+
+      mockFlowEngine.claimExecution.mockImplementation(async (id: string) => ({
+        id,
+        leaseToken: `tok-${id}`,
+      }));
+
+      let wakeHandler: ((envelope: { eventType: string }) => Promise<void>) | undefined;
+      const flowsQueue: EventQueue = {
+        publish: vi.fn(async () => {}),
+        subscribe: vi.fn((h: any) => {
+          wakeHandler = h;
+          return () => {};
+        }),
+        close: vi.fn(async () => {}),
+      };
+      const db = {
+        execute: vi.fn(async () => undefined),
+        select: vi.fn(() => emptyQuery()),
+      };
+
+      const pool = createWorkerPool(
+        makePoolConfig({
+          db: db as any,
+          flowsQueue,
+          enableFlowRunner: true,
+          flowConcurrency: 1,
+          flowPollIntervalMs: 5_000,
+          flowStopTimeoutMs: 500,
+        }),
+      );
+
+      await pool.start();
+      await claimStarted;
+
+      // Deliver a queue wake WHILE claimNext() is still awaiting the database.
+      // Because poll reserved the single slot before awaiting claimNext(), the
+      // queue wake must NOT claim or run until poll-1 completes and releases it.
+      const wakePromise = wakeHandler?.({ eventType: 'flow.step.wake-2' });
+      await new Promise((r) => setTimeout(r, 15));
+      expect(mockFlowEngine.claimExecution).not.toHaveBeenCalled();
+
+      resolveClaim([{ id: 'poll-1', leaseToken: 'tok-poll-1' }]);
+      await firstStarted;
+      await new Promise((r) => setTimeout(r, 15));
+      expect(mockFlowEngine.claimExecution).not.toHaveBeenCalled();
+      expect(peakActive).toBe(1);
+
+      releaseFirst();
+      await wakePromise;
+      expect(mockFlowEngine.claimExecution).toHaveBeenCalledWith('wake-2');
+      expect(peakActive).toBe(1);
+
+      await pool.stop();
+    });
   });
 });

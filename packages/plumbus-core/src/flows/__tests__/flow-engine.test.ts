@@ -1909,4 +1909,72 @@ describe('FlowEngine — step drain caching, JSONB append, and step indexing', (
     expect(next.status).toBe(FlowStatus.Running);
     expect(db.select).toHaveBeenCalledTimes(1);
   });
+
+  it('clones cached scheduledFor per step and discards JSON-equivalent in-place ctx.state mutations when state is not rewritten', async () => {
+    const dialect = new PgDialect();
+    const registry = new FlowRegistry();
+    registry.register(makeTestFlow());
+    const db = mockDb();
+    db.dialect = dialect;
+    db.session = {};
+
+    const origScheduled = new Date('2026-05-01T15:30:00.000Z');
+    const tickId = '00000000-0000-4000-8000-000000000055';
+    const origSelect = db.select;
+    db.select = vi.fn().mockImplementation((fields?: unknown) => {
+      if (fields && typeof fields === 'object' && 'scheduledFor' in fields) {
+        return {
+          from: vi.fn().mockReturnValue({
+            where: vi.fn().mockReturnValue({
+              limit: vi.fn().mockResolvedValue([{ scheduledFor: origScheduled }]),
+            }),
+          }),
+        };
+      }
+      return origSelect(fields);
+    });
+
+    const observed: Record<string, unknown> = {};
+    const engine = createFlowEngine({
+      db,
+      registry,
+      stepDeps: {
+        executeCapability: vi.fn(async (name: string, stepCtx: any) => {
+          if (name === 'validate') {
+            // Mutate scheduledFor Date in place during step 1 — must NOT leak to step 2
+            stepCtx.schedule?.scheduledFor?.setUTCHours(0, 0, 0, 0);
+            return { success: true, data: { at: '2026-01-01T00:00:00.000Z' } };
+          }
+          if (name === 'process') {
+            observed.step2ScheduledIso = stepCtx.schedule?.scheduledFor?.toISOString();
+            // Mutate ctx.state in place in ways that preserve JSON.stringify output
+            // (ISO string -> equivalent Date, and adding an `undefined` own property).
+            stepCtx.state.at = new Date('2026-01-01T00:00:00.000Z');
+            stepCtx.state.extra = undefined;
+            return { success: true };
+          }
+          observed.step3AtType = typeof stepCtx.state?.at;
+          observed.step3At = stepCtx.state?.at;
+          observed.step3HasExtra = Object.hasOwn(stepCtx.state ?? {}, 'extra');
+          return { success: true, data: { done: true } };
+        }),
+        evaluateCondition: vi.fn(() => true),
+      },
+    });
+
+    const exec = await engine.start('order-processing', { orderId: 'r3-cache' }, makeAuth(), {
+      scheduleTickId: tickId,
+    });
+    const [claimed] = await engine.claimNext(1);
+    const token = claimed?.leaseToken ?? undefined;
+
+    await engine.runNext(exec.id, makeCtx(), token);
+    await engine.runNext(exec.id, makeCtx(), token);
+    await engine.runNext(exec.id, makeCtx(), token);
+
+    expect(observed.step2ScheduledIso).toBe('2026-05-01T15:30:00.000Z');
+    expect(observed.step3AtType).toBe('string');
+    expect(observed.step3At).toBe('2026-01-01T00:00:00.000Z');
+    expect(observed.step3HasExtra).toBe(false);
+  });
 });

@@ -2,8 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { FlowStepAbandonedError } from '../../errors/index.js';
 import { createInMemoryQueue } from '../../events/queue.js';
 import { flowStepEventType } from '../flow-queue.js';
-import { createFlowStepConsumer } from '../step-consumer.js';
 import { FlowStatus } from '../state-machine.js';
+import { createFlowStepConsumer } from '../step-consumer.js';
 
 describe('createFlowStepConsumer', () => {
   it('calls claimExecution before runNext', async () => {
@@ -46,6 +46,48 @@ describe('createFlowStepConsumer', () => {
 
     expect(claimExecution).toHaveBeenCalledWith(executionId);
     expect(runNext).toHaveBeenCalled();
+  });
+
+  it('releases the engine local claim in finally when maxStepsPerCycle is reached', async () => {
+    const executionId = 'exec-max-steps';
+    const releaseClaim = vi.fn();
+    const onReenqueue = vi.fn(async () => {});
+    const engine = {
+      claimExecution: vi.fn().mockResolvedValue({
+        id: executionId,
+        flowName: 'f',
+        status: 'running',
+        leaseToken: 'tok-cap',
+      }),
+      runNext: vi
+        .fn()
+        .mockResolvedValue({ id: executionId, flowName: 'f', status: FlowStatus.Running }),
+      markFailedFromRunner: vi.fn(),
+      releaseClaim,
+    } as never;
+
+    let handler: ((envelope: { eventType: string }) => Promise<void>) | undefined;
+    const queue = {
+      publish: vi.fn(),
+      subscribe: vi.fn((h: typeof handler) => {
+        handler = h;
+        return () => {};
+      }),
+      close: vi.fn(),
+    } as never;
+
+    const consumer = createFlowStepConsumer({
+      flowsQueue: queue,
+      engine,
+      onReenqueue,
+      maxStepsPerCycle: 2,
+      buildContext: () => ({}) as never,
+    });
+    consumer.start();
+    await handler?.({ eventType: flowStepEventType(executionId) });
+
+    expect(onReenqueue).toHaveBeenCalledWith(executionId);
+    expect(releaseClaim).toHaveBeenCalledWith(executionId, 'tok-cap');
   });
 
   it('does not runNext when claimExecution returns undefined', async () => {
