@@ -1,3 +1,4 @@
+import { z } from '@plumbus/core/zod';
 import { createErrorService } from '@plumbus/core';
 import { readFile } from 'node:fs/promises';
 import type { BedrockModelRate, BedrockPricingFileV1 } from './types.js';
@@ -381,9 +382,16 @@ export function parseAwsOfferRates(offers: OfferJson[]): Map<string, BedrockMode
   return rates;
 }
 
-function isValidRateNumber(value: unknown): value is number {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
-}
+const finiteRateSchema = z.number().finite().nonnegative();
+const bedrockModelRateSchema = z.object({
+  inputPerMTok: finiteRateSchema,
+  outputPerMTok: finiteRateSchema,
+  kind: z.enum(['text', 'embedding', 'moderation', 'image', 'audio']).optional(),
+  cacheReadPerMTok: finiteRateSchema.optional(),
+  cacheWritePerMTok: finiteRateSchema.optional(),
+  globalInputPerMTok: finiteRateSchema.optional(),
+  globalOutputPerMTok: finiteRateSchema.optional(),
+});
 
 export function parsePricingFile(raw: unknown): Map<string, BedrockModelRate> {
   if (raw == null || typeof raw !== 'object') {
@@ -398,38 +406,30 @@ export function parsePricingFile(raw: unknown): Map<string, BedrockModelRate> {
   }
   const rates = new Map<string, BedrockModelRate>();
   for (const [id, rate] of Object.entries(doc.models)) {
-    if (
-      rate == null ||
-      typeof rate !== 'object' ||
-      Array.isArray(rate) ||
-      !isValidRateNumber(rate.inputPerMTok) ||
-      !isValidRateNumber(rate.outputPerMTok) ||
-      (rate.cacheReadPerMTok !== undefined && !isValidRateNumber(rate.cacheReadPerMTok)) ||
-      (rate.cacheWritePerMTok !== undefined && !isValidRateNumber(rate.cacheWritePerMTok)) ||
-      (rate.globalInputPerMTok !== undefined && !isValidRateNumber(rate.globalInputPerMTok)) ||
-      (rate.globalOutputPerMTok !== undefined && !isValidRateNumber(rate.globalOutputPerMTok))
-    ) {
+    const parsed = bedrockModelRateSchema.safeParse(rate);
+    if (!parsed.success) {
       throw createErrorService().validation(
         `Invalid rate for model "${id}": rates must be finite nonnegative numbers`,
       );
     }
+    const data = parsed.data;
     const parsedRate: BedrockModelRate = {
-      inputPerMTok: rate.inputPerMTok,
-      outputPerMTok: rate.outputPerMTok,
-      kind: rate.kind,
+      inputPerMTok: data.inputPerMTok,
+      outputPerMTok: data.outputPerMTok,
+      kind: data.kind,
     };
     // Optional refinements — omitted keys fall back to multipliers / regional.
-    if (typeof rate.cacheReadPerMTok === 'number') {
-      parsedRate.cacheReadPerMTok = rate.cacheReadPerMTok;
+    if (typeof data.cacheReadPerMTok === 'number') {
+      parsedRate.cacheReadPerMTok = data.cacheReadPerMTok;
     }
-    if (typeof rate.cacheWritePerMTok === 'number') {
-      parsedRate.cacheWritePerMTok = rate.cacheWritePerMTok;
+    if (typeof data.cacheWritePerMTok === 'number') {
+      parsedRate.cacheWritePerMTok = data.cacheWritePerMTok;
     }
-    if (typeof rate.globalInputPerMTok === 'number') {
-      parsedRate.globalInputPerMTok = rate.globalInputPerMTok;
+    if (typeof data.globalInputPerMTok === 'number') {
+      parsedRate.globalInputPerMTok = data.globalInputPerMTok;
     }
-    if (typeof rate.globalOutputPerMTok === 'number') {
-      parsedRate.globalOutputPerMTok = rate.globalOutputPerMTok;
+    if (typeof data.globalOutputPerMTok === 'number') {
+      parsedRate.globalOutputPerMTok = data.globalOutputPerMTok;
     }
     rates.set(id, parsedRate);
     // Also index by normalized family so versioned ids resolve.

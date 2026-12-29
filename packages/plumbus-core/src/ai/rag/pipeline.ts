@@ -332,8 +332,9 @@ export function createInMemoryVectorStore(): VectorStore {
       for (let i = 0; i < newChunks.length; i++) {
         const chunk = newChunks[i];
         if (!chunk) continue;
-        const { data, norm } = toFloat64Vector(chunk.embedding);
-        chunks.push(chunk);
+        const embeddingSnapshot = chunk.embedding.slice();
+        const { data, norm } = toFloat64Vector(embeddingSnapshot);
+        chunks.push({ ...chunk, embedding: embeddingSnapshot });
         vectors.push(data);
         norms.push(norm);
       }
@@ -341,13 +342,14 @@ export function createInMemoryVectorStore(): VectorStore {
 
     async search(embedding, options) {
       const { limit, minScore } = options;
-      if (limit <= 0) return [];
+      const effectiveLimit = Number.isNaN(limit) ? 0 : Math.floor(limit);
+      if (effectiveLimit <= 0) return [];
 
       const tenantId = options.tenantId ?? undefined;
       const { data: qVec, norm: qNorm } = toFloat64Vector(embedding);
       const qLen = qVec.length;
 
-      const useSmallTopK = limit <= 64;
+      const useSmallTopK = effectiveLimit <= 64;
       const topChunks: StoredChunk[] = [];
       const topScores: number[] = [];
       const heap: ScoredCandidate[] = [];
@@ -386,11 +388,11 @@ export function createInMemoryVectorStore(): VectorStore {
           }
         }
 
-        if (score < minScore) continue;
+        if (!(score >= minScore)) continue;
 
         if (useSmallTopK) {
           const count = topScores.length;
-          if (count < limit) {
+          if (count < effectiveLimit) {
             let pos = count;
             while (pos > 0 && (topScores[pos - 1] as number) < score) {
               topScores[pos] = topScores[pos - 1] as number;
@@ -399,8 +401,8 @@ export function createInMemoryVectorStore(): VectorStore {
             }
             topScores[pos] = score;
             topChunks[pos] = c;
-          } else if (score > (topScores[limit - 1] as number)) {
-            let pos = limit - 1;
+          } else if (score > (topScores[effectiveLimit - 1] as number)) {
+            let pos = effectiveLimit - 1;
             while (pos > 0 && (topScores[pos - 1] as number) < score) {
               topScores[pos] = topScores[pos - 1] as number;
               topChunks[pos] = topChunks[pos - 1] as StoredChunk;
@@ -409,7 +411,7 @@ export function createInMemoryVectorStore(): VectorStore {
             topScores[pos] = score;
             topChunks[pos] = c;
           }
-        } else if (heap.length < limit) {
+        } else if (heap.length < effectiveLimit) {
           heap.push({ chunk: c, score, order: i });
           heapSiftUp(heap, heap.length - 1);
         } else {
@@ -424,13 +426,22 @@ export function createInMemoryVectorStore(): VectorStore {
       if (useSmallTopK) {
         const results: Array<StoredChunk & { score: number }> = new Array(topChunks.length);
         for (let i = 0; i < topChunks.length; i++) {
-          results[i] = { ...(topChunks[i] as StoredChunk), score: topScores[i] as number };
+          const chunk = topChunks[i] as StoredChunk;
+          results[i] = {
+            ...chunk,
+            embedding: chunk.embedding.slice(),
+            score: topScores[i] as number,
+          };
         }
         return results;
       }
 
       heap.sort((a, b) => (b.score !== a.score ? b.score - a.score : a.order - b.order));
-      return heap.map((item) => ({ ...item.chunk, score: item.score }));
+      return heap.map((item) => ({
+        ...item.chunk,
+        embedding: item.chunk.embedding.slice(),
+        score: item.score,
+      }));
     },
 
     async deleteByDocumentId(documentId: string) {

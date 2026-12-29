@@ -734,3 +734,22 @@ it('rejects null or array model entries in parsePricingFile', () => {
   expect(() => parsePricingFile({ version: 1, models: { bad: null } })).toThrow('Invalid rate');
   expect(() => parsePricingFile({ version: 1, models: { bad: [] } })).toThrow('Invalid rate');
 });
+
+it('reads accessor-backed pricing file rate fields once via Zod parsed.data', () => {
+  let reads = 0;
+  const accessorRate = {
+    get inputPerMTok() {
+      reads += 1;
+      return reads === 1 ? 1.5 : -999;
+    },
+    outputPerMTok: 3,
+    kind: 'text',
+  };
+  const rates = parsePricingFile({ version: 1, models: { 'acme.model': accessorRate } });
+  expect(reads).toBe(1);
+  expect(rates.get('acme.model')).toEqual({
+    inputPerMTok: 1.5,
+    outputPerMTok: 3,
+    kind: 'text',
+  });
+});

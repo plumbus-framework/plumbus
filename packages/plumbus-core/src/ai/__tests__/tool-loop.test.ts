@@ -386,6 +386,30 @@ describe('runToolLoop', () => {
     expect(safeJsonStringify(Symbol('top'))).toBe('null');
   });
 
+  it('safeJsonStringify runs in a single pass so stateful getters before a BigInt or cycle execute only once', () => {
+    let bigIntGetterCalls = 0;
+    const withBigInt = {
+      get count() {
+        bigIntGetterCalls += 1;
+        return bigIntGetterCalls;
+      },
+      big: 99n,
+    };
+    expect(JSON.parse(safeJsonStringify(withBigInt))).toEqual({ count: 1, big: '99' });
+    expect(bigIntGetterCalls).toBe(1);
+
+    let cycleGetterCalls = 0;
+    const withCycle: Record<string, unknown> = {
+      get count() {
+        cycleGetterCalls += 1;
+        return cycleGetterCalls;
+      },
+    };
+    withCycle.self = withCycle;
+    expect(JSON.parse(safeJsonStringify(withCycle))).toEqual({ count: 1, self: '[Circular]' });
+    expect(cycleGetterCalls).toBe(1);
+  });
+
   it('truncates multi-byte UTF-8 emojis at the observation cap without splitting surrogate pairs', async () => {
     const emojis = '😀🚀🎉🔥'.repeat(500);
     const execute = vi.fn(async () => ({ text: emojis }));

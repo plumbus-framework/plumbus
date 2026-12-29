@@ -311,4 +311,101 @@ describe('In-Memory Vector Store', () => {
     expect(mismatched[0]?.id).toBe('c-short');
     expect(mismatched[0]?.score).toBeCloseTo(1, 12);
   });
+
+  it('drops NaN scores from overflowing finite embeddings on both linear top-K and min-heap paths', async () => {
+    const store = createInMemoryVectorStore();
+    const normalChunks = Array.from({ length: 70 }, (_, i) => ({
+      id: `ok-${i}`,
+      documentId: `doc-ok-${i}`,
+      content: `normal ${i}`,
+      chunkIndex: i,
+      embedding: [1, 0],
+    }));
+    await store.insert([
+      {
+        id: 'overflow-1',
+        documentId: 'doc-overflow',
+        content: 'overflow',
+        chunkIndex: 0,
+        embedding: [1e200, 1e200],
+      },
+      ...normalChunks,
+    ]);
+
+    // Overflowing query vs overflowing chunk produces Infinity / Infinity = NaN -> dropped,
+    // while normal chunks with finite dot / Infinity = 0 remain valid on both paths.
+    const smallK = await store.search([1e200, 1e200], { limit: 10, minScore: -Infinity });
+    expect(smallK).toHaveLength(10);
+    expect(smallK.every((r) => r.id !== 'overflow-1' && Number.isFinite(r.score))).toBe(true);
+
+    const heapK = await store.search([1e200, 1e200], { limit: 75, minScore: -Infinity });
+    expect(heapK).toHaveLength(70);
+    expect(heapK.every((r) => r.id !== 'overflow-1' && Number.isFinite(r.score))).toBe(true);
+
+    // Store with only overflowing chunks returns [] on both paths even at minScore: -Infinity
+    const overflowOnlyStore = createInMemoryVectorStore();
+    await overflowOnlyStore.insert(
+      Array.from({ length: 70 }, (_, i) => ({
+        id: `ov-${i}`,
+        documentId: `doc-ov-${i}`,
+        content: `overflow ${i}`,
+        chunkIndex: i,
+        embedding: [1e200, 1e200],
+      })),
+    );
+    expect(
+      await overflowOnlyStore.search([1e200, 1e200], { limit: 10, minScore: -Infinity }),
+    ).toEqual([]);
+    expect(
+      await overflowOnlyStore.search([1e200, 1e200], { limit: 70, minScore: -Infinity }),
+    ).toEqual([]);
+  });
+
+  it('truncates fractional limits matching Array.prototype.slice(0, limit)', async () => {
+    const store = createInMemoryVectorStore();
+    await store.insert([
+      { id: 'a', documentId: 'd1', content: 'a', chunkIndex: 0, embedding: [1, 0] },
+      { id: 'b', documentId: 'd2', content: 'b', chunkIndex: 0, embedding: [0.8, 0.6] },
+    ]);
+
+    expect(await store.search([1, 0], { limit: 0.5, minScore: 0 })).toEqual([]);
+    const one = await store.search([1, 0], { limit: 1.5, minScore: 0 });
+    expect(one).toHaveLength(1);
+    expect(one[0]?.id).toBe('a');
+    expect(await store.search([1, 0], { limit: Number.NaN, minScore: 0 })).toEqual([]);
+  });
+
+  it('snapshots stored embeddings on insert and clones embeddings on search results', async () => {
+    const store = createInMemoryVectorStore();
+    const originalEmbedding = [1, 0];
+    await store.insert([
+      {
+        id: 'iso-1',
+        documentId: 'doc-iso',
+        content: 'isolated',
+        chunkIndex: 0,
+        embedding: originalEmbedding,
+      },
+    ]);
+
+    // Mutate caller's input embedding after insert
+    originalEmbedding[0] = 0;
+    originalEmbedding[1] = 1;
+
+    const firstSearch = await store.search([1, 0], { limit: 5, minScore: 0.9 });
+    expect(firstSearch).toHaveLength(1);
+    expect(firstSearch[0]?.embedding).toEqual([1, 0]);
+    expect(firstSearch[0]?.score).toBeCloseTo(1, 12);
+
+    // Mutate returned search result's embedding
+    if (firstSearch[0]) {
+      firstSearch[0].embedding[0] = 0;
+      firstSearch[0].embedding[1] = 1;
+    }
+
+    const secondSearch = await store.search([1, 0], { limit: 5, minScore: 0.9 });
+    expect(secondSearch).toHaveLength(1);
+    expect(secondSearch[0]?.embedding).toEqual([1, 0]);
+    expect(secondSearch[0]?.score).toBeCloseTo(1, 12);
+  });
 });

@@ -1,5 +1,17 @@
 # @plumbus/core changelog
 
+## Unreleased
+
+### Fixed
+
+- **AI runtime, RAG, SSE, and governance hot-path optimizations and correctness:**
+  - `ruleDeepCapabilityChain` now uses a bounded simple-path search stopping at depth 3, accurately flagging depth-3 chains in diamonds/DAGs (including `r -> [b, a], a -> b`) while preventing exponential traversal on cyclic capability graphs. `createGovernanceRuleEngine()` indexes overrides in O(1) per signal with inline severity counts.
+  - `createInMemoryVectorStore()` precomputes `Float64Array` vectors and norms on insert with embedding snapshot isolation (on both insert and search results), drops `NaN` / non-finite scores on both bounded linear top-K (`<= 64`) and min-heap ranking paths, and truncates fractional limits consistently with `Array.prototype.slice(0, limit)`.
+  - `parseSSEStream` frames lines incrementally across decoded chunks to avoid quadratic string concatenation on fragmented streams; structured-output control-character escaping avoids per-character string reallocation when inputs are already clean.
+  - `safeJsonStringify` in `tool-loop.ts` uses single-pass `Set`-based cycle detection (never re-invoking property getters on BigInt/circular values), and default tool observation truncation uses UTF-16-surrogate-safe binary search to maximize `resultPreview` within `maxObservationBytes`.
+  - `checkPromptSecurity` uses single-pass copy-on-write redaction with `Record` classification lookups; `createExplainabilityTracker` deep-snapshots recorded invocations so post-call mutations to caller-owned objects cannot alter stored explainability entries.
+  - `createCostTracker` caches local day bounds to skip repeated date-boundary allocations and consumes Zod `parsed.data` for budget config, record identity, token usage, and budget estimates so accessor-backed inputs are read once.
+
 ## 0.8.12 — 2026-12-28
 
 Safer retries, hard AI spending limits, lossless schedules and exact decimals. Every new behaviour is opt-in, no migration is required, and stored schedule fingerprints do not change.

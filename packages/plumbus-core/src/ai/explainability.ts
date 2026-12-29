@@ -53,6 +53,76 @@ export interface ExplainabilityConfig {
 
 const DEFAULT_MAX_EXPLAINABILITY_RECORDS = 1_000;
 
+/**
+ * Create an independent deep snapshot for explainability records so post-record
+ * caller mutations (including untouched subtrees shared by copy-on-write
+ * redaction) cannot alter stored invocations. Cycle-safe and tolerant of
+ * non-cloneable values such as functions or symbols.
+ */
+function snapshotValue<T>(value: T, seen = new WeakMap<object, unknown>()): T {
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  const existing = seen.get(value);
+  if (existing !== undefined) {
+    return existing as T;
+  }
+  if (value instanceof Date) {
+    return new Date(value.getTime()) as T;
+  }
+  if (value instanceof RegExp) {
+    return new RegExp(value.source, value.flags) as T;
+  }
+  if (typeof Buffer !== 'undefined' && Buffer.isBuffer(value)) {
+    return Buffer.from(value) as T;
+  }
+  if (ArrayBuffer.isView(value)) {
+    if (value instanceof DataView) {
+      return new DataView(
+        value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength),
+      ) as T;
+    }
+    return (value as unknown as Uint8Array).slice() as T;
+  }
+  if (value instanceof ArrayBuffer) {
+    return value.slice(0) as T;
+  }
+  if (Array.isArray(value)) {
+    const copy: unknown[] = new Array(value.length);
+    seen.set(value, copy);
+    for (let i = 0; i < value.length; i++) {
+      copy[i] = snapshotValue(value[i], seen);
+    }
+    return copy as T;
+  }
+  if (value instanceof Map) {
+    const copy = new Map();
+    seen.set(value, copy);
+    for (const [k, v] of value.entries()) {
+      copy.set(snapshotValue(k, seen), snapshotValue(v, seen));
+    }
+    return copy as T;
+  }
+  if (value instanceof Set) {
+    const copy = new Set();
+    seen.set(value, copy);
+    for (const v of value.values()) {
+      copy.add(snapshotValue(v, seen));
+    }
+    return copy as T;
+  }
+
+  const proto = Object.getPrototypeOf(value);
+  const copy: Record<string, unknown> = proto === null ? Object.create(null) : {};
+  seen.set(value, copy);
+  const keys = Object.keys(value);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i] as string;
+    copy[key] = snapshotValue((value as Record<string, unknown>)[key], seen);
+  }
+  return copy as T;
+}
+
 export function createExplainabilityTracker(
   config?: ExplainabilityConfig,
 ): AIExplainabilityTracker {
@@ -72,6 +142,25 @@ export function createExplainabilityTracker(
     record(invocation) {
       const record: AIInvocationRecord = {
         ...invocation,
+        input: snapshotValue(invocation.input),
+        output: snapshotValue(invocation.output),
+        ...(invocation.usage ? { usage: { ...invocation.usage } } : {}),
+        ...(invocation.retrievalSources
+          ? { retrievalSources: snapshotValue(invocation.retrievalSources) }
+          : {}),
+        ...(invocation.validation
+          ? {
+              validation: {
+                ...invocation.validation,
+                ...(invocation.validation.errors
+                  ? { errors: [...invocation.validation.errors] }
+                  : {}),
+              },
+            }
+          : {}),
+        ...(invocation.securityWarnings
+          ? { securityWarnings: [...invocation.securityWarnings] }
+          : {}),
         id: crypto.randomUUID(),
         timestamp: new Date(),
       };

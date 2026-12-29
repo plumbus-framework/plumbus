@@ -147,6 +147,43 @@ describe('capability dependency governance rules', () => {
     ]);
   });
 
+  it('deep-capability-chain flags r -> [b, a], a -> b as depth 3', () => {
+    const signals = ruleDeepCapabilityChain.evaluate({
+      capabilities: [
+        cap('r', 'app', ['app.b', 'app.a']),
+        cap('a', 'app', ['app.b']),
+        cap('b', 'app', []),
+      ],
+      entities: [],
+      flows: [],
+      events: [],
+      prompts: [],
+    });
+    expect(signals.map((s) => s.affectedComponent)).toEqual(['capability:app.r']);
+  });
+
+  it('deep-capability-chain finishes dense 12-node fully-connected cyclic graph in <50ms', () => {
+    const nodeNames = Array.from({ length: 12 }, (_, i) => `n${i}`);
+    const capabilities = nodeNames.map((name) =>
+      cap(
+        name,
+        'clique',
+        nodeNames.filter((other) => other !== name).map((other) => `clique.${other}`),
+      ),
+    );
+    const start = performance.now();
+    const signals = ruleDeepCapabilityChain.evaluate({
+      capabilities,
+      entities: [],
+      flows: [],
+      events: [],
+      prompts: [],
+    });
+    const elapsedMs = performance.now() - start;
+    expect(elapsedMs).toBeLessThan(50);
+    expect(signals).toHaveLength(12);
+  });
+
   it('job-capability-dependency flags synchronous job invoke declarations', () => {
     const job = {
       ...cap('generateReport', 'reports'),

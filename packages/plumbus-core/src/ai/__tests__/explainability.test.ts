@@ -158,4 +158,44 @@ describe('AI Explainability Tracker', () => {
       process.off('unhandledRejection', onUnhandled);
     }
   });
+
+  it('snapshots recorded invocations so post-record caller mutations do not alter stored entries', () => {
+    const tracker = createExplainabilityTracker();
+    const nestedMeta = { tag: 'original', items: ['a', 'b'] };
+    const helper = () => 'ok';
+    const input: Record<string, unknown> = { meta: nestedMeta, helper };
+    input.self = input;
+    const output = { answer: { text: 'initial' } };
+    const retrievalSources = [{ content: 'doc1', source: 's1', score: 0.9, metadata: { k: 'v1' } }];
+    const securityWarnings = ['warn-1'];
+
+    tracker.record({
+      operation: 'generate',
+      promptName: 'snapshot-test',
+      input,
+      output,
+      retrievalSources,
+      securityWarnings,
+      latencyMs: 12,
+    });
+
+    // Mutate every caller-owned structure after recording
+    nestedMeta.tag = 'mutated';
+    nestedMeta.items.push('c');
+    output.answer.text = 'tampered';
+    if (retrievalSources[0]?.metadata) {
+      retrievalSources[0].metadata.k = 'tampered';
+    }
+    securityWarnings.push('warn-2');
+
+    const stored = tracker.getRecords()[0];
+    expect(stored).toBeDefined();
+    expect((stored?.input.meta as typeof nestedMeta).tag).toBe('original');
+    expect((stored?.input.meta as typeof nestedMeta).items).toEqual(['a', 'b']);
+    expect(stored?.input.helper).toBe(helper);
+    expect(stored?.input.self).toBe(stored?.input);
+    expect((stored?.output as typeof output).answer.text).toBe('initial');
+    expect(stored?.retrievalSources?.[0]?.metadata?.k).toBe('v1');
+    expect(stored?.securityWarnings).toEqual(['warn-1']);
+  });
 });

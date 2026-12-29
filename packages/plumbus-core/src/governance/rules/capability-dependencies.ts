@@ -22,39 +22,20 @@ function registeredCanonicalNames(capabilities: CapabilityContract[]): Set<strin
   return new Set(capabilities.map((c) => getCanonicalCapabilityName(c)));
 }
 
-function createMaxDeclaredDepthResolver(graph: Map<string, string[]>): (start: string) => number {
-  const memo = new Map<string, number>();
-  const visiting = new Set<string>();
-
-  function dfs(node: string): { depth: number; hitCycle: boolean } {
-    const cached = memo.get(node);
-    if (cached !== undefined) return { depth: cached, hitCycle: false };
-    if (visiting.has(node)) return { depth: 0, hitCycle: true };
-
-    visiting.add(node);
-    const deps = graph.get(node);
-    let maxChildDepth = 0;
-    let hitCycle = false;
-
-    if (deps && deps.length > 0) {
-      for (let i = 0; i < deps.length; i++) {
-        const dep = deps[i];
-        if (dep === undefined) continue;
-        const res = dfs(dep);
-        if (res.depth > maxChildDepth) maxChildDepth = res.depth;
-        if (res.hitCycle) hitCycle = true;
-      }
-    }
-
-    visiting.delete(node);
-    const depth = 1 + maxChildDepth;
-    if (!hitCycle) {
-      memo.set(node, depth);
-    }
-    return { depth, hitCycle };
-  }
-
-  return (start: string): number => dfs(start).depth;
+function reachesDepth(
+  graph: Map<string, string[]>,
+  node: string,
+  remaining: number,
+  path = new Set<string>(),
+): boolean {
+  if (path.has(node)) return false;
+  if (remaining <= 1) return true;
+  path.add(node);
+  const found = (graph.get(node) ?? []).some((dep) =>
+    reachesDepth(graph, dep, remaining - 1, path),
+  );
+  path.delete(node);
+  return found;
 }
 
 function findDeclaredCycle(graph: Map<string, string[]>): string[] | null {
@@ -140,11 +121,10 @@ export const ruleDeepCapabilityChain: GovernanceRule = {
   description: 'Deep declared capability chains may be better modeled as flows',
   evaluate(inventory) {
     const graph = buildDeclaredGraph(inventory.capabilities);
-    const maxDepth = createMaxDeclaredDepthResolver(graph);
     const signals = [];
     for (const cap of inventory.capabilities) {
       const canonical = getCanonicalCapabilityName(cap);
-      if (maxDepth(canonical) >= DEEP_CHAIN_THRESHOLD) {
+      if (reachesDepth(graph, canonical, DEEP_CHAIN_THRESHOLD)) {
         signals.push({
           severity: GovernanceSeverity.Info,
           rule: 'architecture.deep-capability-chain',

@@ -60,3 +60,38 @@ describe('blocked free text', () => {
     expect(complete).not.toHaveBeenCalled();
   });
 });
+
+it('isolates explainability snapshots when copy-on-write redaction shares untouched nested caller objects', async () => {
+  const complete = vi.fn(async () => ({
+    content: '{"summary":"ok"}',
+    model: 'local',
+    usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+  }));
+  const provider = { name: 'local', complete } as unknown as AIProviderAdapter;
+  const tracker = createExplainabilityTracker();
+  const service = createAIService(
+    singleProviderConfig(provider, {
+      explainability: tracker,
+      security: {
+        mode: 'redact',
+        entities: [
+          {
+            name: 'User',
+            fields: { ssn: { type: 'string', options: { classification: 'highly_sensitive' } } },
+          },
+        ],
+      },
+    }),
+  );
+
+  const untouchedMeta = { tag: 'original' };
+  const input = { ssn: '123-45-6789', meta: untouchedMeta };
+  await service.generate({ prompt: 'summarize', input });
+
+  // Mutate the untouched sibling subtree after generate() finishes
+  untouchedMeta.tag = 'mutated-after-call';
+
+  const recorded = tracker.getRecords()[0];
+  expect(recorded?.input.ssn).toBe('[REDACTED]');
+  expect((recorded?.input.meta as { tag: string }).tag).toBe('original');
+});

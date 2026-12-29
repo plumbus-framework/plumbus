@@ -96,63 +96,63 @@ function byteLength(value: string): number {
  */
 export function safeJsonStringify(value: unknown): string {
   if (value === undefined) return 'null';
-  try {
-    const encoded = JSON.stringify(value);
-    return encoded ?? 'null';
-  } catch {
-    const seen = new Set<object>();
+  const seen = new Set<object>();
 
-    function serialize(val: unknown): string {
-      if (val === undefined) return 'null';
-      if (val === null || typeof val !== 'object') {
-        if (typeof val === 'bigint') return JSON.stringify(val.toString());
-        const encoded = JSON.stringify(val);
-        return encoded ?? 'null';
-      }
-      if (seen.has(val)) return '"[Circular]"';
+  function serialize(val: unknown): string {
+    if (val === undefined) return 'null';
+    if (val === null || typeof val !== 'object') {
+      if (typeof val === 'bigint') return JSON.stringify(val.toString());
+      const encoded = JSON.stringify(val);
+      return encoded ?? 'null';
+    }
+    if (seen.has(val)) return '"[Circular]"';
 
-      const withToJson = val as { toJSON?: () => unknown };
-      if (typeof withToJson.toJSON === 'function') {
-        return serialize(withToJson.toJSON.call(val));
-      }
-
+    const toJson = (val as { toJSON?: unknown }).toJSON;
+    if (typeof toJson === 'function') {
       seen.add(val);
       try {
-        if (Array.isArray(val)) {
-          const parts: string[] = new Array(val.length);
-          for (let i = 0; i < val.length; i++) {
-            const el = val[i];
-            if (el === undefined || typeof el === 'function' || typeof el === 'symbol') {
-              parts[i] = 'null';
-            } else {
-              parts[i] = serialize(el);
-            }
-          }
-          return `[${parts.join(',')}]`;
-        }
-
-        const record = val as Record<string, unknown>;
-        const keys = Object.keys(record);
-        const parts: string[] = [];
-        for (let i = 0; i < keys.length; i++) {
-          const key = keys[i] as string;
-          const prop = record[key];
-          if (prop === undefined || typeof prop === 'function' || typeof prop === 'symbol') {
-            continue;
-          }
-          parts.push(`${JSON.stringify(key)}:${serialize(prop)}`);
-        }
-        return `{${parts.join(',')}}`;
+        return serialize(toJson.call(val));
       } finally {
         seen.delete(val);
       }
     }
 
+    seen.add(val);
     try {
-      return serialize(value);
-    } catch {
-      return 'null';
+      if (Array.isArray(val)) {
+        const parts: string[] = new Array(val.length);
+        for (let i = 0; i < val.length; i++) {
+          const el = val[i];
+          if (el === undefined || typeof el === 'function' || typeof el === 'symbol') {
+            parts[i] = 'null';
+          } else {
+            parts[i] = serialize(el);
+          }
+        }
+        return `[${parts.join(',')}]`;
+      }
+
+      const record = val as Record<string, unknown>;
+      const keys = Object.keys(record);
+      const parts: string[] = [];
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i] as string;
+        const prop = record[key];
+        if (prop === undefined || typeof prop === 'function' || typeof prop === 'symbol') {
+          continue;
+        }
+        parts.push(`${JSON.stringify(key)}:${serialize(prop)}`);
+      }
+      return `{${parts.join(',')}}`;
+    } finally {
+      seen.delete(val);
     }
+  }
+
+  try {
+    return serialize(value);
+  } catch {
+    return 'null';
   }
 }
 

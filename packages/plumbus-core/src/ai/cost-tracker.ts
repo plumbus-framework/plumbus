@@ -135,45 +135,15 @@ const budgetSchema = z.object({
   maxRecords: z.number().int().positive().optional(),
 });
 
-function isFiniteNonNegativeNumber(value: unknown): value is number {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
-}
+const recordIdentitySchema = z.object({
+  id: z.string().min(1).optional(),
+  timestamp: z.date().optional(),
+});
 
-function isValidRecordIdentity(entry: unknown): boolean {
-  if (entry == null || typeof entry !== 'object' || Array.isArray(entry)) return false;
-  const candidate = entry as { id?: unknown; timestamp?: unknown };
-  if (
-    candidate.id !== undefined &&
-    (typeof candidate.id !== 'string' || candidate.id.length === 0)
-  ) {
-    return false;
-  }
-  if (
-    candidate.timestamp !== undefined &&
-    (!(candidate.timestamp instanceof Date) || Number.isNaN(candidate.timestamp.getTime()))
-  ) {
-    return false;
-  }
-  return true;
-}
-
-function isValidBudgetEstimate(config: unknown): boolean {
-  if (config == null || typeof config !== 'object' || Array.isArray(config)) return false;
-  const candidate = config as { estimatedTokens?: unknown; estimatedCostUsd?: unknown };
-  if (
-    candidate.estimatedTokens !== undefined &&
-    !isFiniteNonNegativeNumber(candidate.estimatedTokens)
-  ) {
-    return false;
-  }
-  if (
-    candidate.estimatedCostUsd !== undefined &&
-    !isFiniteNonNegativeNumber(candidate.estimatedCostUsd)
-  ) {
-    return false;
-  }
-  return true;
-}
+const budgetEstimateSchema = z.object({
+  estimatedTokens: z.number().finite().nonnegative().optional(),
+  estimatedCostUsd: z.number().finite().nonnegative().optional(),
+});
 
 interface DailyAccumulator {
   totalTokens: number;
@@ -201,10 +171,12 @@ export function createCostTracker(
   budget?: BudgetConfig,
   usageClients?: UsageAPIClient[],
 ): CostTracker {
-  if (!budgetSchema.safeParse(budget ?? {}).success)
+  const parsedBudget = budgetSchema.safeParse(budget ?? {});
+  if (!parsedBudget.success)
     throw createErrorService().validation('Invalid AI budget configuration');
+  const validatedBudget = parsedBudget.data;
 
-  const maxRecords = budget?.maxRecords ?? DEFAULT_MAX_COST_RECORDS;
+  const maxRecords = validatedBudget.maxRecords ?? DEFAULT_MAX_COST_RECORDS;
   const records: AICostRecord[] = [];
   let head = 0;
 
@@ -261,19 +233,28 @@ export function createCostTracker(
   }
 
   return {
-    hasTokenLimit: budget?.maxTokensPerRequest != null,
+    hasTokenLimit: validatedBudget.maxTokensPerRequest != null,
     record(entry) {
-      if (!isValidRecordIdentity(entry))
+      if (entry == null || typeof entry !== 'object' || Array.isArray(entry)) {
+        throw createErrorService().validation('Invalid AI cost record identity');
+      }
+      const { id: rawId, timestamp: rawTimestamp, cost: rawCost, usage: rawUsage, ...rest } = entry;
+      const parsedIdentity = recordIdentitySchema.safeParse({
+        id: rawId,
+        timestamp: rawTimestamp,
+      });
+      if (!parsedIdentity.success)
         throw createErrorService().validation('Invalid AI cost record identity');
       const nowMs = Date.now();
       syncDay(nowMs);
+      const { id: validatedId, timestamp: validatedTimestamp } = parsedIdentity.data;
       const rec: AICostRecord = {
-        ...entry,
-        cost: normalizeCost(entry.cost),
-        usage: validateTokenUsage(entry.usage),
-        status: entry.status ?? 'success',
-        id: entry.id ?? crypto.randomUUID(),
-        timestamp: entry.timestamp ? new Date(entry.timestamp) : new Date(nowMs),
+        ...rest,
+        cost: normalizeCost(rawCost),
+        usage: validateTokenUsage(rawUsage),
+        status: rest.status ?? 'success',
+        id: validatedId ?? crypto.randomUUID(),
+        timestamp: validatedTimestamp ? new Date(validatedTimestamp.getTime()) : new Date(nowMs),
       };
       if (records.length < maxRecords) {
         records.push(rec);
@@ -285,53 +266,54 @@ export function createCostTracker(
     },
 
     checkBudget(config) {
-      if (!isValidBudgetEstimate(config))
-        return { allowed: false, reason: 'Invalid budget estimate' };
-      if (budget?.maxTokensPerRequest != null && config.estimatedTokens != null) {
-        if (config.estimatedTokens > budget.maxTokensPerRequest) {
+      const parsedEstimate = budgetEstimateSchema.safeParse(config);
+      if (!parsedEstimate.success) return { allowed: false, reason: 'Invalid budget estimate' };
+      const { estimatedTokens, estimatedCostUsd } = parsedEstimate.data;
+      if (validatedBudget.maxTokensPerRequest != null && estimatedTokens != null) {
+        if (estimatedTokens > validatedBudget.maxTokensPerRequest) {
           return {
             allowed: false,
-            reason: `Estimated tokens (${config.estimatedTokens}) exceeds per-request limit (${budget.maxTokensPerRequest})`,
+            reason: `Estimated tokens (${estimatedTokens}) exceeds per-request limit (${validatedBudget.maxTokensPerRequest})`,
           };
         }
       }
 
       if (
-        budget?.dailyCostLimit != null ||
-        (budget?.perTenantDailyLimit != null && config.tenantId)
+        validatedBudget.dailyCostLimit != null ||
+        (validatedBudget.perTenantDailyLimit != null && config.tenantId)
       ) {
         syncDay();
       }
 
-      if (budget?.dailyCostLimit != null) {
-        const projectedTotal = globalDaily.totalCost + (config.estimatedCostUsd ?? 0);
+      if (validatedBudget.dailyCostLimit != null) {
+        const projectedTotal = globalDaily.totalCost + (estimatedCostUsd ?? 0);
         if (globalDaily.missingCostCount > 0) {
           return {
             allowed: false,
             reason: 'Cost data unavailable for prior requests — daily budget cannot be enforced.',
           };
         }
-        if (projectedTotal >= budget.dailyCostLimit) {
+        if (projectedTotal >= validatedBudget.dailyCostLimit) {
           return {
             allowed: false,
-            reason: `Daily cost limit reached ($${projectedTotal.toFixed(4)} / $${budget.dailyCostLimit})`,
+            reason: `Daily cost limit reached ($${projectedTotal.toFixed(4)} / $${validatedBudget.dailyCostLimit})`,
           };
         }
       }
 
-      if (budget?.perTenantDailyLimit != null && config.tenantId) {
+      if (validatedBudget.perTenantDailyLimit != null && config.tenantId) {
         const tenantAcc = tenantDaily.get(config.tenantId);
-        const projectedTotal = (tenantAcc?.totalCost ?? 0) + (config.estimatedCostUsd ?? 0);
+        const projectedTotal = (tenantAcc?.totalCost ?? 0) + (estimatedCostUsd ?? 0);
         if ((tenantAcc?.missingCostCount ?? 0) > 0) {
           return {
             allowed: false,
             reason: 'Cost data unavailable for prior requests — tenant budget cannot be enforced.',
           };
         }
-        if (projectedTotal >= budget.perTenantDailyLimit) {
+        if (projectedTotal >= validatedBudget.perTenantDailyLimit) {
           return {
             allowed: false,
-            reason: `Tenant daily cost limit reached ($${projectedTotal.toFixed(4)} / $${budget.perTenantDailyLimit})`,
+            reason: `Tenant daily cost limit reached ($${projectedTotal.toFixed(4)} / $${validatedBudget.perTenantDailyLimit})`,
           };
         }
       }
