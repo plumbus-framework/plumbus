@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Performance
+
+- **Persistent MiniMax WebSocket session pool.** In `streamingMode: 'websocket'`, reuses up to two persistent WebSocket sessions per provider instance across matching voice/tone parameters, opts in to `maxConcurrentSynthesis: 2` for lookahead prefetching, defaults idle eviction to `90_000` ms (`options.idleTimeoutMs`, `0` disables pooling), and tears down pooled sockets cleanly on `flush()` / `close()` / `dispose()`.
+
+### Fixed
+
+- **WebSocket protocol resilience and credential immutability.** Snapshots immutable credentials/config at construction (never re-reading mutable `credentials.apiKey` or placing secrets in pool keys), handles MiniMax's documented eventless `data.audio` / `is_final` WebSocket frames, and enforces bounded connection (`connectTimeoutMs`, default `15_000` ms) and per-frame response (`responseTimeoutMs`, default `30_000` ms) timeouts so stalled sockets reject cleanly.
+
 ## 0.3.2 — 2026-12-11
 
 Stream and socket teardown improvements. No peer range changes.

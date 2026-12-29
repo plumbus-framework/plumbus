@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Performance & Reliability
+
+- **Indexed scope lookup for `staticBlocks` and `documentCollection`.** Cached blocks are stored in a 3-dimension `(tenantId, locale, audience)` bucket index with wildcard slots and direct token-budget packing under the default `scopeSpecificityRanker`. Block scopes are treated as immutable after registration/load: narrowing or revoking a block's scope in place fails closed immediately on visited buckets, while widening or reassigning a block to a different tenant/locale/audience requires creating a new provider (or reloading the document collection on TTL expiry). Custom rankers receive request-local shallow copies of matching blocks and the request `scope` (including cloned `scope.custom`) to prevent cross-request contamination.
+- **Streaming `translationCatalog` resolution.** Namespace/key entries are precomputed once at factory time using JavaScript object key enumeration order (including ascending integer keys) and resolved lazily per request until `maxTokens` is filled, reading `opts.keyFilter` dynamically per request (preserving `this === opts`) so dynamic, method-based, or replaced filters take effect immediately.
+- **Single-pass bucketed `scopeSpecificityRanker`.** Avoids intermediate object allocations and skips sorting buckets already in descending score order.
+
 ## 0.3.2 — 2026-12-13
 
 ### Security

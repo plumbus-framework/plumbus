@@ -86,22 +86,42 @@ export function createGovernanceRuleEngine(): GovernanceRuleEngine {
       const allSignals: GovernanceSignal[] = [];
       for (const rule of rules.values()) {
         const signals = rule.evaluate(inventory);
-        allSignals.push(...signals);
+        for (let i = 0; i < signals.length; i++) {
+          const signal = signals[i];
+          if (signal) allSignals.push(signal);
+        }
       }
 
-      // Determine which signals are overridden
-      const overrideRules = new Set(overrides.map((o) => o.rule));
+      // Index overrides by rule ID (first matching override wins, matching Array.prototype.find)
+      const overrideByRule = new Map<string, GovernanceOverride>();
+      for (let i = 0; i < overrides.length; i++) {
+        const override = overrides[i];
+        if (override && !overrideByRule.has(override.rule)) {
+          overrideByRule.set(override.rule, override);
+        }
+      }
+
+      const appliedSet = new Set<GovernanceOverride>();
       const overrideApplied: GovernanceOverride[] = [];
       const effective: GovernanceSignal[] = [];
+      let high = 0;
+      let warning = 0;
+      let info = 0;
 
-      for (const signal of allSignals) {
-        if (overrideRules.has(signal.rule)) {
-          const override = overrides.find((o) => o.rule === signal.rule);
-          if (override && !overrideApplied.includes(override)) {
+      for (let i = 0; i < allSignals.length; i++) {
+        const signal = allSignals[i];
+        if (!signal) continue;
+        const override = overrideByRule.get(signal.rule);
+        if (override !== undefined) {
+          if (!appliedSet.has(override)) {
+            appliedSet.add(override);
             overrideApplied.push(override);
           }
         } else {
           effective.push(signal);
+          if (signal.severity === 'high') high++;
+          else if (signal.severity === 'warning') warning++;
+          else if (signal.severity === 'info') info++;
         }
       }
 
@@ -111,9 +131,9 @@ export function createGovernanceRuleEngine(): GovernanceRuleEngine {
         effective,
         summary: {
           total: allSignals.length,
-          high: effective.filter((s) => s.severity === 'high').length,
-          warning: effective.filter((s) => s.severity === 'warning').length,
-          info: effective.filter((s) => s.severity === 'info').length,
+          high,
+          warning,
+          info,
           overridden: allSignals.length - effective.length,
         },
       };

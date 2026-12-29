@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Performance
+
+- Hoist `LayaConfigSchema` to module scope, precompute per-adapter configuration constants, and eliminate per-call routing Zod schema allocation by checking the already Zod-validated `routing` field returned by `parseDecisionResponse`.
+
 ## 0.3.1 — 2026-12-28
 
 - Reports retries, so it can be used with the hard AI spending limits of core 0.8.12.
