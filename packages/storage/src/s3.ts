@@ -8,8 +8,12 @@ import {
   type ServerSideEncryption,
 } from '@aws-sdk/client-s3';
 import { ObjectStorageError } from './errors.js';
-import { type CreateObjectStorageOptions, createObjectStorage } from './store.js';
-import type { ObjectReference, ObjectStorage } from './types.js';
+import {
+  type BackendObjectHead,
+  type CreateObjectStorageOptions,
+  createObjectStorage,
+} from './store.js';
+import type { ObjectStorage } from './types.js';
 
 /** S3 accepts at most 5 GiB in one request, and only one request is atomic. */
 const MAX_SINGLE_PUT_BYTES = 5 * 1024 ** 3;
@@ -17,6 +21,15 @@ const PUT_ATTEMPTS = 5;
 /** Another upload of the key in progress, throttling, or a passing server error. */
 const PASSING_STATUSES = new Set([408, 409, 429, 500, 502, 503, 504]);
 const SHA256_METADATA = 'plumbus-sha256';
+/** Canonical standard base64 for a 32-byte SHA-256 digest (rejects composite `-<parts>` suffixes). */
+const SHA256_BASE64 = /^[A-Za-z0-9+/]{43}=$/;
+
+function decodeVerifiedSha256Base64(value: string | undefined): string | undefined {
+  if (value === undefined || !SHA256_BASE64.test(value)) return undefined;
+  const bytes = Buffer.from(value, 'base64');
+  if (bytes.byteLength !== 32 || bytes.toString('base64') !== value) return undefined;
+  return bytes.toString('hex');
+}
 
 export interface S3ObjectStorageOptions extends CreateObjectStorageOptions {
   bucket: string;
@@ -113,16 +126,23 @@ export function createS3ObjectStorage(options: S3ObjectStorageOptions): ObjectSt
         }
       },
 
-      async head(key): Promise<ObjectReference | null> {
+      async head(key): Promise<BackendObjectHead | null> {
         try {
           const found = await client.send(
             new HeadObjectCommand({ ...target(key), ChecksumMode: 'ENABLED' }),
           );
-          // S3's own checksum of the whole file, else what was recorded with the upload.
-          const sha256 =
-            found.ChecksumSHA256 !== undefined && found.ChecksumType !== 'COMPOSITE'
-              ? Buffer.from(found.ChecksumSHA256, 'base64').toString('hex')
-              : found.Metadata?.[SHA256_METADATA];
+          // S3's own non-composite whole-object checksum, else mutable metadata recorded on upload.
+          const isWholeObjectChecksum =
+            found.ChecksumType === undefined || found.ChecksumType === 'FULL_OBJECT';
+          const verifiedSha256 = isWholeObjectChecksum
+            ? decodeVerifiedSha256Base64(found.ChecksumSHA256)
+            : undefined;
+          const contentLength = found.ContentLength;
+          const hasValidSize =
+            typeof contentLength === 'number' &&
+            Number.isSafeInteger(contentLength) &&
+            contentLength >= 0;
+          const sha256 = verifiedSha256 ?? found.Metadata?.[SHA256_METADATA];
           if (sha256 === undefined) {
             throw new ObjectStorageError('The stored file has no SHA-256; it was not put here', {
               key,
@@ -130,9 +150,10 @@ export function createS3ObjectStorage(options: S3ObjectStorageOptions): ObjectSt
           }
           return {
             key,
-            size: found.ContentLength ?? 0,
+            size: hasValidSize ? contentLength : 0,
             sha256,
             contentType: found.ContentType ?? 'application/octet-stream',
+            checksumVerified: verifiedSha256 !== undefined && hasValidSize,
           };
         } catch (err) {
           if (statusOf(err) === 404) return null;

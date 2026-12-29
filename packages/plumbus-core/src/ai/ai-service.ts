@@ -25,6 +25,7 @@ import type {
   AIToolEnabledGenerateResult,
 } from '../types/context.js';
 import type { AIReasoningConfig, PromptDefinition, ReasoningEffort } from '../types/prompt.js';
+import { deepFreeze } from '../types/deep-freeze.js';
 import type { AICostRecord, AICostRecordInput, CostTracker } from './cost-tracker.js';
 import { type AIExplainabilityTracker, snapshotValue } from './explainability.js';
 import { normalizeCost, validateTokenUsage } from './usage-validation.js';
@@ -147,6 +148,25 @@ function resolveReasoningOverride(
 // reuse converted Zod→JSON provider schemas without leaking unreachable schemas.
 const sharedResponseSchemaCache = new WeakMap<z.ZodTypeAny, Record<string, unknown>>();
 
+const classifyOptionsSchema = z.object({
+  provider: z.string().trim().min(1).optional(),
+  model: z.string().trim().min(1).optional(),
+  threshold: z.number().finite().min(0).max(1).optional(),
+});
+
+const classifyParamsSchema = z.object({
+  labels: z.array(z.string().min(1)).min(1).max(256),
+  text: z.string(),
+});
+
+const classifyOutputSchema = z.array(z.string());
+
+const classifyOutputJsonSchema = deepFreeze(
+  zodToProviderJsonSchema(classifyOutputSchema, {
+    promptName: 'classify',
+  }).schema,
+);
+
 /** Operations recorded after the fact by speech layers, not sent through a provider adapter. */
 const UNRESERVED_OPERATIONS = new Set<string>(['transcribe', 'synthesize', 'transport']);
 
@@ -222,7 +242,12 @@ export function createAIService(config: AIServiceConfig): AIService {
         checkRequest(request);
         for await (const event of adapter.stream(request)) {
           if (event.usage) validateTokenUsage(event.usage);
-          yield { ...event, cost: normalizeCost(event.cost) ?? undefined };
+          if (event.cost === undefined) {
+            yield event;
+          } else {
+            const normalizedCost = normalizeCost(event.cost) ?? undefined;
+            yield normalizedCost === event.cost ? event : { ...event, cost: normalizedCost };
+          }
         }
       },
     };
@@ -1522,13 +1547,7 @@ export function createAIService(config: AIServiceConfig): AIService {
     },
 
     async classify(params: Parameters<AIService['classify']>[0]): Promise<string[]> {
-      const options = z
-        .object({
-          provider: z.string().trim().min(1).optional(),
-          model: z.string().trim().min(1).optional(),
-          threshold: z.number().finite().min(0).max(1).optional(),
-        })
-        .safeParse(params);
+      const options = classifyOptionsSchema.safeParse(params);
       if (!options.success) throw createErrorService().validation('Invalid classification options');
       const { provider, model, threshold } = options.data;
       if (provider && config.decisions && Object.hasOwn(config.decisions.providers, provider)) {
@@ -1536,9 +1555,7 @@ export function createAIService(config: AIServiceConfig): AIService {
           throw createErrorService().validation(
             'Classification provider is registered in both registries; use distinct names',
           );
-        const input = z
-          .object({ labels: z.array(z.string().min(1)).min(1).max(256), text: z.string() })
-          .safeParse(params);
+        const input = classifyParamsSchema.safeParse(params);
         if (!input.success)
           throw createErrorService().validation(
             'Decision classification requires 1–256 nonempty labels and string text',
@@ -1602,16 +1619,13 @@ export function createAIService(config: AIServiceConfig): AIService {
         prompt: `Labels: ${JSON.stringify(params.labels)}\n\nText: ${textForAI}`,
         model: requestedModel,
         responseFormat: 'json',
-        responseSchema: config.enableStrictStructuredOutputs
-          ? zodToProviderJsonSchema(z.array(z.string()), { promptName: 'classify' }).schema
-          : undefined,
+        responseSchema: config.enableStrictStructuredOutputs ? classifyOutputJsonSchema : undefined,
         signal: params.signal,
       };
 
-      const schema = z.array(z.string());
       let validated: Awaited<ReturnType<typeof generateWithValidation<string[]>>>;
       try {
-        validated = await generateWithValidation(activeProvider, request, schema, {
+        validated = await generateWithValidation(activeProvider, request, classifyOutputSchema, {
           ...config.validation,
           model: resolvedModel,
           provider: activeProvider.name,

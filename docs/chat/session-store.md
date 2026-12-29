@@ -135,6 +135,10 @@ catch.
 - **`loadMergedUserBehavioralState` merges oldest → newest,** so later sessions win on
   key collision. Cooldowns declared with `scope: 'user'` are only enforceable across
   sessions if this reflects other sessions' state.
+- **`aggregateForBudget` combines all supplied filters with AND semantics.** Per-user
+  budget queries pass `tenantId` alongside `userId` (and `since` when windowed), so
+  custom session stores must intersect every provided filter field (`sessionId`,
+  `userId`, `tenantId`, `since`) rather than matching only one of them.
 
 One divergence to be aware of: the DB-backed default goes through core's
 `Repository.findMany`, which clamps `limit` to the range 1–100. An adapter that honors

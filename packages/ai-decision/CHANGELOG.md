@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Performance & Hardening
+
+- Replace the 64-level nested Zod JSON union with a single-pass strict JSON validator and cloner across `DecisionJsonSchema`, request validation, score legend parsing, and the shared HTTP transport, preserving caller/hook/adapter isolation and mutable request snapshots.
+- Replace the regex-based response duplicate-key scanner in `DecisionJsonTextSchema` with a single-pass character-code scanner.
+- Cache the `DecisionRegistry` built from unchanged frozen `defineDecision()` entries in `runDecision()`.
+- Import `PlumbusError` from `@plumbus/core/errors` in `DecisionProviderError`.
+
 ## 0.3.2 — 2026-12-28
 
 - `DecisionRequest.onRetry` is awaited before the HTTP transport sends a request again, and `DecisionProviderAdapter.reportsRetries` says that an adapter does so. Core 0.8.12 needs both to count every attempt against hard AI spending limits.
