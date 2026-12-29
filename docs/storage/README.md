@@ -42,9 +42,9 @@ const storage = createS3ObjectStorage({
 
 - Credentials come from the AWS chain unless you pass `credentials` or a `client`. The role needs `s3:PutObject` and `s3:GetObject` on the prefix, and `s3:ListBucket` on the bucket so that a missing file is reported as missing.
 - Keep **S3 Block Public Access** on. The package never sets an ACL.
-- Uploads over 8 MiB are written to a temporary file first, because size and checksum must be known before the upload. Set `spoolDirectory` to choose where.
+- Streaming uploads over 8 MiB are written to a temporary file first, because size and checksum must be known before the upload. Set `spoolDirectory` to choose where. `string` and `Uint8Array` bodies stay in memory without disk spooling (note that a `Uint8Array` is copied once up to `maxBytes` so caller mutations cannot invalidate the computed digest).
 - **Other services:** pass `endpoint` and `forcePathStyle`. Write-once relies on `If-None-Match: *`. Run `await assertWriteOnce(storage)` once: it fails on a service that ignores the condition and would overwrite silently.
-- Throttling, server errors and dropped connections are retried, five attempts in all. Writing the same content to a taken key reads the stored file once to confirm it.
+- Throttling, server errors and dropped connections are retried, five attempts in all. When retrying the same content on a taken key, if `head()` returns a backend-verified whole-object SHA-256 (such as S3's non-composite `ChecksumSHA256`), the retry trusts that digest without re-reading the stored bytes (use `verify()` to force a full byte read-back); otherwise the stored file is read once to confirm it.
 
 ## Restore or move
 
@@ -62,4 +62,4 @@ const storage = createS3ObjectStorage({
 
 ## Another provider
 
-Implement `ObjectStorageBackend` (`create`, `head`, `open`) and pass it to `createObjectStorage`; keys, limits and checksums are handled for you. `create` must be atomic and must refuse a taken key.
+Implement `ObjectStorageBackend` (`create`, `head`, `open`) and pass it to `createObjectStorage`; keys, limits and checksums are handled for you. `create` must be atomic and must refuse a taken key. `head` returns `BackendObjectHead`, which may optionally set `checksumVerified: true` **only** when both `sha256` and `size` come from the backend's own server-verified whole-object digest (never mutable user metadata or composite multipart checksums) so idempotent `put` retries can skip full read-back.

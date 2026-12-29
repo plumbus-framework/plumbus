@@ -90,7 +90,10 @@ export interface RecordedStripeRequest {
 
 export type StripeStubHandler = (
   request: RecordedStripeRequest,
-) => unknown | { status: number; body: unknown } | Promise<unknown>;
+) =>
+  | unknown
+  | { status: number; body: unknown; headers?: Record<string, string> }
+  | Promise<unknown>;
 
 export interface StripeHttpStub {
   httpClient: Stripe.HttpClient;
@@ -102,6 +105,7 @@ export interface StripeHttpStub {
 interface StatusReply {
   status: number;
   body: unknown;
+  headers?: Record<string, string>;
 }
 const isStatusReply = (value: unknown): value is StatusReply =>
   typeof value === 'object' &&
@@ -147,12 +151,16 @@ export function createStripeHttpStub(): StripeHttpStub {
             },
           },
         };
-    const { status, payload } = isStatusReply(reply)
-      ? { status: reply.status, payload: reply.body }
-      : { status: 200, payload: reply };
+    const { status, payload, responseHeaders } = isStatusReply(reply)
+      ? { status: reply.status, payload: reply.body, responseHeaders: reply.headers }
+      : { status: 200, payload: reply, responseHeaders: undefined };
     return new Response(JSON.stringify(payload), {
       status,
-      headers: { 'content-type': 'application/json', 'request-id': `req_stub_${requests.length}` },
+      headers: {
+        'content-type': 'application/json',
+        'request-id': `req_stub_${requests.length}`,
+        ...responseHeaders,
+      },
     });
   }) as typeof fetch;
 
