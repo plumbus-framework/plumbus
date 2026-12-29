@@ -31,7 +31,8 @@ function cap(
 
 const getInvoice = cap('getInvoice', 'query');
 const approveRefund = cap('approveRefund', 'action');
-const capabilities = [getInvoice, cap('listInvoices', 'query'), approveRefund];
+const trackEvent = cap('trackEvent', 'action', 'analytics');
+const capabilities = [getInvoice, cap('listInvoices', 'query'), approveRefund, trackEvent];
 const flows = [{ name: 'refundReview', domain: 'billing' }];
 
 const valueExports = (code: string) =>
@@ -52,8 +53,9 @@ describe('dedupeQueries', () => {
     expect(get).toContain('if (options?.signal) return run();');
     expect(get).toContain('return sharedQuery(');
     expect(generateTypedClient(approveRefund, config)).not.toContain('sharedQuery(');
-    // A change makes running GETs stale: a POST clears them before it is sent.
-    expect(generateTypedClient(approveRefund, config)).toContain('forgetSharedQueries();');
+    // A change makes running GETs in its domain stale: a POST clears that domain before it is sent.
+    expect(generateTypedClient(approveRefund, config)).toContain('forgetSharedQueries("billing");');
+    expect(generateTypedClient(trackEvent, config)).toContain('forgetSharedQueries("analytics");');
     expect(generateTypedClient(getInvoice, config)).not.toContain('forgetSharedQueries');
     const module = generateClientModule(capabilities, flows, config);
     expect(module.match(/function sharedQuery</g)).toHaveLength(1);
@@ -224,5 +226,24 @@ describe('shared GETs at runtime', () => {
     await client.approveRefund({ id: '4' });
     await Promise.all([running, client.getInvoice({ id: '4' })]);
     expect(calls.filter((c) => c === 'GET /api/billing/get-invoice?id=4')).toHaveLength(2);
+  });
+
+  it('preserves in-flight GETs when an unrelated domain mutation runs, while flow triggers clear all', async () => {
+    const { client, calls } = await loadClient();
+
+    // Unrelated domain POST (analytics) calls forgetSharedQueries("analytics") synchronously
+    // before awaiting fetch, so an in-flight billing GET must remain shared.
+    const runningBilling = client.getInvoice({ id: '10' });
+    const unrelatedPost = client.trackEvent({ id: 'evt-1' });
+    const sharedBilling = client.getInvoice({ id: '10' });
+    await Promise.all([runningBilling, unrelatedPost, sharedBilling]);
+    expect(calls.filter((c) => c === 'GET /api/billing/get-invoice?id=10')).toHaveLength(1);
+
+    // No-arg forgetSharedQueries() (used by flow triggers) clears across all domains immediately.
+    const runningBeforeFlow = client.getInvoice({ id: '11' });
+    const flowCall = client.startRefundReview({});
+    const afterFlow = client.getInvoice({ id: '11' });
+    await Promise.all([runningBeforeFlow, flowCall, afterFlow]);
+    expect(calls.filter((c) => c === 'GET /api/billing/get-invoice?id=11')).toHaveLength(2);
   });
 });

@@ -1,3 +1,4 @@
+import ts from 'typescript';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AuthHelperConfig } from '../auth-generator.js';
 import {
@@ -292,5 +293,124 @@ describe('generateAuthModule', () => {
     expect(warnSpy).toHaveBeenCalledTimes(1);
     expect(warnSpy.mock.calls[0]?.[0]).toContain('transport omitted');
     warnSpy.mockRestore();
+  });
+});
+
+// ── Runtime regression tests for bearer refreshSession coalescing ──
+
+describe('bearer refreshSession runtime coalescing', () => {
+  function loadBearerAuthModule(fetchImpl: typeof fetch) {
+    const code = generateAuthModule({ provider: 'jwt', transport: 'bearer' });
+    const js = ts.transpileModule(code, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+
+    const store = new Map<string, string>();
+    const storage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, v);
+      },
+      removeItem: (k: string) => {
+        store.delete(k);
+      },
+    };
+    const fakeReact = {
+      createContext: () => ({ Provider: () => null }),
+      useCallback: <T>(fn: T) => fn,
+      useContext: () => null,
+      useEffect: () => {},
+      useMemo: <T>(fn: () => T) => fn(),
+      useState: <T>(v: T) => [v, () => {}],
+      createElement: () => null,
+    };
+
+    const exports: Record<string, (...args: unknown[]) => unknown> = {};
+    const req = (id: string) => (id === 'react' ? { default: fakeReact, ...fakeReact } : {});
+    new Function('exports', 'require', 'fetch', 'window', 'localStorage', js)(
+      exports,
+      req,
+      fetchImpl,
+      {},
+      storage,
+    );
+    return { mod: exports, store };
+  }
+
+  it('coalesces 20 concurrent bearer refreshSession() calls into one fetch', async () => {
+    let fetchCalls = 0;
+    const { mod } = loadBearerAuthModule((async () => {
+      fetchCalls++;
+      await new Promise((r) => setTimeout(r, 15));
+      return new Response(
+        JSON.stringify({
+          token: 'new-tok',
+          user: { userId: 'u1', roles: ['admin'], scopes: [], provider: 'jwt' },
+        }),
+        { status: 200 },
+      );
+    }) as typeof fetch);
+
+    mod.setStoredToken?.('initial-tok');
+    const results = await Promise.all(
+      Array.from(
+        { length: 20 },
+        () => mod.refreshSession?.() as Promise<{ userId: string } | null>,
+      ),
+    );
+
+    expect(fetchCalls).toBe(1);
+    expect(results).toHaveLength(20);
+    for (const user of results) {
+      expect(user?.userId).toBe('u1');
+    }
+    expect(mod.getStoredToken?.()).toBe('new-tok');
+  });
+
+  it('does not cache rejected promises on dropped network and retries cleanly on next call', async () => {
+    let fetchCalls = 0;
+    const { mod } = loadBearerAuthModule((async () => {
+      fetchCalls++;
+      await new Promise((r) => setTimeout(r, 5));
+      if (fetchCalls === 1) {
+        throw new TypeError('Failed to fetch');
+      }
+      return new Response(
+        JSON.stringify({
+          token: 'recovered-tok',
+          user: { userId: 'u-recovered', roles: [], scopes: [], provider: 'jwt' },
+        }),
+        { status: 200 },
+      );
+    }) as typeof fetch);
+
+    mod.setStoredToken?.('initial-tok');
+
+    // Concurrent calls during network drop both observe the error
+    const firstWave = await Promise.allSettled([
+      mod.refreshSession?.() as Promise<unknown>,
+      mod.refreshSession?.() as Promise<unknown>,
+    ]);
+    expect(fetchCalls).toBe(1);
+    expect(firstWave[0]?.status).toBe('rejected');
+    expect(firstWave[1]?.status).toBe('rejected');
+
+    // Next call starts a fresh network request and succeeds
+    const recovered = (await mod.refreshSession?.()) as { userId: string } | null;
+    expect(fetchCalls).toBe(2);
+    expect(recovered?.userId).toBe('u-recovered');
+    expect(mod.getStoredToken?.()).toBe('recovered-tok');
+  });
+
+  it('returns null without fetching when no token is stored', async () => {
+    let fetchCalls = 0;
+    const { mod } = loadBearerAuthModule((async () => {
+      fetchCalls++;
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch);
+
+    const user = await mod.refreshSession?.();
+    expect(user).toBeNull();
+    expect(fetchCalls).toBe(0);
   });
 });

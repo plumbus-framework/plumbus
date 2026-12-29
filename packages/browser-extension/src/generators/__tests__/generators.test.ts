@@ -1,5 +1,6 @@
 import type { CapabilityContract } from '@plumbus/core';
 import { capabilityClientFnName, flowTriggerFnName, generateClientModule } from '@plumbus/ui';
+import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { hostPermission } from '../constants.js';
@@ -83,6 +84,120 @@ describe('generateAuthStore', () => {
     expect(file.content).toContain('async function refreshAuthOnce()');
     expect(file.content).toContain('if (refreshInFlight)');
     expect(file.content).toContain('refreshInFlight = refreshAuthOnce().finally');
+  });
+
+  it('caches authHeaders token in memory, reads token-only key, and reacts to storage.onChanged', async () => {
+    const file = generateAuthStore({
+      appName: 'Demo',
+      apiBaseUrl: 'https://api.example.com',
+      registryEntries: [],
+    });
+    const js = ts.transpileModule(file.content, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+
+    const backing: Record<string, unknown> = {
+      plumbus_auth_token: 'tok-1',
+      plumbus_auth_user: { id: 'u1', profile: 'x'.repeat(10_000) },
+    };
+    const requestedKeys: string[][] = [];
+    const changeListeners: Array<
+      (changes: Record<string, { oldValue?: unknown; newValue?: unknown }>, area: string) => void
+    > = [];
+    let shouldFailGet = false;
+
+    const browserMock = {
+      storage: {
+        local: {
+          async get(keys: string | string[]) {
+            const list = Array.isArray(keys) ? keys : [keys];
+            requestedKeys.push(list);
+            if (shouldFailGet) throw new Error('storage IPC failed');
+            const out: Record<string, unknown> = {};
+            for (const k of list) {
+              if (k in backing) out[k] = backing[k];
+            }
+            return out;
+          },
+          async set(items: Record<string, unknown>) {
+            Object.assign(backing, items);
+          },
+          async remove(keys: string | string[]) {
+            for (const k of Array.isArray(keys) ? keys : [keys]) {
+              delete backing[k];
+            }
+          },
+        },
+        onChanged: {
+          addListener(
+            fn: (
+              changes: Record<string, { oldValue?: unknown; newValue?: unknown }>,
+              area: string,
+            ) => void,
+          ) {
+            changeListeners.push(fn);
+          },
+        },
+      },
+    };
+
+    const loadStore = (browserObj: unknown) => {
+      const exports: Record<string, (...args: unknown[]) => Promise<unknown>> = {};
+      new Function('exports', 'browser', js)(exports, browserObj);
+      return exports;
+    };
+
+    // 1) Cache hit + token-only read on miss
+    const store = loadStore(browserMock);
+    expect(changeListeners).toHaveLength(1);
+    expect(await store.authHeaders?.()).toEqual({ Authorization: 'Bearer tok-1' });
+    expect(await store.authHeaders?.()).toEqual({ Authorization: 'Bearer tok-1' });
+    expect(await store.authHeaders?.()).toEqual({ Authorization: 'Bearer tok-1' });
+    expect(requestedKeys).toEqual([['plumbus_auth_token']]);
+
+    // 2) Cross-context token rotation via browser.storage.onChanged
+    backing.plumbus_auth_token = 'tok-2';
+    changeListeners[0]?.({ plumbus_auth_token: { oldValue: 'tok-1', newValue: 'tok-2' } }, 'local');
+    expect(await store.authHeaders?.()).toEqual({ Authorization: 'Bearer tok-2' });
+    expect(requestedKeys).toHaveLength(1);
+
+    // Non-local storage area changes are ignored
+    changeListeners[0]?.(
+      { plumbus_auth_token: { oldValue: 'tok-2', newValue: 'sync-tok' } },
+      'sync',
+    );
+    expect(await store.authHeaders?.()).toEqual({ Authorization: 'Bearer tok-2' });
+
+    // 3) Cross-context logout via browser.storage.onChanged immediately invalidates cache
+    delete backing.plumbus_auth_token;
+    changeListeners[0]?.(
+      { plumbus_auth_token: { oldValue: 'tok-2', newValue: undefined } },
+      'local',
+    );
+    expect(await store.authHeaders?.()).toEqual({});
+    expect(requestedKeys).toHaveLength(1);
+
+    // 4) setAuthToken and clearAuth update cache directly
+    await store.setAuthToken?.('tok-3', { id: 'u1' });
+    expect(await store.authHeaders?.()).toEqual({ Authorization: 'Bearer tok-3' });
+    await store.clearAuth?.();
+    expect(await store.authHeaders?.()).toEqual({});
+    expect(requestedKeys).toHaveLength(1);
+
+    // 5) storage.local.get throwing on cold cache does NOT poison cache
+    backing.plumbus_auth_token = 'tok-recovered';
+    shouldFailGet = true;
+    const coldStore = loadStore(browserMock);
+    await expect(coldStore.authHeaders?.()).rejects.toThrow('storage IPC failed');
+    shouldFailGet = false;
+    expect(await coldStore.authHeaders?.()).toEqual({ Authorization: 'Bearer tok-recovered' });
+
+    // 6) Environment without browser.storage.onChanged works cleanly
+    const minimalBrowser = {
+      storage: { local: browserMock.storage.local },
+    };
+    const minimalStore = loadStore(minimalBrowser);
+    expect(await minimalStore.authHeaders?.()).toEqual({ Authorization: 'Bearer tok-recovered' });
   });
 });
 

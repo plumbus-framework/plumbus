@@ -246,6 +246,7 @@ export async function login(credentials: LoginCredentials): Promise<AuthUser> {
 }
 
 export async function logout(): Promise<void> {
+  inFlightSessionLoad = null;
   const response = await fetch("${logoutUrl}", {
     method: "POST",
     credentials: "include",
@@ -296,7 +297,10 @@ export function generateBearerAuthFunctions(config?: AuthHelperConfig): string {
   return data.user;
 }
 
+let inFlightRefresh: Promise<AuthUser | null> | null = null;
+
 export async function logout(): Promise<void> {
+  inFlightRefresh = null;
   const token = getStoredToken();
   if (token) {
     await fetch("${logoutUrl}", {
@@ -308,19 +312,26 @@ export async function logout(): Promise<void> {
 }
 
 export async function refreshSession(): Promise<AuthUser | null> {
+  if (inFlightRefresh) return inFlightRefresh;
   const token = getStoredToken();
   if (!token) return null;
-  const response = await fetch("${refreshUrl}", {
-    method: "POST",
-    headers: { Authorization: \`Bearer \${token}\` },
+  const run = (async () => {
+    const response = await fetch("${refreshUrl}", {
+      method: "POST",
+      headers: { Authorization: \`Bearer \${token}\` },
+    });
+    if (!response.ok) {
+      clearStoredToken();
+      return null;
+    }
+    const data = await response.json() as { token: string; user: AuthUser };
+    setStoredToken(data.token);
+    return data.user;
+  })().finally(() => {
+    if (inFlightRefresh === run) inFlightRefresh = null;
   });
-  if (!response.ok) {
-    clearStoredToken();
-    return null;
-  }
-  const data = await response.json() as { token: string; user: AuthUser };
-  setStoredToken(data.token);
-  return data.user;
+  inFlightRefresh = run;
+  return run;
 }
 
 export function getAuthHeaders(): Record<string, string> {

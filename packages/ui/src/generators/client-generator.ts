@@ -95,9 +95,21 @@ ${exp}function sharedQuery<T>(key: string, run: () => Promise<T>): Promise<T> {
   return request;
 }
 
-// A change (any POST) may make a running GET's answer stale: later GETs go to the server.
-${exp}function forgetSharedQueries(): void {
-  inFlightQueries.clear();
+// A change (POST) may make running GETs in its domain stale: later GETs go to the server.
+// Calling with no argument clears all in-flight shared queries.
+${exp}function forgetSharedQueries(domain?: string): void {
+  if (!domain) {
+    inFlightQueries.clear();
+    return;
+  }
+  const segment = \`/api/\${domain}/\`;
+  for (const key of inFlightQueries.keys()) {
+    const pathEnd = key.search(/[? ]/);
+    const urlPath = pathEnd === -1 ? key : key.slice(0, pathEnd);
+    if (urlPath.startsWith(domain) || urlPath.includes(segment)) {
+      inFlightQueries.delete(key);
+    }
+  }
 }`;
 
 function generateClientFetchHelpers(
@@ -115,11 +127,13 @@ ${exp}function clientFetchInit(
   method: string,
   headers?: Record<string, string>,
 ): { credentials: RequestCredentials; headers: Record<string, string> } {
+  const upperMethod = method.toUpperCase();
+  const hasBody = upperMethod !== "GET" && upperMethod !== "HEAD";
   return {
     credentials: "include",
     headers: {
-      "Content-Type": "application/json",
-      ...csrfHeaders(method),
+      ...(hasBody ? { "Content-Type": "application/json" } : {}),
+      ...csrfHeaders(upperMethod),
       ...headers,
     },
   };
@@ -132,9 +146,11 @@ ${exp}function clientFetchInit(
   method: string,
   headers?: Record<string, string>,
 ): { headers: Record<string, string> } {
+  const upperMethod = method.toUpperCase();
+  const hasBody = upperMethod !== "GET" && upperMethod !== "HEAD";
   return {
     headers: {
-      "Content-Type": "application/json",
+      ...(hasBody ? { "Content-Type": "application/json" } : {}),
       ...getAuthHeaders(),
       ...headers,
     },
@@ -345,7 +361,10 @@ export function generateTypedClient(
 }`;
   }
 
-  const forget = method !== 'GET' && config?.dedupeQueries ? '\n  forgetSharedQueries();' : '';
+  const forget =
+    method !== 'GET' && config?.dedupeQueries
+      ? `\n  forgetSharedQueries(${JSON.stringify(cap.domain)});`
+      : '';
   return `${jsdoc}export async function ${fnName}(
   input: ${pascal}Input,
   options?: { headers?: Record<string, string>; signal?: AbortSignal },
