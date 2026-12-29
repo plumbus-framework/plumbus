@@ -629,8 +629,9 @@ export function validateDecisionResult<Q extends DecisionQuestions>(
     );
   }
 
-  // Snapshot top-level result properties once before validating answers so billing
-  // metadata preserved on failure never re-reads getter-backed adapter properties.
+  // Snapshot and parse billing metadata immediately as each field is read so
+  // subsequent getters (e.g. `answers`) cannot mutate `usage` before failure capture
+  // or trigger re-reads of getter-backed adapter properties.
   const readField = (key: string): { ok: true; value: unknown } | { ok: false } => {
     try {
       return { ok: true, value: (value as Record<string, unknown>)[key] };
@@ -638,18 +639,24 @@ export function validateDecisionResult<Q extends DecisionQuestions>(
       return { ok: false };
     }
   };
+  const safeParseField = <T>(
+    field: { ok: true; value: unknown } | { ok: false },
+    schema: z.ZodType<T>,
+  ) => {
+    if (!field.ok) return null;
+    try {
+      return schema.safeParse(field.value);
+    } catch {
+      return null;
+    }
+  };
   const modelField = readField('model');
+  const parsedModel = safeParseField(modelField, FailureModelSchema);
   const usageField = readField('usage');
+  const parsedUsage = safeParseField(usageField, UsageSchema);
   const costField = readField('cost');
+  const parsedCost = safeParseField(costField, FailureCostSchema);
   const costAvailableField = readField('costAvailable');
-  const providerField = readField('provider');
-  const answersField = readField('answers');
-  const latencyMsField = readField('latencyMs');
-  const routingField = readField('routing');
-
-  const parsedModel = modelField.ok ? FailureModelSchema.safeParse(modelField.value) : null;
-  const parsedUsage = usageField.ok ? UsageSchema.safeParse(usageField.value) : null;
-  const parsedCost = costField.ok ? FailureCostSchema.safeParse(costField.value) : null;
   const failureMetadata: { model?: string; usage?: DecisionUsage; cost?: number | null } = {
     ...(parsedModel?.success ? { model: parsedModel.data } : {}),
     ...(parsedUsage?.success ? { usage: parsedUsage.data } : {}),
@@ -660,6 +667,11 @@ export function validateDecisionResult<Q extends DecisionQuestions>(
         }
       : {}),
   };
+
+  const providerField = readField('provider');
+  const answersField = readField('answers');
+  const latencyMsField = readField('latencyMs');
+  const routingField = readField('routing');
 
   const invalid = () =>
     new DecisionProviderError(

@@ -1003,6 +1003,104 @@ describe('runDecision cache invalidation, hooks.secure boundaries, and failure c
     });
   });
 
+  it('snapshots usage before reading answers so an answers getter cannot mutate failure usage metadata', async () => {
+    const directUsage = { inputTokens: 5, outputTokens: 7, totalTokens: 12 };
+    let thrown: unknown;
+    try {
+      validateDecisionResult(
+        {
+          provider: 'usage-snapshot-test',
+          model: 'mock-1',
+          usage: directUsage,
+          cost: 0.25,
+          costAvailable: true,
+          latencyMs: 5,
+          get answers() {
+            directUsage.totalTokens = 0;
+            return {
+              route: {
+                type: 'choice',
+                choice: 'nonexistent',
+                probabilities: { billing: 0.8, support: 0.2 },
+                confidence: 0.85,
+              },
+              urgent: { type: 'probability', probability: 0.6, confidence: 0.9 },
+            };
+          },
+        },
+        baseQuestions,
+        'usage-snapshot-test',
+      );
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(directUsage.totalTokens).toBe(0);
+    expect(thrown).toBeInstanceOf(DecisionProviderError);
+    expect(thrown).toMatchObject({
+      provider: 'usage-snapshot-test',
+      kind: 'invalid_response',
+      model: 'mock-1',
+      usage: { inputTokens: 5, outputTokens: 7, totalTokens: 12 },
+      cost: 0.25,
+    });
+
+    // End-to-end through runDecision: failure ledger row must preserve totalTokens: 12
+    const runtimeUsage = { inputTokens: 5, outputTokens: 7, totalTokens: 12 };
+    const records: DecisionCallRecord[] = [];
+    const adapter: DecisionProviderAdapter = {
+      name: 'usage-snapshot-test',
+      async decide<const Q extends DecisionQuestions>() {
+        return {
+          provider: 'usage-snapshot-test',
+          model: 'mock-1',
+          usage: runtimeUsage,
+          cost: 0.25,
+          costAvailable: true,
+          latencyMs: 5,
+          get answers() {
+            runtimeUsage.totalTokens = 0;
+            return {
+              route: {
+                type: 'choice',
+                choice: 'nonexistent',
+                probabilities: { billing: 0.8, support: 0.2 },
+                confidence: 0.85,
+              },
+              urgent: { type: 'probability', probability: 0.6, confidence: 0.9 },
+            };
+          },
+        } as unknown as DecisionResult<Q>;
+      },
+    };
+
+    await expect(
+      runDecision(
+        { state: 's', questions: baseQuestions },
+        { providers: { 'usage-snapshot-test': adapter }, defaultProvider: 'usage-snapshot-test' },
+        {
+          secure: (x) => x,
+          checkBudget: () => {},
+          record: async (rec) => {
+            records.push(rec);
+          },
+        },
+      ),
+    ).rejects.toMatchObject({
+      kind: 'invalid_response',
+      usage: { inputTokens: 5, outputTokens: 7, totalTokens: 12 },
+      cost: 0.25,
+    });
+    expect(runtimeUsage.totalTokens).toBe(0);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({
+      status: 'failed',
+      model: 'mock-1',
+      usage: { inputTokens: 5, outputTokens: 7, totalTokens: 12 },
+      cost: 0.25,
+    });
+  });
+
   it('normalizes DecisionProviderError thrown by a body getter during HTTP serialization', async () => {
     const fetch = vi.fn<typeof globalThis.fetch>();
     const post = createDecisionHttpTransport('trusted-provider', {
