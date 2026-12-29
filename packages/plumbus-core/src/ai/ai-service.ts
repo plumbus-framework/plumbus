@@ -1,18 +1,18 @@
-import { withDecisionSpendLimits, withSpendLimits } from './spend/guard.js';
-import type { AISpendLimiter } from './spend/types.js';
 import type {
-  DecisionRuntimeConfig,
-  DecisionRuntimeModule,
   DecisionQuestions,
   DecisionResult,
+  DecisionRuntimeConfig,
+  DecisionRuntimeModule,
 } from '@plumbus/ai-decision/types';
+import { withDecisionSpendLimits, withSpendLimits } from './spend/guard.js';
+import type { AISpendLimiter } from './spend/types.js';
 // ── AI Service Implementation ──
 // Full ctx.ai implementation: generate, extract, classify, retrieve
 // Integrates: provider adapter, prompt registry, validation, cost tracking, security, RAG, explainability
 
 import { z } from 'zod';
-import { createErrorService } from '../errors/index.js';
 import { AIBudgetExceededError, AISecurityBlockedError } from '../errors/data-errors.js';
+import { createErrorService } from '../errors/index.js';
 import type {
   AICostContext,
   AIDecideConfig,
@@ -24,15 +24,14 @@ import type {
   AIToolCallsGenerateResult,
   AIToolEnabledGenerateResult,
 } from '../types/context.js';
-import type { AIReasoningConfig, PromptDefinition, ReasoningEffort } from '../types/prompt.js';
 import { deepFreeze } from '../types/deep-freeze.js';
+import type { AIReasoningConfig, PromptDefinition, ReasoningEffort } from '../types/prompt.js';
 import type { AICostRecord, AICostRecordInput, CostTracker } from './cost-tracker.js';
 import {
   type AIExplainabilityTracker,
   createReadOnceView,
   snapshotValue,
 } from './explainability.js';
-import { normalizeCost, validateTokenUsage } from './usage-validation.js';
 import { estimateModelCost as calculateModelCost, findModelRate } from './model-pricing.js';
 import type { PromptRegistry } from './prompt-registry.js';
 import {
@@ -44,14 +43,15 @@ import {
   type AIToolExecutionOptions,
   type ChatMessage,
   normalizeFinishReason,
-  type ProviderRequest,
   type ProviderAssistantState,
+  type ProviderRequest,
   type TokenUsage,
 } from './provider.js';
 import type { RAGPipeline } from './rag/pipeline.js';
 import { AIIncompleteOutputError, AIRefusalError } from './refusal.js';
 import type { AISecurityConfig } from './security.js';
 import { checkPromptSecurity } from './security.js';
+import { normalizeCost, validateTokenUsage } from './usage-validation.js';
 import {
   AIValidationError,
   generateWithValidation,
@@ -149,22 +149,169 @@ function resolveReasoningOverride(
 }
 
 // Module-level WeakMap so `AIService.withContext()` and sibling service instances
-// reuse converted Zod→JSON provider schemas without leaking unreachable schemas.
-const sharedResponseSchemaCache = new WeakMap<z.ZodTypeAny, Record<string, unknown>>();
+// reuse converted Zod→JSON provider schemas for static schemas without leaking
+// unreachable schemas. Dynamic schemas (z.lazy, z.default, z.catch, z.effects, or
+// accessor-backed object shapes) bypass the cache, live shape guards invalidate
+// mutated `z.late.object()` schemas, and cached schemas are deeply frozen so
+// custom adapters cannot mutate shared state across tenants/services.
+interface CachedProviderSchemaEntry {
+  schema: Record<string, unknown>;
+  shapeGuards?: Array<{
+    shapeFn: () => unknown;
+    expectedFields: [string, unknown][];
+  }>;
+}
+
+const sharedResponseSchemaCache = new WeakMap<z.ZodTypeAny, CachedProviderSchemaEntry>();
+
+function isCacheableProviderZodSchema(
+  schema: unknown,
+  seen: Set<unknown>,
+  guards: NonNullable<CachedProviderSchemaEntry['shapeGuards']>,
+): boolean {
+  if (!schema || typeof schema !== 'object') return false;
+  if (seen.has(schema)) return true;
+  seen.add(schema);
+  const def = (schema as { _def?: Record<string, unknown> })._def;
+  if (!def || typeof def !== 'object') return false;
+  const typeName = def.typeName;
+  if (
+    typeName === 'ZodLazy' ||
+    typeName === 'ZodDefault' ||
+    typeName === 'ZodCatch' ||
+    typeName === 'ZodEffects' ||
+    typeName === 'ZodPromise'
+  ) {
+    return false;
+  }
+  if (typeName === 'ZodObject') {
+    const shapeFn = def.shape;
+    if (typeof shapeFn !== 'function') return false;
+    const shape = (shapeFn as () => unknown)();
+    if (!shape || typeof shape !== 'object') return false;
+    const proto = Object.getPrototypeOf(shape);
+    if (proto !== Object.prototype && proto !== null) return false;
+    if (Object.getOwnPropertySymbols(shape).length > 0) return false;
+    const expectedFields: [string, unknown][] = [];
+    for (const key of Object.keys(shape)) {
+      const desc = Object.getOwnPropertyDescriptor(shape, key);
+      if (!desc || desc.get !== undefined || desc.set !== undefined) return false;
+      expectedFields.push([key, desc.value]);
+      if (!isCacheableProviderZodSchema(desc.value, seen, guards)) return false;
+    }
+    guards.push({ shapeFn: shapeFn as () => unknown, expectedFields });
+    if (def.catchall && !isCacheableProviderZodSchema(def.catchall, seen, guards)) return false;
+    return true;
+  }
+  if (typeName === 'ZodArray') {
+    return isCacheableProviderZodSchema(def.type, seen, guards);
+  }
+  if (
+    typeName === 'ZodOptional' ||
+    typeName === 'ZodNullable' ||
+    typeName === 'ZodBranded' ||
+    typeName === 'ZodReadonly'
+  ) {
+    return isCacheableProviderZodSchema(def.innerType ?? def.type, seen, guards);
+  }
+  if (typeName === 'ZodTuple') {
+    const items = Array.isArray(def.items) ? def.items : [];
+    for (const item of items) {
+      if (!isCacheableProviderZodSchema(item, seen, guards)) return false;
+    }
+    if (def.rest && !isCacheableProviderZodSchema(def.rest, seen, guards)) return false;
+    return true;
+  }
+  if (typeName === 'ZodRecord') {
+    if (def.keyType && !isCacheableProviderZodSchema(def.keyType, seen, guards)) return false;
+    return isCacheableProviderZodSchema(def.valueType, seen, guards);
+  }
+  if (typeName === 'ZodMap') {
+    return (
+      isCacheableProviderZodSchema(def.keyType, seen, guards) &&
+      isCacheableProviderZodSchema(def.valueType, seen, guards)
+    );
+  }
+  if (typeName === 'ZodSet') {
+    return isCacheableProviderZodSchema(def.valueType, seen, guards);
+  }
+  if (typeName === 'ZodUnion' || typeName === 'ZodDiscriminatedUnion') {
+    const options = Array.isArray(def.options) ? def.options : [];
+    for (const opt of options) {
+      if (!isCacheableProviderZodSchema(opt, seen, guards)) return false;
+    }
+    return true;
+  }
+  if (typeName === 'ZodIntersection') {
+    return (
+      isCacheableProviderZodSchema(def.left, seen, guards) &&
+      isCacheableProviderZodSchema(def.right, seen, guards)
+    );
+  }
+  if (typeName === 'ZodPipeline') {
+    return (
+      isCacheableProviderZodSchema(def.in, seen, guards) &&
+      isCacheableProviderZodSchema(def.out, seen, guards)
+    );
+  }
+  return true;
+}
+
+function areProviderShapeGuardsValid(guards: CachedProviderSchemaEntry['shapeGuards']): boolean {
+  if (!guards || guards.length === 0) return true;
+  for (const guard of guards) {
+    const shape = guard.shapeFn();
+    if (!shape || typeof shape !== 'object') return false;
+    const proto = Object.getPrototypeOf(shape);
+    if (proto !== Object.prototype && proto !== null) return false;
+    if (Object.getOwnPropertySymbols(shape).length > 0) return false;
+    const keys = Object.keys(shape);
+    if (keys.length !== guard.expectedFields.length) return false;
+    for (let i = 0; i < keys.length; i++) {
+      const pair = guard.expectedFields[i];
+      if (!pair || keys[i] !== pair[0]) return false;
+      const desc = Object.getOwnPropertyDescriptor(shape, pair[0]);
+      if (
+        !desc ||
+        desc.get !== undefined ||
+        desc.set !== undefined ||
+        !Object.is(desc.value, pair[1])
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
 
 function getCachedProviderJsonSchema(
   schema: z.ZodTypeAny,
   promptName: string,
 ): Record<string, unknown> {
   const cached = sharedResponseSchemaCache.get(schema);
-  if (cached) return cached;
+  if (cached) {
+    if (areProviderShapeGuardsValid(cached.shapeGuards)) {
+      return cached.schema;
+    }
+    sharedResponseSchemaCache.delete(schema);
+  }
+  const guards: NonNullable<CachedProviderSchemaEntry['shapeGuards']> = [];
+  const cacheable = isCacheableProviderZodSchema(schema, new Set(), guards);
   const converted = zodToProviderJsonSchema(schema, { promptName });
-  sharedResponseSchemaCache.set(schema, converted.schema);
-  return converted.schema;
+  if (!cacheable) {
+    return converted.schema;
+  }
+  const frozen = deepFreeze(converted.schema);
+  sharedResponseSchemaCache.set(
+    schema,
+    guards.length > 0 ? { schema: frozen, shapeGuards: guards } : { schema: frozen },
+  );
+  return frozen;
 }
 
 let cachedDecisionRuntime: DecisionRuntimeModule | undefined;
 let cachedDecisionRuntimePromise: Promise<DecisionRuntimeModule> | undefined;
+let decisionRuntimeGeneration = 0;
 
 function defaultLoadDecisionRuntime(): Promise<DecisionRuntimeModule> {
   // Runtime loading keeps the shared package's core error/Zod imports out of initialization.
@@ -181,13 +328,18 @@ export function loadDecisionRuntime(
 ): Promise<DecisionRuntimeModule> {
   if (cachedDecisionRuntime) return Promise.resolve(cachedDecisionRuntime);
   if (!cachedDecisionRuntimePromise) {
+    const generation = decisionRuntimeGeneration;
     cachedDecisionRuntimePromise = loader().then(
       (mod) => {
-        cachedDecisionRuntime = mod;
+        if (generation === decisionRuntimeGeneration) {
+          cachedDecisionRuntime = mod;
+        }
         return mod;
       },
       (err) => {
-        cachedDecisionRuntimePromise = undefined;
+        if (generation === decisionRuntimeGeneration) {
+          cachedDecisionRuntimePromise = undefined;
+        }
         throw err;
       },
     );
@@ -197,6 +349,7 @@ export function loadDecisionRuntime(
 
 /** @internal Clears cached `@plumbus/ai-decision` runtime (for tests). */
 export function resetDecisionRuntimeCache(): void {
+  decisionRuntimeGeneration += 1;
   cachedDecisionRuntime = undefined;
   cachedDecisionRuntimePromise = undefined;
 }

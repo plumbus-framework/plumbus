@@ -107,6 +107,88 @@ describe('AI Service caching optimizations', () => {
       expect(seenSchemas).toHaveLength(2);
       expect(seenSchemas[0]).toBeDefined();
       expect(seenSchemas[1]).toBe(seenSchemas[0]);
+      expect(Object.isFrozen(seenSchemas[0])).toBe(true);
+    });
+
+    it('bypasses cache for dynamic z.default() and z.lazy() schemas, invalidates mutated z.late.object(), and deeply freezes cached schemas', async () => {
+      const seenSchemas: Array<Record<string, unknown> | undefined> = [];
+      let tenant = 'tenant-1';
+      let categories: [string, ...string[]] = ['a'];
+      let currentLateShape: Record<string, z.ZodTypeAny> = { first: z.string() };
+
+      const provider = createMockProvider({
+        complete: vi.fn(async (req) => {
+          seenSchemas.push(req.responseSchema);
+          return {
+            content: JSON.stringify({
+              x: tenant,
+              c: categories[0],
+              first: 'v',
+              second: 2,
+            }),
+            model: 'gpt-4o',
+            usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+            finishReason: 'stop',
+          };
+        }),
+      });
+
+      const service1 = createAIService(
+        singleProviderConfig(provider, { enableStrictStructuredOutputs: true }),
+      );
+      const service2 = createAIService(
+        singleProviderConfig(provider, { enableStrictStructuredOutputs: true }),
+      );
+
+      // 1. Dynamic default function must not leak tenant-1's default to tenant-2
+      const dynamicDefault = z.object({ x: z.string().default(() => tenant) });
+      await service1.extract({ schema: dynamicDefault, text: 't1' });
+      tenant = 'tenant-2';
+      await service2.extract({ schema: dynamicDefault, text: 't2' });
+      expect((seenSchemas[0] as any).properties.x.default).toBe('tenant-1');
+      expect((seenSchemas[1] as any).properties.x.default).toBe('tenant-2');
+
+      // 2. z.lazy() must reflect updated target enum on subsequent extract() calls
+      seenSchemas.length = 0;
+      const lazySchema = z.object({ c: z.lazy(() => z.enum(categories)) });
+      await service1.extract({ schema: lazySchema, text: 'a' });
+      categories = ['b'];
+      await service1.extract({ schema: lazySchema, text: 'b' });
+      expect((seenSchemas[0] as any).properties.c.enum).toEqual(['a']);
+      expect((seenSchemas[1] as any).properties.c.enum).toEqual(['b']);
+
+      // 3. z.late.object() invalidates cache when shape changes
+      seenSchemas.length = 0;
+      const lateSchema = z.late.object(() => currentLateShape);
+      await service1.extract({ schema: lateSchema, text: 'first' });
+      currentLateShape = { second: z.number() };
+      await service1.extract({ schema: lateSchema, text: 'second' });
+      expect(Object.keys((seenSchemas[0] as any).properties)).toEqual(['first']);
+      expect(Object.keys((seenSchemas[1] as any).properties)).toEqual(['second']);
+
+      // 4. Static cached schema is deeply frozen so custom adapters cannot mutate nested properties
+      seenSchemas.length = 0;
+      const staticSchema = z.object({ nested: z.object({ flag: z.boolean() }) });
+      const staticProvider = createMockProvider({
+        complete: vi.fn(async (req) => {
+          seenSchemas.push(req.responseSchema);
+          return {
+            content: '{"nested":{"flag":true}}',
+            model: 'gpt-4o',
+            usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+            finishReason: 'stop',
+          };
+        }),
+      });
+      const staticService = createAIService(
+        singleProviderConfig(staticProvider, { enableStrictStructuredOutputs: true }),
+      );
+      await staticService.extract({ schema: staticSchema, text: 'ok' });
+      expect(Object.isFrozen(seenSchemas[0])).toBe(true);
+      expect(Object.isFrozen((seenSchemas[0] as any).properties.nested)).toBe(true);
+      expect(() => {
+        ((seenSchemas[0] as any).properties.nested as Record<string, unknown>).tampered = true;
+      }).toThrow(TypeError);
     });
   });
 
@@ -146,6 +228,23 @@ describe('AI Service caching optimizations', () => {
       expect(loader).toHaveBeenCalledTimes(2);
       expect(mod1).toBe(fakeModule);
       expect(mod2).toBe(fakeModule);
+    });
+
+    it('prevents an in-flight load started before resetDecisionRuntimeCache() from repopulating stale state', async () => {
+      const staleModule = { runDecision: vi.fn() } as unknown as DecisionRuntimeModule;
+      const freshModule = { runDecision: vi.fn() } as unknown as DecisionRuntimeModule;
+      let resolveStale!: (mod: DecisionRuntimeModule) => void;
+      const stalePromise = new Promise<DecisionRuntimeModule>((resolve) => {
+        resolveStale = resolve;
+      });
+
+      const pending = loadDecisionRuntime(() => stalePromise);
+      resetDecisionRuntimeCache();
+      resolveStale(staleModule);
+      expect(await pending).toBe(staleModule);
+
+      const loaded = await loadDecisionRuntime(async () => freshModule);
+      expect(loaded).toBe(freshModule);
     });
 
     it('serves repeated ai.decide() calls cleanly using the cached runtime', async () => {

@@ -1637,5 +1637,66 @@ describe('Worker Bootstrap', () => {
       // Attempt 1 failed, attempt 2 succeeded and then throttled subsequent ticks
       expect(db.select).toHaveBeenCalledTimes(2);
     });
+
+    it('continues draining on consecutive cycles when a sweep returns a full 100-row batch, then throttles once drained', async () => {
+      let sweepNum = 0;
+      const makeRow = (i: number) => ({
+        id: `exec-${i}`,
+        flowName: 'f',
+        input: {},
+        state: {},
+        stepHistory: [],
+        lastError: 'err',
+        retryCount: 3,
+        actor: 'u',
+        tenantId: 't',
+        correlationId: 'c',
+        triggerEventId: null,
+        createdAt: new Date(),
+        completedAt: new Date(),
+      });
+      const db = {
+        execute: vi.fn(async () => undefined),
+        select: vi.fn(() => ({
+          from: () => ({
+            where: () => ({
+              limit: async () => {
+                sweepNum += 1;
+                // Cycle 1 returns a full batch of 100 -> must NOT throttle cycle 2.
+                // Cycle 2 returns 2 (< 100) -> backlog drained, must throttle cycle 3+.
+                if (sweepNum === 1) return Array.from({ length: 100 }, (_, i) => makeRow(i));
+                if (sweepNum === 2) return [makeRow(100), makeRow(101)];
+                return [];
+              },
+            }),
+          }),
+        })),
+        insert: vi.fn(() => ({
+          values: () => ({
+            onConflictDoNothing: async () => undefined,
+          }),
+        })),
+      };
+      const pool = createWorkerPool(
+        makePoolConfig({
+          db: db as any,
+          enableDispatcher: false,
+          enableEventWorker: false,
+          enableScheduler: false,
+          enableFlowRunner: true,
+          flowPollIntervalMs: 10,
+          deadLetterSweepIntervalMs: 60_000,
+        }),
+      );
+
+      await pool.start();
+      await vi.waitFor(() =>
+        expect(mockFlowEngine.claimNext.mock.calls.length).toBeGreaterThanOrEqual(5),
+      );
+      await pool.stop();
+
+      // Full batch on cycle 1 immediately swept cycle 2; partial batch on cycle 2 engaged the 60s throttle
+      expect(db.select).toHaveBeenCalledTimes(2);
+    });
   });
 });

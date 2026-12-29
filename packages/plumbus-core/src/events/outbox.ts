@@ -67,8 +67,5 @@ export const deadLetterTable = pgTable(
     failedAt: timestamp('failed_at', { withTimezone: true }).defaultNow().notNull(),
     metadata: jsonb('metadata'),
   },
-  (table) => [
-    index('event_dead_letter_failed_at_idx').on(table.failedAt),
-    index('event_dead_letter_event_id_idx').on(table.eventId),
-  ],
+  (table) => [index('event_dead_letter_failed_at_idx').on(table.failedAt)],
 );

@@ -2,13 +2,12 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { getTableName } from 'drizzle-orm';
 import type { SQL } from 'drizzle-orm';
-import { getTableConfig, PgDialect, pgTable, uuid } from 'drizzle-orm/pg-core';
+import { getTableName } from 'drizzle-orm';
 import type { PgTableWithColumns } from 'drizzle-orm/pg-core';
+import { getTableConfig, PgDialect, pgTable, uuid } from 'drizzle-orm/pg-core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { field } from '../../fields/index.js';
-import { generateDrizzleSchema } from '../schema-generator.js';
 import type { EntityDefinition } from '../../types/entity.js';
 import {
   applyMigrations,
@@ -17,6 +16,7 @@ import {
   reconcileMigrationHistory,
   rollbackLastMigration,
 } from '../migration.js';
+import { generateDrizzleSchema } from '../schema-generator.js';
 
 function makeEntity(name: string): EntityDefinition {
   return {
@@ -133,7 +133,7 @@ describe('collectSchemas', () => {
     );
     expect(indexNames('__event_idempotency')).toEqual(['event_idempotency_event_consumer_idx']);
     expect(indexNames('__event_dead_letter')).toEqual(
-      expect.arrayContaining(['event_dead_letter_failed_at_idx', 'event_dead_letter_event_id_idx']),
+      expect.arrayContaining(['event_dead_letter_failed_at_idx']),
     );
     expect(indexNames('__flow_executions')).toEqual(
       expect.arrayContaining([

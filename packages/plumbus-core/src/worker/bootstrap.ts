@@ -518,8 +518,13 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
         let slotsAfterSweep = 0;
         try {
           if (Date.now() - lastDeadLetterSweepAt >= deadLetterSweepIntervalMs) {
-            await sweepFailedFlows(db);
-            lastDeadLetterSweepAt = Date.now();
+            const swept = await sweepFailedFlows(db);
+            // Only throttle once a sweep returns fewer than a full batch (100 rows),
+            // so existing failed-flow backlogs drain at full poll speed instead of
+            // 100 rows per deadLetterSweepIntervalMs.
+            if (swept < 100) {
+              lastDeadLetterSweepAt = Date.now();
+            }
           }
           if (stopping) return;
           slotsAfterSweep = Math.max(0, flowConcurrency - activeFlowExecutions);

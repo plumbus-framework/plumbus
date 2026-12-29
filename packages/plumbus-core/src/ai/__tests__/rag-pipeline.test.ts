@@ -782,4 +782,299 @@ describe('RAG Pipeline bounded concurrent embedding batches', () => {
       process.off('unhandledRejection', onUnhandled);
     }
   });
+
+  it('defaults embedConcurrency to 1 when omitted', async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const provider = {
+      name: 'mock',
+      complete: async () => {
+        throw new Error('unused');
+      },
+      async *stream() {
+        yield { type: 'done' as const };
+      },
+      async embed(req: { texts: string[] }) {
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await sleep(5);
+        inFlight--;
+        return {
+          embeddings: req.texts.map(() => [1]),
+          model: 'mock-embed',
+          usage: { totalTokens: req.texts.length },
+        };
+      },
+    };
+    const pipeline = createRAGPipeline({
+      provider,
+      vectorStore: createInMemoryVectorStore(),
+      chunkConfig: { strategy: 'fixed', maxChunkSize: 10, overlap: 0 },
+      embeddingBatchSize: 1,
+    });
+    const res = await pipeline.ingest({
+      documentId: 'doc-default-seq',
+      content: 'x'.repeat(40),
+      source: 's.txt',
+    });
+    expect(res.chunkCount).toBe(4);
+    expect(maxInFlight).toBe(1);
+  });
+
+  it('bounds streaming memory with insertPerBatch: true when batch 0 stalls', async () => {
+    let callIdx = 0;
+    let embeddedNotYetInserted = 0;
+    let maxBuffered = 0;
+    let releaseFirst!: () => void;
+    const firstBlocked = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    const provider = {
+      name: 'mock',
+      complete: async () => {
+        throw new Error('unused');
+      },
+      async *stream() {
+        yield { type: 'done' as const };
+      },
+      async embed(req: { texts: string[] }) {
+        const idx = callIdx++;
+        if (idx === 0) {
+          await firstBlocked;
+        } else {
+          await sleep(1);
+        }
+        embeddedNotYetInserted++;
+        maxBuffered = Math.max(maxBuffered, embeddedNotYetInserted);
+        return {
+          embeddings: req.texts.map(() => [idx]),
+          model: 'mock-embed',
+          usage: { totalTokens: req.texts.length },
+        };
+      },
+    };
+
+    const insertedOrder: number[] = [];
+    const vectorStore = {
+      async insert(chunks: Array<{ chunkIndex: number }>) {
+        embeddedNotYetInserted -= 1;
+        for (const c of chunks) insertedOrder.push(c.chunkIndex);
+      },
+      async search() {
+        return [];
+      },
+      async deleteByDocumentId() {},
+    };
+
+    const pipeline = createRAGPipeline({
+      provider,
+      vectorStore,
+      chunkConfig: { strategy: 'fixed', maxChunkSize: 10, overlap: 0 },
+      embeddingBatchSize: 1,
+      embedConcurrency: 4,
+      insertPerBatch: true,
+    });
+
+    const ingestPromise = pipeline.ingest({
+      documentId: 'doc-window',
+      content: 'x'.repeat(200), // 20 batches
+      source: 's.txt',
+    });
+
+    // Give fast workers time to finish batches 1..3 while batch 0 is blocked
+    await sleep(30);
+    // Sliding window must prevent batches 4..19 from starting while batch 0 is pending
+    expect(callIdx).toBe(4);
+    expect(maxBuffered).toBeLessThanOrEqual(4);
+
+    releaseFirst();
+    const res = await ingestPromise;
+    expect(res.chunkCount).toBe(20);
+    expect(maxBuffered).toBeLessThanOrEqual(4);
+    expect(insertedOrder).toEqual(Array.from({ length: 20 }, (_, i) => i));
+  });
+
+  it('aborts sibling embed requests on first failure or throwing onEmbeddingCost, rejects pre-aborted signals before calling embed, and serializes onEmbeddingCost', async () => {
+    // 1. Pre-aborted signal must reject immediately with zero provider.embed calls
+    const preAborted = new AbortController();
+    preAborted.abort(new Error('already cancelled'));
+    const embedSpy = vi.fn();
+    const insertSpy = vi.fn();
+    const prePipeline = createRAGPipeline({
+      provider: {
+        name: 'mock',
+        complete: async () => {
+          throw new Error('unused');
+        },
+        async *stream() {
+          yield { type: 'done' as const };
+        },
+        embed: embedSpy,
+      },
+      vectorStore: {
+        insert: insertSpy,
+        search: async () => [],
+        deleteByDocumentId: async () => {},
+      },
+      chunkConfig: { strategy: 'fixed', maxChunkSize: 10, overlap: 0 },
+      embeddingBatchSize: 1,
+      embedConcurrency: 4,
+    });
+    await expect(
+      prePipeline.ingest({
+        documentId: 'doc-pre-abort',
+        content: 'x'.repeat(50),
+        source: 's.txt',
+        signal: preAborted.signal,
+      }),
+    ).rejects.toThrow('already cancelled');
+    expect(embedSpy).not.toHaveBeenCalled();
+    expect(insertSpy).not.toHaveBeenCalled();
+
+    // 2. Sibling embed requests receive an aborted signal promptly when batch 0 fails
+    let siblingAbortedCount = 0;
+    let started = 0;
+    const abortStart = performance.now();
+    const abortPipeline = createRAGPipeline({
+      provider: {
+        name: 'mock',
+        complete: async () => {
+          throw new Error('unused');
+        },
+        async *stream() {
+          yield { type: 'done' as const };
+        },
+        embed(req: { texts: string[]; signal?: AbortSignal }) {
+          const idx = started++;
+          if (idx === 0) {
+            return Promise.reject(new Error('401 Unauthorized'));
+          }
+          return new Promise((resolve, reject) => {
+            const onAbort = () => {
+              siblingAbortedCount++;
+              reject(new Error('sibling aborted'));
+            };
+            if (req.signal?.aborted) {
+              onAbort();
+              return;
+            }
+            req.signal?.addEventListener('abort', onAbort, { once: true });
+            setTimeout(() => {
+              req.signal?.removeEventListener('abort', onAbort);
+              resolve({
+                embeddings: req.texts.map(() => [1]),
+                model: 'mock-embed',
+                usage: { totalTokens: 1 },
+              });
+            }, 500);
+          });
+        },
+      },
+      vectorStore: createInMemoryVectorStore(),
+      chunkConfig: { strategy: 'fixed', maxChunkSize: 10, overlap: 0 },
+      embeddingBatchSize: 1,
+      embedConcurrency: 4,
+    });
+    await expect(
+      abortPipeline.ingest({
+        documentId: 'doc-abort-siblings',
+        content: 'x'.repeat(80),
+        source: 's.txt',
+      }),
+    ).rejects.toThrow('401 Unauthorized');
+    expect(performance.now() - abortStart).toBeLessThan(250);
+    expect(siblingAbortedCount).toBeGreaterThanOrEqual(1);
+
+    // 3. onEmbeddingCost callbacks never overlap even under embedConcurrency > 1
+    let activeCostCallbacks = 0;
+    let maxActiveCostCallbacks = 0;
+    let costCalls = 0;
+    const serialPipeline = createRAGPipeline({
+      provider: {
+        name: 'mock',
+        complete: async () => {
+          throw new Error('unused');
+        },
+        async *stream() {
+          yield { type: 'done' as const };
+        },
+        async embed(req: { texts: string[] }) {
+          await sleep(1);
+          return {
+            embeddings: req.texts.map(() => [1]),
+            model: 'mock-embed',
+            usage: { totalTokens: req.texts.length },
+            cost: 0.01,
+          };
+        },
+      },
+      vectorStore: createInMemoryVectorStore(),
+      chunkConfig: { strategy: 'fixed', maxChunkSize: 10, overlap: 0 },
+      embeddingBatchSize: 1,
+      embedConcurrency: 4,
+      async onEmbeddingCost() {
+        activeCostCallbacks++;
+        maxActiveCostCallbacks = Math.max(maxActiveCostCallbacks, activeCostCallbacks);
+        await sleep(5);
+        costCalls++;
+        activeCostCallbacks--;
+      },
+    });
+    await serialPipeline.ingest({
+      documentId: 'doc-serial-cost',
+      content: 'x'.repeat(60),
+      source: 's.txt',
+    });
+    expect(costCalls).toBe(6);
+    expect(maxActiveCostCallbacks).toBe(1);
+
+    // 4. Mid-ingest external abort prevents vectorStore.insert even if provider ignores signal
+    const midAbort = new AbortController();
+    const midInsertSpy = vi.fn();
+    let midCostCalls = 0;
+    const midAbortPipeline = createRAGPipeline({
+      provider: {
+        name: 'mock',
+        complete: async () => {
+          throw new Error('unused');
+        },
+        async *stream() {
+          yield { type: 'done' as const };
+        },
+        async embed(req: { texts: string[] }) {
+          // Ignores req.signal intentionally, triggers abort before resolving
+          await sleep(5);
+          midAbort.abort(new Error('mid-flight cancel'));
+          return {
+            embeddings: req.texts.map(() => [1]),
+            model: 'mock-embed',
+            usage: { totalTokens: req.texts.length },
+            cost: 0.02,
+          };
+        },
+      },
+      vectorStore: {
+        insert: midInsertSpy,
+        search: async () => [],
+        deleteByDocumentId: async () => {},
+      },
+      chunkConfig: { strategy: 'fixed', maxChunkSize: 10, overlap: 0 },
+      embeddingBatchSize: 1,
+      embedConcurrency: 2,
+      onEmbeddingCost() {
+        midCostCalls++;
+      },
+    });
+    await expect(
+      midAbortPipeline.ingest({
+        documentId: 'doc-mid-abort',
+        content: 'x'.repeat(40),
+        source: 's.txt',
+        signal: midAbort.signal,
+      }),
+    ).rejects.toThrow('mid-flight cancel');
+    expect(midInsertSpy).not.toHaveBeenCalled();
+    expect(midCostCalls).toBeGreaterThanOrEqual(1);
+  });
 });

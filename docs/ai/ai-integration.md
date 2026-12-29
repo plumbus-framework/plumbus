@@ -1072,6 +1072,7 @@ const rag = createRAGPipeline({
   vectorStore,
   chunkConfig: { maxChunkSize: 1000, overlap: 200 },
   embeddingBatchSize: 100, // max chunks embedded per provider call (default: 100)
+  embedConcurrency: 1,     // opt-in concurrent embedding batches during ingest (default: 1)
   insertPerBatch: false,   // 0.8.9+: set true to write each batch immediately instead of one atomic insert
 });
 
@@ -1082,6 +1083,8 @@ await rag.ingest({
   metadata: { category: "help" },
 });
 ```
+
+> **Tuning `embedConcurrency`:** Defaults to `1` (sequential batches) to preserve predictable provider rate-limit and spend behavior — especially with providers that already fan out internally (such as Bedrock's default concurrency of 4, where `embedConcurrency: 8` can reach 32 in-flight requests). Setting `embedConcurrency > 1` runs up to N `provider.embed()` batches concurrently while preserving deterministic chunk order, serializing `onEmbeddingCost` callbacks, and aborting sibling batches immediately on the first error or caller abort. When combined with `insertPerBatch: true`, scheduling is bounded to a sliding window of `embedConcurrency` batches ahead of the next uninserted batch so slow early batches cannot cause unbounded memory growth.
 
 ### Chunking
 
