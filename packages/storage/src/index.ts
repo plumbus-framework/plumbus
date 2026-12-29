@@ -14,6 +14,7 @@ export { assertObjectKey, objectKey } from './key.js';
 export { createMemoryObjectStorage } from './memory.js';
 export { assertWriteOnce, copyObject } from './operations.js';
 export {
+  type BackendObjectHead,
   createObjectStorage,
   type CreateObjectStorageOptions,
   type ObjectStorageBackend,
