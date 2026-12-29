@@ -476,7 +476,7 @@ export function createPostgresLoginTransactionStore(
    * Drain expired rows in bounded batches of `EXPIRED_DELETE_BATCH_SIZE` up to
    * `MAX_EXPIRED_SWEEP_BATCHES_PER_CREATE` passes so a backlog of expired rows is purged
    * before counting or evicting live rows. Even if more expired rows remain beyond this
-   * per-create pass limit, `evictFair` and `evictOldest` still prioritize expired rows first.
+   * per-create pass limit, `evictFair` and `evictOldest` still prioritize unlocked expired rows first.
    */
   async function drainExpiredBatches(now: Date): Promise<number> {
     let totalDeleted = 0;
@@ -490,7 +490,7 @@ export function createPostgresLoginTransactionStore(
 
   /**
    * Revalidate exact overflow and delete up to `min(MAX_EVICTIONS_PER_CREATE, overflow)`
-   * rows in a single SQL statement, ALWAYS evicting expired rows (`expires_at <= now`) first
+   * rows in a single SQL statement, evicting unlocked expired rows (`expires_at <= now`) first
    * before selecting any live victims, then matching repeated single-row heaviest-bucket
    * eviction across multiple live buckets.
    *
@@ -607,7 +607,7 @@ export function createPostgresLoginTransactionStore(
   }
 
   /**
-   * Without migration 0002: revalidate exact overflow and delete expired rows first, then
+   * Without migration 0002: revalidate exact overflow and delete unlocked expired rows first, then
    * oldest live rows in one statement.
    */
   async function evictOldest(

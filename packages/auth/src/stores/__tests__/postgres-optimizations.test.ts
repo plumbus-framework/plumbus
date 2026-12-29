@@ -2420,10 +2420,15 @@ describe('postgres login transaction store optimizations', () => {
       expect(simSweep.stats().rollbacks).toBe(0);
       expect(simSweep.stats().commits).toBe(1);
 
-      // Case 2: overflow eviction inside caller transaction on a role without UPDATE
-      // (rows are all live at capacity, so drainExpiredBatches deletes 0 and evictFair hits 42501 first)
-      const simOverflow = createSimPostgres({ skipLockedDenied: true });
+      // Case 2: overflow eviction hits 42501 directly inside caller transaction
+      // (preliminary expired sweep succeeds with SKIP LOCKED; 42501 is injected on the
+      // locking overflow_budget statement so the overflow fallback itself is exercised)
+      const simOverflow = createSimPostgres();
       simOverflow.transactions = seedTxRows('live', 40, { bucket: 'bucket-heavy' });
+      simOverflow.failNext(
+        /with overflow_budget as[\s\S]*for update skip locked/i,
+        Object.assign(new Error('permission denied for table'), { code: '42501' }),
+      );
       await simOverflow.db.transaction(async (tx) => {
         expect(tx).toBeInstanceOf(PgTransaction);
         const store = createPostgresLoginTransactionStore(tx as unknown as PostgresJsDatabase, {
@@ -2431,6 +2436,12 @@ describe('postgres login transaction store optimizations', () => {
         });
         await store.create(makeTxRecord('overflow-in-tx', 20_000, 'bucket-new'));
       });
+      const overflowQueries = simOverflow.queryLog.filter((q) =>
+        q.toLowerCase().includes('with overflow_budget as'),
+      );
+      expect(overflowQueries).toHaveLength(2);
+      expect(overflowQueries[0]?.toLowerCase()).toContain('for update skip locked');
+      expect(overflowQueries[1]?.toLowerCase()).not.toContain('for update skip locked');
       expect(simOverflow.transactions).toHaveLength(40);
       expect(simOverflow.transactions.some((r) => r.stateHash === 'state-overflow-in-tx')).toBe(
         true,

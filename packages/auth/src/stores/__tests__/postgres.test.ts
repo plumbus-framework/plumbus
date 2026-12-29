@@ -411,14 +411,37 @@ describe.runIf(pgEnabled && Boolean(databaseUrl))('postgres auth stores', () => 
         });
         expect(await rowCount()).toBe(1);
 
+        // Overflow eviction hitting 42501 directly inside a caller transaction:
+        // grant UPDATE initially so drainExpiredBatches succeeds with SKIP LOCKED, then
+        // revoke UPDATE immediately before the locking overflow_budget statement executes.
         await sql`TRUNCATE auth_login_transactions`;
         await seedRows('tx-live-', 40, 600_000);
+        await sql.unsafe(`grant update on table auth_login_transactions to ${role}`);
+        const overflowQueries: string[] = [];
+        let revokedForOverflow = false;
         await roleDb.transaction(async (tx) => {
-          const txStore = createPostgresLoginTransactionStore(tx as unknown as typeof roleDb, {
-            maxOutstandingTransactions: 40,
+          const hookedTx = withExecuteHook(tx, async (queryText, run) => {
+            const lower = queryText.toLowerCase();
+            if (lower.includes('with overflow_budget as')) {
+              overflowQueries.push(lower);
+              if (!revokedForOverflow && lower.includes('for update skip locked')) {
+                revokedForOverflow = true;
+                await sql.unsafe(`revoke update on table auth_login_transactions from ${role}`);
+              }
+            }
+            return run();
           });
+          const txStore = createPostgresLoginTransactionStore(
+            hookedTx as unknown as typeof roleDb,
+            {
+              maxOutstandingTransactions: 40,
+            },
+          );
           await txStore.create(pending('after-tx-overflow', 20_000, 'bucket-new'));
         });
+        expect(overflowQueries).toHaveLength(2);
+        expect(overflowQueries[0]).toContain('for update skip locked');
+        expect(overflowQueries[1]).not.toContain('for update skip locked');
         expect(await rowCount()).toBe(40);
       } finally {
         warn.mockRestore();
