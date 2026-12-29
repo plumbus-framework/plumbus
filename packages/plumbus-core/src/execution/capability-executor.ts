@@ -7,6 +7,7 @@ import type { PlumbusErrorLike } from '../types/errors.js';
 import { evaluateAccess } from './authorization.js';
 import { getCanonicalCapabilityName } from './canonical-name.js';
 import { createDeferredFlowService } from './deferred-flow-service.js';
+import { fastSafeParse } from './fast-validator.js';
 import { createDeferredJobDispatchService } from '../jobs/deferred-job-dispatch-service.js';
 import {
   createCapabilityInvokeService,
@@ -94,7 +95,7 @@ async function runHandlerWithOutputValidation<
   input: z.infer<TInput>,
 ): Promise<z.infer<TOutput>> {
   const rawOutput = await capability.handler(handlerCtx, input);
-  const outputResult = capability.output.safeParse(rawOutput);
+  const outputResult = fastSafeParse(capability.output, rawOutput);
   if (!outputResult.success) {
     throw new CapabilityOutputValidationError(outputResult.error.issues);
   }
@@ -183,7 +184,7 @@ export async function executeCapability<TInput extends z.ZodTypeAny, TOutput ext
   const canonicalName = getCanonicalCapabilityName(capability);
 
   // 1. Validate input against schema
-  const inputResult = capability.input.safeParse(rawInput);
+  const inputResult = fastSafeParse(capability.input, rawInput);
   if (!inputResult.success) {
     const error = ctx.errors.validation('Invalid input', {
       capability: canonicalName,

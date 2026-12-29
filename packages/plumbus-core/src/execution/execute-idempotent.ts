@@ -30,6 +30,7 @@ import type {
 import { evaluateAccess } from './authorization.js';
 import { shouldUseTransactionalOutbox } from './transactional-outbox.js';
 import { getCanonicalCapabilityName } from './canonical-name.js';
+import { fastSafeParse } from './fast-validator.js';
 import {
   type CapabilityResult,
   type ExecuteCapabilityOptions,
@@ -180,9 +181,10 @@ export async function runIdempotent<T>(
   // Invalid input and denied access never touch the store; the executor reports (and audits)
   // them exactly as for a call without a key. A stored result is only replayed to a caller
   // that is still allowed to run the capability.
-  const parsed = capability.input.safeParse(rawInput);
+  const parsed = fastSafeParse(capability.input, rawInput);
   // The hash covers one parse of what the transport received, whatever `rawInput` is.
-  const hashed = 'hashInput' in options ? capability.input.safeParse(options.hashInput) : parsed;
+  const hashed =
+    'hashInput' in options ? fastSafeParse(capability.input, options.hashInput) : parsed;
   if (!parsed.success || !hashed.success || !evaluateAccess(capability.access, ctx.auth).allowed) {
     const result = await execute(ctx);
     return result.success ? { ...result, replayed: false } : result;
