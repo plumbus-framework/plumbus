@@ -3959,6 +3959,282 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
           store,
         });
         expect(replayRes).toMatchObject({ success: true, replayed: true, data: { tag: 'fresh' } });
+
+        // 6. R23 regressions (Astra + Opus): repeated Proxy returning 1 over { value: 2 } and
+        //    reused mutable Date / URL / Buffer / Uint8Array / Map / Set / array growth /
+        //    hole-fill / enumerability flip / toJSON instance / Set subclass scratch Buffer
+        //    must match direct hashing in both v2 and v1 primary modes.
+        const proxyOverTwo = new Proxy(
+          { value: 2 },
+          {
+            get(target, prop, receiver) {
+              return prop === 'value' ? 1 : Reflect.get(target, prop, receiver);
+            },
+          },
+        );
+        const makeRepeatedProxy = () => {
+          const pArr: unknown[] = new Array(2);
+          Object.defineProperty(pArr, '0', { enumerable: true, get: () => proxyOverTwo });
+          Object.defineProperty(pArr, '1', { enumerable: true, get: () => proxyOverTwo });
+          return pArr;
+        };
+        await seed(`r23-proxy-wrong-${mode}`, hashForMode([{ value: 1 }, { value: 2 }]), {
+          tag: 'wrong-proxy-replay',
+        });
+        const proxyWrong = await executeIdempotent(cap, ctxFor(audit), makeRepeatedProxy(), {
+          key: `r23-proxy-wrong-${mode}`,
+          store,
+        });
+        expect(proxyWrong.success === false && proxyWrong.error.code).toBe('idempotency_conflict');
+
+        const reusedCases: Array<{
+          name: string;
+          makeInput: () => unknown;
+          staleSeed: unknown;
+        }> = [
+          {
+            name: 'date',
+            makeInput: () => {
+              const d = new Date(1000);
+              return {
+                get a() {
+                  d.setTime(1000);
+                  return d;
+                },
+                get b() {
+                  d.setTime(2000);
+                  return d;
+                },
+              };
+            },
+            staleSeed: { a: new Date(1000), b: new Date(1000) },
+          },
+          {
+            name: 'url',
+            makeInput: () => {
+              const u = new URL('https://example.com/1');
+              return {
+                get a() {
+                  u.pathname = '/1';
+                  return u;
+                },
+                get b() {
+                  u.pathname = '/2';
+                  return u;
+                },
+              };
+            },
+            staleSeed: {
+              a: new URL('https://example.com/1'),
+              b: new URL('https://example.com/1'),
+            },
+          },
+          {
+            name: 'buffer',
+            makeInput: () => {
+              const buf = Buffer.from([1]);
+              return {
+                get a() {
+                  buf[0] = 1;
+                  return buf;
+                },
+                get b() {
+                  buf[0] = 2;
+                  return buf;
+                },
+              };
+            },
+            staleSeed: { a: Buffer.from([1]), b: Buffer.from([1]) },
+          },
+          {
+            name: 'uint8',
+            makeInput: () => {
+              const u8 = new Uint8Array([1]);
+              return {
+                get a() {
+                  u8[0] = 1;
+                  return u8;
+                },
+                get b() {
+                  u8[0] = 2;
+                  return u8;
+                },
+              };
+            },
+            staleSeed: { a: new Uint8Array([1]), b: new Uint8Array([1]) },
+          },
+          {
+            name: 'arr-push',
+            makeInput: () => {
+              const arr: number[] = [];
+              return {
+                get a() {
+                  arr.length = 0;
+                  arr.push(1);
+                  return arr;
+                },
+                get b() {
+                  arr.push(2);
+                  return arr;
+                },
+              };
+            },
+            staleSeed: { a: [1], b: [1] },
+          },
+          {
+            name: 'arr-hole-fill',
+            makeInput: () => {
+              const arr: unknown[] = new Array(2);
+              return {
+                get a() {
+                  arr[0] = 1;
+                  delete arr[1];
+                  return arr;
+                },
+                get b() {
+                  arr[1] = 2;
+                  return arr;
+                },
+              };
+            },
+            staleSeed: { a: [1, undefined], b: [1, undefined] },
+          },
+          {
+            name: 'enum-flip',
+            makeInput: () => {
+              const obj: Record<string, unknown> = { x: 1 };
+              return {
+                get a() {
+                  Object.defineProperty(obj, 'x', {
+                    value: 1,
+                    enumerable: true,
+                    configurable: true,
+                    writable: true,
+                  });
+                  return obj;
+                },
+                get b() {
+                  Object.defineProperty(obj, 'x', {
+                    value: 1,
+                    enumerable: false,
+                    configurable: true,
+                    writable: true,
+                  });
+                  return obj;
+                },
+              };
+            },
+            staleSeed: { a: { x: 1 }, b: { x: 1 } },
+          },
+          {
+            name: 'tojson-inst',
+            makeInput: () => {
+              class Box {
+                v = 1;
+                toJSON() {
+                  return { v: this.v };
+                }
+              }
+              const box = new Box();
+              return {
+                get a() {
+                  box.v = 1;
+                  return box;
+                },
+                get b() {
+                  box.v = 2;
+                  return box;
+                },
+              };
+            },
+            staleSeed: { a: { v: 1 }, b: { v: 1 } },
+          },
+        ];
+
+        for (const tc of reusedCases) {
+          // Skip URL/Map/Set stale seed collisions in v1 where v1 hashes them identically;
+          // URL stringifies in JSON (differs!), Buffer/Uint8/Date/arr/enum/toJSON all differ in both modes.
+          await seed(`r23-${tc.name}-wrong-${mode}`, hashForMode(tc.staleSeed), {
+            tag: `wrong-${tc.name}`,
+          });
+          const wrong = await executeIdempotent(cap, ctxFor(audit), tc.makeInput(), {
+            key: `r23-${tc.name}-wrong-${mode}`,
+            store,
+          });
+          expect(wrong.success === false && wrong.error.code).toBe('idempotency_conflict');
+
+          const fresh = await executeIdempotent(cap, ctxFor(audit), tc.makeInput(), {
+            key: `r23-${tc.name}-fresh-${mode}`,
+            store,
+          });
+          expect(fresh).toMatchObject({ success: true, replayed: false, data: { tag: 'fresh' } });
+        }
+
+        // Map & Set (v2 distinguishes entries; v1 hashes Map/Set as `{}`)
+        if (mode === 'v2') {
+          const makeMapInput = () => {
+            const m = new Map<string, number>();
+            return {
+              get a() {
+                m.clear();
+                m.set('k', 1);
+                return m;
+              },
+              get b() {
+                m.set('k', 2);
+                return m;
+              },
+            };
+          };
+          await seed(
+            'r23-map-wrong-v2',
+            hashForMode({ a: new Map([['k', 1]]), b: new Map([['k', 1]]) }),
+            { tag: 'wrong-map' },
+          );
+          const mapWrong = await executeIdempotent(cap, ctxFor(audit), makeMapInput(), {
+            key: 'r23-map-wrong-v2',
+            store,
+          });
+          expect(mapWrong.success === false && mapWrong.error.code).toBe('idempotency_conflict');
+          const mapFresh = await executeIdempotent(cap, ctxFor(audit), makeMapInput(), {
+            key: 'r23-map-fresh-v2',
+            store,
+          });
+          expect(mapFresh).toMatchObject({
+            success: true,
+            replayed: false,
+            data: { tag: 'fresh' },
+          });
+
+          class ScratchBufferSet extends Set<Buffer> {
+            override *[Symbol.iterator](): SetIterator<Buffer> {
+              const scratch = Buffer.from([0]);
+              scratch[0] = 1;
+              yield scratch;
+              scratch[0] = 2;
+              yield scratch;
+            }
+          }
+          await seed(
+            'r23-scratch-set-wrong-v2',
+            hashForMode(new Set([Buffer.from([1]), Buffer.from([1])])),
+            { tag: 'wrong-scratch-set' },
+          );
+          const setWrong = await executeIdempotent(cap, ctxFor(audit), new ScratchBufferSet(), {
+            key: 'r23-scratch-set-wrong-v2',
+            store,
+          });
+          expect(setWrong.success === false && setWrong.error.code).toBe('idempotency_conflict');
+          const setFresh = await executeIdempotent(cap, ctxFor(audit), new ScratchBufferSet(), {
+            key: 'r23-scratch-set-fresh-v2',
+            store,
+          });
+          expect(setFresh).toMatchObject({
+            success: true,
+            replayed: false,
+            data: { tag: 'fresh' },
+          });
+        }
       } finally {
         if (saved === undefined) delete process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION;
         else process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION = saved;
