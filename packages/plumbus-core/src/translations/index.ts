@@ -10,61 +10,353 @@ import type { TranslationDefinition, TranslationService } from '../types/transla
 export type { LocaleStatus, NamespaceStatus, TranslationStatus } from './status.js';
 export { computeStatus, formatTranslationStatus } from './status.js';
 
+type TranslationParams = Record<string, string | number>;
+type CompiledTemplate = string | ((params: TranslationParams) => string);
+type PluralBranch = string | ((numStr: string) => string);
+
+type IcuToken =
+  | string
+  | {
+      readonly kind: 'param';
+      readonly paramName: string;
+      readonly rawMatch: string;
+    }
+  | {
+      readonly kind: 'plural';
+      readonly paramName: string;
+      readonly rawMatch: string;
+      readonly branchMap: Record<string, PluralBranch>;
+      readonly hasExact: boolean;
+    }
+  | {
+      readonly kind: 'select';
+      readonly paramName: string;
+      readonly rawMatch: string;
+      readonly branchMap: Record<string, string>;
+    };
+
+interface CompiledEntry {
+  readonly raw: string;
+  compiled: CompiledTemplate | undefined;
+}
+
+interface RegistryState {
+  readonly namespaces: Map<string, TranslationDefinition>;
+  readonly localeCache: Map<string, Map<string, CompiledEntry>>;
+  readonly defaultFallbackCache: Map<string, CompiledEntry>;
+  readonly knownLocales: Set<string>;
+  version: number;
+}
+
+const REGISTRY_STATES = new WeakMap<TranslationRegistry, RegistryState>();
+
+const ICU_BLOCK_RE = /\{(\w+),\s*(plural|select),\s*((?:[^{}]|\{[^{}]*\})*)\}/g;
+const BRANCH_RE = /(=-?\d+|\w+)\s*\{([^}]*)\}/g;
+const SIMPLE_PARAM_RE = /\{(\w+)\}/g;
+
+function compilePluralBranch(text: string): PluralBranch {
+  if (text.indexOf('#') === -1) {
+    return text;
+  }
+  const parts = text.split('#');
+  if (parts.length === 2) {
+    const prefix = parts[0] ?? '';
+    const suffix = parts[1] ?? '';
+    return (numStr: string) => prefix + numStr + suffix;
+  }
+  return (numStr: string) => parts.join(numStr);
+}
+
+function pushSimpleTokens(tokens: IcuToken[], segment: string): void {
+  let lastIndex = 0;
+  SIMPLE_PARAM_RE.lastIndex = 0;
+  let match = SIMPLE_PARAM_RE.exec(segment);
+  while (match !== null) {
+    if (match.index > lastIndex) {
+      tokens.push(segment.slice(lastIndex, match.index));
+    }
+    const paramName = match[1];
+    if (paramName !== undefined) {
+      tokens.push({ kind: 'param', paramName, rawMatch: match[0] });
+    }
+    lastIndex = match.index + match[0].length;
+    match = SIMPLE_PARAM_RE.exec(segment);
+  }
+  if (lastIndex < segment.length) {
+    tokens.push(segment.slice(lastIndex));
+  }
+}
+
+function compileSimpleOnly(template: string): CompiledTemplate {
+  const literals: string[] = [];
+  const paramNames: string[] = [];
+  const rawMatches: string[] = [];
+
+  let lastIndex = 0;
+  SIMPLE_PARAM_RE.lastIndex = 0;
+  let match = SIMPLE_PARAM_RE.exec(template);
+  while (match !== null) {
+    literals.push(template.slice(lastIndex, match.index));
+    paramNames.push(match[1] ?? '');
+    rawMatches.push(match[0]);
+    lastIndex = match.index + match[0].length;
+    match = SIMPLE_PARAM_RE.exec(template);
+  }
+
+  const count = paramNames.length;
+  if (count === 0) {
+    return template;
+  }
+  literals.push(template.slice(lastIndex));
+
+  if (count === 1) {
+    const l0 = literals[0] ?? '';
+    const l1 = literals[1] ?? '';
+    const p0 = paramNames[0] ?? '';
+    const r0 = rawMatches[0] ?? '';
+    return (params: TranslationParams) => {
+      const v0 = Object.hasOwn(params, p0) ? params[p0] : undefined;
+      return l0 + (v0 !== undefined ? String(v0) : r0) + l1;
+    };
+  }
+
+  if (count === 2) {
+    const l0 = literals[0] ?? '';
+    const l1 = literals[1] ?? '';
+    const l2 = literals[2] ?? '';
+    const p0 = paramNames[0] ?? '';
+    const p1 = paramNames[1] ?? '';
+    const r0 = rawMatches[0] ?? '';
+    const r1 = rawMatches[1] ?? '';
+    return (params: TranslationParams) => {
+      const v0 = Object.hasOwn(params, p0) ? params[p0] : undefined;
+      const v1 = Object.hasOwn(params, p1) ? params[p1] : undefined;
+      return (
+        l0 + (v0 !== undefined ? String(v0) : r0) + l1 + (v1 !== undefined ? String(v1) : r1) + l2
+      );
+    };
+  }
+
+  if (count === 3) {
+    const l0 = literals[0] ?? '';
+    const l1 = literals[1] ?? '';
+    const l2 = literals[2] ?? '';
+    const l3 = literals[3] ?? '';
+    const p0 = paramNames[0] ?? '';
+    const p1 = paramNames[1] ?? '';
+    const p2 = paramNames[2] ?? '';
+    const r0 = rawMatches[0] ?? '';
+    const r1 = rawMatches[1] ?? '';
+    const r2 = rawMatches[2] ?? '';
+    return (params: TranslationParams) => {
+      const v0 = Object.hasOwn(params, p0) ? params[p0] : undefined;
+      const v1 = Object.hasOwn(params, p1) ? params[p1] : undefined;
+      const v2 = Object.hasOwn(params, p2) ? params[p2] : undefined;
+      return (
+        l0 +
+        (v0 !== undefined ? String(v0) : r0) +
+        l1 +
+        (v1 !== undefined ? String(v1) : r1) +
+        l2 +
+        (v2 !== undefined ? String(v2) : r2) +
+        l3
+      );
+    };
+  }
+
+  return (params: TranslationParams) => {
+    let out = literals[0] ?? '';
+    for (let i = 0; i < count; i++) {
+      const p = paramNames[i] ?? '';
+      const v = Object.hasOwn(params, p) ? params[p] : undefined;
+      out += (v !== undefined ? String(v) : (rawMatches[i] ?? '')) + (literals[i + 1] ?? '');
+    }
+    return out;
+  };
+}
+
 /**
- * Lightweight ICU MessageFormat interpolation.
+ * Compile an ICU MessageFormat template into a reusable renderer.
  * Handles:
+ * - Static strings (no `{`): returned directly with zero runtime parsing
  * - Simple placeholders: {name} → value
  * - Plural rules: {count, plural, one {# item} other {# items}}
  * - Select: {gender, select, male {He} female {She} other {They}}
  *
  * The `#` symbol inside plural branches is replaced with the numeric value.
  */
-function interpolateICU(template: string, params: Record<string, string | number>): string {
-  // Handle plural / select blocks first
-  let result = template.replace(
-    /\{(\w+),\s*(plural|select),\s*((?:[^{}]|\{[^{}]*\})*)\}/g,
-    (_match, paramName: string, type: string, branches: string) => {
-      const value = params[paramName];
-      if (value === undefined) return _match;
+function compileTemplate(template: string): CompiledTemplate {
+  if (template.indexOf('{') === -1) {
+    return template;
+  }
 
-      // Parse branches: "one {# item} other {# items}" → { one: "# item", other: "# items" }
-      const branchMap: Record<string, string> = {};
-      const branchRegex = /(\w+)\s*\{([^}]*)\}/g;
-      for (const branchMatch of branches.matchAll(branchRegex)) {
-        const branchKey = branchMatch[1];
-        const branchValue = branchMatch[2];
-        if (branchKey && branchValue !== undefined) {
-          branchMap[branchKey] = branchValue;
+  ICU_BLOCK_RE.lastIndex = 0;
+  let match = ICU_BLOCK_RE.exec(template);
+  if (match === null) {
+    return compileSimpleOnly(template);
+  }
+
+  const tokens: IcuToken[] = [];
+  let lastIndex = 0;
+
+  while (match !== null) {
+    if (match.index > lastIndex) {
+      pushSimpleTokens(tokens, template.slice(lastIndex, match.index));
+    }
+    const rawMatch = match[0];
+    const paramName = match[1] ?? '';
+    const type = match[2];
+    const branchesStr = match[3] ?? '';
+
+    if (type === 'plural') {
+      const branchMap = Object.create(null) as Record<string, PluralBranch>;
+      let hasExact = false;
+      BRANCH_RE.lastIndex = 0;
+      let bm = BRANCH_RE.exec(branchesStr);
+      while (bm !== null) {
+        const bKey = bm[1];
+        const bVal = bm[2];
+        if (bKey && bVal !== undefined) {
+          if (bKey.charCodeAt(0) === 61) {
+            hasExact = true;
+          }
+          branchMap[bKey] = compilePluralBranch(bVal);
+        }
+        bm = BRANCH_RE.exec(branchesStr);
+      }
+      tokens.push({ kind: 'plural', paramName, rawMatch, branchMap, hasExact });
+    } else {
+      const branchMap = Object.create(null) as Record<string, string>;
+      BRANCH_RE.lastIndex = 0;
+      let bm = BRANCH_RE.exec(branchesStr);
+      while (bm !== null) {
+        const bKey = bm[1];
+        const bVal = bm[2];
+        if (bKey && bVal !== undefined) {
+          branchMap[bKey] = bVal;
+        }
+        bm = BRANCH_RE.exec(branchesStr);
+      }
+      tokens.push({ kind: 'select', paramName, rawMatch, branchMap });
+    }
+
+    lastIndex = match.index + rawMatch.length;
+    match = ICU_BLOCK_RE.exec(template);
+  }
+
+  if (lastIndex < template.length) {
+    pushSimpleTokens(tokens, template.slice(lastIndex));
+  }
+
+  const tokenCount = tokens.length;
+  return (params: TranslationParams) => {
+    let out = '';
+    for (let i = 0; i < tokenCount; i++) {
+      const tok = tokens[i];
+      if (tok === undefined) continue;
+      if (typeof tok === 'string') {
+        out += tok;
+      } else if (tok.kind === 'param') {
+        const v = Object.hasOwn(params, tok.paramName) ? params[tok.paramName] : undefined;
+        out += v !== undefined ? String(v) : tok.rawMatch;
+      } else if (tok.kind === 'plural') {
+        const v = Object.hasOwn(params, tok.paramName) ? params[tok.paramName] : undefined;
+        if (v === undefined) {
+          out += tok.rawMatch;
+        } else {
+          const num = typeof v === 'number' ? v : Number.parseInt(String(v), 10);
+          const category = num === 0 ? 'zero' : num === 1 ? 'one' : num === 2 ? 'two' : 'other';
+          const branch =
+            (tok.hasExact ? tok.branchMap[`=${num}`] : undefined) ??
+            tok.branchMap[category] ??
+            tok.branchMap.other;
+          if (branch === undefined) {
+            out += String(num);
+          } else if (typeof branch === 'string') {
+            out += branch;
+          } else {
+            out += branch(String(num));
+          }
+        }
+      } else {
+        const v = Object.hasOwn(params, tok.paramName) ? params[tok.paramName] : undefined;
+        if (v === undefined) {
+          out += tok.rawMatch;
+        } else {
+          const sv = String(v);
+          const branch = tok.branchMap[sv] ?? tok.branchMap.other;
+          out += branch !== undefined ? branch : sv;
         }
       }
+    }
+    return out;
+  };
+}
 
-      if (type === 'plural') {
-        const num = typeof value === 'number' ? value : Number.parseInt(String(value), 10);
-        // Determine plural category (simplified — covers English / Hebrew basics)
-        let category: string;
-        if (num === 0) category = 'zero';
-        else if (num === 1) category = 'one';
-        else if (num === 2) category = 'two';
-        else category = 'other';
+function getLocaleMap(state: RegistryState, locale: string): Map<string, CompiledEntry> {
+  let map = state.localeCache.get(locale);
+  if (map !== undefined) {
+    return map;
+  }
+  if (!state.knownLocales.has(locale)) {
+    return state.defaultFallbackCache;
+  }
+  map = new Map<string, CompiledEntry>();
+  state.localeCache.set(locale, map);
+  return map;
+}
 
-        const branch =
-          branchMap[`=${num}`] ?? branchMap[category] ?? branchMap.other ?? String(num);
-        return branch.replace(/#/g, String(num));
-      }
+function resolveAndCache(
+  state: RegistryState,
+  localeMap: Map<string, CompiledEntry>,
+  locale: string,
+  key: string,
+): CompiledEntry | undefined {
+  const dotIndex = key.indexOf('.');
+  if (dotIndex === -1) {
+    return undefined;
+  }
 
-      // select
-      const branch = branchMap[String(value)] ?? branchMap.other ?? String(value);
-      return branch;
-    },
-  );
+  const namespace = key.substring(0, dotIndex);
+  const definition = state.namespaces.get(namespace);
+  if (!definition) {
+    return undefined;
+  }
 
-  // Handle simple {param} placeholders
-  result = result.replace(/\{(\w+)\}/g, (_match, paramName: string) => {
-    const value = params[paramName];
-    return value !== undefined ? String(value) : _match;
-  });
+  const messageKey = key.substring(dotIndex + 1);
+  const localeMessages = Object.hasOwn(definition.messages, locale)
+    ? definition.messages[locale]
+    : undefined;
+  let template =
+    localeMessages && Object.hasOwn(localeMessages, messageKey)
+      ? localeMessages[messageKey]
+      : undefined;
 
-  return result;
+  if (template === undefined) {
+    const fallback = Object.hasOwn(definition.messages, definition.defaultLocale)
+      ? definition.messages[definition.defaultLocale]
+      : undefined;
+    template = fallback && Object.hasOwn(fallback, messageKey) ? fallback[messageKey] : undefined;
+    if (template === undefined) {
+      return undefined;
+    }
+  }
+
+  const entry: CompiledEntry = { raw: template, compiled: undefined };
+  localeMap.set(key, entry);
+  return entry;
+}
+
+function renderEntry(entry: CompiledEntry, params?: TranslationParams): string {
+  if (!params) {
+    return entry.raw;
+  }
+  let compiled = entry.compiled;
+  if (compiled === undefined) {
+    compiled = compileTemplate(entry.raw);
+    entry.compiled = compiled;
+  }
+  return typeof compiled === 'string' ? compiled : compiled(params);
 }
 
 /**
@@ -72,18 +364,52 @@ function interpolateICU(template: string, params: Record<string, string | number
  * and resolves keys at runtime.
  */
 export class TranslationRegistry {
-  private readonly namespaces = new Map<string, TranslationDefinition>();
+  private readonly state: RegistryState;
+
+  constructor() {
+    this.state = {
+      namespaces: new Map<string, TranslationDefinition>(),
+      localeCache: new Map<string, Map<string, CompiledEntry>>(),
+      defaultFallbackCache: new Map<string, CompiledEntry>(),
+      knownLocales: new Set<string>(),
+      version: 0,
+    };
+    REGISTRY_STATES.set(this, this.state);
+  }
+
+  private invalidateCache(): void {
+    this.state.version++;
+    this.state.localeCache.clear();
+    this.state.defaultFallbackCache.clear();
+    this.state.knownLocales.clear();
+    for (const def of this.state.namespaces.values()) {
+      for (const locale of def.locales) {
+        this.state.knownLocales.add(locale);
+      }
+      for (const locale of Object.getOwnPropertyNames(def.messages)) {
+        this.state.knownLocales.add(locale);
+      }
+    }
+  }
 
   /** Register a translation definition (namespace) */
   register(definition: TranslationDefinition): void {
-    this.namespaces.set(definition.name, definition);
+    this.state.namespaces.set(definition.name, definition);
+    this.invalidateCache();
   }
 
   /** Register multiple definitions at once */
   registerAll(definitions: TranslationDefinition[]): void {
-    for (const def of definitions) {
-      this.register(def);
+    if (this.register !== DEFAULT_REGISTRY_REGISTER) {
+      for (const def of definitions) {
+        this.register(def);
+      }
+      return;
     }
+    for (const def of definitions) {
+      this.state.namespaces.set(def.name, def);
+    }
+    this.invalidateCache();
   }
 
   /**
@@ -95,58 +421,33 @@ export class TranslationRegistry {
    * @param params - ICU interpolation params
    */
   t(locale: string, key: string, params?: Record<string, string | number>): string {
-    const dotIndex = key.indexOf('.');
-    if (dotIndex === -1) {
-      return key; // No namespace — return key as-is
-    }
-
-    const namespace = key.substring(0, dotIndex);
-    const messageKey = key.substring(dotIndex + 1);
-    const definition = this.namespaces.get(namespace);
-
-    if (!definition) {
-      return key; // Unknown namespace — return key as-is
-    }
-
-    // Try requested locale, fall back to default locale
-    const messages = definition.messages[locale] ?? definition.messages[definition.defaultLocale];
-    if (!messages) {
+    const localeMap = getLocaleMap(this.state, locale);
+    const entry = localeMap.get(key) ?? resolveAndCache(this.state, localeMap, locale, key);
+    if (entry === undefined) {
       return key;
     }
-
-    const template = messages[messageKey];
-    if (template === undefined) {
-      // Try default locale as fallback
-      const fallback = definition.messages[definition.defaultLocale];
-      const fallbackTemplate = fallback?.[messageKey];
-      if (fallbackTemplate === undefined) {
-        return key; // Key not found anywhere — return key
-      }
-      return params ? interpolateICU(fallbackTemplate, params) : fallbackTemplate;
-    }
-
-    return params ? interpolateICU(template, params) : template;
+    return renderEntry(entry, params);
   }
 
   /** Get all registered namespace names */
   getNamespaces(): string[] {
-    return Array.from(this.namespaces.keys());
+    return Array.from(this.state.namespaces.keys());
   }
 
   /** Get a specific definition by name */
   getDefinition(name: string): TranslationDefinition | undefined {
-    return this.namespaces.get(name);
+    return this.state.namespaces.get(name);
   }
 
   /** Get all registered definitions */
   getAllDefinitions(): TranslationDefinition[] {
-    return Array.from(this.namespaces.values());
+    return Array.from(this.state.namespaces.values());
   }
 
   /** Union of all locale codes declared on registered translation definitions. */
   getSupportedLocales(): string[] {
     const locales = new Set<string>();
-    for (const def of this.namespaces.values()) {
+    for (const def of this.state.namespaces.values()) {
       for (const locale of def.locales) {
         locales.add(locale);
       }
@@ -154,6 +455,9 @@ export class TranslationRegistry {
     return Array.from(locales);
   }
 }
+
+const DEFAULT_REGISTRY_REGISTER = TranslationRegistry.prototype.register;
+const DEFAULT_REGISTRY_T = TranslationRegistry.prototype.t;
 
 /**
  * Create a translation resolver from a set of translation definitions.
@@ -177,8 +481,32 @@ export function createTranslationService(
   registry: TranslationRegistry,
   locale: string,
 ): TranslationService {
+  const state = registry instanceof TranslationRegistry ? REGISTRY_STATES.get(registry) : undefined;
+  if (!state || registry.t !== DEFAULT_REGISTRY_T) {
+    return {
+      locale,
+      t: (key, params) => registry.t(locale, key, params),
+    };
+  }
+
+  let cachedVersion = state.version;
+  let localeMap = getLocaleMap(state, locale);
+
   return {
     locale,
-    t: (key, params) => registry.t(locale, key, params),
+    t(key, params) {
+      if (registry.t !== DEFAULT_REGISTRY_T) {
+        return registry.t(locale, key, params);
+      }
+      if (cachedVersion !== state.version) {
+        cachedVersion = state.version;
+        localeMap = getLocaleMap(state, locale);
+      }
+      const entry = localeMap.get(key) ?? resolveAndCache(state, localeMap, locale, key);
+      if (entry === undefined) {
+        return key;
+      }
+      return renderEntry(entry, params);
+    },
   };
 }

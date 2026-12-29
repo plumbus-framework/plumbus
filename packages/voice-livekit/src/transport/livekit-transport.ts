@@ -536,7 +536,7 @@ function serializeMetadata(metadata: Record<string, unknown> | undefined): strin
 }
 
 function int16ToBytes(frame: Int16Array): Uint8Array {
-  return new Uint8Array(frame.buffer.slice(frame.byteOffset, frame.byteOffset + frame.byteLength));
+  return new Uint8Array(frame.buffer, frame.byteOffset, frame.byteLength);
 }
 
 function parseLiveKitDataPayload(payload: Uint8Array): unknown {
