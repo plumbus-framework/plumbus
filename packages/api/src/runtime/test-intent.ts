@@ -1,7 +1,81 @@
+import { type BigIntStats, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import type { ApiTestConfig, ApiTestMode, CapabilityContract } from '@plumbus/core';
-import { FixturePathEscapeError, resolveContainedFixturePath } from './fixture-path.js';
 import type { ApiSuccessEnvelope } from './envelope.js';
+import { FixturePathEscapeError, resolveContainedFixturePath } from './fixture-path.js';
+
+interface CachedSafeReply {
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+  size: bigint;
+  ino: bigint;
+  dev: bigint;
+  data: unknown;
+}
+
+const MAX_CACHED_FIXTURES_PER_SCHEMA = 64;
+const MAX_FAST_CLONE_DEPTH = 64;
+/**
+ * Guard against coarse kernel filesystem mtime ticks (typically 1-4 ms on Linux) where
+ * two writes of identical byte length within the same tick share identical mtimeNs/ctimeNs.
+ */
+const RACY_MTIME_WINDOW_MS = 10;
+
+const safeReplyCache = new WeakMap<CapabilityContract['output'], Map<string, CachedSafeReply>>();
+
+function isStatRacy(mtimeNs: bigint): boolean {
+  const mtimeMs = Number(mtimeNs / 1_000_000n);
+  const ageMs = Date.now() - mtimeMs;
+  return ageMs >= -2 && ageMs < RACY_MTIME_WINDOW_MS;
+}
+
+function cloneSafeReplyData(value: unknown, depth = 0): unknown {
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  if (depth >= MAX_FAST_CLONE_DEPTH) {
+    return structuredClone(value);
+  }
+  if (Array.isArray(value)) {
+    const len = value.length;
+    const out = new Array<unknown>(len);
+    const nextDepth = depth + 1;
+    for (let i = 0; i < len; i++) {
+      const item = value[i];
+      out[i] =
+        item !== null && typeof item === 'object' ? cloneSafeReplyData(item, nextDepth) : item;
+    }
+    return out;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto === Object.prototype || proto === null) {
+    const out: Record<string, unknown> = proto === null ? Object.create(null) : {};
+    const record = value as Record<string, unknown>;
+    const nextDepth = depth + 1;
+    for (const key in record) {
+      if (Object.hasOwn(record, key)) {
+        const prop = record[key];
+        const cloned =
+          prop !== null && typeof prop === 'object' ? cloneSafeReplyData(prop, nextDepth) : prop;
+        if (key === '__proto__') {
+          Object.defineProperty(out, key, {
+            value: cloned,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        } else {
+          out[key] = cloned;
+        }
+      }
+    }
+    return out;
+  }
+  if (value instanceof Date) {
+    return new Date(value.getTime());
+  }
+  return structuredClone(value);
+}
 
 export const TEST_INTENT_HEADER = 'x-plumbus-intent';
 export const TEST_MODE_HEADER = 'x-plumbus-test-mode';
@@ -88,6 +162,39 @@ export async function runSafeReply(
     throw new FixtureReadError(err);
   }
 
+  const schemaCache = safeReplyCache.get(cap.output);
+  let fileStat: BigIntStats;
+  try {
+    fileStat = statSync(resolvedPath, { bigint: true });
+  } catch (err) {
+    schemaCache?.delete(resolvedPath);
+    throw new FixtureReadError(err);
+  }
+
+  const cached = schemaCache?.get(resolvedPath);
+  if (
+    cached &&
+    fileStat.isFile() &&
+    cached.mtimeNs === fileStat.mtimeNs &&
+    cached.ctimeNs === fileStat.ctimeNs &&
+    cached.size === fileStat.size &&
+    cached.ino === fileStat.ino &&
+    cached.dev === fileStat.dev &&
+    !isStatRacy(fileStat.mtimeNs)
+  ) {
+    if (schemaCache && schemaCache.size > 1) {
+      schemaCache.delete(resolvedPath);
+      schemaCache.set(resolvedPath, cached);
+    }
+    return {
+      data: cloneSafeReplyData(cached.data),
+      source: 'fixture',
+      scenario: 'safe-reply',
+    };
+  }
+
+  schemaCache?.delete(resolvedPath);
+
   let raw: string;
   try {
     raw = await readFile(resolvedPath, 'utf8');
@@ -105,6 +212,34 @@ export async function runSafeReply(
   const parsed = cap.output.safeParse(data);
   if (!parsed.success) {
     throw new FixtureSchemaMismatchError();
+  }
+
+  if (fileStat.isFile()) {
+    try {
+      const cachedCopy = cloneSafeReplyData(parsed.data);
+      let targetCache = safeReplyCache.get(cap.output);
+      if (!targetCache) {
+        targetCache = new Map();
+        safeReplyCache.set(cap.output, targetCache);
+      } else if (targetCache.has(resolvedPath)) {
+        targetCache.delete(resolvedPath);
+      } else if (targetCache.size >= MAX_CACHED_FIXTURES_PER_SCHEMA) {
+        const oldestKey = targetCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          targetCache.delete(oldestKey);
+        }
+      }
+      targetCache.set(resolvedPath, {
+        mtimeNs: fileStat.mtimeNs,
+        ctimeNs: fileStat.ctimeNs,
+        size: fileStat.size,
+        ino: fileStat.ino,
+        dev: fileStat.dev,
+        data: cachedCopy,
+      });
+    } catch {
+      // Uncloneable Zod transform output: return uncached result with identical semantics.
+    }
   }
 
   return {
