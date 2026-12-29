@@ -25,16 +25,25 @@ export const scheduleSchema = z
 export function scheduleEnd(schedule: FlowSchedule): Date | undefined {
   return schedule.until === undefined ? undefined : new Date(schedule.until);
 }
+const validTimezones = new Set<string>();
+const MAX_CACHED_TIMEZONES = 1_000;
+
+function assertValidTimezone(timezone: string, from: Date): void {
+  if (validTimezones.has(timezone)) return;
+  try {
+    new Intl.DateTimeFormat('en', { timeZone: timezone }).format(from);
+  } catch {
+    throw new DataValidationError('Invalid schedule timezone', { timezone });
+  }
+  if (validTimezones.size < MAX_CACHED_TIMEZONES) {
+    validTimezones.add(timezone);
+  }
+}
+
 export function computeNextRun(cron: string, from: Date, timezone?: string): Date {
   if (!Number.isFinite(from.getTime()))
     throw new DataValidationError('Invalid schedule reference date');
-  if (timezone) {
-    try {
-      new Intl.DateTimeFormat('en', { timeZone: timezone }).format(from);
-    } catch {
-      throw new DataValidationError('Invalid schedule timezone', { timezone });
-    }
-  }
+  if (timezone) assertValidTimezone(timezone, from);
   const interval = /^every:(\d+)([mhd])$/.exec(cron);
   if (interval) {
     const value = Number(interval[1]);
