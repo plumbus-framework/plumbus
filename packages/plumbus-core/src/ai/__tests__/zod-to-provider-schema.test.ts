@@ -2263,8 +2263,136 @@ describe('zodToProviderJsonSchema', () => {
                 ).schema,
               );
             }
+
+            // #5: Frozen parent shape containing mutated union/tuple does not throw Proxy TypeError (Astra R21 #1 & Opus R21 #1)
+            for (const phase of ['cold', 'warm'] as const) {
+              let triggerFrozenParent = phase === 'cold';
+              const fpMembers: z.ZodTypeAny[] = [z.string().min(1), z.number()];
+              const stableFp = z.string();
+              const fpCol = makeCol(fpMembers);
+              const frozenParent = z.object(
+                Object.freeze({
+                  u: fpCol,
+                  l: z.late.object(() => {
+                    if (triggerFrozenParent) fpMembers[0] = z.boolean();
+                    return { k: stableFp };
+                  }),
+                }),
+              );
+              if (phase === 'warm') {
+                zodToProviderJsonSchema(frozenParent, { keepConstraints });
+                triggerFrozenParent = true;
+              }
+              const resFp = zodToProviderJsonSchema(frozenParent, { keepConstraints });
+              expect(resFp.schema).toEqual(
+                zodToProviderJsonSchema(
+                  z.object({
+                    u: makeCol([z.string().min(1), z.number()]),
+                    l: z.object({ k: z.string() }),
+                  }),
+                  { keepConstraints },
+                ).schema,
+              );
+            }
+
+            // #6: Nested mutated union/tuple inside union, pipeline, and intersection keeps field required
+            //     and never invokes throwing replacement accessor (Astra R21 #2 & Opus R21 #2)
+            for (const wrapKind of ['union', 'pipeline', 'intersection'] as const) {
+              for (const mutKind of ['optional', 'accessor'] as const) {
+                let accCalls = 0;
+                const nestedM: z.ZodTypeAny[] = [z.string().min(1), z.number()];
+                const innerCol = makeCol(nestedM);
+                const wrappedField =
+                  wrapKind === 'union'
+                    ? z.union([innerCol, z.boolean()])
+                    : wrapKind === 'pipeline'
+                      ? innerCol.pipe(z.any())
+                      : z.intersection(innerCol, z.any());
+                const sNested = z.object({
+                  o: wrappedField,
+                  mut: z.late.object(() => {
+                    if (mutKind === 'optional') {
+                      nestedM[0] = z.string().optional();
+                    } else {
+                      Object.defineProperty(nestedM, 0, {
+                        configurable: true,
+                        enumerable: true,
+                        get() {
+                          accCalls += 1;
+                          throw new Error('nested visited accessor must not run');
+                        },
+                      });
+                    }
+                    return { ok: z.string() };
+                  }),
+                });
+                const resNested = zodToProviderJsonSchema(sNested, { keepConstraints });
+                expect(accCalls).toBe(0);
+                expect((resNested.schema.required as string[]) ?? []).toContain('o');
+              }
+            }
+
+            // #7: Reused union/tuple before and after mutating sibling observes live mutation on 2nd occurrence (Astra R21 #4)
+            for (const phase of ['cold', 'warm'] as const) {
+              let triggerReuse = phase === 'cold';
+              const reuseM: z.ZodTypeAny[] = [z.string().min(1), z.number()];
+              const reuseCol = makeCol(reuseM);
+              const stableR = z.string();
+              const sReuse = z.object({
+                first: reuseCol,
+                mut: z.late.object(() => {
+                  if (triggerReuse) reuseM[0] = z.boolean();
+                  return { ok: stableR };
+                }),
+                second: reuseCol,
+              });
+              if (phase === 'warm') {
+                zodToProviderJsonSchema(sReuse, { keepConstraints });
+                triggerReuse = true;
+              }
+              const resReuse = zodToProviderJsonSchema(sReuse, { keepConstraints });
+              expect(resReuse.schema).toEqual(
+                zodToProviderJsonSchema(
+                  z.object({
+                    first: makeCol([z.string().min(1), z.number()]),
+                    mut: z.object({ ok: z.string() }),
+                    second: makeCol([z.boolean(), z.number()]),
+                  }),
+                  { keepConstraints },
+                ).schema,
+              );
+            }
           }
         }
+      }
+
+      // 18g. Initially empty tuple does not leak later sibling `.push()` into current conversion (Astra R21 #3)
+      for (const phase of ['cold', 'warm'] as const) {
+        let doPushEmpty = phase === 'cold';
+        const emptyTuple = z.tuple([]);
+        const emptyItems = emptyTuple._def.items as z.ZodTypeAny[];
+        const stableE = z.string();
+        const sEmpty = z.object({
+          t: emptyTuple,
+          later: z.late.object(() => {
+            if (doPushEmpty) emptyItems.push(z.boolean());
+            return { ok: stableE };
+          }),
+        });
+        if (phase === 'warm') {
+          zodToProviderJsonSchema(sEmpty, { keepConstraints });
+          doPushEmpty = true;
+        }
+        const resEmpty = zodToProviderJsonSchema(sEmpty, { keepConstraints });
+        expect(resEmpty.schema).toEqual(
+          zodToProviderJsonSchema(
+            z.object({
+              t: z.tuple([]),
+              later: z.object({ ok: z.string() }),
+            }),
+            { keepConstraints },
+          ).schema,
+        );
       }
     }
   });
