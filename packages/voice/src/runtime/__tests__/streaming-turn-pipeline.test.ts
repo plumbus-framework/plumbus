@@ -133,7 +133,69 @@ describe('streaming turn pipeline', () => {
     expect(spoken).not.toContain('[END_SESSION]');
   });
 
-  it('prefetches sentence N+1 with concurrency bounded to 2 while preserving strict playback order', async () => {
+  it('keeps synthesis strictly serial when provider omits maxConcurrentSynthesis', async () => {
+    const voice = defineVoice({
+      name: 'serialDefaultVoice',
+      access: {},
+      transport: { provider: 'websocket' },
+      stt: { provider: 'mock-stt' },
+      tts: { provider: 'mock-tts' },
+      brain: {
+        async run() {
+          return { text: 'unused' };
+        },
+      },
+    });
+
+    let active = 0;
+    let maxActive = 0;
+    const published: number[] = [];
+    let callIndex = 0;
+
+    const ttsProvider = createMockTTSProvider({
+      async *synthesizeStream(_text: string) {
+        const idx = ++callIndex;
+        active += 1;
+        if (active > maxActive) maxActive = active;
+        try {
+          await new Promise((r) => setTimeout(r, 15));
+          yield Uint8Array.from([idx]);
+        } finally {
+          active -= 1;
+        }
+      },
+    });
+
+    await runStreamingTurnPipeline({
+      ctx: createTestContext(),
+      voice,
+      sessionId: 'session-serial-default',
+      transcriptText: 'tell me three things',
+      ttsProvider,
+      transportProvider: createMockTransportProvider({
+        publishAudio: async (chunk) => {
+          published.push(chunk[0] ?? 0);
+        },
+      }),
+      mappedTone: { tone: undefined, providerParams: {} },
+      runBrain: async (onDelta) => {
+        const sentences = [
+          'Sentence number one is long enough to emit immediately. ',
+          'Sentence number two is long enough to emit immediately. ',
+          'Sentence number three is long enough to emit immediately.',
+        ];
+        for (const s of sentences) {
+          await onDelta(s);
+        }
+        return sentences.join('');
+      },
+    });
+
+    expect(maxActive).toBe(1);
+    expect(published).toEqual([1, 2, 3]);
+  });
+
+  it('prefetches sentence N+1 with concurrency bounded to 2 when provider opts in via maxConcurrentSynthesis', async () => {
     const voice = defineVoice({
       name: 'prefetchVoice',
       access: {},
@@ -153,6 +215,7 @@ describe('streaming turn pipeline', () => {
     let callIndex = 0;
 
     const ttsProvider = createMockTTSProvider({
+      maxConcurrentSynthesis: 2,
       async *synthesizeStream(_text: string) {
         const idx = ++callIndex;
         active += 1;
@@ -219,6 +282,7 @@ describe('streaming turn pipeline', () => {
     let callIndex = 0;
 
     const ttsProvider = createMockTTSProvider({
+      maxConcurrentSynthesis: 2,
       async *synthesizeStream(_text: string, _params: unknown, signal?: AbortSignal) {
         const idx = ++callIndex;
         if (signal) signals.push(signal);
@@ -293,6 +357,7 @@ describe('streaming turn pipeline', () => {
     let callIndex = 0;
 
     const ttsProvider = createMockTTSProvider({
+      maxConcurrentSynthesis: 2,
       async *synthesizeStream(_text: string, _params: unknown, signal?: AbortSignal) {
         const idx = ++callIndex;
         if (signal) signals.push(signal);
@@ -335,5 +400,365 @@ describe('streaming turn pipeline', () => {
 
     expect(signals).toHaveLength(2);
     expect(signals[1]?.aborted).toBe(true);
+  });
+
+  it('rejects the turn when preprocessForTts throws instead of silently succeeding', async () => {
+    const voice = defineVoice({
+      name: 'preprocessFailVoice',
+      access: {},
+      transport: { provider: 'websocket' },
+      stt: { provider: 'mock-stt' },
+      tts: { provider: 'mock-tts' },
+      brain: {
+        async run() {
+          return { text: 'unused' };
+        },
+      },
+    });
+
+    const published: Uint8Array[] = [];
+    await expect(
+      runStreamingTurnPipeline({
+        ctx: createTestContext(),
+        voice,
+        sessionId: 'session-preprocess-fail',
+        transcriptText: 'hi',
+        ttsProvider: createMockTTSProvider({
+          maxConcurrentSynthesis: 2,
+          async *synthesizeStream() {
+            yield Uint8Array.from([1, 2]);
+          },
+        }),
+        transportProvider: createMockTransportProvider({
+          publishAudio: async (chunk) => {
+            published.push(chunk);
+          },
+        }),
+        mappedTone: { tone: undefined, providerParams: {} },
+        preprocessForTts: async () => {
+          throw new Error('preprocess kaboom');
+        },
+        runBrain: async (onDelta) => {
+          await onDelta('First sentence is long enough to trigger preprocessing. ');
+          return 'First sentence is long enough to trigger preprocessing.';
+        },
+      }),
+    ).rejects.toThrow('preprocess kaboom');
+
+    expect(published).toHaveLength(0);
+  });
+
+  it('publishes zero audio chunks after brain rejection and aborts in-flight synthesis', async () => {
+    const voice = defineVoice({
+      name: 'brainFailVoice',
+      access: {},
+      transport: { provider: 'websocket' },
+      stt: { provider: 'mock-stt' },
+      tts: { provider: 'mock-tts' },
+      brain: {
+        async run() {
+          return { text: 'unused' };
+        },
+      },
+    });
+
+    const publishedAfterFailure: number[] = [];
+    let brainFailed = false;
+    let synthAborted = false;
+
+    const ttsProvider = createMockTTSProvider({
+      maxConcurrentSynthesis: 2,
+      async *synthesizeStream(_text: string, _params: unknown, signal?: AbortSignal) {
+        // Delay slightly so the brain rejects while synthesis is in flight.
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 60);
+          timer.unref?.();
+          signal?.addEventListener(
+            'abort',
+            () => {
+              synthAborted = true;
+              clearTimeout(timer);
+              resolve();
+            },
+            { once: true },
+          );
+        });
+        if (!signal?.aborted) {
+          yield Uint8Array.from([99]);
+        }
+      },
+    });
+
+    await expect(
+      runStreamingTurnPipeline({
+        ctx: createTestContext(),
+        voice,
+        sessionId: 'session-brain-fail',
+        transcriptText: 'fail brain',
+        ttsProvider,
+        transportProvider: createMockTransportProvider({
+          publishAudio: async (chunk) => {
+            if (brainFailed) {
+              publishedAfterFailure.push(chunk[0] ?? 0);
+            }
+          },
+        }),
+        mappedTone: { tone: undefined, providerParams: {} },
+        runBrain: async (onDelta) => {
+          await onDelta('First sentence queued right before the brain explodes. ');
+          await new Promise((r) => setTimeout(r, 15));
+          brainFailed = true;
+          throw new Error('brain exploded');
+        },
+      }),
+    ).rejects.toThrow('brain exploded');
+
+    // Wait briefly to guarantee no straggling background publish fires after rejection.
+    await new Promise((r) => setTimeout(r, 80));
+    expect(synthAborted).toBe(true);
+    expect(publishedAfterFailure).toEqual([]);
+  });
+
+  it('rejects immediately on TTS failure without waiting for a slow 3s brain', async () => {
+    const voice = defineVoice({
+      name: 'fastFailSlowBrainVoice',
+      access: {},
+      transport: { provider: 'websocket' },
+      stt: { provider: 'mock-stt' },
+      tts: { provider: 'mock-tts' },
+      brain: {
+        async run() {
+          return { text: 'unused' };
+        },
+      },
+    });
+
+    let slowBrainTimer: ReturnType<typeof setTimeout> | undefined;
+    const start = Date.now();
+    try {
+      await expect(
+        runStreamingTurnPipeline({
+          ctx: createTestContext(),
+          voice,
+          sessionId: 'session-tts-fail-slow-brain',
+          transcriptText: 'fail fast',
+          ttsProvider: createMockTTSProvider({
+            maxConcurrentSynthesis: 2,
+            synthesizeStream() {
+              return {
+                [Symbol.asyncIterator]() {
+                  return {
+                    async next() {
+                      throw new Error('immediate tts error');
+                    },
+                  };
+                },
+              };
+            },
+          }),
+          transportProvider: createMockTransportProvider(),
+          mappedTone: { tone: undefined, providerParams: {} },
+          runBrain: async (onDelta) => {
+            await onDelta('First sentence triggers TTS immediately while brain keeps thinking. ');
+            await new Promise<void>((resolve) => {
+              slowBrainTimer = setTimeout(resolve, 3_000);
+              slowBrainTimer.unref?.();
+            });
+            return 'done';
+          },
+        }),
+      ).rejects.toThrow('immediate tts error');
+    } finally {
+      if (slowBrainTimer) clearTimeout(slowBrainTimer);
+    }
+
+    const elapsedMs = Date.now() - start;
+    expect(elapsedMs).toBeLessThan(100);
+  });
+
+  it('tears down immediately on barge-in without waiting for a slow preprocessForTts', async () => {
+    const voice = defineVoice({
+      name: 'bargeSlowPreprocessVoice',
+      access: {},
+      transport: { provider: 'websocket' },
+      stt: { provider: 'mock-stt' },
+      tts: { provider: 'mock-tts' },
+      brain: {
+        async run() {
+          return { text: 'unused' };
+        },
+      },
+    });
+
+    const abortController = new AbortController();
+    let slowPreprocessTimer: ReturnType<typeof setTimeout> | undefined;
+    let preprocessCalls = 0;
+
+    const start = Date.now();
+    try {
+      await runStreamingTurnPipeline({
+        ctx: createTestContext(),
+        voice,
+        sessionId: 'session-barge-slow-preprocess',
+        transcriptText: 'interrupt preprocessor',
+        ttsProvider: createMockTTSProvider({
+          maxConcurrentSynthesis: 2,
+          async *synthesizeStream() {
+            yield Uint8Array.from([7]);
+          },
+        }),
+        transportProvider: createMockTransportProvider({
+          publishAudio: async () => {
+            // Give prefetcher a tick to enter slow preprocessForTts for sentence 2, then barge in.
+            await new Promise((r) => setTimeout(r, 10));
+            abortController.abort();
+          },
+        }),
+        mappedTone: { tone: undefined, providerParams: {} },
+        abortSignal: abortController.signal,
+        preprocessForTts: async (text) => {
+          preprocessCalls += 1;
+          if (preprocessCalls === 1) return text;
+          // Simulate a stalled 3s preprocessor that eventually rejects after abort.
+          return await new Promise<string>((_resolve, reject) => {
+            slowPreprocessTimer = setTimeout(
+              () => reject(new Error('late preprocess error')),
+              3_000,
+            );
+            slowPreprocessTimer.unref?.();
+          });
+        },
+        runBrain: async (onDelta) => {
+          await onDelta('First sentence finishes preprocessing immediately and plays. ');
+          await onDelta('Second sentence gets stuck inside a slow preprocessor.');
+          return 'First. Second.';
+        },
+      });
+    } finally {
+      if (slowPreprocessTimer) clearTimeout(slowPreprocessTimer);
+    }
+
+    const elapsedMs = Date.now() - start;
+    expect(preprocessCalls).toBe(2);
+    expect(elapsedMs).toBeLessThan(100);
+  });
+
+  it('snapshots queued audio chunks so a provider reusing a mutable buffer cannot corrupt playback', async () => {
+    const voice = defineVoice({
+      name: 'mutableBufferVoice',
+      access: {},
+      transport: { provider: 'websocket' },
+      stt: { provider: 'mock-stt' },
+      tts: { provider: 'mock-tts' },
+      brain: {
+        async run() {
+          return { text: 'unused' };
+        },
+      },
+    });
+
+    const published: number[] = [];
+    const ttsProvider = createMockTTSProvider({
+      async *synthesizeStream() {
+        const shared = new Uint8Array(1);
+        shared[0] = 1;
+        yield shared;
+        // Immediately mutate the reused buffer before the consumer drains chunk 1.
+        shared[0] = 2;
+        yield shared;
+      },
+    });
+
+    await runStreamingTurnPipeline({
+      ctx: createTestContext(),
+      voice,
+      sessionId: 'session-mutable-buffer',
+      transcriptText: 'buffer aliasing',
+      ttsProvider,
+      transportProvider: createMockTransportProvider({
+        publishAudio: async (chunk) => {
+          // Delay consumer so producer yields both chunks before chunk 1 is read.
+          await new Promise((r) => setTimeout(r, 10));
+          published.push(chunk[0] ?? 0);
+        },
+      }),
+      mappedTone: { tone: undefined, providerParams: {} },
+      runBrain: async (onDelta) => {
+        await onDelta('One complete sentence for mutable buffer testing.');
+        return 'One complete sentence for mutable buffer testing.';
+      },
+    });
+
+    expect(published).toEqual([1, 2]);
+  });
+
+  it('applies byte-based backpressure to pause the TTS producer when the consumer is blocked', async () => {
+    const voice = defineVoice({
+      name: 'backpressureVoice',
+      access: {},
+      transport: { provider: 'websocket' },
+      stt: { provider: 'mock-stt' },
+      tts: { provider: 'mock-tts' },
+      brain: {
+        async run() {
+          return { text: 'unused' };
+        },
+      },
+    });
+
+    const chunkBytes = 64 * 1024; // 64 KiB -> 4 chunks hit the 256 KiB ceiling
+    const totalChunks = 8;
+    let produced = 0;
+    let consumed = 0;
+    let releaseFirstPublish!: () => void;
+    const firstPublishBlocked = new Promise<void>((resolve) => {
+      releaseFirstPublish = resolve;
+    });
+    let firstChunkEntered!: () => void;
+    const consumerEntered = new Promise<void>((resolve) => {
+      firstChunkEntered = resolve;
+    });
+
+    const ttsProvider = createMockTTSProvider({
+      async *synthesizeStream() {
+        for (let i = 0; i < totalChunks; i += 1) {
+          produced += 1;
+          yield new Uint8Array(chunkBytes).fill(i + 1);
+        }
+      },
+    });
+
+    const pipelinePromise = runStreamingTurnPipeline({
+      ctx: createTestContext(),
+      voice,
+      sessionId: 'session-backpressure',
+      transcriptText: 'backpressure',
+      ttsProvider,
+      transportProvider: createMockTransportProvider({
+        publishAudio: async () => {
+          consumed += 1;
+          if (consumed === 1) {
+            firstChunkEntered();
+            await firstPublishBlocked;
+          }
+        },
+      }),
+      mappedTone: { tone: undefined, providerParams: {} },
+      runBrain: async (onDelta) => {
+        await onDelta('One complete sentence that streams many large audio chunks.');
+        return 'One complete sentence that streams many large audio chunks.';
+      },
+    });
+
+    await consumerEntered;
+    // Allow producer microtasks to fill the queue up to the backpressure ceiling.
+    await new Promise((r) => setTimeout(r, 25));
+    // Chunk 1 was shifted by consumer, chunks 2..5 fill 256 KiB, chunk 6 blocks before push.
+    expect(produced).toBeLessThan(totalChunks);
+
+    releaseFirstPublish();
+    await pipelinePromise;
+    expect(produced).toBe(totalChunks);
+    expect(consumed).toBe(totalChunks);
   });
 });

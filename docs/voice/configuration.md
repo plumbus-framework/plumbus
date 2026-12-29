@@ -59,7 +59,7 @@ const providers = {
 | `openai-realtime` | `@plumbus/voice-openai` | `apiKey` | STT-only Realtime transcription via SDK (`OpenAIRealtimeWS`); connection model defaults to `gpt-realtime` (`stt.options.realtimeConnectionModel`); transcription model is `stt.model`; not full speech-to-speech |
 | `deepdub` | `@plumbus/voice-deepdub` | `apiKey` | streaming/server TTS |
 | `openai` | `@plumbus/voice-openai` | `apiKey` | official `openai` SDK TTS; same `baseUrl` override for compatible speech endpoints |
-| `minimax` | `@plumbus/voice-minimax` | `apiKey` | server TTS, richer tone mapping; optional `options.groupId` / `MINIMAX_GROUP_ID`; optional TTS options `textNormalization`, `forceCbr`, `voiceModify` |
+| `minimax` | `@plumbus/voice-minimax` | `apiKey` | server TTS, richer tone mapping; optional `options.groupId` / `MINIMAX_GROUP_ID`, `options.idleTimeoutMs` (default `90000`, `0` disables WS pooling), `options.connectTimeoutMs` (default `15000`), `options.responseTimeoutMs` (default `30000`); optional TTS options `streamingMode` (`'http'` \| `'websocket'`), `textNormalization`, `forceCbr`, `voiceModify` |
 | `elevenlabs` | `@plumbus/voice-elevenlabs` | `apiKey` | flash vs v3 via official SDK |
 | `web-speech` | built-in | none | client STT |
 | `browser-tts` | built-in | none | client TTS |
@@ -192,6 +192,12 @@ See [voice definition](./defining-voices.md), [security](./security.md), and [co
 ## Complete-reply delivery
 
 `tts.responseMode: 'reply'` runs the brain once, forwards its visible text deltas, then calls `resolveTone` with `assistantText` and the original `brainResult`. It synthesizes the complete reply in one request after `preprocessForTts`; no sentence rewriting or extra model call is performed. Omitted or `'sentence'` retains the existing streaming sentence pipeline. Complete replies give a provider more prosodic context but delay first audio until the brain finishes. Provider text limits still apply. Aborting before synthesis prevents speech. With `interruptions.whileWriting: 'restart'`, speech during that window aborts the reply and the next turn carries both answers; see [continuous sessions](./livekit-continuous-voice.md).
+
+## Lookahead TTS concurrency & MiniMax WebSocket pooling
+
+In streaming sentence mode (`tts.responseMode` omitted or `'sentence'`), the turn pipeline defaults to strictly serial synthesis (`maxConcurrentSynthesis = 1`) so stateful single-socket providers (such as Deepdub) are never driven concurrently. Providers proven concurrency-safe may opt in to bounded 1-sentence lookahead prefetching by declaring `maxConcurrentSynthesis: 2` on `TTSProvider` / `TTSProviderCapabilities` (audio playback always stays strictly ordered, with 256 KiB per-stream backpressure). Keep in mind that lookahead concurrency counts against vendor concurrent-request quotas and may bill a prefetched sentence if the user barges in before it plays.
+
+`@plumbus/voice-minimax` enables `maxConcurrentSynthesis: 2` when `tts.options.streamingMode: 'websocket'` is configured (HTTP mode stays serial at `1`). In WebSocket mode, MiniMax reuses up to two persistent connections per provider instance across matching voice/tone parameters, closes idle sockets after `providers.minimax.options.idleTimeoutMs` (default `90_000` ms, safely under MiniMax's 120 s remote close; set `0` to disable pooling), and enforces connection (`connectTimeoutMs`, default `15_000` ms) and per-frame inactivity (`responseTimeoutMs`, default `30_000` ms) deadlines. Runtime turns and sessions call `ttsProvider.flush()` automatically on teardown; direct programmatic callers using `createTTSProvider()` should call `await tts.flush?.()` in a `finally` block to send `task_finish` and close pooled sockets.
 
 `VoiceBrainRunArgs.transcriptConfidence` carries the STT confidence when available. It is a signal for an application's contextual decision, not an automatic classification.
 

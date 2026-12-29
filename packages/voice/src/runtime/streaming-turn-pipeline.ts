@@ -26,17 +26,26 @@ export interface StreamingTurnPipelineArgs {
 }
 
 /**
- * Maximum number of sentences synthesized concurrently (current sentence being
- * published plus one lookahead sentence prefetching in the background). Audio
- * playback remains strictly ordered.
+ * Upper bound on concurrent sentences synthesized when a provider explicitly
+ * opts in via `maxConcurrentSynthesis` (current sentence being published plus
+ * one lookahead sentence prefetching in the background). Audio playback always
+ * remains strictly ordered.
  */
 const MAX_TTS_PREFETCH_CONCURRENCY = 2;
 
+/**
+ * Byte-based backpressure ceiling per prefetched audio stream so a fast
+ * producer cannot buffer unbounded audio while the consumer is blocked.
+ */
+const MAX_PREFETCH_BUFFER_BYTES = 256 * 1024;
+
 interface PrefetchedAudioStream {
   readonly chunks: Uint8Array[];
+  bufferedBytes: number;
   done: boolean;
   error?: unknown;
   notify?: () => void;
+  notifySpace?: () => void;
   readonly abort: () => void;
   readonly donePromise: Promise<void>;
 }
@@ -45,9 +54,55 @@ type QueuedTtsWorkItem =
   | { kind: 'client'; text: string }
   | { kind: 'server'; stream: PrefetchedAudioStream };
 
+function resolveMaxConcurrentSynthesis(ttsProvider: TTSProvider): number {
+  const configured =
+    ttsProvider.maxConcurrentSynthesis ?? ttsProvider.capabilities.maxConcurrentSynthesis;
+  if (typeof configured !== 'number' || !Number.isFinite(configured) || configured < 1) {
+    return 1;
+  }
+  return Math.min(MAX_TTS_PREFETCH_CONCURRENCY, Math.floor(configured));
+}
+
+async function raceWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+): Promise<{ aborted: true } | { aborted: false; value: T }> {
+  if (signal.aborted) {
+    // Swallow any late rejection from an abandoned async operation.
+    void promise.catch(() => {});
+    return { aborted: true };
+  }
+  return await new Promise<{ aborted: true } | { aborted: false; value: T }>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      // Swallow any late rejection after abort so Node never sees an unhandled rejection.
+      void promise.catch(() => {});
+      resolve({ aborted: true });
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        resolve({ aborted: false, value });
+      },
+      (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 export async function runStreamingTurnPipeline(
   args: StreamingTurnPipelineArgs,
 ): Promise<{ responseText: string }> {
+  const maxConcurrency = resolveMaxConcurrentSynthesis(args.ttsProvider);
   const chunker = createSentenceChunker();
   const utteranceQueue: string[] = [];
   const utteranceWaiters: Array<() => void> = [];
@@ -93,6 +148,7 @@ export async function runStreamingTurnPipeline(
         utteranceWaiters.push(resolve);
       });
     }
+    if (pipelineAbort.signal.aborted) return undefined;
     return utteranceQueue.shift();
   };
 
@@ -110,14 +166,21 @@ export async function runStreamingTurnPipeline(
       pipelineAbort.signal.addEventListener('abort', onPipelineAbort, { once: true });
     }
 
-    const wake = () => {
+    const wakeConsumer = () => {
       const notify = entry.notify;
       entry.notify = undefined;
       notify?.();
     };
 
+    const wakeProducer = () => {
+      const notifySpace = entry.notifySpace;
+      entry.notifySpace = undefined;
+      notifySpace?.();
+    };
+
     const entry: PrefetchedAudioStream = {
       chunks: [],
+      bufferedBytes: 0,
       done: false,
       abort: () => {
         if (!sentenceAbort.signal.aborted) {
@@ -125,9 +188,32 @@ export async function runStreamingTurnPipeline(
         }
         entry.done = true;
         entry.chunks.length = 0;
-        wake();
+        entry.bufferedBytes = 0;
+        wakeConsumer();
+        wakeProducer();
       },
       donePromise: Promise.resolve(),
+    };
+
+    const waitForBufferSpace = async (signal: AbortSignal): Promise<void> => {
+      while (
+        entry.chunks.length > 0 &&
+        entry.bufferedBytes >= MAX_PREFETCH_BUFFER_BYTES &&
+        !signal.aborted
+      ) {
+        await new Promise<void>((resolve) => {
+          const finish = () => {
+            signal.removeEventListener('abort', onAbort);
+            if (entry.notifySpace === finish) {
+              entry.notifySpace = undefined;
+            }
+            resolve();
+          };
+          const onAbort = () => finish();
+          entry.notifySpace = finish;
+          signal.addEventListener('abort', onAbort, { once: true });
+        });
+      }
     };
 
     const pump = (async () => {
@@ -139,8 +225,14 @@ export async function runStreamingTurnPipeline(
           sentenceAbort.signal,
         )) {
           if (sentenceAbort.signal.aborted) return;
-          entry.chunks.push(audioChunk);
-          wake();
+          // Copy before buffering so providers reusing a mutable output buffer
+          // cannot overwrite previously queued audio bytes.
+          const snapshot = new Uint8Array(audioChunk);
+          await waitForBufferSpace(sentenceAbort.signal);
+          if (sentenceAbort.signal.aborted) return;
+          entry.chunks.push(snapshot);
+          entry.bufferedBytes += snapshot.byteLength;
+          wakeConsumer();
         }
       } catch (error: unknown) {
         if (!sentenceAbort.signal.aborted) {
@@ -149,7 +241,8 @@ export async function runStreamingTurnPipeline(
       } finally {
         pipelineAbort.signal.removeEventListener('abort', onPipelineAbort);
         entry.done = true;
-        wake();
+        wakeConsumer();
+        wakeProducer();
       }
     })();
     void pump.catch(() => {});
@@ -176,7 +269,9 @@ export async function runStreamingTurnPipeline(
     })
     .then(async (responseText) => {
       await pendingDeltas;
-      enqueueUtterances(chunker.flush());
+      if (!pipelineAbort.signal.aborted) {
+        enqueueUtterances(chunker.flush());
+      }
       brainDone = true;
       wakeAllUtteranceWaiters();
       return responseText;
@@ -184,9 +279,14 @@ export async function runStreamingTurnPipeline(
     .catch((error: unknown) => {
       brainError = error instanceof Error ? error : new Error('Voice brain failed');
       brainDone = true;
+      if (!pipelineAbort.signal.aborted) {
+        pipelineAbort.abort(brainError);
+      }
       wakeAllUtteranceWaiters();
       throw brainError;
     });
+  // Observe brain rejections defensively in case TTS fails first while brain is still running.
+  void brainPromise.catch(() => {});
 
   const ttsPromise = (async () => {
     const inFlight: QueuedTtsWorkItem[] = [];
@@ -215,6 +315,7 @@ export async function runStreamingTurnPipeline(
         }
       }
       inFlight.length = 0;
+      wakeAllUtteranceWaiters();
       wakePublisher();
       wakePrefetcher();
     };
@@ -227,7 +328,7 @@ export async function runStreamingTurnPipeline(
     const prefetcher = (async () => {
       try {
         while (!pipelineAbort.signal.aborted) {
-          while (inFlight.length >= MAX_TTS_PREFETCH_CONCURRENCY && !pipelineAbort.signal.aborted) {
+          while (inFlight.length >= maxConcurrency && !pipelineAbort.signal.aborted) {
             await new Promise<void>((resolve) => {
               notifyPrefetcher = resolve;
             });
@@ -240,9 +341,15 @@ export async function runStreamingTurnPipeline(
           const cleanedUtterance = stripVoiceAssistantMarkers(utterance);
           if (!cleanedUtterance) continue;
 
-          const preprocessed = args.preprocessForTts
-            ? await args.preprocessForTts(cleanedUtterance)
-            : cleanedUtterance;
+          let preprocessed = cleanedUtterance;
+          if (args.preprocessForTts) {
+            const raced = await raceWithAbort(
+              args.preprocessForTts(cleanedUtterance),
+              pipelineAbort.signal,
+            );
+            if (raced.aborted) break;
+            preprocessed = raced.value;
+          }
           if (pipelineAbort.signal.aborted) break;
 
           const ttsText = applyDeliveryToneToText(
@@ -264,7 +371,9 @@ export async function runStreamingTurnPipeline(
           wakePublisher();
         }
       } catch (error: unknown) {
-        prefetchError = error;
+        if (!pipelineAbort.signal.aborted) {
+          prefetchError = error;
+        }
         cancelAllInFlight();
       } finally {
         prefetchDone = true;
@@ -279,7 +388,7 @@ export async function runStreamingTurnPipeline(
             notifyPublisher = resolve;
           });
         }
-        if (pipelineAbort.signal.aborted) return;
+        if (pipelineAbort.signal.aborted) break;
 
         const item = inFlight[0];
         if (!item) {
@@ -289,7 +398,7 @@ export async function runStreamingTurnPipeline(
 
         if (item.kind === 'client') {
           await args.onEvent?.({ type: 'tts.speak', text: item.text });
-          if (pipelineAbort.signal.aborted) return;
+          if (pipelineAbort.signal.aborted) break;
           if (!playingEmitted) {
             await args.onEvent?.(createAgentStateEvent('Playing'));
             playingEmitted = true;
@@ -306,18 +415,20 @@ export async function runStreamingTurnPipeline(
               stream.notify = resolve;
             });
           }
-          if (pipelineAbort.signal.aborted) return;
+          if (pipelineAbort.signal.aborted) break;
 
           if (stream.chunks.length > 0) {
             const audioChunk = stream.chunks.shift();
             if (audioChunk) {
+              stream.bufferedBytes = Math.max(0, stream.bufferedBytes - audioChunk.byteLength);
+              stream.notifySpace?.();
               if (!playingEmitted) {
                 await args.onEvent?.(createAgentStateEvent('Playing'));
                 playingEmitted = true;
-                if (pipelineAbort.signal.aborted) return;
+                if (pipelineAbort.signal.aborted) break;
               }
               await args.onAudioChunk?.(audioChunk);
-              if (pipelineAbort.signal.aborted) return;
+              if (pipelineAbort.signal.aborted) break;
               await args.transportProvider.publishAudio?.(audioChunk);
             }
             continue;
@@ -331,11 +442,13 @@ export async function runStreamingTurnPipeline(
           }
         }
 
-        if (pipelineAbort.signal.aborted) return;
+        if (pipelineAbort.signal.aborted) break;
         inFlight.shift();
         wakePrefetcher();
       }
-      if (prefetchError !== undefined && !pipelineAbort.signal.aborted) {
+      // Internal prefetch errors (e.g. preprocessForTts failure) abort pipelineAbort
+      // to stop in-flight work, but must still reject the turn unless cancelled externally.
+      if (prefetchError !== undefined && !args.abortSignal?.aborted) {
         throw prefetchError;
       }
     } finally {
@@ -355,6 +468,11 @@ export async function runStreamingTurnPipeline(
     const finalText = capturedDeltas.join('') || responseText;
     return { responseText: finalText };
   } finally {
+    if (!pipelineAbort.signal.aborted) {
+      pipelineAbort.abort();
+    }
+    wakeAllUtteranceWaiters();
+    await ttsPromise.catch(() => {});
     args.abortSignal?.removeEventListener('abort', onExternalAbort);
   }
 }

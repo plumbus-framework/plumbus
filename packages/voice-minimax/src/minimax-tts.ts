@@ -11,7 +11,9 @@ import {
   resolveTtsFetch,
   resolveTtsWebSocketFactory,
   socketMessageToString,
+  type TTSFetch,
   type TTSProvider,
+  type TTSProviderCapabilities,
   type TTSProviderRegistration,
   type TTSWebSocket,
   type VoiceProviderCredentials,
@@ -44,41 +46,83 @@ const VALIDATION_STATUS_CODES = new Set([
   1008, 1026, 1027, 1042, 1043, 1044, 2013, 2037, 2039, 2048, 20132,
 ]);
 
-/** Default idle timeout before a cached MiniMax WebSocket session is closed (matches Deepdub). */
-const DEFAULT_WS_IDLE_TIMEOUT_MS = 120_000;
+/**
+ * Default idle timeout before a cached MiniMax WebSocket session is closed.
+ * Set below MiniMax's 120 s server idle close to avoid racing a remote disconnect.
+ */
+const DEFAULT_WS_IDLE_TIMEOUT_MS = 90_000;
+/** Default deadline for WebSocket open + connected_success + task_started handshake. */
+const DEFAULT_WS_CONNECT_TIMEOUT_MS = 15_000;
+/** Default per-message inactivity deadline while awaiting synthesis frames. */
+const DEFAULT_WS_RESPONSE_TIMEOUT_MS = 30_000;
 /** Maximum idle WebSocket sessions retained per provider instance (matches concurrency-2 prefetch). */
 const MAX_IDLE_WS_SESSIONS = 2;
 
 class MiniMaxTTSProvider implements TTSProvider {
-  readonly capabilities = MINIMAX_TTS_DESCRIPTOR;
+  readonly capabilities: TTSProviderCapabilities;
+  readonly maxConcurrentSynthesis: number;
   #characters = 0;
   readonly #idleSessions: MiniMaxWsSession[] = [];
   readonly #activeRetires = new Set<() => void>();
+  readonly #apiKey: string;
+  readonly #baseUrl: string;
+  readonly #groupId: string | undefined;
+  readonly #streamingMode: MiniMaxStreamingMode;
   readonly #idleTimeoutMs: number;
+  readonly #connectTimeoutMs: number;
+  readonly #responseTimeoutMs: number;
+  readonly #injectedFetch: TTSFetch | undefined;
+  readonly #wsFactory: ReturnType<typeof resolveTtsWebSocketFactory>;
+  readonly #voiceSlice: VoiceTtsConfig;
 
-  constructor(
-    private readonly credentials: VoiceProviderCredentials,
-    private readonly voiceSlice: VoiceTtsConfig,
-  ) {
+  constructor(credentials: VoiceProviderCredentials, voiceSlice: VoiceTtsConfig) {
+    // Snapshot immutable provider config at construction so mutating caller objects
+    // cannot drift mid-session or mismatch pooled WebSocket auth state.
+    this.#apiKey = typeof credentials.apiKey === 'string' ? credentials.apiKey : '';
+    this.#baseUrl =
+      typeof credentials.baseUrl === 'string' && credentials.baseUrl.length > 0
+        ? credentials.baseUrl
+        : 'https://api.minimax.io';
+    this.#groupId = resolveGroupId(credentials);
     this.#idleTimeoutMs = resolveIdleTimeoutMs(credentials);
+    this.#connectTimeoutMs = resolvePositiveTimeoutMs(
+      credentials,
+      ['connectTimeoutMs', 'wsConnectTimeoutMs'],
+      DEFAULT_WS_CONNECT_TIMEOUT_MS,
+    );
+    this.#responseTimeoutMs = resolvePositiveTimeoutMs(
+      credentials,
+      ['responseTimeoutMs', 'wsResponseTimeoutMs'],
+      DEFAULT_WS_RESPONSE_TIMEOUT_MS,
+    );
+    const rawFetch = (credentials.options as { fetch?: TTSFetch } | undefined)?.fetch;
+    this.#injectedFetch = typeof rawFetch === 'function' ? rawFetch : undefined;
+    this.#wsFactory = resolveTtsWebSocketFactory(credentials);
+    this.#voiceSlice = snapshotVoiceSlice(voiceSlice);
+    this.#streamingMode = resolveStreamingMode(this.#voiceSlice.options);
+    this.maxConcurrentSynthesis = this.#streamingMode === 'websocket' ? 2 : 1;
+    this.capabilities =
+      this.#streamingMode === 'websocket'
+        ? { ...MINIMAX_TTS_DESCRIPTOR, maxConcurrentSynthesis: 2 }
+        : MINIMAX_TTS_DESCRIPTOR;
   }
 
   mapDeliveryTone(tone: DeliveryTone) {
-    const model = this.voiceSlice.model ?? MINIMAX_TTS_MODELS[0]?.id ?? 'speech-2.8-turbo';
+    const model = this.#voiceSlice.model ?? MINIMAX_TTS_MODELS[0]?.id ?? 'speech-2.8-turbo';
     return {
       model,
-      voiceId: this.voiceSlice.voiceId,
+      voiceId: this.#voiceSlice.voiceId,
       speed: mapPace(tone.pace),
       pitch: mapWarmth(tone.warmth),
       vol: mapEnergy(tone.energy),
       emotion: resolveMiniMaxEmotion(tone, model),
-      languageBoost: resolveLanguageBoost(this.voiceSlice),
+      languageBoost: resolveLanguageBoost(this.#voiceSlice),
     };
   }
 
   async *synthesizeStream(text: string, params: unknown, signal?: AbortSignal) {
     if (signal?.aborted) return;
-    assertMiniMaxAudioOptions(this.voiceSlice.options);
+    assertMiniMaxAudioOptions(this.#voiceSlice.options);
     const fallbackChars = text.length;
     let reportedChars = fallbackChars;
     this.#characters += fallbackChars;
@@ -87,8 +131,7 @@ class MiniMaxTTSProvider implements TTSProvider {
       reportedChars = usageChars;
     };
 
-    const mode = resolveStreamingMode(this.voiceSlice.options);
-    if (mode === 'websocket') {
+    if (this.#streamingMode === 'websocket') {
       yield* this.synthesizeStreamWebSocket(text, params, applyUsageCharacters, signal);
       return;
     }
@@ -101,20 +144,19 @@ class MiniMaxTTSProvider implements TTSProvider {
     applyUsageCharacters: (usageChars: number) => void,
     signal?: AbortSignal,
   ) {
-    const request = resolveTtsFetch(this.credentials);
-    const url = withMiniMaxGroupId(
-      joinUrl(this.credentials.baseUrl ?? 'https://api.minimax.io', 'v1/t2a_v2'),
-      this.credentials,
+    const request = resolveTtsFetch(
+      this.#injectedFetch ? { options: { fetch: this.#injectedFetch } } : {},
     );
+    const url = withMiniMaxGroupId(joinUrl(this.#baseUrl, 'v1/t2a_v2'), this.#groupId);
     const mapped = isMiniMaxToneParams(params) ? params : this.mapDeliveryTone({});
     const response = await request(url, {
       method: 'POST',
       headers: {
-        Authorization: `Bearer ${this.credentials.apiKey ?? ''}`,
+        Authorization: `Bearer ${this.#apiKey}`,
         'Content-Type': 'application/json',
         Accept: 'text/event-stream',
       },
-      body: JSON.stringify(buildT2aRequestBody(text, mapped, this.voiceSlice.options)),
+      body: JSON.stringify(buildT2aRequestBody(text, mapped, this.#voiceSlice.options)),
       ...(signal ? { signal } : {}),
     });
 
@@ -129,12 +171,12 @@ class MiniMaxTTSProvider implements TTSProvider {
     signal?: AbortSignal,
   ) {
     const mapped = isMiniMaxToneParams(params) ? params : this.mapDeliveryTone({});
-    const baseUrl = this.credentials.baseUrl ?? 'https://api.minimax.io';
     const wsUrl = withMiniMaxGroupId(
-      `${httpToWebSocketUrl(baseUrl).replace(/\/+$/, '')}/ws/v1/t2a_v2`,
-      this.credentials,
+      `${httpToWebSocketUrl(this.#baseUrl).replace(/\/+$/, '')}/ws/v1/t2a_v2`,
+      this.#groupId,
     );
-    const taskStartBody = buildT2aTaskStartBody(mapped, this.voiceSlice.options);
+    const taskStartBody = buildT2aTaskStartBody(mapped, this.#voiceSlice.options);
+    // Pool key deliberately excludes raw credentials (apiKey is immutable per provider instance).
     const sessionKey = JSON.stringify({ wsUrl, taskStartBody });
     const taskStartPayload = JSON.stringify({ event: 'task_start', ...taskStartBody });
 
@@ -155,13 +197,13 @@ class MiniMaxTTSProvider implements TTSProvider {
       signal?.addEventListener('abort', retire, { once: true });
 
       try {
-        await session.ensureStarted(taskStartPayload, signal);
+        await session.ensureStarted(taskStartPayload, signal, this.#connectTimeoutMs);
         if (signal?.aborted || retired) return;
 
         session.socket.send(JSON.stringify({ event: 'task_continue', text }));
 
         while (!signal?.aborted && !retired) {
-          const message = await session.nextMessage(signal);
+          const message = await session.nextMessage(signal, this.#responseTimeoutMs);
           if (!message) {
             if (signal?.aborted || retired) return;
             throw new Error('MiniMax TTS websocket closed unexpectedly before synthesis completed');
@@ -171,8 +213,17 @@ class MiniMaxTTSProvider implements TTSProvider {
           if (event === 'task_failed') {
             throwMiniMaxFailure('TTS websocket task failed', message);
           }
-          if (event === 'task_continued' || event === 'task_continue') {
-            const audio = getNestedString(message, ['data', 'audio']);
+          if (event === 'task_finished' || event === 'task_finish') {
+            maybeApplyUsageCharacters(message, applyUsageCharacters);
+            // Server finished the task; let finally close the socket instead of reusing it.
+            return;
+          }
+          const audio = getNestedString(message, ['data', 'audio']);
+          const isContinuedResponse =
+            event === 'task_continued' ||
+            event === 'task_continue' ||
+            (event === '' && (audio !== undefined || typeof message.is_final === 'boolean'));
+          if (isContinuedResponse) {
             if (audio) {
               yieldedAudio = true;
               yield decodeHexAudio(audio);
@@ -183,11 +234,6 @@ class MiniMaxTTSProvider implements TTSProvider {
               return;
             }
           }
-          if (event === 'task_finished' || event === 'task_finish') {
-            maybeApplyUsageCharacters(message, applyUsageCharacters);
-            // Server finished the task; let finally close the socket instead of reusing it.
-            return;
-          }
         }
         return;
       } catch (error) {
@@ -195,7 +241,9 @@ class MiniMaxTTSProvider implements TTSProvider {
         if (signal?.aborted || retired) return;
         const nonRetryableApiError =
           error instanceof PlumbusError &&
-          (error.code === ErrorCode.Unauthorized || error.code === ErrorCode.Validation);
+          (error.code === ErrorCode.Unauthorized ||
+            error.code === ErrorCode.Validation ||
+            error.metadata?.category === 'timeout');
         // Transparently reconnect once if a cached idle socket went stale before audio was emitted.
         if (reused && !yieldedAudio && attempt === 0 && !nonRetryableApiError) {
           continue;
@@ -270,8 +318,8 @@ class MiniMaxTTSProvider implements TTSProvider {
       return { session: reusable, reused: true };
     }
 
-    const socket = resolveTtsWebSocketFactory(this.credentials)(wsUrl, {
-      headers: { Authorization: `Bearer ${this.credentials.apiKey ?? ''}` },
+    const socket = this.#wsFactory(wsUrl, {
+      headers: { Authorization: `Bearer ${this.#apiKey}` },
     });
     return { session: new MiniMaxWsSession(sessionKey, socket), reused: false };
   }
@@ -306,7 +354,7 @@ class MiniMaxTTSProvider implements TTSProvider {
         quantity: this.#characters,
         unit: 'characters' as const,
         model:
-          this.voiceSlice.model === 'speech-2.8-hd'
+          this.#voiceSlice.model === 'speech-2.8-hd'
             ? 'minimax-speech-2.8-hd'
             : 'minimax-speech-2.8-turbo',
       },
@@ -325,7 +373,7 @@ export const MINIMAX_TTS_REGISTRATION: TTSProviderRegistration = {
     const payload = await fetchCatalogJson(
       credentials,
       context.fetcher,
-      withMiniMaxGroupId(`${baseUrl}/v1/get_voice`, credentials),
+      withMiniMaxGroupId(`${baseUrl}/v1/get_voice`, resolveGroupId(credentials)),
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -422,13 +470,30 @@ function assertVoiceModifyOptions(options: VoiceTtsConfig['options']): void {
   }
 }
 
-function withMiniMaxGroupId(url: string, credentials: VoiceProviderCredentials): string {
-  const groupId = resolveGroupId(credentials);
+function withMiniMaxGroupId(url: string, groupId: string | undefined): string {
   if (!groupId) {
     return url;
   }
   const separator = url.includes('?') ? '&' : '?';
   return `${url}${separator}GroupId=${encodeURIComponent(groupId)}`;
+}
+
+function snapshotVoiceSlice(voiceSlice: VoiceTtsConfig): VoiceTtsConfig {
+  if (!voiceSlice.options) {
+    return { ...voiceSlice };
+  }
+  const rawVoiceModify = voiceSlice.options.voiceModify;
+  const clonedVoiceModify =
+    rawVoiceModify && typeof rawVoiceModify === 'object' && !Array.isArray(rawVoiceModify)
+      ? { ...(rawVoiceModify as Record<string, unknown>) }
+      : rawVoiceModify;
+  return {
+    ...voiceSlice,
+    options: {
+      ...voiceSlice.options,
+      ...(rawVoiceModify !== undefined ? { voiceModify: clonedVoiceModify } : {}),
+    },
+  };
 }
 
 function resolveGroupId(credentials: VoiceProviderCredentials): string | undefined {
@@ -839,6 +904,21 @@ function resolveIdleTimeoutMs(credentials: VoiceProviderCredentials): number {
     : DEFAULT_WS_IDLE_TIMEOUT_MS;
 }
 
+function resolvePositiveTimeoutMs(
+  credentials: VoiceProviderCredentials,
+  keys: readonly string[],
+  fallback: number,
+): number {
+  const options = credentials.options as Record<string, unknown> | undefined;
+  for (const key of keys) {
+    const configured = options?.[key];
+    if (typeof configured === 'number' && Number.isFinite(configured) && configured > 0) {
+      return configured;
+    }
+  }
+  return fallback;
+}
+
 class MiniMaxWsSession {
   readonly key: string;
   readonly socket: TTSWebSocket;
@@ -906,7 +986,13 @@ class MiniMaxWsSession {
   }
 
   isReusable(idleTimeoutMs: number): boolean {
-    if (this.#closed || this.#failure !== undefined || !this.#started || this.#queue.length > 0) {
+    if (
+      idleTimeoutMs <= 0 ||
+      this.#closed ||
+      this.#failure !== undefined ||
+      !this.#started ||
+      this.#queue.length > 0
+    ) {
       return false;
     }
     if (this.#lastUsedAt > 0 && Date.now() - this.#lastUsedAt >= idleTimeoutMs) {
@@ -936,17 +1022,43 @@ class MiniMaxWsSession {
     this.#onIdleInvalidated = undefined;
   }
 
-  async ensureStarted(taskStartPayload: string, signal?: AbortSignal): Promise<void> {
+  async ensureStarted(
+    taskStartPayload: string,
+    signal?: AbortSignal,
+    connectTimeoutMs?: number,
+  ): Promise<void> {
     if (this.#started) {
       return;
     }
-    await this.#waitForOpen(signal);
+    const deadline =
+      typeof connectTimeoutMs === 'number' &&
+      Number.isFinite(connectTimeoutMs) &&
+      connectTimeoutMs > 0
+        ? Date.now() + connectTimeoutMs
+        : undefined;
+    const remainingMs = (): number | undefined => {
+      if (deadline === undefined) return undefined;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        const timeoutError = new PlumbusError(
+          ErrorCode.Internal,
+          'MiniMax TTS websocket handshake timed out',
+          { category: 'timeout', timeoutMs: connectTimeoutMs },
+        );
+        this.#failure = timeoutError;
+        this.close(false);
+        throw timeoutError;
+      }
+      return remaining;
+    };
+
+    await this.#waitForOpen(signal, remainingMs());
     if (signal?.aborted) {
       return;
     }
 
     while (!signal?.aborted) {
-      const message = await this.nextMessage(signal);
+      const message = await this.nextMessage(signal, remainingMs());
       if (!message) {
         if (signal?.aborted) return;
         throw new Error('MiniMax websocket closed before connected_success');
@@ -968,7 +1080,7 @@ class MiniMaxWsSession {
     this.socket.send(taskStartPayload);
 
     while (!signal?.aborted) {
-      const message = await this.nextMessage(signal);
+      const message = await this.nextMessage(signal, remainingMs());
       if (!message) {
         if (signal?.aborted) return;
         throw new Error('MiniMax websocket closed before task_started');
@@ -985,7 +1097,10 @@ class MiniMaxWsSession {
     }
   }
 
-  async nextMessage(signal?: AbortSignal): Promise<Record<string, unknown> | undefined> {
+  async nextMessage(
+    signal?: AbortSignal,
+    timeoutMs?: number,
+  ): Promise<Record<string, unknown> | undefined> {
     while (!signal?.aborted) {
       if (this.#queue.length > 0) {
         return this.#queue.shift();
@@ -996,8 +1111,14 @@ class MiniMaxWsSession {
       if (this.#closed) {
         return undefined;
       }
+      let timedOut = false;
       await new Promise<void>((resolve) => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
         const finish = () => {
+          if (timer) {
+            clearTimeout(timer);
+            timer = undefined;
+          }
           signal?.removeEventListener('abort', onAbort);
           if (this.#msgNotify === finish) {
             this.#msgNotify = undefined;
@@ -1007,7 +1128,24 @@ class MiniMaxWsSession {
         const onAbort = () => finish();
         this.#msgNotify = finish;
         signal?.addEventListener('abort', onAbort, { once: true });
+        if (typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+          timer = setTimeout(() => {
+            timedOut = true;
+            finish();
+          }, timeoutMs);
+          timer.unref?.();
+        }
       });
+      if (timedOut && !signal?.aborted) {
+        const timeoutError = new PlumbusError(
+          ErrorCode.Internal,
+          'MiniMax TTS websocket response timed out',
+          { category: 'timeout', timeoutMs },
+        );
+        this.#failure = timeoutError;
+        this.close(false);
+        throw timeoutError;
+      }
     }
     return undefined;
   }
@@ -1037,7 +1175,7 @@ class MiniMaxWsSession {
     }
   }
 
-  #waitForOpen(signal?: AbortSignal): Promise<void> {
+  #waitForOpen(signal?: AbortSignal, timeoutMs?: number): Promise<void> {
     if (this.#opened || signal?.aborted) {
       return Promise.resolve();
     }
@@ -1052,9 +1190,14 @@ class MiniMaxWsSession {
 
     return new Promise<void>((resolve, reject) => {
       let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
       const finish = (err?: Error) => {
         if (settled) return;
         settled = true;
+        if (timer) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
         signal?.removeEventListener('abort', onAbort);
         if (this.#openResolve === onOpen) this.#openResolve = undefined;
         if (this.#openReject === onError) this.#openReject = undefined;
@@ -1067,6 +1210,19 @@ class MiniMaxWsSession {
       this.#openResolve = onOpen;
       this.#openReject = onError;
       signal?.addEventListener('abort', onAbort, { once: true });
+      if (typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        timer = setTimeout(() => {
+          const timeoutError = new PlumbusError(
+            ErrorCode.Internal,
+            'MiniMax TTS websocket connection timed out',
+            { category: 'timeout', timeoutMs },
+          );
+          this.#failure = timeoutError;
+          finish(timeoutError);
+          this.close(false);
+        }, timeoutMs);
+        timer.unref?.();
+      }
     });
   }
 

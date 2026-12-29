@@ -830,4 +830,436 @@ describe('MiniMax TTS wire protocol', () => {
     expect(capturedSignal).toBe(abortController.signal);
     expect(cancelSpy).toHaveBeenCalledTimes(1);
   });
+
+  it('opts into maxConcurrentSynthesis=2 only for websocket streamingMode and keeps http serial', () => {
+    const registry = createProviderRegistry({
+      tts: { minimax: MINIMAX_TTS_REGISTRATION },
+    });
+    const wsProvider = createTTSProvider({
+      registry,
+      providers: { providers: { minimax: { apiKey: 'minimax-key' } } },
+      voiceSlice: {
+        provider: 'minimax',
+        model: 'speech-2.8-turbo',
+        voiceId: 'voice-1',
+        options: { streamingMode: 'websocket' },
+      },
+    });
+    const httpProvider = createTTSProvider({
+      registry,
+      providers: { providers: { minimax: { apiKey: 'minimax-key' } } },
+      voiceSlice: {
+        provider: 'minimax',
+        model: 'speech-2.8-turbo',
+        voiceId: 'voice-1',
+        options: { streamingMode: 'http' },
+      },
+    });
+
+    expect(wsProvider.maxConcurrentSynthesis).toBe(2);
+    expect(wsProvider.capabilities.maxConcurrentSynthesis).toBe(2);
+    expect(httpProvider.maxConcurrentSynthesis).toBe(1);
+    expect(httpProvider.capabilities.maxConcurrentSynthesis).toBeUndefined();
+  });
+
+  it('handles MiniMax eventless audio/is_final WebSocket responses and reuses the pooled socket', async () => {
+    const audioHex1 = Buffer.from([1, 2, 3, 4]).toString('hex');
+    const audioHex2 = Buffer.from([5, 6, 7, 8]).toString('hex');
+    const webSocketFactory = vi.fn(() => {
+      const listeners = new Map<string, Array<(data?: unknown) => void>>();
+      const emit = (event: string, data?: unknown) => {
+        for (const fn of [...(listeners.get(event) ?? [])]) fn(data);
+      };
+      return {
+        send(data: string) {
+          const payload = JSON.parse(data) as { event?: string };
+          if (payload.event === 'task_start') {
+            queueMicrotask(() =>
+              emit(
+                'message',
+                JSON.stringify({ event: 'task_started', base_resp: { status_code: 0 } }),
+              ),
+            );
+          } else if (payload.event === 'task_continue') {
+            queueMicrotask(() => {
+              // Documented eventless response frames (no `event` property)
+              emit(
+                'message',
+                JSON.stringify({
+                  data: { audio: audioHex1 },
+                  is_final: false,
+                  base_resp: { status_code: 0 },
+                }),
+              );
+              emit(
+                'message',
+                JSON.stringify({
+                  data: { audio: audioHex2 },
+                  is_final: true,
+                  extra_info: { usage_characters: 15 },
+                  base_resp: { status_code: 0 },
+                }),
+              );
+            });
+          }
+        },
+        close() {
+          emit('close');
+        },
+        on(event: string, listener: (data?: unknown) => void) {
+          const bucket = listeners.get(event) ?? [];
+          bucket.push(listener);
+          listeners.set(event, bucket);
+          if (event === 'open') queueMicrotask(() => listener());
+          if (event === 'message') {
+            queueMicrotask(() =>
+              listener(
+                JSON.stringify({ event: 'connected_success', base_resp: { status_code: 0 } }),
+              ),
+            );
+          }
+        },
+      };
+    });
+
+    const registry = createProviderRegistry({ tts: { minimax: MINIMAX_TTS_REGISTRATION } });
+    const provider = createTTSProvider({
+      registry,
+      providers: {
+        providers: {
+          minimax: {
+            apiKey: 'minimax-key',
+            baseUrl: 'https://api.minimax.test',
+            options: { webSocketFactory },
+          },
+        },
+      },
+      voiceSlice: {
+        provider: 'minimax',
+        model: 'speech-2.8-turbo',
+        voiceId: 'voice-1',
+        options: { streamingMode: 'websocket' },
+      },
+    });
+
+    const tone = provider.mapDeliveryTone({});
+    const firstChunks: Uint8Array[] = [];
+    for await (const chunk of provider.synthesizeStream('Hello', tone)) {
+      firstChunks.push(chunk);
+    }
+    const secondChunks: Uint8Array[] = [];
+    for await (const chunk of provider.synthesizeStream('World', tone)) {
+      secondChunks.push(chunk);
+    }
+
+    expect(Buffer.concat(firstChunks)).toEqual(Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]));
+    expect(Buffer.concat(secondChunks)).toEqual(Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]));
+    expect(webSocketFactory).toHaveBeenCalledTimes(1);
+    expect(provider.usage()).toEqual([
+      expect.objectContaining({ quantity: 30, unit: 'characters' }),
+    ]);
+
+    await provider.flush?.();
+  });
+
+  it('rejects cleanly when a MiniMax WebSocket goes silent during synthesis or connect, and closes idle sockets before 120s', async () => {
+    vi.useFakeTimers();
+    try {
+      const closedSockets: number[] = [];
+      let socketIdx = 0;
+
+      // 1) Stalled synthesis response after task_continue
+      const stalledResponseFactory = vi.fn(() => {
+        const id = ++socketIdx;
+        const listeners = new Map<string, Array<(data?: unknown) => void>>();
+        const emit = (event: string, data?: unknown) => {
+          for (const fn of [...(listeners.get(event) ?? [])]) fn(data);
+        };
+        return {
+          send(data: string) {
+            const payload = JSON.parse(data) as { event?: string };
+            if (payload.event === 'task_start') {
+              queueMicrotask(() =>
+                emit(
+                  'message',
+                  JSON.stringify({ event: 'task_started', base_resp: { status_code: 0 } }),
+                ),
+              );
+            }
+            // Deliberately emit nothing for task_continue (silent/stalled socket).
+          },
+          close() {
+            closedSockets.push(id);
+            emit('close');
+          },
+          on(event: string, listener: (data?: unknown) => void) {
+            const bucket = listeners.get(event) ?? [];
+            bucket.push(listener);
+            listeners.set(event, bucket);
+            if (event === 'open') queueMicrotask(() => listener());
+            if (event === 'message') {
+              queueMicrotask(() =>
+                listener(
+                  JSON.stringify({ event: 'connected_success', base_resp: { status_code: 0 } }),
+                ),
+              );
+            }
+          },
+        };
+      });
+
+      const registry = createProviderRegistry({ tts: { minimax: MINIMAX_TTS_REGISTRATION } });
+      const stalledProvider = createTTSProvider({
+        registry,
+        providers: {
+          providers: {
+            minimax: {
+              apiKey: 'minimax-key',
+              baseUrl: 'https://api.minimax.test',
+              options: {
+                webSocketFactory: stalledResponseFactory,
+                responseTimeoutMs: 250,
+              },
+            },
+          },
+        },
+        voiceSlice: {
+          provider: 'minimax',
+          model: 'speech-2.8-turbo',
+          voiceId: 'voice-1',
+          options: { streamingMode: 'websocket' },
+        },
+      });
+
+      const runStalled = (async () => {
+        for await (const _chunk of stalledProvider.synthesizeStream(
+          'silent',
+          stalledProvider.mapDeliveryTone({}),
+        )) {
+          // drain
+        }
+      })();
+      const assertion = expect(runStalled).rejects.toSatisfy(
+        (error: unknown) =>
+          error instanceof PlumbusError &&
+          error.code === ErrorCode.Internal &&
+          error.metadata?.category === 'timeout',
+      );
+      await vi.advanceTimersByTimeAsync(250);
+      await assertion;
+      expect(closedSockets).toEqual([1]);
+      expect(vi.getTimerCount()).toBe(0);
+
+      // 2) Default idle pool timeout closes socket at 90_000 ms (< 120s server close)
+      const idleClosed: number[] = [];
+      const idleFactory = vi.fn(() => {
+        const listeners = new Map<string, Array<(data?: unknown) => void>>();
+        const emit = (event: string, data?: unknown) => {
+          for (const fn of [...(listeners.get(event) ?? [])]) fn(data);
+        };
+        return {
+          send(data: string) {
+            const payload = JSON.parse(data) as { event?: string };
+            if (payload.event === 'task_start') {
+              queueMicrotask(() =>
+                emit(
+                  'message',
+                  JSON.stringify({ event: 'task_started', base_resp: { status_code: 0 } }),
+                ),
+              );
+            } else if (payload.event === 'task_continue') {
+              queueMicrotask(() =>
+                emit(
+                  'message',
+                  JSON.stringify({
+                    event: 'task_continued',
+                    data: { audio: '0102' },
+                    is_final: true,
+                    base_resp: { status_code: 0 },
+                  }),
+                ),
+              );
+            }
+          },
+          close() {
+            idleClosed.push(1);
+            emit('close');
+          },
+          on(event: string, listener: (data?: unknown) => void) {
+            const bucket = listeners.get(event) ?? [];
+            bucket.push(listener);
+            listeners.set(event, bucket);
+            if (event === 'open') queueMicrotask(() => listener());
+            if (event === 'message') {
+              queueMicrotask(() =>
+                listener(
+                  JSON.stringify({ event: 'connected_success', base_resp: { status_code: 0 } }),
+                ),
+              );
+            }
+          },
+        };
+      });
+
+      const idleProvider = createTTSProvider({
+        registry,
+        providers: {
+          providers: {
+            minimax: {
+              apiKey: 'minimax-key',
+              baseUrl: 'https://api.minimax.test',
+              options: { webSocketFactory: idleFactory },
+            },
+          },
+        },
+        voiceSlice: {
+          provider: 'minimax',
+          model: 'speech-2.8-turbo',
+          voiceId: 'voice-1',
+          options: { streamingMode: 'websocket' },
+        },
+      });
+
+      for await (const _chunk of idleProvider.synthesizeStream(
+        'quick',
+        idleProvider.mapDeliveryTone({}),
+      )) {
+        // drain
+      }
+      await vi.advanceTimersByTimeAsync(89_999);
+      expect(idleClosed).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(idleClosed).toEqual([1]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('snapshots apiKey at construction so mutating config.apiKey afterwards does not drift auth headers', async () => {
+    const seenWsAuth: string[] = [];
+    const seenHttpAuth: string[] = [];
+    const webSocketFactory = vi.fn((_url: string, opts?: { headers?: Record<string, string> }) => {
+      seenWsAuth.push(opts?.headers?.Authorization ?? '');
+      const listeners = new Map<string, Array<(data?: unknown) => void>>();
+      const emit = (event: string, data?: unknown) => {
+        for (const fn of [...(listeners.get(event) ?? [])]) fn(data);
+      };
+      return {
+        send(data: string) {
+          const payload = JSON.parse(data) as { event?: string };
+          if (payload.event === 'task_start') {
+            queueMicrotask(() =>
+              emit(
+                'message',
+                JSON.stringify({ event: 'task_started', base_resp: { status_code: 0 } }),
+              ),
+            );
+          } else if (payload.event === 'task_continue') {
+            queueMicrotask(() =>
+              emit(
+                'message',
+                JSON.stringify({
+                  event: 'task_continued',
+                  data: { audio: '0102' },
+                  is_final: true,
+                  base_resp: { status_code: 0 },
+                }),
+              ),
+            );
+          }
+        },
+        close() {
+          emit('close');
+        },
+        on(event: string, listener: (data?: unknown) => void) {
+          const bucket = listeners.get(event) ?? [];
+          bucket.push(listener);
+          listeners.set(event, bucket);
+          if (event === 'open') queueMicrotask(() => listener());
+          if (event === 'message') {
+            queueMicrotask(() =>
+              listener(
+                JSON.stringify({ event: 'connected_success', base_resp: { status_code: 0 } }),
+              ),
+            );
+          }
+        },
+      };
+    });
+
+    const fetchMock = vi.fn(async (_url: string, init?: { headers?: Record<string, string> }) => {
+      seenHttpAuth.push(init?.headers?.Authorization ?? '');
+      return {
+        ok: true,
+        status: 200,
+        async text() {
+          return '';
+        },
+        async json() {
+          return {};
+        },
+        body: {
+          async *[Symbol.asyncIterator]() {
+            yield Buffer.from(
+              `data: ${JSON.stringify({ data: { audio: '0102', status: 1 }, base_resp: { status_code: 0 } })}\n\n`,
+            );
+          },
+        },
+      };
+    });
+
+    const mutableWsCreds = {
+      apiKey: 'initial-ws-secret',
+      baseUrl: 'https://api.minimax.test',
+      options: { webSocketFactory, idleTimeoutMs: 0 },
+    };
+    const mutableHttpCreds = {
+      apiKey: 'initial-http-secret',
+      baseUrl: 'https://api.minimax.test',
+      options: { fetch: fetchMock },
+    };
+
+    const registry = createProviderRegistry({ tts: { minimax: MINIMAX_TTS_REGISTRATION } });
+    const wsProvider = createTTSProvider({
+      registry,
+      providers: { providers: { minimax: mutableWsCreds } },
+      voiceSlice: {
+        provider: 'minimax',
+        model: 'speech-2.8-turbo',
+        voiceId: 'voice-1',
+        options: { streamingMode: 'websocket' },
+      },
+    });
+    const httpProvider = createTTSProvider({
+      registry,
+      providers: { providers: { minimax: mutableHttpCreds } },
+      voiceSlice: {
+        provider: 'minimax',
+        model: 'speech-2.8-turbo',
+        voiceId: 'voice-1',
+        options: { streamingMode: 'http' },
+      },
+    });
+
+    // Mutate caller credential objects after construction.
+    mutableWsCreds.apiKey = 'mutated-ws-secret';
+    mutableHttpCreds.apiKey = 'mutated-http-secret';
+
+    for await (const _chunk of wsProvider.synthesizeStream('one', wsProvider.mapDeliveryTone({}))) {
+      // drain
+    }
+    for await (const _chunk of wsProvider.synthesizeStream('two', wsProvider.mapDeliveryTone({}))) {
+      // drain
+    }
+    for await (const _chunk of httpProvider.synthesizeStream(
+      'three',
+      httpProvider.mapDeliveryTone({}),
+    )) {
+      // drain
+    }
+
+    expect(seenWsAuth).toEqual(['Bearer initial-ws-secret', 'Bearer initial-ws-secret']);
+    expect(seenHttpAuth).toEqual(['Bearer initial-http-secret']);
+  });
 });

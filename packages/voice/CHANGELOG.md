@@ -5,6 +5,7 @@
 ### Performance
 
 - `ConsumedVoiceTokenStore` (`singleUseSessionTokens`) and the provider options cache skip the full expiry sweep at capacity when no entry can have expired (tracking the earliest expiry lower bound). Replay rejection and eviction order are unchanged.
+- **Opt-in lookahead TTS prefetching & zero-copy PCM16 hot paths.** Added `maxConcurrentSynthesis` on `TTSProvider` / `TTSProviderCapabilities` (default `1` = strictly serial synthesis; providers proven concurrency-safe may opt in to `2` for bounded 1-sentence lookahead prefetching with strict playback order, 256 KiB per-stream backpressure, defensive chunk snapshotting, and fast barge-in/error teardown). Replaced per-sample `DataView` loops in `audio-resampler.ts` and `pcm-input-gain.ts` with direct little-endian `Int16Array` fast paths and removed redundant WebSocket transport buffer copies.
 
 ## 0.6.4 — 2026-12-13
 

@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Performance
+
+- **Zero-copy PCM16 framing hot path.** `createPcmAudioPublisher` slices aligned little-endian PCM16 directly via `Int16Array` instead of per-sample `DataView` loops while keeping per-frame owned `Int16Array` buffers required by `@livekit/rtc-node`.
+
+### Fixed
+
+- **Isolated Node `Buffer` snapshots in `createPcmAudioPublisher`.** Uses `new Uint8Array(audio)` instead of `audio.slice()` so mutating a caller-supplied Node `Buffer` immediately after `publish()` cannot corrupt queued frames or carried remainder bytes.
+
 ## 0.3.2 — 2026-12-11
 
 Memory-safety and audio cleanup fixes. No peer range changes.

@@ -26,8 +26,9 @@ export function createPcmAudioPublisher(
   return {
     publish(audio: Uint8Array): Promise<void> {
       if (audio.byteLength === 0) return queue;
-      // Defensive snapshot so callers mutating `audio` before `queue` drains cannot corrupt output.
-      const incoming = audio.slice();
+      // Defensive copy so callers mutating `audio` (including Node Buffers where
+      // `.slice()` aliases backing memory) before `queue` drains cannot corrupt output.
+      const incoming = new Uint8Array(audio);
       const current = generation;
       const task = queue.then(async () => {
         if (current !== generation) return;
@@ -40,7 +41,10 @@ export function createPcmAudioPublisher(
           bytes.set(incoming, remainder.byteLength);
         }
         const completeBytes = bytes.byteLength - (bytes.byteLength % bytesPerSampleFrame);
-        remainder = completeBytes < bytes.byteLength ? bytes.slice(completeBytes) : EMPTY_BYTES;
+        remainder =
+          completeBytes < bytes.byteLength
+            ? new Uint8Array(bytes.subarray(completeBytes))
+            : EMPTY_BYTES;
         if (completeBytes === 0) return;
 
         const baseOffset = bytes.byteOffset;
