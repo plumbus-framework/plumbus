@@ -465,15 +465,17 @@ describe('schema cloner: Round 6 isolation, cycles, toJSON nesting, and built-in
 
   it('terminates quickly on branching self-referential and fresh-instance toJSON explosions', () => {
     const selfFan = {
+      secret: 'raw-fan',
       toJSON() {
         return Array(10).fill(this);
       },
     };
     const t0 = performance.now();
-    cloneToolDefinition(makeDefinition(selfFan));
+    expect(() => cloneToolDefinition(makeDefinition(selfFan))).toThrow(RangeError);
     expect(performance.now() - t0).toBeLessThan(1000);
 
     class Branching {
+      secret = 'raw-branch';
       toJSON() {
         return { l: new Branching(), r: new Branching() };
       }
@@ -481,6 +483,86 @@ describe('schema cloner: Round 6 isolation, cycles, toJSON nesting, and built-in
     const t1 = performance.now();
     expect(() => cloneToolDefinition(makeDefinition(new Branching()))).toThrow(RangeError);
     expect(performance.now() - t1).toBeLessThan(1000);
+  });
+
+  it('handles >4096 flat toJSON objects without leaking raw fields (with or without depth-32 restart)', () => {
+    const makeMoney = (id: number) => ({
+      secret: `raw-${id}`,
+      toJSON() {
+        return 'm';
+      },
+    });
+    const wide = Array.from({ length: 4097 }, (_, i) => makeMoney(i));
+    const clonedWide = fieldDefault(cloneToolDefinition(makeDefinition(wide))) as unknown[];
+    expect(clonedWide).toHaveLength(4097);
+    expect(clonedWide.every((v) => v === 'm')).toBe(true);
+
+    // 4096 flat hooks followed by a deep-40 sibling triggering restart
+    let calls = 0;
+    const tracked = Array.from({ length: 4096 }, (_, i) => ({
+      secret: `leak-${i}`,
+      toJSON() {
+        calls += 1;
+        return `m-${i}`;
+      },
+    }));
+    let deep: Record<string, unknown> = { leaf: 1 };
+    for (let i = 0; i < 40; i++) deep = { next: deep };
+    const clonedRestart = fieldDefault(
+      cloneToolDefinition(makeDefinition({ items: tracked, deep })),
+    ) as { items: string[] };
+    expect(calls).toBe(4096);
+    expect(clonedRestart.items[0]).toBe('m-0');
+    expect(clonedRestart.items[4095]).toBe('m-4095');
+  });
+
+  it('preserves independent materialized results across depth-32 restart when hooks reuse one scratch object', () => {
+    const scratch = { n: 0 };
+    const makeHook = (val: number) => ({
+      toJSON() {
+        scratch.n = val;
+        return scratch;
+      },
+    });
+    let deep: Record<string, unknown> = { leaf: 1 };
+    for (let i = 0; i < 40; i++) deep = { next: deep };
+    const cloned = fieldDefault(
+      cloneToolDefinition(makeDefinition({ a: makeHook(1), b: makeHook(2), deep })),
+    ) as { a: { n: number }; b: { n: number } };
+    expect(cloned.a).toEqual({ n: 1 });
+    expect(cloned.b).toEqual({ n: 2 });
+  });
+
+  it('omits Map entries throwing user RangeError without aborting cloning', () => {
+    const bad = {
+      get boom() {
+        return new Date(Number.NaN).toISOString();
+      },
+    };
+    const m = new Map<unknown, unknown>([['k', bad]]);
+    expect(() => cloneDefault(m)).not.toThrow();
+  });
+
+  it('detects DataView via intrinsic brands without invoking user-controlled Symbol.toStringTag', () => {
+    const spoofed = new Float64Array([1.5, 2.5]);
+    Object.defineProperty(spoofed, Symbol.toStringTag, {
+      value: 'DataView',
+      configurable: true,
+    });
+    const clonedSpoofed = cloneDefault(spoofed) as Float64Array;
+    expect(clonedSpoofed).toBeInstanceOf(Float64Array);
+    expect(Array.from(clonedSpoofed)).toEqual([1.5, 2.5]);
+
+    const throwingTag = new Uint8Array([1, 2]);
+    Object.defineProperty(throwingTag, Symbol.toStringTag, {
+      get() {
+        throw new Error('must not read user Symbol.toStringTag');
+      },
+      configurable: true,
+    });
+    const clonedThrowing = cloneDefault(throwingTag) as Uint8Array;
+    expect(clonedThrowing).toBeInstanceOf(Uint8Array);
+    expect(Array.from(clonedThrowing)).toEqual([1, 2]);
   });
 
   it('preserves cross-realm TypedArray types and values without calling value.constructor', async () => {

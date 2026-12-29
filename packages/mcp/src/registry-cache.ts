@@ -246,9 +246,10 @@ export function validateMcpRegistryForServer(
 }
 
 const MAX_FAST_CLONE_DEPTH = 32;
-const MAX_TOTAL_TO_JSON_CALLS = 4096;
+const MAX_NESTED_TO_JSON_EXPANSIONS = 1024;
 const NO_TO_JSON_RESULT = Symbol('noToJsonResult');
 const RESTART_WITH_STATE = Symbol('restartWithState');
+const TO_JSON_LIMIT_EXCEEDED = Symbol('toJsonLimitExceeded');
 const TYPED_ARRAY_PROTOTYPE = Object.getPrototypeOf(Uint8Array.prototype) as object;
 const TYPED_ARRAY_TO_STRING_TAG = Object.getOwnPropertyDescriptor(
   TYPED_ARRAY_PROTOTYPE,
@@ -285,18 +286,27 @@ const TYPED_ARRAY_CTORS_BY_TAG: Record<
   BigUint64Array,
 };
 
+type FastPassToJsonOutcome =
+  | { kind: 'materialized'; value: unknown }
+  | { kind: 'resolved'; value: unknown }
+  | { kind: 'none' };
+
 interface ToJsonContext {
   readonly resolving: Map<object, Set<string>>;
-  readonly fastPassResults: Map<
-    object,
-    Map<string, Array<{ ok: true; value: unknown } | { ok: false }>>
-  >;
+  readonly fastPassResults: Map<object, Map<string, FastPassToJsonOutcome[]>>;
   replaying: boolean;
-  totalCalls: number;
+  nestedDepth: number;
+  nestedExpansions: number;
 }
 
 function createToJsonContext(): ToJsonContext {
-  return { resolving: new Map(), fastPassResults: new Map(), replaying: false, totalCalls: 0 };
+  return {
+    resolving: new Map(),
+    fastPassResults: new Map(),
+    replaying: false,
+    nestedDepth: 0,
+    nestedExpansions: 0,
+  };
 }
 
 /**
@@ -375,28 +385,38 @@ function tryInvokeToJson(
   toJsonCtx: ToJsonContext,
   key: string,
 ): unknown {
-  const activeKeys = toJsonCtx.resolving.get(value);
-  if (activeKeys?.has(key)) {
-    // True key-cycle: enable reuse so factorial self-references collapse immediately.
-    if (state !== undefined) state.reuse = true;
-    return NO_TO_JSON_RESULT;
-  }
-  if (toJsonCtx.totalCalls >= MAX_TOTAL_TO_JSON_CALLS) {
-    if (state !== undefined) state.reuse = true;
-    return NO_TO_JSON_RESULT;
-  }
-
-  // During a depth-32 restart pass (`replaying === true`), dequeue outcomes already
-  // evaluated in DFS order during the initial fast pass so hooks never run twice.
-  let cachedOutcome: { ok: true; value: unknown } | { ok: false } | undefined;
+  // Check depth-32 restart replay FIRST (before cycle/expansion checks) so completed
+  // fast-pass outcomes are always replayed without invoking hooks twice or hitting caps.
+  let cachedOutcome: FastPassToJsonOutcome | undefined;
   if (toJsonCtx.replaying) {
     const queue = toJsonCtx.fastPassResults.get(value)?.get(key);
     if (queue !== undefined && queue.length > 0) {
       cachedOutcome = queue.shift();
     }
   }
+  if (cachedOutcome !== undefined) {
+    if (cachedOutcome.kind === 'none') return NO_TO_JSON_RESULT;
+    if (cachedOutcome.kind === 'materialized') return cachedOutcome.value;
+  }
 
-  const recordFastPass = (outcome: { ok: true; value: unknown } | { ok: false }): void => {
+  const activeKeys = toJsonCtx.resolving.get(value);
+  if (activeKeys?.has(key)) {
+    // True key-cycle: enable reuse so factorial self-references collapse immediately.
+    if (state !== undefined) state.reuse = true;
+    return NO_TO_JSON_RESULT;
+  }
+
+  // Only bound nested toJSON expansion (toJSON calls triggered inside another toJSON),
+  // so wide flat arrays of thousands of ordinary objects with toJSON never hit a cap.
+  // Never fall back to raw own properties when the limit trips — fail explicitly.
+  if (cachedOutcome === undefined && toJsonCtx.nestedDepth > 0) {
+    toJsonCtx.nestedExpansions += 1;
+    if (toJsonCtx.nestedExpansions > MAX_NESTED_TO_JSON_EXPANSIONS) {
+      throw TO_JSON_LIMIT_EXCEEDED;
+    }
+  }
+
+  const recordFastPass = (outcome: FastPassToJsonOutcome): void => {
     if (toJsonCtx.replaying) return;
     let byKey = toJsonCtx.fastPassResults.get(value);
     if (byKey === undefined) {
@@ -417,35 +437,52 @@ function tryInvokeToJson(
     toJsonCtx.resolving.set(value, keySet);
   }
   keySet.add(key);
+  toJsonCtx.nestedDepth += 1;
   try {
     let resolved: unknown;
     if (cachedOutcome !== undefined) {
-      if (!cachedOutcome.ok) return NO_TO_JSON_RESULT;
       resolved = cachedOutcome.value;
     } else {
-      toJsonCtx.totalCalls += 1;
       try {
         resolved = (value as { toJSON: (key: string) => unknown }).toJSON(key);
       } catch (err) {
-        if (err instanceof RangeError) throw err;
-        recordFastPass({ ok: false });
+        if (err === RESTART_WITH_STATE || err === TO_JSON_LIMIT_EXCEEDED) throw err;
+        recordFastPass({ kind: 'none' });
         return NO_TO_JSON_RESULT;
       }
-      recordFastPass({ ok: true, value: resolved });
     }
-    if (resolved === value) return NO_TO_JSON_RESULT;
+    if (resolved === value) {
+      recordFastPass({ kind: 'none' });
+      return NO_TO_JSON_RESULT;
+    }
     if (typeof resolved === 'function' || typeof resolved === 'symbol') {
+      recordFastPass({ kind: 'materialized', value: undefined });
       return undefined;
     }
-    const materialized = cloneSchemaValue(resolved, depth + 1, state, toJsonCtx, true, key);
+    let materialized: unknown;
+    try {
+      materialized = cloneSchemaValue(resolved, depth + 1, state, toJsonCtx, true, key);
+    } catch (err) {
+      if (err === RESTART_WITH_STATE) {
+        // This hook was an ancestor of the depth-32 restart trigger: preserve its raw
+        // return value so restart clones it with CloneState without re-invoking toJSON().
+        recordFastPass({ kind: 'resolved', value: resolved });
+      }
+      throw err;
+    }
+    recordFastPass({ kind: 'materialized', value: materialized });
     if (state?.reuse && materialized !== undefined) {
       state.clones.set(value, materialized);
     }
     return materialized;
   } catch (err) {
-    if (err === RESTART_WITH_STATE || err instanceof RangeError) throw err;
+    if (err === RESTART_WITH_STATE || err === TO_JSON_LIMIT_EXCEEDED) throw err;
     return NO_TO_JSON_RESULT;
   } finally {
+    toJsonCtx.nestedDepth -= 1;
+    if (toJsonCtx.nestedDepth === 0) {
+      toJsonCtx.nestedExpansions = 0;
+    }
     keySet.delete(key);
     if (keySet.size === 0) toJsonCtx.resolving.delete(value);
   }
@@ -544,6 +581,16 @@ function cloneBufferObject(
   return copy;
 }
 
+function isIntrinsicDataView(value: ArrayBufferView): boolean {
+  // Never call Object.prototype.toString (which reads user-controlled Symbol.toStringTag).
+  // Every ArrayBufferView is either a %TypedArray% (intrinsic tag getter returns a string)
+  // or a DataView (intrinsic DataView.prototype.byteLength brand check succeeds).
+  return (
+    readInternal(() => TYPED_ARRAY_TO_STRING_TAG?.call(value)) === undefined &&
+    readInternal(() => Reflect.get(DataView.prototype, 'byteLength', value)) !== undefined
+  );
+}
+
 function createViewOverCopy(value: ArrayBufferView, copy: ArrayBuffer): ArrayBufferView {
   if (Buffer.isBuffer(value)) return Buffer.from(copy);
   const tag = readInternal(() => TYPED_ARRAY_TO_STRING_TAG?.call(value));
@@ -551,7 +598,7 @@ function createViewOverCopy(value: ArrayBufferView, copy: ArrayBuffer): ArrayBuf
     const IntrinsicCtor = TYPED_ARRAY_CTORS_BY_TAG[tag];
     if (IntrinsicCtor) return new IntrinsicCtor(copy);
   }
-  if (value instanceof DataView || Object.prototype.toString.call(value) === '[object DataView]') {
+  if (isIntrinsicDataView(value)) {
     return new DataView(copy);
   }
   // Never invoke `value.constructor`: an overridden constructor could return the source view.
@@ -565,8 +612,7 @@ function cloneBufferView(
   toJsonCtx: ToJsonContext,
 ): ArrayBufferView {
   // Read through the prototype: a subclass field may shadow `buffer`, `byteLength` or `length`.
-  const isDataView =
-    value instanceof DataView || Object.prototype.toString.call(value) === '[object DataView]';
+  const isDataView = isIntrinsicDataView(value);
   const proto = isDataView ? DataView.prototype : TYPED_ARRAY_PROTOTYPE;
   let copy: ArrayBuffer;
   try {
@@ -631,7 +677,7 @@ function cloneError(
           'cause',
         );
       } catch (err) {
-        if (err === RESTART_WITH_STATE || err instanceof RangeError) throw err;
+        if (err === RESTART_WITH_STATE || err === TO_JSON_LIMIT_EXCEEDED) throw err;
         clonedCause = undefined;
       }
     }
@@ -677,7 +723,7 @@ function cloneRegExp(
         'lastIndex',
       ) as number;
     } catch (err) {
-      if (err === RESTART_WITH_STATE || err instanceof RangeError) throw err;
+      if (err === RESTART_WITH_STATE || err === TO_JSON_LIMIT_EXCEEDED) throw err;
     }
   }
   copyOwnEnumerableProperties(value, cloned, depth, state, toJsonCtx);
@@ -704,7 +750,7 @@ function cloneMap(
         cloneSchemaValue(v, depth + 1, hidden, toJsonCtx),
       );
     } catch (err) {
-      if (err === RESTART_WITH_STATE || err instanceof RangeError) throw err;
+      if (err === RESTART_WITH_STATE || err === TO_JSON_LIMIT_EXCEEDED) throw err;
     }
   }
   copyOwnEnumerableProperties(value, cloned, depth, state, toJsonCtx);
@@ -728,7 +774,7 @@ function cloneSet(
     try {
       cloned.add(cloneSchemaValue(item, depth + 1, hidden, toJsonCtx));
     } catch (err) {
-      if (err === RESTART_WITH_STATE || err instanceof RangeError) throw err;
+      if (err === RESTART_WITH_STATE || err === TO_JSON_LIMIT_EXCEEDED) throw err;
     }
   }
   copyOwnEnumerableProperties(value, cloned, depth, state, toJsonCtx);
@@ -864,12 +910,21 @@ function cloneSchemaValue(
 function cloneSchemaRoot(value: unknown): unknown {
   const toJsonCtx = createToJsonContext();
   try {
-    return cloneSchemaValue(value, 0, undefined, toJsonCtx);
+    try {
+      return cloneSchemaValue(value, 0, undefined, toJsonCtx);
+    } catch (err) {
+      if (err !== RESTART_WITH_STATE) throw err;
+      toJsonCtx.resolving.clear();
+      toJsonCtx.nestedDepth = 0;
+      toJsonCtx.nestedExpansions = 0;
+      toJsonCtx.replaying = true;
+      return cloneSchemaValue(value, 0, createCloneState(), toJsonCtx);
+    }
   } catch (err) {
-    if (err !== RESTART_WITH_STATE) throw err;
-    toJsonCtx.resolving.clear();
-    toJsonCtx.replaying = true;
-    return cloneSchemaValue(value, 0, createCloneState(), toJsonCtx);
+    if (err === TO_JSON_LIMIT_EXCEEDED) {
+      throw new RangeError('Maximum nested toJSON expansion exceeded');
+    }
+    throw err;
   }
 }
 
