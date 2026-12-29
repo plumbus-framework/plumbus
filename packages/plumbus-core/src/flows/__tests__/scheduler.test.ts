@@ -1339,7 +1339,7 @@ describe('scheduler batching and drain behavior', () => {
     expect(await scheduler.poll()).toBe(0);
   });
 
-  it('chunks wake() fan-out at 64 concurrent notifications for large catch-up batches', async () => {
+  it('bounds wake() fan-out with a 16-worker pool for large catch-up batches', async () => {
     const registry = new FlowRegistry();
     registry.register(
       defineFlow({
@@ -1456,7 +1456,175 @@ describe('scheduler batching and drain behavior', () => {
     const started = await scheduler.poll();
     expect(started).toBe(150);
     expect(wake).toHaveBeenCalledTimes(150);
-    expect(maxInFlight).toBeLessThanOrEqual(64);
+    expect(maxInFlight).toBeLessThanOrEqual(16);
     expect(maxInFlight).toBeGreaterThan(1);
+  });
+
+  it('does not falsely skip subsequent catch-up slots when a leading overlap:skip tick already exists', async () => {
+    const registry = new FlowRegistry();
+    registry.register(
+      defineFlow({
+        name: 'skip-conflict-flow',
+        domain: 'test',
+        input: z.object({}),
+        schedule: {
+          cron: 'every:1m',
+          timezone: 'UTC',
+          overlap: 'skip',
+          catchUpPolicy: ScheduleCatchUpPolicy.CatchUp,
+        },
+        steps: [{ name: 'step_1', type: FlowStepType.Capability }],
+      }),
+    );
+
+    const slot1158 = new Date('2026-01-02T11:58:00Z');
+    const slot1159 = new Date('2026-01-02T11:59:00Z');
+    const slot1200 = new Date('2026-01-02T12:00:00Z');
+    const nowMs = slot1200.getTime();
+    const schedId = 'sched-skip-conflict';
+    const schedRow: Record<string, unknown> = {
+      id: schedId,
+      flowName: 'skip-conflict-flow',
+      cron: 'every:1m',
+      timezone: 'UTC',
+      overlap: 'skip',
+      definitionHash: '',
+      enabled: true,
+      removed: false,
+      revision: 1,
+      adoptedAt: new Date('2026-01-02T11:00:00Z'),
+      nextRunAt: slot1158,
+      lastRunAt: null,
+    };
+
+    const existingTicks: { scheduleId: string; scheduledFor: Date; outcome: string }[] = [
+      { scheduleId: schedId, scheduledFor: slot1158, outcome: 'started' },
+    ];
+    const insertedTicks: Record<string, unknown>[] = [];
+    const insertedExecutions: Record<string, unknown>[] = [];
+
+    const db = {
+      transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => {
+        const tx = {
+          execute: vi.fn(async () => [{ now: new Date(nowMs) }]),
+          select: vi.fn(() => ({
+            from: vi.fn((table: unknown) => {
+              const tableName =
+                (table as { [key: symbol]: unknown } | undefined)?.[Symbol.for('drizzle:Name')] ??
+                '';
+              if (tableName === 'flow_schedules') {
+                const all = () => Promise.resolve(schedRow.definitionHash ? [schedRow] : []);
+                return {
+                  then: (res: (v: unknown) => void, rej: (e: unknown) => void) =>
+                    all().then(res, rej),
+                  where: vi.fn(() => ({
+                    orderBy: vi.fn(() => ({
+                      limit: vi.fn(() => ({
+                        for: vi.fn(async () =>
+                          schedRow.nextRunAt instanceof Date &&
+                          schedRow.nextRunAt.getTime() <= nowMs
+                            ? [schedRow]
+                            : [],
+                        ),
+                      })),
+                    })),
+                  })),
+                };
+              }
+              if (tableName === 'flow_schedule_ticks') {
+                return {
+                  where: vi.fn(async () =>
+                    existingTicks.map((t) => ({
+                      scheduleId: t.scheduleId,
+                      scheduledFor: t.scheduledFor,
+                    })),
+                  ),
+                };
+              }
+              // flow_executions: no active running executions
+              return {
+                where: vi.fn(() => ({
+                  limit: vi.fn(async () => []),
+                  groupBy: vi.fn(async () => []),
+                })),
+              };
+            }),
+          })),
+          insert: vi.fn((table: unknown) => ({
+            values: vi.fn((vals: unknown) => {
+              const arr = (Array.isArray(vals) ? vals : [vals]) as Record<string, unknown>[];
+              const tableName =
+                (table as { [key: symbol]: unknown } | undefined)?.[Symbol.for('drizzle:Name')] ??
+                '';
+              if (tableName === 'flow_schedules') {
+                Object.assign(schedRow, arr[0], { id: schedId });
+                const p = Promise.resolve([{ id: schedId }]);
+                const withRet = Object.assign(p, { returning: () => p });
+                return Object.assign(withRet, { onConflictDoNothing: () => withRet });
+              }
+              if (tableName === 'flow_schedule_ticks') {
+                const ret: { id: string }[] = [];
+                for (const v of arr) {
+                  const dup = existingTicks.some(
+                    (t) =>
+                      t.scheduleId === v.scheduleId &&
+                      t.scheduledFor.getTime() === (v.scheduledFor as Date).getTime(),
+                  );
+                  if (!dup) {
+                    existingTicks.push({
+                      scheduleId: v.scheduleId as string,
+                      scheduledFor: v.scheduledFor as Date,
+                      outcome: v.outcome as string,
+                    });
+                    insertedTicks.push(v);
+                    ret.push({ id: v.id as string });
+                  }
+                }
+                const p = Promise.resolve(ret);
+                const withRet = Object.assign(p, { returning: () => p });
+                return Object.assign(withRet, { onConflictDoNothing: () => withRet });
+              }
+              for (const v of arr) insertedExecutions.push(v);
+              const p = Promise.resolve(arr);
+              const withRet = Object.assign(p, { returning: () => p });
+              return Object.assign(withRet, { onConflictDoNothing: () => withRet });
+            }),
+          })),
+          update: vi.fn(() => ({
+            set: vi.fn((vals: Record<string, unknown>) => ({
+              where: vi.fn(async () => {
+                if ('nextRunAt' in vals) schedRow.nextRunAt = vals.nextRunAt;
+              }),
+            })),
+          })),
+        };
+        return fn(tx);
+      }),
+    };
+
+    const wake = vi.fn(async () => {});
+    const scheduler = createFlowScheduler({
+      db: db as any,
+      registry,
+      engine: { wake } as any,
+      maxCatchUp: 3,
+    });
+    await scheduler.syncSchedules();
+    schedRow.nextRunAt = slot1158;
+
+    const started = await scheduler.poll();
+    expect(started).toBe(1);
+    expect(insertedExecutions).toHaveLength(1);
+    expect(wake).toHaveBeenCalledTimes(1);
+    expect(
+      insertedTicks.map((t) => ({
+        at: (t.scheduledFor as Date).toISOString(),
+        outcome: t.outcome,
+      })),
+    ).toEqual([
+      { at: slot1159.toISOString(), outcome: 'started' },
+      { at: slot1200.toISOString(), outcome: 'skipped_overlap' },
+    ]);
+    expect((schedRow.nextRunAt as Date).toISOString()).toBe('2026-01-02T12:01:00.000Z');
   });
 });

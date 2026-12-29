@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { and, asc, eq, inArray, isNull, lt, lte, min, notInArray, or, sql } from 'drizzle-orm';
+import { and, asc, eq, gte, inArray, isNull, lt, lte, min, notInArray, or, sql } from 'drizzle-orm';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import { z } from 'zod';
 import { DataValidationError } from '../errors/index.js';
@@ -24,7 +24,7 @@ export const DEFAULT_SCHEDULE_CATCH_UP_MAX = 3;
 const SCHEDULES_PER_POLL = 50;
 /** Maximum consecutive 50-schedule batches drained in one poll cycle before yielding. */
 const MAX_POLL_BATCHES = 200;
-/** Maximum concurrent engine.wake() calls dispatched per fan-out chunk. */
+/** Maximum concurrent engine.wake() calls dispatched by the bounded worker pool. */
 const WAKE_CONCURRENCY = 16;
 /** Maximum schedule rows inserted per bulk INSERT statement. */
 const SCHEDULE_INSERT_BATCH_SIZE = 1_000;
@@ -562,6 +562,55 @@ export function createFlowScheduler(config: SchedulerConfig) {
       .limit(1);
     return running.length > 0;
   }
+  /**
+   * Load already-recorded `(schedule_id, scheduled_for)` ticks in one query for
+   * multi-slot `overlap: 'skip'` schedules so a pre-existing conflicting tick does
+   * not falsely mark subsequent catch-up slots as `skipped_overlap`.
+   */
+  async function findExistingTicksBatch(
+    tx: Pick<PostgresJsDatabase, 'select'>,
+    slotsBySchedule: ReadonlyMap<string, readonly Date[]>,
+  ): Promise<Set<string>> {
+    const existing = new Set<string>();
+    if (slotsBySchedule.size === 0) return existing;
+    const scheduleIds: string[] = [];
+    let minMs = Number.POSITIVE_INFINITY;
+    let maxMs = Number.NEGATIVE_INFINITY;
+    for (const [scheduleId, slots] of slotsBySchedule) {
+      scheduleIds.push(scheduleId);
+      for (const slot of slots) {
+        const t = slot.getTime();
+        if (t < minMs) minMs = t;
+        if (t > maxMs) maxMs = t;
+      }
+    }
+    if (!Number.isFinite(minMs) || !Number.isFinite(maxMs)) return existing;
+    const query = tx
+      .select({
+        scheduleId: flowScheduleTicksTable.scheduleId,
+        scheduledFor: flowScheduleTicksTable.scheduledFor,
+      })
+      .from(flowScheduleTicksTable)
+      .where(
+        and(
+          inArray(flowScheduleTicksTable.scheduleId, scheduleIds),
+          gte(flowScheduleTicksTable.scheduledFor, new Date(minMs)),
+          lte(flowScheduleTicksTable.scheduledFor, new Date(maxMs)),
+        ),
+      );
+    if (typeof (query as { then?: unknown }).then !== 'function') {
+      return existing;
+    }
+    const rows = await query;
+    for (const r of rows) {
+      const ms = toTimestampMs(r.scheduledFor);
+      if (typeof r.scheduleId === 'string' && ms !== undefined) {
+        existing.add(`${r.scheduleId}:${ms}`);
+      }
+    }
+    return existing;
+  }
+
   /** Batched active-run check preserving both `scheduleId` and legacy `flowName + adoptedAt`. */
   async function hasRunningBatch(
     tx: Pick<PostgresJsDatabase, 'select'>,
@@ -722,12 +771,12 @@ export function createFlowScheduler(config: SchedulerConfig) {
           }
 
           const runningScheduleIds = await hasRunningBatch(tx, skipRows);
-          const tickValues: (typeof flowScheduleTicksTable.$inferInsert)[] = [];
-          const pendingExecutions = new Map<
-            string,
-            { flow: FlowDefinition; executionId: string; scheduleId: string; tickId: string }
-          >();
-          const scheduleUpdates: ScheduleUpdateEntry[] = [];
+          const plannedCandidates: {
+            row: typeof flowSchedulesTable.$inferSelect;
+            flow: FlowDefinition;
+            plan: MissedSchedulePlan;
+          }[] = [];
+          const multiSlotSkip = new Map<string, readonly Date[]>();
 
           for (const { row, flow, schedule, nextRunAt, oneAtATime } of candidates) {
             // Runs that may not overlap and may not be dropped start one at a time.
@@ -745,8 +794,33 @@ export function createFlowScheduler(config: SchedulerConfig) {
               until: scheduleEnd(schedule),
               timezone: row.timezone ?? undefined,
             });
+            plannedCandidates.push({ row, flow, plan });
+            if (
+              row.overlap === 'skip' &&
+              !runningScheduleIds.has(row.id) &&
+              plan.slots.length > 1
+            ) {
+              multiSlotSkip.set(row.id, plan.slots);
+            }
+          }
+
+          const existingTickKeys = await findExistingTicksBatch(tx, multiSlotSkip);
+          const tickValues: (typeof flowScheduleTicksTable.$inferInsert)[] = [];
+          const pendingExecutions = new Map<
+            string,
+            { flow: FlowDefinition; executionId: string; scheduleId: string; tickId: string }
+          >();
+          const scheduleUpdates: ScheduleUpdateEntry[] = [];
+
+          for (const { row, flow, plan } of plannedCandidates) {
             let isRunning = row.overlap === 'skip' && runningScheduleIds.has(row.id);
             for (const scheduledFor of plan.slots) {
+              if (
+                row.overlap === 'skip' &&
+                existingTickKeys.has(`${row.id}:${scheduledFor.getTime()}`)
+              ) {
+                continue;
+              }
               const running = row.overlap === 'skip' && isRunning;
               const tickId = randomUUID();
               const executionId = randomUUID();
