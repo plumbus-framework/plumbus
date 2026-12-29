@@ -413,31 +413,61 @@ describe('evaluateInMemoryTextSearch (cached tokenization & parity)', () => {
     expect(negPhrase).toHaveLength(0);
   });
 
-  it('produces permutation-invariant floating-point scores and handles many distinct vectors per row without unbounded growth', () => {
+  it('produces permutation-invariant floating-point scores across mixed weights, reads changed accessors once, and bounds extra vector cache', () => {
     const row = {
       id: 'perm-1',
-      title: 'alpha beta gamma',
-      summary: 'beta gamma',
-      body: 'alpha gamma',
+      title: 'alpha',
+      summary: 'beta',
+      body: 'gamma delta',
     };
-    const q1 = evaluateInMemoryTextSearch([row], vectorDef, 'alpha beta gamma', 'websearch');
-    const q2 = evaluateInMemoryTextSearch([row], vectorDef, 'gamma alpha beta', 'websearch');
-    const q3 = evaluateInMemoryTextSearch([row], vectorDef, 'beta gamma alpha', 'websearch');
+    // Mixed weights A (1.0), B (0.4), D (0.1) + D (0.1) where IEEE-754 addition order differs
+    // without canonical sorting (0.1 + 0.1 + 0.4 + 1.0 vs 1.0 + 0.4 + 0.1 + 0.1)
+    const q1 = evaluateInMemoryTextSearch([row], vectorDef, 'alpha beta gamma delta', 'websearch');
+    const q2 = evaluateInMemoryTextSearch([row], vectorDef, 'delta gamma beta alpha', 'websearch');
+    const q3 = evaluateInMemoryTextSearch([row], vectorDef, 'beta delta alpha gamma', 'websearch');
     expect(q1[0]?.score).toBe(q2[0]?.score);
     expect(q2[0]?.score).toBe(q3[0]?.score);
 
-    // Query >20 distinct vector definitions against the same row cleanly (bounded extra cache)
+    // Single-read accessor invalidation: changing an accessor-backed field reads it only once
+    let getterCalls = 0;
+    let currentTitle = 'first';
+    const accRow: Record<string, unknown> = { body: 'stable' };
+    Object.defineProperty(accRow, 'title', {
+      enumerable: true,
+      get() {
+        getterCalls += 1;
+        return currentTitle;
+      },
+    });
+    expect(evaluateInMemoryTextSearch([accRow], vectorDef, 'first', 'websearch')).toHaveLength(1);
+    expect(getterCalls).toBe(1);
+    currentTitle = 'second';
+    getterCalls = 0;
+    expect(evaluateInMemoryTextSearch([accRow], vectorDef, 'second', 'websearch')).toHaveLength(1);
+    expect(getterCalls).toBe(1);
+
+    // Exercise >20 distinct field-name keys (>16 extra-vector cap) cleanly
+    const wideRow: Record<string, string> = {};
+    for (let i = 0; i < 24; i++) {
+      wideRow[`f_${i}`] = `tok${i}`;
+    }
     for (let i = 0; i < 24; i++) {
       const dynamicVec: SearchVectorDefinition = {
         config: 'english',
-        columns: [
-          { field: 'title', weight: i % 2 === 0 ? 'A' : 'B' },
-          { field: 'body', weight: i % 3 === 0 ? 'C' : 'D' },
-        ],
+        columns: [{ field: `f_${i}`, weight: i % 2 === 0 ? 'A' : 'B' }],
         indexName: `dyn_vec_${i}`,
       };
-      const matches = evaluateInMemoryTextSearch([row], dynamicVec, 'alpha', 'websearch');
+      const matches = evaluateInMemoryTextSearch([wideRow], dynamicVec, `tok${i}`, 'websearch');
       expect(matches).toHaveLength(1);
     }
+    // Re-querying an evicted early extra vector still produces accurate results
+    const evictedVec: SearchVectorDefinition = {
+      config: 'english',
+      columns: [{ field: 'f_1', weight: 'B' }],
+      indexName: 'dyn_vec_1',
+    };
+    const reRead = evaluateInMemoryTextSearch([wideRow], evictedVec, 'tok1', 'websearch');
+    expect(reRead).toHaveLength(1);
+    expect(reRead[0]?.score).toBeCloseTo(0.4);
   });
 });

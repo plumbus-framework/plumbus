@@ -410,37 +410,17 @@ function normalizeWeightedColumns(def: SearchVectorDefinition): {
   return { cols, defKey };
 }
 
-function isCachedDocumentValid(
-  entry: CachedDocumentTokens,
-  record: Record<string, unknown>,
-  cols: NormalizedWeightedColumn[],
-): boolean {
-  const len = cols.length;
-  if (entry.rawValues.length !== len) return false;
-  for (let i = 0; i < len; i++) {
-    const col = cols[i];
-    if (!col) return false;
-    const raw = record[col.field];
-    if (!Object.is(raw, entry.rawValues[i])) return false;
-    // Non-primitive field values may be mutated in place without changing identity.
-    if (raw !== null && typeof raw === 'object') return false;
-  }
-  return true;
-}
-
-function buildCachedDocumentTokens(
-  record: Record<string, unknown>,
+function buildCachedDocumentTokensFromValues(
+  rawValues: unknown[],
   cols: NormalizedWeightedColumn[],
 ): CachedDocumentTokens {
-  const rawValues: unknown[] = new Array(cols.length);
   const tokens: string[] = [];
   const bestWeightByToken = new Map<string, number>();
 
   for (let i = 0; i < cols.length; i++) {
     const col = cols[i];
     if (!col) continue;
-    const raw = record[col.field];
-    rawValues[i] = raw;
+    const raw = rawValues[i];
     if (raw == null) continue;
     const parts = String(raw).toLowerCase().split(TOKEN_SPLIT_RE);
     const weightScore = col.weightScore;
@@ -458,6 +438,55 @@ function buildCachedDocumentTokens(
   return { rawValues, tokens, bestWeightByToken };
 }
 
+function buildCachedDocumentTokens(
+  record: Record<string, unknown>,
+  cols: NormalizedWeightedColumn[],
+): CachedDocumentTokens {
+  const len = cols.length;
+  const rawValues: unknown[] = new Array(len);
+  for (let i = 0; i < len; i++) {
+    const col = cols[i];
+    rawValues[i] = col ? record[col.field] : undefined;
+  }
+  return buildCachedDocumentTokensFromValues(rawValues, cols);
+}
+
+/**
+ * Validate a cached document entry against `record` in a single read pass.
+ * On a cache hit, returns the existing entry with zero allocations; on any
+ * field change (or non-primitive field value), captures the already-read values
+ * and reads each remaining column at most once so accessor-backed fields are
+ * never evaluated twice per search call.
+ */
+function validateOrRebuildDocumentTokens(
+  entry: CachedDocumentTokens,
+  record: Record<string, unknown>,
+  cols: NormalizedWeightedColumn[],
+): CachedDocumentTokens {
+  const len = cols.length;
+  if (entry.rawValues.length !== len) {
+    return buildCachedDocumentTokens(record, cols);
+  }
+  for (let i = 0; i < len; i++) {
+    const col = cols[i];
+    if (!col) return buildCachedDocumentTokens(record, cols);
+    const raw = record[col.field];
+    if (!Object.is(raw, entry.rawValues[i]) || (raw !== null && typeof raw === 'object')) {
+      const rawValues: unknown[] = new Array(len);
+      for (let k = 0; k < i; k++) {
+        rawValues[k] = entry.rawValues[k];
+      }
+      rawValues[i] = raw;
+      for (let k = i + 1; k < len; k++) {
+        const nextCol = cols[k];
+        rawValues[k] = nextCol ? record[nextCol.field] : undefined;
+      }
+      return buildCachedDocumentTokensFromValues(rawValues, cols);
+    }
+  }
+  return entry;
+}
+
 function getDocumentTokens(
   row: unknown,
   cols: NormalizedWeightedColumn[],
@@ -470,16 +499,19 @@ function getDocumentTokens(
   const cached = documentTokenCache.get(record);
   if (cached !== undefined) {
     if (cached.defKey === defKey) {
-      if (isCachedDocumentValid(cached.entry, record, cols)) {
-        return cached.entry;
+      const resolved = validateOrRebuildDocumentTokens(cached.entry, record, cols);
+      if (resolved !== cached.entry) {
+        cached.entry = resolved;
       }
-      const rebuilt = buildCachedDocumentTokens(record, cols);
-      cached.entry = rebuilt;
-      return rebuilt;
+      return resolved;
     }
     const extraEntry = cached.extra?.get(defKey);
-    if (extraEntry !== undefined && isCachedDocumentValid(extraEntry, record, cols)) {
-      return extraEntry;
+    if (extraEntry !== undefined) {
+      const resolved = validateOrRebuildDocumentTokens(extraEntry, record, cols);
+      if (resolved !== extraEntry) {
+        cached.extra?.set(defKey, resolved);
+      }
+      return resolved;
     }
     const rebuilt = buildCachedDocumentTokens(record, cols);
     if (!cached.extra) {

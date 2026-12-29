@@ -53,8 +53,10 @@ describe('maskSensitiveValues', () => {
     const result = maskSensitiveValues(clean, ['email', 'ssn', 'password']) as typeof clean;
     expect(result).not.toBe(clean);
     expect(result).toEqual(clean);
-    expect(result.createdAt).toBe(createdAt);
-    expect(result.pattern).toBe(pattern);
+    expect(result.createdAt).toEqual(createdAt);
+    expect(result.createdAt).not.toBe(createdAt);
+    expect(result.pattern).toEqual(pattern);
+    expect(result.pattern).not.toBe(pattern);
     expect(result.nested).not.toBe(clean.nested);
     expect(result.tags).not.toBe(clean.tags);
 
@@ -85,7 +87,8 @@ describe('maskSensitiveValues', () => {
     // Clean sibling subtrees are fresh snapshots isolated from post-log mutations
     expect(result.meta).not.toBe(cleanSibling);
     expect(result.meta).toEqual(cleanSibling);
-    expect(result.createdAt).toBe(createdAt);
+    expect(result.createdAt).toEqual(createdAt);
+    expect(result.createdAt).not.toBe(createdAt);
     expect(result.users[1]).not.toBe(input.users[1]);
     expect(result.users[1]).toEqual(input.users[1]);
     // Deeply nested sensitive field is masked
@@ -156,5 +159,46 @@ describe('maskSensitiveValues', () => {
     const maskedNullProto = maskSensitiveValues(nullProto, ['token']) as Record<string, unknown>;
     expect(maskedNullProto).toEqual({ token: LOG_MASK_TOKEN, ok: 1 });
     expect(nullProto.token).toBe('abc');
+  });
+
+  it('clones plain Date/RegExp, masks Date/RegExp with own properties, and omits own enumerable toJSON()', () => {
+    const plainDate = new Date('2026-01-01T00:00:00.000Z');
+    const plainRe = /abc/gi;
+    const maskedPlain = maskSensitiveValues({ d: plainDate, r: plainRe }, ['secret']) as Record<
+      string,
+      unknown
+    >;
+    expect(maskedPlain.d).toBeInstanceOf(Date);
+    expect(maskedPlain.d).not.toBe(plainDate);
+    expect((maskedPlain.d as Date).toISOString()).toBe('2026-01-01T00:00:00.000Z');
+    plainDate.setTime(0);
+    expect((maskedPlain.d as Date).toISOString()).toBe('2026-01-01T00:00:00.000Z');
+
+    expect(maskedPlain.r).toBeInstanceOf(RegExp);
+    expect(maskedPlain.r).not.toBe(plainRe);
+    (plainRe as unknown as Record<string, unknown>).secret = 'post-log-secret';
+    expect(JSON.parse(JSON.stringify(maskedPlain.r))).toEqual({});
+
+    const annotatedRe = Object.assign(/xyz/, { secret: 'leaked', ok: 1 });
+    const maskedAnnotatedRe = maskSensitiveValues({ r: annotatedRe }, ['secret']) as Record<
+      string,
+      unknown
+    >;
+    expect(JSON.parse(JSON.stringify(maskedAnnotatedRe))).toEqual({
+      r: { secret: LOG_MASK_TOKEN, ok: 1 },
+    });
+
+    const ownToJson = {
+      secret: 'top-secret',
+      publicField: 'safe',
+      toJSON() {
+        return { leaked: 'top-secret' };
+      },
+    };
+    const maskedOwnToJson = maskSensitiveValues(ownToJson, ['secret']) as Record<string, unknown>;
+    expect(JSON.parse(JSON.stringify(maskedOwnToJson))).toEqual({
+      secret: LOG_MASK_TOKEN,
+      publicField: 'safe',
+    });
   });
 });
