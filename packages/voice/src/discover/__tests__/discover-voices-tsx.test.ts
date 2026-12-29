@@ -45,4 +45,79 @@ describe('discoverVoices outside compiled mode', () => {
   it('loads a .js voice that imports a TypeScript helper, as voice 0.6.0 did', async () => {
     expect(discoveredNames(await appWithJsVoiceUsingTsHelper())).toEqual(['interviewer']);
   });
+
+  it('skips tsx for plain .js voices and loads many voices concurrently in deterministic sorted order', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'plumbus-voices-js-'));
+    directories.push(root);
+    await mkdir(join(root, 'app/voices'), { recursive: true });
+    await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'app', type: 'module' }));
+    const expected = Array.from({ length: 20 }, (_, i) => `v_${String(i).padStart(2, '0')}`);
+    for (const name of [...expected].reverse()) {
+      await writeFile(
+        join(root, `app/voices/${name}.js`),
+        `export const voice = { kind: 'voice', name: ${JSON.stringify(name)} };`,
+      );
+    }
+
+    const loader = `export async function resolve(s, c, n) {
+      const r = await n(s, c);
+      if (/\\/(tsx|esbuild)\\//.test(r.url)) throw new Error('unexpected tsx load: ' + r.url);
+      return r;
+    }`;
+    const script = `
+      import { register } from 'node:module';
+      register('data:text/javascript,' + encodeURIComponent(${JSON.stringify(loader)}), import.meta.url);
+      const { discoverVoices } = await import(${JSON.stringify(pathToFileURL(built).href)});
+      const voices = await discoverVoices({ appRoot: ${JSON.stringify(root)} });
+      process.stdout.write(JSON.stringify(voices.map((v) => v.name)));
+    `;
+    const out = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+      encoding: 'utf8',
+    });
+    expect(JSON.parse(out)).toEqual(expected);
+  });
+
+  it('lazily registers tsx for non-erasable TS (enum) and extensionless relative imports, and skips broken files cleanly', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'plumbus-voices-enum-'));
+    directories.push(root);
+    await mkdir(join(root, 'app/voices'), { recursive: true });
+    await mkdir(join(root, 'app/shared'), { recursive: true });
+    await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'app', type: 'module' }));
+    await writeFile(
+      join(root, 'app/shared/names.ts'),
+      `export enum VoiceKey { Concierge = 'concierge' }`,
+    );
+    await writeFile(join(root, 'app/voices/a-broken.ts'), `export const broken = ((;`);
+    await writeFile(
+      join(root, 'app/voices/b-concierge.ts'),
+      `import { VoiceKey } from '../shared/names';\nexport const v = { kind: 'voice', name: VoiceKey.Concierge };`,
+    );
+    expect(discoveredNames(root)).toEqual(['concierge']);
+  });
+
+  it('resolves tsconfig.json compilerOptions.paths for .ts voices', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'plumbus-voices-paths-'));
+    directories.push(root);
+    await mkdir(join(root, 'app/voices'), { recursive: true });
+    await mkdir(join(root, 'app/shared'), { recursive: true });
+    await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'app', type: 'module' }));
+    await writeFile(
+      join(root, 'tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: {
+          baseUrl: '.',
+          paths: { '@voice-shared/*': ['./app/shared/*'] },
+        },
+      }),
+    );
+    await writeFile(
+      join(root, 'app/shared/label.ts'),
+      `export const LABEL: string = 'aliased-voice';`,
+    );
+    await writeFile(
+      join(root, 'app/voices/aliased.ts'),
+      `import { LABEL } from '@voice-shared/label';\nexport const v = { kind: 'voice', name: LABEL };`,
+    );
+    expect(discoveredNames(root)).toEqual(['aliased-voice']);
+  });
 });

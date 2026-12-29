@@ -21,12 +21,55 @@ export function readJson<T = unknown>(filePath: string): T {
   return JSON.parse(raw) as T;
 }
 
+export interface WriteFileOptions {
+  exclusive?: boolean;
+  /**
+   * Scoped cache of ancestor directories already verified not to be symlinks
+   * during the current operation. Never share across unrelated operations.
+   */
+  verifiedDirs?: Set<string>;
+  /**
+   * Skip redundant `assertNoSymlinkPath` when the caller just validated the exact
+   * target path via `resolveGeneratedPath`. `O_NOFOLLOW` is still always enforced.
+   */
+  skipSymlinkCheck?: boolean;
+}
+
+function recordCreatedDirs(dir: string, verifiedDirs: Set<string>): void {
+  let current = path.resolve(dir);
+  const root = path.parse(current).root;
+  while (current !== root && !verifiedDirs.has(current)) {
+    verifiedDirs.add(current);
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+}
+
 /** Write content to a file, creating directories if needed */
-export function writeFile(filePath: string, content: string, exclusive = false): void {
-  assertNoSymlinkPath(filePath);
-  const dir = path.dirname(filePath);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
+export function writeFile(
+  filePath: string,
+  content: string,
+  exclusiveOrOptions: boolean | WriteFileOptions = false,
+): void {
+  const options: WriteFileOptions =
+    typeof exclusiveOrOptions === 'boolean'
+      ? { exclusive: exclusiveOrOptions }
+      : exclusiveOrOptions;
+  const exclusive = options.exclusive ?? false;
+  const verifiedDirs = options.verifiedDirs;
+
+  if (!options.skipSymlinkCheck) {
+    assertNoSymlinkPath(filePath, verifiedDirs);
+  }
+  const dir = path.dirname(path.resolve(filePath));
+  if (!verifiedDirs?.has(dir)) {
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    if (verifiedDirs) {
+      recordCreatedDirs(dir, verifiedDirs);
+    }
   }
   const descriptor = fs.openSync(
     filePath,

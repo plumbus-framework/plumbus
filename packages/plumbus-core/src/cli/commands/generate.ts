@@ -558,6 +558,9 @@ export function generateAll(
   sharedTypesDir?: string,
 ): string[] {
   const generated: string[] = [];
+  // Scoped strictly to this generateAll() run: caches verified existing ancestor
+  // directories while still checking every target file and uncached directory.
+  const verifiedDirs = new Set<string>();
 
   // Capability types (input/output interfaces + CapabilityName union)
   const capabilityTypeLines = [
@@ -567,7 +570,8 @@ export function generateAll(
     '',
     generateCapabilityNameType(capabilities),
   ];
-  writeFile(path.join(outputDir, 'capability-types.ts'), capabilityTypeLines.join('\n\n'));
+  const capabilityTypesContent = capabilityTypeLines.join('\n\n');
+  writeFile(path.join(outputDir, 'capability-types.ts'), capabilityTypesContent, { verifiedDirs });
   generated.push('capability-types.ts');
 
   // Client functions
@@ -581,7 +585,7 @@ export function generateAll(
     '',
     ...capabilities.map(generateClientFunction),
   ];
-  writeFile(path.join(outputDir, 'clients', 'api.ts'), clientLines.join('\n\n'));
+  writeFile(path.join(outputDir, 'clients', 'api.ts'), clientLines.join('\n\n'), { verifiedDirs });
   generated.push('clients/api.ts');
 
   // React hooks
@@ -602,7 +606,7 @@ export function generateAll(
     '',
     ...capabilities.map(generateReactHook),
   ];
-  writeFile(path.join(outputDir, 'clients', 'hooks.ts'), hookLines.join('\n\n'));
+  writeFile(path.join(outputDir, 'clients', 'hooks.ts'), hookLines.join('\n\n'), { verifiedDirs });
   generated.push('clients/hooks.ts');
 
   // OpenAPI spec
@@ -615,7 +619,9 @@ export function generateAll(
     info: { title: 'Plumbus API', version: '0.1.0' },
     paths,
   };
-  writeFile(path.join(outputDir, 'openapi.json'), JSON.stringify(openApi, null, 2));
+  writeFile(path.join(outputDir, 'openapi.json'), JSON.stringify(openApi, null, 2), {
+    verifiedDirs,
+  });
   generated.push('openapi.json');
 
   // Manifest
@@ -624,12 +630,15 @@ export function generateAll(
     generatedAt: new Date().toISOString(),
     capabilities: capabilities.map(generateManifestEntry),
   };
-  writeFile(path.join(outputDir, 'manifest.json'), JSON.stringify(manifest, null, 2));
+  writeFile(path.join(outputDir, 'manifest.json'), JSON.stringify(manifest, null, 2), {
+    verifiedDirs,
+  });
   generated.push('manifest.json');
 
   writeFile(
     path.join(outputDir, 'capability-graph.md'),
     generateCapabilityGraphMarkdown(capabilities),
+    { verifiedDirs },
   );
   generated.push('capability-graph.md');
 
@@ -640,47 +649,51 @@ export function generateAll(
   writeFile(
     path.join(outputDir, 'consumers-manifest.json'),
     JSON.stringify(consumerManifest, null, 2),
+    { verifiedDirs },
   );
   generated.push('consumers-manifest.json');
 
   // MCP manifest + skill files
   const mcpRegistry = new CapabilityRegistry();
+  const mcpCapabilities: CapabilityContract[] = [];
   for (const cap of capabilities) {
     if (isMcpExposed(cap)) {
       mcpRegistry.register(cap);
+      mcpCapabilities.push(cap);
     }
   }
   const mcpManifest = buildMcpManifest(mcpRegistry);
-  writeFile(path.join(outputDir, 'mcp-manifest.json'), JSON.stringify(mcpManifest, null, 2));
+  writeFile(path.join(outputDir, 'mcp-manifest.json'), JSON.stringify(mcpManifest, null, 2), {
+    verifiedDirs,
+  });
   generated.push('mcp-manifest.json');
 
-  for (const cap of capabilities.filter(isMcpExposed)) {
+  for (const cap of mcpCapabilities) {
     assertPathSegment(cap.domain);
     assertPathSegment(cap.name);
-    const skillDir = path.join(outputDir, 'skills', cap.domain);
-    const skillPath = resolveGeneratedPath(
-      outputDir,
-      path.relative(outputDir, path.join(skillDir, `${toKebabCase(cap.name)}.md`)),
-    );
-    writeFile(skillPath, renderSkillFile(cap));
-    generated.push(path.join('skills', cap.domain, `${toKebabCase(cap.name)}.md`));
+    const relSkillPath = path.join('skills', cap.domain, `${toKebabCase(cap.name)}.md`);
+    const skillPath = resolveGeneratedPath(outputDir, relSkillPath, verifiedDirs);
+    writeFile(skillPath, renderSkillFile(cap), { verifiedDirs, skipSymlinkCheck: true });
+    generated.push(relSkillPath);
   }
 
   // Entity types
   const entityTypesContent = generateEntityTypeFile(entities);
-  writeFile(path.join(outputDir, 'entity-types.ts'), entityTypesContent);
+  writeFile(path.join(outputDir, 'entity-types.ts'), entityTypesContent, { verifiedDirs });
   generated.push('entity-types.ts');
 
   // PlumbusRegistry augmentation (.d.ts)
   const declarationContent = generatePlumbusDeclaration(capabilities, events, flows, entities);
-  writeFile(path.join(outputDir, 'plumbus.d.ts'), declarationContent);
+  writeFile(path.join(outputDir, 'plumbus.d.ts'), declarationContent, { verifiedDirs });
   generated.push('plumbus.d.ts');
 
   // In monorepo mode, also write shared types to libs/shared/types/
   if (sharedTypesDir) {
-    writeFile(path.join(sharedTypesDir, 'entity-types.ts'), entityTypesContent);
-    writeFile(path.join(sharedTypesDir, 'capability-types.ts'), capabilityTypeLines.join('\n\n'));
-    writeFile(path.join(sharedTypesDir, 'plumbus.d.ts'), declarationContent);
+    writeFile(path.join(sharedTypesDir, 'entity-types.ts'), entityTypesContent, { verifiedDirs });
+    writeFile(path.join(sharedTypesDir, 'capability-types.ts'), capabilityTypesContent, {
+      verifiedDirs,
+    });
+    writeFile(path.join(sharedTypesDir, 'plumbus.d.ts'), declarationContent, { verifiedDirs });
   }
 
   return generated;
