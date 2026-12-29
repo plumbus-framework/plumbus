@@ -106,9 +106,10 @@ export function createJwtAdapter(config: JwtAdapterConfig): AuthAdapter {
       const token = extractBearerToken(authorizationHeader);
       if (!token) return null;
 
-      if (config.secret !== cachedSecret) {
-        cachedSecret = config.secret;
-        cachedSecretKey = Buffer.from(cachedSecret, 'utf8');
+      const nextSecret = config.secret;
+      if (nextSecret !== cachedSecret) {
+        cachedSecretKey = Buffer.from(nextSecret, 'utf8');
+        cachedSecret = nextSecret;
       }
 
       const verified = verifyJwtHs256(token, cachedSecretKey);

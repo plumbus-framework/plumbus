@@ -307,4 +307,94 @@ describe('EntityRegistry', () => {
     expect(betaDesc?.configurable).toBe(true);
     expect(dsDefine.Beta?.findById).toBeTypeOf('function');
   });
+
+  it('does not recurse infinitely when restoring an unmaterialized entity descriptor', () => {
+    const registry = new EntityRegistry();
+    registry.registerAll([makeEntity('Alpha'), makeEntity('Beta')]);
+    const auth = { userId: 'u1', roles: ['user'], scopes: [], provider: 'test', tenantId: 't1' };
+
+    const ds = registry.createDataService({ db: {} as any, auth });
+    const origAlphaDesc = Object.getOwnPropertyDescriptor(ds, 'Alpha');
+    expect(origAlphaDesc?.get).toBeTypeOf('function');
+    if (!origAlphaDesc) {
+      throw new Error('Expected Alpha descriptor to be defined');
+    }
+
+    // Replace Alpha with a mock, then restore the original unmaterialized descriptor
+    const mockRepo = { mocked: true } as any;
+    Object.defineProperty(ds, 'Alpha', {
+      value: mockRepo,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+    expect(ds.Alpha).toBe(mockRepo);
+
+    Object.defineProperty(ds, 'Alpha', origAlphaDesc);
+    const restoredRepo = ds.Alpha;
+    expect(restoredRepo).toBeDefined();
+    expect(restoredRepo).not.toBe(mockRepo);
+    expect(restoredRepo?.findById).toBeTypeOf('function');
+    // Subsequent accesses return the same memoized repository without recursing
+    expect(ds.Alpha).toBe(restoredRepo);
+
+    // Wrapping an unmaterialized descriptor getter also works without recursing or clobbering
+    const origBetaDesc = Object.getOwnPropertyDescriptor(ds, 'Beta');
+    let wrapperCalls = 0;
+    Object.defineProperty(ds, 'Beta', {
+      enumerable: true,
+      configurable: true,
+      get() {
+        wrapperCalls++;
+        return origBetaDesc?.get?.call(this);
+      },
+    });
+    const betaRepo = ds.Beta;
+    expect(betaRepo?.findById).toBeTypeOf('function');
+    expect(ds.Beta).toBe(betaRepo);
+    expect(wrapperCalls).toBe(2);
+  });
+
+  it('forwards proxy receiver to custom getters and setters while entities are unmaterialized', () => {
+    const registry = new EntityRegistry();
+    registry.registerAll([makeEntity('Alpha'), makeEntity('Beta')]);
+    const auth = { userId: 'u1', roles: ['user'], scopes: [], provider: 'test', tenantId: 't1' };
+
+    // Custom getter returning `this.Alpha` while Alpha is still lazy
+    const dsGet = registry.createDataService({ db: {} as any, auth }) as Record<string, any>;
+    Object.defineProperty(dsGet, 'alias', {
+      enumerable: true,
+      configurable: true,
+      get() {
+        return this.Alpha;
+      },
+    });
+    const viaAlias = dsGet.alias;
+    expect(viaAlias).toBeDefined();
+    expect(viaAlias.findById).toBeTypeOf('function');
+    expect(dsGet.Alpha).toBe(viaAlias);
+
+    // Custom setter assigning `this.Alpha` while Alpha is still lazy
+    const dsSet = registry.createDataService({ db: {} as any, auth }) as Record<string, any>;
+    Object.defineProperty(dsSet, 'alias', {
+      enumerable: true,
+      configurable: true,
+      get() {
+        return this.Alpha;
+      },
+      set(value: unknown) {
+        this.Alpha = value;
+      },
+    });
+    const mockRepo = { customAssigned: true };
+    dsSet.alias = mockRepo;
+    expect(dsSet.Alpha).toBe(mockRepo);
+    expect(dsSet.alias).toBe(mockRepo);
+
+    // Subsequent reassignment through the custom setter updates the already-materialized property
+    const mockRepo2 = { customAssigned: 2 };
+    dsSet.alias = mockRepo2;
+    expect(dsSet.Alpha).toBe(mockRepo2);
+    expect(dsSet.alias).toBe(mockRepo2);
+  });
 });

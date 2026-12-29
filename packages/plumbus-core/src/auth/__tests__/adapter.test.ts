@@ -474,4 +474,22 @@ describe('JWT fast-path edge cases', () => {
     });
     expect(await liveAdapter.authenticate(`Bearer ${shortToken}`)).toMatchObject({ userId: 'u1' });
   });
+
+  it('never falls back to the previous cached secret key after config.secret becomes invalid', async () => {
+    const liveConfig = { secret: TEST_SECRET };
+    const liveAdapter = createJwtAdapter(liveConfig);
+    const token = signedJwt(TEST_SECRET, {
+      sub: 'u1',
+      exp: Math.floor(Date.now() / 1000) + 3600,
+    });
+
+    expect(await liveAdapter.authenticate(`Bearer ${token}`)).toMatchObject({ userId: 'u1' });
+
+    liveConfig.secret = undefined as unknown as string;
+
+    // 1st, 2nd, and 3rd calls must all fail rather than reusing the old cachedSecretKey
+    await expect(liveAdapter.authenticate(`Bearer ${token}`)).rejects.toThrow();
+    await expect(liveAdapter.authenticate(`Bearer ${token}`)).rejects.toThrow();
+    await expect(liveAdapter.authenticate(`Bearer ${token}`)).rejects.toThrow();
+  });
 });

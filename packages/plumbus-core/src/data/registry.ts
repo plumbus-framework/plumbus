@@ -131,6 +131,7 @@ export class EntityRegistry {
     const meta = this.meta;
     const snapshotSize = meta.size;
     const cache: Record<string, Repository> = {};
+    let materialized: Map<string, Repository> | undefined;
     let deleted: Set<string> | undefined;
     let hasCustomKeys = false;
     const registry = this;
@@ -142,32 +143,38 @@ export class EntityRegistry {
     };
 
     const getOrCreate = (prop: string, entry: RegisteredEntityMeta): Repository => {
-      if (Object.hasOwn(cache, prop)) {
-        return cache[prop] as Repository;
+      let repo = materialized?.get(prop);
+      if (repo === undefined) {
+        repo = createRepository({
+          entity: entry.entity,
+          table: entry.table,
+          db: options.db,
+          auth: options.auth,
+          audit: options.audit,
+          bypassTenantScope: options.bypassTenantScope,
+          encryptionKey: options.encryptionKey,
+          maskedFields: entry.maskedFields,
+          maskedFieldSet: entry.maskedFieldSet,
+          encryptedFields: entry.encryptedFields,
+          exactDecimals: entry.exactDecimals,
+        });
+        if (!materialized) materialized = new Map();
+        materialized.set(prop, repo);
       }
-      const repo = createRepository({
-        entity: entry.entity,
-        table: entry.table,
-        db: options.db,
-        auth: options.auth,
-        audit: options.audit,
-        bypassTenantScope: options.bypassTenantScope,
-        encryptionKey: options.encryptionKey,
-        maskedFields: entry.maskedFields,
-        maskedFieldSet: entry.maskedFieldSet,
-        encryptedFields: entry.encryptedFields,
-        exactDecimals: entry.exactDecimals,
-      });
-      cache[prop] = repo;
+      if (!Object.hasOwn(cache, prop) && !deleted?.has(prop) && Object.isExtensible(cache)) {
+        Object.defineProperty(cache, prop, {
+          value: repo,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      }
       return repo;
     };
 
     const proxy: DataService = new Proxy(cache, {
       get(target, prop, receiver) {
-        if (typeof prop === 'string') {
-          if (Object.hasOwn(target, prop)) {
-            return target[prop];
-          }
+        if (typeof prop === 'string' && !Object.hasOwn(target, prop)) {
           const entry = getEntry(prop);
           if (entry !== undefined) {
             return getOrCreate(prop, entry);
@@ -183,22 +190,20 @@ export class EntityRegistry {
         return Reflect.has(target, prop);
       },
       set(target, prop, value, receiver) {
-        if (receiver !== proxy) {
-          return Reflect.set(target, prop, value, receiver);
+        if (
+          receiver === proxy &&
+          typeof prop === 'string' &&
+          !Object.hasOwn(target, prop) &&
+          getEntry(prop) !== undefined
+        ) {
+          return Reflect.defineProperty(target, prop, {
+            value,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
         }
-        const ok = Reflect.set(target, prop, value);
-        if (ok) {
-          if (typeof prop === 'string') {
-            deleted?.delete(prop);
-            const entry = meta.get(prop);
-            if (entry === undefined || entry.index >= snapshotSize) {
-              hasCustomKeys = true;
-            }
-          } else {
-            hasCustomKeys = true;
-          }
-        }
-        return ok;
+        return Reflect.set(target, prop, value, receiver);
       },
       defineProperty(target, prop, descriptor) {
         let descToApply = descriptor;
