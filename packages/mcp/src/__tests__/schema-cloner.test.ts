@@ -1130,5 +1130,52 @@ describe('schema cloner: Round 6 isolation, cycles, toJSON nesting, and built-in
       cloneToolDefinition(makeDefinition({ m: badHookMap })),
     ) as { m: Map<string, unknown> };
     expect(clonedBadHookMap.m.has('second')).toBe(false);
+
+    // (h) R15 regressions:
+    // - Cyclic extra properties on a finite Date / boxed primitive stay in hidden state
+    //   and never leak `cyclic` or stale clones into unrelated visible siblings or same-class fields
+    const r15Shared = {
+      secret: 'RAW',
+      toJSON(k: string) {
+        return k === 'a' ? this : 'ok';
+      },
+    };
+    const cyclicDate = Object.assign(new Date(0), { a: r15Shared }) as Date & {
+      a: unknown;
+      self?: unknown;
+    };
+    cyclicDate.self = cyclicDate;
+    const clonedCyclicDate = fieldDefault(
+      cloneToolDefinition(makeDefinition({ date: cyclicDate, b: r15Shared })),
+    ) as { date: Date & { self?: unknown }; b: unknown };
+    expect(clonedCyclicDate.b).toBe('ok');
+    expect(clonedCyclicDate.date.self).toBe(clonedCyclicDate.date);
+
+    const ownerRoot: Record<string, unknown> = {};
+    ownerRoot.created = Object.assign(new Date(0), { owner: ownerRoot });
+    ownerRoot.a = r15Shared;
+    ownerRoot.b = r15Shared;
+    const clonedOwnerRoot = fieldDefault(cloneToolDefinition(makeDefinition(ownerRoot))) as {
+      created: Date & { owner: unknown };
+      b: unknown;
+    };
+    expect(clonedOwnerRoot.b).toBe('ok');
+    expect(clonedOwnerRoot.created.owner).toBe(clonedOwnerRoot);
+
+    let r15HolderCalls = 0;
+    class R15Holder {
+      date = Object.assign(new Date(0), { a: r15Shared });
+      c = {
+        toJSON() {
+          r15HolderCalls += 1;
+          return r15HolderCalls === 1 ? { c: this } : {};
+        },
+      };
+      b = r15Shared;
+    }
+    const clonedR15Holder = fieldDefault(
+      cloneToolDefinition(makeDefinition({ o: new R15Holder() })),
+    ) as { o: { b: unknown } };
+    expect(clonedR15Holder.o.b).toBe('ok');
   });
 });

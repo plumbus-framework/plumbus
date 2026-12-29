@@ -844,7 +844,11 @@ function cloneNonPlainObject(
     if (cloned !== undefined) {
       recordClone(state, value, cloned);
       const skipIndexLength = value instanceof String ? value.length : undefined;
-      copyOwnEnumerableProperties(value, cloned, depth, state, toJsonCtx, skipIndexLength);
+      // Extra own properties on plain finite Dates and boxed primitives without a
+      // custom `toJSON` are never visited by `JSON.stringify`, so clone them in
+      // hidden state to avoid polluting visible reuse or `state.cyclic`.
+      const extraPropState = hasCallableToJson(value) ? state : hiddenContentState(state);
+      copyOwnEnumerableProperties(value, cloned, depth, extraPropState, toJsonCtx, skipIndexLength);
     }
   }
   // Class instances, and proxies or prototype-only imitations of built-ins.
