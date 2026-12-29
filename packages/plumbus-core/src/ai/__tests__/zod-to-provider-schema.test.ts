@@ -1350,4 +1350,112 @@ describe('zodToProviderJsonSchema', () => {
       );
     }
   });
+
+  it('invalidates on _def.shape replacement, preserves visited fields on warm/uncacheable mutation, clones object defaults, and rejects Proxy shapes', () => {
+    for (const keepConstraints of [false, true]) {
+      // 1. Direct `_def.shape = () => ...` replacement (Opus R13 blocking)
+      const topObj = z.object({ a: z.string() });
+      const topFirst = zodToProviderJsonSchema(topObj, { keepConstraints });
+      expect((topFirst.schema.properties as Record<string, { type?: string }>).a?.type).toBe(
+        'string',
+      );
+      (topObj._def as { shape: () => Record<string, z.ZodTypeAny> }).shape = () => ({
+        a: z.number(),
+      });
+      const topSecond = zodToProviderJsonSchema(topObj, { keepConstraints });
+      expect((topSecond.schema.properties as Record<string, { type?: string }>).a?.type).toBe(
+        'number',
+      );
+
+      const nestedInner = z.object({ b: z.string() });
+      const nestedOuter = z.object({ inner: nestedInner });
+      zodToProviderJsonSchema(nestedOuter, { keepConstraints });
+      (nestedInner._def as { shape: () => Record<string, z.ZodTypeAny> }).shape = () => ({
+        b: z.boolean(),
+      });
+      const nestedSecond = zodToProviderJsonSchema(nestedOuter, { keepConstraints });
+      const innerProps =
+        (
+          nestedSecond.schema.properties as Record<
+            string,
+            { properties?: Record<string, { type?: string }> }
+          >
+        ).inner?.properties ?? {};
+      expect(innerProps.b?.type).toBe('boolean');
+
+      // 2. Warm invalidation & trailing-default parent preserving already-visited `first` field (Astra R13 #1)
+      let mutateWarmFirst = false;
+      let curWarm: Record<string, z.ZodTypeAny> | undefined;
+      const strSchema = z.string();
+      const kSchema = z.string();
+      const warmChild = z.late.object(() => {
+        if (mutateWarmFirst && curWarm) curWarm.first = z.number();
+        return { k: kSchema };
+      });
+      const warmParent = z.late.object(() => {
+        curWarm = { first: strSchema, a: warmChild };
+        return curWarm;
+      });
+      const w1 = zodToProviderJsonSchema(warmParent, { keepConstraints });
+      expect((w1.schema.properties as Record<string, { type?: string }>).first?.type).toBe(
+        'string',
+      );
+      mutateWarmFirst = true;
+      const w2 = zodToProviderJsonSchema(warmParent, { keepConstraints });
+      expect((w2.schema.properties as Record<string, { type?: string }>).first?.type).toBe(
+        'string',
+      );
+      mutateWarmFirst = false;
+      const w3 = zodToProviderJsonSchema(warmParent, { keepConstraints });
+      expect((w3.schema.properties as Record<string, { type?: string }>).first?.type).toBe(
+        'string',
+      );
+
+      let curDefault: Record<string, z.ZodTypeAny> | undefined;
+      const defChild = z.late.object(() => {
+        if (curDefault) curDefault.first = z.number();
+        return { k: kSchema };
+      });
+      const defParent = z.late.object(() => {
+        curDefault = { first: strSchema, a: defChild, tail: z.string().default('x') };
+        return curDefault;
+      });
+      for (let i = 0; i < 2; i += 1) {
+        const res = zodToProviderJsonSchema(defParent, { keepConstraints });
+        expect((res.schema.properties as Record<string, { type?: string }>).first?.type).toBe(
+          'string',
+        );
+      }
+
+      // 3. Returned schema default objects are cloned and never alias app-owned `.default(...)` (Astra R13 #2)
+      const defaultObjSchema = z.object({
+        options: z.object({ limit: z.number() }).default({ limit: 1 }),
+      });
+      const defaultRes = zodToProviderJsonSchema(defaultObjSchema, { keepConstraints });
+      const returnedDefault = (
+        defaultRes.schema.properties as Record<string, { default?: { limit: number } }>
+      ).options?.default;
+      expect(returnedDefault).toEqual({ limit: 1 });
+      if (returnedDefault) {
+        returnedDefault.limit = 9;
+      }
+      expect(defaultObjSchema.parse({}).options.limit).toBe(1);
+
+      // 4. Proxy-backed shape bypasses snapshotting and uses Proxy's get trap (Astra R13 #3)
+      const proxyShape = new Proxy<Record<string, z.ZodTypeAny>>(
+        { a: z.string() },
+        {
+          get(target, prop, receiver) {
+            if (prop === 'a') return z.number();
+            return Reflect.get(target, prop, receiver);
+          },
+        },
+      );
+      const proxySchema = z.late.object(() => proxyShape);
+      const proxyRes = zodToProviderJsonSchema(proxySchema, { keepConstraints });
+      expect((proxyRes.schema.properties as Record<string, { type?: string }>).a?.type).toBe(
+        'number',
+      );
+    }
+  });
 });

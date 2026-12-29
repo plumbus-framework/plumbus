@@ -1,3 +1,4 @@
+import { types as nodeTypes } from 'node:util';
 import type { z } from 'zod';
 import {
   ignoreOverride,
@@ -241,15 +242,65 @@ function normalizeSchemaNode(value: unknown, path: string, state: NormalizationS
 
   if (!state.keepConstraints) stripScalarLimits(schema);
 
+  function cloneDefaultValue(value: unknown, seen = new WeakSet<object>()): unknown {
+    if (value === null || typeof value !== 'object') return value;
+    if (seen.has(value)) return value;
+    if (value instanceof Date) return new Date(value.getTime());
+    if (value instanceof RegExp) return new RegExp(value.source, value.flags);
+    if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return value;
+    if (Array.isArray(value)) {
+      seen.add(value);
+      try {
+        const out = new Array<unknown>(value.length);
+        for (let i = 0; i < value.length; i += 1) {
+          out[i] = cloneDefaultValue(value[i], seen);
+        }
+        return out;
+      } finally {
+        seen.delete(value);
+      }
+    }
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      return value;
+    }
+    seen.add(value);
+    try {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        const cloned = cloneDefaultValue(v, seen);
+        if (k === '__proto__') {
+          Object.defineProperty(out, k, {
+            value: cloned,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        } else {
+          out[k] = cloned;
+        }
+      }
+      return out;
+    } finally {
+      seen.delete(value);
+    }
+  }
+
   for (const [key, child] of Object.entries(schema)) {
     if (
       key === 'properties' ||
       key === 'items' ||
       key === 'prefixItems' ||
       key === 'anyOf' ||
-      key === 'allOf' ||
-      key === 'default'
+      key === 'allOf'
     ) {
+      continue;
+    }
+    if (key === 'default') {
+      // Clone plain default data so caller mutations on the returned schema cannot alias
+      // and corrupt the application's Zod `.default(...)` object, without normalizing
+      // schema keywords inside the default value.
+      schema.default = cloneDefaultValue(child);
       continue;
     }
     if (isRecord(child) || Array.isArray(child)) {
@@ -308,7 +359,7 @@ const defaultSchemaCache = new WeakMap<z.ZodTypeAny, CachedProviderSchemaEntry>(
 const keepConstraintsSchemaCache = new WeakMap<z.ZodTypeAny, CachedProviderSchemaEntry>();
 
 function isPlainShapeObject(value: unknown): value is Record<string, unknown> {
-  if (!isRecord(value)) return false;
+  if (!isRecord(value) || nodeTypes.isProxy(value)) return false;
   const proto = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
 }
@@ -317,6 +368,7 @@ interface ObjectShapeSnapshot {
   snapshot: unknown;
   rawShape: Record<string, unknown> | null;
   expectedFields: Array<readonly [string, unknown]> | null;
+  liveHybridShape?: Record<string, unknown>;
 }
 
 function createObjectShapeSnapshot(shape: unknown): ObjectShapeSnapshot {
@@ -345,6 +397,7 @@ function createObjectShapeSnapshot(shape: unknown): ObjectShapeSnapshot {
 
 function doesArraySlotMatch(arr: unknown[], index: number, expected: unknown): boolean {
   if (
+    nodeTypes.isProxy(arr) ||
     Object.getPrototypeOf(arr) !== Array.prototype ||
     Object.getOwnPropertyDescriptor(arr, Symbol.iterator) !== undefined ||
     index >= arr.length
@@ -400,22 +453,73 @@ function validateAncestorSlots(
  * Re-snapshot any prefetched/snapshotted object whose live `rawShape` was mutated
  * after its `shapeFn()` ran (e.g. an earlier field removed/replaced a sibling on a
  * parent or grandparent shape), without calling `shapeFn()` a second time.
+ *
+ * Fields already visited before the mutation occurred (indices `< visitedCount`) keep
+ * their snapshotted value from when they were visited, matching `origin/main`'s
+ * left-to-right evaluation order so a later child mutating an earlier field does not
+ * overwrite the earlier field.
  */
 function refreshMutatedSnapshots(
   snapshots: Map<unknown, ObjectShapeSnapshot>,
   excludeShared: ReadonlySet<Record<string, unknown>>,
-): void {
+  visitedFieldCounts?: ReadonlyMap<unknown, number>,
+): boolean {
+  let mutated = false;
   for (const [def, snap] of snapshots) {
     if (snap.rawShape === null || excludeShared.has(snap.rawShape)) continue;
-    const current = createObjectShapeSnapshot(snap.rawShape);
+    const rawShape = snap.rawShape;
+    const current = createObjectShapeSnapshot(rawShape);
     if (
       snap.expectedFields === null ||
       current.expectedFields === null ||
       !doFieldsMatch(current.expectedFields, snap.expectedFields)
     ) {
-      snapshots.set(def, current);
+      mutated = true;
+      const visitedCount = visitedFieldCounts?.get(def) ?? 0;
+      if (visitedCount > 0 && snap.expectedFields !== null && current.expectedFields !== null) {
+        const visitedValues = new Map<string, unknown>();
+        const limit = Math.min(visitedCount, snap.expectedFields.length);
+        for (let i = 0; i < limit; i += 1) {
+          const pair = snap.expectedFields[i];
+          if (pair) visitedValues.set(pair[0], pair[1]);
+        }
+        const mergedShape: Record<string, unknown> = Object.create(null);
+        const mergedFields: Array<readonly [string, unknown]> = [];
+        const liveHybridShape: Record<string, unknown> = Object.create(null);
+        // Preserve already-visited keys in their original order (even if removed from rawShape).
+        for (let i = 0; i < limit; i += 1) {
+          const pair = snap.expectedFields[i];
+          if (!pair) continue;
+          mergedShape[pair[0]] = pair[1];
+          mergedFields.push([pair[0], pair[1]]);
+          liveHybridShape[pair[0]] = pair[1];
+        }
+        // Append remaining current keys, reading them live from rawShape on uncacheable paths.
+        const currentFields: ReadonlyArray<readonly [string, unknown]> = current.expectedFields;
+        for (let i = 0; i < currentFields.length; i += 1) {
+          const entry = currentFields[i];
+          if (!entry || visitedValues.has(entry[0])) continue;
+          const key = entry[0];
+          mergedShape[key] = entry[1];
+          mergedFields.push([key, entry[1]]);
+          Object.defineProperty(liveHybridShape, key, {
+            enumerable: true,
+            configurable: true,
+            get: () => (Object.hasOwn(rawShape, key) ? rawShape[key] : undefined),
+          });
+        }
+        snapshots.set(def, {
+          snapshot: mergedShape,
+          rawShape,
+          expectedFields: mergedFields,
+          liveHybridShape,
+        });
+      } else {
+        snapshots.set(def, current);
+      }
     }
   }
+  return mutated;
 }
 
 function collectSharedRawShapes(...maps: readonly ReadonlyMap<unknown, ObjectShapeSnapshot>[]): {
@@ -461,6 +565,7 @@ function validateObjectGuards(
   objectGuards: readonly ObjectShapeGuard[],
   collectionGuards: readonly CollectionGuard[],
   prefetchedShapes: Map<unknown, ObjectShapeSnapshot>,
+  visitedFieldCounts: Map<unknown, number>,
 ): boolean {
   const hasCollections = collectionGuards.length > 0;
   // Validate all collections once up front so external mutations (e.g. enum/union edits)
@@ -469,9 +574,14 @@ function validateObjectGuards(
     return false;
   }
   const liveRawShapes = new Map<unknown, Record<string, unknown>>();
+  const guardFieldIndex = new Map<unknown, Map<string, number>>();
   for (let i = 0; i < objectGuards.length; i += 1) {
     const guard = objectGuards[i];
     if (!guard) return false;
+    // Detect direct replacement of `def.shape = () => ...` (e.g. mutated ZodObject definitions).
+    if (!isRecord(guard.def) || guard.def.shape !== guard.shapeFn) {
+      return false;
+    }
     // Check only the active slot at each enclosing ancestor level (O(depth) = O(1) per guard),
     // using this pass's `liveRawShapes` so fresh parent objects from `z.late.object()` are checked
     // against their current instance rather than a prior call's obsolete object.
@@ -481,11 +591,33 @@ function validateObjectGuards(
     ) {
       return false;
     }
+    // Record how many fields of each enclosing parent object were already read (0..idx inclusive)
+    // before this child guard's shapeFn() executes.
+    for (let s = 0; s < guard.ancestorSlots.length; s += 1) {
+      const slot = guard.ancestorSlots[s];
+      if (slot && slot.kind === 'object') {
+        const idxMap = guardFieldIndex.get(slot.def);
+        const idx = idxMap?.get(slot.key);
+        if (idx !== undefined) {
+          const visited = idx + 1;
+          const prev = visitedFieldCounts.get(slot.def) ?? 0;
+          if (visited > prev) visitedFieldCounts.set(slot.def, visited);
+        }
+      }
+    }
     const snap = createObjectShapeSnapshot(guard.shapeFn());
     if (snap.rawShape !== null) {
       liveRawShapes.set(guard.def, snap.rawShape);
     }
     prefetchedShapes.set(guard.def, snap);
+    if (snap.expectedFields !== null) {
+      const idxMap = new Map<string, number>();
+      for (let f = 0; f < snap.expectedFields.length; f += 1) {
+        const pair = snap.expectedFields[f];
+        if (pair) idxMap.set(pair[0], f);
+      }
+      guardFieldIndex.set(guard.def, idxMap);
+    }
     if (snap.expectedFields === null || !doFieldsMatch(snap.expectedFields, guard.expectedFields)) {
       return false;
     }
@@ -525,6 +657,7 @@ function snapshotObjectShape(
 function snapshotPlainArray(arr: unknown): unknown[] | null {
   if (
     !Array.isArray(arr) ||
+    nodeTypes.isProxy(arr) ||
     Object.getPrototypeOf(arr) !== Array.prototype ||
     Object.getOwnPropertyDescriptor(arr, Symbol.iterator) !== undefined
   ) {
@@ -545,6 +678,7 @@ function snapshotPlainArray(arr: unknown): unknown[] | null {
 
 function doesArrayMatchGuard(arr: unknown[], expected: readonly unknown[]): boolean {
   if (
+    nodeTypes.isProxy(arr) ||
     Object.getPrototypeOf(arr) !== Array.prototype ||
     Object.getOwnPropertyDescriptor(arr, Symbol.iterator) !== undefined ||
     arr.length !== expected.length
@@ -628,6 +762,7 @@ function inspectSchemaForCache(
   collectionGuards: CollectionGuard[],
   snapshottedShapes: Map<unknown, ObjectShapeSnapshot>,
   prefetchedShapes: ReadonlyMap<unknown, ObjectShapeSnapshot>,
+  visitedFieldCounts: Map<unknown, number>,
   seen = new Set<unknown>(),
   activeSlotStack: AncestorSlotGuard[] = [],
 ): boolean {
@@ -688,6 +823,10 @@ function inspectSchemaForCache(
             return false;
           }
         }
+        const prevVisited = visitedFieldCounts.get(def) ?? 0;
+        if (i + 1 > prevVisited) {
+          visitedFieldCounts.set(def, i + 1);
+        }
         const fieldSlot: AncestorSlotGuard = {
           kind: 'object',
           def,
@@ -704,6 +843,7 @@ function inspectSchemaForCache(
             collectionGuards,
             snapshottedShapes,
             prefetchedShapes,
+            visitedFieldCounts,
             seen,
             activeSlotStack,
           );
@@ -723,6 +863,7 @@ function inspectSchemaForCache(
         collectionGuards,
         snapshottedShapes,
         prefetchedShapes,
+        visitedFieldCounts,
         seen,
         activeSlotStack,
       );
@@ -756,6 +897,7 @@ function inspectSchemaForCache(
         collectionGuards,
         snapshottedShapes,
         prefetchedShapes,
+        visitedFieldCounts,
         seen,
         activeSlotStack,
       );
@@ -768,6 +910,7 @@ function inspectSchemaForCache(
         collectionGuards,
         snapshottedShapes,
         prefetchedShapes,
+        visitedFieldCounts,
         seen,
         activeSlotStack,
       );
@@ -798,6 +941,7 @@ function inspectSchemaForCache(
             collectionGuards,
             snapshottedShapes,
             prefetchedShapes,
+            visitedFieldCounts,
             seen,
             activeSlotStack,
           );
@@ -817,6 +961,7 @@ function inspectSchemaForCache(
         collectionGuards,
         snapshottedShapes,
         prefetchedShapes,
+        visitedFieldCounts,
         seen,
         activeSlotStack,
       );
@@ -854,6 +999,7 @@ function inspectSchemaForCache(
             collectionGuards,
             snapshottedShapes,
             prefetchedShapes,
+            visitedFieldCounts,
             seen,
             activeSlotStack,
           );
@@ -874,6 +1020,7 @@ function inspectSchemaForCache(
           collectionGuards,
           snapshottedShapes,
           prefetchedShapes,
+          visitedFieldCounts,
           seen,
           activeSlotStack,
         ) &&
@@ -883,6 +1030,7 @@ function inspectSchemaForCache(
           collectionGuards,
           snapshottedShapes,
           prefetchedShapes,
+          visitedFieldCounts,
           seen,
           activeSlotStack,
         )
@@ -896,6 +1044,7 @@ function inspectSchemaForCache(
           collectionGuards,
           snapshottedShapes,
           prefetchedShapes,
+          visitedFieldCounts,
           seen,
           activeSlotStack,
         ) &&
@@ -905,6 +1054,7 @@ function inspectSchemaForCache(
           collectionGuards,
           snapshottedShapes,
           prefetchedShapes,
+          visitedFieldCounts,
           seen,
           activeSlotStack,
         )
@@ -916,6 +1066,7 @@ function inspectSchemaForCache(
         collectionGuards,
         snapshottedShapes,
         prefetchedShapes,
+        visitedFieldCounts,
         seen,
         activeSlotStack,
       );
@@ -927,6 +1078,7 @@ function inspectSchemaForCache(
           collectionGuards,
           snapshottedShapes,
           prefetchedShapes,
+          visitedFieldCounts,
           seen,
           activeSlotStack,
         ) &&
@@ -936,6 +1088,7 @@ function inspectSchemaForCache(
           collectionGuards,
           snapshottedShapes,
           prefetchedShapes,
+          visitedFieldCounts,
           seen,
           activeSlotStack,
         )
@@ -972,39 +1125,63 @@ export function zodToProviderJsonSchema(
   const keepConstraints = options.keepConstraints === true;
   const cache = keepConstraints ? keepConstraintsSchemaCache : defaultSchemaCache;
   const prefetchedShapes = new Map<unknown, ObjectShapeSnapshot>();
+  const visitedFieldCounts = new Map<unknown, number>();
+  let warmHadMutation = false;
   const cached = cache.get(zodSchema);
   if (cached) {
     // Revalidate collection guards at boundaries and O(1) active ancestor slots before
     // each object shape getter so neither external mutations nor an earlier `z.late.object()`
     // getter can invoke a removed union/tuple/object getter or return stale output.
-    if (validateObjectGuards(cached.objectGuards, cached.collectionGuards, prefetchedShapes)) {
+    if (
+      validateObjectGuards(
+        cached.objectGuards,
+        cached.collectionGuards,
+        prefetchedShapes,
+        visitedFieldCounts,
+      )
+    ) {
       return cached.result;
     }
     cache.delete(zodSchema);
     // Any prefetched parent whose live `rawShape` was mutated by a child getter during
-    // warm validation must reflect its current live fields (without re-invoking `shapeFn()`).
-    refreshMutatedSnapshots(prefetchedShapes, collectSharedRawShapes(prefetchedShapes).shared);
+    // warm validation must reflect its current live fields (preserving already-visited
+    // earlier fields, without re-invoking `shapeFn()`).
+    warmHadMutation = refreshMutatedSnapshots(
+      prefetchedShapes,
+      collectSharedRawShapes(prefetchedShapes).shared,
+      visitedFieldCounts,
+    );
   }
 
   const objectGuards: ObjectShapeGuard[] = [];
   const collectionGuards: CollectionGuard[] = [];
   const snapshottedShapes = new Map<unknown, ObjectShapeSnapshot>();
-  const isCacheable = inspectSchemaForCache(
+  let isCacheable = inspectSchemaForCache(
     zodSchema,
     objectGuards,
     collectionGuards,
     snapshottedShapes,
     prefetchedShapes,
+    visitedFieldCounts,
   );
   const { owners: rawShapeOwners, shared: sharedRawShapes } = collectSharedRawShapes(
     prefetchedShapes,
     snapshottedShapes,
   );
-  if (!isCacheable) {
-    // Refresh every inspected parent/grandparent snapshot whose live `rawShape` was mutated
-    // before inspection exited (e.g. sibling removal or multi-level parent/grandparent edits).
-    refreshMutatedSnapshots(snapshottedShapes, sharedRawShapes);
-    refreshMutatedSnapshots(prefetchedShapes, sharedRawShapes);
+  // Check whether any inspected parent shape was mutated by a descendant getter during
+  // inspection (e.g. a later `z.late.object()` modifying an earlier field on its parent).
+  const inspectionMutated = refreshMutatedSnapshots(
+    snapshottedShapes,
+    sharedRawShapes,
+    visitedFieldCounts,
+  );
+  const prefetchMutated = refreshMutatedSnapshots(
+    prefetchedShapes,
+    sharedRawShapes,
+    visitedFieldCounts,
+  );
+  if (warmHadMutation || inspectionMutated || prefetchMutated) {
+    isCacheable = false;
   }
 
   const raw = zodToJsonSchema(zodSchema, {
@@ -1045,13 +1222,13 @@ export function zodToProviderJsonSchema(
           }
         }
       }
-      // On uncacheable schemas, pass the live `rawShape` when it is not shared across distinct
-      // objects so `parseObjectDef`'s per-field `def.shape()[k]` reads observe live sibling
-      // mutations identically to `origin/main`. On cacheable schemas, always use `snap.snapshot`
-      // so the converted output matches the exact fields pinned in `objectGuards`.
+      // On uncacheable schemas, pass `liveHybridShape` (if earlier visited fields were
+      // mutated so they keep their pre-mutation values while unvisited fields read live)
+      // or the live `rawShape` when not shared across distinct objects. On cacheable
+      // schemas, always use `snap.snapshot` so output matches `objectGuards`.
       const shapeForConvert =
         !isCacheable && snap && snap.rawShape !== null && !sharedRawShapes.has(snap.rawShape)
-          ? snap.rawShape
+          ? (snap.liveHybridShape ?? snap.rawShape)
           : snap?.snapshot;
       const newItem: Seen = { def, path: refs.currentPath, jsonSchema: undefined };
       refs.seen.set(def, newItem);
