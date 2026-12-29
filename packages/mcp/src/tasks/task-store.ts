@@ -3,11 +3,6 @@ import type { ExecutionContext } from '@plumbus/core';
 type McpTaskRepository = {
   create: (data: Record<string, unknown>) => Promise<unknown>;
   update: (id: string, updates: Record<string, unknown>) => Promise<unknown>;
-  /** Optional bulk update (single DB round-trip) when supported by a repository implementation. */
-  updateMany?: (
-    query: Record<string, unknown>,
-    updates: Record<string, unknown>,
-  ) => Promise<unknown>;
   findById: (id: string) => Promise<unknown | null>;
   findMany: (
     query?: Record<string, unknown>,
@@ -17,7 +12,27 @@ type McpTaskRepository = {
 
 const PAGE_SIZE = 100;
 const FIND_LIVE_CONCURRENCY = 8;
-const CLEAR_BINDING_CONCURRENCY = 25;
+/** Process-wide cap on concurrent background `clearSessionBinding` updates to avoid starving the DB pool. */
+const CLEAR_BINDING_CONCURRENCY = 4;
+
+let activeClearUpdates = 0;
+const clearSlotWaiters: Array<() => void> = [];
+
+async function withClearSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (activeClearUpdates >= CLEAR_BINDING_CONCURRENCY) {
+    await new Promise<void>((resolve) => {
+      clearSlotWaiters.push(resolve);
+    });
+  }
+  activeClearUpdates += 1;
+  try {
+    return await fn();
+  } finally {
+    activeClearUpdates -= 1;
+    const next = clearSlotWaiters.shift();
+    if (next) next();
+  }
+}
 
 /**
  * Run `fn` over `items` with at most `concurrency` in-flight promises.
@@ -190,8 +205,9 @@ export async function findLiveTaskIds(
 
 /**
  * Durable mode only: clear `sessionBinding` on the rows bound to `sessionBinding` (a session
- * ended cleanly), so they fall back to the user + tenant check. Uses `repo.updateMany` when
- * available; otherwise clears pages of 100 with bounded concurrency (25 in-flight updates).
+ * ended cleanly), so they fall back to the user + tenant check. Clears pages of 100 up to
+ * `maxRows` with a process-wide cap of 4 concurrent background updates so simultaneous session
+ * closures cannot starve the PostgreSQL connection pool.
  */
 export async function clearSessionBinding(
   ctx: ExecutionContext,
@@ -201,20 +217,13 @@ export async function clearSessionBinding(
 ): Promise<void> {
   if (maxRows <= 0) return;
   const repo = mcpTaskRepo(ctx);
-  // Fast path for repositories exposing bulk `updateMany(query, updates)`.
-  // Standard Plumbus `Repository.updateWhere(id, predicate, updates)` is single-row CAS,
-  // so standard repositories use the bounded-concurrency loop below.
-  if (typeof repo.updateMany === 'function') {
-    await repo.updateMany({ userId, sessionBinding }, { sessionBinding: null });
-    return;
-  }
   for (let cleared = 0; cleared < maxRows; ) {
     const remaining = maxRows - cleared;
     const limit = Math.min(PAGE_SIZE, remaining);
     const rows = (await repo.findMany({ userId, sessionBinding }, { limit })) as McpTaskRow[];
     const bound = rows.filter((row) => row.sessionBinding === sessionBinding).slice(0, remaining);
     await runBounded(bound, CLEAR_BINDING_CONCURRENCY, async (row) => {
-      await repo.update(row.id, { sessionBinding: null });
+      await withClearSlot(() => repo.update(row.id, { sessionBinding: null }));
     });
     cleared += bound.length;
     if (rows.length < limit || bound.length === 0) return;

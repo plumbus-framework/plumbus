@@ -16,7 +16,7 @@ function asCtx(repo: Record<string, unknown>): ExecutionContext {
 }
 
 describe('mcpTaskEntity & mcpTaskEntityWithSessionBinding indexes', () => {
-  it('compiles default mcpTaskEntity with composite userId indexes and all names <= 63 bytes', () => {
+  it('compiles default mcpTaskEntity with composite userId/status index and all names <= 63 bytes', () => {
     const table = generateDrizzleSchema(mcpTaskEntity);
     const config = getTableConfig(table);
     const indexNames = config.indexes.map((i) => i.config.name);
@@ -24,7 +24,7 @@ describe('mcpTaskEntity & mcpTaskEntityWithSessionBinding indexes', () => {
     expect(config.columns.map((c) => c.name)).not.toContain('session_binding');
     expect(indexNames).toContain('mcp_task_tenant_id_idx');
     expect(indexNames).toContain('mcp_task_user_id_status_idx');
-    expect(indexNames).toContain('mcp_task_user_id_created_at_idx');
+    expect(indexNames).not.toContain('mcp_task_user_id_created_at_idx');
     expect(indexNames.some((n) => n.includes('session_binding'))).toBe(false);
     expect(new Set(indexNames).size).toBe(indexNames.length);
     for (const name of indexNames) {
@@ -32,7 +32,7 @@ describe('mcpTaskEntity & mcpTaskEntityWithSessionBinding indexes', () => {
     }
   });
 
-  it('compiles mcpTaskEntityWithSessionBinding with sessionBinding indexes and all names <= 63 bytes', () => {
+  it('compiles mcpTaskEntityWithSessionBinding with userId/status and userId/sessionBinding indexes and all names <= 63 bytes', () => {
     const table = generateDrizzleSchema(mcpTaskEntityWithSessionBinding);
     const config = getTableConfig(table);
     const indexNames = config.indexes.map((i) => i.config.name);
@@ -40,9 +40,9 @@ describe('mcpTaskEntity & mcpTaskEntityWithSessionBinding indexes', () => {
     expect(config.columns.map((c) => c.name)).toContain('session_binding');
     expect(indexNames).toContain('mcp_task_tenant_id_idx');
     expect(indexNames).toContain('mcp_task_user_id_status_idx');
-    expect(indexNames).toContain('mcp_task_user_id_created_at_idx');
     expect(indexNames).toContain('mcp_task_user_id_session_binding_idx');
-    expect(indexNames).toContain('mcp_task_session_binding_idx');
+    expect(indexNames).not.toContain('mcp_task_user_id_created_at_idx');
+    expect(indexNames).not.toContain('mcp_task_session_binding_idx');
     expect(new Set(indexNames).size).toBe(indexNames.length);
     for (const name of indexNames) {
       expect(Buffer.byteLength(name, 'utf8')).toBeLessThanOrEqual(63);
@@ -51,7 +51,7 @@ describe('mcpTaskEntity & mcpTaskEntityWithSessionBinding indexes', () => {
 });
 
 describe('clearSessionBinding', () => {
-  it('clears a huge session (500 bound tasks) across pages with bounded concurrency <= 25', async () => {
+  it('clears a huge session (500 bound tasks) across pages with bounded concurrency <= 4', async () => {
     const rows = new Map<string, { id: string; userId: string; sessionBinding: string | null }>();
     for (let i = 0; i < 500; i++) {
       rows.set(`t-${i}`, { id: `t-${i}`, userId: 'u1', sessionBinding: 'sha256:target' });
@@ -108,7 +108,7 @@ describe('clearSessionBinding', () => {
     expect(updateCalls).toBe(500);
     expect(findManyCalls).toBe(6); // 5 full pages of 100 + 1 empty trailing page
     expect(peakConcurrency).toBeGreaterThan(1);
-    expect(peakConcurrency).toBeLessThanOrEqual(25);
+    expect(peakConcurrency).toBeLessThanOrEqual(4);
     for (let i = 0; i < 500; i++) {
       expect(rows.get(`t-${i}`)?.sessionBinding).toBeNull();
     }
@@ -116,9 +116,20 @@ describe('clearSessionBinding', () => {
     expect(rows.get('other-user')?.sessionBinding).toBe('sha256:target');
   });
 
-  it('uses updateMany single-RTT fast path when the repository provides it', async () => {
-    let updateManyArgs: unknown[] | undefined;
-    let findManyCalled = false;
+  it('caps total concurrent updates at 4 process-wide even when multiple sessions close together', async () => {
+    const rows = new Map<string, { id: string; userId: string; sessionBinding: string | null }>();
+    for (let s = 0; s < 5; s++) {
+      for (let i = 0; i < 20; i++) {
+        rows.set(`s${s}-t${i}`, {
+          id: `s${s}-t${i}`,
+          userId: `u${s}`,
+          sessionBinding: `sha256:sess-${s}`,
+        });
+      }
+    }
+
+    let inFlight = 0;
+    let peakConcurrency = 0;
     const repo = {
       async create() {
         return {};
@@ -126,26 +137,72 @@ describe('clearSessionBinding', () => {
       async findById() {
         return null;
       },
-      async findMany() {
-        findManyCalled = true;
-        return [];
+      async findMany(q?: Record<string, unknown>, opts?: { limit?: number }) {
+        return [...rows.values()]
+          .filter((r) => r.userId === q?.userId && r.sessionBinding === q?.sessionBinding)
+          .slice(0, opts?.limit ?? 100);
       },
-      async update() {
-        throw new Error('should not call per-row update');
-      },
-      async updateMany(query: Record<string, unknown>, updates: Record<string, unknown>) {
-        updateManyArgs = [query, updates];
-        return 42;
+      async update(id: string, upd: Record<string, unknown>) {
+        inFlight++;
+        if (inFlight > peakConcurrency) peakConcurrency = inFlight;
+        try {
+          await delay(3);
+          const r = rows.get(id);
+          if (r) Object.assign(r, upd);
+          return r ? { ...r } : null;
+        } finally {
+          inFlight--;
+        }
       },
     };
 
-    await clearSessionBinding(asCtx(repo), 'u1', 'sha256:fast');
+    await Promise.all(
+      Array.from({ length: 5 }, (_, s) =>
+        clearSessionBinding(asCtx(repo), `u${s}`, `sha256:sess-${s}`),
+      ),
+    );
 
-    expect(findManyCalled).toBe(false);
-    expect(updateManyArgs).toEqual([
-      { userId: 'u1', sessionBinding: 'sha256:fast' },
-      { sessionBinding: null },
+    expect(peakConcurrency).toBeLessThanOrEqual(4);
+    for (const r of rows.values()) {
+      expect(r.sessionBinding).toBeNull();
+    }
+  });
+
+  it('ignores speculative updateMany and still enforces maxRows via bounded per-row updates', async () => {
+    const rows = new Map<string, { id: string; userId: string; sessionBinding: string | null }>([
+      ['t-1', { id: 't-1', userId: 'u1', sessionBinding: 'sha256:strict' }],
+      ['t-2', { id: 't-2', userId: 'u1', sessionBinding: 'sha256:strict' }],
+      ['t-3', { id: 't-3', userId: 'u1', sessionBinding: 'sha256:strict' }],
     ]);
+    let updateManyCalled = false;
+    const repo = {
+      async create() {
+        return {};
+      },
+      async findById() {
+        return null;
+      },
+      async findMany(q?: Record<string, unknown>, opts?: { limit?: number }) {
+        return [...rows.values()]
+          .filter((r) => r.userId === q?.userId && r.sessionBinding === q?.sessionBinding)
+          .slice(0, opts?.limit ?? 100);
+      },
+      async update(id: string, upd: Record<string, unknown>) {
+        const r = rows.get(id);
+        if (r) Object.assign(r, upd);
+        return r;
+      },
+      async updateMany() {
+        updateManyCalled = true;
+        return 3;
+      },
+    };
+
+    await clearSessionBinding(asCtx(repo), 'u1', 'sha256:strict', 1);
+
+    expect(updateManyCalled).toBe(false);
+    const remaining = [...rows.values()].filter((r) => r.sessionBinding !== null).length;
+    expect(remaining).toBe(2);
   });
 
   it('does not misuse Plumbus single-row updateWhere as a bulk update', async () => {
@@ -246,11 +303,11 @@ describe('clearSessionBinding', () => {
         inFlight++;
         const idx = Number(id.slice(2));
         try {
-          if (idx === 5) {
+          if (idx === 1) {
             await delay(2);
             throw new Error('DB connection dropped');
           }
-          if (idx >= 6 && idx < 25) {
+          if (idx >= 2 && idx < 6) {
             // Secondary concurrent rejections arriving after the first failure
             await delay(8);
             throw new Error(`Secondary failure on ${id}`);
@@ -270,7 +327,7 @@ describe('clearSessionBinding', () => {
       // Every in-flight promise must already be settled when clearSessionBinding rejects
       expect(inFlight).toBe(0);
       // Should have stopped scheduling remaining rows out of 100
-      expect(startedUpdates).toBeLessThan(60);
+      expect(startedUpdates).toBeLessThan(20);
       await delay(20);
       expect(unhandled).toEqual([]);
     } finally {

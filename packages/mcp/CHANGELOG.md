@@ -1,5 +1,10 @@
 # @plumbus/mcp changelog
 
+## Unreleased
+
+- **Composite indexes on `McpTask` entities.** `mcpTaskEntity` now defines `['userId', 'status']` and `mcpTaskEntityWithSessionBinding` defines `['userId', 'status']` and `['userId', 'sessionBinding']`. Existing deployments continue working without migrating, and running `plumbus migrate generate` + `plumbus migrate apply` activates the new indexes (on large tables, consider `CREATE INDEX CONCURRENTLY` because plain `CREATE INDEX` blocks concurrent writes while building).
+- **Bounded-concurrency session binding cleanup & parallel task queries.** `clearSessionBinding` clears durable bindings with a process-wide cap of 4 concurrent updates (avoiding PostgreSQL pool starvation when multiple sessions close together), `findLiveTaskIds` batches chunk lookups with bounded concurrency (8), durable `tasks/list` fetches session and unbound pages in parallel, and `tasks/cancel` reuses the row returned by `markStatus`.
+
 ## 0.7.5 — 2026-12-28
 
 Needs `@plumbus/core` 0.8.12 (peer `">=0.8.12 <0.9.0"`).
