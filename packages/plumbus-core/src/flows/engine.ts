@@ -1475,8 +1475,10 @@ export function createFlowEngine(config: FlowEngineConfig) {
                   await runSingleUpdate(item);
                 }
               } else {
-                // Eager builder already executed the batch update: await its result and
-                // reconcile partial updates instead of silently dropping them.
+                // Eager builder already executed the batch update: if every candidate was
+                // updated we know the exact set; for a partial update without `.returning()`
+                // no subsequent SELECT can distinguish our rows from concurrent same-ms
+                // resumes or claims, so fail closed and let the DB poll loop recover them.
                 const result = await whereResult;
                 const affected = getRowsAffected(result);
                 if (affected >= chunk.length) {
@@ -1484,65 +1486,10 @@ export function createFlowEngine(config: FlowEngineConfig) {
                     chunkResumed.push({ id: item.id, correlationId: item.correlationId });
                   }
                 } else if (affected > 0) {
-                  const chunkById = new Map(chunk.map((item) => [item.id, item]));
-                  // Only the database knows which candidates were updated. If this query
-                  // fails, let the error propagate: guessing would report and awaken
-                  // cancelled executions. The DB poll loop recovers the updated rows.
-                  const rechecked: unknown = await db
-                    .select({
-                      id: flowExecutionsTable.id,
-                      correlationId: flowExecutionsTable.correlationId,
-                      status: flowExecutionsTable.status,
-                      waitingForEvent: flowExecutionsTable.waitingForEvent,
-                      updatedAt: flowExecutionsTable.updatedAt,
-                    })
-                    .from(flowExecutionsTable)
-                    .where(
-                      and(
-                        inArray(flowExecutionsTable.id, [...chunkById.keys()]),
-                        eq(flowExecutionsTable.status, FlowStatus.Created),
-                        isNull(flowExecutionsTable.waitingForEvent),
-                        eq(flowExecutionsTable.updatedAt, now),
-                      ),
-                    );
-                  if (!Array.isArray(rechecked)) {
-                    throw new DataInternalError(
-                      'Could not determine which waiting flows were resumed',
-                      { eventType, candidates: chunk.length, affected },
-                    );
-                  }
-                  const seen = new Set<string>();
-                  const reconciled: Array<{ id: string; correlationId: string | null }> = [];
-                  for (const row of rechecked) {
-                    const item = chunkById.get(row.id);
-                    if (!item || seen.has(row.id)) continue;
-                    if (row.status !== FlowStatus.Created || row.waitingForEvent != null) continue;
-                    if (
-                      row.updatedAt != null &&
-                      new Date(row.updatedAt).getTime() !== now.getTime()
-                    ) {
-                      continue;
-                    }
-                    seen.add(row.id);
-                    reconciled.push({
-                      id: item.id,
-                      correlationId: row.correlationId ?? item.correlationId,
-                    });
-                  }
-                  if (reconciled.length !== affected) {
-                    throw new DataInternalError(
-                      'Could not determine which waiting flows were resumed',
-                      {
-                        eventType,
-                        candidates: chunk.length,
-                        affected,
-                        reconciled: reconciled.length,
-                      },
-                    );
-                  }
-                  for (const item of reconciled) {
-                    chunkResumed.push(item);
-                  }
+                  throw new DataInternalError(
+                    'Could not determine which waiting flows were resumed',
+                    { eventType, candidates: chunk.length, affected },
+                  );
                 }
               }
             }

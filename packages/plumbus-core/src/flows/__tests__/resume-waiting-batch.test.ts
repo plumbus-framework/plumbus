@@ -22,6 +22,7 @@ interface MockRow {
   retryCount: number;
   correlationId: string | null;
   state: unknown;
+  updatedAt?: Date;
 }
 
 function createBatchMockDb(rows: MockRow[], opts?: { onAfterSelect?: () => void }) {
@@ -658,14 +659,14 @@ describe('batched resumeWaitingByEvent', () => {
         stepDeps: { executeCapability: vi.fn(), evaluateCondition: () => true },
       });
 
-      const resumed = await engine.resumeWaitingByEvent(
-        'evt.ready',
-        { ok: true },
-        { tenantId: 'tenant-1' },
-      );
+      // Without `.returning()`, an eager partial update cannot reliably identify which
+      // rows it resumed, so it fails closed without publishing ambiguous wakes; the
+      // DB poll loop picks up the resumed Created rows.
+      await expect(
+        engine.resumeWaitingByEvent('evt.ready', { ok: true }, { tenantId: 'tenant-1' }),
+      ).rejects.toThrow('Could not determine which waiting flows were resumed');
 
-      expect(resumed).toEqual(['exec-2', 'exec-3']);
-      expect(woken).toEqual(['exec-2', 'exec-3']);
+      expect(woken).toEqual([]);
       expect(rows[0]?.status).toBe(FlowStatus.Cancelled);
       expect(rows[1]?.status).toBe(FlowStatus.Created);
       expect(rows[2]?.status).toBe(FlowStatus.Created);
@@ -787,22 +788,7 @@ describe('batched resumeWaitingByEvent', () => {
       });
     }
 
-    it.each([
-      ['throws', async () => Promise.reject(new Error('reconciliation query failed'))],
-      ['returns no row list', async () => undefined],
-      [
-        'returns more rows than affected (same-ms concurrent resume)',
-        async (rows: MockRow[]) =>
-          rows.map((r) => ({
-            id: r.id,
-            correlationId: r.correlationId,
-            status: FlowStatus.Created,
-            waitingForEvent: null,
-            updatedAt: rows[1]?.updatedAt,
-          })),
-      ],
-      ['returns fewer rows than affected (claimed before reconciliation)', async () => []],
-    ])('fails instead of guessing when an eager partial update cannot be reconciled: query %s', async (label, reconcile) => {
+    it('fails closed on eager partial update even under concurrent same-ms resume + claim races', async () => {
       const rows = [makeRow('exec-1'), makeRow('exec-2')];
       let selects = 0;
       const db = {
@@ -810,10 +796,13 @@ describe('batched resumeWaitingByEvent', () => {
           from: () => ({
             where: async () => {
               selects++;
-              if (selects > 1) return reconcile(rows);
               const snapshot = rows.map((r) => ({ ...r }));
-              // exec-1 is cancelled between the SELECT and the UPDATE
-              if (rows[0]) rows[0].status = FlowStatus.Cancelled;
+              // Concurrent resume marks exec-1 as Created before our UPDATE runs.
+              if (rows[0]) {
+                rows[0].status = FlowStatus.Created;
+                rows[0].waitingForEvent = null;
+                rows[0].updatedAt = new Date();
+              }
               return snapshot;
             },
           }),
@@ -821,7 +810,12 @@ describe('batched resumeWaitingByEvent', () => {
         update: () => ({
           set: (values: Record<string, unknown>) => ({
             returning: vi.fn(),
-            where: async (where: SQL) => applyUpdate(rows, values, where),
+            where: async (where: SQL) => {
+              const res = applyUpdate(rows, values, where);
+              // Immediately after our UPDATE resumes exec-2, another worker claims it.
+              if (rows[1]) rows[1].status = FlowStatus.Running;
+              return res;
+            },
           }),
         }),
       };
@@ -829,14 +823,10 @@ describe('batched resumeWaitingByEvent', () => {
 
       await expect(
         makeEngine(db, woken).resumeWaitingByEvent('evt.ready', {}, { tenantId: 'tenant-1' }),
-      ).rejects.toThrow(
-        label === 'throws'
-          ? 'reconciliation query failed'
-          : 'Could not determine which waiting flows were resumed',
-      );
-      expect(selects).toBe(2);
+      ).rejects.toThrow('Could not determine which waiting flows were resumed');
+      expect(selects).toBe(1);
       expect(woken).toEqual([]);
-      expect(rows.map((r) => r.status)).toEqual([FlowStatus.Cancelled, FlowStatus.Created]);
+      expect(rows.map((r) => r.status)).toEqual([FlowStatus.Created, FlowStatus.Running]);
     });
 
     it.each([
