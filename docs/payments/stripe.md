@@ -62,6 +62,14 @@ Charge status mapping: Checkout Session `open` → `open`, `expired` → `expire
 - Embedded pages use `ui_mode: embedded_page` and `return_url`; the client secret is only returned while the page is open.
 - The card-saving page takes cards only: Stripe needs a currency for other methods on setup pages, and saving is not tied to a currency.
 
+## Catalog sync
+
+- **Bounded parallelism & request pacing:** `syncCatalog`, `checkCatalog`, and `findPricesByLookupKey` cap concurrency at **5 in-flight requests** and share a single request-rate pacer (**20 req/s** across all phases, including batched lookup-key price queries of 10 keys per request) to stay safely under Stripe's 25 req/s sandbox and per-endpoint limits.
+- **HTTP `429` retry with backoff & jitter:** Because the `stripe` Node SDK does not automatically retry rate-limit responses, every catalog API call retries HTTP `429` / `rate_limit` / `Stripe-Rate-Limited-Reason` responses up to **3 times** with exponential backoff + jitter (respecting `Retry-After` when present) through the shared pacer. Non-429 errors (4xx/5xx/network) fail fast and settle in-flight requests cleanly.
+- **Per-product feature serialization:** Entitlement feature detach and attach mutations are grouped by product ID and executed strictly sequentially in **revoke-before-grant** order per product (avoiding Stripe `lock_timeout` errors and ensuring revokes complete before grants), while distinct products run concurrently.
+- **Meter aggregation validation timing:** During `syncCatalog`, active meters are listed and every configured meter's aggregation formula is validated upfront before Phase 2 product and meter writes begin (after Phase 1 entitlement feature reconciliation). `checkCatalog` reports any aggregation mismatch in `changes` without writing.
+- **Safe to re-run:** All catalog resources are matched by deterministic product IDs or stable lookup keys, so a sync interrupted by an error can always be re-run safely to finish reconciling the remaining changes.
+
 ## Stripe rules the config enforces
 
 From Stripe's Accounts v2 reference and Connect guides:

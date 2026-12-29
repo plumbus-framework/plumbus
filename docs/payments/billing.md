@@ -20,7 +20,9 @@ plumbus payments catalog check   # read-only; exit 1 when the provider differs (
 | A feature key | An entitlement feature with lookup key `plumbus:<appId>:feature:<key>`, attached to the products of the plans that list it |
 | A meter | A billing meter (by `eventName`), a product, and a metered price with lookup key `plumbus:<appId>:meter:<meter>` |
 
-Changing a price's amount, currency, or interval makes a **new** price that takes over the lookup key; the old one is archived. Existing subscribers keep paying the old price until they change plan (`changePlan` moves them to the current one). Renaming a plan key makes a new plan. A meter's aggregation cannot change at Stripe — `catalog sync` refuses and says so; use a new `eventName`.
+Changing a price's amount, currency, or interval makes a **new** price that takes over the lookup key; the old one is archived. Existing subscribers keep paying the old price until they change plan (`changePlan` moves them to the current one). Renaming a plan key makes a new plan. A meter's aggregation cannot change at Stripe — `catalog sync` checks every configured meter's aggregation upfront before Phase 2 product and meter writes (after Phase 1 entitlement features) and refuses if any differs; use a new `eventName`.
+
+With `@plumbus/payments-stripe`, `catalog sync` and `catalog check` run with bounded parallelism (at most 5 concurrent requests), shared request-rate pacing (at most 20 requests/second across all phases, staying below Stripe's 25 req/s sandbox and per-endpoint limits), and bounded HTTP `429` retries with exponential backoff and jitter (honoring `Retry-After`). Feature detach/attach mutations are serialized per product in revoke-before-grant order (preventing `lock_timeout` conflicts while still processing distinct products in parallel). Because products use deterministic IDs and features/prices use stable lookup keys, a sync that fails partway through is safe to re-run — re-running reconciles the remaining items without duplicating objects.
 
 `plumbus payments doctor --live` also reports an out-of-date catalog.
 

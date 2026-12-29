@@ -10,6 +10,8 @@
 //  • one billing Meter per meter, by event name
 
 import { createHash } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
+import { setTimeout as delay } from 'node:timers/promises';
 import { ErrorCode, PlumbusError } from '@plumbus/core';
 import type { CatalogInput, CatalogResult } from '@plumbus/payments';
 import Stripe from 'stripe';
@@ -18,8 +20,181 @@ import { idOf } from './mapping.js';
 /** Stripe filters prices by at most 10 lookup keys per request. */
 const LOOKUP_KEYS_PER_REQUEST = 10;
 
-/** Bounded parallelism for Stripe catalog & price lookups (safely below Stripe rate limits). */
-export const STRIPE_CATALOG_CONCURRENCY = 10;
+/**
+ * Bounded parallelism for Stripe catalog sync/check and lookup-key queries.
+ * Paired with shared request-rate pacing (`STRIPE_CATALOG_MAX_REQUESTS_PER_SECOND`
+ * = 20 req/s, below Stripe's 25 req/s sandbox and per-endpoint limit) and
+ * bounded HTTP 429 retry with exponential backoff + jitter (`withStripeRateLimitRetry`).
+ */
+export const STRIPE_CATALOG_CONCURRENCY = 5;
+
+/** Default request start-rate ceiling (req/s) shared across a catalog sync/check run. */
+export const STRIPE_CATALOG_MAX_REQUESTS_PER_SECOND = 20;
+
+/** Default maximum retry attempts for Stripe HTTP 429 rate-limit responses. */
+export const STRIPE_CATALOG_MAX_RATE_LIMIT_RETRIES = 3;
+
+/** Default base backoff delay (ms) for 429 retries when `Retry-After` is absent. */
+const STRIPE_CATALOG_RETRY_BASE_DELAY_MS = 250;
+
+/** Maximum single backoff delay (ms) for 429 retries (including `Retry-After`). */
+const STRIPE_CATALOG_RETRY_MAX_DELAY_MS = 10_000;
+
+export interface RequestPacer {
+  /** Wait until the next paced request slot is available. */
+  wait(): Promise<void>;
+}
+
+/**
+ * Create a lightweight request pacer that enforces a minimum interval between
+ * consecutive request starts across concurrent workers.
+ *
+ * Uses a serialized promise chain and monotonic timestamps so that even after
+ * event-loop pauses, request starts never burst above `maxRequestsPerSecond`.
+ */
+export function createRequestPacer(
+  maxRequestsPerSecond: number = STRIPE_CATALOG_MAX_REQUESTS_PER_SECOND,
+): RequestPacer {
+  if (!Number.isFinite(maxRequestsPerSecond) || maxRequestsPerSecond <= 0) {
+    return { wait: async () => {} };
+  }
+  const minIntervalMs = 1000 / maxRequestsPerSecond;
+  let tail: Promise<void> = Promise.resolve();
+  let lastDispatchedAt = -Infinity;
+
+  return {
+    wait(): Promise<void> {
+      const turn = tail.then(async () => {
+        const target = lastDispatchedAt + minIntervalMs;
+        let remaining = target - performance.now();
+        while (remaining > 0) {
+          await delay(Math.ceil(remaining));
+          remaining = target - performance.now();
+        }
+        lastDispatchedAt = performance.now();
+      });
+      tail = turn.catch(() => {});
+      return turn;
+    },
+  };
+}
+
+export interface RateLimitRetryOptions {
+  pacer?: RequestPacer;
+  maxRetries?: number;
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+  random?: () => number;
+}
+
+export interface CatalogExecutionOptions {
+  /** Shared request pacer; overrides `maxRequestsPerSecond` when provided. */
+  pacer?: RequestPacer;
+  /** Maximum Stripe request start rate (req/s). Defaults to 20; `Infinity` disables pacing. */
+  maxRequestsPerSecond?: number;
+  /** Maximum retries on Stripe HTTP 429 rate-limit responses. Defaults to 3. */
+  maxRateLimitRetries?: number;
+  /** Base backoff delay (ms) for 429 retries without `Retry-After`. Defaults to 250. */
+  retryBaseDelayMs?: number;
+  /** Maximum backoff delay (ms) for 429 retries. Defaults to 10_000. */
+  retryMaxDelayMs?: number;
+}
+
+function getHeader(headers: Record<string, string> | undefined, name: string): string | undefined {
+  if (!headers) return undefined;
+  const target = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === target) return value;
+  }
+  return undefined;
+}
+
+function isStripeRateLimitError(err: unknown): boolean {
+  if (typeof err !== 'object' || err === null) return false;
+  const record = err as {
+    statusCode?: unknown;
+    code?: unknown;
+    type?: unknown;
+    headers?: Record<string, string>;
+  };
+  if (record.statusCode === 429) return true;
+  if (record.code === 'rate_limit') return true;
+  if (record.type === 'StripeRateLimitError') return true;
+  const rateLimitedReason = getHeader(record.headers, 'stripe-rate-limited-reason');
+  return typeof rateLimitedReason === 'string' && rateLimitedReason.trim().length > 0;
+}
+
+function parseRetryAfterMs(err: unknown): number | null {
+  if (typeof err !== 'object' || err === null) return null;
+  const headers = (err as { headers?: Record<string, string> }).headers;
+  const raw = getHeader(headers, 'retry-after')?.trim();
+  if (!raw) return null;
+  const seconds = Number(raw);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return seconds * 1000;
+  }
+  const timestamp = Date.parse(raw);
+  if (Number.isFinite(timestamp)) {
+    return Math.max(0, timestamp - Date.now());
+  }
+  return null;
+}
+
+/**
+ * Execute a Stripe API call with optional request pacing and bounded retry for
+ * HTTP 429 rate-limit responses (which the `stripe` SDK does not automatically
+ * retry). Respects `Retry-After` when present and otherwise applies exponential
+ * backoff with equal jitter. Non-429 errors are rethrown immediately.
+ */
+export async function withStripeRateLimitRetry<T>(
+  fn: () => Promise<T>,
+  options: RateLimitRetryOptions = {},
+): Promise<T> {
+  const maxRetries = options.maxRetries ?? STRIPE_CATALOG_MAX_RATE_LIMIT_RETRIES;
+  const baseDelayMs = options.baseDelayMs ?? STRIPE_CATALOG_RETRY_BASE_DELAY_MS;
+  const maxDelayMs = options.maxDelayMs ?? STRIPE_CATALOG_RETRY_MAX_DELAY_MS;
+  const random = options.random ?? Math.random;
+
+  let attempt = 0;
+  while (true) {
+    if (options.pacer) await options.pacer.wait();
+    try {
+      return await fn();
+    } catch (err) {
+      if (!isStripeRateLimitError(err) || attempt >= maxRetries) {
+        throw err;
+      }
+      const retryAfterMs = parseRetryAfterMs(err);
+      const expDelay = Math.min(maxDelayMs, baseDelayMs * 2 ** attempt);
+      const backoffMs =
+        retryAfterMs !== null
+          ? Math.min(maxDelayMs, retryAfterMs * (1 + random() * 0.1))
+          : expDelay * (0.5 + random() * 0.5);
+      attempt += 1;
+      if (backoffMs > 0) {
+        await delay(Math.ceil(backoffMs));
+      }
+    }
+  }
+}
+
+function buildRetryOptions(
+  execOptions: CatalogExecutionOptions,
+  pacer: RequestPacer,
+): RateLimitRetryOptions {
+  return {
+    pacer,
+    ...(execOptions.maxRateLimitRetries !== undefined
+      ? { maxRetries: execOptions.maxRateLimitRetries }
+      : {}),
+    ...(execOptions.retryBaseDelayMs !== undefined
+      ? { baseDelayMs: execOptions.retryBaseDelayMs }
+      : {}),
+    ...(execOptions.retryMaxDelayMs !== undefined
+      ? { maxDelayMs: execOptions.retryMaxDelayMs }
+      : {}),
+  };
+}
 
 /**
  * Run `fn` over `items` with at most `concurrency` invocations in flight.
@@ -82,16 +257,22 @@ export async function findPricesByLookupKey(
   stripe: Stripe,
   lookupKeys: readonly string[],
   options: Stripe.RequestOptions = {},
+  execOptions: CatalogExecutionOptions = {},
 ): Promise<Map<string, Stripe.Price>> {
   const found = new Map<string, Stripe.Price>();
   const unique = [...new Set(lookupKeys)];
   if (unique.length === 0) return found;
+  const pacer = execOptions.pacer ?? createRequestPacer(execOptions.maxRequestsPerSecond);
+  const retryOptions = buildRetryOptions(execOptions, pacer);
   const chunks: string[][] = [];
   for (let i = 0; i < unique.length; i += LOOKUP_KEYS_PER_REQUEST) {
     chunks.push(unique.slice(i, i + LOOKUP_KEYS_PER_REQUEST));
   }
   const pages = await mapWithConcurrency(chunks, STRIPE_CATALOG_CONCURRENCY, (chunk) =>
-    stripe.prices.list({ lookup_keys: chunk, limit: LOOKUP_KEYS_PER_REQUEST }, options),
+    withStripeRateLimitRetry(
+      () => stripe.prices.list({ lookup_keys: chunk, limit: LOOKUP_KEYS_PER_REQUEST }, options),
+      retryOptions,
+    ),
   );
   for (const page of pages) {
     for (const price of page.data) {
@@ -110,9 +291,13 @@ function isMissing(err: unknown): boolean {
   );
 }
 
-async function retrieveProduct(stripe: Stripe, id: string): Promise<Stripe.Product | null> {
+async function retrieveProduct(
+  stripe: Stripe,
+  id: string,
+  callStripe: <T>(fn: () => Promise<T>) => Promise<T>,
+): Promise<Stripe.Product | null> {
   try {
-    return await stripe.products.retrieve(id);
+    return await callStripe(() => stripe.products.retrieve(id));
   } catch (err) {
     if (isMissing(err)) return null;
     throw err;
@@ -161,7 +346,13 @@ export async function reconcileCatalog(
   stripe: Stripe,
   input: CatalogInput,
   apply: boolean,
+  execOptions: CatalogExecutionOptions = {},
 ): Promise<CatalogResult> {
+  const pacer = execOptions.pacer ?? createRequestPacer(execOptions.maxRequestsPerSecond);
+  const retryOptions = buildRetryOptions(execOptions, pacer);
+  const callStripe = <T>(fn: () => Promise<T>): Promise<T> =>
+    withStripeRateLimitRetry(fn, retryOptions);
+
   const changes: string[] = [];
   const prices: Record<string, string> = {};
   const ns = input.namespace;
@@ -173,16 +364,21 @@ export async function reconcileCatalog(
     async (feature) => {
       const localChanges: string[] = [];
       const lookupKey = featureLookupKey(ns, feature.key);
-      const [found] = (await stripe.entitlements.features.list({ lookup_key: lookupKey, limit: 1 }))
-        .data;
+      const [found] = (
+        await callStripe(() =>
+          stripe.entitlements.features.list({ lookup_key: lookupKey, limit: 1 }),
+        )
+      ).data;
       if (!found) {
         localChanges.push(`create feature ${feature.key}`);
         if (apply) {
-          const created = await stripe.entitlements.features.create({
-            lookup_key: lookupKey,
-            name: feature.name,
-            metadata: { plumbus_catalog: ns, plumbus_feature: feature.key },
-          });
+          const created = await callStripe(() =>
+            stripe.entitlements.features.create({
+              lookup_key: lookupKey,
+              name: feature.name,
+              metadata: { plumbus_catalog: ns, plumbus_feature: feature.key },
+            }),
+          );
           return { key: feature.key, id: created.id, changes: localChanges };
         }
         return { key: feature.key, id: undefined, changes: localChanges };
@@ -190,10 +386,12 @@ export async function reconcileCatalog(
       if (found.name !== feature.name || !found.active) {
         localChanges.push(`update feature ${feature.key}`);
         if (apply) {
-          await stripe.entitlements.features.update(found.id, {
-            name: feature.name,
-            active: true,
-          });
+          await callStripe(() =>
+            stripe.entitlements.features.update(found.id, {
+              name: feature.name,
+              active: true,
+            }),
+          );
         }
       }
       return { key: feature.key, id: found.id, changes: localChanges };
@@ -211,16 +409,18 @@ export async function reconcileCatalog(
     label: string,
     localChanges: string[],
   ): Promise<boolean> => {
-    const product = await retrieveProduct(stripe, wanted.id);
+    const product = await retrieveProduct(stripe, wanted.id, callStripe);
     if (!product) {
       localChanges.push(`create product ${label}`);
       if (apply) {
-        await stripe.products.create({
-          id: wanted.id,
-          name: wanted.name,
-          ...(wanted.description ? { description: wanted.description } : {}),
-          metadata: wanted.metadata,
-        });
+        await callStripe(() =>
+          stripe.products.create({
+            id: wanted.id,
+            name: wanted.name,
+            ...(wanted.description ? { description: wanted.description } : {}),
+            metadata: wanted.metadata,
+          }),
+        );
       }
       return apply;
     }
@@ -231,11 +431,13 @@ export async function reconcileCatalog(
     ) {
       localChanges.push(`update product ${label}`);
       if (apply) {
-        await stripe.products.update(wanted.id, {
-          name: wanted.name,
-          description: wanted.description ?? '',
-          active: true,
-        });
+        await callStripe(() =>
+          stripe.products.update(wanted.id, {
+            name: wanted.name,
+            description: wanted.description ?? '',
+            active: true,
+          }),
+        );
       }
     }
     return true;
@@ -244,7 +446,9 @@ export async function reconcileCatalog(
   // Phase 2: Plan products & features + meters & meter products.
   const meters = new Map<string, Stripe.Billing.Meter>();
   if (input.meters.length > 0) {
-    for (const meter of (await stripe.billing.meters.list({ status: 'active', limit: 100 })).data) {
+    for (const meter of (
+      await callStripe(() => stripe.billing.meters.list({ status: 'active', limit: 100 }))
+    ).data) {
       meters.set(meter.event_name, meter);
     }
     if (apply) {
@@ -300,7 +504,9 @@ export async function reconcileCatalog(
           localChanges.push(`grant ${feature} with plan ${plan.key}`);
         }
       } else {
-        const attached = (await stripe.products.listFeatures(productId, { limit: 100 })).data;
+        const attached = (
+          await callStripe(() => stripe.products.listFeatures(productId, { limit: 100 }))
+        ).data;
         const wanted = new Set(plan.features);
         for (const attachment of attached) {
           const key = featureKeysOf([attachment.entitlement_feature.lookup_key], ns)[0];
@@ -334,13 +540,15 @@ export async function reconcileCatalog(
       if (!found) {
         localChanges.push(`create meter ${meter.key} (event ${meter.eventName})`);
         if (apply) {
-          const created = await stripe.billing.meters.create({
-            display_name: meter.name,
-            event_name: meter.eventName,
-            default_aggregation: { formula: meter.aggregation },
-            customer_mapping: { type: 'by_id', event_payload_key: 'stripe_customer_id' },
-            value_settings: { event_payload_key: 'value' },
-          });
+          const created = await callStripe(() =>
+            stripe.billing.meters.create({
+              display_name: meter.name,
+              event_name: meter.eventName,
+              default_aggregation: { formula: meter.aggregation },
+              customer_mapping: { type: 'by_id', event_payload_key: 'stripe_customer_id' },
+              value_settings: { event_payload_key: 'value' },
+            }),
+          );
           meterId = created.id;
         }
       } else {
@@ -351,7 +559,9 @@ export async function reconcileCatalog(
         if (found.display_name !== meter.name) {
           localChanges.push(`rename meter ${meter.key}`);
           if (apply) {
-            await stripe.billing.meters.update(found.id, { display_name: meter.name });
+            await callStripe(() =>
+              stripe.billing.meters.update(found.id, { display_name: meter.name }),
+            );
           }
         }
       }
@@ -375,25 +585,45 @@ export async function reconcileCatalog(
   });
 
   const planProducts = new Map<string, boolean>();
-  const featureMutations: FeatureMutation[] = [];
+  const featureMutationsByProduct = new Map<string, FeatureMutation[]>();
   for (let i = 0; i < input.plans.length; i++) {
     const plan = input.plans[i] as CatalogInput['plans'][number];
     const result = planResults[i] as PlanPhaseResult;
     planProducts.set(plan.key, result.exists);
     changes.push(...result.changes);
-    featureMutations.push(...result.mutations);
+    for (const mutation of result.mutations) {
+      const group = featureMutationsByProduct.get(mutation.productId);
+      if (group) {
+        group.push(mutation);
+      } else {
+        featureMutationsByProduct.set(mutation.productId, [mutation]);
+      }
+    }
   }
 
-  if (featureMutations.length > 0) {
-    await mapWithConcurrency(featureMutations, STRIPE_CATALOG_CONCURRENCY, async (mutation) => {
-      if (mutation.kind === 'delete') {
-        await stripe.products.deleteFeature(mutation.productId, mutation.attachmentId);
-      } else {
-        await stripe.products.createFeature(mutation.productId, {
-          entitlement_feature: mutation.featureId,
-        });
-      }
-    });
+  // Execute feature detach/attach mutations sequentially per product (preserving
+  // revoke-before-grant order and avoiding Stripe lock_timeout), while running
+  // distinct products in parallel up to STRIPE_CATALOG_CONCURRENCY.
+  if (featureMutationsByProduct.size > 0) {
+    await mapWithConcurrency(
+      [...featureMutationsByProduct.values()],
+      STRIPE_CATALOG_CONCURRENCY,
+      async (mutations) => {
+        for (const mutation of mutations) {
+          if (mutation.kind === 'delete') {
+            await callStripe(() =>
+              stripe.products.deleteFeature(mutation.productId, mutation.attachmentId),
+            );
+          } else {
+            await callStripe(() =>
+              stripe.products.createFeature(mutation.productId, {
+                entitlement_feature: mutation.featureId,
+              }),
+            );
+          }
+        }
+      },
+    );
   }
 
   const meterIds = new Map<string, string>();
@@ -408,10 +638,15 @@ export async function reconcileCatalog(
   }
 
   // Phase 3: Prices, by lookup key.
-  const existing = await findPricesByLookupKey(stripe, [
-    ...input.plans.flatMap((plan) => plan.prices.map((price) => price.lookupKey)),
-    ...input.meters.map((meter) => meter.lookupKey),
-  ]);
+  const existing = await findPricesByLookupKey(
+    stripe,
+    [
+      ...input.plans.flatMap((plan) => plan.prices.map((price) => price.lookupKey)),
+      ...input.meters.map((meter) => meter.lookupKey),
+    ],
+    {},
+    { ...execOptions, pacer },
+  );
 
   type PriceTask =
     | { kind: 'missing-parent'; label: string }
@@ -502,13 +737,17 @@ export async function reconcileCatalog(
       if (!apply) {
         return found ? { lookupKey: task.lookupKey, priceId: found.id, change } : { change };
       }
-      const created = await stripe.prices.create({
-        ...task.create,
-        lookup_key: task.lookupKey,
-        ...(found ? { transfer_lookup_key: true } : {}),
-      });
+      const created = await callStripe(() =>
+        stripe.prices.create({
+          ...task.create,
+          lookup_key: task.lookupKey,
+          ...(found ? { transfer_lookup_key: true } : {}),
+        }),
+      );
       // New subscriptions take the new price; existing subscribers keep the old one.
-      if (found?.active) await stripe.prices.update(found.id, { active: false });
+      if (found?.active) {
+        await callStripe(() => stripe.prices.update(found.id, { active: false }));
+      }
       return { lookupKey: task.lookupKey, priceId: created.id, change };
     },
   );
