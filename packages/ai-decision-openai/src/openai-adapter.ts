@@ -140,7 +140,7 @@ function toOpenAIQuestions(questions: DecisionQuestions): {
   return { payload, scoreLabels };
 }
 
-export interface ParsedOpenAIWireResponse {
+interface ParsedOpenAIWireResponse {
   model: string;
   usage: DecisionUsage;
   wireUsage: { input_tokens: number; output_tokens: number };
@@ -174,7 +174,7 @@ function createWireFailure(
  * Parses the full envelope once on the happy path and falls back to the lightweight metadata schema
  * only on envelope failure so billing attribution (`model`, `usage`, `cost`) is preserved on errors.
  */
-export function parseOpenAIWireResponse(
+function parseOpenAIWireResponse(
   wire: unknown,
   questions: DecisionQuestions,
   costFor: (model: string, usage: DecisionUsage) => number | null,

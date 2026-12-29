@@ -1,7 +1,6 @@
 import { runDecision, type DecisionQuestion, type DecisionQuestions } from '@plumbus/ai-decision';
 import { describe, expect, it, vi } from 'vitest';
 import { createOpenAIDecisionAdapter, DecisionProviderError } from '../index.js';
-import { parseOpenAIWireResponse } from '../openai-adapter.js';
 
 const request = {
   state: 'I was charged twice. Please refund the duplicate charge.',
@@ -480,9 +479,6 @@ describe('OpenAI decision adapter', () => {
   });
 
   describe('single-pass wire validation parity and bad conditions', () => {
-    const costStub = (model: string, u: { inputTokens: number }) =>
-      model === 'gpt-6-luna' ? (u.inputTokens / 1_000_000) * 0.1 : null;
-
     it('handles structured object criteria for score questions and trims model whitespace', async () => {
       const structuredRequest = {
         state: 'Great service!',
@@ -555,24 +551,16 @@ describe('OpenAI decision adapter', () => {
 
     it.each<[string, unknown]>([
       [
-        'NaN input_tokens',
-        { model: 'gpt-6-luna', usage: { input_tokens: Number.NaN, output_tokens: 0 }, answers },
+        'null input_tokens',
+        { model: 'gpt-6-luna', usage: { input_tokens: null, output_tokens: 0 }, answers },
       ],
       [
-        'Infinity input_tokens',
-        {
-          model: 'gpt-6-luna',
-          usage: { input_tokens: Number.POSITIVE_INFINITY, output_tokens: 0 },
-          answers,
-        },
+        'string input_tokens',
+        { model: 'gpt-6-luna', usage: { input_tokens: '100', output_tokens: 0 }, answers },
       ],
       [
-        '-Infinity output_tokens',
-        {
-          model: 'gpt-6-luna',
-          usage: { input_tokens: 10, output_tokens: Number.NEGATIVE_INFINITY },
-          answers,
-        },
+        'null output_tokens',
+        { model: 'gpt-6-luna', usage: { input_tokens: 10, output_tokens: null }, answers },
       ],
       [
         'negative input_tokens',
@@ -600,64 +588,103 @@ describe('OpenAI decision adapter', () => {
       ['array usage', { model: 'gpt-6-luna', usage: [], answers }],
       ['null wire', null],
       ['array wire', []],
-    ])('rejects invalid metadata (%s) without attaching billing metadata', (_label, badWire) => {
-      let caught: unknown;
-      try {
-        parseOpenAIWireResponse(badWire, request.questions, costStub);
-      } catch (err) {
-        caught = err;
-      }
-      expect(caught).toBeInstanceOf(DecisionProviderError);
-      expect(caught).toMatchObject({
+    ])('rejects invalid metadata (%s) without attaching billing metadata', async (_label, badWire) => {
+      const error = await createOpenAIDecisionAdapter({
+        apiKey: 'sk-test',
+        fetch: respond(badWire),
+      })
+        .decide(request)
+        .catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(DecisionProviderError);
+      expect(error).toMatchObject({
         kind: 'invalid_response',
         message: 'Invalid OpenAI decision response envelope',
       });
-      expect((caught as DecisionProviderError).model).toBeUndefined();
-      expect((caught as DecisionProviderError).usage).toBeUndefined();
-      expect((caught as DecisionProviderError).cost).toBeUndefined();
+      expect((error as DecisionProviderError).model).toBeUndefined();
+      expect((error as DecisionProviderError).usage).toBeUndefined();
+      expect((error as DecisionProviderError).cost).toBeUndefined();
     });
 
-    it('omits billing metadata when input_tokens + output_tokens overflows MAX_SAFE_INTEGER', () => {
-      let caught: unknown;
-      try {
-        parseOpenAIWireResponse(
-          {
-            model: 'gpt-6-luna',
-            usage: { input_tokens: Number.MAX_SAFE_INTEGER, output_tokens: 1 },
-            answers: null,
-          },
-          request.questions,
-          costStub,
-        );
-      } catch (err) {
-        caught = err;
-      }
-      expect(caught).toBeInstanceOf(DecisionProviderError);
-      expect((caught as DecisionProviderError).usage).toBeUndefined();
-      expect((caught as DecisionProviderError).model).toBeUndefined();
+    it.each<[string, string]>([
+      [
+        'overflowing input_tokens literal',
+        JSON.stringify({
+          model: 'gpt-6-luna',
+          usage: { input_tokens: 1, output_tokens: 0 },
+          answers,
+        }).replace('"input_tokens":1', '"input_tokens":1e309'),
+      ],
+      [
+        'negative overflowing output_tokens literal',
+        JSON.stringify({
+          model: 'gpt-6-luna',
+          usage: { input_tokens: 10, output_tokens: 1 },
+          answers,
+        }).replace('"output_tokens":1', '"output_tokens":-1e309'),
+      ],
+      [
+        'overflowing predicate probability literal',
+        JSON.stringify({ model: 'gpt-6-luna', usage, answers }).replace(
+          '"probability":0.92',
+          '"probability":1e309',
+        ),
+      ],
+      [
+        'overflowing score literal',
+        JSON.stringify({ model: 'gpt-6-luna', usage, answers }).replace(
+          '"score":1.1',
+          '"score":1e309',
+        ),
+      ],
+    ])('rejects non-finite JSON numbers (%s) without attaching billing metadata', async (_label, rawJson) => {
+      const fetch = vi.fn<typeof globalThis.fetch>(
+        async () => new Response(rawJson, { headers: { 'content-type': 'application/json' } }),
+      );
+      const error = await createOpenAIDecisionAdapter({ apiKey: 'sk-test', fetch })
+        .decide(request)
+        .catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(DecisionProviderError);
+      expect(error).toMatchObject({ kind: 'invalid_response' });
+      expect((error as DecisionProviderError).model).toBeUndefined();
+      expect((error as DecisionProviderError).usage).toBeUndefined();
+      expect((error as DecisionProviderError).cost).toBeUndefined();
+    });
+
+    it('omits billing metadata when input_tokens + output_tokens overflows MAX_SAFE_INTEGER', async () => {
+      const error = await createOpenAIDecisionAdapter({
+        apiKey: 'sk-test',
+        fetch: respond({
+          model: 'gpt-6-luna',
+          usage: { input_tokens: Number.MAX_SAFE_INTEGER, output_tokens: 1 },
+          answers: null,
+        }),
+      })
+        .decide(request)
+        .catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(DecisionProviderError);
+      expect(error).toMatchObject({
+        kind: 'invalid_response',
+        message: 'Invalid OpenAI decision response envelope',
+      });
+      expect((error as DecisionProviderError).usage).toBeUndefined();
+      expect((error as DecisionProviderError).model).toBeUndefined();
+      expect((error as DecisionProviderError).cost).toBeUndefined();
     });
 
     it.each<[string, unknown[]]>([
       [
-        'NaN predicate probability',
-        [answers[0], answers[1], { type: 'predicate', name: 'refund', probability: Number.NaN }],
+        'null predicate probability',
+        [answers[0], answers[1], { type: 'predicate', name: 'refund', probability: null }],
       ],
       [
-        'Infinity predicate probability',
-        [
-          answers[0],
-          answers[1],
-          { type: 'predicate', name: 'refund', probability: Number.POSITIVE_INFINITY },
-        ],
+        'string predicate probability',
+        [answers[0], answers[1], { type: 'predicate', name: 'refund', probability: '0.5' }],
       ],
       [
         'negative predicate probability',
         [answers[0], answers[1], { type: 'predicate', name: 'refund', probability: -0.01 }],
       ],
-      [
-        'NaN choice confidence',
-        [{ ...answers[0], confidence: Number.NaN }, answers[1], answers[2]],
-      ],
+      ['null choice confidence', [{ ...answers[0], confidence: null }, answers[1], answers[2]]],
       [
         'out-of-range choice confidence',
         [{ ...answers[0], confidence: 1.1 }, answers[1], answers[2]],
@@ -674,11 +701,8 @@ describe('OpenAI decision adapter', () => {
           answers[2],
         ],
       ],
-      ['NaN score value', [answers[0], { ...answers[1], score: Number.NaN }, answers[2]]],
-      [
-        'Infinity score value',
-        [answers[0], { ...answers[1], score: Number.POSITIVE_INFINITY }, answers[2]],
-      ],
+      ['null score value', [answers[0], { ...answers[1], score: null }, answers[2]]],
+      ['string score value', [answers[0], { ...answers[1], score: '1.1' }, answers[2]]],
       [
         'negative score level index',
         [
@@ -733,26 +757,22 @@ describe('OpenAI decision adapter', () => {
         [answers[0], answers[1], { type: 'boolean', name: 'refund', value: true }],
       ],
       ['non-object answer element', [answers[0], answers[1], null]],
-    ])('rejects malformed answer (%s) while surfacing valid billing metadata', (_label, badAnswers) => {
-      let caught: unknown;
-      try {
-        parseOpenAIWireResponse(
-          { model: 'gpt-6-luna', usage, answers: badAnswers },
-          request.questions,
-          costStub,
-        );
-      } catch (err) {
-        caught = err;
-      }
-      expect(caught).toBeInstanceOf(DecisionProviderError);
-      expect(caught).toMatchObject({
+    ])('rejects malformed answer (%s) while surfacing valid billing metadata', async (_label, badAnswers) => {
+      const error = await createOpenAIDecisionAdapter({
+        apiKey: 'sk-test',
+        fetch: respond({ model: 'gpt-6-luna', usage, answers: badAnswers }),
+      })
+        .decide(request)
+        .catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(DecisionProviderError);
+      expect(error).toMatchObject({
         kind: 'invalid_response',
         message: 'OpenAI decision answers do not match the question contract',
         model: 'gpt-6-luna',
         usage: { inputTokens: 1000, outputTokens: 0, totalTokens: 1000 },
         refusedQuestions: undefined,
       });
-      expect((caught as DecisionProviderError).cost).toBeCloseTo(0.0001, 12);
+      expect((error as DecisionProviderError).cost).toBeCloseTo(0.0001, 12);
     });
 
     it('rejects out-of-range score values through decide()', async () => {
