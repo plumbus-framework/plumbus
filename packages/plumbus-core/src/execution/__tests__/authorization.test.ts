@@ -298,4 +298,51 @@ describe('evaluateAccess', () => {
       evaluateAccess(dynamicFrozenPolicy, makeAuth({ userId: 'other-svc-0', roles: [] })).allowed,
     ).toBe(true);
   });
+
+  it('never caches frozen roles or serviceAccounts arrays with accessor-backed indices', () => {
+    let dynamicRole = 'admin';
+    const roles = ['ops', 'auditor'];
+    Object.defineProperty(roles, 0, {
+      get() {
+        return dynamicRole;
+      },
+      enumerable: true,
+      configurable: false,
+    });
+    Object.freeze(roles);
+
+    let dynamicServiceAccount = 'svc-a';
+    const serviceAccounts = Array.from({ length: 10 }, (_, i) => `svc-${i}`);
+    Object.defineProperty(serviceAccounts, 0, {
+      get() {
+        return dynamicServiceAccount;
+      },
+      enumerable: true,
+      configurable: false,
+    });
+    Object.freeze(serviceAccounts);
+
+    const policy: AccessPolicy = Object.freeze({ roles, serviceAccounts });
+
+    const adminAuth = makeAuth({ userId: 'user-admin', roles: ['admin'] });
+    const viewerAuth = makeAuth({ userId: 'user-viewer', roles: ['viewer'] });
+    const svcAAuth = makeAuth({ userId: 'svc-a', roles: [] });
+    const svcBAuth = makeAuth({ userId: 'svc-b', roles: [] });
+
+    // Initial evaluation allows 'admin' role and 'svc-a' service account
+    expect(evaluateAccess(policy, adminAuth).allowed).toBe(true);
+    expect(evaluateAccess(policy, viewerAuth).allowed).toBe(false);
+    expect(evaluateAccess(policy, svcAAuth).allowed).toBe(true);
+    expect(evaluateAccess(policy, svcBAuth).allowed).toBe(false);
+
+    // Changing the accessor return value immediately revokes 'admin' and allows 'viewer'
+    dynamicRole = 'viewer';
+    expect(evaluateAccess(policy, adminAuth).allowed).toBe(false);
+    expect(evaluateAccess(policy, viewerAuth).allowed).toBe(true);
+
+    // Changing the accessor return value immediately revokes 'svc-a' and allows 'svc-b'
+    dynamicServiceAccount = 'svc-b';
+    expect(evaluateAccess(policy, svcAAuth).allowed).toBe(false);
+    expect(evaluateAccess(policy, svcBAuth).allowed).toBe(true);
+  });
 });

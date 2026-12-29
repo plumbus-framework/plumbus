@@ -233,6 +233,18 @@ export class EntityRegistry {
                       },
                     }
                   : {}),
+                ...(!('set' in descriptor)
+                  ? {
+                      set(value: Repository) {
+                        Object.defineProperty(this, prop, {
+                          value,
+                          writable: true,
+                          enumerable: true,
+                          configurable: true,
+                        });
+                      },
+                    }
+                  : {}),
                 ...descriptor,
               };
             } else if (!hasAccessor) {

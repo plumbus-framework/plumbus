@@ -7,19 +7,27 @@ export interface AuthorizationResult {
 
 const SET_THRESHOLD = 8;
 
-const frozenArraySetCache = new WeakMap<readonly string[], ReadonlySet<string>>();
+const frozenArraySetCache = new WeakMap<readonly string[], ReadonlySet<string> | null>();
 
 function getCachedFrozenSet(
   values: readonly string[],
   minLength: number,
 ): ReadonlySet<string> | undefined {
   if (values.length <= minLength) return undefined;
-  let cached = frozenArraySetCache.get(values);
-  if (cached !== undefined) return cached;
+  const cached = frozenArraySetCache.get(values);
+  if (cached !== undefined) return cached ?? undefined;
   if (!Array.isArray(values) || !Object.isFrozen(values)) return undefined;
-  cached = new Set(values);
-  frozenArraySetCache.set(values, cached);
-  return cached;
+  const set = new Set<string>();
+  for (let i = 0; i < values.length; i++) {
+    const desc = Object.getOwnPropertyDescriptor(values, i);
+    if (!desc || !('value' in desc) || desc.writable || desc.configurable) {
+      frozenArraySetCache.set(values, null);
+      return undefined;
+    }
+    set.add(desc.value as string);
+  }
+  frozenArraySetCache.set(values, set);
+  return set;
 }
 
 function hasAnyRole(

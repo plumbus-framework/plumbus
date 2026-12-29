@@ -4,7 +4,7 @@
 
 ### Performance
 
-- **Per-request execution hot path.** Replaced eager per-entity `Object.defineProperty` loops in `EntityRegistry.createDataService()` with a lazy `Proxy` (with precomputed per-entity field metadata and full JS Proxy invariants), cached `Set` lookups for deeply frozen RBAC `AccessPolicy` definitions in `evaluateAccess()`, hoisted Zod claim schemas and cached the derived HMAC key (tracking live `config.secret` rotation) in `createJwtAdapter()`, cached Drizzle table columns and avoided `flatMap` wrapper allocations in `Repository.findMany`/`findManyFields` (preserving shallow-copy isolation), compiled per-route query coercion maps and locale resolvers with mutable `supportedLocales` invalidation in `route-generator.ts`, and accepted precomputed `ReadonlySet<string>` `maskKeys` in `createStructuredLogger()` / `withLogMasking()`.
+- **Per-request execution hot path.** Replaced eager per-entity `Object.defineProperty` loops in `EntityRegistry.createDataService()` with a lazy `Proxy` (with precomputed per-entity field metadata and full JS Proxy invariants), cached `Set` lookups for frozen data-only `roles` and `serviceAccounts` arrays in `evaluateAccess()`, hoisted Zod claim schemas and cached the derived HMAC key (tracking live `config.secret` rotation) in `createJwtAdapter()`, cached Drizzle table columns and avoided `flatMap` wrapper allocations in `Repository.findMany`/`findManyFields` (preserving shallow-copy isolation), compiled per-route query coercion maps and locale resolvers with mutable `supportedLocales` invalidation in `route-generator.ts`, and accepted precomputed `ReadonlySet<string>` `maskKeys` in `createStructuredLogger()` / `withLogMasking()`.
 
 ## 0.8.12 — 2026-12-28
 

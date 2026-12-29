@@ -442,4 +442,39 @@ describe('EntityRegistry', () => {
     ds.Beta = assignedValue;
     expect(betaWrites).toEqual([assignedValue]);
   });
+
+  it('preserves virtual setter on partial getter-only defineProperty and respects explicit set: undefined', () => {
+    const registry = new EntityRegistry();
+    registry.registerAll([makeEntity('Alpha'), makeEntity('Beta')]);
+    const auth = { userId: 'u1', roles: ['user'], scopes: [], provider: 'test', tenantId: 't1' };
+    const ds = registry.createDataService({ db: {} as any, auth });
+
+    const customRepo = { customGet: true } as any;
+    const assignedRepo = { customAssigned: true } as any;
+
+    // Partial getter-only descriptor preserves the virtual setter
+    Object.defineProperty(ds, 'Alpha', {
+      get() {
+        return customRepo;
+      },
+    });
+    expect(ds.Alpha).toBe(customRepo);
+    expect(() => {
+      ds.Alpha = assignedRepo;
+    }).not.toThrow();
+    expect(ds.Alpha).toBe(assignedRepo);
+
+    // Explicit { get, set: undefined } follows standard JS semantics and throws TypeError on assignment
+    Object.defineProperty(ds, 'Beta', {
+      get() {
+        return customRepo;
+      },
+      set: undefined,
+    });
+    expect(ds.Beta).toBe(customRepo);
+    expect(() => {
+      ds.Beta = assignedRepo;
+    }).toThrow(TypeError);
+    expect(ds.Beta).toBe(customRepo);
+  });
 });
