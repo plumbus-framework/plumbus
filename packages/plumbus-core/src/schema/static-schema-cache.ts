@@ -88,10 +88,12 @@ export function isCacheableStaticZodSchema(
   seen: Set<unknown>,
   guards: StaticZodSchemaGuards,
   disallowEffects = false,
+  seenNoEffects: Set<unknown> = new Set(),
 ): boolean {
   if (!schema || typeof schema !== 'object') return false;
-  if (seen.has(schema)) return true;
-  seen.add(schema);
+  const activeSeen = disallowEffects ? seenNoEffects : seen;
+  if (activeSeen.has(schema)) return true;
+  activeSeen.add(schema);
   const def = (schema as { _def?: Record<string, unknown> })._def;
   if (!def || typeof def !== 'object') return false;
   const typeName = def.typeName;
@@ -118,7 +120,7 @@ export function isCacheableStaticZodSchema(
       return false;
     }
     guards.effectGuards.push({ def, effect });
-    return isCacheableStaticZodSchema(def.schema, seen, guards, disallowEffects);
+    return isCacheableStaticZodSchema(def.schema, seen, guards, disallowEffects, seenNoEffects);
   }
   if (typeName === 'ZodObject') {
     const shapeFn = def.shape;
@@ -138,16 +140,21 @@ export function isCacheableStaticZodSchema(
       const desc = Object.getOwnPropertyDescriptor(shape, key);
       if (!desc || desc.get !== undefined || desc.set !== undefined) return false;
       expectedFields.push([key, desc.value]);
-      if (!isCacheableStaticZodSchema(desc.value, seen, guards, disallowEffects)) return false;
+      if (!isCacheableStaticZodSchema(desc.value, seen, guards, disallowEffects, seenNoEffects)) {
+        return false;
+      }
     }
     guards.shapeGuards.push({ def, shapeFn: shapeFn as () => unknown, expectedFields });
-    if (def.catchall && !isCacheableStaticZodSchema(def.catchall, seen, guards, disallowEffects)) {
+    if (
+      def.catchall &&
+      !isCacheableStaticZodSchema(def.catchall, seen, guards, disallowEffects, seenNoEffects)
+    ) {
       return false;
     }
     return true;
   }
   if (typeName === 'ZodArray') {
-    return isCacheableStaticZodSchema(def.type, seen, guards, disallowEffects);
+    return isCacheableStaticZodSchema(def.type, seen, guards, disallowEffects, seenNoEffects);
   }
   if (
     typeName === 'ZodOptional' ||
@@ -155,7 +162,13 @@ export function isCacheableStaticZodSchema(
     typeName === 'ZodBranded' ||
     typeName === 'ZodReadonly'
   ) {
-    return isCacheableStaticZodSchema(def.innerType ?? def.type, seen, guards, disallowEffects);
+    return isCacheableStaticZodSchema(
+      def.innerType ?? def.type,
+      seen,
+      guards,
+      disallowEffects,
+      seenNoEffects,
+    );
   }
   if (typeName === 'ZodEnum') {
     if (!Array.isArray(def.values)) return false;
@@ -178,49 +191,61 @@ export function isCacheableStaticZodSchema(
     const items = Array.isArray(def.items) ? def.items : [];
     guards.arrayGuards.push({ source: items, expectedItems: [...items] });
     for (const item of items) {
-      if (!isCacheableStaticZodSchema(item, seen, guards, disallowEffects)) return false;
+      if (!isCacheableStaticZodSchema(item, seen, guards, disallowEffects, seenNoEffects)) {
+        return false;
+      }
     }
-    if (def.rest && !isCacheableStaticZodSchema(def.rest, seen, guards, disallowEffects)) {
+    if (
+      def.rest &&
+      !isCacheableStaticZodSchema(def.rest, seen, guards, disallowEffects, seenNoEffects)
+    ) {
       return false;
     }
     return true;
   }
   if (typeName === 'ZodRecord') {
-    if (def.keyType && !isCacheableStaticZodSchema(def.keyType, seen, guards, disallowEffects)) {
+    if (
+      def.keyType &&
+      !isCacheableStaticZodSchema(def.keyType, seen, guards, disallowEffects, seenNoEffects)
+    ) {
       return false;
     }
-    return isCacheableStaticZodSchema(def.valueType, seen, guards, disallowEffects);
+    return isCacheableStaticZodSchema(def.valueType, seen, guards, disallowEffects, seenNoEffects);
   }
   if (typeName === 'ZodMap') {
     return (
-      isCacheableStaticZodSchema(def.keyType, seen, guards, disallowEffects) &&
-      isCacheableStaticZodSchema(def.valueType, seen, guards, disallowEffects)
+      isCacheableStaticZodSchema(def.keyType, seen, guards, disallowEffects, seenNoEffects) &&
+      isCacheableStaticZodSchema(def.valueType, seen, guards, disallowEffects, seenNoEffects)
     );
   }
   if (typeName === 'ZodSet') {
-    return isCacheableStaticZodSchema(def.valueType, seen, guards, disallowEffects);
+    return isCacheableStaticZodSchema(def.valueType, seen, guards, disallowEffects, seenNoEffects);
   }
   if (typeName === 'ZodUnion' || typeName === 'ZodDiscriminatedUnion') {
     const options = Array.isArray(def.options) ? def.options : [];
     guards.arrayGuards.push({ source: options, expectedItems: [...options] });
     for (const opt of options) {
-      if (!isCacheableStaticZodSchema(opt, seen, guards, disallowEffects)) return false;
+      if (!isCacheableStaticZodSchema(opt, seen, guards, disallowEffects, seenNoEffects)) {
+        return false;
+      }
     }
     return true;
   }
   if (typeName === 'ZodIntersection') {
     return (
-      isCacheableStaticZodSchema(def.left, seen, guards, disallowEffects) &&
-      isCacheableStaticZodSchema(def.right, seen, guards, disallowEffects)
+      isCacheableStaticZodSchema(def.left, seen, guards, disallowEffects, seenNoEffects) &&
+      isCacheableStaticZodSchema(def.right, seen, guards, disallowEffects, seenNoEffects)
     );
   }
   if (typeName === 'ZodPipeline') {
     // Disallow refinements inside `def.out` because `def.in` (e.g. `z.coerce.string()`)
     // can coerce `undefined` into a concrete value that reaches `def.out`'s refinement
-    // during `safeParse(undefined)` / `.isOptional()`.
+    // during `safeParse(undefined)` / `.isOptional()`. Track visited nodes separately
+    // per mode (`seenNoEffects`) so a shared refinement already visited outside a pipeline
+    // is still rejected when reached through `def.out`.
     return (
-      isCacheableStaticZodSchema(def.in, seen, guards, disallowEffects) &&
-      isCacheableStaticZodSchema(def.out, seen, guards, true)
+      isCacheableStaticZodSchema(def.in, seen, guards, disallowEffects, seenNoEffects) &&
+      isCacheableStaticZodSchema(def.out, seen, guards, true, seenNoEffects)
     );
   }
   return true;
@@ -317,9 +342,10 @@ export function canCacheZodSchemas(
 ): StaticZodSchemaGuards | null {
   const guards = createStaticZodSchemaGuards();
   const seen = new Set<unknown>();
+  const seenNoEffects = new Set<unknown>();
   for (const schema of schemas) {
     if (schema === undefined) continue;
-    if (!isCacheableStaticZodSchema(schema, seen, guards)) {
+    if (!isCacheableStaticZodSchema(schema, seen, guards, false, seenNoEffects)) {
       return null;
     }
   }

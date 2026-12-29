@@ -695,63 +695,90 @@ describe('buildMcpManifest — caching, invalidation, and mutation safety', () =
       (sd2?.inputSchema.properties as Record<string, Record<string, unknown>>)?.tenant?.default,
     ).toBe('tenant-2');
 
-    // 7. Refinements reachable through optional, coerced, defaulted, or piped schemas bypass
-    //    cache so dynamic requiredness updates live on warm calls.
+    // 7. Each refinement case reachable through optional, coerced, defaulted, or piped
+    //    (including a shared refinement reused inside a pipeline) is tested in its own
+    //    isolated capability so no case can mask another.
     let required = false;
-    const optRefineCap = defineCapability({
-      ...base,
-      name: 'optionalRefine',
-      description: 'Optional refine',
-      exposeAs: ['mcp'],
-      input: z.object({
-        note: z
-          .string()
-          .optional()
-          .refine((v) => v !== undefined || !required),
-        extra: z
-          .string()
-          .optional()
-          .superRefine((v, ctx) => {
-            if (v === undefined && required) {
-              ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'required' });
-            }
-          }),
-        coercedStr: z.coerce.string().refine(() => !required),
-        coercedBool: z.coerce.boolean().refine(() => !required),
-        defaultedRef: z
-          .string()
-          .refine(() => !required)
-          .default('a'),
-        pipedDefaultRef: z
-          .string()
-          .default('a')
-          .pipe(z.string().refine(() => !required)),
-        pipedCoerceRef: z.coerce.string().pipe(z.string().refine(() => !required)),
-      }),
-      output: z.object({
-        note: z
-          .string()
-          .optional()
-          .refine((v) => v !== undefined || !required),
-      }),
-    }) as unknown as CapabilityContract;
-    const optReg = new CapabilityRegistry();
-    optReg.register(optRefineCap);
-    const opt1 = buildMcpManifest(optReg, { outputSchemas: true }).tools[0];
-    expect(opt1?.inputSchema.required).toBeUndefined();
-    expect(opt1?.outputSchema).toBeDefined();
-    required = true;
-    const opt2 = buildMcpManifest(optReg, { outputSchemas: true }).tools[0];
-    expect(opt2?.inputSchema.required).toEqual([
-      'note',
-      'extra',
-      'coercedStr',
-      'coercedBool',
-      'defaultedRef',
-      'pipedDefaultRef',
-      'pipedCoerceRef',
-    ]);
-    expect(opt2?.outputSchema).toBeDefined();
+    const sharedRefine = z.string().refine(() => !required);
+    const dynamicRefinementCases: [string, z.ZodTypeAny, string[]][] = [
+      [
+        'optRefine',
+        z.object({
+          note: z
+            .string()
+            .optional()
+            .refine((v) => v !== undefined || !required),
+        }),
+        ['note'],
+      ],
+      [
+        'optSuperRefine',
+        z.object({
+          extra: z
+            .string()
+            .optional()
+            .superRefine((v, ctx) => {
+              if (v === undefined && required) {
+                ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'required' });
+              }
+            }),
+        }),
+        ['extra'],
+      ],
+      ['coercedStrRefine', z.object({ v: z.coerce.string().refine(() => !required) }), ['v']],
+      ['coercedBoolRefine', z.object({ v: z.coerce.boolean().refine(() => !required) }), ['v']],
+      [
+        'defaultedRefine',
+        z.object({
+          v: z
+            .string()
+            .refine(() => !required)
+            .default('a'),
+        }),
+        ['v'],
+      ],
+      [
+        'pipedDefaultRefine',
+        z.object({
+          v: z
+            .string()
+            .default('a')
+            .pipe(z.string().refine(() => !required)),
+        }),
+        ['v'],
+      ],
+      [
+        'pipedCoerceRefine',
+        z.object({ v: z.coerce.string().pipe(z.string().refine(() => !required)) }),
+        ['v'],
+      ],
+      [
+        'sharedPipedRefine',
+        z.object({ shared: sharedRefine, piped: z.coerce.string().pipe(sharedRefine) }),
+        ['shared', 'piped'],
+      ],
+    ];
+    for (const [caseName, inputSchema, expectedRequired] of dynamicRefinementCases) {
+      required = false;
+      const c = defineCapability({
+        ...base,
+        name: caseName,
+        description: caseName,
+        exposeAs: ['mcp'],
+        input: inputSchema,
+      }) as unknown as CapabilityContract;
+      const r = new CapabilityRegistry();
+      r.register(c);
+      const before = buildMcpManifest(r).tools[0];
+      if (caseName === 'sharedPipedRefine') {
+        expect(before?.inputSchema.required).toEqual(['shared']);
+      } else {
+        expect(before?.inputSchema.required).toBeUndefined();
+      }
+      required = true;
+      const after = buildMcpManifest(r).tools[0];
+      expect(after?.inputSchema.required).toEqual(expectedRequired);
+    }
 
     // 8. Dynamic default callback with toString: null does not crash, and stateful `() => def`
     //    returning A, A, A, B observes B on the second call without extra invocations.
