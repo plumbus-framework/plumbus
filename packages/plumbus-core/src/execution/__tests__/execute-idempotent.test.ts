@@ -1484,7 +1484,7 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       await legacyStore.complete(
         storeKey,
         { success: true, data: { tag: 'wrong-v1-record-for-2' } },
-        { leaseToken: seedClaim.claimToken, ttlMs: 60_000 },
+        { leaseToken: seedClaim.leaseToken, ttlMs: 60_000 },
       );
     }
 
@@ -1604,7 +1604,7 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       await legacyStore.complete(
         mapSeedKey,
         { success: true, data: { tag: 'wrong-map-v1' } },
-        { leaseToken: mapClaim.claimToken, ttlMs: 60_000 },
+        { leaseToken: mapClaim.leaseToken, ttlMs: 60_000 },
       );
     }
     let mapReads = 0;
@@ -1760,7 +1760,7 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       await legacyStore.complete(
         errSeedKey,
         { success: true, data: { tag: 'wrong-err-v1' } },
-        { leaseToken: errClaim.claimToken, ttlMs: 60_000 },
+        { leaseToken: errClaim.leaseToken, ttlMs: 60_000 },
       );
     }
     const flipErr = new FlippingError('boom');
@@ -1784,6 +1784,162 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     if (!deepSetRes.success) {
       expect(deepSetRes.error.code).toBe('validation');
     }
+
+    // 8. R7 regressions: Map/Set subclasses inheriting default iterators read nested getters
+    //    once across primary + lazy legacy v1 fallback; Buffers > 1,024 bytes stay isolated
+    //    during handler execution; large Uint8Array calls never invoke v1 hashing on fresh keys.
+    class SubMap<K, V> extends Map<K, V> {}
+    class SubSet<T> extends Set<T> {}
+    const subMapKey = buildIdempotencyStoreKey(
+      'billing.getterLegacy',
+      { tenantId: ctx.auth.tenantId ?? null, userId: ctx.auth.userId ?? null },
+      'submap-legacy-key',
+    );
+    const subMapClaim = await legacyStore.claim(
+      subMapKey,
+      legacyIdempotencyPayloadHash(new SubMap([['a', { n: 2 }]])),
+      { tenantId: ctx.auth.tenantId ?? null, userId: ctx.auth.userId ?? null },
+      { leaseMs: 30_000 },
+    );
+    if (subMapClaim.status === 'new') {
+      await legacyStore.complete(
+        subMapKey,
+        { success: true, data: { tag: 'wrong-submap-v1' } },
+        { leaseToken: subMapClaim.leaseToken, ttlMs: 60_000 },
+      );
+    }
+    let subMapReads = 0;
+    const subMapRes = await executeIdempotent(
+      getterLegacyCap,
+      ctx,
+      new SubMap([
+        [
+          'a',
+          {
+            get n() {
+              subMapReads += 1;
+              return subMapReads === 1 ? 1 : 2;
+            },
+          },
+        ],
+      ]),
+      { key: 'submap-legacy-key', store: legacyStore },
+    );
+    expect(subMapRes.success === false && subMapRes.error.code).toBe('idempotency_conflict');
+    expect(subMapReads).toBe(1);
+
+    const subSetKey = buildIdempotencyStoreKey(
+      'billing.getterLegacy',
+      { tenantId: ctx.auth.tenantId ?? null, userId: ctx.auth.userId ?? null },
+      'subset-legacy-key',
+    );
+    const subSetClaim = await legacyStore.claim(
+      subSetKey,
+      legacyIdempotencyPayloadHash(new SubSet([{ n: 2 }])),
+      { tenantId: ctx.auth.tenantId ?? null, userId: ctx.auth.userId ?? null },
+      { leaseMs: 30_000 },
+    );
+    if (subSetClaim.status === 'new') {
+      await legacyStore.complete(
+        subSetKey,
+        { success: true, data: { tag: 'wrong-subset-v1' } },
+        { leaseToken: subSetClaim.leaseToken, ttlMs: 60_000 },
+      );
+    }
+    let subSetReads = 0;
+    const subSetRes = await executeIdempotent(
+      getterLegacyCap,
+      ctx,
+      new SubSet([
+        {
+          get n() {
+            subSetReads += 1;
+            return subSetReads === 1 ? 1 : 2;
+          },
+        },
+      ]),
+      { key: 'subset-legacy-key', store: legacyStore },
+    );
+    expect(subSetRes.success === false && subSetRes.error.code).toBe('idempotency_conflict');
+    expect(subSetReads).toBe(1);
+
+    // 1,025-byte Buffer mutated during handler await stays isolated and replays the original byte
+    let resumeLargeBuf!: () => void;
+    const pausedLargeBuf = new Promise<void>((resolve) => {
+      resumeLargeBuf = resolve;
+    });
+    let largeBufEntered!: () => void;
+    const largeBufReady = new Promise<void>((resolve) => {
+      largeBufEntered = resolve;
+    });
+    const largeBufIsolateCap = defineCapability({
+      name: 'largeBufIsolate',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'required', ttl: '1h' },
+      input: z.instanceof(Buffer),
+      output: z.object({ first: z.number() }),
+      effects,
+      handler: async (_ctx, input) => {
+        largeBufEntered();
+        await pausedLargeBuf;
+        return { first: input[0] ?? -1 };
+      },
+    });
+    const largeBuf = Buffer.alloc(1025, 1);
+    const largeBufPromise = executeIdempotent(largeBufIsolateCap, ctxFor(), largeBuf, {
+      key: 'large-buf-1025',
+      store: r5Store,
+    });
+    await largeBufReady;
+    largeBuf[0] = 2;
+    resumeLargeBuf();
+    const largeBufFirst = await largeBufPromise;
+    expect(largeBufFirst).toMatchObject({ success: true, replayed: false, data: { first: 1 } });
+    const largeBufRetry = await executeIdempotent(
+      largeBufIsolateCap,
+      ctxFor(),
+      Buffer.alloc(1025, 1),
+      {
+        key: 'large-buf-1025',
+        store: r5Store,
+      },
+    );
+    expect(largeBufRetry).toMatchObject({ success: true, replayed: true, data: { first: 1 } });
+
+    // Large Uint8Array paired with a class instance skips eager v1 hashing on fresh calls
+    class TagMeta {
+      constructor(readonly label: string) {}
+    }
+    const largeTypedCap = defineCapability({
+      name: 'largeTypedFresh',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'required', ttl: '1h' },
+      input: z.object({ meta: z.instanceof(TagMeta), bytes: z.instanceof(Uint8Array) }),
+      output: z.object({ len: z.number() }),
+      effects,
+      handler: async (_ctx, input) => ({ len: input.bytes.byteLength }),
+    });
+    const oneMb = new Uint8Array(1024 * 1024);
+    oneMb[0] = 7;
+    const t0 = performance.now();
+    const largeTypedRes = await executeIdempotent(
+      largeTypedCap,
+      ctxFor(),
+      { meta: new TagMeta('upload'), bytes: oneMb },
+      { key: 'large-typed-1mb', store: r5Store },
+    );
+    const elapsedMs = performance.now() - t0;
+    expect(largeTypedRes).toMatchObject({
+      success: true,
+      replayed: false,
+      data: { len: 1024 * 1024 },
+    });
+    // Eager v1 hashing on 1 MiB Uint8Array takes ~400-600ms; v2 + binary snapshot takes < 50ms.
+    expect(elapsedMs).toBeLessThan(250);
   });
 
   it('handles deeply nested inputs (depth 3,000 and 8,000) without RangeError for allowed, denied, and anonymous callers', async () => {

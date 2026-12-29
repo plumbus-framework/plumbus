@@ -343,9 +343,22 @@ function buildOpenApiEntry(
       if (existingDef) {
         result = rebuildZod(candidate, existingDef);
       } else {
-        const shape = pinShape(readShape(objDef, snapshots));
-        const copyDef = registerPinned(objDef, { ...objDef, shape: () => shape } as z.ZodTypeDef);
+        let shape: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+        const copyDef = registerPinned(objDef, {
+          ...objDef,
+          shape: () => shape,
+        } as z.ZodTypeDef);
         result = rebuildZod(candidate, copyDef);
+        // Register before recursing into shape/catchall so recursive `z.late.object()`
+        // schemas reuse the exact same `copyDef` and `result` on back-edges.
+        pinnedSchemas.set(candidate, result);
+        shape = pinShape(readShape(objDef, snapshots));
+        if (objDef.catchall && typeof objDef.catchall === 'object' && '_def' in objDef.catchall) {
+          const pinnedCatchall = pinSchema(objDef.catchall as z.ZodTypeAny);
+          if (pinnedCatchall !== objDef.catchall) {
+            (copyDef as unknown as { catchall: z.ZodTypeAny }).catchall = pinnedCatchall;
+          }
+        }
       }
     } else if (
       (typeName === 'ZodOptional' ||
@@ -372,6 +385,44 @@ function buildOpenApiEntry(
       if (pinnedInner !== inner) {
         result = rebuildZod(candidate, { ...def, type: pinnedInner } as unknown as z.ZodTypeDef);
       }
+    } else if (typeName === 'ZodSet' && def.valueType) {
+      const inner = def.valueType as z.ZodTypeAny;
+      const pinnedInner = pinSchema(inner);
+      if (pinnedInner !== inner) {
+        result = rebuildZod(candidate, {
+          ...def,
+          valueType: pinnedInner,
+        } as unknown as z.ZodTypeDef);
+      }
+    } else if ((typeName === 'ZodRecord' || typeName === 'ZodMap') && def.valueType) {
+      const keyType = def.keyType as z.ZodTypeAny | undefined;
+      const valueType = def.valueType as z.ZodTypeAny;
+      const pinnedKey = keyType ? pinSchema(keyType) : keyType;
+      const pinnedVal = pinSchema(valueType);
+      if (pinnedKey !== keyType || pinnedVal !== valueType) {
+        result = rebuildZod(candidate, {
+          ...def,
+          ...(keyType ? { keyType: pinnedKey } : {}),
+          valueType: pinnedVal,
+        } as unknown as z.ZodTypeDef);
+      }
+    } else if (typeName === 'ZodTuple' && Array.isArray(def.items)) {
+      let changed = false;
+      const nextItems = (def.items as z.ZodTypeAny[]).map((item) => {
+        const nextItem = pinSchema(item);
+        if (nextItem !== item) changed = true;
+        return nextItem;
+      });
+      const rest = def.rest as z.ZodTypeAny | null | undefined;
+      const pinnedRest = rest ? pinSchema(rest) : rest;
+      if (pinnedRest !== rest) changed = true;
+      if (changed) {
+        result = rebuildZod(candidate, {
+          ...def,
+          items: nextItems,
+          rest: pinnedRest,
+        } as unknown as z.ZodTypeDef);
+      }
     } else if (typeName === 'ZodEffects' && def.schema) {
       const inner = def.schema as z.ZodTypeAny;
       const pinnedInner = pinSchema(inner);
@@ -387,6 +438,29 @@ function buildOpenApiEntry(
       });
       if (changed) {
         result = rebuildZod(candidate, { ...def, options: nextOptions } as unknown as z.ZodTypeDef);
+      }
+    } else if (typeName === 'ZodDiscriminatedUnion' && Array.isArray(def.options)) {
+      let changed = false;
+      const nextOptions = (def.options as z.ZodTypeAny[]).map((opt) => {
+        const nextOpt = pinSchema(opt);
+        if (nextOpt !== opt) changed = true;
+        return nextOpt;
+      });
+      if (changed) {
+        const nextMap =
+          def.optionsMap instanceof Map
+            ? new Map(
+                [...(def.optionsMap as Map<unknown, z.ZodTypeAny>).entries()].map(([k, v]) => [
+                  k,
+                  pinSchema(v),
+                ]),
+              )
+            : def.optionsMap;
+        result = rebuildZod(candidate, {
+          ...def,
+          options: nextOptions,
+          optionsMap: nextMap,
+        } as unknown as z.ZodTypeDef);
       }
     } else if (typeName === 'ZodIntersection' && def.left && def.right) {
       const left = pinSchema(def.left as z.ZodTypeAny);
@@ -427,11 +501,21 @@ function buildOpenApiEntry(
     }
     return materialized;
   };
+  const pinnedRoot = pinSchema(schema);
   for (const [def, shape] of snapshots) {
-    const pinnedShape = pinShape(shape);
-    registerPinned(def, { ...def, shape: () => pinnedShape } as z.ZodTypeDef);
+    if (pinned.has(def)) continue;
+    let pinnedShape: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+    const copyDef = registerPinned(def, { ...def, shape: () => pinnedShape } as z.ZodTypeDef);
+    pinnedShape = pinShape(shape);
+    const objDef = def as z.ZodObjectDef;
+    if (objDef.catchall && typeof objDef.catchall === 'object' && '_def' in objDef.catchall) {
+      const pinnedCatchall = pinSchema(objDef.catchall as z.ZodTypeAny);
+      if (pinnedCatchall !== objDef.catchall) {
+        (copyDef as unknown as { catchall: z.ZodTypeAny }).catchall = pinnedCatchall;
+      }
+    }
   }
-  const json = zodToJsonSchema(schema, {
+  const json = zodToJsonSchema(pinnedRoot, {
     $refStrategy: 'none',
     target: 'openApi3',
     override: (def, refs, _seen, forceResolution) => {
@@ -442,8 +526,15 @@ function buildOpenApiEntry(
         const typeName = (def as { typeName?: unknown }).typeName;
         if (typeName === 'ZodObject' && typeof (def as z.ZodObjectDef).shape === 'function') {
           const objDef = def as z.ZodObjectDef;
-          const shape = pinShape(readShape(objDef, snapshots));
+          let shape: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
           const copy = registerPinned(def, { ...objDef, shape: () => shape } as z.ZodTypeDef);
+          shape = pinShape(readShape(objDef, snapshots));
+          if (objDef.catchall && typeof objDef.catchall === 'object' && '_def' in objDef.catchall) {
+            const pinnedCatchall = pinSchema(objDef.catchall as z.ZodTypeAny);
+            if (pinnedCatchall !== objDef.catchall) {
+              (copy as unknown as { catchall: z.ZodTypeAny }).catchall = pinnedCatchall;
+            }
+          }
           return parseDef(copy, refs, forceResolution);
         }
         if (typeName === 'ZodLazy' && typeof (def as z.ZodLazyDef).getter === 'function') {

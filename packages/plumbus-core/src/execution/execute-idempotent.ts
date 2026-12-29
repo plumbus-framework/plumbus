@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { types as nodeTypes } from 'node:util';
+import { inspect, types as nodeTypes } from 'node:util';
 import type { z } from 'zod';
 import {
   IdempotencyAbortedError,
@@ -209,21 +209,52 @@ if (typeof globalThis.Float16Array === 'function') {
   );
 }
 
+const INSPECT_NO_EXTRA_OPTS = {
+  maxArrayLength: 0,
+  depth: 0,
+  customInspect: false,
+  showHidden: true,
+  getters: false,
+  colors: false,
+  breakLength: Infinity,
+} as const;
+
+function hasExtraOwnPropsOnTypedArray(
+  obj: ArrayBufferView,
+  makeCleanView: () => ArrayBufferView,
+): boolean {
+  if (Object.getOwnPropertySymbols(obj).length > 0) return true;
+  const len = (obj as Uint8Array).length;
+  if (len <= 1024) {
+    return Object.getOwnPropertyNames(obj).length !== len;
+  }
+  return inspect(obj, INSPECT_NO_EXTRA_OPTS) !== inspect(makeCleanView(), INSPECT_NO_EXTRA_OPTS);
+}
+
 const NO_TOJSON_KEY = Symbol('no-tojson-key');
 
 /**
  * Wrap a non-detachable object graph in a lightweight read-once view for synchronous
- * hashing so computing both the primary hash and legacy fallback hash observes the
- * exact same single read of every accessor property and `toJSON()` hook, including
- * inside frozen objects/arrays, class instances, Maps, and Sets.
+ * hashing so computing both the primary hash and lazy legacy fallback hash observes the
+ * exact same single read of every accessor property, iterator, binary leaf, and `toJSON()`
+ * hook, including inside frozen objects/arrays, class instances, Maps, and Sets.
  */
 function createSingleReadHashView<T>(root: T): T {
   const proxyCache = new WeakMap<object, object>();
+  const clonedBuffers = new Map<ArrayBuffer, ArrayBuffer>();
   const propCache = new WeakMap<object, Map<PropertyKey, unknown>>();
   const hasCache = new WeakMap<object, Map<PropertyKey, boolean>>();
   const descCache = new WeakMap<object, Map<PropertyKey, PropertyDescriptor | undefined>>();
   const ownKeysCache = new WeakMap<object, (string | symbol)[]>();
   const toJsonCache = new WeakMap<object, Map<string | symbol, unknown>>();
+
+  const cloneViewBuffer = (buf: ArrayBuffer): ArrayBuffer => {
+    const existing = clonedBuffers.get(buf);
+    if (existing !== undefined) return existing;
+    const copy = buf.slice(0);
+    clonedBuffers.set(buf, copy);
+    return copy;
+  };
 
   const isLeafUnwrapped = (v: object): boolean =>
     nodeTypes.isDate(v) ||
@@ -237,20 +268,84 @@ function createSingleReadHashView<T>(root: T): T {
     nodeTypes.isWeakSet(v) ||
     v instanceof URL;
 
+  const snapshotBinaryLeaf = (obj: object): object | undefined => {
+    if (nodeTypes.isProxy(obj)) return undefined;
+    const proto = Object.getPrototypeOf(obj);
+    if (Buffer.isBuffer(obj) && proto === Buffer.prototype) {
+      if (typeof SharedArrayBuffer !== 'undefined' && obj.buffer instanceof SharedArrayBuffer) {
+        return undefined;
+      }
+      if (
+        hasExtraOwnPropsOnTypedArray(obj, () =>
+          Buffer.from(obj.buffer as ArrayBuffer, obj.byteOffset, obj.byteLength),
+        )
+      ) {
+        return undefined;
+      }
+      return Buffer.from(
+        cloneViewBuffer(obj.buffer as ArrayBuffer),
+        obj.byteOffset,
+        obj.byteLength,
+      );
+    }
+    if (proto === DataView.prototype && obj instanceof DataView) {
+      if (typeof SharedArrayBuffer !== 'undefined' && obj.buffer instanceof SharedArrayBuffer) {
+        return undefined;
+      }
+      if (!hasOnlyStandardOwnProps(obj)) return undefined;
+      return new DataView(
+        cloneViewBuffer(obj.buffer as ArrayBuffer),
+        obj.byteOffset,
+        obj.byteLength,
+      );
+    }
+    if (ArrayBuffer.isView(obj)) {
+      if (typeof SharedArrayBuffer !== 'undefined' && obj.buffer instanceof SharedArrayBuffer) {
+        return undefined;
+      }
+      const TypedCtor = proto !== null ? STANDARD_TYPED_ARRAY_CTORS.get(proto) : undefined;
+      if (!TypedCtor) return undefined;
+      const typed = obj as Uint8Array;
+      if (
+        hasExtraOwnPropsOnTypedArray(
+          typed,
+          () => new TypedCtor(typed.buffer as ArrayBuffer, typed.byteOffset, typed.length),
+        )
+      ) {
+        return undefined;
+      }
+      return new TypedCtor(
+        cloneViewBuffer(typed.buffer as ArrayBuffer),
+        typed.byteOffset,
+        typed.length,
+      );
+    }
+    if (proto === ArrayBuffer.prototype && obj instanceof ArrayBuffer) {
+      if (!hasOnlyStandardOwnProps(obj)) return undefined;
+      return cloneViewBuffer(obj);
+    }
+    return undefined;
+  };
+
   const wrap = <V>(val: V): V => {
     if (val === null || typeof val !== 'object') return val;
     const obj = val as object;
     const existing = proxyCache.get(obj);
     if (existing !== undefined) return existing as V;
-    if (isLeafUnwrapped(obj)) return val;
+    if (isLeafUnwrapped(obj)) {
+      const binaryCopy = snapshotBinaryLeaf(obj);
+      if (binaryCopy !== undefined) {
+        proxyCache.set(obj, binaryCopy);
+        return binaryCopy as unknown as V;
+      }
+      return val;
+    }
 
     const proto = Object.getPrototypeOf(obj);
-    if (nodeTypes.isMap(obj)) {
-      // Only snapshot native same-realm Maps using the default iterator so cross-realm
-      // Maps and subclasses with custom `[Symbol.iterator]` keep identical hashing with verify().
+    if (obj instanceof Map) {
+      // Snapshot same-realm Maps (including subclasses inheriting default Map iteration)
+      // so both primary v2 and lazy v1 fallback observe the exact same single-read entries.
       if (
-        obj instanceof Map &&
-        proto === Map.prototype &&
         obj[Symbol.iterator] === Map.prototype[Symbol.iterator] &&
         obj.entries === Map.prototype.entries
       ) {
@@ -261,14 +356,48 @@ function createSingleReadHashView<T>(root: T): T {
         }
         return copy as unknown as V;
       }
-      return val;
+      let cachedIter: unknown[] | undefined;
+      let cachedEntries: unknown[] | undefined;
+      const mapProxy = new Proxy(new Map<unknown, unknown>(), {
+        getPrototypeOf() {
+          return Reflect.getPrototypeOf(obj);
+        },
+        get(_t, prop) {
+          if (prop === Symbol.iterator) {
+            return function* () {
+              if (!cachedIter) {
+                cachedIter = [];
+                for (const entry of obj as Map<unknown, unknown>) {
+                  cachedIter.push(
+                    Array.isArray(entry) ? [wrap(entry[0]), wrap(entry[1])] : wrap(entry),
+                  );
+                }
+              }
+              yield* cachedIter;
+            };
+          }
+          if (prop === 'entries') {
+            return function* () {
+              if (!cachedEntries) {
+                cachedEntries = [];
+                for (const entry of (obj as Map<unknown, unknown>).entries()) {
+                  cachedEntries.push(
+                    Array.isArray(entry) ? [wrap(entry[0]), wrap(entry[1])] : wrap(entry),
+                  );
+                }
+              }
+              yield* cachedEntries;
+            };
+          }
+          const raw = Reflect.get(obj, prop, obj);
+          return typeof raw === 'function' ? raw.bind(obj) : wrap(raw);
+        },
+      });
+      proxyCache.set(obj, mapProxy);
+      return mapProxy as unknown as V;
     }
-    if (nodeTypes.isSet(obj)) {
-      if (
-        obj instanceof Set &&
-        proto === Set.prototype &&
-        obj[Symbol.iterator] === Set.prototype[Symbol.iterator]
-      ) {
+    if (obj instanceof Set) {
+      if (obj[Symbol.iterator] === Set.prototype[Symbol.iterator]) {
         const copy = new Set<unknown>();
         proxyCache.set(obj, copy);
         for (const item of obj) {
@@ -276,7 +405,29 @@ function createSingleReadHashView<T>(root: T): T {
         }
         return copy as unknown as V;
       }
-      return val;
+      let cachedIter: unknown[] | undefined;
+      const setProxy = new Proxy(new Set<unknown>(), {
+        getPrototypeOf() {
+          return Reflect.getPrototypeOf(obj);
+        },
+        get(_t, prop) {
+          if (prop === Symbol.iterator) {
+            return function* () {
+              if (!cachedIter) {
+                cachedIter = [];
+                for (const item of obj as Set<unknown>) {
+                  cachedIter.push(wrap(item));
+                }
+              }
+              yield* cachedIter;
+            };
+          }
+          const raw = Reflect.get(obj, prop, obj);
+          return typeof raw === 'function' ? raw.bind(obj) : wrap(raw);
+        },
+      });
+      proxyCache.set(obj, setProxy);
+      return setProxy as unknown as V;
     }
 
     const isArray = Array.isArray(obj);
@@ -406,6 +557,9 @@ function isolateValidatedValue(
   }
 
   const obj = value as object;
+  if (nodeTypes.isProxy(obj)) {
+    return { ok: false };
+  }
   if (ancestors.has(obj)) {
     return { ok: false };
   }
@@ -441,11 +595,11 @@ function isolateValidatedValue(
     if (typeof SharedArrayBuffer !== 'undefined' && obj.buffer instanceof SharedArrayBuffer) {
       return { ok: false };
     }
-    // Avoid allocating millions of index strings on large Buffers; large buffers skip
-    // cloning (preserving custom properties) and rely on pre-handler hash verification.
-    if (obj.length > 1024) return { ok: false };
-    if (Object.getOwnPropertySymbols(obj).length > 0) return { ok: false };
-    if (Object.getOwnPropertyNames(obj).length !== obj.length) {
+    if (
+      hasExtraOwnPropsOnTypedArray(obj, () =>
+        Buffer.from(obj.buffer as ArrayBuffer, obj.byteOffset, obj.byteLength),
+      )
+    ) {
       return { ok: false };
     }
     const clonedBuf = cloneArrayBuffer(obj.buffer as ArrayBuffer);
@@ -471,9 +625,12 @@ function isolateValidatedValue(
     const TypedCtor = proto !== null ? STANDARD_TYPED_ARRAY_CTORS.get(proto) : undefined;
     if (!TypedCtor) return { ok: false };
     const typed = obj as Uint8Array;
-    if (typed.length > 1024) return { ok: false };
-    if (Object.getOwnPropertySymbols(obj).length > 0) return { ok: false };
-    if (Object.getOwnPropertyNames(obj).length !== typed.length) {
+    if (
+      hasExtraOwnPropsOnTypedArray(
+        typed,
+        () => new TypedCtor(typed.buffer as ArrayBuffer, typed.byteOffset, typed.length),
+      )
+    ) {
       return { ok: false };
     }
     const clonedBuf = cloneArrayBuffer(typed.buffer as ArrayBuffer);
@@ -742,10 +899,9 @@ export async function runIdempotent<T>(
     return hashErrorFailure(err);
   }
 
-  // Keep legacy encoding off the common path. If no snapshot is possible, capture
-  // the alternate digest from the same read-once view so getters and toJSON() hooks
-  // are never read twice with inconsistent values.
-  const fallbackHash = hashSnapshot.ok ? undefined : alternateHash(hashView, legacyPrimary);
+  // Compute the alternate version's hash strictly on demand (only when a payload conflict
+  // occurs), reusing `hashView` when no snapshot was taken so getters, iterators, binary
+  // leaves, and toJSON() hooks are never read inconsistently or hashed eagerly on fresh calls.
   const verify = (input: unknown): void => {
     let current: string;
     try {
@@ -861,9 +1017,10 @@ export async function runIdempotent<T>(
       // (version 2 is domain-separated; both are 64 hex chars), so a second claim with the
       // other version only matches a row of that version — it never lets a version 2 row of
       // another input through.
-      const alternate = hashSnapshot.ok
-        ? alternateHash(hashSnapshot.value, legacyPrimary)
-        : fallbackHash;
+      const alternate = alternateHash(
+        hashSnapshot.ok ? hashSnapshot.value : hashView,
+        legacyPrimary,
+      );
       if (alternate !== undefined) {
         const retried = await store.claim(storeKey, alternate, principal, claimArgs);
         if (retried.status !== 'conflict') {

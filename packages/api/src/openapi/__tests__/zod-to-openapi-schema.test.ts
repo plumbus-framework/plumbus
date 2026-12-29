@@ -322,5 +322,57 @@ describe('zodToOpenApiSchema', () => {
     expect(
       (wrappedProps.wrapped?.properties as Record<string, Record<string, unknown>>)?.inner?.type,
     ).toBe('string');
+
+    // Shared accessor-backed object used directly and through z.record() reads its getter once.
+    let sharedObjReads = 0;
+    const sharedAccessorShape: Record<string, z.ZodTypeAny> = {};
+    Object.defineProperty(sharedAccessorShape, 'dyn', {
+      enumerable: true,
+      get() {
+        sharedObjReads += 1;
+        return sharedObjReads === 1 ? z.string() : z.number();
+      },
+    });
+    const sharedChild = z.late.object(() => sharedAccessorShape);
+    const convertedSharedObj = zodToOpenApiSchema(
+      z.object({ a: sharedChild, b: z.record(sharedChild) }),
+    );
+    expect(sharedObjReads).toBe(1);
+    const sharedObjProps = convertedSharedObj.properties as Record<string, Record<string, unknown>>;
+    expect(
+      (sharedObjProps.a?.properties as Record<string, Record<string, unknown>>)?.dyn?.type,
+    ).toBe('string');
+    expect(
+      (
+        (sharedObjProps.b?.additionalProperties as Record<string, unknown>)?.properties as Record<
+          string,
+          Record<string, unknown>
+        >
+      )?.dyn?.type,
+    ).toBe('string');
+
+    // Shared alternating z.lazy() under defaulted tuple, record, and catchall runs once.
+    let containerLazyCalls = 0;
+    const containerLazy = z.lazy(() => {
+      containerLazyCalls += 1;
+      return containerLazyCalls === 1 ? z.string().optional() : z.number();
+    });
+    const convertedContainers = zodToOpenApiSchema(
+      z.object({
+        tup: z.tuple([containerLazy]).default([undefined]),
+        rec: z.record(containerLazy).default({}),
+        cat: z.object({}).catchall(containerLazy).default({}),
+        sib: containerLazy,
+      }),
+    );
+    expect(containerLazyCalls).toBe(1);
+    expect((convertedContainers.required as string[] | undefined) ?? []).not.toContain('sib');
+
+    // Mutually recursive z.late.object() schemas do not expand an extra recursion level.
+    const recA: z.ZodTypeAny = z.late.object(() => ({ b: recB.optional() }));
+    const recB: z.ZodTypeAny = z.late.object(() => ({ c: recC.optional() }));
+    const recC: z.ZodTypeAny = z.late.object(() => ({ a: recA.optional() }));
+    const convertedRec = zodToOpenApiSchema(recA);
+    expect(JSON.stringify(convertedRec).length).toBeLessThan(800);
   });
 });
