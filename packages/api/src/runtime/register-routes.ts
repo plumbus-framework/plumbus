@@ -104,6 +104,14 @@ function warnInMemoryIdempotencyInProduction(app: FastifyInstance, operationIds:
 /** Default HTTP header carrying the idempotency key. */
 const DEFAULT_IDEMPOTENCY_HEADER = 'Idempotency-Key';
 
+/**
+ * Shared global symbol recognized by `@plumbus/core`'s `executeCapability` and
+ * `executeIdempotent` to avoid re-running `input.safeParse` and `evaluateAccess`
+ * when the HTTP route handler already performed both checks on the same request.
+ * Older core versions ignore this symbol and fall back seamlessly.
+ */
+const PREVALIDATED_EXECUTION = Symbol.for('plumbus.execution.prevalidated');
+
 interface HttpIdempotency {
   header: string;
   required: boolean;
@@ -329,13 +337,17 @@ export function registerApiRoutes(
   }
 
   for (const { cap, resolved, idempotency, fullPath } of routes) {
+    const isPublic = cap.access?.public === true;
+    const bypassTenantScope = cap.access?.tenantScoped === false;
+    const apiScopes = requiredApiScopes(resolved.auth?.scopes, cap.access?.scopes);
+    const idemHeaderName = idempotency?.header.toLowerCase();
+
     const handler = async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
       const requestId = crypto.randomUUID();
 
       try {
         const headers = request.headers as Record<string, string | string[] | undefined>;
         const query = (request.query ?? {}) as Record<string, unknown>;
-        const isPublic = cap.access?.public === true;
 
         const authResolved = await resolvePartnerAuth(
           request,
@@ -350,7 +362,6 @@ export function registerApiRoutes(
         }
         const authContext = authResolved.auth;
 
-        const bypassTenantScope = cap.access?.tenantScoped === false;
         const deps = routeConfig.createDependencies(authContext, { bypassTenantScope });
         deps.request = {
           sourceIp: request.ip,
@@ -368,7 +379,6 @@ export function registerApiRoutes(
           return reply.status(mapped.status).send(mapped.body);
         }
 
-        const apiScopes = requiredApiScopes(resolved.auth?.scopes, cap.access?.scopes);
         if (apiScopes.length > 0) {
           const missing = apiScopes.filter((s) => !ctx.auth.scopes.includes(s));
           if (missing.length > 0) {
@@ -488,7 +498,7 @@ export function registerApiRoutes(
         }
 
         const idemHeaderValue =
-          idempotency !== undefined ? request.headers[idempotency.header.toLowerCase()] : undefined;
+          idemHeaderName !== undefined ? request.headers[idemHeaderName] : undefined;
         const idemKey =
           typeof idemHeaderValue === 'string' && idemHeaderValue.length > 0
             ? idemHeaderValue
@@ -519,16 +529,27 @@ export function registerApiRoutes(
         }
 
         if (idempotency !== undefined && idemKey !== undefined && !anonymousCaller) {
-          // The capability gets `parsed.data`, exactly as on the non-idempotent path below (and
-          // as in 0.3.1). The payload hash is computed from one parse of `rawInput`, the input
-          // the route received, as MCP and in-process callers do, so a key retried across
-          // transports hashes the same value even when the schema transforms it.
-          const idemResult = await executeIdempotent(cap, ctx, parsed.data, {
+          // Both `evaluateAccess(cap.access, ctx.auth)` and `cap.input.safeParse(rawInput)`
+          // have already succeeded above. Forward the validated input & hash data via
+          // `PREVALIDATED_EXECUTION` so `executeIdempotent` and `executeCapability` do not
+          // re-run Zod parsing or access checks; `hashInput: rawInput` remains set as a
+          // seamless fallback if paired with an older `@plumbus/core` runtime.
+          const idemOptions = {
             key: idemKey,
             store: idempotencyStore,
             hashInput: rawInput,
             ...(idempotency.ttlMs !== undefined ? { ttlMs: idempotency.ttlMs } : {}),
-          });
+          };
+          (idemOptions as Record<symbol, unknown>)[PREVALIDATED_EXECUTION] = {
+            capability: cap,
+            auth: ctx.auth,
+            input: parsed.data,
+            hasInput: true,
+            hashData: parsed.data,
+            hasHashData: true,
+            accessAllowed: true,
+          };
+          const idemResult = await executeIdempotent(cap, ctx, parsed.data, idemOptions);
           if (!idemResult.success) {
             const mapped = mapCoreError(idemResult.error, requestId, apiVersion);
             return reply.status(mapped.status).send(mapped.body);
@@ -541,7 +562,16 @@ export function registerApiRoutes(
             .send(buildSuccessEnvelope(idemResult.data, requestId, apiVersion));
         }
 
-        const result = await executeCapability(cap, ctx, parsed.data);
+        const execOptions: Record<symbol, unknown> = {
+          [PREVALIDATED_EXECUTION]: {
+            capability: cap,
+            auth: ctx.auth,
+            input: parsed.data,
+            hasInput: true,
+            accessAllowed: true,
+          },
+        };
+        const result = await executeCapability(cap, ctx, parsed.data, execOptions);
         if (result.success) {
           await ctx.audit.record(`api.${resolved.operationId}`, { requestId, live: true });
           return reply.status(200).send(buildSuccessEnvelope(result.data, requestId, apiVersion));

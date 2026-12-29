@@ -40,4 +40,30 @@ describe('zodToOpenApiSchema', () => {
     expect(limit.minimum).toBe(1);
     expect(limit.maximum).toBe(100);
   });
+
+  it('returns fresh clones so mutating a returned schema cannot poison the cache', () => {
+    const schema = z.object({
+      id: z.string().uuid(),
+      nested: z.object({ tag: z.string() }),
+    });
+    const first = zodToOpenApiSchema(schema);
+    first.type = 'MUTATED';
+    (
+      (first.properties as Record<string, Record<string, unknown>>).nested.properties as Record<
+        string,
+        Record<string, unknown>
+      >
+    ).tag.type = 'MUTATED';
+
+    const second = zodToOpenApiSchema(schema);
+    expect(second.type).toBe('object');
+    expect(
+      (
+        (second.properties as Record<string, Record<string, unknown>>).nested.properties as Record<
+          string,
+          Record<string, unknown>
+        >
+      ).tag.type,
+    ).toBe('string');
+  });
 });

@@ -35,8 +35,11 @@ import {
   type ExecuteCapabilityOptions,
   type ExecutionFailure,
   type ExecutionResult,
+  type PrevalidatedExecutionState,
   executeCapability,
+  readPrevalidatedExecution,
   recordAudit,
+  withPrevalidatedExecution,
 } from './capability-executor.js';
 
 /** Longest idempotency key accepted (characters). */
@@ -180,13 +183,48 @@ export async function runIdempotent<T>(
   // Invalid input and denied access never touch the store; the executor reports (and audits)
   // them exactly as for a call without a key. A stored result is only replayed to a caller
   // that is still allowed to run the capability.
-  const parsed = capability.input.safeParse(rawInput);
+  const prevalidated = readPrevalidatedExecution(options, capability, ctx.auth);
+
+  let parsedInput: unknown;
+  if (prevalidated?.hasInput) {
+    parsedInput = prevalidated.input;
+  } else {
+    const parsed = capability.input.safeParse(rawInput);
+    if (!parsed.success) {
+      const result = await execute(ctx);
+      return result.success ? { ...result, replayed: false } : result;
+    }
+    parsedInput = parsed.data;
+  }
+
   // The hash covers one parse of what the transport received, whatever `rawInput` is.
-  const hashed = 'hashInput' in options ? capability.input.safeParse(options.hashInput) : parsed;
-  if (!parsed.success || !hashed.success || !evaluateAccess(capability.access, ctx.auth).allowed) {
+  // Skip parsing `hashInput` separately when it is identical to `rawInput` or pre-validated.
+  let hashedData: unknown;
+  if (prevalidated?.hasHashData) {
+    hashedData = prevalidated.hashData;
+  } else if ('hashInput' in options && !Object.is(options.hashInput, rawInput)) {
+    const hashed = capability.input.safeParse(options.hashInput);
+    if (!hashed.success) {
+      const result = await execute(ctx);
+      return result.success ? { ...result, replayed: false } : result;
+    }
+    hashedData = hashed.data;
+  } else {
+    hashedData = parsedInput;
+  }
+
+  if (!prevalidated?.accessAllowed && !evaluateAccess(capability.access, ctx.auth).allowed) {
     const result = await execute(ctx);
     return result.success ? { ...result, replayed: false } : result;
   }
+
+  const prevalidatedExecState: PrevalidatedExecutionState = {
+    capability,
+    auth: ctx.auth,
+    input: parsedInput,
+    hasInput: true,
+    accessAllowed: true,
+  };
 
   const principal: IdempotencyPrincipal = {
     userId: ctx.auth.userId,
@@ -202,7 +240,7 @@ export async function runIdempotent<T>(
         }),
       );
     }
-    const result = await execute(ctx);
+    const result = await execute(ctx, withPrevalidatedExecution({}, prevalidatedExecState));
     return result.success ? { ...result, replayed: false } : result;
   }
 
@@ -227,8 +265,8 @@ export async function runIdempotent<T>(
   let payloadHash: string;
   try {
     payloadHash = legacyPrimary
-      ? legacyIdempotencyPayloadHash(hashed.data)
-      : hashIdempotencyPayload(hashed.data);
+      ? legacyIdempotencyPayloadHash(hashedData)
+      : hashIdempotencyPayload(hashedData);
   } catch (err) {
     // Fail closed: an input the hash cannot encode faithfully never runs and never touches
     // the store, so two different inputs can never share a stored result.
@@ -328,7 +366,7 @@ export async function runIdempotent<T>(
       // (version 2 is domain-separated; both are 64 hex chars), so a second claim with the
       // other version only matches a row of that version — it never lets a version 2 row of
       // another input through.
-      const alternate = alternateHash(hashed.data, legacyPrimary);
+      const alternate = alternateHash(hashedData, legacyPrimary);
       if (alternate !== undefined) {
         const retried = await store.claim(storeKey, alternate, principal, claimArgs);
         if (retried.status !== 'conflict') {
@@ -420,7 +458,10 @@ export async function runIdempotent<T>(
 
   let result: CapabilityResult<T>;
   try {
-    result = await execute(execCtx, { beforeCommit: storeInTransaction });
+    result = await execute(
+      execCtx,
+      withPrevalidatedExecution({ beforeCommit: storeInTransaction }, prevalidatedExecState),
+    );
     // Inside its caller's transaction the call has no commit of its own.
     if (result.success && deferred !== undefined && sharedScope !== undefined) {
       try {

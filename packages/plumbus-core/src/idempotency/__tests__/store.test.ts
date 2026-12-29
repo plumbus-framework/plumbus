@@ -804,3 +804,157 @@ describe('idempotencyEntity', () => {
     expect(withEntity).toContain('plumbus_idempotency_key');
   });
 });
+
+describe('streaming hashIdempotencyPayload parity & edge cases', () => {
+  it('matches SHA-256 of domain + NUL + canonicalIdempotencyJson across tricky payloads, large strings, >24 keys, surrogates, and re-entrant toJSON', () => {
+    class CustomDecimal {
+      constructor(readonly v: string) {}
+      toJSON() {
+        return { d: this.v };
+      }
+    }
+    class CustomPlain {
+      constructor(
+        readonly z: number,
+        readonly a: string,
+      ) {}
+    }
+    class Reentrant {
+      constructor(readonly id: string) {}
+      toJSON() {
+        return { nested: hashIdempotencyPayload({ id: this.id }) };
+      }
+    }
+
+    const manyUnsortedKeys: Record<string, number> = {};
+    for (let i = 40; i >= 0; i--) {
+      manyUnsortedKeys[`k_${String(i).padStart(2, '0')}`] = i;
+    }
+
+    const symA = Symbol('alpha');
+    const symEmpty = Symbol('');
+    const symAnon = Symbol();
+    const withSymbols: Record<string | symbol, unknown> = {
+      b: 1,
+      a: 2,
+      [symA]: 'x',
+      [symEmpty]: 'y',
+      [symAnon]: 3,
+    };
+
+    const sparse: unknown[] = [];
+    sparse.length = 4;
+    sparse[1] = undefined;
+    sparse[3] = 'tail';
+
+    const payloads: unknown[] = [
+      undefined,
+      null,
+      true,
+      false,
+      0,
+      -0,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      '',
+      'quotes " and \\ slashes \n\r\t\b\f\u0000\u001f',
+      'emojis 👨‍👩‍👧‍👦🚀✨ and CJK 日本語',
+      'lone surrogates \uD800 and \uDFFF',
+      'a'.repeat(80_000),
+      '🔥"\\\n\uD800'.repeat(8_000),
+      123456789012345678901234567890n,
+      () => 'fn',
+      Symbol('s'),
+      Symbol(''),
+      Symbol(),
+      new Date('2026-12-29T08:30:00.123Z'),
+      new Date(Number.NaN),
+      new Uint8Array([0, 1, 255]),
+      Buffer.from([1, 2, 3]),
+      new Int8Array([-128, 127]),
+      new Float64Array([1.5, -0, Number.NaN]),
+      new DataView(new Uint8Array([9, 1, 2, 9]).buffer, 1, 2),
+      new Uint8Array([4, 5]).buffer,
+      new URL('https://example.com/path?a=1#frag'),
+      /a+b\d/gim,
+      sparse,
+      manyUnsortedKeys,
+      Object.assign(Object.create(null) as Record<string, unknown>, { z: 1, a: 2 }),
+      withSymbols,
+      new Map<unknown, unknown>([
+        ['b', 2],
+        ['a', new Set([3, 1, 2n])],
+      ]),
+      new Set<unknown>([3, 1, 'x', null, undefined]),
+      new String('boxed'),
+      new Number(7),
+      new Boolean(true),
+      Object(5n),
+      new CustomDecimal('9.99'),
+      new CustomPlain(1, 'hi'),
+      new Reentrant('reentrant-1'),
+      Array.from({ length: 200 }, (_, i) => ({ z: i, a: `row-${i}`, ok: i % 2 === 0 })),
+    ];
+
+    for (const payload of payloads) {
+      const expected = createHash('sha256')
+        .update('plumbus.idempotency.payload.v2\0')
+        .update(canonicalIdempotencyJson(payload))
+        .digest('hex');
+      expect(hashIdempotencyPayload(payload)).toBe(expected);
+    }
+  });
+
+  it('reports exact nested paths for circular references inside Map, Set, and symbol keys', () => {
+    const map = new Map<unknown, unknown>();
+    map.set('k', map);
+    expect(() => hashIdempotencyPayload({ m: map })).toThrow(
+      expect.objectContaining({
+        name: 'IdempotencyPayloadError',
+        reason: 'circular',
+        metadata: expect.objectContaining({ path: '$["m"]["<map:0>"]' }),
+      }),
+    );
+
+    const set = new Set<unknown>();
+    set.add(set);
+    expect(() => hashIdempotencyPayload({ s: set })).toThrow(
+      expect.objectContaining({
+        name: 'IdempotencyPayloadError',
+        reason: 'circular',
+        metadata: expect.objectContaining({ path: '$["s"]["<set:0>"]' }),
+      }),
+    );
+
+    const sym = Symbol('loop');
+    const obj: Record<string | symbol, unknown> = {};
+    obj[sym] = obj;
+    expect(() => hashIdempotencyPayload({ o: obj })).toThrow(
+      expect.objectContaining({
+        name: 'IdempotencyPayloadError',
+        reason: 'circular',
+        metadata: expect.objectContaining({ path: '$["o"]["<symbol:loop>"]' }),
+      }),
+    );
+  });
+
+  it('copy-on-write codecs preserve plain values without cloning and still escape/decode nested special values', () => {
+    const plain = { ok: true, items: [{ id: '1', count: 2 }] };
+    expect(encodeIdempotencyResult(plain)).toBe(plain);
+    expect(decodeIdempotencyResult(plain)).toBe(plain);
+
+    const mixed = {
+      plain: { a: 1 },
+      when: new Date('2026-01-01T00:00:00.000Z'),
+      $tag: 'literal',
+      arr: [1, undefined, Number.NaN],
+    };
+    const encoded = encodeIdempotencyResult(mixed) as Record<string, unknown>;
+    expect(encoded).not.toBe(mixed);
+    expect(encoded.plain).toBe(mixed.plain);
+    expect(encoded.$$tag).toBe('literal');
+    const decoded = decodeIdempotencyResult(JSON.parse(JSON.stringify(encoded))) as typeof mixed;
+    expect(decoded).toEqual(mixed);
+  });
+});

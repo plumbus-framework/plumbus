@@ -1021,3 +1021,66 @@ describe('records stored with the version 1 payload hash (core 0.8.9 and earlier
     });
   });
 });
+
+describe('executeIdempotent deduplication & prevalidation guards', () => {
+  it('parses input exactly once on NEW and REPLAY and skips separate hashInput parse when identical', async () => {
+    const baseSchema = z.object({ amount: z.number(), label: z.string() });
+    const spy = vi.spyOn(baseSchema, 'safeParse');
+    const cap = defineCapability({
+      name: 'dedupeCharge',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'required', ttl: '1h' },
+      input: baseSchema,
+      output: z.object({ ok: z.boolean(), amount: z.number() }),
+      effects,
+      handler: async (_ctx, input) => ({ ok: true, amount: input.amount }),
+    });
+    const store = createInMemoryIdempotencyStore();
+    const payload = { amount: 42, label: 'once' };
+
+    spy.mockClear();
+    const first = await executeIdempotent(cap, ctxFor(), payload, { key: 'once', store });
+    expect(first).toMatchObject({ success: true, replayed: false, data: { ok: true, amount: 42 } });
+    expect(spy).toHaveBeenCalledTimes(1);
+
+    spy.mockClear();
+    const replay = await executeIdempotent(cap, ctxFor(), payload, { key: 'once', store });
+    expect(replay).toMatchObject({ success: true, replayed: true, data: { ok: true, amount: 42 } });
+    expect(spy).toHaveBeenCalledTimes(1);
+
+    // Passing hashInput === input must also parse only once.
+    spy.mockClear();
+    const sameRef = await executeIdempotent(cap, ctxFor(), payload, {
+      key: 'same-ref',
+      store,
+      hashInput: payload,
+    });
+    expect(sameRef).toMatchObject({ success: true, replayed: false });
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores prevalidated execution state when bound to a different capability or auth context', async () => {
+    const PREVALIDATED = Symbol.for('plumbus.execution.prevalidated');
+    const cap = makeCharge({ count: 0 });
+    const allowedCtx = ctxFor();
+    const deniedCtx = ctxFor(mockAudit(), { userId: 'eve', tenantId: 't1', roles: [] });
+
+    const spoofOpts = {
+      [PREVALIDATED]: {
+        capability: cap,
+        auth: allowedCtx.auth,
+        input: { amount: 10 },
+        hasInput: true,
+        accessAllowed: true,
+      },
+    };
+
+    const invalid = await executeCapability(cap, deniedCtx, { amount: 'bad' }, spoofOpts);
+    expect(invalid.success === false && invalid.error.code).toBe('validation');
+
+    const denied = await executeCapability(cap, deniedCtx, { amount: 10 }, spoofOpts);
+    expect(denied.success === false && denied.error.code).toBe('forbidden');
+  });
+});

@@ -2,12 +2,17 @@ import { isApiExposed, type CapabilityContract } from '@plumbus/core';
 import { apiVersionFromManifest, joinApiPath } from '../manifest/api-version.js';
 import { resolveExposure } from '../manifest/resolve.js';
 import { requiredApiScopes } from '../manifest/scopes.js';
-import { zodToOpenApiSchema } from '../openapi/zod-to-openapi-schema.js';
-import type { ApiManifest } from '../manifest/types.js';
+import { getCachedOpenApiSchema } from '../openapi/zod-to-openapi-schema.js';
+import type { ApiManifest, ApiManifestEntry } from '../manifest/types.js';
 
-function findManifestEntry(manifest: ApiManifest, cap: CapabilityContract) {
-  const key = `${cap.domain}.${cap.name}`;
-  return manifest.expose.find((e) => e.capability === key);
+function indexManifestEntries(manifest: ApiManifest): Map<string, ApiManifestEntry> {
+  const byCapability = new Map<string, ApiManifestEntry>();
+  for (const entry of manifest.expose) {
+    if (!byCapability.has(entry.capability)) {
+      byCapability.set(entry.capability, entry);
+    }
+  }
+  return byCapability;
 }
 
 function schemaTable(schema: Record<string, unknown>): string {
@@ -50,15 +55,17 @@ export function generateApiDocs(
   }
   files.set('authentication.md', authLines.join('\n'));
 
+  const manifestEntries = indexManifestEntries(manifest);
+
   for (const cap of caps) {
     if (!isApiExposed(cap)) {
       continue;
     }
-    const entry = findManifestEntry(manifest, cap);
+    const entry = manifestEntries.get(`${cap.domain}.${cap.name}`);
     const resolved = resolveExposure(cap, entry);
     const fullPath = joinApiPath(manifest.basePath, resolved.path);
-    const inputSchema = zodToOpenApiSchema(cap.input);
-    const outputSchema = zodToOpenApiSchema(cap.output);
+    const inputSchema = getCachedOpenApiSchema(cap.input);
+    const outputSchema = getCachedOpenApiSchema(cap.output);
 
     const lines = [
       `# ${resolved.operationId}`,

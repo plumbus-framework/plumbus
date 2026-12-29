@@ -282,33 +282,46 @@ export function legacyIdempotencyPayloadHash(payload: unknown): string {
   return createHash('sha256').update(json).digest('hex');
 }
 
-/** One node of the canonical encoding: a type tag followed by its parts. */
-type CanonicalNode = [string, ...unknown[]];
-
-function compareStrings(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
-function sortEncoded(nodes: CanonicalNode[]): CanonicalNode[] {
-  return nodes
-    .map((node) => ({ node, json: JSON.stringify(node) }))
-    .sort((a, b) => compareStrings(a.json, b.json))
-    .map(({ node }) => node);
+function sortKeysInPlace(keys: string[]): void {
+  const len = keys.length;
+  if (len <= 1) return;
+  if (len <= 24) {
+    // Insertion sort: O(N) on already-sorted keys and avoids TimSort setup overhead on small objects.
+    for (let i = 1; i < len; i++) {
+      const key = keys[i];
+      if (key === undefined) continue;
+      let j = i - 1;
+      while (j >= 0) {
+        const prev = keys[j];
+        if (prev === undefined || prev <= key) break;
+        keys[j + 1] = prev;
+        j--;
+      }
+      keys[j + 1] = key;
+    }
+    return;
+  }
+  keys.sort();
 }
 
 function describePath(path: readonly (string | number)[]): string {
   return path.length === 0 ? '$' : `$${path.map((part) => `[${JSON.stringify(part)}]`).join('')}`;
 }
 
-function unsupported(path: readonly (string | number)[], type: string): IdempotencyPayloadError {
-  return new IdempotencyPayloadError('unsupported_type', { path: describePath(path), type });
-}
-
-function encodeNumber(value: number): CanonicalNode {
-  // -0 is 0: JSON transports cannot carry -0, so a retry over HTTP or MCP must hash the same.
-  // `String` gives the shortest round-trip form, distinct for every other double, and
-  // `NaN` / `Infinity` / `-Infinity` for the non-finite ones.
-  return ['num', Object.is(value, -0) ? '0' : String(value)];
+/**
+ * Quote a string identically to `JSON.stringify` (ECMA-262 QuoteJSONString).
+ * Fast-paths strings without `"`, `\`, ASCII control characters (`< 0x20`), or UTF-16
+ * surrogates (`0xD800`–`0xDFFF`); delegates everything else to `JSON.stringify`.
+ */
+function quoteJsonString(value: string): string {
+  const len = value.length;
+  for (let i = 0; i < len; i++) {
+    const c = value.charCodeAt(i);
+    if (c < 0x20 || c === 0x22 || c === 0x5c || (c >= 0xd800 && c <= 0xdfff)) {
+      return JSON.stringify(value);
+    }
+  }
+  return `"${value}"`;
 }
 
 /**
@@ -328,152 +341,206 @@ function bytesOf(buffer: ArrayBufferLike, byteOffset: number, byteLength: number
 }
 
 /**
+ * Internal error used to reconstruct the exact JSON path on rare failure paths (circular
+ * references, throwing `toJSON()`, or unbounded `toJSON()` chains) without maintaining a
+ * path array on the hot path.
+ */
+class CanonicalPathError extends Error {
+  readonly reversedPath: (string | number)[] = [];
+  constructor(
+    readonly reason: 'circular' | 'unsupported_type' | 'too_deep',
+    readonly extraMeta?: Record<string, unknown>,
+  ) {
+    super(reason);
+  }
+}
+
+interface CanonicalSink {
+  writeAscii(text: string): void;
+  writeQuoted(text: string): void;
+  writeByte(byte: number): void;
+  writeBytes2(b0: number, b1: number): void;
+  writeStrTag(value: string): void;
+  writeNumTag(value: number): void;
+}
+
+const HASH_BUF_SIZE = 65_536;
+const SHARED_HASH_BUF = Buffer.allocUnsafe(HASH_BUF_SIZE);
+let sharedHashBufInUse = false;
+
+function createHashSink(
+  hash: ReturnType<typeof createHash>,
+  buf: Buffer,
+): CanonicalSink & {
+  flush(): void;
+} {
+  let pos = 0;
+
+  const flush = (): void => {
+    if (pos > 0) {
+      hash.update(buf.subarray(0, pos));
+      pos = 0;
+    }
+  };
+
+  const writeAscii = (text: string): void => {
+    const len = text.length;
+    if (pos + len > HASH_BUF_SIZE) flush();
+    if (len > HASH_BUF_SIZE) {
+      hash.update(text, 'utf8');
+      return;
+    }
+    for (let i = 0; i < len; i++) {
+      buf[pos++] = text.charCodeAt(i);
+    }
+  };
+
+  const writeQuoted = (text: string): void => {
+    const len = text.length;
+    if (pos + len + 2 <= HASH_BUF_SIZE) {
+      const startPos = pos;
+      buf[pos++] = 34; // '"'
+      let fast = true;
+      for (let i = 0; i < len; i++) {
+        const c = text.charCodeAt(i);
+        if (c < 0x20 || c === 0x22 || c === 0x5c || c >= 0x80) {
+          fast = false;
+          break;
+        }
+        buf[pos++] = c;
+      }
+      if (fast) {
+        buf[pos++] = 34; // '"'
+        return;
+      }
+      pos = startPos;
+    }
+    const quoted = JSON.stringify(text);
+    const byteLen = Buffer.byteLength(quoted, 'utf8');
+    if (pos + byteLen > HASH_BUF_SIZE) flush();
+    if (byteLen > HASH_BUF_SIZE) {
+      hash.update(quoted, 'utf8');
+    } else {
+      pos += buf.write(quoted, pos, 'utf8');
+    }
+  };
+
+  return {
+    flush,
+    writeAscii,
+    writeQuoted,
+    writeByte(byte: number): void {
+      if (pos >= HASH_BUF_SIZE) flush();
+      buf[pos++] = byte;
+    },
+    writeBytes2(b0: number, b1: number): void {
+      if (pos + 2 > HASH_BUF_SIZE) flush();
+      buf[pos++] = b0;
+      buf[pos++] = b1;
+    },
+    writeStrTag(value: string): void {
+      if (pos + 7 > HASH_BUF_SIZE) flush();
+      // ["str",
+      buf[pos++] = 91;
+      buf[pos++] = 34;
+      buf[pos++] = 115;
+      buf[pos++] = 116;
+      buf[pos++] = 114;
+      buf[pos++] = 34;
+      buf[pos++] = 44;
+      writeQuoted(value);
+      if (pos >= HASH_BUF_SIZE) flush();
+      buf[pos++] = 93; // ]
+    },
+    writeNumTag(value: number): void {
+      const s = Object.is(value, -0) ? '0' : String(value);
+      const len = s.length;
+      if (pos + len + 10 > HASH_BUF_SIZE) flush();
+      // ["num","
+      buf[pos++] = 91;
+      buf[pos++] = 34;
+      buf[pos++] = 110;
+      buf[pos++] = 117;
+      buf[pos++] = 109;
+      buf[pos++] = 34;
+      buf[pos++] = 44;
+      buf[pos++] = 34;
+      for (let i = 0; i < len; i++) {
+        buf[pos++] = s.charCodeAt(i);
+      }
+      buf[pos++] = 34;
+      buf[pos++] = 93;
+    },
+  };
+}
+
+function createStringSink(): CanonicalSink & { value(): string } {
+  let out = '';
+  return {
+    value(): string {
+      return out;
+    },
+    writeAscii(text: string): void {
+      out += text;
+    },
+    writeQuoted(text: string): void {
+      out += quoteJsonString(text);
+    },
+    writeByte(byte: number): void {
+      out += String.fromCharCode(byte);
+    },
+    writeBytes2(b0: number, b1: number): void {
+      out += String.fromCharCode(b0, b1);
+    },
+    writeStrTag(value: string): void {
+      out += `["str",${quoteJsonString(value)}]`;
+    },
+    writeNumTag(value: number): void {
+      out += `["num","${Object.is(value, -0) ? '0' : String(value)}"]`;
+    },
+  };
+}
+
+/**
  * Binary data as `["bytes", <type>, <base64>]`. The type is the view's constructor name
  * (`Uint8Array`, `Buffer`, `Float64Array`, `DataView`, …) or `ArrayBuffer` /
  * `SharedArrayBuffer`; together with the bytes it fully determines the value, so a
  * `Uint8Array`, a `Buffer` and an `Int8Array` with the same bytes all hash differently. Only
  * the bytes the view covers count, not the rest of its underlying buffer.
  */
-function encodeBinary(value: object): CanonicalNode | undefined {
+function writeBinary(value: object, sink: CanonicalSink): boolean {
   if (ArrayBuffer.isView(value)) {
     const fallback = Object.prototype.toString.call(value).slice(8, -1);
-    return [
-      'bytes',
-      constructorName(value, fallback),
-      bytesOf(value.buffer, value.byteOffset, value.byteLength),
-    ];
+    sink.writeAscii('["bytes",');
+    sink.writeQuoted(constructorName(value, fallback));
+    sink.writeAscii(',"');
+    sink.writeAscii(bytesOf(value.buffer, value.byteOffset, value.byteLength));
+    sink.writeAscii('"]');
+    return true;
   }
   if (value instanceof ArrayBuffer) {
-    return ['bytes', 'ArrayBuffer', bytesOf(value, 0, value.byteLength)];
+    sink.writeAscii('["bytes","ArrayBuffer","');
+    sink.writeAscii(bytesOf(value, 0, value.byteLength));
+    sink.writeAscii('"]');
+    return true;
   }
   if (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer) {
-    return ['bytes', 'SharedArrayBuffer', bytesOf(value, 0, value.byteLength)];
+    sink.writeAscii('["bytes","SharedArrayBuffer","');
+    sink.writeAscii(bytesOf(value, 0, value.byteLength));
+    sink.writeAscii('"]');
+    return true;
   }
-  return undefined;
+  return false;
 }
 
-function canonicalNode(
+function serializeCanonicalSubtree(
   value: unknown,
   ancestors: Set<object>,
-  path: (string | number)[],
-  toJsonDepth = 0,
-): CanonicalNode {
-  switch (typeof value) {
-    case 'undefined':
-      return ['undef'];
-    case 'boolean':
-      return ['bool', value];
-    case 'number':
-      return encodeNumber(value);
-    case 'string':
-      return ['str', value];
-    case 'bigint':
-      return ['bigint', value.toString()];
-    case 'function':
-      // Version 1 hashed a function like `undefined`; its own tag keeps it apart from that.
-      // Its code is not hashed: two functions are the same input here.
-      return ['fn'];
-    case 'symbol':
-      // Version 1 hashed a symbol like `undefined`. Only the description is hashed.
-      return ['sym', value.description ?? null];
-  }
-  if (value === null) {
-    return ['null'];
-  }
-  if (typeof value !== 'object') {
-    throw unsupported(path, typeof value);
-  }
-  if (value instanceof Date) {
-    return ['date', String(value.getTime())];
-  }
-  const binary = encodeBinary(value);
-  if (binary !== undefined) {
-    return binary;
-  }
-  if (value instanceof URL) {
-    return ['url', value.href];
-  }
-  if (value instanceof RegExp) {
-    // `lastIndex` is iteration state, not part of the pattern.
-    return ['regexp', value.source, value.flags];
-  }
-  if (ancestors.has(value)) {
-    throw new IdempotencyPayloadError('circular', { path: describePath(path) });
-  }
-  ancestors.add(value);
-  try {
-    if (Array.isArray(value)) {
-      const items: CanonicalNode[] = [];
-      for (let index = 0; index < value.length; index++) {
-        path.push(index);
-        // A hole is not an `undefined` item: `[ , ]` and `[undefined]` differ.
-        items.push(
-          index in value ? canonicalNode(value[index], ancestors, path, toJsonDepth) : ['hole'],
-        );
-        path.pop();
-      }
-      return ['arr', ...items];
-    }
-    if (value instanceof Map) {
-      const entries: CanonicalNode[] = [];
-      let index = 0;
-      for (const [k, v] of value) {
-        path.push(`<map:${index++}>`);
-        entries.push([
-          'entry',
-          canonicalNode(k, ancestors, path, toJsonDepth),
-          canonicalNode(v, ancestors, path, toJsonDepth),
-        ]);
-        path.pop();
-      }
-      return ['map', ...sortEncoded(entries)];
-    }
-    if (value instanceof Set) {
-      const items: CanonicalNode[] = [];
-      let index = 0;
-      for (const item of value) {
-        path.push(`<set:${index++}>`);
-        items.push(canonicalNode(item, ancestors, path, toJsonDepth));
-        path.pop();
-      }
-      return ['set', ...sortEncoded(items)];
-    }
-    if (!isPlainObject(value)) {
-      const name = constructorName(value, 'object');
-      if (isBoxedPrimitive(value)) {
-        return ['boxed', name, canonicalNode(value.valueOf(), ancestors, path, toJsonDepth)];
-      }
-      const toJSON = (value as { toJSON?: unknown }).toJSON;
-      if (typeof toJSON !== 'function') {
-        // A class instance without `toJSON` (`Blob`, `File`, a custom class): its constructor
-        // name and own enumerable properties. State they do not expose (private fields,
-        // internal slots such as a Blob's bytes) is not hashed, as in version 1, so two
-        // instances differing only there share a hash. The tag keeps it apart from a plain
-        // object with the same properties.
-        return ['instance', name, ...encodeOwnProperties(value, ancestors, path, toJsonDepth)];
-      }
-      if (toJsonDepth >= MAX_TOJSON_DEPTH) {
-        throw new IdempotencyPayloadError('too_deep', {
-          path: describePath(path),
-          type: name,
-          maxToJsonDepth: MAX_TOJSON_DEPTH,
-        });
-      }
-      let json: unknown;
-      try {
-        json = toJSON.call(value);
-      } catch {
-        throw unsupported(path, name);
-      }
-      // The constructor name keeps `Decimal("1")` apart from `"1"` and from another class
-      // whose `toJSON` gives the same value. A `toJSON` returning `this` (or an ancestor) is
-      // caught as circular because `value` is still in `ancestors`.
-      return ['tojson', name, canonicalNode(json, ancestors, path, toJsonDepth + 1)];
-    }
-    return ['obj', ...encodeOwnProperties(value, ancestors, path, toJsonDepth)];
-  } finally {
-    ancestors.delete(value);
-  }
+  toJsonDepth: number,
+): string {
+  const sink = createStringSink();
+  writeCanonical(value, ancestors, sink, toJsonDepth);
+  return sink.value();
 }
 
 /** `new Number(1)`, `new String('x')`, `Object(1n)`, …: encoded through `valueOf()`. */
@@ -494,39 +561,310 @@ function isBoxedPrimitive(value: object): value is { valueOf(): unknown } {
  * encoding; it is only present when there are such keys, so ordinary objects encode exactly
  * as before. Two different symbols with the same description are not told apart.
  */
-function encodeOwnProperties(
+function writeOwnProperties(
   value: object,
   ancestors: Set<object>,
-  path: (string | number)[],
+  sink: CanonicalSink,
   toJsonDepth: number,
-): CanonicalNode[] {
+): void {
   const obj = value as Record<string | symbol, unknown>;
-  const entries: CanonicalNode[] = [];
-  for (const key of Object.keys(obj).sort(compareStrings)) {
-    path.push(key);
-    entries.push([key, canonicalNode(obj[key], ancestors, path, toJsonDepth)]);
-    path.pop();
-  }
-  const symbols = Object.getOwnPropertySymbols(obj).filter((symbol) =>
-    Object.prototype.propertyIsEnumerable.call(obj, symbol),
-  );
-  if (symbols.length > 0) {
-    const symbolEntries: CanonicalNode[] = [];
-    for (const symbol of symbols) {
-      const description = symbol.description ?? null;
-      path.push(`<symbol:${description ?? ''}>`);
-      symbolEntries.push([
-        'sym',
-        description,
-        canonicalNode(obj[symbol], ancestors, path, toJsonDepth),
-      ]);
-      path.pop();
+  const keys = Object.keys(obj);
+  sortKeysInPlace(keys);
+  let currentSegment: string | undefined;
+  try {
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      if (key === undefined) continue;
+      currentSegment = key;
+      sink.writeBytes2(44, 91); // ,[
+      sink.writeQuoted(key);
+      sink.writeByte(44); // ,
+      writeCanonical(obj[key], ancestors, sink, toJsonDepth);
+      sink.writeByte(93); // ]
     }
-    // Never equal to a string key `"symkeys"` entry: that entry's value is one node, and no
-    // node is a three-item `sym` array (a symbol value encodes as `["sym", <description>]`).
-    entries.push(['symkeys', ...sortEncoded(symbolEntries)]);
+    const rawSymbols = Object.getOwnPropertySymbols(obj);
+    if (rawSymbols.length > 0) {
+      let symbolEntries: string[] | undefined;
+      for (const symbol of rawSymbols) {
+        if (!Object.prototype.propertyIsEnumerable.call(obj, symbol)) {
+          continue;
+        }
+        const description = symbol.description ?? null;
+        currentSegment = `<symbol:${description ?? ''}>`;
+        const descJson = description === null ? 'null' : quoteJsonString(description);
+        const encoded = `["sym",${descJson},${serializeCanonicalSubtree(obj[symbol], ancestors, toJsonDepth)}]`;
+        if (symbolEntries === undefined) {
+          symbolEntries = [encoded];
+        } else {
+          symbolEntries.push(encoded);
+        }
+      }
+      if (symbolEntries !== undefined) {
+        sortKeysInPlace(symbolEntries);
+        // Never equal to a string key `"symkeys"` entry: that entry's value is one node, and no
+        // node is a three-item `sym` array (a symbol value encodes as `["sym", <description>]`).
+        sink.writeAscii(',["symkeys"');
+        for (const entry of symbolEntries) {
+          sink.writeByte(44);
+          sink.writeAscii(entry);
+        }
+        sink.writeByte(93);
+      }
+    }
+  } catch (err) {
+    if (err instanceof CanonicalPathError && currentSegment !== undefined) {
+      err.reversedPath.push(currentSegment);
+    }
+    throw err;
   }
-  return entries;
+}
+
+function writeCanonical(
+  value: unknown,
+  ancestors: Set<object>,
+  sink: CanonicalSink,
+  toJsonDepth: number,
+): void {
+  const valueType = typeof value;
+  if (valueType === 'string') {
+    sink.writeStrTag(value as string);
+    return;
+  }
+  if (valueType === 'number') {
+    // -0 is 0: JSON transports cannot carry -0, so a retry over HTTP or MCP must hash the same.
+    // `String` gives the shortest round-trip form, distinct for every other double, and
+    // `NaN` / `Infinity` / `-Infinity` for the non-finite ones.
+    sink.writeNumTag(value as number);
+    return;
+  }
+  if (valueType === 'boolean') {
+    sink.writeAscii(value ? '["bool",true]' : '["bool",false]');
+    return;
+  }
+  if (valueType === 'undefined') {
+    sink.writeAscii('["undef"]');
+    return;
+  }
+  if (value === null) {
+    sink.writeAscii('["null"]');
+    return;
+  }
+  if (valueType !== 'object') {
+    if (valueType === 'bigint') {
+      sink.writeAscii('["bigint","');
+      sink.writeAscii((value as bigint).toString());
+      sink.writeAscii('"]');
+      return;
+    }
+    if (valueType === 'function') {
+      // Version 1 hashed a function like `undefined`; its own tag keeps it apart from that.
+      // Its code is not hashed: two functions are the same input here.
+      sink.writeAscii('["fn"]');
+      return;
+    }
+    if (valueType === 'symbol') {
+      // Version 1 hashed a symbol like `undefined`. Only the description is hashed.
+      const desc = (value as symbol).description;
+      sink.writeAscii('["sym",');
+      if (desc === undefined) {
+        sink.writeAscii('null');
+      } else {
+        sink.writeQuoted(desc);
+      }
+      sink.writeByte(93);
+      return;
+    }
+    throw new CanonicalPathError('unsupported_type', { type: valueType });
+  }
+
+  const obj = value as object;
+
+  // Fast path for arrays (most common container alongside plain objects).
+  if (Array.isArray(obj)) {
+    if (ancestors.has(obj)) {
+      throw new CanonicalPathError('circular');
+    }
+    ancestors.add(obj);
+    let currentIndex = 0;
+    try {
+      sink.writeAscii('["arr"');
+      for (let i = 0; i < obj.length; i++) {
+        currentIndex = i;
+        sink.writeByte(44); // ,
+        // A hole is not an `undefined` item: `[ , ]` and `[undefined]` differ.
+        if (i in obj) {
+          writeCanonical(obj[i], ancestors, sink, toJsonDepth);
+        } else {
+          sink.writeAscii('["hole"]');
+        }
+      }
+      sink.writeByte(93); // ]
+    } catch (err) {
+      if (err instanceof CanonicalPathError) {
+        err.reversedPath.push(currentIndex);
+      }
+      throw err;
+    } finally {
+      ancestors.delete(obj);
+    }
+    return;
+  }
+
+  // Fast path for plain objects: skips Date/URL/RegExp/Map/Set instanceof walks.
+  const proto = Object.getPrototypeOf(obj);
+  if ((proto === Object.prototype || proto === null) && !ArrayBuffer.isView(obj)) {
+    if (ancestors.has(obj)) {
+      throw new CanonicalPathError('circular');
+    }
+    ancestors.add(obj);
+    try {
+      sink.writeAscii('["obj"');
+      writeOwnProperties(obj, ancestors, sink, toJsonDepth);
+      sink.writeByte(93); // ]
+    } finally {
+      ancestors.delete(obj);
+    }
+    return;
+  }
+
+  if (obj instanceof Date) {
+    sink.writeAscii('["date","');
+    sink.writeAscii(String(obj.getTime()));
+    sink.writeAscii('"]');
+    return;
+  }
+  if (writeBinary(obj, sink)) {
+    return;
+  }
+  if (obj instanceof URL) {
+    sink.writeAscii('["url",');
+    sink.writeQuoted(obj.href);
+    sink.writeByte(93);
+    return;
+  }
+  if (obj instanceof RegExp) {
+    // `lastIndex` is iteration state, not part of the pattern.
+    sink.writeAscii('["regexp",');
+    sink.writeQuoted(obj.source);
+    sink.writeByte(44);
+    sink.writeQuoted(obj.flags);
+    sink.writeByte(93);
+    return;
+  }
+
+  if (ancestors.has(obj)) {
+    throw new CanonicalPathError('circular');
+  }
+  ancestors.add(obj);
+  try {
+    if (obj instanceof Map) {
+      let currentIndex = 0;
+      try {
+        const entries: string[] = [];
+        for (const [k, v] of obj) {
+          entries.push(
+            `["entry",${serializeCanonicalSubtree(k, ancestors, toJsonDepth)},${serializeCanonicalSubtree(v, ancestors, toJsonDepth)}]`,
+          );
+          currentIndex++;
+        }
+        sortKeysInPlace(entries);
+        sink.writeAscii('["map"');
+        for (const entry of entries) {
+          sink.writeByte(44);
+          sink.writeAscii(entry);
+        }
+        sink.writeByte(93);
+      } catch (err) {
+        if (err instanceof CanonicalPathError) {
+          err.reversedPath.push(`<map:${currentIndex}>`);
+        }
+        throw err;
+      }
+      return;
+    }
+    if (obj instanceof Set) {
+      let currentIndex = 0;
+      try {
+        const items: string[] = [];
+        for (const item of obj) {
+          items.push(serializeCanonicalSubtree(item, ancestors, toJsonDepth));
+          currentIndex++;
+        }
+        sortKeysInPlace(items);
+        sink.writeAscii('["set"');
+        for (const item of items) {
+          sink.writeByte(44);
+          sink.writeAscii(item);
+        }
+        sink.writeByte(93);
+      } catch (err) {
+        if (err instanceof CanonicalPathError) {
+          err.reversedPath.push(`<set:${currentIndex}>`);
+        }
+        throw err;
+      }
+      return;
+    }
+    const name = constructorName(obj, 'object');
+    if (isBoxedPrimitive(obj)) {
+      sink.writeAscii('["boxed",');
+      sink.writeQuoted(name);
+      sink.writeByte(44);
+      writeCanonical(obj.valueOf(), ancestors, sink, toJsonDepth);
+      sink.writeByte(93);
+      return;
+    }
+    const toJSON = (obj as { toJSON?: unknown }).toJSON;
+    if (typeof toJSON !== 'function') {
+      // A class instance without `toJSON` (`Blob`, `File`, a custom class): its constructor
+      // name and own enumerable properties. State they do not expose (private fields,
+      // internal slots such as a Blob's bytes) is not hashed, as in version 1, so two
+      // instances differing only there share a hash. The tag keeps it apart from a plain
+      // object with the same properties.
+      sink.writeAscii('["instance",');
+      sink.writeQuoted(name);
+      writeOwnProperties(obj, ancestors, sink, toJsonDepth);
+      sink.writeByte(93);
+      return;
+    }
+    if (toJsonDepth >= MAX_TOJSON_DEPTH) {
+      throw new CanonicalPathError('too_deep', {
+        type: name,
+        maxToJsonDepth: MAX_TOJSON_DEPTH,
+      });
+    }
+    let json: unknown;
+    try {
+      json = toJSON.call(obj);
+    } catch {
+      throw new CanonicalPathError('unsupported_type', { type: name });
+    }
+    // The constructor name keeps `Decimal("1")` apart from `"1"` and from another class
+    // whose `toJSON` gives the same value. A `toJSON` returning `this` (or an ancestor) is
+    // caught as circular because `obj` is still in `ancestors`.
+    sink.writeAscii('["tojson",');
+    sink.writeQuoted(name);
+    sink.writeByte(44);
+    writeCanonical(json, ancestors, sink, toJsonDepth + 1);
+    sink.writeByte(93);
+  } finally {
+    ancestors.delete(obj);
+  }
+}
+
+function runCanonicalWriter(payload: unknown, sink: CanonicalSink): void {
+  try {
+    writeCanonical(payload, new Set(), sink, 0);
+  } catch (err) {
+    if (err instanceof CanonicalPathError) {
+      err.reversedPath.reverse();
+      throw new IdempotencyPayloadError(err.reason, {
+        path: describePath(err.reversedPath),
+        ...err.extraMeta,
+      });
+    }
+    throw err;
+  }
 }
 
 /**
@@ -557,7 +895,9 @@ function encodeOwnProperties(
  * — inputs version 1 could not hash either.
  */
 export function canonicalIdempotencyJson(payload: unknown): string {
-  return JSON.stringify(canonicalNode(payload, new Set(), []));
+  const sink = createStringSink();
+  runCanonicalWriter(payload, sink);
+  return sink.value();
 }
 
 /** Domain tag separating version 2 payload hashes from version 1 (bare JSON) hashes. */
@@ -570,63 +910,126 @@ const PAYLOAD_HASH_V2_DOMAIN = 'plumbus.idempotency.payload.v2';
  * {@link IdempotencyPayloadError} for a payload that cannot be encoded.
  */
 export function hashIdempotencyPayload(payload: unknown): string {
-  return createHash('sha256')
-    .update(PAYLOAD_HASH_V2_DOMAIN)
-    .update('\0')
-    .update(canonicalIdempotencyJson(payload))
-    .digest('hex');
+  const hash = createHash('sha256');
+  const useShared = !sharedHashBufInUse;
+  if (useShared) sharedHashBufInUse = true;
+  const buf = useShared ? SHARED_HASH_BUF : Buffer.allocUnsafe(HASH_BUF_SIZE);
+  try {
+    const sink = createHashSink(hash, buf);
+    sink.writeAscii(`${PAYLOAD_HASH_V2_DOMAIN}\0`);
+    runCanonicalWriter(payload, sink);
+    sink.flush();
+    return hash.digest('hex');
+  } finally {
+    if (useShared) sharedHashBufInUse = false;
+  }
 }
 
 const TAGS = ['$undefined', '$bigint', '$number', '$date', '$map', '$set'] as const;
+const TAG_SET = new Set<string>(TAGS);
+
+/** Define an own enumerable data property safely (prevents `__proto__` prototype mutation). */
+function setOwnProperty(target: Record<string, unknown>, key: string, value: unknown): void {
+  if (key === '__proto__') {
+    Object.defineProperty(target, key, {
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  } else {
+    target[key] = value;
+  }
+}
 
 function encodeValue(value: unknown, ancestors: Set<object>): unknown {
-  if (value === undefined || typeof value === 'function' || typeof value === 'symbol') {
+  if (value === null) {
+    return null;
+  }
+  const valueType = typeof value;
+  if (valueType === 'string' || valueType === 'boolean') {
+    return value;
+  }
+  if (valueType === 'number') {
+    return Number.isFinite(value) ? value : { $number: String(value) };
+  }
+  if (valueType === 'undefined' || valueType === 'function' || valueType === 'symbol') {
     return { $undefined: true };
   }
-  if (typeof value === 'bigint') {
-    return { $bigint: value.toString() };
-  }
-  if (typeof value === 'number' && !Number.isFinite(value)) {
-    return { $number: String(value) };
-  }
-  if (value === null || typeof value !== 'object') {
-    return value;
+  if (valueType === 'bigint') {
+    return { $bigint: (value as bigint).toString() };
   }
   if (value instanceof Date) {
     const time = value.getTime();
     return { $date: Number.isNaN(time) ? null : value.toISOString() };
   }
-  if (ancestors.has(value)) {
+  const objVal = value as object;
+  if (ancestors.has(objVal)) {
     throw new TypeError('Idempotency result contains a circular reference');
   }
-  ancestors.add(value);
+  ancestors.add(objVal);
   try {
-    if (Array.isArray(value)) {
-      return Array.from(value, (item) => encodeValue(item, ancestors));
+    if (Array.isArray(objVal)) {
+      let out: unknown[] | null = null;
+      const len = objVal.length;
+      for (let i = 0; i < len; i++) {
+        const orig = objVal[i];
+        const next = encodeValue(orig, ancestors);
+        if (next !== orig) {
+          if (out === null) {
+            out = objVal.slice();
+          }
+          out[i] = next;
+        }
+      }
+      return out ?? objVal;
     }
-    if (value instanceof Map) {
+    if (objVal instanceof Map) {
       return {
-        $map: [...value.entries()].map(([k, v]) => [
+        $map: [...objVal.entries()].map(([k, v]) => [
           encodeValue(k, ancestors),
           encodeValue(v, ancestors),
         ]),
       };
     }
-    if (value instanceof Set) {
-      return { $set: [...value].map((item) => encodeValue(item, ancestors)) };
+    if (objVal instanceof Set) {
+      return { $set: [...objVal].map((item) => encodeValue(item, ancestors)) };
     }
-    if (!isPlainObject(value)) {
-      const toJSON = (value as { toJSON?: unknown }).toJSON;
+    const proto = Object.getPrototypeOf(objVal);
+    if (proto !== Object.prototype && proto !== null) {
+      const toJSON = (objVal as { toJSON?: unknown }).toJSON;
       if (typeof toJSON === 'function') {
-        return encodeValue(toJSON.call(value), ancestors);
+        return encodeValue(toJSON.call(objVal), ancestors);
       }
     }
-    const obj = value as Record<string, unknown>;
-    return Object.fromEntries(
-      Object.keys(obj).map((key) => [escapeKey(key), encodeValue(obj[key], ancestors)]),
-    );
+    const record = objVal as Record<string, unknown>;
+    const keys = Object.keys(record);
+    // Preserve plain-object return semantics for non-Object.prototype instances (class / null-proto).
+    let out: Record<string, unknown> | null = proto === Object.prototype ? null : {};
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      if (key === undefined) continue;
+      const orig = record[key];
+      const escapedKey = key.charCodeAt(0) === 36 ? `$${key}` : key;
+      const next = encodeValue(orig, ancestors);
+      if (escapedKey !== key || next !== orig) {
+        if (out === null) {
+          out = {};
+          for (let j = 0; j < i; j++) {
+            const prevKey = keys[j];
+            if (prevKey !== undefined) {
+              setOwnProperty(out, prevKey, record[prevKey]);
+            }
+          }
+        }
+        setOwnProperty(out, escapedKey, next);
+      } else if (out !== null) {
+        setOwnProperty(out, key, orig);
+      }
+    }
+    return out ?? record;
   } finally {
-    ancestors.delete(value);
+    ancestors.delete(objVal);
   }
 }
 
@@ -650,23 +1053,56 @@ function decodeTag(tag: (typeof TAGS)[number], payload: unknown): unknown {
 }
 
 function decodeValue(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map(decodeValue);
-  }
   if (value === null || typeof value !== 'object') {
     return value;
   }
+  if (Array.isArray(value)) {
+    let out: unknown[] | null = null;
+    const len = value.length;
+    for (let i = 0; i < len; i++) {
+      const orig = value[i];
+      const next = decodeValue(orig);
+      if (next !== orig) {
+        if (out === null) {
+          out = value.slice();
+        }
+        out[i] = next;
+      }
+    }
+    return out ?? value;
+  }
   const obj = value as Record<string, unknown>;
   const keys = Object.keys(obj);
-  const only = keys.length === 1 ? keys[0] : undefined;
-  const tag = TAGS.find((candidate) => candidate === only);
-  if (tag !== undefined) {
-    return decodeTag(tag, obj[tag]);
+  if (keys.length === 1) {
+    const only = keys[0];
+    if (only !== undefined && only.charCodeAt(0) === 36 && TAG_SET.has(only)) {
+      return decodeTag(only as (typeof TAGS)[number], obj[only]);
+    }
   }
   // Plain keys starting with `$` were escaped with one more `$` (see escapeKey).
-  return Object.fromEntries(
-    keys.map((key) => [key.startsWith('$') ? key.slice(1) : key, decodeValue(obj[key])]),
-  );
+  let out: Record<string, unknown> | null = null;
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    if (key === undefined) continue;
+    const orig = obj[key];
+    const decodedKey = key.charCodeAt(0) === 36 ? key.slice(1) : key;
+    const next = decodeValue(orig);
+    if (decodedKey !== key || next !== orig) {
+      if (out === null) {
+        out = {};
+        for (let j = 0; j < i; j++) {
+          const prevKey = keys[j];
+          if (prevKey !== undefined) {
+            setOwnProperty(out, prevKey, obj[prevKey]);
+          }
+        }
+      }
+      setOwnProperty(out, decodedKey, next);
+    } else if (out !== null) {
+      setOwnProperty(out, key, orig);
+    }
+  }
+  return out ?? obj;
 }
 
 /**

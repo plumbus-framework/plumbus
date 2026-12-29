@@ -1,43 +1,51 @@
 import type { z } from 'zod';
 import { extractPathParamNames } from '../manifest/path-params.js';
-import { zodToOpenApiSchema } from './zod-to-openapi-schema.js';
+import {
+  cloneJsonSchema,
+  getCachedOpenApiEntry,
+  zodToOpenApiSchema,
+} from './zod-to-openapi-schema.js';
 
 type JsonSchema = Record<string, unknown>;
 
-function inputObjectSchema(schema: z.ZodTypeAny): JsonSchema | undefined {
-  const json = zodToOpenApiSchema(schema);
-  if (json.type === 'object' && typeof json.properties === 'object' && json.properties !== null) {
-    return json;
+function makePathParamMatcher(names: readonly string[]): ((name: string) => boolean) | undefined {
+  if (names.length === 0) return undefined;
+  if (names.length === 1) {
+    const single = names[0];
+    return (name: string) => name === single;
   }
-  return undefined;
+  const set = new Set(names);
+  return (name: string) => set.has(name);
 }
 
 /** Build OpenAPI query parameters (one per non-path input field) for GET operations. */
 export function buildGetQueryParameters(
   inputSchema: z.ZodTypeAny,
   path: string,
+  pathParamNames?: readonly string[],
 ): Record<string, unknown>[] {
-  const objectSchema = inputObjectSchema(inputSchema);
-  if (!objectSchema?.properties) {
+  const entry = getCachedOpenApiEntry(inputSchema);
+  const properties = entry.properties;
+  if (!properties) {
     return [];
   }
 
-  const pathParams = new Set(extractPathParamNames(path));
-  const required = new Set(
-    Array.isArray(objectSchema.required) ? (objectSchema.required as string[]) : [],
-  );
-  const properties = objectSchema.properties as Record<string, JsonSchema>;
-
+  const isPathParam = makePathParamMatcher(pathParamNames ?? extractPathParamNames(path));
+  const required = entry.requiredSet;
   const parameters: Record<string, unknown>[] = [];
-  for (const [name, fieldSchema] of Object.entries(properties)) {
-    if (pathParams.has(name)) {
+
+  for (const name in properties) {
+    if (!Object.hasOwn(properties, name)) continue;
+    if (isPathParam?.(name)) {
       continue;
     }
+    const fieldSchema = properties[name];
+    if (fieldSchema === undefined) continue;
     parameters.push({
       in: 'query',
       name,
-      required: required.has(name),
-      schema: fieldSchema,
+      required: required?.has(name) ?? false,
+      schema: cloneJsonSchema(fieldSchema),
     });
   }
 
@@ -45,26 +53,31 @@ export function buildGetQueryParameters(
 }
 
 /** Build request body schema for non-GET operations, omitting path-parameter fields. */
-export function buildRequestBodySchema(inputSchema: z.ZodTypeAny, path: string): JsonSchema {
-  const objectSchema = inputObjectSchema(inputSchema);
-  if (!objectSchema?.properties) {
+export function buildRequestBodySchema(
+  inputSchema: z.ZodTypeAny,
+  path: string,
+  pathParamNames?: readonly string[],
+): JsonSchema {
+  const entry = getCachedOpenApiEntry(inputSchema);
+  const properties = entry.properties;
+  if (!properties) {
     return zodToOpenApiSchema(inputSchema);
   }
 
-  const pathParams = new Set(extractPathParamNames(path));
-  const required = new Set(
-    Array.isArray(objectSchema.required) ? (objectSchema.required as string[]) : [],
-  );
-  const properties = objectSchema.properties as Record<string, JsonSchema>;
+  const isPathParam = makePathParamMatcher(pathParamNames ?? extractPathParamNames(path));
+  const required = entry.requiredSet;
 
   const bodyProperties: Record<string, JsonSchema> = {};
   const bodyRequired: string[] = [];
-  for (const [name, fieldSchema] of Object.entries(properties)) {
-    if (pathParams.has(name)) {
+  for (const name in properties) {
+    if (!Object.hasOwn(properties, name)) continue;
+    if (isPathParam?.(name)) {
       continue;
     }
-    bodyProperties[name] = fieldSchema;
-    if (required.has(name)) {
+    const fieldSchema = properties[name];
+    if (fieldSchema === undefined) continue;
+    bodyProperties[name] = cloneJsonSchema(fieldSchema);
+    if (required?.has(name)) {
       bodyRequired.push(name);
     }
   }
@@ -83,14 +96,25 @@ export function buildRequestBodySchema(inputSchema: z.ZodTypeAny, path: string):
 export function buildPathParameters(
   inputSchema: z.ZodTypeAny,
   path: string,
+  pathParamNames?: readonly string[],
 ): Record<string, unknown>[] {
-  const objectSchema = inputObjectSchema(inputSchema);
-  const properties = (objectSchema?.properties ?? {}) as Record<string, JsonSchema>;
+  const names = pathParamNames ?? extractPathParamNames(path);
+  if (names.length === 0) {
+    return [];
+  }
+  const properties = getCachedOpenApiEntry(inputSchema).properties;
 
-  return extractPathParamNames(path).map((name) => ({
-    in: 'path',
-    name,
-    required: true,
-    schema: properties[name] ?? { type: 'string' },
-  }));
+  const params = new Array<Record<string, unknown>>(names.length);
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
+    if (name === undefined) continue;
+    const fieldSchema = properties?.[name];
+    params[i] = {
+      in: 'path',
+      name,
+      required: true,
+      schema: fieldSchema !== undefined ? cloneJsonSchema(fieldSchema) : { type: 'string' },
+    };
+  }
+  return params;
 }

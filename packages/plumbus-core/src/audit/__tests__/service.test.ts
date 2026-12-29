@@ -170,10 +170,17 @@ it('rejects unsupported audit outcomes before writing', async () => {
     auth: { roles: [], scopes: [], provider: 'test' },
     writer: { write },
   });
-  await expect(service.record('event', { outcome: 'forged' })).rejects.toThrow(
-    'Invalid audit outcome',
-  );
+  for (const invalid of ['forged', '', 123, {}]) {
+    await expect(service.record('event', { outcome: invalid })).rejects.toThrow(
+      'Invalid audit outcome',
+    );
+  }
   expect(write).not.toHaveBeenCalled();
+
+  for (const valid of ['success', 'failure', 'denied'] as const) {
+    await service.record('event', { outcome: valid });
+  }
+  expect(write).toHaveBeenCalledTimes(3);
 });
 
 describe('createBatchedAuditWriter', () => {

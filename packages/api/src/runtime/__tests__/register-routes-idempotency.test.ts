@@ -306,3 +306,88 @@ describe('registerApiRoutes — anonymous callers on public idempotent routes', 
     expect(sideEffects).toHaveLength(0);
   });
 });
+
+describe('registerApiRoutes — single-pass input validation', () => {
+  let app: FastifyInstance;
+
+  afterEach(async () => {
+    await app?.close();
+  });
+
+  it('calls input.safeParse exactly once for idempotent NEW, REPLAY, invalid input, and non-idempotent POSTs', async () => {
+    let parseCount = 0;
+    const baseSchema = z.object({ amount: z.number().positive(), note: z.string() });
+    const origSafeParse = baseSchema.safeParse.bind(baseSchema);
+    const trackedSchema = Object.create(baseSchema) as typeof baseSchema;
+    trackedSchema.safeParse = ((...args: Parameters<typeof origSafeParse>) => {
+      parseCount += 1;
+      return origSafeParse(...args);
+    }) as typeof baseSchema.safeParse;
+
+    const cap = defineCapability({
+      name: 'payOnce',
+      kind: 'action',
+      domain: 'billing',
+      input: trackedSchema,
+      output: z.object({ ok: z.boolean(), amount: z.number() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'optional', ttl: '1h' },
+      exposeAs: ['api'],
+      api: { operationId: 'payOnce', method: 'POST', path: '/pay-once' },
+      handler: async (_ctx, input) => ({ ok: true, amount: input.amount }),
+    });
+
+    app = Fastify();
+    registerApiRoutes(app, routeConfig(), [cap], {
+      idempotencyStore: createInMemoryIdempotencyStore(),
+    });
+    await app.ready();
+
+    // Idempotent NEW: 1 parse
+    parseCount = 0;
+    const resNew = await app.inject({
+      method: 'POST',
+      url: '/api/v1/pay-once',
+      headers: { authorization: 'Bearer ada', 'idempotency-key': 'k-1' },
+      payload: { amount: 25, note: 'first' },
+    });
+    expect(resNew.statusCode).toBe(200);
+    expect(parseCount).toBe(1);
+
+    // Idempotent REPLAY: 1 parse
+    parseCount = 0;
+    const resReplay = await app.inject({
+      method: 'POST',
+      url: '/api/v1/pay-once',
+      headers: { authorization: 'Bearer ada', 'idempotency-key': 'k-1' },
+      payload: { amount: 25, note: 'first' },
+    });
+    expect(resReplay.statusCode).toBe(200);
+    expect(parseCount).toBe(1);
+
+    // Non-idempotent POST: 1 parse
+    parseCount = 0;
+    const resPlain = await app.inject({
+      method: 'POST',
+      url: '/api/v1/pay-once',
+      headers: { authorization: 'Bearer ada' },
+      payload: { amount: 30, note: 'plain' },
+    });
+    expect(resPlain.statusCode).toBe(200);
+    expect(parseCount).toBe(1);
+
+    // Invalid input: 1 parse and exact Zod validation details
+    parseCount = 0;
+    const resBad = await app.inject({
+      method: 'POST',
+      url: '/api/v1/pay-once',
+      headers: { authorization: 'Bearer ada', 'idempotency-key': 'k-bad' },
+      payload: { amount: -1, note: 123 },
+    });
+    expect(resBad.statusCode).toBe(400);
+    expect(resBad.json().error.code).toBe('validation_failed');
+    expect(resBad.json().error.details).toHaveLength(2);
+    expect(parseCount).toBe(1);
+  });
+});
