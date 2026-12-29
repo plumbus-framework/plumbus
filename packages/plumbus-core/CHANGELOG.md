@@ -1,5 +1,12 @@
 # @plumbus/core changelog
 
+## Unreleased
+
+### Performance
+
+- **O(1) FIFO eviction and O(k log N) expiry pruning in `createInMemoryIdempotencyStore`.** Separates in-flight claims from completed records, tracks completion order with an intrusive doubly-linked FIFO list (avoiding `Map` tombstone scans and never evicting in-flight claims), and indexes finite-TTL entries in a binary min-heap so expiry pruning is O(1) when nothing is expired and never scans permanent records.
+- **Zero-allocation `compareDecimals` and safe-integer-accumulated `sumDecimals`.** Plain decimal comparisons run in a single ASCII pass without `BigInt` or substring allocations, and `sumDecimals` (also backing `averageDecimals`) accumulates small scaled values in safe integers with exact `BigInt` flushes, preserving identical semantics and error behavior for non-canonical, invalid, and sparse inputs.
+
 ## 0.8.12 — 2026-12-28
 
 Safer retries, hard AI spending limits, lossless schedules and exact decimals. Every new behaviour is opt-in, no migration is required, and stored schedule fingerprints do not change.

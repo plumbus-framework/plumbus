@@ -277,7 +277,10 @@ export function sumDecimals(values: readonly string[], scale: number): string {
 
   for (let idx = 0; idx < values.length; idx++) {
     const value = values[idx];
-    if (value === undefined) continue;
+    if (typeof value !== 'string') {
+      units += rescale(toScaled(value as unknown as string), scale);
+      continue;
+    }
     const len = value.length;
     if (len === 0) {
       units += rescale(toScaled(value), scale);

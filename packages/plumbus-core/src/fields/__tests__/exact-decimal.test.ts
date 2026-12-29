@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { compareDecimals, sumDecimals } from '../exact-decimal.js';
+import { averageDecimals, compareDecimals, sumDecimals } from '../exact-decimal.js';
 
 /** Reference BigInt-scaled implementation matching the original exact-decimal algorithm. */
 function refToScaled(value: string): { units: bigint; scale: number } {
@@ -167,7 +167,7 @@ describe('compareDecimals', () => {
       const expected = refCompareDecimals(a, b);
       const actual = compareDecimals(a, b);
       if (actual !== expected) {
-        throw new Error(
+        expect.unreachable(
           `Mismatch for (${JSON.stringify(a)}, ${JSON.stringify(b)}): got ${actual}, expected ${expected}`,
         );
       }
@@ -263,16 +263,32 @@ describe('sumDecimals', () => {
     expect(sumDecimals(inputs, 18)).toBe(refSumDecimals(inputs, 18));
   });
 
-  it('stays exact across safe-integer flush boundaries (>5e15 scaled units)', () => {
+  it('stays exact across safe-integer flush boundaries (> Number.MAX_SAFE_INTEGER)', () => {
     // Each entry is 999999999.99 -> 99,999,999,999 scaled units (11 digits, uses fast path).
-    // 100,000 entries = ~1e16 scaled units (> Number.MAX_SAFE_INTEGER), exercising multiple flushes.
-    const positiveBurst = Array.from({ length: 60_000 }, (_, i) =>
+    // 100,000 entries = ~1e16 scaled units (> Number.MAX_SAFE_INTEGER = 9.007e15), exercising multiple flushes.
+    const positiveBurst = Array.from({ length: 100_000 }, (_, i) =>
       i % 2 === 0 ? '999999999.99' : '999999999.98',
     );
     expect(sumDecimals(positiveBurst, 2)).toBe(refSumDecimals(positiveBurst, 2));
 
     const negativeBurst = positiveBurst.map((v) => `-${v}`);
     expect(sumDecimals(negativeBurst, 2)).toBe(refSumDecimals(negativeBurst, 2));
+
+    // Positive/negative cancellation across multiple flushes (exceeds +MAX_SAFE_INTEGER then cancels back).
+    const cancelledAcrossFlushes = [...positiveBurst, ...negativeBurst, '0.07'];
+    expect(sumDecimals(cancelledAcrossFlushes, 2)).toBe('0.07');
+    expect(sumDecimals(cancelledAcrossFlushes, 2)).toBe(refSumDecimals(cancelledAcrossFlushes, 2));
+
+    // Interleaved multi-flush bursts that cross both positive and negative flush thresholds.
+    const interleaved = [
+      ...positiveBurst.slice(0, 60_000),
+      ...negativeBurst.slice(0, 60_000),
+      ...negativeBurst.slice(0, 60_000),
+      ...positiveBurst.slice(0, 60_000),
+      '-123.45',
+    ];
+    expect(sumDecimals(interleaved, 2)).toBe('-123.45');
+    expect(sumDecimals(interleaved, 2)).toBe(refSumDecimals(interleaved, 2));
 
     // Mix of huge 50-digit values and fast-path values
     const mixedHuge = [
@@ -284,6 +300,22 @@ describe('sumDecimals', () => {
     ];
     expect(sumDecimals(mixedHuge, 2)).toBe(refSumDecimals(mixedHuge, 2));
     expect(sumDecimals(mixedHuge, 20)).toBe(refSumDecimals(mixedHuge, 20));
+  });
+
+  it('throws TypeError on sparse arrays and undefined elements in sumDecimals and averageDecimals', () => {
+    const sparse: string[] = [];
+    sparse[1] = '2.00';
+    const withUndefined = ['1.00', undefined as unknown as string];
+
+    const expectedSparseErr = captureError(() => refSumDecimals(sparse, 2));
+    const expectedUndefErr = captureError(() => refSumDecimals(withUndefined, 2));
+    expect(expectedSparseErr?.name).toBe('TypeError');
+    expect(expectedUndefErr?.name).toBe('TypeError');
+
+    expect(captureError(() => sumDecimals(sparse, 2))).toEqual(expectedSparseErr);
+    expect(captureError(() => sumDecimals(withUndefined, 2))).toEqual(expectedUndefErr);
+    expect(captureError(() => averageDecimals(sparse, 2))).toEqual(expectedSparseErr);
+    expect(captureError(() => averageDecimals(withUndefined, 2))).toEqual(expectedUndefErr);
   });
 
   it('matches BigInt reference error behavior for negative scale diff and invalid inputs', () => {
