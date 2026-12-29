@@ -450,7 +450,6 @@ export function computeNextRun(cron: string, from: Date, timezone?: string): Dat
   if (timezone) {
     formatter = getTzFormatter(timezone);
   }
-
   const interval = /^every:(\d+)([mhd])$/.exec(cron);
   if (interval) {
     const value = Number(interval[1]);

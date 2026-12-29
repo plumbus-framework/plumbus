@@ -27,7 +27,11 @@ import type {
 import type { AIReasoningConfig, PromptDefinition, ReasoningEffort } from '../types/prompt.js';
 import { deepFreeze } from '../types/deep-freeze.js';
 import type { AICostRecord, AICostRecordInput, CostTracker } from './cost-tracker.js';
-import type { AIExplainabilityTracker } from './explainability.js';
+import {
+  type AIExplainabilityTracker,
+  createReadOnceView,
+  snapshotValue,
+} from './explainability.js';
 import { normalizeCost, validateTokenUsage } from './usage-validation.js';
 import { estimateModelCost as calculateModelCost, findModelRate } from './model-pricing.js';
 import type { PromptRegistry } from './prompt-registry.js';
@@ -535,7 +539,8 @@ export function createAIService(config: AIServiceConfig): AIService {
   }): Promise<AIFinalGenerateResult | AIToolCallsGenerateResult> {
     const start = performance.now();
 
-    const { inputForAI, securityResult } = applyPromptSecurity(params.input);
+    const inputView = explainability ? createReadOnceView(params.input) : params.input;
+    const { inputForAI, securityResult } = applyPromptSecurity(inputView);
 
     // Budget pre-check
     checkBudget();
@@ -559,6 +564,9 @@ export function createAIService(config: AIServiceConfig): AIService {
     const responseSchema = getStrictResponseSchema(params.prompt, promptDef);
 
     const basePrompt = buildBasePrompt(promptInfo, inputForAI);
+    const explainabilityInput = explainability
+      ? snapshotValue(inputForAI, undefined, 0, inputView)
+      : undefined;
     const useMultiTurn = Boolean(params.messages && params.messages.length > 0);
     const mergedSystem = useMultiTurn
       ? [promptInfo.system, basePrompt].filter((s) => s && String(s).trim().length > 0).join('\n\n')
@@ -762,7 +770,7 @@ export function createAIService(config: AIServiceConfig): AIService {
         promptName: hasPromptDef ? params.prompt : undefined,
         model: promptInfo.model ?? config.defaultModel,
         provider: activeProvider.name,
-        input: inputForAI,
+        input: explainabilityInput ?? inputForAI,
         output: result,
         usage: totalUsage,
         validation: {
@@ -867,10 +875,13 @@ export function createAIService(config: AIServiceConfig): AIService {
     let decisionName: string | undefined;
     const result = await runtime.runDecision<Q>(params, guardedDecisions(operation, costContext), {
       secure(input) {
-        const checked = applyPromptSecurity(input);
-        securedInput = checked.inputForAI;
+        const inputView = explainability ? createReadOnceView(input) : input;
+        const checked = applyPromptSecurity(inputView);
+        securedInput = explainability
+          ? snapshotValue(checked.inputForAI, undefined, 0, inputView)
+          : checked.inputForAI;
         warnings = checked.securityResult?.warnings.map((warning) => warning.message);
-        return securedInput;
+        return checked.inputForAI;
       },
       checkBudget,
       async record(record) {
@@ -978,7 +989,8 @@ export function createAIService(config: AIServiceConfig): AIService {
       cache?: AIPromptCacheOption;
     }): AsyncIterable<AIStreamEvent> {
       const streamStart = performance.now();
-      const { inputForAI, securityResult } = applyPromptSecurity(params.input);
+      const inputView = explainability ? createReadOnceView(params.input) : params.input;
+      const { inputForAI, securityResult } = applyPromptSecurity(inputView);
       const streamSecurityWarnings = securityResult?.warnings.map((w) => w.message);
 
       // Budget pre-check
@@ -1009,6 +1021,10 @@ export function createAIService(config: AIServiceConfig): AIService {
       const responseSchema = getStrictResponseSchema(params.prompt, promptDef);
 
       const basePrompt = buildBasePrompt(promptInfo, inputForAI);
+      const streamExplainabilityInput =
+        explainability && streamTextMode && streamSecurityWarnings?.length
+          ? snapshotValue(inputForAI, undefined, 0, inputView)
+          : undefined;
 
       // The text-mode brevity hint is the right default for Q&A-style prompts
       // (it stops the model from accidentally wrapping a one-line answer in
@@ -1242,7 +1258,7 @@ export function createAIService(config: AIServiceConfig): AIService {
             promptName: hasPromptDef ? params.prompt : undefined,
             model: resolvedModel,
             provider: activeProvider.name,
-            input: inputForAI,
+            input: streamExplainabilityInput ?? inputForAI,
             output: singleTextField
               ? { [singleTextField]: fullText.trim() }
               : { text: fullText.trim() },
@@ -1599,6 +1615,9 @@ export function createAIService(config: AIServiceConfig): AIService {
       const start = performance.now();
       const { inputForAI, securityResult } = applyPromptSecurity({ text: params.text });
       const textForAI = String(inputForAI.text);
+      const classifyExplainabilityInput = explainability
+        ? snapshotValue({ labels: params.labels, ...inputForAI })
+        : undefined;
 
       checkBudget();
 
@@ -1682,7 +1701,7 @@ export function createAIService(config: AIServiceConfig): AIService {
           operation: 'classify',
           model: requestedModel,
           provider: activeProvider.name,
-          input: { labels: params.labels, ...inputForAI },
+          input: classifyExplainabilityInput ?? { labels: params.labels, ...inputForAI },
           securityWarnings: securityResult?.warnings.map((warning) => warning.message),
           output: result,
           usage: validated.usage,
@@ -1709,6 +1728,7 @@ export function createAIService(config: AIServiceConfig): AIService {
       }
 
       const start = performance.now();
+      const query = params.query;
 
       checkBudget();
 
@@ -1724,7 +1744,7 @@ export function createAIService(config: AIServiceConfig): AIService {
                 withSpendLimits(provider, spendLimiter, spendContext('embed', undefined)),
             }
           : {}),
-        query: params.query,
+        query,
         tenantId: config.budget?.tenantId,
         corpus: params.corpus,
         filter: params.filter,
@@ -1738,7 +1758,7 @@ export function createAIService(config: AIServiceConfig): AIService {
       if (explainability) {
         explainability.record({
           operation: 'retrieve',
-          input: { query: params.query },
+          input: { query },
           output: results,
           retrievalSources: results,
           actor: config.budget?.actor,

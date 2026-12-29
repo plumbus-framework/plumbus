@@ -118,6 +118,7 @@ export const configOverridesSchema = z
       .object({
         enableScheduler: z.boolean().optional(),
         scheduleMaxCatchUp: z.number().int().positive().optional(),
+        flowConcurrency: z.number().int().positive().optional(),
         eventDelivery: z
           .object({
             retry: retryPolicySchema.optional(),

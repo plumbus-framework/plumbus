@@ -5,8 +5,8 @@ import {
   evaluateAccess,
 } from '@plumbus/core';
 import { createErrorService } from '@plumbus/core/errors';
-import { resolveMcpToolCapability } from '@plumbus/core/mcp';
 import { z } from '@plumbus/core/zod';
+import { resolveMcpToolCapabilityCached } from '../registry-cache.js';
 import { isToolAvailableFor } from '../tool-visibility.js';
 import type { McpServerConfig } from '../types.js';
 
@@ -226,12 +226,16 @@ export async function missingScopeRequirement(
     if (parsed.success) names.add(parsed.data.params.name);
   }
   const caps = new Set<CapabilityContract | undefined>();
-  for (const name of names) caps.add(resolveMcpToolCapability(config.registry, name));
-  for (const cap of caps) {
-    for (const scope of await toolScopes(config, cap, auth)) {
+  for (const name of names) caps.add(resolveMcpToolCapabilityCached(config.registry, name));
+  // Resolve distinct tools concurrently (matching tool-visibility.ts) while collecting
+  // scopes in deterministic message order.
+  const scopeLists = await Promise.all([...caps].map((cap) => toolScopes(config, cap, auth)));
+  for (const scopes of scopeLists) {
+    for (const scope of scopes) {
       required.add(scope);
     }
   }
   const all = [...required];
-  return all.some((scope) => !auth.scopes.includes(scope)) ? all : undefined;
+  const held = new Set(auth.scopes);
+  return all.some((scope) => !held.has(scope)) ? all : undefined;
 }
