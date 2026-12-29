@@ -85,10 +85,6 @@ describe('payments entity Drizzle composite indexes', () => {
       entity: paymentInvoiceEntity,
       expected: [
         {
-          name: 'payment_invoice_merchant_account_id_created_at_idx',
-          columns: ['merchant_account_id', 'created_at'],
-        },
-        {
           name: 'payment_invoice_subscription_id_created_at_idx',
           columns: ['subscription_id', 'created_at'],
         },
@@ -120,4 +116,12 @@ describe('payments entity Drizzle composite indexes', () => {
       }
     });
   }
+
+  it('omits superseded and unused PaymentInvoice indexes', () => {
+    const table = generateDrizzleSchema(paymentInvoiceEntity);
+    const names = new Set(extractDrizzleIndexes(table).map((idx) => idx.name));
+    expect(names.has('payment_invoice_subscription_id_created_at_idx')).toBe(true);
+    expect(names.has('payment_invoice_subscription_id_idx')).toBe(false);
+    expect(names.has('payment_invoice_merchant_account_id_created_at_idx')).toBe(false);
+  });
 });

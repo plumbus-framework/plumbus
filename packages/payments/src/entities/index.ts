@@ -371,9 +371,7 @@ export const paymentInvoiceEntity = defineEntity({
   },
   indexes: [
     { columns: ['provider', 'providerInvoiceId'], unique: true },
-    ['subscriptionId'],
     ['subscriptionId', 'createdAt'],
-    ['merchantAccountId', 'createdAt'],
   ],
 });
 

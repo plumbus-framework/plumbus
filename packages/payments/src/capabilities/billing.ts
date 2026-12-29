@@ -22,7 +22,7 @@ import {
   planLookupKey,
   withBillingCustomer,
 } from '../runtime/billing.js';
-import { entitlements, invoices } from '../runtime/repos.js';
+import { entitlements, invoices, listAllEntitlements } from '../runtime/repos.js';
 import {
   invoiceView,
   ownerMetadata,
@@ -273,13 +273,21 @@ export function createBillingCapabilities(runtime: PaymentsRuntime) {
       const owner = await resolveBillingOwner(ctx, runtime);
       const customer = await findBillingCustomer(ctx, runtime, owner);
       if (!customer) return { subscription: null, invoices: [], features: [] };
-      const [row, featureRows] = await Promise.all([
+      const [subscriptionResult, entitlementsResult] = await Promise.allSettled([
         currentPlanSubscription(ctx, customer),
-        entitlements(ctx).findMany(
-          { tenantId: owner.tenantId, billingCustomerId: customer.id },
-          { limit: 1000 },
-        ),
+        listAllEntitlements(entitlements(ctx), {
+          tenantId: owner.tenantId,
+          billingCustomerId: customer.id,
+        }),
       ]);
+      if (subscriptionResult.status === 'rejected') {
+        throw subscriptionResult.reason;
+      }
+      if (entitlementsResult.status === 'rejected') {
+        throw entitlementsResult.reason;
+      }
+      const row = subscriptionResult.value;
+      const featureRows = entitlementsResult.value;
       const invoiceRows = row
         ? await invoices(ctx).findMany(
             { tenantId: owner.tenantId, subscriptionId: row.id },

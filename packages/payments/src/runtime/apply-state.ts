@@ -21,7 +21,6 @@ import type {
   PaymentChargeRow,
   PaymentClientRow,
   PaymentDisputeRow,
-  PaymentEntitlementRow,
   PaymentMerchantAccountRow,
   PaymentRefundRow,
   PaymentSubscriptionRow,
@@ -39,6 +38,7 @@ import {
   isPendingProviderId,
   isUuid,
   links,
+  listAllEntitlements,
   merchantAccounts,
   paymentMethods,
   payouts,
@@ -1143,39 +1143,6 @@ async function applyPayout(scope: ApplyScope, change: Change<'payout'>): Promise
 }
 
 // ── Entitlements ──
-
-const ENTITLEMENT_PAGE_SIZE = 100;
-
-/**
- * Read every entitlement row for a billing customer in pages matching core's
- * 100-row repository limit cap, ordered by the `(billingCustomerId, feature)` index.
- */
-async function listAllEntitlements(
-  repo: TypedRepo<PaymentEntitlementRow>,
-  query: { tenantId: string | undefined; billingCustomerId: string },
-): Promise<PaymentEntitlementRow[]> {
-  const all: PaymentEntitlementRow[] = [];
-  const seenIds = new Set<string>();
-  for (let offset = 0; ; ) {
-    const page = await repo.findMany(query, {
-      orderBy: 'feature',
-      orderDir: 'asc',
-      limit: ENTITLEMENT_PAGE_SIZE,
-      offset,
-    });
-    let added = 0;
-    for (const row of page) {
-      if (!seenIds.has(row.id)) {
-        seenIds.add(row.id);
-        all.push(row);
-        added += 1;
-      }
-    }
-    if (page.length < ENTITLEMENT_PAGE_SIZE || added === 0) break;
-    offset += page.length;
-  }
-  return all;
-}
 
 async function applyEntitlements(scope: ApplyScope, change: Change<'entitlements'>): Promise<void> {
   const customer = await findOne(billingCustomers(scope.ctx), {

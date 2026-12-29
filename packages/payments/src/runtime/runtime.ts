@@ -51,6 +51,9 @@ export interface UsageBridgeCacheHandle {
   onUsageRejected(providerCustomerId: string | null): void;
 }
 
+/** Short TTL for per-context memoized entitlements (5 seconds). */
+export const ENTITLEMENT_CACHE_TTL_MS = 5_000;
+
 export interface CachedEntitlementSet {
   readonly features: ReadonlySet<string>;
   readonly sorted: readonly string[];
@@ -59,6 +62,8 @@ export interface CachedEntitlementSet {
 export interface EntitlementCacheEntry {
   readonly version: number;
   readonly dataRef: unknown;
+  readonly loadedAt: number;
+  readonly expiresAt: number;
   readonly promise: Promise<CachedEntitlementSet>;
 }
 
@@ -78,16 +83,38 @@ export function entitlementCacheState(runtime: PaymentsRuntime): RuntimeEntitlem
   return state;
 }
 
-/**
- * Invalidate per-context memoized entitlements for `runtime`. Called when
- * `applyEntitlements()` updates stored entitlement rows so subsequent
- * `hasFeature()` / `features()` reads never return stale values.
- */
-export function invalidateEntitlementCache(runtime: PaymentsRuntime, ctx?: ExecutionContext): void {
+function bumpEntitlementCacheVersion(runtime: PaymentsRuntime, ctx?: ExecutionContext): void {
   const state = entitlementCaches.get(runtime);
   if (!state) return;
   state.version += 1;
   if (ctx) state.byCtx.delete(ctx);
+}
+
+/**
+ * Invalidate per-context memoized entitlements for `runtime`.
+ *
+ * Bumps the cache version immediately (for read-after-write inside the same
+ * transaction/context) and, when `ctx` is running inside a transaction,
+ * registers post-commit and post-rollback invalidation via
+ * `ctx.__runtime.deferredPostCommit` and `ctx.__runtime.deferredRollback` so
+ * concurrent readers never retain pre-commit rows after commit or uncommitted
+ * writes after rollback. Long-lived contexts and cross-process updates are
+ * further bounded by `ENTITLEMENT_CACHE_TTL_MS` (5 seconds).
+ */
+export function invalidateEntitlementCache(runtime: PaymentsRuntime, ctx?: ExecutionContext): void {
+  bumpEntitlementCacheVersion(runtime, ctx);
+  const deferredPostCommit = ctx?.__runtime?.deferredPostCommit;
+  if (deferredPostCommit) {
+    deferredPostCommit.push(async () => {
+      bumpEntitlementCacheVersion(runtime, ctx);
+    });
+  }
+  const deferredRollback = ctx?.__runtime?.deferredRollback;
+  if (deferredRollback) {
+    deferredRollback.push(async () => {
+      bumpEntitlementCacheVersion(runtime, ctx);
+    });
+  }
 }
 
 /** Live bridge caches of `runtime`; collected ones are dropped from the set. */
