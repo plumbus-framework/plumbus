@@ -1134,5 +1134,188 @@ describe('Deepdub TTS via @deepdub/node SDK', () => {
         vi.useRealTimers();
       }
     });
+
+    it('preserves retry eligibility when two overlapping streams hit a disconnected socket synchronously before emitting audio', async () => {
+      interface FakeClientStats {
+        id: number;
+        disconnects: number;
+        generates: string[];
+      }
+      const clients: FakeClientStats[] = [];
+      let client1Dropped = false;
+
+      const factory = () => {
+        const stats: FakeClientStats = {
+          id: clients.length + 1,
+          disconnects: 0,
+          generates: [],
+        };
+        clients.push(stats);
+        return {
+          async connect() {
+            return {};
+          },
+          // Deliberately non-async to mirror @deepdub/node synchronous readyState throws.
+          generateToBuffer(text: string, params: Record<string, unknown> = {}) {
+            stats.generates.push(text);
+            if (stats.id === 1 && client1Dropped) {
+              throw new Error('WebSocket is not connected. Call connect() first.');
+            }
+            const chunk = new Uint8Array([stats.id, text.length]);
+            (params.onChunk as ((c: Uint8Array) => void) | undefined)?.(chunk);
+            return Promise.resolve(chunk);
+          },
+          disconnect() {
+            stats.disconnects += 1;
+          },
+        };
+      };
+
+      const provider = createDeepdubProvider(factory, { targetGender: 'female' });
+
+      // Warm up client 1 so both overlapping requests share a previously connected socket.
+      const warmupChunks: Uint8Array[] = [];
+      for await (const chunk of provider.synthesizeStream('warmup', undefined)) {
+        warmupChunks.push(chunk);
+      }
+      expect(warmupChunks.map((c) => Array.from(c))).toEqual([[1, 6]]);
+      expect(clients).toHaveLength(1);
+
+      // Far end drops client 1 before two overlapping turns start.
+      client1Dropped = true;
+
+      const collect = async (text: string) => {
+        const out: Uint8Array[] = [];
+        for await (const chunk of provider.synthesizeStream(text, undefined)) {
+          out.push(chunk);
+        }
+        return out;
+      };
+
+      const [chunksA, chunksB] = await Promise.all([collect('first'), collect('second!')]);
+
+      expect(clients).toHaveLength(2);
+      expect(clients[0]?.disconnects).toBe(1);
+      expect(clients[0]?.generates).toEqual(['warmup', 'first', 'second!']);
+      expect(clients[1]?.disconnects).toBe(0);
+      expect(clients[1]?.generates).toEqual(expect.arrayContaining(['first', 'second!']));
+      expect(chunksA.map((c) => Array.from(c))).toEqual([[2, 5]]);
+      expect(chunksB.map((c) => Array.from(c))).toEqual([[2, 7]]);
+    });
+
+    it('preserves retry eligibility when two overlapping streams fail asynchronously on a previously connected socket before emitting audio', async () => {
+      interface FakeClientStats {
+        id: number;
+        disconnects: number;
+        generates: string[];
+      }
+      const clients: FakeClientStats[] = [];
+      let client1Dropped = false;
+
+      const factory = () => {
+        const stats: FakeClientStats = {
+          id: clients.length + 1,
+          disconnects: 0,
+          generates: [],
+        };
+        clients.push(stats);
+        return {
+          async connect() {
+            return {};
+          },
+          async generateToBuffer(text: string, params: Record<string, unknown> = {}) {
+            stats.generates.push(text);
+            if (stats.id === 1 && client1Dropped) {
+              // Stagger the second sibling slightly so the first has already reset client 1.
+              if (text === 'second!') {
+                await new Promise((resolve) => setTimeout(resolve, 10));
+              }
+              throw new Error('WebSocket is not connected. Call connect() first.');
+            }
+            const chunk = new Uint8Array([stats.id, text.length]);
+            (params.onChunk as ((c: Uint8Array) => void) | undefined)?.(chunk);
+            return chunk;
+          },
+          disconnect() {
+            stats.disconnects += 1;
+          },
+        };
+      };
+
+      const provider = createDeepdubProvider(factory, { targetGender: 'female' });
+
+      for await (const _chunk of provider.synthesizeStream('warmup', undefined)) {
+        // drain
+      }
+      expect(clients).toHaveLength(1);
+
+      client1Dropped = true;
+
+      const collect = async (text: string) => {
+        const out: Uint8Array[] = [];
+        for await (const chunk of provider.synthesizeStream(text, undefined)) {
+          out.push(chunk);
+        }
+        return out;
+      };
+
+      const [chunksA, chunksB] = await Promise.all([collect('first'), collect('second!')]);
+
+      expect(clients).toHaveLength(2);
+      expect(clients[0]?.disconnects).toBe(1);
+      expect(clients[1]?.disconnects).toBe(0);
+      expect(chunksA.map((c) => Array.from(c))).toEqual([[2, 5]]);
+      expect(chunksB.map((c) => Array.from(c))).toEqual([[2, 7]]);
+    });
+
+    it('still retires a sibling that already yielded audio when another stream triggers a disconnect reset', async () => {
+      let connects = 0;
+      let disconnects = 0;
+
+      const factory = () => {
+        const id = ++connects;
+        return {
+          async connect() {
+            return {};
+          },
+          generateToBuffer(text: string, params: Record<string, unknown> = {}) {
+            const onChunk = params.onChunk as (c: Uint8Array) => void;
+            if (id === 1 && text === 'already-playing') {
+              onChunk(new Uint8Array([1, 9]));
+              return new Promise(() => undefined);
+            }
+            if (id === 1 && text === 'late-turn') {
+              throw new Error('WebSocket is not connected. Call connect() first.');
+            }
+            onChunk(new Uint8Array([id, 4]));
+            return Promise.resolve(new Uint8Array([id, 4]));
+          },
+          disconnect() {
+            disconnects += 1;
+          },
+        };
+      };
+
+      const provider = createDeepdubProvider(factory, { targetGender: 'female' });
+      const playingStream = provider.synthesizeStream('already-playing', undefined);
+      const firstChunk = await playingStream.next();
+      expect(firstChunk.done).toBe(false);
+      expect(Array.from(firstChunk.value as Uint8Array)).toEqual([1, 9]);
+
+      const pendingPlayingNext = playingStream.next();
+
+      const lateChunks: Uint8Array[] = [];
+      for await (const chunk of provider.synthesizeStream('late-turn', undefined)) {
+        lateChunks.push(chunk);
+      }
+
+      // Already-playing sibling terminates cleanly (no hang, no replay), while the zero-audio
+      // stream recovers on a fresh socket.
+      const afterDisconnect = await pendingPlayingNext;
+      expect(afterDisconnect.done).toBe(true);
+      expect(disconnects).toBe(1);
+      expect(connects).toBe(2);
+      expect(lateChunks.map((c) => Array.from(c))).toEqual([[2, 4]]);
+    });
   });
 });

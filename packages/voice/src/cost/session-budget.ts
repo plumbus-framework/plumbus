@@ -28,9 +28,10 @@ const ALLOWED_BUDGET_CHECK: VoiceSessionBudgetCheck = Object.freeze({ allowed: t
 const nonNegativeFiniteSchema = z.number().finite().nonnegative();
 const optionalNonNegativeFiniteSchema = nonNegativeFiniteSchema.optional();
 
-// Explicit z.object() schemas read each known field once via input[key], capturing
-// both own enumerable properties and non-enumerable/prototype class getters while
-// rejecting thenables and invalid extra properties via Zod.
+// Explicit z.object() schemas read each numeric budget field once via input[key],
+// capturing both own enumerable properties and non-enumerable/prototype class
+// getters while rejecting thenables (note: Zod also checks `then` internally)
+// and invalid extra properties via Zod.
 const budgetConfigSchema = z
   .object({
     maxConnectionMinutes: optionalNonNegativeFiniteSchema,
