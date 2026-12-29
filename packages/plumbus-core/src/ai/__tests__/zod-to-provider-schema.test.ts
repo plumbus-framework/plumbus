@@ -1548,6 +1548,130 @@ describe('zodToProviderJsonSchema', () => {
       expect(retClsDef).toEqual({ limit: 1 });
       if (retClsDef) retClsDef.limit = 99;
       expect(classDefaultSchema.parse({}).opts.limit).toBe(1);
+
+      // 9. Warm invalidation preserves unvisited accessor & deleted-then-readded sibling across refreshes (Astra R15 #1 & Opus R15 #1)
+      let onAcc = false;
+      let unvisitedGetterCalls = 0;
+      const unvisitedAccShape: Record<string, z.ZodTypeAny> = {};
+      unvisitedAccShape.a = z.late.object(() => {
+        if (onAcc) {
+          Object.defineProperty(unvisitedAccShape, 'c', {
+            enumerable: true,
+            configurable: true,
+            get() {
+              unvisitedGetterCalls += 1;
+              return z.number();
+            },
+          });
+        }
+        return { x: z.string() };
+      });
+      unvisitedAccShape.b = z.string();
+      unvisitedAccShape.c = z.string();
+      const unvisitedAccSchema = z.object(unvisitedAccShape);
+      zodToProviderJsonSchema(unvisitedAccSchema, { keepConstraints });
+      onAcc = true;
+      unvisitedGetterCalls = 0;
+      const unvisitedAccRes = zodToProviderJsonSchema(unvisitedAccSchema, { keepConstraints });
+      expect(unvisitedGetterCalls).toBe(1);
+      expect((unvisitedAccRes.schema.properties as Record<string, { type?: string }>).c?.type).toBe(
+        'number',
+      );
+      expect(unvisitedAccRes.schema.required).toContain('c');
+
+      // Delete then re-add across siblings
+      let onDelReadd = false;
+      const delReaddShape: Record<string, z.ZodTypeAny> = {};
+      delReaddShape.a = z.late.object(() => {
+        if (onDelReadd) delete delReaddShape.d;
+        return { x: z.string() };
+      });
+      delReaddShape.b = z.late.object(() => {
+        if (onDelReadd) delReaddShape.d = z.number();
+        return { y: z.string() };
+      });
+      delReaddShape.d = z.string();
+      const delReaddSchema = z.object(delReaddShape);
+      zodToProviderJsonSchema(delReaddSchema, { keepConstraints });
+      onDelReadd = true;
+      const delReaddRes = zodToProviderJsonSchema(delReaddSchema, { keepConstraints });
+      expect((delReaddRes.schema.properties as Record<string, { type?: string }>).d?.type).toBe(
+        'number',
+      );
+
+      // 10. Replacing union._def.options or tuple._def.items during warm validation skips detached member getters (Astra R15 #2)
+      let swapUnion = false;
+      let detachedUnionCalls = 0;
+      const targetUnion = z.union([
+        z.late.object(() => {
+          if (swapUnion) {
+            detachedUnionCalls += 1;
+            throw new Error('detached union member getter must not run');
+          }
+          return { v: z.string() };
+        }),
+        z.number(),
+      ]);
+      const unionSwapSchema = z.object({
+        first: z.late.object(() => {
+          if (swapUnion) {
+            (targetUnion._def as { options: [z.ZodTypeAny, z.ZodTypeAny] }).options = [
+              z.boolean(),
+              z.number(),
+            ];
+          }
+          return { ok: z.string() };
+        }),
+        u: targetUnion,
+      });
+      zodToProviderJsonSchema(unionSwapSchema, { keepConstraints });
+      swapUnion = true;
+      zodToProviderJsonSchema(unionSwapSchema, { keepConstraints });
+      expect(detachedUnionCalls).toBe(0);
+
+      // 11. Completed nested object retains visited state for trailing scalar field when later sibling mutates it (Astra R15 #3)
+      let mutateNestedTail = false;
+      const nestedTailShape: Record<string, z.ZodTypeAny> = {
+        a: z.object({ x: z.string() }),
+        tail: z.string(),
+      };
+      const nestedTailOuter = z.object({
+        nested: z.object(nestedTailShape),
+        b: z.late.object(() => {
+          if (mutateNestedTail) nestedTailShape.tail = z.number();
+          return { y: z.string() };
+        }),
+      });
+      zodToProviderJsonSchema(nestedTailOuter, { keepConstraints });
+      mutateNestedTail = true;
+      const nestedTailRes1 = zodToProviderJsonSchema(nestedTailOuter, { keepConstraints });
+      const nestedProps1 = (
+        nestedTailRes1.schema.properties as Record<
+          string,
+          { properties?: Record<string, { type?: string }> }
+        >
+      ).nested?.properties;
+      expect(nestedProps1?.tail?.type).toBe('string');
+      const nestedTailRes2 = zodToProviderJsonSchema(nestedTailOuter, { keepConstraints });
+      const nestedProps2 = (
+        nestedTailRes2.schema.properties as Record<
+          string,
+          { properties?: Record<string, { type?: string }> }
+        >
+      ).nested?.properties;
+      expect(nestedProps2?.tail?.type).toBe('number');
+
+      // 12. Typed-array default is cloned so mutating returned default cannot corrupt Zod defaults (Astra R15 #4)
+      const typedDefSchema = z.object({
+        bytes: z.custom<Uint8Array>().default(new Uint8Array([1, 2])),
+      });
+      const typedDefRes = zodToProviderJsonSchema(typedDefSchema, { keepConstraints });
+      const retBytesDef = (
+        typedDefRes.schema.properties as Record<string, { default?: Record<string, number> }>
+      ).bytes?.default;
+      expect(retBytesDef).toEqual({ 0: 1, 1: 2 });
+      if (retBytesDef) retBytesDef[0] = 9;
+      expect(typedDefSchema.parse({}).bytes[0]).toBe(1);
     }
   });
 });

@@ -247,7 +247,6 @@ function normalizeSchemaNode(value: unknown, path: string, state: NormalizationS
     if (seen.has(value)) return value;
     if (value instanceof Date) return new Date(value.getTime());
     if (value instanceof RegExp) return new RegExp(value.source, value.flags);
-    if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return value;
     if (Array.isArray(value)) {
       seen.add(value);
       try {
@@ -310,6 +309,8 @@ function normalizeSchemaNode(value: unknown, path: string, state: NormalizationS
 type AncestorSlotGuard =
   | {
       kind: 'array';
+      def: Record<string, unknown>;
+      prop: 'options' | 'items';
       ref: unknown[];
       index: number;
       expected: unknown;
@@ -368,6 +369,8 @@ interface ObjectShapeSnapshot {
   snapshot: unknown;
   rawShape: Record<string, unknown> | null;
   expectedFields: Array<readonly [string, unknown]> | null;
+  originalKeys?: readonly string[];
+  preservedFields?: ReadonlyMap<string, unknown>;
   liveHybridShape?: Record<string, unknown>;
 }
 
@@ -438,6 +441,7 @@ function validateAncestorSlots(
     const slot = ancestorSlots[i];
     if (!slot) return false;
     if (slot.kind === 'array') {
+      if (slot.def[slot.prop] !== slot.ref) return false;
       if (!doesArraySlotMatch(slot.ref, slot.index, slot.expected)) return false;
     } else {
       const target = liveRawShapes?.get(slot.def) ?? slot.ref;
@@ -469,16 +473,30 @@ function refreshMutatedSnapshots(
     if (snap.rawShape === null || excludeShared.has(snap.rawShape)) continue;
     const rawShape = snap.rawShape;
     const visitedCount = visitedFieldCounts?.get(def) ?? 0;
-    if (visitedCount > 0 && snap.expectedFields !== null) {
-      // Inspect descriptors without invoking getters so an earlier visited field replaced
-      // with an accessor is preserved untouched and its getter is never executed.
-      const limit = Math.min(visitedCount, snap.expectedFields.length);
+    const currentExpected = snap.expectedFields;
+    const originalKeys: readonly string[] | null =
+      snap.originalKeys ?? (currentExpected !== null ? currentExpected.map((p) => p[0]) : null);
+    if (visitedCount > 0 && originalKeys !== null) {
+      // Always walk the original key list from when `shapeFn()` first returned (carried across
+      // multiple refreshes) so unvisited fields that became accessors or were deleted-and-readded
+      // are never dropped, while earlier visited fields `< visitedCount` keep their preserved
+      // values without invoking any replacement getters.
+      const limit = Math.min(visitedCount, originalKeys.length);
+      const expectedByKey = new Map<string, unknown>();
+      if (currentExpected !== null) {
+        for (let i = 0; i < currentExpected.length; i += 1) {
+          const pair = currentExpected[i];
+          if (pair) expectedByKey.set(pair[0], pair[1]);
+        }
+      }
       let changed =
+        snap.liveHybridShape !== undefined ||
+        currentExpected === null ||
         !isPlainShapeObject(rawShape) ||
-        Object.keys(rawShape).length !== snap.expectedFields.length;
-      if (!changed) {
-        for (let i = 0; i < snap.expectedFields.length; i += 1) {
-          const pair = snap.expectedFields[i];
+        Object.keys(rawShape).length !== currentExpected.length;
+      if (!changed && currentExpected !== null) {
+        for (let i = 0; i < currentExpected.length; i += 1) {
+          const pair = currentExpected[i];
           if (!pair) {
             changed = true;
             break;
@@ -501,26 +519,42 @@ function refreshMutatedSnapshots(
       const mergedShape: Record<string, unknown> = Object.create(null);
       const mergedFields: Array<readonly [string, unknown]> = [];
       const liveHybridShape: Record<string, unknown> = Object.create(null);
+      const preservedFields = new Map<string, unknown>(snap.preservedFields);
       // Preserve already-visited keys in their original order without touching rawShape.
       for (let i = 0; i < limit; i += 1) {
-        const pair = snap.expectedFields[i];
-        if (!pair) continue;
-        mergedShape[pair[0]] = pair[1];
-        mergedFields.push([pair[0], pair[1]]);
-        liveHybridShape[pair[0]] = pair[1];
+        const key = originalKeys[i];
+        if (key === undefined) continue;
+        if (preservedFields.has(key)) {
+          const val = preservedFields.get(key);
+          mergedShape[key] = val;
+          mergedFields.push([key, val]);
+          liveHybridShape[key] = val;
+        } else if (expectedByKey.has(key)) {
+          const val = expectedByKey.get(key);
+          preservedFields.set(key, val);
+          mergedShape[key] = val;
+          mergedFields.push([key, val]);
+          liveHybridShape[key] = val;
+        } else {
+          Object.defineProperty(liveHybridShape, key, {
+            enumerable: true,
+            configurable: true,
+            get: () => (Object.hasOwn(rawShape, key) ? rawShape[key] : undefined),
+          });
+        }
       }
-      // For remaining keys that existed when shapeFn() returned (matching for..in semantics
-      // so keys added mid-call appear on the next call), read live from rawShape unless deleted.
-      const expectedList: ReadonlyArray<readonly [string, unknown]> = snap.expectedFields;
-      for (let i = limit; i < expectedList.length; i += 1) {
-        const pair = expectedList[i];
-        if (!pair) continue;
-        const key = pair[0];
-        if (!Object.hasOwn(rawShape, key)) continue;
-        const desc = Object.getOwnPropertyDescriptor(rawShape, key);
-        if (desc?.enumerable && desc.get === undefined && desc.set === undefined) {
-          mergedShape[key] = desc.value;
-          mergedFields.push([key, desc.value]);
+      // For remaining original keys (matching for..in semantics so newly added keys appear
+      // on the next call), read live from rawShape so accessors and deleted-then-readded
+      // siblings are evaluated identically to `origin/main`.
+      for (let i = limit; i < originalKeys.length; i += 1) {
+        const key = originalKeys[i];
+        if (key === undefined) continue;
+        if (Object.hasOwn(rawShape, key)) {
+          const desc = Object.getOwnPropertyDescriptor(rawShape, key);
+          if (desc?.enumerable && desc.get === undefined && desc.set === undefined) {
+            mergedShape[key] = desc.value;
+            mergedFields.push([key, desc.value]);
+          }
         }
         Object.defineProperty(liveHybridShape, key, {
           enumerable: true,
@@ -532,6 +566,8 @@ function refreshMutatedSnapshots(
         snapshot: mergedShape,
         rawShape,
         expectedFields: mergedFields,
+        originalKeys,
+        preservedFields,
         liveHybridShape,
       });
       continue;
@@ -604,11 +640,46 @@ function validateObjectGuards(
   const liveRawShapes = new Map<unknown, Record<string, unknown>>();
   const guardFieldIndex = new Map<unknown, Map<string, number>>();
   const guardExpectedFieldsMap = new Map<unknown, ReadonlyArray<readonly [string, unknown]>>();
+  const openObjectStack: unknown[] = [];
+
+  const finalizeExitedObjects = (currentAncestors: readonly AncestorSlotGuard[]): boolean => {
+    const activeDefs = new Set<unknown>();
+    for (let s = 0; s < currentAncestors.length; s += 1) {
+      const slot = currentAncestors[s];
+      if (slot && slot.kind === 'object') activeDefs.add(slot.def);
+    }
+    while (openObjectStack.length > 0) {
+      const top = openObjectStack[openObjectStack.length - 1];
+      if (activeDefs.has(top)) break;
+      openObjectStack.pop();
+      const fields = guardExpectedFieldsMap.get(top);
+      const liveParent = liveRawShapes.get(top);
+      if (fields && liveParent) {
+        const prev = visitedFieldCounts.get(top) ?? 0;
+        for (let k = prev; k < fields.length; k += 1) {
+          const trailing = fields[k];
+          if (!trailing || !doesObjectSlotMatch(liveParent, trailing[0], trailing[1])) {
+            return false;
+          }
+        }
+        if (fields.length > prev) {
+          visitedFieldCounts.set(top, fields.length);
+        }
+      }
+    }
+    return true;
+  };
+
   for (let i = 0; i < objectGuards.length; i += 1) {
     const guard = objectGuards[i];
     if (!guard) return false;
     // Detect direct replacement of `def.shape = () => ...` (e.g. mutated ZodObject definitions).
     if (!isRecord(guard.def) || guard.def.shape !== guard.shapeFn) {
+      return false;
+    }
+    // Mark trailing fields of any completed nested objects as visited (verifying each once,
+    // strictly O(N)) before visiting subsequent sibling guards.
+    if (openObjectStack.length > 0 && !finalizeExitedObjects(guard.ancestorSlots)) {
       return false;
     }
     // Check only the active slot at each enclosing ancestor level (O(depth) = O(1) per guard),
@@ -668,6 +739,10 @@ function validateObjectGuards(
     if (snap.expectedFields === null || !doFieldsMatch(snap.expectedFields, guard.expectedFields)) {
       return false;
     }
+    openObjectStack.push(guard.def);
+  }
+  if (openObjectStack.length > 0 && !finalizeExitedObjects(EMPTY_ANCESTOR_SLOTS)) {
+    return false;
   }
   // Re-verify all collections and parent object shapes once at the end so any later getter
   // that mutated an earlier sibling/enum/union triggers invalidation before returning cached output.
@@ -990,7 +1065,14 @@ function inspectSchemaForCache(
             return false;
           }
         }
-        activeSlotStack.push({ kind: 'array', ref: items, index: i, expected: expectedItems[i] });
+        activeSlotStack.push({
+          kind: 'array',
+          def,
+          prop: 'items',
+          ref: items,
+          index: i,
+          expected: expectedItems[i],
+        });
         let ok: boolean;
         try {
           ok = inspectSchemaForCache(
@@ -1047,6 +1129,8 @@ function inspectSchemaForCache(
         }
         activeSlotStack.push({
           kind: 'array',
+          def,
+          prop: 'options',
           ref: options,
           index: i,
           expected: expectedOptions[i],
