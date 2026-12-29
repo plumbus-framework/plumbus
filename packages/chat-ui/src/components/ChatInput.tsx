@@ -1,6 +1,8 @@
 'use client';
 
-export function ChatInput({
+import { memo } from 'react';
+
+export const ChatInput = memo(function ChatInput({
   pending,
   onSend,
   className,
@@ -27,4 +29,4 @@ export function ChatInput({
       </button>
     </form>
   );
-}
+});

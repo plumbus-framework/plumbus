@@ -72,6 +72,7 @@ vi.mock('../../events/idempotency.js', () => ({
 
 import { EntityRegistry } from '../../data/registry.js';
 import { ConsumerRegistry } from '../../events/consumer-registry.js';
+import { createOutboxDispatcher } from '../../events/dispatcher.js';
 import { EventRegistry } from '../../events/registry.js';
 import { CapabilityRegistry } from '../../execution/capability-registry.js';
 import { createFlowEngine } from '../../flows/engine.js';
@@ -856,6 +857,147 @@ describe('Worker Bootstrap', () => {
         'Queue did not close before the shutdown timeout',
         expect.objectContaining({ stopTimeoutMs: 30 }),
       );
+    });
+
+    it('bounds pending job recovery wait during shutdown when broker publish hangs', async () => {
+      const capabilities = new CapabilityRegistry();
+      capabilities.register({
+        name: 'slowJob',
+        kind: 'job',
+        domain: 'jobs',
+        description: 'Slow job',
+        input: z.object({}),
+        output: z.object({ ok: z.boolean() }),
+        effects: { data: [], events: [], external: [], ai: false },
+        access: { public: true },
+        handler: async () => ({ ok: true }),
+      } as CapabilityContract);
+
+      let publishStarted!: () => void;
+      const started = new Promise<void>((resolve) => {
+        publishStarted = resolve;
+      });
+      const jobsQueue: EventQueue = {
+        publish: vi.fn(() => {
+          publishStarted();
+          return new Promise<void>(() => {});
+        }),
+        subscribe: vi.fn(() => () => {}),
+        close: vi.fn(async () => {}),
+      };
+      const db = {
+        execute: vi.fn().mockResolvedValue([
+          {
+            id: 'hung-job-1',
+            capability_domain: 'jobs',
+            capability_name: 'slowJob',
+            input_json: {},
+            auth_snapshot_json: { userId: 'u1' },
+            tenant_id: null,
+            correlation_id: 'corr-1',
+            source: 'http',
+            created_at: new Date(),
+            dispatch_attempts: 0,
+          },
+        ]),
+        update: vi.fn().mockReturnValue({
+          set: vi.fn().mockReturnValue({ where: vi.fn().mockResolvedValue({ rowCount: 1 }) }),
+        }),
+        select: vi.fn(() => emptyQuery()),
+      };
+      const logger = makeLogger();
+      const pool = createWorkerPool(
+        makePoolConfig({
+          db: db as any,
+          jobsQueue,
+          capabilities,
+          logger,
+          enableFlowRunner: false,
+          flowStopTimeoutMs: 40,
+        }),
+      );
+
+      await pool.start();
+      await started;
+      const stopStart = Date.now();
+      await pool.stop();
+      expect(Date.now() - stopStart).toBeLessThan(1_000);
+      expect(logger.warn).toHaveBeenCalledWith(
+        expect.stringContaining('Pending job publication recovery did not finish'),
+        expect.objectContaining({ stopTimeoutMs: 40 }),
+      );
+      expect(pool.isRunning).toBe(false);
+    });
+
+    it('gates immediate drain loops on queuesDurable for both outbox dispatcher and pending job recovery', async () => {
+      createWorkerPool(makePoolConfig({ queuesDurable: false }));
+      expect(vi.mocked(createOutboxDispatcher)).toHaveBeenLastCalledWith(
+        expect.objectContaining({ drainWhileFull: false }),
+      );
+
+      createWorkerPool(makePoolConfig({ queuesDurable: true }));
+      expect(vi.mocked(createOutboxDispatcher)).toHaveBeenLastCalledWith(
+        expect.objectContaining({ drainWhileFull: true }),
+      );
+
+      // Verify non-durable job recovery does NOT immediately drain full batches back-to-back.
+      const capabilities = new CapabilityRegistry();
+      capabilities.register({
+        name: 'batchJob',
+        kind: 'job',
+        domain: 'jobs',
+        description: 'Batch job',
+        input: z.object({}),
+        output: z.object({ ok: z.boolean() }),
+        effects: { data: [], events: [], external: [], ai: false },
+        access: { public: true },
+        handler: async () => ({ ok: true }),
+      } as CapabilityContract);
+
+      const fullBatch = Array.from({ length: 50 }, (_, i) => ({
+        id: `batch-job-${i}`,
+        capability_domain: 'jobs',
+        capability_name: 'batchJob',
+        input_json: {},
+        auth_snapshot_json: { userId: 'u1' },
+        tenant_id: null,
+        correlation_id: `corr-${i}`,
+        source: 'http',
+        created_at: new Date(),
+        dispatch_attempts: 0,
+      }));
+      const execute = vi.fn().mockResolvedValue(fullBatch);
+      const db = {
+        execute,
+        update: vi.fn().mockReturnValue({
+          set: vi.fn().mockReturnValue({
+            where: vi.fn().mockResolvedValue({ rowCount: 50 }),
+          }),
+        }),
+        select: vi.fn(() => emptyQuery()),
+      };
+      const jobsQueue: EventQueue = {
+        publish: vi.fn(async () => {}),
+        publishMany: vi.fn(async () => {}),
+        subscribe: vi.fn(() => () => {}),
+        close: vi.fn(async () => {}),
+      };
+
+      const pool = createWorkerPool(
+        makePoolConfig({
+          db: db as any,
+          jobsQueue,
+          capabilities,
+          enableFlowRunner: false,
+          queuesDurable: false,
+        }),
+      );
+      await pool.start();
+      await new Promise((r) => setTimeout(r, 40));
+      await pool.stop();
+
+      // Only 1 recovery call ran on startup (no back-to-back immediate drain on non-durable queue).
+      expect(execute).toHaveBeenCalledTimes(1);
     });
   });
 });
