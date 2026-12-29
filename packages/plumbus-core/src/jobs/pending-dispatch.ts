@@ -17,6 +17,21 @@ import type { DispatchJobOptions } from './dispatch.js';
 import { jobExecutionsTable } from './schema.js';
 import { jobEventType } from './types.js';
 
+function safeLogError(err: unknown): string {
+  if (err instanceof Error) {
+    try {
+      return typeof err.message === 'string' ? err.message : 'Batch publish failed';
+    } catch {
+      return 'Batch publish failed';
+    }
+  }
+  try {
+    return String(err);
+  } catch {
+    return 'Batch publish failed';
+  }
+}
+
 /** Accepted job IDs refer to committed records, even if the broker is unavailable. */
 export async function persistJobIntent(options: DispatchJobOptions): Promise<string> {
   const { capability, auth, db } = options;
@@ -258,7 +273,7 @@ export async function publishPendingJobs(
         confirmedCount,
         attemptedCount,
         ambiguous,
-        error: err instanceof Error ? err.message : String(err),
+        error: safeLogError(err),
       });
       if (confirmedCount > 0) {
         confirmedBatchIds = items.slice(0, confirmedCount).map((item) => item.id);

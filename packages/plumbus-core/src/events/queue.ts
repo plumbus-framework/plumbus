@@ -102,8 +102,8 @@ export function getConfirmedPublishedCount(err: unknown, total: number): number 
   if (err instanceof QueueBatchPublishError) {
     return Math.max(0, Math.min(total, Math.floor(err.publishedCount)));
   }
-  if (err && typeof err === 'object' && 'publishedCount' in err) {
-    const count = (err as { publishedCount?: unknown }).publishedCount;
+  if (err && typeof err === 'object') {
+    const count = safeReadProp(err as Record<string, unknown>, 'publishedCount');
     if (typeof count === 'number' && Number.isFinite(count) && count > 0) {
       return Math.min(total, Math.floor(count));
     }
@@ -125,8 +125,8 @@ export function getAttemptedPublishCount(
   let raw: unknown;
   if (err instanceof QueueBatchPublishError) {
     raw = err.attemptedCount;
-  } else if (err && typeof err === 'object' && 'attemptedCount' in err) {
-    raw = (err as { attemptedCount?: unknown }).attemptedCount;
+  } else if (err && typeof err === 'object') {
+    raw = safeReadProp(err as Record<string, unknown>, 'attemptedCount');
   }
   if (typeof raw === 'number' && Number.isFinite(raw)) {
     return Math.max(minCount, Math.min(total, Math.floor(raw)));

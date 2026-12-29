@@ -1614,6 +1614,49 @@ describe('OutboxDispatcher', () => {
     expect(deadLetterInserts).toEqual([expect.objectContaining({ eventId: 'badmsg-2' })]);
   });
 
+  it('finalizes rows safely when a custom publishMany throws a null-prototype object or throwing count getters', async () => {
+    for (const makeHostile of [
+      () => Object.assign(Object.create(null), { code: 'ETIMEDOUT' }),
+      () => {
+        const err: Record<string, unknown> = {};
+        Object.defineProperty(err, 'publishedCount', {
+          get() {
+            throw new Error('publishedCount getter exploded');
+          },
+        });
+        Object.defineProperty(err, 'attemptedCount', {
+          get() {
+            throw new Error('attemptedCount getter exploded');
+          },
+        });
+        Object.defineProperty(err, 'message', {
+          get() {
+            throw new Error('message getter exploded');
+          },
+        });
+        return err;
+      },
+    ]) {
+      const rows = ['cust-1', 'cust-2'].map((id) => ({ ...makeRow(id), retryCount: '4' }));
+      const { db, byStatus } = trackingDb(rows);
+      const queue = {
+        publishMany: vi.fn().mockRejectedValue(makeHostile()),
+        publish: vi.fn().mockResolvedValue(undefined),
+        subscribe: vi.fn().mockReturnValue(() => {}),
+        close: vi.fn(),
+      };
+      const dispatcher = createOutboxDispatcher({
+        db,
+        queue,
+        maxRetries: 5,
+        logger: silentLogger(),
+      });
+      await dispatcher.poll();
+      // Neither case aborted poll(): either dead-lettered (ETIMEDOUT) or fell back and dispatched.
+      expect((byStatus.dispatched?.length ?? 0) + (byStatus.dead_lettered?.length ?? 0)).toBe(2);
+    }
+  });
+
   it('does not deliver earlier events twice when an in-memory subscriber throws an ordinary error synchronously', async () => {
     const rows = ['ord-1', 'ord-2', 'ord-3'].map((id) => ({ ...makeRow(id), retryCount: '4' }));
     const { db, byStatus } = trackingDb(rows);

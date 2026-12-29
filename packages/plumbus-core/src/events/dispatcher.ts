@@ -465,7 +465,7 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
               confirmedCount,
               attemptedCount,
               ambiguous,
-              error: err instanceof Error ? err.message : String(err),
+              error: safeErrorMessage(err),
             };
             if (logger) logger.error('Outbox batch publish failed', details);
             else console.error('[plumbus] outbox batch publish failed', details);
