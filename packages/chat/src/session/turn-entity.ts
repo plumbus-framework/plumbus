@@ -32,5 +32,10 @@ export const chatTurnEntity = defineEntity({
     recordedAt: field.timestamp({ required: true }),
     userId: field.string({ required: true }),
   },
-  indexes: [{ columns: ['sessionId', 'ordinal'], unique: true }, ['userId', 'recordedAt']],
+  indexes: [
+    { columns: ['sessionId', 'ordinal'], unique: true },
+    ['userId', 'recordedAt'],
+    ['tenantId', 'recordedAt'],
+    ['tenantId', 'userId', 'recordedAt'],
+  ],
 });
