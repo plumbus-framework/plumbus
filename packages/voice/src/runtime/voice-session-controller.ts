@@ -22,6 +22,7 @@ import {
   resolvePcm16InputGainOptions,
 } from './pcm-input-gain.js';
 import { runVoiceTurn } from './run-turn.js';
+import { resetTransportAudioOutput } from './streaming-turn-pipeline.js';
 import { VOICE_TURN_SUPERSEDED_REASON } from './turn-superseded.js';
 import { recordDirectUtteranceCost } from './record-provider-usage.js';
 import {
@@ -1196,16 +1197,36 @@ export class VoiceSessionController {
       return;
     }
 
-    this.#turnAbort?.abort();
-    await this.options.ttsProvider.abortAll?.();
-    await this.options.transportProvider.resetAudioOutput?.();
+    const bargedTurnCount = this.#turnCount;
+    const turnAbort = this.#turnAbort;
+    turnAbort?.abort();
+    // Initiate outbound audio reset synchronously before awaiting async
+    // ttsProvider.abortAll() (deduplicated with runStreamingTurnPipeline's abort
+    // handler by the turn's AbortSignal) so non-streaming turns flush immediately
+    // and a delayed barge-in can never reset a subsequent turn's outbound audio.
+    const resetPromise = resetTransportAudioOutput(
+      this.options.transportProvider,
+      turnAbort?.signal,
+    );
+    try {
+      await this.options.ttsProvider.abortAll?.();
+    } finally {
+      await resetPromise;
+    }
     await this.options.onEvent({
       type: 'turn.interrupted',
       sessionId: this.session.id,
       reason,
     });
-    setVoiceSessionState(this.session, 'Listening');
-    await this.options.onEvent(createAgentStateEvent('Listening'));
+    if (
+      this.#turnCount === bargedTurnCount &&
+      !this.#disposed &&
+      !this.#repairInFlight &&
+      !this.#directSpeakInFlight
+    ) {
+      setVoiceSessionState(this.session, 'Listening');
+      await this.options.onEvent(createAgentStateEvent('Listening'));
+    }
   }
 
   async runTurn(payload: Record<string, unknown> = {}): Promise<void> {

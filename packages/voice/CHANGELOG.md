@@ -7,6 +7,10 @@
 - `ConsumedVoiceTokenStore` (`singleUseSessionTokens`) and the provider options cache skip the full expiry sweep at capacity when no entry can have expired (tracking the earliest expiry lower bound). Replay rejection and eviction order are unchanged.
 - **Opt-in lookahead TTS prefetching & zero-copy PCM16 hot paths.** Added `maxConcurrentSynthesis` on `TTSProvider` / `TTSProviderCapabilities` (default `1` = strictly serial synthesis; providers proven concurrency-safe may opt in to `2` for bounded 1-sentence lookahead prefetching with strict playback order, 256 KiB per-stream backpressure, defensive chunk snapshotting, and fast barge-in/error teardown). Replaced per-sample `DataView` loops in `audio-resampler.ts` and `pcm-input-gain.ts` with direct little-endian `Int16Array` fast paths and removed redundant WebSocket transport buffer copies.
 
+### Fixed
+
+- **Streaming turn teardown & barge-in audio reset.** `runStreamingTurnPipeline` resets outbound transport audio on turn failure or external abort, tracks rejection errors with a private sentinel so `undefined` rejection reasons (`Promise.reject()`) still reject the turn, and bounds synthesis-pump and audio-reset teardown under a single shared 500 ms deadline. `VoiceSessionController.bargeIn()` initiates `resetAudioOutput()` synchronously per turn before awaiting `ttsProvider.abortAll()` (deduplicated against the streaming pipeline's abort handler) and guards post-abort state updates by turn generation so a delayed barge-in cannot truncate a subsequent turn's audio.
+
 ## 0.6.4 — 2026-12-13
 
 ### Security

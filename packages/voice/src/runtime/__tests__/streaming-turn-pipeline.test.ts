@@ -1609,4 +1609,137 @@ describe('streaming turn pipeline', () => {
     expect(secondRejected).toBe(true);
     expect(secondReason).toBeUndefined();
   });
+
+  it('bounds stalled synthesis cleanup and stalled resetAudioOutput under a single 500 ms teardown deadline', async () => {
+    vi.useFakeTimers();
+    try {
+      const voice = defineVoice({
+        name: 'singleTeardownDeadlineVoice',
+        access: {},
+        transport: { provider: 'websocket' },
+        stt: { provider: 'mock-stt' },
+        tts: { provider: 'mock-tts' },
+        brain: {
+          async run() {
+            return { text: 'unused' };
+          },
+        },
+      });
+
+      let callIndex = 0;
+      let publishBlocked!: () => void;
+      const publishStarted = new Promise<void>((resolve) => {
+        publishBlocked = resolve;
+      });
+      const neverSettlingReset = vi.fn(() => new Promise<void>(() => {}));
+
+      let settled = false;
+      let caughtError: unknown;
+
+      const pipelinePromise = runStreamingTurnPipeline({
+        ctx: createTestContext(),
+        voice,
+        sessionId: 'session-single-teardown-deadline',
+        transcriptText: 'stalled pump and stalled reset',
+        ttsProvider: createMockTTSProvider({
+          maxConcurrentSynthesis: 2,
+          async *synthesizeStream() {
+            const idx = ++callIndex;
+            if (idx === 1) {
+              yield Uint8Array.from([1, 2, 3]);
+              // Intentionally ignore AbortSignal so pump teardown stalls.
+              await new Promise<void>(() => {});
+              return;
+            }
+            await publishStarted;
+            throw new Error('lookahead stall boom');
+          },
+        }),
+        transportProvider: createMockTransportProvider({
+          publishAudio: async () => {
+            publishBlocked();
+            await new Promise<void>(() => {});
+          },
+          resetAudioOutput: neverSettlingReset,
+        }),
+        mappedTone: { tone: undefined, providerParams: {} },
+        runBrain: async (onDelta) => {
+          await onDelta('First sentence stalls both pump and publish. ');
+          await onDelta('Second sentence fails during lookahead.');
+          return 'First. Second.';
+        },
+      }).then(
+        () => {
+          settled = true;
+        },
+        (error: unknown) => {
+          settled = true;
+          caughtError = error;
+        },
+      );
+
+      // Flush microtasks so lookahead failure enters teardown.
+      await vi.advanceTimersByTimeAsync(0);
+      expect(neverSettlingReset).toHaveBeenCalledTimes(1);
+      expect(settled).toBe(false);
+
+      // Still waiting inside the single 500 ms teardown budget at 499 ms.
+      await vi.advanceTimersByTimeAsync(499);
+      expect(settled).toBe(false);
+
+      // At 500 ms the single shared deadline expires and rejects immediately (not 1000 ms or 1500 ms).
+      await vi.advanceTimersByTimeAsync(1);
+      await pipelinePromise;
+      expect(settled).toBe(true);
+      expect(caughtError).toBeInstanceOf(Error);
+      expect((caughtError as Error).message).toBe('lookahead stall boom');
+
+      // Also verify brain failure with a stalled resetAudioOutput settles within 500 ms (not 1000 ms).
+      const brainReset = vi.fn(() => new Promise<void>(() => {}));
+      let brainSettled = false;
+      let brainCaught: unknown;
+      const brainPipeline = runStreamingTurnPipeline({
+        ctx: createTestContext(),
+        voice,
+        sessionId: 'session-brain-stalled-reset',
+        transcriptText: 'brain failure stalled reset',
+        ttsProvider: createMockTTSProvider({
+          async *synthesizeStream() {
+            yield Uint8Array.from([1]);
+          },
+        }),
+        transportProvider: createMockTransportProvider({
+          publishAudio: async () => {},
+          resetAudioOutput: brainReset,
+        }),
+        mappedTone: { tone: undefined, providerParams: {} },
+        runBrain: async () => {
+          throw new Error('brain boom');
+        },
+      }).then(
+        () => {
+          brainSettled = true;
+        },
+        (error: unknown) => {
+          brainSettled = true;
+          brainCaught = error;
+        },
+      );
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(brainReset).toHaveBeenCalledTimes(1);
+      expect(brainSettled).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(499);
+      expect(brainSettled).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      await brainPipeline;
+      expect(brainSettled).toBe(true);
+      expect(brainCaught).toBeInstanceOf(Error);
+      expect((brainCaught as Error).message).toBe('brain boom');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

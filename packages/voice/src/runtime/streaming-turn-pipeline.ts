@@ -53,7 +53,38 @@ const STREAM_TEARDOWN_TIMEOUT_MS = 500;
  */
 const NO_ERROR = Symbol('no-error');
 
+/**
+ * Deduplicates `transportProvider.resetAudioOutput()` per turn `AbortSignal` so
+ * `runStreamingTurnPipeline`'s abort handler and `VoiceSessionController.bargeIn()`
+ * share one immediate reset without double-resetting or letting a delayed barge-in
+ * wipe a subsequent turn's outbound audio.
+ */
+const audioOutputResetBySignal = new WeakMap<AbortSignal, Promise<void>>();
+
+export function resetTransportAudioOutput(
+  transportProvider: TransportProvider,
+  abortSignal?: AbortSignal,
+): Promise<void> | undefined {
+  if (abortSignal) {
+    const existing = audioOutputResetBySignal.get(abortSignal);
+    if (existing) return existing;
+  }
+  const reset = transportProvider.resetAudioOutput;
+  if (!reset) return undefined;
+  let promise: Promise<void>;
+  try {
+    promise = Promise.resolve(reset.call(transportProvider)).catch(() => {});
+  } catch {
+    promise = Promise.resolve();
+  }
+  if (abortSignal) {
+    audioOutputResetBySignal.set(abortSignal, promise);
+  }
+  return promise;
+}
+
 async function settleWithTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
+  if (timeoutMs <= 0) return;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     await Promise.race([
@@ -145,15 +176,17 @@ export async function runStreamingTurnPipeline(
 
   const pipelineAbort = new AbortController();
   let audioOutputResetPromise: Promise<void> | undefined;
+  let awaitedAudioOutputResetPromise: Promise<void> | undefined;
+  let teardownDeadlineMs: number | undefined;
+  const getTeardownRemainingMs = (): number => {
+    if (teardownDeadlineMs === undefined) {
+      teardownDeadlineMs = Date.now() + STREAM_TEARDOWN_TIMEOUT_MS;
+    }
+    return Math.max(0, teardownDeadlineMs - Date.now());
+  };
   const resetAudioOutputOnce = (): void => {
     if (audioOutputResetPromise) return;
-    const reset = args.transportProvider.resetAudioOutput;
-    if (!reset) return;
-    try {
-      audioOutputResetPromise = Promise.resolve(reset.call(args.transportProvider)).catch(() => {});
-    } catch {
-      audioOutputResetPromise = Promise.resolve();
-    }
+    audioOutputResetPromise = resetTransportAudioOutput(args.transportProvider, args.abortSignal);
   };
   const wakeAllUtteranceWaiters = () => {
     while (utteranceWaiters.length > 0) {
@@ -570,14 +603,13 @@ export async function runStreamingTurnPipeline(
       pipelineAbort.signal.removeEventListener('abort', onTtsPipelineAbort);
       cancelAllInFlight();
       await prefetcher;
-      if (activePumpPromises.size > 0) {
-        await settleWithTimeout(
-          Promise.allSettled([...activePumpPromises]),
-          STREAM_TEARDOWN_TIMEOUT_MS,
-        );
+      const cleanupTasks: Promise<unknown>[] = [...activePumpPromises];
+      if (audioOutputResetPromise && awaitedAudioOutputResetPromise !== audioOutputResetPromise) {
+        awaitedAudioOutputResetPromise = audioOutputResetPromise;
+        cleanupTasks.push(audioOutputResetPromise);
       }
-      if (audioOutputResetPromise) {
-        await settleWithTimeout(audioOutputResetPromise, STREAM_TEARDOWN_TIMEOUT_MS);
+      if (cleanupTasks.length > 0) {
+        await settleWithTimeout(Promise.allSettled(cleanupTasks), getTeardownRemainingMs());
       }
     }
   })();
@@ -597,8 +629,9 @@ export async function runStreamingTurnPipeline(
     }
     wakeAllUtteranceWaiters();
     await ttsPromise.catch(() => {});
-    if (audioOutputResetPromise) {
-      await settleWithTimeout(audioOutputResetPromise, STREAM_TEARDOWN_TIMEOUT_MS);
+    if (audioOutputResetPromise && awaitedAudioOutputResetPromise !== audioOutputResetPromise) {
+      awaitedAudioOutputResetPromise = audioOutputResetPromise;
+      await settleWithTimeout(audioOutputResetPromise, getTeardownRemainingMs());
     }
     args.abortSignal?.removeEventListener('abort', onExternalAbort);
   }

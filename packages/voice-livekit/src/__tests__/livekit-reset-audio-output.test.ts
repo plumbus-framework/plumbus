@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { createTestContext } from '@plumbus/core/testing';
-import { defineVoice, runStreamingTurnPipeline } from '@plumbus/voice';
-import { createMockTTSProvider } from '@plumbus/voice/testing';
+import { defineVoice, runStreamingTurnPipeline, VoiceSessionController } from '@plumbus/voice';
+import { createMockSTTProvider, createMockTTSProvider } from '@plumbus/voice/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoomTransport } from '../runtime/livekit-agent-worker.js';
 
@@ -218,6 +218,115 @@ describe('createRoomTransport resetAudioOutput and lookahead failure cancellatio
     await publishPromise;
 
     expect(mockState.captureCalls).toBe(0);
+    expect(mockState.clearQueueCalls).toBe(1);
+  });
+
+  it('captures all 10 Turn 2 frames when Turn 1 bargeIn has an asynchronous abortAll', async () => {
+    let turn1Frame1Entered!: () => void;
+    const turn1Frame1Started = new Promise<void>((resolve) => {
+      turn1Frame1Entered = resolve;
+    });
+    let releaseTurn1Frame1!: () => void;
+    const turn1Frame1Gate = new Promise<void>((resolve) => {
+      releaseTurn1Frame1 = resolve;
+    });
+    let turn2Frame1Entered!: () => void;
+    const turn2Frame1Started = new Promise<void>((resolve) => {
+      turn2Frame1Entered = resolve;
+    });
+    let releaseTurn2Frame1!: () => void;
+    const turn2Frame1Gate = new Promise<void>((resolve) => {
+      releaseTurn2Frame1 = resolve;
+    });
+    let abortAllEntered!: () => void;
+    const abortAllStarted = new Promise<void>((resolve) => {
+      abortAllEntered = resolve;
+    });
+    let releaseAbortAll!: () => void;
+    const abortAllGate = new Promise<void>((resolve) => {
+      releaseAbortAll = resolve;
+    });
+
+    mockState.onCaptureFrame = async (callIndex) => {
+      if (callIndex === 1) {
+        turn1Frame1Entered();
+        await turn1Frame1Gate;
+      } else if (callIndex === 2) {
+        turn2Frame1Entered();
+        await turn2Frame1Gate;
+      }
+    };
+
+    const transport = createRoomTransport(
+      createFakeRoom() as never,
+      'pcm16;rate=16000;channels=1',
+      'agent-voice',
+    );
+
+    const voice = defineVoice({
+      name: 'livekitAsyncBargeVoice',
+      access: {},
+      transport: { provider: 'livekit', mode: 'pushToTalk' },
+      stt: { provider: 'mock-stt' },
+      tts: { provider: 'mock-tts' },
+      brain: {
+        async run(_ctx, args) {
+          const text = `Reply for ${args.transcript}.`;
+          args.onAssistantDelta?.(text);
+          return { text };
+        },
+      },
+    });
+
+    const ttsProvider = createMockTTSProvider({
+      async *synthesizeStream() {
+        // 10 frames at 16 kHz mono 20 ms/frame (320 samples * 2 bytes = 640 bytes/frame).
+        yield new Uint8Array(10 * 640);
+      },
+      async abortAll() {
+        abortAllEntered();
+        await abortAllGate;
+      },
+    });
+
+    const controller = new VoiceSessionController({
+      voice,
+      sessionId: 'session-livekit-async-barge',
+      ctx: createTestContext(),
+      sttProvider: createMockSTTProvider(),
+      ttsProvider,
+      transportProvider: transport,
+      onEvent: () => {},
+    });
+
+    // Turn 1 starts capturing frame 1 of 10 and blocks.
+    await controller.handleControlMessage({ type: 'stt.final', text: 'turn one' });
+    const turn1Promise = controller.runTurn();
+    await turn1Frame1Started;
+
+    // Barge-in starts and stalls in async abortAll() while Turn 1 unwinds.
+    const bargePromise = controller.bargeIn();
+    await abortAllStarted;
+    await turn1Promise;
+    releaseTurn1Frame1();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(mockState.captureCalls).toBe(1);
+    expect(mockState.clearQueueCalls).toBe(1);
+
+    // Turn 2 starts publishing 10 frames before Turn 1's abortAll() finishes.
+    await controller.handleControlMessage({ type: 'stt.final', text: 'turn two' });
+    const turn2Promise = controller.runTurn();
+    await turn2Frame1Started;
+
+    // Turn 1's abortAll() resolves mid-Turn 2: must NOT clear Turn 2's queue.
+    releaseAbortAll();
+    await bargePromise;
+
+    releaseTurn2Frame1();
+    await turn2Promise;
+
+    // 1 frame from Turn 1 + all 10 frames from Turn 2 = 11 total frames, 1 reset total.
+    expect(mockState.captureCalls).toBe(11);
     expect(mockState.clearQueueCalls).toBe(1);
   });
 });

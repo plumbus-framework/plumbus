@@ -9,6 +9,7 @@
 ### Fixed
 
 - **Isolated Node `Buffer` snapshots in `createPcmAudioPublisher`.** Uses `new Uint8Array(audio)` instead of `audio.slice()` so mutating a caller-supplied Node `Buffer` immediately after `publish()` cannot corrupt queued frames or carried remainder bytes.
+- **Implemented `resetAudioOutput()` on the LiveKit room worker transport.** `createRoomTransport` now bumps an output generation counter, resets its PCM publisher, and clears the native `AudioSource` queue on barge-in or turn failure so stale frames stop immediately, including while `publishTrack` is still pending.
 
 ## 0.3.2 — 2026-12-11
 
