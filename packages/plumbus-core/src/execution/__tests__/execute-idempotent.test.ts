@@ -2401,6 +2401,57 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     const arrTagRes = await arrTagPromise;
     expect(arrTagRes.success === false && arrTagRes.error.code).toBe('idempotency_conflict');
 
+    // R13: frozen Array subclass with custom `map()` and plain object with `toJSON()`
+    // alongside a >16 KiB binary view cannot replay a mutated v1 record.
+    let mapLimit = 1;
+    class CustomMapArray extends Array<number> {
+      override map<U>(fn: (value: number, index: number, array: number[]) => U): U[] {
+        return Array.from(this).slice(0, mapLimit).map(fn);
+      }
+    }
+    const frozenSubArr = Object.freeze(new CustomMapArray(10, 20));
+    mapLimit = 2;
+    await seedRecord(
+      'r13-custom-array-map-16k',
+      legacyIdempotencyPayloadHash({ arr: frozenSubArr, blob: largeSibling }),
+      { tag: 'wrong-array-map' },
+    );
+    mapLimit = 1;
+    const arrayMapPromise = executeIdempotent(
+      getterLegacyCap,
+      ctx,
+      { arr: frozenSubArr, blob: largeSibling },
+      { key: 'r13-custom-array-map-16k', store: r10Store },
+    );
+    mapLimit = 2;
+    const arrayMapRes = await arrayMapPromise;
+    expect(arrayMapRes.success === false && arrayMapRes.error.code).toBe('idempotency_conflict');
+
+    let plainState = 'a';
+    const plainWithToJson = {
+      toJSON() {
+        return { state: plainState };
+      },
+    };
+    plainState = 'b';
+    await seedRecord(
+      'r13-plain-tojson-16k',
+      legacyIdempotencyPayloadHash({ obj: plainWithToJson, blob: largeSibling }),
+      { tag: 'wrong-plain-tojson' },
+    );
+    plainState = 'a';
+    const plainToJsonPromise = executeIdempotent(
+      getterLegacyCap,
+      ctx,
+      { obj: plainWithToJson, blob: largeSibling },
+      { key: 'r13-plain-tojson-16k', store: r10Store },
+    );
+    plainState = 'b';
+    const plainToJsonRes = await plainToJsonPromise;
+    expect(plainToJsonRes.success === false && plainToJsonRes.error.code).toBe(
+      'idempotency_conflict',
+    );
+
     // 11c: Cumulative >16 KiB views, TypedArray subclass (+ clean sibling), and Buffer with own
     //      `parent` (+ clean sibling) skip eager v1 / full own-property enumeration on fresh v2 calls.
     class CustomUint8 extends Uint8Array {}

@@ -587,6 +587,31 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
     }
 
     const isArray = Array.isArray(obj);
+    if (isArray) {
+      // `canonicalizeV1` invokes `value.map(...)`; custom array subclasses or overridden
+      // `map` methods can read mutable external state during deferred v1 hashing.
+      if (proto !== Array.prototype) {
+        uncapturedAlternateState = true;
+      } else {
+        const mapProp = getDataMethod(obj, 'map', Array.prototype);
+        if (!mapProp.ok || mapProp.fn !== Array.prototype.map) {
+          uncapturedAlternateState = true;
+        }
+      }
+    }
+    if (!uncapturedAlternateState) {
+      // Plain objects and arrays are not converted via `toJSON()` by v2, whereas v1
+      // (`JSON.stringify`) calls own/inherited `toJSON()`. Flag any `toJSON` descriptor
+      // along the prototype chain (without invoking getters) as uncaptured alternate state.
+      let cur: object | null = obj;
+      while (cur !== null) {
+        if (Object.getOwnPropertyDescriptor(cur, 'toJSON') !== undefined) {
+          uncapturedAlternateState = true;
+          break;
+        }
+        cur = Object.getPrototypeOf(cur);
+      }
+    }
     // Use an unfrozen shadow target so wrapping frozen/non-configurable objects
     // (such as Zod `.readonly()` outputs or `Object.freeze()` graphs) never trips
     // JavaScript Proxy invariants when returning wrapped child views.
