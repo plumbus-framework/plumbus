@@ -431,4 +431,13 @@ describe('generateHooksModule', () => {
     expect(code).toContain('import { toast } from "my-toast-lib"');
     expect(code).not.toContain('sonner');
   });
+
+  it('emits shared useStableInputKey once when query hooks exist and omits it for mutation-only modules', () => {
+    const withQueries = generateHooksModule([makeCap(), makeCap({ name: 'listInvoices' })]);
+    expect(withQueries.match(/function useStableInputKey\(/g)).toHaveLength(1);
+    expect(withQueries).toContain('const inputKey = useStableInputKey(input);');
+
+    const mutationsOnly = generateHooksModule([makeActionCap()]);
+    expect(mutationsOnly).not.toContain('useStableInputKey');
+  });
 });

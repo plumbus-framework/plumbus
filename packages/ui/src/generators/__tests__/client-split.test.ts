@@ -226,3 +226,326 @@ describe('shared GETs at runtime', () => {
     expect(calls.filter((c) => c === 'GET /api/billing/get-invoice?id=4')).toHaveLength(2);
   });
 });
+
+describe('queryCacheTtlMs', () => {
+  it('is disabled by default and for non-positive/non-finite values', () => {
+    for (const cfg of [
+      {},
+      { queryCacheTtlMs: 0 },
+      { queryCacheTtlMs: -50 },
+      { queryCacheTtlMs: Number.NaN },
+    ]) {
+      const code = generateClientModule(capabilities, flows, cfg);
+      expect(code).not.toContain('queryCache');
+      expect(code).not.toContain('sharedQuery');
+    }
+    const dedupeOnly = generateClientModule(capabilities, flows, { dedupeQueries: true });
+    expect(dedupeOnly).toContain('sharedQuery');
+    expect(dedupeOnly).not.toContain('QUERY_CACHE_TTL_MS');
+  });
+
+  it('type-checks split client and hooks with queryCacheTtlMs and strict noUncheckedIndexedAccess', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'plumbus-ttl-'));
+    try {
+      const all = [
+        ...generateSplitClientFiles(capabilities, flows, { queryCacheTtlMs: 2000 }),
+        ...generateSplitHooksFiles(capabilities, { queryCacheTtlMs: 2000 }),
+        {
+          path: 'lib/auth.ts',
+          content: 'export function getAuthHeaders(): Record<string, string> { return {}; }\n',
+        },
+        { path: 'stubs/sonner.ts', content: 'export const toast = { error(_m: string) {} };\n' },
+      ];
+      for (const f of all) {
+        mkdirSync(path.dirname(path.join(dir, f.path)), { recursive: true });
+        writeFileSync(path.join(dir, f.path), f.content);
+      }
+      const program = ts.createProgram(
+        all.filter((f) => f.path.endsWith('.ts')).map((f) => path.join(dir, f.path)),
+        {
+          strict: true,
+          noUncheckedIndexedAccess: true,
+          noEmit: true,
+          target: ts.ScriptTarget.ES2022,
+          module: ts.ModuleKind.ESNext,
+          moduleResolution: ts.ModuleResolutionKind.Bundler,
+          lib: ['lib.es2022.d.ts', 'lib.dom.d.ts'],
+          baseUrl: dir,
+          paths: { sonner: ['stubs/sonner.ts'] },
+          typeRoots: [path.resolve('node_modules/@types')],
+          types: ['react'],
+          skipLibCheck: true,
+        },
+      );
+      const diagnostics = ts
+        .getPreEmitDiagnostics(program)
+        .map((d) => ts.flattenDiagnosticMessageText(d.messageText, '\n'));
+      expect(diagnostics).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  function loadTtlClient(
+    ttlMs: number,
+    fetchImpl: (url: string, init: { method: string }) => Promise<Response>,
+  ) {
+    const code = generateClientModule(capabilities, flows, { queryCacheTtlMs: ttlMs });
+    const js = ts.transpileModule(code, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+    const exports: Record<string, any> = {};
+    const require = (id: string) => (id === './auth' ? { getAuthHeaders: () => ({}) } : {});
+    new Function('exports', 'require', 'fetch', js)(exports, require, fetchImpl);
+    return exports;
+  }
+
+  it('collapses staggered waves to 1 HTTP call and clones cached payloads for mutation safety', async () => {
+    let calls = 0;
+    const client = loadTtlClient(2000, async () => {
+      calls++;
+      await new Promise((r) => setTimeout(r, 5));
+      return new Response(JSON.stringify({ ok: true, nested: { list: [1, 2] } }), { status: 200 });
+    });
+
+    // 4 staggered waves x 5 concurrent callers = 20 logical calls -> 1 HTTP request
+    const results: Array<{ ok: boolean; nested: { list: number[] } }> = [];
+    for (let wave = 0; wave < 4; wave++) {
+      const batch = await Promise.all(
+        Array.from({ length: 5 }, () => client.getInvoice({ id: 'inv_1' })),
+      );
+      results.push(...batch);
+    }
+    expect(calls).toBe(1);
+
+    // Mutating the first returned payload must NOT corrupt cached reads
+    results[0]?.nested.list.push(999);
+    const freshRead = await client.getInvoice({ id: 'inv_1' });
+    expect(calls).toBe(1);
+    expect(freshRead.nested.list).toEqual([1, 2]);
+    freshRead.nested.list.push(888);
+    const nextRead = await client.getInvoice({ id: 'inv_1' });
+    expect(nextRead.nested.list).toEqual([1, 2]);
+  });
+
+  it('never caches rejected or HTTP error GET responses', async () => {
+    let calls = 0;
+    const client = loadTtlClient(2000, async () => {
+      calls++;
+      if (calls === 1) throw new Error('network dropped');
+      if (calls === 2) return new Response(JSON.stringify({ message: 'boom' }), { status: 500 });
+      return new Response(JSON.stringify({ ok: true, attempt: calls }), { status: 200 });
+    });
+
+    await expect(client.getInvoice({ id: 'err_1' })).rejects.toThrow('network dropped');
+    await expect(client.getInvoice({ id: 'err_1' })).rejects.toThrow('boom');
+    const ok = await client.getInvoice({ id: 'err_1' });
+    expect(ok).toEqual({ ok: true, attempt: 3 });
+    expect(calls).toBe(3);
+
+    // Subsequent call now hits the cache from the successful 3rd attempt
+    const cached = await client.getInvoice({ id: 'err_1' });
+    expect(cached).toEqual({ ok: true, attempt: 3 });
+    expect(calls).toBe(3);
+  });
+
+  it('refetches cleanly after TTL expiration', async () => {
+    let calls = 0;
+    const client = loadTtlClient(30, async () => {
+      calls++;
+      return new Response(JSON.stringify({ ok: true, version: calls }), { status: 200 });
+    });
+
+    const first = await client.getInvoice({ id: 'ttl_1' });
+    const hit = await client.getInvoice({ id: 'ttl_1' });
+    expect(first).toEqual({ ok: true, version: 1 });
+    expect(hit).toEqual({ ok: true, version: 1 });
+    expect(calls).toBe(1);
+
+    await new Promise((r) => setTimeout(r, 45));
+    const refreshed = await client.getInvoice({ id: 'ttl_1' });
+    expect(refreshed).toEqual({ ok: true, version: 2 });
+    expect(calls).toBe(2);
+  });
+
+  it('invalidates cached queries on POST/flow and prevents stale in-flight GET from poisoning cache', async () => {
+    let getCalls = 0;
+    let releaseFirstGet!: () => void;
+    const firstGetGate = new Promise<void>((r) => {
+      releaseFirstGet = r;
+    });
+
+    const client = loadTtlClient(2000, async (_url, init) => {
+      if (init.method === 'POST') {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      getCalls++;
+      const seq = getCalls;
+      if (seq === 2) await firstGetGate;
+      return new Response(JSON.stringify({ ok: true, seq }), { status: 200 });
+    });
+
+    // 1) Cached GET is immediately invalidated by POST mutation
+    expect(await client.getInvoice({ id: 'inv_m' })).toEqual({ ok: true, seq: 1 });
+    expect(await client.getInvoice({ id: 'inv_m' })).toEqual({ ok: true, seq: 1 });
+    expect(getCalls).toBe(1);
+
+    await client.approveRefund({ id: 'inv_m' });
+
+    // 2) Stale in-flight GET started BEFORE another POST must NOT populate cache after POST
+    const staleInFlight = client.getInvoice({ id: 'inv_m' });
+    await Promise.resolve();
+    await client.startRefundReview({ id: 'inv_m' });
+    releaseFirstGet();
+    expect(await staleInFlight).toEqual({ ok: true, seq: 2 });
+
+    // Next GET must go to server (seq: 3) rather than reading stale seq: 2 from cache!
+    expect(await client.getInvoice({ id: 'inv_m' })).toEqual({ ok: true, seq: 3 });
+    expect(getCalls).toBe(3);
+  });
+
+  it('evicts oldest entries cleanly past the 256-entry cache bound', async () => {
+    let calls = 0;
+    const client = loadTtlClient(60_000, async (url) => {
+      calls++;
+      return new Response(JSON.stringify({ ok: true, url }), { status: 200 });
+    });
+
+    // Populate 260 unique keys (exceeds 256 bound by 4)
+    for (let i = 0; i < 260; i++) {
+      await client.getInvoice({ id: `k_${i}` });
+    }
+    expect(calls).toBe(260);
+
+    // Keys 4..259 (256 newest) MUST still be cached (0 new HTTP calls)
+    for (let i = 4; i < 260; i++) {
+      await client.getInvoice({ id: `k_${i}` });
+    }
+    expect(calls).toBe(260);
+
+    // Keys 0..3 (oldest 4) MUST have been evicted (4 new HTTP calls)
+    for (let i = 0; i < 4; i++) {
+      await client.getInvoice({ id: `k_${i}` });
+    }
+    expect(calls).toBe(264);
+  });
+});
+
+describe('useStableInputKey edge cases', () => {
+  function loadStableInputKey() {
+    const files = generateSplitHooksFiles([getInvoice]);
+    const runtime = files.find((f) => f.path === 'hooks/generated/_runtime.ts')?.content ?? '';
+    const js = ts.transpileModule(runtime, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+
+    let slot: { current: unknown } | null = null;
+    const reactMock = {
+      useRef(init: unknown) {
+        if (slot === null) slot = { current: init };
+        return slot;
+      },
+    };
+    const exports: Record<string, any> = {};
+    new Function('exports', 'require', js)(exports, (id: string) =>
+      id === 'react' ? reactMock : {},
+    );
+    return exports.useStableInputKey as (input: unknown) => string | undefined;
+  }
+
+  it('skips JSON.stringify on stable refs and shallow-equal values, and handles all edge cases', () => {
+    const computeKey = loadStableInputKey();
+    let stringifyCalls = 0;
+    const origStringify = JSON.stringify;
+    JSON.stringify = ((...args: Parameters<typeof JSON.stringify>) => {
+      stringifyCalls++;
+      return origStringify(...args);
+    }) as typeof JSON.stringify;
+
+    try {
+      // 1) undefined & null
+      expect(computeKey(undefined)).toBeUndefined();
+      expect(stringifyCalls).toBe(1);
+      expect(computeKey(undefined)).toBeUndefined();
+      expect(stringifyCalls).toBe(1); // fast-path cache hit!
+
+      expect(computeKey(null)).toBe('null');
+      expect(stringifyCalls).toBe(2);
+      expect(computeKey(null)).toBe('null');
+      expect(stringifyCalls).toBe(2);
+
+      // 2) Primitives (string, number, boolean, NaN)
+      expect(computeKey('abc')).toBe('"abc"');
+      expect(computeKey('abc')).toBe('"abc"');
+      expect(stringifyCalls).toBe(3);
+
+      expect(computeKey(42)).toBe('42');
+      expect(computeKey(42)).toBe('42');
+      expect(stringifyCalls).toBe(4);
+
+      expect(computeKey(Number.NaN)).toBe('null');
+      expect(computeKey(Number.NaN)).toBe('null');
+      expect(stringifyCalls).toBe(5);
+
+      expect(computeKey(true)).toBe('true');
+      expect(computeKey(false)).toBe('false');
+      expect(stringifyCalls).toBe(7);
+
+      // 3) Arrays (shallow-equal, length change, element change)
+      expect(computeKey([1, 'a', true])).toBe('[1,"a",true]');
+      expect(stringifyCalls).toBe(8);
+      expect(computeKey([1, 'a', true])).toBe('[1,"a",true]');
+      expect(stringifyCalls).toBe(8); // shallow array hit!
+      expect(computeKey([1, 'a'])).toBe('[1,"a"]');
+      expect(stringifyCalls).toBe(9);
+      expect(computeKey([1, 'b'])).toBe('[1,"b"]');
+      expect(stringifyCalls).toBe(10);
+
+      // 4) Nested objects (same nested ref vs new nested literal vs changed nested value)
+      const sharedNested = { x: 1, y: 2 };
+      expect(computeKey({ id: '1', nested: sharedNested })).toBe(
+        '{"id":"1","nested":{"x":1,"y":2}}',
+      );
+      expect(stringifyCalls).toBe(11);
+      expect(computeKey({ id: '1', nested: sharedNested })).toBe(
+        '{"id":"1","nested":{"x":1,"y":2}}',
+      );
+      expect(stringifyCalls).toBe(11); // shallow-equal object hit!
+
+      // New nested object with same values -> falls back to stringify, key remains identical
+      expect(computeKey({ id: '1', nested: { x: 1, y: 2 } })).toBe(
+        '{"id":"1","nested":{"x":1,"y":2}}',
+      );
+      expect(stringifyCalls).toBe(12);
+      // Changed nested object -> key updates
+      expect(computeKey({ id: '1', nested: { x: 1, y: 3 } })).toBe(
+        '{"id":"1","nested":{"x":1,"y":3}}',
+      );
+      expect(stringifyCalls).toBe(13);
+
+      // 5) Key count changes & undefined properties
+      expect(computeKey({ a: 1 })).toBe('{"a":1}');
+      expect(computeKey({ a: 1, b: 2 })).toBe('{"a":1,"b":2}');
+      expect(computeKey({ a: 1 })).toBe('{"a":1}');
+      expect(computeKey({ a: undefined })).toBe('{}');
+      expect(computeKey({ b: undefined })).toBe('{}');
+
+      // 6) Null-prototype objects
+      const nullProtoA = Object.assign(Object.create(null), { id: 'np' });
+      const nullProtoB = Object.assign(Object.create(null), { id: 'np' });
+      const beforeNullProto = stringifyCalls;
+      expect(computeKey(nullProtoA)).toBe('{"id":"np"}');
+      expect(stringifyCalls).toBe(beforeNullProto + 1);
+      expect(computeKey(nullProtoB)).toBe('{"id":"np"}');
+      expect(stringifyCalls).toBe(beforeNullProto + 1); // shallow-equal null-proto hit!
+
+      // 7) Non-plain objects (Date) must NOT be falsely treated as shallow-equal
+      const d1 = new Date('2026-01-01T00:00:00.000Z');
+      const d2 = new Date('2026-12-31T00:00:00.000Z');
+      expect(computeKey(d1)).toBe('"2026-01-01T00:00:00.000Z"');
+      expect(computeKey(d2)).toBe('"2026-12-31T00:00:00.000Z"');
+    } finally {
+      JSON.stringify = origStringify;
+    }
+  });
+});

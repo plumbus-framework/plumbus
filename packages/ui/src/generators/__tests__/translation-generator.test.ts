@@ -337,3 +337,444 @@ describe('serverMessages', () => {
     expect(plain).not.toContain('initialMessages');
   });
 });
+
+describe('splitLocaleBundles lazy provider', () => {
+  const multiLocaleDefs: TranslationDefinition[] = [
+    {
+      name: 'common',
+      defaultLocale: 'en',
+      locales: ['en', 'fr', 'de', 'he'],
+      messages: {
+        en: { 'nav.home': 'Home' },
+        fr: { 'nav.home': 'Accueil' },
+        de: { 'nav.home': 'Startseite' },
+        he: { 'nav.home': 'בית' },
+      },
+    },
+  ];
+
+  const files = generateTranslationModule(multiLocaleDefs, { splitLocaleBundles: true });
+  const provider = files.find((f) => f.path === 'i18n/provider.tsx')?.content ?? '';
+
+  it('statically imports only defaultLocale and dynamically imports non-default locales', () => {
+    expect(provider).toContain('import { localeMessages as defaultMessages } from "./locales/en"');
+    expect(provider).not.toMatch(/from "\.\/messages"/);
+    expect(provider).not.toMatch(/^import .* from "\.\/locales\/fr"/m);
+    expect(provider).not.toMatch(/^import .* from "\.\/locales\/de"/m);
+    expect(provider).not.toMatch(/^import .* from "\.\/locales\/he"/m);
+    expect(provider).toContain('"en": () => Promise.resolve(defaultMessages)');
+    expect(provider).toContain(
+      '"fr": () => import("./locales/fr").then((m) => m.localeMessages as unknown as LocaleCatalog)',
+    );
+    expect(provider).toContain(
+      '"de": () => import("./locales/de").then((m) => m.localeMessages as unknown as LocaleCatalog)',
+    );
+    // Synchronous first paint using defaultMessages (no null flash).
+    expect(provider).not.toContain('return null;');
+    // Server messages.ts aggregator remains intact for request.ts and keys.ts.
+    const aggregator = files.find((f) => f.path === 'i18n/messages.ts')?.content ?? '';
+    expect(aggregator).toContain('from "./locales/en"');
+    expect(aggregator).toContain('from "./locales/fr"');
+    expect(aggregator).toContain('from "./locales/de"');
+    expect(aggregator).toContain('from "./locales/he"');
+  });
+
+  it('type-checks generated splitLocaleBundles files under strict TypeScript', async () => {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const ts = (await import('typescript')).default;
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'plumbus-i18n-split-'));
+    try {
+      const stubs = [
+        {
+          path: 'stubs/next-intl.ts',
+          content: [
+            'import type { ReactNode } from "react";',
+            'export type ICUArgs<T extends string, _C> = Record<string, never>;',
+            'export function NextIntlClientProvider(_props: { locale: string; messages: unknown; timeZone: string; onError: unknown; getMessageFallback: unknown; children: ReactNode }): ReactNode { return null; }',
+            'export function getMissingMessageFallback(): string { return ""; }',
+            'export function onTranslationError(): void {}',
+            'export function useCatalogTranslations(_ns: string): any { return () => ""; }',
+            'export function useFormatter(): any { return {}; }',
+          ].join('\n'),
+        },
+        {
+          path: 'stubs/next-intl-server.ts',
+          content:
+            'export function getRequestConfig<R>(fn: (params: { requestLocale: Promise<string | undefined> }) => Promise<R>) { return fn; }\n',
+        },
+        {
+          path: 'stubs/next-intl-pkg.d.ts',
+          content: 'declare module "next-intl" { export interface AppConfig {} }\n',
+        },
+        {
+          path: 'stubs/zod.ts',
+          content:
+            'export const z = { enum<T extends readonly [string, ...string[]]>(v: T) { return v; } };\n',
+        },
+      ];
+      const all = [...files, ...stubs];
+      for (const f of all) {
+        fs.mkdirSync(path.dirname(path.join(dir, f.path)), { recursive: true });
+        fs.writeFileSync(path.join(dir, f.path), f.content);
+      }
+      const program = ts.createProgram(
+        all
+          .filter((f) => f.path.endsWith('.ts') || f.path.endsWith('.tsx'))
+          .map((f) => path.join(dir, f.path)),
+        {
+          strict: true,
+          noUncheckedIndexedAccess: true,
+          noEmit: true,
+          jsx: ts.JsxEmit.ReactJSX,
+          target: ts.ScriptTarget.ES2022,
+          module: ts.ModuleKind.ESNext,
+          moduleResolution: ts.ModuleResolutionKind.Bundler,
+          lib: ['lib.es2022.d.ts', 'lib.dom.d.ts'],
+          baseUrl: dir,
+          paths: {
+            '@plumbus/ui/next-intl': ['stubs/next-intl.ts'],
+            '@plumbus/ui/next-intl-server': ['stubs/next-intl-server.ts'],
+            '@plumbus/core/zod': ['stubs/zod.ts'],
+            'next-intl': ['stubs/next-intl-pkg.d.ts'],
+          },
+          typeRoots: [path.resolve('node_modules/@types')],
+          types: ['react'],
+          skipLibCheck: true,
+        },
+      );
+      const diagnostics = ts
+        .getPreEmitDiagnostics(program)
+        .map((d) => ts.flattenDiagnosticMessageText(d.messageText, '\n'));
+      expect(diagnostics).toEqual([]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // Helper that executes the generated splitLocaleBundles TranslationProvider with
+  // controllable async locale chunk loaders to verify race guards & error recovery.
+  async function mountGeneratedSplitProvider(opts: {
+    loaders: Record<string, () => Promise<{ localeMessages: unknown }>>;
+    initialLocale?: string;
+    storedLocale?: string | null;
+  }) {
+    const ts = (await import('typescript')).default;
+    // Transpile provider.tsx and intercept dynamic `import("./locales/...")` with `__loadLocale`.
+    const rewritten = provider.replace(/import\("\.\/locales\/([^"]+)"\)/g, '__loadLocale("$1")');
+    const js = ts.transpileModule(rewritten, {
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        target: ts.ScriptTarget.ES2022,
+        jsx: ts.JsxEmit.React,
+      },
+    }).outputText;
+
+    const defaultCatalog = { common: { nav: { home: 'Home' } } };
+    const docEl = { lang: '', dir: '' };
+    const storage = new Map<string, string>();
+    if (opts.storedLocale !== undefined && opts.storedLocale !== null) {
+      storage.set('plumbus-ui-locale', opts.storedLocale);
+    }
+
+    const states: unknown[] = [];
+    const refs: Array<{ current: unknown }> = [];
+    const memos: Array<{ deps: unknown[]; value: unknown }> = [];
+    const effects: Array<{ deps?: unknown[]; cleanup?: (() => void) | undefined }> = [];
+    let pendingEffects: Array<() => void> = [];
+    let stateIdx = 0;
+    let refIdx = 0;
+    let memoIdx = 0;
+    let effectIdx = 0;
+    let lastContextValue: { locale: string; setLocale: (l: string) => void } | null = null;
+    let lastIntlProps: { locale: string; messages: unknown } | null = null;
+
+    const depsChanged = (prev: unknown[] | undefined, next: unknown[] | undefined) => {
+      if (!prev || !next || prev.length !== next.length) return true;
+      return prev.some((v, i) => !Object.is(v, next[i]));
+    };
+
+    const LocaleContextSymbol = Symbol('LocaleContext');
+    const NextIntlSymbol = Symbol('NextIntlClientProvider');
+
+    const React = {
+      createElement(type: unknown, props: Record<string, unknown> | null, ...children: unknown[]) {
+        if (type === LocaleContextSymbol && props) {
+          lastContextValue = props.value as { locale: string; setLocale: (l: string) => void };
+        }
+        if (type === NextIntlSymbol && props) {
+          lastIntlProps = { locale: props.locale as string, messages: props.messages };
+        }
+        return { type, props, children };
+      },
+      createContext(defaultValue: unknown) {
+        return { Provider: LocaleContextSymbol, _default: defaultValue };
+      },
+      useContext() {
+        return lastContextValue;
+      },
+      useState<T>(init: T): [T, (v: T) => void] {
+        const idx = stateIdx++;
+        if (idx >= states.length) states.push(init);
+        const setter = (next: T) => {
+          states[idx] = next;
+        };
+        return [states[idx] as T, setter];
+      },
+      useRef<T>(init: T) {
+        const idx = refIdx++;
+        if (idx >= refs.length) refs.push({ current: init });
+        return refs[idx] as { current: T };
+      },
+      useCallback<T>(fn: T, deps: unknown[]) {
+        const idx = memoIdx++;
+        const prev = memos[idx];
+        if (!prev || depsChanged(prev.deps, deps)) {
+          memos[idx] = { deps, value: fn };
+        }
+        return memos[idx]?.value as T;
+      },
+      useMemo<T>(factory: () => T, deps: unknown[]) {
+        const idx = memoIdx++;
+        const prev = memos[idx];
+        if (!prev || depsChanged(prev.deps, deps)) {
+          memos[idx] = { deps, value: factory() };
+        }
+        return memos[idx]?.value as T;
+      },
+      useEffect(fn: () => (() => void) | undefined, deps?: unknown[]) {
+        const idx = effectIdx++;
+        const prev = effects[idx];
+        if (!prev || depsChanged(prev.deps, deps)) {
+          pendingEffects.push(() => {
+            if (prev?.cleanup) prev.cleanup();
+            const cleanup = fn();
+            effects[idx] = { deps, cleanup };
+          });
+        }
+      },
+    };
+
+    const customRequire = (id: string) => {
+      if (id === 'react') return React;
+      if (id === '@plumbus/ui/next-intl') {
+        return {
+          NextIntlClientProvider: NextIntlSymbol,
+          getMissingMessageFallback: () => '',
+          onTranslationError: () => {},
+        };
+      }
+      if (id === './locales/en') return { localeMessages: defaultCatalog };
+      if (id === './config') {
+        const allowed = new Set(['en', 'fr', 'de', 'he']);
+        return {
+          defaultLocale: 'en',
+          isLocale: (v: string) => allowed.has(v),
+          localeDir: (l: string) => (l === 'he' ? 'rtl' : 'ltr'),
+        };
+      }
+      throw new Error(`Unexpected require: ${id}`);
+    };
+
+    const exports: Record<string, any> = {};
+    const fakeDocument = { documentElement: docEl, cookie: '' };
+    const fakeLocalStorage = {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => void storage.set(k, v),
+    };
+    const fakeLocation = { protocol: 'https:' };
+
+    new Function(
+      'exports',
+      'require',
+      'React',
+      '__loadLocale',
+      'document',
+      'localStorage',
+      'location',
+      js,
+    )(
+      exports,
+      customRequire,
+      React,
+      (loc: string) => {
+        const loader = opts.loaders[loc];
+        if (!loader) return Promise.reject(new Error(`No loader for ${loc}`));
+        return loader();
+      },
+      fakeDocument,
+      fakeLocalStorage,
+      fakeLocation,
+    );
+
+    const render = () => {
+      stateIdx = 0;
+      refIdx = 0;
+      memoIdx = 0;
+      effectIdx = 0;
+      pendingEffects = [];
+      const tree = exports.TranslationProvider({
+        children: 'child',
+        initialLocale: opts.initialLocale,
+      });
+      const toRun = pendingEffects;
+      pendingEffects = [];
+      for (const run of toRun) run();
+      return tree;
+    };
+
+    const flush = async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await new Promise((r) => setTimeout(r, 0));
+      render();
+    };
+
+    const unmount = () => {
+      for (const e of effects) {
+        if (e.cleanup) e.cleanup();
+      }
+    };
+
+    const firstTree = render();
+    return {
+      firstTree,
+      defaultCatalog,
+      render,
+      flush,
+      unmount,
+      getContext: () => {
+        if (!lastContextValue) throw new Error('LocaleContext not rendered');
+        return lastContextValue;
+      },
+      getIntl: () => {
+        if (!lastIntlProps) throw new Error('NextIntlClientProvider not rendered');
+        return lastIntlProps;
+      },
+      docEl,
+    };
+  }
+
+  function deferred<T>() {
+    let resolve!: (v: T) => void;
+    let reject!: (e: Error) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  it('paints defaultLocale synchronously on mount with zero null flash', async () => {
+    const app = await mountGeneratedSplitProvider({ loaders: {} });
+    expect(app.firstTree).not.toBeNull();
+    expect(app.getIntl().locale).toBe('en');
+    expect(app.getIntl().messages).toEqual(app.defaultCatalog);
+    expect(app.docEl).toEqual({ lang: 'en', dir: 'ltr' });
+  });
+
+  it('guards against out-of-order rapid locale switching (en -> fr -> de where fr resolves last)', async () => {
+    const frDef = deferred<{ localeMessages: unknown }>();
+    const deDef = deferred<{ localeMessages: unknown }>();
+    const frCatalog = { common: { nav: { home: 'Accueil' } } };
+    const deCatalog = { common: { nav: { home: 'Startseite' } } };
+
+    const app = await mountGeneratedSplitProvider({
+      loaders: {
+        fr: () => frDef.promise,
+        de: () => deDef.promise,
+      },
+    });
+
+    // Rapid switch: en -> fr -> de
+    app.getContext().setLocale('fr');
+    app.render();
+    expect(app.getContext().locale).toBe('fr');
+
+    app.getContext().setLocale('de');
+    app.render();
+    expect(app.getContext().locale).toBe('de');
+
+    // `de` resolves first
+    deDef.resolve({ localeMessages: deCatalog });
+    await app.flush();
+    expect(app.getContext().locale).toBe('de');
+    expect(app.getIntl().locale).toBe('de');
+    expect(app.getIntl().messages).toEqual(deCatalog);
+    expect(app.docEl.lang).toBe('de');
+
+    // Stale `fr` resolves AFTER `de` — MUST NOT overwrite `de`!
+    frDef.resolve({ localeMessages: frCatalog });
+    await app.flush();
+    expect(app.getContext().locale).toBe('de');
+    expect(app.getIntl().locale).toBe('de');
+    expect(app.getIntl().messages).toEqual(deCatalog);
+    expect(app.docEl.lang).toBe('de');
+  });
+
+  it('falls back cleanly to defaultLocale on failed chunk import and retries on next switch', async () => {
+    let frAttempts = 0;
+    const frCatalog = { common: { nav: { home: 'Accueil' } } };
+    const deCatalog = { common: { nav: { home: 'Startseite' } } };
+
+    const app = await mountGeneratedSplitProvider({
+      loaders: {
+        de: () => Promise.resolve({ localeMessages: deCatalog }),
+        fr: () => {
+          frAttempts++;
+          if (frAttempts === 1) return Promise.reject(new Error('ChunkLoadError: network drop'));
+          return Promise.resolve({ localeMessages: frCatalog });
+        },
+      },
+    });
+
+    // Switch to `de` cleanly first
+    app.getContext().setLocale('de');
+    await app.flush();
+    expect(app.getIntl().locale).toBe('de');
+
+    // Switch to `fr` while offline — chunk fails -> graceful fallback to defaultLocale (`en`)
+    app.getContext().setLocale('fr');
+    await app.flush();
+    expect(frAttempts).toBe(1);
+    expect(app.getContext().locale).toBe('en');
+    expect(app.getIntl().locale).toBe('en');
+    expect(app.getIntl().messages).toEqual(app.defaultCatalog);
+    expect(app.docEl.lang).toBe('en');
+
+    // Retry switch to `fr` after network recovers — succeeds cleanly!
+    app.getContext().setLocale('fr');
+    await app.flush();
+    expect(frAttempts).toBe(2);
+    expect(app.getContext().locale).toBe('fr');
+    expect(app.getIntl().locale).toBe('fr');
+    expect(app.getIntl().messages).toEqual(frCatalog);
+    expect(app.docEl.lang).toBe('fr');
+  });
+
+  it('ignores stale chunk rejection when a newer locale switch has already succeeded', async () => {
+    const frDef = deferred<{ localeMessages: unknown }>();
+    const deCatalog = { common: { nav: { home: 'Startseite' } } };
+
+    const app = await mountGeneratedSplitProvider({
+      loaders: {
+        fr: () => frDef.promise,
+        de: () => Promise.resolve({ localeMessages: deCatalog }),
+      },
+    });
+
+    app.getContext().setLocale('fr');
+    app.getContext().setLocale('de');
+    await app.flush();
+    expect(app.getIntl().locale).toBe('de');
+
+    // Stale `fr` rejects after `de` succeeded — must NOT fall back to `en`!
+    frDef.reject(new Error('stale chunk failed'));
+    await app.flush();
+    expect(app.getContext().locale).toBe('de');
+    expect(app.getIntl().locale).toBe('de');
+    expect(app.getIntl().messages).toEqual(deCatalog);
+  });
+});
