@@ -477,13 +477,14 @@ function cloneJsonSchemaInternal(
     }
   }
   // Match ECMA-262 SerializeJSONProperty for boxed primitives and their subclasses (including cross-realm).
-  if (value instanceof String || nodeTypes.isStringObject(value)) {
+  // Use intrinsic `nodeTypes` checks alone so Proxies wrapping boxed primitives are not falsely matched.
+  if (nodeTypes.isStringObject(value)) {
     return String(value);
   }
-  if (value instanceof Number || nodeTypes.isNumberObject(value)) {
+  if (nodeTypes.isNumberObject(value)) {
     return Number(value);
   }
-  if (value instanceof Boolean || nodeTypes.isBooleanObject(value)) {
+  if (nodeTypes.isBooleanObject(value)) {
     return Boolean.prototype.valueOf.call(value);
   }
   ancestors.add(value);

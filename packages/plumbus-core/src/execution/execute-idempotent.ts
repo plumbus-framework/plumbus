@@ -381,7 +381,10 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
   const ownKeysCache = new WeakMap<object, (string | symbol)[]>();
   const toJsonCache = new WeakMap<
     object,
-    Map<string | symbol, { ok: true; value: unknown } | { ok: false; error: unknown }>
+    Map<
+      string | symbol,
+      { ok: true; value: unknown; bytes: number } | { ok: false; error: unknown }
+    >
   >();
   // True whenever the graph contains any leaf/container whose alternate-version hash reads
   // mutable state not already snapshotted by the primary hash (uncloned binary/Date/URL/
@@ -587,6 +590,8 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
       const sameIteratorMethod = iterProp.ok && entriesProp.ok && iterProp.fn === entriesProp.fn;
       let cachedIter: unknown[] | undefined;
       let cachedEntries: unknown[] | undefined;
+      let iterBytes = 0;
+      let entriesBytes = 0;
       const mapProxy = new Proxy(new Map<unknown, unknown>(), {
         getPrototypeOf() {
           return Reflect.getPrototypeOf(obj);
@@ -596,14 +601,19 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
             return function* () {
               if (!cachedIter) {
                 cachedIter = [];
+                const bytesBefore = binaryBytes;
                 for (const entry of obj as Map<unknown, unknown>) {
                   cachedIter.push(
                     Array.isArray(entry) ? [wrap(entry[0]), wrap(entry[1])] : wrap(entry),
                   );
                 }
+                iterBytes = binaryBytes - bytesBefore;
                 if (sameIteratorMethod) {
                   cachedEntries = cachedIter;
+                  entriesBytes = iterBytes;
                 }
+              } else if (iterBytes > 0) {
+                recordBinaryBytes(iterBytes);
               }
               yield* cachedIter;
             };
@@ -612,14 +622,19 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
             return function* () {
               if (!cachedEntries) {
                 cachedEntries = [];
+                const bytesBefore = binaryBytes;
                 for (const entry of (obj as Map<unknown, unknown>).entries()) {
                   cachedEntries.push(
                     Array.isArray(entry) ? [wrap(entry[0]), wrap(entry[1])] : wrap(entry),
                   );
                 }
+                entriesBytes = binaryBytes - bytesBefore;
                 if (sameIteratorMethod && !cachedIter) {
                   cachedIter = cachedEntries;
+                  iterBytes = entriesBytes;
                 }
+              } else if (entriesBytes > 0) {
+                recordBinaryBytes(entriesBytes);
               }
               yield* cachedEntries;
             };
@@ -653,6 +668,7 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
       }
       uncapturedAlternateState = true;
       let cachedIter: unknown[] | undefined;
+      let iterBytes = 0;
       const setProxy = new Proxy(new Set<unknown>(), {
         getPrototypeOf() {
           return Reflect.getPrototypeOf(obj);
@@ -662,9 +678,13 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
             return function* () {
               if (!cachedIter) {
                 cachedIter = [];
+                const bytesBefore = binaryBytes;
                 for (const item of obj as Set<unknown>) {
                   cachedIter.push(wrap(item));
                 }
+                iterBytes = binaryBytes - bytesBefore;
+              } else if (iterBytes > 0) {
+                recordBinaryBytes(iterBytes);
               }
               yield* cachedIter;
             };
@@ -720,8 +740,27 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
     // JavaScript Proxy invariants when returning wrapped child views.
     const shadow: object = isArray ? [] : Object.create(capturedProto);
     const cachedProps = new Map<PropertyKey, unknown>();
+    const HOLE_SENTINEL = Symbol('idempotency.arrayHole');
     const cachedRawArrayElements =
       isArray && !isCleanStandardArray ? new Map<string, unknown>() : undefined;
+    let capturedBoundMapLength: number | undefined;
+    let boundMapSnapshotted = false;
+    const readArrayIndexRawNoAccessor = (
+      idxKey: string,
+    ): { ok: true; present: boolean; value: unknown } | { ok: false } => {
+      let cur: object | null = obj;
+      while (cur !== null) {
+        const desc = Object.getOwnPropertyDescriptor(cur, idxKey);
+        if (desc !== undefined) {
+          if (desc.get !== undefined || desc.set !== undefined) {
+            return { ok: false };
+          }
+          return { ok: true, present: true, value: desc.value };
+        }
+        cur = Object.getPrototypeOf(cur);
+      }
+      return { ok: true, present: false, value: HOLE_SENTINEL };
+    };
     const pendingMetaBinaryProps = new Set<PropertyKey>();
     const cachedHas = new Map<PropertyKey, boolean>();
     const cachedDescs = new Map<PropertyKey, PropertyDescriptor | undefined>();
@@ -752,6 +791,27 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
         if (cachedHas.has(prop)) return cachedHas.get(prop) as boolean;
         const result = Reflect.has(obj, prop);
         cachedHas.set(prop, result);
+        if (cachedRawArrayElements && typeof prop === 'string' && isArrayIndexKey(prop)) {
+          if (cachedRawArrayElements.has(prop)) {
+            const expected = cachedRawArrayElements.get(prop);
+            const expectedPresent = expected !== HOLE_SENTINEL;
+            if (result !== expectedPresent) {
+              disallowAlternateHash = true;
+            }
+          } else if (
+            boundMapSnapshotted &&
+            capturedBoundMapLength !== undefined &&
+            Number(prop) < capturedBoundMapLength
+          ) {
+            // Index was absent when `boundMap` snapshotted the array; a newly filled hole
+            // means v1 and v2 observed different array states.
+            if (result) {
+              disallowAlternateHash = true;
+            }
+          } else if (!result) {
+            cachedRawArrayElements.set(prop, HOLE_SENTINEL);
+          }
+        }
         return result;
       },
       getOwnPropertyDescriptor(target, prop) {
@@ -786,7 +846,11 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
           // metadata probes (`constructor` / `toJSON`) that precede `writeOwnProperties`, skip
           // the metadata read and count once on the subsequent property-enumeration read.
           if (cached !== null && typeof cached === 'object') {
-            const isMetaProp = !isArray && (prop === 'toJSON' || prop === 'constructor');
+            const isMetaProp =
+              !isArray &&
+              capturedProto !== Object.prototype &&
+              capturedProto !== null &&
+              (prop === 'toJSON' || prop === 'constructor');
             let skipForMeta = false;
             if (isMetaProp && !pendingMetaBinaryProps.delete(prop)) {
               pendingMetaBinaryProps.add(prop);
@@ -817,6 +881,9 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
         }
         if (isArray && prop === 'length') {
           const len = (obj as unknown[]).length;
+          if (capturedBoundMapLength !== undefined && len !== capturedBoundMapLength) {
+            disallowAlternateHash = true;
+          }
           cachedProps.set(prop, len);
           return len;
         }
@@ -838,25 +905,57 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
             disallowAlternateHash = true;
           }
           const boundMap = (cb: unknown, ...rest: unknown[]): unknown => {
-            // Verify no sibling getter mutated the live array's length or any previously
-            // observed element between v2 traversal and v1's custom `map()` invocation.
+            // Verify no sibling getter mutated the live array's length, holes, or own/inherited
+            // elements between v2 traversal and v1's custom `map()` invocation (and snapshot
+            // current elements before calling custom `map()` so v1-primary mode catches later
+            // mutations before v2 reads them).
             if (cachedRawArrayElements) {
+              const currentLen = (obj as unknown[]).length;
               const cachedLen = cachedProps.get('length');
-              if (cachedLen !== undefined && (obj as unknown[]).length !== cachedLen) {
+              if (
+                (cachedLen !== undefined && currentLen !== cachedLen) ||
+                (capturedBoundMapLength !== undefined && currentLen !== capturedBoundMapLength)
+              ) {
                 disallowAlternateHash = true;
                 return [];
               }
+              capturedBoundMapLength = currentLen;
               for (const [idxKey, expectedRaw] of cachedRawArrayElements) {
-                const desc = Object.getOwnPropertyDescriptor(obj, idxKey);
-                if (
-                  !desc ||
-                  desc.get !== undefined ||
-                  desc.set !== undefined ||
-                  !Object.is(desc.value, expectedRaw)
-                ) {
+                const live = readArrayIndexRawNoAccessor(idxKey);
+                if (!live.ok) {
                   disallowAlternateHash = true;
                   return [];
                 }
+                if (expectedRaw === HOLE_SENTINEL) {
+                  if (live.present) {
+                    disallowAlternateHash = true;
+                    return [];
+                  }
+                } else if (!live.present || !Object.is(live.value, expectedRaw)) {
+                  disallowAlternateHash = true;
+                  return [];
+                }
+              }
+              if (!boundMapSnapshotted) {
+                const seenKeys = new Set<string>();
+                let cur: object | null = obj;
+                while (cur !== null) {
+                  for (const key of Object.getOwnPropertyNames(cur)) {
+                    if (seenKeys.has(key) || !isArrayIndexKey(key)) continue;
+                    seenKeys.add(key);
+                    if (Number(key) >= currentLen) continue;
+                    const live = readArrayIndexRawNoAccessor(key);
+                    if (!live.ok) {
+                      disallowAlternateHash = true;
+                      return [];
+                    }
+                    if (!cachedRawArrayElements.has(key)) {
+                      cachedRawArrayElements.set(key, live.present ? live.value : HOLE_SENTINEL);
+                    }
+                  }
+                  cur = Object.getPrototypeOf(cur);
+                }
+                boundMapSnapshotted = true;
               }
             }
             const wrappedCb =
@@ -877,7 +976,29 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
           return boundMap;
         }
         if (cachedRawArrayElements && typeof prop === 'string' && isArrayIndexKey(prop)) {
-          cachedRawArrayElements.set(prop, raw);
+          const present = cachedHas.has(prop)
+            ? (cachedHas.get(prop) as boolean)
+            : Reflect.has(obj, prop);
+          if (cachedRawArrayElements.has(prop)) {
+            const expected = cachedRawArrayElements.get(prop);
+            if (expected === HOLE_SENTINEL) {
+              if (present) {
+                disallowAlternateHash = true;
+              }
+            } else if (!present || !Object.is(raw, expected)) {
+              disallowAlternateHash = true;
+            }
+          } else if (
+            boundMapSnapshotted &&
+            capturedBoundMapLength !== undefined &&
+            Number(prop) < capturedBoundMapLength
+          ) {
+            if (present) {
+              disallowAlternateHash = true;
+            }
+          } else {
+            cachedRawArrayElements.set(prop, present ? raw : HOLE_SENTINEL);
+          }
         }
         if (prop === 'toJSON' && typeof raw === 'function') {
           // For plain objects, v2 hashes `toJSON` as `["fn"]` without invoking it, while v1
@@ -900,13 +1021,20 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
             const cacheKey: string | symbol = args.length === 0 ? NO_TOJSON_KEY : String(args[0]);
             const hit = perKey.get(cacheKey);
             if (hit !== undefined) {
-              if (hit.ok) return hit.value;
+              if (hit.ok) {
+                if (hit.bytes > 0) {
+                  recordBinaryBytes(hit.bytes);
+                }
+                return hit.value;
+              }
               throw hit.error;
             }
             try {
               const converted = Reflect.apply(raw, obj, args);
+              const bytesBefore = binaryBytes;
               const wrapped = wrap(converted);
-              perKey.set(cacheKey, { ok: true, value: wrapped });
+              const delta = binaryBytes - bytesBefore;
+              perKey.set(cacheKey, { ok: true, value: wrapped, bytes: delta });
               return wrapped;
             } catch (err) {
               perKey.set(cacheKey, { ok: false, error: err });
@@ -918,9 +1046,15 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
         }
         // v1 never reads an inherited `constructor` on non-arrays; skipping `wrap()` prevents
         // ordinary class instances from being falsely flagged as having function values.
-        // For non-array metadata probes (`constructor` / `toJSON`) that hold a binary value or
-        // binary-bearing container, defer counting until `writeOwnProperties` reads the key.
-        const isMetaProp = !isArray && (prop === 'toJSON' || prop === 'constructor');
+        // For non-array class-instance metadata probes (`constructor` / `toJSON`) that hold a
+        // binary value or binary-bearing container, defer counting until `writeOwnProperties`
+        // reads the key. Plain/null-prototype objects are never probed for metadata before
+        // `writeOwnProperties`, so their `toJSON`/`constructor` binary properties count immediately.
+        const isMetaProp =
+          !isArray &&
+          capturedProto !== Object.prototype &&
+          capturedProto !== null &&
+          (prop === 'toJSON' || prop === 'constructor');
         const deferMetaBytes =
           isMetaProp && raw !== null && typeof raw === 'object' && typeof raw !== 'function';
         if (deferMetaBytes) {

@@ -580,5 +580,17 @@ describe('zodToOpenApiSchema', () => {
     expect(r19ApiBody.properties.fnRet.default).toBeUndefined();
     expect(r19ApiBody.properties.xrNum.default).toBe(42);
     expect(r19ApiBody.properties).toEqual(r19ApiDirect.properties);
+
+    // R20 #5: Proxied boxed primitives serialize to `{}` like JSON.stringify instead of throwing.
+    const proxiedBoxedNum = new Proxy(new Number(7), {});
+    const proxiedBoxedSchema = z.object({
+      pNum: z.any().default(proxiedBoxedNum),
+    });
+    const proxiedBody = JSON.parse(
+      JSON.stringify(buildRequestBodySchema(proxiedBoxedSchema, '/r20-proxied-boxed')),
+    );
+    const proxiedDirect = JSON.parse(JSON.stringify(zodToOpenApiSchema(proxiedBoxedSchema)));
+    expect(proxiedBody.properties.pNum.default).toEqual({});
+    expect(proxiedBody.properties).toEqual(proxiedDirect.properties);
   });
 });

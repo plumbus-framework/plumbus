@@ -3626,4 +3626,190 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     expect(runs.count).toBe(1);
     expect(audit.records.some((r) => r.metadata?.outcome === 'denied')).toBe(true);
   });
+
+  it('counts plain-object toJSON/constructor binaries and repeated custom collection / memoized toJSON references', async () => {
+    const store = createInMemoryIdempotencyStore();
+    const audit = mockAudit();
+    const cap = defineCapability({
+      name: 'plainBinaryAccounting',
+      domain: 'billing',
+      kind: 'action',
+      access: { public: true },
+      idempotency: { mode: 'required', ttl: '1h' },
+      input: z.any(),
+      output: z.object({ ok: z.boolean() }),
+      effects,
+      handler: async () => ({ ok: true }),
+    }) as unknown as CapabilityContract;
+
+    const spy = vi.spyOn(store, 'claim');
+
+    // 1. Plain and null-prototype objects with >16 KiB under `toJSON` / `constructor` defer v1.
+    const big = new Uint8Array(20_000);
+    big[0] = 7;
+    const nullProtoCtor = Object.assign(Object.create(null), { constructor: big });
+    for (const [key, payload] of [
+      ['r20-plain-tojson', { toJSON: big }],
+      ['r20-plain-ctor', { constructor: big }],
+      ['r20-null-ctor', nullProtoCtor],
+    ] as const) {
+      spy.mockClear();
+      const res = await executeIdempotent(cap, ctxFor(audit), payload, { key, store });
+      expect(res).toMatchObject({ success: true, replayed: false });
+      expect(spy.mock.calls[0]?.[3]?.alternatePayloadHash).toBeUndefined();
+    }
+
+    // 2. Three references to the same 8 KiB custom Map, custom Set, or memoized toJSON result
+    // exceed 16 KiB cumulatively and defer v1 hashing.
+    const eightKb = new Uint8Array(8_192);
+    const customMap = new Map<string, Uint8Array>([['a', eightKb]]);
+    customMap[Symbol.iterator] = function* () {
+      yield ['a', eightKb];
+    };
+    const customSet = new Set<Uint8Array>([eightKb]);
+    customSet[Symbol.iterator] = function* () {
+      yield eightKb;
+    };
+    class DirectBinaryJson {
+      toJSON() {
+        return eightKb;
+      }
+    }
+    const directInst = new DirectBinaryJson();
+
+    for (const [key, payload] of [
+      ['r20-custom-map-3x', [customMap, customMap, customMap]],
+      ['r20-custom-set-3x', [customSet, customSet, customSet]],
+      ['r20-memo-tojson-3x', [directInst, directInst, directInst]],
+    ] as const) {
+      spy.mockClear();
+      const res = await executeIdempotent(cap, ctxFor(audit), payload, { key, store });
+      expect(res).toMatchObject({ success: true, replayed: false });
+      expect(spy.mock.calls[0]?.[3]?.alternatePayloadHash).toBeUndefined();
+    }
+
+    spy.mockRestore();
+  });
+
+  it('rejects sparse hole-filling and v1-primary sibling mutations on custom-map arrays while preserving inherited data index replay', async () => {
+    const store = createInMemoryIdempotencyStore();
+    const audit = mockAudit();
+    const cap = defineCapability({
+      name: 'customMapSparseAndV1',
+      domain: 'billing',
+      kind: 'action',
+      access: { public: true },
+      idempotency: { mode: 'required', ttl: '1h' },
+      input: z.any(),
+      output: z.object({ tag: z.string() }),
+      effects,
+      handler: async () => ({ tag: 'fresh' }),
+    }) as unknown as CapabilityContract;
+
+    const ctx = ctxFor(audit);
+    const principal = { tenantId: ctx.auth.tenantId ?? null, userId: ctx.auth.userId ?? null };
+    const seed = async (k: string, payloadHash: string, data: unknown) => {
+      const storeKey = buildIdempotencyStoreKey('billing.customMapSparseAndV1', principal, k);
+      const claim = await store.claim(storeKey, payloadHash, principal, { leaseMs: 30_000 });
+      if (claim.status === 'new') {
+        await store.complete(storeKey, data, { leaseToken: claim.leaseToken, ttlMs: 60_000 });
+      }
+    };
+
+    // 1. Sparse custom-map array `[1, <hole>]` where sibling getter fills `a[1] = 2`
+    // must NOT replay a stored v1 record for `{ a: [1, 2], b: 0 }`.
+    await seed('r20-sparse-hole', legacyIdempotencyPayloadHash({ a: [1, 2], b: 0 }), {
+      tag: 'wrong-sparse-v1',
+    });
+
+    const sparseArr: unknown[] = new Array(2);
+    sparseArr[0] = 1;
+    Object.defineProperty(sparseArr, 'map', {
+      value(fn: (v: unknown, i: number, a: unknown[]) => unknown) {
+        return Array.prototype.map.call(this, fn);
+      },
+      configurable: true,
+    });
+    const sparseInput: Record<string, unknown> = { a: sparseArr };
+    Object.defineProperty(sparseInput, 'b', {
+      enumerable: true,
+      get() {
+        sparseArr[1] = 2;
+        return 0;
+      },
+    });
+    const sparseRes = await executeIdempotent(cap, ctxFor(audit), sparseInput, {
+      key: 'r20-sparse-hole',
+      store,
+    });
+    expect(sparseRes.success === false && sparseRes.error.code).toBe('idempotency_conflict');
+
+    // 2. Unchanged inherited data index on a custom-map array subclass still replays v1 cleanly.
+    class InheritedIndexArr extends Array<unknown> {
+      override map<U>(fn: (v: unknown, i: number, a: unknown[]) => U): U[] {
+        return Array.prototype.map.call(this, fn) as U[];
+      }
+    }
+    Object.defineProperty(InheritedIndexArr.prototype, '1', {
+      value: 99,
+      configurable: true,
+      enumerable: true,
+    });
+    const inheritedArr = new InheritedIndexArr(2);
+    inheritedArr[0] = 1;
+    await seed('r20-inherited-idx', legacyIdempotencyPayloadHash({ a: inheritedArr }), {
+      tag: 'replayed-inherited-v1',
+    });
+    const inheritedRes = await executeIdempotent(
+      cap,
+      ctxFor(audit),
+      { a: inheritedArr },
+      {
+        key: 'r20-inherited-idx',
+        store,
+      },
+    );
+    expect(inheritedRes).toMatchObject({
+      success: true,
+      replayed: true,
+      data: { tag: 'replayed-inherited-v1' },
+    });
+
+    // 3. In v1-primary mode, sibling getter mutating `[1, 2]` -> `[2, 2]` after custom `map()`
+    // must NOT replay a stored v2 record for `{ a: [2, 2], b: 0 }`.
+    const prevVersion = process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION;
+    process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION = 'v1';
+    try {
+      await seed('r20-v1-primary-mut', hashIdempotencyPayload({ a: [2, 2], b: 0 }), {
+        tag: 'wrong-v2-replay',
+      });
+
+      const mutArr = [1, 2];
+      Object.defineProperty(mutArr, 'map', {
+        value(fn: (v: unknown, i: number, a: unknown[]) => unknown) {
+          return Array.prototype.map.call(this, fn);
+        },
+        configurable: true,
+      });
+      const v1PrimaryInput: Record<string, unknown> = { a: mutArr };
+      Object.defineProperty(v1PrimaryInput, 'b', {
+        enumerable: true,
+        get() {
+          mutArr[0] = 2;
+          return 0;
+        },
+      });
+      const v1Res = await executeIdempotent(cap, ctxFor(audit), v1PrimaryInput, {
+        key: 'r20-v1-primary-mut',
+        store,
+      });
+      expect(v1Res.success === false && v1Res.error.code).toBe('idempotency_conflict');
+    } finally {
+      if (prevVersion === undefined) {
+        delete process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION;
+      } else {
+        process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION = prevVersion;
+      }
+    }
+  });
 });
