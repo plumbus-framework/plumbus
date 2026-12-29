@@ -45,4 +45,26 @@ describe('LiveKit PCM output framing', () => {
     await publisher.publish(new Uint8Array([1, 0]));
     expect(received).toEqual([1]);
   });
+  it('handles odd byteOffset slices and isolates caller mutations after publish()', async () => {
+    const samples = Int16Array.from({ length: 640 }, (_, i) => ((i * 97) % 60000) - 30000);
+    const rawBytes = new Uint8Array(samples.buffer, samples.byteOffset, samples.byteLength);
+    const backing = new Uint8Array(rawBytes.byteLength + 3);
+    backing.fill(0x77);
+    backing.set(rawBytes, 1);
+    const oddSlice = backing.subarray(1, 1 + rawBytes.byteLength);
+    expect(oddSlice.byteOffset % 2).toBe(1);
+
+    const received: number[] = [];
+    const publisher = createPcmAudioPublisher({ sampleRate: 16000, channels: 1 }, async (frame) => {
+      expect(frame.data.byteOffset).toBe(0);
+      expect(frame.data.buffer.byteLength).toBe(frame.data.byteLength);
+      received.push(...frame.data);
+    });
+
+    const pending = publisher.publish(oddSlice);
+    // Mutate caller buffer immediately after publish() — must not corrupt queued audio.
+    oddSlice.fill(0);
+    await pending;
+    expect(Int16Array.from(received)).toEqual(samples);
+  });
 });
