@@ -1909,63 +1909,198 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     expect(largeBufRetry).toMatchObject({ success: true, replayed: true, data: { first: 1 } });
 
     // Large Uint8Array paired with a class instance skips eager v1 hashing on fresh calls
-    // AND isolates clean binary siblings from caller mutations while the handler awaits.
+    // while preserving shared references (e.g. Map keyed by bytes) inside non-isolated graphs.
     class TagMeta {
       constructor(readonly label: string) {}
     }
-    let resumeMixedBuf!: () => void;
-    const pausedMixedBuf = new Promise<void>((resolve) => {
-      resumeMixedBuf = resolve;
-    });
-    let mixedBufEntered!: () => void;
-    const mixedBufReady = new Promise<void>((resolve) => {
-      mixedBufEntered = resolve;
-    });
     const largeTypedCap = defineCapability({
       name: 'largeTypedFresh',
       domain: 'billing',
       kind: 'action',
       access: { roles: ['admin'] },
       idempotency: { mode: 'required', ttl: '1h' },
-      input: z.object({ meta: z.instanceof(TagMeta), bytes: z.instanceof(Uint8Array) }),
-      output: z.object({ len: z.number(), first: z.number() }),
+      input: z.object({
+        meta: z.instanceof(TagMeta),
+        bytes: z.instanceof(Uint8Array),
+        byBytes: z.instanceof(Map),
+      }),
+      output: z.object({ len: z.number(), mapped: z.string().optional() }),
       effects,
-      handler: async (_ctx, input) => {
-        mixedBufEntered();
-        await pausedMixedBuf;
-        return { len: input.bytes.byteLength, first: input.bytes[0] ?? -1 };
-      },
+      handler: async (_ctx, input) => ({
+        len: input.bytes.byteLength,
+        mapped: input.byBytes.get(input.bytes) as string | undefined,
+      }),
     });
     const oneMb = new Uint8Array(1024 * 1024);
     oneMb[0] = 7;
-    const mixedPromise = executeIdempotent(
+    const largeTypedRes = await executeIdempotent(
       largeTypedCap,
       ctxFor(),
-      { meta: new TagMeta('upload'), bytes: oneMb },
+      { meta: new TagMeta('upload'), bytes: oneMb, byBytes: new Map([[oneMb, 'ok']]) },
       { key: 'large-typed-1mb', store: r5Store },
     );
-    await mixedBufReady;
-    oneMb[0] = 9;
-    resumeMixedBuf();
-    const largeTypedRes = await mixedPromise;
     expect(largeTypedRes).toMatchObject({
       success: true,
       replayed: false,
-      data: { len: 1024 * 1024, first: 7 },
+      data: { len: 1024 * 1024, mapped: 'ok' },
     });
-    const retryBytes = new Uint8Array(1024 * 1024);
-    retryBytes[0] = 7;
-    const mixedRetry = await executeIdempotent(
-      largeTypedCap,
-      ctxFor(),
-      { meta: new TagMeta('upload'), bytes: retryBytes },
-      { key: 'large-typed-1mb', store: r5Store },
+
+    // 10. R9 regressions: Date subclass overriding toISOString() works in both v1 and v2 modes;
+    //     tagged SharedArrayBuffer-backed Uint8Array preserves its tag for v1; throwing Map.entries()
+    //     succeeds on fresh v2 call; throwing length getter on >1024 Buffer does not reject;
+    //     custom Buffer.toJSON() and custom Map nested-object mutations during claim conflict.
+    class OffsetDate extends Date {
+      override toISOString(): string {
+        return `${super.toISOString()}+08:00`;
+      }
+    }
+    const r9Store = createInMemoryIdempotencyStore();
+    const tzCap = defineCapability({
+      name: 'tzDateCap',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'required', ttl: '1h' },
+      input: z.string().transform((s) => new OffsetDate(s)),
+      output: z.object({ iso: z.string() }),
+      effects,
+      handler: async (_ctx, input) => ({ iso: input.toISOString() }),
+    });
+    const tzIso = '2026-06-01T00:00:00.000Z';
+    const tzSeedKey = buildIdempotencyStoreKey(
+      'billing.tzDateCap',
+      { tenantId: ctx.auth.tenantId ?? null, userId: ctx.auth.userId ?? null },
+      'tz-v1-replay',
     );
-    expect(mixedRetry).toMatchObject({
+    const tzSeedClaim = await r9Store.claim(
+      tzSeedKey,
+      legacyIdempotencyPayloadHash(new OffsetDate(tzIso)),
+      { tenantId: ctx.auth.tenantId ?? null, userId: ctx.auth.userId ?? null },
+      { leaseMs: 30_000 },
+    );
+    if (tzSeedClaim.status === 'new') {
+      await r9Store.complete(
+        tzSeedKey,
+        { success: true, data: { iso: `${tzIso}+08:00` } },
+        { leaseToken: tzSeedClaim.leaseToken, ttlMs: 60_000 },
+      );
+    }
+    const tzReplay = await executeIdempotent(tzCap, ctxFor(), tzIso, {
+      key: 'tz-v1-replay',
+      store: r9Store,
+    });
+    expect(tzReplay).toMatchObject({
       success: true,
       replayed: true,
-      data: { len: 1024 * 1024, first: 7 },
+      data: { iso: `${tzIso}+08:00` },
     });
+
+    const prevHashEnv = process.env[IDEMPOTENCY_HASH_VERSION_ENV];
+    process.env[IDEMPOTENCY_HASH_VERSION_ENV] = 'v1';
+    try {
+      const tzV1Fresh = await executeIdempotent(tzCap, ctxFor(), tzIso, {
+        key: 'tz-v1-fresh',
+        store: r9Store,
+      });
+      expect(tzV1Fresh).toMatchObject({
+        success: true,
+        replayed: false,
+        data: { iso: `${tzIso}+08:00` },
+      });
+    } finally {
+      if (prevHashEnv === undefined) delete process.env[IDEMPOTENCY_HASH_VERSION_ENV];
+      else process.env[IDEMPOTENCY_HASH_VERSION_ENV] = prevHashEnv;
+    }
+
+    // Tagged SharedArrayBuffer-backed Uint8Array preserves custom string properties for v1 replay
+    const sabTagged = Object.assign(new Uint8Array(new SharedArrayBuffer(4)), { tag: 'x' });
+    const sabSeedKey = buildIdempotencyStoreKey(
+      'billing.getterLegacy',
+      { tenantId: ctx.auth.tenantId ?? null, userId: ctx.auth.userId ?? null },
+      'sab-tagged-v1',
+    );
+    const sabSeedClaim = await r9Store.claim(
+      sabSeedKey,
+      legacyIdempotencyPayloadHash(sabTagged),
+      { tenantId: ctx.auth.tenantId ?? null, userId: ctx.auth.userId ?? null },
+      { leaseMs: 30_000 },
+    );
+    if (sabSeedClaim.status === 'new') {
+      await r9Store.complete(
+        sabSeedKey,
+        { success: true, data: { tag: 'sab-ok' } },
+        { leaseToken: sabSeedClaim.leaseToken, ttlMs: 60_000 },
+      );
+    }
+    const sabReplay = await executeIdempotent(getterLegacyCap, ctx, sabTagged, {
+      key: 'sab-tagged-v1',
+      store: r9Store,
+    });
+    expect(sabReplay).toMatchObject({ success: true, replayed: true, data: { tag: 'sab-ok' } });
+
+    // Map with throwing custom entries() still succeeds on fresh v2 call
+    class ThrowingEntriesMap<K, V> extends Map<K, V> {
+      override entries(): MapIterator<[K, V]> {
+        throw new Error('entries unavailable');
+      }
+    }
+    const throwEntriesRes = await executeIdempotent(
+      getterLegacyCap,
+      ctx,
+      new ThrowingEntriesMap([['a', 1]]),
+      { key: 'throw-entries-v2', store: r9Store },
+    );
+    expect(throwEntriesRes.success).toBe(true);
+
+    // 1,025-byte Buffer with throwing non-enumerable `length` getter does not throw
+    const throwingLenBuf = Buffer.alloc(1025, 3);
+    Object.defineProperty(throwingLenBuf, 'length', {
+      enumerable: false,
+      configurable: true,
+      get() {
+        throw new Error('length getter boom');
+      },
+    });
+    const throwingLenRes = await executeIdempotent(getterLegacyCap, ctx, throwingLenBuf, {
+      key: 'throwing-len-buf',
+      store: r9Store,
+    });
+    expect(throwingLenRes.success).toBe(true);
+
+    // Buffer with custom toJSON() mutated during claim conflicts instead of replaying v1
+    let bufMeta = 'v1-a';
+    const customJsonBuf = Object.assign(Buffer.alloc(32, 1), {
+      toJSON() {
+        return { meta: bufMeta };
+      },
+    });
+    const customJsonKey = buildIdempotencyStoreKey(
+      'billing.getterLegacy',
+      { tenantId: ctx.auth.tenantId ?? null, userId: ctx.auth.userId ?? null },
+      'custom-buf-tojson-race',
+    );
+    const customJsonClaim = await r9Store.claim(
+      customJsonKey,
+      legacyIdempotencyPayloadHash({ meta: 'v1-b' }),
+      { tenantId: ctx.auth.tenantId ?? null, userId: ctx.auth.userId ?? null },
+      { leaseMs: 30_000 },
+    );
+    if (customJsonClaim.status === 'new') {
+      await r9Store.complete(
+        customJsonKey,
+        { success: true, data: { tag: 'wrong-meta' } },
+        { leaseToken: customJsonClaim.leaseToken, ttlMs: 60_000 },
+      );
+    }
+    const customJsonPromise = executeIdempotent(getterLegacyCap, ctx, customJsonBuf, {
+      key: 'custom-buf-tojson-race',
+      store: r9Store,
+    });
+    bufMeta = 'v1-b';
+    const customJsonRes = await customJsonPromise;
+    expect(customJsonRes.success === false && customJsonRes.error.code).toBe(
+      'idempotency_conflict',
+    );
 
     // 9. R8 regressions: post-claim mutation of Date/tagged Buffer/custom-entries Map
     //    cannot replay a different v1 payload; shared custom Map iterator runs once;
