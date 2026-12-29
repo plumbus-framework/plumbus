@@ -11,6 +11,8 @@ import type { EventEnvelope } from '../types/event.js';
 export interface EventQueue {
   /** Enqueue an event for delivery to consumers */
   publish(envelope: EventEnvelope): Promise<void>;
+  /** Optional batched enqueue for multiple events in a single round-trip, preserving FIFO order */
+  publishMany?(envelopes: EventEnvelope[]): Promise<void>;
   /** Subscribe to incoming events. Returns an unsubscribe function. */
   subscribe(handler: (envelope: EventEnvelope) => Promise<void>): () => void;
   /** Drain / shutdown the queue gracefully */
@@ -26,18 +28,29 @@ export function createInMemoryQueue(): EventQueue {
   let closed = false;
   const pending = new Set<Promise<void>>();
 
+  function deliver(envelope: EventEnvelope): void {
+    for (const handler of subscribers) {
+      const p = handler(envelope)
+        .catch(() => {
+          /* delivery errors handled by worker */
+        })
+        .finally(() => {
+          pending.delete(p);
+        });
+      pending.add(p);
+    }
+  }
+
   return {
     async publish(envelope: EventEnvelope): Promise<void> {
       if (closed) throw new Error('Queue is closed');
-      for (const handler of subscribers) {
-        const p = handler(envelope)
-          .catch(() => {
-            /* delivery errors handled by worker */
-          })
-          .finally(() => {
-            pending.delete(p);
-          });
-        pending.add(p);
+      deliver(envelope);
+    },
+
+    async publishMany(envelopes: EventEnvelope[]): Promise<void> {
+      if (closed) throw new Error('Queue is closed');
+      for (const envelope of envelopes) {
+        deliver(envelope);
       }
     },
 
@@ -364,10 +377,25 @@ export function createRedisQueue(client: RedisClient, config?: RedisQueueOptions
     }
   }
 
+  const MAX_LPUSH_BATCH = 500;
+
   return {
     async publish(envelope) {
       if (closed) throw new DataInternalError('Queue is closed');
       await client.lpush(queueKey, JSON.stringify(envelope));
+    },
+    async publishMany(envelopes) {
+      if (closed) throw new DataInternalError('Queue is closed');
+      if (envelopes.length === 0) return;
+      // Serialize the entire batch first so a non-serializable payload rejects
+      // cleanly before writing partial entries to Redis.
+      const payloads = envelopes.map((envelope) => JSON.stringify(envelope));
+      // Redis LPUSH inserts arguments left-to-right at the head of the list
+      // (`LPUSH key e1 e2 e3` -> `[e3, e2, e1]`), so `RPOP` claims `e1, e2, e3`
+      // in the exact same FIFO order as sequential `publish()` calls.
+      for (let i = 0; i < payloads.length; i += MAX_LPUSH_BATCH) {
+        await client.lpush(queueKey, ...payloads.slice(i, i + MAX_LPUSH_BATCH));
+      }
     },
     subscribe(handler) {
       if (closed) throw new DataInternalError('Queue is closed');

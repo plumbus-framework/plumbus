@@ -646,10 +646,39 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
   let depthRefreshTimer: ReturnType<typeof setInterval> | null = null;
   let running = false;
   let jobPublishTimer: ReturnType<typeof setInterval> | undefined;
+  let jobDrainImmediate: ReturnType<typeof setImmediate> | undefined;
+  let jobDrainTimer: ReturnType<typeof setTimeout> | undefined;
   let publishingJobs: Promise<unknown> | undefined;
-  function recoverJobs() {
-    if (publishingJobs) return;
-    publishingJobs = publishPendingJobs(db, jobsQueue, undefined, 50, logger)
+  const JOB_RECOVERY_BATCH_LIMIT = 50;
+  const MAX_CONSECUTIVE_JOB_DRAINS = 10;
+  function clearJobDrainHandles(): void {
+    if (jobDrainImmediate !== undefined) {
+      clearImmediate(jobDrainImmediate);
+      jobDrainImmediate = undefined;
+    }
+    if (jobDrainTimer !== undefined) {
+      clearTimeout(jobDrainTimer);
+      jobDrainTimer = undefined;
+    }
+  }
+  function recoverJobs(consecutiveDrains = 0) {
+    if (publishingJobs || stopping) return;
+    publishingJobs = publishPendingJobs(db, jobsQueue, undefined, JOB_RECOVERY_BATCH_LIMIT, logger)
+      .then((published) => {
+        if (published < JOB_RECOVERY_BATCH_LIMIT || stopping) return;
+        if (jobDrainImmediate !== undefined || jobDrainTimer !== undefined) return;
+        if (consecutiveDrains + 1 >= MAX_CONSECUTIVE_JOB_DRAINS) {
+          jobDrainTimer = setTimeout(() => {
+            jobDrainTimer = undefined;
+            recoverJobs(0);
+          }, 0);
+        } else {
+          jobDrainImmediate = setImmediate(() => {
+            jobDrainImmediate = undefined;
+            recoverJobs(consecutiveDrains + 1);
+          });
+        }
+      })
       .catch(() => logger.error('Pending job publication recovery failed'))
       .finally(() => {
         publishingJobs = undefined;
@@ -711,8 +740,8 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
       stopping = false;
       flowEngine.resumeClaims();
       if (poolConfig.capabilities?.getAll().some((capability) => capability.kind === 'job')) {
-        jobPublishTimer = setInterval(recoverJobs, 1000);
-        recoverJobs();
+        jobPublishTimer = setInterval(() => recoverJobs(0), 1000);
+        recoverJobs(0);
       }
 
       if (enableFlowRunner) {
@@ -777,6 +806,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
       stopping = true;
       logger.info('Shutting down worker pool...');
       clearInterval(jobPublishTimer);
+      clearJobDrainHandles();
       await publishingJobs;
 
       // Stop in reverse order: new work first, then in-flight

@@ -22,29 +22,33 @@ export function createAuditService(config: AuditServiceConfig): AuditService {
   const { db, auth, component = 'system' } = config;
   const writer = config.writer ?? createDatabaseAuditWriter(db);
 
+  function buildEvent(eventType: string, metadata?: Record<string, unknown>) {
+    const parsedOutcome = auditOutcomeSchema.safeParse(metadata?.outcome ?? 'success');
+    if (!parsedOutcome.success) throw createErrorService().validation('Invalid audit outcome');
+    const outcome = parsedOutcome.data;
+    const maskedFields = (metadata?._maskedFields as string[]) ?? undefined;
+
+    const storedMetadata = metadata ? { ...metadata } : undefined;
+    if (storedMetadata) {
+      delete storedMetadata._maskedFields;
+    }
+
+    return {
+      id: crypto.randomUUID(),
+      actor: auth.userId ?? 'anonymous',
+      tenantId: auth.tenantId,
+      component,
+      action: eventType,
+      outcome,
+      timestamp: new Date(),
+      metadata: storedMetadata,
+      maskedFields,
+    };
+  }
+
   return {
     async record(eventType: string, metadata?: Record<string, unknown>): Promise<void> {
-      const parsedOutcome = auditOutcomeSchema.safeParse(metadata?.outcome ?? 'success');
-      if (!parsedOutcome.success) throw createErrorService().validation('Invalid audit outcome');
-      const outcome = parsedOutcome.data;
-      const maskedFields = (metadata?._maskedFields as string[]) ?? undefined;
-
-      const storedMetadata = metadata ? { ...metadata } : undefined;
-      if (storedMetadata) {
-        delete storedMetadata._maskedFields;
-      }
-
-      const event = {
-        id: crypto.randomUUID(),
-        actor: auth.userId ?? 'anonymous',
-        tenantId: auth.tenantId,
-        component,
-        action: eventType,
-        outcome,
-        timestamp: new Date(),
-        metadata: storedMetadata,
-        maskedFields,
-      };
+      const event = buildEvent(eventType, metadata);
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
           await writer.write(event);
@@ -54,6 +58,36 @@ export function createAuditService(config: AuditServiceConfig): AuditService {
             throw createErrorService().internal('Audit persistence failed', { cause: error });
         }
       }
+    },
+
+    async recordMany(entries): Promise<void> {
+      if (entries.length === 0) return;
+      const events = entries.map((entry) => buildEvent(entry.eventType, entry.metadata));
+      if (writer.writeMany) {
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            await writer.writeMany(events);
+            return;
+          } catch (error) {
+            if (attempt === 2)
+              throw createErrorService().internal('Audit persistence failed', { cause: error });
+          }
+        }
+        return;
+      }
+      await Promise.all(
+        events.map(async (event) => {
+          for (let attempt = 0; attempt < 3; attempt++) {
+            try {
+              await writer.write(event);
+              return;
+            } catch (error) {
+              if (attempt === 2)
+                throw createErrorService().internal('Audit persistence failed', { cause: error });
+            }
+          }
+        }),
+      );
     },
   };
 }

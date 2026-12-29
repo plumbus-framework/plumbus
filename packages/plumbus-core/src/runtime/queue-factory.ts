@@ -159,7 +159,8 @@ export async function tryCreateRedisClient(
     bounded(operation, operationTimeoutMs, 'redis_operation_timeout');
   let closing: Promise<unknown> | undefined;
   return {
-    lpush: (key, ...values) => call(client.lPush(key, ...values)),
+    lpush: (key, ...values) =>
+      values.length === 0 ? Promise.resolve(0) : call(client.lPush(key, values)),
     rpoplpush: (source, dest) => call(client.rPopLPush(source, dest)),
     lrem: (key, count, value) => call(client.lRem(key, count, value)),
     lrange: (key, start, stop) => call(client.lRange(key, start, stop)),

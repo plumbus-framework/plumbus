@@ -352,4 +352,32 @@ describe('createBatchedAuditWriter', () => {
     expect(writer.pendingCount).toBe(0);
     expect(onError).toHaveBeenCalledTimes(1);
   });
+
+  it('recordMany persists multiple entries in one multi-row INSERT via database writer', async () => {
+    const insertedBatches: unknown[] = [];
+    const mockDb = {
+      insert: vi.fn().mockReturnValue({
+        values: vi.fn().mockImplementation((rows: unknown) => {
+          insertedBatches.push(rows);
+          return { onConflictDoNothing: vi.fn().mockResolvedValue(undefined) };
+        }),
+      }),
+    } as any;
+
+    const audit = createAuditService({
+      db: mockDb,
+      auth: { userId: 'system-worker', roles: ['system'], scopes: [], provider: 'worker' },
+      component: 'event-worker',
+    });
+
+    await audit.recordMany?.([
+      { eventType: 'event.dispatch.attempt', metadata: { eventId: 'e1' } },
+      { eventType: 'event.dispatch.dispatched', metadata: { eventId: 'e1', outcome: 'success' } },
+    ]);
+
+    expect(mockDb.insert).toHaveBeenCalledTimes(1);
+    expect(insertedBatches).toHaveLength(1);
+    expect(Array.isArray(insertedBatches[0])).toBe(true);
+    expect(insertedBatches[0]).toHaveLength(2);
+  });
 });

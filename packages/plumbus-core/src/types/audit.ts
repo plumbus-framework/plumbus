@@ -26,9 +26,15 @@ export interface AuditEvent {
 
 export interface AuditWriter {
   write(event: AuditEvent): Promise<void>;
+  /** Optional batched write for persisting multiple audit events in one round-trip. */
+  writeMany?(events: AuditEvent[]): Promise<void>;
 }
 
 // ── Audit Service ──
 export interface AuditService {
   record(eventType: string, metadata?: Record<string, unknown>): Promise<void>;
+  /** Optional batched record for writing multiple audit entries in a single round-trip. */
+  recordMany?(
+    entries: Array<{ eventType: string; metadata?: Record<string, unknown> }>,
+  ): Promise<void>;
 }

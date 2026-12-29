@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, inArray, sql } from 'drizzle-orm';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import { z } from 'zod';
 import { DataForbiddenError, DataValidationError } from '../errors/index.js';
 import { evaluateAccess } from '../execution/index.js';
 import type { LoggerService } from '../types/context.js';
+import type { EventEnvelope } from '../types/event.js';
 import type { EventQueue } from '../events/index.js';
 import type { DispatchJobOptions } from './dispatch.js';
 import { jobExecutionsTable } from './schema.js';
@@ -105,8 +106,10 @@ export async function publishPendingJobs(
     RETURNING id, capability_domain, capability_name, input_json, auth_snapshot_json,
       tenant_id, correlation_id, source, created_at, dispatch_attempts
   `);
-  let count = 0;
-  for (const row of claimed) {
+  const claimedRows = Array.from(claimed);
+  if (claimedRows.length === 0) return 0;
+
+  const items = claimedRows.map((row) => {
     const id = row.id;
     const capabilityDomain = row.capability_domain;
     const capabilityName = row.capability_name;
@@ -122,34 +125,82 @@ export async function publishPendingJobs(
       .object({ userId: z.string().optional() })
       .passthrough()
       .safeParse(authSnapshotJson);
+    const envelope: EventEnvelope = {
+      id,
+      eventType: jobEventType(capabilityDomain, capabilityName),
+      version: '1',
+      occurredAt: createdAt,
+      actor: auth.success ? (auth.data.userId ?? 'anonymous') : 'anonymous',
+      tenantId: tenantId ?? undefined,
+      correlationId: correlationId ?? id,
+      payload: {
+        jobExecutionId: id,
+        capability: { domain: capabilityDomain, name: capabilityName },
+        input: inputJson,
+        source,
+      },
+    };
+    return { id, dispatchAttempts, envelope };
+  });
+
+  const succeededIds: string[] = [];
+  const failedItems: Array<{ id: string; dispatchAttempts: number }> = [];
+
+  let batchPublished = false;
+  if (items.length > 1 && queue.publishMany) {
     try {
-      await queue.publish({
-        id,
-        eventType: jobEventType(capabilityDomain, capabilityName),
-        version: '1',
-        occurredAt: createdAt,
-        actor: auth.success ? (auth.data.userId ?? 'anonymous') : 'anonymous',
-        tenantId: tenantId ?? undefined,
-        correlationId: correlationId ?? id,
-        payload: {
-          jobExecutionId: id,
-          capability: { domain: capabilityDomain, name: capabilityName },
-          input: inputJson,
-          source,
-        },
-      });
-      await db
-        .update(jobExecutionsTable)
-        .set({ dispatchPending: false, dispatchLeaseToken: null, dispatchLeaseExpiresAt: null })
-        .where(
-          and(eq(jobExecutionsTable.id, id), eq(jobExecutionsTable.dispatchLeaseToken, token)),
-        );
-      count++;
+      await queue.publishMany(items.map((item) => item.envelope));
+      for (const item of items) succeededIds.push(item.id);
+      batchPublished = true;
     } catch {
+      // Fault isolation: fall back to per-job publish so one bad payload or
+      // transient failure does not poison healthy jobs in the same lease batch.
+    }
+  }
+
+  if (!batchPublished) {
+    for (const item of items) {
+      try {
+        await queue.publish(item.envelope);
+        succeededIds.push(item.id);
+      } catch {
+        failedItems.push({ id: item.id, dispatchAttempts: item.dispatchAttempts });
+      }
+    }
+  }
+
+  if (succeededIds.length > 0) {
+    const firstId = succeededIds[0];
+    await db
+      .update(jobExecutionsTable)
+      .set({ dispatchPending: false, dispatchLeaseToken: null, dispatchLeaseExpiresAt: null })
+      .where(
+        and(
+          succeededIds.length === 1 && firstId
+            ? eq(jobExecutionsTable.id, firstId)
+            : inArray(jobExecutionsTable.id, succeededIds),
+          eq(jobExecutionsTable.dispatchLeaseToken, token),
+        ),
+      );
+  }
+
+  if (failedItems.length > 0) {
+    const retryGroups = new Map<number, string[]>();
+    for (const item of failedItems) {
       logger.error('Job publication pending retry', {
-        jobId: id,
-        attempt: dispatchAttempts + 1,
+        jobId: item.id,
+        attempt: item.dispatchAttempts + 1,
       });
+      let ids = retryGroups.get(item.dispatchAttempts);
+      if (!ids) {
+        ids = [];
+        retryGroups.set(item.dispatchAttempts, ids);
+      }
+      ids.push(item.id);
+    }
+    const nowMs = Date.now();
+    for (const [dispatchAttempts, ids] of retryGroups) {
+      const firstId = ids[0];
       await db
         .update(jobExecutionsTable)
         .set({
@@ -157,13 +208,19 @@ export async function publishPendingJobs(
           dispatchLeaseExpiresAt: null,
           dispatchAttempts: dispatchAttempts + 1,
           dispatchAfter: new Date(
-            Date.now() + Math.min(60000, 1000 * 2 ** Math.min(dispatchAttempts, 6)),
+            nowMs + Math.min(60000, 1000 * 2 ** Math.min(dispatchAttempts, 6)),
           ),
         })
         .where(
-          and(eq(jobExecutionsTable.id, id), eq(jobExecutionsTable.dispatchLeaseToken, token)),
+          and(
+            ids.length === 1 && firstId
+              ? eq(jobExecutionsTable.id, firstId)
+              : inArray(jobExecutionsTable.id, ids),
+            eq(jobExecutionsTable.dispatchLeaseToken, token),
+          ),
         );
     }
   }
-  return count;
+
+  return succeededIds.length;
 }
