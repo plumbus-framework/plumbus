@@ -28,17 +28,17 @@ import type {
   TransactionScope,
 } from '../types/context.js';
 import { evaluateAccess } from './authorization.js';
-import { shouldUseTransactionalOutbox } from './transactional-outbox.js';
 import { getCanonicalCapabilityName } from './canonical-name.js';
 import {
+  attachInputValidation,
   type CapabilityResult,
   type ExecuteCapabilityOptions,
   type ExecutionFailure,
   type ExecutionResult,
-  attachPrevalidatedInput,
   executeCapability,
   recordAudit,
 } from './capability-executor.js';
+import { shouldUseTransactionalOutbox } from './transactional-outbox.js';
 
 /** Longest idempotency key accepted (characters). */
 export const MAX_IDEMPOTENCY_KEY_LENGTH = 255;
@@ -239,17 +239,7 @@ function isolateValidatedValue(
     seen.set(obj, result);
     return { ok: true, value: result };
   }
-  if (proto === Buffer.prototype && Buffer.isBuffer(obj)) {
-    if (
-      Object.getOwnPropertySymbols(obj).length > 0 ||
-      Object.getOwnPropertyNames(obj).length !== obj.length
-    ) {
-      return { ok: false };
-    }
-    const copy = Buffer.from(obj);
-    seen.set(obj, copy);
-    return { ok: true, value: copy };
-  }
+  // Buffers are views too. Enumerating their property names allocates a string per byte.
   if (ArrayBuffer.isView(obj) || obj instanceof ArrayBuffer) {
     return { ok: false };
   }
@@ -344,9 +334,9 @@ function isolateValidatedValue(
  * reference-preserving schemas (such as `z.custom` or `z.any().refine`) across an async
  * `store.claim()` cannot alter the payload between hashing and handler execution.
  * Requires exact built-in prototypes, preserves shared object references, and rejects
- * non-enumerable/symbol/accessor properties, subclasses, non-Buffer binary views, cycles,
- * and excessive nesting depth (`{ ok: false }`). In those cases `runIdempotent` verifies the
- * post-claim payload hash against the claimed hash instead of cloning or re-parsing.
+ * non-enumerable/symbol/accessor properties, subclasses, binary views (including Buffers), cycles,
+ * and excessive nesting depth (`{ ok: false }`). Those values require fresh validation
+ * and hash verification immediately before invoking the handler.
  */
 function tryIsolateValidatedInput(value: unknown): IsolateResult {
   try {
@@ -389,17 +379,27 @@ export async function runIdempotent<T>(
   if (!parsed.success) {
     const result = await execute(
       ctx,
-      attachPrevalidatedInput({}, { status: 'invalid', capability, issues: parsed.error.issues }),
+      attachInputValidation({}, { status: 'invalid', capability, issues: parsed.error.issues }),
     );
     return result.success ? { ...result, replayed: false } : result;
   }
 
-  if (!evaluateAccess(capability.access, ctx.auth).allowed) {
+  const executeWithoutClaim = async (): Promise<IdempotentCapabilityResult<T>> => {
+    const snapshot = tryIsolateValidatedInput(parsed.data);
     const result = await execute(
       ctx,
-      attachPrevalidatedInput({}, { status: 'valid', capability, input: parsed.data }),
+      attachInputValidation(
+        {},
+        snapshot.ok
+          ? { status: 'valid', capability, input: snapshot.value }
+          : { status: 'revalidate', capability },
+      ),
     );
     return result.success ? { ...result, replayed: false } : result;
+  };
+
+  if (!evaluateAccess(capability.access, ctx.auth).allowed) {
+    return executeWithoutClaim();
   }
 
   const principal: IdempotencyPrincipal = {
@@ -416,11 +416,7 @@ export async function runIdempotent<T>(
         }),
       );
     }
-    const result = await execute(
-      ctx,
-      attachPrevalidatedInput({}, { status: 'valid', capability, input: parsed.data }),
-    );
-    return result.success ? { ...result, replayed: false } : result;
+    return executeWithoutClaim();
   }
 
   // `commit: 'transactional'`: refuse before anything runs when the promise cannot be kept.
@@ -473,32 +469,40 @@ export async function runIdempotent<T>(
     );
   };
 
+  const isolated = tryIsolateValidatedInput(parsed.data);
+  const hashSnapshot = distinctHashInput ? tryIsolateValidatedInput(hashedData) : isolated;
+  const hashData = hashSnapshot.ok ? hashSnapshot.value : hashedData;
   let payloadHash: string;
+  let executionHash: string;
   try {
-    payloadHash = computePayloadHash(hashedData);
+    payloadHash = computePayloadHash(hashData);
+    executionHash =
+      !isolated.ok && distinctHashInput ? computePayloadHash(parsed.data) : payloadHash;
   } catch (err) {
     return hashErrorFailure(err);
   }
 
-  // Snapshot after access, anonymous, and guarded hashing checks so denied/anonymous callers
-  // and unhashable inputs never pay for or traverse isolation.
-  const isolated = tryIsolateValidatedInput(parsed.data);
-  let preClaimDataHash: string | undefined;
-  if (!isolated.ok) {
-    if (!distinctHashInput) {
-      preClaimDataHash = payloadHash;
-    } else {
-      try {
-        preClaimDataHash = computePayloadHash(parsed.data);
-      } catch (err) {
-        return hashErrorFailure(err);
-      }
+  // Keep legacy encoding off the common path. If no snapshot is possible, capture
+  // the alternate digest now, before either a pending call or the store can yield.
+  const fallbackHash = hashSnapshot.ok ? undefined : alternateHash(hashData, legacyPrimary);
+  const verify = (input: unknown): void => {
+    let current: string;
+    try {
+      current = computePayloadHash(input);
+    } catch (err) {
+      throw hashErrorFailure(err).error;
     }
-  }
-
-  const executionInput = isolated.ok ? isolated.value : parsed.data;
-  const attachValidInput = <TOpts extends ExecuteCapabilityOptions>(opts: TOpts): TOpts =>
-    attachPrevalidatedInput(opts, { status: 'valid', capability, input: executionInput });
+    if (current !== executionHash) {
+      throw new IdempotencyConflictError('payload', { capability: canonicalName });
+    }
+  };
+  const executionOptions = (opts: ExecuteCapabilityOptions) =>
+    attachInputValidation(
+      opts,
+      isolated.ok
+        ? { status: 'valid', capability, input: isolated.value }
+        : { status: 'revalidate', capability, verify },
+    );
 
   // Centralized authorization recheck across every replay path (transaction-local pending,
   // direct store replay, and in-flight wait completion).
@@ -506,7 +510,7 @@ export async function runIdempotent<T>(
     record: Pick<IdempotencyRecord, 'result' | 'correlationId'>,
   ): Promise<IdempotentCapabilityResult<T>> => {
     if (!evaluateAccess(capability.access, ctx.auth).allowed) {
-      const result = await execute(ctx, attachValidInput({}));
+      const result = await execute(ctx, executionOptions({}));
       return result.success ? { ...result, replayed: false } : result;
     }
     return replay(ctx, capability, canonicalName, record);
@@ -596,7 +600,9 @@ export async function runIdempotent<T>(
       // (version 2 is domain-separated; both are 64 hex chars), so a second claim with the
       // other version only matches a row of that version — it never lets a version 2 row of
       // another input through.
-      const alternate = alternateHash(hashedData, legacyPrimary);
+      const alternate = hashSnapshot.ok
+        ? alternateHash(hashSnapshot.value, legacyPrimary)
+        : fallbackHash;
       if (alternate !== undefined) {
         const retried = await store.claim(storeKey, alternate, principal, claimArgs);
         if (retried.status !== 'conflict') {
@@ -686,27 +692,22 @@ export async function runIdempotent<T>(
     if (sharedScope !== undefined) sharedScope.rollbackOnly ??= { reason };
   };
 
-  // For non-detachable validated inputs, verify after `await store.claim(...)` that in-process
-  // mutations did not alter the payload between hashing and handler execution.
+  // Preserve the payload conflict for mutations during claim. Transaction setup can
+  // yield again, so the executor also verifies the freshly parsed handler input.
   if (!isolated.ok) {
-    let postClaimHash: string;
     try {
-      postClaimHash = computePayloadHash(parsed.data);
+      verify(parsed.data);
     } catch (err) {
       release({ status: 'failed' });
       await abort();
-      return hashErrorFailure(err);
-    }
-    if (postClaimHash !== preClaimDataHash) {
-      release({ status: 'failed' });
-      await abort();
-      return failure(new IdempotencyConflictError('payload', { capability: canonicalName }));
+      if (isPlumbusError(err)) return failure(err);
+      throw err;
     }
   }
 
   let result: CapabilityResult<T>;
   try {
-    result = await execute(execCtx, attachValidInput({ beforeCommit: storeInTransaction }));
+    result = await execute(execCtx, executionOptions({ beforeCommit: storeInTransaction }));
     // Inside its caller's transaction the call has no commit of its own.
     if (result.success && deferred !== undefined && sharedScope !== undefined) {
       try {

@@ -220,4 +220,21 @@ describe('zodToOpenApiSchema', () => {
     const clonedSelf = cloneJsonSchema({ item: selfReturning });
     expect(JSON.parse(JSON.stringify(clonedSelf))).toEqual({ item: { x: 1 } });
   });
+
+  it('pins z.late.object() shapes to a single shape() read per conversion even when shape() flips on every call', () => {
+    let calls = 0;
+    const flipping = z.late.object(() => {
+      calls += 1;
+      return calls % 2 === 1 ? { odd: z.string() } : { even: z.number() };
+    });
+
+    const first = zodToOpenApiSchema(flipping);
+    expect(calls).toBe(1);
+    expect(Object.keys((first.properties ?? {}) as object)).toEqual(['odd']);
+
+    // Second call reads shape() once (invalidating the cache and building with that same read).
+    const second = zodToOpenApiSchema(flipping);
+    expect(calls).toBe(2);
+    expect(Object.keys((second.properties ?? {}) as object)).toEqual(['even']);
+  });
 });

@@ -13,7 +13,7 @@ import {
   createInMemoryIdempotencyStore,
   type IdempotencyStore,
 } from '../../idempotency/index.js';
-import { createTestContext, mockAudit, type MockAuditService } from '../../testing/index.js';
+import { createTestContext, type MockAuditService, mockAudit } from '../../testing/index.js';
 import type { CapabilityContract } from '../../types/capability.js';
 import type { TransactionScope } from '../../types/context.js';
 import { executeCapability } from '../capability-executor.js';
@@ -1291,7 +1291,8 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     });
     expect(seenClass).toEqual([25]);
 
-    // 3. Class-producing transform runs EXACTLY ONCE (no double transform on non-detachable output).
+    // 3. Non-detachable class-producing transform revalidates inside the execution boundary
+    //    so mutations during claim or transaction setup cannot slip through.
     class Box {
       constructor(public readonly value: number) {}
       triple(): number {
@@ -1321,14 +1322,39 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       boxCap,
       ctxFor(),
       { n: 7 },
-      { key: 'box-once', store: classStore },
+      { key: 'box-revalidate', store: classStore },
     );
     expect(boxRes).toMatchObject({
       success: true,
       replayed: false,
       data: { tripled: 21, isBox: true },
     });
-    expect(boxTransformRuns).toBe(1);
+    expect(boxTransformRuns).toBe(2);
+
+    // 4. Buffers return `{ ok: false }` directly from isolation without per-byte property enumeration
+    const bufCap = defineCapability({
+      name: 'bufAction',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'required', ttl: '1h' },
+      input: z.object({ data: z.instanceof(Buffer) }),
+      output: z.object({ len: z.number() }),
+      effects,
+      handler: async (_ctx, input) => ({ len: input.data.byteLength }),
+    });
+    const largeBuf = Buffer.alloc(65_536, 0x41);
+    const bufRes = await executeIdempotent(
+      bufCap,
+      ctxFor(),
+      { data: largeBuf },
+      { key: 'buf-large', store: classStore },
+    );
+    expect(bufRes).toMatchObject({
+      success: true,
+      replayed: false,
+      data: { len: 65_536 },
+    });
   });
 
   it('handles deeply nested inputs (depth 3,000 and 8,000) without RangeError for allowed, denied, and anonymous callers', async () => {

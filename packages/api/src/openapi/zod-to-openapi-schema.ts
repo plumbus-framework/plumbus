@@ -1,10 +1,21 @@
 import type { z } from 'zod';
-import { zodToJsonSchema } from 'zod-to-json-schema';
+import { ignoreOverride, parseDef, zodToJsonSchema } from 'zod-to-json-schema';
 
 /** Live shape guard checked on cache hits to catch `z.late.object()` or mutated shapes. */
 interface ObjectShapeGuard {
-  shapeFn: () => unknown;
+  def: z.ZodObjectDef;
   expectedFields: readonly [string, unknown][];
+}
+
+/** Per conversion, reuse every shape read by a live guard, including on invalidation. */
+type ShapeSnapshots = Map<z.ZodTypeDef, z.ZodRawShape>;
+
+function readShape(def: z.ZodObjectDef, snapshots: ShapeSnapshots): z.ZodRawShape {
+  const previous = snapshots.get(def);
+  if (previous !== undefined) return previous;
+  const shape = def.shape();
+  snapshots.set(def, shape);
+  return shape;
 }
 
 /** @internal Cached schema conversion + pre-indexed object metadata. */
@@ -48,6 +59,7 @@ function isCacheableZodSchema(
   schema: unknown,
   visited: Set<unknown>,
   guards: ObjectShapeGuard[],
+  snapshots: ShapeSnapshots,
 ): boolean {
   if (schema === null || typeof schema !== 'object') {
     return false;
@@ -72,28 +84,28 @@ function isCacheableZodSchema(
   switch (typeName) {
     case 'ZodArray':
     case 'ZodBranded':
-      return isCacheableZodSchema(def.type, visited, guards);
+      return isCacheableZodSchema(def.type, visited, guards, snapshots);
     case 'ZodOptional':
     case 'ZodNullable':
     case 'ZodReadonly':
     case 'ZodPromise':
-      return isCacheableZodSchema(def.innerType, visited, guards);
+      return isCacheableZodSchema(def.innerType, visited, guards, snapshots);
     case 'ZodPipeline':
       return (
-        isCacheableZodSchema(def.in, visited, guards) &&
-        isCacheableZodSchema(def.out, visited, guards)
+        isCacheableZodSchema(def.in, visited, guards, snapshots) &&
+        isCacheableZodSchema(def.out, visited, guards, snapshots)
       );
     case 'ZodIntersection':
       return (
-        isCacheableZodSchema(def.left, visited, guards) &&
-        isCacheableZodSchema(def.right, visited, guards)
+        isCacheableZodSchema(def.left, visited, guards, snapshots) &&
+        isCacheableZodSchema(def.right, visited, guards, snapshots)
       );
     case 'ZodUnion':
     case 'ZodDiscriminatedUnion': {
       const options = def.options;
       if (!Array.isArray(options)) return false;
       for (const option of options) {
-        if (!isCacheableZodSchema(option, visited, guards)) return false;
+        if (!isCacheableZodSchema(option, visited, guards, snapshots)) return false;
       }
       return true;
     }
@@ -101,27 +113,22 @@ function isCacheableZodSchema(
       const items = def.items;
       if (!Array.isArray(items)) return false;
       for (const item of items) {
-        if (!isCacheableZodSchema(item, visited, guards)) return false;
+        if (!isCacheableZodSchema(item, visited, guards, snapshots)) return false;
       }
-      return def.rest == null || isCacheableZodSchema(def.rest, visited, guards);
+      return def.rest == null || isCacheableZodSchema(def.rest, visited, guards, snapshots);
     }
     case 'ZodRecord':
     case 'ZodMap':
       return (
-        isCacheableZodSchema(def.keyType, visited, guards) &&
-        isCacheableZodSchema(def.valueType, visited, guards)
+        isCacheableZodSchema(def.keyType, visited, guards, snapshots) &&
+        isCacheableZodSchema(def.valueType, visited, guards, snapshots)
       );
     case 'ZodSet':
-      return isCacheableZodSchema(def.valueType, visited, guards);
+      return isCacheableZodSchema(def.valueType, visited, guards, snapshots);
     case 'ZodObject': {
       if (typeof def.shape !== 'function') return false;
-      const shapeFn = def.shape as () => unknown;
-      let shape: unknown;
-      try {
-        shape = shapeFn();
-      } catch {
-        return false;
-      }
+      const objectDef = (schema as z.AnyZodObject)._def;
+      const shape = readShape(objectDef, snapshots);
       if (shape === null || typeof shape !== 'object') {
         return false;
       }
@@ -133,7 +140,7 @@ function isCacheableZodSchema(
         return false;
       }
       const keys = Object.keys(shape);
-      const expectedFields: [string, unknown][] = [];
+      const expectedFields: [string, z.ZodTypeAny][] = [];
       for (let i = 0; i < keys.length; i++) {
         const key = keys[i];
         if (key === undefined) continue;
@@ -142,12 +149,14 @@ function isCacheableZodSchema(
           return false;
         }
         expectedFields.push([key, desc.value]);
-        if (!isCacheableZodSchema(desc.value, visited, guards)) {
-          return false;
-        }
       }
-      guards.push({ shapeFn, expectedFields });
-      return def.catchall == null || isCacheableZodSchema(def.catchall, visited, guards);
+      // Pin the same field references for conversion and for the next cache lookup.
+      snapshots.set(objectDef, Object.fromEntries(expectedFields));
+      guards.push({ def: objectDef, expectedFields });
+      for (const [, field] of expectedFields) {
+        if (!isCacheableZodSchema(field, visited, guards, snapshots)) return false;
+      }
+      return def.catchall == null || isCacheableZodSchema(def.catchall, visited, guards, snapshots);
     }
     default:
       // Includes ZodDefault, ZodLazy, ZodEffects, ZodCatch, ZodFunction, and any custom/unknown types.
@@ -155,17 +164,15 @@ function isCacheableZodSchema(
   }
 }
 
-function areShapeGuardsValid(guards: readonly ObjectShapeGuard[] | undefined): boolean {
+function areShapeGuardsValid(
+  guards: readonly ObjectShapeGuard[] | undefined,
+  snapshots: ShapeSnapshots,
+): boolean {
   if (guards === undefined || guards.length === 0) return true;
   for (let i = 0; i < guards.length; i++) {
     const guard = guards[i];
     if (guard === undefined) continue;
-    let shape: unknown;
-    try {
-      shape = guard.shapeFn();
-    } catch {
-      return false;
-    }
+    const shape = readShape(guard.def, snapshots);
     if (shape === null || typeof shape !== 'object') return false;
     const proto = Object.getPrototypeOf(shape);
     if (proto !== Object.prototype && proto !== null) return false;
@@ -275,10 +282,24 @@ export function cloneJsonSchema<T>(value: T): T {
   return cloneJsonSchemaInternal(value, '', new Set(), true) as T;
 }
 
-function buildOpenApiEntry(schema: z.ZodTypeAny): CachedOpenApiSchemaEntry {
+function buildOpenApiEntry(
+  schema: z.ZodTypeAny,
+  snapshots: ShapeSnapshots,
+): CachedOpenApiSchemaEntry {
+  // Redirect only captured definitions. parseDef handles metadata and recursion as usual,
+  // and the application-owned Zod definitions are never modified (they may be frozen).
+  const pinned = new Map<z.ZodTypeDef, z.ZodTypeDef>();
+  for (const [def, shape] of snapshots) {
+    const copy = { ...def, shape: () => shape };
+    pinned.set(def, copy);
+  }
   const json = zodToJsonSchema(schema, {
     $refStrategy: 'none',
     target: 'openApi3',
+    override: (def, refs, _seen, forceResolution) => {
+      const copy = pinned.get(def);
+      return copy ? parseDef(copy, refs, forceResolution) : ignoreOverride;
+    },
   }) as Record<string, unknown>;
   const isObject =
     json.type === 'object' && typeof json.properties === 'object' && json.properties !== null;
@@ -295,16 +316,18 @@ function resolveOpenApiEntry(schema: z.ZodTypeAny): {
   entry: CachedOpenApiSchemaEntry;
   cached: boolean;
 } {
+  const snapshots: ShapeSnapshots = new Map();
   const existing = openApiSchemaCache.get(schema);
   if (existing !== undefined) {
-    if (areShapeGuardsValid(existing.shapeGuards)) {
+    if (areShapeGuardsValid(existing.shapeGuards, snapshots)) {
       return { entry: existing, cached: true };
     }
     openApiSchemaCache.delete(schema);
   }
-  const entry = buildOpenApiEntry(schema);
   const guards: ObjectShapeGuard[] = [];
-  if (isCacheableZodSchema(schema, new Set(), guards)) {
+  const cacheable = isCacheableZodSchema(schema, new Set(), guards, snapshots);
+  const entry = buildOpenApiEntry(schema, snapshots);
+  if (cacheable) {
     if (guards.length > 0) {
       entry.shapeGuards = guards;
     }
