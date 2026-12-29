@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Added
+
+- **Compiled server-side translation templates.** `TranslationRegistry` and `createTranslationService` lazily compile and cache ICU MessageFormat templates per locale and key, support exact `=N` plural selectors (`=0`, `=1`, `=-1`), invalidate caches automatically on `register()` / `registerAll()`, preserve `TranslationRegistry` subclass `t()` overrides and spies, and use own-property lookups (`Object.hasOwn`) so prototype placeholder names never leak `Object.prototype`.
+- **Lazy CLI command loading.** `createCli()` registers command metadata via `registerLazyCommands()` and dynamically imports heavy command modules only when invoked, preserving full Commander command-tree parity, `--` pass-through arguments, and `plumbus test --all` delegation.
+
+### Changed
+
+- **O(L × K) `defineTranslation()` validation and freezing.** Single-pass key parity and string-value validation with fast freezing for validated locale catalogs while still deeply freezing extra properties and undeclared locale catalogs.
+
 ### Performance
 
 - **Per-request execution hot path.** Replaced eager per-entity `Object.defineProperty` loops in `EntityRegistry.createDataService()` with a lazy `Proxy` (with precomputed per-entity field metadata and full JS Proxy invariants), cached `Set` lookups for frozen data-only `roles` and `serviceAccounts` arrays in `evaluateAccess()`, hoisted Zod claim schemas and cached the derived HMAC key (tracking live `config.secret` rotation) in `createJwtAdapter()`, cached Drizzle table columns and avoided `flatMap` wrapper allocations in `Repository.findMany`/`findManyFields` (preserving shallow-copy isolation), compiled per-route query coercion maps and locale resolvers with mutable `supportedLocales` invalidation in `route-generator.ts`, and accepted precomputed `ReadonlySet<string>` `maskKeys` in `createStructuredLogger()` / `withLogMasking()`.

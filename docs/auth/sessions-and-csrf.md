@@ -19,6 +19,8 @@ Login **binding** cookies always use `SameSite=Lax` so they are sent on the OIDC
 
 The store indexes sessions by **HMAC(cookie value)** so raw tokens never appear in PostgreSQL.
 
+Each runtime (`SessionManager`) backed by static `createStorageProtection()` keeps a per-runtime in-process LRU cache of up to **4,096** decrypted session principals keyed by `(applicationId, sessionRef, principalEnvelope)`. Decrypted `userId`, `subject`, and `csrfToken` values remain in process memory until LRU-evicted, removed on logout/expiry/revocation, or process exit; key rotation requires constructing a new runtime/session manager. Store lookup, expiry checks, CSRF checks, and `resolveAuthorization` still execute on every request.
+
 ---
 
 ## Authentication flow per request

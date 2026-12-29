@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Performance & Security
+
+- **O(1) memory session store capacity eviction.** `createMemorySessionStore` now tracks the earliest session expiry (`minExpiresAt`) so full expiry sweeps at capacity are skipped in O(1) when no entry can have expired yet, and defensively clones `createdAt`/`expiresAt` `Date` instances on insert and read so external mutations cannot invalidate expiry tracking.
+- **Per-runtime decrypted-principal LRU cache.** `SessionManager` instances backed by static `createStorageProtection()` now cache up to 4,096 deeply frozen decrypted session principal payloads per runtime (evicted on LRU pressure, logout, expiry, or revocation), while still running store lookup, expiry checks, Origin/CSRF verification, and `resolveAuthorization` fresh on every request. Static protection identity is tracked in a module-private `WeakSet` with encapsulated, cloned internal key material so object spreads or external keyring buffer mutations cannot forge or poison the cache. Key rotation requires constructing a new runtime/session manager.
+- **Per-request auth fast paths.** Optimized canonical AAD serialization, pre-created the composite request authenticator across `initialize()`, added an exact-origin fast path for CSRF Origin checks, optimized `withTimeout()` to defer timer allocation for already-settled/synchronous promises while strictly enforcing entry monotonic deadlines, and added single-pass UTF-8 byte-length validation in resolver execution.
+
 ## 0.3.3 — 2026-12-13
 
 Security fixes. **No required migration and no required configuration:** an app upgraded from 0.3.2 without other changes keeps starting and logging in. **One behaviour change can reach legitimate traffic:** login starts above 60 per minute from one **public** client address now get `429` (see Behaviour changes; opt out with `transactions.loginStartLimit: false`). The other changes take effect only at store capacity limits. Migration `0002_auth_login_transaction_client_bucket.sql` is recommended (see Migration). Peer ranges are unchanged; upgrade `drizzle-orm` to 0.45.2+ for GHSA-gpj5-g38j-94v9 (the peer range `^0.45.1` still admits 0.45.1, so pinned installs keep resolving).
