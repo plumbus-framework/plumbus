@@ -55,14 +55,12 @@ export interface JsonWebKey {
 }
 
 interface JwksCache {
-  keys: JsonWebKey[];
   keysByKid: Map<string, JsonWebKey>;
   defaultSigningKey: JsonWebKey | undefined;
   expiresAt: number;
 }
 
 const EMPTY_JWKS_CACHE: JwksCache = {
-  keys: [],
   keysByKid: new Map(),
   defaultSigningKey: undefined,
   expiresAt: 0,
@@ -100,30 +98,32 @@ const tokenCacheTtlSecondsSchema = z
 const jwkEntrySchema = z
   .object({
     kty: z.string(),
-    kid: z.string().optional(),
-    alg: z.string().optional(),
-    use: z.string().optional(),
-    n: z.string().optional(),
-    e: z.string().optional(),
-    x: z.string().optional(),
-    y: z.string().optional(),
-    crv: z.string().optional(),
   })
-  .passthrough();
+  .passthrough()
+  .transform((raw): JsonWebKey => {
+    const key: JsonWebKey = { kty: raw.kty };
+    if (typeof raw.kid === 'string') key.kid = raw.kid;
+    if (typeof raw.alg === 'string') key.alg = raw.alg;
+    if (typeof raw.use === 'string') key.use = raw.use;
+    if (typeof raw.n === 'string') key.n = raw.n;
+    if (typeof raw.e === 'string') key.e = raw.e;
+    if (typeof raw.x === 'string') key.x = raw.x;
+    if (typeof raw.y === 'string') key.y = raw.y;
+    if (typeof raw.crv === 'string') key.crv = raw.crv;
+    return key;
+  });
 
 const jwksResponseSchema = z.object({
-  keys: z.array(z.unknown()).optional(),
+  keys: z.array(z.unknown()),
 });
 
 function buildJwksCache(rawKeys: readonly unknown[], expiresAt: number): JwksCache {
-  const keys: JsonWebKey[] = [];
   const keysByKid = new Map<string, JsonWebKey>();
   let defaultSigningKey: JsonWebKey | undefined;
   for (const rawKey of rawKeys) {
     const parsed = jwkEntrySchema.safeParse(rawKey);
     if (!parsed.success) continue;
-    const key: JsonWebKey = parsed.data;
-    keys.push(key);
+    const key = parsed.data;
     if (key.kid && key.use !== 'enc' && !keysByKid.has(key.kid)) {
       keysByKid.set(key.kid, key);
     }
@@ -131,7 +131,7 @@ function buildJwksCache(rawKeys: readonly unknown[], expiresAt: number): JwksCac
       defaultSigningKey = key;
     }
   }
-  return { keys, keysByKid, defaultSigningKey, expiresAt };
+  return { keysByKid, defaultSigningKey, expiresAt };
 }
 
 function hashToken(token: string): string {
@@ -213,8 +213,10 @@ export function createOidcAdapter(config: OidcAdapterConfig): AuthAdapter {
       const response = await fetchFn(jwksUri, { signal: AbortSignal.timeout(10_000) });
       if (!response.ok) throw new Error(`JWKS fetch failed: ${response.status}`);
       const parsedJwks = jwksResponseSchema.safeParse(await response.json());
-      const rawKeys = parsedJwks.success ? (parsedJwks.data.keys ?? []) : [];
-      const nextCache = buildJwksCache(rawKeys, Date.now() + cacheTtl);
+      if (!parsedJwks.success) {
+        throw new Error('JWKS response missing valid keys array');
+      }
+      const nextCache = buildJwksCache(parsedJwks.data.keys, Date.now() + cacheTtl);
       jwksCache = nextCache;
       verifiedTokenCache.clear();
       return nextCache;
