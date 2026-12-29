@@ -4,6 +4,8 @@
 
 ### Performance & Reliability
 
+- **Composite indexes on `McpTask` entities.** `mcpTaskEntity` now defines `['userId', 'status']` and `mcpTaskEntityWithSessionBinding` defines `['userId', 'status']` and `['userId', 'sessionBinding']`. Existing deployments continue working without migrating, and running `plumbus migrate generate` + `plumbus migrate apply` activates the new indexes (on large tables, consider `CREATE INDEX CONCURRENTLY` because plain `CREATE INDEX` blocks concurrent writes while building).
+- **Bounded-concurrency session binding cleanup & parallel task queries.** `clearSessionBinding` clears durable bindings with a process-wide cap of 4 concurrent updates (avoiding PostgreSQL pool starvation when multiple sessions close together), `findLiveTaskIds` batches chunk lookups with bounded concurrency (8), durable `tasks/list` fetches session and unbound pages in parallel, and `tasks/cancel` reuses the row returned by `markStatus`.
 - **Single-pass stateful session eviction.** Capacity eviction at `maxSessions` now selects a victim in one pass over active sessions (`O(S + P)`) while preserving exact LRU and per-principal fairness order.
 - **Dropped-connection cleanup on `initialize` and SSE streams.** Already-closed sockets bail out before `admitSession` (preventing a disconnected client from evicting a live idle session), and mid-handshake or mid-stream disconnects always release pending reservations and `inFlight` tracking.
 - **Concurrent OAuth batch scope checks.** `missingScopeRequirement` now evaluates `isToolAvailable` concurrently across distinct tools in a JSON-RPC batch (up to `MCP_MAX_BATCH_SIZE`, 100 calls at once) while preserving deterministic scope ordering.
