@@ -1672,6 +1672,103 @@ describe('zodToProviderJsonSchema', () => {
       expect(retBytesDef).toEqual({ 0: 1, 1: 2 });
       if (retBytesDef) retBytesDef[0] = 9;
       expect(typedDefSchema.parse({}).bytes[0]).toBe(1);
+
+      // 13. Warm invalidation evaluates unvisited siblings in exact left-to-right order (Astra R16 #1)
+      let onAccSwap = false;
+      let detachedCGets = 0;
+      const orderedShape: Record<string, z.ZodTypeAny> = {};
+      orderedShape.a = z.late.object(() => {
+        if (onAccSwap) {
+          Object.defineProperty(orderedShape, 'b', {
+            enumerable: true,
+            configurable: true,
+            get() {
+              orderedShape.c = z.boolean();
+              return z.number();
+            },
+          });
+        }
+        return { x: z.string() };
+      });
+      orderedShape.b = z.string();
+      orderedShape.c = z.late.object(() => {
+        if (onAccSwap) {
+          detachedCGets += 1;
+          throw new Error('detached c getter must not run');
+        }
+        return { y: z.string() };
+      });
+      const orderedSchema = z.object(orderedShape);
+      zodToProviderJsonSchema(orderedSchema, { keepConstraints });
+      onAccSwap = true;
+      const orderedRes = zodToProviderJsonSchema(orderedSchema, { keepConstraints });
+      expect(detachedCGets).toBe(0);
+      expect((orderedRes.schema.properties as Record<string, { type?: string }>).b?.type).toBe(
+        'number',
+      );
+      expect((orderedRes.schema.properties as Record<string, { type?: string }>).c?.type).toBe(
+        'boolean',
+      );
+
+      // 13b. Deleting `b` in `a` then restoring `b` in `c` omits `b` (matching origin/main)
+      let onDelRestore = false;
+      const delRestoreShape: Record<string, z.ZodTypeAny> = {};
+      delRestoreShape.a = z.late.object(() => {
+        if (onDelRestore) delete delRestoreShape.b;
+        return { x: z.string() };
+      });
+      delRestoreShape.b = z.string();
+      delRestoreShape.c = z.late.object(() => {
+        if (onDelRestore) delRestoreShape.b = z.number();
+        return { y: z.string() };
+      });
+      const delRestoreSchema = z.object(delRestoreShape);
+      zodToProviderJsonSchema(delRestoreSchema, { keepConstraints });
+      onDelRestore = true;
+      const delRestoreRes = zodToProviderJsonSchema(delRestoreSchema, { keepConstraints });
+      expect((delRestoreRes.schema.properties as Record<string, unknown>).b).toBeUndefined();
+      expect(delRestoreRes.schema.required).not.toContain('b');
+
+      // 14. Deleting `b` in `a` while `d` deletes or replaces itself still keeps `d: object` (Opus R16 #1)
+      for (const mode of ['delete', 'replace'] as const) {
+        let active = false;
+        const selfMutShape: Record<string, z.ZodTypeAny> = {};
+        selfMutShape.a = z.late.object(() => {
+          if (active) delete selfMutShape.b;
+          return { x: z.string() };
+        });
+        selfMutShape.b = z.string();
+        selfMutShape.d = z.late.object(() => {
+          if (active) {
+            if (mode === 'delete') delete selfMutShape.d;
+            else selfMutShape.d = z.number();
+          }
+          return { z: z.string() };
+        });
+        const selfMutSchema = z.object(selfMutShape);
+        zodToProviderJsonSchema(selfMutSchema, { keepConstraints });
+        active = true;
+        const selfMutRes = zodToProviderJsonSchema(selfMutSchema, { keepConstraints });
+        expect((selfMutRes.schema.properties as Record<string, { type?: string }>).d?.type).toBe(
+          'object',
+        );
+      }
+
+      // 15. Cyclic default values clone back-references instead of aliasing the app object (Astra R16 #2)
+      const cyclicDef: Record<string, unknown> = { count: 1 };
+      cyclicDef.self = cyclicDef;
+      const cyclicSchema = z.object({
+        cfg: z.custom<Record<string, unknown>>().default(cyclicDef),
+      });
+      const cyclicRes = zodToProviderJsonSchema(cyclicSchema, { keepConstraints });
+      const retCyclic = (
+        cyclicRes.schema.properties as Record<string, { default?: Record<string, unknown> }>
+      ).cfg?.default;
+      expect(retCyclic).toBeDefined();
+      expect(retCyclic).not.toBe(cyclicDef);
+      expect(retCyclic?.self).toBe(retCyclic);
+      if (retCyclic) retCyclic.count = 42;
+      expect(cyclicDef.count).toBe(1);
     }
   });
 });

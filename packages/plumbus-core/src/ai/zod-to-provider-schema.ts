@@ -242,15 +242,15 @@ function normalizeSchemaNode(value: unknown, path: string, state: NormalizationS
 
   if (!state.keepConstraints) stripScalarLimits(schema);
 
-  function cloneDefaultValue(value: unknown, seen = new WeakSet<object>()): unknown {
+  function cloneDefaultValue(value: unknown, seen = new Map<object, unknown>()): unknown {
     if (value === null || typeof value !== 'object') return value;
-    if (seen.has(value)) return value;
+    if (seen.has(value)) return seen.get(value);
     if (value instanceof Date) return new Date(value.getTime());
     if (value instanceof RegExp) return new RegExp(value.source, value.flags);
     if (Array.isArray(value)) {
-      seen.add(value);
+      const out = new Array<unknown>(value.length);
+      seen.set(value, out);
       try {
-        const out = new Array<unknown>(value.length);
         for (let i = 0; i < value.length; i += 1) {
           out[i] = cloneDefaultValue(value[i], seen);
         }
@@ -259,9 +259,9 @@ function normalizeSchemaNode(value: unknown, path: string, state: NormalizationS
         seen.delete(value);
       }
     }
-    seen.add(value);
+    const out: Record<string, unknown> = {};
+    seen.set(value, out);
     try {
-      const out: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
         const cloned = cloneDefaultValue(v, seen);
         if (k === '__proto__') {
@@ -913,7 +913,7 @@ function inspectSchemaForCache(
       const snap = snapshotObjectShape(def, shapeFn, prefetchedShapes);
       snapshottedShapes.set(def, snap);
       const { rawShape, expectedFields } = snap;
-      if (expectedFields === null || rawShape === null) {
+      if (expectedFields === null || rawShape === null || snap.liveHybridShape !== undefined) {
         return false;
       }
 
@@ -947,8 +947,9 @@ function inspectSchemaForCache(
           }
         }
         const prevVisited = visitedFieldCounts.get(def) ?? 0;
-        if (i + 1 > prevVisited) {
-          visitedFieldCounts.set(def, i + 1);
+        const originalIndex = snap.originalKeys ? snap.originalKeys.indexOf(field[0]) : i;
+        if (originalIndex + 1 > prevVisited) {
+          visitedFieldCounts.set(def, originalIndex + 1);
         }
         const fieldSlot: AncestorSlotGuard = {
           kind: 'object',
@@ -1300,14 +1301,19 @@ export function zodToProviderJsonSchema(
   const objectGuards: ObjectShapeGuard[] = [];
   const collectionGuards: CollectionGuard[] = [];
   const snapshottedShapes = new Map<unknown, ObjectShapeSnapshot>();
-  let isCacheable = inspectSchemaForCache(
-    zodSchema,
-    objectGuards,
-    collectionGuards,
-    snapshottedShapes,
-    prefetchedShapes,
-    visitedFieldCounts,
-  );
+  // When warm validation already observed a mutation, skip speculative cache inspection so
+  // `zodToJsonSchema` evaluates remaining unvisited fields in exact original left-to-right
+  // order via `liveHybridShape` without invoking detached or out-of-order sibling getters.
+  let isCacheable = !warmHadMutation
+    ? inspectSchemaForCache(
+        zodSchema,
+        objectGuards,
+        collectionGuards,
+        snapshottedShapes,
+        prefetchedShapes,
+        visitedFieldCounts,
+      )
+    : false;
   const { owners: rawShapeOwners, shared: sharedRawShapes } = collectSharedRawShapes(
     prefetchedShapes,
     snapshottedShapes,
@@ -1319,11 +1325,9 @@ export function zodToProviderJsonSchema(
     sharedRawShapes,
     visitedFieldCounts,
   );
-  const prefetchMutated = refreshMutatedSnapshots(
-    prefetchedShapes,
-    sharedRawShapes,
-    visitedFieldCounts,
-  );
+  const prefetchMutated = !warmHadMutation
+    ? refreshMutatedSnapshots(prefetchedShapes, sharedRawShapes, visitedFieldCounts)
+    : false;
   if (warmHadMutation || inspectionMutated || prefetchMutated) {
     isCacheable = false;
   }
