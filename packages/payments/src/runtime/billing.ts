@@ -801,6 +801,7 @@ interface DbBridgeState {
   inFlightLookups: Map<string, Promise<CustomerLookupResult>>;
   seq: number;
   globalEpoch: number;
+  prunedFloor: number;
   keyEpoch: Map<string, number>;
   checkedAt: number | null;
   checking: Promise<void> | null;
@@ -832,18 +833,17 @@ function createAiUsageBridge(
   // database handle so distinct DBs never share lookups or cached customer ids.
   const dbStates = new WeakMap<AiUsageBridgeDb, DbBridgeState>();
   const activeDbStates = new Set<WeakRef<DbBridgeState>>();
-  let seenDbCount = 0;
 
   const getDbState = (db: AiUsageBridgeDb): DbBridgeState => {
     let state = dbStates.get(db);
     if (!state) {
-      seenDbCount++;
       state = {
         positiveCache: new Map(),
         negativeCache: new Map(),
         inFlightLookups: new Map(),
         seq: 0,
         globalEpoch: 0,
+        prunedFloor: 0,
         keyEpoch: new Map(),
         checkedAt: null,
         checking: null,
@@ -856,7 +856,8 @@ function createAiUsageBridge(
 
   const versionOf = (state: DbBridgeState, key: string): number => {
     const k = state.keyEpoch.get(key) ?? 0;
-    return k > state.globalEpoch ? k : state.globalEpoch;
+    const floor = state.globalEpoch > state.prunedFloor ? state.globalEpoch : state.prunedFloor;
+    return k > floor ? k : floor;
   };
 
   const bumpKey = (state: DbBridgeState, key: string): number => {
@@ -864,13 +865,18 @@ function createAiUsageBridge(
     state.keyEpoch.set(key, next);
     const epochLimit = Math.max(cacheMax * 4, 1_024);
     if (state.keyEpoch.size > epochLimit) {
-      for (const existingKey of state.keyEpoch.keys()) {
+      for (const [existingKey, existingEpoch] of state.keyEpoch) {
         if (
           existingKey !== key &&
           !state.positiveCache.has(existingKey) &&
           !state.negativeCache.has(existingKey) &&
           !state.inFlightLookups.has(existingKey)
         ) {
+          // Raise prunedFloor to the pruned epoch so an older detached async writer
+          // whose capturedSeq < existingEpoch can never resurrect a stale miss/id.
+          if (existingEpoch > state.prunedFloor) {
+            state.prunedFloor = existingEpoch;
+          }
           state.keyEpoch.delete(existingKey);
           if (state.keyEpoch.size <= epochLimit) break;
         }
@@ -958,38 +964,22 @@ function createAiUsageBridge(
     state.negativeCache.set(key, { expiresAt: now + negativeCacheTtlMs });
   };
 
-  // Invalidation & single-DB write-through:
-  // - When multiple database handles have used this bridge (`seenDbCount > 1`), never
-  //   write a customer id through across handles (we cannot establish which DB handle
-  //   originated the replacement); evict matching owner entries so each handle reads its
-  //   own database cleanly.
-  // - When a single database handle uses this bridge (`seenDbCount <= 1`) and an existing
-  //   provider customer is replaced (`previousProviderCustomerId !== null`), write through
-  //   only when the cached id matches `previousProviderCustomerId`; if the cached id
-  //   mismatches both previous and new ids (e.g. another process already rotated it), evict
-  //   it so the next call re-reads the current customer id.
-  // - When a billing customer is created or discovered (`previousProviderCustomerId === null`),
-  //   only negative entries and pending lookups are evicted; positive entries are never
-  //   overwritten across DB handles or by delayed callbacks.
+  // Eviction-only in-process invalidation:
+  // Because `onCustomerReplaced` receives no database handle identity, writing a provider
+  // customer id directly into bridge caches could contaminate another database handle that
+  // happens to cache the same owner/previous id. Evicting matching owner entries (and bumping
+  // the per-key epoch) ensures every database handle re-reads its own current customer id on
+  // the next call without cross-database leakage, stale replacements, or delayed overwrites.
   const cacheHandle: UsageBridgeCacheHandle = {
     onCustomerReplaced(change) {
       if (change.owner.ownerType !== ownerType) return;
       const key = cacheKeyOf(change.owner.tenantId, change.owner.ownerId, change.livemode);
-      const now = Date.now();
-      const singleDb = seenDbCount <= 1;
       forEachLiveDbState((state) => {
         bumpKey(state, key);
         state.inFlightLookups.delete(key);
         state.negativeCache.delete(key);
         if (change.previousProviderCustomerId !== null) {
-          const existing = state.positiveCache.get(key);
-          if (existing) {
-            if (singleDb && existing.customerId === change.previousProviderCustomerId) {
-              setCachedPositive(state, key, change.providerCustomerId, now);
-            } else if (existing.customerId !== change.providerCustomerId) {
-              state.positiveCache.delete(key);
-            }
-          }
+          state.positiveCache.delete(key);
         }
       });
     },
@@ -1063,9 +1053,9 @@ function createAiUsageBridge(
       } catch {
         // Leader failed: retry independently once so one transient failure does not
         // drop every concurrent waiter for this owner.
-        const retryVersion = versionOf(state, cacheKey);
+        const retrySeq = state.seq;
         const retry = await lookupCustomerId(db, tenantId, ownerId, livemode);
-        if (versionOf(state, cacheKey) === retryVersion) {
+        if (versionOf(state, cacheKey) <= retrySeq) {
           if (retry.status === 'found') {
             setCachedPositive(state, cacheKey, retry.customerId, Date.now());
           } else if (retry.status === 'missing') {
@@ -1075,10 +1065,10 @@ function createAiUsageBridge(
         return retry.status === 'found' ? retry.customerId : undefined;
       }
     }
-    const lookupVersion = versionOf(state, cacheKey);
+    const lookupSeq = state.seq;
     const promise = lookupCustomerId(db, tenantId, ownerId, livemode)
       .then((res) => {
-        if (versionOf(state, cacheKey) === lookupVersion) {
+        if (versionOf(state, cacheKey) <= lookupSeq) {
           if (res.status === 'found') {
             setCachedPositive(state, cacheKey, res.customerId, Date.now());
           } else if (res.status === 'missing') {
@@ -1178,11 +1168,11 @@ function createAiUsageBridge(
       for (const row of validated) {
         const key = cacheKeyOf(row.tenantId, row.ownerId, row.livemode);
         const hadInterveningChangeForKey = versionOf(state, key) > seqBefore;
-        // Always evict any matching pending lookup even when `key` is not yet cached,
-        // so calls arriving after a cross-process upgrade never join an older miss.
-        if (state.inFlightLookups.delete(key)) {
-          bumpKey(state, key);
-        }
+        // Always bump this owner's epoch (even when currently uncached) and evict any
+        // matching pending lookup so delayed async writers (`resubmit`, retries, misses)
+        // started before this replacement can never restore an obsolete id.
+        bumpKey(state, key);
+        state.inFlightLookups.delete(key);
         const pos = state.positiveCache.get(key);
         const neg = state.negativeCache.get(key);
         if (hadInterveningChangeForKey) {
@@ -1191,16 +1181,13 @@ function createAiUsageBridge(
           // differing entry so the next call re-reads the database cleanly.
           if (pos && pos.customerId !== row.providerCustomerId) {
             state.positiveCache.delete(key);
-            bumpKey(state, key);
           }
           if (neg) {
             state.negativeCache.delete(key);
-            bumpKey(state, key);
           }
           continue;
         }
         if (pos && pos.customerId !== row.providerCustomerId) {
-          bumpKey(state, key);
           state.positiveCache.set(key, {
             customerId: row.providerCustomerId,
             expiresAt: pos.expiresAt,
@@ -1338,7 +1325,7 @@ function createAiUsageBridge(
     if (fresh && fresh !== customerId) {
       try {
         await send(fresh);
-        if (versionOf(state, cacheKey) === retryVersion) {
+        if (versionOf(state, cacheKey) <= retryVersion) {
           setCachedPositive(state, cacheKey, fresh, Date.now());
         }
         return;
@@ -1408,7 +1395,7 @@ function createAiUsageBridge(
         `the provider has no customer ${current} either`,
       );
     }
-    if (versionOf(state, cacheKey) === resubmitVersion) {
+    if (versionOf(state, cacheKey) <= resubmitVersion) {
       setCachedPositive(state, cacheKey, current, Date.now());
     }
     return { status: 'resubmitted', customerId: current, identifier };

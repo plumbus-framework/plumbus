@@ -523,7 +523,7 @@ describe('usage and purchases', () => {
         requestId,
       });
 
-    it('writes the new provider customer through the cache during its TTL', async () => {
+    it('evicts the replaced provider customer from the cache during its TTL so the stale id is never metered again', async () => {
       const env = billingEnv();
       await subscribed(env, 'team', 1);
       const hook = env.payments.billing.aiUsageBridge({ meter: 'aiTokens', value: 'tokens' });
@@ -542,8 +542,8 @@ describe('usage and purchases', () => {
         customerId: row.providerCustomerId,
         identifier: 'plumbus-ai:ai-2',
       });
-      // Written through: no new lookup, and the stale id was never metered again.
-      expect(db.queries).toBe(1);
+      // Cache invalidated on replacement: next call re-reads its own DB, and the stale id was never metered again.
+      expect(db.queries).toBe(2);
       expect(env.fake.usage.filter((u) => u.customerId === old)).toHaveLength(1);
     });
 
@@ -2104,6 +2104,176 @@ describe('usage and purchases', () => {
         } finally {
           recordSpy.mockRestore();
         }
+      }
+
+      // 6. Cross-DB isolation even when ONLY DB B has ever used the bridge (Astra R4 #1)
+      {
+        const env = billingEnv();
+        await subscribed(env, 'team', 1);
+        const hook = env.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerRevalidateMs: 0,
+        });
+        const [initialRow] = await env.data.PaymentBillingCustomer.findMany({});
+        const sharedOldId = initialRow.providerCustomerId as string;
+        let dbBLookups = 0;
+        const dbBOnly = {
+          async execute() {
+            dbBLookups++;
+            return [{ provider_customer_id: sharedOldId }];
+          },
+        };
+        // Only DB B uses the bridge (DB A never calls hook)
+        await hook(makeRecord('only-b-1', 'tenant-a'), undefined, dbBOnly);
+        expect(dbBLookups).toBe(1);
+
+        // DB A replaces its lost customer -> must evict (never write DB A's new id into DB B)
+        env.fake.customers.delete(sharedOldId);
+        await env.payments.billing.purchase(env.ctx, {
+          description: 'Replace on unseen DB A',
+          currency: 'usd',
+          amount: 500,
+        });
+        await hook(makeRecord('only-b-2', 'tenant-a'), undefined, dbBOnly);
+        expect(dbBLookups).toBe(2);
+        expect(env.fake.usage.at(-1)).toMatchObject({
+          customerId: sharedOldId,
+          identifier: 'plumbus-ai:only-b-2',
+        });
+      }
+
+      // 7. Change check advances epoch even for uncached owners so delayed resubmit cannot restore old id (Astra R4 #2)
+      {
+        const env = billingEnv();
+        const hook = env.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerRevalidateMs: 5_000,
+        });
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(80_000_000);
+        let releaseResubmit!: () => void;
+        let resubmitStarted!: () => void;
+        let blockResubmit = true;
+        const rawRecordUsage = env.fake.recordUsage;
+        if (!rawRecordUsage) throw new Error('fake provider missing recordUsage');
+        const origRecord = rawRecordUsage.bind(env.fake);
+        const spy = vi.spyOn(env.fake, 'recordUsage').mockImplementation(async (input) => {
+          if (blockResubmit && input.identifier.startsWith('plumbus-ai-resubmit:')) {
+            blockResubmit = false;
+            resubmitStarted();
+            await new Promise<void>((r) => {
+              releaseResubmit = r;
+            });
+          }
+          return origRecord(input);
+        });
+        try {
+          let currentUncached = 'cus_uncached_old';
+          const db = {
+            async execute(query: unknown) {
+              const text = sqlTextOf(query);
+              if (text.includes('updated_at >')) {
+                return [
+                  {
+                    tenant_id: 'tenant-u',
+                    owner_id: 'tenant-u',
+                    livemode: false,
+                    provider_customer_id: 'cus_uncached_new',
+                  },
+                ];
+              }
+              const chunks = (query as { queryChunks?: unknown[] } | null)?.queryChunks ?? [];
+              if (chunks.includes('tenant-seed-u')) {
+                return [{ provider_customer_id: 'cus_seed_u' }];
+              }
+              return [{ provider_customer_id: currentUncached }];
+            },
+          };
+          // Seed another tenant so revalidate() runs change checks
+          await hook(makeRecord('seed-u', 'tenant-seed-u'), undefined, db);
+
+          const started = new Promise<void>((r) => {
+            resubmitStarted = r;
+          });
+          const resubmitPromise = hook.resubmit(makeRecord('resub-u', 'tenant-u'), db);
+          await started;
+
+          // Change check runs for uncached tenant-u while resubmit is in flight
+          currentUncached = 'cus_uncached_new';
+          clock.mockReturnValue(80_000_000 + 5_000);
+          await hook(makeRecord('seed-u-2', 'tenant-seed-u'), undefined, db);
+
+          // Now delayed resubmit finishes with old id — must NOT cache cus_uncached_old
+          releaseResubmit();
+          await resubmitPromise;
+
+          await hook(makeRecord('verify-u', 'tenant-u'), undefined, db);
+          expect(env.fake.usage.at(-1)).toMatchObject({
+            customerId: 'cus_uncached_new',
+            identifier: 'plumbus-ai:verify-u',
+          });
+        } finally {
+          spy.mockRestore();
+          clock.mockRestore();
+        }
+      }
+
+      // 8. Epoch pruning raises prunedFloor so 1,050 unrelated misses cannot resurrect an invalidated lookup (Astra R4 #3 & Opus R4 #2)
+      {
+        const env = billingEnv();
+        const hook = env.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerCacheMaxEntries: 1,
+          customerRevalidateMs: 0,
+        });
+        let releaseOldMiss!: (rows: unknown[]) => void;
+        let oldMissStarted!: () => void;
+        let tenantALookups = 0;
+        const db = {
+          async execute(query: unknown) {
+            const chunks = (query as { queryChunks?: unknown[] } | null)?.queryChunks ?? [];
+            if (chunks.includes('tenant-a')) {
+              tenantALookups++;
+              if (tenantALookups === 1) {
+                oldMissStarted();
+                return new Promise<unknown[]>((r) => {
+                  releaseOldMiss = r;
+                });
+              }
+              const rows = await env.data.PaymentBillingCustomer.findMany({});
+              return rows.map((r: any) => ({ provider_customer_id: r.providerCustomerId }));
+            }
+            return [];
+          },
+        };
+        const missGate = new Promise<void>((r) => {
+          oldMissStarted = r;
+        });
+        const oldMissCall = hook(makeRecord('prune-old', 'tenant-a'), undefined, db);
+        await missGate;
+
+        // Purchase upgrades tenant-a in-process
+        await env.payments.billing.purchase(env.ctx, {
+          description: 'Upgrade tenant-a',
+          currency: 'usd',
+          amount: 500,
+        });
+        // Process >1,024 unrelated misses to trigger keyEpoch pruning
+        for (let i = 0; i < 1_050; i++) {
+          await hook(makeRecord(`prune-noise-${i}`, `tenant-noise-${i}`), undefined, db);
+        }
+        // Release the invalidated initial miss — prunedFloor must reject caching it
+        releaseOldMiss([]);
+        await oldMissCall;
+
+        await hook(makeRecord('prune-paid', 'tenant-a'), undefined, db);
+        const [saved] = await env.data.PaymentBillingCustomer.findMany({});
+        expect(env.fake.usage.at(-1)).toMatchObject({
+          customerId: saved.providerCustomerId,
+          identifier: 'plumbus-ai:prune-paid',
+        });
       }
     });
   });
