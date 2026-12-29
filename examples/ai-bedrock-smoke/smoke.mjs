@@ -118,9 +118,8 @@ async function checkStream(adapter, model, { requireCost }) {
   return ok('stream', `deltas=${deltas}  tokens=${finalUsage.totalTokens}${costPart}`);
 }
 
-async function checkEmbed(adapter, embeddingModel, { requireCost, requireEmbed }) {
+async function checkEmbed(adapter, embeddingModel, { requireCost }) {
   if (!embeddingModel) {
-    if (requireEmbed) return fail('embed', 'no embedding model configured');
     console.log('· embed          skipped (no embedding model on this Mantle catalog / unset)');
     return true;
   }
@@ -154,7 +153,6 @@ function createAdapter(config) {
     return createOpenAIAdapter({
       apiKey: config.apiKey,
       baseUrl: config.baseUrl,
-      defaultModel: config.model,
     });
   }
 
@@ -216,12 +214,7 @@ async function main() {
   results.push(await checkListModels(adapter, { requirePrices }));
   results.push(await checkComplete(adapter, config.model, { requireCost }));
   results.push(await checkStream(adapter, config.model, { requireCost }));
-  results.push(
-    await checkEmbed(adapter, config.embeddingModel, {
-      requireCost,
-      requireEmbed: Boolean(config.requireEmbed),
-    }),
-  );
+  results.push(await checkEmbed(adapter, config.embeddingModel, { requireCost }));
 
   line();
   const passed = results.every(Boolean);

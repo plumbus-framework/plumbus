@@ -1,10 +1,11 @@
-import { and, asc, eq, inArray, lte, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, sql } from 'drizzle-orm';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import type { ProtectedSessionRecord, SessionStore } from '../types.js';
+import { deleteExpired } from './delete-expired.js';
 import { createWarnOnce, resultRows, sqlState } from './driver.js';
 import { authSessions } from './schema.js';
 
-function mapRow(row: typeof authSessions.$inferSelect): ProtectedSessionRecord {
+function sessionFields(row: ProtectedSessionRecord): ProtectedSessionRecord {
   return {
     applicationId: row.applicationId,
     sessionRef: row.sessionRef,
@@ -163,31 +164,11 @@ export function createPostgresSessionStore(db: PostgresJsDatabase): SessionStore
 
   return {
     async create(record) {
-      await db.insert(authSessions).values({
-        applicationId: record.applicationId,
-        sessionRef: record.sessionRef,
-        sessionIdHash: record.sessionIdHash,
-        userLookup: record.userLookup,
-        principalEnvelope: record.principalEnvelope,
-        csrfHash: record.csrfHash,
-        schemaVersion: record.schemaVersion,
-        createdAt: record.createdAt,
-        expiresAt: record.expiresAt,
-      });
+      await db.insert(authSessions).values(sessionFields(record));
     },
     async createWithSessionCap(record, keep) {
       return capped(record.applicationId, record.userLookup, async (tx) => {
-        await tx.insert(authSessions).values({
-          applicationId: record.applicationId,
-          sessionRef: record.sessionRef,
-          sessionIdHash: record.sessionIdHash,
-          userLookup: record.userLookup,
-          principalEnvelope: record.principalEnvelope,
-          csrfHash: record.csrfHash,
-          schemaVersion: record.schemaVersion,
-          createdAt: record.createdAt,
-          expiresAt: record.expiresAt,
-        });
+        await tx.insert(authSessions).values(sessionFields(record));
         return evictOverflow(tx, {
           applicationId: record.applicationId,
           userLookup: record.userLookup,
@@ -207,7 +188,7 @@ export function createPostgresSessionStore(db: PostgresJsDatabase): SessionStore
         )
         .limit(1);
       const row = rows[0];
-      return row ? mapRow(row) : null;
+      return row ? sessionFields(row) : null;
     },
     async deleteByIdHash(q) {
       const deleted = await db
@@ -248,23 +229,8 @@ export function createPostgresSessionStore(db: PostgresJsDatabase): SessionStore
     async evictOldestForUser(q) {
       return capped(q.applicationId, q.userLookup, (tx) => evictOverflow(tx, q));
     },
-    async deleteExpired(now) {
-      const batchSize = 1_000;
-      let totalDeleted = 0;
-      for (;;) {
-        const expiredBatch = db
-          .select({ id: authSessions.id })
-          .from(authSessions)
-          .where(lte(authSessions.expiresAt, now))
-          .limit(batchSize);
-        const deleted = await db
-          .delete(authSessions)
-          .where(inArray(authSessions.id, expiredBatch))
-          .returning({ id: authSessions.id });
-        totalDeleted += deleted.length;
-        if (deleted.length < batchSize) break;
-      }
-      return totalDeleted;
+    deleteExpired(now) {
+      return deleteExpired(db, authSessions, now);
     },
   };
 }

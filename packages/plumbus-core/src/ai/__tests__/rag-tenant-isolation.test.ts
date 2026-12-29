@@ -2,27 +2,20 @@ import { describe, expect, it, vi } from 'vitest';
 import { createAIService, singleProviderConfig } from '../ai-service.js';
 import { createRAGPipeline, createInMemoryVectorStore } from '../rag/index.js';
 import { createExecutionContext } from '../../execution/index.js';
-import type { AIProviderAdapter } from '../provider.js';
+import { createMockProvider } from './mock-provider.js';
 
-const provider: AIProviderAdapter = {
-  name: 'local',
-  async complete() {
-    return {
-      content: 'ok',
-      model: 'local',
-      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
-    };
-  },
-  async *stream() {
-    yield { type: 'done' };
-  },
-  async embed() {
-    return { embeddings: [[1, 0]], model: 'local', usage: { totalTokens: 0 } };
-  },
-};
+function localProvider() {
+  return createMockProvider({
+    name: 'local',
+    async embed() {
+      return { embeddings: [[1, 0]], model: 'local', usage: { totalTokens: 0 } };
+    },
+  });
+}
 
 describe('RAG tenant isolation', () => {
   it('binds concurrent contexts to their own tenant, including the anonymous namespace', async () => {
+    const provider = localProvider();
     const rag = createRAGPipeline({ provider, vectorStore: createInMemoryVectorStore() });
     for (const tenantId of ['a', 'b', undefined]) {
       await rag.ingest({
@@ -54,7 +47,7 @@ describe('RAG tenant isolation', () => {
 
   it('filters foreign rows even if a custom vector store ignores tenant filters', async () => {
     const rag = createRAGPipeline({
-      provider,
+      provider: localProvider(),
       vectorStore: {
         async insert() {},
         async deleteByDocumentId() {},
@@ -81,7 +74,7 @@ describe('RAG tenant isolation', () => {
 it('marks unknown embedding costs while retaining the numeric callback contract', async () => {
   const onEmbeddingCost = vi.fn();
   const rag = createRAGPipeline({
-    provider,
+    provider: localProvider(),
     vectorStore: createInMemoryVectorStore(),
     onEmbeddingCost,
   });

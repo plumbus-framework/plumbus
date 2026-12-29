@@ -10,8 +10,6 @@ export const SAFE_ERROR_METADATA_KEYS = [
   'retryable',
 ] as const;
 
-export type SafeErrorMetadataKey = (typeof SAFE_ERROR_METADATA_KEYS)[number];
-
 export function pickSafeMetadata(
   metadata: Record<string, unknown> | undefined,
 ): Record<string, unknown> | undefined {

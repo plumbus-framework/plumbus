@@ -1,4 +1,3 @@
-// packages/chat/src/prompt/chat-scope-check.prompt.ts
 import { definePrompt } from '@plumbus/core/sdk';
 import { z } from '@plumbus/core/zod';
 
@@ -18,5 +17,3 @@ export const chatScopeCheckPrompt = definePrompt({
   }),
   model: { temperature: 0, maxTokens: 64 },
 });
-
-export type ChatScopeCheckOutput = z.infer<typeof chatScopeCheckPrompt.output>;

@@ -17,7 +17,6 @@ import type { AuthContext } from '../types/security.js';
 import type { ContextDependencies } from '../execution/context-factory.js';
 import type { EventQueue } from '../events/queue.js';
 import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
-import type { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import type { FastifyInstance } from 'fastify';
 import type { McpAgentConfig, McpServerIdentityConfig } from '../types/config.js';
 import type { CapabilityContract } from '../types/capability.js';
@@ -31,14 +30,6 @@ export interface McpAuthAdapterConfig {
 }
 
 export declare function createMcpAuthAdapter(config: McpAuthAdapterConfig): AuthAdapter;
-
-export declare function parseBearerToken(authorizationHeader: string | undefined): string | null;
-
-export declare function resolveMcpAgentToken(
-  authorizationHeader: string | undefined,
-  agents: Record<string, McpAgentConfig>,
-  envToken?: string,
-): string | null;
 
 // ── Server ────────────────────────────────────────────────────────────
 
@@ -136,22 +127,3 @@ export interface StartHttpServerOptions {
 export declare function startHttpServer(
   options: StartHttpServerOptions,
 ): Promise<{ app: FastifyInstance; close: () => Promise<void> }>;
-
-export interface RegisterMcpOnFastifyOptions {
-  path?: string;
-  discoveryPath?: string;
-  stateless?: boolean;
-  requireDiscoveryAuth?: boolean;
-  /** MCP route body limit and SDK transport limit, in bytes (mcp 0.7.1+). */
-  maxRequestBodySize?: number;
-  /** Stateful mode: close sessions idle this long (mcp 0.7.1+). Default off. */
-  sessionIdleTimeoutMs?: number;
-  /** OAuth protected-resource settings (mcp 0.7.2+; see docs/mcp/oauth.md). */
-  oauth?: McpOAuthOptions;
-}
-
-export declare function registerMcpOnFastify(
-  app: FastifyInstance,
-  config: McpServerConfig,
-  mcpOptions?: RegisterMcpOnFastifyOptions,
-): Promise<{ server: Server; transport: StreamableHTTPServerTransport }>;

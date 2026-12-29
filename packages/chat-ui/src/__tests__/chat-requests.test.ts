@@ -2,10 +2,10 @@ import { defineChat } from '@plumbus/chat';
 import { CHAT_CSRF_COOKIE_NAME } from '@plumbus/chat/protocol';
 import { mockChatRuntime } from '@plumbus/chat/testing';
 import { mockAI } from '@plumbus/core/testing';
-import { act, createElement, type ReactElement } from 'react';
-import { createRoot } from 'react-dom/client';
-import { afterEach, assert, expect, it, onTestFinished, vi } from 'vitest';
-import { buildTurnRequestBody, ChatPanel, useChat } from '../index.js';
+import { act, createElement } from 'react';
+import { afterEach, assert, expect, it, vi } from 'vitest';
+import { buildTurnRequestBody, ChatPanel } from '../index.js';
+import { confirmation, render, renderChat } from './chat-fixtures.js';
 
 const options = {
   chatName: 'help',
@@ -22,48 +22,9 @@ const completed = {
   cost: 0,
 };
 
-function confirmation() {
-  return Response.json({
-    events: [
-      {
-        type: 'confirmation_required',
-        actionId: 'a1',
-        capabilityName: 'cap',
-        confirmationMessage: 'go?',
-        expiresAt: '2099-01-01T00:00:00Z',
-        inputSchemaHash: 'hash-1',
-      },
-    ],
-  });
-}
-
 afterEach(() => {
   vi.restoreAllMocks();
 });
-
-function render(element: ReactElement) {
-  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
-  const container = document.createElement('div');
-  document.body.appendChild(container);
-  const root = createRoot(container);
-  onTestFinished(() => {
-    act(() => root.unmount());
-    container.remove();
-    vi.unstubAllGlobals();
-  });
-  act(() => root.render(element));
-  return container;
-}
-
-function renderChat() {
-  let chat: ReturnType<typeof useChat>;
-  function Host() {
-    chat = useChat(options);
-    return null;
-  }
-  render(createElement(Host));
-  return () => chat;
-}
 
 it('admits the first client turn and rejects the second under a one-message ephemeral cap', async () => {
   const chat = defineChat({
@@ -120,7 +81,7 @@ it.each([
     )
     .mockResolvedValueOnce(Response.json({ events: [completed] }));
   vi.stubGlobal('fetch', fetchMock);
-  const chat = renderChat();
+  const { chat } = renderChat(options);
   await act(async () => {
     await chat().send('first');
     await chat().send('second');
@@ -147,7 +108,7 @@ it.each([
       .mockImplementationOnce(fail)
       .mockResolvedValueOnce(Response.json({ events: [completed] })),
   );
-  const chat = renderChat();
+  const { chat } = renderChat(options);
   await act(async () => {
     await expect(chat().send('failed')).rejects.toThrow();
   });
@@ -163,7 +124,7 @@ it.each([
 ] as const)('exits streaming on an invalid CSRF cookie during %s', async (operation) => {
   const fetchMock = vi.fn().mockResolvedValueOnce(confirmation());
   vi.stubGlobal('fetch', fetchMock);
-  const chat = renderChat();
+  const { chat } = renderChat(options);
   if (operation !== 'send') await act(async () => chat().send('start'));
   vi.spyOn(document, 'cookie', 'get').mockReturnValue(`${CHAT_CSRF_COOKIE_NAME}=%zz`);
   await act(async () => {
@@ -178,7 +139,7 @@ it('leaves streaming when an SSE response ends before the terminal event', async
     'fetch',
     vi.fn().mockResolvedValue(new Response('data: {"type":"message.delta","text":"partial"}\n\n')),
   );
-  const chat = renderChat();
+  const { chat } = renderChat(options);
   await act(async () => chat().send('hello'));
   expect(chat().status).toBe('error');
   expect(chat().messages.at(-1)?.content).toBe('partial');
@@ -190,7 +151,7 @@ it('ignores a cancelled confirmation failure without aborting its POST', async (
     .mockResolvedValueOnce(confirmation())
     .mockRejectedValueOnce(new TypeError('offline'));
   vi.stubGlobal('fetch', fetchMock);
-  const chat = renderChat();
+  const { chat } = renderChat(options);
   await act(async () => chat().send('start'));
   await act(async () => {
     const pending = chat().confirm();
@@ -203,7 +164,7 @@ it('ignores a cancelled confirmation failure without aborting its POST', async (
 
 it('ignores late failures after a turn is cancelled', async () => {
   vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('offline')));
-  const chat = renderChat();
+  const { chat } = renderChat(options);
   await act(async () => {
     const pending = chat().send('cancel me');
     chat().cancel();
@@ -220,7 +181,7 @@ it.each([
   const fetchMock = vi.fn().mockRejectedValue(new TypeError('offline'));
   if (button !== 'Send') fetchMock.mockResolvedValueOnce(confirmation());
   vi.stubGlobal('fetch', fetchMock);
-  const panel = render(createElement(ChatPanel, options));
+  const { container: panel } = render(createElement(ChatPanel, options));
   const input = panel.querySelector('textarea');
   assert.isNotNull(input);
   input.value = 'hello';

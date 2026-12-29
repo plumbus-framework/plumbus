@@ -6,7 +6,6 @@ import type { AuthAdapter } from './adapter.js';
 const require = createRequire(import.meta.url);
 
 interface CachedXmlDependencies {
-  DOMParser: typeof import('@xmldom/xmldom')['DOMParser'];
   SignedXml: typeof import('xml-crypto')['SignedXml'];
   xpath: typeof import('xpath');
   parser: InstanceType<typeof import('@xmldom/xmldom')['DOMParser']>;
@@ -19,7 +18,7 @@ function loadXmlDependencies(): CachedXmlDependencies {
   const { DOMParser } = require('@xmldom/xmldom') as typeof import('@xmldom/xmldom');
   const { SignedXml } = require('xml-crypto') as typeof import('xml-crypto');
   const xpath = require('xpath') as typeof import('xpath');
-  cachedXmlDeps = { DOMParser, SignedXml, xpath, parser: new DOMParser() };
+  cachedXmlDeps = { SignedXml, xpath, parser: new DOMParser() };
   return cachedXmlDeps;
 }
 

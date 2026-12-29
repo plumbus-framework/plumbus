@@ -12,7 +12,11 @@ import { ErrorCode, isPlumbusError, PlumbusError, sql } from '@plumbus/core';
 import { z } from '@plumbus/core/zod';
 import type { CatalogInput } from '../types/provider.js';
 import type { PaymentBillingCustomerRow, PaymentSubscriptionRow } from '../types/records.js';
-import { AI_USAGE_IDENTIFIER_PREFIX, AI_USAGE_RESUBMIT_PREFIX } from './apply-state.js';
+import {
+  ACTIVE_SUBSCRIPTION,
+  AI_USAGE_IDENTIFIER_PREFIX,
+  AI_USAGE_RESUBMIT_PREFIX,
+} from './apply-state.js';
 import type { PlatformHelpers } from './platform.js';
 import { billingCustomers, entitlements, findOne, stableUuid, subscriptions } from './repos.js';
 import {
@@ -22,17 +26,10 @@ import {
   type PaymentsRuntime,
   PLATFORM_ROUTING,
   resolveBillingOwner,
+  requireTenant,
   type UsageBridgeCacheHandle,
 } from './runtime.js';
 import { changeSubscriptionRow, providerItems } from './subscription-engine.js';
-
-const LIVE: ReadonlySet<PaymentSubscriptionRow['status']> = new Set([
-  'trialing',
-  'active',
-  'past_due',
-  'unpaid',
-  'paused',
-]);
 
 export const namespaceOf = (runtime: PaymentsRuntime) => runtime.config.appId ?? 'app';
 export const planLookupKey = (namespace: string, plan: string, price: string) =>
@@ -99,6 +96,19 @@ export async function findBillingCustomer(
   });
 }
 
+function billingCustomerCreator(provider: PaymentsRuntime['provider']) {
+  if (!provider.createBillingCustomer) {
+    throw new PlumbusError(
+      ErrorCode.Validation,
+      `${provider.displayName} does not support billing`,
+      {
+        reason: 'payments_provider_feature_unsupported',
+      },
+    );
+  }
+  return provider.createBillingCustomer.bind(provider);
+}
+
 /** The caller's billing customer, created at the provider on first use. */
 export async function ensureBillingCustomer(
   ctx: ExecutionContext,
@@ -109,21 +119,13 @@ export async function ensureBillingCustomer(
   const existing = await findBillingCustomer(ctx, runtime, owner);
   if (existing) return existing;
   const { provider } = runtime;
-  if (!provider.createBillingCustomer) {
-    throw new PlumbusError(
-      ErrorCode.Validation,
-      `${provider.displayName} does not support billing`,
-      {
-        reason: 'payments_provider_feature_unsupported',
-      },
-    );
-  }
+  const createCustomer = billingCustomerCreator(provider);
   const livemode = await provider.resolveLivemode();
   // One id per owner, so concurrent first calls create one customer.
   const id = stableUuid(
     `plumbus-billing-customer:${owner.tenantId}:${owner.ownerType}:${owner.ownerId}:${livemode}`,
   );
-  const created = await provider.createBillingCustomer({
+  const created = await createCustomer({
     ...(email ? { email } : {}),
     metadata: ownerMetadata(runtime, owner, { plumbus_billing_customer_id: id }),
     idempotencyKey: `plumbus-billing-customer:${id}`,
@@ -176,15 +178,9 @@ export async function replaceBillingCustomer(
   customer: PaymentBillingCustomerRow,
   email?: string,
 ): Promise<PaymentBillingCustomerRow> {
-  const { provider } = runtime;
-  if (!provider.createBillingCustomer)
-    throw new PlumbusError(
-      ErrorCode.Validation,
-      `${provider.displayName} does not support billing`,
-      { reason: 'payments_provider_feature_unsupported' },
-    );
+  const createCustomer = billingCustomerCreator(runtime.provider);
   const address = email ?? customer.email ?? undefined;
-  const created = await provider.createBillingCustomer({
+  const created = await createCustomer({
     ...(address ? { email: address } : {}),
     metadata: ownerMetadata(runtime, owner, { plumbus_billing_customer_id: customer.id }),
     idempotencyKey: `plumbus-billing-customer:${customer.id}:replaces:${customer.providerCustomerId}`,
@@ -197,7 +193,6 @@ export async function replaceBillingCustomer(
   const change = {
     owner,
     livemode: updated.livemode,
-    previousProviderCustomerId: customer.providerCustomerId,
     providerCustomerId: updated.providerCustomerId,
   };
   notifyUsageBridgeCaches(runtime, (cache) => cache.onCustomerReplaced(change));
@@ -234,11 +229,11 @@ export async function currentPlanSubscription(
     { tenantId: customer.tenantId, payee: 'platform', billingCustomerId: customer.id },
     { orderBy: 'createdAt', orderDir: 'desc', limit: 20 },
   );
-  return rows.find((row) => LIVE.has(row.status)) ?? rows[0] ?? null;
+  return rows.find((row) => ACTIVE_SUBSCRIPTION.has(row.status)) ?? rows[0] ?? null;
 }
 
 export function isLive(row: PaymentSubscriptionRow | null): row is PaymentSubscriptionRow {
-  return row !== null && LIVE.has(row.status);
+  return row !== null && ACTIVE_SUBSCRIPTION.has(row.status);
 }
 
 export interface UsageInput {
@@ -269,13 +264,7 @@ export function createBillingHelpers(runtime: PaymentsRuntime, platform: Platfor
     explicit?: Omit<BillingOwner, 'tenantId'>,
   ): Promise<BillingOwner> {
     if (!explicit) return resolveBillingOwner(ctx, runtime);
-    const tenantId = ctx.auth.tenantId;
-    if (!tenantId) {
-      throw ctx.errors.forbidden('Payments need a tenant context (auth.tenantId)', {
-        reason: 'payments_tenant_required',
-      });
-    }
-    return { tenantId, ...explicit };
+    return { ...explicit, tenantId: requireTenant(ctx) };
   }
 
   /** Features the caller's plan grants right now. */

@@ -1,3 +1,4 @@
+import { defaultClaimMapping, extractBearerToken, mapJwtClaims } from './jwt-claims.js';
 import { createPublicKey, type KeyObject, verify } from 'node:crypto';
 import type { LoggerService } from '../types/context.js';
 import type { AuthContext } from '../types/security.js';
@@ -51,13 +52,6 @@ interface JwksCache {
   keys: JsonWebKey[];
   expiresAt: number;
 }
-
-const defaultClaimMapping: JwtClaimMapping = {
-  userId: 'sub',
-  roles: 'roles',
-  scopes: 'scope',
-  tenantId: 'tenant_id',
-};
 
 const SUPPORTED_ALGORITHMS = new Set(['RS256', 'ES256']);
 const DEFAULT_CLOCK_SKEW_SECONDS = 60;
@@ -147,8 +141,6 @@ export function createOidcAdapter(config: OidcAdapterConfig): AuthAdapter {
   return {
     verifiesAudience: config.audience,
     async authenticate(authorizationHeader: string | undefined): Promise<AuthContext | null> {
-      if (!authorizationHeader) return null;
-
       const token = extractBearerToken(authorizationHeader);
       if (!token) return null;
 
@@ -180,7 +172,7 @@ export function createOidcAdapter(config: OidcAdapterConfig): AuthAdapter {
         return null;
       }
 
-      const jwk = findKey(header.kid, keys);
+      let jwk = findKey(header.kid, keys);
       if (!jwk) {
         // Key not found — try refreshing cache in case of rotation
         try {
@@ -188,23 +180,11 @@ export function createOidcAdapter(config: OidcAdapterConfig): AuthAdapter {
         } catch {
           return null;
         }
-        const refreshedJwk = findKey(header.kid, keys);
-        if (!refreshedJwk) return null;
-        return verifyAndMap(
-          token,
-          headerStr,
-          payloadStr,
-          signatureStr,
-          refreshedJwk,
-          header.alg,
-          config,
-          mapping,
-          temporal,
-        );
+        jwk = findKey(header.kid, keys);
+        if (!jwk) return null;
       }
 
       return verifyAndMap(
-        token,
         headerStr,
         payloadStr,
         signatureStr,
@@ -230,7 +210,6 @@ function getPublicKeyForJwk(jwk: JsonWebKey): KeyObject {
 }
 
 function verifyAndMap(
-  _token: string,
   headerStr: string,
   payloadStr: string,
   signatureStr: string,
@@ -295,34 +274,7 @@ function verifyAndMap(
 
   if (typeof exp !== 'number' || !Number.isFinite(exp)) temporal.onMissingExpAccepted();
 
-  // Map claims to AuthContext
-  const rawRoles = payload[mapping.roles];
-  const rawScopes = payload[mapping.scopes];
-
-  return {
-    userId: String(payload[mapping.userId] ?? ''),
-    roles: Array.isArray(rawRoles)
-      ? rawRoles.map(String)
-      : typeof rawRoles === 'string'
-        ? rawRoles.split(',').map((s: string) => s.trim())
-        : [],
-    scopes: Array.isArray(rawScopes)
-      ? rawScopes.map(String)
-      : typeof rawScopes === 'string'
-        ? rawScopes.split(' ').filter(Boolean)
-        : [],
-    tenantId: payload[mapping.tenantId] ? String(payload[mapping.tenantId]) : undefined,
-    provider: 'oidc',
-    sessionId: payload.sid ? String(payload.sid) : undefined,
-    authenticatedAt: payload.iat ? new Date((payload.iat as number) * 1000) : undefined,
-  };
-}
-
-function extractBearerToken(header: string): string | null {
-  if (header.startsWith('Bearer ')) {
-    return header.slice(7);
-  }
-  return null;
+  return mapJwtClaims(payload, mapping, 'oidc');
 }
 
 // Node.js crypto accepts JWK as this shape

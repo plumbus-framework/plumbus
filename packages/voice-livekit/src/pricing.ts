@@ -11,21 +11,27 @@ export const LIVEKIT_VOICE_PRICING: VoicePricingEntry = {
   usdPerUnit: 0.0005,
 };
 
-export function calculateLiveKitTransportUsd(args: {
+interface LiveKitTransportUsageArgs {
   connectedAt: Date;
   disconnectedAt: Date;
   participantCount?: number;
-}): number {
+}
+
+export function calculateLiveKitTransportUsd(args: LiveKitTransportUsageArgs): number {
+  return calculateLiveKitTransportUsage(args).cost;
+}
+
+export function calculateLiveKitTransportUsage(args: LiveKitTransportUsageArgs) {
   const wallClockMinutes = Math.max(
     0,
     (args.disconnectedAt.getTime() - args.connectedAt.getTime()) / 60_000,
   );
-  const participants = args.participantCount ?? 2;
-  const participantMinutes = wallClockMinutes * participants;
-  if (participantMinutes <= 0) {
-    return 0;
-  }
-  return roundUsd(participantMinutes * LIVEKIT_VOICE_PRICING.usdPerUnit);
+  const participantMinutes = wallClockMinutes * (args.participantCount ?? 2);
+  return {
+    mediaUsage: { connectionMinutes: wallClockMinutes, participantMinutes },
+    cost:
+      participantMinutes <= 0 ? 0 : roundUsd(participantMinutes * LIVEKIT_VOICE_PRICING.usdPerUnit),
+  };
 }
 
 function roundUsd(value: number): number {

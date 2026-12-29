@@ -1,3 +1,4 @@
+import { defaultClaimMapping, extractBearerToken, mapJwtClaims } from './jwt-claims.js';
 import { z } from 'zod';
 import { createErrorService } from '../errors/index.js';
 import { isValidJwtSecret } from './jwt-policy.js';
@@ -51,13 +52,6 @@ export interface JwtClaimMapping {
   tenantId: string;
 }
 
-const defaultClaimMapping: JwtClaimMapping = {
-  userId: 'sub',
-  roles: 'roles',
-  scopes: 'scope',
-  tenantId: 'tenant_id',
-};
-
 /**
  * JWT-based auth adapter. Decodes, verifies HMAC-SHA256 signatures,
  * and validates JWT tokens, mapping claims to an AuthContext.
@@ -86,14 +80,11 @@ export function createJwtAdapter(config: JwtAdapterConfig): AuthAdapter {
       verifiesAudience: Object.freeze([...expectedAudiences]),
     }),
     async authenticate(authorizationHeader: string | undefined): Promise<AuthContext | null> {
-      if (!authorizationHeader) return null;
-
       const token = extractBearerToken(authorizationHeader);
       if (!token) return null;
 
-      const verified = verifyJwtHs256(token, config.secret);
-      if (!verified) return null;
-      const { payload } = verified;
+      const payload = verifyJwtHs256(token, config.secret);
+      if (!payload) return null;
 
       // Validate issuer if configured
       if (config.issuer && payload.iss !== config.issuer) {
@@ -127,27 +118,7 @@ export function createJwtAdapter(config: JwtAdapterConfig): AuthAdapter {
         return null;
       if (!z.string().min(1).safeParse(payload[mapping.userId]).success) return null;
 
-      // Map claims to AuthContext
-      const rawRoles = payload[mapping.roles];
-      const rawScopes = payload[mapping.scopes];
-
-      return {
-        userId: String(payload[mapping.userId] ?? ''),
-        roles: Array.isArray(rawRoles)
-          ? rawRoles.map(String)
-          : typeof rawRoles === 'string'
-            ? rawRoles.split(',').map((s: string) => s.trim())
-            : [],
-        scopes: Array.isArray(rawScopes)
-          ? rawScopes.map(String)
-          : typeof rawScopes === 'string'
-            ? rawScopes.split(' ').filter(Boolean)
-            : [],
-        tenantId: payload[mapping.tenantId] ? String(payload[mapping.tenantId]) : undefined,
-        provider: 'jwt',
-        sessionId: payload.sid ? String(payload.sid) : undefined,
-        authenticatedAt: payload.iat ? new Date((payload.iat as number) * 1000) : undefined,
-      };
+      return mapJwtClaims(payload, mapping, 'jwt');
     },
   };
 }
@@ -161,31 +132,7 @@ function normalizeAudience(audience: string | readonly string[] | undefined): st
   return list;
 }
 
-function extractBearerToken(header: string): string | null {
-  if (header.startsWith('Bearer ')) {
-    return header.slice(7);
-  }
-  return null;
-}
-
-function decodeJwtPayload(token: string): Record<string, unknown> | null {
-  const parts = token.split('.');
-  if (parts.length !== 3) return null;
-
-  try {
-    const payload = parts[1];
-    if (!payload) return null;
-    const decoded = Buffer.from(payload, 'base64url').toString('utf-8');
-    return JSON.parse(decoded) as Record<string, unknown>;
-  } catch {
-    return null;
-  }
-}
-
-function verifyJwtHs256(
-  token: string,
-  secret: string,
-): { payload: Record<string, unknown> } | null {
+function verifyJwtHs256(token: string, secret: string): Record<string, unknown> | null {
   const parts = token.split('.');
   if (parts.length !== 3) return null;
 
@@ -213,9 +160,11 @@ function verifyJwtHs256(
   if (expected.length !== actual.length) return null;
   if (!timingSafeEqual(expected, actual)) return null;
 
-  const payload = decodeJwtPayload(token);
-  if (!payload) return null;
-  return { payload };
+  try {
+    return JSON.parse(Buffer.from(encodedPayload, 'base64url').toString('utf-8'));
+  } catch {
+    return null;
+  }
 }
 
 // ── JWT Signing ──

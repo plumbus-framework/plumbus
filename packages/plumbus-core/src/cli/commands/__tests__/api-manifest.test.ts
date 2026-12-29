@@ -1,21 +1,21 @@
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { defineCapability } from '../../../define/defineCapability.js';
+import type { CapabilityContract } from '../../../types/capability.js';
 import { ApiManifestLoadError, resolveApiManifest } from '../api-manifest.js';
 
-const capabilities = [
-  defineCapability({
-    name: 'getRefund',
-    kind: 'query',
-    domain: 'billing',
-    input: z.object({ id: z.string() }),
-    output: z.object({ id: z.string() }),
-    effects: { data: [], events: [], external: [], ai: false },
-    exposeAs: ['api'],
-    api: { operationId: 'getRefund', method: 'GET', path: '/refunds/{id}' },
-    handler: async (_ctx, input) => ({ id: input.id }),
-  }),
-];
+const refund: CapabilityContract = {
+  name: 'getRefund',
+  kind: 'query',
+  domain: 'billing',
+  input: z.object({ id: z.string() }),
+  output: z.object({ id: z.string() }),
+  effects: { data: [], events: [], external: [], ai: false },
+  exposeAs: ['api'],
+  api: { operationId: 'getRefund', method: 'GET', path: '/refunds/{id}' },
+  handler: async (_ctx, input) => ({ id: input.id }),
+};
+const capabilities = [defineCapability(refund)];
 
 const apiLoader = {
   parseManifest: (source: string) => {
@@ -29,13 +29,17 @@ const apiLoader = {
       expose: [],
     };
   },
-  buildDefaultManifest: () => ({
+  buildDefaultManifest: (entries: CapabilityContract[]) => ({
     apiVersion: 'plumbus.dev/v1',
     name: 'inline-default',
     basePath: '/api/v1',
-    expose: [],
+    expose: entries.map((entry) => entry.api?.operationId),
   }),
 };
+
+async function readMissingManifest(): Promise<never> {
+  throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+}
 
 describe('resolveApiManifest', () => {
   it('falls back to default manifest only when default path is missing', async () => {
@@ -44,14 +48,10 @@ describe('resolveApiManifest', () => {
       explicitManifest: false,
       capabilities,
       api: apiLoader,
-      readFileFn: async () => {
-        const err = new Error('ENOENT') as NodeJS.ErrnoException;
-        err.code = 'ENOENT';
-        throw err;
-      },
+      readFileFn: readMissingManifest,
     });
     expect(result.warning).toContain('No manifest at');
-    expect(result.manifest).toEqual(expect.objectContaining({ name: 'inline-default' }));
+    expect(result.manifest).toMatchObject({ name: 'inline-default', expose: ['getRefund'] });
   });
 
   it('fails when explicit --manifest path is missing', async () => {
@@ -61,11 +61,7 @@ describe('resolveApiManifest', () => {
         explicitManifest: true,
         capabilities,
         api: apiLoader,
-        readFileFn: async () => {
-          const err = new Error('ENOENT') as NodeJS.ErrnoException;
-          err.code = 'ENOENT';
-          throw err;
-        },
+        readFileFn: readMissingManifest,
       }),
     ).rejects.toBeInstanceOf(ApiManifestLoadError);
   });

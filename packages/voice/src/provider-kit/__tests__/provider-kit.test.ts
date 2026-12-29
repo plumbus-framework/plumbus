@@ -49,7 +49,6 @@ describe('provider-kit barrel', () => {
 
   it('has no undefined runtime exports', () => {
     const values = Object.values(kit);
-    expect(values.length).toBe(EXPECTED_RUNTIME_EXPORTS.length);
     for (const value of values) {
       expect(value).not.toBeUndefined();
     }

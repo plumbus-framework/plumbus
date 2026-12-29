@@ -20,31 +20,26 @@ export interface BriefOptions {
 export function generateCapabilityBrief(cap: CapabilityContract): string {
   const lines = [
     `# Capability: ${cap.name}`,
-    '',
     `**Domain**: ${cap.domain}`,
     `**Kind**: ${cap.kind}`,
     cap.description ? `**Description**: ${cap.description}` : '',
-    '',
     '## Access Policy',
     cap.access
       ? `- Roles: ${cap.access.roles?.join(', ') || 'none'}`
       : '- No access policy defined',
     cap.access?.scopes?.length ? `- Scopes: ${cap.access.scopes.join(', ')}` : '',
     cap.access?.tenantScoped ? '- Tenant-scoped: yes' : '',
-    '',
     '## Effects',
     `- Data: ${cap.effects.data?.join(', ') || 'none'}`,
     `- Events: ${cap.effects.events?.join(', ') || 'none'}`,
     `- External: ${cap.effects.external?.join(', ') || 'none'}`,
     `- AI: ${cap.effects.ai ? 'yes' : 'no'}`,
-    '',
     '## Testing Requirements',
     '- Unit test handler logic with `createTestContext()`',
     '- Test access control with unauthorized auth context',
     '- Test input validation with invalid payloads',
     cap.effects.events?.length ? '- Verify events are emitted correctly' : '',
     cap.effects.ai ? '- Mock AI responses with `mockAI()`' : '',
-    '',
   ];
   return lines.filter(Boolean).join('\n');
 }

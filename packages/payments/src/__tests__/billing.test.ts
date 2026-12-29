@@ -4,7 +4,6 @@
 
 import type { AICostRecord } from '@plumbus/core';
 import { ErrorCode, executeCapability, PlumbusError } from '@plumbus/core';
-import type { MockEventService } from '@plumbus/core/testing';
 import { describe, expect, it, vi } from 'vitest';
 import { PaymentEventName } from '../events/index.js';
 import { aiCostRecordIdOf } from '../runtime/apply-state.js';
@@ -17,7 +16,7 @@ import {
   withAuth,
 } from '../testing/index.js';
 import type { BillingConfig, PaymentsConfig } from '../types/config.js';
-import { onboardedSeller, urls } from './helpers.js';
+import { onboardedSeller, paymentContext, urls } from './helpers.js';
 
 const plans: BillingConfig = {
   customer: 'tenant',
@@ -43,6 +42,21 @@ const plans: BillingConfig = {
   features: { ai: { name: 'AI assistant' } },
 };
 
+const aiRecord = (id: string, tenantId = 'tenant-a', overrides: Partial<AICostRecord> = {}) =>
+  ({
+    id,
+    timestamp: new Date(),
+    model: 'm',
+    provider: 'p',
+    operation: 'generate',
+    usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+    cost: 0.001,
+    latencyMs: 5,
+    tenantId,
+    status: 'success',
+    ...overrides,
+  }) as AICostRecord;
+
 function billingEnv(overrides: Partial<PaymentsConfig> = {}) {
   const fake = createFakePaymentProvider();
   const payments = createPayments({
@@ -56,21 +70,7 @@ function billingEnv(overrides: Partial<PaymentsConfig> = {}) {
   const ctx = createPaymentsTestContext(payments, {
     auth: { userId: 'admin-1', tenantId: 'tenant-a', roles: ['admin'] },
   });
-  const run = async <T = any>(name: string, input: unknown, context = ctx): Promise<T> => {
-    const capability = (payments.capabilities as Record<string, any>)[name];
-    const result = await executeCapability(capability, context, input);
-    if (!result.success) throw result.error;
-    return result.data as T;
-  };
-  const tryRun = (name: string, input: unknown, context = ctx) =>
-    executeCapability((payments.capabilities as Record<string, any>)[name], context, input);
-  const events = ctx.events as MockEventService;
-  const emitted = (name: string) =>
-    events.emitted.filter((e) => e.eventName === name).map((e) => e.payload as any);
-  const deliver = (type: Parameters<typeof fake.event>[0], id: string) =>
-    deliverTestWebhook(payments, ctx, fake.event(type, id));
-  const data = ctx.data as any;
-  return { fake, payments, ctx, run, tryRun, events, emitted, deliver, data };
+  return paymentContext(payments, ctx, fake);
 }
 
 /** Sync the catalog and subscribe the tenant to a plan through checkout. */
@@ -391,18 +391,10 @@ describe('usage and purchases', () => {
         return [{ provider_customer_id: customer.providerCustomerId }];
       },
     };
-    const record = {
-      id: 'ai-1',
-      timestamp: new Date(),
-      model: 'm',
-      provider: 'p',
-      operation: 'generate',
+    const record = aiRecord('ai-1', 'tenant-a', {
       usage: { inputTokens: 700, outputTokens: 300, totalTokens: 1000 },
       cost: 0.01,
-      latencyMs: 5,
-      tenantId: 'tenant-a',
-      status: 'success',
-    } as AICostRecord;
+    });
     await hook(record, undefined, db);
     expect(queries).toHaveLength(1);
     expect(env.fake.usage).toEqual([
@@ -432,51 +424,23 @@ describe('usage and purchases', () => {
         return [{ provider_customer_id: `cus_${dbQueries}` }];
       },
     };
-    const makeRecord = (id: string, tenantId: string) =>
-      ({
-        id,
-        timestamp: new Date(),
-        model: 'm',
-        provider: 'p',
-        operation: 'generate',
-        usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
-        cost: 0.001,
-        latencyMs: 5,
-        tenantId,
-        status: 'success',
-      }) as AICostRecord;
-
-    await hook(makeRecord('ai-1', 't-1'), undefined, db);
-    await hook(makeRecord('ai-2', 't-1'), undefined, db);
-    await hook(makeRecord('ai-3', 't-1'), undefined, db);
+    await hook(aiRecord('ai-1', 't-1'), undefined, db);
+    await hook(aiRecord('ai-2', 't-1'), undefined, db);
+    await hook(aiRecord('ai-3', 't-1'), undefined, db);
     expect(dbQueries).toBe(1);
 
-    await hook(makeRecord('ai-4', 't-2'), undefined, db);
-    await hook(makeRecord('ai-5', 't-3'), undefined, db);
+    await hook(aiRecord('ai-4', 't-2'), undefined, db);
+    await hook(aiRecord('ai-5', 't-3'), undefined, db);
     expect(dbQueries).toBe(3);
 
     // t-1 was evicted by LRU (max=2), so it queries DB again; t-3 stays cached.
-    await hook(makeRecord('ai-6', 't-3'), undefined, db);
+    await hook(aiRecord('ai-6', 't-3'), undefined, db);
     expect(dbQueries).toBe(3);
-    await hook(makeRecord('ai-7', 't-1'), undefined, db);
+    await hook(aiRecord('ai-7', 't-1'), undefined, db);
     expect(dbQueries).toBe(4);
   });
 
   describe('aiUsageBridge after a provider customer is replaced', () => {
-    const aiRecord = (id: string) =>
-      ({
-        id,
-        timestamp: new Date(),
-        model: 'm',
-        provider: 'p',
-        operation: 'generate',
-        usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
-        cost: 0.001,
-        latencyMs: 5,
-        tenantId: 'tenant-a',
-        status: 'success',
-      }) as AICostRecord;
-
     /** The bridge's db: reads the billing customer row as stored now. */
     function rowDb(env: ReturnType<typeof billingEnv>) {
       const db = {
@@ -553,26 +517,13 @@ describe('usage and purchases', () => {
       const hook = env.payments.billing.aiUsageBridge({ meter: 'aiTokens', value: 'tokens' });
       const db = rowDb(env);
       await hook(aiRecord('ai-1'), undefined, db);
-      const old = await lose(env);
-      // Another process replaced it: the row changed, this bridge never heard.
-      const [row] = await env.data.PaymentBillingCustomer.findMany({});
-      const created = await env.fake.createBillingCustomer?.({
-        metadata: {},
-        idempotencyKey: 'elsewhere',
-      });
-      if (!created) throw new Error('fake cannot create billing customers');
-      await env.data.PaymentBillingCustomer.update(row.id, {
-        providerCustomerId: created.customerId,
-      });
+      const { old, fresh } = await replacedElsewhere(env);
       const metering = strictMetering(env);
 
       await hook(aiRecord('ai-2'), undefined, db);
-      expect(metering.mock.calls.map(([input]) => input.customerId)).toEqual([
-        old,
-        created.customerId,
-      ]);
+      expect(metering.mock.calls.map(([input]) => input.customerId)).toEqual([old, fresh]);
       expect(env.fake.usage.at(-1)).toMatchObject({
-        customerId: created.customerId,
+        customerId: fresh,
         identifier: 'plumbus-ai:ai-2',
       });
       expect(db.queries).toBe(2);
@@ -759,24 +710,18 @@ describe('usage and purchases', () => {
       const clock = vi.spyOn(Date, 'now').mockReturnValue(6_000_000);
       try {
         await hook(aiRecord('ai-1'), undefined, db);
-        const execute = db.execute;
-        let calls = 0;
-        db.execute = vi.fn(async () => {
-          calls++;
-          db.queries++;
-          if (calls === 1) throw new Error('change check timed out');
-          return execute.call(db);
-        });
+        const execute = vi
+          .spyOn(db, 'execute')
+          .mockRejectedValueOnce(new Error('change check timed out'));
         clock.mockReturnValue(6_000_000 + 5_000);
         await expect(hook(aiRecord('ai-2'), undefined, db)).resolves.toBeUndefined();
         expect(env.fake.usage.at(-1)).toMatchObject({ identifier: 'plumbus-ai:ai-2' });
 
-        db.execute = vi.fn(async () => {
-          db.queries++;
-          return db.queries % 2 === 0 ? (undefined as unknown) : execute.call(db);
-        }) as typeof db.execute;
+        execute.mockClear().mockResolvedValueOnce(undefined);
         clock.mockReturnValue(6_000_000 + 10_000);
         await expect(hook(aiRecord('ai-3'), undefined, db)).resolves.toBeUndefined();
+        expect(env.fake.usage.at(-1)).toMatchObject({ identifier: 'plumbus-ai:ai-3' });
+        expect(execute).toHaveBeenCalled();
       } finally {
         clock.mockRestore();
         warn.mockRestore();
@@ -1043,6 +988,13 @@ describe('usage and purchases', () => {
     });
   });
 
+  it('keeps explicit billing owners in the authenticated tenant', async () => {
+    const env = billingEnv();
+    await subscribed(env, 'team', 1);
+    const owner = { ownerType: 'tenant' as const, ownerId: 'tenant-a', tenantId: 'tenant-b' };
+    expect(await env.payments.billing.features(env.ctx, owner)).toEqual(['ai', 'projects']);
+  });
+
   it('uses an indexed limit:1 point lookup in hasFeature instead of listing all entitlements', async () => {
     const env = billingEnv();
     await subscribed(env, 'team', 1);
@@ -1128,22 +1080,16 @@ describe('billing without plans', () => {
 
   it('sells a one-off purchase with the caller’s request id and metadata', async () => {
     const { fake, payments, ctx, data } = purchaseOnlyEnv();
-    const first = await payments.billing.purchase(ctx, {
+    const order = {
       description: 'Memoir',
       currency: 'usd',
       amount: 4900,
       email: 'buyer@example.test',
       metadata: { orderId: 'order-1' },
       requestId: 'order-1:1',
-    });
-    const retry = await payments.billing.purchase(ctx, {
-      description: 'Memoir',
-      currency: 'usd',
-      amount: 4900,
-      email: 'buyer@example.test',
-      metadata: { orderId: 'order-1' },
-      requestId: 'order-1:1',
-    });
+    };
+    const first = await payments.billing.purchase(ctx, order);
+    const retry = await payments.billing.purchase(ctx, order);
     expect(retry.charge.id).toBe(first.charge.id);
     const row = await data.PaymentCharge.findById(first.charge.id);
     expect(row).toMatchObject({ flow: 'platform', requestId: 'order-1:1' });

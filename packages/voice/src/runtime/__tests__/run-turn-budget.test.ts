@@ -8,50 +8,57 @@ import {
 } from '../../testing/index.js';
 import { runVoiceTurn } from '../run-turn.js';
 
+async function runBudgetTurn(checkProviderCostBudget: () => void, transcript?: string) {
+  let connected = false;
+  const ai = {
+    ...mockAI(),
+    checkProviderCostBudget,
+  };
+  const ctx = createTestContext({ ai });
+
+  const voice = defineVoice({
+    name: 'budgetVoice',
+    access: {},
+    transport: { provider: 'mock-transport' },
+    stt: { provider: 'mock-stt' },
+    tts: { provider: 'mock-tts' },
+    brain: {
+      async run() {
+        return { text: 'Hello there' };
+      },
+    },
+  });
+
+  const sttProvider = createMockSTTProvider({
+    async connect() {
+      connected = true;
+    },
+  });
+
+  const events = [];
+  for await (const event of runVoiceTurn(ctx, {
+    voiceDefinition: voice,
+    sessionId: 'budget-session',
+    transcript,
+    sttProvider,
+    ttsProvider: createMockTTSProvider(),
+    transportProvider: createMockTransportProvider(),
+  })) {
+    events.push(event);
+  }
+
+  return { events, connected };
+}
+
 describe('runVoiceTurn budget pre-check', () => {
-  it('calls checkProviderCostBudget before STT connect and fails when budget is exceeded', async () => {
-    let connected = false;
+  it.each([
+    undefined,
+    'hello',
+  ])('rejects over-budget turns before STT connect (transcript %s)', async (transcript) => {
     const checkProviderCostBudget = vi.fn(() => {
       throw new Error('AI budget exceeded: daily cost limit');
     });
-    const ai = {
-      ...mockAI(),
-      checkProviderCostBudget,
-      recordProviderCost: vi.fn(async () => {}),
-    };
-    const ctx = createTestContext({ ai });
-
-    const voice = defineVoice({
-      name: 'budgetVoice',
-      access: {},
-      transport: { provider: 'mock-transport' },
-      stt: { provider: 'mock-stt' },
-      tts: { provider: 'mock-tts' },
-      brain: {
-        async run() {
-          return { text: 'should not run' };
-        },
-      },
-    });
-
-    const sttProvider = createMockSTTProvider({
-      async connect() {
-        connected = true;
-      },
-    });
-
-    const events = [];
-    for await (const event of runVoiceTurn(ctx, {
-      voiceDefinition: voice,
-      sessionId: 'budget-session',
-      transcript: 'hello',
-      sttProvider,
-      ttsProvider: createMockTTSProvider(),
-      transportProvider: createMockTransportProvider(),
-    })) {
-      events.push(event);
-    }
-
+    const { connected, events } = await runBudgetTurn(checkProviderCostBudget, transcript);
     expect(checkProviderCostBudget).toHaveBeenCalledWith(
       expect.objectContaining({ estimatedCostUsd: expect.any(Number) }),
     );
@@ -61,46 +68,8 @@ describe('runVoiceTurn budget pre-check', () => {
   });
 
   it('proceeds with the turn when the budget pre-check passes', async () => {
-    let connected = false;
     const checkProviderCostBudget = vi.fn();
-    const ai = {
-      ...mockAI(),
-      checkProviderCostBudget,
-      recordProviderCost: vi.fn(async () => {}),
-    };
-    const ctx = createTestContext({ ai });
-
-    const voice = defineVoice({
-      name: 'budgetOkVoice',
-      access: {},
-      transport: { provider: 'mock-transport' },
-      stt: { provider: 'mock-stt' },
-      tts: { provider: 'mock-tts' },
-      brain: {
-        async run() {
-          return { text: 'Hello there' };
-        },
-      },
-    });
-
-    const sttProvider = createMockSTTProvider({
-      async connect() {
-        connected = true;
-      },
-    });
-
-    const events = [];
-    for await (const event of runVoiceTurn(ctx, {
-      voiceDefinition: voice,
-      sessionId: 'budget-ok-session',
-      transcript: 'hello',
-      sttProvider,
-      ttsProvider: createMockTTSProvider(),
-      transportProvider: createMockTransportProvider(),
-    })) {
-      events.push(event);
-    }
-
+    const { connected, events } = await runBudgetTurn(checkProviderCostBudget, 'hello');
     expect(checkProviderCostBudget).toHaveBeenCalled();
     // A caller-supplied transcript must NOT reconnect the (shared) STT provider —
     // reconnecting would clobber a session controller's onTranscript/onEndpoint.

@@ -50,7 +50,7 @@ In-process websocket tests for:
 
 ### Tier 4 — optional live vendor checks
 
-Behind `VOICE_LIVE_TEST=1` (skipped in default CI). Soniox and Deepdub live smokes live in their add-on packages (`@plumbus/voice-soniox`, `-deepdub`) and require vendor credentials. The Whisper smoke in `@plumbus/voice-openai` also requires `OPENAI_API_KEY` and `VOICE_WHISPER_SPEECH_WAV` (an absolute path to a WAV containing speech you can send to OpenAI). Vitest skips the live case if any of these settings are absent. The offline test exercises the same registration and upload path with a mocked SDK and a silent WAV, where an empty transcript is valid.
+Behind `VOICE_LIVE_TEST=1` (skipped in default CI). Soniox and Deepdub run from their add-on packages and skip live requests when their credentials are missing. The Whisper smoke in `@plumbus/voice-openai` also requires `OPENAI_API_KEY` and `VOICE_WHISPER_SPEECH_WAV` (an absolute path to a WAV containing speech you can send to OpenAI). Vitest skips the live case if any of these settings are absent. The offline test exercises the same registration and upload path with a mocked SDK and a silent WAV, where an empty transcript is valid.
 
 ## Where provider tests live
 
@@ -73,7 +73,7 @@ pnpm --filter @plumbus/voice smoke
 pnpm --filter @plumbus/voice exec tsx scripts/quality-harness.ts /path/to/input.wav
 ```
 
-`quality-harness.ts` runs WAV → STT → echo brain → TTS → `.out.wav` using Soniox+Deepdub when those env vars are set, otherwise OpenAI or mock fallbacks. The Soniox/Deepdub profile explicitly imports those packages and registers them.
+`quality-harness.ts` runs WAV → STT → echo brain → TTS → `.out.wav` using Soniox+Deepdub when those env vars are set, otherwise OpenAI or mock fallbacks. With no credentials, the mock writes half a second of silence at the input sample rate and channel count. The Soniox/Deepdub profile explicitly imports those packages and registers them.
 
 ## `@plumbus/voice/testing`
 

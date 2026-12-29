@@ -1,4 +1,4 @@
-import { createTestContext, mockAI } from '@plumbus/core/testing';
+import { createTestContext } from '@plumbus/core/testing';
 import { createMockTTSProvider } from '../../testing/index.js';
 import { describe, expect, it, vi } from 'vitest';
 import { defineVoice } from '../../define/defineVoice.js';
@@ -19,8 +19,8 @@ describe('recordProviderUsage', () => {
   });
 
   it('tracks cumulative counters by model and provider instance, including resets', async () => {
-    const recordProviderCost = vi.fn(async () => {});
-    const ctx = createTestContext({ ai: { ...mockAI(), recordProviderCost } });
+    const ctx = createTestContext();
+    const recordProviderCost = vi.spyOn(ctx.ai, 'recordProviderCost');
     let quantities = [5, 8];
     const makeProvider = () =>
       createMockTTSProvider({
@@ -53,8 +53,8 @@ describe('recordProviderUsage', () => {
   });
 
   it.each(['custom', 'openai'])('keeps equal incremental reports from %s', async (id) => {
-    const recordProviderCost = vi.fn(async () => {});
-    const ctx = createTestContext({ ai: { ...mockAI(), recordProviderCost } });
+    const ctx = createTestContext();
+    const recordProviderCost = vi.spyOn(ctx.ai, 'recordProviderCost');
     const provider = createMockTTSProvider({
       capabilities: {
         ...createMockTTSProvider().capabilities,
@@ -72,8 +72,8 @@ describe('recordProviderUsage', () => {
   });
 
   it('maps usage models via provider knownModels and threads projectId', async () => {
-    const recordProviderCost = vi.fn(async () => {});
-    const ctx = { ai: { recordProviderCost } };
+    const ctx = createTestContext();
+    const recordProviderCost = vi.spyOn(ctx.ai, 'recordProviderCost');
 
     await recordProviderUsage(
       ctx,
@@ -191,22 +191,24 @@ describe('recordProviderUsage', () => {
 });
 
 describe('recordDirectUtteranceCost', () => {
+  const tts = { provider: 'openai', model: 'tts-1', voiceId: 'v1' } as const;
+
   it('records auxiliary TTS from character count using the configured model id', async () => {
-    const recordProviderCost = vi.fn(async () => {});
-    const ctx = { ai: { recordProviderCost } };
+    const ctx = createTestContext();
+    const recordProviderCost = vi.spyOn(ctx.ai, 'recordProviderCost');
 
     await recordDirectUtteranceCost(ctx, {
       text: 'מהמ',
       projectId: 'proj-9',
       sessionId: 'session-9',
       operationName: 'voice.hearing_repair',
-      tts: { provider: 'openai', model: 'tts-1', voiceId: 'v1' },
-      provider: 'openai',
+      tts,
     });
 
     expect(recordProviderCost).toHaveBeenCalledWith(
       expect.objectContaining({
         operation: 'synthesize',
+        provider: 'openai',
         model: 'tts-1',
         mediaUsage: { characters: 3 },
       }),
@@ -221,21 +223,21 @@ describe('recordDirectUtteranceCost', () => {
   });
 
   it('accepts voice.backchannel as an auxiliary TTS operation', async () => {
-    const recordProviderCost = vi.fn(async () => {});
-    const ctx = { ai: { recordProviderCost } };
+    const ctx = createTestContext();
+    const recordProviderCost = vi.spyOn(ctx.ai, 'recordProviderCost');
 
     await recordDirectUtteranceCost(ctx, {
       text: 'mm-hm',
       projectId: 'proj-9',
       sessionId: 'session-9',
       operationName: 'voice.backchannel',
-      tts: { provider: 'openai', model: 'tts-1', voiceId: 'v1' },
-      provider: 'openai',
+      tts,
     });
 
     expect(recordProviderCost).toHaveBeenCalledWith(
       expect.objectContaining({
         operation: 'synthesize',
+        provider: 'openai',
         mediaUsage: { characters: 5 },
       }),
       expect.objectContaining({

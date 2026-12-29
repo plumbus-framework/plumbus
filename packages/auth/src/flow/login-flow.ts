@@ -3,6 +3,7 @@ import type { LoginContextRequest, NormalizedAuthRuntimeConfig } from '../config
 import { validateProviderParams } from '../providers/registry.js';
 import type { DiscoveredProvider } from '../providers/discovery.js';
 import type { TransactionManager } from '../transactions/manager.js';
+import { readBindingCookie } from '../transactions/binding-cookie.js';
 import { resolveBindingRaw } from '../transactions/manager.js';
 import type { SessionManager } from '../sessions/manager.js';
 import type { AuthLoginApplicationContext, VerifiedExternalIdentity } from '../resolvers/types.js';
@@ -189,7 +190,6 @@ export interface LoginFlowDeps {
   transactions: TransactionManager;
   sessions: SessionManager;
   getDiscovered(providerId: string): DiscoveredProvider | undefined;
-  resolveClientSecret(providerId: string): Promise<string>;
   clock?: () => Date;
 }
 
@@ -272,15 +272,10 @@ export function createLoginFlow(deps: LoginFlowDeps) {
       query: URLSearchParams;
       cookies: Readonly<Record<string, string>>;
     }) {
-      const duplicateKeys = new Set<string>();
-      for (const key of input.query.keys()) {
-        const values = input.query.getAll(key);
-        if (values.length > 1 && ['code', 'state', 'error', 'iss'].includes(key)) {
-          duplicateKeys.add(key);
+      for (const key of ['code', 'state', 'error', 'iss']) {
+        if (input.query.getAll(key).length > 1) {
+          throw new Error('duplicate_query_params');
         }
-      }
-      if (duplicateKeys.size > 0) {
-        throw new Error('duplicate_query_params');
       }
       if (input.query.has('code') && input.query.has('error')) {
         throw new Error('code_and_error');
@@ -316,12 +311,7 @@ export function createLoginFlow(deps: LoginFlowDeps) {
         throw new Error('issuer_mismatch');
       }
 
-      const bindingRaw =
-        input.cookies[
-          deps.config.environment === 'production'
-            ? '__Host-plumbus_auth_binding'
-            : 'plumbus_auth_binding'
-        ];
+      const bindingRaw = readBindingCookie(input.cookies, deps.config.environment);
       if (!bindingRaw) {
         throw new Error('login_failed');
       }
@@ -340,10 +330,9 @@ export function createLoginFlow(deps: LoginFlowDeps) {
         `${deps.config.basePath}/callback/${input.providerId}`,
         deps.config.externalBaseUrl,
       );
-      const currentUrl = new URL(
-        `${redirectUri.pathname}${input.query.toString() ? `?${input.query.toString()}` : ''}`,
-        deps.config.externalBaseUrl,
-      );
+      // Resolve the pathname against the external origin even when basePath is '/'.
+      const currentUrl = new URL(redirectUri.pathname, deps.config.externalBaseUrl);
+      currentUrl.search = input.query.toString();
       const grantOptions: Record<string, unknown> = {
         pkceCodeVerifier: payload.pkceVerifier,
         expectedNonce: payload.nonce,

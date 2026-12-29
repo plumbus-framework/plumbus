@@ -34,7 +34,7 @@
     "lint": "biome lint ./src",
     "format": "biome format --write ./src",
     "format:check": "biome format ./src",
-    "typecheck": "tsc --noEmit && node ./scripts/check-catalog-translation-types.mjs",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p typecheck-fixtures/tsconfig.json",
     "prepublishOnly": "pnpm build"
   },
   "keywords": [

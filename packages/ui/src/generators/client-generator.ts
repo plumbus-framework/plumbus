@@ -3,6 +3,8 @@
 // from capability contracts and flow definitions.
 
 import type { CapabilityContract } from '@plumbus/core';
+import { toKebabCase, toPascalCase } from './names.js';
+import { getZodDef, getZodTypeName, unwrapWrappers } from './schema.js';
 
 // ── Generated Client Types ──
 
@@ -36,17 +38,6 @@ export interface ClientGeneratorConfig {
 }
 
 // ── Helpers ──
-
-function toKebabCase(str: string): string {
-  return str
-    .replace(/([a-z])([A-Z])/g, '$1-$2')
-    .replace(/[\s_]+/g, '-')
-    .toLowerCase();
-}
-
-function toPascalCase(str: string): string {
-  return str.replace(/(^|[-_ ])(\w)/g, (_, _sep: string, c: string) => c.toUpperCase());
-}
 
 function toCamelCase(str: string): string {
   const pc = toPascalCase(str);
@@ -144,21 +135,6 @@ ${exp}function clientFetchInit(
 
 // ── Zod Schema → TypeScript Type String ──
 
-function getZodTypeName(schema: unknown): string {
-  if (schema && typeof schema === 'object' && '_def' in schema) {
-    const def = (schema as Record<string, unknown>)._def as Record<string, unknown>;
-    if (typeof def.typeName === 'string') return def.typeName;
-  }
-  return 'ZodUnknown';
-}
-
-function getZodDef(schema: unknown): Record<string, unknown> | null {
-  if (schema && typeof schema === 'object' && '_def' in schema) {
-    return (schema as Record<string, unknown>)._def as Record<string, unknown>;
-  }
-  return null;
-}
-
 function zodSchemaToTypeString(
   schema: unknown,
   indent = '',
@@ -246,8 +222,6 @@ function zodSchemaToTypeString(
       }
       return 'unknown';
     }
-    case 'ZodAny':
-      return 'unknown';
     default:
       return 'unknown';
   }
@@ -263,16 +237,6 @@ function isFieldOptional(schema: unknown): boolean {
   // field like `z.string().optional().superRefine(...)` is still emitted optional.
   if (tn === 'ZodEffects' && def.schema) return isFieldOptional(def.schema);
   return false;
-}
-
-function unwrapWrappers(schema: unknown): unknown {
-  const def = getZodDef(schema);
-  if (!def) return schema;
-  const tn = typeof def.typeName === 'string' ? def.typeName : '';
-  if (tn === 'ZodOptional' || tn === 'ZodDefault' || tn === 'ZodNullable') {
-    return unwrapWrappers(def.innerType);
-  }
-  return schema;
 }
 
 // ── Type Generators ──

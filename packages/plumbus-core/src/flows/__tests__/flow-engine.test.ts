@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { assert, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import { defineFlow } from '../../define/defineFlow.js';
@@ -17,12 +17,7 @@ import { FlowStatus } from '../state-machine.js';
 function mockDb(rows: Map<string, any> = new Map()) {
   const inserts: any[] = [];
   const updates: any[] = [];
-  // Mutable state lets individual tests drive behavior: execute() return value and
-  // guardedUpdate rowCount (0 simulates a lost lease).
-  const state: { executeResult: any[] | undefined; updateRowCount: number } = {
-    executeResult: undefined,
-    updateRowCount: 1,
-  };
+  const state = { updateRowCount: 1 };
 
   return {
     _inserts: inserts,
@@ -69,7 +64,6 @@ function mockDb(rows: Map<string, any> = new Map()) {
       })),
     }),
     execute: vi.fn().mockImplementation((query) => {
-      if (state.executeResult !== undefined) return Promise.resolve(state.executeResult);
       const rendered = new PgDialect().sqlToQuery(query);
       const ids = [...rows.keys()];
       const row =
@@ -255,16 +249,6 @@ describe('FlowEngine', () => {
 
     const exec = await engine.start('order-processing', { orderId: 'abc' }, makeAuth());
 
-    // Mock the select to return the created row
-    const row = db._rows.get(exec.id);
-    db.select = vi.fn().mockReturnValue({
-      from: vi.fn().mockReturnValue({
-        where: vi.fn().mockReturnValue({
-          limit: vi.fn().mockResolvedValue([row]),
-        }),
-      }),
-    });
-
     const st = await engine.status(exec.id);
     expect(st.id).toBe(exec.id);
     expect(st.flowName).toBe('order-processing');
@@ -277,15 +261,6 @@ describe('FlowEngine', () => {
     const engine = createFlowEngine({ db, registry, stepDeps: makeStepDeps() });
 
     const exec = await engine.start('order-processing', { orderId: 'abc' }, makeAuth());
-
-    const row = db._rows.get(exec.id);
-    db.select = vi.fn().mockReturnValue({
-      from: vi.fn().mockReturnValue({
-        where: vi.fn().mockReturnValue({
-          limit: vi.fn().mockResolvedValue([row]),
-        }),
-      }),
-    });
 
     await engine.cancel(exec.id);
     expect(db._updates.some((u: any) => u.status === FlowStatus.Cancelled)).toBe(true);
@@ -305,13 +280,6 @@ describe('FlowEngine', () => {
       retryCount: 0,
     });
     const db = mockDb(rows);
-    db.select = vi.fn().mockReturnValue({
-      from: vi.fn().mockReturnValue({
-        where: vi.fn().mockReturnValue({
-          limit: vi.fn().mockResolvedValue([rows.get('x')]),
-        }),
-      }),
-    });
     const engine = createFlowEngine({ db, registry, stepDeps: makeStepDeps() });
 
     await expect(engine.cancel('x')).rejects.toThrow('terminal state');
@@ -321,17 +289,14 @@ describe('FlowEngine', () => {
     const registry = new FlowRegistry();
     registry.register(makeTestFlow());
     const db = mockDb();
-    const auditRecords: any[] = [];
-    const audit = {
-      record: vi.fn().mockImplementation(async (action: string, meta: any) => {
-        auditRecords.push({ action, ...meta });
-      }),
-    };
+    const audit = { record: vi.fn() };
     const engine = createFlowEngine({ db, registry, stepDeps: makeStepDeps(), audit });
 
     await engine.start('order-processing', { orderId: 'abc' }, makeAuth());
-    expect(auditRecords).toHaveLength(1);
-    expect(auditRecords[0].action).toBe('flow.started.order-processing');
+    expect(audit.record).toHaveBeenCalledExactlyOnceWith(
+      'flow.started.order-processing',
+      expect.objectContaining({ flowName: 'order-processing' }),
+    );
   });
 
   it('merges capability output into persisted state between steps', async () => {
@@ -340,7 +305,7 @@ describe('FlowEngine', () => {
       defineFlow({
         name: 'stateful-flow',
         domain: 'orders',
-        input: z.object({ orderId: z.string() }),
+        input: z.object({ orderId: z.string(), body: z.string() }),
         state: z.object({ manuscriptId: z.string().default('') }),
         steps: [
           { name: 'plan', type: FlowStepType.Capability },
@@ -359,19 +324,18 @@ describe('FlowEngine', () => {
     };
     const engine = createFlowEngine({ db, registry, stepDeps });
 
-    const exec = await engine.start('stateful-flow', { orderId: 'abc' }, makeAuth());
+    const body = 'x'.repeat(100_000);
+    const exec = await engine.start('stateful-flow', { orderId: 'abc', body }, makeAuth());
     const row = db._rows.get(exec.id);
-    db.select = vi.fn().mockReturnValue({
-      from: vi.fn().mockReturnValue({
-        where: vi.fn().mockReturnValue({
-          limit: vi.fn().mockResolvedValue([row]),
-        }),
-      }),
-    });
 
     await engine.runNext(exec.id, makeCtx());
 
-    expect(row.state).toMatchObject({ manuscriptId: 'm-1' });
+    expect(stepDeps.executeCapability).toHaveBeenCalledWith(
+      'plan',
+      expect.anything(),
+      expect.objectContaining({ body }),
+    );
+    expect(row.state).toEqual({ manuscriptId: 'm-1' });
     expect(row.currentStep).toBe('write');
   });
 
@@ -383,14 +347,6 @@ describe('FlowEngine', () => {
     const engine = createFlowEngine({ db, registry, stepDeps: makeStepDeps(false), onFlowError });
 
     const exec = await engine.start('order-processing', { orderId: 'abc' }, makeAuth());
-    const row = db._rows.get(exec.id);
-    db.select = vi.fn().mockReturnValue({
-      from: vi.fn().mockReturnValue({
-        where: vi.fn().mockReturnValue({
-          limit: vi.fn().mockResolvedValue([row]),
-        }),
-      }),
-    });
 
     await engine.runNext(exec.id, makeCtx());
 
@@ -407,48 +363,12 @@ describe('FlowEngine', () => {
 });
 
 describe('FlowEngine — lease claiming', () => {
-  it('only one worker claims a row under a SKIP LOCKED race', async () => {
-    const registry = new FlowRegistry();
-    registry.register(makeTestFlow());
-
-    const claimedRow = {
-      id: 'race-1',
-      flowName: 'order-processing',
-      status: FlowStatus.Running,
-      currentStep: 'validate',
-      leaseOwner: null,
-    };
-
-    const dbA = mockDb();
-    dbA._state.executeResult = [claimedRow];
-    const dbB = mockDb();
-    dbB._state.executeResult = [];
-
-    const engineA = createFlowEngine({
-      db: dbA,
-      registry,
-      stepDeps: makeStepDeps(),
-      workerId: 'worker-a',
-    });
-    const engineB = createFlowEngine({
-      db: dbB,
-      registry,
-      stepDeps: makeStepDeps(),
-      workerId: 'worker-b',
-    });
-
-    const [claimedA, claimedB] = await Promise.all([engineA.claimNext(), engineB.claimNext()]);
-    expect(claimedA).toHaveLength(1);
-    expect(claimedA[0]?.id).toBe('race-1');
-    expect(claimedB).toHaveLength(0);
-  });
-
-  it("reclaims a crashed worker's expired lease and audits the reclaim", async () => {
+  it('includes the returned owner and claiming worker in expiry audit metadata', async () => {
     const registry = new FlowRegistry();
     registry.register(makeTestFlow());
 
     const db = mockDb();
-    db._state.executeResult = [
+    db.execute.mockResolvedValueOnce([
       {
         id: 'exec-crash',
         flowName: 'order-processing',
@@ -457,14 +377,9 @@ describe('FlowEngine — lease claiming', () => {
         leaseOwner: 'crashed-worker',
         leaseExpiresAt: new Date(Date.now() - 60_000),
       },
-    ];
+    ]);
 
-    const audits: any[] = [];
-    const audit = {
-      record: vi.fn().mockImplementation(async (action: string, meta: any) => {
-        audits.push({ action, ...meta });
-      }),
-    };
+    const audit = { record: vi.fn() };
     const engine = createFlowEngine({
       db,
       registry,
@@ -477,40 +392,26 @@ describe('FlowEngine — lease claiming', () => {
     expect(claimed).toHaveLength(1);
     expect(claimed[0]?.id).toBe('exec-crash');
 
-    const expired = audits.find((a) => a.action === 'flow.lease.expired');
-    expect(expired).toBeDefined();
-    expect(expired.previousOwner).toBe('crashed-worker');
-    expect(expired.workerId).toBe('worker-fresh');
-    expect(audits.some((a) => a.action === 'flow.lease.claimed')).toBe(true);
+    expect(audit.record).toHaveBeenCalledWith(
+      'flow.lease.expired',
+      expect.objectContaining({ previousOwner: 'crashed-worker', workerId: 'worker-fresh' }),
+    );
+    expect(audit.record).toHaveBeenCalledWith(
+      'flow.lease.claimed',
+      expect.objectContaining({ executionId: 'exec-crash' }),
+    );
   });
 
-  it('throws LeaseLostError when heartbeat detects the lease was stolen mid-step', async () => {
+  it('rejects a lost claim before dispatching a step', async () => {
     const registry = new FlowRegistry();
     registry.register(makeTestFlow());
-
     const db = mockDb();
-    db._state.updateRowCount = 0; // every update says "0 rows affected" → heartbeat loses lease
-
-    const stepDeps = {
-      executeCapability: vi.fn().mockImplementation(async () => {
-        // Give the heartbeat interval at least one tick to fire during the step
-        await new Promise((r) => setTimeout(r, 40));
-        return { success: true, data: {} };
-      }),
-      evaluateCondition: vi.fn().mockReturnValue(true),
-    };
-
-    const engine = createFlowEngine({
-      db,
-      registry,
-      stepDeps,
-      workerId: 'worker-x',
-      flowHeartbeatIntervalMs: 5,
-      flowLeaseDurationMs: 60_000,
-    });
-
+    db._state.updateRowCount = 0;
+    const stepDeps = makeStepDeps();
+    const engine = createFlowEngine({ db, registry, stepDeps });
     const exec = await engine.start('order-processing', { orderId: 'abc' }, makeAuth());
     await expect(engine.runNext(exec.id, makeCtx())).rejects.toBeInstanceOf(LeaseLostError);
+    expect(stepDeps.executeCapability).not.toHaveBeenCalled();
   });
 
   it('heartbeat survives a throwing lease extension: no unhandled rejection, no lease-lost, step completes', async () => {
@@ -603,7 +504,11 @@ describe('FlowEngine — lease claiming', () => {
     );
 
     const db = mockDb();
-    db._state.updateRowCount = 0; // all guardedUpdates return false → completeFlow aborts before audit
+    const stepDeps = makeStepDeps();
+    stepDeps.executeCapability.mockImplementationOnce(async () => {
+      db._state.updateRowCount = 0; // Lose the claim at completion, after dispatch.
+      return { success: true, data: {} };
+    });
 
     const audits: any[] = [];
     const audit = {
@@ -615,7 +520,7 @@ describe('FlowEngine — lease claiming', () => {
     const engine = createFlowEngine({
       db,
       registry,
-      stepDeps: makeStepDeps(),
+      stepDeps,
       workerId: 'worker-x',
       audit,
       flowHeartbeatIntervalMs: 60_000, // keep the heartbeat timer idle during the fast test
@@ -624,47 +529,8 @@ describe('FlowEngine — lease claiming', () => {
     const exec = await engine.start('single-step', {}, makeAuth());
     await expect(engine.runNext(exec.id, makeCtx())).rejects.toBeInstanceOf(LeaseLostError);
 
+    expect(stepDeps.executeCapability).toHaveBeenCalledOnce();
     expect(audits.some((a) => a.action === 'flow.completed.single-step')).toBe(false);
-  });
-
-  it('20 executions across 4 engines — each claimed exactly once', async () => {
-    const registry = new FlowRegistry();
-    registry.register(makeTestFlow());
-
-    const available = new Set(Array.from({ length: 20 }, (_, i) => `exec-${i}`));
-    const engines = ['w1', 'w2', 'w3', 'w4'].map((workerId) => {
-      const db = mockDb();
-      // Simulate FOR UPDATE SKIP LOCKED: each execute call atomically takes up to 5 rows
-      // from the shared `available` set (synchronous mutation — JS single-threaded).
-      db.execute = vi.fn().mockImplementation(async () => {
-        const taken: any[] = [];
-        for (const id of Array.from(available)) {
-          if (taken.length >= 5) break;
-          available.delete(id);
-          taken.push({
-            id,
-            flowName: 'order-processing',
-            status: FlowStatus.Running,
-            currentStep: 'validate',
-            leaseOwner: workerId,
-          });
-        }
-        return taken;
-      });
-      return createFlowEngine({
-        db,
-        registry,
-        stepDeps: makeStepDeps(),
-        workerId,
-      });
-    });
-
-    const results = await Promise.all(engines.map((e) => e.claimNext(5)));
-    const claimedIds = results.flatMap((batch) => batch.map((row: any) => row.id));
-
-    expect(claimedIds).toHaveLength(20);
-    expect(new Set(claimedIds).size).toBe(20); // every ID is unique
-    expect(available.size).toBe(0);
   });
 
   it('ctx.flows.heartbeat() extends the lease and throws LeaseLostError when lost', async () => {
@@ -917,30 +783,15 @@ describe('FlowEngine — cooperative cancellation (ctx.signal)', () => {
       registry.register(makeTestFlow());
 
       const db = mockDb();
-      db._state.updateRowCount = 0; // every update says 0 rows → heartbeat loses lease
-
-      const stepDeps = {
-        executeCapability: vi.fn().mockImplementation(async () => {
-          await new Promise((r) => setTimeout(r, 40));
-          return { success: true, data: {} };
-        }),
-        evaluateCondition: vi.fn().mockReturnValue(true),
-      };
-
-      const engine = createFlowEngine({
-        db,
-        registry,
-        stepDeps,
-        workerId: 'worker-recover-1',
-        flowHeartbeatIntervalMs: 5,
-        flowLeaseDurationMs: 60_000,
-      });
-
+      const engine = createFlowEngine({ db, registry, stepDeps: makeStepDeps() });
       const exec = await engine.start('order-processing', { orderId: 'abc' }, makeAuth());
+      const token = (await engine.claimExecution(exec.id))?.leaseToken;
+      assert.isString(token);
+      db._state.updateRowCount = 0;
 
       let caught: unknown;
       try {
-        await engine.runNext(exec.id, makeCtx());
+        await engine.runNext(exec.id, makeCtx(), token);
       } catch (err) {
         caught = err;
       }
@@ -950,63 +801,10 @@ describe('FlowEngine — cooperative cancellation (ctx.signal)', () => {
       // "updates succeed" so the finalizer's UPDATE reports 1 row affected.
       db._updates.length = 0;
       db._state.updateRowCount = 1;
-      const finalized = await engine.markFailedFromRunner(exec.id, caught);
+      const finalized = await engine.markFailedFromRunner(exec.id, caught, token);
 
       expect(finalized).toBe(false);
       expect(db._updates).toEqual([]);
-    });
-
-    it('is a no-op when the row is already in a terminal state', async () => {
-      const registry = new FlowRegistry();
-      registry.register(makeTestFlow());
-
-      const db = mockDb();
-      const engine = createFlowEngine({
-        db,
-        registry,
-        stepDeps: makeStepDeps(),
-        workerId: 'worker-recover-2',
-      });
-
-      const exec = await engine.start('order-processing', { orderId: 'x' }, makeAuth());
-
-      // Simulate "row already finalized" — UPDATE with status-set guard matches 0 rows.
-      db._state.updateRowCount = 0;
-      db._updates.length = 0;
-      const finalized = await engine.markFailedFromRunner(exec.id, new Error('stale'));
-
-      expect(finalized).toBe(false);
-      // The finalizer did attempt the UPDATE, but the status guard is what
-      // makes it a no-op against terminal rows — we only assert the return
-      // value here since the mock filters by updateRowCount, not SQL.
-    });
-
-    it('does not emit flow.runner.finalized audit when the row was already terminal', async () => {
-      const registry = new FlowRegistry();
-      registry.register(makeTestFlow());
-
-      const db = mockDb();
-      const audits: Array<{ action: string }> = [];
-      const audit = {
-        record: vi.fn().mockImplementation(async (action: string) => {
-          audits.push({ action });
-        }),
-      };
-
-      const engine = createFlowEngine({
-        db,
-        registry,
-        stepDeps: makeStepDeps(),
-        workerId: 'worker-recover-3',
-        audit,
-      });
-
-      const exec = await engine.start('order-processing', { orderId: 'x' }, makeAuth());
-
-      db._state.updateRowCount = 0;
-      await engine.markFailedFromRunner(exec.id, new Error('stale'));
-
-      expect(audits.some((a) => a.action === 'flow.runner.finalized')).toBe(false);
     });
 
     it('refuses runner finalization without a claim token', async () => {
@@ -1093,15 +891,6 @@ describe('FlowEngine — flow-step ctx.flows.start propagates flowAuth', () => {
       },
     });
 
-    const row = db._rows.get(exec.id);
-    db.select = vi.fn().mockReturnValue({
-      from: vi.fn().mockReturnValue({
-        where: vi.fn().mockReturnValue({
-          limit: vi.fn().mockResolvedValue([row]),
-        }),
-      }),
-    });
-
     await engine.runNext(exec.id, workerBaseCtx);
 
     // Two inserts: outer (from engine.start above), inner (from ctx.flows.start
@@ -1163,15 +952,6 @@ describe('FlowEngine — flow-step ctx.flows.start propagates flowAuth', () => {
         }),
         evaluateCondition: vi.fn().mockReturnValue(true),
       },
-    });
-
-    const row = db._rows.get(exec.id);
-    db.select = vi.fn().mockReturnValue({
-      from: vi.fn().mockReturnValue({
-        where: vi.fn().mockReturnValue({
-          limit: vi.fn().mockResolvedValue([row]),
-        }),
-      }),
     });
 
     await engineWithCapture.runNext(

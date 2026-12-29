@@ -7,6 +7,7 @@ import {
 import { createErrorService } from '@plumbus/core/errors';
 import { resolveMcpToolCapability } from '@plumbus/core/mcp';
 import { z } from '@plumbus/core/zod';
+import { httpUrl } from '../http-url.js';
 import { isToolAvailableFor } from '../tool-visibility.js';
 import type { McpServerConfig } from '../types.js';
 
@@ -37,16 +38,6 @@ export interface McpOAuthOptions {
 const scopeToken = z
   .string()
   .regex(/^[\x21\x23-\x5B\x5D-\x7E]+$/, 'must be an RFC 6749 scope token (no spaces or quotes)');
-
-/** Parsed URL, or `undefined` when `value` is not an absolute URL. */
-function parseUrl(value: string): URL | undefined {
-  return URL.canParse(value) ? new URL(value) : undefined;
-}
-
-const httpUrl = z.string().refine((value) => {
-  const protocol = parseUrl(value)?.protocol;
-  return protocol === 'http:' || protocol === 'https:';
-}, 'must be an absolute http(s) URL');
 
 const oauthOptionsSchema = z
   .object({

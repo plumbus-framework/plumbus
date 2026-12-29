@@ -2,7 +2,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { discoverResources, hasAppDirectory } from '../discover.js';
+import { discoverResources } from '../discover.js';
 
 describe('discoverResources', () => {
   const tmpDirs: string[] = [];
@@ -29,17 +29,6 @@ describe('discoverResources', () => {
     expect(result.events).toEqual([]);
     expect(result.prompts).toEqual([]);
     expect(result.schemas).toEqual({});
-  });
-
-  it('hasAppDirectory returns false when app/ missing', () => {
-    const root = makeTmpDir();
-    expect(hasAppDirectory(root)).toBe(false);
-  });
-
-  it('hasAppDirectory returns true when app/ exists', () => {
-    const root = makeTmpDir();
-    fs.mkdirSync(path.join(root, 'app'));
-    expect(hasAppDirectory(root)).toBe(true);
   });
 
   it('returns empty arrays when app/ subdirs are empty', async () => {

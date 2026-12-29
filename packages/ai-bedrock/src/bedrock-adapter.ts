@@ -14,6 +14,7 @@ import {
   type ToolUseBlock,
 } from '@aws-sdk/client-bedrock-runtime';
 import type {
+  AICacheConfig,
   AIProviderAdapter,
   AITool,
   AIToolCall,
@@ -38,20 +39,10 @@ import {
 /** Converse `cachePoint` block (explicit prompt caching). */
 const BEDROCK_CACHE_POINT = Object.freeze({ cachePoint: { type: 'default' as const } });
 
-/**
- * `ProviderRequest.cache` (core 0.7.9+), resolved here rather than with a core
- * helper so the adapter still loads on earlier 0.7.x cores (which never set it).
- */
-type PromptCacheOption = boolean | { system?: boolean; tools?: boolean; messages?: boolean };
-
-interface PromptCacheSections {
-  system: boolean;
-  tools: boolean;
-  messages: boolean;
-}
+type PromptCacheSections = Required<AICacheConfig>;
 
 /** `true` → system + tools; `false` / `undefined` / no section enabled → no marks. */
-function resolvePromptCache(cache: PromptCacheOption | undefined): PromptCacheSections | undefined {
+function resolvePromptCache(cache: ProviderRequest['cache']): PromptCacheSections | undefined {
   if (cache === undefined || cache === false) return undefined;
   if (cache === true) return { system: true, tools: true, messages: false };
   const sections: PromptCacheSections = {
@@ -92,53 +83,51 @@ function supportsCachePoint(modelId: string): boolean {
   return !CLAUDE_WITHOUT_CACHE_POINT.some((oldId) => id.startsWith(oldId));
 }
 
-function applyBedrockPromptCache(options: {
-  modelId: string;
-  request: ProviderRequest;
-  messages: Message[];
-  system: SystemContentBlock[] | undefined;
-  toolConfig: ToolConfiguration | undefined;
-}): {
-  messages: Message[];
-  system: SystemContentBlock[] | undefined;
-  toolConfig: ToolConfiguration | undefined;
-} {
-  const cache = resolvePromptCache(options.request.cache);
-  if (!cache || !supportsCachePoint(options.modelId)) {
-    return {
-      messages: options.messages,
-      system: options.system,
-      toolConfig: options.toolConfig,
-    };
-  }
+function buildConverseInput(modelId: string, request: ProviderRequest) {
+  const messages = toBedrockMessages(request);
+  const system: SystemContentBlock[] | undefined = request.system
+    ? [{ text: request.system }]
+    : undefined;
+  const toolConfig = buildToolConfig(request);
+  const inferenceConfig: { maxTokens?: number; temperature?: number } = {};
+  if (request.maxTokens != null) inferenceConfig.maxTokens = request.maxTokens;
+  if (request.temperature != null) inferenceConfig.temperature = request.temperature;
+
+  const cache = resolvePromptCache(request.cache);
+  const mark = cache && supportsCachePoint(modelId) ? cache : undefined;
   return {
-    system: withBedrockSystemCache(options.system, cache),
-    toolConfig: withBedrockToolsCache(options.toolConfig, cache),
-    messages: withBedrockMessagesCache(options.messages, cache),
+    modelId,
+    messages: withBedrockMessagesCache(messages, mark),
+    system: withBedrockSystemCache(system, mark),
+    inferenceConfig: Object.keys(inferenceConfig).length > 0 ? inferenceConfig : undefined,
+    toolConfig: withBedrockToolsCache(toolConfig, mark),
   };
 }
 
 function withBedrockSystemCache(
   system: SystemContentBlock[] | undefined,
-  cache: PromptCacheSections,
+  cache: PromptCacheSections | undefined,
 ): SystemContentBlock[] | undefined {
-  if (!cache.system || !system || system.length === 0) return system;
+  if (!cache?.system || !system || system.length === 0) return system;
   return [...system, { ...BEDROCK_CACHE_POINT } as SystemContentBlock];
 }
 
 function withBedrockToolsCache(
   toolConfig: ToolConfiguration | undefined,
-  cache: PromptCacheSections,
+  cache: PromptCacheSections | undefined,
 ): ToolConfiguration | undefined {
-  if (!cache.tools || !toolConfig?.tools || toolConfig.tools.length === 0) return toolConfig;
+  if (!cache?.tools || !toolConfig?.tools || toolConfig.tools.length === 0) return toolConfig;
   return {
     ...toolConfig,
     tools: [...toolConfig.tools, { ...BEDROCK_CACHE_POINT } as Tool],
   };
 }
 
-function withBedrockMessagesCache(messages: Message[], cache: PromptCacheSections): Message[] {
-  if (!cache.messages || messages.length === 0) return messages;
+function withBedrockMessagesCache(
+  messages: Message[],
+  cache: PromptCacheSections | undefined,
+): Message[] {
+  if (!cache?.messages || messages.length === 0) return messages;
   const lastIndex = messages.length - 1;
   const last = messages[lastIndex];
   if (!last) return messages;
@@ -148,12 +137,9 @@ function withBedrockMessagesCache(messages: Message[], cache: PromptCacheSection
   return next;
 }
 
-function combineAbort(
-  userSignal: AbortSignal | undefined,
-  timeoutSignal: AbortSignal,
-): AbortSignal {
-  if (!userSignal) return timeoutSignal;
-  return AbortSignal.any([userSignal, timeoutSignal]);
+function sendOptions({ signal, timeout }: ProviderRequest, defaultTimeout: number) {
+  const deadline = AbortSignal.timeout(timeout ?? defaultTimeout);
+  return { abortSignal: signal ? AbortSignal.any([signal, deadline]) : deadline };
 }
 
 function emptyUsage(): TokenUsage {
@@ -280,24 +266,12 @@ function buildToolConfig(request: ProviderRequest): ToolConfiguration | undefine
 }
 
 function parseToolUse(block: ToolUseBlock): AIToolCall {
-  const id = block.toolUseId ?? `tool_${block.name ?? 'unknown'}`;
-  const name = block.name ?? '';
-  try {
-    return {
-      id,
-      name,
-      argumentsStatus: 'parsed',
-      arguments: block.input ?? {},
-    };
-  } catch (err) {
-    return {
-      id,
-      name,
-      argumentsStatus: 'invalid',
-      rawArguments: JSON.stringify(block.input ?? {}),
-      parseError: err instanceof Error ? err.message : String(err),
-    };
-  }
+  return {
+    id: block.toolUseId ?? `tool_${block.name ?? 'unknown'}`,
+    name: block.name ?? '',
+    argumentsStatus: 'parsed',
+    arguments: block.input ?? {},
+  };
 }
 
 function assistantContentFromToolCalls(toolCalls: AIToolCall[]): ContentBlock[] {
@@ -433,17 +407,6 @@ const textDecoder = new TextDecoder();
 
 function isCohereEmbeddingModel(modelId: string): boolean {
   return COHERE_MODEL_RE.test(modelId);
-}
-
-/**
- * InvokeModel embedding request body. Titan takes one text per call
- * (`inputText`); Cohere takes a batch (up to 96 texts) plus an `input_type` discriminator.
- */
-function embeddingBody(modelId: string, text: string, inputType: string): Record<string, unknown> {
-  if (isCohereEmbeddingModel(modelId)) {
-    return { texts: [text], input_type: inputType };
-  }
-  return { inputText: text };
 }
 
 /** Titan returns `embedding`; Cohere returns `embeddings` (one per input text). */
@@ -608,43 +571,18 @@ export function createBedrockAdapter(config: BedrockAdapterConfig): AIProviderAd
     async complete(request: ProviderRequest): Promise<ProviderResponse> {
       await ensurePricing();
       const modelId = request.model ?? defaultModel;
-      const rawMessages = toBedrockMessages(request);
-      const rawSystem: SystemContentBlock[] | undefined = request.system
-        ? [{ text: request.system }]
-        : undefined;
-      const rawToolConfig: ToolConfiguration | undefined = buildToolConfig(request);
-      const { messages, system, toolConfig } = applyBedrockPromptCache({
-        modelId,
-        request,
-        messages: rawMessages,
-        system: rawSystem,
-        toolConfig: rawToolConfig,
-      });
-
-      const inferenceConfig: { maxTokens?: number; temperature?: number } = {};
-      if (request.maxTokens != null) inferenceConfig.maxTokens = request.maxTokens;
-      if (request.temperature != null) inferenceConfig.temperature = request.temperature;
+      const input = buildConverseInput(modelId, request);
 
       try {
         const out = await client.send(
           reportRetries(
             new ConverseCommand({
-              modelId,
-              messages,
-              system,
-              inferenceConfig:
-                Object.keys(inferenceConfig).length > 0 ? inferenceConfig : undefined,
-              toolConfig,
+              ...input,
               outputConfig: buildOutputConfig(request, structuredOutputs),
             }),
             request.onRetry,
           ),
-          {
-            abortSignal: combineAbort(
-              request.signal,
-              AbortSignal.timeout(request.timeout ?? defaultTimeout),
-            ),
-          },
+          sendOptions(request, defaultTimeout),
         );
 
         const { text, toolCalls } = extractTextAndTools(out.output?.message?.content);
@@ -673,21 +611,7 @@ export function createBedrockAdapter(config: BedrockAdapterConfig): AIProviderAd
     async *stream(request: ProviderRequest): AsyncIterable<ProviderStreamEvent> {
       await ensurePricing();
       const modelId = request.model ?? defaultModel;
-      const rawMessages = toBedrockMessages(request);
-      const rawSystem: SystemContentBlock[] | undefined = request.system
-        ? [{ text: request.system }]
-        : undefined;
-      const inferenceConfig: { maxTokens?: number; temperature?: number } = {};
-      if (request.maxTokens != null) inferenceConfig.maxTokens = request.maxTokens;
-      if (request.temperature != null) inferenceConfig.temperature = request.temperature;
-      const rawToolConfig = buildToolConfig(request);
-      const { messages, system, toolConfig } = applyBedrockPromptCache({
-        modelId,
-        request,
-        messages: rawMessages,
-        system: rawSystem,
-        toolConfig: rawToolConfig,
-      });
+      const input = buildConverseInput(modelId, request);
 
       let usage = emptyUsage();
       let finishReason = 'stop';
@@ -699,22 +623,12 @@ export function createBedrockAdapter(config: BedrockAdapterConfig): AIProviderAd
         const out = await client.send(
           reportRetries(
             new ConverseStreamCommand({
-              modelId,
-              messages,
-              system,
-              inferenceConfig:
-                Object.keys(inferenceConfig).length > 0 ? inferenceConfig : undefined,
-              toolConfig,
+              ...input,
               outputConfig: buildOutputConfig(request, structuredOutputs),
             }),
             request.onRetry,
           ),
-          {
-            abortSignal: combineAbort(
-              request.signal,
-              AbortSignal.timeout(request.timeout ?? defaultTimeout),
-            ),
-          },
+          sendOptions(request, defaultTimeout),
         );
 
         if (!out.stream) {
@@ -823,7 +737,7 @@ export function createBedrockAdapter(config: BedrockAdapterConfig): AIProviderAd
               modelId,
               contentType: 'application/json',
               accept: 'application/json',
-              body: textEncoder.encode(JSON.stringify(embeddingBody(modelId, text, inputType))),
+              body: textEncoder.encode(JSON.stringify({ inputText: text })),
             }),
             request.onRetry,
           ),
@@ -923,14 +837,7 @@ export function createBedrockAdapter(config: BedrockAdapterConfig): AIProviderAd
         );
         return [];
       }
-      const entries = pricing.listRates().map(({ id, rate }) => ({
-        id,
-        rate: {
-          inputPerMTok: rate.inputPerMTok,
-          outputPerMTok: rate.outputPerMTok,
-          kind: rate.kind,
-        },
-      }));
+      const entries = pricing.listRates();
       // Prefer family keys (dedupe versioned duplicates from file).
       const byFamily = new Map<string, (typeof entries)[number]>();
       for (const e of entries) {

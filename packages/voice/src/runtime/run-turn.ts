@@ -366,7 +366,6 @@ async function runBrainWithDeltas(
       if (args.abortSignal?.aborted) break;
       if (typeof chunk === 'string' && chunk.length > 0) {
         streamed += chunk;
-        deltaEmitted = true;
         await onDelta(chunk);
       }
     }
@@ -505,7 +504,7 @@ function extractAssistantText(result: unknown): string {
   return JSON.stringify(result);
 }
 
-function readBrainProjectId(input: Record<string, unknown> | undefined): string | undefined {
+export function readBrainProjectId(input: Record<string, unknown> | undefined): string | undefined {
   const projectId = input?.projectId;
   return typeof projectId === 'string' && projectId.length > 0 ? projectId : undefined;
 }

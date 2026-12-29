@@ -100,8 +100,6 @@ class OpenAIRealtimeSTTProvider implements STTProvider {
     });
   }
 
-  onClientTranscript(_event: STTProviderTranscriptEvent): void {}
-
   async finalize(): Promise<STTProviderTranscriptEvent | undefined> {
     await this.#ensureSession();
     if (!this.#session) {
@@ -333,8 +331,7 @@ export function resolveOpenAIRealtimeBaseURL(
 export function resolveOpenAIRealtimeFactory(
   credentials: VoiceProviderCredentials,
 ): OpenAIRealtimeFactory {
-  const injected = (credentials.options as Record<string, unknown> | undefined)
-    ?.openaiRealtimeFactory;
+  const injected = credentials.options?.openaiRealtimeFactory;
   if (typeof injected === 'function') {
     return injected as OpenAIRealtimeFactory;
   }

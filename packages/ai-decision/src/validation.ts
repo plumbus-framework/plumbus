@@ -273,13 +273,6 @@ const UsageSchema = z
   })
   .refine((usage) => usage.totalTokens === usage.inputTokens + usage.outputTokens);
 
-/** Preserves only valid billing metadata, including when the answers are malformed. */
-export const DecisionFailureMetadataSchema = z.object({
-  model: z.string().trim().min(1).max(512),
-  usage: UsageSchema,
-  cost: z.number().finite().nonnegative().max(Number.MAX_SAFE_INTEGER).nullable().optional(),
-});
-
 const OptionalDecisionRoundingSchema = DecisionRoundingSchema.optional();
 const FailureModelSchema = z.string().trim().min(1).max(512);
 const FailureCostSchema = z.number().finite().nonnegative().max(Number.MAX_SAFE_INTEGER).nullable();
@@ -311,14 +304,18 @@ export function readDecisionFailureMetadata(value: unknown): {
   };
 }
 
-const PublicResultSchema = DecisionFailureMetadataSchema.extend({
-  provider: z.string().min(1).max(256),
-  answers: jsonRecord(z.unknown()),
-  cost: z.number().finite().nonnegative().max(Number.MAX_SAFE_INTEGER).nullable(),
-  costAvailable: z.boolean(),
-  latencyMs: z.number().finite().nonnegative(),
-  routing: EnvelopeSchema.shape.routing,
-}).refine((result) => result.costAvailable === (result.cost !== null));
+const PublicResultSchema = z
+  .object({
+    model: FailureModelSchema,
+    usage: UsageSchema,
+    cost: FailureCostSchema,
+    provider: z.string().min(1).max(256),
+    answers: jsonRecord(z.unknown()),
+    costAvailable: z.boolean(),
+    latencyMs: z.number().finite().nonnegative(),
+    routing: EnvelopeSchema.shape.routing,
+  })
+  .refine((result) => result.costAvailable === (result.cost !== null));
 
 const PublicProbabilitySchema = z.object({
   type: z.literal('probability'),

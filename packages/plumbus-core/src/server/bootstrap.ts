@@ -7,14 +7,12 @@ import type { DecisionRuntimeConfig } from '@plumbus/ai-decision/types';
 import { sql } from 'drizzle-orm';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import type { FastifyInstance } from 'fastify';
+import { buildRuntimeAiService } from '../runtime/ai-service.js';
+export { wrapAIServiceWithDynamicOverrides } from '../runtime/ai-service.js';
 import { createFastify } from './fastify.js';
-import { createAIService, singleProviderConfig } from '../ai/ai-service.js';
-import { buildAISecurityConfig } from '../ai/security.js';
 import type { AICostRecord } from '../ai/cost-tracker.js';
-import { createCostTracker } from '../ai/cost-tracker.js';
 import type { AICostContext } from '../types/context.js';
 import type { PromptRegistry } from '../ai/prompt-registry.js';
-import { createProviderAdapter } from '../ai/provider.js';
 import type { RouteGeneratorConfig } from '../api/route-generator.js';
 import { registerAllRoutes } from '../api/route-generator.js';
 import { GENERIC_INTERNAL_MESSAGE } from '../errors/http.js';
@@ -39,14 +37,15 @@ import {
   resolveInvocationCausationId,
 } from '../execution/invocation-emit-scope.js';
 import type { ContextDependencies } from '../execution/context-factory.js';
-import { createFlowEngine } from '../flows/engine.js';
+import { createRequestFlowEngine } from '../flows/engine.js';
 import { createFlowService } from '../flows/flow-service.js';
 import type { FlowRegistry } from '../flows/registry.js';
 import { createTranslationService, TranslationRegistry } from '../translations/index.js';
-import type { AIProvidersConfig, PlumbusConfig } from '../types/config.js';
-import type { AIService, LoggerService } from '../types/context.js';
+import type { PlumbusConfig } from '../types/config.js';
+import type { LoggerService } from '../types/context.js';
 import type { AuthContext } from '../types/security.js';
 import type { TranslationDefinition } from '../types/translation.js';
+import { createConsoleLogger } from '../observability/console-logger.js';
 import type { PlumbusMetrics } from '../observability/metrics.js';
 import { createStructuredLogger, withLogMasking } from '../observability/metrics.js';
 import { resolveEncryptionKey } from '../data/field-encryption.js';
@@ -202,7 +201,7 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
     trustProxy,
   } = serverConfig;
 
-  const logger = serverConfig.logger ?? createConsoleLogger(config.environment);
+  const logger = serverConfig.logger ?? createConsoleLogger(`[plumbus:${config.environment}]`);
   const translationRegistry = new TranslationRegistry();
   translationRegistry.registerAll(serverConfig.translations ?? []);
   const defaultLocale = serverConfig.translations?.[0]?.defaultLocale ?? 'en';
@@ -294,118 +293,39 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
     app.get('/metrics', async () => serverConfig.metrics?.registry.serialize());
   }
 
-  // AI service wiring
-  let aiService: AIService | undefined;
-
-  // Adapt the consumer-facing `onAICostRecorded(record, ctx, db)` into the
-  // inner AI-service-level `OnAICostRecorded(record, ctx)` contract by
-  // pre-binding the DB. Undefined passes through unchanged.
-  const onAICostRecordedAdapter = serverConfig.onAICostRecorded
-    ? (record: AICostRecord, costContext: AICostContext | undefined) =>
-        serverConfig.onAICostRecorded?.(record, costContext, db)
-    : undefined;
-
+  const providers = config.aiProviders;
+  const aiService = buildRuntimeAiService({
+    config: providers?.promptOverrides
+      ? {
+          ...config,
+          aiProviders: { ...providers, promptOverrides: { ...providers.promptOverrides } },
+        }
+      : config,
+    db,
+    entities,
+    promptRegistry: serverConfig.promptRegistry,
+    decisions: serverConfig.decisions,
+    onAICostRecorded: serverConfig.onAICostRecorded
+      ? (record, context, database) => serverConfig.onAICostRecorded?.(record, context, database)
+      : undefined,
+    resolveAiOverrides: serverConfig.resolveAiOverrides,
+    enableStrictStructuredOutputs: serverConfig.enableStrictStructuredOutputs,
+    spendLimiter: serverConfig.aiSpendLimiter,
+  });
   if (config.aiProviders) {
-    // Multi-provider setup
-    const providerAdapters: Record<string, ReturnType<typeof createProviderAdapter>> = {};
-    for (const [name, provCfg] of Object.entries(config.aiProviders.providers)) {
-      providerAdapters[name] = createProviderAdapter(name, provCfg);
-    }
-    const costTracker = createCostTracker({
-      ...sharedProviderBudget(config.aiProviders),
-      ...serverConfig.decisions?.budget,
-    });
-    const aiServiceConfig: import('../ai/ai-service.js').AIServiceConfig = {
-      providers: providerAdapters,
-      decisions: serverConfig.decisions,
-      defaultProvider: config.aiProviders.defaultProvider,
-      defaultModel: config.aiProviders.defaultModel,
-      costTracker,
-      spendLimiter: serverConfig.aiSpendLimiter,
-      promptRegistry: serverConfig.promptRegistry,
-      promptOverrides: config.aiProviders.promptOverrides
-        ? { ...config.aiProviders.promptOverrides }
-        : undefined,
-      onAICostRecorded: onAICostRecordedAdapter,
-      enableStrictStructuredOutputs: serverConfig.enableStrictStructuredOutputs,
-      cache: config.aiProviders.cache,
-      security: buildAISecurityConfig(
-        entities.getAllEntities(),
-        config.aiProviders.security ?? (serverConfig.decisions ? {} : undefined),
-      ),
-    };
-    aiService = createAIService(aiServiceConfig);
-
-    // Wrap AI service with dynamic prompt overrides resolver
-    if (serverConfig.resolveAiOverrides) {
-      aiService = wrapAIServiceWithDynamicOverrides(
-        aiService,
-        aiServiceConfig,
-        serverConfig.resolveAiOverrides,
-        db,
-      );
-    }
-
     logger.info(
-      `AI service configured with ${Object.keys(providerAdapters).length} providers (default: ${config.aiProviders.defaultProvider})`,
+      `AI service configured with ${Object.keys(config.aiProviders.providers).length} providers (default: ${config.aiProviders.defaultProvider})`,
     );
   } else if (config.ai) {
-    // Single-provider setup (legacy)
-    const adapter = createProviderAdapter(config.ai.provider, config.ai);
-    const costTracker = createCostTracker({
-      maxTokensPerRequest: config.ai.maxTokensPerRequest,
-      dailyCostLimit: config.ai.dailyCostLimit,
-      ...serverConfig.decisions?.budget,
-    });
-    aiService = createAIService(
-      singleProviderConfig(adapter, {
-        decisions: serverConfig.decisions,
-        security: buildAISecurityConfig(
-          entities.getAllEntities(),
-          config.ai.security ?? (serverConfig.decisions ? {} : undefined),
-        ),
-        costTracker,
-        spendLimiter: serverConfig.aiSpendLimiter,
-        promptRegistry: serverConfig.promptRegistry,
-        onAICostRecorded: onAICostRecordedAdapter,
-        enableStrictStructuredOutputs: serverConfig.enableStrictStructuredOutputs,
-        cache: config.ai.cache,
-      }),
-    );
     logger.info(`AI service configured with single provider: ${config.ai.provider}`);
   }
 
-  if (!aiService && serverConfig.decisions) {
-    aiService = createAIService({
-      providers: {},
-      defaultProvider: '',
-      decisions: serverConfig.decisions,
-      costTracker: createCostTracker(serverConfig.decisions.budget),
-      spendLimiter: serverConfig.aiSpendLimiter,
-      onAICostRecorded: onAICostRecordedAdapter,
-      security: buildAISecurityConfig(
-        entities.getAllEntities(),
-        config.aiProviders?.security ?? {},
-      ),
-    });
-  }
-
   // Route generator config
-  const requestFlowEngine = createFlowEngine({
+  const requestFlowEngine = createRequestFlowEngine(
     db,
-    registry: flows,
-    stepDeps: {
-      async executeCapability() {
-        return {
-          success: false,
-          error: 'Flow execution is worker-owned in HTTP server bootstrap',
-        };
-      },
-      evaluateCondition() {
-        return false;
-      },
-    },
-  });
+    flows,
+    'Flow execution is worker-owned in HTTP server bootstrap',
+  );
 
   const routeConfig: RouteGeneratorConfig = {
     db,
@@ -572,105 +492,6 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
       logger.info('Shutting down Plumbus server...');
       await app.close();
       logger.info('Server stopped');
-    },
-  };
-}
-
-/** The API and workers each share a tracker across providers. Honor every configured cap. */
-export function sharedProviderBudget(config: AIProvidersConfig) {
-  const providers = Object.values(config.providers);
-  function minimum(field: 'maxTokensPerRequest' | 'dailyCostLimit') {
-    const values = providers.map((provider) => provider[field]).filter((value) => value != null);
-    return values.length ? Math.min(...values) : undefined;
-  }
-  return {
-    maxTokensPerRequest: minimum('maxTokensPerRequest'),
-    dailyCostLimit: minimum('dailyCostLimit'),
-  };
-}
-
-// ── Dynamic Prompt Overrides Wrapper ──
-
-/**
- * Wraps an AI service to call a resolver before each generation.
- * The resolver returns dynamic overrides (e.g. from DB) that are merged
- * into the AI service config, taking priority over env-based config.
- */
-export function wrapAIServiceWithDynamicOverrides(
-  base: AIService,
-  aiServiceConfig: import('../ai/ai-service.js').AIServiceConfig,
-  resolver: NonNullable<ServerConfig['resolveAiOverrides']>,
-  db: PostgresJsDatabase,
-): AIService {
-  async function serviceForCall(): Promise<AIService> {
-    const dynamic = await resolver(db);
-    // Provider selection is captured at construction. Keep overrides local to this
-    // invocation while sharing the adapters, cost tracker and scoped identity.
-    return createAIService({
-      ...aiServiceConfig,
-      defaultProvider: dynamic.defaultProvider || aiServiceConfig.defaultProvider,
-      defaultModel: dynamic.defaultModel || aiServiceConfig.defaultModel,
-      promptOverrides: dynamic.promptOverrides
-        ? { ...aiServiceConfig.promptOverrides, ...dynamic.promptOverrides }
-        : aiServiceConfig.promptOverrides,
-    });
-  }
-
-  return {
-    withContext(identity) {
-      const scopedConfig = { ...aiServiceConfig, budget: { ...identity } };
-      return wrapAIServiceWithDynamicOverrides(
-        createAIService(scopedConfig),
-        scopedConfig,
-        resolver,
-        db,
-      );
-    },
-    features: base.features,
-    decide: (params) => base.decide(params),
-    recordProviderCost(entry, costContext) {
-      return base.recordProviderCost(entry, costContext);
-    },
-    checkProviderCostBudget(config) {
-      return base.checkProviderCostBudget(config);
-    },
-    async generate(params) {
-      return (await serviceForCall()).generate(params);
-    },
-    generateWithUsage: (async (config: Parameters<AIService['generateWithUsage']>[0]) => {
-      return (await serviceForCall()).generateWithUsage(config);
-    }) as AIService['generateWithUsage'],
-    async *streamGenerate(params) {
-      yield* (await serviceForCall()).streamGenerate(params);
-    },
-    extract(params) {
-      return base.extract(params);
-    },
-    classify(params) {
-      return base.classify(params);
-    },
-    retrieve(params) {
-      return base.retrieve(params);
-    },
-  };
-}
-
-// ── Console Logger ──
-
-function createConsoleLogger(env: string): LoggerService {
-  const prefix = `[plumbus:${env}]`;
-  return {
-    debug(message, metadata) {
-      console.debug(`${prefix} ${message}`, metadata ? JSON.stringify(metadata) : '');
-    },
-    info(message, metadata) {
-      console.info(`${prefix} ${message}`, metadata ? JSON.stringify(metadata) : '');
-    },
-    warn(message, metadata) {
-      console.warn(`${prefix} ${message}`, metadata ? JSON.stringify(metadata) : '');
-    },
-    error(message, metadata) {
-      console.error(`${prefix} ${message}`, metadata ? JSON.stringify(metadata) : '');
     },
   };
 }

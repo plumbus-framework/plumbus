@@ -247,16 +247,13 @@ describe('refundCharge', () => {
 
   it('returns the same refund for a repeated requestId', async () => {
     const env = await paidCharge();
-    const first = await env.run<any>('refundCharge', {
+    const input = {
       chargeId: env.charge.id,
       amount: 100,
       requestId: 'r-1',
-    });
-    const again = await env.run<any>('refundCharge', {
-      chargeId: env.charge.id,
-      amount: 100,
-      requestId: 'r-1',
-    });
+    };
+    const first = await env.run<any>('refundCharge', input);
+    const again = await env.run<any>('refundCharge', input);
     expect(again).toEqual({ refund: first.refund, created: false });
     expect(env.fake.refunds.size).toBe(1);
   });

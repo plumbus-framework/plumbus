@@ -22,8 +22,6 @@ interface RegisteredEntityMeta {
  * scoped to the caller's auth context.
  */
 export class EntityRegistry {
-  private entities = new Map<string, EntityDefinition>();
-  private tables = new Map<string, PgTableWithColumns<any>>();
   private meta = new Map<string, RegisteredEntityMeta>();
   private cachedMaskedFieldNames: string[] | null = null;
 
@@ -32,12 +30,10 @@ export class EntityRegistry {
    * plus precomputed masked and encrypted field lists.
    */
   register(entity: EntityDefinition): void {
-    if (this.entities.has(entity.name)) {
+    if (this.meta.has(entity.name)) {
       throw new Error(`Entity "${entity.name}" is already registered`);
     }
     const table = generateDrizzleSchema(entity);
-    this.entities.set(entity.name, entity);
-    this.tables.set(entity.name, table);
     this.meta.set(entity.name, {
       entity,
       table,
@@ -60,21 +56,21 @@ export class EntityRegistry {
    * Get a registered entity definition by name.
    */
   getEntity(name: string): EntityDefinition | undefined {
-    return this.entities.get(name);
+    return this.meta.get(name)?.entity;
   }
 
   /**
    * Get the Drizzle table for a registered entity.
    */
   getTable(name: string): PgTableWithColumns<any> | undefined {
-    return this.tables.get(name);
+    return this.meta.get(name)?.table;
   }
 
   /**
    * Get all registered entity definitions.
    */
   getAllEntities(): EntityDefinition[] {
-    return Array.from(this.entities.values());
+    return Array.from(this.meta.values(), ({ entity }) => entity);
   }
 
   /** Unique field names masked in logs across all registered entities. */
@@ -89,7 +85,7 @@ export class EntityRegistry {
    * Get all Drizzle table schemas (for migration generation).
    */
   getAllTables(): Record<string, PgTableWithColumns<any>> {
-    return Object.fromEntries(this.tables);
+    return Object.fromEntries(Array.from(this.meta, ([name, { table }]) => [name, table]));
   }
 
   /**

@@ -42,6 +42,9 @@ export async function checkBudgetPreflight(
     store: resolveChatSessionStore(args.sessionStore),
   });
 
+  const budgetExceeded = (message: string) =>
+    ctx.errors.conflict(message, { code: 'chat.budget_exceeded', chatName: args.chatName });
+
   if (hasPerSession) {
     const agg = await aggregateForBudget(ctx, {
       sessionId: args.sessionId,
@@ -50,31 +53,19 @@ export async function checkBudgetPreflight(
     });
 
     if (budget.perSession?.turns !== undefined && agg.turns >= budget.perSession.turns) {
-      throw ctx.errors.conflict('Session turn limit exceeded', {
-        code: 'chat.budget_exceeded',
-        chatName: args.chatName,
-      });
+      throw budgetExceeded('Session turn limit exceeded');
     }
     if (budget.perSession?.costUsd !== undefined && agg.costUsd >= budget.perSession.costUsd) {
-      throw ctx.errors.conflict('Session cost limit exceeded', {
-        code: 'chat.budget_exceeded',
-        chatName: args.chatName,
-      });
+      throw budgetExceeded('Session cost limit exceeded');
     }
     if (budget.perSession?.tokens !== undefined && agg.tokens >= budget.perSession.tokens) {
-      throw ctx.errors.conflict('Session token limit exceeded', {
-        code: 'chat.budget_exceeded',
-        chatName: args.chatName,
-      });
+      throw budgetExceeded('Session token limit exceeded');
     }
     if (
       budget.perSession?.userMessages !== undefined &&
       agg.userMessages >= budget.perSession.userMessages
     ) {
-      throw ctx.errors.conflict('Session user message limit exceeded', {
-        code: 'chat.budget_exceeded',
-        chatName: args.chatName,
-      });
+      throw budgetExceeded('Session user message limit exceeded');
     }
   }
 
@@ -85,28 +76,19 @@ export async function checkBudgetPreflight(
     if (budget.perUser.turnsPerHour !== undefined) {
       const hourly = await aggregateForBudget(ctx, { userId: args.userId, since: hourAgo });
       if (hourly.turns >= budget.perUser.turnsPerHour) {
-        throw ctx.errors.conflict('User hourly turn limit exceeded', {
-          code: 'chat.budget_exceeded',
-          chatName: args.chatName,
-        });
+        throw budgetExceeded('User hourly turn limit exceeded');
       }
     }
     if (budget.perUser.turnsPerDay !== undefined || budget.perUser.costUsdPerDay !== undefined) {
       const daily = await aggregateForBudget(ctx, { userId: args.userId, since: dayAgo });
       if (budget.perUser.turnsPerDay !== undefined && daily.turns >= budget.perUser.turnsPerDay) {
-        throw ctx.errors.conflict('User daily turn limit exceeded', {
-          code: 'chat.budget_exceeded',
-          chatName: args.chatName,
-        });
+        throw budgetExceeded('User daily turn limit exceeded');
       }
       if (
         budget.perUser.costUsdPerDay !== undefined &&
         daily.costUsd >= budget.perUser.costUsdPerDay
       ) {
-        throw ctx.errors.conflict('User daily cost limit exceeded', {
-          code: 'chat.budget_exceeded',
-          chatName: args.chatName,
-        });
+        throw budgetExceeded('User daily cost limit exceeded');
       }
     }
   }
@@ -118,10 +100,7 @@ export async function checkBudgetPreflight(
       since: dayAgo,
     });
     if (tenantDaily.costUsd >= budget.perTenant.costUsdPerDay) {
-      throw ctx.errors.conflict('Tenant daily cost limit exceeded', {
-        code: 'chat.budget_exceeded',
-        chatName: args.chatName,
-      });
+      throw budgetExceeded('Tenant daily cost limit exceeded');
     }
   }
 }

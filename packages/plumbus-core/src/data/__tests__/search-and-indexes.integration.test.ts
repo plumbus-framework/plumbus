@@ -332,20 +332,29 @@ describe('Stage 1 & Stage 2 PostgreSQL integration', () => {
     expect(projected?.map((r) => r.slug)).toEqual(['a-weighted', 'd-weighted']);
   });
 
-  it('pushSchema is idempotent and swaps hashed FTS index when searchVectors definition changes', async () => {
-    const wrappedDb = {
-      execute: async (query: any) => {
-        const rows = await db.execute(query);
-        return { rows };
-      },
+  function pushArticle(table: typeof articleTable) {
+    const adapter = {
+      execute: async (query: Parameters<typeof db.execute>[0]) => ({
+        rows: await db.execute(query),
+      }),
     };
+    return pushSchema({ articleTable: table }, adapter as any, ['public'], ['search_article']);
+  }
 
-    const push1 = await pushSchema(
-      { articleTable },
-      wrappedDb as any,
-      ['public'],
-      ['search_article'],
-    );
+  async function applyAndVerify(
+    table: typeof articleTable,
+    push: Awaited<ReturnType<typeof pushArticle>>,
+  ) {
+    try {
+      await push.apply();
+      expect((await pushArticle(table)).statementsToExecute).toEqual([]);
+    } finally {
+      await (await pushArticle(articleTable)).apply();
+    }
+  }
+
+  it('pushSchema is idempotent and swaps hashed FTS index when searchVectors definition changes', async () => {
+    const push1 = await pushArticle(articleTable);
     expect(push1.statementsToExecute).toEqual([]);
 
     // Change searchVectors config -> hash changes -> pushSchema drops old index and creates new one
@@ -369,46 +378,16 @@ describe('Stage 1 & Stage 2 PostgreSQL integration', () => {
     const newIdx = buildSearchVectorIndexName('search_article', 'content', newVec);
     expect(newIdx).not.toBe(oldIdx);
 
-    const push2 = await pushSchema(
-      { updatedTable },
-      wrappedDb as any,
-      ['public'],
-      ['search_article'],
-    );
+    const push2 = await pushArticle(updatedTable);
     const swapSql = push2.statementsToExecute.join('\n');
     expect(swapSql).toContain(`DROP INDEX`);
     expect(swapSql).toContain(oldIdx);
     expect(swapSql).toContain(`CREATE INDEX`);
     expect(swapSql).toContain(newIdx);
-    await push2.apply();
-
-    // Subsequent push is a clean no-op
-    const push3 = await pushSchema(
-      { updatedTable },
-      wrappedDb as any,
-      ['public'],
-      ['search_article'],
-    );
-    expect(push3.statementsToExecute).toEqual([]);
-
-    // Restore original index so test isolation holds if more tests follow
-    const pushRestore = await pushSchema(
-      { articleTable },
-      wrappedDb as any,
-      ['public'],
-      ['search_article'],
-    );
-    await pushRestore.apply();
+    await applyAndVerify(updatedTable, push2);
   });
 
   it('pushSchema detects opclass and where-predicate edits on named Stage 1 indexes', async () => {
-    const wrappedDb = {
-      execute: async (query: any) => {
-        const rows = await db.execute(query);
-        return { rows };
-      },
-    };
-
     const editedEntity = defineEntity({
       name: 'SearchArticle',
       tenantScoped: true,
@@ -437,33 +416,10 @@ describe('Stage 1 & Stage 2 PostgreSQL integration', () => {
     });
     const editedTable = generateDrizzleSchema(editedEntity);
 
-    const pushEdit = await pushSchema(
-      { editedTable },
-      wrappedDb as any,
-      ['public'],
-      ['search_article'],
-    );
+    const pushEdit = await pushArticle(editedTable);
     const editSql = pushEdit.statementsToExecute.join('\n');
     expect(editSql).toContain('jsonb_ops');
     expect(editSql).toContain('"rank" = 0');
-    await pushEdit.apply();
-
-    // Subsequent push is a clean no-op
-    const pushNoop = await pushSchema(
-      { editedTable },
-      wrappedDb as any,
-      ['public'],
-      ['search_article'],
-    );
-    expect(pushNoop.statementsToExecute).toEqual([]);
-
-    // Restore original schema
-    const pushRestore = await pushSchema(
-      { articleTable },
-      wrappedDb as any,
-      ['public'],
-      ['search_article'],
-    );
-    await pushRestore.apply();
+    await applyAndVerify(editedTable, pushEdit);
   });
 });

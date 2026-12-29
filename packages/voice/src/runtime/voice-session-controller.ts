@@ -22,7 +22,7 @@ import {
   analyzePcm16Levels,
   resolvePcm16InputGainOptions,
 } from './pcm-input-gain.js';
-import { runVoiceTurn } from './run-turn.js';
+import { readBrainProjectId, runVoiceTurn } from './run-turn.js';
 import { VOICE_TURN_SUPERSEDED_REASON } from './turn-superseded.js';
 import { recordDirectUtteranceCost } from './record-provider-usage.js';
 import {
@@ -132,10 +132,10 @@ export class VoiceSessionController {
   #backchannelInFlight = false;
   #backchannelAbort?: AbortController;
   #backchannelTimer?: ReturnType<typeof setTimeout>;
-  #cachedSessionAudioFormatSpec?: ReturnType<typeof parseAudioFormatSpec>;
+  readonly #cachedSessionAudioFormatSpec: ReturnType<typeof parseAudioFormatSpec>;
   #cachedSourceContentType?: string;
   #cachedSourceFormatSpec?: ReturnType<typeof parseAudioFormatSpec>;
-  #cachedGainOptions?: ReturnType<typeof resolvePcm16InputGainOptions>;
+  readonly #cachedGainOptions: ReturnType<typeof resolvePcm16InputGainOptions>;
 
   constructor(private readonly options: VoiceSessionControllerOptions) {
     this.session = createVoiceRuntimeSession({
@@ -168,10 +168,6 @@ export class VoiceSessionController {
   }
 
   async #connectServerStt(): Promise<void> {
-    if (this.sttMode === 'client' || this.#sttConnected) {
-      return;
-    }
-
     const context = await resolveSttContext(this.options.ctx, this.options.voice, {
       sessionId: this.session.id,
       input: this.options.brainInput,
@@ -498,40 +494,25 @@ export class VoiceSessionController {
 
   #backchannelPhrasesForLanguage(language?: string): string[] {
     const configured = this.options.voice.stt.options?.backchannelPhrases;
+    const candidates: unknown[] = [];
     if (Array.isArray(configured)) {
-      const phrases = configured.filter((value): value is string => typeof value === 'string');
-      const trimmed = phrases.map((phrase) => phrase.trim()).filter((phrase) => phrase.length > 0);
-      if (trimmed.length > 0) {
-        return trimmed;
-      }
-      return [...DEFAULT_BACKCHANNEL_PHRASES];
-    }
-
-    if (configured && typeof configured === 'object' && !Array.isArray(configured)) {
+      candidates.push(configured);
+    } else if (configured && typeof configured === 'object') {
       const map = configured as Record<string, unknown>;
       const prefix = language?.trim().toLowerCase().slice(0, 2);
-      const candidates: unknown[] = [];
-      if (prefix) {
-        candidates.push(map[prefix]);
-      }
+      if (prefix) candidates.push(map[prefix]);
       candidates.push(map.default);
-      for (const value of Object.values(map)) {
-        candidates.push(value);
-      }
-      for (const candidate of candidates) {
-        if (!Array.isArray(candidate)) {
-          continue;
-        }
-        const phrases = candidate.filter((value): value is string => typeof value === 'string');
-        const trimmed = phrases
-          .map((phrase) => phrase.trim())
-          .filter((phrase) => phrase.length > 0);
-        if (trimmed.length > 0) {
-          return trimmed;
-        }
-      }
+      for (const value of Object.values(map)) candidates.push(value);
     }
 
+    for (const candidate of candidates) {
+      if (!Array.isArray(candidate)) continue;
+      const phrases = candidate
+        .filter((value): value is string => typeof value === 'string')
+        .map((phrase) => phrase.trim())
+        .filter((phrase) => phrase.length > 0);
+      if (phrases.length > 0) return phrases;
+    }
     return [...DEFAULT_BACKCHANNEL_PHRASES];
   }
 
@@ -838,8 +819,7 @@ export class VoiceSessionController {
       await this.options.onEvent(createAgentStateEvent('Listening'));
     }
 
-    const sessionFormat =
-      this.#cachedSessionAudioFormatSpec ?? parseAudioFormatSpec(this.session.audioFormat);
+    const sessionFormat = this.#cachedSessionAudioFormatSpec;
     let sourceFormat = sessionFormat;
     if (contentType && contentType !== this.session.audioFormat) {
       if (contentType === this.#cachedSourceContentType && this.#cachedSourceFormatSpec) {
@@ -856,8 +836,7 @@ export class VoiceSessionController {
       { ...targetFormat, format: 'pcm16' },
     );
 
-    const gainOptions =
-      this.#cachedGainOptions ?? resolvePcm16InputGainOptions(this.options.voice.stt.options);
+    const gainOptions = this.#cachedGainOptions;
     const inputLevels = analyzePcm16Levels(normalized.data);
 
     const gained =
@@ -949,22 +928,16 @@ export class VoiceSessionController {
     return typeof language === 'string' ? language : undefined;
   }
 
-  #getBrainProjectId(): string | undefined {
-    const projectId = this.options.brainInput?.projectId;
-    return typeof projectId === 'string' && projectId.length > 0 ? projectId : undefined;
-  }
-
   async #recordAuxiliaryTtsCost(
     text: string,
     operationName: 'voice.backchannel' | 'voice.hearing_repair' | 'voice.replay',
   ): Promise<void> {
     await recordDirectUtteranceCost(this.options.ctx, {
       text,
-      projectId: this.#getBrainProjectId(),
+      projectId: readBrainProjectId(this.options.brainInput),
       sessionId: this.session.id,
       operationName,
       tts: this.options.voice.tts,
-      provider: this.options.voice.tts.provider,
       knownModels: this.options.ttsProvider.capabilities.knownModels,
     });
   }

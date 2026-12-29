@@ -1,7 +1,8 @@
+import { makeCapability } from '../../testing/__tests__/user-capability.js';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import type { CapabilityContract } from '../../types/capability.js';
+import type { AuthContext } from '../../types/security.js';
 import {
   registerAllRoutes,
   registerCapabilityRoute,
@@ -11,23 +12,6 @@ import {
 
 // ── Helpers ──
 
-function makeCapability(overrides: Partial<CapabilityContract> = {}): CapabilityContract {
-  return {
-    name: 'getUser',
-    kind: 'query',
-    domain: 'users',
-    input: z.object({ id: z.string() }),
-    output: z.object({ id: z.string(), name: z.string() }),
-    effects: { data: ['User'], events: [], external: [], ai: false },
-    access: { roles: ['admin'] },
-    handler: async (_ctx, input) => ({
-      id: input.id,
-      name: 'Test User',
-    }),
-    ...overrides,
-  } as CapabilityContract;
-}
-
 function makeMockApp() {
   return {
     get: vi.fn(),
@@ -35,31 +19,25 @@ function makeMockApp() {
   };
 }
 
-function makeMockConfig() {
+function makeMockConfig(roles: string[] | null = ['admin']) {
+  const identity =
+    roles === null
+      ? null
+      : {
+          userId: 'u1',
+          roles,
+          scopes: [],
+          provider: 'test',
+          tenantId: 'tenant-1',
+        };
   return {
-    db: {
-      execute: vi.fn(),
-    } as unknown as PostgresJsDatabase,
-    authAdapter: {
-      authenticate: vi.fn().mockResolvedValue({
-        userId: 'u1',
-        roles: ['admin'],
-        scopes: [],
-        provider: 'test',
-        tenantId: 'tenant-1',
-      }),
-    },
-    createDependencies: vi.fn().mockReturnValue({
-      auth: {
-        userId: 'u1',
-        roles: ['admin'],
-        scopes: [],
-        provider: 'test',
-        tenantId: 'tenant-1',
-      },
+    db: { execute: vi.fn() } as unknown as PostgresJsDatabase,
+    authAdapter: { authenticate: vi.fn().mockResolvedValue(identity) },
+    createDependencies: vi.fn((auth: AuthContext) => ({
+      auth,
       data: {},
       audit: { record: vi.fn(async () => {}) },
-    }),
+    })),
   };
 }
 
@@ -147,23 +125,10 @@ describe('registerCapabilityRoute', () => {
 });
 
 describe('job capability with jobQueue', () => {
-  function makeJobSetup(
-    authRoles: string[] = ['admin'],
-    auth: { userId?: string; roles: string[] } | null = { userId: 'u1', roles: authRoles },
-  ) {
+  function makeJobSetup(roles: string[] | null = ['admin']) {
     const publish = vi.fn().mockResolvedValue(undefined);
-    const authContext =
-      auth === null
-        ? { userId: undefined, roles: [], scopes: [], provider: 'anonymous' as const }
-        : {
-            userId: auth.userId ?? 'u1',
-            roles: auth.roles,
-            scopes: [],
-            provider: 'test' as const,
-            tenantId: 'tenant-1',
-          };
     const config = {
-      ...makeMockConfig(),
+      ...makeMockConfig(roles),
       db: {
         insert: vi.fn().mockReturnValue({
           values: vi.fn().mockReturnValue({
@@ -178,15 +143,7 @@ describe('job capability with jobQueue', () => {
           }),
         }),
       } as unknown as PostgresJsDatabase,
-      authAdapter: {
-        authenticate: vi.fn().mockResolvedValue(auth === null ? null : authContext),
-      },
       jobQueue: { publish },
-      createDependencies: vi.fn().mockReturnValue({
-        auth: authContext,
-        data: {},
-        audit: { record: vi.fn(async () => {}) },
-      }),
     };
     const cap = makeCapability({
       kind: 'job',
@@ -211,7 +168,7 @@ describe('job capability with jobQueue', () => {
   });
 
   it('returns 403 and does not publish for unauthenticated callers', async () => {
-    const { handler, publish } = makeJobSetup(['admin'], null);
+    const { handler, publish } = makeJobSetup(null);
     const reply = makeMockReply();
     await handler(makeMockRequest({}, { reportId: 'r1' }), reply);
     expect(reply.status).toHaveBeenCalledWith(403);
@@ -268,11 +225,19 @@ describe('job capability with jobQueue', () => {
   });
 });
 
+function makeStreamingCapability(name: string) {
+  return makeCapability({
+    kind: 'action',
+    name,
+    input: z.object({ prompt: z.string() }),
+    output: z.object({ text: z.string() }),
+    access: { roles: ['admin'] },
+    handler: async () => ({ text: 'ok' }),
+  });
+}
+
 describe('registerStreamingRoute', () => {
-  function makeStreamingSetup(
-    authRoles: string[] = ['admin'],
-    auth: { userId?: string; roles: string[] } | null = { userId: 'u1', roles: authRoles },
-  ) {
+  function makeStreamingSetup(roles: string[] | null = ['admin']) {
     const written: string[] = [];
     const reply = {
       raw: {
@@ -283,35 +248,8 @@ describe('registerStreamingRoute', () => {
         end: vi.fn(),
       },
     };
-    const authContext =
-      auth === null
-        ? { userId: undefined, roles: [], scopes: [], provider: 'anonymous' as const }
-        : {
-            userId: auth.userId ?? 'u1',
-            roles: auth.roles,
-            scopes: [],
-            provider: 'test' as const,
-            tenantId: 'tenant-1',
-          };
-    const config = {
-      ...makeMockConfig(),
-      authAdapter: {
-        authenticate: vi.fn().mockResolvedValue(auth === null ? null : authContext),
-      },
-      createDependencies: vi.fn().mockReturnValue({
-        auth: authContext,
-        data: {},
-        audit: { record: vi.fn(async () => {}) },
-      }),
-    };
-    const cap = makeCapability({
-      kind: 'action',
-      name: 'streamChat',
-      input: z.object({ prompt: z.string() }),
-      output: z.object({ text: z.string() }),
-      access: { roles: ['admin'] },
-      handler: async () => ({ text: 'ok' }),
-    });
+    const config = makeMockConfig(roles);
+    const cap = makeStreamingCapability('streamChat');
     const streamHandler = vi.fn(async function* () {
       yield { type: 'token', content: 'hello' };
     });
@@ -335,7 +273,7 @@ describe('registerStreamingRoute', () => {
   });
 
   it('emits a single error SSE event when unauthenticated', async () => {
-    const { handler, reply, written, streamHandler } = makeStreamingSetup(['admin'], null);
+    const { handler, reply, written, streamHandler } = makeStreamingSetup(null);
     await handler({ headers: {}, body: { prompt: 'hi' }, ip: '127.0.0.1' }, reply);
     expect(streamHandler).not.toHaveBeenCalled();
     expect(written).toHaveLength(1);
@@ -377,30 +315,8 @@ describe('registerStreamingRoute', () => {
         off: vi.fn(),
       },
     };
-    const authContext = {
-      userId: 'u1',
-      roles: ['admin'],
-      scopes: [],
-      provider: 'test' as const,
-      tenantId: 'tenant-1',
-    };
-    const config = {
-      ...makeMockConfig(),
-      authAdapter: { authenticate: vi.fn().mockResolvedValue(authContext) },
-      createDependencies: vi.fn().mockReturnValue({
-        auth: authContext,
-        data: {},
-        audit: { record: vi.fn(async () => {}) },
-      }),
-    };
-    const cap = makeCapability({
-      kind: 'action',
-      name: 'streamDefaultComplete',
-      input: z.object({ prompt: z.string() }),
-      output: z.object({ text: z.string() }),
-      access: { roles: ['admin'] },
-      handler: async () => ({ text: 'ok' }),
-    });
+    const config = makeMockConfig();
+    const cap = makeStreamingCapability('streamDefaultComplete');
     const streamHandler = vi.fn(async function* (ctx: { signal?: AbortSignal }) {
       observedSignal = ctx.signal;
       yield { type: 'token', content: 'first' };
@@ -448,30 +364,8 @@ describe('registerStreamingRoute', () => {
         off: vi.fn(),
       },
     };
-    const authContext = {
-      userId: 'u1',
-      roles: ['admin'],
-      scopes: [],
-      provider: 'test' as const,
-      tenantId: 'tenant-1',
-    };
-    const config = {
-      ...makeMockConfig(),
-      authAdapter: { authenticate: vi.fn().mockResolvedValue(authContext) },
-      createDependencies: vi.fn().mockReturnValue({
-        auth: authContext,
-        data: {},
-        audit: { record: vi.fn(async () => {}) },
-      }),
-    };
-    const cap = makeCapability({
-      kind: 'action',
-      name: 'streamDisconnect',
-      input: z.object({ prompt: z.string() }),
-      output: z.object({ text: z.string() }),
-      access: { roles: ['admin'] },
-      handler: async () => ({ text: 'ok' }),
-    });
+    const config = makeMockConfig();
+    const cap = makeStreamingCapability('streamDisconnect');
     const streamHandler = vi.fn(async function* (ctx: { signal?: AbortSignal }) {
       observedSignal = ctx.signal;
       try {
@@ -515,30 +409,8 @@ describe('registerStreamingRoute', () => {
         off: vi.fn(),
       },
     };
-    const authContext = {
-      userId: 'u1',
-      roles: ['admin'],
-      scopes: [],
-      provider: 'test' as const,
-      tenantId: 'tenant-1',
-    };
-    const config = {
-      ...makeMockConfig(),
-      authAdapter: { authenticate: vi.fn().mockResolvedValue(authContext) },
-      createDependencies: vi.fn().mockReturnValue({
-        auth: authContext,
-        data: {},
-        audit: { record: vi.fn(async () => {}) },
-      }),
-    };
-    const cap = makeCapability({
-      kind: 'action',
-      name: 'streamWriteThrow',
-      input: z.object({ prompt: z.string() }),
-      output: z.object({ text: z.string() }),
-      access: { roles: ['admin'] },
-      handler: async () => ({ text: 'ok' }),
-    });
+    const config = makeMockConfig();
+    const cap = makeStreamingCapability('streamWriteThrow');
     const streamHandler = vi.fn(async function* () {
       try {
         yield { type: 'token', content: 'first' };
@@ -563,7 +435,6 @@ describe('registerStreamingRoute', () => {
 
   function makeSyncThrowSetup(streamHandler: unknown) {
     const written: string[] = [];
-    const listeners = { on: 0, off: 0 };
     const reply = {
       raw: {
         destroyed: false,
@@ -577,38 +448,12 @@ describe('registerStreamingRoute', () => {
         end: vi.fn(() => {
           reply.raw.writableEnded = true;
         }),
-        once: vi.fn(() => {
-          listeners.on += 1;
-        }),
-        off: vi.fn(() => {
-          listeners.off += 1;
-        }),
+        once: vi.fn(),
+        off: vi.fn(),
       },
     };
-    const authContext = {
-      userId: 'u1',
-      roles: ['admin'],
-      scopes: [],
-      provider: 'test' as const,
-      tenantId: 'tenant-1',
-    };
-    const config = {
-      ...makeMockConfig(),
-      authAdapter: { authenticate: vi.fn().mockResolvedValue(authContext) },
-      createDependencies: vi.fn().mockReturnValue({
-        auth: authContext,
-        data: {},
-        audit: { record: vi.fn(async () => {}) },
-      }),
-    };
-    const cap = makeCapability({
-      kind: 'action',
-      name: 'streamSyncThrow',
-      input: z.object({ prompt: z.string() }),
-      output: z.object({ text: z.string() }),
-      access: { roles: ['admin'] },
-      handler: async () => ({ text: 'ok' }),
-    });
+    const config = makeMockConfig();
+    const cap = makeStreamingCapability('streamSyncThrow');
     const app = makeMockApp();
     registerStreamingRoute(app as any, cap, config as any, streamHandler as any, {
       abortOnDisconnect: true,
@@ -620,7 +465,7 @@ describe('registerStreamingRoute', () => {
       ip: '127.0.0.1',
       raw: { once: vi.fn(), off: vi.fn() },
     };
-    return { handler, reply, request, written, listeners };
+    return { handler, reply, request, written };
   }
 
   it('turns a synchronous throw in the stream handler into a sanitized SSE error and ends the stream', async () => {
@@ -710,19 +555,7 @@ describe('registerAllRoutes', () => {
 describe('HTTP correlation ID propagation', () => {
   it('sets correlationId on createDependencies deps from x-correlation-id', async () => {
     const app = makeMockApp();
-    const deps = {
-      auth: {
-        userId: 'u1',
-        roles: ['admin'],
-        scopes: [],
-        provider: 'test',
-        tenantId: 'tenant-1',
-      },
-      data: {},
-      audit: { record: vi.fn(async () => {}) },
-    };
-    const createDependencies = vi.fn().mockReturnValue(deps);
-    const config = { ...makeMockConfig(), createDependencies };
+    const config = makeMockConfig();
     const cap = makeCapability({ kind: 'query' });
 
     registerCapabilityRoute(app as any, cap, config);
@@ -740,7 +573,9 @@ describe('HTTP correlation ID propagation', () => {
 
     await registeredHandler(request, reply);
 
-    expect(deps.correlationId).toBe('corr-from-client');
+    expect(config.createDependencies.mock.results[0]?.value).toMatchObject({
+      correlationId: 'corr-from-client',
+    });
   });
 });
 
@@ -766,14 +601,12 @@ describe('GET query param coercion', () => {
 
     registerCapabilityRoute(app as any, cap, config);
 
-    // Simulate Fastify calling the registered GET handler
     const registeredHandler = app.get.mock.calls[0]?.[1];
     const request = makeMockRequest({ search: 'hello', limit: '25', offset: '0' });
     const reply = makeMockReply();
 
     await registeredHandler(request, reply);
 
-    // Should succeed (200), not fail with 400 validation error
     expect(reply.status).toHaveBeenCalledWith(200);
     expect(handlerSpy).toHaveBeenCalled();
     const passedInput = handlerSpy.mock.calls[0]?.[1];
@@ -1012,23 +845,38 @@ describe('requestAuthenticator path', () => {
     );
   });
 
-  it('returns 401 for anonymous access to protected capability', async () => {
+  const staleCookie = 'session=; Max-Age=0; Path=/';
+  it.each([
+    ['http', undefined],
+    ['http', staleCookie],
+    ['stream', staleCookie],
+  ])('returns 401 before %s execution with clearCookieHeader=%j', async (transport, clearCookieHeader) => {
     const config = makeMockConfig();
     config.requestAuthenticator = {
-      authenticate: vi.fn().mockResolvedValue({ status: 'anonymous' }),
+      authenticate: vi.fn().mockResolvedValue({ status: 'anonymous', clearCookieHeader }),
     };
-    const handler = registerHandler(config);
+    const app = makeMockApp();
+    const cap = makeStreamingCapability('streamChat');
+    if (transport === 'stream') {
+      registerStreamingRoute(app as any, cap, config, vi.fn());
+    } else {
+      registerCapabilityRoute(app as any, cap, config);
+    }
     const reply = makeMockReply();
-
-    await handler(
-      { headers: {}, query: { id: '1' }, url: '/api/users/get-user', ip: '127.0.0.1' },
-      reply,
-    );
+    const handler = app.post.mock.calls[0]?.[1];
+    await handler({ headers: {}, url: app.post.mock.calls[0]?.[0], method: 'POST' }, reply);
 
     expect(reply.status).toHaveBeenCalledWith(401);
+    if (clearCookieHeader) {
+      expect(reply.header).toHaveBeenCalledWith('set-cookie', clearCookieHeader);
+    } else {
+      expect(reply.header).not.toHaveBeenCalledWith('set-cookie', expect.anything());
+    }
+    expect(reply.header).toHaveBeenCalledWith('www-authenticate', 'Bearer');
     expect(reply.send).toHaveBeenCalledWith({
       error: { code: 'unauthorized', message: 'Authentication required' },
     });
+    expect(config.createDependencies).not.toHaveBeenCalled();
   });
 
   it('allows anonymous access to public capability', async () => {

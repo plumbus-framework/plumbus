@@ -1,3 +1,4 @@
+# Leave dependency build scripts disabled unless explicitly allowed via onlyBuiltDependencies.
 packages:
   - "packages/*"
 

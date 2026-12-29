@@ -28,13 +28,6 @@ export function resolveEncryptionKey(
     // fall through
   }
 
-  try {
-    const key = Buffer.from(raw, 'base64');
-    if (key.length === 32) return key;
-  } catch {
-    // fall through
-  }
-
   throw new EncryptionConfigError(
     'PLUMBUS_ENCRYPTION_KEY must be 32 bytes encoded as 64-char hex or base64/base64url',
   );

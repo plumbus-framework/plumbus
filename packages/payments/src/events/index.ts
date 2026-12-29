@@ -8,6 +8,12 @@
 
 import { defineEvent } from '@plumbus/core';
 import { z } from '@plumbus/core/zod';
+import {
+  flowSchema as flow,
+  collectionSchema,
+  disputeStatusSchema,
+  subscriptionStatusSchema,
+} from '../capabilities/schemas.js';
 
 export const PaymentEventName = {
   MerchantUpdated: 'payments.merchant.updated',
@@ -38,7 +44,11 @@ export const PaymentEventName = {
   ProviderEventReceived: 'payments.provider.eventReceived',
 } as const;
 
-const flow = z.enum(['direct', 'destination', 'platform']);
+export const subscriptionEvents = [
+  PaymentEventName.SubscriptionStarted,
+  PaymentEventName.SubscriptionUpdated,
+  PaymentEventName.SubscriptionEnded,
+];
 
 const seller = {
   merchantAccountId: z.string().nullable(),
@@ -83,7 +93,7 @@ export const chargeCreatedEvent = defineEvent({
   description: 'A payment request was created (payment page, invoice, or saved-method charge)',
   payload: z.object({
     ...chargeBase,
-    collection: z.enum(['checkout', 'invoice', 'saved_method', 'link']),
+    collection: collectionSchema,
     platformFeeAmount: z.number().int(),
     createdBy: z.string().nullable(),
   }),
@@ -176,7 +186,7 @@ const disputePayload = z.object({
   chargeId: z.string().nullable(),
   amount: z.number().int(),
   currency: z.string(),
-  status: z.enum(['needs_response', 'under_review', 'won', 'lost', 'closed']),
+  status: disputeStatusSchema,
   reason: z.string().nullable(),
   evidenceDueBy: z.string().nullable(),
 });
@@ -226,16 +236,7 @@ const subscriptionPayload = z.object({
   billingOwnerId: z.string().nullable(),
   plan: z.string().nullable(),
   planPrice: z.string().nullable(),
-  status: z.enum([
-    'incomplete',
-    'incomplete_expired',
-    'trialing',
-    'active',
-    'past_due',
-    'unpaid',
-    'paused',
-    'canceled',
-  ]),
+  status: subscriptionStatusSchema,
   previousStatus: z.string().nullable(),
   quantity: z.number().int(),
   currentPeriodEnd: z.string().nullable(),

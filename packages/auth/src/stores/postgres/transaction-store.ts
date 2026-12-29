@@ -1,6 +1,7 @@
 import { and, asc, eq, gt, inArray, lte, sql } from 'drizzle-orm';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import type { ConsumedLoginTransaction, LoginTransactionStore } from '../types.js';
+import { deleteExpired } from './delete-expired.js';
 import { createWarnOnce, resultBoolean, resultRows } from './driver.js';
 import { authLoginTransactions, authLoginTransactionsWithClientBucket } from './schema.js';
 
@@ -229,9 +230,7 @@ export function createPostgresLoginTransactionStore(
         eq(table.providerId, q.providerId),
         gt(table.expiresAt, q.now),
       );
-      const deleted = fair
-        ? await db.delete(authLoginTransactionsWithClientBucket).where(where).returning()
-        : await db.delete(t).where(where).returning();
+      const deleted = await db.delete(table).where(where).returning();
       const row = deleted[0];
       return row ? mapRow(row) : null;
     },
@@ -265,23 +264,8 @@ export function createPostgresLoginTransactionStore(
         .returning({ id: t.id });
       return deleted.length;
     },
-    async deleteExpired(now) {
-      const batchSize = 1_000;
-      let totalDeleted = 0;
-      for (;;) {
-        const expiredBatch = db
-          .select({ id: t.id })
-          .from(t)
-          .where(lte(t.expiresAt, now))
-          .limit(batchSize);
-        const deleted = await db
-          .delete(t)
-          .where(inArray(t.id, expiredBatch))
-          .returning({ id: t.id });
-        totalDeleted += deleted.length;
-        if (deleted.length < batchSize) break;
-      }
-      return totalDeleted;
+    deleteExpired(now) {
+      return deleteExpired(db, t, now);
     },
   };
 }

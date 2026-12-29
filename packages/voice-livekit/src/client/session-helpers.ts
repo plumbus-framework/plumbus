@@ -1,5 +1,5 @@
 import type { VoiceEvent } from '@plumbus/voice/provider-kit';
-import { resamplePcm16 } from './pcm-resample.js';
+import { agentAudioTrackName } from '../audio-track.js';
 
 export const CLIENT_AGENT_AUDIO_FORMAT = {
   sampleRate: 16_000,
@@ -7,32 +7,13 @@ export const CLIENT_AGENT_AUDIO_FORMAT = {
   format: 'pcm16' as const,
 };
 
-export const DEFAULT_AGENT_AUDIO_TRACK_NAME = 'agent-voice';
-
-const VOICE_EVENT_TYPES = new Set<VoiceEvent['type']>([
-  'session.hello',
-  'session.ready',
-  'stt.partial',
-  'stt.final',
-  'agent.state',
-  'agent.tone',
-  'assistant.delta',
-  'tts.speak',
-  'turn.started',
-  'turn.completed',
-  'turn.interrupted',
-  'turn.failed',
-  'error',
-]);
+export { DEFAULT_AGENT_AUDIO_TRACK_NAME } from '../audio-track.js';
 
 export function resolveAgentAudioTrackName(metadata: {
   agentAudioTrackName?: string;
   audioTrackName?: string;
 }): string {
-  const configured = metadata.agentAudioTrackName ?? metadata.audioTrackName;
-  return typeof configured === 'string' && configured.length > 0
-    ? configured
-    : DEFAULT_AGENT_AUDIO_TRACK_NAME;
+  return agentAudioTrackName(metadata.agentAudioTrackName ?? metadata.audioTrackName);
 }
 
 const textDecoder = new TextDecoder();
@@ -52,11 +33,6 @@ export function parseLiveKitVoiceDataPayload(payload: Uint8Array): unknown {
 export function coerceVoiceEvent(value: unknown): VoiceEvent | Record<string, unknown> {
   if (typeof value !== 'object' || value === null) {
     return { type: 'error', code: 'voice.invalid_message', message: 'Expected JSON object' };
-  }
-
-  const type = (value as { type?: unknown }).type;
-  if (typeof type === 'string' && VOICE_EVENT_TYPES.has(type as VoiceEvent['type'])) {
-    return value as VoiceEvent;
   }
 
   return value as Record<string, unknown>;
@@ -80,7 +56,28 @@ export function normalizeBrowserCapturedPcm16(
   if (sampleRate === CLIENT_AGENT_AUDIO_FORMAT.sampleRate) {
     return pcmAtSourceRate;
   }
-  return resamplePcm16(pcmAtSourceRate, { sampleRate, channels: 1 }, CLIENT_AGENT_AUDIO_FORMAT);
+
+  // Browser capture is mono. Interpolate the quantized PCM samples, preserving
+  // the Float32 rounding and endpoint alignment of the voice resampler.
+  const input = new DataView(pcmAtSourceRate.buffer);
+  const frames = Math.max(1, samples.length);
+  const count = Math.max(
+    1,
+    Math.round((frames * CLIENT_AGENT_AUDIO_FORMAT.sampleRate) / sampleRate),
+  );
+  const output = new Uint8Array(count * 2);
+  if (!samples.length) return output;
+  const view = new DataView(output.buffer);
+  const ratio = (frames - 1) / Math.max(1, count - 1);
+  for (let i = 0; i < count; i += 1) {
+    const position = i * ratio;
+    const leftIndex = Math.floor(position);
+    const left = input.getInt16(leftIndex * 2, true) / 32_768;
+    const right = input.getInt16(Math.min(leftIndex + 1, frames - 1) * 2, true) / 32_768;
+    const sample = Math.fround(left + (right - left) * (position - leftIndex));
+    view.setInt16(i * 2, Math.round(sample * 32_767), true);
+  }
+  return output;
 }
 
 export function isAgentAudioPublication(

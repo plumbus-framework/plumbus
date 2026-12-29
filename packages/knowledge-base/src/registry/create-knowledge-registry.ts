@@ -14,19 +14,6 @@ export interface KnowledgeRegistry {
 export function createKnowledgeRegistry(opts: {
   sources: KnowledgeSourceDefinition[];
 }): KnowledgeRegistry {
-  const byName = new Map<string, KnowledgeSourceDefinition>();
-  for (const source of opts.sources) {
-    if (byName.has(source.name)) {
-      throw new KnowledgeError(
-        KnowledgeErrorCode.duplicateSource,
-        `duplicate knowledge source name "${source.name}"`,
-      );
-    }
-    byName.set(source.name, source);
-  }
-
-  const sources = deepFreeze([...opts.sources]);
-
   function wrapProvider(provider: KnowledgeProvider): KnowledgeProvider {
     const getTools = provider.getTools;
     const search = provider.search;
@@ -69,10 +56,18 @@ export function createKnowledgeRegistry(opts: {
   }
 
   const runtimeByName = new Map<string, KnowledgeSource>();
+  const sources = [...opts.sources];
   for (const def of sources) {
+    if (runtimeByName.has(def.name)) {
+      throw new KnowledgeError(
+        KnowledgeErrorCode.duplicateSource,
+        `duplicate knowledge source name "${def.name}"`,
+      );
+    }
     runtimeByName.set(def.name, toRuntimeSource(def));
   }
 
+  deepFreeze(sources);
   return deepFreeze({
     get(name: string): KnowledgeSource {
       const source = runtimeByName.get(name);

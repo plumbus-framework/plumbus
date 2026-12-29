@@ -10,6 +10,7 @@ import { describe, expect, it } from 'vitest';
 import { getMcpTaskRegistryStats } from '../server.js';
 import { mcpTaskEntity } from '../tasks/mcp-task-entity.js';
 import { createTestMcpServer } from '../testing/create-test-mcp-server.js';
+import { queuedJobDb } from './test-dependencies.js';
 
 const slowReport = defineCapability({
   name: 'slowReport',
@@ -47,6 +48,7 @@ describe('MCP tasks for kind:job', () => {
       const taskId: string = createResult.task.taskId;
       expect(taskId).toBeDefined();
       expect(createResult.task.status).toBe('working');
+      expect(createResult.task).not.toHaveProperty('statusMessage');
 
       let status: string = 'working';
       for (let i = 0; i < 30 && status === 'working'; i++) {
@@ -132,18 +134,6 @@ describe('MCP tasks for kind:job', () => {
       },
       async close() {},
     };
-    const fakeDb = {
-      insert: () => ({
-        values: () => ({
-          returning: async () => [{ id: 'job-1' }],
-        }),
-      }),
-      update: () => ({
-        set: () => ({
-          where: async () => [],
-        }),
-      }),
-    };
     const { client, close } = await createTestMcpServer({
       capabilities: [
         {
@@ -161,7 +151,7 @@ describe('MCP tasks for kind:job', () => {
       entities: [mcpTaskEntity],
       auth: { userId: 'u1', roles: ['user'], scopes: [], provider: 'mcp' },
       jobQueue: jobQueue as any,
-      db: fakeDb as any,
+      db: queuedJobDb(),
     });
     try {
       const created = (await client.callTool({
@@ -173,6 +163,7 @@ describe('MCP tasks for kind:job', () => {
       expect(published).toMatchObject([{ payload: { input: { items: 2 } } }]);
       expect(published[0]).not.toHaveProperty('payload.input.token');
       const { task } = CreateTaskResultSchema.parse(created);
+      expect(task).not.toHaveProperty('statusMessage');
       expect(JSON.parse(created.content[0].text)).toEqual(task);
       expect(client.getServerCapabilities()?.tasks?.cancel).toBeUndefined();
       const params = { taskId: task.taskId };

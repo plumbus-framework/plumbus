@@ -206,12 +206,7 @@ export interface FakePaymentProvider extends PaymentProvider {
     identifier: string;
   }>;
   /** Usage rejected after it was accepted (customer not found), by `meterErrorReport()`. */
-  readonly rejectedUsage: Array<{
-    customerId: string;
-    eventName: string;
-    value: number;
-    identifier: string;
-  }>;
+  readonly rejectedUsage: FakePaymentProvider['usage'];
   /**
    * The provider's asynchronous metering check: usage accepted for customers
    * the fake does not have is rejected, and a signed platform-wide error

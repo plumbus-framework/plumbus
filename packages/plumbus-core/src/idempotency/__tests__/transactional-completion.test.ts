@@ -10,7 +10,7 @@ import { EventRegistry } from '../../events/registry.js';
 import { buildCapabilityRuntimeDeps } from '../../execution/capability-invocation.js';
 import { CapabilityRegistry } from '../../execution/capability-registry.js';
 import { createExecutionContext } from '../../execution/context-factory.js';
-import { executeIdempotent } from '../../execution/index.js';
+import { executeCapability, executeIdempotent } from '../../execution/index.js';
 import { createTransactionRunner } from '../../execution/transactional-outbox.js';
 import { startPostgres } from '../../flows/__tests__/postgres-fixture.js';
 import { createTestContext } from '../../testing/index.js';
@@ -287,7 +287,6 @@ describe('nested keyed calls', () => {
       commit: 'transactional',
       ...how,
     }) as unknown as CapabilityContract;
-    const { executeCapability } = await import('../../execution/index.js');
     for (let i = 0; i < 2; i++) {
       const result = await executeCapability(catchingParent, contextFor(store, [child]), {});
       expect(result.success).toBe(false);
@@ -303,7 +302,6 @@ describe('nested keyed calls', () => {
         throw ctx.errors.validation('failed after ledger insert');
       },
     }) as unknown as CapabilityContract;
-    const { executeCapability } = await import('../../execution/index.js');
     const result = await executeCapability(catchingParent, contextFor(store, [child]), {});
     expect(result).toMatchObject({
       success: false,
@@ -320,7 +318,6 @@ describe('nested keyed calls', () => {
       note: () => 'x'.repeat(100),
     }) as unknown as CapabilityContract;
     const ctx = contextFor(store, [child]);
-    const { executeCapability } = await import('../../execution/index.js');
     // An app's own runner: a real transaction, without the optional callbacks.
     const custom: ExecutionContext = {
       ...ctx,
@@ -365,7 +362,6 @@ describe('nested keyed calls', () => {
   it('commit and roll back together with the parent', async () => {
     const store = createPostgresIdempotencyStore(pg.db, { logger: quiet });
     const child = recordAmount({ commit: 'transactional' }) as unknown as CapabilityContract;
-    const { executeCapability } = await import('../../execution/index.js');
 
     await executeCapability(parent(true), contextFor(store, [child]), {});
     expect(await ledgerRows()).toBe(0);

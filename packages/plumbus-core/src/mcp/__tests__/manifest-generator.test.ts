@@ -175,32 +175,23 @@ describe('buildMcpManifest', () => {
 
 describe('buildMcpManifest — idempotent tools', () => {
   it('injects an optional idempotencyKey argument only for capabilities with a policy', () => {
-    const effects = { data: [], events: [], external: [], ai: false };
+    const base = {
+      domain: 'billing',
+      kind: 'action' as const,
+      exposeAs: ['mcp' as const],
+      access: { roles: ['admin'] },
+      input: z.object({ amount: z.number() }),
+      output: z.object({ ok: z.boolean() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      handler: async () => ({ ok: true }),
+    };
     const charge = defineCapability({
+      ...base,
       name: 'charge',
-      domain: 'billing',
       description: 'Charge',
-      kind: 'action',
-      exposeAs: ['mcp'],
-      access: { roles: ['admin'] },
       idempotency: { mode: 'required' },
-      input: z.object({ amount: z.number() }),
-      output: z.object({ ok: z.boolean() }),
-      effects,
-      handler: async () => ({ ok: true }),
     });
-    const refund = defineCapability({
-      name: 'refund',
-      domain: 'billing',
-      description: 'Refund',
-      kind: 'action',
-      exposeAs: ['mcp'],
-      access: { roles: ['admin'] },
-      input: z.object({ amount: z.number() }),
-      output: z.object({ ok: z.boolean() }),
-      effects,
-      handler: async () => ({ ok: true }),
-    });
+    const refund = defineCapability({ ...base, name: 'refund', description: 'Refund' });
     const registry = new CapabilityRegistry();
     registry.register(charge);
     registry.register(refund);

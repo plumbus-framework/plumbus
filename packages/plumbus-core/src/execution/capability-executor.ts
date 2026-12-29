@@ -75,7 +75,6 @@ function buildHandlerContext(
     ...(scope ? { data: scope.data, events: scope.events } : {}),
     ...(flows ? { flows } : {}),
     ...(jobs ? { jobs } : {}),
-    capabilities: createUnavailableCapabilityService(ctx),
     __runtime: {
       ...handlerRuntime,
       ...(scope ? { transactionScope: scope } : {}),
@@ -258,7 +257,6 @@ export async function executeParsedCapability<
   const useTransactional = shouldUseTransactionalOutbox(anyCap, ctx);
   const existingScope = ctx.__runtime?.transactionScope;
   const withTransaction = ctx.__runtime?.withTransaction;
-  const isNestedInTransaction = Boolean(existingScope);
 
   let validatedOutput: z.infer<TOutput> | undefined;
   const lease = ctx.__runtime?.flowLease;
@@ -321,27 +319,19 @@ export async function executeParsedCapability<
       }
       throw err;
     }
-    const failure = await handleExecutionError(err, ctx, anyCap, canonicalName);
-    return failure;
+    return await handleExecutionError(err, ctx, anyCap, canonicalName);
   } finally {
     if (emitScope) {
       emitScope.executingCapability = undefined;
     }
   }
 
-  if (isNestedInTransaction && existingScope) {
-    const deferred = existingScope.deferred ?? [];
-    existingScope.deferred = deferred;
-    deferred.push(async () => {
-      await recordAudit(ctx, capability, canonicalName, 'success');
-    });
-  } else if (ctx.__runtime?.deferredPostCommit) {
-    // Nested outside shared tx scope (e.g. AI) but still under a parent transaction —
-    // defer success audit so a parent rollback does not leave a false success row.
-    ctx.__runtime.deferredPostCommit.push(async () => {
-      await recordAudit(ctx, capability, canonicalName, 'success');
-    });
-  } else if (!isNestedInTransaction) {
+  // A child outside the shared scope can still inherit its parent's post-commit queue.
+  if (existingScope) existingScope.deferred ??= [];
+  const deferred = existingScope?.deferred ?? ctx.__runtime?.deferredPostCommit;
+  if (deferred) {
+    deferred.push(() => recordAudit(ctx, capability, canonicalName, 'success'));
+  } else {
     await recordAudit(ctx, capability, canonicalName, 'success');
   }
 

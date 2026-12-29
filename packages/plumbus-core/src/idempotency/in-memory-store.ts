@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { IdempotencyAbortedError } from '../errors/index.js';
 import {
-  type IdempotencyClaimResult,
   type IdempotencyPrincipal,
   type IdempotencyRecord,
   type IdempotencyStore,
@@ -19,20 +18,6 @@ type InFlightEntry = {
 
 function isExpired(record: IdempotencyRecord): boolean {
   return record.expiresAt !== undefined && Date.now() > record.expiresAt;
-}
-
-function replayOrConflict(
-  record: IdempotencyRecord,
-  payloadHash: string,
-  principal: IdempotencyPrincipal,
-): IdempotencyClaimResult {
-  if (!principalsMatch(record.principal, principal)) {
-    return { status: 'conflict', reason: 'principal' };
-  }
-  if (record.payloadHash !== payloadHash) {
-    return { status: 'conflict', reason: 'payload' };
-  }
-  return { status: 'replay', record };
 }
 
 function createInFlightEntry(payloadHash: string, principal: IdempotencyPrincipal): InFlightEntry {
@@ -132,21 +117,12 @@ export function createInMemoryIdempotencyStore(
   const idempotencyStore: IdempotencyStore = {
     async claim(key, payloadHash, principal) {
       const existing = store.get(key);
-      if (existing === undefined) {
+      if (existing === undefined || ('result' in existing && isExpired(existing))) {
+        if (existing) store.delete(key);
         const entry = createInFlightEntry(payloadHash, principal);
         store.set(key, entry);
         evictOldestRecords(store, maxEntries);
         return { status: 'new', leaseToken: entry.leaseToken };
-      }
-
-      if ('result' in existing) {
-        if (isExpired(existing)) {
-          store.delete(key);
-          const entry = createInFlightEntry(payloadHash, principal);
-          store.set(key, entry);
-          return { status: 'new', leaseToken: entry.leaseToken };
-        }
-        return replayOrConflict(existing, payloadHash, principal);
       }
 
       if (!principalsMatch(existing.principal, principal)) {
@@ -155,7 +131,9 @@ export function createInMemoryIdempotencyStore(
       if (existing.payloadHash !== payloadHash) {
         return { status: 'conflict', reason: 'payload' };
       }
-      return { status: 'in-flight', wait: existing.promise };
+      return 'result' in existing
+        ? { status: 'replay', record: existing }
+        : { status: 'in-flight', wait: existing.promise };
     },
 
     async complete(key, result, options) {

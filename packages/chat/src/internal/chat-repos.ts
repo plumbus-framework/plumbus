@@ -2,6 +2,13 @@ import type { ConditionalUpdateResult, ExecutionContext } from '@plumbus/core';
 import type { ChatPendingActionV2 } from '../session/pending-action-v2.js';
 import type { ChatSessionRow, ChatTurnRow } from '../types/session.js';
 
+interface ChatQueryOptions {
+  orderBy?: string;
+  orderDir?: 'asc' | 'desc';
+  limit?: number;
+  dateFilters?: Record<string, { gte?: Date; lte?: Date; gt?: Date; lt?: Date }>;
+}
+
 export type ChatSessionRepo = {
   findById(id: string): Promise<ChatSessionRow | null>;
   create(data: Omit<ChatSessionRow, 'id'> & { id?: string }): Promise<ChatSessionRow>;
@@ -11,15 +18,7 @@ export type ChatSessionRepo = {
     predicate: Partial<ChatSessionRow>,
     updates: Partial<ChatSessionRow>,
   ): Promise<ConditionalUpdateResult<ChatSessionRow>>;
-  findMany(
-    query?: Partial<ChatSessionRow>,
-    options?: {
-      orderBy?: string;
-      orderDir?: 'asc' | 'desc';
-      limit?: number;
-      dateFilters?: Record<string, { gte?: Date; lte?: Date; gt?: Date; lt?: Date }>;
-    },
-  ): Promise<ChatSessionRow[]>;
+  findMany(query?: Partial<ChatSessionRow>, options?: ChatQueryOptions): Promise<ChatSessionRow[]>;
 };
 
 export type ChatTurnBudgetProjection = Pick<
@@ -29,27 +28,23 @@ export type ChatTurnBudgetProjection = Pick<
 
 export type ChatTurnRepo = {
   create(data: Omit<ChatTurnRow, 'id'> & { id?: string }): Promise<ChatTurnRow>;
-  findMany(
-    query?: Partial<ChatTurnRow>,
-    options?: {
-      orderBy?: string;
-      orderDir?: 'asc' | 'desc';
-      limit?: number;
-      dateFilters?: Record<string, { gte?: Date; lte?: Date; gt?: Date; lt?: Date }>;
-    },
-  ): Promise<ChatTurnRow[]>;
+  findMany(query?: Partial<ChatTurnRow>, options?: ChatQueryOptions): Promise<ChatTurnRow[]>;
   findManyFields?<K extends keyof ChatTurnRow>(
     query: Partial<ChatTurnRow> | undefined,
     fields: readonly K[],
-    options?: {
-      orderBy?: string;
-      orderDir?: 'asc' | 'desc';
-      limit?: number;
-      dateFilters?: Record<string, { gte?: Date; lte?: Date; gt?: Date; lt?: Date }>;
-    },
+    options?: ChatQueryOptions,
   ): Promise<Pick<ChatTurnRow, K>[]>;
-  count(query?: Partial<ChatTurnRow>): Promise<number>;
+  count?(query?: Partial<ChatTurnRow>): Promise<number>;
 };
+
+export async function countSessionTurns(
+  turns: Pick<ChatTurnRepo, 'count' | 'findMany'>,
+  sessionId: string,
+): Promise<number> {
+  return typeof turns.count === 'function'
+    ? turns.count({ sessionId })
+    : (await turns.findMany({ sessionId })).length;
+}
 
 type PendingTimestamp = 'expiresAt' | 'claimedAt' | 'executionStartedAt' | 'completedAt';
 type StoredPendingAction = Omit<ChatPendingActionV2, PendingTimestamp> & {

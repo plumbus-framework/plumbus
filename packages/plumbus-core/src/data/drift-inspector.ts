@@ -7,7 +7,6 @@
 import { getTableColumns, sql } from 'drizzle-orm';
 import type { PgTableWithColumns } from 'drizzle-orm/pg-core';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
-import type { EntityDefinition } from '../types/entity.js';
 import { collectSchemas } from './migration.js';
 
 /** Framework-managed table names (actual DB names). */
@@ -65,7 +64,7 @@ function normalizeType(t: string): string {
 
 // ── Live DB Introspection ──
 
-interface LiveColumn {
+interface ColumnMetadata {
   name: string;
   dataType: string;
   isNullable: boolean;
@@ -90,7 +89,7 @@ async function getLiveColumns(
   db: PostgresJsDatabase,
   tableName: string,
   schema = 'public',
-): Promise<LiveColumn[]> {
+): Promise<ColumnMetadata[]> {
   const rows = (await db.execute(
     sql`SELECT
           a.attname AS column_name,
@@ -114,13 +113,7 @@ async function getLiveColumns(
 
 // ── Expected Schema Extraction ──
 
-interface ExpectedColumn {
-  name: string;
-  dataType: string;
-  isNullable: boolean;
-}
-
-function getExpectedColumns(table: PgTableWithColumns<any>): ExpectedColumn[] {
+function getExpectedColumns(table: PgTableWithColumns<any>): ColumnMetadata[] {
   const columns = getTableColumns(table);
   return Object.values(columns).map((col: any) => ({
     name: col.name as string,
@@ -133,8 +126,8 @@ function getExpectedColumns(table: PgTableWithColumns<any>): ExpectedColumn[] {
 
 function compareTable(
   tableName: string,
-  expected: ExpectedColumn[],
-  live: LiveColumn[],
+  expected: ColumnMetadata[],
+  live: ColumnMetadata[],
 ): TableDrift {
   const drifts: ColumnDrift[] = [];
   const liveMap = new Map(live.map((c) => [c.name, c]));
@@ -187,11 +180,8 @@ export async function getExistingFrameworkTables(db: PostgresJsDatabase): Promis
  * Inspect all framework-managed tables for drift between the live DB
  * and the expected Drizzle schema definitions.
  */
-export async function inspectFrameworkDrift(
-  db: PostgresJsDatabase,
-  entities: EntityDefinition[],
-): Promise<DriftReport> {
-  const schemas = collectSchemas(entities);
+export async function inspectFrameworkDrift(db: PostgresJsDatabase): Promise<DriftReport> {
+  const schemas = collectSchemas([]);
   const liveTables = await getLiveTables(db);
 
   const existingFrameworkTables: string[] = [];
@@ -222,20 +212,6 @@ export async function inspectFrameworkDrift(
     missingFrameworkTables,
     tables,
   };
-}
-
-/**
- * Extract table names from CREATE TABLE statements in migration SQL.
- * Handles `CREATE TABLE "name"` and `CREATE TABLE name` syntax.
- */
-export function extractCreateTableNames(migrationSql: string): string[] {
-  const regex = /CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"([^"]+)"|([a-zA-Z_]\w*))/gi;
-  const names: string[] = [];
-  for (const match of migrationSql.matchAll(regex)) {
-    const name = match[1] ?? match[2];
-    if (name) names.push(name);
-  }
-  return names;
 }
 
 /**

@@ -6,24 +6,10 @@ import { describe, expect, it } from 'vitest';
 import { PaymentEventName } from '../events/index.js';
 import { deliverTestWebhook } from '../testing/index.js';
 import type { PaymentsConfig } from '../types/config.js';
-import { onboardedSeller, setup } from './helpers.js';
+import { only, seller, setup } from './helpers.js';
 
-function only<T>(map: Map<string, T>): T {
-  const values = [...map.values()];
-  if (values.length !== 1) throw new Error(`expected one entry, found ${values.length}`);
-  return values[0] as T;
-}
-
-async function destinationSeller(overrides: Partial<PaymentsConfig> = {}) {
-  const env = await onboardedSeller({
-    dashboards: { express: true },
-    platformFee: { percent: 10 },
-    ...overrides,
-  });
-  const data = env.ctx.data as any;
-  const deliver = (type: Parameters<typeof env.fake.event>[0], id: string) =>
-    deliverTestWebhook(env.payments, env.ctx, env.fake.event(type, id));
-  return { ...env, data, deliver };
+function destinationSeller(overrides: Partial<PaymentsConfig> = {}) {
+  return seller({ dashboards: { express: true }, ...overrides });
 }
 
 describe('destination charges', () => {
@@ -133,9 +119,8 @@ describe('destination charges', () => {
 });
 
 describe('platform charges and transfers', () => {
-  async function marketplace() {
-    const env = await destinationSeller({ transfers: { enabled: true } });
-    return env;
+  function marketplace() {
+    return destinationSeller({ transfers: { enabled: true } });
   }
 
   it('replays a platform checkout with the original expiry after losing its response', async () => {
@@ -285,7 +270,13 @@ describe('platform charges and transfers', () => {
     };
     const result = await env.payments.platform.transferToSeller(env.ctx, input);
     expect(result.transfer.amountReversed).toBe(300);
-    expect(env.emitted(PaymentEventName.TransferReversed)).toHaveLength(1);
+    expect(env.emitted(PaymentEventName.TransferReversed)).toEqual([
+      expect.objectContaining({
+        transferId: result.transfer.id,
+        amountReversed: 300,
+        merchantAccountId: merchant.id,
+      }),
+    ]);
     expect(env.fake.calls.filter((c) => c.method === 'createTransfer')).toHaveLength(1);
   });
 
@@ -395,13 +386,14 @@ describe('platform charges and transfers', () => {
     expect((await env.data.PaymentCharge.findById(charge.id)).status).toBe('paid');
 
     const merchant = (await env.run<any>('getMerchantAccount', {})).merchantAccount;
-    const { transfer } = await env.payments.platform.transferToSeller(env.ctx, {
+    const transferRequest = {
       merchantAccountId: merchant.id,
       chargeId: charge.id,
       amount: 4500,
       currency: 'usd',
       requestId: 'order-7-seller-1',
-    });
+    };
+    const { transfer } = await env.payments.platform.transferToSeller(env.ctx, transferRequest);
     expect(transfer).toMatchObject({ amount: 4500, chargeId: charge.id, transferGroup: 'order-7' });
     const sent = only(env.fake.transfers);
     expect(sent).toMatchObject({
@@ -411,13 +403,7 @@ describe('platform charges and transfers', () => {
     expect(env.emitted(PaymentEventName.TransferCreated)).toHaveLength(1);
 
     // The same requestId returns the same transfer.
-    const again = await env.payments.platform.transferToSeller(env.ctx, {
-      merchantAccountId: merchant.id,
-      chargeId: charge.id,
-      amount: 4500,
-      currency: 'usd',
-      requestId: 'order-7-seller-1',
-    });
+    const again = await env.payments.platform.transferToSeller(env.ctx, transferRequest);
     expect(again.created).toBe(false);
 
     await expect(
@@ -505,31 +491,29 @@ describe('platform events find their tenant', () => {
   it('ignores platform objects that are not the app’s', async () => {
     const env = await destinationSeller();
     env.fake.charges.set('cs_other_app', {
-      ...{
-        id: 'cs_other_app',
-        reference: null,
-        paymentId: 'pi_other_app',
-        linkId: null,
-        status: 'paid',
-        currency: 'usd',
-        amountSubtotal: 100,
-        amountTotal: 100,
-        amountDiscount: 0,
-        amountTax: 0,
-        platformFeeAmount: 0,
-        amountRefunded: 0,
-        amountCapturable: null,
-        captureBefore: null,
-        url: null,
-        clientSecret: null,
-        expiresAt: null,
-        paidAt: new Date(),
-        clientEmail: null,
-        customerId: null,
-        savedMethod: null,
-        failureCode: null,
-        livemode: false,
-      },
+      id: 'cs_other_app',
+      reference: null,
+      paymentId: 'pi_other_app',
+      linkId: null,
+      status: 'paid',
+      currency: 'usd',
+      amountSubtotal: 100,
+      amountTotal: 100,
+      amountDiscount: 0,
+      amountTax: 0,
+      platformFeeAmount: 0,
+      amountRefunded: 0,
+      amountCapturable: null,
+      captureBefore: null,
+      url: null,
+      clientSecret: null,
+      expiresAt: null,
+      paidAt: new Date(),
+      clientEmail: null,
+      customerId: null,
+      savedMethod: null,
+      failureCode: null,
+      livemode: false,
       accountId: null,
       sellerAccountId: null,
       kind: 'checkout',

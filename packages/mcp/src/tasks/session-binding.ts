@@ -60,7 +60,7 @@ export function sessionCapacityMessage(max: number = maxPerSession): string {
   return `task.session_capacity: this session already holds ${max} unfinished tasks; wait for them to finish or open a new session`;
 }
 
-function removeBinding(taskId: string): void {
+export function dropTaskBinding(taskId: string): void {
   const binding = bindings.get(taskId);
   if (!binding) return;
   bindings.delete(taskId);
@@ -80,7 +80,7 @@ function isExpired(binding: Binding, now: number): boolean {
 function sweep(now: number): void {
   if (now - lastSweep < SWEEP_INTERVAL_MS) return;
   lastSweep = now;
-  for (const [taskId, binding] of bindings) if (isExpired(binding, now)) removeBinding(taskId);
+  for (const [taskId, binding] of bindings) if (isExpired(binding, now)) dropTaskBinding(taskId);
 }
 
 /**
@@ -92,7 +92,7 @@ function releaseTerminal(ids: Set<string>, max: number): void {
     for (const taskId of [...ids]) {
       if (ids.size < max) return;
       const binding = bindings.get(taskId);
-      if (binding?.terminal && (binding.delivered || !collectedOnly)) removeBinding(taskId);
+      if (binding?.terminal && (binding.delivered || !collectedOnly)) dropTaskBinding(taskId);
     }
   }
 }
@@ -157,11 +157,6 @@ export function markTaskCreated(taskId: string): void {
   if (binding) binding.created = true;
 }
 
-/** Row creation failed: forget the reservation. */
-export function dropTaskBinding(taskId: string): void {
-  removeBinding(taskId);
-}
-
 /** The task reached a terminal status: its binding no longer counts against the cap. */
 export function markTaskTerminal(taskId: string): void {
   const binding = bindings.get(taskId);
@@ -179,7 +174,7 @@ export function isTaskVisibleToSession(taskId: string, sessionId: string | undef
   const binding = bindings.get(taskId);
   if (!binding) return true;
   if (isExpired(binding, Date.now())) {
-    removeBinding(taskId);
+    dropTaskBinding(taskId);
     return true;
   }
   return binding.sessionId === sessionId;
@@ -191,7 +186,7 @@ export function releaseSessionBindings(sessionId: string): void {
   if (!ids) return;
   for (const taskId of [...ids]) {
     const binding = bindings.get(taskId);
-    if (binding && !binding.evicted) removeBinding(taskId);
+    if (binding && !binding.evicted) dropTaskBinding(taskId);
   }
 }
 
@@ -215,7 +210,7 @@ export function abandonSessionBindings(sessionId: string, retentionMs?: number):
   if (evictedCount <= maxEvicted) return;
   for (const [taskId, binding] of bindings) {
     if (evictedCount <= maxEvicted) break;
-    if (binding.evicted) removeBinding(taskId);
+    if (binding.evicted) dropTaskBinding(taskId);
   }
 }
 

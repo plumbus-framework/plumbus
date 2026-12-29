@@ -1,7 +1,7 @@
-import { describe, expect, it, vi } from 'vitest';
+import { assert, describe, expect, it, vi } from 'vitest';
 import { EnvelopeError, open, seal } from '../envelope.js';
 import { constantTimeEqual, hmacLookup } from '../lookup.js';
-import { resolveKeyring } from '../keys.js';
+import { type Keyring, keyringEntry, resolveKeyring } from '../keys.js';
 import { createStorageProtection } from '../protection.js';
 import { randomToken } from '../random.js';
 
@@ -9,16 +9,23 @@ const TEST_KEY = randomToken();
 const FIXED_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 const FIXED_ENVELOPE = 'v1.gcm.k1.XL6ShmOAzJGmCYk-.9wVrsnp0J_kw-YG8Ot8H.Ur-9fppIaoLZQCG8gAXbwg';
 
+function envelopeKey(keyring: Keyring) {
+  const key = keyringEntry(keyring.subkeys, 'envelope-aes');
+  assert.isDefined(key);
+  return key;
+}
+
 describe('crypto', () => {
+  const aad = {
+    applicationId: 'app-1',
+    recordType: 'session-principal',
+    schemaVersion: 1,
+    recordRef: 'ref-1',
+  } as const;
+
   it('roundtrips envelope encryption', async () => {
     const keyring = await resolveKeyring({ activeKey: { id: 'k1', value: TEST_KEY } }, 'app-1');
-    const aad = {
-      applicationId: 'app-1',
-      recordType: 'session-principal',
-      schemaVersion: 1,
-      recordRef: 'ref-1',
-    };
-    const envelope = seal(keyring.subkeys['envelope-aes'], '{"userId":"u1"}', aad, 'k1');
+    const envelope = seal(envelopeKey(keyring), '{"userId":"u1"}', aad, 'k1');
     expect(open(keyring, envelope, aad)).toBe('{"userId":"u1"}');
   });
 
@@ -26,13 +33,13 @@ describe('crypto', () => {
     const oldKey = randomToken();
     const newKey = randomToken();
     const keyringOld = await resolveKeyring({ activeKey: { id: 'old', value: oldKey } }, 'app-1');
-    const aad = {
+    const txAad = {
       applicationId: 'app-1',
       recordType: 'login-transaction',
       schemaVersion: 1,
       recordRef: 'tx-1',
     };
-    const envelope = seal(keyringOld.subkeys['envelope-aes'], '{"state":"abc"}', aad, 'old');
+    const envelope = seal(envelopeKey(keyringOld), '{"state":"abc"}', txAad, 'old');
     const keyringNew = await resolveKeyring(
       {
         activeKey: { id: 'new', value: newKey },
@@ -40,22 +47,16 @@ describe('crypto', () => {
       },
       'app-1',
     );
-    expect(open(keyringNew, envelope, aad)).toBe('{"state":"abc"}');
-    expect(keyringNew.envelopeAesByKeyId?.new).toEqual(keyringNew.subkeys['envelope-aes']);
-    expect(keyringNew.envelopeAesByKeyId?.old).toEqual(keyringOld.subkeys['envelope-aes']);
-    const resealed = seal(keyringNew.subkeys['envelope-aes'], '{"state":"abc"}', aad, 'new');
+    expect(open(keyringNew, envelope, txAad)).toBe('{"state":"abc"}');
+    expect(keyringNew.envelopeAesByKeyId?.new).toEqual(envelopeKey(keyringNew));
+    expect(keyringNew.envelopeAesByKeyId?.old).toEqual(envelopeKey(keyringOld));
+    const resealed = seal(envelopeKey(keyringNew), '{"state":"abc"}', txAad, 'new');
     expect(resealed.includes('.new.')).toBe(true);
   });
 
   it('rejects tampered envelopes', async () => {
     const keyring = await resolveKeyring({ activeKey: { id: 'k1', value: TEST_KEY } }, 'app-1');
-    const aad = {
-      applicationId: 'app-1',
-      recordType: 'session-principal',
-      schemaVersion: 1,
-      recordRef: 'ref-1',
-    };
-    const envelope = seal(keyring.subkeys['envelope-aes'], '{"userId":"u1"}', aad, 'k1');
+    const envelope = seal(envelopeKey(keyring), '{"userId":"u1"}', aad, 'k1');
     const parts = envelope.split('.');
     const flip = (part: string) => {
       const buf = Buffer.from(part, 'base64url');
@@ -77,13 +78,7 @@ describe('crypto', () => {
 
   it('rejects envelopes with short GCM tags or nonces', async () => {
     const keyring = await resolveKeyring({ activeKey: { id: 'k1', value: TEST_KEY } }, 'app-1');
-    const aad = {
-      applicationId: 'app-1',
-      recordType: 'session-principal',
-      schemaVersion: 1,
-      recordRef: 'ref-1',
-    };
-    const envelope = seal(keyring.subkeys['envelope-aes'], '{"userId":"u1"}', aad, 'k1');
+    const envelope = seal(envelopeKey(keyring), '{"userId":"u1"}', aad, 'k1');
     const parts = envelope.split('.');
     const shortTag = Buffer.alloc(4, 1).toString('base64url');
     const shortNonce = Buffer.alloc(8, 2).toString('base64url');
@@ -124,13 +119,6 @@ describe('crypto', () => {
   });
 
   describe('key ids that alias object prototype members', () => {
-    const aad = {
-      applicationId: 'app-1',
-      recordType: 'session-principal',
-      schemaVersion: 1,
-      recordRef: 'ref-1',
-    };
-
     it.each([
       '__proto__',
       'constructor',
@@ -139,7 +127,7 @@ describe('crypto', () => {
       'hasOwnProperty',
     ])('an envelope naming key id %s fails as an unknown key (EnvelopeError), never a TypeError', async (keyId) => {
       const keyring = await resolveKeyring({ activeKey: { id: 'k1', value: TEST_KEY } }, 'app-1');
-      const envelope = seal(keyring.subkeys['envelope-aes'], '{"userId":"u1"}', aad, 'k1');
+      const envelope = seal(envelopeKey(keyring), '{"userId":"u1"}', aad, 'k1');
       const forged = envelope.replace('.k1.', `.${keyId}.`);
       expect(() => open(keyring, forged, aad)).toThrow(EnvelopeError);
       expect(() => open(keyring, forged, aad)).toThrow(/Unknown envelope key id/);
@@ -219,7 +207,7 @@ describe('crypto', () => {
       }
       expect(Object.keys(keyring.keysById)).toEqual(['k1', 'old']);
       expect(keyring.keysById.k1).toBeInstanceOf(Buffer);
-      expect(keyring.envelopeAesByKeyId?.k1).toEqual(keyring.subkeys['envelope-aes']);
+      expect(keyring.envelopeAesByKeyId?.k1).toEqual(envelopeKey(keyring));
       expect('constructor' in keyring.keysById).toBe(false);
     });
 
@@ -231,7 +219,7 @@ describe('crypto', () => {
         subkeys: { ...built.subkeys },
         keysById: { ...built.keysById },
       };
-      const envelope = seal(built.subkeys['envelope-aes'] as Buffer, '{"userId":"u1"}', aad, 'k1');
+      const envelope = seal(envelopeKey(built), '{"userId":"u1"}', aad, 'k1');
       expect(open(plain, envelope, aad)).toBe('{"userId":"u1"}');
       // Prototype members of the plain object are never treated as keys.
       expect(() => open(plain, envelope.replace('.k1.', '.constructor.'), aad)).toThrow(
@@ -299,7 +287,7 @@ describe('crypto', () => {
       const keyring = await resolveKeyring({ activeKey: { id: 'k1', value: TEST_KEY } }, 'app-1');
       // Seal directly under a dotted id: the envelope has
       // seven fields, so open() rejects it as malformed.
-      const dotted = seal(keyring.subkeys['envelope-aes'], '{"userId":"u1"}', aad, 'k.1');
+      const dotted = seal(envelopeKey(keyring), '{"userId":"u1"}', aad, 'k.1');
       expect(dotted.split('.')).toHaveLength(7);
       expect(() => open(keyring, dotted, aad)).toThrow(/Invalid envelope format/);
     });

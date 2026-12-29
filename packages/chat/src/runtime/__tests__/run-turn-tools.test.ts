@@ -1,35 +1,16 @@
-import { describe, expect, it, vi } from 'vitest';
-import { z } from '@plumbus/core/zod';
-import type {
-  AIToolCallsGenerateResult,
-  AIService,
-  CapabilityContract,
-  ExecutionContext,
-} from '@plumbus/core';
+import type { AIService, AIToolCallsGenerateResult, CapabilityContract } from '@plumbus/core';
 import { definePrompt } from '@plumbus/core';
 import { createTestContext, mockAI } from '@plumbus/core/testing';
+import { z } from '@plumbus/core/zod';
+import { describe, expect, it, vi } from 'vitest';
 import { defineChat } from '../../define/defineChat.js';
 import { chatScopeCheckPrompt } from '../../prompt/chat-scope-check.prompt.js';
 import { chatToolRoundPrompt } from '../../prompt/chat-tool-round.prompt.js';
-import { createSession } from '../../session/service.js';
-import { runChatTurn } from '../run-turn.js';
+import { seedSession } from '../../session/__tests__/session-fixtures.js';
 import type { ChatEvent } from '../../types/event.js';
-
-function ctxWithCaps(
-  caps: CapabilityContract[],
-  options: Parameters<typeof createTestContext>[0] = {},
-): ExecutionContext {
-  const byName = new Map(caps.map((c) => [c.name, c]));
-  const ctx = createTestContext({ ...options, capabilities: caps });
-  return {
-    ...ctx,
-    __runtime: {
-      ...ctx.__runtime,
-      resolveCapability: (name: string) =>
-        byName.get(name) ?? ctx.__runtime?.resolveCapability?.(name),
-    },
-  };
-}
+import { runChatTurn } from '../run-turn.js';
+import { collectTurnEvents } from './collect-turn-events.js';
+import { ctxWithCaps } from './tool-context.js';
 
 const inScopeAnswer = {
   inScope: true,
@@ -52,34 +33,22 @@ function makeReadCap(name: string): CapabilityContract {
   } as CapabilityContract;
 }
 
+function scopeSuccess() {
+  return {
+    finishReason: 'stop' as const,
+    data: { inScope: true, refusalReason: null },
+    usage: { inputTokens: 5, outputTokens: 2, totalTokens: 7 },
+    model: 'mock',
+    provider: 'mock',
+    cost: 0,
+  };
+}
+
 function allPromptsRegistry() {
   return {
     hasPrompt: (name: string) =>
       name === chatScopeCheckPrompt.name || name === chatToolRoundPrompt.name,
   };
-}
-
-async function collectTurnEvents(
-  ctx: ReturnType<typeof createTestContext>,
-  chat: ReturnType<typeof defineChat>,
-  args: {
-    sessionId: string;
-    userMessage: string;
-    registry?: { hasPrompt: (name: string) => boolean };
-  },
-): Promise<ChatEvent[]> {
-  const events: ChatEvent[] = [];
-  for await (const evt of runChatTurn(ctx, {
-    chatDefinition: chat,
-    sessionId: args.sessionId,
-    userMessage: args.userMessage,
-    audience: 'user',
-    locale: 'en',
-    registry: args.registry,
-  })) {
-    events.push(evt);
-  }
-  return events;
 }
 
 function toolCallingChat(capabilities: string[] = ['readThing']) {
@@ -130,54 +99,44 @@ function agentToolCallingChat(capabilities: string[] = ['readThing']) {
 describe('runChatTurn — Path B tool calling', () => {
   it('agent orchestration answers an ordinary turn in one model call', async () => {
     const readCap = makeReadCap('readThing');
-    const generateWithUsage = vi.fn(async (config: Record<string, unknown>) => {
-      expect(config.prompt).toBe('interview.agent');
-      expect(config).not.toHaveProperty('model');
-      expect(config).not.toHaveProperty('reasoningEffort');
-      expect(config.input).toEqual(
-        expect.objectContaining({ periodDepthContext: 'stay in childhood' }),
-      );
-      expect(config.messages).toEqual([
-        { role: 'assistant', content: 'Tell me about your childhood.' },
-        { role: 'user', content: 'I grew up by the sea.' },
-      ]);
-      return {
-        finishReason: 'stop' as const,
-        data: { content: 'What do you remember about the harbor?' },
-        usage: { inputTokens: 10, outputTokens: 6, totalTokens: 16 },
-        model: 'mock-agent',
-        provider: 'mock',
-        cost: 0.01,
-      };
-    });
     const ai: AIService = {
       ...mockAI({ generate: inScopeAnswer }),
       features: { perCallProviderModelReasoning: true },
-      generateWithUsage: generateWithUsage as AIService['generateWithUsage'],
       streamGenerate() {
         throw new Error('agent orchestration must not run a separate answer stream');
       },
     };
+    const generateWithUsage = vi
+      .spyOn(ai, 'generateWithUsage')
+      .mockImplementation(async (config) => {
+        expect(config.prompt).toBe('interview.agent');
+        expect(config).not.toHaveProperty('model');
+        expect(config).not.toHaveProperty('reasoningEffort');
+        expect(config.input).toEqual(
+          expect.objectContaining({ periodDepthContext: 'stay in childhood' }),
+        );
+        expect(config.messages).toEqual([
+          { role: 'assistant', content: 'Tell me about your childhood.' },
+          { role: 'user', content: 'I grew up by the sea.' },
+        ]);
+        return {
+          finishReason: 'stop' as const,
+          data: { content: 'What do you remember about the harbor?' },
+          usage: { inputTokens: 10, outputTokens: 6, totalTokens: 16 },
+          model: 'mock-agent',
+          provider: 'mock',
+          cost: 0.01,
+        };
+      });
     const ctx = ctxWithCaps([readCap], { ai, auth: { roles: ['user'] } });
     const chat = agentToolCallingChat();
-    const session = await createSession(ctx, {
-      chatName: chat.name,
-      userId: ctx.auth.userId ?? 'u1',
-      audience: 'user',
-      locale: 'en',
-    });
-    const events: ChatEvent[] = [];
-    for await (const event of runChatTurn(ctx, {
-      chatDefinition: chat,
+    const session = await seedSession(ctx, chat.name);
+    const events = await collectTurnEvents(ctx, chat, {
       sessionId: session.id,
       userMessage: 'I grew up by the sea.',
-      audience: 'user',
-      locale: 'en',
       trustedHistory: [{ role: 'assistant', content: 'Tell me about your childhood.' }],
       promptInput: { periodDepthContext: 'stay in childhood' },
-    })) {
-      events.push(event);
-    }
+    });
 
     expect(generateWithUsage).toHaveBeenCalledTimes(1);
     expect(events).toContainEqual({
@@ -190,7 +149,8 @@ describe('runChatTurn — Path B tool calling', () => {
   it('agent orchestration invokes an auto tool only when the model requests it', async () => {
     const readCap = makeReadCap('readThing');
     let call = 0;
-    const generateWithUsage = vi.fn(async () => {
+    const ai = mockAI({ generate: inScopeAnswer });
+    const generateWithUsage = vi.spyOn(ai, 'generateWithUsage').mockImplementation(async () => {
       call += 1;
       if (call === 1) {
         return {
@@ -218,18 +178,9 @@ describe('runChatTurn — Path B tool calling', () => {
         cost: 0.01,
       };
     });
-    const ai: AIService = {
-      ...mockAI({ generate: inScopeAnswer }),
-      generateWithUsage: generateWithUsage as AIService['generateWithUsage'],
-    };
     const ctx = ctxWithCaps([readCap], { ai, auth: { roles: ['user'] } });
     const chat = agentToolCallingChat();
-    const session = await createSession(ctx, {
-      chatName: chat.name,
-      userId: ctx.auth.userId ?? 'u1',
-      audience: 'user',
-      locale: 'en',
-    });
+    const session = await seedSession(ctx, chat.name);
     const events = await collectTurnEvents(ctx, chat, {
       sessionId: session.id,
       userMessage: 'How does this work?',
@@ -252,10 +203,11 @@ describe('runChatTurn — Path B tool calling', () => {
     } as CapabilityContract;
     let call = 0;
     const offeredTools: unknown[] = [];
-    const generateWithUsage = vi.fn(async (config: Record<string, unknown>) => {
+    const ai = mockAI({ generate: inScopeAnswer });
+    vi.spyOn(ai, 'generateWithUsage').mockImplementation(async (config) => {
       call += 1;
       if (call === 1) {
-        offeredTools.push(...((config.tools as Array<{ name: string }>) ?? []).map((t) => t.name));
+        offeredTools.push(...config.tools.map((t) => t.name));
         return {
           finishReason: 'tool_calls' as const,
           toolCalls: [
@@ -281,19 +233,10 @@ describe('runChatTurn — Path B tool calling', () => {
         cost: 0.01,
       };
     });
-    const ai: AIService = {
-      ...mockAI({ generate: inScopeAnswer }),
-      generateWithUsage: generateWithUsage as AIService['generateWithUsage'],
-    };
     // No short-name shim: the same canonical-only resolver the HTTP server wires.
     const ctx = createTestContext({ ai, auth: { roles: ['user'] }, capabilities: [readCap] });
     const chat = agentToolCallingChat(['support.readHelpPage']);
-    const session = await createSession(ctx, {
-      chatName: chat.name,
-      userId: ctx.auth.userId ?? 'u1',
-      audience: 'user',
-      locale: 'en',
-    });
+    const session = await seedSession(ctx, chat.name);
     const events = await collectTurnEvents(ctx, chat, {
       sessionId: session.id,
       userMessage: 'How do I print?',
@@ -310,7 +253,8 @@ describe('runChatTurn — Path B tool calling', () => {
 
   it('forwards toolCalling.ai provider, model, and reasoning overrides to the agent call', async () => {
     const readCap = makeReadCap('readThing');
-    const generateWithUsage = vi.fn(async (config: Record<string, unknown>) => {
+    const ai = mockAI({ generate: inScopeAnswer });
+    vi.spyOn(ai, 'generateWithUsage').mockImplementation(async (config) => {
       expect(config).toEqual(
         expect.objectContaining({
           provider: 'anthropic',
@@ -327,10 +271,6 @@ describe('runChatTurn — Path B tool calling', () => {
         cost: 0.01,
       };
     });
-    const ai: AIService = {
-      ...mockAI({ generate: inScopeAnswer }),
-      generateWithUsage: generateWithUsage as AIService['generateWithUsage'],
-    };
     const ctx = ctxWithCaps([readCap], { ai, auth: { roles: ['user'] } });
     const chat = defineChat({
       ...agentToolCallingChat(),
@@ -348,12 +288,7 @@ describe('runChatTurn — Path B tool calling', () => {
         },
       },
     });
-    const session = await createSession(ctx, {
-      chatName: chat.name,
-      userId: ctx.auth.userId ?? 'u1',
-      audience: 'user',
-      locale: 'en',
-    });
+    const session = await seedSession(ctx, chat.name);
 
     const events = await collectTurnEvents(ctx, chat, {
       sessionId: session.id,
@@ -378,12 +313,7 @@ describe('runChatTurn — Path B tool calling', () => {
     };
     const ctx = createTestContext({ ai, auth: { roles: ['user'] } });
     const chat = agentToolCallingChat();
-    const session = await createSession(ctx, {
-      chatName: chat.name,
-      userId: ctx.auth.userId ?? 'u1',
-      audience: 'user',
-      locale: 'en',
-    });
+    const session = await seedSession(ctx, chat.name);
     const events: ChatEvent[] = [];
 
     for await (const event of runChatTurn(
@@ -408,9 +338,8 @@ describe('runChatTurn — Path B tool calling', () => {
 
   it('fails clearly when toolCalling.ai runs on a core without per-call override support', async () => {
     const readCap = makeReadCap('readThing');
-    const ai: AIService = { ...mockAI({ generate: inScopeAnswer }) };
+    const ai = { ...mockAI({ generate: inScopeAnswer }), features: undefined };
     const generateWithUsage = vi.spyOn(ai, 'generateWithUsage');
-    delete ai.features;
     const ctx = ctxWithCaps([readCap], { ai, auth: { roles: ['user'] } });
     const chat = defineChat({
       ...agentToolCallingChat(),
@@ -424,12 +353,7 @@ describe('runChatTurn — Path B tool calling', () => {
         },
       },
     });
-    const session = await createSession(ctx, {
-      chatName: chat.name,
-      userId: ctx.auth.userId ?? 'u1',
-      audience: 'user',
-      locale: 'en',
-    });
+    const session = await seedSession(ctx, chat.name);
 
     const events = await collectTurnEvents(ctx, chat, {
       sessionId: session.id,
@@ -446,74 +370,53 @@ describe('runChatTurn — Path B tool calling', () => {
     expect(generateWithUsage).not.toHaveBeenCalled();
   });
 
-  it('fails with chat.prompt_not_registered when registry is missing', async () => {
-    const ctx = createTestContext({ ai: mockAI({ generate: inScopeAnswer }) });
+  it.each([
+    { registry: undefined, message: 'ChatRegistry not provided' },
+    {
+      registry: { hasPrompt: (name: string) => name === chatScopeCheckPrompt.name },
+      message: 'Prompt "chat.toolRound" is not registered',
+    },
+  ])('fails before model calls when $message', async ({ registry, message }) => {
+    const ai = mockAI({ generate: inScopeAnswer });
+    const generate = vi.spyOn(ai, 'generate');
+    const stream = vi.spyOn(ai, 'streamGenerate');
+    const withUsage = vi.spyOn(ai, 'generateWithUsage');
+    const ctx = createTestContext({ ai });
     const chat = toolCallingChat();
-    const session = await createSession(ctx, {
-      chatName: 'toolchat',
-      userId: ctx.auth.userId ?? 'u1',
-      audience: 'user',
-      locale: 'en',
-    });
+    const session = await seedSession(ctx, chat.name);
     const events = await collectTurnEvents(ctx, chat, {
       sessionId: session.id,
       userMessage: 'hi',
+      registry,
     });
-    const failed = events[events.length - 1];
-    expect(failed?.type).toBe('turn.failed');
-    if (failed?.type === 'turn.failed') {
-      expect(failed.code).toBe('chat.prompt_not_registered');
-    }
-  });
-
-  it('fails with chat.prompt_not_registered when chat.toolRound is absent', async () => {
-    const ctx = createTestContext({ ai: mockAI({ generate: inScopeAnswer }) });
-    const chat = toolCallingChat();
-    const session = await createSession(ctx, {
-      chatName: 'toolchat',
-      userId: ctx.auth.userId ?? 'u1',
-      audience: 'user',
-      locale: 'en',
+    expect(events.at(-1)).toMatchObject({
+      type: 'turn.failed',
+      code: 'chat.prompt_not_registered',
+      message: expect.stringContaining(message),
     });
-    const events = await collectTurnEvents(ctx, chat, {
-      sessionId: session.id,
-      userMessage: 'hi',
-      registry: {
-        hasPrompt: (name) => name === chatScopeCheckPrompt.name,
-      },
-    });
-    const failed = events[events.length - 1];
-    expect(failed?.type).toBe('turn.failed');
-    if (failed?.type === 'turn.failed') {
-      expect(failed.code).toBe('chat.prompt_not_registered');
-    }
+    expect(generate).not.toHaveBeenCalled();
+    expect(stream).not.toHaveBeenCalled();
+    expect(withUsage).not.toHaveBeenCalled();
   });
 
   it('refuses off-topic at scope preflight without running tool rounds', async () => {
-    const ai: AIService = {
-      ...mockAI({ generate: inScopeAnswer }),
-      generateWithUsage: vi.fn(async (config) => {
-        if (config.prompt === chatScopeCheckPrompt.name) {
-          return {
-            finishReason: 'stop',
-            data: { inScope: false, refusalReason: 'off_topic' },
-            usage: { inputTokens: 5, outputTokens: 2, totalTokens: 7 },
-            model: 'mock',
-            provider: 'mock',
-            cost: 0,
-          };
-        }
-        throw new Error(`Unexpected prompt: ${String(config.prompt)}`);
-      }),
-    };
+    const ai = mockAI({ generate: inScopeAnswer });
+    vi.spyOn(ai, 'generateWithUsage').mockImplementation(async (config) => {
+      if (config.prompt === chatScopeCheckPrompt.name) {
+        return {
+          finishReason: 'stop',
+          data: { inScope: false, refusalReason: 'off_topic' },
+          usage: { inputTokens: 5, outputTokens: 2, totalTokens: 7 },
+          model: 'mock',
+          provider: 'mock',
+          cost: 0,
+        };
+      }
+      throw new Error(`Unexpected prompt: ${String(config.prompt)}`);
+    });
     const ctx = createTestContext({ ai });
     const chat = toolCallingChat(['readThing']);
-    const session = await createSession(ctx, {
-      chatName: 'toolchat',
-      userId: ctx.auth.userId ?? 'u1',
-      audience: 'user',
-      locale: 'en',
-    });
+    const session = await seedSession(ctx, chat.name);
     const events = await collectTurnEvents(ctx, chat, {
       sessionId: session.id,
       userMessage: 'off topic',
@@ -530,62 +433,48 @@ describe('runChatTurn — Path B tool calling', () => {
   it('runs the tool phase then answers and persists toolsExecuted', async () => {
     const readCap = makeReadCap('readThing');
     let toolRoundCalls = 0;
-    const ai: AIService = {
-      ...mockAI({ generate: inScopeAnswer }),
-      generateWithUsage: vi.fn(async (config) => {
-        if (config.prompt === chatScopeCheckPrompt.name) {
-          return {
-            finishReason: 'stop',
-            data: { inScope: true, refusalReason: null },
-            usage: { inputTokens: 5, outputTokens: 2, totalTokens: 7 },
+    const ai = mockAI({ generate: inScopeAnswer });
+    vi.spyOn(ai, 'generateWithUsage').mockImplementation(async (config) => {
+      if (config.prompt === chatScopeCheckPrompt.name) {
+        return scopeSuccess();
+      }
+      if (config.prompt === 'chat.toolRound') {
+        toolRoundCalls += 1;
+        if (toolRoundCalls === 1) {
+          const toolResult: AIToolCallsGenerateResult = {
+            finishReason: 'tool_calls',
+            toolCalls: [
+              {
+                id: 'tc1',
+                name: 'readThing',
+                argumentsStatus: 'parsed',
+                arguments: {},
+              },
+            ],
+            usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
             model: 'mock',
             provider: 'mock',
-            cost: 0,
+            cost: 0.01,
           };
+          return toolResult;
         }
-        if (config.prompt === 'chat.toolRound') {
-          toolRoundCalls += 1;
-          if (toolRoundCalls === 1) {
-            const toolResult: AIToolCallsGenerateResult = {
-              finishReason: 'tool_calls',
-              toolCalls: [
-                {
-                  id: 'tc1',
-                  name: 'readThing',
-                  argumentsStatus: 'parsed',
-                  arguments: {},
-                },
-              ],
-              usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
-              model: 'mock',
-              provider: 'mock',
-              cost: 0.01,
-            };
-            return toolResult;
-          }
-          return {
-            finishReason: 'stop',
-            data: {},
-            usage: { inputTokens: 5, outputTokens: 2, totalTokens: 7 },
-            model: 'mock',
-            provider: 'mock',
-            cost: 0,
-          };
-        }
-        return mockAI({ generate: inScopeAnswer }).generateWithUsage(config);
-      }),
-    };
+        return {
+          finishReason: 'stop',
+          data: {},
+          usage: { inputTokens: 5, outputTokens: 2, totalTokens: 7 },
+          model: 'mock',
+          provider: 'mock',
+          cost: 0,
+        };
+      }
+      return mockAI({ generate: inScopeAnswer }).generateWithUsage(config);
+    });
     const ctx = ctxWithCaps([readCap], {
       ai,
       auth: { roles: ['user'] },
     });
     const chat = toolCallingChat(['readThing']);
-    const session = await createSession(ctx, {
-      chatName: 'toolchat',
-      userId: ctx.auth.userId ?? 'u1',
-      audience: 'user',
-      locale: 'en',
-    });
+    const session = await seedSession(ctx, chat.name);
     const events = await collectTurnEvents(ctx, chat, {
       sessionId: session.id,
       userMessage: 'lookup',
@@ -617,31 +506,19 @@ describe('runChatTurn — Path B tool calling', () => {
       requestedAction: null,
     };
 
-    async function runWithAnswer(answer: typeof offTopicAnswer) {
-      const ai: AIService = {
-        ...mockAI({ generate: answer }),
-        generateWithUsage: vi.fn(async (config) => {
-          if (config.prompt === chatScopeCheckPrompt.name) {
-            return {
-              finishReason: 'stop',
-              data: { inScope: true, refusalReason: null },
-              usage: { inputTokens: 5, outputTokens: 2, totalTokens: 7 },
-              model: 'mock',
-              provider: 'mock',
-              cost: 0,
-            };
-          }
-          return mockAI({ generate: answer }).generateWithUsage(config);
-        }),
-      };
+    async function runWithAnswer(
+      answer: typeof offTopicAnswer | typeof piiAnswer | typeof unsafeAnswer,
+    ) {
+      const ai = mockAI({ generate: answer });
+      vi.spyOn(ai, 'generateWithUsage').mockImplementation(async (config) => {
+        if (config.prompt === chatScopeCheckPrompt.name) {
+          return scopeSuccess();
+        }
+        return mockAI({ generate: answer }).generateWithUsage(config);
+      });
       const ctx = ctxWithCaps([], { ai });
       const chat = toolCallingChat([]);
-      const session = await createSession(ctx, {
-        chatName: 'toolchat',
-        userId: ctx.auth.userId ?? 'u1',
-        audience: 'user',
-        locale: 'en',
-      });
+      const session = await seedSession(ctx, chat.name);
       return collectTurnEvents(ctx, chat, {
         sessionId: session.id,
         userMessage: 'q',
@@ -694,15 +571,8 @@ describe('runChatTurn — Path B tool calling', () => {
         requestedAction: null,
       },
     });
-    const prompts: unknown[] = [];
-    const ai: AIService = {
-      ...offTopic,
-      generateWithUsage: (async (config: Record<string, unknown>) => {
-        prompts.push(config.prompt);
-        return offTopic.generateWithUsage(config as never);
-      }) as AIService['generateWithUsage'],
-    };
-    const ctx = ctxWithCaps([], { ai });
+    const generation = vi.spyOn(offTopic, 'generateWithUsage');
+    const ctx = ctxWithCaps([], { ai: offTopic });
     const chat = defineChat({
       name: 'toolchat',
       access: {},
@@ -716,18 +586,15 @@ describe('runChatTurn — Path B tool calling', () => {
         },
       },
     });
-    const session = await createSession(ctx, {
-      chatName: 'toolchat',
-      userId: ctx.auth.userId ?? 'u1',
-      audience: 'user',
-      locale: 'en',
-    });
+    const session = await seedSession(ctx, chat.name);
     const events = await collectTurnEvents(ctx, chat, {
       sessionId: session.id,
       userMessage: 'A recipe for challah?',
       registry: allPromptsRegistry(),
     });
-    expect(prompts).not.toContain(chatScopeCheckPrompt.name);
+    expect(generation.mock.calls.map(([call]) => call.prompt)).not.toContain(
+      chatScopeCheckPrompt.name,
+    );
     const completed = events.find((e) => e.type === 'turn.completed');
     expect(completed?.type).toBe('turn.completed');
     if (completed?.type === 'turn.completed') {
@@ -758,33 +625,19 @@ describe('runChatTurn — Path B tool calling', () => {
       provider: 'mock',
       cost: 0.01,
     };
-    const ai: AIService = {
-      ...mockAI({ generate: inScopeAnswer }),
-      generateWithUsage: vi.fn(async (config) => {
-        if (config.prompt === chatScopeCheckPrompt.name) {
-          return {
-            finishReason: 'stop',
-            data: { inScope: true, refusalReason: null },
-            usage: { inputTokens: 5, outputTokens: 2, totalTokens: 7 },
-            model: 'mock',
-            provider: 'mock',
-            cost: 0,
-          };
-        }
-        if (config.prompt === 'chat.toolRound') {
-          return toolCalls;
-        }
-        return mockAI({ generate: inScopeAnswer }).generateWithUsage(config);
-      }),
-    };
+    const ai = mockAI({ generate: inScopeAnswer });
+    vi.spyOn(ai, 'generateWithUsage').mockImplementation(async (config) => {
+      if (config.prompt === chatScopeCheckPrompt.name) {
+        return scopeSuccess();
+      }
+      if (config.prompt === 'chat.toolRound') {
+        return toolCalls;
+      }
+      return mockAI({ generate: inScopeAnswer }).generateWithUsage(config);
+    });
     const ctx = ctxWithCaps([writeCap], { ai, auth: { roles: ['user'] } });
     const chat = toolCallingChat(['deleteAccount']);
-    const session = await createSession(ctx, {
-      chatName: 'toolchat',
-      userId: ctx.auth.userId ?? 'u1',
-      audience: 'user',
-      locale: 'en',
-    });
+    const session = await seedSession(ctx, chat.name);
     const events = await collectTurnEvents(ctx, chat, {
       sessionId: session.id,
       userMessage: 'delete my account',
@@ -815,25 +668,16 @@ describe('runChatTurn — Path B tool calling', () => {
       provider: 'mock',
       cost: 0.01,
     };
-    const ai: AIService = {
-      ...mockAI({ generate: inScopeAnswer }),
-      generateWithUsage: vi.fn(async (config) => {
-        if (config.prompt === chatScopeCheckPrompt.name) {
-          return {
-            finishReason: 'stop',
-            data: { inScope: true, refusalReason: null },
-            usage: { inputTokens: 5, outputTokens: 2, totalTokens: 7 },
-            model: 'mock',
-            provider: 'mock',
-            cost: 0,
-          };
-        }
-        if (config.prompt === 'chat.toolRound') {
-          return alwaysToolCalls;
-        }
-        return mockAI({ generate: inScopeAnswer }).generateWithUsage(config);
-      }),
-    };
+    const ai = mockAI({ generate: inScopeAnswer });
+    vi.spyOn(ai, 'generateWithUsage').mockImplementation(async (config) => {
+      if (config.prompt === chatScopeCheckPrompt.name) {
+        return scopeSuccess();
+      }
+      if (config.prompt === 'chat.toolRound') {
+        return alwaysToolCalls;
+      }
+      return mockAI({ generate: inScopeAnswer }).generateWithUsage(config);
+    });
     const ctx = ctxWithCaps([readCap], {
       ai,
       auth: { roles: ['user'] },
@@ -850,12 +694,7 @@ describe('runChatTurn — Path B tool calling', () => {
         },
       },
     });
-    const session = await createSession(ctx, {
-      chatName: 'toolchat',
-      userId: ctx.auth.userId ?? 'u1',
-      audience: 'user',
-      locale: 'en',
-    });
+    const session = await seedSession(ctx, chat.name);
     const events = await collectTurnEvents(ctx, chat, {
       sessionId: session.id,
       userMessage: 'loop',
@@ -865,24 +704,5 @@ describe('runChatTurn — Path B tool calling', () => {
       true,
     );
     expect(events[events.length - 1]?.type).toBe('turn.completed');
-  });
-
-  it('leaves Path A single-shot behavior unchanged when toolCalling is absent', async () => {
-    const ctx = createTestContext({ ai: mockAI({ generate: inScopeAnswer }) });
-    const chat = defineChat({ name: 'pathA', access: {}, instructions: ['x'] });
-    const session = await createSession(ctx, {
-      chatName: 'pathA',
-      userId: ctx.auth.userId ?? 'u1',
-      audience: 'user',
-      locale: 'en',
-    });
-    const events = await collectTurnEvents(ctx, chat, {
-      sessionId: session.id,
-      userMessage: 'hi',
-    });
-    const types = events.map((e) => e.type);
-    expect(types[0]).toBe('turn.started');
-    expect(types).toContain('message.delta');
-    expect(types[types.length - 1]).toBe('turn.completed');
   });
 });

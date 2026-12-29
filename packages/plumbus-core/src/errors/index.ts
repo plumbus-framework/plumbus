@@ -24,14 +24,6 @@ export {
 } from './idempotency-errors.js';
 export { McpToolNameConflictError } from './mcp-errors.js';
 
-function createError(
-  code: ErrorCode,
-  message: string,
-  metadata?: Record<string, unknown>,
-): PlumbusError {
-  return new PlumbusError(code, message, metadata);
-}
-
 export class LeaseLostError extends PlumbusError {
   constructor(message: string, metadata?: Record<string, unknown>) {
     super(ErrorCode.LeaseLost, message, metadata);
@@ -109,13 +101,13 @@ export class UnauthorizedError extends PlumbusError {
 
 export function createErrorService(): ErrorService {
   return {
-    validation: (message, metadata) => createError(ErrorCode.Validation, message, metadata),
-    notFound: (message, metadata) => createError(ErrorCode.NotFound, message, metadata),
-    forbidden: (message, metadata) => createError(ErrorCode.Forbidden, message, metadata),
-    conflict: (message, metadata) => createError(ErrorCode.Conflict, message, metadata),
-    internal: (message, metadata) => createError(ErrorCode.Internal, message, metadata),
+    validation: (message, metadata) => new PlumbusError(ErrorCode.Validation, message, metadata),
+    notFound: (message, metadata) => new PlumbusError(ErrorCode.NotFound, message, metadata),
+    forbidden: (message, metadata) => new PlumbusError(ErrorCode.Forbidden, message, metadata),
+    conflict: (message, metadata) => new PlumbusError(ErrorCode.Conflict, message, metadata),
+    internal: (message, metadata) => new PlumbusError(ErrorCode.Internal, message, metadata),
     dependencyViolation: (message, metadata) =>
-      createError(ErrorCode.DependencyViolation, message, metadata),
+      new PlumbusError(ErrorCode.DependencyViolation, message, metadata),
   };
 }
 

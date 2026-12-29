@@ -29,10 +29,3 @@ export function applyDeliveryToneToText(
   if (!tone || !ttsProvider.applyDeliveryToText) return text;
   return ttsProvider.applyDeliveryToText(text, tone);
 }
-
-/**
- * @deprecated Test-only shim — production code should call `ttsProvider.mapDeliveryTone`.
- */
-export function mapToneToTtsParams(ttsProvider: TTSProvider, tone: DeliveryTone): unknown {
-  return ttsProvider.mapDeliveryTone(tone);
-}

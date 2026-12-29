@@ -25,7 +25,8 @@ import { ensureClient, findClient } from '../runtime/clients.js';
 import { creationPending } from '../runtime/pending-creation.js';
 import { charges, clients, paymentMethods, refunds } from '../runtime/repos.js';
 import {
-  canTakePayments,
+  requireReadyMerchant,
+  requireCurrency,
   chargeView,
   computePlatformFee,
   feeMerchant,
@@ -132,25 +133,6 @@ export function createChargeCapabilities(runtime: PaymentsRuntime) {
     };
   }
 
-  async function requireReadyMerchant(ctx: ExecutionContext) {
-    const { owner, merchant } = await requireOwnMerchant(ctx, runtime);
-    if (!canTakePayments(runtime, merchant)) {
-      throw ctx.errors.conflict('This payment account cannot take payments yet', {
-        reason: 'payments_charges_disabled',
-        status: merchant.status,
-      });
-    }
-    return { owner, merchant };
-  }
-
-  function requireCurrency(ctx: ExecutionContext, currency: string) {
-    if (config.currencies && !config.currencies.includes(currency)) {
-      throw ctx.errors.validation(`Charges in ${currency} are not supported`, {
-        reason: 'payments_currency_not_allowed',
-      });
-    }
-  }
-
   function clientScope(party: ChargeParty) {
     return {
       tenantId: party.tenantId,
@@ -205,8 +187,8 @@ export function createChargeCapabilities(runtime: PaymentsRuntime) {
       includeOutput: ['created'],
     },
     async handler(ctx, input) {
-      const { owner, merchant } = await requireReadyMerchant(ctx);
-      requireCurrency(ctx, input.currency);
+      const { owner, merchant } = await requireReadyMerchant(ctx, runtime);
+      requireCurrency(ctx, config, input.currency);
       const items = chargeItems(ctx, input);
       const collection = input.collection ?? 'checkout';
       const capture = input.capture ?? 'automatic';
@@ -334,8 +316,8 @@ export function createChargeCapabilities(runtime: PaymentsRuntime) {
       includeOutput: ['created'],
     },
     async handler(ctx, input) {
-      const { owner, merchant } = await requireReadyMerchant(ctx);
-      requireCurrency(ctx, input.currency);
+      const { owner, merchant } = await requireReadyMerchant(ctx, runtime);
+      requireCurrency(ctx, config, input.currency);
       const items = chargeItems(ctx, input);
       const client = await clients(ctx).findById(input.clientId);
       if (!client || client.merchantAccountId !== merchant.id) {

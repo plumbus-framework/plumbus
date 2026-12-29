@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import Fastify from 'fastify';
-import { createTestContext } from '@plumbus/core/testing';
+import { depsFromAuth } from './http-fixtures.js';
 import { defineVoice } from '../../define/defineVoice.js';
 import { registerVoiceRoutes } from '../http.js';
 
@@ -33,37 +33,10 @@ describe('voice HTTP request validation', () => {
             provider: 'jwt',
           }),
         },
-        createDependencies: (auth) => {
-          const ctx = createTestContext({ auth });
-          return {
-            auth: ctx.auth,
-            data: ctx.data,
-            events: ctx.events,
-            flows: ctx.flows,
-            ai: ctx.ai,
-            audit: ctx.audit,
-            logger: ctx.logger,
-            time: ctx.time,
-            config: ctx.config,
-            security: ctx.security,
-            translations: ctx.translations,
-          };
-        },
+        createDependencies: depsFromAuth,
       },
       [voice],
-      {
-        providers: {
-          providers: {
-            livekit: {
-              url: 'wss://livekit.example.test',
-              apiKey: 'livekit-key',
-              apiSecret: 'livekit-secret',
-            },
-            soniox: { apiKey: 'soniox-key' },
-            deepdub: { apiKey: 'deepdub-key' },
-          },
-        },
-      },
+      { providers: { providers: {} } },
     );
 
     await app.ready();

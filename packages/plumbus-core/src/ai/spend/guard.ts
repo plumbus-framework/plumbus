@@ -370,10 +370,7 @@ export function withDecisionSpendLimits(
       await guarded.open();
       try {
         const result = await adapter.decide({ ...request, onRetry: guarded.onRetry });
-        await guarded.succeed(
-          result.cost,
-          result.usage.totalTokens > 0 ? { ...result.usage } : undefined,
-        );
+        await guarded.succeed(result.cost, result.usage.totalTokens > 0 ? result.usage : undefined);
         return result;
       } catch (err) {
         await guarded.fail(err);

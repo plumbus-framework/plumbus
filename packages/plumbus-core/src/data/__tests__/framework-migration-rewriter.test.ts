@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { DriftReport } from '../drift-inspector.js';
+import type { DriftReport, TableDrift } from '../drift-inspector.js';
 import {
   formatRewriteSummary,
   rewriteFrameworkDriftMigration,
@@ -13,6 +13,21 @@ function makeReport(overrides: Partial<DriftReport>): DriftReport {
     missingFrameworkTables: [],
     tables: [],
     ...overrides,
+  };
+}
+
+function leaseDrift(): TableDrift {
+  return {
+    tableName: 'flow_executions',
+    exists: true,
+    columnDrifts: [
+      { column: 'lease_owner', kind: 'missing_in_db', expected: 'text' },
+      {
+        column: 'lease_expires_at',
+        kind: 'missing_in_db',
+        expected: 'timestamp with time zone',
+      },
+    ],
   };
 }
 
@@ -32,25 +47,18 @@ describe('rewriteFrameworkDriftMigration', () => {
     const report = makeReport({
       hasDrift: true,
       existingFrameworkTables: ['flow_executions'],
-      tables: [
-        {
-          tableName: 'flow_executions',
-          exists: true,
-          columnDrifts: [
-            { column: 'lease_owner', kind: 'missing_in_db', expected: 'text' },
-            {
-              column: 'lease_expires_at',
-              kind: 'missing_in_db',
-              expected: 'timestamp with time zone',
-            },
-          ],
-        },
-      ],
+      tables: [leaseDrift()],
     });
 
     const { statements, summary } = rewriteFrameworkDriftMigration(stmts, report);
     const joined = statements.join('\n');
 
+    // 1 CREATE TABLE IF NOT EXISTS + 2 ALTERs + 1 CREATE INDEX = 4 array entries
+    expect(statements).toHaveLength(4);
+    for (const s of statements) {
+      expect(s).not.toContain('--> statement-breakpoint');
+    }
+    expect(statements[0]).toBe(stmts[0]?.replace('CREATE TABLE', 'CREATE TABLE IF NOT EXISTS'));
     expect(joined).not.toMatch(/CREATE\s+TABLE\s+"flow_executions"/i);
     expect(statements).toContain(
       `ALTER TABLE "flow_executions" ADD COLUMN IF NOT EXISTS "lease_owner" text;`,
@@ -229,21 +237,7 @@ describe('rewriteFrameworkDriftMigration', () => {
       hasDrift: true,
       existingFrameworkTables: ['flow_executions'],
       missingFrameworkTables: ['documents'],
-      tables: [
-        {
-          tableName: 'flow_executions',
-          exists: true,
-          columnDrifts: [
-            { column: 'lease_owner', kind: 'missing_in_db', expected: 'text' },
-            {
-              column: 'lease_expires_at',
-              kind: 'missing_in_db',
-              expected: 'timestamp with time zone',
-            },
-          ],
-        },
-        { tableName: 'documents', exists: false, columnDrifts: [] },
-      ],
+      tables: [leaseDrift(), { tableName: 'documents', exists: false, columnDrifts: [] }],
     });
 
     const { statements, summary } = rewriteFrameworkDriftMigration(stmts, report);
@@ -265,54 +259,6 @@ describe('rewriteFrameworkDriftMigration', () => {
       { table: 'flow_executions', addedColumns: ['lease_owner', 'lease_expires_at'] },
     ]);
     expect(summary.wrappedIndexes).toEqual(['flow_exec_lease_idx', 'documents_tenant_id_idx']);
-  });
-
-  it('emits one statement per ALTER (not a concatenated string) so the caller can join freely', () => {
-    const stmts = [
-      `CREATE TABLE "flow_executions" (
-\t"id" uuid PRIMARY KEY,
-\t"lease_owner" text,
-\t"lease_expires_at" timestamp with time zone
-);`,
-      `CREATE INDEX "flow_exec_lease_idx" ON "flow_executions" ("lease_expires_at");`,
-    ];
-
-    const report = makeReport({
-      existingFrameworkTables: ['flow_executions'],
-      tables: [
-        {
-          tableName: 'flow_executions',
-          exists: true,
-          columnDrifts: [
-            { column: 'lease_owner', kind: 'missing_in_db', expected: 'text' },
-            {
-              column: 'lease_expires_at',
-              kind: 'missing_in_db',
-              expected: 'timestamp with time zone',
-            },
-          ],
-        },
-      ],
-    });
-
-    const { statements } = rewriteFrameworkDriftMigration(stmts, report);
-    // 1 CREATE TABLE IF NOT EXISTS + 2 ALTERs + 1 CREATE INDEX = 4 array entries
-    expect(statements).toHaveLength(4);
-    for (const s of statements) {
-      expect(s).not.toContain('--> statement-breakpoint');
-    }
-  });
-
-  it('leaves statements untouched when there is no framework drift and no indexes to wrap', () => {
-    const stmts = [
-      `CREATE TABLE "project" (
-\t"id" uuid PRIMARY KEY,
-\t"name" text
-);`,
-    ];
-    const { statements, summary } = rewriteFrameworkDriftMigration(stmts, makeReport({}));
-    expect(statements).toEqual(stmts);
-    expect(rewriteHadEffect(summary)).toBe(false);
   });
 
   it('skips empty/whitespace-only input statements', () => {

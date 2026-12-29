@@ -6,32 +6,7 @@ import {
   it,
   vi,
 } from '@plumbus/core/testing';
-import { createProviderRegistry, createTTSProvider } from '@plumbus/voice';
-import { MINIMAX_TTS_REGISTRATION } from '../minimax-tts.js';
-
-function createMiniMaxProvider(fetcher: ReturnType<typeof vi.fn>) {
-  const registry = createProviderRegistry({
-    tts: { minimax: MINIMAX_TTS_REGISTRATION },
-  });
-  return createTTSProvider({
-    registry,
-    providers: {
-      providers: {
-        minimax: {
-          apiKey: 'minimax-key',
-          baseUrl: 'https://api.minimax.test',
-          options: { fetch: fetcher, streamingMode: 'http' },
-        },
-      },
-    },
-    voiceSlice: {
-      provider: 'minimax',
-      model: 'speech-2.8-turbo',
-      voiceId: 'voice-1',
-      options: { streamingMode: 'http' },
-    },
-  });
-}
+import { createMiniMaxProvider } from './minimax-provider.js';
 
 describe('@plumbus/voice-minimax Tier 2 memory & GC regressions', () => {
   it('cancels stream reader and collects sentinel on mid-stream barge-in abort', async () => {
@@ -65,12 +40,15 @@ describe('@plumbus/voice-minimax Tier 2 memory & GC regressions', () => {
           }),
         }));
 
-        const provider = createMiniMaxProvider(fetcher);
+        const provider = createMiniMaxProvider(
+          { options: { streamingMode: 'http' } },
+          { fetch: fetcher },
+        );
         const ac = new AbortController();
         for await (const _chunk of provider.synthesizeStream(
           'hello',
           provider.mapDeliveryTone({}),
-          { signal: ac.signal },
+          ac.signal,
         )) {
           ac.abort();
           break;
@@ -108,7 +86,10 @@ describe('@plumbus/voice-minimax Tier 2 memory & GC regressions', () => {
       }),
     }));
 
-    const provider = createMiniMaxProvider(fetcher);
+    const provider = createMiniMaxProvider(
+      { options: { streamingMode: 'http' } },
+      { fetch: fetcher },
+    );
     const tone = provider.mapDeliveryTone({});
 
     await assertBoundedHeapGrowth({

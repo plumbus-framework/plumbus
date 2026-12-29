@@ -1,18 +1,20 @@
 import type { ExecutionContext } from '@plumbus/core';
-import { chatSessionRepo, chatTurnRepo } from '../internal/chat-repos.js';
+import {
+  chatSessionRepo,
+  chatTurnRepo,
+  countSessionTurns,
+  type ChatTurnBudgetProjection,
+} from '../internal/chat-repos.js';
 import type { ChatSessionRow, ChatTurnRow } from '../types/session.js';
+import type { CreateChatSessionArgs, GetOrCreateChatSessionArgs } from './session-store.js';
 
 function repos(ctx: ExecutionContext) {
   return { sessions: chatSessionRepo(ctx), turns: chatTurnRepo(ctx) };
 }
 
-export async function createSession(
-  ctx: ExecutionContext,
-  args: { chatName: string; userId: string; audience: string; locale: string; tenantId?: string },
-): Promise<ChatSessionRow> {
-  const now = ctx.time.now();
-  return repos(ctx).sessions.create({
-    id: crypto.randomUUID(),
+export function newSessionRow(id: string, args: CreateChatSessionArgs, now: Date): ChatSessionRow {
+  return {
+    id,
     chatName: args.chatName,
     userId: args.userId,
     tenantId: args.tenantId,
@@ -26,7 +28,15 @@ export async function createSession(
     revision: 0,
     leaseToken: null,
     leaseExpiresAt: null,
-  });
+  };
+}
+
+export async function createSession(
+  ctx: ExecutionContext,
+  args: CreateChatSessionArgs,
+): Promise<ChatSessionRow> {
+  const now = ctx.time.now();
+  return repos(ctx).sessions.create(newSessionRow(crypto.randomUUID(), args, now));
 }
 
 export async function loadSession(
@@ -60,14 +70,7 @@ export function sessionMatches(
  */
 export async function getOrCreateSession(
   ctx: ExecutionContext,
-  args: {
-    sessionId: string;
-    chatName: string;
-    userId: string;
-    audience: string;
-    locale: string;
-    tenantId?: string;
-  },
+  args: GetOrCreateChatSessionArgs,
 ): Promise<ChatSessionRow> {
   const existing = await loadSession(ctx, args.sessionId);
   if (existing) {
@@ -78,22 +81,7 @@ export async function getOrCreateSession(
   }
   const now = ctx.time.now();
   try {
-    return await repos(ctx).sessions.create({
-      id: args.sessionId,
-      chatName: args.chatName,
-      userId: args.userId,
-      tenantId: args.tenantId,
-      audience: args.audience,
-      locale: args.locale,
-      startedAt: now,
-      lastTurnAt: now,
-      status: 'active',
-      behavioralState: {},
-      summaryTurnCount: 0,
-      revision: 0,
-      leaseToken: null,
-      leaseExpiresAt: null,
-    });
+    return await repos(ctx).sessions.create(newSessionRow(args.sessionId, args, now));
   } catch {
     // Concurrent insert won — re-load. Returning null here would mask the
     // race; throwing surfaces a real "DB unreachable" failure separately
@@ -115,10 +103,7 @@ export async function appendTurn(
   opts: { persistContent: boolean },
 ): Promise<ChatTurnRow> {
   const { sessions, turns } = repos(ctx);
-  const ordinal =
-    typeof turns.count === 'function'
-      ? await turns.count({ sessionId: turn.sessionId })
-      : (await turns.findMany({ sessionId: turn.sessionId })).length;
+  const ordinal = await countSessionTurns(turns, turn.sessionId);
   const content = opts.persistContent ? turn.content : '';
   const row = await turns.create({ ...turn, ordinal, content });
   await sessions.update(turn.sessionId, { lastTurnAt: turn.recordedAt });
@@ -144,10 +129,7 @@ export async function aggregateForBudget(
   if (args.userId) query.userId = args.userId;
   const queryArg = Object.keys(query).length > 0 ? query : undefined;
   const findOptions = args.since ? { dateFilters: { recordedAt: { gte: args.since } } } : undefined;
-  let rows: Pick<
-    ChatTurnRow,
-    'sessionId' | 'role' | 'tokensIn' | 'tokensOut' | 'costUsd' | 'recordedAt'
-  >[] =
+  let rows: ChatTurnBudgetProjection[] =
     typeof turns.findManyFields === 'function'
       ? await turns.findManyFields(queryArg, BUDGET_TURN_FIELDS, findOptions)
       : await turns.findMany(queryArg, findOptions);
@@ -202,9 +184,7 @@ export async function loadRecentUserSessions(
     { userId },
     { orderBy: 'lastTurnAt', orderDir: 'desc', limit },
   );
-  return [...rows]
-    .sort((a, b) => new Date(b.lastTurnAt).getTime() - new Date(a.lastTurnAt).getTime())
-    .slice(0, limit);
+  return rows.slice(0, limit);
 }
 
 function mergeBehavioralStates(sessions: ChatSessionRow[]): Record<string, unknown> {

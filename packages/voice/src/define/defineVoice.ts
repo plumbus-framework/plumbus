@@ -1,6 +1,6 @@
+import { ErrorCode, PlumbusError } from '@plumbus/core/errors';
 import { z } from '@plumbus/core/zod';
 import { deepFreeze } from '../internal/deep-freeze.js';
-import { throwDefineValidationError } from '../internal/validation-error.js';
 import type {
   DeliveryTone,
   ToneProfileId,
@@ -16,6 +16,14 @@ const deliveryToneSchema = z.object({
   energy: z.enum(['low', 'medium', 'high']).optional(),
   emotion: z.string().min(1).optional(),
 });
+
+function optionalHook(name: keyof VoiceConfig) {
+  return z
+    .custom((value) => typeof value === 'function', {
+      message: `${name} must be a function`,
+    })
+    .optional();
+}
 
 const voiceConfigSchema = z.object({
   name: z.string().min(1),
@@ -57,26 +65,10 @@ const voiceConfigSchema = z.object({
   ),
   instructions: z.array(z.string()).optional(),
   toneProfiles: z.record(deliveryToneSchema).optional(),
-  resolveSttContext: z
-    .custom((value: unknown) => value === undefined || typeof value === 'function', {
-      message: 'resolveSttContext must be a function',
-    })
-    .optional(),
-  resolveTone: z
-    .custom((value: unknown) => value === undefined || typeof value === 'function', {
-      message: 'resolveTone must be a function',
-    })
-    .optional(),
-  onHearingRepair: z
-    .custom((value: unknown) => value === undefined || typeof value === 'function', {
-      message: 'onHearingRepair must be a function',
-    })
-    .optional(),
-  preprocessForTts: z
-    .custom((value: unknown) => value === undefined || typeof value === 'function', {
-      message: 'preprocessForTts must be a function',
-    })
-    .optional(),
+  resolveSttContext: optionalHook('resolveSttContext'),
+  resolveTone: optionalHook('resolveTone'),
+  onHearingRepair: optionalHook('onHearingRepair'),
+  preprocessForTts: optionalHook('preprocessForTts'),
 });
 
 export function defineVoice(config: VoiceConfig): VoiceDefinition {
@@ -88,7 +80,9 @@ export function defineVoice(config: VoiceConfig): VoiceDefinition {
           `${issue.path.join('.')}: ${issue.message}`,
       )
       .join('; ');
-    throwDefineValidationError(`defineVoice: ${detail}`);
+    throw new PlumbusError(ErrorCode.Validation, `defineVoice: ${detail}`, {
+      reason: 'define_validation',
+    });
   }
 
   const toneProfiles = normalizeToneProfiles(config.toneProfiles);

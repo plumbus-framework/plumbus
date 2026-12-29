@@ -15,9 +15,6 @@ export function getCanonicalCapabilityName(ref: CanonicalCapabilityRef): string 
 /** True when `value` looks like a canonical capability name (contains a domain prefix). */
 export function isCanonicalCapabilityName(value: string): boolean {
   const trimmed = value.trim();
-  if (!trimmed.includes('.')) {
-    return false;
-  }
   const dot = trimmed.indexOf('.');
   return dot > 0 && dot < trimmed.length - 1;
 }

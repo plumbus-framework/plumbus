@@ -1,15 +1,16 @@
-import { mkdir, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  type BedrockPricingFileV1,
   createPricingStore,
   extractModelIdFromOfferAttrs,
   inferFamilyFromDisplayName,
   normalizeBedrockModelId,
   parseAwsOfferRates,
   parsePricingFile,
-} from '../pricing.js';
+} from '../index.js';
 
 describe('normalizeBedrockModelId', () => {
   it('strips geo prefix and version suffix', () => {
@@ -38,6 +39,18 @@ describe('extractModelIdFromOfferAttrs', () => {
         usagetype: 'USE1-google.gemma-3-4b-it-mantle-input-tokens-standard',
       }),
     ).toBe('google.gemma-3-4b-it');
+  });
+
+  it('strips underscore token suffixes and skips malformed ids', () => {
+    expect(
+      extractModelIdFromOfferAttrs({
+        modelId: 'acme.name with spaces',
+        model: 'acme.model-input_tokens_standard',
+      }),
+    ).toBe('acme.model');
+    expect(
+      extractModelIdFromOfferAttrs({ modelId: '  ', model: 'acme.model-output_tokens_standard' }),
+    ).toBe('acme.model');
   });
 
   it('accepts any structural provider.model id (no vendor allowlist)', () => {
@@ -115,10 +128,24 @@ describe('parsePricingFile', () => {
     expect(rates.get('anthropic.claude-haiku-4-5')?.inputPerMTok).toBe(1.1);
   });
 
+  it('indexes versioned rates by family and keeps unfamiliar kinds while stripping extra fields', () => {
+    const rate = { inputPerMTok: 0, outputPerMTok: 1, kind: 'future' };
+    const rates = parsePricingFile({
+      version: 1,
+      models: { 'us.acme.model:0': { ...rate, extra: 'ignored' } },
+    });
+    expect(rates.get('acme.model')).toEqual(rate);
+    expect(rates.get('us.acme.model:0')).toBe(rates.get('acme.model'));
+  });
+
   it('rejects bad version', () => {
     expect(() => parsePricingFile({ version: 2, models: {} })).toThrow(/version/);
   });
 });
+
+function price(USD: string, unit = '1M tokens') {
+  return { d1: { priceDimensions: { p1: { unit, pricePerUnit: { USD } } } } };
+}
 
 describe('parseAwsOfferRates', () => {
   it('maps FoundationModels Haiku via generative display inference', () => {
@@ -139,20 +166,8 @@ describe('parseAwsOfferRates', () => {
       },
       terms: {
         OnDemand: {
-          sku1: {
-            d1: {
-              priceDimensions: {
-                p1: { unit: '1M tokens', pricePerUnit: { USD: '1.1000000000' } },
-              },
-            },
-          },
-          sku2: {
-            d1: {
-              priceDimensions: {
-                p1: { unit: '1M tokens', pricePerUnit: { USD: '5.5000000000' } },
-              },
-            },
-          },
+          sku1: price('1.1000000000'),
+          sku2: price('5.5000000000'),
         },
       },
     };
@@ -187,20 +202,8 @@ describe('parseAwsOfferRates', () => {
       },
       terms: {
         OnDemand: {
-          sku1: {
-            d1: {
-              priceDimensions: {
-                p1: { unit: '1M tokens', pricePerUnit: { USD: '0.06' } },
-              },
-            },
-          },
-          sku2: {
-            d1: {
-              priceDimensions: {
-                p1: { unit: '1M tokens', pricePerUnit: { USD: '0.24' } },
-              },
-            },
-          },
+          sku1: price('0.06'),
+          sku2: price('0.24'),
         },
       },
     };
@@ -228,20 +231,8 @@ describe('parseAwsOfferRates', () => {
       },
       terms: {
         OnDemand: {
-          sku1: {
-            d1: {
-              priceDimensions: {
-                p1: { unit: '1M tokens', pricePerUnit: { USD: '3' } },
-              },
-            },
-          },
-          sku2: {
-            d1: {
-              priceDimensions: {
-                p1: { unit: '1M tokens', pricePerUnit: { USD: '15' } },
-              },
-            },
-          },
+          sku1: price('3'),
+          sku2: price('15'),
         },
       },
     };
@@ -265,13 +256,7 @@ describe('parseAwsOfferRates', () => {
       },
       terms: {
         OnDemand: {
-          sku1: {
-            d1: {
-              priceDimensions: {
-                p1: { unit: '1M tokens', pricePerUnit: { USD: '1.0000000000' } },
-              },
-            },
-          },
+          sku1: price('1.0000000000'),
         },
       },
     };
@@ -295,13 +280,7 @@ describe('parseAwsOfferRates', () => {
       },
       terms: {
         OnDemand: {
-          sku1: {
-            d1: {
-              priceDimensions: {
-                p1: { unit: '1K tokens', pricePerUnit: { USD: '0.0000200000' } },
-              },
-            },
-          },
+          sku1: price('0.0000200000', '1K tokens'),
         },
       },
     };
@@ -331,13 +310,9 @@ describe('parseAwsOfferRates', () => {
       },
       terms: {
         OnDemand: {
-          sku1: {
-            d1: { priceDimensions: { p1: { unit: '1M tokens', pricePerUnit: { USD: '3' } } } },
-          },
-          sku2: {
-            // Provisioned-throughput style unit — must not become a token rate.
-            d1: { priceDimensions: { p1: { unit: '1M TPM Hour', pricePerUnit: { USD: '0.18' } } } },
-          },
+          sku1: price('3'),
+          // Provisioned-throughput style unit — must not become a token rate.
+          sku2: price('0.18', '1M TPM Hour'),
         },
       },
     };
@@ -358,12 +333,8 @@ describe('parseAwsOfferRates', () => {
       },
       terms: {
         OnDemand: {
-          [first]: {
-            d1: { priceDimensions: { p1: { unit: '1M tokens', pricePerUnit: { USD: '9' } } } },
-          },
-          [second]: {
-            d1: { priceDimensions: { p1: { unit: '1M tokens', pricePerUnit: { USD: '3' } } } },
-          },
+          [first]: price('9'),
+          [second]: price('3'),
         },
       },
     });
@@ -380,9 +351,6 @@ describe('parseAwsOfferRates', () => {
     // usagetype shapes taken from the real FoundationModels index.
     const row = (usagetype: string) => ({
       attributes: { servicename: 'Claude Haiku 4.5', usagetype },
-    });
-    const price = (usd: string) => ({
-      d1: { priceDimensions: { p1: { unit: '1M tokens', pricePerUnit: { USD: usd } } } },
     });
     const offer = {
       products: {
@@ -432,13 +400,7 @@ describe('parseAwsOfferRates', () => {
       },
       terms: {
         OnDemand: {
-          sku1: {
-            d1: {
-              priceDimensions: {
-                p1: { unit: '1M tokens', pricePerUnit: { USD: '9' } },
-              },
-            },
-          },
+          sku1: price('9'),
         },
       },
     };
@@ -455,28 +417,24 @@ describe('createPricingStore', () => {
     }
   });
 
-  it('loads pricingFilePath and skips fetch', async () => {
-    const dir = join(tmpdir(), `plumbus-bedrock-pricing-${Date.now()}`);
+  async function warmFileStore(models: BedrockPricingFileV1['models'], fetchImpl?: typeof fetch) {
+    const dir = await mkdtemp(join(tmpdir(), 'plumbus-bedrock-pricing-'));
     dirs.push(dir);
-    await mkdir(dir, { recursive: true });
-    const file = join(dir, 'pricing.json');
-    await writeFile(
-      file,
-      JSON.stringify({
-        version: 1,
-        models: {
-          'anthropic.claude-haiku-4-5': { inputPerMTok: 1.1, outputPerMTok: 5.5, kind: 'text' },
-        },
-      }),
-    );
-
-    const fetchImpl = vi.fn();
-    const store = createPricingStore({
-      region: 'us-east-1',
-      pricingFilePath: file,
-      fetchImpl: fetchImpl as unknown as typeof fetch,
-    });
+    const pricingFilePath = join(dir, 'pricing.json');
+    await writeFile(pricingFilePath, JSON.stringify({ version: 1, models }));
+    const store = createPricingStore({ region: 'us-east-1', pricingFilePath, fetchImpl });
     await store.warm();
+    return store;
+  }
+
+  it('loads pricingFilePath and skips fetch', async () => {
+    const fetchImpl = vi.fn<typeof fetch>();
+    const store = await warmFileStore(
+      {
+        'anthropic.claude-haiku-4-5': { inputPerMTok: 1.1, outputPerMTok: 5.5, kind: 'text' },
+      },
+      fetchImpl,
+    );
     expect(fetchImpl).not.toHaveBeenCalled();
     expect(
       store.calculateCost('us.anthropic.claude-haiku-4-5-20251001-v1:0', {
@@ -487,22 +445,10 @@ describe('createPricingStore', () => {
   });
 
   it('applies cache read/write multipliers and keeps sub-cent embed precision', async () => {
-    const dir = join(tmpdir(), `plumbus-bedrock-pricing-cache-${Date.now()}`);
-    dirs.push(dir);
-    await mkdir(dir, { recursive: true });
-    const file = join(dir, 'pricing.json');
-    await writeFile(
-      file,
-      JSON.stringify({
-        version: 1,
-        models: {
-          'anthropic.claude-haiku-4-5': { inputPerMTok: 1.0, outputPerMTok: 1.0, kind: 'text' },
-          'amazon.titan-embed-text-v2': { inputPerMTok: 0.02, outputPerMTok: 0, kind: 'embedding' },
-        },
-      }),
-    );
-    const store = createPricingStore({ region: 'us-east-1', pricingFilePath: file });
-    await store.warm();
+    const store = await warmFileStore({
+      'anthropic.claude-haiku-4-5': { inputPerMTok: 1.0, outputPerMTok: 1.0, kind: 'text' },
+      'amazon.titan-embed-text-v2': { inputPerMTok: 0.02, outputPerMTok: 0, kind: 'embedding' },
+    });
 
     // Bedrock reports cache tokens OUTSIDE inputTokens, so they bill additively:
     // 1M standard + 400k cached (0.1×) + 100k write (1.25×) = 1M + 40k + 125k = 1.165M @ $1/MTok
@@ -525,30 +471,18 @@ describe('createPricingStore', () => {
   });
 
   it('prefers published cache rates over multipliers, and global rates for global. ids', async () => {
-    const dir = join(tmpdir(), `plumbus-bedrock-pricing-tiers-${Date.now()}`);
-    dirs.push(dir);
-    await mkdir(dir, { recursive: true });
-    const file = join(dir, 'pricing.json');
-    await writeFile(
-      file,
-      JSON.stringify({
-        version: 1,
-        models: {
-          'anthropic.claude-haiku-4-5': {
-            inputPerMTok: 1,
-            outputPerMTok: 1,
-            kind: 'text',
-            cacheReadPerMTok: 0.5, // deliberately unlike the 0.1x multiplier
-            cacheWritePerMTok: 2, // deliberately unlike the 1.25x multiplier
-            globalInputPerMTok: 0.5,
-            globalOutputPerMTok: 0.5,
-          },
-          'amazon.nova-lite': { inputPerMTok: 1, outputPerMTok: 1, kind: 'text' },
-        },
-      }),
-    );
-    const store = createPricingStore({ region: 'us-east-1', pricingFilePath: file });
-    await store.warm();
+    const store = await warmFileStore({
+      'anthropic.claude-haiku-4-5': {
+        inputPerMTok: 1,
+        outputPerMTok: 1,
+        kind: 'text',
+        cacheReadPerMTok: 0.5, // deliberately unlike the 0.1x multiplier
+        cacheWritePerMTok: 2, // deliberately unlike the 1.25x multiplier
+        globalInputPerMTok: 0.5,
+        globalOutputPerMTok: 0.5,
+      },
+      'amazon.nova-lite': { inputPerMTok: 1, outputPerMTok: 1, kind: 'text' },
+    });
 
     // 1M input + 1M cached @0.5 + 1M write @2 = 1 + 0.5 + 2 = 3.5
     expect(
@@ -587,21 +521,9 @@ describe('createPricingStore', () => {
   });
 
   it('returns undefined (not 0) when no rate is known for the model', async () => {
-    const dir = join(tmpdir(), `plumbus-bedrock-pricing-unknown-${Date.now()}`);
-    dirs.push(dir);
-    await mkdir(dir, { recursive: true });
-    const file = join(dir, 'pricing.json');
-    await writeFile(
-      file,
-      JSON.stringify({
-        version: 1,
-        models: {
-          'anthropic.claude-haiku-4-5': { inputPerMTok: 1.1, outputPerMTok: 5.5, kind: 'text' },
-        },
-      }),
-    );
-    const store = createPricingStore({ region: 'us-east-1', pricingFilePath: file });
-    await store.warm();
+    const store = await warmFileStore({
+      'anthropic.claude-haiku-4-5': { inputPerMTok: 1.1, outputPerMTok: 5.5, kind: 'text' },
+    });
 
     // $0 would be recorded by core as real-but-free spend; unknown must stay unknown.
     expect(
@@ -613,23 +535,11 @@ describe('createPricingStore', () => {
   });
 
   it('resolves versioned model ids against version-less family keys', async () => {
-    const dir = join(tmpdir(), `plumbus-bedrock-pricing-family-${Date.now()}`);
-    dirs.push(dir);
-    await mkdir(dir, { recursive: true });
-    const file = join(dir, 'pricing.json');
-    await writeFile(
-      file,
-      JSON.stringify({
-        version: 1,
-        models: {
-          // Display-name inference produces this version-less shape.
-          'amazon.nova-lite': { inputPerMTok: 0.06, outputPerMTok: 0.24, kind: 'text' },
-          'amazon.titan-embed-text-v2': { inputPerMTok: 0.02, outputPerMTok: 0, kind: 'embedding' },
-        },
-      }),
-    );
-    const store = createPricingStore({ region: 'us-east-1', pricingFilePath: file });
-    await store.warm();
+    const store = await warmFileStore({
+      // Display-name inference produces this version-less shape.
+      'amazon.nova-lite': { inputPerMTok: 0.06, outputPerMTok: 0.24, kind: 'text' },
+      'amazon.titan-embed-text-v2': { inputPerMTok: 0.02, outputPerMTok: 0, kind: 'embedding' },
+    });
 
     // `amazon.nova-lite-v1:0` normalizes to `amazon.nova-lite-v1` — must still hit.
     expect(store.getRate('amazon.nova-lite-v1:0')?.inputPerMTok).toBe(0.06);
@@ -673,9 +583,7 @@ describe('createPricingStore', () => {
       },
       terms: {
         OnDemand: {
-          sku1: {
-            d1: { priceDimensions: { p1: { unit: '1M tokens', pricePerUnit: { USD: '1.1' } } } },
-          },
+          sku1: price('1.1'),
         },
       },
     };

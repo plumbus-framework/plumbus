@@ -1,9 +1,9 @@
+import { makeConfig } from '../../testing/__tests__/development-config.js';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import type { EventQueue } from '../../events/queue.js';
 import type { StepExecutorDeps } from '../../flows/step-executor.js';
 import type { AuditService } from '../../types/audit.js';
-import type { PlumbusConfig } from '../../types/config.js';
 import type { LoggerService } from '../../types/context.js';
 
 // ── Mocks ──
@@ -63,13 +63,7 @@ vi.mock('../../runtime/register-consumers.js', () => ({
   registerCapabilityConsumers: vi.fn(),
 }));
 
-vi.mock('../../events/idempotency.js', () => ({
-  createIdempotencyService: vi.fn(() => ({
-    check: vi.fn(async () => false),
-    record: vi.fn(async () => {}),
-  })),
-}));
-
+import { createExecutionContext } from '../../execution/context-factory.js';
 import { EntityRegistry } from '../../data/registry.js';
 import { ConsumerRegistry } from '../../events/consumer-registry.js';
 import { EventRegistry } from '../../events/registry.js';
@@ -85,21 +79,6 @@ import type { WorkerPoolConfig } from '../bootstrap.js';
 import { assertFlowLeaseColumns, createWorkerPool } from '../bootstrap.js';
 
 // ── Helpers ──
-
-function makeConfig(): PlumbusConfig {
-  return {
-    environment: 'development',
-    database: {
-      host: 'localhost',
-      port: 5432,
-      database: 'plumbus_dev',
-      user: 'postgres',
-      password: 'postgres',
-    },
-    queue: { host: 'localhost', port: 6379, prefix: 'plumbus:dev' },
-    auth: { provider: 'jwt', secret: 'test-secret-placeholder-32chars-min' },
-  };
-}
 
 function makeQueue(): EventQueue {
   return {
@@ -397,6 +376,42 @@ describe('Worker Bootstrap', () => {
     }
   });
 
+  const stepAuth = {
+    userId: 'u1',
+    tenantId: 't1',
+    roles: ['member'],
+    scopes: [],
+    provider: 'test',
+  };
+
+  it.each([
+    true,
+    false,
+  ])('starts nested flows on the pool engine with step auth (full wiring %s)', async (full) => {
+    const result = { id: 'exec-real-1', flowName: 'nested', status: 'created' };
+    mockFlowEngine.start.mockResolvedValueOnce(result);
+    const pool = createWorkerPool(
+      makePoolConfig(
+        full ? { entities: new EntityRegistry(), eventRegistry: new EventRegistry() } : {},
+      ),
+    );
+    const ctx = vi
+      .mocked(createFlowEngine)
+      .mock.calls[0]?.[0].createContext?.(stepAuth, { correlationId: 'c1', flowId: 'parent' });
+    expect(await ctx?.flows.start('nested', { foo: 'bar' })).toEqual(result);
+    expect(pool.flowEngine.start).toHaveBeenCalledExactlyOnceWith(
+      'nested',
+      { foo: 'bar' },
+      stepAuth,
+      undefined,
+    );
+  });
+
+  it('returns an empty execution when no flow service is installed', async () => {
+    const ctx = createExecutionContext({ auth: stepAuth, data: {} as never });
+    expect(await ctx.flows.start('anything', {})).toMatchObject({ id: '', status: 'not_started' });
+  });
+
   describe('lease-column preflight', () => {
     it('rethrows a friendly error when flow_executions is missing lease columns', async () => {
       const undefinedColumnError = Object.assign(
@@ -533,20 +548,8 @@ describe('Worker Bootstrap', () => {
         return { status: 'completed' };
       });
 
-      const db = {
-        execute: vi.fn(async () => undefined),
-        select: vi.fn(() => ({
-          from: vi.fn(() => ({
-            where: vi.fn(() => ({
-              limit: vi.fn(async () => []),
-            })),
-          })),
-        })),
-      };
-
       const pool = createWorkerPool(
         makePoolConfig({
-          db: db as any,
           enableFlowRunner: true,
           flowPollIntervalMs: 10,
           flowStopTimeoutMs: 500,
@@ -569,19 +572,6 @@ describe('Worker Bootstrap', () => {
       await stopPromise;
       expect(stopped).toBe(true);
     });
-
-    function flowDb() {
-      return {
-        execute: vi.fn(async () => undefined),
-        select: vi.fn(() => ({
-          from: vi.fn(() => ({
-            where: vi.fn(() => ({
-              limit: vi.fn(async () => []),
-            })),
-          })),
-        })),
-      };
-    }
 
     function makeLogger(): LoggerService & { warn: ReturnType<typeof vi.fn> } {
       return { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } as any;
@@ -608,7 +598,6 @@ describe('Worker Bootstrap', () => {
       const queue = makeQueue();
       const pool = createWorkerPool(
         makePoolConfig({
-          db: flowDb() as any,
           queue,
           logger,
           enableFlowRunner: true,
@@ -668,7 +657,6 @@ describe('Worker Bootstrap', () => {
       const logger = makeLogger();
       const pool = createWorkerPool(
         makePoolConfig({
-          db: flowDb() as any,
           logger,
           enableFlowRunner: true,
           flowPollIntervalMs: 10,
@@ -707,7 +695,6 @@ describe('Worker Bootstrap', () => {
       const logger = makeLogger();
       const pool = createWorkerPool(
         makePoolConfig({
-          db: flowDb() as any,
           logger,
           enableFlowRunner: true,
           flowPollIntervalMs: 10,
@@ -824,7 +811,6 @@ describe('Worker Bootstrap', () => {
       });
       const pool = createWorkerPool(
         makePoolConfig({
-          db: flowDb() as any,
           enableFlowRunner: true,
           flowPollIntervalMs: 10,
           flowStopTimeoutMs: 2_000,
@@ -884,7 +870,6 @@ describe('Worker Bootstrap', () => {
       });
       const pool = createWorkerPool(
         makePoolConfig({
-          db: flowDb() as any,
           enableFlowRunner: true,
           flowPollIntervalMs: 10,
           flowStopTimeoutMs: 2_000,

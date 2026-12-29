@@ -1,5 +1,4 @@
 export const SESSION_TTL_MAX_MS = 31_536_000_000;
-export const TX_TTL_DEFAULT_MS = 600_000;
 export const TX_TTL_MAX_MS = 21_600_000;
 export const TX_PER_BROWSER_DEFAULT = 5;
 export const TX_PER_BROWSER_MAX = 20;

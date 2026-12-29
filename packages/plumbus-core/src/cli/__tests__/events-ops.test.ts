@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadAppConfig, loadConfig } from '../../config/index.js';
 import { resolveDatabaseConnection } from '../../data/connection.js';
 import { resolveRuntimeQueues } from '../../runtime/queue-factory.js';
-import { registerEventsOpsCommands } from '../commands/events-ops.js';
+import { getEventsStatus, registerEventsOpsCommands } from '../commands/events-ops.js';
 
 vi.mock('../../config/app-config.js', () => ({ loadAppConfig: vi.fn() }));
 vi.mock('../../data/connection.js', () => ({
@@ -30,11 +30,12 @@ async function setup(durable: boolean) {
     select: vi.fn().mockReturnThis(),
     from: vi.fn().mockReturnThis(),
     where: vi.fn().mockReturnThis(),
+    orderBy: vi.fn().mockReturnThis(),
     limit: vi.fn().mockResolvedValue([row]),
     delete: vi.fn().mockReturnThis(),
   };
   vi.mocked(resolveDatabaseConnection).mockResolvedValue({ db: db as never });
-  return { publish, close, db };
+  return { publish, close, db, config };
 }
 
 beforeEach(() => {
@@ -44,6 +45,16 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.restoreAllMocks();
+});
+
+it('uses the same app configuration for event status and queue depths', async () => {
+  const { config } = await setup(false);
+  vi.mocked(loadAppConfig).mockClear();
+  const status = await getEventsStatus();
+  expect(loadAppConfig).toHaveBeenCalledOnce();
+  expect(resolveDatabaseConnection).toHaveBeenCalledWith(config.database, {});
+  expect(resolveRuntimeQueues).toHaveBeenLastCalledWith(config, { preferInMemory: true });
+  expect(status.queueBackend).toBe('memory');
 });
 
 describe.each([
@@ -71,7 +82,14 @@ describe.each([
     await run(...args);
     expect(process.exit).not.toHaveBeenCalled();
     expect(db.delete).toHaveBeenCalledTimes(args.includes('--consumer') ? 1 : 0);
-    expect(publish).toHaveBeenCalledWith(expect.objectContaining({ id }));
+    expect(publish).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id,
+        actor: args[0] === 'replay' ? 'outbox-replay' : 'ops-retry',
+        eventType: 'sample',
+        payload: {},
+      }),
+    );
     expect(close).toHaveBeenCalledOnce();
   });
 });

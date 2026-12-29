@@ -101,8 +101,7 @@ async function scanDir(
   if (!fs.existsSync(dir)) return [];
 
   const files = fs
-    .readdirSync(dir, { recursive: true })
-    .map((f) => String(f))
+    .readdirSync(dir, { recursive: true, encoding: 'utf8' })
     .filter(
       (f) =>
         (f.endsWith('.ts') || f.endsWith('.js')) &&
@@ -268,6 +267,32 @@ async function scanSchemaDir(
   return schemas;
 }
 
+// Resolve tsx from the framework even when the consumer does not install it.
+export async function registerTsx(): Promise<(() => void) | undefined> {
+  try {
+    const require = createRequire(import.meta.url);
+    const tsx = await import(pathToFileURL(require.resolve('tsx/esm/api')).href);
+    return tsx.register();
+  } catch {
+    return undefined; // JavaScript modules can still load.
+  }
+}
+
+export function discoverScripts(dir: string): string[] {
+  if (!fs.existsSync(dir)) return [];
+  return fs
+    .readdirSync(dir)
+    .filter(
+      (f) =>
+        (f.endsWith('.ts') || f.endsWith('.js')) &&
+        !f.endsWith('.d.ts') &&
+        !f.endsWith('.test.ts') &&
+        !f.endsWith('.test.js'),
+    )
+    .sort()
+    .map((f) => path.join(dir, f));
+}
+
 /**
  * Discover all Plumbus resources from the app/ directory.
  * Scans each subdirectory (capabilities, entities, flows, events, prompts)
@@ -287,19 +312,7 @@ export async function discoverResources(
   const scan = (dir: StrictDiscoveryDirectory, kind: string) =>
     scanDir(path.join(appDir, dir), kind, strict.has(dir), onLoadError);
 
-  // Register tsx to allow importing TypeScript files from consumer projects.
-  // Use createRequire to resolve tsx from the framework's own node_modules,
-  // since it may not be installed in the consumer project.
-  let unregister: (() => void) | undefined;
-  try {
-    const require = createRequire(import.meta.url);
-    const tsxPath = require.resolve('tsx/esm/api');
-    const tsx = await import(pathToFileURL(tsxPath).href);
-    unregister = tsx.register();
-  } catch {
-    // tsx not available; only .js files will be importable
-  }
-
+  const unregister = await registerTsx();
   try {
     const [
       capExports,
@@ -346,12 +359,4 @@ export async function discoverResources(
   } finally {
     unregister?.();
   }
-}
-
-/**
- * Synchronous check: does the app/ directory exist?
- * Useful for quick validation before attempting discovery.
- */
-export function hasAppDirectory(appRoot: string = process.cwd()): boolean {
-  return fs.existsSync(path.join(appRoot, 'app'));
 }

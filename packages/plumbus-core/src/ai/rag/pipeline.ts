@@ -2,7 +2,7 @@
 // Ingestion, embedding, storage, and retrieval
 
 import type { AIDocument } from '../../types/context.js';
-import type { AIProviderAdapter } from '../provider.js';
+import type { AIProviderAdapter, EmbeddingResponse } from '../provider.js';
 import { chunkDocument, type ChunkConfig, type DocumentChunk } from './chunking.js';
 
 // ── Ingestion Input ──
@@ -113,13 +113,22 @@ export function createRAGPipeline(config: RAGPipelineConfig): RAGPipeline {
   const { provider, vectorStore } = config;
   const batchSize = config.embeddingBatchSize ?? 100;
 
+  function reportCost(operation: 'ingest' | 'retrieve', response: EmbeddingResponse) {
+    return config.onEmbeddingCost?.({
+      operation,
+      model: response.model,
+      totalTokens: response.usage.totalTokens,
+      cost: response.cost ?? 0,
+      costAvailable: response.cost != null,
+    });
+  }
+
   return {
     supportsProviderGuard: true,
     async ingest(input: IngestDocumentInput) {
-      // 1. Chunk the document
       const chunks: DocumentChunk[] = chunkDocument(input.content, config.chunkConfig);
 
-      // 2. Generate embeddings in bounded batches. By default, accumulate and
+      // Generate embeddings in bounded batches. By default, accumulate and
       // insert once after all embedding batches succeed so a mid-document failure
       // leaves no partial chunks; opt into `insertPerBatch: true` for streaming inserts.
       const insertPerBatch = config.insertPerBatch === true;
@@ -133,15 +142,7 @@ export function createRAGPipeline(config: RAGPipelineConfig): RAGPipeline {
           signal: input.signal,
         });
 
-        if (config.onEmbeddingCost) {
-          await config.onEmbeddingCost({
-            operation: 'ingest',
-            model: embeddingResponse.model,
-            totalTokens: embeddingResponse.usage.totalTokens,
-            cost: embeddingResponse.cost ?? 0,
-            costAvailable: embeddingResponse.cost != null,
-          });
-        }
+        await reportCost('ingest', embeddingResponse);
 
         const batchChunks: StoredChunk[] = [];
         for (let j = 0; j < batch.length; j++) {
@@ -183,7 +184,6 @@ export function createRAGPipeline(config: RAGPipelineConfig): RAGPipeline {
       const limit = query.limit ?? 5;
       const minScore = query.minScore ?? 0.0;
 
-      // 1. Embed the query
       const embedder = query.guardProvider?.(provider) ?? provider;
       const embeddingResponse = await embedder.embed({
         texts: [query.query],
@@ -191,20 +191,11 @@ export function createRAGPipeline(config: RAGPipelineConfig): RAGPipeline {
         signal: query.signal,
       });
 
-      if (config.onEmbeddingCost) {
-        await config.onEmbeddingCost({
-          operation: 'retrieve',
-          model: embeddingResponse.model,
-          totalTokens: embeddingResponse.usage.totalTokens,
-          cost: embeddingResponse.cost ?? 0,
-          costAvailable: embeddingResponse.cost != null,
-        });
-      }
+      await reportCost('retrieve', embeddingResponse);
 
       const queryEmbedding = embeddingResponse.embeddings[0];
       if (!queryEmbedding) return [];
 
-      // 2. Search vector store
       const results = await vectorStore.search(queryEmbedding, {
         tenantId: query.tenantId,
         maxClassification: query.maxClassification,
@@ -212,7 +203,6 @@ export function createRAGPipeline(config: RAGPipelineConfig): RAGPipeline {
         minScore,
       });
 
-      // 3. Corpus + metadata filter
       const filtered = results.filter((r) => {
         // Defense in depth for custom stores that omit the search predicate.
         if ((r.tenantId ?? undefined) !== (query.tenantId ?? undefined)) return false;
@@ -228,7 +218,7 @@ export function createRAGPipeline(config: RAGPipelineConfig): RAGPipeline {
         return true;
       });
 
-      // 4. Deduplicate by documentId+chunkIndex
+      // Deduplicate by documentId+chunkIndex
       const seen = new Set<string>();
       const deduplicated = filtered.filter((r) => {
         const key = `${r.documentId}:${r.chunkIndex}`;
@@ -237,7 +227,6 @@ export function createRAGPipeline(config: RAGPipelineConfig): RAGPipeline {
         return true;
       });
 
-      // 4. Map to AIDocument
       return deduplicated.map((r) => ({
         content: r.content,
         source: r.source ?? r.documentId,
@@ -300,12 +289,8 @@ export function createInMemoryVectorStore(): VectorStore {
     },
 
     async deleteByDocumentId(documentId: string) {
-      const idxs: number[] = [];
       for (let i = chunks.length - 1; i >= 0; i--) {
-        if (chunks[i]?.documentId === documentId) idxs.push(i);
-      }
-      for (const idx of idxs) {
-        chunks.splice(idx, 1);
+        if (chunks[i]?.documentId === documentId) chunks.splice(i, 1);
       }
     },
   };

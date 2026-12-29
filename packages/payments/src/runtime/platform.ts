@@ -15,11 +15,7 @@ import type { ExecutionContext } from '@plumbus/core';
 import { ErrorCode, PlumbusError } from '@plumbus/core';
 import { PaymentEventName } from '../events/index.js';
 import type { CaptureMode, CheckoutOptions, CheckoutUi, CustomAmount } from '../types/provider.js';
-import type {
-  PaymentChargeRow,
-  PaymentMerchantAccountRow,
-  PaymentTransferRow,
-} from '../types/records.js';
+import type { PaymentChargeRow, PaymentTransferRow } from '../types/records.js';
 import {
   type ChargeParty,
   type ChargeRequest,
@@ -50,6 +46,8 @@ import {
   type PaymentsRuntime,
   PLATFORM_ROUTING,
   refundView,
+  requireTenant,
+  transferPayload,
   transferView,
 } from './runtime.js';
 
@@ -87,16 +85,6 @@ export interface TransferInput {
   requestId?: string;
 }
 
-function tenantOf(ctx: ExecutionContext): string {
-  const tenantId = ctx.auth.tenantId;
-  if (!tenantId) {
-    throw ctx.errors.forbidden('Payments need a tenant context (auth.tenantId)', {
-      reason: 'payments_tenant_required',
-    });
-  }
-  return tenantId;
-}
-
 const platformOwner = (tenantId: string) => ({
   tenantId,
   ownerType: 'platform',
@@ -120,7 +108,7 @@ export function createPlatformHelpers(runtime: PaymentsRuntime) {
 
   /** Charge a client on the platform account. The platform keeps it or transfers it later. */
   async function createCharge(ctx: ExecutionContext, input: PlatformChargeInput) {
-    const tenantId = tenantOf(ctx);
+    const tenantId = requireTenant(ctx);
     const given = [input.amount, input.items, input.customAmount].filter((v) => v !== undefined);
     if (given.length !== 1) {
       throw ctx.errors.validation('Give exactly one of amount, items, or customAmount', {
@@ -207,7 +195,7 @@ export function createPlatformHelpers(runtime: PaymentsRuntime) {
       requestId?: string;
     },
   ) {
-    const tenantId = tenantOf(ctx);
+    const tenantId = requireTenant(ctx);
     const charge = await requirePlatformCharge(ctx, input.chargeId);
     return refundCharge(ctx, runtime, {
       charge,
@@ -240,7 +228,7 @@ export function createPlatformHelpers(runtime: PaymentsRuntime) {
 
   /** Send money from the platform balance to a seller. */
   async function transferToSeller(ctx: ExecutionContext, input: TransferInput) {
-    const tenantId = tenantOf(ctx);
+    const tenantId = requireTenant(ctx);
     if (!config.transfers.enabled || !provider.createTransfer) {
       throw new PlumbusError(ErrorCode.Validation, 'Set transfers.enabled to transfer to sellers', {
         reason: 'payments_transfers_disabled',
@@ -417,7 +405,7 @@ export function createPlatformHelpers(runtime: PaymentsRuntime) {
     const result = await provider.reverseTransfer({
       transferId: transfer.providerTransferId,
       ...(input.amount !== undefined ? { amount: input.amount } : {}),
-      metadata: ownerMetadata(runtime, platformOwner(transfer.tenantId ?? tenantOf(ctx)), {
+      metadata: ownerMetadata(runtime, platformOwner(transfer.tenantId ?? requireTenant(ctx)), {
         plumbus_transfer_id: transfer.id,
       }),
       idempotencyKey: `plumbus-transfer-reversal:${transfer.id}:${transfer.amountReversed ?? 0}:${input.amount ?? remaining}`,
@@ -451,20 +439,6 @@ export function createPlatformHelpers(runtime: PaymentsRuntime) {
       });
       return { charge: chargeView(charge, viewContext), refunds: list.map(refundView) };
     },
-  };
-}
-
-function transferPayload(row: PaymentTransferRow, merchant: PaymentMerchantAccountRow) {
-  return {
-    merchantAccountId: merchant.id,
-    ownerType: merchant.ownerType,
-    ownerId: merchant.ownerId,
-    transferId: row.id,
-    chargeId: row.chargeId ?? null,
-    amount: row.amount,
-    amountReversed: row.amountReversed ?? 0,
-    currency: row.currency,
-    transferGroup: row.transferGroup ?? null,
   };
 }
 

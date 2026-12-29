@@ -25,9 +25,6 @@ describe('createEventWorker job dead-letter', () => {
           where: vi.fn().mockResolvedValue({ rowCount: 1 }),
         }),
       }),
-      select: vi.fn(),
-      delete: vi.fn(),
-      execute: vi.fn(),
     } as never;
 
     const idempotency = {
@@ -40,9 +37,6 @@ describe('createEventWorker job dead-letter', () => {
       queue: createInMemoryQueue(),
       consumers,
       idempotency: idempotency as never,
-      defaultMaxRetries: 1,
-      retryBackoffBaseMs: 1,
-      retryBackoffMaxMs: 1,
     });
 
     await worker.deliver({

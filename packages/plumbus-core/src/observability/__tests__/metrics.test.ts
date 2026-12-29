@@ -1,3 +1,4 @@
+import { createConsoleLogger } from '../console-logger.js';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createChildSpan,
@@ -14,14 +15,25 @@ import {
 // ── Tests ──
 
 describe('Observability', () => {
-  describe('MetricsRegistry', () => {
-    it('creates a registry with counter, histogram, and serialize', () => {
-      const registry = createMetricsRegistry();
-      expect(registry).toHaveProperty('counter');
-      expect(registry).toHaveProperty('histogram');
-      expect(registry).toHaveProperty('serialize');
-    });
+  it.each([
+    'debug',
+    'info',
+    'warn',
+    'error',
+  ] as const)('logs %s with a prefix and optional metadata', (level) => {
+    const spy = vi.spyOn(console, level).mockImplementation(() => {});
+    try {
+      const logger = createConsoleLogger('[plumbus:test]');
+      logger[level]('started');
+      logger[level]('finished', { count: 2 });
+      expect(spy).toHaveBeenNthCalledWith(1, '[plumbus:test] started', '');
+      expect(spy).toHaveBeenNthCalledWith(2, '[plumbus:test] finished', '{"count":2}');
+    } finally {
+      spy.mockRestore();
+    }
+  });
 
+  describe('MetricsRegistry', () => {
     describe('counter', () => {
       it('starts at 0', () => {
         const registry = createMetricsRegistry();
@@ -200,12 +212,6 @@ describe('Observability', () => {
       expect(output).toContain('plumbus_queue_depth{queue="events"} 7');
     });
 
-    it('exposes registry for serialization', () => {
-      const metrics = createPlumbusMetrics();
-      expect(metrics.registry).toBeDefined();
-      expect(typeof metrics.registry.serialize).toBe('function');
-    });
-
     it('uses a shared registry so metrics appear in serialize()', () => {
       const metrics = createPlumbusMetrics();
       metrics.requestTotal.inc();
@@ -333,21 +339,11 @@ describe('Observability', () => {
       expect(generateSpanId()).toMatch(/^span-/);
     });
 
-    it('createChildSpan preserves parent traceId', () => {
+    it('links a new child span to its parent in the same trace', () => {
       const parent = createTraceContext();
       const child = createChildSpan(parent);
       expect(child.traceId).toBe(parent.traceId);
-    });
-
-    it('createChildSpan sets parentSpanId to parent spanId', () => {
-      const parent = createTraceContext();
-      const child = createChildSpan(parent);
       expect(child.parentSpanId).toBe(parent.spanId);
-    });
-
-    it('createChildSpan generates a new spanId', () => {
-      const parent = createTraceContext();
-      const child = createChildSpan(parent);
       expect(child.spanId).not.toBe(parent.spanId);
     });
 

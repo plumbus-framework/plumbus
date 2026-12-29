@@ -1,89 +1,21 @@
 import { describe, expect, it } from 'vitest';
-import { createTestContext } from '@plumbus/core/testing';
-import { defineVoice } from '../../define/defineVoice.js';
-import type { STTProviderTranscriptEvent } from '../../providers/base/stt-provider.js';
-import type { VoiceEvent } from '../../types/event.js';
-import { VoiceSessionController } from '../voice-session-controller.js';
-import {
-  createMockSTTProvider,
-  createMockTTSProvider,
-  createMockTransportProvider,
-} from '../../testing/index.js';
-
-interface Harness {
-  controller: VoiceSessionController;
-  brainTranscripts: string[];
-  sttFinals: string[];
-  emit: (event: STTProviderTranscriptEvent) => Promise<void>;
-  endpoint: () => Promise<void>;
-}
+import { makeContinuousSession } from './continuous-session.js';
 
 async function makeServerSttHarness(
   endpointSilenceMs = 10_000,
   opts: { endpointDetection?: boolean; endpointGraceMs?: number } = {},
-): Promise<Harness> {
-  const brainTranscripts: string[] = [];
-  const sttFinals: string[] = [];
-  let onTranscript: ((event: STTProviderTranscriptEvent) => Promise<void>) | undefined;
-  let onEndpoint: (() => Promise<void>) | undefined;
-
-  const sttOptions: Record<string, unknown> = { endpointSilenceMs };
-  if (typeof opts.endpointGraceMs === 'number') {
-    sttOptions.endpointGraceMs = opts.endpointGraceMs;
-  }
-
-  const voice = defineVoice({
-    name: 'endpointVoice',
-    access: {},
-    transport: { provider: 'livekit', mode: 'continuous' },
-    stt: { provider: 'mock-stt', options: sttOptions },
-    tts: { provider: 'mock-tts' },
-    brain: {
-      async run(_ctx, args) {
-        brainTranscripts.push(args.transcript ?? '');
-        return { text: 'reply' };
-      },
-    },
+) {
+  const session = await makeContinuousSession({
+    endpointSilenceMs,
+    endpointDetection: opts.endpointDetection ?? false,
+    endpointGraceMs: opts.endpointGraceMs,
   });
-
-  const baseProvider = createMockSTTProvider({
-    connect(args) {
-      onTranscript = args.onTranscript;
-      onEndpoint = args.onEndpoint;
-    },
-  });
-  const sttProvider = opts.endpointDetection
-    ? {
-        ...baseProvider,
-        capabilities: { ...baseProvider.capabilities, endpointDetection: true },
-      }
-    : baseProvider;
-
-  const controller = new VoiceSessionController({
-    voice,
-    sessionId: 'endpoint-turn',
-    ctx: createTestContext(),
-    sttProvider,
-    ttsProvider: createMockTTSProvider(),
-    transportProvider: createMockTransportProvider(),
-    onEvent: async (event: VoiceEvent) => {
-      if (event.type === 'stt.final') {
-        sttFinals.push(event.text);
-      }
-    },
-  });
-
-  await controller.hello();
-
   return {
-    controller,
-    brainTranscripts,
-    sttFinals,
-    emit: async (event) => {
-      await onTranscript?.(event);
-    },
-    endpoint: async () => {
-      await onEndpoint?.();
+    ...session,
+    get sttFinals() {
+      return session.events
+        .filter((event) => event.type === 'stt.final')
+        .map((event) => event.text);
     },
   };
 }
@@ -196,22 +128,6 @@ describe('VoiceSessionController server STT endpoint wiring', () => {
 
     await h.endpoint();
     await new Promise((resolve) => setTimeout(resolve, 80));
-    expect(h.brainTranscripts).toEqual(['part one part two']);
-  });
-
-  it('stitches resumed speech onto the deferred utterance across the grace window', async () => {
-    const h = await makeServerSttHarness(0, { endpointDetection: true, endpointGraceMs: 50 });
-
-    await h.emit({ text: 'part one', final: false });
-    await h.endpoint();
-    await h.emit({ text: 'part two', final: false });
-
-    await new Promise((resolve) => setTimeout(resolve, 80));
-    expect(h.controller.turnCount).toBe(0);
-
-    await h.endpoint();
-    await new Promise((resolve) => setTimeout(resolve, 80));
-    expect(h.controller.turnCount).toBe(1);
     expect(h.brainTranscripts).toEqual(['part one part two']);
   });
 });

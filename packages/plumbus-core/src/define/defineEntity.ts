@@ -19,26 +19,10 @@ import {
   SearchWeight,
   type EntityDefinition,
   type EntityIndexDefinition,
-  type EntityRetention,
   type IndexWhereValue,
-  type SearchVectorDefinition,
 } from '../types/entity.js';
 import type { FieldDescriptor } from '../types/fields.js';
 import { throwDefineValidationError } from './validation-error.js';
-
-interface DefineEntityInput {
-  name: string;
-  description?: string;
-  domain?: string;
-  tags?: string[];
-  owner?: string;
-
-  fields: Record<string, FieldDescriptor>;
-  indexes?: Array<string[] | EntityIndexDefinition>;
-  searchVectors?: Record<string, SearchVectorDefinition>;
-  retention?: EntityRetention;
-  tenantScoped?: boolean;
-}
 
 const IndexMethodValues = Object.values(IndexMethod) as [IndexMethod, ...IndexMethod[]];
 const IndexOpClassValues = Object.values(IndexOpClass) as [IndexOpClass, ...IndexOpClass[]];
@@ -130,16 +114,13 @@ function isExtendedIndexEntry(rawEntry: string[] | EntityIndexDefinition): boole
 }
 
 function getOwnFieldDescriptor(
-  config: DefineEntityInput,
+  config: EntityDefinition,
   fieldName: string,
 ): FieldDescriptor | undefined {
   return Object.hasOwn(config.fields, fieldName) ? config.fields[fieldName] : undefined;
 }
 
-function getFieldType(
-  fieldName: string,
-  config: DefineEntityInput,
-): FieldDescriptor['type'] | null {
+function getFieldType(fieldName: string, config: EntityDefinition): FieldDescriptor['type'] | null {
   const explicit = getOwnFieldDescriptor(config, fieldName);
   if (explicit) return explicit.type;
   if (fieldName === 'tenantId' && config.tenantScoped) return 'string';
@@ -187,7 +168,7 @@ function validateWhereValueType(
   }
 }
 
-export function defineEntity(config: DefineEntityInput): EntityDefinition {
+export function defineEntity(config: EntityDefinition): EntityDefinition {
   if (!config.name) {
     throwDefineValidationError('Entity name is required', { field: 'name' });
   }

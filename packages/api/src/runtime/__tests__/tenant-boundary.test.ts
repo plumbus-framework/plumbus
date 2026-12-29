@@ -23,6 +23,21 @@ describe('collectExplicitTenantViolations', () => {
     expect(violations).toContain('orgId');
   });
 
+  it('reports configured and default keys once in path then input order', () => {
+    const tenantRouting = {
+      mode: 'auth-context' as const,
+      forbidExplicitTenantInput: true,
+      forbiddenParams: { path: ['org'], query: ['slug'], body: ['account'] },
+    };
+    expect(
+      collectExplicitTenantViolations(
+        { ...manifest, policy: { tenantRouting } },
+        { org: 'a', tenantId: 't' },
+        { account: 'b', tenantId: 't', slug: 's', other: 'allowed' },
+      ),
+    ).toEqual(['org', 'tenantId', 'account', 'slug']);
+  });
+
   it('allows when policy disabled', () => {
     const open: ApiManifest = {
       ...manifest,

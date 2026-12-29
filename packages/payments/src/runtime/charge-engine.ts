@@ -323,7 +323,7 @@ function checkoutInput(
   };
 }
 
-function unsupported(runtime: PaymentsRuntime, feature: string): PlumbusError {
+export function unsupported(runtime: PaymentsRuntime, feature: string): PlumbusError {
   return new PlumbusError(
     ErrorCode.Validation,
     `${runtime.provider.displayName} does not support ${feature}`,

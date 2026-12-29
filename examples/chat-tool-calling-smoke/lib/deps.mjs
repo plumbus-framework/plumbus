@@ -18,7 +18,10 @@ const coreDist = path.join(coreDir, 'dist/index.js');
 const coreZodDist = path.join(coreDir, 'dist/zod/index.js');
 const chatDist = path.join(chatDir, 'dist/index.js');
 
-for (const dist of [coreDist, coreZodDist, chatDist]) {
+// The chat testing barrel loads Vitest. Plain Node only needs the session adapter.
+const storeDist = path.join(chatDir, 'dist/session/in-memory-session-store.js');
+
+for (const dist of [coreDist, coreZodDist, chatDist, storeDist]) {
   if (!existsSync(dist)) {
     console.error(
       `[deps] Missing build output: ${dist}\n` +
@@ -45,6 +48,7 @@ export const {
   createExecutionContext,
 } = core;
 export const { z } = coreZod;
+export const { createInMemoryChatSessionStore } = await import(fileUrl(storeDist));
 export const {
   defineChat,
   runChatTurn,

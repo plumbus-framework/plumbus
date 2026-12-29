@@ -1,9 +1,14 @@
 import { createErrorService } from '@plumbus/core';
 import { isApiExposed, type CapabilityContract } from '@plumbus/core';
 import { apiVersionFromManifest } from '../manifest/api-version.js';
-import { resolveExposure } from '../manifest/resolve.js';
+import {
+  indexManifestEntries,
+  resolveExposure,
+  type ApiManifest,
+  type ApiManifestEntry,
+  type SecurityScheme,
+} from '../manifest/index.js';
 import { requiredApiScopes } from '../manifest/scopes.js';
-import type { ApiManifest, ApiManifestEntry, SecurityScheme } from '../manifest/types.js';
 import {
   buildGetQueryParameters,
   buildPathParameters,
@@ -11,18 +16,6 @@ import {
 } from './schema-params.js';
 import { zodToOpenApiSchema } from './zod-to-openapi-schema.js';
 import type { OpenApiDocument } from './types.js';
-
-function methodToOpenApi(method: string): string {
-  return method.toLowerCase();
-}
-
-function findManifestEntry(
-  manifest: ApiManifest,
-  cap: CapabilityContract,
-): ApiManifestEntry | undefined {
-  const key = `${cap.domain}.${cap.name}`;
-  return manifest.expose.find((e) => e.capability === key);
-}
 
 function errorResponseRef(): Record<string, unknown> {
   return {
@@ -161,15 +154,16 @@ export function generateOpenApi(
   const apiVersion = apiVersionFromManifest(manifest);
   const registeredMethodPaths = new Set<string>();
 
+  const entries = indexManifestEntries(manifest);
   for (const cap of caps) {
     if (!isApiExposed(cap)) {
       continue;
     }
 
-    const entry = findManifestEntry(manifest, cap);
+    const entry = entries.get(`${cap.domain}.${cap.name}`);
     const resolved = resolveExposure(cap, entry);
     const routePath = resolved.path;
-    const oaMethod = methodToOpenApi(resolved.method);
+    const oaMethod = resolved.method.toLowerCase();
     const methodPathKey = `${oaMethod}:${routePath}`;
 
     if (registeredMethodPaths.has(methodPathKey)) {

@@ -30,7 +30,7 @@ export function createVoiceSessionBudget(
 ): VoiceSessionBudget {
   if (!budgetRecordSchema.safeParse(config).success)
     throw new PlumbusError(ErrorCode.Validation, 'Invalid voice session budget');
-  const state: VoiceSessionBudgetState = {
+  let state: VoiceSessionBudgetState = {
     connectionMinutes: 0,
     participantMinutes: 0,
     audioInputSeconds: 0,
@@ -103,12 +103,7 @@ export function createVoiceSessionBudget(
     record(usage) {
       if (!budgetRecordSchema.safeParse(usage).success)
         throw new PlumbusError(ErrorCode.Validation, 'Invalid voice usage');
-      const nextState = mergeUsage(state, usage);
-      state.connectionMinutes = nextState.connectionMinutes;
-      state.participantMinutes = nextState.participantMinutes;
-      state.audioInputSeconds = nextState.audioInputSeconds;
-      state.concurrentStreams = nextState.concurrentStreams;
-      state.sttCharacters = nextState.sttCharacters;
+      state = mergeUsage(state, usage);
       return { ...state };
     },
   };

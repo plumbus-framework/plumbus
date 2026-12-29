@@ -2,11 +2,9 @@ import { createProviderRegistry, type STTProvider, type TTSProvider } from '@plu
 import type {
   STTProviderCatalogEntry,
   STTProviderRegistration,
-  TransportProviderRegistration,
   TTSProviderCatalogEntry,
   TTSProviderRegistration,
 } from '@plumbus/voice/provider-kit';
-import { LIVEKIT_TRANSPORT_DESCRIPTOR } from '../../descriptor.js';
 import { LIVEKIT_TRANSPORT_REGISTRATION } from '../../transport/livekit-transport.js';
 
 /** Minimal STT descriptor stub for agent tests (avoids cross-addon deps). */
@@ -95,18 +93,14 @@ function fakeDeepdubRegistration(): TTSProviderRegistration {
 
 /** Explicit test registry with livekit + fake soniox/deepdub (no auto-load). */
 export function createTestAgentRegistry(
-  options: { includeCloud?: boolean; transport?: TransportProviderRegistration } = {},
+  options: { includeCloud?: boolean } = {},
 ): ReturnType<typeof createProviderRegistry> {
   const includeCloud = options.includeCloud !== false;
   return createProviderRegistry({
     transport: {
-      livekit: options.transport ?? LIVEKIT_TRANSPORT_REGISTRATION,
+      livekit: LIVEKIT_TRANSPORT_REGISTRATION,
     },
     stt: includeCloud ? { soniox: fakeSonioxRegistration() } : {},
     tts: includeCloud ? { deepdub: fakeDeepdubRegistration() } : {},
   });
-}
-
-export function livekitOnlyDescriptorId(): string {
-  return LIVEKIT_TRANSPORT_DESCRIPTOR.id;
 }

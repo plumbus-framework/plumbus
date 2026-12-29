@@ -93,10 +93,6 @@ export function parseAudioFormatSpec(contentType: string | undefined): AudioForm
   };
 }
 
-export function audioFormatToWireValue(format: AudioFormatSpec): string {
-  return `${format.format ?? 'pcm16'};rate=${format.sampleRate};channels=${format.channels}`;
-}
-
 function bytesToSamples(audio: Uint8Array): Float32Array {
   const sampleCount = Math.floor(audio.byteLength / 2);
   const samples = new Float32Array(sampleCount);
@@ -123,10 +119,6 @@ function linearResample(
   targetRate: number,
   channels: number,
 ): Float32Array {
-  if (sourceRate === targetRate) {
-    return samples;
-  }
-
   const frameCount = Math.max(1, Math.floor(samples.length / Math.max(1, channels)));
   const outputFrames = Math.max(1, Math.round((frameCount * targetRate) / sourceRate));
   const output = new Float32Array(outputFrames * channels);
@@ -153,10 +145,6 @@ function convertChannels(
   sourceChannels: number,
   targetChannels: number,
 ): Float32Array {
-  if (sourceChannels === targetChannels) {
-    return samples;
-  }
-
   const frameCount = Math.floor(samples.length / Math.max(1, sourceChannels));
   const output = new Float32Array(frameCount * targetChannels);
 

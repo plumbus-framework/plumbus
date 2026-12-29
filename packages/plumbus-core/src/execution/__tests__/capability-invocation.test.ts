@@ -26,11 +26,19 @@ function makeCap(
   } as CapabilityContract;
 }
 
+function makeCaller(name: string, domain: string, target: string) {
+  return makeCap(name, domain, {
+    effects: { data: [], events: [], external: [], ai: false, capabilities: [target] },
+    handler: async (ctx) => {
+      await ctx.capabilities.invoke(target, {});
+      return { ok: true };
+    },
+  });
+}
+
 describe('ctx.capabilities.invoke', () => {
   it('succeeds for declared dependency', async () => {
-    const b = makeCap('chargeCard', 'billing', {
-      handler: async () => ({ ok: true }),
-    });
+    const b = makeCap('chargeCard', 'billing');
     const a = makeCap('createOrder', 'orders', {
       effects: {
         data: [],
@@ -79,33 +87,9 @@ describe('ctx.capabilities.invoke', () => {
     const aCanonical = 'orders.createOrder';
     const bCanonical = 'billing.chargeCard';
 
-    const b = makeCap('chargeCard', 'billing', {
-      effects: {
-        data: [],
-        events: [],
-        external: [],
-        ai: false,
-        capabilities: [aCanonical],
-      },
-      handler: async (ctx) => {
-        await ctx.capabilities.invoke(aCanonical, {});
-        return { ok: true };
-      },
-    });
+    const b = makeCaller('chargeCard', 'billing', aCanonical);
 
-    const a = makeCap('createOrder', 'orders', {
-      effects: {
-        data: [],
-        events: [],
-        external: [],
-        ai: false,
-        capabilities: [bCanonical],
-      },
-      handler: async (ctx) => {
-        await ctx.capabilities.invoke(bCanonical, {});
-        return { ok: true };
-      },
-    });
+    const a = makeCaller('createOrder', 'orders', bCanonical);
 
     const ctx = createTestContext({
       auth: { roles: ['admin'] },
@@ -122,19 +106,7 @@ describe('ctx.capabilities.invoke', () => {
     const b = makeCap('chargeCard', 'billing', {
       access: { roles: ['superadmin'] },
     });
-    const a = makeCap('createOrder', 'orders', {
-      effects: {
-        data: [],
-        events: [],
-        external: [],
-        ai: false,
-        capabilities: [getCanonicalCapabilityName(b)],
-      },
-      handler: async (ctx) => {
-        await ctx.capabilities.invoke(getCanonicalCapabilityName(b), {});
-        return { ok: true };
-      },
-    });
+    const a = makeCaller('createOrder', 'orders', getCanonicalCapabilityName(b));
 
     const ctx = createTestContext({
       auth: { roles: ['admin'] },
@@ -147,23 +119,8 @@ describe('ctx.capabilities.invoke', () => {
   });
 
   it('rejects job capability targets', async () => {
-    const job = makeCap('generateReport', 'reports', {
-      kind: 'job',
-      handler: async () => ({ ok: true }),
-    });
-    const a = makeCap('createOrder', 'orders', {
-      effects: {
-        data: [],
-        events: [],
-        external: [],
-        ai: false,
-        capabilities: [getCanonicalCapabilityName(job)],
-      },
-      handler: async (ctx) => {
-        await ctx.capabilities.invoke(getCanonicalCapabilityName(job), {});
-        return { ok: true };
-      },
-    });
+    const job = makeCap('generateReport', 'reports', { kind: 'job' });
+    const a = makeCaller('createOrder', 'orders', getCanonicalCapabilityName(job));
 
     const ctx = createTestContext({
       auth: { roles: ['admin'] },
@@ -179,35 +136,9 @@ describe('ctx.capabilities.invoke', () => {
 
 describe('nested capability chains', () => {
   it('A -> B -> C succeeds with audit caller links', async () => {
-    const c = makeCap('finalize', 'billing', {
-      handler: async () => ({ ok: true }),
-    });
-    const b = makeCap('chargeCard', 'billing', {
-      effects: {
-        data: [],
-        events: [],
-        external: [],
-        ai: false,
-        capabilities: [getCanonicalCapabilityName(c)],
-      },
-      handler: async (ctx) => {
-        await ctx.capabilities.invoke(getCanonicalCapabilityName(c), {});
-        return { ok: true };
-      },
-    });
-    const a = makeCap('createOrder', 'orders', {
-      effects: {
-        data: [],
-        events: [],
-        external: [],
-        ai: false,
-        capabilities: [getCanonicalCapabilityName(b)],
-      },
-      handler: async (ctx) => {
-        await ctx.capabilities.invoke(getCanonicalCapabilityName(b), {});
-        return { ok: true };
-      },
-    });
+    const c = makeCap('finalize', 'billing');
+    const b = makeCaller('chargeCard', 'billing', getCanonicalCapabilityName(c));
+    const a = makeCaller('createOrder', 'orders', getCanonicalCapabilityName(b));
 
     const audit = { record: vi.fn().mockResolvedValue(undefined) };
     const ctx = createTestContext({
@@ -236,19 +167,7 @@ describe('nested capability chains', () => {
         return { ok: true };
       },
     });
-    const a = makeCap('createOrder', 'orders', {
-      effects: {
-        data: [],
-        events: [],
-        external: [],
-        ai: false,
-        capabilities: [getCanonicalCapabilityName(b)],
-      },
-      handler: async (ctx) => {
-        await ctx.capabilities.invoke(getCanonicalCapabilityName(b), {});
-        return { ok: true };
-      },
-    });
+    const a = makeCaller('createOrder', 'orders', getCanonicalCapabilityName(b));
 
     const ctx = createTestContext({
       auth: { roles: ['admin'] },
@@ -261,16 +180,6 @@ describe('nested capability chains', () => {
     expect(result.error.metadata?.reason).toBe('undeclaredInvocation');
     expect(result.error.metadata?.caller).toBe(getCanonicalCapabilityName(b));
     expect(result.error.metadata?.target).toBe(getCanonicalCapabilityName(c));
-  });
-});
-
-describe('CapabilityRegistry canonical names', () => {
-  it('indexes by domain.name', () => {
-    const reg = new CapabilityRegistry();
-    const cap = makeCap('getUser', 'users');
-    reg.register(cap);
-    expect(reg.get('users.getUser')).toBe(cap);
-    expect(reg.get('getUser')).toBeUndefined();
   });
 });
 
@@ -293,19 +202,7 @@ describe('defineCapability effects.capabilities validation', () => {
 
 describe('invocationUnavailable and missingCapability', () => {
   it('reports invocationUnavailable when no registry invoker is wired', async () => {
-    const a = makeCap('createOrder', 'orders', {
-      effects: {
-        data: [],
-        events: [],
-        external: [],
-        ai: false,
-        capabilities: ['billing.chargeCard'],
-      },
-      handler: async (ctx) => {
-        await ctx.capabilities.invoke('billing.chargeCard', {});
-        return { ok: true };
-      },
-    });
+    const a = makeCaller('createOrder', 'orders', 'billing.chargeCard');
 
     const ctx = createTestContext({ auth: { roles: ['admin'] } });
     const result = await executeCapability(a, ctx, {});
@@ -316,19 +213,7 @@ describe('invocationUnavailable and missingCapability', () => {
   });
 
   it('reports missingCapability for declared but unregistered targets', async () => {
-    const a = makeCap('createOrder', 'orders', {
-      effects: {
-        data: [],
-        events: [],
-        external: [],
-        ai: false,
-        capabilities: ['billing.missingTarget'],
-      },
-      handler: async (ctx) => {
-        await ctx.capabilities.invoke('billing.missingTarget', {});
-        return { ok: true };
-      },
-    });
+    const a = makeCaller('createOrder', 'orders', 'billing.missingTarget');
 
     const ctx = createTestContext({
       auth: { roles: ['admin'] },
@@ -398,32 +283,8 @@ describe('nested capability event causation', () => {
         return { ok: true };
       },
     });
-    const b = makeCap('chargeCard', 'billing', {
-      effects: {
-        data: [],
-        events: [],
-        external: [],
-        ai: false,
-        capabilities: [getCanonicalCapabilityName(c)],
-      },
-      handler: async (ctx) => {
-        await ctx.capabilities.invoke(getCanonicalCapabilityName(c), {});
-        return { ok: true };
-      },
-    });
-    const a = makeCap('createOrder', 'orders', {
-      effects: {
-        data: [],
-        events: [],
-        external: [],
-        ai: false,
-        capabilities: [getCanonicalCapabilityName(b)],
-      },
-      handler: async (ctx) => {
-        await ctx.capabilities.invoke(getCanonicalCapabilityName(b), {});
-        return { ok: true };
-      },
-    });
+    const b = makeCaller('chargeCard', 'billing', getCanonicalCapabilityName(c));
+    const a = makeCaller('createOrder', 'orders', getCanonicalCapabilityName(b));
 
     const registry = new CapabilityRegistry();
     registry.registerAll([a, b, c]);

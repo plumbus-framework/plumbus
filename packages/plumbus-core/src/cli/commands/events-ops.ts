@@ -44,7 +44,7 @@ async function withEventPublisher(
 }
 
 export async function getEventsStatus(): Promise<Record<string, unknown>> {
-  return withDb(async (db) => {
+  return withDb(async (db, config) => {
     const pending = await db
       .select({ count: sql<number>`count(*)::int` })
       .from(outboxTable)
@@ -57,7 +57,6 @@ export async function getEventsStatus(): Promise<Record<string, unknown>> {
       .orderBy(outboxTable.occurredAt)
       .limit(1);
 
-    const config = await loadAppConfig();
     const queues = await resolveRuntimeQueues(config, { preferInMemory: true });
     const queueDepths = queues.getDepths ? await queues.getDepths() : null;
 
@@ -168,56 +167,27 @@ export function registerEventsOpsCommands(eventsCmd: Command): void {
     .action(async (eventId: string, opts: { consumer?: string; from?: string }) => {
       try {
         await withEventPublisher(async (db, events) => {
-          if (opts.from) {
-            const rows = await db
-              .select()
-              .from(outboxTable)
-              .where(
-                and(
-                  eq(outboxTable.status, 'dispatched'),
-                  gte(outboxTable.occurredAt, new Date(opts.from)),
-                ),
+          const filter = opts.from
+            ? and(
+                eq(outboxTable.status, 'dispatched'),
+                gte(outboxTable.occurredAt, new Date(opts.from)),
               )
-              .limit(100);
-            for (const row of rows) {
-              if (opts.consumer) {
-                await db
-                  .delete(idempotencyTable)
-                  .where(
-                    and(
-                      eq(idempotencyTable.eventId, row.id),
-                      eq(idempotencyTable.consumerId, opts.consumer),
-                    ),
-                  );
-              }
-              await events.publish({
-                id: row.id,
-                eventType: row.eventType,
-                version: row.version,
-                occurredAt: row.occurredAt,
-                actor: TrustedReplayActor.OutboxReplay,
-                tenantId: row.tenantId ?? undefined,
-                correlationId: row.correlationId,
-                payload: row.payload as Record<string, unknown>,
-              });
-            }
-            info(`Replayed ${rows.length} outbox event(s)`);
-          } else {
-            const rows = await db
-              .select()
-              .from(outboxTable)
-              .where(eq(outboxTable.id, eventId))
-              .limit(1);
-            const row = rows[0];
-            if (!row) {
-              throw new Error(`Outbox event "${eventId}" not found`);
-            }
+            : eq(outboxTable.id, eventId);
+          const rows = await db
+            .select()
+            .from(outboxTable)
+            .where(filter)
+            .limit(opts.from ? 100 : 1);
+          if (!opts.from && rows.length === 0) {
+            throw new Error(`Outbox event "${eventId}" not found`);
+          }
+          for (const row of rows) {
             if (opts.consumer) {
               await db
                 .delete(idempotencyTable)
                 .where(
                   and(
-                    eq(idempotencyTable.eventId, eventId),
+                    eq(idempotencyTable.eventId, opts.from ? row.id : eventId),
                     eq(idempotencyTable.consumerId, opts.consumer),
                   ),
                 );
@@ -232,8 +202,12 @@ export function registerEventsOpsCommands(eventsCmd: Command): void {
               correlationId: row.correlationId,
               payload: row.payload as Record<string, unknown>,
             });
-            info(`Replayed outbox event ${eventId}`);
           }
+          info(
+            opts.from
+              ? `Replayed ${rows.length} outbox event(s)`
+              : `Replayed outbox event ${eventId}`,
+          );
         });
       } catch (err) {
         logError(err instanceof Error ? err.message : String(err));

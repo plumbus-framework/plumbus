@@ -80,10 +80,7 @@ async function wrapHandler(fn: CapabilityHandler, input: unknown): Promise<Invok
       try {
         return await run(await authHeaders());
       } catch (retryErr) {
-        if (!isUnauthorized(retryErr)) {
-          return { ok: false, error: plumbusError(retryErr) };
-        }
-        await clearAuth();
+        if (isUnauthorized(retryErr)) await clearAuth();
         return { ok: false, error: plumbusError(retryErr) };
       }
     }

@@ -23,7 +23,7 @@ export function resolveDeepdubRestBaseUrl(credentials: VoiceProviderCredentials)
 export async function resolveDeepdubClientFactory(
   credentials: VoiceProviderCredentials,
 ): Promise<DeepdubClientFactory> {
-  const options = credentials.options as Record<string, unknown> | undefined;
+  const options = credentials.options;
   const injected = options?.deepdubClientFactory;
   if (typeof injected === 'function') {
     return injected as DeepdubClientFactory;
@@ -64,31 +64,53 @@ export async function resolveDeepdubClientFactory(
   return (apiKey, clientOptions) => new ClientCtor(apiKey, clientOptions);
 }
 
+export async function createDeepdubHttpClient(credentials: VoiceProviderCredentials) {
+  const factory = await resolveDeepdubClientFactory(credentials);
+  return factory(credentials.apiKey ?? '', {
+    protocol: 'http',
+    baseUrl: resolveDeepdubRestBaseUrl(credentials),
+  });
+}
+
+export async function listDeepdubVoices(
+  credentials: VoiceProviderCredentials,
+  ...args: [limit?: number]
+) {
+  const client = await createDeepdubHttpClient(credentials);
+  if (typeof client.listVoices !== 'function') {
+    throw new PlumbusError(
+      ErrorCode.DependencyViolation,
+      'DeepdubClient.listVoices is unavailable',
+    );
+  }
+  const payload = await client.listVoices(...args);
+  const prompts = (payload as { voicePrompts?: unknown } | null)?.voicePrompts;
+  return {
+    voicePrompts: Array.isArray(prompts) ? prompts : undefined,
+    raw: Array.isArray(payload) ? payload : [],
+  };
+}
+
 export async function deepdubRestJson(
   credentials: VoiceProviderCredentials,
   path: string,
-  init?: { method?: string; body?: string; fetcher?: typeof fetch },
+  method: 'GET' | 'DELETE' = 'GET',
 ): Promise<{ ok: boolean; status: number; json: unknown }> {
   const apiKey = credentials.apiKey;
   if (!apiKey) {
     throw new PlumbusError(ErrorCode.Validation, 'Deepdub requires an apiKey');
   }
   const baseUrl = resolveDeepdubRestBaseUrl(credentials).replace(/\/$/, '');
-  const fetcher =
-    (credentials.options as Record<string, unknown> | undefined)?.fetch ??
-    init?.fetcher ??
-    globalThis.fetch;
+  const fetcher = credentials.options?.fetch ?? globalThis.fetch;
   if (typeof fetcher !== 'function') {
     throw new PlumbusError(ErrorCode.DependencyViolation, 'Deepdub REST requires fetch');
   }
   const response = await (fetcher as typeof fetch)(`${baseUrl}${path}`, {
-    method: init?.method ?? 'GET',
+    method,
     headers: {
       Accept: 'application/json',
       'x-api-key': apiKey,
-      ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
     },
-    body: init?.body,
   });
   let json: unknown;
   try {
@@ -126,8 +148,4 @@ export function extractDeepdubVoicePromptId(payload: unknown): string | undefine
     return record.id;
   }
   return undefined;
-}
-
-export function mapDeepdubGender(gender: 'male' | 'female'): string {
-  return gender.toUpperCase();
 }

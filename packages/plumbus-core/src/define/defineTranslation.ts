@@ -119,7 +119,6 @@ export function defineTranslation<const M extends Record<string, MessageCatalog>
     }
   }
 
-  // Validate no empty string values
   for (const locale of config.locales) {
     const localeMessages = config.messages[locale];
     if (!localeMessages) continue;

@@ -1,5 +1,5 @@
 import type { AgentState } from '../types/session.js';
-import { createAgentStateEvent, createSessionHelloEvent } from './events.js';
+import { createSessionHelloEvent } from './events.js';
 
 export interface VoiceRuntimeSession {
   id: string;
@@ -52,8 +52,4 @@ export function toVoiceSessionHello(
     audioFormat: session.audioFormat,
     sttMode,
   });
-}
-
-export function toVoiceSessionStateEvent(session: VoiceRuntimeSession) {
-  return createAgentStateEvent(session.state);
 }

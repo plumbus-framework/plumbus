@@ -127,18 +127,6 @@ export function leaseRenewalIntervalMs(visibilityTimeoutMs: number): number {
   return Math.min(Math.max(1, Math.floor(visibilityTimeoutMs / 3)), MAX_TIMER_INTERVAL_MS);
 }
 
-function unwrapEnvelope(raw: string): string {
-  try {
-    const parsed = JSON.parse(raw) as { envelope?: string };
-    if (typeof parsed.envelope === 'string') {
-      return parsed.envelope;
-    }
-  } catch {
-    /* legacy */
-  }
-  return raw;
-}
-
 // All transitions validate types before writing. Redis scripts are atomic, but
 // do not roll back earlier writes if a later command fails.
 const listCheck = `
@@ -302,9 +290,11 @@ export function createRedisQueue(client: RedisClient, config?: RedisQueueOptions
           return;
         }
         let raw = claimed;
+        // The claim script wraps even legacy entries. Keep the exact wrapper for Redis.
+        const { envelope: serialized } = JSON.parse(claimed) as { envelope: string };
         let decoded: unknown;
         try {
-          decoded = JSON.parse(unwrapEnvelope(raw));
+          decoded = JSON.parse(serialized);
         } catch {
           decoded = undefined;
         }
@@ -312,7 +302,7 @@ export function createRedisQueue(client: RedisClient, config?: RedisQueueOptions
         if (!parsed.success) {
           await evaluate(RedisQueueScripts.transfer, {
             keys: [processingKey, `${prefix}:invalid`],
-            arguments: [raw, unwrapEnvelope(raw)],
+            arguments: [raw, serialized],
           });
           logger.warn('Invalid queue envelope quarantined', { prefix });
           continue;

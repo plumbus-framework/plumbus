@@ -1,7 +1,5 @@
-// Resolves smoke-app configuration from the environment and the live cognitox
-// discovery document. The single load-bearing subtlety: @plumbus/auth requires
-// the configured issuer to EXACTLY equal the issuer advertised by discovery, so
-// we always take the issuer from the discovery doc rather than guessing it.
+// Keep the upstream discovery document for diagnostics. The runtime uses the
+// nonce proxy's issuer and rewritten discovery endpoints.
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { fetchDiscovery } from './cognitox-admin.mjs';
@@ -43,10 +41,6 @@ function env(name) {
   return v && v.length > 0 ? v : DEFAULTS[name];
 }
 
-/**
- * Build the resolved smoke config. Performs the discovery fetch and surfaces the
- * issuer/host-reachability caveat that decides whether the login flow can run.
- */
 export async function loadConfig() {
   const cognitoxUrl = env('COGNITOX_URL').replace(/\/$/, '');
   // Optional: when unset the pool is found/created by name during provisioning.
@@ -67,21 +61,15 @@ export async function loadConfig() {
   const issuer = discovery.issuer;
 
   const warnings = [];
-  // The runtime performs discovery + token exchange against `issuer`, not against
-  // COGNITOX_URL. If the advertised issuer host differs from where we reached
-  // cognitox, the runtime's own calls may not resolve.
   const issuerHost = new URL(issuer).host;
   const reachedHost = new URL(cognitoxUrl).host;
   if (issuerHost !== reachedHost) {
     warnings.push(
       `cognitox advertises issuer "${issuer}" but you reached it at "${cognitoxUrl}". ` +
-        'The auth runtime uses the advertised issuer for discovery + token exchange, ' +
-        `so it must be reachable from this host. Either run this app on the cognitox host, ` +
-        `or start cognitox with COGNITOX_ISSUER_BASE_URL=${cognitoxUrl} and retry.`,
+        'The raw nonce diagnostic calls the advertised authorize and token URLs directly. ' +
+        `If they are unreachable, start cognitox with COGNITOX_ISSUER_BASE_URL=${cognitoxUrl} and retry.`,
     );
   }
-  // The token endpoint is http; @plumbus/auth only permits that in development mode.
-  const insecure = new URL(issuer).protocol === 'http:';
 
   const allowedIdps = env('ALLOWED_IDPS')
     .split(',')
@@ -99,7 +87,6 @@ export async function loadConfig() {
     applicationBaseUrl,
     issuer,
     discovery,
-    insecure,
     autoProvision: env('AUTO_PROVISION') !== '0',
     clientName: env('SMOKE_CLIENT_NAME'),
     username: env('SMOKE_USERNAME'),

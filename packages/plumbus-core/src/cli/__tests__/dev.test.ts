@@ -53,6 +53,7 @@ vi.mock('../../runtime/start-worker-pool.js', () => ({
   })),
 }));
 
+import { loadConfig } from '../../config/index.js';
 import { createInMemoryIdempotencyStore } from '../../idempotency/index.js';
 import { createServer } from '../../server/bootstrap.js';
 import { loadServerExtensions } from '../../runtime/load-extensions.js';
@@ -70,13 +71,6 @@ describe('CLI dev command', () => {
   });
 
   describe('runDev', () => {
-    it('returns config, validation, and serverUrl', () => {
-      const result = runDev({});
-      expect(result).toHaveProperty('config');
-      expect(result).toHaveProperty('validation');
-      expect(result).toHaveProperty('serverUrl');
-    });
-
     it('defaults to port 3000 and host localhost', () => {
       const result = runDev({});
       expect(result.serverUrl).toBe('http://localhost:3000');
@@ -114,39 +108,19 @@ describe('CLI dev command', () => {
       expect(result.validation.errors).toHaveLength(0);
     });
 
-    it('prints info messages for non-JSON mode', () => {
-      runDev({});
-      expect(console.log).toHaveBeenCalled();
-    });
-
     it('suppresses info output in JSON mode', () => {
       runDev({ json: true });
       expect(console.log).not.toHaveBeenCalled();
     });
 
-    it('prints server URL info', () => {
-      runDev({});
-      const calls = (console.log as any).mock.calls.map((c: any[]) => c[0]);
-      expect(calls.some((msg: string) => msg.includes('Server URL'))).toBe(true);
-    });
-
-    it('prints database info', () => {
-      runDev({});
-      const calls = (console.log as any).mock.calls.map((c: any[]) => c[0]);
-      expect(calls.some((msg: string) => msg.includes('Database'))).toBe(true);
-    });
-
-    it('prints queue info', () => {
-      runDev({});
-      const calls = (console.log as any).mock.calls.map((c: any[]) => c[0]);
-      expect(calls.some((msg: string) => msg.includes('Queue'))).toBe(true);
-    });
-
-    it('warns when AI provider is not configured', () => {
-      runDev({});
-      // warn() uses console.log with ⚠ prefix
-      const calls = (console.log as any).mock.calls.map((c: any[]) => c[0]);
-      expect(calls.some((msg: string) => msg.includes('AI provider not configured'))).toBe(true);
+    it.each([
+      'Server URL',
+      'Database',
+      'Queue',
+      'AI provider not configured',
+    ])('prints %s with development defaults', (message) => {
+      runDev({}, loadConfig({ environment: 'development', env: {} }));
+      expect(console.log).toHaveBeenCalledWith(expect.stringContaining(message));
     });
   });
 

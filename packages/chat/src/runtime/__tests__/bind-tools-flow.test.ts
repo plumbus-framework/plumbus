@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest';
 import type { ExecutionContext } from '@plumbus/core';
 import { createTestContext, mockFlows } from '@plumbus/core/testing';
+import { describe, expect, it } from 'vitest';
 import { bindFlowTool, bindFlowTools } from '../bind-tools.js';
 
 const demoDescribe = {
@@ -11,14 +11,10 @@ const demoDescribe = {
   parameters: { type: 'object', properties: { q: { type: 'string' } } },
 };
 
-function ctxWithFlows(flows: ReturnType<typeof mockFlows>): ExecutionContext {
-  return createTestContext({ flows });
-}
-
 describe('bindFlowTool', () => {
   it('binds a flow as flow__<name> in auto mode', () => {
     const flows = mockFlows({ describe: { demo: demoDescribe } });
-    const ctx = ctxWithFlows(flows);
+    const ctx = createTestContext({ flows });
     const result = bindFlowTool(ctx, 'demo');
     expect(result.ok).toBe(true);
     if (!result.ok) return;
@@ -30,7 +26,7 @@ describe('bindFlowTool', () => {
 
   it('returns chat.tool_unknown_flow when describe returns undefined', () => {
     const flows = mockFlows({ describe: {} });
-    const ctx = ctxWithFlows(flows);
+    const ctx = createTestContext({ flows });
     const result = bindFlowTool(ctx, 'missing');
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -43,7 +39,7 @@ describe('bindFlowTool', () => {
         bad: { ...demoDescribe, parameters: undefined },
       },
     });
-    const ctx = ctxWithFlows(flows);
+    const ctx = createTestContext({ flows });
     const result = bindFlowTool(ctx, 'bad');
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -57,7 +53,7 @@ describe('bindFlowTool', () => {
         [longName]: { ...demoDescribe, name: longName },
       },
     });
-    const ctx = ctxWithFlows(flows);
+    const ctx = createTestContext({ flows });
     const result = bindFlowTool(ctx, longName);
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -81,7 +77,7 @@ describe('bindFlowTool', () => {
 
   it('bindFlowTools aggregates tools and per-flow errors', () => {
     const flows = mockFlows({ describe: { demo: demoDescribe } });
-    const ctx = ctxWithFlows(flows);
+    const ctx = createTestContext({ flows });
     const { tools, errors } = bindFlowTools(ctx, ['demo', 'missing']);
     expect(tools).toHaveLength(1);
     expect(errors).toHaveLength(1);

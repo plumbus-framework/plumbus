@@ -30,7 +30,8 @@ import {
   createSTTProvider,
   createTTSProvider,
 } from '../src/providers/factory.js';
-import { createMockSTTProvider, createMockTransportProvider } from '../src/testing/mock-providers.js';
+import { createMockSTTProvider, createMockTTSProvider, createMockTransportProvider } from '../src/testing/mock-providers.js';
+import { concatAudioChunks, wrapPcm16AsWav } from '../src/provider-kit/index.js';
 import { runVoiceTurn } from '../src/runtime/run-turn.js';
 import type { TTSProvider } from '../src/providers/base/tts-provider.js';
 import type {
@@ -135,8 +136,11 @@ async function main(): Promise<void> {
   }
 
   const outputPath = join(dirname(inputPath), `${basename(inputPath, '.wav')}.out.wav`);
-  const pcm = concatChunks(audioChunks);
-  writeFileSync(outputPath, wrapPcm16AsWav(pcm, wav.sampleRate, wav.channels));
+  const output = wrapPcm16AsWav(
+    concatAudioChunks(audioChunks),
+    `pcm16;rate=${wav.sampleRate};channels=${wav.channels}`,
+  );
+  writeFileSync(outputPath, new Uint8Array(await output.arrayBuffer()));
   console.log(`quality harness (${profile}) wrote ${outputPath}`);
 }
 
@@ -213,32 +217,11 @@ function createHarnessTtsProvider(
     });
   }
 
-  return {
-    capabilities: {
-      id: 'mock-tts',
-      kind: 'tts',
-      displayName: 'Mock TTS',
-      credentialSchema: [],
-      hosting: 'local',
-      execution: 'server',
-      streaming: true,
-      toneSupport: 'none',
-      deliveryAxes: [],
-      deliveryMode: 'none',
-      hebrewQuality: 'unknown',
-      knownModels: [],
-      voicesSource: 'static',
-    },
+  return createMockTTSProvider({
     async *synthesizeStream() {
       yield generateSilencePcm(wav.sampleRate, wav.channels, 0.5);
     },
-    mapDeliveryTone() {
-      return {};
-    },
-    usage() {
-      return [];
-    },
-  };
+  });
 }
 
 interface WavPcm {
@@ -287,40 +270,9 @@ function readWavPcm(bytes: Buffer): WavPcm {
   };
 }
 
-function wrapPcm16AsWav(pcm: Uint8Array, sampleRate: number, channels: number): Buffer {
-  const header = Buffer.alloc(44);
-  const byteRate = sampleRate * channels * 2;
-  const blockAlign = channels * 2;
-  header.write('RIFF', 0);
-  header.writeUInt32LE(36 + pcm.byteLength, 4);
-  header.write('WAVE', 8);
-  header.write('fmt ', 12);
-  header.writeUInt32LE(16, 16);
-  header.writeUInt16LE(1, 20);
-  header.writeUInt16LE(channels, 22);
-  header.writeUInt32LE(sampleRate, 24);
-  header.writeUInt32LE(byteRate, 28);
-  header.writeUInt16LE(blockAlign, 32);
-  header.writeUInt16LE(16, 34);
-  header.write('data', 36);
-  header.writeUInt32LE(pcm.byteLength, 40);
-  return Buffer.concat([header, Buffer.from(pcm)]);
-}
-
 function generateSilencePcm(sampleRate: number, channels: number, seconds: number): Uint8Array {
   const samples = Math.max(1, Math.floor(sampleRate * seconds));
   return new Uint8Array(samples * channels * 2);
-}
-
-function concatChunks(chunks: Uint8Array[]): Uint8Array {
-  const total = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return merged;
 }
 
 void main().catch((error) => {

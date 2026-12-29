@@ -2,13 +2,8 @@ import type { Implementation } from '@modelcontextprotocol/sdk/types.js';
 import type { AuthContext } from '@plumbus/core';
 import { createErrorService } from '@plumbus/core/errors';
 import { z } from '@plumbus/core/zod';
+import { httpUrl } from './http-url.js';
 import type { McpServerIdentity, McpServerInstructions } from './types.js';
-
-const httpUrl = z.string().refine((value) => {
-  if (!URL.canParse(value)) return false;
-  const protocol = new URL(value).protocol;
-  return protocol === 'http:' || protocol === 'https:';
-}, 'must be an absolute http(s) URL');
 
 const identitySchema = z
   .object({

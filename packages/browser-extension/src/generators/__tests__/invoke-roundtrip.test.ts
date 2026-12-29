@@ -7,7 +7,7 @@ import { generateAuthStore, generateClientAuth } from '../auth-store.js';
 import { generateBackground } from '../background.js';
 import { generateInvoke } from '../invoke.js';
 
-function createExtension(fetch: typeof globalThis.fetch) {
+function createExtension(fetch: typeof globalThis.fetch, remove = vi.fn()) {
   const config = {
     appName: 'Demo',
     apiBaseUrl: 'https://api.example.com',
@@ -29,6 +29,7 @@ function createExtension(fetch: typeof globalThis.fetch) {
     storage: {
       local: {
         get: async () => storage,
+        remove,
         set: async (next: object) => Object.assign(storage, next),
       },
     },
@@ -98,6 +99,23 @@ describe('extension message serialization', () => {
         }),
       }),
     );
+  });
+
+  it.each([401, 403])('clears auth only for a second 401 on retry (status=%i)', async (status) => {
+    const remove = vi.fn();
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(Response.json({}, { status: 401 }))
+      .mockResolvedValueOnce(Response.json({ token: 'second' }))
+      .mockResolvedValueOnce(
+        Response.json({ error: { code: 'denied', message: 'Denied' } }, { status }),
+      );
+    const invoke = createExtension(fetch, remove);
+    await expect(invoke('saveItem', {})).resolves.toEqual({
+      ok: false,
+      error: { status, code: 'denied', message: 'Denied' },
+    });
+    expect(remove).toHaveBeenCalledTimes(status === 401 ? 1 : 0);
   });
 
   it('preserves HTTP errors through JSON', async () => {

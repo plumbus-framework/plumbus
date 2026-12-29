@@ -5,5 +5,5 @@
     "rootDir": ".",
     "skipLibCheck": true
   },
-  "include": ["./positive.ts"]
+  "include": ["./positive.ts", "./registry.ts", "./contracts.ts"]
 }

@@ -1,23 +1,7 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { appWithServer } from './server-fixture.js';
+import { describe, expect, it } from 'vitest';
 import { resolveIdempotencyStoreExtension } from '../bootstrap.js';
 import { loadServerExtensions } from '../load-extensions.js';
-
-const directories: string[] = [];
-
-async function appWithServer(source: string): Promise<string> {
-  const root = await mkdtemp(join(tmpdir(), 'plumbus-load-extensions-'));
-  directories.push(root);
-  await mkdir(join(root, 'app'));
-  await writeFile(join(root, 'app', 'server.js'), source);
-  return root;
-}
-
-afterEach(async () => {
-  await Promise.all(directories.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
-});
 
 describe('loadServerExtensions', () => {
   it('loads an authenticationRuntime exported by name', async () => {

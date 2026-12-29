@@ -41,11 +41,7 @@ export function resolveAuthTransport(value: string | undefined): 'session' | 'be
 
 // ── Types for dynamically loaded @plumbus/ui ──
 
-interface FlowTriggerInput {
-  name: string;
-  domain: string;
-  description: string | undefined;
-}
+type FlowTriggerInput = Pick<FlowDefinition, 'name' | 'domain' | 'description'>;
 
 interface ClientGeneratorConfig {
   baseUrl?: string;
@@ -68,11 +64,6 @@ interface NextjsTemplateConfig {
   auth?: boolean;
   authTransport?: 'session' | 'bearer';
   apiBaseUrl?: string;
-}
-
-interface GeneratedTranslationFile {
-  path: string;
-  content: string;
 }
 
 interface UiGenerateOptions {
@@ -126,19 +117,11 @@ export interface UiGeneratorModule {
       serverLocaleCookie?: boolean;
       serverMessages?: boolean;
     },
-  ): GeneratedTranslationFile[];
+  ): GeneratedFile[];
   generateNextjsTemplate(
     config: NextjsTemplateConfig,
     capabilities?: CapabilityContract[],
   ): GeneratedFile[];
-}
-
-function toFlowTriggers(flows: FlowDefinition[]): FlowTriggerInput[] {
-  return flows.map((flow) => ({
-    name: flow.name,
-    domain: flow.domain,
-    description: flow.description,
-  }));
 }
 
 // ── E2E Page Discovery ──
@@ -288,7 +271,7 @@ export function generateUiModuleFiles(
       throw new Error('--split-client needs @plumbus/ui 0.9.1 or later');
     }
     for (const file of [
-      ...generators.generateSplitClientFiles(capabilities, toFlowTriggers(flows), clientConfig),
+      ...generators.generateSplitClientFiles(capabilities, flows, clientConfig),
       ...generators.generateSplitHooksFiles(capabilities, clientConfig),
     ]) {
       files.push({ path: `${prefix}${file.path}`, content: file.content });
@@ -297,7 +280,7 @@ export function generateUiModuleFiles(
     files.push(
       {
         path: `${prefix}lib/client.ts`,
-        content: generators.generateClientModule(capabilities, toFlowTriggers(flows), clientConfig),
+        content: generators.generateClientModule(capabilities, flows, clientConfig),
       },
       {
         path: `${prefix}hooks/hooks.ts`,
@@ -338,8 +321,8 @@ export function generateNextjsAppFiles(
   generators: UiGeneratorModule,
   options: UiNextjsOptions,
   translations: TranslationDefinition[] = [],
-): GeneratedFile[] {
-  const templateFiles = generators.generateNextjsTemplate(
+): { scaffold: GeneratedFile[]; generated: GeneratedFile[] } {
+  const scaffold = generators.generateNextjsTemplate(
     {
       appName,
       auth: options.auth,
@@ -349,19 +332,16 @@ export function generateNextjsAppFiles(
     capabilities,
   );
 
-  const moduleFiles = generateUiModuleFiles(
+  const generated = generateUiModuleFiles(
     capabilities,
     flows,
     generators,
-    {
-      ...options,
-      baseUrl: options.baseUrl,
-    },
+    options,
     '',
     translations,
   );
-
-  return [...templateFiles, nextEnvTypesFile(), ...moduleFiles];
+  generated.push(nextEnvTypesFile());
+  return { scaffold, generated };
 }
 
 async function loadUiGenerators(): Promise<UiGeneratorModule> {
@@ -567,32 +547,18 @@ export function registerUiCommand(program: Command): void {
       const migration = migrateUiLegacyStructure(outputRoot);
       printMigrationSummary(migration);
 
-      // Generate template scaffold files (page.tsx, layout.tsx, login, signup, etc.)
-      const templateFiles = generators.generateNextjsTemplate(
-        {
-          appName,
-          auth: opts.auth,
-          authTransport,
-          apiBaseUrl: opts.apiBaseUrl,
-        },
-        resources.capabilities,
-      );
-
-      // Generate contract-derived module files (client.ts, hooks.ts, auth.ts, form-hints.ts, i18n)
-      const moduleFiles = generateUiModuleFiles(
+      const files = generateNextjsAppFiles(
+        appName,
         resources.capabilities,
         resources.flows,
         generators,
-        { ...opts, baseUrl: opts.baseUrl, authTransport },
-        '',
+        { ...opts, authTransport },
         resources.translations,
       );
-
-      // Module files are always regenerated — they are derived from contracts
-      const written = writeGeneratedFiles(outputRoot, [...moduleFiles, nextEnvTypesFile()]);
+      const written = writeGeneratedFiles(outputRoot, files.generated);
 
       // Scaffold files are protected: skip if they already exist, unless --force
-      const scaffold = writeScaffoldFiles(outputRoot, templateFiles, opts.force);
+      const scaffold = writeScaffoldFiles(outputRoot, files.scaffold, opts.force);
       written.push(...scaffold.written);
 
       if (opts.json) {

@@ -44,53 +44,42 @@ describe('ruleEventHandlerMissingTrigger', () => {
 });
 
 describe('ruleEventHandlerPayloadCompatibility', () => {
-  it('warns when handler input keys are missing on event payload', () => {
-    const signals = ruleEventHandlerPayloadCompatibility.evaluate({
+  function evaluate(input: z.ZodTypeAny, payload: z.ZodTypeAny) {
+    return ruleEventHandlerPayloadCompatibility.evaluate({
       capabilities: [
         {
           kind: 'eventHandler',
           name: 'onOrderPlaced',
           domain: 'orders',
           trigger: { event: 'order.placed' },
-          input: z.object({ orderId: z.string(), extra: z.string() }),
-        } as never,
+          input,
+          output: z.object({}),
+          effects: { data: [], events: [], external: [], ai: false },
+          handler: async () => ({}),
+        },
       ],
       entities: [],
       flows: [],
-      events: [
-        {
-          name: 'order.placed',
-          payload: z.object({ orderId: z.string() }),
-        } as never,
-      ],
+      events: [{ name: 'order.placed', payload }],
       prompts: [],
     });
+  }
+
+  it('warns when handler input keys are missing on event payload', () => {
+    const signals = evaluate(
+      z.object({ orderId: z.string(), extra: z.string() }),
+      z.object({ orderId: z.string() }),
+    );
     expect(signals).toHaveLength(1);
     expect(signals[0]?.rule).toBe('worker.event-handler-payload-compatibility');
     expect(signals[0]?.description).toContain('extra');
   });
 
   it('passes when handler input is subset of event payload', () => {
-    const signals = ruleEventHandlerPayloadCompatibility.evaluate({
-      capabilities: [
-        {
-          kind: 'eventHandler',
-          name: 'onOrderPlaced',
-          domain: 'orders',
-          trigger: { event: 'order.placed' },
-          input: z.object({ orderId: z.string() }),
-        } as never,
-      ],
-      entities: [],
-      flows: [],
-      events: [
-        {
-          name: 'order.placed',
-          payload: z.object({ orderId: z.string(), total: z.number() }),
-        } as never,
-      ],
-      prompts: [],
-    });
+    const signals = evaluate(
+      z.object({ orderId: z.string() }),
+      z.object({ orderId: z.string(), total: z.number() }),
+    );
     expect(signals).toHaveLength(0);
   });
 });

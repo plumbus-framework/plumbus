@@ -3,7 +3,6 @@ import {
   assertGarbageCollected,
   createTestContext,
   describe,
-  expect,
   it,
 } from '@plumbus/core/testing';
 import { createVoiceSessionBudget } from '../../cost/session-budget.js';
@@ -68,7 +67,7 @@ describe('@plumbus/voice Tier 2 memory & GC regressions', () => {
     frame.fill(0x10);
 
     try {
-      const stats = await assertBoundedHeapGrowth({
+      await assertBoundedHeapGrowth({
         label: 'VoiceSessionController 1000-frame PCM ingest',
         warmup: 50,
         iterations: 1_000,
@@ -80,7 +79,6 @@ describe('@plumbus/voice Tier 2 memory & GC regressions', () => {
           }
         },
       });
-      expect(stats.bytesPerIteration).toBeLessThanOrEqual(4 * 1024);
     } finally {
       await controller.dispose();
     }

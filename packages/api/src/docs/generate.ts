@@ -1,14 +1,8 @@
 import { isApiExposed, type CapabilityContract } from '@plumbus/core';
 import { apiVersionFromManifest, joinApiPath } from '../manifest/api-version.js';
-import { resolveExposure } from '../manifest/resolve.js';
+import { indexManifestEntries, resolveExposure, type ApiManifest } from '../manifest/index.js';
 import { requiredApiScopes } from '../manifest/scopes.js';
 import { zodToOpenApiSchema } from '../openapi/zod-to-openapi-schema.js';
-import type { ApiManifest } from '../manifest/types.js';
-
-function findManifestEntry(manifest: ApiManifest, cap: CapabilityContract) {
-  const key = `${cap.domain}.${cap.name}`;
-  return manifest.expose.find((e) => e.capability === key);
-}
 
 function schemaTable(schema: Record<string, unknown>): string {
   const props = schema.properties as Record<string, { type?: string }> | undefined;
@@ -50,16 +44,18 @@ export function generateApiDocs(
   }
   files.set('authentication.md', authLines.join('\n'));
 
+  const entries = indexManifestEntries(manifest);
   for (const cap of caps) {
     if (!isApiExposed(cap)) {
       continue;
     }
-    const entry = findManifestEntry(manifest, cap);
+    const entry = entries.get(`${cap.domain}.${cap.name}`);
     const resolved = resolveExposure(cap, entry);
     const fullPath = joinApiPath(manifest.basePath, resolved.path);
     const inputSchema = zodToOpenApiSchema(cap.input);
     const outputSchema = zodToOpenApiSchema(cap.output);
 
+    const scopes = requiredApiScopes(resolved.auth?.scopes, cap.access?.scopes);
     const lines = [
       `# ${resolved.operationId}`,
       '',
@@ -69,10 +65,7 @@ export function generateApiDocs(
       '',
       `- **Method:** \`${resolved.method}\``,
       `- **Path:** \`${fullPath}\``,
-      (() => {
-        const scopes = requiredApiScopes(resolved.auth?.scopes, cap.access?.scopes);
-        return scopes.length > 0 ? `- **Scopes:** ${scopes.map((s) => `\`${s}\``).join(', ')}` : '';
-      })(),
+      scopes.length > 0 ? `- **Scopes:** ${scopes.map((s) => `\`${s}\``).join(', ')}` : '',
       '',
       '### Request schema',
       '',

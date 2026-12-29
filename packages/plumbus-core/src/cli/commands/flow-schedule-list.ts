@@ -1,8 +1,6 @@
 // ── plumbus flow schedule list ──
 // Merge code-defined flow schedules with runtime flow_schedules rows.
 
-import { asc } from 'drizzle-orm';
-import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import { loadAppConfig } from '../../config/index.js';
 import { closeDatabaseConnection, resolveDatabaseConnection } from '../../data/connection.js';
 import { flowSchedulesTable } from '../../flows/schema.js';
@@ -34,11 +32,6 @@ export interface FlowScheduleDbRow {
   removed?: boolean;
   timezone?: string | null;
   overlap?: string;
-}
-
-export interface ListFlowSchedulesDeps {
-  discoverResources?: typeof discoverRuntimeResources;
-  querySchedules?: (db: PostgresJsDatabase) => Promise<FlowScheduleDbRow[]>;
 }
 
 function sortFlowScheduleEntries(entries: FlowScheduleListEntry[]): FlowScheduleListEntry[] {
@@ -134,23 +127,15 @@ export function formatFlowScheduleLine(entry: FlowScheduleListEntry): string {
   return parts.join(' ');
 }
 
-export async function listFlowSchedules(
-  deps: ListFlowSchedulesDeps = {},
-): Promise<FlowScheduleListEntry[]> {
-  const discoverResources = deps.discoverResources ?? discoverRuntimeResources;
-  const querySchedules =
-    deps.querySchedules ??
-    (async (db) => db.select().from(flowSchedulesTable).orderBy(asc(flowSchedulesTable.nextRunAt)));
-
+export async function listFlowSchedules(): Promise<FlowScheduleListEntry[]> {
   const config = await loadAppConfig();
   const connection = await resolveDatabaseConnection(config.database, {});
   try {
     const [resources, dbRows] = await Promise.all([
-      discoverResources(),
-      querySchedules(connection.db),
+      discoverRuntimeResources(),
+      connection.db.select().from(flowSchedulesTable),
     ]);
-    const scheduledFlows = resources.flows.filter((flow) => flow.schedule?.cron);
-    return mergeFlowScheduleList(dbRows, scheduledFlows);
+    return mergeFlowScheduleList(dbRows, resources.flows);
   } finally {
     await closeDatabaseConnection(connection);
   }

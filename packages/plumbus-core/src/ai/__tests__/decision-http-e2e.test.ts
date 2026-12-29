@@ -116,15 +116,13 @@ async function fixture(
       effects: { data: [], events: [], external: [], ai: true },
       audit: { enabled: false, event: 'test.decision' },
       async handler(ctx, input) {
-        return {
-          ...(await ctx.ai.decide({
-            state: input.state,
-            questions,
-            timeoutMs: input.timeoutMs,
-            signal: signal ?? ctx.signal,
-            costContext: { projectId: input.project },
-          })),
-        };
+        return ctx.ai.decide({
+          state: input.state,
+          questions,
+          timeoutMs: input.timeoutMs,
+          signal: signal ?? ctx.signal,
+          costContext: { projectId: input.project },
+        });
       },
     }),
   );

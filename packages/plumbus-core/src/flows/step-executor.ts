@@ -1,16 +1,7 @@
 import { isPermanentFailure } from '../config/index.js';
 import type { ExecutionContext } from '../types/context.js';
 import { FlowStepType } from '../types/enums.js';
-import { FlowConditionError } from './evaluate-condition.js';
-import type {
-  CapabilityStep,
-  ConditionalStep,
-  DelayStep,
-  EventEmitStep,
-  FlowStep,
-  ParallelStep,
-  WaitStep,
-} from '../types/flow.js';
+import type { CapabilityStep, ConditionalStep, EventEmitStep, FlowStep } from '../types/flow.js';
 import { type StepHistoryEntry, StepStatus } from './state-machine.js';
 
 export interface StepResult {
@@ -70,11 +61,11 @@ export async function executeStep(
     case FlowStepType.Conditional:
       return executeConditionalStep(step, state, deps);
     case FlowStepType.Wait:
-      return executeWaitStep(step);
+      return { status: StepStatus.Completed, waitEvent: step.event };
     case FlowStepType.Delay:
-      return executeDelayStep(step);
+      return { status: StepStatus.Completed, delayDuration: step.duration };
     case FlowStepType.Parallel:
-      return executeParallelStep(step);
+      return { status: StepStatus.Completed, parallelBranches: step.branches };
     case FlowStepType.EventEmit:
       return executeEventEmitStep(step, ctx, flowInput, state);
     default:
@@ -86,7 +77,7 @@ export async function executeStep(
 }
 
 /**
- * Resolve a step's input by merging flow input, state, and step-level overrides.
+ * Resolve explicit step inputs, or merge flow input and state when none are declared.
  *
  * Step input values can reference flow input or state via template strings:
  *   `$input.fieldName` — resolves to the corresponding field from flowInput
@@ -104,10 +95,7 @@ function resolveStepPayload(
   >;
   const stateObj = (state && typeof state === 'object' ? state : {}) as Record<string, unknown>;
 
-  // Base: flow input merged with state (state fields override input fields)
-  const merged: Record<string, unknown> = { ...inputObj, ...stateObj };
-
-  if (!stepInput) return merged;
+  if (!stepInput) return { ...inputObj, ...stateObj };
 
   // When step.input is set, only the declared keys are passed (avoids strict Zod rejects).
   const resolved: Record<string, unknown> = {};
@@ -159,51 +147,15 @@ function executeConditionalStep(
   step: ConditionalStep,
   state: unknown,
   deps: StepExecutorDeps,
-): Promise<StepResult> {
+): StepResult {
   try {
-    const conditionMet = deps.evaluateCondition(step.if, state);
-    const elseStep = step.else;
-    return Promise.resolve({
+    return {
       status: StepStatus.Completed,
-      nextStep: conditionMet ? step.then : elseStep,
-    });
+      nextStep: deps.evaluateCondition(step.if, state) ? step.then : step.else,
+    };
   } catch (err) {
-    const message =
-      err instanceof FlowConditionError
-        ? err.message
-        : err instanceof Error
-          ? err.message
-          : String(err);
-    return Promise.resolve({
-      status: StepStatus.Failed,
-      error: message,
-    });
+    return { status: StepStatus.Failed, error: err instanceof Error ? err.message : String(err) };
   }
-}
-
-function executeWaitStep(step: WaitStep): Promise<StepResult> {
-  // Wait steps pause the flow — the engine will set status to "waiting"
-  // and resume when the specified event arrives.
-  return Promise.resolve({
-    status: StepStatus.Completed,
-    waitEvent: step.event,
-  });
-}
-
-function executeDelayStep(step: DelayStep): Promise<StepResult> {
-  // Delay steps schedule the next step after a duration.
-  return Promise.resolve({
-    status: StepStatus.Completed,
-    delayDuration: step.duration,
-  });
-}
-
-function executeParallelStep(step: ParallelStep): Promise<StepResult> {
-  // Parallel steps enqueue multiple branches concurrently.
-  return Promise.resolve({
-    status: StepStatus.Completed,
-    parallelBranches: step.branches,
-  });
 }
 
 async function executeEventEmitStep(

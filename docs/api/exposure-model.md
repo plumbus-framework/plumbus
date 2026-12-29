@@ -8,6 +8,8 @@ The capability contract (Zod schemas, `access`, `handler`) remains the source of
 
 ---
 
+For GET routes, Fastify's `exposeHeadRoutes` setting controls whether a corresponding HEAD route exists. Test with the same setting your deployed server uses.
+
 ## When to expose a capability over the partner API
 
 Expose a capability when:

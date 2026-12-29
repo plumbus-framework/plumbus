@@ -91,7 +91,6 @@ export class TranslationRegistry {
    *
    * @param locale - Target locale (e.g. "he")
    * @param key - Dot-namespaced key: "namespace.messageKey" (e.g. "errors.projectNotFound")
-   *              or plain key if namespace is provided separately
    * @param params - ICU interpolation params
    */
   t(locale: string, key: string, params?: Record<string, string | number>): string {
@@ -108,22 +107,14 @@ export class TranslationRegistry {
       return key; // Unknown namespace — return key as-is
     }
 
-    // Try requested locale, fall back to default locale
-    const messages = definition.messages[locale] ?? definition.messages[definition.defaultLocale];
-    if (!messages) {
-      return key;
-    }
-
-    const template = messages[messageKey];
-    if (template === undefined) {
-      // Try default locale as fallback
-      const fallback = definition.messages[definition.defaultLocale];
-      const fallbackTemplate = fallback?.[messageKey];
-      if (fallbackTemplate === undefined) {
-        return key; // Key not found anywhere — return key
-      }
-      return params ? interpolateICU(fallbackTemplate, params) : fallbackTemplate;
-    }
+    const lookup = (language: string) => {
+      const messages = Object.hasOwn(definition.messages, language)
+        ? definition.messages[language]
+        : undefined;
+      return messages && Object.hasOwn(messages, messageKey) ? messages[messageKey] : undefined;
+    };
+    const template = lookup(locale) ?? lookup(definition.defaultLocale);
+    if (template === undefined) return key;
 
     return params ? interpolateICU(template, params) : template;
   }

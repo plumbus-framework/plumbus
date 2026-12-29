@@ -86,7 +86,6 @@ export {
   commandRequiresProject,
   exists,
   findPlumbusProjectRoot,
-  formatOutput,
   readJson,
   resolvePath,
   toCamelCase,

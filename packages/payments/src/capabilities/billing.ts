@@ -10,7 +10,7 @@ import type { ExecutionContext } from '@plumbus/core';
 import { defineCapability } from '@plumbus/core';
 import { z } from '@plumbus/core/zod';
 import { PaymentEntityName } from '../entities/index.js';
-import { PaymentEventName } from '../events/index.js';
+import { subscriptionEvents } from '../events/index.js';
 import {
   currentPlanSubscription,
   ensureBillingCustomer,
@@ -59,11 +59,6 @@ export function createBillingCapabilities(runtime: PaymentsRuntime) {
   const billing = config.billing as NonNullable<NormalizedPaymentsConfig['billing']>;
   const external = [`payments:${provider.id}`];
   const namespace = namespaceOf(runtime);
-  const subscriptionEvents = [
-    PaymentEventName.SubscriptionStarted,
-    PaymentEventName.SubscriptionUpdated,
-    PaymentEventName.SubscriptionEnded,
-  ];
 
   function requirePlan(
     ctx: ExecutionContext,
@@ -181,7 +176,6 @@ export function createBillingCapabilities(runtime: PaymentsRuntime) {
         payee: 'platform' as const,
         merchantAccountId: null,
         billingCustomerId: customer.id,
-        owner,
         routing: PLATFORM_ROUTING,
       };
       const request = await subscriptionForRequest(ctx, runtime, party, input);

@@ -9,13 +9,9 @@ import {
   resolveDatabaseConnection,
   type DatabaseConnection,
 } from '../../data/connection.js';
-import { PromptRegistry } from '../../ai/prompt-registry.js';
 import { loadAppConfig, validateConfig } from '../../config/index.js';
-import { EntityRegistry } from '../../data/registry.js';
+import { createRuntimeRegistries } from '../../runtime/registries.js';
 import { ConsumerRegistry } from '../../events/consumer-registry.js';
-import { EventRegistry } from '../../events/registry.js';
-import { CapabilityRegistry } from '../../execution/capability-registry.js';
-import { FlowRegistry } from '../../flows/registry.js';
 import type { PlumbusServer } from '../../server/bootstrap.js';
 import { createServer } from '../../server/bootstrap.js';
 import {
@@ -78,24 +74,9 @@ export async function startProductionServer(
       `${resources.flows.length} flows, ${resources.events.length} events, ${resources.prompts.length} prompts`,
   );
 
-  const capabilities = new CapabilityRegistry();
-  capabilities.registerAll(resources.capabilities);
-
-  const entities = new EntityRegistry();
-  entities.registerAll(resources.entities);
-
-  const events = new EventRegistry();
-  events.registerAll(resources.events);
-
-  const flows = new FlowRegistry();
-  flows.registerAll(resources.flows);
-
+  const { capabilities, entities, events, flows, promptRegistry } =
+    createRuntimeRegistries(resources);
   const consumers = new ConsumerRegistry();
-
-  const promptRegistry = new PromptRegistry();
-  for (const prompt of resources.prompts) {
-    promptRegistry.register(prompt);
-  }
 
   let dbConnection: DatabaseConnection;
   try {

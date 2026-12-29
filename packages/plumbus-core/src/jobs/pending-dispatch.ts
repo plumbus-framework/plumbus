@@ -94,18 +94,13 @@ export async function publishPendingJobs(
     const id = row.id;
     const capabilityDomain = row.capability_domain;
     const capabilityName = row.capability_name;
-    const inputJson = row.input_json;
-    const authSnapshotJson = row.auth_snapshot_json;
-    const tenantId = row.tenant_id;
-    const correlationId = row.correlation_id;
-    const source = row.source;
     const createdAt =
       row.created_at instanceof Date ? row.created_at : new Date(String(row.created_at));
     const dispatchAttempts = Number(row.dispatch_attempts ?? 0);
     const auth = z
       .object({ userId: z.string().optional() })
       .passthrough()
-      .safeParse(authSnapshotJson);
+      .safeParse(row.auth_snapshot_json);
     try {
       await queue.publish({
         id,
@@ -113,13 +108,13 @@ export async function publishPendingJobs(
         version: '1',
         occurredAt: createdAt,
         actor: auth.success ? (auth.data.userId ?? 'anonymous') : 'anonymous',
-        tenantId: tenantId ?? undefined,
-        correlationId: correlationId ?? id,
+        tenantId: row.tenant_id ?? undefined,
+        correlationId: row.correlation_id ?? id,
         payload: {
           jobExecutionId: id,
           capability: { domain: capabilityDomain, name: capabilityName },
-          input: inputJson,
-          source,
+          input: row.input_json,
+          source: row.source,
         },
       });
       await db

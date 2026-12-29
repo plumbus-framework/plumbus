@@ -77,6 +77,65 @@ function barrier() {
 }
 
 describe('flow persistence invariants', () => {
+  it('skips locked executions and gives each worker a bounded, disjoint batch', async () => {
+    const { engine, registry } = setup();
+    const locked = await engine.start('test', {}, auth);
+    const ready = await Promise.all(
+      Array.from({ length: 20 }, () => engine.start('test', {}, auth)),
+    );
+    const workers = await Promise.all(
+      ['A', 'B', 'C', 'D'].map(async (workerId) => {
+        const client = pg.connect({ max: 1 });
+        await client.sql`SET lock_timeout = '2s'`;
+        return createFlowEngine({
+          db: client.db,
+          registry,
+          workerId,
+          stepDeps: { executeCapability: vi.fn(), evaluateCondition: () => true },
+        });
+      }),
+    );
+    await pg.sql.begin(async (tx) => {
+      await tx`SELECT id FROM flow_executions WHERE id = ${locked.id} FOR UPDATE`;
+      const batches = await Promise.all(workers.map((worker) => worker.claimNext(5)));
+      expect(batches.map((batch) => batch.length)).toEqual([5, 5, 5, 5]);
+      expect(
+        batches
+          .flat()
+          .map((row) => row.id)
+          .sort(),
+      ).toEqual(ready.map((row) => row.id).sort());
+      expect((await Promise.all(workers.map((worker) => worker.claimNext()))).flat()).toEqual([]);
+    });
+    const last = await Promise.all(workers.map((worker) => worker.claimNext()));
+    expect(last.flat()).toMatchObject([{ id: locked.id }]);
+  });
+
+  it('ignores a late runner failure with the former token of a completed execution', async () => {
+    const { registry } = setup();
+    const audit = { record: vi.fn() };
+    const onFlowError = vi.fn();
+    const engine = createFlowEngine({
+      db: pg.db,
+      registry,
+      audit,
+      onFlowError,
+      stepDeps: {
+        executeCapability: async () => ({ success: true }),
+        evaluateCondition: () => true,
+      },
+    });
+    const { id } = await engine.start('test', {}, auth);
+    const token = (await engine.claimExecution(id))?.leaseToken;
+    assert.isString(token);
+    expect((await engine.runNext(id, context(), token)).status).toBe('completed');
+    expect(await engine.markFailedFromRunner(id, new Error('stale'), token)).toBe(false);
+    expect((await engine.status(id)).status).toBe('completed');
+    expect(audit.record).not.toHaveBeenCalledWith('flow.failed.test', expect.anything());
+    expect(onFlowError).not.toHaveBeenCalled();
+    expect(await pg.db.select().from(flowDeadLetterTable)).toHaveLength(0);
+  });
+
   it.each(['wait', 'delay'])('finishes a terminal %s once the wait is satisfied', async (type) => {
     const { engine } = setup({
       steps: [
@@ -440,14 +499,17 @@ describe('durable scheduler', () => {
     await oldScheduler.syncSchedules();
     expect((await pg.db.select().from(flowSchedulesTable))[0]?.removed).toBe(true);
   });
-  it('applies an unapproved removal with a warning by default', async () => {
+  async function seedSchedule() {
     const original = setup({ schedule: { cron: 'every:1h' } });
     await createFlowScheduler({ db: pg.db, ...original, logger }).syncSchedules();
+    return { db: pg.db, engine: original.engine, registry: new FlowRegistry(), logger };
+  }
+
+  it('applies an unapproved removal with a warning by default', async () => {
+    const deployment = await seedSchedule();
     const warnings = vi.fn();
     const incomplete = createFlowScheduler({
-      db: pg.db,
-      engine: original.engine,
-      registry: new FlowRegistry(),
+      ...deployment,
       logger: { ...logger, warn: warnings },
     });
     const preview = await incomplete.reconcileSchedules();
@@ -459,8 +521,7 @@ describe('durable scheduler', () => {
     );
   });
   it('does not warn about a removal when the apply rolls back', async () => {
-    const original = setup({ schedule: { cron: 'every:1h' } });
-    await createFlowScheduler({ db: pg.db, ...original, logger }).syncSchedules();
+    const deployment = await seedSchedule();
     const warnings = vi.fn();
     // Runs the reconciliation, then fails the transaction so it rolls back.
     const failingCommit = {
@@ -471,17 +532,11 @@ describe('durable scheduler', () => {
         }),
     } as any;
     const incomplete = createFlowScheduler({
+      ...deployment,
       db: failingCommit,
-      engine: original.engine,
-      registry: new FlowRegistry(),
       logger: { ...logger, warn: warnings },
     });
-    const preview = await createFlowScheduler({
-      db: pg.db,
-      engine: original.engine,
-      registry: new FlowRegistry(),
-      logger,
-    }).reconcileSchedules();
+    const preview = await createFlowScheduler(deployment).reconcileSchedules();
     await expect(
       incomplete.reconcileSchedules({ apply: true, expectedRevision: preview.revision }),
     ).rejects.toThrow('commit failed');
@@ -489,17 +544,10 @@ describe('durable scheduler', () => {
     expect((await pg.db.select().from(flowSchedulesTable))[0]?.removed).toBe(false);
   });
   it('lets requireRemovalApproval: false override the environment variable', async () => {
-    const original = setup({ schedule: { cron: 'every:1h' } });
-    await createFlowScheduler({ db: pg.db, ...original, logger }).syncSchedules();
+    const deployment = await seedSchedule();
     vi.stubEnv('PLUMBUS_SCHEDULE_REQUIRE_REMOVAL_APPROVAL', 'true');
     try {
-      const incomplete = createFlowScheduler({
-        db: pg.db,
-        engine: original.engine,
-        registry: new FlowRegistry(),
-        logger,
-        requireRemovalApproval: false,
-      });
+      const incomplete = createFlowScheduler({ ...deployment, requireRemovalApproval: false });
       const preview = await incomplete.reconcileSchedules();
       await incomplete.reconcileSchedules({ apply: true, expectedRevision: preview.revision });
     } finally {
@@ -508,8 +556,7 @@ describe('durable scheduler', () => {
     expect((await pg.db.select().from(flowSchedulesTable))[0]?.removed).toBe(true);
   });
   it('writes nothing when a refused apply also contains a create', async () => {
-    const original = setup({ schedule: { cron: 'every:1h' } });
-    await createFlowScheduler({ db: pg.db, ...original, logger }).syncSchedules();
+    const deployment = await seedSchedule();
     const registry = new FlowRegistry();
     registry.register(
       defineFlow({
@@ -521,10 +568,8 @@ describe('durable scheduler', () => {
       }),
     );
     const scheduler = createFlowScheduler({
-      db: pg.db,
-      engine: original.engine,
+      ...deployment,
       registry,
-      logger,
       requireRemovalApproval: true,
     });
     const preview = await scheduler.reconcileSchedules();
@@ -545,13 +590,10 @@ describe('durable scheduler', () => {
     ).rejects.toThrow('allowRemove must be true or an array of flow names');
   });
   it('does not warn about approved removals', async () => {
-    const original = setup({ schedule: { cron: 'every:1h' } });
-    await createFlowScheduler({ db: pg.db, ...original, logger }).syncSchedules();
+    const deployment = await seedSchedule();
     const warnings = vi.fn();
     const incomplete = createFlowScheduler({
-      db: pg.db,
-      engine: original.engine,
-      registry: new FlowRegistry(),
+      ...deployment,
       logger: { ...logger, warn: warnings },
       requireRemovalApproval: true,
     });
@@ -565,16 +607,10 @@ describe('durable scheduler', () => {
     expect(warnings).not.toHaveBeenCalled();
   });
   it('enables refusal from PLUMBUS_SCHEDULE_REQUIRE_REMOVAL_APPROVAL', async () => {
-    const original = setup({ schedule: { cron: 'every:1h' } });
-    await createFlowScheduler({ db: pg.db, ...original, logger }).syncSchedules();
+    const deployment = await seedSchedule();
     vi.stubEnv('PLUMBUS_SCHEDULE_REQUIRE_REMOVAL_APPROVAL', 'true');
     try {
-      const incomplete = createFlowScheduler({
-        db: pg.db,
-        engine: original.engine,
-        registry: new FlowRegistry(),
-        logger,
-      });
+      const incomplete = createFlowScheduler(deployment);
       const preview = await incomplete.reconcileSchedules();
       await expect(
         incomplete.reconcileSchedules({ apply: true, expectedRevision: preview.revision }),
@@ -585,16 +621,9 @@ describe('durable scheduler', () => {
     expect((await pg.db.select().from(flowSchedulesTable))[0]?.removed).toBe(false);
   });
   it('refuses an unapproved removal with requireRemovalApproval and names the flows', async () => {
-    const original = setup({ schedule: { cron: 'every:1h' } });
-    await createFlowScheduler({ db: pg.db, ...original, logger }).syncSchedules();
+    const deployment = await seedSchedule();
     // An incomplete registry: the flow module failed to load or its export was renamed.
-    const incomplete = createFlowScheduler({
-      db: pg.db,
-      engine: original.engine,
-      registry: new FlowRegistry(),
-      logger,
-      requireRemovalApproval: true,
-    });
+    const incomplete = createFlowScheduler({ ...deployment, requireRemovalApproval: true });
     const preview = await incomplete.reconcileSchedules();
     expect(preview.changes).toMatchObject([{ flowName: 'test', action: 'remove' }]);
     await expect(
@@ -661,9 +690,7 @@ describe('durable scheduler', () => {
   });
 });
 
-it('rejects invalid cron and uses consistent stepped and weekday semantics', () => {
-  expect(() => computeNextRun('not-a-cron', new Date())).toThrow();
-  expect(() => computeNextRun('every:0m', new Date())).toThrow();
+it('uses consistent stepped and weekday cron semantics', () => {
   expect(
     computeNextRun('5/10 * * * *', new Date('2026-01-01T00:05:00Z'), 'UTC').toISOString(),
   ).toBe('2026-01-01T00:15:00.000Z');
@@ -672,24 +699,25 @@ it('rejects invalid cron and uses consistent stepped and weekday semantics', () 
   );
 });
 
+const testJob = defineCapability({
+  name: 'job',
+  domain: 'test',
+  kind: 'job',
+  input: z.object({ value: z.number() }),
+  output: z.object({}),
+  access: { roles: ['user'], tenantScoped: true },
+  effects: { data: [], events: [], external: [], ai: false },
+  handler: async () => ({}),
+});
+
 describe('durable jobs and replay', () => {
   function jobService(queue: any, identity = auth) {
-    const capability = defineCapability({
-      name: 'job',
-      domain: 'test',
-      kind: 'job',
-      input: z.object({ value: z.number() }),
-      output: z.object({}),
-      access: { roles: ['user'], tenantScoped: true },
-      effects: { data: [], events: [], external: [], ai: false },
-      handler: async () => ({}),
-    });
     return createJobDispatchService({
       db: pg.db,
       jobQueue: queue,
       auth: identity,
       source: 'flow',
-      resolveCapability: () => capability,
+      resolveCapability: () => testJob,
     });
   }
   it('persists a transaction-scoped job before publishing and recovers publication failure', async () => {
@@ -878,16 +906,6 @@ describe('durable jobs and replay', () => {
 });
 
 it('dispatches a job from a real worker flow capability with caller auth and correlation', async () => {
-  const job = defineCapability({
-    name: 'job',
-    domain: 'test',
-    kind: 'job',
-    input: z.object({ value: z.number() }),
-    output: z.object({}),
-    access: { roles: ['user'], tenantScoped: true },
-    effects: { data: [], events: [], external: [], ai: false },
-    handler: async () => ({}),
-  });
   const startJob = defineCapability({
     name: 'startJob',
     domain: 'test',
@@ -899,7 +917,7 @@ it('dispatches a job from a real worker flow capability with caller auth and cor
     handler: async (ctx) => ({ id: await ctx.jobs.enqueue('test.job', { value: 1 }) }),
   });
   const capabilities = new CapabilityRegistry();
-  capabilities.registerAll([job, startJob]);
+  capabilities.registerAll([testJob, startJob]);
   const registry = new FlowRegistry();
   registry.register(
     defineFlow({

@@ -322,8 +322,7 @@ function mapEnergy(energy: DeliveryTone['energy']): number {
 async function resolveElevenLabsClientFactory(
   credentials: VoiceProviderCredentials,
 ): Promise<ElevenLabsClientFactory> {
-  const injected = (credentials.options as Record<string, unknown> | undefined)
-    ?.elevenLabsClientFactory;
+  const injected = credentials.options?.elevenLabsClientFactory;
   if (typeof injected === 'function') {
     return injected as ElevenLabsClientFactory;
   }

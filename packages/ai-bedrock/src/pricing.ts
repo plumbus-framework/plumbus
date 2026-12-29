@@ -75,17 +75,10 @@ export function normalizeBedrockModelId(modelId: string): string {
   return id;
 }
 
-function looksLikeSdkModelId(value: string): boolean {
-  const v = value.trim();
-  if (!v || /\s/.test(v)) return false;
-  return SDK_MODEL_ID_SHAPE.test(v);
-}
-
 function stripPricingSuffixFromId(raw: string): string {
   let id = raw;
   id = id.replace(/-(?:mantle-)?(?:input|output)[_-]tokens.*$/i, '');
   id = id.replace(/-(?:Input|Output|Response)TokenCount.*$/i, '');
-  id = id.replace(/-(?:input|output)_tokens_.*$/i, '');
   return id;
 }
 
@@ -102,8 +95,9 @@ export function extractModelIdFromOfferAttrs(attrs: {
   usagetype?: string;
 }): string | null {
   for (const candidate of [attrs.modelId, attrs.model]) {
-    if (candidate && looksLikeSdkModelId(candidate)) {
-      return normalizeBedrockModelId(stripPricingSuffixFromId(candidate.trim()));
+    const id = candidate?.trim();
+    if (id !== undefined && SDK_MODEL_ID_SHAPE.test(id)) {
+      return normalizeBedrockModelId(stripPricingSuffixFromId(id));
     }
   }
   const usage = attrs.usagetype ?? '';
@@ -382,6 +376,16 @@ export function parseAwsOfferRates(offers: OfferJson[]): Map<string, BedrockMode
   return rates;
 }
 
+const finiteRate = z.number().finite().nonnegative();
+const PricingRateSchema = z.object({
+  inputPerMTok: finiteRate,
+  outputPerMTok: finiteRate,
+  cacheReadPerMTok: finiteRate.optional(),
+  cacheWritePerMTok: finiteRate.optional(),
+  globalInputPerMTok: finiteRate.optional(),
+  globalOutputPerMTok: finiteRate.optional(),
+});
+
 export function parsePricingFile(raw: unknown): Map<string, BedrockModelRate> {
   if (raw == null || typeof raw !== 'object') {
     throw new Error('Bedrock pricing file must be a JSON object');
@@ -395,53 +399,18 @@ export function parsePricingFile(raw: unknown): Map<string, BedrockModelRate> {
   }
   const rates = new Map<string, BedrockModelRate>();
   for (const [id, rate] of Object.entries(doc.models)) {
-    const finiteRate = z.number().finite().nonnegative();
-    if (
-      !z
-        .object({
-          inputPerMTok: finiteRate,
-          outputPerMTok: finiteRate,
-          cacheReadPerMTok: finiteRate.optional(),
-          cacheWritePerMTok: finiteRate.optional(),
-          globalInputPerMTok: finiteRate.optional(),
-          globalOutputPerMTok: finiteRate.optional(),
-        })
-        .safeParse(rate).success
-    ) {
+    const parsed = PricingRateSchema.safeParse(rate);
+    if (!parsed.success) {
       throw createErrorService().validation(
         `Invalid rate for model "${id}": rates must be finite nonnegative numbers`,
       );
     }
-    if (typeof rate.inputPerMTok !== 'number' || typeof rate.outputPerMTok !== 'number') {
-      throw new Error(
-        `Invalid rate for model "${id}": inputPerMTok and outputPerMTok are required numbers`,
-      );
-    }
-    const parsedRate: BedrockModelRate = {
-      inputPerMTok: rate.inputPerMTok,
-      outputPerMTok: rate.outputPerMTok,
-      kind: rate.kind,
-    };
-    // Optional refinements — omitted keys fall back to multipliers / regional.
-    if (typeof rate.cacheReadPerMTok === 'number') {
-      parsedRate.cacheReadPerMTok = rate.cacheReadPerMTok;
-    }
-    if (typeof rate.cacheWritePerMTok === 'number') {
-      parsedRate.cacheWritePerMTok = rate.cacheWritePerMTok;
-    }
-    if (typeof rate.globalInputPerMTok === 'number') {
-      parsedRate.globalInputPerMTok = rate.globalInputPerMTok;
-    }
-    if (typeof rate.globalOutputPerMTok === 'number') {
-      parsedRate.globalOutputPerMTok = rate.globalOutputPerMTok;
-    }
+    // Keep kind as supplied, including model categories introduced by newer price files.
+    const parsedRate = { ...parsed.data, kind: rate.kind };
     rates.set(id, parsedRate);
     // Also index by normalized family so versioned ids resolve.
     const family = normalizeBedrockModelId(id);
-    const copied = rates.get(id);
-    if (family !== id && copied != null && !rates.has(family)) {
-      rates.set(family, copied);
-    }
+    if (family !== id && !rates.has(family)) rates.set(family, parsedRate);
   }
   return rates;
 }

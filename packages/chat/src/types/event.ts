@@ -12,10 +12,7 @@ export type ChatEvent =
       capabilityName: string;
       confirmationMessage: string;
       expiresAt: string;
-      /** Hash of the capability's input schema at the time the action was
-       * proposed. Clients must echo this back to `chatConfirmAction` so the
-       * server can detect schema drift between propose and confirm. Optional
-       * for wire-compat with pre-0.1.4 servers that did not emit it. */
+      /** Legacy alias of inputSchemaHash. Echo inputSchemaHash to POST /confirm. */
       schemaHash?: string;
       inputSchemaHash?: string;
       projection?: unknown;

@@ -167,11 +167,3 @@ export const behavioralPostGuard: Guard = async (turnCtx, state) => {
   }
   return { decision: 'allow' };
 };
-
-/** Exported for run-turn per-turn budget breach accounting. */
-export async function runBehavioralPostGuard(
-  turnCtx: Parameters<Guard>[0],
-  state: Parameters<Guard>[1],
-): Promise<void> {
-  await behavioralPostGuard(turnCtx, state);
-}

@@ -18,10 +18,10 @@ import type {
   AIDecideConfig,
   AIDocument,
   AIFinalGenerateResult,
+  AIGenerateConfig,
   AIGenerateWithUsageConfig,
   AIService,
   AIStreamEvent,
-  AIToolCallsGenerateResult,
   AIToolEnabledGenerateResult,
 } from '../types/context.js';
 import type { AIReasoningConfig, PromptDefinition, ReasoningEffort } from '../types/prompt.js';
@@ -37,7 +37,6 @@ import {
   type AIToolCall,
   type AIToolChoice,
   type AIToolExecutionOptions,
-  type ChatMessage,
   normalizeFinishReason,
   type ProviderRequest,
   type ProviderAssistantState,
@@ -51,6 +50,7 @@ import {
   AIValidationError,
   generateWithValidation,
   sumUsage,
+  type ValidatedResponse,
   type ValidationRetryConfig,
 } from './validation.js';
 import { zodToProviderJsonSchema } from './zod-to-provider-schema.js';
@@ -486,6 +486,7 @@ export function createAIService(config: AIServiceConfig): AIService {
   }
 
   function buildPromptText(
+    def: PromptDefinition,
     promptName: string,
     input: Record<string, unknown>,
   ): {
@@ -507,11 +508,6 @@ export function createAIService(config: AIServiceConfig): AIService {
      */
     substitutedKeys: Set<string>;
   } {
-    if (!promptRegistry) {
-      // No registry — treat promptName as raw prompt text
-      return { text: promptName, substitutedKeys: new Set() };
-    }
-    const def = promptRegistry.get(promptName);
     // Validate input against prompt input schema
     def.input.parse(input);
 
@@ -556,7 +552,7 @@ export function createAIService(config: AIServiceConfig): AIService {
   function buildBasePrompt(
     promptInfo: {
       text: string;
-      substitutedKeys?: Set<string>;
+      substitutedKeys: Set<string>;
       appendUnsubstitutedInput?: boolean;
     },
     inputForAI: Record<string, unknown>,
@@ -564,10 +560,9 @@ export function createAIService(config: AIServiceConfig): AIService {
     if (promptInfo.appendUnsubstitutedInput === false) {
       return promptInfo.text;
     }
-    const substituted = promptInfo.substitutedKeys ?? new Set<string>();
     const remaining: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(inputForAI)) {
-      if (!substituted.has(key)) {
+      if (!promptInfo.substitutedKeys.has(key)) {
         remaining[key] = value;
       }
     }
@@ -594,47 +589,21 @@ export function createAIService(config: AIServiceConfig): AIService {
     };
   }
 
-  // ── Shared generate implementation (returns data + usage) ──
-  async function _generateCore(params: {
-    prompt: string;
-    input: Record<string, unknown>;
-    messages?: ChatMessage[];
-    validation?: ValidationRetryConfig;
-    signal?: AbortSignal;
-    costContext?: AICostContext;
-    seed?: number;
-    tools?: AITool[];
-    toolChoice?: AIToolChoice;
-    toolExecution?: AIToolExecutionOptions;
-    outputValidation?: 'prompt' | 'none';
-    provider?: string;
-    model?: string;
-    reasoning?: AIReasoningConfig | null;
-    reasoningEffort?: ReasoningEffort | null;
-    cache?: AIPromptCacheOption;
-  }): Promise<AIFinalGenerateResult | AIToolCallsGenerateResult> {
-    const start = performance.now();
-
+  function prepareGeneration(params: AIGenerateWithUsageConfig) {
     const { inputForAI, securityResult } = applyPromptSecurity(params.input);
-
-    // Budget pre-check
     checkBudget();
 
-    // Build prompt
-    const hasPromptDef = promptRegistry?.has(params.prompt);
-    const promptInfo = hasPromptDef
-      ? buildPromptText(params.prompt, inputForAI)
+    const promptDef = promptRegistry?.has(params.prompt)
+      ? promptRegistry.get(params.prompt)
+      : undefined;
+    const promptInfo: ReturnType<typeof buildPromptText> = promptDef
+      ? buildPromptText(promptDef, params.prompt, inputForAI)
       : { text: params.prompt, substitutedKeys: new Set<string>() };
-
-    // Resolve provider: per-call > prompt-level > default
     const activeProvider = resolveProvider(
-      params.provider ?? ('provider' in promptInfo ? promptInfo.provider : undefined),
+      params.provider ?? promptInfo.provider,
       'generate',
       params.costContext,
     );
-
-    // Check if we have a schema to validate against
-    const promptDef = hasPromptDef ? promptRegistry?.get(params.prompt) : undefined;
     const singleTextField = promptDef ? getSingleTextFieldName(promptDef.output) : undefined;
     const responseSchema = getStrictResponseSchema(params.prompt, promptDef);
 
@@ -644,21 +613,6 @@ export function createAIService(config: AIServiceConfig): AIService {
       ? [promptInfo.system, basePrompt].filter((s) => s && String(s).trim().length > 0).join('\n\n')
       : promptInfo.system;
 
-    const toolsEnabled = params.tools !== undefined;
-    const outputValidationNone = params.outputValidation === 'none';
-    const validateToolAnswer =
-      toolsEnabled && params.outputValidation === 'prompt' && Boolean(promptDef);
-    const skipStructuredOutput = (toolsEnabled && !validateToolAnswer) || outputValidationNone;
-    const structuredResponseFormat = promptDef && !singleTextField ? 'json' : undefined;
-    const resolvedReasoning = resolveReasoningOverride(
-      params.reasoning,
-      'reasoning' in promptInfo ? promptInfo.reasoning : undefined,
-    );
-    const resolvedLegacyReasoningEffort =
-      params.reasoning === null || params.reasoningEffort === null
-        ? undefined
-        : (params.reasoningEffort ??
-          ('reasoningEffort' in promptInfo ? promptInfo.reasoningEffort : undefined));
     const request: ProviderRequest = {
       system: mergedSystem || undefined,
       prompt: useMultiTurn ? '' : basePrompt,
@@ -666,17 +620,37 @@ export function createAIService(config: AIServiceConfig): AIService {
       model: params.model ?? promptInfo.model ?? config.defaultModel,
       temperature: promptInfo.temperature,
       maxTokens: promptInfo.maxTokens,
-      reasoning: resolvedReasoning,
-      reasoningEffort: resolvedLegacyReasoningEffort,
-      responseFormat: skipStructuredOutput ? undefined : structuredResponseFormat,
-      responseSchema: skipStructuredOutput ? undefined : responseSchema,
-      structuredOutputTransport: skipStructuredOutput
-        ? undefined
-        : promptDef?.structuredOutputTransport,
+      reasoning: resolveReasoningOverride(params.reasoning, promptInfo.reasoning),
+      reasoningEffort:
+        params.reasoning === null || params.reasoningEffort === null
+          ? undefined
+          : (params.reasoningEffort ?? promptInfo.reasoningEffort),
+      responseSchema,
+      structuredOutputTransport: promptDef?.structuredOutputTransport,
       signal: params.signal,
       seed: params.seed,
       cache: params.cache ?? config.cache,
     };
+    return { activeProvider, request, promptDef, singleTextField, inputForAI, securityResult };
+  }
+
+  async function _generateCore(
+    params: AIGenerateWithUsageConfig & AIGenerateConfig,
+  ): Promise<AIToolEnabledGenerateResult> {
+    const start = performance.now();
+    const { activeProvider, request, promptDef, singleTextField, inputForAI, securityResult } =
+      prepareGeneration(params);
+    const toolsEnabled = params.tools !== undefined;
+    const outputValidationNone = params.outputValidation === 'none';
+    const validateToolAnswer =
+      toolsEnabled && params.outputValidation === 'prompt' && Boolean(promptDef);
+    const skipStructuredOutput = (toolsEnabled && !validateToolAnswer) || outputValidationNone;
+    request.responseFormat =
+      !skipStructuredOutput && promptDef && !singleTextField ? 'json' : undefined;
+    if (skipStructuredOutput) {
+      request.responseSchema = undefined;
+      request.structuredOutputTransport = undefined;
+    }
     if (toolsEnabled) {
       request.tools = params.tools;
       if (params.toolChoice !== undefined) request.toolChoice = params.toolChoice;
@@ -732,15 +706,7 @@ export function createAIService(config: AIServiceConfig): AIService {
             });
           }
         }
-      } else if (outputValidationNone) {
-        // Explicit no-validation path (no tools): return raw content as data.
-        const response = await activeProvider.complete(request);
-        result = { content: response.content };
-        totalUsage = response.usage;
-        cost = response.cost;
-        const nf = normalizeFinishReason(response.finishReason);
-        finalFinishReason = nf === 'tool_calls' ? 'other' : nf;
-      } else if (promptDef) {
+      } else if (promptDef && !outputValidationNone) {
         // Use validated generation
         const validated = await generateWithValidation(activeProvider, request, promptDef.output, {
           ...config.validation,
@@ -757,7 +723,7 @@ export function createAIService(config: AIServiceConfig): AIService {
       } else {
         // Raw generation
         const response = await activeProvider.complete(request);
-        result = response.content;
+        result = outputValidationNone ? { content: response.content } : response.content;
         totalUsage = response.usage;
         cost = response.cost;
         const nf = normalizeFinishReason(response.finishReason);
@@ -768,7 +734,7 @@ export function createAIService(config: AIServiceConfig): AIService {
         err,
         request,
         start,
-        hasPromptDef ? params.prompt : undefined,
+        promptDef ? params.prompt : undefined,
       );
       throw err;
     }
@@ -781,13 +747,11 @@ export function createAIService(config: AIServiceConfig): AIService {
       {
         model: resolvedModel,
         provider: activeProvider.name,
-        promptName: hasPromptDef ? params.prompt : undefined,
+        promptName: promptDef ? params.prompt : undefined,
         operation: 'generate',
         usage: totalUsage,
         cost: cost ?? null,
         latencyMs,
-        tenantId: config.budget?.tenantId,
-        actor: config.budget?.actor,
         status: 'success',
       },
       params.costContext,
@@ -798,7 +762,7 @@ export function createAIService(config: AIServiceConfig): AIService {
     if (explainability) {
       explainability.record({
         operation: 'generate',
-        promptName: hasPromptDef ? params.prompt : undefined,
+        promptName: promptDef ? params.prompt : undefined,
         model: resolvedModel,
         provider: activeProvider.name,
         input: inputForAI,
@@ -864,13 +828,78 @@ export function createAIService(config: AIServiceConfig): AIService {
     },
   ): Promise<AIToolEnabledGenerateResult<T>>;
   function generateWithUsage(
-    config: AIGenerateWithUsageConfig & {
-      tools?: AITool[];
-      toolChoice?: AIToolChoice;
-      toolExecution?: AIToolExecutionOptions;
-    },
-  ): Promise<AIFinalGenerateResult | AIToolCallsGenerateResult> {
+    config: AIGenerateWithUsageConfig & AIGenerateConfig,
+  ): Promise<AIToolEnabledGenerateResult> {
     return _generateCore(config);
+  }
+
+  async function runTextOperation<T>(
+    params: Pick<Parameters<AIService['extract']>[0], 'text' | 'signal' | 'costContext'>,
+    options: {
+      operation: 'extract' | 'classify';
+      provider?: string;
+      model?: string;
+      schema: z.ZodType<T>;
+      system: string;
+      prompt: (text: string) => string;
+      labels?: string[];
+      project?: (data: T) => T;
+    },
+  ): Promise<T> {
+    const start = performance.now();
+    const { inputForAI, securityResult } = applyPromptSecurity({ text: params.text });
+    const textForAI = String(inputForAI.text);
+    checkBudget();
+
+    const { operation, schema } = options;
+    const activeProvider = resolveProvider(options.provider, operation, params.costContext);
+    const request: ProviderRequest = {
+      system: options.system,
+      prompt: options.prompt(textForAI),
+      model: options.model ?? config.defaultModel,
+      responseFormat: 'json',
+      responseSchema: config.enableStrictStructuredOutputs
+        ? zodToProviderJsonSchema(schema, { promptName: operation }).schema
+        : undefined,
+      signal: params.signal,
+    };
+
+    let validated: ValidatedResponse<T>;
+    try {
+      validated = await generateWithValidation(activeProvider, request, schema, {
+        ...config.validation,
+        model: request.model,
+        provider: activeProvider.name,
+      });
+    } catch (err) {
+      await activeProvider.recordFailure(err, request, start);
+      throw err;
+    }
+
+    const invocation = {
+      operation,
+      model: activeProvider.modelFor(request),
+      provider: activeProvider.name,
+      usage: validated.usage,
+      latencyMs: performance.now() - start,
+    };
+    const result = options.project ? options.project(validated.data) : validated.data;
+    await recordProviderCost(
+      { ...invocation, cost: validated.cost ?? null, status: 'success' },
+      params.costContext,
+      false,
+    );
+
+    explainability?.record({
+      ...invocation,
+      input: operation === 'classify' ? { labels: options.labels, ...inputForAI } : inputForAI,
+      securityWarnings: securityResult?.warnings.map((warning) => warning.message),
+      output: result,
+      validation: { passed: validated.attempts === 1, attempts: validated.attempts },
+      actor: config.budget?.actor,
+      tenantId: config.budget?.tenantId,
+    });
+    return result;
   }
 
   /** The decision providers, behind the spending limits when there are any. */
@@ -960,20 +989,7 @@ export function createAIService(config: AIServiceConfig): AIService {
       return executeDecision<Q>(params, 'decide');
     },
 
-    async generate(params: {
-      prompt: string;
-      input: Record<string, unknown>;
-      messages?: ChatMessage[];
-      validation?: ValidationRetryConfig;
-      signal?: AbortSignal;
-      costContext?: AICostContext;
-      seed?: number;
-      provider?: string;
-      model?: string;
-      reasoning?: AIReasoningConfig | null;
-      reasoningEffort?: ReasoningEffort | null;
-      cache?: AIPromptCacheOption;
-    }): Promise<Record<string, any>> {
+    async generate(params) {
       const result = await _generateCore(params);
       if (result.finishReason === 'tool_calls') {
         throw new Error(
@@ -985,69 +1001,15 @@ export function createAIService(config: AIServiceConfig): AIService {
 
     generateWithUsage,
 
-    async *streamGenerate(params: {
-      prompt: string;
-      input: Record<string, unknown>;
-      /**
-       * Optional native multi-turn conversation history. When supplied, the
-       * provider receives `[system?, ...messages]` instead of a single user
-       * message built from the rendered prompt. The rendered description
-       * (`buildBasePrompt`) is merged into `system` so per-turn context is
-       * not lost. Callers should ensure the LAST entry in `messages` is a
-       * `user` turn (the latest input).
-       */
-      messages?: ChatMessage[];
-      signal?: AbortSignal;
-      costContext?: AICostContext;
-      provider?: string;
-      model?: string;
-      reasoning?: AIReasoningConfig | null;
-      reasoningEffort?: ReasoningEffort | null;
-      /**
-       * Deterministic sampling seed forwarded to providers that support it
-       * (OpenAI-compatible, including xAI/Grok). Combined with temperature 0
-       * in the prompt definition, produces reproducible output. Silently
-       * ignored by providers that do not support seeding.
-       */
-      seed?: number;
-      /**
-       * Explicit prompt caching for Anthropic / Bedrock. Overrides the service
-       * default when set. OpenAI ignores this option.
-       */
-      cache?: AIPromptCacheOption;
-    }): AsyncIterable<AIStreamEvent> {
+    async *streamGenerate(params): AsyncIterable<AIStreamEvent> {
       const streamStart = performance.now();
-      const { inputForAI, securityResult } = applyPromptSecurity(params.input);
+      const { activeProvider, request, promptDef, singleTextField, inputForAI, securityResult } =
+        prepareGeneration(params);
       const streamSecurityWarnings = securityResult?.warnings.map((w) => w.message);
-
-      // Budget pre-check
-      checkBudget();
-
-      // Build prompt
-      const hasPromptDef = promptRegistry?.has(params.prompt);
-      const promptInfo = hasPromptDef
-        ? buildPromptText(params.prompt, inputForAI)
-        : { text: params.prompt, substitutedKeys: new Set<string>() };
-
-      // Resolve provider
-      const activeProvider = resolveProvider(
-        params.provider ?? ('provider' in promptInfo ? promptInfo.provider : undefined),
-        'generate',
-        params.costContext,
-      );
-
-      // Detect if the output schema is a simple single-string-field object
-      // (e.g. z.object({ question: z.string() })). If so, stream plain text
-      // so the user sees readable words instead of JSON tokens.
-      const promptDef = hasPromptDef ? promptRegistry?.get(params.prompt) : undefined;
-      const singleTextField = promptDef ? getSingleTextFieldName(promptDef.output) : undefined;
-      // Bare `z.string()` outputs are text mode too — same contract as the
-      // non-streaming path, which returns the raw string as `data`.
-      const bareTextOutput = promptDef ? promptDef.output instanceof z.ZodString : false;
-      const streamTextMode = singleTextField !== undefined || bareTextOutput;
-      const responseSchema = getStrictResponseSchema(params.prompt, promptDef);
-
-      const basePrompt = buildBasePrompt(promptInfo, inputForAI);
+      const streamTextMode =
+        singleTextField !== undefined || promptDef?.output instanceof z.ZodString;
+      request.responseFormat = streamTextMode ? 'text' : 'json';
+      if (streamTextMode) request.responseSchema = undefined;
 
       // The text-mode brevity hint is the right default for Q&A-style prompts
       // (it stops the model from accidentally wrapping a one-line answer in
@@ -1055,54 +1017,16 @@ export function createAIService(config: AIServiceConfig): AIService {
       // brevity instruction and collapse long-form outputs into bullet
       // points. Prompts can opt out via `disableTextModeBrevityHint: true`
       // when they own their own length contract in the prompt body.
-      const skipTextBrevityHint = promptDef?.disableTextModeBrevityHint === true;
-
-      const useMultiTurn = Boolean(params.messages && params.messages.length > 0);
-      const promptForProvider = useMultiTurn
-        ? ''
-        : streamTextMode
-          ? skipTextBrevityHint
-            ? basePrompt
-            : `${basePrompt}\n\nRespond with ONLY the plain text content. Do NOT wrap your response in JSON or any other format.`
-          : !responseSchema && !basePrompt.toLowerCase().includes('json')
-            ? `${basePrompt}\n\nRespond with a valid JSON object.`
-            : basePrompt;
-
-      const mergedSystem = useMultiTurn
-        ? [promptInfo.system, basePrompt]
-            .filter((s) => s && String(s).trim().length > 0)
-            .join('\n\n')
-        : promptInfo.system;
-
-      const resolvedReasoning = resolveReasoningOverride(
-        params.reasoning,
-        'reasoning' in promptInfo ? promptInfo.reasoning : undefined,
-      );
-      const resolvedLegacyReasoningEffort =
-        params.reasoning === null || params.reasoningEffort === null
-          ? undefined
-          : (params.reasoningEffort ??
-            ('reasoningEffort' in promptInfo ? promptInfo.reasoningEffort : undefined));
-
-      const request: ProviderRequest = {
-        system: mergedSystem || undefined,
-        prompt: promptForProvider,
-        // Native multi-turn: when caller supplies a messages array, providers
-        // use it verbatim and ignore `prompt`. Otherwise legacy single-user
-        // mode applies.
-        messages: params.messages,
-        model: params.model ?? promptInfo.model ?? config.defaultModel,
-        temperature: promptInfo.temperature,
-        maxTokens: promptInfo.maxTokens,
-        reasoning: resolvedReasoning,
-        reasoningEffort: resolvedLegacyReasoningEffort,
-        responseFormat: streamTextMode ? 'text' : 'json',
-        responseSchema: streamTextMode ? undefined : responseSchema,
-        structuredOutputTransport: promptDef?.structuredOutputTransport,
-        signal: params.signal,
-        seed: params.seed,
-        cache: params.cache ?? config.cache,
-      };
+      if (!request.messages?.length) {
+        if (streamTextMode) {
+          if (promptDef?.disableTextModeBrevityHint !== true) {
+            request.prompt +=
+              '\n\nRespond with ONLY the plain text content. Do NOT wrap your response in JSON or any other format.';
+          }
+        } else if (!request.responseSchema && !request.prompt.toLowerCase().includes('json')) {
+          request.prompt += '\n\nRespond with a valid JSON object.';
+        }
+      }
 
       const resolvedModel = activeProvider.modelFor(request);
 
@@ -1130,13 +1054,11 @@ export function createAIService(config: AIServiceConfig): AIService {
               {
                 model: resolvedModel,
                 provider: activeProvider.name,
-                promptName: hasPromptDef ? params.prompt : undefined,
+                promptName: promptDef ? params.prompt : undefined,
                 operation: 'generate',
                 usage: streamUsage ?? { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
                 cost: streamProviderCost ?? null,
                 latencyMs: performance.now() - streamStart,
-                tenantId: config.budget?.tenantId,
-                actor: config.budget?.actor,
                 status: 'failed',
                 errorMessage: event.error,
               },
@@ -1155,13 +1077,11 @@ export function createAIService(config: AIServiceConfig): AIService {
           {
             model: resolvedModel,
             provider: activeProvider.name,
-            promptName: hasPromptDef ? params.prompt : undefined,
+            promptName: promptDef ? params.prompt : undefined,
             operation: 'generate',
             usage: errUsage,
             cost: streamProviderCost ?? null,
             latencyMs: performance.now() - streamStart,
-            tenantId: config.budget?.tenantId,
-            actor: config.budget?.actor,
             status: getTypedAIErrorStatus(err),
             errorMessage: err instanceof Error ? err.message : String(err),
           },
@@ -1200,13 +1120,11 @@ export function createAIService(config: AIServiceConfig): AIService {
           {
             model: resolvedModel,
             provider: activeProvider.name,
-            promptName: hasPromptDef ? params.prompt : undefined,
+            promptName: promptDef ? params.prompt : undefined,
             operation: 'generate',
             usage: failureUsage,
             cost: streamCost ?? null,
             latencyMs: 0,
-            tenantId: config.budget?.tenantId,
-            actor: config.budget?.actor,
             status: 'incomplete',
             errorMessage: `stream stopped before completing output: ${reason}`,
           },
@@ -1228,13 +1146,11 @@ export function createAIService(config: AIServiceConfig): AIService {
           {
             model: resolvedModel,
             provider: activeProvider.name,
-            promptName: hasPromptDef ? params.prompt : undefined,
+            promptName: promptDef ? params.prompt : undefined,
             operation: 'generate',
             usage: streamUsage ?? { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
             cost: streamCost ?? null,
             latencyMs: performance.now() - streamStart,
-            tenantId: config.budget?.tenantId,
-            actor: config.budget?.actor,
             status: 'success',
           },
           params.costContext,
@@ -1242,7 +1158,7 @@ export function createAIService(config: AIServiceConfig): AIService {
         if (explainability && streamSecurityWarnings?.length) {
           explainability.record({
             operation: 'generate',
-            promptName: hasPromptDef ? params.prompt : undefined,
+            promptName: promptDef ? params.prompt : undefined,
             model: resolvedModel,
             provider: activeProvider.name,
             input: inputForAI,
@@ -1288,13 +1204,11 @@ export function createAIService(config: AIServiceConfig): AIService {
               {
                 model: resolvedModel,
                 provider: activeProvider.name,
-                promptName: hasPromptDef ? params.prompt : undefined,
+                promptName: promptDef ? params.prompt : undefined,
                 operation: 'generate',
                 usage: failureUsage,
                 cost: streamCost ?? null,
                 latencyMs: 0,
-                tenantId: config.budget?.tenantId,
-                actor: config.budget?.actor,
                 status: 'failed',
                 errorMessage: `stream-validation failed and fallback disabled: ${errMsg}`,
               },
@@ -1342,14 +1256,12 @@ export function createAIService(config: AIServiceConfig): AIService {
           {
             model: resolvedModel,
             provider: activeProvider.name,
-            promptName: hasPromptDef ? params.prompt : undefined,
+            promptName: promptDef ? params.prompt : undefined,
             operation: 'generate',
             fallbackUsed: validationFellBackToNonStreaming || undefined,
             usage: successUsage,
             cost: successCost ?? null,
             latencyMs: 0,
-            tenantId: config.budget?.tenantId,
-            actor: config.budget?.actor,
             status: 'success',
           },
           params.costContext,
@@ -1369,13 +1281,11 @@ export function createAIService(config: AIServiceConfig): AIService {
           {
             model: resolvedModel,
             provider: activeProvider.name,
-            promptName: hasPromptDef ? params.prompt : undefined,
+            promptName: promptDef ? params.prompt : undefined,
             operation: 'generate',
             usage: streamUsage ?? { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
             cost: streamCost ?? null,
             latencyMs: 0,
-            tenantId: config.budget?.tenantId,
-            actor: config.budget?.actor,
             status: 'success',
           },
           params.costContext,
@@ -1384,82 +1294,14 @@ export function createAIService(config: AIServiceConfig): AIService {
       }
     },
 
-    async extract(params: {
-      schema: z.ZodTypeAny;
-      text: string;
-      signal?: AbortSignal;
-      costContext?: AICostContext;
-    }): Promise<Record<string, any>> {
-      const start = performance.now();
-      const { inputForAI, securityResult } = applyPromptSecurity({ text: params.text });
-      const textForAI = String(inputForAI.text);
-
-      checkBudget();
-
-      // extract uses default provider (no prompt-level routing)
-      const activeProvider = resolveProvider(undefined, 'extract', params.costContext);
-
-      const systemPrompt =
-        'Extract structured data from the following text. Return valid JSON matching the required schema.';
-      const request: ProviderRequest = {
-        system: systemPrompt,
-        prompt: textForAI,
-        model: config.defaultModel,
-        responseFormat: 'json',
-        responseSchema: config.enableStrictStructuredOutputs
-          ? zodToProviderJsonSchema(params.schema, { promptName: 'extract' }).schema
-          : undefined,
-        signal: params.signal,
-      };
-
-      let validated: import('./validation.js').ValidatedResponse<Record<string, any>>;
-      try {
-        validated = (await generateWithValidation(activeProvider, request, params.schema, {
-          ...config.validation,
-          model: request.model,
-          provider: activeProvider.name,
-        })) as import('./validation.js').ValidatedResponse<Record<string, any>>;
-      } catch (err) {
-        await activeProvider.recordFailure(err, request, start);
-        throw err;
-      }
-
-      const resolvedModel = activeProvider.modelFor(request);
-      const latencyMs = performance.now() - start;
-
-      await recordProviderCost(
-        {
-          model: resolvedModel,
-          provider: activeProvider.name,
-          operation: 'extract',
-          usage: validated.usage,
-          cost: validated.cost ?? null,
-          latencyMs,
-          tenantId: config.budget?.tenantId,
-          actor: config.budget?.actor,
-          status: 'success',
-        },
-        params.costContext,
-        false,
-      );
-
-      if (explainability) {
-        explainability.record({
-          operation: 'extract',
-          model: resolvedModel,
-          provider: activeProvider.name,
-          input: inputForAI,
-          securityWarnings: securityResult?.warnings.map((warning) => warning.message),
-          output: validated.data,
-          usage: validated.usage,
-          validation: { passed: validated.attempts === 1, attempts: validated.attempts },
-          actor: config.budget?.actor,
-          tenantId: config.budget?.tenantId,
-          latencyMs,
-        });
-      }
-
-      return validated.data;
+    async extract(params) {
+      return runTextOperation<Record<string, any>>(params, {
+        operation: 'extract',
+        schema: params.schema,
+        system:
+          'Extract structured data from the following text. Return valid JSON matching the required schema.',
+        prompt: (text) => text,
+      });
     },
 
     async classify(params: Parameters<AIService['classify']>[0]): Promise<string[]> {
@@ -1522,91 +1364,20 @@ export function createAIService(config: AIServiceConfig): AIService {
         throw createErrorService().validation(
           'Classification threshold requires a decision provider',
         );
-      const start = performance.now();
-      const { inputForAI, securityResult } = applyPromptSecurity({ text: params.text });
-      const textForAI = String(inputForAI.text);
-
-      checkBudget();
-
-      // Text classification retains its existing path, with optional per-call routing.
-      const activeProvider = resolveProvider(provider, 'classify', params.costContext);
-      const requestedModel = model ?? config.defaultModel;
-
-      const systemPrompt =
-        'Classify the following text into one or more of the provided labels. Return a JSON array of matching label strings.';
-      const request: ProviderRequest = {
-        system: systemPrompt,
-        prompt: `Labels: ${JSON.stringify(params.labels)}\n\nText: ${textForAI}`,
-        model: requestedModel,
-        responseFormat: 'json',
-        responseSchema: config.enableStrictStructuredOutputs
-          ? zodToProviderJsonSchema(z.array(z.string()), { promptName: 'classify' }).schema
-          : undefined,
-        signal: params.signal,
-      };
-
-      const schema = z.array(z.string());
-      let validated: Awaited<ReturnType<typeof generateWithValidation<string[]>>>;
-      try {
-        validated = await generateWithValidation(activeProvider, request, schema, {
-          ...config.validation,
-          model: request.model,
-          provider: activeProvider.name,
-        });
-      } catch (err) {
-        await activeProvider.recordFailure(err, request, start);
-        throw err;
-      }
-
-      const resolvedModel = activeProvider.modelFor(request);
-      const latencyMs = performance.now() - start;
-
-      // Filter to only valid labels
-      const result = validated.data.filter((l: string) => params.labels.includes(l));
-
-      await recordProviderCost(
-        {
-          model: resolvedModel,
-          provider: activeProvider.name,
-          operation: 'classify',
-          usage: validated.usage,
-          cost: validated.cost ?? null,
-          latencyMs,
-          tenantId: config.budget?.tenantId,
-          actor: config.budget?.actor,
-          status: 'success',
-        },
-        params.costContext,
-        false,
-      );
-
-      if (explainability) {
-        explainability.record({
-          operation: 'classify',
-          model: resolvedModel,
-          provider: activeProvider.name,
-          input: { labels: params.labels, ...inputForAI },
-          securityWarnings: securityResult?.warnings.map((warning) => warning.message),
-          output: result,
-          usage: validated.usage,
-          validation: { passed: validated.attempts === 1, attempts: validated.attempts },
-          actor: config.budget?.actor,
-          tenantId: config.budget?.tenantId,
-          latencyMs,
-        });
-      }
-
-      return result;
+      return runTextOperation(params, {
+        operation: 'classify',
+        provider,
+        model,
+        schema: z.array(z.string()),
+        system:
+          'Classify the following text into one or more of the provided labels. Return a JSON array of matching label strings.',
+        prompt: (textForAI) => `Labels: ${JSON.stringify(params.labels)}\n\nText: ${textForAI}`,
+        labels: params.labels,
+        project: (labels) => labels.filter((label) => params.labels.includes(label)),
+      });
     },
 
-    async retrieve(params: {
-      query: string;
-      corpus?: string;
-      filter?: Record<string, unknown>;
-      limit?: number;
-      minScore?: number;
-      signal?: AbortSignal;
-    }): Promise<AIDocument[]> {
+    async retrieve(params): Promise<AIDocument[]> {
       if (!ragPipeline) {
         throw new Error('RAG pipeline not configured — cannot perform retrieval');
       }

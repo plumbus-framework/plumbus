@@ -103,19 +103,11 @@ function validateFieldValue(
       return null;
 
     case 'enum':
-      if (typeof value !== 'string') {
+      if (typeof value !== 'string' || !descriptor.values.includes(value)) {
         return {
           field: fieldName,
           expected: `enum(${descriptor.values.join('|')})`,
-          actual: typeof value,
-          value,
-        };
-      }
-      if (!descriptor.values.includes(value)) {
-        return {
-          field: fieldName,
-          expected: `enum(${descriptor.values.join('|')})`,
-          actual: `"${value}"`,
+          actual: typeof value === 'string' ? `"${value}"` : typeof value,
           value,
         };
       }

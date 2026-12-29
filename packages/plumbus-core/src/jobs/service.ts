@@ -1,3 +1,4 @@
+import { getRowsAffected } from '../runtime/rows-affected.js';
 import { and, eq, lt } from 'drizzle-orm';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import type { AuthContext } from '../types/security.js';
@@ -38,26 +39,13 @@ function rowToRecord(row: typeof jobExecutionsTable.$inferSelect): JobExecutionR
   };
 }
 
-function getRowsAffected(result: unknown): number {
-  const r = result as { rowCount?: unknown; count?: unknown; length?: unknown } | null | undefined;
-  if (typeof r?.rowCount === 'number') return r.rowCount;
-  if (typeof r?.count === 'number') return r.count;
-  if (typeof r?.length === 'number') return r.length;
-  return 0;
-}
-
 /**
  * True unless the driver reports that the update matched no row. A result shape without a
  * row count counts as written, so a driver this module does not know never suppresses a
  * job's completion hook.
  */
 function wroteRow(result: unknown): boolean {
-  const r = result as { rowCount?: unknown; count?: unknown; length?: unknown } | null | undefined;
-  const known =
-    typeof r?.rowCount === 'number' ||
-    typeof r?.count === 'number' ||
-    typeof r?.length === 'number';
-  return !known || getRowsAffected(result) > 0;
+  return getRowsAffected(result, 1) > 0;
 }
 
 /** Identifies one claim of a job (see `claimForExecution`). */

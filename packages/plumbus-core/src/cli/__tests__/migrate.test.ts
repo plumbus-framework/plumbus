@@ -11,22 +11,15 @@ const mockReadFileSync = vi.fn((_p: string, _o?: any) => '{}');
 
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
-  return {
+  const fs = {
     ...actual,
     mkdirSync: (p: string, o?: any) => mockMkdirSync(p, o),
     writeFileSync: (p: string, d: string, o?: any) => mockWriteFileSync(p, d, o),
     existsSync: (p: string) => mockExistsSync(p),
     readdirSync: (p: string) => mockReaddirSync(p),
     readFileSync: (p: string, o?: any) => mockReadFileSync(p, o),
-    default: {
-      ...actual,
-      mkdirSync: (p: string, o?: any) => mockMkdirSync(p, o),
-      writeFileSync: (p: string, d: string, o?: any) => mockWriteFileSync(p, d, o),
-      existsSync: (p: string) => mockExistsSync(p),
-      readdirSync: (p: string) => mockReaddirSync(p),
-      readFileSync: (p: string, o?: any) => mockReadFileSync(p, o),
-    },
   };
+  return { ...fs, default: fs };
 });
 
 vi.mock('../discover.js', () => ({
@@ -148,9 +141,48 @@ import {
   rollbackLastMigration,
 } from '../../data/migration.js';
 import { registerDbCommand, registerMigrateCommand } from '../commands/migrate.js';
-import { discoverResources } from '../discover.js';
+import { type DiscoveredResources, discoverResources } from '../discover.js';
 
 // ── Helpers ──
+
+function trigramResources(): DiscoveredResources {
+  return {
+    capabilities: [],
+    entities: [
+      {
+        name: 'Doc',
+        fields: {
+          id: { type: 'id', options: {} },
+          body: { type: 'string', options: {} },
+        },
+        indexes: [{ columns: ['body'], method: 'gin', opclass: 'gin_trgm_ops' }],
+      },
+    ],
+    flows: [],
+    events: [],
+    prompts: [],
+    translations: [],
+    schemas: {},
+  };
+}
+
+function noSchemaChanges() {
+  return {
+    hasDataLoss: false,
+    warnings: [],
+    statementsToExecute: [],
+    apply: vi.fn(async () => {}),
+  };
+}
+
+function jsonOutput() {
+  // Some commands print progress before the JSON result.
+  const results = vi
+    .mocked(console.log)
+    .mock.calls.filter(([line]) => String(line).trimStart().startsWith('{'));
+  expect(results).toHaveLength(1);
+  return JSON.parse(String(results[0]?.[0]));
+}
 
 function createTestProgram() {
   const program = new Command();
@@ -161,18 +193,20 @@ function createTestProgram() {
 }
 
 beforeEach(() => {
+  vi.clearAllMocks();
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  const error = vi.spyOn(console, 'error').mockImplementation(() => {});
   const previous = process.exitCode;
   process.exitCode = undefined;
   return () => {
     process.exitCode = previous;
+    log.mockRestore();
+    error.mockRestore();
   };
 });
 
 describe('plumbus migrate', () => {
   beforeEach(() => {
-    vi.clearAllMocks();
-    vi.spyOn(console, 'log').mockImplementation(() => {});
-    vi.spyOn(console, 'error').mockImplementation(() => {});
     // Reset fs mocks to safe defaults
     mockExistsSync.mockReturnValue(false);
     mockReaddirSync.mockReturnValue([]);
@@ -190,9 +224,7 @@ describe('plumbus migrate', () => {
     });
     await createTestProgram().parseAsync(['node', 'plumbus', 'migrate', command, '--json']);
     expect(process.exitCode).toBe(1);
-    expect(console.log).toHaveBeenCalledWith(
-      expect.stringContaining('Could not connect to database'),
-    );
+    expect(jsonOutput().error).toContain('Could not connect to database');
   });
 
   it.each([
@@ -211,7 +243,7 @@ describe('plumbus migrate', () => {
       '--json',
     ]);
     expect(process.exitCode).toBe(1);
-    expect(console.log).toHaveBeenCalledWith(expect.stringContaining('creation failed'));
+    expect(jsonOutput().error).toContain('creation failed');
     expect(applyMigrations).not.toHaveBeenCalled();
     expect(pushSchema).not.toHaveBeenCalled();
   });
@@ -225,6 +257,30 @@ describe('plumbus migrate', () => {
     expect(vi.mocked(postgres).mock.results[0]?.value.end).toHaveBeenCalledOnce();
   });
 
+  it.each([
+    ['generate', 'generated'],
+    ['push', 'pushed'],
+  ])('includes framework schemas in %s without app entities', async (command, status) => {
+    const migration =
+      await vi.importActual<typeof import('../../data/migration.js')>('../../data/migration.js');
+    vi.mocked(discoverResources).mockResolvedValueOnce({
+      capabilities: [],
+      entities: [],
+      flows: [],
+      events: [],
+      prompts: [],
+      translations: [],
+      schemas: {},
+    });
+    vi.mocked(collectSchemas).mockImplementationOnce(migration.collectSchemas);
+    await createTestProgram().parseAsync(['node', 'plumbus', 'migrate', command, '--json']);
+    expect(collectSchemas).toHaveBeenCalledWith([], {});
+    const generator = command === 'generate' ? generateDrizzleJson : pushSchema;
+    expect(vi.mocked(generator).mock.calls[0]?.[0]).toHaveProperty('__audit_records');
+    expect(jsonOutput().status).toBe(status);
+    expect(process.exitCode).toBeUndefined();
+  });
+
   describe('migrate generate', () => {
     it('discovers entities and generates migration SQL', async () => {
       const program = createTestProgram();
@@ -236,23 +292,7 @@ describe('plumbus migrate', () => {
     });
 
     it('prepends CREATE EXTENSION IF NOT EXISTS "pg_trgm" with breakpoint when trigram index is generated', async () => {
-      vi.mocked(discoverResources).mockResolvedValueOnce({
-        capabilities: [],
-        entities: [
-          {
-            name: 'Doc',
-            fields: {
-              id: { type: 'id', options: {} },
-              body: { type: 'string', options: {} },
-            },
-            indexes: [{ columns: ['body'], method: 'gin', opclass: 'gin_trgm_ops' }],
-          } as any,
-        ],
-        flows: [],
-        events: [],
-        prompts: [],
-        translations: [],
-      } as any);
+      vi.mocked(discoverResources).mockResolvedValueOnce(trigramResources());
       vi.mocked(generateMigration).mockResolvedValueOnce([
         'CREATE INDEX "doc_body_gin_12345678_idx" ON "doc" USING gin ("body" gin_trgm_ops);',
       ]);
@@ -270,21 +310,10 @@ describe('plumbus migrate', () => {
       );
     });
 
-    it('warns when no entities are found', async () => {
-      vi.mocked(collectSchemas).mockReturnValueOnce({});
-      const program = createTestProgram();
-      await program.parseAsync(['node', 'plumbus', 'migrate', 'generate']);
-      expect(generateMigration).not.toHaveBeenCalled();
-    });
-
     it('outputs JSON when --json is passed', async () => {
       const program = createTestProgram();
       await program.parseAsync(['node', 'plumbus', 'migrate', 'generate', '--json']);
-      const output = vi
-        .mocked(console.log)
-        .mock.calls.find((c) => typeof c[0] === 'string' && c[0].includes('"status"'));
-      expect(output).toBeDefined();
-      const parsed = JSON.parse(output?.[0] as string);
+      const parsed = jsonOutput();
       expect(parsed.status).toBe('generated');
       expect(process.exitCode).toBeUndefined();
       expect(parsed.statements).toBe(1);
@@ -294,10 +323,7 @@ describe('plumbus migrate', () => {
       vi.mocked(generateMigration).mockResolvedValueOnce([]);
       const program = createTestProgram();
       await program.parseAsync(['node', 'plumbus', 'migrate', 'generate', '--json']);
-      const output = vi
-        .mocked(console.log)
-        .mock.calls.find((c) => typeof c[0] === 'string' && c[0].includes('"no_changes"'));
-      expect(output).toBeDefined();
+      expect(jsonOutput().status).toBe('no_changes');
       expect(process.exitCode).toBeUndefined();
     });
 
@@ -324,10 +350,7 @@ describe('plumbus migrate', () => {
       mockExistsSync.mockReturnValue(false);
       const program = createTestProgram();
       await program.parseAsync(['node', 'plumbus', 'migrate', 'apply', '--json']);
-      const output = vi
-        .mocked(console.log)
-        .mock.calls.find((c) => typeof c[0] === 'string' && c[0].includes('"no_migrations"'));
-      expect(output).toBeDefined();
+      expect(jsonOutput().status).toBe('no_migrations');
       expect(process.exitCode).toBeUndefined();
     });
 
@@ -349,11 +372,7 @@ describe('plumbus migrate', () => {
       await program.parseAsync(['node', 'plumbus', 'migrate', 'apply', '--json']);
 
       expect(applyMigrations).not.toHaveBeenCalled();
-      const output = vi
-        .mocked(console.log)
-        .mock.calls.find((c) => typeof c[0] === 'string' && c[0].includes('"drift"'));
-      expect(output).toBeDefined();
-      const parsed = JSON.parse(output?.[0] as string);
+      const parsed = jsonOutput();
       expect(parsed.status).toBe('drift');
       expect(process.exitCode).toBe(1);
       expect(parsed.conflictingTables).toContain('event_outbox');
@@ -364,22 +383,13 @@ describe('plumbus migrate', () => {
   describe('migrate reconcile', () => {
     it('reconciles migration history when the live schema is already in sync', async () => {
       mockExistsSync.mockReturnValue(true);
-      vi.mocked(pushSchema).mockResolvedValueOnce({
-        hasDataLoss: false,
-        warnings: [],
-        statementsToExecute: [],
-        apply: vi.fn(async () => {}),
-      });
+      vi.mocked(pushSchema).mockResolvedValueOnce(noSchemaChanges());
 
       const program = createTestProgram();
       await program.parseAsync(['node', 'plumbus', 'migrate', 'reconcile', '--json']);
 
       expect(reconcileMigrationHistory).toHaveBeenCalled();
-      const output = vi
-        .mocked(console.log)
-        .mock.calls.find((c) => typeof c[0] === 'string' && c[0].includes('"reconciled"'));
-      expect(output).toBeDefined();
-      const parsed = JSON.parse(output?.[0] as string);
+      const parsed = jsonOutput();
       expect(parsed.status).toBe('reconciled');
       expect(process.exitCode).toBeUndefined();
       expect(parsed.adopted).toBe(1);
@@ -387,12 +397,7 @@ describe('plumbus migrate', () => {
 
     it('supports dry-run mode', async () => {
       mockExistsSync.mockReturnValue(true);
-      vi.mocked(pushSchema).mockResolvedValueOnce({
-        hasDataLoss: false,
-        warnings: [],
-        statementsToExecute: [],
-        apply: vi.fn(async () => {}),
-      });
+      vi.mocked(pushSchema).mockResolvedValueOnce(noSchemaChanges());
       vi.mocked(readPendingMigrations).mockResolvedValueOnce([
         {
           tag: '0002_migration',
@@ -407,11 +412,7 @@ describe('plumbus migrate', () => {
       await program.parseAsync(['node', 'plumbus', 'migrate', 'reconcile', '--dry-run', '--json']);
 
       expect(reconcileMigrationHistory).not.toHaveBeenCalled();
-      const output = vi
-        .mocked(console.log)
-        .mock.calls.find((c) => typeof c[0] === 'string' && c[0].includes('"dry_run"'));
-      expect(output).toBeDefined();
-      const parsed = JSON.parse(output?.[0] as string);
+      const parsed = jsonOutput();
       expect(parsed.status).toBe('dry_run');
       expect(process.exitCode).toBeUndefined();
       expect(parsed.wouldAdopt).toBe(1);
@@ -430,11 +431,7 @@ describe('plumbus migrate', () => {
       await program.parseAsync(['node', 'plumbus', 'migrate', 'reconcile', '--json']);
 
       expect(reconcileMigrationHistory).not.toHaveBeenCalled();
-      const output = vi
-        .mocked(console.log)
-        .mock.calls.find((c) => typeof c[0] === 'string' && c[0].includes('"schema_mismatch"'));
-      expect(output).toBeDefined();
-      const parsed = JSON.parse(output?.[0] as string);
+      const parsed = jsonOutput();
       expect(parsed.status).toBe('schema_mismatch');
       expect(process.exitCode).toBe(1);
       expect(parsed.statementCount).toBe(1);
@@ -450,40 +447,18 @@ describe('plumbus migrate', () => {
       expect(pushSchema).toHaveBeenCalled();
     });
 
-    it('warns when no entities found', async () => {
-      vi.mocked(collectSchemas).mockReturnValueOnce({});
-      const program = createTestProgram();
-      await program.parseAsync(['node', 'plumbus', 'migrate', 'push', '--json']);
-      const output = vi
-        .mocked(console.log)
-        .mock.calls.find((c) => typeof c[0] === 'string' && c[0].includes('"no_entities"'));
-      expect(output).toBeDefined();
-    });
-
     it('reports no changes when pushSchema returns no statements', async () => {
-      vi.mocked(pushSchema).mockResolvedValueOnce({
-        hasDataLoss: false,
-        warnings: [],
-        statementsToExecute: [],
-        apply: vi.fn(async () => {}),
-      });
+      vi.mocked(pushSchema).mockResolvedValueOnce(noSchemaChanges());
       const program = createTestProgram();
       await program.parseAsync(['node', 'plumbus', 'migrate', 'push', '--json']);
-      const output = vi
-        .mocked(console.log)
-        .mock.calls.find((c) => typeof c[0] === 'string' && c[0].includes('"no_changes"'));
-      expect(output).toBeDefined();
+      expect(jsonOutput().status).toBe('no_changes');
       expect(process.exitCode).toBeUndefined();
     });
 
     it('outputs JSON with statement count', async () => {
       const program = createTestProgram();
       await program.parseAsync(['node', 'plumbus', 'migrate', 'push', '--json']);
-      const output = vi
-        .mocked(console.log)
-        .mock.calls.find((c) => typeof c[0] === 'string' && c[0].includes('"pushed"'));
-      expect(output).toBeDefined();
-      const parsed = JSON.parse(output?.[0] as string);
+      const parsed = jsonOutput();
       expect(parsed.status).toBe('pushed');
       expect(process.exitCode).toBeUndefined();
       expect(parsed.statements).toBe(1);
@@ -507,11 +482,7 @@ describe('plumbus migrate', () => {
       await program.parseAsync(['node', 'plumbus', 'migrate', 'push', '--json']);
 
       expect(pushSchema).not.toHaveBeenCalled();
-      const output = vi
-        .mocked(console.log)
-        .mock.calls.find((c) => typeof c[0] === 'string' && c[0].includes('"drift"'));
-      expect(output).toBeDefined();
-      const parsed = JSON.parse(output?.[0] as string);
+      const parsed = jsonOutput();
       expect(parsed.status).toBe('drift');
       expect(process.exitCode).toBe(1);
     });
@@ -524,56 +495,36 @@ describe('plumbus migrate', () => {
       const program = createTestProgram();
       await program.parseAsync(['node', 'plumbus', 'migrate', 'push', '--json']);
 
-      const output = vi
-        .mocked(console.log)
-        .mock.calls.find((c) => typeof c[0] === 'string' && c[0].includes('"drizzleError"'));
-      expect(output).toBeDefined();
-      const parsed = JSON.parse(output?.[0] as string);
+      const parsed = jsonOutput();
+      expect(parsed.status).toBe('error');
+      expect(parsed.drizzleError).toContain('setRawMode');
       expect(parsed.error).toContain('interactive resolution');
       expect(process.exitCode).toBe(1);
       expect(parsed.error).toContain('plumbus migrate reconcile');
     });
 
-    it('ensures required PostgreSQL extensions before pushSchema and surfaces privilege hint on failure', async () => {
-      const trgmResources = {
-        capabilities: [],
-        entities: [
-          {
-            name: 'Doc',
-            fields: {
-              id: { type: 'id', options: {} },
-              body: { type: 'string', options: {} },
-            },
-            indexes: [{ columns: ['body'], method: 'gin', opclass: 'gin_trgm_ops' }],
-          } as any,
-        ],
-        flows: [],
-        events: [],
-        prompts: [],
-        translations: [],
-      } as any;
-
-      vi.mocked(discoverResources).mockResolvedValueOnce(trgmResources);
+    it('ensures required PostgreSQL extensions before pushSchema', async () => {
+      vi.mocked(discoverResources).mockResolvedValueOnce(trigramResources());
       const program = createTestProgram();
       await program.parseAsync(['node', 'plumbus', 'migrate', 'push', '--json']);
 
       expect(mockDrizzleExecute).toHaveBeenCalledTimes(1);
       expect(pushSchema).toHaveBeenCalledTimes(1);
 
-      vi.clearAllMocks();
-      vi.spyOn(console, 'log').mockImplementation(() => {});
-      vi.spyOn(console, 'error').mockImplementation(() => {});
-      vi.mocked(discoverResources).mockResolvedValueOnce(trgmResources);
+      expect(mockDrizzleExecute).toHaveBeenCalledBefore(vi.mocked(pushSchema));
+    });
+
+    it('surfaces the privilege hint when PostgreSQL extension creation fails', async () => {
+      vi.mocked(discoverResources).mockResolvedValueOnce(trigramResources());
       mockDrizzleExecute.mockRejectedValueOnce(new Error('permission denied to create extension'));
 
-      const program2 = createTestProgram();
-      await program2.parseAsync(['node', 'plumbus', 'migrate', 'push', '--json']);
+      await createTestProgram().parseAsync(['node', 'plumbus', 'migrate', 'push', '--json']);
 
       expect(pushSchema).not.toHaveBeenCalled();
-      const errOut = vi
-        .mocked(console.log)
-        .mock.calls.find((c) => typeof c[0] === 'string' && c[0].includes('pg_trgm'));
-      expect(errOut?.[0]).toContain('managed PostgreSQL');
+      const parsed = jsonOutput();
+      expect(parsed.status).toBe('error');
+      expect(parsed.error).toContain('pg_trgm');
+      expect(parsed.error).toContain('managed PostgreSQL');
     });
   });
 
@@ -587,11 +538,8 @@ describe('plumbus migrate', () => {
     it('outputs JSON when --json is passed', async () => {
       const program = createTestProgram();
       await program.parseAsync(['node', 'plumbus', 'migrate', 'rollback', '--json']);
-      const output = vi
-        .mocked(console.log)
-        .mock.calls.find((c) => typeof c[0] === 'string' && c[0].includes('"rolled_back"'));
-      expect(output).toBeDefined();
-      const parsed = JSON.parse(output?.[0] as string);
+      const parsed = jsonOutput();
+      expect(parsed.status).toBe('rolled_back');
       expect(parsed.tag).toBe('0001_init');
       // Machine-readable counterpart to the human warning below.
       expect(parsed.schemaReverted).toBe(false);
@@ -625,21 +573,13 @@ describe('plumbus migrate', () => {
 });
 
 describe('plumbus db', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    vi.spyOn(console, 'log').mockImplementation(() => {});
-    vi.spyOn(console, 'error').mockImplementation(() => {});
-  });
-
   it.each(['create', 'reset'])('signals database %s failures', async (command) => {
     vi.mocked(postgres).mockImplementationOnce(() => {
       throw new Error('maintenance connection failed');
     });
     await createTestProgram().parseAsync(['node', 'plumbus', 'db', command, '--json']);
     expect(process.exitCode).toBe(1);
-    expect(console.log).toHaveBeenCalledWith(
-      expect.stringContaining('maintenance connection failed'),
-    );
+    expect(jsonOutput().error).toContain('maintenance connection failed');
   });
 
   it('fails reset when it cannot reconnect to apply migrations', async () => {
@@ -649,7 +589,7 @@ describe('plumbus db', () => {
     });
     await createTestProgram().parseAsync(['node', 'plumbus', 'db', 'reset', '--json']);
     expect(process.exitCode).toBe(1);
-    expect(console.log).toHaveBeenCalledWith(expect.stringContaining('"status": "error"'));
+    expect(jsonOutput().status).toBe('error');
     expect(console.log).not.toHaveBeenCalledWith(expect.stringContaining('"status": "reset"'));
   });
 
@@ -657,11 +597,7 @@ describe('plumbus db', () => {
     it('creates the application database', async () => {
       const program = createTestProgram();
       await program.parseAsync(['node', 'plumbus', 'db', 'create', '--json']);
-      const output = vi
-        .mocked(console.log)
-        .mock.calls.find((c) => typeof c[0] === 'string' && c[0].includes('"database"'));
-      expect(output).toBeDefined();
-      const parsed = JSON.parse(output?.[0] as string);
+      const parsed = jsonOutput();
       expect(parsed.database).toBe('test_db');
       expect(process.exitCode).toBeUndefined();
     });
@@ -669,11 +605,7 @@ describe('plumbus db', () => {
     it('creates test database when --test is passed', async () => {
       const program = createTestProgram();
       await program.parseAsync(['node', 'plumbus', 'db', 'create', '--test', '--json']);
-      const output = vi
-        .mocked(console.log)
-        .mock.calls.find((c) => typeof c[0] === 'string' && c[0].includes('"testDatabase"'));
-      expect(output).toBeDefined();
-      const parsed = JSON.parse(output?.[0] as string);
+      const parsed = jsonOutput();
       expect(parsed.testDatabase).toBe('test_db_test');
     });
   });
@@ -683,11 +615,8 @@ describe('plumbus db', () => {
       mockExistsSync.mockReturnValue(false);
       const program = createTestProgram();
       await program.parseAsync(['node', 'plumbus', 'db', 'reset', '--json']);
-      const output = vi
-        .mocked(console.log)
-        .mock.calls.find((c) => typeof c[0] === 'string' && c[0].includes('"reset"'));
-      expect(output).toBeDefined();
-      const parsed = JSON.parse(output?.[0] as string);
+      const parsed = jsonOutput();
+      expect(parsed.status).toBe('reset');
       expect(parsed.database).toBe('test_db');
       expect(process.exitCode).toBeUndefined();
     });
@@ -696,11 +625,8 @@ describe('plumbus db', () => {
       mockExistsSync.mockReturnValue(false);
       const program = createTestProgram();
       await program.parseAsync(['node', 'plumbus', 'db', 'reset', '--test', '--json']);
-      const output = vi
-        .mocked(console.log)
-        .mock.calls.find((c) => typeof c[0] === 'string' && c[0].includes('"reset"'));
-      expect(output).toBeDefined();
-      const parsed = JSON.parse(output?.[0] as string);
+      const parsed = jsonOutput();
+      expect(parsed.status).toBe('reset');
       expect(parsed.database).toBe('test_db_test');
     });
   });

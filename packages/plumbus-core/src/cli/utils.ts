@@ -1,6 +1,7 @@
 // ── CLI Utilities ──
 // Shared helpers for CLI commands
 
+import { toKebabCase } from '../api/kebab-case.js';
 import { assertNoSymlinkPath } from './scaffold-validation.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -42,13 +43,7 @@ export function writeFile(filePath: string, content: string, exclusive = false):
   }
 }
 
-/** Convert a string to kebab-case */
-export function toKebabCase(str: string): string {
-  return str
-    .replace(/([a-z])([A-Z])/g, '$1-$2')
-    .replace(/[\s_]+/g, '-')
-    .toLowerCase();
-}
+export { toKebabCase };
 
 /** Skill file basename for a capability (short name or canonical `domain.name`). */
 export function capabilitySkillBasename(ref: { name: string } | string): string {
@@ -71,15 +66,6 @@ export function toPascalCase(str: string): string {
 export function toCamelCase(str: string): string {
   const pascal = toPascalCase(str);
   return pascal.charAt(0).toLowerCase() + pascal.slice(1);
-}
-
-/** Format output as JSON or human-readable */
-export function formatOutput(data: unknown, options: { json?: boolean }): string {
-  if (options.json) {
-    return JSON.stringify(data, null, 2);
-  }
-  if (typeof data === 'string') return data;
-  return JSON.stringify(data, null, 2);
 }
 
 /** Print success message */
@@ -177,7 +163,6 @@ export function detectMonorepoLayout(projectRoot: string = process.cwd()): Monor
   const frontendDir = path.join(projectRoot, 'frontend');
   const sharedTypesDir = path.join(projectRoot, 'libs', 'shared', 'types');
 
-  // Verify it's actually a Plumbus monorepo (backend has the app/ dir structure)
   if (!fs.existsSync(path.join(backendDir, 'package.json'))) {
     return { isMonorepo: false };
   }
@@ -191,6 +176,39 @@ export function detectMonorepoLayout(projectRoot: string = process.cwd()): Monor
 }
 
 // ── Legacy UI structure migration ──
+
+/** Resolve the frontend directory for migration */
+export function resolveFrontendDir(): string | undefined {
+  const layout = detectMonorepoLayout();
+  if (layout.isMonorepo && layout.frontendDir && fs.existsSync(layout.frontendDir)) {
+    return layout.frontendDir;
+  }
+  // Single-project: check for Next.js markers in CWD
+  const cwd = process.cwd();
+  if (
+    fs.existsSync(path.join(cwd, 'next.config.ts')) ||
+    fs.existsSync(path.join(cwd, 'next.config.js')) ||
+    fs.existsSync(path.join(cwd, 'next.config.mjs'))
+  ) {
+    return cwd;
+  }
+  return undefined;
+}
+
+/** Check for stale legacy artifacts without modifying them */
+export function detectLegacyArtifacts(frontendDir: string): string[] {
+  const stale: string[] = [];
+  if (fs.existsSync(path.join(frontendDir, 'generated'))) {
+    stale.push('generated/');
+  }
+  if (fs.existsSync(path.join(frontendDir, 'middleware.ts'))) {
+    stale.push('middleware.ts');
+  }
+  if (fs.existsSync(path.join(frontendDir, 'app', 'api', 'plumbus', '[...path]', 'route.ts'))) {
+    stale.push('app/api/plumbus/[...path]/route.ts');
+  }
+  return stale;
+}
 
 export interface MigrationResult {
   movedFiles: string[];

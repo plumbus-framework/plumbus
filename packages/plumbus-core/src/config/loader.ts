@@ -3,7 +3,7 @@
 // Secrets from env vars (never hardcoded in source).
 
 import { mergeConfig, parseConfigOverrides, type ConfigOverrides } from './overrides.js';
-import { isValidJwtSecret } from '../auth/index.js';
+import { isJwtSecretPlaceholder, isValidJwtSecret } from '../auth/index.js';
 import { ErrorDocUrls, ErrorHints } from '../errors/hints.js';
 import type {
   AIProviderConfig,
@@ -283,15 +283,6 @@ function readBedrockConfig(
   };
 }
 
-function readProviderConfig(
-  env: Record<string, string | undefined>,
-  name: SupportedAiProvider,
-  configured?: AIProviderConfig,
-): AIProviderConfig | undefined {
-  if (name === 'bedrock') return readBedrockConfig(env, configured);
-  return readOpenAiOrAnthropicConfig(env, name, configured);
-}
-
 /** Load openai + anthropic + bedrock provider slots from env. */
 export function loadMultiProviderConfig(
   env: Record<string, string | undefined>,
@@ -308,7 +299,11 @@ function readMultiProviderConfig(
 
   const providers: Record<string, AIProviderConfig> = {};
   for (const name of SUPPORTED_AI_PROVIDERS) {
-    const config = readProviderConfig(env, name, configured?.providers?.[name]);
+    const slot = configured?.providers?.[name];
+    const config =
+      name === 'bedrock'
+        ? readBedrockConfig(env, slot)
+        : readOpenAiOrAnthropicConfig(env, name, slot);
     if (config) {
       providers[name] = config;
     }
@@ -387,15 +382,12 @@ function loadAiSecurityConfig(
   };
 }
 
-// \u2500\u2500 Prompt Model Overrides \u2500\u2500
-
 /** Scan for PROMPT_{NAME}_* env vars and build per-prompt model overrides */
 export function loadPromptOverrides(
   env: Record<string, string | undefined>,
 ): Record<string, PromptModelOverride> | undefined {
   const overrides: Record<string, PromptModelOverride> = {};
 
-  // Scan for PROMPT_{NAME}_PROVIDER or PROMPT_{NAME}_MODEL patterns
   const promptNames = new Set<string>();
   for (const key of Object.keys(env)) {
     const match = /^PROMPT_([A-Z][A-Z0-9_]*)_(PROVIDER|MODEL|TEMPERATURE|MAX_TOKENS)$/.exec(key);
@@ -468,17 +460,6 @@ export function validateConfig(config: PlumbusConfig): ConfigValidationResult {
   }
 
   // Auth
-  const devPlaceholderSecrets = [
-    'development-secret',
-    'development-secret-placeholder-32chars-min',
-  ];
-  if (
-    config.environment === 'production' &&
-    config.auth.secret != null &&
-    devPlaceholderSecrets.includes(config.auth.secret)
-  ) {
-    errors.push('auth.secret must be changed from default in production');
-  }
   if (config.environment === 'production' && !config.auth.secret && !config.auth.jwksUri) {
     if (config.auth.provider === 'custom') {
       warnings.push(
@@ -491,7 +472,9 @@ export function validateConfig(config: PlumbusConfig): ConfigValidationResult {
 
   if (config.auth.secret != null && !isValidJwtSecret(config.auth.secret)) {
     errors.push(
-      'auth.secret must be at least 32 non-padding characters and must not be a development placeholder',
+      config.environment === 'production' && isJwtSecretPlaceholder(config.auth.secret)
+        ? 'auth.secret must be changed from default in production'
+        : 'auth.secret must be at least 32 non-padding characters and must not be a development placeholder',
     );
   }
 

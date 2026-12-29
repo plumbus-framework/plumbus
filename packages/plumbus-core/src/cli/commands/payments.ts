@@ -5,10 +5,10 @@
 // createPayments(), and talks to it through the small interface below.
 
 import * as fs from 'node:fs';
-import { createRequire } from 'node:module';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { Command } from 'commander';
+import { registerTsx } from '../discover.js';
 
 /** A config or environment finding reported by the payments add-on. */
 export interface PaymentsCliFinding {
@@ -64,14 +64,7 @@ export async function loadAppPayments(cwd = process.cwd()): Promise<PaymentsCliM
   );
   if (!entry) return null;
 
-  let unregister: (() => void) | undefined;
-  try {
-    const req = createRequire(import.meta.url);
-    const tsx = await import(pathToFileURL(req.resolve('tsx/esm/api')).href);
-    unregister = tsx.register();
-  } catch {
-    // tsx unavailable: only a compiled app/payments/index.js can load.
-  }
+  const unregister = await registerTsx();
   try {
     const mod = (await import(pathToFileURL(entry).href)) as Record<string, unknown>;
     const candidate = mod.payments ?? mod.default;

@@ -60,7 +60,7 @@ export function createTransportProvider(args: CreateTransportProviderArgs): Tran
   );
 }
 
-function resolveRegisteredProvider<T>(
+export function resolveRegisteredProvider<T>(
   providers: ReadonlyMap<string, T>,
   providerId: string,
   kind: 'stt' | 'tts' | 'transport',

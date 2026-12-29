@@ -275,19 +275,15 @@ function isInitializeBody(body: unknown): boolean {
  */
 export async function registerMcpOnFastify(
   app: FastifyInstance,
-  inputConfig: McpServerConfig,
+  config: McpServerConfig,
   mcpOptions: RegisterMcpOnFastifyOptions = {},
 ): Promise<{ server: Server; transport: StreamableHTTPServerTransport }> {
   const {
     createMcpServer,
     createMcpServerForCaller,
     releaseMcpSessionTasks,
-    withResolvedIdempotencyStore,
+    resolveIdempotencyStore,
   } = await import('../server.js');
-  // The caller's config object is kept (its fields are read live, as before); stateless mode
-  // derives a config per request through withResolvedIdempotencyStore, which pins the one
-  // default store resolved for this object, so retried keys replay.
-  const config = inputConfig;
   const path = mcpOptions.path ?? '/mcp';
   const discoveryPath = mcpOptions.discoveryPath ?? '/mcp/discovery';
   const stateless = mcpOptions.stateless ?? true;
@@ -550,7 +546,9 @@ export async function registerMcpOnFastify(
       // Reuse the already-authenticated principal when the SDK invokes authenticate() with
       // the exact same Authorization header to avoid verifying the token twice per request.
       const statelessConfig: McpServerConfig = {
-        ...withResolvedIdempotencyStore(config),
+        // Read live fields each request, but key the shared default store by the original config.
+        ...config,
+        idempotencyStore: resolveIdempotencyStore(config),
         authAdapter: {
           ...config.authAdapter,
           authenticate: async (h) => (h === header ? auth : config.authAdapter.authenticate(h)),

@@ -1,5 +1,5 @@
 import type { ExecutionContext } from '@plumbus/core';
-import { chatPendingActionRepo, chatTurnRepo } from '../internal/chat-repos.js';
+import { chatPendingActionRepo, chatTurnRepo, countSessionTurns } from '../internal/chat-repos.js';
 import type { ChatBudget } from '../types/budget.js';
 import type { ChatSessionRow, ChatTurnRow } from '../types/session.js';
 import {
@@ -212,12 +212,7 @@ export const dbChatSessionStore: ChatSessionStore = Object.freeze({
   createSession: (ctx: ExecutionContext, args: CreateChatSessionArgs) => createSession(ctx, args),
 
   async countTurns(ctx: ExecutionContext, sessionId: string): Promise<number> {
-    const repo = chatTurnRepo(ctx);
-    if (typeof repo.count === 'function') {
-      return repo.count({ sessionId });
-    }
-    const rows = await repo.findMany({ sessionId });
-    return rows.length;
+    return countSessionTurns(chatTurnRepo(ctx), sessionId);
   },
 
   async listTurns(

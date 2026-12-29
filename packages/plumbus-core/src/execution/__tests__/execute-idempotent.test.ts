@@ -17,7 +17,7 @@ import { createTestContext, mockAudit, type MockAuditService } from '../../testi
 import type { CapabilityContract } from '../../types/capability.js';
 import type { TransactionScope } from '../../types/context.js';
 import { executeCapability } from '../capability-executor.js';
-import { executeIdempotent } from '../execute-idempotent.js';
+import { executeIdempotent, runIdempotent } from '../execute-idempotent.js';
 
 const effects = { data: [], events: [], external: [], ai: false };
 
@@ -181,12 +181,9 @@ describe('executeIdempotent', () => {
     const store = createInMemoryIdempotencyStore();
     const abort = vi.spyOn(store, 'abort');
     await expect(
-      (async () => {
-        const { runIdempotent } = await import('../execute-idempotent.js');
-        await runIdempotent(cap, ctxFor(), { amount: 1 }, { key: 'k', store }, async () => {
-          throw new Error('boom');
-        });
-      })(),
+      runIdempotent(cap, ctxFor(), { amount: 1 }, { key: 'k', store }, async () => {
+        throw new Error('boom');
+      }),
     ).rejects.toThrow('boom');
     expect(abort).toHaveBeenCalledOnce();
   });
@@ -385,14 +382,15 @@ describe('executeIdempotent inside a shared transaction scope', () => {
       deferredPostCommit: deferred,
       deferredRollback: rollback,
     };
-    const result = await executeIdempotent(cap0(), ctx, { amount: 1 }, { key: 'k', store });
+    const cap = makeCharge({ count: 0 });
+    const result = await executeIdempotent(cap, ctx, { amount: 1 }, { key: 'k', store });
     expect(result.success).toBe(true);
     expect(claim.mock.calls[0]?.[3]).toMatchObject({ transaction: tx });
     for (const callback of rollback) await callback();
     expect(abort).toHaveBeenCalledOnce();
     expect(abort.mock.calls[0]?.[1]).toMatchObject({ transactionRolledBack: true });
     // The in-memory store ignores the transaction and still releases the claim.
-    const again = await executeIdempotent(cap0(), ctx, { amount: 1 }, { key: 'k', store });
+    const again = await executeIdempotent(cap, ctx, { amount: 1 }, { key: 'k', store });
     expect(again).toMatchObject({ success: true, replayed: false });
   });
 
@@ -406,10 +404,6 @@ describe('executeIdempotent inside a shared transaction scope', () => {
     expect(result.success === false && result.error.message).toBe('declined');
   });
 });
-
-function cap0() {
-  return makeCharge({ count: 0 });
-}
 
 describe('ctx.capabilities.invoke with idempotencyKey', () => {
   function setup(
@@ -638,21 +632,25 @@ describe('ctx.capabilities.invoke with idempotencyKey', () => {
   });
 });
 
+function makeCap<S extends z.ZodTypeAny>(name: string, input: S, runs: { count: number }) {
+  return defineCapability({
+    name,
+    domain: 'billing',
+    kind: 'action',
+    access: { roles: ['admin'] },
+    input,
+    output: z.object({ run: z.number() }),
+    effects,
+    handler: async () => {
+      runs.count += 1;
+      return { run: runs.count };
+    },
+  });
+}
+
 describe('payload hashing of non-JSON values', () => {
   function makeSchedule(runs: { count: number }) {
-    return defineCapability({
-      name: 'schedule',
-      domain: 'billing',
-      kind: 'action',
-      access: { roles: ['admin'] },
-      input: z.object({ at: z.date(), cents: z.bigint().optional() }),
-      output: z.object({ run: z.number() }),
-      effects,
-      handler: async () => {
-        runs.count += 1;
-        return { run: runs.count };
-      },
-    });
+    return makeCap('schedule', z.object({ at: z.date(), cents: z.bigint().optional() }), runs);
   }
 
   it('different dates under the same key conflict; the same date replays', async () => {
@@ -734,22 +732,6 @@ describe('payload hashing of non-JSON values', () => {
 });
 
 describe('payload hashing after schema transforms', () => {
-  function makeCap<S extends z.ZodTypeAny>(name: string, input: S, runs: { count: number }) {
-    return defineCapability({
-      name,
-      domain: 'billing',
-      kind: 'action',
-      access: { roles: ['admin'] },
-      input,
-      output: z.object({ run: z.number() }),
-      effects,
-      handler: async () => {
-        runs.count += 1;
-        return { run: runs.count };
-      },
-    });
-  }
-
   it('an explicit undefined key and an absent key do not share a stored result', async () => {
     const runs = { count: 0 };
     const cap = makeCap('note', z.object({ note: z.string().optional() }), runs);
@@ -929,19 +911,7 @@ describe('records stored with the version 1 payload hash (core 0.8.9 and earlier
     // `{}` and `{ note: undefined }` share a version 1 hash. A record written by an upgraded
     // instance carries the version 2 hash, so the version 1 retry can never equal it.
     const runs = { count: 0 };
-    const cap = defineCapability({
-      name: 'note',
-      domain: 'billing',
-      kind: 'action',
-      access: { roles: ['admin'] },
-      input: z.object({ note: z.string().optional() }),
-      output: z.object({ run: z.number() }),
-      effects,
-      handler: async () => {
-        runs.count += 1;
-        return { run: runs.count };
-      },
-    });
+    const cap = makeCap('note', z.object({ note: z.string().optional() }), runs);
     const store = createInMemoryIdempotencyStore();
     const claim = vi.spyOn(store, 'claim');
     expect(await executeIdempotent(cap, ctxFor(), {}, { key: 'n', store })).toMatchObject({
@@ -957,19 +927,7 @@ describe('records stored with the version 1 payload hash (core 0.8.9 and earlier
 
   it('documented residual: inputs merged by version 1 still match a pre-upgrade record until it expires', async () => {
     const runs = { count: 0 };
-    const cap = defineCapability({
-      name: 'note',
-      domain: 'billing',
-      kind: 'action',
-      access: { roles: ['admin'] },
-      input: z.object({ note: z.string().optional() }),
-      output: z.object({ run: z.number() }),
-      effects,
-      handler: async () => {
-        runs.count += 1;
-        return { run: runs.count };
-      },
-    });
+    const cap = makeCap('note', z.object({ note: z.string().optional() }), runs);
     const store = createInMemoryIdempotencyStore();
     await seedCompleted(store, 'billing.note', 'n', sha('{}'), { run: 0 });
     const result = await executeIdempotent(cap, ctxFor(), { note: undefined }, { key: 'n', store });

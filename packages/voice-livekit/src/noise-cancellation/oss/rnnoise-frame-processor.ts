@@ -1,6 +1,7 @@
 import { AudioFrame, FrameProcessor } from '@livekit/rtc-node';
 import { ErrorCode, PlumbusError } from '@plumbus/core/errors';
 import type { DenoiseState, Rnnoise } from '@shiguredo/rnnoise-wasm';
+import { floatToInt16Scalar, toMonoFloat } from './pcm.js';
 
 const RNNOISE_SAMPLE_RATE = 48_000;
 
@@ -22,11 +23,10 @@ class RnnoiseFrameProcessor extends FrameProcessor<AudioFrame> {
   private frameSize = 480;
   private workFrame = new Float32Array(480);
   private pending = new Float32Array(0);
-  private initPromise: Promise<void>;
 
   constructor() {
     super();
-    this.initPromise = this.ensureReady().catch(() => undefined);
+    void this.initialize().catch(() => undefined);
   }
 
   isEnabled(): boolean {
@@ -37,8 +37,7 @@ class RnnoiseFrameProcessor extends FrameProcessor<AudioFrame> {
     this.enabled = enabled;
   }
 
-  private async ensureReady(): Promise<void> {
-    if (this.closed || this.denoiseState) return;
+  private async initialize(): Promise<void> {
     const factory = await loadRnnoiseFactory();
     if (this.closed) return;
     if (!factory) {
@@ -51,17 +50,11 @@ class RnnoiseFrameProcessor extends FrameProcessor<AudioFrame> {
     if (this.workFrame.length !== this.frameSize) {
       this.workFrame = new Float32Array(this.frameSize);
     }
-    const state = factory.createDenoiseState();
-    if (this.closed) {
-      state.destroy();
-      return;
-    }
-    this.denoiseState = state;
+    this.denoiseState = factory.createDenoiseState();
   }
 
   process(frame: AudioFrame): AudioFrame {
     if (!this.enabled || !this.denoiseState) {
-      void this.initPromise;
       return frame;
     }
 
@@ -97,16 +90,12 @@ class RnnoiseFrameProcessor extends FrameProcessor<AudioFrame> {
   }
 }
 
-export function createRnnoiseFrameProcessor(_options?: {
-  lite?: boolean;
-}): FrameProcessor<AudioFrame> {
+export function createRnnoiseFrameProcessor(): FrameProcessor<AudioFrame> {
   return new RnnoiseFrameProcessor();
 }
 
 function resampleTo48kMonoFloat(frame: AudioFrame): Float32Array {
-  const input = frame.data;
-  const mono =
-    frame.channels === 1 ? int16ToFloat(input) : downmixInt16ToFloat(input, frame.channels);
+  const mono = toMonoFloat(frame.data, frame.channels);
 
   if (frame.sampleRate === RNNOISE_SAMPLE_RATE) {
     return mono;
@@ -122,28 +111,6 @@ function resampleTo48kMonoFloat(frame: AudioFrame): Float32Array {
   return output;
 }
 
-function int16ToFloat(samples: Int16Array): Float32Array {
-  const out = new Float32Array(samples.length);
-  for (let i = 0; i < samples.length; i += 1) {
-    const sample = samples[i] ?? 0;
-    out[i] = sample / (sample < 0 ? 0x8000 : 0x7fff);
-  }
-  return out;
-}
-
-function downmixInt16ToFloat(input: Int16Array, channels: number): Float32Array {
-  const frames = Math.floor(input.length / channels);
-  const mono = new Float32Array(frames);
-  for (let i = 0; i < frames; i += 1) {
-    let sum = 0;
-    for (let ch = 0; ch < channels; ch += 1) {
-      sum += input[i * channels + ch] ?? 0;
-    }
-    mono[i] = sum / channels / 0x8000;
-  }
-  return mono;
-}
-
 function concatFloat32(a: Float32Array, b: Float32Array): Float32Array {
   if (a.length === 0) return b;
   if (b.length === 0) return a;
@@ -155,7 +122,10 @@ function concatFloat32(a: Float32Array, b: Float32Array): Float32Array {
 
 function downsampleFloatToFrame(processed48k: Float32Array, original: AudioFrame): AudioFrame {
   if (original.sampleRate === RNNOISE_SAMPLE_RATE && original.channels === 1) {
-    const pcm = floatToInt16(processed48k);
+    const pcm = new Int16Array(processed48k.length);
+    for (let i = 0; i < pcm.length; i += 1) {
+      pcm[i] = floatToInt16Scalar(processed48k[i] ?? 0);
+    }
     return new AudioFrame(pcm, original.sampleRate, original.channels, pcm.length);
   }
 
@@ -170,24 +140,4 @@ function downsampleFloatToFrame(processed48k: Float32Array, original: AudioFrame
     }
   }
   return new AudioFrame(output, original.sampleRate, original.channels, frames);
-}
-
-function floatToInt16(input: Float32Array): Int16Array {
-  const output = new Int16Array(input.length);
-  for (let i = 0; i < input.length; i += 1) {
-    output[i] = floatToInt16Scalar(input[i] ?? 0);
-  }
-  return output;
-}
-
-function floatToInt16Scalar(value: number): number {
-  const clamped = Math.max(-1, Math.min(1, value));
-  return clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
-}
-
-/** Client RNNoise track processor — not yet wired; agent path is supported. */
-export async function createClientRnnoiseTrackProcessor(_options?: {
-  lite?: boolean;
-}): Promise<null> {
-  return null;
 }

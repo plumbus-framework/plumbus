@@ -1,14 +1,11 @@
-import Fastify from 'fastify';
+import Fastify, { type FastifyServerOptions } from 'fastify';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { AuthRuntimeConfig } from '../config/types.js';
-import { createAuthRuntime, type CreateAuthRuntimeOptions } from '../runtime/create-runtime.js';
+import type { CreateAuthRuntimeOptions } from '../runtime/create-runtime.js';
 import { createMemoryLoginTransactionStore, createMemorySessionStore } from '../stores/memory.js';
 import type { LoginTransactionStore, SessionStore } from '../stores/types.js';
 import { startFakeOidcProvider } from '../testing/fake-oidc-provider.js';
-
-const TEST_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
-const EXTERNAL = 'http://127.0.0.1:3000';
-const APP_ORIGIN = 'http://127.0.0.1:5173';
+import { APP_ORIGIN, createTestRuntime, testProvider } from './runtime.js';
 
 type App = ReturnType<typeof Fastify>;
 
@@ -39,37 +36,28 @@ describe('auth abuse controls (route level)', () => {
     } = {},
     runtimeOpts?: CreateAuthRuntimeOptions,
   ): Promise<App> {
+    // Fastify accepts numeric hop counts at runtime, but omits them from its option type.
     const app =
       overrides.trustProxy !== undefined && overrides.trustProxy !== false
-        ? Fastify({ trustProxy: overrides.trustProxy })
+        ? Fastify({ trustProxy: overrides.trustProxy } as FastifyServerOptions)
         : Fastify();
-    const runtime = createAuthRuntime(
+    const runtime = createTestRuntime(
+      fake.issuer,
       {
         applicationId: overrides.applicationId ?? 'app1',
-        externalBaseUrl: EXTERNAL,
-        applicationBaseUrl: APP_ORIGIN,
-        defaultReturnPath: '/',
-        errorPath: '/login/error',
-        environment: 'development',
-        session: { ttl: '1h' },
-        ...(overrides.transactions ? { transactions: overrides.transactions } : {}),
+        transactions: overrides.transactions,
         providers: {
           test: {
-            type: 'oidc',
-            issuer: fake.issuer,
+            ...testProvider(fake.issuer),
             clientId: overrides.clientId ?? 'test-client',
             clientSecret: overrides.clientSecret ?? 'test-secret',
-            scopes: ['openid'],
           },
         },
         defaultProvider: 'test',
-        sessionStore: overrides.sessionStore ?? createMemorySessionStore(),
-        transactionStore: overrides.transactionStore ?? createMemoryLoginTransactionStore(),
-        storageProtection: { activeKey: { id: 'k1', value: TEST_KEY } },
+        sessionStore: overrides.sessionStore,
+        transactionStore: overrides.transactionStore,
         // The fake IdP's subject becomes the app user id, so tests can log in distinct users.
         resolveIdentity: async (identity) => ({ status: 'admitted', userId: identity.subject }),
-        resolveAuthorization: async () => ({ status: 'authorized', roles: [], scopes: [] }),
-        deployment: { assumeSameSite: true },
       },
       runtimeOpts,
     );

@@ -87,8 +87,6 @@ export async function tryCreateRedisClient(
   }
   async function bounded<T>(operation: Promise<T>, timeoutMs: number, reason: string): Promise<T> {
     let timer: ReturnType<typeof setTimeout> | undefined;
-    // Prevent late rejections after timeout from becoming unhandled rejections.
-    operation.catch(() => {});
     try {
       return await Promise.race([
         operation,

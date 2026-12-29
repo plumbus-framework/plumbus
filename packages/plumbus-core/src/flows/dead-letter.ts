@@ -7,6 +7,28 @@ import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import { flowDeadLetterTable, flowExecutionsTable } from './schema.js';
 import { FlowStatus } from './state-machine.js';
 
+function deadLetterRow(
+  row: typeof flowExecutionsTable.$inferSelect,
+): typeof flowDeadLetterTable.$inferInsert {
+  return {
+    executionId: row.id,
+    flowName: row.flowName,
+    input: row.input,
+    state: row.state,
+    stepHistory: row.stepHistory,
+    lastError: row.lastError,
+    retryCount: row.retryCount,
+    metadata: {
+      actor: row.actor,
+      tenantId: row.tenantId,
+      correlationId: row.correlationId,
+      triggerEventId: row.triggerEventId,
+      createdAt: row.createdAt?.toISOString(),
+      failedAt: row.completedAt?.toISOString(),
+    },
+  };
+}
+
 /**
  * Moves failed flow executions to the dead-letter table.
  * Call this after a flow has exhausted retries and entered Failed status.
@@ -29,23 +51,7 @@ export async function deadLetterFlow(db: PostgresJsDatabase, executionId: string
 
   await db
     .insert(flowDeadLetterTable)
-    .values({
-      executionId: row.id,
-      flowName: row.flowName,
-      input: row.input as any,
-      state: row.state as any,
-      stepHistory: row.stepHistory as any,
-      lastError: row.lastError,
-      retryCount: row.retryCount,
-      metadata: {
-        actor: row.actor,
-        tenantId: row.tenantId,
-        correlationId: row.correlationId,
-        triggerEventId: row.triggerEventId,
-        createdAt: row.createdAt?.toISOString(),
-        failedAt: row.completedAt?.toISOString(),
-      },
-    })
+    .values(deadLetterRow(row))
     .onConflictDoNothing({ target: flowDeadLetterTable.executionId });
 }
 
@@ -67,23 +73,7 @@ export async function sweepFailedFlows(db: PostgresJsDatabase, limit = 100): Pro
 
   if (failedRows.length === 0) return 0;
 
-  const values = failedRows.map((row) => ({
-    executionId: row.id,
-    flowName: row.flowName,
-    input: row.input as any,
-    state: row.state as any,
-    stepHistory: row.stepHistory as any,
-    lastError: row.lastError,
-    retryCount: row.retryCount,
-    metadata: {
-      actor: row.actor,
-      tenantId: row.tenantId,
-      correlationId: row.correlationId,
-      triggerEventId: row.triggerEventId,
-      createdAt: row.createdAt?.toISOString(),
-      failedAt: row.completedAt?.toISOString(),
-    },
-  }));
+  const values = failedRows.map(deadLetterRow);
 
   try {
     await db

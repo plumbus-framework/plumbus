@@ -1,9 +1,15 @@
-import { describe, expect, it, vi } from 'vitest';
-import Fastify from 'fastify';
 import { createTestContext, mockAI } from '@plumbus/core/testing';
+import { createKnowledgeRegistry, defineKnowledgeSource } from '@plumbus/knowledge-base';
+import Fastify from 'fastify';
+import { describe, expect, it, vi } from 'vitest';
+import { knowledgeContext } from '../../context/knowledge-context.js';
 import { defineChat } from '../../define/defineChat.js';
 import { chatPendingActionRepo, chatSessionRepo } from '../../internal/chat-repos.js';
+import { minimalResume } from '../../session/__tests__/pending-fixtures.js';
+import type { ChatPendingActionV2 } from '../../session/pending-action-v2.js';
+import type { ChatSessionRow } from '../../types/session.js';
 import { registerChatRoutes } from '../http.js';
+import { routeConfig } from './http-fixtures.js';
 
 const inScopeResponse = {
   inScope: true,
@@ -13,20 +19,59 @@ const inScopeResponse = {
   requestedAction: null,
 };
 
-function depsFromContext(ctx: ReturnType<typeof createTestContext>) {
-  return {
-    auth: ctx.auth,
-    data: ctx.data,
-    events: ctx.events,
-    flows: ctx.flows,
-    ai: ctx.ai,
-    audit: ctx.audit,
-    logger: ctx.logger,
-    time: ctx.time,
-    config: ctx.config,
-    security: ctx.security,
-    translations: ctx.translations,
-  };
+function seedHttpSession(
+  ctx: ReturnType<typeof createTestContext>,
+  id: string,
+  chatName: string,
+  lease: Pick<ChatSessionRow, 'leaseToken' | 'leaseExpiresAt'> = {},
+) {
+  const now = ctx.time.now();
+  return chatSessionRepo(ctx).create({
+    id,
+    chatName,
+    userId: ctx.auth.userId ?? 'u1',
+    audience: 'user',
+    locale: 'en',
+    startedAt: now,
+    lastTurnAt: now,
+    status: 'active',
+    behavioralState: {},
+    summaryTurnCount: 0,
+    revision: 0,
+    leaseToken: null,
+    leaseExpiresAt: null,
+    ...lease,
+  });
+}
+
+function seedHttpPending(
+  ctx: ReturnType<typeof createTestContext>,
+  sessionId: string,
+  chatName: string,
+  pending: Pick<
+    ChatPendingActionV2,
+    'id' | 'status' | 'expiresAt' | 'attemptId' | 'claimedAt' | 'executionStartedAt'
+  >,
+) {
+  return chatPendingActionRepo(ctx).create({
+    version: 2,
+    sessionId,
+    expectedSessionRevision: 0,
+    capabilityName: 'test.cap',
+    input: {},
+    inputSchemaHash: 'h',
+    toolBindingHash: 'h',
+    confirmationMessage: 'Confirm?',
+    resumePayload: minimalResume({
+      chatName,
+      logicalTurnId: 'lt',
+      proposalAssistantTurnId: 'lt',
+      toolCallId: 'tc',
+      toolName: 'test.cap',
+      messages: [{ role: 'user', content: 'hi' }],
+    }),
+    ...pending,
+  });
 }
 
 describe('registerChatRoutes', () => {
@@ -44,35 +89,9 @@ describe('registerChatRoutes', () => {
       ai: mockAI({ generate: inScopeResponse }),
     });
     const sessionId = '00000000-0000-4000-8000-000000000001';
-    const now = sharedCtx.time.now();
-    await chatSessionRepo(sharedCtx).create({
-      id: sessionId,
-      chatName: 'jsonChat',
-      userId: 'u1',
-      audience: 'user',
-      locale: 'en',
-      startedAt: now,
-      lastTurnAt: now,
-      status: 'active',
-      behavioralState: {},
-      summaryTurnCount: 0,
-    });
+    await seedHttpSession(sharedCtx, sessionId, chat.name);
 
-    registerChatRoutes(
-      app,
-      {
-        authAdapter: {
-          authenticate: async () => ({
-            userId: 'u1',
-            roles: ['user'],
-            scopes: [],
-            provider: 'test',
-          }),
-        },
-        createDependencies: () => depsFromContext(sharedCtx),
-      } as never,
-      [chat],
-    );
+    registerChatRoutes(app, routeConfig(sharedCtx), [chat]);
 
     await app.ready();
     const res = await app.inject({
@@ -99,8 +118,19 @@ describe('registerChatRoutes', () => {
   it('runs beforeTurn prefix and afterTurn side effect', async () => {
     const app = Fastify();
     let counter = 0;
+    const getBlock = vi.fn(async () => 'ok');
+    const registry = createKnowledgeRegistry({
+      sources: [defineKnowledgeSource({ name: 'query-kb', provider: { getBlock } })],
+    });
     const chat = defineChat({
       name: 'hookChat',
+      context: [
+        knowledgeContext({
+          registry,
+          source: 'query-kb',
+          queryFromTurn: (turn) => turn.userMessage ?? '',
+        }),
+      ],
       access: {},
       streaming: false,
       instructions: ['help'],
@@ -108,32 +138,9 @@ describe('registerChatRoutes', () => {
 
     registerChatRoutes(
       app,
-      {
-        authAdapter: {
-          authenticate: async () => ({
-            userId: 'u1',
-            roles: ['user'],
-            scopes: [],
-            provider: 'test',
-          }),
-        },
-        createDependencies: () => {
-          const ctx = createTestContext();
-          return {
-            auth: { userId: 'u1', roles: ['user'], scopes: [], provider: 'test' },
-            data: ctx.data,
-            events: ctx.events,
-            flows: ctx.flows,
-            ai: ctx.ai,
-            audit: ctx.audit,
-            logger: ctx.logger,
-            time: ctx.time,
-            config: ctx.config,
-            security: ctx.security,
-            translations: ctx.translations,
-          };
-        },
-      } as never,
+      routeConfig(
+        createTestContext({ auth: { userId: 'u1' }, ai: mockAI({ generate: inScopeResponse }) }),
+      ),
       [chat],
       {
         beforeTurn: async (_ctx, parsed) => ({
@@ -159,6 +166,11 @@ describe('registerChatRoutes', () => {
     });
 
     expect(res.statusCode).toBe(200);
+    expect(getBlock).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.objectContaining({ query: 'PREFIX:hi' }),
+    );
     expect(counter).toBe(1);
     await app.close();
   });
@@ -178,22 +190,10 @@ describe('registerChatRoutes', () => {
       app,
       {
         authAdapter: { authenticate },
-        createDependencies: () => {
-          const ctx = createTestContext();
-          return {
-            auth: { userId: 'admin', roles: ['admin'], scopes: [], provider: 'test' },
-            data: ctx.data,
-            events: ctx.events,
-            flows: ctx.flows,
-            ai: ctx.ai,
-            audit: ctx.audit,
-            logger: ctx.logger,
-            time: ctx.time,
-            config: ctx.config,
-            security: ctx.security,
-            translations: ctx.translations,
-          };
-        },
+        createDependencies: () => ({
+          ...createTestContext(),
+          auth: { userId: 'admin', roles: ['admin'], scopes: [], provider: 'test' },
+        }),
       } as never,
       [chat],
       { authCookieNames: ['admin_auth_token'] },
@@ -237,7 +237,7 @@ describe('registerChatRoutes', () => {
             provider: 'test',
           }),
         },
-        createDependencies: () => depsFromContext(createTestContext()),
+        createDependencies: () => createTestContext(),
       } as never,
       [chat],
     );
@@ -272,35 +272,9 @@ describe('registerChatRoutes', () => {
       ai: mockAI({ generate: inScopeResponse }),
     });
     const sessionId = '00000000-0000-4000-8000-000000000011';
-    const now = sharedCtx.time.now();
-    await chatSessionRepo(sharedCtx).create({
-      id: sessionId,
-      chatName: 'adminOnlyOk',
-      userId: 'admin-1',
-      audience: 'user',
-      locale: 'en',
-      startedAt: now,
-      lastTurnAt: now,
-      status: 'active',
-      behavioralState: {},
-      summaryTurnCount: 0,
-    });
+    await seedHttpSession(sharedCtx, sessionId, chat.name);
 
-    registerChatRoutes(
-      app,
-      {
-        authAdapter: {
-          authenticate: async () => ({
-            userId: 'admin-1',
-            roles: ['admin'],
-            scopes: [],
-            provider: 'test',
-          }),
-        },
-        createDependencies: () => depsFromContext(sharedCtx),
-      } as never,
-      [chat],
-    );
+    registerChatRoutes(app, routeConfig(sharedCtx), [chat]);
 
     await app.ready();
     const res = await app.inject({
@@ -327,7 +301,7 @@ describe('registerChatRoutes', () => {
       app,
       {
         authAdapter: { authenticate: async () => null },
-        createDependencies: () => depsFromContext(createTestContext()),
+        createDependencies: () => createTestContext(),
       } as never,
       [chat],
     );
@@ -361,71 +335,15 @@ describe('registerChatRoutes', () => {
       ai: mockAI({ generate: inScopeResponse }),
     });
     const sessionId = '00000000-0000-4000-8000-000000000050';
-    const now = sharedCtx.time.now();
-    await chatSessionRepo(sharedCtx).create({
-      id: sessionId,
-      chatName: 'pendingChat',
-      userId: 'u1',
-      audience: 'user',
-      locale: 'en',
-      startedAt: now,
-      lastTurnAt: now,
-      status: 'active',
-      behavioralState: {},
-      summaryTurnCount: 0,
-      revision: 0,
-      leaseToken: null,
-      leaseExpiresAt: null,
-    });
+    await seedHttpSession(sharedCtx, sessionId, chat.name);
     const expiresAt = new Date(Date.now() + 60_000).toISOString();
-    await chatPendingActionRepo(sharedCtx).create({
-      version: 2,
+    await seedHttpPending(sharedCtx, sessionId, chat.name, {
       id: '00000000-0000-4000-8000-000000000051',
-      sessionId,
-      expectedSessionRevision: 0,
-      capabilityName: 'test.cap',
-      input: {},
-      inputSchemaHash: 'h',
-      toolBindingHash: 'h',
-      confirmationMessage: 'Confirm?',
       status: 'pending',
       expiresAt,
-      resumePayload: {
-        version: 1,
-        chatName: 'pendingChat',
-        logicalTurnId: 'lt',
-        proposalAssistantTurnId: 'lt',
-        toolCallId: 'tc',
-        toolName: 'test.cap',
-        messages: [{ role: 'user', content: 'hi' }],
-        counters: {
-          toolRoundsUsed: 0,
-          flowStartsUsed: 0,
-          flowAwaitMsUsed: 0,
-          inputTokensUsed: 0,
-          outputTokensUsed: 0,
-          costUsed: 0,
-        },
-        toolsExecuted: [],
-        sourceRefs: [],
-      },
     });
 
-    registerChatRoutes(
-      app,
-      {
-        authAdapter: {
-          authenticate: async () => ({
-            userId: 'u1',
-            roles: ['user'],
-            scopes: [],
-            provider: 'test',
-          }),
-        },
-        createDependencies: () => depsFromContext(sharedCtx),
-      } as never,
-      [chat],
-    );
+    registerChatRoutes(app, routeConfig(sharedCtx), [chat]);
 
     await app.ready();
     const res = await app.inject({
@@ -461,74 +379,21 @@ describe('registerChatRoutes', () => {
       auth: { userId: 'u1', roles: ['user'], scopes: [], provider: 'test' },
     });
     const sessionId = '00000000-0000-4000-8000-000000000060';
-    const now = sharedCtx.time.now();
-    await chatSessionRepo(sharedCtx).create({
-      id: sessionId,
-      chatName: 'busyChat',
-      userId: 'u1',
-      audience: 'user',
-      locale: 'en',
-      startedAt: now,
-      lastTurnAt: now,
-      status: 'active',
-      behavioralState: {},
-      summaryTurnCount: 0,
-      revision: 0,
+    await seedHttpSession(sharedCtx, sessionId, chat.name, {
       leaseToken: 'attempt-1',
       leaseExpiresAt: new Date(Date.now() + 60_000),
     });
     const expiresAt = new Date(Date.now() + 60_000).toISOString();
-    await chatPendingActionRepo(sharedCtx).create({
-      version: 2,
+    await seedHttpPending(sharedCtx, sessionId, chat.name, {
       id: '00000000-0000-4000-8000-000000000061',
-      sessionId,
-      expectedSessionRevision: 0,
-      capabilityName: 'test.cap',
-      input: {},
-      inputSchemaHash: 'h',
-      toolBindingHash: 'h',
-      confirmationMessage: 'Confirm?',
       status: 'confirming',
       attemptId: 'attempt-1',
       claimedAt: new Date().toISOString(),
       executionStartedAt: new Date().toISOString(),
       expiresAt,
-      resumePayload: {
-        version: 1,
-        chatName: 'busyChat',
-        logicalTurnId: 'lt',
-        proposalAssistantTurnId: 'lt',
-        toolCallId: 'tc',
-        toolName: 'test.cap',
-        messages: [{ role: 'user', content: 'hi' }],
-        counters: {
-          toolRoundsUsed: 0,
-          flowStartsUsed: 0,
-          flowAwaitMsUsed: 0,
-          inputTokensUsed: 0,
-          outputTokensUsed: 0,
-          costUsed: 0,
-        },
-        toolsExecuted: [],
-        sourceRefs: [],
-      },
     });
 
-    registerChatRoutes(
-      app,
-      {
-        authAdapter: {
-          authenticate: async () => ({
-            userId: 'u1',
-            roles: ['user'],
-            scopes: [],
-            provider: 'test',
-          }),
-        },
-        createDependencies: () => depsFromContext(sharedCtx),
-      } as never,
-      [chat],
-    );
+    registerChatRoutes(app, routeConfig(sharedCtx), [chat]);
 
     await app.ready();
     const res = await app.inject({
@@ -561,70 +426,14 @@ describe('registerChatRoutes', () => {
       ai: mockAI({ generate: inScopeResponse }),
     });
     const sessionId = '00000000-0000-4000-8000-000000000070';
-    const now = sharedCtx.time.now();
-    await chatSessionRepo(sharedCtx).create({
-      id: sessionId,
-      chatName: 'expireChat',
-      userId: 'u1',
-      audience: 'user',
-      locale: 'en',
-      startedAt: now,
-      lastTurnAt: now,
-      status: 'active',
-      behavioralState: {},
-      summaryTurnCount: 0,
-      revision: 0,
-      leaseToken: null,
-      leaseExpiresAt: null,
-    });
-    await chatPendingActionRepo(sharedCtx).create({
-      version: 2,
+    await seedHttpSession(sharedCtx, sessionId, chat.name);
+    await seedHttpPending(sharedCtx, sessionId, chat.name, {
       id: '00000000-0000-4000-8000-000000000071',
-      sessionId,
-      expectedSessionRevision: 0,
-      capabilityName: 'test.cap',
-      input: {},
-      inputSchemaHash: 'h',
-      toolBindingHash: 'h',
-      confirmationMessage: 'Confirm?',
       status: 'pending',
       expiresAt: new Date(Date.now() - 1000).toISOString(),
-      resumePayload: {
-        version: 1,
-        chatName: 'expireChat',
-        logicalTurnId: 'lt',
-        proposalAssistantTurnId: 'lt',
-        toolCallId: 'tc',
-        toolName: 'test.cap',
-        messages: [{ role: 'user', content: 'hi' }],
-        counters: {
-          toolRoundsUsed: 0,
-          flowStartsUsed: 0,
-          flowAwaitMsUsed: 0,
-          inputTokensUsed: 0,
-          outputTokensUsed: 0,
-          costUsed: 0,
-        },
-        toolsExecuted: [],
-        sourceRefs: [],
-      },
     });
 
-    registerChatRoutes(
-      app,
-      {
-        authAdapter: {
-          authenticate: async () => ({
-            userId: 'u1',
-            roles: ['user'],
-            scopes: [],
-            provider: 'test',
-          }),
-        },
-        createDependencies: () => depsFromContext(sharedCtx),
-      } as never,
-      [chat],
-    );
+    registerChatRoutes(app, routeConfig(sharedCtx), [chat]);
 
     await app.ready();
     const res = await app.inject({
@@ -689,33 +498,11 @@ describe('registerChatRoutes', () => {
         } as never,
       });
       const sessionId = '00000000-0000-4000-8000-000000000080';
-      const now = sharedCtx.time.now();
-      await chatSessionRepo(sharedCtx).create({
-        id: sessionId,
-        chatName: 'streamDisconnect',
-        userId: 'u1',
-        audience: 'user',
-        locale: 'en',
-        startedAt: now,
-        lastTurnAt: now,
-        status: 'active',
-        behavioralState: {},
-        summaryTurnCount: 0,
-      });
+      await seedHttpSession(sharedCtx, sessionId, chat.name);
 
       registerChatRoutes(
         app,
-        {
-          authAdapter: {
-            authenticate: async () => ({
-              userId: 'u1',
-              roles: ['user'],
-              scopes: [],
-              provider: 'test',
-            }),
-          },
-          createDependencies: () => depsFromContext(sharedCtx),
-        } as never,
+        routeConfig(sharedCtx),
         [chat],
         abortOnDisconnect !== undefined ? { abortOnDisconnect } : undefined,
       );

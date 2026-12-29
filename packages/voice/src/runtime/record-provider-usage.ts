@@ -108,7 +108,6 @@ export async function recordDirectUtteranceCost(
     sessionId: string;
     operationName: DirectUtteranceCostOperation;
     tts: VoiceTtsConfig;
-    provider: string;
     knownModels?: readonly VoiceModelOption[];
   },
 ): Promise<void> {
@@ -124,7 +123,7 @@ export async function recordDirectUtteranceCost(
 
   await recordVoiceCost(ctx, {
     operation: 'synthesize',
-    provider: args.provider,
+    provider: args.tts.provider,
     model,
     mediaUsage: { characters },
     latencyMs: 0,

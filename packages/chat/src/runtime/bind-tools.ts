@@ -1,9 +1,8 @@
-// packages/chat/src/runtime/bind-tools.ts
 import { createHash } from 'node:crypto';
 import type { AITool, CapabilityContract, ExecutionContext } from '@plumbus/core';
 import { zodToProviderJsonSchema } from '@plumbus/core/sdk';
 import type { z } from '@plumbus/core/zod';
-import { capabilityInputSchemaHashV2 } from '../policy/action-schema-hash.js';
+import { capabilityInputSchemaHashV2 as inputSchemaHashV2 } from '../policy/action-schema-hash.js';
 import { isConfirmCapability } from './tool-effects.js';
 
 export type BoundToolKind = 'capability' | 'flow';
@@ -98,27 +97,19 @@ function buildAnnotations(cap: CapabilityContract, mode: BoundToolMode): ChatToo
   };
 }
 
-function computeBindingHash(parts: {
-  kind: BoundToolKind;
-  targetName: string;
-  targetVersion: string;
-  mode: BoundToolMode;
-  inputSchemaHash: string;
-}): string {
+function capabilityBinding(cap: CapabilityContract, targetName: string, promptName: string) {
+  const { schema } = zodToProviderJsonSchema(cap.input, { promptName });
+  const inputSchemaHash = inputSchemaHashV2(schema);
+  const mode: BoundToolMode = isConfirmCapability(cap) ? 'confirm' : 'auto';
+  const targetVersion = cap.version ?? inputSchemaHash;
   const body = createHash('sha256')
-    .update(
-      [parts.kind, parts.targetName, parts.targetVersion, parts.mode, parts.inputSchemaHash].join(
-        '\0',
-      ),
-    )
+    .update(['capability', targetName, targetVersion, mode, inputSchemaHash].join('\0'))
     .digest('hex');
-  return `tb1:${body}`;
+  return { schema, mode, targetVersion, inputSchemaHash, toolBindingHash: `tb1:${body}` };
 }
 
 /**
- * Resolve configured capability names to bound provider tools. Confirm-mode tools
- * are included in the returned list (so Stage 4 can present + execute them); the
- * Stage 3 tool phase itself only presents mode==='auto' tools to the provider.
+ * Present both modes to the provider. Only auto tools execute before confirmation.
  */
 export function bindChatCapabilityTools(
   ctx: ExecutionContext,
@@ -170,10 +161,7 @@ export function bindChatCapabilityTools(
       );
     }
     toolNames.add(toolName);
-    const { schema } = zodToProviderJsonSchema(cap.input, { promptName: toolName });
-    const inputSchemaHash = capabilityInputSchemaHashV2(schema);
-    const mode: BoundToolMode = isConfirmCapability(cap) ? 'confirm' : 'auto';
-    const targetVersion = cap.version ?? inputSchemaHash;
+    const { schema, ...binding } = capabilityBinding(cap, name, toolName);
     const tool: AITool = {
       name: toolName,
       description: cap.description ?? toolName,
@@ -182,18 +170,9 @@ export function bindChatCapabilityTools(
     bound.push({
       tool,
       kind: 'capability',
-      mode,
       targetName: name,
-      targetVersion,
-      annotations: buildAnnotations(cap, mode),
-      inputSchemaHash,
-      toolBindingHash: computeBindingHash({
-        kind: 'capability',
-        targetName: name,
-        targetVersion,
-        mode,
-        inputSchemaHash,
-      }),
+      ...binding,
+      annotations: buildAnnotations(cap, binding.mode),
       capability: cap,
     });
   }
@@ -221,33 +200,11 @@ export async function resolveToolBinding(
   if (!cap) {
     return { ok: false, code: 'chat.tool_unknown_capability' };
   }
-  const { schema } = zodToProviderJsonSchema(cap.input, { promptName: targetName });
-  const inputSchemaHash = capabilityInputSchemaHashV2(schema);
-  const mode: BoundToolMode = isConfirmCapability(cap) ? 'confirm' : 'auto';
-  const targetVersion = cap.version ?? inputSchemaHash;
-  return {
-    ok: true,
-    inputSchemaHash,
-    toolBindingHash: computeBindingHash({
-      kind: 'capability',
-      targetName,
-      targetVersion,
-      mode,
-      inputSchemaHash,
-    }),
-  };
+  const { inputSchemaHash, toolBindingHash } = capabilityBinding(cap, targetName, targetName);
+  return { ok: true, inputSchemaHash, toolBindingHash };
 }
-
-// ── Flow tool binding (Stage 6) ──
 
 const FLOW_TOOL_PREFIX = 'flow__';
-/** C9: portable, provider-safe tool-name grammar; total length <= 64. */
-const FLOW_PORTABLE_TOOL_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
-
-/** Schema-only version/binding hash (C4): `v2:` + sha256(input JSON Schema). */
-function flowInputSchemaHash(inputSchema: Record<string, unknown>): string {
-  return `v2:${createHash('sha256').update(JSON.stringify(inputSchema)).digest('hex')}`;
-}
 
 function flowToolBindingHash(parts: {
   providerToolName: string;
@@ -300,7 +257,7 @@ export function bindFlowTool(ctx: ExecutionContext, flowName: string): BindFlowT
   }
 
   const providerToolName = `${FLOW_TOOL_PREFIX}${flowName}`;
-  if (flowName.length > 57 || !FLOW_PORTABLE_TOOL_NAME.test(providerToolName)) {
+  if (flowName.length > 57 || !PORTABLE_TOOL_NAME.test(providerToolName)) {
     return {
       ok: false,
       flowName,
@@ -318,7 +275,7 @@ export function bindFlowTool(ctx: ExecutionContext, flowName: string): BindFlowT
     };
   }
 
-  const inputSchemaHash = flowInputSchemaHash(desc.inputSchema);
+  const inputSchemaHash = inputSchemaHashV2(desc.inputSchema);
   // C4: flows have no `version` field → the input-schema hash IS the targetVersion.
   const targetVersion = inputSchemaHash;
 

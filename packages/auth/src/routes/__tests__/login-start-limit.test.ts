@@ -5,10 +5,9 @@ import {
   isLoopbackOrPrivateIp,
   LOGIN_START_OVERFLOW_BUCKET,
   loginStartClient,
-  loginStartClientKey,
 } from '../login-start-limit.js';
 
-describe('loginStartClientKey', () => {
+describe('loginStartClient', () => {
   it.each([
     ['203.0.113.7', 'ipv4:203.0.113.7'],
     ['::ffff:203.0.113.7', 'ipv4:203.0.113.7'],
@@ -22,7 +21,7 @@ describe('loginStartClientKey', () => {
     ['', 'unknown'],
     ['not-an-ip', 'unknown'],
   ])('%j -> %s', (ip, key) => {
-    expect(loginStartClientKey(ip)).toBe(key);
+    expect(loginStartClient(ip).key).toBe(key);
   });
 
   it('groups IPv6 under its /48 (parent key and fairness bucket); IPv4 is its own bucket', () => {

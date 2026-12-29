@@ -1,44 +1,37 @@
 // Edge cases in the Stripe adapter: fields Stripe leaves out, Stripe's limits,
 // and destinations left over from an earlier setup.
 
-import { executeCapability } from '@plumbus/core';
 import { createPayments } from '@plumbus/payments';
 import { createPaymentsTestContext, deliverTestWebhook } from '@plumbus/payments/testing';
 import { describe, expect, it, vi } from 'vitest';
-import { STRIPE_SNAPSHOT_EVENTS, STRIPE_THIN_EVENTS } from '../events.js';
 import { mapSession } from '../mapping.js';
-import { STRIPE_API_VERSION, STRIPE_DESTINATION_NAMES, stripeProvider } from '../provider.js';
+import { stripeProvider } from '../provider.js';
 import {
   createStripeHttpStub,
   type StripeHttpStub,
   signStripeWebhook,
   stripeSnapshotEvent,
 } from '../testing/index.js';
-import { activeV2Account, checkoutSession, list, paidSession, refund } from './fixtures.js';
+import {
+  activeV2Account,
+  charge,
+  checkoutSession,
+  destination,
+  direct,
+  list,
+  paidSession,
+  refund,
+  thinDestination,
+} from './fixtures.js';
+import { tutorApp } from './tutor-app.js';
 
-const direct = {
-  flow: 'direct' as const,
-  sellerAccountId: 'acct_seller',
-  onBehalfOf: false,
-  transferGroup: null,
-};
-
-const chargeInput = {
-  ...direct,
-  reference: 'charge-local-1',
-  currency: 'usd',
-  items: [{ name: 'Lesson', unitAmount: 1000, quantity: 1 }],
-  description: 'Lesson',
-  platformFeeAmount: 0,
-  ui: 'hosted' as const,
-  successUrl: 'https://app.test/paid',
-  cancelUrl: 'https://app.test/cancelled',
-  returnUrl: 'https://app.test/returned',
-  capture: 'automatic' as const,
-  saveMethod: false,
-  options: {},
-  metadata: {},
-};
+const chargeInput = () =>
+  charge({
+    items: [{ name: 'Lesson', unitAmount: 1000, quantity: 1 }],
+    description: 'Lesson',
+    platformFeeAmount: 0,
+    metadata: {},
+  });
 
 function provider(stub: StripeHttpStub) {
   return stripeProvider({
@@ -52,39 +45,8 @@ function provider(stub: StripeHttpStub) {
 async function stripeApp(stub: StripeHttpStub) {
   stub
     .on('POST /v2/core/accounts', () => activeV2Account())
-    .on('GET /v2/core/accounts/*', () => activeV2Account())
-    .on('POST /v2/core/account_links', () => ({
-      object: 'v2.core.account_link',
-      account: 'acct_seller',
-      url: 'https://connect.stripe.com/setup/e/acct_seller/x',
-      expires_at: '2030-01-01T00:00:00.000Z',
-      created: '2029-12-31T23:55:00.000Z',
-      livemode: false,
-      use_case: { type: 'account_onboarding' },
-    }));
-  const payments = createPayments({
-    provider: provider(stub),
-    seller: { owner: 'user' },
-    access: { sellers: { roles: ['tutor'] } },
-    dashboards: { full: true },
-    countries: { default: 'US' },
-    platformFee: { percent: 5 },
-    urls: {
-      onboardingReturn: 'https://app.test/payments/return',
-      onboardingRefresh: 'https://app.test/payments/refresh',
-      checkoutSuccess: 'https://app.test/paid/{chargeId}',
-      checkoutCancel: 'https://app.test/cancelled/{chargeId}',
-    },
-  });
-  const ctx = createPaymentsTestContext(payments, {
-    time: { now: () => new Date() },
-    auth: { userId: 'tutor-1', tenantId: 'school-1', roles: ['tutor'] },
-  });
-  const run = async (name: keyof typeof payments.capabilities, input: unknown) => {
-    const result = await executeCapability(payments.capabilities[name] as any, ctx, input);
-    if (!result.success) throw result.error;
-    return result.data as any;
-  };
+    .on('GET /v2/core/accounts/*', () => activeV2Account());
+  const { payments, ctx, run } = tutorApp(stub, provider(stub), { now: () => new Date() });
   await run('startMerchantOnboarding', {});
   return { payments, ctx, run };
 }
@@ -139,7 +101,7 @@ describe('Stripe adapter edge cases', () => {
     const stub = createStripeHttpStub();
     stub.on('POST /v1/checkout/sessions', () => checkoutSession());
     await provider(stub).createCharge({
-      ...chargeInput,
+      ...chargeInput(),
       items: [
         {
           name: `${'a'.repeat(249)}😀 and the rest of a long name`,
@@ -153,11 +115,7 @@ describe('Stripe adapter edge cases', () => {
     const name = String(
       sentBody(stub, '/v1/checkout/sessions')['line_items[0][price_data][product_data][name]'],
     );
-    expect(name.startsWith('a'.repeat(249))).toBe(true);
-    expect(name).not.toMatch(
-      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/,
-    );
-    expect(name).not.toContain('\uFFFD');
+    expect(name).toBe('a'.repeat(249));
   });
 
   it("keeps expires_at safely inside Stripe's 30-minute to 24-hour window", async () => {
@@ -168,13 +126,13 @@ describe('Stripe adapter edge cases', () => {
 
     // Stripe measures from when it creates the session, after the request's travel time.
     await stripe.createCharge({
-      ...chargeInput,
+      ...chargeInput(),
       description: 'Shortest allowed',
       expiresAt: new Date((now + 30 * 60) * 1000),
       idempotencyKey: 'plumbus-charge:short',
     });
     await stripe.createCharge({
-      ...chargeInput,
+      ...chargeInput(),
       description: 'Longest allowed',
       expiresAt: new Date((now + 24 * 3600) * 1000),
       idempotencyKey: 'plumbus-charge:long',
@@ -260,34 +218,12 @@ describe('Stripe adapter edge cases', () => {
 
   it('doctor checks the destination at the given URL when an older one shares its name', async () => {
     const stub = createStripeHttpStub();
-    const snapshot = {
-      object: 'v2.core.event_destination',
-      name: STRIPE_DESTINATION_NAMES.snapshot,
-      event_payload: 'snapshot',
-      status: 'enabled',
-      enabled_events: [...STRIPE_SNAPSHOT_EVENTS],
-      events_from: ['@self', '@accounts'],
-      snapshot_api_version: STRIPE_API_VERSION,
-    };
     stub.on('GET /v2/core/accounts', () => ({ data: [], next_page_url: null }));
     stub.on('GET /v2/core/event_destinations', () =>
       list([
-        { ...snapshot, id: 'ed_old', webhook_endpoint: { url: 'https://old.test/hook' } },
-        {
-          ...snapshot,
-          id: 'ed_new',
-          webhook_endpoint: { url: 'https://app.test/payments/webhooks/stripe' },
-        },
-        {
-          ...snapshot,
-          id: 'ed_thin',
-          name: STRIPE_DESTINATION_NAMES.thin,
-          event_payload: 'thin',
-          enabled_events: [...STRIPE_THIN_EVENTS],
-          events_from: ['@self'],
-          snapshot_api_version: null,
-          webhook_endpoint: { url: 'https://app.test/payments/webhooks/stripe' },
-        },
+        destination({ id: 'ed_old', webhook_endpoint: { url: 'https://old.test/hook' } }),
+        destination({ id: 'ed_new' }),
+        thinDestination({ id: 'ed_thin' }),
       ]),
     );
     const codes = (

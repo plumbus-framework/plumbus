@@ -29,37 +29,27 @@ export function assessTranscriptTrust(
   const text = input.text.trim();
   const source = input.source ?? 'server-stt';
 
-  if (!text) {
-    return {
-      ok: false,
-      text,
-      source,
-      authoritative: source === 'server-stt',
-      billable: source === 'server-stt',
-      language: input.language,
-      reason: 'Transcript is empty',
-    };
-  }
-
-  const maxChars = policy.maxChars ?? DEFAULT_MAX_CHARS;
-  if (text.length > maxChars) {
-    return {
-      ok: false,
-      text,
-      source,
-      authoritative: source === 'server-stt',
-      billable: false,
-      language: input.language,
-      reason: `Transcript exceeds ${maxChars} characters`,
-    };
-  }
-
-  return {
-    ok: true,
+  const transcript = {
     text,
     source,
     authoritative: source === 'server-stt',
     billable: source === 'server-stt',
     language: input.language,
   };
+
+  if (!text) {
+    return { ok: false, ...transcript, reason: 'Transcript is empty' };
+  }
+
+  const maxChars = policy.maxChars ?? DEFAULT_MAX_CHARS;
+  if (text.length > maxChars) {
+    return {
+      ok: false,
+      ...transcript,
+      billable: false,
+      reason: `Transcript exceeds ${maxChars} characters`,
+    };
+  }
+
+  return { ok: true, ...transcript };
 }

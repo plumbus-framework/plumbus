@@ -21,13 +21,9 @@ export type ChatUiPendingConfirmation = {
   capabilityName: string;
   confirmationMessage: string;
   expiresAt: string;
-  /** Echo this back to `chatConfirmAction` so the server can detect schema
-   * drift between propose and confirm. May be missing when talking to a
-   * pre-0.1.4 server — apps that wire confirmation should treat that as a
-   * configuration error. */
+  /** Legacy schema hash. Confirmation requests require inputSchemaHash. */
   schemaHash?: string;
-  /** Path B: echoed back to `POST /chat/:name/confirm` as `inputSchemaHash`.
-   * Required to confirm a tool-calling action; absence is a config error. */
+  /** Echo this hash to POST /chat/:name/confirm for both decisions. */
   inputSchemaHash?: string;
   /** Path B: validated, redacted projection for rendering the confirmation. */
   projection?: unknown;

@@ -34,19 +34,13 @@ const noopEvents: EventService = {
   async emitMany() {},
 };
 
+function unavailableJobs(): never {
+  throw new PlumbusError(ErrorCode.Internal, 'Job queue not configured on this execution context');
+}
+
 const noopJobs: JobDispatchService = {
-  assertAvailable() {
-    throw new PlumbusError(
-      ErrorCode.Internal,
-      'Job queue not configured on this execution context',
-    );
-  },
-  async enqueue() {
-    throw new PlumbusError(
-      ErrorCode.Internal,
-      'Job queue not configured on this execution context',
-    );
-  },
+  assertAvailable: unavailableJobs,
+  enqueue: async () => unavailableJobs(),
 };
 
 const noopFlows: FlowService = {
@@ -61,34 +55,24 @@ const noopFlows: FlowService = {
   async heartbeat() {},
 };
 
+function unavailableAI(): never {
+  throw new Error('AI service not configured');
+}
+
+const rejectAI = async (): Promise<never> => unavailableAI();
+
 const noopAI: AIService = {
-  async recordProviderCost() {
-    throw new Error('AI service not configured');
-  },
-  checkProviderCostBudget() {
-    throw new Error('AI service not configured');
-  },
-  async generate() {
-    throw new Error('AI service not configured');
-  },
-  async generateWithUsage() {
-    throw new Error('AI service not configured');
-  },
-  streamGenerate() {
-    throw new Error('AI service not configured');
-  },
-  async extract() {
-    throw new Error('AI service not configured');
-  },
-  async classify() {
-    throw new Error('AI service not configured');
-  },
+  recordProviderCost: rejectAI,
+  checkProviderCostBudget: unavailableAI,
+  generate: rejectAI,
+  generateWithUsage: rejectAI,
+  streamGenerate: unavailableAI,
+  extract: rejectAI,
+  classify: rejectAI,
   async decide() {
     throw new PlumbusError(ErrorCode.Internal, 'Decision providers are not configured');
   },
-  async retrieve() {
-    throw new Error('AI service not configured');
-  },
+  retrieve: rejectAI,
 };
 
 const consoleLogger: LoggerService = {

@@ -290,6 +290,13 @@ describe('generateNextjsTemplate', () => {
     const paths = files.map((f) => f.path);
     expect(paths).not.toContain('app/api/plumbus/[...path]/route.ts');
   });
+  it.each([true, false])('omits the backend secret from bearer env (auth=%s)', (auth) => {
+    const file = generateEnvLocal(makeConfig({ auth, authTransport: 'bearer' }));
+    expect(file.content).toContain(`NEXT_PUBLIC_AUTH_ENABLED=${auth}`);
+    expect(file.content).not.toContain('AUTH_SECRET');
+    expect(file.content).not.toContain('local JWT verification');
+  });
+
   it('omits AUTH_SECRET for session transport env template', () => {
     const file = generateEnvLocal(makeConfig({ authTransport: 'session' }));
     expect(file.content).not.toContain('AUTH_SECRET=');

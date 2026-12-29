@@ -155,22 +155,13 @@ export async function ensureAppClient({
       ClientId: existing.ClientId,
     }),
   );
-  const described = assertOk(
-    'DescribeUserPoolClient',
-    await cognitoIdp(base, 'DescribeUserPoolClient', {
-      UserPoolId: poolId,
-      ClientId: existing.ClientId,
-    }),
-  ).UserPoolClient;
   log(`reused app client "${clientName}" (${existing.ClientId}); callback/logout URLs registered`);
-  return { clientId: described.ClientId, clientSecret: described.ClientSecret, created: false };
+  return { clientId: current.ClientId, clientSecret: current.ClientSecret, created: false };
 }
 
 /**
  * Ensure a confirmed user with a known permanent password exists.
  * Idempotent: tolerates UsernameExistsException, then (re)sets the password.
- *
- * @returns {Promise<{ username: string, sub?: string, created: boolean }>}
  */
 export async function ensureUser({ base, poolId, username, password, email, log = () => {} }) {
   const create = await cognitoIdp(base, 'AdminCreateUser', {
@@ -183,13 +174,11 @@ export async function ensureUser({ base, poolId, username, password, email, log 
     ],
   });
   const type = errorType(create);
-  let created = false;
   if (type === 'UsernameExistsException') {
     log(`reused user "${username}"`);
   } else if (type) {
     throw new Error(`AdminCreateUser failed: ${type} — ${create.message ?? ''}`.trim());
   } else {
-    created = true;
     log(`created user "${username}"`);
   }
 
@@ -202,14 +191,4 @@ export async function ensureUser({ base, poolId, username, password, email, log 
       Permanent: true,
     }),
   );
-
-  // Best-effort: read back the immutable sub for display / identity checks.
-  let sub;
-  try {
-    const got = await cognitoIdp(base, 'AdminGetUser', { UserPoolId: poolId, Username: username });
-    sub = (got.UserAttributes ?? []).find((a) => a.Name === 'sub')?.Value;
-  } catch {
-    // non-fatal
-  }
-  return { username, sub, created };
 }

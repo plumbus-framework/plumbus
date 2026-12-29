@@ -1,26 +1,15 @@
 import type { ScoredBlock } from '../types/result.js';
 import type { KnowledgeScope } from '../types/scope.js';
-function countMatchingDimensions(
-  blockScope: KnowledgeScope | undefined,
-  requested: KnowledgeScope,
-): number {
-  if (!blockScope) return 0;
-  let count = 0;
-  if (blockScope.audience !== undefined && blockScope.audience === requested.audience) {
-    count += 1;
-  }
-  if (blockScope.locale !== undefined && blockScope.locale === requested.locale) {
-    count += 1;
-  }
-  if (blockScope.tenantId !== undefined && blockScope.tenantId === requested.tenantId) {
-    count += 1;
-  }
-  if (blockScope.custom && requested.custom) {
-    for (const [key, value] of Object.entries(blockScope.custom)) {
-      if (requested.custom[key] === value) count += 1;
-    }
-  }
-  return count;
+
+/** After filtering, every dimension specified by the block matches the request. */
+function specificity(scope: KnowledgeScope | undefined): number {
+  if (!scope) return 0;
+  return (
+    Number(scope.audience !== undefined) +
+    Number(scope.locale !== undefined) +
+    Number(scope.tenantId !== undefined) +
+    (scope.custom ? Object.keys(scope.custom).length : 0)
+  );
 }
 
 function blockMatchesScope(
@@ -49,17 +38,11 @@ export function scopeSpecificityRanker(
   blocks: ScoredBlock[],
   scope: KnowledgeScope,
 ): ScoredBlock[] {
-  const filtered = blocks.filter((b) => blockMatchesScope(b.scope, scope));
-  return [...filtered].sort((a, b) => {
-    const scoreDiff =
-      countMatchingDimensions(b.scope, scope) - countMatchingDimensions(a.scope, scope);
-    if (scoreDiff !== 0) return scoreDiff;
-    return b.score - a.score;
-  });
+  return filterBlocksByScope(blocks, scope).sort(
+    (a, b) => specificity(b.scope) - specificity(a.scope) || b.score - a.score,
+  );
 }
 
 export function filterBlocksByScope(blocks: ScoredBlock[], scope: KnowledgeScope): ScoredBlock[] {
   return blocks.filter((b) => blockMatchesScope(b.scope, scope));
 }
-
-export { blockMatchesScope, countMatchingDimensions };

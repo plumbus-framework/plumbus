@@ -165,6 +165,8 @@ The PostgreSQL repository requires an `id` column for `findById`, `update`, `upd
 
 A literal `null` in the equality query for `findMany`, `findManyFields`, `count` or `aggregate` matches SQL `IS NULL`. Omit the field to leave it unconstrained.
 
+When `createMany` needs several inserts to stay below the PostgreSQL parameter limit, it runs the entire batch in one transaction. Database test doubles for this path must implement `transaction`. The in-memory repository validates search vector names, query length, NUL bytes and search modes using the same rules as PostgreSQL repositories.
+
 ### `updateWhere(id, predicate, updates)`
 
 A conditional (compare-and-set) write. The update lands only if the row identified by

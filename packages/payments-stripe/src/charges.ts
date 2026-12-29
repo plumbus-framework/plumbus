@@ -136,11 +136,8 @@ export function checkoutOptionParams(
   };
 }
 
-export function lineItemsFor(
-  currency: string,
-  items: readonly ChargeItem[],
-): Stripe.Checkout.SessionCreateParams.LineItem[] {
-  return items.map((item) => ({
+export function lineItemFor(currency: string, item: ChargeItem) {
+  return {
     quantity: item.quantity,
     price_data: {
       currency,
@@ -150,17 +147,18 @@ export function lineItemsFor(
         ...(item.description ? { description: item.description } : {}),
       },
     },
-  }));
+  };
 }
 
-/** A price whose amount the client chooses (Checkout takes it only as a saved Price). */
-export async function customAmountPrice(
+/** Checkout and payment links both require a saved Price for a client-chosen amount. */
+export async function customAmountLine(
   stripe: Stripe,
-  input: { currency: string; name: string; customAmount: CustomAmount },
-  options: Stripe.RequestOptions,
-): Promise<Stripe.Price> {
-  const { minimum, maximum, preset } = input.customAmount;
-  return stripe.prices.create(
+  input: Pick<CreateChargeInput, 'currency' | 'items'>,
+  { minimum, maximum, preset }: CustomAmount,
+  fallbackName: string,
+  options: Stripe.RequestOptions & { idempotencyKey: string },
+) {
+  const price = await stripe.prices.create(
     {
       currency: input.currency,
       custom_unit_amount: {
@@ -169,36 +167,21 @@ export async function customAmountPrice(
         ...(maximum !== undefined ? { maximum } : {}),
         ...(preset !== undefined ? { preset } : {}),
       },
-      product_data: { name: clip(input.name, PRODUCT_NAME_MAX) },
+      product_data: { name: clip(input.items[0]?.name ?? fallbackName, PRODUCT_NAME_MAX) },
     },
-    options,
+    { ...options, idempotencyKey: `${options.idempotencyKey}:price` },
   );
+  return { quantity: 1, price: price.id };
 }
 
 export async function createCheckoutCharge(
   stripe: Stripe,
   input: CreateChargeInput,
 ): Promise<ProviderCharge> {
-  const account = chargeAccount(input);
-  const onIt = onAccount(account);
+  const options = { ...onAccount(chargeAccount(input)), idempotencyKey: input.idempotencyKey };
   const lineItems = input.customAmount
-    ? [
-        {
-          quantity: 1,
-          price: (
-            await customAmountPrice(
-              stripe,
-              {
-                currency: input.currency,
-                name: input.items[0]?.name ?? input.description,
-                customAmount: input.customAmount,
-              },
-              { ...onIt, idempotencyKey: `${input.idempotencyKey}:price` },
-            )
-          ).id,
-        },
-      ]
-    : lineItemsFor(input.currency, input.items);
+    ? [await customAmountLine(stripe, input, input.customAmount, input.description, options)]
+    : input.items.map((item) => lineItemFor(input.currency, item));
   const hasCustomer = Boolean(input.clientId);
   const session = await stripe.checkout.sessions.create(
     {
@@ -229,12 +212,12 @@ export async function createCheckoutCharge(
         : checkoutExpiry(input.expiresAt),
       ...checkoutOptionParams(input.options, 'payment', hasCustomer),
     },
-    { ...onIt, idempotencyKey: input.idempotencyKey },
+    options,
   );
   return mapSession(session as unknown as StripeSessionLike);
 }
 
-async function retrieveInvoice(
+export async function retrieveInvoice(
   stripe: Stripe,
   invoiceId: string,
   options: Stripe.RequestOptions,

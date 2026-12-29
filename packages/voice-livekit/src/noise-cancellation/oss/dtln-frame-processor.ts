@@ -1,5 +1,6 @@
 import { AudioFrame, FrameProcessor } from '@livekit/rtc-node';
 import { ErrorCode, PlumbusError } from '@plumbus/core/errors';
+import { floatToInt16Scalar, toMonoFloat } from './pcm.js';
 
 /**
  * Agent-side DTLN noise suppression via ONNX Runtime.
@@ -22,7 +23,6 @@ class DtlnFrameProcessor extends FrameProcessor<AudioFrame> {
   private readonly modelDir: string | undefined;
   private ready = false;
   private closed = false;
-  private warned = false;
   private sessions: OnnxSessionLike[] = [];
   private processFrameImpl: ((frame: AudioFrame) => AudioFrame) | null = null;
 
@@ -87,12 +87,9 @@ class DtlnFrameProcessor extends FrameProcessor<AudioFrame> {
       this.processFrameImpl = (frame: AudioFrame) => runDtlnFrame(state, frame);
       this.ready = true;
     } catch (error) {
-      if (!this.warned) {
-        this.warned = true;
-        console.warn('[voice-nc] DTLN unavailable; ingesting raw audio', {
-          reason: error instanceof Error ? error.message : String(error),
-        });
-      }
+      console.warn('[voice-nc] DTLN unavailable; ingesting raw audio', {
+        reason: error instanceof Error ? error.message : String(error),
+      });
     }
   }
 
@@ -127,7 +124,7 @@ function runDtlnFrame(
   frame: AudioFrame,
 ): AudioFrame {
   const input = frame.data;
-  const mono = frame.channels === 1 ? floatFromInt16(input) : downmixFloat(input, frame.channels);
+  const mono = toMonoFloat(input, frame.channels);
   const output = new Int16Array(input.length);
   let write = 0;
 
@@ -143,36 +140,11 @@ function runDtlnFrame(
     state.outBuffer.set(block);
 
     for (let j = 0; j < state.blockShift && write < output.length; j += 1, write += 1) {
-      output[write] = floatToInt16(state.outBuffer[state.blockLen - state.blockShift + j] ?? 0);
+      output[write] = floatToInt16Scalar(
+        state.outBuffer[state.blockLen - state.blockShift + j] ?? 0,
+      );
     }
   }
 
   return new AudioFrame(output, frame.sampleRate, frame.channels, output.length / frame.channels);
-}
-
-function floatFromInt16(samples: Int16Array): Float32Array {
-  const out = new Float32Array(samples.length);
-  for (let i = 0; i < samples.length; i += 1) {
-    const sample = samples[i] ?? 0;
-    out[i] = sample / (sample < 0 ? 0x8000 : 0x7fff);
-  }
-  return out;
-}
-
-function downmixFloat(input: Int16Array, channels: number): Float32Array {
-  const frames = Math.floor(input.length / channels);
-  const mono = new Float32Array(frames);
-  for (let i = 0; i < frames; i += 1) {
-    let sum = 0;
-    for (let ch = 0; ch < channels; ch += 1) {
-      sum += input[i * channels + ch] ?? 0;
-    }
-    mono[i] = sum / channels / 0x8000;
-  }
-  return mono;
-}
-
-function floatToInt16(value: number): number {
-  const clamped = Math.max(-1, Math.min(1, value));
-  return clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
 }

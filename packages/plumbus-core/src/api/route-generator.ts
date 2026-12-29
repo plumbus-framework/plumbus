@@ -3,6 +3,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { z } from 'zod';
 import type { AuthAdapter } from '../auth/adapter.js';
 import type { RequestAuthenticator } from '../auth/http-authentication.js';
+import { toKebabCase } from './kebab-case.js';
 import { authenticationFailureToHttp, buildAuthenticationRequest } from './authentication-http.js';
 import {
   errorToHttpResponse,
@@ -25,6 +26,7 @@ import { requiresTransactionalIdempotency } from '../idempotency/index.js';
 import type { ContextDependencies } from '../execution/context-factory.js';
 import { createExecutionContext } from '../execution/context-factory.js';
 import type { CapabilityContract } from '../types/capability.js';
+import type { AuthContext } from '../types/security.js';
 import type { ExecutionContext } from '../types/context.js';
 
 const IDEMPOTENCY_KEY_HEADER = 'idempotency-key';
@@ -101,43 +103,24 @@ export interface RouteGeneratorConfig {
   abortOnDisconnect?: boolean;
 }
 
-/**
- * Register Fastify routes for a single capability.
- * HTTP method is derived from capability kind:
- *   query → GET, action → POST, job → POST (async), eventHandler → skipped
- */
-export function registerCapabilityRoute(
-  app: FastifyInstance,
-  capability: CapabilityContract,
-  config: RouteGeneratorConfig,
-): void {
-  // Event handlers are internal-only, no HTTP route
-  if (capability.kind === 'eventHandler') return;
-
-  const method = capability.kind === 'query' ? 'GET' : 'POST';
-  const path = `/api/${capability.domain}/${toKebabCase(capability.name)}`;
+function createRequestContextFactory(capability: CapabilityContract, config: RouteGeneratorConfig) {
   const bypassTenantScope = capability.access?.tenantScoped === false;
-  const canonicalName = getCanonicalCapabilityName(capability);
   const defaultLocale = config.defaultLocale ?? 'en';
   const localeOptions: ResolveRequestLocaleOptions = {
     defaultLocale,
     supportedLocales: config.supportedLocales ?? [defaultLocale],
   };
 
-  const handler = async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
+  return async (
+    request: FastifyRequest,
+    reply: FastifyReply,
+  ): Promise<ExecutionContext | undefined> => {
     const requestId = resolveRequestCorrelationId(request.headers);
 
-    let authContext: Awaited<ReturnType<AuthAdapter['authenticate']>>;
+    let authContext: AuthContext | null;
 
     if (!config.requestAuthenticator) {
-      const authHeader = request.headers.authorization;
-      const auth = await config.authAdapter.authenticate(authHeader);
-      authContext = auth ?? {
-        userId: undefined,
-        roles: [],
-        scopes: [],
-        provider: 'anonymous',
-      };
+      authContext = await config.authAdapter.authenticate(request.headers.authorization);
     } else {
       const authResult = await config.requestAuthenticator.authenticate(
         buildAuthenticationRequest(request),
@@ -162,12 +145,7 @@ export function registerCapabilityRoute(
             });
           return;
         }
-        authContext = {
-          userId: undefined,
-          roles: [],
-          scopes: [],
-          provider: 'anonymous',
-        };
+        authContext = null;
       } else {
         const httpFailure = authenticationFailureToHttp(authResult, requestId);
         reply.status(httpFailure.statusCode);
@@ -181,7 +159,7 @@ export function registerCapabilityRoute(
       }
     }
 
-    // 2. Build execution context
+    authContext ??= { userId: undefined, roles: [], scopes: [], provider: 'anonymous' };
     const locale = resolveRequestLocale(request.headers, localeOptions);
     const deps = config.createDependencies(authContext, { bypassTenantScope, locale });
     deps.correlationId = requestId;
@@ -189,13 +167,37 @@ export function registerCapabilityRoute(
       sourceIp: request.ip,
       userAgent: request.headers['user-agent'],
     };
-    const ctx: ExecutionContext = createExecutionContext(deps);
+    return createExecutionContext(deps);
+  };
+}
 
-    // 3. Extract input (query params for GET, body for POST)
+/**
+ * Register Fastify routes for a single capability.
+ * HTTP method is derived from capability kind:
+ *   query → GET, action → POST, job → POST (async), eventHandler → skipped
+ */
+export function registerCapabilityRoute(
+  app: FastifyInstance,
+  capability: CapabilityContract,
+  config: RouteGeneratorConfig,
+): void {
+  // Event handlers are internal-only, no HTTP route
+  if (capability.kind === 'eventHandler') return;
+
+  const method = capability.kind === 'query' ? 'GET' : 'POST';
+  const path = `/api/${capability.domain}/${toKebabCase(capability.name)}`;
+  const canonicalName = getCanonicalCapabilityName(capability);
+  const requestContext = createRequestContextFactory(capability, config);
+
+  const handler = async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
+    const ctx = await requestContext(request, reply);
+    if (!ctx) return;
+
+    // Extract input (query params for GET, body for POST)
     const input =
       method === 'GET' ? coerceQueryParams(request.query, capability.input) : request.body;
 
-    // 4. Execute capability (jobs dispatched async via queue if available)
+    // Execute capability (jobs dispatched async via queue if available)
     if (capability.kind === 'job' && config.jobQueue) {
       const authz = evaluateAccess(capability.access, ctx.auth);
       if (!authz.allowed) {
@@ -296,83 +298,14 @@ export function registerStreamingRoute(
   options?: StreamingRouteOptions,
 ): void {
   const path = `/api/${capability.domain}/${toKebabCase(capability.name)}/stream`;
-  const bypassTenantScope = capability.access?.tenantScoped === false;
   const canonicalName = getCanonicalCapabilityName(capability);
-  const defaultLocale = config.defaultLocale ?? 'en';
-  const localeOptions: ResolveRequestLocaleOptions = {
-    defaultLocale,
-    supportedLocales: config.supportedLocales ?? [defaultLocale],
-  };
+  const requestContext = createRequestContextFactory(capability, config);
   const abortOnDisconnect = (options?.abortOnDisconnect ?? config.abortOnDisconnect) === true;
 
   app.post(path, async (request: FastifyRequest, reply: FastifyReply) => {
-    const requestId = resolveRequestCorrelationId(request.headers);
+    const ctx = await requestContext(request, reply);
+    if (!ctx) return;
 
-    let authContext: Awaited<ReturnType<AuthAdapter['authenticate']>>;
-
-    if (!config.requestAuthenticator) {
-      const authHeader = request.headers.authorization;
-      const auth = await config.authAdapter.authenticate(authHeader);
-      authContext = auth ?? {
-        userId: undefined,
-        roles: [],
-        scopes: [],
-        provider: 'anonymous',
-      };
-    } else {
-      const authResult = await config.requestAuthenticator.authenticate(
-        buildAuthenticationRequest(request),
-      );
-
-      if (authResult.status === 'authenticated') {
-        authContext = authResult.auth;
-      } else if (authResult.status === 'anonymous') {
-        if (authResult.clearCookieHeader) {
-          reply.header('set-cookie', authResult.clearCookieHeader);
-        }
-        if (!capability.access?.public) {
-          reply
-            .status(401)
-            .header('www-authenticate', 'Bearer')
-            .send({
-              error: {
-                code: 'unauthorized',
-                message: 'Authentication required',
-                ...(requestId ? { requestId } : {}),
-              },
-            });
-          return;
-        }
-        authContext = {
-          userId: undefined,
-          roles: [],
-          scopes: [],
-          provider: 'anonymous',
-        };
-      } else {
-        const httpFailure = authenticationFailureToHttp(authResult, requestId);
-        reply.status(httpFailure.statusCode);
-        if (httpFailure.headers) {
-          for (const [key, value] of Object.entries(httpFailure.headers)) {
-            reply.header(key, value);
-          }
-        }
-        reply.send(httpFailure.body);
-        return;
-      }
-    }
-
-    // 2. Build context
-    const locale = resolveRequestLocale(request.headers, localeOptions);
-    const deps = config.createDependencies(authContext, { bypassTenantScope, locale });
-    deps.correlationId = requestId;
-    deps.request = {
-      sourceIp: request.ip,
-      userAgent: request.headers['user-agent'],
-    };
-    const ctx: ExecutionContext = createExecutionContext(deps);
-
-    // 3. Extract input
     const input = (request.body ?? {}) as Record<string, unknown>;
 
     const authz = evaluateAccess(capability.access, ctx.auth);
@@ -402,7 +335,7 @@ export function registerStreamingRoute(
       return;
     }
 
-    // 4. Set SSE headers & wire disconnect/backpressure handling
+    // Set SSE headers & wire disconnect/backpressure handling
     reply.raw.writeHead(200, {
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache',
@@ -548,14 +481,6 @@ export function resolveRequestLocale(
   }
 
   return defaultLocale;
-}
-
-/** Match `plumbus generate` / OpenAPI paths (camelCase and snake_case → kebab-case). */
-function toKebabCase(str: string): string {
-  return str
-    .replace(/([a-z])([A-Z])/g, '$1-$2')
-    .replace(/[\s_]+/g, '-')
-    .toLowerCase();
 }
 
 /**
