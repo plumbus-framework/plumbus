@@ -3005,6 +3005,251 @@ describe('usage and purchases', () => {
             errClock.mockRestore();
           }
         }
+        // 14a. Concurrent cold lookup caching stale old id (or miss) during resubmit/retry
+        //      must NOT override the fresh DB row read by resubmit/retry (Opus R9 #1)
+        for (const staleKind of ['old-id', 'miss'] as const) {
+          const envResubRace = billingEnv();
+          const hookResubRace = envResubRace.payments.billing.aiUsageBridge({
+            meter: 'aiTokens',
+            value: 'tokens',
+            customerRevalidateMs: 0,
+          });
+          let releaseResubRead!: (rows: unknown[]) => void;
+          let resubReadStarted!: () => void;
+          let releaseColdRead!: (rows: unknown[]) => void;
+          let coldReadStarted!: () => void;
+          let calls = 0;
+          const raceDb = {
+            async execute() {
+              calls++;
+              if (calls === 1) {
+                resubReadStarted();
+                return new Promise<unknown[]>((r) => {
+                  releaseResubRead = r;
+                });
+              }
+              if (calls === 2) {
+                coldReadStarted();
+                return new Promise<unknown[]>((r) => {
+                  releaseColdRead = r;
+                });
+              }
+              return [{ provider_customer_id: 'cus_fresh_db_row' }];
+            },
+          };
+          const r1 = new Promise<void>((r) => {
+            resubReadStarted = r;
+          });
+          const r2 = new Promise<void>((r) => {
+            coldReadStarted = r;
+          });
+          const resubPromise = hookResubRace.resubmit(
+            makeRecord(`race-resub-${staleKind}`, 'tenant-race'),
+            raceDb,
+            { rejectedCustomerId: 'cus_rejected_old' },
+          );
+          await r1;
+          const coldPromise = hookResubRace(
+            makeRecord(`race-cold-${staleKind}`, 'tenant-race'),
+            undefined,
+            raceDb,
+          );
+          await r2;
+
+          releaseColdRead(
+            staleKind === 'old-id' ? [{ provider_customer_id: 'cus_rejected_old' }] : [],
+          );
+          await coldPromise;
+          releaseResubRead([{ provider_customer_id: 'cus_fresh_db_row' }]);
+          const out = await resubPromise;
+          expect(out).toMatchObject({
+            status: 'resubmitted',
+            customerId: 'cus_fresh_db_row',
+          });
+        }
+
+        // Provider-error retry with stale concurrent cache fill
+        {
+          const envRetryRace = billingEnv();
+          const hookRetryRace = envRetryRace.payments.billing.aiUsageBridge({
+            meter: 'aiTokens',
+            value: 'tokens',
+            customerRevalidateMs: 0,
+          });
+          const rawRec = envRetryRace.fake.recordUsage;
+          if (!rawRec) throw new Error('fake provider missing recordUsage');
+          const origRec = rawRec.bind(envRetryRace.fake);
+          let failOnce = true;
+          const spy = vi
+            .spyOn(envRetryRace.fake, 'recordUsage')
+            .mockImplementation(async (inpt) => {
+              if (failOnce && inpt.customerId === 'cus_gone') {
+                failOnce = false;
+                throw new PlumbusError(ErrorCode.Conflict, 'No such customer', {
+                  reason: 'payments_provider_customer_missing',
+                });
+              }
+              return origRec(inpt);
+            });
+          try {
+            let releaseRetryRead!: (rows: unknown[]) => void;
+            let retryReadStarted!: () => void;
+            let releaseCold!: (rows: unknown[]) => void;
+            let coldStarted!: () => void;
+            let q = 0;
+            const raceDb = {
+              async execute() {
+                q++;
+                if (q === 1) return [{ provider_customer_id: 'cus_gone' }];
+                if (q === 2) {
+                  retryReadStarted();
+                  return new Promise<unknown[]>((r) => {
+                    releaseRetryRead = r;
+                  });
+                }
+                if (q === 3) {
+                  coldStarted();
+                  return new Promise<unknown[]>((r) => {
+                    releaseCold = r;
+                  });
+                }
+                return [{ provider_customer_id: 'cus_retry_fresh' }];
+              },
+            };
+            const g1 = new Promise<void>((r) => {
+              retryReadStarted = r;
+            });
+            const g2 = new Promise<void>((r) => {
+              coldStarted = r;
+            });
+            const retryCall = hookRetryRace(
+              makeRecord('retry-race-1', 'tenant-retry-race'),
+              undefined,
+              raceDb,
+            );
+            await g1;
+            const coldCall = hookRetryRace(
+              makeRecord('retry-race-cold', 'tenant-retry-race'),
+              undefined,
+              raceDb,
+            );
+            await g2;
+            releaseCold([{ provider_customer_id: 'cus_gone' }]);
+            await coldCall.catch(() => {});
+            releaseRetryRead([{ provider_customer_id: 'cus_retry_fresh' }]);
+            await retryCall;
+            expect(
+              envRetryRace.fake.usage.some(
+                (u) =>
+                  u.customerId === 'cus_retry_fresh' && u.identifier === 'plumbus-ai:retry-race-1',
+              ),
+            ).toBe(true);
+          } finally {
+            spy.mockRestore();
+          }
+        }
+
+        // 14b. Fallback lookup invalidated by replacement re-resolves cleanly across
+        //      leader, and exhausting all bounded attempts fails closed with
+        //      `payments_usage_customer_invalidated` instead of sending a stale id (Astra R9 #1)
+        {
+          const envMulti = billingEnv();
+          await subscribed(envMulti, 'team', 1);
+          const hookMulti = envMulti.payments.billing.aiUsageBridge({
+            meter: 'aiTokens',
+            value: 'tokens',
+            customerRevalidateMs: 0,
+          });
+          const [row0] = await envMulti.data.PaymentBillingCustomer.findMany({});
+          const id0 = row0.providerCustomerId as string;
+
+          let releaseAttempt!: (rows: unknown[]) => void;
+          let attemptStarted!: () => void;
+          let attemptCount = 0;
+          const multiDb = {
+            async execute() {
+              attemptCount++;
+              if (attemptCount <= 2) {
+                attemptStarted();
+                return new Promise<unknown[]>((r) => {
+                  releaseAttempt = r;
+                });
+              }
+              const rows = await envMulti.data.PaymentBillingCustomer.findMany({});
+              return rows.map((r: any) => ({ provider_customer_id: r.providerCustomerId }));
+            },
+          };
+
+          let gate = new Promise<void>((r) => {
+            attemptStarted = r;
+          });
+          const call = hookMulti(makeRecord('multi-inv-1', 'tenant-a'), undefined, multiDb);
+          await gate;
+          // Invalidation #1 (existing-customer discovery purchase)
+          await envMulti.payments.billing.purchase(envMulti.ctx, {
+            description: 'Existing customer purchase',
+            currency: 'usd',
+            amount: 100,
+          });
+          gate = new Promise<void>((r) => {
+            attemptStarted = r;
+          });
+          releaseAttempt([{ provider_customer_id: id0 }]);
+          await gate;
+          // Invalidation #2 (actual replacement while fallback lookup #2 is pending)
+          envMulti.fake.customers.delete(id0);
+          await envMulti.payments.billing.purchase(envMulti.ctx, {
+            description: 'Actual replacement during fallback',
+            currency: 'usd',
+            amount: 200,
+          });
+          const [rowNew] = await envMulti.data.PaymentBillingCustomer.findMany({});
+          const idNew = rowNew.providerCustomerId as string;
+          expect(idNew).not.toBe(id0);
+          // Release fallback #2 with stale id0 -> must re-resolve to idNew (attempt #3)
+          releaseAttempt([{ provider_customer_id: id0 }]);
+          await call;
+          expect(envMulti.fake.usage.some((u) => u.customerId === id0)).toBe(false);
+          expect(
+            envMulti.fake.usage.some(
+              (u) => u.customerId === idNew && u.identifier === 'plumbus-ai:multi-inv-1',
+            ),
+          ).toBe(true);
+
+          // Exhausting all bounded attempts fails closed instead of sending stale id
+          let releaseEx!: (rows: unknown[]) => void;
+          let exStarted!: () => void;
+          const exDb = {
+            async execute() {
+              exStarted();
+              return new Promise<unknown[]>((r) => {
+                releaseEx = r;
+              });
+            },
+          };
+          let exGate = new Promise<void>((r) => {
+            exStarted = r;
+          });
+          const exCall = hookMulti(makeRecord('multi-ex-1', 'tenant-a'), undefined, exDb);
+          for (let i = 0; i < 4; i++) {
+            await exGate;
+            await envMulti.payments.billing.purchase(envMulti.ctx, {
+              description: `Invalidate #${i}`,
+              currency: 'usd',
+              amount: 100,
+            });
+            if (i < 3) {
+              exGate = new Promise<void>((r) => {
+                exStarted = r;
+              });
+            }
+            releaseEx([{ provider_customer_id: 'cus_always_stale' }]);
+          }
+          await expect(exCall).rejects.toMatchObject({
+            metadata: { reason: 'payments_usage_customer_invalidated' },
+          });
+          expect(envMulti.fake.usage.some((u) => u.customerId === 'cus_always_stale')).toBe(false);
+        }
       }
     });
   });
