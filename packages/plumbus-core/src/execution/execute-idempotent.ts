@@ -465,6 +465,12 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
   };
 
   const wrap = <V>(val: V): V => {
+    if (typeof val === 'function') {
+      // Functions can carry own `toJSON()` properties or have one attached mid-claim,
+      // which v1 (`JSON.stringify`) reads while v2 ignores.
+      uncapturedAlternateState = true;
+      return val;
+    }
     if (val === null || typeof val !== 'object') return val;
     const obj = val as object;
     const existing = proxyCache.get(obj);
@@ -587,15 +593,20 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
     }
 
     const isArray = Array.isArray(obj);
+    let isCleanStandardArray = false;
     if (isArray) {
-      // `canonicalizeV1` invokes `value.map(...)`; custom array subclasses or overridden
-      // `map` methods can read mutable external state during deferred v1 hashing.
+      // `canonicalizeV1` invokes `value.map(...)` (which also reads `constructor[Symbol.species]`);
+      // custom array subclasses, overridden `map`, or own `constructor` can read mutable external
+      // state during deferred v1 hashing.
       if (proto !== Array.prototype) {
         uncapturedAlternateState = true;
       } else {
         const mapProp = getDataMethod(obj, 'map', Array.prototype);
-        if (!mapProp.ok || mapProp.fn !== Array.prototype.map) {
+        const hasOwnCtor = Object.getOwnPropertyDescriptor(obj, 'constructor') !== undefined;
+        if (!mapProp.ok || mapProp.fn !== Array.prototype.map || hasOwnCtor) {
           uncapturedAlternateState = true;
+        } else {
+          isCleanStandardArray = true;
         }
       }
     }
@@ -612,10 +623,12 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
         cur = Object.getPrototypeOf(cur);
       }
     }
+    // Capture prototype once so mid-claim `Object.setPrototypeOf()` cannot alter deferred hashing.
+    const capturedProto = proto;
     // Use an unfrozen shadow target so wrapping frozen/non-configurable objects
     // (such as Zod `.readonly()` outputs or `Object.freeze()` graphs) never trips
     // JavaScript Proxy invariants when returning wrapped child views.
-    const shadow: object = isArray ? [] : Object.create(proto);
+    const shadow: object = isArray ? [] : Object.create(capturedProto);
     const cachedProps = new Map<PropertyKey, unknown>();
     const cachedHas = new Map<PropertyKey, boolean>();
     const cachedDescs = new Map<PropertyKey, PropertyDescriptor | undefined>();
@@ -632,7 +645,7 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
 
     const proxy: object = new Proxy(shadow, {
       getPrototypeOf() {
-        return Reflect.getPrototypeOf(obj);
+        return capturedProto;
       },
       ownKeys() {
         let keys = ownKeysCache.get(obj);
@@ -667,13 +680,23 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
         if (cachedProps.has(prop)) {
           return cachedProps.get(prop);
         }
+        if (isCleanStandardArray) {
+          if (prop === 'map') {
+            cachedProps.set(prop, Array.prototype.map);
+            return Array.prototype.map;
+          }
+          if (prop === 'constructor') {
+            cachedProps.set(prop, Array);
+            return Array;
+          }
+        }
         if (isArray && prop === 'length') {
           const len = (obj as unknown[]).length;
           cachedProps.set(prop, len);
           return len;
         }
-        // Always pass the real `obj` as receiver so frozen-state checks (`Object.isFrozen(this)`),
-        // private-field getters, built-in slots, and plain-object `toJSON()` match direct hashing.
+        // Always pass the real `obj` as receiver when reading properties so frozen-state checks,
+        // private-field getters, and built-in slots match direct hashing.
         const raw = Reflect.get(obj, prop, obj);
         if (prop === 'toJSON' && typeof raw === 'function') {
           let perKey = toJsonCache.get(obj);
@@ -681,7 +704,13 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
             perKey = new Map();
             toJsonCache.set(obj, perKey);
           }
-          const memoToJson = (...args: unknown[]): unknown => {
+          const memoToJson = function (this: unknown, ...args: unknown[]): unknown {
+            // When `canonicalizeV1` copies a plain object's own `toJSON` onto its sorted
+            // canonical object and `JSON.stringify` invokes it there, preserve that canonical
+            // receiver (`this`) rather than binding back to the raw `obj`!
+            if (this !== proxy && this !== obj) {
+              return Reflect.apply(raw, this, args);
+            }
             const cacheKey: string | symbol = args.length === 0 ? NO_TOJSON_KEY : String(args[0]);
             const hit = perKey.get(cacheKey);
             if (hit !== undefined) {

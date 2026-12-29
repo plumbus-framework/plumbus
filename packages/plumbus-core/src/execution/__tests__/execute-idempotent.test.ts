@@ -2452,6 +2452,98 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       'idempotency_conflict',
     );
 
+    // R14 #1: plain-object `toJSON()` inspecting canonicalized fields (`this.created instanceof Date`)
+    // preserves the canonical receiver in v1 fallback and v1-primary calls (no mutation).
+    const canonicalReceiverInput = {
+      created: new Date(0),
+      toJSON(this: { created: unknown }) {
+        return this.created instanceof Date ? 'raw' : 'canonical';
+      },
+    };
+    await seedRecord('r14-plain-tojson-raw', legacyIdempotencyPayloadHash('raw'), {
+      tag: 'wrong-raw',
+    });
+    const rawConflictRes = await executeIdempotent(getterLegacyCap, ctx, canonicalReceiverInput, {
+      key: 'r14-plain-tojson-raw',
+      store: r10Store,
+    });
+    expect(rawConflictRes.success === false && rawConflictRes.error.code).toBe(
+      'idempotency_conflict',
+    );
+
+    await seedRecord(
+      'r14-plain-tojson-canonical',
+      legacyIdempotencyPayloadHash(canonicalReceiverInput),
+      { tag: 'right-canonical' },
+    );
+    const canonicalReplayRes = await executeIdempotent(
+      getterLegacyCap,
+      ctx,
+      canonicalReceiverInput,
+      { key: 'r14-plain-tojson-canonical', store: r10Store },
+    );
+    expect(canonicalReplayRes).toMatchObject({
+      success: true,
+      replayed: true,
+      data: { success: true, data: { tag: 'right-canonical' } },
+    });
+
+    // R14 #2: function with custom `toJSON()` and array with own `constructor[Symbol.species]`
+    // alongside a >16 KiB binary view cannot replay a mutated v1 record.
+    let fnState = 'a';
+    const fnWithToJson = Object.assign(() => {}, {
+      toJSON() {
+        return fnState;
+      },
+    });
+    fnState = 'b';
+    await seedRecord(
+      'r14-fn-tojson-16k',
+      legacyIdempotencyPayloadHash({ fn: fnWithToJson, blob: largeSibling }),
+      { tag: 'wrong-fn-tojson' },
+    );
+    fnState = 'a';
+    const fnToJsonPromise = executeIdempotent(
+      getterLegacyCap,
+      ctx,
+      { fn: fnWithToJson, blob: largeSibling },
+      { key: 'r14-fn-tojson-16k', store: r10Store },
+    );
+    fnState = 'b';
+    const fnToJsonRes = await fnToJsonPromise;
+    expect(fnToJsonRes.success === false && fnToJsonRes.error.code).toBe('idempotency_conflict');
+
+    let speciesState = 'a';
+    const speciesArr = [1, 2];
+    Object.defineProperty(speciesArr, 'constructor', {
+      configurable: true,
+      value: {
+        [Symbol.species]: class extends Array {
+          toJSON() {
+            return speciesState;
+          }
+        },
+      },
+    });
+    speciesState = 'b';
+    await seedRecord(
+      'r14-species-arr-16k',
+      legacyIdempotencyPayloadHash({ arr: speciesArr, blob: largeSibling }),
+      { tag: 'wrong-species-arr' },
+    );
+    speciesState = 'a';
+    const speciesArrPromise = executeIdempotent(
+      getterLegacyCap,
+      ctx,
+      { arr: speciesArr, blob: largeSibling },
+      { key: 'r14-species-arr-16k', store: r10Store },
+    );
+    speciesState = 'b';
+    const speciesArrRes = await speciesArrPromise;
+    expect(speciesArrRes.success === false && speciesArrRes.error.code).toBe(
+      'idempotency_conflict',
+    );
+
     // 11c: Cumulative >16 KiB views, TypedArray subclass (+ clean sibling), and Buffer with own
     //      `parent` (+ clean sibling) skip eager v1 / full own-property enumeration on fresh v2 calls.
     class CustomUint8 extends Uint8Array {}

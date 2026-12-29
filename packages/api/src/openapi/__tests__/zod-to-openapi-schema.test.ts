@@ -404,4 +404,34 @@ describe('zodToOpenApiSchema', () => {
       },
     });
   });
+
+  it('invalidates cached OpenAPI schemas when ZodNativeEnum, ZodEnum, ZodUnion, or ZodTuple collections are mutated', () => {
+    const nativeEnumObj: Record<string, string> = { A: 'a', B: 'b' };
+    const nativeSchema = z.object({ choice: z.nativeEnum(nativeEnumObj) });
+    const n1 = zodToOpenApiSchema(nativeSchema);
+    expect((n1.properties as Record<string, { enum?: unknown[] }>).choice?.enum).toEqual([
+      'a',
+      'b',
+    ]);
+
+    nativeEnumObj.C = 'c';
+    const n2 = zodToOpenApiSchema(nativeSchema);
+    expect((n2.properties as Record<string, { enum?: unknown[] }>).choice?.enum).toEqual([
+      'a',
+      'b',
+      'c',
+    ]);
+
+    const enumValues = ['x', 'y'] as [string, ...string[]];
+    const enumSchema = z.object({ tag: z.enum(enumValues) });
+    const e1 = zodToOpenApiSchema(enumSchema);
+    expect((e1.properties as Record<string, { enum?: unknown[] }>).tag?.enum).toEqual(['x', 'y']);
+    enumValues.push('z');
+    const e2 = zodToOpenApiSchema(enumSchema);
+    expect((e2.properties as Record<string, { enum?: unknown[] }>).tag?.enum).toEqual([
+      'x',
+      'y',
+      'z',
+    ]);
+  });
 });
