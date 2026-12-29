@@ -343,10 +343,11 @@ function cloneJsonSchemaInternal(
   if (value === null || typeof value !== 'object') {
     return value;
   }
-  if (value instanceof Date) {
+  const proto = Object.getPrototypeOf(value);
+  if (value instanceof Date && proto === Date.prototype && !Object.hasOwn(value, 'toJSON')) {
     return new Date(value.getTime());
   }
-  if (value instanceof RegExp) {
+  if (value instanceof RegExp && proto === RegExp.prototype && !Object.hasOwn(value, 'toJSON')) {
     return new RegExp(value.source, value.flags);
   }
   if (ancestors.has(value)) {
@@ -366,6 +367,15 @@ function cloneJsonSchemaInternal(
         ancestors.delete(value);
       }
     }
+  }
+  if (value instanceof String && proto === String.prototype) {
+    return value.valueOf();
+  }
+  if (value instanceof Number && proto === Number.prototype) {
+    return value.valueOf();
+  }
+  if (value instanceof Boolean && proto === Boolean.prototype) {
+    return value.valueOf();
   }
   ancestors.add(value);
   try {
@@ -715,10 +725,11 @@ export function getCachedOpenApiSchema(schema: z.ZodTypeAny): Record<string, unk
  * force additionalProperties:false beyond what zod-to-json-schema emits.
  *
  * Static schemas are cached per Zod schema instance in a WeakMap (with live shape guards
- * catching `z.late.object()` or mutated object shapes) and deep-cloned on return so caller
- * mutations never corrupt the cache. Dynamic schemas (`ZodDefault`, `ZodLazy`, `ZodEffects`,
- * `ZodCatch`, and accessor-backed or non-plain-prototype `ZodObject` shapes) bypass the
- * cache and convert fresh on every call.
+ * catching `z.late.object()` or mutated object shapes and live collection guards catching
+ * mutated `ZodEnum`, `ZodNativeEnum`, `ZodUnion`, `ZodDiscriminatedUnion`, and `ZodTuple`
+ * backing values) and deep-cloned on return so caller mutations never corrupt the cache.
+ * Dynamic schemas (`ZodDefault`, `ZodLazy`, `ZodEffects`, `ZodCatch`, and accessor-backed
+ * or non-plain-prototype `ZodObject` shapes) bypass the cache and convert fresh on every call.
  */
 export function zodToOpenApiSchema(schema: z.ZodTypeAny): Record<string, unknown> {
   const { entry, cached } = resolveOpenApiEntry(schema);

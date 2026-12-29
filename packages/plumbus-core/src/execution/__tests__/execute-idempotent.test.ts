@@ -2544,6 +2544,105 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       'idempotency_conflict',
     );
 
+    // R15 #1 (Opus): ordinary class instance with >16 KiB binary still replays its pre-upgrade v1 record.
+    class Upload {
+      constructor(
+        public name: string,
+        public bytes: Uint8Array,
+      ) {}
+    }
+    const largeUpload = new Upload('doc.bin', new Uint8Array(20 * 1024).fill(7));
+    await seedRecord('r15-upload-v1-replay', legacyIdempotencyPayloadHash(largeUpload), {
+      tag: 'upload-replayed',
+    });
+    const uploadReplayRes = await executeIdempotent(getterLegacyCap, ctx, largeUpload, {
+      key: 'r15-upload-v1-replay',
+      store: r10Store,
+    });
+    expect(uploadReplayRes).toMatchObject({
+      success: true,
+      replayed: true,
+      data: { success: true, data: { tag: 'upload-replayed' } },
+    });
+
+    // R15 #2 (Astra): ArrayBuffer subclass overriding `slice()` and resizable ArrayBuffer preserve
+    // exact bytes and resizability rather than calling custom `slice()`.
+    class ZeroSliceBuffer extends ArrayBuffer {
+      override slice(): ArrayBuffer {
+        return new ArrayBuffer(this.byteLength);
+      }
+    }
+    const subAb = new ZeroSliceBuffer(4);
+    const subView = new Uint8Array(subAb);
+    subView[0] = 42;
+    const byteEchoCap = defineCapability({
+      name: 'byteEchoCap',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'required', ttl: '1h' },
+      input: z.any(),
+      output: z.object({ firstByte: z.number(), resizable: z.boolean() }),
+      effects,
+      handler: async (_ctx, input: any) => ({
+        firstByte: input.view[0],
+        resizable: Boolean(input.resBuf?.resizable),
+      }),
+    });
+    const resBuf = new ArrayBuffer(4, { maxByteLength: 16 });
+    const subSliceRes = await executeIdempotent(
+      byteEchoCap,
+      ctx,
+      { view: subView, resBuf },
+      { key: 'r15-custom-ab-slice', store: r10Store },
+    );
+    expect(subSliceRes).toMatchObject({
+      success: true,
+      replayed: false,
+      data: { firstByte: 42, resizable: true },
+    });
+
+    // R15 #3 (Astra): Buffer with own `constructor: { name: 'CustomBuffer' }` does not collide
+    // with an ordinary Buffer's v2 hash.
+    const plainBuf = Buffer.from([1, 2, 3]);
+    const customCtorBuf = Buffer.from([1, 2, 3]);
+    Object.defineProperty(customCtorBuf, 'constructor', {
+      configurable: true,
+      value: { name: 'CustomBuffer' },
+    });
+    await executeIdempotent(getterLegacyCap, ctx, plainBuf, {
+      key: 'r15-custom-buf-ctor',
+      store: r10Store,
+    });
+    const customBufConflict = await executeIdempotent(getterLegacyCap, ctx, customCtorBuf, {
+      key: 'r15-custom-buf-ctor',
+      store: r10Store,
+    });
+    expect(customBufConflict.success === false && customBufConflict.error.code).toBe(
+      'idempotency_conflict',
+    );
+
+    // R15 #4 (Astra): plain-object `toJSON()` reading `this.toJSON.version` preserves exact metadata.
+    const versionedToJson = Object.assign(
+      function (this: { toJSON: { version?: number } }) {
+        return { v: this.toJSON?.version ?? 0 };
+      },
+      { version: 7 },
+    );
+    const versionedPlain = { toJSON: versionedToJson };
+    await seedRecord('r15-plain-tojson-meta', legacyIdempotencyPayloadHash(versionedPlain), {
+      tag: 'meta-v7',
+    });
+    const versionedReplay = await executeIdempotent(getterLegacyCap, ctx, versionedPlain, {
+      key: 'r15-plain-tojson-meta',
+      store: r10Store,
+    });
+    expect(versionedReplay).toMatchObject({
+      success: true,
+      replayed: true,
+      data: { success: true, data: { tag: 'meta-v7' } },
+    });
+
     // 11c: Cumulative >16 KiB views, TypedArray subclass (+ clean sibling), and Buffer with own
     //      `parent` (+ clean sibling) skip eager v1 / full own-property enumeration on fresh v2 calls.
     class CustomUint8 extends Uint8Array {}

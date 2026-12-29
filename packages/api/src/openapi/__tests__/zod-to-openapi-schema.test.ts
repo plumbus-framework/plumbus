@@ -433,5 +433,41 @@ describe('zodToOpenApiSchema', () => {
       'y',
       'z',
     ]);
+
+    const unionOptions: [z.ZodTypeAny, z.ZodTypeAny, ...z.ZodTypeAny[]] = [z.string(), z.number()];
+    const unionSchema = z.object({ val: z.union(unionOptions) });
+    const u1 = zodToOpenApiSchema(unionSchema);
+    expect((u1.properties as Record<string, { anyOf?: unknown[] }>).val?.anyOf).toHaveLength(2);
+    unionOptions.push(z.boolean());
+    const u2 = zodToOpenApiSchema(unionSchema);
+    expect((u2.properties as Record<string, { anyOf?: unknown[] }>).val?.anyOf).toHaveLength(3);
+
+    const tupleItems: [z.ZodTypeAny, ...z.ZodTypeAny[]] = [z.string()];
+    const tupleSchema = z.object({ tup: z.tuple(tupleItems) });
+    const t1 = zodToOpenApiSchema(tupleSchema);
+    expect((t1.properties as Record<string, { items?: unknown[] }>).tup?.items).toHaveLength(1);
+    tupleItems.push(z.number());
+    const t2 = zodToOpenApiSchema(tupleSchema);
+    expect((t2.properties as Record<string, { items?: unknown[] }>).tup?.items).toHaveLength(2);
+
+    // Date subclass with custom toJSON and boxed primitives preserve JSON serialization parity
+    class DateOnly extends Date {
+      override toJSON() {
+        return this.toISOString().slice(0, 10);
+      }
+    }
+    const defaultDateOnly = new DateOnly(0);
+    const dateOnlySchema = z.object({
+      day: z.instanceof(DateOnly).default(defaultDateOnly),
+      boxedStr: z.any().default(new String('hello')),
+      boxedNum: z.any().default(new Number(42)),
+      boxedBool: z.any().default(new Boolean(true)),
+    });
+    const body = buildRequestBodySchema(dateOnlySchema, '/dates');
+    const serialized = JSON.parse(JSON.stringify(body));
+    expect(serialized.properties.day.default).toBe('1970-01-01');
+    expect(serialized.properties.boxedStr.default).toBe('hello');
+    expect(serialized.properties.boxedNum.default).toBe(42);
+    expect(serialized.properties.boxedBool.default).toBe(true);
   });
 });

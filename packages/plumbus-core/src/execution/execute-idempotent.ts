@@ -349,13 +349,11 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
   const cloneViewBuffer = (buf: ArrayBufferLike): ArrayBuffer => {
     const existing = clonedBuffers.get(buf);
     if (existing !== undefined) return existing;
-    let copy: ArrayBuffer;
-    if (buf instanceof ArrayBuffer) {
-      copy = buf.slice(0);
-    } else {
-      copy = new ArrayBuffer(buf.byteLength);
-      new Uint8Array(copy).set(new Uint8Array(buf));
-    }
+    // Always copy bytes via an intrinsic ArrayBuffer + Uint8Array view rather than
+    // calling `buf.slice(0)`, so custom ArrayBuffer subclasses overriding `slice()`
+    // cannot alter the copied bytes.
+    const copy = new ArrayBuffer(buf.byteLength);
+    new Uint8Array(copy).set(new Uint8Array(buf));
     clonedBuffers.set(buf, copy);
     return copy;
   };
@@ -402,14 +400,17 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
       return copy;
     }
     if (Buffer.isBuffer(obj) && proto === Buffer.prototype) {
-      if (hasOwnTypedArrayBuiltinProp(obj)) {
+      if (
+        hasOwnTypedArrayBuiltinProp(obj) ||
+        Object.getOwnPropertyDescriptor(obj, 'constructor') !== undefined
+      ) {
         uncapturedAlternateState = true;
         return undefined;
       }
       const toJsonProp = getDataMethod(obj, 'toJSON', Buffer.prototype);
       // Both v2 (`writeBinary`) and v1 (`Buffer.prototype.toJSON`) hash only raw bytes
-      // when `toJSON` is unmodified, so copying the bytes safely captures tagged and
-      // SharedArrayBuffer-backed Buffers too.
+      // when `toJSON` and `constructor` are unmodified, so copying the bytes safely
+      // captures tagged and SharedArrayBuffer-backed Buffers too.
       if (toJsonProp.ok && toJsonProp.fn === Buffer.prototype.toJSON) {
         return Buffer.from(cloneViewBuffer(obj.buffer), obj.byteOffset, obj.byteLength);
       }
@@ -699,15 +700,20 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
         // private-field getters, and built-in slots match direct hashing.
         const raw = Reflect.get(obj, prop, obj);
         if (prop === 'toJSON' && typeof raw === 'function') {
+          // For plain objects, v2 hashes `toJSON` as `["fn"]` without invoking it, while v1
+          // copies own properties onto a canonical object and calls `canonical.toJSON()`.
+          // Returning the original callable preserves both the canonical receiver and any
+          // custom properties on the function itself (e.g. `this.toJSON.version`).
+          if (!isArray && (capturedProto === Object.prototype || capturedProto === null)) {
+            cachedProps.set(prop, raw);
+            return raw;
+          }
           let perKey = toJsonCache.get(obj);
           if (!perKey) {
             perKey = new Map();
             toJsonCache.set(obj, perKey);
           }
           const memoToJson = function (this: unknown, ...args: unknown[]): unknown {
-            // When `canonicalizeV1` copies a plain object's own `toJSON` onto its sorted
-            // canonical object and `JSON.stringify` invokes it there, preserve that canonical
-            // receiver (`this`) rather than binding back to the raw `obj`!
             if (this !== proxy && this !== obj) {
               return Reflect.apply(raw, this, args);
             }
@@ -730,7 +736,10 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
           cachedProps.set(prop, memoToJson);
           return memoToJson;
         }
-        const wrapped = wrap(raw);
+        // v1 never reads an inherited `constructor` on non-arrays; skipping `wrap()` prevents
+        // ordinary class instances from being falsely flagged as having function values.
+        const wrapped =
+          prop === 'constructor' && !Object.hasOwn(obj, 'constructor') ? raw : wrap(raw);
         cachedProps.set(prop, wrapped);
         return wrapped;
       },
@@ -752,6 +761,15 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
   };
 }
 
+function isPlainFixedArrayBuffer(buf: ArrayBufferLike): buf is ArrayBuffer {
+  return (
+    buf instanceof ArrayBuffer &&
+    Object.getPrototypeOf(buf) === ArrayBuffer.prototype &&
+    !(buf as { resizable?: boolean }).resizable &&
+    hasOnlyStandardOwnProps(buf)
+  );
+}
+
 function isolateValidatedValue(
   value: unknown,
   seen: Map<object, unknown>,
@@ -762,7 +780,8 @@ function isolateValidatedValue(
   const cloneArrayBuffer = (buf: ArrayBuffer): ArrayBuffer => {
     const existing = clonedBuffers.get(buf);
     if (existing !== undefined) return existing;
-    const copy = buf.slice(0);
+    const copy = new ArrayBuffer(buf.byteLength);
+    new Uint8Array(copy).set(new Uint8Array(buf));
     clonedBuffers.set(buf, copy);
     return copy;
   };
@@ -821,7 +840,7 @@ function isolateValidatedValue(
     return { ok: true, value: result };
   }
   if (Buffer.isBuffer(obj) && proto === Buffer.prototype) {
-    if (typeof SharedArrayBuffer !== 'undefined' && obj.buffer instanceof SharedArrayBuffer) {
+    if (!isPlainFixedArrayBuffer(obj.buffer)) {
       return { ok: false };
     }
     if (
@@ -831,24 +850,24 @@ function isolateValidatedValue(
     ) {
       return { ok: false };
     }
-    const clonedBuf = cloneArrayBuffer(obj.buffer as ArrayBuffer);
+    const clonedBuf = cloneArrayBuffer(obj.buffer);
     const copy = Buffer.from(clonedBuf, obj.byteOffset, obj.byteLength);
     seen.set(obj, copy);
     return { ok: true, value: copy };
   }
   if (proto === DataView.prototype && obj instanceof DataView) {
-    if (typeof SharedArrayBuffer !== 'undefined' && obj.buffer instanceof SharedArrayBuffer) {
+    if (!isPlainFixedArrayBuffer(obj.buffer)) {
       return { ok: false };
     }
     if (!hasOnlyStandardOwnProps(obj)) return { ok: false };
-    const clonedBuf = cloneArrayBuffer(obj.buffer as ArrayBuffer);
+    const clonedBuf = cloneArrayBuffer(obj.buffer);
     const copy = new DataView(clonedBuf, obj.byteOffset, obj.byteLength);
     const result = Object.isFrozen(obj) ? Object.freeze(copy) : copy;
     seen.set(obj, result);
     return { ok: true, value: result };
   }
   if (ArrayBuffer.isView(obj)) {
-    if (typeof SharedArrayBuffer !== 'undefined' && obj.buffer instanceof SharedArrayBuffer) {
+    if (!isPlainFixedArrayBuffer(obj.buffer)) {
       return { ok: false };
     }
     const TypedCtor = proto !== null ? STANDARD_TYPED_ARRAY_CTORS.get(proto) : undefined;
@@ -868,7 +887,7 @@ function isolateValidatedValue(
     return { ok: true, value: copy };
   }
   if (proto === ArrayBuffer.prototype && obj instanceof ArrayBuffer) {
-    if (!hasOnlyStandardOwnProps(obj)) return { ok: false };
+    if (!isPlainFixedArrayBuffer(obj)) return { ok: false };
     const copy = cloneArrayBuffer(obj);
     const result = Object.isFrozen(obj) ? Object.freeze(copy) : copy;
     seen.set(obj, result);
