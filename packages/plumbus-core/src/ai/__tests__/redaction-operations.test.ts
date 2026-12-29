@@ -2307,6 +2307,54 @@ describe('single-read explainability and prompt consistency', () => {
     expect((twoNodeRaw.box as { b: { a: unknown } }).b.a).toBe(twoNodeRaw.box);
     expect(() => structuredClone(twoNodeRaw.box)).not.toThrow();
 
+    // R17 regressions:
+    // (p) Inherited Proxy prototype with throwing `has` trap does not fail JSON serialization
+    const throwingHasProto = new Proxy(
+      {},
+      {
+        has() {
+          throw new Error('has trap boom');
+        },
+      },
+    );
+    const withProxyProto = Object.assign(
+      Object.create(throwingHasProto) as Record<string, unknown>,
+      { x: 1 },
+    );
+    expect(JSON.stringify(createReadOnceView(withProxyProto))).toBe('{"x":1}');
+
+    // (q) Unwrapping a wrapper holding a user-owned Proxy does not enumerate its `ownKeys`
+    const throwingOwnKeysProxy = new Proxy(
+      { ok: true },
+      {
+        ownKeys() {
+          throw new Error('ownKeys boom');
+        },
+      },
+    );
+    const userProxyHolder: { child: unknown; box: unknown } = {
+      child: throwingOwnKeysProxy,
+      box: null,
+    };
+    const userProxyHolderView = createReadOnceView(userProxyHolder);
+    expect(() => {
+      userProxyHolderView.box = { c: userProxyHolderView.child };
+    }).not.toThrow();
+    expect((userProxyHolder.box as { c: unknown }).c).toBe(throwingOwnKeysProxy);
+
+    // (r) Self-deleting own `toString` getter falls back to inherited Object.prototype.toString on next read
+    const selfDelToString: Record<string, unknown> = {};
+    Object.defineProperty(selfDelToString, 'toString', {
+      configurable: true,
+      get() {
+        delete selfDelToString.toString;
+        return () => 'once';
+      },
+    });
+    const selfDelView = createReadOnceView(selfDelToString) as { toString: () => string };
+    expect(selfDelView.toString()).toBe('once');
+    expect(selfDelView.toString).toBe(Object.prototype.toString);
+
     const tracker3 = createExplainabilityTracker();
     let capturedPrompt3 = '';
     const complete3 = vi.fn(async (req: { prompt: string }) => {

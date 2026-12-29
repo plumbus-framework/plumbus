@@ -343,7 +343,11 @@ export function createReadOnceView<T>(root: T): T {
             mustClone.add(obj);
           }
           const rawTarget = proxyTargets.get(childObj);
-          if (rawTarget !== undefined && getPlainOrArrayInfo(rawTarget)) {
+          if (
+            rawTarget !== undefined &&
+            !nodeTypes.isProxy(rawTarget) &&
+            getPlainOrArrayInfo(rawTarget)
+          ) {
             if (isImmutable) {
               let parents = immutableParents.get(rawTarget);
               if (!parents) {
@@ -904,6 +908,8 @@ export function createReadOnceView<T>(root: T): T {
         } else {
           let cached = accessorCache.get(prop);
           if (cached === undefined) {
+            const hadOwnBefore =
+              !isUserProxy && Reflect.getOwnPropertyDescriptor(obj, prop) !== undefined;
             const deps = new Map<object, Set<PropertyKey>>();
             activeGetterDeps.push(deps);
             try {
@@ -914,7 +920,12 @@ export function createReadOnceView<T>(root: T): T {
             } finally {
               activeGetterDeps.pop();
             }
-            if (isUserProxy || Reflect.has(obj, prop)) {
+            // Do not re-populate an own property that deleted itself during evaluation
+            // (e.g. a self-truncating array index getter or self-deleting own `toString`),
+            // while never calling `Reflect.has` (which would invoke inherited Proxy `has` traps).
+            const deletedOwn =
+              hadOwnBefore && Reflect.getOwnPropertyDescriptor(obj, prop) === undefined;
+            if (!deletedOwn) {
               accessorCache.set(prop, cached);
               if (deps.size > 0) {
                 registerGetterDeps(deps, obj, accessorCache, prop);
