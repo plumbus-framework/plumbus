@@ -281,6 +281,7 @@ export function registerCapabilityConsumers(opts: RegisterCapabilityConsumersOpt
       opts.consumers.register({
         id: consumerId,
         eventTypes: [eventType],
+        jobCapability: { domain: cap.domain, name: cap.name },
         handler: async (envelope, delivery) => {
           const signal = delivery?.signal;
           const parsedPayload = jobPayloadSchema.safeParse(envelope.payload);

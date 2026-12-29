@@ -353,20 +353,25 @@ export function createEventWorker(config: WorkerConfig) {
               typeof payload?.jobExecutionId === 'string' &&
               UUID_PATTERN.test(payload.jobExecutionId)
             ) {
-              const jobs = createJobService(db);
               const jobIdParts = consumer.id.split(':');
               const expectedCapability =
-                jobIdParts.length === 3 && jobIdParts[1] && jobIdParts[2]
+                consumer.jobCapability ??
+                (jobIdParts.length === 3 && jobIdParts[1] && jobIdParts[2]
                   ? { domain: jobIdParts[1], name: jobIdParts[2] }
-                  : undefined;
-              await jobs.markDeadLettered(
-                payload.jobExecutionId,
-                {
-                  code: 'delivery_exhausted',
-                  message: lastError ?? 'Job delivery exhausted retries',
-                },
-                expectedCapability,
-              );
+                  : undefined);
+              // Never issue an unfenced markDeadLettered update if the owning capability cannot
+              // be determined (e.g., ambiguous colon-containing consumer ID without jobCapability).
+              if (expectedCapability) {
+                const jobs = createJobService(db);
+                await jobs.markDeadLettered(
+                  payload.jobExecutionId,
+                  {
+                    code: 'delivery_exhausted',
+                    message: lastError ?? 'Job delivery exhausted retries',
+                  },
+                  expectedCapability,
+                );
+              }
             }
           }
         }

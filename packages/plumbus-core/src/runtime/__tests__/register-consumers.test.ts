@@ -1294,6 +1294,7 @@ describe('registerCapabilityConsumers — abandonment at worker shutdown', () =>
     });
     expect(sets.some((s) => s.status === JobExecutionStatus.Failed)).toBe(false);
     expect(sets.some((s) => s.status === JobExecutionStatus.DeadLettered)).toBe(false);
+    expect(sets.some((s) => s.status === JobExecutionStatus.Queued)).toBe(false);
     expect(onEventDeadLetter).toHaveBeenCalledTimes(6);
     expect(onEventDeadLetter).toHaveBeenLastCalledWith(
       expect.objectContaining({ reason: 'permanent', attempts: 1 }),
