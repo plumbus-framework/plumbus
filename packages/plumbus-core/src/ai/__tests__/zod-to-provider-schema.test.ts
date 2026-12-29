@@ -308,7 +308,7 @@ describe('zodToProviderJsonSchema', () => {
     expect(Object.isFrozen(second)).toBe(false);
   });
 
-  it('bypasses caching for z.late.object() while keeping ordinary z.object() cached', () => {
+  it('recomputes changing z.late.object() shapes while keeping ordinary z.object() cached', () => {
     let current: 'v1' | 'v2' = 'v1';
     const lateSchema = z.late.object(() => ({ v: z.literal(current) }));
 
@@ -317,8 +317,6 @@ describe('zodToProviderJsonSchema', () => {
     const second = zodToProviderJsonSchema(lateSchema);
 
     expect(second).not.toBe(first);
-    expect(Object.isFrozen(first)).toBe(false);
-    expect(Object.isFrozen(second)).toBe(false);
     expect((first.schema.properties as Record<string, Record<string, unknown>>).v?.const).toBe(
       'v1',
     );
@@ -461,5 +459,84 @@ describe('zodToProviderJsonSchema', () => {
     expect(
       (protoSecond.schema.properties as Record<string, Record<string, unknown>>).v?.const,
     ).toBe('v2');
+  });
+
+  it('evaluates z.late.object() getter once per call and never caches a mismatched A, B, A, A shape', () => {
+    const shapeA = { v: z.literal('A') };
+    const shapeB = { v: z.literal('B') };
+    const sequence = [shapeA, shapeB, shapeA, shapeA] as const;
+    let callCount = 0;
+
+    const oscillatingLateSchema = z.late.object(() => {
+      const next = sequence[callCount] ?? shapeA;
+      callCount += 1;
+      return next;
+    });
+
+    const r1 = zodToProviderJsonSchema(oscillatingLateSchema);
+    const r2 = zodToProviderJsonSchema(oscillatingLateSchema);
+    const r3 = zodToProviderJsonSchema(oscillatingLateSchema);
+    const r4 = zodToProviderJsonSchema(oscillatingLateSchema);
+
+    expect(callCount).toBe(4);
+    expect((r1.schema.properties as Record<string, Record<string, unknown>>).v?.const).toBe('A');
+    expect((r2.schema.properties as Record<string, Record<string, unknown>>).v?.const).toBe('B');
+    expect((r3.schema.properties as Record<string, Record<string, unknown>>).v?.const).toBe('A');
+    expect((r4.schema.properties as Record<string, Record<string, unknown>>).v?.const).toBe('A');
+    expect(r4).toBe(r3);
+  });
+
+  it('bypasses caching for ZodCatch whose fallback changes optionality across calls', () => {
+    let fallback: 'no' | 'yes' = 'no';
+    const schema = z.object({
+      field: z
+        .string()
+        .catch(() => fallback)
+        .pipe(z.literal('yes')),
+    });
+
+    const first = zodToProviderJsonSchema(schema);
+    expect(first.schema.required).toEqual(['field']);
+    expect(first.optionalParameterCount).toBe(0);
+    expect(Object.isFrozen(first)).toBe(false);
+
+    fallback = 'yes';
+    const second = zodToProviderJsonSchema(schema);
+    expect(second).not.toBe(first);
+    expect(second.schema.required).toBeUndefined();
+    expect(second.optionalParameterCount).toBe(1);
+    expect(Object.isFrozen(second)).toBe(false);
+  });
+
+  it('preserves descriptions, frozen schema definitions, and recursive z.late.object() handling', () => {
+    const frozenSchema = z.object({ name: z.string() }).describe('A frozen object');
+    Object.freeze(frozenSchema._def);
+    Object.freeze(frozenSchema);
+
+    const frozenFirst = zodToProviderJsonSchema(frozenSchema);
+    const frozenSecond = zodToProviderJsonSchema(frozenSchema);
+    expect(frozenSecond).toBe(frozenFirst);
+    expect(frozenFirst.schema.description).toBe('A frozen object');
+
+    let recursiveCalls = 0;
+    const recursiveNode: z.ZodTypeAny = z.late.object(() => {
+      recursiveCalls += 1;
+      return {
+        value: z.string(),
+        next: recursiveNode.optional(),
+      };
+    });
+
+    const recFirst = zodToProviderJsonSchema(recursiveNode);
+    expect(recursiveCalls).toBe(1);
+    expect(recFirst.schema).toMatchObject({
+      type: 'object',
+      additionalProperties: false,
+      required: ['value'],
+      properties: {
+        value: { type: 'string' },
+        next: {},
+      },
+    });
   });
 });

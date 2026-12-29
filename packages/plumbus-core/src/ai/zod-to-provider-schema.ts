@@ -1,5 +1,11 @@
 import type { z } from 'zod';
-import { zodToJsonSchema } from 'zod-to-json-schema';
+import {
+  ignoreOverride,
+  type JsonSchema7Type,
+  parseObjectDef,
+  type Seen,
+  zodToJsonSchema,
+} from 'zod-to-json-schema';
 
 const allowedStringFormats = new Set([
   'date-time',
@@ -255,6 +261,7 @@ function normalizeSchemaNode(value: unknown, path: string, state: NormalizationS
 }
 
 interface ObjectShapeGuard {
+  def: unknown;
   shapeFn: () => unknown;
   expectedFields: ReadonlyArray<readonly [string, unknown]>;
 }
@@ -273,15 +280,17 @@ function isPlainShapeObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-function isObjectGuardValid(guard: ObjectShapeGuard): boolean {
-  const liveShape = guard.shapeFn();
+function doesShapeMatchGuard(
+  liveShape: unknown,
+  expectedFields: ReadonlyArray<readonly [string, unknown]>,
+): boolean {
   if (!isPlainShapeObject(liveShape)) return false;
 
   const liveKeys = Object.keys(liveShape);
-  if (liveKeys.length !== guard.expectedFields.length) return false;
+  if (liveKeys.length !== expectedFields.length) return false;
 
-  for (let i = 0; i < guard.expectedFields.length; i += 1) {
-    const field = guard.expectedFields[i];
+  for (let i = 0; i < expectedFields.length; i += 1) {
+    const field = expectedFields[i];
     if (!field) return false;
     const [key, expectedValue] = field;
     if (liveKeys[i] !== key) return false;
@@ -300,10 +309,18 @@ function isObjectGuardValid(guard: ObjectShapeGuard): boolean {
   return true;
 }
 
-function areObjectGuardsValid(objectGuards: readonly ObjectShapeGuard[]): boolean {
+function validateObjectGuards(
+  objectGuards: readonly ObjectShapeGuard[],
+  prefetchedShapes: Map<unknown, unknown>,
+): boolean {
   for (let i = 0; i < objectGuards.length; i += 1) {
     const guard = objectGuards[i];
-    if (!guard || !isObjectGuardValid(guard)) return false;
+    if (!guard) return false;
+    const liveShape = guard.shapeFn();
+    prefetchedShapes.set(guard.def, liveShape);
+    if (!doesShapeMatchGuard(liveShape, guard.expectedFields)) {
+      return false;
+    }
   }
   return true;
 }
@@ -311,6 +328,8 @@ function areObjectGuardsValid(objectGuards: readonly ObjectShapeGuard[]): boolea
 function inspectSchemaForCache(
   schema: unknown,
   objectGuards: ObjectShapeGuard[],
+  snapshottedShapes: Map<unknown, unknown>,
+  prefetchedShapes: ReadonlyMap<unknown, unknown>,
   seen = new Set<unknown>(),
 ): boolean {
   if (typeof schema !== 'object' || schema === null) return true;
@@ -321,86 +340,154 @@ function inspectSchemaForCache(
   if (!isRecord(def)) return true;
 
   const typeName = def.typeName;
-  if (typeName === 'ZodDefault' || typeName === 'ZodLazy' || typeName === 'ZodEffects') {
+  if (
+    typeName === 'ZodDefault' ||
+    typeName === 'ZodLazy' ||
+    typeName === 'ZodEffects' ||
+    typeName === 'ZodCatch'
+  ) {
     return false;
   }
 
   switch (typeName) {
     case 'ZodObject': {
-      const shapeFn: () => unknown =
-        typeof def.shape === 'function' ? (def.shape as () => unknown) : () => def.shape;
-      const shape = shapeFn();
-      if (!isPlainShapeObject(shape)) return false;
+      if (typeof def.shape !== 'function') return false;
+      const shapeFn = def.shape as () => unknown;
+      const shape = prefetchedShapes.has(def) ? prefetchedShapes.get(def) : shapeFn();
+      if (!isPlainShapeObject(shape)) {
+        snapshottedShapes.set(def, shape);
+        return false;
+      }
 
       const keys = Object.keys(shape);
       const expectedFields: Array<readonly [string, unknown]> = [];
+      const snapshotShape: Record<string, unknown> = Object.create(null);
       for (let i = 0; i < keys.length; i += 1) {
         const key = keys[i];
-        if (key === undefined) return false;
+        if (key === undefined) {
+          snapshottedShapes.set(def, shape);
+          return false;
+        }
         const desc = Object.getOwnPropertyDescriptor(shape, key);
         if (!desc || !desc.enumerable || desc.get !== undefined || desc.set !== undefined) {
+          snapshottedShapes.set(def, shape);
           return false;
         }
         expectedFields.push([key, desc.value]);
+        snapshotShape[key] = desc.value;
       }
 
-      objectGuards.push({ shapeFn, expectedFields });
+      snapshottedShapes.set(def, snapshotShape);
+      objectGuards.push({ def, shapeFn, expectedFields });
 
       for (let i = 0; i < expectedFields.length; i += 1) {
         const field = expectedFields[i];
         if (!field) return false;
-        if (!inspectSchemaForCache(field[1], objectGuards, seen)) return false;
+        if (
+          !inspectSchemaForCache(field[1], objectGuards, snapshottedShapes, prefetchedShapes, seen)
+        ) {
+          return false;
+        }
       }
-      return inspectSchemaForCache(def.catchall, objectGuards, seen);
+      return inspectSchemaForCache(
+        def.catchall,
+        objectGuards,
+        snapshottedShapes,
+        prefetchedShapes,
+        seen,
+      );
     }
     case 'ZodArray':
     case 'ZodBranded':
     case 'ZodPromise':
-      return inspectSchemaForCache(def.type, objectGuards, seen);
+      return inspectSchemaForCache(
+        def.type,
+        objectGuards,
+        snapshottedShapes,
+        prefetchedShapes,
+        seen,
+      );
     case 'ZodOptional':
     case 'ZodNullable':
     case 'ZodReadonly':
-    case 'ZodCatch':
-      return inspectSchemaForCache(def.innerType, objectGuards, seen);
+      return inspectSchemaForCache(
+        def.innerType,
+        objectGuards,
+        snapshottedShapes,
+        prefetchedShapes,
+        seen,
+      );
     case 'ZodTuple': {
       if (Array.isArray(def.items)) {
         for (const item of def.items) {
-          if (!inspectSchemaForCache(item, objectGuards, seen)) return false;
+          if (
+            !inspectSchemaForCache(item, objectGuards, snapshottedShapes, prefetchedShapes, seen)
+          ) {
+            return false;
+          }
         }
       }
-      return inspectSchemaForCache(def.rest, objectGuards, seen);
+      return inspectSchemaForCache(
+        def.rest,
+        objectGuards,
+        snapshottedShapes,
+        prefetchedShapes,
+        seen,
+      );
     }
     case 'ZodUnion':
     case 'ZodDiscriminatedUnion': {
       if (Array.isArray(def.options)) {
         for (const option of def.options) {
-          if (!inspectSchemaForCache(option, objectGuards, seen)) return false;
+          if (
+            !inspectSchemaForCache(option, objectGuards, snapshottedShapes, prefetchedShapes, seen)
+          ) {
+            return false;
+          }
         }
       }
       return true;
     }
     case 'ZodIntersection':
       return (
-        inspectSchemaForCache(def.left, objectGuards, seen) &&
-        inspectSchemaForCache(def.right, objectGuards, seen)
+        inspectSchemaForCache(def.left, objectGuards, snapshottedShapes, prefetchedShapes, seen) &&
+        inspectSchemaForCache(def.right, objectGuards, snapshottedShapes, prefetchedShapes, seen)
       );
     case 'ZodRecord':
     case 'ZodMap':
       return (
-        inspectSchemaForCache(def.keyType, objectGuards, seen) &&
-        inspectSchemaForCache(def.valueType, objectGuards, seen)
+        inspectSchemaForCache(
+          def.keyType,
+          objectGuards,
+          snapshottedShapes,
+          prefetchedShapes,
+          seen,
+        ) &&
+        inspectSchemaForCache(
+          def.valueType,
+          objectGuards,
+          snapshottedShapes,
+          prefetchedShapes,
+          seen,
+        )
       );
     case 'ZodSet':
-      return inspectSchemaForCache(def.valueType, objectGuards, seen);
+      return inspectSchemaForCache(
+        def.valueType,
+        objectGuards,
+        snapshottedShapes,
+        prefetchedShapes,
+        seen,
+      );
     case 'ZodPipeline':
       return (
-        inspectSchemaForCache(def.in, objectGuards, seen) &&
-        inspectSchemaForCache(def.out, objectGuards, seen)
+        inspectSchemaForCache(def.in, objectGuards, snapshottedShapes, prefetchedShapes, seen) &&
+        inspectSchemaForCache(def.out, objectGuards, snapshottedShapes, prefetchedShapes, seen)
       );
     case 'ZodFunction':
       return (
-        inspectSchemaForCache(def.args, objectGuards, seen) &&
-        inspectSchemaForCache(def.returns, objectGuards, seen)
+        inspectSchemaForCache(def.args, objectGuards, snapshottedShapes, prefetchedShapes, seen) &&
+        inspectSchemaForCache(def.returns, objectGuards, snapshottedShapes, prefetchedShapes, seen)
       );
     default:
       return true;
@@ -429,20 +516,53 @@ export function zodToProviderJsonSchema(
 ): ProviderJsonSchemaResult {
   const keepConstraints = options.keepConstraints === true;
   const cache = keepConstraints ? keepConstraintsSchemaCache : defaultSchemaCache;
+  const prefetchedShapes = new Map<unknown, unknown>();
   const cached = cache.get(zodSchema);
   if (cached) {
-    if (areObjectGuardsValid(cached.objectGuards)) {
+    if (validateObjectGuards(cached.objectGuards, prefetchedShapes)) {
       return cached.result;
     }
     cache.delete(zodSchema);
   }
 
   const objectGuards: ObjectShapeGuard[] = [];
-  const isCacheable = inspectSchemaForCache(zodSchema, objectGuards);
+  const snapshottedShapes = new Map<unknown, unknown>();
+  const isCacheable = inspectSchemaForCache(
+    zodSchema,
+    objectGuards,
+    snapshottedShapes,
+    prefetchedShapes,
+  );
 
   const raw = zodToJsonSchema(zodSchema, {
     $refStrategy: 'none',
     target: 'jsonSchema7',
+    override(def, refs, seenItem, forceResolution) {
+      if (!snapshottedShapes.has(def)) {
+        return ignoreOverride;
+      }
+      if (
+        seenItem &&
+        !forceResolution &&
+        seenItem.path.length < refs.currentPath.length &&
+        seenItem.path.every((value, index) => refs.currentPath[index] === value)
+      ) {
+        return ignoreOverride;
+      }
+      const snapshottedShape = snapshottedShapes.get(def);
+      const newItem: Seen = { def, path: refs.currentPath, jsonSchema: undefined };
+      refs.seen.set(def, newItem);
+      const overriddenDef = {
+        ...(def as Parameters<typeof parseObjectDef>[0]),
+        shape: (() => snapshottedShape) as Parameters<typeof parseObjectDef>[0]['shape'],
+      };
+      const jsonSchema: JsonSchema7Type = parseObjectDef(overriddenDef, refs);
+      if (def.description) {
+        jsonSchema.description = def.description;
+      }
+      newItem.jsonSchema = jsonSchema;
+      return jsonSchema;
+    },
   });
 
   const state: NormalizationState = {
@@ -475,7 +595,7 @@ export function zodToProviderJsonSchema(
     optionalParameterCount: state.optionalParameterCount,
     unionParameterCount: state.unionParameterCount,
   };
-  if (!isCacheable || state.hasDefault || !areObjectGuardsValid(objectGuards)) {
+  if (!isCacheable || state.hasDefault) {
     return result;
   }
   const frozen = deepFreeze(result);
