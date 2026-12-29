@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+Query performance, concurrency, and fail-closed budget enforcement improvements. **Requires a database migration** to add three composite tenant indexes.
+
+### Changed
+
+- **SQL budget aggregation (`aggregate()`):** `aggregateForBudget` now pushes `SUM` / `COUNT` / `GROUP BY role` into `Repository.aggregate()` (returning at most 3 rows instead of hydrating every `ChatTurn` row) while always passing an explicit `tenantId` filter condition so tenant isolation holds even when `bypassTenantScope` is enabled. Repositories lacking `aggregate()` fall back to projected `findManyFields()` / `findMany()` with explicit tenant and session-based filtering. Per-user budget queries pass `tenantId` alongside `userId`, so custom session stores implementing `aggregateForBudget` must combine all supplied filter fields with AND semantics.
+- **Concurrent budget scopes & pre-turn DB overlap:** `evaluateBudgetPreflight` evaluates all configured budget scopes (`perSession`, `perUser` hourly, `perUser` daily, `perTenant` daily) concurrently via `Promise.all` with deterministic violation priority (`perSession` → `perUser` hourly → `perUser` daily → `perTenant` daily). `runChatTurn` overlaps independent read-only DB reads (budget preflight, history window / summarization turn list, and turn count, reusing `perSession` aggregate turns as `ordinal` when available) while keeping strict pipeline order (`budget → pre-turn guards → context resolution`) so paid context sources never execute on denied turns and always receive the authoritative turn `ordinal`.
+- **Fail-closed budget validation:** `evaluateBudgetPreflight` validates every requested scope's aggregate via Zod (rejecting `null`, `undefined`, `NaN`, negative, or malformed payloads) and `runChatTurn` tracks budget failures with a discriminated flag so falsy rejections (`undefined`, `0`) never bypass budget enforcement.
+- **Merged pending-action lookup & conditional expiry:** `checkLivePending` and `ChatConversationStore.inspectSession` merge the `confirming` and `pending` lookups into a single `in: { status: ['confirming', 'pending'] }` query and retire expired pending rows with bounded concurrency (`runWithConcurrency`). `dbChatSessionStore.countActivePendingActions` now uses conditional `updateWhere({ status: 'pending' })` instead of unconditional `update`, preventing concurrent `pending → confirming` claims from being overwritten as `expired`.
+
+### Migration
+
+- **3 new composite indexes:** `chat_turn` gains `['tenantId', 'recordedAt']` and `['tenantId', 'userId', 'recordedAt']`, and `chat_session` gains `['tenantId', 'userId', 'lastTurnAt']`. Run:
+
+  ```bash
+  plumbus migrate generate && plumbus migrate apply
+  ```
+
+  **Large-table warning:** Drizzle generates non-concurrent `CREATE INDEX` statements that take a `SHARE` lock and block writes while building. For large production `chat_turn` / `chat_session` tables, create these indexes first with `CREATE INDEX CONCURRENTLY IF NOT EXISTS` or apply during a maintenance window. See [`docs/chat/confirmation-persistence.md`](../../docs/chat/confirmation-persistence.md#composite-tenant-indexes-migration).
+
 ## 0.3.5 — 2026-12-11
 
 Memory, timer, and query performance fixes. No database migration and no peer range changes.

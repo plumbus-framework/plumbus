@@ -4,6 +4,9 @@
 
 ### Performance
 
+- Wrap inbound LiveKit `AudioFrame.data` with zero-copy `Uint8Array` views in `forwardRemoteAudio` and `LiveKitTransportProvider`, eliminating per-frame `ArrayBuffer.slice` copies (views share the frame buffer and are non-transferable via `structuredClone(..., { transfer })`).
+- Cache parsed output PCM format once per LiveKit room transport instead of reparsing on every published audio block.
+- Fuse float32 clamping, `NaN`-to-`0` normalization, resampling, and PCM16 quantization into a single pass in `normalizeBrowserCapturedPcm16()`, and remove the unused internal `client/pcm-resample.ts` helper.
 - **Zero-copy PCM16 framing hot path.** `createPcmAudioPublisher` slices aligned little-endian PCM16 directly via `Int16Array` instead of per-sample `DataView` loops while keeping per-frame owned `Int16Array` buffers required by `@livekit/rtc-node`.
 
 ### Fixed

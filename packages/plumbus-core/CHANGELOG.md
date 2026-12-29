@@ -1,5 +1,24 @@
 # @plumbus/core changelog
 
+## Unreleased
+
+### Added
+
+- **Compiled server-side translation templates.** `TranslationRegistry` and `createTranslationService` lazily compile and cache ICU MessageFormat templates per locale and key, support exact `=N` plural selectors (`=0`, `=1`, `=-1`), invalidate caches automatically on `register()` / `registerAll()`, preserve `TranslationRegistry` subclass `t()` overrides and spies, and use own-property lookups (`Object.hasOwn`) so prototype placeholder names never leak `Object.prototype`.
+- **Lazy CLI command loading.** `createCli()` registers command metadata via `registerLazyCommands()` and dynamically imports heavy command modules only when invoked, preserving full Commander command-tree parity, `--` pass-through arguments, and `plumbus test --all` delegation.
+
+### Changed
+
+- **O(L × K) `defineTranslation()` validation and freezing.** Single-pass key parity and string-value validation with fast freezing for validated locale catalogs while still deeply freezing extra properties and undeclared locale catalogs.
+
+### Performance
+
+- **OIDC token and JWKS caching (`createOidcAdapter`).** Indexes JWKS keys by `kid` (caching parsed `KeyObject`s per JWK via `WeakMap`) and caches verified Bearer tokens in memory keyed by SHA-256 hash (`tokenCacheTtlSeconds`, default `60`; set `0` to disable). The cache is bounded to 4,096 entries, capped at the token's `exp` claim and JWKS cache expiry, cleared immediately on JWKS refresh, and guarded against stale concurrent repopulation.
+- **SAML replay-sweep and DOM parsing optimizations (`createSamlAdapter`).** Caches lazily loaded XML parser/signature dependencies, skips per-request full-map replay sweeps until the earliest tracked expiry is due (or when at the 10,000-entry replay cap), and replaces descendant XPath lookups with direct namespace-checked child traversal.
+- **AI `classify()` and `streamGenerate()` hot-path optimizations.** Reuses module-level Zod schemas and a deep-frozen JSON schema for `classify()`, avoids redundant event cloning on `streamGenerate()` chunks when `cost` is absent or already normalized, and skips token-estimation serialization when no token limit is configured.
+- **O(1) FIFO eviction and O(k log N) expiry pruning in `createInMemoryIdempotencyStore`.** Separates in-flight claims from completed records, tracks completion order with an intrusive doubly-linked FIFO list (avoiding `Map` tombstone scans and never evicting in-flight claims), and indexes finite-TTL entries in a binary min-heap so expiry pruning is O(1) when nothing is expired and never scans permanent records.
+- **Zero-allocation `compareDecimals` and safe-integer-accumulated `sumDecimals`.** Plain decimal comparisons run in a single ASCII pass without `BigInt` or substring allocations, and `sumDecimals` (also backing `averageDecimals`) accumulates small scaled values in safe integers with exact `BigInt` flushes, preserving identical semantics and error behavior for non-canonical, invalid, and sparse inputs.
+
 ## 0.8.12 — 2026-12-28
 
 Safer retries, hard AI spending limits, lossless schedules and exact decimals. Every new behaviour is opt-in, no migration is required, and stored schedule fingerprints do not change.

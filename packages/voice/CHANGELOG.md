@@ -5,6 +5,9 @@
 ### Performance
 
 - `ConsumedVoiceTokenStore` (`singleUseSessionTokens`) and the provider options cache skip the full expiry sweep at capacity when no entry can have expired (tracking the earliest expiry lower bound). Replay rejection and eviction order are unchanged.
+- `createVoiceSessionBudget()` validates config and usage payloads through a module-hoisted Zod schema with single-read snapshotting, checks caps directly without per-frame state cloning, and returns a frozen `{ allowed: true }` singleton; `VoiceSessionController` caches formatted wire `contentType` strings and always invokes `budget.check()` followed by `budget.record()` so decorated budgets keep custom enforcement.
+- `validateVoiceProviders()` pre-indexes descriptors once per call into O(1) lookup maps (matching explicit catalog builtin priority and last-wins registry precedence without catalog deep-freezing).
+- `parseAudioFormat()` caches frozen `AudioFormatInfo` descriptors in a bounded 64-entry FIFO cache, and `decodeBase64Audio()` / `decodeHexAudio()` decode into a single unpooled buffer to avoid intermediate copies.
 - **Opt-in lookahead TTS prefetching & zero-copy PCM16 hot paths.** Added `maxConcurrentSynthesis` on `TTSProvider` / `TTSProviderCapabilities` (default `1` = strictly serial synthesis; providers proven concurrency-safe may opt in to `2` for bounded 1-sentence lookahead prefetching with strict playback order, 256 KiB per-stream backpressure, defensive chunk snapshotting, and fast barge-in/error teardown). Replaced per-sample `DataView` loops in `audio-resampler.ts` and `pcm-input-gain.ts` with direct little-endian `Int16Array` fast paths and removed redundant WebSocket transport buffer copies.
 
 ### Fixed
