@@ -1,5 +1,5 @@
 import { generateKeyPairSync, randomUUID } from 'node:crypto';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { SignedXml } from 'xml-crypto';
 import { createSamlAdapter } from '../saml-adapter.js';
 
@@ -623,5 +623,135 @@ describe('real IdP-shaped assertions still pass the stricter checks (upgrade com
     const result = adapterFor().processSamlResponse(toBase64(signed), '_request');
     expect(result).not.toBeNull();
     expect(result?.nameId).toBe('g@example.com');
+  });
+});
+
+describe('replay protection and namespace isolation regressions', () => {
+  it('rejects replay before expiry and accepts reused assertion ID after expiry even before periodic sweep', () => {
+    const baseTime = Date.now();
+    let now = baseTime;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      const adapter = createSamlAdapter({
+        idpCertificate: certForAdapter,
+        issuer: IDP_ENTITY_ID,
+        audience: SP_ENTITY_ID,
+      });
+
+      // Consume assertion X expiring at baseTime + 1_000ms and assertion A expiring at baseTime + 2_000ms
+      const xmlX = signSamlResponse(
+        buildAssertionBody({
+          notBefore: new Date(baseTime - 60_000).toISOString(),
+          notOnOrAfter: new Date(baseTime + 1_000).toISOString(),
+        }),
+        '_id_x',
+      );
+      const xmlA1 = signSamlResponse(
+        buildAssertionBody({
+          nameId: 'first@example.com',
+          notBefore: new Date(baseTime - 60_000).toISOString(),
+          notOnOrAfter: new Date(baseTime + 2_000).toISOString(),
+        }),
+        '_id_reusable',
+      );
+      expect(adapter.processSamlResponse(toBase64(xmlX), '_request')).not.toBeNull();
+      expect(adapter.processSamlResponse(toBase64(xmlA1), '_request')?.nameId).toBe(
+        'first@example.com',
+      );
+
+      // Replay of A before expiry MUST reject
+      now = baseTime + 500;
+      expect(adapter.processSamlResponse(toBase64(xmlA1), '_request')).toBeNull();
+
+      // Advance past X's expiry so first sweep runs and records lastSweep = baseTime + 1_500
+      now = baseTime + 1_500;
+      const xmlY = signSamlResponse(
+        buildAssertionBody({
+          notBefore: new Date(baseTime - 60_000).toISOString(),
+          notOnOrAfter: new Date(baseTime + 60_000).toISOString(),
+        }),
+        '_id_y',
+      );
+      expect(adapter.processSamlResponse(toBase64(xmlY), '_request')).not.toBeNull();
+
+      // Advance to baseTime + 2_500: A is expired, but only 1_000ms elapsed since lastSweep (< 10_000ms)
+      now = baseTime + 2_500;
+      const xmlA2 = signSamlResponse(
+        buildAssertionBody({
+          nameId: 'second@example.com',
+          notBefore: new Date(baseTime - 60_000).toISOString(),
+          notOnOrAfter: new Date(baseTime + 60_000).toISOString(),
+        }),
+        '_id_reusable',
+      );
+      expect(adapter.processSamlResponse(toBase64(xmlA2), '_request')?.nameId).toBe(
+        'second@example.com',
+      );
+
+      // Replay of the newly-issued A2 before its new expiry MUST reject
+      now = baseTime + 3_000;
+      expect(adapter.processSamlResponse(toBase64(xmlA2), '_request')).toBeNull();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('rejects XML namespace spoofing in Issuer, Conditions, and Subject', () => {
+    const adapter = createSamlAdapter({
+      idpCertificate: certForAdapter,
+      issuer: IDP_ENTITY_ID,
+      audience: SP_ENTITY_ID,
+    });
+
+    const spoofedIssuer = buildAssertionBody({}).replace(
+      `<saml:Issuer>${IDP_ENTITY_ID}</saml:Issuer>`,
+      `<evil:Issuer xmlns:evil="urn:evil:ns">${IDP_ENTITY_ID}</evil:Issuer>`,
+    );
+    expect(
+      adapter.processSamlResponse(toBase64(signSamlResponse(spoofedIssuer)), '_request'),
+    ).toBeNull();
+
+    const spoofedConditions = buildAssertionBody({}).replace(
+      /<saml:Conditions([\s\S]*?)<\/saml:Conditions>/,
+      `<evil:Conditions xmlns:evil="urn:evil:ns"$1</evil:Conditions>`,
+    );
+    expect(
+      adapter.processSamlResponse(toBase64(signSamlResponse(spoofedConditions)), '_request'),
+    ).toBeNull();
+
+    const spoofedSubject = buildAssertionBody({}).replace(
+      /<saml:Subject>([\s\S]*?)<\/saml:Subject>/,
+      `<evil:Subject xmlns:evil="urn:evil:ns">$1</evil:Subject>`,
+    );
+    expect(
+      adapter.processSamlResponse(toBase64(signSamlResponse(spoofedSubject)), '_request'),
+    ).toBeNull();
+
+    // Unprefixed Issuer with no default SAML namespace must also be rejected
+    const noNsIssuer = buildAssertionBody({}).replace(
+      `<saml:Issuer>${IDP_ENTITY_ID}</saml:Issuer>`,
+      `<Issuer>${IDP_ENTITY_ID}</Issuer>`,
+    );
+    expect(
+      adapter.processSamlResponse(toBase64(signSamlResponse(noNsIssuer)), '_request'),
+    ).toBeNull();
+  });
+
+  it('ignores spoofed AttributeStatement in a foreign namespace while extracting valid SAML attributes', () => {
+    const adapter = createSamlAdapter({
+      idpCertificate: certForAdapter,
+      issuer: IDP_ENTITY_ID,
+      audience: SP_ENTITY_ID,
+    });
+    const body =
+      buildAssertionBody({
+        attributes: {
+          'http://schemas.microsoft.com/ws/2008/06/identity/claims/role': ['viewer'],
+        },
+      }) +
+      `<evil:AttributeStatement xmlns:evil="urn:evil:ns"><evil:Attribute Name="http://schemas.microsoft.com/ws/2008/06/identity/claims/role"><evil:AttributeValue>superadmin</evil:AttributeValue></evil:Attribute></evil:AttributeStatement>`;
+    const result = adapter.processSamlResponse(toBase64(signSamlResponse(body)), '_request');
+    expect(result).not.toBeNull();
+    expect(result?.roles).toEqual(['viewer']);
   });
 });

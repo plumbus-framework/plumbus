@@ -1,4 +1,4 @@
-import { createPublicKey, type KeyObject, verify } from 'node:crypto';
+import { createPublicKey, hash, type KeyObject, verify } from 'node:crypto';
 import type { LoggerService } from '../types/context.js';
 import type { AuthContext } from '../types/security.js';
 import type { AuthAdapter, JwtClaimMapping } from './adapter.js';
@@ -16,6 +16,12 @@ export interface OidcAdapterConfig {
   jwksUri?: string;
   /** Cache JWKS keys for this many seconds (default: 3600) */
   jwksCacheTtl?: number;
+  /**
+   * Cache verified Bearer tokens for up to this many seconds (default: 60).
+   * Cached entries are always capped at the token's `exp` claim and JWKS cache TTL,
+   * and cleared immediately on JWKS refresh. Set to `0` to disable token caching.
+   */
+  tokenCacheTtlSeconds?: number;
   /** Claim mapping override */
   claimMapping?: Partial<JwtClaimMapping>;
   /** Custom fetch function (for testing / environments without global fetch) */
@@ -49,7 +55,27 @@ export interface JsonWebKey {
 
 interface JwksCache {
   keys: JsonWebKey[];
+  keysByKid: Map<string, JsonWebKey>;
+  defaultSigningKey: JsonWebKey | undefined;
   expiresAt: number;
+}
+
+const EMPTY_JWKS_CACHE: JwksCache = {
+  keys: [],
+  keysByKid: new Map(),
+  defaultSigningKey: undefined,
+  expiresAt: 0,
+};
+
+interface VerifiedTokenCacheEntry {
+  auth: AuthContext;
+  cachedAtMs: number;
+  expiresAtMs: number;
+}
+
+interface VerifiedJwt {
+  auth: AuthContext;
+  expMs: number | undefined;
 }
 
 const defaultClaimMapping: JwtClaimMapping = {
@@ -61,6 +87,44 @@ const defaultClaimMapping: JwtClaimMapping = {
 
 const SUPPORTED_ALGORITHMS = new Set(['RS256', 'ES256']);
 const DEFAULT_CLOCK_SKEW_SECONDS = 60;
+const DEFAULT_TOKEN_CACHE_TTL_SECONDS = 60;
+const MAX_VERIFIED_TOKEN_CACHE_ENTRIES = 4_096;
+
+function buildJwksCache(keys: JsonWebKey[], expiresAt: number): JwksCache {
+  const keysByKid = new Map<string, JsonWebKey>();
+  let defaultSigningKey: JsonWebKey | undefined;
+  for (const key of keys) {
+    if (key.kid && key.use !== 'enc' && !keysByKid.has(key.kid)) {
+      keysByKid.set(key.kid, key);
+    }
+    if (defaultSigningKey === undefined && (key.use === 'sig' || !key.use)) {
+      defaultSigningKey = key;
+    }
+  }
+  return { keys, keysByKid, defaultSigningKey, expiresAt };
+}
+
+function hashToken(token: string): string {
+  return hash('sha256', token, 'base64');
+}
+
+function freezeAuthContext(auth: AuthContext): AuthContext {
+  return Object.freeze({
+    ...auth,
+    roles: Object.freeze([...auth.roles]) as unknown as string[],
+    scopes: Object.freeze([...auth.scopes]) as unknown as string[],
+    authenticatedAt: auth.authenticatedAt ? new Date(auth.authenticatedAt.getTime()) : undefined,
+  });
+}
+
+function cloneAuthContext(auth: AuthContext): AuthContext {
+  return {
+    ...auth,
+    roles: [...auth.roles],
+    scopes: [...auth.scopes],
+    authenticatedAt: auth.authenticatedAt ? new Date(auth.authenticatedAt.getTime()) : undefined,
+  };
+}
 
 interface TemporalPolicy {
   clockSkewMs: number;
@@ -76,12 +140,19 @@ interface TemporalPolicy {
 export function createOidcAdapter(config: OidcAdapterConfig): AuthAdapter {
   const mapping = { ...defaultClaimMapping, ...config.claimMapping };
   const cacheTtl = (config.jwksCacheTtl ?? 3600) * 1000;
+  const tokenCacheTtlMs =
+    config.tokenCacheTtlSeconds === undefined
+      ? DEFAULT_TOKEN_CACHE_TTL_SECONDS * 1000
+      : Number.isFinite(config.tokenCacheTtlSeconds) && config.tokenCacheTtlSeconds > 0
+        ? config.tokenCacheTtlSeconds * 1000
+        : 0;
   const fetchFn = config.fetchFn ?? globalThis.fetch;
 
   let jwksCache: JwksCache | null = null;
   let lastRefreshAt = -Infinity;
-  let refreshPromise: Promise<JsonWebKey[]> | undefined;
+  let refreshPromise: Promise<JwksCache> | undefined;
   let discoveredJwksUri: string | null = config.jwksUri ?? null;
+  const verifiedTokenCache = new Map<string, VerifiedTokenCacheEntry>();
 
   let warnedMissingExp = false;
   const temporal: TemporalPolicy = {
@@ -114,11 +185,11 @@ export function createOidcAdapter(config: OidcAdapterConfig): AuthAdapter {
     return discoveredJwksUri;
   }
 
-  async function fetchJwks(force = false): Promise<JsonWebKey[]> {
-    if (!force && jwksCache && jwksCache.expiresAt > Date.now()) return jwksCache.keys;
+  async function fetchJwks(force = false): Promise<JwksCache> {
+    if (!force && jwksCache && jwksCache.expiresAt > Date.now()) return jwksCache;
     if (refreshPromise) return refreshPromise;
     // One bounded cooldown covers all unknown kids, including random-kid floods.
-    if (Date.now() - lastRefreshAt < 30_000) return jwksCache?.keys ?? [];
+    if (Date.now() - lastRefreshAt < 30_000) return jwksCache ?? EMPTY_JWKS_CACHE;
     lastRefreshAt = Date.now();
     refreshPromise = (async () => {
       const jwksUri = await discoverJwksUri();
@@ -126,8 +197,10 @@ export function createOidcAdapter(config: OidcAdapterConfig): AuthAdapter {
       if (!response.ok) throw new Error(`JWKS fetch failed: ${response.status}`);
       const jwks = (await response.json()) as { keys?: JsonWebKey[] };
       const keys = jwks.keys ?? [];
-      jwksCache = { keys, expiresAt: Date.now() + cacheTtl };
-      return keys;
+      const nextCache = buildJwksCache(keys, Date.now() + cacheTtl);
+      jwksCache = nextCache;
+      verifiedTokenCache.clear();
+      return nextCache;
     })();
     try {
       return await refreshPromise;
@@ -136,12 +209,43 @@ export function createOidcAdapter(config: OidcAdapterConfig): AuthAdapter {
     }
   }
 
-  function findKey(kid: string | undefined, keys: JsonWebKey[]): JsonWebKey | undefined {
+  function findKey(kid: string | undefined, cache: JwksCache): JsonWebKey | undefined {
     if (kid) {
-      return keys.find((k) => k.kid === kid && k.use !== 'enc');
+      return cache.keysByKid.get(kid);
     }
     // If no kid in header, use the first signing key
-    return keys.find((k) => k.use === 'sig' || !k.use);
+    return cache.defaultSigningKey;
+  }
+
+  function cacheVerifiedToken(
+    token: string,
+    tokenHash: string | undefined,
+    verified: VerifiedJwt,
+    jwksExpiresAt: number,
+  ): void {
+    if (tokenCacheTtlMs <= 0) return;
+    const now = Date.now();
+    let expiresAtMs = Math.min(now + tokenCacheTtlMs, jwksExpiresAt);
+    if (verified.expMs !== undefined) {
+      expiresAtMs = Math.min(expiresAtMs, verified.expMs);
+    }
+    if (expiresAtMs <= now) return;
+
+    const key = tokenHash ?? hashToken(token);
+    if (
+      !verifiedTokenCache.has(key) &&
+      verifiedTokenCache.size >= MAX_VERIFIED_TOKEN_CACHE_ENTRIES
+    ) {
+      const oldestKey = verifiedTokenCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        verifiedTokenCache.delete(oldestKey);
+      }
+    }
+    verifiedTokenCache.set(key, {
+      auth: freezeAuthContext(verified.auth),
+      cachedAtMs: now,
+      expiresAtMs,
+    });
   }
 
   return {
@@ -151,6 +255,19 @@ export function createOidcAdapter(config: OidcAdapterConfig): AuthAdapter {
 
       const token = extractBearerToken(authorizationHeader);
       if (!token) return null;
+
+      let tokenHash: string | undefined;
+      if (tokenCacheTtlMs > 0 && verifiedTokenCache.size > 0) {
+        tokenHash = hashToken(token);
+        const cached = verifiedTokenCache.get(tokenHash);
+        if (cached) {
+          const now = Date.now();
+          if (now >= cached.cachedAtMs && now < cached.expiresAtMs) {
+            return cloneAuthContext(cached.auth);
+          }
+          verifiedTokenCache.delete(tokenHash);
+        }
+      }
 
       const parts = token.split('.');
       if (parts.length !== 3) return null;
@@ -173,37 +290,26 @@ export function createOidcAdapter(config: OidcAdapterConfig): AuthAdapter {
       }
 
       // Fetch JWKS and find matching key
-      let keys: JsonWebKey[];
+      let jwks: JwksCache;
       try {
-        keys = await fetchJwks();
+        jwks = await fetchJwks();
       } catch {
         return null;
       }
 
-      const jwk = findKey(header.kid, keys);
+      let jwk = findKey(header.kid, jwks);
       if (!jwk) {
         // Key not found — try refreshing cache in case of rotation
         try {
-          keys = await fetchJwks(true);
+          jwks = await fetchJwks(true);
         } catch {
           return null;
         }
-        const refreshedJwk = findKey(header.kid, keys);
-        if (!refreshedJwk) return null;
-        return verifyAndMap(
-          token,
-          headerStr,
-          payloadStr,
-          signatureStr,
-          refreshedJwk,
-          header.alg,
-          config,
-          mapping,
-          temporal,
-        );
+        jwk = findKey(header.kid, jwks);
+        if (!jwk) return null;
       }
 
-      return verifyAndMap(
+      const verified = verifyAndMap(
         token,
         headerStr,
         payloadStr,
@@ -214,6 +320,10 @@ export function createOidcAdapter(config: OidcAdapterConfig): AuthAdapter {
         mapping,
         temporal,
       );
+      if (!verified) return null;
+
+      cacheVerifiedToken(token, tokenHash, verified, jwks.expiresAt);
+      return verified.auth;
     },
   };
 }
@@ -239,7 +349,7 @@ function verifyAndMap(
   config: OidcAdapterConfig,
   mapping: JwtClaimMapping,
   temporal: TemporalPolicy,
-): AuthContext | null {
+): VerifiedJwt | null {
   if (
     (jwk.alg && jwk.alg !== alg) ||
     (alg === 'RS256' && jwk.kty !== 'RSA') ||
@@ -278,8 +388,10 @@ function verifyAndMap(
   // Temporal claims
   const now = Date.now();
   const exp = payload.exp;
+  let expMs: number | undefined;
   if (typeof exp === 'number' && Number.isFinite(exp)) {
-    if (exp * 1000 < now) return null;
+    expMs = exp * 1000;
+    if (expMs < now) return null;
   } else if (temporal.requireExp) {
     return null;
   }
@@ -290,28 +402,31 @@ function verifyAndMap(
   const iat = payload.iat;
   if (typeof iat === 'number' && iat * 1000 > now + temporal.clockSkewMs) return null;
 
-  if (typeof exp !== 'number' || !Number.isFinite(exp)) temporal.onMissingExpAccepted();
+  if (expMs === undefined) temporal.onMissingExpAccepted();
 
   // Map claims to AuthContext
   const rawRoles = payload[mapping.roles];
   const rawScopes = payload[mapping.scopes];
 
   return {
-    userId: String(payload[mapping.userId] ?? ''),
-    roles: Array.isArray(rawRoles)
-      ? rawRoles.map(String)
-      : typeof rawRoles === 'string'
-        ? rawRoles.split(',').map((s: string) => s.trim())
-        : [],
-    scopes: Array.isArray(rawScopes)
-      ? rawScopes.map(String)
-      : typeof rawScopes === 'string'
-        ? rawScopes.split(' ').filter(Boolean)
-        : [],
-    tenantId: payload[mapping.tenantId] ? String(payload[mapping.tenantId]) : undefined,
-    provider: 'oidc',
-    sessionId: payload.sid ? String(payload.sid) : undefined,
-    authenticatedAt: payload.iat ? new Date((payload.iat as number) * 1000) : undefined,
+    auth: {
+      userId: String(payload[mapping.userId] ?? ''),
+      roles: Array.isArray(rawRoles)
+        ? rawRoles.map(String)
+        : typeof rawRoles === 'string'
+          ? rawRoles.split(',').map((s: string) => s.trim())
+          : [],
+      scopes: Array.isArray(rawScopes)
+        ? rawScopes.map(String)
+        : typeof rawScopes === 'string'
+          ? rawScopes.split(' ').filter(Boolean)
+          : [],
+      tenantId: payload[mapping.tenantId] ? String(payload[mapping.tenantId]) : undefined,
+      provider: 'oidc',
+      sessionId: payload.sid ? String(payload.sid) : undefined,
+      authenticatedAt: payload.iat ? new Date((payload.iat as number) * 1000) : undefined,
+    },
+    expMs,
   };
 }
 
