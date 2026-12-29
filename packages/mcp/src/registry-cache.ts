@@ -246,10 +246,14 @@ export function validateMcpRegistryForServer(
 }
 
 const MAX_FAST_CLONE_DEPTH = 32;
-const MAX_TO_JSON_DEPTH = 16;
+const MAX_TOTAL_TO_JSON_CALLS = 4096;
 const NO_TO_JSON_RESULT = Symbol('noToJsonResult');
 const RESTART_WITH_STATE = Symbol('restartWithState');
 const TYPED_ARRAY_PROTOTYPE = Object.getPrototypeOf(Uint8Array.prototype) as object;
+const TYPED_ARRAY_TO_STRING_TAG = Object.getOwnPropertyDescriptor(
+  TYPED_ARRAY_PROTOTYPE,
+  Symbol.toStringTag,
+)?.get;
 const REGEXP_FLAG_GETTERS: ReadonlyArray<readonly [string, (() => unknown) | undefined]> = [
   ['d', Object.getOwnPropertyDescriptor(RegExp.prototype, 'hasIndices')?.get],
   ['g', Object.getOwnPropertyDescriptor(RegExp.prototype, 'global')?.get],
@@ -263,6 +267,37 @@ const REGEXP_FLAG_GETTERS: ReadonlyArray<readonly [string, (() => unknown) | und
 const FLOAT16_ARRAY_CTOR = (
   globalThis as { Float16Array?: new (buffer: ArrayBuffer) => ArrayBufferView }
 ).Float16Array;
+const TYPED_ARRAY_CTORS_BY_TAG: Record<
+  string,
+  (new (buffer: ArrayBuffer) => ArrayBufferView) | undefined
+> = {
+  Int8Array,
+  Uint8Array,
+  Uint8ClampedArray,
+  Int16Array,
+  Uint16Array,
+  Int32Array,
+  Uint32Array,
+  Float16Array: FLOAT16_ARRAY_CTOR,
+  Float32Array,
+  Float64Array,
+  BigInt64Array,
+  BigUint64Array,
+};
+
+interface ToJsonContext {
+  readonly resolving: Map<object, Set<string>>;
+  readonly fastPassResults: Map<
+    object,
+    Map<string, Array<{ ok: true; value: unknown } | { ok: false }>>
+  >;
+  replaying: boolean;
+  totalCalls: number;
+}
+
+function createToJsonContext(): ToJsonContext {
+  return { resolving: new Map(), fastPassResults: new Map(), replaying: false, totalCalls: 0 };
+}
 
 /**
  * Cycle and memo state for one clone. `active` holds only the objects currently being cloned
@@ -311,16 +346,24 @@ function isElementIndex(key: string, length: number): boolean {
 function hasCallableToJson(value: object): boolean {
   const toJson = (value as { toJSON?: unknown }).toJSON;
   if (typeof toJson !== 'function') return false;
-  // Plain Dates with unmodified toJSON, toISOString, and valueOf keep their Date type;
-  // the clone serializes to the same ISO string. Any override runs toJSON like JSON.stringify.
-  if (
-    value instanceof Date &&
-    toJson === Date.prototype.toJSON &&
-    (value as { toISOString?: unknown }).toISOString === Date.prototype.toISOString &&
-    value.valueOf === Date.prototype.valueOf &&
-    readInternal(() => Date.prototype.getTime.call(value)) !== undefined
-  ) {
-    return false;
+  // Plain finite Dates with unmodified toJSON, Symbol.toPrimitive, valueOf, and
+  // toISOString keep their Date type; the clone serializes to the same ISO string.
+  // Invalid Dates or any override run toJSON so native JSON.stringify semantics hold
+  // (e.g. invalid Date with throwing toISOString getter still serializes as null).
+  if (value instanceof Date && toJson === Date.prototype.toJSON) {
+    const isPlainFiniteDate = readInternal(() => {
+      const time = Date.prototype.getTime.call(value);
+      return (
+        Number.isFinite(time) &&
+        (value as { [Symbol.toPrimitive]?: unknown })[Symbol.toPrimitive] ===
+          Date.prototype[Symbol.toPrimitive] &&
+        value.valueOf === Date.prototype.valueOf &&
+        (value as { toISOString?: unknown }).toISOString === Date.prototype.toISOString
+      );
+    });
+    if (isPlainFiniteDate === true) {
+      return false;
+    }
   }
   return true;
 }
@@ -329,39 +372,82 @@ function tryInvokeToJson(
   value: object,
   depth: number,
   state: CloneState | undefined,
-  resolvingToJson: Map<object, Set<string>> | undefined,
+  toJsonCtx: ToJsonContext,
   key: string,
 ): unknown {
-  const activeKeys = resolvingToJson?.get(value);
-  if (activeKeys !== undefined) {
-    if (activeKeys.has(key) || activeKeys.size >= MAX_TO_JSON_DEPTH) {
-      return NO_TO_JSON_RESULT;
+  const activeKeys = toJsonCtx.resolving.get(value);
+  if (activeKeys?.has(key)) {
+    // True key-cycle: enable reuse so factorial self-references collapse immediately.
+    if (state !== undefined) state.reuse = true;
+    return NO_TO_JSON_RESULT;
+  }
+  if (toJsonCtx.totalCalls >= MAX_TOTAL_TO_JSON_CALLS) {
+    if (state !== undefined) state.reuse = true;
+    return NO_TO_JSON_RESULT;
+  }
+
+  // During a depth-32 restart pass (`replaying === true`), dequeue outcomes already
+  // evaluated in DFS order during the initial fast pass so hooks never run twice.
+  let cachedOutcome: { ok: true; value: unknown } | { ok: false } | undefined;
+  if (toJsonCtx.replaying) {
+    const queue = toJsonCtx.fastPassResults.get(value)?.get(key);
+    if (queue !== undefined && queue.length > 0) {
+      cachedOutcome = queue.shift();
     }
   }
-  const activeResolving = resolvingToJson ?? new Map<object, Set<string>>();
-  let keySet = activeResolving.get(value);
+
+  const recordFastPass = (outcome: { ok: true; value: unknown } | { ok: false }): void => {
+    if (toJsonCtx.replaying) return;
+    let byKey = toJsonCtx.fastPassResults.get(value);
+    if (byKey === undefined) {
+      byKey = new Map();
+      toJsonCtx.fastPassResults.set(value, byKey);
+    }
+    let queue = byKey.get(key);
+    if (queue === undefined) {
+      queue = [];
+      byKey.set(key, queue);
+    }
+    queue.push(outcome);
+  };
+
+  let keySet = toJsonCtx.resolving.get(value);
   if (keySet === undefined) {
     keySet = new Set<string>();
-    activeResolving.set(value, keySet);
+    toJsonCtx.resolving.set(value, keySet);
   }
   keySet.add(key);
   try {
-    const resolved = (value as { toJSON: (key: string) => unknown }).toJSON(key);
+    let resolved: unknown;
+    if (cachedOutcome !== undefined) {
+      if (!cachedOutcome.ok) return NO_TO_JSON_RESULT;
+      resolved = cachedOutcome.value;
+    } else {
+      toJsonCtx.totalCalls += 1;
+      try {
+        resolved = (value as { toJSON: (key: string) => unknown }).toJSON(key);
+      } catch (err) {
+        if (err instanceof RangeError) throw err;
+        recordFastPass({ ok: false });
+        return NO_TO_JSON_RESULT;
+      }
+      recordFastPass({ ok: true, value: resolved });
+    }
     if (resolved === value) return NO_TO_JSON_RESULT;
     if (typeof resolved === 'function' || typeof resolved === 'symbol') {
       return undefined;
     }
-    const materialized = cloneSchemaValue(resolved, depth + 1, state, activeResolving, true, key);
+    const materialized = cloneSchemaValue(resolved, depth + 1, state, toJsonCtx, true, key);
     if (state?.reuse && materialized !== undefined) {
       state.clones.set(value, materialized);
     }
     return materialized;
   } catch (err) {
-    if (err === RESTART_WITH_STATE) throw err;
+    if (err === RESTART_WITH_STATE || err instanceof RangeError) throw err;
     return NO_TO_JSON_RESULT;
   } finally {
     keySet.delete(key);
-    if (keySet.size === 0) activeResolving.delete(value);
+    if (keySet.size === 0) toJsonCtx.resolving.delete(value);
   }
 }
 
@@ -370,7 +456,7 @@ function copyOwnEnumerableProperties(
   target: object,
   depth: number,
   state: CloneState | undefined,
-  resolvingToJson: Map<object, Set<string>> | undefined,
+  toJsonCtx: ToJsonContext,
   skipIndexLength?: number,
 ): void {
   const record = source as Record<string, unknown>;
@@ -382,7 +468,7 @@ function copyOwnEnumerableProperties(
     if (typeof prop === 'function' || typeof prop === 'symbol') continue;
     const cloned =
       prop !== null && typeof prop === 'object'
-        ? cloneSchemaValue(prop, depth + 1, state, resolvingToJson, false, key)
+        ? cloneSchemaValue(prop, depth + 1, state, toJsonCtx, false, key)
         : prop;
     if (cloned === undefined && prop !== undefined) continue;
     if (key in target) {
@@ -408,11 +494,11 @@ function clonePlainObjectProperties(
   value: object,
   depth: number,
   state: CloneState | undefined,
-  resolvingToJson: Map<object, Set<string>> | undefined,
+  toJsonCtx: ToJsonContext,
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   if (state !== undefined) state.clones.set(value, out);
-  copyOwnEnumerableProperties(value, out, depth, state, resolvingToJson);
+  copyOwnEnumerableProperties(value, out, depth, state, toJsonCtx);
   return out;
 }
 
@@ -420,7 +506,7 @@ function cloneArray(
   value: readonly unknown[],
   depth: number,
   state: CloneState | undefined,
-  resolvingToJson: Map<object, Set<string>> | undefined,
+  toJsonCtx: ToJsonContext,
 ): unknown[] {
   const len = value.length;
   const out = new Array<unknown>(len);
@@ -428,7 +514,7 @@ function cloneArray(
   for (let i = 0; i < len; i++) {
     const el = value[i];
     if (el !== null && typeof el === 'object') {
-      const cloned = cloneSchemaValue(el, depth + 1, state, resolvingToJson, false, String(i));
+      const cloned = cloneSchemaValue(el, depth + 1, state, toJsonCtx, false, String(i));
       out[i] = cloned === undefined ? null : cloned;
     } else if (typeof el === 'function' || typeof el === 'symbol') {
       out[i] = null;
@@ -443,7 +529,7 @@ function cloneBufferObject(
   value: ArrayBuffer | SharedArrayBuffer,
   depth: number,
   state: CloneState,
-  resolvingToJson: Map<object, Set<string>> | undefined,
+  toJsonCtx: ToJsonContext,
 ): ArrayBuffer {
   let copy: ArrayBuffer;
   try {
@@ -454,27 +540,20 @@ function cloneBufferObject(
     copy = new ArrayBuffer(0);
   }
   state.clones.set(value, copy);
-  copyOwnEnumerableProperties(value, copy, depth, state, resolvingToJson);
+  copyOwnEnumerableProperties(value, copy, depth, state, toJsonCtx);
   return copy;
 }
 
 function createViewOverCopy(value: ArrayBufferView, copy: ArrayBuffer): ArrayBufferView {
-  if (value instanceof DataView) return new DataView(copy);
   if (Buffer.isBuffer(value)) return Buffer.from(copy);
-  if (value instanceof Int8Array) return new Int8Array(copy);
-  if (value instanceof Uint8Array) return new Uint8Array(copy);
-  if (value instanceof Uint8ClampedArray) return new Uint8ClampedArray(copy);
-  if (value instanceof Int16Array) return new Int16Array(copy);
-  if (value instanceof Uint16Array) return new Uint16Array(copy);
-  if (value instanceof Int32Array) return new Int32Array(copy);
-  if (value instanceof Uint32Array) return new Uint32Array(copy);
-  if (FLOAT16_ARRAY_CTOR && value instanceof FLOAT16_ARRAY_CTOR) {
-    return new FLOAT16_ARRAY_CTOR(copy);
+  const tag = readInternal(() => TYPED_ARRAY_TO_STRING_TAG?.call(value));
+  if (typeof tag === 'string') {
+    const IntrinsicCtor = TYPED_ARRAY_CTORS_BY_TAG[tag];
+    if (IntrinsicCtor) return new IntrinsicCtor(copy);
   }
-  if (value instanceof Float32Array) return new Float32Array(copy);
-  if (value instanceof Float64Array) return new Float64Array(copy);
-  if (value instanceof BigInt64Array) return new BigInt64Array(copy);
-  if (value instanceof BigUint64Array) return new BigUint64Array(copy);
+  if (value instanceof DataView || Object.prototype.toString.call(value) === '[object DataView]') {
+    return new DataView(copy);
+  }
   // Never invoke `value.constructor`: an overridden constructor could return the source view.
   return new Uint8Array(copy);
 }
@@ -483,10 +562,12 @@ function cloneBufferView(
   value: ArrayBufferView,
   depth: number,
   state: CloneState,
-  resolvingToJson: Map<object, Set<string>> | undefined,
+  toJsonCtx: ToJsonContext,
 ): ArrayBufferView {
   // Read through the prototype: a subclass field may shadow `buffer`, `byteLength` or `length`.
-  const proto = value instanceof DataView ? DataView.prototype : TYPED_ARRAY_PROTOTYPE;
+  const isDataView =
+    value instanceof DataView || Object.prototype.toString.call(value) === '[object DataView]';
+  const proto = isDataView ? DataView.prototype : TYPED_ARRAY_PROTOTYPE;
   let copy: ArrayBuffer;
   try {
     const bytes = new Uint8Array(
@@ -501,9 +582,8 @@ function cloneBufferView(
   }
   const cloned = createViewOverCopy(value, copy);
   state.clones.set(value, cloned);
-  const skipIndexLength =
-    value instanceof DataView ? undefined : (Reflect.get(proto, 'length', value) as number);
-  copyOwnEnumerableProperties(value, cloned, depth, state, resolvingToJson, skipIndexLength);
+  const skipIndexLength = isDataView ? undefined : (Reflect.get(proto, 'length', value) as number);
+  copyOwnEnumerableProperties(value, cloned, depth, state, toJsonCtx, skipIndexLength);
   return cloned;
 }
 
@@ -520,7 +600,7 @@ function cloneError(
   value: Error,
   depth: number,
   state: CloneState,
-  resolvingToJson: Map<object, Set<string>> | undefined,
+  toJsonCtx: ToJsonContext,
 ): Error {
   let cloned: Error;
   try {
@@ -546,18 +626,18 @@ function cloneError(
           rawCause,
           depth + 1,
           hiddenContentState(state),
-          resolvingToJson,
+          toJsonCtx,
           false,
           'cause',
         );
       } catch (err) {
-        if (err === RESTART_WITH_STATE) throw err;
+        if (err === RESTART_WITH_STATE || err instanceof RangeError) throw err;
         clonedCause = undefined;
       }
     }
     defineHidden(cloned, 'cause', clonedCause);
   }
-  copyOwnEnumerableProperties(value, cloned, depth, state, resolvingToJson);
+  copyOwnEnumerableProperties(value, cloned, depth, state, toJsonCtx);
   return cloned;
 }
 
@@ -573,7 +653,7 @@ function cloneRegExp(
   value: RegExp,
   depth: number,
   state: CloneState,
-  resolvingToJson: Map<object, Set<string>> | undefined,
+  toJsonCtx: ToJsonContext,
 ): RegExp | undefined {
   const cloned = readInternal(
     () =>
@@ -592,15 +672,15 @@ function cloneRegExp(
         lastIndex,
         depth + 1,
         hiddenContentState(state),
-        resolvingToJson,
+        toJsonCtx,
         false,
         'lastIndex',
       ) as number;
     } catch (err) {
-      if (err === RESTART_WITH_STATE) throw err;
+      if (err === RESTART_WITH_STATE || err instanceof RangeError) throw err;
     }
   }
-  copyOwnEnumerableProperties(value, cloned, depth, state, resolvingToJson);
+  copyOwnEnumerableProperties(value, cloned, depth, state, toJsonCtx);
   return cloned;
 }
 
@@ -609,7 +689,7 @@ function cloneMap(
   value: Map<unknown, unknown>,
   depth: number,
   state: CloneState,
-  resolvingToJson: Map<object, Set<string>> | undefined,
+  toJsonCtx: ToJsonContext,
 ): Map<unknown, unknown> | undefined {
   const entries = readInternal(() => Map.prototype.entries.call(value));
   if (entries === undefined) return undefined;
@@ -620,14 +700,14 @@ function cloneMap(
     if (typeof k === 'function' || typeof v === 'function') continue;
     try {
       cloned.set(
-        cloneSchemaValue(k, depth + 1, hidden, resolvingToJson),
-        cloneSchemaValue(v, depth + 1, hidden, resolvingToJson),
+        cloneSchemaValue(k, depth + 1, hidden, toJsonCtx),
+        cloneSchemaValue(v, depth + 1, hidden, toJsonCtx),
       );
     } catch (err) {
-      if (err === RESTART_WITH_STATE) throw err;
+      if (err === RESTART_WITH_STATE || err instanceof RangeError) throw err;
     }
   }
-  copyOwnEnumerableProperties(value, cloned, depth, state, resolvingToJson);
+  copyOwnEnumerableProperties(value, cloned, depth, state, toJsonCtx);
   return cloned;
 }
 
@@ -636,7 +716,7 @@ function cloneSet(
   value: Set<unknown>,
   depth: number,
   state: CloneState,
-  resolvingToJson: Map<object, Set<string>> | undefined,
+  toJsonCtx: ToJsonContext,
 ): Set<unknown> | undefined {
   const items = readInternal(() => Set.prototype.values.call(value));
   if (items === undefined) return undefined;
@@ -646,12 +726,12 @@ function cloneSet(
   for (const item of items) {
     if (typeof item === 'function') continue;
     try {
-      cloned.add(cloneSchemaValue(item, depth + 1, hidden, resolvingToJson));
+      cloned.add(cloneSchemaValue(item, depth + 1, hidden, toJsonCtx));
     } catch (err) {
-      if (err === RESTART_WITH_STATE) throw err;
+      if (err === RESTART_WITH_STATE || err instanceof RangeError) throw err;
     }
   }
-  copyOwnEnumerableProperties(value, cloned, depth, state, resolvingToJson);
+  copyOwnEnumerableProperties(value, cloned, depth, state, toJsonCtx);
   return cloned;
 }
 
@@ -686,31 +766,31 @@ function cloneNonPlainObject(
   value: object,
   depth: number,
   state: CloneState,
-  resolvingToJson: Map<object, Set<string>> | undefined,
+  toJsonCtx: ToJsonContext,
 ): unknown {
   let cloned: object | undefined;
   if (value instanceof RegExp) {
-    cloned = cloneRegExp(value, depth, state, resolvingToJson);
+    cloned = cloneRegExp(value, depth, state, toJsonCtx);
   } else if (value instanceof Map) {
-    cloned = cloneMap(value, depth, state, resolvingToJson);
+    cloned = cloneMap(value, depth, state, toJsonCtx);
   } else if (value instanceof Set) {
-    cloned = cloneSet(value, depth, state, resolvingToJson);
+    cloned = cloneSet(value, depth, state, toJsonCtx);
   } else if (value instanceof ArrayBuffer || isSharedArrayBuffer(value)) {
-    cloned = cloneBufferObject(value, depth, state, resolvingToJson);
+    cloned = cloneBufferObject(value, depth, state, toJsonCtx);
   } else if (ArrayBuffer.isView(value)) {
-    cloned = cloneBufferView(value, depth, state, resolvingToJson);
+    cloned = cloneBufferView(value, depth, state, toJsonCtx);
   } else if (value instanceof Error) {
-    cloned = cloneError(value, depth, state, resolvingToJson);
+    cloned = cloneError(value, depth, state, toJsonCtx);
   } else {
     cloned = cloneDateOrBoxed(value);
     if (cloned !== undefined) {
       state.clones.set(value, cloned);
       const skipIndexLength = value instanceof String ? value.length : undefined;
-      copyOwnEnumerableProperties(value, cloned, depth, state, resolvingToJson, skipIndexLength);
+      copyOwnEnumerableProperties(value, cloned, depth, state, toJsonCtx, skipIndexLength);
     }
   }
   // Class instances, and proxies or prototype-only imitations of built-ins.
-  return cloned ?? clonePlainObjectProperties(value, depth, state, resolvingToJson);
+  return cloned ?? clonePlainObjectProperties(value, depth, state, toJsonCtx);
 }
 
 /**
@@ -731,9 +811,9 @@ function cloneNonPlainObject(
  */
 function cloneSchemaValue(
   value: unknown,
-  depth = 0,
-  state?: CloneState,
-  resolvingToJson?: Map<object, Set<string>>,
+  depth: number,
+  state: CloneState | undefined,
+  toJsonCtx: ToJsonContext,
   skipToJson = false,
   key = '',
 ): unknown {
@@ -757,14 +837,14 @@ function cloneSchemaValue(
 
   // Before the cycle check: `toJSON(key)` may answer differently for this occurrence's key.
   if (!skipToJson && hasCallableToJson(value)) {
-    const materialized = tryInvokeToJson(value, depth, activeState, resolvingToJson, key);
+    const materialized = tryInvokeToJson(value, depth, activeState, toJsonCtx, key);
     if (materialized !== NO_TO_JSON_RESULT) return materialized;
   }
 
   if (activeState === undefined) {
     return isArray
-      ? cloneArray(value, depth, undefined, resolvingToJson)
-      : clonePlainObjectProperties(value, depth, undefined, resolvingToJson);
+      ? cloneArray(value, depth, undefined, toJsonCtx)
+      : clonePlainObjectProperties(value, depth, undefined, toJsonCtx);
   }
 
   if (activeState.active.has(value)) {
@@ -773,20 +853,23 @@ function cloneSchemaValue(
   }
   activeState.active.add(value);
   try {
-    if (isArray) return cloneArray(value, depth, activeState, resolvingToJson);
-    if (isPlain) return clonePlainObjectProperties(value, depth, activeState, resolvingToJson);
-    return cloneNonPlainObject(value, depth, activeState, resolvingToJson);
+    if (isArray) return cloneArray(value, depth, activeState, toJsonCtx);
+    if (isPlain) return clonePlainObjectProperties(value, depth, activeState, toJsonCtx);
+    return cloneNonPlainObject(value, depth, activeState, toJsonCtx);
   } finally {
     activeState.active.delete(value);
   }
 }
 
 function cloneSchemaRoot(value: unknown): unknown {
+  const toJsonCtx = createToJsonContext();
   try {
-    return cloneSchemaValue(value);
+    return cloneSchemaValue(value, 0, undefined, toJsonCtx);
   } catch (err) {
     if (err !== RESTART_WITH_STATE) throw err;
-    return cloneSchemaValue(value, 0, createCloneState());
+    toJsonCtx.resolving.clear();
+    toJsonCtx.replaying = true;
+    return cloneSchemaValue(value, 0, createCloneState(), toJsonCtx);
   }
 }
 

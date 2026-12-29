@@ -409,4 +409,104 @@ describe('schema cloner: Round 6 isolation, cycles, toJSON nesting, and built-in
     expect(intrinsicGlobal?.call(clonedRe)).toBe(true);
     expect((clonedRe as unknown as { global: boolean }).global).toBe(false);
   });
+
+  it('does not invoke earlier toJSON() hooks twice when a later sibling triggers depth-32 restart', () => {
+    let calls = 0;
+    const once = {
+      secret: 'should-not-leak',
+      toJSON() {
+        calls += 1;
+        if (calls > 1) throw new Error('second invocation');
+        return 'ok';
+      },
+    };
+    let deep: Record<string, unknown> = { leaf: 1 };
+    for (let i = 0; i < 40; i++) {
+      deep = { next: deep };
+    }
+    const cloned = fieldDefault(
+      cloneToolDefinition(makeDefinition({ first: once, second: deep })),
+    ) as { first: unknown; second: unknown };
+    expect(calls).toBe(1);
+    expect(cloned.first).toBe('ok');
+  });
+
+  it('invokes stateful sibling toJSON() calls independently when no restart occurs', () => {
+    let count = 0;
+    const stateful = {
+      toJSON() {
+        count += 1;
+        return count;
+      },
+    };
+    const cloned = fieldDefault(
+      cloneToolDefinition(makeDefinition([{ k: stateful }, { k: stateful }])),
+    );
+    expect(cloned).toEqual([{ k: 1 }, { k: 2 }]);
+    expect(count).toBe(2);
+  });
+
+  it('handles >16 distinct keys on the same toJSON object without cutting off early', () => {
+    let depth = 0;
+    const chain = {
+      secret: 'raw',
+      toJSON(_key: string): unknown {
+        depth += 1;
+        if (depth <= 25) {
+          return { [`k${depth}`]: this };
+        }
+        return 'done';
+      },
+    };
+    const cloned = fieldDefault(cloneToolDefinition(makeDefinition(chain)));
+    expect(JSON.stringify(cloned)).toContain('"k25":"done"');
+    expect(JSON.stringify(cloned)).not.toContain('secret');
+  });
+
+  it('terminates quickly on branching self-referential and fresh-instance toJSON explosions', () => {
+    const selfFan = {
+      toJSON() {
+        return Array(10).fill(this);
+      },
+    };
+    const t0 = performance.now();
+    cloneToolDefinition(makeDefinition(selfFan));
+    expect(performance.now() - t0).toBeLessThan(1000);
+
+    class Branching {
+      toJSON() {
+        return { l: new Branching(), r: new Branching() };
+      }
+    }
+    const t1 = performance.now();
+    expect(() => cloneToolDefinition(makeDefinition(new Branching()))).toThrow(RangeError);
+    expect(performance.now() - t1).toBeLessThan(1000);
+  });
+
+  it('preserves cross-realm TypedArray types and values without calling value.constructor', async () => {
+    const vm = await import('node:vm');
+    const foreign = vm.runInNewContext('new Float64Array([1.5, 2.5])') as Float64Array;
+    const cloned = cloneDefault(foreign) as Float64Array;
+    expect(cloned).toBeInstanceOf(Float64Array);
+    expect(Array.from(cloned)).toEqual([1.5, 2.5]);
+    cloned[0] = 99;
+    expect(foreign[0]).toBe(1.5);
+  });
+
+  it('honors Date Symbol.toPrimitive overrides and invalid Dates with throwing toISOString getters', () => {
+    const d1 = new Date(5);
+    Object.defineProperty(d1, Symbol.toPrimitive, {
+      value: () => Number.NaN,
+      configurable: true,
+    });
+    expect(cloneDefault(d1)).toBeNull();
+
+    const invalidDate = new Date(Number.NaN);
+    Object.defineProperty(invalidDate, 'toISOString', {
+      get() {
+        throw new Error('must not read toISOString on invalid Date');
+      },
+    });
+    expect(cloneDefault(invalidDate)).toBeNull();
+  });
 });
