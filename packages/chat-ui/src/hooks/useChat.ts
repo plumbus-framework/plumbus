@@ -21,15 +21,41 @@ import {
 export type { ChatUiMessage } from './useChat-helpers.js';
 
 const FRAME_FALLBACK_MS = 16;
+const RAF_FALLBACK_TIMEOUT_MS = 50;
 
-const IMMEDIATE_FLUSH_EVENT_TYPES = new Set<string>([
+const TERMINAL_STREAM_EVENT_TYPES = new Set<ChatEvent['type']>([
   'turn.completed',
   'turn.failed',
   'confirmation_required',
   'confirmation.resolved',
-  'session.created',
-  'error',
 ]);
+
+const IMMEDIATE_FLUSH_EVENT_TYPES = new Set<ChatEvent['type']>(TERMINAL_STREAM_EVENT_TYPES);
+
+// Pair-scoped lazy cache for the backwards-compatible `messages` getter so
+// reading an older hook result never evicts the current result's cached array.
+const combinedMessagesCache = new WeakMap<
+  readonly ChatUiMessage[],
+  WeakMap<ChatUiMessage, ChatUiMessage[]>
+>();
+
+function getCombinedMessages(
+  committed: ChatUiMessage[],
+  streaming: ChatUiMessage | null,
+): ChatUiMessage[] {
+  if (!streaming) return committed;
+  let byStreaming = combinedMessagesCache.get(committed);
+  if (!byStreaming) {
+    byStreaming = new WeakMap<ChatUiMessage, ChatUiMessage[]>();
+    combinedMessagesCache.set(committed, byStreaming);
+  }
+  let combined = byStreaming.get(streaming);
+  if (!combined) {
+    combined = [...committed, streaming];
+    byStreaming.set(streaming, combined);
+  }
+  return combined;
+}
 
 function scheduleFrame(cb: () => void): () => void {
   const canUseRaf =
@@ -39,15 +65,42 @@ function scheduleFrame(cb: () => void): () => void {
 
   if (canUseRaf) {
     let settled = false;
-    const id = requestAnimationFrame(() => {
+    let rafId: number | null = null;
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+    };
+
+    const run = () => {
       if (settled) return;
       settled = true;
+      cleanup();
       cb();
+    };
+
+    rafId = requestAnimationFrame(() => {
+      rafId = null;
+      run();
     });
+    if (!settled) {
+      timeoutId = setTimeout(() => {
+        timeoutId = null;
+        run();
+      }, RAF_FALLBACK_TIMEOUT_MS);
+    }
+
     return () => {
       if (!settled) {
         settled = true;
-        cancelAnimationFrame(id);
+        cleanup();
       }
     };
   }
@@ -78,10 +131,6 @@ function readCsrfCookie(): string | undefined {
   return undefined;
 }
 
-function isAbortError(err: unknown): boolean {
-  return err instanceof Error && err.name === 'AbortError';
-}
-
 export function useChat(args: {
   chatName: string;
   sessionId: string;
@@ -94,24 +143,34 @@ export function useChat(args: {
   const { chatName, sessionId, audience, locale, persistence, turnUrl, confirmUrl } = args;
   const [state, setState] = useState<ChatStreamState>(initialChatStreamState);
 
-  // Mirror latest state for synchronous callbacks (confirm/decline/send).
-  const stateRef = useRef<ChatStreamState>(state);
-  stateRef.current = state;
-
-  // Cache combined `messages` array per (committedMessages, streamingMessage)
-  // pair so consumers reading `useChat().messages` get referential stability
-  // while `<ChatPanel />` avoids O(N) array cloning during streaming.
-  const messagesCacheRef = useRef<{
-    committed: ChatUiMessage[];
-    streaming: ChatUiMessage | null;
-    combined: ChatUiMessage[];
-  } | null>(null);
+  // Synchronously authoritative mirror of ChatStreamState. Every state update
+  // flows through `updateState`, so back-to-back `send()` or `cancel(); send()`
+  // calls in the same tick always include the latest messages in clientHistory.
+  const streamStateRef = useRef<ChatStreamState>(initialChatStreamState);
 
   const activeAbortRef = useRef<AbortController | null>(null);
   const activeStreamFlushRef = useRef<(() => void) | null>(null);
+  const activeRequestSessionIdRef = useRef<string | null>(null);
+  const stateSessionIdRef = useRef<string>(sessionId);
+  const prevSessionIdRef = useRef(sessionId);
   const pendingTimersRef = useRef<Set<() => void>>(new Set());
   const unmountedRef = useRef(false);
-  const prevSessionIdRef = useRef(sessionId);
+  const sessionGenRef = useRef(0);
+  const requestGenRef = useRef(0);
+
+  const updateState = useCallback(
+    (updater: ChatStreamState | ((prev: ChatStreamState) => ChatStreamState)): ChatStreamState => {
+      if (unmountedRef.current) return streamStateRef.current;
+      const prev = streamStateRef.current;
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      streamStateRef.current = next;
+      if (next !== prev) {
+        setState(next);
+      }
+      return next;
+    },
+    [],
+  );
 
   const cancelAllPendingTimers = useCallback(() => {
     for (const cancelFn of pendingTimersRef.current) {
@@ -124,41 +183,83 @@ export function useChat(args: {
     unmountedRef.current = false;
     return () => {
       unmountedRef.current = true;
+      requestGenRef.current += 1;
+      sessionGenRef.current += 1;
       activeStreamFlushRef.current = null;
+      activeRequestSessionIdRef.current = null;
       cancelAllPendingTimers();
       activeAbortRef.current?.abort();
       activeAbortRef.current = null;
     };
   }, [cancelAllPendingTimers]);
 
-  // If the caller switches sessions mid-stream, abort the old session's stream
-  // and drop its buffered frames so chunks cannot leak into the new session.
+  // When the sessionId prop changes to a different session, reset all
+  // session-scoped state, invalidate outstanding turn/confirm generations, and
+  // abort active turn streams so the new session never sees the old session's
+  // messages, confirmations, or clientHistory. Lazy session promotion
+  // (`send(text, { sessionId: 'real' })` followed by prop `sessionId="real"`)
+  // keeps the active request and state intact.
   useEffect(() => {
-    if (prevSessionIdRef.current !== sessionId) {
-      prevSessionIdRef.current = sessionId;
-      if (activeAbortRef.current) {
-        activeStreamFlushRef.current = null;
-        activeAbortRef.current.abort();
-        activeAbortRef.current = null;
-        setState((prev) =>
-          prev.status === 'streaming' ? commitStreamingMessage(prev, 'idle') : prev,
-        );
-      }
-    }
-  }, [sessionId]);
+    if (prevSessionIdRef.current === sessionId) return;
+    prevSessionIdRef.current = sessionId;
 
-  const beginRequest = useCallback((): AbortController => {
+    if (
+      activeRequestSessionIdRef.current === sessionId ||
+      stateSessionIdRef.current === sessionId
+    ) {
+      stateSessionIdRef.current = sessionId;
+      return;
+    }
+
+    stateSessionIdRef.current = sessionId;
+    sessionGenRef.current += 1;
+    requestGenRef.current += 1;
     activeStreamFlushRef.current = null;
+    activeRequestSessionIdRef.current = null;
+    cancelAllPendingTimers();
     activeAbortRef.current?.abort();
-    const controller = new AbortController();
-    activeAbortRef.current = controller;
-    return controller;
-  }, []);
+    activeAbortRef.current = null;
+    updateState(initialChatStreamState);
+  }, [cancelAllPendingTimers, sessionId, updateState]);
+
+  const beginRequest = useCallback(
+    (
+      effectiveSessionId: string,
+    ): { controller: AbortController; requestGen: number; sessionGen: number } => {
+      // Flush any already-received deltas before advancing requestGen and
+      // aborting so partial streamed text is preserved.
+      activeStreamFlushRef.current?.();
+      activeStreamFlushRef.current = null;
+      const requestGen = ++requestGenRef.current;
+      activeAbortRef.current?.abort();
+      const controller = new AbortController();
+      activeAbortRef.current = controller;
+      activeRequestSessionIdRef.current = effectiveSessionId;
+      stateSessionIdRef.current = effectiveSessionId;
+      return { controller, requestGen, sessionGen: sessionGenRef.current };
+    },
+    [],
+  );
 
   const consumeEventStream = useCallback(
-    async (res: Response, controller: AbortController): Promise<void> => {
+    async (
+      res: Response,
+      options: {
+        controller?: AbortController;
+        requestGen: number;
+        sessionGen: number;
+        registerFlush: boolean;
+      },
+    ): Promise<{ sawTerminalEvent: boolean }> => {
+      const { controller, requestGen, sessionGen, registerFlush } = options;
       let queued: ChatEvent[] = [];
       let cancelScheduledFlush: (() => void) | null = null;
+      let sawTerminalEvent = false;
+
+      const isStale = () =>
+        unmountedRef.current ||
+        sessionGen !== sessionGenRef.current ||
+        requestGen !== requestGenRef.current;
 
       const clearScheduled = () => {
         if (cancelScheduledFlush) {
@@ -171,17 +272,13 @@ export function useChat(args: {
 
       const flush = (allowWhenAborted = false) => {
         clearScheduled();
-        if (
-          queued.length === 0 ||
-          unmountedRef.current ||
-          (!allowWhenAborted && controller.signal.aborted)
-        ) {
+        if (queued.length === 0 || isStale() || (!allowWhenAborted && controller?.signal.aborted)) {
           queued = [];
           return;
         }
         const batch = queued;
         queued = [];
-        setState((prev) => applyChatEventsToStreamState(prev, batch));
+        updateState((prev) => applyChatEventsToStreamState(prev, batch));
       };
 
       const onAbort = () => {
@@ -189,16 +286,21 @@ export function useChat(args: {
         queued = [];
       };
 
-      controller.signal.addEventListener('abort', onAbort, { once: true });
+      controller?.signal.addEventListener('abort', onAbort, { once: true });
 
       const flushNow = () => flush(true);
-      if (activeAbortRef.current === controller) {
+      if (registerFlush && !isStale() && (!controller || activeAbortRef.current === controller)) {
         activeStreamFlushRef.current = flushNow;
       }
 
       try {
         for await (const evt of readChatStream(res)) {
-          if (controller.signal.aborted || unmountedRef.current) break;
+          if (controller?.signal.aborted || isStale()) break;
+          if (TERMINAL_STREAM_EVENT_TYPES.has(evt.type)) {
+            sawTerminalEvent = true;
+          } else if (evt.type === 'turn.started' || evt.type === 'message.delta') {
+            sawTerminalEvent = false;
+          }
           queued.push(evt);
           if (IMMEDIATE_FLUSH_EVENT_TYPES.has(evt.type)) {
             flush();
@@ -215,14 +317,16 @@ export function useChat(args: {
           }
         }
       } finally {
-        controller.signal.removeEventListener('abort', onAbort);
+        controller?.signal.removeEventListener('abort', onAbort);
         if (activeStreamFlushRef.current === flushNow) {
           activeStreamFlushRef.current = null;
         }
         flush();
       }
+
+      return { sawTerminalEvent };
     },
-    [],
+    [updateState],
   );
 
   const send = useCallback(
@@ -234,21 +338,22 @@ export function useChat(args: {
         extraBody?: Record<string, unknown>;
       },
     ) => {
-      const controller = beginRequest();
-      const cur = stateRef.current;
-      let snapshot: ChatUiMessage[] = cur.streamingMessage
+      const effectiveSessionId = extras?.sessionId ?? sessionId;
+      const { controller, requestGen, sessionGen } = beginRequest(effectiveSessionId);
+      const isStale = () =>
+        unmountedRef.current ||
+        sessionGen !== sessionGenRef.current ||
+        requestGen !== requestGenRef.current;
+
+      const cur = streamStateRef.current;
+      const snapshot: ChatUiMessage[] = cur.streamingMessage
         ? [...cur.committedMessages, cur.streamingMessage]
         : cur.committedMessages;
-      setState((prev) => {
-        snapshot = prev.streamingMessage
-          ? [...prev.committedMessages, prev.streamingMessage]
-          : prev.committedMessages;
-        return pushUserMessageToStreamState(prev, text);
-      });
+      updateState((prev) => pushUserMessageToStreamState(prev, text));
 
       const body = {
         ...buildTurnRequestBody({
-          sessionId: extras?.sessionId ?? sessionId,
+          sessionId: effectiveSessionId,
           userMessage: text,
           audience,
           locale: extras?.locale ?? locale,
@@ -271,39 +376,58 @@ export function useChat(args: {
           signal: controller.signal,
         });
 
-        if (controller.signal.aborted || unmountedRef.current) return;
+        if (controller.signal.aborted || isStale()) {
+          await res.body?.cancel?.().catch(() => {});
+          return;
+        }
 
         if (!res.ok) {
           await res.body?.cancel?.().catch(() => {});
-          setState((prev) => commitStreamingMessage(prev, 'error'));
+          if (!controller.signal.aborted && !isStale()) {
+            updateState((prev) => commitStreamingMessage(prev, 'error'));
+          }
           return;
         }
 
         const contentType = res.headers.get('content-type') ?? '';
         if (contentType.startsWith('application/json')) {
           const payload = (await res.json()) as { events: ChatEvent[] };
-          if (controller.signal.aborted || unmountedRef.current) return;
-          setState((prev) => applyChatEventsToStreamState(prev, payload.events));
+          if (controller.signal.aborted || isStale()) return;
+          updateState((prev) => applyChatEventsToStreamState(prev, payload.events));
           return;
         }
 
-        await consumeEventStream(res, controller);
-        if (!controller.signal.aborted && !unmountedRef.current) {
-          setState((prev) =>
-            prev.status === 'streaming' ? commitStreamingMessage(prev, 'idle') : prev,
-          );
+        const { sawTerminalEvent } = await consumeEventStream(res, {
+          controller,
+          requestGen,
+          sessionGen,
+          registerFlush: true,
+        });
+        if (!controller.signal.aborted && !isStale() && !sawTerminalEvent) {
+          updateState((prev) => commitStreamingMessage(prev, 'error'));
         }
       } catch (err) {
-        if (controller.signal.aborted || unmountedRef.current || isAbortError(err)) return;
-        setState((prev) => commitStreamingMessage(prev, 'error'));
+        if (controller.signal.aborted || isStale()) return;
+        updateState((prev) => commitStreamingMessage(prev, 'error'));
         throw err;
       } finally {
         if (activeAbortRef.current === controller) {
           activeAbortRef.current = null;
+          activeRequestSessionIdRef.current = null;
         }
       }
     },
-    [audience, beginRequest, chatName, consumeEventStream, locale, persistence, sessionId, turnUrl],
+    [
+      audience,
+      beginRequest,
+      chatName,
+      consumeEventStream,
+      locale,
+      persistence,
+      sessionId,
+      turnUrl,
+      updateState,
+    ],
   );
 
   const postDecision = useCallback(
@@ -311,13 +435,25 @@ export function useChat(args: {
       if (!pc.inputSchemaHash) {
         // Server derives capability/input from storage but still requires the echoed
         // inputSchemaHash; without it the confirm cannot be issued.
-        setState((prev) => commitStreamingMessage(prev, 'error'));
+        updateState((prev) => commitStreamingMessage(prev, 'error'));
         return;
       }
-      // Do not tie confirm/reject fetch to activeAbortRef so unmounting or
-      // calling cancel() never aborts a confirmed server capability mid-flight.
-      const streamGuard = new AbortController();
-      setState((prev) => ({ ...prev, status: 'streaming' }));
+
+      // Flush any buffered deltas from a still-open turn stream before advancing
+      // requestGen so a superseded turn's EOF cannot overwrite this confirmation.
+      activeStreamFlushRef.current?.();
+      activeStreamFlushRef.current = null;
+      const sessionGen = sessionGenRef.current;
+      const requestGen = ++requestGenRef.current;
+      const isStale = () =>
+        unmountedRef.current ||
+        sessionGen !== sessionGenRef.current ||
+        requestGen !== requestGenRef.current;
+
+      // Do not tie confirm/reject fetch to activeAbortRef so unmounting,
+      // calling cancel(), or switching sessions never aborts a confirmed server
+      // capability mid-flight.
+      updateState((prev) => ({ ...prev, status: 'streaming' }));
 
       const csrf = readCsrfCookie();
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -331,46 +467,50 @@ export function useChat(args: {
           body: JSON.stringify({ actionId, inputSchemaHash: pc.inputSchemaHash, decision }),
         });
 
-        if (unmountedRef.current) {
+        if (isStale()) {
           await res.body?.cancel?.().catch(() => {});
           return;
         }
 
         if (!res.ok) {
           await res.body?.cancel?.().catch(() => {});
-          setState((prev) => ({
-            ...commitStreamingMessage(prev, 'error'),
-            pendingConfirmation: null,
-          }));
+          if (!isStale()) {
+            updateState((prev) => ({
+              ...commitStreamingMessage(prev, 'error'),
+              pendingConfirmation: null,
+            }));
+          }
           return;
         }
 
         const contentType = res.headers.get('content-type') ?? '';
         if (contentType.startsWith('application/json')) {
           const payload = (await res.json()) as { events: ChatEvent[] };
-          if (unmountedRef.current) return;
-          setState((prev) => applyChatEventsToStreamState(prev, payload.events));
+          if (isStale()) return;
+          updateState((prev) => applyChatEventsToStreamState(prev, payload.events));
           return;
         }
 
-        await consumeEventStream(res, streamGuard);
-        if (!unmountedRef.current) {
-          setState((prev) =>
-            prev.status === 'streaming' ? commitStreamingMessage(prev, 'idle') : prev,
-          );
+        const { sawTerminalEvent } = await consumeEventStream(res, {
+          requestGen,
+          sessionGen,
+          registerFlush: true,
+        });
+        if (!isStale() && !sawTerminalEvent) {
+          updateState((prev) => commitStreamingMessage(prev, 'error'));
         }
       } catch (err) {
-        if (unmountedRef.current || isAbortError(err)) return;
-        setState((prev) => commitStreamingMessage(prev, 'error'));
+        if (isStale()) return;
+        updateState((prev) => commitStreamingMessage(prev, 'error'));
         throw err;
       }
     },
-    [chatName, confirmUrl, consumeEventStream],
+    [chatName, confirmUrl, consumeEventStream, updateState],
   );
 
   const confirm = useCallback(
     async (actionId?: string) => {
-      const pc = stateRef.current.pendingConfirmation;
+      const pc = streamStateRef.current.pendingConfirmation;
       if (!pc) return;
       await postDecision('confirm', pc, actionId ?? pc.actionId);
     },
@@ -379,7 +519,7 @@ export function useChat(args: {
 
   const decline = useCallback(
     async (actionId?: string) => {
-      const pc = stateRef.current.pendingConfirmation;
+      const pc = streamStateRef.current.pendingConfirmation;
       if (!pc) return;
       await postDecision('reject', pc, actionId ?? pc.actionId);
     },
@@ -391,32 +531,21 @@ export function useChat(args: {
   const cancel = useCallback(() => {
     activeStreamFlushRef.current?.();
     activeStreamFlushRef.current = null;
+    requestGenRef.current += 1;
     activeAbortRef.current?.abort();
     activeAbortRef.current = null;
-    setState((prev) => commitStreamingMessage(prev, 'idle'));
-  }, []);
+    activeRequestSessionIdRef.current = null;
+    updateState((prev) => commitStreamingMessage(prev, 'idle'));
+  }, [updateState]);
+
+  const { committedMessages, streamingMessage } = state;
 
   return {
     get messages(): ChatUiMessage[] {
-      if (!state.streamingMessage) return state.committedMessages;
-      const cached = messagesCacheRef.current;
-      if (
-        cached &&
-        cached.committed === state.committedMessages &&
-        cached.streaming === state.streamingMessage
-      ) {
-        return cached.combined;
-      }
-      const combined = [...state.committedMessages, state.streamingMessage];
-      messagesCacheRef.current = {
-        committed: state.committedMessages,
-        streaming: state.streamingMessage,
-        combined,
-      };
-      return combined;
+      return getCombinedMessages(committedMessages, streamingMessage);
     },
-    committedMessages: state.committedMessages,
-    streamingMessage: state.streamingMessage,
+    committedMessages,
+    streamingMessage,
     status: state.status,
     notices: state.notices,
     pendingConfirmation: state.pendingConfirmation,

@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **O(1) streaming render isolation (`committedMessages`, `streamingMessage`)**: `useChat` now exposes `committedMessages` and `streamingMessage` alongside the backwards-compatible `messages` getter so committed history retains referential identity across streaming token updates. `<ChatPanel />` passes both to `<ChatMessages />`, which keeps committed items memoized in one flat keyed list with the streaming item so DOM node identity is preserved when a turn completes.
+- **`applyChatEvents` batch reducer**: Exported a single-pass batch reducer `(state, readonly ChatEvent[]) → state` that coalesces consecutive `message.delta` tokens and clones message/notice arrays at most once per batch.
+
+### Fixed
+
+- **Frame-batched SSE with hidden-tab fallback**: Batches SSE streaming updates via `requestAnimationFrame` raced against a cancellable fallback timer (with immediate 16 ms fallback when already hidden) so backgrounding a tab mid-frame never stalls streaming, while terminal events (`turn.completed`, `turn.failed`, `confirmation_required`, `confirmation.resolved`) flush immediately.
+- **Pair-scoped `messages` compatibility getter**: Scoped the lazy `messages` array cache to each `(committedMessages, streamingMessage)` pair via a two-level `WeakMap` so reading an older hook snapshot never evicts the current snapshot's cached array.
+- **Session switching & lazy session creation**: Switching `sessionId` to a different session now resets all session-scoped state (`committedMessages`, `streamingMessage`, `notices`, `pendingConfirmation`, `lastConfirmResult`, `status: 'idle'`), invalidates outstanding turn/confirm generations, and aborts active turn streams (without aborting server-side `/confirm` POSTs) so data and `clientHistory` never leak across sessions. Calling `send(text, { sessionId })` before updating the `sessionId` prop to match preserves the in-flight request and state.
+- **Partial text preservation & synchronous `clientHistory`**: `cancel()` and superseding `send()` calls flush already-received deltas before aborting, preserving partial assistant text; synchronous state mirroring ensures same-tick `cancel(); send()` and back-to-back `send()` calls always include prior messages and preserved partial text in `clientHistory`.
+- **Confirmation / turn race isolation**: Monotonic request and session generation counters prevent a superseded turn's EOF from clobbering an active `pendingConfirmation` or `confirm()` stream, and prevent late confirmation responses from a previous session from mutating the new session.
+- **Truncated SSE streams & unexpected `AbortError`**: Streams ending without a terminal event (`turn.completed`, `turn.failed`, `confirmation_required`, `confirmation.resolved`) or rejecting with an unexpected `AbortError` when cancellation was not intentional now preserve partial text and transition `status` to `'error'`.
+
 ## 0.3.1 — 2026-12-11
 
 Streaming, React render, and memory improvements. No peer range changes.

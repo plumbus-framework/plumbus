@@ -677,4 +677,805 @@ describe('ChatPanel & streaming performance / edge cases', () => {
     expect(allMessages).toHaveLength(2);
     expect(allMessages[1]?.textContent).toContain(`t${numTokens - 1}`);
   });
+
+  it('preserves active request and state on lazy session creation (send with extras.sessionId then prop update)', async () => {
+    const sse1 = createControlledSseStream();
+    const sse2 = createControlledSseStream();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(sse1.response)
+      .mockResolvedValueOnce(sse2.response);
+    vi.stubGlobal('fetch', fetchMock);
+
+    let chat: ReturnType<typeof useChat> | undefined;
+    function Host({ sessionId }: { sessionId: string }) {
+      chat = useChat({
+        chatName: 'help',
+        sessionId,
+        audience: 'user',
+        locale: 'en',
+      });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    // Mount with empty placeholder sessionId
+    await act(async () => {
+      root?.render(createElement(Host, { sessionId: '' }));
+    });
+
+    // Case 1: prop updates to 'sess-real' while the lazy send() is still in-flight
+    let p1: Promise<void> | undefined;
+    await act(async () => {
+      p1 = chat?.send('first lazy message', { sessionId: 'sess-real' });
+      await Promise.resolve();
+      sse1.push({ type: 'message.delta', text: 'Part 1 ' });
+      await new Promise((r) => setTimeout(r, 25));
+    });
+
+    await act(async () => {
+      root?.render(createElement(Host, { sessionId: 'sess-real' }));
+      await new Promise((r) => setTimeout(r, 5));
+    });
+
+    // Stream MUST NOT be aborted when sessionId prop catches up to extras.sessionId
+    expect(chat?.status).toBe('streaming');
+    expect(chat?.streamingMessage?.content).toBe('Part 1 ');
+
+    await act(async () => {
+      sse1.push({ type: 'message.delta', text: 'Part 2' });
+      sse1.push({
+        type: 'turn.completed',
+        turnId: 't-lazy-1',
+        usage: { tokensIn: 1, tokensOut: 2 },
+        cost: 0,
+      });
+      sse1.close();
+      await p1;
+    });
+
+    expect(chat?.status).toBe('idle');
+    expect(chat?.messages).toEqual([
+      { role: 'user', content: 'first lazy message' },
+      { role: 'assistant', content: 'Part 1 Part 2', inScope: undefined, refusalReason: null },
+    ]);
+
+    // Case 2: lazy send() completes BEFORE the sessionId prop updates to 'sess-real-2'
+    await act(async () => {
+      const p2 = chat?.send('second lazy message', { sessionId: 'sess-real-2' });
+      await Promise.resolve();
+      sse2.push({ type: 'message.delta', text: 'Completed before prop update' });
+      sse2.push({
+        type: 'turn.completed',
+        turnId: 't-lazy-2',
+        usage: { tokensIn: 1, tokensOut: 2 },
+        cost: 0,
+      });
+      sse2.close();
+      await p2;
+    });
+
+    await act(async () => {
+      root?.render(createElement(Host, { sessionId: 'sess-real-2' }));
+    });
+
+    expect(chat?.messages.at(-1)?.content).toBe('Completed before prop update');
+  });
+
+  it('clears all session-scoped state and clientHistory when switching from session A to session B', async () => {
+    const sseA = createControlledSseStream();
+    const sseB = createControlledSseStream();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(sseA.response)
+      .mockResolvedValueOnce(sseB.response);
+    vi.stubGlobal('fetch', fetchMock);
+
+    let chat: ReturnType<typeof useChat> | undefined;
+    function Host({ sessionId }: { sessionId: string }) {
+      chat = useChat({
+        chatName: 'help',
+        sessionId,
+        audience: 'user',
+        locale: 'en',
+        persistence: 'client',
+      });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(createElement(Host, { sessionId: 'sess-A' }));
+    });
+
+    await act(async () => {
+      const p = chat?.send('secret in A');
+      await Promise.resolve();
+      sseA.push({ type: 'notice', code: 'chat.info', message: 'Notice A' });
+      sseA.push({ type: 'message.delta', text: 'Reply A' });
+      sseA.push({
+        type: 'confirmation_required',
+        actionId: 'act-A',
+        capabilityName: 'deleteAll',
+        confirmationMessage: 'Confirm A?',
+        expiresAt: '2099-01-01T00:00:00Z',
+        inputSchemaHash: 'hash-A',
+      });
+      sseA.close();
+      await p;
+    });
+
+    expect(chat?.messages).toHaveLength(2);
+    expect(chat?.notices).toHaveLength(1);
+    expect(chat?.pendingConfirmation?.actionId).toBe('act-A');
+    expect(chat?.status).toBe('awaiting_confirmation');
+
+    // Switch to a DIFFERENT session B
+    await act(async () => {
+      root?.render(createElement(Host, { sessionId: 'sess-B' }));
+    });
+
+    expect(chat?.committedMessages).toEqual([]);
+    expect(chat?.streamingMessage).toBeNull();
+    expect(chat?.messages).toEqual([]);
+    expect(chat?.notices).toEqual([]);
+    expect(chat?.pendingConfirmation).toBeNull();
+    expect(chat?.lastConfirmResult).toBeNull();
+    expect(chat?.status).toBe('idle');
+
+    // Sending in Session B must NOT leak Session A into clientHistory
+    await act(async () => {
+      const pB = chat?.send('hello B');
+      await Promise.resolve();
+      sseB.push({ type: 'message.delta', text: 'Reply B' });
+      sseB.push({
+        type: 'turn.completed',
+        turnId: 't-B',
+        usage: { tokensIn: 1, tokensOut: 1 },
+        cost: 0,
+      });
+      sseB.close();
+      await pB;
+    });
+
+    const bodyB = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body));
+    expect(bodyB.sessionId).toBe('sess-B');
+    expect(bodyB.clientHistory).toEqual([{ role: 'user', content: 'hello B' }]);
+  });
+
+  it('flushes received partial text on superseding send() and includes it in clientHistory', async () => {
+    let nextRafId = 1;
+    vi.stubGlobal('requestAnimationFrame', () => nextRafId++);
+    vi.stubGlobal('cancelAnimationFrame', () => {});
+
+    const sse1 = createControlledSseStream();
+    const sse2 = createControlledSseStream();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(sse1.response)
+      .mockResolvedValueOnce(sse2.response);
+    vi.stubGlobal('fetch', fetchMock);
+
+    let chat: ReturnType<typeof useChat> | undefined;
+    function Host() {
+      chat = useChat({
+        chatName: 'help',
+        sessionId: 'sess-supersede',
+        audience: 'user',
+        locale: 'en',
+        persistence: 'client',
+      });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(createElement(Host));
+    });
+
+    await act(async () => {
+      void chat?.send('first');
+      await Promise.resolve();
+      sse1.push({ type: 'message.delta', text: 'Partial ' });
+      sse1.push({ type: 'message.delta', text: 'reply' });
+      // Allow readChatStream to buffer deltas in the rAF queue (rAF never fires)
+      await new Promise((r) => setTimeout(r, 5));
+    });
+
+    await act(async () => {
+      const p2 = chat?.send('second');
+      await Promise.resolve();
+      // Late chunks on sse1 after superseding send() MUST be dropped
+      try {
+        sse1.push({ type: 'message.delta', text: 'LATE-DROPPED' });
+        sse1.close();
+      } catch {
+        // stream may already be cancelled
+      }
+      sse2.push({ type: 'message.delta', text: 'Second reply' });
+      sse2.push({
+        type: 'turn.completed',
+        turnId: 't-2',
+        usage: { tokensIn: 1, tokensOut: 1 },
+        cost: 0,
+      });
+      sse2.close();
+      await p2;
+    });
+
+    const body2 = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body));
+    expect(body2.clientHistory).toEqual([
+      { role: 'user', content: 'first' },
+      { role: 'assistant', content: 'Partial reply' },
+      { role: 'user', content: 'second' },
+    ]);
+    expect(chat?.messages.some((m) => m.content.includes('LATE-DROPPED'))).toBe(false);
+    expect(chat?.messages).toEqual([
+      { role: 'user', content: 'first' },
+      { role: 'assistant', content: 'Partial reply' },
+      { role: 'user', content: 'second' },
+      { role: 'assistant', content: 'Second reply', inScope: undefined, refusalReason: null },
+    ]);
+  });
+
+  it('maintains synchronous clientHistory for same-tick cancel(); send() and back-to-back send() calls', async () => {
+    let nextRafId = 1;
+    vi.stubGlobal('requestAnimationFrame', () => nextRafId++);
+    vi.stubGlobal('cancelAnimationFrame', () => {});
+
+    const sse1 = createControlledSseStream();
+    const sse2 = createControlledSseStream();
+    const sse3 = createControlledSseStream();
+    const sse4 = createControlledSseStream();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(sse1.response)
+      .mockResolvedValueOnce(sse2.response)
+      .mockResolvedValueOnce(sse3.response)
+      .mockResolvedValueOnce(sse4.response);
+    vi.stubGlobal('fetch', fetchMock);
+
+    let chat: ReturnType<typeof useChat> | undefined;
+    function Host() {
+      chat = useChat({
+        chatName: 'help',
+        sessionId: 'sess-sync-history',
+        audience: 'user',
+        locale: 'en',
+        persistence: 'client',
+      });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(createElement(Host));
+    });
+
+    // Case A: cancel() followed immediately by send() in the same tick
+    await act(async () => {
+      void chat?.send('q1');
+      await Promise.resolve();
+      sse1.push({ type: 'message.delta', text: 'Half answer' });
+      await new Promise((r) => setTimeout(r, 5));
+    });
+
+    await act(async () => {
+      chat?.cancel();
+      const p2 = chat?.send('q2');
+      await Promise.resolve();
+      sse2.push({ type: 'message.delta', text: 'Answer 2' });
+      sse2.push({
+        type: 'turn.completed',
+        turnId: 't-2',
+        usage: { tokensIn: 1, tokensOut: 1 },
+        cost: 0,
+      });
+      sse2.close();
+      await p2;
+    });
+
+    const bodyAfterCancel = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body));
+    expect(bodyAfterCancel.clientHistory).toEqual([
+      { role: 'user', content: 'q1' },
+      { role: 'assistant', content: 'Half answer' },
+      { role: 'user', content: 'q2' },
+    ]);
+
+    // Case B: back-to-back send('q3'); send('q4') in the exact same tick
+    await act(async () => {
+      void chat?.send('q3');
+      const p4 = chat?.send('q4');
+      await Promise.resolve();
+      sse4.push({ type: 'message.delta', text: 'Answer 4' });
+      sse4.push({
+        type: 'turn.completed',
+        turnId: 't-4',
+        usage: { tokensIn: 1, tokensOut: 1 },
+        cost: 0,
+      });
+      sse4.close();
+      await p4;
+    });
+
+    const body4 = JSON.parse(String(fetchMock.mock.calls[3]?.[1]?.body));
+    expect(body4.clientHistory).toEqual([
+      { role: 'user', content: 'q1' },
+      { role: 'assistant', content: 'Half answer' },
+      { role: 'user', content: 'q2' },
+      { role: 'assistant', content: 'Answer 2' },
+      { role: 'user', content: 'q3' },
+      { role: 'user', content: 'q4' },
+    ]);
+  });
+
+  it('prevents original turn EOF from clobbering confirmation and drops late confirmations after session switch without aborting POST', async () => {
+    const sseTurn1 = createControlledSseStream();
+    const sseConfirm1 = createControlledSseStream();
+    const sseTurn2 = createControlledSseStream();
+    let resolveLateConfirm: ((res: Response) => void) | undefined;
+    const lateConfirmPromise = new Promise<Response>((resolve) => {
+      resolveLateConfirm = resolve;
+    });
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(sseTurn1.response)
+      .mockResolvedValueOnce(sseConfirm1.response)
+      .mockResolvedValueOnce(sseTurn2.response)
+      .mockReturnValueOnce(lateConfirmPromise);
+    vi.stubGlobal('fetch', fetchMock);
+
+    let chat: ReturnType<typeof useChat> | undefined;
+    function Host({ sessionId }: { sessionId: string }) {
+      chat = useChat({
+        chatName: 'help',
+        sessionId,
+        audience: 'user',
+        locale: 'en',
+      });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(createElement(Host, { sessionId: 'sess-A' }));
+    });
+
+    // Turn 1 emits confirmation_required while keeping sseTurn1 OPEN
+    let turn1Promise: Promise<void> | undefined;
+    await act(async () => {
+      turn1Promise = chat?.send('run dangerous tool');
+      await Promise.resolve();
+      sseTurn1.push({ type: 'message.delta', text: 'Need confirmation.' });
+      sseTurn1.push({
+        type: 'confirmation_required',
+        actionId: 'act-1',
+        capabilityName: 'danger',
+        confirmationMessage: 'Proceed?',
+        expiresAt: '2099-01-01T00:00:00Z',
+        inputSchemaHash: 'hash-1',
+      });
+      await new Promise((r) => setTimeout(r, 5));
+    });
+
+    expect(chat?.status).toBe('awaiting_confirmation');
+
+    // User clicks confirm BEFORE turn 1's SSE stream hits EOF
+    let confirm1Promise: Promise<void> | undefined;
+    await act(async () => {
+      confirm1Promise = chat?.confirm('act-1');
+      await Promise.resolve();
+    });
+    expect(chat?.status).toBe('streaming');
+
+    // Now turn 1's SSE stream closes (EOF) — MUST NOT reset confirm's streaming status!
+    await act(async () => {
+      sseTurn1.close();
+      await turn1Promise;
+    });
+    expect(chat?.status).toBe('streaming');
+
+    // Now confirm1 completes normally
+    await act(async () => {
+      sseConfirm1.push({
+        type: 'confirmation.resolved',
+        actionId: 'act-1',
+        decision: 'confirm',
+        pendingStatus: 'confirmed',
+        executionStatus: 'succeeded',
+      });
+      sseConfirm1.push({ type: 'message.delta', text: ' Executed!' });
+      sseConfirm1.push({
+        type: 'turn.completed',
+        turnId: 't-confirm-1',
+        usage: { tokensIn: 1, tokensOut: 1 },
+        cost: 0,
+      });
+      sseConfirm1.close();
+      await confirm1Promise;
+    });
+
+    expect(chat?.status).toBe('idle');
+    expect(chat?.lastConfirmResult?.actionId).toBe('act-1');
+    expect(chat?.messages.at(-1)?.content).toContain('Executed!');
+
+    // Part 2: Late confirmation response from Session A after switching to Session B
+    await act(async () => {
+      const p = chat?.send('second action in A');
+      await Promise.resolve();
+      sseTurn2.push({
+        type: 'confirmation_required',
+        actionId: 'act-2',
+        capabilityName: 'danger2',
+        confirmationMessage: 'Proceed 2?',
+        expiresAt: '2099-01-01T00:00:00Z',
+        inputSchemaHash: 'hash-2',
+      });
+      sseTurn2.close();
+      await p;
+    });
+    expect(chat?.status).toBe('awaiting_confirmation');
+
+    let lateConfirmCall: Promise<void> | undefined;
+    await act(async () => {
+      lateConfirmCall = chat?.confirm('act-2');
+      await Promise.resolve();
+    });
+
+    // Confirm POST must NOT have an AbortSignal (server-side confirm is never aborted)
+    const lateConfirmInit = fetchMock.mock.calls[3]?.[1] as RequestInit | undefined;
+    expect(lateConfirmInit?.signal).toBeUndefined();
+
+    // Switch to Session B while Session A's confirm POST is still in-flight
+    await act(async () => {
+      root?.render(createElement(Host, { sessionId: 'sess-B' }));
+    });
+    expect(chat?.messages).toEqual([]);
+    expect(chat?.status).toBe('idle');
+
+    // Now resolve Session A's late confirm POST with events already ready on the stream
+    const lateSse = createControlledSseStream();
+    lateSse.push({
+      type: 'confirmation.resolved',
+      actionId: 'act-2',
+      decision: 'confirm',
+      pendingStatus: 'confirmed',
+      executionStatus: 'succeeded',
+    });
+    lateSse.push({ type: 'message.delta', text: 'LEAKED FROM SESSION A' });
+    lateSse.push({
+      type: 'turn.completed',
+      turnId: 't-late',
+      usage: { tokensIn: 1, tokensOut: 1 },
+      cost: 0,
+    });
+    lateSse.close();
+
+    await act(async () => {
+      resolveLateConfirm?.(lateSse.response);
+      await lateConfirmCall;
+    });
+
+    // Session B MUST remain completely untouched!
+    expect(chat?.messages).toEqual([]);
+    expect(chat?.lastConfirmResult).toBeNull();
+    expect(chat?.pendingConfirmation).toBeNull();
+    expect(chat?.status).toBe('idle');
+  });
+
+  it('keeps messages getter referentially stable per (committedMessages, streamingMessage) pair when older hook results are read', async () => {
+    const sse = createControlledSseStream();
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(sse.response));
+
+    const snapshots: Array<ReturnType<typeof useChat>> = [];
+    function Host() {
+      const result = useChat({
+        chatName: 'help',
+        sessionId: 'sess-getter-cache',
+        audience: 'user',
+        locale: 'en',
+      });
+      snapshots.push(result);
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(createElement(Host));
+    });
+
+    await act(async () => {
+      void snapshots.at(-1)?.send('hello');
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      sse.push({ type: 'message.delta', text: 'frame-1 ' });
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    const snap1 = snapshots.at(-1);
+
+    await act(async () => {
+      sse.push({ type: 'message.delta', text: 'frame-2' });
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    const snap2 = snapshots.at(-1);
+
+    expect(snap1).toBeDefined();
+    expect(snap2).toBeDefined();
+    // Both snapshots share the exact same committedMessages reference
+    expect(snap1?.committedMessages).toBe(snap2?.committedMessages);
+    expect(snap1?.streamingMessage).not.toBe(snap2?.streamingMessage);
+
+    const currentBefore = snap2?.messages;
+    // Reading an older hook result MUST NOT evict the current result's cached array!
+    const oldFirst = snap1?.messages;
+    const currentAfter = snap2?.messages;
+    const oldSecond = snap1?.messages;
+
+    expect(currentAfter).toBe(currentBefore);
+    expect(oldSecond).toBe(oldFirst);
+    expect(oldFirst).not.toBe(currentBefore);
+    expect(oldFirst?.at(-1)?.content).toBe('frame-1 ');
+    expect(currentBefore?.at(-1)?.content).toBe('frame-1 frame-2');
+
+    sse.close();
+  });
+
+  it('flushes buffered deltas via fallback timer and cancels stalled rAF when tab becomes hidden mid-rAF', async () => {
+    const cancelledIds = new Set<number>();
+    let nextRafId = 700;
+    const rafSpy = vi.fn(() => nextRafId++);
+    vi.stubGlobal('requestAnimationFrame', rafSpy);
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => {
+      cancelledIds.add(id);
+    });
+
+    let currentVisibility: DocumentVisibilityState = 'visible';
+    const visSpy = vi
+      .spyOn(document, 'visibilityState', 'get')
+      .mockImplementation(() => currentVisibility);
+
+    const sse = createControlledSseStream();
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(sse.response));
+
+    let chat: ReturnType<typeof useChat> | undefined;
+    function Host() {
+      chat = useChat({
+        chatName: 'help',
+        sessionId: 'sess-mid-raf-hidden',
+        audience: 'user',
+        locale: 'en',
+      });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(createElement(Host));
+    });
+
+    await act(async () => {
+      void chat?.send('hi');
+      await Promise.resolve();
+    });
+
+    // Delta arrives while tab is visible -> rAF 700 is scheduled (and stalls)
+    await act(async () => {
+      sse.push({ type: 'message.delta', text: 'mid-raf-hidden' });
+      await new Promise((r) => setTimeout(r, 5));
+    });
+
+    expect(rafSpy).toHaveBeenCalledTimes(1);
+    expect(chat?.streamingMessage).toBeNull();
+
+    // Tab becomes hidden AFTER rAF was scheduled; fallback timer must fire and cancel rAF 700
+    currentVisibility = 'hidden';
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 75));
+    });
+
+    expect(cancelledIds.has(700)).toBe(true);
+    expect(chat?.streamingMessage?.content).toBe('mid-raf-hidden');
+
+    sse.close();
+    visSpy.mockRestore();
+  });
+
+  it('preserves partial text and sets status error on truncated SSE stream and unexpected AbortError', async () => {
+    const sseTruncated = createControlledSseStream();
+    const sseUnexpectedAbort = createControlledSseStream();
+    const sseConfirmTrigger = createControlledSseStream();
+    const sseConfirmAbort = createControlledSseStream();
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(sseTruncated.response)
+        .mockResolvedValueOnce(sseUnexpectedAbort.response)
+        .mockResolvedValueOnce(sseConfirmTrigger.response)
+        .mockResolvedValueOnce(sseConfirmAbort.response),
+    );
+
+    let chat: ReturnType<typeof useChat> | undefined;
+    function Host() {
+      chat = useChat({
+        chatName: 'help',
+        sessionId: 'sess-truncated',
+        audience: 'user',
+        locale: 'en',
+      });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(createElement(Host));
+    });
+
+    // Case 1: SSE stream ends cleanly (EOF) without any terminal event
+    await act(async () => {
+      const p = chat?.send('truncate me');
+      await Promise.resolve();
+      sseTruncated.push({ type: 'message.delta', text: 'Truncated partial' });
+      sseTruncated.close();
+      await p;
+    });
+
+    expect(chat?.status).toBe('error');
+    expect(chat?.streamingMessage).toBeNull();
+    expect(chat?.messages.at(-1)).toEqual({
+      role: 'assistant',
+      content: 'Truncated partial',
+    });
+
+    // Case 2: Stream rejects with an unexpected AbortError when cancel() was NOT called
+    let caughtSendAbort: unknown;
+    await act(async () => {
+      const p = chat?.send('unexpected abort').catch((e) => {
+        caughtSendAbort = e;
+      });
+      await Promise.resolve();
+      sseUnexpectedAbort.push({ type: 'message.delta', text: 'Before unexpected abort' });
+      await new Promise((r) => setTimeout(r, 5));
+      const abortErr = Object.assign(new Error('upstream aborted'), { name: 'AbortError' });
+      sseUnexpectedAbort.error(abortErr);
+      await p;
+    });
+
+    expect(caughtSendAbort).toBeInstanceOf(Error);
+    expect((caughtSendAbort as Error).name).toBe('AbortError');
+    expect(chat?.status).toBe('error');
+    expect(chat?.streamingMessage).toBeNull();
+    expect(chat?.messages.at(-1)).toEqual({
+      role: 'assistant',
+      content: 'Before unexpected abort',
+    });
+
+    // Case 3: Confirm stream rejects with an unexpected AbortError
+    await act(async () => {
+      const p = chat?.send('trigger confirm');
+      await Promise.resolve();
+      sseConfirmTrigger.push({
+        type: 'confirmation_required',
+        actionId: 'act-abort',
+        capabilityName: 'cap',
+        confirmationMessage: 'Go?',
+        expiresAt: '2099-01-01T00:00:00Z',
+        inputSchemaHash: 'hash-abort',
+      });
+      sseConfirmTrigger.close();
+      await p;
+    });
+
+    let caughtConfirmAbort: unknown;
+    await act(async () => {
+      const p = chat?.confirm('act-abort').catch((e) => {
+        caughtConfirmAbort = e;
+      });
+      await Promise.resolve();
+      sseConfirmAbort.push({ type: 'message.delta', text: 'Partial confirm reply' });
+      await new Promise((r) => setTimeout(r, 5));
+      const abortErr = Object.assign(new Error('confirm aborted'), { name: 'AbortError' });
+      sseConfirmAbort.error(abortErr);
+      await p;
+    });
+
+    expect(caughtConfirmAbort).toBeInstanceOf(Error);
+    expect((caughtConfirmAbort as Error).name).toBe('AbortError');
+    expect(chat?.status).toBe('error');
+    expect(chat?.streamingMessage).toBeNull();
+    expect(chat?.messages.at(-1)).toEqual({
+      role: 'assistant',
+      content: 'Partial confirm reply',
+    });
+  });
+
+  it('preserves assistant DOM node identity when a streaming message commits on turn.completed', async () => {
+    const sse = createControlledSseStream();
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(sse.response));
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(
+        createElement(ChatPanel, {
+          chatName: 'help',
+          audience: 'user',
+          locale: 'en',
+          sessionId: 'sess-dom-identity',
+        }),
+      );
+    });
+
+    const form = container.querySelector('form') as HTMLFormElement;
+    const textarea = container.querySelector('textarea') as HTMLTextAreaElement;
+
+    await act(async () => {
+      textarea.value = 'keep my DOM node';
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      sse.push({ type: 'message.delta', text: 'Hello ' });
+      await new Promise((r) => setTimeout(r, 25));
+    });
+
+    const userNodeDuring = container.querySelector('[data-role="user"]');
+    const assistantNodeDuring = container.querySelector('[data-role="assistant"]');
+    const pNodeDuring = assistantNodeDuring?.querySelector('p');
+    expect(userNodeDuring).not.toBeNull();
+    expect(assistantNodeDuring).not.toBeNull();
+    expect(pNodeDuring?.textContent).toBe('Hello ');
+
+    // Complete turn so streamingMessage moves into committedMessages
+    await act(async () => {
+      sse.push({ type: 'message.delta', text: 'world!' });
+      sse.push({
+        type: 'turn.completed',
+        turnId: 't-dom',
+        usage: { tokensIn: 1, tokensOut: 2 },
+        cost: 0,
+      });
+      sse.close();
+      await new Promise((r) => setTimeout(r, 15));
+    });
+
+    const userNodeAfter = container.querySelector('[data-role="user"]');
+    const assistantNodeAfter = container.querySelector('[data-role="assistant"]');
+    const pNodeAfter = assistantNodeAfter?.querySelector('p');
+
+    expect(userNodeAfter).toBe(userNodeDuring);
+    expect(assistantNodeAfter).toBe(assistantNodeDuring);
+    expect(pNodeAfter).toBe(pNodeDuring);
+    expect(pNodeAfter?.textContent).toBe('Hello world!');
+  });
 });

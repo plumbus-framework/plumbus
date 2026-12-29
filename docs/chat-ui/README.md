@@ -94,13 +94,14 @@ By default the panel POSTs to `/chat/help/turn` with `credentials: 'include'` (c
 | Symbol | Kind | Purpose |
 |---|---|---|
 | `ChatPanel` | component | Pre-wired panel: messages, notices, input, confirmation dialog. Use this when you don't need a custom layout. |
-| `ChatMessages` | component | Just the message list. Renders cited sources via `SourceCitation`. |
+| `ChatMessages` | component | Just the message list. Accepts optional `streamingMessage` to keep committed history memoized during streaming while preserving DOM node identity on turn completion. Renders cited sources via `SourceCitation`. |
 | `ChatInput` | component | Just the textarea + send button, disables itself while a turn is in-flight. |
 | `ConfirmationDialog` | component | Renders the model's `confirmationMessage` and exposes Confirm / Cancel callbacks. |
 | `SourceCitation` | component | A single cited source pill. |
-| `useChat` | hook | The state machine. Exposes `messages`, `status`, `notices`, `pendingConfirmation`, `lastConfirmResult`, `send`, `confirm`, `decline`, `cancel`. |
+| `useChat` | hook | The state machine. Exposes `messages`, `committedMessages`, `streamingMessage`, `status`, `notices`, `pendingConfirmation`, `lastConfirmResult`, `send`, `confirm`, `decline`, `cancel`. |
 | `useChatSession` | hook | **Placeholder** — returns local `useState` defaults. Stub kept on the barrel as a stable export point; `sessions` never populates. Do not depend on its shape. |
 | `applyChatEvent` | helper | Pure reducer: `(state, ChatEvent) → state`. Use this to roll your own hook. |
+| `applyChatEvents` | helper | Pure single-pass batch reducer: `(state, readonly ChatEvent[]) → state`. Coalesces consecutive `message.delta` tokens and clones arrays at most once per batch. |
 | `buildTurnRequestBody` | helper | Pure: builds the POST body, including capped `clientHistory` for `persistence: 'client'`. |
 | `pushUserMessage`, `initialChatUiState` | helpers | Building blocks for custom hooks. |
 | `readChatStream` | helper | `(Response) → AsyncIterable<ChatEvent>` SSE parser. Use directly if you're writing a non-React client. |
@@ -146,21 +147,26 @@ Same arg shape as `<ChatPanel />` minus `className`. Returns:
 
 ```ts
 {
-  messages: ChatUiMessage[];
+  messages: ChatUiMessage[];                       // lazy, referentially stable getter per (committedMessages, streamingMessage) pair
+  committedMessages: ChatUiMessage[];              // completed history — referentially stable while assistant tokens stream
+  streamingMessage: ChatUiMessage | null;          // in-flight assistant message while streaming, null once committed
   status: 'idle' | 'streaming' | 'awaiting_confirmation' | 'cooldown' | 'error';
   notices: ChatUiNotice[];
   pendingConfirmation: ChatUiPendingConfirmation | null;
   lastConfirmResult: ChatUiConfirmResult | null;   // exported from @plumbus/chat-ui; not @plumbus/chat's ChatConfirmResult
   send: (text: string, extras?: { sessionId?: string; locale?: string; extraBody?: Record<string, unknown> }) => Promise<void>;
-  confirm: (actionId: string) => Promise<void>;   // POSTs to confirmUrl (default /chat/{chatName}/confirm)
-  decline: (actionId: string) => Promise<void>;    // POSTs a reject decision
+  confirm: (actionId?: string) => Promise<void>;   // POSTs to confirmUrl (default /chat/{chatName}/confirm)
+  decline: (actionId?: string) => Promise<void>;   // POSTs a reject decision
   cancel: () => void;
 }
 ```
 
-- `send(text, extras?)` POSTs a turn. Detects `Content-Type` on the response: `application/json` payloads are unmarshalled as `{ events: ChatEvent[] }`; anything else is read via `readChatStream`. The `extras.extraBody` map is merged into the POST body — use it to forward app-specific fields when `beforeTurn` on `registerChatRoutes` reads them.
-- `confirm(actionId)` performs the real confirmation round-trip: it POSTs to `confirmUrl` (default `/chat/{chatName}/confirm`), which the server authenticates like `/turn`, executes the confirmed capability/flow through the framework pipeline, and resumes the turn. The terminal outcome lands in `lastConfirmResult` and a `confirmation.resolved` event. `decline(actionId)` POSTs a reject decision. Cookie-authenticated apps must be served from the configured `externalBaseUrl` origin (exact-Origin + CSRF are enforced server-side).
-- `cancel()` resets `status` to `'idle'` without server interaction.
+- **`committedMessages`, `streamingMessage`, and `messages`**: `useChat` isolates the in-flight assistant reply in `streamingMessage` so `committedMessages` keeps a stable array reference across streaming token updates (enabling O(1) memoized renders in `<ChatMessages messages={chat.committedMessages} streamingMessage={chat.streamingMessage} />` without remounting the assistant DOM node on completion). For consumers that expect a single flat array, `messages` is a lazy compatibility getter cached per `(committedMessages, streamingMessage)` pair via a two-level `WeakMap`: reading an older hook result never evicts the current result's cached array, and when `streamingMessage` is `null` it returns `committedMessages` directly.
+- **`send(text, extras?)`**: POSTs a turn. Detects `Content-Type` on the response: `application/json` payloads are unmarshalled as `{ events: ChatEvent[] }`; anything else is read via `readChatStream` with frame-batched SSE updates (`requestAnimationFrame` raced against a fallback timer so backgrounded/hidden tabs never stall) and immediate flushes on terminal events (`turn.completed`, `turn.failed`, `confirmation_required`, `confirmation.resolved`). Calling `send()` while an earlier turn is still streaming flushes and preserves any already-received partial text before aborting the superseded stream, and synchronously updates local history so same-tick back-to-back `send()` or `cancel(); send()` calls always include the prior messages in `clientHistory`. The `extras.extraBody` map is merged into the POST body — use it to forward app-specific fields when `beforeTurn` on `registerChatRoutes` reads them.
+- **Truncated or interrupted SSE streams**: If an SSE stream reaches EOF without emitting a terminal event (`turn.completed`, `turn.failed`, `confirmation_required`, or `confirmation.resolved`), or rejects with a network error or unexpected `AbortError` when cancellation was not intentional, `useChat` preserves any already-received partial assistant text into `committedMessages` and transitions `status` to `'error'` instead of silently going `'idle'` or staying stuck in `'streaming'`.
+- **`confirm(actionId?)` / `decline(actionId?)`**: Perform the real confirmation round-trip by POSTing to `confirmUrl` (default `/chat/{chatName}/confirm`), which the server authenticates like `/turn`, executes the confirmed capability/flow through the framework pipeline, and resumes the turn. The terminal outcome lands in `lastConfirmResult` and a `confirmation.resolved` event. Cookie-authenticated apps must be served from the configured `externalBaseUrl` origin (exact-Origin + CSRF are enforced server-side). Server-side `/confirm` POSTs are never aborted by `cancel()`, unmount, or session switching, while stale UI responses from superseded requests or previous sessions are ignored.
+- **`cancel()`**: Flushes any already-received streaming deltas, aborts any in-flight `/turn` request/stream (leaving `/confirm` requests unaffected), commits preserved partial text into `committedMessages`, and resets `status` to `'idle'` without server interaction.
+- **Session switching & lazy session creation**: Changing the `sessionId` prop to a different session resets all session-scoped state (`committedMessages`, `streamingMessage`, `notices`, `pendingConfirmation`, `lastConfirmResult`, `status: 'idle'`), aborts any active turn stream, and invalidates older turn/confirmation generations so messages, confirmations, and `clientHistory` never leak across sessions. If you create sessions lazily by calling `send(text, { sessionId: newId })` and then updating the `sessionId` prop to `newId`, `useChat` recognizes the matching effective session and preserves the active request and conversation state without aborting or resetting.
 
 ## Persistence pairing
 
