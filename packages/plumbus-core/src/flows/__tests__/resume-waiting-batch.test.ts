@@ -790,6 +790,18 @@ describe('batched resumeWaitingByEvent', () => {
     it.each([
       ['throws', async () => Promise.reject(new Error('reconciliation query failed'))],
       ['returns no row list', async () => undefined],
+      [
+        'returns more rows than affected (same-ms concurrent resume)',
+        async (rows: MockRow[]) =>
+          rows.map((r) => ({
+            id: r.id,
+            correlationId: r.correlationId,
+            status: FlowStatus.Created,
+            waitingForEvent: null,
+            updatedAt: rows[1]?.updatedAt,
+          })),
+      ],
+      ['returns fewer rows than affected (claimed before reconciliation)', async () => []],
     ])('fails instead of guessing when an eager partial update cannot be reconciled: query %s', async (label, reconcile) => {
       const rows = [makeRow('exec-1'), makeRow('exec-2')];
       let selects = 0;
@@ -798,7 +810,7 @@ describe('batched resumeWaitingByEvent', () => {
           from: () => ({
             where: async () => {
               selects++;
-              if (selects > 1) return reconcile();
+              if (selects > 1) return reconcile(rows);
               const snapshot = rows.map((r) => ({ ...r }));
               // exec-1 is cancelled between the SELECT and the UPDATE
               if (rows[0]) rows[0].status = FlowStatus.Cancelled;

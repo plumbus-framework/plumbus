@@ -1512,6 +1512,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
                     );
                   }
                   const seen = new Set<string>();
+                  const reconciled: Array<{ id: string; correlationId: string | null }> = [];
                   for (const row of rechecked) {
                     const item = chunkById.get(row.id);
                     if (!item || seen.has(row.id)) continue;
@@ -1523,10 +1524,24 @@ export function createFlowEngine(config: FlowEngineConfig) {
                       continue;
                     }
                     seen.add(row.id);
-                    chunkResumed.push({
+                    reconciled.push({
                       id: item.id,
                       correlationId: row.correlationId ?? item.correlationId,
                     });
+                  }
+                  if (reconciled.length !== affected) {
+                    throw new DataInternalError(
+                      'Could not determine which waiting flows were resumed',
+                      {
+                        eventType,
+                        candidates: chunk.length,
+                        affected,
+                        reconciled: reconciled.length,
+                      },
+                    );
+                  }
+                  for (const item of reconciled) {
+                    chunkResumed.push(item);
                   }
                 }
               }
