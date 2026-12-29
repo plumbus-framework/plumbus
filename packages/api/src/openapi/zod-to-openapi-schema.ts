@@ -335,6 +335,19 @@ function buildOpenApiEntry(
       const lazyCopy = getOrPinLazyDef(def as unknown as z.ZodLazyDef);
       result = rebuildZod(candidate, lazyCopy);
     } else if (
+      typeName === 'ZodObject' &&
+      typeof (def as unknown as z.ZodObjectDef).shape === 'function'
+    ) {
+      const objDef = def as unknown as z.ZodObjectDef;
+      const existingDef = pinned.get(objDef);
+      if (existingDef) {
+        result = rebuildZod(candidate, existingDef);
+      } else {
+        const shape = pinShape(readShape(objDef, snapshots));
+        const copyDef = registerPinned(objDef, { ...objDef, shape: () => shape } as z.ZodTypeDef);
+        result = rebuildZod(candidate, copyDef);
+      }
+    } else if (
       (typeName === 'ZodOptional' ||
         typeName === 'ZodNullable' ||
         typeName === 'ZodReadonly' ||

@@ -1484,7 +1484,7 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       await legacyStore.complete(
         storeKey,
         { success: true, data: { tag: 'wrong-v1-record-for-2' } },
-        { claimToken: seedClaim.claimToken, ttlMs: 60_000 },
+        { leaseToken: seedClaim.claimToken, ttlMs: 60_000 },
       );
     }
 
@@ -1604,7 +1604,7 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       await legacyStore.complete(
         mapSeedKey,
         { success: true, data: { tag: 'wrong-map-v1' } },
-        { claimToken: mapClaim.claimToken, ttlMs: 60_000 },
+        { leaseToken: mapClaim.claimToken, ttlMs: 60_000 },
       );
     }
     let mapReads = 0;
@@ -1684,6 +1684,106 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       replayed: false,
       data: { sameBacking: true, offsetA: 4, offsetB: 8 },
     });
+
+    // 7. R6 regressions: frozen getter checking Object.isFrozen(this), Map subclass with
+    //    custom [Symbol.iterator], deeply nested Map returning validation error (not RangeError),
+    //    and Error subclass with flipping toJSON() read once across primary + legacy v1 fallback.
+    const frozenGetterCap = defineCapability({
+      name: 'frozenGetter',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'required', ttl: '1h' },
+      input: z.any(),
+      output: z.object({ ok: z.boolean() }),
+      effects,
+      handler: async (_ctx, input) => ({ ok: Boolean((input as { frozen: boolean }).frozen) }),
+    });
+    const frozenGetterInput = Object.freeze({
+      get frozen() {
+        return Object.isFrozen(this);
+      },
+    });
+    const fgRes = await executeIdempotent(frozenGetterCap, ctxFor(), frozenGetterInput, {
+      key: 'frozen-getter-this',
+      store: r5Store,
+    });
+    expect(fgRes).toMatchObject({ success: true, replayed: false, data: { ok: true } });
+
+    class CustomIterMap<K, V> extends Map<K, V> {
+      override *[Symbol.iterator](): MapIterator<[K, V]> {
+        for (const [k, v] of super.entries()) {
+          yield [k, (typeof v === 'number' ? v + 1 : v) as V];
+        }
+      }
+    }
+    const customMapCap = defineCapability({
+      name: 'customIterMap',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'required', ttl: '1h' },
+      input: z.any(),
+      output: z.object({ val: z.number() }),
+      effects,
+      handler: async (_ctx, input) => ({
+        val: ([...(input as Map<string, number>)][0]?.[1] ?? 0) as number,
+      }),
+    });
+    const cimRes = await executeIdempotent(customMapCap, ctxFor(), new CustomIterMap([['a', 10]]), {
+      key: 'custom-iter-map',
+      store: r5Store,
+    });
+    expect(cimRes).toMatchObject({ success: true, replayed: false, data: { val: 11 } });
+
+    // Error subclass with flipping toJSON() must read once across primary + legacy v1 fallback
+    class FlippingError extends Error {
+      reads = 0;
+      toJSON() {
+        this.reads += 1;
+        return { n: this.reads === 1 ? 1 : 2 };
+      }
+    }
+    const errSeedKey = buildIdempotencyStoreKey(
+      'billing.getterLegacy',
+      { tenantId: ctx.auth.tenantId ?? null, userId: ctx.auth.userId ?? null },
+      'err-legacy-key',
+    );
+    const errV1Of2 = legacyIdempotencyPayloadHash({ n: 2 });
+    const errClaim = await legacyStore.claim(
+      errSeedKey,
+      errV1Of2,
+      { tenantId: ctx.auth.tenantId ?? null, userId: ctx.auth.userId ?? null },
+      { leaseMs: 30_000 },
+    );
+    if (errClaim.status === 'new') {
+      await legacyStore.complete(
+        errSeedKey,
+        { success: true, data: { tag: 'wrong-err-v1' } },
+        { leaseToken: errClaim.claimToken, ttlMs: 60_000 },
+      );
+    }
+    const flipErr = new FlippingError('boom');
+    const errRes = await executeIdempotent(getterLegacyCap, ctx, flipErr, {
+      key: 'err-legacy-key',
+      store: legacyStore,
+    });
+    expect(errRes.success === false && errRes.error.code).toBe('idempotency_conflict');
+    expect(flipErr.reads).toBe(1);
+
+    // Deeply nested Set/Map returns a validation failure cleanly instead of throwing RangeError
+    let deepSet: Set<unknown> = new Set([1]);
+    for (let i = 0; i < 8000; i++) {
+      deepSet = new Set([deepSet]);
+    }
+    const deepSetRes = await executeIdempotent(getterLegacyCap, ctx, deepSet, {
+      key: 'deep-set-key',
+      store: r5Store,
+    });
+    expect(deepSetRes.success).toBe(false);
+    if (!deepSetRes.success) {
+      expect(deepSetRes.error.code).toBe('validation');
+    }
   });
 
   it('handles deeply nested inputs (depth 3,000 and 8,000) without RangeError for allowed, denied, and anonymous callers', async () => {

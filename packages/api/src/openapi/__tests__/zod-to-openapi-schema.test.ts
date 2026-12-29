@@ -301,5 +301,26 @@ describe('zodToOpenApiSchema', () => {
     expect(Object.keys((convertedAccessor.properties ?? {}) as object)).toEqual(
       expect.arrayContaining(['dyn', 'inherited']),
     );
+
+    // Shared alternating z.lazy() nested inside a defaulted ZodObject runs once per conversion.
+    let nestedDefaultLazyCalls = 0;
+    const nestedLazy = z.lazy(() => {
+      nestedDefaultLazyCalls += 1;
+      return nestedDefaultLazyCalls % 2 === 1 ? z.string().optional() : z.number();
+    });
+    const withNestedDefaultObj = z.object({
+      wrapped: z.object({ inner: nestedLazy }).default({}),
+      sibling: nestedLazy,
+    });
+    const convertedNestedDefault = zodToOpenApiSchema(withNestedDefaultObj);
+    expect(nestedDefaultLazyCalls).toBe(1);
+    const wrappedProps = convertedNestedDefault.properties as Record<
+      string,
+      Record<string, unknown>
+    >;
+    expect(wrappedProps.sibling?.type).toBe('string');
+    expect(
+      (wrappedProps.wrapped?.properties as Record<string, Record<string, unknown>>)?.inner?.type,
+    ).toBe('string');
   });
 });

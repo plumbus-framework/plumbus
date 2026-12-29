@@ -235,7 +235,6 @@ function createSingleReadHashView<T>(root: T): T {
     nodeTypes.isPromise(v) ||
     nodeTypes.isWeakMap(v) ||
     nodeTypes.isWeakSet(v) ||
-    nodeTypes.isNativeError(v) ||
     v instanceof URL;
 
   const wrap = <V>(val: V): V => {
@@ -247,24 +246,40 @@ function createSingleReadHashView<T>(root: T): T {
 
     const proto = Object.getPrototypeOf(obj);
     if (nodeTypes.isMap(obj)) {
-      const copy = new Map<unknown, unknown>();
-      proxyCache.set(obj, copy);
-      for (const [k, v] of (obj as Map<unknown, unknown>).entries()) {
-        copy.set(wrap(k), wrap(v));
+      // Only snapshot native same-realm Maps using the default iterator so cross-realm
+      // Maps and subclasses with custom `[Symbol.iterator]` keep identical hashing with verify().
+      if (
+        obj instanceof Map &&
+        proto === Map.prototype &&
+        obj[Symbol.iterator] === Map.prototype[Symbol.iterator] &&
+        obj.entries === Map.prototype.entries
+      ) {
+        const copy = new Map<unknown, unknown>();
+        proxyCache.set(obj, copy);
+        for (const [k, v] of obj) {
+          copy.set(wrap(k), wrap(v));
+        }
+        return copy as unknown as V;
       }
-      return copy as unknown as V;
+      return val;
     }
     if (nodeTypes.isSet(obj)) {
-      const copy = new Set<unknown>();
-      proxyCache.set(obj, copy);
-      for (const item of obj as Set<unknown>) {
-        copy.add(wrap(item));
+      if (
+        obj instanceof Set &&
+        proto === Set.prototype &&
+        obj[Symbol.iterator] === Set.prototype[Symbol.iterator]
+      ) {
+        const copy = new Set<unknown>();
+        proxyCache.set(obj, copy);
+        for (const item of obj) {
+          copy.add(wrap(item));
+        }
+        return copy as unknown as V;
       }
-      return copy as unknown as V;
+      return val;
     }
 
     const isArray = Array.isArray(obj);
-    const isPlain = proto === Object.prototype || proto === null || isArray;
     // Use an unfrozen shadow target so wrapping frozen/non-configurable objects
     // (such as Zod `.readonly()` outputs or `Object.freeze()` graphs) never trips
     // JavaScript Proxy invariants when returning wrapped child views.
@@ -313,10 +328,10 @@ function createSingleReadHashView<T>(root: T): T {
           enumerable: desc.enumerable,
           configurable: true,
           writable: true,
-          value: undefined,
+          value: desc.get !== undefined ? undefined : wrap(desc.value),
         };
       },
-      get(_target, prop, receiver) {
+      get(_target, prop) {
         if (cachedProps.has(prop)) {
           return cachedProps.get(prop);
         }
@@ -325,9 +340,9 @@ function createSingleReadHashView<T>(root: T): T {
           cachedProps.set(prop, len);
           return len;
         }
-        // Read with `obj` as receiver for class instances so private-field getters work,
-        // or `receiver` for plain objects/arrays so nested `this.x` reads stay memoized.
-        const raw = Reflect.get(obj, prop, isPlain ? receiver : obj);
+        // Always pass the real `obj` as receiver so frozen-state checks (`Object.isFrozen(this)`),
+        // private-field getters, built-in slots, and plain-object `toJSON()` match direct hashing.
+        const raw = Reflect.get(obj, prop, obj);
         if (prop === 'toJSON' && typeof raw === 'function') {
           let perKey = toJsonCache.get(obj);
           if (!perKey) {
@@ -337,7 +352,7 @@ function createSingleReadHashView<T>(root: T): T {
           const memoToJson = (...args: unknown[]): unknown => {
             const cacheKey: string | symbol = args.length === 0 ? NO_TOJSON_KEY : String(args[0]);
             if (perKey.has(cacheKey)) return perKey.get(cacheKey);
-            const converted = Reflect.apply(raw, isPlain ? receiver : obj, args);
+            const converted = Reflect.apply(raw, obj, args);
             const wrapped = wrap(converted);
             perKey.set(cacheKey, wrapped);
             return wrapped;
@@ -426,6 +441,9 @@ function isolateValidatedValue(
     if (typeof SharedArrayBuffer !== 'undefined' && obj.buffer instanceof SharedArrayBuffer) {
       return { ok: false };
     }
+    // Avoid allocating millions of index strings on large Buffers; large buffers skip
+    // cloning (preserving custom properties) and rely on pre-handler hash verification.
+    if (obj.length > 1024) return { ok: false };
     if (Object.getOwnPropertySymbols(obj).length > 0) return { ok: false };
     if (Object.getOwnPropertyNames(obj).length !== obj.length) {
       return { ok: false };
@@ -452,8 +470,9 @@ function isolateValidatedValue(
     }
     const TypedCtor = proto !== null ? STANDARD_TYPED_ARRAY_CTORS.get(proto) : undefined;
     if (!TypedCtor) return { ok: false };
-    if (Object.getOwnPropertySymbols(obj).length > 0) return { ok: false };
     const typed = obj as Uint8Array;
+    if (typed.length > 1024) return { ok: false };
+    if (Object.getOwnPropertySymbols(obj).length > 0) return { ok: false };
     if (Object.getOwnPropertyNames(obj).length !== typed.length) {
       return { ok: false };
     }
@@ -611,8 +630,15 @@ export async function runIdempotent<T>(
     return result.success ? { ...result, replayed: false } : result;
   }
 
-  const executeWithoutClaim = async (): Promise<IdempotentCapabilityResult<T>> => {
-    const snapshot = tryIsolateValidatedInput(parsed.data);
+  const executeWithoutClaim = async (
+    skipIsolation = false,
+  ): Promise<IdempotentCapabilityResult<T>> => {
+    const input = skipIsolation
+      ? parsed.data
+      : (() => {
+          const snapshot = tryIsolateValidatedInput(parsed.data);
+          return snapshot.ok ? snapshot.value : parsed.data;
+        })();
     const result = await execute(
       ctx,
       attachInputValidation(
@@ -620,7 +646,7 @@ export async function runIdempotent<T>(
         {
           status: 'valid',
           capability,
-          input: snapshot.ok ? snapshot.value : parsed.data,
+          input,
         },
       ),
     );
@@ -628,7 +654,8 @@ export async function runIdempotent<T>(
   };
 
   if (!evaluateAccess(capability.access, ctx.auth).allowed) {
-    return executeWithoutClaim();
+    // Denied callers fail before the handler runs, so skip input cloning overhead.
+    return executeWithoutClaim(true);
   }
 
   const principal: IdempotencyPrincipal = {
@@ -701,10 +728,11 @@ export async function runIdempotent<T>(
   const isolated = tryIsolateValidatedInput(parsed.data);
   const hashSnapshot = distinctHashInput ? tryIsolateValidatedInput(hashedData) : isolated;
   const hashData = hashSnapshot.ok ? hashSnapshot.value : hashedData;
-  const hashView = hashSnapshot.ok ? hashData : createSingleReadHashView(hashData);
+  let hashView: unknown;
   let payloadHash: string;
   let executionHash: string;
   try {
+    hashView = hashSnapshot.ok ? hashData : createSingleReadHashView(hashData);
     payloadHash = computePayloadHash(hashView);
     executionHash =
       !isolated.ok && distinctHashInput
