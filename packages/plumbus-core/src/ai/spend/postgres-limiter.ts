@@ -134,6 +134,26 @@ export function createPostgresSpendLimiter(
     });
   }
   const undispatchedTimeoutMs = options.undispatchedTimeoutMs ?? 5 * 60_000;
+  /**
+   * Bounded FIFO set of limit keys confirmed committed in `plumbus_ai_spend`.
+   * Warm calls whose keys are all in this set skip `ensureRows()` cleanly (saving a full
+   * `INSERT ... ON CONFLICT DO NOTHING` round-trip) without ever holding partial `FOR UPDATE`
+   * locks before inserting missing rows.
+   */
+  const MAX_KNOWN_SPEND_KEYS = 4_096;
+  const knownKeys = new Set<string>();
+  const RETRY_MISSING_KEY = Symbol('retryMissingSpendKey');
+
+  function markKnownKeys(keys: readonly string[]): void {
+    for (const key of keys) {
+      if (knownKeys.has(key)) continue;
+      if (knownKeys.size >= MAX_KNOWN_SPEND_KEYS) {
+        const oldest = knownKeys.values().next().value;
+        if (oldest !== undefined) knownKeys.delete(oldest);
+      }
+      knownKeys.add(key);
+    }
+  }
 
   /** The limits that apply to `call` now, by the database clock, in locking order. */
   async function appliedLimits(tx: Tx, call: Partial<AISpendCall>): Promise<AppliedLimit[]> {
@@ -200,54 +220,91 @@ export function createPostgresSpendLimiter(
       .onConflictDoNothing({ target: spend.limitKey });
   }
 
+  async function ensureAndLockRows(
+    tx: Tx,
+    applied: AppliedLimit[],
+    keys: string[],
+  ): Promise<Array<{ key: string; spent: string; reserved: string }>> {
+    const unknown = applied.filter((limit) => !knownKeys.has(limit.key));
+    if (unknown.length > 0) {
+      // Always insert missing rows in sorted key order BEFORE acquiring any FOR UPDATE lock
+      // so concurrent transactions never hold partial row locks while waiting on an insert.
+      await ensureRows(tx, unknown);
+      return lockRows(tx, keys);
+    }
+    const locked = await lockRows(tx, keys);
+    if (locked.length === keys.length) return locked;
+
+    // A previously committed spend row was removed externally (e.g., TRUNCATE in tests).
+    const foundKeys = new Set(locked.map((row) => row.key));
+    const missing = applied.filter((limit) => !foundKeys.has(limit.key));
+    for (const limit of missing) {
+      knownKeys.delete(limit.key);
+    }
+    if (locked.length === 0) {
+      // Zero row locks are held, so inserting missing rows before re-locking cannot deadlock.
+      await ensureRows(tx, missing);
+      return lockRows(tx, keys);
+    }
+    // Partial locks are already held; abort this transaction to release them and retry cleanly
+    // with the evicted keys ensured before any FOR UPDATE lock is taken.
+    throw RETRY_MISSING_KEY;
+  }
+
   async function tryReserve(call: AISpendCall, maxUsd: string): Promise<string> {
-    return db.transaction(async (tx) => {
-      const applied = await appliedLimits(tx, call);
-      const keys = applied.map((limit) => limit.key);
-      if (applied.length > 0) {
-        let locked = await lockRows(tx, keys);
-        if (locked.length < keys.length) {
-          const foundKeys = new Set(locked.map((row) => row.key));
-          const missing = applied.filter((limit) => !foundKeys.has(limit.key));
-          await ensureRows(tx, missing);
-          locked = await lockRows(tx, keys);
-        }
-        const rows = new Map(locked.map((row) => [row.key, row]));
-        for (const limit of applied) {
-          const row = rows.get(limit.key);
-          const available = minus(limit.usd, row?.spent ?? '0', row?.reserved ?? '0');
-          if (compareDecimals(maxUsd, available) > 0) {
-            // Throwing rolls everything back: a refusal changes no limit.
-            throw new AIBudgetExceededError(
-              `limit "${limit.name}" of $${limit.usd} has $${available} left, and this call can cost up to $${maxUsd}`,
-              { limit: limit.name, limitUsd: limit.usd, availableUsd: available, maxUsd },
-            );
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let committedKeys: string[] = [];
+      try {
+        const reservationId = await db.transaction(async (tx) => {
+          const applied = await appliedLimits(tx, call);
+          const keys = applied.map((limit) => limit.key);
+          committedKeys = keys;
+          if (applied.length > 0) {
+            const locked = await ensureAndLockRows(tx, applied, keys);
+            const rows = new Map(locked.map((row) => [row.key, row]));
+            for (const limit of applied) {
+              const row = rows.get(limit.key);
+              const available = minus(limit.usd, row?.spent ?? '0', row?.reserved ?? '0');
+              if (compareDecimals(maxUsd, available) > 0) {
+                // Throwing rolls everything back: a refusal changes no limit.
+                throw new AIBudgetExceededError(
+                  `limit "${limit.name}" of $${limit.usd} has $${available} left, and this call can cost up to $${maxUsd}`,
+                  { limit: limit.name, limitUsd: limit.usd, availableUsd: available, maxUsd },
+                );
+              }
+            }
+            await tx
+              .update(spend)
+              .set({
+                reservedUsd: sql`${spend.reservedUsd} + ${maxUsd}::numeric`,
+                updatedAt: DATABASE_NOW,
+              })
+              .where(inArray(spend.limitKey, keys));
           }
-        }
-        await tx
-          .update(spend)
-          .set({
-            reservedUsd: sql`${spend.reservedUsd} + ${maxUsd}::numeric`,
-            updatedAt: DATABASE_NOW,
-          })
-          .where(inArray(spend.limitKey, keys));
+          const inserted = (await tx
+            .insert(reservations)
+            .values({
+              status: 'reserved',
+              limitKeys: keys,
+              maxUsd,
+              provider: call.provider,
+              model: call.model,
+              operation: call.operation,
+              ownerTenantId: call.tenantId ?? null,
+              actor: call.actor ?? null,
+              runId: call.runId ?? null,
+            })
+            .returning({ id: reservations.id })) as Array<{ id: string }>;
+          return inserted[0]?.id as string;
+        });
+        markKnownKeys(committedKeys);
+        return reservationId;
+      } catch (err) {
+        if (err === RETRY_MISSING_KEY && attempt === 0) continue;
+        throw err;
       }
-      const inserted = (await tx
-        .insert(reservations)
-        .values({
-          status: 'reserved',
-          limitKeys: keys,
-          maxUsd,
-          provider: call.provider,
-          model: call.model,
-          operation: call.operation,
-          ownerTenantId: call.tenantId ?? null,
-          actor: call.actor ?? null,
-          runId: call.runId ?? null,
-        })
-        .returning({ id: reservations.id })) as Array<{ id: string }>;
-      return inserted[0]?.id as string;
-    });
+    }
+    throw new DataValidationError('AI spend reservation failed after retrying missing limit rows');
   }
 
   /** Reserved long ago, by the clock that wrote `created_at`. */
@@ -336,7 +393,7 @@ export function createPostgresSpendLimiter(
         });
         await tx.execute(sql`
           UPDATE ${spend} AS s
-          SET reserved_usd = GREATEST(0::numeric, s.reserved_usd - v.delta),
+          SET reserved_usd = s.reserved_usd - v.delta,
               updated_at = ${DATABASE_NOW}
           FROM (VALUES ${sql.join(valueTuples, sql`, `)}) AS v(limit_key, delta)
           WHERE s.limit_key = v.limit_key
@@ -380,22 +437,30 @@ export function createPostgresSpendLimiter(
 
     async record(call, usd) {
       const amount = toUsd(usd, 'usd');
-      await db.transaction(async (tx) => {
-        const applied = await appliedLimits(tx, call);
-        if (applied.length === 0) return;
-        const keys = applied.map((limit) => limit.key);
-        const locked = await lockRows(tx, keys);
-        if (locked.length < keys.length) {
-          const foundKeys = new Set(locked.map((row) => row.key));
-          const missing = applied.filter((limit) => !foundKeys.has(limit.key));
-          await ensureRows(tx, missing);
-          await lockRows(tx, keys);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        let committedKeys: string[] = [];
+        try {
+          await db.transaction(async (tx) => {
+            const applied = await appliedLimits(tx, call);
+            if (applied.length === 0) return;
+            const keys = applied.map((limit) => limit.key);
+            committedKeys = keys;
+            await ensureAndLockRows(tx, applied, keys);
+            await tx
+              .update(spend)
+              .set({
+                spentUsd: sql`${spend.spentUsd} + ${amount}::numeric`,
+                updatedAt: DATABASE_NOW,
+              })
+              .where(inArray(spend.limitKey, keys));
+          });
+          markKnownKeys(committedKeys);
+          return;
+        } catch (err) {
+          if (err === RETRY_MISSING_KEY && attempt === 0) continue;
+          throw err;
         }
-        await tx
-          .update(spend)
-          .set({ spentUsd: sql`${spend.spentUsd} + ${amount}::numeric`, updatedAt: DATABASE_NOW })
-          .where(inArray(spend.limitKey, keys));
-      });
+      }
     },
 
     async status(call = {}) {

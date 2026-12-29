@@ -147,7 +147,7 @@ export function createBatchedAuditWriter(
     timer = setInterval(() => {
       if (!timerFlushQueued) {
         timerFlushQueued = true;
-        void flushInternal(false, true);
+        void flushInternal(false, 'timer');
       }
     }, flushIntervalMs);
     timer.unref?.();
@@ -160,18 +160,33 @@ export function createBatchedAuditWriter(
     }
   }
 
-  async function drainQueue(rethrow: boolean, drainAll: boolean): Promise<void> {
+  type DrainMode = 'threshold' | 'timer' | 'all';
+
+  async function drainQueue(rethrow: boolean, mode: DrainMode): Promise<void> {
     thresholdFlushQueued = false;
-    if (drainAll) {
+    if (mode === 'timer' || mode === 'all') {
       timerFlushQueued = false;
     }
     let firstError: unknown;
     let hasError = false;
-    const minBatch = drainAll ? 1 : maxBatchSize;
-    while (queue.length - head >= minBatch) {
+    // Timer flushes bound sub-batch draining to the backlog present when the timer
+    // began draining so a steady trickle arriving mid-flush cannot degenerate into
+    // continuous 1-row INSERTs. Full batches still drain immediately, and explicit
+    // flush()/close() ('all') always drains until the queue is empty.
+    let timerRemaining = mode === 'timer' ? queue.length - head : 0;
+    while (
+      mode === 'all'
+        ? queue.length - head > 0
+        : mode === 'timer'
+          ? queue.length - head >= maxBatchSize || (timerRemaining > 0 && queue.length - head > 0)
+          : queue.length - head >= maxBatchSize
+    ) {
       const end = Math.min(head + maxBatchSize, queue.length);
       const batch = queue.slice(head, end);
       head = end;
+      if (mode === 'timer' && timerRemaining > 0) {
+        timerRemaining = Math.max(0, timerRemaining - batch.length);
+      }
       compactQueue();
       try {
         await db
@@ -196,13 +211,43 @@ export function createBatchedAuditWriter(
     }
   }
 
-  function flushInternal(rethrow: boolean, drainAll: boolean): Promise<void> {
+  function flushInternal(rethrow: boolean, mode: DrainMode): Promise<void> {
     const next = flushChain.then(
-      () => drainQueue(rethrow, drainAll),
-      () => drainQueue(rethrow, drainAll),
+      () => drainQueue(rethrow, mode),
+      () => drainQueue(rethrow, mode),
     );
     flushChain = next.catch(() => {});
     return next;
+  }
+
+  function enqueueRows(rows: AuditInsertRow[]): void {
+    if (rows.length === 0) return;
+    const pending = queue.length - head;
+    const total = pending + rows.length;
+    let accepted = rows;
+    if (total > maxQueueSize) {
+      const overflow = total - maxQueueSize;
+      if (overflow >= pending) {
+        queue.length = 0;
+        head = 0;
+        accepted = rows.slice(rows.length - maxQueueSize);
+      } else {
+        head += overflow;
+        compactQueue();
+      }
+      options.onError?.(new Error('Batched audit queue overflow'), overflow);
+    }
+    for (const row of accepted) {
+      queue.push(row);
+    }
+    if (queue.length - head >= maxBatchSize) {
+      if (!thresholdFlushQueued) {
+        thresholdFlushQueued = true;
+        void flushInternal(false, 'threshold');
+      }
+    } else {
+      ensureTimer();
+    }
   }
 
   return {
@@ -216,24 +261,7 @@ export function createBatchedAuditWriter(
         await db.insert(auditRecords).values(row).onConflictDoNothing({ target: auditRecords.id });
         return;
       }
-
-      const pending = queue.length - head;
-      if (pending >= maxQueueSize) {
-        const overflow = pending - maxQueueSize + 1;
-        head += overflow;
-        compactQueue();
-        options.onError?.(new Error('Batched audit queue overflow'), overflow);
-      }
-      queue.push(row);
-
-      if (queue.length - head >= maxBatchSize) {
-        if (!thresholdFlushQueued) {
-          thresholdFlushQueued = true;
-          void flushInternal(false, false);
-        }
-      } else {
-        ensureTimer();
-      }
+      enqueueRows([row]);
     },
 
     async writeMany(events: AuditEvent[]): Promise<void> {
@@ -248,28 +276,11 @@ export function createBatchedAuditWriter(
         }
         return;
       }
-
-      if (queue.length + rows.length > maxQueueSize) {
-        const overflow = queue.length + rows.length - maxQueueSize;
-        if (overflow >= queue.length) {
-          queue.length = 0;
-        } else {
-          queue.splice(0, overflow);
-        }
-        options.onError?.(new Error('Batched audit queue overflow'), overflow);
-      }
-      const accepted = rows.length > maxQueueSize ? rows.slice(rows.length - maxQueueSize) : rows;
-      queue.push(...accepted);
-
-      if (queue.length >= maxBatchSize) {
-        void flushInternal(false, false);
-      } else {
-        ensureTimer();
-      }
+      enqueueRows(rows);
     },
 
     async flush(): Promise<void> {
-      await flushInternal(true, true);
+      await flushInternal(true, 'all');
     },
 
     async close(): Promise<void> {
@@ -278,7 +289,7 @@ export function createBatchedAuditWriter(
         clearInterval(timer);
         timer = null;
       }
-      await flushInternal(true, true);
+      await flushInternal(true, 'all');
     },
   };
 }

@@ -629,6 +629,9 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
         }
       } catch (err) {
         if (!hasCloseError) throw err;
+        logger.error('Failed to flush audit writer during server shutdown', {
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
       if (hasCloseError) throw closeError;
       logger.info('Server stopped');

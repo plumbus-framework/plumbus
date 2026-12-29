@@ -379,7 +379,8 @@ describe('createPostgresSpendLimiter optimizations & bad-condition stress tests'
     expect(releaseResSql?.sql).toContain('RETURNING r.limit_keys, r.max_usd');
 
     const batchedSpendSql = mock.stats.executedSql.find((q) => /FROM\s*\(\s*VALUES/i.test(q.sql));
-    expect(batchedSpendSql?.sql).toContain('GREATEST(0::numeric, s.reserved_usd - v.delta)');
+    expect(batchedSpendSql?.sql).toContain('s.reserved_usd - v.delta');
+    expect(batchedSpendSql?.sql).not.toContain('GREATEST');
     expect(batchedSpendSql?.params).toEqual([
       keyGlobal,
       '15.0000000000',
@@ -444,17 +445,24 @@ describe('createPostgresSpendLimiter optimizations & bad-condition stress tests'
       ],
     });
 
+    // Cold call ensures unknown keys BEFORE locking in key order (preventing deadlocks)
     await limiter.reserve(sampleCall, '1.0000000000');
 
     expect(mock.stats.tzQueries).toBe(1);
-    expect(mock.stats.ensureRowCalls).toBe(0);
+    expect(mock.stats.ensureRowCalls).toBe(1);
     expect(mock.stats.lockRowsCalls).toBe(1);
     const tzQuery = mock.stats.executedSql.find((q) => /unnest\(/i.test(q.sql));
     expect(tzQuery?.params).toEqual(['UTC', 'America/New_York', 'Europe/London']);
     expect(mock.getSpend('["tenant","t1","day","2026-05-31"]')?.reserved).toBe('1.0000000000');
+
+    // Warm steady-state call skips ensureRows completely (1 lockRows, 0 ensureRows)
+    await limiter.reserve(sampleCall, '1.0000000000');
+    expect(mock.stats.ensureRowCalls).toBe(1);
+    expect(mock.stats.lockRowsCalls).toBe(2);
+    expect(mock.getSpend('["tenant","t1","day","2026-05-31"]')?.reserved).toBe('2.0000000000');
   });
 
-  it('triggers ensureRows only for missing keys and re-locks cleanly on brand-new day rollover', async () => {
+  it('ensures unknown keys before locking on brand-new day rollover and skips ensureRows on warm follow-ups', async () => {
     // Only the "total" row exists; the new day's "daily" row does not exist yet
     const mock = createStatefulSpendMockDb({
       spendRows: [
@@ -472,14 +480,16 @@ describe('createPostgresSpendLimiter optimizations & bad-condition stress tests'
 
     await limiter.reserve(sampleCall, '3.0000000000');
 
+    // Unknown keys are ensured BEFORE locking -> only 1 ensureRows + 1 lockRows!
     expect(mock.stats.ensureRowCalls).toBe(1);
-    expect(mock.stats.lockRowsCalls).toBe(2);
+    expect(mock.stats.lockRowsCalls).toBe(1);
     expect(mock.getSpend('["daily","","day","2026-06-02"]')?.reserved).toBe('3.0000000000');
     expect(mock.getSpend('["total","","total",""]')?.reserved).toBe('3.0000000000');
 
     // Second reserve on the same day skips ensureRows completely!
     await limiter.reserve(sampleCall, '2.0000000000');
     expect(mock.stats.ensureRowCalls).toBe(1);
+    expect(mock.stats.lockRowsCalls).toBe(2);
     expect(mock.getSpend('["daily","","day","2026-06-02"]')?.reserved).toBe('5.0000000000');
   });
 

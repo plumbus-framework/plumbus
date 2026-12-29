@@ -1,11 +1,11 @@
-import { generateDrizzleJson, generateMigration } from 'drizzle-kit/api';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { z } from 'zod';
 import {
   createDecisionHttpTransport,
   parseDecisionResponse,
   validateDecisionRequest,
 } from '@plumbus/ai-decision';
+import { generateDrizzleJson, generateMigration } from 'drizzle-kit/api';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
 import { definePrompt } from '../../../define/definePrompt.js';
 import { AIBudgetExceededError } from '../../../errors/index.js';
 import { startPostgres } from '../../../flows/__tests__/postgres-fixture.js';
@@ -119,6 +119,32 @@ describe('createPostgresSpendLimiter', () => {
       ),
     ).toBe(true);
     expect((await summary([total(1)]))[0]?.[2]).toBeCloseTo(0.98, 10);
+  });
+
+  it('never deadlocks under concurrent reserve() and record() across fresh tenant and shared limits', async () => {
+    const limits = [
+      total(100),
+      total('100', { name: 'tenant', scope: 'tenant', window: 'day' }),
+      total('100', { name: 'month', window: 'month', timezone: 'Asia/Jerusalem' }),
+    ];
+    // Pre-seed only the shared month limit so concurrent workers race on missing tenant/total rows
+    await limiterWith([limits[2] as AISpendLimit]).record(call, '0.01');
+
+    const workers = Array.from({ length: 6 }, (_, i) =>
+      limiterWith(i % 2 === 0 ? limits : [...limits].reverse()),
+    );
+    const results = await Promise.allSettled(
+      Array.from({ length: 36 }, (_, i) => {
+        const w = workers[i % workers.length] as ReturnType<typeof limiterWith>;
+        const ctx = { ...call, tenantId: `fresh-${i % 3}` };
+        return i % 2 === 0 ? w.reserve(ctx, '0.05') : w.record(ctx, '0.02');
+      }),
+    );
+
+    expect(results.filter((r) => r.status === 'rejected')).toEqual([]);
+    const finalStatus = await summary([limits[0] as AISpendLimit]);
+    expect(finalStatus[0]?.[1]).toBeCloseTo(0.36, 10);
+    expect(finalStatus[0]?.[2]).toBeCloseTo(0.9, 10);
   });
 
   it('changes no limit when one refuses', async () => {
