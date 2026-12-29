@@ -249,6 +249,8 @@ export interface WorkerPoolConfig {
   flowHeartbeatIntervalMs?: number;
   /** Max executions to claim per poll cycle. Default: 50. */
   flowClaimBatchSize?: number;
+  /** Max claimed flow executions processed concurrently per poll cycle. Default: 16. */
+  flowConcurrency?: number;
   /** Max time in ms to wait for an in-flight flow poll cycle during `stop()`. Default: queue.shutdownTimeoutMs or 10_000. */
   flowStopTimeoutMs?: number;
 }
@@ -290,6 +292,13 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
   const flowPollIntervalMs = poolConfig.queuesDurable
     ? Math.max(flowPollIntervalMsConfig, 30_000)
     : flowPollIntervalMsConfig;
+  const rawFlowConcurrency =
+    poolConfig.flowConcurrency ??
+    poolConfig.config.workers?.flowConcurrency ??
+    DEFAULT_FLOW_CONCURRENCY;
+  const flowConcurrency = Number.isFinite(rawFlowConcurrency)
+    ? Math.max(1, Math.floor(rawFlowConcurrency))
+    : DEFAULT_FLOW_CONCURRENCY;
 
   const logger = poolConfig.logger ?? createWorkerLogger();
   const metrics = poolConfig.metrics;
@@ -461,12 +470,13 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
 
         const baseCtx = buildFlowRunnerContext(systemAuth);
 
-        for (const row of claimed) {
+        async function drainClaimedRow(row: (typeof claimed)[number]): Promise<void> {
           if (stopping) {
             // Claimed in this batch but never started: hand it back for another worker.
             await flowEngine.releaseUnstartedClaim(row.id, row.leaseToken ?? undefined);
-            continue;
+            return;
           }
+          let lastStatus: string = FlowStatus.Running;
           try {
             // Drain consecutive in-flow steps in a single tick.
             //
@@ -496,6 +506,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
             while (stepsRun < maxStepsPerCycle && !stopping) {
               const result = await flowEngine.runNext(row.id, baseCtx, row.leaseToken ?? undefined);
               stepsRun += 1;
+              lastStatus = result.status;
               if (result.status !== FlowStatus.Running) {
                 break;
               }
@@ -507,6 +518,10 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
                 stepsRun,
                 maxStepsPerCycle,
               });
+            } else if (stopping && lastStatus === FlowStatus.Running) {
+              // Graceful shutdown interrupted the drain between steps: hand back the
+              // unstarted next step's lease so another worker can resume immediately.
+              await flowEngine.releaseUnstartedClaim(row.id, row.leaseToken ?? undefined);
             }
           } catch (err) {
             logger.error('Flow execution run failed', {
@@ -532,6 +547,19 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
             flowEngine.releaseClaim(row.id, row.leaseToken ?? undefined);
           }
         }
+
+        // Execute claimed flows with bounded concurrency so DB/AI/HTTP I/O overlaps
+        // across independent executions instead of serializing the entire claimed batch.
+        const workerCount = Math.min(flowConcurrency, claimed.length);
+        let nextIndex = 0;
+        const workers = Array.from({ length: workerCount }, async () => {
+          while (nextIndex < claimed.length) {
+            const row = claimed[nextIndex++];
+            if (!row) break;
+            await drainClaimedRow(row);
+          }
+        });
+        await Promise.all(workers);
       } catch (err) {
         logger.error('Flow claim cycle failed', describeError(err));
       }
@@ -939,6 +967,9 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
     },
   };
 }
+
+/** Default concurrent flow executions per poll cycle. */
+const DEFAULT_FLOW_CONCURRENCY = 16;
 
 /** Longest wait, after abandoning flow steps at shutdown, for them to unwind. */
 const ABANDON_GRACE_MS = 1_000;

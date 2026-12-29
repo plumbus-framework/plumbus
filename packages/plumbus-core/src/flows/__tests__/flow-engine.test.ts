@@ -1396,3 +1396,301 @@ describe('FlowEngine — worker shutdown (abandonActiveSteps)', () => {
     engine.resumeClaims();
   });
 });
+
+describe('FlowEngine — step drain caching, JSONB append, and step indexing', () => {
+  it('drains multi-step flow without redundant per-step SELECT * or empty UPDATE {}', async () => {
+    const registry = new FlowRegistry();
+    registry.register(makeTestFlow());
+    const db = mockDb();
+    const stepOutputs = [{ a: 1 }, { b: 2 }, { c: 3 }];
+    let i = 0;
+    const engine = createFlowEngine({
+      db,
+      registry,
+      stepDeps: {
+        executeCapability: vi.fn(async () => ({ success: true, data: stepOutputs[i++] })),
+        evaluateCondition: vi.fn(() => true),
+      },
+    });
+
+    const exec = await engine.start('order-processing', { orderId: 'ord-1' }, makeAuth());
+    const [claimed] = await engine.claimNext(1);
+    const token = claimed?.leaseToken ?? undefined;
+    db.select.mockClear();
+    db._updates.length = 0;
+
+    let res = await engine.runNext(exec.id, makeCtx(), token);
+    expect(res.status).toBe(FlowStatus.Running);
+    res = await engine.runNext(exec.id, makeCtx(), token);
+    expect(res.status).toBe(FlowStatus.Running);
+    res = await engine.runNext(exec.id, makeCtx(), token);
+    expect(res.status).toBe(FlowStatus.Completed);
+
+    // Zero per-step SELECT * and zero empty no-op updates (only 3 real step commits).
+    expect(db.select).not.toHaveBeenCalled();
+    expect(db._updates).toHaveLength(3);
+    for (const upd of db._updates) {
+      const nonTimestampKeys = Object.keys(upd).filter((k) => k !== 'updatedAt');
+      expect(nonTimestampKeys.length).toBeGreaterThan(0);
+    }
+
+    const finalRow = db._rows.get(exec.id);
+    expect(finalRow.state).toEqual({ a: 1, b: 2, c: 3 });
+    expect(finalRow.stepHistory).toHaveLength(3);
+    expect(finalRow.stepHistory.map((h: any) => h.step)).toEqual(['validate', 'process', 'notify']);
+  });
+
+  it('uses O(1) SQL JSONB concat for stepHistory and O(delta) merge for state on Drizzle PgDatabase', async () => {
+    const { is, SQL } = await import('drizzle-orm');
+    const dialect = new PgDialect();
+
+    const registry = new FlowRegistry();
+    registry.register(makeTestFlow());
+    const db = mockDb();
+    // Simulate a Drizzle PostgreSQL instance (carries dialect + session).
+    db.dialect = dialect;
+    db.session = {};
+
+    const observedHistoryParams: string[] = [];
+    const observedStateSql: string[] = [];
+    const origUpdate = db.update;
+    db.update = vi.fn().mockImplementation((...args: unknown[]) => {
+      const chain = origUpdate(...args);
+      return {
+        set: (values: Record<string, unknown>) => {
+          if (is(values.stepHistory, SQL)) {
+            const rendered = dialect.sqlToQuery(values.stepHistory);
+            expect(rendered.sql).toContain('COALESCE("flow_executions"."step_history"');
+            expect(rendered.sql).toContain('|| $1::jsonb');
+            observedHistoryParams.push(String(rendered.params[0]));
+          }
+          if (is(values.state, SQL)) {
+            const rendered = dialect.sqlToQuery(values.state);
+            expect(rendered.sql).toContain('jsonb_typeof("flow_executions"."state")');
+            expect(rendered.params).toHaveLength(1);
+            observedStateSql.push(String(rendered.params[0]));
+          }
+          return chain.set(values);
+        },
+      };
+    });
+
+    let idx = 0;
+    const engine = createFlowEngine({
+      db,
+      registry,
+      stepDeps: {
+        executeCapability: vi.fn(async (name: string) => ({
+          success: true,
+          data: { [`k_${idx++}`]: name },
+        })),
+        evaluateCondition: vi.fn(() => true),
+      },
+    });
+
+    const exec = await engine.start('order-processing', { orderId: 'pg-1' }, makeAuth());
+    const [claimed] = await engine.claimNext(1);
+    const token = claimed?.leaseToken ?? undefined;
+
+    for (let s = 0; s < 3; s++) {
+      await engine.runNext(exec.id, makeCtx(), token);
+    }
+
+    // Each step appended ONLY its single new history entry (1 entry per step, not 1+2+3).
+    expect(observedHistoryParams).toHaveLength(3);
+    for (const raw of observedHistoryParams) {
+      const parsed = JSON.parse(raw);
+      expect(Array.isArray(parsed)).toBe(true);
+      expect(parsed).toHaveLength(1);
+    }
+    expect(observedHistoryParams.map((p) => JSON.parse(p)[0].step)).toEqual([
+      'validate',
+      'process',
+      'notify',
+    ]);
+    // Step 1 had initial state=null -> writes plain object; steps 2 & 3 use SQL JSONB delta merge.
+    expect(observedStateSql).toEqual([
+      JSON.stringify({ k_1: 'process' }),
+      JSON.stringify({ k_2: 'notify' }),
+    ]);
+  });
+
+  it('normalizes PostgreSQL snake_case RETURNING rows from claimNext into cached rows', async () => {
+    const registry = new FlowRegistry();
+    registry.register(makeTestFlow());
+    const db = mockDb();
+    const auth = makeAuth();
+    const execId = '00000000-0000-4000-8000-000000000099';
+    const token = '00000000-0000-4000-8000-0000000000aa';
+
+    db._rows.set(execId, { id: execId, status: FlowStatus.Running });
+    db._state.executeResult = [
+      {
+        id: execId,
+        flowName: 'order-processing',
+        flow_name: 'order-processing',
+        domain: 'orders',
+        status: FlowStatus.Running,
+        input: { orderId: 'snake-1' },
+        state: { seed: true },
+        currentStep: 'validate',
+        current_step: 'validate',
+        step_history: [],
+        retry_count: 0,
+        last_error: null,
+        waiting_for_event: null,
+        wake_at: null,
+        actor: auth.userId,
+        tenant_id: auth.tenantId,
+        auth_snapshot_json: auth,
+        correlation_id: 'corr-snake',
+        trigger_event_id: null,
+        schedule_tick_id: null,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+        completed_at: null,
+        leaseOwner: 'worker-snake',
+        lease_owner: 'worker-snake',
+        leaseToken: token,
+        lease_token: token,
+        wait_kind: null,
+        lease_expires_at: new Date(Date.now() + 60_000).toISOString(),
+      },
+    ];
+
+    let capturedAuth: unknown;
+    let capturedState: unknown;
+    const engine = createFlowEngine({
+      db,
+      registry,
+      workerId: 'worker-snake',
+      stepDeps: {
+        executeCapability: vi.fn(async (_name: string, stepCtx: any) => {
+          capturedAuth = stepCtx.auth;
+          capturedState = stepCtx.state;
+          return { success: true, data: { done: 1 } };
+        }),
+        evaluateCondition: vi.fn(() => true),
+      },
+    });
+
+    const claimed = await engine.claimNext(1);
+    expect(claimed).toHaveLength(1);
+    db.select.mockClear();
+
+    const res = await engine.runNext(execId, makeCtx(), token);
+    expect(res.status).toBe(FlowStatus.Running);
+    expect(db.select).not.toHaveBeenCalled();
+    expect(capturedAuth).toEqual(auth);
+    expect(capturedState).toEqual({ seed: true });
+  });
+
+  it('invalidates cached row on cancel() between steps so the next step never runs', async () => {
+    const registry = new FlowRegistry();
+    registry.register(makeTestFlow());
+    const db = mockDb();
+    const ranSteps: string[] = [];
+    const engine = createFlowEngine({
+      db,
+      registry,
+      stepDeps: {
+        executeCapability: vi.fn(async (name: string) => {
+          ranSteps.push(name);
+          return { success: true, data: {} };
+        }),
+        evaluateCondition: vi.fn(() => true),
+      },
+    });
+
+    const exec = await engine.start('order-processing', { orderId: 'cancel-mid' }, makeAuth());
+    const [claimed] = await engine.claimNext(1);
+    const token = claimed?.leaseToken ?? undefined;
+
+    const first = await engine.runNext(exec.id, makeCtx(), token);
+    expect(first.status).toBe(FlowStatus.Running);
+    expect(ranSteps).toEqual(['validate']);
+
+    // Cancel externally before step 2 runs.
+    await engine.cancel(exec.id);
+
+    const second = await engine.runNext(exec.id, makeCtx(), token);
+    expect(second.status).toBe(FlowStatus.Cancelled);
+    expect(ranSteps).toEqual(['validate']);
+  });
+
+  it('skips parallel branch steps cleanly with pre-indexed FlowStepIndex', async () => {
+    const registry = new FlowRegistry();
+    registry.register(
+      defineFlow({
+        name: 'parallel-flow',
+        domain: 'orders',
+        input: z.object({}),
+        steps: [
+          { name: 'fanout', type: FlowStepType.Parallel, branches: ['branchA', 'branchB'] },
+          { name: 'branchA', type: FlowStepType.Capability },
+          { name: 'branchB', type: FlowStepType.Capability },
+          { name: 'after', type: FlowStepType.Capability },
+        ],
+      }),
+    );
+
+    const db = mockDb();
+    const executed: string[] = [];
+    const engine = createFlowEngine({
+      db,
+      registry,
+      stepDeps: {
+        executeCapability: vi.fn(async (name: string) => {
+          executed.push(name);
+          return { success: true, data: { [name]: true } };
+        }),
+        evaluateCondition: vi.fn(() => true),
+      },
+    });
+
+    const exec = await engine.start('parallel-flow', {}, makeAuth());
+    const [claimed] = await engine.claimNext(1);
+    const token = claimed?.leaseToken ?? undefined;
+
+    const r1 = await engine.runNext(exec.id, makeCtx(), token);
+    expect(r1.status).toBe(FlowStatus.Running);
+    const r2 = await engine.runNext(exec.id, makeCtx(), token);
+    expect(r2.status).toBe(FlowStatus.Completed);
+
+    expect(executed.sort()).toEqual(['after', 'branchA', 'branchB']);
+    const finalRow = db._rows.get(exec.id);
+    expect(finalRow.state).toEqual({ branchA: true, branchB: true, after: true });
+    expect(finalRow.stepHistory).toHaveLength(4);
+  });
+
+  it('evicts cached row when commit fails with a dropped DB connection', async () => {
+    const registry = new FlowRegistry();
+    registry.register(makeTestFlow());
+    const db = mockDb();
+    const engine = createFlowEngine({
+      db,
+      registry,
+      stepDeps: makeStepDeps(),
+    });
+
+    const exec = await engine.start('order-processing', { orderId: 'drop-1' }, makeAuth());
+    const [claimed] = await engine.claimNext(1);
+    const token = claimed?.leaseToken ?? undefined;
+
+    const origUpdate = db.update;
+    db.update = vi.fn().mockReturnValueOnce({
+      set: vi.fn().mockReturnValue({
+        where: vi.fn().mockRejectedValue(new Error('ECONNRESET')),
+      }),
+    });
+
+    await expect(engine.runNext(exec.id, makeCtx(), token)).rejects.toThrow('ECONNRESET');
+
+    // Restore DB: next runNext must re-read from DB (not use stale cache) and succeed.
+    db.update = origUpdate;
+    db.select.mockClear();
+    const next = await engine.runNext(exec.id, makeCtx(), token);
+    expect(next.status).toBe(FlowStatus.Running);
+    expect(db.select).toHaveBeenCalledTimes(1);
+  });
+});

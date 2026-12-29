@@ -826,6 +826,7 @@ describe('Worker Bootstrap', () => {
           enableFlowRunner: true,
           flowPollIntervalMs: 10,
           flowStopTimeoutMs: 2_000,
+          flowConcurrency: 1,
         }),
       );
       await pool.start();
@@ -839,6 +840,203 @@ describe('Worker Bootstrap', () => {
       expect(mockFlowEngine.releaseUnstartedClaim).toHaveBeenCalledWith('queued-2', 'tok-2');
       expect(mockFlowEngine.runNext).toHaveBeenCalledTimes(1);
       expect(mockFlowEngine.abandonActiveSteps).not.toHaveBeenCalled();
+    });
+
+    it('executes claimed flows with bounded concurrency and honors flowConcurrency limit', async () => {
+      let claimed = false;
+      mockFlowEngine.claimNext.mockImplementation(async () => {
+        if (claimed) return [];
+        claimed = true;
+        return Array.from({ length: 6 }, (_, i) => ({
+          id: `flow-${i}`,
+          leaseToken: `tok-${i}`,
+        }));
+      });
+
+      let inFlight = 0;
+      let peakConcurrency = 0;
+      const completed: string[] = [];
+      let allDoneResolve!: () => void;
+      const allDone = new Promise<void>((resolve) => {
+        allDoneResolve = resolve;
+      });
+
+      mockFlowEngine.runNext.mockImplementation(async (id: string) => {
+        inFlight += 1;
+        peakConcurrency = Math.max(peakConcurrency, inFlight);
+        await new Promise((r) => setTimeout(r, 20));
+        inFlight -= 1;
+        completed.push(id);
+        if (completed.length === 6) allDoneResolve();
+        return { status: 'completed' };
+      });
+
+      const pool = createWorkerPool(
+        makePoolConfig({
+          db: flowDb() as any,
+          enableFlowRunner: true,
+          flowPollIntervalMs: 60_000,
+          flowConcurrency: 3,
+        }),
+      );
+      await pool.start();
+      await allDone;
+      await pool.stop();
+
+      expect(completed).toHaveLength(6);
+      expect(peakConcurrency).toBe(3);
+      expect(mockFlowEngine.releaseClaim).toHaveBeenCalledTimes(6);
+    });
+
+    it('reads flowConcurrency from config.workers when not set directly on poolConfig', async () => {
+      let claimed = false;
+      mockFlowEngine.claimNext.mockImplementation(async () => {
+        if (claimed) return [];
+        claimed = true;
+        return Array.from({ length: 4 }, (_, i) => ({
+          id: `cfg-flow-${i}`,
+          leaseToken: `tok-${i}`,
+        }));
+      });
+
+      let inFlight = 0;
+      let peakConcurrency = 0;
+      let completed = 0;
+      let allDoneResolve!: () => void;
+      const allDone = new Promise<void>((resolve) => {
+        allDoneResolve = resolve;
+      });
+
+      mockFlowEngine.runNext.mockImplementation(async () => {
+        inFlight += 1;
+        peakConcurrency = Math.max(peakConcurrency, inFlight);
+        await new Promise((r) => setTimeout(r, 20));
+        inFlight -= 1;
+        completed += 1;
+        if (completed === 4) allDoneResolve();
+        return { status: 'completed' };
+      });
+
+      const config = makeConfig();
+      config.workers = { flowConcurrency: 2 };
+      const pool = createWorkerPool(
+        makePoolConfig({
+          config,
+          db: flowDb() as any,
+          enableFlowRunner: true,
+          flowPollIntervalMs: 60_000,
+        }),
+      );
+      await pool.start();
+      await allDone;
+      await pool.stop();
+
+      expect(completed).toBe(4);
+      expect(peakConcurrency).toBe(2);
+    });
+
+    it('hands back queued flows past flowConcurrency on graceful stop while active ones finish', async () => {
+      let activeStartedCount = 0;
+      let twoStartedResolve!: () => void;
+      const twoStarted = new Promise<void>((resolve) => {
+        twoStartedResolve = resolve;
+      });
+      const finishers: Array<() => void> = [];
+      let claimed = false;
+      mockFlowEngine.claimNext.mockImplementation(async () => {
+        if (claimed) return [];
+        claimed = true;
+        return [
+          { id: 'active-1', leaseToken: 'tok-1' },
+          { id: 'active-2', leaseToken: 'tok-2' },
+          { id: 'queued-3', leaseToken: 'tok-3' },
+          { id: 'queued-4', leaseToken: 'tok-4' },
+        ];
+      });
+      mockFlowEngine.runNext.mockImplementation(async () => {
+        activeStartedCount += 1;
+        if (activeStartedCount === 2) twoStartedResolve();
+        await new Promise<void>((resolve) => {
+          finishers.push(resolve);
+        });
+        return { status: 'completed' };
+      });
+
+      const pool = createWorkerPool(
+        makePoolConfig({
+          db: flowDb() as any,
+          enableFlowRunner: true,
+          flowPollIntervalMs: 60_000,
+          flowStopTimeoutMs: 2_000,
+          flowConcurrency: 2,
+        }),
+      );
+      await pool.start();
+      await twoStarted;
+      const stopping = pool.stop();
+      await vi.waitFor(() => expect(mockFlowEngine.pauseClaims).toHaveBeenCalled());
+      for (const finish of finishers) finish();
+      await stopping;
+
+      expect(mockFlowEngine.runNext).toHaveBeenCalledTimes(2);
+      expect(mockFlowEngine.releaseUnstartedClaim).toHaveBeenCalledWith('queued-3', 'tok-3');
+      expect(mockFlowEngine.releaseUnstartedClaim).toHaveBeenCalledWith('queued-4', 'tok-4');
+      expect(mockFlowEngine.abandonActiveSteps).not.toHaveBeenCalled();
+    });
+
+    it('isolates errors in concurrent flows without failing siblings or leaking claims', async () => {
+      let claimed = false;
+      mockFlowEngine.claimNext.mockImplementation(async () => {
+        if (claimed) return [];
+        claimed = true;
+        return [
+          { id: 'ok-1', leaseToken: 'tok-1' },
+          { id: 'boom-2', leaseToken: 'tok-2' },
+          { id: 'ok-3', leaseToken: 'tok-3' },
+        ];
+      });
+      const completed: string[] = [];
+      let doneCount = 0;
+      let allSettledResolve!: () => void;
+      const allSettled = new Promise<void>((resolve) => {
+        allSettledResolve = resolve;
+      });
+      mockFlowEngine.runNext.mockImplementation(async (id: string) => {
+        await new Promise((r) => setTimeout(r, 10));
+        if (id === 'boom-2') {
+          doneCount += 1;
+          if (doneCount === 3) allSettledResolve();
+          throw new Error('DB connection dropped');
+        }
+        completed.push(id);
+        doneCount += 1;
+        if (doneCount === 3) allSettledResolve();
+        return { status: 'completed' };
+      });
+
+      const logger = makeLogger();
+      const pool = createWorkerPool(
+        makePoolConfig({
+          db: flowDb() as any,
+          logger,
+          enableFlowRunner: true,
+          flowPollIntervalMs: 60_000,
+          flowConcurrency: 3,
+        }),
+      );
+      await pool.start();
+      await allSettled;
+      await pool.stop();
+
+      expect(completed.sort()).toEqual(['ok-1', 'ok-3']);
+      expect(mockFlowEngine.markFailedFromRunner).toHaveBeenCalledWith(
+        'boom-2',
+        expect.any(Error),
+        'tok-2',
+      );
+      expect(mockFlowEngine.releaseClaim).toHaveBeenCalledWith('ok-1', 'tok-1');
+      expect(mockFlowEngine.releaseClaim).toHaveBeenCalledWith('boom-2', 'tok-2');
+      expect(mockFlowEngine.releaseClaim).toHaveBeenCalledWith('ok-3', 'tok-3');
     });
 
     it('does not hang when closing the queue never settles', async () => {

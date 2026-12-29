@@ -185,6 +185,10 @@ export interface PlumbusConfig {
      * size with `preserveBacklog`. Env: `PLUMBUS_SCHEDULE_MAX_CATCH_UP`.
      */
     scheduleMaxCatchUp?: number;
+    /**
+     * Max claimed flow executions processed concurrently per poll cycle (default: 16).
+     */
+    flowConcurrency?: number;
   };
   mcp?: McpConfig;
   /** Single-provider AI config (legacy) */
