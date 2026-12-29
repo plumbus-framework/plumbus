@@ -358,6 +358,21 @@ describe('zodToProviderJsonSchema', () => {
       (aliasedSecond.schema.properties as Record<string, Record<string, unknown>>).v?.const,
     ).toBe('v2');
 
+    // Also handles z.late.object(config.shape) where the getter function is literally named `shape`.
+    let configShape: { v: z.ZodLiteral<'v1'> | z.ZodLiteral<'v2'> } = { v: z.literal('v1') };
+    const config = { shape: () => configShape };
+    const configLateSchema = z.late.object(config.shape);
+    const configFirst = zodToProviderJsonSchema(configLateSchema);
+    configShape = { v: z.literal('v2') };
+    const configSecond = zodToProviderJsonSchema(configLateSchema);
+    expect(configSecond).not.toBe(configFirst);
+    expect(
+      (configFirst.schema.properties as Record<string, Record<string, unknown>>).v?.const,
+    ).toBe('v1');
+    expect(
+      (configSecond.schema.properties as Record<string, Record<string, unknown>>).v?.const,
+    ).toBe('v2');
+
     // Ordinary static z.object() (including derived static variants) still hits the cache.
     const staticSchema = z.object({ v: z.literal('v1'), note: z.string() });
     const staticFirst = zodToProviderJsonSchema(staticSchema);
@@ -367,5 +382,84 @@ describe('zodToProviderJsonSchema', () => {
 
     const partialStatic = staticSchema.partial();
     expect(zodToProviderJsonSchema(partialStatic)).toBe(zodToProviderJsonSchema(partialStatic));
+  });
+
+  it('caches z.object() and derived .extend() / .merge() schemas while invalidating mutated shapes', () => {
+    const base = z.object({ a: z.string() });
+    const baseFirst = zodToProviderJsonSchema(base);
+    const baseSecond = zodToProviderJsonSchema(base);
+    expect(baseSecond).toBe(baseFirst);
+    expect(Object.isFrozen(baseFirst)).toBe(true);
+
+    const extended = base.extend({ b: z.number() });
+    const extendedFirst = zodToProviderJsonSchema(extended);
+    const extendedSecond = zodToProviderJsonSchema(extended);
+    expect(extendedSecond).toBe(extendedFirst);
+    expect(Object.isFrozen(extendedFirst)).toBe(true);
+    expect(extendedFirst.schema.required).toEqual(['a', 'b']);
+
+    const merged = base.merge(z.object({ c: z.boolean() }));
+    const mergedFirst = zodToProviderJsonSchema(merged);
+    const mergedSecond = zodToProviderJsonSchema(merged);
+    expect(mergedSecond).toBe(mergedFirst);
+    expect(Object.isFrozen(mergedFirst)).toBe(true);
+    expect(mergedFirst.schema.required).toEqual(['a', 'c']);
+
+    // Mutating a plain shape object in place invalidates the cached entry cleanly.
+    const mutableShape: { v: z.ZodLiteral<'v1'> | z.ZodLiteral<'v2'> } = { v: z.literal('v1') };
+    const mutableSchema = z.object(mutableShape);
+    const beforeMutation = zodToProviderJsonSchema(mutableSchema);
+    mutableShape.v = z.literal('v2');
+    const afterMutation = zodToProviderJsonSchema(mutableSchema);
+    expect(afterMutation).not.toBe(beforeMutation);
+    expect(
+      (beforeMutation.schema.properties as Record<string, Record<string, unknown>>).v?.const,
+    ).toBe('v1');
+    expect(
+      (afterMutation.schema.properties as Record<string, Record<string, unknown>>).v?.const,
+    ).toBe('v2');
+  });
+
+  it('bypasses caching for accessor-backed ZodObject shapes (getters)', () => {
+    let current: 'v1' | 'v2' = 'v1';
+    const getterSchema = z.object({
+      get v() {
+        return z.literal(current);
+      },
+    });
+
+    const first = zodToProviderJsonSchema(getterSchema);
+    current = 'v2';
+    const second = zodToProviderJsonSchema(getterSchema);
+
+    expect(second).not.toBe(first);
+    expect(Object.isFrozen(first)).toBe(false);
+    expect(Object.isFrozen(second)).toBe(false);
+    expect((first.schema.properties as Record<string, Record<string, unknown>>).v?.const).toBe(
+      'v1',
+    );
+    expect((second.schema.properties as Record<string, Record<string, unknown>>).v?.const).toBe(
+      'v2',
+    );
+
+    // Also handles inherited getter properties via a custom shape prototype.
+    let inheritedCurrent: 'v1' | 'v2' = 'v1';
+    const protoShape = Object.create({
+      get v() {
+        return z.literal(inheritedCurrent);
+      },
+    }) as Record<string, z.ZodTypeAny>;
+    const protoSchema = z.object(protoShape);
+    const protoFirst = zodToProviderJsonSchema(protoSchema);
+    inheritedCurrent = 'v2';
+    const protoSecond = zodToProviderJsonSchema(protoSchema);
+    expect(protoSecond).not.toBe(protoFirst);
+    expect(Object.isFrozen(protoFirst)).toBe(false);
+    expect((protoFirst.schema.properties as Record<string, Record<string, unknown>>).v?.const).toBe(
+      'v1',
+    );
+    expect(
+      (protoSecond.schema.properties as Record<string, Record<string, unknown>>).v?.const,
+    ).toBe('v2');
   });
 });

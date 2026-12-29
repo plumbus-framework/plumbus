@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import type { z } from 'zod';
 import { zodToJsonSchema } from 'zod-to-json-schema';
 
 const allowedStringFormats = new Set([
@@ -254,92 +254,156 @@ function normalizeSchemaNode(value: unknown, path: string, state: NormalizationS
   return schema;
 }
 
-const defaultSchemaCache = new WeakMap<z.ZodTypeAny, ProviderJsonSchemaResult>();
-const keepConstraintsSchemaCache = new WeakMap<z.ZodTypeAny, ProviderJsonSchemaResult>();
-
-const STATIC_OBJECT_SHAPE_SOURCES = new Set<string>([
-  Function.prototype.toString.call(z.object({})._def.shape),
-  Function.prototype.toString.call(z.object({}).partial()._def.shape),
-]);
-
-function isStaticZodObjectShapeGetter(shapeGetter: unknown): boolean {
-  if (typeof shapeGetter !== 'function') return true;
-  if (shapeGetter.name !== 'shape') return false;
-  return STATIC_OBJECT_SHAPE_SOURCES.has(Function.prototype.toString.call(shapeGetter));
+interface ObjectShapeGuard {
+  shapeFn: () => unknown;
+  expectedFields: ReadonlyArray<readonly [string, unknown]>;
 }
 
-function hasDynamicSchemaDefinition(schema: unknown, seen = new Set<unknown>()): boolean {
-  if (typeof schema !== 'object' || schema === null) return false;
-  if (seen.has(schema)) return false;
+interface CachedProviderSchemaEntry {
+  result: ProviderJsonSchemaResult;
+  objectGuards: readonly ObjectShapeGuard[];
+}
+
+const defaultSchemaCache = new WeakMap<z.ZodTypeAny, CachedProviderSchemaEntry>();
+const keepConstraintsSchemaCache = new WeakMap<z.ZodTypeAny, CachedProviderSchemaEntry>();
+
+function isPlainShapeObject(value: unknown): value is Record<string, unknown> {
+  if (!isRecord(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function isObjectGuardValid(guard: ObjectShapeGuard): boolean {
+  const liveShape = guard.shapeFn();
+  if (!isPlainShapeObject(liveShape)) return false;
+
+  const liveKeys = Object.keys(liveShape);
+  if (liveKeys.length !== guard.expectedFields.length) return false;
+
+  for (let i = 0; i < guard.expectedFields.length; i += 1) {
+    const field = guard.expectedFields[i];
+    if (!field) return false;
+    const [key, expectedValue] = field;
+    if (liveKeys[i] !== key) return false;
+    const desc = Object.getOwnPropertyDescriptor(liveShape, key);
+    if (
+      !desc ||
+      !desc.enumerable ||
+      desc.get !== undefined ||
+      desc.set !== undefined ||
+      desc.value !== expectedValue
+    ) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+function areObjectGuardsValid(objectGuards: readonly ObjectShapeGuard[]): boolean {
+  for (let i = 0; i < objectGuards.length; i += 1) {
+    const guard = objectGuards[i];
+    if (!guard || !isObjectGuardValid(guard)) return false;
+  }
+  return true;
+}
+
+function inspectSchemaForCache(
+  schema: unknown,
+  objectGuards: ObjectShapeGuard[],
+  seen = new Set<unknown>(),
+): boolean {
+  if (typeof schema !== 'object' || schema === null) return true;
+  if (seen.has(schema)) return true;
   seen.add(schema);
 
   const def = (schema as { _def?: unknown })._def;
-  if (!isRecord(def)) return false;
+  if (!isRecord(def)) return true;
 
   const typeName = def.typeName;
   if (typeName === 'ZodDefault' || typeName === 'ZodLazy' || typeName === 'ZodEffects') {
-    return true;
+    return false;
   }
 
   switch (typeName) {
     case 'ZodObject': {
-      if (!isStaticZodObjectShapeGetter(def.shape)) {
-        return true;
-      }
-      const shape = typeof def.shape === 'function' ? (def.shape as () => unknown)() : def.shape;
-      if (isRecord(shape)) {
-        for (const field of Object.values(shape)) {
-          if (hasDynamicSchemaDefinition(field, seen)) return true;
+      const shapeFn: () => unknown =
+        typeof def.shape === 'function' ? (def.shape as () => unknown) : () => def.shape;
+      const shape = shapeFn();
+      if (!isPlainShapeObject(shape)) return false;
+
+      const keys = Object.keys(shape);
+      const expectedFields: Array<readonly [string, unknown]> = [];
+      for (let i = 0; i < keys.length; i += 1) {
+        const key = keys[i];
+        if (key === undefined) return false;
+        const desc = Object.getOwnPropertyDescriptor(shape, key);
+        if (!desc || !desc.enumerable || desc.get !== undefined || desc.set !== undefined) {
+          return false;
         }
+        expectedFields.push([key, desc.value]);
       }
-      return hasDynamicSchemaDefinition(def.catchall, seen);
+
+      objectGuards.push({ shapeFn, expectedFields });
+
+      for (let i = 0; i < expectedFields.length; i += 1) {
+        const field = expectedFields[i];
+        if (!field) return false;
+        if (!inspectSchemaForCache(field[1], objectGuards, seen)) return false;
+      }
+      return inspectSchemaForCache(def.catchall, objectGuards, seen);
     }
     case 'ZodArray':
     case 'ZodBranded':
     case 'ZodPromise':
-      return hasDynamicSchemaDefinition(def.type, seen);
+      return inspectSchemaForCache(def.type, objectGuards, seen);
     case 'ZodOptional':
     case 'ZodNullable':
     case 'ZodReadonly':
     case 'ZodCatch':
-      return hasDynamicSchemaDefinition(def.innerType, seen);
+      return inspectSchemaForCache(def.innerType, objectGuards, seen);
     case 'ZodTuple': {
       if (Array.isArray(def.items)) {
         for (const item of def.items) {
-          if (hasDynamicSchemaDefinition(item, seen)) return true;
+          if (!inspectSchemaForCache(item, objectGuards, seen)) return false;
         }
       }
-      return hasDynamicSchemaDefinition(def.rest, seen);
+      return inspectSchemaForCache(def.rest, objectGuards, seen);
     }
     case 'ZodUnion':
     case 'ZodDiscriminatedUnion': {
       if (Array.isArray(def.options)) {
         for (const option of def.options) {
-          if (hasDynamicSchemaDefinition(option, seen)) return true;
+          if (!inspectSchemaForCache(option, objectGuards, seen)) return false;
         }
       }
-      return false;
+      return true;
     }
     case 'ZodIntersection':
       return (
-        hasDynamicSchemaDefinition(def.left, seen) || hasDynamicSchemaDefinition(def.right, seen)
+        inspectSchemaForCache(def.left, objectGuards, seen) &&
+        inspectSchemaForCache(def.right, objectGuards, seen)
       );
     case 'ZodRecord':
     case 'ZodMap':
       return (
-        hasDynamicSchemaDefinition(def.keyType, seen) ||
-        hasDynamicSchemaDefinition(def.valueType, seen)
+        inspectSchemaForCache(def.keyType, objectGuards, seen) &&
+        inspectSchemaForCache(def.valueType, objectGuards, seen)
       );
     case 'ZodSet':
-      return hasDynamicSchemaDefinition(def.valueType, seen);
+      return inspectSchemaForCache(def.valueType, objectGuards, seen);
     case 'ZodPipeline':
-      return hasDynamicSchemaDefinition(def.in, seen) || hasDynamicSchemaDefinition(def.out, seen);
+      return (
+        inspectSchemaForCache(def.in, objectGuards, seen) &&
+        inspectSchemaForCache(def.out, objectGuards, seen)
+      );
     case 'ZodFunction':
       return (
-        hasDynamicSchemaDefinition(def.args, seen) || hasDynamicSchemaDefinition(def.returns, seen)
+        inspectSchemaForCache(def.args, objectGuards, seen) &&
+        inspectSchemaForCache(def.returns, objectGuards, seen)
       );
     default:
-      return false;
+      return true;
   }
 }
 
@@ -366,9 +430,15 @@ export function zodToProviderJsonSchema(
   const keepConstraints = options.keepConstraints === true;
   const cache = keepConstraints ? keepConstraintsSchemaCache : defaultSchemaCache;
   const cached = cache.get(zodSchema);
-  if (cached) return cached;
+  if (cached) {
+    if (areObjectGuardsValid(cached.objectGuards)) {
+      return cached.result;
+    }
+    cache.delete(zodSchema);
+  }
 
-  const isDynamic = hasDynamicSchemaDefinition(zodSchema);
+  const objectGuards: ObjectShapeGuard[] = [];
+  const isCacheable = inspectSchemaForCache(zodSchema, objectGuards);
 
   const raw = zodToJsonSchema(zodSchema, {
     $refStrategy: 'none',
@@ -405,10 +475,10 @@ export function zodToProviderJsonSchema(
     optionalParameterCount: state.optionalParameterCount,
     unionParameterCount: state.unionParameterCount,
   };
-  if (isDynamic || state.hasDefault) {
+  if (!isCacheable || state.hasDefault || !areObjectGuardsValid(objectGuards)) {
     return result;
   }
   const frozen = deepFreeze(result);
-  cache.set(zodSchema, frozen);
+  cache.set(zodSchema, { result: frozen, objectGuards });
   return frozen;
 }

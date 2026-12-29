@@ -4,7 +4,7 @@
 
 ### Changed
 
-- **Cached provider JSON Schema conversion (`zodToProviderJsonSchema`).** Static Zod schemas are cached by schema identity and `keepConstraints` mode and returned as deeply frozen read-only results (callers must clone before mutating). Schemas containing `ZodDefault`, `ZodLazy`, `ZodEffects`, or `z.late.object()` nodes bypass caching and freezing so dynamic defaults, effects, and lazy definitions are re-evaluated on every call without freezing app-owned default values.
+- **Cached provider JSON Schema conversion (`zodToProviderJsonSchema`).** Static Zod schemas (including `.extend()` / `.merge()`) are cached by schema identity and `keepConstraints` mode, validated against live `ZodObject` field references on cache hits (so changing `z.late.object()` or mutated shapes recompute cleanly), and returned as deeply frozen read-only results (callers must clone before mutating). Schemas containing `ZodDefault`, `ZodLazy`, `ZodEffects`, or accessor-backed object shapes bypass caching and freezing so dynamic defaults, effects, getters, and lazy definitions are re-evaluated on every call without freezing app-owned default values.
 - **Hoisted hot-path Zod validation schemas.** `isPermanentFailure`, `isDeferredDelivery`, `mergeConfig`, and `toMcpValidationIssues` reuse module-scoped Zod schemas instead of constructing schemas on every call.
 - **Single-load `plumbus doctor`.** `runFullDoctorChecks()` loads app configuration and discovers resources once per invocation and shares them across diagnostic checks.
 
