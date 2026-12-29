@@ -1,4 +1,6 @@
-import type { z } from 'zod';
+import { z } from 'zod';
+
+const ZOD_STATIC_DEFAULT_SOURCE = z.literal(0).default(0)._def.defaultValue.toString();
 
 /**
  * Live structural guards recorded when validating that a Zod schema is static
@@ -18,6 +20,15 @@ export interface StaticZodSchemaGuards {
     source: Record<string, unknown>;
     expectedEntries: [string, unknown][];
   }>;
+  defaultGuards: Array<{
+    def: Record<string, unknown>;
+    defaultFn: () => unknown;
+    expectedValue: unknown;
+  }>;
+  effectGuards: Array<{
+    def: Record<string, unknown>;
+    effect: Record<string, unknown>;
+  }>;
 }
 
 export function createStaticZodSchemaGuards(): StaticZodSchemaGuards {
@@ -25,15 +36,18 @@ export function createStaticZodSchemaGuards(): StaticZodSchemaGuards {
     shapeGuards: [],
     arrayGuards: [],
     recordGuards: [],
+    defaultGuards: [],
+    effectGuards: [],
   };
 }
 
 /**
  * Returns true only when `schema` is composed solely of static Zod primitives and
- * containers whose JSON Schema output is pure JSON (no `.default()`, `.catch()`,
- * `.lazy()`, `.effects()` / `.transform()` / `.refine()`, `.promise()`, or
- * accessor-backed shapes). Records live guards so in-place mutations invalidate
- * cached entries automatically.
+ * containers whose JSON Schema output is pure JSON (no dynamic `.default()`,
+ * `.catch()`, `.lazy()`, `.transform()` / `.preprocess()`, `.promise()`, or
+ * accessor-backed shapes). Static primitive `.default(val)` and `.refine()` /
+ * `.superRefine()` wrappers are cached with live guards so mutations or changing
+ * values invalidate cached entries automatically.
  */
 export function isCacheableStaticZodSchema(
   schema: unknown,
@@ -46,14 +60,45 @@ export function isCacheableStaticZodSchema(
   const def = (schema as { _def?: Record<string, unknown> })._def;
   if (!def || typeof def !== 'object') return false;
   const typeName = def.typeName;
-  if (
-    typeName === 'ZodLazy' ||
-    typeName === 'ZodDefault' ||
-    typeName === 'ZodCatch' ||
-    typeName === 'ZodEffects' ||
-    typeName === 'ZodPromise'
-  ) {
+  if (typeName === 'ZodLazy' || typeName === 'ZodCatch' || typeName === 'ZodPromise') {
     return false;
+  }
+  if (typeName === 'ZodDefault') {
+    if (!isCacheableStaticZodSchema(def.innerType, seen, guards)) return false;
+    const defaultFn = def.defaultValue;
+    if (typeof defaultFn !== 'function') return false;
+    if (defaultFn.toString() !== ZOD_STATIC_DEFAULT_SOURCE) return false;
+    let val: unknown;
+    try {
+      val = (defaultFn as () => unknown)();
+    } catch {
+      return false;
+    }
+    if (
+      val !== null &&
+      val !== undefined &&
+      typeof val !== 'string' &&
+      typeof val !== 'number' &&
+      typeof val !== 'boolean'
+    ) {
+      return false;
+    }
+    guards.defaultGuards.push({
+      def,
+      defaultFn: defaultFn as () => unknown,
+      expectedValue: val,
+    });
+    return true;
+  }
+  if (typeName === 'ZodEffects') {
+    const effect = def.effect as Record<string, unknown> | undefined;
+    if (!effect || typeof effect !== 'object') return false;
+    const desc = Object.getOwnPropertyDescriptor(effect, 'type');
+    if (!desc || desc.get !== undefined || desc.set !== undefined || desc.value !== 'refinement') {
+      return false;
+    }
+    guards.effectGuards.push({ def, effect });
+    return isCacheableStaticZodSchema(def.schema, seen, guards);
   }
   if (typeName === 'ZodObject') {
     const shapeFn = def.shape;
@@ -204,6 +249,23 @@ export function areStaticZodSchemaGuardsValid(guards: StaticZodSchemaGuards): bo
       }
     }
   }
+  for (const guard of guards.defaultGuards) {
+    if (guard.def.defaultValue !== guard.defaultFn) return false;
+    let val: unknown;
+    try {
+      val = guard.defaultFn();
+    } catch {
+      return false;
+    }
+    if (!Object.is(val, guard.expectedValue)) return false;
+  }
+  for (const guard of guards.effectGuards) {
+    if (guard.def.effect !== guard.effect) return false;
+    const desc = Object.getOwnPropertyDescriptor(guard.effect, 'type');
+    if (!desc || desc.get !== undefined || desc.set !== undefined || desc.value !== 'refinement') {
+      return false;
+    }
+  }
   return true;
 }
 
@@ -245,18 +307,30 @@ export function canCacheZodSchemas(
   return guards;
 }
 
+const frozenDataObjectCache = new WeakSet<object>();
+
 /**
- * Returns true when `value` is either non-object/nullish or a frozen object/array
- * whose own properties are all non-accessor data descriptors (no getter/setter traps).
+ * Returns true when `value` is either non-object/nullish or a frozen plain object/array
+ * (no custom prototypes that could host inherited getters) whose own properties are all
+ * non-accessor data descriptors (no getter/setter traps).
  */
 export function isFrozenDataObject(value: unknown): boolean {
   if (value === undefined || value === null || typeof value !== 'object') {
     return true;
   }
-  if (!Object.isFrozen(value)) {
+  const obj = value as object;
+  if (frozenDataObjectCache.has(obj)) {
+    return true;
+  }
+  if (!Object.isFrozen(obj)) {
     return false;
   }
-  const obj = value as object;
+  const proto = Object.getPrototypeOf(obj);
+  if (Array.isArray(obj)) {
+    if (proto !== Array.prototype) return false;
+  } else if (proto !== Object.prototype && proto !== null) {
+    return false;
+  }
   for (const key of Object.getOwnPropertyNames(obj)) {
     const desc = Object.getOwnPropertyDescriptor(obj, key);
     if (desc && (desc.get !== undefined || desc.set !== undefined)) {
@@ -269,5 +343,6 @@ export function isFrozenDataObject(value: unknown): boolean {
       return false;
     }
   }
+  frozenDataObjectCache.add(obj);
   return true;
 }

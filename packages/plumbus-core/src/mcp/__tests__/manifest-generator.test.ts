@@ -640,5 +640,59 @@ describe('buildMcpManifest — caching, invalidation, and mutation safety', () =
     ]);
     dynamicAlias = 'orders.targetTool';
     expect(() => buildMcpManifest(getterReg)).toThrow(McpToolNameConflictError);
+
+    // 5. Frozen capability with class-prototype getter on mcp.name re-validates conflicts live
+    let inheritedAlias = 'proto_alias';
+    class DynamicMcpConfig {
+      get name(): string {
+        return inheritedAlias;
+      }
+    }
+    const protoMcpCap = Object.freeze({
+      ...base,
+      name: 'protoGetterTool',
+      description: 'Proto getter tool',
+      exposeAs: Object.freeze(['mcp']),
+      mcp: Object.freeze(new DynamicMcpConfig()),
+    }) as unknown as CapabilityContract;
+    const protoReg = new CapabilityRegistry();
+    protoReg.registerAll([protoMcpCap, otherCap]);
+    expect(buildMcpManifest(protoReg, { outputSchemas: true }).tools.map((t) => t.name)).toEqual([
+      'proto_alias',
+      'orders.targetTool',
+    ]);
+    inheritedAlias = 'orders.targetTool';
+    expect(() => buildMcpManifest(protoReg, { outputSchemas: true })).toThrow(
+      McpToolNameConflictError,
+    );
+
+    // 6. Static primitive .default() and .refine() cache cleanly while dynamic `() => def` refreshes
+    let def = 'tenant-1';
+    const staticAndDynamicCap = defineCapability({
+      ...base,
+      name: 'staticDefaultRefine',
+      description: 'Static default & refine',
+      exposeAs: ['mcp'],
+      input: z
+        .object({
+          limit: z.number().default(10),
+          tenant: z.string().default(() => def),
+        })
+        .refine((v) => v.limit > 0),
+    }) as unknown as CapabilityContract;
+    const sdReg = new CapabilityRegistry();
+    sdReg.register(staticAndDynamicCap);
+    const sd1 = buildMcpManifest(sdReg).tools[0];
+    expect(
+      (sd1?.inputSchema.properties as Record<string, Record<string, unknown>>)?.limit?.default,
+    ).toBe(10);
+    expect(
+      (sd1?.inputSchema.properties as Record<string, Record<string, unknown>>)?.tenant?.default,
+    ).toBe('tenant-1');
+    def = 'tenant-2';
+    const sd2 = buildMcpManifest(sdReg).tools[0];
+    expect(
+      (sd2?.inputSchema.properties as Record<string, Record<string, unknown>>)?.tenant?.default,
+    ).toBe('tenant-2');
   });
 });

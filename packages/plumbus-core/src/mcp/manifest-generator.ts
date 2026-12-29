@@ -122,12 +122,18 @@ function cloneMcpToolDefinition(tool: McpToolDefinition): McpToolDefinition {
   };
 }
 
+const immutableCapabilityCache = new WeakSet<CapabilityContract>();
+
 /**
  * True when all metadata read by MCP manifest generation and access checks is frozen
- * with data-only own properties (no getters/setters that can change across reads).
+ * with data-only own properties and plain prototypes (no own or inherited getters).
+ * Positive results are permanently valid in JS and memoized in a WeakSet.
  */
 function isImmutableMcpCapability(cap: CapabilityContract): boolean {
-  return (
+  if (immutableCapabilityCache.has(cap)) {
+    return true;
+  }
+  const immutable =
     isFrozenDataObject(cap) &&
     isFrozenDataObject(cap.exposeAs) &&
     isFrozenDataObject(cap.mcp) &&
@@ -137,8 +143,11 @@ function isImmutableMcpCapability(cap: CapabilityContract): boolean {
     isFrozenDataObject(cap.access) &&
     isFrozenDataObject(cap.access?.roles) &&
     isFrozenDataObject(cap.access?.scopes) &&
-    isFrozenDataObject(cap.access?.serviceAccounts)
-  );
+    isFrozenDataObject(cap.access?.serviceAccounts);
+  if (immutable) {
+    immutableCapabilityCache.add(cap);
+  }
+  return immutable;
 }
 
 /** Derived annotations with `mcp.annotations` merged over them; undefined values are ignored. */

@@ -21,16 +21,19 @@ export class FlowRegistry {
       throw new Error(`Flow "${flow.name}" is already registered`);
     }
     this.flows.set(flow.name, flow);
-    if (!isFrozenDataObject(flow) || !isFrozenDataObject(flow.trigger)) {
-      this.hasUnfrozenFlows = true;
-    }
-    const triggerEvent = flow.trigger?.event;
-    if (triggerEvent !== undefined) {
-      const existing = this.flowsByTriggerEvent.get(triggerEvent);
-      if (existing) {
-        existing.push(flow);
+    if (!this.hasUnfrozenFlows) {
+      if (!isFrozenDataObject(flow) || !isFrozenDataObject(flow.trigger)) {
+        this.hasUnfrozenFlows = true;
       } else {
-        this.flowsByTriggerEvent.set(triggerEvent, [flow]);
+        const triggerEvent = flow.trigger?.event;
+        if (triggerEvent !== undefined) {
+          const existing = this.flowsByTriggerEvent.get(triggerEvent);
+          if (existing) {
+            existing.push(flow);
+          } else {
+            this.flowsByTriggerEvent.set(triggerEvent, [flow]);
+          }
+        }
       }
     }
   }

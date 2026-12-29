@@ -6,6 +6,7 @@ import {
   areStaticZodSchemaGuardsValid,
   canCacheZodSchemas,
   cloneJsonValue,
+  isFrozenDataObject,
   type StaticZodSchemaGuards,
 } from '../schema/static-schema-cache.js';
 import type { FlowDescription, FlowExecution, FlowService } from '../types/context.js';
@@ -172,7 +173,7 @@ export function createFlowService(
       const flow = registry.get(flowName);
       if (!flow) return undefined;
 
-      if (Object.isFrozen(flow)) {
+      if (isFrozenDataObject(flow)) {
         const cached = flowDescriptionCache.get(flow);
         if (cached && areStaticZodSchemaGuardsValid(cached.guards)) {
           return cloneFlowDescription(cached.description);

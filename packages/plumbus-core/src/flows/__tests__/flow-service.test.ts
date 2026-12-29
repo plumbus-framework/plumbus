@@ -252,4 +252,51 @@ describe('FlowService', () => {
     expect(second?.description).toBe('v2');
     expect(second?.inputSchema).toMatchObject({ properties: { b: { type: 'number' } } });
   });
+
+  it('describe() bypasses cache for frozen flows with own or inherited getter-backed metadata', () => {
+    const engine = mockEngine();
+    const registry = new FlowRegistry();
+    let descText = 'own-v1';
+    let currentInput: z.ZodTypeAny = z.object({ a: z.string() });
+    const ownGetterFlow = {
+      name: 'own-getter-flow',
+      domain: 'orders',
+      steps: Object.freeze([{ type: 'capability' as const, name: 'stepA' }]),
+    };
+    Object.defineProperties(ownGetterFlow, {
+      description: { enumerable: true, get: () => descText },
+      input: { enumerable: true, get: () => currentInput },
+    });
+    Object.freeze(ownGetterFlow);
+    registry.register(ownGetterFlow as any);
+
+    let protoDesc = 'proto-v1';
+    class DynamicFlow {
+      name = 'proto-getter-flow';
+      domain = 'orders';
+      input = z.object({ x: z.number() });
+      steps = Object.freeze([{ type: 'capability' as const, name: 'stepA' }]);
+      get description(): string {
+        return protoDesc;
+      }
+    }
+    const protoFlow = Object.freeze(new DynamicFlow());
+    registry.register(protoFlow as any);
+
+    const svc = createFlowService(engine as any, auth, registry);
+    expect(svc.describe?.('own-getter-flow')?.description).toBe('own-v1');
+    expect(svc.describe?.('own-getter-flow')?.inputSchema).toMatchObject({
+      properties: { a: { type: 'string' } },
+    });
+    descText = 'own-v2';
+    currentInput = z.object({ b: z.boolean() });
+    expect(svc.describe?.('own-getter-flow')?.description).toBe('own-v2');
+    expect(svc.describe?.('own-getter-flow')?.inputSchema).toMatchObject({
+      properties: { b: { type: 'boolean' } },
+    });
+
+    expect(svc.describe?.('proto-getter-flow')?.description).toBe('proto-v1');
+    protoDesc = 'proto-v2';
+    expect(svc.describe?.('proto-getter-flow')?.description).toBe('proto-v2');
+  });
 });

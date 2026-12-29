@@ -132,4 +132,57 @@ describe('FlowRegistry', () => {
     expect(reg.getByTriggerEvent('order.created')).toEqual([]);
     expect(reg.getByTriggerEvent('order.shipped').map((f) => f.name)).toEqual(['getter-trigger']);
   });
+
+  it('register() does not eagerly read dynamic/throwing trigger getters and bypasses trigger index for prototype getters', () => {
+    const reg = new FlowRegistry();
+    let ready = false;
+    const throwingTriggerFlow = Object.freeze({
+      name: 'deferred-trigger-flow',
+      domain: 'orders',
+      input: z.object({ id: z.string() }),
+      steps: Object.freeze([{ name: 'step1', type: FlowStepType.Capability }]),
+      trigger: Object.freeze(
+        Object.defineProperty({} as { event: string }, 'event', {
+          enumerable: true,
+          get() {
+            if (!ready) throw new Error('trigger not initialized yet');
+            return 'order.ready';
+          },
+        }),
+      ),
+    });
+
+    // Must not invoke the throwing trigger.event getter during register()
+    expect(() => reg.register(throwingTriggerFlow as any)).not.toThrow();
+    expect(reg.has('deferred-trigger-flow')).toBe(true);
+    ready = true;
+    expect(reg.getByTriggerEvent('order.ready').map((f) => f.name)).toEqual([
+      'deferred-trigger-flow',
+    ]);
+
+    // Class-based inherited trigger getter must also bypass trigger index
+    let protoEvent = 'billing.v1';
+    class DynamicTrigger {
+      get event(): string {
+        return protoEvent;
+      }
+    }
+    const protoReg = new FlowRegistry();
+    const protoFlow = Object.freeze({
+      name: 'proto-trigger-flow',
+      domain: 'billing',
+      input: z.object({ id: z.string() }),
+      steps: Object.freeze([{ name: 'step1', type: FlowStepType.Capability }]),
+      trigger: Object.freeze(new DynamicTrigger()),
+    });
+    protoReg.register(protoFlow as any);
+    expect(protoReg.getByTriggerEvent('billing.v1').map((f) => f.name)).toEqual([
+      'proto-trigger-flow',
+    ]);
+    protoEvent = 'billing.v2';
+    expect(protoReg.getByTriggerEvent('billing.v1')).toEqual([]);
+    expect(protoReg.getByTriggerEvent('billing.v2').map((f) => f.name)).toEqual([
+      'proto-trigger-flow',
+    ]);
+  });
 });
