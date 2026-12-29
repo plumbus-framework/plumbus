@@ -242,7 +242,12 @@ export function createAIService(config: AIServiceConfig): AIService {
     let unpriced: Attempts | undefined;
 
     function modelFor(request: ProviderRequest) {
-      return request.model ?? responseModel ?? adapter.defaultModel ?? adapter.name;
+      return (
+        request.model?.trim() ||
+        responseModel?.trim() ||
+        adapter.defaultModel?.trim() ||
+        adapter.name
+      );
     }
 
     function account(usage: TokenUsage, cost: number | undefined, model: string) {
@@ -274,7 +279,7 @@ export function createAIService(config: AIServiceConfig): AIService {
         account(
           stream.usage ?? zero,
           stream.cost,
-          request.model ?? adapter.defaultModel ?? adapter.name,
+          request.model?.trim() || adapter.defaultModel?.trim() || adapter.name,
         );
       }
       if (!priced && !unpriced) return;

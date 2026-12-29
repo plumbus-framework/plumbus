@@ -355,7 +355,7 @@ export function createPlatformHelpers(runtime: PaymentsRuntime) {
       idempotencyKey: `plumbus-transfer:${id}`,
     };
     const send = provider.createTransfer.bind(provider);
-    const { row: updated } = await runPendingCreation(ctx, repo, row, {
+    const { row: updated } = await runPendingCreation(ctx, transfers, row, {
       provider,
       kind: 'transfer',
       insert: !existing,

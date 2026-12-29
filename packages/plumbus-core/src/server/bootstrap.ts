@@ -209,6 +209,9 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
   const supportedLocales = translationRegistry.getSupportedLocales();
   const resolvedSupportedLocales = supportedLocales.length > 0 ? supportedLocales : [defaultLocale];
   const maskKeys = entities.getMaskedFieldNames();
+  const maskKeySet: ReadonlySet<string> | undefined =
+    maskKeys.length > 0 ? new Set(maskKeys) : undefined;
+  const capRuntime = buildCapabilityRuntimeDeps(capabilities);
   const encryptionKey = resolveEncryptionKey();
   warnEncryptedFieldsWithoutKey(entities, encryptionKey, logger);
   warnAiSecurityBlockMode(config, logger);
@@ -417,14 +420,13 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
       const invocationEmitScope = createInvocationEmitScope();
       const locale = options?.locale ?? defaultLocale;
       const requestLogger = serverConfig.logger
-        ? withLogMasking(serverConfig.logger, maskKeys)
+        ? withLogMasking(serverConfig.logger, maskKeySet)
         : createStructuredLogger({
             component: 'capability',
             tenantId: auth.tenantId,
             actorId: auth.userId,
-            maskKeys,
+            maskKeys: maskKeySet,
           });
-      const capRuntime = buildCapabilityRuntimeDeps(capabilities);
       return wireContextDependencies(
         {
           db,

@@ -636,7 +636,9 @@ async function handleConfirm(
       .send({ code: 'chat.binding_changed', actionId, expiresAt: pendingRow.expiresAt });
     return;
   }
-  const binding = await resolveToolBinding(ctx, kind, pendingRow.capabilityName);
+  const binding = await resolveToolBinding(ctx, kind, pendingRow.capabilityName, {
+    bypassCache: true,
+  });
   if (!binding.ok) {
     reply
       .status(409)

@@ -26,13 +26,36 @@ function parseStored(schema: z.ZodTypeAny, candidate: unknown) {
   }
 }
 
+// JSON omits undefined object members. Keep array positions and non-JSON
+// types intact so a lossy transform cannot pass by serializing to the same text.
+function omitUndefined(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(omitUndefined);
+  if (
+    value === null ||
+    typeof value !== 'object' ||
+    Object.getPrototypeOf(value) !== Object.prototype
+  )
+    return value;
+  return Object.fromEntries(
+    Object.entries(value)
+      .filter(([, item]) => item !== undefined)
+      .map(([key, item]) => [key, omitUndefined(item)]),
+  );
+}
+
+function sameJobInput(left: unknown, right: unknown): boolean {
+  return (
+    isDeepStrictEqual(left, right) || isDeepStrictEqual(omitUndefined(left), omitUndefined(right))
+  );
+}
+
 export function matchesJobInput(
   schema: z.ZodTypeAny,
   candidate: unknown,
   expected: unknown,
 ): boolean {
   const replay = parseStored(schema, candidate);
-  return replay !== undefined && isDeepStrictEqual(replay.data, expected);
+  return replay !== undefined && sameJobInput(replay.data, expected);
 }
 
 /**
@@ -90,7 +113,7 @@ export function prepareJobInput(schema: z.ZodTypeAny, submitted: unknown) {
 
   let inputJson = jobJson(parsed.data);
   let replay = parseStored(schema, inputJson);
-  if (!replay || !isDeepStrictEqual(replay.data, parsed.data)) {
+  if (!replay || !sameJobInput(replay.data, parsed.data)) {
     const original = jobJson(submitted);
     // A type-changing transform may reject its own output. Recover compatible
     // text inputs first so that a replay can identify which other values changed.
@@ -98,13 +121,13 @@ export function prepareJobInput(schema: z.ZodTypeAny, submitted: unknown) {
       inputJson = restoreInputValues(original, inputJson, undefined);
       replay = parseStored(schema, inputJson);
     }
-    if (replay && !isDeepStrictEqual(replay.data, parsed.data)) {
+    if (replay && !sameJobInput(replay.data, parsed.data)) {
       inputJson = restoreInputValues(original, inputJson, replay.data);
       replay = parseStored(schema, inputJson);
     }
-    if (!replay || !isDeepStrictEqual(replay.data, parsed.data)) {
+    if (!replay || !sameJobInput(replay.data, parsed.data)) {
       throw new DataValidationError('Job input schema must safely round trip through JSON');
     }
   }
-  return { inputJson: inputJson as Record<string, unknown>, validated: parsed.data };
+  return { inputJson: inputJson as Record<string, unknown>, validated: replay.data };
 }

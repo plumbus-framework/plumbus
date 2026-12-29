@@ -219,6 +219,42 @@ describe('subscription checkout', () => {
     expect(env.fake.subscriptionCheckouts.size).toBe(1);
   });
 
+  it('recovers a definite rejection after interrupted cleanup without returning a phantom checkout', async () => {
+    const env = await setupCheckout();
+    const send = vi
+      .spyOn(env.fake, 'createSubscriptionCheckout')
+      .mockRejectedValueOnce(env.ctx.errors.validation('Rejected checkout'));
+    vi.spyOn(env.repo, 'delete').mockRejectedValueOnce(new Error('storage unavailable'));
+    await expect(env.run('createSubscription', seller)).rejects.toThrow();
+    const [row] = await env.repo.findMany();
+    expect(row).toBeDefined();
+    await expect(env.run('createSubscription', { ...seller, currency: 'eur' })).rejects.toThrow();
+    const retried = await env.run('createSubscription', seller);
+    expect(retried.subscription.id).toBe(row.id);
+    expect(retried.subscription.checkout.clientSecret).toBeTruthy();
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[1]?.[0].idempotencyKey).toBe(send.mock.calls[0]?.[0].idempotencyKey);
+  });
+
+  it('reclaims an orphaned rejection but does not compete with a live cleanup', async () => {
+    const env = await setupCheckout();
+    const send = vi
+      .spyOn(env.fake, 'createSubscriptionCheckout')
+      .mockRejectedValueOnce(env.ctx.errors.internal('timeout'));
+    await expect(env.run('createSubscription', seller)).rejects.toThrow('timeout');
+    const [row] = await env.repo.findMany();
+    const until = env.ctx.time.now().getTime() + 60_000;
+    await env.repo.update(row.id, { providerSubscriptionId: `rejected:${row.id}:::${until}` });
+    await expect(env.run('createSubscription', seller)).rejects.toMatchObject({
+      metadata: { reason: 'payments_request_in_progress' },
+    });
+    expect(send).toHaveBeenCalledTimes(1);
+    await env.repo.update(row.id, { providerSubscriptionId: `rejected:${row.id}` });
+    const recovered = await env.run('createSubscription', seller);
+    expect(recovered.subscription.checkout.clientSecret).toBeTruthy();
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+
   it('cleans up a definite first rejection but keeps a later rejection following an uncertain attempt', async () => {
     const env = await setupCheckout();
     const rejection = env.ctx.errors.validation('Rejected checkout');

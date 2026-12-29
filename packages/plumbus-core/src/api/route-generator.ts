@@ -119,10 +119,11 @@ export function registerCapabilityRoute(
   const bypassTenantScope = capability.access?.tenantScoped === false;
   const canonicalName = getCanonicalCapabilityName(capability);
   const defaultLocale = config.defaultLocale ?? 'en';
-  const localeOptions: ResolveRequestLocaleOptions = {
+  const resolveLocale = createLocaleResolver(
     defaultLocale,
-    supportedLocales: config.supportedLocales ?? [defaultLocale],
-  };
+    config.supportedLocales ?? [defaultLocale],
+  );
+  const queryCoercionMap = method === 'GET' ? buildQueryCoercionMap(capability.input) : null;
 
   const handler = async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
     const requestId = resolveRequestCorrelationId(request.headers);
@@ -182,7 +183,7 @@ export function registerCapabilityRoute(
     }
 
     // 2. Build execution context
-    const locale = resolveRequestLocale(request.headers, localeOptions);
+    const locale = resolveLocale(request.headers);
     const deps = config.createDependencies(authContext, { bypassTenantScope, locale });
     deps.correlationId = requestId;
     deps.request = {
@@ -193,7 +194,7 @@ export function registerCapabilityRoute(
 
     // 3. Extract input (query params for GET, body for POST)
     const input =
-      method === 'GET' ? coerceQueryParams(request.query, capability.input) : request.body;
+      method === 'GET' ? coerceQueryParamsWithMap(request.query, queryCoercionMap) : request.body;
 
     // 4. Execute capability (jobs dispatched async via queue if available)
     if (capability.kind === 'job' && config.jobQueue) {
@@ -299,10 +300,10 @@ export function registerStreamingRoute(
   const bypassTenantScope = capability.access?.tenantScoped === false;
   const canonicalName = getCanonicalCapabilityName(capability);
   const defaultLocale = config.defaultLocale ?? 'en';
-  const localeOptions: ResolveRequestLocaleOptions = {
+  const resolveLocale = createLocaleResolver(
     defaultLocale,
-    supportedLocales: config.supportedLocales ?? [defaultLocale],
-  };
+    config.supportedLocales ?? [defaultLocale],
+  );
   const abortOnDisconnect = (options?.abortOnDisconnect ?? config.abortOnDisconnect) === true;
 
   app.post(path, async (request: FastifyRequest, reply: FastifyReply) => {
@@ -363,7 +364,7 @@ export function registerStreamingRoute(
     }
 
     // 2. Build context
-    const locale = resolveRequestLocale(request.headers, localeOptions);
+    const locale = resolveLocale(request.headers);
     const deps = config.createDependencies(authContext, { bypassTenantScope, locale });
     deps.correlationId = requestId;
     deps.request = {
@@ -494,6 +495,220 @@ function resolveRequestCorrelationId(
 
 export const LOCALE_COOKIE_NAME = 'plumbus-ui-locale';
 
+const DEFAULT_LOCALE_COOKIE_REGEX = new RegExp(`(?:^|;\\s*)${LOCALE_COOKIE_NAME}=([^;]+)`);
+const cookieRegexCache = new Map<string, RegExp>([
+  [LOCALE_COOKIE_NAME, DEFAULT_LOCALE_COOKIE_REGEX],
+]);
+const MAX_COOKIE_REGEX_CACHE = 64;
+const LOCALE_SET_THRESHOLD = 8;
+
+function getLocaleCookieRegex(cookieName: string): RegExp {
+  if (cookieName === LOCALE_COOKIE_NAME) return DEFAULT_LOCALE_COOKIE_REGEX;
+  let regex = cookieRegexCache.get(cookieName);
+  if (!regex) {
+    regex = new RegExp(`(?:^|;\\s*)${cookieName}=([^;]+)`);
+    if (cookieRegexCache.size < MAX_COOKIE_REGEX_CACHE) {
+      cookieRegexCache.set(cookieName, regex);
+    }
+  }
+  return regex;
+}
+
+interface CompiledLocaleOptions {
+  defaultLocale: string;
+  supportedLocales: readonly string[];
+  supportedSet: ReadonlySet<string> | undefined;
+  prefixMap: ReadonlyMap<string, string> | undefined;
+  cookieRegex: RegExp;
+}
+
+function compileLocaleOptions(options: {
+  defaultLocale: string;
+  supportedLocales: readonly string[];
+  cookieName?: string;
+}): CompiledLocaleOptions {
+  const { defaultLocale, supportedLocales, cookieName = LOCALE_COOKIE_NAME } = options;
+  const supportedSet = new Set(supportedLocales);
+  const prefixMap = new Map<string, string>();
+  for (let i = 0; i < supportedLocales.length; i++) {
+    const locale = supportedLocales[i];
+    if (!locale) continue;
+    const dash = locale.indexOf('-');
+    const prefix = dash === -1 ? locale : locale.slice(0, dash);
+    if (!prefixMap.has(prefix)) {
+      prefixMap.set(prefix, locale);
+    }
+  }
+  return {
+    defaultLocale,
+    supportedLocales,
+    supportedSet,
+    prefixMap,
+    cookieRegex: getLocaleCookieRegex(cookieName),
+  };
+}
+
+function isImmutablyFrozenArray(values: readonly string[]): boolean {
+  if (!Array.isArray(values) || !Object.isFrozen(values)) return false;
+  for (let i = 0; i < values.length; i++) {
+    const desc = Object.getOwnPropertyDescriptor(values, i);
+    if (!desc || !('value' in desc) || desc.writable || desc.configurable) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function snapshotLocales(values: readonly string[]): string[] {
+  const len = values.length;
+  const copy = new Array<string>(len);
+  for (let i = 0; i < len; i++) {
+    copy[i] = values[i] as string;
+  }
+  return copy;
+}
+
+function createLocaleResolver(
+  defaultLocale: string,
+  supportedLocales: readonly string[],
+): (headers: Record<string, string | string[] | undefined>) => string {
+  const isImmutable = isImmutablyFrozenArray(supportedLocales);
+  let snapshot = isImmutable ? supportedLocales : snapshotLocales(supportedLocales);
+  let compiled = compileLocaleOptions({
+    defaultLocale,
+    supportedLocales: snapshot,
+  });
+
+  return (headers) => {
+    if (!isImmutable) {
+      const len = supportedLocales.length;
+      let nextSnapshot: string[] | undefined;
+      if (len !== snapshot.length) {
+        nextSnapshot = snapshotLocales(supportedLocales);
+      } else {
+        for (let i = 0; i < len; i++) {
+          const current = supportedLocales[i] as string;
+          if (nextSnapshot !== undefined) {
+            nextSnapshot[i] = current;
+          } else if (current !== snapshot[i]) {
+            nextSnapshot = new Array<string>(len);
+            for (let j = 0; j < i; j++) {
+              nextSnapshot[j] = snapshot[j] as string;
+            }
+            nextSnapshot[i] = current;
+          }
+        }
+      }
+      if (nextSnapshot !== undefined) {
+        snapshot = nextSnapshot;
+        compiled = compileLocaleOptions({
+          defaultLocale,
+          supportedLocales: snapshot,
+        });
+      }
+    }
+    return resolveRequestLocaleCompiled(headers, compiled);
+  };
+}
+
+function matchSupportedLocale(
+  tag: string,
+  supportedLocales: readonly string[],
+  supportedSet: ReadonlySet<string> | undefined,
+  prefixMap: ReadonlyMap<string, string> | undefined,
+): string | undefined {
+  if (supportedSet !== undefined) {
+    if (supportedSet.has(tag)) return tag;
+    const dash = tag.indexOf('-');
+    const langPrefix = dash === -1 ? tag : tag.slice(0, dash);
+    if (langPrefix && prefixMap !== undefined) {
+      return prefixMap.get(langPrefix);
+    }
+    return undefined;
+  }
+
+  if (supportedLocales.includes(tag)) return tag;
+  const dash = tag.indexOf('-');
+  const langPrefix = dash === -1 ? tag : tag.slice(0, dash);
+  if (langPrefix) {
+    const prefixWithDash = `${langPrefix}-`;
+    for (let i = 0; i < supportedLocales.length; i++) {
+      const locale = supportedLocales[i];
+      if (locale === langPrefix || locale?.startsWith(prefixWithDash)) {
+        return locale;
+      }
+    }
+  }
+  return undefined;
+}
+
+function resolveRequestLocaleCompiled(
+  headers: Record<string, string | string[] | undefined>,
+  compiled: CompiledLocaleOptions,
+): string {
+  const { defaultLocale, supportedLocales, supportedSet, prefixMap, cookieRegex } = compiled;
+
+  const cookieHeader = headers.cookie;
+  if (typeof cookieHeader === 'string') {
+    const match = cookieRegex.exec(cookieHeader);
+    const cookieLocale = match?.[1]?.trim();
+    if (cookieLocale) {
+      if (supportedSet !== undefined) {
+        if (supportedSet.has(cookieLocale)) return cookieLocale;
+      } else if (supportedLocales.includes(cookieLocale)) {
+        return cookieLocale;
+      }
+    }
+  }
+
+  const acceptLanguage = headers['accept-language'];
+  if (typeof acceptLanguage === 'string') {
+    let start = 0;
+    const len = acceptLanguage.length;
+    let bestQ = -Infinity;
+    let bestLocale: string | undefined;
+
+    while (start <= len) {
+      let comma = acceptLanguage.indexOf(',', start);
+      if (comma === -1) comma = len;
+      const part = acceptLanguage.slice(start, comma).trim();
+      start = comma + 1;
+      if (!part) continue;
+
+      const semi = part.indexOf(';');
+      let rawTag: string;
+      let q = 1;
+      if (semi === -1) {
+        rawTag = part;
+      } else {
+        rawTag = part.slice(0, semi).trim();
+        const secondSemi = part.indexOf(';', semi + 1);
+        const qPart = (
+          secondSemi === -1 ? part.slice(semi + 1) : part.slice(semi + 1, secondSemi)
+        ).trim();
+        if (qPart.startsWith('q=')) {
+          const parsed = Number.parseFloat(qPart.slice(2));
+          q = Number.isFinite(parsed) ? parsed : 0;
+        }
+      }
+      if (!rawTag || q <= bestQ) continue;
+
+      const tag = rawTag.toLowerCase();
+      const matched = matchSupportedLocale(tag, supportedLocales, supportedSet, prefixMap);
+      if (matched !== undefined) {
+        bestQ = q;
+        bestLocale = matched;
+      }
+    }
+
+    if (bestLocale !== undefined) {
+      return bestLocale;
+    }
+  }
+
+  return defaultLocale;
+}
+
 export interface ResolveRequestLocaleOptions {
   defaultLocale: string;
   supportedLocales: string[];
@@ -509,45 +724,16 @@ export function resolveRequestLocale(
   options: ResolveRequestLocaleOptions,
 ): string {
   const { defaultLocale, supportedLocales, cookieName = LOCALE_COOKIE_NAME } = options;
-  const supported = new Set(supportedLocales);
-
-  const cookieHeader = headers.cookie;
-  if (typeof cookieHeader === 'string') {
-    const pattern = new RegExp(`(?:^|;\\s*)${cookieName}=([^;]+)`);
-    const match = pattern.exec(cookieHeader);
-    const cookieLocale = match?.[1]?.trim();
-    if (cookieLocale && supported.has(cookieLocale)) {
-      return cookieLocale;
-    }
+  if (supportedLocales.length > LOCALE_SET_THRESHOLD) {
+    return resolveRequestLocaleCompiled(headers, compileLocaleOptions(options));
   }
-
-  const acceptLanguage = headers['accept-language'];
-  if (typeof acceptLanguage === 'string') {
-    const candidates = acceptLanguage
-      .split(',')
-      .map((part) => {
-        const [tag, qPart] = part.trim().split(';');
-        const q = qPart?.trim().startsWith('q=') ? Number.parseFloat(qPart.trim().slice(2)) : 1;
-        return { tag: tag?.trim().toLowerCase(), q: Number.isFinite(q) ? q : 0 };
-      })
-      .filter((entry) => entry.tag)
-      .sort((a, b) => b.q - a.q);
-
-    for (const { tag } of candidates) {
-      if (!tag) continue;
-      if (supported.has(tag)) return tag;
-      const langPrefix = tag.split('-')[0];
-      if (langPrefix) {
-        for (const locale of supportedLocales) {
-          if (locale === langPrefix || locale.startsWith(`${langPrefix}-`)) {
-            return locale;
-          }
-        }
-      }
-    }
-  }
-
-  return defaultLocale;
+  return resolveRequestLocaleCompiled(headers, {
+    defaultLocale,
+    supportedLocales,
+    supportedSet: undefined,
+    prefixMap: undefined,
+    cookieRegex: getLocaleCookieRegex(cookieName),
+  });
 }
 
 /** Match `plumbus generate` / OpenAPI paths (camelCase and snake_case → kebab-case). */
@@ -558,32 +744,66 @@ function toKebabCase(str: string): string {
     .toLowerCase();
 }
 
-/**
- * Coerce query-string values (always strings) to the types expected by the Zod schema.
- * Handles number and boolean coercion for top-level fields in ZodObject schemas.
- */
-function coerceQueryParams(query: unknown, schema: z.ZodTypeAny): Record<string, unknown> {
-  const raw = (query ?? {}) as Record<string, unknown>;
-  const shape = getSchemaShape(schema);
-  if (!shape) return raw;
+type QueryCoercionKind = 'number' | 'boolean';
 
-  const result: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(raw)) {
-    if (typeof value !== 'string') {
-      result[key] = value;
-      continue;
-    }
-    const expectedType = getExpectedType(shape[key]);
-    if (expectedType === 'number') {
-      const n = Number(value);
-      result[key] = Number.isNaN(n) ? value : n;
-    } else if (expectedType === 'boolean') {
-      result[key] = value === 'true' ? true : value === 'false' ? false : value;
-    } else {
-      result[key] = value;
+const EMPTY_QUERY_COERCION_MAP: ReadonlyMap<string, QueryCoercionKind> = new Map();
+
+/** Precompute top-level query field coercion kinds once at route registration. */
+function buildQueryCoercionMap(
+  schema: z.ZodTypeAny,
+): ReadonlyMap<string, QueryCoercionKind> | null {
+  const shape = getSchemaShape(schema);
+  if (!shape) return null;
+
+  let map: Map<string, QueryCoercionKind> | null = null;
+  for (const [key, fieldSchema] of Object.entries(shape)) {
+    const expectedType = getExpectedType(fieldSchema);
+    if (expectedType === 'number' || expectedType === 'boolean') {
+      if (!map) map = new Map();
+      map.set(key, expectedType);
     }
   }
-  return result;
+  return map ?? EMPTY_QUERY_COERCION_MAP;
+}
+
+/**
+ * Coerce query-string values (always strings) to the types expected by the Zod schema
+ * using a precomputed field-type map.
+ */
+function coerceQueryParamsWithMap(
+  query: unknown,
+  coercionMap: ReadonlyMap<string, QueryCoercionKind> | null,
+): Record<string, unknown> {
+  const raw = (query ?? {}) as Record<string, unknown>;
+  if (!coercionMap) return raw;
+
+  const copy: Record<string, unknown> = {};
+  if (coercionMap.size === 0) {
+    for (const key in raw) {
+      if (!Object.hasOwn(raw, key)) continue;
+      copy[key] = raw[key];
+    }
+    return copy;
+  }
+
+  for (const key in raw) {
+    if (!Object.hasOwn(raw, key)) continue;
+    const value = raw[key];
+    if (typeof value !== 'string') {
+      copy[key] = value;
+      continue;
+    }
+    const expectedType = coercionMap.get(key);
+    if (expectedType === 'number') {
+      const n = Number(value);
+      copy[key] = Number.isNaN(n) ? value : n;
+    } else if (expectedType === 'boolean') {
+      copy[key] = value === 'true' ? true : value === 'false' ? false : value;
+    } else {
+      copy[key] = value;
+    }
+  }
+  return copy;
 }
 
 /** Unwrap ZodOptional / ZodDefault / ZodNullable to find the inner type name. */

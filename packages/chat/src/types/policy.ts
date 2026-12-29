@@ -1,8 +1,9 @@
 import type { ExecutionContext } from '@plumbus/core';
 import type { ChatSessionStore } from '../session/session-store.js';
-import type { TurnContext } from './turn.js';
-import type { ChatEvent } from './event.js';
 import type { PendingAction } from './action.js';
+import type { ChatEvent } from './event.js';
+import type { ChatSessionRow } from './session.js';
+import type { TurnContext } from './turn.js';
 
 export interface Cooldown {
   trigger: 'refusal' | 'guardFailure' | 'budget';
@@ -136,6 +137,12 @@ export interface GuardState {
     content: string;
     refusalReason?: 'off_topic' | 'unsafe' | 'asking_for_action' | 'pii_request' | null;
   }>;
+  /** Fresh session row loaded by behavioralPreGuard so behavioralPostGuard can skip redundant reads on no-trigger turns. */
+  session?: ChatSessionRow;
+  /** Turn-scoped cache of cross-session user behavioral keys loaded by behavioralPreGuard. */
+  cachedMergedUserBehavioralState?: Record<string, unknown>;
+  /** Internal flag set by behavioralPreGuard once the turn's behavioral snapshot has been checked. */
+  behavioralSnapshotLoaded?: boolean;
   /** Set by runChatTurn from its `sessionStore` option. Guards that read or write
    * session state must go through this rather than `ctx.data` so chats backed by
    * an injected store work; when absent, the DB-backed default applies. */

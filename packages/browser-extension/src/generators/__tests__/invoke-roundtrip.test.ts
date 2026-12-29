@@ -24,11 +24,14 @@ function createExtension(fetch: typeof globalThis.fetch) {
   };
   type Listener = (message: unknown, sender: unknown, reply: (value: unknown) => void) => void;
   let listener: Listener;
-  const storage = { plumbus_auth_token: 'first' };
+  const storage: Record<string, unknown> = { plumbus_auth_token: 'first' };
   const browser = {
     storage: {
       local: {
-        get: async () => storage,
+        get: async () => ({ ...storage }),
+        remove: async (keys: string[]) => {
+          for (const key of keys) delete storage[key];
+        },
         set: async (next: object) => Object.assign(storage, next),
       },
     },

@@ -171,24 +171,39 @@ async function readMigrationHistory(db: PostgresJsDatabase): Promise<AppliedMigr
 // Drizzle records the journal's "when" in created_at. Each history row covers
 // one occurrence. Rows arrive newest first, so pop consumes ties in id order.
 function matchMigrationHistory(journal: PendingMigration[], history: AppliedMigration[]) {
-  const byOccurrence = new Map<string, AppliedMigration[]>();
+  // Reserve exact matches before assigning legacy or retimestamped rows.
+  // Otherwise an earlier gap could consume a later occurrence of the same SQL.
+  const exact = new Map<string, AppliedMigration[]>();
   for (const row of history) {
-    const key = row.created_at == null ? row.hash : `${row.hash}:${row.created_at}`;
-    const rows = byOccurrence.get(key) ?? [];
+    if (row.created_at == null) continue;
+    const key = `${row.hash}:${row.created_at}`;
+    const rows = exact.get(key) ?? [];
     rows.push(row);
-    byOccurrence.set(key, rows);
+    exact.set(key, rows);
   }
 
-  const pending: PendingMigration[] = [];
+  const unmatched = new Set(history);
   let latestTag: string | null = null;
-  for (const migration of journal) {
-    // Legacy rows without a timestamp cover the earliest unmatched entry.
-    const row =
-      byOccurrence.get(`${migration.hash}:${migration.folderMillis}`)?.pop() ??
-      byOccurrence.get(migration.hash)?.pop();
-    if (!row) pending.push(migration);
-    else if (row === history[0]) latestTag = migration.tag;
+  const gaps = journal.filter((migration) => {
+    const row = exact.get(`${migration.hash}:${migration.folderMillis}`)?.pop();
+    if (!row) return true;
+    unmatched.delete(row);
+    if (row === history[0]) latestTag = migration.tag;
+    return false;
+  });
+
+  const byHash = new Map<string, AppliedMigration[]>();
+  for (const row of unmatched) {
+    const rows = byHash.get(row.hash) ?? [];
+    rows.push(row);
+    byHash.set(row.hash, rows);
   }
+  const pending = gaps.filter((migration) => {
+    const row = byHash.get(migration.hash)?.pop();
+    if (!row) return true;
+    if (row === history[0]) latestTag = migration.tag;
+    return false;
+  });
   return { pending, latestTag };
 }
 

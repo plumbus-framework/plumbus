@@ -156,6 +156,8 @@ Capability clients unwrap the HTTP `{ data: ... }` envelope once. Queries, actio
 
 After upgrading, rerun `plumbus ui generate` with your existing options. Remove any extra `.data` access added to work around older clients. The hook's own `data` property remains in place. The bearer client can also be type-checked in a Node-only project that includes the browser extension cache, where `Response.json()` returns `unknown`.
 
+Generated fetch helpers omit `Content-Type` on `GET` and `HEAD` requests and keep `Content-Type: application/json` on body-bearing requests such as `POST`. Omitting `Content-Type` on `GET`/`HEAD` avoids unnecessary cross-origin CORS preflights for session-transport and unauthenticated requests; note that bearer-transport requests still include `Authorization: Bearer ...`, which is not a CORS-safelisted header and still triggers cross-origin preflights.
+
 Each generated client function accepts optional request headers and an abort signal:
 
 ```ts
@@ -247,7 +249,9 @@ const source = generateAuthModule({
 function generateAuthModule(config?: AuthHelperConfig): string;
 ```
 
-The generated module contains auth types, token utilities, login/logout/session-refresh functions, `getAuthHeaders()`, `useAuth()`, `useCurrentUser()`, a client-side `RouteGuard`, and tenant helpers when `multiTenant: true`.
+The generated module contains auth types, token utilities, login/logout/session-refresh functions, `getAuthHeaders()`, `AuthProvider`, `useAuth()`, `useCurrentUser()`, a client-side `RouteGuard`, and tenant helpers when `multiTenant: true`.
+
+Concurrent `refreshSession()` calls on bearer transport coalesce into a single in-flight request only when the stored token and auth generation match. Monotonic generation guards (and token-identity checks on bearer transport) invalidate in-flight refresh and session loads across `login()`, `logout()`, and token writes/clears so a delayed response never restores a logged-out user, stale CSRF token, or previous user's credentials or React auth state. When the hook's `refreshSession()` action rejects, it clears `isLoading`, sets `error`, preserves the existing `user`, and rethrows.
 
 The `provider` field is part of the config shape, but the current generator does not branch on provider type. Endpoint configuration, token key configuration, and the `multiTenant` flag are the parts that change generated behavior.
 
@@ -371,6 +375,8 @@ lib/
 ```
 
 The generated `package.json` contains scripts and empty `dependencies` / `devDependencies` objects. Dependency installation is the responsibility of the consuming app, workspace, or CLI wrapper.
+
+When `auth !== false`, `components/AuthProvider.tsx` delegates to the unified `AuthProvider` from `@/lib/auth` (and exposes `useAuthContext()` backed by `useAuth()`), so `useAuth()`, `useCurrentUser()`, `useTenant()`, `RouteGuard`, and `useAuthContext()` share one React context and session fetch. Existing apps whose `components/AuthProvider.tsx` is protected from overwrite can adopt the unified provider by regenerating with `--force` or updating the wrapper manually.
 
 `generateCapabilityPage(capability)` exists as a separate helper. It returns a single `GeneratedFile` for `app/{kebab-capability-name}/page.tsx`. Query pages call the corresponding generated query hook with `{}`. Action/job pages render a minimal form and call the corresponding mutation hook. These pages are best treated as examples or starting points.
 

@@ -100,12 +100,38 @@ function toText({ units, scale }: Scaled): string {
   return `${units < 0n ? '-' : ''}${digits.slice(0, point)}${scale > 0 ? `.${digits.slice(point)}` : ''}`;
 }
 
+const POW10_BIGINT: readonly bigint[] = [
+  1n,
+  10n,
+  100n,
+  1_000n,
+  10_000n,
+  100_000n,
+  1_000_000n,
+  10_000_000n,
+  100_000_000n,
+  1_000_000_000n,
+  10_000_000_000n,
+  100_000_000_000n,
+  1_000_000_000_000n,
+];
+
+const POW10_NUMBER: readonly number[] = [
+  1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000,
+  10_000_000_000, 100_000_000_000, 1_000_000_000_000,
+];
+
+// Values with at most 12 scaled decimal digits have |scaled| < 10^12, so accumulating into a
+// JS safe integer and flushing above 4.5e15 stays strictly below Number.MAX_SAFE_INTEGER
+// (9.007e15) with zero precision loss.
+const MAX_FAST_SCALED_DIGITS = 12;
+const SAFE_SUM_FLUSH_LIMIT = 4_500_000_000_000_000;
+
 function rescale(value: Scaled, scale: number): bigint {
   return value.units * 10n ** BigInt(scale - value.scale);
 }
 
-/** Compare two plain decimal strings by value. */
-export function compareDecimals(a: string, b: string): number {
+function compareDecimalsScaled(a: string, b: string): number {
   const left = toScaled(a);
   const right = toScaled(b);
   const scale = Math.max(left.scale, right.scale);
@@ -113,10 +139,218 @@ export function compareDecimals(a: string, b: string): number {
   return difference < 0n ? -1 : difference > 0n ? 1 : 0;
 }
 
+function isPlainDecimal(value: string): boolean {
+  const len = value.length;
+  if (len === 0) return false;
+  let i = 0;
+  const first = value.charCodeAt(0);
+  if (first === 45 || first === 43) {
+    i = 1;
+    if (len === 1) return false;
+  }
+  let seenDot = false;
+  let seenDigit = false;
+  for (; i < len; i++) {
+    const c = value.charCodeAt(i);
+    if (c >= 48 && c <= 57) {
+      seenDigit = true;
+    } else if (c === 46 && !seenDot) {
+      seenDot = true;
+    } else {
+      return false;
+    }
+  }
+  return seenDigit;
+}
+
+/** Compare two plain decimal strings by value. */
+export function compareDecimals(a: string, b: string): number {
+  if (a === b) {
+    if (isPlainDecimal(a)) return 0;
+    return compareDecimalsScaled(a, b);
+  }
+
+  // Single-pass ASCII validation + normalization for `a` (zero allocations).
+  const aLen = a.length;
+  if (aLen === 0) return compareDecimalsScaled(a, b);
+  let aStart = 0;
+  const aFirst = a.charCodeAt(0);
+  const aNeg = aFirst === 45;
+  if (aNeg || aFirst === 43) {
+    aStart = 1;
+    if (aLen === 1) return compareDecimalsScaled(a, b);
+  }
+  let aWholeStart = -1;
+  let aDot = -1;
+  let aFracEnd = -1;
+  let aHasDigit = false;
+  for (let i = aStart; i < aLen; i++) {
+    const c = a.charCodeAt(i);
+    if (c >= 48 && c <= 57) {
+      aHasDigit = true;
+      if (aDot === -1) {
+        if (aWholeStart === -1 && c !== 48) aWholeStart = i;
+      } else if (c !== 48) {
+        aFracEnd = i + 1;
+      }
+    } else if (c === 46 && aDot === -1) {
+      aDot = i;
+    } else {
+      return compareDecimalsScaled(a, b);
+    }
+  }
+  if (!aHasDigit) return compareDecimalsScaled(a, b);
+
+  // Single-pass ASCII validation + normalization for `b` (zero allocations).
+  const bLen = b.length;
+  if (bLen === 0) return compareDecimalsScaled(a, b);
+  let bStart = 0;
+  const bFirst = b.charCodeAt(0);
+  const bNeg = bFirst === 45;
+  if (bNeg || bFirst === 43) {
+    bStart = 1;
+    if (bLen === 1) return compareDecimalsScaled(a, b);
+  }
+  let bWholeStart = -1;
+  let bDot = -1;
+  let bFracEnd = -1;
+  let bHasDigit = false;
+  for (let i = bStart; i < bLen; i++) {
+    const c = b.charCodeAt(i);
+    if (c >= 48 && c <= 57) {
+      bHasDigit = true;
+      if (bDot === -1) {
+        if (bWholeStart === -1 && c !== 48) bWholeStart = i;
+      } else if (c !== 48) {
+        bFracEnd = i + 1;
+      }
+    } else if (c === 46 && bDot === -1) {
+      bDot = i;
+    } else {
+      return compareDecimalsScaled(a, b);
+    }
+  }
+  if (!bHasDigit) return compareDecimalsScaled(a, b);
+
+  const aZero = aWholeStart === -1 && aFracEnd === -1;
+  const bZero = bWholeStart === -1 && bFracEnd === -1;
+  if (aZero && bZero) return 0;
+  if (aZero) return bNeg ? 1 : -1;
+  if (bZero) return aNeg ? -1 : 1;
+  if (aNeg !== bNeg) return aNeg ? -1 : 1;
+
+  const sign = aNeg ? -1 : 1;
+  const aWholeEnd = aDot === -1 ? aLen : aDot;
+  const bWholeEnd = bDot === -1 ? bLen : bDot;
+  const aWholeLen = aWholeStart === -1 ? 0 : aWholeEnd - aWholeStart;
+  const bWholeLen = bWholeStart === -1 ? 0 : bWholeEnd - bWholeStart;
+  if (aWholeLen !== bWholeLen) {
+    return aWholeLen < bWholeLen ? -sign : sign;
+  }
+  for (let i = 0; i < aWholeLen; i++) {
+    const ca = a.charCodeAt(aWholeStart + i);
+    const cb = b.charCodeAt(bWholeStart + i);
+    if (ca !== cb) return ca < cb ? -sign : sign;
+  }
+
+  const aFracStart = aDot === -1 ? 0 : aDot + 1;
+  const bFracStart = bDot === -1 ? 0 : bDot + 1;
+  const aFracLen = aFracEnd === -1 ? 0 : aFracEnd - aFracStart;
+  const bFracLen = bFracEnd === -1 ? 0 : bFracEnd - bFracStart;
+  const minFrac = aFracLen < bFracLen ? aFracLen : bFracLen;
+  for (let i = 0; i < minFrac; i++) {
+    const ca = a.charCodeAt(aFracStart + i);
+    const cb = b.charCodeAt(bFracStart + i);
+    if (ca !== cb) return ca < cb ? -sign : sign;
+  }
+  if (aFracLen !== bFracLen) {
+    return aFracLen < bFracLen ? -sign : sign;
+  }
+  return 0;
+}
+
 /** Exact sum with `scale` decimals; `0` with `scale` decimals for no values. */
 export function sumDecimals(values: readonly string[], scale: number): string {
   let units = 0n;
-  for (const value of values) units += rescale(toScaled(value), scale);
+  let safeUnits = 0;
+  const allowSafeInt = Number.isInteger(scale) && scale >= 0 && scale <= MAX_FAST_SCALED_DIGITS;
+
+  for (let idx = 0; idx < values.length; idx++) {
+    const value = values[idx];
+    if (typeof value !== 'string') {
+      units += rescale(toScaled(value as unknown as string), scale);
+      continue;
+    }
+    const len = value.length;
+    if (len === 0) {
+      units += rescale(toScaled(value), scale);
+      continue;
+    }
+
+    const first = value.charCodeAt(0);
+    const neg = first === 45;
+    const start = neg || first === 43 ? 1 : 0;
+    if (start === len) {
+      units += rescale(toScaled(value), scale);
+      continue;
+    }
+
+    let dot = -1;
+    let valid = true;
+    let digits = 0;
+    let acc = 0;
+    for (let i = start; i < len; i++) {
+      const c = value.charCodeAt(i);
+      if (c >= 48 && c <= 57) {
+        digits += 1;
+        if (digits <= MAX_FAST_SCALED_DIGITS) {
+          acc = acc * 10 + (c - 48);
+        }
+      } else if (c === 46 && dot === -1) {
+        dot = i;
+      } else {
+        valid = false;
+        break;
+      }
+    }
+
+    if (!valid || digits === 0) {
+      units += rescale(toScaled(value), scale);
+      continue;
+    }
+
+    const fracLen = dot === -1 ? 0 : len - dot - 1;
+    const diff = scale - fracLen;
+    if (diff < 0) {
+      units += rescale(toScaled(value), scale);
+      continue;
+    }
+
+    if (allowSafeInt && digits + diff <= MAX_FAST_SCALED_DIGITS) {
+      const factor = POW10_NUMBER[diff] ?? 1;
+      const scaled = acc * factor;
+      safeUnits += neg ? -scaled : scaled;
+      if (safeUnits > SAFE_SUM_FLUSH_LIMIT || safeUnits < -SAFE_SUM_FLUSH_LIMIT) {
+        units += BigInt(safeUnits);
+        safeUnits = 0;
+      }
+      continue;
+    }
+
+    const raw =
+      dot === -1 ? BigInt(value) : BigInt(`${value.slice(start, dot)}${value.slice(dot + 1)}`);
+    const signed = dot === -1 ? raw : neg ? -raw : raw;
+    if (diff === 0) {
+      units += signed;
+    } else {
+      const factor = POW10_BIGINT[diff];
+      units += factor !== undefined ? signed * factor : signed * 10n ** BigInt(diff);
+    }
+  }
+
+  if (safeUnits !== 0) {
+    units += BigInt(safeUnits);
+  }
   return toText({ units, scale });
 }
 

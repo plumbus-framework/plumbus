@@ -70,7 +70,7 @@ policy: {
 }
 ```
 
-State lives on `ChatSession.behavioralState` (jsonb). Pre-turn the guard reads it; if any cooldown is active, the turn is `block`ed with a `notice: chat.cooldown_active` carrying `retryAfterSeconds`. Post-turn the guard increments counters for whichever triggers fired this turn.
+State lives on `ChatSession.behavioralState` (jsonb). Pre-turn the guard always reads fresh session state via `loadSession` right before enforcing cooldowns (plus merged cross-session user keys via `loadMergedUserBehavioralState` when any cooldown uses `scope: 'user'`), so a cooldown activated by a concurrent turn during preflight cannot be bypassed by an earlier session snapshot. If any cooldown is active, the turn is `block`ed with a `notice: chat.cooldown_active` carrying `retryAfterSeconds`. Post-turn the guard skips redundant session/user reads on normal turns where no trigger fired and no cooldown has expired; whenever a trigger fires or an expired cooldown needs pruning, it performs fresh reads before writing the updated `behavioralState`.
 
 Triggers:
 - `'refusal'` — the answer is out of scope after applying any preflight decision.

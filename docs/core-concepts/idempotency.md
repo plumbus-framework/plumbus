@@ -162,7 +162,7 @@ Because the store key is the canonical capability name plus principal, and the h
 
 | Store | Use |
 |---|---|
-| `createInMemoryIdempotencyStore({ defaultTtlMs?, maxEntries? })` | Development, tests, single-instance. Process-local, lost on restart, bounded (10 000 entries, 24h default TTL). Default for `registerApiRoutes` and the MCP server; both warn once in production. |
+| `createInMemoryIdempotencyStore({ defaultTtlMs?, maxEntries? })` | Development, tests, single-instance. Process-local, lost on restart, bounded (10 000 entries, 24h default TTL). Uses an indexed binary min-heap for O(k log N) expiry pruning (skipping permanent records) and an intrusive doubly-linked FIFO list for O(1) completion-order eviction while never evicting in-flight claims. Default for `registerApiRoutes` and the MCP server; both warn once in production. |
 | `createPostgresIdempotencyStore(db, options?)` | Production. Durable and shared across instances. Needs the opt-in `idempotencyEntity` table. |
 
 Pass the **same** store to every transport, and give the Postgres store **its own small connection pool**:

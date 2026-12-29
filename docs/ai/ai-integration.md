@@ -469,6 +469,8 @@ When an adapter returns `cost` on `ProviderResponse` / stream `done` (Bedrock), 
 
 In multi-provider mode the API and workers call `resolveAiOverrides(db)` from
 `app/server.ts` before each `generate`, `generateWithUsage` and `streamGenerate`.
+For pricing and usage records, a blank response model falls back to the adapter’s default model, then the adapter name. A nonempty requested model takes precedence.
+
 Explicit call parameters win, followed by per-prompt overrides, the prompt's
 `model` fields and finally the default model and provider. The hook can replace
 individual prompt entries or change either default for that invocation. Returning

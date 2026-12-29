@@ -11,7 +11,12 @@ import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import { parseDurationToMs, resolveRetryPolicy, retryDelay } from '../config/index.js';
-import { FlowCancelledError, FlowStepAbandonedError, LeaseLostError } from '../errors/index.js';
+import {
+  DataInternalError,
+  FlowCancelledError,
+  FlowStepAbandonedError,
+  LeaseLostError,
+} from '../errors/index.js';
 import { createStructuredLogger } from '../observability/metrics.js';
 import type { EventQueue } from '../events/queue.js';
 import type { AuditService } from '../types/audit.js';
@@ -1291,7 +1296,15 @@ export function createFlowEngine(config: FlowEngineConfig) {
       );
     }
     const baseQuery = db
-      .select({ id: flowExecutionsTable.id, leaseToken: flowExecutionsTable.leaseToken })
+      .select({
+        id: flowExecutionsTable.id,
+        flowName: flowExecutionsTable.flowName,
+        currentStep: flowExecutionsTable.currentStep,
+        leaseToken: flowExecutionsTable.leaseToken,
+        waitKind: flowExecutionsTable.waitKind,
+        retryCount: flowExecutionsTable.retryCount,
+        correlationId: flowExecutionsTable.correlationId,
+      })
       .from(flowExecutionsTable)
       .where(
         and(
@@ -1304,16 +1317,205 @@ export function createFlowEngine(config: FlowEngineConfig) {
       options?.limit !== undefined
         ? await baseQuery.limit(Math.max(1, Math.floor(options.limit)))
         : await baseQuery;
-    const resumed: string[] = [];
+    if (waiting.length === 0) return [];
+
+    interface WaitingBatchItem {
+      id: string;
+      leaseToken: string | null;
+      correlationId: string | null;
+    }
+    interface WaitingGroup {
+      nextStep: string | undefined;
+      retryCount: number;
+      isNullToken: boolean;
+      rows: WaitingBatchItem[];
+    }
+
+    const groups = new Map<string, WaitingGroup>();
+    let firstUnregisteredFlow: string | undefined;
     for (const row of waiting) {
-      try {
-        await resumeExecution(row.id, signal, row.leaseToken, scope);
-        resumed.push(row.id);
-      } catch (error) {
-        if (!(error instanceof LeaseLostError)) throw error;
+      const flow = registry.get(row.flowName);
+      if (!flow) {
+        firstUnregisteredFlow ??= row.flowName;
+        continue;
+      }
+      const nextStep = getNextStepName(flow.steps, row.currentStep ?? '');
+      const nextRetryCount = row.waitKind === 'retry' ? row.retryCount : 0;
+      const isNullToken = row.leaseToken == null;
+      const key = `${nextStep ?? '\0NONE'}\0${nextRetryCount}\0${isNullToken ? 'null' : 'tok'}`;
+      let group = groups.get(key);
+      if (!group) {
+        group = { nextStep, retryCount: nextRetryCount, isNullToken, rows: [] };
+        groups.set(key, group);
+      }
+      group.rows.push({
+        id: row.id,
+        leaseToken: row.leaseToken,
+        correlationId: row.correlationId,
+      });
+    }
+
+    const RESUME_BATCH_SIZE = 500;
+    const WAKE_CONCURRENCY = 64;
+    const resumedIds: string[] = [];
+    let batchWhereSupportsReturning = true;
+
+    async function wakeChunk(
+      chunkResumed: Array<{ id: string; correlationId: string | null }>,
+    ): Promise<void> {
+      for (const item of chunkResumed) {
+        resumedIds.push(item.id);
+      }
+      if (!onFlowStepEnqueue || chunkResumed.length === 0) return;
+      for (let j = 0; j < chunkResumed.length; j += WAKE_CONCURRENCY) {
+        const wakeBatch = chunkResumed.slice(j, j + WAKE_CONCURRENCY);
+        await Promise.all(
+          wakeBatch.map((item) => maybeEnqueueFlowStep(item.id, item.correlationId)),
+        );
       }
     }
-    return resumed;
+
+    for (const group of groups.values()) {
+      for (let i = 0; i < group.rows.length; i += RESUME_BATCH_SIZE) {
+        const chunk = group.rows.slice(i, i + RESUME_BATCH_SIZE);
+        const chunkResumed: Array<{ id: string; correlationId: string | null }> = [];
+        const now = new Date();
+        const setPayload: FlowExecutionUpdate & { updatedAt: Date } = {
+          status: FlowStatus.Created,
+          currentStep: group.nextStep ?? null,
+          retryCount: group.retryCount,
+          ...(signal !== undefined ? { state: signal } : {}),
+          waitingForEvent: null,
+          wakeAt: null,
+          leaseOwner: null,
+          leaseToken: null,
+          leaseExpiresAt: null,
+          waitKind: null,
+          updatedAt: now,
+        };
+
+        const runSingleUpdate = async (
+          item: WaitingBatchItem,
+          builder = db.update(flowExecutionsTable).set(setPayload),
+        ) => {
+          const singleQuery = builder.where(
+            and(
+              eq(flowExecutionsTable.id, item.id),
+              item.leaseToken
+                ? eq(flowExecutionsTable.leaseToken, item.leaseToken)
+                : isNull(flowExecutionsTable.leaseToken),
+              eq(flowExecutionsTable.status, FlowStatus.Waiting),
+              eq(flowExecutionsTable.waitingForEvent, eventType),
+              scope ? tenantPredicate(scope.tenantId) : undefined,
+            ),
+          );
+          if (typeof (singleQuery as { returning?: unknown }).returning === 'function') {
+            const updated = await singleQuery.returning({
+              id: flowExecutionsTable.id,
+              correlationId: flowExecutionsTable.correlationId,
+            });
+            for (const row of updated) {
+              chunkResumed.push({ id: row.id, correlationId: row.correlationId });
+            }
+          } else {
+            const result = await singleQuery;
+            if (getRowsAffected(result) > 0) {
+              chunkResumed.push({ id: item.id, correlationId: item.correlationId });
+            }
+          }
+        };
+
+        const setBuilder = db.update(flowExecutionsTable).set(setPayload);
+        const setSupportsReturning =
+          batchWhereSupportsReturning &&
+          typeof (setBuilder as { returning?: unknown }).returning === 'function';
+
+        try {
+          if (chunk.length === 1 && chunk[0]) {
+            await runSingleUpdate(chunk[0], setBuilder);
+          } else if (setSupportsReturning) {
+            const identityPredicate = group.isNullToken
+              ? and(
+                  inArray(
+                    flowExecutionsTable.id,
+                    chunk.map((item) => item.id),
+                  ),
+                  isNull(flowExecutionsTable.leaseToken),
+                )
+              : sql`(${flowExecutionsTable.id}, ${flowExecutionsTable.leaseToken}) IN (${sql.join(
+                  chunk.map((item) => sql`(${item.id}, ${item.leaseToken})`),
+                  sql`, `,
+                )})`;
+
+            const whereResult = setBuilder.where(
+              and(
+                identityPredicate,
+                eq(flowExecutionsTable.status, FlowStatus.Waiting),
+                eq(flowExecutionsTable.waitingForEvent, eventType),
+                scope ? tenantPredicate(scope.tenantId) : undefined,
+              ),
+            );
+
+            if (typeof (whereResult as { returning?: unknown })?.returning === 'function') {
+              const updated = await whereResult.returning({
+                id: flowExecutionsTable.id,
+                correlationId: flowExecutionsTable.correlationId,
+              });
+              for (const row of updated) {
+                chunkResumed.push({ id: row.id, correlationId: row.correlationId });
+              }
+            } else {
+              batchWhereSupportsReturning = false;
+              const isLazyQuery =
+                typeof (whereResult as { then?: unknown })?.then === 'function' &&
+                !(whereResult instanceof Promise);
+              if (isLazyQuery) {
+                // Lazy builder did not execute yet: run per-row guarded updates so
+                // partial updates are tracked accurately without dropping any row.
+                for (const item of chunk) {
+                  await runSingleUpdate(item);
+                }
+              } else {
+                // Eager builder already executed the batch update: if every candidate was
+                // updated we know the exact set; for a partial update without `.returning()`
+                // no subsequent SELECT can distinguish our rows from concurrent same-ms
+                // resumes or claims, so fail closed and let the DB poll loop recover them.
+                const result = await whereResult;
+                const affected = getRowsAffected(result);
+                if (affected >= chunk.length) {
+                  for (const item of chunk) {
+                    chunkResumed.push({ id: item.id, correlationId: item.correlationId });
+                  }
+                } else if (affected > 0) {
+                  throw new DataInternalError(
+                    'Could not determine which waiting flows were resumed',
+                    { eventType, candidates: chunk.length, affected },
+                  );
+                }
+              }
+            }
+          } else {
+            // Adapter lacks .returning(): fall back to individual guarded updates so concurrently
+            // cancelled/superseded executions are never falsely reported or awakened.
+            for (let j = 0; j < chunk.length; j++) {
+              const item = chunk[j];
+              if (!item) continue;
+              await runSingleUpdate(item, j === 0 ? setBuilder : undefined);
+            }
+          }
+        } finally {
+          // Per-row updates commit one by one: wake the rows already committed even
+          // when a later row in the chunk fails, then let the error propagate.
+          await wakeChunk(chunkResumed);
+        }
+      }
+    }
+
+    if (firstUnregisteredFlow !== undefined) {
+      throw new Error(`Flow "${firstUnregisteredFlow}" not registered`);
+    }
+
+    return resumedIds;
   }
 
   /**

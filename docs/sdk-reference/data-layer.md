@@ -53,12 +53,16 @@ const allEntities = registry.getAllEntities();
 const allTables = registry.getAllTables();
 
 // Create data service for execution context
+// Returns a lazy Proxy over the registered entities: each repository is
+// instantiated on first access and memoized for the lifetime of the DataService.
 const dataService = registry.createDataService({
   db: drizzleInstance,
   auth: authContext,
   audit: auditService,
 });
 ```
+
+`createDataService` returns a lazy `Proxy` over the entities registered at call time, instantiating and memoizing each entity's `Repository` on first property access while preserving standard object semantics (`Object.keys`, `in`, spread, descriptors, `Object.preventExtensions`/`seal`/`freeze`, and prototype inheritance).
 
 ### `bypassTenantScope`
 
@@ -439,7 +443,7 @@ Applies all pending migrations in order:
 plumbus migrate apply
 ```
 
-Plumbus matches each journal entry to one history row using the SQL hash and the journal timestamp (`when`, stored as `created_at`). Creating, dropping and recreating the same index therefore runs both creation steps, even when the SQL is identical. Keep published timestamps and SQL unchanged. A legacy row with a null timestamp counts once toward the earliest unmatched entry with the same hash. Reconciliation and rollback use the same matching rules.
+Plumbus matches each journal entry to one history row using the SQL hash and the journal timestamp (`when`, stored as `created_at`). Creating, dropping and recreating the same index therefore runs both creation steps, even when the SQL is identical. Keep published timestamps and SQL unchanged. Exact hash and timestamp matches take priority across the entire journal. A remaining history row with a missing or changed timestamp counts once toward the earliest unmatched entry with identical SQL. A timestamp edit alone therefore cannot cause the same statement to run again. Reconciliation and rollback use the same matching rules.
 
 If a repeated entry is missing before an already applied journal entry, `applyMigrations` raises a validation error naming the affected tags before executing any pending SQL. This protects later data changes from out-of-order replay. Use `readPendingMigrations` to inspect the gap. Only call `reconcileMigrationHistory` after independently verifying that the schema and data reflect the intended effects of every pending migration. It records all pending entries without executing their SQL.
 

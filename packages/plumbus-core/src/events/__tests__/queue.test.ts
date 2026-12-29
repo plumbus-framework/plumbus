@@ -3,7 +3,11 @@ import type { EventEnvelope } from '../../types/event.js';
 import {
   createInMemoryQueue,
   createRedisQueue,
+  getAttemptedPublishCount,
+  getConfirmedPublishedCount,
+  isAmbiguousPublishError,
   leaseRenewalIntervalMs,
+  QueueBatchPublishError,
   type RedisClient,
   RedisQueueScripts,
 } from '../queue.js';
@@ -101,14 +105,52 @@ describe('InMemoryQueue', () => {
     await queue.close();
     expect(count).toBe(2000);
   });
+
+  it('publishMany delivers multiple envelopes in FIFO order to all subscribers', async () => {
+    const queue = createInMemoryQueue();
+    const receivedA: string[] = [];
+    const receivedB: string[] = [];
+    queue.subscribe(async (e) => {
+      receivedA.push(e.id);
+    });
+    queue.subscribe(async (e) => {
+      receivedB.push(e.id);
+    });
+
+    await queue.publishMany?.([
+      makeEnvelope({ id: 'evt-1' }),
+      makeEnvelope({ id: 'evt-2' }),
+      makeEnvelope({ id: 'evt-3' }),
+    ]);
+    await queue.close();
+
+    expect(receivedA).toEqual(['evt-1', 'evt-2', 'evt-3']);
+    expect(receivedB).toEqual(['evt-1', 'evt-2', 'evt-3']);
+  });
+
+  it('publishMany throws after close and no-ops on empty array while open', async () => {
+    const queue = createInMemoryQueue();
+    const received: string[] = [];
+    queue.subscribe(async (e) => {
+      received.push(e.id);
+    });
+    await queue.publishMany?.([]);
+    expect(received).toEqual([]);
+    await queue.close();
+    await expect(queue.publishMany?.([makeEnvelope()])).rejects.toThrow('closed');
+  });
 });
 
 // Minimal Redis client over in-memory lists so the lease-renewal timer can be
 // tested without a live Redis server. Only the scripts createRedisQueue uses
 // are implemented.
-function createFakeRedisClient(): RedisClient & { renewCount: () => number } {
+function createFakeRedisClient(): RedisClient & {
+  renewCount: () => number;
+  lpushCalls: () => number;
+} {
   const lists = new Map<string, string[]>();
   let renews = 0;
+  let lpushCount = 0;
   const list = (key: string): string[] => {
     let entries = lists.get(key);
     if (!entries) {
@@ -119,8 +161,13 @@ function createFakeRedisClient(): RedisClient & { renewCount: () => number } {
   };
   return {
     async lpush(key, ...values) {
-      list(key).unshift(...values);
-      return values.length;
+      lpushCount++;
+      const entries = list(key);
+      // Match Redis LPUSH semantics: push left-to-right onto head of list.
+      for (const value of values) {
+        entries.unshift(value);
+      }
+      return entries.length;
     },
     async lrem(key, count, value) {
       const entries = list(key);
@@ -172,6 +219,7 @@ function createFakeRedisClient(): RedisClient & { renewCount: () => number } {
     },
     async quit() {},
     renewCount: () => renews,
+    lpushCalls: () => lpushCount,
   };
 }
 
@@ -244,6 +292,240 @@ describe('RedisQueue lease renewal', () => {
     await vi.advanceTimersByTimeAsync(1000);
     expect(received).toEqual(['evt-1', 'evt-2', 'evt-3', 'evt-4', 'evt-5']);
 
+    await queue.close();
+  });
+
+  it('publishMany pushes a batch in a single LPUSH while preserving FIFO dequeue order', async () => {
+    const client = createFakeRedisClient();
+    const queue = createRedisQueue(client, {
+      prefix: 'batch-pub',
+      ownsClient: false,
+      pollIntervalMs: 1000,
+      maxBatchPerTick: 10,
+    });
+    const received: string[] = [];
+    queue.subscribe(async (envelope) => {
+      received.push(envelope.id);
+    });
+
+    await queue.publishMany?.([
+      makeEnvelope({ id: 'evt-1' }),
+      makeEnvelope({ id: 'evt-2' }),
+      makeEnvelope({ id: 'evt-3' }),
+    ]);
+    expect(client.lpushCalls()).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(received).toEqual(['evt-1', 'evt-2', 'evt-3']);
+
+    // Empty batch does not issue an LPUSH
+    await queue.publishMany?.([]);
+    expect(client.lpushCalls()).toBe(1);
+
+    await queue.close();
+    await expect(queue.publishMany?.([makeEnvelope()])).rejects.toThrow('Queue is closed');
+  });
+
+  it('publishMany rejects atomically without partial LPUSH when serialization fails', async () => {
+    const client = createFakeRedisClient();
+    const queue = createRedisQueue(client, {
+      prefix: 'batch-poison',
+      ownsClient: false,
+    });
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+
+    await expect(
+      queue.publishMany?.([
+        makeEnvelope({ id: 'evt-ok' }),
+        makeEnvelope({ id: 'evt-bad', payload: circular }),
+      ]),
+    ).rejects.toThrow();
+    expect(client.lpushCalls()).toBe(0);
+    expect(await client.lrange('batch-poison:pending', 0, -1)).toEqual([]);
+
+    await queue.close();
+  });
+
+  it('publishMany chunks batches over 500 envelopes while preserving FIFO order', async () => {
+    const client = createFakeRedisClient();
+    const queue = createRedisQueue(client, {
+      prefix: 'batch-chunk',
+      ownsClient: false,
+      pollIntervalMs: 1000,
+      maxBatchPerTick: 1000,
+    });
+    const received: string[] = [];
+    queue.subscribe(async (envelope) => {
+      received.push(envelope.id);
+    });
+
+    const envelopes = Array.from({ length: 550 }, (_, i) => makeEnvelope({ id: `evt-${i}` }));
+    await queue.publishMany?.(envelopes);
+    expect(client.lpushCalls()).toBe(2);
+
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(received).toHaveLength(550);
+    expect(received[0]).toBe('evt-0');
+    expect(received[549]).toBe('evt-549');
+
+    await queue.close();
+  });
+
+  it('reports durable flag accurately on in-memory vs redis queues', async () => {
+    const mem = createInMemoryQueue();
+    const client = createFakeRedisClient();
+    const redis = createRedisQueue(client, { prefix: 'durable-flag', ownsClient: false });
+    expect(mem.durable).toBe(false);
+    expect(redis.durable).toBe(true);
+    await mem.close();
+    await redis.close();
+  });
+
+  it('publishMany reports confirmed prefix count in QueueBatchPublishError when chunk 2 rejects', async () => {
+    const client = createFakeRedisClient();
+    const baseLpush = client.lpush.bind(client);
+    let call = 0;
+    client.lpush = async (key, ...values) => {
+      call++;
+      if (call === 2) {
+        const err = Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' });
+        throw err;
+      }
+      return baseLpush(key, ...values);
+    };
+    const queue = createRedisQueue(client, {
+      prefix: 'batch-partial-fail',
+      ownsClient: false,
+    });
+
+    const envelopes = Array.from({ length: 620 }, (_, i) => makeEnvelope({ id: `evt-${i}` }));
+    let caught: unknown;
+    try {
+      await queue.publishMany?.(envelopes);
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(QueueBatchPublishError);
+    expect((caught as QueueBatchPublishError).publishedCount).toBe(500);
+    expect((caught as QueueBatchPublishError).attemptedCount).toBe(620);
+    expect(getConfirmedPublishedCount(caught, envelopes.length)).toBe(500);
+    expect(getAttemptedPublishCount(caught, envelopes.length, 500)).toBe(620);
+    expect(isAmbiguousPublishError(caught)).toBe(true);
+    // Chunk 1 (500 envelopes) is already stored in Redis.
+    expect(await client.lrange('batch-partial-fail:pending', 0, -1)).toHaveLength(500);
+
+    await queue.close();
+  });
+
+  it('publishMany reports attemptedCount = 500 when chunk 1 times out on a 620-envelope batch', async () => {
+    const client = createFakeRedisClient();
+    client.lpush = async () => {
+      throw Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' });
+    };
+    const queue = createRedisQueue(client, {
+      prefix: 'batch-chunk1-fail',
+      ownsClient: false,
+    });
+
+    const envelopes = Array.from({ length: 620 }, (_, i) => makeEnvelope({ id: `evt-${i}` }));
+    let caught: unknown;
+    try {
+      await queue.publishMany?.(envelopes);
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(QueueBatchPublishError);
+    expect((caught as QueueBatchPublishError).publishedCount).toBe(0);
+    expect((caught as QueueBatchPublishError).attemptedCount).toBe(500);
+    expect(getConfirmedPublishedCount(caught, envelopes.length)).toBe(0);
+    expect(getAttemptedPublishCount(caught, envelopes.length, 0)).toBe(500);
+    expect(getAttemptedPublishCount(new Error('no boundary'), envelopes.length, 0)).toBe(620);
+
+    await queue.close();
+  });
+
+  it('classifies ambiguous timeout/connection errors vs definite rejections', () => {
+    expect(isAmbiguousPublishError(Object.assign(new Error('boom'), { code: 'ETIMEDOUT' }))).toBe(
+      true,
+    );
+    expect(isAmbiguousPublishError(new Error('Command timed out after 5000ms'))).toBe(true);
+    expect(isAmbiguousPublishError(new Error('ECONNRESET'))).toBe(true);
+    expect(isAmbiguousPublishError(new Error('Socket closed unexpectedly'))).toBe(true);
+    expect(isAmbiguousPublishError(new Error('poison payload rejected'))).toBe(false);
+    expect(isAmbiguousPublishError(new TypeError('Converting circular structure to JSON'))).toBe(
+      false,
+    );
+    expect(isAmbiguousPublishError(new Error('WRONGTYPE Operation against wrong key'))).toBe(false);
+  });
+
+  it('in-memory publishMany reports counts when a subscriber throws synchronously', async () => {
+    const queue = createInMemoryQueue();
+    const attempted: string[] = [];
+    const cause = new Error('sync boom');
+    queue.subscribe((envelope) => {
+      attempted.push(envelope.id);
+      if (envelope.id === 'evt-2') throw cause;
+      return Promise.resolve();
+    });
+
+    await expect(
+      queue.publishMany?.(['evt-1', 'evt-2', 'evt-3'].map((id) => makeEnvelope({ id }))),
+    ).rejects.toMatchObject({
+      name: 'QueueBatchPublishError',
+      message: 'sync boom',
+      publishedCount: 1,
+      attemptedCount: 2,
+      cause,
+    });
+    expect(attempted).toEqual(['evt-1', 'evt-2']);
+    // A single publish still surfaces the original error, so the caller can retry it.
+    await expect(queue.publish(makeEnvelope({ id: 'evt-2' }))).rejects.toBe(cause);
+    await queue.close();
+  });
+
+  it('in-memory publishMany stops before the next envelope when shouldContinue turns false', async () => {
+    const queue = createInMemoryQueue();
+    const received: string[] = [];
+    queue.subscribe(async (envelope) => {
+      received.push(envelope.id);
+    });
+
+    await expect(
+      queue.publishMany?.(
+        ['evt-1', 'evt-2', 'evt-3'].map((id) => makeEnvelope({ id })),
+        { shouldContinue: () => received.length < 2 },
+      ),
+    ).rejects.toMatchObject({ publishedCount: 2, attemptedCount: 2 });
+    expect(received).toEqual(['evt-1', 'evt-2']);
+    await queue.close();
+  });
+
+  it('Redis publishMany checks shouldContinue before every LPUSH chunk', async () => {
+    const client = createFakeRedisClient();
+    const queue = createRedisQueue(client, { prefix: 'batch-stop', ownsClient: false });
+    const envelopes = Array.from({ length: 520 }, (_, i) => makeEnvelope({ id: `evt-${i}` }));
+
+    await expect(
+      queue.publishMany?.(envelopes, { shouldContinue: () => false }),
+    ).rejects.toMatchObject({ publishedCount: 0, attemptedCount: 0 });
+    expect(client.lpushCalls()).toBe(0);
+
+    let caught: unknown;
+    try {
+      await queue.publishMany?.(envelopes, { shouldContinue: () => client.lpushCalls() < 1 });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(QueueBatchPublishError);
+    expect(caught).toMatchObject({ publishedCount: 500, attemptedCount: 500 });
+    expect(isAmbiguousPublishError(caught)).toBe(false);
+    expect(client.lpushCalls()).toBe(1);
+
+    await queue.publishMany?.(envelopes, { shouldContinue: () => true });
+    expect(client.lpushCalls()).toBe(3);
     await queue.close();
   });
 });

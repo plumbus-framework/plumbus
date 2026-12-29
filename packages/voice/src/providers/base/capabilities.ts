@@ -48,6 +48,13 @@ export interface TTSProviderCapabilities extends ProviderDescriptor {
   deliveryMode: DeliveryMode;
   languageBoost?: boolean;
   hebrewQuality?: 'strong' | 'good' | 'limited' | 'unknown';
+  /**
+   * Maximum number of concurrent `synthesizeStream` calls this provider safely
+   * supports (for example, `2` for bounded 1-sentence lookahead prefetching).
+   * Defaults to `1` (strictly serial synthesis) so stateful single-socket
+   * providers are never driven concurrently unless they explicitly opt in.
+   */
+  maxConcurrentSynthesis?: number;
 }
 
 export interface TransportProviderCapabilities extends ProviderDescriptor {

@@ -26,6 +26,7 @@ import type { ChatDefinition } from '../types/chat.js';
 import type { ChatSourceRef } from '../types/context.js';
 import type { ChatEvent } from '../types/event.js';
 import type { GuardState } from '../types/policy.js';
+import type { ChatTurnRow } from '../types/session.js';
 import type { ChatNestedAiCall, ToolExecutionRecord } from '../types/tool.js';
 import {
   type BoundChatTool,
@@ -150,6 +151,21 @@ function toolAiOverrideCompatibilityFailure(
     };
   }
   return undefined;
+}
+
+async function persistTurnPair(
+  sessionStore: ChatSessionStore,
+  ctx: ExecutionContext,
+  userTurn: Omit<ChatTurnRow, 'id'>,
+  assistantTurn: Omit<ChatTurnRow, 'id'>,
+  opts: { persistContent: boolean },
+): Promise<void> {
+  if (typeof sessionStore.appendTurnPair === 'function') {
+    await sessionStore.appendTurnPair(ctx, userTurn, assistantTurn, opts);
+    return;
+  }
+  await sessionStore.appendTurn(ctx, userTurn, opts);
+  await sessionStore.appendTurn(ctx, assistantTurn, opts);
 }
 
 export async function* runChatTurn(
@@ -553,7 +569,8 @@ export async function* runChatTurn(
       // A rejected turn can still have billable scope and tool calls.
       const recordFailedTurn = async () => {
         if (saveToDb) {
-          await sessionStore.appendTurn(
+          await persistTurnPair(
+            sessionStore,
             ctx,
             {
               sessionId: args.sessionId,
@@ -571,10 +588,6 @@ export async function* runChatTurn(
               recordedAt: ctx.time.now(),
               userId: session.userId,
             },
-            { persistContent: persistence !== 'client' },
-          );
-          await sessionStore.appendTurn(
-            ctx,
             {
               sessionId: args.sessionId,
               ...(session.tenantId ? { tenantId: session.tenantId } : {}),
@@ -1236,7 +1249,8 @@ export async function* runChatTurn(
       // service's AICostContext (independent of this code path). Behavioral
       // state lives in clientHistory which the client re-sends each turn.
       if (saveToDb && !proposalCommitted) {
-        await sessionStore.appendTurn(
+        await persistTurnPair(
+          sessionStore,
           ctx,
           {
             sessionId: args.sessionId,
@@ -1254,11 +1268,6 @@ export async function* runChatTurn(
             recordedAt: ctx.time.now(),
             userId: session.userId,
           },
-          { persistContent: persistence !== 'client' },
-        );
-
-        await sessionStore.appendTurn(
-          ctx,
           {
             sessionId: args.sessionId,
             ...(session.tenantId ? { tenantId: session.tenantId } : {}),
