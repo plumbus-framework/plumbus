@@ -1,5 +1,5 @@
 import { createRequire } from 'node:module';
-import type { Command } from 'commander';
+import { Command } from 'commander';
 import { describe, expect, it, vi } from 'vitest';
 import { createCli } from '../cli.js';
 
@@ -141,6 +141,116 @@ describe('CLI', () => {
       program.exitOverride();
       await program.parseAsync(['node', 'plumbus', 'db', 'create']);
       expect(mockedAssert).toHaveBeenCalled();
+    });
+  });
+
+  describe('lazy command registration parity & dispatch', () => {
+    function snapshotCommandTree(cmd: Command): Record<string, unknown> {
+      const internal = cmd as unknown as {
+        _defaultCommandName?: string;
+        _allowUnknownOption?: boolean;
+        _allowExcessArguments?: boolean;
+      };
+      return {
+        name: cmd.name(),
+        aliases: cmd.aliases(),
+        description: cmd.description(),
+        defaultCommandName: internal._defaultCommandName ?? null,
+        allowUnknownOption: Boolean(internal._allowUnknownOption),
+        allowExcessArguments: Boolean(internal._allowExcessArguments),
+        args: cmd.registeredArguments.map((a) => ({
+          name: a.name(),
+          required: a.required,
+          variadic: a.variadic,
+          description: a.description,
+          defaultValue: a.defaultValue,
+        })),
+        options: cmd.options.map((o) => ({
+          flags: o.flags,
+          description: o.description,
+          defaultValue: o.defaultValue,
+          required: o.required,
+          mandatory: o.mandatory,
+        })),
+        commands: cmd.commands.map((sub) => snapshotCommandTree(sub)),
+      };
+    }
+
+    it('matches eager command registration tree 100% (drift guard)', async () => {
+      const cmds = await import('../commands/index.js');
+      const eager = new Command()
+        .name('plumbus')
+        .description('Plumbus Framework CLI — AI-native, contract-driven TypeScript applications')
+        .version(pkg.version);
+
+      cmds.registerCreateCommand(eager);
+      cmds.registerInitCommand(eager);
+      cmds.registerCapabilityCommand(eager);
+      cmds.registerFlowCommand(eager);
+      cmds.registerEntityCommand(eager);
+      cmds.registerEventCommand(eager);
+      cmds.registerPromptCommand(eager);
+      cmds.registerGenerateCommand(eager);
+      cmds.registerMcpCommand(eager);
+      cmds.registerPaymentsCommand(eager);
+      cmds.registerVoiceCommand(eager);
+      cmds.registerApiCommand(eager);
+      cmds.registerMigrateCommand(eager);
+      cmds.registerDbCommand(eager);
+      cmds.registerVerifyCommand(eager);
+      cmds.registerCertifyCommand(eager);
+      cmds.registerAgentCommand(eager);
+      cmds.registerRagCommand(eager);
+      cmds.registerRunCommand(eager);
+      cmds.registerSeedCommand(eager);
+      cmds.registerUiCommand(eager);
+      cmds.registerBrowserExtensionCommand(eager);
+      cmds.registerUpgradeCommand(eager);
+      cmds.registerDoctorCommand(eager);
+      cmds.registerDevCommand(eager);
+      cmds.registerStartCommand(eager);
+      cmds.registerWorkerCommand(eager);
+      cmds.registerTestCommand(eager);
+      cmds.registerTranslationCommand(eager);
+      cmds.registerE2ECommand(eager);
+
+      const lazy = createCli();
+      expect(snapshotCommandTree(lazy)).toEqual(snapshotCommandTree(eager));
+    });
+
+    it('preserves repeatable option collection on lazy mcp serve', async () => {
+      const program = createCli();
+      let capturedHosts: string[] | undefined;
+      findSubcommand(program, 'mcp', 'serve')?.action((opts: { allowedHost?: string[] }) => {
+        capturedHosts = opts.allowedHost;
+      });
+      program.exitOverride();
+      await program.parseAsync([
+        'node',
+        'plumbus',
+        'mcp',
+        'serve',
+        '--http',
+        '--allowed-host',
+        'a.example.com',
+        '--allowed-host',
+        'b.example.com',
+      ]);
+      expect(capturedHosts).toEqual(['a.example.com', 'b.example.com']);
+    });
+
+    it('dynamically imports and dispatches a real command on demand (upgrade --dry-run)', async () => {
+      const mockedAssert = await getMockedAssert();
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      try {
+        const program = createCli();
+        program.exitOverride();
+        await program.parseAsync(['node', 'plumbus', 'upgrade', '--dry-run']);
+        expect(mockedAssert).toHaveBeenCalledTimes(1);
+        expect(logSpy).toHaveBeenCalled();
+      } finally {
+        logSpy.mockRestore();
+      }
     });
   });
 });

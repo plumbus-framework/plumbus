@@ -161,4 +161,159 @@ describe('createTranslationService', () => {
     const service = createTranslationService(registry, 'en');
     expect(service.t('common.greeting', { name: 'Alice' })).toBe('Hello Alice');
   });
+
+  it('invalidates cached entries on dynamic re-registration for registry and bound services', () => {
+    const registry = new TranslationRegistry();
+    registry.register(commonTranslation);
+
+    const heService = createTranslationService(registry, 'he');
+    const frService = createTranslationService(registry, 'fr');
+
+    expect(registry.t('en', 'common.greeting', { name: 'A' })).toBe('Hello A');
+    expect(heService.t('common.greeting', { name: 'A' })).toBe('שלום A');
+    // Unknown locale falls back to defaultLocale ("en")
+    expect(frService.t('common.greeting', { name: 'A' })).toBe('Hello A');
+
+    // Re-register updated namespace with new template and new "fr" locale
+    registry.register(
+      defineTranslation({
+        name: 'common',
+        defaultLocale: 'en',
+        locales: ['en', 'he', 'fr'],
+        messages: {
+          en: {
+            greeting: 'Hi {name}!',
+            farewell: 'Bye',
+          },
+          he: {
+            greeting: 'היי {name}!',
+            farewell: 'ביי',
+          },
+          fr: {
+            greeting: 'Bonjour {name}!',
+            farewell: 'Au revoir',
+          },
+        },
+      }),
+    );
+
+    expect(registry.t('en', 'common.greeting', { name: 'A' })).toBe('Hi A!');
+    expect(heService.t('common.greeting', { name: 'A' })).toBe('היי A!');
+    expect(frService.t('common.greeting', { name: 'A' })).toBe('Bonjour A!');
+    // Removed key now returns key as-is
+    expect(heService.t('common.items', { count: 2 })).toBe('common.items');
+  });
+
+  it('handles plural edge cases: negative, zero, float, numeric/non-numeric strings, multiple #, exact match, missing param', () => {
+    const edgeDef = defineTranslation({
+      name: 'edge',
+      defaultLocale: 'en',
+      locales: ['en'],
+      messages: {
+        en: {
+          noZero: '{count, plural, one {# item} other {# items}}',
+          multiHash: '{count, plural, one {# of # item} other {# of # items}}',
+          exactMatch: '{count, plural, =0 {Empty} =-1 {Negative one} one {# item} other {# items}}',
+          emptyBranches: '{count, plural, }',
+          selectNoOther: '{role, select, admin {Admin}}',
+          selectEmpty: '{role, select, }',
+          fourParams: '{a}-{b}-{c}-{d}-{a}',
+          unclosed: 'Hello {name',
+          emptyBrace: 'Hello {}',
+          staticText: 'Static value',
+          empty: '',
+        },
+      },
+    });
+
+    const registry = new TranslationRegistry();
+    registry.register(edgeDef);
+    const svc = createTranslationService(registry, 'en');
+
+    // Negative, zero (without zero branch -> falls back to other), float, strings, missing
+    expect(svc.t('edge.noZero', { count: -3 })).toBe('-3 items');
+    expect(svc.t('edge.noZero', { count: 0 })).toBe('0 items');
+    expect(svc.t('edge.noZero', { count: 1.5 })).toBe('1.5 items');
+    expect(svc.t('edge.noZero', { count: '1' })).toBe('1 item');
+    expect(svc.t('edge.noZero', { count: 'abc' })).toBe('NaN items');
+    expect(svc.t('edge.noZero', {})).toBe('{count, plural, one {# item} other {# items}}');
+
+    // Multiple # replacements in a single branch
+    expect(svc.t('edge.multiHash', { count: 1 })).toBe('1 of 1 item');
+    expect(svc.t('edge.multiHash', { count: 7 })).toBe('7 of 7 items');
+
+    // Exact matchers (=0, =-1)
+    expect(svc.t('edge.exactMatch', { count: 0 })).toBe('Empty');
+    expect(svc.t('edge.exactMatch', { count: -1 })).toBe('Negative one');
+    expect(svc.t('edge.exactMatch', { count: 1 })).toBe('1 item');
+    expect(svc.t('edge.exactMatch', { count: 4 })).toBe('4 items');
+
+    // Malformed / empty ICU blocks
+    expect(svc.t('edge.emptyBranches', { count: 5 })).toBe('5');
+    expect(svc.t('edge.emptyBranches', {})).toBe('{count, plural, }');
+    expect(svc.t('edge.selectNoOther', { role: 'guest' })).toBe('guest');
+    expect(svc.t('edge.selectNoOther', {})).toBe('{role, select, admin {Admin}}');
+    expect(svc.t('edge.selectEmpty', { role: 'toString' })).toBe('toString');
+    expect(svc.t('edge.selectNoOther', { role: 'constructor' })).toBe('constructor');
+
+    // 4+ and repeated placeholders, missing params, malformed braces, static with params
+    expect(svc.t('edge.fourParams', { a: '1', b: '2', c: '3', d: '4' })).toBe('1-2-3-4-1');
+    expect(svc.t('edge.fourParams', { a: '1', c: '3' })).toBe('1-{b}-3-{d}-1');
+    expect(svc.t('edge.unclosed', { name: 'World' })).toBe('Hello {name');
+    expect(svc.t('edge.emptyBrace', { a: '1' })).toBe('Hello {}');
+    expect(svc.t('edge.staticText', { unused: 'x' })).toBe('Static value');
+    expect(svc.t('edge.empty', { unused: 'x' })).toBe('');
+    // Prototype keys on message catalog never leak Object.prototype
+    expect(svc.t('edge.toString')).toBe('edge.toString');
+    expect(svc.t('edge.constructor')).toBe('edge.constructor');
+  });
+
+  it('falls back per-key to defaultLocale when a locale catalog omits a key', () => {
+    const registry = new TranslationRegistry();
+    // Register a partial manual definition (e.g. runtime fallback scenario)
+    registry.register({
+      name: 'partial',
+      defaultLocale: 'en',
+      locales: ['en', 'he'],
+      messages: {
+        en: { present: 'EN present', onlyEn: 'Hello {name}' },
+        he: { present: 'HE present' },
+      },
+    });
+
+    const he = createTranslationService(registry, 'he');
+    expect(he.t('partial.present')).toBe('HE present');
+    expect(he.t('partial.onlyEn', { name: 'Dana' })).toBe('Hello Dana');
+    expect(he.t('partial.missing')).toBe('partial.missing');
+  });
+
+  it('handles a huge catalog (20 locales x 5,000 keys = 100,000 entries)', () => {
+    const locales = Array.from({ length: 20 }, (_, i) => (i === 0 ? 'en' : `loc${i}`));
+    const messages: Record<string, Record<string, string>> = {};
+    for (const loc of locales) {
+      const catalog: Record<string, string> = {};
+      for (let k = 0; k < 5000; k++) {
+        catalog[`k_${k}`] =
+          k % 2 === 0
+            ? `[${loc}] Static ${k}`
+            : `[${loc}] {count, plural, zero {None} one {# row} other {# rows}} for {user}`;
+      }
+      messages[loc] = catalog;
+    }
+
+    const def = defineTranslation({ name: 'huge', defaultLocale: 'en', locales, messages });
+    const registry = new TranslationRegistry();
+    registry.register(def);
+
+    const svc = createTranslationService(registry, 'loc19');
+    expect(svc.t('huge.k_0')).toBe('[loc19] Static 0');
+    expect(svc.t('huge.k_4998', { unused: 1 })).toBe('[loc19] Static 4998');
+    expect(svc.t('huge.k_4999', { count: 0, user: 'Ada' })).toBe('[loc19] None for Ada');
+    expect(svc.t('huge.k_4999', { count: 1, user: 'Ada' })).toBe('[loc19] 1 row for Ada');
+    expect(svc.t('huge.k_4999', { count: 9, user: 'Ada' })).toBe('[loc19] 9 rows for Ada');
+    // Unknown locale falls back to en
+    expect(registry.t('unknown-loc', 'huge.k_4999', { count: 2, user: 'Ada' })).toBe(
+      '[en] 2 rows for Ada',
+    );
+  });
 });
