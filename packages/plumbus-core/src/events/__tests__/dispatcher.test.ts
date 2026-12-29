@@ -1616,6 +1616,20 @@ describe('OutboxDispatcher', () => {
 
   it('finalizes rows safely when a custom publishMany throws a null-prototype object or throwing count getters', async () => {
     for (const makeHostile of [
+      () => {
+        const err = new QueueBatchPublishError('boom', 1, new Error('inner'), 2);
+        Object.defineProperty(err, 'publishedCount', {
+          get() {
+            throw new Error('instance publishedCount getter exploded');
+          },
+        });
+        Object.defineProperty(err, 'attemptedCount', {
+          get() {
+            throw new Error('instance attemptedCount getter exploded');
+          },
+        });
+        return err;
+      },
       () => Object.assign(Object.create(null), { code: 'ETIMEDOUT' }),
       () => {
         const err: Record<string, unknown> = {};

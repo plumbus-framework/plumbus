@@ -99,9 +99,6 @@ function assertBatchMayContinue(
  * `publishMany` error occurred (0 when unknown or nothing was confirmed).
  */
 export function getConfirmedPublishedCount(err: unknown, total: number): number {
-  if (err instanceof QueueBatchPublishError) {
-    return Math.max(0, Math.min(total, Math.floor(err.publishedCount)));
-  }
   if (err && typeof err === 'object') {
     const count = safeReadProp(err as Record<string, unknown>, 'publishedCount');
     if (typeof count === 'number' && Number.isFinite(count) && count > 0) {
@@ -122,14 +119,11 @@ export function getAttemptedPublishCount(
   confirmedCount: number,
 ): number {
   const minCount = Math.max(0, Math.min(total, Math.floor(confirmedCount)));
-  let raw: unknown;
-  if (err instanceof QueueBatchPublishError) {
-    raw = err.attemptedCount;
-  } else if (err && typeof err === 'object') {
-    raw = safeReadProp(err as Record<string, unknown>, 'attemptedCount');
-  }
-  if (typeof raw === 'number' && Number.isFinite(raw)) {
-    return Math.max(minCount, Math.min(total, Math.floor(raw)));
+  if (err && typeof err === 'object') {
+    const raw = safeReadProp(err as Record<string, unknown>, 'attemptedCount');
+    if (typeof raw === 'number' && Number.isFinite(raw)) {
+      return Math.max(minCount, Math.min(total, Math.floor(raw)));
+    }
   }
   return total;
 }
