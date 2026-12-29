@@ -142,7 +142,11 @@ export function createReadOnceView<T>(root: T): T {
     }
 
     const isUserProxy = nodeTypes.isProxy(obj);
-    const shadow: object = isArr ? [] : objProto === null ? Object.create(null) : {};
+    const shadow: object = isArr
+      ? []
+      : objProto === Object.prototype
+        ? {}
+        : (Object.create(objProto) as object);
     const accessorCache = new Map<PropertyKey, CachedRead>();
     const toJsonCache = new Map<unknown, CachedRead>();
     const wrappedMethods = new Map<
@@ -167,8 +171,9 @@ export function createReadOnceView<T>(root: T): T {
           throw hit.error;
         }
         try {
-          const thisArg = kind === 'instance' ? obj : proxy;
-          const result = fn.call(thisArg, key);
+          const thisArg = kind === 'instance' ? obj : getterReceiver;
+          const rawResult = fn.call(thisArg, key);
+          const result = rawResult === getterReceiver ? obj : rawResult;
           toJsonCache.set(key, { ok: true, value: result });
           return wrap(result);
         } catch (error) {
@@ -219,7 +224,11 @@ export function createReadOnceView<T>(root: T): T {
     const getterReceiver: object =
       kind === 'plain' && !isUserProxy
         ? new Proxy(obj, {
-            get(_t, p) {
+            get(t, p) {
+              const d = Reflect.getOwnPropertyDescriptor(t, p);
+              if (d && !d.configurable && 'value' in d && !d.writable) {
+                return d.value;
+              }
               return Reflect.get(proxy, p, proxy);
             },
           })
@@ -269,7 +278,12 @@ export function createReadOnceView<T>(root: T): T {
           'value' in desc ? { ...desc, value: unwrap(desc.value) } : desc;
         const ok = Reflect.defineProperty(obj, prop, sourceDesc);
         if (!ok) return false;
-        accessorCache.delete(prop);
+        // Only invalidate cached accessor reads when the descriptor actually
+        // replaces the value or accessor; freezing/sealing (`configurable: false`)
+        // leaves an unchanged getter's cached read intact.
+        if ('value' in desc || 'get' in desc || 'set' in desc) {
+          accessorCache.delete(prop);
+        }
 
         const existingShadowDesc = Reflect.getOwnPropertyDescriptor(shadow, prop);
         if (

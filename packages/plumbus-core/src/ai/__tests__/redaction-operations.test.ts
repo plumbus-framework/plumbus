@@ -1351,6 +1351,111 @@ describe('single-read explainability and prompt consistency', () => {
     ).rejects.toThrow();
   });
 
+  it('handles pre-frozen dependent getters, freeze-then-read, readonly class instances, and toJSON defining non-configurable nested getters', async () => {
+    let capturedPrompt = '';
+    const complete = vi.fn(async (req: { prompt: string }) => {
+      capturedPrompt = req.prompt;
+      return {
+        content: '{"summary":"ok"}',
+        model: 'local',
+        usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+      };
+    });
+    const provider = { name: 'local', complete } as unknown as AIProviderAdapter;
+    const promptRegistry = new PromptRegistry();
+    promptRegistry.register(
+      definePrompt({
+        name: 'readonlyAll',
+        description: 'Validate readonly inputs',
+        input: z.object({
+          order: z.unknown().readonly(),
+          cls: z.unknown().readonly(),
+          scannedGetter: z.unknown().readonly(),
+          toJsonPinned: z.unknown(),
+        }),
+        output: z.object({ summary: z.string() }),
+      }),
+    );
+    const tracker = createExplainabilityTracker();
+    const service = createAIService(
+      singleProviderConfig(provider, {
+        promptRegistry,
+        explainability: tracker,
+        security: {
+          mode: 'redact',
+          entities: [
+            {
+              name: 'User',
+              fields: {
+                ssn: { type: 'string', options: { classification: 'highly_sensitive' } },
+              },
+            },
+          ],
+        },
+      }),
+    );
+
+    const order = Object.freeze({
+      items: Object.freeze([{ q: 2 }, { q: 3 }]),
+      get total() {
+        return this.items.reduce((a, i) => a + i.q, 0);
+      },
+    });
+
+    class RecordModel {
+      name = 'alpha';
+    }
+
+    let scannedReads = 0;
+    const scannedGetter = {
+      get value() {
+        scannedReads += 1;
+        if (scannedReads > 1) throw new Error('getter re-executed after freeze');
+        return 'once';
+      },
+    };
+
+    let pinnedTagReads = 0;
+    const toJsonPinned: Record<string, unknown> = {
+      toJSON() {
+        Object.defineProperty(this, 'pinned', {
+          value: {
+            get tag() {
+              pinnedTagReads += 1;
+              return pinnedTagReads;
+            },
+          },
+          enumerable: true,
+          configurable: false,
+          writable: false,
+        });
+        return this;
+      },
+    };
+
+    await service.generate({
+      prompt: 'readonlyAll',
+      input: {
+        order,
+        cls: new RecordModel(),
+        scannedGetter,
+        toJsonPinned,
+      },
+    });
+
+    expect(scannedReads).toBe(1);
+    expect(pinnedTagReads).toBe(1);
+    expect(capturedPrompt).toContain('"total":5');
+    expect(capturedPrompt).toContain('"cls":{"name":"alpha"}');
+    expect(capturedPrompt).toContain('"value":"once"');
+    expect(capturedPrompt).toContain('"pinned":{"tag":1}');
+
+    const record = tracker.getRecords()[0];
+    expect(record?.input.cls).toEqual({ name: 'alpha' });
+    expect(record?.input.scannedGetter).toEqual({ value: 'once' });
+    expect(record?.input.toJsonPinned).toEqual({ pinned: { tag: 1 } });
+  });
+
   it.each([
     false,
     true,
