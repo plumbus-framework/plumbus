@@ -6,7 +6,6 @@ import {
   areStaticZodSchemaGuardsValid,
   canCacheZodSchemas,
   cloneJsonValue,
-  runWithStaticSchemaCapture,
   type StaticZodSchemaGuards,
 } from './static-schema-cache.js';
 
@@ -25,17 +24,17 @@ interface CachedOutputEntry {
 const inputCache = new WeakMap<z.ZodTypeAny, CachedInputEntry>();
 const outputCache = new WeakMap<z.ZodTypeAny, CachedOutputEntry>();
 
+/** @internal Direct uncached input schema conversion used by `buildMcpToolDefinition`. */
+export function convertMcpInputSchemaUncached(schema: z.ZodTypeAny): JsonSchema {
+  return zodToProviderJsonSchema(schema, { keepConstraints: true }).schema;
+}
+
 /**
  * JSON Schema of an MCP tool's input. The same conversion as `zodInputToJsonSchema`, except
  * that limits (`minimum`, `maximum`, `minLength`, `maxItems`, …) stay JSON Schema keywords:
  * the structured-output converter moves them into the description because model providers
  * refuse them there, and MCP clients do not.
  */
-/** @internal Direct uncached input schema conversion used by `buildMcpToolDefinition`. */
-export function convertMcpInputSchemaUncached(schema: z.ZodTypeAny): JsonSchema {
-  return zodToProviderJsonSchema(schema, { keepConstraints: true }).schema;
-}
-
 export function zodToMcpInputSchema(schema: z.ZodTypeAny): JsonSchema {
   const cached = inputCache.get(schema);
   if (cached && areStaticZodSchemaGuardsValid(cached.guards)) {
@@ -45,10 +44,8 @@ export function zodToMcpInputSchema(schema: z.ZodTypeAny): JsonSchema {
     inputCache.delete(schema);
   }
   const guards = canCacheZodSchemas([schema]);
-  const { result: converted, cacheable } = runWithStaticSchemaCapture(guards, () =>
-    convertMcpInputSchemaUncached(schema),
-  );
-  if (cacheable && guards !== null) {
+  const converted = convertMcpInputSchemaUncached(schema);
+  if (guards !== null) {
     inputCache.set(schema, { schema: converted, guards });
     return cloneJsonValue(converted);
   }
@@ -106,14 +103,6 @@ function asObjectSchema(raw: unknown): JsonSchema | undefined {
     : undefined;
 }
 
-/**
- * JSON Schema of an MCP tool's result (`outputSchema`), or `undefined` when the output is not
- * an object: MCP only allows an object there, so such tools keep their text-only result.
- *
- * It describes the value after `JSON.stringify`: a transform's result, a `Map` and a `Set`
- * have no static JSON shape and are left open, and a number that may be infinite may be `null`
- * (`.finite()`, `.int()` or both bounds rule that out).
- */
 /** @internal Direct uncached output schema conversion used by `buildMcpToolDefinition`. */
 export function convertMcpOutputSchemaUncached(schema: z.ZodTypeAny): JsonSchema | undefined {
   try {
@@ -147,6 +136,14 @@ export function convertMcpOutputSchemaUncached(schema: z.ZodTypeAny): JsonSchema
   }
 }
 
+/**
+ * JSON Schema of an MCP tool's result (`outputSchema`), or `undefined` when the output is not
+ * an object: MCP only allows an object there, so such tools keep their text-only result.
+ *
+ * It describes the value after `JSON.stringify`: a transform's result, a `Map` and a `Set`
+ * have no static JSON shape and are left open, and a number that may be infinite may be `null`
+ * (`.finite()`, `.int()` or both bounds rule that out).
+ */
 export function zodToMcpOutputSchema(schema: z.ZodTypeAny): JsonSchema | undefined {
   const cached = outputCache.get(schema);
   if (cached && areStaticZodSchemaGuardsValid(cached.guards)) {
@@ -156,10 +153,8 @@ export function zodToMcpOutputSchema(schema: z.ZodTypeAny): JsonSchema | undefin
     outputCache.delete(schema);
   }
   const guards = canCacheZodSchemas([schema]);
-  const { result: converted, cacheable } = runWithStaticSchemaCapture(guards, () =>
-    convertMcpOutputSchemaUncached(schema),
-  );
-  if (cacheable && guards !== null) {
+  const converted = convertMcpOutputSchemaUncached(schema);
+  if (guards !== null) {
     outputCache.set(schema, { schema: converted, guards });
     return converted !== undefined ? cloneJsonValue(converted) : undefined;
   }

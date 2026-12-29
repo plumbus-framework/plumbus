@@ -15,7 +15,6 @@ import {
   canCacheZodSchemas,
   cloneJsonValue,
   isFrozenDataObject,
-  runWithStaticSchemaCapture,
   type StaticZodSchemaGuards,
 } from '../schema/static-schema-cache.js';
 import type { CapabilityContract } from '../types/capability.js';
@@ -213,14 +212,9 @@ export function buildMcpToolDefinition(
     const schemas = withOutputSchema && cap.kind !== 'job' ? [cap.input, cap.output] : [cap.input];
     const guards = canCacheZodSchemas(schemas);
     if (guards !== null) {
-      const { result: tool, cacheable } = runWithStaticSchemaCapture(guards, () =>
-        buildMcpToolDefinitionUncached(cap, withOutputSchema),
-      );
-      if (cacheable) {
-        cache.set(cap, { tool, guards });
-        return cloneMcpToolDefinition(tool);
-      }
-      return tool;
+      const tool = buildMcpToolDefinitionUncached(cap, withOutputSchema);
+      cache.set(cap, { tool, guards });
+      return cloneMcpToolDefinition(tool);
     }
   }
   return buildMcpToolDefinitionUncached(cap, withOutputSchema);

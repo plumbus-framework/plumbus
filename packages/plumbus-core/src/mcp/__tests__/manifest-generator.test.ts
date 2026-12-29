@@ -695,7 +695,8 @@ describe('buildMcpManifest — caching, invalidation, and mutation safety', () =
       (sd2?.inputSchema.properties as Record<string, Record<string, unknown>>)?.tenant?.default,
     ).toBe('tenant-2');
 
-    // 7. Refinement wrapping an optional schema bypasses cache so dynamic requiredness updates live
+    // 7. Refinements reachable through optional, coerced, defaulted, or piped schemas bypass
+    //    cache so dynamic requiredness updates live on warm calls.
     let required = false;
     const optRefineCap = defineCapability({
       ...base,
@@ -715,6 +716,17 @@ describe('buildMcpManifest — caching, invalidation, and mutation safety', () =
               ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'required' });
             }
           }),
+        coercedStr: z.coerce.string().refine(() => !required),
+        coercedBool: z.coerce.boolean().refine(() => !required),
+        defaultedRef: z
+          .string()
+          .refine(() => !required)
+          .default('a'),
+        pipedDefaultRef: z
+          .string()
+          .default('a')
+          .pipe(z.string().refine(() => !required)),
+        pipedCoerceRef: z.coerce.string().pipe(z.string().refine(() => !required)),
       }),
       output: z.object({
         note: z
@@ -727,14 +739,22 @@ describe('buildMcpManifest — caching, invalidation, and mutation safety', () =
     optReg.register(optRefineCap);
     const opt1 = buildMcpManifest(optReg, { outputSchemas: true }).tools[0];
     expect(opt1?.inputSchema.required).toBeUndefined();
-    expect(opt1?.outputSchema?.required).toBeUndefined();
+    expect(opt1?.outputSchema).toBeDefined();
     required = true;
     const opt2 = buildMcpManifest(optReg, { outputSchemas: true }).tools[0];
-    expect(opt2?.inputSchema.required).toEqual(['note', 'extra']);
+    expect(opt2?.inputSchema.required).toEqual([
+      'note',
+      'extra',
+      'coercedStr',
+      'coercedBool',
+      'defaultedRef',
+      'pipedDefaultRef',
+      'pipedCoerceRef',
+    ]);
     expect(opt2?.outputSchema).toBeDefined();
 
-    // 8. Dynamic default callback with toString: null does not crash, and matching `() => def`
-    //    adds zero extra invocations compared to direct uncached conversion
+    // 8. Dynamic default callback with toString: null does not crash, and stateful `() => def`
+    //    returning A, A, A, B observes B on the second call without extra invocations.
     const nullToStringFn = Object.assign(() => 'safe-val', { toString: null });
     const nullToStringCap = defineCapability({
       ...base,
@@ -754,25 +774,17 @@ describe('buildMcpManifest — caching, invalidation, and mutation safety', () =
       )?.x?.default,
     ).toBe('safe-val');
 
+    const seq = ['A', 'A', 'A', 'B'];
     let readCount = 0;
     Object.defineProperty(globalThis, 'def', {
       configurable: true,
       get() {
+        const val = seq[readCount] ?? 'Z';
         readCount += 1;
-        return `v-${readCount}`;
+        return val;
       },
     });
     try {
-      const dynamicDefCap = defineCapability({
-        ...base,
-        name: 'dynamicDefReads',
-        description: 'Dynamic def reads',
-        exposeAs: ['mcp'],
-        input: z.object({
-          v: z.string().default(() => (globalThis as Record<string, unknown>).def as string),
-        }),
-      }) as unknown as CapabilityContract;
-      // Direct `() => def` source string probe via Function constructor
       const exactDefFn = new Function('return () => def')() as () => string;
       const exactDefCap = defineCapability({
         ...base,
@@ -783,14 +795,15 @@ describe('buildMcpManifest — caching, invalidation, and mutation safety', () =
       }) as unknown as CapabilityContract;
       const exactReg = new CapabilityRegistry();
       exactReg.register(exactDefCap);
-      const baselineReg = new CapabilityRegistry();
-      baselineReg.register(dynamicDefCap);
-      readCount = 0;
-      buildMcpManifest(baselineReg);
-      const baselineReads = readCount;
-      readCount = 0;
-      buildMcpManifest(exactReg);
-      expect(readCount).toBe(baselineReads);
+      const firstDef = buildMcpManifest(exactReg).tools[0];
+      const secondDef = buildMcpManifest(exactReg).tools[0];
+      expect(
+        (firstDef?.inputSchema.properties as Record<string, Record<string, unknown>>)?.v?.default,
+      ).toBe('A');
+      expect(
+        (secondDef?.inputSchema.properties as Record<string, Record<string, unknown>>)?.v?.default,
+      ).toBe('B');
+      expect(readCount).toBe(4);
     } finally {
       delete (globalThis as Record<string, unknown>).def;
     }

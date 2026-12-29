@@ -1,26 +1,44 @@
-import { z } from 'zod';
+import type { z } from 'zod';
 
-const ZOD_STATIC_DEFAULT_SOURCE = Function.prototype.toString.call(
-  z.literal(0).default(0)._def.defaultValue,
-);
-const UNINITIALIZED_DEFAULT = Symbol('uninitialized-default');
+/**
+ * Live structural guards recorded when validating that a Zod schema is static
+ * enough to cache its converted JSON Schema safely.
+ */
+export interface StaticZodSchemaGuards {
+  shapeGuards: Array<{
+    def: Record<string, unknown>;
+    shapeFn: () => unknown;
+    expectedFields: [string, unknown][];
+  }>;
+  arrayGuards: Array<{
+    source: readonly unknown[];
+    expectedItems: unknown[];
+  }>;
+  recordGuards: Array<{
+    source: Record<string, unknown>;
+    expectedEntries: [string, unknown][];
+  }>;
+  effectGuards: Array<{
+    def: Record<string, unknown>;
+    effect: Record<string, unknown>;
+  }>;
+}
 
-function isStaticPrimitiveDefault(val: unknown): boolean {
-  return (
-    val === null ||
-    val === undefined ||
-    typeof val === 'string' ||
-    typeof val === 'number' ||
-    typeof val === 'boolean'
-  );
+export function createStaticZodSchemaGuards(): StaticZodSchemaGuards {
+  return {
+    shapeGuards: [],
+    arrayGuards: [],
+    recordGuards: [],
+    effectGuards: [],
+  };
 }
 
 /**
  * Structurally true only when `schema` is guaranteed to reject `undefined` without
- * invoking any user-defined callbacks. When a `.refine()` / `.superRefine()` wraps
- * such a schema, Zod's `.isOptional()` / `.safeParse(undefined)` short-circuits before
- * executing the refinement callback, so JSON Schema generation never depends on the
- * refinement closure.
+ * coercion or invoking any user-defined callbacks. When a `.refine()` / `.superRefine()`
+ * wraps such a schema, Zod's `.isOptional()` / `.safeParse(undefined)` short-circuits
+ * before executing the refinement callback, so JSON Schema generation never depends on
+ * the refinement closure.
  */
 function isDefinitelyNonOptional(schema: unknown, seen = new Set<unknown>()): boolean {
   if (!schema || typeof schema !== 'object') return false;
@@ -29,12 +47,15 @@ function isDefinitelyNonOptional(schema: unknown, seen = new Set<unknown>()): bo
   const def = (schema as { _def?: Record<string, unknown> })._def;
   if (!def || typeof def !== 'object') return false;
   switch (def.typeName) {
-    case 'ZodObject':
     case 'ZodString':
     case 'ZodNumber':
     case 'ZodBoolean':
     case 'ZodBigInt':
     case 'ZodDate':
+      // Coercing primitives (e.g. `z.coerce.string()`, `z.coerce.boolean()`) coerce
+      // `undefined` into a concrete value before passing it to an outer `.refine()`.
+      return !def.coerce;
+    case 'ZodObject':
     case 'ZodArray':
     case 'ZodTuple':
     case 'ZodRecord':
@@ -55,56 +76,18 @@ function isDefinitelyNonOptional(schema: unknown, seen = new Set<unknown>()): bo
 }
 
 /**
- * Live structural guards recorded when validating that a Zod schema is static
- * enough to cache its converted JSON Schema safely.
- */
-export interface StaticZodSchemaGuards {
-  shapeGuards: Array<{
-    def: Record<string, unknown>;
-    shapeFn: () => unknown;
-    expectedFields: [string, unknown][];
-  }>;
-  arrayGuards: Array<{
-    source: readonly unknown[];
-    expectedItems: unknown[];
-  }>;
-  recordGuards: Array<{
-    source: Record<string, unknown>;
-    expectedEntries: [string, unknown][];
-  }>;
-  defaultGuards: Array<{
-    def: Record<string, unknown>;
-    defaultFn: () => unknown;
-    expectedValue: unknown;
-  }>;
-  effectGuards: Array<{
-    def: Record<string, unknown>;
-    effect: Record<string, unknown>;
-  }>;
-}
-
-export function createStaticZodSchemaGuards(): StaticZodSchemaGuards {
-  return {
-    shapeGuards: [],
-    arrayGuards: [],
-    recordGuards: [],
-    defaultGuards: [],
-    effectGuards: [],
-  };
-}
-
-/**
  * Returns true only when `schema` is composed solely of static Zod primitives and
- * containers whose JSON Schema output is pure JSON (no dynamic `.default()`,
- * `.catch()`, `.lazy()`, `.transform()` / `.preprocess()`, `.promise()`, or
- * accessor-backed shapes). Static primitive `.default(val)` and `.refine()` /
- * `.superRefine()` wrappers are cached with live guards so mutations or changing
- * values invalidate cached entries automatically.
+ * containers whose JSON Schema output is pure JSON (no `.default()`, `.catch()`,
+ * `.lazy()`, `.transform()` / `.preprocess()`, `.promise()`, optional/coerced/piped
+ * refinements, or accessor-backed shapes). Non-optional `.refine()` / `.superRefine()`
+ * wrappers on non-coercing schemas are cached with live guards so mutations invalidate
+ * cached entries automatically.
  */
 export function isCacheableStaticZodSchema(
   schema: unknown,
   seen: Set<unknown>,
   guards: StaticZodSchemaGuards,
+  disallowEffects = false,
 ): boolean {
   if (!schema || typeof schema !== 'object') return false;
   if (seen.has(schema)) return true;
@@ -112,41 +95,30 @@ export function isCacheableStaticZodSchema(
   const def = (schema as { _def?: Record<string, unknown> })._def;
   if (!def || typeof def !== 'object') return false;
   const typeName = def.typeName;
-  if (typeName === 'ZodLazy' || typeName === 'ZodCatch' || typeName === 'ZodPromise') {
+  if (
+    typeName === 'ZodLazy' ||
+    typeName === 'ZodDefault' ||
+    typeName === 'ZodCatch' ||
+    typeName === 'ZodPromise'
+  ) {
     return false;
   }
-  if (typeName === 'ZodDefault') {
-    if (!isCacheableStaticZodSchema(def.innerType, seen, guards)) return false;
-    const defaultFn = def.defaultValue;
-    if (typeof defaultFn !== 'function') return false;
-    const desc = Object.getOwnPropertyDescriptor(def, 'defaultValue');
-    if (!desc || !desc.writable || desc.get !== undefined || desc.set !== undefined) return false;
-    if (Function.prototype.toString.call(defaultFn) !== ZOD_STATIC_DEFAULT_SOURCE) return false;
-    // Do NOT invoke `defaultFn` here — capture its return value passively during the
-    // synchronous schema conversion via `captureStaticDefaultGuards()` so dynamic
-    // callbacks that happen to share the source string never incur extra calls.
-    guards.defaultGuards.push({
-      def,
-      defaultFn: defaultFn as () => unknown,
-      expectedValue: UNINITIALIZED_DEFAULT,
-    });
-    return true;
-  }
   if (typeName === 'ZodEffects') {
+    if (disallowEffects) return false;
     const effect = def.effect as Record<string, unknown> | undefined;
     if (!effect || typeof effect !== 'object') return false;
     const desc = Object.getOwnPropertyDescriptor(effect, 'type');
     if (!desc || desc.get !== undefined || desc.set !== undefined || desc.value !== 'refinement') {
       return false;
     }
-    // Only cache refinements whose inner schema structurally rejects `undefined`:
-    // `zod-to-json-schema` calls `.isOptional()` (`safeParse(undefined)`), which invokes
-    // the refinement callback whenever the inner schema accepts `undefined`.
+    // Only cache refinements whose inner schema structurally rejects `undefined` without
+    // coercion: `zod-to-json-schema` calls `.isOptional()` (`safeParse(undefined)`), which
+    // invokes the refinement callback whenever the inner schema accepts or coerces `undefined`.
     if (!isDefinitelyNonOptional(def.schema)) {
       return false;
     }
     guards.effectGuards.push({ def, effect });
-    return isCacheableStaticZodSchema(def.schema, seen, guards);
+    return isCacheableStaticZodSchema(def.schema, seen, guards, disallowEffects);
   }
   if (typeName === 'ZodObject') {
     const shapeFn = def.shape;
@@ -166,14 +138,16 @@ export function isCacheableStaticZodSchema(
       const desc = Object.getOwnPropertyDescriptor(shape, key);
       if (!desc || desc.get !== undefined || desc.set !== undefined) return false;
       expectedFields.push([key, desc.value]);
-      if (!isCacheableStaticZodSchema(desc.value, seen, guards)) return false;
+      if (!isCacheableStaticZodSchema(desc.value, seen, guards, disallowEffects)) return false;
     }
     guards.shapeGuards.push({ def, shapeFn: shapeFn as () => unknown, expectedFields });
-    if (def.catchall && !isCacheableStaticZodSchema(def.catchall, seen, guards)) return false;
+    if (def.catchall && !isCacheableStaticZodSchema(def.catchall, seen, guards, disallowEffects)) {
+      return false;
+    }
     return true;
   }
   if (typeName === 'ZodArray') {
-    return isCacheableStaticZodSchema(def.type, seen, guards);
+    return isCacheableStaticZodSchema(def.type, seen, guards, disallowEffects);
   }
   if (
     typeName === 'ZodOptional' ||
@@ -181,7 +155,7 @@ export function isCacheableStaticZodSchema(
     typeName === 'ZodBranded' ||
     typeName === 'ZodReadonly'
   ) {
-    return isCacheableStaticZodSchema(def.innerType ?? def.type, seen, guards);
+    return isCacheableStaticZodSchema(def.innerType ?? def.type, seen, guards, disallowEffects);
   }
   if (typeName === 'ZodEnum') {
     if (!Array.isArray(def.values)) return false;
@@ -204,42 +178,49 @@ export function isCacheableStaticZodSchema(
     const items = Array.isArray(def.items) ? def.items : [];
     guards.arrayGuards.push({ source: items, expectedItems: [...items] });
     for (const item of items) {
-      if (!isCacheableStaticZodSchema(item, seen, guards)) return false;
+      if (!isCacheableStaticZodSchema(item, seen, guards, disallowEffects)) return false;
     }
-    if (def.rest && !isCacheableStaticZodSchema(def.rest, seen, guards)) return false;
+    if (def.rest && !isCacheableStaticZodSchema(def.rest, seen, guards, disallowEffects)) {
+      return false;
+    }
     return true;
   }
   if (typeName === 'ZodRecord') {
-    if (def.keyType && !isCacheableStaticZodSchema(def.keyType, seen, guards)) return false;
-    return isCacheableStaticZodSchema(def.valueType, seen, guards);
+    if (def.keyType && !isCacheableStaticZodSchema(def.keyType, seen, guards, disallowEffects)) {
+      return false;
+    }
+    return isCacheableStaticZodSchema(def.valueType, seen, guards, disallowEffects);
   }
   if (typeName === 'ZodMap') {
     return (
-      isCacheableStaticZodSchema(def.keyType, seen, guards) &&
-      isCacheableStaticZodSchema(def.valueType, seen, guards)
+      isCacheableStaticZodSchema(def.keyType, seen, guards, disallowEffects) &&
+      isCacheableStaticZodSchema(def.valueType, seen, guards, disallowEffects)
     );
   }
   if (typeName === 'ZodSet') {
-    return isCacheableStaticZodSchema(def.valueType, seen, guards);
+    return isCacheableStaticZodSchema(def.valueType, seen, guards, disallowEffects);
   }
   if (typeName === 'ZodUnion' || typeName === 'ZodDiscriminatedUnion') {
     const options = Array.isArray(def.options) ? def.options : [];
     guards.arrayGuards.push({ source: options, expectedItems: [...options] });
     for (const opt of options) {
-      if (!isCacheableStaticZodSchema(opt, seen, guards)) return false;
+      if (!isCacheableStaticZodSchema(opt, seen, guards, disallowEffects)) return false;
     }
     return true;
   }
   if (typeName === 'ZodIntersection') {
     return (
-      isCacheableStaticZodSchema(def.left, seen, guards) &&
-      isCacheableStaticZodSchema(def.right, seen, guards)
+      isCacheableStaticZodSchema(def.left, seen, guards, disallowEffects) &&
+      isCacheableStaticZodSchema(def.right, seen, guards, disallowEffects)
     );
   }
   if (typeName === 'ZodPipeline') {
+    // Disallow refinements inside `def.out` because `def.in` (e.g. `z.coerce.string()`)
+    // can coerce `undefined` into a concrete value that reaches `def.out`'s refinement
+    // during `safeParse(undefined)` / `.isOptional()`.
     return (
-      isCacheableStaticZodSchema(def.in, seen, guards) &&
-      isCacheableStaticZodSchema(def.out, seen, guards)
+      isCacheableStaticZodSchema(def.in, seen, guards, disallowEffects) &&
+      isCacheableStaticZodSchema(def.out, seen, guards, true)
     );
   }
   return true;
@@ -297,17 +278,6 @@ export function areStaticZodSchemaGuardsValid(guards: StaticZodSchemaGuards): bo
       }
     }
   }
-  for (const guard of guards.defaultGuards) {
-    if (guard.expectedValue === UNINITIALIZED_DEFAULT) return false;
-    if (guard.def.defaultValue !== guard.defaultFn) return false;
-    let val: unknown;
-    try {
-      val = guard.defaultFn();
-    } catch {
-      return false;
-    }
-    if (!Object.is(val, guard.expectedValue)) return false;
-  }
   for (const guard of guards.effectGuards) {
     if (guard.def.effect !== guard.effect) return false;
     const desc = Object.getOwnPropertyDescriptor(guard.effect, 'type');
@@ -354,59 +324,6 @@ export function canCacheZodSchemas(
     }
   }
   return guards;
-}
-
-/**
- * Runs a synchronous schema conversion while passively recording the values returned by
- * any guarded `ZodDefault` wrappers (without adding extra invocations). Returns `cacheable`
- * only when every guarded default returned a consistent static primitive value.
- */
-export function runWithStaticSchemaCapture<T>(
-  guards: StaticZodSchemaGuards | null,
-  convert: () => T,
-): { result: T; cacheable: boolean } {
-  if (guards === null || guards.defaultGuards.length === 0) {
-    return { result: convert(), cacheable: guards !== null };
-  }
-  let cacheable = true;
-  const originals: Array<{ def: Record<string, unknown>; fn: () => unknown }> = [];
-  for (const guard of guards.defaultGuards) {
-    const def = guard.def;
-    const fn = guard.defaultFn;
-    let observed = false;
-    let firstValue: unknown = UNINITIALIZED_DEFAULT;
-    originals.push({ def, fn });
-    def.defaultValue = () => {
-      const val = fn();
-      if (!isStaticPrimitiveDefault(val)) {
-        cacheable = false;
-      } else if (!observed) {
-        observed = true;
-        firstValue = val;
-        guard.expectedValue = val;
-      } else if (!Object.is(val, firstValue)) {
-        cacheable = false;
-      }
-      return val;
-    };
-  }
-  try {
-    const result = convert();
-    if (cacheable) {
-      for (const guard of guards.defaultGuards) {
-        if (guard.expectedValue === UNINITIALIZED_DEFAULT) {
-          cacheable = false;
-          break;
-        }
-      }
-    }
-    return { result, cacheable };
-  } finally {
-    for (let i = originals.length - 1; i >= 0; i -= 1) {
-      const entry = originals[i];
-      if (entry) entry.def.defaultValue = entry.fn;
-    }
-  }
 }
 
 const frozenDataObjectCache = new WeakSet<object>();
