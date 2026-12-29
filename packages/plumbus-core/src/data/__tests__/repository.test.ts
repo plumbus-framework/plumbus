@@ -2323,25 +2323,32 @@ describe('createRepository', () => {
       expect(prefixedOnMutate).toHaveBeenCalledWith({ tables: ['prefixed_items'] });
 
       // Custom column mapFromDriverValue is invoked for `undefined` (matching Drizzle's `!== null`
-      // check when postgres.js `transform.value.from` maps NULL -> undefined) while skipping `null`
+      // check when postgres.js `transform.value.from` maps NULL -> undefined) while skipping `null`.
+      // Omit `note` from INSERT so the 25-row batch takes the `jsonb_to_recordset` bulk path while
+      // `note` is still projected in `RETURNING`.
       const customText = customType<{ data: string; driverData: string | undefined }>({
         dataType: () => 'text',
         fromDriver: (v) => (v === undefined ? '(missing)' : v),
       });
       const undefTable = pgTable('undef_decoder_items', {
         id: pgUuid('id').defaultRandom().primaryKey(),
+        title: pgText('title').notNull(),
         note: customText('note'),
       });
       const undefEntity: EntityDefinition = {
         name: 'UndefDecoderItem',
-        fields: { id: field.id(), note: field.string() },
+        fields: { id: field.id(), title: field.string({ required: true }), note: field.string() },
       };
       const fakeUndef = makeFakePgDb((sqlStr, params) => {
         if (sqlStr.includes('jsonb_to_recordset')) {
-          const parsed = JSON.parse(params[0] as string) as Array<{ note?: string | null }>;
-          return parsed.map((_, i) => [`u-${i}`, i === 0 ? undefined : null]);
+          const parsed = JSON.parse(params[0] as string) as Array<{ title: string }>;
+          return parsed.map((r, i) => [`u-${i}`, r.title, i === 0 ? undefined : null]);
         }
-        return Array.from({ length: 24 }, (_, i) => [`u-${i}`, i === 0 ? undefined : null]);
+        return Array.from({ length: 24 }, (_, i) => [
+          `u-${i}`,
+          `T-${i}`,
+          i === 0 ? undefined : null,
+        ]);
       });
       const undefRepo = createRepository({
         entity: undefEntity,
@@ -2350,11 +2357,16 @@ describe('createRepository', () => {
         auth: makeAuth(),
       });
       const undef24 = (await undefRepo.createMany(
-        Array.from({ length: 24 }, () => ({ note: null })) as any,
+        Array.from({ length: 24 }, (_, i) => ({ title: `T-${i}` })) as any,
       )) as Record<string, unknown>[];
       const undef25 = (await undefRepo.createMany(
-        Array.from({ length: 25 }, () => ({ note: null })) as any,
+        Array.from({ length: 25 }, (_, i) => ({ title: `T-${i}` })) as any,
       )) as Record<string, unknown>[];
+      expect(fakeUndef.queries).toHaveLength(2);
+      expect(fakeUndef.queries[0]?.sql).not.toContain('jsonb_to_recordset');
+      expect(fakeUndef.queries[1]?.sql).toContain('jsonb_to_recordset');
+      expect(undef24).toHaveLength(24);
+      expect(undef25).toHaveLength(25);
       expect(undef24[0]?.note).toBe('(missing)');
       expect(undef25[0]?.note).toBe('(missing)');
       expect(undef24[1]?.note).toBeNull();
