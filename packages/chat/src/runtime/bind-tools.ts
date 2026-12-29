@@ -174,6 +174,9 @@ function hasAccessorDescriptor(obj: object): boolean {
 /**
  * Capture a lightweight structural snapshot of a Zod schema graph so cached tool
  * bindings can detect in-place mutations to Zod schemas (which `deepFreeze` skips).
+ * Records each visited `ZodObject`'s single `_def.shape()` evaluation in
+ * `capturedShapes` so subsequent provider-schema compilation observes the exact
+ * same shape objects (preventing double-evaluation drift for `z.late.object()`).
  * Returns `null` for schemas that cannot be safely snapshotted — including
  * dynamic/callable Zod types (`ZodDefault`, `ZodCatch`, `ZodLazy`, `ZodEffects`,
  * `ZodPromise`, `ZodFunction`), object shapes with non-plain prototypes or
@@ -184,6 +187,7 @@ function captureZodSnapshot(
   value: unknown,
   seen: Map<object, number>,
   depth: number,
+  capturedShapes: Map<object, Record<string, unknown>>,
 ): ZodSnapshotNode | null {
   if (depth > MAX_SNAPSHOT_DEPTH) return null;
   if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
@@ -209,7 +213,7 @@ function captureZodSnapshot(
   if (Array.isArray(value)) {
     const items: ZodSnapshotNode[] = [];
     for (let i = 0; i < value.length; i++) {
-      const child = captureZodSnapshot(value[i], seen, depth + 1);
+      const child = captureZodSnapshot(value[i], seen, depth + 1, capturedShapes);
       if (!child) return null;
       items.push(child);
     }
@@ -231,7 +235,7 @@ function captureZodSnapshot(
     const defKeys = Object.keys(def);
     const defValues: ZodSnapshotNode[] = [];
     for (const key of defKeys) {
-      const child = captureZodSnapshot(def[key], seen, depth + 1);
+      const child = captureZodSnapshot(def[key], seen, depth + 1, capturedShapes);
       if (!child) return null;
       defValues.push(child);
     }
@@ -244,6 +248,9 @@ function captureZodSnapshot(
       } catch {
         return null;
       }
+      if (typeof rawShape === 'object' && rawShape !== null && !Array.isArray(rawShape)) {
+        capturedShapes.set(def, rawShape as Record<string, unknown>);
+      }
       if (
         typeof rawShape !== 'object' ||
         rawShape === null ||
@@ -253,7 +260,7 @@ function captureZodSnapshot(
       ) {
         return null;
       }
-      const captured = captureZodSnapshot(rawShape, seen, depth + 1);
+      const captured = captureZodSnapshot(rawShape, seen, depth + 1, capturedShapes);
       if (!captured) return null;
       shapeSnapshot = captured;
     }
@@ -274,7 +281,7 @@ function captureZodSnapshot(
     const keys = Object.keys(value);
     const values: ZodSnapshotNode[] = [];
     for (const key of keys) {
-      const child = captureZodSnapshot(value[key], seen, depth + 1);
+      const child = captureZodSnapshot(value[key], seen, depth + 1, capturedShapes);
       if (!child) return null;
       values.push(child);
     }
@@ -284,82 +291,198 @@ function captureZodSnapshot(
   return null;
 }
 
-function matchesZodSnapshot(
-  node: ZodSnapshotNode,
-  live: unknown,
-  seen: Map<number, object>,
-): boolean {
-  switch (node.kind) {
+function snapshotsEqual(a: ZodSnapshotNode, b: ZodSnapshotNode): boolean {
+  if (a.kind !== b.kind) return false;
+  switch (a.kind) {
     case 'primitive':
-      return Object.is(node.value, live);
+      return Object.is(a.value, (b as typeof a).value);
     case 'function':
-      return node.ref === live;
-    case 'regexp':
-      return live instanceof RegExp && live.source === node.source && live.flags === node.flags;
+      return a.ref === (b as typeof a).ref;
+    case 'regexp': {
+      const other = b as typeof a;
+      return a.source === other.source && a.flags === other.flags;
+    }
     case 'date':
-      return live instanceof Date && Object.is(node.time, live.getTime());
+      return Object.is(a.time, (b as typeof a).time);
     case 'cycle':
-      return seen.get(node.refId) === live;
+      return a.refId === (b as typeof a).refId;
     case 'array': {
-      if (!Array.isArray(live) || live.length !== node.items.length) return false;
-      seen.set(node.id, live);
-      for (let i = 0; i < node.items.length; i++) {
-        const expected = node.items[i];
-        if (!expected || !matchesZodSnapshot(expected, live[i], seen)) return false;
+      const other = b as typeof a;
+      if (a.id !== other.id || a.items.length !== other.items.length) return false;
+      for (let i = 0; i < a.items.length; i++) {
+        const left = a.items[i];
+        const right = other.items[i];
+        if (!left || !right || !snapshotsEqual(left, right)) return false;
       }
       return true;
     }
     case 'object': {
-      if (typeof live !== 'object' || live === null || Array.isArray(live)) return false;
-      if (!isPlainRecord(live) || hasAccessorDescriptor(live)) return false;
-      seen.set(node.id, live);
-      const liveKeys = Object.keys(live);
-      if (liveKeys.length !== node.keys.length) return false;
-      const record = live as Record<string, unknown>;
-      for (let i = 0; i < node.keys.length; i++) {
-        const key = node.keys[i];
-        const expected = node.values[i];
-        if (key === undefined || liveKeys[i] !== key || !expected) return false;
-        if (!matchesZodSnapshot(expected, record[key], seen)) return false;
+      const other = b as typeof a;
+      if (a.id !== other.id || a.keys.length !== other.keys.length) return false;
+      for (let i = 0; i < a.keys.length; i++) {
+        const left = a.values[i];
+        const right = other.values[i];
+        if (a.keys[i] !== other.keys[i] || !left || !right || !snapshotsEqual(left, right)) {
+          return false;
+        }
       }
       return true;
     }
     case 'zod': {
-      if (!isZodSchemaLike(live)) return false;
-      if (live !== node.schemaRef || live._def !== node.defRef) return false;
-      seen.set(node.id, live);
-      const def = live._def;
-      if (hasAccessorDescriptor(def)) return false;
-      const liveDefKeys = Object.keys(def);
-      if (liveDefKeys.length !== node.defKeys.length) return false;
-      for (let i = 0; i < node.defKeys.length; i++) {
-        const key = node.defKeys[i];
-        const expected = node.defValues[i];
-        if (key === undefined || liveDefKeys[i] !== key || !expected) return false;
-        if (!matchesZodSnapshot(expected, def[key], seen)) return false;
+      const other = b as typeof a;
+      if (
+        a.id !== other.id ||
+        a.schemaRef !== other.schemaRef ||
+        a.defRef !== other.defRef ||
+        a.defKeys.length !== other.defKeys.length
+      ) {
+        return false;
       }
-      if (node.shape) {
-        if (typeof def.shape !== 'function') return false;
-        let liveShape: unknown;
-        try {
-          liveShape = (def.shape as () => unknown)();
-        } catch {
+      for (let i = 0; i < a.defKeys.length; i++) {
+        const left = a.defValues[i];
+        const right = other.defValues[i];
+        if (a.defKeys[i] !== other.defKeys[i] || !left || !right || !snapshotsEqual(left, right)) {
           return false;
         }
-        if (
-          typeof liveShape !== 'object' ||
-          liveShape === null ||
-          Array.isArray(liveShape) ||
-          !isPlainRecord(liveShape) ||
-          hasAccessorDescriptor(liveShape)
-        ) {
-          return false;
-        }
-        if (!matchesZodSnapshot(node.shape, liveShape, seen)) return false;
       }
+      if ((a.shape === undefined) !== (other.shape === undefined)) return false;
+      if (a.shape && other.shape && !snapshotsEqual(a.shape, other.shape)) return false;
       return true;
     }
   }
+}
+
+function isNonProxiedBuiltin(value: object): boolean {
+  return (
+    value instanceof RegExp ||
+    value instanceof Date ||
+    value instanceof Set ||
+    value instanceof Error ||
+    value instanceof ArrayBuffer ||
+    ArrayBuffer.isView(value)
+  );
+}
+
+/**
+ * Create a lightweight read-through view over a Zod schema graph that serves
+ * each `ZodObject._def.shape()` call from `capturedShapes` without mutating user
+ * schemas. Guarantees that snapshot capture and `zodToProviderJsonSchema`
+ * compilation observe the exact same single-read `shape()` result at every depth.
+ */
+function pinCapturedObjectShapes<T>(
+  root: T,
+  capturedShapes: Map<object, Record<string, unknown>>,
+): T {
+  if (capturedShapes.size === 0) return root;
+  const proxyCache = new WeakMap<object, unknown>();
+
+  const wrap = <V>(value: V): V => {
+    if (value === null || typeof value !== 'object') return value;
+    const obj = value as object;
+    if (isNonProxiedBuiltin(obj)) return value;
+
+    const existing = proxyCache.get(obj);
+    if (existing !== undefined) return existing as V;
+
+    if (Array.isArray(obj)) {
+      const clone: unknown[] = [];
+      proxyCache.set(obj, clone);
+      for (let i = 0; i < obj.length; i++) {
+        clone.push(wrap(obj[i]));
+      }
+      return clone as unknown as V;
+    }
+
+    if (obj instanceof Map) {
+      const clone = new Map<unknown, unknown>();
+      proxyCache.set(obj, clone);
+      for (const [k, v] of obj.entries()) {
+        clone.set(k, wrap(v));
+      }
+      return clone as unknown as V;
+    }
+
+    const isZodSchema = isZodSchemaLike(obj);
+    const isZodDef = !isZodSchema && typeof (obj as { typeName?: unknown }).typeName === 'string';
+
+    const getProp = (prop: string | symbol): unknown => {
+      if (prop === 'shape') {
+        const pinnedDefShape = capturedShapes.get(obj);
+        if (pinnedDefShape !== undefined) {
+          return () => wrap(pinnedDefShape);
+        }
+        if (isZodSchema) {
+          const pinnedSchemaShape = capturedShapes.get(obj._def);
+          if (pinnedSchemaShape !== undefined) {
+            return wrap(pinnedSchemaShape);
+          }
+        }
+        if (isZodDef && typeof (obj as { shape?: unknown }).shape === 'function') {
+          const shapeFn = (obj as { shape: () => unknown }).shape;
+          return () => {
+            const memo = capturedShapes.get(obj);
+            if (memo !== undefined) return wrap(memo);
+            const raw = shapeFn.call(obj);
+            if (typeof raw === 'object' && raw !== null && !Array.isArray(raw)) {
+              capturedShapes.set(obj, raw as Record<string, unknown>);
+            }
+            return wrap(raw);
+          };
+        }
+      }
+
+      const raw = Reflect.get(obj, prop, obj);
+      if (typeof raw === 'function') {
+        if (prop === 'getter' && isZodDef) {
+          return () => wrap((raw as () => unknown).call(obj));
+        }
+        return raw.bind(obj);
+      }
+      return wrap(raw);
+    };
+
+    // Use a mutable shadow target with the same prototype so Proxy traps never
+    // violate JS non-configurable/non-writable invariants on frozen schemas.
+    const shadow = Object.create(Object.getPrototypeOf(obj)) as object;
+    const proxy = new Proxy(shadow, {
+      get(_target, prop) {
+        return getProp(prop);
+      },
+      has(_target, prop) {
+        return Reflect.has(obj, prop);
+      },
+      ownKeys() {
+        return Reflect.ownKeys(obj);
+      },
+      getOwnPropertyDescriptor(_target, prop) {
+        const desc = Reflect.getOwnPropertyDescriptor(obj, prop);
+        if (!desc) return undefined;
+        if (desc.get !== undefined || desc.set !== undefined) {
+          const getter = desc.get;
+          return {
+            configurable: true,
+            enumerable: desc.enumerable,
+            get: getter ? () => wrap(getter.call(obj)) : undefined,
+            set: undefined,
+          };
+        }
+        return {
+          configurable: true,
+          enumerable: desc.enumerable,
+          writable: true,
+          value: getProp(prop),
+        };
+      },
+      getPrototypeOf() {
+        return Object.getPrototypeOf(obj);
+      },
+    });
+
+    proxyCache.set(obj, proxy);
+    return proxy as V;
+  };
+
+  return wrap(root);
 }
 
 interface CachedCapabilityBinding {
@@ -393,8 +516,13 @@ function compileCapabilityBinding(
   targetName: string,
   toolName: string,
   freezeEntry: boolean,
+  capturedShapes?: Map<object, Record<string, unknown>>,
 ): BoundChatTool {
-  const { schema } = zodToProviderJsonSchema(cap.input, { promptName: toolName });
+  const inputSchema =
+    capturedShapes && capturedShapes.size > 0
+      ? pinCapturedObjectShapes(cap.input, capturedShapes)
+      : cap.input;
+  const { schema } = zodToProviderJsonSchema(inputSchema, { promptName: toolName });
   const inputSchemaHash = capabilityInputSchemaHashV2(schema);
   const mode: BoundToolMode = isConfirmCapability(cap) ? 'confirm' : 'auto';
   const targetVersion = cap.version ?? inputSchemaHash;
@@ -439,12 +567,19 @@ function getOrCompileCapabilityBinding(
   }
   const cacheKey = `${targetName}\0${toolName}`;
   const cached = byTarget.get(cacheKey);
-  if (cached && matchesZodSnapshot(cached.inputSnapshot, cap.input, new Map())) {
+  const capturedShapes = new Map<object, Record<string, unknown>>();
+  const inputSnapshot = captureZodSnapshot(cap.input, new Map(), 0, capturedShapes);
+  if (cached && inputSnapshot && snapshotsEqual(cached.inputSnapshot, inputSnapshot)) {
     return cached.binding;
   }
 
-  const inputSnapshot = captureZodSnapshot(cap.input, new Map(), 0);
-  const entry = compileCapabilityBinding(cap, targetName, toolName, inputSnapshot !== null);
+  const entry = compileCapabilityBinding(
+    cap,
+    targetName,
+    toolName,
+    inputSnapshot !== null,
+    capturedShapes,
+  );
   if (inputSnapshot) {
     byTarget.set(cacheKey, { binding: entry, inputSnapshot });
   } else {

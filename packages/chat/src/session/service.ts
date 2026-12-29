@@ -189,32 +189,37 @@ export async function appendTurn(
   return row;
 }
 
-const ORDINAL_CONFLICT_PATTERN = /unique|duplicate|conflict/i;
 const MAX_ORDINAL_CONFLICT_RETRIES = 3;
+const MAX_ERROR_CAUSE_DEPTH = 10;
+
+function isChatTurnOrdinalConstraint(constraint: unknown): boolean {
+  if (constraint === undefined || constraint === null) return true;
+  if (typeof constraint !== 'string') return false;
+  const normalized = constraint.trim().toLowerCase();
+  if (normalized.length === 0) return true;
+  return normalized === 'chat_turn_session_id_ordinal_idx' || normalized.includes('ordinal');
+}
 
 function isOrdinalConflictError(err: unknown): boolean {
+  const visited = new Set<object>();
   let current: unknown = err;
-  for (let depth = 0; depth < 5 && current !== null && current !== undefined; depth++) {
-    if (typeof current === 'object') {
-      const record = current as {
-        code?: unknown;
-        category?: unknown;
-        message?: unknown;
-        cause?: unknown;
-      };
-      if (record.code === '23505' || record.category === 'conflict') {
-        return true;
-      }
-      if (typeof record.message === 'string' && ORDINAL_CONFLICT_PATTERN.test(record.message)) {
-        return true;
-      }
-      if (record.cause === current) break;
-      current = record.cause;
-    } else if (typeof current === 'string') {
-      return ORDINAL_CONFLICT_PATTERN.test(current);
-    } else {
-      break;
+  for (
+    let depth = 0;
+    depth < MAX_ERROR_CAUSE_DEPTH && current !== null && current !== undefined;
+    depth++
+  ) {
+    if (typeof current !== 'object') break;
+    if (visited.has(current)) break;
+    visited.add(current);
+    const record = current as {
+      code?: unknown;
+      constraint?: unknown;
+      cause?: unknown;
+    };
+    if (record.code === '23505') {
+      return isChatTurnOrdinalConstraint(record.constraint);
     }
+    current = record.cause;
   }
   return false;
 }

@@ -107,14 +107,19 @@ export interface ChatSessionStore {
 
   /**
    * Optional pair-persistence hook for storing a user + assistant turn pair
-   * with a single ordinal count and a single trailing `lastTurnAt` update.
-   * Must assign consecutive ordinals `N` and `N + 1`, honor `persistContent`
-   * on both rows, preserve sequential write safety (a failed user insert must
-   * not write an assistant row or advance `lastTurnAt`, and a failed assistant
-   * insert must not advance `lastTurnAt`), and preserve per-row audit records.
-   * Built-in stores also detect spread/wrapped `appendTurn` overrides and
-   * delegate sequentially to `this.appendTurn`. Stores that omit this method
-   * automatically fall back to two sequential `appendTurn` calls.
+   * with a single ordinal count on the fast path and a single trailing
+   * `lastTurnAt` update. When turns on a session are serialized / uncontended,
+   * it assigns consecutive ordinals `N` (user) and `N + 1` (assistant); under
+   * concurrent contention without external serialization, bounded retries on
+   * SQLSTATE `23505` persist both rows at fresh monotonic ordinals (which may
+   * not be adjacent), matching two sequential `appendTurn` calls. Must honor
+   * `persistContent` on both rows, preserve sequential write safety (a failed
+   * user insert must not write an assistant row or advance `lastTurnAt`, and a
+   * failed assistant insert must not advance `lastTurnAt`), and preserve
+   * per-row audit records. Built-in stores also detect spread/wrapped
+   * `appendTurn` overrides and delegate sequentially to `this.appendTurn`.
+   * Stores that omit this method automatically fall back to two sequential
+   * `appendTurn` calls.
    */
   appendTurnPair?(
     ctx: ExecutionContext,

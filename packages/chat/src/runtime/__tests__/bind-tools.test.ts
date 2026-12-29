@@ -508,5 +508,165 @@ describe('bindChatCapabilityTools', () => {
         toolBindingHash: afterBind?.toolBindingHash,
       });
     });
+
+    it('preserves single-evaluation snapshot/compilation parity for dynamic z.late.object() top-level and nested schemas', () => {
+      const stringShape = { payload: z.string() };
+      const numberShape = { payload: z.number() };
+
+      const expectedStringSchema = zodToProviderJsonSchema(z.object(stringShape), {
+        promptName: 'dynamicLateTop',
+      }).schema;
+      const expectedNumberSchema = zodToProviderJsonSchema(z.object(numberShape), {
+        promptName: 'dynamicLateTop',
+      }).schema;
+      const expectedStringHash = capabilityInputSchemaHashV2(expectedStringSchema);
+      const expectedNumberHash = capabilityInputSchemaHashV2(expectedNumberSchema);
+
+      // 1. Top-level z.late.object() returning [stringShape, numberShape, stringShape]
+      const topSequence = [stringShape, numberShape, stringShape];
+      let topCalls = 0;
+      const topLateCap = defineCapability({
+        name: 'dynamicLateTop',
+        kind: 'query',
+        domain: 'commerce',
+        description: 'Top-level dynamic late object',
+        input: z.late.object(() => {
+          const next = topSequence[topCalls] ?? stringShape;
+          topCalls += 1;
+          return next;
+        }),
+        output: z.object({ ok: z.boolean() }),
+        effects: { data: [], events: [], external: [], ai: false },
+        access: { roles: ['user'] },
+        handler: async () => ({ ok: true }),
+      });
+
+      // 2. Nested z.late.object() inside another z.object() returning [stringShape, numberShape, stringShape]
+      const nestedSequence = [stringShape, numberShape, stringShape];
+      let nestedCalls = 0;
+      const nestedLateCap = defineCapability({
+        name: 'dynamicLateNested',
+        kind: 'query',
+        domain: 'commerce',
+        description: 'Nested dynamic late object',
+        input: z.object({
+          envelope: z.late.object(() => {
+            const next = nestedSequence[nestedCalls] ?? stringShape;
+            nestedCalls += 1;
+            return next;
+          }),
+        }),
+        output: z.object({ ok: z.boolean() }),
+        effects: { data: [], events: [], external: [], ai: false },
+        access: { roles: ['user'] },
+        handler: async () => ({ ok: true }),
+      });
+
+      const expectedNestedStringSchema = zodToProviderJsonSchema(
+        z.object({ envelope: z.object(stringShape) }),
+        { promptName: 'dynamicLateNested' },
+      ).schema;
+      const expectedNestedNumberSchema = zodToProviderJsonSchema(
+        z.object({ envelope: z.object(numberShape) }),
+        { promptName: 'dynamicLateNested' },
+      ).schema;
+      const expectedNestedStringHash = capabilityInputSchemaHashV2(expectedNestedStringSchema);
+      const expectedNestedNumberHash = capabilityInputSchemaHashV2(expectedNestedNumberSchema);
+
+      // 3. Nested z.late.object() alongside an uncacheable ZodDefault sibling
+      const mixedSequence = [stringShape, numberShape, stringShape];
+      let mixedCalls = 0;
+      const mixedLateCap = defineCapability({
+        name: 'dynamicLateMixed',
+        kind: 'query',
+        domain: 'commerce',
+        description: 'Dynamic late object with uncacheable sibling',
+        input: z.object({
+          envelope: z.late.object(() => {
+            const next = mixedSequence[mixedCalls] ?? stringShape;
+            mixedCalls += 1;
+            return next;
+          }),
+          tag: z.string().default('v1'),
+        }),
+        output: z.object({ ok: z.boolean() }),
+        effects: { data: [], events: [], external: [], ai: false },
+        access: { roles: ['user'] },
+        handler: async () => ({ ok: true }),
+      });
+
+      const ctx = createTestContext({ capabilities: [topLateCap, nestedLateCap, mixedLateCap] });
+
+      // Top-level: each bind evaluates shape() exactly once and compiles the matching schema
+      const [top1] = bindChatCapabilityTools(ctx, ['commerce.dynamicLateTop'], { maxTools: 32 });
+      expect(topCalls).toBe(1);
+      expect(top1?.tool.parameters).toEqual(expectedStringSchema);
+      expect(top1?.inputSchemaHash).toBe(expectedStringHash);
+
+      const [top2] = bindChatCapabilityTools(ctx, ['commerce.dynamicLateTop'], { maxTools: 32 });
+      expect(topCalls).toBe(2);
+      expect(top2?.tool.parameters).toEqual(expectedNumberSchema);
+      expect(top2?.inputSchemaHash).toBe(expectedNumberHash);
+
+      const [top3] = bindChatCapabilityTools(ctx, ['commerce.dynamicLateTop'], { maxTools: 32 });
+      expect(topCalls).toBe(3);
+      expect(top3?.tool.parameters).toEqual(expectedStringSchema);
+      expect(top3?.inputSchemaHash).toBe(expectedStringHash);
+
+      // Nested: each bind evaluates shape() exactly once and compiles the matching schema
+      const [nested1] = bindChatCapabilityTools(ctx, ['commerce.dynamicLateNested'], {
+        maxTools: 32,
+      });
+      expect(nestedCalls).toBe(1);
+      expect(nested1?.tool.parameters).toEqual(expectedNestedStringSchema);
+      expect(nested1?.inputSchemaHash).toBe(expectedNestedStringHash);
+
+      const [nested2] = bindChatCapabilityTools(ctx, ['commerce.dynamicLateNested'], {
+        maxTools: 32,
+      });
+      expect(nestedCalls).toBe(2);
+      expect(nested2?.tool.parameters).toEqual(expectedNestedNumberSchema);
+      expect(nested2?.inputSchemaHash).toBe(expectedNestedNumberHash);
+
+      const [nested3] = bindChatCapabilityTools(ctx, ['commerce.dynamicLateNested'], {
+        maxTools: 32,
+      });
+      expect(nestedCalls).toBe(3);
+      expect(nested3?.tool.parameters).toEqual(expectedNestedStringSchema);
+      expect(nested3?.inputSchemaHash).toBe(expectedNestedStringHash);
+
+      // Mixed with uncacheable sibling: still single-read per bind and exact type sequence
+      const [mixed1] = bindChatCapabilityTools(ctx, ['commerce.dynamicLateMixed'], {
+        maxTools: 32,
+      });
+      const [mixed2] = bindChatCapabilityTools(ctx, ['commerce.dynamicLateMixed'], {
+        maxTools: 32,
+      });
+      const [mixed3] = bindChatCapabilityTools(ctx, ['commerce.dynamicLateMixed'], {
+        maxTools: 32,
+      });
+      expect(mixedCalls).toBe(3);
+      expect(
+        (
+          mixed1?.tool.parameters as {
+            properties?: { envelope?: { properties?: { payload?: { type?: string } } } };
+          }
+        ).properties?.envelope?.properties?.payload?.type,
+      ).toBe('string');
+      expect(
+        (
+          mixed2?.tool.parameters as {
+            properties?: { envelope?: { properties?: { payload?: { type?: string } } } };
+          }
+        ).properties?.envelope?.properties?.payload?.type,
+      ).toBe('number');
+      expect(
+        (
+          mixed3?.tool.parameters as {
+            properties?: { envelope?: { properties?: { payload?: { type?: string } } } };
+          }
+        ).properties?.envelope?.properties?.payload?.type,
+      ).toBe('string');
+    });
   });
 });

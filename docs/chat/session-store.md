@@ -122,16 +122,19 @@ catch.
   Metadata (tokens, cost, model, sources) is still recorded. Treating the flag as
   advisory leaks exactly the message bodies the operator chose not to retain.
 - **`appendTurnPair` preserves ordinal order, auditability, failure safety, and overrides.**
-  When implemented, it must assign consecutive ordinals `N` (user) and `N + 1`
-  (assistant), honor `persistContent` on both rows, and advance `lastTurnAt` to the
-  assistant turn's `recordedAt` only after both inserts succeed. The DB-backed
-  default performs sequential individual `ChatTurn.create` calls (one `count` on the
-  fast path, user `create`, assistant `create`, trailing `sessions.update`) with
-  bounded re-count retries on unique `(sessionId, ordinal)` conflicts during concurrent
-  turns, so both rows retain individual audit records, concurrent turns do not drop
-  assistant rows, a failed user insert never writes an orphan assistant row or advances
-  `lastTurnAt`, and non-conflict failures propagate immediately without advancing
-  `lastTurnAt`.
+  When implemented, it assigns consecutive ordinals `N` (user) and `N + 1`
+  (assistant) when turns on a session are serialized / uncontended; under concurrent
+  contention without external serialization, bounded retries on SQLSTATE `23505`
+  persist both rows at fresh monotonic ordinals (which may not be adjacent), matching
+  two sequential `appendTurn` calls. It must honor `persistContent` on both rows and
+  advance `lastTurnAt` to the assistant turn's `recordedAt` only after both inserts
+  succeed. The DB-backed default performs sequential individual `ChatTurn.create`
+  calls (one `count` on the fast path, user `create`, assistant `create`, trailing
+  `sessions.update`) with bounded re-count retries on SQLSTATE `23505` unique
+  `(sessionId, ordinal)` conflicts during concurrent turns, so both rows retain
+  individual audit records, concurrent turns do not drop assistant rows, a failed
+  user insert never writes an orphan assistant row or advances `lastTurnAt`, and
+  non-conflict failures propagate immediately without advancing `lastTurnAt`.
   Both `dbChatSessionStore` and `createInMemoryChatSessionStore` detect when a
   spread/wrapped store overrides `appendTurn` (e.g.
   `{ ...dbChatSessionStore, appendTurn: custom }`) and automatically delegate

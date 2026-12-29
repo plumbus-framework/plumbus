@@ -572,6 +572,118 @@ describe('session service', () => {
     expect(updateSpy).not.toHaveBeenCalled();
   });
 
+  it('appendTurnPair does NOT retry non-23505 errors even when error messages contain user text with "duplicate" or "conflict"', async () => {
+    const ctx = createTestContext();
+    const session = await createSession(ctx, {
+      chatName: 'help',
+      userId: 'u1',
+      audience: 'user',
+      locale: 'en',
+    });
+    const dataMap = ctx.data as Record<string, Record<string, (...args: unknown[]) => unknown>>;
+    const turnRepo = dataMap.ChatTurn;
+    const sessionRepo = dataMap.ChatSession;
+    if (!turnRepo || !sessionRepo) throw new Error('expected chat repos');
+
+    const base = {
+      sessionId: session.id,
+      ordinal: 0,
+      inScope: true,
+      sources: [],
+      tokensIn: 0,
+      tokensOut: 0,
+      costUsd: 0,
+      model: '',
+      latencyMs: 0,
+      recordedAt: new Date('2026-01-01T00:00:00.000Z'),
+      userId: 'u1',
+    };
+
+    // Case 1: DrizzleQueryError-style error whose message embeds bound user content
+    // containing "duplicate", with network cause ECONNRESET.
+    const origCreate = turnRepo.create.bind(turnRepo);
+    const updateSpy = vi.spyOn(sessionRepo, 'update');
+    const drizzleErr = new Error(
+      'Failed query: insert into "chat_turn" ("content") values ($1)\nparams: ["I see a duplicate charge"]',
+      { cause: Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }) },
+    );
+    const createSpy = vi.spyOn(turnRepo, 'create').mockRejectedValueOnce(drizzleErr);
+
+    await expect(
+      appendTurnPair(
+        ctx,
+        { ...base, role: 'user', content: 'I see a duplicate charge' },
+        { ...base, role: 'assistant', content: 'Let me check that.' },
+        { persistContent: true },
+      ),
+    ).rejects.toBe(drizzleErr);
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    expect(updateSpy).not.toHaveBeenCalled();
+
+    // Case 2: PostgreSQL statement timeout (57014) whose message embeds "resolve conflict".
+    createSpy.mockReset();
+    const timeoutErr = Object.assign(
+      new Error(
+        'Failed query: insert into "chat_turn" ("content") values ($1)\nparams: ["resolve conflict"]',
+      ),
+      { code: '57014' },
+    );
+    createSpy.mockRejectedValueOnce(timeoutErr);
+
+    await expect(
+      appendTurnPair(
+        ctx,
+        { ...base, role: 'user', content: 'resolve conflict' },
+        { ...base, role: 'assistant', content: 'Working on it.' },
+        { persistContent: true },
+      ),
+    ).rejects.toBe(timeoutErr);
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    expect(updateSpy).not.toHaveBeenCalled();
+
+    // Case 3: Structured 23505 on an unrelated constraint (e.g. primary key) must NOT retry.
+    createSpy.mockReset();
+    const pkErr = Object.assign(new Error('duplicate key value violates unique constraint'), {
+      code: '23505',
+      constraint: 'chat_turn_pkey',
+    });
+    createSpy.mockRejectedValueOnce(pkErr);
+
+    await expect(
+      appendTurnPair(
+        ctx,
+        { ...base, role: 'user', content: 'hello' },
+        { ...base, role: 'assistant', content: 'hi' },
+        { persistContent: true },
+      ),
+    ).rejects.toBe(pkErr);
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    expect(updateSpy).not.toHaveBeenCalled();
+
+    // Case 4: Structured 23505 on the ChatTurn ordinal constraint DOES retry and succeed.
+    createSpy.mockReset();
+    const ordinalConstraintErr = new Error('Failed query: insert into "chat_turn"', {
+      cause: Object.assign(new Error('duplicate key'), {
+        code: '23505',
+        constraint: 'chat_turn_session_id_ordinal_idx',
+      }),
+    });
+    createSpy
+      .mockRejectedValueOnce(ordinalConstraintErr)
+      .mockImplementation((row) => origCreate(row));
+
+    const [uRow, aRow] = await appendTurnPair(
+      ctx,
+      { ...base, role: 'user', content: 'hello' },
+      { ...base, role: 'assistant', content: 'hi' },
+      { persistContent: true },
+    );
+    expect(createSpy).toHaveBeenCalledTimes(3);
+    expect(uRow.ordinal).toBe(1);
+    expect(aRow.ordinal).toBe(2);
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+  });
+
   it('aggregateForBudget uses turns.aggregate() and skips sessions.findMany for active tenant', async () => {
     const ctx = createTestContext({
       auth: {
