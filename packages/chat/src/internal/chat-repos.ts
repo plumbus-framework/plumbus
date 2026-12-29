@@ -27,12 +27,11 @@ export type ChatSessionRepo = {
 
 export type ChatTurnBudgetProjection = Pick<
   ChatTurnRow,
-  'sessionId' | 'role' | 'tokensIn' | 'tokensOut' | 'costUsd' | 'recordedAt'
+  'sessionId' | 'tenantId' | 'role' | 'tokensIn' | 'tokensOut' | 'costUsd' | 'recordedAt'
 >;
 
 export type ChatTurnRepo = {
   create(data: Omit<ChatTurnRow, 'id'> & { id?: string }): Promise<ChatTurnRow>;
-  createMany?(records: Array<Omit<ChatTurnRow, 'id'> & { id?: string }>): Promise<ChatTurnRow[]>;
   findMany(query?: Partial<ChatTurnRow>, options?: QueryOptions): Promise<ChatTurnRow[]>;
   findManyFields?<K extends keyof ChatTurnRow>(
     query: Partial<ChatTurnRow> | undefined,
@@ -55,11 +54,6 @@ export type ChatPendingActionRepo = {
     predicate: Partial<ChatPendingActionV2>,
     updates: Partial<ChatPendingActionV2>,
   ): Promise<ConditionalUpdateResult<ChatPendingActionV2>>;
-  updateMany?(
-    query: Partial<ChatPendingActionV2>,
-    updates: Partial<ChatPendingActionV2>,
-    options?: Pick<QueryOptions, 'dateFilters' | 'in' | 'notEq'>,
-  ): Promise<number | unknown>;
   findMany(
     query?: Partial<ChatPendingActionV2>,
     options?: QueryOptions,

@@ -226,31 +226,6 @@ function buildCsrfSetCookie(token: string, secure: boolean): string {
   return secure ? `${base}; Secure` : base;
 }
 
-/**
- * Wait for a raw Node HTTP response stream to drain after `write()` returns
- * `false`. Resolves immediately if the stream is already ended/destroyed, and
- * removes every listener on resolution so dropped connections never leak
- * listeners or hang the handler.
- */
-function waitForSseDrain(stream: FastifyReply['raw']): Promise<void> {
-  if (stream.destroyed || stream.writableEnded || typeof stream.once !== 'function') {
-    return Promise.resolve();
-  }
-  return new Promise<void>((resolve) => {
-    const done = () => {
-      stream.off?.('drain', done);
-      stream.off?.('close', done);
-      stream.off?.('error', done);
-      stream.off?.('finish', done);
-      resolve();
-    };
-    stream.once('drain', done);
-    stream.once('close', done);
-    stream.once('error', done);
-    stream.once('finish', done);
-  });
-}
-
 /** D3 — cookie-authenticated writes require exact Origin + valid session-bound CSRF token. */
 function enforceBrowserWrite(
   req: FastifyRequest,
@@ -414,7 +389,6 @@ export function registerChatRoutes(
             events: [{ type: 'turn.failed', code: 'chat.not_found', message: 'Chat not found' }],
           });
         }
-        reply.hijack?.();
         reply.raw.writeHead(200, {
           'Content-Type': 'text/event-stream',
           'Cache-Control': 'no-cache',
@@ -470,7 +444,6 @@ export function registerChatRoutes(
         return reply.send({ events });
       }
 
-      reply.hijack?.();
       reply.raw.writeHead(200, {
         'Content-Type': 'text/event-stream',
         'Cache-Control': 'no-cache',
@@ -489,14 +462,7 @@ export function registerChatRoutes(
             }
             continue;
           }
-          const ok = reply.raw.write(`data: ${JSON.stringify(evt)}\n\n`);
-          if (ok === false) {
-            await waitForSseDrain(reply.raw);
-            if (abortOnDisconnect && (reply.raw.destroyed || reply.raw.writableEnded)) {
-              disconnectController?.abort(new Error('Client disconnected'));
-              break;
-            }
-          }
+          reply.raw.write(`data: ${JSON.stringify(evt)}\n\n`);
         }
       } finally {
         if (abortOnDisconnect) {
@@ -721,24 +687,15 @@ async function handleConfirm(
   let confirmResult: ChatConfirmResult | undefined;
 
   if (streaming) {
-    reply.hijack?.();
     reply.raw.writeHead(200, {
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache',
       Connection: 'keep-alive',
       ...(csrfCookie ? { 'Set-Cookie': csrfCookie } : {}),
     });
-    let writeChain: Promise<void> = Promise.resolve();
     const emit = (evt: ChatEvent): void => {
       if (reply.raw.destroyed || reply.raw.writableEnded) return;
-      const chunk = `data: ${JSON.stringify(evt)}\n\n`;
-      writeChain = writeChain.then(async () => {
-        if (reply.raw.destroyed || reply.raw.writableEnded) return;
-        const ok = reply.raw.write(chunk);
-        if (ok === false) {
-          await waitForSseDrain(reply.raw);
-        }
-      });
+      reply.raw.write(`data: ${JSON.stringify(evt)}\n\n`);
     };
     try {
       await resumeAfterConfirm(ctx, {
@@ -752,10 +709,8 @@ async function handleConfirm(
         },
         signal,
       });
-      await writeChain;
     } finally {
       turnTimeout.dispose();
-      await writeChain.catch(() => {});
       if (!reply.raw.destroyed && !reply.raw.writableEnded) {
         reply.raw.end();
       }

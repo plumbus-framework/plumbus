@@ -120,13 +120,20 @@ export async function appendTurn(
       ? await turns.count({ sessionId: turn.sessionId })
       : (await turns.findMany({ sessionId: turn.sessionId })).length;
   const content = opts.persistContent ? turn.content : '';
-  const row = await turns.create({ ...turn, ordinal, content });
+  const tenantId = turn.tenantId ?? (ctx.auth as { tenantId?: string } | undefined)?.tenantId;
+  const row = await turns.create({
+    ...turn,
+    ...(tenantId ? { tenantId } : {}),
+    ordinal,
+    content,
+  });
   await sessions.update(turn.sessionId, { lastTurnAt: turn.recordedAt });
   return row;
 }
 
 const BUDGET_TURN_FIELDS = [
   'sessionId',
+  'tenantId',
   'role',
   'tokensIn',
   'tokensOut',
@@ -142,35 +149,11 @@ export async function aggregateForBudget(
   const query: Partial<ChatTurnRow> = {};
   if (args.sessionId) query.sessionId = args.sessionId;
   if (args.userId) query.userId = args.userId;
+  // ALWAYS include an explicit tenantId predicate when requested. Omitting it
+  // when args.tenantId === ctx.auth.tenantId would aggregate ALL tenants' spend
+  // whenever `bypassTenantScope` is active.
+  if (args.tenantId) query.tenantId = args.tenantId;
   const queryArg = Object.keys(query).length > 0 ? query : undefined;
-
-  // ChatTurn is `tenantScoped: true`, so when the requested tenant matches the
-  // active auth context (all normal requests), the repository already enforces
-  // `WHERE tenant_id = auth.tenantId`. Only resolve session IDs explicitly when
-  // querying a different tenant than `ctx.auth.tenantId` (e.g. cross-tenant or
-  // unscoped test contexts).
-  const authTenantId = (ctx.auth as { tenantId?: string } | undefined)?.tenantId;
-  const needsCrossTenantSessionLookup = Boolean(args.tenantId && args.tenantId !== authTenantId);
-
-  let tenantSessionIds: Set<string> | undefined;
-  let sessionIdInFilter: string[] | undefined;
-  if (needsCrossTenantSessionLookup && args.tenantId) {
-    const sessionRows =
-      typeof sessions.findManyFields === 'function'
-        ? await sessions.findManyFields({ tenantId: args.tenantId }, ['id'])
-        : await sessions.findMany({ tenantId: args.tenantId });
-    tenantSessionIds = new Set(sessionRows.map((s) => s.id));
-    if (tenantSessionIds.size === 0) {
-      return { turns: 0, tokens: 0, costUsd: 0, userMessages: 0 };
-    }
-    if (args.sessionId) {
-      if (!tenantSessionIds.has(args.sessionId)) {
-        return { turns: 0, tokens: 0, costUsd: 0, userMessages: 0 };
-      }
-    } else {
-      sessionIdInFilter = [...tenantSessionIds];
-    }
-  }
 
   // Primary path: push SUM/COUNT/GROUP BY into SQL (returns <= 3 rows instead of
   // scanning and hydrating every ChatTurn row in JS).
@@ -180,7 +163,6 @@ export async function aggregateForBudget(
       sum: ['tokensIn', 'tokensOut', 'costUsd'],
       count: true,
       ...(args.since ? { dateFilters: { recordedAt: { gte: args.since } } } : {}),
-      ...(sessionIdInFilter ? { in: { sessionId: sessionIdInFilter } } : {}),
     };
     const aggRows = await turns.aggregate(queryArg, aggOptions);
     let totalTurns = 0;
@@ -203,22 +185,37 @@ export async function aggregateForBudget(
   }
 
   // Fallback path for custom test/mock repositories that do not implement aggregate().
-  const findOptions: QueryOptions | undefined =
-    args.since || sessionIdInFilter
-      ? {
-          ...(args.since ? { dateFilters: { recordedAt: { gte: args.since } } } : {}),
-          ...(sessionIdInFilter ? { in: { sessionId: sessionIdInFilter } } : {}),
-        }
-      : undefined;
+  const findOptions: QueryOptions | undefined = args.since
+    ? { dateFilters: { recordedAt: { gte: args.since } } }
+    : undefined;
   let rows: Pick<
     ChatTurnRow,
-    'sessionId' | 'role' | 'tokensIn' | 'tokensOut' | 'costUsd' | 'recordedAt'
+    'sessionId' | 'tenantId' | 'role' | 'tokensIn' | 'tokensOut' | 'costUsd' | 'recordedAt'
   >[] =
     typeof turns.findManyFields === 'function'
       ? await turns.findManyFields(queryArg, BUDGET_TURN_FIELDS, findOptions)
       : await turns.findMany(queryArg, findOptions);
-  if (tenantSessionIds) {
-    rows = rows.filter((r) => tenantSessionIds.has(r.sessionId));
+  if (args.tenantId) {
+    // Defense-in-depth for custom/mock repositories that may ignore query.tenantId:
+    // enforce explicit tenantId matches on rows that carry tenantId, and fall back
+    // to session-based tenant filtering for rows whose repository omitted tenantId.
+    const requestedTenantId = args.tenantId;
+    const rowsWithTenant = rows.filter((r) => r.tenantId !== undefined);
+    const rowsWithoutTenant = rows.filter((r) => r.tenantId === undefined);
+    const matchedWithTenant = rowsWithTenant.filter((r) => r.tenantId === requestedTenantId);
+    if (rowsWithoutTenant.length > 0) {
+      const sessionRows =
+        typeof sessions.findManyFields === 'function'
+          ? await sessions.findManyFields({ tenantId: requestedTenantId }, ['id'])
+          : await sessions.findMany({ tenantId: requestedTenantId });
+      const tenantSessionIds = new Set(sessionRows.map((s) => s.id));
+      rows = [
+        ...matchedWithTenant,
+        ...rowsWithoutTenant.filter((r) => tenantSessionIds.has(r.sessionId)),
+      ];
+    } else {
+      rows = matchedWithTenant;
+    }
   }
   const since = args.since;
   const filtered = since ? rows.filter((r) => new Date(r.recordedAt) >= since) : rows;

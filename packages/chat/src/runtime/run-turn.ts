@@ -173,7 +173,6 @@ export async function* runChatTurn(
     const persistence = chat.persistence?.messageContent ?? 'server';
     const saveToDb = chat.persistence?.saveToDb ?? true;
     let turnTimeout: TurnTimeoutHandle | undefined;
-    let prefetchAbort: AbortController | undefined;
 
     try {
       // In ephemeral mode (`saveToDb: false`) there's no chat_session row to
@@ -262,29 +261,11 @@ export async function* runChatTurn(
         ephemeralCap !== undefined &&
         (args.clientHistory ?? []).filter((m) => m.role === 'user').length + 1 > ephemeralCap;
 
-      // Pure 0-RTT pre-check: only prefetch context sources concurrently with
-      // budget/history when no synchronous guard, cooldown, or custom pre-turn
-      // guard could block before context resolution.
-      const audiencePolicy = policy.audience;
-      const audienceLikelyAllowed =
-        !audiencePolicy ||
-        (audiencePolicy.mode ?? 'strict') === 'permissive' ||
-        (audiencePolicy.roles.includes(args.audience) && ctx.security.hasRole(args.audience));
-      const allowedLocales = policy.scope?.locales;
-      const localeLikelyAllowed =
-        !allowedLocales || allowedLocales.length === 0 || allowedLocales.includes(args.locale);
-      const canPrefetchContext =
-        !compatibilityFailure &&
-        !ephemeralCapExceeded &&
-        audienceLikelyAllowed &&
-        localeLikelyAllowed &&
-        !policy.behavioral?.cooldowns?.length &&
-        !policy.custom?.length &&
-        (chat.context?.length ?? 0) > 0;
-
-      // Wave 2: overlap independent read-only pre-turn I/O (budget scopes,
-      // turn count when not already covered by perSession/listTurns, history
-      // window / summarization list, and context source resolution).
+      // Wave 2: overlap independent read-only DB I/O (concurrent budget scopes,
+      // turn count when not already covered by perSession/listTurns, and history
+      // window / summarization list). Context sources are intentionally NOT
+      // started here: they run only after budget preflight and pre-turn guards
+      // approve the turn and the authoritative `ordinal` is known.
       const budgetPromise = saveToDb
         ? settle(
             evaluateBudgetPreflight(ctx, {
@@ -319,54 +300,23 @@ export async function* runChatTurn(
           ? settle(sessionStore.countTurns(ctx, args.sessionId))
           : undefined;
 
-      let contextPromise:
-        | Promise<SettledBox<Awaited<ReturnType<typeof resolveContextSources>>>>
-        | undefined;
-      if (canPrefetchContext) {
-        prefetchAbort = new AbortController();
-        const prefetchSignal =
-          typeof AbortSignal.any === 'function'
-            ? AbortSignal.any([turnTimeout.signal, prefetchAbort.signal])
-            : turnTimeout.signal;
-        contextPromise = settle(
-          resolveContextSources(
-            ctx,
-            chat.context ?? [],
-            {
-              sessionId: args.sessionId,
-              ordinal: 0,
-              userId: session.userId,
-              tenantId: session.tenantId,
-              audience: args.audience,
-              locale: args.locale,
-              signal: prefetchSignal,
-              traceId: turnId,
-              contextTokenBudget: chat.budget?.contextTokens,
-              userMessage: args.userMessage,
-              applyDefaultAudienceFilter: policy.audience !== undefined,
-            },
-            {
-              perSourceTimeoutMs: chat.contextResolution?.perSourceTimeoutMs ?? 5000,
-              onError: 'skip',
-            },
-          ),
-        );
-      }
-
       // Resolve budget + ordinal first so budget denial always short-circuits
-      // BEFORE emitting `source.added` or making any LLM call.
+      // BEFORE running context sources, emitting `source.added`, or calling any LLM.
+      // Track rejection via a discriminated flag — never test truthiness of `error`
+      // so falsy rejections (`undefined`, `0`, `''`) always fail closed.
+      type BudgetFailure = { failed: false } | { failed: true; error: unknown };
       const budgetBox = budgetPromise ? await budgetPromise : undefined;
-      let budgetError: unknown;
+      let budgetFailure: BudgetFailure = { failed: false };
       let sessionAggregateTurns: number | undefined;
       if (budgetBox) {
         if (!budgetBox.ok) {
-          budgetError = budgetBox.error;
+          budgetFailure = { failed: true, error: budgetBox.error };
         } else {
           if (budgetBox.value.sessionAggregate) {
             sessionAggregateTurns = budgetBox.value.sessionAggregate.turns;
           }
           if (budgetBox.value.violation) {
-            budgetError = budgetBox.value.violation;
+            budgetFailure = { failed: true, error: budgetBox.value.violation };
           }
         }
       }
@@ -381,7 +331,7 @@ export async function* runChatTurn(
       } else if (sessionAggregateTurns !== undefined) {
         ordinal = sessionAggregateTurns;
       } else if (allTurnsPromise) {
-        if (budgetError) {
+        if (budgetFailure.failed) {
           ordinal = 0;
         } else {
           const allTurnsBox = await allTurnsPromise;
@@ -393,7 +343,7 @@ export async function* runChatTurn(
         const countBox = await countTurnsPromise;
         if (countBox.ok) {
           ordinal = countBox.value;
-        } else if (budgetError) {
+        } else if (budgetFailure.failed) {
           ordinal = 0;
         } else {
           throw countBox.error;
@@ -407,12 +357,10 @@ export async function* runChatTurn(
       // Per-tenant / per-user / per-day budgets aggregate across sessions —
       // they require DB. Per-session message-cap is enforced inline below
       // (against clientHistory) when ephemeral.
-      if (budgetError) {
-        prefetchAbort?.abort();
-        throw budgetError;
+      if (budgetFailure.failed) {
+        throw budgetFailure.error;
       }
       if (ephemeralCapExceeded && ephemeralCap !== undefined) {
-        prefetchAbort?.abort();
         emit({
           type: 'notice',
           code: 'chat.budget_exceeded',
@@ -428,7 +376,6 @@ export async function* runChatTurn(
       }
 
       if (compatibilityFailure) {
-        prefetchAbort?.abort();
         emit(compatibilityFailure);
         return;
       }
@@ -472,7 +419,6 @@ export async function* runChatTurn(
         const verdict = await guard(turnCtx, guardState);
         trace?.recordGuard(guard.name || 'anonymous', verdict);
         if (verdict.decision === 'block') {
-          prefetchAbort?.abort();
           if (verdict.emit) emit(verdict.emit as ChatEvent);
           // Do not re-record cooldown when the block itself is an active cooldown —
           // otherwise retries extend the lockout forever.
@@ -497,17 +443,10 @@ export async function* runChatTurn(
         }
       }
 
-      let resolvedRaw: Awaited<ReturnType<typeof resolveContextSources>>;
-      if (contextPromise) {
-        const ctxBox = await contextPromise;
-        if (!ctxBox.ok) throw ctxBox.error;
-        resolvedRaw = ctxBox.value;
-      } else {
-        resolvedRaw = await resolveContextSources(ctx, chat.context ?? [], turnCtx, {
-          perSourceTimeoutMs: chat.contextResolution?.perSourceTimeoutMs ?? 5000,
-          onError: 'skip',
-        });
-      }
+      const resolvedRaw = await resolveContextSources(ctx, chat.context ?? [], turnCtx, {
+        perSourceTimeoutMs: chat.contextResolution?.perSourceTimeoutMs ?? 5000,
+        onError: 'skip',
+      });
       trace?.recordResolved(resolvedRaw);
 
       for (const src of resolvedRaw.sourceRefs) {
@@ -1363,7 +1302,6 @@ export async function* runChatTurn(
       const message = clientSafeErrorMessage(ctx, err, 'turn');
       emit({ type: 'turn.failed', code: 'chat.turn_error', message });
     } finally {
-      prefetchAbort?.abort();
       turnTimeout?.dispose();
       emitter.end();
     }

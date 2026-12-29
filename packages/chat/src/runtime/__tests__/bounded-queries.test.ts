@@ -192,14 +192,17 @@ describe('chat bounded DB queries', () => {
 
     let inFlight = 0;
     let maxConcurrent = 0;
-    const origUpdate = pendingRepo.update.bind(pendingRepo);
-    const updateSpy = vi.spyOn(pendingRepo, 'update').mockImplementation(async (...args) => {
-      inFlight += 1;
-      maxConcurrent = Math.max(maxConcurrent, inFlight);
-      await new Promise((r) => setTimeout(r, 5));
-      inFlight -= 1;
-      return origUpdate(...args);
-    });
+    const origUpdateWhere = pendingRepo.updateWhere.bind(pendingRepo);
+    const updateWhereSpy = vi
+      .spyOn(pendingRepo, 'updateWhere')
+      .mockImplementation(async (...args) => {
+        inFlight += 1;
+        maxConcurrent = Math.max(maxConcurrent, inFlight);
+        await new Promise((r) => setTimeout(r, 5));
+        inFlight -= 1;
+        return origUpdateWhere(...args);
+      });
+    const updateSpy = vi.spyOn(pendingRepo, 'update');
     const findManyFieldsSpy = vi.spyOn(pendingRepo, 'findManyFields');
 
     const active = await dbChatSessionStore.countActivePendingActions?.(ctx, {
@@ -212,36 +215,67 @@ describe('chat bounded DB queries', () => {
       'id',
       'expiresAt',
     ]);
-    expect(updateSpy).toHaveBeenCalledTimes(50);
-    // Bounded concurrency runs multiple updates concurrently (up to 16), never 1-by-1 serially.
+    expect(updateWhereSpy).toHaveBeenCalledTimes(50);
+    expect(updateSpy).not.toHaveBeenCalled();
+    // Bounded concurrency runs multiple conditional updates concurrently (up to 16), never 1-by-1 serially.
     expect(maxConcurrent).toBeGreaterThan(1);
     expect(maxConcurrent).toBeLessThanOrEqual(16);
   });
 
-  it('uses updateMany fast path in countActivePendingActions when supported by repo', async () => {
+  it('does not overwrite a concurrently claimed confirming row during countActivePendingActions expiry', async () => {
     const ctx = createTestContext();
-    const updateMany = vi.fn(async () => 50);
-    const count = vi.fn(async () => 3);
-    const findMany = vi.fn(async () => []);
-    (ctx.data as Record<string, unknown>).ChatPendingAction = {
-      updateMany,
-      count,
-      findMany,
-    };
+    const session = await createSession(ctx, {
+      chatName: 'help',
+      userId: 'u1',
+      audience: 'user',
+      locale: 'en',
+    });
+    const pendingRepo = (
+      ctx.data as Record<string, Record<string, (...args: unknown[]) => unknown>>
+    ).ChatPendingAction;
+    if (!pendingRepo) throw new Error('expected ChatPendingAction repo');
 
     const now = new Date();
+    const past = new Date(now.getTime() - 60_000).toISOString();
+    await pendingRepo.create({
+      id: 'race-action',
+      sessionId: session.id,
+      status: 'pending',
+      expiresAt: past,
+      capabilityName: 'cap',
+      input: {},
+      inputSchemaHash: 'h',
+      toolBindingHash: 'h',
+      confirmationMessage: 'ok?',
+      version: 2,
+      expectedSessionRevision: 0,
+    });
+
+    // Simulate a concurrent claimPending transitioning pending -> confirming
+    // right between findManyFields() and the conditional expiry write.
+    const origFindManyFields = pendingRepo.findManyFields.bind(pendingRepo);
+    vi.spyOn(pendingRepo, 'findManyFields').mockImplementationOnce(async (...args) => {
+      const rows = await origFindManyFields(...args);
+      await pendingRepo.updateWhere(
+        'race-action',
+        { status: 'pending' },
+        { status: 'confirming', attemptId: 'attempt-1', claimedAt: now.toISOString() },
+      );
+      return rows;
+    });
+
     const active = await dbChatSessionStore.countActivePendingActions?.(ctx, {
-      sessionId: 's1',
+      sessionId: session.id,
       now,
     });
 
-    expect(active).toBe(3);
-    expect(updateMany).toHaveBeenCalledTimes(1);
-    expect(count).toHaveBeenCalledWith({ sessionId: 's1', status: 'pending' });
-    expect(findMany).not.toHaveBeenCalled();
+    expect(active).toBe(0);
+    const row = (await pendingRepo.findById('race-action')) as { status?: string } | null;
+    // Conditional updateWhere({ status: 'pending' }) must miss — confirming state is preserved!
+    expect(row?.status).toBe('confirming');
   });
 
-  it('uses createMany in createChatConversationStore commitProposal and commitTurn when available, falling back cleanly when absent', async () => {
+  it('uses individual ChatTurn.create calls in createChatConversationStore commitTurn and commitProposal to preserve per-row audit records', async () => {
     const { createChatConversationStore } = await import('../chat-conversation-store.js');
     const ctx = createTestContext();
     const session = await createSession(ctx, {
@@ -295,42 +329,69 @@ describe('chat bounded DB queries', () => {
       ],
     });
 
-    expect(createManySpy).toHaveBeenCalledTimes(1);
-    expect(createSpy).not.toHaveBeenCalled();
-
-    // Now simulate a mock repo without createMany — fallback must still persist both turns.
-    (turnRepo as { createMany?: unknown }).createMany = undefined;
-    await store.commitTurn({
+    await store.commitProposal({
       lease: lease.lease,
       expectedRevision: 1,
-      turns: [
-        {
-          role: 'user',
-          content: 'second',
-          inScope: true,
-          sources: [],
+      userTurn: {
+        role: 'user',
+        content: 'do thing',
+        inScope: true,
+        sources: [],
+        logicalTurnId: 'lt-2',
+        tokensIn: 0,
+        tokensOut: 0,
+        costUsd: 0,
+        model: '',
+        latencyMs: 0,
+      },
+      assistantTurn: {
+        role: 'assistant',
+        content: 'confirm?',
+        inScope: true,
+        sources: [],
+        logicalTurnId: 'lt-2',
+        tokensIn: 10,
+        tokensOut: 5,
+        costUsd: 0.001,
+        model: 'm',
+        latencyMs: 1,
+      },
+      pending: {
+        id: '00000000-0000-4000-8000-000000000777',
+        sessionId: session.id,
+        version: 2,
+        expectedSessionRevision: 2,
+        capabilityName: 'cap',
+        input: {},
+        inputSchemaHash: 'h',
+        toolBindingHash: 'h',
+        confirmationMessage: 'confirm?',
+        status: 'pending',
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        resumePayload: {
+          version: 1,
+          chatName: 'help',
           logicalTurnId: 'lt-2',
-          tokensIn: 0,
-          tokensOut: 0,
-          costUsd: 0,
-          model: '',
-          latencyMs: 0,
+          proposalAssistantTurnId: 'lt-2',
+          toolCallId: 'tc-1',
+          toolName: 'cap',
+          messages: [],
+          counters: {
+            toolRoundsUsed: 0,
+            flowStartsUsed: 0,
+            flowAwaitMsUsed: 0,
+            inputTokensUsed: 0,
+            outputTokensUsed: 0,
+            costUsed: 0,
+          },
+          toolsExecuted: [],
+          sourceRefs: [],
         },
-        {
-          role: 'assistant',
-          content: 'reply',
-          inScope: true,
-          sources: [],
-          logicalTurnId: 'lt-2',
-          tokensIn: 10,
-          tokensOut: 5,
-          costUsd: 0.001,
-          model: 'm',
-          latencyMs: 1,
-        },
-      ],
+      },
     });
-    expect(createSpy).toHaveBeenCalledTimes(2);
+
+    expect(createManySpy).not.toHaveBeenCalled();
+    expect(createSpy).toHaveBeenCalledTimes(4);
     const allTurns = await turnRepo.findMany({ sessionId: session.id });
     expect((allTurns as unknown[]).length).toBe(4);
   });

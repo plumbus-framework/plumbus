@@ -242,19 +242,6 @@ export const dbChatSessionStore: ChatSessionStore = Object.freeze({
     args: { sessionId: string; now: Date },
   ): Promise<number> {
     const repo = chatPendingActionRepo(ctx);
-    if (typeof repo.updateMany === 'function') {
-      await repo.updateMany(
-        { sessionId: args.sessionId, status: 'pending' },
-        { status: 'expired' },
-        { dateFilters: { expiresAt: { lte: args.now } } },
-      );
-      if (typeof repo.count === 'function') {
-        return repo.count({ sessionId: args.sessionId, status: 'pending' });
-      }
-      const remaining = await repo.findMany({ sessionId: args.sessionId, status: 'pending' });
-      return remaining.length;
-    }
-
     const rows =
       typeof repo.findManyFields === 'function'
         ? await repo.findManyFields({ sessionId: args.sessionId, status: 'pending' }, [
@@ -263,6 +250,7 @@ export const dbChatSessionStore: ChatSessionStore = Object.freeze({
           ])
         : await repo.findMany({ sessionId: args.sessionId, status: 'pending' });
     const now = args.now.getTime();
+    const nowIso = args.now.toISOString();
     const expiredIds: string[] = [];
     let active = 0;
     for (const row of rows) {
@@ -274,8 +262,17 @@ export const dbChatSessionStore: ChatSessionStore = Object.freeze({
       active += 1;
     }
     if (expiredIds.length > 0) {
+      if (typeof repo.updateWhere !== 'function') {
+        throw ctx.errors.internal('Chat storage adapter lacks a conditional-write path', {
+          code: 'chat.storage_unsupported',
+        });
+      }
       await runWithConcurrency(expiredIds, 16, async (id) => {
-        await repo.update(id, { status: 'expired' });
+        await repo.updateWhere(
+          id,
+          { status: 'pending' },
+          { status: 'expired', completedAt: nowIso },
+        );
       });
     }
     return active;

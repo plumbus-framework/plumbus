@@ -1,4 +1,5 @@
 import type { ExecutionContext } from '@plumbus/core';
+import { z } from '@plumbus/core/zod';
 import type { ChatBudget } from '../types/budget.js';
 import {
   type ChatBudgetAggregate,
@@ -6,6 +7,33 @@ import {
   resolveChatSessionStore,
   type ChatSessionStore,
 } from '../session/session-store.js';
+
+const chatBudgetAggregateSchema = z.object({
+  turns: z.number().finite().nonnegative(),
+  tokens: z.number().finite().nonnegative(),
+  costUsd: z.number().finite().nonnegative(),
+  userMessages: z.number().finite().nonnegative(),
+});
+
+function parseBudgetAggregate(
+  ctx: ExecutionContext,
+  chatName: string,
+  scope: string,
+  raw: unknown,
+): ChatBudgetAggregate {
+  const parsed = chatBudgetAggregateSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw ctx.errors.internal(
+      `Chat "${chatName}" budget aggregator returned invalid ${scope} aggregate`,
+      {
+        code: 'chat.budget_invalid_aggregate',
+        chatName,
+        scope,
+      },
+    );
+  }
+  return parsed.data;
+}
 
 export interface BudgetPreflightArgs {
   chatName: string;
@@ -68,7 +96,7 @@ export async function evaluateBudgetPreflight(
   const dayAgo =
     hasPerUserDaily || hasPerTenant ? new Date(now.getTime() - 24 * 60 * 60 * 1000) : undefined;
 
-  const [sessionAgg, userHourly, userDaily, tenantDaily] = await Promise.all([
+  const [rawSessionAgg, rawUserHourly, rawUserDaily, rawTenantDaily] = await Promise.all([
     hasPerSession
       ? aggregateForBudget(ctx, {
           sessionId: args.sessionId,
@@ -86,6 +114,22 @@ export async function evaluateBudgetPreflight(
       ? aggregateForBudget(ctx, { tenantId: args.tenantId, since: dayAgo })
       : Promise.resolve(null),
   ]);
+
+  const sessionAgg = hasPerSession
+    ? parseBudgetAggregate(ctx, args.chatName, 'perSession', rawSessionAgg)
+    : null;
+  const userHourly =
+    hasPerUserHourly && hourAgo
+      ? parseBudgetAggregate(ctx, args.chatName, 'perUser.hourly', rawUserHourly)
+      : null;
+  const userDaily =
+    hasPerUserDaily && dayAgo
+      ? parseBudgetAggregate(ctx, args.chatName, 'perUser.daily', rawUserDaily)
+      : null;
+  const tenantDaily =
+    hasPerTenant && dayAgo && args.tenantId
+      ? parseBudgetAggregate(ctx, args.chatName, 'perTenant.daily', rawTenantDaily)
+      : null;
 
   let violation: BudgetViolationError | null = null;
 

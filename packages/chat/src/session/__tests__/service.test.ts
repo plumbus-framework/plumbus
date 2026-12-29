@@ -255,15 +255,100 @@ describe('session service', () => {
 
     expect(agg).toEqual({ turns: 2, tokens: 175, costUsd: 0.05, userMessages: 1 });
     expect(aggregateSpy).toHaveBeenCalledTimes(1);
-    expect(aggregateSpy).toHaveBeenCalledWith(undefined, {
-      groupBy: 'role',
-      sum: ['tokensIn', 'tokensOut', 'costUsd'],
-      count: true,
-      dateFilters: { recordedAt: { gte: since } },
-    });
+    expect(aggregateSpy).toHaveBeenCalledWith(
+      { tenantId: 'tenant-1' },
+      {
+        groupBy: 'role',
+        sum: ['tokensIn', 'tokensOut', 'costUsd'],
+        count: true,
+        dateFilters: { recordedAt: { gte: since } },
+      },
+    );
     expect(findManySpy).not.toHaveBeenCalled();
     expect(findManyFieldsSpy).not.toHaveBeenCalled();
     expect(sessionsFindManySpy).not.toHaveBeenCalled();
+  });
+
+  it('aggregateForBudget enforces tenant isolation even when bypassTenantScope is active', async () => {
+    const ctx = createTestContext({
+      auth: {
+        userId: 'u1',
+        tenantId: 'tenant-a',
+        roles: ['user'],
+        scopes: [],
+        provider: 'test',
+      },
+      entities: [chatSessionEntity, chatTurnEntity],
+      enforceTenantScope: true,
+      bypassTenantScope: true,
+    });
+    const sessionA = await createSession(ctx, {
+      chatName: 'help',
+      userId: 'u1',
+      audience: 'user',
+      locale: 'en',
+      tenantId: 'tenant-a',
+    });
+    const sessionB = await createSession(ctx, {
+      chatName: 'help',
+      userId: 'u2',
+      audience: 'user',
+      locale: 'en',
+      tenantId: 'tenant-b',
+    });
+    const recordedAt = new Date();
+    await appendTurn(
+      ctx,
+      {
+        sessionId: sessionA.id,
+        tenantId: 'tenant-a',
+        ordinal: 0,
+        role: 'assistant',
+        content: 'a',
+        inScope: true,
+        sources: [],
+        tokensIn: 100,
+        tokensOut: 50,
+        costUsd: 1,
+        model: 'm',
+        latencyMs: 1,
+        recordedAt,
+        userId: 'u1',
+      },
+      { persistContent: true },
+    );
+    await appendTurn(
+      ctx,
+      {
+        sessionId: sessionB.id,
+        tenantId: 'tenant-b',
+        ordinal: 0,
+        role: 'assistant',
+        content: 'b',
+        inScope: true,
+        sources: [],
+        tokensIn: 10_000,
+        tokensOut: 5_000,
+        costUsd: 100,
+        model: 'm',
+        latencyMs: 1,
+        recordedAt,
+        userId: 'u2',
+      },
+      { persistContent: true },
+    );
+
+    const since = new Date(recordedAt.getTime() - 60_000);
+    // Primary aggregate() path: tenant A must see $1, never $101.
+    const aggA = await aggregateForBudget(ctx, { tenantId: 'tenant-a', since });
+    expect(aggA).toEqual({ turns: 1, tokens: 150, costUsd: 1, userMessages: 0 });
+
+    // Fallback path (without aggregate()): must ALSO see $1, never $101.
+    const turnRepo = (ctx.data as Record<string, Record<string, unknown>>).ChatTurn;
+    if (!turnRepo) throw new Error('expected ChatTurn repo');
+    turnRepo.aggregate = undefined;
+    const aggAFallback = await aggregateForBudget(ctx, { tenantId: 'tenant-a', since });
+    expect(aggAFallback).toEqual({ turns: 1, tokens: 150, costUsd: 1, userMessages: 0 });
   });
 
   it('aggregateForBudget falls back to findManyFields/findMany when custom mock repo lacks aggregate()', async () => {
@@ -272,6 +357,7 @@ describe('session service', () => {
     const rows = [
       {
         sessionId: 's1',
+        tenantId: 't1',
         role: 'user',
         tokensIn: 20,
         tokensOut: 0,
@@ -280,6 +366,7 @@ describe('session service', () => {
       },
       {
         sessionId: 's1',
+        tenantId: 't1',
         role: 'assistant',
         tokensIn: 30,
         tokensOut: 40,
@@ -288,11 +375,22 @@ describe('session service', () => {
       },
       {
         sessionId: 's1',
+        tenantId: 't1',
         role: 'user',
         tokensIn: 999,
         tokensOut: 999,
         costUsd: 9.99,
         recordedAt: old,
+      },
+      {
+        // Other tenant leaked by a naive mock repo that ignores query.tenantId
+        sessionId: 's2',
+        tenantId: 't2',
+        role: 'assistant',
+        tokensIn: 500,
+        tokensOut: 500,
+        costUsd: 50,
+        recordedAt: now,
       },
     ];
 
@@ -313,6 +411,11 @@ describe('session service', () => {
     });
     expect(resFields).toEqual({ turns: 2, tokens: 90, costUsd: 0.05, userMessages: 1 });
     expect(findManyFields).toHaveBeenCalledTimes(1);
+    expect(findManyFields).toHaveBeenCalledWith(
+      { sessionId: 's1', tenantId: 't1' },
+      expect.arrayContaining(['tenantId']),
+      { dateFilters: { recordedAt: { gte: since } } },
+    );
 
     // Mock with findMany only (neither aggregate nor findManyFields)
     const ctxBare = createTestContext({
@@ -327,6 +430,54 @@ describe('session service', () => {
     });
     expect(resBare).toEqual({ turns: 2, tokens: 90, costUsd: 0.05, userMessages: 1 });
     expect(findMany).toHaveBeenCalledTimes(1);
+    expect(findMany).toHaveBeenCalledWith(
+      { sessionId: 's1', tenantId: 't1' },
+      { dateFilters: { recordedAt: { gte: since } } },
+    );
+
+    // Mock returning rows WITHOUT tenantId falls back to session-based tenant filtering
+    const ctxNoTenantField = createTestContext({
+      auth: { userId: 'u1', tenantId: 't1', roles: ['user'], scopes: [], provider: 'test' },
+    });
+    const sessionA = await createSession(ctxNoTenantField, {
+      chatName: 'help',
+      userId: 'u1',
+      audience: 'user',
+      locale: 'en',
+      tenantId: 't1',
+    });
+    const sessionB = await createSession(ctxNoTenantField, {
+      chatName: 'help',
+      userId: 'u2',
+      audience: 'user',
+      locale: 'en',
+      tenantId: 't2',
+    });
+    (ctxNoTenantField.data as Record<string, unknown>).ChatTurn = {
+      findMany: vi.fn(async () => [
+        {
+          sessionId: sessionA.id,
+          role: 'assistant',
+          tokensIn: 10,
+          tokensOut: 10,
+          costUsd: 1,
+          recordedAt: now,
+        },
+        {
+          sessionId: sessionB.id,
+          role: 'assistant',
+          tokensIn: 1000,
+          tokensOut: 1000,
+          costUsd: 100,
+          recordedAt: now,
+        },
+      ]),
+    };
+    const resSessionFiltered = await aggregateForBudget(ctxNoTenantField, {
+      tenantId: 't1',
+      since,
+    });
+    expect(resSessionFiltered).toEqual({ turns: 1, tokens: 20, costUsd: 1, userMessages: 0 });
   });
 
   it('declares composite tenant-scoped indexes on ChatTurn and ChatSession', () => {

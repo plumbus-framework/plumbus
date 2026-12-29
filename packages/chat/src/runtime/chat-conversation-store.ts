@@ -212,7 +212,6 @@ type SessionRepo = {
 };
 type TurnRepo = {
   create(data: Omit<ChatTurnRow, 'id'> & { id?: string }): Promise<ChatTurnRow>;
-  createMany?(records: Array<Omit<ChatTurnRow, 'id'> & { id?: string }>): Promise<ChatTurnRow[]>;
   findMany(query?: Partial<ChatTurnRow>): Promise<ChatTurnRow[]>;
   count?(query?: Partial<ChatTurnRow>): Promise<number>;
 };
@@ -357,15 +356,10 @@ export function createChatConversationStore(ctx: ExecutionContext): ChatConversa
           });
         }
         const ordinals = await assignOrdinals(r.turns, lease.sessionId, turns.length);
-        const rowsToCreate = turns.map((t, i) =>
-          turnRow(lease.sessionId, ordinals[i] ?? 0, t, ctx),
-        );
-        if (rowsToCreate.length > 1 && typeof r.turns.createMany === 'function') {
-          await r.turns.createMany(rowsToCreate);
-        } else {
-          for (const row of rowsToCreate) {
-            await r.turns.create(row);
-          }
+        for (let i = 0; i < turns.length; i++) {
+          const t = turns[i];
+          if (!t) continue;
+          await r.turns.create(turnRow(lease.sessionId, ordinals[i] ?? 0, t, ctx));
         }
         return { committedRevision, ordinals };
       });
@@ -388,17 +382,8 @@ export function createChatConversationStore(ctx: ExecutionContext): ChatConversa
           });
         }
         const ordinals = await assignOrdinals(r.turns, lease.sessionId, 2);
-        const rowsToCreate = [
-          turnRow(lease.sessionId, ordinals[0] ?? 0, userTurn, ctx),
-          turnRow(lease.sessionId, ordinals[1] ?? 1, assistantTurn, ctx),
-        ];
-        if (typeof r.turns.createMany === 'function') {
-          await r.turns.createMany(rowsToCreate);
-        } else {
-          for (const row of rowsToCreate) {
-            await r.turns.create(row);
-          }
-        }
+        await r.turns.create(turnRow(lease.sessionId, ordinals[0] ?? 0, userTurn, ctx));
+        await r.turns.create(turnRow(lease.sessionId, ordinals[1] ?? 1, assistantTurn, ctx));
         await r.pending.create(pending);
         return { committedRevision, ordinals, actionId: pending.id };
       });
@@ -659,9 +644,11 @@ function turnRow(
   w: ChatTurnWrite,
   ctx: ExecutionContext,
 ): Omit<ChatTurnRow, 'id'> & { id: string } {
+  const tenantId = (ctx.auth as { tenantId?: string }).tenantId;
   return {
     id: crypto.randomUUID(),
     sessionId,
+    ...(tenantId ? { tenantId } : {}),
     ordinal,
     role: w.role,
     content: w.content,

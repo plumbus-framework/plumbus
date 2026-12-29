@@ -1,5 +1,6 @@
 import { createTestContext, mockAI } from '@plumbus/core/testing';
 import { describe, expect, it, vi } from 'vitest';
+import { ragContext } from '../../context/rag-context.js';
 import { defineChat } from '../../define/defineChat.js';
 import { createInMemoryChatSessionStore } from '../../session/in-memory-session-store.js';
 import type { ChatEvent } from '../../types/event.js';
@@ -15,25 +16,37 @@ const inScopeResponse = {
   requestedAction: null,
 };
 
-describe('runChatTurn — pre-turn waterfall overlap & bad-condition stress tests', () => {
-  it('overlaps budget preflight, history load, and context resolution into ~2 RTTs and reuses perSession turn count as ordinal', async () => {
+describe('runChatTurn — pre-turn DB overlap, strict budget→guard→context ordering, and fail-closed budget regressions', () => {
+  it('overlaps read-only DB queries (budget scopes + history), skips countTurns via perSession aggregate, then resolves context in parallel with real ordinal', async () => {
     const rttMs = 40;
-    let inFlight = 0;
-    let maxConcurrent = 0;
-    const track = async <T>(fn: () => T): Promise<T> => {
-      inFlight += 1;
-      maxConcurrent = Math.max(maxConcurrent, inFlight);
+    let dbInFlight = 0;
+    let maxDbConcurrent = 0;
+    const trackDb = async <T>(fn: () => T): Promise<T> => {
+      dbInFlight += 1;
+      maxDbConcurrent = Math.max(maxDbConcurrent, dbInFlight);
       await sleep(rttMs);
-      inFlight -= 1;
+      dbInFlight -= 1;
       return fn();
     };
 
-    const countTurnsSpy = vi.fn(async () => track(() => 999));
+    let ctxInFlight = 0;
+    let maxCtxConcurrent = 0;
+    const observedOrdinals: number[] = [];
+    const trackCtx = async <T>(ordinal: number, fn: () => T): Promise<T> => {
+      observedOrdinals.push(ordinal);
+      ctxInFlight += 1;
+      maxCtxConcurrent = Math.max(maxCtxConcurrent, ctxInFlight);
+      await sleep(rttMs);
+      ctxInFlight -= 1;
+      return fn();
+    };
+
+    const countTurnsSpy = vi.fn(async () => trackDb(() => 999));
     const baseStore = createInMemoryChatSessionStore();
     const sessionStore = {
       ...baseStore,
       getOrCreateSession: vi.fn(async () =>
-        track(() => ({
+        trackDb(() => ({
           id: '00000000-0000-4000-8000-000000000101',
           chatName: 'support',
           userId: 'u1',
@@ -52,7 +65,7 @@ describe('runChatTurn — pre-turn waterfall overlap & bad-condition stress test
       ),
       countTurns: countTurnsSpy,
       listTurns: vi.fn(async () =>
-        track(() => [
+        trackDb(() => [
           {
             id: 't0',
             sessionId: '00000000-0000-4000-8000-000000000101',
@@ -72,7 +85,7 @@ describe('runChatTurn — pre-turn waterfall overlap & bad-condition stress test
         ]),
       ),
       aggregateForBudget: vi.fn(async () =>
-        track(() => ({ turns: 6, tokens: 500, costUsd: 0.02, userMessages: 3 })),
+        trackDb(() => ({ turns: 6, tokens: 500, costUsd: 0.02, userMessages: 3 })),
       ),
       appendTurn: vi.fn(async () => ({
         id: 't-new',
@@ -95,8 +108,8 @@ describe('runChatTurn — pre-turn waterfall overlap & bad-condition stress test
     const makeSource = (id: string) => ({
       kind: 'static' as const,
       id,
-      resolve: vi.fn(async () =>
-        track(() => ({
+      resolve: vi.fn(async (_ctx: unknown, turnCtx: { ordinal: number }) =>
+        trackCtx(turnCtx.ordinal, () => ({
           items: [{ id, kind: 'text' as const, content: `info from ${id}` }],
           sources: [],
           estimatedTokens: 10,
@@ -154,31 +167,22 @@ describe('runChatTurn — pre-turn waterfall overlap & bad-condition stress test
     expect(events.some((e) => e.type === 'turn.completed')).toBe(true);
     // countTurns was skipped because perSession aggregate already gave us the turn count.
     expect(countTurnsSpy).not.toHaveBeenCalled();
-    // 4 budget scopes + 1 history load + 3 context sources overlapped in Wave 2.
-    expect(maxConcurrent).toBe(8);
-    // Serial waterfall would be 8 × 40ms = 320ms; overlapped is ~2 × 40ms = ~80ms.
-    expect(preLlmMs).toBeLessThan(180);
+    // 4 budget scopes + 1 history load overlapped in Wave 2.
+    expect(maxDbConcurrent).toBe(5);
+    // 3 context sources ran in parallel AFTER budget + guards, all receiving real ordinal 6.
+    expect(maxCtxConcurrent).toBe(3);
+    expect(observedOrdinals).toEqual([6, 6, 6]);
+    // Serial waterfall would be (1 + 5 + 3) × 40ms = 360ms; overlapped is ~3 × 40ms = ~120ms.
+    expect(preLlmMs).toBeLessThan(240);
   });
 
-  it('short-circuits on budget denial before emitting sources or calling LLM and aborts prefetched context', async () => {
-    let contextSignalAborted = false;
+  it('makes ZERO context-source / ctx.ai.retrieve calls and ZERO LLM calls on a budget-denied turn', async () => {
+    const resolveSpy = vi.fn(async () => ({
+      items: [{ id: 'static', kind: 'text' as const, content: 'should never run' }],
+      sources: [],
+      estimatedTokens: 10,
+    }));
     let streamGenerateCalled = false;
-
-    const slowSource = {
-      kind: 'static' as const,
-      id: 'slow-kb',
-      resolve: async (_ctx: unknown, turnCtx: { signal: AbortSignal }) => {
-        turnCtx.signal.addEventListener('abort', () => {
-          contextSignalAborted = true;
-        });
-        await sleep(500);
-        return {
-          items: [{ id: 'slow', kind: 'text' as const, content: 'too late' }],
-          sources: [],
-          estimatedTokens: 10,
-        };
-      },
-    };
 
     const store = {
       ...createInMemoryChatSessionStore(),
@@ -194,12 +198,20 @@ describe('runChatTurn — pre-turn waterfall overlap & bad-condition stress test
       name: 'capped',
       access: {},
       budget: { perSession: { turns: 5 } },
-      context: [slowSource],
+      context: [
+        { kind: 'static', id: 'paid-source', resolve: resolveSpy },
+        ragContext({
+          id: 'paid-rag',
+          corpus: 'docs',
+          query: (t) => t.userMessage ?? '',
+        }),
+      ],
     });
 
     const ctx = createTestContext({
       auth: { userId: 'u1', tenantId: 't1', roles: ['user'], scopes: [], provider: 'test' },
     });
+    const retrieveSpy = vi.spyOn(ctx.ai, 'retrieve');
     ctx.ai.streamGenerate = async function* () {
       streamGenerateCalled = true;
       yield {
@@ -212,7 +224,6 @@ describe('runChatTurn — pre-turn waterfall overlap & bad-condition stress test
       };
     };
 
-    const t0 = performance.now();
     const events: ChatEvent[] = [];
     for await (const evt of runChatTurn(
       ctx,
@@ -227,17 +238,154 @@ describe('runChatTurn — pre-turn waterfall overlap & bad-condition stress test
     )) {
       events.push(evt);
     }
-    const elapsed = performance.now() - t0;
 
-    // Short-circuited promptly without waiting 500ms for slowSource.
-    expect(elapsed).toBeLessThan(200);
-    expect(contextSignalAborted).toBe(true);
+    expect(resolveSpy).not.toHaveBeenCalled();
+    expect(retrieveSpy).not.toHaveBeenCalled();
     expect(streamGenerateCalled).toBe(false);
     expect(events.map((e) => e.type)).toEqual(['turn.started', 'turn.failed']);
     expect(events.some((e) => e.type === 'source.added')).toBe(false);
   });
 
-  it('does not prefetch context sources when a synchronous pre-turn guard blocks', async () => {
+  it('passes the authoritative turn ordinal (matching turn.started) to every context source on every turn', async () => {
+    for (const expectedOrdinal of [2, 10]) {
+      const seenOrdinals: number[] = [];
+      const baseStore = createInMemoryChatSessionStore();
+      const store = {
+        ...baseStore,
+        countTurns: vi.fn(async () => expectedOrdinal),
+      };
+
+      const chat = defineChat({
+        name: 'ordinalCheck',
+        access: {},
+        context: [
+          {
+            kind: 'static',
+            id: 'ord-src',
+            resolve: async (_ctx, turnCtx) => {
+              seenOrdinals.push(turnCtx.ordinal);
+              return {
+                items: [{ id: 'i1', kind: 'text', content: `turn ${turnCtx.ordinal}` }],
+                sources: [],
+                estimatedTokens: 4,
+              };
+            },
+          },
+        ],
+      });
+
+      const ctx = createTestContext({
+        auth: { userId: 'u1', roles: ['user'], scopes: [], provider: 'test' },
+        ai: mockAI({ generate: inScopeResponse }),
+      });
+
+      const events: ChatEvent[] = [];
+      for await (const evt of runChatTurn(
+        ctx,
+        {
+          chatDefinition: chat,
+          sessionId: '00000000-0000-4000-8000-000000000109',
+          userMessage: 'hello',
+          audience: 'user',
+          locale: 'en',
+        },
+        { sessionStore: store },
+      )) {
+        events.push(evt);
+      }
+
+      expect(events.find((e) => e.type === 'turn.started')).toMatchObject({
+        type: 'turn.started',
+        ordinal: expectedOrdinal,
+      });
+      expect(seenOrdinals).toEqual([expectedOrdinal]);
+    }
+  });
+
+  it('fails closed (never calls context or LLM) when budget aggregator rejects with undefined or 0, or resolves null or undefined', async () => {
+    const failureCases: Array<{
+      label: string;
+      aggregator: () => Promise<never>;
+    }> = [
+      { label: 'rejects undefined', aggregator: () => Promise.reject(undefined) },
+      { label: 'rejects 0', aggregator: () => Promise.reject(0) },
+      { label: 'resolves null', aggregator: async () => null as never },
+      { label: 'resolves undefined', aggregator: async () => undefined as never },
+    ];
+
+    for (const tc of failureCases) {
+      const resolveSpy = vi.fn(async () => ({
+        items: [{ id: 'kb', kind: 'text' as const, content: 'should not run' }],
+        sources: [],
+        estimatedTokens: 5,
+      }));
+      let modelCalled = false;
+
+      const store = {
+        ...createInMemoryChatSessionStore(),
+        aggregateForBudget: vi.fn(tc.aggregator),
+      };
+      const chat = defineChat({
+        name: 'failClosed',
+        access: {},
+        budget: { perSession: { turns: 10 } },
+        context: [{ kind: 'static', id: 'kb', resolve: resolveSpy }],
+      });
+
+      const ctx = createTestContext({
+        auth: { userId: 'u1', tenantId: 't1', roles: ['user'], scopes: [], provider: 'test' },
+      });
+      ctx.ai.streamGenerate = async function* () {
+        modelCalled = true;
+        yield {
+          type: 'done' as const,
+          data: inScopeResponse,
+          usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+          model: 'mock',
+          provider: 'mock',
+          cost: 0,
+        };
+      };
+      ctx.ai.generateWithUsage = vi.fn(async () => {
+        modelCalled = true;
+        return {
+          data: inScopeResponse,
+          usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+          model: 'mock',
+          provider: 'mock',
+          cost: 0,
+        };
+      }) as typeof ctx.ai.generateWithUsage;
+
+      const events: ChatEvent[] = [];
+      for await (const evt of runChatTurn(
+        ctx,
+        {
+          chatDefinition: chat,
+          sessionId: '00000000-0000-4000-8000-000000000110',
+          userMessage: 'hi',
+          audience: 'user',
+          locale: 'en',
+        },
+        { sessionStore: store },
+      )) {
+        events.push(evt);
+      }
+
+      expect(
+        events.some((e) => e.type === 'turn.failed'),
+        tc.label,
+      ).toBe(true);
+      expect(
+        events.some((e) => e.type === 'turn.completed'),
+        tc.label,
+      ).toBe(false);
+      expect(resolveSpy, tc.label).not.toHaveBeenCalled();
+      expect(modelCalled, tc.label).toBe(false);
+    }
+  });
+
+  it('does not invoke context sources when a pre-turn guard blocks', async () => {
     const resolveSpy = vi.fn(async () => ({
       items: [{ id: 'kb', kind: 'text' as const, content: 'secret' }],
       sources: [],

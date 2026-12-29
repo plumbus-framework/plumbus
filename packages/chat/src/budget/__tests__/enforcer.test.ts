@@ -292,4 +292,44 @@ describe('checkBudgetPreflight', () => {
       }),
     ).rejects.toThrow('User daily turn limit exceeded');
   });
+
+  it('fails closed when aggregateForBudget resolves null, undefined, NaN, or malformed objects', async () => {
+    const ctx = createTestContext();
+    const invalidPayloads: unknown[] = [
+      null,
+      undefined,
+      {},
+      { turns: Number.NaN, tokens: 0, costUsd: 0, userMessages: 0 },
+      { turns: 0, tokens: Number.POSITIVE_INFINITY, costUsd: 0, userMessages: 0 },
+      { turns: -1, tokens: 0, costUsd: 0, userMessages: 0 },
+    ];
+
+    for (const payload of invalidPayloads) {
+      const store = {
+        ...createInMemoryChatSessionStore(),
+        aggregateForBudget: vi.fn(async () => payload as never),
+      };
+      await expect(
+        evaluateBudgetPreflight(ctx, {
+          chatName: 'help',
+          userId: 'u1',
+          tenantId: 't1',
+          sessionId: 's1',
+          budget: { perSession: { turns: 10 } },
+          sessionStore: store,
+        }),
+      ).rejects.toThrow(/invalid perSession aggregate/i);
+
+      await expect(
+        evaluateBudgetPreflight(ctx, {
+          chatName: 'help',
+          userId: 'u1',
+          tenantId: 't1',
+          sessionId: 's1',
+          budget: { perTenant: { costUsdPerDay: 10 } },
+          sessionStore: store,
+        }),
+      ).rejects.toThrow(/invalid perTenant\.daily aggregate/i);
+    }
+  });
 });
