@@ -324,4 +324,56 @@ describe('simulateFlow', () => {
     expect(error.code).toBe(ErrorCode.DependencyViolation);
     expect(error.metadata?.reason).toBe('unsupportedTargetKind');
   });
+
+  it('reflects mutated capabilities arrays and isolates state across simulateFlow runs', async () => {
+    const queryCap: CapabilityContract = {
+      name: 'fetchData',
+      kind: 'query',
+      domain: 'reports',
+      input: z.object({}),
+      output: z.object({ step: z.string() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      access: { roles: ['user'] },
+      handler: async (ctx) => {
+        await ctx.data.Report?.create({ id: 'r-1', name: 'created' });
+        return { step: 'fetched' };
+      },
+    } as CapabilityContract;
+
+    const jobCap: CapabilityContract = {
+      name: 'fetchData',
+      kind: 'job',
+      domain: 'reports',
+      input: z.object({}),
+      output: z.object({ step: z.string() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      access: { roles: ['user'] },
+      handler: async () => ({ step: 'job' }),
+    } as CapabilityContract;
+
+    const flow: FlowDefinition = {
+      name: 'report-sim',
+      domain: 'reports',
+      input: z.object({}),
+      steps: [
+        {
+          name: 'load',
+          type: FlowStepType.Capability,
+          capability: 'reports.fetchData',
+        },
+      ],
+    };
+
+    const caps: CapabilityContract[] = [queryCap];
+    const run1 = await simulateFlow(flow, {}, { capabilities: caps });
+    const run2 = await simulateFlow(flow, {}, { capabilities: caps });
+    expect(run1.status).toBe(FlowStatus.Completed);
+    expect(run2.status).toBe(FlowStatus.Completed);
+
+    // Mutate array in-place: swap query capability for job capability
+    caps[0] = jobCap;
+    const run3 = await simulateFlow(flow, {}, { capabilities: caps });
+    expect(run3.status).toBe(FlowStatus.Failed);
+    expect(run3.stepResults.get('load')?.error).toContain('unsupportedTargetKind');
+  });
 });
