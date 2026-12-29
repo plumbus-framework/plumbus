@@ -368,11 +368,40 @@ describe('zodToOpenApiSchema', () => {
     expect(containerLazyCalls).toBe(1);
     expect((convertedContainers.required as string[] | undefined) ?? []).not.toContain('sib');
 
-    // Mutually recursive z.late.object() schemas do not expand an extra recursion level.
+    // Mutually recursive z.late.object() and recursive record/array roots match direct
+    // zodToJsonSchema structure without expanding an extra level.
     const recA: z.ZodTypeAny = z.late.object(() => ({ b: recB.optional() }));
     const recB: z.ZodTypeAny = z.late.object(() => ({ c: recC.optional() }));
     const recC: z.ZodTypeAny = z.late.object(() => ({ a: recA.optional() }));
     const convertedRec = zodToOpenApiSchema(recA);
-    expect(JSON.stringify(convertedRec).length).toBeLessThan(800);
+    expect(convertedRec).toEqual({
+      type: 'object',
+      properties: {
+        b: {
+          type: 'object',
+          properties: {
+            c: {
+              type: 'object',
+              properties: { a: {} },
+              additionalProperties: false,
+            },
+          },
+          additionalProperties: false,
+        },
+      },
+      additionalProperties: false,
+    });
+
+    const node: z.ZodTypeAny = z.late.object(() => ({ children: family }));
+    const family: z.ZodTypeAny = z.record(node);
+    expect(zodToOpenApiSchema(family)).toEqual({
+      type: 'object',
+      additionalProperties: {
+        type: 'object',
+        properties: { children: {} },
+        required: ['children'],
+        additionalProperties: false,
+      },
+    });
   });
 });

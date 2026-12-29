@@ -325,42 +325,58 @@ function buildOpenApiEntry(
     }
     const cached = pinnedSchemas.get(candidate);
     if (cached !== undefined) return cached;
-    // Break cycles before recursing into nested wrapper definitions.
-    pinnedSchemas.set(candidate, candidate);
     const def = candidate._def as Record<string, unknown> | undefined;
-    if (!def || typeof def !== 'object') return candidate;
+    if (!def || typeof def !== 'object') {
+      pinnedSchemas.set(candidate, candidate);
+      return candidate;
+    }
     const typeName = def.typeName;
-    let result: z.ZodTypeAny = candidate;
     if (typeName === 'ZodLazy' && typeof (def as unknown as z.ZodLazyDef).getter === 'function') {
       const lazyCopy = getOrPinLazyDef(def as unknown as z.ZodLazyDef);
-      result = rebuildZod(candidate, lazyCopy);
-    } else if (
+      const rebuilt = rebuildZod(candidate, lazyCopy);
+      pinnedSchemas.set(candidate, rebuilt);
+      return rebuilt;
+    }
+    if (
       typeName === 'ZodObject' &&
       typeof (def as unknown as z.ZodObjectDef).shape === 'function'
     ) {
       const objDef = def as unknown as z.ZodObjectDef;
       const existingDef = pinned.get(objDef);
       if (existingDef) {
-        result = rebuildZod(candidate, existingDef);
-      } else {
-        let shape: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-        const copyDef = registerPinned(objDef, {
-          ...objDef,
-          shape: () => shape,
-        } as z.ZodTypeDef);
-        result = rebuildZod(candidate, copyDef);
-        // Register before recursing into shape/catchall so recursive `z.late.object()`
-        // schemas reuse the exact same `copyDef` and `result` on back-edges.
-        pinnedSchemas.set(candidate, result);
-        shape = pinShape(readShape(objDef, snapshots));
-        if (objDef.catchall && typeof objDef.catchall === 'object' && '_def' in objDef.catchall) {
-          const pinnedCatchall = pinSchema(objDef.catchall as z.ZodTypeAny);
-          if (pinnedCatchall !== objDef.catchall) {
-            (copyDef as unknown as { catchall: z.ZodTypeAny }).catchall = pinnedCatchall;
-          }
+        const rebuilt = rebuildZod(candidate, existingDef);
+        pinnedSchemas.set(candidate, rebuilt);
+        return rebuilt;
+      }
+      let shape: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+      const copyDef = registerPinned(objDef, {
+        ...objDef,
+        shape: () => shape,
+      } as z.ZodTypeDef);
+      const rebuilt = rebuildZod(candidate, copyDef);
+      // Register before recursing into shape/catchall so recursive `z.late.object()`
+      // schemas reuse the exact same `copyDef` and `rebuilt` on back-edges.
+      pinnedSchemas.set(candidate, rebuilt);
+      shape = pinShape(readShape(objDef, snapshots));
+      if (objDef.catchall && typeof objDef.catchall === 'object' && '_def' in objDef.catchall) {
+        const pinnedCatchall = pinSchema(objDef.catchall as z.ZodTypeAny);
+        if (pinnedCatchall !== objDef.catchall) {
+          (copyDef as unknown as { catchall: z.ZodTypeAny }).catchall = pinnedCatchall;
         }
       }
-    } else if (
+      return rebuilt;
+    }
+    // For all wrapper/container schemas, allocate and register the rebuilt wrapper
+    // BEFORE recursing into children so recursive back-edges (such as
+    // `const family = z.record(node); const node = z.late.object(() => ({ children: family }))`)
+    // resolve to the exact same wrapper `_def` identity as the root.
+    const registerContainer = (): { copyDef: Record<string, unknown>; rebuilt: z.ZodTypeAny } => {
+      const copyDef: Record<string, unknown> = { ...def };
+      const rebuilt = rebuildZod(candidate, copyDef as unknown as z.ZodTypeDef);
+      pinnedSchemas.set(candidate, rebuilt);
+      return { copyDef, rebuilt };
+    };
+    if (
       (typeName === 'ZodOptional' ||
         typeName === 'ZodNullable' ||
         typeName === 'ZodReadonly' ||
@@ -368,119 +384,72 @@ function buildOpenApiEntry(
         typeName === 'ZodCatch') &&
       def.innerType
     ) {
-      const inner = def.innerType as z.ZodTypeAny;
-      const pinnedInner = pinSchema(inner);
-      if (pinnedInner !== inner) {
-        result = rebuildZod(candidate, {
-          ...def,
-          innerType: pinnedInner,
-        } as unknown as z.ZodTypeDef);
-      }
-    } else if (
+      const { copyDef, rebuilt } = registerContainer();
+      copyDef.innerType = pinSchema(def.innerType as z.ZodTypeAny);
+      return rebuilt;
+    }
+    if (
       (typeName === 'ZodBranded' || typeName === 'ZodArray' || typeName === 'ZodPromise') &&
       def.type
     ) {
-      const inner = def.type as z.ZodTypeAny;
-      const pinnedInner = pinSchema(inner);
-      if (pinnedInner !== inner) {
-        result = rebuildZod(candidate, { ...def, type: pinnedInner } as unknown as z.ZodTypeDef);
-      }
-    } else if (typeName === 'ZodSet' && def.valueType) {
-      const inner = def.valueType as z.ZodTypeAny;
-      const pinnedInner = pinSchema(inner);
-      if (pinnedInner !== inner) {
-        result = rebuildZod(candidate, {
-          ...def,
-          valueType: pinnedInner,
-        } as unknown as z.ZodTypeDef);
-      }
-    } else if ((typeName === 'ZodRecord' || typeName === 'ZodMap') && def.valueType) {
-      const keyType = def.keyType as z.ZodTypeAny | undefined;
-      const valueType = def.valueType as z.ZodTypeAny;
-      const pinnedKey = keyType ? pinSchema(keyType) : keyType;
-      const pinnedVal = pinSchema(valueType);
-      if (pinnedKey !== keyType || pinnedVal !== valueType) {
-        result = rebuildZod(candidate, {
-          ...def,
-          ...(keyType ? { keyType: pinnedKey } : {}),
-          valueType: pinnedVal,
-        } as unknown as z.ZodTypeDef);
-      }
-    } else if (typeName === 'ZodTuple' && Array.isArray(def.items)) {
-      let changed = false;
-      const nextItems = (def.items as z.ZodTypeAny[]).map((item) => {
-        const nextItem = pinSchema(item);
-        if (nextItem !== item) changed = true;
-        return nextItem;
-      });
-      const rest = def.rest as z.ZodTypeAny | null | undefined;
-      const pinnedRest = rest ? pinSchema(rest) : rest;
-      if (pinnedRest !== rest) changed = true;
-      if (changed) {
-        result = rebuildZod(candidate, {
-          ...def,
-          items: nextItems,
-          rest: pinnedRest,
-        } as unknown as z.ZodTypeDef);
-      }
-    } else if (typeName === 'ZodEffects' && def.schema) {
-      const inner = def.schema as z.ZodTypeAny;
-      const pinnedInner = pinSchema(inner);
-      if (pinnedInner !== inner) {
-        result = rebuildZod(candidate, { ...def, schema: pinnedInner } as unknown as z.ZodTypeDef);
-      }
-    } else if (typeName === 'ZodUnion' && Array.isArray(def.options)) {
-      let changed = false;
-      const nextOptions = (def.options as z.ZodTypeAny[]).map((opt) => {
-        const nextOpt = pinSchema(opt);
-        if (nextOpt !== opt) changed = true;
-        return nextOpt;
-      });
-      if (changed) {
-        result = rebuildZod(candidate, { ...def, options: nextOptions } as unknown as z.ZodTypeDef);
-      }
-    } else if (typeName === 'ZodDiscriminatedUnion' && Array.isArray(def.options)) {
-      let changed = false;
-      const nextOptions = (def.options as z.ZodTypeAny[]).map((opt) => {
-        const nextOpt = pinSchema(opt);
-        if (nextOpt !== opt) changed = true;
-        return nextOpt;
-      });
-      if (changed) {
-        const nextMap =
-          def.optionsMap instanceof Map
-            ? new Map(
-                [...(def.optionsMap as Map<unknown, z.ZodTypeAny>).entries()].map(([k, v]) => [
-                  k,
-                  pinSchema(v),
-                ]),
-              )
-            : def.optionsMap;
-        result = rebuildZod(candidate, {
-          ...def,
-          options: nextOptions,
-          optionsMap: nextMap,
-        } as unknown as z.ZodTypeDef);
-      }
-    } else if (typeName === 'ZodIntersection' && def.left && def.right) {
-      const left = pinSchema(def.left as z.ZodTypeAny);
-      const right = pinSchema(def.right as z.ZodTypeAny);
-      if (left !== def.left || right !== def.right) {
-        result = rebuildZod(candidate, { ...def, left, right } as unknown as z.ZodTypeDef);
-      }
-    } else if (typeName === 'ZodPipeline' && def.in && def.out) {
-      const inSchema = pinSchema(def.in as z.ZodTypeAny);
-      const outSchema = pinSchema(def.out as z.ZodTypeAny);
-      if (inSchema !== def.in || outSchema !== def.out) {
-        result = rebuildZod(candidate, {
-          ...def,
-          in: inSchema,
-          out: outSchema,
-        } as unknown as z.ZodTypeDef);
-      }
+      const { copyDef, rebuilt } = registerContainer();
+      copyDef.type = pinSchema(def.type as z.ZodTypeAny);
+      return rebuilt;
     }
-    pinnedSchemas.set(candidate, result);
-    return result;
+    if (typeName === 'ZodSet' && def.valueType) {
+      const { copyDef, rebuilt } = registerContainer();
+      copyDef.valueType = pinSchema(def.valueType as z.ZodTypeAny);
+      return rebuilt;
+    }
+    if ((typeName === 'ZodRecord' || typeName === 'ZodMap') && def.valueType) {
+      const { copyDef, rebuilt } = registerContainer();
+      if (def.keyType) copyDef.keyType = pinSchema(def.keyType as z.ZodTypeAny);
+      copyDef.valueType = pinSchema(def.valueType as z.ZodTypeAny);
+      return rebuilt;
+    }
+    if (typeName === 'ZodTuple' && Array.isArray(def.items)) {
+      const { copyDef, rebuilt } = registerContainer();
+      copyDef.items = (def.items as z.ZodTypeAny[]).map((item) => pinSchema(item));
+      if (def.rest) copyDef.rest = pinSchema(def.rest as z.ZodTypeAny);
+      return rebuilt;
+    }
+    if (typeName === 'ZodEffects' && def.schema) {
+      const { copyDef, rebuilt } = registerContainer();
+      copyDef.schema = pinSchema(def.schema as z.ZodTypeAny);
+      return rebuilt;
+    }
+    if (typeName === 'ZodUnion' && Array.isArray(def.options)) {
+      const { copyDef, rebuilt } = registerContainer();
+      copyDef.options = (def.options as z.ZodTypeAny[]).map((opt) => pinSchema(opt));
+      return rebuilt;
+    }
+    if (typeName === 'ZodDiscriminatedUnion' && Array.isArray(def.options)) {
+      const { copyDef, rebuilt } = registerContainer();
+      copyDef.options = (def.options as z.ZodTypeAny[]).map((opt) => pinSchema(opt));
+      if (def.optionsMap instanceof Map) {
+        copyDef.optionsMap = new Map(
+          [...(def.optionsMap as Map<unknown, z.ZodTypeAny>).entries()].map(([k, v]) => [
+            k,
+            pinSchema(v),
+          ]),
+        );
+      }
+      return rebuilt;
+    }
+    if (typeName === 'ZodIntersection' && def.left && def.right) {
+      const { copyDef, rebuilt } = registerContainer();
+      copyDef.left = pinSchema(def.left as z.ZodTypeAny);
+      copyDef.right = pinSchema(def.right as z.ZodTypeAny);
+      return rebuilt;
+    }
+    if (typeName === 'ZodPipeline' && def.in && def.out) {
+      const { copyDef, rebuilt } = registerContainer();
+      copyDef.in = pinSchema(def.in as z.ZodTypeAny);
+      copyDef.out = pinSchema(def.out as z.ZodTypeAny);
+      return rebuilt;
+    }
+    pinnedSchemas.set(candidate, candidate);
+    return candidate;
   };
   const pinShape = (shape: Record<string, unknown>): Record<string, unknown> => {
     // Materialize own and inherited enumerable properties once into a plain object so

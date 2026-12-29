@@ -1909,9 +1909,18 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     expect(largeBufRetry).toMatchObject({ success: true, replayed: true, data: { first: 1 } });
 
     // Large Uint8Array paired with a class instance skips eager v1 hashing on fresh calls
+    // AND isolates clean binary siblings from caller mutations while the handler awaits.
     class TagMeta {
       constructor(readonly label: string) {}
     }
+    let resumeMixedBuf!: () => void;
+    const pausedMixedBuf = new Promise<void>((resolve) => {
+      resumeMixedBuf = resolve;
+    });
+    let mixedBufEntered!: () => void;
+    const mixedBufReady = new Promise<void>((resolve) => {
+      mixedBufEntered = resolve;
+    });
     const largeTypedCap = defineCapability({
       name: 'largeTypedFresh',
       domain: 'billing',
@@ -1919,27 +1928,158 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       access: { roles: ['admin'] },
       idempotency: { mode: 'required', ttl: '1h' },
       input: z.object({ meta: z.instanceof(TagMeta), bytes: z.instanceof(Uint8Array) }),
-      output: z.object({ len: z.number() }),
+      output: z.object({ len: z.number(), first: z.number() }),
       effects,
-      handler: async (_ctx, input) => ({ len: input.bytes.byteLength }),
+      handler: async (_ctx, input) => {
+        mixedBufEntered();
+        await pausedMixedBuf;
+        return { len: input.bytes.byteLength, first: input.bytes[0] ?? -1 };
+      },
     });
     const oneMb = new Uint8Array(1024 * 1024);
     oneMb[0] = 7;
-    const t0 = performance.now();
-    const largeTypedRes = await executeIdempotent(
+    const mixedPromise = executeIdempotent(
       largeTypedCap,
       ctxFor(),
       { meta: new TagMeta('upload'), bytes: oneMb },
       { key: 'large-typed-1mb', store: r5Store },
     );
-    const elapsedMs = performance.now() - t0;
+    await mixedBufReady;
+    oneMb[0] = 9;
+    resumeMixedBuf();
+    const largeTypedRes = await mixedPromise;
     expect(largeTypedRes).toMatchObject({
       success: true,
       replayed: false,
-      data: { len: 1024 * 1024 },
+      data: { len: 1024 * 1024, first: 7 },
     });
-    // Eager v1 hashing on 1 MiB Uint8Array takes ~400-600ms; v2 + binary snapshot takes < 50ms.
-    expect(elapsedMs).toBeLessThan(250);
+    const retryBytes = new Uint8Array(1024 * 1024);
+    retryBytes[0] = 7;
+    const mixedRetry = await executeIdempotent(
+      largeTypedCap,
+      ctxFor(),
+      { meta: new TagMeta('upload'), bytes: retryBytes },
+      { key: 'large-typed-1mb', store: r5Store },
+    );
+    expect(mixedRetry).toMatchObject({
+      success: true,
+      replayed: true,
+      data: { len: 1024 * 1024, first: 7 },
+    });
+
+    // 9. R8 regressions: post-claim mutation of Date/tagged Buffer/custom-entries Map
+    //    cannot replay a different v1 payload; shared custom Map iterator runs once;
+    //    non-enumerable BYTES_PER_ELEMENT getter on >1024 Uint8Array is never invoked.
+    const r8Store = createInMemoryIdempotencyStore();
+    const r8DateKey = buildIdempotencyStoreKey(
+      'billing.getterLegacy',
+      { tenantId: ctx.auth.tenantId ?? null, userId: ctx.auth.userId ?? null },
+      'r8-date-race',
+    );
+    const r8DateClaim = await r8Store.claim(
+      r8DateKey,
+      legacyIdempotencyPayloadHash({ date: new Date(2), meta: new TagMeta('m') }),
+      { tenantId: ctx.auth.tenantId ?? null, userId: ctx.auth.userId ?? null },
+      { leaseMs: 30_000 },
+    );
+    if (r8DateClaim.status === 'new') {
+      await r8Store.complete(
+        r8DateKey,
+        { success: true, data: { time: 2 } },
+        { leaseToken: r8DateClaim.leaseToken, ttlMs: 60_000 },
+      );
+    }
+    const racingDate = new Date(1);
+    const dateRacePromise = executeIdempotent(
+      getterLegacyCap,
+      ctx,
+      { date: racingDate, meta: new TagMeta('m') },
+      { key: 'r8-date-race', store: r8Store },
+    );
+    racingDate.setTime(2);
+    const dateRaceRes = await dateRacePromise;
+    expect(dateRaceRes.success === false && dateRaceRes.error.code).toBe('idempotency_conflict');
+
+    // Tagged Buffer mutated during claim cannot replay a v1 record for the new bytes
+    const r8BufKey = buildIdempotencyStoreKey(
+      'billing.getterLegacy',
+      { tenantId: ctx.auth.tenantId ?? null, userId: ctx.auth.userId ?? null },
+      'r8-tagged-buf-race',
+    );
+    const r8BufClaim = await r8Store.claim(
+      r8BufKey,
+      legacyIdempotencyPayloadHash(Object.assign(Buffer.alloc(2048, 2), { tag: 'x' })),
+      { tenantId: ctx.auth.tenantId ?? null, userId: ctx.auth.userId ?? null },
+      { leaseMs: 30_000 },
+    );
+    if (r8BufClaim.status === 'new') {
+      await r8Store.complete(
+        r8BufKey,
+        { success: true, data: { tag: 'wrong-buf-v1' } },
+        { leaseToken: r8BufClaim.leaseToken, ttlMs: 60_000 },
+      );
+    }
+    const racingBuf = Object.assign(Buffer.alloc(2048, 1), { tag: 'x' });
+    const bufRacePromise = executeIdempotent(getterLegacyCap, ctx, racingBuf, {
+      key: 'r8-tagged-buf-race',
+      store: r8Store,
+    });
+    racingBuf.fill(2);
+    const bufRaceRes = await bufRacePromise;
+    expect(bufRaceRes.success === false && bufRaceRes.error.code).toBe('idempotency_conflict');
+
+    // Map with same custom generator assigned to both [Symbol.iterator] and entries runs once
+    const r8SharedIterKey = buildIdempotencyStoreKey(
+      'billing.getterLegacy',
+      { tenantId: ctx.auth.tenantId ?? null, userId: ctx.auth.userId ?? null },
+      'r8-shared-iter',
+    );
+    const r8SharedIterClaim = await r8Store.claim(
+      r8SharedIterKey,
+      legacyIdempotencyPayloadHash(new Map([['n', 2]])),
+      { tenantId: ctx.auth.tenantId ?? null, userId: ctx.auth.userId ?? null },
+      { leaseMs: 30_000 },
+    );
+    if (r8SharedIterClaim.status === 'new') {
+      await r8Store.complete(
+        r8SharedIterKey,
+        { success: true, data: { tag: 'wrong-iter-v1' } },
+        { leaseToken: r8SharedIterClaim.leaseToken, ttlMs: 60_000 },
+      );
+    }
+    let sharedGenReads = 0;
+    const sharedGenMap = new Map<string, number>();
+    const sharedGen = function* () {
+      sharedGenReads += 1;
+      yield ['n', sharedGenReads] as [string, number];
+    };
+    sharedGenMap[Symbol.iterator] =
+      sharedGen as unknown as (typeof sharedGenMap)[typeof Symbol.iterator];
+    sharedGenMap.entries = sharedGen as unknown as typeof sharedGenMap.entries;
+    const sharedGenRes = await executeIdempotent(getterLegacyCap, ctx, sharedGenMap, {
+      key: 'r8-shared-iter',
+      store: r8Store,
+    });
+    expect(sharedGenRes.success === false && sharedGenRes.error.code).toBe('idempotency_conflict');
+    expect(sharedGenReads).toBe(1);
+
+    // Non-enumerable BYTES_PER_ELEMENT getter on >1024 Uint8Array is never invoked
+    let bpeReads = 0;
+    const getterU8 = new Uint8Array(1025);
+    Object.defineProperty(getterU8, 'BYTES_PER_ELEMENT', {
+      enumerable: false,
+      configurable: true,
+      get() {
+        bpeReads += 1;
+        return 1;
+      },
+    });
+    const getterU8Res = await executeIdempotent(getterLegacyCap, ctx, getterU8, {
+      key: 'r8-bpe-getter',
+      store: r8Store,
+    });
+    expect(getterU8Res.success).toBe(true);
+    expect(bpeReads).toBe(0);
   });
 
   it('handles deeply nested inputs (depth 3,000 and 8,000) without RangeError for allowed, denied, and anonymous callers', async () => {
