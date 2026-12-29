@@ -74,4 +74,53 @@ describe('ConsumerRegistry', () => {
     expect(reg.getConsumers('evt', '2').map((c) => c.id)).toEqual(['any']);
     expect(reg.getConsumers('evt', '1').map((c) => c.id)).toEqual(['any', 'v1only']);
   });
+
+  it('supports <=, >, < version constraints accurately', () => {
+    const reg = new ConsumerRegistry();
+    reg.register(makeConsumer('le2', ['evt'], '<=2'));
+    reg.register(makeConsumer('gt2', ['evt'], '>2'));
+    reg.register(makeConsumer('lt2', ['evt'], '<2'));
+    reg.register(makeConsumer('ge2', ['evt'], '>=2'));
+
+    expect(reg.getConsumers('evt', '1').map((c) => c.id)).toEqual(['le2', 'lt2']);
+    expect(reg.getConsumers('evt', '2').map((c) => c.id)).toEqual(['le2', 'ge2']);
+    expect(reg.getConsumers('evt', '3').map((c) => c.id)).toEqual(['gt2', 'ge2']);
+  });
+
+  it('preserves exact fallback matching for malformed ranges and non-numeric versions', () => {
+    const reg = new ConsumerRegistry();
+    reg.register(makeConsumer('caret', ['evt'], '^1'));
+    reg.register(makeConsumer('star', ['evt'], '*'));
+    reg.register(makeConsumer('badGe', ['evt'], '>=abc'));
+    reg.register(makeConsumer('floatGe', ['evt'], '>=2.5'));
+    reg.register(makeConsumer('ge2', ['evt'], '>=2'));
+    reg.register(makeConsumer('exact2', ['evt'], '2'));
+    reg.register(makeConsumer('emptyStr', ['evt'], ''));
+
+    // Numeric version "2" matches valid >=2, exact 2, and empty constraint (treated as unconstrained)
+    expect(reg.getConsumers('evt', '2').map((c) => c.id)).toEqual(['ge2', 'exact2', 'emptyStr']);
+
+    // Malformed version string falls back to exact string equality
+    expect(reg.getConsumers('evt', '^1').map((c) => c.id)).toEqual(['caret', 'emptyStr']);
+    expect(reg.getConsumers('evt', '*').map((c) => c.id)).toEqual(['star', 'emptyStr']);
+    expect(reg.getConsumers('evt', '>=abc').map((c) => c.id)).toEqual(['badGe', 'emptyStr']);
+    expect(reg.getConsumers('evt', '>=2').map((c) => c.id)).toEqual(['ge2', 'emptyStr']);
+
+    // Fractional version "2.5": parseInt("2.5", 10) === 2 matches >=2, but not exact "2"
+    expect(reg.getConsumers('evt', '2.5').map((c) => c.id)).toEqual(['ge2', 'emptyStr']);
+  });
+
+  it('observes post-registration mutation of consumer.versionConstraint and isolates returned arrays', () => {
+    const reg = new ConsumerRegistry();
+    const mutable = makeConsumer('m1', ['evt'], '1');
+    reg.register(mutable);
+    expect(reg.getConsumers('evt', '2')).toEqual([]);
+
+    mutable.versionConstraint = '>=2';
+    expect(reg.getConsumers('evt', '2').map((c) => c.id)).toEqual(['m1']);
+
+    const all = reg.getConsumers('evt');
+    all.length = 0;
+    expect(reg.getConsumers('evt')).toHaveLength(1);
+  });
 });
