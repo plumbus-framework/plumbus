@@ -489,7 +489,7 @@ export function createRedisQueue(client: RedisClient, config?: RedisQueueOptions
   ) {
     throw new DataValidationError('Queue concurrency must be a positive finite number');
   }
-  const concurrency = Math.max(1, Math.floor(config?.concurrency ?? 16));
+  const concurrency = Math.max(1, Math.floor(config?.concurrency ?? 1));
   for (const value of [pollIntervalMs, visibilityTimeoutMs, reclaimIntervalMs, shutdownTimeoutMs]) {
     if (!z.number().finite().positive().safeParse(value).success) {
       throw new DataValidationError('Queue timing values must be positive finite numbers');
@@ -597,7 +597,7 @@ export function createRedisQueue(client: RedisClient, config?: RedisQueueOptions
     let lost = false;
     let renewing: Promise<void> | undefined;
     const renewalTimer = setInterval(() => {
-      if (renewing || closed || lost) return;
+      if (renewing || lost) return;
       renewing = (async () => {
         const updated = await evaluate(RedisQueueScripts.renew, {
           keys: [processingKey],
@@ -642,8 +642,14 @@ export function createRedisQueue(client: RedisClient, config?: RedisQueueOptions
           failures = 0;
           return false;
         }
+        if (closed || subscribers.length === 0) {
+          return false;
+        }
         processed += claimed.length;
         const outcomes = await Promise.allSettled(claimed.map((raw) => deliverOne(raw)));
+        if (outcomes.some((outcome) => outcome.status === 'fulfilled' && outcome.value === true)) {
+          failures = 0;
+        }
         if (outcomes.some((outcome) => outcome.status === 'rejected')) {
           report('poll');
           return false;
@@ -744,6 +750,8 @@ export function createRedisQueue(client: RedisClient, config?: RedisQueueOptions
         const index = subscribers.indexOf(handler);
         if (index >= 0) subscribers.splice(index, 1);
         if (subscribers.length === 0) {
+          clearInterval(pollTimer);
+          pollTimer = undefined;
           clearDrainTimers();
           consecutiveDrains = 0;
         }
@@ -755,7 +763,6 @@ export function createRedisQueue(client: RedisClient, config?: RedisQueueOptions
         clearInterval(pollTimer);
         pollTimer = undefined;
         clearDrainTimers();
-        clearAllRenewals();
         let timeout: ReturnType<typeof setTimeout> | undefined;
         try {
           if (activePoll) {

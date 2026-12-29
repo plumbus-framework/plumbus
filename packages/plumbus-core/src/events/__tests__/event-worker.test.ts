@@ -496,4 +496,36 @@ describe('EventWorker — abandonment at worker shutdown', () => {
     expect(worker.inFlight()).toHaveLength(0);
     expect(worker.abandonActive()).toEqual([]);
   });
+
+  it('serializes concurrent duplicate deliveries for the same (eventId, consumerId) to preserve idempotency', async () => {
+    const processed = new Set<string>();
+    const idempotency = {
+      isProcessed: vi.fn(async (eventId: string, consumerId: string) =>
+        processed.has(`${eventId}:${consumerId}`),
+      ),
+      markProcessed: vi.fn(async (eventId: string, consumerId: string) => {
+        processed.add(`${eventId}:${consumerId}`);
+      }),
+    };
+    const consumers = new ConsumerRegistry();
+    let handlerRuns = 0;
+    consumers.register({
+      id: 'c-dup',
+      eventTypes: ['order.created'],
+      handler: async () => {
+        handlerRuns += 1;
+        await new Promise((r) => setTimeout(r, 20));
+      },
+    });
+    const worker = createEventWorker({
+      db: mockDb(),
+      queue: createInMemoryQueue(),
+      consumers,
+      idempotency,
+    });
+    const env = makeEnvelope({ id: 'evt-dup-1' });
+    await Promise.all([worker.deliver(env), worker.deliver(env)]);
+    expect(handlerRuns).toBe(1);
+    expect(idempotency.markProcessed).toHaveBeenCalledTimes(1);
+  });
 });

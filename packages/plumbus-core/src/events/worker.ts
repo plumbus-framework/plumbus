@@ -1,19 +1,19 @@
 import { randomUUID } from 'node:crypto';
+import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import {
+  isDeferredDelivery,
+  isPermanentFailure,
+  type RetryPolicy,
   resolveRetryPolicy,
   retryDelay,
-  isPermanentFailure,
-  isDeferredDelivery,
-  type RetryPolicy,
 } from '../config/index.js';
 import { DataValidationError, DeliveryAbandonedError } from '../errors/index.js';
-import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
+import { createJobService } from '../jobs/service.js';
+import type { JobQueuePayload } from '../jobs/types.js';
 import type { PlumbusMetrics } from '../observability/metrics.js';
 import type { AuditService } from '../types/audit.js';
 import type { LoggerService } from '../types/context.js';
 import type { EventEnvelope } from '../types/event.js';
-import { createJobService } from '../jobs/service.js';
-import type { JobQueuePayload } from '../jobs/types.js';
 import type { ConsumerRegistry } from './consumer-registry.js';
 import type { IdempotencyService } from './idempotency.js';
 import { deadLetterTable } from './outbox.js';
@@ -153,6 +153,8 @@ export function createEventWorker(config: WorkerConfig) {
 
   /** Deliveries being handled now, each with the controller that abandons it. */
   const activeDeliveries = new Set<{ controller: AbortController; eventId: string }>();
+  /** Per-(eventId, consumerId) tail promises serializing concurrent duplicate deliveries. */
+  const inFlightByKey = new Map<string, Promise<void>>();
   /** Settles when each delivery's own work (including an abandoned handler) returns. */
   const handling = new Set<Promise<void>>();
 
@@ -231,91 +233,117 @@ export function createEventWorker(config: WorkerConfig) {
       return;
     }
     async function deliverToConsumer(consumer: (typeof matched)[number]): Promise<void> {
-      const policy = resolveRetryPolicy(consumer.retry, {
-        ...defaults,
-        maxAttempts: consumer.maxRetries ?? defaults.maxAttempts,
+      const dedupeKey = `${envelope.id}\0${consumer.id}`;
+      const previous = inFlightByKey.get(dedupeKey);
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
       });
-      const maxRetries = policy.maxAttempts;
+      const tail = previous
+        ? previous.then(
+            () => gate,
+            () => gate,
+          )
+        : gate;
+      inFlightByKey.set(dedupeKey, tail);
 
-      // Idempotency guard
-      const alreadyProcessed = await idempotency.isProcessed(envelope.id, consumer.id);
-      assertLive();
-      if (alreadyProcessed) return;
-
-      let lastError: string | undefined;
-      let attempt = 0;
-      let succeeded = false;
-      let permanent = false;
-
-      while (attempt < maxRetries && !succeeded) {
-        attempt++;
-        // No outcome yet: audit outcomes are `success | failure | denied`
-        await recordPipelineAudit(audit, logger, 'event.consumer.attempt', {
-          eventId: envelope.id,
-          eventType: envelope.eventType,
-          consumerId: consumer.id,
-          attempt,
-          tenantId: envelope.tenantId,
-        });
-        assertLive();
-        try {
-          await consumer.handler(envelope, { signal });
+      try {
+        if (previous) {
+          await previous.catch(() => undefined);
           assertLive();
-          succeeded = true;
-        } catch (err) {
-          // Abandoned at shutdown: not a failure — no retry, no dead letter, no ack.
-          if (signal.aborted) throw signal.reason;
-          if (isDeferredDelivery(err)) throw err;
-          lastError = err instanceof Error ? err.message : String(err);
-          permanent = isPermanentFailure(err);
-          if (permanent) break;
-          if (attempt < maxRetries) {
-            await sleep(retryDelay(policy, attempt));
-            if (stopController.signal.aborted) {
-              // Worker shutting down during backoff: throw so queue retains delivery for redelivery.
-              throw err;
+        }
+
+        const policy = resolveRetryPolicy(consumer.retry, {
+          ...defaults,
+          maxAttempts: consumer.maxRetries ?? defaults.maxAttempts,
+        });
+        const maxRetries = policy.maxAttempts;
+
+        // Idempotency guard
+        const alreadyProcessed = await idempotency.isProcessed(envelope.id, consumer.id);
+        assertLive();
+        if (alreadyProcessed) return;
+
+        let lastError: string | undefined;
+        let attempt = 0;
+        let succeeded = false;
+        let permanent = false;
+
+        while (attempt < maxRetries && !succeeded) {
+          attempt++;
+          // No outcome yet: audit outcomes are `success | failure | denied`
+          await recordPipelineAudit(audit, logger, 'event.consumer.attempt', {
+            eventId: envelope.id,
+            eventType: envelope.eventType,
+            consumerId: consumer.id,
+            attempt,
+            tenantId: envelope.tenantId,
+          });
+          assertLive();
+          try {
+            await consumer.handler(envelope, { signal });
+            assertLive();
+            succeeded = true;
+          } catch (err) {
+            // Abandoned at shutdown: not a failure — no retry, no dead letter, no ack.
+            if (signal.aborted) throw signal.reason;
+            if (isDeferredDelivery(err)) throw err;
+            lastError = err instanceof Error ? err.message : String(err);
+            permanent = isPermanentFailure(err);
+            if (permanent) break;
+            if (attempt < maxRetries) {
+              await sleep(retryDelay(policy, attempt));
+              if (stopController.signal.aborted) {
+                // Worker shutting down during backoff: throw so queue retains delivery for redelivery.
+                throw err;
+              }
             }
           }
         }
-      }
 
-      assertLive();
-      if (succeeded) {
-        await idempotency.markProcessed(envelope.id, consumer.id);
-        metrics?.eventDelivered.inc({ consumer: consumer.id });
-        metrics?.eventDeliveryDuration.observe(Date.now() - deliveryStarted, {
-          consumer: consumer.id,
-          outcome: 'delivered',
-        });
-        await recordPipelineAudit(audit, logger, 'event.consumer.delivered', {
-          eventId: envelope.id,
-          eventType: envelope.eventType,
-          consumerId: consumer.id,
-          tenantId: envelope.tenantId,
-          outcome: 'success',
-        });
-      } else {
-        await deadLetter(
-          envelope,
-          consumer.id,
-          attempt,
-          permanent ? 'permanent' : 'exhausted',
-          lastError ?? 'Unknown error',
-        );
-        metrics?.eventDeliveryDuration.observe(Date.now() - deliveryStarted, {
-          consumer: consumer.id,
-          outcome: 'failed',
-        });
+        assertLive();
+        if (succeeded) {
+          await idempotency.markProcessed(envelope.id, consumer.id);
+          metrics?.eventDelivered.inc({ consumer: consumer.id });
+          metrics?.eventDeliveryDuration.observe(Date.now() - deliveryStarted, {
+            consumer: consumer.id,
+            outcome: 'delivered',
+          });
+          await recordPipelineAudit(audit, logger, 'event.consumer.delivered', {
+            eventId: envelope.id,
+            eventType: envelope.eventType,
+            consumerId: consumer.id,
+            tenantId: envelope.tenantId,
+            outcome: 'success',
+          });
+        } else {
+          await deadLetter(
+            envelope,
+            consumer.id,
+            attempt,
+            permanent ? 'permanent' : 'exhausted',
+            lastError ?? 'Unknown error',
+          );
+          metrics?.eventDeliveryDuration.observe(Date.now() - deliveryStarted, {
+            consumer: consumer.id,
+            outcome: 'failed',
+          });
 
-        if (consumer.id.startsWith('job:')) {
-          const payload = envelope.payload as JobQueuePayload;
-          if (payload.jobExecutionId) {
-            const jobs = createJobService(db);
-            await jobs.markDeadLettered(payload.jobExecutionId, {
-              code: 'delivery_exhausted',
-              message: lastError ?? 'Job delivery exhausted retries',
-            });
+          if (consumer.id.startsWith('job:')) {
+            const payload = envelope.payload as JobQueuePayload;
+            if (payload?.jobExecutionId) {
+              const jobs = createJobService(db);
+              await jobs.markDeadLettered(payload.jobExecutionId, {
+                code: 'delivery_exhausted',
+                message: lastError ?? 'Job delivery exhausted retries',
+              });
+            }
           }
+        }
+      } finally {
+        release();
+        if (inFlightByKey.get(dedupeKey) === tail) {
+          inFlightByKey.delete(dedupeKey);
         }
       }
     }

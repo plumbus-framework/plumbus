@@ -1,9 +1,9 @@
+import type { AIPromptCacheOption } from '../ai/provider.js';
+import type { AISecurityConfig } from '../ai/security.js';
 import type { EventDeliveryOptions } from '../events/index.js';
 import type { PolicyProfile } from './enums.js';
-import type { AuthContext } from './security.js';
-import type { AISecurityConfig } from '../ai/security.js';
-import type { AIPromptCacheOption } from '../ai/provider.js';
 import type { AIReasoningConfig, ReasoningEffort } from './prompt.js';
+import type { AuthContext } from './security.js';
 
 // ── Database Config ──
 export interface DatabaseConfig {
@@ -49,6 +49,12 @@ export interface QueueConfig {
   startupTimeoutMs?: number;
   operationTimeoutMs?: number;
   shutdownTimeoutMs?: number;
+  /**
+   * Max concurrent deliveries per Redis queue poller (default: 1).
+   * When raising above 1 for transactional event handlers that also write audit
+   * rows on the outer pool, size `database.poolSize` to at least 2× concurrency.
+   */
+  concurrency?: number;
 }
 
 // ── AI Provider Config ──

@@ -1,11 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { ConsumerRegistry } from '../../events/consumer-registry.js';
-import { EventRegistry } from '../../events/registry.js';
 import { EntityRegistry } from '../../data/registry.js';
-import { CapabilityRegistry } from '../../execution/capability-registry.js';
 import { defineCapability } from '../../define/index.js';
 import { DeliveryAbandonedError } from '../../errors/index.js';
+import { ConsumerRegistry } from '../../events/consumer-registry.js';
+import { EventRegistry } from '../../events/registry.js';
+import { CapabilityRegistry } from '../../execution/capability-registry.js';
 import { JobExecutionStatus } from '../../jobs/schema.js';
 import { TrustedReplayActor } from '../../types/event.js';
 import {
@@ -1052,5 +1052,89 @@ describe('registerCapabilityConsumers — abandonment at worker shutdown', () =>
     finish();
     expect(await outcome).toBeInstanceOf(DeliveryAbandonedError);
     expect(onCapabilityError).not.toHaveBeenCalled();
+  });
+
+  it('validates job queue payload before claiming and dead-letters malformed or denied jobs on attempt 1 via EventWorker', async () => {
+    const { createEventWorker } = await import('../../events/worker.js');
+    const { createInMemoryQueue } = await import('../../events/queue.js');
+
+    const capabilities = new CapabilityRegistry();
+    capabilities.register(jobCap);
+    const consumers = new ConsumerRegistry();
+    const events = new EventRegistry();
+    const entities = new EntityRegistry();
+
+    const insertedDeadLetters: unknown[] = [];
+    const { db, sets } = trackingDb(
+      jobRow('job-denied', {
+        authSnapshotJson: { userId: 'u-no-role', roles: ['viewer'], scopes: [], provider: 'test' },
+      }),
+    );
+    const origInsert = db.insert;
+    db.insert = vi.fn(() => ({
+      values: vi.fn(async (val: unknown) => {
+        insertedDeadLetters.push(val);
+        return origInsert;
+      }),
+    }));
+
+    registerCapabilityConsumers({
+      capabilities,
+      consumers,
+      events,
+      entities,
+      db,
+      config: { environment: 'test' } as never,
+    });
+
+    const onEventDeadLetter = vi.fn();
+    const worker = createEventWorker({
+      db,
+      queue: createInMemoryQueue(),
+      consumers,
+      idempotency: {
+        isProcessed: vi.fn(async () => false),
+        markProcessed: vi.fn(async () => {}),
+      },
+      onEventDeadLetter,
+      retry: { maxAttempts: 3, backoff: 'fixed', baseDelayMs: 1, maxDelayMs: 10 },
+    });
+
+    // 1. Malformed payload (missing capability) must fail permanently BEFORE claiming
+    await worker.deliver({
+      id: 'env-malformed',
+      eventType: 'job.ops.syncData',
+      version: '1',
+      occurredAt: new Date(),
+      actor: 'system',
+      correlationId: 'c-bad',
+      payload: { jobExecutionId: 'job-never-claimed' },
+    });
+    expect(sets.some((s) => s.status === JobExecutionStatus.Running)).toBe(false);
+    expect(onEventDeadLetter).toHaveBeenCalledTimes(1);
+    expect(onEventDeadLetter).toHaveBeenLastCalledWith(
+      expect.objectContaining({ reason: 'permanent', attempts: 1 }),
+    );
+
+    // 2. Access-denied job must throw permanent error so attempt 1 dead-letters cleanly (not retry -> Terminal -> delivered)
+    await worker.deliver({
+      id: 'env-job-denied',
+      eventType: 'job.ops.syncData',
+      version: '1',
+      occurredAt: new Date(),
+      actor: 'system',
+      correlationId: 'c-denied',
+      payload: {
+        jobExecutionId: 'job-denied',
+        input: { id: 'x' },
+        capability: { domain: 'ops', name: 'syncData' },
+        source: 'http',
+      },
+    });
+    expect(onEventDeadLetter).toHaveBeenCalledTimes(2);
+    expect(onEventDeadLetter).toHaveBeenLastCalledWith(
+      expect.objectContaining({ reason: 'permanent', attempts: 1 }),
+    );
+    expect(insertedDeadLetters.length).toBeGreaterThanOrEqual(2);
   });
 });

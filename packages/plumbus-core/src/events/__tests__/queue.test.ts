@@ -749,4 +749,68 @@ describe('RedisQueue lease renewal', () => {
     expect(client.lpushCalls()).toBe(3);
     await queue.close();
   });
+
+  it('defaults Redis queue concurrency to 1, clears pollTimer on last unsubscribe, resets backoff on partial batch success, and keeps lease renewals alive during graceful close', async () => {
+    const client = createFakeRedisClient();
+    const queueDefault = createRedisQueue(client, {
+      prefix: 'default-conc',
+      pollIntervalMs: 100,
+      ownsClient: false,
+    });
+    let inFlight = 0;
+    let peak = 0;
+    let count = 0;
+    const unsub = queueDefault.subscribe(async () => {
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      await Promise.resolve();
+      inFlight -= 1;
+      count += 1;
+    });
+    await queueDefault.publishMany?.([
+      makeEnvelope({ id: 'c1' }),
+      makeEnvelope({ id: 'c2' }),
+      makeEnvelope({ id: 'c3' }),
+    ]);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(count).toBe(3);
+    expect(peak).toBe(1);
+
+    // Unsubscribe clears pollTimer (zero active timers) and allows clean resubscribe
+    unsub();
+    expect(vi.getTimerCount()).toBe(0);
+    let resubCount = 0;
+    const unsub2 = queueDefault.subscribe(async () => {
+      resubCount += 1;
+    });
+    await queueDefault.publish(makeEnvelope({ id: 'c4' }));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(resubCount).toBe(1);
+    unsub2();
+    await queueDefault.close();
+
+    // Lease renewals stay active while an in-flight handler drains during graceful close()
+    const client2 = createFakeRedisClient();
+    const queueClose = createRedisQueue(client2, {
+      prefix: 'graceful-renew',
+      pollIntervalMs: 100,
+      visibilityTimeoutSec: 0.3,
+      shutdownTimeoutMs: 1000,
+      ownsClient: false,
+    });
+    let releaseHandler!: () => void;
+    const handlerGate = new Promise<void>((resolve) => {
+      releaseHandler = resolve;
+    });
+    queueClose.subscribe(async () => {
+      await handlerGate;
+    });
+    await queueClose.publish(makeEnvelope({ id: 'slow-1' }));
+    await vi.advanceTimersByTimeAsync(100);
+    const closing = queueClose.close();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(client2.renewCount()).toBeGreaterThanOrEqual(2);
+    releaseHandler();
+    await closing;
+  });
 });

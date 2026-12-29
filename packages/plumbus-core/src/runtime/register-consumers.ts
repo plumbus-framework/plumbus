@@ -1,7 +1,7 @@
 import {
-  DataValidationError,
   DataForbiddenError,
   DataInternalError,
+  DataValidationError,
   isWorkerAbandonment,
   PlumbusError,
 } from '../errors/index.js';
@@ -10,32 +10,33 @@ import {
 
 import { eq } from 'drizzle-orm';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
+import { z } from 'zod';
 import { resolveEncryptionKey } from '../data/field-encryption.js';
+import type { EntityRegistry } from '../data/registry.js';
 import type { ConsumerRegistry } from '../events/consumer-registry.js';
-import type { EventRegistry } from '../events/registry.js';
 import { outboxTable } from '../events/outbox.js';
-import { TrustedReplayActor, type EventEnvelope } from '../types/event.js';
-import { CapabilityKind } from '../types/enums.js';
-import { buildCapabilityRuntimeDeps } from '../execution/capability-invocation.js';
-import { wireContextDependencies } from '../execution/context-deps.js';
+import type { EventRegistry } from '../events/registry.js';
+import { evaluateAccess } from '../execution/authorization.js';
 import {
   type CapabilityErrorInfo,
   fireCapabilityErrorHook,
 } from '../execution/capability-error-hook.js';
 import { executeCapability } from '../execution/capability-executor.js';
-import { evaluateAccess } from '../execution/authorization.js';
+import { buildCapabilityRuntimeDeps } from '../execution/capability-invocation.js';
 import type { CapabilityRegistry } from '../execution/capability-registry.js';
+import { wireContextDependencies } from '../execution/context-deps.js';
 import { createExecutionContext } from '../execution/context-factory.js';
-import { createFlowService } from '../flows/flow-service.js';
 import type { createFlowEngine } from '../flows/engine.js';
+import { createFlowService } from '../flows/flow-service.js';
 import type { FlowRegistry } from '../flows/registry.js';
 import { createJobService, JobClaimResult } from '../jobs/service.js';
-import { jobEventType, type JobQueuePayload } from '../jobs/types.js';
-import type { EntityRegistry } from '../data/registry.js';
+import { type JobQueuePayload, jobEventType } from '../jobs/types.js';
+import type { PlumbusMetrics } from '../observability/metrics.js';
 import type { PlumbusConfig } from '../types/config.js';
 import type { AIService, ExecutionContext, LoggerService } from '../types/context.js';
+import { CapabilityKind } from '../types/enums.js';
 import type { PlumbusErrorLike } from '../types/errors.js';
-import type { PlumbusMetrics } from '../observability/metrics.js';
+import { type EventEnvelope, TrustedReplayActor } from '../types/event.js';
 import type { AuthContext } from '../types/security.js';
 
 export interface RegisterCapabilityConsumersOptions {
@@ -268,12 +269,25 @@ export function registerCapabilityConsumers(opts: RegisterCapabilityConsumersOpt
         continue;
       }
 
+      const jobPayloadSchema = z.object({
+        jobExecutionId: z.string().min(1),
+        capability: z.object({
+          domain: z.string().min(1),
+          name: z.string().min(1),
+        }),
+        input: z.unknown().optional(),
+      });
+
       opts.consumers.register({
         id: consumerId,
         eventTypes: [eventType],
         handler: async (envelope, delivery) => {
           const signal = delivery?.signal;
-          const payload = envelope.payload as JobQueuePayload;
+          const parsedPayload = jobPayloadSchema.safeParse(envelope.payload);
+          if (!parsedPayload.success) {
+            throw new DataValidationError('Invalid job queue payload at dequeue');
+          }
+          const payload = parsedPayload.data as JobQueuePayload;
           const started = Date.now();
 
           const staleAfterMs = (opts.config.queue?.visibilityTimeoutSec ?? 30) * 1000;
@@ -321,7 +335,7 @@ export function registerCapabilityConsumers(opts: RegisterCapabilityConsumersOpt
               },
               fence,
             );
-            throw new Error('Job capability mismatch at dequeue');
+            throw new DataValidationError('Job capability mismatch at dequeue');
           }
 
           const auth = record.authSnapshotJson;
@@ -334,7 +348,7 @@ export function registerCapabilityConsumers(opts: RegisterCapabilityConsumersOpt
               },
               fence,
             );
-            throw new Error('Job auth snapshot missing at dequeue');
+            throw new DataForbiddenError('Job auth snapshot missing at dequeue');
           }
 
           const authz = evaluateAccess(cap.access, auth);
@@ -347,7 +361,7 @@ export function registerCapabilityConsumers(opts: RegisterCapabilityConsumersOpt
               },
               fence,
             );
-            throw new Error(authz.reason ?? 'Job access denied');
+            throw new DataForbiddenError(authz.reason ?? 'Job access denied');
           }
 
           const ctx = buildConsumerContext(
@@ -364,7 +378,7 @@ export function registerCapabilityConsumers(opts: RegisterCapabilityConsumersOpt
               { code: 'validation', message: 'Invalid job input at dequeue' },
               fence,
             );
-            throw new Error('Invalid job input');
+            throw new DataValidationError('Invalid job input');
           }
 
           const result = await executeCapability(cap, ctx, parsed.data);
