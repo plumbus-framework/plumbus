@@ -15,9 +15,11 @@ const nonNegativeIntSchema = z
 
 const nullableNonNegativeNumericSchema = z.union([z.null(), nonNegativeNumericSchema]);
 
+const validChatRoleSchema = z.enum(['user', 'assistant', 'system']);
+
 const budgetAggregateRowSchema = z
   .object({
-    role: z.string().nullable().optional(),
+    role: validChatRoleSchema.nullable().optional(),
     count: nonNegativeIntSchema,
     sum_tokensIn: nullableNonNegativeNumericSchema,
     sum_tokensOut: nullableNonNegativeNumericSchema,
@@ -25,11 +27,11 @@ const budgetAggregateRowSchema = z
   })
   .superRefine((row, issueCtx) => {
     if (row.count > 0) {
-      if (typeof row.role !== 'string' || row.role.length === 0) {
+      if (row.role === null || row.role === undefined) {
         issueCtx.addIssue({
           code: 'custom',
           path: ['role'],
-          message: 'role must be a non-empty string when count > 0',
+          message: "role must be 'user', 'assistant', or 'system' when count > 0",
         });
       }
       if (row.sum_tokensIn === null) {

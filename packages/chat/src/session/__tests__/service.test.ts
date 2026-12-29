@@ -561,6 +561,36 @@ describe('session service', () => {
     });
   });
 
+  it('aggregateForBudget rejects malformed roles on positive-count rows so user-message budgets cannot be bypassed', async () => {
+    for (const role of ['user ', 'USER', '   ', 'tool', '']) {
+      const ctx = createTestContext();
+      (ctx.data as Record<string, unknown>).ChatTurn = {
+        aggregate: vi.fn(async () => [
+          { role, count: 5, sum_tokensIn: 10, sum_tokensOut: 5, sum_costUsd: 0.01 },
+        ]),
+      };
+      await expect(aggregateForBudget(ctx, { sessionId: 's1' })).rejects.toMatchObject({
+        code: 'internal',
+        metadata: { code: 'chat.budget_invalid_aggregate' },
+      });
+    }
+
+    // Valid 'system' role and zero-count undefined/null roles remain accepted.
+    const ctxValid = createTestContext();
+    (ctxValid.data as Record<string, unknown>).ChatTurn = {
+      aggregate: vi.fn(async () => [
+        { role: 'system', count: 1, sum_tokensIn: 10, sum_tokensOut: 0, sum_costUsd: 0.01 },
+        { role: undefined, count: 0, sum_tokensIn: null, sum_tokensOut: null, sum_costUsd: null },
+      ]),
+    };
+    await expect(aggregateForBudget(ctxValid, { sessionId: 's1' })).resolves.toEqual({
+      turns: 1,
+      tokens: 10,
+      costUsd: 0.01,
+      userMessages: 0,
+    });
+  });
+
   it('declares composite tenant-scoped indexes on ChatTurn and ChatSession', () => {
     expect(chatTurnEntity.indexes).toContainEqual(['tenantId', 'recordedAt']);
     expect(chatTurnEntity.indexes).toContainEqual(['tenantId', 'userId', 'recordedAt']);

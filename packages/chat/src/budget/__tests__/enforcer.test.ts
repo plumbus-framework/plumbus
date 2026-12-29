@@ -477,4 +477,27 @@ describe('checkBudgetPreflight', () => {
       });
     }
   });
+
+  it('fails closed in checkBudgetPreflight when SQL aggregate returns malformed roles on positive-count rows', async () => {
+    for (const role of ['user ', 'USER', '   ', 'tool']) {
+      const ctx = createTestContext();
+      (ctx.data as Record<string, unknown>).ChatTurn = {
+        aggregate: vi.fn(async () => [
+          { role, count: 5, sum_tokensIn: 0, sum_tokensOut: 0, sum_costUsd: 0 },
+        ]),
+      };
+      await expect(
+        checkBudgetPreflight(ctx, {
+          chatName: 'help',
+          userId: 'u1',
+          tenantId: 't1',
+          sessionId: 's1',
+          budget: { perSession: { userMessages: 1 } },
+        }),
+      ).rejects.toMatchObject({
+        code: 'internal',
+        metadata: { code: 'chat.budget_invalid_aggregate' },
+      });
+    }
+  });
 });
