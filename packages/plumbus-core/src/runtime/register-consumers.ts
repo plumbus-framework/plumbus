@@ -303,8 +303,16 @@ export function registerCapabilityConsumers(opts: RegisterCapabilityConsumersOpt
             result: claimResult,
             claimedAt,
             record: claimedRecord,
-          } = await jobs.claimForExecution(payload.jobExecutionId, staleAfterMs);
+          } = await jobs.claimForExecution(payload.jobExecutionId, staleAfterMs, {
+            domain: cap.domain,
+            name: cap.name,
+          });
           const fence = { claimedAt };
+          if (claimResult === JobClaimResult.Mismatch) {
+            throw new DataValidationError('Job capability mismatch at dequeue', {
+              skipJobDeadLetter: true,
+            });
+          }
           if (claimResult === JobClaimResult.Claimed && signal?.aborted && claimedAt) {
             // Shutdown between claim and execution: nothing ran, so hand the job back for
             // the next delivery instead of leaving it "running" until it goes stale.
@@ -334,15 +342,12 @@ export function registerCapabilityConsumers(opts: RegisterCapabilityConsumersOpt
             payload.capability.domain !== cap.domain ||
             payload.capability.name !== cap.name
           ) {
-            await jobs.markFailed(
-              payload.jobExecutionId,
-              {
-                code: 'capability_mismatch',
-                message: 'Job capability mismatch at dequeue',
-              },
-              fence,
-            );
-            throw new DataValidationError('Job capability mismatch at dequeue');
+            if (claimedAt) {
+              await jobs.releaseClaim(payload.jobExecutionId, claimedAt);
+            }
+            throw new DataValidationError('Job capability mismatch at dequeue', {
+              skipJobDeadLetter: true,
+            });
           }
 
           const auth = record.authSnapshotJson;

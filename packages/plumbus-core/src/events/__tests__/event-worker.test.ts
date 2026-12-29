@@ -562,4 +562,21 @@ describe('EventWorker — abandonment at worker shutdown', () => {
     expect(completed).toBe(5);
     expect(peak).toBe(1);
   });
+
+  it('rejects non-integer, NaN, infinite, or < 1 consumerConcurrency values', () => {
+    const base = {
+      db: mockDb(),
+      queue: createInMemoryQueue(),
+      consumers: new ConsumerRegistry(),
+      idempotency: {
+        isProcessed: vi.fn().mockResolvedValue(false),
+        markProcessed: vi.fn().mockResolvedValue(undefined),
+      },
+    };
+    for (const invalid of [Number.NaN, 0, -1, 1.5, Number.POSITIVE_INFINITY]) {
+      expect(() => createEventWorker({ ...base, consumerConcurrency: invalid })).toThrow(
+        /consumerConcurrency/,
+      );
+    }
+  });
 });

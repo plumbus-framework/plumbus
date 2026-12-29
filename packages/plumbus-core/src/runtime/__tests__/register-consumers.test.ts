@@ -1254,5 +1254,39 @@ describe('registerCapabilityConsumers — abandonment at worker shutdown', () =>
       expect.objectContaining({ reason: 'permanent', attempts: 1 }),
     );
     expect(insertedDeadLetters.length).toBeGreaterThanOrEqual(5);
+
+    // 6. Envelope targeting ops.restrictedSync with UUID of a queued ops.otherJob row
+    //    must NEVER mark the unrelated row failed or dead-lettered.
+    sets.length = 0;
+    const otherJobUuid = '00000000-0000-4000-8000-0000000000d3';
+    currentRow = {
+      id: otherJobUuid,
+      capabilityDomain: 'ops',
+      capabilityName: 'otherJob',
+      status: JobExecutionStatus.Queued,
+      inputJson: { id: 'x' },
+      authSnapshotJson: { userId: 'u-admin', roles: ['admin'], scopes: [], provider: 'test' },
+      tenantId: null,
+    };
+    await worker.deliver({
+      id: 'env-stored-mismatch',
+      eventType: 'job.ops.restrictedSync',
+      version: '1',
+      occurredAt: new Date(),
+      actor: 'system',
+      correlationId: 'c-stored-mismatch',
+      payload: {
+        jobExecutionId: otherJobUuid,
+        input: { id: 'x' },
+        capability: { domain: 'ops', name: 'restrictedSync' },
+        source: 'http',
+      },
+    });
+    expect(sets.some((s) => s.status === JobExecutionStatus.Failed)).toBe(false);
+    expect(sets.some((s) => s.status === JobExecutionStatus.DeadLettered)).toBe(false);
+    expect(onEventDeadLetter).toHaveBeenCalledTimes(6);
+    expect(onEventDeadLetter).toHaveBeenLastCalledWith(
+      expect.objectContaining({ reason: 'permanent', attempts: 1 }),
+    );
   });
 });

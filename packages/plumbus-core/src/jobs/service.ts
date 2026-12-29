@@ -114,16 +114,22 @@ export function createJobService(db: PostgresJsDatabase) {
     async markRunningReturning(
       id: string,
       startedAt: Date = new Date(),
+      expectedCapability?: { domain: string; name: string },
     ): Promise<{ claimed: boolean; record?: JobExecutionRecord }> {
+      const predicates = [
+        eq(jobExecutionsTable.id, id),
+        eq(jobExecutionsTable.status, JobExecutionStatus.Queued),
+      ];
+      if (expectedCapability) {
+        predicates.push(
+          eq(jobExecutionsTable.capabilityDomain, expectedCapability.domain),
+          eq(jobExecutionsTable.capabilityName, expectedCapability.name),
+        );
+      }
       const query = db
         .update(jobExecutionsTable)
         .set({ status: JobExecutionStatus.Running, startedAt })
-        .where(
-          and(
-            eq(jobExecutionsTable.id, id),
-            eq(jobExecutionsTable.status, JobExecutionStatus.Queued),
-          ),
-        );
+        .where(and(...predicates));
       if (typeof (query as { returning?: unknown }).returning === 'function') {
         const rows = await query.returning();
         const row = Array.isArray(rows) ? rows[0] : undefined;
@@ -158,18 +164,24 @@ export function createJobService(db: PostgresJsDatabase) {
       id: string,
       staleAfterMs: number,
       startedAt: Date = new Date(),
+      expectedCapability?: { domain: string; name: string },
     ): Promise<boolean> {
       const cutoff = new Date(Date.now() - staleAfterMs);
+      const predicates = [
+        eq(jobExecutionsTable.id, id),
+        eq(jobExecutionsTable.status, JobExecutionStatus.Running),
+        lt(jobExecutionsTable.startedAt, cutoff),
+      ];
+      if (expectedCapability) {
+        predicates.push(
+          eq(jobExecutionsTable.capabilityDomain, expectedCapability.domain),
+          eq(jobExecutionsTable.capabilityName, expectedCapability.name),
+        );
+      }
       const result = await db
         .update(jobExecutionsTable)
         .set({ startedAt })
-        .where(
-          and(
-            eq(jobExecutionsTable.id, id),
-            eq(jobExecutionsTable.status, JobExecutionStatus.Running),
-            lt(jobExecutionsTable.startedAt, cutoff),
-          ),
-        );
+        .where(and(...predicates));
       return getRowsAffected(result) > 0;
     },
 
@@ -190,13 +202,19 @@ export function createJobService(db: PostgresJsDatabase) {
     async claimForExecution(
       id: string,
       staleAfterMs: number,
+      expectedCapability?: { domain: string; name: string },
     ): Promise<{ result: JobClaimResult; claimedAt?: Date; record?: JobExecutionRecord }> {
       const claimedAt = new Date();
-      const attempt = await this.markRunningReturning(id, claimedAt);
+      const attempt = await this.markRunningReturning(id, claimedAt, expectedCapability);
       if (attempt.claimed) {
         return { result: JobClaimResult.Claimed, claimedAt, record: attempt.record };
       }
-      const decision = await this.decideUnclaimedWithRecord(id, staleAfterMs, claimedAt);
+      const decision = await this.decideUnclaimedWithRecord(
+        id,
+        staleAfterMs,
+        claimedAt,
+        expectedCapability,
+      );
       return { result: decision.result, claimedAt, record: decision.record };
     },
 
@@ -213,10 +231,19 @@ export function createJobService(db: PostgresJsDatabase) {
       id: string,
       staleAfterMs: number,
       claimedAt: Date,
+      expectedCapability?: { domain: string; name: string },
     ): Promise<{ result: JobClaimResult; record?: JobExecutionRecord }> {
       const record = await this.getById(id);
       if (!record) {
         throw new Error(`Job execution "${id}" not found`);
+      }
+
+      if (
+        expectedCapability &&
+        (record.capabilityDomain !== expectedCapability.domain ||
+          record.capabilityName !== expectedCapability.name)
+      ) {
+        return { result: JobClaimResult.Mismatch, record };
       }
 
       if (
@@ -230,7 +257,12 @@ export function createJobService(db: PostgresJsDatabase) {
       if (record.status === JobExecutionStatus.Running) {
         const startedAt = record.startedAt?.getTime();
         if (startedAt !== undefined && Date.now() - startedAt > staleAfterMs) {
-          const reclaimed = await this.reclaimStaleRunning(id, staleAfterMs, claimedAt);
+          const reclaimed = await this.reclaimStaleRunning(
+            id,
+            staleAfterMs,
+            claimedAt,
+            expectedCapability,
+          );
           if (reclaimed) {
             return {
               result: JobClaimResult.Claimed,
@@ -362,6 +394,7 @@ export const JobClaimResult = {
   Claimed: 'claimed',
   Terminal: 'terminal',
   Retry: 'retry',
+  Mismatch: 'mismatch',
 } as const;
 
 export type JobClaimResult = (typeof JobClaimResult)[keyof typeof JobClaimResult];

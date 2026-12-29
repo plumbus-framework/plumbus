@@ -324,4 +324,46 @@ describe('createJobService claim fencing', () => {
     );
     expect(calls[0]?.where.params).not.toContain(JobExecutionStatus.Completed);
   });
+
+  it('claimForExecution fences claim and stale reclaim by expectedCapability and returns Mismatch without modifying unrelated jobs', async () => {
+    const jobId = '00000000-0000-4000-8000-000000000088';
+    const { db, calls } = recordingDb(0);
+    // Simulate a queued row belonging to a different capability (ops.otherJob)
+    (db as any).select = vi.fn().mockReturnValue({
+      from: vi.fn().mockReturnValue({
+        where: vi.fn().mockReturnValue({
+          limit: vi.fn().mockResolvedValue([
+            {
+              id: jobId,
+              capabilityDomain: 'ops',
+              capabilityName: 'otherJob',
+              status: JobExecutionStatus.Queued,
+              inputJson: {},
+              outputJson: null,
+              errorJson: null,
+              authSnapshotJson: null,
+              tenantId: null,
+              correlationId: 'c1',
+              source: 'http',
+              createdAt: new Date(),
+              startedAt: null,
+              completedAt: null,
+            },
+          ]),
+        }),
+      }),
+    });
+
+    const res = await createJobService(db).claimForExecution(jobId, 30_000, {
+      domain: 'ops',
+      name: 'restrictedSync',
+    });
+    expect(res.result).toBe(JobClaimResult.Mismatch);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.where.sql).toContain('"capability_domain" =');
+    expect(calls[0]?.where.sql).toContain('"capability_name" =');
+    expect(calls[0]?.where.params).toEqual(
+      expect.arrayContaining([jobId, JobExecutionStatus.Queued, 'ops', 'restrictedSync']),
+    );
+  });
 });

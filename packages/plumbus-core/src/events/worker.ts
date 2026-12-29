@@ -84,6 +84,12 @@ export function createEventWorker(config: WorkerConfig) {
 
   if (config.retry?.maxAttempts !== undefined && config.defaultMaxRetries !== undefined)
     throw new DataValidationError('Use retry.maxAttempts or defaultMaxRetries, not both');
+  if (
+    config.consumerConcurrency !== undefined &&
+    (!Number.isInteger(config.consumerConcurrency) || config.consumerConcurrency < 1)
+  ) {
+    throw new DataValidationError('EventWorker consumerConcurrency must be a positive integer');
+  }
   const defaults = resolveRetryPolicy(config.retry, {
     maxAttempts: defaultMaxRetries,
     backoff: 'exponential',
@@ -367,7 +373,7 @@ export function createEventWorker(config: WorkerConfig) {
     // simultaneously (each transactional handler holds one pool connection while
     // outer audit/emit writes borrow a second). Callers may opt into bounded
     // fan-out via `consumerConcurrency > 1`.
-    const consumerConcurrency = Math.max(1, Math.floor(config.consumerConcurrency ?? 1));
+    const consumerConcurrency = config.consumerConcurrency ?? 1;
     const rejections: unknown[] = [];
     if (consumerConcurrency === 1 || matched.length === 1) {
       for (const consumer of matched) {
