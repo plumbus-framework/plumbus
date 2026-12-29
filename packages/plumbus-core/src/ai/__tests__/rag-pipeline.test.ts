@@ -391,6 +391,97 @@ describe('In-Memory Vector Store', () => {
     expect(await zeroStore.search([1e200], { limit: 65, minScore: -Infinity })).toEqual([]);
   });
 
+  it('excludes unequal-length vectors with trailing Infinity, -Infinity, or NaN on both linear and min-heap paths', async () => {
+    // Case 1: query longer than stored embedding with non-finite trailing coordinate
+    const shortStore = createInMemoryVectorStore();
+    await shortStore.insert(
+      Array.from({ length: 70 }, (_, i) => ({
+        id: `short-${i}`,
+        documentId: `doc-short-${i}`,
+        content: `short ${i}`,
+        chunkIndex: i,
+        embedding: [1],
+      })),
+    );
+
+    for (const trailing of [Infinity, -Infinity, Number.NaN]) {
+      expect(await shortStore.search([1, trailing], { limit: 10, minScore: -Infinity })).toEqual(
+        [],
+      );
+      expect(await shortStore.search([1, trailing], { limit: 70, minScore: -Infinity })).toEqual(
+        [],
+      );
+    }
+
+    // Zero overlap with non-finite trailing coordinate in query
+    const shortZeroStore = createInMemoryVectorStore();
+    await shortZeroStore.insert([
+      { id: 'sz-0', documentId: 'doc-sz', content: 'sz', chunkIndex: 0, embedding: [0] },
+    ]);
+    expect(await shortZeroStore.search([0, Infinity], { limit: 5, minScore: -Infinity })).toEqual(
+      [],
+    );
+    expect(await shortZeroStore.search([0, Infinity], { limit: 70, minScore: -Infinity })).toEqual(
+      [],
+    );
+
+    // Case 2: stored embedding longer than query with non-finite trailing coordinate
+    const longStore = createInMemoryVectorStore();
+    const validChunks = Array.from({ length: 70 }, (_, i) => ({
+      id: `valid-${i}`,
+      documentId: `doc-valid-${i}`,
+      content: `valid ${i}`,
+      chunkIndex: i,
+      embedding: [1, 0],
+    }));
+    await longStore.insert([
+      {
+        id: 'trail-pos-inf',
+        documentId: 'doc-inf',
+        content: 'pos inf',
+        chunkIndex: 0,
+        embedding: [1, Infinity],
+      },
+      {
+        id: 'trail-neg-inf',
+        documentId: 'doc-ninf',
+        content: 'neg inf',
+        chunkIndex: 0,
+        embedding: [1, -Infinity],
+      },
+      {
+        id: 'trail-nan',
+        documentId: 'doc-nan',
+        content: 'nan',
+        chunkIndex: 0,
+        embedding: [1, Number.NaN],
+      },
+      ...validChunks,
+    ]);
+
+    const smallK = await longStore.search([1], { limit: 10, minScore: -Infinity });
+    expect(smallK).toHaveLength(10);
+    expect(smallK.every((r) => r.id.startsWith('valid-'))).toBe(true);
+
+    const heapK = await longStore.search([1], { limit: 75, minScore: -Infinity });
+    expect(heapK).toHaveLength(70);
+    expect(heapK.every((r) => r.id.startsWith('valid-'))).toBe(true);
+
+    // Zero overlap with non-finite trailing coordinate in stored embedding
+    const longZeroStore = createInMemoryVectorStore();
+    await longZeroStore.insert([
+      {
+        id: 'lz-0',
+        documentId: 'doc-lz',
+        content: 'lz',
+        chunkIndex: 0,
+        embedding: [0, Infinity],
+      },
+    ]);
+    expect(await longZeroStore.search([0], { limit: 5, minScore: -Infinity })).toEqual([]);
+    expect(await longZeroStore.search([0], { limit: 70, minScore: -Infinity })).toEqual([]);
+  });
+
   it('truncates positive fractional limits and returns [] for non-positive or NaN limits', async () => {
     const store = createInMemoryVectorStore();
     await store.insert([

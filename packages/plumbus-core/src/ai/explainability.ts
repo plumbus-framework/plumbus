@@ -54,6 +54,128 @@ export interface ExplainabilityConfig {
 const DEFAULT_MAX_EXPLAINABILITY_RECORDS = 1_000;
 const MAX_SNAPSHOT_DEPTH = 64;
 
+type CachedRead = { ok: true; value: unknown } | { ok: false; error: unknown };
+
+function isWrappableForReadOnce(value: unknown): value is object {
+  if (value === null || typeof value !== 'object') return false;
+  try {
+    if (
+      value instanceof Date ||
+      value instanceof RegExp ||
+      value instanceof Error ||
+      value instanceof URL ||
+      value instanceof Map ||
+      value instanceof Set ||
+      value instanceof WeakMap ||
+      value instanceof WeakSet ||
+      value instanceof Promise ||
+      value instanceof ArrayBuffer ||
+      ArrayBuffer.isView(value) ||
+      (typeof Buffer !== 'undefined' && Buffer.isBuffer(value))
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Wrap an input object graph in a lazy read-once caching view so security
+ * scanning, prompt serialization, and explainability snapshotting share a
+ * single invocation of each getter and observe identical values without
+ * altering JSON serialization, Zod validation, or error semantics.
+ */
+export function createReadOnceView<T>(root: T): T {
+  const proxies = new WeakMap<object, object>();
+  const createdProxies = new WeakSet<object>();
+
+  function wrap<V>(value: V): V {
+    if (!isWrappableForReadOnce(value)) return value;
+    if (createdProxies.has(value)) return value;
+    const existing = proxies.get(value);
+    if (existing !== undefined) return existing as V;
+
+    let isArr = false;
+    let useProxyReceiver = false;
+    try {
+      isArr = Array.isArray(value);
+      const proto = Object.getPrototypeOf(value);
+      useProxyReceiver = isArr || proto === Object.prototype || proto === null;
+    } catch {
+      return value;
+    }
+
+    const shadow: object = isArr ? [] : {};
+    const propCache = new Map<PropertyKey, CachedRead>();
+
+    const proxy = new Proxy(shadow, {
+      get(_target, prop, receiver) {
+        const cached = propCache.get(prop);
+        if (cached !== undefined) {
+          if (cached.ok) return wrap(cached.value);
+          throw cached.error;
+        }
+        try {
+          const val = Reflect.get(value, prop, useProxyReceiver ? receiver : value);
+          propCache.set(prop, { ok: true, value: val });
+          return wrap(val);
+        } catch (error) {
+          propCache.set(prop, { ok: false, error });
+          throw error;
+        }
+      },
+      has(_target, prop) {
+        return Reflect.has(value, prop);
+      },
+      ownKeys() {
+        return Reflect.ownKeys(value);
+      },
+      getOwnPropertyDescriptor(_target, prop) {
+        const desc = Reflect.getOwnPropertyDescriptor(value, prop);
+        if (!desc) return undefined;
+        if (isArr && prop === 'length') {
+          const cachedLen = propCache.get('length');
+          const len =
+            cachedLen?.ok && typeof cachedLen.value === 'number'
+              ? cachedLen.value
+              : (value as unknown[]).length;
+          return {
+            value: len,
+            writable: true,
+            enumerable: false,
+            configurable: false,
+          };
+        }
+        if ('value' in desc) {
+          return {
+            value: wrap(desc.value),
+            writable: true,
+            enumerable: desc.enumerable,
+            configurable: true,
+          };
+        }
+        return {
+          get: desc.get,
+          set: desc.set,
+          enumerable: desc.enumerable,
+          configurable: true,
+        };
+      },
+      getPrototypeOf() {
+        return Reflect.getPrototypeOf(value);
+      },
+    });
+
+    proxies.set(value, proxy);
+    createdProxies.add(proxy);
+    return proxy as V;
+  }
+
+  return wrap(root);
+}
+
 function setOwnProperty(target: Record<string, unknown>, key: string, value: unknown): void {
   if (key === '__proto__') {
     Object.defineProperty(target, key, {

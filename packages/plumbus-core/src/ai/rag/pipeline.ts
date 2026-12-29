@@ -383,8 +383,21 @@ export function createInMemoryVectorStore(): VectorStore {
             dot += (qVec[d] as number) * bi;
             magB += bi * bi;
           }
-          const denom = qNorm * Math.sqrt(magB);
-          score = denom === 0 ? 0 : dot / denom;
+          if (qLen > overlap) {
+            for (let d = overlap; d < qLen; d++) {
+              dot += (qVec[d] as number) * 0;
+            }
+          } else {
+            for (let d = overlap; d < cVec.length; d++) {
+              dot += (cVec[d] as number) * 0;
+            }
+          }
+          if (Number.isNaN(dot)) {
+            score = Number.NaN;
+          } else {
+            const denom = qNorm * Math.sqrt(magB);
+            score = denom === 0 ? 0 : dot / denom;
+          }
         }
 
         if (!(score >= minScore)) continue;
