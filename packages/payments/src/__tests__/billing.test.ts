@@ -1043,6 +1043,380 @@ describe('usage and purchases', () => {
     });
   });
 
+  describe('aiUsageBridge negative caching and singleflight coalescing', () => {
+    const makeRecord = (id: string, tenantId = 'tenant-a') =>
+      ({
+        id,
+        timestamp: new Date(),
+        model: 'm',
+        provider: 'p',
+        operation: 'generate',
+        usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+        cost: 0.001,
+        latencyMs: 5,
+        tenantId,
+        status: 'success',
+      }) as AICostRecord;
+
+    function sqlTextOf(query: unknown): string {
+      const chunks = (query as { queryChunks?: unknown[] } | null)?.queryChunks ?? [];
+      return chunks
+        .map((c) =>
+          typeof c === 'string'
+            ? c
+            : Array.isArray((c as { value?: unknown[] })?.value)
+              ? ((c as { value: unknown[] }).value as string[]).join('')
+              : '',
+        )
+        .join('');
+    }
+
+    it('negative-caches unsubscribed free-tier tenants until TTL expiry and respects cache-off', async () => {
+      const env = billingEnv();
+      const hook = env.payments.billing.aiUsageBridge({
+        meter: 'aiTokens',
+        value: 'tokens',
+        customerRevalidateMs: 0,
+      });
+      let lookups = 0;
+      const db = {
+        async execute() {
+          lookups++;
+          return [];
+        },
+      };
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(10_000_000);
+      try {
+        for (let i = 0; i < 5; i++) {
+          await hook(makeRecord(`free-${i}`), undefined, db);
+        }
+        expect(lookups).toBe(1);
+        expect(env.fake.usage).toHaveLength(0);
+
+        clock.mockReturnValue(10_000_000 + 29_999);
+        await hook(makeRecord('free-still-cached'), undefined, db);
+        expect(lookups).toBe(1);
+
+        clock.mockReturnValue(10_000_000 + 30_000);
+        await hook(makeRecord('free-expired'), undefined, db);
+        expect(lookups).toBe(2);
+
+        // Turning cache off (TTL=0) disables negative caching as well.
+        const off = env.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerCacheTtlMs: 0,
+        });
+        let offLookups = 0;
+        const offDb = {
+          async execute() {
+            offLookups++;
+            return [];
+          },
+        };
+        await off(makeRecord('off-1'), undefined, offDb);
+        await off(makeRecord('off-2'), undefined, offDb);
+        expect(offLookups).toBe(2);
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it('immediately invalidates a negative cache entry when a free-tier tenant upgrades in-process', async () => {
+      const env = billingEnv();
+      const hook = env.payments.billing.aiUsageBridge({
+        meter: 'aiTokens',
+        value: 'tokens',
+        customerRevalidateMs: 60_000,
+      });
+      let lookups = 0;
+      const db = {
+        async execute() {
+          lookups++;
+          const rows = await env.data.PaymentBillingCustomer.findMany({});
+          return rows.map((row: any) => ({
+            tenant_id: row.tenantId,
+            owner_id: row.ownerId,
+            livemode: row.livemode,
+            provider_customer_id: row.providerCustomerId,
+          }));
+        },
+      };
+
+      // Free-tier tenant hits DB once, then serves from negative cache.
+      await hook(makeRecord('free-1'), undefined, db);
+      await hook(makeRecord('free-2'), undefined, db);
+      expect(lookups).toBe(1);
+      expect(env.fake.usage).toHaveLength(0);
+
+      // Tenant upgrades in-process: ensureBillingCustomer writes through to bridge caches.
+      await subscribed(env, 'team', 1);
+      const [customer] = await env.data.PaymentBillingCustomer.findMany({});
+
+      // Immediately meters usage without waiting for TTL or revalidateMs, and with 0 extra DB lookups.
+      await hook(makeRecord('paid-1'), undefined, db);
+      expect(lookups).toBe(1);
+      expect(env.fake.usage).toHaveLength(1);
+      expect(env.fake.usage[0]).toMatchObject({
+        customerId: customer.providerCustomerId,
+        identifier: 'plumbus-ai:paid-1',
+      });
+    });
+
+    it('patches a negative cache entry when another process upgrades the tenant at the next change check', async () => {
+      const env = billingEnv();
+      const hook = env.payments.billing.aiUsageBridge({ meter: 'aiTokens', value: 'tokens' });
+      const table = new Map<string, string>();
+      const changed: Array<{
+        tenant_id: string;
+        owner_id: string;
+        livemode: boolean;
+        provider_customer_id: string;
+      }> = [];
+      let lookupQueries = 0;
+      let changeCheckQueries = 0;
+      const db = {
+        async execute(query: unknown) {
+          const text = sqlTextOf(query);
+          if (text.includes('updated_at >')) {
+            changeCheckQueries++;
+            return [...changed];
+          }
+          lookupQueries++;
+          const chunks = (query as { queryChunks?: unknown[] } | null)?.queryChunks ?? [];
+          const tenantId = chunks.find(
+            (c): c is string => typeof c === 'string' && c === 'tenant-a',
+          );
+          const cus = tenantId ? table.get(tenantId) : undefined;
+          return cus ? [{ provider_customer_id: cus }] : [];
+        },
+      };
+
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(20_000_000);
+      try {
+        await hook(makeRecord('free-1'), undefined, db);
+        expect(lookupQueries).toBe(1);
+        expect(changeCheckQueries).toBe(0);
+        expect(env.fake.usage).toHaveLength(0);
+
+        // Another process creates the billing customer row without notifying this process.
+        table.set('tenant-a', 'cus_cross_proc');
+        changed.push({
+          tenant_id: 'tenant-a',
+          owner_id: 'tenant-a',
+          livemode: false,
+          provider_customer_id: 'cus_cross_proc',
+        });
+
+        // Before revalidateMs, negative cache hit serves without hitting DB.
+        clock.mockReturnValue(20_000_000 + 4_999);
+        await hook(makeRecord('free-2'), undefined, db);
+        expect(lookupQueries).toBe(1);
+        expect(changeCheckQueries).toBe(0);
+        expect(env.fake.usage).toHaveLength(0);
+
+        // At revalidateMs, one change check patches the negative entry and meters immediately.
+        clock.mockReturnValue(20_000_000 + 5_000);
+        await hook(makeRecord('paid-1'), undefined, db);
+        expect(changeCheckQueries).toBe(1);
+        expect(lookupQueries).toBe(1);
+        expect(env.fake.usage).toHaveLength(1);
+        expect(env.fake.usage[0]).toMatchObject({
+          customerId: 'cus_cross_proc',
+          identifier: 'plumbus-ai:paid-1',
+        });
+
+        // Subsequent call uses the patched positive cache entry with no extra queries.
+        clock.mockReturnValue(20_000_000 + 5_001);
+        await hook(makeRecord('paid-2'), undefined, db);
+        expect(changeCheckQueries).toBe(1);
+        expect(lookupQueries).toBe(1);
+        expect(env.fake.usage).toHaveLength(2);
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it('never negative-caches transient DB errors during lookupCustomerId', async () => {
+      const env = billingEnv();
+      const hook = env.payments.billing.aiUsageBridge({
+        meter: 'aiTokens',
+        value: 'tokens',
+        customerRevalidateMs: 0,
+      });
+      let attempts = 0;
+      const db = {
+        async execute() {
+          attempts++;
+          if (attempts === 1) throw new Error('transient connection reset');
+          return [{ provider_customer_id: 'cus_recovered' }];
+        },
+      };
+
+      await expect(hook(makeRecord('err-1'), undefined, db)).rejects.toThrow(
+        'transient connection reset',
+      );
+      expect(attempts).toBe(1);
+      expect(env.fake.usage).toHaveLength(0);
+
+      // Next call retries DB cleanly and succeeds (error was not cached).
+      await hook(makeRecord('ok-1'), undefined, db);
+      expect(attempts).toBe(2);
+      expect(env.fake.usage).toHaveLength(1);
+      expect(env.fake.usage[0]).toMatchObject({
+        customerId: 'cus_recovered',
+        identifier: 'plumbus-ai:ok-1',
+      });
+
+      // Subsequent call hits positive cache.
+      await hook(makeRecord('ok-2'), undefined, db);
+      expect(attempts).toBe(2);
+      expect(env.fake.usage).toHaveLength(2);
+    });
+
+    it('coalesces 50 concurrent cold-miss lookups into a single DB query for free and paid tenants', async () => {
+      const env = billingEnv();
+      const hook = env.payments.billing.aiUsageBridge({
+        meter: 'aiTokens',
+        value: 'tokens',
+        customerRevalidateMs: 0,
+      });
+      let freeLookups = 0;
+      let paidLookups = 0;
+      const db = {
+        async execute(query: unknown) {
+          const chunks = (query as { queryChunks?: unknown[] } | null)?.queryChunks ?? [];
+          const isPaid = chunks.includes('tenant-paid');
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          if (isPaid) {
+            paidLookups++;
+            return [{ provider_customer_id: 'cus_paid_stampede' }];
+          }
+          freeLookups++;
+          return [];
+        },
+      };
+
+      // 50 concurrent cold calls for 1 free tenant -> exactly 1 DB query, 0 usage events.
+      await Promise.all(
+        Array.from({ length: 50 }, (_, i) =>
+          hook(makeRecord(`free-${i}`, 'tenant-free'), undefined, db),
+        ),
+      );
+      expect(freeLookups).toBe(1);
+      expect(env.fake.usage).toHaveLength(0);
+
+      // Follow-up call hits negative cache -> still 1 DB query.
+      await hook(makeRecord('free-after', 'tenant-free'), undefined, db);
+      expect(freeLookups).toBe(1);
+
+      // 50 concurrent cold calls for 1 paid tenant -> exactly 1 DB query, 50 usage events.
+      await Promise.all(
+        Array.from({ length: 50 }, (_, i) =>
+          hook(makeRecord(`paid-${i}`, 'tenant-paid'), undefined, db),
+        ),
+      );
+      expect(paidLookups).toBe(1);
+      expect(env.fake.usage).toHaveLength(50);
+      expect(env.fake.usage.every((u) => u.customerId === 'cus_paid_stampede')).toBe(true);
+
+      // Follow-up call hits positive cache -> still 1 DB query.
+      await hook(makeRecord('paid-after', 'tenant-paid'), undefined, db);
+      expect(paidLookups).toBe(1);
+      expect(env.fake.usage).toHaveLength(51);
+    });
+
+    it('does not let a stale in-flight miss lookup poison the cache after a concurrent in-process upgrade', async () => {
+      const env = billingEnv();
+      const hook = env.payments.billing.aiUsageBridge({
+        meter: 'aiTokens',
+        value: 'tokens',
+        customerRevalidateMs: 0,
+      });
+
+      let releaseFirstLookup!: () => void;
+      const firstLookupPaused = new Promise<void>((resolve) => {
+        releaseFirstLookup = resolve;
+      });
+      let lookups = 0;
+      const db = {
+        async execute() {
+          lookups++;
+          if (lookups === 1) {
+            await firstLookupPaused;
+            return [];
+          }
+          const rows = await env.data.PaymentBillingCustomer.findMany({});
+          return rows.map((row: any) => ({
+            tenant_id: row.tenantId,
+            owner_id: row.ownerId,
+            livemode: row.livemode,
+            provider_customer_id: row.providerCustomerId,
+          }));
+        },
+      };
+
+      // Start cold lookup before upgrade; pause while DB query is in flight.
+      const firstCall = hook(makeRecord('race-1'), undefined, db);
+      // Let firstCall enter db.execute.
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // Upgrade completes in-process while firstCall's DB snapshot is still in flight.
+      await subscribed(env, 'team', 1);
+      const [customer] = await env.data.PaymentBillingCustomer.findMany({});
+
+      // Stale in-flight lookup finishes with empty result; must not cache null.
+      releaseFirstLookup();
+      await firstCall;
+      expect(lookups).toBe(1);
+      expect(env.fake.usage).toHaveLength(0);
+
+      // Next call sees no poisoned negative entry, reads the new customer, and meters usage.
+      await hook(makeRecord('race-2'), undefined, db);
+      expect(lookups).toBe(2);
+      expect(env.fake.usage).toHaveLength(1);
+      expect(env.fake.usage[0]).toMatchObject({
+        customerId: customer.providerCustomerId,
+        identifier: 'plumbus-ai:race-2',
+      });
+    });
+
+    it('enforces customerCacheMaxEntries under a 5,000-tenant negative-cache flood', async () => {
+      const env = billingEnv();
+      const maxEntries = 100;
+      const hook = env.payments.billing.aiUsageBridge({
+        meter: 'aiTokens',
+        value: 'tokens',
+        customerCacheMaxEntries: maxEntries,
+        customerCacheTtlMs: 60_000,
+        customerRevalidateMs: 0,
+      });
+      let lookups = 0;
+      const db = {
+        async execute() {
+          lookups++;
+          return [];
+        },
+      };
+
+      for (let i = 0; i < 5_000; i++) {
+        await hook(makeRecord(`flood-${i}`, `tenant-free-${i}`), undefined, db);
+      }
+      expect(lookups).toBe(5_000);
+
+      // The 100 most recent tenants remain cached (0 extra DB queries).
+      for (let i = 4_900; i < 5_000; i++) {
+        await hook(makeRecord(`hot-${i}`, `tenant-free-${i}`), undefined, db);
+      }
+      expect(lookups).toBe(5_000);
+
+      // The earliest tenant was evicted by the bounded LRU cap -> triggers a fresh DB query.
+      await hook(makeRecord('evicted-0', 'tenant-free-0'), undefined, db);
+      expect(lookups).toBe(5_001);
+    });
+  });
+
   it('uses an indexed limit:1 point lookup in hasFeature instead of listing all entitlements', async () => {
     const env = billingEnv();
     await subscribed(env, 'team', 1);

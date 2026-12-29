@@ -128,8 +128,9 @@ export async function ensureBillingCustomer(
     metadata: ownerMetadata(runtime, owner, { plumbus_billing_customer_id: id }),
     idempotencyKey: `plumbus-billing-customer:${id}`,
   });
+  let row: PaymentBillingCustomerRow;
   try {
-    return await billingCustomers(ctx).create({
+    row = await billingCustomers(ctx).create({
       id,
       tenantId: owner.tenantId,
       ownerType: owner.ownerType,
@@ -141,9 +142,20 @@ export async function ensureBillingCustomer(
     });
   } catch (err) {
     const winner = await billingCustomers(ctx).findById(id);
-    if (winner) return winner;
-    throw err;
+    if (!winner) throw err;
+    row = winner;
   }
+  // Write through every AI usage bridge cache so a cached miss for this
+  // newly-upgraded owner starts metering immediately.
+  notifyUsageBridgeCaches(runtime, (cache) =>
+    cache.onCustomerReplaced({
+      owner,
+      livemode: row.livemode,
+      previousProviderCustomerId: null,
+      providerCustomerId: row.providerCustomerId,
+    }),
+  );
+  return row;
 }
 
 /**
@@ -548,11 +560,15 @@ function createAiUsageBridge(
     options.customerRevalidateMs,
     AI_USAGE_CUSTOMER_REVALIDATE_MS,
   );
-  const customerCache = new Map<string, { customerId: string; expiresAt: number }>();
+  const customerCache = new Map<string, { customerId: string | null; expiresAt: number }>();
+  const inFlightLookups = new Map<string, Promise<string | undefined>>();
+  // Bumped on every invalidation/write-through so an in-flight lookup that
+  // started before a customer creation/replacement cannot write stale data.
+  let cacheVersion = 0;
   const cacheKeyOf = (tenantId: string, ownerId: string, livemode: boolean) =>
     `${tenantId}\0${ownerType}\0${ownerId}\0${livemode ? '1' : '0'}`;
 
-  const getCachedCustomerId = (key: string, now: number): string | undefined => {
+  const getCachedCustomerId = (key: string, now: number): string | null | undefined => {
     const entry = customerCache.get(key);
     if (!entry) return undefined;
     if (entry.expiresAt <= now) {
@@ -565,7 +581,7 @@ function createAiUsageBridge(
     return entry.customerId;
   };
 
-  const setCachedCustomerId = (key: string, customerId: string, now: number): void => {
+  const setCachedCustomerId = (key: string, customerId: string | null, now: number): void => {
     if (cacheMax <= 0 || cacheTtlMs <= 0) return;
     customerCache.delete(key);
     if (customerCache.size >= cacheMax) {
@@ -575,19 +591,22 @@ function createAiUsageBridge(
     customerCache.set(key, { customerId, expiresAt: now + cacheTtlMs });
   };
 
-  // Write-through: a replacement in this process updates the cache at once,
-  // so metering never targets the provider customer that was replaced. When
-  // the provider rejected usage it had accepted, never meter onto that
-  // customer from the cache again (unknown customer: drop everything). The
-  // runtime holds this handle weakly; the bridge below keeps it alive.
+  // Write-through: a creation or replacement in this process updates the cache
+  // at once, so a newly upgraded owner is metered immediately and metering
+  // never targets a replaced provider customer. When the provider rejected
+  // usage it had accepted, never meter onto that customer from the cache again
+  // (unknown customer: drop everything). The runtime holds this handle weakly;
+  // the bridge below keeps it alive.
   const cacheHandle: UsageBridgeCacheHandle = {
     onCustomerReplaced(change) {
       if (change.owner.ownerType !== ownerType) return;
+      cacheVersion++;
       const key = cacheKeyOf(change.owner.tenantId, change.owner.ownerId, change.livemode);
       if (!customerCache.has(key)) return;
       setCachedCustomerId(key, change.providerCustomerId, Date.now());
     },
     onUsageRejected(customerId) {
+      cacheVersion++;
       if (customerId === null) {
         customerCache.clear();
         return;
@@ -616,10 +635,40 @@ function createAiUsageBridge(
     return rows[0]?.provider_customer_id;
   };
 
-  // Cross-process staleness check: another process may replace a provider
-  // customer (the provider lost it). At most once per `revalidateMs`, read the
-  // billing customers changed since the previous check (one query for the
-  // whole cache, not one per call) and patch the entries that now differ.
+  // Coalesce concurrent cold lookups for the same key into a single DB query.
+  // Genuine misses are negative-cached (`null`); transient DB errors are never
+  // cached and always clear the in-flight entry in `finally`.
+  const coalescedLookupCustomerId = (
+    db: AiUsageBridgeDb,
+    cacheKey: string,
+    tenantId: string,
+    ownerId: string,
+    livemode: boolean,
+  ): Promise<string | undefined> => {
+    const existing = inFlightLookups.get(cacheKey);
+    if (existing) return existing;
+    const lookupVersion = cacheVersion;
+    const promise = lookupCustomerId(db, tenantId, ownerId, livemode)
+      .then((found) => {
+        if (cacheVersion === lookupVersion) {
+          setCachedCustomerId(cacheKey, found || null, Date.now());
+        }
+        return found;
+      })
+      .finally(() => {
+        if (inFlightLookups.get(cacheKey) === promise) {
+          inFlightLookups.delete(cacheKey);
+        }
+      });
+    inFlightLookups.set(cacheKey, promise);
+    return promise;
+  };
+
+  // Cross-process staleness check: another process may create or replace a
+  // provider customer. At most once per `revalidateMs`, read the billing
+  // customers changed since the previous check (one query for the whole cache,
+  // not one per call) and patch the entries that now differ (including cached
+  // negative entries for newly-upgraded owners).
   let checkedAt: number | null = null;
   let checking: Promise<void> | null = null;
   const runChangeCheck = async (db: AiUsageBridgeDb, now: number): Promise<void> => {
@@ -642,6 +691,7 @@ function createAiUsageBridge(
           limit ${CHANGE_CHECK_LIMIT + 1}`),
       );
       if (rows.length > CHANGE_CHECK_LIMIT) {
+        cacheVersion++;
         customerCache.clear();
         return;
       }
@@ -649,11 +699,16 @@ function createAiUsageBridge(
         const key = cacheKeyOf(row.tenant_id, row.owner_id, row.livemode === true);
         const entry = customerCache.get(key);
         if (entry && entry.customerId !== row.provider_customer_id) {
-          customerCache.set(key, { ...entry, customerId: row.provider_customer_id });
+          cacheVersion++;
+          customerCache.set(key, {
+            customerId: row.provider_customer_id,
+            expiresAt: entry.customerId === null ? now + cacheTtlMs : entry.expiresAt,
+          });
         }
       }
     } catch (err) {
       // Cannot tell what changed: fall back to fresh lookups.
+      cacheVersion++;
       customerCache.clear();
       const msg = err instanceof Error ? err.message : String(err);
       console.warn(`[plumbus:payments] billing customer change check failed: ${msg}`);
@@ -732,11 +787,12 @@ function createAiUsageBridge(
     const cacheKey = cacheKeyOf(tenantId, ownerId, livemode);
     await revalidate(db, Date.now());
     const now = Date.now();
-    let customerId = getCachedCustomerId(cacheKey, now);
-    if (!customerId) {
-      customerId = await lookupCustomerId(db, tenantId, ownerId, livemode);
+    const cached = getCachedCustomerId(cacheKey, now);
+    if (cached === null) return;
+    let customerId = cached;
+    if (customerId === undefined) {
+      customerId = await coalescedLookupCustomerId(db, cacheKey, tenantId, ownerId, livemode);
       if (!customerId) return;
-      setCachedCustomerId(cacheKey, customerId, now);
     }
     const send = (customer: string) =>
       recordUsage({
@@ -756,6 +812,7 @@ function createAiUsageBridge(
     }
     // The provider no longer has the cached customer: another process may
     // have replaced it. Drop the entry, read the row again, and retry once.
+    cacheVersion++;
     customerCache.delete(cacheKey);
     const fresh = await lookupCustomerId(db, tenantId, ownerId, livemode).catch(() => undefined);
     const retried = Boolean(fresh && fresh !== customerId);
@@ -786,6 +843,7 @@ function createAiUsageBridge(
     const { value, tenantId, ownerId, recordUsage } = resolved;
     const livemode = await provider.resolveLivemode();
     const cacheKey = cacheKeyOf(tenantId, ownerId, livemode);
+    cacheVersion++;
     customerCache.delete(cacheKey);
     const current = await lookupCustomerId(db, tenantId, ownerId, livemode);
     if (!current) return skipped;
