@@ -1,6 +1,6 @@
+import { PgDialect } from 'drizzle-orm/pg-core';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { PgDialect } from 'drizzle-orm/pg-core';
 import { defineFlow } from '../../define/defineFlow.js';
 import { FlowStepAbandonedError, LeaseLostError } from '../../errors/index.js';
 import { FlowStepType } from '../../types/enums.js';
@@ -1398,7 +1398,7 @@ describe('FlowEngine — worker shutdown (abandonActiveSteps)', () => {
 });
 
 describe('FlowEngine — step drain caching, JSONB append, and step indexing', () => {
-  it('drains multi-step flow without redundant per-step SELECT * or empty UPDATE {}', async () => {
+  it('drains multi-step flow without redundant per-step SELECT * while preserving pre-step ownership fencing', async () => {
     const registry = new FlowRegistry();
     registry.register(makeTestFlow());
     const db = mockDb();
@@ -1426,18 +1426,156 @@ describe('FlowEngine — step drain caching, JSONB append, and step indexing', (
     res = await engine.runNext(exec.id, makeCtx(), token);
     expect(res.status).toBe(FlowStatus.Completed);
 
-    // Zero per-step SELECT * and zero empty no-op updates (only 3 real step commits).
+    // Zero per-step SELECT * reads; each step runs a pre-step ownership fence UPDATE
+    // followed by the step commit UPDATE (3 * 2 = 6 updates).
     expect(db.select).not.toHaveBeenCalled();
-    expect(db._updates).toHaveLength(3);
-    for (const upd of db._updates) {
-      const nonTimestampKeys = Object.keys(upd).filter((k) => k !== 'updatedAt');
-      expect(nonTimestampKeys.length).toBeGreaterThan(0);
-    }
+    expect(db._updates).toHaveLength(6);
 
     const finalRow = db._rows.get(exec.id);
     expect(finalRow.state).toEqual({ a: 1, b: 2, c: 3 });
     expect(finalRow.stepHistory).toHaveLength(3);
     expect(finalRow.stepHistory.map((h: any) => h.step)).toEqual(['validate', 'process', 'notify']);
+  });
+
+  it('stops before running step code when another process cancels or expires the lease after claim', async () => {
+    const registry = new FlowRegistry();
+    registry.register(makeTestFlow());
+
+    // Case 1: Cross-engine cancellation immediately after claim (within < 5s)
+    const dbCancel = mockDb();
+    const ranCancel: string[] = [];
+    const engineCancel = createFlowEngine({
+      db: dbCancel,
+      registry,
+      stepDeps: {
+        executeCapability: vi.fn(async (name: string) => {
+          ranCancel.push(name);
+          return { success: true, data: {} };
+        }),
+        evaluateCondition: vi.fn(() => true),
+      },
+    });
+    const exec1 = await engineCancel.start('order-processing', { orderId: 'x-cancel' }, makeAuth());
+    const [claimed1] = await engineCancel.claimNext(1);
+    const tok1 = claimed1?.leaseToken ?? undefined;
+    // Simulate external process cancelling the row directly in DB (without calling engineCancel.cancel)
+    dbCancel._rows.get(exec1.id).status = FlowStatus.Cancelled;
+    const origUpdateCancel = dbCancel.update;
+    dbCancel.update = vi.fn().mockReturnValueOnce({
+      set: vi.fn().mockReturnValue({
+        where: vi.fn().mockResolvedValue({ rowCount: 0 }),
+      }),
+    });
+    const cancelResult = await engineCancel.runNext(exec1.id, makeCtx(), tok1);
+    expect(cancelResult.status).toBe(FlowStatus.Cancelled);
+    expect(ranCancel).toEqual([]);
+    dbCancel.update = origUpdateCancel;
+
+    // Case 2: Lease expired / stolen by peer worker while queued in memory
+    const dbLease = mockDb();
+    const ranLease: string[] = [];
+    const engineLease = createFlowEngine({
+      db: dbLease,
+      registry,
+      stepDeps: {
+        executeCapability: vi.fn(async (name: string) => {
+          ranLease.push(name);
+          return { success: true, data: {} };
+        }),
+        evaluateCondition: vi.fn(() => true),
+      },
+    });
+    const exec2 = await engineLease.start('order-processing', { orderId: 'x-lease' }, makeAuth());
+    const [claimed2] = await engineLease.claimNext(1);
+    const tok2 = claimed2?.leaseToken ?? undefined;
+    // Row is still 'running', but pre-step fence sees 0 rows because lease expired / owner changed
+    dbLease.update = vi.fn().mockReturnValueOnce({
+      set: vi.fn().mockReturnValue({
+        where: vi.fn().mockResolvedValue({ rowCount: 0 }),
+      }),
+    });
+    await expect(engineLease.runNext(exec2.id, makeCtx(), tok2)).rejects.toThrow(LeaseLostError);
+    expect(ranLease).toEqual([]);
+  });
+
+  it('normalizes Date values to ISO strings across cached steps and saves in-place ctx.state mutations on PgDatabase', async () => {
+    const { is, SQL } = await import('drizzle-orm');
+    const dialect = new PgDialect();
+    const registry = new FlowRegistry();
+    registry.register(makeTestFlow());
+    const db = mockDb();
+    db.dialect = dialect;
+    db.session = {};
+
+    const stepStateSnapshots: unknown[] = [];
+    const recordedStateWrites: unknown[] = [];
+    const origUpdate = db.update;
+    db.update = vi.fn().mockImplementation((...args: unknown[]) => {
+      const chain = origUpdate(...args);
+      return {
+        set: (values: Record<string, unknown>) => {
+          if ('state' in values) {
+            recordedStateWrites.push(is(values.state, SQL) ? 'SQL_JSONB_PATCH' : values.state);
+          }
+          return chain.set(values);
+        },
+      };
+    });
+
+    const fixedDate = new Date('2026-01-15T12:34:56.789Z');
+    const engine = createFlowEngine({
+      db,
+      registry,
+      stepDeps: {
+        executeCapability: vi.fn(async (name: string, stepCtx: any) => {
+          if (name === 'validate') {
+            return { success: true, data: { createdAt: fixedDate, items: ['a'] } };
+          }
+          if (name === 'process') {
+            stepStateSnapshots.push({
+              createdAtType: typeof stepCtx.state?.createdAt,
+              createdAt: stepCtx.state?.createdAt,
+            });
+            // Mutate ctx.state in place (both top-level and nested array) without returning data
+            stepCtx.state.inPlaceFlag = 'saved';
+            stepCtx.state.items.push('b');
+            return { success: true };
+          }
+          stepStateSnapshots.push({
+            inPlaceFlag: stepCtx.state?.inPlaceFlag,
+            items: [...(stepCtx.state?.items ?? [])],
+          });
+          return { success: true, data: { final: true } };
+        }),
+        evaluateCondition: vi.fn(() => true),
+      },
+    });
+
+    const exec = await engine.start('order-processing', { orderId: 'jsonb-parity' }, makeAuth());
+    const [claimed] = await engine.claimNext(1);
+    const token = claimed?.leaseToken ?? undefined;
+
+    await engine.runNext(exec.id, makeCtx(), token);
+    await engine.runNext(exec.id, makeCtx(), token);
+    await engine.runNext(exec.id, makeCtx(), token);
+
+    // Step 2 saw Date normalized to ISO string (matching Postgres JSONB round-trip)
+    expect(stepStateSnapshots[0]).toEqual({
+      createdAtType: 'string',
+      createdAt: '2026-01-15T12:34:56.789Z',
+    });
+    // Step 3 saw in-place mutations from step 2
+    expect(stepStateSnapshots[1]).toEqual({
+      inPlaceFlag: 'saved',
+      items: ['a', 'b'],
+    });
+    // Step 2 fell back to full state write (saving in-place mutations); step 3 used O(delta) JSONB patch
+    expect(recordedStateWrites[1]).toEqual({
+      createdAt: '2026-01-15T12:34:56.789Z',
+      items: ['a', 'b'],
+      inPlaceFlag: 'saved',
+    });
+    expect(recordedStateWrites[2]).toBe('SQL_JSONB_PATCH');
   });
 
   it('uses O(1) SQL JSONB concat for stepHistory and O(delta) merge for state on Drizzle PgDatabase', async () => {
@@ -1678,10 +1816,17 @@ describe('FlowEngine — step drain caching, JSONB append, and step indexing', (
     const token = claimed?.leaseToken ?? undefined;
 
     const origUpdate = db.update;
-    db.update = vi.fn().mockReturnValueOnce({
-      set: vi.fn().mockReturnValue({
-        where: vi.fn().mockRejectedValue(new Error('ECONNRESET')),
-      }),
+    let updateCalls = 0;
+    db.update = vi.fn().mockImplementation((...args: unknown[]) => {
+      updateCalls += 1;
+      if (updateCalls === 2) {
+        return {
+          set: vi.fn().mockReturnValue({
+            where: vi.fn().mockRejectedValue(new Error('ECONNRESET')),
+          }),
+        };
+      }
+      return origUpdate(...args);
     });
 
     await expect(engine.runNext(exec.id, makeCtx(), token)).rejects.toThrow('ECONNRESET');

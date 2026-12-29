@@ -1,6 +1,6 @@
-import { createJobDispatchService, publishPendingJobs } from '../jobs/index.js';
+import type { EventDeadLetterInfo, EventDeliveryOptions } from '../events/index.js';
 import { sweepFailedFlows } from '../flows/index.js';
-import type { EventDeliveryOptions, EventDeadLetterInfo } from '../events/index.js';
+import { createJobDispatchService, publishPendingJobs } from '../jobs/index.js';
 // ── Worker Process Bootstrap ──
 // Separate process that starts background workers:
 // outbox dispatcher, event delivery worker, flow step executor,
@@ -8,14 +8,15 @@ import type { EventDeliveryOptions, EventDeadLetterInfo } from '../events/index.
 
 import { sql } from 'drizzle-orm';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
-import { resolveEncryptionKey } from '../data/field-encryption.js';
 import { createAuditService } from '../audit/service.js';
+import { resolveEncryptionKey } from '../data/field-encryption.js';
+import type { EntityRegistry } from '../data/registry.js';
 import type { ConsumerRegistry } from '../events/consumer-registry.js';
 import type { DispatcherConfig } from '../events/dispatcher.js';
 import { createOutboxDispatcher } from '../events/dispatcher.js';
 import { createEventEmitter } from '../events/emitter.js';
 import { createIdempotencyService } from '../events/idempotency.js';
-import type { EventQueue } from '../events/queue.js';
+import type { EventQueue, RedisClient } from '../events/queue.js';
 import type { EventRegistry } from '../events/registry.js';
 import type { WorkerConfig } from '../events/worker.js';
 import { createEventWorker } from '../events/worker.js';
@@ -24,28 +25,26 @@ import {
   fireCapabilityErrorHook,
 } from '../execution/capability-error-hook.js';
 import { buildCapabilityRuntimeDeps } from '../execution/capability-invocation.js';
+import type { CapabilityRegistry } from '../execution/capability-registry.js';
 import { wireContextDependencies } from '../execution/context-deps.js';
 import { createExecutionContext } from '../execution/context-factory.js';
 import type { FlowEngineConfig } from '../flows/engine.js';
 import { createFlowEngine, generateWorkerId } from '../flows/engine.js';
+import { createFlowDelayedPromoter, scheduleDelayedFlowWake } from '../flows/flow-delayed.js';
 import { createFlowService } from '../flows/flow-service.js';
-import { FlowStatus } from '../flows/state-machine.js';
 import type { FlowRegistry } from '../flows/registry.js';
 import type { SchedulerConfig } from '../flows/scheduler.js';
 import { createFlowScheduler } from '../flows/scheduler.js';
-import type { StepExecutorDeps } from '../flows/step-executor.js';
-import { createFlowDelayedPromoter, scheduleDelayedFlowWake } from '../flows/flow-delayed.js';
+import { FlowStatus } from '../flows/state-machine.js';
 import { createFlowStepConsumer } from '../flows/step-consumer.js';
+import type { StepExecutorDeps } from '../flows/step-executor.js';
 import { createFlowTriggerHandler } from '../flows/triggers.js';
-import type { RedisClient } from '../events/queue.js';
-import type { CapabilityRegistry } from '../execution/capability-registry.js';
-import type { EntityRegistry } from '../data/registry.js';
+import type { PlumbusMetrics } from '../observability/metrics.js';
 import { registerCapabilityConsumers } from '../runtime/register-consumers.js';
 import type { AuditService } from '../types/audit.js';
 import type { PlumbusConfig } from '../types/config.js';
 import type { AIService, DataService, LoggerService } from '../types/context.js';
 import type { PlumbusErrorLike } from '../types/errors.js';
-import type { PlumbusMetrics } from '../observability/metrics.js';
 import type { AuthContext } from '../types/security.js';
 
 // ── Error description helper ──
@@ -442,21 +441,29 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
     logger,
   };
   const scheduler = enableScheduler ? createFlowScheduler(schedulerConfig) : null;
+  const flowClaimBatchSize = poolConfig.flowClaimBatchSize ?? 50;
   let flowRunnerTimer: ReturnType<typeof setInterval> | null = null;
   let flowClaimInProgress = false;
+  let activeFlowExecutions = 0;
   const inFlightFlowCycles = new Set<Promise<void>>();
   let stopping = false;
 
   async function runFlowCycle(): Promise<void> {
-    if (!enableFlowRunner || stopping || flowClaimInProgress) return;
+    const availableSlots = flowConcurrency - activeFlowExecutions;
+    if (!enableFlowRunner || stopping || flowClaimInProgress || availableSlots <= 0) return;
     flowClaimInProgress = true;
     const cycle = (async () => {
+      let pendingInCycle = 0;
       try {
         let claimed: Awaited<ReturnType<typeof flowEngine.claimNext>>;
         try {
           await sweepFailedFlows(db);
           if (stopping) return;
-          claimed = await flowEngine.claimNext();
+          const claimLimit = Math.min(flowClaimBatchSize, flowConcurrency - activeFlowExecutions);
+          if (claimLimit <= 0) return;
+          claimed = await flowEngine.claimNext(claimLimit);
+          pendingInCycle = claimed.length;
+          activeFlowExecutions += pendingInCycle;
         } finally {
           flowClaimInProgress = false;
         }
@@ -550,19 +557,30 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
         }
 
         // Execute claimed flows with bounded concurrency so DB/AI/HTTP I/O overlaps
-        // across independent executions instead of serializing the entire claimed batch.
-        const workerCount = Math.min(flowConcurrency, claimed.length);
+        // across independent executions while honoring the per-worker flowConcurrency cap
+        // across overlapping poll cycles.
+        const workerCount = Math.min(availableSlots, claimed.length);
         let nextIndex = 0;
         const workers = Array.from({ length: workerCount }, async () => {
           while (nextIndex < claimed.length) {
             const row = claimed[nextIndex++];
             if (!row) break;
-            await drainClaimedRow(row);
+            try {
+              await drainClaimedRow(row);
+            } finally {
+              pendingInCycle -= 1;
+              activeFlowExecutions = Math.max(0, activeFlowExecutions - 1);
+            }
           }
         });
         await Promise.all(workers);
       } catch (err) {
         logger.error('Flow claim cycle failed', describeError(err));
+      } finally {
+        if (pendingInCycle > 0) {
+          activeFlowExecutions = Math.max(0, activeFlowExecutions - pendingInCycle);
+          pendingInCycle = 0;
+        }
       }
     })();
     inFlightFlowCycles.add(cycle);

@@ -47,12 +47,6 @@ import { buildHistoryEntry, executeStep, type StepExecutorDeps } from './step-ex
 const DEFAULT_LEASE_DURATION_MS = 300_000;
 /** Default claim batch size */
 const DEFAULT_CLAIM_BATCH_SIZE = 50;
-/**
- * Window during which a freshly claimed or just-committed in-memory row snapshot can
- * proceed to the next step without a pre-step DB ownership round-trip. Commit-time
- * `guardedUpdate` always enforces lease + status atomically regardless of this window.
- */
-const FRESH_CLAIM_WINDOW_MS = 5_000;
 
 /**
  * Read the affected-row count from a Drizzle UPDATE/INSERT/DELETE result in a
@@ -210,7 +204,6 @@ interface FlowExecutionUpdate {
 interface CachedClaimedRow {
   token: string;
   row: FlowExecutionRow;
-  cachedAt: number;
   scheduledFor?: Date;
   hasScheduledFor?: boolean;
 }
@@ -485,13 +478,12 @@ export function createFlowEngine(config: FlowEngineConfig) {
       );
       return [];
     }
-    const nowMs = Date.now();
     for (const row of rows) {
       if (row.leaseToken) {
         claims.set(row.id, row.leaseToken);
         const cacheable = toCacheableFlowExecutionRow(row);
         if (cacheable) {
-          claimedRows.set(row.id, { token: row.leaseToken, row: cacheable, cachedAt: nowMs });
+          claimedRows.set(row.id, { token: row.leaseToken, row: cacheable });
         }
       }
       if (audit) {
@@ -551,7 +543,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
       claims.set(row.id, row.leaseToken);
       const cacheable = toCacheableFlowExecutionRow(row);
       if (cacheable) {
-        claimedRows.set(row.id, { token: row.leaseToken, row: cacheable, cachedAt: Date.now() });
+        claimedRows.set(row.id, { token: row.leaseToken, row: cacheable });
       }
     }
     if (row && audit) {
@@ -699,7 +691,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
     let row: FlowExecutionRow | undefined;
     let cachedScheduledFor: Date | undefined;
     let hasCachedScheduledFor = false;
-    let skipPreStepOwnershipCheck = false;
+    let usedCachedRow = false;
 
     if (cached && cached.token === token) {
       // Consume on read; re-populated only after a successful commit that stays Running.
@@ -707,37 +699,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
       row = cached.row;
       cachedScheduledFor = cached.scheduledFor;
       hasCachedScheduledFor = cached.hasScheduledFor === true;
-      if (Date.now() - cached.cachedAt <= FRESH_CLAIM_WINDOW_MS) {
-        skipPreStepOwnershipCheck = true;
-      } else {
-        // Claim waited longer than FRESH_CLAIM_WINDOW_MS in memory: verify status/lease
-        // with a lightweight scalar SELECT (no JSONB columns) before running step code.
-        const checkRows = await db
-          .select({
-            status: flowExecutionsTable.status,
-            leaseToken: flowExecutionsTable.leaseToken,
-          })
-          .from(flowExecutionsTable)
-          .where(eq(flowExecutionsTable.id, executionId))
-          .limit(1);
-        const current = checkRows[0];
-        if (!current) {
-          releaseClaim(executionId, token);
-          throw new Error(`Flow execution "${executionId}" not found`);
-        }
-        if (isTerminal(current.status as FlowStatus)) {
-          releaseClaim(executionId, token);
-          return { id: row.id, flowName: row.flowName, status: current.status };
-        }
-        if (current.status !== FlowStatus.Running || current.leaseToken !== token) {
-          releaseClaim(executionId, token);
-          throw new LeaseLostError('Flow ownership lost before step execution', {
-            executionId,
-            workerId,
-          });
-        }
-        skipPreStepOwnershipCheck = true;
-      }
+      usedCachedRow = true;
     } else {
       const rows = await db
         .select()
@@ -758,7 +720,31 @@ export function createFlowEngine(config: FlowEngineConfig) {
       return { id: row.id, flowName: row.flowName, status: row.status };
     }
 
-    if (!skipPreStepOwnershipCheck) {
+    if (usedCachedRow) {
+      // Always verify status='running', lease owner, lease token, and lease_expires_at > now()
+      // before running step code so cross-engine cancellation or lease expiry never runs side
+      // effects, while still avoiding the full SELECT * JSONB read on the hot path.
+      const fenced = await tryGuardedUpdate(executionId, {});
+      if (!fenced) {
+        const currentRows = await db
+          .select({ status: flowExecutionsTable.status })
+          .from(flowExecutionsTable)
+          .where(eq(flowExecutionsTable.id, executionId))
+          .limit(1);
+        const current = currentRows[0];
+        releaseClaim(executionId, token);
+        if (!current) {
+          throw new Error(`Flow execution "${executionId}" not found`);
+        }
+        if (isTerminal(current.status as FlowStatus)) {
+          return { id: row.id, flowName: row.flowName, status: current.status };
+        }
+        throw new LeaseLostError('Flow ownership lost before step execution', {
+          executionId,
+          workerId,
+        });
+      }
+    } else {
       await guardedUpdate(executionId, {});
     }
 
@@ -911,6 +897,12 @@ export function createFlowEngine(config: FlowEngineConfig) {
         ? await tickTime(row.scheduleTickId)
         : undefined;
 
+    const stateTracker =
+      useSqlJsonb && row.state !== null && typeof row.state === 'object'
+        ? createMutationTrackingState(row.state)
+        : null;
+    const stepState = stateTracker ? stateTracker.value : row.state;
+
     const flowCtx: ExecutionContext = {
       ...ctx,
       __runtime: {
@@ -925,7 +917,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
       data: flowData,
       events: flowEvents,
       ai: flowAi,
-      state: row.state,
+      state: stepState,
       step: currentStepName,
       flowId: executionId,
       workerId,
@@ -1062,7 +1054,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
     try {
       // Heartbeat remains active through parallel branches and commits.
       const startedAt = new Date();
-      const result = await executeStep(step, flowCtx, row.input, row.state, stepDeps);
+      const result = await executeStep(step, flowCtx, row.input, stepState, stepDeps);
       const completedAt = new Date();
 
       // The worker shut down while the step ran: commit nothing, write no audit rows, and
@@ -1083,9 +1075,23 @@ export function createFlowEngine(config: FlowEngineConfig) {
       const history = Array.isArray(row.stepHistory) ? (row.stepHistory as StepHistoryEntry[]) : [];
       const newHistoryEntries: StepHistoryEntry[] = [historyEntry];
       history.push(historyEntry);
+      const stateMutated = stateTracker?.wasMutated() ?? false;
       const nextState = mergeExecutionState(row.state, result.data);
       const stepHistoryUpdate = buildStepHistoryUpdate(history, newHistoryEntries, useSqlJsonb);
-      const stateUpdate = buildStateUpdate(row.state, result.data, nextState, useSqlJsonb);
+      const { update: stateUpdate, fullRewrite: stateFullRewrite } = buildStateUpdate(
+        row.state,
+        result.data,
+        nextState,
+        useSqlJsonb,
+        stateMutated,
+      );
+      const nextCachedState = useSqlJsonb
+        ? stateFullRewrite
+          ? normalizeJsonbValue(nextState)
+          : result.data === undefined
+            ? row.state
+            : mergeExecutionState(row.state, normalizeJsonbValue(result.data))
+        : nextState;
 
       const cacheNextRunningRow = (
         nextCurrentStep: string,
@@ -1095,7 +1101,6 @@ export function createFlowEngine(config: FlowEngineConfig) {
         if (token !== undefined) {
           claimedRows.set(executionId, {
             token,
-            cachedAt: Date.now(),
             scheduledFor,
             hasScheduledFor: true,
             row: {
@@ -1216,7 +1221,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
               branchStep,
               flowCtx,
               row.input,
-              row.state,
+              stepState,
               stepDeps,
             );
             const branchEnd = new Date();
@@ -1249,12 +1254,24 @@ export function createFlowEngine(config: FlowEngineConfig) {
           newHistoryEntries,
           useSqlJsonb,
         );
-        const parallelStateUpdate = buildCombinedStateUpdate(
-          row.state,
-          statePatches,
-          parallelState,
-          useSqlJsonb,
-        );
+        const parallelStateMutated = stateTracker?.wasMutated() ?? false;
+        const { update: parallelStateUpdate, fullRewrite: parallelFullRewrite } =
+          buildCombinedStateUpdate(
+            row.state,
+            statePatches,
+            parallelState,
+            useSqlJsonb,
+            parallelStateMutated,
+          );
+        const nextParallelCachedState = useSqlJsonb
+          ? parallelFullRewrite
+            ? normalizeJsonbValue(parallelState)
+            : statePatches.reduce(
+                (acc, patch) =>
+                  patch === undefined ? acc : mergeExecutionState(acc, normalizeJsonbValue(patch)),
+                row.state,
+              )
+          : parallelState;
 
         const anyFailed = branchResults.some(
           (r) =>
@@ -1287,7 +1304,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
           currentStep: nextStep,
           retryCount: 0,
         });
-        cacheNextRunningRow(nextStep, parallelState, history);
+        cacheNextRunningRow(nextStep, nextParallelCachedState, history);
         return { id: executionId, flowName: row.flowName, status: FlowStatus.Running };
       }
 
@@ -1299,7 +1316,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
           currentStep: result.nextStep,
           retryCount: 0,
         });
-        cacheNextRunningRow(result.nextStep, nextState, history);
+        cacheNextRunningRow(result.nextStep, nextCachedState, history);
         return { id: executionId, flowName: row.flowName, status: FlowStatus.Running };
       }
 
@@ -1319,7 +1336,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
         currentStep: nextStep,
         retryCount: 0,
       });
-      cacheNextRunningRow(nextStep, nextState, history);
+      cacheNextRunningRow(nextStep, nextCachedState, history);
       return { id: executionId, flowName: row.flowName, status: FlowStatus.Running };
     } finally {
       heartbeatStopped = true;
@@ -1941,7 +1958,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
     });
   }
 
-  async function guardedUpdate(id: string, updates: FlowExecutionUpdate): Promise<boolean> {
+  async function tryGuardedUpdate(id: string, updates: FlowExecutionUpdate): Promise<boolean> {
     const claim = claimScope.getStore();
     if (!claim || claim.id !== id)
       throw new LeaseLostError('Missing flow claim', { executionId: id });
@@ -1967,13 +1984,22 @@ export function createFlowEngine(config: FlowEngineConfig) {
         ),
       );
     if (getRowsAffected(result) === 0) {
-      releaseClaim(id, claim.token);
+      return false;
+    }
+    if (updates.leaseToken === null) releaseClaim(id, claim.token);
+    return true;
+  }
+
+  async function guardedUpdate(id: string, updates: FlowExecutionUpdate): Promise<boolean> {
+    const ok = await tryGuardedUpdate(id, updates);
+    if (!ok) {
+      const claim = claimScope.getStore();
+      releaseClaim(id, claim?.token);
       throw new LeaseLostError('Flow ownership lost while committing', {
         executionId: id,
         workerId,
       });
     }
-    if (updates.leaseToken === null) releaseClaim(id, claim.token);
     return true;
   }
 
@@ -2099,35 +2125,105 @@ function hasNoUndefinedValues(obj: Record<string, unknown>): boolean {
   return true;
 }
 
+function normalizeJsonbValue(value: unknown): unknown {
+  if (value === undefined) return undefined;
+  const serialized = JSON.stringify(value);
+  return serialized === undefined ? undefined : JSON.parse(serialized);
+}
+
+/**
+ * Wrap a JSONB flow state object/array in a lightweight lazy proxy that flips
+ * `mutated` when step code mutates `ctx.state` in place (top-level or nested).
+ * Avoids O(N) deep-cloning or serialization on the common immutable-step path
+ * while preserving `main` parity when a capability modifies `ctx.state` directly.
+ */
+function createMutationTrackingState<T>(root: T): { value: T; wasMutated: () => boolean } {
+  let mutated = false;
+  const targetToProxy = new WeakMap<object, object>();
+  const proxyToTarget = new WeakMap<object, object>();
+
+  const unwrap = (val: unknown): unknown => {
+    if (val === null || typeof val !== 'object') return val;
+    return proxyToTarget.get(val as object) ?? val;
+  };
+
+  const wrap = (val: unknown): unknown => {
+    if (val === null || typeof val !== 'object') return val;
+    const obj = val as object;
+    if (proxyToTarget.has(obj)) return obj;
+    const existing = targetToProxy.get(obj);
+    if (existing) return existing;
+    const proxy = new Proxy(obj, {
+      get(target, prop) {
+        const res = Reflect.get(target, prop, target);
+        if (typeof res === 'function') return res;
+        const desc = Reflect.getOwnPropertyDescriptor(target, prop);
+        if (desc && !desc.configurable && !desc.writable) return res;
+        return wrap(res);
+      },
+      set(target, prop, value) {
+        mutated = true;
+        return Reflect.set(target, prop, unwrap(value), target);
+      },
+      deleteProperty(target, prop) {
+        mutated = true;
+        return Reflect.deleteProperty(target, prop);
+      },
+      defineProperty(target, prop, desc) {
+        mutated = true;
+        const nextDesc = 'value' in desc ? { ...desc, value: unwrap(desc.value) } : desc;
+        return Reflect.defineProperty(target, prop, nextDesc);
+      },
+      setPrototypeOf(target, proto) {
+        mutated = true;
+        return Reflect.setPrototypeOf(target, proto);
+      },
+    });
+    targetToProxy.set(obj, proxy);
+    proxyToTarget.set(proxy, obj);
+    return proxy;
+  };
+
+  return {
+    value: wrap(root) as T,
+    wasMutated: () => mutated,
+  };
+}
+
 /**
  * Merge a single step's output into `state` using O(delta) JSONB `||` in PostgreSQL when
- * both existing state and step data are plain JSON objects with defined values. Omits
- * `state` from the UPDATE when the step produced no state changes.
+ * both existing state and step data are plain JSON objects with defined values and the
+ * step did not mutate `ctx.state` in place. Omits `state` from the UPDATE when the step
+ * produced no state changes.
  */
 function buildStateUpdate(
   currentState: unknown,
   stepData: unknown,
   nextState: unknown,
   useSqlJsonb: boolean,
-): { state?: unknown } {
-  if (!useSqlJsonb) {
-    return { state: nextState };
+  stateMutated = false,
+): { update: { state?: unknown }; fullRewrite: boolean } {
+  if (!useSqlJsonb || stateMutated) {
+    return { update: { state: nextState }, fullRewrite: true };
   }
   if (stepData === undefined) {
-    return {};
+    return { update: {}, fullRewrite: false };
   }
   if (isPlainObject(currentState) && isPlainObject(stepData)) {
     if (Object.keys(stepData).length === 0) {
-      return {};
+      return { update: {}, fullRewrite: false };
     }
     if (hasNoUndefinedValues(stepData)) {
       const patchJson = JSON.stringify(stepData);
       return {
-        state: sql`(CASE WHEN jsonb_typeof(${flowExecutionsTable.state}) = 'object' THEN ${flowExecutionsTable.state} ELSE '{}'::jsonb END) || ${patchJson}::jsonb`,
+        update: {
+          state: sql`(CASE WHEN jsonb_typeof(${flowExecutionsTable.state}) = 'object' THEN ${flowExecutionsTable.state} ELSE '{}'::jsonb END) || ${patchJson}::jsonb`,
+        },
+        fullRewrite: false,
       };
     }
   }
-  return { state: nextState };
+  return { update: { state: nextState }, fullRewrite: true };
 }
 
 function buildCombinedStateUpdate(
@@ -2135,19 +2231,22 @@ function buildCombinedStateUpdate(
   patches: unknown[],
   nextState: unknown,
   useSqlJsonb: boolean,
-): { state?: unknown } {
-  if (!useSqlJsonb) {
-    return { state: nextState };
+  stateMutated = false,
+): { update: { state?: unknown }; fullRewrite: boolean } {
+  if (!useSqlJsonb || stateMutated) {
+    return { update: { state: nextState }, fullRewrite: true };
   }
   if (!isPlainObject(currentState)) {
-    return patches.every((p) => p === undefined) ? {} : { state: nextState };
+    return patches.every((p) => p === undefined)
+      ? { update: {}, fullRewrite: false }
+      : { update: { state: nextState }, fullRewrite: true };
   }
   const combined: Record<string, unknown> = {};
   let hasAnyKey = false;
   for (const patch of patches) {
     if (patch === undefined) continue;
     if (!isPlainObject(patch) || !hasNoUndefinedValues(patch)) {
-      return { state: nextState };
+      return { update: { state: nextState }, fullRewrite: true };
     }
     for (const [k, v] of Object.entries(patch)) {
       combined[k] = v;
@@ -2155,11 +2254,14 @@ function buildCombinedStateUpdate(
     }
   }
   if (!hasAnyKey) {
-    return {};
+    return { update: {}, fullRewrite: false };
   }
   const patchJson = JSON.stringify(combined);
   return {
-    state: sql`(CASE WHEN jsonb_typeof(${flowExecutionsTable.state}) = 'object' THEN ${flowExecutionsTable.state} ELSE '{}'::jsonb END) || ${patchJson}::jsonb`,
+    update: {
+      state: sql`(CASE WHEN jsonb_typeof(${flowExecutionsTable.state}) = 'object' THEN ${flowExecutionsTable.state} ELSE '{}'::jsonb END) || ${patchJson}::jsonb`,
+    },
+    fullRewrite: false,
   };
 }
 

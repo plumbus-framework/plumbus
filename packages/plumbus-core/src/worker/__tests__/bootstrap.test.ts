@@ -936,6 +936,76 @@ describe('Worker Bootstrap', () => {
       expect(peakConcurrency).toBe(2);
     });
 
+    it('enforces flowConcurrency across overlapping poll cycles and caps claim batch sizes to free slots', async () => {
+      const backlog = Array.from({ length: 5 }, (_, i) => ({
+        id: `cross-cycle-${i}`,
+        leaseToken: `tok-${i}`,
+      }));
+      const observedBatchLimits: number[] = [];
+      mockFlowEngine.claimNext.mockImplementation(async (batchSize?: number) => {
+        if (batchSize !== undefined) observedBatchLimits.push(batchSize);
+        const take = batchSize ?? backlog.length;
+        return backlog.splice(0, take);
+      });
+
+      let inFlight = 0;
+      let peakConcurrency = 0;
+      const completed: string[] = [];
+      const releases: Array<() => void> = [];
+      let allDoneResolve!: () => void;
+      const allDone = new Promise<void>((resolve) => {
+        allDoneResolve = resolve;
+      });
+
+      mockFlowEngine.runNext.mockImplementation(async (id: string) => {
+        inFlight += 1;
+        peakConcurrency = Math.max(peakConcurrency, inFlight);
+        await new Promise<void>((resolve) => {
+          releases.push(resolve);
+        });
+        inFlight -= 1;
+        completed.push(id);
+        if (completed.length === 5) allDoneResolve();
+        return { status: 'completed' };
+      });
+
+      const pool = createWorkerPool(
+        makePoolConfig({
+          db: flowDb() as any,
+          enableFlowRunner: true,
+          flowPollIntervalMs: 10,
+          flowClaimBatchSize: 50,
+          flowConcurrency: 2,
+        }),
+      );
+      await pool.start();
+
+      // Wait for first 2 flows to start, then let multiple poll intervals elapse while saturated
+      await vi.waitFor(() => expect(releases).toHaveLength(2));
+      await new Promise((r) => setTimeout(r, 40));
+      // Saturated: no second claim should have happened yet
+      expect(observedBatchLimits).toEqual([2]);
+      expect(peakConcurrency).toBe(2);
+
+      // Release 1 flow: next poll must claim at most 1 (the 1 freed slot)
+      releases.shift()?.();
+      await vi.waitFor(() => expect(observedBatchLimits).toEqual([2, 1]));
+      expect(peakConcurrency).toBe(2);
+
+      // Release remaining flows as they arrive until all 5 complete
+      while (completed.length < 5) {
+        const next = releases.shift();
+        if (next) next();
+        else await new Promise((r) => setTimeout(r, 5));
+      }
+      await allDone;
+      await pool.stop();
+
+      expect(completed).toHaveLength(5);
+      expect(peakConcurrency).toBe(2);
+      expect(Math.max(...observedBatchLimits)).toBeLessThanOrEqual(2);
+    });
+
     it('hands back queued flows past flowConcurrency on graceful stop while active ones finish', async () => {
       let activeStartedCount = 0;
       let twoStartedResolve!: () => void;
