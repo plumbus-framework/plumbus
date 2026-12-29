@@ -868,6 +868,115 @@ describe('GET query param coercion', () => {
     await registeredHandler(makeMockRequest({ includeArchived: 'maybe' }), badBoolReply);
     expect(badBoolReply.status).toHaveBeenCalledWith(400);
   });
+
+  it('copies null-prototype request.query into a plain object on no-coercion GET routes', async () => {
+    const app = makeMockApp();
+    const config = makeMockConfig();
+    const handlerSpy = vi.fn().mockResolvedValue({ ok: true });
+    const cap = makeCapability({
+      kind: 'query',
+      name: 'plainQueryPreprocess',
+      input: z.preprocess(
+        (value) => {
+          if (!(value instanceof Object)) return null;
+          const record = value as Record<string, unknown>;
+          record.id = `${String(record.id)}-normalized`;
+          record.injected = 'yes';
+          return record;
+        },
+        z.object({
+          id: z.string(),
+          injected: z.string(),
+        }),
+      ),
+      output: z.object({ ok: z.boolean() }),
+      handler: handlerSpy,
+    });
+
+    registerCapabilityRoute(app as any, cap, config);
+    const registeredHandler = app.get.mock.calls[0]?.[1];
+
+    const nullProtoQuery = Object.assign(Object.create(null), { id: 'abc' }) as Record<
+      string,
+      string
+    >;
+    const reply = makeMockReply();
+    await registeredHandler(makeMockRequest(nullProtoQuery), reply);
+
+    expect(reply.status).toHaveBeenCalledWith(200);
+    expect(handlerSpy).toHaveBeenCalledWith(expect.anything(), {
+      id: 'abc-normalized',
+      injected: 'yes',
+    });
+    expect(Object.getPrototypeOf(nullProtoQuery)).toBeNull();
+    expect(nullProtoQuery.id).toBe('abc');
+    expect('injected' in nullProtoQuery).toBe(false);
+  });
+
+  it('copies null-prototype request.query into a plain object on coercion-capable GET routes whether or not coercion triggers', async () => {
+    const app = makeMockApp();
+    const config = makeMockConfig();
+    const handlerSpy = vi.fn().mockResolvedValue({ ok: true });
+    const cap = makeCapability({
+      kind: 'query',
+      name: 'coercedQueryPreprocess',
+      input: z.preprocess(
+        (value) => {
+          if (!(value instanceof Object)) return null;
+          const record = value as Record<string, unknown>;
+          record.id = `${String(record.id)}-normalized`;
+          record.injected = 'yes';
+          return record;
+        },
+        z.object({
+          id: z.string(),
+          limit: z.number().optional(),
+          injected: z.string(),
+        }),
+      ),
+      output: z.object({ ok: z.boolean() }),
+      handler: handlerSpy,
+    });
+
+    registerCapabilityRoute(app as any, cap, config);
+    const registeredHandler = app.get.mock.calls[0]?.[1];
+
+    // Path A: coercion-capable schema, coercion triggers (limit: '10' -> 10)
+    const coercedQuery = Object.assign(Object.create(null), { id: 'a', limit: '10' }) as Record<
+      string,
+      string
+    >;
+    const coercedReply = makeMockReply();
+    await registeredHandler(makeMockRequest(coercedQuery), coercedReply);
+
+    expect(coercedReply.status).toHaveBeenCalledWith(200);
+    expect(handlerSpy).toHaveBeenLastCalledWith(expect.anything(), {
+      id: 'a-normalized',
+      limit: 10,
+      injected: 'yes',
+    });
+    expect(Object.getPrototypeOf(coercedQuery)).toBeNull();
+    expect(coercedQuery.id).toBe('a');
+    expect(coercedQuery.limit).toBe('10');
+    expect('injected' in coercedQuery).toBe(false);
+
+    // Path B: coercion-capable schema, no coercion triggers (limit omitted)
+    const uncoercedQuery = Object.assign(Object.create(null), { id: 'b' }) as Record<
+      string,
+      string
+    >;
+    const uncoercedReply = makeMockReply();
+    await registeredHandler(makeMockRequest(uncoercedQuery), uncoercedReply);
+
+    expect(uncoercedReply.status).toHaveBeenCalledWith(200);
+    expect(handlerSpy).toHaveBeenLastCalledWith(expect.anything(), {
+      id: 'b-normalized',
+      injected: 'yes',
+    });
+    expect(Object.getPrototypeOf(uncoercedQuery)).toBeNull();
+    expect(uncoercedQuery.id).toBe('b');
+    expect('injected' in uncoercedQuery).toBe(false);
+  });
 });
 
 describe('onCapabilityError', () => {
@@ -1052,6 +1161,53 @@ describe('registerCapabilityRoute locale wiring', () => {
     // Remove 'fr' in place → falls back to 'en' again
     supportedLocales.pop();
     expect(await callWithAcceptLang('fr-CA')).toBe('en');
+  });
+
+  it('re-evaluates frozen supportedLocales arrays backed by an indexed getter', async () => {
+    const app = makeMockApp();
+    let secondLocale = 'fr';
+    const supportedLocales: string[] = ['en'];
+    Object.defineProperty(supportedLocales, 1, {
+      enumerable: true,
+      configurable: false,
+      get: () => secondLocale,
+    });
+    Object.freeze(supportedLocales);
+    expect(Object.isFrozen(supportedLocales)).toBe(true);
+
+    const config = {
+      ...makeMockConfig(),
+      defaultLocale: 'en',
+      supportedLocales,
+    };
+    const cap = makeCapability({ kind: 'query' });
+
+    registerCapabilityRoute(app as any, cap, config);
+
+    const registeredHandler = app.get.mock.calls[0]?.[1];
+    const callWithAcceptLang = async (acceptLang: string) => {
+      config.createDependencies.mockClear();
+      await registeredHandler(
+        {
+          ...makeMockRequest({ id: '1' }),
+          headers: {
+            authorization: 'Bearer test-token',
+            'accept-language': acceptLang,
+          },
+        },
+        makeMockReply(),
+      );
+      return config.createDependencies.mock.calls[0]?.[1]?.locale;
+    };
+
+    // Initial getter returns ['en', 'fr']
+    expect(await callWithAcceptLang('fr-CA, en;q=0.5')).toBe('fr');
+    expect(await callWithAcceptLang('de-AT')).toBe('en');
+
+    // Getter switches to ['en', 'de']
+    secondLocale = 'de';
+    expect(await callWithAcceptLang('fr-CA')).toBe('en');
+    expect(await callWithAcceptLang('de-AT, en;q=0.5')).toBe('de');
   });
 
   it('observes in-place mutations to supportedLocales on streaming routes', async () => {

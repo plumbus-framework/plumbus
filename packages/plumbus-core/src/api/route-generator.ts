@@ -547,30 +547,59 @@ function compileLocaleOptions(options: {
   };
 }
 
+function isImmutablyFrozenArray(values: readonly string[]): boolean {
+  if (!Array.isArray(values) || !Object.isFrozen(values)) return false;
+  for (let i = 0; i < values.length; i++) {
+    const desc = Object.getOwnPropertyDescriptor(values, i);
+    if (!desc || !('value' in desc) || desc.writable || desc.configurable) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function snapshotLocales(values: readonly string[]): string[] {
+  const len = values.length;
+  const copy = new Array<string>(len);
+  for (let i = 0; i < len; i++) {
+    copy[i] = values[i] as string;
+  }
+  return copy;
+}
+
 function createLocaleResolver(
   defaultLocale: string,
   supportedLocales: readonly string[],
 ): (headers: Record<string, string | string[] | undefined>) => string {
-  const isFrozen = Object.isFrozen(supportedLocales);
-  let snapshot = isFrozen ? supportedLocales : supportedLocales.slice();
+  const isImmutable = isImmutablyFrozenArray(supportedLocales);
+  let snapshot = isImmutable ? supportedLocales : snapshotLocales(supportedLocales);
   let compiled = compileLocaleOptions({
     defaultLocale,
     supportedLocales: snapshot,
   });
 
   return (headers) => {
-    if (!isFrozen) {
-      let changed = supportedLocales.length !== snapshot.length;
-      if (!changed) {
-        for (let i = 0; i < snapshot.length; i++) {
-          if (supportedLocales[i] !== snapshot[i]) {
-            changed = true;
-            break;
+    if (!isImmutable) {
+      const len = supportedLocales.length;
+      let nextSnapshot: string[] | undefined;
+      if (len !== snapshot.length) {
+        nextSnapshot = snapshotLocales(supportedLocales);
+      } else {
+        for (let i = 0; i < len; i++) {
+          const current = supportedLocales[i] as string;
+          if (nextSnapshot !== undefined) {
+            nextSnapshot[i] = current;
+          } else if (current !== snapshot[i]) {
+            nextSnapshot = new Array<string>(len);
+            for (let j = 0; j < i; j++) {
+              nextSnapshot[j] = snapshot[j] as string;
+            }
+            nextSnapshot[i] = current;
           }
         }
       }
-      if (changed) {
-        snapshot = supportedLocales.slice();
+      if (nextSnapshot !== undefined) {
+        snapshot = nextSnapshot;
         compiled = compileLocaleOptions({
           defaultLocale,
           supportedLocales: snapshot,
@@ -716,6 +745,8 @@ function toKebabCase(str: string): string {
 
 type QueryCoercionKind = 'number' | 'boolean';
 
+const EMPTY_QUERY_COERCION_MAP: ReadonlyMap<string, QueryCoercionKind> = new Map();
+
 /** Precompute top-level query field coercion kinds once at route registration. */
 function buildQueryCoercionMap(
   schema: z.ZodTypeAny,
@@ -731,7 +762,7 @@ function buildQueryCoercionMap(
       map.set(key, expectedType);
     }
   }
-  return map;
+  return map ?? EMPTY_QUERY_COERCION_MAP;
 }
 
 /**
@@ -745,29 +776,33 @@ function coerceQueryParamsWithMap(
   const raw = (query ?? {}) as Record<string, unknown>;
   if (!coercionMap) return raw;
 
-  let result: Record<string, unknown> | undefined;
+  const copy: Record<string, unknown> = {};
+  if (coercionMap.size === 0) {
+    for (const key in raw) {
+      if (!Object.hasOwn(raw, key)) continue;
+      copy[key] = raw[key];
+    }
+    return copy;
+  }
+
   for (const key in raw) {
     if (!Object.hasOwn(raw, key)) continue;
     const value = raw[key];
-    if (typeof value !== 'string') continue;
+    if (typeof value !== 'string') {
+      copy[key] = value;
+      continue;
+    }
     const expectedType = coercionMap.get(key);
     if (expectedType === 'number') {
       const n = Number(value);
-      if (!Number.isNaN(n)) {
-        if (!result) result = { ...raw };
-        result[key] = n;
-      }
+      copy[key] = Number.isNaN(n) ? value : n;
     } else if (expectedType === 'boolean') {
-      if (value === 'true') {
-        if (!result) result = { ...raw };
-        result[key] = true;
-      } else if (value === 'false') {
-        if (!result) result = { ...raw };
-        result[key] = false;
-      }
+      copy[key] = value === 'true' ? true : value === 'false' ? false : value;
+    } else {
+      copy[key] = value;
     }
   }
-  return result ?? raw;
+  return copy;
 }
 
 /** Unwrap ZodOptional / ZodDefault / ZodNullable to find the inner type name. */
