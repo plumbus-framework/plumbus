@@ -247,7 +247,7 @@ function generateAuthModule(config?: AuthHelperConfig): string;
 
 The generated module contains auth types, token utilities, login/logout/session-refresh functions, `getAuthHeaders()`, `AuthProvider`, `useAuth()`, `useCurrentUser()`, a client-side `RouteGuard`, and tenant helpers when `multiTenant: true`.
 
-Concurrent `refreshSession()` calls on bearer transport coalesce into a single in-flight request only when the stored token and auth generation match. Monotonic generation guards (and token-identity checks on bearer transport) invalidate in-flight refresh and session loads across `login()`, `logout()`, and token writes/clears so a delayed response never restores a logged-out user, stale CSRF token, or previous user's credentials or React auth state.
+Concurrent `refreshSession()` calls on bearer transport coalesce into a single in-flight request only when the stored token and auth generation match. Monotonic generation guards (and token-identity checks on bearer transport) invalidate in-flight refresh and session loads across `login()`, `logout()`, and token writes/clears so a delayed response never restores a logged-out user, stale CSRF token, or previous user's credentials or React auth state. When the hook's `refreshSession()` action rejects, it clears `isLoading`, sets `error`, preserves the existing `user`, and rethrows.
 
 The `provider` field is part of the config shape, but the current generator does not branch on provider type. Endpoint configuration, token key configuration, and the `multiTenant` flag are the parts that change generated behavior.
 

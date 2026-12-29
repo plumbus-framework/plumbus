@@ -997,6 +997,123 @@ describe('bearer refreshSession runtime coalescing and generation guards', () =>
     await loginAPromise;
     expect(mod.getStoredToken?.()).toBe(tokCRotated);
   });
+
+  it('settles bearer mount immediately when exported login(B) supersedes a hanging login(A) while A is still pending', async () => {
+    const loginADeferred = createDeferred<Response>();
+    const loginBDeferred = createDeferred<Response>();
+    const tokA = makeFutureJwt('user-a');
+    const tokB = makeFutureJwt('user-b');
+
+    const { mod, mountUseAuth, getHookState } = loadAuthModule('bearer', (async (
+      url: string | URL | Request,
+      init?: RequestInit,
+    ) => {
+      const target = String(url);
+      if (target.endsWith('/api/auth/login')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { email?: string };
+        return body.email === 'a@example.com' ? loginADeferred.promise : loginBDeferred.promise;
+      }
+      if (target.endsWith('/api/auth/refresh')) {
+        return new Response(
+          JSON.stringify({
+            token: tokB,
+            user: { userId: 'user-b', roles: ['member'], scopes: [], provider: 'jwt' },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch);
+
+    // 1) Start login(A) which hangs indefinitely
+    const loginAPromise = mod.login?.({ email: 'a@example.com', password: 'secret' }) as Promise<{
+      userId: string;
+    }>;
+
+    // 2) Mount useAuth() while login(A) is in flight — syncBearerAuth now awaits inFlightLogin A
+    mountUseAuth();
+    expect(getHookState()?.isLoading).toBe(true);
+
+    // 3) Complete exported login(B) while login(A) is STILL pending
+    const loginBPromise = mod.login?.({ email: 'b@example.com', password: 'secret' }) as Promise<{
+      userId: string;
+    }>;
+    loginBDeferred.resolve(
+      new Response(
+        JSON.stringify({
+          token: tokB,
+          user: { userId: 'user-b', roles: ['member'], scopes: [], provider: 'jwt' },
+        }),
+        { status: 200 },
+      ),
+    );
+    expect((await loginBPromise).userId).toBe('user-b');
+    await new Promise((r) => setTimeout(r, 0));
+
+    // 4) useAuth() must have settled immediately with user B without waiting for login(A)
+    expect(getHookState()?.isLoading).toBe(false);
+    expect(getHookState()?.isAuthenticated).toBe(true);
+    expect((getHookState()?.user as { userId: string } | null)?.userId).toBe('user-b');
+    expect(mod.getStoredToken?.()).toBe(tokB);
+
+    // 5) Late resolution of hanging login(A) must not overwrite user B
+    loginADeferred.resolve(
+      new Response(
+        JSON.stringify({
+          token: tokA,
+          user: { userId: 'user-a', roles: [], scopes: [], provider: 'jwt' },
+        }),
+        { status: 200 },
+      ),
+    );
+    await loginAPromise;
+    await new Promise((r) => setTimeout(r, 0));
+    expect(mod.getStoredToken?.()).toBe(tokB);
+    expect((getHookState()?.user as { userId: string } | null)?.userId).toBe('user-b');
+  });
+
+  it('settles bearer mount immediately when exported logout() supersedes a hanging login(A) while A is still pending', async () => {
+    const loginADeferred = createDeferred<Response>();
+    const tokA = makeFutureJwt('user-a');
+
+    const { mod, mountUseAuth, getHookState } = loadAuthModule('bearer', (async (
+      url: string | URL | Request,
+    ) => {
+      if (String(url).endsWith('/api/auth/login')) {
+        return loginADeferred.promise;
+      }
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch);
+
+    const loginAPromise = mod.login?.({ email: 'a@example.com', password: 'secret' }) as Promise<{
+      userId: string;
+    }>;
+
+    mountUseAuth();
+    expect(getHookState()?.isLoading).toBe(true);
+
+    // Exported logout() supersedes hanging login(A)
+    await mod.logout?.();
+    await new Promise((r) => setTimeout(r, 0));
+
+    // Must settle immediately without waiting for login(A)
+    expect(getHookState()?.isLoading).toBe(false);
+    expect(getHookState()?.isAuthenticated).toBe(false);
+    expect(getHookState()?.user).toBeNull();
+    expect(mod.getStoredToken?.()).toBeNull();
+
+    loginADeferred.resolve(
+      new Response(
+        JSON.stringify({
+          token: tokA,
+          user: { userId: 'user-a', roles: [], scopes: [], provider: 'jwt' },
+        }),
+        { status: 200 },
+      ),
+    );
+    await loginAPromise;
+    expect(mod.getStoredToken?.()).toBeNull();
+  });
 });
 
 describe('session transport loadSession/logout generation guards', () => {

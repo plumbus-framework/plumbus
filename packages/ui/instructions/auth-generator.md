@@ -78,7 +78,7 @@ Generates `AuthProvider` and `useAuth()`, which:
 - initialize auth state;
 - read and validate the stored token on mount (or load `/auth/session` in session transport);
 - call `refreshSession()` when a non-expired token exists, coalescing concurrent same-token calls and ignoring stale results after `login()`, `logout()`, or token changes;
-- expose `login`, `logout`, `refreshSession`, and `getToken` actions.
+- expose `login`, `logout`, `refreshSession`, and `getToken` actions. When the hook's `refreshSession()` action rejects, it clears `isLoading`, sets `error`, preserves the existing `user`, and rethrows.
 
 ### `generateUseCurrentUserHook()`
 

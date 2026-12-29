@@ -120,6 +120,13 @@ const TOKEN_KEY = "${key}";
 let authGeneration = 0;
 let credentialGeneration = 0;
 let onAuthTokenMutation: (() => void) | null = null;
+const credentialChangeListeners = new Set<() => void>();
+
+function notifyCredentialChange(): void {
+  for (const listener of credentialChangeListeners) {
+    listener();
+  }
+}
 
 function writeStoredToken(token: string): void {
   authGeneration += 1;
@@ -143,11 +150,13 @@ export function getStoredToken(): string | null {
 export function setStoredToken(token: string): void {
   credentialGeneration += 1;
   writeStoredToken(token);
+  notifyCredentialChange();
 }
 
 export function clearStoredToken(): void {
   credentialGeneration += 1;
   removeStoredToken();
+  notifyCredentialChange();
 }
 
 export function parseJwtPayload(token: string): Record<string, unknown> | null {
@@ -401,6 +410,7 @@ async function runLogin(
   });
   inFlightLogin = run;
   inFlightLoginCredentialGeneration = loginCredentialGen;
+  notifyCredentialChange();
   return run;
 }
 
@@ -575,20 +585,48 @@ export function generateUseAuthHook(transport: AuthTransport = 'bearer'): string
       for (let attempt = 0; attempt <= 2; attempt += 1) {
         if (isStopped()) return;
         if (inFlightLogin && inFlightLoginCredentialGeneration === credentialGeneration) {
+          const activeLogin = inFlightLogin;
+          const loginGen = credentialGeneration;
+          let onCredentialChange: (() => void) | null = null;
           try {
-            const loginResult = await inFlightLogin;
+            const outcome = await Promise.race([
+              activeLogin.then(
+                (result) => ({ kind: "settled" as const, result }),
+                () => ({ kind: "failed" as const }),
+              ),
+              new Promise<{ kind: "superseded" }>((resolve) => {
+                onCredentialChange = () => {
+                  if (credentialGeneration !== loginGen) {
+                    resolve({ kind: "superseded" });
+                  }
+                };
+                credentialChangeListeners.add(onCredentialChange);
+                if (credentialGeneration !== loginGen) {
+                  resolve({ kind: "superseded" });
+                }
+              }),
+            ]);
             if (isStopped()) return;
-            if (!loginResult.stale && loginResult.credentialGeneration === credentialGeneration) {
+            if (outcome.kind === "superseded") {
+              continue;
+            }
+            if (
+              outcome.kind === "settled" &&
+              !outcome.result.stale &&
+              outcome.result.credentialGeneration === credentialGeneration
+            ) {
               setState({
-                user: loginResult.user,
+                user: outcome.result.user,
                 isAuthenticated: true,
                 isLoading: false,
                 error: null,
               });
               return;
             }
-          } catch {
-            if (isStopped()) return;
+          } finally {
+            if (onCredentialChange) {
+              credentialChangeListeners.delete(onCredentialChange);
+            }
           }
         }
         const token = getStoredToken();

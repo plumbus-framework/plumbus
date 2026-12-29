@@ -423,6 +423,245 @@ describe('generateBackground', () => {
     expect(file.content).toContain('UNKNOWN_CAPABILITY');
     expect(file.content).toContain('defineBackground');
   });
+
+  it('does not retry Account A operation under replacement Account B when account switches mid-refresh and preserves Account B credentials', async () => {
+    const authStoreFile = generateAuthStore({
+      appName: 'Demo',
+      apiBaseUrl: 'https://api.example.com',
+      registryEntries: [{ messageKey: 'listItems', exportName: 'listItems' }],
+    });
+    const backgroundFile = generateBackground({
+      appName: 'Demo',
+      apiBaseUrl: 'https://api.example.com',
+      registryEntries: [{ messageKey: 'listItems', exportName: 'listItems' }],
+    });
+
+    const authStoreJs = ts.transpileModule(authStoreFile.content, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+    const backgroundJs = ts.transpileModule(backgroundFile.content, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+
+    const createDeferred = <T>() => {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    };
+
+    const createHarness = (
+      clientImpl: (
+        input: unknown,
+        options: { headers?: Record<string, string> },
+      ) => Promise<unknown>,
+      fetchImpl: (url: string, init?: { headers?: Record<string, string> }) => Promise<Response>,
+    ) => {
+      const backing: Record<string, unknown> = {
+        plumbus_auth_token: 'tok-a',
+        plumbus_auth_user: { id: 'user-a' },
+      };
+
+      type MessageListener = (
+        message: unknown,
+        sender: unknown,
+        sendResponse: (response: unknown) => void,
+      ) => unknown;
+      let listener: MessageListener | null = null;
+
+      const browserMock = {
+        storage: {
+          local: {
+            async get(keys: string | string[]) {
+              const list = Array.isArray(keys) ? keys : [keys];
+              const out: Record<string, unknown> = {};
+              for (const k of list) {
+                if (k in backing) out[k] = backing[k];
+              }
+              return out;
+            },
+            async set(items: Record<string, unknown>) {
+              Object.assign(backing, items);
+            },
+            async remove(keys: string | string[]) {
+              for (const k of Array.isArray(keys) ? keys : [keys]) {
+                delete backing[k];
+              }
+            },
+          },
+        },
+        runtime: {
+          onMessage: {
+            addListener(fn: MessageListener) {
+              listener = fn;
+            },
+          },
+        },
+      };
+
+      const authStore: Record<string, (...args: unknown[]) => Promise<unknown>> = {};
+      new Function('exports', 'browser', 'fetch', authStoreJs)(authStore, browserMock, fetchImpl);
+
+      const bgExports: { default?: () => void } = {};
+      const req = (id: string) => {
+        if (id === 'wxt/utils/define-background') {
+          return { defineBackground: (fn: () => void) => fn };
+        }
+        if (id === '../src/client/api.js') {
+          return { listItems: clientImpl };
+        }
+        if (id === '../src/auth-store.js') {
+          return authStore;
+        }
+        if (id === '../src/invoke.js') {
+          return { INVOKE_MESSAGE_TYPE: 'plumbus:invoke' };
+        }
+        throw new Error(`Unexpected import: ${id}`);
+      };
+      new Function('exports', 'require', 'browser', backgroundJs)(bgExports, req, browserMock);
+      bgExports.default?.();
+
+      const invokeBackground = (input: unknown = {}) =>
+        new Promise<Record<string, unknown>>((resolve) => {
+          listener?.({ type: 'plumbus:invoke', messageKey: 'listItems', input }, {}, (resp) =>
+            resolve(resp as Record<string, unknown>),
+          );
+        });
+
+      return { backing, authStore, invokeBackground };
+    };
+
+    // Case 1: Account A gets 401 -> refresh starts -> Account B logs in mid-refresh via setAuthToken('tok-b')
+    const refreshStarted = createDeferred<void>();
+    const refreshADeferred = createDeferred<Response>();
+    const seenClientAuth: string[] = [];
+    const seenRefreshAuth: string[] = [];
+
+    const h1 = createHarness(
+      async (_input, options) => {
+        seenClientAuth.push(options.headers?.Authorization ?? '');
+        throw { status: 401, code: 'UNAUTHORIZED', message: 'Token expired' };
+      },
+      async (_url, init) => {
+        seenRefreshAuth.push(init?.headers?.Authorization ?? '');
+        refreshStarted.resolve();
+        return refreshADeferred.promise;
+      },
+    );
+
+    const pendingInvoke = h1.invokeBackground({});
+    await refreshStarted.promise;
+    expect(seenClientAuth).toEqual(['Bearer tok-a']);
+    expect(seenRefreshAuth).toEqual(['Bearer tok-a']);
+
+    // Account B logs in while Account A's refresh is still in flight
+    await h1.authStore.setAuthToken?.('tok-b', { id: 'user-b' });
+
+    // Account A's refresh finishes — must NOT retry Account A's call under tok-b and must keep tok-b intact
+    refreshADeferred.resolve(
+      new Response(JSON.stringify({ token: 'tok-a-rotated', user: { id: 'user-a' } }), {
+        status: 200,
+      }),
+    );
+
+    const response1 = await pendingInvoke;
+    expect(seenClientAuth).toEqual(['Bearer tok-a']);
+    expect(response1).toEqual({
+      ok: false,
+      error: {
+        code: 'AUTH_CHANGED',
+        message: 'Session changed while request was in flight — request cancelled',
+        status: 401,
+      },
+    });
+    expect(await h1.authStore.getAuthState?.()).toEqual({
+      status: 'authenticated',
+      token: 'tok-b',
+      user: { id: 'user-b' },
+    });
+    expect(await h1.authStore.authHeaders?.()).toEqual({ Authorization: 'Bearer tok-b' });
+
+    // Case 2: Cross-context account switch (popup writes tok-b to storage) BEFORE Account A's 401 returns
+    const seenClientAuth2: string[] = [];
+    const seenRefreshAuth2: string[] = [];
+    let backing2!: Record<string, unknown>;
+    const h2 = createHarness(
+      async (_input, options) => {
+        seenClientAuth2.push(options.headers?.Authorization ?? '');
+        backing2.plumbus_auth_token = 'tok-b';
+        backing2.plumbus_auth_user = { id: 'user-b' };
+        throw { status: 401, code: 'UNAUTHORIZED', message: 'Token expired' };
+      },
+      async (_url, init) => {
+        seenRefreshAuth2.push(init?.headers?.Authorization ?? '');
+        return new Response('{}', { status: 200 });
+      },
+    );
+    backing2 = h2.backing;
+
+    const response2 = await h2.invokeBackground({});
+    expect(seenClientAuth2).toEqual(['Bearer tok-a']);
+    expect(seenRefreshAuth2).toEqual([]);
+    expect(response2).toEqual({
+      ok: false,
+      error: {
+        code: 'AUTH_CHANGED',
+        message: 'Session changed while request was in flight — request cancelled',
+        status: 401,
+      },
+    });
+    expect(await h2.authStore.authHeaders?.()).toEqual({ Authorization: 'Bearer tok-b' });
+
+    // Case 3: Legitimate 401 refresh for Account A rotates tok-a -> tok-a2 and retries cleanly with tok-a2
+    const seenClientAuth3: string[] = [];
+    const h3 = createHarness(
+      async (_input, options) => {
+        const auth = options.headers?.Authorization ?? '';
+        seenClientAuth3.push(auth);
+        if (auth === 'Bearer tok-a') {
+          throw { status: 401, code: 'UNAUTHORIZED', message: 'Token expired' };
+        }
+        return { items: ['account-a-item'] };
+      },
+      async () =>
+        new Response(JSON.stringify({ token: 'tok-a2', user: { id: 'user-a' } }), { status: 200 }),
+    );
+
+    const response3 = await h3.invokeBackground({});
+    expect(seenClientAuth3).toEqual(['Bearer tok-a', 'Bearer tok-a2']);
+    expect(response3).toEqual({ ok: true, data: { items: ['account-a-item'] } });
+    expect(await h3.authStore.authHeaders?.()).toEqual({ Authorization: 'Bearer tok-a2' });
+
+    // Case 4: Account B logs in while Account A's retry with tok-a2 is in flight and retry returns 401 — must NOT clear tok-b
+    const retryStarted = createDeferred<void>();
+    const retryRelease = createDeferred<void>();
+    const h4 = createHarness(
+      async (_input, options) => {
+        const auth = options.headers?.Authorization ?? '';
+        if (auth === 'Bearer tok-a') {
+          throw { status: 401, code: 'UNAUTHORIZED', message: 'Token expired' };
+        }
+        retryStarted.resolve();
+        await retryRelease.promise;
+        throw { status: 401, code: 'UNAUTHORIZED', message: 'Revoked' };
+      },
+      async () =>
+        new Response(JSON.stringify({ token: 'tok-a2', user: { id: 'user-a' } }), { status: 200 }),
+    );
+
+    const pending4 = h4.invokeBackground({});
+    await retryStarted.promise;
+    await h4.authStore.setAuthToken?.('tok-b', { id: 'user-b' });
+    retryRelease.resolve();
+
+    const response4 = await pending4;
+    expect(response4).toEqual({
+      ok: false,
+      error: { code: 'UNAUTHORIZED', message: 'Revoked', status: 401 },
+    });
+    expect(await h4.authStore.authHeaders?.()).toEqual({ Authorization: 'Bearer tok-b' });
+  });
 });
 
 describe('generateInvoke', () => {
