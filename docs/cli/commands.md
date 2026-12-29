@@ -541,7 +541,8 @@ plumbus ui generate [options]
 | `--server-locale-cookie` | `boolean` | `false` | Resolve locale from the `plumbus-ui-locale` cookie in `i18n/request.ts` (dynamic rendering; not compatible with `output: 'export'`) |
 | `--server-messages` | `boolean` | `false` | Keep message catalogs out of the browser bundle: the root layout passes the active locale's catalog as `initialMessages`; other locales load when the reader switches (implies `--split-locale-bundles`). Core 0.8.5+, `@plumbus/ui` 0.9.1+ |
 | `--split-client` | `boolean` | `false` | One module per endpoint (`lib/client/*.ts`) and per hook (`hooks/generated/*.ts`) behind the same `lib/client.ts` / `hooks/hooks.ts` imports; the folders are marked side-effect free, so a page bundles only what it calls. Core 0.8.5+, `@plumbus/ui` 0.9.1+ |
-| `--dedupe-queries` | `boolean` | `false` | Concurrent identical GET calls share one request; each caller gets its own copy. Calls with an `AbortSignal` are never shared, and any POST makes later GETs go to the server. Core 0.8.5+, `@plumbus/ui` 0.9.1+ |
+| `--dedupe-queries` | `boolean` | `false` | Concurrent identical browser GET calls share one request; each caller gets its own copy. Calls with an `AbortSignal` or during SSR (`typeof window === "undefined"`) are never shared, and any POST or auth change invalidates shared queries. Core 0.8.5+, `@plumbus/ui` 0.9.1+ |
+| `--query-cache-ttl <ms>` | `number` | `0` | Opt-in browser-only TTL cache (ms, non-negative integer) for successful GET responses (bounded to 256 LRU entries, cloned on read/store, keyed by URL/headers/token, invalidated on POST/flow/auth changes and `clearQueryCache()`, bypassed on SSR and `AbortSignal`) |
 | `--skip-locale-parity` | `boolean` | `false` | Skip translation coverage check before generating i18n (warns and continues; not recommended for CI) |
 | `--json` | `boolean` | `false` | Output in JSON format |
 

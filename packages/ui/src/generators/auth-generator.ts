@@ -107,6 +107,19 @@ export interface AuthConfig {
 }${providerInfo}`;
 }
 
+// Clients share this auth module, including when endpoints are split into separate files.
+// Register in this direction so auth never has to import the client.
+const queryCacheInvalidation = `const queryCacheInvalidators = new Set<() => void>();
+
+export function registerQueryCacheInvalidator(clear: () => void): () => void {
+  queryCacheInvalidators.add(clear);
+  return () => { queryCacheInvalidators.delete(clear); };
+}
+
+function invalidateQueryCaches(): void {
+  for (const clear of queryCacheInvalidators) clear();
+}`;
+
 // ── Token Management (bearer) ──
 
 /** Generate token storage utilities for bearer transport */
@@ -131,6 +144,7 @@ function notifyCredentialChange(): void {
 function writeStoredToken(token: string): void {
   authGeneration += 1;
   onAuthTokenMutation?.();
+  invalidateQueryCaches();
   if (typeof window === "undefined") return;
   localStorage.setItem(TOKEN_KEY, token);
 }
@@ -138,9 +152,12 @@ function writeStoredToken(token: string): void {
 function removeStoredToken(): void {
   authGeneration += 1;
   onAuthTokenMutation?.();
+  invalidateQueryCaches();
   if (typeof window === "undefined") return;
   localStorage.removeItem(TOKEN_KEY);
 }
+
+${queryCacheInvalidation}
 
 export function getStoredToken(): string | null {
   if (typeof window === "undefined") return null;
@@ -197,10 +214,13 @@ export function authErrorMessage(code: string | null | undefined): string | null
 
 /** Generate in-memory CSRF utilities for session transport */
 export function generateCsrfUtils(): string {
-  return `let csrfToken: string | null = null;
+  return `${queryCacheInvalidation}
+
+let csrfToken: string | null = null;
 
 export function setCsrfToken(token: string | null): void {
   csrfToken = token;
+  invalidateQueryCaches();
 }
 
 export function getCsrfToken(): string | null {
@@ -264,6 +284,7 @@ async function runLoadSession(): Promise<{
   if (inFlightSessionLoad && inFlightSessionLoadGeneration === sessionAuthGeneration) {
     return inFlightSessionLoad;
   }
+  invalidateQueryCaches();
   const generation = sessionAuthGeneration;
   const run = (async () => {
     const response = await fetch("${sessionUrl}", { credentials: "include" });
@@ -385,6 +406,7 @@ async function runLogin(
   credentialGeneration += 1;
   authGeneration += 1;
   resetInFlightRefresh();
+  invalidateQueryCaches();
   const loginCredentialGen = credentialGeneration;
   const run = (async () => {
     const response = await fetch("${loginUrl}", {
@@ -420,6 +442,7 @@ export async function login(credentials: LoginCredentials): Promise<AuthUser> {
 }
 
 export async function logout(): Promise<void> {
+  invalidateQueryCaches();
   const token = getStoredToken();
   clearStoredToken();
   if (token) {
@@ -449,6 +472,7 @@ async function runRefreshSession(): Promise<{
   ) {
     return inFlightRefresh;
   }
+  invalidateQueryCaches();
   const generation = authGeneration;
   const run = (async () => {
     const response = await fetch("${refreshUrl}", {
