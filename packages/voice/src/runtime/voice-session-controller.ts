@@ -901,9 +901,7 @@ export class VoiceSessionController {
     const budget = this.options.budget;
     if (budget) {
       const usage = { audioInputSeconds: seconds };
-      const budgetCheck = budget.checkAndRecord
-        ? budget.checkAndRecord(usage)
-        : budget.check(usage);
+      const budgetCheck = budget.check(usage);
       if (!budgetCheck.allowed) {
         await this.options.onEvent({
           type: 'error',
@@ -912,9 +910,7 @@ export class VoiceSessionController {
         });
         return;
       }
-      if (!budget.checkAndRecord) {
-        budget.record(usage);
-      }
+      budget.record(usage);
     }
 
     let wireContentType = this.#cachedWireContentType;

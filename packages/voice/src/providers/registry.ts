@@ -80,109 +80,78 @@ const BUILTIN_TRANSPORT_BY_ID = new Map(
 const BUILTIN_STT_BY_ID = new Map(BUILTIN_STT_PROVIDERS.map((provider) => [provider.id, provider]));
 const BUILTIN_TTS_BY_ID = new Map(BUILTIN_TTS_PROVIDERS.map((provider) => [provider.id, provider]));
 
-function lookupProviderDescriptor<T extends { id: string }>(
+function buildDescriptorIndex<T extends { id: string }>(
   builtins: ReadonlyMap<string, T>,
   registryMap: ReadonlyMap<string, { descriptor: T }> | undefined,
-  providerId: string,
-): T | undefined {
-  const builtin = builtins.get(providerId);
-  if (builtin) {
-    return builtin;
+): ReadonlyMap<string, T> {
+  if (!registryMap || registryMap.size === 0) {
+    return builtins;
   }
-  if (!registryMap) {
-    return undefined;
-  }
-  const direct = registryMap.get(providerId)?.descriptor;
-  if (direct && direct.id === providerId) {
-    return direct;
-  }
+  let index: Map<string, T> | undefined;
   for (const entry of registryMap.values()) {
-    if (entry.descriptor.id === providerId) {
-      return entry.descriptor;
+    const descriptor = entry.descriptor;
+    if (builtins.has(descriptor.id)) {
+      continue;
     }
+    if (!index) {
+      index = new Map(builtins);
+    }
+    index.set(descriptor.id, descriptor);
   }
-  return undefined;
+  return index ?? builtins;
 }
 
 export function validateVoiceProviders(
   input: ValidateVoiceProvidersInput,
 ): ValidateVoiceProvidersResult {
-  const issues: VoiceProviderValidationIssue[] = [];
-  const providerCredentials = input.providers.providers;
-
-  if (!input.catalog) {
-    const registry = input.registry;
-    for (const voice of input.voices) {
-      const transportId = voice.transport.provider;
-      validateProviderRef(
-        voice.name,
-        'transport',
-        transportId,
-        lookupProviderDescriptor(BUILTIN_TRANSPORT_BY_ID, registry?.transport, transportId),
-        providerCredentials[transportId],
-        issues,
-        registry?.transport,
-      );
-      const sttId = voice.stt.provider;
-      validateProviderRef(
-        voice.name,
-        'stt',
-        sttId,
-        lookupProviderDescriptor(BUILTIN_STT_BY_ID, registry?.stt, sttId),
-        providerCredentials[sttId],
-        issues,
-        registry?.stt,
-      );
-      const ttsId = voice.tts.provider;
-      validateProviderRef(
-        voice.name,
-        'tts',
-        ttsId,
-        lookupProviderDescriptor(BUILTIN_TTS_BY_ID, registry?.tts, ttsId),
-        providerCredentials[ttsId],
-        issues,
-        registry?.tts,
-      );
-    }
-
-    return {
-      ok: issues.length === 0,
-      issues,
-    };
+  if (input.voices.length === 0) {
+    return { ok: true, issues: [] };
   }
 
-  const catalog = input.catalog;
-  const transportById = new Map(catalog.transport.map((provider) => [provider.id, provider]));
-  const sttById = new Map(catalog.stt.map((provider) => [provider.id, provider]));
-  const ttsById = new Map(catalog.tts.map((provider) => [provider.id, provider]));
+  const issues: VoiceProviderValidationIssue[] = [];
+  const providerCredentials = input.providers.providers;
+  const registry = input.registry;
+
+  const transportById = input.catalog
+    ? new Map(input.catalog.transport.map((provider) => [provider.id, provider]))
+    : buildDescriptorIndex(BUILTIN_TRANSPORT_BY_ID, registry?.transport);
+  const sttById = input.catalog
+    ? new Map(input.catalog.stt.map((provider) => [provider.id, provider]))
+    : buildDescriptorIndex(BUILTIN_STT_BY_ID, registry?.stt);
+  const ttsById = input.catalog
+    ? new Map(input.catalog.tts.map((provider) => [provider.id, provider]))
+    : buildDescriptorIndex(BUILTIN_TTS_BY_ID, registry?.tts);
 
   for (const voice of input.voices) {
+    const transportId = voice.transport.provider;
     validateProviderRef(
       voice.name,
       'transport',
-      voice.transport.provider,
-      transportById.get(voice.transport.provider),
-      providerCredentials[voice.transport.provider],
+      transportId,
+      transportById.get(transportId),
+      providerCredentials[transportId],
       issues,
-      input.registry?.transport,
+      registry?.transport,
     );
+    const sttId = voice.stt.provider;
     validateProviderRef(
       voice.name,
       'stt',
-      voice.stt.provider,
-      sttById.get(voice.stt.provider),
-      providerCredentials[voice.stt.provider],
+      sttId,
+      sttById.get(sttId),
+      providerCredentials[sttId],
       issues,
-      input.registry?.stt,
+      registry?.stt,
     );
+    const ttsId = voice.tts.provider;
     validateProviderRef(
       voice.name,
       'tts',
-      voice.tts.provider,
-      ttsById.get(voice.tts.provider),
-      providerCredentials[voice.tts.provider],
+      ttsId,
+      ttsById.get(ttsId),
+      providerCredentials[ttsId],
       issues,
-      input.registry?.tts,
+      registry?.tts,
     );
   }
 

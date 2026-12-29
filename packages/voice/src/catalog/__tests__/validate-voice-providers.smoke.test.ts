@@ -139,4 +139,124 @@ describe('validateVoiceProviders smoke', () => {
       validateVoiceProviders({ voices: [mismatchedVoice], providers, registry, catalog }),
     );
   });
+
+  it('matches explicit catalog last-wins precedence for duplicate descriptor IDs with conflicting schemas', () => {
+    const firstStt = fakeSttRegistration('dup-stt');
+    const secondStt = {
+      ...fakeSttRegistration('dup-stt'),
+      descriptor: {
+        ...fakeSttRegistration('dup-stt').descriptor,
+        credentialSchema: [
+          {
+            field: 'region',
+            label: 'Region',
+            required: true,
+            secret: false,
+          },
+        ],
+      },
+    };
+    const customBuiltinStt = {
+      ...fakeSttRegistration('web-speech'),
+      descriptor: {
+        ...fakeSttRegistration('web-speech').descriptor,
+        credentialSchema: [
+          {
+            field: 'apiKey',
+            label: 'API Key',
+            required: true,
+            secret: true,
+          },
+        ],
+      },
+    };
+
+    const voiceDup = defineVoice({
+      name: 'dupVoice',
+      access: {},
+      transport: { provider: 'websocket' },
+      stt: { provider: 'dup-stt' },
+      tts: { provider: 'browser-tts' },
+      brain: {
+        async run() {
+          return { text: 'ok' };
+        },
+      },
+    });
+
+    const voiceBuiltin = defineVoice({
+      name: 'builtinVoice',
+      access: {},
+      transport: { provider: 'websocket' },
+      stt: { provider: 'web-speech' },
+      tts: { provider: 'browser-tts' },
+      brain: {
+        async run() {
+          return { text: 'ok' };
+        },
+      },
+    });
+
+    // Case 1: direct key first, alias with same descriptor.id second -> second (region) wins.
+    const directFirstRegistry = createProviderRegistry({
+      stt: {
+        'dup-stt': firstStt,
+        'alias-dup': secondStt,
+        'override-builtin': customBuiltinStt,
+      },
+    });
+    const directFirstCatalog = listVoiceProviderCatalog(directFirstRegistry);
+    const providersWithOnlyApiKey = {
+      providers: { 'dup-stt': { apiKey: 'sk-only' } },
+    };
+
+    const implicit1 = validateVoiceProviders({
+      voices: [voiceDup, voiceBuiltin],
+      providers: providersWithOnlyApiKey,
+      registry: directFirstRegistry,
+    });
+    const explicit1 = validateVoiceProviders({
+      voices: [voiceDup, voiceBuiltin],
+      providers: providersWithOnlyApiKey,
+      registry: directFirstRegistry,
+      catalog: directFirstCatalog,
+    });
+    expect(implicit1).toEqual(explicit1);
+    expect(implicit1.ok).toBe(false);
+    expect(implicit1.issues).toEqual([
+      expect.objectContaining({
+        voiceName: 'dupVoice',
+        kind: 'stt',
+        provider: 'dup-stt',
+        field: 'region',
+      }),
+    ]);
+
+    // Case 2: two aliases (neither key matches descriptor.id) -> second (region) wins.
+    const aliasesRegistry = createProviderRegistry({
+      stt: {
+        'alias-1': firstStt,
+        'alias-2': secondStt,
+      },
+    });
+    const aliasesCatalog = listVoiceProviderCatalog(aliasesRegistry);
+    const implicit2 = validateVoiceProviders({
+      voices: [voiceDup],
+      providers: providersWithOnlyApiKey,
+      registry: aliasesRegistry,
+    });
+    const explicit2 = validateVoiceProviders({
+      voices: [voiceDup],
+      providers: providersWithOnlyApiKey,
+      registry: aliasesRegistry,
+      catalog: aliasesCatalog,
+    });
+    expect(implicit2).toEqual(explicit2);
+    expect(implicit2.issues).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ provider: 'dup-stt', field: 'package' }),
+        expect.objectContaining({ provider: 'dup-stt', field: 'region' }),
+      ]),
+    );
+  });
 });

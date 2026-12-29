@@ -61,25 +61,89 @@ describe('createVoiceSessionBudget', () => {
     expect(budget.state.concurrentStreams).toBe(2);
   });
 
-  it('checkAndRecord atomically checks and records without mutating state on rejection', () => {
-    const budget = createVoiceSessionBudget({ maxAudioInputSeconds: 0.5 });
-
-    expect(budget.checkAndRecord?.({ audioInputSeconds: 0.2 })).toEqual({ allowed: true });
-    expect(budget.state.audioInputSeconds).toBeCloseTo(0.2);
-
-    expect(budget.checkAndRecord?.({ audioInputSeconds: 0.25 })).toEqual({ allowed: true });
-    expect(budget.state.audioInputSeconds).toBeCloseTo(0.45);
-
-    const rejected = budget.checkAndRecord?.({ audioInputSeconds: 0.1 });
-    expect(rejected).toEqual({
-      allowed: false,
-      reason: 'Voice session exceeded audio input cap (0.5).',
+  it('snapshots each usage and config property once so changing getters cannot cause TOCTOU', () => {
+    let configReads = 0;
+    const budget = createVoiceSessionBudget({
+      get maxAudioInputSeconds() {
+        configReads += 1;
+        return configReads === 1 ? 1 : 1000;
+      },
     });
-    expect(budget.state.audioInputSeconds).toBeCloseTo(0.45);
+    expect(configReads).toBe(1);
+    expect(budget.config.maxAudioInputSeconds).toBe(1);
 
-    const invalid = budget.checkAndRecord?.({ audioInputSeconds: -1 });
-    expect(invalid).toEqual({ allowed: false, reason: 'Invalid voice usage' });
-    expect(budget.state.audioInputSeconds).toBeCloseTo(0.45);
+    // Getter returns 0.01 on first read, 10 on second read: check() must read once.
+    let checkReads = 0;
+    const checkUsage = {
+      get audioInputSeconds() {
+        checkReads += 1;
+        return checkReads === 1 ? 0.01 : 10;
+      },
+    };
+    expect(budget.check(checkUsage)).toEqual({ allowed: true });
+    expect(checkReads).toBe(1);
+
+    // Getter returns 10 on first read, 0.01 on second read: check() must reject using the first read.
+    let rejectReads = 0;
+    const rejectUsage = {
+      get audioInputSeconds() {
+        rejectReads += 1;
+        return rejectReads === 1 ? 10 : 0.01;
+      },
+    };
+    expect(budget.check(rejectUsage)).toEqual({
+      allowed: false,
+      reason: 'Voice session exceeded audio input cap (1).',
+    });
+    expect(rejectReads).toBe(1);
+
+    // Getter returns 0.25 on first read, 10 on second read: record() must read once and apply 0.25.
+    let recordReads = 0;
+    const recordUsage = {
+      get audioInputSeconds() {
+        recordReads += 1;
+        return recordReads === 1 ? 0.25 : 10;
+      },
+    };
+    const recorded = budget.record(recordUsage);
+    expect(recordReads).toBe(1);
+    expect(recorded.audioInputSeconds).toBeCloseTo(0.25);
+    expect(budget.state.audioInputSeconds).toBeCloseTo(0.25);
+  });
+
+  it('rejects thenable usage and config objects via Zod validation', () => {
+    const budget = createVoiceSessionBudget({ maxAudioInputSeconds: 100 });
+    class CustomThenable {
+      then() {}
+      catch() {}
+    }
+    const thenables: [string, unknown][] = [
+      ['enumerable thenable', { then() {} }],
+      ['class promise-like (prototype then/catch)', new CustomThenable()],
+      [
+        'non-enumerable then/catch object',
+        Object.defineProperties({}, { then: { value: () => {} }, catch: { value: () => {} } }),
+      ],
+      [
+        'usage with then method',
+        {
+          audioInputSeconds: 1,
+          then() {},
+        },
+      ],
+    ];
+
+    for (const [label, thenable] of thenables) {
+      expect(referenceZodSchema.safeParse(thenable).success, `zod(${label})`).toBe(false);
+      expect(budget.check(thenable as never), `check(${label})`).toEqual({
+        allowed: false,
+        reason: 'Invalid voice usage',
+      });
+      expect(() => budget.record(thenable as never), `record(${label})`).toThrow(PlumbusError);
+      expect(() => createVoiceSessionBudget(thenable as never), `create(${label})`).toThrow(
+        PlumbusError,
+      );
+    }
   });
 
   it('maintains exact validation parity with Zod z.record on adversarial inputs', () => {
@@ -97,6 +161,8 @@ describe('createVoiceSessionBudget', () => {
       ['Map', new Map()],
       ['Set', new Set()],
       ['Promise', Promise.resolve()],
+      ['enumerable thenable', { then() {} }],
+      ['non-enumerable thenable', Object.defineProperty({}, 'then', { value: () => {} })],
       ['NaN field', { audioInputSeconds: Number.NaN }],
       ['Infinity field', { audioInputSeconds: Number.POSITIVE_INFINITY }],
       ['-Infinity field', { audioInputSeconds: Number.NEGATIVE_INFINITY }],
@@ -119,9 +185,6 @@ describe('createVoiceSessionBudget', () => {
       const zodValid = referenceZodSchema.safeParse(input).success;
       const checkResult = budget.check(input as never);
       expect(checkResult.allowed, `check(${label})`).toBe(zodValid);
-
-      const checkAndRecordResult = budget.checkAndRecord?.(input as never);
-      expect(checkAndRecordResult?.allowed, `checkAndRecord(${label})`).toBe(zodValid);
 
       if (zodValid) {
         expect(() => createVoiceSessionBudget(input as never), `create(${label})`).not.toThrow();

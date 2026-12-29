@@ -312,7 +312,9 @@ a single hidden `HTMLMediaElement` attached to the subscribed agent track
 (canonical LiveKit playback). Reconnects and duplicate `TrackSubscribed` events
 remove stale sinks before attaching the next one. Optional `onAudioChunk`
 receives resampled 16 kHz mono PCM16 for diagnostics/visualization only — it must
-not be the audible playback path.
+not be the audible playback path. `normalizeBrowserCapturedPcm16()` fuses float32
+clamping, `NaN`-to-`0` normalization, linear resampling to 16 kHz mono, and PCM16
+quantization into a single pass without intermediate PCM buffers.
 
 ## Long answers and TTS word boundaries
 
@@ -333,3 +335,5 @@ The Soniox adapter reports connection and SDK errors, clears rejected connection
 Both worker transports divide provider PCM into at most 20 ms LiveKit frames. A provider can return several seconds of audio in one chunk; passing that chunk to one `AudioSource.captureFrame` can exceed the native queue capacity and stall permanently after the first audio block. Framing preserves PCM samples, rate, channels and ordering; incomplete sample bytes carry into the next chunk and reset on disconnect. It does not split TTS text, add silence or synthesize again. The bug reproduced in a real browser call with Deepdub 3.3 and a complete reply. Regression tests cover long chunks, odd byte boundaries, stereo alignment and concurrent publication.
 
 Each emitted frame owns its sample buffer: rtc-node marshals the underlying buffer from offset zero, so a subarray view would replay earlier samples. Regression checks exercise that native buffer contract as well as logical sample order.
+
+On the inbound path, `forwardRemoteAudio` and `LiveKitTransportProvider` wrap each received LiveKit `AudioFrame.data` buffer with a zero-copy `Uint8Array` view (`new Uint8Array(data.buffer, data.byteOffset, data.byteLength)`) rather than slicing/copying per frame. Because these views share the underlying `ArrayBuffer` (and may carry a non-zero `byteOffset`), they are **not** transferable via `structuredClone(chunk, { transfer: [chunk.buffer] })` — any downstream consumer that needs exclusive buffer ownership or transferability must copy first (for example `chunk.slice()`).

@@ -82,11 +82,29 @@ describe('LiveKit client session helpers', () => {
       resampledAdversarial.byteOffset,
       resampledAdversarial.byteLength / 2,
     );
-    expect(resampledView.length).toBeGreaterThan(0);
-    for (const sample of resampledView) {
-      expect(sample).toBeGreaterThanOrEqual(-32768);
-      expect(sample).toBeLessThanOrEqual(32767);
-    }
+    // 8 input samples -> 3 output frames (pos 0, 3.5, 7):
+    // pos 0: -1 -> -32767; pos 3.5: mid(NaN->0, 1) = 0.5 -> 16384; pos 7: -Inf->-1 -> -32767.
+    expect(Array.from(resampledView)).toEqual([-32767, 16384, -32767]);
+
+    // Valid samples adjacent to NaN at zero fractional weight must NOT be corrupted to silence.
+    const nanAdjacent = new Float32Array([1, Number.NaN, 0.5, Number.NaN, -0.5, Number.NaN, -1]);
+    const nanAdjacentOut = normalizeBrowserCapturedPcm16(nanAdjacent, 32_000);
+    const nanAdjacentView = new Int16Array(
+      nanAdjacentOut.buffer,
+      nanAdjacentOut.byteOffset,
+      nanAdjacentOut.byteLength / 2,
+    );
+    expect(Array.from(nanAdjacentView)).toEqual([32767, 16384, -16384, -32767]);
+
+    // Fractional interpolation against NaN treats NaN as 0.
+    const nanInterp = new Float32Array([1, Number.NaN, -1]);
+    const nanInterpOut = normalizeBrowserCapturedPcm16(nanInterp, 8_000);
+    const nanInterpView = new Int16Array(
+      nanInterpOut.buffer,
+      nanInterpOut.byteOffset,
+      nanInterpOut.byteLength / 2,
+    );
+    expect(Array.from(nanInterpView)).toEqual([32767, 19660, 6553, -6553, -19660, -32767]);
 
     const emptyResampled = normalizeBrowserCapturedPcm16(new Float32Array(0), 48_000);
     expect(emptyResampled.byteLength).toBe(2);

@@ -603,7 +603,7 @@ describe('Deepdub TTS via @deepdub/node SDK', () => {
       expect(disconnects).toBe(0);
     });
 
-    it('abortAll retires BOTH overlapping lookahead streams cleanly on barge-in', async () => {
+    it('abortAll retires BOTH overlapping streams cleanly on barge-in', async () => {
       const state = {
         disconnects: 0,
         onChunks: [] as Array<(c: Uint8Array) => void>,
@@ -644,6 +644,166 @@ describe('Deepdub TTS via @deepdub/node SDK', () => {
       expect(next1.done).toBe(true);
       expect(next2.done).toBe(true);
       expect(state.disconnects).toBe(1);
+    });
+
+    it('cancelling one overlapping stream via AbortSignal retires its sibling instead of hanging', async () => {
+      const state = {
+        disconnects: 0,
+        onChunks: [] as Array<(c: Uint8Array) => void>,
+      };
+      const factory = () => ({
+        async connect() {
+          return {};
+        },
+        generateToBuffer(_text: string, params: Record<string, unknown> = {}) {
+          const onChunk = params.onChunk as (c: Uint8Array) => void;
+          state.onChunks.push(onChunk);
+          onChunk(new Uint8Array([state.onChunks.length, 1, 2, 3]));
+          return new Promise(() => undefined);
+        },
+        disconnect() {
+          state.disconnects += 1;
+        },
+      });
+
+      const provider = createDeepdubProvider(factory, { targetGender: 'female' });
+      const controller1 = new AbortController();
+      const stream1 = provider.synthesizeStream('sentence one', undefined, controller1.signal);
+      const stream2 = provider.synthesizeStream('sentence two', undefined);
+
+      expect((await stream1.next()).done).toBe(false);
+      expect((await stream2.next()).done).toBe(false);
+
+      // Start waiting on stream2 BEFORE stream1 aborts and disconnects the shared client.
+      const pendingStream2Next = stream2.next();
+      controller1.abort();
+
+      const [next1, next2] = await Promise.all([stream1.next(), pendingStream2Next]);
+      expect(next1.done).toBe(true);
+      expect(next2.done).toBe(true);
+      expect(state.disconnects).toBe(1);
+    });
+
+    it('early iterator return() on one overlapping stream disconnects once and wakes its sibling', async () => {
+      const state = {
+        disconnects: 0,
+        onChunks: [] as Array<(c: Uint8Array) => void>,
+      };
+      const factory = () => ({
+        async connect() {
+          return {};
+        },
+        generateToBuffer(_text: string, params: Record<string, unknown> = {}) {
+          const onChunk = params.onChunk as (c: Uint8Array) => void;
+          state.onChunks.push(onChunk);
+          onChunk(new Uint8Array([state.onChunks.length, 9, 9]));
+          return new Promise(() => undefined);
+        },
+        disconnect() {
+          state.disconnects += 1;
+        },
+      });
+
+      const provider = createDeepdubProvider(factory, { targetGender: 'female' });
+      const stream1 = provider.synthesizeStream('sentence one', undefined);
+      const stream2 = provider.synthesizeStream('sentence two', undefined);
+
+      expect((await stream1.next()).done).toBe(false);
+      expect((await stream2.next()).done).toBe(false);
+
+      const pendingStream2Next = stream2.next();
+      const returned1 = await stream1.return(undefined);
+      const next2 = await pendingStream2Next;
+
+      expect(returned1.done).toBe(true);
+      expect(next2.done).toBe(true);
+      expect(state.disconnects).toBe(1);
+    });
+
+    it('abortAll discards remaining queued chunks on a settled-but-undrained stream without closing the socket', async () => {
+      let disconnects = 0;
+      const factory = () => ({
+        async connect() {
+          return {};
+        },
+        async generateToBuffer(_text: string, params: Record<string, unknown> = {}) {
+          const onChunk = params.onChunk as (c: Uint8Array) => void;
+          onChunk(new Uint8Array([1, 2]));
+          onChunk(new Uint8Array([3, 4]));
+          onChunk(new Uint8Array([5, 6]));
+          return new Uint8Array(6);
+        },
+        disconnect() {
+          disconnects += 1;
+        },
+      });
+
+      const provider = createDeepdubProvider(factory, { targetGender: 'female' });
+      const stream = provider.synthesizeStream('already settled', undefined);
+
+      // Pull only the first chunk; generation has already settled with 2 more chunks buffered.
+      const first = await stream.next();
+      expect(first.done).toBe(false);
+      expect(Array.from(first.value as Uint8Array)).toEqual([1, 2]);
+      await Promise.resolve();
+
+      await provider.abortAll?.();
+
+      // Stale buffered chunks must be discarded, while the clean socket stays open for reuse.
+      const afterAbort = await stream.next();
+      expect(afterAbort.done).toBe(true);
+      expect(disconnects).toBe(0);
+    });
+
+    it('handles overlapping disconnects cleanly and reconnects for the next turn', async () => {
+      let connects = 0;
+      let disconnects = 0;
+      const factory = () => ({
+        async connect() {
+          connects += 1;
+          return {};
+        },
+        generateToBuffer(_text: string, params: Record<string, unknown> = {}) {
+          const onChunk = params.onChunk as (c: Uint8Array) => void;
+          onChunk(new Uint8Array([connects, 7]));
+          if (connects === 1) {
+            return new Promise(() => undefined);
+          }
+          return Promise.resolve(new Uint8Array([connects, 7]));
+        },
+        disconnect() {
+          disconnects += 1;
+        },
+      });
+
+      const provider = createDeepdubProvider(factory, { targetGender: 'female' });
+      const c1 = new AbortController();
+      const c2 = new AbortController();
+      const stream1 = provider.synthesizeStream('one', undefined, c1.signal);
+      const stream2 = provider.synthesizeStream('two', undefined, c2.signal);
+
+      expect((await stream1.next()).done).toBe(false);
+      expect((await stream2.next()).done).toBe(false);
+
+      // Overlapping cancellations + abortAll + flush must disconnect the shared client only once.
+      c1.abort();
+      c2.abort();
+      await provider.abortAll?.();
+      await provider.flush?.();
+
+      const [r1, r2] = await Promise.all([stream1.next(), stream2.next()]);
+      expect(r1.done).toBe(true);
+      expect(r2.done).toBe(true);
+      expect(disconnects).toBe(1);
+
+      // Next turn opens a fresh socket and completes normally.
+      const chunks: Uint8Array[] = [];
+      for await (const chunk of provider.synthesizeStream('fresh turn', undefined)) {
+        chunks.push(chunk);
+      }
+      expect(connects).toBe(2);
+      expect(chunks).toHaveLength(1);
+      expect(Array.from(chunks[0] ?? [])).toEqual([2, 7]);
     });
 
     it('drains a 5,000-chunk burst in exact FIFO order through the head-index queue', async () => {

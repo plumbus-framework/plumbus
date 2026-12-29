@@ -117,9 +117,9 @@ export function normalizeBrowserCapturedPcm16(
       const leftIndex = pos | 0;
       const rightIndex = leftIndex < lastIndex ? leftIndex + 1 : lastIndex;
       const rawLeft = samples[leftIndex] ?? 0;
-      const left = rawLeft > 1 ? 1 : rawLeft < -1 ? -1 : rawLeft;
+      const left = Number.isNaN(rawLeft) ? 0 : rawLeft > 1 ? 1 : rawLeft < -1 ? -1 : rawLeft;
       const rawRight = samples[rightIndex] ?? 0;
-      const right = rawRight > 1 ? 1 : rawRight < -1 ? -1 : rawRight;
+      const right = Number.isNaN(rawRight) ? 0 : rawRight > 1 ? 1 : rawRight < -1 ? -1 : rawRight;
       const v = left + (right - left) * (pos - leftIndex);
       out[outFrame] =
         v >= 1 ? 32_767 : v <= -1 ? -32_767 : (v * 32_767 + (v >= 0 ? 0.5 : -0.5)) | 0;
@@ -134,9 +134,9 @@ export function normalizeBrowserCapturedPcm16(
     const leftIndex = pos | 0;
     const rightIndex = leftIndex < lastIndex ? leftIndex + 1 : lastIndex;
     const rawLeft = samples[leftIndex] ?? 0;
-    const left = rawLeft > 1 ? 1 : rawLeft < -1 ? -1 : rawLeft;
+    const left = Number.isNaN(rawLeft) ? 0 : rawLeft > 1 ? 1 : rawLeft < -1 ? -1 : rawLeft;
     const rawRight = samples[rightIndex] ?? 0;
-    const right = rawRight > 1 ? 1 : rawRight < -1 ? -1 : rawRight;
+    const right = Number.isNaN(rawRight) ? 0 : rawRight > 1 ? 1 : rawRight < -1 ? -1 : rawRight;
     const v = left + (right - left) * (pos - leftIndex);
     const quantized =
       v >= 1 ? 32_767 : v <= -1 ? -32_767 : (v * 32_767 + (v >= 0 ? 0.5 : -0.5)) | 0;

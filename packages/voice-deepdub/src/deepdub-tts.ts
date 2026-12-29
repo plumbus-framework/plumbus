@@ -51,8 +51,12 @@ class DeepdubTTSProvider implements TTSProvider {
   #client: DeepdubSdkClient | undefined;
   #connectPromise: Promise<DeepdubSdkClient> | undefined;
   #lastUsedAt = 0;
-  /** Cancels any replies currently being synthesized (including lookahead streams). */
-  readonly #activeRetires = new Set<() => void>();
+  /** Cancels any replies currently being synthesized (including overlapping streams). */
+  readonly #activeStreams = new Set<{
+    retire: () => void;
+    getClient: () => DeepdubSdkClient | undefined;
+    isSettled: () => boolean;
+  }>();
   readonly #reconnectDelayMs: number;
   readonly #idleReconnectMs: number;
 
@@ -138,6 +142,10 @@ class DeepdubTTSProvider implements TTSProvider {
       return;
     }
 
+    if (signal?.aborted) {
+      return;
+    }
+
     const options = this.#buildGenerationParams(params);
 
     const queue: Array<Uint8Array | undefined> = [];
@@ -151,23 +159,30 @@ class DeepdubTTSProvider implements TTSProvider {
     let activeClient: DeepdubSdkClient | undefined;
 
     // A cancelled reply (barge-in, abortAll, or the consumer leaving early) drops
-    // its queued audio and closes its socket. The SDK keeps buffering a whole
-    // reply until the server finishes it and has no cancel call, so closing the
-    // socket is what stops late audio piling up; the next reply reconnects.
+    // its queued audio and closes its socket if generation is still in flight.
+    // The SDK keeps buffering a whole reply until the server finishes it and has
+    // no cancel call, so closing the socket is what stops late audio piling up;
+    // the next reply reconnects.
+    const streamEntry = {
+      retire: () => retire(),
+      getClient: () => activeClient,
+      isSettled: () => generationSettled,
+    };
     const retire = () => {
-      if (retired || generationSettled) return;
+      if (retired) return;
       retired = true;
       finished = true;
       queue.length = 0;
       queueHead = 0;
-      this.#activeRetires.delete(retire);
+      signal?.removeEventListener('abort', retire);
+      this.#activeStreams.delete(streamEntry);
       wake?.();
-      if (activeClient && this.#client === activeClient) {
+      if (!generationSettled && activeClient && this.#client === activeClient) {
         this.#resetClient();
       }
     };
     signal?.addEventListener('abort', retire, { once: true });
-    this.#activeRetires.add(retire);
+    this.#activeStreams.add(streamEntry);
 
     const pushChunk = (chunk: Uint8Array) => {
       if (!chunk || chunk.length === 0) return;
@@ -190,13 +205,13 @@ class DeepdubTTSProvider implements TTSProvider {
       client = await this.#connectWithRetry(signal);
     } catch (error) {
       signal?.removeEventListener('abort', retire);
-      this.#activeRetires.delete(retire);
+      this.#activeStreams.delete(streamEntry);
       throw error;
     }
     // Cancelled while connecting: nothing was requested, so the socket stays for reuse.
     if (retired || signal?.aborted) {
       signal?.removeEventListener('abort', retire);
-      this.#activeRetires.delete(retire);
+      this.#activeStreams.delete(streamEntry);
       return;
     }
     activeClient = client;
@@ -247,6 +262,7 @@ class DeepdubTTSProvider implements TTSProvider {
             of: RECONNECT_ATTEMPTS,
             message: lastError.message,
           });
+          activeClient = undefined;
           this.#resetClient();
           try {
             const retryClient = await this.#getClient();
@@ -272,7 +288,7 @@ class DeepdubTTSProvider implements TTSProvider {
 
     try {
       while (true) {
-        if (signal?.aborted) return;
+        if (retired || signal?.aborted) return;
         if (queueHead < queue.length) {
           const chunk = queue[queueHead];
           queue[queueHead] = undefined;
@@ -306,9 +322,13 @@ class DeepdubTTSProvider implements TTSProvider {
         via: 'sdk',
       });
     } finally {
-      if (!generationSettled) retire();
+      if (!generationSettled) {
+        retire();
+      }
+      queue.length = 0;
+      queueHead = 0;
       signal?.removeEventListener('abort', retire);
-      this.#activeRetires.delete(retire);
+      this.#activeStreams.delete(streamEntry);
       void generation.catch(() => undefined);
     }
   }
@@ -316,8 +336,8 @@ class DeepdubTTSProvider implements TTSProvider {
   abortGeneration(): void {}
 
   abortAll(): void {
-    for (const retire of [...this.#activeRetires]) {
-      retire();
+    for (const stream of [...this.#activeStreams]) {
+      stream.retire();
     }
   }
 
@@ -332,6 +352,13 @@ class DeepdubTTSProvider implements TTSProvider {
     const client = this.#client;
     this.#client = undefined;
     this.#connectPromise = undefined;
+    if (client) {
+      for (const stream of [...this.#activeStreams]) {
+        if (stream.getClient() === client && !stream.isSettled()) {
+          stream.retire();
+        }
+      }
+    }
     try {
       client?.disconnect?.();
     } catch {
