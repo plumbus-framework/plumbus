@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { resolveRetryPolicy } from '../config/index.js';
+import { resolveRetryPolicy } from '../config/retry.js';
 import type {
   FlowDefinition,
   FlowRetryPolicy,
@@ -7,7 +7,7 @@ import type {
   FlowStep,
   FlowTrigger,
 } from '../types/flow.js';
-import { validateSchedule } from '../flows/index.js';
+import { validateSchedule } from '../flows/cron.js';
 import { deepFreeze } from '../types/deep-freeze.js';
 import { throwDefineValidationError } from './validation-error.js';
 

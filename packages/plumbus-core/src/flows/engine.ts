@@ -1290,7 +1290,15 @@ export function createFlowEngine(config: FlowEngineConfig) {
       );
     }
     const baseQuery = db
-      .select({ id: flowExecutionsTable.id, leaseToken: flowExecutionsTable.leaseToken })
+      .select({
+        id: flowExecutionsTable.id,
+        flowName: flowExecutionsTable.flowName,
+        currentStep: flowExecutionsTable.currentStep,
+        leaseToken: flowExecutionsTable.leaseToken,
+        waitKind: flowExecutionsTable.waitKind,
+        retryCount: flowExecutionsTable.retryCount,
+        correlationId: flowExecutionsTable.correlationId,
+      })
       .from(flowExecutionsTable)
       .where(
         and(
@@ -1303,16 +1311,124 @@ export function createFlowEngine(config: FlowEngineConfig) {
       options?.limit !== undefined
         ? await baseQuery.limit(Math.max(1, Math.floor(options.limit)))
         : await baseQuery;
-    const resumed: string[] = [];
+    if (waiting.length === 0) return [];
+
+    interface WaitingBatchItem {
+      id: string;
+      leaseToken: string | null;
+      correlationId: string | null;
+    }
+    interface WaitingGroup {
+      nextStep: string | undefined;
+      retryCount: number;
+      isNullToken: boolean;
+      rows: WaitingBatchItem[];
+    }
+
+    const groups = new Map<string, WaitingGroup>();
     for (const row of waiting) {
-      try {
-        await resumeExecution(row.id, signal, row.leaseToken, scope);
-        resumed.push(row.id);
-      } catch (error) {
-        if (!(error instanceof LeaseLostError)) throw error;
+      const flow = registry.get(row.flowName);
+      if (!flow) throw new Error(`Flow "${row.flowName}" not registered`);
+      const nextStep = getNextStepName(flow.steps, row.currentStep ?? '');
+      const nextRetryCount = row.waitKind === 'retry' ? row.retryCount : 0;
+      const isNullToken = row.leaseToken == null;
+      const key = `${nextStep ?? '\0NONE'}\0${nextRetryCount}\0${isNullToken ? 'null' : 'tok'}`;
+      let group = groups.get(key);
+      if (!group) {
+        group = { nextStep, retryCount: nextRetryCount, isNullToken, rows: [] };
+        groups.set(key, group);
+      }
+      group.rows.push({
+        id: row.id,
+        leaseToken: row.leaseToken,
+        correlationId: row.correlationId,
+      });
+    }
+
+    const RESUME_BATCH_SIZE = 500;
+    const WAKE_CONCURRENCY = 64;
+    const resumedRows: Array<{ id: string; correlationId: string | null }> = [];
+
+    for (const group of groups.values()) {
+      for (let i = 0; i < group.rows.length; i += RESUME_BATCH_SIZE) {
+        const chunk = group.rows.slice(i, i + RESUME_BATCH_SIZE);
+        const now = new Date();
+        const setPayload: FlowExecutionUpdate & { updatedAt: Date } = {
+          status: FlowStatus.Created,
+          currentStep: group.nextStep,
+          retryCount: group.retryCount,
+          ...(signal !== undefined ? { state: signal } : {}),
+          waitingForEvent: null,
+          wakeAt: null,
+          leaseOwner: null,
+          leaseToken: null,
+          leaseExpiresAt: null,
+          waitKind: null,
+          updatedAt: now,
+        };
+
+        const identityPredicate =
+          chunk.length === 1 && chunk[0]
+            ? and(
+                eq(flowExecutionsTable.id, chunk[0].id),
+                chunk[0].leaseToken
+                  ? eq(flowExecutionsTable.leaseToken, chunk[0].leaseToken)
+                  : isNull(flowExecutionsTable.leaseToken),
+              )
+            : group.isNullToken
+              ? and(
+                  inArray(
+                    flowExecutionsTable.id,
+                    chunk.map((item) => item.id),
+                  ),
+                  isNull(flowExecutionsTable.leaseToken),
+                )
+              : sql`(${flowExecutionsTable.id}, ${flowExecutionsTable.leaseToken}) IN (${sql.join(
+                  chunk.map((item) => sql`(${item.id}, ${item.leaseToken})`),
+                  sql`, `,
+                )})`;
+
+        const updateQuery = db
+          .update(flowExecutionsTable)
+          .set(setPayload)
+          .where(
+            and(
+              identityPredicate,
+              eq(flowExecutionsTable.status, FlowStatus.Waiting),
+              eq(flowExecutionsTable.waitingForEvent, eventType),
+              scope ? tenantPredicate(scope.tenantId) : undefined,
+            ),
+          );
+
+        if (typeof (updateQuery as { returning?: unknown }).returning === 'function') {
+          const updated = await updateQuery.returning({
+            id: flowExecutionsTable.id,
+            correlationId: flowExecutionsTable.correlationId,
+          });
+          for (const row of updated) {
+            resumedRows.push({ id: row.id, correlationId: row.correlationId });
+          }
+        } else {
+          const result = await updateQuery;
+          if (getRowsAffected(result) > 0) {
+            for (const item of chunk) {
+              resumedRows.push({ id: item.id, correlationId: item.correlationId });
+            }
+          }
+        }
       }
     }
-    return resumed;
+
+    if (onFlowStepEnqueue && resumedRows.length > 0) {
+      for (let i = 0; i < resumedRows.length; i += WAKE_CONCURRENCY) {
+        const wakeBatch = resumedRows.slice(i, i + WAKE_CONCURRENCY);
+        await Promise.all(
+          wakeBatch.map((item) => maybeEnqueueFlowStep(item.id, item.correlationId)),
+        );
+      }
+    }
+
+    return resumedRows.map((item) => item.id);
   }
 
   /**

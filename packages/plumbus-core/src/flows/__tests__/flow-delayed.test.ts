@@ -3,6 +3,7 @@ import { createInMemoryQueue } from '../../events/queue.js';
 import type { RedisClient } from '../../events/queue.js';
 import {
   createFlowDelayedPromoter,
+  FLOW_DELAYED_PROMOTE_SCRIPT,
   flowDelayedKey,
   scheduleDelayedFlowWake,
 } from '../flow-delayed.js';
@@ -159,5 +160,147 @@ describe('flow-delayed', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('uses atomic Lua eval when available and drains a full backlog in one promoteOnce()', async () => {
+    const zset = new Map<string, number>();
+    const pending: string[] = [];
+    const past = Date.now() - 5_000;
+    for (let i = 0; i < 125; i++) zset.set(`exec-${i}`, past - (125 - i));
+
+    const evalSpy = vi.fn(
+      async (script: string, options: { keys: string[]; arguments: string[] }) => {
+        expect(script).toBe(FLOW_DELAYED_PROMOTE_SCRIPT);
+        expect(options.keys).toEqual(['plumbus:test:flows:delayed', 'plumbus:test:flows:pending']);
+        const maxScore = Number(options.arguments[0]);
+        const limit = Number(options.arguments[1]);
+        const occurredAt = options.arguments[2];
+        const idPrefix = options.arguments[3];
+        const due = [...zset.entries()]
+          .filter(([, score]) => score <= maxScore)
+          .sort((a, b) => a[1] - b[1])
+          .slice(0, limit);
+        for (let i = 0; i < due.length; i++) {
+          const id = due[i]?.[0] ?? '';
+          zset.delete(id);
+          pending.unshift(
+            JSON.stringify({
+              id: `${idPrefix}-${i + 1}`,
+              eventType: `flow.step.${id}`,
+              version: '1',
+              occurredAt,
+              actor: 'system-flow-runner',
+              correlationId: id,
+              payload: { executionId: id },
+            }),
+          );
+        }
+        return due.length;
+      },
+    );
+
+    const client: RedisClient = {
+      lpush: vi.fn(async () => 0),
+      lrem: vi.fn(async () => 0),
+      lrange: vi.fn(async () => []),
+      eval: evalSpy,
+      quit: vi.fn(async () => 'OK'),
+    };
+
+    const promoter = createFlowDelayedPromoter({
+      client,
+      flowsPrefix: 'plumbus:test:flows',
+      flowsQueue: createInMemoryQueue(),
+      batchSize: 50,
+    });
+
+    const promoted = await promoter.promoteOnce();
+    expect(promoted).toBe(125);
+    expect(evalSpy).toHaveBeenCalledTimes(3); // 50 + 50 + 25
+    expect(zset.size).toBe(0);
+    expect(pending).toHaveLength(125);
+    const sample = JSON.parse(pending[0] ?? '{}') as Record<string, unknown>;
+    expect(sample).toMatchObject({
+      version: '1',
+      actor: 'system-flow-runner',
+    });
+  });
+
+  it('recovers cleanly with zero lost items when Redis drops mid-promotion', async () => {
+    const zset = new Map<string, number>();
+    const pending: string[] = [];
+    const past = Date.now() - 5_000;
+    for (let i = 0; i < 80; i++) zset.set(`exec-${i}`, past - (80 - i));
+
+    let calls = 0;
+    const client: RedisClient = {
+      lpush: vi.fn(async () => 0),
+      lrem: vi.fn(async () => 0),
+      lrange: vi.fn(async () => []),
+      eval: vi.fn(async (_script, options) => {
+        calls++;
+        if (calls === 2) throw new Error('ECONNRESET');
+        const limit = Number(options.arguments[1]);
+        const due = [...zset.entries()].sort((a, b) => a[1] - b[1]).slice(0, limit);
+        for (const [id] of due) {
+          zset.delete(id);
+          pending.unshift(id);
+        }
+        return due.length;
+      }),
+      quit: vi.fn(async () => 'OK'),
+    };
+
+    const promoter = createFlowDelayedPromoter({
+      client,
+      flowsPrefix: 'plumbus:test:flows',
+      flowsQueue: createInMemoryQueue(),
+      batchSize: 50,
+    });
+
+    await expect(promoter.promoteOnce()).rejects.toThrow('ECONNRESET');
+    expect(pending).toHaveLength(50);
+    expect(zset.size).toBe(30);
+
+    expect(await promoter.promoteOnce()).toBe(30);
+    expect(zset.size).toBe(0);
+    expect(new Set(pending).size).toBe(80);
+  });
+
+  it('restores item to ZSET in no-eval fallback when queue publish fails', async () => {
+    const client = mockRedisClient();
+    const prefix = 'plumbus:test:flows';
+    const past = Date.now() - 1_000;
+    await client.zadd?.(flowDelayedKey(prefix), past, 'exec-1');
+    await client.zadd?.(flowDelayedKey(prefix), past + 1, 'exec-2');
+
+    let failFirst = true;
+    const published: string[] = [];
+    const flakyQueue = {
+      async publish(env: { payload: unknown }) {
+        if (failFirst) {
+          failFirst = false;
+          throw new Error('EPIPE');
+        }
+        published.push((env.payload as { executionId: string }).executionId);
+      },
+      subscribe: () => () => {},
+      close: async () => {},
+    };
+
+    const promoter = createFlowDelayedPromoter({
+      client,
+      flowsPrefix: prefix,
+      flowsQueue: flakyQueue,
+      batchSize: 10,
+    });
+
+    await expect(promoter.promoteOnce()).rejects.toThrow('EPIPE');
+    // Both items remain safely in ZSET (exec-1 was restored after publish failed)
+    expect(client.store.get(flowDelayedKey(prefix))?.size).toBe(2);
+
+    expect(await promoter.promoteOnce()).toBe(2);
+    expect(published.sort()).toEqual(['exec-1', 'exec-2']);
+    expect(client.store.get(flowDelayedKey(prefix))?.size).toBe(0);
   });
 });
