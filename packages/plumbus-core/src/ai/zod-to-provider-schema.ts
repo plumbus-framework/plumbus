@@ -248,10 +248,34 @@ function normalizeSchemaNode(value: unknown, path: string, state: NormalizationS
   return schema;
 }
 
+const defaultSchemaCache = new WeakMap<z.ZodTypeAny, ProviderJsonSchemaResult>();
+const keepConstraintsSchemaCache = new WeakMap<z.ZodTypeAny, ProviderJsonSchemaResult>();
+
+function deepFreeze<T>(value: T): T {
+  if (typeof value !== 'object' || value === null || Object.isFrozen(value)) {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      deepFreeze(value[i]);
+    }
+  } else {
+    for (const child of Object.values(value as Record<string, unknown>)) {
+      deepFreeze(child);
+    }
+  }
+  return Object.freeze(value);
+}
+
 export function zodToProviderJsonSchema(
   zodSchema: z.ZodTypeAny,
   options: ProviderJsonSchemaOptions = {},
 ): ProviderJsonSchemaResult {
+  const keepConstraints = options.keepConstraints === true;
+  const cache = keepConstraints ? keepConstraintsSchemaCache : defaultSchemaCache;
+  const cached = cache.get(zodSchema);
+  if (cached) return cached;
+
   const raw = zodToJsonSchema(zodSchema, {
     $refStrategy: 'none',
     target: 'jsonSchema7',
@@ -259,7 +283,7 @@ export function zodToProviderJsonSchema(
 
   const state: NormalizationState = {
     promptName: options.promptName,
-    keepConstraints: options.keepConstraints === true,
+    keepConstraints,
     optionalParameterCount: 0,
     unionParameterCount: 0,
   };
@@ -281,9 +305,11 @@ export function zodToProviderJsonSchema(
     );
   }
 
-  return {
+  const result: ProviderJsonSchemaResult = deepFreeze({
     schema: normalized,
     optionalParameterCount: state.optionalParameterCount,
     unionParameterCount: state.unionParameterCount,
-  };
+  });
+  cache.set(zodSchema, result);
+  return result;
 }

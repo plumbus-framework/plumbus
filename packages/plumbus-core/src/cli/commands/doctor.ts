@@ -23,9 +23,10 @@ import { loadAppConfig, loadConfig } from '../../config/index.js';
 import { collectRequiredExtensions, postgresConnectionOptions } from '../../data/index.js';
 import { CapabilityRegistry } from '../../execution/capability-registry.js';
 import { buildMcpManifest, isMcpExposed } from '../../mcp/index.js';
-import { discoverResources } from '../discover.js';
+import { discoverResources, type DiscoveredResources } from '../discover.js';
 import { needsWorkerPool } from '../../runtime/bootstrap.js';
 import { capabilitySkillBasename } from '../utils.js';
+import type { PlumbusConfig } from '../../types/config.js';
 
 export interface DoctorCheck {
   name: string;
@@ -258,10 +259,12 @@ export function checkMcpAgentsConfigured(
 }
 
 /** FAIL if any capability is both exposeAs:['mcp'] and access.public:true. */
-export async function checkMcpPublicCapabilityFootgun(): Promise<DoctorCheck | null> {
+export async function checkMcpPublicCapabilityFootgun(
+  sharedResources?: DiscoveredResources | Promise<DiscoveredResources>,
+): Promise<DoctorCheck | null> {
   if (!isMcpInstalled()) return null;
   try {
-    const resources = await discoverResources();
+    const resources = await (sharedResources ?? discoverResources());
     const offenders = resources.capabilities
       .filter((c) => c.exposeAs?.includes('mcp') === true && c.access?.public === true)
       .map((c) => `${c.domain}.${c.name}`);
@@ -287,10 +290,12 @@ export async function checkMcpPublicCapabilityFootgun(): Promise<DoctorCheck | n
 }
 
 /** Warn if generated skill files drift from current MCP-exposed capabilities. */
-export async function checkMcpSkillFilesFresh(): Promise<DoctorCheck | null> {
+export async function checkMcpSkillFilesFresh(
+  sharedResources?: DiscoveredResources | Promise<DiscoveredResources>,
+): Promise<DoctorCheck | null> {
   if (!isMcpInstalled()) return null;
   try {
-    const resources = await discoverResources();
+    const resources = await (sharedResources ?? discoverResources());
     const registry = new CapabilityRegistry();
     for (const cap of resources.capabilities) if (isMcpExposed(cap)) registry.register(cap);
     const manifest = buildMcpManifest(registry);
@@ -488,7 +493,7 @@ export function checkLegacyArtifacts(): DoctorCheck {
 }
 
 /** Check PostgreSQL connectivity */
-export async function checkPostgreSQL(): Promise<DoctorCheck> {
+export async function checkPostgreSQL(resolvedConfig?: PlumbusConfig): Promise<DoctorCheck> {
   try {
     const configPath = resolvePath('config', 'app.config.ts');
     if (!fs.existsSync(configPath)) {
@@ -499,8 +504,7 @@ export async function checkPostgreSQL(): Promise<DoctorCheck> {
       };
     }
     // Attempt a TCP connection to the configured host:port
-    const { loadAppConfig } = await import('../../config/index.js');
-    const config = await loadAppConfig();
+    const config = resolvedConfig ?? (await loadAppConfig());
     const net = await import('node:net');
     return await new Promise<DoctorCheck>((resolve) => {
       const socket = new net.Socket();
@@ -541,13 +545,15 @@ export async function checkPostgreSQL(): Promise<DoctorCheck> {
 }
 
 /** Warn when split API deploy has background work but no colocated worker. */
-export async function checkSplitDeployWorker(): Promise<DoctorCheck> {
+export async function checkSplitDeployWorker(
+  sharedResources?: DiscoveredResources | Promise<DiscoveredResources>,
+): Promise<DoctorCheck> {
   try {
     const role = process.env.PLUMBUS_RUNTIME_ROLE?.toLowerCase();
     if (role !== 'api') {
       return { name: 'split-deploy', status: 'ok', message: 'Runtime role is not api-only' };
     }
-    const resources = await discoverResources();
+    const resources = await (sharedResources ?? discoverResources());
     if (!needsWorkerPool(resources)) {
       return {
         name: 'split-deploy',
@@ -567,9 +573,11 @@ export async function checkSplitDeployWorker(): Promise<DoctorCheck> {
 }
 
 /** Warn when eventHandler capabilities lack trigger.event. */
-export async function checkEventHandlerTriggers(): Promise<DoctorCheck> {
+export async function checkEventHandlerTriggers(
+  sharedResources?: DiscoveredResources | Promise<DiscoveredResources>,
+): Promise<DoctorCheck> {
   try {
-    const resources = await discoverResources();
+    const resources = await (sharedResources ?? discoverResources());
     const missing = resources.capabilities.filter(
       (cap) => cap.kind === 'eventHandler' && !cap.trigger?.event,
     );
@@ -629,14 +637,13 @@ export function checkProductionQueueBackend(config = loadConfig()): DoctorCheck 
 }
 
 /** Check Redis connectivity */
-export async function checkRedis(): Promise<DoctorCheck> {
+export async function checkRedis(resolvedConfig?: PlumbusConfig): Promise<DoctorCheck> {
   try {
     const configPath = resolvePath('config', 'app.config.ts');
     if (!fs.existsSync(configPath)) {
       return { name: 'redis', status: 'warn', message: 'Config not found — cannot test Redis' };
     }
-    const { loadAppConfig } = await import('../../config/index.js');
-    const config = await loadAppConfig();
+    const config = resolvedConfig ?? (await loadAppConfig());
     const net = await import('node:net');
     return await new Promise<DoctorCheck>((resolve) => {
       const socket = new net.Socket();
@@ -691,9 +698,12 @@ export function runDoctorChecks(resolvedConfig = loadConfig()): DoctorCheck[] {
 }
 
 /** Check that PostgreSQL extensions required by entity indexes (e.g. pg_trgm) are installed. */
-export async function checkRequiredPostgresExtensions(): Promise<DoctorCheck | null> {
+export async function checkRequiredPostgresExtensions(options?: {
+  config?: PlumbusConfig;
+  resources?: DiscoveredResources | Promise<DiscoveredResources>;
+}): Promise<DoctorCheck | null> {
   try {
-    const resources = await discoverResources();
+    const resources = await (options?.resources ?? discoverResources());
     const required = collectRequiredExtensions(resources.entities);
     if (required.length === 0) {
       return null;
@@ -708,7 +718,7 @@ export async function checkRequiredPostgresExtensions(): Promise<DoctorCheck | n
       };
     }
 
-    const config = await loadAppConfig();
+    const config = options?.config ?? (await loadAppConfig());
     const postgres = (await import('postgres')).default;
     const pgSql = postgres({
       ...postgresConnectionOptions(config.database),
@@ -751,7 +761,11 @@ export async function checkRequiredPostgresExtensions(): Promise<DoctorCheck | n
 
 /** Run all doctor checks including async connectivity tests */
 export async function runFullDoctorChecks(): Promise<DoctorCheck[]> {
-  const syncChecks = runDoctorChecks(await loadAppConfig());
+  const appConfig = await loadAppConfig();
+  const syncChecks = runDoctorChecks(appConfig);
+  const sharedResources = discoverResources();
+  // Prevent unhandled rejection warnings before individual checks catch discovery errors.
+  sharedResources.catch(() => {});
   const [
     pgCheck,
     pgExtensionsCheck,
@@ -761,13 +775,13 @@ export async function runFullDoctorChecks(): Promise<DoctorCheck[]> {
     splitDeploy,
     eventHandlers,
   ] = await Promise.all([
-    checkPostgreSQL(),
-    checkRequiredPostgresExtensions(),
-    checkRedis(),
-    checkMcpPublicCapabilityFootgun(),
-    checkMcpSkillFilesFresh(),
-    checkSplitDeployWorker(),
-    checkEventHandlerTriggers(),
+    checkPostgreSQL(appConfig),
+    checkRequiredPostgresExtensions({ config: appConfig, resources: sharedResources }),
+    checkRedis(appConfig),
+    checkMcpPublicCapabilityFootgun(sharedResources),
+    checkMcpSkillFilesFresh(sharedResources),
+    checkSplitDeployWorker(sharedResources),
+    checkEventHandlerTriggers(sharedResources),
   ]);
   const optionalAsync = [pgExtensionsCheck, mcpPublicCheck, mcpSkillsCheck].filter(
     (c): c is DoctorCheck => c !== null,
