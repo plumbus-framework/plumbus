@@ -1,6 +1,7 @@
-import { runDecision, type DecisionQuestion } from '@plumbus/ai-decision';
+import { runDecision, type DecisionQuestion, type DecisionQuestions } from '@plumbus/ai-decision';
 import { describe, expect, it, vi } from 'vitest';
 import { createOpenAIDecisionAdapter, DecisionProviderError } from '../index.js';
+import { parseOpenAIWireResponse } from '../openai-adapter.js';
 
 const request = {
   state: 'I was charged twice. Please refund the duplicate charge.',
@@ -476,5 +477,422 @@ describe('OpenAI decision adapter', () => {
     expect(() => createOpenAIDecisionAdapter(config)).toThrow(
       expect.objectContaining({ kind: 'configuration' }),
     );
+  });
+
+  describe('single-pass wire validation parity and bad conditions', () => {
+    const costStub = (model: string, u: { inputTokens: number }) =>
+      model === 'gpt-6-luna' ? (u.inputTokens / 1_000_000) * 0.1 : null;
+
+    it('handles structured object criteria for score questions and trims model whitespace', async () => {
+      const structuredRequest = {
+        state: 'Great service!',
+        questions: {
+          sentiment: {
+            type: 'score',
+            instructions: 'Rate sentiment',
+            criteria: [{ label: 'bad' }, { label: 'neutral' }, { label: 'good' }],
+          },
+        },
+      } as const;
+      const structuredWire = {
+        model: '  gpt-6-luna  ',
+        usage,
+        answers: [
+          {
+            type: 'score',
+            name: 'sentiment',
+            score: 1.6,
+            confidence: 0.75,
+            probabilities: [
+              { value: 0, label: '{"label":"bad"}', probability: 0.1 },
+              { value: 1, label: '{"label":"neutral"}', probability: 0.2 },
+              { value: 2, label: '{"label":"good"}', probability: 0.7 },
+            ],
+          },
+        ],
+      };
+      const result = await createOpenAIDecisionAdapter({
+        apiKey: 'sk-test',
+        fetch: respond(structuredWire),
+      }).decide(structuredRequest);
+      expect(result.model).toBe('gpt-6-luna');
+      expect(result.cost).toBeCloseTo(0.0001, 12);
+      expect(result.answers.sentiment).toEqual({
+        type: 'score',
+        score: 1.6,
+        confidence: 0.75,
+        probabilities: { 0: 0.1, 1: 0.2, 2: 0.7 },
+        legend: { 0: { label: 'bad' }, 1: { label: 'neutral' }, 2: { label: 'good' } },
+      });
+    });
+
+    it.each<[string, unknown]>([
+      ['missing answers', { model: 'gpt-6-luna', usage }],
+      ['null answers', { model: 'gpt-6-luna', usage, answers: null }],
+      ['object answers', { model: 'gpt-6-luna', usage, answers: {} }],
+      ['string answers', { model: 'gpt-6-luna', usage, answers: 'bad' }],
+      [
+        'answers exceeding 256 limit',
+        { model: 'gpt-6-luna', usage, answers: Array.from({ length: 257 }, () => answers[2]) },
+      ],
+      ['trimmed model with bad answers', { model: '  gpt-6-luna  ', usage, answers: null }],
+    ])('preserves model, usage, and cost when envelope is malformed (%s)', async (_label, badWire) => {
+      const error = await createOpenAIDecisionAdapter({
+        apiKey: 'sk-test',
+        fetch: respond(badWire),
+      })
+        .decide(request)
+        .catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(DecisionProviderError);
+      expect(error).toMatchObject({
+        kind: 'invalid_response',
+        message: 'Invalid OpenAI decision response envelope',
+        model: 'gpt-6-luna',
+        usage: { inputTokens: 1000, outputTokens: 0, totalTokens: 1000 },
+      });
+      expect((error as DecisionProviderError).cost).toBeCloseTo(0.0001, 12);
+    });
+
+    it.each<[string, unknown]>([
+      [
+        'NaN input_tokens',
+        { model: 'gpt-6-luna', usage: { input_tokens: Number.NaN, output_tokens: 0 }, answers },
+      ],
+      [
+        'Infinity input_tokens',
+        {
+          model: 'gpt-6-luna',
+          usage: { input_tokens: Number.POSITIVE_INFINITY, output_tokens: 0 },
+          answers,
+        },
+      ],
+      [
+        '-Infinity output_tokens',
+        {
+          model: 'gpt-6-luna',
+          usage: { input_tokens: 10, output_tokens: Number.NEGATIVE_INFINITY },
+          answers,
+        },
+      ],
+      [
+        'negative input_tokens',
+        { model: 'gpt-6-luna', usage: { input_tokens: -1, output_tokens: 0 }, answers },
+      ],
+      [
+        'negative output_tokens',
+        { model: 'gpt-6-luna', usage: { input_tokens: 10, output_tokens: -5 }, answers },
+      ],
+      [
+        'fractional token count',
+        { model: 'gpt-6-luna', usage: { input_tokens: 10.5, output_tokens: 0 }, answers },
+      ],
+      [
+        'unsafe integer token count',
+        {
+          model: 'gpt-6-luna',
+          usage: { input_tokens: Number.MAX_SAFE_INTEGER + 1, output_tokens: 0 },
+          answers,
+        },
+      ],
+      ['blank model string', { model: '   ', usage, answers }],
+      ['overlong model string (>512)', { model: 'm'.repeat(513), usage, answers }],
+      ['non-string model', { model: 123, usage, answers }],
+      ['array usage', { model: 'gpt-6-luna', usage: [], answers }],
+      ['null wire', null],
+      ['array wire', []],
+    ])('rejects invalid metadata (%s) without attaching billing metadata', (_label, badWire) => {
+      let caught: unknown;
+      try {
+        parseOpenAIWireResponse(badWire, request.questions, costStub);
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(DecisionProviderError);
+      expect(caught).toMatchObject({
+        kind: 'invalid_response',
+        message: 'Invalid OpenAI decision response envelope',
+      });
+      expect((caught as DecisionProviderError).model).toBeUndefined();
+      expect((caught as DecisionProviderError).usage).toBeUndefined();
+      expect((caught as DecisionProviderError).cost).toBeUndefined();
+    });
+
+    it('omits billing metadata when input_tokens + output_tokens overflows MAX_SAFE_INTEGER', () => {
+      let caught: unknown;
+      try {
+        parseOpenAIWireResponse(
+          {
+            model: 'gpt-6-luna',
+            usage: { input_tokens: Number.MAX_SAFE_INTEGER, output_tokens: 1 },
+            answers: null,
+          },
+          request.questions,
+          costStub,
+        );
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(DecisionProviderError);
+      expect((caught as DecisionProviderError).usage).toBeUndefined();
+      expect((caught as DecisionProviderError).model).toBeUndefined();
+    });
+
+    it.each<[string, unknown[]]>([
+      [
+        'NaN predicate probability',
+        [answers[0], answers[1], { type: 'predicate', name: 'refund', probability: Number.NaN }],
+      ],
+      [
+        'Infinity predicate probability',
+        [
+          answers[0],
+          answers[1],
+          { type: 'predicate', name: 'refund', probability: Number.POSITIVE_INFINITY },
+        ],
+      ],
+      [
+        'negative predicate probability',
+        [answers[0], answers[1], { type: 'predicate', name: 'refund', probability: -0.01 }],
+      ],
+      [
+        'NaN choice confidence',
+        [{ ...answers[0], confidence: Number.NaN }, answers[1], answers[2]],
+      ],
+      [
+        'out-of-range choice confidence',
+        [{ ...answers[0], confidence: 1.1 }, answers[1], answers[2]],
+      ],
+      [
+        'negative choice option probability',
+        [choiceWith('billing', ['billing', 1], ['technical', -0.1]), answers[1], answers[2]],
+      ],
+      [
+        'repeated zero-probability choice option',
+        [
+          choiceWith('billing', ['billing', 1], ['technical', 0], ['technical', 0]),
+          answers[1],
+          answers[2],
+        ],
+      ],
+      ['NaN score value', [answers[0], { ...answers[1], score: Number.NaN }, answers[2]]],
+      [
+        'Infinity score value',
+        [answers[0], { ...answers[1], score: Number.POSITIVE_INFINITY }, answers[2]],
+      ],
+      [
+        'negative score level index',
+        [
+          answers[0],
+          { ...answers[1], probabilities: [{ value: -1, label: 'Routine', probability: 1 }] },
+          answers[2],
+        ],
+      ],
+      [
+        'fractional score level index',
+        [
+          answers[0],
+          { ...answers[1], probabilities: [{ value: 0.5, label: 'Routine', probability: 1 }] },
+          answers[2],
+        ],
+      ],
+      [
+        'score probabilities > 10 entries',
+        [
+          answers[0],
+          {
+            ...answers[1],
+            probabilities: Array.from({ length: 11 }, () => ({
+              value: 0,
+              label: 'Routine',
+              probability: 0.1,
+            })),
+          },
+          answers[2],
+        ],
+      ],
+      ['non-string non-null refusal name', [answers[0], answers[1], { type: 'refusal', name: 42 }]],
+      [
+        'duplicate named refusal',
+        [answers[0], { type: 'refusal', name: 'refund' }, { type: 'refusal', name: 'refund' }],
+      ],
+      [
+        'refusal colliding with answered question',
+        [{ type: 'refusal', name: 'department' }, answers[0], answers[1]],
+      ],
+      [
+        'extra answer beyond question count',
+        [
+          answers[0],
+          answers[1],
+          answers[2],
+          { type: 'predicate', name: 'extra', probability: 0.5 },
+        ],
+      ],
+      [
+        'unknown answer type',
+        [answers[0], answers[1], { type: 'boolean', name: 'refund', value: true }],
+      ],
+      ['non-object answer element', [answers[0], answers[1], null]],
+    ])('rejects malformed answer (%s) while surfacing valid billing metadata', (_label, badAnswers) => {
+      let caught: unknown;
+      try {
+        parseOpenAIWireResponse(
+          { model: 'gpt-6-luna', usage, answers: badAnswers },
+          request.questions,
+          costStub,
+        );
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(DecisionProviderError);
+      expect(caught).toMatchObject({
+        kind: 'invalid_response',
+        message: 'OpenAI decision answers do not match the question contract',
+        model: 'gpt-6-luna',
+        usage: { inputTokens: 1000, outputTokens: 0, totalTokens: 1000 },
+        refusedQuestions: undefined,
+      });
+      expect((caught as DecisionProviderError).cost).toBeCloseTo(0.0001, 12);
+    });
+
+    it('rejects out-of-range score values through decide()', async () => {
+      for (const badScore of [-0.5, 3.5]) {
+        const fetch = respond({
+          ...wire,
+          answers: [answers[0], { ...answers[1], score: badScore }, answers[2]],
+        });
+        await expect(
+          createOpenAIDecisionAdapter({ apiKey: 'sk-test', fetch }).decide(request),
+        ).rejects.toMatchObject({
+          kind: 'invalid_response',
+          model: 'gpt-6-luna',
+          usage: { inputTokens: 1000 },
+        });
+      }
+    });
+
+    it('handles all questions refused (both named and unnamed)', async () => {
+      const fetch = respond({
+        ...wire,
+        answers: [
+          { type: 'refusal', name: 'department' },
+          { type: 'refusal', name: null },
+          { type: 'refusal', name: null },
+        ],
+      });
+      await expect(
+        createOpenAIDecisionAdapter({ apiKey: 'sk-test', fetch }).decide(request),
+      ).rejects.toMatchObject({
+        kind: 'invalid_response',
+        message: 'OpenAI refused to answer a decision question',
+        refusedQuestions: ['department', 'urgency', 'refund'],
+        model: 'gpt-6-luna',
+        usage: { inputTokens: 1000 },
+      });
+    });
+
+    it('validates a large 50-question mixed batch end-to-end', async () => {
+      const batchQuestions: Record<string, DecisionQuestion> = {};
+      const batchAnswers: unknown[] = [];
+      for (let i = 0; i < 50; i++) {
+        const mod = i % 3;
+        if (mod === 0) {
+          const name = `prob_${i}`;
+          batchQuestions[name] = {
+            type: 'probability',
+            instructions: `Predicate question ${i}`,
+          };
+          batchAnswers.push({
+            type: 'predicate',
+            name,
+            probability: Number(((i % 10) / 10).toFixed(2)),
+          });
+        } else if (mod === 1) {
+          const name = `choice_${i}`;
+          batchQuestions[name] = {
+            type: 'choice',
+            instructions: `Choice question ${i}`,
+            criteria: { a: 'Alpha', b: 'Beta', c: null },
+          };
+          // Alternate between full options and omitted zero-probability option
+          batchAnswers.push({
+            type: 'choice',
+            name,
+            choice: 'a',
+            confidence: 0.8,
+            probabilities:
+              i % 2 === 0
+                ? [
+                    { value: 'a', probability: 0.8 },
+                    { value: 'b', probability: 0.15 },
+                    { value: 'c', probability: 0.05 },
+                  ]
+                : [
+                    { value: 'a', probability: 0.8 },
+                    { value: 'b', probability: 0.2 },
+                  ],
+          });
+        } else {
+          const name = `score_${i}`;
+          const useObj = i % 2 === 0;
+          batchQuestions[name] = {
+            type: 'score',
+            instructions: `Score question ${i}`,
+            criteria: useObj
+              ? [{ tier: 'low' }, { tier: 'mid' }, { tier: 'high' }]
+              : ['low', 'mid', 'high'],
+          };
+          batchAnswers.push({
+            type: 'score',
+            name,
+            score: 1.5,
+            confidence: 0.7,
+            probabilities: [
+              { value: 0, label: useObj ? '{"tier":"low"}' : 'low', probability: 0.1 },
+              { value: 1, label: useObj ? '{"tier":"mid"}' : 'mid', probability: 0.3 },
+              { value: 2, label: useObj ? '{"tier":"high"}' : 'high', probability: 0.6 },
+            ],
+          });
+        }
+      }
+
+      const batchWire = {
+        model: 'gpt-6-luna',
+        usage: { input_tokens: 5000, output_tokens: 250 },
+        answers: batchAnswers,
+      };
+      const result = await createOpenAIDecisionAdapter({
+        apiKey: 'sk-test',
+        fetch: respond(batchWire),
+      }).decide({
+        state: { batchId: 'stress-50' },
+        questions: batchQuestions as DecisionQuestions,
+      });
+
+      expect(Object.keys(result.answers)).toHaveLength(50);
+      expect(result.usage).toEqual({ inputTokens: 5000, outputTokens: 250, totalTokens: 5250 });
+      expect(result.cost).toBeCloseTo(0.0005, 12);
+      expect(result.answers.prob_0).toEqual({ type: 'probability', probability: 0 });
+      expect(result.answers.choice_1).toMatchObject({
+        type: 'choice',
+        choice: 'a',
+        probabilities: { a: 0.8, b: 0.2, c: 0 },
+      });
+      expect(result.answers.choice_4).toMatchObject({
+        type: 'choice',
+        choice: 'a',
+        probabilities: { a: 0.8, b: 0.15, c: 0.05 },
+      });
+      expect(result.answers.score_2).toMatchObject({
+        type: 'score',
+        score: 1.5,
+        legend: { 0: { tier: 'low' }, 1: { tier: 'mid' }, 2: { tier: 'high' } },
+      });
+      expect(result.answers.score_5).toMatchObject({
+        type: 'score',
+        score: 1.5,
+        legend: { 0: 'low', 1: 'mid', 2: 'high' },
+      });
+    });
   });
 });

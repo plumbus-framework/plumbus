@@ -17,23 +17,44 @@ export interface LayaDecisionAdapterConfig extends DecisionHttpConfig {
   costPerRequestUsd?: number;
 }
 
+const LayaConfigSchema = z.object({
+  model: z.string().trim().min(1).max(256).default('auto'),
+  language: z.string().trim().min(1).max(64).optional(),
+  costPerRequestUsd: z.number().finite().nonnegative().optional(),
+});
+
+function isZodObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  if (proto === Object.prototype || proto === null) return true;
+  return (
+    !(value instanceof Date) &&
+    !(value instanceof Map) &&
+    !(value instanceof Set) &&
+    !(value instanceof Promise)
+  );
+}
+
+/** Exact-parity check for `z.object({ routing: z.object({}) })` without per-call Zod allocation. */
+export function hasRoutingIdentity(value: unknown): boolean {
+  return isZodObject(value) && isZodObject(value.routing);
+}
+
 /** Calls the persistent Python service shipped in this package's service/ directory. */
 export function createLayaDecisionAdapter(
   config: LayaDecisionAdapterConfig,
 ): DecisionProviderAdapter {
-  const settings = z
-    .object({
-      model: z.string().trim().min(1).max(256).default('auto'),
-      language: z.string().trim().min(1).max(64).optional(),
-      costPerRequestUsd: z.number().finite().nonnegative().optional(),
-    })
-    .safeParse(config);
+  const settings = LayaConfigSchema.safeParse(config);
   if (!settings.success)
     throw new DecisionProviderError(
       'laya',
       'configuration',
       'Invalid Laya model, language, or cost configuration',
     );
+  const defaultModel = settings.data.model;
+  const language = settings.data.language;
+  const cost = settings.data.costPerRequestUsd ?? null;
+  const costAvailable = cost !== null;
   const post = createDecisionHttpTransport('laya', config);
   return {
     name: 'laya',
@@ -41,13 +62,13 @@ export function createLayaDecisionAdapter(
     async decide(request) {
       const input = validateDecisionRequest(request, 'laya');
       const start = performance.now();
-      const model = input.model ?? settings.data.model;
+      const model = input.model ?? defaultModel;
       const wire = await post(
         {
           state: input.state,
           questions: toSystemOneQuestions(input.questions),
           ...(model === 'auto' ? {} : { model }),
-          ...(settings.data.language ? { lang: settings.data.language } : {}),
+          ...(language ? { lang: language } : {}),
         },
         input,
       );
@@ -59,12 +80,12 @@ export function createLayaDecisionAdapter(
           throw new DecisionProviderError('laya', error.kind, error.message, {
             model: error.model,
             usage: error.usage,
-            cost: settings.data.costPerRequestUsd ?? null,
+            cost,
           });
         }
         throw error;
       }
-      if (!z.object({ routing: z.object({}) }).safeParse(result).success) {
+      if (!hasRoutingIdentity(result)) {
         throw new DecisionProviderError(
           'laya',
           'invalid_response',
@@ -72,15 +93,14 @@ export function createLayaDecisionAdapter(
           {
             model: result.model,
             usage: result.usage,
-            cost: settings.data.costPerRequestUsd ?? null,
+            cost,
           },
         );
       }
-      const cost = settings.data.costPerRequestUsd ?? null;
       return {
         ...result,
         cost,
-        costAvailable: cost !== null,
+        costAvailable,
         latencyMs: performance.now() - start,
       };
     },
