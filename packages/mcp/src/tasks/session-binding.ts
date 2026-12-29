@@ -46,10 +46,20 @@ interface Binding {
   expiresAt: number;
 }
 
+interface SessionBucket {
+  /** All bound task ids for this session (insertion order = creation order). */
+  all: Set<string>;
+  /** Terminal & delivered task ids for this session (released first at the cap). */
+  terminalDelivered: Set<string>;
+  /** Terminal & undelivered task ids for this session (released second at the cap). */
+  terminalOther: Set<string>;
+}
+
 const bindings = new Map<string, Binding>();
-/** Live sessions → their bound task ids (insertion order = creation order). */
-const bySession = new Map<string, Set<string>>();
-let evictedCount = 0;
+/** Tracked sessions → their bound task id indexes. */
+const bySession = new Map<string, SessionBucket>();
+/** Force-evicted task ids in FIFO eviction order (size === count of evicted bindings). */
+const evictedOrder = new Set<string>();
 let lastSweep = 0;
 let maxPerSession = MAX_LIVE_TASKS_PER_SESSION;
 let ttlMs = DEFAULT_TASK_SESSION_BINDING_TTL_MS;
@@ -64,11 +74,18 @@ function removeBinding(taskId: string): void {
   const binding = bindings.get(taskId);
   if (!binding) return;
   bindings.delete(taskId);
-  if (binding.evicted) evictedCount--;
-  const ids = bySession.get(binding.sessionId);
-  if (ids) {
-    ids.delete(taskId);
-    if (ids.size === 0) bySession.delete(binding.sessionId);
+  if (binding.evicted) evictedOrder.delete(taskId);
+  const bucket = bySession.get(binding.sessionId);
+  if (bucket) {
+    bucket.all.delete(taskId);
+    if (binding.terminal) {
+      if (binding.delivered) {
+        bucket.terminalDelivered.delete(taskId);
+      } else {
+        bucket.terminalOther.delete(taskId);
+      }
+    }
+    if (bucket.all.size === 0) bySession.delete(binding.sessionId);
   }
 }
 
@@ -76,24 +93,29 @@ function isExpired(binding: Binding, now: number): boolean {
   return binding.evicted && now >= binding.expiresAt;
 }
 
-/** Drop expired bindings; a full pass at most once per {@link SWEEP_INTERVAL_MS}. */
+/** Drop expired bindings; a full pass over evicted bindings at most once per {@link SWEEP_INTERVAL_MS}. */
 function sweep(now: number): void {
   if (now - lastSweep < SWEEP_INTERVAL_MS) return;
   lastSweep = now;
-  for (const [taskId, binding] of bindings) if (isExpired(binding, now)) removeBinding(taskId);
+  for (const taskId of evictedOrder) {
+    const binding = bindings.get(taskId);
+    if (binding && isExpired(binding, now)) removeBinding(taskId);
+  }
 }
 
 /**
- * Release terminal bindings of `ids` until the session is below its cap: collected ones
+ * Release terminal bindings of `bucket` until the session is below its cap: collected ones
  * first, then the oldest other terminal ones. Live bindings are never released.
  */
-function releaseTerminal(ids: Set<string>, max: number): void {
-  for (const collectedOnly of [true, false]) {
-    for (const taskId of [...ids]) {
-      if (ids.size < max) return;
-      const binding = bindings.get(taskId);
-      if (binding?.terminal && (binding.delivered || !collectedOnly)) removeBinding(taskId);
-    }
+function releaseTerminal(bucket: SessionBucket, max: number): void {
+  if (bucket.all.size < max) return;
+  for (const taskId of bucket.terminalDelivered) {
+    removeBinding(taskId);
+    if (bucket.all.size < max) return;
+  }
+  for (const taskId of bucket.terminalOther) {
+    removeBinding(taskId);
+    if (bucket.all.size < max) return;
   }
 }
 
@@ -114,32 +136,41 @@ export async function reserveTaskBinding(
   const max = limit ?? maxPerSession;
   const now = Date.now();
   sweep(now);
-  let ids = bySession.get(sessionId);
-  if (ids && ids.size >= max) {
-    releaseTerminal(ids, max);
-    if (ids.size >= max) {
-      const unknown = [...ids].filter((id) => {
+  let bucket = bySession.get(sessionId);
+  if (bucket && bucket.all.size >= max) {
+    releaseTerminal(bucket, max);
+    if (bucket.all.size >= max) {
+      const unknown: string[] = [];
+      for (const id of bucket.all) {
         const binding = bindings.get(id);
-        return binding?.created === true && !binding.terminal;
-      });
+        if (binding?.created === true && !binding.terminal) unknown.push(id);
+      }
       try {
         const live = await liveAmong(unknown);
         for (const id of unknown) if (!live.has(id)) markTaskTerminal(id);
       } catch {
         /* fail closed: nothing reclaimed */
       }
-      ids = bySession.get(sessionId);
-      if (ids) releaseTerminal(ids, max);
+      bucket = bySession.get(sessionId);
+      if (bucket) releaseTerminal(bucket, max);
     }
   }
   // No await between this check and the insert: concurrent creations cannot overshoot.
-  ids = bySession.get(sessionId);
-  if (ids && ids.size >= max) return false;
-  if (!ids) {
-    ids = new Set();
-    bySession.set(sessionId, ids);
+  bucket = bySession.get(sessionId);
+  if (bucket && bucket.all.size >= max) return false;
+  if (bindings.has(taskId)) {
+    removeBinding(taskId);
+    bucket = bySession.get(sessionId);
   }
-  ids.add(taskId);
+  if (!bucket) {
+    bucket = {
+      all: new Set(),
+      terminalDelivered: new Set(),
+      terminalOther: new Set(),
+    };
+    bySession.set(sessionId, bucket);
+  }
+  bucket.all.add(taskId);
   bindings.set(taskId, {
     sessionId,
     created: false,
@@ -165,13 +196,21 @@ export function dropTaskBinding(taskId: string): void {
 /** The task reached a terminal status: its binding no longer counts against the cap. */
 export function markTaskTerminal(taskId: string): void {
   const binding = bindings.get(taskId);
-  if (binding) binding.terminal = true;
+  if (!binding || binding.terminal) return;
+  binding.terminal = true;
+  bySession.get(binding.sessionId)?.terminalOther.add(taskId);
 }
 
 /** The creating session collected the task's outcome: released first at the cap. */
 export function markTaskDelivered(taskId: string): void {
   const binding = bindings.get(taskId);
-  if (binding?.terminal) binding.delivered = true;
+  if (!binding || !binding.terminal || binding.delivered) return;
+  binding.delivered = true;
+  const bucket = bySession.get(binding.sessionId);
+  if (bucket) {
+    bucket.terminalOther.delete(taskId);
+    bucket.terminalDelivered.add(taskId);
+  }
 }
 
 /** Whether `sessionId` (undefined: no session) may see `taskId`. Unbound tasks: yes. */
@@ -187,9 +226,9 @@ export function isTaskVisibleToSession(taskId: string, sessionId: string | undef
 
 /** Clean session end (DELETE, idle timeout, shutdown): its tasks fall back to user + tenant. */
 export function releaseSessionBindings(sessionId: string): void {
-  const ids = bySession.get(sessionId);
-  if (!ids) return;
-  for (const taskId of [...ids]) {
+  const bucket = bySession.get(sessionId);
+  if (!bucket) return;
+  for (const taskId of bucket.all) {
     const binding = bindings.get(taskId);
     if (binding && !binding.evicted) removeBinding(taskId);
   }
@@ -201,27 +240,131 @@ export function releaseSessionBindings(sessionId: string): void {
  * Retained bindings are capped process-wide (oldest released first).
  */
 export function abandonSessionBindings(sessionId: string, retentionMs?: number): void {
-  const ids = bySession.get(sessionId);
-  if (!ids) return;
+  const bucket = bySession.get(sessionId);
+  if (!bucket) return;
   const now = Date.now();
   sweep(now);
-  for (const taskId of ids) {
+  const expiresAt = now + (retentionMs ?? ttlMs);
+  for (const taskId of bucket.all) {
     const binding = bindings.get(taskId);
     if (!binding || binding.evicted) continue;
     binding.evicted = true;
-    binding.expiresAt = now + (retentionMs ?? ttlMs);
-    evictedCount++;
+    binding.expiresAt = expiresAt;
+    evictedOrder.add(taskId);
   }
-  if (evictedCount <= maxEvicted) return;
-  for (const [taskId, binding] of bindings) {
-    if (evictedCount <= maxEvicted) break;
-    if (binding.evicted) removeBinding(taskId);
+  if (evictedOrder.size <= maxEvicted) return;
+  for (const taskId of evictedOrder) {
+    if (evictedOrder.size <= maxEvicted) break;
+    removeBinding(taskId);
   }
 }
 
 /** @internal Snapshot for lifecycle/leak tests. */
 export function getTaskSessionBindingStats(): { boundTasks: number; trackedSessions: number } {
   return { boundTasks: bindings.size, trackedSessions: bySession.size };
+}
+
+/** @internal Index-consistency snapshot for unit/oracle tests. */
+export function checkTaskSessionBindingInvariantsForTests(): {
+  ok: boolean;
+  errors: string[];
+  evictedCount: number;
+  terminalDeliveredCount: number;
+  terminalOtherCount: number;
+} {
+  const errors: string[] = [];
+  let expectedEvicted = 0;
+  let totalSessionEntries = 0;
+  let terminalDeliveredCount = 0;
+  let terminalOtherCount = 0;
+
+  for (const [taskId, binding] of bindings) {
+    if (binding.evicted) {
+      expectedEvicted++;
+      if (!evictedOrder.has(taskId))
+        errors.push(`evicted binding ${taskId} missing from evictedOrder`);
+    } else if (evictedOrder.has(taskId)) {
+      errors.push(`non-evicted binding ${taskId} present in evictedOrder`);
+    }
+    const bucket = bySession.get(binding.sessionId);
+    if (!bucket || !bucket.all.has(taskId)) {
+      errors.push(`binding ${taskId} missing from bySession[${binding.sessionId}].all`);
+      continue;
+    }
+    if (binding.terminal && binding.delivered) {
+      if (!bucket.terminalDelivered.has(taskId)) {
+        errors.push(`delivered binding ${taskId} missing from terminalDelivered`);
+      }
+      if (bucket.terminalOther.has(taskId)) {
+        errors.push(`delivered binding ${taskId} still present in terminalOther`);
+      }
+    } else if (binding.terminal) {
+      if (!bucket.terminalOther.has(taskId)) {
+        errors.push(`terminal binding ${taskId} missing from terminalOther`);
+      }
+      if (bucket.terminalDelivered.has(taskId)) {
+        errors.push(`undelivered binding ${taskId} present in terminalDelivered`);
+      }
+    } else {
+      if (binding.delivered) {
+        errors.push(`non-terminal binding ${taskId} marked delivered`);
+      }
+      if (bucket.terminalDelivered.has(taskId) || bucket.terminalOther.has(taskId)) {
+        errors.push(`non-terminal binding ${taskId} present in terminal index`);
+      }
+    }
+  }
+
+  if (evictedOrder.size !== expectedEvicted) {
+    errors.push(
+      `evictedOrder.size (${evictedOrder.size}) !== expectedEvicted (${expectedEvicted})`,
+    );
+  }
+  for (const taskId of evictedOrder) {
+    const binding = bindings.get(taskId);
+    if (!binding || !binding.evicted) {
+      errors.push(`dangling evictedOrder entry ${taskId}`);
+    }
+  }
+
+  for (const [sessionId, bucket] of bySession) {
+    if (bucket.all.size === 0) {
+      errors.push(`empty SessionBucket retained for session ${sessionId}`);
+    }
+    totalSessionEntries += bucket.all.size;
+    terminalDeliveredCount += bucket.terminalDelivered.size;
+    terminalOtherCount += bucket.terminalOther.size;
+    for (const taskId of bucket.all) {
+      const binding = bindings.get(taskId);
+      if (!binding || binding.sessionId !== sessionId) {
+        errors.push(`dangling bucket.all entry ${taskId} in session ${sessionId}`);
+      }
+    }
+    for (const taskId of bucket.terminalDelivered) {
+      if (!bucket.all.has(taskId)) {
+        errors.push(`dangling terminalDelivered entry ${taskId} in session ${sessionId}`);
+      }
+    }
+    for (const taskId of bucket.terminalOther) {
+      if (!bucket.all.has(taskId)) {
+        errors.push(`dangling terminalOther entry ${taskId} in session ${sessionId}`);
+      }
+    }
+  }
+
+  if (totalSessionEntries !== bindings.size) {
+    errors.push(
+      `totalSessionEntries (${totalSessionEntries}) !== bindings.size (${bindings.size})`,
+    );
+  }
+
+  return {
+    ok: errors.length === 0,
+    errors,
+    evictedCount: evictedOrder.size,
+    terminalDeliveredCount,
+    terminalOtherCount,
+  };
 }
 
 /** @internal Test hook: override limits (`undefined` restores each default) and clear state. */
@@ -234,7 +377,7 @@ export function configureTaskSessionBindingsForTests(
   if (options.reset) {
     bindings.clear();
     bySession.clear();
-    evictedCount = 0;
+    evictedOrder.clear();
     lastSweep = 0;
   }
 }
