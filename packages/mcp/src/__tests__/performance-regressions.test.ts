@@ -1078,6 +1078,440 @@ describe('registry snapshot cache, security isolation & dynamic invalidation', (
     expect(outProps2.selfClass?.default).toEqual({ nested: { count: 3 } });
   });
 
+  it('isolates SharedArrayBuffer and SAB-backed TypedArray/DataView Zod defaults across callers', async () => {
+    const sab = new SharedArrayBuffer(8);
+    const backing = new Uint8Array(sab);
+    backing.set([9, 2, 3, 4, 5, 6, 7, 8]);
+    const sabView = Object.assign(new Uint8Array(sab, 1, 3), { meta: { tag: 'v1' } });
+    const sabDataView = new DataView(sab, 1, 3);
+
+    const cap = defineCapability({
+      name: 'withSabDefault',
+      domain: 'perf',
+      description: 'Tool with SharedArrayBuffer-backed Uint8Array Zod default',
+      kind: 'query',
+      exposeAs: ['mcp'],
+      access: { public: true },
+      input: z.object({
+        bytes: z.object({ 0: z.number() }).default(sabView as unknown as { 0: number }),
+      }),
+      output: z.object({
+        ok: z.boolean(),
+        bytes: z.object({ 0: z.number() }).default(sabView as unknown as { 0: number }),
+      }),
+      effects,
+      handler: async () => ({ ok: true, bytes: { 0: 2 } }),
+    }) as unknown as CapabilityContract;
+
+    // Sanity check: raw outputSchema retains the SAB-backed view, and structuredClone shares SAB memory.
+    const rawDef = buildMcpToolDefinition(cap, { outputSchema: true });
+    const rawOutProps = rawDef.outputSchema?.properties as Record<string, { default: Uint8Array }>;
+    expect(rawOutProps.bytes?.default).toBe(sabView);
+    expect(rawOutProps.bytes?.default.buffer).toBe(sab);
+
+    // Direct check for raw SharedArrayBuffer and DataView over SAB via cloneToolDefinition.
+    const directCloned = cloneToolDefinition({
+      ...rawDef,
+      outputSchema: {
+        type: 'object',
+        properties: {
+          rawSab: { default: Object.assign(sab, { owner: 'orig' }) },
+          view: { default: sabDataView },
+        },
+      },
+    });
+    const directProps = directCloned.outputSchema?.properties as {
+      rawSab: { default: ArrayBuffer & { owner?: string } };
+      view: { default: DataView };
+    };
+    expect(directProps.rawSab.default).toBeInstanceOf(ArrayBuffer);
+    expect(directProps.rawSab.default).not.toBe(sab);
+    expect(directProps.rawSab.default.owner).toBe('orig');
+    new Uint8Array(directProps.rawSab.default)[1] = 88;
+    expect(directProps.view.default).toBeInstanceOf(DataView);
+    expect(directProps.view.default.buffer).toBeInstanceOf(ArrayBuffer);
+    expect(directProps.view.default.getUint8(0)).toBe(2);
+    directProps.view.default.setUint8(0, 66);
+    expect(backing[1]).toBe(2);
+    expect(sabView[0]).toBe(2);
+
+    const registry = new CapabilityRegistry();
+    registry.register(cap);
+
+    const app = Fastify({ logger: false });
+    apps.push(app);
+
+    app.addHook('preSerialization', async (request, _reply, payload) => {
+      if (request.headers.authorization === 'Bearer admin') {
+        const body = payload as {
+          manifest?: {
+            tools?: Array<{
+              inputSchema?: {
+                properties?: { bytes?: { default?: Uint8Array & { meta?: { tag: string } } } };
+              };
+              outputSchema?: {
+                properties?: { bytes?: { default?: Uint8Array & { meta?: { tag: string } } } };
+              };
+            }>;
+          };
+        };
+        const tool = body.manifest?.tools?.[0];
+        if (tool?.inputSchema?.properties?.bytes?.default) {
+          tool.inputSchema.properties.bytes.default[0] = 77;
+          if (tool.inputSchema.properties.bytes.default.meta) {
+            tool.inputSchema.properties.bytes.default.meta.tag = 'mutated';
+          }
+        }
+        if (tool?.outputSchema?.properties?.bytes?.default) {
+          tool.outputSchema.properties.bytes.default[0] = 77;
+          if (tool.outputSchema.properties.bytes.default.meta) {
+            tool.outputSchema.properties.bytes.default.meta.tag = 'mutated';
+          }
+        }
+      }
+      return payload;
+    });
+
+    await registerMcpOnFastify(app, makeConfig(registry, { structuredOutput: true }), {
+      stateless: true,
+    });
+
+    // Caller 1's hook mutates cloned default[0] = 77 and meta.tag = 'mutated'.
+    const adminRes = await app.inject({
+      method: 'GET',
+      url: '/mcp/discovery',
+      headers: { authorization: 'Bearer admin' },
+    });
+    expect(adminRes.statusCode).toBe(200);
+    const adminBody = adminRes.json() as {
+      manifest: {
+        tools: Array<{
+          inputSchema: {
+            properties: { bytes: { default: Record<string, unknown> } };
+          };
+          outputSchema: {
+            properties: { bytes: { default: Record<string, unknown> } };
+          };
+        }>;
+      };
+    };
+    expect(adminBody.manifest.tools[0]?.inputSchema.properties.bytes.default['0']).toBe(77);
+    expect(adminBody.manifest.tools[0]?.outputSchema.properties.bytes.default['0']).toBe(77);
+
+    // Caller 2 must still see 2 and 'v1', and original SharedArrayBuffer must still have 2.
+    const userRes = await app.inject({
+      method: 'GET',
+      url: '/mcp/discovery',
+      headers: { authorization: 'Bearer user' },
+    });
+    expect(userRes.statusCode).toBe(200);
+    const userBody = userRes.json() as typeof adminBody;
+    expect(userBody.manifest.tools[0]?.inputSchema.properties.bytes.default).toEqual({
+      '0': 2,
+      '1': 3,
+      '2': 4,
+      meta: { tag: 'v1' },
+    });
+    expect(userBody.manifest.tools[0]?.outputSchema.properties.bytes.default).toEqual({
+      '0': 2,
+      '1': 3,
+      '2': 4,
+      meta: { tag: 'v1' },
+    });
+    expect(sabView[0]).toBe(2);
+    expect(backing[1]).toBe(2);
+    expect(sabView.meta.tag).toBe('v1');
+  });
+
+  it('propagates exact property and array index keys into toJSON(key) matching native JSON.stringify', async () => {
+    class KeyEcho {
+      constructor(private readonly prefix: string) {}
+      toJSON(key: string) {
+        return { seenKey: `${this.prefix}:${key}` };
+      }
+    }
+    const plainKeyEcho = {
+      toJSON(key: string) {
+        return { plainKey: key };
+      },
+    };
+    const sharedArrayItem = new KeyEcho('item');
+
+    const cap = defineCapability({
+      name: 'withKeyAwareToJson',
+      domain: 'perf',
+      description: 'Tool with key-aware toJSON(key) defaults',
+      kind: 'query',
+      exposeAs: ['mcp'],
+      access: { public: true },
+      input: z.object({
+        direct: z
+          .object({ plainKey: z.string() })
+          .default(plainKeyEcho as unknown as { plainKey: string }),
+        list: z
+          .array(z.object({ plainKey: z.string() }))
+          .default([plainKeyEcho, plainKeyEcho] as unknown as { plainKey: string }[]),
+      }),
+      output: z.object({
+        ok: z.boolean(),
+        direct: z
+          .object({ seenKey: z.string() })
+          .default(new KeyEcho('out') as unknown as { seenKey: string }),
+        list: z
+          .array(z.object({ seenKey: z.string() }))
+          .default([sharedArrayItem, plainKeyEcho] as unknown as { seenKey: string }[]),
+      }),
+      effects,
+      handler: async () => ({ ok: true, direct: { seenKey: 'out:default' }, list: [] }),
+    }) as unknown as CapabilityContract;
+
+    const rawDef = buildMcpToolDefinition(cap, { outputSchema: true });
+    // Sanity check: raw outputSchema retains the live KeyEcho class instances.
+    const rawOutProps = rawDef.outputSchema?.properties as {
+      direct: { default: unknown };
+      list: { default: unknown[] };
+    };
+    expect(rawOutProps.direct.default).toBeInstanceOf(KeyEcho);
+    expect(rawOutProps.list.default[0]).toBe(sharedArrayItem);
+
+    const clonedDef = cloneToolDefinition(rawDef);
+    expect(JSON.stringify(clonedDef.inputSchema)).toBe(JSON.stringify(rawDef.inputSchema));
+    expect(JSON.stringify(clonedDef.outputSchema)).toBe(JSON.stringify(rawDef.outputSchema));
+
+    const inProps = clonedDef.inputSchema.properties as {
+      direct: { default: { plainKey: string } };
+      list: { default: Array<{ plainKey: string }> };
+    };
+    const outProps = clonedDef.outputSchema?.properties as {
+      direct: { default: { seenKey: string } };
+      list: { default: Record<string, string>[] };
+    };
+    expect(inProps.direct.default).toEqual({ plainKey: 'default' });
+    expect(inProps.list.default).toEqual([{ plainKey: '0' }, { plainKey: '1' }]);
+    expect(outProps.direct.default).toEqual({ seenKey: 'out:default' });
+    expect(outProps.list.default).toEqual([{ seenKey: 'item:0' }, { plainKey: '1' }]);
+
+    const registry = new CapabilityRegistry();
+    registry.register(cap);
+
+    const app = Fastify({ logger: false });
+    apps.push(app);
+    await registerMcpOnFastify(app, makeConfig(registry, { structuredOutput: true }), {
+      stateless: true,
+    });
+
+    const discRes = await app.inject({
+      method: 'GET',
+      url: '/mcp/discovery',
+      headers: { authorization: 'Bearer user' },
+    });
+    expect(discRes.statusCode).toBe(200);
+    const discBody = discRes.json() as {
+      manifest: {
+        tools: Array<{
+          inputSchema: Record<string, unknown>;
+          outputSchema: Record<string, unknown>;
+        }>;
+      };
+    };
+    expect(JSON.stringify(discBody.manifest.tools[0]?.inputSchema)).toBe(
+      JSON.stringify(rawDef.inputSchema),
+    );
+    expect(JSON.stringify(discBody.manifest.tools[0]?.outputSchema)).toBe(
+      JSON.stringify(rawDef.outputSchema),
+    );
+  });
+
+  it('preserves enumerable own properties on Error and built-in exotic defaults while isolating mutations', async () => {
+    const simpleError = Object.assign(new Error('boom'), { label: 'invalid' });
+    const nestedError = Object.assign(new Error('boom-nested'), {
+      label: 'invalid',
+      detail: { code: 42 },
+      ignoredFn: () => 'skip',
+    });
+    const annotatedRegex = Object.assign(/abc/gi, { label: 'pattern', detail: { flags: 'gi' } });
+    const annotatedMap = Object.assign(new Map([['k', { v: 1 }]]), { label: 'map-label' });
+    const annotatedSet = Object.assign(new Set([{ v: 2 }]), { label: 'set-label' });
+    const annotatedString = Object.assign(Object('hello') as object, { label: 'str-label' });
+
+    const cap = defineCapability({
+      name: 'withExoticPropsDefault',
+      domain: 'perf',
+      description: 'Tool with Error default carrying enumerable properties',
+      kind: 'query',
+      exposeAs: ['mcp'],
+      access: { public: true },
+      input: z.object({
+        err: z.object({ label: z.string() }).default(simpleError as unknown as { label: string }),
+        nestedErr: z
+          .object({ label: z.string(), detail: z.object({ code: z.number() }) })
+          .default(nestedError as unknown as { label: string; detail: { code: number } }),
+      }),
+      output: z.object({
+        ok: z.boolean(),
+        err: z.object({ label: z.string() }).default(simpleError as unknown as { label: string }),
+        nestedErr: z
+          .object({ label: z.string(), detail: z.object({ code: z.number() }) })
+          .default(nestedError as unknown as { label: string; detail: { code: number } }),
+      }),
+      effects,
+      handler: async () => ({
+        ok: true,
+        err: { label: 'invalid' },
+        nestedErr: { label: 'invalid', detail: { code: 42 } },
+      }),
+    }) as unknown as CapabilityContract;
+
+    const rawDef = buildMcpToolDefinition(cap, { outputSchema: true });
+    // Sanity check: raw outputSchema retains the live Error instance.
+    const rawOutProps = rawDef.outputSchema?.properties as { err: { default: unknown } };
+    expect(rawOutProps.err.default).toBe(simpleError);
+
+    const clonedDef = cloneToolDefinition(rawDef);
+
+    const clonedOutErr = (clonedDef.outputSchema?.properties as { err: { default: unknown } }).err
+      .default;
+    expect(clonedOutErr).toBeInstanceOf(Error);
+    expect(clonedOutErr).not.toBe(simpleError);
+    expect(JSON.stringify(clonedOutErr)).toBe('{"label":"invalid"}');
+    expect(JSON.stringify(clonedOutErr)).toBe(JSON.stringify(simpleError));
+
+    // Also verify RegExp, Map, Set, and boxed String preserve enumerable own properties matching JSON.stringify.
+    const exoticCloned = cloneToolDefinition({
+      ...rawDef,
+      outputSchema: {
+        type: 'object',
+        properties: {
+          re: { default: annotatedRegex },
+          map: { default: annotatedMap },
+          set: { default: annotatedSet },
+          str: { default: annotatedString },
+        },
+      },
+    });
+    const exoticProps = exoticCloned.outputSchema?.properties as {
+      re: { default: RegExp & { label: string; detail: { flags: string } } };
+      map: { default: Map<string, { v: number }> & { label: string } };
+      set: { default: Set<{ v: number }> & { label: string } };
+      str: { default: object & { label: string } };
+    };
+    expect(JSON.stringify(exoticProps.re.default)).toBe(JSON.stringify(annotatedRegex));
+    expect(JSON.stringify(exoticProps.map.default)).toBe(JSON.stringify(annotatedMap));
+    expect(JSON.stringify(exoticProps.set.default)).toBe(JSON.stringify(annotatedSet));
+    expect(JSON.stringify(exoticProps.str.default)).toBe(JSON.stringify(annotatedString));
+    expect(exoticProps.str.default.label).toBe('str-label');
+    exoticProps.re.default.detail.flags = 'mutated';
+    expect(annotatedRegex.detail.flags).toBe('gi');
+
+    const registry = new CapabilityRegistry();
+    registry.register(cap);
+
+    const app = Fastify({ logger: false });
+    apps.push(app);
+
+    app.addHook('preSerialization', async (request, _reply, payload) => {
+      if (request.headers.authorization === 'Bearer admin') {
+        const body = payload as {
+          manifest?: {
+            tools?: Array<{
+              outputSchema?: {
+                properties?: {
+                  err?: { default?: { label?: string } };
+                  nestedErr?: { default?: { label?: string; detail?: { code?: number } } };
+                };
+              };
+            }>;
+          };
+        };
+        const outProps = body.manifest?.tools?.[0]?.outputSchema?.properties;
+        if (outProps?.err?.default) outProps.err.default.label = 'MUTATED';
+        if (outProps?.nestedErr?.default) {
+          outProps.nestedErr.default.label = 'MUTATED';
+          if (outProps.nestedErr.default.detail) outProps.nestedErr.default.detail.code = 999;
+        }
+      }
+      return payload;
+    });
+
+    await registerMcpOnFastify(app, makeConfig(registry, { structuredOutput: true }), {
+      stateless: true,
+    });
+
+    const adminRes = await app.inject({
+      method: 'GET',
+      url: '/mcp/discovery',
+      headers: { authorization: 'Bearer admin' },
+    });
+    expect(adminRes.statusCode).toBe(200);
+    expect(adminRes.body).toContain('"label":"MUTATED"');
+
+    // Second caller sees pristine serialized properties and original Error objects remain untouched.
+    const userRes = await app.inject({
+      method: 'GET',
+      url: '/mcp/discovery',
+      headers: { authorization: 'Bearer user' },
+    });
+    expect(userRes.statusCode).toBe(200);
+    const userBody = userRes.json() as {
+      manifest: {
+        tools: Array<{
+          outputSchema: {
+            properties: {
+              err: { default: Record<string, unknown> };
+              nestedErr: { default: Record<string, unknown> };
+            };
+          };
+        }>;
+      };
+    };
+    expect(userBody.manifest.tools[0]?.outputSchema.properties.err.default).toEqual({
+      label: 'invalid',
+    });
+    expect(userBody.manifest.tools[0]?.outputSchema.properties.nestedErr.default).toEqual({
+      label: 'invalid',
+      detail: { code: 42 },
+    });
+    expect(simpleError.label).toBe('invalid');
+    expect(nestedError.label).toBe('invalid');
+    expect(nestedError.detail.code).toBe(42);
+  });
+
+  it('tracks cycles immediately on branching cyclic class instances without exponential expansion', () => {
+    class BranchingNode {
+      label: string;
+      left?: BranchingNode;
+      right?: BranchingNode;
+      constructor(label: string) {
+        this.label = label;
+      }
+    }
+    const root = new BranchingNode('root');
+    root.left = root;
+    root.right = root;
+
+    const rawDef = buildMcpToolDefinition(makeCap('cyclicClassHost'), { outputSchema: true });
+    const cloned = cloneToolDefinition({
+      ...rawDef,
+      outputSchema: {
+        type: 'object',
+        properties: {
+          graph: { default: root },
+        },
+      },
+    });
+    const clonedGraph = (
+      cloned.outputSchema?.properties as {
+        graph: { default: { label: string; left: unknown; right: unknown } };
+      }
+    ).graph.default;
+    expect(clonedGraph).not.toBe(root);
+    expect(clonedGraph.label).toBe('root');
+    expect(clonedGraph.left).toBe(clonedGraph);
+    expect(clonedGraph.right).toBe(clonedGraph);
+    clonedGraph.label = 'mutated';
+    expect(root.label).toBe('root');
+  });
+
   it('bypasses snapshot caching for subclassed registries overriding get() to hide tools across tools/call, OAuth, and discovery', async () => {
     class HiddenGetRegistry extends CapabilityRegistry {
       private readonly hidden = new Set<string>();

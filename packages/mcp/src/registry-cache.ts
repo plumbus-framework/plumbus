@@ -249,11 +249,22 @@ const MAX_FAST_CLONE_DEPTH = 32;
 const MAX_TO_JSON_DEPTH = 16;
 const NO_TO_JSON_RESULT = Symbol('noToJsonResult');
 
+function isSharedArrayBuffer(value: unknown): value is SharedArrayBuffer {
+  return typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer;
+}
+
+function isElementIndex(key: string, length: number): boolean {
+  if (key.length === 0) return false;
+  const n = Number(key);
+  return Number.isInteger(n) && n >= 0 && n < length && String(n) === key;
+}
+
 function tryInvokeToJson(
   value: object,
   depth: number,
   activeSeen: WeakMap<object, unknown> | undefined,
   resolvingToJson: Set<object> | undefined,
+  key: string,
 ): unknown {
   if (resolvingToJson !== undefined) {
     if (resolvingToJson.has(value) || resolvingToJson.size >= MAX_TO_JSON_DEPTH) {
@@ -263,16 +274,52 @@ function tryInvokeToJson(
   const activeResolving = resolvingToJson ?? new Set<object>();
   activeResolving.add(value);
   try {
-    const resolved = (value as { toJSON: (key: string) => unknown }).toJSON('');
+    const resolved = (value as { toJSON: (key: string) => unknown }).toJSON(key);
     if (resolved === value) return NO_TO_JSON_RESULT;
     if (typeof resolved === 'function' || typeof resolved === 'symbol') {
       return undefined;
     }
-    return cloneSchemaValue(resolved, depth + 1, activeSeen, activeResolving, true);
+    return cloneSchemaValue(resolved, depth + 1, activeSeen, activeResolving, true, key);
   } catch {
     return NO_TO_JSON_RESULT;
   } finally {
     activeResolving.delete(value);
+  }
+}
+
+function copyOwnEnumerableProperties(
+  source: object,
+  target: object,
+  depth: number,
+  activeSeen: WeakMap<object, unknown> | undefined,
+  resolvingToJson: Set<object> | undefined,
+  skipIndexLength?: number,
+): void {
+  const record = source as Record<string, unknown>;
+  const targetRecord = target as Record<string, unknown>;
+  for (const key in record) {
+    if (!Object.hasOwn(record, key)) continue;
+    if (skipIndexLength !== undefined && isElementIndex(key, skipIndexLength)) continue;
+    const prop = record[key];
+    if (typeof prop === 'function' || typeof prop === 'symbol') continue;
+    const cloned =
+      prop !== null && typeof prop === 'object'
+        ? cloneSchemaValue(prop, depth + 1, activeSeen, resolvingToJson, false, key)
+        : prop;
+    if (cloned === undefined && prop !== undefined) continue;
+    if (key === '__proto__' || Object.hasOwn(target, key)) {
+      const desc = Object.getOwnPropertyDescriptor(target, key);
+      if (desc === undefined || desc.configurable) {
+        Object.defineProperty(target, key, {
+          value: cloned,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+    } else {
+      targetRecord[key] = cloned;
+    }
   }
 }
 
@@ -284,61 +331,124 @@ function clonePlainObjectProperties(
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   if (activeSeen !== undefined) activeSeen.set(value, out);
-  const record = value as Record<string, unknown>;
-  for (const key in record) {
-    if (!Object.hasOwn(record, key)) continue;
-    const prop = record[key];
-    if (typeof prop === 'function' || typeof prop === 'symbol') continue;
-    const cloned =
-      prop !== null && typeof prop === 'object'
-        ? cloneSchemaValue(prop, depth + 1, activeSeen, resolvingToJson)
-        : prop;
-    if (cloned === undefined && prop !== undefined) continue;
-    if (key === '__proto__') {
-      Object.defineProperty(out, key, {
-        value: cloned,
-        enumerable: true,
-        writable: true,
-        configurable: true,
-      });
-    } else {
-      out[key] = cloned;
-    }
-  }
+  copyOwnEnumerableProperties(value, out, depth, activeSeen, resolvingToJson);
   return out;
 }
 
-function cloneNonPlainFallback(
-  value: object,
+function cloneBufferObject(
+  value: ArrayBuffer | SharedArrayBuffer,
   depth: number,
-  activeSeen: WeakMap<object, unknown> | undefined,
+  activeSeen: WeakMap<object, unknown>,
   resolvingToJson: Set<object> | undefined,
-): unknown {
+): ArrayBuffer {
+  let copy: ArrayBuffer;
   try {
-    return structuredClone(value);
+    copy = new ArrayBuffer(value.byteLength);
+    new Uint8Array(copy).set(new Uint8Array(value));
   } catch {
+    copy = new ArrayBuffer(0);
+  }
+  activeSeen.set(value, copy);
+  copyOwnEnumerableProperties(value, copy, depth, activeSeen, resolvingToJson);
+  return copy;
+}
+
+function createViewOverCopy(value: ArrayBufferView, copy: ArrayBuffer): ArrayBufferView {
+  if (value instanceof DataView) return new DataView(copy);
+  if (Buffer.isBuffer(value)) return Buffer.from(copy);
+  if (value instanceof Int8Array) return new Int8Array(copy);
+  if (value instanceof Uint8Array) return new Uint8Array(copy);
+  if (value instanceof Uint8ClampedArray) return new Uint8ClampedArray(copy);
+  if (value instanceof Int16Array) return new Int16Array(copy);
+  if (value instanceof Uint16Array) return new Uint16Array(copy);
+  if (value instanceof Int32Array) return new Int32Array(copy);
+  if (value instanceof Uint32Array) return new Uint32Array(copy);
+  if (value instanceof Float32Array) return new Float32Array(copy);
+  if (value instanceof Float64Array) return new Float64Array(copy);
+  if (value instanceof BigInt64Array) return new BigInt64Array(copy);
+  if (value instanceof BigUint64Array) return new BigUint64Array(copy);
+  const Ctor = value.constructor as (new (buffer: ArrayBuffer) => ArrayBufferView) | undefined;
+  if (typeof Ctor === 'function') {
     try {
-      return JSON.parse(JSON.stringify(value));
+      return new Ctor(copy);
     } catch {
-      return clonePlainObjectProperties(value, depth, activeSeen, resolvingToJson);
+      // Fall through to Uint8Array
     }
   }
+  return new Uint8Array(copy);
+}
+
+function cloneBufferView(
+  value: ArrayBufferView,
+  depth: number,
+  activeSeen: WeakMap<object, unknown>,
+  resolvingToJson: Set<object> | undefined,
+): ArrayBufferView {
+  let copy: ArrayBuffer;
+  try {
+    copy = new ArrayBuffer(value.byteLength);
+    new Uint8Array(copy).set(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+  } catch {
+    copy = new ArrayBuffer(0);
+  }
+  const cloned = createViewOverCopy(value, copy);
+  activeSeen.set(value, cloned);
+  const skipIndexLength =
+    value instanceof DataView ? undefined : (value as { length?: number }).length;
+  copyOwnEnumerableProperties(value, cloned, depth, activeSeen, resolvingToJson, skipIndexLength);
+  return cloned;
+}
+
+function cloneError(
+  value: Error,
+  depth: number,
+  activeSeen: WeakMap<object, unknown>,
+  resolvingToJson: Set<object> | undefined,
+): Error {
+  let cloned: Error;
+  try {
+    cloned = structuredClone(value);
+  } catch {
+    cloned = new Error(value.message);
+    cloned.name = value.name;
+    if (value.stack !== undefined) cloned.stack = value.stack;
+  }
+  activeSeen.set(value, cloned);
+  if (Object.hasOwn(value, 'cause')) {
+    const desc = Object.getOwnPropertyDescriptor(value, 'cause');
+    if (desc !== undefined && !desc.enumerable) {
+      const rawCause = (value as { cause?: unknown }).cause;
+      const clonedCause =
+        typeof rawCause === 'function' || typeof rawCause === 'symbol'
+          ? undefined
+          : cloneSchemaValue(rawCause, depth + 1, activeSeen, resolvingToJson, false, 'cause');
+      Object.defineProperty(cloned, 'cause', {
+        value: clonedCause,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
+    }
+  }
+  copyOwnEnumerableProperties(value, cloned, depth, activeSeen, resolvingToJson);
+  return cloned;
 }
 
 /**
  * Fast-path pure-JS JSON-safe deep cloner for JSON Schema trees inside
- * {@link McpToolDefinition}, with targeted fallbacks for exceptional non-plain objects.
+ * {@link McpToolDefinition}, with targeted handlers for exceptional non-plain objects.
  *
  * Plain objects and arrays are cloned directly in pure JS with zero `WeakMap`/`Set`
- * allocation below `MAX_FAST_CLONE_DEPTH`. Callable `toJSON()` hooks on both plain
- * objects and class instances are materialized and deep-cloned (preserving JSON
- * serialization semantics while guarding against self-returning, cyclic, or throwing
+ * allocation below `MAX_FAST_CLONE_DEPTH`. Callable `toJSON(key)` hooks on both plain
+ * objects and class instances are materialized with the exact property/index key matching
+ * `JSON.stringify` and deep-cloned (guarding against self-returning, cyclic, or throwing
  * `toJSON()` calls). Non-JSON function/symbol properties are omitted instead of throwing
- * `DataCloneError`. Built-in exotic objects (`Date`, `RegExp`, `Map`, `Set`, buffers,
- * typed arrays, `Error`, boxed primitives) use targeted cloning (`structuredClone` with
- * JSON and own-property fallbacks), and arbitrary class instances have their own
- * enumerable properties recursively cloned so no object reference is ever shared across
- * callers.
+ * `DataCloneError`. Non-plain objects immediately track cycles via `WeakMap`; built-in
+ * exotic objects (`Date`, `RegExp`, `Map`, `Set`, `ArrayBuffer`/`SharedArrayBuffer`,
+ * typed arrays/`DataView`, `Error`, boxed primitives) are isolated into fresh backing
+ * memory while preserving own enumerable properties, and arbitrary class instances have
+ * their own enumerable properties recursively cloned so no object reference is ever
+ * shared across callers.
  */
 function cloneSchemaValue(
   value: unknown,
@@ -346,6 +456,7 @@ function cloneSchemaValue(
   seen?: WeakMap<object, unknown>,
   resolvingToJson?: Set<object>,
   skipToJson = false,
+  key = '',
 ): unknown {
   if (value === null || typeof value !== 'object') return value;
 
@@ -358,7 +469,7 @@ function cloneSchemaValue(
 
   if (Array.isArray(value)) {
     if (!skipToJson && typeof (value as { toJSON?: unknown }).toJSON === 'function') {
-      const materialized = tryInvokeToJson(value, depth, activeSeen, resolvingToJson);
+      const materialized = tryInvokeToJson(value, depth, activeSeen, resolvingToJson, key);
       if (materialized !== NO_TO_JSON_RESULT) return materialized;
     }
     const len = value.length;
@@ -367,7 +478,14 @@ function cloneSchemaValue(
     for (let i = 0; i < len; i++) {
       const el = value[i];
       if (el !== null && typeof el === 'object') {
-        const cloned = cloneSchemaValue(el, depth + 1, activeSeen, resolvingToJson);
+        const cloned = cloneSchemaValue(
+          el,
+          depth + 1,
+          activeSeen,
+          resolvingToJson,
+          false,
+          String(i),
+        );
         out[i] = cloned === undefined ? null : cloned;
       } else if (typeof el === 'function' || typeof el === 'symbol') {
         out[i] = null;
@@ -380,35 +498,85 @@ function cloneSchemaValue(
 
   const proto = Object.getPrototypeOf(value);
   if (proto !== Object.prototype && proto !== null) {
-    if (value instanceof Date && value.toJSON === Date.prototype.toJSON) {
-      return new Date(value.getTime());
-    }
-    if (value instanceof RegExp && (value as { toJSON?: unknown }).toJSON === undefined) {
-      return new RegExp(value.source, value.flags);
-    }
-    if (!skipToJson && typeof (value as { toJSON?: unknown }).toJSON === 'function') {
-      const materialized = tryInvokeToJson(value, depth, activeSeen, resolvingToJson);
+    const nonPlainSeen = activeSeen ?? new WeakMap<object, unknown>();
+
+    if (
+      !skipToJson &&
+      !(value instanceof Date && value.toJSON === Date.prototype.toJSON) &&
+      typeof (value as { toJSON?: unknown }).toJSON === 'function'
+    ) {
+      const materialized = tryInvokeToJson(value, depth, nonPlainSeen, resolvingToJson, key);
       if (materialized !== NO_TO_JSON_RESULT) return materialized;
     }
-    if (
-      value instanceof Map ||
-      value instanceof Set ||
-      value instanceof ArrayBuffer ||
-      ArrayBuffer.isView(value) ||
-      value instanceof Error ||
-      value instanceof String ||
-      value instanceof Number ||
-      value instanceof Boolean
-    ) {
-      return cloneNonPlainFallback(value, depth, activeSeen, resolvingToJson);
+    if (value instanceof Date) {
+      const cloned = new Date(value.getTime());
+      nonPlainSeen.set(value, cloned);
+      copyOwnEnumerableProperties(value, cloned, depth, nonPlainSeen, resolvingToJson);
+      return cloned;
     }
-    return clonePlainObjectProperties(value, depth, activeSeen, resolvingToJson);
+    if (value instanceof RegExp) {
+      const cloned = new RegExp(value.source, value.flags);
+      cloned.lastIndex = value.lastIndex;
+      nonPlainSeen.set(value, cloned);
+      copyOwnEnumerableProperties(value, cloned, depth, nonPlainSeen, resolvingToJson);
+      return cloned;
+    }
+    if (value instanceof Map) {
+      const cloned = new Map<unknown, unknown>();
+      nonPlainSeen.set(value, cloned);
+      for (const [k, v] of value.entries()) {
+        cloned.set(
+          cloneSchemaValue(k, depth + 1, nonPlainSeen, resolvingToJson),
+          cloneSchemaValue(v, depth + 1, nonPlainSeen, resolvingToJson),
+        );
+      }
+      copyOwnEnumerableProperties(value, cloned, depth, nonPlainSeen, resolvingToJson);
+      return cloned;
+    }
+    if (value instanceof Set) {
+      const cloned = new Set<unknown>();
+      nonPlainSeen.set(value, cloned);
+      for (const item of value.values()) {
+        cloned.add(cloneSchemaValue(item, depth + 1, nonPlainSeen, resolvingToJson));
+      }
+      copyOwnEnumerableProperties(value, cloned, depth, nonPlainSeen, resolvingToJson);
+      return cloned;
+    }
+    if (value instanceof ArrayBuffer || isSharedArrayBuffer(value)) {
+      return cloneBufferObject(value, depth, nonPlainSeen, resolvingToJson);
+    }
+    if (ArrayBuffer.isView(value)) {
+      return cloneBufferView(value, depth, nonPlainSeen, resolvingToJson);
+    }
+    if (value instanceof Error) {
+      return cloneError(value, depth, nonPlainSeen, resolvingToJson);
+    }
+    if (value instanceof String) {
+      const cloned = Object(value.valueOf()) as object;
+      nonPlainSeen.set(value, cloned);
+      copyOwnEnumerableProperties(
+        value,
+        cloned,
+        depth,
+        nonPlainSeen,
+        resolvingToJson,
+        value.length,
+      );
+      return cloned;
+    }
+    if (value instanceof Number || value instanceof Boolean) {
+      const cloned = Object(value.valueOf()) as object;
+      nonPlainSeen.set(value, cloned);
+      copyOwnEnumerableProperties(value, cloned, depth, nonPlainSeen, resolvingToJson);
+      return cloned;
+    }
+    return clonePlainObjectProperties(value, depth, nonPlainSeen, resolvingToJson);
   }
 
   if (!skipToJson) {
     const toJson = (value as { toJSON?: unknown }).toJSON;
     if (toJson !== undefined && typeof toJson === 'function') {
-      const materialized = tryInvokeToJson(value, depth, activeSeen, resolvingToJson);
+      const materialized = tryInvokeToJson(value, depth, activeSeen, resolvingToJson, key);
       if (materialized !== NO_TO_JSON_RESULT) return materialized;
     }
   }
