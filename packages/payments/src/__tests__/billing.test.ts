@@ -2275,6 +2275,182 @@ describe('usage and purchases', () => {
           identifier: 'plumbus-ai:prune-paid',
         });
       }
+
+      // 9. Pending cold lookup is included in revalidation eligibility so cross-process upgrades are not delayed (Astra R5 #1)
+      {
+        const env = billingEnv();
+        const hook = env.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerRevalidateMs: 5_000,
+        });
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(90_000_000);
+        try {
+          let releaseColdMiss!: (rows: unknown[]) => void;
+          let coldMissStarted!: () => void;
+          let upgraded = false;
+          let coldQueries = 0;
+          const db = {
+            async execute(query: unknown) {
+              const text = sqlTextOf(query);
+              if (text.includes('updated_at >')) {
+                return upgraded
+                  ? [
+                      {
+                        tenant_id: 'tenant-pend',
+                        owner_id: 'tenant-pend',
+                        livemode: false,
+                        provider_customer_id: 'cus_pend_upgraded',
+                      },
+                    ]
+                  : [];
+              }
+              coldQueries++;
+              if (coldQueries === 1) {
+                coldMissStarted();
+                return new Promise<unknown[]>((r) => {
+                  releaseColdMiss = r;
+                });
+              }
+              return upgraded ? [{ provider_customer_id: 'cus_pend_upgraded' }] : [];
+            },
+          };
+
+          const started = new Promise<void>((r) => {
+            coldMissStarted = r;
+          });
+          const p1 = hook(makeRecord('pend-1', 'tenant-pend'), undefined, db);
+          await started;
+
+          // Another process upgrades tenant-pend while cold miss is still pending
+          upgraded = true;
+          clock.mockReturnValue(90_000_000 + 6_000);
+          const p2 = hook(makeRecord('pend-2', 'tenant-pend'), undefined, db);
+          releaseColdMiss([]);
+          await Promise.all([p1, p2]);
+
+          clock.mockReturnValue(90_000_000 + 9_500);
+          await hook(makeRecord('pend-3', 'tenant-pend'), undefined, db);
+
+          expect(
+            env.fake.usage.some(
+              (u) => u.customerId === 'cus_pend_upgraded' && u.identifier === 'plumbus-ai:pend-2',
+            ),
+          ).toBe(true);
+          expect(
+            env.fake.usage.some(
+              (u) => u.customerId === 'cus_pend_upgraded' && u.identifier === 'plumbus-ai:pend-3',
+            ),
+          ).toBe(true);
+        } finally {
+          clock.mockRestore();
+        }
+      }
+
+      // 10. Coalesced callers re-resolve when their in-flight positive lookup is invalidated by replacement (Astra R5 #2)
+      {
+        const env = billingEnv();
+        await subscribed(env, 'team', 1);
+        const hook = env.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerRevalidateMs: 0,
+        });
+        const [initialRow] = await env.data.PaymentBillingCustomer.findMany({});
+        const oldId = initialRow.providerCustomerId as string;
+
+        let releaseLeader!: (rows: unknown[]) => void;
+        let leaderStarted!: () => void;
+        let lookups = 0;
+        const db = {
+          async execute() {
+            lookups++;
+            if (lookups === 1) {
+              leaderStarted();
+              return new Promise<unknown[]>((r) => {
+                releaseLeader = r;
+              });
+            }
+            const rows = await env.data.PaymentBillingCustomer.findMany({});
+            return rows.map((r: any) => ({ provider_customer_id: r.providerCustomerId }));
+          },
+        };
+
+        const started = new Promise<void>((r) => {
+          leaderStarted = r;
+        });
+        const p1 = hook(makeRecord('coal-inv-1', 'tenant-a'), undefined, db);
+        await started;
+        const p2 = hook(makeRecord('coal-inv-2', 'tenant-a'), undefined, db);
+        const p3 = hook(makeRecord('coal-inv-3', 'tenant-a'), undefined, db);
+        const p4 = hook(makeRecord('coal-inv-4', 'tenant-a'), undefined, db);
+        await Promise.resolve();
+
+        // Replace lost customer while all 4 callers are waiting on the old lookup
+        env.fake.customers.delete(oldId);
+        await env.payments.billing.purchase(env.ctx, {
+          description: 'Replace while coalesced',
+          currency: 'usd',
+          amount: 500,
+        });
+        const [replacedRow] = await env.data.PaymentBillingCustomer.findMany({});
+        const newId = replacedRow.providerCustomerId as string;
+        expect(newId).not.toBe(oldId);
+
+        // Release old lookup returning obsolete id -> all 4 callers must re-resolve to newId
+        releaseLeader([{ provider_customer_id: oldId }]);
+        await Promise.all([p1, p2, p3, p4]);
+
+        for (const n of [1, 2, 3, 4]) {
+          expect(
+            env.fake.usage.some(
+              (u) => u.customerId === newId && u.identifier === `plumbus-ai:coal-inv-${n}`,
+            ),
+          ).toBe(true);
+        }
+        expect(env.fake.usage.some((u) => u.customerId === oldId)).toBe(false);
+      }
+
+      // 11. Malformed leader response lets joined waiters retry independently (Astra R5 #3)
+      {
+        const env = billingEnv();
+        const hook = env.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerRevalidateMs: 0,
+        });
+        let releaseMalformed!: (res: unknown) => void;
+        let malformedStarted!: () => void;
+        let calls = 0;
+        const db = {
+          async execute() {
+            calls++;
+            if (calls === 1) {
+              malformedStarted();
+              return new Promise<unknown>((r) => {
+                releaseMalformed = r;
+              });
+            }
+            return [{ provider_customer_id: 'cus_valid_after_malformed' }];
+          },
+        };
+
+        const started = new Promise<void>((r) => {
+          malformedStarted = r;
+        });
+        const leader = hook(makeRecord('malf-0', 'tenant-malf'), undefined, db);
+        await started;
+        const waiters = Array.from({ length: 9 }, (_, i) =>
+          hook(makeRecord(`malf-${i + 1}`, 'tenant-malf'), undefined, db),
+        );
+        await Promise.resolve();
+        releaseMalformed({ badShape: true });
+        await Promise.all([leader, ...waiters]);
+
+        expect(
+          env.fake.usage.filter((u) => u.customerId === 'cus_valid_after_malformed'),
+        ).toHaveLength(9);
+      }
     });
   });
 

@@ -160,7 +160,7 @@ export async function ensureBillingCustomer(
   const existing = await findBillingCustomer(ctx, runtime, owner);
   if (existing) {
     // Another process may have created this customer while this process held a
-    // negative cache entry; write it through (post-commit when transactional).
+    // negative cache entry; evict matching bridge entries (post-commit when transactional).
     publishBillingCustomerToBridges(ctx, runtime, owner, existing, null);
     return existing;
   }
@@ -201,8 +201,8 @@ export async function ensureBillingCustomer(
     if (!winner) throw err;
     row = winner;
   }
-  // Write through every AI usage bridge cache (post-commit when inside a transaction)
-  // so a cached miss for this newly-upgraded owner starts metering immediately.
+  // Evict matching entries from every AI usage bridge cache (post-commit when inside
+  // a transaction) so a cached miss for this newly-upgraded owner starts metering immediately.
   publishBillingCustomerToBridges(ctx, runtime, owner, row, null);
   return row;
 }
@@ -254,8 +254,8 @@ export async function replaceBillingCustomer(
     providerCustomerId: created.customerId,
     ...(email ? { email } : {}),
   });
-  // Write the new provider customer id through every AI usage bridge cache
-  // (deferred until commit when inside a transaction).
+  // Evict matching entries from every AI usage bridge cache
+  // (deferred until commit when inside a transaction) so the next call re-reads the new id.
   publishBillingCustomerToBridges(ctx, runtime, owner, updated, customer.providerCustomerId);
   return updated;
 }
@@ -795,10 +795,20 @@ type CustomerLookupResult =
   | { readonly status: 'missing' }
   | { readonly status: 'malformed' };
 
+interface CoalescedLookupOutcome {
+  readonly res: CustomerLookupResult;
+  readonly invalidated: boolean;
+}
+
+interface InFlightCustomerLookup {
+  readonly promise: Promise<CoalescedLookupOutcome>;
+  readonly seq: number;
+}
+
 interface DbBridgeState {
   positiveCache: Map<string, { customerId: string; expiresAt: number }>;
   negativeCache: Map<string, { expiresAt: number }>;
-  inFlightLookups: Map<string, Promise<CustomerLookupResult>>;
+  inFlightLookups: Map<string, InFlightCustomerLookup>;
   seq: number;
   globalEpoch: number;
   prunedFloor: number;
@@ -1035,8 +1045,10 @@ function createAiUsageBridge(
   // Coalesce concurrent cold lookups for the same (db, key) into a single DB query.
   // Genuine misses are negative-cached (bounded TTL and separate LRU from paid owners);
   // malformed responses and transient DB errors are never cached. If a shared leader
-  // rejects, joined waiters fall back to their own independent lookup rather than all
-  // failing together from one transient error.
+  // rejects or returns a malformed response, joined waiters fall back to their own
+  // independent lookup rather than all failing/dropping together. If the owner's epoch
+  // was invalidated while a lookup was in flight, re-resolve once so callers never
+  // meter an obsolete customer id or drop usage after an upgrade.
   const coalescedLookupCustomerId = async (
     db: AiUsageBridgeDb,
     state: DbBridgeState,
@@ -1044,47 +1056,75 @@ function createAiUsageBridge(
     tenantId: string,
     ownerId: string,
     livemode: boolean,
+    allowInvalidatedRetry = true,
   ): Promise<string | undefined> => {
+    const retryIndependentLookup = async (): Promise<string | undefined> => {
+      const retrySeq = state.seq;
+      const retry = await lookupCustomerId(db, tenantId, ownerId, livemode);
+      if (versionOf(state, cacheKey) <= retrySeq) {
+        if (retry.status === 'found') {
+          setCachedPositive(state, cacheKey, retry.customerId, Date.now());
+        } else if (retry.status === 'missing') {
+          setCachedNegative(state, cacheKey, Date.now());
+        }
+      }
+      return retry.status === 'found' ? retry.customerId : undefined;
+    };
+
+    const reResolveAfterInvalidation = async (): Promise<string | undefined> => {
+      const cached = getCachedCustomerId(state, cacheKey, Date.now());
+      if (cached !== undefined) return cached ?? undefined;
+      return coalescedLookupCustomerId(db, state, cacheKey, tenantId, ownerId, livemode, false);
+    };
+
     const existing = state.inFlightLookups.get(cacheKey);
     if (existing) {
+      let outcome: CoalescedLookupOutcome;
       try {
-        const res = await existing;
-        return res.status === 'found' ? res.customerId : undefined;
+        outcome = await existing.promise;
       } catch {
         // Leader failed: retry independently once so one transient failure does not
         // drop every concurrent waiter for this owner.
-        const retrySeq = state.seq;
-        const retry = await lookupCustomerId(db, tenantId, ownerId, livemode);
-        if (versionOf(state, cacheKey) <= retrySeq) {
-          if (retry.status === 'found') {
-            setCachedPositive(state, cacheKey, retry.customerId, Date.now());
-          } else if (retry.status === 'missing') {
-            setCachedNegative(state, cacheKey, Date.now());
-          }
-        }
-        return retry.status === 'found' ? retry.customerId : undefined;
+        return retryIndependentLookup();
       }
+      if (outcome.res.status === 'malformed') {
+        // Leader received a malformed response: retry independently once so one
+        // bad response does not silently drop every joined waiter.
+        return retryIndependentLookup();
+      }
+      if (
+        allowInvalidatedRetry &&
+        outcome.res.status === 'found' &&
+        (outcome.invalidated || versionOf(state, cacheKey) > existing.seq)
+      ) {
+        return reResolveAfterInvalidation();
+      }
+      return outcome.res.status === 'found' ? outcome.res.customerId : undefined;
     }
     const lookupSeq = state.seq;
     const promise = lookupCustomerId(db, tenantId, ownerId, livemode)
-      .then((res) => {
-        if (versionOf(state, cacheKey) <= lookupSeq) {
+      .then((res): CoalescedLookupOutcome => {
+        const invalidated = versionOf(state, cacheKey) > lookupSeq;
+        if (!invalidated) {
           if (res.status === 'found') {
             setCachedPositive(state, cacheKey, res.customerId, Date.now());
           } else if (res.status === 'missing') {
             setCachedNegative(state, cacheKey, Date.now());
           }
         }
-        return res;
+        return { res, invalidated };
       })
       .finally(() => {
-        if (state.inFlightLookups.get(cacheKey) === promise) {
+        if (state.inFlightLookups.get(cacheKey)?.promise === promise) {
           state.inFlightLookups.delete(cacheKey);
         }
       });
-    state.inFlightLookups.set(cacheKey, promise);
-    const res = await promise;
-    return res.status === 'found' ? res.customerId : undefined;
+    state.inFlightLookups.set(cacheKey, { promise, seq: lookupSeq });
+    const outcome = await promise;
+    if (allowInvalidatedRetry && outcome.res.status === 'found' && outcome.invalidated) {
+      return reResolveAfterInvalidation();
+    }
+    return outcome.res.status === 'found' ? outcome.res.customerId : undefined;
   };
 
   // Cross-process staleness check: another process may create or replace a
@@ -1210,8 +1250,12 @@ function createAiUsageBridge(
   ): Promise<void> => {
     if (revalidateMs <= 0) return;
     if (state.checking) return state.checking;
-    if (state.positiveCache.size === 0 && state.negativeCache.size === 0) {
-      // Nothing cached: entries filled from now on are fresh.
+    if (
+      state.positiveCache.size === 0 &&
+      state.negativeCache.size === 0 &&
+      state.inFlightLookups.size === 0
+    ) {
+      // Nothing cached or in flight: entries filled from now on are fresh.
       state.checkedAt = now;
       return;
     }
