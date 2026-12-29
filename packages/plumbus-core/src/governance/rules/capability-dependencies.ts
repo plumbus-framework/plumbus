@@ -22,16 +22,39 @@ function registeredCanonicalNames(capabilities: CapabilityContract[]): Set<strin
   return new Set(capabilities.map((c) => getCanonicalCapabilityName(c)));
 }
 
-function maxDeclaredDepth(graph: Map<string, string[]>, start: string): number {
-  const visited = new Set<string>();
-  function dfs(node: string): number {
-    if (visited.has(node)) return 0;
-    visited.add(node);
-    const deps = graph.get(node) ?? [];
-    if (deps.length === 0) return 1;
-    return 1 + Math.max(...deps.map((d) => dfs(d)));
+function createMaxDeclaredDepthResolver(graph: Map<string, string[]>): (start: string) => number {
+  const memo = new Map<string, number>();
+  const visiting = new Set<string>();
+
+  function dfs(node: string): { depth: number; hitCycle: boolean } {
+    const cached = memo.get(node);
+    if (cached !== undefined) return { depth: cached, hitCycle: false };
+    if (visiting.has(node)) return { depth: 0, hitCycle: true };
+
+    visiting.add(node);
+    const deps = graph.get(node);
+    let maxChildDepth = 0;
+    let hitCycle = false;
+
+    if (deps && deps.length > 0) {
+      for (let i = 0; i < deps.length; i++) {
+        const dep = deps[i];
+        if (dep === undefined) continue;
+        const res = dfs(dep);
+        if (res.depth > maxChildDepth) maxChildDepth = res.depth;
+        if (res.hitCycle) hitCycle = true;
+      }
+    }
+
+    visiting.delete(node);
+    const depth = 1 + maxChildDepth;
+    if (!hitCycle) {
+      memo.set(node, depth);
+    }
+    return { depth, hitCycle };
   }
-  return dfs(start);
+
+  return (start: string): number => dfs(start).depth;
 }
 
 function findDeclaredCycle(graph: Map<string, string[]>): string[] | null {
@@ -117,19 +140,22 @@ export const ruleDeepCapabilityChain: GovernanceRule = {
   description: 'Deep declared capability chains may be better modeled as flows',
   evaluate(inventory) {
     const graph = buildDeclaredGraph(inventory.capabilities);
-    return inventory.capabilities
-      .filter((cap) => {
-        const canonical = getCanonicalCapabilityName(cap);
-        return maxDeclaredDepth(graph, canonical) >= DEEP_CHAIN_THRESHOLD;
-      })
-      .map((cap) => ({
-        severity: GovernanceSeverity.Info,
-        rule: 'architecture.deep-capability-chain',
-        description: `Capability "${getCanonicalCapabilityName(cap)}" has a declared dependency chain depth >= ${DEEP_CHAIN_THRESHOLD}`,
-        affectedComponent: `capability:${getCanonicalCapabilityName(cap)}`,
-        remediation:
-          'Consider a flow for multi-step orchestration instead of deep nested invocation',
-      }));
+    const maxDepth = createMaxDeclaredDepthResolver(graph);
+    const signals = [];
+    for (const cap of inventory.capabilities) {
+      const canonical = getCanonicalCapabilityName(cap);
+      if (maxDepth(canonical) >= DEEP_CHAIN_THRESHOLD) {
+        signals.push({
+          severity: GovernanceSeverity.Info,
+          rule: 'architecture.deep-capability-chain',
+          description: `Capability "${canonical}" has a declared dependency chain depth >= ${DEEP_CHAIN_THRESHOLD}`,
+          affectedComponent: `capability:${canonical}`,
+          remediation:
+            'Consider a flow for multi-step orchestration instead of deep nested invocation',
+        });
+      }
+    }
+    return signals;
   },
 };
 

@@ -76,6 +76,77 @@ describe('capability dependency governance rules', () => {
     expect(signals[0]?.rule).toBe('architecture.deep-capability-chain');
   });
 
+  it('deep-capability-chain computes exact depths for diamond DAGs and cyclic graphs without poisoning memo', () => {
+    // Diamond DAG: a -> b -> d, a -> c -> x -> d, d -> e
+    // Depths: e=1, d=2, b=3, x=3, c=4, a=5 -> flagged: a, b, c, x (4 nodes)
+    const diamondSignals = ruleDeepCapabilityChain.evaluate({
+      capabilities: [
+        cap('a', 'app', ['app.b', 'app.c']),
+        cap('b', 'app', ['app.d']),
+        cap('c', 'app', ['app.x']),
+        cap('x', 'app', ['app.d']),
+        cap('d', 'app', ['app.e']),
+        cap('e', 'app', []),
+      ],
+      entities: [],
+      flows: [],
+      events: [],
+      prompts: [],
+    });
+    expect(diamondSignals.map((s) => s.affectedComponent).sort()).toEqual([
+      'capability:app.a',
+      'capability:app.b',
+      'capability:app.c',
+      'capability:app.x',
+    ]);
+
+    // 2-node cycle: a <-> b (depth 2 < 3 -> neither flagged)
+    const cycle2Signals = ruleDeepCapabilityChain.evaluate({
+      capabilities: [cap('a', 'app', ['app.b']), cap('b', 'app', ['app.a'])],
+      entities: [],
+      flows: [],
+      events: [],
+      prompts: [],
+    });
+    expect(cycle2Signals).toHaveLength(0);
+
+    // 3-node cycle: a -> b -> c -> a (depth 3 for ALL 3 nodes -> all 3 flagged)
+    const cycle3Signals = ruleDeepCapabilityChain.evaluate({
+      capabilities: [
+        cap('a', 'app', ['app.b']),
+        cap('b', 'app', ['app.c']),
+        cap('c', 'app', ['app.a']),
+      ],
+      entities: [],
+      flows: [],
+      events: [],
+      prompts: [],
+    });
+    expect(cycle3Signals.map((s) => s.affectedComponent).sort()).toEqual([
+      'capability:app.a',
+      'capability:app.b',
+      'capability:app.c',
+    ]);
+
+    // Cycle with acyclic branch: a <-> b, a -> c -> d -> depths: d=1, c=2, a=3, b=4
+    const hybridSignals = ruleDeepCapabilityChain.evaluate({
+      capabilities: [
+        cap('a', 'app', ['app.b', 'app.c']),
+        cap('b', 'app', ['app.a']),
+        cap('c', 'app', ['app.d']),
+        cap('d', 'app', []),
+      ],
+      entities: [],
+      flows: [],
+      events: [],
+      prompts: [],
+    });
+    expect(hybridSignals.map((s) => s.affectedComponent).sort()).toEqual([
+      'capability:app.a',
+      'capability:app.b',
+    ]);
+  });
+
   it('job-capability-dependency flags synchronous job invoke declarations', () => {
     const job = {
       ...cap('generateReport', 'reports'),

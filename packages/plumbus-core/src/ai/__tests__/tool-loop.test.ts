@@ -357,6 +357,81 @@ describe('runToolLoop', () => {
     expect(JSON.parse(text)).toEqual([null]);
   });
 
+  it('safeJsonStringify handles circular + BigInt + DAG siblings + top-level undefined/symbol/function', () => {
+    const shared = { tag: 'shared' };
+    const cyclic: Record<string, unknown> = {
+      big: 9007199254740993123456n,
+      a: shared,
+      b: shared,
+      fn: () => 1,
+      sym: Symbol('s'),
+      undef: undefined,
+      arr: [1n, undefined, () => 2, Symbol('x')],
+    };
+    cyclic.self = cyclic;
+
+    const text = safeJsonStringify(cyclic);
+    const parsed = JSON.parse(text) as Record<string, unknown>;
+    expect(parsed.big).toBe('9007199254740993123456');
+    expect(parsed.self).toBe('[Circular]');
+    expect(parsed.a).toEqual({ tag: 'shared' });
+    expect(parsed.b).toEqual({ tag: 'shared' });
+    expect(parsed.fn).toBeUndefined();
+    expect(parsed.sym).toBeUndefined();
+    expect(parsed.undef).toBeUndefined();
+    expect(parsed.arr).toEqual(['1', null, null, null]);
+
+    expect(safeJsonStringify(undefined)).toBe('null');
+    expect(safeJsonStringify(() => 1)).toBe('null');
+    expect(safeJsonStringify(Symbol('top'))).toBe('null');
+  });
+
+  it('truncates multi-byte UTF-8 emojis at the observation cap without splitting surrogate pairs', async () => {
+    const emojis = '😀🚀🎉🔥'.repeat(500);
+    const execute = vi.fn(async () => ({ text: emojis }));
+    const { ai } = createScriptedAI([
+      toolCallsResult([parsedCall('call_emoji', 'do_thing', { x: 1 })]),
+      stopResult({ done: true }),
+    ]);
+
+    // Test several cap values to hit odd/even UTF-16 boundaries inside surrogate pairs
+    for (const cap of [512, 513, 514, 515, 516, 600]) {
+      const { ai: scriptedAi } = createScriptedAI([
+        toolCallsResult([parsedCall('call_emoji', 'do_thing', { x: 1 })]),
+        stopResult({ done: true }),
+      ]);
+      const result = await runToolLoop(scriptedAi, {
+        ...baseParams,
+        execute,
+        maxObservationBytes: cap,
+      });
+      const toolMessage = result.messages.find((m) => m.role === 'tool');
+      expect(toolMessage).toBeDefined();
+      const content = toolMessage?.content ?? '';
+      expect(Buffer.byteLength(content, 'utf8')).toBeLessThanOrEqual(cap);
+      const parsed = JSON.parse(content) as { truncated?: boolean; resultPreview?: string };
+      expect(parsed.truncated).toBe(true);
+      expect(typeof parsed.resultPreview).toBe('string');
+      expect(parsed.resultPreview?.isWellFormed()).toBe(true);
+    }
+    void ai;
+  });
+
+  it('omits result field when tool executor returns undefined', async () => {
+    const { ai } = createScriptedAI([
+      toolCallsResult([parsedCall('call_undef', 'do_thing', { x: 1 })]),
+      stopResult({ done: true }),
+    ]);
+    const result = await runToolLoop(ai, {
+      ...baseParams,
+      execute: async () => undefined,
+    });
+    const toolMessage = result.messages.find((m) => m.role === 'tool');
+    const parsed = JSON.parse(toolMessage?.content ?? '{}') as Record<string, unknown>;
+    expect(parsed.ok).toBe(true);
+    expect('result' in parsed).toBe(false);
+  });
+
   it('does not mutate the caller-provided messages array', async () => {
     const initialMessages = [{ role: 'user' as const, content: 'hello' }];
     const snapshot = structuredClone(initialMessages);

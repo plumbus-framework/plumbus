@@ -73,9 +73,17 @@ export interface RunToolLoopResult<T = Record<string, unknown>> {
   aggregatedCostAvailable?: boolean;
 }
 
+let fallbackEncoder: TextEncoder | undefined;
+
 /** UTF-8 byte length of a string. */
 function byteLength(value: string): number {
-  return new TextEncoder().encode(value).length;
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.byteLength(value, 'utf8');
+  }
+  if (!fallbackEncoder) {
+    fallbackEncoder = new TextEncoder();
+  }
+  return fallbackEncoder.encode(value).length;
 }
 
 /**
@@ -87,50 +95,72 @@ function byteLength(value: string): number {
  * A top-level `undefined` serializes to "null".
  */
 export function safeJsonStringify(value: unknown): string {
-  function serialize(val: unknown, path: object[]): string {
-    if (val === undefined) return 'null';
-    if (val === null || typeof val !== 'object') {
-      if (typeof val === 'bigint') return JSON.stringify(val.toString());
-      const encoded = JSON.stringify(val);
-      return encoded ?? 'null';
-    }
-    if (path.includes(val)) return '"[Circular]"';
-
-    const withToJson = val as { toJSON?: () => unknown };
-    if (typeof withToJson.toJSON === 'function') {
-      return serialize(withToJson.toJSON.call(val), path);
-    }
-
-    const nextPath = [...path, val];
-    if (Array.isArray(val)) {
-      const parts: string[] = [];
-      for (let i = 0; i < val.length; i++) {
-        const el = val[i];
-        if (el === undefined || typeof el === 'function' || typeof el === 'symbol') {
-          parts.push('null');
-        } else {
-          parts.push(serialize(el, nextPath));
-        }
-      }
-      return `[${parts.join(',')}]`;
-    }
-
-    const record = val as Record<string, unknown>;
-    const parts: string[] = [];
-    for (const key of Object.keys(record)) {
-      const prop = record[key];
-      if (prop === undefined) continue;
-      if (typeof prop === 'function' || typeof prop === 'symbol') continue;
-      parts.push(`${JSON.stringify(key)}:${serialize(prop, nextPath)}`);
-    }
-    return `{${parts.join(',')}}`;
-  }
-
+  if (value === undefined) return 'null';
   try {
-    return serialize(value, []);
+    const encoded = JSON.stringify(value);
+    return encoded ?? 'null';
   } catch {
-    return 'null';
+    const seen = new Set<object>();
+
+    function serialize(val: unknown): string {
+      if (val === undefined) return 'null';
+      if (val === null || typeof val !== 'object') {
+        if (typeof val === 'bigint') return JSON.stringify(val.toString());
+        const encoded = JSON.stringify(val);
+        return encoded ?? 'null';
+      }
+      if (seen.has(val)) return '"[Circular]"';
+
+      const withToJson = val as { toJSON?: () => unknown };
+      if (typeof withToJson.toJSON === 'function') {
+        return serialize(withToJson.toJSON.call(val));
+      }
+
+      seen.add(val);
+      try {
+        if (Array.isArray(val)) {
+          const parts: string[] = new Array(val.length);
+          for (let i = 0; i < val.length; i++) {
+            const el = val[i];
+            if (el === undefined || typeof el === 'function' || typeof el === 'symbol') {
+              parts[i] = 'null';
+            } else {
+              parts[i] = serialize(el);
+            }
+          }
+          return `[${parts.join(',')}]`;
+        }
+
+        const record = val as Record<string, unknown>;
+        const keys = Object.keys(record);
+        const parts: string[] = [];
+        for (let i = 0; i < keys.length; i++) {
+          const key = keys[i] as string;
+          const prop = record[key];
+          if (prop === undefined || typeof prop === 'function' || typeof prop === 'symbol') {
+            continue;
+          }
+          parts.push(`${JSON.stringify(key)}:${serialize(prop)}`);
+        }
+        return `{${parts.join(',')}}`;
+      } finally {
+        seen.delete(val);
+      }
+    }
+
+    try {
+      return serialize(value);
+    } catch {
+      return 'null';
+    }
   }
+}
+
+function isSplitSurrogateBoundary(text: string, index: number): boolean {
+  if (index <= 0 || index >= text.length) return false;
+  const prev = text.charCodeAt(index - 1);
+  const next = text.charCodeAt(index);
+  return prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff;
 }
 
 /**
@@ -160,22 +190,42 @@ function defaultFormatObservation(
     return safeJsonStringify({ ...header, ok: false, code: args.outcome.code });
   }
 
-  const full = safeJsonStringify({ ...header, ok: true, result: args.outcome.value });
-  if (byteLength(full) <= cap) return full;
-
-  const raw = safeJsonStringify(args.outcome.value);
-  let preview = raw;
-  while (preview.length > 0) {
-    const candidate = safeJsonStringify({
-      ...header,
-      ok: true,
-      truncated: true,
-      resultPreview: preview,
-    });
-    if (byteLength(candidate) <= cap) return candidate;
-    preview = preview.slice(0, Math.floor(preview.length / 2));
+  const value = args.outcome.value;
+  if (value === undefined || typeof value === 'function' || typeof value === 'symbol') {
+    const omitted = safeJsonStringify({ ...header, ok: true });
+    if (byteLength(omitted) <= cap) return omitted;
   }
-  return safeJsonStringify({ ...header, ok: true, truncated: true, resultPreview: '' });
+
+  const raw = safeJsonStringify(value);
+  const okEnvelope = safeJsonStringify({ ...header, ok: true });
+  const okPrefix = okEnvelope.slice(0, -1);
+  // `,"result":` (10 bytes) + `}` (1 byte) = 11 ASCII bytes
+  if (byteLength(okPrefix) + 11 + byteLength(raw) <= cap) {
+    return `${okPrefix},"result":${raw}}`;
+  }
+
+  const truncPrefix = `${okPrefix},"truncated":true,"resultPreview":`;
+  const prefixBytes = byteLength(truncPrefix);
+  // At minimum `""}` takes 3 ASCII bytes; each char in preview takes >= 1 UTF-8 byte.
+  const remainingByteBudget = Math.max(0, cap - (prefixBytes + 3));
+
+  let lo = 0;
+  let hi = Math.min(raw.length, remainingByteBudget);
+  let bestEncoded = '""';
+
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const candidateLen = isSplitSurrogateBoundary(raw, mid) ? mid - 1 : mid;
+    const encoded = JSON.stringify(raw.slice(0, candidateLen));
+    if (prefixBytes + byteLength(encoded) + 1 <= cap) {
+      bestEncoded = encoded;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+
+  return `${truncPrefix}${bestEncoded}}`;
 }
 
 /** Add one provider usage record into the running aggregate (mutates `acc`). */

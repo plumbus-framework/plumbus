@@ -705,7 +705,14 @@ describe('createPricingStore', () => {
   });
 });
 
-it.each([-1, NaN, Infinity])('rejects nonfinite and negative base or optional rates: %s', (bad) => {
+it.each([
+  -1,
+  NaN,
+  Infinity,
+  -Infinity,
+  '1.0' as unknown as number,
+  null as unknown as number,
+])('rejects nonfinite, negative, or non-numeric base or optional rates: %s', (bad) => {
   for (const field of [
     'inputPerMTok',
     'outputPerMTok',
@@ -721,4 +728,9 @@ it.each([-1, NaN, Infinity])('rejects nonfinite and negative base or optional ra
       }),
     ).toThrow('Invalid rate');
   }
+});
+
+it('rejects null or array model entries in parsePricingFile', () => {
+  expect(() => parsePricingFile({ version: 1, models: { bad: null } })).toThrow('Invalid rate');
+  expect(() => parsePricingFile({ version: 1, models: { bad: [] } })).toThrow('Invalid rate');
 });

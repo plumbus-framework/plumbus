@@ -100,48 +100,52 @@ function extractJsonCandidate(content: string): string {
 }
 
 function escapeControlCharactersInsideStrings(content: string): string {
-  let result = '';
+  let parts: string[] | null = null;
+  let lastFlush = 0;
   let inString = false;
   let escaped = false;
+  const len = content.length;
 
-  for (const character of content) {
+  for (let i = 0; i < len; i++) {
+    const code = content.charCodeAt(i);
+
     if (escaped) {
-      result += character;
       escaped = false;
       continue;
     }
 
-    if (character === '\\') {
-      result += character;
+    if (code === 92 /* \ */) {
       escaped = true;
       continue;
     }
 
-    if (character === '"') {
-      result += character;
+    if (code === 34 /* " */) {
       inString = !inString;
       continue;
     }
 
     if (inString) {
-      if (character === '\n') {
-        result += '\\n';
-        continue;
-      }
-      if (character === '\r') {
-        result += '\\r';
-        continue;
-      }
-      if (character === '\t') {
-        result += '\\t';
-        continue;
+      if (code === 10 /* \n */) {
+        if (!parts) parts = [];
+        parts.push(content.slice(lastFlush, i), '\\n');
+        lastFlush = i + 1;
+      } else if (code === 13 /* \r */) {
+        if (!parts) parts = [];
+        parts.push(content.slice(lastFlush, i), '\\r');
+        lastFlush = i + 1;
+      } else if (code === 9 /* \t */) {
+        if (!parts) parts = [];
+        parts.push(content.slice(lastFlush, i), '\\t');
+        lastFlush = i + 1;
       }
     }
-
-    result += character;
   }
 
-  return result;
+  if (!parts) return content;
+  if (lastFlush < len) {
+    parts.push(content.slice(lastFlush));
+  }
+  return parts.join('');
 }
 
 function parseJsonCandidate(candidate: string): unknown {

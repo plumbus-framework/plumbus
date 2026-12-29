@@ -137,6 +137,81 @@ describe('GovernanceRuleEngine', () => {
     expect(result.summary.overridden).toBe(1);
   });
 
+  it('deduplicates applied overrides, prefers first matching override, and counts effective severities', () => {
+    const engine = createGovernanceRuleEngine();
+    engine.register({
+      id: 'multi',
+      category: 'architecture',
+      severity: GovernanceSeverity.Warning,
+      description: 'multi',
+      evaluate: () => [
+        {
+          severity: GovernanceSeverity.High,
+          rule: 'r.suppressed',
+          description: '1',
+          affectedComponent: 'c1',
+        },
+        {
+          severity: GovernanceSeverity.High,
+          rule: 'r.suppressed',
+          description: '2',
+          affectedComponent: 'c2',
+        },
+        {
+          severity: GovernanceSeverity.High,
+          rule: 'r.high',
+          description: '3',
+          affectedComponent: 'c3',
+        },
+        {
+          severity: GovernanceSeverity.Warning,
+          rule: 'r.warn',
+          description: '4',
+          affectedComponent: 'c4',
+        },
+        {
+          severity: GovernanceSeverity.Info,
+          rule: 'r.info',
+          description: '5',
+          affectedComponent: 'c5',
+        },
+      ],
+    });
+    const firstOverride = {
+      rule: 'r.suppressed',
+      justification: 'first',
+      author: 'alice',
+      timestamp: new Date(),
+    };
+    const duplicateOverride = {
+      rule: 'r.suppressed',
+      justification: 'second',
+      author: 'bob',
+      timestamp: new Date(),
+    };
+    const unusedOverride = {
+      rule: 'r.unused',
+      justification: 'unused',
+      author: 'carol',
+      timestamp: new Date(),
+    };
+
+    const result = engine.evaluate(emptyInventory(), [
+      firstOverride,
+      duplicateOverride,
+      unusedOverride,
+    ]);
+    expect(result.overrideApplied).toEqual([firstOverride]);
+    expect(result.effective).toHaveLength(3);
+    expect(result.summary).toEqual({
+      total: 5,
+      high: 1,
+      warning: 1,
+      info: 1,
+      overridden: 2,
+    });
+  });
+
   it('returns empty results for clean inventory', () => {
     const engine = createGovernanceRuleEngine();
     engine.registerMany(securityRules);

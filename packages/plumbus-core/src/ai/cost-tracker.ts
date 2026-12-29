@@ -135,15 +135,45 @@ const budgetSchema = z.object({
   maxRecords: z.number().int().positive().optional(),
 });
 
-const recordIdentitySchema = z.object({
-  id: z.string().min(1).optional(),
-  timestamp: z.date().optional(),
-});
+function isFiniteNonNegativeNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
 
-const budgetEstimateSchema = z.object({
-  estimatedTokens: z.number().finite().nonnegative().optional(),
-  estimatedCostUsd: z.number().finite().nonnegative().optional(),
-});
+function isValidRecordIdentity(entry: unknown): boolean {
+  if (entry == null || typeof entry !== 'object' || Array.isArray(entry)) return false;
+  const candidate = entry as { id?: unknown; timestamp?: unknown };
+  if (
+    candidate.id !== undefined &&
+    (typeof candidate.id !== 'string' || candidate.id.length === 0)
+  ) {
+    return false;
+  }
+  if (
+    candidate.timestamp !== undefined &&
+    (!(candidate.timestamp instanceof Date) || Number.isNaN(candidate.timestamp.getTime()))
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function isValidBudgetEstimate(config: unknown): boolean {
+  if (config == null || typeof config !== 'object' || Array.isArray(config)) return false;
+  const candidate = config as { estimatedTokens?: unknown; estimatedCostUsd?: unknown };
+  if (
+    candidate.estimatedTokens !== undefined &&
+    !isFiniteNonNegativeNumber(candidate.estimatedTokens)
+  ) {
+    return false;
+  }
+  if (
+    candidate.estimatedCostUsd !== undefined &&
+    !isFiniteNonNegativeNumber(candidate.estimatedCostUsd)
+  ) {
+    return false;
+  }
+  return true;
+}
 
 interface DailyAccumulator {
   totalTokens: number;
@@ -156,8 +186,15 @@ function emptyDailyAccumulator(): DailyAccumulator {
   return { totalTokens: 0, totalCost: 0, requestCount: 0, missingCostCount: 0 };
 }
 
-function getStartOfLocalDayMs(now = new Date()): number {
-  return new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+function getLocalDayBoundsMs(nowMs: number): { startMs: number; endMs: number } {
+  const now = new Date(nowMs);
+  const year = now.getFullYear();
+  const month = now.getMonth();
+  const day = now.getDate();
+  return {
+    startMs: new Date(year, month, day).getTime(),
+    endMs: new Date(year, month, day + 1).getTime(),
+  };
 }
 
 export function createCostTracker(
@@ -171,7 +208,9 @@ export function createCostTracker(
   const records: AICostRecord[] = [];
   let head = 0;
 
-  let trackedDayStartMs = getStartOfLocalDayMs();
+  const initialBounds = getLocalDayBoundsMs(Date.now());
+  let trackedDayStartMs = initialBounds.startMs;
+  let trackedDayEndMs = initialBounds.endMs;
   let globalDaily = emptyDailyAccumulator();
   const tenantDaily = new Map<string, DailyAccumulator>();
 
@@ -203,10 +242,15 @@ export function createCostTracker(
     }
   }
 
-  function syncDay(): void {
-    const todayStartMs = getStartOfLocalDayMs();
-    if (todayStartMs === trackedDayStartMs) return;
-    trackedDayStartMs = todayStartMs;
+  function syncDay(nowMs = Date.now()): void {
+    if (nowMs >= trackedDayStartMs && nowMs < trackedDayEndMs) return;
+    const bounds = getLocalDayBoundsMs(nowMs);
+    if (bounds.startMs === trackedDayStartMs) {
+      trackedDayEndMs = bounds.endMs;
+      return;
+    }
+    trackedDayStartMs = bounds.startMs;
+    trackedDayEndMs = bounds.endMs;
     globalDaily = emptyDailyAccumulator();
     tenantDaily.clear();
     // Re-seed daily budget accumulators for the new day without dropping
@@ -219,17 +263,17 @@ export function createCostTracker(
   return {
     hasTokenLimit: budget?.maxTokensPerRequest != null,
     record(entry) {
-      const identity = recordIdentitySchema.safeParse(entry);
-      if (!identity.success)
+      if (!isValidRecordIdentity(entry))
         throw createErrorService().validation('Invalid AI cost record identity');
-      syncDay();
+      const nowMs = Date.now();
+      syncDay(nowMs);
       const rec: AICostRecord = {
         ...entry,
         cost: normalizeCost(entry.cost),
         usage: validateTokenUsage(entry.usage),
         status: entry.status ?? 'success',
-        id: identity.data.id ?? crypto.randomUUID(),
-        timestamp: identity.data.timestamp ? new Date(identity.data.timestamp) : new Date(),
+        id: entry.id ?? crypto.randomUUID(),
+        timestamp: entry.timestamp ? new Date(entry.timestamp) : new Date(nowMs),
       };
       if (records.length < maxRecords) {
         records.push(rec);
@@ -241,8 +285,8 @@ export function createCostTracker(
     },
 
     checkBudget(config) {
-      const estimate = budgetEstimateSchema.safeParse(config);
-      if (!estimate.success) return { allowed: false, reason: 'Invalid budget estimate' };
+      if (!isValidBudgetEstimate(config))
+        return { allowed: false, reason: 'Invalid budget estimate' };
       if (budget?.maxTokensPerRequest != null && config.estimatedTokens != null) {
         if (config.estimatedTokens > budget.maxTokensPerRequest) {
           return {

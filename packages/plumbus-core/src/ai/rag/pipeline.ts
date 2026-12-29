@@ -258,55 +258,197 @@ export function createRAGPipeline(config: RAGPipelineConfig): RAGPipeline {
 }
 
 // ── In-Memory Vector Store (for testing) ──
+function toFloat64Vector(vec: number[]): { data: Float64Array; norm: number } {
+  const len = vec.length;
+  const data = new Float64Array(len);
+  let magSq = 0;
+  for (let i = 0; i < len; i++) {
+    const v = vec[i] ?? 0;
+    data[i] = v;
+    magSq += v * v;
+  }
+  return { data, norm: Math.sqrt(magSq) };
+}
+
+interface ScoredCandidate {
+  chunk: StoredChunk;
+  score: number;
+  order: number;
+}
+
+function isWorseCandidate(a: ScoredCandidate, b: ScoredCandidate): boolean {
+  return a.score !== b.score ? a.score < b.score : a.order > b.order;
+}
+
+function heapSiftUp(heap: ScoredCandidate[], idx: number): void {
+  let i = idx;
+  while (i > 0) {
+    const parent = (i - 1) >> 1;
+    const childItem = heap[i];
+    const parentItem = heap[parent];
+    if (!childItem || !parentItem || !isWorseCandidate(childItem, parentItem)) break;
+    heap[i] = parentItem;
+    heap[parent] = childItem;
+    i = parent;
+  }
+}
+
+function heapSiftDown(heap: ScoredCandidate[], idx: number): void {
+  const len = heap.length;
+  let i = idx;
+  while (true) {
+    const left = (i << 1) + 1;
+    const right = left + 1;
+    let worst = i;
+    const worstItem = heap[worst];
+    if (!worstItem) break;
+    const leftItem = left < len ? heap[left] : undefined;
+    if (leftItem && isWorseCandidate(leftItem, worstItem)) {
+      worst = left;
+    }
+    const currWorst = heap[worst];
+    const rightItem = right < len ? heap[right] : undefined;
+    if (rightItem && currWorst && isWorseCandidate(rightItem, currWorst)) {
+      worst = right;
+    }
+    if (worst === i) break;
+    const tmp = heap[i];
+    const swapItem = heap[worst];
+    if (tmp && swapItem) {
+      heap[i] = swapItem;
+      heap[worst] = tmp;
+    }
+    i = worst;
+  }
+}
+
 export function createInMemoryVectorStore(): VectorStore {
   const chunks: StoredChunk[] = [];
-
-  function cosineSimilarity(a: number[], b: number[]): number {
-    let dot = 0;
-    let magA = 0;
-    let magB = 0;
-    for (let i = 0; i < a.length; i++) {
-      const ai = a[i] ?? 0;
-      const bi = b[i] ?? 0;
-      dot += ai * bi;
-      magA += ai * ai;
-      magB += bi * bi;
-    }
-    const denom = Math.sqrt(magA) * Math.sqrt(magB);
-    return denom === 0 ? 0 : dot / denom;
-  }
+  const vectors: Float64Array[] = [];
+  const norms: number[] = [];
 
   return {
     async insert(newChunks: StoredChunk[]) {
-      chunks.push(...newChunks);
+      for (let i = 0; i < newChunks.length; i++) {
+        const chunk = newChunks[i];
+        if (!chunk) continue;
+        const { data, norm } = toFloat64Vector(chunk.embedding);
+        chunks.push(chunk);
+        vectors.push(data);
+        norms.push(norm);
+      }
     },
 
     async search(embedding, options) {
-      const filtered = chunks.filter((c) => {
-        if ((c.tenantId ?? undefined) !== (options.tenantId ?? undefined)) return false;
-        return true;
-      });
+      const { limit, minScore } = options;
+      if (limit <= 0) return [];
 
-      const scored = filtered
-        .map((c) => ({
-          ...c,
-          score: cosineSimilarity(embedding, c.embedding),
-        }))
-        .filter((c) => c.score >= options.minScore)
-        .sort((a, b) => b.score - a.score)
-        .slice(0, options.limit);
+      const tenantId = options.tenantId ?? undefined;
+      const { data: qVec, norm: qNorm } = toFloat64Vector(embedding);
+      const qLen = qVec.length;
 
-      return scored;
+      const useSmallTopK = limit <= 64;
+      const topChunks: StoredChunk[] = [];
+      const topScores: number[] = [];
+      const heap: ScoredCandidate[] = [];
+
+      for (let i = 0; i < chunks.length; i++) {
+        const c = chunks[i];
+        if (!c || (c.tenantId ?? undefined) !== tenantId) continue;
+
+        let score: number;
+        if (qNorm === 0) {
+          score = 0;
+        } else {
+          const cVec = vectors[i] as Float64Array;
+          if (cVec.length === qLen) {
+            const cNorm = norms[i] as number;
+            if (cNorm === 0) {
+              score = 0;
+            } else {
+              let dot = 0;
+              for (let d = 0; d < qLen; d++) {
+                dot += (qVec[d] as number) * (cVec[d] as number);
+              }
+              score = dot / (qNorm * cNorm);
+            }
+          } else {
+            let dot = 0;
+            let magB = 0;
+            const overlap = Math.min(qLen, cVec.length);
+            for (let d = 0; d < overlap; d++) {
+              const bi = cVec[d] as number;
+              dot += (qVec[d] as number) * bi;
+              magB += bi * bi;
+            }
+            const denom = qNorm * Math.sqrt(magB);
+            score = denom === 0 ? 0 : dot / denom;
+          }
+        }
+
+        if (score < minScore) continue;
+
+        if (useSmallTopK) {
+          const count = topScores.length;
+          if (count < limit) {
+            let pos = count;
+            while (pos > 0 && (topScores[pos - 1] as number) < score) {
+              topScores[pos] = topScores[pos - 1] as number;
+              topChunks[pos] = topChunks[pos - 1] as StoredChunk;
+              pos--;
+            }
+            topScores[pos] = score;
+            topChunks[pos] = c;
+          } else if (score > (topScores[limit - 1] as number)) {
+            let pos = limit - 1;
+            while (pos > 0 && (topScores[pos - 1] as number) < score) {
+              topScores[pos] = topScores[pos - 1] as number;
+              topChunks[pos] = topChunks[pos - 1] as StoredChunk;
+              pos--;
+            }
+            topScores[pos] = score;
+            topChunks[pos] = c;
+          }
+        } else if (heap.length < limit) {
+          heap.push({ chunk: c, score, order: i });
+          heapSiftUp(heap, heap.length - 1);
+        } else {
+          const worst = heap[0];
+          if (worst && score > worst.score) {
+            heap[0] = { chunk: c, score, order: i };
+            heapSiftDown(heap, 0);
+          }
+        }
+      }
+
+      if (useSmallTopK) {
+        const results: Array<StoredChunk & { score: number }> = new Array(topChunks.length);
+        for (let i = 0; i < topChunks.length; i++) {
+          results[i] = { ...(topChunks[i] as StoredChunk), score: topScores[i] as number };
+        }
+        return results;
+      }
+
+      heap.sort((a, b) => (b.score !== a.score ? b.score - a.score : a.order - b.order));
+      return heap.map((item) => ({ ...item.chunk, score: item.score }));
     },
 
     async deleteByDocumentId(documentId: string) {
-      const idxs: number[] = [];
-      for (let i = chunks.length - 1; i >= 0; i--) {
-        if (chunks[i]?.documentId === documentId) idxs.push(i);
+      let write = 0;
+      for (let read = 0; read < chunks.length; read++) {
+        const chunk = chunks[read];
+        if (chunk && chunk.documentId !== documentId) {
+          if (write !== read) {
+            chunks[write] = chunk;
+            vectors[write] = vectors[read] as Float64Array;
+            norms[write] = norms[read] as number;
+          }
+          write++;
+        }
       }
-      for (const idx of idxs) {
-        chunks.splice(idx, 1);
-      }
+      chunks.length = write;
+      vectors.length = write;
+      norms.length = write;
     },
   };
 }

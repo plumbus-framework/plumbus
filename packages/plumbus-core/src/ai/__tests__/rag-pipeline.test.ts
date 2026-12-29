@@ -269,4 +269,46 @@ describe('In-Memory Vector Store', () => {
     await atomicPipeline.retrieve({ query: 'find me', signal: controller.signal });
     expect(seenSignals.at(-1)).toBe(controller.signal);
   });
+
+  it('keeps chunk norms aligned after deleteByDocumentId and supports large top-K (>64) & edge cases', async () => {
+    const store = createInMemoryVectorStore();
+    const batch = Array.from({ length: 120 }, (_, i) => {
+      const angle = (i / 120) * (Math.PI / 2);
+      return {
+        id: `c-${i}`,
+        documentId: i % 3 === 0 ? 'doc-remove' : `doc-keep-${i}`,
+        content: `chunk ${i}`,
+        chunkIndex: i,
+        embedding: [Math.cos(angle), Math.sin(angle)],
+      };
+    });
+    await store.insert(batch);
+    await store.deleteByDocumentId('doc-remove');
+
+    // Exercises the >64 min-heap path and verifies remaining chunk norms stayed aligned
+    const results = await store.search([1, 0], { limit: 70, minScore: 0 });
+    expect(results).toHaveLength(70);
+    expect(results.every((r) => r.documentId !== 'doc-remove')).toBe(true);
+    for (let i = 1; i < results.length; i++) {
+      expect(results[i - 1]?.score).toBeGreaterThanOrEqual(results[i]?.score ?? 0);
+    }
+    // Exact cosine similarity for first surviving index i=1
+    const expectedFirst = Math.cos((1 / 120) * (Math.PI / 2));
+    expect(results[0]?.id).toBe('c-1');
+    expect(results[0]?.score).toBeCloseTo(expectedFirst, 12);
+
+    // Zero-vector query & mismatched dimension & limit=0 edge cases
+    expect(await store.search([1, 0], { limit: 0, minScore: 0 })).toEqual([]);
+    const zeroResults = await store.search([0, 0], { limit: 5, minScore: 0 });
+    expect(zeroResults).toHaveLength(5);
+    expect(zeroResults.every((r) => r.score === 0)).toBe(true);
+    expect(await store.search([0, 0], { limit: 5, minScore: 0.1 })).toEqual([]);
+
+    await store.insert([
+      { id: 'c-short', documentId: 'doc-short', content: 'short', chunkIndex: 0, embedding: [1] },
+    ]);
+    const mismatched = await store.search([1, 0], { limit: 5, minScore: 0.99999 });
+    expect(mismatched[0]?.id).toBe('c-short');
+    expect(mismatched[0]?.score).toBeCloseTo(1, 12);
+  });
 });
