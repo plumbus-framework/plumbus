@@ -1769,6 +1769,81 @@ describe('zodToProviderJsonSchema', () => {
       expect(retCyclic?.self).toBe(retCyclic);
       if (retCyclic) retCyclic.count = 42;
       expect(cyclicDef.count).toBe(1);
+
+      // 16. Intervening non-object union/tuple slot replaced with a late object that detaches a later member (Astra R17 #1)
+      for (const kind of ['union', 'tuple'] as const) {
+        let onIntervening = false;
+        let detachedLateRuns = 0;
+        const members: z.ZodTypeAny[] = [];
+        members.push(
+          z.late.object(() => {
+            if (onIntervening) {
+              members[1] = z.late.object(() => {
+                members[2] = z.boolean();
+                return { mid: z.number() };
+              });
+            }
+            return { a: z.string() };
+          }),
+        );
+        members.push(z.string());
+        members.push(
+          z.late.object(() => {
+            if (onIntervening) {
+              detachedLateRuns += 1;
+              throw new Error('detached member getter must not run');
+            }
+            return { c: z.string() };
+          }),
+        );
+        const colSchema =
+          kind === 'union'
+            ? z.object({ v: z.union(members as [z.ZodTypeAny, z.ZodTypeAny, ...z.ZodTypeAny[]]) })
+            : z.object({ v: z.tuple(members as [z.ZodTypeAny, ...z.ZodTypeAny[]]) });
+        zodToProviderJsonSchema(colSchema, { keepConstraints });
+        onIntervening = true;
+        const colRes = zodToProviderJsonSchema(colSchema, { keepConstraints });
+        expect(detachedLateRuns).toBe(0);
+        const prop = (
+          colRes.schema.properties as Record<
+            string,
+            {
+              anyOf?: { type?: string }[];
+              items?: { type?: string }[];
+              prefixItems?: { type?: string }[];
+            }
+          >
+        ).v;
+        const entries = kind === 'union' ? prop?.anyOf : (prop?.prefixItems ?? prop?.items);
+        expect(entries?.[2]?.type).toBe('boolean');
+      }
+
+      // 17. Completed empty object retains empty snapshot when a later sibling adds a field (Astra R17 #2)
+      for (const phase of ['cold', 'warm'] as const) {
+        let addToEmpty = phase === 'cold';
+        const emptyShape: Record<string, z.ZodTypeAny> = {};
+        const outerWithEmpty = z.object({
+          empty: z.object(emptyShape),
+          later: z.late.object(() => {
+            if (addToEmpty) emptyShape.added = z.string();
+            return { ok: z.string() };
+          }),
+        });
+        if (phase === 'warm') {
+          zodToProviderJsonSchema(outerWithEmpty, { keepConstraints });
+          addToEmpty = true;
+        }
+        const res1 = zodToProviderJsonSchema(outerWithEmpty, { keepConstraints });
+        const emptyProps1 = (
+          res1.schema.properties as Record<string, { properties?: Record<string, unknown> }>
+        ).empty?.properties;
+        expect(Object.keys(emptyProps1 ?? {})).toEqual([]);
+        const res2 = zodToProviderJsonSchema(outerWithEmpty, { keepConstraints });
+        const emptyProps2 = (
+          res2.schema.properties as Record<string, { properties?: Record<string, unknown> }>
+        ).empty?.properties;
+        expect(Object.keys(emptyProps2 ?? {})).toEqual(['added']);
+      }
     }
   });
 });

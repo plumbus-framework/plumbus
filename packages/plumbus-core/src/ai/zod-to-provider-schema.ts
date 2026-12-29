@@ -472,11 +472,11 @@ function refreshMutatedSnapshots(
   for (const [def, snap] of snapshots) {
     if (snap.rawShape === null || excludeShared.has(snap.rawShape)) continue;
     const rawShape = snap.rawShape;
-    const visitedCount = visitedFieldCounts?.get(def) ?? 0;
+    const visitedCount = visitedFieldCounts?.get(def);
     const currentExpected = snap.expectedFields;
     const originalKeys: readonly string[] | null =
       snap.originalKeys ?? (currentExpected !== null ? currentExpected.map((p) => p[0]) : null);
-    if (visitedCount > 0 && originalKeys !== null) {
+    if (visitedCount !== undefined && originalKeys !== null) {
       // Always walk the original key list from when `shapeFn()` first returned (carried across
       // multiple refreshes) so unvisited fields that became accessors or were deleted-and-readded
       // are never dropped, while earlier visited fields `< visitedCount` keep their preserved
@@ -640,6 +640,16 @@ function validateObjectGuards(
   const liveRawShapes = new Map<unknown, Record<string, unknown>>();
   const guardFieldIndex = new Map<unknown, Map<string, number>>();
   const guardExpectedFieldsMap = new Map<unknown, ReadonlyArray<readonly [string, unknown]>>();
+  const arrayCollectionByRef = new Map<unknown[], Extract<CollectionGuard, { kind: 'array' }>>();
+  if (hasCollections) {
+    for (let c = 0; c < collectionGuards.length; c += 1) {
+      const cg = collectionGuards[c];
+      if (cg && cg.kind === 'array') {
+        arrayCollectionByRef.set(cg.ref, cg);
+      }
+    }
+  }
+  const visitedArraySlots = new Map<unknown[], number>();
   const openObjectStack: unknown[] = [];
 
   const finalizeExitedObjects = (currentAncestors: readonly AncestorSlotGuard[]): boolean => {
@@ -662,7 +672,7 @@ function validateObjectGuards(
             return false;
           }
         }
-        if (fields.length > prev) {
+        if (!visitedFieldCounts.has(top) || fields.length > prev) {
           visitedFieldCounts.set(top, fields.length);
         }
       }
@@ -720,6 +730,37 @@ function validateObjectGuards(
           const visited = idx + 1;
           if (visited > prev) visitedFieldCounts.set(slot.def, visited);
         }
+      } else if (slot && slot.kind === 'array') {
+        // Also verify any intervening union/tuple slots `[prevArr .. slot.index - 1]` once
+        // each (strictly O(N) total) so an earlier member replacing a non-object slot with a
+        // late object that detaches `slot.index` invalidates before `slot.index` runs.
+        const prevArr = visitedArraySlots.get(slot.ref) ?? 0;
+        if (slot.index > prevArr) {
+          const cg = arrayCollectionByRef.get(slot.ref);
+          if (cg) {
+            if (
+              !isRecord(cg.def) ||
+              cg.def[cg.prop] !== cg.ref ||
+              cg.ref.length !== cg.expected.length
+            ) {
+              return false;
+            }
+            for (let k = prevArr; k < slot.index; k += 1) {
+              const desc = Object.getOwnPropertyDescriptor(cg.ref, k);
+              if (
+                !desc ||
+                !desc.enumerable ||
+                desc.get !== undefined ||
+                desc.set !== undefined ||
+                !Object.is(desc.value, cg.expected[k])
+              ) {
+                return false;
+              }
+            }
+          }
+        }
+        const nextArr = slot.index + 1;
+        if (nextArr > prevArr) visitedArraySlots.set(slot.ref, nextArr);
       }
     }
     const snap = createObjectShapeSnapshot(guard.shapeFn());
@@ -977,6 +1018,9 @@ function inspectSchemaForCache(
         if (!ok) {
           return false;
         }
+      }
+      if (!visitedFieldCounts.has(def)) {
+        visitedFieldCounts.set(def, expectedFields.length);
       }
       if (activeSlotStack.length > 0 && !validateAncestorSlots(activeSlotStack)) {
         return false;
