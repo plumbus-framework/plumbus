@@ -43,26 +43,41 @@ const OpenAIConfigSchema = z.object({
   model: z.string().trim().min(1).max(256).default('gpt-6-luna'),
   inputRates: DecisionJsonSchema.pipe(z.record(z.number().finite().nonnegative())).optional(),
 });
-
-function isZodObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  if (proto === Object.prototype || proto === null) return true;
-  return (
-    !(value instanceof Date) &&
-    !(value instanceof Map) &&
-    !(value instanceof Set) &&
-    !(value instanceof Promise)
-  );
-}
-
-function isProbability(value: unknown): value is number {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1;
-}
-
-function isTokenCount(value: unknown): value is number {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
-}
+const ProbabilitySchema = z.number().finite().min(0).max(1);
+const TokensSchema = z.number().int().nonnegative().safe();
+const MetadataSchema = z.object({
+  model: z.string().trim().min(1).max(512),
+  usage: z.object({ input_tokens: TokensSchema, output_tokens: TokensSchema }),
+});
+const EnvelopeSchema = MetadataSchema.extend({ answers: z.array(z.unknown()).max(256) });
+const AnswerSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('predicate'), name: z.string(), probability: ProbabilitySchema }),
+  z.object({
+    type: z.literal('choice'),
+    name: z.string(),
+    choice: z.string(),
+    confidence: ProbabilitySchema,
+    probabilities: z
+      .array(z.object({ value: z.string(), probability: ProbabilitySchema }))
+      .max(255),
+  }),
+  z.object({
+    type: z.literal('score'),
+    name: z.string(),
+    score: z.number().finite(),
+    confidence: ProbabilitySchema,
+    probabilities: z
+      .array(
+        z.object({
+          value: z.number().int().nonnegative(),
+          label: z.string(),
+          probability: ProbabilitySchema,
+        }),
+      )
+      .max(10),
+  }),
+  z.object({ type: z.literal('refusal'), name: z.string().nullable() }),
+]);
 
 const text = (value: DecisionDescription): string =>
   typeof value === 'string' ? value : JSON.stringify(value);
@@ -135,47 +150,12 @@ export interface ParsedOpenAIWireResponse {
   fail: (message: string, refusedQuestions?: string[]) => DecisionProviderError;
 }
 
-/**
- * Single-pass structural validator and normalizer for the OpenAI Decisions API response.
- * Extracts valid billing metadata (`model`, `usage`) before validating `answers` so
- * envelope and answer failures retain cost attribution identically to the prior Zod checks.
- */
-export function parseOpenAIWireResponse(
-  wire: unknown,
-  questions: DecisionQuestions,
+function createWireFailure(
+  model: string | undefined,
+  usage: DecisionUsage | undefined,
   costFor: (model: string, usage: DecisionUsage) => number | null,
-  scoreLabels?: ReadonlyMap<string, readonly string[]>,
-): ParsedOpenAIWireResponse {
-  let model: string | undefined;
-  let usage: DecisionUsage | undefined;
-  let wireUsage: { input_tokens: number; output_tokens: number } | undefined;
-  const isWireObject = isZodObject(wire);
-
-  if (isWireObject) {
-    const rawModel = wire.model;
-    const rawUsage = wire.usage;
-    if (typeof rawModel === 'string' && isZodObject(rawUsage)) {
-      const trimmed = rawModel.trim();
-      const inputTokens = rawUsage.input_tokens;
-      const outputTokens = rawUsage.output_tokens;
-      if (
-        trimmed.length >= 1 &&
-        trimmed.length <= 512 &&
-        isTokenCount(inputTokens) &&
-        isTokenCount(outputTokens)
-      ) {
-        model = trimmed;
-        wireUsage = { input_tokens: inputTokens, output_tokens: outputTokens };
-        usage = {
-          inputTokens,
-          outputTokens,
-          totalTokens: inputTokens + outputTokens,
-        };
-      }
-    }
-  }
-
-  const fail = (message: string, refusedQuestions?: string[]): DecisionProviderError => {
+): (message: string, refusedQuestions?: string[]) => DecisionProviderError {
+  return (message: string, refusedQuestions?: string[]): DecisionProviderError => {
     const refusal = refusedQuestions === undefined ? {} : { refusedQuestions };
     if (model === undefined || usage === undefined || !Number.isSafeInteger(usage.totalTokens))
       return new DecisionProviderError(Provider, 'invalid_response', message, refusal);
@@ -187,19 +167,43 @@ export function parseOpenAIWireResponse(
       ...refusal,
     });
   };
+}
 
-  if (
-    !isWireObject ||
-    model === undefined ||
-    usage === undefined ||
-    wireUsage === undefined ||
-    !Array.isArray(wire.answers) ||
-    wire.answers.length > 256
-  ) {
-    throw fail(EnvelopeErrorMessage);
+/**
+ * Validates and normalizes an OpenAI Decisions API response using module-scoped Zod schemas.
+ * Parses the full envelope once on the happy path and falls back to the lightweight metadata schema
+ * only on envelope failure so billing attribution (`model`, `usage`, `cost`) is preserved on errors.
+ */
+export function parseOpenAIWireResponse(
+  wire: unknown,
+  questions: DecisionQuestions,
+  costFor: (model: string, usage: DecisionUsage) => number | null,
+  scoreLabels?: ReadonlyMap<string, readonly string[]>,
+): ParsedOpenAIWireResponse {
+  const envelope = EnvelopeSchema.safeParse(wire);
+  if (!envelope.success) {
+    const metadata = MetadataSchema.safeParse(wire);
+    const model = metadata.success ? metadata.data.model : undefined;
+    const usage: DecisionUsage | undefined = metadata.success
+      ? {
+          inputTokens: metadata.data.usage.input_tokens,
+          outputTokens: metadata.data.usage.output_tokens,
+          totalTokens: metadata.data.usage.input_tokens + metadata.data.usage.output_tokens,
+        }
+      : undefined;
+    throw createWireFailure(model, usage, costFor)(EnvelopeErrorMessage);
   }
 
-  const rawAnswers = wire.answers;
+  const model = envelope.data.model;
+  const wireUsage = envelope.data.usage;
+  const usage: DecisionUsage = {
+    inputTokens: wireUsage.input_tokens,
+    outputTokens: wireUsage.output_tokens,
+    totalTokens: wireUsage.input_tokens + wireUsage.output_tokens,
+  };
+  const fail = createWireFailure(model, usage, costFor);
+
+  const rawAnswers = envelope.data.answers;
   const questionKeys = Object.keys(questions);
   if (rawAnswers.length !== questionKeys.length) throw fail(MismatchMessage);
 
@@ -208,52 +212,40 @@ export function parseOpenAIWireResponse(
   let refused = false;
 
   for (let i = 0; i < rawAnswers.length; i++) {
-    const raw = rawAnswers[i];
-    if (!isZodObject(raw)) throw fail(MismatchMessage);
-    const type = raw.type;
-    const name = raw.name;
+    const parsedAnswer = AnswerSchema.safeParse(rawAnswers[i]);
+    if (!parsedAnswer.success) throw fail(MismatchMessage);
+    const answer = parsedAnswer.data;
 
-    if (type === 'refusal') {
-      if (name !== null && typeof name !== 'string') throw fail(MismatchMessage);
+    if (answer.type === 'refusal') {
       refused = true;
       // Only a refusal may be unnamed; its question is found by elimination below.
-      if (name === null) continue;
+      if (answer.name === null) continue;
       if (
-        !Object.hasOwn(questions, name) ||
-        Object.hasOwn(answers, name) ||
-        namedRefusals?.has(name)
+        !Object.hasOwn(questions, answer.name) ||
+        Object.hasOwn(answers, answer.name) ||
+        namedRefusals?.has(answer.name)
       ) {
         throw fail(MismatchMessage);
       }
       namedRefusals ??= new Set<string>();
-      namedRefusals.add(name);
+      namedRefusals.add(answer.name);
       continue;
     }
 
-    if (typeof name !== 'string') throw fail(MismatchMessage);
-    const question = Object.hasOwn(questions, name) ? questions[name] : undefined;
-    if (question === undefined || Object.hasOwn(answers, name) || namedRefusals?.has(name)) {
+    const question = Object.hasOwn(questions, answer.name) ? questions[answer.name] : undefined;
+    if (
+      question === undefined ||
+      Object.hasOwn(answers, answer.name) ||
+      namedRefusals?.has(answer.name)
+    ) {
       throw fail(MismatchMessage);
     }
 
-    if (type === 'predicate') {
-      const probability = raw.probability;
-      if (!isProbability(probability) || question.type !== 'probability')
-        throw fail(MismatchMessage);
-      answers[name] = { type: 'noul', noul: probability };
-    } else if (type === 'choice') {
-      const choice = raw.choice;
-      const confidence = raw.confidence;
-      const rawProbs = raw.probabilities;
-      if (
-        question.type !== 'choice' ||
-        typeof choice !== 'string' ||
-        !isProbability(confidence) ||
-        !Array.isArray(rawProbs) ||
-        rawProbs.length > 255
-      ) {
-        throw fail(MismatchMessage);
-      }
+    if (answer.type === 'predicate') {
+      if (question.type !== 'probability') throw fail(MismatchMessage);
+      answers[answer.name] = { type: 'noul', noul: answer.probability };
+    } else if (answer.type === 'choice') {
+      if (question.type !== 'choice') throw fail(MismatchMessage);
       // Omitted options have zero probability; unknown or repeated options are errors.
       // Sentinel -1 detects duplicates without allocating a Set (valid probabilities are in [0, 1]).
       const probabilities: Record<string, number> = {};
@@ -264,98 +256,66 @@ export function parseOpenAIWireResponse(
           optionCount++;
         }
       }
-      for (let j = 0; j < rawProbs.length; j++) {
-        const option = rawProbs[j];
-        if (!isZodObject(option)) throw fail(MismatchMessage);
-        const optValue = option.value;
-        const optProb = option.probability;
+      for (let j = 0; j < answer.probabilities.length; j++) {
+        const option = answer.probabilities[j];
         if (
-          typeof optValue !== 'string' ||
-          !isProbability(optProb) ||
-          !Object.hasOwn(probabilities, optValue) ||
-          probabilities[optValue] !== -1
+          option === undefined ||
+          !Object.hasOwn(probabilities, option.value) ||
+          probabilities[option.value] !== -1
         ) {
           throw fail(MismatchMessage);
         }
-        probabilities[optValue] = optProb;
+        probabilities[option.value] = option.probability;
       }
-      if (rawProbs.length < optionCount) {
+      if (answer.probabilities.length < optionCount) {
         for (const key in probabilities) {
           if (probabilities[key] === -1) probabilities[key] = 0;
         }
       }
-      answers[name] = {
+      answers[answer.name] = {
         type: 'choice',
-        choice,
+        choice: answer.choice,
         probabilities,
-        confidence,
+        confidence: answer.confidence,
       };
-    } else if (type === 'score') {
-      const score = raw.score;
-      const confidence = raw.confidence;
-      const rawProbs = raw.probabilities;
-      if (
-        question.type !== 'score' ||
-        typeof score !== 'number' ||
-        !Number.isFinite(score) ||
-        !isProbability(confidence) ||
-        !Array.isArray(rawProbs) ||
-        rawProbs.length > 10
-      ) {
-        throw fail(MismatchMessage);
-      }
+    } else {
+      if (question.type !== 'score') throw fail(MismatchMessage);
       const levels = question.criteria;
-      const expectedLabels = scoreLabels?.get(name);
+      const expectedLabels = scoreLabels?.get(answer.name);
       const probabilities: Record<string, number> = {};
       const legend: Record<string, DecisionDescription> = {};
       for (let idx = 0; idx < levels.length; idx++) {
         const key = LevelKeys[idx] ?? String(idx);
         const level = levels[idx];
         if (level === undefined) throw fail(MismatchMessage);
-        probabilities[key] = 0;
+        probabilities[key] = -1;
         legend[key] = level;
       }
-      let seenMask = 0;
-      let seenOverflow: Set<number> | undefined;
-      for (let j = 0; j < rawProbs.length; j++) {
-        const level = rawProbs[j];
-        if (!isZodObject(level)) throw fail(MismatchMessage);
-        const val = level.value;
-        const label = level.label;
-        const prob = level.probability;
-        if (
-          typeof val !== 'number' ||
-          !Number.isInteger(val) ||
-          val < 0 ||
-          typeof label !== 'string' ||
-          !isProbability(prob)
-        ) {
-          throw fail(MismatchMessage);
-        }
-        const requested = levels[val];
+      for (let j = 0; j < answer.probabilities.length; j++) {
+        const level = answer.probabilities[j];
+        if (level === undefined) throw fail(MismatchMessage);
+        const requested = levels[level.value];
         if (requested === undefined) throw fail(MismatchMessage);
-        const expectedLabel = expectedLabels !== undefined ? expectedLabels[val] : text(requested);
-        if (label !== expectedLabel) throw fail(MismatchMessage);
-        if (val < 31) {
-          const bit = 1 << val;
-          if ((seenMask & bit) !== 0) throw fail(MismatchMessage);
-          seenMask |= bit;
-        } else {
-          seenOverflow ??= new Set<number>();
-          if (seenOverflow.has(val)) throw fail(MismatchMessage);
-          seenOverflow.add(val);
-        }
-        probabilities[LevelKeys[val] ?? String(val)] = prob;
+        const expectedLabel =
+          expectedLabels !== undefined ? expectedLabels[level.value] : text(requested);
+        if (level.label !== expectedLabel) throw fail(MismatchMessage);
+        const key = LevelKeys[level.value] ?? String(level.value);
+        if (probabilities[key] !== -1) throw fail(MismatchMessage);
+        probabilities[key] = level.probability;
       }
-      answers[name] = {
+      if (answer.probabilities.length < levels.length) {
+        for (let idx = 0; idx < levels.length; idx++) {
+          const key = LevelKeys[idx] ?? String(idx);
+          if (probabilities[key] === -1) probabilities[key] = 0;
+        }
+      }
+      answers[answer.name] = {
         type: 'score',
-        score,
+        score: answer.score,
         probabilities,
-        confidence,
+        confidence: answer.confidence,
         legend,
       };
-    } else {
-      throw fail(MismatchMessage);
     }
   }
 

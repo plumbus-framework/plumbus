@@ -108,12 +108,16 @@ schema. Continue using your existing hook to persist rows; the built-in cost
 tracker is in memory and does not create a durable database ledger by itself.
 
 Failed responses and cancellations also record rows. Known model, token usage, and
-billed cost survive answer-validation errors. If a transport failure supplies no
-billing metadata, usage is zero **as an unavailable measurement**, cost is `null`,
-and status is `failed`. Raw provider error bodies are excluded from ledger error
-messages. Local definition/state/security/budget rejection before dispatch produces
-no spend row. A persistence-hook failure follows the existing core policy: log it
-without retrying inference or changing the result.
+billed cost survive answer-validation errors. The OpenAI adapter validates responses
+with module-scoped Zod schemas and extracts billing metadata on both valid and
+malformed envelopes so billing attribution is preserved on validation failures,
+while the Laya adapter reuses its compiled configuration schema and relies on the
+shared Zod-validated response envelope for routing identity. If a transport failure
+supplies no billing metadata, usage is zero **as an unavailable measurement**, cost
+is `null`, and status is `failed`. Raw provider error bodies are excluded from ledger
+error messages. Local definition/state/security/budget rejection before dispatch
+produces no spend row. A persistence-hook failure follows the existing core policy:
+log it without retrying inference or changing the result.
 
 The runtime validates custom adapter results as well as built-in adapters. Unknown
 cost remains `null`, even if a similarly named text model exists in the pricing
@@ -231,14 +235,18 @@ The OpenAI adapter translates the shared contract to the
 | `choice` | `choice`, `choices[{ value: key, description? }]` | `choice`, `probabilities[]` → record, `confidence` |
 | `score` | `score`, `levels[{ label }]` in criteria order | `score`, per-level `probabilities[]` → `{ "0": p, … }`, `confidence`; `legend` is the requested rubric |
 
-Returned score levels must have the requested indices and labels. A `refusal`
-answer for any question fails the call with `invalid_response`, keeping the model,
-usage and known cost because the request was billed. The error's `refusedQuestions`
-lists the refused question keys and is set only for refusals, so apps can tell a
-refusal from a malformed response. Because `classify()` sends every label in one
-request, a refusal on any label fails the whole `classify()` call; its keys are
-`label_<index>` by position in `labels`. Missing, duplicate, unknown or mistyped
-answers fail with `invalid_response` and no `refusedQuestions`.
+Returned score levels must have the requested indices and labels. Wire envelopes and
+answers are validated with module-scoped Zod schemas; on valid envelopes billing
+metadata is read directly from the parsed envelope, and on malformed envelopes the
+adapter runs a lightweight metadata schema so known model, usage, and cost survive
+validation failures. A `refusal` answer for any question fails the call with
+`invalid_response`, keeping the model, usage and known cost because the request was
+billed. The error's `refusedQuestions` lists the refused question keys and is set
+only for refusals, so apps can tell a refusal from a malformed response. Because
+`classify()` sends every label in one request, a refusal on any label fails the
+whole `classify()` call; its keys are `label_<index>` by position in `labels`.
+Missing, duplicate, unknown or mistyped answers fail with `invalid_response` and no
+`refusedQuestions`.
 
 OpenAI does not document the precision of its numbers; its examples use two decimal
 places. The adapter therefore declares a `rounding` step of 0.01 (see the validator

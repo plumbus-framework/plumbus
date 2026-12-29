@@ -23,23 +23,6 @@ const LayaConfigSchema = z.object({
   costPerRequestUsd: z.number().finite().nonnegative().optional(),
 });
 
-function isZodObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  if (proto === Object.prototype || proto === null) return true;
-  return (
-    !(value instanceof Date) &&
-    !(value instanceof Map) &&
-    !(value instanceof Set) &&
-    !(value instanceof Promise)
-  );
-}
-
-/** Exact-parity check for `z.object({ routing: z.object({}) })` without per-call Zod allocation. */
-export function hasRoutingIdentity(value: unknown): boolean {
-  return isZodObject(value) && isZodObject(value.routing);
-}
-
 /** Calls the persistent Python service shipped in this package's service/ directory. */
 export function createLayaDecisionAdapter(
   config: LayaDecisionAdapterConfig,
@@ -85,7 +68,7 @@ export function createLayaDecisionAdapter(
         }
         throw error;
       }
-      if (!hasRoutingIdentity(result)) {
+      if (result.routing === undefined) {
         throw new DecisionProviderError(
           'laya',
           'invalid_response',
