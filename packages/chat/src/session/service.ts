@@ -189,11 +189,69 @@ export async function appendTurn(
   return row;
 }
 
+const ORDINAL_CONFLICT_PATTERN = /unique|duplicate|conflict/i;
+const MAX_ORDINAL_CONFLICT_RETRIES = 3;
+
+function isOrdinalConflictError(err: unknown): boolean {
+  let current: unknown = err;
+  for (let depth = 0; depth < 5 && current !== null && current !== undefined; depth++) {
+    if (typeof current === 'object') {
+      const record = current as {
+        code?: unknown;
+        category?: unknown;
+        message?: unknown;
+        cause?: unknown;
+      };
+      if (record.code === '23505' || record.category === 'conflict') {
+        return true;
+      }
+      if (typeof record.message === 'string' && ORDINAL_CONFLICT_PATTERN.test(record.message)) {
+        return true;
+      }
+      if (record.cause === current) break;
+      current = record.cause;
+    } else if (typeof current === 'string') {
+      return ORDINAL_CONFLICT_PATTERN.test(current);
+    } else {
+      break;
+    }
+  }
+  return false;
+}
+
+async function countSessionTurns(
+  turns: ReturnType<typeof chatTurnRepo>,
+  sessionId: string,
+): Promise<number> {
+  return typeof turns.count === 'function'
+    ? await turns.count({ sessionId })
+    : (await turns.findMany({ sessionId })).length;
+}
+
+async function createTurnWithOrdinalRetry(
+  turns: ReturnType<typeof chatTurnRepo>,
+  row: Omit<ChatTurnRow, 'id'>,
+): Promise<ChatTurnRow> {
+  let ordinal = row.ordinal;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await turns.create({ ...row, ordinal });
+    } catch (err) {
+      if (!isOrdinalConflictError(err) || attempt >= MAX_ORDINAL_CONFLICT_RETRIES) {
+        throw err;
+      }
+      const freshOrdinal = await countSessionTurns(turns, row.sessionId);
+      ordinal = Math.max(freshOrdinal, ordinal + 1);
+    }
+  }
+}
+
 /**
- * Append a user + assistant turn pair with a single ordinal count, sequential
- * individual `create()` calls (preserving per-row `ChatTurn.create` audit records
- * and preventing orphan assistant rows on user insert failure), and a single
- * trailing `lastTurnAt` update.
+ * Append a user + assistant turn pair with a single ordinal count on the fast
+ * path, sequential individual `create()` calls (preserving per-row
+ * `ChatTurn.create` audit records and preventing orphan assistant rows on user
+ * insert failure), bounded re-count retry on unique `(sessionId, ordinal)`
+ * conflicts during concurrent turns, and a single trailing `lastTurnAt` update.
  */
 export async function appendTurnPair(
   ctx: ExecutionContext,
@@ -203,10 +261,7 @@ export async function appendTurnPair(
 ): Promise<[ChatTurnRow, ChatTurnRow]> {
   const { sessions, turns } = repos(ctx);
   const sessionId = userTurn.sessionId;
-  const baseOrdinal =
-    typeof turns.count === 'function'
-      ? await turns.count({ sessionId })
-      : (await turns.findMany({ sessionId })).length;
+  const baseOrdinal = await countSessionTurns(turns, sessionId);
 
   const authTenantId = (ctx.auth as { tenantId?: string } | undefined)?.tenantId;
   const userTenantId = userTurn.tenantId ?? authTenantId;
@@ -217,15 +272,15 @@ export async function appendTurnPair(
     ordinal: baseOrdinal,
     content: opts.persistContent ? userTurn.content : '',
   };
+  const first = await createTurnWithOrdinalRetry(turns, userRow);
+  const userOrdinal = typeof first.ordinal === 'number' ? first.ordinal : baseOrdinal;
   const assistantRow: Omit<ChatTurnRow, 'id'> = {
     ...assistantTurn,
     ...(assistantTenantId ? { tenantId: assistantTenantId } : {}),
-    ordinal: baseOrdinal + 1,
+    ordinal: userOrdinal + 1,
     content: opts.persistContent ? assistantTurn.content : '',
   };
-
-  const first = await turns.create(userRow);
-  const second = await turns.create(assistantRow);
+  const second = await createTurnWithOrdinalRetry(turns, assistantRow);
   await sessions.update(sessionId, { lastTurnAt: assistantTurn.recordedAt });
   return [first, second];
 }

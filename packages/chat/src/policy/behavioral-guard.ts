@@ -159,7 +159,7 @@ export const behavioralPostGuard: Guard = async (turnCtx, state) => {
       (cd.trigger === 'budget' && state.lastBudgetOrGuardSignal === 'budget'),
   );
   const userScoped = usesUserScope(cooldowns);
-  const now = Date.now();
+  const fastPathNow = Date.now();
 
   // Fast path on normal no-trigger turns: when pre-guard already inspected the
   // session (and merged user state for user-scoped cooldowns) and no cooldown
@@ -176,8 +176,8 @@ export const behavioralPostGuard: Guard = async (turnCtx, state) => {
   ) {
     const cachedLocal = cachedSession.behavioralState as Record<string, unknown> | undefined;
     if (
-      !hasExpiredCooldown(cachedLocal, now) &&
-      (!userScoped || !hasExpiredCooldown(state.cachedMergedUserBehavioralState, now))
+      !hasExpiredCooldown(cachedLocal, fastPathNow) &&
+      (!userScoped || !hasExpiredCooldown(state.cachedMergedUserBehavioralState, fastPathNow))
     ) {
       return { decision: 'allow' };
     }
@@ -197,6 +197,10 @@ export const behavioralPostGuard: Guard = async (turnCtx, state) => {
     ...(session.behavioralState as Record<string, unknown>),
     ...mergedUserState,
   };
+
+  // Recompute `now` AFTER awaited reads so slow store reads cannot write an
+  // already-expired cooldown window.
+  const now = Date.now();
 
   let dirty = false;
   for (const key of Object.keys(bs)) {

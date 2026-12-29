@@ -311,5 +311,202 @@ describe('bindChatCapabilityTools', () => {
         afterBind?.inputSchemaHash,
       );
     });
+
+    it('bypasses cache for dynamic ZodDefault closures so schema and hashes update immediately', async () => {
+      let region = 'EU';
+      const cap = defineCapability({
+        name: 'dispatchParcel',
+        kind: 'action',
+        domain: 'commerce',
+        description: 'Dispatch parcel',
+        input: z.object({
+          orderId: z.string(),
+          region: z.string().default(() => region),
+        }),
+        output: z.object({ ok: z.boolean() }),
+        effects: { data: ['Order'], events: [], external: [], ai: false },
+        access: { roles: ['user'] },
+        handler: async () => ({ ok: true }),
+      });
+      const ctx = createTestContext({ capabilities: [cap] });
+
+      const [euBind] = bindChatCapabilityTools(ctx, ['commerce.dispatchParcel'], { maxTools: 32 });
+      const euResolve = await resolveToolBinding(ctx, 'capability', 'commerce.dispatchParcel');
+      const euBypass = await resolveToolBinding(ctx, 'capability', 'commerce.dispatchParcel', {
+        bypassCache: true,
+      });
+      expect(euResolve).toEqual(euBypass);
+      expect(
+        (euBind?.tool.parameters as { properties?: Record<string, { default?: unknown }> })
+          .properties?.region?.default,
+      ).toBe('EU');
+
+      region = 'US';
+
+      const [usBind] = bindChatCapabilityTools(ctx, ['commerce.dispatchParcel'], { maxTools: 32 });
+      const usResolve = await resolveToolBinding(ctx, 'capability', 'commerce.dispatchParcel');
+      const usBypass = await resolveToolBinding(ctx, 'capability', 'commerce.dispatchParcel', {
+        bypassCache: true,
+      });
+      expect(usBind?.inputSchemaHash).not.toBe(euBind?.inputSchemaHash);
+      expect(
+        (usBind?.tool.parameters as { properties?: Record<string, { default?: unknown }> })
+          .properties?.region?.default,
+      ).toBe('US');
+      expect(usResolve).toEqual(usBypass);
+      expect(usResolve).toEqual({
+        ok: true,
+        inputSchemaHash: usBind?.inputSchemaHash,
+        toolBindingHash: usBind?.toolBindingHash,
+      });
+    });
+
+    it('bypasses cache for ZodEffects (preprocess), ZodCatch, and object shapes with getter accessors or non-plain prototypes', async () => {
+      const preprocessCap = defineCapability({
+        name: 'preprocessOp',
+        kind: 'query',
+        domain: 'commerce',
+        description: 'Preprocess input',
+        input: z.object({
+          code: z.preprocess((v) => (typeof v === 'string' ? v.trim() : v), z.string()),
+        }),
+        output: z.object({ ok: z.boolean() }),
+        effects: { data: [], events: [], external: [], ai: false },
+        access: { roles: ['user'] },
+        handler: async () => ({ ok: true }),
+      });
+
+      const catchCap = defineCapability({
+        name: 'catchOp',
+        kind: 'query',
+        domain: 'commerce',
+        description: 'Catch fallback input',
+        input: z.object({
+          tag: z.string().catch('fallback'),
+        }),
+        output: z.object({ ok: z.boolean() }),
+        effects: { data: [], events: [], external: [], ai: false },
+        access: { roles: ['user'] },
+        handler: async () => ({ ok: true }),
+      });
+
+      let getterType: z.ZodTypeAny = z.string();
+      const getterShape = {} as Record<string, z.ZodTypeAny>;
+      Object.defineProperty(getterShape, 'dynamicField', {
+        enumerable: true,
+        configurable: true,
+        get: () => getterType,
+      });
+      const getterCap = defineCapability({
+        name: 'getterShapeOp',
+        kind: 'query',
+        domain: 'commerce',
+        description: 'Getter shape input',
+        input: z.object(getterShape),
+        output: z.object({ ok: z.boolean() }),
+        effects: { data: [], events: [], external: [], ai: false },
+        access: { roles: ['user'] },
+        handler: async () => ({ ok: true }),
+      });
+
+      class CustomShape {
+        field = z.string();
+      }
+      const nonPlainShapeCap = defineCapability({
+        name: 'nonPlainShapeOp',
+        kind: 'query',
+        domain: 'commerce',
+        description: 'Non-plain prototype shape input',
+        input: z.object(new CustomShape() as unknown as Record<string, z.ZodTypeAny>),
+        output: z.object({ ok: z.boolean() }),
+        effects: { data: [], events: [], external: [], ai: false },
+        access: { roles: ['user'] },
+        handler: async () => ({ ok: true }),
+      });
+
+      const ctx = createTestContext({
+        capabilities: [preprocessCap, catchCap, getterCap, nonPlainShapeCap],
+      });
+
+      // Dynamic ZodEffects and ZodCatch never reuse a cached frozen binding object.
+      const [p1] = bindChatCapabilityTools(ctx, ['commerce.preprocessOp'], { maxTools: 32 });
+      const [p2] = bindChatCapabilityTools(ctx, ['commerce.preprocessOp'], { maxTools: 32 });
+      expect(p1).toBeDefined();
+      expect(p2).not.toBe(p1);
+
+      const [c1] = bindChatCapabilityTools(ctx, ['commerce.catchOp'], { maxTools: 32 });
+      const [c2] = bindChatCapabilityTools(ctx, ['commerce.catchOp'], { maxTools: 32 });
+      expect(c1).toBeDefined();
+      expect(c2).not.toBe(c1);
+
+      // Getter-backed shape compiles fresh and reflects getter changes immediately.
+      const [g1] = bindChatCapabilityTools(ctx, ['commerce.getterShapeOp'], { maxTools: 32 });
+      getterType = z.number();
+      const [g2] = bindChatCapabilityTools(ctx, ['commerce.getterShapeOp'], { maxTools: 32 });
+      const g2Bypass = await resolveToolBinding(ctx, 'capability', 'commerce.getterShapeOp', {
+        bypassCache: true,
+      });
+      expect(g2).not.toBe(g1);
+      expect(g2?.inputSchemaHash).not.toBe(g1?.inputSchemaHash);
+      expect(g2Bypass).toEqual({
+        ok: true,
+        inputSchemaHash: g2?.inputSchemaHash,
+        toolBindingHash: g2?.toolBindingHash,
+      });
+
+      // Non-plain prototype shape bypasses cache too.
+      const [np1] = bindChatCapabilityTools(ctx, ['commerce.nonPlainShapeOp'], { maxTools: 32 });
+      const [np2] = bindChatCapabilityTools(ctx, ['commerce.nonPlainShapeOp'], { maxTools: 32 });
+      expect(np1).toBeDefined();
+      expect(np2).not.toBe(np1);
+    });
+
+    it('does not misidentify a ZodObject shape containing a _def field as a Zod schema', async () => {
+      const inputSchema = z.object({ _def: z.string() });
+      const cap = defineCapability({
+        name: 'inspectDefField',
+        kind: 'action',
+        domain: 'commerce',
+        description: 'Inspect _def field',
+        input: inputSchema,
+        output: z.object({ ok: z.boolean() }),
+        effects: { data: ['Order'], events: [], external: [], ai: false },
+        access: { roles: ['user'] },
+        handler: async () => ({ ok: true }),
+      });
+      const ctx = createTestContext({ capabilities: [cap] });
+
+      const [beforeBind] = bindChatCapabilityTools(ctx, ['commerce.inspectDefField'], {
+        maxTools: 32,
+      });
+      const [cachedBind] = bindChatCapabilityTools(ctx, ['commerce.inspectDefField'], {
+        maxTools: 32,
+      });
+      // Still cacheable when unchanged.
+      expect(cachedBind).toBe(beforeBind);
+
+      // Mutate a sibling field into .shape — snapshot must inspect the shape map keys
+      // rather than mistaking the shape object for a Zod schema via its `_def` field.
+      (inputSchema.shape as Record<string, z.ZodTypeAny>).sibling = z.number();
+
+      const [afterBind] = bindChatCapabilityTools(ctx, ['commerce.inspectDefField'], {
+        maxTools: 32,
+      });
+      const afterResolve = await resolveToolBinding(ctx, 'capability', 'commerce.inspectDefField');
+      const afterBypass = await resolveToolBinding(ctx, 'capability', 'commerce.inspectDefField', {
+        bypassCache: true,
+      });
+
+      expect(afterBind?.inputSchemaHash).not.toBe(beforeBind?.inputSchemaHash);
+      expect(
+        (afterBind?.tool.parameters as { properties?: Record<string, unknown> }).properties,
+      ).toHaveProperty('sibling');
+      expect(afterResolve).toEqual(afterBypass);
+      expect(afterResolve).toEqual({
+        ok: true,
+        inputSchemaHash: afterBind?.inputSchemaHash,
+        toolBindingHash: afterBind?.toolBindingHash,
+      });
+    });
   });
 });

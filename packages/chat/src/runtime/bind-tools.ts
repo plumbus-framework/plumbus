@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto';
 import type { AITool, CapabilityContract, ExecutionContext } from '@plumbus/core';
 import { zodToProviderJsonSchema } from '@plumbus/core/sdk';
-import type { z } from '@plumbus/core/zod';
+import { z } from '@plumbus/core/zod';
 import { deepFreeze } from '../internal/deep-freeze.js';
 import { capabilityInputSchemaHashV2 } from '../policy/action-schema-hash.js';
 import { isConfirmCapability } from './tool-effects.js';
@@ -136,13 +136,23 @@ type ZodSnapshotNode =
       shape?: ZodSnapshotNode;
     };
 
-function isZodSchemaObject(value: unknown): value is { _def: Record<string, unknown> } {
+const UNCACHEABLE_ZOD_TYPE_NAMES = new Set([
+  'ZodDefault',
+  'ZodCatch',
+  'ZodLazy',
+  'ZodEffects',
+  'ZodPromise',
+  'ZodFunction',
+]);
+
+function isZodSchemaLike(value: unknown): value is { _def: Record<string, unknown> } {
+  if (typeof value !== 'object' || value === null) return false;
+  const def = (value as { _def?: unknown })._def;
+  if (typeof def !== 'object' || def === null) return false;
+  if (value instanceof z.ZodType) return true;
   return (
-    typeof value === 'object' &&
-    value !== null &&
-    '_def' in value &&
-    typeof (value as { _def: unknown })._def === 'object' &&
-    (value as { _def: unknown })._def !== null
+    typeof (value as { safeParse?: unknown }).safeParse === 'function' &&
+    typeof (def as { typeName?: unknown }).typeName === 'string'
   );
 }
 
@@ -151,11 +161,24 @@ function isPlainRecord(value: object): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
+function hasAccessorDescriptor(obj: object): boolean {
+  for (const key of Reflect.ownKeys(obj)) {
+    const desc = Object.getOwnPropertyDescriptor(obj, key);
+    if (desc && (desc.get !== undefined || desc.set !== undefined)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Capture a lightweight structural snapshot of a Zod schema graph so cached tool
  * bindings can detect in-place mutations to Zod schemas (which `deepFreeze` skips).
- * Returns `null` for schemas that cannot be safely snapshotted (e.g. `ZodLazy`,
- * exotic objects, excessive depth), forcing fresh compilation on every call.
+ * Returns `null` for schemas that cannot be safely snapshotted — including
+ * dynamic/callable Zod types (`ZodDefault`, `ZodCatch`, `ZodLazy`, `ZodEffects`,
+ * `ZodPromise`, `ZodFunction`), object shapes with non-plain prototypes or
+ * accessor (getter/setter) descriptors, exotic objects, or excessive depth —
+ * forcing fresh compilation on every call.
  */
 function captureZodSnapshot(
   value: unknown,
@@ -193,10 +216,17 @@ function captureZodSnapshot(
     return { kind: 'array', id, items };
   }
 
-  if (isZodSchemaObject(value)) {
+  if (isZodSchemaLike(value)) {
     const def = value._def;
-    // Lazy schemas close over external getters whose return value may change.
-    if (def.typeName === 'ZodLazy') return null;
+    // Dynamic/callable Zod types (defaults, catch, lazy, effects, promise, function)
+    // can produce different schemas or values across calls without changing references.
+    if (
+      typeof def.typeName !== 'string' ||
+      UNCACHEABLE_ZOD_TYPE_NAMES.has(def.typeName) ||
+      hasAccessorDescriptor(def)
+    ) {
+      return null;
+    }
 
     const defKeys = Object.keys(def);
     const defValues: ZodSnapshotNode[] = [];
@@ -212,6 +242,15 @@ function captureZodSnapshot(
       try {
         rawShape = (def.shape as () => unknown)();
       } catch {
+        return null;
+      }
+      if (
+        typeof rawShape !== 'object' ||
+        rawShape === null ||
+        Array.isArray(rawShape) ||
+        !isPlainRecord(rawShape) ||
+        hasAccessorDescriptor(rawShape)
+      ) {
         return null;
       }
       const captured = captureZodSnapshot(rawShape, seen, depth + 1);
@@ -231,6 +270,7 @@ function captureZodSnapshot(
   }
 
   if (isPlainRecord(value)) {
+    if (hasAccessorDescriptor(value)) return null;
     const keys = Object.keys(value);
     const values: ZodSnapshotNode[] = [];
     for (const key of keys) {
@@ -271,6 +311,7 @@ function matchesZodSnapshot(
     }
     case 'object': {
       if (typeof live !== 'object' || live === null || Array.isArray(live)) return false;
+      if (!isPlainRecord(live) || hasAccessorDescriptor(live)) return false;
       seen.set(node.id, live);
       const liveKeys = Object.keys(live);
       if (liveKeys.length !== node.keys.length) return false;
@@ -284,10 +325,11 @@ function matchesZodSnapshot(
       return true;
     }
     case 'zod': {
-      if (!isZodSchemaObject(live)) return false;
+      if (!isZodSchemaLike(live)) return false;
       if (live !== node.schemaRef || live._def !== node.defRef) return false;
       seen.set(node.id, live);
       const def = live._def;
+      if (hasAccessorDescriptor(def)) return false;
       const liveDefKeys = Object.keys(def);
       if (liveDefKeys.length !== node.defKeys.length) return false;
       for (let i = 0; i < node.defKeys.length; i++) {
@@ -302,6 +344,15 @@ function matchesZodSnapshot(
         try {
           liveShape = (def.shape as () => unknown)();
         } catch {
+          return false;
+        }
+        if (
+          typeof liveShape !== 'object' ||
+          liveShape === null ||
+          Array.isArray(liveShape) ||
+          !isPlainRecord(liveShape) ||
+          hasAccessorDescriptor(liveShape)
+        ) {
           return false;
         }
         if (!matchesZodSnapshot(node.shape, liveShape, seen)) return false;

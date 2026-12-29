@@ -125,10 +125,13 @@ catch.
   When implemented, it must assign consecutive ordinals `N` (user) and `N + 1`
   (assistant), honor `persistContent` on both rows, and advance `lastTurnAt` to the
   assistant turn's `recordedAt` only after both inserts succeed. The DB-backed
-  default performs sequential individual `ChatTurn.create` calls (one `count`, user
-  `create`, assistant `create`, trailing `sessions.update`) so both rows retain
-  individual audit records, a failed user insert never writes an orphan assistant row
-  or advances `lastTurnAt`, and a failed assistant insert never advances `lastTurnAt`.
+  default performs sequential individual `ChatTurn.create` calls (one `count` on the
+  fast path, user `create`, assistant `create`, trailing `sessions.update`) with
+  bounded re-count retries on unique `(sessionId, ordinal)` conflicts during concurrent
+  turns, so both rows retain individual audit records, concurrent turns do not drop
+  assistant rows, a failed user insert never writes an orphan assistant row or advances
+  `lastTurnAt`, and non-conflict failures propagate immediately without advancing
+  `lastTurnAt`.
   Both `dbChatSessionStore` and `createInMemoryChatSessionStore` detect when a
   spread/wrapped store overrides `appendTurn` (e.g.
   `{ ...dbChatSessionStore, appendTurn: custom }`) and automatically delegate
