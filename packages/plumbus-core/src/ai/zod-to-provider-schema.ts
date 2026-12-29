@@ -343,6 +343,7 @@ type CollectionGuard =
       prop: 'values' | 'options' | 'items';
       ref: unknown[];
       expected: readonly unknown[];
+      completedAtGuardIndex?: number;
     }
   | {
       kind: 'record';
@@ -644,16 +645,32 @@ function validateObjectGuards(
   const guardFieldIndex = new Map<unknown, Map<string, number>>();
   const guardExpectedFieldsMap = new Map<unknown, ReadonlyArray<readonly [string, unknown]>>();
   const arrayCollectionByRef = new Map<unknown[], Extract<CollectionGuard, { kind: 'array' }>>();
+  const completedCollectionsByGuard = new Map<
+    number,
+    Extract<CollectionGuard, { kind: 'array' }>[]
+  >();
   if (hasCollections) {
     for (let c = 0; c < collectionGuards.length; c += 1) {
       const cg = collectionGuards[c];
       if (cg && cg.kind === 'array') {
         arrayCollectionByRef.set(cg.ref, cg);
+        if (
+          (cg.prop === 'options' || cg.prop === 'items') &&
+          cg.completedAtGuardIndex !== undefined &&
+          cg.completedAtGuardIndex >= 0
+        ) {
+          let list = completedCollectionsByGuard.get(cg.completedAtGuardIndex);
+          if (!list) {
+            list = [];
+            completedCollectionsByGuard.set(cg.completedAtGuardIndex, list);
+          }
+          list.push(cg);
+        }
       }
     }
   }
   const openObjectStack: unknown[] = [];
-  const openArrayStack: unknown[][] = [];
+  const openArrayStack: Array<{ ref: unknown[]; activeIndex: number }> = [];
 
   const verifyArraySlotsRange = (
     cg: Extract<CollectionGuard, { kind: 'array' }>,
@@ -680,28 +697,45 @@ function validateObjectGuards(
 
   const finalizeExitedObjects = (currentAncestors: readonly AncestorSlotGuard[]): boolean => {
     const activeDefs = new Set<unknown>();
-    const activeArrayRefs = new Set<unknown[]>();
+    const activeArrayIndices = new Map<unknown[], number>();
     for (let s = 0; s < currentAncestors.length; s += 1) {
       const slot = currentAncestors[s];
       if (slot && slot.kind === 'object') activeDefs.add(slot.def);
-      else if (slot && slot.kind === 'array') activeArrayRefs.add(slot.ref);
+      else if (slot && slot.kind === 'array') activeArrayIndices.set(slot.ref, slot.index);
     }
-    // Validate trailing union/tuple slots when exiting an array collection so an earlier
-    // member replacing a trailing non-object slot with a late object invalidates before
-    // any subsequent outer sibling getter runs.
+    // Validate completed/trailing union/tuple slots when exiting an array member or collection
+    // so an earlier member that detached itself or replaced a trailing non-object slot with a
+    // late object invalidates before any subsequent member or outer sibling getter runs.
     while (openArrayStack.length > 0) {
-      const topArr = openArrayStack[openArrayStack.length - 1];
-      if (!topArr || activeArrayRefs.has(topArr)) break;
-      openArrayStack.pop();
-      const cg = arrayCollectionByRef.get(topArr);
-      if (cg) {
-        const prevArr = visitedArraySlots.get(topArr) ?? 0;
-        if (!verifyArraySlotsRange(cg, prevArr, cg.expected.length)) {
-          return false;
+      const topEntry = openArrayStack[openArrayStack.length - 1];
+      if (!topEntry) break;
+      const activeIdx = activeArrayIndices.get(topEntry.ref);
+      if (activeIdx === topEntry.activeIndex) break;
+      const cg = arrayCollectionByRef.get(topEntry.ref);
+      if (activeIdx === undefined) {
+        openArrayStack.pop();
+        if (cg) {
+          const prevArr = visitedArraySlots.get(topEntry.ref) ?? 0;
+          if (!verifyArraySlotsRange(cg, prevArr, cg.expected.length)) {
+            return false;
+          }
+          if (cg.expected.length > prevArr) {
+            visitedArraySlots.set(topEntry.ref, cg.expected.length);
+          }
         }
-        if (cg.expected.length > prevArr) {
-          visitedArraySlots.set(topArr, cg.expected.length);
+      } else {
+        if (cg) {
+          const prevArr = visitedArraySlots.get(topEntry.ref) ?? 0;
+          const finishedEnd = Math.min(topEntry.activeIndex + 1, cg.expected.length);
+          if (finishedEnd > prevArr) {
+            if (!verifyArraySlotsRange(cg, prevArr, finishedEnd)) {
+              return false;
+            }
+            visitedArraySlots.set(topEntry.ref, finishedEnd);
+          }
         }
+        topEntry.activeIndex = activeIdx;
+        break;
       }
     }
     while (openObjectStack.length > 0) {
@@ -740,6 +774,24 @@ function validateObjectGuards(
       !finalizeExitedObjects(guard.ancestorSlots)
     ) {
       return false;
+    }
+    // Verify and mark any scalar-only (or already-completed) unions/tuples that finished
+    // before this object guard during initial inspection, BEFORE advancing `visitedFieldCounts`
+    // for this guard's own slot so an earlier getter mutating the collection cannot leave
+    // this guard's field wrongly marked visited.
+    const completedBeforeGuard = completedCollectionsByGuard.get(i);
+    if (completedBeforeGuard) {
+      for (let c = 0; c < completedBeforeGuard.length; c += 1) {
+        const cg = completedBeforeGuard[c];
+        if (!cg) continue;
+        const prevArr = visitedArraySlots.get(cg.ref) ?? 0;
+        if (prevArr < cg.expected.length) {
+          if (!verifyArraySlotsRange(cg, prevArr, cg.expected.length)) {
+            return false;
+          }
+          visitedArraySlots.set(cg.ref, cg.expected.length);
+        }
+      }
     }
     // Check only the active slot at each enclosing ancestor level (O(depth) = O(1) per guard),
     // using this pass's `liveRawShapes` so fresh parent objects from `z.late.object()` are checked
@@ -783,17 +835,22 @@ function validateObjectGuards(
         // Also verify any intervening union/tuple slots `[prevArr .. slot.index - 1]` once
         // each (strictly O(N) total) so an earlier member replacing a non-object slot with a
         // late object that detaches `slot.index` invalidates before `slot.index` runs.
+        // Advance `visitedArraySlots` only to `slot.index` here; `slot.index + 1` is recorded
+        // only after this member finishes cleanly (in `finalizeExitedObjects`), matching the
+        // cold path when a member replaces its own slot.
         const prevArr = visitedArraySlots.get(slot.ref) ?? 0;
         if (slot.index > prevArr) {
           const cg = arrayCollectionByRef.get(slot.ref);
           if (cg && !verifyArraySlotsRange(cg, prevArr, slot.index)) {
             return false;
           }
+          visitedArraySlots.set(slot.ref, slot.index);
         }
-        const nextArr = slot.index + 1;
-        if (nextArr > prevArr) visitedArraySlots.set(slot.ref, nextArr);
-        if (!openArrayStack.includes(slot.ref)) {
-          openArrayStack.push(slot.ref);
+        const existingOpen = openArrayStack.find((e) => e.ref === slot.ref);
+        if (existingOpen) {
+          existingOpen.activeIndex = slot.index;
+        } else {
+          openArrayStack.push({ ref: slot.ref, activeIndex: slot.index });
         }
       }
     }
@@ -821,6 +878,20 @@ function validateObjectGuards(
     !finalizeExitedObjects(EMPTY_ANCESTOR_SLOTS)
   ) {
     return false;
+  }
+  const completedAtEnd = completedCollectionsByGuard.get(objectGuards.length);
+  if (completedAtEnd) {
+    for (let c = 0; c < completedAtEnd.length; c += 1) {
+      const cg = completedAtEnd[c];
+      if (!cg) continue;
+      const prevArr = visitedArraySlots.get(cg.ref) ?? 0;
+      if (prevArr < cg.expected.length) {
+        if (!verifyArraySlotsRange(cg, prevArr, cg.expected.length)) {
+          return false;
+        }
+        visitedArraySlots.set(cg.ref, cg.expected.length);
+      }
+    }
   }
   // Re-verify all collections and parent object shapes once at the end so any later getter
   // that mutated an earlier sibling/enum/union triggers invalidation before returning cached output.
@@ -1136,13 +1207,15 @@ function inspectSchemaForCache(
       const items = def.items as unknown[];
       const expectedItems = snapshotPlainArray(items);
       if (expectedItems === null) return false;
-      collectionGuards.push({
+      const tupleGuard: Extract<CollectionGuard, { kind: 'array' }> = {
         kind: 'array',
         def,
         prop: 'items',
         ref: items,
         expected: expectedItems,
-      });
+        completedAtGuardIndex: -1,
+      };
+      collectionGuards.push(tupleGuard);
       for (let i = 0; i < expectedItems.length; i += 1) {
         if (i > 0) {
           if (activeSlotStack.length > 0 && !validateAncestorSlots(activeSlotStack)) {
@@ -1182,6 +1255,7 @@ function inspectSchemaForCache(
         const prevArr = visitedArraySlots.get(items) ?? 0;
         if (i + 1 > prevArr) visitedArraySlots.set(items, i + 1);
       }
+      tupleGuard.completedAtGuardIndex = objectGuards.length;
       if (activeSlotStack.length > 0 && !validateAncestorSlots(activeSlotStack)) {
         return false;
       }
@@ -1202,13 +1276,15 @@ function inspectSchemaForCache(
       const options = def.options as unknown[];
       const expectedOptions = snapshotPlainArray(options);
       if (expectedOptions === null) return false;
-      collectionGuards.push({
+      const unionGuard: Extract<CollectionGuard, { kind: 'array' }> = {
         kind: 'array',
         def,
         prop: 'options',
         ref: options,
         expected: expectedOptions,
-      });
+        completedAtGuardIndex: -1,
+      };
+      collectionGuards.push(unionGuard);
       for (let i = 0; i < expectedOptions.length; i += 1) {
         if (i > 0) {
           if (activeSlotStack.length > 0 && !validateAncestorSlots(activeSlotStack)) {
@@ -1248,6 +1324,7 @@ function inspectSchemaForCache(
         const prevArr = visitedArraySlots.get(options) ?? 0;
         if (i + 1 > prevArr) visitedArraySlots.set(options, i + 1);
       }
+      unionGuard.completedAtGuardIndex = objectGuards.length;
       return true;
     }
     case 'ZodIntersection':
@@ -1451,31 +1528,126 @@ export function zodToProviderJsonSchema(
     isCacheable = false;
   }
 
-  const raw = zodToJsonSchema(zodSchema, {
-    $refStrategy: 'none',
-    target: 'jsonSchema7',
-    override(def, refs, seenItem, forceResolution) {
-      // Preserve already-visited union/tuple members when a later getter mutated an earlier
-      // slot during inspection or warm validation (matching origin/main left-to-right evaluation).
-      if (!isCacheable && isRecord(def)) {
-        const arrGuard = arrayGuardByDef.get(def);
-        if (arrGuard && (arrGuard.prop === 'options' || arrGuard.prop === 'items')) {
-          const visitedCount = visitedArraySlots.get(arrGuard.ref) ?? 0;
-          if (visitedCount > 0) {
-            const liveArr = Array.isArray(def[arrGuard.prop])
-              ? (def[arrGuard.prop] as unknown[])
-              : arrGuard.ref;
-            const limit = Math.min(visitedCount, arrGuard.expected.length);
-            let earlierChanged = def[arrGuard.prop] !== arrGuard.ref || liveArr.length < limit;
-            if (!earlierChanged) {
-              for (let k = 0; k < limit; k += 1) {
-                if (!Object.is(liveArr[k], arrGuard.expected[k])) {
-                  earlierChanged = true;
-                  break;
-                }
-              }
+  const buildHybridCollectionArray = (
+    def: Record<string, unknown>,
+    arrGuard: Extract<CollectionGuard, { kind: 'array' }>,
+  ): unknown[] | null => {
+    if (arrGuard.prop !== 'options' && arrGuard.prop !== 'items') return null;
+    const visitedCount = visitedArraySlots.get(arrGuard.ref) ?? 0;
+    if (visitedCount <= 0) return null;
+    const liveArr = Array.isArray(def[arrGuard.prop])
+      ? (def[arrGuard.prop] as unknown[])
+      : arrGuard.ref;
+    const limit = Math.min(visitedCount, arrGuard.expected.length);
+    let earlierChanged = def[arrGuard.prop] !== arrGuard.ref || liveArr.length < limit;
+    if (!earlierChanged) {
+      for (let k = 0; k < limit; k += 1) {
+        if (!doesArraySlotMatch(liveArr, k, arrGuard.expected[k])) {
+          earlierChanged = true;
+          break;
+        }
+      }
+    }
+    if (!earlierChanged) return null;
+    // Serve already-visited slots [0 .. limit - 1] from the pre-mutation snapshot
+    // without invoking any replacement accessors, while reading and forwarding writes
+    // for unvisited tail slots [limit ..] live on demand.
+    return new Proxy([] as unknown[], {
+      get(target, prop, receiver) {
+        if (typeof prop === 'string') {
+          const idx = Number(prop);
+          if (Number.isInteger(idx) && idx >= 0 && String(idx) === prop) {
+            if (idx < limit) return arrGuard.expected[idx];
+            return Reflect.get(liveArr, prop, liveArr);
+          }
+        }
+        if (prop === 'length') {
+          return Math.max(limit, liveArr.length);
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+      set(_target, prop, value) {
+        return Reflect.set(liveArr, prop, value, liveArr);
+      },
+      deleteProperty(_target, prop) {
+        return Reflect.deleteProperty(liveArr, prop);
+      },
+      defineProperty(_target, prop, attributes) {
+        return Reflect.defineProperty(liveArr, prop, attributes);
+      },
+      has(target, prop) {
+        if (typeof prop === 'string') {
+          const idx = Number(prop);
+          if (Number.isInteger(idx) && idx >= 0 && String(idx) === prop) {
+            if (idx < limit) return true;
+            return Reflect.has(liveArr, prop);
+          }
+        }
+        return Reflect.has(target, prop);
+      },
+      getOwnPropertyDescriptor(target, prop) {
+        if (typeof prop === 'string') {
+          const idx = Number(prop);
+          if (Number.isInteger(idx) && idx >= 0 && String(idx) === prop) {
+            if (idx < limit) {
+              return {
+                configurable: true,
+                enumerable: true,
+                writable: true,
+                value: arrGuard.expected[idx],
+              };
             }
-            if (earlierChanged) {
+            const desc = Reflect.getOwnPropertyDescriptor(liveArr, prop);
+            return desc ? { ...desc, configurable: true } : undefined;
+          }
+        }
+        return Reflect.getOwnPropertyDescriptor(target, prop);
+      },
+    });
+  };
+
+  // Temporarily install hybrid proxies on writable union/tuple defs whose already-visited
+  // slots were mutated during inspection or warm validation, so `safeIsOptional()` inside
+  // `parseObjectDef` also sees pre-mutation visited slots without invoking replacement getters.
+  const temporarilyPatchedDefs: Array<{
+    def: Record<string, unknown>;
+    prop: 'options' | 'items';
+    original: unknown;
+    hybrid: unknown[];
+  }> = [];
+  if (!isCacheable && visitedArraySlots.size > 0) {
+    for (const [defObj, arrGuard] of arrayGuardByDef) {
+      if (!isRecord(defObj)) continue;
+      if (arrGuard.prop !== 'options' && arrGuard.prop !== 'items') continue;
+      const hybrid = buildHybridCollectionArray(defObj, arrGuard);
+      if (!hybrid) continue;
+      const propDesc = Object.getOwnPropertyDescriptor(defObj, arrGuard.prop);
+      if (propDesc?.writable && propDesc.get === undefined && propDesc.set === undefined) {
+        temporarilyPatchedDefs.push({
+          def: defObj,
+          prop: arrGuard.prop,
+          original: defObj[arrGuard.prop],
+          hybrid,
+        });
+        defObj[arrGuard.prop] = hybrid;
+      }
+    }
+  }
+
+  let raw: JsonSchema7Type;
+  try {
+    raw = zodToJsonSchema(zodSchema, {
+      $refStrategy: 'none',
+      target: 'jsonSchema7',
+      override(def, refs, seenItem, forceResolution) {
+        // Fallback for non-writable/frozen union/tuple defs whose already-visited slots were
+        // mutated during inspection or warm validation.
+        if (!isCacheable && isRecord(def)) {
+          const arrGuard = arrayGuardByDef.get(def);
+          if (arrGuard && (arrGuard.prop === 'options' || arrGuard.prop === 'items')) {
+            const alreadyPatched = temporarilyPatchedDefs.some((p) => p.def === def);
+            const hybridArr = alreadyPatched ? null : buildHybridCollectionArray(def, arrGuard);
+            if (hybridArr) {
               if (
                 seenItem &&
                 !forceResolution &&
@@ -1483,13 +1655,6 @@ export function zodToProviderJsonSchema(
                 seenItem.path.every((value, index) => refs.currentPath[index] === value)
               ) {
                 return ignoreOverride;
-              }
-              const hybridArr: unknown[] = [];
-              for (let k = 0; k < limit; k += 1) {
-                hybridArr.push(arrGuard.expected[k]);
-              }
-              for (let k = limit; k < liveArr.length; k += 1) {
-                hybridArr.push(liveArr[k]);
               }
               const newItem: Seen = { def, path: refs.currentPath, jsonSchema: undefined };
               refs.seen.set(def, newItem);
@@ -1518,64 +1683,71 @@ export function zodToProviderJsonSchema(
             }
           }
         }
-      }
 
-      const hasSnapshot = snapshottedShapes.has(def);
-      const objectShapeFn =
-        !hasSnapshot &&
-        isRecord(def) &&
-        def.typeName === 'ZodObject' &&
-        typeof def.shape === 'function'
-          ? (def.shape as () => unknown)
-          : null;
-      if (!hasSnapshot && objectShapeFn === null) {
-        return ignoreOverride;
-      }
-      if (
-        seenItem &&
-        !forceResolution &&
-        seenItem.path.length < refs.currentPath.length &&
-        seenItem.path.every((value, index) => refs.currentPath[index] === value)
-      ) {
-        return ignoreOverride;
-      }
-      let snap: ObjectShapeSnapshot | undefined;
-      if (hasSnapshot) {
-        snap = snapshottedShapes.get(def);
-      } else if (objectShapeFn !== null) {
-        snap = snapshotObjectShape(def, objectShapeFn, prefetchedShapes);
-        snapshottedShapes.set(def, snap);
-        if (snap.rawShape !== null) {
-          const existingOwner = rawShapeOwners.get(snap.rawShape);
-          if (existingOwner === undefined) {
-            rawShapeOwners.set(snap.rawShape, def);
-          } else if (existingOwner !== def) {
-            sharedRawShapes.add(snap.rawShape);
+        const hasSnapshot = snapshottedShapes.has(def);
+        const objectShapeFn =
+          !hasSnapshot &&
+          isRecord(def) &&
+          def.typeName === 'ZodObject' &&
+          typeof def.shape === 'function'
+            ? (def.shape as () => unknown)
+            : null;
+        if (!hasSnapshot && objectShapeFn === null) {
+          return ignoreOverride;
+        }
+        if (
+          seenItem &&
+          !forceResolution &&
+          seenItem.path.length < refs.currentPath.length &&
+          seenItem.path.every((value, index) => refs.currentPath[index] === value)
+        ) {
+          return ignoreOverride;
+        }
+        let snap: ObjectShapeSnapshot | undefined;
+        if (hasSnapshot) {
+          snap = snapshottedShapes.get(def);
+        } else if (objectShapeFn !== null) {
+          snap = snapshotObjectShape(def, objectShapeFn, prefetchedShapes);
+          snapshottedShapes.set(def, snap);
+          if (snap.rawShape !== null) {
+            const existingOwner = rawShapeOwners.get(snap.rawShape);
+            if (existingOwner === undefined) {
+              rawShapeOwners.set(snap.rawShape, def);
+            } else if (existingOwner !== def) {
+              sharedRawShapes.add(snap.rawShape);
+            }
           }
         }
+        // On uncacheable schemas, pass `liveHybridShape` (if earlier visited fields were
+        // mutated so they keep their pre-mutation values while unvisited fields read live)
+        // or the live `rawShape` when not shared across distinct objects. On cacheable
+        // schemas, always use `snap.snapshot` so output matches `objectGuards`.
+        const shapeForConvert =
+          !isCacheable && snap && snap.rawShape !== null && !sharedRawShapes.has(snap.rawShape)
+            ? (snap.liveHybridShape ?? snap.rawShape)
+            : snap?.snapshot;
+        const newItem: Seen = { def, path: refs.currentPath, jsonSchema: undefined };
+        refs.seen.set(def, newItem);
+        const overriddenDef = {
+          ...(def as Parameters<typeof parseObjectDef>[0]),
+          shape: (() => shapeForConvert) as Parameters<typeof parseObjectDef>[0]['shape'],
+        };
+        const jsonSchema: JsonSchema7Type = parseObjectDef(overriddenDef, refs);
+        if (def.description) {
+          jsonSchema.description = def.description;
+        }
+        newItem.jsonSchema = jsonSchema;
+        return jsonSchema;
+      },
+    });
+  } finally {
+    for (let p = temporarilyPatchedDefs.length - 1; p >= 0; p -= 1) {
+      const patch = temporarilyPatchedDefs[p];
+      if (patch && patch.def[patch.prop] === patch.hybrid) {
+        patch.def[patch.prop] = patch.original;
       }
-      // On uncacheable schemas, pass `liveHybridShape` (if earlier visited fields were
-      // mutated so they keep their pre-mutation values while unvisited fields read live)
-      // or the live `rawShape` when not shared across distinct objects. On cacheable
-      // schemas, always use `snap.snapshot` so output matches `objectGuards`.
-      const shapeForConvert =
-        !isCacheable && snap && snap.rawShape !== null && !sharedRawShapes.has(snap.rawShape)
-          ? (snap.liveHybridShape ?? snap.rawShape)
-          : snap?.snapshot;
-      const newItem: Seen = { def, path: refs.currentPath, jsonSchema: undefined };
-      refs.seen.set(def, newItem);
-      const overriddenDef = {
-        ...(def as Parameters<typeof parseObjectDef>[0]),
-        shape: (() => shapeForConvert) as Parameters<typeof parseObjectDef>[0]['shape'],
-      };
-      const jsonSchema: JsonSchema7Type = parseObjectDef(overriddenDef, refs);
-      if (def.description) {
-        jsonSchema.description = def.description;
-      }
-      newItem.jsonSchema = jsonSchema;
-      return jsonSchema;
-    },
-  });
+    }
+  }
 
   const state: NormalizationState = {
     promptName: options.promptName,

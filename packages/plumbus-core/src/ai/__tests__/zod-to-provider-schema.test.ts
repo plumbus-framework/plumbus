@@ -1936,6 +1936,199 @@ describe('zodToProviderJsonSchema', () => {
         ).empty?.properties;
         expect(Object.keys(emptyProps2 ?? {})).toEqual(['added']);
       }
+
+      // 18. Hybrid array reads unvisited tail live, avoids invoking throwing accessors on visited
+      //     slots, preserves warm self-replacing member behavior, and validates scalar-only
+      //     unions/tuples on warm traversal (Astra R19 #1-#4 & Opus R19 #1)
+      for (const kind of ['union', 'tuple'] as const) {
+        const makeCol = (members: z.ZodTypeAny[]) =>
+          kind === 'union'
+            ? z.union(members as [z.ZodTypeAny, z.ZodTypeAny, ...z.ZodTypeAny[]])
+            : z.tuple(members as [z.ZodTypeAny, ...z.ZodTypeAny[]]);
+        const getEntries = (prop: unknown) => {
+          const p = prop as {
+            anyOf?: { type?: string }[];
+            items?: { type?: string }[];
+            prefixItems?: { type?: string }[];
+          };
+          return kind === 'union' ? p?.anyOf : (p?.prefixItems ?? p?.items);
+        };
+
+        // 18a. Unvisited tail in hybrid array stays live: member 1 replaces slot 0 AND installs
+        //      late object at slot 2 which replaces slot 3 before slot 3 is parsed.
+        for (const phase of ['cold', 'warm'] as const) {
+          let detachedTailRuns = 0;
+          let triggerTail = phase === 'cold';
+          const stableB = z.string();
+          const stableD = z.string();
+          const members: z.ZodTypeAny[] = [z.string()];
+          members.push(
+            z.late.object(() => {
+              if (triggerTail) {
+                members[0] = z.boolean();
+                members[2] = z.late.object(() => {
+                  members[3] = z.number();
+                  return { m2: z.string() };
+                });
+              }
+              return { b: stableB };
+            }),
+          );
+          members.push(z.string());
+          members.push(
+            z.late.object(() => {
+              if (triggerTail) {
+                detachedTailRuns += 1;
+                throw new Error('detached tail member must not run');
+              }
+              return { d: stableD };
+            }),
+          );
+          const s = z.object({ v: makeCol(members) });
+          if (phase === 'warm') {
+            zodToProviderJsonSchema(s, { keepConstraints });
+            triggerTail = true;
+          }
+          const res = zodToProviderJsonSchema(s, { keepConstraints });
+          expect(detachedTailRuns).toBe(0);
+          const entries = getEntries((res.schema.properties as Record<string, unknown>).v);
+          expect(entries?.[0]?.type).toBe('string');
+          expect(entries?.[3]?.type).toBe('number');
+        }
+
+        // 18b. Warm self-replacing member with throwing child skips detached child (matches cold path)
+        {
+          let warmSelfChildRuns = 0;
+          let triggerSelf = false;
+          const stableChild = z.string();
+          const child = z.late.object(() => {
+            if (triggerSelf) {
+              warmSelfChildRuns += 1;
+              throw new Error('warm detached child must not run');
+            }
+            return { ok: stableChild };
+          });
+          const members: z.ZodTypeAny[] = [
+            z.late.object(() => {
+              if (triggerSelf) members[0] = z.string();
+              return { child };
+            }),
+            z.number(),
+          ];
+          const s = z.object({ v: makeCol(members) });
+          zodToProviderJsonSchema(s, { keepConstraints });
+          triggerSelf = true;
+          const res = zodToProviderJsonSchema(s, { keepConstraints });
+          expect(warmSelfChildRuns).toBe(0);
+          expect(res.schema).toEqual(
+            zodToProviderJsonSchema(z.object({ v: makeCol([z.string(), z.number()]) }), {
+              keepConstraints,
+            }).schema,
+          );
+        }
+
+        // 18c. Throwing accessor installed on already-visited slot 0 is never invoked during override
+        for (const phase of ['cold', 'warm'] as const) {
+          let getterCalls = 0;
+          let installAccessor = phase === 'cold';
+          const stableX = z.string();
+          const members: z.ZodTypeAny[] = [z.string()];
+          members.push(
+            z.late.object(() => {
+              if (installAccessor) {
+                Object.defineProperty(members, 0, {
+                  configurable: true,
+                  enumerable: true,
+                  get() {
+                    getterCalls += 1;
+                    throw new Error('visited slot accessor must not run');
+                  },
+                });
+              }
+              return { x: stableX };
+            }),
+          );
+          const s = z.object({ v: makeCol(members) });
+          if (phase === 'warm') {
+            zodToProviderJsonSchema(s, { keepConstraints });
+            installAccessor = true;
+          }
+          const res = zodToProviderJsonSchema(s, { keepConstraints });
+          expect(getterCalls).toBe(0);
+          const entries = getEntries((res.schema.properties as Record<string, unknown>).v);
+          expect(entries?.[0]?.type).toBe('string');
+        }
+
+        // 18d. Scalar-only union/tuple on warm call: later sibling replacing slot 0 preserves
+        //      original slot 0 for current call, AND earlier sibling inserting a late member
+        //      that detaches a later outer sibling prevents the detached getter from running.
+        {
+          let replaceScalar0 = false;
+          const stableB = z.string();
+          const scalarMembers: z.ZodTypeAny[] = [z.string().min(1), z.number()];
+          const s = z.object({
+            a: makeCol(scalarMembers),
+            b: z.late.object(() => {
+              if (replaceScalar0) scalarMembers[0] = z.boolean();
+              return { ok: stableB };
+            }),
+          });
+          zodToProviderJsonSchema(s, { keepConstraints });
+          replaceScalar0 = true;
+          const res1 = zodToProviderJsonSchema(s, { keepConstraints });
+          expect(res1.schema).toEqual(
+            zodToProviderJsonSchema(
+              z.object({
+                a: makeCol([z.string().min(1), z.number()]),
+                b: z.object({ ok: z.string() }),
+              }),
+              { keepConstraints },
+            ).schema,
+          );
+          const res2 = zodToProviderJsonSchema(s, { keepConstraints });
+          expect(res2.schema).toEqual(
+            zodToProviderJsonSchema(
+              z.object({
+                a: makeCol([z.boolean(), z.number()]),
+                b: z.object({ ok: z.string() }),
+              }),
+              { keepConstraints },
+            ).schema,
+          );
+
+          let triggerDetach = false;
+          let detachedOuter = 0;
+          const stableA = z.string();
+          const stableC = z.string();
+          const midMembers: z.ZodTypeAny[] = [z.string(), z.number()];
+          const outerShape: Record<string, z.ZodTypeAny> = {};
+          outerShape.a = z.late.object(() => {
+            if (triggerDetach) {
+              midMembers[0] = z.late.object(() => {
+                outerShape.c = z.boolean();
+                return { injected: z.number() };
+              });
+            }
+            return { ok: stableA };
+          });
+          outerShape.mid = makeCol(midMembers);
+          outerShape.c = z.late.object(() => {
+            if (triggerDetach) {
+              detachedOuter += 1;
+              throw new Error('detached outer sibling after scalar collection must not run');
+            }
+            return { ok: stableC };
+          });
+          const sDetach = z.object(outerShape);
+          zodToProviderJsonSchema(sDetach, { keepConstraints });
+          triggerDetach = true;
+          const resDetach = zodToProviderJsonSchema(sDetach, { keepConstraints });
+          expect(detachedOuter).toBe(0);
+          expect((resDetach.schema.properties as Record<string, { type?: string }>).c?.type).toBe(
+            'boolean',
+          );
+        }
+      }
     }
   });
 });
