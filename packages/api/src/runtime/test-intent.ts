@@ -1,10 +1,10 @@
-import { type BigIntStats, statSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import type { BigIntStats } from 'node:fs';
+import { readFile, stat } from 'node:fs/promises';
 import type { ApiTestConfig, ApiTestMode, CapabilityContract } from '@plumbus/core';
 import type { ApiSuccessEnvelope } from './envelope.js';
 import { FixturePathEscapeError, resolveContainedFixturePath } from './fixture-path.js';
 
-interface CachedSafeReply {
+interface CachedFixtureJson {
   mtimeNs: bigint;
   ctimeNs: bigint;
   size: bigint;
@@ -13,28 +13,115 @@ interface CachedSafeReply {
   data: unknown;
 }
 
-const MAX_CACHED_FIXTURES_PER_SCHEMA = 64;
+const MAX_CACHED_FIXTURES = 64;
 const MAX_FAST_CLONE_DEPTH = 64;
 /**
- * Guard against coarse kernel filesystem mtime ticks (typically 1-4 ms on Linux) where
+ * Guard against coarse kernel filesystem mtime/ctime ticks (typically 1-4 ms on Linux) where
  * two writes of identical byte length within the same tick share identical mtimeNs/ctimeNs.
  */
 const RACY_MTIME_WINDOW_MS = 10;
+const RACY_MTIME_WINDOW_NS = BigInt(RACY_MTIME_WINDOW_MS) * 1_000_000n;
 
-const safeReplyCache = new WeakMap<CapabilityContract['output'], Map<string, CachedSafeReply>>();
+const fixtureJsonCache = new Map<string, CachedFixtureJson>();
 
-function isStatRacy(mtimeNs: bigint): boolean {
-  const mtimeMs = Number(mtimeNs / 1_000_000n);
-  const ageMs = Date.now() - mtimeMs;
-  return ageMs >= -2 && ageMs < RACY_MTIME_WINDOW_MS;
+function statsMatch(
+  a: Pick<CachedFixtureJson, 'mtimeNs' | 'ctimeNs' | 'size' | 'ino' | 'dev'>,
+  b: BigIntStats,
+): boolean {
+  return (
+    a.mtimeNs === b.mtimeNs &&
+    a.ctimeNs === b.ctimeNs &&
+    a.size === b.size &&
+    a.ino === b.ino &&
+    a.dev === b.dev
+  );
 }
 
-function cloneSafeReplyData(value: unknown, depth = 0): unknown {
+function isStatSettled(fileStat: BigIntStats, checkedAtNs: bigint): boolean {
+  const latestNs = fileStat.mtimeNs > fileStat.ctimeNs ? fileStat.mtimeNs : fileStat.ctimeNs;
+  return latestNs <= checkedAtNs - RACY_MTIME_WINDOW_NS;
+}
+
+function setCachedFixture(resolvedPath: string, entry: CachedFixtureJson): void {
+  if (fixtureJsonCache.has(resolvedPath)) {
+    fixtureJsonCache.delete(resolvedPath);
+  } else if (fixtureJsonCache.size >= MAX_CACHED_FIXTURES) {
+    const oldestKey = fixtureJsonCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      fixtureJsonCache.delete(oldestKey);
+    }
+  }
+  fixtureJsonCache.set(resolvedPath, entry);
+}
+
+function cloneJsonValueIterative(root: object): unknown {
+  const rootClone: Record<string, unknown> | unknown[] = Array.isArray(root)
+    ? new Array<unknown>(root.length)
+    : {};
+  const stack: Array<{ source: object; target: Record<string, unknown> | unknown[] }> = [
+    { source: root, target: rootClone },
+  ];
+
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (!current) {
+      break;
+    }
+    const { source, target } = current;
+    if (Array.isArray(source)) {
+      const targetArr = target as unknown[];
+      for (let i = 0; i < source.length; i++) {
+        const item = source[i];
+        if (item !== null && typeof item === 'object') {
+          const childClone: Record<string, unknown> | unknown[] = Array.isArray(item)
+            ? new Array<unknown>(item.length)
+            : {};
+          targetArr[i] = childClone;
+          stack.push({ source: item, target: childClone });
+        } else {
+          targetArr[i] = item;
+        }
+      }
+    } else {
+      const sourceObj = source as Record<string, unknown>;
+      const targetObj = target as Record<string, unknown>;
+      for (const key in sourceObj) {
+        if (Object.hasOwn(sourceObj, key)) {
+          const prop = sourceObj[key];
+          let clonedProp: unknown;
+          if (prop !== null && typeof prop === 'object') {
+            const childClone: Record<string, unknown> | unknown[] = Array.isArray(prop)
+              ? new Array<unknown>(prop.length)
+              : {};
+            clonedProp = childClone;
+            stack.push({ source: prop, target: childClone });
+          } else {
+            clonedProp = prop;
+          }
+          if (key === '__proto__') {
+            Object.defineProperty(targetObj, key, {
+              value: clonedProp,
+              enumerable: true,
+              writable: true,
+              configurable: true,
+            });
+          } else {
+            targetObj[key] = clonedProp;
+          }
+        }
+      }
+    }
+  }
+
+  return rootClone;
+}
+
+function cloneJsonValue(value: unknown, depth = 0): unknown {
   if (value === null || typeof value !== 'object') {
     return value;
   }
   if (depth >= MAX_FAST_CLONE_DEPTH) {
-    return structuredClone(value);
+    return cloneJsonValueIterative(value);
   }
   if (Array.isArray(value)) {
     const len = value.length;
@@ -42,39 +129,31 @@ function cloneSafeReplyData(value: unknown, depth = 0): unknown {
     const nextDepth = depth + 1;
     for (let i = 0; i < len; i++) {
       const item = value[i];
-      out[i] =
-        item !== null && typeof item === 'object' ? cloneSafeReplyData(item, nextDepth) : item;
+      out[i] = item !== null && typeof item === 'object' ? cloneJsonValue(item, nextDepth) : item;
     }
     return out;
   }
-  const proto = Object.getPrototypeOf(value);
-  if (proto === Object.prototype || proto === null) {
-    const out: Record<string, unknown> = proto === null ? Object.create(null) : {};
-    const record = value as Record<string, unknown>;
-    const nextDepth = depth + 1;
-    for (const key in record) {
-      if (Object.hasOwn(record, key)) {
-        const prop = record[key];
-        const cloned =
-          prop !== null && typeof prop === 'object' ? cloneSafeReplyData(prop, nextDepth) : prop;
-        if (key === '__proto__') {
-          Object.defineProperty(out, key, {
-            value: cloned,
-            enumerable: true,
-            writable: true,
-            configurable: true,
-          });
-        } else {
-          out[key] = cloned;
-        }
+  const out: Record<string, unknown> = {};
+  const record = value as Record<string, unknown>;
+  const nextDepth = depth + 1;
+  for (const key in record) {
+    if (Object.hasOwn(record, key)) {
+      const prop = record[key];
+      const cloned =
+        prop !== null && typeof prop === 'object' ? cloneJsonValue(prop, nextDepth) : prop;
+      if (key === '__proto__') {
+        Object.defineProperty(out, key, {
+          value: cloned,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      } else {
+        out[key] = cloned;
       }
     }
-    return out;
   }
-  if (value instanceof Date) {
-    return new Date(value.getTime());
-  }
-  return structuredClone(value);
+  return out;
 }
 
 export const TEST_INTENT_HEADER = 'x-plumbus-intent';
@@ -162,38 +241,38 @@ export async function runSafeReply(
     throw new FixtureReadError(err);
   }
 
-  const schemaCache = safeReplyCache.get(cap.output);
-  let fileStat: BigIntStats;
+  const checkedAtNs = BigInt(Date.now()) * 1_000_000n;
+  let statBefore: BigIntStats;
   try {
-    fileStat = statSync(resolvedPath, { bigint: true });
+    statBefore = await stat(resolvedPath, { bigint: true });
   } catch (err) {
-    schemaCache?.delete(resolvedPath);
+    fixtureJsonCache.delete(resolvedPath);
     throw new FixtureReadError(err);
   }
 
-  const cached = schemaCache?.get(resolvedPath);
+  const cached = fixtureJsonCache.get(resolvedPath);
   if (
     cached &&
-    fileStat.isFile() &&
-    cached.mtimeNs === fileStat.mtimeNs &&
-    cached.ctimeNs === fileStat.ctimeNs &&
-    cached.size === fileStat.size &&
-    cached.ino === fileStat.ino &&
-    cached.dev === fileStat.dev &&
-    !isStatRacy(fileStat.mtimeNs)
+    statBefore.isFile() &&
+    statsMatch(cached, statBefore) &&
+    isStatSettled(statBefore, checkedAtNs)
   ) {
-    if (schemaCache && schemaCache.size > 1) {
-      schemaCache.delete(resolvedPath);
-      schemaCache.set(resolvedPath, cached);
+    if (fixtureJsonCache.size > 1) {
+      fixtureJsonCache.delete(resolvedPath);
+      fixtureJsonCache.set(resolvedPath, cached);
+    }
+    const parsed = cap.output.safeParse(cloneJsonValue(cached.data));
+    if (!parsed.success) {
+      throw new FixtureSchemaMismatchError();
     }
     return {
-      data: cloneSafeReplyData(cached.data),
+      data: parsed.data,
       source: 'fixture',
       scenario: 'safe-reply',
     };
   }
 
-  schemaCache?.delete(resolvedPath);
+  fixtureJsonCache.delete(resolvedPath);
 
   let raw: string;
   try {
@@ -202,44 +281,43 @@ export async function runSafeReply(
     throw new FixtureReadError(err);
   }
 
-  let data: unknown;
+  let statAfter: BigIntStats | undefined;
   try {
-    data = JSON.parse(raw) as unknown;
+    statAfter = await stat(resolvedPath, { bigint: true });
+  } catch {
+    statAfter = undefined;
+  }
+
+  let rawData: unknown;
+  try {
+    rawData = JSON.parse(raw) as unknown;
   } catch {
     throw new FixtureReadError();
   }
 
-  const parsed = cap.output.safeParse(data);
+  const canCache =
+    statAfter !== undefined &&
+    statBefore.isFile() &&
+    statAfter.isFile() &&
+    statsMatch(statBefore, statAfter) &&
+    isStatSettled(statAfter, checkedAtNs);
+
+  const cachedCopy = canCache ? cloneJsonValue(rawData) : undefined;
+
+  const parsed = cap.output.safeParse(rawData);
   if (!parsed.success) {
     throw new FixtureSchemaMismatchError();
   }
 
-  if (fileStat.isFile()) {
-    try {
-      const cachedCopy = cloneSafeReplyData(parsed.data);
-      let targetCache = safeReplyCache.get(cap.output);
-      if (!targetCache) {
-        targetCache = new Map();
-        safeReplyCache.set(cap.output, targetCache);
-      } else if (targetCache.has(resolvedPath)) {
-        targetCache.delete(resolvedPath);
-      } else if (targetCache.size >= MAX_CACHED_FIXTURES_PER_SCHEMA) {
-        const oldestKey = targetCache.keys().next().value;
-        if (oldestKey !== undefined) {
-          targetCache.delete(oldestKey);
-        }
-      }
-      targetCache.set(resolvedPath, {
-        mtimeNs: fileStat.mtimeNs,
-        ctimeNs: fileStat.ctimeNs,
-        size: fileStat.size,
-        ino: fileStat.ino,
-        dev: fileStat.dev,
-        data: cachedCopy,
-      });
-    } catch {
-      // Uncloneable Zod transform output: return uncached result with identical semantics.
-    }
+  if (canCache && statAfter !== undefined) {
+    setCachedFixture(resolvedPath, {
+      mtimeNs: statAfter.mtimeNs,
+      ctimeNs: statAfter.ctimeNs,
+      size: statAfter.size,
+      ino: statAfter.ino,
+      dev: statAfter.dev,
+      data: cachedCopy,
+    });
   }
 
   return {
