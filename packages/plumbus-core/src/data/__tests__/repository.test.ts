@@ -8,8 +8,18 @@ vi.mock('drizzle-orm', async (importOriginal) => {
   };
 });
 
-import { isNull } from 'drizzle-orm';
-import { PgDialect } from 'drizzle-orm/pg-core';
+import { isNull, sql } from 'drizzle-orm';
+import {
+  bigint as pgBigint,
+  customType,
+  pgSchema,
+  pgTable,
+  PgDialect,
+  text as pgText,
+  uuid as pgUuid,
+} from 'drizzle-orm/pg-core';
+import { drizzle } from 'drizzle-orm/postgres-js';
+import * as fieldEncryption from '../field-encryption.js';
 import { field } from '../../fields/index.js';
 import type { AuditService } from '../../types/audit.js';
 import type { EntityDefinition } from '../../types/entity.js';
@@ -1128,6 +1138,511 @@ describe('createRepository', () => {
       const rows = await repo.findMany({}, { textSearch: { vector: 'content', query: '   ' } });
       expect(rows).toHaveLength(1);
       expect(chainable.orderBy).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('field encryption plaintext overlay', () => {
+    it('overlays caller plaintext on create, createMany, update, and updateWhere without redundant decryption', async () => {
+      const { randomBytes } = await import('node:crypto');
+      const key = randomBytes(32);
+      const entity = makeEntity({
+        fields: {
+          id: field.id(),
+          title: field.string({ required: true }),
+          secretA: field.string({ encrypted: true }),
+          secretB: field.string({ encrypted: true }),
+        },
+      });
+      const table = generateDrizzleSchema(entity);
+
+      let storedRows: Record<string, unknown>[] = [];
+      const chainable: any = {
+        from: vi.fn().mockReturnThis(),
+        where: vi.fn().mockReturnThis(),
+        set: vi.fn((vals: Record<string, unknown>) => {
+          storedRows = storedRows.map((r) => ({ ...r, ...vals }));
+          return chainable;
+        }),
+        values: vi.fn((vals: Record<string, unknown> | Record<string, unknown>[]) => {
+          const list = Array.isArray(vals) ? vals : [vals];
+          storedRows = list.map((v, i) => ({ id: `row-${i + 1}`, ...v }));
+          return chainable;
+        }),
+        returning: vi.fn(async () => storedRows.map((r) => ({ ...r }))),
+      };
+      const db = {
+        select: vi.fn().mockReturnValue(chainable),
+        insert: vi.fn().mockReturnValue(chainable),
+        update: vi.fn().mockReturnValue(chainable),
+        delete: vi.fn().mockReturnValue(chainable),
+      };
+
+      const repo = createRepository({
+        entity,
+        table,
+        db: db as any,
+        auth: makeAuth(),
+        encryptionKey: key,
+      });
+
+      const decryptSpy = vi.spyOn(fieldEncryption, 'decryptFieldValue');
+      try {
+        // 1. create() — both encrypted fields supplied -> 0 decrypt calls!
+        const input = { title: 'One', secretA: 'alpha', secretB: 'beta' };
+        const created = (await repo.create(input as any)) as Record<string, unknown>;
+        expect(created.secretA).toBe('alpha');
+        expect(created.secretB).toBe('beta');
+        expect(decryptSpy).not.toHaveBeenCalled();
+
+        // Mutating caller input does not affect returned object
+        input.secretA = 'mutated';
+        expect(created.secretA).toBe('alpha');
+
+        // 2. partial update() — secretA supplied (overlay, 0 decrypts), secretB untouched (1 decrypt!)
+        const updated = (await repo.update('row-1', { secretA: 'alpha-2' } as any)) as Record<
+          string,
+          unknown
+        >;
+        expect(updated.secretA).toBe('alpha-2');
+        expect(updated.secretB).toBe('beta');
+        expect(decryptSpy).toHaveBeenCalledTimes(1);
+
+        // 3. partial updateWhere() — secretB supplied (overlay), secretA untouched (1 more decrypt!)
+        decryptSpy.mockClear();
+        const condRes = await repo.updateWhere('row-1', { title: 'One' }, { secretB: 'beta-2' });
+        expect(condRes.matched).toBe(true);
+        expect((condRes.row as Record<string, unknown>).secretA).toBe('alpha-2');
+        expect((condRes.row as Record<string, unknown>).secretB).toBe('beta-2');
+        expect(decryptSpy).toHaveBeenCalledTimes(1);
+
+        // 4. createMany() — all supplied fields overlaid with 0 decrypt calls!
+        decryptSpy.mockClear();
+        const batch = (await repo.createMany([
+          { title: 'A', secretA: 'sa-1', secretB: 'sb-1' },
+          { title: 'B', secretA: 'sa-2', secretB: 'sb-2' },
+        ] as any)) as Record<string, unknown>[];
+        expect(batch.map((r) => [r.secretA, r.secretB])).toEqual([
+          ['sa-1', 'sb-1'],
+          ['sa-2', 'sb-2'],
+        ]);
+        expect(decryptSpy).not.toHaveBeenCalled();
+
+        // 5. Pre-encrypted value passed directly is still decrypted on return
+        decryptSpy.mockClear();
+        const preEncrypted = fieldEncryption.encryptFieldValue('already-enc', key);
+        const createdPre = (await repo.create({
+          title: 'Pre',
+          secretA: preEncrypted,
+        } as any)) as Record<string, unknown>;
+        expect(createdPre.secretA).toBe('already-enc');
+        expect(decryptSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        decryptSpy.mockRestore();
+      }
+    });
+  });
+
+  describe('createMany bulk fast path (jsonb_to_recordset) & bad conditions', () => {
+    /**
+     * Build a real Drizzle PostgresJsDatabase backed by a fake postgres.js client
+     * so we test real Drizzle PgDialect compilation, db.execute(), and db.transaction().
+     */
+    function makeFakePgDb(
+      onQuery: (sqlStr: string, params: unknown[], meta: { arrayMode: boolean }) => unknown,
+    ) {
+      const queries: Array<{ sql: string; params: unknown[]; arrayMode: boolean }> = [];
+      let txCount = 0;
+      let commitCount = 0;
+      let rollbackCount = 0;
+
+      function makeClient() {
+        function unsafe(query: string, params: unknown[] = []) {
+          let arrayMode = false;
+          const run = async () => {
+            queries.push({ sql: query, params, arrayMode });
+            return onQuery(query, params, { arrayMode });
+          };
+          let promise: Promise<unknown> | undefined;
+          const getPromise = () => {
+            if (!promise) promise = run();
+            return promise;
+          };
+          return {
+            values() {
+              arrayMode = true;
+              return getPromise();
+            },
+            then(onFulfilled: any, onRejected: any) {
+              return getPromise().then(onFulfilled, onRejected);
+            },
+            catch(onRejected: any) {
+              return getPromise().catch(onRejected);
+            },
+            finally(onFinally: any) {
+              return getPromise().finally(onFinally);
+            },
+          };
+        }
+        return {
+          options: { parsers: {}, serializers: {} },
+          unsafe,
+          async begin(fn: (tx: any) => Promise<any>) {
+            txCount++;
+            try {
+              const res = await fn(makeClient());
+              commitCount++;
+              return res;
+            } catch (err) {
+              rollbackCount++;
+              throw err;
+            }
+          },
+          async savepoint(fn: (tx: any) => Promise<any>) {
+            return fn(makeClient());
+          },
+        };
+      }
+
+      const db = drizzle(makeClient() as any);
+      return {
+        db,
+        queries,
+        getStats: () => ({ txCount, commitCount, rollbackCount }),
+      };
+    }
+
+    it('uses jsonb_to_recordset with exact Postgres type casts for >= 25 rows and maps driver values back', async () => {
+      const entity: EntityDefinition = {
+        name: 'TypedItem',
+        tenantScoped: true,
+        fields: {
+          id: field.id(),
+          title: field.string({ required: true }),
+          count: field.number(),
+          bigNum: field.bigint(),
+          amount: field.decimal({ precision: 18, scale: 2 }),
+          ratio: field.decimal(),
+          active: field.boolean({ default: true }),
+          occurredAt: field.timestamp(),
+          meta: field.json(),
+          status: field.enum(['open', 'closed']),
+        },
+      };
+      const table = generateDrizzleSchema(entity);
+      const nowIso = '2026-12-29T08:40:13.000Z';
+
+      const fake = makeFakePgDb((sqlStr, params) => {
+        if (sqlStr.includes('jsonb_to_recordset')) {
+          const parsed = JSON.parse(params[0] as string) as Record<string, unknown>[];
+          // Simulate postgres.js raw driver outputs (bigint/numeric as strings, timestamps as ISO strings)
+          return parsed.map((row, idx) => ({
+            id: `00000000-0000-4000-8000-${String(idx + 1).padStart(12, '0')}`,
+            title: row.title,
+            count: row.count ?? null,
+            bigNum: row.bigNum != null ? String(row.bigNum) : null,
+            amount: row.amount ?? null,
+            ratio: row.ratio != null ? String(row.ratio) : null,
+            active: true, // DB default (column omitted from INSERT)
+            occurredAt: row.occurredAt ?? null,
+            meta: row.meta ?? null,
+            status: row.status ?? null,
+            tenantId: row.tenantId,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          }));
+        }
+        return [];
+      });
+
+      const repo = createRepository({
+        entity,
+        table,
+        db: fake.db,
+        auth: makeAuth({ tenantId: 't-bulk' }),
+      });
+
+      const ts = new Date('2026-06-15T12:30:00.000Z');
+      const input = Array.from({ length: 30 }, (_, i) => ({
+        title:
+          i === 0
+            ? `Special 'quotes' "double" \\ slash \n newline; DROP TABLE typed_item; -- 🚀🔥`
+            : `Item ${i}`,
+        count: i % 3 === 0 ? null : i,
+        bigNum: 9_007_199_254_740_990 - i,
+        amount: i % 4 === 0 ? null : '9007199254740993.01',
+        ratio: i * 0.5,
+        occurredAt: i % 5 === 0 ? null : ts,
+        meta: i % 2 === 0 ? { nested: { tags: ['a', '🚀'], n: i } } : null,
+        status: i % 2 === 0 ? 'open' : 'closed',
+      }));
+
+      const created = (await repo.createMany(input as any)) as Record<string, unknown>[];
+
+      expect(fake.queries).toHaveLength(1);
+      const q = fake.queries[0];
+      expect(q).toBeDefined();
+      expect(q?.params).toHaveLength(1);
+      expect(q?.sql).toContain('INSERT INTO "typed_item"');
+      expect(q?.sql).toContain('FROM jsonb_to_recordset($1::jsonb) AS _bulk(');
+      expect(q?.sql).toContain('"title" text');
+      expect(q?.sql).toContain('"count" integer');
+      expect(q?.sql).toContain('"bigNum" bigint');
+      expect(q?.sql).toContain('"amount" numeric(18, 2)');
+      expect(q?.sql).toContain('"ratio" double precision');
+      expect(q?.sql).toContain('"occurredAt" timestamp with time zone');
+      expect(q?.sql).toContain('"meta" jsonb');
+      expect(q?.sql).toContain('"tenantId" text');
+      // Columns omitted from all rows (id, active, createdAt, updatedAt) must NOT be in INSERT list
+      expect(q?.sql).not.toContain('"active" boolean');
+      expect(q?.sql).not.toContain('"createdAt" timestamp');
+      // RETURNING must alias snake_case to camelCase
+      expect(q?.sql).toContain('"big_num" AS "bigNum"');
+      expect(q?.sql).toContain('"tenant_id" AS "tenantId"');
+      expect(q?.sql).toContain('"created_at" AS "createdAt"');
+
+      // Verify returned rows & driver mapping
+      expect(created).toHaveLength(30);
+      expect(created[0]?.title).toBe(
+        `Special 'quotes' "double" \\ slash \n newline; DROP TABLE typed_item; -- 🚀🔥`,
+      );
+      expect(created[0]?.count).toBeNull();
+      expect(created[0]?.bigNum).toBe(9_007_199_254_740_990);
+      expect(created[0]?.amount).toBeNull();
+      expect(created[1]?.amount).toBe('9007199254740993.01');
+      expect(created[1]?.ratio).toBe(0.5);
+      expect(created[1]?.occurredAt).toEqual(ts);
+      expect(created[0]?.meta).toEqual({ nested: { tags: ['a', '🚀'], n: 0 } });
+      expect(created[0]?.tenantId).toBe('t-bulk');
+      expect(created[0]?.createdAt).toBeInstanceOf(Date);
+    });
+
+    it('handles BigInt (mode: bigint) and schema-qualified pgEnum columns cleanly in bulk SQL', async () => {
+      const customSchema = pgSchema('billing');
+      const statusEnum = customSchema.enum('invoice_status', ['draft', 'paid']);
+      const table = customSchema.table('invoices', {
+        id: pgUuid('id').defaultRandom().primaryKey(),
+        cents: pgBigint('cents', { mode: 'bigint' }).notNull(),
+        status: statusEnum('status').notNull(),
+        note: pgText('note'),
+      });
+      const entity: EntityDefinition = {
+        name: 'Invoice',
+        fields: {
+          id: field.id(),
+          cents: field.bigint({ required: true }),
+          status: field.enum(['draft', 'paid'], { required: true }),
+          note: field.string(),
+        },
+      };
+
+      const fake = makeFakePgDb((sqlStr, params) => {
+        if (sqlStr.includes('jsonb_to_recordset')) {
+          const parsed = JSON.parse(params[0] as string) as Record<string, unknown>[];
+          return parsed.map((row, idx) => ({
+            id: `00000000-0000-4000-8000-${String(idx + 1).padStart(12, '0')}`,
+            cents: String(row.cents),
+            status: row.status,
+            note: row.note ?? null,
+          }));
+        }
+        return [];
+      });
+
+      const repo = createRepository({ entity, table: table as any, db: fake.db, auth: makeAuth() });
+      const rows = Array.from({ length: 25 }, (_, i) => ({
+        cents: 9_223_372_036_854_775_800n + BigInt(i),
+        status: i % 2 === 0 ? 'draft' : 'paid',
+        // Heterogeneous on nullable column WITHOUT DB default (note): allowed!
+        ...(i % 2 === 0 ? { note: `Note ${i}` } : {}),
+      }));
+
+      const created = (await repo.createMany(rows as any)) as Record<string, unknown>[];
+
+      expect(fake.queries).toHaveLength(1);
+      const q = fake.queries[0];
+      expect(q?.sql).toContain('INSERT INTO "billing"."invoices"');
+      expect(q?.sql).toContain('"cents" bigint');
+      expect(q?.sql).toContain('"status" "billing"."invoice_status"');
+      expect(created[0]?.cents).toBe(9_223_372_036_854_775_800n);
+      expect(created[1]?.note).toBeNull();
+    });
+
+    it('falls back to Drizzle .insert() when rows are heterogeneous on a column with a DB DEFAULT', async () => {
+      const entity: EntityDefinition = {
+        name: 'DefaultedItem',
+        fields: {
+          id: field.id(),
+          title: field.string({ required: true }),
+          status: field.string({ default: 'pending' }),
+        },
+      };
+      const table = generateDrizzleSchema(entity);
+      const colOrder = Object.keys(table);
+
+      const fake = makeFakePgDb((sqlStr) => {
+        // Expect standard Drizzle INSERT ... VALUES (..., default), not jsonb_to_recordset
+        expect(sqlStr).not.toContain('jsonb_to_recordset');
+        const matches = sqlStr.match(/\)\s*,\s*\(/g);
+        const chunkLen = (matches ? matches.length : 0) + 1;
+        return Array.from({ length: chunkLen }, (_, r) =>
+          colOrder.map((c) => {
+            if (c === 'id') return `id-${r}`;
+            if (c === 'title') return `Row ${r}`;
+            if (c === 'status') return r === 0 ? 'custom' : 'pending';
+            return new Date();
+          }),
+        );
+      });
+
+      const repo = createRepository({ entity, table, db: fake.db, auth: makeAuth() });
+      const items = Array.from({ length: 30 }, (_, i) =>
+        i === 0 ? { title: `Row ${i}`, status: 'custom' } : { title: `Row ${i}` },
+      );
+
+      const created = (await repo.createMany(items as any)) as Record<string, unknown>[];
+      expect(created).toHaveLength(30);
+      expect(fake.queries).toHaveLength(1);
+      expect(fake.queries[0]?.sql).toContain('default');
+    });
+
+    it('falls back cleanly for < 25 rows, NaN/Invalid Date, SQL expressions, and unsupported custom column types', async () => {
+      const byteaType = customType<{ data: string }>({
+        dataType() {
+          return 'bytea';
+        },
+      });
+      const customTable = pgTable('custom_bin', {
+        id: pgUuid('id').defaultRandom().primaryKey(),
+        payload: byteaType('payload'),
+      });
+      const customEntity: EntityDefinition = {
+        name: 'CustomBin',
+        fields: { id: field.id(), payload: field.string() },
+      };
+
+      const fake1 = makeFakePgDb((sqlStr) => {
+        expect(sqlStr).not.toContain('jsonb_to_recordset');
+        return Array.from({ length: 30 }, (_, i) => [`id-${i}`, `p-${i}`]);
+      });
+      const repo1 = createRepository({
+        entity: customEntity,
+        table: customTable as any,
+        db: fake1.db,
+        auth: makeAuth(),
+      });
+      await repo1.createMany(Array.from({ length: 30 }, (_, i) => ({ payload: `p-${i}` })) as any);
+      expect(fake1.queries).toHaveLength(1);
+
+      // Standard table with < 25 rows, NaN, and SQL expression
+      const entity = makeEntity({
+        fields: {
+          id: field.id(),
+          title: field.string(),
+          score: field.decimal(),
+        },
+      });
+      const table = generateDrizzleSchema(entity);
+      const colOrder = Object.keys(table);
+      const fake2 = makeFakePgDb((sqlStr) => {
+        expect(sqlStr).not.toContain('jsonb_to_recordset');
+        const matches = sqlStr.match(/\)\s*,\s*\(/g);
+        const chunkLen = (matches ? matches.length : 0) + 1;
+        return Array.from({ length: chunkLen }, (_, i) => colOrder.map(() => `v-${i}`));
+      });
+      const repo2 = createRepository({ entity, table, db: fake2.db, auth: makeAuth() });
+
+      // < 25 rows
+      await repo2.createMany(Array.from({ length: 10 }, (_, i) => ({ title: `T${i}` })) as any);
+      // >= 25 rows with NaN
+      await repo2.createMany(
+        Array.from({ length: 25 }, (_, i) => ({
+          title: `T${i}`,
+          score: i === 5 ? Number.NaN : i,
+        })) as any,
+      );
+      // >= 25 rows with Drizzle SQL expression
+      await repo2.createMany(
+        Array.from({ length: 25 }, (_, i) => ({
+          title: i === 0 ? sql`upper('hello')` : `T${i}`,
+        })) as any,
+      );
+      expect(fake2.queries).toHaveLength(3);
+    });
+
+    it('rolls back cleanly with zero partial writes and no audit row when DB connection drops mid-bulk-insert', async () => {
+      const entity = makeEntity({
+        fields: {
+          id: field.id(),
+          title: field.string({ required: true }),
+        },
+      });
+      const table = generateDrizzleSchema(entity);
+      const audit: AuditService = { record: vi.fn().mockResolvedValue(undefined) };
+
+      // 1. Single-statement failure (<= 10,000 rows)
+      const fakeSingle = makeFakePgDb(() => {
+        throw new Error('ECONNRESET: connection dropped');
+      });
+      const repoSingle = createRepository({
+        entity,
+        table,
+        db: fakeSingle.db,
+        auth: makeAuth(),
+        audit,
+      });
+
+      let singleErr: unknown;
+      try {
+        await repoSingle.createMany(
+          Array.from({ length: 50 }, (_, i) => ({ title: `R${i}` })) as any,
+        );
+      } catch (err) {
+        singleErr = err;
+      }
+      expect(singleErr).toBeInstanceOf(Error);
+      expect(String((singleErr as { cause?: Error })?.cause?.message ?? singleErr)).toContain(
+        'ECONNRESET',
+      );
+      expect(audit.record).not.toHaveBeenCalled();
+
+      // 2. Multi-chunk (> 10,000 rows) drops on chunk 2 -> transaction rolls back chunk 1!
+      let callNum = 0;
+      const fakeMulti = makeFakePgDb((_sqlStr, params) => {
+        callNum++;
+        if (callNum === 2) {
+          throw new Error('ECONNRESET: connection dropped mid-chunk-2');
+        }
+        const parsed = JSON.parse(params[0] as string) as Record<string, unknown>[];
+        return parsed.map((r, i) => ({
+          id: `id-${i}`,
+          title: r.title,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        }));
+      });
+      const repoMulti = createRepository({
+        entity,
+        table,
+        db: fakeMulti.db,
+        auth: makeAuth(),
+        audit,
+      });
+
+      let multiErr: unknown;
+      try {
+        await repoMulti.createMany(
+          Array.from({ length: 10_050 }, (_, i) => ({ title: `R${i}` })) as any,
+        );
+      } catch (err) {
+        multiErr = err;
+      }
+      expect(multiErr).toBeInstanceOf(Error);
+      expect(String((multiErr as { cause?: Error })?.cause?.message ?? multiErr)).toContain(
+        'ECONNRESET: connection dropped mid-chunk-2',
+      );
+
+      expect(fakeMulti.getStats()).toEqual({ txCount: 1, commitCount: 0, rollbackCount: 1 });
+      expect(audit.record).not.toHaveBeenCalled();
     });
   });
 });
