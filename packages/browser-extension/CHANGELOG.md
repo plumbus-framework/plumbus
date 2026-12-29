@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **Token-only `storage.local.get` in `authHeaders()`.** Generated `src/auth-store.ts` reads only `[TOKEN_STORAGE_KEY]` in `authHeaders()`, avoiding deserializing the stored user profile on every API request without introducing an in-memory token cache that could go stale across extension contexts.
+
+### Fixed
+
+- **Refresh vs. `clearAuth()` / token-switch race guard and cross-context locking.** Generated `src/auth-store.ts` now tracks a monotonic `authGeneration` counter (incremented in `setAuthToken()`, `clearAuth()`, and `clearAuthIfToken()`), serializes auth storage mutations across extension contexts via `withAuthStorageLock` (Web Locks API with a per-storage queue fallback), and coalesces concurrent/chained same-account refreshes per source token with bounded rotation history. Generated `entrypoints/background.ts` cancels in-flight retries with `AUTH_CHANGED` when the session switches to another account mid-request or mid-refresh (distinct from `AUTH_EXPIRED` on logout/expiry), preventing delayed refresh responses from restoring cleared credentials or retrying under a replacement account.
+
 ## 0.3.0 — Stabilization compatibility family
 
 - Upgrade the framework test toolchain to **Vitest 5.0.4** and require Node 22.12+ on the 22.x line, Node 24.x, or Node 26+.
