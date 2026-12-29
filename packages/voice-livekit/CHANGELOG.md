@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Performance
+
+- Wrap inbound LiveKit `AudioFrame.data` with zero-copy `Uint8Array` views in `forwardRemoteAudio` and `LiveKitTransportProvider`, eliminating per-frame `ArrayBuffer.slice` copies (views share the frame buffer and are non-transferable via `structuredClone(..., { transfer })`).
+- Cache parsed output PCM format once per LiveKit room transport instead of reparsing on every published audio block.
+- Fuse float32 clamping, `NaN`-to-`0` normalization, resampling, and PCM16 quantization into a single pass in `normalizeBrowserCapturedPcm16()`, and remove the unused internal `client/pcm-resample.ts` helper.
+- **Zero-copy PCM16 framing hot path.** `createPcmAudioPublisher` slices aligned little-endian PCM16 directly via `Int16Array` instead of per-sample `DataView` loops while keeping per-frame owned `Int16Array` buffers required by `@livekit/rtc-node`.
+
+### Fixed
+
+- **Isolated Node `Buffer` snapshots in `createPcmAudioPublisher`.** Uses `new Uint8Array(audio)` instead of `audio.slice()` so mutating a caller-supplied Node `Buffer` immediately after `publish()` cannot corrupt queued frames or carried remainder bytes.
+- **Implemented `resetAudioOutput()` on the LiveKit room worker transport.** `createRoomTransport` now bumps an output generation counter, resets its PCM publisher, and clears the native `AudioSource` queue on barge-in or turn failure so stale frames stop immediately, including while `publishTrack` is still pending.
+
 ## 0.3.2 — 2026-12-11
 
 Memory-safety and audio cleanup fixes. No peer range changes.

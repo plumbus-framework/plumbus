@@ -91,6 +91,9 @@ export async function buildResourceContext(options: {
       ...resources.entities,
       ...(options.securityEntities ?? []),
     ]);
+    const maskKeySet: ReadonlySet<string> | undefined =
+      maskKeys.length > 0 ? new Set(maskKeys) : undefined;
+    const capRuntime = buildCapabilityRuntimeDeps(capabilities);
     const encryptionKey = resolveEncryptionKey();
 
     const aiService = buildWorkerAiService({
@@ -137,7 +140,7 @@ export async function buildResourceContext(options: {
           component,
           tenantId: auth.tenantId,
           actorId: auth.userId,
-          maskKeys,
+          maskKeys: maskKeySet,
         });
         return wireContextDependencies(
           {
@@ -159,7 +162,7 @@ export async function buildResourceContext(options: {
             translations: createTranslationService(translationRegistry, locale),
             invocationEmitScope,
             ...(idempotencyStore ? { idempotencyStore } : {}),
-            ...buildCapabilityRuntimeDeps(capabilities),
+            ...capRuntime,
           },
         );
       },

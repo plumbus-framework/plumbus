@@ -269,6 +269,264 @@ describe('In-Memory Vector Store', () => {
     await atomicPipeline.retrieve({ query: 'find me', signal: controller.signal });
     expect(seenSignals.at(-1)).toBe(controller.signal);
   });
+
+  it('keeps chunk norms aligned after deleteByDocumentId and supports large top-K (>64) & edge cases', async () => {
+    const store = createInMemoryVectorStore();
+    const batch = Array.from({ length: 120 }, (_, i) => {
+      const angle = (i / 120) * (Math.PI / 2);
+      return {
+        id: `c-${i}`,
+        documentId: i % 3 === 0 ? 'doc-remove' : `doc-keep-${i}`,
+        content: `chunk ${i}`,
+        chunkIndex: i,
+        embedding: [Math.cos(angle), Math.sin(angle)],
+      };
+    });
+    await store.insert(batch);
+    await store.deleteByDocumentId('doc-remove');
+
+    // Exercises the >64 min-heap path and verifies remaining chunk norms stayed aligned
+    const results = await store.search([1, 0], { limit: 70, minScore: 0 });
+    expect(results).toHaveLength(70);
+    expect(results.every((r) => r.documentId !== 'doc-remove')).toBe(true);
+    for (let i = 1; i < results.length; i++) {
+      expect(results[i - 1]?.score).toBeGreaterThanOrEqual(results[i]?.score ?? 0);
+    }
+    // Exact cosine similarity for first surviving index i=1
+    const expectedFirst = Math.cos((1 / 120) * (Math.PI / 2));
+    expect(results[0]?.id).toBe('c-1');
+    expect(results[0]?.score).toBeCloseTo(expectedFirst, 12);
+
+    // Zero-vector query & mismatched dimension & limit=0 edge cases
+    expect(await store.search([1, 0], { limit: 0, minScore: 0 })).toEqual([]);
+    const zeroResults = await store.search([0, 0], { limit: 5, minScore: 0 });
+    expect(zeroResults).toHaveLength(5);
+    expect(zeroResults.every((r) => r.score === 0)).toBe(true);
+    expect(await store.search([0, 0], { limit: 5, minScore: 0.1 })).toEqual([]);
+
+    await store.insert([
+      { id: 'c-short', documentId: 'doc-short', content: 'short', chunkIndex: 0, embedding: [1] },
+    ]);
+    const mismatched = await store.search([1, 0], { limit: 5, minScore: 0.99999 });
+    expect(mismatched[0]?.id).toBe('c-short');
+    expect(mismatched[0]?.score).toBeCloseTo(1, 12);
+  });
+
+  it('drops NaN scores from overflowing finite embeddings on both linear top-K and min-heap paths', async () => {
+    const store = createInMemoryVectorStore();
+    const normalChunks = Array.from({ length: 70 }, (_, i) => ({
+      id: `ok-${i}`,
+      documentId: `doc-ok-${i}`,
+      content: `normal ${i}`,
+      chunkIndex: i,
+      embedding: [1, 0],
+    }));
+    await store.insert([
+      {
+        id: 'overflow-1',
+        documentId: 'doc-overflow',
+        content: 'overflow',
+        chunkIndex: 0,
+        embedding: [1e200, 1e200],
+      },
+      ...normalChunks,
+    ]);
+
+    // Overflowing query vs overflowing chunk produces Infinity / Infinity = NaN -> dropped,
+    // while normal chunks with finite dot / Infinity = 0 remain valid on both paths.
+    const smallK = await store.search([1e200, 1e200], { limit: 10, minScore: -Infinity });
+    expect(smallK).toHaveLength(10);
+    expect(smallK.every((r) => r.id !== 'overflow-1' && Number.isFinite(r.score))).toBe(true);
+
+    const heapK = await store.search([1e200, 1e200], { limit: 75, minScore: -Infinity });
+    expect(heapK).toHaveLength(70);
+    expect(heapK.every((r) => r.id !== 'overflow-1' && Number.isFinite(r.score))).toBe(true);
+
+    // Store with only overflowing chunks returns [] on both paths even at minScore: -Infinity
+    const overflowOnlyStore = createInMemoryVectorStore();
+    await overflowOnlyStore.insert(
+      Array.from({ length: 70 }, (_, i) => ({
+        id: `ov-${i}`,
+        documentId: `doc-ov-${i}`,
+        content: `overflow ${i}`,
+        chunkIndex: i,
+        embedding: [1e200, 1e200],
+      })),
+    );
+    expect(
+      await overflowOnlyStore.search([1e200, 1e200], { limit: 10, minScore: -Infinity }),
+    ).toEqual([]);
+    expect(
+      await overflowOnlyStore.search([1e200, 1e200], { limit: 70, minScore: -Infinity }),
+    ).toEqual([]);
+  });
+
+  it('excludes zero-vs-overflowing vectors (NaN score) on both linear and min-heap paths', async () => {
+    // [0] vs [1e200] -> denom = 0 * Infinity = NaN -> excluded on both paths
+    const overflowStore = createInMemoryVectorStore();
+    await overflowStore.insert(
+      Array.from({ length: 70 }, (_, i) => ({
+        id: `ov-${i}`,
+        documentId: `doc-ov-${i}`,
+        content: `overflow ${i}`,
+        chunkIndex: i,
+        embedding: [1e200],
+      })),
+    );
+    expect(await overflowStore.search([0], { limit: 1, minScore: -Infinity })).toEqual([]);
+    expect(await overflowStore.search([0], { limit: 65, minScore: -Infinity })).toEqual([]);
+
+    // [1e200] vs [0] -> denom = Infinity * 0 = NaN -> excluded on both paths
+    const zeroStore = createInMemoryVectorStore();
+    await zeroStore.insert(
+      Array.from({ length: 70 }, (_, i) => ({
+        id: `z-${i}`,
+        documentId: `doc-z-${i}`,
+        content: `zero ${i}`,
+        chunkIndex: i,
+        embedding: [0],
+      })),
+    );
+    expect(await zeroStore.search([1e200], { limit: 1, minScore: -Infinity })).toEqual([]);
+    expect(await zeroStore.search([1e200], { limit: 65, minScore: -Infinity })).toEqual([]);
+  });
+
+  it('matches origin/main semantics for unequal-length vectors with trailing non-finite coordinates on both linear and min-heap paths', async () => {
+    // Case 1: query longer than stored embedding with non-finite trailing coordinate -> excluded
+    const shortStore = createInMemoryVectorStore();
+    await shortStore.insert(
+      Array.from({ length: 70 }, (_, i) => ({
+        id: `short-${i}`,
+        documentId: `doc-short-${i}`,
+        content: `short ${i}`,
+        chunkIndex: i,
+        embedding: [1],
+      })),
+    );
+
+    for (const trailing of [Infinity, -Infinity, Number.NaN]) {
+      expect(await shortStore.search([1, trailing], { limit: 10, minScore: -Infinity })).toEqual(
+        [],
+      );
+      expect(await shortStore.search([1, trailing], { limit: 70, minScore: -Infinity })).toEqual(
+        [],
+      );
+    }
+
+    // Zero overlap with non-finite trailing coordinate in query -> excluded
+    const shortZeroStore = createInMemoryVectorStore();
+    await shortZeroStore.insert([
+      { id: 'sz-0', documentId: 'doc-sz', content: 'sz', chunkIndex: 0, embedding: [0] },
+    ]);
+    expect(await shortZeroStore.search([0, Infinity], { limit: 5, minScore: -Infinity })).toEqual(
+      [],
+    );
+    expect(await shortZeroStore.search([0, Infinity], { limit: 70, minScore: -Infinity })).toEqual(
+      [],
+    );
+
+    // Case 2: stored embedding longer than query with non-finite trailing coordinate ->
+    // origin/main loops only over query.length, so trailing stored coordinates are ignored
+    const longStore = createInMemoryVectorStore();
+    await longStore.insert([
+      {
+        id: 'trail-pos-inf',
+        documentId: 'doc-inf',
+        content: 'pos inf',
+        chunkIndex: 0,
+        embedding: [1, Infinity],
+      },
+      {
+        id: 'trail-neg-inf',
+        documentId: 'doc-ninf',
+        content: 'neg inf',
+        chunkIndex: 0,
+        embedding: [1, -Infinity],
+      },
+      {
+        id: 'trail-nan',
+        documentId: 'doc-nan',
+        content: 'nan',
+        chunkIndex: 0,
+        embedding: [1, Number.NaN],
+      },
+    ]);
+
+    const smallK = await longStore.search([1], { limit: 10, minScore: -Infinity });
+    expect(smallK.map((r) => r.id)).toEqual(['trail-pos-inf', 'trail-neg-inf', 'trail-nan']);
+    expect(smallK.every((r) => r.score === 1)).toBe(true);
+
+    const heapK = await longStore.search([1], { limit: 75, minScore: -Infinity });
+    expect(heapK.map((r) => r.id)).toEqual(['trail-pos-inf', 'trail-neg-inf', 'trail-nan']);
+    expect(heapK.every((r) => r.score === 1)).toBe(true);
+
+    // Zero overlap with non-finite trailing coordinate in stored embedding -> score 0
+    const longZeroStore = createInMemoryVectorStore();
+    await longZeroStore.insert([
+      {
+        id: 'lz-0',
+        documentId: 'doc-lz',
+        content: 'lz',
+        chunkIndex: 0,
+        embedding: [0, Infinity],
+      },
+    ]);
+    const zeroSmall = await longZeroStore.search([0], { limit: 5, minScore: -Infinity });
+    expect(zeroSmall).toHaveLength(1);
+    expect(zeroSmall[0]?.score).toBe(0);
+    const zeroHeap = await longZeroStore.search([0], { limit: 70, minScore: -Infinity });
+    expect(zeroHeap).toHaveLength(1);
+    expect(zeroHeap[0]?.score).toBe(0);
+  });
+
+  it('truncates positive fractional limits and returns [] for non-positive or NaN limits', async () => {
+    const store = createInMemoryVectorStore();
+    await store.insert([
+      { id: 'a', documentId: 'd1', content: 'a', chunkIndex: 0, embedding: [1, 0] },
+      { id: 'b', documentId: 'd2', content: 'b', chunkIndex: 0, embedding: [0.8, 0.6] },
+    ]);
+
+    expect(await store.search([1, 0], { limit: 0.5, minScore: 0 })).toEqual([]);
+    expect(await store.search([1, 0], { limit: -1, minScore: 0 })).toEqual([]);
+    const one = await store.search([1, 0], { limit: 1.5, minScore: 0 });
+    expect(one).toHaveLength(1);
+    expect(one[0]?.id).toBe('a');
+    expect(await store.search([1, 0], { limit: Number.NaN, minScore: 0 })).toEqual([]);
+  });
+
+  it('snapshots stored embeddings on insert and clones embeddings on search results', async () => {
+    const store = createInMemoryVectorStore();
+    const originalEmbedding = [1, 0];
+    await store.insert([
+      {
+        id: 'iso-1',
+        documentId: 'doc-iso',
+        content: 'isolated',
+        chunkIndex: 0,
+        embedding: originalEmbedding,
+      },
+    ]);
+
+    // Mutate caller's input embedding after insert
+    originalEmbedding[0] = 0;
+    originalEmbedding[1] = 1;
+
+    const firstSearch = await store.search([1, 0], { limit: 5, minScore: 0.9 });
+    expect(firstSearch).toHaveLength(1);
+    expect(firstSearch[0]?.embedding).toEqual([1, 0]);
+    expect(firstSearch[0]?.score).toBeCloseTo(1, 12);
+
+    // Mutate returned search result's embedding
+    if (firstSearch[0]) {
+      firstSearch[0].embedding[0] = 0;
+      firstSearch[0].embedding[1] = 1;
+    }
+
+    const secondSearch = await store.search([1, 0], { limit: 5, minScore: 0.9 });
+    expect(secondSearch).toHaveLength(1);
+    expect(secondSearch[0]?.embedding).toEqual([1, 0]);
+    expect(secondSearch[0]?.score).toBeCloseTo(1, 12);
+  });
 });
 
 describe('RAG Pipeline bounded concurrent embedding batches', () => {

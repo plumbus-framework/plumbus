@@ -1,6 +1,6 @@
 import type { CapabilityContract, ChatMessage, ExecutionContext } from '@plumbus/core';
 import { trimContextToBudget } from '../budget/context-budget.js';
-import { checkBudgetPreflight } from '../budget/enforcer.js';
+import { evaluateBudgetPreflight } from '../budget/enforcer.js';
 import { createTurnTimeout, type TurnTimeoutHandle } from '../budget/timeout.js';
 import { resolveContextSources } from '../context/resolver.js';
 import type { TraceRecorder } from '../eval/trace.js';
@@ -22,6 +22,7 @@ import type { ChatDefinition } from '../types/chat.js';
 import type { ChatSourceRef } from '../types/context.js';
 import type { ChatEvent } from '../types/event.js';
 import type { GuardState } from '../types/policy.js';
+import type { ChatTurnRow } from '../types/session.js';
 import type { ChatNestedAiCall, ToolExecutionRecord } from '../types/tool.js';
 import {
   type BoundChatTool,
@@ -133,6 +134,21 @@ function toolAiOverrideCompatibilityFailure(
   return undefined;
 }
 
+async function persistTurnPair(
+  sessionStore: ChatSessionStore,
+  ctx: ExecutionContext,
+  userTurn: Omit<ChatTurnRow, 'id'>,
+  assistantTurn: Omit<ChatTurnRow, 'id'>,
+  opts: { persistContent: boolean },
+): Promise<void> {
+  if (typeof sessionStore.appendTurnPair === 'function') {
+    await sessionStore.appendTurnPair(ctx, userTurn, assistantTurn, opts);
+    return;
+  }
+  await sessionStore.appendTurn(ctx, userTurn, opts);
+  await sessionStore.appendTurn(ctx, assistantTurn, opts);
+}
+
 export async function* runChatTurn(
   ctx: ExecutionContext,
   args: RunChatTurnArgs,
@@ -225,54 +241,156 @@ export async function* runChatTurn(
         return;
       }
 
-      // Ordinal: when DB-backed, count existing rows. When ephemeral, the
-      // client-supplied history length is the best proxy (the new user message
-      // about to be sent makes this turn ordinal N = past message count).
-      const ordinal = saveToDb
-        ? await sessionStore.countTurns(ctx, args.sessionId)
-        : (args.clientHistory?.length ?? 0);
+      const policy = chat.policy ?? {};
+      const toolCallingEnabled = policy.toolCalling?.enabled === true;
+      const toolOrchestration = policy.toolCalling?.orchestration ?? 'staged';
+      const compatibilityFailure = toolAiOverrideCompatibilityFailure(ctx, chat);
+      const includeLastTurns = chat.history?.includeLastTurns ?? 8;
+      const summarizationEnabled = Boolean(saveToDb && chat.history?.summarize?.thresholdTurns);
+      const needsHistoryWindow =
+        !args.trustedHistory && persistence !== 'client' && !summarizationEnabled;
+      const hasPerSessionBudget = Boolean(
+        saveToDb &&
+          chat.budget?.perSession &&
+          (chat.budget.perSession.turns !== undefined ||
+            chat.budget.perSession.costUsd !== undefined ||
+            chat.budget.perSession.tokens !== undefined ||
+            chat.budget.perSession.userMessages !== undefined),
+      );
+
+      turnTimeout = createTurnTimeout(
+        args.signal,
+        (chat.budget?.timeout?.perTurnSeconds ?? 120) * 1000,
+      );
+
+      // Wrap concurrent pre-turn promises so a sibling rejection never triggers
+      // an unhandled rejection if budget preflight or a pre-turn guard short-circuits.
+      type SettledBox<T> = { ok: true; value: T } | { ok: false; error: unknown };
+      const settle = <T>(p: Promise<T>): Promise<SettledBox<T>> =>
+        p.then(
+          (value) => ({ ok: true as const, value }),
+          (error) => ({ ok: false as const, error }),
+        );
+
+      const ephemeralCap = !saveToDb ? chat.budget?.perSession?.userMessages : undefined;
+      const ephemeralCapExceeded =
+        ephemeralCap !== undefined &&
+        (args.clientHistory ?? []).filter((m) => m.role === 'user').length + 1 > ephemeralCap;
+
+      // Wave 2: overlap independent read-only DB I/O (concurrent budget scopes,
+      // turn count when not already covered by perSession/listTurns, and history
+      // window / summarization list). Context sources are intentionally NOT
+      // started here: they run only after budget preflight and pre-turn guards
+      // approve the turn and the authoritative `ordinal` is known.
+      const budgetPromise = saveToDb
+        ? settle(
+            evaluateBudgetPreflight(ctx, {
+              chatName: chat.name,
+              userId: session.userId,
+              tenantId: session.tenantId,
+              sessionId: args.sessionId,
+              budget: chat.budget,
+              sessionStore: opts?.sessionStore,
+            }),
+          )
+        : undefined;
+
+      const allTurnsPromise = summarizationEnabled
+        ? settle(sessionStore.listTurns(ctx, args.sessionId))
+        : undefined;
+
+      const historyPromise = needsHistoryWindow
+        ? settle(
+            loadHistoryWindow(
+              ctx,
+              args.sessionId,
+              includeLastTurns,
+              persistence,
+              opts?.sessionStore,
+            ),
+          )
+        : undefined;
+
+      const countTurnsPromise =
+        saveToDb && !hasPerSessionBudget && !summarizationEnabled
+          ? settle(sessionStore.countTurns(ctx, args.sessionId))
+          : undefined;
+
+      // Resolve budget + ordinal first so budget denial always short-circuits
+      // BEFORE running context sources, emitting `source.added`, or calling any LLM.
+      // Track rejection via a discriminated flag — never test truthiness of `error`
+      // so falsy rejections (`undefined`, `0`, `''`) always fail closed.
+      type BudgetFailure = { failed: false } | { failed: true; error: unknown };
+      const budgetBox = budgetPromise ? await budgetPromise : undefined;
+      let budgetFailure: BudgetFailure = { failed: false };
+      let sessionAggregateTurns: number | undefined;
+      if (budgetBox) {
+        if (!budgetBox.ok) {
+          budgetFailure = { failed: true, error: budgetBox.error };
+        } else {
+          if (budgetBox.value.sessionAggregate) {
+            sessionAggregateTurns = budgetBox.value.sessionAggregate.turns;
+          }
+          if (budgetBox.value.violation) {
+            budgetFailure = { failed: true, error: budgetBox.value.violation };
+          }
+        }
+      }
+
+      // Ordinal: when DB-backed, reuse perSession aggregate turns (when evaluated)
+      // or summarization's full turn list, falling back to countTurns. When
+      // ephemeral, clientHistory length is the proxy.
+      let ordinal: number;
+      let prefetchedAllTurns: Awaited<ReturnType<typeof sessionStore.listTurns>> | undefined;
+      if (!saveToDb) {
+        ordinal = args.clientHistory?.length ?? 0;
+      } else if (sessionAggregateTurns !== undefined) {
+        ordinal = sessionAggregateTurns;
+      } else if (allTurnsPromise) {
+        if (budgetFailure.failed) {
+          ordinal = 0;
+        } else {
+          const allTurnsBox = await allTurnsPromise;
+          if (!allTurnsBox.ok) throw allTurnsBox.error;
+          prefetchedAllTurns = allTurnsBox.value;
+          ordinal = prefetchedAllTurns.length;
+        }
+      } else if (countTurnsPromise) {
+        const countBox = await countTurnsPromise;
+        if (countBox.ok) {
+          ordinal = countBox.value;
+        } else if (budgetFailure.failed) {
+          ordinal = 0;
+        } else {
+          throw countBox.error;
+        }
+      } else {
+        ordinal = 0;
+      }
+
       emit({ type: 'turn.started', turnId, ordinal });
 
       // Per-tenant / per-user / per-day budgets aggregate across sessions —
       // they require DB. Per-session message-cap is enforced inline below
       // (against clientHistory) when ephemeral.
-      if (saveToDb) {
-        await checkBudgetPreflight(ctx, {
-          chatName: chat.name,
-          userId: session.userId,
-          tenantId: session.tenantId,
-          sessionId: args.sessionId,
-          budget: chat.budget,
-          sessionStore: opts?.sessionStore,
+      if (budgetFailure.failed) {
+        throw budgetFailure.error;
+      }
+      if (ephemeralCapExceeded && ephemeralCap !== undefined) {
+        emit({
+          type: 'notice',
+          code: 'chat.budget_exceeded',
+          message: `Session message cap reached (${ephemeralCap})`,
         });
-      } else {
-        const cap = chat.budget?.perSession?.userMessages;
-        if (cap !== undefined) {
-          const priorUserMessages = (args.clientHistory ?? []).filter(
-            (m) => m.role === 'user',
-          ).length;
-          // +1 for the incoming turn's user message
-          if (priorUserMessages + 1 > cap) {
-            emit({
-              type: 'notice',
-              code: 'chat.budget_exceeded',
-              message: `Session message cap reached (${cap})`,
-            });
-            emit({
-              type: 'turn.failed',
-              code: 'chat.budget_exceeded',
-              message: `Session message cap reached (${cap})`,
-            });
-            emitter.end();
-            return;
-          }
-        }
+        emit({
+          type: 'turn.failed',
+          code: 'chat.budget_exceeded',
+          message: `Session message cap reached (${ephemeralCap})`,
+        });
+        emitter.end();
+        return;
       }
 
-      const policy = chat.policy ?? {};
-      const toolCallingEnabled = policy.toolCalling?.enabled === true;
-      const toolOrchestration = policy.toolCalling?.orchestration ?? 'staged';
-      const compatibilityFailure = toolAiOverrideCompatibilityFailure(ctx, chat);
       if (compatibilityFailure) {
         emit(compatibilityFailure);
         return;
@@ -288,10 +406,6 @@ export async function* runChatTurn(
       let skipAnswerGeneration = false;
       let proposalCommitted = false;
       const { preTurnGuards, postTurnGuards } = compilePolicy(policy);
-      turnTimeout = createTurnTimeout(
-        args.signal,
-        (chat.budget?.timeout?.perTurnSeconds ?? 120) * 1000,
-      );
       const turnCtx = {
         sessionId: args.sessionId,
         ordinal,
@@ -362,13 +476,13 @@ export async function* runChatTurn(
         resolved = { ...trimmed, sourceRefs: resolvedRaw.sourceRefs };
       }
 
-      const includeLastTurns = chat.history?.includeLastTurns ?? 8;
-      const summarizationEnabled = Boolean(saveToDb && chat.history?.summarize?.thresholdTurns);
-
       // Summarizer reads chat_turn rows. Skip completely unless summarization is enabled.
-      const allTurns = summarizationEnabled
-        ? await sessionStore.listTurns(ctx, args.sessionId)
-        : undefined;
+      let allTurns = prefetchedAllTurns;
+      if (allTurns === undefined && allTurnsPromise) {
+        const allTurnsBox = await allTurnsPromise;
+        if (!allTurnsBox.ok) throw allTurnsBox.error;
+        allTurns = allTurnsBox.value;
+      }
       const summaryResult =
         allTurns && chat.history?.summarize?.thresholdTurns
           ? await maybeSummarize(
@@ -399,14 +513,12 @@ export async function* runChatTurn(
             ? Math.max(includeLastTurns, Math.max(0, allTurns.length - effectiveSummaryTurnCount))
             : includeLastTurns;
         historyMessages = selectHistoryWindow(allTurns, windowSize);
+      } else if (historyPromise) {
+        const histBox = await historyPromise;
+        if (!histBox.ok) throw histBox.error;
+        historyMessages = histBox.value;
       } else {
-        historyMessages = await loadHistoryWindow(
-          ctx,
-          args.sessionId,
-          includeLastTurns,
-          persistence,
-          opts?.sessionStore,
-        );
+        historyMessages = [];
       }
 
       const systemPrompt = buildSystemPrompt({
@@ -874,10 +986,12 @@ export async function* runChatTurn(
           : `Per-turn cost cap exceeded (${perTurnBudget?.costUsd})`;
         guardState.lastBudgetOrGuardSignal = 'budget';
         if (saveToDb) {
-          await sessionStore.appendTurn(
+          await persistTurnPair(
+            sessionStore,
             ctx,
             {
               sessionId: args.sessionId,
+              ...(session.tenantId ? { tenantId: session.tenantId } : {}),
               ordinal: 0,
               role: 'user',
               content: args.userMessage,
@@ -891,12 +1005,9 @@ export async function* runChatTurn(
               recordedAt: ctx.time.now(),
               userId: session.userId,
             },
-            { persistContent: persistence !== 'client' },
-          );
-          await sessionStore.appendTurn(
-            ctx,
             {
               sessionId: args.sessionId,
+              ...(session.tenantId ? { tenantId: session.tenantId } : {}),
               ordinal: 0,
               role: 'assistant',
               content: '',
@@ -1141,10 +1252,12 @@ export async function* runChatTurn(
       // service's AICostContext (independent of this code path). Behavioral
       // state lives in clientHistory which the client re-sends each turn.
       if (saveToDb && !proposalCommitted) {
-        await sessionStore.appendTurn(
+        await persistTurnPair(
+          sessionStore,
           ctx,
           {
             sessionId: args.sessionId,
+            ...(session.tenantId ? { tenantId: session.tenantId } : {}),
             ordinal: 0,
             role: 'user',
             content: args.userMessage,
@@ -1158,13 +1271,9 @@ export async function* runChatTurn(
             recordedAt: ctx.time.now(),
             userId: session.userId,
           },
-          { persistContent: persistence !== 'client' },
-        );
-
-        await sessionStore.appendTurn(
-          ctx,
           {
             sessionId: args.sessionId,
+            ...(session.tenantId ? { tenantId: session.tenantId } : {}),
             ordinal: 0,
             role: 'assistant',
             content: finalAnswer,

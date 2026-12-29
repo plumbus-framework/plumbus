@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **Unified Next.js `AuthProvider` delegation.** Generated `components/AuthProvider.tsx` now delegates to `AuthProvider` from `@/lib/auth` (with `useAuthContext()` backed by `useAuth()`), eliminating the duplicate auth context and extra session fetch. Existing apps with overwrite-protected `components/AuthProvider.tsx` adopt the unified provider via `--force` or a manual update.
+- **Omit `Content-Type` on `GET`/`HEAD` requests.** Generated client fetch helpers only attach `Content-Type: application/json` to body-bearing methods (such as `POST`), avoiding unnecessary cross-origin CORS preflights on session-transport and unauthenticated `GET`s (bearer `Authorization` headers still trigger cross-origin preflights).
+
+### Fixed
+
+- **Same-token bearer `refreshSession()` coalescing and generation guards.** Concurrent bearer `refreshSession()` calls for the same stored token now coalesce into a single in-flight request, while monotonic generation counters and token-identity checks across bearer (`login`, `logout`, `setStoredToken`, `clearStoredToken`, `refreshSession`) and session (`loadSession`, `login`, `logout`, CSRF updates) transports prevent delayed responses from restoring logged-out credentials, stale CSRF tokens, or previous-user React auth state.
+
 ## 0.9.2 — 2026-12-11
 
 Performance and React lifecycle improvements for generated hooks and i18n. No breaking changes; peer ranges are unchanged.

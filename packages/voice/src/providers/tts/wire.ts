@@ -36,6 +36,8 @@ export type TTSFetch = (
 export interface TTSWebSocket {
   send(data: string): void;
   close(code?: number): void;
+  pause?(): void;
+  resume?(): void;
   on(event: 'open', listener: () => void): void;
   on(event: 'message', listener: (data: WebSocket.RawData) => void): void;
   on(event: 'error', listener: (error: Error) => void): void;
@@ -161,11 +163,27 @@ export async function readResponseError(response: Pick<TTSFetchResponse, 'text'>
 }
 
 export function decodeBase64Audio(data: string): Uint8Array {
-  return new Uint8Array(Buffer.from(data, 'base64'));
+  const byteLength = Buffer.byteLength(data, 'base64');
+  if (byteLength === 0) {
+    return new Uint8Array(0);
+  }
+  const buf = Buffer.allocUnsafeSlow(byteLength);
+  const written = buf.write(data, 0, byteLength, 'base64');
+  return written === byteLength
+    ? new Uint8Array(buf.buffer, 0, byteLength)
+    : new Uint8Array(buf.subarray(0, written));
 }
 
 export function decodeHexAudio(data: string): Uint8Array {
-  return new Uint8Array(Buffer.from(data, 'hex'));
+  const byteLength = data.length >>> 1;
+  if (byteLength === 0) {
+    return new Uint8Array(0);
+  }
+  const buf = Buffer.allocUnsafeSlow(byteLength);
+  const written = buf.write(data, 0, byteLength, 'hex');
+  return written === byteLength
+    ? new Uint8Array(buf.buffer, 0, byteLength)
+    : new Uint8Array(buf.subarray(0, written));
 }
 
 export function socketMessageToString(data: WebSocket.RawData): string {
