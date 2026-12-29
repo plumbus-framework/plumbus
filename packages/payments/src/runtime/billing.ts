@@ -798,6 +798,7 @@ type CustomerLookupResult =
 interface CoalescedLookupOutcome {
   readonly res: CustomerLookupResult;
   readonly invalidated: boolean;
+  readonly postFillSeq: number;
 }
 
 interface InFlightCustomerLookup {
@@ -809,6 +810,7 @@ interface DbBridgeState {
   positiveCache: Map<string, { customerId: string; expiresAt: number }>;
   negativeCache: Map<string, { expiresAt: number }>;
   inFlightLookups: Map<string, InFlightCustomerLookup>;
+  pendingLookups: number;
   seq: number;
   globalEpoch: number;
   prunedFloor: number;
@@ -851,6 +853,7 @@ function createAiUsageBridge(
         positiveCache: new Map(),
         negativeCache: new Map(),
         inFlightLookups: new Map(),
+        pendingLookups: 0,
         seq: 0,
         globalEpoch: 0,
         prunedFloor: 0,
@@ -1060,13 +1063,23 @@ function createAiUsageBridge(
   ): Promise<string | undefined> => {
     const retryIndependentLookup = async (): Promise<string | undefined> => {
       const retrySeq = state.seq;
-      const retry = await lookupCustomerId(db, tenantId, ownerId, livemode);
-      if (versionOf(state, cacheKey) <= retrySeq) {
+      state.pendingLookups++;
+      let retry: CustomerLookupResult;
+      try {
+        retry = await lookupCustomerId(db, tenantId, ownerId, livemode);
+      } finally {
+        state.pendingLookups--;
+      }
+      const retryInvalidated = versionOf(state, cacheKey) > retrySeq;
+      if (!retryInvalidated) {
         if (retry.status === 'found') {
           setCachedPositive(state, cacheKey, retry.customerId, Date.now());
         } else if (retry.status === 'missing') {
           setCachedNegative(state, cacheKey, Date.now());
         }
+      }
+      if (allowInvalidatedRetry && retry.status === 'found' && retryInvalidated) {
+        return reResolveAfterInvalidation();
       }
       return retry.status === 'found' ? retry.customerId : undefined;
     };
@@ -1095,13 +1108,14 @@ function createAiUsageBridge(
       if (
         allowInvalidatedRetry &&
         outcome.res.status === 'found' &&
-        (outcome.invalidated || versionOf(state, cacheKey) > existing.seq)
+        (outcome.invalidated || versionOf(state, cacheKey) > outcome.postFillSeq)
       ) {
         return reResolveAfterInvalidation();
       }
       return outcome.res.status === 'found' ? outcome.res.customerId : undefined;
     }
     const lookupSeq = state.seq;
+    state.pendingLookups++;
     const promise = lookupCustomerId(db, tenantId, ownerId, livemode)
       .then((res): CoalescedLookupOutcome => {
         const invalidated = versionOf(state, cacheKey) > lookupSeq;
@@ -1112,9 +1126,10 @@ function createAiUsageBridge(
             setCachedNegative(state, cacheKey, Date.now());
           }
         }
-        return { res, invalidated };
+        return { res, invalidated, postFillSeq: versionOf(state, cacheKey) };
       })
       .finally(() => {
+        state.pendingLookups--;
         if (state.inFlightLookups.get(cacheKey)?.promise === promise) {
           state.inFlightLookups.delete(cacheKey);
         }
@@ -1253,7 +1268,8 @@ function createAiUsageBridge(
     if (
       state.positiveCache.size === 0 &&
       state.negativeCache.size === 0 &&
-      state.inFlightLookups.size === 0
+      state.inFlightLookups.size === 0 &&
+      state.pendingLookups === 0
     ) {
       // Nothing cached or in flight: entries filled from now on are fresh.
       state.checkedAt = now;

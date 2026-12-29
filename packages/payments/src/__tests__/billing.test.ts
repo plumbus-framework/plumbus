@@ -2451,6 +2451,192 @@ describe('usage and purchases', () => {
           env.fake.usage.filter((u) => u.customerId === 'cus_valid_after_malformed'),
         ).toHaveLength(9);
       }
+
+      // 12. Independent retry re-resolves when invalidated mid-retry, tracks pending retries for
+      //     revalidation, and successful cache-off lookups never invalidate their own waiters (Astra R6 #1–#3 & Opus R6 #1)
+      {
+        // 12a. Cache-off: 50 concurrent paid calls issue exactly 1 DB query (waiters not self-invalidated)
+        const envOff = billingEnv();
+        const hookOff = envOff.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerCacheTtlMs: 0,
+          customerRevalidateMs: 0,
+        });
+        let releasePaid!: (rows: unknown[]) => void;
+        let paidStarted!: () => void;
+        let offQueries = 0;
+        const offDb = {
+          async execute() {
+            offQueries++;
+            if (offQueries === 1) {
+              paidStarted();
+              return new Promise<unknown[]>((r) => {
+                releasePaid = r;
+              });
+            }
+            throw new Error('unexpected second query when first succeeded');
+          },
+        };
+        const pStarted = new Promise<void>((r) => {
+          paidStarted = r;
+        });
+        const burst = Array.from({ length: 50 }, (_, i) =>
+          hookOff(makeRecord(`off-burst-${i}`, 'tenant-off-burst'), undefined, offDb),
+        );
+        await pStarted;
+        releasePaid([{ provider_customer_id: 'cus_off_burst' }]);
+        await Promise.all(burst);
+        expect(offQueries).toBe(1);
+        expect(envOff.fake.usage.filter((u) => u.customerId === 'cus_off_burst')).toHaveLength(50);
+
+        // 12b. Independent waiter retry invalidated mid-flight re-resolves to the new id
+        const envRetry = billingEnv();
+        await subscribed(envRetry, 'team', 1);
+        const hookRetry = envRetry.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerRevalidateMs: 0,
+        });
+        const [origRow] = await envRetry.data.PaymentBillingCustomer.findMany({});
+        const origId = origRow.providerCustomerId as string;
+
+        let releaseMalformedLeader!: (res: unknown) => void;
+        let malformedLeaderStarted!: () => void;
+        let releaseRetryQuery!: (rows: unknown[]) => void;
+        let retryQueryStarted!: () => void;
+        let retryCallCount = 0;
+        const retryDb = {
+          async execute() {
+            retryCallCount++;
+            if (retryCallCount === 1) {
+              malformedLeaderStarted();
+              return new Promise<unknown>((r) => {
+                releaseMalformedLeader = r;
+              });
+            }
+            if (retryCallCount === 2) {
+              retryQueryStarted();
+              return new Promise<unknown[]>((r) => {
+                releaseRetryQuery = r;
+              });
+            }
+            const rows = await envRetry.data.PaymentBillingCustomer.findMany({});
+            return rows.map((r: any) => ({ provider_customer_id: r.providerCustomerId }));
+          },
+        };
+        const mStart = new Promise<void>((r) => {
+          malformedLeaderStarted = r;
+        });
+        const rStart = new Promise<void>((r) => {
+          retryQueryStarted = r;
+        });
+        const leadCall = hookRetry(makeRecord('r6-lead', 'tenant-a'), undefined, retryDb);
+        await mStart;
+        const waitCall = hookRetry(makeRecord('r6-wait', 'tenant-a'), undefined, retryDb);
+        await Promise.resolve();
+        releaseMalformedLeader({ bad: true });
+        await rStart;
+
+        // Replace customer while waiter's independent retry is still in flight
+        envRetry.fake.customers.delete(origId);
+        await envRetry.payments.billing.purchase(envRetry.ctx, {
+          description: 'Replace during retry',
+          currency: 'usd',
+          amount: 500,
+        });
+        const [newRow] = await envRetry.data.PaymentBillingCustomer.findMany({});
+        const newId = newRow.providerCustomerId as string;
+        releaseRetryQuery([{ provider_customer_id: origId }]);
+        await Promise.all([leadCall, waitCall]);
+
+        expect(envRetry.fake.usage.some((u) => u.customerId === origId)).toBe(false);
+        expect(
+          envRetry.fake.usage.some(
+            (u) => u.customerId === newId && u.identifier === 'plumbus-ai:r6-wait',
+          ),
+        ).toBe(true);
+
+        // 12c. Pending independent retry counts for revalidation eligibility (checkedAt not reset)
+        const envPend = billingEnv();
+        const hookPend = envPend.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerRevalidateMs: 5_000,
+        });
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(95_000_000);
+        try {
+          let releaseBadLead!: (res: unknown) => void;
+          let badLeadStarted!: () => void;
+          let releaseDelayedRetry!: (rows: unknown[]) => void;
+          let delayedRetryStarted!: () => void;
+          let upgraded = false;
+          let pendQueries = 0;
+          const pendDb = {
+            async execute(query: unknown) {
+              const text = sqlTextOf(query);
+              if (text.includes('updated_at >')) {
+                return upgraded
+                  ? [
+                      {
+                        tenant_id: 'tenant-rp',
+                        owner_id: 'tenant-rp',
+                        livemode: false,
+                        provider_customer_id: 'cus_rp_new',
+                      },
+                    ]
+                  : [];
+              }
+              const chunks = (query as { queryChunks?: unknown[] } | null)?.queryChunks ?? [];
+              if (chunks.includes('tenant-other')) return [];
+              pendQueries++;
+              if (pendQueries === 1) {
+                badLeadStarted();
+                return new Promise<unknown>((r) => {
+                  releaseBadLead = r;
+                });
+              }
+              if (pendQueries === 2) {
+                delayedRetryStarted();
+                return new Promise<unknown[]>((r) => {
+                  releaseDelayedRetry = r;
+                });
+              }
+              return upgraded ? [{ provider_customer_id: 'cus_rp_new' }] : [];
+            },
+          };
+          const blStart = new Promise<void>((r) => {
+            badLeadStarted = r;
+          });
+          const drStart = new Promise<void>((r) => {
+            delayedRetryStarted = r;
+          });
+          const pLead = hookPend(makeRecord('rp-0', 'tenant-rp'), undefined, pendDb);
+          await blStart;
+          const pWait = hookPend(makeRecord('rp-1', 'tenant-rp'), undefined, pendDb);
+          await Promise.resolve();
+          releaseBadLead({ bad: true });
+          await drStart;
+
+          // Cross-process upgrade happens while independent retry is still pending
+          upgraded = true;
+          clock.mockReturnValue(95_000_000 + 6_000);
+          // Unrelated call triggers revalidation because pendingLookups > 0
+          await hookPend(makeRecord('rp-other', 'tenant-other'), undefined, pendDb);
+          releaseDelayedRetry([]);
+          await Promise.all([pLead, pWait]);
+
+          clock.mockReturnValue(95_000_000 + 9_500);
+          await hookPend(makeRecord('rp-2', 'tenant-rp'), undefined, pendDb);
+          expect(
+            envPend.fake.usage.some(
+              (u) => u.customerId === 'cus_rp_new' && u.identifier === 'plumbus-ai:rp-2',
+            ),
+          ).toBe(true);
+        } finally {
+          clock.mockRestore();
+        }
+      }
     });
   });
 
