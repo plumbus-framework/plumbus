@@ -950,4 +950,95 @@ describe('zodToProviderJsonSchema', () => {
       );
     }
   });
+
+  it.each([
+    {
+      label: 'union',
+      build: (members: [z.ZodTypeAny, z.ZodTypeAny]) => z.union(members),
+    },
+    {
+      label: 'tuple',
+      build: (members: [z.ZodTypeAny, z.ZodTypeAny]) => z.tuple(members),
+    },
+  ])('does not invoke a $label member getter removed by an earlier z.late.object() getter on cold or invalidated caches', ({
+    build,
+  }) => {
+    for (const keepConstraints of [false, true]) {
+      const idSchema = z.string();
+
+      // Cold-cache case: first member removes second member during initial inspection.
+      let coldRemoved = false;
+      let coldSecondCalls = 0;
+      const coldSecond = z.late.object(() => {
+        coldSecondCalls += 1;
+        if (coldRemoved) throw new Error('removed member getter must not run on cold cache');
+        return { b: idSchema };
+      });
+      const coldMembers: [z.ZodTypeAny, z.ZodTypeAny] = [
+        z.late.object(() => {
+          coldMembers[1] = z.string();
+          coldRemoved = true;
+          return { a: idSchema };
+        }),
+        coldSecond,
+      ];
+      const coldSchema = z.object({ value: build(coldMembers) });
+
+      const coldRes = zodToProviderJsonSchema(coldSchema, { keepConstraints });
+      expect(coldSecondCalls).toBe(0);
+      expect(Object.isFrozen(coldRes)).toBe(false);
+      expect(coldRes.schema).toEqual(
+        zodToProviderJsonSchema(
+          z.object({ value: build([z.object({ a: z.string() }), z.string()]) }),
+          { keepConstraints },
+        ).schema,
+      );
+
+      // Invalidated-cache case: cache invalidated by an external change, then during
+      // cold re-inspection the first member removes the second member.
+      const triggerValues: [string, ...string[]] = ['x', 'y'];
+      let removeOnReinspect = false;
+      let invRemoved = false;
+      let invSecondCalls = 0;
+      const invSecond = z.late.object(() => {
+        invSecondCalls += 1;
+        if (invRemoved) throw new Error('removed member getter must not run after invalidation');
+        return { b: idSchema };
+      });
+      const invMembers: [z.ZodTypeAny, z.ZodTypeAny] = [
+        z.late.object(() => {
+          if (removeOnReinspect) {
+            invMembers[1] = z.string();
+            invRemoved = true;
+          }
+          return { a: idSchema };
+        }),
+        invSecond,
+      ];
+      const invSchema = z.object({
+        tag: z.enum(triggerValues),
+        value: build(invMembers),
+      });
+
+      const warm = zodToProviderJsonSchema(invSchema, { keepConstraints });
+      expect(zodToProviderJsonSchema(invSchema, { keepConstraints })).toBe(warm);
+
+      triggerValues.push('z');
+      removeOnReinspect = true;
+      invSecondCalls = 0;
+
+      const afterInv = zodToProviderJsonSchema(invSchema, { keepConstraints });
+      expect(invSecondCalls).toBe(0);
+      expect(afterInv).not.toBe(warm);
+      expect(afterInv.schema).toEqual(
+        zodToProviderJsonSchema(
+          z.object({
+            tag: z.enum(['x', 'y', 'z']),
+            value: build([z.object({ a: z.string() }), z.string()]),
+          }),
+          { keepConstraints },
+        ).schema,
+      );
+    }
+  });
 });

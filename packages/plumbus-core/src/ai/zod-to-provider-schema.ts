@@ -264,7 +264,10 @@ interface ObjectShapeGuard {
   def: unknown;
   shapeFn: () => unknown;
   expectedFields: ReadonlyArray<readonly [string, unknown]>;
+  ancestorCollections: readonly CollectionGuard[];
 }
+
+const EMPTY_COLLECTION_GUARDS: readonly CollectionGuard[] = Object.freeze([]);
 
 type CollectionGuard =
   | {
@@ -345,14 +348,23 @@ function validateObjectGuards(
   prefetchedShapes: Map<unknown, ObjectShapeSnapshot>,
 ): boolean {
   const hasCollections = collectionGuards.length > 0;
+  // Validate all collections once up front so external mutations (e.g. enum/union edits)
+  // are caught before running any shape getters, in O(collections) instead of O(objects * collections).
+  if (hasCollections && !validateCollectionGuards(collectionGuards)) {
+    return false;
+  }
   for (let i = 0; i < objectGuards.length; i += 1) {
-    // Revalidate collection guards before each shape getter so an earlier `z.late.object()`
-    // getter removing a later union/tuple member never invokes the removed member's getter.
-    if (hasCollections && !validateCollectionGuards(collectionGuards)) {
-      return false;
-    }
     const guard = objectGuards[i];
     if (!guard) return false;
+    // Only revalidate enclosing union/tuple collections before invoking a shape getter inside them,
+    // so an earlier `z.late.object()` getter removing a later union/tuple member never invokes the
+    // removed member's getter while keeping enum-heavy schemas strictly O(objects + collections).
+    if (
+      guard.ancestorCollections.length > 0 &&
+      !validateCollectionGuards(guard.ancestorCollections)
+    ) {
+      return false;
+    }
     const snap = createObjectShapeSnapshot(guard.shapeFn());
     prefetchedShapes.set(guard.def, snap);
     if (snap.expectedFields === null || !doFieldsMatch(snap.expectedFields, guard.expectedFields)) {
@@ -481,6 +493,7 @@ function inspectSchemaForCache(
   snapshottedShapes: Map<unknown, unknown>,
   prefetchedShapes: ReadonlyMap<unknown, ObjectShapeSnapshot>,
   seen = new Set<unknown>(),
+  activeCollectionStack: CollectionGuard[] = [],
 ): boolean {
   if (typeof schema !== 'object' || schema === null) return true;
   if (seen.has(schema)) return true;
@@ -509,9 +522,22 @@ function inspectSchemaForCache(
         return false;
       }
 
-      objectGuards.push({ def, shapeFn, expectedFields });
+      objectGuards.push({
+        def,
+        shapeFn,
+        expectedFields,
+        ancestorCollections:
+          activeCollectionStack.length > 0 ? [...activeCollectionStack] : EMPTY_COLLECTION_GUARDS,
+      });
 
       for (let i = 0; i < expectedFields.length; i += 1) {
+        if (
+          i > 0 &&
+          activeCollectionStack.length > 0 &&
+          !validateCollectionGuards(activeCollectionStack)
+        ) {
+          return false;
+        }
         const field = expectedFields[i];
         if (!field) return false;
         if (
@@ -522,10 +548,14 @@ function inspectSchemaForCache(
             snapshottedShapes,
             prefetchedShapes,
             seen,
+            activeCollectionStack,
           )
         ) {
           return false;
         }
+      }
+      if (activeCollectionStack.length > 0 && !validateCollectionGuards(activeCollectionStack)) {
+        return false;
       }
       return inspectSchemaForCache(
         def.catchall,
@@ -534,6 +564,7 @@ function inspectSchemaForCache(
         snapshottedShapes,
         prefetchedShapes,
         seen,
+        activeCollectionStack,
       );
     }
     case 'ZodEnum': {
@@ -562,6 +593,7 @@ function inspectSchemaForCache(
         snapshottedShapes,
         prefetchedShapes,
         seen,
+        activeCollectionStack,
       );
     case 'ZodOptional':
     case 'ZodNullable':
@@ -573,62 +605,87 @@ function inspectSchemaForCache(
         snapshottedShapes,
         prefetchedShapes,
         seen,
+        activeCollectionStack,
       );
     case 'ZodTuple': {
       const expectedItems = snapshotPlainArray(def.items);
       if (expectedItems === null) return false;
-      collectionGuards.push({
+      const guard: CollectionGuard = {
         kind: 'array',
         ref: def.items as unknown[],
         expected: expectedItems,
-      });
-      for (let i = 0; i < expectedItems.length; i += 1) {
-        if (
-          !inspectSchemaForCache(
-            expectedItems[i],
-            objectGuards,
-            collectionGuards,
-            snapshottedShapes,
-            prefetchedShapes,
-            seen,
-          )
-        ) {
+      };
+      collectionGuards.push(guard);
+      activeCollectionStack.push(guard);
+      try {
+        for (let i = 0; i < expectedItems.length; i += 1) {
+          if (i > 0 && !validateCollectionGuards(activeCollectionStack)) {
+            return false;
+          }
+          if (
+            !inspectSchemaForCache(
+              expectedItems[i],
+              objectGuards,
+              collectionGuards,
+              snapshottedShapes,
+              prefetchedShapes,
+              seen,
+              activeCollectionStack,
+            )
+          ) {
+            return false;
+          }
+        }
+        if (!validateCollectionGuards(activeCollectionStack)) {
           return false;
         }
+        return inspectSchemaForCache(
+          def.rest,
+          objectGuards,
+          collectionGuards,
+          snapshottedShapes,
+          prefetchedShapes,
+          seen,
+          activeCollectionStack,
+        );
+      } finally {
+        activeCollectionStack.pop();
       }
-      return inspectSchemaForCache(
-        def.rest,
-        objectGuards,
-        collectionGuards,
-        snapshottedShapes,
-        prefetchedShapes,
-        seen,
-      );
     }
     case 'ZodUnion':
     case 'ZodDiscriminatedUnion': {
       const expectedOptions = snapshotPlainArray(def.options);
       if (expectedOptions === null) return false;
-      collectionGuards.push({
+      const guard: CollectionGuard = {
         kind: 'array',
         ref: def.options as unknown[],
         expected: expectedOptions,
-      });
-      for (let i = 0; i < expectedOptions.length; i += 1) {
-        if (
-          !inspectSchemaForCache(
-            expectedOptions[i],
-            objectGuards,
-            collectionGuards,
-            snapshottedShapes,
-            prefetchedShapes,
-            seen,
-          )
-        ) {
-          return false;
+      };
+      collectionGuards.push(guard);
+      activeCollectionStack.push(guard);
+      try {
+        for (let i = 0; i < expectedOptions.length; i += 1) {
+          if (i > 0 && !validateCollectionGuards(activeCollectionStack)) {
+            return false;
+          }
+          if (
+            !inspectSchemaForCache(
+              expectedOptions[i],
+              objectGuards,
+              collectionGuards,
+              snapshottedShapes,
+              prefetchedShapes,
+              seen,
+              activeCollectionStack,
+            )
+          ) {
+            return false;
+          }
         }
+        return true;
+      } finally {
+        activeCollectionStack.pop();
       }
-      return true;
     }
     case 'ZodIntersection':
       return (
@@ -639,6 +696,7 @@ function inspectSchemaForCache(
           snapshottedShapes,
           prefetchedShapes,
           seen,
+          activeCollectionStack,
         ) &&
         inspectSchemaForCache(
           def.right,
@@ -647,6 +705,7 @@ function inspectSchemaForCache(
           snapshottedShapes,
           prefetchedShapes,
           seen,
+          activeCollectionStack,
         )
       );
     case 'ZodRecord':
@@ -659,6 +718,7 @@ function inspectSchemaForCache(
           snapshottedShapes,
           prefetchedShapes,
           seen,
+          activeCollectionStack,
         ) &&
         inspectSchemaForCache(
           def.valueType,
@@ -667,6 +727,7 @@ function inspectSchemaForCache(
           snapshottedShapes,
           prefetchedShapes,
           seen,
+          activeCollectionStack,
         )
       );
     case 'ZodSet':
@@ -677,6 +738,7 @@ function inspectSchemaForCache(
         snapshottedShapes,
         prefetchedShapes,
         seen,
+        activeCollectionStack,
       );
     case 'ZodPipeline':
       return (
@@ -687,6 +749,7 @@ function inspectSchemaForCache(
           snapshottedShapes,
           prefetchedShapes,
           seen,
+          activeCollectionStack,
         ) &&
         inspectSchemaForCache(
           def.out,
@@ -695,6 +758,7 @@ function inspectSchemaForCache(
           snapshottedShapes,
           prefetchedShapes,
           seen,
+          activeCollectionStack,
         )
       );
     case 'ZodFunction':
@@ -706,6 +770,7 @@ function inspectSchemaForCache(
           snapshottedShapes,
           prefetchedShapes,
           seen,
+          activeCollectionStack,
         ) &&
         inspectSchemaForCache(
           def.returns,
@@ -714,6 +779,7 @@ function inspectSchemaForCache(
           snapshottedShapes,
           prefetchedShapes,
           seen,
+          activeCollectionStack,
         )
       );
     default:
