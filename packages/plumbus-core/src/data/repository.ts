@@ -627,7 +627,8 @@ export function createRepository<
       let rows: unknown[];
       const bulkTableMeta =
         prepared.length >= BULK_INSERT_MIN_ROWS &&
-        typeof (db as { execute?: unknown }).execute === 'function'
+        typeof (db as { execute?: unknown }).execute === 'function' &&
+        !hasIncompatibleBulkDbOptions(db)
           ? getCachedBulkTableMeta(table)
           : null;
       const bulkPlan = bulkTableMeta !== null ? buildBulkInsertPlan(bulkTableMeta, prepared) : null;
@@ -1110,13 +1111,48 @@ function hasLoneSurrogateJsonEscape(json: string): boolean {
   return false;
 }
 
+function hasIncompatibleBulkDbOptions(db: PostgresJsDatabase): boolean {
+  // Raw `db.execute()` bypasses Drizzle's query-cache invalidation hooks.
+  if ((db as { $cache?: unknown }).$cache !== undefined) {
+    return true;
+  }
+  // Postgres.js column/row transforms (e.g. `postgres.toPascal`) rename keys on raw
+  // `db.execute()` rows, whereas Drizzle's typed `.insert()` decodes positionally.
+  const transform = (
+    db as {
+      $client?: {
+        options?: {
+          transform?: {
+            column?: { from?: unknown };
+            row?: { from?: unknown };
+          };
+        };
+      };
+    }
+  ).$client?.options?.transform;
+  if (typeof transform?.column?.from === 'function' || typeof transform?.row?.from === 'function') {
+    return true;
+  }
+  return false;
+}
+
+function isPlainDateWithDefaultSerialization(val: unknown): val is Date {
+  return (
+    val instanceof Date &&
+    Object.getPrototypeOf(val) === Date.prototype &&
+    !Object.hasOwn(val, 'toJSON') &&
+    !Object.hasOwn(val, 'toISOString') &&
+    !Number.isNaN(val.getTime())
+  );
+}
+
 function isValidBulkColumnValue(columnType: string | undefined, val: unknown): boolean {
   switch (columnType) {
     case 'PgBoolean':
       return typeof val === 'boolean';
     case 'PgTimestamp':
     case 'PgDate':
-      return val instanceof Date && !Number.isNaN(val.getTime());
+      return isPlainDateWithDefaultSerialization(val);
     case 'PgTimestampString':
     case 'PgDateString':
     case 'PgNumeric':
@@ -1140,7 +1176,12 @@ function isValidBulkColumnValue(columnType: string | undefined, val: unknown): b
       if (t === 'string') return !hasLoneSurrogate(val as string);
       if (t === 'boolean') return true;
       if (t === 'number') return Number.isFinite(val);
-      if (val instanceof Date) return !Number.isNaN(val.getTime());
+      if (val instanceof Date) return isPlainDateWithDefaultSerialization(val);
+      if (val instanceof Number || val instanceof String || val instanceof Boolean) {
+        // Boxed primitives (e.g. `new Number(NaN)` -> JSON `null`) differ between
+        // `jsonb_to_recordset` (SQL NULL) and Drizzle's standalone JSONB bind.
+        return false;
+      }
       if (t === 'object' && val !== null) {
         if (Buffer.isBuffer(val) || ArrayBuffer.isView(val) || isSqlLike(val as object)) {
           return false;

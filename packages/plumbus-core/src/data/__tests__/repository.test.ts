@@ -2169,6 +2169,56 @@ describe('createRepository', () => {
         Array.from({ length: 25 }, (_, i) => ({ title: i === 0 ? huge : `T ${i}` })) as any,
       );
       expect(fakeOversizedRow.queries).toHaveLength(1);
+
+      // 6. Date with overridden toJSON/toISOString, boxed NaN, Drizzle $cache, and postgres.js column transform fall back
+      const customToJsonDate = Object.assign(new Date('2026-01-01T00:00:00Z'), {
+        toJSON: () => null,
+      });
+      for (const badVal of [customToJsonDate, new Number(Number.NaN)]) {
+        const fakeEdge = makeFakePgDb((sqlStr) => {
+          expect(sqlStr).not.toContain('jsonb_to_recordset');
+          return Array.from({ length: 25 }, (_, i) => [`id-${i}`, `T ${i}`, null]);
+        });
+        await createRepository({
+          entity: jsonbEntity,
+          table: jsonbTable as any,
+          db: fakeEdge.db,
+          auth: makeAuth(),
+        }).createMany(
+          Array.from({ length: 25 }, (_, i) => ({ title: `T ${i}`, data: badVal })) as any,
+        );
+        expect(fakeEdge.queries).toHaveLength(1);
+      }
+
+      // Drizzle $cache present -> falls back to Drizzle so cache invalidation runs
+      const fakeCached = makeFakePgDb((sqlStr) => {
+        expect(sqlStr).not.toContain('jsonb_to_recordset');
+        return Array.from({ length: 25 }, (_, i) => [`id-${i}`, `T ${i}`, null]);
+      });
+      (fakeCached.db as any).$cache = { invalidate: vi.fn() };
+      await createRepository({
+        entity: jsonbEntity,
+        table: jsonbTable as any,
+        db: fakeCached.db,
+        auth: makeAuth(),
+      }).createMany(Array.from({ length: 25 }, (_, i) => ({ title: `T ${i}` })) as any);
+      expect(fakeCached.queries).toHaveLength(1);
+
+      // postgres.js column transform (e.g. toPascal) -> falls back to Drizzle
+      const fakeTransformed = makeFakePgDb((sqlStr) => {
+        expect(sqlStr).not.toContain('jsonb_to_recordset');
+        return Array.from({ length: 25 }, (_, i) => [`id-${i}`, `T ${i}`, null]);
+      });
+      (fakeTransformed.db as any).$client = {
+        options: { transform: { column: { from: (c: string) => c } } },
+      };
+      await createRepository({
+        entity: jsonbEntity,
+        table: jsonbTable as any,
+        db: fakeTransformed.db,
+        auth: makeAuth(),
+      }).createMany(Array.from({ length: 25 }, (_, i) => ({ title: `T ${i}` })) as any);
+      expect(fakeTransformed.queries).toHaveLength(1);
     });
   });
 });
