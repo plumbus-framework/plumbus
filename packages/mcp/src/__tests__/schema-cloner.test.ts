@@ -252,4 +252,161 @@ describe('schema cloner: Error fallback', () => {
     Object.defineProperty(odd, 'stack', { value: stack, enumerable: false });
     expect(cloneDefault(odd).stack).not.toBe(stack);
   });
+
+  it('survives throwing getters in hidden Map/Set entries and Error fallback fields', () => {
+    const throwingEntry = {
+      get secret(): string {
+        throw new Error('entry getter boom');
+      },
+    };
+    const mapWithThrowing = new Map<unknown, unknown>([
+      ['bad', throwingEntry],
+      ['ok', 1],
+    ]);
+    const setWithThrowing = new Set<unknown>([throwingEntry, 'ok']);
+    expect(cloneDefault(mapWithThrowing).get('ok')).toBe(1);
+    expect(cloneDefault(setWithThrowing).has('ok')).toBe(true);
+
+    const hostileError = new Error('initial', { cause: () => 1 });
+    Object.defineProperty(hostileError, 'message', {
+      get() {
+        throw new Error('message getter boom');
+      },
+      configurable: true,
+    });
+    expect(cloneDefault(hostileError)).toBeInstanceOf(Error);
+  });
+});
+
+describe('schema cloner: Round 6 isolation, cycles, toJSON nesting, and built-in overrides', () => {
+  it('never invokes an overridden typed-array constructor and isolates Float16Array', () => {
+    const f16Ctor = (
+      globalThis as {
+        Float16Array?: new (values: number[]) => ArrayBufferView & { [i: number]: number };
+      }
+    ).Float16Array;
+    if (f16Ctor) {
+      const view = new f16Ctor([1, 2]);
+      Object.defineProperty(view, 'constructor', {
+        value: function Hijacked() {
+          return view;
+        },
+      });
+      const def = makeDefinition(view);
+      const first = fieldDefault(cloneToolDefinition(def)) as ArrayBufferView & {
+        [i: number]: number;
+      };
+      expect(first).not.toBe(view);
+      first[0] = 9;
+      expect(view[0]).toBe(1);
+      const second = fieldDefault(cloneToolDefinition(def)) as ArrayBufferView & {
+        [i: number]: number;
+      };
+      expect(second[0]).toBe(1);
+    }
+
+    const u8 = new Uint8Array([3, 4]);
+    Object.defineProperty(u8, 'constructor', {
+      value: function Hijacked() {
+        return u8;
+      },
+    });
+    const clonedU8 = cloneDefault(u8);
+    expect(clonedU8).not.toBe(u8);
+    clonedU8[0] = 77;
+    expect(u8[0]).toBe(3);
+  });
+
+  it('clones cyclic plain objects and shared toJSON DAGs inside Map/Set in linear time', () => {
+    const cyclic: Record<string, unknown> = {};
+    cyclic.l = cyclic;
+    cyclic.r = cyclic;
+    const clonedCyclic = fieldDefault(cloneToolDefinition(makeDefinition(cyclic))) as Record<
+      string,
+      unknown
+    >;
+    expect(clonedCyclic).not.toBe(cyclic);
+    expect(clonedCyclic.l).toBe(clonedCyclic);
+    expect(clonedCyclic.r).toBe(clonedCyclic);
+
+    const nodes: Record<string, unknown>[] = Array.from({ length: 30 }, () => ({}));
+    for (const node of nodes) node.links = nodes;
+    const clonedGraph = fieldDefault(cloneToolDefinition(makeDefinition(nodes[0]))) as {
+      links: unknown[];
+    };
+    expect(clonedGraph.links).toHaveLength(30);
+    expect(clonedGraph.links[0]).toBe(clonedGraph);
+
+    let toJsonCalls = 0;
+    let leaf: unknown = {
+      toJSON() {
+        toJsonCalls += 1;
+        return { leaf: true };
+      },
+    };
+    for (let i = 0; i < 20; i++) {
+      const child = leaf;
+      leaf = {
+        toJSON() {
+          toJsonCalls += 1;
+          return { l: child, r: child };
+        },
+      };
+    }
+    const set = new Set<unknown>([leaf]);
+    cloneDefault(set);
+    expect(toJsonCalls).toBeLessThanOrEqual(25);
+  });
+
+  it('preserves key-aware nested toJSON(key) and deep (>16 level) toJSON trees', () => {
+    const selfWrapping = {
+      secret: 1,
+      toJSON(key: string): unknown {
+        return key === 'inner' ? 'inner' : { inner: this };
+      },
+    };
+    expect(cloneDefault(selfWrapping)).toEqual({ inner: 'inner' });
+
+    let deep: unknown = {
+      secret: 'raw',
+      v: 'leaf',
+      toJSON() {
+        return { v: 'leaf' };
+      },
+    };
+    for (let i = 0; i < 25; i++) {
+      const next = deep;
+      deep = {
+        secret: `raw-${i}`,
+        next,
+        toJSON() {
+          return { next };
+        },
+      };
+    }
+    const clonedDeep = cloneDefault(deep);
+    expect(JSON.stringify(clonedDeep)).not.toContain('secret');
+  });
+
+  it('honors overridden Date.toISOString/valueOf and intrinsic RegExp flags', () => {
+    class DateOnly extends Date {
+      override toISOString(): string {
+        return '1970-01-01';
+      }
+    }
+    expect(cloneDefault(new DateOnly(5))).toBe('1970-01-01');
+
+    const dateWithValueOf = new Date(5);
+    dateWithValueOf.valueOf = () => Number.NaN;
+    expect(cloneDefault(dateWithValueOf)).toBeNull();
+
+    const re = /hi/gi;
+    Object.defineProperty(re, 'global', { value: false, enumerable: true, configurable: true });
+    const clonedRe = cloneDefault(re);
+    expect(clonedRe).toBeInstanceOf(RegExp);
+    expect(RegExp.prototype.flags).toBeDefined();
+    const intrinsicGlobal = Object.getOwnPropertyDescriptor(RegExp.prototype, 'global')?.get;
+    expect(intrinsicGlobal?.call(clonedRe)).toBe(true);
+    expect((clonedRe as unknown as { global: boolean }).global).toBe(false);
+  });
 });

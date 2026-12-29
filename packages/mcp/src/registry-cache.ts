@@ -248,7 +248,21 @@ export function validateMcpRegistryForServer(
 const MAX_FAST_CLONE_DEPTH = 32;
 const MAX_TO_JSON_DEPTH = 16;
 const NO_TO_JSON_RESULT = Symbol('noToJsonResult');
+const RESTART_WITH_STATE = Symbol('restartWithState');
 const TYPED_ARRAY_PROTOTYPE = Object.getPrototypeOf(Uint8Array.prototype) as object;
+const REGEXP_FLAG_GETTERS: ReadonlyArray<readonly [string, (() => unknown) | undefined]> = [
+  ['d', Object.getOwnPropertyDescriptor(RegExp.prototype, 'hasIndices')?.get],
+  ['g', Object.getOwnPropertyDescriptor(RegExp.prototype, 'global')?.get],
+  ['i', Object.getOwnPropertyDescriptor(RegExp.prototype, 'ignoreCase')?.get],
+  ['m', Object.getOwnPropertyDescriptor(RegExp.prototype, 'multiline')?.get],
+  ['s', Object.getOwnPropertyDescriptor(RegExp.prototype, 'dotAll')?.get],
+  ['u', Object.getOwnPropertyDescriptor(RegExp.prototype, 'unicode')?.get],
+  ['v', Object.getOwnPropertyDescriptor(RegExp.prototype, 'unicodeSets')?.get],
+  ['y', Object.getOwnPropertyDescriptor(RegExp.prototype, 'sticky')?.get],
+];
+const FLOAT16_ARRAY_CTOR = (
+  globalThis as { Float16Array?: new (buffer: ArrayBuffer) => ArrayBufferView }
+).Float16Array;
 
 /**
  * Cycle and memo state for one clone. `active` holds only the objects currently being cloned
@@ -297,35 +311,57 @@ function isElementIndex(key: string, length: number): boolean {
 function hasCallableToJson(value: object): boolean {
   const toJson = (value as { toJSON?: unknown }).toJSON;
   if (typeof toJson !== 'function') return false;
-  // Plain dates keep their Date type; the clone serializes to the same ISO string.
-  return !(value instanceof Date && toJson === Date.prototype.toJSON);
+  // Plain Dates with unmodified toJSON, toISOString, and valueOf keep their Date type;
+  // the clone serializes to the same ISO string. Any override runs toJSON like JSON.stringify.
+  if (
+    value instanceof Date &&
+    toJson === Date.prototype.toJSON &&
+    (value as { toISOString?: unknown }).toISOString === Date.prototype.toISOString &&
+    value.valueOf === Date.prototype.valueOf &&
+    readInternal(() => Date.prototype.getTime.call(value)) !== undefined
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function tryInvokeToJson(
   value: object,
   depth: number,
   state: CloneState | undefined,
-  resolvingToJson: Set<object> | undefined,
+  resolvingToJson: Map<object, Set<string>> | undefined,
   key: string,
 ): unknown {
-  if (resolvingToJson !== undefined) {
-    if (resolvingToJson.has(value) || resolvingToJson.size >= MAX_TO_JSON_DEPTH) {
+  const activeKeys = resolvingToJson?.get(value);
+  if (activeKeys !== undefined) {
+    if (activeKeys.has(key) || activeKeys.size >= MAX_TO_JSON_DEPTH) {
       return NO_TO_JSON_RESULT;
     }
   }
-  const activeResolving = resolvingToJson ?? new Set<object>();
-  activeResolving.add(value);
+  const activeResolving = resolvingToJson ?? new Map<object, Set<string>>();
+  let keySet = activeResolving.get(value);
+  if (keySet === undefined) {
+    keySet = new Set<string>();
+    activeResolving.set(value, keySet);
+  }
+  keySet.add(key);
   try {
     const resolved = (value as { toJSON: (key: string) => unknown }).toJSON(key);
     if (resolved === value) return NO_TO_JSON_RESULT;
     if (typeof resolved === 'function' || typeof resolved === 'symbol') {
       return undefined;
     }
-    return cloneSchemaValue(resolved, depth + 1, state, activeResolving, true, key);
-  } catch {
+    const materialized = cloneSchemaValue(resolved, depth + 1, state, activeResolving, true, key);
+    if (state?.reuse && materialized !== undefined) {
+      state.clones.set(value, materialized);
+    }
+    return materialized;
+  } catch (err) {
+    if (err === RESTART_WITH_STATE) throw err;
     return NO_TO_JSON_RESULT;
   } finally {
-    activeResolving.delete(value);
+    keySet.delete(key);
+    if (keySet.size === 0) activeResolving.delete(value);
   }
 }
 
@@ -334,7 +370,7 @@ function copyOwnEnumerableProperties(
   target: object,
   depth: number,
   state: CloneState | undefined,
-  resolvingToJson: Set<object> | undefined,
+  resolvingToJson: Map<object, Set<string>> | undefined,
   skipIndexLength?: number,
 ): void {
   const record = source as Record<string, unknown>;
@@ -372,7 +408,7 @@ function clonePlainObjectProperties(
   value: object,
   depth: number,
   state: CloneState | undefined,
-  resolvingToJson: Set<object> | undefined,
+  resolvingToJson: Map<object, Set<string>> | undefined,
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   if (state !== undefined) state.clones.set(value, out);
@@ -384,7 +420,7 @@ function cloneArray(
   value: readonly unknown[],
   depth: number,
   state: CloneState | undefined,
-  resolvingToJson: Set<object> | undefined,
+  resolvingToJson: Map<object, Set<string>> | undefined,
 ): unknown[] {
   const len = value.length;
   const out = new Array<unknown>(len);
@@ -407,7 +443,7 @@ function cloneBufferObject(
   value: ArrayBuffer | SharedArrayBuffer,
   depth: number,
   state: CloneState,
-  resolvingToJson: Set<object> | undefined,
+  resolvingToJson: Map<object, Set<string>> | undefined,
 ): ArrayBuffer {
   let copy: ArrayBuffer;
   try {
@@ -432,18 +468,14 @@ function createViewOverCopy(value: ArrayBufferView, copy: ArrayBuffer): ArrayBuf
   if (value instanceof Uint16Array) return new Uint16Array(copy);
   if (value instanceof Int32Array) return new Int32Array(copy);
   if (value instanceof Uint32Array) return new Uint32Array(copy);
+  if (FLOAT16_ARRAY_CTOR && value instanceof FLOAT16_ARRAY_CTOR) {
+    return new FLOAT16_ARRAY_CTOR(copy);
+  }
   if (value instanceof Float32Array) return new Float32Array(copy);
   if (value instanceof Float64Array) return new Float64Array(copy);
   if (value instanceof BigInt64Array) return new BigInt64Array(copy);
   if (value instanceof BigUint64Array) return new BigUint64Array(copy);
-  const Ctor = value.constructor as (new (buffer: ArrayBuffer) => ArrayBufferView) | undefined;
-  if (typeof Ctor === 'function') {
-    try {
-      return new Ctor(copy);
-    } catch {
-      // Fall through to Uint8Array
-    }
-  }
+  // Never invoke `value.constructor`: an overridden constructor could return the source view.
   return new Uint8Array(copy);
 }
 
@@ -451,7 +483,7 @@ function cloneBufferView(
   value: ArrayBufferView,
   depth: number,
   state: CloneState,
-  resolvingToJson: Set<object> | undefined,
+  resolvingToJson: Map<object, Set<string>> | undefined,
 ): ArrayBufferView {
   // Read through the prototype: a subclass field may shadow `buffer`, `byteLength` or `length`.
   const proto = value instanceof DataView ? DataView.prototype : TYPED_ARRAY_PROTOTYPE;
@@ -488,15 +520,17 @@ function cloneError(
   value: Error,
   depth: number,
   state: CloneState,
-  resolvingToJson: Set<object> | undefined,
+  resolvingToJson: Map<object, Set<string>> | undefined,
 ): Error {
   let cloned: Error;
   try {
     cloned = structuredClone(value);
   } catch {
     // Non-enumerable like the native fields, so JSON output only has the source's own
-    // enumerable properties. Non-string values are dropped rather than shared by reference.
-    const { message, name, stack } = value as { message: unknown; name: unknown; stack?: unknown };
+    // enumerable properties. Non-string values or throwing getters are dropped safely.
+    const message = readInternal(() => (value as { message?: unknown }).message);
+    const name = readInternal(() => (value as { name?: unknown }).name);
+    const stack = readInternal(() => (value as { stack?: unknown }).stack);
     cloned = new Error(typeof message === 'string' ? message : '');
     if (typeof name === 'string') defineHidden(cloned, 'name', name);
     if (typeof stack === 'string') defineHidden(cloned, 'stack', stack);
@@ -504,61 +538,78 @@ function cloneError(
   state.clones.set(value, cloned);
   const causeDesc = Object.getOwnPropertyDescriptor(value, 'cause');
   if (causeDesc !== undefined && !causeDesc.enumerable) {
-    const rawCause = (value as { cause?: unknown }).cause;
-    const clonedCause =
-      typeof rawCause === 'function' || typeof rawCause === 'symbol'
-        ? undefined
-        : cloneSchemaValue(
-            rawCause,
-            depth + 1,
-            hiddenContentState(state),
-            resolvingToJson,
-            false,
-            'cause',
-          );
+    const rawCause = readInternal(() => (value as { cause?: unknown }).cause);
+    let clonedCause: unknown;
+    if (typeof rawCause !== 'function' && typeof rawCause !== 'symbol') {
+      try {
+        clonedCause = cloneSchemaValue(
+          rawCause,
+          depth + 1,
+          hiddenContentState(state),
+          resolvingToJson,
+          false,
+          'cause',
+        );
+      } catch (err) {
+        if (err === RESTART_WITH_STATE) throw err;
+        clonedCause = undefined;
+      }
+    }
     defineHidden(cloned, 'cause', clonedCause);
   }
   copyOwnEnumerableProperties(value, cloned, depth, state, resolvingToJson);
   return cloned;
 }
 
+function readIntrinsicRegExpFlags(value: RegExp): string {
+  let flags = '';
+  for (const [letter, getter] of REGEXP_FLAG_GETTERS) {
+    if (getter?.call(value)) flags += letter;
+  }
+  return flags;
+}
+
 function cloneRegExp(
   value: RegExp,
   depth: number,
   state: CloneState,
-  resolvingToJson: Set<object> | undefined,
+  resolvingToJson: Map<object, Set<string>> | undefined,
 ): RegExp | undefined {
   const cloned = readInternal(
     () =>
       new RegExp(
         Reflect.get(RegExp.prototype, 'source', value) as string,
-        Reflect.get(RegExp.prototype, 'flags', value) as string,
+        readIntrinsicRegExpFlags(value),
       ),
   );
   if (cloned === undefined) return undefined;
   state.clones.set(value, cloned);
   // `lastIndex` accepts any value, so an object there must be cloned and a function dropped.
-  const lastIndex: unknown = value.lastIndex;
-  if (typeof lastIndex !== 'function') {
-    cloned.lastIndex = cloneSchemaValue(
-      lastIndex,
-      depth + 1,
-      hiddenContentState(state),
-      resolvingToJson,
-      false,
-      'lastIndex',
-    ) as number;
+  const lastIndex = readInternal(() => (value as { lastIndex?: unknown }).lastIndex);
+  if (lastIndex !== undefined && typeof lastIndex !== 'function') {
+    try {
+      cloned.lastIndex = cloneSchemaValue(
+        lastIndex,
+        depth + 1,
+        hiddenContentState(state),
+        resolvingToJson,
+        false,
+        'lastIndex',
+      ) as number;
+    } catch (err) {
+      if (err === RESTART_WITH_STATE) throw err;
+    }
   }
   copyOwnEnumerableProperties(value, cloned, depth, state, resolvingToJson);
   return cloned;
 }
 
-/** Entries never reach JSON; ones holding a function are omitted, not shared by reference. */
+/** Entries never reach JSON; ones holding a function or throwing getter are omitted safely. */
 function cloneMap(
   value: Map<unknown, unknown>,
   depth: number,
   state: CloneState,
-  resolvingToJson: Set<object> | undefined,
+  resolvingToJson: Map<object, Set<string>> | undefined,
 ): Map<unknown, unknown> | undefined {
   const entries = readInternal(() => Map.prototype.entries.call(value));
   if (entries === undefined) return undefined;
@@ -567,21 +618,25 @@ function cloneMap(
   const hidden = hiddenContentState(state);
   for (const [k, v] of entries) {
     if (typeof k === 'function' || typeof v === 'function') continue;
-    cloned.set(
-      cloneSchemaValue(k, depth + 1, hidden, resolvingToJson),
-      cloneSchemaValue(v, depth + 1, hidden, resolvingToJson),
-    );
+    try {
+      cloned.set(
+        cloneSchemaValue(k, depth + 1, hidden, resolvingToJson),
+        cloneSchemaValue(v, depth + 1, hidden, resolvingToJson),
+      );
+    } catch (err) {
+      if (err === RESTART_WITH_STATE) throw err;
+    }
   }
   copyOwnEnumerableProperties(value, cloned, depth, state, resolvingToJson);
   return cloned;
 }
 
-/** See {@link cloneMap}: function items are omitted. */
+/** See {@link cloneMap}: function items and throwing entries are omitted safely. */
 function cloneSet(
   value: Set<unknown>,
   depth: number,
   state: CloneState,
-  resolvingToJson: Set<object> | undefined,
+  resolvingToJson: Map<object, Set<string>> | undefined,
 ): Set<unknown> | undefined {
   const items = readInternal(() => Set.prototype.values.call(value));
   if (items === undefined) return undefined;
@@ -590,7 +645,11 @@ function cloneSet(
   const hidden = hiddenContentState(state);
   for (const item of items) {
     if (typeof item === 'function') continue;
-    cloned.add(cloneSchemaValue(item, depth + 1, hidden, resolvingToJson));
+    try {
+      cloned.add(cloneSchemaValue(item, depth + 1, hidden, resolvingToJson));
+    } catch (err) {
+      if (err === RESTART_WITH_STATE) throw err;
+    }
   }
   copyOwnEnumerableProperties(value, cloned, depth, state, resolvingToJson);
   return cloned;
@@ -627,7 +686,7 @@ function cloneNonPlainObject(
   value: object,
   depth: number,
   state: CloneState,
-  resolvingToJson: Set<object> | undefined,
+  resolvingToJson: Map<object, Set<string>> | undefined,
 ): unknown {
   let cloned: object | undefined;
   if (value instanceof RegExp) {
@@ -674,7 +733,7 @@ function cloneSchemaValue(
   value: unknown,
   depth = 0,
   state?: CloneState,
-  resolvingToJson?: Set<object>,
+  resolvingToJson?: Map<object, Set<string>>,
   skipToJson = false,
   key = '',
 ): unknown {
@@ -685,11 +744,16 @@ function cloneSchemaValue(
     if (existing !== undefined) return existing;
   }
 
+  if (state === undefined && depth >= MAX_FAST_CLONE_DEPTH) {
+    // Restart once from the root with a single shared CloneState so cyclic plain
+    // objects/arrays never expand exponentially across untracked branches.
+    throw RESTART_WITH_STATE;
+  }
+
   const isArray = Array.isArray(value);
   const proto = isArray ? null : Object.getPrototypeOf(value);
   const isPlain = proto === null || proto === Object.prototype;
-  const activeState =
-    state ?? (!isPlain || depth >= MAX_FAST_CLONE_DEPTH ? createCloneState() : undefined);
+  const activeState = state ?? (!isPlain ? createCloneState() : undefined);
 
   // Before the cycle check: `toJSON(key)` may answer differently for this occurrence's key.
   if (!skipToJson && hasCallableToJson(value)) {
@@ -717,6 +781,15 @@ function cloneSchemaValue(
   }
 }
 
+function cloneSchemaRoot(value: unknown): unknown {
+  try {
+    return cloneSchemaValue(value);
+  } catch (err) {
+    if (err !== RESTART_WITH_STATE) throw err;
+    return cloneSchemaValue(value, 0, createCloneState());
+  }
+}
+
 /**
  * Return an isolated, JSON-safe deep clone of a {@link McpToolDefinition}.
  * Shallow-copies top-level metadata, `annotations`, and `agentTags`, and deep-clones
@@ -727,11 +800,11 @@ function cloneSchemaValue(
 export function cloneToolDefinition(def: McpToolDefinition): McpToolDefinition {
   const cloned: McpToolDefinition = {
     ...def,
-    inputSchema: cloneSchemaValue(def.inputSchema) as Record<string, unknown>,
+    inputSchema: cloneSchemaRoot(def.inputSchema) as Record<string, unknown>,
     annotations: { ...def.annotations },
   };
   if (def.outputSchema !== undefined) {
-    cloned.outputSchema = cloneSchemaValue(def.outputSchema) as Record<string, unknown>;
+    cloned.outputSchema = cloneSchemaRoot(def.outputSchema) as Record<string, unknown>;
   }
   if (def.agentTags !== undefined) {
     cloned.agentTags = [...def.agentTags];

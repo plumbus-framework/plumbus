@@ -1055,14 +1055,14 @@ describe('registry snapshot cache, security isolation & dynamic invalidation', (
     expect(inProps1.selfPlain?.default).toEqual({ label: 'self-plain' });
     expect(inProps1.cyclic?.default).toEqual({
       label: 'from-cyclic',
-      self: { label: 'cyclic-base' },
+      self: { label: 'from-cyclic', self: { label: 'cyclic-base' } },
     });
     expect(inProps1.throwing?.default).toEqual({ label: 'fallback-raw' });
     expect(outProps1.selfPlain?.default).toEqual({ label: 'self-plain' });
     expect(outProps1.selfClass?.default).toEqual({ nested: { count: 3 } });
     expect(outProps1.cyclic?.default).toEqual({
       label: 'from-cyclic',
-      self: { label: 'cyclic-base' },
+      self: { label: 'from-cyclic', self: { label: 'cyclic-base' } },
     });
     expect(outProps1.throwing?.default).toEqual({ label: 'fallback-raw' });
 
