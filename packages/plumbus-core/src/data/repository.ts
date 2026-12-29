@@ -254,8 +254,13 @@ export function createRepository<
       for (const field of encryptedFields) {
         const value = stored[field];
         if (typeof value === 'string' && value.length > 0 && !isEncryptedValue(value)) {
-          if (!plaintexts) plaintexts = Object.create(null) as Record<string, string>;
-          plaintexts[field] = value;
+          // Only snapshot well-formed strings for plaintext overlay: AES-GCM encodes UTF-8,
+          // which replaces lone surrogates with U+FFFD, so malformed strings must decrypt
+          // back from ciphertext to preserve write/read agreement.
+          if (!hasLoneSurrogate(value)) {
+            if (!plaintexts) plaintexts = Object.create(null) as Record<string, string>;
+            plaintexts[field] = value;
+          }
           stored[field] = encryptFieldValue(value, encryptionKey);
         }
       }
@@ -974,10 +979,8 @@ function asColumnList(value?: string | string[]): string[] {
 
 const BULK_INSERT_MIN_ROWS = 25;
 const BULK_INSERT_MAX_ROWS_PER_STATEMENT = 10_000;
-/** Target max UTF-8 payload size per jsonb_to_recordset statement (4 MiB). */
+/** Strict max UTF-8 payload size per jsonb_to_recordset statement (4 MiB). */
 const BULK_INSERT_MAX_BYTES_PER_STATEMENT = 4 * 1024 * 1024;
-/** Hard safety ceiling for any single row serialized to JSONB (64 MiB; PG limit is 256 MiB). */
-const BULK_INSERT_MAX_SINGLE_ROW_BYTES = 64 * 1024 * 1024;
 const PG_MAX_IDENTIFIER_BYTES = 63;
 const SAFE_SQL_TYPE_PATTERN = /^[a-z][a-z0-9\s(),]*$/i;
 
@@ -999,7 +1002,6 @@ const SUPPORTED_BULK_COLUMN_TYPES = new Set([
   'PgDate',
   'PgDateString',
   'PgJsonb',
-  'PgJson',
   'PgEnumColumn',
 ]);
 
@@ -1027,7 +1029,6 @@ interface BulkColumnInfo {
   quotedPropName: string;
   bulkSqlType: string | null;
   hasDefault: boolean;
-  isJson: boolean;
 }
 
 interface BulkTableMeta {
@@ -1134,14 +1135,23 @@ function isValidBulkColumnValue(columnType: string | undefined, val: unknown): b
       return typeof val === 'number' && Number.isFinite(val);
     case 'PgBigInt64':
       return typeof val === 'bigint';
-    case 'PgJsonb':
-    case 'PgJson': {
+    case 'PgJsonb': {
       const t = typeof val;
       if (t === 'string') return !hasLoneSurrogate(val as string);
       if (t === 'boolean') return true;
       if (t === 'number') return Number.isFinite(val);
+      if (val instanceof Date) return !Number.isNaN(val.getTime());
       if (t === 'object' && val !== null) {
-        return !Buffer.isBuffer(val) && !ArrayBuffer.isView(val) && !isSqlLike(val as object);
+        if (Buffer.isBuffer(val) || ArrayBuffer.isView(val) || isSqlLike(val as object)) {
+          return false;
+        }
+        // Custom `toJSON()` receives the enclosing column property key inside the recordset
+        // row object rather than `""` (as in Drizzle's standalone `JSON.stringify(val)`), and
+        // returning `null` would map to SQL `NULL` rather than JSONB `'null'`. Fall back.
+        if (typeof (val as { toJSON?: unknown }).toJSON === 'function') {
+          return false;
+        }
+        return true;
       }
       return false;
     }
@@ -1193,14 +1203,21 @@ function extractBulkTableMeta(table: PgTableWithColumns<any>): BulkTableMeta | n
       const [prop, col] = entries[index] as [string, any];
       if (!col || typeof col.name !== 'string') return null;
 
+      // Drizzle `casing` (e.g. `snake_case`) rewrites unnamed (`keyAsName`) columns at SQL
+      // build time; raw `col.name` would bypass that transform. Fall back to Drizzle.
+      if (col.keyAsName) return null;
+
+      // `RETURNING col AS "prop"` emits every column property as a PostgreSQL identifier;
+      // identifiers > 63 UTF-8 bytes are silently truncated by PG, losing the property name.
+      if (Buffer.byteLength(prop, 'utf8') > PG_MAX_IDENTIFIER_BYTES) return null;
+
       if (col.defaultFn || col.onUpdateFn || col.generated || col.generatedIdentity) {
         hasClientDefaultFn = true;
       }
 
       const quotedSqlName = quotePgIdent(col.name);
       const quotedPropName = quotePgIdent(prop);
-      const propFitsIdent = Buffer.byteLength(prop, 'utf8') <= PG_MAX_IDENTIFIER_BYTES;
-      const bulkSqlType = propFitsIdent ? resolveBulkSqlType(col) : null;
+      const bulkSqlType = resolveBulkSqlType(col);
       const columnType = col.columnType as string | undefined;
 
       const info: BulkColumnInfo = {
@@ -1212,7 +1229,6 @@ function extractBulkTableMeta(table: PgTableWithColumns<any>): BulkTableMeta | n
         quotedPropName,
         bulkSqlType,
         hasDefault: Boolean(col.hasDefault),
-        isJson: columnType === 'PgJsonb' || columnType === 'PgJson',
       };
 
       allColumns.push(info);
@@ -1327,7 +1343,7 @@ function buildBulkInsertPlan(
       }
 
       const rowBytes = Buffer.byteLength(rowJson, 'utf8');
-      if (rowBytes > BULK_INSERT_MAX_SINGLE_ROW_BYTES) {
+      if (rowBytes + 2 > BULK_INSERT_MAX_BYTES_PER_STATEMENT) {
         return null;
       }
 

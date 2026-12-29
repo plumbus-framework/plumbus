@@ -2028,5 +2028,147 @@ describe('createRepository', () => {
       ).rejects.toThrow(/toISOString/);
       expect(fakeTsMismatch.queries).toHaveLength(0);
     });
+
+    it('skips plaintext overlay for lone surrogates and falls back for json, keyAsName casing, >63-byte aliases, jsonb invalid Date/toJSON, and >4 MiB rows', async () => {
+      const { randomBytes } = await import('node:crypto');
+      const { json: pgJson, jsonb: pgJsonb } = await import('drizzle-orm/pg-core');
+
+      // 1. Encrypted lone surrogate skips overlay so returned value matches UTF-8 decrypted U+FFFD
+      const key = randomBytes(32);
+      const encEntity = makeEntity({
+        fields: {
+          id: field.id(),
+          title: field.string({ required: true }),
+          secret: field.string({ encrypted: true }),
+        },
+      });
+      const encTable = generateDrizzleSchema(encEntity);
+      let storedRow: Record<string, unknown> = {};
+      const encChain: any = {
+        values: vi.fn((v: Record<string, unknown>) => {
+          storedRow = { id: 'enc-1', ...v };
+          return encChain;
+        }),
+        returning: vi.fn(async () => [{ ...storedRow }]),
+      };
+      const encRepo = createRepository({
+        entity: encEntity,
+        table: encTable,
+        db: { insert: vi.fn().mockReturnValue(encChain) } as any,
+        auth: makeAuth(),
+        encryptionKey: key,
+      });
+      const createdEnc = (await encRepo.create({
+        title: 'Surrogate',
+        secret: 'a\ud800b',
+      } as any)) as Record<string, unknown>;
+      expect(createdEnc.secret).toBe('a\ufffdb');
+
+      // 2. PgJson column falls back to Drizzle at 25 rows
+      const jsonTable = pgTable('json_items', {
+        id: pgUuid('id').defaultRandom().primaryKey(),
+        payload: pgJson('payload'),
+      });
+      const jsonEntity: EntityDefinition = {
+        name: 'JsonItem',
+        fields: { id: field.id(), payload: field.json() },
+      };
+      const fakeJson = makeFakePgDb((sqlStr) => {
+        expect(sqlStr).not.toContain('jsonb_to_recordset');
+        return Array.from({ length: 25 }, (_, i) => [`id-${i}`, { b: 1, a: 2 }]);
+      });
+      await createRepository({
+        entity: jsonEntity,
+        table: jsonTable as any,
+        db: fakeJson.db,
+        auth: makeAuth(),
+      }).createMany(Array.from({ length: 25 }, () => ({ payload: { b: 1, a: 2 } })) as any);
+      expect(fakeJson.queries).toHaveLength(1);
+
+      // 3. Unnamed (`keyAsName`) column for Drizzle `casing` falls back to Drizzle at 25 rows
+      const casedTable = pgTable('cased_items', {
+        id: pgUuid().defaultRandom().primaryKey(),
+        firstName: pgText().notNull(),
+      });
+      const casedEntity: EntityDefinition = {
+        name: 'CasedItem',
+        fields: { id: field.id(), firstName: field.string({ required: true }) },
+      };
+      const fakeCased = makeFakePgDb((sqlStr) => {
+        expect(sqlStr).not.toContain('jsonb_to_recordset');
+        return Array.from({ length: 25 }, (_, i) => [`id-${i}`, `Name ${i}`]);
+      });
+      await createRepository({
+        entity: casedEntity,
+        table: casedTable as any,
+        db: fakeCased.db,
+        auth: makeAuth(),
+      }).createMany(Array.from({ length: 25 }, (_, i) => ({ firstName: `Name ${i}` })) as any);
+      expect(fakeCased.queries).toHaveLength(1);
+
+      // 4. Omitted defaulted column whose property name exceeds 63 UTF-8 bytes falls back
+      const longProp = 'a'.repeat(65);
+      const longAliasTable = pgTable('long_alias_items', {
+        id: pgUuid('id').defaultRandom().primaryKey(),
+        title: pgText('title').notNull(),
+        [longProp]: pgText('short_col').default('ok'),
+      });
+      const longAliasEntity: EntityDefinition = {
+        name: 'LongAliasItem',
+        fields: { id: field.id(), title: field.string({ required: true }) },
+      };
+      const fakeLongAlias = makeFakePgDb((sqlStr) => {
+        expect(sqlStr).not.toContain('jsonb_to_recordset');
+        return Array.from({ length: 25 }, (_, i) => [`id-${i}`, `T ${i}`, 'ok']);
+      });
+      await createRepository({
+        entity: longAliasEntity,
+        table: longAliasTable as any,
+        db: fakeLongAlias.db,
+        auth: makeAuth(),
+      }).createMany(Array.from({ length: 25 }, (_, i) => ({ title: `T ${i}` })) as any);
+      expect(fakeLongAlias.queries).toHaveLength(1);
+
+      // 5. PgJsonb invalid Date, custom toJSON(), and single row > 4 MiB all fall back
+      const jsonbTable = pgTable('jsonb_edge_items', {
+        id: pgUuid('id').defaultRandom().primaryKey(),
+        title: pgText('title').notNull(),
+        data: pgJsonb('data'),
+      });
+      const jsonbEntity: EntityDefinition = {
+        name: 'JsonbEdgeItem',
+        fields: { id: field.id(), title: field.string({ required: true }), data: field.json() },
+      };
+      for (const badData of [new Date(Number.NaN), { toJSON: () => null }]) {
+        const fakeBadJsonb = makeFakePgDb((sqlStr) => {
+          expect(sqlStr).not.toContain('jsonb_to_recordset');
+          return Array.from({ length: 25 }, (_, i) => [`id-${i}`, `T ${i}`, null]);
+        });
+        await createRepository({
+          entity: jsonbEntity,
+          table: jsonbTable as any,
+          db: fakeBadJsonb.db,
+          auth: makeAuth(),
+        }).createMany(
+          Array.from({ length: 25 }, (_, i) => ({ title: `T ${i}`, data: badData })) as any,
+        );
+        expect(fakeBadJsonb.queries).toHaveLength(1);
+      }
+
+      const fakeOversizedRow = makeFakePgDb((sqlStr) => {
+        expect(sqlStr).not.toContain('jsonb_to_recordset');
+        return Array.from({ length: 25 }, (_, i) => [`id-${i}`, `T ${i}`, null]);
+      });
+      const huge = 'x'.repeat(4 * 1024 * 1024 + 16);
+      await createRepository({
+        entity: jsonbEntity,
+        table: jsonbTable as any,
+        db: fakeOversizedRow.db,
+        auth: makeAuth(),
+      }).createMany(
+        Array.from({ length: 25 }, (_, i) => ({ title: i === 0 ? huge : `T ${i}` })) as any,
+      );
+      expect(fakeOversizedRow.queries).toHaveLength(1);
+    });
   });
 });
