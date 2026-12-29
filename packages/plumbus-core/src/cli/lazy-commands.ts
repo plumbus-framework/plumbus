@@ -8,8 +8,82 @@ import { Command } from 'commander';
 type CommandRegistrar = (program: Command) => void;
 type LazyRegistrarLoader = () => Promise<CommandRegistrar>;
 
+type InternalCommand = Command & {
+  _actionHandler?: ((args: unknown[]) => unknown) | null;
+  _optionValues?: Record<string, unknown>;
+  _optionValueSources?: Record<string, string>;
+  rawArgs?: string[];
+};
+
 function collectRepeatable(value: string, previous: string[] | undefined): string[] {
   return [...(previous ?? []), value];
+}
+
+function copyParsedState(source: Command, target: Command): void {
+  target.args = [...source.args];
+  target.processedArgs = [...source.processedArgs];
+
+  const sourceInternal = source as InternalCommand;
+  const targetInternal = target as InternalCommand;
+  if (sourceInternal.rawArgs) {
+    targetInternal.rawArgs = [...sourceInternal.rawArgs];
+  }
+
+  if (targetInternal._optionValues) {
+    for (const key of Object.keys(targetInternal._optionValues)) {
+      delete targetInternal._optionValues[key];
+    }
+  }
+  if (targetInternal._optionValueSources) {
+    for (const key of Object.keys(targetInternal._optionValueSources)) {
+      delete targetInternal._optionValueSources[key];
+    }
+  }
+
+  for (const [key, value] of Object.entries(source.opts())) {
+    const optSource = source.getOptionValueSource(key);
+    if (optSource !== undefined) {
+      target.setOptionValueWithSource(key, value, optSource);
+    } else {
+      target.setOptionValue(key, value);
+    }
+  }
+}
+
+function resolveAndHydrateRealCommand(
+  program: Command,
+  delegate: Command,
+  commandPath: readonly string[],
+  actionCmd: Command | undefined,
+): Command | undefined {
+  let lazyNode: Command | undefined = program;
+  let realNode: Command | undefined = delegate;
+  let topRealNode: Command | undefined;
+
+  for (let i = 0; i < commandPath.length; i++) {
+    const segment = commandPath[i];
+    lazyNode = lazyNode?.commands.find((c) => c.name() === segment);
+    realNode = realNode?.commands.find((c) => c.name() === segment);
+    if (!realNode) {
+      return undefined;
+    }
+    if (i === 0) {
+      topRealNode = realNode;
+    }
+    if (lazyNode) {
+      copyParsedState(lazyNode, realNode);
+    }
+  }
+
+  if (actionCmd) {
+    copyParsedState(actionCmd, realNode);
+  }
+
+  if (topRealNode) {
+    topRealNode.parent = program;
+  }
+
+  return realNode;
 }
 
 function bindLazyAction(
@@ -27,12 +101,13 @@ function bindLazyAction(
     register(delegate);
     registerSiblings?.(delegate);
 
-    const rawSubArgs = (actionCmd as (Command & { rawArgs?: string[] }) | undefined)?.rawArgs;
-    const argv =
-      program.args.length > 0
-        ? program.args
-        : [...commandPath, ...(rawSubArgs ?? actionCmd?.args ?? [])];
-    await delegate.parseAsync(argv, { from: 'user' });
+    const realCmd = resolveAndHydrateRealCommand(program, delegate, commandPath, actionCmd);
+    const actionHandler = (realCmd as InternalCommand | undefined)?._actionHandler;
+    if (!realCmd || !actionHandler) {
+      throw new Error(`Lazy command "${commandPath.join(' ')}" did not register an action handler`);
+    }
+
+    await actionHandler(realCmd.processedArgs);
   });
 }
 
@@ -907,7 +982,7 @@ export function registerLazyCommands(program: Command): void {
     );
   }
 
-  // 29. test (attaches lazy sibling `e2e` so `plumbus test --all` works seamlessly)
+  // 29. test (attaches sibling `e2e` so `plumbus test --all` works seamlessly)
   {
     const load: LazyRegistrarLoader = async () =>
       (await import('./commands/test.js')).registerTestCommand;
@@ -922,7 +997,14 @@ export function registerLazyCommands(program: Command): void {
         .helpOption(false),
       load,
       ['test'],
-      registerLazyE2E,
+      (delegate) => {
+        const existingE2E = program.commands.find((c) => c.name() === 'e2e');
+        if (existingE2E) {
+          (delegate.commands as Command[]).push(existingE2E);
+        } else {
+          registerLazyE2E(delegate);
+        }
+      },
     );
   }
 

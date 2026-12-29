@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { defineTranslation } from '../../define/defineTranslation.js';
 import {
   createTranslationResolver,
@@ -315,5 +315,73 @@ describe('createTranslationService', () => {
     expect(registry.t('unknown-loc', 'huge.k_4999', { count: 2, user: 'Ada' })).toBe(
       '[en] 2 rows for Ada',
     );
+  });
+
+  it('delegates to TranslationRegistry subclass t() overrides and spies', () => {
+    const calls: Array<{ locale: string; key: string }> = [];
+    class AuditedTranslationRegistry extends TranslationRegistry {
+      override t(locale: string, key: string, params?: Record<string, string | number>): string {
+        calls.push({ locale, key });
+        return `[audited] ${super.t(locale, key, params)}`;
+      }
+    }
+
+    const subclassRegistry = new AuditedTranslationRegistry();
+    subclassRegistry.register(commonTranslation);
+    const subService = createTranslationService(subclassRegistry, 'en');
+
+    expect(subService.t('common.greeting', { name: 'World' })).toBe('[audited] Hello World');
+    expect(calls).toEqual([{ locale: 'en', key: 'common.greeting' }]);
+
+    // vi.spyOn attached BEFORE createTranslationService
+    const registryBefore = new TranslationRegistry();
+    registryBefore.register(commonTranslation);
+    const spyBefore = vi.spyOn(registryBefore, 't');
+    const serviceBefore = createTranslationService(registryBefore, 'he');
+    expect(serviceBefore.t('common.farewell')).toBe('להתראות');
+    expect(spyBefore).toHaveBeenCalledWith('he', 'common.farewell', undefined);
+
+    // vi.spyOn attached AFTER createTranslationService
+    const registryAfter = new TranslationRegistry();
+    registryAfter.register(commonTranslation);
+    const serviceAfter = createTranslationService(registryAfter, 'en');
+    const spyAfter = vi.spyOn(registryAfter, 't');
+    expect(serviceAfter.t('common.greeting', { name: 'Ada' })).toBe('Hello Ada');
+    expect(spyAfter).toHaveBeenCalledWith('en', 'common.greeting', { name: 'Ada' });
+  });
+
+  it('never leaks Object.prototype properties for prototype placeholder names', () => {
+    const protoDef = defineTranslation({
+      name: 'proto',
+      defaultLocale: 'en',
+      locales: ['en'],
+      messages: {
+        en: {
+          one: 'val={toString}',
+          two: '{toString}-{constructor}',
+          three: '{toString}-{constructor}-{__proto__}',
+          four: '{toString}-{constructor}-{__proto__}-{valueOf}',
+          plural: '{toString, plural, one {# item} other {# items}}',
+          select: '{constructor, select, admin {Admin} other {Fallback}}',
+          mixed: '{__proto__} {count, plural, one {#} other {#}}',
+        },
+      },
+    });
+
+    const registry = new TranslationRegistry();
+    registry.register(protoDef);
+    const svc = createTranslationService(registry, 'en');
+
+    expect(svc.t('proto.one', {})).toBe('val={toString}');
+    expect(svc.t('proto.two', {})).toBe('{toString}-{constructor}');
+    expect(svc.t('proto.three', {})).toBe('{toString}-{constructor}-{__proto__}');
+    expect(svc.t('proto.four', {})).toBe('{toString}-{constructor}-{__proto__}-{valueOf}');
+    expect(svc.t('proto.plural', {})).toBe('{toString, plural, one {# item} other {# items}}');
+    expect(svc.t('proto.select', {})).toBe('{constructor, select, admin {Admin} other {Fallback}}');
+    expect(svc.t('proto.mixed', { count: 2 })).toBe('{__proto__} 2');
+
+    // Explicit own properties still interpolate normally
+    expect(svc.t('proto.one', { toString: 'ok' })).toBe('val=ok');
+    expect(svc.t('proto.select', { constructor: 'admin' })).toBe('Admin');
   });
 });

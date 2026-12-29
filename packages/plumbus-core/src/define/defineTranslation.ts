@@ -1,3 +1,4 @@
+import { deepFreeze } from '../types/deep-freeze.js';
 import type { MessageCatalog, TranslationDefinition } from '../types/translation.js';
 import { throwDefineValidationError } from './validation-error.js';
 
@@ -172,15 +173,27 @@ export function defineTranslation<const M extends Record<string, MessageCatalog>
     }
   }
 
-  // All message values have been verified as primitive strings — shallow freeze each layer
+  // Declared locale catalogs are verified above to contain only primitive strings,
+  // so single-level freeze is exact for them; deeply freeze undeclared locales and extra properties.
+  const declaredLocales = new Set(config.locales);
   const frozen: TranslationDefinition = { ...config };
   Object.freeze(frozen);
-  Object.freeze(frozen.locales);
+  deepFreeze(frozen.locales);
   Object.freeze(frozen.messages);
   for (const locale of Object.keys(frozen.messages)) {
     const catalog = frozen.messages[locale];
     if (catalog && typeof catalog === 'object') {
-      Object.freeze(catalog);
+      if (declaredLocales.has(locale)) {
+        Object.freeze(catalog);
+      } else {
+        deepFreeze(catalog);
+      }
+    }
+  }
+  const frozenRecord = frozen as unknown as Record<string, unknown>;
+  for (const key of Object.keys(frozenRecord)) {
+    if (key !== 'locales' && key !== 'messages') {
+      deepFreeze(frozenRecord[key]);
     }
   }
   return frozen;

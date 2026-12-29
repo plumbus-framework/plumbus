@@ -206,4 +206,37 @@ describe('defineTranslation', () => {
     expect(Object.isFrozen(def.messages.loc19)).toBe(true);
     expect(def.messages.loc19?.k_4999).toBe('loc19:4999');
   });
+
+  it('deeply freezes nested objects inside extra properties and undeclared locale catalogs', () => {
+    const extraNested = { deep: { flag: true }, list: [{ id: 1 }] };
+    const undeclaredCatalog = { nested: { label: 'Bonjour' } };
+
+    const rawConfig = {
+      ...validConfig(),
+      metadata: extraNested,
+      messages: {
+        ...validConfig().messages,
+        fr: undeclaredCatalog,
+      },
+    } as unknown as Parameters<typeof defineTranslation>[0];
+
+    const def = defineTranslation(rawConfig) as unknown as {
+      metadata: typeof extraNested;
+      messages: {
+        en: Record<string, string>;
+        he: Record<string, string>;
+        fr: typeof undeclaredCatalog;
+      };
+    };
+
+    expect(Object.isFrozen(def)).toBe(true);
+    expect(Object.isFrozen(def.messages.en)).toBe(true);
+    expect(Object.isFrozen(def.messages.he)).toBe(true);
+    expect(Object.isFrozen(def.metadata)).toBe(true);
+    expect(Object.isFrozen(def.metadata.deep)).toBe(true);
+    expect(Object.isFrozen(def.metadata.list)).toBe(true);
+    expect(Object.isFrozen(def.metadata.list[0])).toBe(true);
+    expect(Object.isFrozen(def.messages.fr)).toBe(true);
+    expect(Object.isFrozen(def.messages.fr.nested)).toBe(true);
+  });
 });

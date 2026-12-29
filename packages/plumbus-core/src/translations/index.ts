@@ -115,7 +115,7 @@ function compileSimpleOnly(template: string): CompiledTemplate {
     const p0 = paramNames[0] ?? '';
     const r0 = rawMatches[0] ?? '';
     return (params: TranslationParams) => {
-      const v0 = params[p0];
+      const v0 = Object.hasOwn(params, p0) ? params[p0] : undefined;
       return l0 + (v0 !== undefined ? String(v0) : r0) + l1;
     };
   }
@@ -129,8 +129,8 @@ function compileSimpleOnly(template: string): CompiledTemplate {
     const r0 = rawMatches[0] ?? '';
     const r1 = rawMatches[1] ?? '';
     return (params: TranslationParams) => {
-      const v0 = params[p0];
-      const v1 = params[p1];
+      const v0 = Object.hasOwn(params, p0) ? params[p0] : undefined;
+      const v1 = Object.hasOwn(params, p1) ? params[p1] : undefined;
       return (
         l0 + (v0 !== undefined ? String(v0) : r0) + l1 + (v1 !== undefined ? String(v1) : r1) + l2
       );
@@ -149,9 +149,9 @@ function compileSimpleOnly(template: string): CompiledTemplate {
     const r1 = rawMatches[1] ?? '';
     const r2 = rawMatches[2] ?? '';
     return (params: TranslationParams) => {
-      const v0 = params[p0];
-      const v1 = params[p1];
-      const v2 = params[p2];
+      const v0 = Object.hasOwn(params, p0) ? params[p0] : undefined;
+      const v1 = Object.hasOwn(params, p1) ? params[p1] : undefined;
+      const v2 = Object.hasOwn(params, p2) ? params[p2] : undefined;
       return (
         l0 +
         (v0 !== undefined ? String(v0) : r0) +
@@ -168,7 +168,7 @@ function compileSimpleOnly(template: string): CompiledTemplate {
     let out = literals[0] ?? '';
     for (let i = 0; i < count; i++) {
       const p = paramNames[i] ?? '';
-      const v = params[p];
+      const v = Object.hasOwn(params, p) ? params[p] : undefined;
       out += (v !== undefined ? String(v) : (rawMatches[i] ?? '')) + (literals[i + 1] ?? '');
     }
     return out;
@@ -257,10 +257,10 @@ function compileTemplate(template: string): CompiledTemplate {
       if (typeof tok === 'string') {
         out += tok;
       } else if (tok.kind === 'param') {
-        const v = params[tok.paramName];
+        const v = Object.hasOwn(params, tok.paramName) ? params[tok.paramName] : undefined;
         out += v !== undefined ? String(v) : tok.rawMatch;
       } else if (tok.kind === 'plural') {
-        const v = params[tok.paramName];
+        const v = Object.hasOwn(params, tok.paramName) ? params[tok.paramName] : undefined;
         if (v === undefined) {
           out += tok.rawMatch;
         } else {
@@ -279,7 +279,7 @@ function compileTemplate(template: string): CompiledTemplate {
           }
         }
       } else {
-        const v = params[tok.paramName];
+        const v = Object.hasOwn(params, tok.paramName) ? params[tok.paramName] : undefined;
         if (v === undefined) {
           out += tok.rawMatch;
         } else {
@@ -450,6 +450,8 @@ export class TranslationRegistry {
   }
 }
 
+const DEFAULT_REGISTRY_T = TranslationRegistry.prototype.t;
+
 /**
  * Create a translation resolver from a set of translation definitions.
  * Returns an object with a `t(locale, key, params?)` method.
@@ -472,8 +474,8 @@ export function createTranslationService(
   registry: TranslationRegistry,
   locale: string,
 ): TranslationService {
-  const state = REGISTRY_STATES.get(registry);
-  if (!state) {
+  const state = registry instanceof TranslationRegistry ? REGISTRY_STATES.get(registry) : undefined;
+  if (!state || registry.t !== DEFAULT_REGISTRY_T) {
     return {
       locale,
       t: (key, params) => registry.t(locale, key, params),
@@ -486,6 +488,9 @@ export function createTranslationService(
   return {
     locale,
     t(key, params) {
+      if (registry.t !== DEFAULT_REGISTRY_T) {
+        return registry.t(locale, key, params);
+      }
       if (cachedVersion !== state.version) {
         cachedVersion = state.version;
         localeMap = getLocaleMap(state, locale);
