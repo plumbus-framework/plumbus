@@ -2007,24 +2007,125 @@ describe('single-read explainability and prompt consistency', () => {
     }
     const nonExtInstance = new DeletingNonExtensible();
 
-    // 9. 24-level shared DAG with 1,000 mutations finishes fast without blowup
-    const dagLeaf: Record<string, unknown> = { v: 1 };
-    let dagRoot: Record<string, unknown> = dagLeaf;
+    // 9. 24-level shared getter DAG with 1,000 mutations & recomputations finishes fast
+    const dagLeaf: { v: number } = { v: 1 };
+    let dagRoot: Record<string, unknown> = {
+      leaf: dagLeaf,
+      get sum() {
+        return (this.leaf as { v: number }).v;
+      },
+    };
     for (let i = 0; i < 24; i++) {
-      dagRoot = { l: dagRoot, r: dagRoot };
+      const child = dagRoot;
+      dagRoot = {
+        l: child,
+        r: child,
+        get val() {
+          return (this.l as { val?: number; sum?: number }).val ?? (this.l as { sum: number }).sum;
+        },
+      };
     }
-    const dagView = createReadOnceView(dagRoot);
+    const dagView = createReadOnceView(dagRoot) as Record<string, unknown>;
     let cursor: Record<string, unknown> = dagView;
     for (let i = 0; i < 24; i++) {
       cursor = cursor.l as Record<string, unknown>;
     }
     const tDag = performance.now();
     for (let i = 0; i < 1000; i++) {
-      cursor.v = i;
+      (cursor.leaf as { v: number }).v = i;
+      expect(dagView.val).toBe(i);
     }
-    expect(cursor.v).toBe(999);
-    expect(dagLeaf.v).toBe(999);
-    expect(performance.now() - tDag).toBeLessThan(500);
+    expect(performance.now() - tDag).toBeLessThan(1_000);
+
+    // R13 regressions:
+    // (a) Shared-counter getters do NOT invalidate sibling getters during evaluation (no redaction bypass)
+    let sharedGetterCalls = 0;
+    const sharedCounterObj = {
+      _s: 0,
+      get a() {
+        sharedGetterCalls += 1;
+        this._s += 1;
+        return this._s > 2 ? { ssn: '123-45-6789' } : { n: this._s };
+      },
+      get b() {
+        sharedGetterCalls += 1;
+        return { k: ++this._s };
+      },
+    };
+
+    // (b) Frozen cyclic container unwraps cleanly with self-reference preserved and no DataCloneError
+    const cyclicFreezeRaw: { child: { id: number }; box: unknown; a: unknown; b: unknown } = {
+      child: { id: 1 },
+      box: null,
+      a: null,
+      b: null,
+    };
+    const cyclicFreezeView = createReadOnceView(cyclicFreezeRaw);
+    const frozenCycle: Record<string, unknown> = { c: cyclicFreezeView.child };
+    frozenCycle.self = frozenCycle;
+    cyclicFreezeView.box = Object.freeze(frozenCycle);
+    expect((cyclicFreezeRaw.box as { self: unknown }).self).toBe(cyclicFreezeRaw.box);
+    expect((cyclicFreezeRaw.box as { c: unknown }).c).toBe(cyclicFreezeRaw.child);
+    expect(() => structuredClone(cyclicFreezeRaw.box)).not.toThrow();
+
+    // (c) Frozen object containing NaN preserves identity (Object.is check)
+    const frozenNan = Object.freeze({ n: Number.NaN });
+    cyclicFreezeView.a = frozenNan;
+    cyclicFreezeView.b = frozenNan;
+    expect(cyclicFreezeRaw.a).toBe(frozenNan);
+    expect(cyclicFreezeRaw.a).toBe(cyclicFreezeRaw.b);
+
+    // (d) Array truncation clears cached accessor at removed index
+    const truncArr: unknown[] = [1, 2, 3];
+    Object.defineProperty(truncArr, 2, {
+      configurable: true,
+      enumerable: true,
+      get: () => 30,
+    });
+    const truncView = createReadOnceView({
+      arr: truncArr,
+      get third() {
+        return (this.arr as unknown[])[2];
+      },
+    });
+    expect(truncView.third).toBe(30);
+    truncView.arr.length = 1;
+    expect(truncView.third).toBeUndefined();
+
+    // (e) Class setters & methods invalidate parent getters reading instance data fields directly
+    class RawFieldCounter {
+      n = 1;
+      set val(x: number) {
+        this.n = x;
+      }
+      bump() {
+        this.n += 1;
+      }
+    }
+    const rawFieldView = createReadOnceView({
+      c: new RawFieldCounter(),
+      get total() {
+        return this.c.n * 2;
+      },
+    });
+    expect(rawFieldView.total).toBe(2);
+    rawFieldView.c.val = 3;
+    expect(rawFieldView.total).toBe(6);
+    rawFieldView.c.bump();
+    expect(rawFieldView.total).toBe(8);
+
+    // (f) Non-extensible shadow prunes deleted keys in `in` (`has`) and `Object.hasOwn` (`getOwnPropertyDescriptor`)
+    class RemovableRow {
+      tmp: number | undefined = 1;
+      remove() {
+        delete this.tmp;
+      }
+    }
+    const nonExtRow = createReadOnceView(Object.preventExtensions(new RemovableRow()));
+    expect(Object.isExtensible(nonExtRow)).toBe(false);
+    nonExtRow.remove();
+    expect('tmp' in nonExtRow).toBe(false);
+    expect(Object.hasOwn(nonExtRow, 'tmp')).toBe(false);
 
     const tracker3 = createExplainabilityTracker();
     let capturedPrompt3 = '';
@@ -2039,6 +2140,24 @@ describe('single-read explainability and prompt consistency', () => {
     const service3 = createAIService(
       singleProviderConfig({ name: 'local', complete: complete3 } as unknown as AIProviderAdapter, {
         explainability: tracker3,
+        ...(withSecurity
+          ? {
+              security: {
+                mode: 'redact' as const,
+                entities: [
+                  {
+                    name: 'User',
+                    fields: {
+                      ssn: {
+                        type: 'string' as const,
+                        options: { classification: 'highly_sensitive' as const },
+                      },
+                    },
+                  },
+                ],
+              },
+            }
+          : {}),
       }),
     );
 
@@ -2053,8 +2172,18 @@ describe('single-read explainability and prompt consistency', () => {
         keysObj,
         freezeHolder,
         nonExtInstance,
+        sharedCounterObj,
       },
     });
+    expect(sharedGetterCalls).toBe(2);
+    expect(capturedPrompt3).not.toContain('123-45-6789');
+    expect(capturedPrompt3).toContain('"a":{"n":1},"b":{"k":2}');
+    const rec3Shared = tracker3.getRecords()[0]?.input.sharedCounterObj as {
+      a: { n: number };
+      b: { k: number };
+    };
+    expect(rec3Shared.a).toEqual({ n: 1 });
+    expect(rec3Shared.b).toEqual({ k: 2 });
 
     expect(arrLenGetterReads).toBe(1);
     expect(condReads).toBe(2);
@@ -2065,7 +2194,9 @@ describe('single-read explainability and prompt consistency', () => {
     expect(capturedPrompt3).toContain('"condObj":{"v1":"A1","v2":"B1","v3":"B1"}');
     expect(capturedPrompt3).toContain('"keysObj":{"c1":1,"h1":false,"c2":2,"h2":true,"c3":1}');
     expect(capturedPrompt3).toContain('"freezeHolder":{"childFrozen":true,"boxId":"leaf"}');
-    expect(capturedPrompt3).toContain('"nonExtInstance":{"tmp":"gone","val":"ok"}');
+    expect(capturedPrompt3).toContain(
+      withSecurity ? '"nonExtInstance":{"val":"ok"}' : '"nonExtInstance":{"tmp":"gone","val":"ok"}',
+    );
 
     const rec3 = tracker3.getRecords()[0];
     expect(rec3?.input.transitive).toEqual({ before: 3, after: 5 });
