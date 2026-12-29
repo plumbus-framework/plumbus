@@ -54,19 +54,24 @@ const STREAM_TEARDOWN_TIMEOUT_MS = 500;
 const NO_ERROR = Symbol('no-error');
 
 /**
- * Deduplicates `transportProvider.resetAudioOutput()` per turn `AbortSignal` so
- * `runStreamingTurnPipeline`'s abort handler and `VoiceSessionController.bargeIn()`
- * share one immediate reset without double-resetting or letting a delayed barge-in
- * wipe a subsequent turn's outbound audio.
+ * Deduplicates `transportProvider.resetAudioOutput()` per `(transportProvider, abortSignal)`
+ * once `abortSignal.aborted` is `true`, so `runStreamingTurnPipeline`'s abort handler and
+ * `VoiceSessionController.bargeIn()` share one immediate reset without double-resetting,
+ * suppressing resets on other transports sharing the same signal, or blocking later resets
+ * after non-abort failures on a reusable session-long signal.
  */
-const audioOutputResetBySignal = new WeakMap<AbortSignal, Promise<void>>();
+const audioOutputResetByTransportAndSignal = new WeakMap<
+  TransportProvider,
+  WeakMap<AbortSignal, Promise<void>>
+>();
 
 export function resetTransportAudioOutput(
   transportProvider: TransportProvider,
   abortSignal?: AbortSignal,
 ): Promise<void> | undefined {
-  if (abortSignal) {
-    const existing = audioOutputResetBySignal.get(abortSignal);
+  const shouldDeduplicate = abortSignal?.aborted === true;
+  if (shouldDeduplicate && abortSignal) {
+    const existing = audioOutputResetByTransportAndSignal.get(transportProvider)?.get(abortSignal);
     if (existing) return existing;
   }
   const reset = transportProvider.resetAudioOutput;
@@ -77,8 +82,13 @@ export function resetTransportAudioOutput(
   } catch {
     promise = Promise.resolve();
   }
-  if (abortSignal) {
-    audioOutputResetBySignal.set(abortSignal, promise);
+  if (shouldDeduplicate && abortSignal) {
+    let bySignal = audioOutputResetByTransportAndSignal.get(transportProvider);
+    if (!bySignal) {
+      bySignal = new WeakMap<AbortSignal, Promise<void>>();
+      audioOutputResetByTransportAndSignal.set(transportProvider, bySignal);
+    }
+    bySignal.set(abortSignal, promise);
   }
   return promise;
 }

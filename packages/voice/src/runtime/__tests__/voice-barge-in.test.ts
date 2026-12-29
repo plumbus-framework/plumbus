@@ -290,4 +290,66 @@ describe('voice session barge-in', () => {
     expect(framesByTurn.get(2)).toBe(10);
     expect(resetAudioOutput).toHaveBeenCalledTimes(1);
   });
+
+  it('publishes zero bytes after reset when bargeIn triggers during onAudioChunk in reply mode', async () => {
+    let resetOccurred = false;
+    let publishedBytesTotal = 0;
+    let publishedBytesAfterReset = 0;
+    const resetAudioOutput = vi.fn(() => {
+      resetOccurred = true;
+    });
+    const publishAudio = vi.fn(async (audio: Uint8Array) => {
+      publishedBytesTotal += audio.byteLength;
+      if (resetOccurred) {
+        publishedBytesAfterReset += audio.byteLength;
+      }
+    });
+
+    const transportProvider = createMockTransportProvider({
+      resetAudioOutput,
+      publishAudio,
+    });
+
+    const ttsProvider = createMockTTSProvider({
+      async *synthesizeStream() {
+        yield Uint8Array.from([1, 2, 3, 4]);
+        yield Uint8Array.from([5, 6, 7, 8]);
+      },
+    });
+
+    const voice = defineVoice({
+      name: 'bargeDuringOnAudioChunkReplyVoice',
+      access: {},
+      transport: { provider: 'livekit', mode: 'pushToTalk' },
+      stt: { provider: 'mock-stt' },
+      tts: { provider: 'mock-tts', responseMode: 'reply' },
+      brain: {
+        async run(_ctx, args) {
+          return { text: `Reply to ${args.transcript}.` };
+        },
+      },
+    });
+
+    let controller!: VoiceSessionController;
+    controller = new VoiceSessionController({
+      voice,
+      sessionId: 'session-barge-during-on-audio-chunk-reply',
+      ctx: createTestContext(),
+      sttProvider: createMockSTTProvider(),
+      ttsProvider,
+      transportProvider,
+      onEvent: () => {},
+      onAudioChunk: async () => {
+        await controller.bargeIn();
+      },
+    });
+
+    await controller.handleControlMessage({ type: 'stt.final', text: 'interrupt me' });
+    await controller.runTurn();
+
+    expect(resetAudioOutput).toHaveBeenCalledTimes(1);
+    expect(publishAudio).not.toHaveBeenCalled();
+    expect(publishedBytesAfterReset).toBe(0);
+    expect(publishedBytesTotal).toBe(0);
+  });
 });

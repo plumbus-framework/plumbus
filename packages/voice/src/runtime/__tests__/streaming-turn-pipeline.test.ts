@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createTestContext } from '@plumbus/core/testing';
 import { defineVoice } from '../../define/defineVoice.js';
-import { runStreamingTurnPipeline } from '../streaming-turn-pipeline.js';
+import { resetTransportAudioOutput, runStreamingTurnPipeline } from '../streaming-turn-pipeline.js';
 import { createMockTTSProvider, createMockTransportProvider } from '../../testing/index.js';
 
 describe('streaming turn pipeline', () => {
@@ -1741,5 +1741,219 @@ describe('streaming turn pipeline', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('resets both concurrent transports sharing one AbortSignal while still deduplicating per transport', async () => {
+    const voice = defineVoice({
+      name: 'sharedSignalTwoTransportsVoice',
+      access: {},
+      transport: { provider: 'websocket' },
+      stt: { provider: 'mock-stt' },
+      tts: { provider: 'mock-tts' },
+      brain: {
+        async run() {
+          return { text: 'unused' };
+        },
+      },
+    });
+
+    const sharedAbort = new AbortController();
+    const resetA = vi.fn();
+    const resetB = vi.fn();
+
+    let enteredA!: () => void;
+    const publishingA = new Promise<void>((resolve) => {
+      enteredA = resolve;
+    });
+    let enteredB!: () => void;
+    const publishingB = new Promise<void>((resolve) => {
+      enteredB = resolve;
+    });
+    let releasePublish!: () => void;
+    const publishGate = new Promise<void>((resolve) => {
+      releasePublish = resolve;
+    });
+
+    const transportA = createMockTransportProvider({
+      resetAudioOutput: resetA,
+      publishAudio: async () => {
+        enteredA();
+        await publishGate;
+      },
+    });
+    const transportB = createMockTransportProvider({
+      resetAudioOutput: resetB,
+      publishAudio: async () => {
+        enteredB();
+        await publishGate;
+      },
+    });
+
+    const makeTts = () =>
+      createMockTTSProvider({
+        async *synthesizeStream() {
+          yield Uint8Array.from([1, 2, 3]);
+        },
+      });
+
+    const pipelineA = runStreamingTurnPipeline({
+      ctx: createTestContext(),
+      voice,
+      sessionId: 'session-shared-signal-a',
+      transcriptText: 'hello a',
+      ttsProvider: makeTts(),
+      transportProvider: transportA,
+      mappedTone: { tone: undefined, providerParams: {} },
+      abortSignal: sharedAbort.signal,
+      runBrain: async (onDelta) => {
+        await onDelta('First transport speaks a complete sentence.');
+        return 'First transport speaks a complete sentence.';
+      },
+    });
+
+    const pipelineB = runStreamingTurnPipeline({
+      ctx: createTestContext(),
+      voice,
+      sessionId: 'session-shared-signal-b',
+      transcriptText: 'hello b',
+      ttsProvider: makeTts(),
+      transportProvider: transportB,
+      mappedTone: { tone: undefined, providerParams: {} },
+      abortSignal: sharedAbort.signal,
+      runBrain: async (onDelta) => {
+        await onDelta('Second transport speaks a complete sentence.');
+        return 'Second transport speaks a complete sentence.';
+      },
+    });
+
+    await Promise.all([publishingA, publishingB]);
+    sharedAbort.abort();
+    releasePublish();
+    await Promise.all([pipelineA, pipelineB]);
+
+    expect([resetA.mock.calls.length, resetB.mock.calls.length]).toEqual([1, 1]);
+
+    // Subsequent reset calls with the same aborted signal remain deduplicated per transport.
+    await resetTransportAudioOutput(transportA, sharedAbort.signal);
+    await resetTransportAudioOutput(transportB, sharedAbort.signal);
+    expect([resetA.mock.calls.length, resetB.mock.calls.length]).toEqual([1, 1]);
+  });
+
+  it('does not suppress subsequent resets across sequential turn failures or a later abort on a shared session-long AbortSignal', async () => {
+    const voice = defineVoice({
+      name: 'sessionSignalFailuresVoice',
+      access: {},
+      transport: { provider: 'websocket' },
+      stt: { provider: 'mock-stt' },
+      tts: { provider: 'mock-tts' },
+      brain: {
+        async run() {
+          return { text: 'unused' };
+        },
+      },
+    });
+
+    const sessionAbort = new AbortController();
+    const resetAudioOutput = vi.fn();
+    let releaseTurn3Publish!: () => void;
+    const turn3PublishGate = new Promise<void>((resolve) => {
+      releaseTurn3Publish = resolve;
+    });
+    let turn3PublishEntered!: () => void;
+    const turn3Publishing = new Promise<void>((resolve) => {
+      turn3PublishEntered = resolve;
+    });
+    let blockNextPublish = false;
+
+    const transportProvider = createMockTransportProvider({
+      resetAudioOutput,
+      publishAudio: async () => {
+        if (blockNextPublish) {
+          turn3PublishEntered();
+          await turn3PublishGate;
+        }
+      },
+    });
+
+    // Turn 1 fails while the shared session signal is NOT aborted.
+    await expect(
+      runStreamingTurnPipeline({
+        ctx: createTestContext(),
+        voice,
+        sessionId: 'session-long-signal-turn-1',
+        transcriptText: 'fail turn 1',
+        ttsProvider: createMockTTSProvider({
+          async *synthesizeStream() {
+            yield Uint8Array.from([1]);
+            throw new Error('turn 1 tts failure');
+          },
+        }),
+        transportProvider,
+        mappedTone: { tone: undefined, providerParams: {} },
+        abortSignal: sessionAbort.signal,
+        runBrain: async (onDelta) => {
+          await onDelta('Turn one produces a sentence before synthesis fails.');
+          return 'Turn one produces a sentence before synthesis fails.';
+        },
+      }),
+    ).rejects.toThrow('turn 1 tts failure');
+
+    expect(resetAudioOutput).toHaveBeenCalledTimes(1);
+
+    // Turn 2 fails on the same transport + same un-aborted session signal -> must reset again.
+    await expect(
+      runStreamingTurnPipeline({
+        ctx: createTestContext(),
+        voice,
+        sessionId: 'session-long-signal-turn-2',
+        transcriptText: 'fail turn 2',
+        ttsProvider: createMockTTSProvider({
+          async *synthesizeStream() {
+            yield Uint8Array.from([2]);
+            throw new Error('turn 2 tts failure');
+          },
+        }),
+        transportProvider,
+        mappedTone: { tone: undefined, providerParams: {} },
+        abortSignal: sessionAbort.signal,
+        runBrain: async (onDelta) => {
+          await onDelta('Turn two produces a sentence before synthesis fails.');
+          return 'Turn two produces a sentence before synthesis fails.';
+        },
+      }),
+    ).rejects.toThrow('turn 2 tts failure');
+
+    expect(resetAudioOutput).toHaveBeenCalledTimes(2);
+
+    // Turn 3 is interrupted by aborting the same session signal -> resets a third time,
+    // and deduplicates any further calls for that now-aborted signal.
+    blockNextPublish = true;
+    const turn3Promise = runStreamingTurnPipeline({
+      ctx: createTestContext(),
+      voice,
+      sessionId: 'session-long-signal-turn-3',
+      transcriptText: 'abort turn 3',
+      ttsProvider: createMockTTSProvider({
+        async *synthesizeStream() {
+          yield Uint8Array.from([42]);
+        },
+      }),
+      transportProvider,
+      mappedTone: { tone: undefined, providerParams: {} },
+      abortSignal: sessionAbort.signal,
+      runBrain: async (onDelta) => {
+        await onDelta('Turn three starts playing before session abort.');
+        return 'Turn three starts playing before session abort.';
+      },
+    });
+
+    await turn3Publishing;
+    sessionAbort.abort();
+    releaseTurn3Publish();
+    await turn3Promise;
+
+    expect(resetAudioOutput).toHaveBeenCalledTimes(3);
+    await resetTransportAudioOutput(transportProvider, sessionAbort.signal);
+    expect(resetAudioOutput).toHaveBeenCalledTimes(3);
   });
 });
