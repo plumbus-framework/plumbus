@@ -2321,6 +2321,44 @@ describe('createRepository', () => {
       expect(prefixedRows[0]).toEqual({ id: 'pref-id-0', title: 'Pref 0' });
       expect(prefixedRows[24]).toEqual({ id: 'pref-id-24', title: 'Pref 24' });
       expect(prefixedOnMutate).toHaveBeenCalledWith({ tables: ['prefixed_items'] });
+
+      // Custom column mapFromDriverValue is invoked for `undefined` (matching Drizzle's `!== null`
+      // check when postgres.js `transform.value.from` maps NULL -> undefined) while skipping `null`
+      const customText = customType<{ data: string; driverData: string | undefined }>({
+        dataType: () => 'text',
+        fromDriver: (v) => (v === undefined ? '(missing)' : v),
+      });
+      const undefTable = pgTable('undef_decoder_items', {
+        id: pgUuid('id').defaultRandom().primaryKey(),
+        note: customText('note'),
+      });
+      const undefEntity: EntityDefinition = {
+        name: 'UndefDecoderItem',
+        fields: { id: field.id(), note: field.string() },
+      };
+      const fakeUndef = makeFakePgDb((sqlStr, params) => {
+        if (sqlStr.includes('jsonb_to_recordset')) {
+          const parsed = JSON.parse(params[0] as string) as Array<{ note?: string | null }>;
+          return parsed.map((_, i) => [`u-${i}`, i === 0 ? undefined : null]);
+        }
+        return Array.from({ length: 24 }, (_, i) => [`u-${i}`, i === 0 ? undefined : null]);
+      });
+      const undefRepo = createRepository({
+        entity: undefEntity,
+        table: undefTable as any,
+        db: fakeUndef.db,
+        auth: makeAuth(),
+      });
+      const undef24 = (await undefRepo.createMany(
+        Array.from({ length: 24 }, () => ({ note: null })) as any,
+      )) as Record<string, unknown>[];
+      const undef25 = (await undefRepo.createMany(
+        Array.from({ length: 25 }, () => ({ note: null })) as any,
+      )) as Record<string, unknown>[];
+      expect(undef24[0]?.note).toBe('(missing)');
+      expect(undef25[0]?.note).toBe('(missing)');
+      expect(undef24[1]?.note).toBeNull();
+      expect(undef25[1]?.note).toBeNull();
     });
   });
 });

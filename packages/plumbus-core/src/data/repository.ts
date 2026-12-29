@@ -1521,7 +1521,7 @@ function mapPositionalBulkReturnedRows(
       for (let j = 0; j < allColumns.length; j++) {
         const info = allColumns[j] as BulkColumnInfo;
         const raw = positional[j];
-        obj[info.prop] = raw != null && driverMapFlags[j] ? info.col.mapFromDriverValue(raw) : raw;
+        obj[info.prop] = raw !== null && driverMapFlags[j] ? info.col.mapFromDriverValue(raw) : raw;
       }
       mapped[i] = obj;
     } else {
@@ -1542,7 +1542,7 @@ function mapBulkReturnedRows(
     for (let j = 0; j < driverMapColumns.length; j++) {
       const info = driverMapColumns[j] as BulkColumnInfo;
       const raw = row[info.prop];
-      if (raw != null) {
+      if (raw !== null) {
         row[info.prop] = info.col.mapFromDriverValue(raw);
       }
     }
