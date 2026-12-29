@@ -1,16 +1,9 @@
-import { databaseTime } from './database-clock.js';
-import {
-  createFlowExecutionRecord,
-  flowAuthSchema,
-  type FlowStartOptions,
-} from './execution-record.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { deadLetterFlow } from './dead-letter.js';
+import { randomUUID } from 'node:crypto';
+import { hostname } from 'node:os';
 import { and, eq, inArray, is, isNull, lte, or, type SQL, sql } from 'drizzle-orm';
 import { PgDatabase } from 'drizzle-orm/pg-core';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
-import { randomUUID } from 'node:crypto';
-import { hostname } from 'node:os';
 import { parseDurationToMs, resolveRetryPolicy, retryDelay } from '../config/index.js';
 import {
   DataInternalError,
@@ -18,8 +11,8 @@ import {
   FlowStepAbandonedError,
   LeaseLostError,
 } from '../errors/index.js';
-import { createStructuredLogger } from '../observability/metrics.js';
 import type { EventQueue } from '../events/queue.js';
+import { createStructuredLogger } from '../observability/metrics.js';
 import type { AuditService } from '../types/audit.js';
 import type {
   AIService,
@@ -32,6 +25,13 @@ import type {
 import { BackoffStrategy } from '../types/enums.js';
 import type { FlowDefinition, FlowStep, ParallelStep } from '../types/flow.js';
 import type { AuthContext } from '../types/security.js';
+import { databaseTime } from './database-clock.js';
+import { deadLetterFlow } from './dead-letter.js';
+import {
+  createFlowExecutionRecord,
+  type FlowStartOptions,
+  flowAuthSchema,
+} from './execution-record.js';
 import type { FlowRegistry } from './registry.js';
 import { flowExecutionsTable, flowScheduleTicksTable } from './schema.js';
 import {
@@ -1486,7 +1486,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
         firstUnregisteredFlow ??= row.flowName;
         continue;
       }
-      const nextStep = getNextStepName(flow.steps, row.currentStep ?? '');
+      const nextStep = getFlowStepIndex(flow).nextStepByName.get(row.currentStep ?? '');
       const nextRetryCount = row.waitKind === 'retry' ? row.retryCount : 0;
       const isNullToken = row.leaseToken == null;
       const key = `${nextStep ?? '\0NONE'}\0${nextRetryCount}\0${isNullToken ? 'null' : 'tok'}`;
