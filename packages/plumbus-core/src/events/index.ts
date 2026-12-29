@@ -28,8 +28,8 @@ export { createIdempotencyService } from './idempotency.js';
 export type { IdempotencyService } from './idempotency.js';
 
 // ── Queue ──
-export { createInMemoryQueue, createRedisQueue } from './queue.js';
-export type { EventQueue, RedisClient, RedisQueueConfig } from './queue.js';
+export { createInMemoryQueue, createRedisQueue, getRedisQueueTarget } from './queue.js';
+export type { EventQueue, RedisClient, RedisQueueConfig, RedisQueueTarget } from './queue.js';
 
 // ── Dispatcher ──
 export { createOutboxDispatcher } from './dispatcher.js';

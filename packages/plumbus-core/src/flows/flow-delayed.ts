@@ -1,4 +1,4 @@
-import type { EventQueue, RedisClient } from '../events/queue.js';
+import { getRedisQueueTarget, type EventQueue, type RedisClient } from '../events/index.js';
 import { enqueueFlowStep, FLOW_STEP_EVENT_PREFIX } from './flow-queue.js';
 
 /** Redis sorted-set key suffix for delayed flow wake promotions. */
@@ -108,9 +108,27 @@ export function createFlowDelayedPromoter(config: FlowDelayedPromoterConfig): {
   } = config;
   const delayedKey = flowDelayedKey(flowsPrefix);
   const pendingKey = `${flowsPrefix}:pending`;
+  const redisQueueTarget = getRedisQueueTarget(flowsQueue);
+  const canUseAtomicLua =
+    typeof client.eval === 'function' &&
+    redisQueueTarget !== undefined &&
+    redisQueueTarget.client === client &&
+    redisQueueTarget.pendingKey === pendingKey;
   let timer: ReturnType<typeof setInterval> | null = null;
   let inFlight = false;
   let stopped = false;
+
+  async function restoreDelayedEntry(now: number, executionId: string): Promise<void> {
+    if (!client.zadd) return;
+    try {
+      // Use ZADD NX when supported so a failed publish never overwrites a newer
+      // wake deadline rescheduled concurrently for the same execution.
+      await client.zadd(delayedKey, now, executionId, { nx: true });
+    } catch {
+      // Fall back to 3-arg zadd for minimal/custom clients that reject extra options.
+      await client.zadd(delayedKey, now, executionId).catch(() => {});
+    }
+  }
 
   async function promoteBatchFallback(now: number): Promise<number> {
     if (!client.zrangebyscore || !client.zrem) {
@@ -125,8 +143,7 @@ export function createFlowDelayedPromoter(config: FlowDelayedPromoterConfig): {
         try {
           await enqueueFlowStep(flowsQueue, executionId);
         } catch (err) {
-          // Best-effort restore so dropped queue publish does not lose the delayed entry.
-          await client.zadd?.(delayedKey, now, executionId).catch(() => {});
+          await restoreDelayedEntry(now, executionId);
           throw err;
         }
         promoted += 1;
@@ -145,8 +162,7 @@ export function createFlowDelayedPromoter(config: FlowDelayedPromoterConfig): {
   }
 
   async function promoteOnce(): Promise<number> {
-    const useAtomic = typeof client.eval === 'function';
-    if (!useAtomic && (!client.zrangebyscore || !client.zrem)) {
+    if (!canUseAtomicLua && (!client.zrangebyscore || !client.zrem)) {
       return 0;
     }
 
@@ -154,7 +170,7 @@ export function createFlowDelayedPromoter(config: FlowDelayedPromoterConfig): {
     for (let batch = 0; batch < maxBatchesPerTick; batch++) {
       if (stopped) break;
       const now = Date.now();
-      const batchPromoted = useAtomic
+      const batchPromoted = canUseAtomicLua
         ? await promoteBatchAtomic(now)
         : await promoteBatchFallback(now);
       totalPromoted += batchPromoted;

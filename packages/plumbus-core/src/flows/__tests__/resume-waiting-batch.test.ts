@@ -69,6 +69,7 @@ function createBatchMockDb(rows: MockRow[], opts?: { onAfterSelect?: () => void 
     })),
     update: vi.fn().mockReturnValue({
       set: vi.fn().mockImplementation((values: Record<string, unknown>) => ({
+        returning: vi.fn(),
         where: vi.fn().mockImplementation((where: SQL) => {
           const { sql, params } = dialect.sqlToQuery(where);
           stats.updates++;
@@ -314,5 +315,187 @@ describe('batched resumeWaitingByEvent', () => {
     const resumed = await engine.resumeWaitingByEvent('evt.ready', {}, { tenantId: 'tenant-1' });
     expect(resumed).toEqual(['exec-0', 'exec-1', 'exec-2', 'exec-3']);
     expect(logger.error).toHaveBeenCalledTimes(1);
+  });
+
+  it('resumes and wakes all valid waiters before throwing on an unregistered-flow orphan', async () => {
+    const rows: MockRow[] = [
+      {
+        id: 'exec-orphan',
+        flowName: 'removed-flow',
+        currentStep: 'wait_removed',
+        status: FlowStatus.Waiting,
+        waitingForEvent: 'evt.ready',
+        tenantId: 'tenant-1',
+        leaseToken: null,
+        waitKind: 'event',
+        retryCount: 0,
+        correlationId: 'corr-orphan',
+        state: {},
+      },
+      {
+        id: 'exec-valid-1',
+        flowName: 'flow-a',
+        currentStep: 'wait_a',
+        status: FlowStatus.Waiting,
+        waitingForEvent: 'evt.ready',
+        tenantId: 'tenant-1',
+        leaseToken: null,
+        waitKind: 'event',
+        retryCount: 0,
+        correlationId: 'corr-1',
+        state: {},
+      },
+      {
+        id: 'exec-valid-2',
+        flowName: 'flow-a',
+        currentStep: 'wait_a',
+        status: FlowStatus.Waiting,
+        waitingForEvent: 'evt.ready',
+        tenantId: 'tenant-1',
+        leaseToken: null,
+        waitKind: 'event',
+        retryCount: 0,
+        correlationId: 'corr-2',
+        state: {},
+      },
+      {
+        id: 'exec-valid-3',
+        flowName: 'flow-b',
+        currentStep: 'wait_b',
+        status: FlowStatus.Waiting,
+        waitingForEvent: 'evt.ready',
+        tenantId: 'tenant-1',
+        leaseToken: null,
+        waitKind: 'event',
+        retryCount: 0,
+        correlationId: 'corr-3',
+        state: {},
+      },
+    ];
+    const { db } = createBatchMockDb(rows);
+    const woken: string[] = [];
+    const engine = createFlowEngine({
+      db,
+      registry: makeRegistry(),
+      onFlowStepEnqueue: async (id) => {
+        woken.push(id);
+      },
+      stepDeps: { executeCapability: vi.fn(), evaluateCondition: () => true },
+    });
+
+    await expect(
+      engine.resumeWaitingByEvent('evt.ready', { ok: true }, { tenantId: 'tenant-1' }),
+    ).rejects.toThrow('Flow "removed-flow" not registered');
+
+    // All 3 valid waiters were resumed and awakened despite the orphan row appearing first
+    expect(rows[0]?.status).toBe(FlowStatus.Waiting);
+    expect(rows[1]).toMatchObject({ status: FlowStatus.Created, currentStep: 'next_a' });
+    expect(rows[2]).toMatchObject({ status: FlowStatus.Created, currentStep: 'next_a' });
+    expect(rows[3]).toMatchObject({ status: FlowStatus.Created, currentStep: 'next_b' });
+    expect(woken.sort()).toEqual(['exec-valid-1', 'exec-valid-2', 'exec-valid-3']);
+  });
+
+  it('falls back to individual guarded updates when DB adapter lacks .returning()', async () => {
+    const rows: MockRow[] = [
+      {
+        id: 'exec-1',
+        flowName: 'flow-a',
+        currentStep: 'wait_a',
+        status: FlowStatus.Waiting,
+        waitingForEvent: 'evt.ready',
+        tenantId: 'tenant-1',
+        leaseToken: null,
+        waitKind: 'event',
+        retryCount: 0,
+        correlationId: 'c1',
+        state: {},
+      },
+      {
+        id: 'exec-2',
+        flowName: 'flow-a',
+        currentStep: 'wait_a',
+        status: FlowStatus.Waiting,
+        waitingForEvent: 'evt.ready',
+        tenantId: 'tenant-1',
+        leaseToken: null,
+        waitKind: 'event',
+        retryCount: 0,
+        correlationId: 'c2',
+        state: {},
+      },
+      {
+        id: 'exec-3',
+        flowName: 'flow-a',
+        currentStep: 'wait_a',
+        status: FlowStatus.Waiting,
+        waitingForEvent: 'evt.ready',
+        tenantId: 'tenant-1',
+        leaseToken: null,
+        waitKind: 'event',
+        retryCount: 0,
+        correlationId: 'c3',
+        state: {},
+      },
+    ];
+
+    // Non-RETURNING mock adapter: .where() resolves to { rowCount } without .returning()
+    let updateCalls = 0;
+    const nonReturningDb = {
+      select: vi.fn().mockReturnValue({
+        from: vi.fn().mockReturnValue({
+          where: vi.fn().mockImplementation(async () => {
+            const snapshot = rows.map((r) => ({ ...r }));
+            // Simulate exec-1 and exec-3 concurrently cancelled/superseded right after SELECT
+            if (rows[0]) rows[0].status = FlowStatus.Cancelled;
+            if (rows[2]) rows[2].leaseToken = 'stolen-token';
+            return snapshot;
+          }),
+        }),
+      }),
+      update: vi.fn().mockReturnValue({
+        set: vi.fn().mockImplementation((values: Record<string, unknown>) => ({
+          where: vi.fn().mockImplementation(async (where: SQL) => {
+            updateCalls++;
+            const { sql, params } = dialect.sqlToQuery(where);
+            const idMatch = sql.match(/"flow_executions"\."id" = \$(\d+)/);
+            const targetId = idMatch ? params[Number(idMatch[1]) - 1] : undefined;
+            const requireNullToken = sql.includes('"lease_token" is null');
+            let matched = 0;
+            for (const row of rows) {
+              if (targetId !== undefined && row.id !== targetId) continue;
+              if (row.status !== FlowStatus.Waiting) continue;
+              if (requireNullToken && row.leaseToken !== null) continue;
+              Object.assign(row, values);
+              matched++;
+            }
+            return { rowCount: matched };
+          }),
+        })),
+      }),
+    };
+
+    const woken: string[] = [];
+    const engine = createFlowEngine({
+      db: nonReturningDb as any,
+      registry: makeRegistry(),
+      onFlowStepEnqueue: async (id) => {
+        woken.push(id);
+      },
+      stepDeps: { executeCapability: vi.fn(), evaluateCondition: () => true },
+    });
+
+    const resumed = await engine.resumeWaitingByEvent(
+      'evt.ready',
+      { done: true },
+      { tenantId: 'tenant-1' },
+    );
+
+    // Only the 1 still-valid row (exec-2) is returned and awakened; individual updates ran
+    expect(updateCalls).toBe(3);
+    expect(resumed).toEqual(['exec-2']);
+    expect(woken).toEqual(['exec-2']);
+    expect(rows[0]?.status).toBe(FlowStatus.Cancelled);
+    expect(rows[1]?.status).toBe(FlowStatus.Created);
+    expect(rows[2]?.status).toBe(FlowStatus.Waiting);
   });
 });

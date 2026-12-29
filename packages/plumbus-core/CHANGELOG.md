@@ -1,5 +1,14 @@
 # @plumbus/core changelog
 
+## Unreleased
+
+### Changed
+
+- **Faster cron evaluation with full `cron-parser` parity.** Standard 5-field cron expressions are validated and compiled once via `cron-parser` into a bounded mask cache with cached timezone offset buckets, delegating DST transition windows and non-standard syntax (`L`, `#`, 6-field seconds) back to `cron-parser`.
+- **Multi-batch flow scheduler draining and bulk sync.** `syncSchedules()` and `reconcileSchedules()` batch schedule inserts (up to 1,000 rows per `INSERT`), and `poll()` drains consecutive 50-schedule batches (up to 200 per poll) using a consistent poll-wide cutoff while enforcing per-schedule `maxCatchUp` limits across batches and chunking post-commit `engine.wake()` fan-out at 64.
+- **Batched `resumeWaitingByEvent()`.** Groups homogeneous waiting executions and updates up to 500 rows per `UPDATE ... RETURNING` (falling back to individual guarded updates on adapters without `.returning()`), waking resumed executions in chunks of 64 and isolating unregistered-flow orphans so valid waiters still resume before reporting the missing flow.
+- **Atomic Redis delayed flow wake promotion.** `createFlowDelayedPromoter()` drains up to 5,000 due wakes per tick across 100 batches of 50, using a single atomic Lua script when verified against a matching `createRedisQueue` target and falling back to `flowsQueue.publish()` with conditional `ZADD NX` restoration otherwise.
+
 ## 0.8.12 — 2026-12-28
 
 Safer retries, hard AI spending limits, lossless schedules and exact decimals. Every new behaviour is opt-in, no migration is required, and stored schedule fingerprints do not change.

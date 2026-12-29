@@ -172,6 +172,130 @@ describe('cron evaluator parity with cron-parser', () => {
     }
   });
 
+  it('matches cron-parser on DOM/DOW wildcard edge cases (non-full ranges & duplicate DOW lists)', () => {
+    const cases: [string, string, string][] = [
+      ['0 0 2-31 * *', '2026-03-31T23:59:00.000Z', '2026-04-02T00:00:00.000Z'],
+      ['0 0 3-31 * *', '2026-01-31T23:59:00.000Z', '2026-02-03T00:00:00.000Z'],
+      ['0 0 15 * 0-6,7', '2026-01-04T01:23:00.000Z', '2026-01-15T00:00:00.000Z'],
+      ['0 0 2-31 * 1', '2026-03-31T23:59:00.000Z', '2026-04-06T00:00:00.000Z'],
+      ['0 0 3-31 * 1', '2026-01-31T23:59:00.000Z', '2026-02-02T00:00:00.000Z'],
+      ['0 0 15 * 0-7', '2026-01-04T01:23:00.000Z', '2026-01-15T00:00:00.000Z'],
+      ['0 0 15 * 0-6', '2026-01-04T01:23:00.000Z', '2026-01-05T00:00:00.000Z'],
+      ['0 0 15 * */1', '2026-01-04T01:23:00.000Z', '2026-01-15T00:00:00.000Z'],
+      ['0 0 15 * ?', '2026-01-04T01:23:00.000Z', '2026-01-15T00:00:00.000Z'],
+    ];
+    for (const [expr, fromIso, expectedIso] of cases) {
+      const from = new Date(fromIso);
+      const actual = computeNextRun(expr, from, 'UTC');
+      const reference = expectedNext(expr, from, 'UTC');
+      expect(actual.toISOString(), `${expr} from ${fromIso}`).toBe(expectedIso);
+      expect(actual.getTime(), `${expr} parity with cron-parser`).toBe(reference.getTime());
+    }
+  });
+
+  it('rejects expressions cron-parser rejects (like @HOURLY) consistently across non-DST and DST dates', () => {
+    const dates = [
+      new Date('2026-01-15T12:00:00.000Z'), // non-DST
+      new Date('2026-03-08T06:45:00.000Z'), // US spring-forward DST
+      new Date('2026-11-01T05:30:00.000Z'), // US fall-back DST
+    ];
+    for (const bad of ['@HOURLY', '@DAILY', ' @hourly ', '0 0 31 4,6 *']) {
+      for (const tz of ['UTC', 'America/New_York']) {
+        for (const from of dates) {
+          expect(() => expectedNext(bad, from, tz)).toThrow();
+          expect(() => computeNextRun(bad, from, tz)).toThrow();
+        }
+      }
+    }
+  });
+
+  it('matches cron-parser across randomized differential cron expressions and timezones', () => {
+    // Deterministic xorshift32 PRNG for reproducible differential fuzzing
+    let seed = 0x5eed1234;
+    const rand = () => {
+      seed ^= seed << 13;
+      seed ^= seed >>> 17;
+      seed ^= seed << 5;
+      return (seed >>> 0) / 0x100000000;
+    };
+    const pick = <T>(arr: readonly T[]): T => arr[Math.floor(rand() * arr.length)] as T;
+
+    const minutePool = ['*', '0', '15', '*/5', '*/15', '5-35/10', '0,30', '7,23,59'];
+    const hourPool = ['*', '0', '1', '2', '3', '*/4', '9-17', '0,12,23'];
+    const domPool = [
+      '*',
+      '?',
+      '1',
+      '15',
+      '28',
+      '29',
+      '30',
+      '31',
+      '1-31',
+      '2-31',
+      '3-31',
+      '1-30',
+      '1,15',
+      '*/5',
+    ];
+    const monthPool = ['*', '1', '2', '4', '12', '1-6', 'JAN,JUN,DEC', '*/3', '2,4,6'];
+    const dowPool = [
+      '*',
+      '?',
+      '*/1',
+      '0',
+      '1',
+      '7',
+      '0-6',
+      '0-7',
+      '0-6,7',
+      '0-6,0',
+      'MON-FRI',
+      '5-7',
+      '5-7/2',
+      '1,3,5',
+      '1,1,1,1,1,1,1,1',
+    ];
+    const tzPool = ['UTC', 'America/New_York', 'Europe/Berlin', 'Asia/Tokyo', 'Asia/Kolkata'];
+    const datePool = [
+      new Date('2026-01-04T01:23:00.000Z'),
+      new Date('2026-01-31T23:59:00.000Z'),
+      new Date('2026-02-28T23:59:00.000Z'),
+      new Date('2026-03-08T06:30:00.000Z'),
+      new Date('2026-03-29T00:30:00.000Z'),
+      new Date('2026-03-31T23:59:00.000Z'),
+      new Date('2026-10-25T00:30:00.000Z'),
+      new Date('2026-11-01T05:15:00.000Z'),
+      new Date('2028-02-28T23:59:00.000Z'),
+    ];
+
+    for (let i = 0; i < 250; i++) {
+      const expr = `${pick(minutePool)} ${pick(hourPool)} ${pick(domPool)} ${pick(monthPool)} ${pick(dowPool)}`;
+      const tz = pick(tzPool);
+      const from = pick(datePool);
+
+      let expectedMs: number | undefined;
+      let expectedErr = false;
+      try {
+        expectedMs = expectedNext(expr, from, tz).getTime();
+      } catch {
+        expectedErr = true;
+      }
+
+      if (expectedErr) {
+        expect(
+          () => computeNextRun(expr, from, tz),
+          `expected throw for ${expr} (${tz})`,
+        ).toThrow();
+      } else {
+        expect(
+          computeNextRun(expr, from, tz).getTime(),
+          `mismatch for "${expr}" in ${tz} from ${from.toISOString()}`,
+        ).toBe(expectedMs);
+      }
+    }
+  });
+
   it('caches validated (cron, timezone) pairs cleanly in validateSchedule', () => {
     expect(() =>
       validateSchedule({ cron: '*/15 * * * *', timezone: 'America/New_York' }, 'flow-1'),

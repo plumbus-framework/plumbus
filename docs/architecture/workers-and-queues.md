@@ -172,7 +172,7 @@ All three queues share the same `EventQueue` abstraction (`createInMemoryQueue` 
 
 The flow step queue consumer calls `claimExecution(executionId)` before `runNext` to prevent double execution alongside the DB poll loop.
 
-**Delayed flow steps:** when a flow enters a delay wait with a durable Redis backend, the engine schedules wake in sorted set `{prefix}:flows:delayed` (score = `wakeAt` epoch ms). A promoter polls due entries and enqueues to the flows queue; a failed poll (Redis unreachable) logs `Delayed flow wake promotion failed; retrying next tick` with the error message and tries again on the next tick. In-memory deployments rely on the DB poll loop (`wake_at <= now`) as fallback.
+**Delayed flow steps:** when a flow enters a delay wait with a durable Redis backend, the engine schedules wake in sorted set `{prefix}:flows:delayed` (score = `wakeAt` epoch ms). A promoter polls due entries and drains up to 5,000 wakes per tick across 100 consecutive batches of 50. When paired with the matching Redis `flows` queue (`createRedisQueue` on the same client and prefix), each batch promotes atomically in a single Redis Lua round-trip (`ZRANGEBYSCORE` + `ZREM` + `LPUSH`); custom or non-matching queues fall back to per-item `flowsQueue.publish()` with conditional `ZADD NX` restoration on publish failure so concurrent reschedules are never overwritten. A failed poll (Redis unreachable) logs `Delayed flow wake promotion failed; retrying next tick` with the error message and tries again on the next tick. In-memory deployments rely on the DB poll loop (`wake_at <= now`) as fallback.
 
 ## Capability Auto-Registration
 

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createInMemoryQueue } from '../../events/queue.js';
-import type { RedisClient } from '../../events/queue.js';
+import { createInMemoryQueue, createRedisQueue } from '../../events/index.js';
+import type { RedisClient } from '../../events/index.js';
 import {
   createFlowDelayedPromoter,
   FLOW_DELAYED_PROMOTE_SCRIPT,
@@ -14,12 +14,16 @@ function mockRedisClient(): RedisClient & {
   const store = new Map<string, Map<string, number>>();
   return {
     store,
-    async zadd(key, score, member) {
+    lpush: vi.fn(async () => 0),
+    lrem: vi.fn(async () => 0),
+    lrange: vi.fn(async () => []),
+    async zadd(key, score, member, options) {
       let bucket = store.get(key);
       if (!bucket) {
         bucket = new Map();
         store.set(key, bucket);
       }
+      if (options?.nx && bucket.has(member)) return 0;
       bucket.set(member, score);
       return 1;
     },
@@ -207,10 +211,11 @@ describe('flow-delayed', () => {
       quit: vi.fn(async () => 'OK'),
     };
 
+    const flowsQueue = createRedisQueue(client, { prefix: 'plumbus:test:flows' });
     const promoter = createFlowDelayedPromoter({
       client,
       flowsPrefix: 'plumbus:test:flows',
-      flowsQueue: createInMemoryQueue(),
+      flowsQueue,
       batchSize: 50,
     });
 
@@ -251,10 +256,11 @@ describe('flow-delayed', () => {
       quit: vi.fn(async () => 'OK'),
     };
 
+    const flowsQueue = createRedisQueue(client, { prefix: 'plumbus:test:flows' });
     const promoter = createFlowDelayedPromoter({
       client,
       flowsPrefix: 'plumbus:test:flows',
-      flowsQueue: createInMemoryQueue(),
+      flowsQueue,
       batchSize: 50,
     });
 
@@ -265,6 +271,83 @@ describe('flow-delayed', () => {
     expect(await promoter.promoteOnce()).toBe(30);
     expect(zset.size).toBe(0);
     expect(new Set(pending).size).toBe(80);
+  });
+
+  it('never bypasses a custom flowsQueue even when client.eval exists', async () => {
+    const client = mockRedisClient();
+    const evalSpy = vi.fn(async () => 0);
+    client.eval = evalSpy;
+    const prefix = 'plumbus:test:flows';
+    const past = Date.now() - 1_000;
+    await client.zadd?.(flowDelayedKey(prefix), past, 'exec-custom-1');
+
+    const published: string[] = [];
+    const customQueue = {
+      async publish(env: { payload: unknown }) {
+        published.push((env.payload as { executionId: string }).executionId);
+      },
+      subscribe: () => () => {},
+      close: async () => {},
+    };
+
+    const promoter = createFlowDelayedPromoter({
+      client,
+      flowsPrefix: prefix,
+      flowsQueue: customQueue,
+    });
+
+    expect(await promoter.promoteOnce()).toBe(1);
+    expect(evalSpy).not.toHaveBeenCalled();
+    expect(published).toEqual(['exec-custom-1']);
+    expect(client.store.get(flowDelayedKey(prefix))?.size).toBe(0);
+
+    // Also verify a Redis queue with a mismatched prefix does not use the atomic Lua fast path
+    await client.zadd?.(flowDelayedKey(prefix), past, 'exec-mismatch-1');
+    const mismatchedQueue = createRedisQueue(client, { prefix: 'other:prefix:flows' });
+    const mismatchedPublish = vi.spyOn(mismatchedQueue, 'publish');
+    const mismatchedPromoter = createFlowDelayedPromoter({
+      client,
+      flowsPrefix: prefix,
+      flowsQueue: mismatchedQueue,
+    });
+
+    expect(await mismatchedPromoter.promoteOnce()).toBe(1);
+    expect(evalSpy).not.toHaveBeenCalled();
+    expect(mismatchedPublish).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves a concurrently rescheduled newer wake deadline via ZADD NX when fallback publish fails', async () => {
+    const client = mockRedisClient();
+    const prefix = 'plumbus:test:flows';
+    const delayedKey = flowDelayedKey(prefix);
+    const past = Date.now() - 1_000;
+    const newerDeadline = Date.now() + 300_000;
+    await client.zadd?.(delayedKey, past, 'exec-rescheduled');
+
+    const failingQueue = {
+      async publish() {
+        // Another worker concurrently reschedules exec-rescheduled with a newer deadline
+        await scheduleDelayedFlowWake({
+          client,
+          flowsPrefix: prefix,
+          executionId: 'exec-rescheduled',
+          wakeAt: new Date(newerDeadline),
+        });
+        throw new Error('EPIPE');
+      },
+      subscribe: () => () => {},
+      close: async () => {},
+    };
+
+    const promoter = createFlowDelayedPromoter({
+      client,
+      flowsPrefix: prefix,
+      flowsQueue: failingQueue,
+    });
+
+    await expect(promoter.promoteOnce()).rejects.toThrow('EPIPE');
+    // ZADD NX preserved the newer deadline instead of overwriting it with `now`
+    expect(client.store.get(delayedKey)?.get('exec-rescheduled')).toBe(newerDeadline);
   });
 
   it('restores item to ZSET in no-eval fallback when queue publish fails', async () => {

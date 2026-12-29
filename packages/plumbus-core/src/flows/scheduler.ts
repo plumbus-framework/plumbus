@@ -19,6 +19,8 @@ export const DEFAULT_SCHEDULE_CATCH_UP_MAX = 3;
 const SCHEDULES_PER_POLL = 50;
 /** Maximum consecutive 50-schedule batches drained in one poll cycle before yielding. */
 const MAX_POLL_BATCHES = 200;
+/** Maximum concurrent engine.wake() calls dispatched per fan-out chunk. */
+const WAKE_CONCURRENCY = 64;
 /** Maximum schedule rows inserted per bulk INSERT statement. */
 const SCHEDULE_INSERT_BATCH_SIZE = 1_000;
 /** Most missed ticks recorded as superseded when a deployment changes a backlogged schedule. */
@@ -421,17 +423,28 @@ export function createFlowScheduler(config: SchedulerConfig) {
   }
   async function runPoll(): Promise<number> {
     let totalWakes = 0;
+    let pollNow: Date | undefined;
+    // Schedules that remain due in this poll (either skipped without advancing or
+    // preserveBacklog schedules with remaining overdue ticks) are excluded from later
+    // batches of the same poll so each schedule starts at most `maxCatchUp` runs per poll.
+    const deferredScheduleIds = new Set<string>();
     for (let batch = 0; batch < MAX_POLL_BATCHES; batch++) {
       if (stopping) break;
       let batchAdvanced = 0;
+      let batchDeferred: string[] = [];
       const wakes = await db.transaction(async (tx) => {
-        const now = await databaseTime(tx);
+        if (!pollNow) {
+          pollNow = await databaseTime(tx);
+        }
+        const now = pollNow;
         const created: string[] = [];
         const seen: string[] = [];
+        const stillDue: string[] = [];
         let advanced = 0;
-        /** Up to 50 due schedules not looked at yet. */
-        const nextDue = () =>
-          tx
+        /** Up to 50 due schedules not looked at yet in this poll. */
+        const nextDue = () => {
+          const excluded = deferredScheduleIds.size > 0 ? [...deferredScheduleIds, ...seen] : seen;
+          return tx
             .select()
             .from(flowSchedulesTable)
             .where(
@@ -439,12 +452,13 @@ export function createFlowScheduler(config: SchedulerConfig) {
                 eq(flowSchedulesTable.enabled, true),
                 eq(flowSchedulesTable.removed, false),
                 lte(flowSchedulesTable.nextRunAt, now),
-                seen.length > 0 ? notInArray(flowSchedulesTable.id, seen) : undefined,
+                excluded.length > 0 ? notInArray(flowSchedulesTable.id, excluded) : undefined,
               ),
             )
             .orderBy(asc(flowSchedulesTable.nextRunAt))
             .limit(SCHEDULES_PER_POLL)
             .for('update', { skipLocked: true });
+        };
         // Schedules that stay due without starting anything (waiting for their last run to end,
         // not in this build) must not use up the poll, or the ones behind them never run.
         let due = await nextDue();
@@ -453,17 +467,22 @@ export function createFlowScheduler(config: SchedulerConfig) {
           const flow = registry.get(row.flowName);
           if (!flow?.schedule) {
             warn(row.flowName, 'missing_local_definition');
+            stillDue.push(row.id);
             continue;
           }
           if (definitionHash(flow) !== row.definitionHash) {
             warn(row.flowName, 'definition_drift');
+            stillDue.push(row.id);
             continue;
           }
           if (!row.nextRunAt) continue;
           const { schedule } = flow;
           // Runs that may not overlap and may not be dropped start one at a time.
           const oneAtATime = schedule.preserveBacklog === true && row.overlap === 'skip';
-          if (oneAtATime && (await hasRunning(tx, row))) continue;
+          if (oneAtATime && (await hasRunning(tx, row))) {
+            stillDue.push(row.id);
+            continue;
+          }
           const plan = planMissedSchedule({
             cron: row.cron,
             nextRunAt: row.nextRunAt,
@@ -513,6 +532,9 @@ export function createFlowScheduler(config: SchedulerConfig) {
               nextRunAt: plan.nextRunAt,
             })
             .where(eq(flowSchedulesTable.id, row.id));
+          if (plan.nextRunAt !== null && plan.nextRunAt.getTime() <= now.getTime()) {
+            stillDue.push(row.id);
+          }
           advanced += 1;
         }
         async function refill() {
@@ -521,20 +543,28 @@ export function createFlowScheduler(config: SchedulerConfig) {
           return due.shift();
         }
         batchAdvanced = advanced;
+        batchDeferred = stillDue;
         return created;
       });
+      // Record deferred schedules only after their transaction has committed.
+      for (const id of batchDeferred) {
+        deferredScheduleIds.add(id);
+      }
       if (wakes.length > 0) {
-        await Promise.all(
-          wakes.map(async (id) => {
-            try {
-              await engine.wake(id);
-            } catch {
-              logger.error('Scheduled execution persisted; wake awaits database reconciliation', {
-                executionId: id,
-              });
-            }
-          }),
-        );
+        for (let i = 0; i < wakes.length; i += WAKE_CONCURRENCY) {
+          const wakeBatch = wakes.slice(i, i + WAKE_CONCURRENCY);
+          await Promise.all(
+            wakeBatch.map(async (id) => {
+              try {
+                await engine.wake(id);
+              } catch {
+                logger.error('Scheduled execution persisted; wake awaits database reconciliation', {
+                  executionId: id,
+                });
+              }
+            }),
+          );
+        }
         totalWakes += wakes.length;
       }
       if (batchAdvanced < SCHEDULES_PER_POLL) break;

@@ -20,7 +20,11 @@ declare module 'redis' {
     lRem(key: string, count: number, value: string): Promise<number>;
     lRange(key: string, start: number, stop: number): Promise<string[]>;
     lLen(key: string): Promise<number>;
-    zAdd(key: string, members: { score: number; value: string }[]): Promise<number>;
+    zAdd(
+      key: string,
+      members: { score: number; value: string }[],
+      options?: { NX?: true },
+    ): Promise<number>;
     zRangeByScore(
       key: string,
       min: number | string,
