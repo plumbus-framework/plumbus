@@ -339,6 +339,7 @@ interface SingleReadHashViewResult<T> {
   hasUncapturedAlternateState: () => boolean;
   shouldDeferAlternateHash: () => boolean;
   shouldDisallowAlternateHash: () => boolean;
+  markPrimaryHashComplete: () => void;
 }
 
 const ARRAY_INDEX_KEY_RE = /^(?:0|[1-9]\d*)$/;
@@ -395,6 +396,7 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
   let uncapturedAlternateState = false;
   let deferAlternateHash = false;
   let disallowAlternateHash = false;
+  let primaryPassComplete = false;
   let binaryBytes = 0;
 
   const cloneViewBuffer = (buf: ArrayBufferLike): ArrayBuffer => {
@@ -740,6 +742,7 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
     // JavaScript Proxy invariants when returning wrapped child views.
     const shadow: object = isArray ? [] : Object.create(capturedProto);
     const cachedProps = new Map<PropertyKey, unknown>();
+    const cachedRawDataProps = new Map<PropertyKey, unknown>();
     const HOLE_SENTINEL = Symbol('idempotency.arrayHole');
     const cachedRawArrayElements =
       isArray && !isCleanStandardArray ? new Map<string, unknown>() : undefined;
@@ -780,12 +783,32 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
         return capturedProto;
       },
       ownKeys() {
-        let keys = ownKeysCache.get(obj);
-        if (!keys) {
-          keys = Reflect.ownKeys(obj);
+        const cached = ownKeysCache.get(obj);
+        if (!cached) {
+          const keys = Reflect.ownKeys(obj);
           ownKeysCache.set(obj, keys);
+          return keys;
         }
-        return keys;
+        if (!primaryPassComplete) {
+          const liveKeys = Reflect.ownKeys(obj);
+          let same = liveKeys.length === cached.length;
+          if (same) {
+            for (let i = 0; i < liveKeys.length; i++) {
+              if (liveKeys[i] !== cached[i]) {
+                same = false;
+                break;
+              }
+            }
+          }
+          if (!same) {
+            disallowAlternateHash = true;
+            ownKeysCache.set(obj, liveKeys);
+            cachedDescs.clear();
+            cachedHas.clear();
+            return liveKeys;
+          }
+        }
+        return cached;
       },
       has(_target, prop) {
         if (cachedHas.has(prop)) return cachedHas.get(prop) as boolean;
@@ -840,6 +863,26 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
       },
       get(_target, prop) {
         if (cachedProps.has(prop)) {
+          if (!primaryPassComplete && cachedRawDataProps.has(prop)) {
+            const liveDesc = Reflect.getOwnPropertyDescriptor(obj, prop);
+            if (
+              liveDesc !== undefined &&
+              liveDesc.get === undefined &&
+              liveDesc.set === undefined &&
+              !Object.is(liveDesc.value, cachedRawDataProps.get(prop))
+            ) {
+              // An earlier getter in the SAME primary traversal mutated this plain data
+              // property on a reused mutable object (e.g. a reused scratch element yielded
+              // by successive array getters). Refresh the primary view to match direct
+              // hashing and forbid cross-version fallback.
+              disallowAlternateHash = true;
+              const refreshed = wrap(liveDesc.value);
+              cachedRawDataProps.set(prop, liveDesc.value);
+              cachedProps.set(prop, refreshed);
+              cachedDescs.delete(prop);
+              return refreshed;
+            }
+          }
           const cached = cachedProps.get(prop);
           // Account for binary bytes when a repeated nested container (e.g. `[u8]` or `[Map]`
           // repeated 64 times) serves a cached binary or binary-bearing container. For class
@@ -1065,6 +1108,10 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
           prop === 'constructor' && !Object.hasOwn(obj, 'constructor')
             ? raw
             : wrap(raw, !deferMetaBytes);
+        const ownDesc = Object.getOwnPropertyDescriptor(obj, prop);
+        if (ownDesc !== undefined && ownDesc.get === undefined && ownDesc.set === undefined) {
+          cachedRawDataProps.set(prop, raw);
+        }
         cachedProps.set(prop, wrapped);
         return wrapped;
       },
@@ -1084,6 +1131,9 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
     hasUncapturedAlternateState: () => uncapturedAlternateState,
     shouldDeferAlternateHash: () => deferAlternateHash,
     shouldDisallowAlternateHash: () => disallowAlternateHash,
+    markPrimaryHashComplete: () => {
+      primaryPassComplete = true;
+    },
   };
 }
 
@@ -1466,6 +1516,7 @@ export async function runIdempotent<T>(
   let payloadHash: string;
   let executionHash: string;
   try {
+    let markPrimaryComplete: (() => void) | undefined;
     if (hashSnapshot.ok) {
       hashView = hashData;
     } else {
@@ -1474,8 +1525,10 @@ export async function runIdempotent<T>(
       viewHasUncapturedAlternateState = created.hasUncapturedAlternateState;
       viewDefersAlternateHash = created.shouldDeferAlternateHash;
       viewDisallowsAlternateHash = created.shouldDisallowAlternateHash;
+      markPrimaryComplete = created.markPrimaryHashComplete;
     }
     payloadHash = computePayloadHash(hashView);
+    markPrimaryComplete?.();
     executionHash =
       !isolated.ok && distinctHashInput
         ? computePayloadHash(createSingleReadHashView(parsed.data).view)

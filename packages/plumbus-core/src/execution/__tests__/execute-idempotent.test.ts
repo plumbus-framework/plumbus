@@ -3901,5 +3901,68 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
         process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION = prevVersion;
       }
     }
+
+    // 5. Custom-map array getters reusing one mutable object `{ value: 1 }` then `{ value: 2 }`
+    //    must encode `[{ value: 1 }, { value: 2 }]` (never `[{ value: 1 }, { value: 1 }]`)
+    //    in both v2 and v1 primary modes (Astra R22).
+    const makeReusedMutableArr = () => {
+      const box = { value: 0 };
+      const reused: unknown[] = new Array(2);
+      Object.defineProperty(reused, '0', {
+        enumerable: true,
+        configurable: true,
+        get() {
+          box.value = 1;
+          return box;
+        },
+      });
+      Object.defineProperty(reused, '1', {
+        enumerable: true,
+        configurable: true,
+        get() {
+          box.value = 2;
+          return box;
+        },
+      });
+      Object.defineProperty(reused, 'map', {
+        value(fn: (v: unknown, i: number, a: unknown[]) => unknown) {
+          return Array.prototype.map.call(this, fn);
+        },
+        configurable: true,
+      });
+      return reused;
+    };
+
+    for (const mode of ['v2', 'v1'] as const) {
+      const saved = process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION;
+      if (mode === 'v1') process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION = 'v1';
+      else delete process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION;
+      try {
+        const hashForMode = mode === 'v1' ? legacyIdempotencyPayloadHash : hashIdempotencyPayload;
+        await seed(`r22-reused-wrong-${mode}`, hashForMode([{ value: 1 }, { value: 1 }]), {
+          tag: 'wrong-stale-box',
+        });
+        const wrongRes = await executeIdempotent(cap, ctxFor(audit), makeReusedMutableArr(), {
+          key: `r22-reused-wrong-${mode}`,
+          store,
+        });
+        expect(wrongRes.success === false && wrongRes.error.code).toBe('idempotency_conflict');
+
+        const freshRes = await executeIdempotent(cap, ctxFor(audit), makeReusedMutableArr(), {
+          key: `r22-reused-fresh-${mode}`,
+          store,
+        });
+        expect(freshRes).toMatchObject({ success: true, replayed: false, data: { tag: 'fresh' } });
+
+        const replayRes = await executeIdempotent(cap, ctxFor(audit), makeReusedMutableArr(), {
+          key: `r22-reused-fresh-${mode}`,
+          store,
+        });
+        expect(replayRes).toMatchObject({ success: true, replayed: true, data: { tag: 'fresh' } });
+      } finally {
+        if (saved === undefined) delete process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION;
+        else process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION = saved;
+      }
+    }
   });
 });
