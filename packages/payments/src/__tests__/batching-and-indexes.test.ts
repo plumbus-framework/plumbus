@@ -991,6 +991,76 @@ describe('syncClientPaymentMethods batching, ordering, and fallbacks', () => {
     expect((providerCall?.input as any)?.methodId).toBe('pm_third');
   });
 
+  it('never assigns future createdAt timestamps so a card synced 50 ms after a 100-card batch is charged first', async () => {
+    let nowMs = 1000;
+    const env = await onboardedSeller({}, { time: { now: () => new Date(nowMs) } });
+    const saved = await env.run<any>('saveClientPaymentMethod', {
+      client: { reference: 'future-ts-client', email: 'future-ts@example.com' },
+    });
+    const clientId = saved.clientId as string;
+    const clientRow = await (env.ctx.data as any).PaymentClient.findById(clientId);
+
+    const addMethod = (num: number) => {
+      const id = `pm_card_${String(num).padStart(3, '0')}`;
+      env.fake.methods.set(id, {
+        id,
+        accountId: env.accountId,
+        customerId: clientRow.providerClientId,
+        type: 'card',
+        brand: 'visa',
+        last4: String(1000 + num),
+        expMonth: 12,
+        expYear: 2030,
+        detached: false,
+      });
+    };
+
+    // Sync 100 cards at t = 1000ms.
+    for (let i = 1; i <= 100; i += 1) {
+      addMethod(i);
+    }
+    await env.run<any>('syncClientPaymentMethods', { clientId });
+
+    const repo = (env.ctx.data as any).PaymentMethod;
+    const afterFirstSync = await repo.findMany(
+      { tenantId: 'tenant-a', clientId, status: 'active' },
+      { limit: 200 },
+    );
+    expect(afterFirstSync).toHaveLength(100);
+    const byId = new Map<string, any>(afterFirstSync.map((r: any) => [r.providerMethodId, r]));
+    // All timestamps from batch 1 must be <= 1000ms (never in the future), ending at 1000ms.
+    for (const row of afterFirstSync) {
+      expect(new Date(row.createdAt).getTime()).toBeLessThanOrEqual(1000);
+    }
+    expect(new Date(byId.get('pm_card_001').createdAt).getTime()).toBe(901);
+    expect(new Date(byId.get('pm_card_100').createdAt).getTime()).toBe(1000);
+
+    // Advance clock 50 ms to t = 1050ms, add card 101, and sync again.
+    nowMs = 1050;
+    addMethod(101);
+    await env.run<any>('syncClientPaymentMethods', { clientId });
+
+    const afterSecondSync = await repo.findMany(
+      { tenantId: 'tenant-a', clientId, status: 'active' },
+      { limit: 200 },
+    );
+    const card101 = afterSecondSync.find((r: any) => r.providerMethodId === 'pm_card_101');
+    expect(new Date(card101.createdAt).getTime()).toBe(1050);
+
+    // Calling chargeSavedMethod without paymentMethodId must charge card 101, not card 100.
+    const { charge } = await env.run<any>('chargeSavedMethod', {
+      clientId,
+      amount: 1500,
+      currency: 'usd',
+      description: 'Charge newest card after large batch',
+    });
+    expect(charge.status).toBe('paid');
+    const providerCall = [...env.fake.calls]
+      .reverse()
+      .find((c) => c.method === 'chargeSavedMethod');
+    expect((providerCall?.input as any)?.methodId).toBe('pm_card_101');
+  });
+
   it('executes creates -> updates -> removals sequentially and never removes existing rows when createMany fails', async () => {
     const env = await onboardedSeller();
     const saved = await env.run<any>('saveClientPaymentMethod', {

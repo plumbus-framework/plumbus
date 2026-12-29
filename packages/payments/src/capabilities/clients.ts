@@ -216,7 +216,6 @@ export function createClientCapabilities(runtime: PaymentsRuntime) {
             };
           }> = [];
           const toCreate: Partial<PaymentMethodRow>[] = [];
-          const baseMs = ctx.time.now().getTime();
 
           for (const method of found) {
             if (seen.has(method.id)) continue;
@@ -251,11 +250,23 @@ export function createClientCapabilities(runtime: PaymentsRuntime) {
                 merchantAccountId: merchant.id,
                 provider: provider.id,
                 providerMethodId: method.id,
-                // Monotonic timestamps preserve insertion order across createMany so
-                // `createdAt DESC LIMIT 1` (chargeSavedMethod) picks deterministically.
-                createdAt: new Date(baseMs + toCreate.length),
                 ...fields,
               });
+            }
+          }
+
+          // Assign strictly monotonic timestamps ending at `baseMs` (never in the
+          // future) so `createdAt DESC LIMIT 1` (chargeSavedMethod) picks the last
+          // created method deterministically and any subsequent sync gets a strictly
+          // newer timestamp.
+          if (toCreate.length > 0) {
+            const baseMs = ctx.time.now().getTime();
+            const lastIdx = toCreate.length - 1;
+            for (let i = 0; i < toCreate.length; i += 1) {
+              const row = toCreate[i];
+              if (row) {
+                row.createdAt = new Date(baseMs - (lastIdx - i));
+              }
             }
           }
 
