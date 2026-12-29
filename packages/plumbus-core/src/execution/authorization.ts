@@ -161,17 +161,15 @@ export function evaluateAccess(
     let missingScopes: string[] | undefined;
     if (requiredScopes.length > SET_THRESHOLD && authScopes.length > 2) {
       const authScopeSet = new Set(authScopes);
-      for (let i = 0; i < requiredScopes.length; i++) {
-        const s = requiredScopes[i];
-        if (s !== undefined && !authScopeSet.has(s)) {
+      for (const s of requiredScopes) {
+        if (!authScopeSet.has(s)) {
           if (!missingScopes) missingScopes = [];
           missingScopes.push(s);
         }
       }
     } else {
-      for (let i = 0; i < requiredScopes.length; i++) {
-        const s = requiredScopes[i];
-        if (s !== undefined && !authScopes.includes(s)) {
+      for (const s of requiredScopes) {
+        if (!authScopes.includes(s)) {
           if (!missingScopes) missingScopes = [];
           missingScopes.push(s);
         }

@@ -119,10 +119,10 @@ export function registerCapabilityRoute(
   const bypassTenantScope = capability.access?.tenantScoped === false;
   const canonicalName = getCanonicalCapabilityName(capability);
   const defaultLocale = config.defaultLocale ?? 'en';
-  const compiledLocale = compileLocaleOptions({
+  const resolveLocale = createLocaleResolver(
     defaultLocale,
-    supportedLocales: config.supportedLocales ?? [defaultLocale],
-  });
+    config.supportedLocales ?? [defaultLocale],
+  );
   const queryCoercionMap = method === 'GET' ? buildQueryCoercionMap(capability.input) : null;
 
   const handler = async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
@@ -183,7 +183,7 @@ export function registerCapabilityRoute(
     }
 
     // 2. Build execution context
-    const locale = resolveRequestLocaleCompiled(request.headers, compiledLocale);
+    const locale = resolveLocale(request.headers);
     const deps = config.createDependencies(authContext, { bypassTenantScope, locale });
     deps.correlationId = requestId;
     deps.request = {
@@ -299,10 +299,10 @@ export function registerStreamingRoute(
   const bypassTenantScope = capability.access?.tenantScoped === false;
   const canonicalName = getCanonicalCapabilityName(capability);
   const defaultLocale = config.defaultLocale ?? 'en';
-  const compiledLocale = compileLocaleOptions({
+  const resolveLocale = createLocaleResolver(
     defaultLocale,
-    supportedLocales: config.supportedLocales ?? [defaultLocale],
-  });
+    config.supportedLocales ?? [defaultLocale],
+  );
   const abortOnDisconnect = (options?.abortOnDisconnect ?? config.abortOnDisconnect) === true;
 
   app.post(path, async (request: FastifyRequest, reply: FastifyReply) => {
@@ -363,7 +363,7 @@ export function registerStreamingRoute(
     }
 
     // 2. Build context
-    const locale = resolveRequestLocaleCompiled(request.headers, compiledLocale);
+    const locale = resolveLocale(request.headers);
     const deps = config.createDependencies(authContext, { bypassTenantScope, locale });
     deps.correlationId = requestId;
     deps.request = {
@@ -521,7 +521,11 @@ interface CompiledLocaleOptions {
   cookieRegex: RegExp;
 }
 
-function compileLocaleOptions(options: ResolveRequestLocaleOptions): CompiledLocaleOptions {
+function compileLocaleOptions(options: {
+  defaultLocale: string;
+  supportedLocales: readonly string[];
+  cookieName?: string;
+}): CompiledLocaleOptions {
   const { defaultLocale, supportedLocales, cookieName = LOCALE_COOKIE_NAME } = options;
   const supportedSet = new Set(supportedLocales);
   const prefixMap = new Map<string, string>();
@@ -540,6 +544,40 @@ function compileLocaleOptions(options: ResolveRequestLocaleOptions): CompiledLoc
     supportedSet,
     prefixMap,
     cookieRegex: getLocaleCookieRegex(cookieName),
+  };
+}
+
+function createLocaleResolver(
+  defaultLocale: string,
+  supportedLocales: readonly string[],
+): (headers: Record<string, string | string[] | undefined>) => string {
+  const isFrozen = Object.isFrozen(supportedLocales);
+  let snapshot = isFrozen ? supportedLocales : supportedLocales.slice();
+  let compiled = compileLocaleOptions({
+    defaultLocale,
+    supportedLocales: snapshot,
+  });
+
+  return (headers) => {
+    if (!isFrozen) {
+      let changed = supportedLocales.length !== snapshot.length;
+      if (!changed) {
+        for (let i = 0; i < snapshot.length; i++) {
+          if (supportedLocales[i] !== snapshot[i]) {
+            changed = true;
+            break;
+          }
+        }
+      }
+      if (changed) {
+        snapshot = supportedLocales.slice();
+        compiled = compileLocaleOptions({
+          defaultLocale,
+          supportedLocales: snapshot,
+        });
+      }
+    }
+    return resolveRequestLocaleCompiled(headers, compiled);
   };
 }
 

@@ -64,7 +64,13 @@ const defaultClaimMapping: JwtClaimMapping = {
  */
 const MIN_JWT_SECRET_LENGTH = 32;
 const positiveFiniteNumberSchema = z.number().finite().positive();
-const nonEmptyStringArraySchema = z.array(z.string().min(1));
+const nonEmptyStringSchema = z.string().min(1);
+const nonEmptyStringArraySchema = z.array(nonEmptyStringSchema);
+const jwtTimeClaimsSchema = z.object({
+  exp: z.number().finite(),
+  iat: z.number().finite().optional(),
+  nbf: z.number().finite().optional(),
+});
 
 export function createJwtAdapter(config: JwtAdapterConfig): AuthAdapter {
   if (!isValidJwtSecret(config.secret)) {
@@ -83,9 +89,8 @@ export function createJwtAdapter(config: JwtAdapterConfig): AuthAdapter {
   if (expectedAudiences !== undefined && expectedAudiences.length === 0)
     throw createErrorService().validation('JWT audience must not be empty');
 
-  const secretKey = Buffer.from(config.secret, 'utf8');
-  const expectedIssuer = config.issuer;
-  const maxLifetime = config.maxTokenLifetimeSeconds;
+  let cachedSecret = config.secret;
+  let cachedSecretKey = Buffer.from(cachedSecret, 'utf8');
   const expectedAudienceSet =
     expectedAudiences !== undefined && expectedAudiences.length > 4
       ? new Set(expectedAudiences)
@@ -101,12 +106,17 @@ export function createJwtAdapter(config: JwtAdapterConfig): AuthAdapter {
       const token = extractBearerToken(authorizationHeader);
       if (!token) return null;
 
-      const verified = verifyJwtHs256(token, secretKey);
+      if (config.secret !== cachedSecret) {
+        cachedSecret = config.secret;
+        cachedSecretKey = Buffer.from(cachedSecret, 'utf8');
+      }
+
+      const verified = verifyJwtHs256(token, cachedSecretKey);
       if (!verified) return null;
       const { payload } = verified;
 
       // Validate issuer if configured
-      if (expectedIssuer && payload.iss !== expectedIssuer) {
+      if (config.issuer && payload.iss !== config.issuer) {
         return null;
       }
 
@@ -148,23 +158,22 @@ export function createJwtAdapter(config: JwtAdapterConfig): AuthAdapter {
         }
       }
 
-      const exp = payload.exp;
-      if (typeof exp !== 'number' || !Number.isFinite(exp)) return null;
-      const iat = payload.iat;
-      if (iat !== undefined && (typeof iat !== 'number' || !Number.isFinite(iat))) return null;
-      const nbf = payload.nbf;
-      if (nbf !== undefined && (typeof nbf !== 'number' || !Number.isFinite(nbf))) return null;
+      const times = jwtTimeClaimsSchema.safeParse(payload);
+      if (!times.success) return null;
+      const { exp, iat, nbf } = times.data;
 
       const now = Date.now() / 1000;
       if (exp <= now || (nbf !== undefined && nbf > now) || (iat !== undefined && iat > now)) {
         return null;
       }
+      const maxLifetime = config.maxTokenLifetimeSeconds;
       if (maxLifetime != null && exp - (iat ?? now) > maxLifetime) {
         return null;
       }
 
-      const rawUserId = payload[mapping.userId];
-      if (typeof rawUserId !== 'string' || rawUserId.length === 0) return null;
+      const parsedUserId = nonEmptyStringSchema.safeParse(payload[mapping.userId]);
+      if (!parsedUserId.success) return null;
+      const rawUserId = parsedUserId.data;
 
       // Map claims to AuthContext
       const rawRoles = payload[mapping.roles];

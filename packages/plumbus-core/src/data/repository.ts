@@ -262,18 +262,19 @@ export function createRepository<
   }
 
   function decryptRecordFields(record: Record<string, unknown>): Record<string, unknown> {
-    if (encryptedFields.length === 0 || !encryptionKey) return record;
-    let decrypted: Record<string, unknown> | undefined;
-    for (let i = 0; i < encryptedFields.length; i++) {
-      const field = encryptedFields[i];
-      if (field === undefined) continue;
-      const value = record[field];
-      if (typeof value === 'string' && isEncryptedValue(value)) {
-        if (!decrypted) decrypted = { ...record };
-        decrypted[field] = decryptFieldValue(value, encryptionKey);
+    if (encryptedFields.length === 0) return record;
+    const decrypted = { ...record };
+    if (encryptionKey) {
+      for (let i = 0; i < encryptedFields.length; i++) {
+        const field = encryptedFields[i];
+        if (field === undefined) continue;
+        const value = decrypted[field];
+        if (typeof value === 'string' && isEncryptedValue(value)) {
+          decrypted[field] = decryptFieldValue(value, encryptionKey);
+        }
       }
     }
-    return decrypted ?? record;
+    return decrypted;
   }
 
   function decryptRow(row: T | undefined): T | null {
@@ -502,23 +503,13 @@ export function createRepository<
     }
     const result = await qb;
     const rows = Array.isArray(result) ? result : [];
-    if (encryptedFields.length === 0 || !encryptionKey) {
-      let hasFalsy = false;
-      for (let i = 0; i < rows.length; i++) {
-        if (!rows[i]) {
-          hasFalsy = true;
-          break;
-        }
-      }
-      if (!hasFalsy) {
-        return rows as Record<string, unknown>[];
-      }
-      const filtered: Record<string, unknown>[] = [];
+    if (encryptedFields.length === 0) {
+      const out: Record<string, unknown>[] = [];
       for (let i = 0; i < rows.length; i++) {
         const row = rows[i];
-        if (row) filtered.push(row as Record<string, unknown>);
+        if (row) out.push(row as Record<string, unknown>);
       }
-      return filtered;
+      return out;
     }
     const decryptedRows: Record<string, unknown>[] = [];
     for (let i = 0; i < rows.length; i++) {

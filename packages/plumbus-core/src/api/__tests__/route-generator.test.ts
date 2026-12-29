@@ -1008,6 +1008,106 @@ describe('registerCapabilityRoute locale wiring', () => {
       expect.objectContaining({ locale: 'he' }),
     );
   });
+
+  it('observes in-place mutations to supportedLocales on regular capability routes', async () => {
+    const app = makeMockApp();
+    const supportedLocales = ['en', 'he'];
+    const config = {
+      ...makeMockConfig(),
+      defaultLocale: 'en',
+      supportedLocales,
+    };
+    const cap = makeCapability({ kind: 'query' });
+
+    registerCapabilityRoute(app as any, cap, config);
+
+    const registeredHandler = app.get.mock.calls[0]?.[1];
+    const callWithAcceptLang = async (acceptLang: string) => {
+      config.createDependencies.mockClear();
+      await registeredHandler(
+        {
+          ...makeMockRequest({ id: '1' }),
+          headers: {
+            authorization: 'Bearer test-token',
+            'accept-language': acceptLang,
+          },
+        },
+        makeMockReply(),
+      );
+      return config.createDependencies.mock.calls[0]?.[1]?.locale;
+    };
+
+    // Initially 'fr' is unsupported → falls back to 'en'
+    expect(await callWithAcceptLang('fr-CA, en;q=0.5')).toBe('en');
+
+    // Add 'fr' in place → immediately recognized
+    supportedLocales.push('fr');
+    expect(await callWithAcceptLang('fr-CA, en;q=0.5')).toBe('fr');
+
+    // Replace 'he' with 'de' in place (same length!) → immediately updated
+    supportedLocales[1] = 'de';
+    expect(await callWithAcceptLang('he')).toBe('en');
+    expect(await callWithAcceptLang('de-AT')).toBe('de');
+
+    // Remove 'fr' in place → falls back to 'en' again
+    supportedLocales.pop();
+    expect(await callWithAcceptLang('fr-CA')).toBe('en');
+  });
+
+  it('observes in-place mutations to supportedLocales on streaming routes', async () => {
+    const app = makeMockApp();
+    const supportedLocales = ['en'];
+    const config = {
+      ...makeMockConfig(),
+      defaultLocale: 'en',
+      supportedLocales,
+    };
+    const cap = makeCapability({
+      kind: 'action',
+      name: 'streamLocaleTest',
+      input: z.object({ prompt: z.string() }),
+      output: z.object({ text: z.string() }),
+    });
+    const streamHandler = vi.fn(async function* () {
+      yield { type: 'token' as const, content: 'ok' };
+    });
+
+    registerStreamingRoute(app as any, cap, config as any, streamHandler);
+    const handler = app.post.mock.calls[0]?.[1];
+
+    const callStreamWithCookie = async (cookieLocale: string) => {
+      config.createDependencies.mockClear();
+      const reply = {
+        raw: {
+          writeHead: vi.fn(),
+          write: vi.fn(() => true),
+          end: vi.fn(),
+        },
+      };
+      await handler(
+        {
+          headers: {
+            authorization: 'Bearer test-token',
+            cookie: `plumbus-ui-locale=${cookieLocale}`,
+          },
+          body: { prompt: 'hi' },
+          ip: '127.0.0.1',
+        },
+        reply,
+      );
+      return config.createDependencies.mock.calls[0]?.[1]?.locale;
+    };
+
+    expect(await callStreamWithCookie('es')).toBe('en');
+
+    // Mutate supportedLocales in place to add 'es'
+    supportedLocales.push('es');
+    expect(await callStreamWithCookie('es')).toBe('es');
+
+    // Mutate supportedLocales in place to remove 'es'
+    supportedLocales.pop();
+    expect(await callStreamWithCookie('es')).toBe('en');
+  });
 });
 
 describe('requestAuthenticator path', () => {

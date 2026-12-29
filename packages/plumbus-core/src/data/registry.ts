@@ -162,7 +162,7 @@ export class EntityRegistry {
       return repo;
     };
 
-    return new Proxy(cache, {
+    const proxy: DataService = new Proxy(cache, {
       get(target, prop, receiver) {
         if (typeof prop === 'string') {
           if (Object.hasOwn(target, prop)) {
@@ -182,39 +182,86 @@ export class EntityRegistry {
         }
         return Reflect.has(target, prop);
       },
-      set(target, prop, value) {
-        if (typeof prop === 'string') {
-          deleted?.delete(prop);
-          const entry = meta.get(prop);
-          if (entry === undefined || entry.index >= snapshotSize) {
+      set(target, prop, value, receiver) {
+        if (receiver !== proxy) {
+          return Reflect.set(target, prop, value, receiver);
+        }
+        const ok = Reflect.set(target, prop, value);
+        if (ok) {
+          if (typeof prop === 'string') {
+            deleted?.delete(prop);
+            const entry = meta.get(prop);
+            if (entry === undefined || entry.index >= snapshotSize) {
+              hasCustomKeys = true;
+            }
+          } else {
             hasCustomKeys = true;
           }
-        } else {
-          hasCustomKeys = true;
         }
-        return Reflect.set(target, prop, value);
+        return ok;
       },
       defineProperty(target, prop, descriptor) {
-        if (typeof prop === 'string') {
-          deleted?.delete(prop);
-          const entry = meta.get(prop);
-          if (entry === undefined || entry.index >= snapshotSize) {
+        let descToApply = descriptor;
+        if (typeof prop === 'string' && !Object.hasOwn(target, prop)) {
+          const entry = getEntry(prop);
+          if (entry !== undefined) {
+            const hasAccessor = 'get' in descriptor || 'set' in descriptor;
+            const hasData = 'value' in descriptor || 'writable' in descriptor;
+            if (!hasAccessor && 'value' in descriptor) {
+              descToApply = {
+                writable: true,
+                enumerable: true,
+                configurable: true,
+                ...descriptor,
+              };
+            } else if (hasAccessor && !hasData) {
+              descToApply = {
+                enumerable: true,
+                configurable: true,
+                ...descriptor,
+              };
+            } else if (!hasAccessor) {
+              getOrCreate(prop, entry);
+            }
+          }
+        }
+        const ok = Reflect.defineProperty(target, prop, descToApply);
+        if (ok) {
+          if (typeof prop === 'string') {
+            deleted?.delete(prop);
+            const entry = meta.get(prop);
+            if (entry === undefined || entry.index >= snapshotSize) {
+              hasCustomKeys = true;
+            }
+          } else {
             hasCustomKeys = true;
           }
-        } else {
-          hasCustomKeys = true;
         }
-        return Reflect.defineProperty(target, prop, descriptor);
+        return ok;
       },
       deleteProperty(target, prop) {
-        if (typeof prop === 'string') {
+        const ok = Reflect.deleteProperty(target, prop);
+        if (ok && typeof prop === 'string') {
           const entry = meta.get(prop);
           if (entry !== undefined && entry.index < snapshotSize) {
             if (!deleted) deleted = new Set();
             deleted.add(prop);
           }
         }
-        return Reflect.deleteProperty(target, prop);
+        return ok;
+      },
+      preventExtensions(target) {
+        const allNames = registry.getEntityNames();
+        for (let i = 0; i < snapshotSize; i++) {
+          const name = allNames[i];
+          if (name !== undefined && !Object.hasOwn(target, name)) {
+            const entry = getEntry(name);
+            if (entry !== undefined) {
+              getOrCreate(name, entry);
+            }
+          }
+        }
+        return Reflect.preventExtensions(target);
       },
       ownKeys(target) {
         const allNames = registry.getEntityNames();
@@ -260,5 +307,6 @@ export class EntityRegistry {
         return Reflect.getOwnPropertyDescriptor(target, prop);
       },
     });
+    return proxy;
   }
 }

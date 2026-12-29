@@ -211,9 +211,6 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
   const maskKeys = entities.getMaskedFieldNames();
   const maskKeySet: ReadonlySet<string> | undefined =
     maskKeys.length > 0 ? new Set(maskKeys) : undefined;
-  const maskedCustomLogger = serverConfig.logger
-    ? withLogMasking(serverConfig.logger, maskKeySet)
-    : undefined;
   const capRuntime = buildCapabilityRuntimeDeps(capabilities);
   const encryptionKey = resolveEncryptionKey();
   warnEncryptedFieldsWithoutKey(entities, encryptionKey, logger);
@@ -422,14 +419,14 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
     createDependencies: (auth: AuthContext, options?): ContextDependencies => {
       const invocationEmitScope = createInvocationEmitScope();
       const locale = options?.locale ?? defaultLocale;
-      const requestLogger =
-        maskedCustomLogger ??
-        createStructuredLogger({
-          component: 'capability',
-          tenantId: auth.tenantId,
-          actorId: auth.userId,
-          maskKeys: maskKeySet,
-        });
+      const requestLogger = serverConfig.logger
+        ? withLogMasking(serverConfig.logger, maskKeySet)
+        : createStructuredLogger({
+            component: 'capability',
+            tenantId: auth.tenantId,
+            actorId: auth.userId,
+            maskKeys: maskKeySet,
+          });
       return wireContextDependencies(
         {
           db,

@@ -235,4 +235,76 @@ describe('EntityRegistry', () => {
       /NUMERIC\(10,2\)/,
     );
   });
+
+  it('preserves JS Proxy invariants for preventExtensions, seal, freeze, Object.create, and defineProperty', () => {
+    const registry = new EntityRegistry();
+    registry.registerAll([makeEntity('Alpha'), makeEntity('Beta')]);
+    const auth = { userId: 'u1', roles: ['user'], scopes: [], provider: 'test', tenantId: 't1' };
+
+    // 1. Object.preventExtensions materializes pending entities so enumeration never throws
+    const dsPrevent = registry.createDataService({ db: {} as any, auth });
+    Object.preventExtensions(dsPrevent);
+    expect(Object.isExtensible(dsPrevent)).toBe(false);
+    expect(Object.keys(dsPrevent)).toEqual(['Alpha', 'Beta']);
+    expect(dsPrevent.Alpha).toBeDefined();
+    expect(dsPrevent.Beta).toBeDefined();
+    expect(Reflect.set(dsPrevent, 'NewKey', {} as any)).toBe(false);
+    expect('NewKey' in dsPrevent).toBe(false);
+
+    // 2. Object.seal preserves keys and blocks deletion without throwing
+    const dsSeal = registry.createDataService({ db: {} as any, auth });
+    Object.seal(dsSeal);
+    expect(Object.isSealed(dsSeal)).toBe(true);
+    expect(Object.keys(dsSeal)).toEqual(['Alpha', 'Beta']);
+    expect(Reflect.deleteProperty(dsSeal, 'Alpha')).toBe(false);
+    expect('Alpha' in dsSeal).toBe(true);
+    expect(dsSeal.Alpha).toBeDefined();
+
+    // 3. Object.freeze preserves keys and blocks mutation without throwing
+    const dsFreeze = registry.createDataService({ db: {} as any, auth });
+    Object.freeze(dsFreeze);
+    expect(Object.isFrozen(dsFreeze)).toBe(true);
+    expect(Object.keys(dsFreeze)).toEqual(['Alpha', 'Beta']);
+    const frozenAlpha = dsFreeze.Alpha;
+    expect(frozenAlpha).toBeDefined();
+    expect(Reflect.set(dsFreeze, 'Alpha', {} as any)).toBe(false);
+    expect(dsFreeze.Alpha).toBe(frozenAlpha);
+
+    // 4. Object.create(ds) child writes stay isolated on the child and do not mutate parent ds
+    const dsParent = registry.createDataService({ db: {} as any, auth });
+    const child = Object.create(dsParent) as Record<string, unknown>;
+    const childMock = { childOnly: true };
+    child.Alpha = childMock;
+    expect(Object.hasOwn(child, 'Alpha')).toBe(true);
+    expect(child.Alpha).toBe(childMock);
+    expect(dsParent.Alpha).not.toBe(childMock);
+    expect(dsParent.Alpha?.findById).toBeTypeOf('function');
+    // Also verify when parent property is already materialized
+    const materializedBeta = dsParent.Beta;
+    child.Beta = childMock;
+    expect(child.Beta).toBe(childMock);
+    expect(dsParent.Beta).toBe(materializedBeta);
+
+    // 5. Partial Object.defineProperty on an unmaterialized entity preserves enumerable/configurable/writable defaults
+    const dsDefine = registry.createDataService({ db: {} as any, auth });
+    const replacement = { mocked: true } as any;
+    Object.defineProperty(dsDefine, 'Alpha', { value: replacement });
+    const desc = Object.getOwnPropertyDescriptor(dsDefine, 'Alpha');
+    expect(desc).toEqual({
+      value: replacement,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+    expect(Object.keys(dsDefine)).toEqual(['Alpha', 'Beta']);
+    expect(dsDefine.Alpha).toBe(replacement);
+
+    // Partial non-value descriptor ({ writable: false }) materializes and keeps the real repository
+    Object.defineProperty(dsDefine, 'Beta', { writable: false });
+    const betaDesc = Object.getOwnPropertyDescriptor(dsDefine, 'Beta');
+    expect(betaDesc?.writable).toBe(false);
+    expect(betaDesc?.enumerable).toBe(true);
+    expect(betaDesc?.configurable).toBe(true);
+    expect(dsDefine.Beta?.findById).toBeTypeOf('function');
+  });
 });

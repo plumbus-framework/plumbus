@@ -167,15 +167,19 @@ describe('evaluateAccess', () => {
   });
 
   it('handles deeply frozen large policies (250 roles, 250 scopes, 20 service accounts)', () => {
-    const roles = Object.freeze(Array.from({ length: 250 }, (_, i) => `role_${i}`));
-    const scopes = Object.freeze(Array.from({ length: 250 }, (_, i) => `scope:${i}`));
-    const serviceAccounts = Object.freeze(Array.from({ length: 20 }, (_, i) => `svc_${i}`));
-    const policy: AccessPolicy = Object.freeze({
+    const roles = Array.from({ length: 250 }, (_, i) => `role_${i}`);
+    const scopes = Array.from({ length: 250 }, (_, i) => `scope:${i}`);
+    const serviceAccounts = Array.from({ length: 20 }, (_, i) => `svc_${i}`);
+    const policy: AccessPolicy = {
       tenantScoped: true,
       roles,
       scopes,
       serviceAccounts,
-    });
+    };
+    Object.freeze(roles);
+    Object.freeze(scopes);
+    Object.freeze(serviceAccounts);
+    Object.freeze(policy);
 
     // Service account hit via cached Set
     expect(
@@ -207,11 +211,47 @@ describe('evaluateAccess', () => {
     expect(emptyScopeResult.reason).toContain('Missing scopes: scope:0');
 
     // Deprecated internal flag maps to system role on deeply frozen policy
-    const systemPolicy: AccessPolicy = Object.freeze({
-      roles: Object.freeze(['admin', 'system']),
-    });
+    const systemRoles = ['admin', 'system'];
+    const systemPolicy: AccessPolicy = {
+      roles: systemRoles,
+    };
+    Object.freeze(systemRoles);
+    Object.freeze(systemPolicy);
     expect(evaluateAccess(systemPolicy, makeAuth({ roles: [], internal: true })).allowed).toBe(
       true,
     );
+  });
+
+  it('denies access when required scopes contain undefined on both linear and Set branches', () => {
+    // Linear branch (<=8 required scopes)
+    const onlyUndefined: AccessPolicy = {
+      scopes: [undefined as unknown as string],
+    };
+    expect(evaluateAccess(onlyUndefined, makeAuth({ scopes: ['read', 'write'] })).allowed).toBe(
+      false,
+    );
+
+    const mixedLinear: AccessPolicy = {
+      scopes: ['read', undefined as unknown as string],
+    };
+    expect(evaluateAccess(mixedLinear, makeAuth({ scopes: ['read', 'write'] })).allowed).toBe(
+      false,
+    );
+
+    // Set branch (>8 required scopes, >2 caller scopes)
+    const baseScopes = Array.from({ length: 8 }, (_, i) => `scope:${i}`);
+    const callerScopes = [...baseScopes, 'extra'];
+
+    const onlyUndefinedSet: AccessPolicy = {
+      scopes: Array.from({ length: 9 }, () => undefined as unknown as string),
+    };
+    expect(evaluateAccess(onlyUndefinedSet, makeAuth({ scopes: callerScopes })).allowed).toBe(
+      false,
+    );
+
+    const mixedSet: AccessPolicy = {
+      scopes: [...baseScopes, undefined as unknown as string],
+    };
+    expect(evaluateAccess(mixedSet, makeAuth({ scopes: callerScopes })).allowed).toBe(false);
   });
 });

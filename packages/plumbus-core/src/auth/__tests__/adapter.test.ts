@@ -421,4 +421,57 @@ describe('JWT fast-path edge cases', () => {
     const badAudToken = signedJwt(TEST_SECRET, { sub: 'u1', aud: 123, exp });
     expect(await multiAudAdapter.authenticate(`Bearer ${badAudToken}`)).toBeNull();
   });
+
+  it('observes live mutations to config.secret, config.issuer, and config.maxTokenLifetimeSeconds', async () => {
+    const rotatedSecret = 'rotated-secret-placeholder-32chars-min';
+    const liveConfig = {
+      secret: TEST_SECRET,
+      issuer: 'issuer-a',
+      maxTokenLifetimeSeconds: 3600,
+    };
+    const liveAdapter = createJwtAdapter(liveConfig);
+    const now = Math.floor(Date.now() / 1000);
+
+    // Initial config verifies token signed with TEST_SECRET, issuer-a, 1800s lifetime
+    const tokenA = signedJwt(TEST_SECRET, {
+      sub: 'u1',
+      iss: 'issuer-a',
+      iat: now,
+      exp: now + 1800,
+    });
+    expect(await liveAdapter.authenticate(`Bearer ${tokenA}`)).toMatchObject({ userId: 'u1' });
+
+    // Rotating config.secret immediately rejects old secret and accepts new secret
+    liveConfig.secret = rotatedSecret;
+    expect(await liveAdapter.authenticate(`Bearer ${tokenA}`)).toBeNull();
+    const tokenB = signedJwt(rotatedSecret, {
+      sub: 'u1',
+      iss: 'issuer-a',
+      iat: now,
+      exp: now + 1800,
+    });
+    expect(await liveAdapter.authenticate(`Bearer ${tokenB}`)).toMatchObject({ userId: 'u1' });
+
+    // Mutating config.issuer immediately updates issuer enforcement
+    liveConfig.issuer = 'issuer-b';
+    expect(await liveAdapter.authenticate(`Bearer ${tokenB}`)).toBeNull();
+    const tokenC = signedJwt(rotatedSecret, {
+      sub: 'u1',
+      iss: 'issuer-b',
+      iat: now,
+      exp: now + 1800,
+    });
+    expect(await liveAdapter.authenticate(`Bearer ${tokenC}`)).toMatchObject({ userId: 'u1' });
+
+    // Tightening config.maxTokenLifetimeSeconds immediately rejects longer-lived tokens
+    liveConfig.maxTokenLifetimeSeconds = 600;
+    expect(await liveAdapter.authenticate(`Bearer ${tokenC}`)).toBeNull();
+    const shortToken = signedJwt(rotatedSecret, {
+      sub: 'u1',
+      iss: 'issuer-b',
+      iat: now,
+      exp: now + 300,
+    });
+    expect(await liveAdapter.authenticate(`Bearer ${shortToken}`)).toMatchObject({ userId: 'u1' });
+  });
 });
