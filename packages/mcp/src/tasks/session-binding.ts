@@ -33,6 +33,150 @@ export const DEFAULT_TASK_SESSION_BINDING_TTL_MS = 24 * 60 * 60 * 1000;
 export const MAX_RETAINED_EVICTED_BINDINGS = 100_000;
 const SWEEP_INTERVAL_MS = 60_000;
 
+interface FifoNode<T> {
+  key: T;
+  prev: FifoNode<T> | undefined;
+  next: FifoNode<T> | undefined;
+}
+
+/**
+ * Insertion-ordered set backed by a doubly-linked list + hash map.
+ *
+ * Unlike `Set`, head inspection/removal (`peekFirst`, `shift`) never restarts
+ * iteration over deleted tombstone slots in V8's `OrderedHashSet`, keeping
+ * sustained rotation strictly O(1) even at 100,000+ entries.
+ */
+class FifoSet<T> {
+  private readonly nodes = new Map<T, FifoNode<T>>();
+  private head: FifoNode<T> | undefined = undefined;
+  private tail: FifoNode<T> | undefined = undefined;
+
+  get size(): number {
+    return this.nodes.size;
+  }
+
+  has(key: T): boolean {
+    return this.nodes.has(key);
+  }
+
+  /** Idempotent append: no-op if `key` is already present. */
+  add(key: T): void {
+    if (this.nodes.has(key)) return;
+    const node: FifoNode<T> = { key, prev: this.tail, next: undefined };
+    if (this.tail !== undefined) {
+      this.tail.next = node;
+    } else {
+      this.head = node;
+    }
+    this.tail = node;
+    this.nodes.set(key, node);
+  }
+
+  delete(key: T): boolean {
+    const node = this.nodes.get(key);
+    if (node === undefined) return false;
+    this.nodes.delete(key);
+    if (node.prev !== undefined) {
+      node.prev.next = node.next;
+    } else {
+      this.head = node.next;
+    }
+    if (node.next !== undefined) {
+      node.next.prev = node.prev;
+    } else {
+      this.tail = node.prev;
+    }
+    node.prev = undefined;
+    node.next = undefined;
+    return true;
+  }
+
+  peekFirst(): T | undefined {
+    return this.head?.key;
+  }
+
+  shift(): T | undefined {
+    const first = this.head;
+    if (first === undefined) return undefined;
+    this.nodes.delete(first.key);
+    this.head = first.next;
+    if (this.head !== undefined) {
+      this.head.prev = undefined;
+    } else {
+      this.tail = undefined;
+    }
+    first.prev = undefined;
+    first.next = undefined;
+    return first.key;
+  }
+
+  clear(): void {
+    this.nodes.clear();
+    this.head = undefined;
+    this.tail = undefined;
+  }
+
+  /**
+   * Cursor-safe traversal: captures `next = node.next` before yielding so callers
+   * (such as `sweep()`) can delete the current key during iteration in O(1).
+   */
+  *[Symbol.iterator](): IterableIterator<T> {
+    let node = this.head;
+    while (node !== undefined) {
+      const next = node.next;
+      yield node.key;
+      node = next;
+    }
+  }
+
+  /** @internal Linked-list pointer integrity check for unit/oracle tests. */
+  verifyIntegrity(label: string, errors: string[]): void {
+    if (this.nodes.size === 0) {
+      if (this.head !== undefined || this.tail !== undefined || this.peekFirst() !== undefined) {
+        errors.push(`${label}: empty FifoSet has non-undefined head/tail`);
+      }
+      return;
+    }
+    if (this.head === undefined || this.tail === undefined) {
+      errors.push(`${label}: non-empty FifoSet missing head or tail`);
+      return;
+    }
+    if (this.peekFirst() !== this.head.key) {
+      errors.push(`${label}: peekFirst() does not match head.key`);
+    }
+    if (this.head.prev !== undefined) {
+      errors.push(`${label}: head.prev is not undefined`);
+    }
+    if (this.tail.next !== undefined) {
+      errors.push(`${label}: tail.next is not undefined`);
+    }
+    let count = 0;
+    let prev: FifoNode<T> | undefined;
+    let cur: FifoNode<T> | undefined = this.head;
+    while (cur !== undefined) {
+      count++;
+      if (count > this.nodes.size) {
+        errors.push(`${label}: cycle detected in linked list`);
+        return;
+      }
+      if (cur.prev !== prev) {
+        errors.push(`${label}: broken prev link at node ${String(cur.key)}`);
+      }
+      if (this.nodes.get(cur.key) !== cur) {
+        errors.push(`${label}: node ${String(cur.key)} missing or mismatched in map`);
+      }
+      prev = cur;
+      cur = cur.next;
+    }
+    if (prev !== this.tail) {
+      errors.push(`${label}: forward traversal did not end at tail`);
+    }
+    if (count !== this.nodes.size) {
+      errors.push(`${label}: linked list length (${count}) !== map size (${this.nodes.size})`);
+    }
+  }
+}
+
 interface Binding {
   sessionId: string;
   /** The task row exists (a reconcile can judge it). */
@@ -51,16 +195,16 @@ interface SessionBucket {
   /** All bound task ids for this session (insertion order = creation order). */
   all: Set<string>;
   /** Terminal & delivered task ids for this session (released first at the cap, in collection order). */
-  terminalDelivered: Set<string>;
+  terminalDelivered: FifoSet<string>;
   /** Terminal & undelivered task ids for this session (released second at the cap, in terminal transition order). */
-  terminalOther: Set<string>;
+  terminalOther: FifoSet<string>;
 }
 
 const bindings = new Map<string, Binding>();
 /** Tracked sessions → their bound task id indexes. */
 const bySession = new Map<string, SessionBucket>();
 /** Force-evicted task ids in FIFO eviction order (size === count of evicted bindings). */
-const evictedOrder = new Set<string>();
+const evictedOrder = new FifoSet<string>();
 let lastSweep = 0;
 let maxPerSession = MAX_LIVE_TASKS_PER_SESSION;
 let ttlMs = DEFAULT_TASK_SESSION_BINDING_TTL_MS;
@@ -94,7 +238,10 @@ function isExpired(binding: Binding, now: number): boolean {
   return binding.evicted && now >= binding.expiresAt;
 }
 
-/** Drop expired bindings; a full pass over evicted bindings at most once per {@link SWEEP_INTERVAL_MS}. */
+/**
+ * Drop expired bindings; a full pass over evicted bindings at most once per {@link SWEEP_INTERVAL_MS}.
+ * `FifoSet[Symbol.iterator]` captures `node.next` before yielding, so `removeBinding` during traversal is safe and O(1).
+ */
 function sweep(now: number): void {
   if (now - lastSweep < SWEEP_INTERVAL_MS) return;
   lastSweep = now;
@@ -110,14 +257,10 @@ function sweep(now: number): void {
  * Live bindings are never released.
  */
 function releaseTerminal(bucket: SessionBucket, max: number): void {
-  if (bucket.all.size < max) return;
-  for (const taskId of bucket.terminalDelivered) {
+  while (bucket.all.size >= max) {
+    const taskId = bucket.terminalDelivered.shift() ?? bucket.terminalOther.shift();
+    if (taskId === undefined) return;
     removeBinding(taskId);
-    if (bucket.all.size < max) return;
-  }
-  for (const taskId of bucket.terminalOther) {
-    removeBinding(taskId);
-    if (bucket.all.size < max) return;
   }
 }
 
@@ -173,8 +316,8 @@ export async function reserveTaskBinding(
   if (!bucket) {
     bucket = {
       all: new Set(),
-      terminalDelivered: new Set(),
-      terminalOther: new Set(),
+      terminalDelivered: new FifoSet(),
+      terminalOther: new FifoSet(),
     };
     bySession.set(sessionId, bucket);
   }
@@ -260,10 +403,10 @@ export function abandonSessionBindings(sessionId: string, retentionMs?: number):
     binding.expiresAt = expiresAt;
     evictedOrder.add(taskId);
   }
-  if (evictedOrder.size <= maxEvicted) return;
-  for (const taskId of evictedOrder) {
-    if (evictedOrder.size <= maxEvicted) break;
-    removeBinding(taskId);
+  while (evictedOrder.size > maxEvicted) {
+    const oldest = evictedOrder.shift();
+    if (oldest === undefined) break;
+    removeBinding(oldest);
   }
 }
 
@@ -323,6 +466,7 @@ export function checkTaskSessionBindingInvariantsForTests(): {
     }
   }
 
+  evictedOrder.verifyIntegrity('evictedOrder', errors);
   if (evictedOrder.size !== expectedEvicted) {
     errors.push(
       `evictedOrder.size (${evictedOrder.size}) !== expectedEvicted (${expectedEvicted})`,
@@ -336,6 +480,8 @@ export function checkTaskSessionBindingInvariantsForTests(): {
   }
 
   for (const [sessionId, bucket] of bySession) {
+    bucket.terminalDelivered.verifyIntegrity(`bySession[${sessionId}].terminalDelivered`, errors);
+    bucket.terminalOther.verifyIntegrity(`bySession[${sessionId}].terminalOther`, errors);
     if (bucket.all.size === 0) {
       errors.push(`empty SessionBucket retained for session ${sessionId}`);
     }

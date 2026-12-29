@@ -758,4 +758,155 @@ describe('in-memory task session binding', () => {
       terminalOtherCount: 0,
     });
   });
+
+  it('preserves FIFO order and linked-list invariants across sustained rotation with middle deletions and sweeps', async () => {
+    vi.useFakeTimers();
+    let now = 1_700_000_000_000;
+    vi.setSystemTime(now);
+
+    // 1. Terminal queues: sustained rotation with head release, middle deletion, tail deletion,
+    //    and undelivered -> delivered promotion.
+    const CAP = 50;
+    configureTaskSessionBindingsForTests({ maxPerSession: CAP, reset: true });
+    const deliveredQueue: string[] = [];
+    const otherQueue: string[] = [];
+
+    for (let i = 0; i < CAP; i++) {
+      const id = `rot-t-${i}`;
+      expect(await bind('rot-sess', id)).toBe(true);
+      markTaskTerminal(id);
+      if (i % 2 === 0) {
+        markTaskDelivered(id);
+        deliveredQueue.push(id);
+      } else {
+        otherQueue.push(id);
+      }
+    }
+
+    for (let step = 0; step < 500; step++) {
+      // Occasionally delete an arbitrary middle or tail element from either queue.
+      if (step % 5 === 0 && deliveredQueue.length > 3) {
+        const midIdx = Math.floor(deliveredQueue.length / 2);
+        const [removed] = deliveredQueue.splice(midIdx, 1);
+        dropTaskBinding(removed as string);
+        expect(isTaskVisibleToSession(removed as string, 'other')).toBe(true);
+      }
+      if (step % 7 === 0 && otherQueue.length > 3) {
+        const tailId = otherQueue.pop() as string;
+        dropTaskBinding(tailId);
+        expect(isTaskVisibleToSession(tailId, 'other')).toBe(true);
+      }
+      // Occasionally promote a middle undelivered terminal task to delivered.
+      if (step % 6 === 0 && otherQueue.length > 2) {
+        const midIdx = Math.floor(otherQueue.length / 2);
+        const [promoted] = otherQueue.splice(midIdx, 1);
+        markTaskDelivered(promoted as string);
+        deliveredQueue.push(promoted as string);
+      }
+
+      // Reserve a new binding: if at cap, exact FIFO head (delivered first, then other) releases.
+      const totalBefore = deliveredQueue.length + otherQueue.length;
+      const expectedReleased =
+        totalBefore >= CAP ? (deliveredQueue.shift() ?? otherQueue.shift()) : undefined;
+      const nextId = `rot-n-${step}`;
+      expect(await bind('rot-sess', nextId)).toBe(true);
+      if (expectedReleased !== undefined) {
+        expect(isTaskVisibleToSession(expectedReleased, 'other')).toBe(true);
+      }
+      // Verify current heads of both queues remain bound.
+      if (deliveredQueue[0] !== undefined) {
+        expect(isTaskVisibleToSession(deliveredQueue[0], 'other')).toBe(false);
+      }
+      if (otherQueue[0] !== undefined) {
+        expect(isTaskVisibleToSession(otherQueue[0], 'other')).toBe(false);
+      }
+
+      markTaskTerminal(nextId);
+      if (step % 3 === 0) {
+        markTaskDelivered(nextId);
+        deliveredQueue.push(nextId);
+      } else {
+        otherQueue.push(nextId);
+      }
+
+      if (step % 25 === 0) {
+        const inv = checkTaskSessionBindingInvariantsForTests();
+        expect(inv.ok, `terminal rotation step ${step}: ${inv.errors.join('; ')}`).toBe(true);
+      }
+    }
+
+    // Drain remaining terminal tasks one-by-one using live replacements and verify exact FIFO order.
+    const expectedDrainOrder = [...deliveredQueue, ...otherQueue];
+    // Pad up to CAP with live tasks first so each subsequent live task evicts exactly one terminal task.
+    let liveSeq = 0;
+    while (expectedDrainOrder.length + liveSeq < CAP) {
+      expect(await bind('rot-sess', `pad-live-${liveSeq++}`)).toBe(true);
+    }
+    for (const expectedId of expectedDrainOrder) {
+      expect(isTaskVisibleToSession(expectedId, 'other')).toBe(false);
+      expect(await bind('rot-sess', `drain-live-${liveSeq++}`)).toBe(true);
+      expect(isTaskVisibleToSession(expectedId, 'other')).toBe(true);
+    }
+    expect(checkTaskSessionBindingInvariantsForTests().ok).toBe(true);
+
+    // 2. Evicted queue: sustained rotation with middle deletions + cursor-safe sweep deleting
+    //    alternating expired entries in-place during iteration.
+    const EV_CAP = 60;
+    configureTaskSessionBindingsForTests({ maxEvicted: EV_CAP, ttlMs: 100_000, reset: true });
+    const evictedQueue: Array<{ id: string; expiresAt: number }> = [];
+
+    for (let step = 0; step < 600; step++) {
+      const sid = `ev-rot-s-${step}`;
+      const tid = `ev-rot-t-${step}`;
+      const retention = step % 3 === 0 ? 10_000 : 500_000;
+      expect(await bind(sid, tid)).toBe(true);
+      abandonSessionBindings(sid, retention);
+      evictedQueue.push({ id: tid, expiresAt: now + retention });
+
+      while (evictedQueue.length > EV_CAP) {
+        const dropped = evictedQueue.shift() as { id: string; expiresAt: number };
+        expect(isTaskVisibleToSession(dropped.id, 'other')).toBe(true);
+      }
+
+      // Delete an arbitrary middle evicted entry directly.
+      if (step % 4 === 0 && evictedQueue.length > 5) {
+        const midIdx = Math.floor(evictedQueue.length / 2);
+        const [removed] = evictedQueue.splice(midIdx, 1);
+        dropTaskBinding((removed as { id: string }).id);
+        expect(isTaskVisibleToSession((removed as { id: string }).id, 'other')).toBe(true);
+      }
+
+      // Every 100 steps, advance past SWEEP_INTERVAL_MS so sweep() deletes expired entries mid-list.
+      if (step > 0 && step % 100 === 0) {
+        now += 65_000;
+        vi.setSystemTime(now);
+        // Trigger sweep via reserveTaskBinding on an unrelated session.
+        expect(await bind('sweep-trigger', `sweep-${step}`)).toBe(true);
+        dropTaskBinding(`sweep-${step}`);
+
+        for (let i = evictedQueue.length - 1; i >= 0; i--) {
+          const entry = evictedQueue[i] as { id: string; expiresAt: number };
+          if (now >= entry.expiresAt) {
+            expect(isTaskVisibleToSession(entry.id, 'other')).toBe(true);
+            evictedQueue.splice(i, 1);
+          }
+        }
+        const inv = checkTaskSessionBindingInvariantsForTests();
+        expect(inv.ok, `evicted sweep step ${step}: ${inv.errors.join('; ')}`).toBe(true);
+        expect(inv.evictedCount).toBe(evictedQueue.length);
+      }
+    }
+
+    for (const entry of evictedQueue) {
+      expect(isTaskVisibleToSession(entry.id, 'other')).toBe(false);
+    }
+    const finalInv = checkTaskSessionBindingInvariantsForTests();
+    expect(finalInv).toEqual({
+      ok: true,
+      errors: [],
+      evictedCount: evictedQueue.length,
+      terminalDeliveredCount: 0,
+      terminalOtherCount: 0,
+    });
+  });
 });
