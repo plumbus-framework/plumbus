@@ -51,11 +51,24 @@ export function createDatabaseAuditWriter(db: PostgresJsDatabase): AuditWriter {
         return;
       }
       const rows = events.map(toAuditInsertRow);
+      let persistedCount = 0;
       for (let i = 0; i < rows.length; i += MAX_DATABASE_AUDIT_INSERT_CHUNK) {
-        await db
-          .insert(auditRecords)
-          .values(rows.slice(i, i + MAX_DATABASE_AUDIT_INSERT_CHUNK))
-          .onConflictDoNothing({ target: auditRecords.id });
+        const chunk = rows.slice(i, i + MAX_DATABASE_AUDIT_INSERT_CHUNK);
+        try {
+          await db
+            .insert(auditRecords)
+            .values(chunk)
+            .onConflictDoNothing({ target: auditRecords.id });
+          persistedCount += chunk.length;
+        } catch (error) {
+          if (persistedCount > 0) {
+            throw Object.assign(
+              new Error(error instanceof Error ? error.message : String(error), { cause: error }),
+              { persistedCount },
+            );
+          }
+          throw error;
+        }
       }
     },
   };

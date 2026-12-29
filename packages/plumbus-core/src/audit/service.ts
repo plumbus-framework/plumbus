@@ -22,7 +22,7 @@ export function createAuditService(config: AuditServiceConfig): AuditService {
   const { db, auth, component = 'system' } = config;
   const writer = config.writer ?? createDatabaseAuditWriter(db);
 
-  function buildEvent(eventType: string, metadata?: Record<string, unknown>) {
+  function buildEvent(eventType: string, metadata?: Record<string, unknown>, id?: string) {
     const parsedOutcome = auditOutcomeSchema.safeParse(metadata?.outcome ?? 'success');
     if (!parsedOutcome.success) throw createErrorService().validation('Invalid audit outcome');
     const outcome = parsedOutcome.data;
@@ -34,7 +34,7 @@ export function createAuditService(config: AuditServiceConfig): AuditService {
     }
 
     return {
-      id: crypto.randomUUID(),
+      id: id ?? crypto.randomUUID(),
       actor: auth.userId ?? 'anonymous',
       tenantId: auth.tenantId,
       component,
@@ -46,9 +46,23 @@ export function createAuditService(config: AuditServiceConfig): AuditService {
     };
   }
 
+  function getPersistedChunkCount(error: unknown, remaining: number): number {
+    if (error && typeof error === 'object' && 'persistedCount' in error) {
+      const count = (error as { persistedCount?: unknown }).persistedCount;
+      if (typeof count === 'number' && Number.isFinite(count) && count > 0) {
+        return Math.min(remaining, Math.floor(count));
+      }
+    }
+    return 0;
+  }
+
   return {
-    async record(eventType: string, metadata?: Record<string, unknown>): Promise<void> {
-      const event = buildEvent(eventType, metadata);
+    async record(
+      eventType: string,
+      metadata?: Record<string, unknown>,
+      options?: { id?: string },
+    ): Promise<void> {
+      const event = buildEvent(eventType, metadata, options?.id);
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
           await writer.write(event);
@@ -62,15 +76,26 @@ export function createAuditService(config: AuditServiceConfig): AuditService {
 
     async recordMany(entries): Promise<void> {
       if (entries.length === 0) return;
-      const events = entries.map((entry) => buildEvent(entry.eventType, entry.metadata));
+      const events = entries.map((entry) => buildEvent(entry.eventType, entry.metadata, entry.id));
       if (writer.writeMany) {
+        let persistedCount = 0;
         for (let attempt = 0; attempt < 3; attempt++) {
           try {
-            await writer.writeMany(events);
+            await writer.writeMany(events.slice(persistedCount));
             return;
           } catch (error) {
-            if (attempt === 2)
-              throw createErrorService().internal('Audit persistence failed', { cause: error });
+            persistedCount += getPersistedChunkCount(error, events.length - persistedCount);
+            if (attempt === 2) {
+              const failedIndices: number[] = [];
+              for (let idx = persistedCount; idx < events.length; idx++) {
+                failedIndices.push(idx);
+              }
+              throw createErrorService().internal('Audit persistence failed', {
+                cause: error,
+                failedIndices,
+                alreadyRetriedIndividually: false,
+              });
+            }
           }
         }
         return;
@@ -88,11 +113,21 @@ export function createAuditService(config: AuditServiceConfig): AuditService {
           }
         }),
       );
-      const firstRejected = results.find(
-        (result): result is PromiseRejectedResult => result.status === 'rejected',
-      );
-      if (firstRejected) {
-        throw firstRejected.reason;
+      const failedIndices: number[] = [];
+      let firstReason: unknown;
+      for (let idx = 0; idx < results.length; idx++) {
+        const result = results[idx];
+        if (result?.status === 'rejected') {
+          if (failedIndices.length === 0) firstReason = result.reason;
+          failedIndices.push(idx);
+        }
+      }
+      if (failedIndices.length > 0) {
+        throw createErrorService().internal('Audit persistence failed', {
+          cause: firstReason,
+          failedIndices,
+          alreadyRetriedIndividually: true,
+        });
       }
     },
   };

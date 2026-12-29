@@ -428,4 +428,23 @@ describe('createBatchedAuditWriter', () => {
     expect(err).toBeInstanceOf(Error);
     expect((err as Error).message).toBe('Audit persistence failed');
   });
+
+  it('reuses stable caller-supplied IDs across recordMany and record for ON CONFLICT deduplication', async () => {
+    const db = makeMockDb();
+    const audit = createAuditService({
+      db: db as any,
+      auth: { userId: 'u1', roles: [], scopes: [], provider: 'test' },
+    });
+
+    await audit.recordMany?.([
+      { id: 'stable-id-1', eventType: 'event.a', metadata: { n: 1 } },
+      { id: 'stable-id-2', eventType: 'event.b', metadata: { n: 2 } },
+    ]);
+    await audit.record('event.b', { n: 2 }, { id: 'stable-id-2' });
+
+    const batchRows = db.inserted[0] as Array<{ id: string }>;
+    const singleRow = db.inserted[1] as { id: string };
+    expect(batchRows.map((r) => r.id)).toEqual(['stable-id-1', 'stable-id-2']);
+    expect(singleRow.id).toBe('stable-id-2');
+  });
 });

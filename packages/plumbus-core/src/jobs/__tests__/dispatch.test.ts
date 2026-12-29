@@ -447,4 +447,333 @@ describe('publishPendingJobs', () => {
     const published = await publishPendingJobs(db, jobQueue);
     expect(published).toBe(1);
   });
+
+  it('never republishes jobs or throws uncaught when DB finalization fails after full batch publishMany succeeds', async () => {
+    const claimedRows = Array.from({ length: 10 }, (_, i) => ({
+      id: `job-fin-${i}`,
+      capability_domain: 'orders',
+      capability_name: 'processOrder',
+      input_json: { orderId: `o-${i}` },
+      auth_snapshot_json: { userId: 'u1' },
+      tenant_id: 't1',
+      correlation_id: `corr-${i}`,
+      source: 'http',
+      created_at: new Date('2026-01-01T00:00:00Z'),
+      dispatch_attempts: 0,
+    }));
+    let finalizeAttempts = 0;
+    const setPayloads: Record<string, unknown>[] = [];
+    const db = {
+      execute: vi.fn().mockResolvedValue(claimedRows),
+      update: vi.fn().mockReturnValue({
+        set: vi.fn().mockImplementation((payload: Record<string, unknown>) => {
+          setPayloads.push(payload);
+          return {
+            where: vi.fn().mockReturnValue({
+              returning: vi.fn().mockImplementation(async () => {
+                finalizeAttempts++;
+                throw new Error('deadlock detected');
+              }),
+            }),
+          };
+        }),
+      }),
+    } as never;
+
+    const jobQueue = {
+      publish: vi.fn().mockResolvedValue(undefined),
+      publishMany: vi.fn().mockResolvedValue(undefined),
+      subscribe: vi.fn().mockReturnValue(() => {}),
+      close: vi.fn().mockResolvedValue(undefined),
+    };
+    const logger = { error: vi.fn() };
+
+    const published = await publishPendingJobs(db, jobQueue, undefined, 50, logger);
+    expect(published).toBe(0);
+    // Broker already accepted all 10 jobs -> NEVER republished!
+    expect(jobQueue.publishMany).toHaveBeenCalledTimes(1);
+    expect(jobQueue.publish).not.toHaveBeenCalled();
+    // Bounded finalization retries (3 attempts), never treated as broker failure/backoff.
+    expect(finalizeAttempts).toBe(3);
+    expect(setPayloads).toHaveLength(3);
+    expect(setPayloads.every((p) => p.dispatchPending === false)).toBe(true);
+    expect(logger.error).toHaveBeenCalledWith(
+      'Pending job publish finalization failed',
+      expect.objectContaining({ count: 10, error: 'deadlock detected' }),
+    );
+  });
+
+  it('never republishes confirmed jobs and still backs off unresolved jobs when partial-batch DB finalization throws', async () => {
+    const claimedRows = Array.from({ length: 15 }, (_, i) => ({
+      id: `job-part-${i}`,
+      capability_domain: 'orders',
+      capability_name: 'processOrder',
+      input_json: { orderId: `o-${i}` },
+      auth_snapshot_json: { userId: 'u1' },
+      tenant_id: 't1',
+      correlation_id: `corr-${i}`,
+      source: 'http',
+      created_at: new Date('2026-01-01T00:00:00Z'),
+      dispatch_attempts: 0,
+    }));
+    const backoffPayloads: Record<string, unknown>[] = [];
+    const db = {
+      execute: vi.fn().mockResolvedValue(claimedRows),
+      update: vi.fn().mockReturnValue({
+        set: vi.fn().mockImplementation((payload: Record<string, unknown>) => {
+          if (payload.dispatchPending === false) {
+            return {
+              where: vi.fn().mockReturnValue({
+                returning: vi.fn().mockRejectedValue(new Error('connection terminated')),
+              }),
+            };
+          }
+          backoffPayloads.push(payload);
+          return {
+            where: vi.fn().mockResolvedValue({ rowCount: 5 }),
+          };
+        }),
+      }),
+    } as never;
+
+    const jobQueue = {
+      publishMany: vi
+        .fn()
+        .mockRejectedValue(
+          new QueueBatchPublishError(
+            'ETIMEDOUT',
+            10,
+            Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' }),
+            15,
+          ),
+        ),
+      publish: vi.fn().mockResolvedValue(undefined),
+      subscribe: vi.fn().mockReturnValue(() => {}),
+      close: vi.fn().mockResolvedValue(undefined),
+    };
+    const logger = { error: vi.fn() };
+
+    const published = await publishPendingJobs(db, jobQueue, undefined, 50, logger);
+    expect(published).toBe(0);
+    // The 10 confirmed jobs were NOT republished, and unresolved 5 were NOT replayed either.
+    expect(jobQueue.publish).not.toHaveBeenCalled();
+    // Unresolved 5 jobs still received backoff cleanly despite finalization error on the 10 confirmed jobs.
+    expect(backoffPayloads).toHaveLength(1);
+    expect(backoffPayloads[0]).toMatchObject({ dispatchAttempts: 1, dispatchLeaseToken: null });
+    expect(logger.error).toHaveBeenCalledWith(
+      'Pending job publish finalization failed',
+      expect.objectContaining({ count: 10, error: 'connection terminated' }),
+    );
+  });
+
+  it('never adds per-job fallback job to failedItems when DB finalization throws after publish succeeds', async () => {
+    const claimedRows = [
+      {
+        id: 'job-fb-1',
+        capability_domain: 'orders',
+        capability_name: 'processOrder',
+        input_json: { orderId: 'fb-1' },
+        auth_snapshot_json: { userId: 'u1' },
+        tenant_id: 't1',
+        correlation_id: 'corr-fb-1',
+        source: 'http',
+        created_at: new Date('2026-01-01T00:00:00Z'),
+        dispatch_attempts: 0,
+      },
+      {
+        id: 'job-fb-2',
+        capability_domain: 'orders',
+        capability_name: 'processOrder',
+        input_json: { orderId: 'fb-2' },
+        auth_snapshot_json: { userId: 'u1' },
+        tenant_id: 't1',
+        correlation_id: 'corr-fb-2',
+        source: 'http',
+        created_at: new Date('2026-01-01T00:00:00Z'),
+        dispatch_attempts: 0,
+      },
+    ];
+    const setPayloads: Record<string, unknown>[] = [];
+    const db = {
+      execute: vi.fn().mockResolvedValue(claimedRows),
+      update: vi.fn().mockReturnValue({
+        set: vi.fn().mockImplementation((payload: Record<string, unknown>) => {
+          setPayloads.push(payload);
+          return {
+            where: vi.fn().mockReturnValue({
+              returning: vi.fn().mockRejectedValue(new Error('deadlock detected')),
+            }),
+          };
+        }),
+      }),
+    } as never;
+
+    const jobQueue = {
+      publish: vi.fn().mockResolvedValue(undefined),
+      subscribe: vi.fn().mockReturnValue(() => {}),
+      close: vi.fn().mockResolvedValue(undefined),
+    };
+    const logger = { error: vi.fn() };
+
+    const published = await publishPendingJobs(db, jobQueue, undefined, 50, logger);
+    expect(published).toBe(0);
+    expect(jobQueue.publish).toHaveBeenCalledTimes(2);
+    // Only finalization updates (3 retries per job = 6), zero backoff/dispatchAttempts updates!
+    expect(setPayloads).toHaveLength(6);
+    expect(setPayloads.every((p) => p.dispatchPending === false)).toBe(true);
+  });
+
+  it('releases unattempted tail jobs without incrementing dispatchAttempts when chunk 1 times out', async () => {
+    const claimedRows = Array.from({ length: 510 }, (_, i) => ({
+      id: `chunk-job-${i}`,
+      capability_domain: 'orders',
+      capability_name: 'processOrder',
+      input_json: { orderId: `o-${i}` },
+      auth_snapshot_json: { userId: 'u1' },
+      tenant_id: 't1',
+      correlation_id: `corr-${i}`,
+      source: 'http',
+      created_at: new Date('2026-01-01T00:00:00Z'),
+      dispatch_attempts: 2,
+    }));
+    const setPayloads: Record<string, unknown>[] = [];
+    const db = {
+      execute: vi.fn().mockResolvedValue(claimedRows),
+      update: vi.fn().mockReturnValue({
+        set: vi.fn().mockImplementation((payload: Record<string, unknown>) => {
+          setPayloads.push(payload);
+          return { where: vi.fn().mockResolvedValue({ rowCount: 1 }) };
+        }),
+      }),
+    } as never;
+
+    const jobQueue = {
+      publishMany: vi
+        .fn()
+        .mockRejectedValue(
+          new QueueBatchPublishError(
+            'ETIMEDOUT',
+            0,
+            Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' }),
+            500,
+          ),
+        ),
+      publish: vi.fn().mockResolvedValue(undefined),
+      subscribe: vi.fn().mockReturnValue(() => {}),
+      close: vi.fn().mockResolvedValue(undefined),
+    };
+    const logger = { error: vi.fn() };
+
+    const published = await publishPendingJobs(db, jobQueue, undefined, 600, logger);
+    expect(published).toBe(0);
+    expect(jobQueue.publish).not.toHaveBeenCalled();
+    // First update: release unattempted tail (10 jobs) cleanly without incrementing dispatchAttempts.
+    expect(setPayloads[0]).toEqual({
+      dispatchLeaseToken: null,
+      dispatchLeaseExpiresAt: null,
+    });
+    // Second update: backoff only for the 500 attempted chunk-1 jobs.
+    expect(setPayloads[1]).toMatchObject({
+      dispatchAttempts: 3,
+      dispatchLeaseToken: null,
+    });
+    expect(
+      logger.error.mock.calls.filter(([msg]) => msg === 'Job publication pending retry'),
+    ).toHaveLength(500);
+  });
+
+  it('skips batch publishMany and releases leases when lease already expired before publish starts', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
+      const claimedRows = Array.from({ length: 4 }, (_, i) => ({
+        id: `exp-job-${i}`,
+        capability_domain: 'orders',
+        capability_name: 'processOrder',
+        input_json: { orderId: `o-${i}` },
+        auth_snapshot_json: { userId: 'u1' },
+        tenant_id: 't1',
+        correlation_id: `corr-${i}`,
+        source: 'http',
+        created_at: new Date('2026-01-01T00:00:00Z'),
+        dispatch_attempts: 0,
+      }));
+      const setPayloads: Record<string, unknown>[] = [];
+      const db = {
+        execute: vi.fn().mockImplementation(async () => {
+          // Simulate slow claim query exhausting the 10s lease before publishMany runs
+          vi.advanceTimersByTime(10_500);
+          return claimedRows;
+        }),
+        update: vi.fn().mockReturnValue({
+          set: vi.fn().mockImplementation((payload: Record<string, unknown>) => {
+            setPayloads.push(payload);
+            return { where: vi.fn().mockResolvedValue({ rowCount: 4 }) };
+          }),
+        }),
+      } as never;
+
+      const jobQueue = {
+        publish: vi.fn().mockResolvedValue(undefined),
+        publishMany: vi.fn().mockResolvedValue(undefined),
+        subscribe: vi.fn().mockReturnValue(() => {}),
+        close: vi.fn().mockResolvedValue(undefined),
+      };
+
+      const published = await publishPendingJobs(db, jobQueue, undefined, 50, console, {
+        leaseDurationMs: 10_000,
+      });
+      expect(published).toBe(0);
+      expect(jobQueue.publishMany).not.toHaveBeenCalled();
+      expect(jobQueue.publish).not.toHaveBeenCalled();
+      expect(setPayloads).toEqual([{ dispatchLeaseToken: null, dispatchLeaseExpiresAt: null }]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('skips batch publishMany and releases leases when shutdown abort fires before publish starts', async () => {
+    const claimedRows = Array.from({ length: 4 }, (_, i) => ({
+      id: `abort-job-${i}`,
+      capability_domain: 'orders',
+      capability_name: 'processOrder',
+      input_json: { orderId: `o-${i}` },
+      auth_snapshot_json: { userId: 'u1' },
+      tenant_id: 't1',
+      correlation_id: `corr-${i}`,
+      source: 'http',
+      created_at: new Date('2026-01-01T00:00:00Z'),
+      dispatch_attempts: 0,
+    }));
+    const controller = new AbortController();
+    const setPayloads: Record<string, unknown>[] = [];
+    const db = {
+      execute: vi.fn().mockImplementation(async () => {
+        // Shutdown abort triggers while claim query is in flight
+        controller.abort();
+        return claimedRows;
+      }),
+      update: vi.fn().mockReturnValue({
+        set: vi.fn().mockImplementation((payload: Record<string, unknown>) => {
+          setPayloads.push(payload);
+          return { where: vi.fn().mockResolvedValue({ rowCount: 4 }) };
+        }),
+      }),
+    } as never;
+
+    const jobQueue = {
+      publish: vi.fn().mockResolvedValue(undefined),
+      publishMany: vi.fn().mockResolvedValue(undefined),
+      subscribe: vi.fn().mockReturnValue(() => {}),
+      close: vi.fn().mockResolvedValue(undefined),
+    };
+
+    const published = await publishPendingJobs(db, jobQueue, undefined, 50, console, {
+      signal: controller.signal,
+    });
+    expect(published).toBe(0);
+    expect(jobQueue.publishMany).not.toHaveBeenCalled();
+    expect(jobQueue.publish).not.toHaveBeenCalled();
+    expect(setPayloads).toEqual([{ dispatchLeaseToken: null, dispatchLeaseExpiresAt: null }]);
+  });
 });

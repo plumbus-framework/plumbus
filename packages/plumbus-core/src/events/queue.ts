@@ -24,16 +24,23 @@ export interface EventQueue {
 /**
  * Thrown by batched queue publish implementations (such as `RedisQueue.publishMany`)
  * when a multi-chunk publish fails partway through, carrying the exact count of
- * leading envelopes already confirmed by the broker so callers never republish them.
+ * leading envelopes already confirmed by the broker so callers never republish them,
+ * plus the attempted chunk boundary (`attemptedCount`) so unattempted tail chunks
+ * are never penalized or dead-lettered.
  */
 export class QueueBatchPublishError extends DataInternalError {
   readonly publishedCount: number;
+  readonly attemptedCount?: number;
   override readonly cause: unknown;
 
-  constructor(message: string, publishedCount: number, cause: unknown) {
-    super(message, { publishedCount });
+  constructor(message: string, publishedCount: number, cause: unknown, attemptedCount?: number) {
+    super(message, {
+      publishedCount,
+      ...(attemptedCount !== undefined ? { attemptedCount } : {}),
+    });
     this.name = 'QueueBatchPublishError';
     this.publishedCount = publishedCount;
+    this.attemptedCount = attemptedCount;
     this.cause = cause;
   }
 }
@@ -53,6 +60,29 @@ export function getConfirmedPublishedCount(err: unknown, total: number): number 
     }
   }
   return 0;
+}
+
+/**
+ * Extract the total number of leading envelopes attempted by `publishMany`
+ * before an error occurred (always clamped to `[confirmedCount, total]`).
+ * Defaults to `total` when the error does not report a chunk boundary.
+ */
+export function getAttemptedPublishCount(
+  err: unknown,
+  total: number,
+  confirmedCount: number,
+): number {
+  const minCount = Math.max(0, Math.min(total, Math.floor(confirmedCount)));
+  let raw: unknown;
+  if (err instanceof QueueBatchPublishError) {
+    raw = err.attemptedCount;
+  } else if (err && typeof err === 'object' && 'attemptedCount' in err) {
+    raw = (err as { attemptedCount?: unknown }).attemptedCount;
+  }
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return Math.max(minCount, Math.min(total, Math.floor(raw)));
+  }
+  return total;
 }
 
 const AMBIGUOUS_PUBLISH_CODES = new Set([
@@ -502,14 +532,16 @@ export function createRedisQueue(client: RedisClient, config?: RedisQueueOptions
       let publishedCount = 0;
       for (let i = 0; i < payloads.length; i += MAX_LPUSH_BATCH) {
         const chunk = payloads.slice(i, i + MAX_LPUSH_BATCH);
+        const attemptedCount = publishedCount + chunk.length;
         try {
           await client.lpush(queueKey, ...chunk);
-          publishedCount += chunk.length;
+          publishedCount = attemptedCount;
         } catch (err) {
           throw new QueueBatchPublishError(
             err instanceof Error ? err.message : String(err),
             publishedCount,
             err,
+            attemptedCount,
           );
         }
       }

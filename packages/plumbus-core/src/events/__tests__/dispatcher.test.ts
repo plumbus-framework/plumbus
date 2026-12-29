@@ -1,6 +1,7 @@
 import type { SQL } from 'drizzle-orm';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import { describe, expect, it, vi } from 'vitest';
+import { createAuditService } from '../../audit/service.js';
 import { createPlumbusMetrics } from '../../observability/metrics.js';
 import { createOutboxDispatcher } from '../dispatcher.js';
 import { recordPipelineAuditBatch } from '../pipeline-audit.js';
@@ -1097,6 +1098,358 @@ describe('OutboxDispatcher', () => {
     expect(logger.error).toHaveBeenCalledWith(
       'Event pipeline audit write failed',
       expect.objectContaining({ eventId: 'bad' }),
+    );
+  });
+
+  it('does not dead-letter or consume retries on unattempted chunk 2 events when chunk 1 times out on final retry', async () => {
+    // 520 events all on their final retry attempt (retryCount = '4', maxRetries = 5)
+    const rows = Array.from({ length: 520 }, (_, i) => ({
+      ...makeRow(`chunk-timeout-${i}`),
+      status: 'retry',
+      retryCount: '4',
+    }));
+    const dlqUpdatedIds: string[] = [];
+    const dlqInsertedEventIds: string[] = [];
+    const releasedPendingIds: string[] = [];
+    const retryUpdatedIds: string[] = [];
+
+    const makeUpdateMock = () =>
+      vi.fn().mockReturnValue({
+        set: vi.fn().mockImplementation((values: Record<string, unknown>) => ({
+          where: vi.fn().mockImplementation((condition: SQL) => {
+            const { sql: querySql, params } = new PgDialect().sqlToQuery(condition);
+            const ids = params.filter(
+              (p): p is string => typeof p === 'string' && p.startsWith('chunk-timeout-'),
+            );
+            if (values.status === 'dead_lettered') dlqUpdatedIds.push(...ids);
+            else if (values.status === 'pending' && !querySql.includes('<'))
+              releasedPendingIds.push(...ids);
+            else if (values.status === 'retry') retryUpdatedIds.push(...ids);
+            return Object.assign(Promise.resolve({ rowCount: ids.length }), {
+              returning: vi.fn().mockResolvedValue(ids.map((id) => ({ id }))),
+            });
+          }),
+        })),
+      });
+
+    const db = {
+      execute: vi.fn().mockResolvedValueOnce(rows),
+      update: makeUpdateMock(),
+      transaction: vi.fn().mockImplementation(async (fn: (tx: any) => Promise<unknown>) =>
+        fn({
+          update: makeUpdateMock(),
+          insert: vi.fn().mockReturnValue({
+            values: vi.fn().mockImplementation(async (vals: any) => {
+              const list = Array.isArray(vals) ? vals : [vals];
+              for (const entry of list) dlqInsertedEventIds.push(entry.eventId);
+            }),
+          }),
+        }),
+      ),
+    } as any;
+
+    const queue = {
+      publishMany: vi
+        .fn()
+        .mockRejectedValue(
+          new QueueBatchPublishError(
+            'ETIMEDOUT',
+            0,
+            Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' }),
+            500,
+          ),
+        ),
+      publish: vi.fn().mockResolvedValue(undefined),
+      subscribe: vi.fn().mockReturnValue(() => {}),
+      close: vi.fn(),
+    };
+    const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+
+    const dispatcher = createOutboxDispatcher({
+      db,
+      queue,
+      batchSize: 600,
+      maxRetries: 5,
+      logger,
+    });
+    const count = await dispatcher.poll();
+
+    expect(count).toBe(0);
+    expect(queue.publish).not.toHaveBeenCalled();
+    // Chunk 1 (indices 0..499) was attempted and timed out on final attempt -> dead-lettered
+    expect(dlqUpdatedIds).toHaveLength(500);
+    expect(dlqInsertedEventIds).toHaveLength(500);
+    expect(dlqUpdatedIds[0]).toBe('chunk-timeout-0');
+    expect(dlqUpdatedIds[499]).toBe('chunk-timeout-499');
+    // Chunk 2 (indices 500..519) was NEVER attempted -> released to pending, NOT dead-lettered, retryCount untouched!
+    expect(releasedPendingIds).toHaveLength(20);
+    expect(releasedPendingIds[0]).toBe('chunk-timeout-500');
+    expect(releasedPendingIds[19]).toBe('chunk-timeout-519');
+    expect(retryUpdatedIds).toHaveLength(0);
+  });
+
+  it('skips batch publishMany and releases claimed rows when lease expires during pre-publish audit write', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
+      const rows = Array.from({ length: 4 }, (_, i) => makeRow(`exp-batch-${i}`));
+      const releasedIds: string[] = [];
+
+      const db = {
+        execute: vi.fn().mockResolvedValueOnce(rows),
+        update: vi.fn().mockReturnValue({
+          set: vi.fn().mockImplementation((values: Record<string, unknown>) => ({
+            where: vi.fn().mockImplementation((condition: SQL) => {
+              const { sql: querySql, params } = new PgDialect().sqlToQuery(condition);
+              const ids = params.filter(
+                (p): p is string => typeof p === 'string' && p.startsWith('exp-batch-'),
+              );
+              if (values.status === 'pending' && !querySql.includes('<')) {
+                releasedIds.push(...ids);
+              }
+              return Object.assign(Promise.resolve({ rowCount: ids.length }), {
+                returning: vi.fn().mockResolvedValue(ids.map((id) => ({ id }))),
+              });
+            }),
+          })),
+        }),
+      } as any;
+
+      const audit = {
+        record: vi.fn().mockResolvedValue(undefined),
+        recordMany: vi.fn().mockImplementation(async () => {
+          // Slow audit write exhausts the 10s claimTimeoutMs before publishMany starts
+          vi.advanceTimersByTime(10_500);
+        }),
+      };
+      const queue = {
+        publish: vi.fn().mockResolvedValue(undefined),
+        publishMany: vi.fn().mockResolvedValue(undefined),
+        subscribe: vi.fn().mockReturnValue(() => {}),
+        close: vi.fn(),
+      };
+
+      const dispatcher = createOutboxDispatcher({
+        db,
+        queue,
+        audit,
+        claimTimeoutMs: 10_000,
+      });
+      const count = await dispatcher.poll();
+
+      expect(count).toBe(0);
+      expect(queue.publishMany).not.toHaveBeenCalled();
+      expect(queue.publish).not.toHaveBeenCalled();
+      expect(releasedIds).toEqual(['exp-batch-0', 'exp-batch-1', 'exp-batch-2', 'exp-batch-3']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('skips batch publishMany and releases claimed rows when shutdown abort fires before publish starts', async () => {
+    const rows = Array.from({ length: 4 }, (_, i) => makeRow(`abort-batch-${i}`));
+    const releasedIds: string[] = [];
+    const controller = new AbortController();
+
+    const db = {
+      execute: vi.fn().mockResolvedValueOnce(rows),
+      update: vi.fn().mockReturnValue({
+        set: vi.fn().mockImplementation((values: Record<string, unknown>) => ({
+          where: vi.fn().mockImplementation((condition: SQL) => {
+            const { sql: querySql, params } = new PgDialect().sqlToQuery(condition);
+            const ids = params.filter(
+              (p): p is string => typeof p === 'string' && p.startsWith('abort-batch-'),
+            );
+            if (values.status === 'pending' && !querySql.includes('<')) {
+              releasedIds.push(...ids);
+            }
+            return Object.assign(Promise.resolve({ rowCount: ids.length }), {
+              returning: vi.fn().mockResolvedValue(ids.map((id) => ({ id }))),
+            });
+          }),
+        })),
+      }),
+    } as any;
+
+    const audit = {
+      record: vi.fn().mockResolvedValue(undefined),
+      recordMany: vi.fn().mockImplementation(async () => {
+        // Shutdown abort triggers during attempt audit write
+        controller.abort();
+      }),
+    };
+    const queue = {
+      publish: vi.fn().mockResolvedValue(undefined),
+      publishMany: vi.fn().mockResolvedValue(undefined),
+      subscribe: vi.fn().mockReturnValue(() => {}),
+      close: vi.fn(),
+    };
+
+    const dispatcher = createOutboxDispatcher({
+      db,
+      queue,
+      audit,
+      signal: controller.signal,
+    });
+    const count = await dispatcher.poll();
+
+    expect(count).toBe(0);
+    expect(queue.publishMany).not.toHaveBeenCalled();
+    expect(queue.publish).not.toHaveBeenCalled();
+    expect(releasedIds).toEqual([
+      'abort-batch-0',
+      'abort-batch-1',
+      'abort-batch-2',
+      'abort-batch-3',
+    ]);
+  });
+
+  it('recordPipelineAuditBatch never duplicates already-written entry 1 when entry 2 fails on a writer without writeMany', async () => {
+    const writtenEventIds: string[] = [];
+    const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const writer = {
+      write: vi.fn().mockImplementation(async (event: { metadata?: Record<string, unknown> }) => {
+        const eventId = String(event.metadata?.eventId);
+        if (eventId === 'evt-2') {
+          throw new Error('writer rejected evt-2');
+        }
+        writtenEventIds.push(eventId);
+      }),
+    };
+    const audit = createAuditService({
+      db: {} as never,
+      auth: { userId: 'worker', roles: ['system'], scopes: [], provider: 'worker' },
+      component: 'event-worker',
+      writer,
+    });
+
+    await recordPipelineAuditBatch(audit, logger, [
+      { action: 'event.dispatch.attempt', metadata: { eventId: 'evt-1' } },
+      { action: 'event.dispatch.attempt', metadata: { eventId: 'evt-2' } },
+    ]);
+
+    // Entry 1 succeeded once and was NEVER duplicated on fallback!
+    expect(writtenEventIds).toEqual(['evt-1']);
+    expect(logger.error).toHaveBeenCalledWith(
+      'Event pipeline audit write failed',
+      expect.objectContaining({ eventId: 'evt-2' }),
+    );
+  });
+
+  it('recordPipelineAuditBatch reuses stable IDs on writeMany fallback so ON CONFLICT deduplicates partial writes', async () => {
+    const persistedById = new Map<string, string>();
+    const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const writer = {
+      writeMany: vi
+        .fn()
+        .mockImplementation(
+          async (events: Array<{ id?: string; metadata?: Record<string, unknown> }>) => {
+            // Simulate entry 1 persisting before an ambiguous failure on entry 2
+            const first = events[0];
+            if (first?.id && !persistedById.has(first.id)) {
+              persistedById.set(first.id, String(first.metadata?.eventId));
+            }
+            throw new Error('partial writeMany failure');
+          },
+        ),
+      write: vi
+        .fn()
+        .mockImplementation(async (event: { id?: string; metadata?: Record<string, unknown> }) => {
+          const eventId = String(event.metadata?.eventId);
+          if (eventId === 'evt-2') {
+            throw new Error('evt-2 rejected');
+          }
+          // Emulate PostgreSQL ON CONFLICT (id) DO NOTHING
+          if (event.id && !persistedById.has(event.id)) {
+            persistedById.set(event.id, eventId);
+          }
+        }),
+    };
+    const audit = createAuditService({
+      db: {} as never,
+      auth: { userId: 'worker', roles: ['system'], scopes: [], provider: 'worker' },
+      component: 'event-worker',
+      writer,
+    });
+
+    await recordPipelineAuditBatch(audit, logger, [
+      { action: 'event.dispatch.attempt', metadata: { eventId: 'evt-1' } },
+      { action: 'event.dispatch.attempt', metadata: { eventId: 'evt-2' } },
+    ]);
+
+    // Entry 1 has the exact same ID on fallback, so only 1 row exists in the store (no duplicate!)
+    expect(Array.from(persistedById.values())).toEqual(['evt-1']);
+    const batchFirstId = writer.writeMany.mock.calls[0]?.[0]?.[0]?.id;
+    const fallbackFirstCall = writer.write.mock.calls.find(
+      ([ev]) => ev.metadata?.eventId === 'evt-1',
+    );
+    expect(batchFirstId).toBeDefined();
+    expect(fallbackFirstCall?.[0]?.id).toBe(batchFirstId);
+  });
+
+  it('preserves event.dispatch.failed audits for earlier committed retry groups when a later retry group update fails', async () => {
+    const row1 = { ...makeRow('grp-1'), retryCount: '0' };
+    const row2 = { ...makeRow('grp-2'), retryCount: '1' };
+    const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    let retryUpdateCall = 0;
+
+    const db = {
+      execute: vi.fn().mockResolvedValueOnce([row1, row2]),
+      update: vi.fn().mockReturnValue({
+        set: vi.fn().mockImplementation((values: Record<string, unknown>) => ({
+          where: vi.fn().mockImplementation((condition: SQL) => {
+            const { params } = new PgDialect().sqlToQuery(condition);
+            const ids = params.filter(
+              (p): p is string => typeof p === 'string' && p.startsWith('grp-'),
+            );
+            if (values.status === 'retry') {
+              retryUpdateCall++;
+              if (retryUpdateCall === 2) {
+                return {
+                  returning: vi.fn().mockRejectedValue(new Error('group 2 db error')),
+                };
+              }
+            }
+            return Object.assign(Promise.resolve({ rowCount: ids.length }), {
+              returning: vi.fn().mockResolvedValue(ids.map((id) => ({ id }))),
+            });
+          }),
+        })),
+      }),
+    } as any;
+
+    const queue = {
+      publishMany: vi
+        .fn()
+        .mockRejectedValue(Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' })),
+      publish: vi.fn().mockResolvedValue(undefined),
+      subscribe: vi.fn().mockReturnValue(() => {}),
+      close: vi.fn(),
+    };
+    const recordedAudits: Array<{ eventType: string; metadata?: Record<string, unknown> }> = [];
+    const audit = {
+      record: vi
+        .fn()
+        .mockImplementation(async (eventType: string, metadata?: Record<string, unknown>) => {
+          recordedAudits.push({ eventType, metadata });
+        }),
+      recordMany: vi.fn().mockImplementation(async (entries: any[]) => {
+        recordedAudits.push(...entries);
+      }),
+    };
+
+    const dispatcher = createOutboxDispatcher({ db, queue, maxRetries: 5, audit, logger });
+    await dispatcher.poll();
+
+    const failedAudits = recordedAudits.filter((a) => a.eventType === 'event.dispatch.failed');
+    expect(failedAudits).toHaveLength(1);
+    expect(failedAudits[0]?.metadata).toMatchObject({
+      eventId: 'grp-1',
+      disposition: 'retry',
+    });
+    expect(logger.error).toHaveBeenCalledWith(
+      'Outbox retry status update failed',
+      expect.objectContaining({ count: 1, error: 'group 2 db error' }),
     );
   });
 });

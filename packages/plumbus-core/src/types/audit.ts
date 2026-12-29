@@ -30,11 +30,20 @@ export interface AuditWriter {
   writeMany?(events: AuditEvent[]): Promise<void>;
 }
 
+export interface AuditRecordOptions {
+  /** Optional stable id for idempotent writes/retries. */
+  id?: string;
+}
+
 // ── Audit Service ──
 export interface AuditService {
-  record(eventType: string, metadata?: Record<string, unknown>): Promise<void>;
+  record(
+    eventType: string,
+    metadata?: Record<string, unknown>,
+    options?: AuditRecordOptions,
+  ): Promise<void>;
   /** Optional batched record for writing multiple audit entries in a single round-trip. */
   recordMany?(
-    entries: Array<{ eventType: string; metadata?: Record<string, unknown> }>,
+    entries: Array<{ id?: string; eventType: string; metadata?: Record<string, unknown> }>,
   ): Promise<void>;
 }

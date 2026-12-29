@@ -6,7 +6,12 @@ import type { EventEnvelope } from '../types/event.js';
 import { deadLetterTable, outboxTable } from './outbox.js';
 import type { PlumbusMetrics } from '../observability/metrics.js';
 import { type PipelineAuditEntry, recordPipelineAuditBatch } from './pipeline-audit.js';
-import { type EventQueue, getConfirmedPublishedCount, isAmbiguousPublishError } from './queue.js';
+import {
+  type EventQueue,
+  getAttemptedPublishCount,
+  getConfirmedPublishedCount,
+  isAmbiguousPublishError,
+} from './queue.js';
 
 export interface DispatcherConfig {
   db: PostgresJsDatabase;
@@ -41,6 +46,8 @@ export interface DispatcherConfig {
    * (default: min(10_000, max(1_000, floor(claimTimeoutMs / 4)))).
    */
   pendingCountIntervalMs?: number;
+  /** Optional abort signal to halt publishing cleanly during shutdown. */
+  signal?: AbortSignal;
   /** Receives audit write and poll failures (default: console) */
   logger?: LoggerService;
 }
@@ -156,6 +163,7 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
     drainWhileFull = queue.durable === true,
     metrics,
     audit,
+    signal,
     logger,
   } = config;
   const staleReclaimIntervalMs = Math.max(1000, Math.floor(claimTimeoutMs / 4));
@@ -165,10 +173,15 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
   let drainImmediate: ReturnType<typeof setImmediate> | null = null;
   let drainTimer: ReturnType<typeof setTimeout> | null = null;
   let running = false;
+  let stopRequested = false;
   let polling = false;
   let lastStaleReclaimAt = -Infinity;
   let lastPendingCountAt = -Infinity;
   let lastPollHadMore = false;
+
+  function isAborted(): boolean {
+    return Boolean(signal?.aborted || stopRequested);
+  }
 
   /** Compute exponential backoff delay: min(base * 2^attempt, max) */
   function computeBackoff(attempt: number): number {
@@ -386,7 +399,9 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
 
       // Record dispatch attempt audits as one batch BEFORE publishing so a
       // crash or failed DB update after publish never drops attempt history.
-      if (audit) {
+      // Skip attempt audits if shutdown abort or lease exhaustion already happened.
+      const preAuditAbortedOrExpired = isAborted() || Date.now() >= claimDeadlineMs;
+      if (audit && !preAuditAbortedOrExpired) {
         await recordPipelineAuditBatch(
           audit,
           logger,
@@ -426,17 +441,24 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
         const unattempted: OutboxRow[] = [];
         let remainingItems = items;
 
-        if (items.length > 1 && queue.publishMany) {
+        if (preAuditAbortedOrExpired || isAborted() || Date.now() >= claimDeadlineMs) {
+          for (const item of items) {
+            unattempted.push(item.row);
+          }
+          remainingItems = [];
+        } else if (items.length > 1 && queue.publishMany) {
           try {
             await queue.publishMany(items.map((item) => item.envelope));
             for (const item of items) succeeded.push(item.row);
             remainingItems = [];
           } catch (err) {
             const confirmedCount = getConfirmedPublishedCount(err, items.length);
+            const attemptedCount = getAttemptedPublishCount(err, items.length, confirmedCount);
             const ambiguous = isAmbiguousPublishError(err);
             const details = {
               batchSize: items.length,
               confirmedCount,
+              attemptedCount,
               ambiguous,
               error: err instanceof Error ? err.message : String(err),
             };
@@ -447,18 +469,23 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
               const item = items[i];
               if (item) succeeded.push(item.row);
             }
-            const unresolved = items.slice(confirmedCount);
             if (ambiguous) {
               // Ambiguous timeout/connection error: do not blindly replay the failing
-              // chunk row-by-row; transition unresolved rows to retry/DLQ with backoff.
-              for (const item of unresolved) {
-                failed.push({ row: item.row, error: err });
+              // chunk row-by-row; transition only the attempted chunk slice to retry/DLQ
+              // and release unattempted tail chunks cleanly without consuming retries.
+              for (let i = confirmedCount; i < attemptedCount; i++) {
+                const item = items[i];
+                if (item) failed.push({ row: item.row, error: err });
+              }
+              for (let i = attemptedCount; i < items.length; i++) {
+                const item = items[i];
+                if (item) unattempted.push(item.row);
               }
               remainingItems = [];
             } else {
               // Definite non-ambiguous rejection (e.g. serialization or poison row):
               // isolate by falling back to per-row publish for unresolved rows only.
-              remainingItems = unresolved;
+              remainingItems = items.slice(confirmedCount);
             }
           }
         }
@@ -467,7 +494,7 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
           for (let idx = 0; idx < remainingItems.length; idx++) {
             const item = remainingItems[idx];
             if (!item) continue;
-            if (Date.now() >= claimDeadlineMs) {
+            if (isAborted() || Date.now() >= claimDeadlineMs) {
               for (let j = idx; j < remainingItems.length; j++) {
                 const rest = remainingItems[j];
                 if (rest) unattempted.push(rest.row);
@@ -659,10 +686,8 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
               group.ids.push(row.id);
             }
 
-            try {
-              const matchedIds = new Set<string>();
-              let hasReturningResult = false;
-              for (const group of retryGroups.values()) {
+            for (const group of retryGroups.values()) {
+              try {
                 const updatedIds = await executeFencedUpdate(
                   db,
                   {
@@ -675,24 +700,19 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
                   claimTimestamp,
                 );
                 if (updatedIds !== null) {
-                  hasReturningResult = true;
-                  for (const id of updatedIds) matchedIds.add(id);
+                  for (const id of updatedIds) confirmedRetryIds.add(id);
+                } else {
+                  for (const id of group.ids) confirmedRetryIds.add(id);
                 }
+              } catch (err) {
+                hadFinalizationError = true;
+                const details = {
+                  count: group.ids.length,
+                  error: err instanceof Error ? err.message : String(err),
+                };
+                if (logger) logger.error('Outbox retry status update failed', details);
+                else console.error('[plumbus] outbox retry status update failed', details);
               }
-              const confirmedRetry = hasReturningResult
-                ? toRetry.filter(({ row }) => matchedIds.has(row.id))
-                : toRetry;
-              for (const { row } of confirmedRetry) {
-                confirmedRetryIds.add(row.id);
-              }
-            } catch (err) {
-              hadFinalizationError = true;
-              const details = {
-                count: toRetry.length,
-                error: err instanceof Error ? err.message : String(err),
-              };
-              if (logger) logger.error('Outbox retry status update failed', details);
-              else console.error('[plumbus] outbox retry status update failed', details);
             }
           }
 
@@ -805,6 +825,7 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
     start(): void {
       if (running) return;
       running = true;
+      stopRequested = false;
       timer = setInterval(() => tick(0), pollIntervalMs);
       tick(0);
     },
@@ -812,6 +833,7 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
     /** Stop the background polling loop */
     stop(): void {
       running = false;
+      stopRequested = true;
       clearDrainHandles();
       if (timer) {
         clearInterval(timer);

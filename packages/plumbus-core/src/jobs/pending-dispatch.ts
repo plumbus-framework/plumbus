@@ -9,6 +9,7 @@ import type { LoggerService } from '../types/context.js';
 import type { EventEnvelope } from '../types/event.js';
 import {
   type EventQueue,
+  getAttemptedPublishCount,
   getConfirmedPublishedCount,
   isAmbiguousPublishError,
 } from '../events/index.js';
@@ -83,6 +84,7 @@ export async function persistJobIntent(options: DispatchJobOptions): Promise<str
 
 const DEFAULT_DISPATCH_LEASE_MS = 30_000;
 const DISPATCH_LEASE_DEADLINE_RATIO = 0.75;
+const FINALIZE_UPDATE_MAX_ATTEMPTS = 3;
 
 export interface PublishPendingJobsOptions {
   /** Dispatch lease duration in milliseconds (default: 30_000). */
@@ -128,6 +130,28 @@ async function finalizePublishedJobs(
     return result.length;
   }
   return ids.length;
+}
+
+async function finalizePublishedJobsWithRetry(
+  db: PostgresJsDatabase,
+  ids: string[],
+  token: string,
+  logger: Pick<LoggerService, 'error'>,
+): Promise<number> {
+  if (ids.length === 0) return 0;
+  for (let attempt = 0; attempt < FINALIZE_UPDATE_MAX_ATTEMPTS; attempt++) {
+    try {
+      return await finalizePublishedJobs(db, ids, token);
+    } catch (err) {
+      if (attempt === FINALIZE_UPDATE_MAX_ATTEMPTS - 1) {
+        logger.error('Pending job publish finalization failed', {
+          count: ids.length,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
+  return 0;
 }
 
 /** Bounded, leased publication recovery. Duplicate wakes retain the same job ID. */
@@ -208,46 +232,58 @@ export async function publishPendingJobs(
   const failedItems: Array<{ id: string; dispatchAttempts: number }> = [];
   const unattemptedIds: string[] = [];
   let remainingItems = items;
+  let confirmedBatchIds: string[] = [];
 
-  if (items.length > 1 && queue.publishMany) {
+  if (options?.signal?.aborted || Date.now() >= leaseDeadlineMs) {
+    for (const item of items) {
+      unattemptedIds.push(item.id);
+    }
+    remainingItems = [];
+  } else if (items.length > 1 && queue.publishMany) {
     try {
       await queue.publishMany(items.map((item) => item.envelope));
-      publishedCount += await finalizePublishedJobs(
-        db,
-        items.map((item) => item.id),
-        token,
-      );
+      confirmedBatchIds = items.map((item) => item.id);
       remainingItems = [];
     } catch (err) {
       const confirmedCount = getConfirmedPublishedCount(err, items.length);
+      const attemptedCount = getAttemptedPublishCount(err, items.length, confirmedCount);
       const ambiguous = isAmbiguousPublishError(err);
       logger.error('Pending job batch publish failed', {
         batchSize: items.length,
         confirmedCount,
+        attemptedCount,
         ambiguous,
         error: err instanceof Error ? err.message : String(err),
       });
       if (confirmedCount > 0) {
-        publishedCount += await finalizePublishedJobs(
-          db,
-          items.slice(0, confirmedCount).map((item) => item.id),
-          token,
-        );
+        confirmedBatchIds = items.slice(0, confirmedCount).map((item) => item.id);
       }
-      const unresolved = items.slice(confirmedCount);
       if (ambiguous) {
-        // Ambiguous timeout/connection error: back off and retry unresolved jobs
-        // rather than blindly replaying per-job publishes across the batch.
-        for (const item of unresolved) {
-          failedItems.push({ id: item.id, dispatchAttempts: item.dispatchAttempts });
+        // Ambiguous timeout/connection error: back off only the attempted chunk
+        // slice; release any unattempted tail chunks without burning attempts.
+        for (let i = confirmedCount; i < attemptedCount; i++) {
+          const item = items[i];
+          if (item) {
+            failedItems.push({ id: item.id, dispatchAttempts: item.dispatchAttempts });
+          }
+        }
+        for (let i = attemptedCount; i < items.length; i++) {
+          const item = items[i];
+          if (item) unattemptedIds.push(item.id);
         }
         remainingItems = [];
       } else {
         // Definite non-ambiguous rejection: fall back to per-job publish for
         // unresolved rows only, finalizing each successful job incrementally.
-        remainingItems = unresolved;
+        remainingItems = items.slice(confirmedCount);
       }
     }
+  }
+
+  // Finalize broker-confirmed batch jobs separately from broker publication so
+  // DB deadlocks or connection drops never trigger republishing or failure backoff.
+  if (confirmedBatchIds.length > 0) {
+    publishedCount += await finalizePublishedJobsWithRetry(db, confirmedBatchIds, token, logger);
   }
 
   if (remainingItems.length > 0) {
@@ -261,28 +297,39 @@ export async function publishPendingJobs(
         }
         break;
       }
+      let published = false;
       try {
         await queue.publish(item.envelope);
-        publishedCount += await finalizePublishedJobs(db, [item.id], token);
+        published = true;
       } catch {
         failedItems.push({ id: item.id, dispatchAttempts: item.dispatchAttempts });
+      }
+      if (published) {
+        publishedCount += await finalizePublishedJobsWithRetry(db, [item.id], token, logger);
       }
     }
   }
 
   if (unattemptedIds.length > 0) {
     const firstId = unattemptedIds[0];
-    await db
-      .update(jobExecutionsTable)
-      .set({ dispatchLeaseToken: null, dispatchLeaseExpiresAt: null })
-      .where(
-        and(
-          unattemptedIds.length === 1 && firstId
-            ? eq(jobExecutionsTable.id, firstId)
-            : inArray(jobExecutionsTable.id, unattemptedIds),
-          eq(jobExecutionsTable.dispatchLeaseToken, token),
-        ),
-      );
+    try {
+      await db
+        .update(jobExecutionsTable)
+        .set({ dispatchLeaseToken: null, dispatchLeaseExpiresAt: null })
+        .where(
+          and(
+            unattemptedIds.length === 1 && firstId
+              ? eq(jobExecutionsTable.id, firstId)
+              : inArray(jobExecutionsTable.id, unattemptedIds),
+            eq(jobExecutionsTable.dispatchLeaseToken, token),
+          ),
+        );
+    } catch (err) {
+      logger.error('Pending job unattempted lease release failed', {
+        count: unattemptedIds.length,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 
   if (failedItems.length > 0) {
@@ -302,24 +349,31 @@ export async function publishPendingJobs(
     const nowMs = Date.now();
     for (const [dispatchAttempts, ids] of retryGroups) {
       const firstId = ids[0];
-      await db
-        .update(jobExecutionsTable)
-        .set({
-          dispatchLeaseToken: null,
-          dispatchLeaseExpiresAt: null,
-          dispatchAttempts: dispatchAttempts + 1,
-          dispatchAfter: new Date(
-            nowMs + Math.min(60000, 1000 * 2 ** Math.min(dispatchAttempts, 6)),
-          ),
-        })
-        .where(
-          and(
-            ids.length === 1 && firstId
-              ? eq(jobExecutionsTable.id, firstId)
-              : inArray(jobExecutionsTable.id, ids),
-            eq(jobExecutionsTable.dispatchLeaseToken, token),
-          ),
-        );
+      try {
+        await db
+          .update(jobExecutionsTable)
+          .set({
+            dispatchLeaseToken: null,
+            dispatchLeaseExpiresAt: null,
+            dispatchAttempts: dispatchAttempts + 1,
+            dispatchAfter: new Date(
+              nowMs + Math.min(60000, 1000 * 2 ** Math.min(dispatchAttempts, 6)),
+            ),
+          })
+          .where(
+            and(
+              ids.length === 1 && firstId
+                ? eq(jobExecutionsTable.id, firstId)
+                : inArray(jobExecutionsTable.id, ids),
+              eq(jobExecutionsTable.dispatchLeaseToken, token),
+            ),
+          );
+      } catch (err) {
+        logger.error('Pending job retry backoff update failed', {
+          count: ids.length,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     }
   }
 

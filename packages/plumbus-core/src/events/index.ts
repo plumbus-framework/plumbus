@@ -31,6 +31,7 @@ export type { IdempotencyService } from './idempotency.js';
 export {
   createInMemoryQueue,
   createRedisQueue,
+  getAttemptedPublishCount,
   getConfirmedPublishedCount,
   isAmbiguousPublishError,
   QueueBatchPublishError,

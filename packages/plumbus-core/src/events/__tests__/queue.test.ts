@@ -3,6 +3,7 @@ import type { EventEnvelope } from '../../types/event.js';
 import {
   createInMemoryQueue,
   createRedisQueue,
+  getAttemptedPublishCount,
   getConfirmedPublishedCount,
   isAmbiguousPublishError,
   leaseRenewalIntervalMs,
@@ -408,10 +409,40 @@ describe('RedisQueue lease renewal', () => {
 
     expect(caught).toBeInstanceOf(QueueBatchPublishError);
     expect((caught as QueueBatchPublishError).publishedCount).toBe(500);
+    expect((caught as QueueBatchPublishError).attemptedCount).toBe(620);
     expect(getConfirmedPublishedCount(caught, envelopes.length)).toBe(500);
+    expect(getAttemptedPublishCount(caught, envelopes.length, 500)).toBe(620);
     expect(isAmbiguousPublishError(caught)).toBe(true);
     // Chunk 1 (500 envelopes) is already stored in Redis.
     expect(await client.lrange('batch-partial-fail:pending', 0, -1)).toHaveLength(500);
+
+    await queue.close();
+  });
+
+  it('publishMany reports attemptedCount = 500 when chunk 1 times out on a 620-envelope batch', async () => {
+    const client = createFakeRedisClient();
+    client.lpush = async () => {
+      throw Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' });
+    };
+    const queue = createRedisQueue(client, {
+      prefix: 'batch-chunk1-fail',
+      ownsClient: false,
+    });
+
+    const envelopes = Array.from({ length: 620 }, (_, i) => makeEnvelope({ id: `evt-${i}` }));
+    let caught: unknown;
+    try {
+      await queue.publishMany?.(envelopes);
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(QueueBatchPublishError);
+    expect((caught as QueueBatchPublishError).publishedCount).toBe(0);
+    expect((caught as QueueBatchPublishError).attemptedCount).toBe(500);
+    expect(getConfirmedPublishedCount(caught, envelopes.length)).toBe(0);
+    expect(getAttemptedPublishCount(caught, envelopes.length, 0)).toBe(500);
+    expect(getAttemptedPublishCount(new Error('no boundary'), envelopes.length, 0)).toBe(620);
 
     await queue.close();
   });
