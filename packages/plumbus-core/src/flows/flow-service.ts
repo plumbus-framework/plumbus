@@ -1,9 +1,9 @@
 import { ProviderJsonSchemaError, zodToProviderJsonSchema } from '../ai/zod-to-provider-schema.js';
 import { zodToJsonSchema } from 'zod-to-json-schema';
 import type { FlowDescription, FlowExecution, FlowService } from '../types/context.js';
-import { resolveAuthRoles } from '../execution/auth-roles.js';
+import { hasAuthRole } from '../execution/index.js';
 import { createStructuredLogger } from '../observability/metrics.js';
-import { AuthRole } from '../types/enums.js';
+import { AuthRole } from '../types/index.js';
 import type { AuthContext } from '../types/security.js';
 import type { createFlowEngine } from './engine.js';
 import type { FlowRegistry } from './registry.js';
@@ -36,7 +36,7 @@ export function createFlowService(
   registry?: FlowRegistry,
 ): FlowService {
   const callerTenant = auth.tenantId ?? null;
-  const isSystem = resolveAuthRoles(auth).includes(AuthRole.System);
+  const isSystem = hasAuthRole(auth, AuthRole.System);
 
   function notFound(executionId: string): Error {
     // Same message the engine uses for an unknown id, so foreign ids are not confirmed.

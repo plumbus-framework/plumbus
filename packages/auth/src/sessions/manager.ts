@@ -2,7 +2,7 @@ import type { AuthContext, AuthenticationResult, RequestAuthenticator } from '@p
 import { executeResolveAuthorization } from '../resolvers/execute.js';
 import type { SessionPrincipal } from '../resolvers/types.js';
 import type { NormalizedAuthRuntimeConfig } from '../config/types.js';
-import type { StorageProtection } from '../crypto/protection.js';
+import { isStaticStorageProtection, type StorageProtection } from '../crypto/protection.js';
 import { randomToken } from '../crypto/random.js';
 import type { SessionStore } from '../stores/types.js';
 import {
@@ -66,6 +66,42 @@ export interface SessionManager {
     | { status: 'csrf_failed' }
     | { status: 'ok'; hadLiveSession: boolean; providerId?: string; cookieValue?: string }
   >;
+  /**
+   * Evict any cached decrypted principals whose session expiry is at or before `nowMs`.
+   */
+  pruneExpiredPrincipalCache?(nowMs: number): void;
+}
+
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+const PRINCIPAL_CACHE_MAX_ENTRIES = 4_096;
+
+function isMutatingMethod(method: string): boolean {
+  if (MUTATING_METHODS.has(method)) return true;
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return false;
+  return MUTATING_METHODS.has(method.toUpperCase());
+}
+
+function deepFreeze<T>(value: T): T {
+  if (value === null || typeof value !== 'object' || Object.isFrozen(value)) {
+    return value;
+  }
+  Object.freeze(value);
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      deepFreeze(value[i]);
+    }
+  } else {
+    for (const key of Object.keys(value as Record<string, unknown>)) {
+      deepFreeze((value as Record<string, unknown>)[key]);
+    }
+  }
+  return value;
+}
+
+interface CachedPrincipalEntry {
+  payload: SessionPrincipalPayload;
+  sessionIdHash: string;
+  expiresAtMs: number;
 }
 
 export function createSessionManager(opts: {
@@ -76,12 +112,122 @@ export function createSessionManager(opts: {
   onSessionEvicted?: (count: number) => void;
 }): SessionManager {
   const { config, store, protection } = opts;
+  const clearHeader = buildClearSessionCookieHeader(config);
+  const expectedOrigin = config.applicationBaseUrl.origin;
+
+  // Bounded LRU cache of deeply-frozen decrypted session principals, scoped strictly to
+  // this SessionManager instance (and enabled only when `protection` has a static frozen
+  // keyring). Key rotation creates a new StorageProtection/SessionManager with an empty
+  // cache, tampering with any byte of `principalEnvelope` or `sessionRef` misses the
+  // cache and fails GCM verification, and deleted/expired/revoked sessions are evicted
+  // from the cache. `resolveAuthorization` always executes fresh.
+  const principalCache = isStaticStorageProtection(protection)
+    ? new Map<string, CachedPrincipalEntry>()
+    : null;
+  const principalCacheKeyByIdHash = principalCache ? new Map<string, string>() : null;
+  const principalCachePrefix = `${config.applicationId.length}:${config.applicationId}:`;
+  let lastPrincipalCacheKey: string | undefined;
+
+  function deletePrincipalCacheKey(cacheKey: string): void {
+    if (!principalCache || !principalCacheKeyByIdHash) return;
+    const existing = principalCache.get(cacheKey);
+    if (!existing) return;
+    principalCache.delete(cacheKey);
+    if (principalCacheKeyByIdHash.get(existing.sessionIdHash) === cacheKey) {
+      principalCacheKeyByIdHash.delete(existing.sessionIdHash);
+    }
+    if (lastPrincipalCacheKey === cacheKey) {
+      lastPrincipalCacheKey = undefined;
+    }
+  }
+
+  function evictPrincipalBySessionIdHash(sessionIdHash: string): void {
+    if (!principalCacheKeyByIdHash) return;
+    const cacheKey = principalCacheKeyByIdHash.get(sessionIdHash);
+    if (cacheKey !== undefined) {
+      deletePrincipalCacheKey(cacheKey);
+    }
+  }
+
+  function pruneExpiredPrincipalCache(nowMs: number): void {
+    if (!principalCache || !principalCacheKeyByIdHash) return;
+    for (const [cacheKey, entry] of principalCache) {
+      if (nowMs >= entry.expiresAtMs) {
+        deletePrincipalCacheKey(cacheKey);
+      }
+    }
+  }
+
+  function matchesApplicationOrigin(originHeader: string | undefined): boolean {
+    if (!originHeader) return false;
+    if (expectedOrigin !== 'null' && originHeader === expectedOrigin) {
+      return true;
+    }
+    const origin = parseOrigin(originHeader);
+    return origin !== null && originMatchesApplication(origin, config.applicationBaseUrl);
+  }
+
+  function openPrincipalPayload(
+    sessionIdHash: string,
+    sessionRef: string,
+    principalEnvelope: string,
+    expiresAtMs: number,
+    nowMs: number,
+  ): SessionPrincipalPayload {
+    if (!principalCache || !principalCacheKeyByIdHash || !isStaticStorageProtection(protection)) {
+      return protection.openJson(
+        'session-principal',
+        1,
+        sessionRef,
+        principalEnvelope,
+      ) as SessionPrincipalPayload;
+    }
+    const cacheKey = `${principalCachePrefix}${sessionRef.length}:${sessionRef}:${principalEnvelope}`;
+    const cached = principalCache.get(cacheKey);
+    if (cached !== undefined) {
+      if (nowMs >= cached.expiresAtMs) {
+        deletePrincipalCacheKey(cacheKey);
+      } else {
+        if (cacheKey !== lastPrincipalCacheKey) {
+          principalCache.delete(cacheKey);
+          principalCache.set(cacheKey, cached);
+          lastPrincipalCacheKey = cacheKey;
+        }
+        return cached.payload;
+      }
+    }
+    const opened = protection.openJson(
+      'session-principal',
+      1,
+      sessionRef,
+      principalEnvelope,
+    ) as SessionPrincipalPayload;
+    const frozen = deepFreeze(opened);
+    evictPrincipalBySessionIdHash(sessionIdHash);
+    if (nowMs < expiresAtMs) {
+      if (principalCache.size >= PRINCIPAL_CACHE_MAX_ENTRIES) {
+        const oldestKey = principalCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          deletePrincipalCacheKey(oldestKey);
+        }
+      }
+      principalCache.set(cacheKey, { payload: frozen, sessionIdHash, expiresAtMs });
+      principalCacheKeyByIdHash.set(sessionIdHash, cacheKey);
+      lastPrincipalCacheKey = cacheKey;
+    }
+    return frozen;
+  }
 
   async function loadRecord(cookieValue: string) {
-    return store.getByIdHash({
+    const sessionIdHash = protection.hmac('session-id-hmac', cookieValue);
+    const record = await store.getByIdHash({
       applicationId: config.applicationId,
-      sessionIdHash: protection.hmac('session-id-hmac', cookieValue),
+      sessionIdHash,
     });
+    if (!record) {
+      evictPrincipalBySessionIdHash(sessionIdHash);
+    }
+    return record;
   }
 
   async function authenticateSessionWithDetails(input: {
@@ -96,7 +242,6 @@ export function createSessionManager(opts: {
       return { result: { status: 'anonymous' } };
     }
 
-    const clearHeader = buildClearSessionCookieHeader(config);
     const record = await loadRecord(cookieValue);
     if (!record) {
       return {
@@ -104,10 +249,15 @@ export function createSessionManager(opts: {
       };
     }
     if (input.now >= record.expiresAt) {
-      await store.deleteByIdHash({
-        applicationId: config.applicationId,
-        sessionIdHash: record.sessionIdHash,
-      });
+      evictPrincipalBySessionIdHash(record.sessionIdHash);
+      try {
+        await store.deleteByIdHash({
+          applicationId: config.applicationId,
+          sessionIdHash: record.sessionIdHash,
+        });
+      } finally {
+        evictPrincipalBySessionIdHash(record.sessionIdHash);
+      }
       return {
         result: { status: 'anonymous', clearSessionCookie: true, clearCookieHeader: clearHeader },
       };
@@ -115,10 +265,8 @@ export function createSessionManager(opts: {
 
     // Check Origin + CSRF synchronously before invoking resolveAuthorization so
     // forged/missing-CSRF unsafe requests never trigger downstream auth DB calls.
-    const unsafe = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(input.method.toUpperCase());
-    if (unsafe) {
-      const origin = parseOrigin(input.origin);
-      if (!origin || !originMatchesApplication(origin, config.applicationBaseUrl)) {
+    if (isMutatingMethod(input.method)) {
+      if (!matchesApplicationOrigin(input.origin)) {
         return { result: { status: 'invalid', code: 'csrf_failed' } };
       }
       const csrfValid = verifyCsrfToken(
@@ -133,12 +281,13 @@ export function createSessionManager(opts: {
 
     let principalPayload: SessionPrincipalPayload;
     try {
-      principalPayload = protection.openJson(
-        'session-principal',
-        1,
+      principalPayload = openPrincipalPayload(
+        record.sessionIdHash,
         record.sessionRef,
         record.principalEnvelope,
-      ) as SessionPrincipalPayload;
+        record.expiresAt.getTime(),
+        input.now.getTime(),
+      );
     } catch {
       return { result: { status: 'unavailable', code: 'authentication_unavailable' } };
     }
@@ -149,9 +298,9 @@ export function createSessionManager(opts: {
       issuer: principalPayload.issuer,
       subject: principalPayload.subject,
       sessionRef: record.sessionRef,
-      authenticatedAt: record.createdAt,
+      authenticatedAt: new Date(record.createdAt.getTime()),
       acr: principalPayload.acr,
-      amr: principalPayload.amr,
+      amr: principalPayload.amr ? [...principalPayload.amr] : undefined,
     };
 
     const authResult = await executeResolveAuthorization(
@@ -165,10 +314,15 @@ export function createSessionManager(opts: {
       return { result: { status: 'unavailable', code: 'authentication_unavailable' } };
     }
     if (authResult.status === 'revoked') {
-      await store.deleteByIdHash({
-        applicationId: config.applicationId,
-        sessionIdHash: record.sessionIdHash,
-      });
+      evictPrincipalBySessionIdHash(record.sessionIdHash);
+      try {
+        await store.deleteByIdHash({
+          applicationId: config.applicationId,
+          sessionIdHash: record.sessionIdHash,
+        });
+      } finally {
+        evictPrincipalBySessionIdHash(record.sessionIdHash);
+      }
       return {
         result: { status: 'anonymous', clearSessionCookie: true, clearCookieHeader: clearHeader },
       };
@@ -249,23 +403,34 @@ export function createSessionManager(opts: {
 
     async deleteSession(cookieValue) {
       if (!cookieValue) return;
-      await store.deleteByIdHash({
-        applicationId: config.applicationId,
-        sessionIdHash: protection.hmac('session-id-hmac', cookieValue),
-      });
+      const sessionIdHash = protection.hmac('session-id-hmac', cookieValue);
+      evictPrincipalBySessionIdHash(sessionIdHash);
+      try {
+        await store.deleteByIdHash({
+          applicationId: config.applicationId,
+          sessionIdHash,
+        });
+      } finally {
+        evictPrincipalBySessionIdHash(sessionIdHash);
+      }
     },
 
     async getCsrfForCookie(cookieValue, now) {
       if (!cookieValue) return null;
       const record = await loadRecord(cookieValue);
-      if (!record || now >= record.expiresAt) return null;
+      if (!record) return null;
+      if (now >= record.expiresAt) {
+        evictPrincipalBySessionIdHash(record.sessionIdHash);
+        return null;
+      }
       try {
-        const principalPayload = protection.openJson(
-          'session-principal',
-          1,
+        const principalPayload = openPrincipalPayload(
+          record.sessionIdHash,
           record.sessionRef,
           record.principalEnvelope,
-        ) as SessionPrincipalPayload;
+          record.expiresAt.getTime(),
+          now.getTime(),
+        );
         return principalPayload.csrfToken;
       } catch {
         return null;
@@ -275,7 +440,11 @@ export function createSessionManager(opts: {
     async getSessionExpiry(cookieValue, now) {
       if (!cookieValue) return null;
       const record = await loadRecord(cookieValue);
-      if (!record || now >= record.expiresAt) return null;
+      if (!record) return null;
+      if (now >= record.expiresAt) {
+        evictPrincipalBySessionIdHash(record.sessionIdHash);
+        return null;
+      }
       return record.expiresAt;
     },
 
@@ -286,12 +455,15 @@ export function createSessionManager(opts: {
       }
 
       const record = await loadRecord(cookieValue);
-      if (!record || input.now >= record.expiresAt) {
+      if (!record) {
+        return { status: 'ok', hadLiveSession: false, cookieValue };
+      }
+      if (input.now >= record.expiresAt) {
+        evictPrincipalBySessionIdHash(record.sessionIdHash);
         return { status: 'ok', hadLiveSession: false, cookieValue };
       }
 
-      const origin = parseOrigin(input.origin);
-      if (!origin || !originMatchesApplication(origin, config.applicationBaseUrl)) {
+      if (!matchesApplicationOrigin(input.origin)) {
         return { status: 'csrf_failed' };
       }
       const csrfValid = verifyCsrfToken(
@@ -305,12 +477,13 @@ export function createSessionManager(opts: {
 
       let providerId: string | undefined;
       try {
-        const principalPayload = protection.openJson(
-          'session-principal',
-          1,
+        const principalPayload = openPrincipalPayload(
+          record.sessionIdHash,
           record.sessionRef,
           record.principalEnvelope,
-        ) as SessionPrincipalPayload;
+          record.expiresAt.getTime(),
+          input.now.getTime(),
+        );
         providerId = principalPayload.providerId;
       } catch {
         providerId = undefined;
@@ -318,6 +491,8 @@ export function createSessionManager(opts: {
 
       return { status: 'ok', hadLiveSession: true, providerId, cookieValue };
     },
+
+    pruneExpiredPrincipalCache,
   };
 }
 

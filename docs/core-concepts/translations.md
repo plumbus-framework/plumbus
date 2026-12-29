@@ -74,19 +74,31 @@ Messages support ICU MessageFormat syntax for interpolation:
 "greeting": "Hello {name}"
 ```
 
+Only own properties of `params` are substituted — missing keys (and inherited prototype names such as `toString` or `constructor` when not passed as own properties) leave the original `{key}` placeholder intact.
+
 ### Plurals
 
 ```
-"items": "{count, plural, zero {No items} one {# item} two {# items} other {# items}}"
+"items": "{count, plural, =0 {No items} one {# item} two {# items} other {# items}}"
 ```
 
-Plural branches: `zero`, `one`, `two`, `few`, `many`, `other`. The `#` symbol is replaced with the numeric value.
+Exact numeric selectors (`=0`, `=1`, `=-1`, etc.) are checked before keyword branches (`zero`, `one`, `two`, `other`), falling back to `other`. The `#` symbol inside a plural branch is replaced with the numeric value.
 
 ### Select
 
 ```
-"welcome": "{gender, select, male {Welcome, Mr. {name}} female {Welcome, Ms. {name}} other {Welcome, {name}}}"
+"role": "{gender, select, male {He is an admin} female {She is an admin} other {They are an admin}}"
 ```
+
+### Server-Side ICU Subset
+
+The server-side resolver (`TranslationRegistry` / `createTranslationService`) supports a fast, flat ICU subset:
+
+- Simple `{param}` placeholders
+- Flat `{param, plural, ...}` blocks with exact `=N` selectors, `zero` / `one` / `two` / `other` categories, and `#` substitution
+- Flat `{param, select, ...}` blocks with exact branch matching and `other` fallback
+
+Nested ICU expressions (such as `{name}` inside a `plural`/`select` branch, or nested `plural`/`select` blocks) and full CLDR plural categories (`few`, `many`) are evaluated on the frontend by `next-intl`; keep server-side capability messages within the flat subset above.
 
 ## Server-Side Usage
 
@@ -129,6 +141,14 @@ const resolver = createTranslationResolver([commonTranslation, errorsTranslation
 const msg2 = resolver.t("he", "common.nav.overview");
 // → "סקירה"
 ```
+
+### Compiled Templates & Cache Invalidation
+
+`TranslationRegistry` and locale-bound services returned by `createTranslationService()` lazily compile ICU templates on first parameterized lookup and cache resolved entries per locale and key (static templates without `{` bypass runtime parsing altogether).
+
+Calling `registry.register()` or `registry.registerAll()` automatically invalidates cached entries across both the registry and any existing `createTranslationService()` instances bound to it.
+
+> **Immutability assumption:** `defineTranslation()` returns a deeply frozen definition. If you construct a `TranslationDefinition` object manually without `defineTranslation()`, treat its `messages` as immutable — mutating `messages` in place will not invalidate compiled cache entries; re-register a new definition via `registry.register()` instead.
 
 ### Locale Fallback
 

@@ -167,20 +167,23 @@ import { createOidcAdapter } from "@plumbus/core";
 const adapter = createOidcAdapter({
   issuer: "https://auth.example.com",
   audience: "my-client-id", // expected client ID / API audience
-  // jwksUri: "...",       // optional — defaults from OIDC discovery
-  // jwksCacheTtl: 3600,   // optional
-  // clockSkewSeconds: 60, // optional — tolerance for nbf / iat (0.8.5+)
-  // requireExp: true,     // optional, default false — reject tokens without numeric exp (0.8.5+)
-  // logger,               // optional — receives one-time security warnings
+  // jwksUri: "...",           // optional — defaults from OIDC discovery
+  // jwksCacheTtl: 3600,       // optional
+  // tokenCacheTtlSeconds: 60, // optional, default 60 — verified-token cache TTL (0 disables caching)
+  // clockSkewSeconds: 60,     // optional — tolerance for nbf / iat (0.8.5+)
+  // requireExp: true,         // optional, default false — reject tokens without numeric exp (0.8.5+)
+  // logger,                   // optional — receives one-time security warnings
 });
 ```
 
 Unknown JWKS key IDs share a 30-second refresh cooldown; concurrent lookups share one refresh. Discovery/JWKS requests have a 10-second timeout. Key rotation can take up to the cooldown to become visible.
 
+Verified Bearer tokens are cached in memory by SHA-256 token hash for up to `tokenCacheTtlSeconds` (default `60`; set `0` to disable caching and verify cryptographically on every request). The verified-token cache is bounded to 4,096 entries (FIFO eviction), every entry is capped at the token's `exp` claim and the active JWKS cache expiry, the entire cache clears immediately on JWKS refresh (and concurrent verifications against a superseded JWKS snapshot never repopulate it), and returned `AuthContext` objects are cloned on read so caller mutations cannot poison cached entries.
+
 The adapter:
 - Fetches the OIDC discovery document from `{issuer}/.well-known/openid-configuration`
 - Retrieves JWKS public keys from the provider's `jwks_uri`
-- Verifies RS256/ES256 token signatures using the matching `kid`
+- Verifies RS256/ES256 token signatures using the matching `kid` (caching verified tokens for up to `tokenCacheTtlSeconds`, default `60`, capped at `exp` and JWKS expiry; `0` disables caching)
 - Validates `iss`, `aud`, and `exp` claims
 - Rejects tokens whose `nbf` or `iat` lies more than `clockSkewSeconds` (default 60) in the future (0.8.5+)
 - Accepts tokens without a numeric `exp` by default (0.8 compatibility) and logs a one-time warning; set `requireExp: true` to reject them

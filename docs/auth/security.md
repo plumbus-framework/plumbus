@@ -11,11 +11,13 @@ Security properties of `@plumbus/auth` and how they compose with Plumbus deny-by
 | Asset | Protection |
 |---|---|
 | Session identifier | Opaque random token; store holds HMAC hash only |
-| Principal payload (userId, issuer, subject) | Envelope encryption via `storageProtection` |
+| Principal payload (userId, issuer, subject) | Envelope encryption at rest via `storageProtection`; bounded per-runtime decrypted-principal LRU cache in process memory |
 | CSRF token | Stored as hash; compared timing-safe on mutating requests |
 | Login state (PKCE verifier, nonce) | Short-lived transaction rows; browser binding cookie; per-client login-start limit |
 | Application login context (`loginContext`) | Sealed in the same transaction row — see [Login context](#login-context) |
 | OIDC tokens | Used during callback only — not stored in session cookie |
+
+**Decrypted-principal cache.** When constructed with static `createStorageProtection()`, each runtime (`SessionManager`) keeps a bounded per-runtime in-process LRU cache of up to **4,096** decrypted session principal payloads keyed by `(applicationId, sessionRef, principalEnvelope)`. Each entry also stores its session expiry timestamp (`expiresAtMs`): cached entries retain the decrypted `userId`, `subject`, and `csrfToken` in process memory until evicted by LRU pressure, dropped on cache lookup or the 60-second background expiry sweep once expired, evicted on store misses or after logout/expiry/revocation, or process exit. Rotating storage protection keys requires creating a new runtime / session manager (which starts with an empty cache). Store lookup, session expiry check, Origin/CSRF verification, and `resolveAuthorization` still run on **every request**.
 
 Authorization (**roles/scopes/tenant**) is re-resolved on **every request** via `resolveAuthorization`. Changing group membership in your directory takes effect on the next HTTP call (subject to resolver caching you add in app code).
 

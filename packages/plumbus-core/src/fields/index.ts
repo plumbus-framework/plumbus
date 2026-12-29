@@ -19,7 +19,13 @@ import type {
 } from '../types/fields.js';
 import { assertDecimalSize } from './exact-decimal.js';
 
-export { type DecimalSize, decimalString } from './exact-decimal.js';
+export {
+  type DecimalSize,
+  decimalString,
+  exactDecimalFields,
+  requireDecimal,
+  sumDecimals,
+} from './exact-decimal.js';
 
 /** Options of `field.decimal`; `precision` and `scale` go together. */
 export interface DecimalFieldOptions extends BaseFieldOptions {

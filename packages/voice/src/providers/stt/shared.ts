@@ -131,27 +131,53 @@ export function estimateAudioSeconds(audio: STTProviderAudioChunk): number {
 
 const RATE_TOKEN_RE = /rate=([0-9]+)/;
 const CHANNELS_TOKEN_RE = /channels=([0-9]+)/;
+const MAX_AUDIO_FORMAT_CACHE_SIZE = 64;
+const DEFAULT_AUDIO_FORMAT_INFO: AudioFormatInfo = Object.freeze({
+  encoding: 'unknown',
+  sampleRate: 16_000,
+  channels: 1,
+  bytesPerSecond: 32_000,
+});
+const audioFormatCache = new Map<string, AudioFormatInfo>();
 
 export function parseAudioFormat(contentType: string | undefined): AudioFormatInfo {
-  const normalized = (contentType ?? '').toLowerCase();
+  if (!contentType) {
+    return DEFAULT_AUDIO_FORMAT_INFO;
+  }
+
+  const cached = audioFormatCache.get(contentType);
+  if (cached !== undefined) {
+    return cached;
+  }
+
+  const normalized = contentType.toLowerCase();
   const sampleRate = parseIntegerToken(normalized, RATE_TOKEN_RE) ?? 16_000;
   const channels = parseIntegerToken(normalized, CHANNELS_TOKEN_RE) ?? 1;
 
-  if (normalized.includes('pcm')) {
-    return {
-      encoding: 'pcm16',
-      sampleRate,
-      channels,
-      bytesPerSecond: sampleRate * channels * 2,
-    };
-  }
+  const info: AudioFormatInfo = Object.freeze(
+    normalized.includes('pcm')
+      ? {
+          encoding: 'pcm16',
+          sampleRate,
+          channels,
+          bytesPerSecond: sampleRate * channels * 2,
+        }
+      : {
+          encoding: 'unknown',
+          sampleRate,
+          channels,
+          bytesPerSecond: Math.max(sampleRate * channels * 2, 32_000),
+        },
+  );
 
-  return {
-    encoding: 'unknown',
-    sampleRate,
-    channels,
-    bytesPerSecond: Math.max(sampleRate * channels * 2, 32_000),
-  };
+  if (audioFormatCache.size >= MAX_AUDIO_FORMAT_CACHE_SIZE) {
+    const oldestKey = audioFormatCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      audioFormatCache.delete(oldestKey);
+    }
+  }
+  audioFormatCache.set(contentType, info);
+  return info;
 }
 
 export function concatAudioChunks(chunks: readonly Uint8Array[]): Uint8Array {
