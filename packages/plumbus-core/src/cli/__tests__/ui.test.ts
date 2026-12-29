@@ -250,11 +250,23 @@ describe('plumbus ui helpers', () => {
     ).toThrow(/0\.9\.1/);
   });
 
+  it('refuses --query-cache-ttl with a @plumbus/ui that has split client support but no queryCacheTtlMs marker', () => {
+    const ui091: UiGeneratorModule = {
+      ...mockUiGenerators(),
+      generateSplitClientFiles: () => [],
+      generateSplitHooksFiles: () => [],
+    };
+    expect(() => generateUiModuleFiles([], [], ui091, { queryCacheTtl: 2500 })).toThrow(
+      /queryCacheTtlMs/,
+    );
+  });
+
   it('passes dedupeQueries, queryCacheTtl, and serverMessages to the generators', () => {
     let clientConfig: { dedupeQueries?: boolean; queryCacheTtlMs?: number } | undefined;
     let translationOptions: { serverMessages?: boolean } | undefined;
     const generators: UiGeneratorModule = {
       ...mockUiGenerators(),
+      supportsQueryCacheTtl: true,
       generateSplitClientFiles: () => [],
       generateSplitHooksFiles: () => [],
       generateClientModule: (_caps, _flows, config) => {

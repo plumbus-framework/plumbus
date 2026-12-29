@@ -174,9 +174,9 @@ When translation definitions exist, `plumbus ui generate` produces:
 | `generated/i18n/provider.tsx` | `<TranslationProvider>` (optional `initialLocale`; cookie + localStorage persistence; missing-key fallback) |
 | `generated/i18n/index.ts` | Catalog-typed `useTranslations` (`t` / `markup` → `TranslatedText`), plus `useFormatter`, `useLocale`, key types, `TranslatedText` type |
 
-By default, all locales are merged into a single `i18n/messages.ts`. For large catalogs, pass `--split-locale-bundles` to `plumbus ui generate` to emit one bundle per locale under `i18n/locales/` plus a thin aggregator — the runtime API is unchanged.
+By default, all locales are merged into a single `i18n/messages.ts` and imported statically by the client provider. For large catalogs, pass `--split-locale-bundles` to `plumbus ui generate` to emit one bundle per locale under `i18n/locales/` plus a thin `i18n/messages.ts` aggregator: the client provider bundles only `defaultLocale` synchronously and dynamically imports non-default locale chunks on demand. To render a non-default locale on the server first paint without flashing `defaultLocale`, pass `initialMessages={messages[locale]}` alongside `initialLocale={locale}` (see "Server-Rendered Locale (No Flash)" below).
 
-Either way, the generated client provider imports every catalog, so every page ships every language. To keep catalogs out of the browser bundle, generate with `--server-messages` (core 0.8.5+, `@plumbus/ui` 0.9.1+) and pass the active locale's catalog from the root layout, which is a Server Component:
+To keep even the default locale catalog out of the browser bundle, generate with `--server-messages` (core 0.8.5+, `@plumbus/ui` 0.9.1+) and pass the active locale's catalog from the root layout, which is a Server Component:
 
 ```tsx
 import { defaultLocale } from "@/i18n/config";
@@ -231,7 +231,7 @@ The `<TranslationProvider>` sets `dir="rtl"` and the `lang` attribute on `<html>
 
 ### Server-Rendered Locale (No Flash)
 
-`<TranslationProvider>` accepts an optional `initialLocale`. When omitted it falls back to `defaultLocale` and adopts a stored client preference after hydration, which briefly flashes the default locale. To render the correct locale and direction on the first paint, persist the locale in the `plumbus-ui-locale` cookie (done automatically by `setLocale`) and read it in your root layout (a Server Component).
+`<TranslationProvider>` accepts an optional `initialLocale` (and, when generated with `--split-locale-bundles` or `--server-messages`, `initialMessages`). When omitted it falls back to `defaultLocale` and adopts a stored client preference after hydration, which briefly flashes the default locale. To render the correct locale and direction on the first paint, persist the locale in the `plumbus-ui-locale` cookie (done automatically by `setLocale`) and read it in your root layout (a Server Component). With `--split-locale-bundles`, pass `initialMessages={messages[locale]}` alongside `initialLocale={locale}` so SSR renders the non-default locale immediately instead of falling back to `defaultLocale` until the client chunk loads.
 
 To also resolve the same locale in Server Components that call `getTranslations()`, generate with `--server-locale-cookie`. That makes `generated/i18n/request.ts` read the `plumbus-ui-locale` cookie as a fallback after `requestLocale`. Reading the cookie uses a Next.js Dynamic API, so it opts affected routes into dynamic rendering (required to read a per-request cookie) and is **not** compatible with `output: 'export'`. Without the flag, the request config resolves locale from `requestLocale` only (statically renderable) — the root-layout example below still works because it reads the cookie directly in your own Server Component.
 
@@ -244,6 +244,7 @@ import {
   localeSchema,
   type Locale,
 } from "../i18n/config";
+import { messages } from "../i18n/messages";
 import { TranslationProvider } from "../i18n/provider";
 
 export default async function RootLayout({ children }: { children: React.ReactNode }) {
@@ -251,10 +252,14 @@ export default async function RootLayout({ children }: { children: React.ReactNo
   const locale: Locale =
     cookieLocale !== undefined && isLocale(cookieLocale) ? cookieLocale : defaultLocale;
   // Or: localeSchema.safeParse(cookieLocale).data ?? defaultLocale
+  // With --split-locale-bundles or --server-messages, also pass initialMessages={messages[locale]}
+  // so non-default locales render localized text on SSR first paint.
   return (
     <html lang={locale} dir={localeDir(locale)} suppressHydrationWarning>
       <body>
-        <TranslationProvider initialLocale={locale}>{children}</TranslationProvider>
+        <TranslationProvider initialLocale={locale} initialMessages={messages[locale]}>
+          {children}
+        </TranslationProvider>
       </body>
     </html>
   );

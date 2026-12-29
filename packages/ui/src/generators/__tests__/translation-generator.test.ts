@@ -459,6 +459,7 @@ describe('splitLocaleBundles lazy provider', () => {
   async function mountGeneratedSplitProvider(opts: {
     loaders: Record<string, () => Promise<{ localeMessages: unknown }>>;
     initialLocale?: string;
+    initialMessages?: Record<string, unknown>;
     storedLocale?: string | null;
   }) {
     const ts = (await import('typescript')).default;
@@ -618,6 +619,7 @@ describe('splitLocaleBundles lazy provider', () => {
       const tree = exports.TranslationProvider({
         children: 'child',
         initialLocale: opts.initialLocale,
+        initialMessages: opts.initialMessages,
       });
       const toRun = pendingEffects;
       pendingEffects = [];
@@ -776,5 +778,65 @@ describe('splitLocaleBundles lazy provider', () => {
     expect(app.getContext().locale).toBe('de');
     expect(app.getIntl().locale).toBe('de');
     expect(app.getIntl().messages).toEqual(deCatalog);
+  });
+
+  it('renders non-default initialLocale immediately when initialMessages is passed, and lazy-loads when omitted or overridden by storedLocale', async () => {
+    const heCatalog = { common: { nav: { home: 'בית' } } };
+    const frCatalog = { common: { nav: { home: 'Accueil' } } };
+    let heLoads = 0;
+    let frLoads = 0;
+
+    // 1) Server-supplied initialLocale + initialMessages paints localized RTL on first render with 0 chunk loads
+    const ssrApp = await mountGeneratedSplitProvider({
+      initialLocale: 'he',
+      initialMessages: heCatalog,
+      loaders: {
+        he: () => {
+          heLoads++;
+          return Promise.resolve({ localeMessages: heCatalog });
+        },
+      },
+    });
+    expect(ssrApp.getIntl().locale).toBe('he');
+    expect(ssrApp.getIntl().messages).toEqual(heCatalog);
+    expect(ssrApp.docEl).toEqual({ lang: 'he', dir: 'rtl' });
+    await ssrApp.flush();
+    expect(heLoads).toBe(0);
+
+    // 2) Non-default initialLocale without initialMessages paints defaultLocale then loads the chunk on mount
+    const clientApp = await mountGeneratedSplitProvider({
+      initialLocale: 'he',
+      loaders: {
+        he: () => {
+          heLoads++;
+          return Promise.resolve({ localeMessages: heCatalog });
+        },
+      },
+    });
+    expect(clientApp.getIntl().locale).toBe('en');
+    await clientApp.flush();
+    expect(heLoads).toBe(1);
+    expect(clientApp.getIntl().locale).toBe('he');
+    expect(clientApp.getIntl().messages).toEqual(heCatalog);
+    expect(clientApp.docEl).toEqual({ lang: 'he', dir: 'rtl' });
+
+    // 3) Stored client locale overrides server initialLocale after hydration
+    const storedApp = await mountGeneratedSplitProvider({
+      initialLocale: 'he',
+      initialMessages: heCatalog,
+      storedLocale: 'fr',
+      loaders: {
+        fr: () => {
+          frLoads++;
+          return Promise.resolve({ localeMessages: frCatalog });
+        },
+      },
+    });
+    expect(storedApp.getIntl().locale).toBe('he');
+    await storedApp.flush();
+    expect(frLoads).toBe(1);
+    expect(storedApp.getIntl().locale).toBe('fr');
+    expect(storedApp.getIntl().messages).toEqual(frCatalog);
+    expect(storedApp.docEl).toEqual({ lang: 'fr', dir: 'ltr' });
   });
 });

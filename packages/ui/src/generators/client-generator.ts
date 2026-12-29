@@ -89,6 +89,9 @@ function authImportPath(config?: ClientGeneratorConfig): string {
   return config?.authModuleImport ?? './auth';
 }
 
+/** Capability marker read by `plumbus ui generate --query-cache-ttl` to verify `@plumbus/ui` supports TTL query caching. */
+export const supportsQueryCacheTtl = true;
+
 const QueryCacheTtlMs = z.number().int().safe().min(0).catch(0);
 
 function resolveQueryCacheTtlMs(config?: ClientGeneratorConfig): number {

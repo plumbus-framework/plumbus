@@ -112,6 +112,8 @@ interface UiNextjsOptions extends UiGenerateOptions {
 }
 
 export interface UiGeneratorModule {
+  /** Marker exported by `@plumbus/ui` versions that support `queryCacheTtlMs`. */
+  supportsQueryCacheTtl?: boolean;
   generateClientModule(
     capabilities: CapabilityContract[],
     flows: FlowTriggerInput[],
@@ -292,12 +294,12 @@ export function generateUiModuleFiles(
   } satisfies AuthHelperConfig;
 
   const files: GeneratedFile[] = [];
-  if (
-    (options.splitClient || options.dedupeQueries || options.queryCacheTtl) &&
-    !generators.generateSplitClientFiles
-  ) {
+  if ((options.splitClient || options.dedupeQueries) && !generators.generateSplitClientFiles) {
+    throw new Error('--split-client and --dedupe-queries need @plumbus/ui 0.9.1 or later');
+  }
+  if (options.queryCacheTtl && generators.supportsQueryCacheTtl !== true) {
     throw new Error(
-      '--split-client, --dedupe-queries, and --query-cache-ttl need @plumbus/ui 0.9.1 or later',
+      '--query-cache-ttl needs a newer @plumbus/ui version with queryCacheTtlMs support',
     );
   }
   if (options.splitClient) {

@@ -3,7 +3,18 @@
 // and nested subcommands) without importing any heavy command modules at startup.
 // The real command module is dynamically imported inside `.action()` on demand.
 
-import { Command } from 'commander';
+import { Command, InvalidArgumentError } from 'commander';
+import { z } from 'zod';
+
+const QueryCacheTtl = z.string().regex(/^\d+$/).pipe(z.coerce.number().int().safe().min(0));
+
+function parseQueryCacheTtl(value: string): number {
+  const result = QueryCacheTtl.safeParse(value);
+  if (!result.success) {
+    throw new InvalidArgumentError('Expected a non-negative integer in milliseconds.');
+  }
+  return result.data;
+}
 
 type CommandRegistrar = (program: Command) => void;
 type LazyRegistrarLoader = () => Promise<CommandRegistrar>;
@@ -822,6 +833,12 @@ export function registerLazyCommands(program: Command): void {
         .option(
           '--dedupe-queries',
           'Share concurrent identical GET calls in the generated client (each caller gets its own copy)',
+        )
+        .option(
+          '--query-cache-ttl <ms>',
+          'Cache successful browser GETs for this many milliseconds and share concurrent requests',
+          parseQueryCacheTtl,
+          0,
         )
         .option(
           '--skip-locale-parity',

@@ -5,6 +5,7 @@ import type { CapabilityContract } from '@plumbus/core';
 import ts from 'typescript';
 import { afterAll, describe, expect, it } from 'vitest';
 import { z } from 'zod';
+import { generateAuthModule } from '../auth-generator.js';
 import {
   generateClientModule,
   generateHooksModule,
@@ -601,5 +602,108 @@ describe('queryCacheTtlMs', () => {
       }
       expect(calls).toBe(264);
     });
+  });
+
+  it('wires real generated auth module invalidation into the generated TTL client for bearer and session transports', async () => {
+    for (const transport of ['bearer', 'session'] as const) {
+      const storage = new Map<string, string>();
+      const g = globalThis as Record<string, unknown>;
+      const hadWindow = 'window' in g;
+      const prevWindow = g.window;
+      const hadLocalStorage = 'localStorage' in g;
+      const prevLocalStorage = g.localStorage;
+      const assignedUrls: string[] = [];
+      g.window = { location: { assign: (u: string) => assignedUrls.push(u) } };
+      g.localStorage = {
+        getItem: (k: string) => storage.get(k) ?? null,
+        setItem: (k: string, v: string) => void storage.set(k, v),
+        removeItem: (k: string) => void storage.delete(k),
+      };
+
+      try {
+        const authCode = generateAuthModule({ provider: 'jwt', transport });
+        const clientCode = generateClientModule(capabilities, flows, {
+          authTransport: transport,
+          queryCacheTtlMs: 60_000,
+        });
+        const authJs = ts.transpileModule(authCode, {
+          compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+        }).outputText;
+        const clientJs = ts.transpileModule(clientCode, {
+          compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+        }).outputText;
+
+        let invoiceCalls = 0;
+        const fetchMock = async (url: string) => {
+          if (url.includes('/api/billing/get-invoice')) {
+            invoiceCalls++;
+            return new Response(JSON.stringify({ ok: true, seq: invoiceCalls }), { status: 200 });
+          }
+          if (url.includes('/api/auth/login') || url.includes('/api/auth/refresh')) {
+            return new Response(
+              JSON.stringify({
+                token: `tok-${invoiceCalls + 1}`,
+                user: { userId: 'u1', roles: [], scopes: [], provider: 'jwt' },
+              }),
+              { status: 200 },
+            );
+          }
+          if (url.includes('/auth/session')) {
+            return new Response(
+              JSON.stringify({
+                authenticated: true,
+                csrfToken: `csrf-${invoiceCalls + 1}`,
+                user: { userId: 'u1', roles: [], scopes: [], provider: 'oidc' },
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        };
+
+        const authExports: Record<string, any> = {};
+        new Function('exports', 'require', 'fetch', authJs)(
+          authExports,
+          (id: string) => (id === 'react' ? {} : {}),
+          fetchMock,
+        );
+        const clientExports: Record<string, any> = {};
+        new Function('exports', 'require', 'fetch', clientJs)(
+          clientExports,
+          (id: string) => (id === './auth' ? authExports : {}),
+          fetchMock,
+        );
+
+        // Prime cache
+        expect(await clientExports.getInvoice({ id: '1' })).toEqual({ ok: true, seq: 1 });
+        expect(await clientExports.getInvoice({ id: '1' })).toEqual({ ok: true, seq: 1 });
+        expect(invoiceCalls).toBe(1);
+
+        if (transport === 'bearer') {
+          authExports.setStoredToken('tok-a');
+          expect(await clientExports.getInvoice({ id: '1' })).toEqual({ ok: true, seq: 2 });
+          await authExports.refreshSession();
+          expect(await clientExports.getInvoice({ id: '1' })).toEqual({ ok: true, seq: 3 });
+          await authExports.login({ email: 'a@b.com', password: 'pw' });
+          expect(await clientExports.getInvoice({ id: '1' })).toEqual({ ok: true, seq: 4 });
+          await authExports.logout();
+          expect(await clientExports.getInvoice({ id: '1' })).toEqual({ ok: true, seq: 5 });
+        } else {
+          authExports.setCsrfToken('csrf-a');
+          expect(await clientExports.getInvoice({ id: '1' })).toEqual({ ok: true, seq: 2 });
+          await authExports.loadSession();
+          expect(await clientExports.getInvoice({ id: '1' })).toEqual({ ok: true, seq: 3 });
+          authExports.startLogin('google');
+          expect(await clientExports.getInvoice({ id: '1' })).toEqual({ ok: true, seq: 4 });
+          await authExports.logout();
+          expect(await clientExports.getInvoice({ id: '1' })).toEqual({ ok: true, seq: 5 });
+        }
+      } finally {
+        if (hadWindow) g.window = prevWindow;
+        else delete g.window;
+        if (hadLocalStorage) g.localStorage = prevLocalStorage;
+        else delete g.localStorage;
+      }
+    }
   });
 });
