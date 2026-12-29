@@ -1244,5 +1244,89 @@ describe('schema cloner: Round 6 isolation, cycles, toJSON nesting, and built-in
       cloneToolDefinition(makeDefinition({ d: selfBoxed, b: r15Shared })),
     ) as { b: unknown };
     expect(clonedSelfBoxed.b).toBe('ok');
+
+    // (j) R17 regressions:
+    // - `toJSON` functions with shadowed `.call` or null prototype still invoke via Reflect.apply
+    const shadowedCallFn = Object.assign(
+      function (this: { v: string }, k: string) {
+        return `${this.v}:${k}`;
+      },
+      { call: () => 'BAD' },
+    );
+    const nullCallFn = Object.assign(
+      function (this: { v: string }, k: string) {
+        return `${this.v}:${k}`;
+      },
+      { call: null },
+    );
+    const nullProtoFn = Object.setPrototypeOf(function (this: { v: string }, k: string) {
+      return `${this.v}:${k}`;
+    }, null);
+    const clonedFnCases = fieldDefault(
+      cloneToolDefinition(
+        makeDefinition({
+          a: { v: 'ok', toJSON: shadowedCallFn },
+          b: { v: 'ok', toJSON: nullCallFn },
+          c: { v: 'ok', toJSON: nullProtoFn },
+        }),
+      ),
+    );
+    expect(JSON.stringify(clonedFnCases)).toBe('{"a":"ok:a","b":"ok:b","c":"ok:c"}');
+
+    // - Enumerable `toJSON` getters on boxed Number are read at most once (and never when skipToJson)
+    let enumBoxedReads = 0;
+    const enumOneShotBoxed = new Number(9);
+    Object.defineProperty(enumOneShotBoxed, 'toJSON', {
+      configurable: true,
+      enumerable: true,
+      get() {
+        enumBoxedReads += 1;
+        if (enumBoxedReads > 1) throw new Error('enumerable read twice');
+        return undefined;
+      },
+    });
+    expect(
+      JSON.stringify(fieldDefault(cloneToolDefinition(makeDefinition({ n: enumOneShotBoxed })))),
+    ).toBe('{"n":9}');
+    expect(enumBoxedReads).toBe(1);
+
+    const enumThrowingBoxed = new Number(3);
+    Object.defineProperty(enumThrowingBoxed, 'toJSON', {
+      configurable: true,
+      enumerable: true,
+      get() {
+        throw new Error('enumerable throwing getter');
+      },
+    });
+    expect(
+      JSON.stringify(
+        fieldDefault(
+          cloneToolDefinition(makeDefinition({ n: { toJSON: () => enumThrowingBoxed } })),
+        ),
+      ),
+    ).toBe('{"n":3}');
+
+    // - Bypassed Date returned from `toJSON` serializes its own properties like native JSON.stringify,
+    //   and a self-referential `d.self = d` before `d.a` never corrupts visible sibling `b`
+    const keyFmt = {
+      toJSON(k: string) {
+        return k === 'b' ? 'ok' : `key:${k}`;
+      },
+    };
+    const wrappedSelfDate = new Date(0) as Date & { self?: unknown; a?: unknown };
+    wrappedSelfDate.self = wrappedSelfDate;
+    wrappedSelfDate.a = keyFmt;
+    const wrappedDateRes = fieldDefault(
+      cloneToolDefinition(makeDefinition({ d: { toJSON: () => wrappedSelfDate }, b: keyFmt })),
+    );
+    expect(JSON.stringify(wrappedDateRes)).toBe(
+      JSON.stringify({ d: { toJSON: () => wrappedSelfDate }, b: keyFmt }),
+    );
+
+    const nonEnumDisabledDate = Object.assign(new Date(0), { a: 1 });
+    Object.defineProperty(nonEnumDisabledDate, 'toJSON', { value: null, enumerable: false });
+    expect(
+      JSON.stringify(fieldDefault(cloneToolDefinition(makeDefinition(nonEnumDisabledDate)))),
+    ).toBe('{"a":1}');
   });
 });

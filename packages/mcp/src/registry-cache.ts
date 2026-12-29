@@ -449,7 +449,7 @@ function tryInvokeToJson(
   try {
     let resolved: unknown;
     try {
-      resolved = toJson.call(value, key);
+      resolved = Reflect.apply(toJson, value, [key]);
     } catch (err) {
       if (err === TO_JSON_LIMIT_EXCEEDED) throw err;
       return NO_TO_JSON_RESULT;
@@ -494,11 +494,13 @@ function copyOwnEnumerableProperties(
   state: CloneState,
   toJsonCtx: ToJsonContext,
   skipIndexLength?: number,
+  skipToJsonKey = false,
 ): void {
   const record = source as Record<string, unknown>;
   const targetRecord = target as Record<string, unknown>;
   for (const key in record) {
     if (!Object.hasOwn(record, key)) continue;
+    if (skipToJsonKey && key === 'toJSON') continue;
     if (skipIndexLength !== undefined && isElementIndex(key, skipIndexLength)) continue;
     const prop = record[key];
     if (typeof prop === 'function' || typeof prop === 'symbol') continue;
@@ -831,17 +833,26 @@ function cloneNonPlainObject(
   } else if (value instanceof Error) {
     cloned = cloneError(value, depth, state, toJsonCtx);
   } else {
-    cloned = cloneDateOrBoxed(value);
+    // Only preserve `Date` wrapper when native `Date.prototype.toJSON` will serialize
+    // it as an ISO string. A `Date` returned from `toJSON` (`skipToJson === true`), or
+    // one whose `toJSON` is disabled or returned `this`, serializes its own enumerable
+    // properties like a plain object in `JSON.stringify`, so let it fall through below.
+    cloned = value instanceof Date && !dateUsesNativeToJson ? undefined : cloneDateOrBoxed(value);
     if (cloned !== undefined) {
       recordClone(state, value, cloned);
       const skipIndexLength = value instanceof String ? value.length : undefined;
-      // Boxed primitives (Number/String/Boolean) never serialize extra own properties
-      // in JSON.stringify; plain finite Dates with unmodified Date.prototype.toJSON
-      // serialize as ISO strings (hidden extras), while Dates with disabled/bypassed
-      // toJSON serialize their own properties visibly.
-      const extraPropsHidden = value instanceof Date ? dateUsesNativeToJson : true;
-      const extraPropState = extraPropsHidden ? hiddenContentState(state) : state;
-      copyOwnEnumerableProperties(value, cloned, depth, extraPropState, toJsonCtx, skipIndexLength);
+      // Boxed primitives (Number/String/Boolean) and plain finite Dates with unmodified
+      // `Date.prototype.toJSON` never serialize extra own properties in JSON.stringify;
+      // clone them in hidden state and skip `toJSON` so enumerable getters are not re-read.
+      copyOwnEnumerableProperties(
+        value,
+        cloned,
+        depth,
+        hiddenContentState(state),
+        toJsonCtx,
+        skipIndexLength,
+        true,
+      );
     }
   }
   // Class instances, and proxies or prototype-only imitations of built-ins.
@@ -895,6 +906,14 @@ function cloneSchemaValue(
   }
 
   if (state.active.has(value)) {
+    // A nested reference back to an active plain finite Date (e.g. `d.self = d`
+    // inside a Date returned from `toJSON`) serializes via `Date.prototype.toJSON`
+    // as an ISO string in native `JSON.stringify`, not as a circular error — return
+    // a clean finite Date copy without flipping visible `state.cyclic` / `state.reuse`.
+    if (!state.hidden && dateUsesNativeToJson && value instanceof Date) {
+      const clonedDate = cloneDateOrBoxed(value);
+      if (clonedDate !== undefined) return clonedDate;
+    }
     state.reuse = true;
     state.cyclic = true;
     state.reuseMinSeq = 0;
