@@ -890,6 +890,303 @@ describe('single-read explainability and prompt consistency', () => {
     }
   });
 
+  it('redacts classified fields inside objects with own toJSON, nested/root/class-assigned, and Array subclasses', async () => {
+    const securityConfig = {
+      mode: 'redact' as const,
+      entities: [
+        {
+          name: 'User',
+          fields: {
+            ssn: {
+              type: 'string' as const,
+              options: { classification: 'highly_sensitive' as const },
+            },
+          },
+        },
+      ],
+    };
+
+    const runCase = async (input: Record<string, unknown>, withExplainability: boolean) => {
+      let capturedPrompt = '';
+      const complete = vi.fn(async (req: { prompt: string }) => {
+        capturedPrompt = req.prompt;
+        return {
+          content: '{"ok":true}',
+          model: 'local',
+          usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+        };
+      });
+      const provider = { name: 'local', complete } as unknown as AIProviderAdapter;
+      const tracker = withExplainability ? createExplainabilityTracker() : undefined;
+      const service = createAIService(
+        singleProviderConfig(provider, { explainability: tracker, security: securityConfig }),
+      );
+      await service.generate({ prompt: 'inspect', input });
+      return { capturedPrompt, record: tracker?.getRecords()[0] };
+    };
+
+    // 1. Nested object with own toJSON() { return { ...this }; }
+    const nestedOff = await runCase(
+      {
+        user: {
+          ssn: '123-45-6789',
+          name: 'alice',
+          toJSON() {
+            return { ...this };
+          },
+        },
+      },
+      false,
+    );
+    const nestedOn = await runCase(
+      {
+        user: {
+          ssn: '123-45-6789',
+          name: 'alice',
+          toJSON() {
+            return { ...this };
+          },
+        },
+      },
+      true,
+    );
+    expect(nestedOn.capturedPrompt).toBe(nestedOff.capturedPrompt);
+    expect(nestedOn.capturedPrompt).not.toContain('123-45-6789');
+    expect(nestedOn.capturedPrompt).toContain('[REDACTED]');
+    expect(nestedOn.record?.input.user).toEqual({ ssn: '[REDACTED]', name: 'alice' });
+
+    // 2. Root input with own toJSON()
+    const rootOn = await runCase(
+      {
+        ssn: '123-45-6789',
+        name: 'bob',
+        toJSON() {
+          return { ...this };
+        },
+      },
+      true,
+    );
+    expect(rootOn.capturedPrompt).not.toContain('123-45-6789');
+    expect(rootOn.capturedPrompt).toContain('[REDACTED]');
+    expect(rootOn.record?.input).toEqual({ ssn: '[REDACTED]', name: 'bob' });
+
+    // 3. Class instance assigning this.toJSON in constructor
+    class OwnToJsonUser {
+      ssn = '123-45-6789';
+      name = 'carol';
+      toJSON: () => Record<string, unknown>;
+      constructor() {
+        this.toJSON = function (this: Record<string, unknown>) {
+          return { ...this };
+        };
+      }
+    }
+    const clsOn = await runCase({ user: new OwnToJsonUser() }, true);
+    expect(clsOn.capturedPrompt).not.toContain('123-45-6789');
+    expect(clsOn.capturedPrompt).toContain('[REDACTED]');
+    expect(clsOn.record?.input.user).toEqual({ ssn: '[REDACTED]', name: 'carol' });
+
+    // 4. Array subclass element redaction preserves read-once on sibling elements
+    class CustomList extends Array<unknown> {}
+    let siblingReads = 0;
+    const items = new CustomList(
+      { ssn: '123-45-6789' },
+      {
+        get tag() {
+          siblingReads += 1;
+          return `v${siblingReads}`;
+        },
+      },
+    );
+    const listOn = await runCase({ items }, true);
+    expect(siblingReads).toBe(1);
+    expect(listOn.capturedPrompt).not.toContain('123-45-6789');
+    expect(listOn.capturedPrompt).toContain('"tag":"v1"');
+    expect(listOn.record?.input.items).toEqual([{ ssn: '[REDACTED]' }, { tag: 'v1' }]);
+  });
+
+  it.each([
+    false,
+    true,
+  ])('preserves nested read-once, null-proto/array freeze, tagged classes, single-step toJSON, key-varying toJSON, snapshot isolation, and constructor.name (security=%s)', async (withSecurity) => {
+    const securityConfig = withSecurity
+      ? {
+          mode: 'redact' as const,
+          entities: [
+            {
+              name: 'User',
+              fields: {
+                ssn: {
+                  type: 'string' as const,
+                  options: { classification: 'highly_sensitive' as const },
+                },
+              },
+            },
+          ],
+        }
+      : undefined;
+
+    let capturedPrompt = '';
+    const complete = vi.fn(async (req: { prompt: string }) => {
+      capturedPrompt = req.prompt;
+      return {
+        content: '{"ok":true}',
+        model: 'local',
+        usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+      };
+    });
+    const provider = { name: 'local', complete } as unknown as AIProviderAdapter;
+    const tracker = createExplainabilityTracker();
+    const service = createAIService(
+      singleProviderConfig(provider, { explainability: tracker, security: securityConfig }),
+    );
+
+    let memoNestedReads = 0;
+    let frozenNestedReads = 0;
+    let taggedCalls = 0;
+
+    class TaggedSecret {
+      #secret = 'hidden-ok';
+      get [Symbol.toStringTag]() {
+        return 'TaggedSecret';
+      }
+      toJSON() {
+        taggedCalls += 1;
+        return { s: this.#secret, call: taggedCalls };
+      }
+    }
+
+    class InnerShown {
+      shown = true;
+      toJSON() {
+        return { replaced: true };
+      }
+    }
+
+    class OuterWrapper {
+      toJSON() {
+        return new InnerShown();
+      }
+    }
+
+    class CloneSelf {
+      v = 1;
+      toJSON() {
+        return new CloneSelf();
+      }
+    }
+
+    class KeyVarying {
+      base = 'yes';
+      toJSON(key: string) {
+        return key === 'first' ? this : 'second';
+      }
+    }
+
+    class Child {}
+
+    const nullProto = Object.assign(Object.create(null) as Record<string, unknown>, {
+      a: 1,
+      get lock() {
+        Object.freeze(this);
+        return 'locked';
+      },
+    });
+
+    const repeatFreezeArr = [1, 2];
+    Object.defineProperty(repeatFreezeArr, 'tag', {
+      enumerable: true,
+      get() {
+        Object.freeze(this);
+        Object.freeze(this);
+        return 'arr-frozen';
+      },
+    });
+
+    const selfReturning: Record<string, unknown> = {
+      v: 1,
+      toJSON() {
+        return this;
+      },
+    };
+
+    const sharedKeyVarying = new KeyVarying();
+    const input = {
+      ssn: '123-45-6789',
+      memoParent: {
+        get computed() {
+          const val = {
+            get tag() {
+              memoNestedReads += 1;
+              return memoNestedReads;
+            },
+          };
+          Object.defineProperty(this, 'computed', {
+            value: val,
+            enumerable: true,
+            configurable: false,
+            writable: false,
+          });
+          return val;
+        },
+      },
+      frozenParent: {
+        child: {
+          get tag() {
+            frozenNestedReads += 1;
+            return frozenNestedReads;
+          },
+        },
+        get lock() {
+          Object.freeze(this);
+          return 'ok';
+        },
+      },
+      nullProto,
+      repeatFreezeArr,
+      tagged: new TaggedSecret(),
+      outer: new OuterWrapper(),
+      cloneSelf: new CloneSelf(),
+      selfReturning,
+      first: sharedKeyVarying,
+      second: sharedKeyVarying,
+      childHolder: {
+        child: new Child(),
+        toJSON() {
+          return { ctor: this.child.constructor.name };
+        },
+      },
+    };
+
+    await service.generate({ prompt: 'inspect', input });
+
+    // Mutate selfReturning after generate() to prove snapshot isolation
+    selfReturning.leaked = 'mutated-after';
+
+    expect(memoNestedReads).toBe(1);
+    expect(frozenNestedReads).toBe(1);
+    expect(taggedCalls).toBe(1);
+
+    const record = tracker.getRecords()[0];
+    expect(record).toBeDefined();
+    expect(capturedPrompt).toContain('"memoParent":{"computed":{"tag":1}}');
+    expect(record?.input.memoParent).toEqual({ computed: { tag: 1 } });
+    expect(capturedPrompt).toContain('"frozenParent":{"child":{"tag":1},"lock":"ok"}');
+    expect(record?.input.frozenParent).toEqual({ child: { tag: 1 }, lock: 'ok' });
+    expect(record?.input.nullProto).toEqual({ a: 1, lock: 'locked' });
+    expect(capturedPrompt).toContain('"tagged":{"s":"hidden-ok","call":1}');
+    expect(record?.input.tagged).toEqual({ s: 'hidden-ok', call: 1 });
+    expect(capturedPrompt).toContain('"outer":{"shown":true}');
+    expect(record?.input.outer).toEqual({ shown: true });
+    expect(capturedPrompt).toContain('"cloneSelf":{"v":1}');
+    expect(record?.input.cloneSelf).toEqual({ v: 1 });
+    expect(JSON.stringify(record?.input.selfReturning)).toBe('{"v":1}');
+    expect(record?.input.first).toEqual({ base: 'yes' });
+    expect(record?.input.second).toBe('second');
+    expect(capturedPrompt).toContain('"childHolder":{"ctor":"Child"}');
+    expect(record?.input.childHolder).toEqual({ ctor: 'Child' });
+  });
+
   it.each([
     false,
     true,
