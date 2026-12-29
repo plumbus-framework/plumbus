@@ -1,5 +1,16 @@
 # @plumbus/core changelog
 
+## Unreleased
+
+### Added
+
+- **Compiled server-side translation templates.** `TranslationRegistry` and `createTranslationService` lazily compile and cache ICU MessageFormat templates per locale and key, support exact `=N` plural selectors (`=0`, `=1`, `=-1`), invalidate caches automatically on `register()` / `registerAll()`, preserve `TranslationRegistry` subclass `t()` overrides and spies, and use own-property lookups (`Object.hasOwn`) so prototype placeholder names never leak `Object.prototype`.
+- **Lazy CLI command loading.** `createCli()` registers command metadata via `registerLazyCommands()` and dynamically imports heavy command modules only when invoked, preserving full Commander command-tree parity, `--` pass-through arguments, and `plumbus test --all` delegation.
+
+### Changed
+
+- **O(L × K) `defineTranslation()` validation and freezing.** Single-pass key parity and string-value validation with fast freezing for validated locale catalogs while still deeply freezing extra properties and undeclared locale catalogs.
+
 ## 0.8.12 — 2026-12-28
 
 Safer retries, hard AI spending limits, lossless schedules and exact decimals. Every new behaviour is opt-in, no migration is required, and stored schedule fingerprints do not change.
