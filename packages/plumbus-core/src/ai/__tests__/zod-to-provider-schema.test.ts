@@ -1456,6 +1456,98 @@ describe('zodToProviderJsonSchema', () => {
       expect((proxyRes.schema.properties as Record<string, { type?: string }>).a?.type).toBe(
         'number',
       );
+
+      // 5. Warm validation catches intervening field mutated by earlier child (Astra R14 #1)
+      let mutateMid = false;
+      const midShape: Record<string, z.ZodTypeAny> = {
+        a: z.late.object(() => {
+          if (mutateMid) midShape.mid = z.number();
+          return { x: z.string() };
+        }),
+        mid: z.string(),
+        b: z.object({ y: z.boolean() }),
+      };
+      const midSchema = z.object(midShape);
+      const mid1 = zodToProviderJsonSchema(midSchema, { keepConstraints });
+      expect((mid1.schema.properties as Record<string, { type?: string }>).mid?.type).toBe(
+        'string',
+      );
+      mutateMid = true;
+      const mid2 = zodToProviderJsonSchema(midSchema, { keepConstraints });
+      expect((mid2.schema.properties as Record<string, { type?: string }>).mid?.type).toBe(
+        'number',
+      );
+
+      // 6. Earlier visited field replaced with throwing accessor keeps preserved type without invoking getter (Astra R14 #2)
+      let getterCalled = 0;
+      const accParentShape: Record<string, z.ZodTypeAny> = {};
+      accParentShape.first = z.string();
+      accParentShape.a = z.late.object(() => {
+        Object.defineProperty(accParentShape, 'first', {
+          enumerable: true,
+          configurable: true,
+          get() {
+            getterCalled += 1;
+            return z.number();
+          },
+        });
+        return { k: z.string() };
+      });
+      const accParentSchema = z.object(accParentShape);
+      const accRes = zodToProviderJsonSchema(accParentSchema, { keepConstraints });
+      expect(getterCalled).toBe(0);
+      expect((accRes.schema.properties as Record<string, { type?: string }>).first?.type).toBe(
+        'string',
+      );
+
+      // 7. Replacing _def.values / _def.options / _def.items invalidates cache (Astra R14 #3)
+      const enumS = z.object({ e: z.enum(['a', 'b']) });
+      zodToProviderJsonSchema(enumS, { keepConstraints });
+      (enumS.shape.e._def as { values: [string, ...string[]] }).values = ['c', 'd'];
+      const enumAfter = zodToProviderJsonSchema(enumS, { keepConstraints });
+      expect((enumAfter.schema.properties as Record<string, { enum?: string[] }>).e?.enum).toEqual([
+        'c',
+        'd',
+      ]);
+
+      const unionS = z.object({ u: z.union([z.string(), z.number()]) });
+      zodToProviderJsonSchema(unionS, { keepConstraints });
+      (unionS.shape.u._def as { options: [z.ZodTypeAny, z.ZodTypeAny] }).options = [
+        z.boolean(),
+        z.object({ n: z.number() }),
+      ];
+      const unionAfter = zodToProviderJsonSchema(unionS, { keepConstraints });
+      const anyOf = (
+        unionAfter.schema.properties as Record<string, { anyOf?: { type?: string }[] }>
+      ).u?.anyOf;
+      expect(anyOf?.map((x) => x.type)).toEqual(['boolean', 'object']);
+
+      const tupleS = z.object({ t: z.tuple([z.string()]) });
+      zodToProviderJsonSchema(tupleS, { keepConstraints });
+      (tupleS.shape.t._def as { items: [z.ZodTypeAny] }).items = [z.number()];
+      const tupleAfter = zodToProviderJsonSchema(tupleS, { keepConstraints });
+      const tItems = (
+        tupleAfter.schema.properties as Record<
+          string,
+          { items?: { type?: string }[]; prefixItems?: { type?: string }[] }
+        >
+      ).t;
+      expect((tItems?.prefixItems ?? tItems?.items)?.[0]?.type).toBe('number');
+
+      // 8. Class-instance default is cloned so mutating returned schema cannot corrupt Zod defaults (Astra R14 #4)
+      class Defaults {
+        limit = 1;
+      }
+      const classDefaultSchema = z.object({
+        opts: z.custom<Defaults>().default(new Defaults()),
+      });
+      const classDefRes = zodToProviderJsonSchema(classDefaultSchema, { keepConstraints });
+      const retClsDef = (
+        classDefRes.schema.properties as Record<string, { default?: { limit: number } }>
+      ).opts?.default;
+      expect(retClsDef).toEqual({ limit: 1 });
+      if (retClsDef) retClsDef.limit = 99;
+      expect(classDefaultSchema.parse({}).opts.limit).toBe(1);
     }
   });
 });
