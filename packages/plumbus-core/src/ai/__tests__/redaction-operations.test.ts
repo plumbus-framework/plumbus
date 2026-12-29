@@ -1679,6 +1679,126 @@ describe('single-read explainability and prompt consistency', () => {
     expect(record?.input.sealWriteFreeze).toEqual({ val: 'new' });
     expect(record?.input.dependentGetter).toEqual({ _n: 0, n: 0 });
     expect(record?.input.nestedMutation).toEqual({ before: 3, after: 6 });
+
+    // R11 regressions: cyclic write (no stack overflow), unrelated ancestor getter (no prompt/record divergence),
+    // shared/cyclic in-place unwrapping + later caller write visibility, indexed array getter preservation,
+    // and frozen array Object.isFrozen(this) inside toJSON.
+    let ancestorIdReads = 0;
+    const cyclicParent: Record<string, unknown> = {
+      get id() {
+        ancestorIdReads += 1;
+        return `id-${ancestorIdReads}`;
+      },
+      child: null as unknown,
+    };
+    const cyclicChild: Record<string, unknown> = {
+      parent: cyclicParent,
+      v: 'ok',
+    };
+    Object.defineProperty(cyclicChild, 'toJSON', {
+      enumerable: false,
+      configurable: true,
+      value() {
+        const parentId = (this.parent as { id: string }).id;
+        this.memo = this.v;
+        this.me = this;
+        this.me.n = ((this.me.n as number | undefined) ?? 0) + 1;
+        return { parentId, memo: this.memo, n: this.me.n };
+      },
+    });
+    cyclicParent.child = cyclicChild;
+
+    const aliasHolder: Record<string, unknown> = {
+      child: { k: 7 },
+      pair: null,
+      view: null,
+      indexedArr: null,
+    };
+    let indexedGetterReads = 0;
+    Object.defineProperty(aliasHolder, 'toJSON', {
+      enumerable: false,
+      configurable: true,
+      value() {
+        const v: Record<string, unknown> = { c: this.child };
+        v.self = v;
+        this.pair = [v, v];
+        this.view = v;
+        v.n = 2;
+        const arr: unknown[] = [];
+        Object.defineProperty(arr, '0', {
+          enumerable: true,
+          configurable: true,
+          get() {
+            indexedGetterReads += 1;
+            if (indexedGetterReads > 1) throw new Error('indexed getter read twice');
+            return 'once-elem';
+          },
+        });
+        this.indexedArr = arr;
+        return {
+          viewN: (this.view as { n: number }).n,
+          firstElem: (this.indexedArr as string[])[0],
+        };
+      },
+    });
+
+    const frozenArr = [1, 2] as unknown as number[] & { toJSON?: () => unknown };
+    Object.defineProperty(frozenArr, 'toJSON', {
+      enumerable: false,
+      configurable: false,
+      writable: false,
+      value() {
+        return {
+          len: this.length,
+          frozen: Object.isFrozen(this),
+          extensible: Object.isExtensible(this),
+        };
+      },
+    });
+    Object.freeze(frozenArr);
+
+    const tracker2 = createExplainabilityTracker();
+    let capturedPrompt2 = '';
+    const complete2 = vi.fn(async (req: { prompt: string }) => {
+      capturedPrompt2 = req.prompt;
+      return {
+        content: '{"ok":true}',
+        model: 'local',
+        usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+      };
+    });
+    const service2 = createAIService(
+      singleProviderConfig({ name: 'local', complete: complete2 } as unknown as AIProviderAdapter, {
+        explainability: tracker2,
+      }),
+    );
+
+    await service2.generate({
+      prompt: 'r11Check',
+      input: {
+        cyclicParent,
+        aliasHolder,
+        frozenArr,
+      },
+    });
+
+    expect(ancestorIdReads).toBe(1);
+    expect(indexedGetterReads).toBe(1);
+    expect(capturedPrompt2).toContain('"parentId":"id-1"');
+    expect(capturedPrompt2).toContain('"viewN":2');
+    expect(capturedPrompt2).toContain('"firstElem":"once-elem"');
+    expect(capturedPrompt2).toContain('"frozenArr":{"len":2,"frozen":true,"extensible":false}');
+
+    const rec2 = tracker2.getRecords()[0];
+    expect((rec2?.input.cyclicParent as { id: string }).id).toBe('id-1');
+    expect(rec2?.input.frozenArr).toEqual({ len: 2, frozen: true, extensible: false });
+
+    // Shared alias identity preserved and zero proxies leaked into caller's object graph
+    const pair = aliasHolder.pair as Record<string, unknown>[];
+    expect(pair[0]).toBe(pair[1]);
+    expect(pair[0]?.c).toBe(aliasHolder.child);
+    expect(pair[1]?.c).toBe(aliasHolder.child);
+    expect(() => structuredClone(pair)).not.toThrow();
   });
 
   it.each([

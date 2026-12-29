@@ -115,84 +115,107 @@ function classifyWrappableForReadOnce(value: unknown): 'plain' | 'instance' | 'n
 export function createReadOnceView<T>(root: T): T {
   const proxies = new WeakMap<object, object>();
   const proxyTargets = new WeakMap<object, object>();
-  const parentInvalidators = new WeakMap<object, Set<() => void>>();
-  let activeGetterDepth = 0;
+  // Fine-grained dependency tracking: maps `(depTarget, depProp)` -> set of
+  // `{ cache, prop }` entries that read it while evaluating a getter. Only
+  // getters that actually depended on a mutated property are invalidated,
+  // avoiding cyclic recursion and preserving unrelated cached getter reads.
+  const depSubscribers = new WeakMap<
+    object,
+    Map<PropertyKey, Set<{ cache: Map<PropertyKey, CachedRead>; prop: PropertyKey }>>
+  >();
+  const activeGetterDeps: Map<object, Set<PropertyKey>>[] = [];
 
-  function linkChildToParent(child: unknown, invalidateParent: () => void): void {
-    if (child === null || typeof child !== 'object') return;
-    const rawChild = proxyTargets.get(child as object) ?? (child as object);
-    let set = parentInvalidators.get(rawChild);
-    if (set === undefined) {
-      set = new Set();
-      parentInvalidators.set(rawChild, set);
+  function recordDepRead(target: object, prop: PropertyKey): void {
+    const current = activeGetterDeps[activeGetterDeps.length - 1];
+    if (current === undefined) return;
+    let props = current.get(target);
+    if (props === undefined) {
+      props = new Set();
+      current.set(target, props);
     }
-    set.add(invalidateParent);
+    props.add(prop);
   }
 
-  function invalidateAncestors(target: object, visited = new Set<object>()): void {
-    if (visited.has(target)) return;
-    visited.add(target);
-    const set = parentInvalidators.get(target);
-    if (!set) return;
-    for (const fn of set) fn();
-  }
-
-  function unwrapDeep<V>(value: V, seen: WeakSet<object>): V {
-    if (value === null || typeof value !== 'object') return value;
-    const direct = proxyTargets.get(value as unknown as object);
-    if (direct !== undefined) return direct as V;
-    const obj = value as unknown as object;
-    if (seen.has(obj)) return value;
-    if (Array.isArray(obj) && Object.getPrototypeOf(obj) === Array.prototype) {
-      seen.add(obj);
-      let changed = false;
-      const out = new Array<unknown>(obj.length);
-      for (let i = 0; i < obj.length; i++) {
-        const el = obj[i];
-        const unwrappedEl = unwrapDeep(el, seen);
-        if (unwrappedEl !== el) changed = true;
-        out[i] = unwrappedEl;
+  function registerGetterDeps(
+    deps: Map<object, Set<PropertyKey>>,
+    ownerCache: Map<PropertyKey, CachedRead>,
+    ownerProp: PropertyKey,
+  ): void {
+    const entry = { cache: ownerCache, prop: ownerProp };
+    for (const [depTarget, depProps] of deps) {
+      let byProp = depSubscribers.get(depTarget);
+      if (byProp === undefined) {
+        byProp = new Map();
+        depSubscribers.set(depTarget, byProp);
       }
-      return (changed ? out : value) as V;
+      for (const dp of depProps) {
+        let subs = byProp.get(dp);
+        if (subs === undefined) {
+          subs = new Set();
+          byProp.set(dp, subs);
+        }
+        subs.add(entry);
+      }
     }
+  }
+
+  function notifyDependents(target: object, prop: PropertyKey, isArrTarget: boolean): void {
+    const byProp = depSubscribers.get(target);
+    if (!byProp) return;
+    const keysToNotify: PropertyKey[] = [prop];
+    if (isArrTarget && prop !== 'length') {
+      keysToNotify.push('length');
+    }
+    for (const k of keysToNotify) {
+      const subs = byProp.get(k);
+      if (!subs) continue;
+      for (const sub of subs) {
+        sub.cache.delete(sub.prop);
+      }
+      byProp.delete(k);
+    }
+  }
+
+  // Unwrap any read-once proxies held directly or inside newly assigned plain
+  // arrays/objects IN PLACE (preserving object identity, alias sharing, cyclic
+  // references, and later caller writes, while inspecting descriptors so
+  // getters are never invoked during unwrapping).
+  function unwrapInPlace(value: unknown, seen: WeakSet<object>): void {
+    if (value === null || typeof value !== 'object') return;
+    const obj = value as object;
+    if (proxyTargets.has(obj) || seen.has(obj)) return;
     let proto: object | null;
     try {
       proto = Object.getPrototypeOf(obj);
     } catch {
-      return value;
+      return;
     }
-    if (proto === Object.prototype || proto === null) {
-      seen.add(obj);
-      let changed = false;
-      const entries: [PropertyKey, PropertyDescriptor][] = [];
-      for (const key of Reflect.ownKeys(obj)) {
-        const desc = Reflect.getOwnPropertyDescriptor(obj, key);
-        if (!desc) continue;
-        if ('value' in desc) {
-          const unwrappedVal = unwrapDeep(desc.value, seen);
-          if (unwrappedVal !== desc.value) {
-            changed = true;
-            entries.push([key, { ...desc, value: unwrappedVal }]);
-            continue;
-          }
+    if (proto !== Array.prototype && proto !== Object.prototype && proto !== null) {
+      return;
+    }
+    seen.add(obj);
+    for (const key of Reflect.ownKeys(obj)) {
+      const desc = Reflect.getOwnPropertyDescriptor(obj, key);
+      if (!desc || !('value' in desc)) continue;
+      const val = desc.value;
+      if (val === null || typeof val !== 'object') continue;
+      const direct = proxyTargets.get(val as object);
+      if (direct !== undefined) {
+        if (desc.writable) {
+          Reflect.defineProperty(obj, key, { ...desc, value: direct });
         }
-        entries.push([key, desc]);
+      } else {
+        unwrapInPlace(val, seen);
       }
-      if (!changed) return value;
-      const out = proto === null ? (Object.create(null) as object) : {};
-      for (const [key, desc] of entries) {
-        Reflect.defineProperty(out, key, desc);
-      }
-      return out as V;
     }
-    return value;
   }
 
   function unwrap<V>(value: V): V {
     if (value === null || typeof value !== 'object') return value;
     const direct = proxyTargets.get(value as unknown as object);
     if (direct !== undefined) return direct as V;
-    return unwrapDeep(value, new WeakSet<object>());
+    unwrapInPlace(value, new WeakSet<object>());
+    return value;
   }
 
   function wrap<V>(value: V): V {
@@ -225,16 +248,10 @@ export function createReadOnceView<T>(root: T): T {
     const accessorCache = new Map<PropertyKey, CachedRead>();
     const toJsonCache = new Map<unknown, CachedRead>();
 
-    const clearSelfAndAncestors = (): void => {
-      accessorCache.clear();
-      invalidateAncestors(obj);
-    };
-
     const invalidateAfterMutation = (prop: PropertyKey): void => {
-      if (activeGetterDepth === 0) {
-        clearSelfAndAncestors();
-      } else {
-        accessorCache.delete(prop);
+      accessorCache.delete(prop);
+      if (activeGetterDeps.length === 0) {
+        notifyDependents(obj, prop, isArr);
       }
     };
     const wrappedMethods = new Map<
@@ -300,11 +317,7 @@ export function createReadOnceView<T>(root: T): T {
       if (kind === 'instance' && typeof raw === 'function') {
         return getInstanceMethod(prop, raw as (...args: unknown[]) => unknown);
       }
-      const wrapped = wrap(raw);
-      if (wrapped !== null && typeof wrapped === 'object') {
-        linkChildToParent(wrapped, clearSelfAndAncestors);
-      }
-      return wrapped;
+      return wrap(raw);
     }
 
     // For plain non-proxy objects, run getters and `toJSON` with a lightweight
@@ -318,25 +331,40 @@ export function createReadOnceView<T>(root: T): T {
     const receiverShadow: object | undefined =
       kind === 'plain' && !isUserProxy ? makeShadow() : undefined;
 
-    const syncReceiverNonExtensible = (): void => {
-      if (receiverShadow === undefined) return;
-      if (Reflect.isExtensible(obj) || !Reflect.isExtensible(receiverShadow)) return;
-      if (isArr && Reflect.getOwnPropertyDescriptor(receiverShadow, 'length')?.writable) {
-        (receiverShadow as unknown[]).length = (obj as unknown[]).length;
+    const syncShadowNonExtensible = (targetShadow: object): void => {
+      if (Reflect.isExtensible(obj) || !Reflect.isExtensible(targetShadow)) return;
+      if (isArr) {
+        const lenDesc = Reflect.getOwnPropertyDescriptor(obj, 'length');
+        const targetLenDesc = Reflect.getOwnPropertyDescriptor(targetShadow, 'length');
+        if (targetLenDesc?.writable) {
+          (targetShadow as unknown[]).length = (obj as unknown[]).length;
+          if (lenDesc && !lenDesc.writable) {
+            Reflect.defineProperty(targetShadow, 'length', {
+              value: (obj as unknown[]).length,
+              writable: false,
+            });
+          }
+        }
       }
       for (const key of Reflect.ownKeys(obj)) {
         if (isArr && key === 'length') continue;
-        if (Reflect.getOwnPropertyDescriptor(receiverShadow, key) !== undefined) continue;
+        if (Reflect.getOwnPropertyDescriptor(targetShadow, key) !== undefined) continue;
         const sourceDesc = Reflect.getOwnPropertyDescriptor(obj, key);
         if (sourceDesc) {
           const mirrored: PropertyDescriptor =
             'value' in sourceDesc
               ? { ...sourceDesc, value: wrapForGet(key, sourceDesc.value) }
               : sourceDesc;
-          Reflect.defineProperty(receiverShadow, key, mirrored);
+          Reflect.defineProperty(targetShadow, key, mirrored);
         }
       }
-      Reflect.preventExtensions(receiverShadow);
+      Reflect.preventExtensions(targetShadow);
+    };
+
+    const syncReceiverNonExtensible = (): void => {
+      if (receiverShadow !== undefined) {
+        syncShadowNonExtensible(receiverShadow);
+      }
     };
 
     const getterReceiver: object =
@@ -468,6 +496,7 @@ export function createReadOnceView<T>(root: T): T {
 
     proxy = new Proxy(shadow, {
       get(_target, prop) {
+        recordDepRead(obj, prop);
         const ownDesc = isUserProxy ? undefined : Reflect.getOwnPropertyDescriptor(obj, prop);
         let raw: unknown;
         if (ownDesc && 'value' in ownDesc) {
@@ -475,16 +504,20 @@ export function createReadOnceView<T>(root: T): T {
         } else {
           let cached = accessorCache.get(prop);
           if (cached === undefined) {
-            activeGetterDepth += 1;
+            const deps = new Map<object, Set<PropertyKey>>();
+            activeGetterDeps.push(deps);
             try {
               const val = Reflect.get(obj, prop, getterReceiver);
               cached = { ok: true, value: val };
             } catch (error) {
               cached = { ok: false, error };
             } finally {
-              activeGetterDepth -= 1;
+              activeGetterDeps.pop();
             }
             accessorCache.set(prop, cached);
+            if (deps.size > 0) {
+              registerGetterDeps(deps, accessorCache, prop);
+            }
           }
           if (!cached.ok) throw cached.error;
           raw = cached.value;
@@ -574,25 +607,11 @@ export function createReadOnceView<T>(root: T): T {
       preventExtensions() {
         const ok = Reflect.preventExtensions(obj);
         if (!ok) return false;
-        if (!Reflect.isExtensible(shadow)) return true;
-        if (isArr && Reflect.getOwnPropertyDescriptor(shadow, 'length')?.writable) {
-          (shadow as unknown[]).length = (obj as unknown[]).length;
-        }
-        for (const key of Reflect.ownKeys(obj)) {
-          if (isArr && key === 'length') continue;
-          if (Reflect.getOwnPropertyDescriptor(shadow, key) !== undefined) continue;
-          const sourceDesc = Reflect.getOwnPropertyDescriptor(obj, key);
-          if (sourceDesc) {
-            const mirrored: PropertyDescriptor =
-              'value' in sourceDesc
-                ? { ...sourceDesc, value: wrapForGet(key, sourceDesc.value) }
-                : sourceDesc;
-            Reflect.defineProperty(shadow, key, mirrored);
-          }
-        }
-        return Reflect.preventExtensions(shadow);
+        syncShadowNonExtensible(shadow);
+        return !Reflect.isExtensible(shadow);
       },
       isExtensible() {
+        syncShadowNonExtensible(shadow);
         return Reflect.isExtensible(shadow);
       },
       has(_target, prop) {
@@ -602,6 +621,7 @@ export function createReadOnceView<T>(root: T): T {
         return Reflect.ownKeys(obj);
       },
       getOwnPropertyDescriptor(_target, prop) {
+        syncShadowNonExtensible(shadow);
         const desc = Reflect.getOwnPropertyDescriptor(obj, prop);
         if (!desc) return undefined;
         const shadowDesc = Reflect.getOwnPropertyDescriptor(shadow, prop);
