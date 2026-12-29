@@ -145,15 +145,25 @@ const UNCACHEABLE_ZOD_TYPE_NAMES = new Set([
   'ZodFunction',
 ]);
 
+function getOwnDataProperty(obj: object, key: string): unknown {
+  const desc = Reflect.getOwnPropertyDescriptor(obj, key);
+  if (!desc || !('value' in desc)) return undefined;
+  return desc.value;
+}
+
 function isZodSchemaLike(value: unknown): value is { _def: Record<string, unknown> } {
   if (typeof value !== 'object' || value === null) return false;
-  const def = (value as { _def?: unknown })._def;
+  const def = getOwnDataProperty(value, '_def');
   if (typeof def !== 'object' || def === null) return false;
   if (value instanceof z.ZodType) return true;
-  return (
-    typeof (value as { safeParse?: unknown }).safeParse === 'function' &&
-    typeof (def as { typeName?: unknown }).typeName === 'string'
-  );
+  const safeParse = getOwnDataProperty(value, 'safeParse');
+  const proto = Object.getPrototypeOf(value) as object | null;
+  const hasSafeParse =
+    typeof safeParse === 'function' ||
+    (proto !== null &&
+      proto !== Object.prototype &&
+      typeof (proto as { safeParse?: unknown }).safeParse === 'function');
+  return hasSafeParse && typeof getOwnDataProperty(def, 'typeName') === 'string';
 }
 
 function isPlainRecord(value: object): value is Record<string, unknown> {
@@ -242,12 +252,7 @@ function captureZodSnapshot(
 
     let shapeSnapshot: ZodSnapshotNode | undefined;
     if (typeof def.shape === 'function') {
-      let rawShape: unknown;
-      try {
-        rawShape = (def.shape as () => unknown)();
-      } catch {
-        return null;
-      }
+      const rawShape = (def.shape as () => unknown)();
       if (typeof rawShape === 'object' && rawShape !== null && !Array.isArray(rawShape)) {
         capturedShapes.set(def, rawShape as Record<string, unknown>);
       }
@@ -403,7 +408,9 @@ function pinCapturedObjectShapes<T>(
     }
 
     const isZodSchema = isZodSchemaLike(obj);
-    const isZodDef = !isZodSchema && typeof (obj as { typeName?: unknown }).typeName === 'string';
+    const isZodDef =
+      !isZodSchema &&
+      (capturedShapes.has(obj) || typeof getOwnDataProperty(obj, 'typeName') === 'string');
 
     const getProp = (prop: string | symbol): unknown => {
       if (prop === 'shape') {

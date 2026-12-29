@@ -641,47 +641,57 @@ describe('session service', () => {
     expect(createSpy).toHaveBeenCalledTimes(1);
     expect(updateSpy).not.toHaveBeenCalled();
 
-    // Case 3: Structured 23505 on an unrelated constraint (e.g. primary key) must NOT retry.
-    createSpy.mockReset();
-    const pkErr = Object.assign(new Error('duplicate key value violates unique constraint'), {
-      code: '23505',
-      constraint: 'chat_turn_pkey',
-    });
-    createSpy.mockRejectedValueOnce(pkErr);
+    // Case 3: Structured 23505 on an unrelated constraint (e.g. primary key) must NOT retry
+    // — testing both pg (`constraint`) and postgres.js (`constraint_name`), plus an unrelated
+    // constraint whose name happens to contain "ordinal".
+    for (const errProps of [
+      { code: '23505', constraint: 'chat_turn_pkey' },
+      { code: '23505', constraint_name: 'chat_turn_pkey' },
+      { code: '23505', constraint_name: 'some_other_ordinal_idx' },
+    ]) {
+      createSpy.mockReset();
+      const unrelatedErr = new Error('Failed query: insert into "chat_turn"', {
+        cause: Object.assign(new Error('duplicate key value violates unique constraint'), errProps),
+      });
+      createSpy.mockRejectedValueOnce(unrelatedErr);
 
-    await expect(
-      appendTurnPair(
+      await expect(
+        appendTurnPair(
+          ctx,
+          { ...base, role: 'user', content: 'hello' },
+          { ...base, role: 'assistant', content: 'hi' },
+          { persistContent: true },
+        ),
+      ).rejects.toBe(unrelatedErr);
+      expect(createSpy).toHaveBeenCalledTimes(1);
+      expect(updateSpy).not.toHaveBeenCalled();
+    }
+
+    // Case 4: Structured 23505 on the exact generated ChatTurn ordinal index DOES retry
+    // (both `constraint` and postgres.js `constraint_name`).
+    for (const errProps of [
+      { code: '23505', constraint: 'chat_turn_session_id_ordinal_idx' },
+      { code: '23505', constraint_name: 'chat_turn_session_id_ordinal_idx' },
+    ]) {
+      createSpy.mockReset();
+      updateSpy.mockClear();
+      const ordinalConstraintErr = new Error('Failed query: insert into "chat_turn"', {
+        cause: Object.assign(new Error('duplicate key'), errProps),
+      });
+      createSpy
+        .mockRejectedValueOnce(ordinalConstraintErr)
+        .mockImplementation((row) => origCreate(row));
+
+      const [uRow, aRow] = await appendTurnPair(
         ctx,
         { ...base, role: 'user', content: 'hello' },
         { ...base, role: 'assistant', content: 'hi' },
         { persistContent: true },
-      ),
-    ).rejects.toBe(pkErr);
-    expect(createSpy).toHaveBeenCalledTimes(1);
-    expect(updateSpy).not.toHaveBeenCalled();
-
-    // Case 4: Structured 23505 on the ChatTurn ordinal constraint DOES retry and succeed.
-    createSpy.mockReset();
-    const ordinalConstraintErr = new Error('Failed query: insert into "chat_turn"', {
-      cause: Object.assign(new Error('duplicate key'), {
-        code: '23505',
-        constraint: 'chat_turn_session_id_ordinal_idx',
-      }),
-    });
-    createSpy
-      .mockRejectedValueOnce(ordinalConstraintErr)
-      .mockImplementation((row) => origCreate(row));
-
-    const [uRow, aRow] = await appendTurnPair(
-      ctx,
-      { ...base, role: 'user', content: 'hello' },
-      { ...base, role: 'assistant', content: 'hi' },
-      { persistContent: true },
-    );
-    expect(createSpy).toHaveBeenCalledTimes(3);
-    expect(uRow.ordinal).toBe(1);
-    expect(aRow.ordinal).toBe(2);
-    expect(updateSpy).toHaveBeenCalledTimes(1);
+      );
+      expect(createSpy).toHaveBeenCalledTimes(3);
+      expect(aRow.ordinal).toBe(uRow.ordinal + 1);
+      expect(updateSpy).toHaveBeenCalledTimes(1);
+    }
   });
 
   it('aggregateForBudget uses turns.aggregate() and skips sessions.findMany for active tenant', async () => {

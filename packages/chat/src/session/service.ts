@@ -192,12 +192,14 @@ export async function appendTurn(
 const MAX_ORDINAL_CONFLICT_RETRIES = 3;
 const MAX_ERROR_CAUSE_DEPTH = 10;
 
+const CHAT_TURN_ORDINAL_INDEX_NAME = 'chat_turn_session_id_ordinal_idx';
+
 function isChatTurnOrdinalConstraint(constraint: unknown): boolean {
   if (constraint === undefined || constraint === null) return true;
   if (typeof constraint !== 'string') return false;
   const normalized = constraint.trim().toLowerCase();
   if (normalized.length === 0) return true;
-  return normalized === 'chat_turn_session_id_ordinal_idx' || normalized.includes('ordinal');
+  return normalized === CHAT_TURN_ORDINAL_INDEX_NAME;
 }
 
 function isOrdinalConflictError(err: unknown): boolean {
@@ -214,10 +216,15 @@ function isOrdinalConflictError(err: unknown): boolean {
     const record = current as {
       code?: unknown;
       constraint?: unknown;
+      constraint_name?: unknown;
       cause?: unknown;
     };
     if (record.code === '23505') {
-      return isChatTurnOrdinalConstraint(record.constraint);
+      const constraint =
+        typeof record.constraint === 'string' && record.constraint.trim().length > 0
+          ? record.constraint
+          : record.constraint_name;
+      return isChatTurnOrdinalConstraint(constraint);
     }
     current = record.cause;
   }

@@ -668,5 +668,111 @@ describe('bindChatCapabilityTools', () => {
         ).properties?.envelope?.properties?.payload?.type,
       ).toBe('string');
     });
+
+    it('does not evaluate accessor-backed shape fields named _def or typeName during proxy classification', async () => {
+      let defReads = 0;
+      let typeNameReads = 0;
+      const shape = {} as Record<string, z.ZodTypeAny>;
+      Object.defineProperty(shape, '_def', {
+        enumerable: true,
+        configurable: true,
+        get: () => {
+          defReads += 1;
+          return defReads === 1 ? z.string() : z.number();
+        },
+      });
+      Object.defineProperty(shape, 'typeName', {
+        enumerable: true,
+        configurable: true,
+        get: () => {
+          typeNameReads += 1;
+          return typeNameReads === 1 ? z.boolean() : z.string();
+        },
+      });
+
+      const cap = defineCapability({
+        name: 'accessorDefTypeName',
+        kind: 'query',
+        domain: 'commerce',
+        description: 'Accessor-backed _def and typeName shape fields',
+        input: z.object(shape),
+        output: z.object({ ok: z.boolean() }),
+        effects: { data: [], events: [], external: [], ai: false },
+        access: { roles: ['user'] },
+        handler: async () => ({ ok: true }),
+      });
+      const ctx = createTestContext({ capabilities: [cap] });
+
+      const [bound] = bindChatCapabilityTools(ctx, ['commerce.accessorDefTypeName'], {
+        maxTools: 32,
+      });
+      expect(defReads).toBe(1);
+      expect(typeNameReads).toBe(1);
+
+      defReads = 0;
+      typeNameReads = 0;
+      const bypassed = await resolveToolBinding(ctx, 'capability', 'commerce.accessorDefTypeName', {
+        bypassCache: true,
+      });
+      expect(defReads).toBe(1);
+      expect(typeNameReads).toBe(1);
+      expect(bypassed).toEqual({
+        ok: true,
+        inputSchemaHash: bound?.inputSchemaHash,
+        toolBindingHash: bound?.toolBindingHash,
+      });
+    });
+
+    it('propagates exceptions from throwing z.late.object() shape factories without retrying', () => {
+      let topAttempts = 0;
+      const topBoom = new Error('top late shape boom');
+      const topThrowCap = defineCapability({
+        name: 'throwingLateTop',
+        kind: 'query',
+        domain: 'commerce',
+        description: 'Top-level throwing late object',
+        input: z.late.object(() => {
+          topAttempts += 1;
+          if (topAttempts === 1) throw topBoom;
+          return { ok: z.string() };
+        }),
+        output: z.object({ ok: z.boolean() }),
+        effects: { data: [], events: [], external: [], ai: false },
+        access: { roles: ['user'] },
+        handler: async () => ({ ok: true }),
+      });
+
+      let nestedAttempts = 0;
+      const nestedBoom = new Error('nested late shape boom');
+      const nestedThrowCap = defineCapability({
+        name: 'throwingLateNested',
+        kind: 'query',
+        domain: 'commerce',
+        description: 'Nested throwing late object',
+        input: z.object({
+          inner: z.late.object(() => {
+            nestedAttempts += 1;
+            if (nestedAttempts === 1) throw nestedBoom;
+            return { ok: z.string() };
+          }),
+        }),
+        output: z.object({ ok: z.boolean() }),
+        effects: { data: [], events: [], external: [], ai: false },
+        access: { roles: ['user'] },
+        handler: async () => ({ ok: true }),
+      });
+
+      const ctx = createTestContext({ capabilities: [topThrowCap, nestedThrowCap] });
+
+      expect(() =>
+        bindChatCapabilityTools(ctx, ['commerce.throwingLateTop'], { maxTools: 32 }),
+      ).toThrow(topBoom);
+      expect(topAttempts).toBe(1);
+
+      expect(() =>
+        bindChatCapabilityTools(ctx, ['commerce.throwingLateNested'], { maxTools: 32 }),
+      ).toThrow(nestedBoom);
+      expect(nestedAttempts).toBe(1);
+    });
   });
 });
