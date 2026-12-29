@@ -1471,29 +1471,6 @@ describe('single-read explainability and prompt consistency', () => {
     });
     const provider = { name: 'local', complete } as unknown as AIProviderAdapter;
     const tracker = createExplainabilityTracker();
-    const service = createAIService(
-      singleProviderConfig(provider, {
-        explainability: tracker,
-        ...(withSecurity
-          ? {
-              security: {
-                mode: 'redact' as const,
-                entities: [
-                  {
-                    name: 'User',
-                    fields: {
-                      ssn: {
-                        type: 'string' as const,
-                        options: { classification: 'highly_sensitive' as const },
-                      },
-                    },
-                  },
-                ],
-              },
-            }
-          : {}),
-      }),
-    );
 
     class Rows extends Array<number> {}
     const rows = new Rows(1, 2);
@@ -1540,46 +1517,168 @@ describe('single-read explainability and prompt consistency', () => {
       },
     };
 
-    const copyTarget: { child: { k: number }; copy?: { k: number }; toJSON(): unknown } = {
+    const copyTarget: {
+      child: { k: number };
+      items: Array<{ k: number }>;
+      copy?: { k: number };
+      filtered?: Array<{ k: number }>;
+      view?: { c: { k: number } };
+      me?: unknown;
+      selfProp?: unknown;
+    } = {
       child: { k: 42 },
-      toJSON() {
+      items: [{ k: 1 }, { k: 2 }],
+    };
+    Object.defineProperty(copyTarget, 'toJSON', {
+      enumerable: false,
+      configurable: true,
+      value() {
         this.copy = this.child;
+        this.filtered = this.items.filter((it: { k: number }) => it.k > 0);
+        this.view = { c: this.child };
+        this.me = this;
+        Object.defineProperty(this, 'selfProp', {
+          value: this,
+          enumerable: false,
+          configurable: true,
+        });
+        return { k: this.child.k };
+      },
+    });
+
+    const frozenCheck = Object.freeze({
+      a: 1,
+      toJSON() {
+        if (!Object.isFrozen(this)) {
+          (this as unknown as { memo: number }).memo = 1;
+        }
+        return { a: this.a, frozen: Object.isFrozen(this), extensible: Object.isExtensible(this) };
+      },
+    });
+
+    const sealWriteFreeze = {
+      val: 'old',
+      toJSON() {
+        Object.seal(this);
+        this.val = 'new';
+        Object.freeze(this);
+        return { val: this.val };
+      },
+    };
+
+    const dependentGetter = {
+      _n: -1,
+      get n() {
+        return this._n;
+      },
+      toJSON() {
+        if (this.n < 0) this._n = 0;
         return this;
       },
     };
 
-    const readonlySchema = z.object({
-      frozenParent: z.unknown().readonly(),
-      trimmedObj: z.unknown(),
-      redefinedObj: z.unknown(),
-      copyTarget: z.unknown(),
-      rows: z.unknown().readonly(),
-    });
-    const parsedInput = readonlySchema.parse({
-      frozenParent,
-      trimmedObj,
-      redefinedObj,
-      copyTarget,
-      rows,
-    });
+    const nestedMutation = {
+      items: [1, 2],
+      get total() {
+        return this.items.reduce((acc, x) => acc + x, 0);
+      },
+      toJSON() {
+        const before = this.total;
+        this.items.push(3);
+        return { before, after: this.total };
+      },
+    };
 
-    await service.generate({ prompt: 'r9Check', input: parsedInput });
+    const promptRegistry = new PromptRegistry();
+    promptRegistry.register({
+      name: 'r9Check',
+      description: 'Readonly schema prompt',
+      input: z.object({
+        frozenParent: z.unknown().readonly(),
+        trimmedObj: z.unknown(),
+        redefinedObj: z.unknown(),
+        copyTarget: z.unknown(),
+        rows: z.unknown().readonly(),
+        frozenCheck: z.unknown(),
+        sealWriteFreeze: z.unknown(),
+        dependentGetter: z.unknown(),
+        nestedMutation: z.unknown(),
+      }),
+      output: z.object({ ok: z.boolean() }),
+    });
+    const serviceWithPrompts = createAIService(
+      singleProviderConfig(provider, {
+        explainability: tracker,
+        prompts: promptRegistry,
+        ...(withSecurity
+          ? {
+              security: {
+                mode: 'redact' as const,
+                entities: [
+                  {
+                    name: 'User',
+                    fields: {
+                      ssn: {
+                        type: 'string' as const,
+                        options: { classification: 'highly_sensitive' as const },
+                      },
+                    },
+                  },
+                ],
+              },
+            }
+          : {}),
+      }),
+    );
+
+    await serviceWithPrompts.generate({
+      prompt: 'r9Check',
+      input: {
+        frozenParent,
+        trimmedObj,
+        redefinedObj,
+        copyTarget,
+        rows,
+        frozenCheck,
+        sealWriteFreeze,
+        dependentGetter,
+        nestedMutation,
+      },
+    });
 
     expect(frozenChildReads).toBe(1);
     expect(capturedPrompt).toContain('"frozenParent":{"tag":"single","child":{"tag":"single"}}');
     expect(capturedPrompt).toContain('"trimmedObj":{"_v":"a","v":"a"}');
     expect(capturedPrompt).toContain('"redefinedObj":{"v":"new"}');
     expect(capturedPrompt).toContain('"rows":[1,2]');
+    expect(capturedPrompt).toContain('"frozenCheck":{"a":1,"frozen":true,"extensible":false}');
+    expect(capturedPrompt).toContain('"sealWriteFreeze":{"val":"new"}');
+    expect(capturedPrompt).toContain('"dependentGetter":{"_n":0,"n":0}');
+    expect(capturedPrompt).toContain('"nestedMutation":{"before":3,"after":6}');
 
     // Caller's input must NOT hold any read-once proxy after generate()
     expect(copyTarget.copy).toBe(copyTarget.child);
-    expect(() => structuredClone(copyTarget.copy)).not.toThrow();
+    expect(copyTarget.me).toBe(copyTarget);
+    expect(copyTarget.selfProp).toBe(copyTarget);
+    expect(copyTarget.filtered?.[0]).toBe(copyTarget.items[0]);
+    expect(copyTarget.view?.c).toBe(copyTarget.child);
+    expect(() =>
+      structuredClone({
+        copy: copyTarget.copy,
+        filtered: copyTarget.filtered,
+        view: copyTarget.view,
+      }),
+    ).not.toThrow();
 
     const record = tracker.getRecords()[0];
     expect(record?.input.frozenParent).toEqual({ tag: 'single', child: { tag: 'single' } });
     expect(record?.input.trimmedObj).toEqual({ _v: 'a', v: 'a' });
     expect(record?.input.redefinedObj).toEqual({ v: 'new' });
     expect(Array.from(record?.input.rows as number[])).toEqual([1, 2]);
+    expect(record?.input.frozenCheck).toEqual({ a: 1, frozen: true, extensible: false });
+    expect(record?.input.sealWriteFreeze).toEqual({ val: 'new' });
+    expect(record?.input.dependentGetter).toEqual({ _n: 0, n: 0 });
+    expect(record?.input.nestedMutation).toEqual({ before: 3, after: 6 });
   });
 
   it.each([
