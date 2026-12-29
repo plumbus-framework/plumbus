@@ -52,7 +52,8 @@ export interface QueueConfig {
   /**
    * Max concurrent deliveries per Redis queue poller (default: 1).
    * When raising above 1 for transactional event handlers that also write audit
-   * rows on the outer pool, size `database.poolSize` to at least 2× concurrency.
+   * rows on the outer pool, set `database.poolEnforce: true` and size
+   * `database.poolSize` to at least 2× concurrency.
    */
   concurrency?: number;
 }

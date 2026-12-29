@@ -270,7 +270,7 @@ export function registerCapabilityConsumers(opts: RegisterCapabilityConsumersOpt
       }
 
       const jobPayloadSchema = z.object({
-        jobExecutionId: z.string().min(1),
+        jobExecutionId: z.string().uuid(),
         capability: z.object({
           domain: z.string().min(1),
           name: z.string().min(1),
@@ -285,9 +285,16 @@ export function registerCapabilityConsumers(opts: RegisterCapabilityConsumersOpt
           const signal = delivery?.signal;
           const parsedPayload = jobPayloadSchema.safeParse(envelope.payload);
           if (!parsedPayload.success) {
-            throw new DataValidationError('Invalid job queue payload at dequeue');
+            throw new DataValidationError('Invalid job queue payload at dequeue', {
+              skipJobDeadLetter: true,
+            });
           }
           const payload = parsedPayload.data as JobQueuePayload;
+          if (payload.capability.domain !== cap.domain || payload.capability.name !== cap.name) {
+            throw new DataValidationError('Job capability mismatch at dequeue', {
+              skipJobDeadLetter: true,
+            });
+          }
           const started = Date.now();
 
           const staleAfterMs = (opts.config.queue?.visibilityTimeoutSec ?? 30) * 1000;

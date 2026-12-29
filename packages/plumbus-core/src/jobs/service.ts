@@ -1,11 +1,11 @@
-import { and, eq, lt } from 'drizzle-orm';
+import { and, eq, inArray, lt } from 'drizzle-orm';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import type { AuthContext } from '../types/security.js';
 import {
-  jobExecutionsTable,
   JobExecutionSource,
   JobExecutionStatus,
   type JobExecutionSource as JobSource,
+  jobExecutionsTable,
 } from './schema.js';
 import type { JobExecutionRecord } from './types.js';
 
@@ -344,7 +344,16 @@ export function createJobService(db: PostgresJsDatabase) {
           errorJson: error,
           completedAt: new Date(),
         })
-        .where(eq(jobExecutionsTable.id, id));
+        .where(
+          and(
+            eq(jobExecutionsTable.id, id),
+            inArray(jobExecutionsTable.status, [
+              JobExecutionStatus.Queued,
+              JobExecutionStatus.Running,
+              JobExecutionStatus.Failed,
+            ]),
+          ),
+        );
     },
   };
 }

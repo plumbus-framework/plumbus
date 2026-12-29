@@ -813,4 +813,93 @@ describe('RedisQueue lease renewal', () => {
     releaseHandler();
     await closing;
   });
+
+  it('resets poll backoff after partial batch progress and skips dispatch when close() runs mid-claim', async () => {
+    // 1. Real failure injection: build up consecutive poll errors (backoff grows to 400ms+),
+    //    then deliver 1 message before failing the next eval in the same poll loop.
+    //    Because at least one message was drained, consecutiveErrors must reset so the
+    //    next retry happens after base pollIntervalMs (100ms), not escalated backoff (800ms+).
+    const client = createFakeRedisClient();
+    const origEval = client.eval.bind(client);
+    let evalCall = 0;
+    client.eval = (async (script: string, options: { keys: string[]; arguments: string[] }) => {
+      if (script === RedisQueueScripts.claim || script === RedisQueueScripts.claimBatch) {
+        evalCall += 1;
+        // Calls 1..3 fail -> failures climbs to 3 (next delay = 400ms)
+        if (evalCall <= 3) {
+          throw new Error(`transient redis failure #${evalCall}`);
+        }
+        // Call 4 succeeds (drains 1 message), call 5 fails immediately in the same drain loop
+        if (evalCall === 5) {
+          throw new Error('mid-batch transient failure');
+        }
+      }
+      return origEval(script, options);
+    }) as typeof client.eval;
+    const queue = createRedisQueue(client, {
+      prefix: 'backoff-reset',
+      pollIntervalMs: 100,
+      maxBatchPerTick: 10,
+      ownsClient: false,
+    });
+    const delivered: string[] = [];
+
+    queue.subscribe(async (env) => {
+      delivered.push(env.id);
+    });
+    await queue.publishMany?.([makeEnvelope({ id: 'b1' }), makeEnvelope({ id: 'b2' })]);
+
+    // Poll 1 fails at t=100 (backoff -> +100ms = t=200),
+    // Poll 2 fails at t=200 (backoff -> +200ms = t=400),
+    // Poll 3 fails at t=400 (backoff -> +400ms = t=800).
+    await vi.advanceTimersByTimeAsync(750);
+    expect(delivered).toEqual([]);
+    // At t=800, call 4 drains 'b1' (resetting failures to 0) and call 5 fails mid-batch
+    // (setting failures=1 -> next retry in +100ms at t=900, NOT +800ms at t=1600!).
+    await vi.advanceTimersByTimeAsync(50);
+    expect(delivered).toEqual(['b1']);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(delivered).toEqual(['b1', 'b2']);
+    await queue.close();
+
+    // 2. Post-claim closed guard: if close() is called while claim is awaiting Redis,
+    //    the late-resolving claimed message must NOT be dispatched to handlers.
+    const client3 = createFakeRedisClient();
+    const origEval3 = client3.eval.bind(client3);
+    let releaseClaim!: () => void;
+    const claimBlocked = new Promise<void>((resolve) => {
+      releaseClaim = resolve;
+    });
+    let claimEntered!: () => void;
+    const enteredClaim = new Promise<void>((resolve) => {
+      claimEntered = resolve;
+    });
+    let intercepted = false;
+    client3.eval = (async (script: string, options: { keys: string[]; arguments: string[] }) => {
+      if (!intercepted && script === RedisQueueScripts.claim) {
+        intercepted = true;
+        claimEntered();
+        await claimBlocked;
+      }
+      return origEval3(script, options);
+    }) as typeof client3.eval;
+
+    const queue3 = createRedisQueue(client3, {
+      prefix: 'post-claim-close',
+      pollIntervalMs: 50,
+      ownsClient: false,
+    });
+    const receivedAfterClose: string[] = [];
+    queue3.subscribe(async (env) => {
+      receivedAfterClose.push(env.id);
+    });
+    await queue3.publish(makeEnvelope({ id: 'late-claim-1' }));
+    await vi.advanceTimersByTimeAsync(50);
+    await enteredClaim;
+
+    const closing3 = queue3.close();
+    releaseClaim();
+    await closing3;
+    expect(receivedAfterClose).toEqual([]);
+  });
 });

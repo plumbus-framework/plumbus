@@ -292,6 +292,7 @@ describe('EventWorker', () => {
       queue: createInMemoryQueue(),
       consumers,
       idempotency: idemp,
+      consumerConcurrency: 3,
     });
 
     const delivery = worker.deliver(makeEnvelope());
@@ -527,5 +528,38 @@ describe('EventWorker — abandonment at worker shutdown', () => {
     await Promise.all([worker.deliver(env), worker.deliver(env)]);
     expect(handlerRuns).toBe(1);
     expect(idempotency.markProcessed).toHaveBeenCalledTimes(1);
+  });
+
+  it('delivers matched consumers for the same event sequentially so peak concurrency stays 1 by default', async () => {
+    const idempotency = {
+      isProcessed: vi.fn().mockResolvedValue(false),
+      markProcessed: vi.fn().mockResolvedValue(undefined),
+    };
+    const consumers = new ConsumerRegistry();
+    let inFlight = 0;
+    let peak = 0;
+    let completed = 0;
+    for (let i = 0; i < 5; i++) {
+      consumers.register({
+        id: `c-seq-${i}`,
+        eventTypes: ['order.created'],
+        handler: async () => {
+          inFlight += 1;
+          peak = Math.max(peak, inFlight);
+          await new Promise((r) => setTimeout(r, 10));
+          inFlight -= 1;
+          completed += 1;
+        },
+      });
+    }
+    const worker = createEventWorker({
+      db: mockDb(),
+      queue: createInMemoryQueue(),
+      consumers,
+      idempotency,
+    });
+    await worker.deliver(makeEnvelope({ id: 'evt-seq-1' }));
+    expect(completed).toBe(5);
+    expect(peak).toBe(1);
   });
 });

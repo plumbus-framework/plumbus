@@ -1,6 +1,6 @@
-import { describe, expect, it, vi } from 'vitest';
-import { PgDialect } from 'drizzle-orm/pg-core';
 import type { SQL } from 'drizzle-orm';
+import { PgDialect } from 'drizzle-orm/pg-core';
+import { describe, expect, it, vi } from 'vitest';
 import { JobExecutionStatus } from '../schema.js';
 import { createJobService, JobClaimResult } from '../service.js';
 
@@ -302,5 +302,26 @@ describe('createJobService claim fencing', () => {
     expect(selectCalls).toBe(1);
     const winner = a.result === JobClaimResult.Claimed ? a : b;
     expect(winner.record?.id).toBe('job-race-1');
+  });
+
+  it('markDeadLettered fences updates to non-completed statuses so completed jobs are never overwritten', async () => {
+    const { db, calls } = recordingDb(1);
+    const jobId = '00000000-0000-4000-8000-000000000077';
+    await createJobService(db).markDeadLettered(jobId, {
+      code: 'delivery_exhausted',
+      message: 'exhausted',
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.set).toMatchObject({ status: JobExecutionStatus.DeadLettered });
+    expect(calls[0]?.where.sql).toContain('"status" in');
+    expect(calls[0]?.where.params).toEqual(
+      expect.arrayContaining([
+        jobId,
+        JobExecutionStatus.Queued,
+        JobExecutionStatus.Running,
+        JobExecutionStatus.Failed,
+      ]),
+    );
+    expect(calls[0]?.where.params).not.toContain(JobExecutionStatus.Completed);
   });
 });

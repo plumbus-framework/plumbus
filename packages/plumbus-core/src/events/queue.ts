@@ -328,7 +328,7 @@ export interface RedisQueueOptions extends Partial<RedisQueueConfig> {
   ownsClient?: boolean;
   /** Maximum messages drained per poll tick while queue is non-empty (default: 50). */
   maxBatchPerTick?: number;
-  /** Maximum messages claimed and delivered concurrently within a poll batch (default: 16). */
+  /** Maximum messages claimed and delivered concurrently within a poll batch (default: 1). */
   concurrency?: number;
   logger?: Pick<LoggerService, 'error' | 'warn'>;
 }

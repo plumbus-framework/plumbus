@@ -20,6 +20,8 @@ import { deadLetterTable } from './outbox.js';
 import { recordPipelineAudit } from './pipeline-audit.js';
 import type { EventQueue } from './queue.js';
 
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export interface EventDeadLetterInfo {
   deadLetterId: string;
   eventId: string;
@@ -50,6 +52,11 @@ export interface WorkerConfig extends EventDeliveryOptions {
   retryBackoffBaseMs?: number;
   /** Max backoff delay in ms (default: 5000) */
   retryBackoffMaxMs?: number;
+  /**
+   * Max consumers matched to the same event that may run concurrently (default: 1).
+   * Keep at 1 unless the DB pool is sized for `queue.concurrency × consumerConcurrency × 2`.
+   */
+  consumerConcurrency?: number;
 }
 
 /**
@@ -96,7 +103,7 @@ export function createEventWorker(config: WorkerConfig) {
       id: deadLetterId,
       eventId: envelope.id,
       eventType: envelope.eventType,
-      payload: envelope.payload as any,
+      payload: (envelope.payload ?? {}) as any,
       consumerId,
       lastError,
       retryCount: String(attempts),
@@ -268,6 +275,7 @@ export function createEventWorker(config: WorkerConfig) {
         let attempt = 0;
         let succeeded = false;
         let permanent = false;
+        let skipJobDeadLetter = false;
 
         while (attempt < maxRetries && !succeeded) {
           attempt++;
@@ -289,6 +297,9 @@ export function createEventWorker(config: WorkerConfig) {
             if (signal.aborted) throw signal.reason;
             if (isDeferredDelivery(err)) throw err;
             lastError = err instanceof Error ? err.message : String(err);
+            skipJobDeadLetter = Boolean(
+              (err as { metadata?: { skipJobDeadLetter?: boolean } })?.metadata?.skipJobDeadLetter,
+            );
             permanent = isPermanentFailure(err);
             if (permanent) break;
             if (attempt < maxRetries) {
@@ -329,9 +340,12 @@ export function createEventWorker(config: WorkerConfig) {
             outcome: 'failed',
           });
 
-          if (consumer.id.startsWith('job:')) {
-            const payload = envelope.payload as JobQueuePayload;
-            if (payload?.jobExecutionId) {
+          if (consumer.id.startsWith('job:') && !skipJobDeadLetter) {
+            const payload = envelope.payload as Partial<JobQueuePayload> | null | undefined;
+            if (
+              typeof payload?.jobExecutionId === 'string' &&
+              UUID_PATTERN.test(payload.jobExecutionId)
+            ) {
               const jobs = createJobService(db);
               await jobs.markDeadLettered(payload.jobExecutionId, {
                 code: 'delivery_exhausted',
@@ -348,26 +362,47 @@ export function createEventWorker(config: WorkerConfig) {
       }
     }
 
-    if (matched.length === 1) {
-      const only = matched[0];
-      if (only) {
-        await deliverToConsumer(only);
+    // Deliver matched consumers sequentially by default so concurrency=1 never
+    // fans out multiple transactional handlers onto the same DB connection pool
+    // simultaneously (each transactional handler holds one pool connection while
+    // outer audit/emit writes borrow a second). Callers may opt into bounded
+    // fan-out via `consumerConcurrency > 1`.
+    const consumerConcurrency = Math.max(1, Math.floor(config.consumerConcurrency ?? 1));
+    const rejections: unknown[] = [];
+    if (consumerConcurrency === 1 || matched.length === 1) {
+      for (const consumer of matched) {
+        try {
+          await deliverToConsumer(consumer);
+        } catch (err) {
+          if (signal.aborted && err === signal.reason) {
+            throw err;
+          }
+          rejections.push(err);
+        }
       }
-      return;
+    } else {
+      let nextIdx = 0;
+      const workerCount = Math.min(consumerConcurrency, matched.length);
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (nextIdx < matched.length) {
+            const consumer = matched[nextIdx++];
+            if (!consumer) break;
+            try {
+              await deliverToConsumer(consumer);
+            } catch (err) {
+              rejections.push(err);
+            }
+          }
+        }),
+      );
+      const abandoned = rejections.find((reason) => signal.aborted && reason === signal.reason);
+      if (abandoned !== undefined) throw abandoned;
     }
-
-    const results = await Promise.allSettled(
-      matched.map((consumer) => deliverToConsumer(consumer)),
-    );
-    const rejections = results
-      .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
-      .map((result) => result.reason);
     if (rejections.length === 1) {
       throw rejections[0];
     }
     if (rejections.length > 1) {
-      const abandoned = rejections.find((reason) => signal.aborted && reason === signal.reason);
-      if (abandoned !== undefined) throw abandoned;
       const deferred = rejections.find((reason) => isDeferredDelivery(reason));
       if (deferred !== undefined) throw deferred;
       throw new AggregateError(

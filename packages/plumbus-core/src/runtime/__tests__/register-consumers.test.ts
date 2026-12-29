@@ -186,7 +186,7 @@ describe('registerCapabilityConsumers job security', () => {
     events.registerAll([]);
 
     const db = mockDb({
-      id: 'job-1',
+      id: '00000000-0000-4000-8000-000000000001',
       capabilityDomain: 'ops',
       capabilityName: 'syncData',
       status: JobExecutionStatus.Queued,
@@ -222,7 +222,7 @@ describe('registerCapabilityConsumers job security', () => {
       tenantId: 'tenant-b',
       correlationId: 'c1',
       payload: {
-        jobExecutionId: 'job-1',
+        jobExecutionId: '00000000-0000-4000-8000-000000000001',
         input: { id: 'x' },
         capability: { domain: 'ops', name: 'syncData' },
         source: 'http',
@@ -247,7 +247,7 @@ describe('registerCapabilityConsumers job security', () => {
     const events = new EventRegistry();
 
     const db = mockDb({
-      id: 'job-2',
+      id: '00000000-0000-4000-8000-000000000002',
       capabilityDomain: 'ops',
       capabilityName: 'syncData',
       status: JobExecutionStatus.Running,
@@ -285,7 +285,7 @@ describe('registerCapabilityConsumers job security', () => {
         actor: 'system',
         correlationId: 'c2',
         payload: {
-          jobExecutionId: 'job-2',
+          jobExecutionId: '00000000-0000-4000-8000-000000000002',
           input: { id: 'x' },
           capability: { domain: 'ops', name: 'syncData' },
           source: 'http',
@@ -302,7 +302,7 @@ describe('registerCapabilityConsumers job security', () => {
     const events = new EventRegistry();
 
     const db = mockDb({
-      id: 'job-3',
+      id: '00000000-0000-4000-8000-000000000003',
       capabilityDomain: 'ops',
       capabilityName: 'syncData',
       status: JobExecutionStatus.Completed,
@@ -338,7 +338,7 @@ describe('registerCapabilityConsumers job security', () => {
       actor: 'system',
       correlationId: 'c3',
       payload: {
-        jobExecutionId: 'job-3',
+        jobExecutionId: '00000000-0000-4000-8000-000000000003',
         input: { id: 'x' },
         capability: { domain: 'ops', name: 'syncData' },
         source: 'http',
@@ -367,7 +367,7 @@ describe('registerCapabilityConsumers job security', () => {
     const consumers = new ConsumerRegistry();
     const select = vi.fn();
     const row: Record<string, unknown> = {
-      id: 'job-single-rtt',
+      id: '00000000-0000-4000-8000-000000000004',
       capabilityDomain: 'ops',
       capabilityName: 'syncData',
       status: JobExecutionStatus.Queued,
@@ -441,7 +441,7 @@ describe('registerCapabilityConsumers job security', () => {
       actor: 'system',
       correlationId: 'c1',
       payload: {
-        jobExecutionId: 'job-single-rtt',
+        jobExecutionId: '00000000-0000-4000-8000-000000000004',
         input: { id: 'x' },
         capability: { domain: 'ops', name: 'syncData' },
         source: 'http',
@@ -474,7 +474,7 @@ describe('registerCapabilityConsumers job security', () => {
     );
     const consumers = new ConsumerRegistry();
     const row: Record<string, unknown> = {
-      id: 'job-race',
+      id: '00000000-0000-4000-8000-000000000005',
       capabilityDomain: 'ops',
       capabilityName: 'syncData',
       status: JobExecutionStatus.Queued,
@@ -555,7 +555,7 @@ describe('registerCapabilityConsumers job security', () => {
       actor: 'system',
       correlationId: 'c1',
       payload: {
-        jobExecutionId: 'job-race',
+        jobExecutionId: '00000000-0000-4000-8000-000000000005',
         input: { id: 'x' },
         capability: { domain: 'ops', name: 'syncData' },
         source: 'http',
@@ -694,7 +694,7 @@ describe('registerCapabilityConsumers onCapabilityError', () => {
     capabilities.register(failingJobCap);
     const consumers = new ConsumerRegistry();
     const db = mockDb({
-      id: 'job-1',
+      id: '00000000-0000-4000-8000-000000000001',
       capabilityDomain: 'ops',
       capabilityName: 'syncData',
       status: JobExecutionStatus.Queued,
@@ -727,7 +727,7 @@ describe('registerCapabilityConsumers onCapabilityError', () => {
         actor: 'system',
         correlationId: 'c1',
         payload: {
-          jobExecutionId: 'job-1',
+          jobExecutionId: '00000000-0000-4000-8000-000000000001',
           input: { id: 'x' },
           capability: { domain: 'ops', name: 'syncData' },
           source: 'http',
@@ -744,7 +744,7 @@ describe('registerCapabilityConsumers onCapabilityError', () => {
     await expect(run()).rejects.toThrow('Already synced');
 
     expect(onMcpJobComplete).toHaveBeenCalledWith(
-      'job-1',
+      '00000000-0000-4000-8000-000000000001',
       'failed',
       undefined,
       expect.objectContaining({ code: 'conflict' }),
@@ -863,7 +863,7 @@ describe('registerCapabilityConsumers — abandonment at worker shutdown', () =>
       finish = resolve;
     });
     let observed: AbortSignal | undefined;
-    const { db, sets } = trackingDb(jobRow('job-slow'));
+    const { db, sets } = trackingDb(jobRow('00000000-0000-4000-8000-000000000006'));
     const { consumer, onMcpJobComplete, onCapabilityError } = register(async (ctx) => {
       observed = ctx.signal;
       await gate; // ignores ctx.signal
@@ -872,7 +872,9 @@ describe('registerCapabilityConsumers — abandonment at worker shutdown', () =>
 
     const controller = new AbortController();
     const outcome = consumer
-      .handler(jobEnvelope('job-slow') as never, { signal: controller.signal })
+      .handler(jobEnvelope('00000000-0000-4000-8000-000000000006') as never, {
+        signal: controller.signal,
+      })
       .catch((err: unknown) => err);
     await vi.waitFor(() => expect(observed).toBeDefined());
     expect(sets.map((s) => s.status)).toEqual([JobExecutionStatus.Running]);
@@ -888,7 +890,7 @@ describe('registerCapabilityConsumers — abandonment at worker shutdown', () =>
   });
 
   it('a job abandoned between claim and execution is handed back to queued and never runs', async () => {
-    const { db, sets } = trackingDb(jobRow('job-early'));
+    const { db, sets } = trackingDb(jobRow('00000000-0000-4000-8000-000000000007'));
     const run = vi.fn(async () => ({ done: true }));
     const { consumer } = register(run, db);
     const controller = new AbortController();
@@ -903,7 +905,9 @@ describe('registerCapabilityConsumers — abandonment at worker shutdown', () =>
       }),
     });
     await expect(
-      consumer.handler(jobEnvelope('job-early') as never, { signal: controller.signal }),
+      consumer.handler(jobEnvelope('00000000-0000-4000-8000-000000000007') as never, {
+        signal: controller.signal,
+      }),
     ).rejects.toBeInstanceOf(DeliveryAbandonedError);
     expect(run).not.toHaveBeenCalled();
     expect(sets.map((s) => s.status)).toEqual([
@@ -928,20 +932,22 @@ describe('registerCapabilityConsumers — abandonment at worker shutdown', () =>
   }
 
   it('a stale holder whose result is fenced out fires no completion hook and is acknowledged', async () => {
-    const { db } = fencedOutDb(jobRow('job-stale'));
+    const { db } = fencedOutDb(jobRow('00000000-0000-4000-8000-000000000008'));
     const { consumer, onMcpJobComplete, onCapabilityError } = register(
       async () => ({ done: true }),
       db,
     );
     await expect(
-      consumer.handler(jobEnvelope('job-stale') as never, { signal: new AbortController().signal }),
+      consumer.handler(jobEnvelope('00000000-0000-4000-8000-000000000008') as never, {
+        signal: new AbortController().signal,
+      }),
     ).resolves.toBeUndefined();
     expect(onMcpJobComplete).not.toHaveBeenCalled();
     expect(onCapabilityError).not.toHaveBeenCalled();
   });
 
   it('a stale holder whose failure is fenced out fires no completion hook and is not retried', async () => {
-    const { db } = fencedOutDb(jobRow('job-stale-fail'));
+    const { db } = fencedOutDb(jobRow('00000000-0000-4000-8000-000000000009'));
     const capabilities = new CapabilityRegistry();
     capabilities.register(
       defineCapability({
@@ -974,7 +980,7 @@ describe('registerCapabilityConsumers — abandonment at worker shutdown', () =>
     const consumer = consumers.getById('job:ops:slowJob');
     if (!consumer) throw new Error('job consumer not registered');
     await expect(
-      consumer.handler(jobEnvelope('job-stale-fail') as never, {
+      consumer.handler(jobEnvelope('00000000-0000-4000-8000-000000000009') as never, {
         signal: new AbortController().signal,
       }),
     ).resolves.toBeUndefined();
@@ -984,9 +990,9 @@ describe('registerCapabilityConsumers — abandonment at worker shutdown', () =>
   });
 
   it('a job that is not abandoned completes as before', async () => {
-    const { db, sets } = trackingDb(jobRow('job-ok'));
+    const { db, sets } = trackingDb(jobRow('00000000-0000-4000-8000-00000000000a'));
     const { consumer, onMcpJobComplete } = register(async () => ({ done: true }), db);
-    await consumer.handler(jobEnvelope('job-ok') as never, {
+    await consumer.handler(jobEnvelope('00000000-0000-4000-8000-00000000000a') as never, {
       signal: new AbortController().signal,
     });
     expect(sets.map((s) => s.status)).toEqual([
@@ -994,7 +1000,7 @@ describe('registerCapabilityConsumers — abandonment at worker shutdown', () =>
       JobExecutionStatus.Completed,
     ]);
     expect(onMcpJobComplete).toHaveBeenCalledWith(
-      'job-ok',
+      '00000000-0000-4000-8000-00000000000a',
       'completed',
       { done: true },
       undefined,
@@ -1054,29 +1060,69 @@ describe('registerCapabilityConsumers — abandonment at worker shutdown', () =>
     expect(onCapabilityError).not.toHaveBeenCalled();
   });
 
-  it('validates job queue payload before claiming and dead-letters malformed or denied jobs on attempt 1 via EventWorker', async () => {
+  it('validates job queue payload before claiming, preserves unowned jobs on invalid payloads, and dead-letters missing-auth or access-denied jobs on attempt 1 via EventWorker', async () => {
     const { createEventWorker } = await import('../../events/worker.js');
     const { createInMemoryQueue } = await import('../../events/queue.js');
 
+    const restrictedJobCap = defineCapability({
+      name: 'restrictedSync',
+      domain: 'ops',
+      kind: 'job',
+      description: 'Restricted sync data',
+      input: z.object({ id: z.string() }),
+      output: z.object({ done: z.boolean() }),
+      access: { roles: ['admin'] },
+      effects: { data: [], events: [], external: [] },
+      handler: async () => ({ done: true }),
+    });
+
     const capabilities = new CapabilityRegistry();
-    capabilities.register(jobCap);
+    capabilities.register(restrictedJobCap);
     const consumers = new ConsumerRegistry();
     const events = new EventRegistry();
     const entities = new EntityRegistry();
 
-    const insertedDeadLetters: unknown[] = [];
-    const { db, sets } = trackingDb(
-      jobRow('job-denied', {
-        authSnapshotJson: { userId: 'u-no-role', roles: ['viewer'], scopes: [], provider: 'test' },
+    const validJobUuid = '00000000-0000-4000-8000-0000000000d1';
+    const missingAuthUuid = '00000000-0000-4000-8000-0000000000d2';
+    let currentRow: Record<string, unknown> = {
+      id: validJobUuid,
+      capabilityDomain: 'ops',
+      capabilityName: 'restrictedSync',
+      status: JobExecutionStatus.Queued,
+      inputJson: { id: 'x' },
+      authSnapshotJson: { userId: 'u-viewer', roles: ['viewer'], scopes: [], provider: 'test' },
+      tenantId: null,
+    };
+
+    const insertedDeadLetters: Record<string, unknown>[] = [];
+    const sets: Record<string, unknown>[] = [];
+    const db = {
+      select: vi.fn().mockImplementation(() => ({
+        from: vi.fn().mockReturnValue({
+          where: vi.fn().mockReturnValue({
+            limit: vi.fn().mockImplementation(async () => [currentRow]),
+          }),
+        }),
+      })),
+      update: vi.fn().mockReturnValue({
+        set: vi.fn().mockImplementation((values: Record<string, unknown>) => {
+          sets.push(values);
+          return {
+            where: vi.fn().mockReturnValue({
+              returning: vi.fn().mockImplementation(async () => [{ ...currentRow, ...values }]),
+            }),
+          };
+        }),
       }),
-    );
-    const origInsert = db.insert;
-    db.insert = vi.fn(() => ({
-      values: vi.fn(async (val: unknown) => {
-        insertedDeadLetters.push(val);
-        return origInsert;
-      }),
-    }));
+      insert: vi.fn(() => ({
+        values: vi.fn(async (val: Record<string, unknown>) => {
+          insertedDeadLetters.push(val);
+        }),
+      })),
+      delete: vi.fn(),
+      execute: vi.fn(),
+      transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => fn(db)),
+    } as never;
 
     registerCapabilityConsumers({
       capabilities,
@@ -1100,41 +1146,113 @@ describe('registerCapabilityConsumers — abandonment at worker shutdown', () =>
       retry: { maxAttempts: 3, backoff: 'fixed', baseDelayMs: 1, maxDelayMs: 10 },
     });
 
-    // 1. Malformed payload (missing capability) must fail permanently BEFORE claiming
+    // 1. Malformed payload carrying a valid existing job UUID fails permanently BEFORE claiming
+    //    and NEVER calls markDeadLettered on the unowned job row.
     await worker.deliver({
-      id: 'env-malformed',
-      eventType: 'job.ops.syncData',
+      id: 'env-malformed-uuid',
+      eventType: 'job.ops.restrictedSync',
       version: '1',
       occurredAt: new Date(),
       actor: 'system',
-      correlationId: 'c-bad',
-      payload: { jobExecutionId: 'job-never-claimed' },
+      correlationId: 'c-bad-uuid',
+      payload: { jobExecutionId: validJobUuid },
     });
-    expect(sets.some((s) => s.status === JobExecutionStatus.Running)).toBe(false);
+    expect(sets).toHaveLength(0);
     expect(onEventDeadLetter).toHaveBeenCalledTimes(1);
     expect(onEventDeadLetter).toHaveBeenLastCalledWith(
       expect.objectContaining({ reason: 'permanent', attempts: 1 }),
     );
 
-    // 2. Access-denied job must throw permanent error so attempt 1 dead-letters cleanly (not retry -> Terminal -> delivered)
+    // 2. Non-UUID jobExecutionId fails permanently BEFORE claiming and NEVER touches job_executions
+    await worker.deliver({
+      id: 'env-non-uuid',
+      eventType: 'job.ops.restrictedSync',
+      version: '1',
+      occurredAt: new Date(),
+      actor: 'system',
+      correlationId: 'c-non-uuid',
+      payload: {
+        jobExecutionId: 'not-a-uuid',
+        capability: { domain: 'ops', name: 'restrictedSync' },
+        input: { id: 'x' },
+      },
+    });
+    expect(sets).toHaveLength(0);
+    expect(onEventDeadLetter).toHaveBeenCalledTimes(2);
+
+    // 3. Payload capability mismatch fails permanently BEFORE claiming and NEVER mutates job_executions
+    await worker.deliver({
+      id: 'env-cap-mismatch',
+      eventType: 'job.ops.restrictedSync',
+      version: '1',
+      occurredAt: new Date(),
+      actor: 'system',
+      correlationId: 'c-mismatch',
+      payload: {
+        jobExecutionId: validJobUuid,
+        capability: { domain: 'ops', name: 'otherJob' },
+        input: { id: 'x' },
+      },
+    });
+    expect(sets).toHaveLength(0);
+    expect(onEventDeadLetter).toHaveBeenCalledTimes(3);
+
+    // 4. Genuine authorization denial (viewer role on admin-only capability) claims, records
+    //    `forbidden`, throws permanent DataForbiddenError, and dead-letters on attempt 1
     await worker.deliver({
       id: 'env-job-denied',
-      eventType: 'job.ops.syncData',
+      eventType: 'job.ops.restrictedSync',
       version: '1',
       occurredAt: new Date(),
       actor: 'system',
       correlationId: 'c-denied',
       payload: {
-        jobExecutionId: 'job-denied',
+        jobExecutionId: validJobUuid,
         input: { id: 'x' },
-        capability: { domain: 'ops', name: 'syncData' },
+        capability: { domain: 'ops', name: 'restrictedSync' },
         source: 'http',
       },
     });
-    expect(onEventDeadLetter).toHaveBeenCalledTimes(2);
+    expect(
+      sets.some((s) => (s.errorJson as { code?: string } | undefined)?.code === 'forbidden'),
+    ).toBe(true);
+    expect(sets.some((s) => s.status === JobExecutionStatus.DeadLettered)).toBe(true);
+    expect(onEventDeadLetter).toHaveBeenCalledTimes(4);
     expect(onEventDeadLetter).toHaveBeenLastCalledWith(
       expect.objectContaining({ reason: 'permanent', attempts: 1 }),
     );
-    expect(insertedDeadLetters.length).toBeGreaterThanOrEqual(2);
+
+    // 5. Missing auth snapshot claims, records `missing_auth_snapshot`, and dead-letters on attempt 1
+    sets.length = 0;
+    currentRow = {
+      ...currentRow,
+      id: missingAuthUuid,
+      authSnapshotJson: null,
+    };
+    await worker.deliver({
+      id: 'env-missing-auth',
+      eventType: 'job.ops.restrictedSync',
+      version: '1',
+      occurredAt: new Date(),
+      actor: 'system',
+      correlationId: 'c-missing-auth',
+      payload: {
+        jobExecutionId: missingAuthUuid,
+        input: { id: 'x' },
+        capability: { domain: 'ops', name: 'restrictedSync' },
+        source: 'http',
+      },
+    });
+    expect(
+      sets.some(
+        (s) => (s.errorJson as { code?: string } | undefined)?.code === 'missing_auth_snapshot',
+      ),
+    ).toBe(true);
+    expect(sets.some((s) => s.status === JobExecutionStatus.DeadLettered)).toBe(true);
+    expect(onEventDeadLetter).toHaveBeenCalledTimes(5);
+    expect(onEventDeadLetter).toHaveBeenLastCalledWith(
+      expect.objectContaining({ reason: 'permanent', attempts: 1 }),
+    );
+    expect(insertedDeadLetters.length).toBeGreaterThanOrEqual(5);
   });
 });
