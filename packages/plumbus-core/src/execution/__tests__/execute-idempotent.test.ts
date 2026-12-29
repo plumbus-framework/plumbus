@@ -1995,8 +1995,8 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       data: { iso: `${tzIso}+08:00` },
     });
 
-    const prevHashEnv = process.env[IDEMPOTENCY_HASH_VERSION_ENV];
-    process.env[IDEMPOTENCY_HASH_VERSION_ENV] = 'v1';
+    const prevHashEnv = process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION;
+    process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION = 'v1';
     try {
       const tzV1Fresh = await executeIdempotent(tzCap, ctxFor(), tzIso, {
         key: 'tz-v1-fresh',
@@ -2008,8 +2008,8 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
         data: { iso: `${tzIso}+08:00` },
       });
     } finally {
-      if (prevHashEnv === undefined) delete process.env[IDEMPOTENCY_HASH_VERSION_ENV];
-      else process.env[IDEMPOTENCY_HASH_VERSION_ENV] = prevHashEnv;
+      if (prevHashEnv === undefined) delete process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION;
+      else process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION = prevHashEnv;
     }
 
     // Tagged SharedArrayBuffer-backed Uint8Array preserves custom string properties for v1 replay
