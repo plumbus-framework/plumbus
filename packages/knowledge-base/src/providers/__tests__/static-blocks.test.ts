@@ -34,4 +34,47 @@ describe('staticBlocks', () => {
     await expect(provider.getTools?.(ctx, {})).rejects.toThrow(KnowledgeError);
     await expect(provider.search?.(ctx, 'q', {})).rejects.toThrow(/knowledge\.tier_not_supported/);
   });
+
+  it('enforces multi-tenant isolation across indexed buckets and unscoped lookups', async () => {
+    const blocks = [];
+    for (let i = 0; i < 50; i++) {
+      blocks.push({
+        text: `tenant-${i}-secret`,
+        scope: { tenantId: `tenant-${i}`, locale: 'en', audience: 'user' },
+      });
+    }
+    blocks.push({ text: 'shared-global' });
+
+    const multiTenant = staticBlocks({ blocks });
+
+    for (let i = 0; i < 50; i++) {
+      const out = await multiTenant.getBlock(ctx, {
+        tenantId: `tenant-${i}`,
+        locale: 'en',
+        audience: 'user',
+      });
+      expect(out).toBe(`tenant-${i}-secret\n\nshared-global`);
+    }
+
+    expect(await multiTenant.getBlock(ctx, {})).toBe('shared-global');
+  });
+
+  it('passes filtered blocks to custom ranker in original insertion order across buckets', async () => {
+    const multiScope = staticBlocks({
+      blocks: [
+        { text: 'first-global' },
+        { text: 'second-tenant', scope: { tenantId: 't1' } },
+        { text: 'third-other-tenant', scope: { tenantId: 't2' } },
+        { text: 'fourth-full', scope: { tenantId: 't1', locale: 'en', audience: 'user' } },
+        { text: 'fifth-global' },
+      ],
+    });
+
+    const out = await multiScope.getBlock(
+      ctx,
+      { tenantId: 't1', locale: 'en', audience: 'user' },
+      { ranker: (filtered) => filtered },
+    );
+    expect(out).toBe('first-global\n\nsecond-tenant\n\nfourth-full\n\nfifth-global');
+  });
 });

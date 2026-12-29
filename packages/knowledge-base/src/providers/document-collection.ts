@@ -6,7 +6,8 @@ import type { KnowledgeProvider } from '../types/provider.js';
 import type { ScoredBlock } from '../types/result.js';
 import type { KnowledgeScope } from '../types/scope.js';
 import { KnowledgeError, KnowledgeErrorCode } from '../internal/knowledge-error.js';
-import { filterBlocksByScope, scopeSpecificityRanker } from '../ranker/scope-specificity.js';
+import { scopeSpecificityRanker } from '../ranker/scope-specificity.js';
+import { type ScopeIndex, createScopeIndex } from '../ranker/scope-index.js';
 import { packBlocks } from '../ranker/pack-blocks.js';
 
 interface ParsedDoc {
@@ -179,21 +180,29 @@ export function documentCollection(opts: {
     // Kept as before: a negative or NaN TTL makes every call reload from disk.
     warnOnce(`ttlMs=${ttlMs} is not a nonnegative number; documents reload on every call.`);
   }
-  let loadPromise: Promise<ParsedDoc[]> | null = null;
-  let cachedDocs: ParsedDoc[] | null = null;
+  let loadPromise: Promise<ScopeIndex> | null = null;
+  let cachedIndex: ScopeIndex | null = null;
   let cachedExpiresAt = Number.POSITIVE_INFINITY;
 
-  async function loadDocs(): Promise<ParsedDoc[]> {
-    if (cachedDocs && Date.now() < cachedExpiresAt) return cachedDocs;
+  async function loadIndex(): Promise<ScopeIndex> {
+    if (cachedIndex && (ttlMs === undefined || Date.now() < cachedExpiresAt)) return cachedIndex;
     if (!loadPromise) {
       loadPromise = (async () => {
         try {
           const raws = await loadMarkdown(opts.root, limits, warnOnce);
-          const docs = raws.map((raw) => parseMarkdownDoc(raw, opts.frontmatterParser));
-          cachedDocs = docs;
+          const blocks: ScoredBlock[] = raws.map((raw, index) => {
+            const doc = parseMarkdownDoc(raw, opts.frontmatterParser);
+            return {
+              text: doc.text,
+              score: raws.length - index,
+              scope: doc.scope,
+            };
+          });
+          const index = createScopeIndex(blocks);
+          cachedIndex = index;
           cachedExpiresAt = ttlMs !== undefined ? Date.now() + ttlMs : Number.POSITIVE_INFINITY;
           loadPromise = null;
-          return docs;
+          return index;
         } catch (err) {
           loadPromise = null;
           const message = err instanceof Error ? err.message : String(err);
@@ -209,14 +218,12 @@ export function documentCollection(opts: {
 
   return {
     async getBlock(_ctx, scope, { maxTokens, ranker: callRanker } = {}) {
-      const docs = await loadDocs();
-      const blocks: ScoredBlock[] = docs.map((d, index) => ({
-        text: d.text,
-        score: docs.length - index,
-        scope: d.scope,
-      }));
-      const filtered = filterBlocksByScope(blocks, scope);
-      const activeRanker = factoryRanker ?? callRanker ?? scopeSpecificityRanker;
+      const index = await loadIndex();
+      const activeRanker = factoryRanker ?? callRanker;
+      if (!activeRanker || activeRanker === scopeSpecificityRanker) {
+        return index.getPacked(scope, maxTokens);
+      }
+      const filtered = index.filter(scope);
       const ranked = activeRanker(filtered, scope);
       return packBlocks(ranked, maxTokens);
     },
