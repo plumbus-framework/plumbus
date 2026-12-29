@@ -1,9 +1,9 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { type ChildProcess, spawn } from 'node:child_process';
 import { createServer } from 'node:net';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createClient } from 'redis';
-import { createRedisQueue, RedisQueueScripts, type RedisClient } from '../queue.js';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { tryCreateRedisClient } from '../../runtime/queue-factory.js';
+import { createRedisQueue, type RedisClient, RedisQueueScripts } from '../queue.js';
 
 let process: ChildProcess;
 let port: number;
@@ -43,7 +43,7 @@ afterAll(async () => {
     });
   }
 });
-function envelope(id = crypto.randomUUID()) {
+function envelope(id: string = crypto.randomUUID()) {
   return {
     id,
     eventType: 'test.event',
@@ -69,7 +69,12 @@ describe('Redis atomic queue transitions', () => {
       const results = await Promise.all(
         [client, second].map((c) =>
           c.eval?.(RedisQueueScripts.reclaim, {
-            keys: [`${prefix}:processing`, `${prefix}:pending`],
+            keys: [
+              `${prefix}:processing:data`,
+              `${prefix}:processing:exp`,
+              `${prefix}:pending`,
+              `${prefix}:processing`,
+            ],
             arguments: ['1000'],
           }),
         ),
@@ -83,27 +88,43 @@ describe('Redis atomic queue transitions', () => {
   });
   it('keeps the processing entry when the destination cannot accept a transfer', async () => {
     const prefix = crypto.randomUUID();
-    await client.lpush(`${prefix}:processing`, 'entry');
-    await admin.set(`${prefix}:pending`, 'wrong-type');
+    const raw = JSON.stringify(envelope());
+    await client.lpush(`${prefix}:pending`, raw);
+    await client.eval?.(RedisQueueScripts.claim, {
+      keys: [`${prefix}:pending`, `${prefix}:processing:data`, `${prefix}:processing:exp`],
+      arguments: [String(Date.now()), 'del-transfer-err'],
+    });
+    await admin.set(`${prefix}:invalid`, 'wrong-type');
     await expect(
       client.eval?.(RedisQueueScripts.transfer, {
-        keys: [`${prefix}:processing`, `${prefix}:pending`],
-        arguments: ['entry', 'envelope'],
+        keys: [`${prefix}:processing:data`, `${prefix}:processing:exp`, `${prefix}:invalid`],
+        arguments: ['del-transfer-err', raw],
       }),
     ).rejects.toThrow();
-    expect(await client.lrange(`${prefix}:processing`, 0, -1)).toEqual(['entry']);
+    expect(await admin.hLen(`${prefix}:processing:data`)).toBe(1);
+    expect(await admin.zCard(`${prefix}:processing:exp`)).toBe(1);
   });
-  it('does not reclaim an acknowledged entry', async () => {
+  it('does not transfer an acknowledged entry', async () => {
     const prefix = crypto.randomUUID();
-    await client.lpush(`${prefix}:processing`, 'entry');
-    await client.lrem(`${prefix}:processing`, 1, 'entry');
+    const raw = JSON.stringify(envelope());
+    await client.lpush(`${prefix}:pending`, raw);
+    await client.eval?.(RedisQueueScripts.claim, {
+      keys: [`${prefix}:pending`, `${prefix}:processing:data`, `${prefix}:processing:exp`],
+      arguments: [String(Date.now()), 'del-acked'],
+    });
+    expect(
+      await client.eval?.(RedisQueueScripts.ack, {
+        keys: [`${prefix}:processing:data`, `${prefix}:processing:exp`],
+        arguments: ['del-acked'],
+      }),
+    ).toBe(1);
     expect(
       await client.eval?.(RedisQueueScripts.transfer, {
-        keys: [`${prefix}:processing`, `${prefix}:pending`],
-        arguments: ['entry', 'envelope'],
+        keys: [`${prefix}:processing:data`, `${prefix}:processing:exp`, `${prefix}:invalid`],
+        arguments: ['del-acked', raw],
       }),
     ).toBe(0);
-    expect(await client.lrange(`${prefix}:pending`, 0, -1)).toEqual([]);
+    expect(await client.lrange(`${prefix}:invalid`, 0, -1)).toEqual([]);
   });
   it('quarantines invalid envelopes without calling subscribers', async () => {
     const prefix = crypto.randomUUID();
@@ -175,7 +196,7 @@ describe('Redis atomic queue transitions', () => {
       await Promise.all([first.close(), second.close()]);
     }
   });
-  it('executes ZSET+HASH claim, renew, ack, nack, fencing, and legacy :processing drain on live Redis', async () => {
+  it('executes ZSET+HASH claim, claimBatch, renew, ack, transfer, orphan cleanup, chunked reclaim, and legacy drain on live Redis', async () => {
     const prefix = crypto.randomUUID();
     const pendingKey = `${prefix}:pending`;
     const dataKey = `${prefix}:processing:data`;
@@ -194,48 +215,89 @@ describe('Redis atomic queue transitions', () => {
 
     // Renew succeeds for active deliveryId and fences unknown deliveryId
     const renewed = await client.eval?.(RedisQueueScripts.renew, {
-      keys: [dataKey, expKey, legacyKey],
+      keys: [dataKey, expKey],
       arguments: ['del-1'],
     });
     expect(typeof renewed).toBe('string');
     expect(
       await client.eval?.(RedisQueueScripts.renew, {
-        keys: [dataKey, expKey, legacyKey],
+        keys: [dataKey, expKey],
         arguments: ['stale-id'],
       }),
     ).toBe(0);
 
-    // Nack returns payload to pending and fences second nack/ack
+    // Ack removes processing entry and fences second ack
     expect(
-      await client.eval?.(RedisQueueScripts.nack, {
-        keys: [dataKey, expKey, pendingKey, legacyKey],
+      await client.eval?.(RedisQueueScripts.ack, {
+        keys: [dataKey, expKey],
         arguments: ['del-1'],
       }),
     ).toBe(1);
     expect(
       await client.eval?.(RedisQueueScripts.ack, {
-        keys: [dataKey, expKey, legacyKey],
+        keys: [dataKey, expKey],
         arguments: ['del-1'],
       }),
     ).toBe(0);
-    expect(await client.lrange(pendingKey, 0, -1)).toEqual([raw]);
 
-    // Rolling upgrade: legacy :processing entry drained by 4-key reclaim
+    // 3-key claimBatch claims FIFO in one script call
+    const b1 = JSON.stringify(envelope('b-1'));
+    const b2 = JSON.stringify(envelope('b-2'));
+    await client.lpush(pendingKey, b1, b2);
+    const batchClaimed = await client.eval?.(RedisQueueScripts.claimBatch, {
+      keys: [pendingKey, dataKey, expKey],
+      arguments: ['5', 'batch-pref'],
+    });
+    expect(batchClaimed).toEqual([b1, b2]);
+    expect(await admin.zCard(expKey)).toBe(2);
+    expect(await admin.hLen(dataKey)).toBe(2);
+    expect(
+      await client.eval?.(RedisQueueScripts.ack, {
+        keys: [dataKey, expKey],
+        arguments: ['batch-pref:1'],
+      }),
+    ).toBe(1);
+    expect(
+      await client.eval?.(RedisQueueScripts.transfer, {
+        keys: [dataKey, expKey, `${prefix}:invalid`],
+        arguments: ['batch-pref:2', b2],
+      }),
+    ).toBe(1);
+    expect(await client.lrange(`${prefix}:invalid`, 0, -1)).toEqual([b2]);
+
+    // Orphan ZSET member + > 100 expired entries exercise chunked Lua 5.1 unpack
+    const expiredAt = Date.now() - 60_000;
+    await admin.zAdd(expKey, [{ score: expiredAt, value: 'orphan-id' }]);
+    for (let i = 0; i < 120; i++) {
+      await client.lpush(pendingKey, JSON.stringify(envelope(`bulk-${i}`)));
+    }
+    await client.eval?.(RedisQueueScripts.claimBatch, {
+      keys: [pendingKey, dataKey, expKey],
+      arguments: ['120', 'bulk'],
+    });
+    await admin.zAdd(
+      expKey,
+      Array.from({ length: 120 }, (_, i) => ({ score: expiredAt + i, value: `bulk:${i + 1}` })),
+    );
+
+    // Rolling upgrade: legacy :processing entry drained by 4-key reclaim alongside ZSET entries
     const legacyRaw = JSON.stringify(envelope());
     const legacyWrapped = JSON.stringify({
       envelope: legacyRaw,
-      dequeuedAt: Date.now() - 60_000,
+      dequeuedAt: expiredAt,
       deliveryId: 'legacy-1',
     });
     await client.lpush(legacyKey, legacyWrapped);
     expect(
       await client.eval?.(RedisQueueScripts.reclaim, {
         keys: [dataKey, expKey, pendingKey, legacyKey],
-        arguments: ['1000'],
+        arguments: ['1000', '500'],
       }),
-    ).toBe(1);
+    ).toBe(121);
+    expect(await admin.zCard(expKey)).toBe(0);
+    expect(await admin.hLen(dataKey)).toBe(0);
     expect(await client.lrange(legacyKey, 0, -1)).toEqual([]);
-    expect(await client.lrange(pendingKey, 0, -1)).toEqual([legacyRaw, raw]);
+    expect(await client.lrange(pendingKey, 0, -1)).toHaveLength(121);
   });
   it('distinguishes authentication and malformed connection configuration', async () => {
     await (admin as any).sendCommand(['CONFIG', 'SET', 'requirepass', 'test-password']);

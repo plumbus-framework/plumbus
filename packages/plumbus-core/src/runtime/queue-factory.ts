@@ -213,6 +213,17 @@ function memoryQueues(): RuntimeQueues {
   };
 }
 
+/** Compute total queued + in-flight depth across pending, legacy list, and ZSET processing keys. */
+export async function readRedisQueueDepth(client: RedisClient, prefix: string): Promise<number> {
+  if (!client.llen) return 0;
+  const [pending, legacyProcessing, activeProcessing] = await Promise.all([
+    client.llen(`${prefix}:pending`),
+    client.llen(`${prefix}:processing`),
+    client.zcard ? client.zcard(`${prefix}:processing:exp`) : Promise.resolve(0),
+  ]);
+  return pending + legacyProcessing + activeProcessing;
+}
+
 /**
  * Resolve the three runtime queues (events, flows, jobs).
  * Default: in-memory (backward compatible). Redis when configured and available.
@@ -260,15 +271,7 @@ export async function resolveRuntimeQueues(
   const flows = createRedisQueue(client, { prefix: flowsPrefix, ...queueOpts });
   const jobs = createRedisQueue(client, { prefix: jobsPrefix, ...queueOpts });
 
-  async function depthFor(prefix: string): Promise<number> {
-    if (!client.llen) return 0;
-    const [pending, legacyProcessing, activeProcessing] = await Promise.all([
-      client.llen(`${prefix}:pending`),
-      client.llen(`${prefix}:processing`),
-      client.zcard ? client.zcard(`${prefix}:processing:exp`) : Promise.resolve(0),
-    ]);
-    return pending + legacyProcessing + activeProcessing;
-  }
+  const depthFor = (prefix: string): Promise<number> => readRedisQueueDepth(client, prefix);
 
   return {
     events,
