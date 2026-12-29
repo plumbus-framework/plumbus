@@ -1,7 +1,7 @@
 import { and, asc, eq, gt, inArray, lte, sql } from 'drizzle-orm';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import type { ConsumedLoginTransaction, LoginTransactionStore } from '../types.js';
-import { createWarnOnce, resultBoolean, resultRows } from './driver.js';
+import { createWarnOnce, resultBoolean, resultRows, sqlState } from './driver.js';
 import { authLoginTransactions, authLoginTransactionsWithClientBucket } from './schema.js';
 
 /** Default `maxOutstandingTransactions` for the PostgreSQL login-transaction store. */
@@ -57,6 +57,26 @@ function normalizeCap(value: PostgresLoginTransactionStoreOptions['maxOutstandin
 /** Bounded evictions per create; the table only exceeds the cap by concurrent creates. */
 const MAX_EVICTIONS_PER_CREATE = 64;
 
+/** Caps at or below this threshold always run an exact bounded count so small caps stay strict. */
+const EXACT_CAP_THRESHOLD = 256;
+
+/** Maximum creates skipped between catalog headroom probes when ample room remains. */
+const MAX_HEADROOM_BUDGET = 512;
+
+/** Maximum wall-clock lifetime of an in-process headroom budget before re-probing. */
+const HEADROOM_TTL_MS = 2_000;
+
+/** Bounded batch size for expired-row deletion during cap enforcement. */
+const EXPIRED_DELETE_BATCH_SIZE = 1_000;
+
+/** SQLSTATEs indicating catalog estimate functions are unavailable on this database. */
+const CATALOG_ESTIMATE_UNSUPPORTED_STATES: ReadonlySet<string> = new Set([
+  '0A000', // feature_not_supported
+  '42883', // undefined_function (pg_stat_get_live_tuples / to_regclass)
+  '42501', // insufficient_privilege
+  '42P01', // undefined_table (pg_catalog.pg_class)
+]);
+
 /** How long a "column absent" probe result is trusted before probing again. */
 const CLIENT_BUCKET_REPROBE_MS = 5 * 60 * 1000;
 
@@ -83,6 +103,23 @@ export function createPostgresLoginTransactionStore(
 
   let bucketColumn: { present: boolean; checkedAt: number } | undefined;
   let probing: Promise<boolean> | undefined;
+
+  // Conservative in-process headroom cache for large caps (`cap > EXACT_CAP_THRESHOLD`).
+  // Reset on any error so transient failures or dropped connections never over-trust headroom.
+  let canUseCatalogEstimate = true;
+  let headroomRemaining = 0;
+  let headroomCheckedAt = 0;
+  let lastDbEstimate: number | undefined;
+  let lastDbEstimateAt = 0;
+  let localInsertsOnSameEstimate = 0;
+
+  function resetHeadroom(): void {
+    headroomRemaining = 0;
+    headroomCheckedAt = 0;
+    lastDbEstimate = undefined;
+    lastDbEstimateAt = 0;
+    localInsertsOnSameEstimate = 0;
+  }
 
   async function probeClientBucket(): Promise<boolean> {
     try {
@@ -125,7 +162,42 @@ export function createPostgresLoginTransactionStore(
     return probing;
   }
 
-  /** Rows in the table, counting at most `limit` (stops scanning once the cap is reached). */
+  /**
+   * O(1) catalog row-count estimate using live-tuple stats (falling back to `reltuples`
+   * only immediately after a stats reset when neither inserts nor deletes are recorded).
+   * Returns `null` when unavailable (e.g. non-PG mocks or restricted engines).
+   */
+  async function estimateRowCount(): Promise<number | null> {
+    try {
+      const rows = resultRows(
+        await db.execute(sql`
+          select case
+            when pg_stat_get_live_tuples(c.oid) > 0 then pg_stat_get_live_tuples(c.oid)
+            when pg_stat_get_tuples_inserted(c.oid) = 0
+             and pg_stat_get_tuples_deleted(c.oid) = 0
+             and c.reltuples > 0
+              then c.reltuples::bigint
+            else pg_stat_get_live_tuples(c.oid)
+          end as estimate
+            from pg_catalog.pg_class c
+           where c.oid = to_regclass(${'auth_login_transactions'}::text)
+        `),
+      );
+      const raw = rows[0]?.estimate;
+      if (raw === undefined || raw === null) return null;
+      const parsed = Number(raw);
+      return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+    } catch (error) {
+      const state = sqlState(error);
+      if (state !== undefined && CATALOG_ESTIMATE_UNSUPPORTED_STATES.has(state)) {
+        canUseCatalogEstimate = false;
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  /** Rows in the table, counting at most `limit` (stops scanning once the limit is reached). */
   async function countUpTo(limit: number): Promise<number> {
     const rows = resultRows(
       await db.execute(
@@ -135,87 +207,207 @@ export function createPostgresLoginTransactionStore(
     return Number(rows[0]?.count ?? 0);
   }
 
-  /** Delete the oldest row of the bucket holding the most rows (ties: oldest bucket). */
-  async function evictFromHeaviestBucket(): Promise<number> {
-    const deleted = resultRows(
-      await db.execute(sql`
-      with buckets as (
-        select coalesce(client_bucket, 'row:' || id::text) as bucket,
-               count(*) as size,
-               min(created_at) as oldest
-          from ${t}
-         group by 1
-         order by size desc, oldest asc
-         limit 1
-      ),
-      victim as (
-        select v.id
-          from ${t} v, buckets b
-         where coalesce(v.client_bucket, 'row:' || v.id::text) = b.bucket
-         order by v.created_at asc
-         limit 1
-      )
-      delete from ${t}
-       where id in (select id from victim)
-      returning id
-    `),
-    );
-    return deleted.length;
-  }
-
-  /** Without migration 0002: delete the oldest row. */
-  async function evictOldest(): Promise<number> {
+  /** Delete up to `EXPIRED_DELETE_BATCH_SIZE` expired rows using `expires_at` index. */
+  async function deleteExpiredBatch(now: Date): Promise<number> {
     const deleted = await db
       .delete(t)
       .where(
         inArray(
           t.id,
-          db.select({ id: t.id }).from(t).orderBy(asc(t.createdAt), asc(t.id)).limit(1),
+          db
+            .select({ id: t.id })
+            .from(t)
+            .where(lte(t.expiresAt, now))
+            .limit(EXPIRED_DELETE_BATCH_SIZE),
         ),
       )
       .returning({ id: t.id });
     return deleted.length;
   }
 
-  async function makeRoom(now: Date, limit: number, fair: boolean): Promise<void> {
-    let count = await countUpTo(limit);
-    if (count < limit) return;
-    await db
+  /**
+   * Delete up to `limit` oldest rows of the non-null bucket holding the most rows
+   * (ties: oldest bucket), leaving that bucket with at least 1 row so multi-bucket
+   * floods evict fairly. Uses `(client_bucket, created_at)` index via `WHERE client_bucket
+   * IS NOT NULL`. When every bucket holds at most 1 row (including NULL buckets), falls
+   * back to deleting up to `limit` oldest rows overall in the same statement.
+   */
+  async function evictFromHeaviestBucket(limit: number): Promise<number> {
+    const maxDelete = Math.max(1, Math.floor(limit));
+    const deleted = resultRows(
+      await db.execute(sql`
+        with heaviest as (
+          select client_bucket, count(*) as size
+            from ${t}
+           where client_bucket is not null
+           group by client_bucket
+          having count(*) > 1
+           order by size desc, min(created_at) asc
+           limit 1
+        ),
+        bucket_victims as (
+          select v.id
+            from heaviest h
+            cross join lateral (
+              select b.id
+                from ${t} b
+               where b.client_bucket = h.client_bucket
+               order by b.created_at asc, b.id asc
+               limit least(${maxDelete}::bigint, h.size - 1)
+            ) v
+        ),
+        fallback_victims as (
+          select v.id
+            from ${t} v
+           where not exists (select 1 from heaviest)
+           order by v.created_at asc, v.id asc
+           limit ${maxDelete}
+        )
+        delete from ${t}
+         where id in (
+           select id from bucket_victims
+           union all
+           select id from fallback_victims
+         )
+        returning id
+      `),
+    );
+    return deleted.length;
+  }
+
+  /** Without migration 0002: delete up to `limit` oldest rows in one statement. */
+  async function evictOldest(limit: number): Promise<number> {
+    const maxDelete = Math.max(1, Math.floor(limit));
+    const deleted = await db
       .delete(t)
       .where(
-        inArray(t.id, db.select({ id: t.id }).from(t).where(lte(t.expiresAt, now)).limit(1_000)),
-      );
-    count = await countUpTo(limit);
-    for (let i = 0; count >= limit && i < MAX_EVICTIONS_PER_CREATE; i++) {
-      const evicted = fair ? await evictFromHeaviestBucket() : await evictOldest();
-      if (evicted === 0) break;
-      count -= 1;
+        inArray(
+          t.id,
+          db.select({ id: t.id }).from(t).orderBy(asc(t.createdAt), asc(t.id)).limit(maxDelete),
+        ),
+      )
+      .returning({ id: t.id });
+    return deleted.length;
+  }
+
+  /** Evict up to `min(MAX_EVICTIONS_PER_CREATE, overflow)` rows using batched deletes. */
+  async function evictOverflow(overflow: number, fair: boolean): Promise<number> {
+    let remaining = Math.min(MAX_EVICTIONS_PER_CREATE, Math.max(1, overflow));
+    let totalEvicted = 0;
+    while (remaining > 0) {
+      const evicted = fair
+        ? await evictFromHeaviestBucket(remaining)
+        : await evictOldest(remaining);
+      if (evicted <= 0) break;
+      totalEvicted += evicted;
+      remaining -= evicted;
     }
+    return totalEvicted;
+  }
+
+  async function makeRoom(now: Date, limit: number, fair: boolean): Promise<void> {
+    if (limit <= EXACT_CAP_THRESHOLD) {
+      const countLimit = limit + MAX_EVICTIONS_PER_CREATE;
+      let count = await countUpTo(countLimit);
+      if (count < limit) return;
+      const expiredDeleted = await deleteExpiredBatch(now);
+      if (expiredDeleted > 0) {
+        count = await countUpTo(countLimit);
+        if (count < limit) return;
+      }
+      await evictOverflow(count - limit + 1, fair);
+      return;
+    }
+
+    const checkNow = Date.now();
+    if (headroomRemaining > 0 && checkNow - headroomCheckedAt < HEADROOM_TTL_MS) {
+      headroomRemaining -= 1;
+      localInsertsOnSameEstimate += 1;
+      return;
+    }
+
+    const estimate = canUseCatalogEstimate ? await estimateRowCount() : null;
+    if (estimate !== null) {
+      if (estimate !== lastDbEstimate || checkNow - lastDbEstimateAt >= HEADROOM_TTL_MS) {
+        lastDbEstimate = estimate;
+        lastDbEstimateAt = checkNow;
+        localInsertsOnSameEstimate = 0;
+      }
+      const effectiveCount = estimate + localInsertsOnSameEstimate;
+      if (effectiveCount < limit) {
+        const margin = limit - effectiveCount;
+        const budget = Math.min(Math.floor(margin / 8), MAX_HEADROOM_BUDGET);
+        headroomRemaining = budget > 0 ? budget - 1 : 0;
+        headroomCheckedAt = checkNow;
+        localInsertsOnSameEstimate += 1;
+        return;
+      }
+
+      headroomRemaining = 0;
+      headroomCheckedAt = 0;
+      const expiredDeleted = await deleteExpiredBatch(now);
+      const afterExpired = effectiveCount - expiredDeleted;
+      if (afterExpired < limit) {
+        localInsertsOnSameEstimate = Math.max(0, localInsertsOnSameEstimate - expiredDeleted + 1);
+        return;
+      }
+      const evicted = await evictOverflow(afterExpired - limit + 1, fair);
+      localInsertsOnSameEstimate = Math.max(
+        0,
+        localInsertsOnSameEstimate - expiredDeleted - evicted + 1,
+      );
+      return;
+    }
+
+    // Fallback when catalog estimate is unavailable (e.g. non-PG mock or restricted DB).
+    const countLimit = limit + MAX_EVICTIONS_PER_CREATE;
+    let count = await countUpTo(countLimit);
+    if (count < limit) {
+      const margin = limit - count;
+      const budget = Math.min(Math.floor(margin / 8), MAX_HEADROOM_BUDGET);
+      headroomRemaining = budget > 0 ? budget - 1 : 0;
+      headroomCheckedAt = checkNow;
+      return;
+    }
+    headroomRemaining = 0;
+    headroomCheckedAt = 0;
+    const expiredDeleted = await deleteExpiredBatch(now);
+    if (expiredDeleted > 0) {
+      count = await countUpTo(countLimit);
+      if (count < limit) return;
+    }
+    await evictOverflow(count - limit + 1, fair);
   }
 
   return {
     supportsClientBucket: true,
     async create(record) {
-      const fair = await hasClientBucket();
-      if (cap !== undefined) {
-        await makeRoom(record.createdAt, cap, fair);
-      }
-      const values = {
-        applicationId: record.applicationId,
-        stateHash: record.stateHash,
-        browserBindingHash: record.browserBindingHash,
-        providerId: record.providerId,
-        payloadEnvelope: record.payloadEnvelope,
-        schemaVersion: record.schemaVersion,
-        createdAt: record.createdAt,
-        expiresAt: record.expiresAt,
-      };
-      if (fair) {
-        await db
-          .insert(authLoginTransactionsWithClientBucket)
-          .values({ ...values, clientBucket: record.clientBucket ?? null });
-      } else {
-        await db.insert(t).values(values);
+      try {
+        const fair = await hasClientBucket();
+        if (cap !== undefined) {
+          await makeRoom(record.createdAt, cap, fair);
+        }
+        const values = {
+          applicationId: record.applicationId,
+          stateHash: record.stateHash,
+          browserBindingHash: record.browserBindingHash,
+          providerId: record.providerId,
+          payloadEnvelope: record.payloadEnvelope,
+          schemaVersion: record.schemaVersion,
+          createdAt: record.createdAt,
+          expiresAt: record.expiresAt,
+        };
+        if (fair) {
+          await db
+            .insert(authLoginTransactionsWithClientBucket)
+            .values({ ...values, clientBucket: record.clientBucket ?? null });
+        } else {
+          await db.insert(t).values(values);
+        }
+      } catch (error) {
+        // Conservatively clear cached headroom on any DB error (e.g. dropped connection).
+        resetHeadroom();
+        throw error;
       }
     },
     async consume(q) {
@@ -232,6 +424,9 @@ export function createPostgresLoginTransactionStore(
         ? await db.delete(authLoginTransactionsWithClientBucket).where(where).returning()
         : await db.delete(t).where(where).returning();
       const row = deleted[0];
+      if (row) {
+        localInsertsOnSameEstimate = Math.max(0, localInsertsOnSameEstimate - 1);
+      }
       return row ? mapRow(row) : null;
     },
     async countForBinding(q) {
@@ -244,28 +439,29 @@ export function createPostgresLoginTransactionStore(
       return rows[0]?.count ?? 0;
     },
     async evictOldestForBinding(q) {
-      const rows = await db
-        .select({ id: t.id })
-        .from(t)
-        .where(
-          and(eq(t.applicationId, q.applicationId), eq(t.browserBindingHash, q.browserBindingHash)),
-        )
-        .orderBy(asc(t.createdAt));
-      const overflow = rows.slice(0, Math.max(0, rows.length - q.keep));
-      if (overflow.length === 0) return 0;
-      const deleted = await db
-        .delete(t)
-        .where(
-          inArray(
-            t.id,
-            overflow.map((row) => row.id),
+      const keep = Math.max(0, Math.floor(q.keep));
+      const rows = resultRows(
+        await db.execute(sql`
+          with overflow as (
+            select ${t.id}
+              from ${t}
+             where ${t.applicationId} = ${q.applicationId}
+               and ${t.browserBindingHash} = ${q.browserBindingHash}
+             order by ${t.createdAt} desc, ${t.id} desc
+             offset ${keep}
           ),
-        )
-        .returning({ id: t.id });
-      return deleted.length;
+          deleted as (
+            delete from ${t}
+             where ${t.id} in (select id from overflow)
+            returning ${t.id}
+          )
+          select count(*)::int as evicted from deleted
+        `),
+      );
+      return Number(rows[0]?.evicted ?? 0);
     },
     async deleteExpired(now) {
-      const batchSize = 1_000;
+      const batchSize = EXPIRED_DELETE_BATCH_SIZE;
       let totalDeleted = 0;
       for (;;) {
         const expiredBatch = db
@@ -279,6 +475,9 @@ export function createPostgresLoginTransactionStore(
           .returning({ id: t.id });
         totalDeleted += deleted.length;
         if (deleted.length < batchSize) break;
+      }
+      if (totalDeleted > 0) {
+        localInsertsOnSameEstimate = Math.max(0, localInsertsOnSameEstimate - totalDeleted);
       }
       return totalDeleted;
     },
