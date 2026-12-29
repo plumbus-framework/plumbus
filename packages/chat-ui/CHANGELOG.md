@@ -4,7 +4,7 @@
 
 ### Added
 
-- **O(1) streaming render isolation (`committedMessages`, `streamingMessage`)**: `useChat` now exposes `committedMessages` and `streamingMessage` alongside the backwards-compatible `messages` getter so committed history retains referential identity across streaming token updates. `<ChatPanel />` passes both to `<ChatMessages />`, which keeps committed items memoized in one flat keyed list with the streaming item so DOM node identity is preserved when a turn completes.
+- **O(1) streaming render isolation (`committedMessages`, `streamingMessage`)**: `useChat` now exposes `committedMessages` and `streamingMessage` alongside the backwards-compatible `messages` getter so committed history retains referential identity across streaming token updates. `<ChatPanel />` passes both to `<ChatMessages />`, which renders committed messages inside a memoized sibling `CommittedMessageList` separate from the live streaming bubble for true O(1) streaming reconciliation, with the final bubble committing into the list on `turn.completed`.
 - **`applyChatEvents` batch reducer**: Exported a single-pass batch reducer `(state, readonly ChatEvent[]) → state` that coalesces consecutive `message.delta` tokens and clones message/notice arrays at most once per batch.
 
 ### Fixed

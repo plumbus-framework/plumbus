@@ -216,6 +216,46 @@ describe('applyChatEvent — tool and confirmation.resolved', () => {
     expect(s.status).toBe('idle');
     expect(s.pendingConfirmation).toBeNull();
   });
+
+  it('confirmation.resolved for an older actionId keeps a newer pendingConfirmation and status intact', () => {
+    const resolveA1: ChatEvent = {
+      type: 'confirmation.resolved',
+      actionId: 'a1',
+      decision: 'confirm',
+      pendingStatus: 'confirmed',
+      executionStatus: 'succeeded',
+    };
+    const requireA2: ChatEvent = {
+      type: 'confirmation_required',
+      actionId: 'a2',
+      capabilityName: 'cap2',
+      confirmationMessage: 'Approve A2?',
+      expiresAt: '2099-01-01T00:00:00Z',
+      inputSchemaHash: 'hash-a2',
+    };
+
+    const uiWithA2 = applyChatEvent(initialChatUiState, requireA2);
+    const uiAfterA1 = applyChatEvent(uiWithA2, resolveA1);
+    expect(uiAfterA1.pendingConfirmation?.actionId).toBe('a2');
+    expect(uiAfterA1.status).toBe('awaiting_confirmation');
+    expect(uiAfterA1.lastConfirmResult?.actionId).toBe('a1');
+
+    const batchedAfterA1 = applyChatEvents(uiWithA2, [resolveA1]);
+    expect(batchedAfterA1).toEqual(uiAfterA1);
+
+    const streamWithA2 = applyChatEventsToStreamState(initialChatStreamState, [
+      { type: 'message.delta', text: 'Need approval for A2' },
+      requireA2,
+    ]);
+    const streamAfterA1 = applyChatEventsToStreamState(streamWithA2, [resolveA1]);
+    expect(streamAfterA1.pendingConfirmation?.actionId).toBe('a2');
+    expect(streamAfterA1.status).toBe('awaiting_confirmation');
+    expect(streamAfterA1.streamingMessage).toEqual({
+      role: 'assistant',
+      content: 'Need approval for A2',
+    });
+    expect(streamAfterA1.lastConfirmResult?.actionId).toBe('a1');
+  });
 });
 
 describe('applyChatEvent — terminal events', () => {

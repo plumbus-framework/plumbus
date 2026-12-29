@@ -158,6 +158,7 @@ export function useChat(args: {
   const unmountedRef = useRef(false);
   const sessionGenRef = useRef(0);
   const requestGenRef = useRef(0);
+  const sendGenRef = useRef(0);
   const confirmGenRef = useRef(0);
 
   const updateState = useCallback(
@@ -264,6 +265,7 @@ export function useChat(args: {
       }
 
       const requestGen = ++requestGenRef.current;
+      sendGenRef.current += 1;
       const controller = new AbortController();
       activeAbortRef.current = controller;
       activeRequestSessionIdRef.current = effectiveSessionId;
@@ -396,17 +398,21 @@ export function useChat(args: {
         : cur.committedMessages;
       updateState((prev) => pushUserMessageToStreamState(prev, text));
 
-      const body = {
-        ...buildTurnRequestBody({
-          sessionId: effectiveSessionId,
-          userMessage: text,
-          audience,
-          locale: extras?.locale ?? locale,
-          persistence,
-          currentMessages: snapshot,
-        }),
+      const turnBody = buildTurnRequestBody({
+        sessionId: effectiveSessionId,
+        userMessage: text,
+        audience,
+        locale: extras?.locale ?? locale,
+        persistence,
+        currentMessages: snapshot,
+      });
+      const body: Record<string, unknown> = {
         ...(extras?.extraBody ?? {}),
+        ...turnBody,
       };
+      if (persistence !== 'client') {
+        delete body.clientHistory;
+      }
 
       const csrf = readCsrfCookie();
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -493,19 +499,33 @@ export function useChat(args: {
       const sessionGen = sessionGenRef.current;
       const confirmGen = ++confirmGenRef.current;
       const confirmRequestGen = ++requestGenRef.current;
+      const confirmSendGen = sendGenRef.current;
       const isStale = () =>
         unmountedRef.current ||
         sessionGen !== sessionGenRef.current ||
         confirmGen !== confirmGenRef.current;
-      const hasNewerActiveTurn = () =>
-        activeAbortRef.current !== null && requestGenRef.current !== confirmRequestGen;
+      const hasSupersededByNewerSend = () => sendGenRef.current !== confirmSendGen;
       const applyConfirmEvents = (events: readonly ChatEvent[]) => {
         updateState((prev) => {
-          const next = applyChatEventsToStreamState(prev, events);
-          if (hasNewerActiveTurn() && next.status !== prev.status) {
-            return { ...next, status: prev.status };
+          if (hasSupersededByNewerSend()) {
+            let next = prev;
+            for (const evt of events) {
+              if (evt.type !== 'confirmation.resolved') continue;
+              const matchesPending = next.pendingConfirmation?.actionId === evt.actionId;
+              next = {
+                ...next,
+                pendingConfirmation: matchesPending ? null : next.pendingConfirmation,
+                lastConfirmResult: {
+                  actionId: evt.actionId,
+                  decision: evt.decision,
+                  pendingStatus: evt.pendingStatus,
+                  executionStatus: evt.executionStatus,
+                },
+              };
+            }
+            return next;
           }
-          return next;
+          return applyChatEventsToStreamState(prev, events);
         });
       };
 
@@ -535,14 +555,13 @@ export function useChat(args: {
           await res.body?.cancel?.().catch(() => {});
           if (!isStale()) {
             updateState((prev) => {
-              if (hasNewerActiveTurn()) {
-                return prev.pendingConfirmation === null
-                  ? prev
-                  : { ...prev, pendingConfirmation: null };
+              const matchesPending = prev.pendingConfirmation?.actionId === actionId;
+              if (hasSupersededByNewerSend()) {
+                return matchesPending ? { ...prev, pendingConfirmation: null } : prev;
               }
               return {
                 ...commitStreamingMessage(prev, 'error'),
-                pendingConfirmation: null,
+                pendingConfirmation: matchesPending ? null : prev.pendingConfirmation,
               };
             });
           }
@@ -563,12 +582,12 @@ export function useChat(args: {
           canRegisterFlush: () => requestGenRef.current === confirmRequestGen,
           applyEvents: applyConfirmEvents,
         });
-        if (!isStale() && !sawTerminalEvent && !hasNewerActiveTurn()) {
+        if (!isStale() && !sawTerminalEvent && !hasSupersededByNewerSend()) {
           updateState((prev) => commitStreamingMessage(prev, 'error'));
         }
       } catch (err) {
         if (isStale()) return;
-        if (!hasNewerActiveTurn()) {
+        if (!hasSupersededByNewerSend()) {
           updateState((prev) => commitStreamingMessage(prev, 'error'));
         }
         throw err;

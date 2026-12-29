@@ -164,11 +164,12 @@ export function applyChatEvent(state: ChatUiState, evt: ChatEvent): ChatUiState 
         notices: appendNotice(state.notices, { code: evt.code, message: evt.message }),
       };
 
-    case 'confirmation.resolved':
+    case 'confirmation.resolved': {
+      const matchesPending = state.pendingConfirmation?.actionId === evt.actionId;
       return {
         ...state,
-        pendingConfirmation: null,
-        status: 'idle',
+        pendingConfirmation: matchesPending ? null : state.pendingConfirmation,
+        status: matchesPending ? 'idle' : state.status,
         lastConfirmResult: {
           actionId: evt.actionId,
           decision: evt.decision,
@@ -176,6 +177,7 @@ export function applyChatEvent(state: ChatUiState, evt: ChatEvent): ChatUiState 
           executionStatus: evt.executionStatus,
         },
       };
+    }
 
     case 'turn.completed': {
       const messages = [...state.messages];
@@ -324,8 +326,10 @@ export function applyChatEvents(state: ChatUiState, events: readonly ChatEvent[]
         break;
 
       case 'confirmation.resolved':
-        pendingConfirmation = null;
-        status = 'idle';
+        if (pendingConfirmation?.actionId === evt.actionId) {
+          pendingConfirmation = null;
+          status = 'idle';
+        }
         lastConfirmResult = {
           actionId: evt.actionId,
           decision: evt.decision,
@@ -526,14 +530,16 @@ export function applyChatEventsToStreamState(
         break;
 
       case 'confirmation.resolved':
-        flushDelta();
-        if (streamingMessage) {
-          ensureCommittedCloned();
-          committedMessages.push(streamingMessage);
-          streamingMessage = null;
+        if (pendingConfirmation?.actionId === evt.actionId) {
+          flushDelta();
+          if (streamingMessage) {
+            ensureCommittedCloned();
+            committedMessages.push(streamingMessage);
+            streamingMessage = null;
+          }
+          pendingConfirmation = null;
+          status = 'idle';
         }
-        pendingConfirmation = null;
-        status = 'idle';
         lastConfirmResult = {
           actionId: evt.actionId,
           decision: evt.decision,

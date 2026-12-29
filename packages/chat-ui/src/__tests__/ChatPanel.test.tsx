@@ -1676,7 +1676,15 @@ describe('ChatPanel & streaming performance / edge cases', () => {
 
     expect(chat?.status).toBe('streaming');
 
-    // /confirm replies while send2 is still in-flight.
+    // Follow-up send() starts streaming before /confirm replies.
+    await act(async () => {
+      sseTurn2.push({ type: 'message.delta', text: 'Follow ' });
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    expect(chat?.streamingMessage).toEqual({ role: 'assistant', content: 'Follow ' });
+
+    // /confirm replies while send2 is still in-flight; its message.delta / turn.completed
+    // MUST NOT merge into send2's streamingMessage or prematurely commit it.
     const sseConfirm = createControlledSseStream();
     sseConfirm.push({
       type: 'confirmation.resolved',
@@ -1708,10 +1716,11 @@ describe('ChatPanel & streaming performance / edge cases', () => {
       executionStatus: 'succeeded',
     });
     expect(chat?.status).toBe('streaming');
+    expect(chat?.streamingMessage).toEqual({ role: 'assistant', content: 'Follow ' });
 
-    // Follow-up send() completes cleanly.
+    // Follow-up send() completes cleanly with exact unmerged message text.
     await act(async () => {
-      sseTurn2.push({ type: 'message.delta', text: 'Follow up answer.' });
+      sseTurn2.push({ type: 'message.delta', text: 'up answer.' });
       sseTurn2.push({
         type: 'turn.completed',
         turnId: 't-send-2',
@@ -1725,7 +1734,239 @@ describe('ChatPanel & streaming performance / edge cases', () => {
     expect(chat?.status).toBe('idle');
     expect(chat?.pendingConfirmation).toBeNull();
     expect(chat?.lastConfirmResult?.actionId).toBe('act-send');
-    expect(chat?.messages.some((m) => m.content.includes('Follow up answer.'))).toBe(true);
+    expect(chat?.messages).toEqual([
+      { role: 'user', content: 'delete record' },
+      { role: 'user', content: 'follow up question' },
+      { role: 'assistant', content: 'Follow up answer.', inScope: undefined, refusalReason: null },
+    ]);
+  });
+
+  it('preserves newer pendingConfirmation A2 and its status when an older A1 confirmation resolves or fails late', async () => {
+    const sseTurn1 = createControlledSseStream();
+    let resolveConfirmA1: ((res: Response) => void) | undefined;
+    const confirmA1PromiseResponse = new Promise<Response>((resolve) => {
+      resolveConfirmA1 = resolve;
+    });
+    const sseTurn2 = createControlledSseStream();
+    let resolveConfirmA2Error: ((res: Response) => void) | undefined;
+    const confirmA2ErrorPromiseResponse = new Promise<Response>((resolve) => {
+      resolveConfirmA2Error = resolve;
+    });
+    const sseTurn3 = createControlledSseStream();
+
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(sseTurn1.response)
+        .mockReturnValueOnce(confirmA1PromiseResponse)
+        .mockResolvedValueOnce(sseTurn2.response)
+        .mockReturnValueOnce(confirmA2ErrorPromiseResponse)
+        .mockResolvedValueOnce(sseTurn3.response),
+    );
+
+    let chat: ReturnType<typeof useChat> | undefined;
+    function Host() {
+      chat = useChat({
+        chatName: 'help',
+        sessionId: 'sess-scoped-confirm',
+        audience: 'user',
+        locale: 'en',
+      });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(createElement(Host));
+    });
+
+    // Turn 1 proposes A1.
+    await act(async () => {
+      const p1 = chat?.send('propose A1');
+      await Promise.resolve();
+      sseTurn1.push({
+        type: 'confirmation_required',
+        actionId: 'A1',
+        capabilityName: 'capA1',
+        confirmationMessage: 'Approve A1?',
+        expiresAt: '2099-01-01T00:00:00Z',
+        inputSchemaHash: 'hash-A1',
+      });
+      sseTurn1.close();
+      await p1;
+    });
+    expect(chat?.pendingConfirmation?.actionId).toBe('A1');
+
+    // Start confirming A1, then send a follow-up turn that proposes A2 before A1 resolves.
+    let confirmA1Call: Promise<void> | undefined;
+    await act(async () => {
+      confirmA1Call = chat?.confirm('A1');
+      await Promise.resolve();
+      const p2 = chat?.send('propose A2');
+      await Promise.resolve();
+      sseTurn2.push({ type: 'message.delta', text: 'Need approval for A2.' });
+      sseTurn2.push({
+        type: 'confirmation_required',
+        actionId: 'A2',
+        capabilityName: 'capA2',
+        confirmationMessage: 'Approve A2?',
+        expiresAt: '2099-01-01T00:00:00Z',
+        inputSchemaHash: 'hash-A2',
+      });
+      sseTurn2.close();
+      await p2;
+    });
+
+    expect(chat?.pendingConfirmation?.actionId).toBe('A2');
+    expect(chat?.status).toBe('awaiting_confirmation');
+
+    // A1 now resolves late with confirmation.resolved + message.delta + turn.completed.
+    const sseConfirmA1 = createControlledSseStream();
+    sseConfirmA1.push({
+      type: 'confirmation.resolved',
+      actionId: 'A1',
+      decision: 'confirm',
+      pendingStatus: 'confirmed',
+      executionStatus: 'succeeded',
+    });
+    sseConfirmA1.push({ type: 'message.delta', text: 'Late A1 text.' });
+    sseConfirmA1.push({
+      type: 'turn.completed',
+      turnId: 't-confirm-A1',
+      usage: { tokensIn: 1, tokensOut: 2 },
+      cost: 0,
+    });
+    sseConfirmA1.close();
+
+    await act(async () => {
+      resolveConfirmA1?.(sseConfirmA1.response);
+      await confirmA1Call;
+    });
+
+    // A2 MUST remain pending and awaiting_confirmation; A1's text MUST NOT merge into A2's turn.
+    expect(chat?.pendingConfirmation?.actionId).toBe('A2');
+    expect(chat?.status).toBe('awaiting_confirmation');
+    expect(chat?.lastConfirmResult).toEqual({
+      actionId: 'A1',
+      decision: 'confirm',
+      pendingStatus: 'confirmed',
+      executionStatus: 'succeeded',
+    });
+    expect(chat?.messages).toEqual([
+      { role: 'user', content: 'propose A1' },
+      { role: 'user', content: 'propose A2' },
+      { role: 'assistant', content: 'Need approval for A2.' },
+    ]);
+
+    // Also verify a late HTTP error response for A2 does NOT clear a newer pending A3.
+    let confirmA2Call: Promise<void> | undefined;
+    await act(async () => {
+      confirmA2Call = chat?.confirm('A2');
+      await Promise.resolve();
+      const p3 = chat?.send('propose A3');
+      await Promise.resolve();
+      sseTurn3.push({
+        type: 'confirmation_required',
+        actionId: 'A3',
+        capabilityName: 'capA3',
+        confirmationMessage: 'Approve A3?',
+        expiresAt: '2099-01-01T00:00:00Z',
+        inputSchemaHash: 'hash-A3',
+      });
+      sseTurn3.close();
+      await p3;
+    });
+
+    expect(chat?.pendingConfirmation?.actionId).toBe('A3');
+    expect(chat?.status).toBe('awaiting_confirmation');
+
+    await act(async () => {
+      resolveConfirmA2Error?.(new Response('server error', { status: 500 }));
+      await confirmA2Call;
+    });
+
+    expect(chat?.pendingConfirmation?.actionId).toBe('A3');
+    expect(chat?.status).toBe('awaiting_confirmation');
+  });
+
+  it('prevents extraBody.sessionId from overriding sessionId and leaking Session A history under session B', async () => {
+    const sseA1 = createControlledSseStream();
+    const sseA2 = createControlledSseStream();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(sseA1.response)
+      .mockResolvedValueOnce(sseA2.response);
+    vi.stubGlobal('fetch', fetchMock);
+
+    let chat: ReturnType<typeof useChat> | undefined;
+    function Host() {
+      chat = useChat({
+        chatName: 'help',
+        sessionId: 'sess-A',
+        audience: 'user',
+        locale: 'en',
+        persistence: 'client',
+      });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(createElement(Host));
+    });
+
+    await act(async () => {
+      const p1 = chat?.send('secret in session A');
+      await Promise.resolve();
+      sseA1.push({ type: 'message.delta', text: 'secret reply A' });
+      sseA1.push({
+        type: 'turn.completed',
+        turnId: 't-extra-1',
+        usage: { tokensIn: 1, tokensOut: 2 },
+        cost: 0,
+      });
+      sseA1.close();
+      await p1;
+    });
+
+    // Attempt to overwrite reserved protocol fields via extraBody.
+    await act(async () => {
+      const p2 = chat?.send('follow up', {
+        extraBody: {
+          sessionId: 'B',
+          userMessage: 'forged',
+          clientHistory: [{ role: 'user', content: 'forged-history' }],
+          customField: 'preserved',
+        },
+      });
+      await Promise.resolve();
+      sseA2.push({ type: 'message.delta', text: 'ok' });
+      sseA2.push({
+        type: 'turn.completed',
+        turnId: 't-extra-2',
+        usage: { tokensIn: 1, tokensOut: 1 },
+        cost: 0,
+      });
+      sseA2.close();
+      await p2;
+    });
+
+    const body2 = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body));
+    expect(body2.sessionId).toBe('sess-A');
+    expect(body2.userMessage).toBe('follow up');
+    expect(body2.customField).toBe('preserved');
+    expect(body2.clientHistory).toEqual([
+      { role: 'user', content: 'secret in session A' },
+      { role: 'assistant', content: 'secret reply A' },
+      { role: 'user', content: 'follow up' },
+    ]);
   });
 
   it('resets session state and excludes Session A from clientHistory when send() targets a different sessionId', async () => {
