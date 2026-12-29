@@ -341,9 +341,16 @@ function doFieldsMatch(
 
 function validateObjectGuards(
   objectGuards: readonly ObjectShapeGuard[],
+  collectionGuards: readonly CollectionGuard[],
   prefetchedShapes: Map<unknown, ObjectShapeSnapshot>,
 ): boolean {
+  const hasCollections = collectionGuards.length > 0;
   for (let i = 0; i < objectGuards.length; i += 1) {
+    // Revalidate collection guards before each shape getter so an earlier `z.late.object()`
+    // getter removing a later union/tuple member never invokes the removed member's getter.
+    if (hasCollections && !validateCollectionGuards(collectionGuards)) {
+      return false;
+    }
     const guard = objectGuards[i];
     if (!guard) return false;
     const snap = createObjectShapeSnapshot(guard.shapeFn());
@@ -352,7 +359,7 @@ function validateObjectGuards(
       return false;
     }
   }
-  return true;
+  return !hasCollections || validateCollectionGuards(collectionGuards);
 }
 
 function snapshotObjectShape(
@@ -739,13 +746,10 @@ export function zodToProviderJsonSchema(
   const prefetchedShapes = new Map<unknown, ObjectShapeSnapshot>();
   const cached = cache.get(zodSchema);
   if (cached) {
-    // Collections first: a removed union/tuple member's shape getter must not run.
-    // Collections again afterwards: a live shape getter may itself mutate one.
-    if (
-      validateCollectionGuards(cached.collectionGuards) &&
-      validateObjectGuards(cached.objectGuards, prefetchedShapes) &&
-      validateCollectionGuards(cached.collectionGuards)
-    ) {
+    // Revalidate collection guards before each object shape getter and once after,
+    // so neither external mutations nor a live earlier `z.late.object()` getter can
+    // invoke a removed union/tuple member's getter or leave stale collection shapes.
+    if (validateObjectGuards(cached.objectGuards, cached.collectionGuards, prefetchedShapes)) {
       return cached.result;
     }
     cache.delete(zodSchema);

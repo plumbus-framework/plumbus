@@ -897,4 +897,57 @@ describe('zodToProviderJsonSchema', () => {
       ['A', 'C'],
     );
   });
+
+  it.each([
+    {
+      label: 'union',
+      build: (members: [z.ZodTypeAny, z.ZodTypeAny]) => z.union(members),
+    },
+    {
+      label: 'tuple',
+      build: (members: [z.ZodTypeAny, z.ZodTypeAny]) => z.tuple(members),
+    },
+  ])('does not invoke a $label member getter removed by an earlier z.late.object() getter during cache validation', ({
+    build,
+  }) => {
+    for (const keepConstraints of [false, true]) {
+      const idSchema = z.string();
+      let removeSecond = false;
+      let secondRemoved = false;
+      let secondCalls = 0;
+
+      const secondLate = z.late.object(() => {
+        secondCalls += 1;
+        if (secondRemoved) throw new Error('removed member getter must not run');
+        return { b: idSchema };
+      });
+      const members: [z.ZodTypeAny, z.ZodTypeAny] = [
+        z.late.object(() => {
+          if (removeSecond) {
+            members[1] = z.string();
+            secondRemoved = true;
+          }
+          return { a: idSchema };
+        }),
+        secondLate,
+      ];
+      const schema = z.object({ value: build(members) });
+
+      const first = zodToProviderJsonSchema(schema, { keepConstraints });
+      expect(zodToProviderJsonSchema(schema, { keepConstraints })).toBe(first);
+
+      removeSecond = true;
+      secondCalls = 0;
+
+      const second = zodToProviderJsonSchema(schema, { keepConstraints });
+      expect(secondCalls).toBe(0);
+      expect(second).not.toBe(first);
+      expect(second.schema).toEqual(
+        zodToProviderJsonSchema(
+          z.object({ value: build([z.object({ a: z.string() }), z.string()]) }),
+          { keepConstraints },
+        ).schema,
+      );
+    }
+  });
 });
