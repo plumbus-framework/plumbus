@@ -1806,6 +1806,306 @@ describe('usage and purchases', () => {
         clock.mockRestore();
       }
     });
+
+    it('isolates multi-DB replacements, evicts mismatched local replacements, uses per-key change-check versions, evicts gated pending lookups, and guards delayed resubmit/retry writes', async () => {
+      // 1. Multi-DB replacement with matching previousProviderCustomerId (Astra R3 #1):
+      //    DB A and DB B both cache the exact same old id; replacing DB A's customer must
+      //    evict (never write DB A's new id into DB B).
+      {
+        const env = billingEnv();
+        await subscribed(env, 'team', 1);
+        const hook = env.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerRevalidateMs: 0,
+        });
+        const dbA = {
+          async execute() {
+            const rows = await env.data.PaymentBillingCustomer.findMany({});
+            return rows.map((r: any) => ({ provider_customer_id: r.providerCustomerId }));
+          },
+        };
+        const [initialRow] = await env.data.PaymentBillingCustomer.findMany({});
+        const sharedOldId = initialRow.providerCustomerId as string;
+        let dbBLookups = 0;
+        const dbB = {
+          async execute() {
+            dbBLookups++;
+            return [{ provider_customer_id: sharedOldId }];
+          },
+        };
+        await hook(makeRecord('mdb-a-1', 'tenant-a'), undefined, dbA);
+        await hook(makeRecord('mdb-b-1', 'tenant-a'), undefined, dbB);
+        expect(dbBLookups).toBe(1);
+
+        // Lose and replace customer in DB A
+        env.fake.customers.delete(sharedOldId);
+        await env.payments.billing.purchase(env.ctx, {
+          description: 'Replace on A',
+          currency: 'usd',
+          amount: 500,
+        });
+        const [replacedRow] = await env.data.PaymentBillingCustomer.findMany({});
+        expect(replacedRow.providerCustomerId).not.toBe(sharedOldId);
+
+        // DB B was evicted rather than overwritten with A's new id, so DB B re-reads its own DB
+        await hook(makeRecord('mdb-b-2', 'tenant-a'), undefined, dbB);
+        expect(dbBLookups).toBe(2);
+        expect(env.fake.usage.at(-1)).toMatchObject({
+          customerId: sharedOldId,
+          identifier: 'plumbus-ai:mdb-b-2',
+        });
+      }
+
+      // 2. Local replacement when cache holds A, another process rotated DB to B, and this process replaces B->C (Opus R3 #2)
+      {
+        const env = billingEnv();
+        await subscribed(env, 'team', 1);
+        const hook = env.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerRevalidateMs: 0,
+        });
+        const db = {
+          async execute() {
+            const rows = await env.data.PaymentBillingCustomer.findMany({});
+            return rows.map((r: any) => ({ provider_customer_id: r.providerCustomerId }));
+          },
+        };
+        await hook(makeRecord('rot-1', 'tenant-a'), undefined, db);
+        const [rowA] = await env.data.PaymentBillingCustomer.findMany({});
+        const idA = rowA.providerCustomerId as string;
+
+        // Another process rotates DB row to B (cache still holds A)
+        const idB = 'cus_external_b';
+        await env.data.PaymentBillingCustomer.update(rowA.id, { providerCustomerId: idB });
+
+        // This process replaces B (absent at provider) -> C
+        await env.payments.billing.purchase(env.ctx, {
+          description: 'Replace B->C',
+          currency: 'usd',
+          amount: 500,
+        });
+        const [rowC] = await env.data.PaymentBillingCustomer.findMany({});
+        const idC = rowC.providerCustomerId as string;
+        expect(idC).not.toBe(idA);
+        expect(idC).not.toBe(idB);
+
+        // Cache held mismatched A so it was evicted -> next call reads C
+        await hook(makeRecord('rot-2', 'tenant-a'), undefined, db);
+        expect(env.fake.usage.at(-1)).toMatchObject({
+          customerId: idC,
+          identifier: 'plumbus-ai:rot-2',
+        });
+      }
+
+      // 3. Per-key change-check versions: unrelated tenant A purchase during check does NOT suppress
+      //    tenant B's replacement, while an intervening change on tenant B evicts differing entries (Astra R3 #2 & Opus R3 #1)
+      {
+        const env = billingEnv();
+        const hook = env.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerCacheTtlMs: Number.POSITIVE_INFINITY,
+          customerRevalidateMs: 5_000,
+        });
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(60_000_000);
+        try {
+          let currentTenantB = 'cus_b_old';
+          let releaseCheck!: () => void;
+          let checkStarted!: () => void;
+          let gateCheck = false;
+          const db = {
+            async execute(query: unknown) {
+              const text = sqlTextOf(query);
+              if (text.includes('updated_at >')) {
+                if (gateCheck) {
+                  checkStarted();
+                  await new Promise<void>((r) => {
+                    releaseCheck = r;
+                  });
+                }
+                return [
+                  {
+                    tenant_id: 'tenant-b',
+                    owner_id: 'tenant-b',
+                    livemode: false,
+                    provider_customer_id: currentTenantB,
+                  },
+                ];
+              }
+              return [{ provider_customer_id: currentTenantB }];
+            },
+          };
+
+          await hook(makeRecord('cc-b-1', 'tenant-b'), undefined, db);
+          expect(env.fake.usage.at(-1)?.customerId).toBe('cus_b_old');
+
+          // Advance 5 minutes and simulate another process replacing tenant-b -> cus_b_new
+          currentTenantB = 'cus_b_new';
+          clock.mockReturnValue(60_000_000 + 300_000);
+          gateCheck = true;
+          const startedPromise = new Promise<void>((r) => {
+            checkStarted = r;
+          });
+          const pendingCheckCall = hook(makeRecord('cc-b-2', 'tenant-b'), undefined, db);
+          await startedPromise;
+
+          // Unrelated tenant-a purchases while tenant-b's change check is in flight
+          await env.payments.billing.purchase(env.ctx, {
+            description: 'Unrelated tenant A purchase',
+            currency: 'usd',
+            amount: 500,
+          });
+          releaseCheck();
+          await pendingCheckCall;
+
+          expect(env.fake.usage.at(-1)).toMatchObject({
+            customerId: 'cus_b_new',
+            identifier: 'plumbus-ai:cc-b-2',
+          });
+        } finally {
+          clock.mockRestore();
+        }
+      }
+
+      // 4. Gated pending-lookup eviction on runChangeCheck: caller arriving after change check
+      //    does not join an older still-pending miss (Astra R3 #4 & Opus R3 #3)
+      {
+        const env = billingEnv();
+        const hook = env.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerRevalidateMs: 5_000,
+        });
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(70_000_000);
+        try {
+          let releaseOldLeader!: (rows: unknown[]) => void;
+          let oldLeaderStarted!: () => void;
+          let pendingCalls = 0;
+          const db = {
+            async execute(query: unknown) {
+              const text = sqlTextOf(query);
+              if (text.includes('updated_at >')) {
+                return [
+                  {
+                    tenant_id: 'tenant-pending',
+                    owner_id: 'tenant-pending',
+                    livemode: false,
+                    provider_customer_id: 'cus_pending_upgraded',
+                  },
+                ];
+              }
+              const chunks = (query as { queryChunks?: unknown[] } | null)?.queryChunks ?? [];
+              if (chunks.includes('tenant-seed')) {
+                return [{ provider_customer_id: 'cus_seed' }];
+              }
+              pendingCalls++;
+              if (pendingCalls === 1) {
+                oldLeaderStarted();
+                return new Promise<unknown[]>((r) => {
+                  releaseOldLeader = r;
+                });
+              }
+              return [{ provider_customer_id: 'cus_pending_upgraded' }];
+            },
+          };
+
+          // Seed cache so revalidate() triggers runChangeCheck on the next interval
+          await hook(makeRecord('seed-1', 'tenant-seed'), undefined, db);
+
+          // Start a cold lookup for tenant-pending and hold it in flight
+          const leaderStarted = new Promise<void>((r) => {
+            oldLeaderStarted = r;
+          });
+          const oldCall = hook(makeRecord('pend-old', 'tenant-pending'), undefined, db);
+          await leaderStarted;
+
+          // Advance past revalidateMs so another call triggers runChangeCheck while oldCall is STILL pending
+          clock.mockReturnValue(70_000_000 + 5_000);
+          await hook(makeRecord('pend-new', 'tenant-pending'), undefined, db);
+          expect(env.fake.usage.at(-1)).toMatchObject({
+            customerId: 'cus_pending_upgraded',
+            identifier: 'plumbus-ai:pend-new',
+          });
+          // Now let the old leader resolve as a miss; it must NOT overwrite the newer cached positive entry
+          releaseOldLeader([]);
+          await oldCall;
+
+          const lookupsBefore = pendingCalls;
+          await hook(makeRecord('pend-verify', 'tenant-pending'), undefined, db);
+          expect(pendingCalls).toBe(lookupsBefore);
+          expect(env.fake.usage.at(-1)).toMatchObject({
+            customerId: 'cus_pending_upgraded',
+            identifier: 'plumbus-ai:pend-verify',
+          });
+        } finally {
+          clock.mockRestore();
+        }
+      }
+
+      // 5. Delayed resubmit and delayed waiter retry never overwrite a newer ordinary cache fill (Astra R3 #3)
+      {
+        const env = billingEnv();
+        const hook = env.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerRevalidateMs: 0,
+        });
+
+        let releaseResubmitSend!: () => void;
+        let resubmitSendStarted!: () => void;
+        let blockFirstResubmit = true;
+        const rawRecordUsage = env.fake.recordUsage;
+        if (!rawRecordUsage) throw new Error('fake provider missing recordUsage');
+        const originalRecordUsage = rawRecordUsage.bind(env.fake);
+        const recordSpy = vi.spyOn(env.fake, 'recordUsage').mockImplementation(async (input) => {
+          if (blockFirstResubmit && input.identifier.startsWith('plumbus-ai-resubmit:')) {
+            blockFirstResubmit = false;
+            resubmitSendStarted();
+            await new Promise<void>((r) => {
+              releaseResubmitSend = r;
+            });
+          }
+          return originalRecordUsage(input);
+        });
+        try {
+          let dbCustomer = 'cus_old_resubmit';
+          let lookups = 0;
+          const db = {
+            async execute() {
+              lookups++;
+              return [{ provider_customer_id: dbCustomer }];
+            },
+          };
+
+          const resubmitStarted = new Promise<void>((r) => {
+            resubmitSendStarted = r;
+          });
+          const resubmitPromise = hook.resubmit(makeRecord('resub-1', 'tenant-r'), db);
+          await resubmitStarted;
+
+          // While resubmit is awaiting recordUsage, DB rotates and an ordinary bridge call populates the cache
+          dbCustomer = 'cus_fresh_after_resubmit';
+          await hook(makeRecord('fresh-1', 'tenant-r'), undefined, db);
+          expect(env.fake.usage.at(-1)?.customerId).toBe('cus_fresh_after_resubmit');
+
+          // Resubmit now finishes with the older id — must NOT overwrite cus_fresh_after_resubmit
+          releaseResubmitSend();
+          await resubmitPromise;
+
+          const lookupsBefore = lookups;
+          await hook(makeRecord('fresh-2', 'tenant-r'), undefined, db);
+          expect(lookups).toBe(lookupsBefore);
+          expect(env.fake.usage.at(-1)).toMatchObject({
+            customerId: 'cus_fresh_after_resubmit',
+            identifier: 'plumbus-ai:fresh-2',
+          });
+        } finally {
+          recordSpy.mockRestore();
+        }
+      }
+    });
   });
 
   it('memoizes owner entitlements per ExecutionContext across repeated and distinct feature checks', async () => {
