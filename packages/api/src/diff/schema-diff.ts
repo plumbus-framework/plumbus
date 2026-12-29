@@ -104,6 +104,38 @@ function schemaTypeKey(schema: JsonSchema): string {
   return `${String(type)}${format}`;
 }
 
+function sameEnumValues(prevEnum: unknown[], nextEnum: unknown[]): boolean {
+  if (prevEnum === nextEnum) {
+    return true;
+  }
+  if (prevEnum.length !== nextEnum.length) {
+    return false;
+  }
+  for (let i = 0; i < prevEnum.length; i++) {
+    const a = prevEnum[i];
+    const b = nextEnum[i];
+    if (a === b) {
+      continue;
+    }
+    if (
+      (typeof a === 'string' && typeof b === 'string') ||
+      (typeof a === 'boolean' && typeof b === 'boolean') ||
+      (typeof a === 'number' && typeof b === 'number' && Number.isFinite(a) && Number.isFinite(b))
+    ) {
+      return false;
+    }
+    return JSON.stringify(prevEnum) === JSON.stringify(nextEnum);
+  }
+  return true;
+}
+
+function sameSchemaType(prevField: JsonSchema, nextField: JsonSchema): boolean {
+  if (Array.isArray(prevField.enum) && Array.isArray(nextField.enum)) {
+    return sameEnumValues(prevField.enum, nextField.enum);
+  }
+  return schemaTypeKey(prevField) === schemaTypeKey(nextField);
+}
+
 function compareObjectSchemas(
   prev: ObjectSchemaView,
   next: ObjectSchemaView,
@@ -131,7 +163,7 @@ function compareObjectSchemas(
       continue;
     }
 
-    if (schemaTypeKey(prevField) !== schemaTypeKey(nextField)) {
+    if (!sameSchemaType(prevField, nextField)) {
       breaking.push({
         kind: direction === 'response' ? 'changed-response-type' : 'changed-request-type',
         message: `${direction} field "${name}" type changed in ${operationId}`,
@@ -141,8 +173,9 @@ function compareObjectSchemas(
 
     const prevEnum = Array.isArray(prevField.enum) ? (prevField.enum as unknown[]) : undefined;
     const nextEnum = Array.isArray(nextField.enum) ? (nextField.enum as unknown[]) : undefined;
-    if (prevEnum && nextEnum) {
-      const removed = prevEnum.filter((v) => !nextEnum.includes(v));
+    if (prevEnum && nextEnum && prevEnum !== nextEnum) {
+      const nextEnumSet = new Set(nextEnum);
+      const removed = prevEnum.filter((v) => !nextEnumSet.has(v));
       if (removed.length > 0) {
         breaking.push({
           kind: 'enum-value-removed',
@@ -199,7 +232,7 @@ function compareObjectSchemas(
   return { breaking, nonBreaking };
 }
 
-function extractRequiredScopes(op: Record<string, unknown>): string[] {
+function extractRequiredScopes(op: Record<string, unknown>): Set<string> {
   const scopes = new Set<string>();
   const security = op.security as Record<string, string[]>[] | undefined;
   if (security) {
@@ -217,7 +250,7 @@ function extractRequiredScopes(op: Record<string, unknown>): string[] {
       scopes.add(scope);
     }
   }
-  return [...scopes];
+  return scopes;
 }
 
 function errorResponseShape(op: Record<string, unknown>): string {
@@ -253,7 +286,7 @@ export function diffOperationSchemas(
   const prevScopes = extractRequiredScopes(prevOp);
   const nextScopes = extractRequiredScopes(nextOp);
   for (const scope of nextScopes) {
-    if (!prevScopes.includes(scope)) {
+    if (!prevScopes.has(scope)) {
       breaking.push({
         kind: 'tightened-scopes',
         message: `Scope "${scope}" added to ${operationId}`,
