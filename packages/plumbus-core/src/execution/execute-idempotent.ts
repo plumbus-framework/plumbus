@@ -219,16 +219,6 @@ const INSPECT_NO_EXTRA_OPTS = {
   breakLength: Infinity,
 } as const;
 
-const INSPECT_LEAF_FINGERPRINT_OPTS = {
-  maxArrayLength: 0,
-  depth: null,
-  customInspect: false,
-  showHidden: false,
-  getters: false,
-  colors: false,
-  breakLength: Infinity,
-} as const;
-
 const TYPED_ARRAY_BYTE_LENGTH_GETTER = Object.getOwnPropertyDescriptor(
   Object.getPrototypeOf(Uint8Array.prototype),
   'byteLength',
@@ -248,14 +238,6 @@ function getSafeViewByteLength(view: ArrayBufferView): number {
       : 0;
   } catch {
     return 0;
-  }
-}
-
-function safeInspectLeaf(obj: object): string | undefined {
-  try {
-    return inspect(obj, INSPECT_LEAF_FINGERPRINT_OPTS);
-  } catch {
-    return undefined;
   }
 }
 
@@ -332,11 +314,8 @@ const LARGE_V1_BINARY_LENGTH = 16_384;
 
 interface SingleReadHashViewResult<T> {
   view: T;
-  hasLiveUnclonedLeaf: () => boolean;
+  hasUncapturedAlternateState: () => boolean;
   shouldDeferAlternateHash: () => boolean;
-  sawCleanBinary: () => boolean;
-  capturePreClaim: () => void;
-  verifyPreClaim: () => boolean;
 }
 
 /**
@@ -357,11 +336,14 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
     object,
     Map<string | symbol, { ok: true; value: unknown } | { ok: false; error: unknown }>
   >();
-  const preClaimCaptures: Array<() => void> = [];
-  const preClaimChecks: Array<() => boolean> = [];
-  let liveUnclonedLeaf = false;
+  // True whenever the graph contains any leaf/container whose alternate-version hash reads
+  // mutable state not already snapshotted by the primary hash (uncloned binary/Date/URL/
+  // RegExp/subclass/tagged leaves, custom Buffer.toJSON, custom Map/Set iterators/entries,
+  // or non-plain objects with a `toJSON` property). When `deferAlternateHash` is also true
+  // (cumulative binary bytes > 16 KiB), cross-version fallback is refused instead of
+  // risking a post-claim mutation replaying a different stored record.
+  let uncapturedAlternateState = false;
   let deferAlternateHash = false;
-  let seenCleanBinary = false;
   let binaryBytes = 0;
 
   const cloneViewBuffer = (buf: ArrayBufferLike): ArrayBuffer => {
@@ -390,109 +372,6 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
     nodeTypes.isWeakSet(v) ||
     v instanceof URL;
 
-  const registerUnclonedLeafCheck = (obj: object): void => {
-    liveUnclonedLeaf = true;
-    if (obj instanceof Date) {
-      let preIso: { ok: true; value: string } | { ok: false } | undefined;
-      preClaimCaptures.push(() => {
-        try {
-          const t = obj.getTime();
-          preIso = { ok: true, value: Number.isNaN(t) ? 'NaN' : obj.toISOString() };
-        } catch {
-          preIso = { ok: false };
-        }
-      });
-      preClaimChecks.push(() => {
-        if (!preIso || !preIso.ok) return false;
-        try {
-          const t = obj.getTime();
-          return (Number.isNaN(t) ? 'NaN' : obj.toISOString()) === preIso.value;
-        } catch {
-          return false;
-        }
-      });
-      return;
-    }
-    if (obj instanceof URL) {
-      let preHref: string | undefined;
-      preClaimCaptures.push(() => {
-        try {
-          preHref = obj.href;
-        } catch {
-          preHref = undefined;
-        }
-      });
-      preClaimChecks.push(() => {
-        if (preHref === undefined) return false;
-        try {
-          return obj.href === preHref;
-        } catch {
-          return false;
-        }
-      });
-      return;
-    }
-    // Tagged TypedArrays, Buffer/TypedArray subclasses, DataViews/ArrayBuffers with extra
-    // properties, or RegExps with custom `toJSON`: capture an O(1)-element inspect
-    // fingerprint (and any custom `toJSON` output) pre-claim so post-claim mutations to
-    // alternate-only state cannot match a different stored record.
-    let preInspect: string | undefined;
-    let preToJsonInspect: string | undefined;
-    let hadCustomToJson = false;
-    preClaimCaptures.push(() => {
-      preInspect = safeInspectLeaf(obj);
-      const toJsonProp = getDataMethod(obj, 'toJSON', Object.prototype);
-      if (
-        (!toJsonProp.ok || typeof toJsonProp.fn === 'function') &&
-        !(Buffer.isBuffer(obj) && toJsonProp.ok && toJsonProp.fn === Buffer.prototype.toJSON)
-      ) {
-        hadCustomToJson = true;
-        try {
-          const fn = (obj as { toJSON?: unknown }).toJSON;
-          if (typeof fn === 'function') {
-            preToJsonInspect = inspect(fn.call(obj), {
-              depth: null,
-              maxArrayLength: 100,
-              customInspect: false,
-              showHidden: false,
-              getters: false,
-              colors: false,
-              breakLength: Infinity,
-            });
-          } else {
-            hadCustomToJson = false;
-          }
-        } catch {
-          preToJsonInspect = undefined;
-        }
-      }
-    });
-    preClaimChecks.push(() => {
-      if (preInspect === undefined || preInspect.includes('[Getter')) return false;
-      if (safeInspectLeaf(obj) !== preInspect) return false;
-      if (hadCustomToJson) {
-        if (preToJsonInspect === undefined) return false;
-        try {
-          const fn = (obj as { toJSON?: unknown }).toJSON;
-          if (typeof fn !== 'function') return false;
-          const post = inspect(fn.call(obj), {
-            depth: null,
-            maxArrayLength: 100,
-            customInspect: false,
-            showHidden: false,
-            getters: false,
-            colors: false,
-            breakLength: Infinity,
-          });
-          if (post !== preToJsonInspect) return false;
-        } catch {
-          return false;
-        }
-      }
-      return true;
-    });
-  };
-
   const snapshotLeaf = (obj: object): object | undefined => {
     if (ArrayBuffer.isView(obj)) {
       binaryBytes += getSafeViewByteLength(obj);
@@ -500,7 +379,10 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
         deferAlternateHash = true;
       }
     }
-    if (nodeTypes.isProxy(obj)) return undefined;
+    if (nodeTypes.isProxy(obj)) {
+      uncapturedAlternateState = true;
+      return undefined;
+    }
     const proto = Object.getPrototypeOf(obj);
     // Only snapshot plain Dates so subclasses overriding `toISOString()` (e.g. TZDate)
     // keep identical v1 hashing with direct hashing.
@@ -521,82 +403,30 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
     }
     if (Buffer.isBuffer(obj) && proto === Buffer.prototype) {
       if (hasOwnTypedArrayBuiltinProp(obj)) {
-        registerUnclonedLeafCheck(obj);
+        uncapturedAlternateState = true;
         return undefined;
       }
       const toJsonProp = getDataMethod(obj, 'toJSON', Buffer.prototype);
-      const byteCopy = Buffer.from(cloneViewBuffer(obj.buffer), obj.byteOffset, obj.byteLength);
       // Both v2 (`writeBinary`) and v1 (`Buffer.prototype.toJSON`) hash only raw bytes
       // when `toJSON` is unmodified, so copying the bytes safely captures tagged and
       // SharedArrayBuffer-backed Buffers too.
       if (toJsonProp.ok && toJsonProp.fn === Buffer.prototype.toJSON) {
-        if (obj.buffer instanceof ArrayBuffer) {
-          seenCleanBinary = true;
-        }
-        return byteCopy;
+        return Buffer.from(cloneViewBuffer(obj.buffer), obj.byteOffset, obj.byteLength);
       }
-      // Custom `toJSON` (method or accessor): keep cloned bytes on a real `Buffer` so v2
-      // always observes pre-claim bytes, while caching `toJSON()` pre-claim so v1 fallback
-      // sees pre-claim metadata without ever failing fresh v2 calls when `get toJSON()` or
-      // `toJSON()` throws.
-      const cachedToJson = new Map<
-        string | symbol,
-        { ok: true; value: unknown } | { ok: false; error: unknown }
-      >();
-      const invokeToJson = (k: string | symbol): unknown => {
-        const hit = cachedToJson.get(k);
-        if (hit !== undefined) {
-          if (hit.ok) return hit.value;
-          throw hit.error;
-        }
-        try {
-          const fn = (obj as { toJSON?: unknown }).toJSON;
-          if (typeof fn !== 'function') {
-            const res = Buffer.prototype.toJSON.call(byteCopy);
-            cachedToJson.set(k, { ok: true, value: res });
-            return res;
-          }
-          const raw = k === NO_TOJSON_KEY ? fn.call(obj) : fn.call(obj, k);
-          const wrapped = wrap(raw);
-          cachedToJson.set(k, { ok: true, value: wrapped });
-          return wrapped;
-        } catch (err) {
-          cachedToJson.set(k, { ok: false, error: err });
-          throw err;
-        }
-      };
-      Object.defineProperty(byteCopy, 'toJSON', {
-        value: (...args: unknown[]) =>
-          invokeToJson(args.length === 0 ? NO_TOJSON_KEY : String(args[0])),
-        configurable: true,
-        writable: true,
-        enumerable: false,
-      });
-      preClaimCaptures.push(() => {
-        if (!cachedToJson.has(NO_TOJSON_KEY)) {
-          try {
-            invokeToJson(NO_TOJSON_KEY);
-          } catch {
-            // Cached in cachedToJson; never fail a fresh v2 call.
-          }
-        }
-      });
-      return byteCopy;
+      uncapturedAlternateState = true;
+      return undefined;
     }
     if (proto === DataView.prototype && obj instanceof DataView) {
       if (!hasOnlyStandardOwnProps(obj)) {
-        registerUnclonedLeafCheck(obj);
+        uncapturedAlternateState = true;
         return undefined;
-      }
-      if (obj.buffer instanceof ArrayBuffer) {
-        seenCleanBinary = true;
       }
       return new DataView(cloneViewBuffer(obj.buffer), obj.byteOffset, obj.byteLength);
     }
     if (ArrayBuffer.isView(obj)) {
       const TypedCtor = proto !== null ? STANDARD_TYPED_ARRAY_CTORS.get(proto) : undefined;
       if (!TypedCtor) {
-        registerUnclonedLeafCheck(obj);
+        uncapturedAlternateState = true;
         return undefined;
       }
       const typed = obj as Uint8Array;
@@ -606,20 +436,16 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
           () => new TypedCtor(typed.buffer, typed.byteOffset, typed.length),
         )
       ) {
-        registerUnclonedLeafCheck(typed);
+        uncapturedAlternateState = true;
         return undefined;
-      }
-      if (typed.buffer instanceof ArrayBuffer) {
-        seenCleanBinary = true;
       }
       return new TypedCtor(cloneViewBuffer(typed.buffer), typed.byteOffset, typed.length);
     }
     if (proto === ArrayBuffer.prototype && obj instanceof ArrayBuffer) {
       if (!hasOnlyStandardOwnProps(obj)) {
-        registerUnclonedLeafCheck(obj);
+        uncapturedAlternateState = true;
         return undefined;
       }
-      seenCleanBinary = true;
       return cloneViewBuffer(obj);
     }
     if (
@@ -628,7 +454,7 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
       obj instanceof SharedArrayBuffer
     ) {
       if (!hasOnlyStandardOwnProps(obj)) {
-        registerUnclonedLeafCheck(obj);
+        uncapturedAlternateState = true;
         return undefined;
       }
       const copy = new SharedArrayBuffer(obj.byteLength);
@@ -649,18 +475,18 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
         proxyCache.set(obj, leafCopy);
         return leafCopy as unknown as V;
       }
-      // Cross-realm / subclassed / custom-toJSON leaf: preserve object identity but record
-      // pre-claim checks if snapshotLeaf did not already register them.
+      // Cross-realm / subclassed / custom-toJSON leaf: preserve object identity and mark
+      // uncapturedAlternateState so deferred (>16 KiB) cross-version fallback never runs
+      // against live mutable alternate-only state.
       if (
-        !liveUnclonedLeaf &&
-        (nodeTypes.isDate(obj) ||
-          obj instanceof URL ||
-          nodeTypes.isRegExp(obj) ||
-          ArrayBuffer.isView(obj) ||
-          nodeTypes.isArrayBuffer(obj) ||
-          nodeTypes.isSharedArrayBuffer(obj))
+        nodeTypes.isDate(obj) ||
+        obj instanceof URL ||
+        nodeTypes.isRegExp(obj) ||
+        ArrayBuffer.isView(obj) ||
+        nodeTypes.isArrayBuffer(obj) ||
+        nodeTypes.isSharedArrayBuffer(obj)
       ) {
-        registerUnclonedLeafCheck(obj);
+        uncapturedAlternateState = true;
       }
       return val;
     }
@@ -684,39 +510,10 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
         }
         return copy as unknown as V;
       }
+      uncapturedAlternateState = true;
       const sameIteratorMethod = iterProp.ok && entriesProp.ok && iterProp.fn === entriesProp.fn;
       let cachedIter: unknown[] | undefined;
       let cachedEntries: unknown[] | undefined;
-      let cachedEntriesError: { error: unknown } | undefined;
-      const captureEntries = (): unknown[] => {
-        if (cachedEntriesError !== undefined) throw cachedEntriesError.error;
-        if (!cachedEntries) {
-          try {
-            const entriesFn = (obj as Map<unknown, unknown>).entries;
-            const list: unknown[] = [];
-            for (const entry of entriesFn.call(obj)) {
-              list.push(Array.isArray(entry) ? [wrap(entry[0]), wrap(entry[1])] : wrap(entry));
-            }
-            cachedEntries = list;
-            if (sameIteratorMethod && !cachedIter) {
-              cachedIter = cachedEntries;
-            }
-          } catch (err) {
-            cachedEntriesError = { error: err };
-            throw err;
-          }
-        }
-        return cachedEntries;
-      };
-      preClaimCaptures.push(() => {
-        if (!cachedEntries && cachedEntriesError === undefined) {
-          try {
-            captureEntries();
-          } catch {
-            // Stored in cachedEntriesError; never fail a fresh v2 call.
-          }
-        }
-      });
       const mapProxy = new Proxy(new Map<unknown, unknown>(), {
         getPrototypeOf() {
           return Reflect.getPrototypeOf(obj);
@@ -740,7 +537,18 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
           }
           if (prop === 'entries') {
             return function* () {
-              yield* captureEntries();
+              if (!cachedEntries) {
+                cachedEntries = [];
+                for (const entry of (obj as Map<unknown, unknown>).entries()) {
+                  cachedEntries.push(
+                    Array.isArray(entry) ? [wrap(entry[0]), wrap(entry[1])] : wrap(entry),
+                  );
+                }
+                if (sameIteratorMethod && !cachedIter) {
+                  cachedIter = cachedEntries;
+                }
+              }
+              yield* cachedEntries;
             };
           }
           const raw = Reflect.get(obj, prop, obj);
@@ -760,6 +568,7 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
         }
         return copy as unknown as V;
       }
+      uncapturedAlternateState = true;
       let cachedIter: unknown[] | undefined;
       const setProxy = new Proxy(new Set<unknown>(), {
         getPrototypeOf() {
@@ -884,16 +693,7 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
     if (!isArray && proto !== Object.prototype && proto !== null) {
       const toJsonProp = getDataMethod(obj, 'toJSON', Object.prototype);
       if (!toJsonProp.ok || typeof toJsonProp.fn === 'function') {
-        preClaimCaptures.push(() => {
-          try {
-            const fn = (proxy as { toJSON?: unknown }).toJSON;
-            if (typeof fn === 'function') {
-              fn.call(proxy);
-            }
-          } catch {
-            // Never fail a fresh v2 call when custom toJSON throws.
-          }
-        });
+        uncapturedAlternateState = true;
       }
     }
     return proxy as V;
@@ -901,320 +701,9 @@ function createSingleReadHashView<T>(root: T): SingleReadHashViewResult<T> {
 
   return {
     view: wrap(root),
-    hasLiveUnclonedLeaf: () => liveUnclonedLeaf,
+    hasUncapturedAlternateState: () => uncapturedAlternateState,
     shouldDeferAlternateHash: () => deferAlternateHash,
-    sawCleanBinary: () => seenCleanBinary,
-    capturePreClaim: () => {
-      for (let i = 0; i < preClaimCaptures.length; i++) {
-        preClaimCaptures[i]?.();
-      }
-    },
-    verifyPreClaim: () => {
-      for (let i = 0; i < preClaimChecks.length; i++) {
-        if (!preClaimChecks[i]?.()) return false;
-      }
-      return true;
-    },
   };
-}
-
-/**
- * Graph-consistent copy-on-write isolation of clean binary views (`Buffer`, standard
- * `TypedArray`, `DataView`, `ArrayBuffer`) inside non-isolated mixed graphs (for example,
- * `{ meta: new TagMeta(), bytes: new Uint8Array([7]), byBytes: new Map([[bytes, 'ok']]) }`).
- * Remaps every occurrence of each detached binary consistently across plain objects, arrays,
- * `Map` keys/values, and `Set` entries so `byBytes.get(bytes)` stays intact while caller
- * byte mutations during async handler execution cannot corrupt the handler input or stored
- * result. Binaries reachable from opaque objects (class instances, custom Maps/Sets) are
- * left untouched so internal class references never diverge.
- */
-function isolateCleanBinariesInMixedGraph<T>(root: T): T {
-  const cleanBinaries = new Set<object>();
-  const opaqueReachable = new Set<object>();
-  const opaqueReachableBuffers = new Set<ArrayBufferLike>();
-  const visitedPlain = new Set<object>();
-  const visitedOpaque = new Set<object>();
-
-  const isCleanBinary = (obj: object): boolean => {
-    if (nodeTypes.isProxy(obj)) return false;
-    const proto = Object.getPrototypeOf(obj);
-    if (Buffer.isBuffer(obj) && proto === Buffer.prototype) {
-      if (
-        hasExtraOwnPropsOnTypedArray(obj, () =>
-          Buffer.from(obj.buffer, obj.byteOffset, obj.byteLength),
-        )
-      ) {
-        return false;
-      }
-      const toJsonProp = getDataMethod(obj, 'toJSON', Buffer.prototype);
-      return (
-        toJsonProp.ok &&
-        toJsonProp.fn === Buffer.prototype.toJSON &&
-        obj.buffer instanceof ArrayBuffer
-      );
-    }
-    if (proto === DataView.prototype && obj instanceof DataView) {
-      return hasOnlyStandardOwnProps(obj) && obj.buffer instanceof ArrayBuffer;
-    }
-    if (ArrayBuffer.isView(obj)) {
-      const TypedCtor = proto !== null ? STANDARD_TYPED_ARRAY_CTORS.get(proto) : undefined;
-      if (!TypedCtor || !(obj.buffer instanceof ArrayBuffer)) return false;
-      const typed = obj as Uint8Array;
-      return !hasExtraOwnPropsOnTypedArray(
-        typed,
-        () => new TypedCtor(typed.buffer, typed.byteOffset, typed.length),
-      );
-    }
-    if (proto === ArrayBuffer.prototype && obj instanceof ArrayBuffer) {
-      return hasOnlyStandardOwnProps(obj);
-    }
-    return false;
-  };
-
-  const isPlainContainer = (obj: object): boolean => {
-    if (nodeTypes.isProxy(obj)) return false;
-    const proto = Object.getPrototypeOf(obj);
-    if (Array.isArray(obj)) {
-      if (proto !== Array.prototype || Object.getOwnPropertySymbols(obj).length > 0) return false;
-      const keys = Object.keys(obj);
-      if (Object.getOwnPropertyNames(obj).length !== keys.length + 1) return false;
-      const len = obj.length;
-      for (let i = 0; i < keys.length; i++) {
-        const k = keys[i] as string;
-        const idx = Number(k);
-        if (!Number.isInteger(idx) || idx < 0 || idx >= len || String(idx) !== k) return false;
-        const desc = Object.getOwnPropertyDescriptor(obj, k);
-        if (!desc || desc.get !== undefined || desc.set !== undefined) return false;
-      }
-      return true;
-    }
-    if (proto === Map.prototype && obj instanceof Map) {
-      return hasOnlyStandardOwnProps(obj);
-    }
-    if (proto === Set.prototype && obj instanceof Set) {
-      return hasOnlyStandardOwnProps(obj);
-    }
-    if (proto === Object.prototype || proto === null) {
-      if (Object.getOwnPropertySymbols(obj).length > 0) return false;
-      const keys = Object.keys(obj);
-      if (Object.getOwnPropertyNames(obj).length !== keys.length) return false;
-      for (let i = 0; i < keys.length; i++) {
-        const desc = Object.getOwnPropertyDescriptor(obj, keys[i] as string);
-        if (!desc || desc.get !== undefined || desc.set !== undefined) return false;
-      }
-      return true;
-    }
-    return false;
-  };
-
-  const scan = (val: unknown, underOpaque: boolean, depth: number): void => {
-    if (val === null || typeof val !== 'object' || depth > MAX_ISOLATION_DEPTH) return;
-    const obj = val as object;
-    if (underOpaque) {
-      if (visitedOpaque.has(obj)) return;
-      visitedOpaque.add(obj);
-      if (ArrayBuffer.isView(obj)) {
-        opaqueReachable.add(obj);
-        opaqueReachableBuffers.add(obj.buffer);
-        return;
-      }
-      if (obj instanceof ArrayBuffer || nodeTypes.isSharedArrayBuffer(obj)) {
-        opaqueReachable.add(obj);
-        opaqueReachableBuffers.add(obj as ArrayBufferLike);
-        return;
-      }
-    } else {
-      if (visitedPlain.has(obj)) return;
-      visitedPlain.add(obj);
-      if (isCleanBinary(obj)) {
-        cleanBinaries.add(obj);
-        return;
-      }
-    }
-
-    const nextOpaque = underOpaque || !isPlainContainer(obj);
-    if (Array.isArray(obj)) {
-      for (let i = 0; i < obj.length; i++) {
-        if (i in obj) scan(obj[i], nextOpaque, depth + 1);
-      }
-      return;
-    }
-    if (obj instanceof Map) {
-      const iterProp = getDataMethod(obj, Symbol.iterator, Map.prototype);
-      if (iterProp.ok && iterProp.fn === Map.prototype[Symbol.iterator]) {
-        for (const [k, v] of obj) {
-          scan(k, nextOpaque, depth + 1);
-          scan(v, nextOpaque, depth + 1);
-        }
-      }
-      return;
-    }
-    if (obj instanceof Set) {
-      const iterProp = getDataMethod(obj, Symbol.iterator, Set.prototype);
-      if (iterProp.ok && iterProp.fn === Set.prototype[Symbol.iterator]) {
-        for (const item of obj) {
-          scan(item, nextOpaque, depth + 1);
-        }
-      }
-      return;
-    }
-    if (
-      nodeTypes.isDate(obj) ||
-      nodeTypes.isRegExp(obj) ||
-      nodeTypes.isBoxedPrimitive(obj) ||
-      nodeTypes.isPromise(obj) ||
-      nodeTypes.isWeakMap(obj) ||
-      nodeTypes.isWeakSet(obj) ||
-      obj instanceof URL
-    ) {
-      return;
-    }
-    for (const key of Object.getOwnPropertyNames(obj)) {
-      const desc = Object.getOwnPropertyDescriptor(obj, key);
-      if (desc && desc.get === undefined && desc.set === undefined) {
-        scan(desc.value, nextOpaque, depth + 1);
-      }
-    }
-  };
-
-  try {
-    scan(root, false, 0);
-  } catch {
-    return root;
-  }
-
-  const replacements = new Map<object, object>();
-  const clonedBuffers = new Map<ArrayBuffer, ArrayBuffer>();
-  const cloneBuf = (buf: ArrayBuffer): ArrayBuffer => {
-    const existing = clonedBuffers.get(buf);
-    if (existing !== undefined) return existing;
-    const copy = buf.slice(0);
-    clonedBuffers.set(buf, copy);
-    return copy;
-  };
-
-  for (const bin of cleanBinaries) {
-    if (opaqueReachable.has(bin)) continue;
-    if (ArrayBuffer.isView(bin)) {
-      if (opaqueReachableBuffers.has(bin.buffer)) continue;
-      const bufCopy = cloneBuf(bin.buffer as ArrayBuffer);
-      if (Buffer.isBuffer(bin)) {
-        replacements.set(bin, Buffer.from(bufCopy, bin.byteOffset, bin.byteLength));
-      } else if (bin instanceof DataView) {
-        replacements.set(bin, new DataView(bufCopy, bin.byteOffset, bin.byteLength));
-      } else {
-        const TypedCtor = STANDARD_TYPED_ARRAY_CTORS.get(Object.getPrototypeOf(bin));
-        if (TypedCtor) {
-          const typed = bin as Uint8Array;
-          replacements.set(bin, new TypedCtor(bufCopy, typed.byteOffset, typed.length));
-        }
-      }
-    } else if (bin instanceof ArrayBuffer) {
-      if (opaqueReachableBuffers.has(bin)) continue;
-      replacements.set(bin, cloneBuf(bin));
-    }
-  }
-
-  if (replacements.size === 0) return root;
-
-  const rebuilt = new Map<object, { value: object; changed: boolean }>();
-  const rebuild = (val: unknown, depth: number): { value: unknown; changed: boolean } => {
-    if (val === null || typeof val !== 'object' || depth > MAX_ISOLATION_DEPTH) {
-      return { value: val, changed: false };
-    }
-    const obj = val as object;
-    const rep = replacements.get(obj);
-    if (rep !== undefined) {
-      return { value: rep, changed: true };
-    }
-    const cached = rebuilt.get(obj);
-    if (cached !== undefined) return cached;
-    if (!isPlainContainer(obj)) {
-      return { value: obj, changed: false };
-    }
-    if (Array.isArray(obj)) {
-      const len = obj.length;
-      const copy = new Array<unknown>(len);
-      const entry = { value: copy as object, changed: false };
-      rebuilt.set(obj, entry);
-      let changed = false;
-      for (const k of Object.keys(obj)) {
-        const idx = Number(k);
-        const res = rebuild(obj[idx], depth + 1);
-        copy[idx] = res.value;
-        if (res.changed) changed = true;
-      }
-      if (!changed) {
-        entry.value = obj;
-        return entry;
-      }
-      entry.changed = true;
-      entry.value = Object.isFrozen(obj) ? Object.freeze(copy) : copy;
-      return entry;
-    }
-    if (obj instanceof Map) {
-      const copy = new Map<unknown, unknown>();
-      const entry = { value: copy as object, changed: false };
-      rebuilt.set(obj, entry);
-      let changed = false;
-      for (const [k, v] of obj) {
-        const rk = rebuild(k, depth + 1);
-        const rv = rebuild(v, depth + 1);
-        copy.set(rk.value, rv.value);
-        if (rk.changed || rv.changed) changed = true;
-      }
-      if (!changed) {
-        entry.value = obj;
-        return entry;
-      }
-      entry.changed = true;
-      entry.value = Object.isFrozen(obj) ? Object.freeze(copy) : copy;
-      return entry;
-    }
-    if (obj instanceof Set) {
-      const copy = new Set<unknown>();
-      const entry = { value: copy as object, changed: false };
-      rebuilt.set(obj, entry);
-      let changed = false;
-      for (const item of obj) {
-        const ri = rebuild(item, depth + 1);
-        copy.add(ri.value);
-        if (ri.changed) changed = true;
-      }
-      if (!changed) {
-        entry.value = obj;
-        return entry;
-      }
-      entry.changed = true;
-      entry.value = Object.isFrozen(obj) ? Object.freeze(copy) : copy;
-      return entry;
-    }
-    const proto = Object.getPrototypeOf(obj);
-    const copy: Record<string, unknown> =
-      proto === null ? (Object.create(null) as Record<string, unknown>) : {};
-    const entry = { value: copy as object, changed: false };
-    rebuilt.set(obj, entry);
-    let changed = false;
-    for (const key of Object.keys(obj)) {
-      const desc = Object.getOwnPropertyDescriptor(obj, key);
-      const res = rebuild(desc?.value, depth + 1);
-      setOwnDataProperty(copy, key, res.value);
-      if (res.changed) changed = true;
-    }
-    if (!changed) {
-      entry.value = obj;
-      return entry;
-    }
-    entry.changed = true;
-    entry.value = Object.isFrozen(obj) ? Object.freeze(copy) : copy;
-    return entry;
-  };
-
-  try {
-    return rebuild(root, 0).value as T;
-  } catch {
-    return root;
-  }
 }
 
 function isolateValidatedValue(
@@ -1580,12 +1069,8 @@ export async function runIdempotent<T>(
   const hashSnapshot = distinctHashInput ? tryIsolateValidatedInput(hashedData) : isolated;
   const hashData = hashSnapshot.ok ? hashSnapshot.value : hashedData;
   let hashView: unknown;
-  let viewHasLiveUnclonedLeaf = () => false;
+  let viewHasUncapturedAlternateState = () => false;
   let viewDefersAlternateHash = () => false;
-  let viewSawCleanBinary = () => false;
-  let viewCapturePreClaim = () => {};
-  let viewVerifyPreClaim = () => true;
-  let execSawCleanBinary = false;
   let payloadHash: string;
   let executionHash: string;
   try {
@@ -1594,53 +1079,32 @@ export async function runIdempotent<T>(
     } else {
       const created = createSingleReadHashView(hashData);
       hashView = created.view;
-      viewHasLiveUnclonedLeaf = created.hasLiveUnclonedLeaf;
+      viewHasUncapturedAlternateState = created.hasUncapturedAlternateState;
       viewDefersAlternateHash = created.shouldDeferAlternateHash;
-      viewSawCleanBinary = created.sawCleanBinary;
-      viewCapturePreClaim = created.capturePreClaim;
-      viewVerifyPreClaim = created.verifyPreClaim;
     }
     payloadHash = computePayloadHash(hashView);
-    if (!isolated.ok && distinctHashInput) {
-      const execCreated = createSingleReadHashView(parsed.data);
-      executionHash = computePayloadHash(execCreated.view);
-      execSawCleanBinary = execCreated.sawCleanBinary();
-    } else {
-      executionHash = payloadHash;
-      execSawCleanBinary = viewSawCleanBinary();
-    }
+    executionHash =
+      !isolated.ok && distinctHashInput
+        ? computePayloadHash(createSingleReadHashView(parsed.data).view)
+        : payloadHash;
   } catch (err) {
     return hashErrorFailure(err);
   }
 
-  // Compute the alternate version's hash before `store.claim()` for non-isolated graphs
-  // unless cumulative binary bytes exceed 16 KiB (where eager v1 byte enumeration would
-  // stall the event loop). When deferred, capture alternate-only mutable state (custom
-  // Buffer.toJSON, custom Map.entries, class toJSON, and uncloned-leaf inspect fingerprints)
-  // pre-claim so mutations during `claim()` still conflict instead of replaying another record.
-  let eagerFallbackHash: string | undefined;
-  if (!hashSnapshot.ok) {
-    if (!viewDefersAlternateHash()) {
-      eagerFallbackHash = alternateHash(hashView, legacyPrimary);
-    } else {
-      viewCapturePreClaim();
-    }
-  }
-
-  // For non-isolated mixed graphs that contain clean binary leaves (e.g. a class instance
-  // alongside a Uint8Array and Map keyed by that Uint8Array), isolate those clean binaries
-  // consistently across plain containers, Maps, and Sets before claiming so caller byte
-  // mutations during async handler execution cannot alter the handler input or stored result.
-  const handlerInput = isolated.ok
-    ? isolated.value
-    : execSawCleanBinary
-      ? isolateCleanBinariesInMixedGraph(parsed.data)
-      : parsed.data;
+  // Compute the alternate version's hash synchronously before `store.claim()` for
+  // non-isolated graphs unless cumulative binary bytes exceed 16 KiB (where eager v1
+  // byte enumeration would stall the event loop). When deferred, cross-version fallback
+  // only runs if every visited node was cleanly snapshotted (zero uncaptured alternate-only
+  // state such as custom toJSON, custom Map/Set iterators, tagged views, or Date/URL subclasses).
+  const eagerFallbackHash =
+    !hashSnapshot.ok && !viewDefersAlternateHash()
+      ? alternateHash(hashView, legacyPrimary)
+      : undefined;
 
   const verify = (_input?: unknown): void => {
     let current: string;
     try {
-      current = computePayloadHash(handlerInput);
+      current = computePayloadHash(parsed.data);
     } catch (err) {
       throw hashErrorFailure(err).error;
     }
@@ -1653,7 +1117,7 @@ export async function runIdempotent<T>(
       opts,
       isolated.ok
         ? { status: 'valid', capability, input: isolated.value }
-        : { status: 'valid', capability, input: handlerInput, verify },
+        : { status: 'valid', capability, input: parsed.data, verify },
     );
 
   // Centralized authorization recheck across every replay path (transaction-local pending,
@@ -1759,16 +1223,12 @@ export async function runIdempotent<T>(
         alternate = eagerFallbackHash;
       } else {
         // Large cumulative binary views (>16 KiB) in a non-isolated graph: compute alternate
-        // hash lazily only if pre-claim uncloned-leaf checks and live primary hash still match.
-        let canUseAlternate = viewVerifyPreClaim();
-        if (canUseAlternate && viewHasLiveUnclonedLeaf()) {
-          try {
-            canUseAlternate = computePayloadHash(hashedData) === payloadHash;
-          } catch {
-            canUseAlternate = false;
-          }
-        }
-        alternate = canUseAlternate ? alternateHash(hashView, legacyPrimary) : undefined;
+        // hash lazily only when every leaf/container was cleanly snapshotted (zero uncaptured
+        // alternate-only state); otherwise refuse cross-version fallback rather than risking
+        // a post-claim mutation replaying a different stored record.
+        alternate = viewHasUncapturedAlternateState()
+          ? undefined
+          : alternateHash(hashView, legacyPrimary);
       }
       if (alternate !== undefined) {
         const retried = await store.claim(storeKey, alternate, principal, claimArgs);
@@ -1840,6 +1300,11 @@ export async function runIdempotent<T>(
   /** The result is in the business transaction: stored if, and only if, that commits. */
   let storedInTransaction = false;
   const storeInTransaction = async (scope: TransactionScope, output: unknown): Promise<void> => {
+    // For non-isolated graphs, re-verify before committing so a mid-handler caller mutation
+    // rolls back the transaction instead of storing a result under the original input hash.
+    if (!isolated.ok) {
+      verify(parsed.data);
+    }
     storedInTransaction =
       scope.db !== undefined &&
       (await store.completeInTransaction?.(scope.db, storeKey, output, completion)) === true;
@@ -1895,6 +1360,19 @@ export async function runIdempotent<T>(
     release({ status: 'failed' });
     await abort();
     return result;
+  }
+
+  // For non-isolated graphs without a transactional commit hook, verify before storing the
+  // result so a caller mutating live input mid-handler never poisons future retries.
+  if (!isolated.ok && !storedInTransaction) {
+    try {
+      verify(parsed.data);
+    } catch (err) {
+      release({ status: 'failed' });
+      await abort();
+      if (isPlumbusError(err)) return failure(err);
+      throw err;
+    }
   }
 
   const complete = (): Promise<void> =>

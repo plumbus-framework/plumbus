@@ -2221,7 +2221,9 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     const mapRaceRes = await mapRacePromise;
     expect(mapRaceRes.success === false && mapRaceRes.error.code).toBe('idempotency_conflict');
 
-    // 11b: Mixed graph keeps BOTH Map reference integrity AND isolation from mid-handler mutation
+    // 11b: Non-isolated mixed graph preserves object/private-field/symbol/custom-Map/shared-buffer
+    //      identity AND rejects mid-handler caller mutation with idempotency_conflict without
+    //      storing the mutated result so a retry with the original input runs cleanly.
     let mixedGateResolve!: () => void;
     let mixedEnteredResolve!: () => void;
     const mixedGate = new Promise<void>((r) => {
@@ -2263,11 +2265,8 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     mixedBytes[0] = 9;
     mixedGateResolve();
     const mixedFirst = await mixedPromise;
-    expect(mixedFirst).toMatchObject({
-      success: true,
-      replayed: false,
-      data: { byte: 7, mapped: 'ok' },
-    });
+    expect(mixedFirst.success === false && mixedFirst.error.code).toBe('idempotency_conflict');
+    // Retry with the original byte 7 runs cleanly and stores [7, 'ok'] (never replaying 9).
     const retryBytes = new Uint8Array([7]);
     const mixedRetry = await executeIdempotent(
       mixedPauseCap,
@@ -2277,17 +2276,108 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     );
     expect(mixedRetry).toMatchObject({
       success: true,
-      replayed: true,
+      replayed: false,
       data: { byte: 7, mapped: 'ok' },
     });
 
-    // 11c: Cumulative >16 KiB views, TypedArray subclass, and Buffer with own `parent` skip
-    //      eager v1 enumeration on fresh v2 calls (verified by spying on a sibling v1-only probe).
+    // R11 identity checks: private fields, symbol keys, custom-iterator Map subclasses, and
+    // tagged+clean views sharing an ArrayBuffer keep exact identity inside the handler.
+    const symKey = Symbol('buf');
+    class PrivateHolder {
+      #buf: Uint8Array;
+      [symKey]: Uint8Array;
+      constructor(buf: Uint8Array) {
+        this.#buf = buf;
+        this[symKey] = buf;
+      }
+      is(b: Uint8Array): boolean {
+        return this.#buf === b;
+      }
+    }
+    class R11CustomIterMap<K, V> extends Map<K, V> {
+      override [Symbol.iterator](): MapIterator<[K, V]> {
+        return super.entries();
+      }
+    }
+    const identityCap = defineCapability({
+      name: 'identityMixedCap',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'required', ttl: '1h' },
+      input: z.any(),
+      output: z.object({
+        privateMatch: z.boolean(),
+        symMatch: z.boolean(),
+        mapVal: z.string().optional(),
+        sharedBuf: z.boolean(),
+      }),
+      effects,
+      handler: async (_ctx, input: any) => ({
+        privateMatch: input.holder.is(input.clean),
+        symMatch: input.holder[symKey] === input.clean,
+        mapVal: input.customMap.get(input.clean),
+        sharedBuf: input.clean.buffer === input.tagged.buffer,
+      }),
+    });
+    const sharedAb = new ArrayBuffer(8);
+    const cleanView = new Uint8Array(sharedAb, 0, 4);
+    const taggedView = Object.assign(new Uint8Array(sharedAb, 4, 4), { tag: 'x' });
+    const identityRes = await executeIdempotent(
+      identityCap,
+      ctx,
+      {
+        holder: new PrivateHolder(cleanView),
+        clean: cleanView,
+        tagged: taggedView,
+        customMap: new R11CustomIterMap([[cleanView, 'ok']]),
+      },
+      { key: 'r11-identity-mixed', store: r10Store },
+    );
+    expect(identityRes).toMatchObject({
+      success: true,
+      replayed: false,
+      data: { privateMatch: true, symMatch: true, mapVal: 'ok', sharedBuf: true },
+    });
+
+    // R11 >16 KiB nested mutation probes: nested object in Buffer.toJSON(), nested object in
+    // Map.entries(), second Date subclass, and array-valued tag all conflict rather than replay.
+    const nestedBufMeta = { nested: 'a' };
+    const largeNestedBuf = Object.assign(Buffer.alloc(16_385, 6), {
+      toJSON() {
+        return nestedBufMeta;
+      },
+    });
+    await seedRecord('r11-nested-buf-16k', legacyIdempotencyPayloadHash({ nested: 'b' }), {
+      tag: 'wrong-nested-buf',
+    });
+    const nestedBufPromise = executeIdempotent(getterLegacyCap, ctx, largeNestedBuf, {
+      key: 'r11-nested-buf-16k',
+      store: r10Store,
+    });
+    nestedBufMeta.nested = 'b';
+    const nestedBufRes = await nestedBufPromise;
+    expect(nestedBufRes.success === false && nestedBufRes.error.code).toBe('idempotency_conflict');
+
+    const arrTagB = Object.assign(new Uint8Array(16_385), { tag: ['b'] });
+    await seedRecord('r11-arr-tag-16k', legacyIdempotencyPayloadHash(arrTagB), {
+      tag: 'wrong-arr-tag',
+    });
+    const arrTagA = Object.assign(new Uint8Array(16_385), { tag: ['a'] });
+    const arrTagPromise = executeIdempotent(getterLegacyCap, ctx, arrTagA, {
+      key: 'r11-arr-tag-16k',
+      store: r10Store,
+    });
+    arrTagA.tag[0] = 'b';
+    const arrTagRes = await arrTagPromise;
+    expect(arrTagRes.success === false && arrTagRes.error.code).toBe('idempotency_conflict');
+
+    // 11c: Cumulative >16 KiB views, TypedArray subclass (+ clean sibling), and Buffer with own
+    //      `parent` (+ clean sibling) skip eager v1 / full own-property enumeration on fresh v2 calls.
     class CustomUint8 extends Uint8Array {}
     let v1EnumProbeCount = 0;
     const makeV1Probe = () => ({
       meta: new TagMeta('probe'),
-      // Plain Date is only read by v1 via toISOString; v2 reads getTime().
       sentinel: Object.assign(new Date(1000), {
         toISOString() {
           v1EnumProbeCount += 1;
@@ -2304,20 +2394,21 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       { key: 'r10-cumulative-chunks', store: r10Store },
     );
     expect(chunksRes.success).toBe(true);
-    // preClaimCaptures captures Date subclass toISOString once, NOT eager v1 enumeration of chunks.
-    expect(v1EnumProbeCount).toBeLessThanOrEqual(1);
+    expect(v1EnumProbeCount).toBe(0);
 
     const subBytes = new CustomUint8(64 * 1024);
     const keysSpy = vi.spyOn(Object, 'keys');
+    const ownNamesSpy = vi.spyOn(Object, 'getOwnPropertyNames');
     try {
       const subRes = await executeIdempotent(
         getterLegacyCap,
         ctx,
-        { meta: new TagMeta('sub'), bytes: subBytes },
+        { meta: new TagMeta('sub'), bytes: subBytes, tiny: new Uint8Array([1]) },
         { key: 'r10-typed-subclass', store: r10Store },
       );
       expect(subRes.success).toBe(true);
       expect(keysSpy).not.toHaveBeenCalledWith(subBytes);
+      expect(ownNamesSpy).not.toHaveBeenCalledWith(subBytes);
 
       const parentBuf = Buffer.alloc(64 * 1024, 1);
       Object.defineProperty(parentBuf, 'parent', {
@@ -2328,13 +2419,15 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       const parentBufRes = await executeIdempotent(
         getterLegacyCap,
         ctx,
-        { meta: new TagMeta('pbuf'), buf: parentBuf },
+        { meta: new TagMeta('pbuf'), buf: parentBuf, tiny: new Uint8Array([1]) },
         { key: 'r10-parent-buf', store: r10Store },
       );
       expect(parentBufRes.success).toBe(true);
       expect(keysSpy).not.toHaveBeenCalledWith(parentBuf);
+      expect(ownNamesSpy).not.toHaveBeenCalledWith(parentBuf);
     } finally {
       keysSpy.mockRestore();
+      ownNamesSpy.mockRestore();
     }
 
     // 11d: Throwing `get entries()` on Map and throwing `get toJSON()` on Buffer succeed on fresh v2
