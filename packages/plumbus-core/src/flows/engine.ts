@@ -551,18 +551,24 @@ export function createFlowEngine(config: FlowEngineConfig) {
       }
       return [];
     }
+    const promoted: FlowExecutionRow[] = [];
     for (const row of rows) {
-      if (row.leaseToken && pendingClaims.get(row.id) === row.leaseToken) {
-        pendingClaims.delete(row.id);
-        claims.set(row.id, row.leaseToken);
-        const cacheable = toCacheableFlowExecutionRow(row);
-        if (cacheable) {
-          claimedRows.set(row.id, { token: row.leaseToken, row: cacheable });
+      if (row.leaseToken) {
+        if (pendingClaims.get(row.id) === row.leaseToken) {
+          pendingClaims.delete(row.id);
+          claims.set(row.id, row.leaseToken);
+          const cacheable = toCacheableFlowExecutionRow(row);
+          if (cacheable) {
+            claimedRows.set(row.id, { token: row.leaseToken, row: cacheable });
+          }
+          promoted.push(row);
         }
+      } else {
+        promoted.push(row);
       }
     }
 
-    return rows;
+    return promoted;
   }
 
   /**
@@ -624,7 +630,10 @@ export function createFlowEngine(config: FlowEngineConfig) {
       }
       return undefined;
     }
-    if (row?.leaseToken && pendingClaims.get(row.id) === row.leaseToken) {
+    if (row?.leaseToken) {
+      if (pendingClaims.get(row.id) !== row.leaseToken) {
+        return undefined;
+      }
       pendingClaims.delete(row.id);
       claims.set(row.id, row.leaseToken);
       const cacheable = toCacheableFlowExecutionRow(row);
@@ -1840,8 +1849,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
       );
     if (getRowsAffected(cancelled) === 0)
       throw new FlowCancelledError(executionId, { reason: 'already_terminal' });
-    claims.delete(executionId);
-    claimedRows.delete(executionId);
+    releaseClaim(executionId);
 
     // Synchronously abort the step's AbortController if it is running in THIS
     // engine instance. Cross-process cancellations still converge via the next

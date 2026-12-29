@@ -2152,6 +2152,59 @@ describe('FlowEngine — step drain caching, JSONB append, and step indexing', (
     rejectAudit(new Error('audit rejected'));
     await expect(claimPromise).rejects.toThrow('audit rejected');
     expect(executeCapability).not.toHaveBeenCalled();
+
+    // After audit rejection, tokenless runNext() still must not find any stale claim.
+    await expect(engine.runNext(exec.id, makeCtx())).rejects.toThrow(/claimed/i);
+    expect(executeCapability).not.toHaveBeenCalled();
+
+    // Cancel while a claim audit is pending (claimNext and claimExecution) must clear
+    // pendingClaims so resolving the audit never promotes a stale token or cached row.
+    for (const mode of ['claimNext', 'claimExecution'] as const) {
+      const execCancel = await engine.start(
+        'order-processing',
+        { orderId: `cancel-${mode}` },
+        makeAuth(),
+      );
+      let resolvePendingAudit!: () => void;
+      let enteredPendingAudit!: () => void;
+      const enteredPendingPromise = new Promise<void>((r) => {
+        enteredPendingAudit = r;
+      });
+      audit.record.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            resolvePendingAudit = resolve;
+            enteredPendingAudit();
+          }),
+      );
+
+      if (mode === 'claimNext') {
+        db._state.executeResult = [
+          {
+            id: execCancel.id,
+            flowName: 'order-processing',
+            status: 'running',
+            currentStep: 'validate',
+            state: {},
+            retryCount: 0,
+            tenantId: 'tenant-1',
+            leaseToken: `tok-cancel-${mode}`,
+          },
+        ];
+      } else {
+        db._state.executeResult = undefined;
+      }
+
+      const pendingClaim =
+        mode === 'claimNext' ? engine.claimNext(1) : engine.claimExecution(execCancel.id);
+      await enteredPendingPromise;
+
+      await engine.cancel(execCancel.id);
+      resolvePendingAudit();
+      const claimedIds = await pendingClaim;
+      expect(claimedIds).toEqual(mode === 'claimNext' ? [] : undefined);
+      expect(engine.activeClaimCount).toBe(0);
+    }
   });
 
   it('restores JSON-normalized pre-step state after parallel steps and preserves retries when a failing sequential or parallel step mutates ctx.state with BigInt', async () => {
