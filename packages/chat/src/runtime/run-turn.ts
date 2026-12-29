@@ -153,6 +153,21 @@ function toolAiOverrideCompatibilityFailure(
   return undefined;
 }
 
+async function persistTurnPair(
+  sessionStore: ChatSessionStore,
+  ctx: ExecutionContext,
+  userTurn: Omit<ChatTurnRow, 'id'>,
+  assistantTurn: Omit<ChatTurnRow, 'id'>,
+  opts: { persistContent: boolean },
+): Promise<void> {
+  if (typeof sessionStore.appendTurnPair === 'function') {
+    await sessionStore.appendTurnPair(ctx, userTurn, assistantTurn, opts);
+    return;
+  }
+  await sessionStore.appendTurn(ctx, userTurn, opts);
+  await sessionStore.appendTurn(ctx, assistantTurn, opts);
+}
+
 export async function* runChatTurn(
   ctx: ExecutionContext,
   args: RunChatTurnArgs,
@@ -553,7 +568,8 @@ export async function* runChatTurn(
         assistant: Pick<ChatTurnRow, 'content' | 'inScope' | 'sources' | 'refusalReason'>,
       ) => {
         if (!saveToDb) return;
-        await sessionStore.appendTurn(
+        await persistTurnPair(
+          sessionStore,
           ctx,
           {
             sessionId: args.sessionId,
@@ -571,10 +587,6 @@ export async function* runChatTurn(
             recordedAt: ctx.time.now(),
             userId: session.userId,
           },
-          { persistContent: persistence !== 'client' },
-        );
-        await sessionStore.appendTurn(
-          ctx,
           {
             sessionId: args.sessionId,
             ...(session.tenantId ? { tenantId: session.tenantId } : {}),

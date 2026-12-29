@@ -46,6 +46,22 @@ function journal(statements: string[], timestamp?: number) {
 }
 
 describe('PostgreSQL migration history', () => {
+  it('does not reapply SQL after a timestamp change and matches exact occurrences first', async () => {
+    const sql = 'INSERT INTO migration_target VALUES (42)';
+    const config = journal([sql], 1000);
+    await applyMigrations(config);
+    journal([sql], 2000);
+    expect(await readPendingMigrations(config)).toEqual([]);
+    expect((await applyMigrations(config)).applied).toBe(0);
+    expect(await pg.sql`SELECT value FROM migration_target`).toEqual([{ value: 42 }]);
+
+    await pg.sql`UPDATE drizzle.__drizzle_migrations SET created_at = 2`;
+    journal([sql, sql]);
+    expect((await readPendingMigrations(config)).map((m) => m.tag)).toEqual(['step_1']);
+    await expect(applyMigrations(config)).rejects.toThrow(/step_1.*step_2/);
+    expect((await rollbackLastMigration(config)).tag).toBe('step_2');
+  });
+
   it('refuses to replay a skipped backfill after a later update, but permits reviewed reconciliation', async () => {
     const config = journal(
       [10, 20, 10, 30].map((value) => `UPDATE migration_target SET value = ${value}`),

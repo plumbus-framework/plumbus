@@ -253,7 +253,18 @@ export interface StructuredLoggerConfig {
   /** Minimum log level to emit (default: "info") */
   minLevel?: 'debug' | 'info' | 'warn' | 'error';
   /** Metadata keys to redact (values replaced with `***MASKED***`, including nested keys) */
-  maskKeys?: string[];
+  maskKeys?: readonly string[] | ReadonlySet<string>;
+}
+
+function resolveMaskKeySet(
+  maskKeys: readonly string[] | ReadonlySet<string> | undefined,
+): ReadonlySet<string> | undefined {
+  if (!maskKeys) return undefined;
+  if (!Array.isArray(maskKeys)) {
+    const set = maskKeys as ReadonlySet<string>;
+    return set.size > 0 ? set : undefined;
+  }
+  return maskKeys.length > 0 ? new Set(maskKeys) : undefined;
 }
 
 function maskLogMetadata(
@@ -265,9 +276,12 @@ function maskLogMetadata(
 }
 
 /** Wrap a logger so metadata keys in `maskKeys` are redacted before emit. */
-export function withLogMasking(logger: LoggerService, maskKeys?: string[]): LoggerService {
-  if (!maskKeys?.length) return logger;
-  const maskKeySet = new Set(maskKeys);
+export function withLogMasking(
+  logger: LoggerService,
+  maskKeys?: readonly string[] | ReadonlySet<string>,
+): LoggerService {
+  const maskKeySet = resolveMaskKeySet(maskKeys);
+  if (!maskKeySet) return logger;
   return {
     debug: (message, metadata) => logger.debug(message, maskLogMetadata(metadata, maskKeySet)),
     info: (message, metadata) => logger.info(message, maskLogMetadata(metadata, maskKeySet)),
@@ -287,7 +301,7 @@ export function createStructuredLogger(config?: StructuredLoggerConfig): LoggerS
     actorId: config?.actorId,
   };
   const minLevel = LOG_LEVEL_ORDER[config?.minLevel ?? 'info'];
-  const maskKeySet = config?.maskKeys?.length ? new Set(config.maskKeys) : undefined;
+  const maskKeySet = resolveMaskKeySet(config?.maskKeys);
 
   function emit(
     level: StructuredLogEntry['level'],

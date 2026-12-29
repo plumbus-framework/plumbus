@@ -157,12 +157,14 @@ export async function tryCreateRedisClient(
     bounded(operation, operationTimeoutMs, 'redis_operation_timeout');
   let closing: Promise<unknown> | undefined;
   return {
-    lpush: (key, ...values) => call(client.lPush(key, ...values)),
+    lpush: (key, ...values) =>
+      values.length === 0 ? Promise.resolve(0) : call(client.lPush(key, values)),
     rpoplpush: (source, dest) => call(client.rPopLPush(source, dest)),
     lrem: (key, count, value) => call(client.lRem(key, count, value)),
     lrange: (key, start, stop) => call(client.lRange(key, start, stop)),
     llen: (key) => call(client.lLen(key)),
-    zadd: (key, score, member) => call(client.zAdd(key, [{ score, value: member }])),
+    zadd: (key, score, member, options) =>
+      call(client.zAdd(key, [{ score, value: member }], options?.nx ? { NX: true } : undefined)),
     zrangebyscore: (key, min, max, options) =>
       call(
         client.zRangeByScore(
@@ -173,6 +175,7 @@ export async function tryCreateRedisClient(
         ),
       ),
     zrem: (key, member) => call(client.zRem(key, member)),
+    zscore: (key, member) => call(client.zScore(key, member)),
     ping: () => {
       if (!client.isReady) return Promise.reject(new DataInternalError('Redis is not ready'));
       return call(client.ping());

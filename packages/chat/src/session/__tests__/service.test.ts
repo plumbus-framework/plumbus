@@ -1,6 +1,12 @@
 import { createTestContext, describe, expect, it, vi } from '@plumbus/core/testing';
 import { chatSessionEntity } from '../entity.js';
-import { aggregateForBudget, appendTurn, createSession, getOrCreateSession } from '../service.js';
+import {
+  aggregateForBudget,
+  appendTurn,
+  appendTurnPair,
+  createSession,
+  getOrCreateSession,
+} from '../service.js';
 import { seedBudgetSession } from './session-fixtures.js';
 import { chatTurnEntity } from '../turn-entity.js';
 
@@ -160,6 +166,515 @@ describe('session service', () => {
     expect(agg.turns).toBe(1);
     expect(agg.tokens).toBe(30);
     expect(agg.costUsd).toBe(0.5);
+  });
+
+  it('appendTurnPair uses one count, two sequential individual ChatTurn.create calls (preserving per-row audit records), tenantId stamping, and one trailing session update', async () => {
+    const ctx = createTestContext({
+      auth: {
+        userId: 'u1',
+        tenantId: 'tenant-1',
+        roles: ['user'],
+        scopes: [],
+        provider: 'test',
+      },
+    });
+    const session = await createSession(ctx, {
+      chatName: 'help',
+      userId: 'u1',
+      audience: 'user',
+      locale: 'en',
+      tenantId: 'tenant-1',
+    });
+    const dataMap = ctx.data as Record<string, Record<string, (...args: unknown[]) => unknown>>;
+    const turnRepo = dataMap.ChatTurn;
+    const sessionRepo = dataMap.ChatSession;
+    if (!turnRepo || !sessionRepo) throw new Error('expected chat repos');
+
+    const callOrder: string[] = [];
+    const auditRecords: Array<{ action: string; payload: Record<string, unknown> }> = [];
+    const origCount = turnRepo.count.bind(turnRepo);
+    const origCreate = turnRepo.create.bind(turnRepo);
+    const origUpdate = sessionRepo.update.bind(sessionRepo);
+
+    const countSpy = vi.spyOn(turnRepo, 'count').mockImplementation(async (...args) => {
+      callOrder.push('count');
+      return origCount(...args);
+    });
+    const createManySpy = vi.spyOn(turnRepo, 'createMany');
+    const createSpy = vi.spyOn(turnRepo, 'create').mockImplementation(async (row) => {
+      const record = row as Record<string, unknown>;
+      callOrder.push(`create:${String(record.role)}`);
+      auditRecords.push({ action: 'ChatTurn.create', payload: record });
+      return origCreate(row);
+    });
+    const updateSpy = vi.spyOn(sessionRepo, 'update').mockImplementation(async (...args) => {
+      callOrder.push('session.update');
+      return origUpdate(...args);
+    });
+
+    const tUserAt = new Date('2026-01-01T00:00:00.000Z');
+    const tAssistantAt = new Date('2026-01-01T00:00:01.000Z');
+    const [uRow, aRow] = await appendTurnPair(
+      ctx,
+      {
+        sessionId: session.id,
+        ordinal: 0,
+        role: 'user',
+        content: 'hello',
+        inScope: true,
+        sources: [],
+        tokensIn: 0,
+        tokensOut: 0,
+        costUsd: 0,
+        model: '',
+        latencyMs: 0,
+        recordedAt: tUserAt,
+        userId: 'u1',
+      },
+      {
+        sessionId: session.id,
+        ordinal: 0,
+        role: 'assistant',
+        content: 'hi there',
+        inScope: false,
+        refusalReason: 'off_topic',
+        sources: [],
+        tokensIn: 5,
+        tokensOut: 3,
+        costUsd: 0.01,
+        model: 'gpt',
+        latencyMs: 12,
+        recordedAt: tAssistantAt,
+        userId: 'u1',
+      },
+      { persistContent: true },
+    );
+
+    expect(uRow.ordinal).toBe(0);
+    expect(aRow.ordinal).toBe(1);
+    expect(uRow.content).toBe('hello');
+    expect(aRow.content).toBe('hi there');
+    expect(uRow.tenantId).toBe('tenant-1');
+    expect(aRow.tenantId).toBe('tenant-1');
+    expect(countSpy).toHaveBeenCalledTimes(1);
+    expect(createManySpy).not.toHaveBeenCalled();
+    expect(createSpy).toHaveBeenCalledTimes(2);
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+    expect(updateSpy).toHaveBeenCalledWith(session.id, { lastTurnAt: tAssistantAt });
+    expect(callOrder).toEqual(['count', 'create:user', 'create:assistant', 'session.update']);
+    expect(auditRecords).toHaveLength(2);
+    expect(auditRecords[0]).toMatchObject({
+      action: 'ChatTurn.create',
+      payload: { role: 'user', ordinal: 0, tenantId: 'tenant-1' },
+    });
+    expect(auditRecords[1]).toMatchObject({
+      action: 'ChatTurn.create',
+      payload: {
+        role: 'assistant',
+        ordinal: 1,
+        tenantId: 'tenant-1',
+        model: 'gpt',
+        tokensIn: 5,
+        tokensOut: 3,
+        costUsd: 0.01,
+        refusalReason: 'off_topic',
+      },
+    });
+  });
+
+  it('appendTurnPair honors persistContent: false across both turns', async () => {
+    const ctx = createTestContext();
+    const session = await createSession(ctx, {
+      chatName: 'help',
+      userId: 'u1',
+      audience: 'user',
+      locale: 'en',
+    });
+    const sessionRepo = (
+      ctx.data as Record<string, Record<string, (...args: unknown[]) => unknown>>
+    ).ChatSession;
+    if (!sessionRepo) throw new Error('expected ChatSession repo');
+    const updateSpy = vi.spyOn(sessionRepo, 'update');
+
+    const [uRow, aRow] = await appendTurnPair(
+      ctx,
+      {
+        sessionId: session.id,
+        ordinal: 0,
+        role: 'user',
+        content: 'secret prompt',
+        inScope: true,
+        sources: [],
+        tokensIn: 0,
+        tokensOut: 0,
+        costUsd: 0,
+        model: '',
+        latencyMs: 0,
+        recordedAt: new Date('2026-01-01T00:00:00.000Z'),
+        userId: 'u1',
+      },
+      {
+        sessionId: session.id,
+        ordinal: 0,
+        role: 'assistant',
+        content: 'secret reply',
+        inScope: true,
+        sources: [],
+        tokensIn: 2,
+        tokensOut: 4,
+        costUsd: 0.002,
+        model: 'gpt',
+        latencyMs: 5,
+        recordedAt: new Date('2026-01-01T00:00:02.000Z'),
+        userId: 'u1',
+      },
+      { persistContent: false },
+    );
+
+    expect(uRow.ordinal).toBe(0);
+    expect(aRow.ordinal).toBe(1);
+    expect(uRow.content).toBe('');
+    expect(aRow.content).toBe('');
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('appendTurnPair does not insert an orphan assistant row or advance lastTurnAt when user insert fails, and does not advance lastTurnAt when assistant insert fails', async () => {
+    const ctx = createTestContext();
+    const session = await createSession(ctx, {
+      chatName: 'help',
+      userId: 'u1',
+      audience: 'user',
+      locale: 'en',
+    });
+    const dataMap = ctx.data as Record<string, Record<string, (...args: unknown[]) => unknown>>;
+    const turnRepo = dataMap.ChatTurn;
+    const sessionRepo = dataMap.ChatSession;
+    if (!turnRepo || !sessionRepo) throw new Error('expected chat repos');
+
+    const baseUser = {
+      sessionId: session.id,
+      ordinal: 0,
+      role: 'user' as const,
+      content: 'hello',
+      inScope: true,
+      sources: [],
+      tokensIn: 0,
+      tokensOut: 0,
+      costUsd: 0,
+      model: '',
+      latencyMs: 0,
+      recordedAt: new Date('2026-01-01T00:00:00.000Z'),
+      userId: 'u1',
+    };
+    const baseAssistant = {
+      sessionId: session.id,
+      ordinal: 0,
+      role: 'assistant' as const,
+      content: 'reply',
+      inScope: true,
+      sources: [],
+      tokensIn: 3,
+      tokensOut: 4,
+      costUsd: 0.001,
+      model: 'gpt',
+      latencyMs: 5,
+      recordedAt: new Date('2026-01-01T00:00:01.000Z'),
+      userId: 'u1',
+    };
+
+    // Case 1: user turn insert fails -> assistant turn must NOT be inserted, session lastTurnAt must NOT update.
+    const updateSpy = vi.spyOn(sessionRepo, 'update');
+    const origCreate = turnRepo.create.bind(turnRepo);
+    const createFailUserSpy = vi
+      .spyOn(turnRepo, 'create')
+      .mockRejectedValueOnce(new Error('user write failed'));
+
+    await expect(
+      appendTurnPair(ctx, baseUser, baseAssistant, { persistContent: true }),
+    ).rejects.toThrow('user write failed');
+    expect(createFailUserSpy).toHaveBeenCalledTimes(1);
+    expect(updateSpy).not.toHaveBeenCalled();
+    expect(await turnRepo.findMany({ sessionId: session.id })).toEqual([]);
+
+    // Case 2: user turn succeeds, assistant turn fails -> session lastTurnAt must NOT update.
+    createFailUserSpy.mockReset();
+    createFailUserSpy
+      .mockImplementationOnce((row) => origCreate(row))
+      .mockRejectedValueOnce(new Error('assistant write failed'));
+
+    await expect(
+      appendTurnPair(ctx, baseUser, baseAssistant, { persistContent: true }),
+    ).rejects.toThrow('assistant write failed');
+    expect(createFailUserSpy).toHaveBeenCalledTimes(2);
+    expect(updateSpy).not.toHaveBeenCalled();
+  });
+
+  it('appendTurnPair retries ordinal conflicts across interleaved concurrent turns so all 4 rows persist with distinct ordinals 0..3', async () => {
+    const ctx = createTestContext();
+    const session = await createSession(ctx, {
+      chatName: 'help',
+      userId: 'u1',
+      audience: 'user',
+      locale: 'en',
+    });
+    const dataMap = ctx.data as Record<string, Record<string, (...args: unknown[]) => unknown>>;
+    const turnRepo = dataMap.ChatTurn;
+    const sessionRepo = dataMap.ChatSession;
+    if (!turnRepo || !sessionRepo) throw new Error('expected chat repos');
+
+    const origCreate = turnRepo.create.bind(turnRepo);
+    const seenOrdinals = new Set<string>();
+
+    let resolveUserAInserted!: () => void;
+    const userAInserted = new Promise<void>((resolve) => {
+      resolveUserAInserted = resolve;
+    });
+    let resolveUserBInserted!: () => void;
+    const userBInserted = new Promise<void>((resolve) => {
+      resolveUserBInserted = resolve;
+    });
+
+    // Enforce a unique (sessionId, ordinal) index and deterministically interleave
+    // Turn B's user insert between Turn A's user and assistant inserts.
+    vi.spyOn(turnRepo, 'create').mockImplementation(async (row) => {
+      const record = row as { sessionId: string; ordinal: number; content: string; role: string };
+      const key = `${record.sessionId}:${record.ordinal}`;
+      if (seenOrdinals.has(key)) {
+        const pgErr = new Error(
+          `duplicate key value violates unique constraint "chat_turn_session_ordinal_idx" (${key})`,
+        ) as Error & { code: string };
+        pgErr.code = '23505';
+        throw pgErr;
+      }
+      seenOrdinals.add(key);
+      const created = await origCreate(row);
+
+      if (record.content === 'user-A') {
+        resolveUserAInserted();
+        // Hold Turn A before its assistant insert until Turn B has inserted its user row at ordinal 1.
+        await userBInserted;
+      } else if (record.content === 'user-B') {
+        resolveUserBInserted();
+      }
+      return created;
+    });
+
+    const makeTurn = (role: 'user' | 'assistant', content: string, offsetMs: number) => ({
+      sessionId: session.id,
+      ordinal: 0,
+      role,
+      content,
+      inScope: true,
+      sources: [],
+      tokensIn: role === 'assistant' ? 5 : 0,
+      tokensOut: role === 'assistant' ? 5 : 0,
+      costUsd: role === 'assistant' ? 0.01 : 0,
+      model: role === 'assistant' ? 'gpt' : '',
+      latencyMs: role === 'assistant' ? 10 : 0,
+      recordedAt: new Date(Date.parse('2026-01-01T00:00:00.000Z') + offsetMs),
+      userId: 'u1',
+    });
+
+    const turnAPromise = appendTurnPair(
+      ctx,
+      makeTurn('user', 'user-A', 0),
+      makeTurn('assistant', 'assistant-A', 1000),
+      { persistContent: true },
+    );
+    // Start Turn B right after Turn A's user row is inserted so Turn B's user row takes ordinal 1.
+    await userAInserted;
+    const turnBPromise = appendTurnPair(
+      ctx,
+      makeTurn('user', 'user-B', 500),
+      makeTurn('assistant', 'assistant-B', 1500),
+      { persistContent: true },
+    );
+
+    const [[uA, aA], [uB, aB]] = await Promise.all([turnAPromise, turnBPromise]);
+    expect(uA.ordinal).toBe(0);
+    expect(uB.ordinal).toBe(1);
+    expect([aA.ordinal, aB.ordinal].sort((x, y) => x - y)).toEqual([2, 3]);
+
+    const persisted = (await turnRepo.findMany({ sessionId: session.id })) as Array<{
+      ordinal: number;
+      content: string;
+    }>;
+    expect(persisted).toHaveLength(4);
+    expect(persisted.map((r) => r.ordinal).sort((x, y) => x - y)).toEqual([0, 1, 2, 3]);
+    expect(new Set(persisted.map((r) => r.content))).toEqual(
+      new Set(['user-A', 'user-B', 'assistant-A', 'assistant-B']),
+    );
+  });
+
+  it('appendTurnPair bounds ordinal conflict retries and does not update session on exhausted conflicts', async () => {
+    const ctx = createTestContext();
+    const session = await createSession(ctx, {
+      chatName: 'help',
+      userId: 'u1',
+      audience: 'user',
+      locale: 'en',
+    });
+    const dataMap = ctx.data as Record<string, Record<string, (...args: unknown[]) => unknown>>;
+    const turnRepo = dataMap.ChatTurn;
+    const sessionRepo = dataMap.ChatSession;
+    if (!turnRepo || !sessionRepo) throw new Error('expected chat repos');
+
+    const origCreate = turnRepo.create.bind(turnRepo);
+    const updateSpy = vi.spyOn(sessionRepo, 'update');
+    const createSpy = vi.spyOn(turnRepo, 'create').mockImplementation(async (row) => {
+      const record = row as { role: string };
+      if (record.role === 'user') return origCreate(row);
+      const conflictErr = new Error('conflict', { cause: { code: '23505' } });
+      throw conflictErr;
+    });
+
+    const base = {
+      sessionId: session.id,
+      ordinal: 0,
+      inScope: true,
+      sources: [],
+      tokensIn: 0,
+      tokensOut: 0,
+      costUsd: 0,
+      model: '',
+      latencyMs: 0,
+      recordedAt: new Date('2026-01-01T00:00:00.000Z'),
+      userId: 'u1',
+    };
+
+    await expect(
+      appendTurnPair(
+        ctx,
+        { ...base, role: 'user', content: 'hi' },
+        { ...base, role: 'assistant', content: 'reply' },
+        { persistContent: true },
+      ),
+    ).rejects.toThrow('conflict');
+    // 1 user create + 1 initial assistant attempt + 3 retries = 5 total creates.
+    expect(createSpy).toHaveBeenCalledTimes(5);
+    expect(updateSpy).not.toHaveBeenCalled();
+  });
+
+  it('appendTurnPair does NOT retry non-23505 errors even when error messages contain user text with "duplicate" or "conflict"', async () => {
+    const ctx = createTestContext();
+    const session = await createSession(ctx, {
+      chatName: 'help',
+      userId: 'u1',
+      audience: 'user',
+      locale: 'en',
+    });
+    const dataMap = ctx.data as Record<string, Record<string, (...args: unknown[]) => unknown>>;
+    const turnRepo = dataMap.ChatTurn;
+    const sessionRepo = dataMap.ChatSession;
+    if (!turnRepo || !sessionRepo) throw new Error('expected chat repos');
+
+    const base = {
+      sessionId: session.id,
+      ordinal: 0,
+      inScope: true,
+      sources: [],
+      tokensIn: 0,
+      tokensOut: 0,
+      costUsd: 0,
+      model: '',
+      latencyMs: 0,
+      recordedAt: new Date('2026-01-01T00:00:00.000Z'),
+      userId: 'u1',
+    };
+
+    // Case 1: DrizzleQueryError-style error whose message embeds bound user content
+    // containing "duplicate", with network cause ECONNRESET.
+    const origCreate = turnRepo.create.bind(turnRepo);
+    const updateSpy = vi.spyOn(sessionRepo, 'update');
+    const drizzleErr = new Error(
+      'Failed query: insert into "chat_turn" ("content") values ($1)\nparams: ["I see a duplicate charge"]',
+      { cause: Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }) },
+    );
+    const createSpy = vi.spyOn(turnRepo, 'create').mockRejectedValueOnce(drizzleErr);
+
+    await expect(
+      appendTurnPair(
+        ctx,
+        { ...base, role: 'user', content: 'I see a duplicate charge' },
+        { ...base, role: 'assistant', content: 'Let me check that.' },
+        { persistContent: true },
+      ),
+    ).rejects.toBe(drizzleErr);
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    expect(updateSpy).not.toHaveBeenCalled();
+
+    // Case 2: PostgreSQL statement timeout (57014) whose message embeds "resolve conflict".
+    createSpy.mockReset();
+    const timeoutErr = Object.assign(
+      new Error(
+        'Failed query: insert into "chat_turn" ("content") values ($1)\nparams: ["resolve conflict"]',
+      ),
+      { code: '57014' },
+    );
+    createSpy.mockRejectedValueOnce(timeoutErr);
+
+    await expect(
+      appendTurnPair(
+        ctx,
+        { ...base, role: 'user', content: 'resolve conflict' },
+        { ...base, role: 'assistant', content: 'Working on it.' },
+        { persistContent: true },
+      ),
+    ).rejects.toBe(timeoutErr);
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    expect(updateSpy).not.toHaveBeenCalled();
+
+    // Case 3: Structured 23505 on an unrelated constraint (e.g. primary key) must NOT retry
+    // — testing both pg (`constraint`) and postgres.js (`constraint_name`), plus an unrelated
+    // constraint whose name happens to contain "ordinal".
+    for (const errProps of [
+      { code: '23505', constraint: 'chat_turn_pkey' },
+      { code: '23505', constraint_name: 'chat_turn_pkey' },
+      { code: '23505', constraint_name: 'some_other_ordinal_idx' },
+    ]) {
+      createSpy.mockReset();
+      const unrelatedErr = new Error('Failed query: insert into "chat_turn"', {
+        cause: Object.assign(new Error('duplicate key value violates unique constraint'), errProps),
+      });
+      createSpy.mockRejectedValueOnce(unrelatedErr);
+
+      await expect(
+        appendTurnPair(
+          ctx,
+          { ...base, role: 'user', content: 'hello' },
+          { ...base, role: 'assistant', content: 'hi' },
+          { persistContent: true },
+        ),
+      ).rejects.toBe(unrelatedErr);
+      expect(createSpy).toHaveBeenCalledTimes(1);
+      expect(updateSpy).not.toHaveBeenCalled();
+    }
+
+    // Case 4: Structured 23505 on the exact generated ChatTurn ordinal index DOES retry
+    // (both `constraint` and postgres.js `constraint_name`).
+    for (const errProps of [
+      { code: '23505', constraint: 'chat_turn_session_id_ordinal_idx' },
+      { code: '23505', constraint_name: 'chat_turn_session_id_ordinal_idx' },
+    ]) {
+      createSpy.mockReset();
+      updateSpy.mockClear();
+      const ordinalConstraintErr = new Error('Failed query: insert into "chat_turn"', {
+        cause: Object.assign(new Error('duplicate key'), errProps),
+      });
+      createSpy
+        .mockRejectedValueOnce(ordinalConstraintErr)
+        .mockImplementation((row) => origCreate(row));
+
+      const [uRow, aRow] = await appendTurnPair(
+        ctx,
+        { ...base, role: 'user', content: 'hello' },
+        { ...base, role: 'assistant', content: 'hi' },
+        { persistContent: true },
+      );
+      expect(createSpy).toHaveBeenCalledTimes(3);
+      expect(aRow.ordinal).toBe(uRow.ordinal + 1);
+      expect(updateSpy).toHaveBeenCalledTimes(1);
+    }
   });
 
   it('aggregateForBudget uses turns.aggregate() and skips sessions.findMany for active tenant', async () => {

@@ -42,7 +42,7 @@ describe('createInboundAudioStream', () => {
     });
   });
 
-  it('keeps the worker frame size and copies only the frame view before the SDK reuses it', async () => {
+  it('keeps the worker frame size and forwards exactly the SDK frame view', async () => {
     const { forwardRemoteAudio } = await import(
       '../noise-cancellation/create-inbound-audio-stream.js'
     );
@@ -69,7 +69,10 @@ describe('createInboundAudioStream', () => {
       {},
       expect.objectContaining({ frameSizeMs: 10 }),
     );
-    data.fill(0);
+    const view = onAudio.mock.calls[0]?.[0];
+    expect(view.buffer).toBe(data.buffer);
+    expect(view.byteOffset).toBe(data.byteOffset);
+    expect(view.byteLength).toBe(data.byteLength);
     expect(onAudio).toHaveBeenCalledWith(new Uint8Array(Int16Array.of(22, 33).buffer));
   });
 });

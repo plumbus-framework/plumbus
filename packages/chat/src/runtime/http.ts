@@ -616,7 +616,9 @@ async function handleConfirm(
       .send({ code: 'chat.binding_changed', actionId, expiresAt: pendingRow.expiresAt });
     return;
   }
-  const binding = await resolveToolBinding(ctx, kind, pendingRow.capabilityName);
+  const binding = await resolveToolBinding(ctx, kind, pendingRow.capabilityName, {
+    bypassCache: true,
+  });
   // Client-echoed hash must match the current binding (drift-from-client check).
   if (!binding.ok || inputSchemaHash !== binding.inputSchemaHash) {
     reply

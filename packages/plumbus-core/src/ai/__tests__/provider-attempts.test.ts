@@ -99,6 +99,27 @@ describe('AI provider dispatch and validation accounting', () => {
     await expect(ai.generate(request)).resolves.toEqual({ ok: true });
   });
 
+  it.each([
+    '',
+    '   ',
+  ])('prices a blank response model %j using the adapter default', async (model) => {
+    const { ai, costTracker, complete } = setup({ defaultModel: 'gpt-4o' });
+    complete.mockResolvedValueOnce({ ...response, model });
+    const result = await ai.generateWithUsage(request);
+    expect(result).toMatchObject({ model: 'gpt-4o', costAvailable: true });
+    expect(result.cost).toBeGreaterThan(0);
+    expect(costTracker.checkBudget({}).allowed).toBe(true);
+    complete.mockRejectedValueOnce(
+      new AIRefusalError({ provider: 'custom', model, refusalText: 'no', usage }),
+    );
+    await expect(ai.generate(request)).rejects.toBeInstanceOf(AIRefusalError);
+    expect(costTracker.getRecords()[1]).toMatchObject({
+      model: 'gpt-4o',
+      status: 'refused',
+      cost: result.cost,
+    });
+  });
+
   it('skips a refused reservation but records an opaque error after dispatch', async () => {
     const spend = limiter();
     vi.mocked(spend.dispatch).mockResolvedValueOnce(false);

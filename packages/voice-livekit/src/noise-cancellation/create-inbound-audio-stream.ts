@@ -34,7 +34,7 @@ export async function forwardRemoteAudio(
   const stream = createInboundAudioStream(track, format, noiseCancellation);
   await consumeAudioStream(
     stream,
-    ({ data }) => onAudio(new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice()),
+    ({ data }) => onAudio(new Uint8Array(data.buffer, data.byteOffset, data.byteLength)),
     signal,
   );
 }

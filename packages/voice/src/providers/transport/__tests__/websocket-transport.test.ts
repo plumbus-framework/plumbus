@@ -95,6 +95,58 @@ it('delivers each accepted frame once and serializes callbacks', async () => {
   await vi.waitFor(() => expect(seen).toEqual([1, 0, 2, 0]));
 });
 
+it('delivers zero-copy Uint8Array views preserving exact slice bounds for pooled Buffer slices', async () => {
+  let onMessage: ((raw: Buffer, binary: boolean) => void) | undefined;
+  let received: Uint8Array | undefined;
+  const transport = new WebSocketTransportProvider({ provider: 'websocket' });
+  transport.attachSocket({
+    socket: {
+      on(event, listener) {
+        if (event === 'message') onMessage = listener;
+      },
+      close() {},
+      send() {},
+    },
+    onAudio: (audio) => {
+      received = audio;
+    },
+  });
+
+  const backing = Buffer.from([0xff, 0xff, 0xff, 10, 20, 30, 40, 50, 60, 0xee]);
+  const slice = backing.subarray(3, 9);
+  onMessage?.(slice, true);
+
+  await vi.waitFor(() => expect(received).toBeDefined());
+  expect(received).toEqual(Uint8Array.from([10, 20, 30, 40, 50, 60]));
+  expect(received?.buffer).toBe(slice.buffer);
+  expect(received?.byteOffset).toBe(slice.byteOffset);
+  expect(received?.byteLength).toBe(slice.byteLength);
+});
+
+it('delivers outbound TTS frames up to 8 MiB bufferedAmount and drops past the bound', () => {
+  const send = vi.fn();
+  let bufferedAmount = 2 * 1024 * 1024;
+  const transport = new WebSocketTransportProvider({ provider: 'websocket' });
+  transport.attachSocket({
+    socket: {
+      readyState: 1,
+      get bufferedAmount() {
+        return bufferedAmount;
+      },
+      on() {},
+      close() {},
+      send,
+    },
+  });
+
+  transport.publishAudio(Uint8Array.from([1, 2, 3]));
+  expect(send).toHaveBeenCalledTimes(1);
+
+  bufferedAmount = 8 * 1024 * 1024 + 1;
+  transport.publishAudio(Uint8Array.from([4, 5, 6]));
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
 describe('outbound buffering bounds', () => {
   function attached(initialBuffered = 0) {
     const send = vi.fn();

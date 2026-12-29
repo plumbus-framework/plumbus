@@ -40,6 +40,29 @@ export function createInMemoryChatSessionStore(seed?: {
   const turnsFor = (sessionId: string): ChatTurnRow[] =>
     turns.filter((t) => t.sessionId === sessionId).sort((a, b) => a.ordinal - b.ordinal);
 
+  const defaultAppendTurn: ChatSessionStore['appendTurn'] = async (
+    ctx: ExecutionContext,
+    turn: Omit<ChatTurnRow, 'id'>,
+    opts: { persistContent: boolean },
+  ): Promise<ChatTurnRow> => {
+    const session = sessions.get(turn.sessionId);
+    const tenantId =
+      turn.tenantId ??
+      session?.tenantId ??
+      (ctx.auth as { tenantId?: string } | undefined)?.tenantId;
+    // The store owns the ordinal; the caller's value is a placeholder.
+    const row: ChatTurnRow = {
+      ...turn,
+      ...(tenantId ? { tenantId } : {}),
+      id: crypto.randomUUID(),
+      ordinal: turnsFor(turn.sessionId).length,
+      content: opts.persistContent ? turn.content : '',
+    };
+    turns.push(row);
+    if (session) session.lastTurnAt = turn.recordedAt;
+    return row;
+  };
+
   return {
     __sessions: sessions,
     __turns: turns,
@@ -75,27 +98,42 @@ export function createInMemoryChatSessionStore(seed?: {
       return sessions.get(sessionId) ?? null;
     },
 
-    async appendTurn(
+    appendTurn: defaultAppendTurn,
+
+    async appendTurnPair(
       ctx: ExecutionContext,
-      turn: Omit<ChatTurnRow, 'id'>,
+      userTurn: Omit<ChatTurnRow, 'id'>,
+      assistantTurn: Omit<ChatTurnRow, 'id'>,
       opts: { persistContent: boolean },
-    ): Promise<ChatTurnRow> {
-      const session = sessions.get(turn.sessionId);
-      const tenantId =
-        turn.tenantId ??
-        session?.tenantId ??
-        (ctx.auth as { tenantId?: string } | undefined)?.tenantId;
-      // The store owns the ordinal; the caller's value is a placeholder.
-      const row: ChatTurnRow = {
-        ...turn,
-        ...(tenantId ? { tenantId } : {}),
+    ): Promise<[ChatTurnRow, ChatTurnRow]> {
+      if (this && this.appendTurn !== defaultAppendTurn) {
+        const first = await this.appendTurn(ctx, userTurn, opts);
+        const second = await this.appendTurn(ctx, assistantTurn, opts);
+        return [first, second];
+      }
+      const session = sessions.get(userTurn.sessionId);
+      const fallbackTenantId =
+        session?.tenantId ?? (ctx.auth as { tenantId?: string } | undefined)?.tenantId;
+      const userTenantId = userTurn.tenantId ?? fallbackTenantId;
+      const assistantTenantId = assistantTurn.tenantId ?? fallbackTenantId;
+      const baseOrdinal = turnsFor(userTurn.sessionId).length;
+      const uRow: ChatTurnRow = {
+        ...userTurn,
+        ...(userTenantId ? { tenantId: userTenantId } : {}),
         id: crypto.randomUUID(),
-        ordinal: turnsFor(turn.sessionId).length,
-        content: opts.persistContent ? turn.content : '',
+        ordinal: baseOrdinal,
+        content: opts.persistContent ? userTurn.content : '',
       };
-      turns.push(row);
-      if (session) session.lastTurnAt = turn.recordedAt;
-      return row;
+      const aRow: ChatTurnRow = {
+        ...assistantTurn,
+        ...(assistantTenantId ? { tenantId: assistantTenantId } : {}),
+        id: crypto.randomUUID(),
+        ordinal: baseOrdinal + 1,
+        content: opts.persistContent ? assistantTurn.content : '',
+      };
+      turns.push(uRow, aRow);
+      if (session) session.lastTurnAt = assistantTurn.recordedAt;
+      return [uRow, aRow];
     },
 
     async countTurns(_ctx: ExecutionContext, sessionId: string): Promise<number> {

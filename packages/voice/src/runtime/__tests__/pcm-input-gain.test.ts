@@ -33,4 +33,29 @@ describe('pcm input gain', () => {
     });
     expect(gained.stats.peakDb).toBeLessThanOrEqual(-0.4);
   });
+
+  it('produces bit-for-bit identical levels and gained output for unaligned odd-offset slices', () => {
+    const samples = Array.from({ length: 320 }, (_, i) => Math.sin(i * 0.21) * 0.04);
+    const aligned = encodePcm16(samples);
+    const backing = new Uint8Array(aligned.byteLength + 5);
+    backing.fill(0x55);
+    backing.set(aligned, 1);
+    const unaligned = backing.subarray(1, 1 + aligned.byteLength);
+    expect(unaligned.byteOffset % 2).toBe(1);
+
+    const alignedLevels = analyzePcm16Levels(aligned);
+    const unalignedLevels = analyzePcm16Levels(unaligned);
+    expect(unalignedLevels).toEqual(alignedLevels);
+
+    const opts = {
+      enableInputNormalization: true,
+      targetRmsDb: -24,
+      maxGainDb: 18,
+    };
+    const alignedGained = applyPcm16InputGain(aligned, opts, alignedLevels);
+    const unalignedGained = applyPcm16InputGain(unaligned, opts, unalignedLevels);
+    expect(unalignedGained.data).toEqual(alignedGained.data);
+    expect(unalignedGained.stats).toEqual(alignedGained.stats);
+    expect(unalignedGained.appliedGainDb).toBe(alignedGained.appliedGainDb);
+  });
 });

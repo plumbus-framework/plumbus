@@ -11,6 +11,71 @@ import type { VoiceEvent } from '../../types/event.js';
 import { runVoiceTurn } from '../run-turn.js';
 import { VoiceSessionController } from '../voice-session-controller.js';
 
+describe('interrupted voice billing', () => {
+  it.each([
+    'abort',
+    'empty',
+    'error',
+  ])('records consumed usage exactly once on %s before the next turn', async (outcome) => {
+    const recordProviderCost = vi.fn(async (_entry: unknown) => {});
+    const ctx = createTestContext({ ai: { ...mockAI(), recordProviderCost } });
+    let seconds = 0;
+    let characters = 0;
+    const sttProvider = createMockSTTProvider({
+      usage: () => [{ provider: 'soniox', kind: 'transcribe', quantity: seconds, unit: 'seconds' }],
+    });
+    const ttsProvider = createMockTTSProvider({
+      async *synthesizeStream(text) {
+        characters += text.length;
+        if (outcome === 'error' && seconds === 5) throw new Error('offline synthesis failure');
+        yield new Uint8Array([1, 2]);
+      },
+      usage: () => [
+        { provider: 'openai', kind: 'synthesize', quantity: characters, unit: 'characters' },
+      ],
+    });
+    const voiceDefinition = defineVoice({
+      name: 'metered',
+      access: {},
+      transport: { provider: 'websocket' },
+      stt: { provider: 'soniox' },
+      tts: { provider: 'openai', responseMode: 'reply' },
+      brain: {
+        async run() {
+          return { text: seconds === 5 && outcome === 'empty' ? '' : 'Hello world.' };
+        },
+      },
+    });
+    async function turn() {
+      seconds += 5;
+      const abort = new AbortController();
+      const events = [];
+      for await (const event of runVoiceTurn(ctx, {
+        sessionId: 'session',
+        voiceDefinition,
+        transcript: 'Hello',
+        input: { projectId: 'test' },
+        sttProvider,
+        ttsProvider,
+        transportProvider: createMockTransportProvider(),
+        abortSignal: abort.signal,
+        onAudioChunk() {
+          if (seconds === 5 && outcome === 'abort') abort.abort();
+        },
+      }))
+        events.push(event.type);
+      return events;
+    }
+    expect(await turn()).not.toContain('turn.completed');
+    const stt = expect.objectContaining({ mediaUsage: { audioInputSeconds: 5 } });
+    const tts = expect.objectContaining({ mediaUsage: { characters: 12 } });
+    const first = outcome === 'empty' ? [stt] : [stt, tts];
+    expect(recordProviderCost.mock.calls.map(([entry]) => entry)).toEqual(first);
+    expect(await turn()).toContain('turn.completed');
+    expect(recordProviderCost.mock.calls.map(([entry]) => entry)).toEqual([...first, stt, tts]);
+  });
+});
+
 describe('voice turn outcomes', () => {
   it.each([
     'empty',

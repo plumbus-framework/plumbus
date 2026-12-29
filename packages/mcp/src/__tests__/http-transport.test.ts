@@ -1185,13 +1185,18 @@ describe('task session binding (default: in process memory, no migration)', () =
     const taskId = await rawStartTask(url, 'Bearer a1', sessionA);
     openGates();
     await waitFor(async () => (await taskRepo().findById(taskId))?.status === 'completed');
+    // Pin only the binding clock. Network requests and SDK timers still run normally.
+    const evictedAt = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(evictedAt);
     const b = await connect(url, 'Bearer a2');
     try {
+      clock.mockReturnValue(evictedAt + 49);
       await expectTaskHidden(b.client, taskId);
-      await new Promise((r) => setTimeout(r, 80));
+      clock.mockReturnValue(evictedAt + 50);
       await expectTaskReadable(b.client, taskId);
       expect(getMcpTaskRegistryStats().boundTasks).toBe(0);
     } finally {
+      clock.mockRestore();
       await b.client.close();
     }
   });

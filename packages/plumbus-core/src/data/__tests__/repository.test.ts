@@ -846,4 +846,169 @@ describe('createRepository', () => {
       expect(chainable.orderBy).not.toHaveBeenCalled();
     });
   });
+
+  describe('findMany & findManyFields hot-path semantics', () => {
+    it('returns plain rows directly without losing falsy-filtering semantics', async () => {
+      const entity = makeEntity();
+      const table = generateDrizzleSchema(entity);
+      const rawRows = [{ id: '1', title: 'A' }, undefined, { id: '2', title: 'B' }];
+      const chainable = {
+        from: vi.fn().mockReturnThis(),
+        where: vi.fn().mockResolvedValue(rawRows),
+      };
+      const db = { select: vi.fn().mockReturnValue(chainable) };
+      const repo = createRepository({ entity, table, db: db as any, auth: makeAuth() });
+
+      const rows = await repo.findMany();
+      expect(rows).toEqual([
+        { id: '1', title: 'A' },
+        { id: '2', title: 'B' },
+      ]);
+      // findMany passes no projection object to db.select()
+      expect(db.select).toHaveBeenCalledWith();
+    });
+
+    it('projects selected columns repeatedly using cached table columns and rejects unknown fields', async () => {
+      const entity = makeEntity();
+      const table = generateDrizzleSchema(entity);
+      const chainable = {
+        from: vi.fn().mockReturnThis(),
+        where: vi.fn().mockResolvedValue([{ id: '1', title: 'A' }]),
+      };
+      const db = { select: vi.fn().mockReturnValue(chainable) };
+      const repo = createRepository({ entity, table, db: db as any, auth: makeAuth() });
+
+      const first = await repo.findManyFields({}, ['id', 'title']);
+      const second = await repo.findManyFields({}, ['id']);
+      expect(first).toEqual([{ id: '1', title: 'A' }]);
+      expect(second).toEqual([{ id: '1', title: 'A' }]);
+      expect(Object.keys(db.select.mock.calls[0]?.[0] ?? {})).toEqual(['id', 'title']);
+      expect(Object.keys(db.select.mock.calls[1]?.[0] ?? {})).toEqual(['id']);
+
+      await expect(repo.findManyFields({}, ['doesNotExist' as any])).rejects.toThrow(
+        /unknown entity field/,
+      );
+      await expect(repo.findManyFields({}, [] as any)).rejects.toThrow(/nonempty array/);
+    });
+
+    it('decrypts encrypted rows in findMany without mutating original row objects', async () => {
+      const { randomBytes } = await import('node:crypto');
+      const { encryptFieldValue } = await import('../field-encryption.js');
+      const key = randomBytes(32);
+      const entity = makeEntity({
+        fields: {
+          id: field.id(),
+          title: field.string({ required: true }),
+          secret: field.string({ encrypted: true }),
+        },
+      });
+      const table = generateDrizzleSchema(entity);
+      const cipher1 = encryptFieldValue('alpha', key);
+      const cipher2 = encryptFieldValue('beta', key);
+      const rawRows = [
+        { id: '1', title: 'One', secret: cipher1 },
+        { id: '2', title: 'Two', secret: cipher2 },
+        { id: '3', title: 'Plain', secret: 'unencrypted-legacy' },
+      ];
+      const chainable = {
+        from: vi.fn().mockReturnThis(),
+        where: vi.fn().mockResolvedValue(rawRows),
+      };
+      const db = { select: vi.fn().mockReturnValue(chainable) };
+      const repo = createRepository({
+        entity,
+        table,
+        db: db as any,
+        auth: makeAuth(),
+        encryptionKey: key,
+      });
+
+      const rows = await repo.findMany();
+      expect(rows).toEqual([
+        { id: '1', title: 'One', secret: 'alpha' },
+        { id: '2', title: 'Two', secret: 'beta' },
+        { id: '3', title: 'Plain', secret: 'unencrypted-legacy' },
+      ]);
+      // Original row objects remain unmodified
+      expect(rawRows[0]?.secret).toBe(cipher1);
+      expect(rawRows[1]?.secret).toBe(cipher2);
+    });
+
+    it('isolates returned query arrays and decrypted row copies from reused DB driver results', async () => {
+      const { randomBytes } = await import('node:crypto');
+      const key = randomBytes(32);
+
+      // 1. Plain entity: mutating the returned array must not mutate a reused driver array
+      const plainEntity = makeEntity();
+      const plainTable = generateDrizzleSchema(plainEntity);
+      const reusedPlainArray = [
+        { id: '1', title: 'Alpha' },
+        { id: '2', title: 'Beta' },
+      ];
+      const plainDb = {
+        select: vi.fn().mockReturnValue({
+          from: vi.fn().mockReturnThis(),
+          where: vi.fn().mockResolvedValue(reusedPlainArray),
+        }),
+      };
+      const plainRepo = createRepository({
+        entity: plainEntity,
+        table: plainTable,
+        db: plainDb as any,
+        auth: makeAuth(),
+      });
+
+      const plainFirst = await plainRepo.findMany();
+      expect(plainFirst).not.toBe(reusedPlainArray);
+      plainFirst.push({ id: '99', title: 'Injected' } as any);
+      plainFirst.shift();
+      expect(reusedPlainArray).toEqual([
+        { id: '1', title: 'Alpha' },
+        { id: '2', title: 'Beta' },
+      ]);
+      expect(await plainRepo.findMany()).toEqual([
+        { id: '1', title: 'Alpha' },
+        { id: '2', title: 'Beta' },
+      ]);
+
+      // 2. Entity with encrypted column holding plaintext (both with and without encryptionKey):
+      //    mutating returned row objects and arrays must not mutate the reused DB result.
+      const encEntity = makeEntity({
+        fields: {
+          id: field.id(),
+          title: field.string({ required: true }),
+          secret: field.string({ encrypted: true }),
+        },
+      });
+      const encTable = generateDrizzleSchema(encEntity);
+      const reusedEncRow = { id: '1', title: 'Legacy', secret: 'plaintext-legacy' };
+      const reusedEncArray = [reusedEncRow];
+      const encChainable = {
+        from: vi.fn().mockReturnThis(),
+        where: vi.fn().mockResolvedValue(reusedEncArray),
+        limit: vi.fn().mockResolvedValue(reusedEncArray),
+      };
+      const encDb = { select: vi.fn().mockReturnValue(encChainable) };
+
+      for (const encryptionKey of [key, undefined]) {
+        const encRepo = createRepository({
+          entity: encEntity,
+          table: encTable,
+          db: encDb as any,
+          auth: makeAuth(),
+          encryptionKey,
+        });
+
+        const rows = await encRepo.findMany();
+        expect(rows).not.toBe(reusedEncArray);
+        expect(rows[0]).not.toBe(reusedEncRow);
+        (rows[0] as Record<string, unknown>).title = 'Mutated';
+        (rows[0] as Record<string, unknown>).secret = 'MutatedSecret';
+        rows.pop();
+
+        expect(reusedEncArray).toHaveLength(1);
+        expect(reusedEncRow).toEqual({ id: '1', title: 'Legacy', secret: 'plaintext-legacy' });
+      }
+    });
+  });
 });

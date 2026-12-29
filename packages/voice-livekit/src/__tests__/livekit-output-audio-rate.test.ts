@@ -78,9 +78,9 @@ describe('createRoomTransport output audio rate', () => {
       'agent-voice',
       outputAudioFormat,
     );
-    await transport.publishAudio?.(new Uint8Array(bytes));
+    for (let i = 0; i < 3; i++) await transport.publishAudio?.(new Uint8Array(bytes));
 
     expect(audioSourceCalls).toEqual([{ sampleRate, channels: 1 }]);
-    expect(audioFrameCalls).toEqual([{ sampleRate, channels: 1 }]);
+    expect(audioFrameCalls).toEqual(Array(3).fill({ sampleRate, channels: 1 }));
   });
 });

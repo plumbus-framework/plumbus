@@ -32,8 +32,7 @@ App-owned LLM adjuncts (for example `interview.classify_tone`) should pass the s
 ## Per-turn usage
 
 Use a separate STT and TTS provider instance for each session. The runtime
-reads STT usage after finalization, before the brain runs, and TTS usage after
-synthesis. The shipped cloud adapters report lifetime totals. The runtime
+records server STT usage after finalization, before the brain runs. It records TTS usage when synthesis ends, including on interruption or failure. An empty reply still counts billable transcription. Client-supplied transcripts do not create an STT charge. The shipped cloud adapters report lifetime totals. The runtime
 tracks each provider instance, model, operation and unit separately and
 records only the increase since the preceding reading. An unchanged counter
 adds no row. A lower value starts a new counter. Direct speech advances the
@@ -112,6 +111,8 @@ Pass the config through `registerVoiceRoutes({ sessionBudget: { ... } })`. WebSo
 
 - `maxSessionDurationSeconds`
 - `idleTimeoutSeconds`
+
+`check()` and `record()` validate config and usage payloads through a module-hoisted Zod schema that snapshots each property once (rejecting non-records, negative/non-finite numbers, and thenables without TOCTOU getter re-reads), check limits directly without per-frame state cloning, and return a frozen singleton `{ allowed: true }` on the allow path. `VoiceSessionController` calls `budget.check()` followed by `budget.record()`, so custom or spread-decorated budget wrappers always run their custom enforcement hooks.
 
 That complements the core AI budget layer, which is primarily token/USD oriented.
 

@@ -14,7 +14,11 @@ export function generateBackground(config: BrowserExtensionScaffoldConfig): Gene
     content: `${EDITABLE_HEADER}
 import { defineBackground } from 'wxt/utils/define-background';
 import * as client from '../src/client/api.js';
-import { authHeaders, refreshAuth, clearAuth } from '../src/auth-store.js';
+import {
+  authHeaders,
+  clearAuthIfToken,
+  refreshAuthForToken,
+} from '../src/auth-store.js';
 import { INVOKE_MESSAGE_TYPE, type InvokeResponse } from '../src/invoke.js';
 
 type CapabilityHandler = (
@@ -43,10 +47,17 @@ function isUnauthorized(err: unknown): boolean {
   );
 }
 
+function extractBearerToken(authorization: string | undefined): string | null {
+  if (!authorization || !authorization.startsWith('Bearer ')) return null;
+  const token = authorization.slice('Bearer '.length);
+  return token.length > 0 ? token : null;
+}
+
 async function wrapHandler(fn: CapabilityHandler, input: unknown): Promise<InvokeResponse> {
   try {
     const headers = await authHeaders();
-    if (!headers.Authorization) {
+    const requestToken = extractBearerToken(headers.Authorization);
+    if (!requestToken) {
       return {
         ok: false,
         error: { code: 'UNAUTHENTICATED', message: 'No access token — log in from the popup' },
@@ -65,9 +76,18 @@ async function wrapHandler(fn: CapabilityHandler, input: unknown): Promise<Invok
       if (!isUnauthorized(err)) {
         return { ok: false, error: plumbusError(err) };
       }
-      const refreshed = await refreshAuth();
-      if (refreshed.status !== 'authenticated') {
-        await clearAuth();
+      const refreshed = await refreshAuthForToken(requestToken);
+      if (refreshed.status === 'superseded') {
+        return {
+          ok: false,
+          error: {
+            code: 'AUTH_CHANGED',
+            message: 'Session changed while request was in flight — request cancelled',
+            status: 401,
+          },
+        };
+      }
+      if (refreshed.status !== 'refreshed') {
         return {
           ok: false,
           error: {
@@ -78,9 +98,13 @@ async function wrapHandler(fn: CapabilityHandler, input: unknown): Promise<Invok
         };
       }
       try {
-        return await run(await authHeaders());
+        const retryHeaders = { Authorization: \`Bearer \${refreshed.token}\` };
+        return await run(retryHeaders);
       } catch (retryErr) {
-        if (isUnauthorized(retryErr)) await clearAuth();
+        if (!isUnauthorized(retryErr)) {
+          return { ok: false, error: plumbusError(retryErr) };
+        }
+        await clearAuthIfToken(refreshed.token);
         return { ok: false, error: plumbusError(retryErr) };
       }
     }

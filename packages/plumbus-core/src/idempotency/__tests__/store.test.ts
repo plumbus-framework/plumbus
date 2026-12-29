@@ -768,6 +768,386 @@ describe('createInMemoryIdempotencyStore', () => {
     const replay = await store.claim('k', 'h', principal);
     expect(replay.status === 'replay' && replay.record.result).toEqual({ ok: true });
   });
+
+  it('handles 10k in-flight burst at maxEntries without evicting any in-flight claims', async () => {
+    const maxEntries = 10_000;
+    const extra = 500;
+    const store = createInMemoryIdempotencyStore({ maxEntries });
+
+    for (let i = 0; i < maxEntries + extra; i++) {
+      const claim = await store.claim(`burst-${i}`, 'h', principal);
+      expect(claim.status).toBe('new');
+    }
+
+    // Spot-check first, middle, and last in-flight entries: none were evicted.
+    for (const idx of [0, 1, 5_000, maxEntries - 1, maxEntries, maxEntries + extra - 1]) {
+      const dup = await store.claim(`burst-${idx}`, 'h', principal);
+      expect(dup.status).toBe('in-flight');
+    }
+
+    // Completing one while still above maxEntries resolves waiters, then evicts the completed record.
+    const waiter = await store.claim('burst-0', 'h', principal);
+    if (waiter.status !== 'in-flight') expect.unreachable('expected in-flight');
+    await store.complete('burst-0', { done: true });
+    expect((await waiter.wait).result).toEqual({ done: true });
+    expect((await store.claim('burst-0', 'h', principal)).status).toBe('new');
+  });
+
+  it('evicts completed records strictly in completion order and never evicts in-flight claims', async () => {
+    const store = createInMemoryIdempotencyStore({ maxEntries: 4 });
+
+    const c1 = await store.claim('k1', 'h', principal);
+    const c2 = await store.claim('k2', 'h', principal);
+    const c3 = await store.claim('k3', 'h', principal);
+    await store.claim('k-inflight', 'h', principal);
+    if (c1.status !== 'new' || c2.status !== 'new' || c3.status !== 'new') {
+      expect.unreachable('expected new claims');
+    }
+
+    // Complete out of claim order: k2 first, then k1, then k3.
+    await store.complete('k2', { n: 2 }, { leaseToken: c2.leaseToken });
+    await store.complete('k1', { n: 1 }, { leaseToken: c1.leaseToken });
+    await store.complete('k3', { n: 3 }, { leaseToken: c3.leaseToken });
+
+    // Adding k4 exceeds maxEntries=4, so oldest completed (k2) is evicted first.
+    const c4 = await store.claim('k4', 'h', principal);
+    expect(c4.status).toBe('new');
+    expect((await store.claim('k-inflight', 'h', principal)).status).toBe('in-flight');
+    expect((await store.claim('k1', 'h', principal)).status).toBe('replay');
+    expect((await store.claim('k3', 'h', principal)).status).toBe('replay');
+    expect((await store.claim('k2', 'h', principal)).status).toBe('new');
+    // Re-claiming k2 evicted the next oldest completed record (k1), while k3 & k-inflight remain.
+    expect((await store.claim('k3', 'h', principal)).status).toBe('replay');
+    expect((await store.claim('k-inflight', 'h', principal)).status).toBe('in-flight');
+    expect((await store.claim('k1', 'h', principal)).status).toBe('new');
+  });
+
+  it('prunes expired short-TTL entries inserted after long-TTL entries before evicting live records', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
+      const store = createInMemoryIdempotencyStore({ maxEntries: 3 });
+
+      const c1 = await store.claim('long-1', 'h', principal);
+      const c2 = await store.claim('short-mid', 'h', principal);
+      const c3 = await store.claim('long-2', 'h', principal);
+      if (c1.status !== 'new' || c2.status !== 'new' || c3.status !== 'new') {
+        expect.unreachable('expected new claims');
+      }
+
+      await store.complete(
+        'long-1',
+        { id: 'long-1' },
+        { leaseToken: c1.leaseToken, ttlMs: 60_000 },
+      );
+      await store.complete(
+        'short-mid',
+        { id: 'short-mid' },
+        { leaseToken: c2.leaseToken, ttlMs: 100 },
+      );
+      await store.complete(
+        'long-2',
+        { id: 'long-2' },
+        { leaseToken: c3.leaseToken, ttlMs: 60_000 },
+      );
+
+      // Advance past short-mid's TTL while long-1 and long-2 are still live.
+      vi.advanceTimersByTime(200);
+
+      // Claiming + completing a 4th key should prune expired short-mid instead of evicting live long-1.
+      const c4 = await store.claim('new-1', 'h', principal);
+      if (c4.status !== 'new') expect.unreachable('expected new');
+      await store.complete('new-1', { id: 'new-1' }, { leaseToken: c4.leaseToken, ttlMs: 60_000 });
+
+      const r1 = await store.claim('long-1', 'h', principal);
+      const r2 = await store.claim('long-2', 'h', principal);
+      const r4 = await store.claim('new-1', 'h', principal);
+      expect(r1.status === 'replay' && r1.record.result).toEqual({ id: 'long-1' });
+      expect(r2.status === 'replay' && r2.record.result).toEqual({ id: 'long-2' });
+      expect(r4.status === 'replay' && r4.record.result).toEqual({ id: 'new-1' });
+
+      // Re-claiming short-mid directly starts a fresh claim.
+      const reClaim = await store.claim('short-mid', 'h', principal);
+      expect(reClaim.status).toBe('new');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('supports infinite defaultTtlMs mixed with finite TTLs and re-claim after expiry', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
+      const store = createInMemoryIdempotencyStore({
+        maxEntries: 2,
+        defaultTtlMs: Number.POSITIVE_INFINITY,
+      });
+
+      const c1 = await store.claim('forever', 'h', principal);
+      const c2 = await store.claim('ephemeral', 'h', principal);
+      if (c1.status !== 'new' || c2.status !== 'new') expect.unreachable('expected new');
+      await store.complete('forever', { permanent: true }, { leaseToken: c1.leaseToken });
+      await store.complete('ephemeral', { temp: true }, { leaseToken: c2.leaseToken, ttlMs: 50 });
+
+      vi.advanceTimersByTime(100);
+      // Re-claim expired ephemeral key directly.
+      const c2Again = await store.claim('ephemeral', 'h', principal);
+      if (c2Again.status !== 'new') expect.unreachable('expected new after expiry');
+      await store.complete(
+        'ephemeral',
+        { temp: 2 },
+        { leaseToken: c2Again.leaseToken, ttlMs: 5_000 },
+      );
+
+      const replayForever = await store.claim('forever', 'h', principal);
+      const replayEphemeral = await store.claim('ephemeral', 'h', principal);
+      expect(replayForever.status === 'replay' && replayForever.record.result).toEqual({
+        permanent: true,
+      });
+      expect(replayEphemeral.status === 'replay' && replayEphemeral.record.result).toEqual({
+        temp: 2,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('prunes short-lived records alongside 9,999 permanent records without scanning or evicting permanent entries', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
+      const permanentCount = 9_999;
+      const store = createInMemoryIdempotencyStore({
+        maxEntries: 10_000,
+        defaultTtlMs: Number.POSITIVE_INFINITY,
+      });
+
+      for (let i = 0; i < permanentCount; i++) {
+        const claim = await store.claim(`perm-${i}`, 'h', principal);
+        if (claim.status !== 'new') expect.unreachable(`expected new for perm-${i}`);
+        await store.complete(`perm-${i}`, { perm: i }, { leaseToken: claim.leaseToken });
+      }
+
+      // Run 100 successive short-lived records at maxEntries capacity. Each expired short-lived
+      // record must be reclaimed via the expiry min-heap without touching or evicting any of the
+      // 9,999 permanent records.
+      for (let round = 0; round < 100; round++) {
+        const key = `ephemeral-${round}`;
+        const claim = await store.claim(key, 'h', principal);
+        if (claim.status !== 'new') expect.unreachable(`expected new for ${key}`);
+        await store.complete(key, { round }, { leaseToken: claim.leaseToken, ttlMs: 50 });
+        vi.advanceTimersByTime(100);
+      }
+
+      // All 9,999 permanent records must still replay intact.
+      for (const idx of [0, 1, 1_000, 4_999, 9_997, 9_998]) {
+        const replay = await store.claim(`perm-${idx}`, 'h', principal);
+        expect(replay.status === 'replay' && replay.record.result).toEqual({ perm: idx });
+      }
+
+      // Previous short-lived records were expired and can be re-claimed as new (aborting each
+      // so we don't displace permanent entries).
+      for (const round of [0, 50, 99]) {
+        const reClaim = await store.claim(`ephemeral-${round}`, 'h', principal);
+        expect(reClaim.status).toBe('new');
+        if (reClaim.status === 'new') {
+          await store.abort(`ephemeral-${round}`, { leaseToken: reClaim.leaseToken });
+        }
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('prunes >64 completed records with staggered expirations while preserving all live keys', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
+      const store = createInMemoryIdempotencyStore({ maxEntries: 500 });
+
+      const expiredKeys: string[] = [];
+      const liveKeys: Array<{ key: string; value: number }> = [];
+
+      // Interleave 90 short-lived records with staggered TTLs, 60 long-lived records, and 20 permanent records.
+      for (let i = 0; i < 170; i++) {
+        const key = `stagger-${i}`;
+        const claim = await store.claim(key, 'h', principal);
+        if (claim.status !== 'new') expect.unreachable(`expected new for ${key}`);
+
+        if (i % 17 === 0 || i % 17 === 9) {
+          await store.complete(
+            key,
+            { idx: i },
+            { leaseToken: claim.leaseToken, ttlMs: Number.POSITIVE_INFINITY },
+          );
+          liveKeys.push({ key, value: i });
+        } else if (i % 2 === 0) {
+          // Staggered short TTLs between 100ms and 900ms (out of insertion order).
+          const ttlMs = 100 + ((i * 7) % 9) * 100;
+          await store.complete(key, { idx: i }, { leaseToken: claim.leaseToken, ttlMs });
+          expiredKeys.push(key);
+        } else {
+          await store.complete(key, { idx: i }, { leaseToken: claim.leaseToken, ttlMs: 60_000 });
+          liveKeys.push({ key, value: i });
+        }
+      }
+
+      expect(expiredKeys.length).toBeGreaterThan(64);
+
+      // Advance past all short TTLs and complete one fresh key to trigger heap pruning.
+      vi.advanceTimersByTime(1_000);
+      const trigger = await store.claim('trigger', 'h', principal);
+      if (trigger.status !== 'new') expect.unreachable('expected new trigger');
+      await store.complete(
+        'trigger',
+        { ok: true },
+        { leaseToken: trigger.leaseToken, ttlMs: 60_000 },
+      );
+
+      // Every live & permanent key must still replay with its original result.
+      for (const { key, value } of liveKeys) {
+        const replay = await store.claim(key, 'h', principal);
+        expect(replay.status === 'replay' && replay.record.result).toEqual({ idx: value });
+      }
+      expect((await store.claim('trigger', 'h', principal)).status).toBe('replay');
+
+      // Every expired key (>64 of them) must be re-claimable as new.
+      for (const key of expiredKeys) {
+        const reClaim = await store.claim(key, 'h', principal);
+        expect(reClaim.status).toBe('new');
+        if (reClaim.status === 'new') {
+          await store.abort(key, { leaseToken: reClaim.leaseToken });
+        }
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('maintains exact FIFO completion-order eviction, heap consistency, and in-flight protection under sustained churn', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
+      const maxEntries = 50;
+      const inFlightCount = 5;
+      const completedCapacity = maxEntries - inFlightCount;
+      const store = createInMemoryIdempotencyStore({ maxEntries });
+
+      // Keep 5 claims in-flight across the entire churn run.
+      for (let i = 0; i < inFlightCount; i++) {
+        const claim = await store.claim(`pinned-${i}`, 'h', principal);
+        expect(claim.status).toBe('new');
+      }
+
+      // Sustained churn: 2,000 completions with mixed staggered TTLs (some evicted by FIFO
+      // while still in the expiry heap, some permanent, some expiring mid-churn).
+      const totalRounds = 2_000;
+      for (let i = 0; i < totalRounds; i++) {
+        const key = `churn-${i}`;
+        const claim = await store.claim(key, 'h', principal);
+        if (claim.status !== 'new') expect.unreachable(`expected new for ${key}`);
+
+        const ttlMs =
+          i % 10 === 0
+            ? Number.POSITIVE_INFINITY
+            : i < totalRounds - completedCapacity && i % 7 === 0
+              ? 10 // expires early during churn
+              : 100_000 + ((i * 31) % 5_000); // long staggered TTL so FIFO evicts arbitrary heap nodes
+        await store.complete(key, { round: i }, { leaseToken: claim.leaseToken, ttlMs });
+
+        if (i % 25 === 0) {
+          vi.advanceTimersByTime(20);
+        }
+      }
+
+      // All 5 pinned in-flight claims must remain protected.
+      for (let i = 0; i < inFlightCount; i++) {
+        expect((await store.claim(`pinned-${i}`, 'h', principal)).status).toBe('in-flight');
+      }
+
+      // The newest `completedCapacity` (45) completed records must all replay with exact results.
+      const firstSurviving = totalRounds - completedCapacity;
+      for (let i = firstSurviving; i < totalRounds; i++) {
+        const replay = await store.claim(`churn-${i}`, 'h', principal);
+        expect(replay.status === 'replay' && replay.record.result).toEqual({ round: i });
+      }
+
+      // Older records (before `firstSurviving`) were evicted in strict completion order.
+      for (const oldIdx of [0, 1, 500, firstSurviving - 2, firstSurviving - 1]) {
+        const evicted = await store.claim(`churn-${oldIdx}`, 'h', principal);
+        expect(evicted.status).toBe('new');
+        if (evicted.status === 'new') {
+          await store.abort(`churn-${oldIdx}`, { leaseToken: evicted.leaseToken });
+        }
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('allows re-claim after abort (release) and ignores stale lease tokens or post-complete aborts', async () => {
+    const store = createInMemoryIdempotencyStore();
+    const first = await store.claim('k', 'h1', principal);
+    if (first.status !== 'new') expect.unreachable('expected new');
+    const waiter = await store.claim('k', 'h1', principal);
+    if (waiter.status !== 'in-flight') expect.unreachable('expected in-flight');
+
+    await store.abort('k', { leaseToken: first.leaseToken });
+    await expect(waiter.wait).rejects.toBeInstanceOf(IdempotencyAbortedError);
+
+    const second = await store.claim('k', 'h1', principal);
+    if (second.status !== 'new') expect.unreachable('expected new after abort');
+    expect(second.leaseToken).not.toBe(first.leaseToken);
+
+    // Stale token from aborted claim cannot complete or abort the new claim.
+    await store.complete('k', { stale: true }, { leaseToken: first.leaseToken });
+    await store.abort('k', { leaseToken: first.leaseToken });
+    expect((await store.claim('k', 'h1', principal)).status).toBe('in-flight');
+
+    await store.complete('k', { fresh: true }, { leaseToken: second.leaseToken });
+    // Repeated complete or abort after completion is a no-op.
+    await store.complete('k', { overwritten: true });
+    await store.abort('k');
+    const replay = await store.claim('k', 'h1', principal);
+    expect(replay.status === 'replay' && replay.record.result).toEqual({ fresh: true });
+  });
+
+  it('returns exact conflict and in-flight statuses for concurrent duplicate claims', async () => {
+    const store = createInMemoryIdempotencyStore();
+    const first = await store.claim('k', 'hash-a', principal);
+    if (first.status !== 'new') expect.unreachable('expected new');
+
+    expect(await store.claim('k', 'hash-a', { userId: 'u2', tenantId: 't1' })).toEqual({
+      status: 'conflict',
+      reason: 'principal',
+    });
+    expect(await store.claim('k', 'hash-a', { userId: 'u1', tenantId: 't2' })).toEqual({
+      status: 'conflict',
+      reason: 'principal',
+    });
+    expect(await store.claim('k', 'hash-b', principal)).toEqual({
+      status: 'conflict',
+      reason: 'payload',
+    });
+
+    const dup = await store.claim('k', 'hash-a', principal);
+    if (dup.status !== 'in-flight') expect.unreachable('expected in-flight');
+
+    await store.complete('k', { value: 42 }, { leaseToken: first.leaseToken });
+    expect((await dup.wait).result).toEqual({ value: 42 });
+
+    // Conflicts also apply once completed.
+    expect(await store.claim('k', 'hash-a', { userId: 'u2', tenantId: 't1' })).toEqual({
+      status: 'conflict',
+      reason: 'principal',
+    });
+    expect(await store.claim('k', 'hash-b', principal)).toEqual({
+      status: 'conflict',
+      reason: 'payload',
+    });
+    const replay = await store.claim('k', 'hash-a', principal);
+    expect(replay.status === 'replay' && replay.record.result).toEqual({ value: 42 });
+  });
 });
 
 describe('idempotencyEntity', () => {

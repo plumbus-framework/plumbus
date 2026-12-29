@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Track all overlapping synthesis streams in a `Set` so `abortAll()` and `flush()` retire all active streams cleanly (including any waiting on a pending connect or reconnect, without opening a replacement socket after teardown), shared-client disconnects allow pre-audio streams to retry on a fresh client while retiring mid-stream siblings cleanly (waking sibling generators instead of hanging), cancelled queues are always discarded even after generation settles (without closing a reusable socket on `abortAll()`), and retired entries are removed without leaks.
+
+### Performance
+
+- Drain `DeepdubTTSProvider.synthesizeStream()` queues with a head index and periodic compaction instead of `Array.prototype.shift()`, avoiding `O(n^2)` overhead on large chunk bursts.
+
 ## 0.3.2 — 2026-12-11
 
 Connection lifecycle and stream teardown fixes. No peer range changes.

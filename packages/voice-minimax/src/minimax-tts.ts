@@ -12,7 +12,9 @@ import {
   resolveTtsFetch,
   resolveTtsWebSocketFactory,
   socketMessageToString,
+  type TTSFetch,
   type TTSProvider,
+  type TTSProviderCapabilities,
   type TTSProviderRegistration,
   type TTSWebSocket,
   type VoiceProviderCredentials,
@@ -45,31 +47,91 @@ const VALIDATION_STATUS_CODES = new Set([
   1008, 1026, 1027, 1042, 1043, 1044, 2013, 2037, 2039, 2048, 20132,
 ]);
 
-class MiniMaxTTSProvider implements TTSProvider {
-  readonly capabilities = MINIMAX_TTS_DESCRIPTOR;
-  #characters = 0;
+/**
+ * Default idle timeout before a cached MiniMax WebSocket session is closed.
+ * Set below MiniMax's 120 s server idle close to avoid racing a remote disconnect.
+ */
+const DEFAULT_WS_IDLE_TIMEOUT_MS = 90_000;
+/** Default deadline for WebSocket open + connected_success + task_started handshake. */
+const DEFAULT_WS_CONNECT_TIMEOUT_MS = 15_000;
+/** Default per-message inactivity deadline while awaiting synthesis frames. */
+const DEFAULT_WS_RESPONSE_TIMEOUT_MS = 30_000;
+/** Maximum idle WebSocket sessions retained per provider instance (matches concurrency-2 prefetch). */
+const MAX_IDLE_WS_SESSIONS = 2;
+/** Hard byte ceiling for buffered incoming WS frames while playback is blocked (1 MiB). */
+const MAX_WS_QUEUE_BYTES = 1024 * 1024;
+/** High-water mark (256 KiB) to pause the underlying WebSocket when supported. */
+const WS_QUEUE_PAUSE_HIGH_WATER_BYTES = 256 * 1024;
+/** Low-water mark (128 KiB) to resume the underlying WebSocket once drained. */
+const WS_QUEUE_RESUME_LOW_WATER_BYTES = 128 * 1024;
+/** MiniMax WebSocket frames must decode to a plain JSON object (not null, array, or primitive). */
+const miniMaxWsFrameSchema = z.record(z.unknown());
 
-  constructor(
-    private readonly credentials: VoiceProviderCredentials,
-    private readonly voiceSlice: VoiceTtsConfig,
-  ) {}
+class MiniMaxTTSProvider implements TTSProvider {
+  readonly capabilities: TTSProviderCapabilities;
+  readonly maxConcurrentSynthesis: number;
+  #characters = 0;
+  readonly #idleSessions: MiniMaxWsSession[] = [];
+  readonly #activeRetires = new Set<() => void>();
+  readonly #apiKey: string;
+  readonly #baseUrl: string;
+  readonly #groupId: string | undefined;
+  readonly #streamingMode: MiniMaxStreamingMode;
+  readonly #idleTimeoutMs: number;
+  readonly #connectTimeoutMs: number;
+  readonly #responseTimeoutMs: number;
+  readonly #injectedFetch: TTSFetch | undefined;
+  readonly #wsFactory: ReturnType<typeof resolveTtsWebSocketFactory>;
+  readonly #voiceSlice: VoiceTtsConfig;
+
+  constructor(credentials: VoiceProviderCredentials, voiceSlice: VoiceTtsConfig) {
+    // Snapshot immutable provider config at construction so mutating caller objects
+    // cannot drift mid-session or mismatch pooled WebSocket auth state.
+    this.#apiKey = typeof credentials.apiKey === 'string' ? credentials.apiKey : '';
+    this.#baseUrl =
+      typeof credentials.baseUrl === 'string' && credentials.baseUrl.length > 0
+        ? credentials.baseUrl
+        : 'https://api.minimax.io';
+    this.#groupId = resolveGroupId(credentials);
+    this.#idleTimeoutMs = resolveIdleTimeoutMs(credentials);
+    this.#connectTimeoutMs = resolvePositiveTimeoutMs(
+      credentials,
+      ['connectTimeoutMs', 'wsConnectTimeoutMs'],
+      DEFAULT_WS_CONNECT_TIMEOUT_MS,
+    );
+    this.#responseTimeoutMs = resolvePositiveTimeoutMs(
+      credentials,
+      ['responseTimeoutMs', 'wsResponseTimeoutMs'],
+      DEFAULT_WS_RESPONSE_TIMEOUT_MS,
+    );
+    const rawFetch = (credentials.options as { fetch?: TTSFetch } | undefined)?.fetch;
+    this.#injectedFetch = typeof rawFetch === 'function' ? rawFetch : undefined;
+    this.#wsFactory = resolveTtsWebSocketFactory(credentials);
+    this.#voiceSlice = snapshotVoiceSlice(voiceSlice);
+    this.#streamingMode = resolveStreamingMode(this.#voiceSlice.options);
+    this.maxConcurrentSynthesis = this.#streamingMode === 'websocket' ? 2 : 1;
+    this.capabilities =
+      this.#streamingMode === 'websocket'
+        ? { ...MINIMAX_TTS_DESCRIPTOR, maxConcurrentSynthesis: 2 }
+        : MINIMAX_TTS_DESCRIPTOR;
+  }
 
   mapDeliveryTone(tone: DeliveryTone) {
-    const model = this.voiceSlice.model ?? MINIMAX_TTS_MODELS[0]?.id ?? 'speech-2.8-turbo';
+    const model = this.#voiceSlice.model ?? MINIMAX_TTS_MODELS[0]?.id ?? 'speech-2.8-turbo';
     return {
       model,
-      voiceId: this.voiceSlice.voiceId,
+      voiceId: this.#voiceSlice.voiceId,
       speed: mapPace(tone.pace),
       pitch: mapWarmth(tone.warmth),
       vol: mapEnergy(tone.energy),
       emotion: resolveMiniMaxEmotion(tone, model),
-      languageBoost: resolveLanguageBoost(this.voiceSlice),
+      languageBoost: resolveLanguageBoost(this.#voiceSlice),
     };
   }
 
   async *synthesizeStream(text: string, params: unknown, signal?: AbortSignal) {
     if (signal?.aborted) return;
-    assertMiniMaxAudioOptions(this.voiceSlice.options);
+    assertMiniMaxAudioOptions(this.#voiceSlice.options);
     const parsed = miniMaxToneParamsSchema.safeParse(params ?? {});
     if (!parsed.success) {
       throw new PlumbusError(ErrorCode.Validation, 'Invalid MiniMax TTS parameters');
@@ -92,8 +154,7 @@ class MiniMaxTTSProvider implements TTSProvider {
       reportedChars = usageChars;
     };
 
-    const mode = resolveStreamingMode(this.voiceSlice.options);
-    if (mode === 'websocket') {
+    if (this.#streamingMode === 'websocket') {
       yield* this.synthesizeStreamWebSocket(text, mapped, applyUsageCharacters, signal);
       return;
     }
@@ -106,19 +167,18 @@ class MiniMaxTTSProvider implements TTSProvider {
     applyUsageCharacters: (usageChars: number) => void,
     signal?: AbortSignal,
   ) {
-    const request = resolveTtsFetch(this.credentials);
-    const url = withMiniMaxGroupId(
-      joinUrl(this.credentials.baseUrl ?? 'https://api.minimax.io', 'v1/t2a_v2'),
-      this.credentials,
+    const request = resolveTtsFetch(
+      this.#injectedFetch ? { options: { fetch: this.#injectedFetch } } : {},
     );
+    const url = withMiniMaxGroupId(joinUrl(this.#baseUrl, 'v1/t2a_v2'), this.#groupId);
     const response = await request(url, {
       method: 'POST',
       headers: {
-        Authorization: `Bearer ${this.credentials.apiKey ?? ''}`,
+        Authorization: `Bearer ${this.#apiKey}`,
         'Content-Type': 'application/json',
         Accept: 'text/event-stream',
       },
-      body: JSON.stringify(buildT2aRequestBody(text, mapped, this.voiceSlice.options)),
+      body: JSON.stringify(buildT2aRequestBody(text, mapped, this.#voiceSlice.options)),
       ...(signal ? { signal } : {}),
     });
 
@@ -132,86 +192,179 @@ class MiniMaxTTSProvider implements TTSProvider {
     applyUsageCharacters: (usageChars: number) => void,
     signal?: AbortSignal,
   ) {
-    const baseUrl = this.credentials.baseUrl ?? 'https://api.minimax.io';
     const wsUrl = withMiniMaxGroupId(
-      `${httpToWebSocketUrl(baseUrl).replace(/\/+$/, '')}/ws/v1/t2a_v2`,
-      this.credentials,
+      `${httpToWebSocketUrl(this.#baseUrl).replace(/\/+$/, '')}/ws/v1/t2a_v2`,
+      this.#groupId,
     );
-    const socket = resolveTtsWebSocketFactory(this.credentials)(wsUrl, {
-      headers: { Authorization: `Bearer ${this.credentials.apiKey ?? ''}` },
-    });
+    const taskStartBody = buildT2aTaskStartBody(mapped, this.#voiceSlice.options);
+    // Pool key deliberately excludes raw credentials (apiKey is immutable per provider instance).
+    const sessionKey = JSON.stringify({ wsUrl, taskStartBody });
+    const taskStartPayload = JSON.stringify({ event: 'task_start', ...taskStartBody });
 
-    const onAbort = () => {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (signal?.aborted) return;
+
+      const { session, reused } = this.#acquireWsSession(sessionKey, wsUrl, attempt > 0);
+      let yieldedAudio = false;
+      let completedCleanly = false;
+      let retired = false;
+
+      const retire = () => {
+        if (retired) return;
+        retired = true;
+        session.close(false);
+      };
+      this.#activeRetires.add(retire);
+      signal?.addEventListener('abort', retire, { once: true });
+
       try {
-        socket.close();
-      } catch {
-        // Ignore close errors on aborted socket
-      }
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
+        await session.ensureStarted(taskStartPayload, signal, this.#connectTimeoutMs);
+        if (signal?.aborted || retired) return;
 
-    try {
-      if (signal?.aborted) return;
-      await waitForSocketOpen(socket, 'MiniMax', signal);
-      if (signal?.aborted) return;
-      const stream = createMiniMaxMessageStream(socket, signal);
-      let phase: 'connect' | 'start' | 'stream' = 'connect';
+        session.socket.send(JSON.stringify({ event: 'task_continue', text }));
 
-      for await (const message of stream) {
-        if (signal?.aborted) return;
-        assertMiniMaxBaseResp(message, 'TTS websocket');
-        const event = typeof message.event === 'string' ? message.event : '';
-        if (event === 'task_failed') {
-          throwMiniMaxFailure('TTS websocket task failed', message);
-        }
-
-        if (phase === 'connect') {
-          if (event !== 'connected_success') {
-            continue;
+        while (!signal?.aborted && !retired) {
+          const message = await session.nextMessage(signal, this.#responseTimeoutMs);
+          if (!message) {
+            if (signal?.aborted || retired) return;
+            throw new Error('MiniMax TTS websocket closed unexpectedly before synthesis completed');
           }
-          socket.send(
-            JSON.stringify({
-              event: 'task_start',
-              ...buildT2aTaskStartBody(mapped, this.voiceSlice.options),
-            }),
-          );
-          phase = 'start';
-          continue;
-        }
-
-        if (phase === 'start') {
-          if (event !== 'task_started') {
-            continue;
+          assertMiniMaxBaseResp(message, 'TTS websocket');
+          const event = typeof message.event === 'string' ? message.event : '';
+          if (event === 'task_failed') {
+            throwMiniMaxFailure('TTS websocket task failed', message);
           }
-          socket.send(JSON.stringify({ event: 'task_continue', text }));
-          socket.send(JSON.stringify({ event: 'task_finish' }));
-          phase = 'stream';
-          continue;
-        }
-
-        if (event === 'task_continued' || event === 'task_continue') {
-          const audio = readField(message.data, 'audio');
-          if (typeof audio === 'string' && audio.length > 0) {
-            yield decodeHexAudio(audio);
-          }
-          maybeApplyUsageCharacters(message, applyUsageCharacters);
-          if (message.is_final === true) {
+          if (event === 'task_finished' || event === 'task_finish') {
+            maybeApplyUsageCharacters(message, applyUsageCharacters);
+            // Server finished the task; let finally close the socket instead of reusing it.
             return;
           }
+          const rawAudio = readField(message.data, 'audio');
+          const audio = typeof rawAudio === 'string' ? rawAudio : undefined;
+          const isContinuedResponse =
+            event === 'task_continued' ||
+            event === 'task_continue' ||
+            (event === '' && (audio !== undefined || typeof message.is_final === 'boolean'));
+          if (isContinuedResponse) {
+            if (audio) {
+              yieldedAudio = true;
+              yield decodeHexAudio(audio);
+            }
+            maybeApplyUsageCharacters(message, applyUsageCharacters);
+            if (message.is_final === true) {
+              completedCleanly = true;
+              return;
+            }
+          }
         }
-        if (event === 'task_finished' || event === 'task_finish') {
-          maybeApplyUsageCharacters(message, applyUsageCharacters);
-          return;
+        return;
+      } catch (error) {
+        session.close(false);
+        if (signal?.aborted || retired) return;
+        // Transparently reconnect once on a fresh socket if a cached idle socket went stale
+        // (transport/close failure or silent timeout) before any audio was emitted.
+        if (reused && !yieldedAudio && attempt === 0 && isRetryableStaleSocketError(error)) {
+          continue;
         }
-      }
-    } finally {
-      signal?.removeEventListener('abort', onAbort);
-      try {
-        socket.close();
-      } catch {
-        // Already closed
+        throw error;
+      } finally {
+        signal?.removeEventListener('abort', retire);
+        this.#activeRetires.delete(retire);
+        if (
+          completedCleanly &&
+          !signal?.aborted &&
+          !retired &&
+          !session.isClosed &&
+          !session.hasFailure
+        ) {
+          this.#releaseWsSession(session);
+        } else {
+          session.close(false);
+        }
       }
     }
+  }
+
+  abortAll(): void {
+    for (const retire of [...this.#activeRetires]) {
+      retire();
+    }
+  }
+
+  flush(): void {
+    this.close();
+  }
+
+  close(): void {
+    this.abortAll();
+    while (this.#idleSessions.length > 0) {
+      this.#idleSessions.pop()?.close(true);
+    }
+  }
+
+  dispose(): void {
+    this.close();
+  }
+
+  #acquireWsSession(
+    sessionKey: string,
+    wsUrl: string,
+    forceFresh = false,
+  ): { session: MiniMaxWsSession; reused: boolean } {
+    // Prune closed/errored/expired sessions, close any whose voice/audio parameters changed,
+    // and evict idle pooled sockets for this key when forcing a fresh reconnect on retry.
+    let reusable: MiniMaxWsSession | undefined;
+    for (let index = this.#idleSessions.length - 1; index >= 0; index -= 1) {
+      const candidate = this.#idleSessions[index];
+      if (!candidate) continue;
+      if (!candidate.isReusable(this.#idleTimeoutMs)) {
+        this.#idleSessions.splice(index, 1);
+        candidate.close(false);
+        continue;
+      }
+      if (candidate.key !== sessionKey) {
+        this.#idleSessions.splice(index, 1);
+        candidate.close(true);
+        continue;
+      }
+      if (forceFresh) {
+        this.#idleSessions.splice(index, 1);
+        candidate.close(false);
+        continue;
+      }
+      if (!reusable) {
+        this.#idleSessions.splice(index, 1);
+        candidate.clearIdleTimer();
+        reusable = candidate;
+      }
+    }
+
+    if (reusable) {
+      return { session: reusable, reused: true };
+    }
+
+    const socket = this.#wsFactory(wsUrl, {
+      headers: { Authorization: `Bearer ${this.#apiKey}` },
+    });
+    return { session: new MiniMaxWsSession(sessionKey, socket), reused: false };
+  }
+
+  #releaseWsSession(session: MiniMaxWsSession): void {
+    if (this.#idleTimeoutMs <= 0 || !session.isReusable(this.#idleTimeoutMs)) {
+      session.close(true);
+      return;
+    }
+    while (this.#idleSessions.length >= MAX_IDLE_WS_SESSIONS) {
+      this.#idleSessions.shift()?.close(true);
+    }
+    this.#idleSessions.push(session);
+    session.armIdleTimer(this.#idleTimeoutMs, () => {
+      const idx = this.#idleSessions.indexOf(session);
+      if (idx !== -1) {
+        this.#idleSessions.splice(idx, 1);
+      }
+      session.close(true);
+    });
   }
 
   usage() {
@@ -226,7 +379,7 @@ class MiniMaxTTSProvider implements TTSProvider {
         quantity: this.#characters,
         unit: 'characters' as const,
         model:
-          this.voiceSlice.model === 'speech-2.8-hd'
+          this.#voiceSlice.model === 'speech-2.8-hd'
             ? 'minimax-speech-2.8-hd'
             : 'minimax-speech-2.8-turbo',
       },
@@ -245,7 +398,7 @@ export const MINIMAX_TTS_REGISTRATION: TTSProviderRegistration = {
     const payload = await fetchCatalogJson(
       credentials,
       context.fetcher,
-      withMiniMaxGroupId(`${baseUrl}/v1/get_voice`, credentials),
+      withMiniMaxGroupId(`${baseUrl}/v1/get_voice`, resolveGroupId(credentials)),
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -343,13 +496,30 @@ function assertVoiceModifyOptions(options: VoiceTtsConfig['options']): void {
   }
 }
 
-function withMiniMaxGroupId(url: string, credentials: VoiceProviderCredentials): string {
-  const groupId = resolveGroupId(credentials);
+function withMiniMaxGroupId(url: string, groupId: string | undefined): string {
   if (!groupId) {
     return url;
   }
   const separator = url.includes('?') ? '&' : '?';
   return `${url}${separator}GroupId=${encodeURIComponent(groupId)}`;
+}
+
+function snapshotVoiceSlice(voiceSlice: VoiceTtsConfig): VoiceTtsConfig {
+  if (!voiceSlice.options) {
+    return { ...voiceSlice };
+  }
+  const rawVoiceModify = voiceSlice.options.voiceModify;
+  const clonedVoiceModify =
+    rawVoiceModify && typeof rawVoiceModify === 'object' && !Array.isArray(rawVoiceModify)
+      ? { ...(rawVoiceModify as Record<string, unknown>) }
+      : rawVoiceModify;
+  return {
+    ...voiceSlice,
+    options: {
+      ...voiceSlice.options,
+      ...(rawVoiceModify !== undefined ? { voiceModify: clonedVoiceModify } : {}),
+    },
+  };
 }
 
 function resolveGroupId(credentials: VoiceProviderCredentials): string | undefined {
@@ -689,83 +859,450 @@ function resolveAudioFormat(options: VoiceTtsConfig['options']): string {
   return typeof configured === 'string' && configured.length > 0 ? configured : 'pcm';
 }
 
-async function waitForSocketOpen(socket: TTSWebSocket, label: string, signal?: AbortSignal) {
-  if (signal?.aborted) return;
-  await new Promise<void>((resolve, reject) => {
-    let settled = false;
-    const finish = (err?: Error) => {
-      if (settled) return;
-      settled = true;
-      signal?.removeEventListener('abort', onAbort);
-      if (err) reject(err);
-      else resolve();
-    };
-    const onAbort = () => finish();
-    signal?.addEventListener('abort', onAbort, { once: true });
-    socket.on('open', () => finish());
-    socket.on('close', () => finish(new Error(`${label} websocket closed before opening`)));
-    socket.on('error', (error) =>
-      finish(new Error(`${label} websocket failed to connect: ${error.message}`)),
-    );
-  });
+function resolveIdleTimeoutMs(credentials: VoiceProviderCredentials): number {
+  const options = credentials.options as Record<string, unknown> | undefined;
+  const configured = options?.idleTimeoutMs ?? options?.idleReconnectMs;
+  return typeof configured === 'number' && Number.isFinite(configured) && configured >= 0
+    ? configured
+    : DEFAULT_WS_IDLE_TIMEOUT_MS;
 }
 
-async function* createMiniMaxMessageStream(
-  socket: TTSWebSocket,
-  signal?: AbortSignal,
-): AsyncIterable<Record<string, unknown>> {
-  const queue: Record<string, unknown>[] = [];
-  let closed = false;
-  let failure: Error | undefined;
-  let notify: (() => void) | undefined;
-
-  const wake = () => {
-    notify?.();
-    notify = undefined;
-  };
-  const onAbort = () => {
-    closed = true;
-    wake();
-  };
-  signal?.addEventListener('abort', onAbort, { once: true });
-
-  socket.on('message', (data) => {
-    try {
-      queue.push(JSON.parse(socketMessageToString(data)) as Record<string, unknown>);
-    } catch (err) {
-      failure = err instanceof Error ? err : new Error(String(err));
+function resolvePositiveTimeoutMs(
+  credentials: VoiceProviderCredentials,
+  keys: readonly string[],
+  fallback: number,
+): number {
+  const options = credentials.options as Record<string, unknown> | undefined;
+  for (const key of keys) {
+    const configured = options?.[key];
+    if (typeof configured === 'number' && Number.isFinite(configured) && configured > 0) {
+      return configured;
     }
-    wake();
-  });
-  socket.on('close', () => {
-    closed = true;
-    wake();
-  });
-  socket.on('error', (error) => {
-    failure = error;
-    wake();
-  });
+  }
+  return fallback;
+}
 
-  try {
-    while ((queue.length > 0 || !closed) && !signal?.aborted) {
-      if (queue.length === 0) {
-        if (failure) {
-          throw failure;
+function isRetryableStaleSocketError(error: unknown): boolean {
+  if (error instanceof PlumbusError) {
+    // Only a silent timeout on a reused socket indicates a dead/half-open connection.
+    // Application-level MiniMax API errors (auth, rateLimit e.g. 1002, validation, api),
+    // protocol parse errors, and backpressure errors must never trigger a retry.
+    return error.metadata?.category === 'timeout';
+  }
+  return true;
+}
+
+function rawMessageByteLength(data: unknown): number {
+  if (typeof data === 'string') {
+    return Buffer.byteLength(data, 'utf8');
+  }
+  if (Buffer.isBuffer(data) || data instanceof Uint8Array) {
+    return data.byteLength;
+  }
+  if (Array.isArray(data)) {
+    let total = 0;
+    for (const chunk of data) {
+      total +=
+        chunk instanceof Uint8Array ? chunk.byteLength : Buffer.byteLength(String(chunk), 'utf8');
+    }
+    return total;
+  }
+  if (data instanceof ArrayBuffer) {
+    return data.byteLength;
+  }
+  return 0;
+}
+
+class MiniMaxWsSession {
+  readonly key: string;
+  readonly socket: TTSWebSocket;
+  readonly #queue: Array<{ message: Record<string, unknown>; bytes: number }> = [];
+  #queuedBytes = 0;
+  #paused = false;
+  #opened = false;
+  #started = false;
+  #closed = false;
+  #failure: Error | undefined;
+  #openResolve: (() => void) | undefined;
+  #openReject: ((error: Error) => void) | undefined;
+  #msgNotify: (() => void) | undefined;
+  #idleTimer: ReturnType<typeof setTimeout> | undefined;
+  #lastUsedAt = 0;
+  #onIdleInvalidated: (() => void) | undefined;
+
+  constructor(key: string, socket: TTSWebSocket) {
+    this.key = key;
+    this.socket = socket;
+
+    socket.on('open', () => {
+      this.#opened = true;
+      this.#openResolve?.();
+      this.#openResolve = undefined;
+      this.#openReject = undefined;
+    });
+
+    socket.on('message', (data) => {
+      if (this.#closed) return;
+      const frameBytes = rawMessageByteLength(data);
+      if (this.#queuedBytes + frameBytes > MAX_WS_QUEUE_BYTES) {
+        const overflowError = new PlumbusError(
+          ErrorCode.Internal,
+          'MiniMax TTS websocket incoming frame buffer exceeded limit',
+          {
+            category: 'backpressure',
+            maxQueueBytes: MAX_WS_QUEUE_BYTES,
+            queuedBytes: this.#queuedBytes,
+            frameBytes,
+          },
+        );
+        this.#failure = overflowError;
+        this.close(false);
+        return;
+      }
+      let parsedRaw: unknown;
+      try {
+        parsedRaw = JSON.parse(socketMessageToString(data));
+      } catch (err) {
+        this.#failure = new PlumbusError(
+          ErrorCode.Internal,
+          'MiniMax TTS websocket received invalid JSON frame',
+          {
+            category: 'protocol',
+            details: err instanceof Error ? err.message : String(err),
+          },
+        );
+        this.close(false);
+        return;
+      }
+
+      const validated = miniMaxWsFrameSchema.safeParse(parsedRaw);
+      if (!validated.success) {
+        this.#failure = new PlumbusError(
+          ErrorCode.Internal,
+          'MiniMax TTS websocket received non-object JSON frame',
+          {
+            category: 'protocol',
+            details: validated.error.message,
+          },
+        );
+        this.close(false);
+        return;
+      }
+
+      this.#queue.push({ message: validated.data, bytes: frameBytes });
+      this.#queuedBytes += frameBytes;
+      if (!this.#paused && this.#queuedBytes >= WS_QUEUE_PAUSE_HIGH_WATER_BYTES) {
+        this.#paused = true;
+        try {
+          this.socket.pause?.();
+        } catch {
+          // Socket may not support pause or may already be closing
         }
-        if (closed) break;
-        await new Promise<void>((resolve) => {
-          notify = resolve;
-        });
-        continue;
       }
-      const chunk = queue.shift();
-      if (chunk) {
-        yield chunk;
+      this.#wakeMessage();
+    });
+
+    socket.on('close', () => {
+      this.#closed = true;
+      const onIdleInvalidated = this.#onIdleInvalidated;
+      this.clearIdleTimer();
+      this.#openReject?.(new Error('MiniMax websocket closed before opening'));
+      this.#openResolve = undefined;
+      this.#openReject = undefined;
+      this.#wakeMessage();
+      onIdleInvalidated?.();
+    });
+
+    socket.on('error', (error) => {
+      this.#failure = error;
+      const onIdleInvalidated = this.#onIdleInvalidated;
+      this.clearIdleTimer();
+      this.#openReject?.(new Error(`MiniMax websocket failed to connect: ${error.message}`));
+      this.#openResolve = undefined;
+      this.#openReject = undefined;
+      this.#wakeMessage();
+      onIdleInvalidated?.();
+    });
+  }
+
+  get isClosed(): boolean {
+    return this.#closed;
+  }
+
+  get hasFailure(): boolean {
+    return this.#failure !== undefined;
+  }
+
+  isReusable(idleTimeoutMs: number): boolean {
+    if (
+      idleTimeoutMs <= 0 ||
+      this.#closed ||
+      this.#failure !== undefined ||
+      !this.#started ||
+      this.#queue.length > 0
+    ) {
+      return false;
+    }
+    if (this.#lastUsedAt > 0 && Date.now() - this.#lastUsedAt >= idleTimeoutMs) {
+      return false;
+    }
+    return true;
+  }
+
+  armIdleTimer(timeoutMs: number, onExpire: () => void): void {
+    this.clearIdleTimer();
+    this.#lastUsedAt = Date.now();
+    this.#onIdleInvalidated = onExpire;
+    const timer = setTimeout(() => {
+      this.#idleTimer = undefined;
+      this.#onIdleInvalidated = undefined;
+      onExpire();
+    }, timeoutMs);
+    timer.unref?.();
+    this.#idleTimer = timer;
+  }
+
+  clearIdleTimer(): void {
+    if (this.#idleTimer) {
+      clearTimeout(this.#idleTimer);
+      this.#idleTimer = undefined;
+    }
+    this.#onIdleInvalidated = undefined;
+  }
+
+  async ensureStarted(
+    taskStartPayload: string,
+    signal?: AbortSignal,
+    connectTimeoutMs?: number,
+  ): Promise<void> {
+    if (this.#started) {
+      return;
+    }
+    const deadline =
+      typeof connectTimeoutMs === 'number' &&
+      Number.isFinite(connectTimeoutMs) &&
+      connectTimeoutMs > 0
+        ? Date.now() + connectTimeoutMs
+        : undefined;
+    const remainingMs = (): number | undefined => {
+      if (deadline === undefined) return undefined;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        const timeoutError = new PlumbusError(
+          ErrorCode.Internal,
+          'MiniMax TTS websocket handshake timed out',
+          { category: 'timeout', timeoutMs: connectTimeoutMs },
+        );
+        this.#failure = timeoutError;
+        this.close(false);
+        throw timeoutError;
+      }
+      return remaining;
+    };
+
+    await this.#waitForOpen(signal, remainingMs());
+    if (signal?.aborted) {
+      return;
+    }
+
+    while (!signal?.aborted) {
+      const message = await this.nextMessage(signal, remainingMs());
+      if (!message) {
+        if (signal?.aborted) return;
+        throw new Error('MiniMax websocket closed before connected_success');
+      }
+      assertMiniMaxBaseResp(message, 'TTS websocket');
+      const event = typeof message.event === 'string' ? message.event : '';
+      if (event === 'task_failed') {
+        throwMiniMaxFailure('TTS websocket task failed', message);
+      }
+      if (event === 'connected_success') {
+        break;
       }
     }
-  } finally {
-    signal?.removeEventListener('abort', onAbort);
-    queue.length = 0;
+
+    if (signal?.aborted) {
+      return;
+    }
+
+    this.socket.send(taskStartPayload);
+
+    while (!signal?.aborted) {
+      const message = await this.nextMessage(signal, remainingMs());
+      if (!message) {
+        if (signal?.aborted) return;
+        throw new Error('MiniMax websocket closed before task_started');
+      }
+      assertMiniMaxBaseResp(message, 'TTS websocket');
+      const event = typeof message.event === 'string' ? message.event : '';
+      if (event === 'task_failed') {
+        throwMiniMaxFailure('TTS websocket task failed', message);
+      }
+      if (event === 'task_started') {
+        this.#started = true;
+        return;
+      }
+    }
+  }
+
+  async nextMessage(
+    signal?: AbortSignal,
+    timeoutMs?: number,
+  ): Promise<Record<string, unknown> | undefined> {
+    while (!signal?.aborted) {
+      if (this.#queue.length > 0) {
+        const entry = this.#queue.shift();
+        if (entry) {
+          this.#queuedBytes = Math.max(0, this.#queuedBytes - entry.bytes);
+          if (
+            this.#paused &&
+            !this.#closed &&
+            this.#queuedBytes <= WS_QUEUE_RESUME_LOW_WATER_BYTES
+          ) {
+            this.#paused = false;
+            try {
+              this.socket.resume?.();
+            } catch {
+              // Socket may already be closing
+            }
+          }
+          return entry.message;
+        }
+      }
+      if (this.#failure) {
+        throw this.#failure;
+      }
+      if (this.#closed) {
+        return undefined;
+      }
+      let timedOut = false;
+      await new Promise<void>((resolve) => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const finish = () => {
+          if (timer) {
+            clearTimeout(timer);
+            timer = undefined;
+          }
+          signal?.removeEventListener('abort', onAbort);
+          if (this.#msgNotify === finish) {
+            this.#msgNotify = undefined;
+          }
+          resolve();
+        };
+        const onAbort = () => finish();
+        this.#msgNotify = finish;
+        signal?.addEventListener('abort', onAbort, { once: true });
+        if (typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+          timer = setTimeout(() => {
+            timedOut = true;
+            finish();
+          }, timeoutMs);
+          timer.unref?.();
+        }
+      });
+      if (timedOut && !signal?.aborted) {
+        const timeoutError = new PlumbusError(
+          ErrorCode.Internal,
+          'MiniMax TTS websocket response timed out',
+          { category: 'timeout', timeoutMs },
+        );
+        this.#failure = timeoutError;
+        this.close(false);
+        throw timeoutError;
+      }
+    }
+    return undefined;
+  }
+
+  close(sendTaskFinish: boolean): void {
+    this.clearIdleTimer();
+    if (this.#closed) {
+      return;
+    }
+    if (sendTaskFinish && this.#started && !this.#failure) {
+      try {
+        this.socket.send(JSON.stringify({ event: 'task_finish' }));
+      } catch {
+        // Socket may already be closing
+      }
+    }
+    this.#closed = true;
+    if (this.#paused) {
+      this.#paused = false;
+      try {
+        this.socket.resume?.();
+      } catch {
+        // Socket may already be closing
+      }
+    }
+    this.#queue.length = 0;
+    this.#queuedBytes = 0;
+    this.#openReject?.(new Error('MiniMax websocket closed before opening'));
+    this.#openResolve = undefined;
+    this.#openReject = undefined;
+    this.#wakeMessage();
+    try {
+      this.socket.close();
+    } catch {
+      // Already closed
+    }
+  }
+
+  #waitForOpen(signal?: AbortSignal, timeoutMs?: number): Promise<void> {
+    if (this.#opened || signal?.aborted) {
+      return Promise.resolve();
+    }
+    if (this.#failure) {
+      return Promise.reject(
+        new Error(`MiniMax websocket failed to connect: ${this.#failure.message}`),
+      );
+    }
+    if (this.#closed) {
+      return Promise.reject(new Error('MiniMax websocket closed before opening'));
+    }
+
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const finish = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        if (timer) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        signal?.removeEventListener('abort', onAbort);
+        if (this.#openResolve === onOpen) this.#openResolve = undefined;
+        if (this.#openReject === onError) this.#openReject = undefined;
+        if (err) reject(err);
+        else resolve();
+      };
+      const onOpen = () => finish();
+      const onError = (err: Error) => finish(err);
+      const onAbort = () => finish();
+      this.#openResolve = onOpen;
+      this.#openReject = onError;
+      signal?.addEventListener('abort', onAbort, { once: true });
+      if (typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        timer = setTimeout(() => {
+          const timeoutError = new PlumbusError(
+            ErrorCode.Internal,
+            'MiniMax TTS websocket connection timed out',
+            { category: 'timeout', timeoutMs },
+          );
+          this.#failure = timeoutError;
+          finish(timeoutError);
+          this.close(false);
+        }, timeoutMs);
+        timer.unref?.();
+      }
+    });
+  }
+
+  #wakeMessage(): void {
+    const notify = this.#msgNotify;
+    this.#msgNotify = undefined;
+    notify?.();
   }
 }
 

@@ -416,7 +416,7 @@ async function sendCharge(
   // Stamped before the call, so webhook state read after it is never taken for older.
   const startedAt = ctx.time.now();
   const attempt = <Input>(input: Input, send: (input: Input) => Promise<ProviderCharge>) =>
-    runPendingCreation(ctx, charges(ctx), row, {
+    runPendingCreation(ctx, charges, row, {
       provider,
       insert,
       placeholder: row.providerChargeId,

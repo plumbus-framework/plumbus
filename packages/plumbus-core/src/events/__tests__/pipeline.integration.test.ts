@@ -26,14 +26,15 @@ function outboxRow(id: string) {
   };
 }
 
-function pipelineDb(pending: unknown[]) {
+function pipelineDb(pending: Array<{ id: string }>) {
+  const claimedIds = pending.map(({ id }) => ({ id }));
   const selectChain = (rows: unknown[]) => ({
     from: () => ({ where: () => ({ limit: () => ({ orderBy: () => Promise.resolve(rows) }) }) }),
   });
   // Release and status updates are awaited directly; the claim reads `.returning()`.
   const updateResult = () =>
-    Object.assign(Promise.resolve({ rowCount: 1 }), {
-      returning: () => Promise.resolve([{ id: 'claimed' }]),
+    Object.assign(Promise.resolve({ rowCount: claimedIds.length }), {
+      returning: () => Promise.resolve(claimedIds),
     });
   const deadLetters: Record<string, unknown>[] = [];
   const db = {

@@ -138,7 +138,7 @@ export class WebSocketTransportProvider implements TransportProvider {
             const chunk =
               typeof raw === 'string'
                 ? Uint8Array.from(raw, (char) => char.charCodeAt(0) & 0xff)
-                : new Uint8Array(raw);
+                : new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
             await args.onAudio?.(chunk);
             return;
           }

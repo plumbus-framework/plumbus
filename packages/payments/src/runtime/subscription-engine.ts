@@ -259,7 +259,7 @@ export async function startSubscription(
     idempotencyKey: `plumbus-subscription:${id}`,
   };
   try {
-    const current = await runPendingCreation(ctx, repo, row, {
+    const current = await runPendingCreation(ctx, subscriptions, row, {
       kind: 'checkout',
       provider,
       insert: !existing,

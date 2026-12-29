@@ -86,7 +86,7 @@ ${exp}function sharedQuery<T>(key: string, run: () => Promise<T>): Promise<T> {
   return request;
 }
 
-// A change (any POST) may make a running GET's answer stale: later GETs go to the server.
+// A change (POST) may make running GETs stale: later GETs go to the server.
 ${exp}function forgetSharedQueries(): void {
   inFlightQueries.clear();
 }`;
@@ -106,11 +106,13 @@ ${exp}function clientFetchInit(
   method: string,
   headers?: Record<string, string>,
 ): { credentials: RequestCredentials; headers: Record<string, string> } {
+  const upperMethod = method.toUpperCase();
+  const hasBody = upperMethod !== "GET" && upperMethod !== "HEAD";
   return {
     credentials: "include",
     headers: {
-      "Content-Type": "application/json",
-      ...csrfHeaders(method),
+      ...(hasBody ? { "Content-Type": "application/json" } : {}),
+      ...csrfHeaders(upperMethod),
       ...headers,
     },
   };
@@ -120,12 +122,14 @@ ${exp}function clientFetchInit(
   return `import { getAuthHeaders } from "${authImport}";
 
 ${exp}function clientFetchInit(
-  _method: string,
+  method: string,
   headers?: Record<string, string>,
 ): { headers: Record<string, string> } {
+  const upperMethod = method.toUpperCase();
+  const hasBody = upperMethod !== "GET" && upperMethod !== "HEAD";
   return {
     headers: {
-      "Content-Type": "application/json",
+      ...(hasBody ? { "Content-Type": "application/json" } : {}),
       ...getAuthHeaders(),
       ...headers,
     },

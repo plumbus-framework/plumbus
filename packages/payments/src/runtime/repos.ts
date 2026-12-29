@@ -152,7 +152,10 @@ export const providerEvents = (ctx: ExecutionContext) =>
 export const PENDING_PROVIDER_ID = 'pending:';
 
 export function isPendingProviderId(value: unknown): boolean {
-  return typeof value === 'string' && value.startsWith(PENDING_PROVIDER_ID);
+  return (
+    typeof value === 'string' &&
+    (value.startsWith(PENDING_PROVIDER_ID) || value.startsWith('rejected:'))
+  );
 }
 
 /**

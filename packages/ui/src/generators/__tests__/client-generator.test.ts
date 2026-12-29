@@ -1,4 +1,5 @@
 import type { CapabilityContract } from '@plumbus/core';
+import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import type { FlowTriggerInput } from '../client-generator.js';
@@ -13,6 +14,7 @@ import {
   generateMutationHook,
   generateQueryHook,
   generateReactHook,
+  generateSplitClientFiles,
   generateTypedClient,
 } from '../client-generator.js';
 
@@ -401,6 +403,80 @@ describe('generateClientModule', () => {
   it('emits an explicitly configured auth specifier verbatim for node16 targets', () => {
     const code = generateClientModule([makeCap()], [], { authModuleImport: './auth.js' });
     expect(code).toContain('import { getAuthHeaders } from "./auth.js"');
+  });
+
+  it('omits Content-Type on GET/HEAD and keeps Content-Type: application/json on POST', async () => {
+    for (const authTransport of ['session', 'bearer'] as const) {
+      const code = generateClientModule([makeCap(), makeActionCap()], [], { authTransport });
+      const js = ts.transpileModule(code, {
+        compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+      }).outputText;
+
+      const recorded: Array<{ method: string; headers: Record<string, string> }> = [];
+      const fetchMock = async (
+        _url: string,
+        init: { method: string; headers: Record<string, string> },
+      ) => {
+        recorded.push({ method: init.method, headers: init.headers });
+        return new Response(JSON.stringify({ amount: 42 }), { status: 200 });
+      };
+
+      const exports: Record<string, (...args: unknown[]) => Promise<unknown>> = {};
+      const req = (id: string) =>
+        id === './auth'
+          ? {
+              csrfHeaders: (m: string) => (m === 'POST' ? { 'X-CSRF-Token': 'tok' } : {}),
+              getAuthHeaders: () => ({ Authorization: 'Bearer abc' }),
+            }
+          : {};
+      new Function('exports', 'require', 'fetch', js)(exports, req, fetchMock);
+
+      await exports.getInvoice?.({ invoiceId: '1' });
+      await exports.approveRefund?.({});
+      await exports.getInvoice?.({ invoiceId: '2' }, { headers: { 'X-Custom': 'yes' } });
+
+      expect(recorded[0]?.method).toBe('GET');
+      expect(recorded[0]?.headers['Content-Type']).toBeUndefined();
+      if (authTransport === 'session') {
+        expect(recorded[0]?.headers).toEqual({});
+      } else {
+        expect(recorded[0]?.headers).toEqual({ Authorization: 'Bearer abc' });
+      }
+
+      expect(recorded[1]?.method).toBe('POST');
+      expect(recorded[1]?.headers['Content-Type']).toBe('application/json');
+
+      expect(recorded[2]?.method).toBe('GET');
+      expect(recorded[2]?.headers['Content-Type']).toBeUndefined();
+      expect(recorded[2]?.headers['X-Custom']).toBe('yes');
+
+      // Also verify HEAD directly via exported split runtime clientFetchInit
+      const runtimeFile = generateSplitClientFiles([makeCap()], [], { authTransport }).find(
+        (f) => f.path === 'lib/client/_runtime.ts',
+      );
+      const runtimeJs = ts.transpileModule(runtimeFile?.content ?? '', {
+        compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+      }).outputText;
+      const runtimeExports: Record<string, (...args: unknown[]) => unknown> = {};
+      new Function('exports', 'require', runtimeJs)(runtimeExports, (id: string) =>
+        id === '../auth' ? req('./auth') : {},
+      );
+      const headInit = runtimeExports.clientFetchInit?.('HEAD') as {
+        headers: Record<string, string>;
+      };
+      expect(headInit.headers['Content-Type']).toBeUndefined();
+      const postInit = runtimeExports.clientFetchInit?.('POST') as {
+        headers: Record<string, string>;
+      };
+      expect(postInit.headers['Content-Type']).toBe('application/json');
+    }
+  });
+
+  it('uses global forgetSharedQueries() on POST when dedupeQueries is enabled', () => {
+    const code = generateClientModule([makeCap(), makeActionCap()], [], { dedupeQueries: true });
+    expect(code).toContain('function forgetSharedQueries(): void {');
+    expect(code).toContain('forgetSharedQueries();');
+    expect(code).not.toContain('forgetSharedQueries("billing")');
   });
 });
 

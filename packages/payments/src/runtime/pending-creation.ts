@@ -29,7 +29,14 @@ function requestInProgress(ctx: ExecutionContext) {
 
 /** A rejected row awaiting deletion is never a successful deduplication hit. */
 export function creationPending(ctx: ExecutionContext, providerId: string) {
-  if (providerId.startsWith('rejected:')) throw requestInProgress(ctx);
+  // A live cleanup still owns its row. Older rejected:<id> markers had
+  // no lease, so recovery must also accept them after a deployment.
+  if (
+    providerId.startsWith('rejected:') &&
+    Number(providerId.split(':')[4]) > ctx.time.now().getTime()
+  ) {
+    throw requestInProgress(ctx);
+  }
   return isPendingProviderId(providerId);
 }
 
@@ -44,7 +51,7 @@ export async function runPendingCreation<
   Outcome,
 >(
   ctx: ExecutionContext,
-  repo: TypedRepo<T>,
+  repository: (ctx: ExecutionContext) => TypedRepo<T>,
   row: T,
   args: {
     provider: PaymentProvider;
@@ -57,6 +64,7 @@ export async function runPendingCreation<
     kind: ChargeCollection | 'transfer';
   },
 ): Promise<Outcome> {
+  const repo = repository(ctx);
   if (!repo.updateWhere) {
     throw ctx.errors.internal('Payment creation requires conditional repository updates');
   }
@@ -85,7 +93,8 @@ export async function runPendingCreation<
   const [, , priorHash, first, until] = placeholder.split(':');
   // Older saved-card recovery generated a random key on every retry. The
   // original key cannot deduplicate a debit accepted under one of those keys.
-  if (!priorHash && args.kind === 'saved_method') {
+  const rejectedBefore = placeholder.startsWith('rejected:');
+  if (!priorHash && !rejectedBefore && args.kind === 'saved_method') {
     throw ctx.errors.conflict('Reconcile this legacy saved-card payment with the provider', {
       reason: 'payments_reconciliation_required',
     });
@@ -97,7 +106,8 @@ export async function runPendingCreation<
   }
   if (Number(until) > now) throw requestInProgress(ctx);
   // A legacy placeholder might have reached the provider before an upgrade.
-  const legacyStart = !priorHash && row.createdAt ? new Date(row.createdAt).getTime() : now;
+  const legacyStart =
+    !priorHash && !rejectedBefore && row.createdAt ? new Date(row.createdAt).getTime() : now;
   const started = first ? Number(first) : legacyStart;
   if (!Number.isFinite(started) || now - started >= REPLAY_MS) {
     throw ctx.errors.conflict('Reconcile this payment with the provider before retrying', {
@@ -126,14 +136,35 @@ export async function runPendingCreation<
       err.code === ErrorCode.Validation &&
       !err.metadata?.retryable &&
       (args.kind !== 'invoice' || err.metadata?.reason === 'payments_provider_customer_missing');
-    // Claim cleanup before deleting. A webhook that already replaced our
-    // placeholder wins, even if the provider reported a rejection.
-    const released = await repo.updateWhere(
-      row.id,
-      basis,
-      args.setId(rejected ? `rejected:${row.id}` : pending),
-    );
-    if (rejected && released.matched) await repo.delete(row.id);
+    if (!rejected) {
+      await repo.updateWhere(row.id, basis, args.setId(pending));
+      throw err;
+    }
+
+    // Keep the conditional claim and delete in one transaction when possible.
+    // Only the cleanup owner may remove a row, never a losing sender.
+    const cleanup = async (target: TypedRepo<T>) => {
+      if (!target.updateWhere)
+        throw ctx.errors.internal('Payment cleanup requires conditional updates');
+      const marker = args.setId(
+        `rejected:${row.id}:${hash}::${ctx.time.now().getTime() + LEASE_MS}`,
+      );
+      if (!(await target.updateWhere(row.id, basis, marker)).matched) return;
+      try {
+        await target.delete(row.id);
+      } catch (deleteError) {
+        // A nontransactional store can fail after the claim. Release it for
+        // immediate same-request recovery. A crash leaves a bounded lease.
+        await target.updateWhere(row.id, marker, args.setId(unsent));
+        throw deleteError;
+      }
+    };
+    const transaction = ctx.__runtime?.withTransaction;
+    if (transaction) {
+      await transaction(({ data }) => cleanup(repository({ ...ctx, data })));
+    } else {
+      await cleanup(repo);
+    }
     throw err;
   }
 }

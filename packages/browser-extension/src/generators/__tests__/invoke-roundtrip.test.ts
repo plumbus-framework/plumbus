@@ -24,12 +24,15 @@ function createExtension(fetch: typeof globalThis.fetch, remove = vi.fn()) {
   };
   type Listener = (message: unknown, sender: unknown, reply: (value: unknown) => void) => void;
   let listener: Listener;
-  const storage = { plumbus_auth_token: 'first' };
+  const storage: Record<string, unknown> = { plumbus_auth_token: 'first' };
   const browser = {
     storage: {
       local: {
-        get: async () => storage,
-        remove,
+        get: async () => ({ ...storage }),
+        remove: async (keys: string[]) => {
+          remove(keys);
+          for (const key of keys) delete storage[key];
+        },
         set: async (next: object) => Object.assign(storage, next),
       },
     },
@@ -115,7 +118,9 @@ describe('extension message serialization', () => {
       ok: false,
       error: { status, code: 'denied', message: 'Denied' },
     });
-    expect(remove).toHaveBeenCalledTimes(status === 401 ? 1 : 0);
+    // Refresh also drops stale profile metadata. Only a second 401 clears the new token.
+    const removedTokens = remove.mock.calls.filter(([keys]) => keys.includes('plumbus_auth_token'));
+    expect(removedTokens).toHaveLength(status === 401 ? 1 : 0);
   });
 
   it('preserves HTTP errors through JSON', async () => {

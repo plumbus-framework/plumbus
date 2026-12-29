@@ -113,7 +113,6 @@ export async function* runVoiceTurn(
     }
 
     const finalizedTranscript = hasSuppliedTranscript ? undefined : await sttProvider.finalize?.();
-    if (args.abortSignal?.aborted) return;
     const transcriptText = finalizedTranscript?.text ?? args.transcript ?? '';
     const transcriptLanguage = finalizedTranscript?.language ?? args.language;
     const transcriptSource =
@@ -123,6 +122,25 @@ export async function* runVoiceTurn(
 
     // Continuous STT can count speech for the next turn while the brain runs.
     const sttRecords = transcriptSource === 'server-stt' ? takeProviderUsage(sttProvider) : [];
+
+    const transcript = assessTranscriptTrust(
+      {
+        text: transcriptText,
+        source: transcriptSource,
+        language: transcriptLanguage,
+      },
+      voice.transcript,
+    );
+    const projectId = readBrainProjectId(args.input);
+    await recordProviderUsage(ctx, sttProvider, transcript.billable, {
+      sessionId: args.sessionId,
+      turnId,
+      text: transcript.text,
+      projectId,
+      stt: voice.stt,
+      records: sttRecords,
+    });
+    if (args.abortSignal?.aborted) return;
 
     yield* emit(args, createTurnStartedEvent(args.sessionId));
     yield* emit(args, createAgentStateEvent('Transcribing'));
@@ -136,14 +154,6 @@ export async function* runVoiceTurn(
       });
     }
 
-    const transcript = assessTranscriptTrust(
-      {
-        text: transcriptText,
-        source: transcriptSource,
-        language: transcriptLanguage,
-      },
-      voice.transcript,
-    );
     if (!transcript.ok) {
       yield* emit(
         args,
@@ -219,7 +229,6 @@ export async function* runVoiceTurn(
     );
 
     let responseText = '';
-    let ttsRecords: ReturnType<typeof takeProviderUsage>;
     try {
       if (useStreamingPipeline) {
         const pipelineResult = await runStreamingTurnPipeline({
@@ -256,8 +265,14 @@ export async function* runVoiceTurn(
         }
       }
     } finally {
-      // A failed synthesis must not be counted again on the next successful reply.
-      ttsRecords = takeProviderUsage(ttsProvider);
+      // Even an interrupted or failed turn can have synthesized billable audio.
+      await recordProviderUsage(ctx, ttsProvider, true, {
+        sessionId: args.sessionId,
+        turnId,
+        text: responseText,
+        projectId,
+        tts: voice.tts,
+      });
     }
     if (args.abortSignal?.aborted) {
       return;
@@ -276,25 +291,6 @@ export async function* runVoiceTurn(
       return;
     }
 
-    const projectId = readBrainProjectId(args.input);
-    await recordProviderUsage(ctx, sttProvider, transcript.billable, {
-      sessionId: args.sessionId,
-      turnId,
-      text: transcript.text,
-      projectId,
-      stt: voice.stt,
-      records: sttRecords,
-    });
-    await recordProviderUsage(ctx, ttsProvider, true, {
-      sessionId: args.sessionId,
-      turnId,
-      text: responseText,
-      projectId,
-      tts: voice.tts,
-      records: ttsRecords,
-    });
-
-    if (args.abortSignal?.aborted) return;
     yield* emit(
       args,
       createTurnCompletedEvent({
@@ -452,8 +448,10 @@ async function runBatchBrainAndTts(args: {
       if (!playingEmitted) {
         await pushEvent(createAgentStateEvent('Playing'));
         playingEmitted = true;
+        if (args.args.abortSignal?.aborted) break;
       }
       await args.args.onAudioChunk?.(audioChunk);
+      if (args.args.abortSignal?.aborted) break;
       await args.transportProvider.publishAudio?.(audioChunk);
     }
   }

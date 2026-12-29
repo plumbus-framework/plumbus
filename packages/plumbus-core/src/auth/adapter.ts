@@ -57,6 +57,14 @@ export interface JwtClaimMapping {
  * and validates JWT tokens, mapping claims to an AuthContext.
  */
 const MIN_JWT_SECRET_LENGTH = 32;
+const positiveFiniteNumberSchema = z.number().finite().positive();
+const nonEmptyStringSchema = z.string().min(1);
+const nonEmptyStringArraySchema = z.array(nonEmptyStringSchema);
+const jwtTimeClaimsSchema = z.object({
+  exp: z.number().finite(),
+  iat: z.number().finite().optional(),
+  nbf: z.number().finite().optional(),
+});
 
 export function createJwtAdapter(config: JwtAdapterConfig): AuthAdapter {
   if (!isValidJwtSecret(config.secret)) {
@@ -67,13 +75,20 @@ export function createJwtAdapter(config: JwtAdapterConfig): AuthAdapter {
 
   if (
     config.maxTokenLifetimeSeconds != null &&
-    !z.number().finite().positive().safeParse(config.maxTokenLifetimeSeconds).success
+    !positiveFiniteNumberSchema.safeParse(config.maxTokenLifetimeSeconds).success
   )
     throw createErrorService().validation('Invalid JWT maximum lifetime');
   const mapping = { ...defaultClaimMapping, ...config.claimMapping };
   const expectedAudiences = normalizeAudience(config.audience);
   if (expectedAudiences !== undefined && expectedAudiences.length === 0)
     throw createErrorService().validation('JWT audience must not be empty');
+
+  let cachedSecret = config.secret;
+  let cachedSecretKey = Buffer.from(cachedSecret, 'utf8');
+  const expectedAudienceSet =
+    expectedAudiences !== undefined && expectedAudiences.length > 4
+      ? new Set(expectedAudiences)
+      : undefined;
 
   return {
     ...(expectedAudiences !== undefined && {
@@ -83,8 +98,15 @@ export function createJwtAdapter(config: JwtAdapterConfig): AuthAdapter {
       const token = extractBearerToken(authorizationHeader);
       if (!token) return null;
 
-      const payload = verifyJwtHs256(token, config.secret);
-      if (!payload) return null;
+      const nextSecret = config.secret;
+      if (nextSecret !== cachedSecret) {
+        cachedSecretKey = Buffer.from(nextSecret, 'utf8');
+        cachedSecret = nextSecret;
+      }
+
+      const verified = verifyJwtHs256(token, cachedSecretKey);
+      if (!verified) return null;
+      const { payload } = verified;
 
       // Validate issuer if configured
       if (config.issuer && payload.iss !== config.issuer) {
@@ -94,29 +116,56 @@ export function createJwtAdapter(config: JwtAdapterConfig): AuthAdapter {
       // Validate audience if configured
       if (expectedAudiences !== undefined) {
         const aud = payload.aud;
-        const audiences: unknown[] = Array.isArray(aud) ? aud : [aud];
-        if (!expectedAudiences.some((expected) => audiences.includes(expected))) {
+        let matched = false;
+        if (Array.isArray(aud)) {
+          if (expectedAudienceSet !== undefined) {
+            for (let i = 0; i < aud.length; i++) {
+              const value = aud[i];
+              if (typeof value === 'string' && expectedAudienceSet.has(value)) {
+                matched = true;
+                break;
+              }
+            }
+          } else {
+            for (let i = 0; i < expectedAudiences.length; i++) {
+              if (aud.includes(expectedAudiences[i])) {
+                matched = true;
+                break;
+              }
+            }
+          }
+        } else if (typeof aud === 'string') {
+          if (expectedAudienceSet !== undefined) {
+            matched = expectedAudienceSet.has(aud);
+          } else {
+            for (let i = 0; i < expectedAudiences.length; i++) {
+              if (aud === expectedAudiences[i]) {
+                matched = true;
+                break;
+              }
+            }
+          }
+        }
+        if (!matched) {
           return null;
         }
       }
 
-      const now = Date.now() / 1000;
-      const times = z
-        .object({
-          exp: z.number().finite(),
-          iat: z.number().finite().optional(),
-          nbf: z.number().finite().optional(),
-        })
-        .safeParse(payload);
+      const times = jwtTimeClaimsSchema.safeParse(payload);
       if (!times.success) return null;
       const { exp, iat, nbf } = times.data;
-      if (exp <= now || (nbf != null && nbf > now) || (iat != null && iat > now)) return null;
-      if (
-        config.maxTokenLifetimeSeconds != null &&
-        exp - (iat ?? now) > config.maxTokenLifetimeSeconds
-      )
+
+      const now = Date.now() / 1000;
+      if (exp <= now || (nbf !== undefined && nbf > now) || (iat !== undefined && iat > now)) {
         return null;
-      if (!z.string().min(1).safeParse(payload[mapping.userId]).success) return null;
+      }
+      const maxLifetime = config.maxTokenLifetimeSeconds;
+      if (maxLifetime != null && exp - (iat ?? now) > maxLifetime) {
+        return null;
+      }
+
+      const parsedUserId = nonEmptyStringSchema.safeParse(payload[mapping.userId]);
+      if (!parsedUserId.success) return null;
 
       return mapJwtClaims(payload, mapping, 'jwt');
     },
@@ -127,44 +176,58 @@ export function createJwtAdapter(config: JwtAdapterConfig): AuthAdapter {
 function normalizeAudience(audience: string | readonly string[] | undefined): string[] | undefined {
   if (audience === undefined || audience === '') return undefined;
   const list = typeof audience === 'string' ? [audience] : [...audience];
-  if (!z.array(z.string().min(1)).safeParse(list).success)
+  if (!nonEmptyStringArraySchema.safeParse(list).success)
     throw createErrorService().validation('JWT audience values must be non-empty strings');
   return list;
 }
 
-function verifyJwtHs256(token: string, secret: string): Record<string, unknown> | null {
-  const parts = token.split('.');
-  if (parts.length !== 3) return null;
+function verifyJwtHs256(
+  token: string,
+  secretKey: Buffer,
+): { payload: Record<string, unknown> } | null {
+  const dot1 = token.indexOf('.');
+  if (dot1 <= 0) return null;
+  const dot2 = token.indexOf('.', dot1 + 1);
+  if (dot2 <= dot1 + 1 || dot2 === token.length - 1) return null;
+  if (token.indexOf('.', dot2 + 1) !== -1) return null;
 
-  const [encodedHeader, encodedPayload, encodedSignature] = parts;
-  if (!encodedHeader || !encodedPayload || !encodedSignature) return null;
+  const encodedHeader = token.slice(0, dot1);
+  const encodedPayload = token.slice(dot1 + 1, dot2);
+  const encodedSignature = token.slice(dot2 + 1);
 
-  let header: Record<string, unknown>;
+  let header: unknown;
   try {
-    header = JSON.parse(Buffer.from(encodedHeader, 'base64url').toString('utf-8')) as Record<
-      string,
-      unknown
-    >;
+    header = JSON.parse(Buffer.from(encodedHeader, 'base64url').toString('utf-8'));
   } catch {
     return null;
   }
 
-  if (header.alg !== 'HS256') {
+  if (
+    header === null ||
+    typeof header !== 'object' ||
+    (header as Record<string, unknown>).alg !== 'HS256'
+  ) {
     return null;
   }
 
-  const signingInput = `${encodedHeader}.${encodedPayload}`;
-  const expected = createHmac('sha256', secret).update(signingInput).digest();
+  const signingInput = token.slice(0, dot2);
+  const expected = createHmac('sha256', secretKey).update(signingInput).digest();
   const actual = Buffer.from(encodedSignature, 'base64url');
 
   if (expected.length !== actual.length) return null;
   if (!timingSafeEqual(expected, actual)) return null;
 
+  let payload: unknown;
   try {
-    return JSON.parse(Buffer.from(encodedPayload, 'base64url').toString('utf-8'));
+    payload = JSON.parse(Buffer.from(encodedPayload, 'base64url').toString('utf-8'));
   } catch {
     return null;
   }
+
+  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) {
+    return null;
+  }
+  return { payload: payload as Record<string, unknown> };
 }
 
 // ── JWT Signing ──
@@ -200,13 +263,7 @@ export function signJwt(options: SignJwtOptions): string {
     throw createErrorService().validation(
       'JWT additional claims must not override reserved authentication claims',
     );
-  if (
-    !z
-      .number()
-      .finite()
-      .positive()
-      .safeParse(options.expiresIn ?? 86400).success
-  )
+  if (!positiveFiniteNumberSchema.safeParse(options.expiresIn ?? 86400).success)
     throw createErrorService().validation('Invalid JWT expiration');
   const now = Math.floor(Date.now() / 1000);
   const exp = now + (options.expiresIn ?? 86400);

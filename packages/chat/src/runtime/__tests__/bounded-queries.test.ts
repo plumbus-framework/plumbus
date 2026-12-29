@@ -143,6 +143,196 @@ describe('chat bounded DB queries', () => {
     expect(findManySpy).not.toHaveBeenCalledWith({ sessionId: 's1' });
   });
 
+  it('persists user + assistant turns via appendTurnPair and falls back when custom store omits it', async () => {
+    const makeCtx = () => {
+      const ctx = createTestContext({
+        auth: { userId: 'u1', roles: ['user'], scopes: [], provider: 'test' },
+      });
+      ctx.ai.streamGenerate = () =>
+        (async function* () {
+          yield {
+            type: 'done' as const,
+            data: { answer: 'batched answer', inScope: true, refusalReason: null },
+            usage: { inputTokens: 2, outputTokens: 3, totalTokens: 5 },
+            model: 'm',
+            provider: 'p',
+            cost: 0,
+          };
+        })();
+      return ctx;
+    };
+
+    const chat = defineChat({ name: 'help', access: { roles: ['user'] } });
+
+    // 1. Store WITH appendTurnPair: runChatTurn invokes appendTurnPair directly.
+    const pairStore = createInMemoryChatSessionStore();
+    const appendTurnPairSpy = vi.spyOn(pairStore, 'appendTurnPair');
+    const pairEvents = [];
+    for await (const evt of runChatTurn(
+      makeCtx(),
+      {
+        chatDefinition: chat,
+        sessionId: '33333333-3333-4333-8333-333333333331',
+        userMessage: 'hello pair',
+        audience: 'user',
+        locale: 'en',
+      },
+      { sessionStore: pairStore },
+    )) {
+      pairEvents.push(evt);
+    }
+    expect(pairEvents.some((e) => e.type === 'turn.completed')).toBe(true);
+    expect(appendTurnPairSpy).toHaveBeenCalledTimes(1);
+    expect(pairStore.__turns.map((t) => [t.ordinal, t.role, t.content])).toEqual([
+      [0, 'user', 'hello pair'],
+      [1, 'assistant', 'batched answer'],
+    ]);
+
+    // 2. Default DB store (no sessionStore injected): exercises dbChatSessionStore.appendTurnPair
+    //    with individual sequential ChatTurn.create calls (never createMany) and 1 session update.
+    const dbCtx = makeCtx();
+    const dataMap = dbCtx.data as Record<string, Record<string, (...args: unknown[]) => unknown>>;
+    const turnRepo = dataMap.ChatTurn;
+    const sessionRepo = dataMap.ChatSession;
+    if (!turnRepo || !sessionRepo) throw new Error('expected chat repos');
+    const createManySpy = vi.spyOn(turnRepo, 'createMany');
+    const createSpy = vi.spyOn(turnRepo, 'create');
+    const sessionUpdateSpy = vi.spyOn(sessionRepo, 'update');
+    const dbEvents = [];
+    for await (const evt of runChatTurn(dbCtx, {
+      chatDefinition: chat,
+      sessionId: '33333333-3333-4333-8333-333333333332',
+      userMessage: 'hello db',
+      audience: 'user',
+      locale: 'en',
+    })) {
+      dbEvents.push(evt);
+    }
+    expect(dbEvents.some((e) => e.type === 'turn.completed')).toBe(true);
+    expect(createManySpy).not.toHaveBeenCalled();
+    expect(createSpy).toHaveBeenCalledTimes(2);
+    expect(sessionUpdateSpy).toHaveBeenCalledTimes(1);
+
+    // 3. Store WITHOUT appendTurnPair: runChatTurn falls back to two appendTurn calls.
+    const inner = createInMemoryChatSessionStore();
+    const { appendTurnPair: _omitted, ...legacyStore } = inner;
+    const appendTurnSpy = vi.spyOn(legacyStore, 'appendTurn');
+
+    const events = [];
+    for await (const evt of runChatTurn(
+      makeCtx(),
+      {
+        chatDefinition: chat,
+        sessionId: '33333333-3333-4333-8333-333333333333',
+        userMessage: 'hello',
+        audience: 'user',
+        locale: 'en',
+      },
+      { sessionStore: legacyStore },
+    )) {
+      events.push(evt);
+    }
+
+    expect(events.some((e) => e.type === 'turn.completed')).toBe(true);
+    expect(appendTurnSpy).toHaveBeenCalledTimes(2);
+    expect(inner.__turns.map((t) => t.ordinal)).toEqual([0, 1]);
+  });
+
+  it('delegates sequentially to overridden appendTurn when built-in DB or in-memory stores are spread-wrapped', async () => {
+    const makeCtx = () => {
+      const ctx = createTestContext({
+        auth: { userId: 'u1', roles: ['user'], scopes: [], provider: 'test' },
+      });
+      ctx.ai.streamGenerate = () =>
+        (async function* () {
+          yield {
+            type: 'done' as const,
+            data: { answer: 'secret reply', inScope: true, refusalReason: null },
+            usage: { inputTokens: 2, outputTokens: 3, totalTokens: 5 },
+            model: 'm',
+            provider: 'p',
+            cost: 0,
+          };
+        })();
+      return ctx;
+    };
+    const chat = defineChat({ name: 'help', access: { roles: ['user'] } });
+
+    // 1. Spread-wrapped dbChatSessionStore overriding appendTurn
+    const dbCtx = makeCtx();
+    const dbRedactedRoles: string[] = [];
+    const wrappedDbStore = {
+      ...dbChatSessionStore,
+      async appendTurn(
+        c: Parameters<typeof dbChatSessionStore.appendTurn>[0],
+        turn: Parameters<typeof dbChatSessionStore.appendTurn>[1],
+        opts: Parameters<typeof dbChatSessionStore.appendTurn>[2],
+      ) {
+        dbRedactedRoles.push(turn.role);
+        return dbChatSessionStore.appendTurn(
+          c,
+          { ...turn, content: `[redacted:${turn.content}]` },
+          opts,
+        );
+      },
+    };
+    for await (const _evt of runChatTurn(
+      dbCtx,
+      {
+        chatDefinition: chat,
+        sessionId: '44444444-4444-4444-8444-444444444441',
+        userMessage: 'secret input',
+        audience: 'user',
+        locale: 'en',
+      },
+      { sessionStore: wrappedDbStore },
+    )) {
+      // drain
+    }
+    expect(dbRedactedRoles).toEqual(['user', 'assistant']);
+    const dbTurns = await dbChatSessionStore.listTurns(
+      dbCtx,
+      '44444444-4444-4444-8444-444444444441',
+    );
+    expect(dbTurns.map((t) => [t.ordinal, t.content])).toEqual([
+      [0, '[redacted:secret input]'],
+      [1, '[redacted:secret reply]'],
+    ]);
+
+    // 2. Spread-wrapped createInMemoryChatSessionStore overriding appendTurn
+    const memInner = createInMemoryChatSessionStore();
+    const memRedactedRoles: string[] = [];
+    const wrappedMemStore = {
+      ...memInner,
+      async appendTurn(
+        c: Parameters<typeof memInner.appendTurn>[0],
+        turn: Parameters<typeof memInner.appendTurn>[1],
+        opts: Parameters<typeof memInner.appendTurn>[2],
+      ) {
+        memRedactedRoles.push(turn.role);
+        return memInner.appendTurn(c, { ...turn, content: `[redacted:${turn.content}]` }, opts);
+      },
+    };
+    for await (const _evt of runChatTurn(
+      makeCtx(),
+      {
+        chatDefinition: chat,
+        sessionId: '44444444-4444-4444-8444-444444444442',
+        userMessage: 'secret input',
+        audience: 'user',
+        locale: 'en',
+      },
+      { sessionStore: wrappedMemStore },
+    )) {
+      // drain
+    }
+    expect(memRedactedRoles).toEqual(['user', 'assistant']);
+    expect(memInner.__turns.map((t) => [t.ordinal, t.content])).toEqual([
+      [0, '[redacted:secret input]'],
+      [1, '[redacted:secret reply]'],
+    ]);
+  });
+
   it('expires 50 lapsed pending actions with bounded concurrency and findManyFields in countActivePendingActions', async () => {
     const ctx = createTestContext();
     const session = await createSession(ctx, {

@@ -31,11 +31,13 @@ function cap(
 
 const getInvoice = cap('getInvoice', 'query');
 const approveRefund = cap('approveRefund', 'action');
+const trackEvent = cap('trackEvent', 'action', 'analytics');
 const capabilities = [
   getInvoice,
   cap('listInvoices', 'query'),
   approveRefund,
   cap('runReport', 'job'),
+  trackEvent,
 ];
 const flows = [{ name: 'refundReview', domain: 'billing' }];
 
@@ -57,12 +59,15 @@ describe('dedupeQueries', () => {
     expect(get).toContain('if (options?.signal) return run();');
     expect(get).toContain('return sharedQuery(');
     expect(generateTypedClient(approveRefund, config)).not.toContain('sharedQuery(');
-    // A change makes running GETs stale: a POST clears them before it is sent.
+    // Any POST clears all in-flight shared GETs globally so later GETs go to the server.
     expect(generateTypedClient(approveRefund, config)).toContain('forgetSharedQueries();');
+    expect(generateTypedClient(trackEvent, config)).toContain('forgetSharedQueries();');
     expect(generateTypedClient(getInvoice, config)).not.toContain('forgetSharedQueries');
     const module = generateClientModule(capabilities, flows, config);
     expect(module.match(/function sharedQuery</g)).toHaveLength(1);
     expect(module).toContain('structuredClone(value)');
+    expect(module).toContain('function forgetSharedQueries(): void {');
+    expect(module).not.toContain('urlPath.startsWith');
   });
 });
 
@@ -265,5 +270,24 @@ describe('generated client at runtime', () => {
     await client.approveRefund({ id: '4' });
     await Promise.all([running, client.getInvoice({ id: '4' })]);
     expect(calls.filter((c) => c === 'GET /api/billing/get-invoice?id=4')).toHaveLength(2);
+  });
+
+  it('invalidates all in-flight shared GETs globally on any POST across domains and flow triggers', async () => {
+    const { client, calls } = await loadClient();
+
+    // Even a POST in another domain (analytics) calls forgetSharedQueries() globally
+    // so later GETs in billing go to the server instead of reusing pre-mutation data.
+    const runningBilling = client.getInvoice({ id: '10' });
+    const crossDomainPost = client.trackEvent({ id: 'evt-1' });
+    const afterCrossDomainPost = client.getInvoice({ id: '10' });
+    await Promise.all([runningBilling, crossDomainPost, afterCrossDomainPost]);
+    expect(calls.filter((c) => c === 'GET /api/billing/get-invoice?id=10')).toHaveLength(2);
+
+    // Flow triggers also clear all in-flight GETs globally.
+    const runningBeforeFlow = client.getInvoice({ id: '11' });
+    const flowCall = client.startRefundReview({});
+    const afterFlow = client.getInvoice({ id: '11' });
+    await Promise.all([runningBeforeFlow, flowCall, afterFlow]);
+    expect(calls.filter((c) => c === 'GET /api/billing/get-invoice?id=11')).toHaveLength(2);
   });
 });
