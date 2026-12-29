@@ -674,7 +674,10 @@ describe('crossTenantLookups.findTenant concurrency and priority', () => {
 
 describe('syncClientPaymentMethods batching, ordering, and fallbacks', () => {
   it('batches creates, skips unchanged rows, omits trailing findMany, and enforces createdAt desc + limit 50', async () => {
-    const env = await onboardedSeller();
+    const env = await onboardedSeller(
+      {},
+      { time: { now: () => new Date('2026-10-02T00:00:00.000Z') } },
+    );
     const saved = await env.run<any>('saveClientPaymentMethod', {
       client: { reference: 'big-client', email: 'big@example.com' },
     });
@@ -1318,6 +1321,158 @@ describe('syncClientPaymentMethods batching, ordering, and fallbacks', () => {
     const call = [...env.fake.calls].reverse().find((c) => c.method === 'chargeSavedMethod');
     const expectedTopProviderId = stored.find((r: any) => r.id === expectedIds[0]).providerMethodId;
     expect((call?.input as any)?.methodId).toBe(expectedTopProviderId);
+  });
+
+  it('falls back to ordered DB read on sub-millisecond timestamp ties so sync matches list and charge, while skipping the extra read when no tie exists', async () => {
+    const env = await onboardedSeller(
+      {},
+      { time: { now: () => new Date('2026-10-01T12:00:05.000Z') } },
+    );
+    const saved = await env.run<any>('saveClientPaymentMethod', {
+      client: { reference: 'subms-client', email: 'subms@example.com' },
+    });
+    const clientId = saved.clientId as string;
+    const clientRow = await (env.ctx.data as any).PaymentClient.findById(clientId);
+    const repo = (env.ctx.data as any).PaymentMethod;
+
+    // Simulate two webhook-created rows whose PostgreSQL timestamps retain
+    // microsecond precision (.123100 vs .123900) but collapse to the same
+    // millisecond (.123) when Drizzle hydrates JavaScript Dates. The older row
+    // intentionally has the lexicographically larger UUID so in-memory sorting
+    // by (createdAtMs DESC, id DESC) would pick the wrong card.
+    const olderId = '35000000-0000-4000-8000-000000000009';
+    const newerId = '35000000-0000-4000-8000-000000000001';
+    const truncatedMsDate = new Date('2026-10-01T12:00:00.123Z');
+    const baseMicros = BigInt(truncatedMsDate.getTime()) * 1000n;
+    const dbMicrosById = new Map<string, bigint>([
+      [olderId, baseMicros + 100n], // .123100 (older, larger UUID)
+      [newerId, baseMicros + 900n], // .123900 (newer, smaller UUID)
+    ]);
+
+    await repo.createMany([
+      {
+        id: olderId,
+        tenantId: 'tenant-a',
+        clientId,
+        merchantAccountId: clientRow.merchantAccountId,
+        provider: env.payments.provider.id,
+        providerMethodId: 'pm_subms_older',
+        type: 'card',
+        brand: 'visa',
+        last4: '1111',
+        expMonth: 12,
+        expYear: 2029,
+        status: 'active',
+        createdAt: truncatedMsDate,
+      },
+      {
+        id: newerId,
+        tenantId: 'tenant-a',
+        clientId,
+        merchantAccountId: clientRow.merchantAccountId,
+        provider: env.payments.provider.id,
+        providerMethodId: 'pm_subms_newer',
+        type: 'card',
+        brand: 'mastercard',
+        last4: '9999',
+        expMonth: 12,
+        expYear: 2030,
+        status: 'active',
+        createdAt: truncatedMsDate,
+      },
+    ]);
+    // Ensure both hydrated JS Dates match the exact collapsed .123 millisecond.
+    const seededOlder = await repo.findById(olderId);
+    const seededNewer = await repo.findById(newerId);
+    seededOlder.createdAt = new Date(truncatedMsDate.getTime());
+    seededNewer.createdAt = new Date(truncatedMsDate.getTime());
+
+    for (const [id, brand, last4, expYear] of [
+      ['pm_subms_older', 'visa', '1111', 2029],
+      ['pm_subms_newer', 'mastercard', '9999', 2030],
+    ] as const) {
+      env.fake.methods.set(id, {
+        id,
+        accountId: env.accountId,
+        customerId: clientRow.providerClientId,
+        type: 'card',
+        brand,
+        last4,
+        expMonth: 12,
+        expYear,
+        detached: false,
+      });
+    }
+
+    // Wrap findMany to mirror PostgreSQL's microsecond ORDER BY created_at DESC, id DESC
+    // while still returning millisecond-truncated JS Date objects on hydrated rows.
+    const origFindMany = repo.findMany.bind(repo);
+    const findManySpy = vi
+      .spyOn(repo, 'findMany')
+      .mockImplementation(async (query?: any, options?: any) => {
+        const rows = await origFindMany(query, { ...options, limit: undefined });
+        if (options?.orderBy) {
+          rows.sort((a: any, b: any) => {
+            const aUs = dbMicrosById.get(a.id) ?? BigInt(new Date(a.createdAt).getTime()) * 1000n;
+            const bUs = dbMicrosById.get(b.id) ?? BigInt(new Date(b.createdAt).getTime()) * 1000n;
+            if (bUs !== aUs) return bUs > aUs ? 1 : -1;
+            if (b.id > a.id) return 1;
+            if (b.id < a.id) return -1;
+            return 0;
+          });
+        }
+        return options?.limit != null ? rows.slice(0, options.limit) : rows;
+      });
+
+    // 1. With a millisecond tie (.123100 vs .123900), sync must fall back to the
+    //    ordered DB read and return the exact SQL order matching list & charge.
+    const synced = await env.run<any>('syncClientPaymentMethods', { clientId });
+    expect(findManySpy).toHaveBeenCalledTimes(2);
+    expect(findManySpy).toHaveBeenNthCalledWith(
+      2,
+      { tenantId: 'tenant-a', clientId, status: 'active' },
+      {
+        orderBy: [
+          { column: 'createdAt', dir: 'desc' },
+          { column: 'id', dir: 'desc' },
+        ],
+        limit: 50,
+      },
+    );
+    expect(synced.paymentMethods.map((m: any) => m.id)).toEqual([newerId, olderId]);
+    expect(synced.paymentMethods.map((m: any) => m.last4)).toEqual(['9999', '1111']);
+
+    const listed = await env.run<any>('listClientPaymentMethods', { clientId });
+    expect(listed.paymentMethods.map((m: any) => m.id)).toEqual([newerId, olderId]);
+
+    await env.run<any>('chargeSavedMethod', {
+      clientId,
+      amount: 2000,
+      currency: 'usd',
+      description: 'Charge newest card by sub-millisecond DB timestamp',
+    });
+    const chargeCall = [...env.fake.calls].reverse().find((c) => c.method === 'chargeSavedMethod');
+    expect((chargeCall?.input as any)?.methodId).toBe('pm_subms_newer');
+
+    // 2. Remove the older card from the provider so the remaining active rows have
+    //    distinct millisecond timestamps: sync must NOT execute a second findMany.
+    env.fake.methods.delete('pm_subms_older');
+    env.fake.methods.set('pm_distinct_later', {
+      id: 'pm_distinct_later',
+      accountId: env.accountId,
+      customerId: clientRow.providerClientId,
+      type: 'card',
+      brand: 'amex',
+      last4: '5555',
+      expMonth: 6,
+      expYear: 2031,
+      detached: false,
+    });
+    findManySpy.mockClear();
+
+    const syncedNoTie = await env.run<any>('syncClientPaymentMethods', { clientId });
+    expect(findManySpy).toHaveBeenCalledTimes(1);
+    expect(syncedNoTie.paymentMethods.map((m: any) => m.last4)).toEqual(['5555', '9999']);
   });
 
   it('executes creates -> updates -> removals sequentially and never removes existing rows when createMany fails', async () => {

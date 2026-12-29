@@ -67,6 +67,16 @@ function comparePaymentMethodsDesc(a: PaymentMethodRow, b: PaymentMethodRow): nu
   return 0;
 }
 
+function hasMillisecondTie(rows: readonly PaymentMethodRow[]): boolean {
+  const seenMs = new Set<number>();
+  for (const row of rows) {
+    const ms = createdAtMs(row);
+    if (seenMs.has(ms)) return true;
+    seenMs.add(ms);
+  }
+  return false;
+}
+
 export function createClientCapabilities(runtime: PaymentsRuntime) {
   const { config, provider } = runtime;
   const external = [`payments:${provider.id}`];
@@ -287,10 +297,10 @@ export function createClientCapabilities(runtime: PaymentsRuntime) {
           // clock has advanced past it (`nowMs > maxExistingMs`). Within a batch,
           // earlier rows step back 1 ms per position only down to that floor, so
           // every card in a later-millisecond sync sorts strictly newer than
-          // prior batches without writing future timestamps. When multiple cards
-          // land on the same millisecond (e.g. a narrow gap between syncs or two
-          // syncs in the same millisecond), queries and in-memory sorting
-          // tie-break deterministically by `id DESC`.
+          // prior batches without writing future timestamps. When active rows
+          // share a millisecond (including PostgreSQL sub-millisecond timestamps
+          // truncated to millisecond JS Dates), we fall back to an ordered DB
+          // read (`createdAt DESC, id DESC`) to preserve full DB precision.
           if (toCreate.length > 0) {
             const nowMs = ctx.time.now().getTime();
             const maxExistingMs = maxKnownCreatedAtMs(known);
@@ -339,8 +349,25 @@ export function createClientCapabilities(runtime: PaymentsRuntime) {
             ...createdRows,
             ...updatedRows,
           ];
-          activeRows.sort(comparePaymentMethodsDesc);
-          return { paymentMethods: activeRows.slice(0, 50).map(paymentMethodView) };
+          // PostgreSQL retains microsecond timestamp precision while JS Dates
+          // truncate to milliseconds. When every active row has a distinct
+          // millisecond timestamp, sort in memory with zero extra DB queries;
+          // if any active rows share a millisecond, fall back to the ordered
+          // DB read so sync matches listClientPaymentMethods and
+          // chargeSavedMethod exactly.
+          const orderedRows = hasMillisecondTie(activeRows)
+            ? await repo.findMany(
+                { tenantId: ctx.auth.tenantId, clientId: client.id, status: 'active' },
+                {
+                  orderBy: [
+                    { column: 'createdAt', dir: 'desc' },
+                    { column: 'id', dir: 'desc' },
+                  ],
+                  limit: 50,
+                },
+              )
+            : activeRows.sort(comparePaymentMethodsDesc).slice(0, 50);
+          return { paymentMethods: orderedRows.map(paymentMethodView) };
         },
       })
     : null;
