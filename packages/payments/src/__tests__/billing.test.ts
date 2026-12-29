@@ -2637,6 +2637,204 @@ describe('usage and purchases', () => {
           clock.mockRestore();
         }
       }
+
+      // 13. Cache-off sibling retries do not self-invalidate, leader checks epoch after await,
+      //     and pending provider-error retry / resubmit count toward revalidation (Astra R7 #1-#2 & Opus R7 #1)
+      {
+        // 13a. Cache-off: 50 concurrent calls with malformed leader issue exactly 50 queries (1 + 49 retries),
+        //      and every waiter meters cleanly even if any extra query throws.
+        const envOffRetry = billingEnv();
+        const hookOffRetry = envOffRetry.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerCacheTtlMs: 0,
+          customerRevalidateMs: 0,
+        });
+        let releaseMalformed!: (res: unknown) => void;
+        let malformedStarted!: () => void;
+        let queries = 0;
+        const offRetryDb = {
+          async execute() {
+            queries++;
+            if (queries === 1) {
+              malformedStarted();
+              return new Promise<unknown>((r) => {
+                releaseMalformed = r;
+              });
+            }
+            if (queries > 50) {
+              throw new Error(`unexpected extra query #${queries}`);
+            }
+            return [{ provider_customer_id: 'cus_off_retry' }];
+          },
+        };
+        const mGate = new Promise<void>((r) => {
+          malformedStarted = r;
+        });
+        const burst = Array.from({ length: 50 }, (_, i) =>
+          hookOffRetry(makeRecord(`off-r-${i}`, 'tenant-off-r'), undefined, offRetryDb),
+        );
+        await mGate;
+        releaseMalformed({ bad: true });
+        await Promise.all(burst);
+        expect(queries).toBe(50);
+        expect(envOffRetry.fake.usage.filter((u) => u.customerId === 'cus_off_retry')).toHaveLength(
+          49,
+        );
+
+        // 13b. Leader re-resolves when a change check completes between cache fill and leader resume
+        const envLead = billingEnv();
+        const hookLead = envLead.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerRevalidateMs: 5_000,
+        });
+        const leadClock = vi.spyOn(Date, 'now').mockReturnValue(98_000_000);
+        try {
+          let releaseLeadLookup!: (rows: unknown[]) => void;
+          let leadLookupStarted!: () => void;
+          let releaseChangeCheck!: (rows: unknown[]) => void;
+          let changeCheckStarted!: () => void;
+          let targetLookups = 0;
+          const leadDb = {
+            async execute(query: unknown) {
+              const text = sqlTextOf(query);
+              if (text.includes('updated_at >')) {
+                changeCheckStarted();
+                return new Promise<unknown[]>((r) => {
+                  releaseChangeCheck = r;
+                });
+              }
+              const chunks = (query as { queryChunks?: unknown[] } | null)?.queryChunks ?? [];
+              if (chunks.includes('tenant-lead-seed')) {
+                return [{ provider_customer_id: 'cus_lead_seed' }];
+              }
+              targetLookups++;
+              if (targetLookups === 1) {
+                leadLookupStarted();
+                return new Promise<unknown[]>((r) => {
+                  releaseLeadLookup = r;
+                });
+              }
+              return [{ provider_customer_id: 'cus_lead_new' }];
+            },
+          };
+          await hookLead(makeRecord('lead-seed', 'tenant-lead-seed'), undefined, leadDb);
+          const ls = new Promise<void>((r) => {
+            leadLookupStarted = r;
+          });
+          const leadCall = hookLead(makeRecord('lead-1', 'tenant-lead'), undefined, leadDb);
+          await ls;
+
+          // Trigger a change check while leadCall's lookup is in flight
+          const cs = new Promise<void>((r) => {
+            changeCheckStarted = r;
+          });
+          leadClock.mockReturnValue(98_000_000 + 5_000);
+          const checkCaller = hookLead(
+            makeRecord('lead-seed-2', 'tenant-lead-seed'),
+            undefined,
+            leadDb,
+          );
+          await cs;
+
+          // Resolve leader's DB query AND change check in the same tick so change check runs
+          // right after leader's `.then()` cache fill before leader's `await promise` resumes.
+          releaseLeadLookup([{ provider_customer_id: 'cus_lead_old' }]);
+          releaseChangeCheck([
+            {
+              tenant_id: 'tenant-lead',
+              owner_id: 'tenant-lead',
+              livemode: false,
+              provider_customer_id: 'cus_lead_new',
+            },
+          ]);
+          await Promise.all([leadCall, checkCaller]);
+
+          expect(envLead.fake.usage.some((u) => u.customerId === 'cus_lead_old')).toBe(false);
+          expect(
+            envLead.fake.usage.some(
+              (u) => u.customerId === 'cus_lead_new' && u.identifier === 'plumbus-ai:lead-1',
+            ),
+          ).toBe(true);
+        } finally {
+          leadClock.mockRestore();
+        }
+
+        // 13c. Pending resubmit keeps revalidation eligible so unrelated call does not reset checkedAt
+        const envResub = billingEnv();
+        const hookResub = envResub.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerRevalidateMs: 5_000,
+        });
+        const resubClock = vi.spyOn(Date, 'now').mockReturnValue(99_000_000);
+        let releaseResubSend!: () => void;
+        let resubSendStarted!: () => void;
+        const rawRecordUsage = envResub.fake.recordUsage;
+        if (!rawRecordUsage) throw new Error('fake provider missing recordUsage');
+        const origRecord = rawRecordUsage.bind(envResub.fake);
+        let interceptResub = true;
+        const resubSpy = vi
+          .spyOn(envResub.fake, 'recordUsage')
+          .mockImplementation(async (input) => {
+            if (interceptResub && input.identifier.startsWith('plumbus-ai-resubmit:')) {
+              interceptResub = false;
+              resubSendStarted();
+              await new Promise<void>((r) => {
+                releaseResubSend = r;
+              });
+            }
+            return origRecord(input);
+          });
+        try {
+          let currentId = 'cus_resub_old';
+          const resubDb = {
+            async execute(query: unknown) {
+              const text = sqlTextOf(query);
+              if (text.includes('updated_at >')) {
+                return [
+                  {
+                    tenant_id: 'tenant-resub-pend',
+                    owner_id: 'tenant-resub-pend',
+                    livemode: false,
+                    provider_customer_id: 'cus_resub_new',
+                  },
+                ];
+              }
+              const chunks = (query as { queryChunks?: unknown[] } | null)?.queryChunks ?? [];
+              if (chunks.includes('tenant-unrelated')) return [];
+              return [{ provider_customer_id: currentId }];
+            },
+          };
+          const rs = new Promise<void>((r) => {
+            resubSendStarted = r;
+          });
+          const resubCall = hookResub.resubmit(
+            makeRecord('resub-pend-1', 'tenant-resub-pend'),
+            resubDb,
+          );
+          await rs;
+
+          // Unrelated call after revalidateMs must run change check (NOT reset checkedAt)
+          currentId = 'cus_resub_new';
+          resubClock.mockReturnValue(99_000_000 + 6_000);
+          await hookResub(makeRecord('resub-unrel', 'tenant-unrelated'), undefined, resubDb);
+
+          // Delayed resubmit finishes — its obsolete id must NOT overwrite/populate the cache
+          releaseResubSend();
+          await resubCall;
+
+          await hookResub(makeRecord('resub-verify', 'tenant-resub-pend'), undefined, resubDb);
+          expect(envResub.fake.usage.at(-1)).toMatchObject({
+            customerId: 'cus_resub_new',
+            identifier: 'plumbus-ai:resub-verify',
+          });
+        } finally {
+          resubSpy.mockRestore();
+          resubClock.mockRestore();
+        }
+      }
     });
   });
 

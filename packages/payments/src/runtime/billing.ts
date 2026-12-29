@@ -803,7 +803,6 @@ interface CoalescedLookupOutcome {
 
 interface InFlightCustomerLookup {
   readonly promise: Promise<CoalescedLookupOutcome>;
-  readonly seq: number;
 }
 
 interface DbBridgeState {
@@ -954,9 +953,9 @@ function createAiUsageBridge(
     customerId: string,
     now: number,
   ): void => {
-    bumpKey(state, key);
     state.negativeCache.delete(key);
     if (cacheMax <= 0 || cacheTtlMs <= 0) return;
+    bumpKey(state, key);
     state.positiveCache.delete(key);
     if (state.positiveCache.size >= cacheMax) {
       const oldest = state.positiveCache.keys().next().value;
@@ -966,8 +965,8 @@ function createAiUsageBridge(
   };
 
   const setCachedNegative = (state: DbBridgeState, key: string, now: number): void => {
-    bumpKey(state, key);
     if (cacheMax <= 0 || negativeCacheTtlMs <= 0) return;
+    bumpKey(state, key);
     state.positiveCache.delete(key);
     state.negativeCache.delete(key);
     if (state.negativeCache.size >= cacheMax) {
@@ -1051,7 +1050,7 @@ function createAiUsageBridge(
   // rejects or returns a malformed response, joined waiters fall back to their own
   // independent lookup rather than all failing/dropping together. If the owner's epoch
   // was invalidated while a lookup was in flight, re-resolve once so callers never
-  // meter an obsolete customer id or drop usage after an upgrade.
+  // meter an obsolete customer id.
   const coalescedLookupCustomerId = async (
     db: AiUsageBridgeDb,
     state: DbBridgeState,
@@ -1134,9 +1133,13 @@ function createAiUsageBridge(
           state.inFlightLookups.delete(cacheKey);
         }
       });
-    state.inFlightLookups.set(cacheKey, { promise, seq: lookupSeq });
+    state.inFlightLookups.set(cacheKey, { promise });
     const outcome = await promise;
-    if (allowInvalidatedRetry && outcome.res.status === 'found' && outcome.invalidated) {
+    if (
+      allowInvalidatedRetry &&
+      outcome.res.status === 'found' &&
+      (outcome.invalidated || versionOf(state, cacheKey) > outcome.postFillSeq)
+    ) {
       return reResolveAfterInvalidation();
     }
     return outcome.res.status === 'found' ? outcome.res.customerId : undefined;
@@ -1377,22 +1380,28 @@ function createAiUsageBridge(
     state.positiveCache.delete(cacheKey);
     state.negativeCache.delete(cacheKey);
     state.inFlightLookups.delete(cacheKey);
-    const freshRes = await lookupCustomerId(db, tenantId, ownerId, livemode).catch(
-      () => ({ status: 'malformed' }) as const,
-    );
-    const fresh = freshRes.status === 'found' ? freshRes.customerId : undefined;
-    const retried = Boolean(fresh && fresh !== customerId);
-    if (fresh && fresh !== customerId) {
-      try {
-        await send(fresh);
-        if (versionOf(state, cacheKey) <= retryVersion) {
-          setCachedPositive(state, cacheKey, fresh, Date.now());
+    let retried = false;
+    state.pendingLookups++;
+    try {
+      const freshRes = await lookupCustomerId(db, tenantId, ownerId, livemode).catch(
+        () => ({ status: 'malformed' }) as const,
+      );
+      const fresh = freshRes.status === 'found' ? freshRes.customerId : undefined;
+      retried = Boolean(fresh && fresh !== customerId);
+      if (fresh && fresh !== customerId) {
+        try {
+          await send(fresh);
+          if (versionOf(state, cacheKey) <= retryVersion) {
+            setCachedPositive(state, cacheKey, fresh, Date.now());
+          }
+          return;
+        } catch (err) {
+          if (!isMissingProviderCustomer(err)) throw err;
+          lastError = err;
         }
-        return;
-      } catch (err) {
-        if (!isMissingProviderCustomer(err)) throw err;
-        lastError = err;
       }
+    } finally {
+      state.pendingLookups--;
     }
     // Core swallows hook errors and logs the message, so it names the record.
     throw notMetered(
@@ -1416,49 +1425,57 @@ function createAiUsageBridge(
     state.positiveCache.delete(cacheKey);
     state.negativeCache.delete(cacheKey);
     state.inFlightLookups.delete(cacheKey);
-    const currentRes = await lookupCustomerId(db, tenantId, ownerId, livemode);
-    if (currentRes.status !== 'found') return skipped;
-    const current = currentRes.customerId;
-    const rejected = resubmitOptions.rejectedCustomerId ?? null;
-    if (rejected !== null && current === rejected) {
-      throw notMetered(
-        null,
-        record,
-        tenantId,
-        false,
-        `the billing customer still names the rejected provider customer ${rejected}; it is replaced on the next checkout or purchase`,
-      );
+    if (state.checkedAt === null) {
+      state.checkedAt = Date.now();
     }
-    const identifier = `${AI_USAGE_RESUBMIT_PREFIX}${current}:${record.id}`;
-    if (identifier.length > MAX_USAGE_IDENTIFIER_LENGTH) {
-      throw new PlumbusError(
-        ErrorCode.Validation,
-        `AI usage ${record.id} cannot be resubmitted: its identifier would exceed ${MAX_USAGE_IDENTIFIER_LENGTH} characters`,
-        { reason: 'payments_usage_identifier_too_long', aiCostRecordId: record.id },
-      );
-    }
+    state.pendingLookups++;
     try {
-      await recordUsage({
-        customerId: current,
-        eventName,
-        value,
-        identifier,
-        timestamp: record.timestamp,
-      });
-    } catch (err) {
-      if (!isMissingProviderCustomer(err)) throw err;
-      throw notMetered(
-        err,
-        record,
-        tenantId,
-        true,
-        `the provider has no customer ${current} either`,
-      );
+      const currentRes = await lookupCustomerId(db, tenantId, ownerId, livemode);
+      if (currentRes.status !== 'found') return skipped;
+      const current = currentRes.customerId;
+      const rejected = resubmitOptions.rejectedCustomerId ?? null;
+      if (rejected !== null && current === rejected) {
+        throw notMetered(
+          null,
+          record,
+          tenantId,
+          false,
+          `the billing customer still names the rejected provider customer ${rejected}; it is replaced on the next checkout or purchase`,
+        );
+      }
+      const identifier = `${AI_USAGE_RESUBMIT_PREFIX}${current}:${record.id}`;
+      if (identifier.length > MAX_USAGE_IDENTIFIER_LENGTH) {
+        throw new PlumbusError(
+          ErrorCode.Validation,
+          `AI usage ${record.id} cannot be resubmitted: its identifier would exceed ${MAX_USAGE_IDENTIFIER_LENGTH} characters`,
+          { reason: 'payments_usage_identifier_too_long', aiCostRecordId: record.id },
+        );
+      }
+      try {
+        await recordUsage({
+          customerId: current,
+          eventName,
+          value,
+          identifier,
+          timestamp: record.timestamp,
+        });
+      } catch (err) {
+        if (!isMissingProviderCustomer(err)) throw err;
+        throw notMetered(
+          err,
+          record,
+          tenantId,
+          true,
+          `the provider has no customer ${current} either`,
+        );
+      }
+      if (versionOf(state, cacheKey) <= resubmitVersion) {
+        setCachedPositive(state, cacheKey, current, Date.now());
+      }
+      return { status: 'resubmitted', customerId: current, identifier };
+    } finally {
+      state.pendingLookups--;
     }
-    if (versionOf(state, cacheKey) <= resubmitVersion) {
-      setCachedPositive(state, cacheKey, current, Date.now());
-    }
-    return { status: 'resubmitted', customerId: current, identifier };
   };
 
   const result: AiUsageBridge = Object.assign(bridge, { resubmit });
