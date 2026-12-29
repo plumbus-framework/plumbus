@@ -347,6 +347,232 @@ describe('registerCapabilityConsumers job security', () => {
 
     expect(db.update).toHaveBeenCalledTimes(1);
   });
+
+  it('claims and executes a queued job in 1 DB RTT via RETURNING without calling select', async () => {
+    const capabilities = new CapabilityRegistry();
+    const handlerSpy = vi.fn(async () => ({ done: true }));
+    capabilities.register(
+      defineCapability({
+        name: 'syncData',
+        domain: 'ops',
+        kind: 'job',
+        description: 'Sync data',
+        input: z.object({ id: z.string() }),
+        output: z.object({ done: z.boolean() }),
+        access: { public: true },
+        effects: { data: [], events: [], external: [] },
+        handler: handlerSpy,
+      }),
+    );
+    const consumers = new ConsumerRegistry();
+    const select = vi.fn();
+    const row: Record<string, unknown> = {
+      id: 'job-single-rtt',
+      capabilityDomain: 'ops',
+      capabilityName: 'syncData',
+      status: JobExecutionStatus.Queued,
+      inputJson: { id: 'x' },
+      outputJson: null,
+      errorJson: null,
+      authSnapshotJson: {
+        userId: 'real-user',
+        roles: ['admin'],
+        scopes: [],
+        provider: 'db',
+        tenantId: 'tenant-a',
+      },
+      tenantId: 'tenant-a',
+      correlationId: 'c1',
+      source: 'http',
+      createdAt: new Date(),
+      startedAt: null,
+      completedAt: null,
+    };
+    const db: any = {
+      select,
+      update: vi.fn().mockImplementation(() => ({
+        set: vi.fn().mockImplementation((vals: Record<string, unknown>) => ({
+          where: vi.fn().mockImplementation(() => {
+            let p: Promise<unknown> | undefined;
+            return {
+              returning: vi.fn().mockImplementation(async () => {
+                if (vals.status === JobExecutionStatus.Running) {
+                  if (row.status !== JobExecutionStatus.Queued) return [];
+                  Object.assign(row, vals);
+                  return [{ ...row }];
+                }
+                Object.assign(row, vals);
+                return [{ ...row }];
+              }),
+              then(resolve: (v: unknown) => unknown, reject?: (e: unknown) => unknown) {
+                p ??= Promise.resolve().then(() => {
+                  Object.assign(row, vals);
+                  return { rowCount: 1 };
+                });
+                return p.then(resolve, reject);
+              },
+            };
+          }),
+        })),
+      })),
+      insert: vi.fn().mockReturnValue({
+        values: vi.fn().mockReturnValue({ onConflictDoNothing: vi.fn(async () => {}) }),
+      }),
+      delete: vi.fn(),
+      execute: vi.fn(),
+      transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => fn(db)),
+    };
+
+    registerCapabilityConsumers({
+      capabilities,
+      consumers,
+      events: new EventRegistry(),
+      entities: new EntityRegistry(),
+      db,
+      config: { environment: 'test', queue: { visibilityTimeoutSec: 30 } } as never,
+    });
+
+    const consumer = consumers.getById('job:ops:syncData');
+    await consumer?.handler({
+      id: 'env-single-rtt',
+      eventType: 'job.ops.syncData',
+      version: '1',
+      occurredAt: new Date(),
+      actor: 'system',
+      correlationId: 'c1',
+      payload: {
+        jobExecutionId: 'job-single-rtt',
+        input: { id: 'x' },
+        capability: { domain: 'ops', name: 'syncData' },
+        source: 'http',
+      },
+    });
+
+    expect(handlerSpy).toHaveBeenCalledTimes(1);
+    expect(select).not.toHaveBeenCalled();
+    expect(row.status).toBe(JobExecutionStatus.Completed);
+  });
+
+  it('prevents duplicate execution under concurrent double-claim race on the same job', async () => {
+    const capabilities = new CapabilityRegistry();
+    const handlerSpy = vi.fn(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      return { done: true };
+    });
+    capabilities.register(
+      defineCapability({
+        name: 'syncData',
+        domain: 'ops',
+        kind: 'job',
+        description: 'Sync data',
+        input: z.object({ id: z.string() }),
+        output: z.object({ done: z.boolean() }),
+        access: { public: true },
+        effects: { data: [], events: [], external: [] },
+        handler: handlerSpy,
+      }),
+    );
+    const consumers = new ConsumerRegistry();
+    const row: Record<string, unknown> = {
+      id: 'job-race',
+      capabilityDomain: 'ops',
+      capabilityName: 'syncData',
+      status: JobExecutionStatus.Queued,
+      inputJson: { id: 'x' },
+      outputJson: null,
+      errorJson: null,
+      authSnapshotJson: {
+        userId: 'real-user',
+        roles: ['admin'],
+        scopes: [],
+        provider: 'db',
+        tenantId: 'tenant-a',
+      },
+      tenantId: 'tenant-a',
+      correlationId: 'c1',
+      source: 'http',
+      createdAt: new Date(),
+      startedAt: null,
+      completedAt: null,
+    };
+    const db: any = {
+      select: vi.fn().mockReturnValue({
+        from: vi.fn().mockReturnValue({
+          where: vi.fn().mockReturnValue({
+            limit: vi.fn().mockImplementation(async () => [{ ...row }]),
+          }),
+        }),
+      }),
+      update: vi.fn().mockImplementation(() => ({
+        set: vi.fn().mockImplementation((vals: Record<string, unknown>) => ({
+          where: vi.fn().mockImplementation(() => {
+            let p: Promise<unknown> | undefined;
+            return {
+              returning: vi.fn().mockImplementation(async () => {
+                if (vals.status === JobExecutionStatus.Running) {
+                  if (row.status !== JobExecutionStatus.Queued) return [];
+                  Object.assign(row, vals);
+                  return [{ ...row }];
+                }
+                Object.assign(row, vals);
+                return [{ ...row }];
+              }),
+              then(resolve: (v: unknown) => unknown, reject?: (e: unknown) => unknown) {
+                p ??= Promise.resolve().then(() => {
+                  Object.assign(row, vals);
+                  return { rowCount: 1 };
+                });
+                return p.then(resolve, reject);
+              },
+            };
+          }),
+        })),
+      })),
+      insert: vi.fn().mockReturnValue({
+        values: vi.fn().mockReturnValue({ onConflictDoNothing: vi.fn(async () => {}) }),
+      }),
+      delete: vi.fn(),
+      execute: vi.fn(),
+      transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => fn(db)),
+    };
+
+    registerCapabilityConsumers({
+      capabilities,
+      consumers,
+      events: new EventRegistry(),
+      entities: new EntityRegistry(),
+      db,
+      config: { environment: 'test', queue: { visibilityTimeoutSec: 30 } } as never,
+    });
+
+    const consumer = consumers.getById('job:ops:syncData');
+    if (!consumer) throw new Error('job consumer not registered');
+    const env = {
+      id: 'env-race',
+      eventType: 'job.ops.syncData',
+      version: '1',
+      occurredAt: new Date(),
+      actor: 'system',
+      correlationId: 'c1',
+      payload: {
+        jobExecutionId: 'job-race',
+        input: { id: 'x' },
+        capability: { domain: 'ops', name: 'syncData' },
+        source: 'http',
+      },
+    };
+
+    const outcomes = await Promise.allSettled([consumer.handler(env), consumer.handler(env)]);
+    const fulfilled = outcomes.filter((o) => o.status === 'fulfilled');
+    const rejected = outcomes.filter((o) => o.status === 'rejected');
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect((rejected[0] as PromiseRejectedResult).reason).toMatchObject({
+      message: expect.stringContaining('claim failed — will retry'),
+      metadata: { deliveryDeferred: true },
+    });
+    expect(handlerSpy).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('registerCapabilityConsumers onCapabilityError', () => {

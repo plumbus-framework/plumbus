@@ -276,47 +276,13 @@ export function registerCapabilityConsumers(opts: RegisterCapabilityConsumersOpt
           const payload = envelope.payload as JobQueuePayload;
           const started = Date.now();
 
-          const record = await jobs.getById(payload.jobExecutionId);
-          if (!record) {
-            throw new Error(`Job execution "${payload.jobExecutionId}" not found`);
-          }
-          if (
-            record.capabilityDomain !== cap.domain ||
-            record.capabilityName !== cap.name ||
-            payload.capability.domain !== cap.domain ||
-            payload.capability.name !== cap.name
-          ) {
-            await jobs.markFailed(payload.jobExecutionId, {
-              code: 'capability_mismatch',
-              message: 'Job capability mismatch at dequeue',
-            });
-            throw new Error('Job capability mismatch at dequeue');
-          }
-
-          const auth = record.authSnapshotJson;
-          if (!auth) {
-            await jobs.markFailed(payload.jobExecutionId, {
-              code: 'missing_auth_snapshot',
-              message: 'Job auth snapshot missing at dequeue',
-            });
-            throw new Error('Job auth snapshot missing at dequeue');
-          }
-
-          const authz = evaluateAccess(cap.access, auth);
-          if (!authz.allowed) {
-            await jobs.markFailed(payload.jobExecutionId, {
-              code: 'forbidden',
-              message: authz.reason ?? 'Job access denied at dequeue',
-            });
-            throw new Error(authz.reason ?? 'Job access denied');
-          }
-
           const staleAfterMs = (opts.config.queue?.visibilityTimeoutSec ?? 30) * 1000;
           throwIfAbandoned(signal);
-          const { result: claimResult, claimedAt } = await jobs.claimForExecution(
-            payload.jobExecutionId,
-            staleAfterMs,
-          );
+          const {
+            result: claimResult,
+            claimedAt,
+            record: claimedRecord,
+          } = await jobs.claimForExecution(payload.jobExecutionId, staleAfterMs);
           const fence = { claimedAt };
           if (claimResult === JobClaimResult.Claimed && signal?.aborted && claimedAt) {
             // Shutdown between claim and execution: nothing ran, so hand the job back for
@@ -335,6 +301,53 @@ export function registerCapabilityConsumers(opts: RegisterCapabilityConsumersOpt
               `Job "${payload.jobExecutionId}" claim failed — will retry`,
               { deliveryDeferred: true },
             );
+          }
+
+          const record = claimedRecord ?? (await jobs.getById(payload.jobExecutionId));
+          if (!record) {
+            throw new Error(`Job execution "${payload.jobExecutionId}" not found`);
+          }
+          if (
+            record.capabilityDomain !== cap.domain ||
+            record.capabilityName !== cap.name ||
+            payload.capability.domain !== cap.domain ||
+            payload.capability.name !== cap.name
+          ) {
+            await jobs.markFailed(
+              payload.jobExecutionId,
+              {
+                code: 'capability_mismatch',
+                message: 'Job capability mismatch at dequeue',
+              },
+              fence,
+            );
+            throw new Error('Job capability mismatch at dequeue');
+          }
+
+          const auth = record.authSnapshotJson;
+          if (!auth) {
+            await jobs.markFailed(
+              payload.jobExecutionId,
+              {
+                code: 'missing_auth_snapshot',
+                message: 'Job auth snapshot missing at dequeue',
+              },
+              fence,
+            );
+            throw new Error('Job auth snapshot missing at dequeue');
+          }
+
+          const authz = evaluateAccess(cap.access, auth);
+          if (!authz.allowed) {
+            await jobs.markFailed(
+              payload.jobExecutionId,
+              {
+                code: 'forbidden',
+                message: authz.reason ?? 'Job access denied at dequeue',
+              },
+              fence,
+            );
+            throw new Error(authz.reason ?? 'Job access denied');
           }
 
           const ctx = buildConsumerContext(

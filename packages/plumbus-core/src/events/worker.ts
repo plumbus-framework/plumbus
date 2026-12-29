@@ -230,7 +230,7 @@ export function createEventWorker(config: WorkerConfig) {
         await deadLetter(envelope, undefined, 0, 'unrouted', 'No matching local consumer');
       return;
     }
-    for (const consumer of matched) {
+    async function deliverToConsumer(consumer: (typeof matched)[number]): Promise<void> {
       const policy = resolveRetryPolicy(consumer.retry, {
         ...defaults,
         maxAttempts: consumer.maxRetries ?? defaults.maxAttempts,
@@ -240,7 +240,7 @@ export function createEventWorker(config: WorkerConfig) {
       // Idempotency guard
       const alreadyProcessed = await idempotency.isProcessed(envelope.id, consumer.id);
       assertLive();
-      if (alreadyProcessed) continue;
+      if (alreadyProcessed) return;
 
       let lastError: string | undefined;
       let attempt = 0;
@@ -318,6 +318,34 @@ export function createEventWorker(config: WorkerConfig) {
           }
         }
       }
+    }
+
+    if (matched.length === 1) {
+      const only = matched[0];
+      if (only) {
+        await deliverToConsumer(only);
+      }
+      return;
+    }
+
+    const results = await Promise.allSettled(
+      matched.map((consumer) => deliverToConsumer(consumer)),
+    );
+    const rejections = results
+      .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
+      .map((result) => result.reason);
+    if (rejections.length === 1) {
+      throw rejections[0];
+    }
+    if (rejections.length > 1) {
+      const abandoned = rejections.find((reason) => signal.aborted && reason === signal.reason);
+      if (abandoned !== undefined) throw abandoned;
+      const deferred = rejections.find((reason) => isDeferredDelivery(reason));
+      if (deferred !== undefined) throw deferred;
+      throw new AggregateError(
+        rejections,
+        `Event delivery failed for ${rejections.length} consumers`,
+      );
     }
   }
 

@@ -103,12 +103,21 @@ describe('InMemoryQueue', () => {
   });
 });
 
-// Minimal Redis client over in-memory lists so the lease-renewal timer can be
-// tested without a live Redis server. Only the scripts createRedisQueue uses
-// are implemented.
-function createFakeRedisClient(): RedisClient & { renewCount: () => number } {
+// Minimal Redis client over in-memory lists so the lease-renewal timer,
+// batch claiming, drain-while-full, backoff, and shutdown can be tested
+// without a live Redis server.
+function createFakeRedisClient(): RedisClient & {
+  renewCount: () => number;
+  claimBatchCalls: () => number[];
+  failNextEval: (count: number) => void;
+  failNextLrem: (count: number) => void;
+  lists: Map<string, string[]>;
+} {
   const lists = new Map<string, string[]>();
   let renews = 0;
+  const batchLimits: number[] = [];
+  let evalFailuresRemaining = 0;
+  let lremFailuresRemaining = 0;
   const list = (key: string): string[] => {
     let entries = lists.get(key);
     if (!entries) {
@@ -118,11 +127,16 @@ function createFakeRedisClient(): RedisClient & { renewCount: () => number } {
     return entries;
   };
   return {
+    lists,
     async lpush(key, ...values) {
       list(key).unshift(...values);
       return values.length;
     },
     async lrem(key, count, value) {
+      if (lremFailuresRemaining > 0) {
+        lremFailuresRemaining--;
+        throw new Error('Redis connection dropped on LREM');
+      }
       const entries = list(key);
       let removed = 0;
       while (removed < count) {
@@ -137,6 +151,10 @@ function createFakeRedisClient(): RedisClient & { renewCount: () => number } {
       return list(key).slice(start, stop === -1 ? undefined : stop + 1);
     },
     async eval(script, options) {
+      if (evalFailuresRemaining > 0) {
+        evalFailuresRemaining--;
+        throw new Error('Redis connection dropped on EVAL');
+      }
       const keys = options.keys.map(list);
       if (script === RedisQueueScripts.claim) {
         const pending = keys[0];
@@ -153,6 +171,29 @@ function createFakeRedisClient(): RedisClient & { renewCount: () => number } {
         pending.pop();
         return wrapped;
       }
+      if (script === RedisQueueScripts.claimBatch) {
+        const pending = keys[0];
+        const processing = keys[1];
+        if (!pending || !processing) throw new Error('missing claimBatch keys');
+        const limit = Number(options.arguments[0]) || 0;
+        batchLimits.push(limit);
+        const deliveryPrefix = options.arguments[1] ?? '';
+        const now = Date.now();
+        const claimed: string[] = [];
+        for (let i = 1; i <= limit; i++) {
+          const raw = pending.at(-1);
+          if (raw === undefined) break;
+          const wrapped = JSON.stringify({
+            envelope: raw,
+            dequeuedAt: now,
+            deliveryId: `${deliveryPrefix}:${i}`,
+          });
+          processing.unshift(wrapped);
+          pending.pop();
+          claimed.push(wrapped);
+        }
+        return claimed;
+      }
       if (script === RedisQueueScripts.renew) {
         const processing = keys[0];
         if (!processing) throw new Error('missing renew key');
@@ -167,11 +208,40 @@ function createFakeRedisClient(): RedisClient & { renewCount: () => number } {
         processing[index] = updated;
         return updated;
       }
-      if (script === RedisQueueScripts.reclaim) return 0;
+      if (script === RedisQueueScripts.reclaim) {
+        const processing = keys[0];
+        const pending = keys[1];
+        if (!processing || !pending) return 0;
+        const timeout = Number(options.arguments[0]);
+        const now = Date.now();
+        const kept: string[] = [];
+        let moved = 0;
+        for (const entry of processing) {
+          const decoded = JSON.parse(entry) as { envelope?: string; dequeuedAt?: number };
+          if (!decoded.dequeuedAt || now - decoded.dequeuedAt >= timeout) {
+            pending.unshift(decoded.envelope ?? entry);
+            moved++;
+          } else {
+            kept.push(entry);
+          }
+        }
+        if (moved > 0) {
+          processing.length = 0;
+          processing.push(...kept);
+        }
+        return moved;
+      }
       throw new Error('unexpected queue script');
     },
     async quit() {},
     renewCount: () => renews,
+    claimBatchCalls: () => [...batchLimits],
+    failNextEval: (count: number) => {
+      evalFailuresRemaining = count;
+    },
+    failNextLrem: (count: number) => {
+      lremFailuresRemaining = count;
+    },
   };
 }
 
@@ -219,13 +289,14 @@ describe('RedisQueue lease renewal', () => {
     await queue.close();
   });
 
-  it('drains multiple queued messages in a single poll tick up to maxBatchPerTick', async () => {
+  it('drains full batches continuously without waiting another pollIntervalMs', async () => {
     const client = createFakeRedisClient();
     const queue = createRedisQueue(client, {
       prefix: 'batch',
       ownsClient: false,
       pollIntervalMs: 1000,
       maxBatchPerTick: 3,
+      concurrency: 3,
     });
     const received: string[] = [];
     queue.subscribe(async (envelope) => {
@@ -236,14 +307,166 @@ describe('RedisQueue lease renewal', () => {
       await queue.publish(makeEnvelope({ id: `evt-${i}` }));
     }
 
-    // One poll tick drains up to maxBatchPerTick (3), not just 1.
+    // First poll tick drains up to maxBatchPerTick (3), then immediately schedules the next drain.
     await vi.advanceTimersByTimeAsync(1000);
     expect(received).toEqual(['evt-1', 'evt-2', 'evt-3']);
 
-    // Next poll tick drains the remaining 2.
-    await vi.advanceTimersByTimeAsync(1000);
+    // Immediate drain runs right away without waiting another 1000ms pollIntervalMs.
+    await vi.advanceTimersByTimeAsync(1);
     expect(received).toEqual(['evt-1', 'evt-2', 'evt-3', 'evt-4', 'evt-5']);
+    expect(client.claimBatchCalls()).toEqual([3, 3]);
+    expect(await client.lrange('batch:processing', 0, -1)).toEqual([]);
 
     await queue.close();
+  });
+
+  it('delivers messages concurrently up to configured concurrency with independent lease renewals', async () => {
+    const client = createFakeRedisClient();
+    const queue = createRedisQueue(client, {
+      prefix: 'concurrent',
+      ownsClient: false,
+      pollIntervalMs: 100,
+      maxBatchPerTick: 8,
+      concurrency: 4,
+      visibilityTimeoutSec: 3,
+    });
+
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const resolvers: Array<() => void> = [];
+    const received: string[] = [];
+
+    queue.subscribe(async (envelope) => {
+      received.push(envelope.id);
+      inFlight += 1;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      await new Promise<void>((resolve) => {
+        resolvers.push(() => {
+          inFlight -= 1;
+          resolve();
+        });
+      });
+    });
+
+    for (let i = 1; i <= 6; i++) {
+      await queue.publish(makeEnvelope({ id: `evt-${i}` }));
+    }
+
+    // First poll claims 4 concurrently (chunkSize = min(8, 4)).
+    await vi.advanceTimersByTimeAsync(100);
+    expect(peakInFlight).toBe(4);
+    expect(inFlight).toBe(4);
+
+    // Advance 1s (visibilityTimeoutMs / 3) so all 4 in-flight messages renew their leases.
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(client.renewCount()).toBe(4);
+
+    // Release first wave of 4 -> second wave of 2 starts immediately within the same tick.
+    while (resolvers.length > 0) resolvers.shift()?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(inFlight).toBe(2);
+
+    // Release remaining 2 -> all 6 acked cleanly.
+    while (resolvers.length > 0) resolvers.shift()?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(received).toHaveLength(6);
+    expect(await client.lrange('concurrent:processing', 0, -1)).toEqual([]);
+
+    await queue.close();
+  });
+
+  it('backs off cleanly on Redis errors mid-batch without tight-looping and recovers unacked messages', async () => {
+    const client = createFakeRedisClient();
+    const logger = { warn: vi.fn(), error: vi.fn() };
+    const queue = createRedisQueue(client, {
+      prefix: 'backoff',
+      ownsClient: false,
+      pollIntervalMs: 100,
+      reclaimIntervalMs: 100,
+      visibilityTimeoutSec: 1,
+      maxBatchPerTick: 2,
+      concurrency: 2,
+      logger,
+    });
+    const received: string[] = [];
+    queue.subscribe(async (envelope) => {
+      received.push(envelope.id);
+    });
+
+    for (let i = 1; i <= 4; i++) {
+      await queue.publish(makeEnvelope({ id: `evt-${i}` }));
+    }
+
+    // Drop Redis on the first LREM (mid-batch after delivery of evt-1 & evt-2).
+    client.failNextLrem(1);
+    await vi.advanceTimersByTimeAsync(100);
+    // One of the two messages failed to ack and remains safely in :processing for reclaim.
+    expect(await client.lrange('backoff:processing', 0, -1)).toHaveLength(1);
+    // Drain stopped immediately instead of tight-looping into evt-3 & evt-4.
+    expect(received).toEqual(['evt-1', 'evt-2']);
+    expect(logger.error).toHaveBeenCalledTimes(1);
+
+    // Advance past visibilityTimeout (1s) so reclaim moves the unacked message back and all drain.
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(await client.lrange('backoff:pending', 0, -1)).toEqual([]);
+    expect(await client.lrange('backoff:processing', 0, -1)).toEqual([]);
+    expect(new Set(received)).toEqual(new Set(['evt-1', 'evt-2', 'evt-3', 'evt-4']));
+
+    await queue.close();
+  });
+
+  it('waits for concurrent in-flight handlers during close() and leaves zero timers behind', async () => {
+    const client = createFakeRedisClient();
+    const queue = createRedisQueue(client, {
+      prefix: 'shutdown',
+      ownsClient: false,
+      pollIntervalMs: 50,
+      maxBatchPerTick: 2,
+      concurrency: 2,
+      visibilityTimeoutSec: 1,
+      shutdownTimeoutMs: 500,
+    });
+
+    const resolvers: Array<() => void> = [];
+    const completed: string[] = [];
+    queue.subscribe(async (envelope) => {
+      await new Promise<void>((resolve) => {
+        resolvers.push(() => {
+          completed.push(envelope.id);
+          resolve();
+        });
+      });
+    });
+
+    for (let i = 1; i <= 6; i++) {
+      await queue.publish(makeEnvelope({ id: `evt-${i}` }));
+    }
+
+    await vi.advanceTimersByTimeAsync(50);
+    expect(resolvers).toHaveLength(2);
+
+    let closed = false;
+    const closePromise = queue.close().then(() => {
+      closed = true;
+    });
+    // Still waiting for the 2 in-flight handlers before shutdownTimeoutMs.
+    await vi.advanceTimersByTimeAsync(100);
+    expect(closed).toBe(false);
+
+    // Finish in-flight handlers -> close completes promptly without draining the remaining 4.
+    while (resolvers.length > 0) resolvers.shift()?.();
+    await closePromise;
+    expect(closed).toBe(true);
+    expect(completed).toEqual(['evt-1', 'evt-2']);
+    expect(await client.lrange('shutdown:processing', 0, -1)).toEqual([]);
+    expect(await client.lrange('shutdown:pending', 0, -1)).toHaveLength(4);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('rejects invalid concurrency values', () => {
+    const client = createFakeRedisClient();
+    expect(() => createRedisQueue(client, { concurrency: 0 })).toThrow('concurrency');
+    expect(() => createRedisQueue(client, { concurrency: -4 })).toThrow('concurrency');
+    expect(() => createRedisQueue(client, { concurrency: Number.NaN })).toThrow('concurrency');
   });
 });

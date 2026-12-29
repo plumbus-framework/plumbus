@@ -109,6 +109,8 @@ export interface RedisQueueOptions extends Partial<RedisQueueConfig> {
   ownsClient?: boolean;
   /** Maximum messages drained per poll tick while queue is non-empty (default: 50). */
   maxBatchPerTick?: number;
+  /** Maximum messages claimed and delivered concurrently within a poll batch (default: 16). */
+  concurrency?: number;
   logger?: Pick<LoggerService, 'error' | 'warn'>;
 }
 
@@ -159,6 +161,22 @@ local wrapped = cjson.encode({ envelope = raw, dequeuedAt = now, deliveryId = AR
 redis.call('LPUSH', KEYS[2], wrapped)
 redis.call('RPOP', KEYS[1])
 return wrapped
+`,
+  claimBatch: `${listCheck}
+local count = tonumber(ARGV[1])
+if not count or count <= 0 then return {} end
+local clock = redis.call('TIME')
+local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+local claimed = {}
+for i = 1, count do
+  local raw = redis.call('LINDEX', KEYS[1], -1)
+  if not raw then break end
+  local wrapped = cjson.encode({ envelope = raw, dequeuedAt = now, deliveryId = ARGV[2] .. ':' .. i })
+  redis.call('LPUSH', KEYS[2], wrapped)
+  redis.call('RPOP', KEYS[1])
+  claimed[#claimed + 1] = wrapped
+end
+return claimed
 `,
   transfer: `${listCheck}
 for _, entry in ipairs(redis.call('LRANGE', KEYS[1], 0, -1)) do
@@ -246,6 +264,13 @@ export function createRedisQueue(client: RedisClient, config?: RedisQueueOptions
   const reclaimIntervalMs = config?.reclaimIntervalMs ?? Math.min(visibilityTimeoutMs, 5000);
   const shutdownTimeoutMs = config?.shutdownTimeoutMs ?? 5000;
   const maxBatchPerTick = Math.max(1, Math.floor(config?.maxBatchPerTick ?? 50));
+  if (
+    config?.concurrency !== undefined &&
+    (!Number.isFinite(config.concurrency) || config.concurrency < 1)
+  ) {
+    throw new DataValidationError('Queue concurrency must be a positive finite number');
+  }
+  const concurrency = Math.max(1, Math.floor(config?.concurrency ?? 16));
   for (const value of [pollIntervalMs, visibilityTimeoutMs, reclaimIntervalMs, shutdownTimeoutMs]) {
     if (!z.number().finite().positive().safeParse(value).success) {
       throw new DataValidationError('Queue timing values must be positive finite numbers');
@@ -258,13 +283,34 @@ export function createRedisQueue(client: RedisClient, config?: RedisQueueOptions
   const subscribers: Array<(envelope: EventEnvelope) => Promise<void>> = [];
   let closed = false;
   let pollTimer: ReturnType<typeof setInterval> | undefined;
+  let drainImmediate: ReturnType<typeof setImmediate> | undefined;
+  let drainTimeout: ReturnType<typeof setTimeout> | undefined;
+  let consecutiveDrains = 0;
   let activePoll: Promise<void> | undefined;
-  let activeRenewal: ReturnType<typeof setInterval> | undefined;
+  const activeRenewals = new Set<ReturnType<typeof setInterval>>();
   let nextReclaim = 0;
   let lastErrorLog = -Infinity;
   let nextPoll = 0;
   let failures = 0;
   let closePromise: Promise<void> | undefined;
+
+  function clearDrainTimers(): void {
+    if (drainImmediate !== undefined) {
+      clearImmediate(drainImmediate);
+      drainImmediate = undefined;
+    }
+    if (drainTimeout !== undefined) {
+      clearTimeout(drainTimeout);
+      drainTimeout = undefined;
+    }
+  }
+
+  function clearAllRenewals(): void {
+    for (const timer of activeRenewals) {
+      clearInterval(timer);
+    }
+    activeRenewals.clear();
+  }
 
   function report(operation: string): void {
     failures++;
@@ -288,80 +334,155 @@ export function createRedisQueue(client: RedisClient, config?: RedisQueueOptions
     });
   }
 
-  async function pollOnce(): Promise<void> {
+  async function claimMessages(limit: number): Promise<string[]> {
+    if (limit <= 1) {
+      const claimed = await evaluate(RedisQueueScripts.claim, {
+        keys: [queueKey, processingKey],
+        arguments: [String(Date.now()), crypto.randomUUID()],
+      });
+      return typeof claimed === 'string' ? [claimed] : [];
+    }
+    const claimed = await evaluate(RedisQueueScripts.claimBatch, {
+      keys: [queueKey, processingKey],
+      arguments: [String(limit), crypto.randomUUID()],
+    });
+    if (Array.isArray(claimed)) {
+      return claimed.filter((item): item is string => typeof item === 'string');
+    }
+    // Compatibility fallback for mock Redis clients that only implement RedisQueueScripts.claim.
+    const single = await evaluate(RedisQueueScripts.claim, {
+      keys: [queueKey, processingKey],
+      arguments: [String(Date.now()), crypto.randomUUID()],
+    });
+    return typeof single === 'string' ? [single] : [];
+  }
+
+  async function deliverOne(initialRaw: string): Promise<boolean> {
+    let raw = initialRaw;
+    let decoded: unknown;
+    try {
+      decoded = JSON.parse(unwrapEnvelope(raw));
+    } catch {
+      decoded = undefined;
+    }
+    const parsed = envelopeSchema.safeParse(decoded);
+    if (!parsed.success) {
+      await evaluate(RedisQueueScripts.transfer, {
+        keys: [processingKey, `${prefix}:invalid`],
+        arguments: [raw, unwrapEnvelope(raw)],
+      });
+      logger.warn('Invalid queue envelope quarantined', { prefix });
+      return true;
+    }
+    const envelope = { ...parsed.data, payload: parsed.data.payload } as EventEnvelope;
+    let lost = false;
+    let renewing: Promise<void> | undefined;
+    const renewalTimer = setInterval(() => {
+      if (renewing || closed || lost) return;
+      renewing = (async () => {
+        const updated = await evaluate(RedisQueueScripts.renew, {
+          keys: [processingKey],
+          arguments: [raw],
+        });
+        if (typeof updated === 'string') raw = updated;
+        else lost = true;
+      })()
+        .catch(() => {
+          lost = true;
+          report('renew');
+        })
+        .finally(() => {
+          renewing = undefined;
+        });
+    }, leaseRenewalIntervalMs(visibilityTimeoutMs));
+    activeRenewals.add(renewalTimer);
+    let results: PromiseSettledResult<void>[];
+    try {
+      results = await Promise.allSettled([...subscribers].map((handler) => handler(envelope)));
+    } finally {
+      clearInterval(renewalTimer);
+      activeRenewals.delete(renewalTimer);
+      await renewing;
+    }
+    if (!lost && results.length > 0 && results.every((result) => result.status === 'fulfilled')) {
+      await client.lrem(processingKey, 1, raw);
+      return true;
+    }
+    return false;
+  }
+
+  async function pollOnce(): Promise<boolean> {
     try {
       await recoverStaleProcessing();
-      for (let processed = 0; processed < maxBatchPerTick; processed += 1) {
-        if (closed || subscribers.length === 0) return;
-        const claimed = await evaluate(RedisQueueScripts.claim, {
-          keys: [queueKey, processingKey],
-          arguments: [String(Date.now()), crypto.randomUUID()],
-        });
-        if (typeof claimed !== 'string') {
+      let processed = 0;
+      while (processed < maxBatchPerTick) {
+        if (closed || subscribers.length === 0) return false;
+        const chunkSize = Math.min(maxBatchPerTick - processed, concurrency);
+        const claimed = await claimMessages(chunkSize);
+        if (claimed.length === 0) {
           failures = 0;
-          return;
+          return false;
         }
-        let raw = claimed;
-        let decoded: unknown;
-        try {
-          decoded = JSON.parse(unwrapEnvelope(raw));
-        } catch {
-          decoded = undefined;
+        processed += claimed.length;
+        const outcomes = await Promise.allSettled(claimed.map((raw) => deliverOne(raw)));
+        if (outcomes.some((outcome) => outcome.status === 'rejected')) {
+          report('poll');
+          return false;
         }
-        const parsed = envelopeSchema.safeParse(decoded);
-        if (!parsed.success) {
-          await evaluate(RedisQueueScripts.transfer, {
-            keys: [processingKey, `${prefix}:invalid`],
-            arguments: [raw, unwrapEnvelope(raw)],
-          });
-          logger.warn('Invalid queue envelope quarantined', { prefix });
-          continue;
-        }
-        const envelope = { ...parsed.data, payload: parsed.data.payload } as EventEnvelope;
-        let lost = false;
-        let renewing: Promise<void> | undefined;
-        const renewalTimer = setInterval(() => {
-          if (renewing || closed || lost) return;
-          renewing = (async () => {
-            const updated = await evaluate(RedisQueueScripts.renew, {
-              keys: [processingKey],
-              arguments: [raw],
-            });
-            if (typeof updated === 'string') raw = updated;
-            else lost = true;
-          })()
-            .catch(() => {
-              lost = true;
-              report('renew');
-            })
-            .finally(() => {
-              renewing = undefined;
-            });
-        }, leaseRenewalIntervalMs(visibilityTimeoutMs));
-        activeRenewal = renewalTimer;
-        let results: PromiseSettledResult<void>[];
-        try {
-          results = await Promise.allSettled([...subscribers].map((handler) => handler(envelope)));
-        } finally {
-          clearInterval(renewalTimer);
-          activeRenewal = undefined;
-          await renewing;
-        }
-        if (
-          !lost &&
-          results.length > 0 &&
-          results.every((result) => result.status === 'fulfilled')
-        ) {
-          await client.lrem(processingKey, 1, raw);
-          failures = 0;
-        } else {
+        if (outcomes.some((outcome) => outcome.status === 'fulfilled' && outcome.value === false)) {
           report('delivery');
-          return;
+          return false;
+        }
+        failures = 0;
+        if (claimed.length < chunkSize) {
+          return false;
         }
       }
+      return !closed && subscribers.length > 0 && processed >= maxBatchPerTick;
     } catch {
       report('poll');
+      return false;
     }
+  }
+
+  function scheduleDrain(): void {
+    if (
+      closed ||
+      subscribers.length === 0 ||
+      drainImmediate !== undefined ||
+      drainTimeout !== undefined
+    ) {
+      return;
+    }
+    consecutiveDrains += 1;
+    if (consecutiveDrains % 10 === 0) {
+      drainTimeout = setTimeout(() => {
+        drainTimeout = undefined;
+        triggerPoll();
+      }, 0);
+    } else {
+      drainImmediate = setImmediate(() => {
+        drainImmediate = undefined;
+        triggerPoll();
+      });
+    }
+  }
+
+  function triggerPoll(): void {
+    if (activePoll || closed || subscribers.length === 0 || Date.now() < nextPoll) return;
+    activePoll = pollOnce()
+      .then((shouldDrain) => {
+        activePoll = undefined;
+        if (shouldDrain && !closed && subscribers.length > 0 && Date.now() >= nextPoll) {
+          scheduleDrain();
+        } else {
+          consecutiveDrains = 0;
+        }
+      })
+      .catch(() => {
+        activePoll = undefined;
+        consecutiveDrains = 0;
+      });
   }
 
   return {
@@ -373,33 +494,38 @@ export function createRedisQueue(client: RedisClient, config?: RedisQueueOptions
       if (closed) throw new DataInternalError('Queue is closed');
       subscribers.push(handler);
       pollTimer ??= setInterval(() => {
-        if (!activePoll && !closed && subscribers.length > 0 && Date.now() >= nextPoll) {
-          activePoll = pollOnce().finally(() => {
-            activePoll = undefined;
-          });
-        }
+        triggerPoll();
       }, pollIntervalMs);
       return () => {
         const index = subscribers.indexOf(handler);
         if (index >= 0) subscribers.splice(index, 1);
+        if (subscribers.length === 0) {
+          clearDrainTimers();
+          consecutiveDrains = 0;
+        }
       };
     },
     close() {
       closePromise ??= (async () => {
         closed = true;
         clearInterval(pollTimer);
-        clearInterval(activeRenewal);
-        activeRenewal = undefined;
+        pollTimer = undefined;
+        clearDrainTimers();
+        clearAllRenewals();
         let timeout: ReturnType<typeof setTimeout> | undefined;
         try {
-          await Promise.race([
-            activePoll,
-            new Promise<void>((resolve) => {
-              timeout = setTimeout(resolve, shutdownTimeoutMs);
-            }),
-          ]);
+          if (activePoll) {
+            await Promise.race([
+              activePoll,
+              new Promise<void>((resolve) => {
+                timeout = setTimeout(resolve, shutdownTimeoutMs);
+              }),
+            ]);
+          }
         } finally {
           clearTimeout(timeout);
+          clearDrainTimers();
+          clearAllRenewals();
         }
         subscribers.length = 0;
         if (ownsClient) await client.quit();
