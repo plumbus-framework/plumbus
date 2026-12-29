@@ -1981,7 +1981,7 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     if (tzSeedClaim.status === 'new') {
       await r9Store.complete(
         tzSeedKey,
-        { success: true, data: { iso: `${tzIso}+08:00` } },
+        { iso: `${tzIso}+08:00` },
         { leaseToken: tzSeedClaim.leaseToken, ttlMs: 60_000 },
       );
     }
@@ -2028,7 +2028,7 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     if (sabSeedClaim.status === 'new') {
       await r9Store.complete(
         sabSeedKey,
-        { success: true, data: { tag: 'sab-ok' } },
+        { tag: 'sab-ok' },
         { leaseToken: sabSeedClaim.leaseToken, ttlMs: 60_000 },
       );
     }
