@@ -145,7 +145,7 @@ export interface GuardState {
     content: string;
     refusalReason?: 'off_topic' | 'unsafe' | 'asking_for_action' | 'pii_request' | null;
   }>;
-  /** Pre-loaded session row attached by runChatTurn so behavioral guards avoid redundant loadSession calls. */
+  /** Fresh session row loaded by behavioralPreGuard so behavioralPostGuard can skip redundant reads on no-trigger turns. */
   session?: ChatSessionRow;
   /** Turn-scoped cache of cross-session user behavioral keys loaded by behavioralPreGuard. */
   cachedMergedUserBehavioralState?: Record<string, unknown>;

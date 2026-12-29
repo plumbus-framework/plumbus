@@ -176,11 +176,23 @@ export function truncateJson(value: unknown, maxBytes: number): string {
   const json = safeJsonStringify(value);
   if (byteLength(json) <= maxBytes) return json;
 
-  let preview = surrogateSafeSlice(json, maxBytes - TRUNCATED_ENVELOPE_OVERHEAD);
-  while (preview.length > 0) {
-    const candidate = safeJsonStringify({ truncated: true, preview });
-    if (byteLength(candidate) <= maxBytes) return candidate;
-    preview = surrogateSafeSlice(preview, Math.floor(preview.length / 2));
+  // Every UTF-16 code unit in `preview` encodes to >= 1 UTF-8 byte in JSON, so
+  // any length > maxBytes - TRUNCATED_ENVELOPE_OVERHEAD is guaranteed to exceed
+  // maxBytes. Skip those halving steps in integer math while preserving exact
+  // halving-sequence parity with the original loop.
+  const maxPreviewChars = maxBytes - TRUNCATED_ENVELOPE_OVERHEAD;
+  let len = json.length;
+  while (len > maxPreviewChars && len > 0) {
+    len = Math.floor(len / 2);
+  }
+
+  while (len > 0) {
+    const preview = surrogateSafeSlice(json, len);
+    if (preview.length > 0) {
+      const candidate = safeJsonStringify({ truncated: true, preview });
+      if (byteLength(candidate) <= maxBytes) return candidate;
+    }
+    len = Math.floor(len / 2);
   }
 
   return safeJsonStringify({ truncated: true });

@@ -190,8 +190,10 @@ export async function appendTurn(
 }
 
 /**
- * Append a user + assistant turn pair with a single ordinal count, batched insert
- * (`createMany` when available, else parallel `create`), and a single `lastTurnAt` update.
+ * Append a user + assistant turn pair with a single ordinal count, sequential
+ * individual `create()` calls (preserving per-row `ChatTurn.create` audit records
+ * and preventing orphan assistant rows on user insert failure), and a single
+ * trailing `lastTurnAt` update.
  */
 export async function appendTurnPair(
   ctx: ExecutionContext,
@@ -221,25 +223,10 @@ export async function appendTurnPair(
     ordinal: baseOrdinal + 1,
     content: opts.persistContent ? assistantTurn.content : '',
   };
-  const lastTurnAt = assistantTurn.recordedAt;
 
-  if (typeof turns.createMany === 'function') {
-    const [rows] = await Promise.all([
-      turns.createMany([userRow, assistantRow]),
-      sessions.update(sessionId, { lastTurnAt }),
-    ]);
-    const [first, second] = rows;
-    if (!first || !second) {
-      throw new Error('chat.append_turn_pair_incomplete');
-    }
-    return [first, second];
-  }
-
-  const [first, second] = await Promise.all([
-    turns.create(userRow),
-    turns.create(assistantRow),
-    sessions.update(sessionId, { lastTurnAt }),
-  ]);
+  const first = await turns.create(userRow);
+  const second = await turns.create(assistantRow);
+  await sessions.update(sessionId, { lastTurnAt: assistantTurn.recordedAt });
   return [first, second];
 }
 

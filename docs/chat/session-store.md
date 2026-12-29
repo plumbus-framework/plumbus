@@ -94,6 +94,7 @@ see [Optional methods](#optional-methods) below.
 
 | Method | Needed when |
 |---|---|
+| `appendTurnPair` | Optional performance hook for persisting a user + assistant turn pair with one ordinal count and one trailing `lastTurnAt` update. Stores that omit it automatically fall back to two sequential `appendTurn` calls. |
 | `aggregateForBudget` | The chat declares any `budget`. Rolls up turns, tokens, spend, and user messages across a session, user, or tenant so a turn over the cap can be refused. This is cap **enforcement** only — recording what each call cost is core's job and needs nothing from your store. |
 | `countActivePendingActions` | The chat sets `budget.actions.perSession`. Counts a session's live pending actions, retiring lapsed ones. |
 | `createSession` | Your app bootstraps sessions explicitly. `runChatTurn` never calls it — it uses `getOrCreateSession`. |
@@ -120,6 +121,18 @@ catch.
   `persistence.messageContent: 'client'` — store the row with an empty `content`.
   Metadata (tokens, cost, model, sources) is still recorded. Treating the flag as
   advisory leaks exactly the message bodies the operator chose not to retain.
+- **`appendTurnPair` preserves ordinal order, auditability, failure safety, and overrides.**
+  When implemented, it must assign consecutive ordinals `N` (user) and `N + 1`
+  (assistant), honor `persistContent` on both rows, and advance `lastTurnAt` to the
+  assistant turn's `recordedAt` only after both inserts succeed. The DB-backed
+  default performs sequential individual `ChatTurn.create` calls (one `count`, user
+  `create`, assistant `create`, trailing `sessions.update`) so both rows retain
+  individual audit records, a failed user insert never writes an orphan assistant row
+  or advances `lastTurnAt`, and a failed assistant insert never advances `lastTurnAt`.
+  Both `dbChatSessionStore` and `createInMemoryChatSessionStore` detect when a
+  spread/wrapped store overrides `appendTurn` (e.g.
+  `{ ...dbChatSessionStore, appendTurn: custom }`) and automatically delegate
+  sequentially to `this.appendTurn` instead of bypassing the override.
 - **`getOrCreateSession` enforces ownership.** If a session exists under the requested
   id but belongs to a different `userId`, raise `ctx.errors.notFound` instead of
   returning it. Otherwise a guessed session id reads another user's conversation.

@@ -63,6 +63,29 @@ export function createInMemoryChatSessionStore(seed?: {
     };
   };
 
+  const defaultAppendTurn: ChatSessionStore['appendTurn'] = async (
+    ctx: ExecutionContext,
+    turn: Omit<ChatTurnRow, 'id'>,
+    opts: { persistContent: boolean },
+  ): Promise<ChatTurnRow> => {
+    const session = sessions.get(turn.sessionId);
+    const tenantId =
+      turn.tenantId ??
+      session?.tenantId ??
+      (ctx.auth as { tenantId?: string } | undefined)?.tenantId;
+    // The store owns the ordinal; the caller's value is a placeholder.
+    const row: ChatTurnRow = {
+      ...turn,
+      ...(tenantId ? { tenantId } : {}),
+      id: crypto.randomUUID(),
+      ordinal: turnsFor(turn.sessionId).length,
+      content: opts.persistContent ? turn.content : '',
+    };
+    turns.push(row);
+    if (session) session.lastTurnAt = turn.recordedAt;
+    return row;
+  };
+
   return {
     __sessions: sessions,
     __turns: turns,
@@ -98,28 +121,7 @@ export function createInMemoryChatSessionStore(seed?: {
       return sessions.get(sessionId) ?? null;
     },
 
-    async appendTurn(
-      ctx: ExecutionContext,
-      turn: Omit<ChatTurnRow, 'id'>,
-      opts: { persistContent: boolean },
-    ): Promise<ChatTurnRow> {
-      const session = sessions.get(turn.sessionId);
-      const tenantId =
-        turn.tenantId ??
-        session?.tenantId ??
-        (ctx.auth as { tenantId?: string } | undefined)?.tenantId;
-      // The store owns the ordinal; the caller's value is a placeholder.
-      const row: ChatTurnRow = {
-        ...turn,
-        ...(tenantId ? { tenantId } : {}),
-        id: crypto.randomUUID(),
-        ordinal: turnsFor(turn.sessionId).length,
-        content: opts.persistContent ? turn.content : '',
-      };
-      turns.push(row);
-      if (session) session.lastTurnAt = turn.recordedAt;
-      return row;
-    },
+    appendTurn: defaultAppendTurn,
 
     async appendTurnPair(
       ctx: ExecutionContext,
@@ -127,6 +129,11 @@ export function createInMemoryChatSessionStore(seed?: {
       assistantTurn: Omit<ChatTurnRow, 'id'>,
       opts: { persistContent: boolean },
     ): Promise<[ChatTurnRow, ChatTurnRow]> {
+      if (this && this.appendTurn !== defaultAppendTurn) {
+        const first = await this.appendTurn(ctx, userTurn, opts);
+        const second = await this.appendTurn(ctx, assistantTurn, opts);
+        return [first, second];
+      }
       const session = sessions.get(userTurn.sessionId);
       const fallbackTenantId =
         session?.tenantId ?? (ctx.auth as { tenantId?: string } | undefined)?.tenantId;

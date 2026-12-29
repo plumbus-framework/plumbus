@@ -106,9 +106,15 @@ export interface ChatSessionStore {
   ): Promise<ChatTurnRow>;
 
   /**
-   * Optional batched variant for persisting a user + assistant turn pair in one
-   * round-trip budget. Stores that omit it automatically fall back to two
-   * `appendTurn` calls.
+   * Optional pair-persistence hook for storing a user + assistant turn pair
+   * with a single ordinal count and a single trailing `lastTurnAt` update.
+   * Must assign consecutive ordinals `N` and `N + 1`, honor `persistContent`
+   * on both rows, preserve sequential write safety (a failed user insert must
+   * not write an assistant row or advance `lastTurnAt`, and a failed assistant
+   * insert must not advance `lastTurnAt`), and preserve per-row audit records.
+   * Built-in stores also detect spread/wrapped `appendTurn` overrides and
+   * delegate sequentially to `this.appendTurn`. Stores that omit this method
+   * automatically fall back to two sequential `appendTurn` calls.
    */
   appendTurnPair?(
     ctx: ExecutionContext,
@@ -183,6 +189,12 @@ export interface ChatSessionStore {
   createSession?(ctx: ExecutionContext, args: CreateChatSessionArgs): Promise<ChatSessionRow>;
 }
 
+const defaultDbAppendTurn: ChatSessionStore['appendTurn'] = (
+  ctx: ExecutionContext,
+  turn: Omit<ChatTurnRow, 'id'>,
+  opts: { persistContent: boolean },
+) => appendTurn(ctx, turn, opts);
+
 /**
  * The default tier-1 store: the `ctx.data.ChatSession` / `ctx.data.ChatTurn`
  * repositories. Used whenever no `sessionStore` is injected, so behavior for
@@ -198,18 +210,21 @@ export const dbChatSessionStore: ChatSessionStore = Object.freeze({
 
   loadSession: (ctx: ExecutionContext, sessionId: string) => loadSession(ctx, sessionId),
 
-  appendTurn: (
-    ctx: ExecutionContext,
-    turn: Omit<ChatTurnRow, 'id'>,
-    opts: { persistContent: boolean },
-  ) => appendTurn(ctx, turn, opts),
+  appendTurn: defaultDbAppendTurn,
 
-  appendTurnPair: (
+  async appendTurnPair(
     ctx: ExecutionContext,
     userTurn: Omit<ChatTurnRow, 'id'>,
     assistantTurn: Omit<ChatTurnRow, 'id'>,
     opts: { persistContent: boolean },
-  ) => appendTurnPair(ctx, userTurn, assistantTurn, opts),
+  ): Promise<[ChatTurnRow, ChatTurnRow]> {
+    if (this && this.appendTurn !== defaultDbAppendTurn) {
+      const first = await this.appendTurn(ctx, userTurn, opts);
+      const second = await this.appendTurn(ctx, assistantTurn, opts);
+      return [first, second];
+    }
+    return appendTurnPair(ctx, userTurn, assistantTurn, opts);
+  },
 
   updateSessionBehavioralState: (
     ctx: ExecutionContext,

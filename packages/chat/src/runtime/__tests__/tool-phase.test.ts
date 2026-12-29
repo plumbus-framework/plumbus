@@ -628,6 +628,56 @@ describe('truncateJson', () => {
     }
   });
 
+  it('preserves exact halving-sequence preview sizes across boundary and large ASCII/quoted payloads', () => {
+    const referenceTruncate = (value: unknown, maxBytes: number): string => {
+      const json = JSON.stringify(value);
+      if (Buffer.byteLength(json, 'utf8') <= maxBytes) return json;
+      let preview = json;
+      while (preview.length > 0) {
+        const candidate = JSON.stringify({ truncated: true, preview });
+        if (Buffer.byteLength(candidate, 'utf8') <= maxBytes) return candidate;
+        preview = preview.slice(0, Math.floor(preview.length / 2));
+      }
+      return JSON.stringify({ truncated: true });
+    };
+
+    const maxBytes = 8192;
+    const expectedLengths: [number, number][] = [
+      [8650, 4325],
+      [14510, 7255],
+      [14980, 7490],
+      [15002, 7501],
+      [16031, 8015],
+      [447810, 6997],
+      [1000031, 7812],
+    ];
+    for (const [targetJsonLen, expectedPreviewLen] of expectedLengths) {
+      const payload = { data: 'a'.repeat(targetJsonLen - 11) };
+      expect(JSON.stringify(payload).length).toBe(targetJsonLen);
+      const actual = truncateJson(payload, maxBytes);
+      const expected = referenceTruncate(payload, maxBytes);
+      expect(actual).toBe(expected);
+      expect(Buffer.byteLength(actual, 'utf8')).toBeLessThanOrEqual(maxBytes);
+      const parsed = JSON.parse(actual) as { truncated: boolean; preview: string };
+      expect(parsed.truncated).toBe(true);
+      expect(parsed.preview.length).toBe(expectedPreviewLen);
+    }
+
+    // Also verify exact parity on heavily quoted JSON payloads where escaping expands bytes.
+    for (const rowCount of [250, 420, 1200, 8000]) {
+      const payload = {
+        rows: Array.from({ length: rowCount }, (_, i) => ({
+          id: `row_${i}`,
+          note: `quoted "value" #${i}`,
+        })),
+      };
+      const actual = truncateJson(payload, maxBytes);
+      const expected = referenceTruncate(payload, maxBytes);
+      expect(actual).toBe(expected);
+      expect(Buffer.byteLength(actual, 'utf8')).toBeLessThanOrEqual(maxBytes);
+    }
+  });
+
   it('handles tiny and zero budgets cleanly without throwing', () => {
     for (const maxBytes of [0, 10, 18, 30, 31]) {
       const out = truncateJson({ large: 'a'.repeat(500) }, maxBytes);

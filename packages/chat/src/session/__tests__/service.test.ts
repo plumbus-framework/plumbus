@@ -185,7 +185,7 @@ describe('session service', () => {
     expect(agg.costUsd).toBe(0.5);
   });
 
-  it('appendTurnPair batches both rows via createMany with a single count, tenantId stamping, and single session update', async () => {
+  it('appendTurnPair uses one count, two sequential individual ChatTurn.create calls (preserving per-row audit records), tenantId stamping, and one trailing session update', async () => {
     const ctx = createTestContext({
       auth: {
         userId: 'u1',
@@ -206,10 +206,28 @@ describe('session service', () => {
     const turnRepo = dataMap.ChatTurn;
     const sessionRepo = dataMap.ChatSession;
     if (!turnRepo || !sessionRepo) throw new Error('expected chat repos');
-    const countSpy = vi.spyOn(turnRepo, 'count');
+
+    const callOrder: string[] = [];
+    const auditRecords: Array<{ action: string; payload: Record<string, unknown> }> = [];
+    const origCount = turnRepo.count.bind(turnRepo);
+    const origCreate = turnRepo.create.bind(turnRepo);
+    const origUpdate = sessionRepo.update.bind(sessionRepo);
+
+    const countSpy = vi.spyOn(turnRepo, 'count').mockImplementation(async (...args) => {
+      callOrder.push('count');
+      return origCount(...args);
+    });
     const createManySpy = vi.spyOn(turnRepo, 'createMany');
-    const createSpy = vi.spyOn(turnRepo, 'create');
-    const updateSpy = vi.spyOn(sessionRepo, 'update');
+    const createSpy = vi.spyOn(turnRepo, 'create').mockImplementation(async (row) => {
+      const record = row as Record<string, unknown>;
+      callOrder.push(`create:${String(record.role)}`);
+      auditRecords.push({ action: 'ChatTurn.create', payload: record });
+      return origCreate(row);
+    });
+    const updateSpy = vi.spyOn(sessionRepo, 'update').mockImplementation(async (...args) => {
+      callOrder.push('session.update');
+      return origUpdate(...args);
+    });
 
     const tUserAt = new Date('2026-01-01T00:00:00.000Z');
     const tAssistantAt = new Date('2026-01-01T00:00:01.000Z');
@@ -235,7 +253,8 @@ describe('session service', () => {
         ordinal: 0,
         role: 'assistant',
         content: 'hi there',
-        inScope: true,
+        inScope: false,
+        refusalReason: 'off_topic',
         sources: [],
         tokensIn: 5,
         tokensOut: 3,
@@ -255,13 +274,32 @@ describe('session service', () => {
     expect(uRow.tenantId).toBe('tenant-1');
     expect(aRow.tenantId).toBe('tenant-1');
     expect(countSpy).toHaveBeenCalledTimes(1);
-    expect(createManySpy).toHaveBeenCalledTimes(1);
-    expect(createSpy).not.toHaveBeenCalled();
+    expect(createManySpy).not.toHaveBeenCalled();
+    expect(createSpy).toHaveBeenCalledTimes(2);
     expect(updateSpy).toHaveBeenCalledTimes(1);
     expect(updateSpy).toHaveBeenCalledWith(session.id, { lastTurnAt: tAssistantAt });
+    expect(callOrder).toEqual(['count', 'create:user', 'create:assistant', 'session.update']);
+    expect(auditRecords).toHaveLength(2);
+    expect(auditRecords[0]).toMatchObject({
+      action: 'ChatTurn.create',
+      payload: { role: 'user', ordinal: 0, tenantId: 'tenant-1' },
+    });
+    expect(auditRecords[1]).toMatchObject({
+      action: 'ChatTurn.create',
+      payload: {
+        role: 'assistant',
+        ordinal: 1,
+        tenantId: 'tenant-1',
+        model: 'gpt',
+        tokensIn: 5,
+        tokensOut: 3,
+        costUsd: 0.01,
+        refusalReason: 'off_topic',
+      },
+    });
   });
 
-  it('appendTurnPair falls back cleanly when createMany is absent and honors persistContent: false', async () => {
+  it('appendTurnPair honors persistContent: false across both turns', async () => {
     const ctx = createTestContext();
     const session = await createSession(ctx, {
       chatName: 'help',
@@ -269,13 +307,10 @@ describe('session service', () => {
       audience: 'user',
       locale: 'en',
     });
-    const turnRepo = (ctx.data as Record<string, Record<string, unknown>>).ChatTurn;
     const sessionRepo = (
       ctx.data as Record<string, Record<string, (...args: unknown[]) => unknown>>
     ).ChatSession;
-    if (!turnRepo || !sessionRepo) throw new Error('expected chat repos');
-    // Remove createMany to exercise fallback path
-    delete turnRepo.createMany;
+    if (!sessionRepo) throw new Error('expected ChatSession repo');
     const updateSpy = vi.spyOn(sessionRepo, 'update');
 
     const [uRow, aRow] = await appendTurnPair(
@@ -318,6 +353,77 @@ describe('session service', () => {
     expect(uRow.content).toBe('');
     expect(aRow.content).toBe('');
     expect(updateSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('appendTurnPair does not insert an orphan assistant row or advance lastTurnAt when user insert fails, and does not advance lastTurnAt when assistant insert fails', async () => {
+    const ctx = createTestContext();
+    const session = await createSession(ctx, {
+      chatName: 'help',
+      userId: 'u1',
+      audience: 'user',
+      locale: 'en',
+    });
+    const dataMap = ctx.data as Record<string, Record<string, (...args: unknown[]) => unknown>>;
+    const turnRepo = dataMap.ChatTurn;
+    const sessionRepo = dataMap.ChatSession;
+    if (!turnRepo || !sessionRepo) throw new Error('expected chat repos');
+
+    const baseUser = {
+      sessionId: session.id,
+      ordinal: 0,
+      role: 'user' as const,
+      content: 'hello',
+      inScope: true,
+      sources: [],
+      tokensIn: 0,
+      tokensOut: 0,
+      costUsd: 0,
+      model: '',
+      latencyMs: 0,
+      recordedAt: new Date('2026-01-01T00:00:00.000Z'),
+      userId: 'u1',
+    };
+    const baseAssistant = {
+      sessionId: session.id,
+      ordinal: 0,
+      role: 'assistant' as const,
+      content: 'reply',
+      inScope: true,
+      sources: [],
+      tokensIn: 3,
+      tokensOut: 4,
+      costUsd: 0.001,
+      model: 'gpt',
+      latencyMs: 5,
+      recordedAt: new Date('2026-01-01T00:00:01.000Z'),
+      userId: 'u1',
+    };
+
+    // Case 1: user turn insert fails -> assistant turn must NOT be inserted, session lastTurnAt must NOT update.
+    const updateSpy = vi.spyOn(sessionRepo, 'update');
+    const origCreate = turnRepo.create.bind(turnRepo);
+    const createFailUserSpy = vi
+      .spyOn(turnRepo, 'create')
+      .mockRejectedValueOnce(new Error('user write failed'));
+
+    await expect(
+      appendTurnPair(ctx, baseUser, baseAssistant, { persistContent: true }),
+    ).rejects.toThrow('user write failed');
+    expect(createFailUserSpy).toHaveBeenCalledTimes(1);
+    expect(updateSpy).not.toHaveBeenCalled();
+    expect(await turnRepo.findMany({ sessionId: session.id })).toEqual([]);
+
+    // Case 2: user turn succeeds, assistant turn fails -> session lastTurnAt must NOT update.
+    createFailUserSpy.mockReset();
+    createFailUserSpy
+      .mockImplementationOnce((row) => origCreate(row))
+      .mockRejectedValueOnce(new Error('assistant write failed'));
+
+    await expect(
+      appendTurnPair(ctx, baseUser, baseAssistant, { persistContent: true }),
+    ).rejects.toThrow('assistant write failed');
+    expect(createFailUserSpy).toHaveBeenCalledTimes(2);
+    expect(updateSpy).not.toHaveBeenCalled();
   });
 
   it('aggregateForBudget uses turns.aggregate() and skips sessions.findMany for active tenant', async () => {

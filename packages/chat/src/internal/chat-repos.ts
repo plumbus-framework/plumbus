@@ -32,7 +32,6 @@ export type ChatTurnBudgetProjection = Pick<
 
 export type ChatTurnRepo = {
   create(data: Omit<ChatTurnRow, 'id'> & { id?: string }): Promise<ChatTurnRow>;
-  createMany?(data: Array<Omit<ChatTurnRow, 'id'> & { id?: string }>): Promise<ChatTurnRow[]>;
   findMany(query?: Partial<ChatTurnRow>, options?: QueryOptions): Promise<ChatTurnRow[]>;
   findManyFields?<K extends keyof ChatTurnRow>(
     query: Partial<ChatTurnRow> | undefined,

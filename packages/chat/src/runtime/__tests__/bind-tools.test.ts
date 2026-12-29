@@ -257,5 +257,59 @@ describe('bindChatCapabilityTools', () => {
       expect(after?.mode).toBe('confirm');
       expect(after?.toolBindingHash).not.toBe(before?.toolBindingHash);
     });
+
+    it('detects in-place Zod input schema mutations on frozen defineCapability contracts across bindChatCapabilityTools and resolveToolBinding', async () => {
+      const inputSchema = z.object({
+        orderId: z.string().min(1),
+        meta: z.object({ region: z.string() }),
+      });
+      const cap = defineCapability({
+        name: 'shipOrder',
+        kind: 'action',
+        domain: 'commerce',
+        description: 'Ship an order',
+        input: inputSchema,
+        output: z.object({ ok: z.boolean() }),
+        effects: { data: ['Order'], events: [], external: [], ai: false },
+        access: { roles: ['user'] },
+        handler: async () => ({ ok: true }),
+      });
+      const ctx = createTestContext({ capabilities: [cap] });
+
+      const [beforeBind] = bindChatCapabilityTools(ctx, ['commerce.shipOrder'], { maxTools: 32 });
+      const beforeResolve = await resolveToolBinding(ctx, 'capability', 'commerce.shipOrder');
+      expect(beforeResolve).toEqual({
+        ok: true,
+        inputSchemaHash: beforeBind?.inputSchemaHash,
+        toolBindingHash: beforeBind?.toolBindingHash,
+      });
+
+      // Mutate the Zod object's shape in-place (deepFreeze intentionally skips Zod schemas).
+      (inputSchema.shape as Record<string, z.ZodTypeAny>).expedited = z.boolean();
+
+      const afterResolve = await resolveToolBinding(ctx, 'capability', 'commerce.shipOrder');
+      const [afterBind] = bindChatCapabilityTools(ctx, ['commerce.shipOrder'], { maxTools: 32 });
+      expect(afterBind?.inputSchemaHash).not.toBe(beforeBind?.inputSchemaHash);
+      expect(afterBind?.toolBindingHash).not.toBe(beforeBind?.toolBindingHash);
+      expect(
+        (afterBind?.tool.parameters as { properties?: Record<string, unknown> }).properties,
+      ).toHaveProperty('expedited');
+      expect(afterResolve).toEqual({
+        ok: true,
+        inputSchemaHash: afterBind?.inputSchemaHash,
+        toolBindingHash: afterBind?.toolBindingHash,
+      });
+
+      // Mutate a nested Zod object's shape in-place as well.
+      (inputSchema.shape.meta.shape as Record<string, z.ZodTypeAny>).warehouse = z.string();
+      const nestedResolve = await resolveToolBinding(ctx, 'capability', 'commerce.shipOrder');
+      const nestedBypass = await resolveToolBinding(ctx, 'capability', 'commerce.shipOrder', {
+        bypassCache: true,
+      });
+      expect(nestedResolve).toEqual(nestedBypass);
+      expect(nestedResolve.ok && nestedResolve.inputSchemaHash).not.toBe(
+        afterBind?.inputSchemaHash,
+      );
+    });
   });
 });

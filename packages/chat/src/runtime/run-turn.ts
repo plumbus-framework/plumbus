@@ -427,7 +427,6 @@ export async function* runChatTurn(
         resolvedSources: new Set<string>(),
         clientHistory: saveToDb ? undefined : (args.clientHistory ?? []),
         saveToDb,
-        session: saveToDb ? session : undefined,
         sessionStore: opts?.sessionStore,
         budgetActionsPerSession: chat.budget?.actions?.perSession,
       };

@@ -11,6 +11,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { defineChat } from '../../define/defineChat.js';
 import { capabilityInputSchemaHashV2 } from '../../policy/action-schema-hash.js';
 import type { ChatPendingActionV2 } from '../../session/pending-action-v2.js';
+import { bindChatCapabilityTools } from '../bind-tools.js';
 import type { ChatConversationStore } from '../chat-conversation-store.js';
 import { CHAT_CSRF_HEADER_NAME, csrfBindingFromAuth, issueCsrfToken } from '../csrf.js';
 import { registerChatRoutes } from '../http.js';
@@ -235,6 +236,87 @@ describe('POST /chat/:name/confirm', () => {
     });
     expect(res.statusCode).toBe(409);
     expect(res.json()).toMatchObject({ code: 'chat.binding_changed', actionId, expiresAt });
+    await app.close();
+  });
+
+  it('returns 409 chat.binding_changed when a frozen defineCapability Zod input shape is mutated in-place after caching', async () => {
+    const liveInput = z.object({ orderId: z.string() });
+    const liveCap = defineCapability({
+      name: 'ship',
+      kind: 'action',
+      domain: 'orders',
+      access: {},
+      input: liveInput,
+      output: z.object({ ok: z.boolean() }),
+      effects: { data: ['Order'], events: [], external: [], ai: false },
+      handler: async () => ({ ok: true }),
+    });
+    const registry = new CapabilityRegistry();
+    registry.register(liveCap);
+    const runtimeDeps = buildCapabilityRuntimeDeps(registry);
+    const sharedCtx = createTestContext();
+
+    // Prime the tool-binding cache with the original frozen capability contract.
+    const primeCtx = createTestContext({ capabilities: [liveCap] });
+    const [primed] = bindChatCapabilityTools(primeCtx, ['orders.ship'], { maxTools: 32 });
+    if (!primed) throw new Error('expected primed binding');
+
+    const row = pendingRow({
+      inputSchemaHash: primed.inputSchemaHash,
+      toolBindingHash: primed.toolBindingHash,
+    });
+
+    // Mutate the frozen capability's Zod input shape in-place (deepFreeze skips Zod schemas).
+    (liveInput.shape as Record<string, z.ZodTypeAny>).priority = z.enum(['standard', 'rush']);
+
+    const customRouteConfig = {
+      authAdapter: {
+        authenticate: async (token?: string) => {
+          if (token === 'Bearer good' || token === 'good') {
+            return { userId: 'u1', roles: ['user'], scopes: [], provider: 'test' };
+          }
+          return null;
+        },
+      },
+      createDependencies: () => ({
+        auth: { userId: 'u1', roles: ['user'], scopes: [], provider: 'test' },
+        data: sharedCtx.data,
+        events: sharedCtx.events,
+        flows: sharedCtx.flows,
+        ai: sharedCtx.ai,
+        audit: sharedCtx.audit,
+        logger: sharedCtx.logger,
+        time: sharedCtx.time,
+        config: sharedCtx.config,
+        security: sharedCtx.security,
+        translations: sharedCtx.translations,
+        ...runtimeDeps,
+      }),
+    } as never;
+
+    const claimPending = vi.fn();
+    const app = Fastify();
+    registerChatRoutes(app, customRouteConfig, [chat], {
+      store: fakeStore({
+        peekPending: vi.fn(async () => ({ found: true as const, pending: row })),
+        claimPending,
+      }),
+    });
+    await app.ready();
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/chat/confirmChat/confirm',
+      headers: { authorization: 'Bearer good' },
+      payload: {
+        actionId,
+        inputSchemaHash: primed.inputSchemaHash,
+        decision: 'confirm',
+      },
+    });
+    expect(res.statusCode).toBe(409);
+    expect(res.json()).toMatchObject({ code: 'chat.binding_changed', actionId, expiresAt });
+    expect(claimPending).not.toHaveBeenCalled();
     await app.close();
   });
 

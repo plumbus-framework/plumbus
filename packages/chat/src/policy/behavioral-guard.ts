@@ -98,10 +98,10 @@ export const behavioralPreGuard: Guard = async (turnCtx, state) => {
   }
 
   const store = storeOf(state);
-  const session =
-    state.session && state.session.id === turnCtx.sessionId
-      ? state.session
-      : await store.loadSession(state.ctx, turnCtx.sessionId);
+  // Always read fresh session state right before enforcing cooldowns so a
+  // concurrent turn that activated a cooldown during preflight cannot be bypassed
+  // by an earlier session snapshot.
+  const session = await store.loadSession(state.ctx, turnCtx.sessionId);
   if (!session) return { decision: 'allow' };
   state.session = session;
 

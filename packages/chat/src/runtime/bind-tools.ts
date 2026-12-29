@@ -116,9 +116,209 @@ function computeBindingHash(parts: {
   return `tb1:${body}`;
 }
 
+const MAX_SNAPSHOT_DEPTH = 32;
+
+type ZodSnapshotNode =
+  | { kind: 'primitive'; value: unknown }
+  | { kind: 'function'; ref: unknown }
+  | { kind: 'regexp'; source: string; flags: string }
+  | { kind: 'date'; time: number }
+  | { kind: 'cycle'; refId: number }
+  | { kind: 'array'; id: number; items: ZodSnapshotNode[] }
+  | { kind: 'object'; id: number; keys: string[]; values: ZodSnapshotNode[] }
+  | {
+      kind: 'zod';
+      id: number;
+      schemaRef: object;
+      defRef: object;
+      defKeys: string[];
+      defValues: ZodSnapshotNode[];
+      shape?: ZodSnapshotNode;
+    };
+
+function isZodSchemaObject(value: unknown): value is { _def: Record<string, unknown> } {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    '_def' in value &&
+    typeof (value as { _def: unknown })._def === 'object' &&
+    (value as { _def: unknown })._def !== null
+  );
+}
+
+function isPlainRecord(value: object): value is Record<string, unknown> {
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+/**
+ * Capture a lightweight structural snapshot of a Zod schema graph so cached tool
+ * bindings can detect in-place mutations to Zod schemas (which `deepFreeze` skips).
+ * Returns `null` for schemas that cannot be safely snapshotted (e.g. `ZodLazy`,
+ * exotic objects, excessive depth), forcing fresh compilation on every call.
+ */
+function captureZodSnapshot(
+  value: unknown,
+  seen: Map<object, number>,
+  depth: number,
+): ZodSnapshotNode | null {
+  if (depth > MAX_SNAPSHOT_DEPTH) return null;
+  if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+    return { kind: 'primitive', value };
+  }
+  if (typeof value === 'function') {
+    return { kind: 'function', ref: value };
+  }
+  if (value instanceof RegExp) {
+    return { kind: 'regexp', source: value.source, flags: value.flags };
+  }
+  if (value instanceof Date) {
+    return { kind: 'date', time: value.getTime() };
+  }
+
+  const existingId = seen.get(value);
+  if (existingId !== undefined) {
+    return { kind: 'cycle', refId: existingId };
+  }
+  const id = seen.size;
+  seen.set(value, id);
+
+  if (Array.isArray(value)) {
+    const items: ZodSnapshotNode[] = [];
+    for (let i = 0; i < value.length; i++) {
+      const child = captureZodSnapshot(value[i], seen, depth + 1);
+      if (!child) return null;
+      items.push(child);
+    }
+    return { kind: 'array', id, items };
+  }
+
+  if (isZodSchemaObject(value)) {
+    const def = value._def;
+    // Lazy schemas close over external getters whose return value may change.
+    if (def.typeName === 'ZodLazy') return null;
+
+    const defKeys = Object.keys(def);
+    const defValues: ZodSnapshotNode[] = [];
+    for (const key of defKeys) {
+      const child = captureZodSnapshot(def[key], seen, depth + 1);
+      if (!child) return null;
+      defValues.push(child);
+    }
+
+    let shapeSnapshot: ZodSnapshotNode | undefined;
+    if (typeof def.shape === 'function') {
+      let rawShape: unknown;
+      try {
+        rawShape = (def.shape as () => unknown)();
+      } catch {
+        return null;
+      }
+      const captured = captureZodSnapshot(rawShape, seen, depth + 1);
+      if (!captured) return null;
+      shapeSnapshot = captured;
+    }
+
+    return {
+      kind: 'zod',
+      id,
+      schemaRef: value,
+      defRef: def,
+      defKeys,
+      defValues,
+      ...(shapeSnapshot ? { shape: shapeSnapshot } : {}),
+    };
+  }
+
+  if (isPlainRecord(value)) {
+    const keys = Object.keys(value);
+    const values: ZodSnapshotNode[] = [];
+    for (const key of keys) {
+      const child = captureZodSnapshot(value[key], seen, depth + 1);
+      if (!child) return null;
+      values.push(child);
+    }
+    return { kind: 'object', id, keys, values };
+  }
+
+  return null;
+}
+
+function matchesZodSnapshot(
+  node: ZodSnapshotNode,
+  live: unknown,
+  seen: Map<number, object>,
+): boolean {
+  switch (node.kind) {
+    case 'primitive':
+      return Object.is(node.value, live);
+    case 'function':
+      return node.ref === live;
+    case 'regexp':
+      return live instanceof RegExp && live.source === node.source && live.flags === node.flags;
+    case 'date':
+      return live instanceof Date && Object.is(node.time, live.getTime());
+    case 'cycle':
+      return seen.get(node.refId) === live;
+    case 'array': {
+      if (!Array.isArray(live) || live.length !== node.items.length) return false;
+      seen.set(node.id, live);
+      for (let i = 0; i < node.items.length; i++) {
+        const expected = node.items[i];
+        if (!expected || !matchesZodSnapshot(expected, live[i], seen)) return false;
+      }
+      return true;
+    }
+    case 'object': {
+      if (typeof live !== 'object' || live === null || Array.isArray(live)) return false;
+      seen.set(node.id, live);
+      const liveKeys = Object.keys(live);
+      if (liveKeys.length !== node.keys.length) return false;
+      const record = live as Record<string, unknown>;
+      for (let i = 0; i < node.keys.length; i++) {
+        const key = node.keys[i];
+        const expected = node.values[i];
+        if (key === undefined || liveKeys[i] !== key || !expected) return false;
+        if (!matchesZodSnapshot(expected, record[key], seen)) return false;
+      }
+      return true;
+    }
+    case 'zod': {
+      if (!isZodSchemaObject(live)) return false;
+      if (live !== node.schemaRef || live._def !== node.defRef) return false;
+      seen.set(node.id, live);
+      const def = live._def;
+      const liveDefKeys = Object.keys(def);
+      if (liveDefKeys.length !== node.defKeys.length) return false;
+      for (let i = 0; i < node.defKeys.length; i++) {
+        const key = node.defKeys[i];
+        const expected = node.defValues[i];
+        if (key === undefined || liveDefKeys[i] !== key || !expected) return false;
+        if (!matchesZodSnapshot(expected, def[key], seen)) return false;
+      }
+      if (node.shape) {
+        if (typeof def.shape !== 'function') return false;
+        let liveShape: unknown;
+        try {
+          liveShape = (def.shape as () => unknown)();
+        } catch {
+          return false;
+        }
+        if (!matchesZodSnapshot(node.shape, liveShape, seen)) return false;
+      }
+      return true;
+    }
+  }
+}
+
+interface CachedCapabilityBinding {
+  binding: BoundChatTool;
+  inputSnapshot: ZodSnapshotNode;
+}
+
 const capabilityBindingCache = new WeakMap<
   CapabilityContract<any, any>,
-  Map<string, BoundChatTool>
+  Map<string, CachedCapabilityBinding>
 >();
 
 /**
@@ -187,10 +387,17 @@ function getOrCompileCapabilityBinding(
     capabilityBindingCache.set(cap, byTarget);
   }
   const cacheKey = `${targetName}\0${toolName}`;
-  let entry = byTarget.get(cacheKey);
-  if (!entry) {
-    entry = compileCapabilityBinding(cap, targetName, toolName, true);
-    byTarget.set(cacheKey, entry);
+  const cached = byTarget.get(cacheKey);
+  if (cached && matchesZodSnapshot(cached.inputSnapshot, cap.input, new Map())) {
+    return cached.binding;
+  }
+
+  const inputSnapshot = captureZodSnapshot(cap.input, new Map(), 0);
+  const entry = compileCapabilityBinding(cap, targetName, toolName, inputSnapshot !== null);
+  if (inputSnapshot) {
+    byTarget.set(cacheKey, { binding: entry, inputSnapshot });
+  } else {
+    byTarget.delete(cacheKey);
   }
   return entry;
 }
@@ -257,11 +464,14 @@ export function bindChatCapabilityTools(
 
 /**
  * Resolve a single tool binding for confirm-time hash recompute (Stage 5 /confirm route).
+ * Pass `{ bypassCache: true }` to force fresh compilation without reading or writing
+ * the binding cache (used by confirmation schema-drift verification).
  */
 export async function resolveToolBinding(
   ctx: ExecutionContext,
   kind: BoundToolKind,
   targetName: string,
+  opts?: { bypassCache?: boolean },
 ): Promise<
   { ok: true; inputSchemaHash: string; toolBindingHash: string } | { ok: false; code: string }
 > {
@@ -278,7 +488,9 @@ export async function resolveToolBinding(
   }
   const canonical = isCanonicalConfiguredName(targetName);
   const toolName = canonical ? cap.name : targetName;
-  const bound = getOrCompileCapabilityBinding(cap, targetName, toolName);
+  const bound = opts?.bypassCache
+    ? compileCapabilityBinding(cap, targetName, toolName, false)
+    : getOrCompileCapabilityBinding(cap, targetName, toolName);
   return {
     ok: true,
     inputSchemaHash: bound.inputSchemaHash,
