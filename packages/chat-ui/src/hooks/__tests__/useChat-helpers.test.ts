@@ -1,9 +1,18 @@
+import type { ChatEvent } from '@plumbus/chat';
 import { describe, expect, it } from 'vitest';
 import {
   applyChatEvent,
+  applyChatEvents,
+  applyChatEventsToStreamState,
   buildTurnRequestBody,
+  commitStreamingMessage,
+  initialChatStreamState,
   initialChatUiState,
+  MAX_CHAT_NOTICES,
   pushUserMessage,
+  pushUserMessageToStreamState,
+  type ChatStreamState,
+  type ChatUiMessage,
 } from '../useChat-helpers.js';
 
 describe('pushUserMessage', () => {
@@ -306,5 +315,231 @@ describe('buildTurnRequestBody', () => {
       currentMessages: [],
     });
     expect(body.clientHistory).toBeUndefined();
+  });
+
+  it('client-persistence slices before mapping and never reads older messages beyond the 19-message window', () => {
+    const total = 500;
+    const raw: ChatUiMessage[] = Array.from({ length: total }, (_, i) => ({
+      role: i % 2 === 0 ? 'user' : 'assistant',
+      content: `msg-${i}`,
+      ...(i === total - 1 ? { refusalReason: 'off_topic' as const } : {}),
+    }));
+
+    let accessedOld = false;
+    const guarded = new Proxy(raw, {
+      get(target, prop, receiver) {
+        if (typeof prop === 'string' && /^\d+$/.test(prop)) {
+          const idx = Number(prop);
+          if (idx < total - 19) {
+            accessedOld = true;
+          }
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+
+    const body = buildTurnRequestBody({
+      sessionId: 's1',
+      userMessage: 'latest',
+      audience: 'user',
+      locale: 'en',
+      persistence: 'client',
+      currentMessages: guarded,
+    });
+
+    expect(accessedOld).toBe(false);
+    expect(body.clientHistory).toHaveLength(20);
+    expect(body.clientHistory?.[0]).toEqual({ role: 'assistant', content: 'msg-481' });
+    expect(body.clientHistory?.[18]).toEqual({
+      role: 'assistant',
+      content: 'msg-499',
+      refusalReason: 'off_topic',
+    });
+    expect(body.clientHistory?.[19]).toEqual({ role: 'user', content: 'latest' });
+  });
+});
+
+describe('applyChatEvents', () => {
+  it('returns the exact same state reference for empty or no-op batches', () => {
+    const base = pushUserMessage(initialChatUiState, 'hi');
+    expect(applyChatEvents(base, [])).toBe(base);
+    expect(
+      applyChatEvents(base, [
+        { type: 'tool.started', toolCallId: 'tc-1', name: 'search', kind: 'capability' },
+        { type: 'source.added', source: { id: 's1', origin: 'static' } },
+      ]),
+    ).toBe(base);
+  });
+
+  it('coalesces 500 message.delta events and matches sequential applyChatEvent identically', () => {
+    const base = pushUserMessage(initialChatUiState, 'question');
+    const events: ChatEvent[] = [
+      { type: 'turn.started', turnId: 't1', ordinal: 1 },
+      ...Array.from({ length: 500 }, (_, i) => ({
+        type: 'message.delta' as const,
+        text: `tok${i} `,
+      })),
+      { type: 'source.added', source: { id: 'src-1', origin: 'static' } },
+      { type: 'source.added', source: { id: 'src-1', origin: 'static' } },
+      { type: 'source.added', source: { id: 'src-2', origin: 'rag' } },
+      { type: 'message.delta', text: 'tail' },
+      { type: 'notice', code: 'chat.info', message: 'FYI' },
+      { type: 'tool.completed', toolCallId: 'tc-1', name: 'lookup', kind: 'capability' },
+      {
+        type: 'tool.failed',
+        toolCallId: 'tc-2',
+        name: 'ship',
+        kind: 'capability',
+        code: 'chat.tool_failed',
+        message: 'err',
+      },
+      {
+        type: 'turn.completed',
+        turnId: 't1',
+        usage: { tokensIn: 10, tokensOut: 501 },
+        cost: 0.02,
+        inScope: true,
+        refusalReason: null,
+      },
+    ];
+
+    let sequential = base;
+    for (const evt of events) {
+      sequential = applyChatEvent(sequential, evt);
+    }
+
+    const batched = applyChatEvents(base, events);
+    expect(batched).toEqual(sequential);
+  });
+
+  it('preserves empty-string delta creating an assistant message identically to applyChatEvent', () => {
+    const base = pushUserMessage(initialChatUiState, 'hi');
+    const delta: ChatEvent = { type: 'message.delta', text: '' };
+    expect(applyChatEvents(base, [delta])).toEqual(applyChatEvent(base, delta));
+  });
+
+  it('caps notices at MAX_CHAT_NOTICES when a single batch exceeds the limit', () => {
+    const events: ChatEvent[] = Array.from({ length: 75 }, (_, i) => ({
+      type: 'notice',
+      code: `n.${i}`,
+      message: `Notice ${i}`,
+    }));
+    const batched = applyChatEvents(initialChatUiState, events);
+    expect(batched.notices).toHaveLength(MAX_CHAT_NOTICES);
+    expect(batched.notices[0]?.code).toBe('n.25');
+    expect(batched.notices.at(-1)?.code).toBe('n.74');
+  });
+});
+
+describe('applyChatEventsToStreamState (isolated streaming tail)', () => {
+  function flattenStream(s: ChatStreamState): ChatUiMessage[] {
+    return s.streamingMessage ? [...s.committedMessages, s.streamingMessage] : s.committedMessages;
+  }
+
+  it('keeps committedMessages referentially stable across streaming deltas and source updates', () => {
+    let s = pushUserMessageToStreamState(initialChatStreamState, 'hello');
+    const committedRef = s.committedMessages;
+
+    s = applyChatEventsToStreamState(s, [
+      { type: 'message.delta', text: 'Part 1 ' },
+      { type: 'message.delta', text: 'Part 2 ' },
+    ]);
+    expect(s.committedMessages).toBe(committedRef);
+    expect(s.streamingMessage).toEqual({ role: 'assistant', content: 'Part 1 Part 2 ' });
+
+    s = applyChatEventsToStreamState(s, [
+      { type: 'source.added', source: { id: 'doc-1', origin: 'rag' } },
+      { type: 'source.added', source: { id: 'doc-1', origin: 'rag' } },
+      { type: 'message.delta', text: 'Part 3' },
+    ]);
+    expect(s.committedMessages).toBe(committedRef);
+    expect(s.streamingMessage).toEqual({
+      role: 'assistant',
+      content: 'Part 1 Part 2 Part 3',
+      sources: ['doc-1'],
+    });
+
+    s = applyChatEventsToStreamState(s, [
+      {
+        type: 'turn.completed',
+        turnId: 't1',
+        usage: { tokensIn: 5, tokensOut: 10 },
+        cost: 0,
+        inScope: true,
+        refusalReason: null,
+      },
+    ]);
+    expect(s.streamingMessage).toBeNull();
+    expect(s.status).toBe('idle');
+    expect(s.committedMessages).toHaveLength(2);
+    expect(s.committedMessages[1]).toEqual({
+      role: 'assistant',
+      content: 'Part 1 Part 2 Part 3',
+      sources: ['doc-1'],
+      inScope: true,
+      refusalReason: null,
+    });
+  });
+
+  it('matches applyChatEvents across multi-turn, confirmation, and failure flows', () => {
+    let ui = initialChatUiState;
+    let stream = initialChatStreamState;
+
+    const stepUser = (text: string) => {
+      ui = pushUserMessage(ui, text);
+      stream = pushUserMessageToStreamState(stream, text);
+      expect(flattenStream(stream)).toEqual(ui.messages);
+      expect(stream.status).toBe(ui.status);
+    };
+
+    const stepEvents = (events: ChatEvent[]) => {
+      ui = applyChatEvents(ui, events);
+      stream = applyChatEventsToStreamState(stream, events);
+      expect(flattenStream(stream)).toEqual(ui.messages);
+      expect(stream.status).toBe(ui.status);
+      expect(stream.notices).toEqual(ui.notices);
+      expect(stream.pendingConfirmation).toEqual(ui.pendingConfirmation);
+      expect(stream.lastConfirmResult).toEqual(ui.lastConfirmResult);
+    };
+
+    stepUser('turn 1');
+    stepEvents([{ type: 'message.delta', text: 'Shall I proceed?' }]);
+    stepEvents([
+      {
+        type: 'confirmation_required',
+        actionId: 'act-1',
+        capabilityName: 'doThing',
+        confirmationMessage: 'Proceed?',
+        expiresAt: '2099-01-01T00:00:00Z',
+        inputSchemaHash: 'h1',
+      },
+    ]);
+    stepEvents([
+      {
+        type: 'confirmation.resolved',
+        actionId: 'act-1',
+        decision: 'confirm',
+        pendingStatus: 'confirmed',
+        executionStatus: 'succeeded',
+      },
+      { type: 'message.delta', text: ' Done!' },
+      { type: 'turn.completed', turnId: 't1', usage: { tokensIn: 1, tokensOut: 2 }, cost: 0 },
+    ]);
+
+    stepUser('turn 2');
+    stepEvents([{ type: 'message.delta', text: 'Partial before failure' }]);
+    stepEvents([{ type: 'turn.failed', code: 'chat.err', message: 'boom' }]);
+    expect(stream.streamingMessage).toBeNull();
+
+    // commitStreamingMessage preserves partial text on manual cancel
+    stepUser('turn 3');
+    stepEvents([{ type: 'message.delta', text: 'Partial before cancel' }]);
+    stream = commitStreamingMessage(stream, 'idle');
+    expect(stream.streamingMessage).toBeNull();
+    expect(stream.status).toBe('idle');
+    expect(stream.committedMessages.at(-1)).toEqual({
+      role: 'assistant',
+      content: 'Partial before cancel',
+    });
   });
 });

@@ -15,18 +15,33 @@ const ChatMessageItem = memo(function ChatMessageItem({ message }: { message: Ch
   );
 });
 
-export function ChatMessages({
+const CommittedMessageList = memo(function CommittedMessageList({
   messages,
+}: {
+  messages: ChatUiMessage[];
+}) {
+  return (
+    <>
+      {messages.map((m, i) => (
+        <ChatMessageItem key={`${m.role}-${i}`} message={m} />
+      ))}
+    </>
+  );
+});
+
+export const ChatMessages = memo(function ChatMessages({
+  messages,
+  streamingMessage,
   className,
 }: {
   messages: ChatUiMessage[];
+  streamingMessage?: ChatUiMessage | null;
   className?: string;
 }) {
   return (
     <div className={className}>
-      {messages.map((m, i) => (
-        <ChatMessageItem key={`${m.role}-${i}`} message={m} />
-      ))}
+      <CommittedMessageList messages={messages} />
+      {streamingMessage ? <ChatMessageItem message={streamingMessage} /> : null}
     </div>
   );
-}
+});

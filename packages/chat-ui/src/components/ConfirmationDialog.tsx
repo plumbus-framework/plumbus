@@ -1,6 +1,8 @@
 'use client';
 
-export function ConfirmationDialog({
+import { memo } from 'react';
+
+export const ConfirmationDialog = memo(function ConfirmationDialog({
   pendingConfirmation,
   onConfirm,
   onReject,
@@ -27,4 +29,4 @@ export function ConfirmationDialog({
       </button>
     </div>
   );
-}
+});

@@ -1,0 +1,680 @@
+/**
+ * @vitest-environment jsdom
+ */
+import { act, createElement, memo, Profiler } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ChatInput } from '../components/ChatInput.js';
+import { ChatMessages } from '../components/ChatMessages.js';
+import { ChatPanel } from '../components/ChatPanel.js';
+import { ConfirmationDialog } from '../components/ConfirmationDialog.js';
+import { useChat } from '../hooks/useChat.js';
+
+function createControlledSseStream() {
+  const encoder = new TextEncoder();
+  let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      streamController = controller;
+    },
+  });
+  return {
+    response: new Response(body, {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    }),
+    push(event: unknown) {
+      streamController?.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+    },
+    close() {
+      streamController?.close();
+    },
+    error(err: Error) {
+      streamController?.error(err);
+    },
+  };
+}
+
+describe('ChatPanel & streaming performance / edge cases', () => {
+  let root: Root | undefined;
+  let container: HTMLDivElement | undefined;
+
+  afterEach(() => {
+    if (root) {
+      act(() => {
+        root?.unmount();
+      });
+      root = undefined;
+    }
+    container?.remove();
+    container = undefined;
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('memoizes ChatMessages, ChatInput, and ConfirmationDialog and keeps committed history stable during streaming', async () => {
+    // Verify exported components are wrapped in React.memo.
+    const REACT_MEMO_TYPE = Symbol.for('react.memo');
+    expect((ChatMessages as unknown as { $$typeof?: symbol }).$$typeof).toBe(REACT_MEMO_TYPE);
+    expect((ChatInput as unknown as { $$typeof?: symbol }).$$typeof).toBe(REACT_MEMO_TYPE);
+    expect((ConfirmationDialog as unknown as { $$typeof?: symbol }).$$typeof).toBe(REACT_MEMO_TYPE);
+
+    const sse = createControlledSseStream();
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(sse.response));
+
+    let chat: ReturnType<typeof useChat> | undefined;
+    let committedListRenders = 0;
+    let inputRenders = 0;
+    let dialogRenders = 0;
+
+    // Memoized spies mirroring ChatPanel's exact props prove React.memo bails out
+    // (0 re-renders) for committed history, ChatInput, and ConfirmationDialog on streaming tokens.
+    const TrackedCommitted = memo(function TrackedCommitted({
+      messages,
+    }: {
+      messages: ReturnType<typeof useChat>['committedMessages'];
+    }) {
+      committedListRenders++;
+      return createElement(ChatMessages, { messages });
+    });
+
+    const TrackedInput = memo(function TrackedInput(props: {
+      pending: boolean;
+      onSend: (text: string) => void;
+    }) {
+      inputRenders++;
+      return createElement(ChatInput, props);
+    });
+
+    const TrackedDialog = memo(function TrackedDialog(props: {
+      pendingConfirmation: ReturnType<typeof useChat>['pendingConfirmation'];
+      onConfirm: () => void;
+      onReject: () => void;
+      busy: boolean;
+    }) {
+      dialogRenders++;
+      return createElement(ConfirmationDialog, props);
+    });
+
+    function Host() {
+      chat = useChat({
+        chatName: 'help',
+        sessionId: 'sess-memo',
+        audience: 'user',
+        locale: 'en',
+      });
+      const isStreaming = chat.status === 'streaming';
+      return createElement(
+        'div',
+        null,
+        createElement(TrackedCommitted, { messages: chat.committedMessages }),
+        createElement(ChatMessages, {
+          messages: chat.committedMessages,
+          streamingMessage: chat.streamingMessage,
+        }),
+        createElement(TrackedDialog, {
+          pendingConfirmation: chat.pendingConfirmation,
+          onConfirm: chat.confirm,
+          onReject: chat.decline,
+          busy: isStreaming,
+        }),
+        createElement(TrackedInput, {
+          pending: isStreaming,
+          onSend: chat.send,
+        }),
+      );
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(createElement(Host));
+    });
+
+    await act(async () => {
+      void chat?.send('hello');
+    });
+
+    const committedRefDuringStream = chat?.committedMessages;
+    const committedRendersAfterStart = committedListRenders;
+    const inputRendersAfterStart = inputRenders;
+    const dialogRendersAfterStart = dialogRenders;
+
+    // Emit multiple separate animation-frame bursts of tokens while streaming.
+    for (let burst = 0; burst < 5; burst++) {
+      await act(async () => {
+        sse.push({ type: 'message.delta', text: `chunk-${burst} ` });
+        await new Promise((r) => setTimeout(r, 25));
+      });
+      // Committed history array identity MUST NOT change during streaming!
+      expect(chat?.committedMessages).toBe(committedRefDuringStream);
+      expect(chat?.streamingMessage?.content).toContain(`chunk-${burst}`);
+      // Backwards-compatible `chat.messages` getter includes both committed and streaming message.
+      expect(chat?.messages).toHaveLength(2);
+      expect(chat?.messages[1]?.content).toContain(`chunk-${burst}`);
+      // Cached getter returns stable reference across reads within same state.
+      expect(chat?.messages).toBe(chat?.messages);
+    }
+
+    // Committed history, ChatInput, and ConfirmationDialog MUST NEVER re-render during streaming tokens!
+    expect(committedListRenders).toBe(committedRendersAfterStart);
+    expect(inputRenders).toBe(inputRendersAfterStart);
+    expect(dialogRenders).toBe(dialogRendersAfterStart);
+
+    // Complete turn — flushes immediately and commits streamingMessage.
+    await act(async () => {
+      sse.push({
+        type: 'turn.completed',
+        turnId: 't-memo',
+        usage: { tokensIn: 1, tokensOut: 5 },
+        cost: 0,
+      });
+      sse.close();
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    expect(chat?.streamingMessage).toBeNull();
+    expect(chat?.status).toBe('idle');
+    expect(chat?.committedMessages).toHaveLength(2);
+    expect(chat?.messages).toBe(chat?.committedMessages);
+  });
+
+  it('batches delta bursts into frames and flushes immediately on confirmation_required without waiting for frame timer', async () => {
+    const rafQueue: Array<{ id: number; cb: FrameRequestCallback }> = [];
+    let nextRafId = 1;
+    const cancelledIds = new Set<number>();
+
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+      const id = nextRafId++;
+      rafQueue.push({ id, cb });
+      return id;
+    });
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => {
+      cancelledIds.add(id);
+    });
+
+    const sse = createControlledSseStream();
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(sse.response));
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(
+        createElement(ChatPanel, {
+          chatName: 'help',
+          audience: 'user',
+          locale: 'en',
+          sessionId: 'sess-confirm-immediate',
+        }),
+      );
+    });
+
+    const form = container.querySelector('form') as HTMLFormElement;
+    const textarea = container.querySelector('textarea') as HTMLTextAreaElement;
+
+    await act(async () => {
+      textarea.value = 'please delete item';
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      await Promise.resolve();
+    });
+
+    // Push 3 deltas — should schedule ONLY 1 rAF and NOT render them before rAF fires.
+    await act(async () => {
+      sse.push({ type: 'message.delta', text: 'Are ' });
+      sse.push({ type: 'message.delta', text: 'you ' });
+      sse.push({ type: 'message.delta', text: 'sure?' });
+      await new Promise((r) => setTimeout(r, 5));
+    });
+
+    expect(rafQueue).toHaveLength(1);
+    const pendingRafId = rafQueue[0]?.id ?? -1;
+
+    // Now push confirmation_required — MUST flush immediately and cancel the pending rAF!
+    await act(async () => {
+      sse.push({
+        type: 'confirmation_required',
+        actionId: 'act-delete',
+        capabilityName: 'deleteItem',
+        confirmationMessage: 'Confirm deleting item?',
+        expiresAt: '2099-01-01T00:00:00Z',
+        inputSchemaHash: 'sha256:xyz',
+      });
+      await new Promise((r) => setTimeout(r, 5));
+    });
+
+    expect(cancelledIds.has(pendingRafId)).toBe(true);
+    expect(container.querySelector('[role="dialog"]')?.textContent).toContain(
+      'Confirm deleting item?',
+    );
+    expect(container.textContent).toContain('Are you sure?');
+
+    sse.close();
+  });
+
+  it('falls back to 16ms setTimeout when document.visibilityState is hidden', async () => {
+    const rafSpy = vi.fn(() => 999);
+    vi.stubGlobal('requestAnimationFrame', rafSpy);
+    const visSpy = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+
+    const sse = createControlledSseStream();
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(sse.response));
+
+    let chat: ReturnType<typeof useChat> | undefined;
+    function Host() {
+      chat = useChat({
+        chatName: 'help',
+        sessionId: 'sess-hidden',
+        audience: 'user',
+        locale: 'en',
+      });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(createElement(Host));
+    });
+
+    await act(async () => {
+      void chat?.send('hi');
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      sse.push({ type: 'message.delta', text: 'hidden-tab-token' });
+      await new Promise((r) => setTimeout(r, 30));
+    });
+
+    expect(rafSpy).not.toHaveBeenCalled();
+    expect(chat?.streamingMessage?.content).toBe('hidden-tab-token');
+
+    sse.close();
+    visSpy.mockRestore();
+  });
+
+  it('cancels pending rAF/timer on cancel() mid-stream and preserves already-received partial text', async () => {
+    const cancelledIds = new Set<number>();
+    let nextRafId = 10;
+    vi.stubGlobal('requestAnimationFrame', () => nextRafId++);
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => {
+      cancelledIds.add(id);
+    });
+
+    const sse = createControlledSseStream();
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(sse.response));
+
+    let chat: ReturnType<typeof useChat> | undefined;
+    function Host() {
+      chat = useChat({
+        chatName: 'help',
+        sessionId: 'sess-cancel',
+        audience: 'user',
+        locale: 'en',
+      });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(createElement(Host));
+    });
+
+    await act(async () => {
+      void chat?.send('stream then cancel');
+      await Promise.resolve();
+    });
+
+    // Enqueue partial deltas that are waiting in the rAF queue (rAF never fires).
+    await act(async () => {
+      sse.push({ type: 'message.delta', text: 'Partial ' });
+      sse.push({ type: 'message.delta', text: 'answer' });
+      await new Promise((r) => setTimeout(r, 5));
+    });
+    expect(nextRafId).toBe(11);
+
+    // Cancel mid-stream: cancels rAF 10, preserves partial text, resets status to idle.
+    await act(async () => {
+      chat?.cancel();
+    });
+
+    expect(cancelledIds.has(10)).toBe(true);
+    expect(chat?.status).toBe('idle');
+    expect(chat?.streamingMessage).toBeNull();
+    expect(chat?.messages.at(-1)).toEqual({ role: 'assistant', content: 'Partial answer' });
+
+    // Further tokens pushed after cancel MUST be ignored.
+    await act(async () => {
+      try {
+        sse.push({ type: 'message.delta', text: 'SHOULD_NOT_APPEAR' });
+      } catch {
+        // stream may already be cancelled
+      }
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    expect(chat?.messages.at(-1)?.content).toBe('Partial answer');
+  });
+
+  it('cancels pending rAF/timer on unmount mid-stream with zero post-unmount state updates', async () => {
+    const rafCallbacks = new Map<number, FrameRequestCallback>();
+    const cancelledIds = new Set<number>();
+    let nextRafId = 100;
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+      const id = nextRafId++;
+      rafCallbacks.set(id, cb);
+      return id;
+    });
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => {
+      cancelledIds.add(id);
+      rafCallbacks.delete(id);
+    });
+
+    const sse = createControlledSseStream();
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(sse.response));
+
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    let chat: ReturnType<typeof useChat> | undefined;
+    function Host() {
+      chat = useChat({
+        chatName: 'help',
+        sessionId: 'sess-unmount',
+        audience: 'user',
+        locale: 'en',
+      });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(createElement(Host));
+    });
+
+    await act(async () => {
+      void chat?.send('stream then unmount');
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      sse.push({ type: 'message.delta', text: 'Before unmount' });
+      await new Promise((r) => setTimeout(r, 5));
+    });
+    expect(rafCallbacks.size).toBe(1);
+
+    // Unmount while rAF is still pending
+    await act(async () => {
+      root?.unmount();
+    });
+    root = undefined;
+
+    expect(cancelledIds.has(100)).toBe(true);
+    expect(rafCallbacks.size).toBe(0);
+    // No React unmounted state update errors
+    const unmountedWarnings = consoleErrorSpy.mock.calls.filter((c) =>
+      String(c[0]).includes('unmounted'),
+    );
+    expect(unmountedWarnings).toHaveLength(0);
+    consoleErrorSpy.mockRestore();
+  });
+
+  it('preserves partial text and sets status error on dropped SSE network error mid-stream', async () => {
+    const sse = createControlledSseStream();
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(sse.response));
+
+    let chat: ReturnType<typeof useChat> | undefined;
+    function Host() {
+      chat = useChat({
+        chatName: 'help',
+        sessionId: 'sess-drop',
+        audience: 'user',
+        locale: 'en',
+      });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(createElement(Host));
+    });
+
+    let caughtError: unknown;
+    let sendPromise: Promise<void> | undefined;
+    await act(async () => {
+      sendPromise = chat?.send('drop me').catch((e) => {
+        caughtError = e;
+      });
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      sse.push({ type: 'message.delta', text: 'Partial before ' });
+      sse.push({ type: 'message.delta', text: 'disconnect' });
+      await new Promise((r) => setTimeout(r, 5));
+      sse.error(new Error('network connection reset'));
+      await sendPromise;
+    });
+
+    expect(caughtError).toBeInstanceOf(Error);
+    expect((caughtError as Error).message).toContain('network connection reset');
+    expect(chat?.status).toBe('error');
+    expect(chat?.streamingMessage).toBeNull();
+    expect(chat?.messages.at(-1)).toEqual({
+      role: 'assistant',
+      content: 'Partial before disconnect',
+    });
+  });
+
+  it('aborts the in-flight stream and prevents token leakage when sessionId switches mid-stream', async () => {
+    const cancelledIds = new Set<number>();
+    let nextRafId = 500;
+    vi.stubGlobal('requestAnimationFrame', () => nextRafId++);
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => {
+      cancelledIds.add(id);
+    });
+
+    const sse1 = createControlledSseStream();
+    const sse2 = createControlledSseStream();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(sse1.response)
+      .mockResolvedValueOnce(sse2.response);
+    vi.stubGlobal('fetch', fetchMock);
+
+    let chat: ReturnType<typeof useChat> | undefined;
+    function Host({ sessionId }: { sessionId: string }) {
+      chat = useChat({
+        chatName: 'help',
+        sessionId,
+        audience: 'user',
+        locale: 'en',
+      });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(createElement(Host, { sessionId: 'sess-A' }));
+    });
+
+    await act(async () => {
+      void chat?.send('message in A');
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      sse1.push({ type: 'message.delta', text: 'Session-A-buffered' });
+      await new Promise((r) => setTimeout(r, 5));
+    });
+    expect(nextRafId).toBe(501);
+
+    // Switch sessionId mid-stream while rAF 500 is still pending!
+    await act(async () => {
+      root?.render(createElement(Host, { sessionId: 'sess-B' }));
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    expect(cancelledIds.has(500)).toBe(true);
+    expect(chat?.status).toBe('idle');
+    // Buffered chunks from sess-A MUST NOT leak after session switch!
+    expect(chat?.messages.some((m) => m.content.includes('Session-A-buffered'))).toBe(false);
+
+    // Sending a turn in sess-B works cleanly.
+    await act(async () => {
+      const p = chat?.send('message in B');
+      await Promise.resolve();
+      sse2.push({ type: 'message.delta', text: 'Reply for B' });
+      sse2.push({
+        type: 'turn.completed',
+        turnId: 't-B',
+        usage: { tokensIn: 1, tokensOut: 1 },
+        cost: 0,
+      });
+      sse2.close();
+      await p;
+    });
+
+    expect(chat?.status).toBe('idle');
+    expect(chat?.messages.at(-1)).toMatchObject({ role: 'assistant', content: 'Reply for B' });
+  });
+
+  it('handles rapid consecutive turns cleanly by aborting superseded stream', async () => {
+    const sse1 = createControlledSseStream();
+    const sse2 = createControlledSseStream();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(sse1.response)
+      .mockResolvedValueOnce(sse2.response);
+    vi.stubGlobal('fetch', fetchMock);
+
+    let chat: ReturnType<typeof useChat> | undefined;
+    function Host() {
+      chat = useChat({
+        chatName: 'help',
+        sessionId: 'sess-rapid',
+        audience: 'user',
+        locale: 'en',
+      });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(createElement(Host));
+    });
+
+    await act(async () => {
+      void chat?.send('first');
+      await Promise.resolve();
+      sse1.push({ type: 'message.delta', text: 'STALE-FIRST' });
+      // Immediately fire a second turn before first settles
+      const p2 = chat?.send('second');
+      await Promise.resolve();
+      sse2.push({ type: 'message.delta', text: 'FRESH-SECOND' });
+      sse2.push({
+        type: 'turn.completed',
+        turnId: 't-2',
+        usage: { tokensIn: 1, tokensOut: 1 },
+        cost: 0,
+      });
+      sse2.close();
+      await p2;
+    });
+
+    expect(chat?.status).toBe('idle');
+    expect(chat?.messages.at(-1)).toMatchObject({ role: 'assistant', content: 'FRESH-SECOND' });
+    expect(chat?.messages.some((m) => m.content.includes('STALE-FIRST'))).toBe(false);
+  });
+
+  it('bounds ChatPanel React Profiler commits for a 500-token burst SSE stream', async () => {
+    const encoder = new TextEncoder();
+    const numTokens = 500;
+    let i = 0;
+    const body = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        if (i < numTokens) {
+          controller.enqueue(
+            encoder.encode(`data: {"type":"message.delta","text":"t${i} "}\n\n`),
+          );
+          i++;
+        } else {
+          controller.enqueue(
+            encoder.encode(
+              `data: {"type":"turn.completed","turnId":"t-burst","usage":{"tokensIn":5,"tokensOut":${numTokens}},"cost":0}\n\n`,
+            ),
+          );
+          controller.close();
+        }
+      },
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(body, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        }),
+      ),
+    );
+
+    let commits = 0;
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(
+        createElement(
+          Profiler,
+          {
+            id: 'chat-panel-burst',
+            onRender: () => {
+              commits++;
+            },
+          },
+          createElement(ChatPanel, {
+            chatName: 'help',
+            audience: 'user',
+            locale: 'en',
+            sessionId: 'sess-burst-regression',
+          }),
+        ),
+      );
+    });
+
+    const commitsAfterMount = commits;
+    const form = container.querySelector('form') as HTMLFormElement;
+    const textarea = container.querySelector('textarea') as HTMLTextAreaElement;
+
+    await act(async () => {
+      textarea.value = 'stream 500 tokens';
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 30));
+    });
+
+    const streamCommits = commits - commitsAfterMount;
+    expect(streamCommits).toBeLessThanOrEqual(5);
+    const allMessages = container.querySelectorAll('[data-role]');
+    expect(allMessages).toHaveLength(2);
+    expect(allMessages[1]?.textContent).toContain(`t${numTokens - 1}`);
+  });
+});
