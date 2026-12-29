@@ -48,47 +48,6 @@ function createInFlightEntry(payloadHash: string, principal: IdempotencyPrincipa
   return { leaseToken: randomUUID(), payloadHash, principal, promise, resolve, reject };
 }
 
-const PRUNE_SCAN_LIMIT = 64;
-
-/**
- * Bounded O(1) amortized expiry sweep: completed entries sit in completion order
- * (oldest first), so inspecting a small prefix clears expired records without
- * scanning all 10k entries on every `complete()`.
- */
-function pruneExpiredEntries(
-  store: Map<string, InFlightEntry | IdempotencyRecord>,
-  maxScan = PRUNE_SCAN_LIMIT,
-): void {
-  const now = Date.now();
-  let scanned = 0;
-  for (const [key, entry] of store) {
-    if (scanned >= maxScan) break;
-    scanned += 1;
-    if ('result' in entry && entry.expiresAt !== undefined && now > entry.expiresAt) {
-      store.delete(key);
-    }
-  }
-}
-
-/** Evict the oldest completed records until the store holds at most `maxEntries`. */
-function evictOldestRecords(
-  store: Map<string, InFlightEntry | IdempotencyRecord>,
-  maxEntries: number,
-): void {
-  if (store.size <= maxEntries) {
-    return;
-  }
-  for (const [key, entry] of store) {
-    if (store.size <= maxEntries) {
-      return;
-    }
-    // In-flight claims are never evicted: waiters depend on them resolving.
-    if ('result' in entry) {
-      store.delete(key);
-    }
-  }
-}
-
 /** Default lifetime of a completed in-memory idempotency record (24 hours). */
 export const DEFAULT_IN_MEMORY_IDEMPOTENCY_TTL_MS = 86_400_000;
 
@@ -125,72 +84,125 @@ export function isInMemoryIdempotencyStore(store: IdempotencyStore): boolean {
 export function createInMemoryIdempotencyStore(
   storeOptions?: InMemoryIdempotencyStoreOptions,
 ): IdempotencyStore {
-  const store = new Map<string, InFlightEntry | IdempotencyRecord>();
+  // Keep in-flight claims and completed records in disjoint maps so eviction pops the
+  // oldest completed entry in O(1) without scanning past un-evictable in-flight claims.
+  const inFlight = new Map<string, InFlightEntry>();
+  const completed = new Map<string, IdempotencyRecord>();
+  // Conservative lower bound on `expiresAt` across `completed`; skips expiry scans in O(1)
+  // whenever no completed record can be expired yet.
+  let earliestExpiry = Number.POSITIVE_INFINITY;
   const defaultTtlMs = storeOptions?.defaultTtlMs ?? DEFAULT_IN_MEMORY_IDEMPOTENCY_TTL_MS;
   const maxEntries = storeOptions?.maxEntries ?? DEFAULT_IN_MEMORY_IDEMPOTENCY_MAX_ENTRIES;
 
+  function pruneExpiredEntries(now: number): void {
+    let nextEarliest = Number.POSITIVE_INFINITY;
+    for (const [key, record] of completed) {
+      if (record.expiresAt !== undefined) {
+        if (now > record.expiresAt) {
+          completed.delete(key);
+        } else if (record.expiresAt < nextEarliest) {
+          nextEarliest = record.expiresAt;
+        }
+      }
+    }
+    earliestExpiry = nextEarliest;
+  }
+
+  /** Evict the oldest completed records until the store holds at most `maxEntries`. */
+  function evictOldestRecords(now?: number): void {
+    // In-flight claims are never evicted: waiters depend on them resolving.
+    if (completed.size === 0 || inFlight.size + completed.size <= maxEntries) {
+      return;
+    }
+    // Reclaim any expired completed records before evicting still-live entries.
+    if (earliestExpiry < Number.POSITIVE_INFINITY) {
+      const currentTime = now ?? Date.now();
+      if (earliestExpiry < currentTime) {
+        pruneExpiredEntries(currentTime);
+      }
+    }
+    while (completed.size > 0 && inFlight.size + completed.size > maxEntries) {
+      const oldestKey = completed.keys().next().value;
+      if (oldestKey === undefined) break;
+      completed.delete(oldestKey);
+    }
+    if (completed.size === 0) {
+      earliestExpiry = Number.POSITIVE_INFINITY;
+    }
+  }
+
   const idempotencyStore: IdempotencyStore = {
     async claim(key, payloadHash, principal) {
-      const existing = store.get(key);
-      if (existing === undefined) {
-        const entry = createInFlightEntry(payloadHash, principal);
-        store.set(key, entry);
-        evictOldestRecords(store, maxEntries);
-        return { status: 'new', leaseToken: entry.leaseToken };
+      const existingInFlight = inFlight.get(key);
+      if (existingInFlight !== undefined) {
+        if (!principalsMatch(existingInFlight.principal, principal)) {
+          return { status: 'conflict', reason: 'principal' };
+        }
+        if (existingInFlight.payloadHash !== payloadHash) {
+          return { status: 'conflict', reason: 'payload' };
+        }
+        return { status: 'in-flight', wait: existingInFlight.promise };
       }
 
-      if ('result' in existing) {
-        if (isExpired(existing)) {
-          store.delete(key);
+      const existingCompleted = completed.get(key);
+      if (existingCompleted !== undefined) {
+        if (isExpired(existingCompleted)) {
+          completed.delete(key);
+          if (completed.size === 0) {
+            earliestExpiry = Number.POSITIVE_INFINITY;
+          }
           const entry = createInFlightEntry(payloadHash, principal);
-          store.set(key, entry);
+          inFlight.set(key, entry);
           return { status: 'new', leaseToken: entry.leaseToken };
         }
-        return replayOrConflict(existing, payloadHash, principal);
+        return replayOrConflict(existingCompleted, payloadHash, principal);
       }
 
-      if (!principalsMatch(existing.principal, principal)) {
-        return { status: 'conflict', reason: 'principal' };
-      }
-      if (existing.payloadHash !== payloadHash) {
-        return { status: 'conflict', reason: 'payload' };
-      }
-      return { status: 'in-flight', wait: existing.promise };
+      const entry = createInFlightEntry(payloadHash, principal);
+      inFlight.set(key, entry);
+      evictOldestRecords();
+      return { status: 'new', leaseToken: entry.leaseToken };
     },
 
     async complete(key, result, options) {
-      const existing = store.get(key);
-      if (existing === undefined || 'result' in existing) {
+      const existing = inFlight.get(key);
+      if (existing === undefined) {
         return;
       }
       if (options?.leaseToken !== undefined && options.leaseToken !== existing.leaseToken) {
         return;
       }
+      const now = Date.now();
       const ttlMs = options?.ttlMs ?? defaultTtlMs;
+      const expiresAt = Number.isFinite(ttlMs) ? now + ttlMs : undefined;
       const record: IdempotencyRecord = {
         payloadHash: existing.payloadHash,
         result,
         principal: existing.principal,
-        expiresAt: Number.isFinite(ttlMs) ? Date.now() + ttlMs : undefined,
+        expiresAt,
         ...(options?.correlationId !== undefined ? { correlationId: options.correlationId } : {}),
       };
-      // Re-insert so Map order tracks completion time (oldest completed evicted first).
-      store.delete(key);
-      store.set(key, record);
+      // Move from in-flight to completed so `completed` insertion order tracks completion time.
+      inFlight.delete(key);
+      completed.set(key, record);
+      if (expiresAt !== undefined && expiresAt < earliestExpiry) {
+        earliestExpiry = expiresAt;
+      }
       existing.resolve(record);
-      pruneExpiredEntries(store);
-      evictOldestRecords(store, maxEntries);
+      if (earliestExpiry < now) {
+        pruneExpiredEntries(now);
+      }
+      evictOldestRecords(now);
     },
 
     async abort(key, options) {
-      const existing = store.get(key);
+      const existing = inFlight.get(key);
       if (
         existing !== undefined &&
-        !('result' in existing) &&
         (options?.leaseToken === undefined || options.leaseToken === existing.leaseToken)
       ) {
+        inFlight.delete(key);
         existing.reject(new IdempotencyAbortedError());
-        store.delete(key);
       }
     },
   };
