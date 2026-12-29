@@ -8,6 +8,9 @@
 - **Dropped-connection cleanup on `initialize` and SSE streams.** Already-closed sockets bail out before `admitSession` (preventing a disconnected client from evicting a live idle session), and mid-handshake or mid-stream disconnects always release pending reservations and `inFlight` tracking.
 - **Concurrent OAuth batch scope checks.** `missingScopeRequirement` now evaluates `isToolAvailable` concurrently across distinct tools in a JSON-RPC batch (up to `MCP_MAX_BATCH_SIZE`, 100 calls at once) while preserving deterministic scope ordering.
 - **Registry snapshot caching.** Standard immutable `CapabilityRegistry` instances cache canonical/alias tool lookup indexes, static unique-name and idempotency-field checks, and lazy per-tool JSON Schema definitions (built only after access and `isToolAvailable` filtering, deep-cloned per response, and automatically invalidated when capabilities are added). Transactional idempotency store compatibility is always rechecked live, and custom/subclassed or mutable registries fall back directly to live lookups.
+- **O(1) task session-binding eviction and terminal release.** Track force-evicted bindings and per-session terminal/collected bindings in dedicated insertion-ordered indexes instead of scanning all bindings at capacity or during periodic expiry sweeps.
+- **Guard `liveAmong` reconciliation against stale binding races.** Capture each unknown binding's object identity before awaiting `liveAmong` in `reserveTaskBinding` so a stale result cannot mark a newly re-reserved binding for the same `taskId` as terminal.
+- **Clarify release-order semantics.** Evicted task bindings past `MAX_RETAINED_EVICTED_BINDINGS` are released earliest-evicted first; at `maxLiveTasksPerSession`, collected (delivered) terminal bindings are released in collection order first, followed by other finished bindings in terminal transition order (the order the server learned they finished).
 
 ## 0.7.5 — 2026-12-28
 
