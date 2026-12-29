@@ -1041,4 +1041,139 @@ describe('zodToProviderJsonSchema', () => {
       );
     }
   });
+
+  it.each([
+    {
+      label: 'union',
+      build: (members: [z.ZodTypeAny, z.ZodTypeAny]) => z.union(members),
+    },
+    {
+      label: 'tuple',
+      build: (members: [z.ZodTypeAny, z.ZodTypeAny]) => z.tuple(members),
+    },
+  ])('does not invoke a detached first-child getter when a $label member replaces its own slot on cold or invalidated caches', ({
+    build,
+  }) => {
+    for (const keepConstraints of [false, true]) {
+      // Cold cache: member 0 replaces itself in `members[0]` and returns a shape whose first field throws.
+      let childCalls = 0;
+      const throwingChild = z.late.object(() => {
+        childCalls += 1;
+        throw new Error('detached first-child getter must not run');
+      });
+      const coldMembers: [z.ZodTypeAny, z.ZodTypeAny] = [
+        z.late.object(() => {
+          coldMembers[0] = z.string();
+          return { child: throwingChild };
+        }),
+        z.number(),
+      ];
+      const coldSchema = z.object({ value: build(coldMembers) });
+      const coldRes = zodToProviderJsonSchema(coldSchema, { keepConstraints });
+      expect(childCalls).toBe(0);
+      expect(coldRes.schema).toEqual(
+        zodToProviderJsonSchema(z.object({ value: build([z.string(), z.number()]) }), {
+          keepConstraints,
+        }).schema,
+      );
+
+      // Invalidated cache: cache invalidated externally, then member 0 detaches itself on re-inspection.
+      const triggerValues: [string, ...string[]] = ['a', 'b'];
+      let detachSelf = false;
+      let invChildCalls = 0;
+      const idSchema = z.string();
+      const invChild = z.late.object(() => {
+        invChildCalls += 1;
+        if (detachSelf) throw new Error('detached first-child getter must not run after inv');
+        return { id: idSchema };
+      });
+      const invMembers: [z.ZodTypeAny, z.ZodTypeAny] = [
+        z.late.object(() => {
+          if (detachSelf) {
+            invMembers[0] = z.string();
+          }
+          return { child: invChild };
+        }),
+        z.number(),
+      ];
+      const invSchema = z.object({ tag: z.enum(triggerValues), value: build(invMembers) });
+      const warm = zodToProviderJsonSchema(invSchema, { keepConstraints });
+      expect(zodToProviderJsonSchema(invSchema, { keepConstraints })).toBe(warm);
+
+      triggerValues.push('c');
+      detachSelf = true;
+      invChildCalls = 0;
+      const afterInv = zodToProviderJsonSchema(invSchema, { keepConstraints });
+      expect(invChildCalls).toBe(0);
+      expect(afterInv.schema).toEqual(
+        zodToProviderJsonSchema(
+          z.object({ tag: z.enum(['a', 'b', 'c']), value: build([z.string(), z.number()]) }),
+          { keepConstraints },
+        ).schema,
+      );
+    }
+  });
+
+  it('does not invoke a removed plain-object sibling getter on cold or warm caches', () => {
+    for (const keepConstraints of [false, true]) {
+      const idSchema = z.string();
+
+      // Cold: first field removes sibling `b` from the parent object shape.
+      let coldRemoved = false;
+      let coldBCalls = 0;
+      const coldShape: Record<string, z.ZodTypeAny> = {
+        a: z.late.object(() => {
+          coldShape.b = z.string();
+          coldRemoved = true;
+          return { x: idSchema };
+        }),
+        b: z.late.object(() => {
+          coldBCalls += 1;
+          if (coldRemoved) throw new Error('removed sibling getter must not run');
+          return { y: idSchema };
+        }),
+      };
+      const coldSchema = z.object(coldShape);
+      const coldRes = zodToProviderJsonSchema(coldSchema, { keepConstraints });
+      expect(coldBCalls).toBe(0);
+      expect(coldRes.schema).toEqual(
+        zodToProviderJsonSchema(z.object({ a: z.object({ x: z.string() }), b: z.string() }), {
+          keepConstraints,
+        }).schema,
+      );
+
+      // Warm: cached schema where `a` removes `b` during cache validation.
+      let mutateWarm = false;
+      let warmRemoved = false;
+      let warmBCalls = 0;
+      const warmShape: Record<string, z.ZodTypeAny> = {
+        a: z.late.object(() => {
+          if (mutateWarm) {
+            warmShape.b = z.string();
+            warmRemoved = true;
+          }
+          return { x: idSchema };
+        }),
+        b: z.late.object(() => {
+          warmBCalls += 1;
+          if (warmRemoved) throw new Error('removed sibling getter must not run on warm hit');
+          return { y: idSchema };
+        }),
+      };
+      const warmSchema = z.object(warmShape);
+      const first = zodToProviderJsonSchema(warmSchema, { keepConstraints });
+      expect(zodToProviderJsonSchema(warmSchema, { keepConstraints })).toBe(first);
+
+      mutateWarm = true;
+      warmBCalls = 0;
+      const second = zodToProviderJsonSchema(warmSchema, { keepConstraints });
+      expect(warmBCalls).toBe(0);
+      expect(second).not.toBe(first);
+      expect(second.schema).toEqual(
+        zodToProviderJsonSchema(z.object({ a: z.object({ x: z.string() }), b: z.string() }), {
+          keepConstraints,
+        }).schema,
+      );
+    }
+  });
 });

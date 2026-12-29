@@ -260,14 +260,31 @@ function normalizeSchemaNode(value: unknown, path: string, state: NormalizationS
   return schema;
 }
 
+type AncestorSlotGuard =
+  | {
+      kind: 'array';
+      ref: unknown[];
+      index: number;
+      expected: unknown;
+    }
+  | {
+      kind: 'object';
+      def: unknown;
+      ref: Record<string, unknown>;
+      key: string;
+      expected: unknown;
+    };
+
 interface ObjectShapeGuard {
   def: unknown;
   shapeFn: () => unknown;
+  rawShape: Record<string, unknown>;
   expectedFields: ReadonlyArray<readonly [string, unknown]>;
-  ancestorCollections: readonly CollectionGuard[];
+  ancestorSlots: readonly AncestorSlotGuard[];
+  hasObjectChildren: boolean;
 }
 
-const EMPTY_COLLECTION_GUARDS: readonly CollectionGuard[] = Object.freeze([]);
+const EMPTY_ANCESTOR_SLOTS: readonly AncestorSlotGuard[] = Object.freeze([]);
 
 type CollectionGuard =
   | {
@@ -298,12 +315,13 @@ function isPlainShapeObject(value: unknown): value is Record<string, unknown> {
 
 interface ObjectShapeSnapshot {
   snapshot: unknown;
+  rawShape: Record<string, unknown> | null;
   expectedFields: Array<readonly [string, unknown]> | null;
 }
 
 function createObjectShapeSnapshot(shape: unknown): ObjectShapeSnapshot {
   if (!isPlainShapeObject(shape)) {
-    return { snapshot: shape, expectedFields: null };
+    return { snapshot: shape, rawShape: null, expectedFields: null };
   }
 
   const keys = Object.keys(shape);
@@ -312,17 +330,68 @@ function createObjectShapeSnapshot(shape: unknown): ObjectShapeSnapshot {
   for (let i = 0; i < keys.length; i += 1) {
     const key = keys[i];
     if (key === undefined) {
-      return { snapshot: shape, expectedFields: null };
+      return { snapshot: shape, rawShape: null, expectedFields: null };
     }
     const desc = Object.getOwnPropertyDescriptor(shape, key);
     if (!desc || !desc.enumerable || desc.get !== undefined || desc.set !== undefined) {
-      return { snapshot: shape, expectedFields: null };
+      return { snapshot: shape, rawShape: null, expectedFields: null };
     }
     expectedFields.push([key, desc.value]);
     snapshotShape[key] = desc.value;
   }
 
-  return { snapshot: snapshotShape, expectedFields };
+  return { snapshot: snapshotShape, rawShape: shape, expectedFields };
+}
+
+function doesArraySlotMatch(arr: unknown[], index: number, expected: unknown): boolean {
+  if (
+    Object.getPrototypeOf(arr) !== Array.prototype ||
+    Object.getOwnPropertyDescriptor(arr, Symbol.iterator) !== undefined ||
+    index >= arr.length
+  ) {
+    return false;
+  }
+  const desc = Object.getOwnPropertyDescriptor(arr, index);
+  return (
+    desc !== undefined &&
+    desc.enumerable === true &&
+    desc.get === undefined &&
+    desc.set === undefined &&
+    Object.is(desc.value, expected)
+  );
+}
+
+function doesObjectSlotMatch(
+  obj: Record<string, unknown>,
+  key: string,
+  expected: unknown,
+): boolean {
+  if (!isPlainShapeObject(obj)) return false;
+  const desc = Object.getOwnPropertyDescriptor(obj, key);
+  return (
+    desc !== undefined &&
+    desc.enumerable === true &&
+    desc.get === undefined &&
+    desc.set === undefined &&
+    Object.is(desc.value, expected)
+  );
+}
+
+function validateAncestorSlots(
+  ancestorSlots: readonly AncestorSlotGuard[],
+  snapshottedShapes?: Map<unknown, unknown>,
+): boolean {
+  for (let i = 0; i < ancestorSlots.length; i += 1) {
+    const slot = ancestorSlots[i];
+    if (!slot) return false;
+    if (slot.kind === 'array') {
+      if (!doesArraySlotMatch(slot.ref, slot.index, slot.expected)) return false;
+    } else if (!doesObjectSlotMatch(slot.ref, slot.key, slot.expected)) {
+      snapshottedShapes?.delete(slot.def);
+      return false;
+    }
+  }
+  return true;
 }
 
 function doFieldsMatch(
@@ -349,19 +418,19 @@ function validateObjectGuards(
 ): boolean {
   const hasCollections = collectionGuards.length > 0;
   // Validate all collections once up front so external mutations (e.g. enum/union edits)
-  // are caught before running any shape getters, in O(collections) instead of O(objects * collections).
+  // are caught before running any shape getters, in O(collections).
   if (hasCollections && !validateCollectionGuards(collectionGuards)) {
     return false;
   }
   for (let i = 0; i < objectGuards.length; i += 1) {
     const guard = objectGuards[i];
     if (!guard) return false;
-    // Only revalidate enclosing union/tuple collections before invoking a shape getter inside them,
-    // so an earlier `z.late.object()` getter removing a later union/tuple member never invokes the
-    // removed member's getter while keeping enum-heavy schemas strictly O(objects + collections).
+    // Check only the active slot at each enclosing ancestor level (O(depth) = O(1) per guard)
+    // so an earlier `z.late.object()` getter removing a later union/tuple member or object
+    // sibling never invokes the removed getter, while keeping large unions/tuples O(N).
     if (
-      guard.ancestorCollections.length > 0 &&
-      !validateCollectionGuards(guard.ancestorCollections)
+      guard.ancestorSlots.length > 0 &&
+      !validateAncestorSlots(guard.ancestorSlots, prefetchedShapes)
     ) {
       return false;
     }
@@ -371,7 +440,24 @@ function validateObjectGuards(
       return false;
     }
   }
-  return !hasCollections || validateCollectionGuards(collectionGuards);
+  // Re-verify all collections and parent object shapes once at the end so any later getter
+  // that mutated an earlier sibling/enum/union triggers invalidation before returning cached output.
+  if (hasCollections && !validateCollectionGuards(collectionGuards)) {
+    return false;
+  }
+  for (let i = 0; i < objectGuards.length; i += 1) {
+    const guard = objectGuards[i];
+    if (!guard || !guard.hasObjectChildren) continue;
+    const finalSnap = createObjectShapeSnapshot(guard.rawShape);
+    if (
+      finalSnap.expectedFields === null ||
+      !doFieldsMatch(finalSnap.expectedFields, guard.expectedFields)
+    ) {
+      prefetchedShapes.delete(guard.def);
+      return false;
+    }
+  }
+  return true;
 }
 
 function snapshotObjectShape(
@@ -493,7 +579,7 @@ function inspectSchemaForCache(
   snapshottedShapes: Map<unknown, unknown>,
   prefetchedShapes: ReadonlyMap<unknown, ObjectShapeSnapshot>,
   seen = new Set<unknown>(),
-  activeCollectionStack: CollectionGuard[] = [],
+  activeSlotStack: AncestorSlotGuard[] = [],
 ): boolean {
   if (typeof schema !== 'object' || schema === null) return true;
   if (seen.has(schema)) return true;
@@ -516,56 +602,97 @@ function inspectSchemaForCache(
     case 'ZodObject': {
       if (typeof def.shape !== 'function') return false;
       const shapeFn = def.shape as () => unknown;
-      const { snapshot, expectedFields } = snapshotObjectShape(def, shapeFn, prefetchedShapes);
+      const { snapshot, rawShape, expectedFields } = snapshotObjectShape(
+        def,
+        shapeFn,
+        prefetchedShapes,
+      );
       snapshottedShapes.set(def, snapshot);
-      if (expectedFields === null) {
+      if (expectedFields === null || rawShape === null) {
         return false;
       }
 
-      objectGuards.push({
+      // Immediately check ancestor slots before inspecting even the first field, so a
+      // `z.late.object()` that detaches itself from its enclosing union/tuple/parent never
+      // invokes a detached child getter on cold or invalidated caches.
+      if (
+        activeSlotStack.length > 0 &&
+        !validateAncestorSlots(activeSlotStack, snapshottedShapes)
+      ) {
+        return false;
+      }
+
+      const guardEntry: ObjectShapeGuard = {
         def,
         shapeFn,
+        rawShape,
         expectedFields,
-        ancestorCollections:
-          activeCollectionStack.length > 0 ? [...activeCollectionStack] : EMPTY_COLLECTION_GUARDS,
-      });
+        ancestorSlots: activeSlotStack.length > 0 ? [...activeSlotStack] : EMPTY_ANCESTOR_SLOTS,
+        hasObjectChildren: false,
+      };
+      const guardStartCount = objectGuards.length + 1;
+      objectGuards.push(guardEntry);
 
       for (let i = 0; i < expectedFields.length; i += 1) {
-        if (
-          i > 0 &&
-          activeCollectionStack.length > 0 &&
-          !validateCollectionGuards(activeCollectionStack)
-        ) {
-          return false;
-        }
         const field = expectedFields[i];
         if (!field) return false;
-        if (
-          !inspectSchemaForCache(
+        if (i > 0) {
+          if (
+            activeSlotStack.length > 0 &&
+            !validateAncestorSlots(activeSlotStack, snapshottedShapes)
+          ) {
+            return false;
+          }
+          if (!doesObjectSlotMatch(rawShape, field[0], field[1])) {
+            snapshottedShapes.delete(def);
+            return false;
+          }
+        }
+        const fieldSlot: AncestorSlotGuard = {
+          kind: 'object',
+          def,
+          ref: rawShape,
+          key: field[0],
+          expected: field[1],
+        };
+        activeSlotStack.push(fieldSlot);
+        let ok: boolean;
+        try {
+          ok = inspectSchemaForCache(
             field[1],
             objectGuards,
             collectionGuards,
             snapshottedShapes,
             prefetchedShapes,
             seen,
-            activeCollectionStack,
-          )
-        ) {
+            activeSlotStack,
+          );
+        } finally {
+          activeSlotStack.pop();
+        }
+        if (!ok) {
           return false;
         }
       }
-      if (activeCollectionStack.length > 0 && !validateCollectionGuards(activeCollectionStack)) {
+      if (
+        activeSlotStack.length > 0 &&
+        !validateAncestorSlots(activeSlotStack, snapshottedShapes)
+      ) {
         return false;
       }
-      return inspectSchemaForCache(
+      const catchallOk = inspectSchemaForCache(
         def.catchall,
         objectGuards,
         collectionGuards,
         snapshottedShapes,
         prefetchedShapes,
         seen,
-        activeCollectionStack,
+        activeSlotStack,
       );
+      if (objectGuards.length > guardStartCount) {
+        guardEntry.hasObjectChildren = true;
+      }
+      return catchallOk;
     }
     case 'ZodEnum': {
       const expected = snapshotPlainArray(def.values);
@@ -593,7 +720,7 @@ function inspectSchemaForCache(
         snapshottedShapes,
         prefetchedShapes,
         seen,
-        activeCollectionStack,
+        activeSlotStack,
       );
     case 'ZodOptional':
     case 'ZodNullable':
@@ -605,87 +732,111 @@ function inspectSchemaForCache(
         snapshottedShapes,
         prefetchedShapes,
         seen,
-        activeCollectionStack,
+        activeSlotStack,
       );
     case 'ZodTuple': {
-      const expectedItems = snapshotPlainArray(def.items);
+      const items = def.items as unknown[];
+      const expectedItems = snapshotPlainArray(items);
       if (expectedItems === null) return false;
-      const guard: CollectionGuard = {
+      collectionGuards.push({
         kind: 'array',
-        ref: def.items as unknown[],
+        ref: items,
         expected: expectedItems,
-      };
-      collectionGuards.push(guard);
-      activeCollectionStack.push(guard);
-      try {
-        for (let i = 0; i < expectedItems.length; i += 1) {
-          if (i > 0 && !validateCollectionGuards(activeCollectionStack)) {
-            return false;
-          }
+      });
+      for (let i = 0; i < expectedItems.length; i += 1) {
+        if (i > 0) {
           if (
-            !inspectSchemaForCache(
-              expectedItems[i],
-              objectGuards,
-              collectionGuards,
-              snapshottedShapes,
-              prefetchedShapes,
-              seen,
-              activeCollectionStack,
-            )
+            activeSlotStack.length > 0 &&
+            !validateAncestorSlots(activeSlotStack, snapshottedShapes)
           ) {
             return false;
           }
+          if (!doesArraySlotMatch(items, i, expectedItems[i])) {
+            return false;
+          }
         }
-        if (!validateCollectionGuards(activeCollectionStack)) {
+        activeSlotStack.push({ kind: 'array', ref: items, index: i, expected: expectedItems[i] });
+        let ok: boolean;
+        try {
+          ok = inspectSchemaForCache(
+            expectedItems[i],
+            objectGuards,
+            collectionGuards,
+            snapshottedShapes,
+            prefetchedShapes,
+            seen,
+            activeSlotStack,
+          );
+        } finally {
+          activeSlotStack.pop();
+        }
+        if (!ok) {
           return false;
         }
-        return inspectSchemaForCache(
-          def.rest,
-          objectGuards,
-          collectionGuards,
-          snapshottedShapes,
-          prefetchedShapes,
-          seen,
-          activeCollectionStack,
-        );
-      } finally {
-        activeCollectionStack.pop();
       }
+      if (
+        activeSlotStack.length > 0 &&
+        !validateAncestorSlots(activeSlotStack, snapshottedShapes)
+      ) {
+        return false;
+      }
+      return inspectSchemaForCache(
+        def.rest,
+        objectGuards,
+        collectionGuards,
+        snapshottedShapes,
+        prefetchedShapes,
+        seen,
+        activeSlotStack,
+      );
     }
     case 'ZodUnion':
     case 'ZodDiscriminatedUnion': {
-      const expectedOptions = snapshotPlainArray(def.options);
+      const options = def.options as unknown[];
+      const expectedOptions = snapshotPlainArray(options);
       if (expectedOptions === null) return false;
-      const guard: CollectionGuard = {
+      collectionGuards.push({
         kind: 'array',
-        ref: def.options as unknown[],
+        ref: options,
         expected: expectedOptions,
-      };
-      collectionGuards.push(guard);
-      activeCollectionStack.push(guard);
-      try {
-        for (let i = 0; i < expectedOptions.length; i += 1) {
-          if (i > 0 && !validateCollectionGuards(activeCollectionStack)) {
-            return false;
-          }
+      });
+      for (let i = 0; i < expectedOptions.length; i += 1) {
+        if (i > 0) {
           if (
-            !inspectSchemaForCache(
-              expectedOptions[i],
-              objectGuards,
-              collectionGuards,
-              snapshottedShapes,
-              prefetchedShapes,
-              seen,
-              activeCollectionStack,
-            )
+            activeSlotStack.length > 0 &&
+            !validateAncestorSlots(activeSlotStack, snapshottedShapes)
           ) {
             return false;
           }
+          if (!doesArraySlotMatch(options, i, expectedOptions[i])) {
+            return false;
+          }
         }
-        return true;
-      } finally {
-        activeCollectionStack.pop();
+        activeSlotStack.push({
+          kind: 'array',
+          ref: options,
+          index: i,
+          expected: expectedOptions[i],
+        });
+        let ok: boolean;
+        try {
+          ok = inspectSchemaForCache(
+            expectedOptions[i],
+            objectGuards,
+            collectionGuards,
+            snapshottedShapes,
+            prefetchedShapes,
+            seen,
+            activeSlotStack,
+          );
+        } finally {
+          activeSlotStack.pop();
+        }
+        if (!ok) {
+          return false;
+        }
       }
+      return true;
     }
     case 'ZodIntersection':
       return (
@@ -696,7 +847,7 @@ function inspectSchemaForCache(
           snapshottedShapes,
           prefetchedShapes,
           seen,
-          activeCollectionStack,
+          activeSlotStack,
         ) &&
         inspectSchemaForCache(
           def.right,
@@ -705,7 +856,7 @@ function inspectSchemaForCache(
           snapshottedShapes,
           prefetchedShapes,
           seen,
-          activeCollectionStack,
+          activeSlotStack,
         )
       );
     case 'ZodRecord':
@@ -718,7 +869,7 @@ function inspectSchemaForCache(
           snapshottedShapes,
           prefetchedShapes,
           seen,
-          activeCollectionStack,
+          activeSlotStack,
         ) &&
         inspectSchemaForCache(
           def.valueType,
@@ -727,7 +878,7 @@ function inspectSchemaForCache(
           snapshottedShapes,
           prefetchedShapes,
           seen,
-          activeCollectionStack,
+          activeSlotStack,
         )
       );
     case 'ZodSet':
@@ -738,7 +889,7 @@ function inspectSchemaForCache(
         snapshottedShapes,
         prefetchedShapes,
         seen,
-        activeCollectionStack,
+        activeSlotStack,
       );
     case 'ZodPipeline':
       return (
@@ -749,7 +900,7 @@ function inspectSchemaForCache(
           snapshottedShapes,
           prefetchedShapes,
           seen,
-          activeCollectionStack,
+          activeSlotStack,
         ) &&
         inspectSchemaForCache(
           def.out,
@@ -758,7 +909,7 @@ function inspectSchemaForCache(
           snapshottedShapes,
           prefetchedShapes,
           seen,
-          activeCollectionStack,
+          activeSlotStack,
         )
       );
     case 'ZodFunction':
@@ -770,7 +921,7 @@ function inspectSchemaForCache(
           snapshottedShapes,
           prefetchedShapes,
           seen,
-          activeCollectionStack,
+          activeSlotStack,
         ) &&
         inspectSchemaForCache(
           def.returns,
@@ -779,7 +930,7 @@ function inspectSchemaForCache(
           snapshottedShapes,
           prefetchedShapes,
           seen,
-          activeCollectionStack,
+          activeSlotStack,
         )
       );
     default:
