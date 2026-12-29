@@ -45,6 +45,11 @@ function createSimPostgres(options: SimOptions = {}) {
   let commits = 0;
   const queryLog: string[] = [];
   let failNextQuery: { match: RegExp; error: Error } | null = null;
+  let pauseNextQuery: {
+    match: RegExp;
+    onEnter: () => void;
+    gate: Promise<void>;
+  } | null = null;
   const defaultIsolation = options.defaultIsolation ?? 'read committed';
   const hasClientBucket = options.hasClientBucket ?? true;
   const catalogEstimateMode = options.catalogEstimateMode ?? 'live';
@@ -70,6 +75,20 @@ function createSimPostgres(options: SimOptions = {}) {
     lockResolvers.set(key, release);
     heldLocks.add(key);
     totalLocksAcquired += 1;
+  }
+
+  function tryAcquireAdvisoryLock(key: string, heldLocks: Set<string>): boolean {
+    if (heldLocks.has(key)) return true;
+    if (activeAdvisoryLocks.has(key)) return false;
+    let release!: () => void;
+    const lockPromise = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    activeAdvisoryLocks.set(key, lockPromise);
+    lockResolvers.set(key, release);
+    heldLocks.add(key);
+    totalLocksAcquired += 1;
+    return true;
   }
 
   function releaseAdvisoryLocks(heldLocks: Set<string>): void {
@@ -105,6 +124,13 @@ function createSimPostgres(options: SimOptions = {}) {
           throw err;
         }
 
+        if (pauseNextQuery?.match.test(normalized)) {
+          const pause = pauseNextQuery;
+          pauseNextQuery = null;
+          pause.onEnter();
+          await pause.gate;
+        }
+
         const lower = normalized.toLowerCase();
 
         // SET TRANSACTION ISOLATION LEVEL ...
@@ -113,6 +139,28 @@ function createSimPostgres(options: SimOptions = {}) {
             txState.isolation = lower.replace('set transaction isolation level ', '').trim();
           }
           return [];
+        }
+
+        // Non-blocking advisory lock (combined isolation + conditional try-lock OR standalone)
+        if (lower.includes('pg_try_advisory_xact_lock')) {
+          if (options.advisoryLockUnsupported) {
+            throw Object.assign(new Error('function pg_try_advisory_xact_lock does not exist'), {
+              code: '42883',
+            });
+          }
+          const iso = txState?.isolation ?? defaultIsolation;
+          const appId = String(params[0] ?? '');
+          const userLookup = String(params[1] ?? '');
+          const lockKey = `${appId}:${userLookup}`;
+          const shouldLock =
+            !lower.includes('current_setting') ||
+            (iso !== 'repeatable read' && iso !== 'serializable');
+          const acquired =
+            shouldLock && txState ? tryAcquireAdvisoryLock(lockKey, txState.heldLocks) : null;
+          if (lower.includes('current_setting')) {
+            return [{ isolation: iso, locked: acquired }];
+          }
+          return [{ locked: acquired ?? true }];
         }
 
         // Combined isolation + conditional advisory lock OR standalone advisory lock
@@ -254,7 +302,7 @@ function createSimPostgres(options: SimOptions = {}) {
           return [{ estimate: Math.max(liveTuples, Math.trunc(reltuples)) }];
         }
 
-        // Single-statement multi-bucket fair eviction with in-statement overflow_budget CTE
+        // Single-statement expired-first multi-bucket fair eviction with in-statement overflow_budget CTE
         if (
           lower.includes('with overflow_budget as') &&
           lower.includes('top_buckets as') &&
@@ -263,70 +311,85 @@ function createSimPostgres(options: SimOptions = {}) {
           const maxBatch = Number(params[0]);
           const cap = Number(params[1]);
           const countLimit = Number(params[2]);
+          const nowMs = new Date(String(params[3])).getTime();
           const cappedCount = Math.min(transactions.length, countLimit);
           const toEvict = Math.min(maxBatch, Math.max(0, cappedCount - cap + 1));
           if (toEvict <= 0) {
             return [{ count_before: cappedCount, evicted: 0 }];
           }
 
-          const byBucket = new Map<string, SimTxRow[]>();
-          for (const row of transactions) {
-            if (row.clientBucket !== null) {
-              const list = byBucket.get(row.clientBucket);
-              if (list) list.push(row);
-              else byBucket.set(row.clientBucket, [row]);
-            }
-          }
-          const topBuckets = [...byBucket.entries()]
-            .filter(([, rows]) => rows.length > 1)
-            .map(([bucket, rows]) => {
-              const sorted = [...rows].sort((a, b) => {
-                const dt = a.createdAt.getTime() - b.createdAt.getTime();
-                return dt !== 0 ? dt : a.id.localeCompare(b.id);
-              });
-              return {
-                bucket,
-                rows: sorted,
-                minCreatedAt: sorted[0]?.createdAt.getTime() ?? Number.POSITIVE_INFINITY,
-              };
-            })
+          // 1. Always evict expired rows first (expires_at <= now)
+          const expiredVictims = transactions
+            .filter((row) => row.expiresAt.getTime() <= nowMs)
             .sort((a, b) => {
-              if (b.rows.length !== a.rows.length) return b.rows.length - a.rows.length;
-              if (a.minCreatedAt !== b.minCreatedAt) return a.minCreatedAt - b.minCreatedAt;
-              return a.bucket.localeCompare(b.bucket);
+              const dt = a.expiresAt.getTime() - b.expiresAt.getTime();
+              return dt !== 0 ? dt : a.id.localeCompare(b.id);
             })
             .slice(0, toEvict);
+          const victimIds = new Set(expiredVictims.map((v) => v.id));
+          const liveBudget = Math.max(0, toEvict - expiredVictims.length);
 
-          const ranked: Array<{ row: SimTxRow; remainingDepth: number }> = [];
-          for (const b of topBuckets) {
-            const take = Math.min(toEvict, b.rows.length - 1);
-            for (let i = 0; i < take; i++) {
-              const row = b.rows[i];
-              if (row) {
-                ranked.push({ row, remainingDepth: b.rows.length - i });
+          if (liveBudget > 0) {
+            const liveRows = transactions.filter((row) => row.expiresAt.getTime() > nowMs);
+            const byBucket = new Map<string, SimTxRow[]>();
+            for (const row of liveRows) {
+              if (row.clientBucket !== null) {
+                const list = byBucket.get(row.clientBucket);
+                if (list) list.push(row);
+                else byBucket.set(row.clientBucket, [row]);
               }
             }
-          }
-          ranked.sort((a, b) => {
-            if (b.remainingDepth !== a.remainingDepth) {
-              return b.remainingDepth - a.remainingDepth;
-            }
-            const dt = a.row.createdAt.getTime() - b.row.createdAt.getTime();
-            return dt !== 0 ? dt : a.row.id.localeCompare(b.row.id);
-          });
-
-          const bucketVictims = ranked.slice(0, toEvict).map((r) => r.row);
-          const victimIds = new Set(bucketVictims.map((v) => v.id));
-
-          if (bucketVictims.length < toEvict) {
-            const fallbackVictims = transactions
-              .filter((r) => !victimIds.has(r.id))
-              .sort((a, b) => {
-                const dt = a.createdAt.getTime() - b.createdAt.getTime();
-                return dt !== 0 ? dt : a.id.localeCompare(b.id);
+            const topBuckets = [...byBucket.entries()]
+              .filter(([, rows]) => rows.length > 1)
+              .map(([bucket, rows]) => {
+                const sorted = [...rows].sort((a, b) => {
+                  const dt = a.createdAt.getTime() - b.createdAt.getTime();
+                  return dt !== 0 ? dt : a.id.localeCompare(b.id);
+                });
+                return {
+                  bucket,
+                  rows: sorted,
+                  minCreatedAt: sorted[0]?.createdAt.getTime() ?? Number.POSITIVE_INFINITY,
+                };
               })
-              .slice(0, toEvict - bucketVictims.length);
-            for (const v of fallbackVictims) victimIds.add(v.id);
+              .sort((a, b) => {
+                if (b.rows.length !== a.rows.length) return b.rows.length - a.rows.length;
+                if (a.minCreatedAt !== b.minCreatedAt) return a.minCreatedAt - b.minCreatedAt;
+                return a.bucket.localeCompare(b.bucket);
+              })
+              .slice(0, liveBudget);
+
+            const ranked: Array<{ row: SimTxRow; remainingDepth: number }> = [];
+            for (const b of topBuckets) {
+              const take = Math.min(liveBudget, b.rows.length - 1);
+              for (let i = 0; i < take; i++) {
+                const row = b.rows[i];
+                if (row) {
+                  ranked.push({ row, remainingDepth: b.rows.length - i });
+                }
+              }
+            }
+            ranked.sort((a, b) => {
+              if (b.remainingDepth !== a.remainingDepth) {
+                return b.remainingDepth - a.remainingDepth;
+              }
+              const dt = a.row.createdAt.getTime() - b.row.createdAt.getTime();
+              return dt !== 0 ? dt : a.row.id.localeCompare(b.row.id);
+            });
+
+            const bucketVictims = ranked.slice(0, liveBudget).map((r) => r.row);
+            for (const v of bucketVictims) victimIds.add(v.id);
+
+            if (bucketVictims.length < liveBudget) {
+              const fallbackVictims = liveRows
+                .filter((r) => !victimIds.has(r.id))
+                .sort((a, b) => {
+                  const dt = a.createdAt.getTime() - b.createdAt.getTime();
+                  return dt !== 0 ? dt : a.id.localeCompare(b.id);
+                })
+                .slice(0, liveBudget - bucketVictims.length);
+              for (const v of fallbackVictims) victimIds.add(v.id);
+            }
           }
 
           transactions = transactions.filter((row) => !victimIds.has(row.id));
@@ -334,27 +397,40 @@ function createSimPostgres(options: SimOptions = {}) {
           return [{ count_before: cappedCount, evicted: victimIds.size }];
         }
 
-        // Single-statement oldest-first eviction (pre-0002) with in-statement overflow_budget CTE
+        // Single-statement expired-first oldest eviction (pre-0002) with in-statement overflow_budget CTE
         if (
           lower.includes('with overflow_budget as') &&
-          lower.includes('victims as') &&
+          lower.includes('live_victims as') &&
           lower.includes('"auth_login_transactions"')
         ) {
           const maxBatch = Number(params[0]);
           const cap = Number(params[1]);
           const countLimit = Number(params[2]);
+          const nowMs = new Date(String(params[3])).getTime();
           const cappedCount = Math.min(transactions.length, countLimit);
           const toEvict = Math.min(maxBatch, Math.max(0, cappedCount - cap + 1));
           if (toEvict <= 0) {
             return [{ count_before: cappedCount, evicted: 0 }];
           }
-          const victims = [...transactions]
+          const expiredVictims = transactions
+            .filter((row) => row.expiresAt.getTime() <= nowMs)
             .sort((a, b) => {
-              const dt = a.createdAt.getTime() - b.createdAt.getTime();
+              const dt = a.expiresAt.getTime() - b.expiresAt.getTime();
               return dt !== 0 ? dt : a.id.localeCompare(b.id);
             })
             .slice(0, toEvict);
-          const victimIds = new Set(victims.map((v) => v.id));
+          const victimIds = new Set(expiredVictims.map((v) => v.id));
+          const liveBudget = Math.max(0, toEvict - expiredVictims.length);
+          if (liveBudget > 0) {
+            const liveVictims = transactions
+              .filter((row) => row.expiresAt.getTime() > nowMs)
+              .sort((a, b) => {
+                const dt = a.createdAt.getTime() - b.createdAt.getTime();
+                return dt !== 0 ? dt : a.id.localeCompare(b.id);
+              })
+              .slice(0, liveBudget);
+            for (const v of liveVictims) victimIds.add(v.id);
+          }
           transactions = transactions.filter((row) => !victimIds.has(row.id));
           if (txState) txState.mutatedTx = true;
           return [{ count_before: cappedCount, evicted: victimIds.size }];
@@ -550,6 +626,18 @@ function createSimPostgres(options: SimOptions = {}) {
     },
     failNext(match: RegExp, error: Error) {
       failNextQuery = { match, error };
+    },
+    pauseNext(match: RegExp) {
+      let onEnter!: () => void;
+      const entered = new Promise<void>((resolve) => {
+        onEnter = resolve;
+      });
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      pauseNextQuery = { match, onEnter, gate };
+      return { entered, release };
     },
     setCatalogStats(stats: { liveTuples: number; reltuples: number } | null) {
       catalogStats = stats;
@@ -858,7 +946,7 @@ describe('postgres login transaction store optimizations', () => {
     expect(sim2.transactions.map((r) => r.stateHash).sort()).toEqual(['state-bad-2', 'state-bob']);
   });
 
-  it('uses O(1) catalog estimate and headroom budget for large caps (zero 100k table scans)', async () => {
+  it('establishes exact baseline before granting headroom and uses catalog estimate as one-way upper bound', async () => {
     const sim = createSimPostgres();
     // Seed 50,000 existing rows directly
     const base = Date.parse('2026-01-01T00:00:00.000Z');
@@ -879,18 +967,34 @@ describe('postgres login transaction store optimizations', () => {
       maxOutstandingTransactions: 100_000,
     });
 
-    // Call 1: probes client_bucket + O(1) pg_class estimate + insert (NO countUpTo table scan!)
+    // Call 1: MUST establish exact baseline via countUpTo (NEVER trusts pg_class before baseline!)
     await store.create(makeTxRecord('warm', 100_000, 'bucket-ok'));
+    expect(sim.queryLog.some((q) => q.includes('from (select 1 from'))).toBe(true);
+    expect(sim.queryLog.some((q) => q.includes('pg_catalog.pg_class'))).toBe(false);
+
+    // Subsequent steady-state creates (within 64-insert sub-window): ONLY 1 INSERT RTT each!
+    sim.clearLog();
+    for (let i = 0; i < 63; i++) {
+      await store.create(makeTxRecord(`steady-${i}`, 100_001 + i, 'bucket-ok'));
+    }
+    expect(sim.queryLog).toHaveLength(63);
+    expect(sim.queryLog.every((q) => q.toLowerCase().startsWith('insert into'))).toBe(true);
+
+    // Create #65 triggers an O(1) one-way catalog upper-bound probe (still no table scan when below cap)
+    sim.clearLog();
+    await store.create(makeTxRecord('probe-ok', 100_200, 'bucket-ok'));
     expect(sim.queryLog.some((q) => q.includes('pg_catalog.pg_class'))).toBe(true);
     expect(sim.queryLog.some((q) => q.includes('from (select 1 from'))).toBe(false);
 
-    // Subsequent steady-state creates: ONLY 1 INSERT RTT each!
-    sim.clearLog();
-    for (let i = 0; i < 10; i++) {
-      await store.create(makeTxRecord(`steady-${i}`, 100_001 + i, 'bucket-ok'));
+    // Simulate another pod driving catalog stats to the cap: next probe triggers an EARLIER exact recount
+    sim.setCatalogStats({ liveTuples: 100_000, reltuples: 100_000 });
+    for (let i = 0; i < 63; i++) {
+      await store.create(makeTxRecord(`steady-2-${i}`, 100_300 + i, 'bucket-ok'));
     }
-    expect(sim.queryLog).toHaveLength(10);
-    expect(sim.queryLog.every((q) => q.toLowerCase().startsWith('insert into'))).toBe(true);
+    sim.clearLog();
+    await store.create(makeTxRecord('trigger-recount', 100_500, 'bucket-ok'));
+    expect(sim.queryLog.some((q) => q.includes('pg_catalog.pg_class'))).toBe(true);
+    expect(sim.queryLog.some((q) => q.includes('from (select 1 from'))).toBe(true);
   });
 
   it('at-cap single-IP flood (100,064 rows) evicts 64 flood rows in ONE index-friendly batch and protects legitimate users', async () => {
@@ -953,13 +1057,13 @@ describe('postgres login transaction store optimizations', () => {
     sim.clearLog();
     await store.create(makeTxRecord('legit-new', 200_000, 'bucket-bob'));
 
-    // pg_class estimate -> expired delete -> exact countUpTo -> locked single batched fair delete (BEGIN, lock, CTE, COMMIT) -> insert
-    expect(sim.queryLog).toHaveLength(8);
-    expect(sim.queryLog[2]).toContain('from (select 1 from');
-    expect(sim.queryLog[4]).toContain('pg_advisory_xact_lock');
-    expect(sim.queryLog[5]).toContain('with overflow_budget as');
-    expect(sim.queryLog[5]).toContain('where client_bucket is not null');
-    expect(sim.queryLog[5]).not.toContain('coalesce(client_bucket');
+    // exact countUpTo -> expired drain -> non-blocking locked single batched fair delete (BEGIN, try-lock, CTE, COMMIT) -> insert
+    expect(sim.queryLog).toHaveLength(7);
+    expect(sim.queryLog[0]).toContain('from (select 1 from');
+    expect(sim.queryLog[3]).toContain('pg_try_advisory_xact_lock');
+    expect(sim.queryLog[4]).toContain('with overflow_budget as');
+    expect(sim.queryLog[4]).toContain('where client_bucket is not null');
+    expect(sim.queryLog[4]).not.toContain('coalesce(client_bucket');
     expect(sim.stats().activeLocks).toBe(0);
     // 100,064 - 64 evicted + 1 inserted = 100,001
     expect(sim.transactions).toHaveLength(100_001);
@@ -1001,9 +1105,9 @@ describe('postgres login transaction store optimizations', () => {
 
     sim.clearLog();
     await store.create(makeTxRecord('after-null-flood', 200_000, null));
-    expect(sim.queryLog).toHaveLength(8);
-    expect(sim.queryLog[4]).toContain('pg_advisory_xact_lock');
-    expect(sim.queryLog[5]).toContain('with overflow_budget as');
+    expect(sim.queryLog).toHaveLength(7);
+    expect(sim.queryLog[3]).toContain('pg_try_advisory_xact_lock');
+    expect(sim.queryLog[4]).toContain('with overflow_budget as');
     expect(sim.stats().activeLocks).toBe(0);
     expect(sim.transactions).toHaveLength(100_001);
     expect(sim.transactions.some((r) => r.stateHash === 'state-null-0')).toBe(false);
@@ -1050,9 +1154,9 @@ describe('postgres login transaction store optimizations', () => {
     expect(sim.transactions.some((r) => r.stateHash === 'state-live-0')).toBe(true);
     expect(sim.transactions.some((r) => r.stateHash === 'state-live-1999')).toBe(true);
     expect(sim.queryLog.some((q) => q.includes('top_buckets as'))).toBe(false);
-    // Exact count ran ONCE on the first create, then headroom budget served the next 29 creates in 1 INSERT each.
+    // Exact baseline count ran ONCE on the first create, then headroom budget served the next 29 creates in 1 INSERT each.
     expect(sim.queryLog.filter((q) => q.includes('from (select 1 from'))).toHaveLength(1);
-    expect(sim.queryLog.filter((q) => q.includes('pg_catalog.pg_class'))).toHaveLength(1);
+    expect(sim.queryLog.filter((q) => q.includes('pg_catalog.pg_class'))).toHaveLength(0);
   });
 
   it('stale-high catalog estimate after deleteExpiredBatch deletes expired rows causes 0 live evictions', async () => {
@@ -1388,11 +1492,11 @@ describe('postgres login transaction store optimizations', () => {
       /ECONNRESET/,
     );
 
-    // Next create MUST re-probe pg_class (headroom was conservatively reset on error!)
+    // Next create MUST re-anchor via exact countUpTo (baseline & headroom were conservatively reset on error!)
     sim.clearLog();
     await store.create(makeTxRecord('after-drop', 4, 'b-1'));
     expect(sim.queryLog).toHaveLength(2);
-    expect(sim.queryLog[0]).toContain('pg_catalog.pg_class');
+    expect(sim.queryLog[0]).toContain('from (select 1 from');
     expect(sim.queryLog[1]?.toLowerCase()).toMatch(/^insert into/);
   });
 
@@ -1402,13 +1506,25 @@ describe('postgres login transaction store optimizations', () => {
       maxOutstandingTransactions: 1_000,
     });
 
-    await store.create(makeTxRecord('f1', 1, 'b-1'));
+    // Create #1 establishes exact baseline (budget = floor(1000/8) = 125, catalog probe after 64 creates)
+    await store.create(makeTxRecord('f0', 0, 'b-1'));
+    expect(sim.queryLog.some((q) => q.includes('from (select 1 from'))).toBe(true);
+
+    // Creates #2..#64 stay in headroom; create #65 attempts pg_class probe, hits SQLSTATE 42883,
+    // disables catalog probing permanently, and re-anchors via exact countUpTo.
+    for (let i = 1; i < 64; i++) {
+      await store.create(makeTxRecord(`f-${i}`, i, 'b-1'));
+    }
+    sim.clearLog();
+    await store.create(makeTxRecord('f-probe', 64, 'b-1'));
     expect(sim.queryLog.some((q) => q.includes('pg_catalog.pg_class'))).toBe(true);
     expect(sim.queryLog.some((q) => q.includes('from (select 1 from'))).toBe(true);
 
-    // Next create uses headroom budget without retrying failed catalog function
+    // Subsequent creates (even across another 64+ creates) NEVER retry the unsupported catalog function
     sim.clearLog();
-    await store.create(makeTxRecord('f2', 2, 'b-1'));
+    for (let i = 65; i < 140; i++) {
+      await store.create(makeTxRecord(`f-${i}`, i, 'b-1'));
+    }
     expect(sim.queryLog.some((q) => q.includes('pg_catalog.pg_class'))).toBe(false);
   });
 
@@ -1693,6 +1809,222 @@ describe('postgres login transaction store optimizations', () => {
       expect(simLegacy.transactions.length).toBeLessThanOrEqual(301);
       expect(simLegacy.queryLog.filter((q) => q.includes('client_bucket'))).toEqual([]);
       expect(simLegacy.stats().activeLocks).toBe(0);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('stale-low frozen stats (100) NEVER bypass cap=300 on initial, multi-store, or fresh-store creates', async () => {
+    const base = Date.parse('2026-01-01T00:00:00.000Z');
+    const cap = 300;
+    const makeSeed300 = (): SimTxRow[] =>
+      Array.from({ length: 300 }, (_, i) => ({
+        id: `seed-${String(i).padStart(4, '0')}`,
+        applicationId: 'app-1',
+        stateHash: `state-seed-${i}`,
+        browserBindingHash: `bind-seed-${i}`,
+        providerId: 'oidc',
+        payloadEnvelope: 'env',
+        clientBucket: 'bucket-heavy',
+        schemaVersion: 1,
+        createdAt: new Date(base + i),
+        expiresAt: new Date(base + 600_000),
+      }));
+
+    // Scenario 1: 1 store, 300 existing rows, frozen stats = 100, 75 creates -> cap enforced immediately (300, NOT 375!)
+    const simSingle = createSimPostgres({
+      catalogStats: { liveTuples: 100, reltuples: 100 },
+    });
+    simSingle.transactions = makeSeed300();
+    const singleStore = createPostgresLoginTransactionStore(simSingle.db, {
+      maxOutstandingTransactions: cap,
+    });
+    for (let i = 0; i < 75; i++) {
+      await singleStore.create(makeTxRecord(`s1-${i}`, 10_000 + i, 'bucket-flood'));
+    }
+    expect(simSingle.transactions).toHaveLength(cap);
+    expect(simSingle.queryLog.some((q) => q.includes('from (select 1 from'))).toBe(true);
+
+    // Scenario 2: 8 stores, 300 existing rows, frozen stats = 100, 50 creates each across TTL windows -> 300 (NOT 700!)
+    let fakeNow = base;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => fakeNow);
+    try {
+      const simMulti = createSimPostgres({
+        catalogStats: { liveTuples: 100, reltuples: 100 },
+      });
+      simMulti.transactions = makeSeed300();
+      const stores8 = Array.from({ length: 8 }, () =>
+        createPostgresLoginTransactionStore(simMulti.db, { maxOutstandingTransactions: cap }),
+      );
+      for (let round = 0; round < 50; round++) {
+        if (round > 0 && round % 10 === 0) fakeNow += 2_500;
+        for (let s = 0; s < stores8.length; s++) {
+          const store = stores8[s];
+          if (store) {
+            await store.create(
+              makeTxRecord(`m-${s}-${round}`, 20_000 + round * 10 + s, 'bucket-m'),
+            );
+          }
+        }
+      }
+      expect(simMulti.transactions).toHaveLength(cap);
+    } finally {
+      nowSpy.mockRestore();
+    }
+
+    // Scenario 3: 400 fresh stores, 300 existing rows, frozen stats = 100, 1 create each -> 300 (NOT 700!)
+    const simFresh = createSimPostgres({
+      catalogStats: { liveTuples: 100, reltuples: 100 },
+    });
+    simFresh.transactions = makeSeed300();
+    for (let i = 0; i < 400; i++) {
+      const freshStore = createPostgresLoginTransactionStore(simFresh.db, {
+        maxOutstandingTransactions: cap,
+      });
+      await freshStore.create(makeTxRecord(`fresh-${i}`, 30_000 + i, 'bucket-fresh'));
+    }
+    expect(simFresh.transactions).toHaveLength(cap);
+  });
+
+  it('concurrent creates at the cap do NOT queue/block behind an in-flight eviction and still converge to cap', async () => {
+    const base = Date.parse('2026-01-01T00:00:00.000Z');
+    const cap = 300;
+    const sim = createSimPostgres();
+    sim.transactions = Array.from({ length: 300 }, (_, i) => ({
+      id: `row-${String(i).padStart(4, '0')}`,
+      applicationId: 'app-1',
+      stateHash: `state-row-${i}`,
+      browserBindingHash: `bind-row-${i}`,
+      providerId: 'oidc',
+      payloadEnvelope: 'env',
+      clientBucket: 'bucket-heavy',
+      schemaVersion: 1,
+      createdAt: new Date(base + i),
+      expiresAt: new Date(base + 600_000),
+    }));
+
+    const store1 = createPostgresLoginTransactionStore(sim.db, { maxOutstandingTransactions: cap });
+    const otherStores = Array.from({ length: 5 }, () =>
+      createPostgresLoginTransactionStore(sim.db, { maxOutstandingTransactions: cap }),
+    );
+
+    // Pause store1 mid-eviction AFTER it acquires pg_try_advisory_xact_lock
+    const pause = sim.pauseNext(/with overflow_budget as/i);
+    let store1Finished = false;
+    const store1Promise = store1
+      .create(makeTxRecord('holder', 10_000, 'bucket-holder'))
+      .then(() => {
+        store1Finished = true;
+      });
+
+    await pause.entered;
+    expect(sim.stats().activeLocks).toBe(1);
+    expect(store1Finished).toBe(false);
+
+    // While store1 is STILL paused holding the eviction lock, 5 concurrent creates MUST complete
+    // immediately without queueing or running heavy GROUP BY evictions!
+    sim.clearLog();
+    await Promise.all(
+      otherStores.map((s, idx) =>
+        s.create(makeTxRecord(`concurrent-${idx}`, 10_001 + idx, `bucket-c-${idx}`)),
+      ),
+    );
+    // store1 is STILL paused holding the lock — proving the 5 concurrent creates did NOT block!
+    expect(store1Finished).toBe(false);
+    expect(sim.stats().activeLocks).toBe(1);
+    expect(sim.queryLog.filter((q) => q.includes('pg_try_advisory_xact_lock'))).toHaveLength(5);
+    expect(sim.queryLog.filter((q) => q.includes('top_buckets as'))).toHaveLength(0);
+
+    // Now release store1's eviction and verify no over-eviction occurred
+    pause.release();
+    await store1Promise;
+    expect(store1Finished).toBe(true);
+    expect(sim.stats().activeLocks).toBe(0);
+    expect(sim.transactions.length).toBeGreaterThanOrEqual(cap);
+
+    // Next uncontested create evicts the brief concurrent overshoot in one batch and converges to cap!
+    await store1.create(makeTxRecord('converge', 20_000, 'bucket-legit'));
+    expect(sim.transactions).toHaveLength(cap);
+  });
+
+  it('batch eviction NEVER evicts live rows while expired rows remain (1,064 expired unbucketed + 299 live)', async () => {
+    const base = Date.parse('2026-01-01T00:00:00.000Z');
+    const cap = 300;
+    const seedExpiredAndLive = (expiredCount: number, liveCount: number): SimTxRow[] => {
+      const rows: SimTxRow[] = [];
+      for (let i = 0; i < expiredCount; i++) {
+        rows.push({
+          id: `exp-${String(i).padStart(5, '0')}`,
+          applicationId: 'app-1',
+          stateHash: `state-exp-${i}`,
+          browserBindingHash: `bind-exp-${i}`,
+          providerId: 'oidc',
+          payloadEnvelope: 'env',
+          clientBucket: null, // unbucketed expired rows
+          schemaVersion: 1,
+          createdAt: new Date(base + i),
+          expiresAt: new Date(base + 5_000), // expired before create's createdAt=100_000
+        });
+      }
+      for (let i = 0; i < liveCount; i++) {
+        rows.push({
+          id: `live-${String(i).padStart(5, '0')}`,
+          applicationId: 'app-1',
+          stateHash: `state-live-${i}`,
+          browserBindingHash: `bind-live-${i}`,
+          providerId: 'oidc',
+          payloadEnvelope: 'env',
+          clientBucket: 'bucket-live-single', // all 299 live rows in one bucket
+          schemaVersion: 1,
+          createdAt: new Date(base + 50_000 + i),
+          expiresAt: new Date(base + 600_000), // live!
+        });
+      }
+      return rows;
+    };
+
+    // Case 1 (exact Astra R3 scenario): cap 300, 1,064 expired unbucketed rows + 299 live rows in one bucket
+    const sim = createSimPostgres();
+    sim.transactions = seedExpiredAndLive(1_064, 299);
+    const store = createPostgresLoginTransactionStore(sim.db, { maxOutstandingTransactions: cap });
+    await store.create(makeTxRecord('new-live', 100_000, 'bucket-new'));
+
+    const remainingExpired = sim.transactions.filter((r) => r.stateHash.startsWith('state-exp-'));
+    const remainingLive = sim.transactions.filter((r) => r.stateHash.startsWith('state-live-'));
+    expect(remainingExpired).toHaveLength(0);
+    expect(remainingLive).toHaveLength(299); // ALL 299 live rows preserved (0 live rows evicted!)
+    expect(sim.transactions).toHaveLength(cap);
+
+    // Case 2 (extreme backlog beyond 10x1000 pre-sweep passes): 12,000 expired + 299 live
+    // Even when evictFair runs, expired_victims consumes the full budget -> STILL 0 live rows evicted!
+    const simHuge = createSimPostgres();
+    simHuge.transactions = seedExpiredAndLive(12_000, 299);
+    const storeHuge = createPostgresLoginTransactionStore(simHuge.db, {
+      maxOutstandingTransactions: cap,
+    });
+    await storeHuge.create(makeTxRecord('new-live-huge', 100_000, 'bucket-new'));
+
+    const remainingLiveHuge = simHuge.transactions.filter((r) =>
+      r.stateHash.startsWith('state-live-'),
+    );
+    expect(remainingLiveHuge).toHaveLength(299); // ALL 299 live rows preserved!
+    expect(simHuge.transactions.filter((r) => r.stateHash.startsWith('state-exp-')).length).toBe(
+      12_000 - 10_000 - 64,
+    );
+
+    // Case 3 (pre-0002 schema without client_bucket): 12,000 expired + 299 live -> evictOldest ALSO preserves all 299 live rows!
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const simLegacyHuge = createSimPostgres({ hasClientBucket: false });
+      simLegacyHuge.transactions = seedExpiredAndLive(12_000, 299);
+      const storeLegacyHuge = createPostgresLoginTransactionStore(simLegacyHuge.db, {
+        maxOutstandingTransactions: cap,
+      });
+      await storeLegacyHuge.create(makeTxRecord('new-live-legacy', 100_000, 'bucket-new'));
+      const remainingLiveLegacy = simLegacyHuge.transactions.filter((r) =>
+        r.stateHash.startsWith('state-live-'),
+      );
+      expect(remainingLiveLegacy).toHaveLength(299);
     } finally {
       warn.mockRestore();
     }
