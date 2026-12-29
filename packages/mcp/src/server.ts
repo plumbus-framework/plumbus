@@ -15,7 +15,6 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import {
   type AuthContext,
-  assertTransactionalIdempotency,
   type CapabilityContract,
   createExecutionContext,
   createInMemoryIdempotencyStore,
@@ -25,7 +24,6 @@ import {
   executeCapability,
   executeIdempotent,
   getCanonicalCapabilityName,
-  IdempotencyConfigError,
   type IdempotencyStore,
   isInMemoryIdempotencyStore,
   JobExecutionSource,
@@ -33,16 +31,18 @@ import {
 } from '@plumbus/core';
 import { errorToHttpResponse } from '@plumbus/core/errors';
 import {
-  assertUniqueMcpToolNames,
-  declaresMcpIdempotencyKeyField,
-  hasMcpIdempotencyArgument,
-  isMcpEligible,
   MCP_IDEMPOTENCY_KEY_ARGUMENT,
   MCP_IDEMPOTENCY_META_KEY,
   type McpValidationIssue,
-  resolveMcpToolCapability,
   toMcpValidationIssues,
 } from '@plumbus/core/mcp';
+import {
+  ensureIdempotentToolsValid,
+  ensureUniqueMcpToolNames,
+  getMcpRegistrySnapshot,
+  type McpRegistrySnapshot,
+  resolveMcpToolCapabilityCached,
+} from './registry-cache.js';
 import {
   buildServerInfo,
   resolveMcpServerInstructions,
@@ -276,30 +276,20 @@ function isProductionEnvironment(): boolean {
  * whose input already has an `idempotencyKey` field (it would collide with the injected
  * argument), refuse a store that cannot commit with a capability that demands it
  * (`idempotency.commit: 'transactional'`), and warn once in production when their store is in
- * memory.
+ * memory. Static per-capability and per-store checks are cached on the registry snapshot so
+ * stateless HTTP requests do not recompile every tool's Zod schema on each call.
  */
-function checkIdempotentTools(config: McpServerConfig): void {
-  const idempotentTools = config.registry
-    .getAll()
-    .filter((cap) => isMcpEligible(cap) && hasMcpIdempotencyArgument(cap));
-  for (const cap of idempotentTools) {
-    if (declaresMcpIdempotencyKeyField(cap)) {
-      throw new IdempotencyConfigError(
-        `MCP tool "${getCanonicalCapabilityName(cap)}" declares an input field "${MCP_IDEMPOTENCY_KEY_ARGUMENT}", which is reserved for the idempotency key argument injected into tools with an idempotency policy. Rename the field.`,
-        { capability: getCanonicalCapabilityName(cap), field: MCP_IDEMPOTENCY_KEY_ARGUMENT },
-      );
-    }
-  }
-  assertTransactionalIdempotency(idempotentTools, config.idempotencyStore);
+function checkIdempotentTools(config: McpServerConfig, snapshot: McpRegistrySnapshot): void {
+  ensureIdempotentToolsValid(snapshot, config.idempotencyStore);
   if (
-    idempotentTools.length > 0 &&
+    snapshot.idempotentTools.length > 0 &&
     !inMemoryIdempotencyProductionWarned &&
     isProductionEnvironment() &&
     (config.idempotencyStore === undefined || isInMemoryIdempotencyStore(config.idempotencyStore))
   ) {
     inMemoryIdempotencyProductionWarned = true;
     console.warn(
-      `[plumbus:mcp] Idempotent tools (${idempotentTools
+      `[plumbus:mcp] Idempotent tools (${snapshot.idempotentTools
         .map((cap) => getCanonicalCapabilityName(cap))
         .join(
           ', ',
@@ -558,8 +548,9 @@ export function createMcpServer(
   const maxToolInputElements = resolveMaxToolInputElements(config.maxToolInputElements);
   const maxLiveTasksPerSession = resolveMaxLiveTasksPerSession(config.maxLiveTasksPerSession);
   const identity = validateMcpServerIdentity(config.server);
-  assertUniqueMcpToolNames(config.registry.getAll());
-  checkIdempotentTools(config);
+  const registrySnapshot = getMcpRegistrySnapshot(config.registry);
+  ensureUniqueMcpToolNames(registrySnapshot);
+  checkIdempotentTools(config, registrySnapshot);
   const idempotencyStore = resolveIdempotencyStore(config);
   const instructions = options.instructions ?? staticInstructions(identity);
   const server = new Server(
@@ -600,7 +591,7 @@ export function createMcpServer(
     const toolName = request.params.name;
     // Public `mcp.name` or canonical name; everything below runs under the canonical name.
     // Same eligibility rule as tools/list and the manifest: an unlisted tool is uncallable.
-    const cap = resolveMcpToolCapability(config.registry, toolName);
+    const cap = resolveMcpToolCapabilityCached(config.registry, toolName);
     if (!cap) return toolNotFound();
 
     const bypassTenantScope = cap.access?.tenantScoped === false;

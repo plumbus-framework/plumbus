@@ -1,5 +1,11 @@
-import type { AuthContext, CapabilityContract } from '@plumbus/core';
-import { buildMcpManifest, type McpManifest, type McpToolDefinition } from '@plumbus/core/mcp';
+import {
+  type AuthContext,
+  type CapabilityContract,
+  type CapabilityRegistry,
+  evaluateAccess,
+} from '@plumbus/core';
+import type { McpManifest, McpToolDefinition } from '@plumbus/core/mcp';
+import { getCachedToolDefinitions, getMcpRegistrySnapshot } from './registry-cache.js';
 import type { McpServerConfig } from './types.js';
 
 /** Identity used for callers that sent no valid credentials. */
@@ -23,21 +29,51 @@ export async function isToolAvailableFor(
   }
 }
 
+/** Unfiltered manifest backed by the cached registry snapshot's tool definitions. */
+export function getCachedFullManifest(
+  registry: CapabilityRegistry,
+  outputSchemas: boolean,
+): McpManifest {
+  const snapshot = getMcpRegistrySnapshot(registry);
+  const definitions = getCachedToolDefinitions(snapshot, outputSchemas);
+  return { tools: [...definitions] };
+}
+
 /** The manifest filtered for one caller (access policy, then `isToolAvailable`). */
 export async function buildManifestFor(
   config: Pick<McpServerConfig, 'registry' | 'isToolAvailable' | 'structuredOutput'>,
   auth: AuthContext,
 ): Promise<McpManifest> {
-  const { tools } = buildMcpManifest(config.registry, {
-    auth,
-    outputSchemas: config.structuredOutput === true,
-  });
+  const snapshot = getMcpRegistrySnapshot(config.registry);
+  const definitions = getCachedToolDefinitions(snapshot, config.structuredOutput === true);
+  const eligibleCaps = snapshot.eligibleCaps;
+
+  if (!config.isToolAvailable) {
+    const tools: McpToolDefinition[] = [];
+    for (let i = 0; i < eligibleCaps.length; i++) {
+      const cap = eligibleCaps[i];
+      const def = definitions[i];
+      if (cap && def && evaluateAccess(cap.access, auth).allowed) {
+        tools.push(def);
+      }
+    }
+    return { tools };
+  }
+
+  const allowed: Array<{ cap: CapabilityContract; def: McpToolDefinition }> = [];
+  for (let i = 0; i < eligibleCaps.length; i++) {
+    const cap = eligibleCaps[i];
+    const def = definitions[i];
+    if (cap && def && evaluateAccess(cap.access, auth).allowed) {
+      allowed.push({ cap, def });
+    }
+  }
+
   const kept = await Promise.all(
-    tools.map(async (tool): Promise<McpToolDefinition | undefined> => {
-      const cap = config.registry.get(tool.canonicalName ?? tool.name);
-      if (!cap) return undefined;
-      return (await isToolAvailableFor(config, cap, auth)) ? tool : undefined;
-    }),
+    allowed.map(
+      async ({ cap, def }): Promise<McpToolDefinition | undefined> =>
+        (await isToolAvailableFor(config, cap, auth)) ? def : undefined,
+    ),
   );
   return { tools: kept.filter((tool): tool is McpToolDefinition => tool !== undefined) };
 }
