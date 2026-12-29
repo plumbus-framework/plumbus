@@ -246,7 +246,8 @@ export function validateMcpRegistryForServer(
 }
 
 const MAX_FAST_CLONE_DEPTH = 32;
-const MAX_NESTED_TO_JSON_EXPANSIONS = 1024;
+const MAX_CLONE_DEPTH = 512;
+const MAX_NESTED_TO_JSON_EXPANSIONS = 4096;
 const NO_TO_JSON_RESULT = Symbol('noToJsonResult');
 const RESTART_WITH_STATE = Symbol('restartWithState');
 const TO_JSON_LIMIT_EXCEEDED = Symbol('toJsonLimitExceeded');
@@ -294,6 +295,7 @@ type FastPassToJsonOutcome =
 interface ToJsonContext {
   readonly resolving: Map<object, Set<string>>;
   readonly fastPassResults: Map<object, Map<string, FastPassToJsonOutcome[]>>;
+  readonly fastPassLog: FastPassToJsonOutcome[][];
   replaying: boolean;
   nestedDepth: number;
   nestedExpansions: number;
@@ -303,6 +305,7 @@ function createToJsonContext(): ToJsonContext {
   return {
     resolving: new Map(),
     fastPassResults: new Map(),
+    fastPassLog: [],
     replaying: false,
     nestedDepth: 0,
     nestedExpansions: 0,
@@ -396,7 +399,12 @@ function tryInvokeToJson(
   }
   if (cachedOutcome !== undefined) {
     if (cachedOutcome.kind === 'none') return NO_TO_JSON_RESULT;
-    if (cachedOutcome.kind === 'materialized') return cachedOutcome.value;
+    if (cachedOutcome.kind === 'materialized') {
+      if (state?.reuse && cachedOutcome.value !== undefined) {
+        state.clones.set(value, cachedOutcome.value);
+      }
+      return cachedOutcome.value;
+    }
   }
 
   const activeKeys = toJsonCtx.resolving.get(value);
@@ -429,6 +437,14 @@ function tryInvokeToJson(
       byKey.set(key, queue);
     }
     queue.push(outcome);
+    toJsonCtx.fastPassLog.push(queue);
+  };
+
+  const discardNestedFastPassSince = (mark: number): void => {
+    if (toJsonCtx.replaying) return;
+    while (toJsonCtx.fastPassLog.length > mark) {
+      toJsonCtx.fastPassLog.pop()?.pop();
+    }
   };
 
   let keySet = toJsonCtx.resolving.get(value);
@@ -437,6 +453,7 @@ function tryInvokeToJson(
     toJsonCtx.resolving.set(value, keySet);
   }
   keySet.add(key);
+  const logMark = toJsonCtx.fastPassLog.length;
   toJsonCtx.nestedDepth += 1;
   try {
     let resolved: unknown;
@@ -470,6 +487,10 @@ function tryInvokeToJson(
       }
       throw err;
     }
+    // Materializing an outer hook means restart will replay it directly without
+    // descending into its subtree, so discard any nested fast-pass outcomes recorded
+    // inside this subtree to prevent stale entries from mis-replaying on later siblings.
+    discardNestedFastPassSince(logMark);
     recordFastPass({ kind: 'materialized', value: materialized });
     if (state?.reuse && materialized !== undefined) {
       state.clones.set(value, materialized);
@@ -477,12 +498,11 @@ function tryInvokeToJson(
     return materialized;
   } catch (err) {
     if (err === RESTART_WITH_STATE || err === TO_JSON_LIMIT_EXCEEDED) throw err;
+    discardNestedFastPassSince(logMark);
+    recordFastPass({ kind: 'none' });
     return NO_TO_JSON_RESULT;
   } finally {
     toJsonCtx.nestedDepth -= 1;
-    if (toJsonCtx.nestedDepth === 0) {
-      toJsonCtx.nestedExpansions = 0;
-    }
     keySet.delete(key);
     if (keySet.size === 0) toJsonCtx.resolving.delete(value);
   }
@@ -583,11 +603,11 @@ function cloneBufferObject(
 
 function isIntrinsicDataView(value: ArrayBufferView): boolean {
   // Never call Object.prototype.toString (which reads user-controlled Symbol.toStringTag).
-  // Every ArrayBufferView is either a %TypedArray% (intrinsic tag getter returns a string)
-  // or a DataView (intrinsic DataView.prototype.byteLength brand check succeeds).
+  // Use `DataView.prototype.buffer` (not `byteLength`) because `buffer` succeeds even
+  // on detached or out-of-bounds DataViews, while rejecting TypedArrays.
   return (
     readInternal(() => TYPED_ARRAY_TO_STRING_TAG?.call(value)) === undefined &&
-    readInternal(() => Reflect.get(DataView.prototype, 'byteLength', value)) !== undefined
+    readInternal(() => Reflect.get(DataView.prototype, 'buffer', value)) !== undefined
   );
 }
 
@@ -870,6 +890,10 @@ function cloneSchemaValue(
     if (existing !== undefined) return existing;
   }
 
+  if (depth >= MAX_CLONE_DEPTH) {
+    throw TO_JSON_LIMIT_EXCEEDED;
+  }
+
   if (state === undefined && depth >= MAX_FAST_CLONE_DEPTH) {
     // Restart once from the root with a single shared CloneState so cyclic plain
     // objects/arrays never expand exponentially across untracked branches.
@@ -916,7 +940,6 @@ function cloneSchemaRoot(value: unknown): unknown {
       if (err !== RESTART_WITH_STATE) throw err;
       toJsonCtx.resolving.clear();
       toJsonCtx.nestedDepth = 0;
-      toJsonCtx.nestedExpansions = 0;
       toJsonCtx.replaying = true;
       return cloneSchemaValue(value, 0, createCloneState(), toJsonCtx);
     }

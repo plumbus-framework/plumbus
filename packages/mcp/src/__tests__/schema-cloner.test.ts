@@ -591,4 +591,97 @@ describe('schema cloner: Round 6 isolation, cycles, toJSON nesting, and built-in
     });
     expect(cloneDefault(invalidDate)).toBeNull();
   });
+
+  it('clones detached DataView into an empty DataView without throwing TypeError', () => {
+    const ab = new ArrayBuffer(8);
+    const dv = new DataView(ab);
+    structuredClone(ab, { transfer: [ab] });
+    const clonedDetached = fieldDefault(cloneToolDefinition(makeDefinition(dv)));
+    expect(clonedDetached).toBeInstanceOf(DataView);
+    expect((clonedDetached as DataView).byteLength).toBe(0);
+  });
+
+  it('prevents stale nested replay, double-invocation in Map/throwing-result hooks, and stack-overflow raw leaks', () => {
+    let deep40: Record<string, unknown> = { leaf: 1 };
+    for (let i = 0; i < 40; i++) deep40 = { next: deep40 };
+
+    // 1. Materialized outer hook discards nested outcomes so later siblings evaluate fresh
+    let sharedCounter = 0;
+    const shared = {
+      toJSON() {
+        sharedCounter += 1;
+        return { n: sharedCounter };
+      },
+    };
+    const outerWithShared = {
+      toJSON() {
+        return { x: shared };
+      },
+    };
+    const clonedNested = fieldDefault(
+      cloneToolDefinition(makeDefinition({ a: outerWithShared, b: { x: shared }, deep40 })),
+    ) as { a: { x: { n: number } }; b: { x: { n: number } } };
+    expect(clonedNested.a.x).toEqual({ n: 1 });
+    expect(clonedNested.b.x).toEqual({ n: 2 });
+    expect(clonedNested.a.x).not.toBe(clonedNested.b.x);
+
+    // 2. Reused content in Map replays from state.clones without invoking toJSON twice
+    let mapCalls = 0;
+    const mapHook = {
+      toJSON() {
+        mapCalls += 1;
+        return { n: mapCalls };
+      },
+    };
+    const m = new Map<unknown, unknown>([
+      ['a', mapHook],
+      ['b', mapHook],
+    ]);
+    const clonedMap = fieldDefault(cloneToolDefinition(makeDefinition({ m, deep40 }))) as {
+      m: Map<unknown, unknown>;
+    };
+    expect(mapCalls).toBe(1);
+    expect(clonedMap.m.get('a')).toEqual({ n: 1 });
+    expect(clonedMap.m.get('b')).toEqual({ n: 1 });
+
+    // 3. Hook whose result fails to clone records `{ kind: 'none' }` and is not called again on restart
+    let badThenGoodCalls = 0;
+    const badThenGood = {
+      toJSON() {
+        badThenGoodCalls += 1;
+        if (badThenGoodCalls === 1) {
+          return {
+            get boom() {
+              throw new Error('result getter failed');
+            },
+          };
+        }
+        return { ok: badThenGoodCalls };
+      },
+    };
+    const clonedBadGood = fieldDefault(
+      cloneToolDefinition(makeDefinition({ p: { k: badThenGood }, q: { k: badThenGood }, deep40 })),
+    ) as { q: { k: { ok: number } } };
+    expect(badThenGoodCalls).toBe(2);
+    expect(clonedBadGood.q.k).toEqual({ ok: 2 });
+
+    // 4. Deep object or linear fresh-instance toJSON chain fails with RangeError (never leaks raw fields)
+    let deep3000: Record<string, unknown> = { leaf: 1 };
+    for (let i = 0; i < 3000; i++) deep3000 = { next: deep3000 };
+    const deepHook = {
+      secret: 'raw-must-not-leak',
+      toJSON() {
+        return deep3000;
+      },
+    };
+    expect(() => cloneToolDefinition(makeDefinition(deepHook))).toThrow(RangeError);
+
+    class LinearChain {
+      secret = 'raw-linear';
+      toJSON() {
+        return { next: new LinearChain() };
+      }
+    }
+    expect(() => cloneToolDefinition(makeDefinition(new LinearChain()))).toThrow(RangeError);
+  });
 });
