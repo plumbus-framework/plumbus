@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { and, asc, eq, gte, inArray, isNull, lt, lte, min, notInArray, or, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, lt, lte, min, notInArray, or, sql } from 'drizzle-orm';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import { z } from 'zod';
 import { DataValidationError } from '../errors/index.js';
@@ -213,6 +213,16 @@ export interface ScheduleUpdateEntry {
   readonly id: string;
   readonly updateLastRun: boolean;
   readonly nextRunAt: Date | null;
+}
+
+/** @internal Build exact `(schedule_id, scheduled_for)` VALUES join SQL to check existing ticks without range scans. */
+export function buildExistingTicksQuerySql(
+  pairs: readonly { readonly scheduleId: string; readonly scheduledFor: Date }[],
+) {
+  const valueRows = pairs.map(
+    (p) => sql`(${p.scheduleId}::uuid, ${p.scheduledFor.toISOString()}::timestamptz)`,
+  );
+  return sql`SELECT t."schedule_id" AS "scheduleId", t."scheduled_for" AS "scheduledFor" FROM ${flowScheduleTicksTable} AS t JOIN (VALUES ${sql.join(valueRows, sql`, `)}) AS v(schedule_id, scheduled_for) ON t."schedule_id" = v.schedule_id AND t."scheduled_for" = v.scheduled_for`;
 }
 
 /** @internal Build the batched `UPDATE flow_schedules ... FROM (VALUES ...)` SQL statement. */
@@ -563,28 +573,56 @@ export function createFlowScheduler(config: SchedulerConfig) {
     return running.length > 0;
   }
   /**
-   * Load already-recorded `(schedule_id, scheduled_for)` ticks in one query for
-   * multi-slot `overlap: 'skip'` schedules so a pre-existing conflicting tick does
-   * not falsely mark subsequent catch-up slots as `skipped_overlap`.
+   * Load already-recorded `(schedule_id, scheduled_for)` ticks in batched exact-pair
+   * queries for multi-slot `overlap: 'skip'` schedules so a pre-existing conflicting
+   * tick does not falsely mark subsequent catch-up slots as `skipped_overlap` and a
+   * single long-overdue schedule never scans unrelated historical ticks of other schedules.
    */
   async function findExistingTicksBatch(
-    tx: Pick<PostgresJsDatabase, 'select'>,
+    tx: Pick<PostgresJsDatabase, 'select'> & Partial<Pick<PostgresJsDatabase, 'execute'>>,
     slotsBySchedule: ReadonlyMap<string, readonly Date[]>,
   ): Promise<Set<string>> {
     const existing = new Set<string>();
     if (slotsBySchedule.size === 0) return existing;
-    const scheduleIds: string[] = [];
-    let minMs = Number.POSITIVE_INFINITY;
-    let maxMs = Number.NEGATIVE_INFINITY;
+    const pairs: { scheduleId: string; scheduledFor: Date }[] = [];
     for (const [scheduleId, slots] of slotsBySchedule) {
-      scheduleIds.push(scheduleId);
-      for (const slot of slots) {
-        const t = slot.getTime();
-        if (t < minMs) minMs = t;
-        if (t > maxMs) maxMs = t;
+      for (const scheduledFor of slots) {
+        pairs.push({ scheduleId, scheduledFor });
       }
     }
-    if (!Number.isFinite(minMs) || !Number.isFinite(maxMs)) return existing;
+    if (pairs.length === 0) return existing;
+
+    if (typeof tx.execute === 'function') {
+      for (let i = 0; i < pairs.length; i += TICK_INSERT_CHUNK_SIZE) {
+        const chunk = pairs.slice(i, i + TICK_INSERT_CHUNK_SIZE);
+        const rows = (await tx.execute(buildExistingTicksQuerySql(chunk))) as unknown as {
+          scheduleId?: unknown;
+          schedule_id?: unknown;
+          scheduledFor?: Date | string | null;
+          scheduled_for?: Date | string | null;
+        }[];
+        if (!Array.isArray(rows)) continue;
+        for (const r of rows) {
+          const id =
+            typeof r.scheduleId === 'string'
+              ? r.scheduleId
+              : typeof r.schedule_id === 'string'
+                ? r.schedule_id
+                : undefined;
+          const ms = toTimestampMs(r.scheduledFor ?? r.scheduled_for);
+          if (id !== undefined && ms !== undefined) {
+            existing.add(`${id}:${ms}`);
+          }
+        }
+      }
+      return existing;
+    }
+
+    const scheduleIds = Array.from(slotsBySchedule.keys());
+    const distinctSlotsMap = new Map<number, Date>();
+    for (const p of pairs) {
+      distinctSlotsMap.set(p.scheduledFor.getTime(), p.scheduledFor);
+    }
     const query = tx
       .select({
         scheduleId: flowScheduleTicksTable.scheduleId,
@@ -594,8 +632,7 @@ export function createFlowScheduler(config: SchedulerConfig) {
       .where(
         and(
           inArray(flowScheduleTicksTable.scheduleId, scheduleIds),
-          gte(flowScheduleTicksTable.scheduledFor, new Date(minMs)),
-          lte(flowScheduleTicksTable.scheduledFor, new Date(maxMs)),
+          inArray(flowScheduleTicksTable.scheduledFor, Array.from(distinctSlotsMap.values())),
         ),
       );
     if (typeof (query as { then?: unknown }).then !== 'function') {

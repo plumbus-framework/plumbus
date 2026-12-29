@@ -1506,7 +1506,23 @@ describe('scheduler batching and drain behavior', () => {
     const db = {
       transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => {
         const tx = {
-          execute: vi.fn(async () => [{ now: new Date(nowMs) }]),
+          execute: vi.fn(async (query?: SQL) => {
+            if (query) {
+              const compiled = dialect.sqlToQuery(query);
+              if (compiled.sql.startsWith('SELECT t."schedule_id"')) {
+                const pairKeys = new Set<string>();
+                for (let i = 0; i + 1 < compiled.params.length; i += 2) {
+                  pairKeys.add(
+                    `${compiled.params[i] as string}:${Date.parse(compiled.params[i + 1] as string)}`,
+                  );
+                }
+                return existingTicks
+                  .filter((t) => pairKeys.has(`${t.scheduleId}:${t.scheduledFor.getTime()}`))
+                  .map((t) => ({ scheduleId: t.scheduleId, scheduledFor: t.scheduledFor }));
+              }
+            }
+            return [{ now: new Date(nowMs) }];
+          }),
           select: vi.fn(() => ({
             from: vi.fn((table: unknown) => {
               const tableName =
@@ -1626,5 +1642,146 @@ describe('scheduler batching and drain behavior', () => {
       { at: slot1200.toISOString(), outcome: 'skipped_overlap' },
     ]);
     expect((schedRow.nextRunAt as Date).toISOString()).toBe('2026-01-02T12:01:00.000Z');
+  });
+
+  it('pre-checks existing ticks with exact (schedule_id, scheduled_for) VALUES pairs under mixed backlogs (no global range scan)', async () => {
+    const registry = new FlowRegistry();
+    const nowMs = Date.parse('2026-02-01T12:00:00Z');
+    const thirtyDaysAgoMs = nowMs - 30 * 24 * 60 * 60_000;
+    const twoMinAgoMs = nowMs - 2 * 60_000;
+    const rows = new Map<string, Record<string, unknown>>();
+
+    for (let i = 0; i < 50; i++) {
+      const flowName = `mixed-skip-${i}`;
+      registry.register(
+        defineFlow({
+          name: flowName,
+          domain: 'test',
+          input: z.object({}),
+          schedule: {
+            cron: 'every:1m',
+            timezone: 'UTC',
+            overlap: 'skip',
+            catchUpPolicy: ScheduleCatchUpPolicy.CatchUp,
+          },
+          steps: [{ name: 'step_1', type: FlowStepType.Capability }],
+        }),
+      );
+    }
+
+    const existingTickSqlCalls: { sql: string; paramCount: number }[] = [];
+    const db = {
+      transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => {
+        const tx = {
+          execute: vi.fn(async (query?: SQL) => {
+            if (query) {
+              const compiled = dialect.sqlToQuery(query);
+              if (compiled.sql.startsWith('SELECT t."schedule_id"')) {
+                existingTickSqlCalls.push({
+                  sql: compiled.sql,
+                  paramCount: compiled.params.length,
+                });
+                return [];
+              }
+              if (compiled.sql.startsWith('UPDATE ')) {
+                for (let i = 1; i + 2 < compiled.params.length; i += 3) {
+                  const id = compiled.params[i] as string;
+                  const nextIso = compiled.params[i + 2] as string | null;
+                  const row = rows.get(id);
+                  if (row) row.nextRunAt = nextIso ? new Date(nextIso) : null;
+                }
+                return [];
+              }
+            }
+            return [{ now: new Date(nowMs) }];
+          }),
+          select: vi.fn(() => ({
+            from: vi.fn((table: unknown) => {
+              const tableName =
+                (table as { [key: symbol]: unknown } | undefined)?.[Symbol.for('drizzle:Name')] ??
+                '';
+              if (tableName === 'flow_schedules') {
+                const all = () => Promise.resolve(Array.from(rows.values()));
+                return {
+                  then: (res: (v: unknown) => void, rej: (e: unknown) => void) =>
+                    all().then(res, rej),
+                  where: vi.fn(() => ({
+                    orderBy: vi.fn(() => ({
+                      limit: vi.fn(() => ({
+                        for: vi.fn(async () =>
+                          Array.from(rows.values()).filter(
+                            (r) => r.nextRunAt instanceof Date && r.nextRunAt.getTime() <= nowMs,
+                          ),
+                        ),
+                      })),
+                    })),
+                  })),
+                };
+              }
+              return {
+                where: vi.fn(() => ({
+                  limit: vi.fn(async () => []),
+                  groupBy: vi.fn(async () => []),
+                })),
+              };
+            }),
+          })),
+          insert: vi.fn((table: unknown) => ({
+            values: vi.fn((vals: unknown) => {
+              const arr = (Array.isArray(vals) ? vals : [vals]) as Record<string, unknown>[];
+              const tableName =
+                (table as { [key: symbol]: unknown } | undefined)?.[Symbol.for('drizzle:Name')] ??
+                '';
+              const ret: { id: string }[] = [];
+              for (const v of arr) {
+                if (tableName === 'flow_schedules') {
+                  const id = `sched-${rows.size}`;
+                  rows.set(id, {
+                    id,
+                    enabled: true,
+                    removed: false,
+                    revision: 1,
+                    adoptedAt: new Date(thirtyDaysAgoMs),
+                    ...v,
+                  });
+                  ret.push({ id });
+                } else {
+                  ret.push({ id: (v.id as string) ?? 'tick-1' });
+                }
+              }
+              const p = Promise.resolve(ret);
+              const withRet = Object.assign(p, { returning: () => p });
+              return Object.assign(withRet, { onConflictDoNothing: () => withRet });
+            }),
+          })),
+          update: vi.fn(() => ({
+            set: vi.fn(() => ({ where: vi.fn(async () => {}) })),
+          })),
+        };
+        return fn(tx);
+      }),
+    };
+
+    const scheduler = createFlowScheduler({
+      db: db as any,
+      registry,
+      engine: { wake: vi.fn(async () => {}) } as any,
+      maxCatchUp: 3,
+    });
+    await scheduler.syncSchedules();
+    let idx = 0;
+    for (const row of rows.values()) {
+      row.nextRunAt = new Date(idx === 0 ? thirtyDaysAgoMs : twoMinAgoMs);
+      idx += 1;
+    }
+
+    const started = await scheduler.poll();
+    expect(started).toBe(50);
+    expect(existingTickSqlCalls).toHaveLength(1);
+    expect(existingTickSqlCalls[0]?.sql).toContain('JOIN (VALUES');
+    expect(existingTickSqlCalls[0]?.sql).not.toContain('>=');
+    expect(existingTickSqlCalls[0]?.sql).not.toContain('<=');
+    // 50 schedules * 3 planned slots = 150 exact (schedule_id, scheduled_for) pairs = 300 params
+    expect(existingTickSqlCalls[0]?.paramCount).toBe(300);
   });
 });
