@@ -2067,6 +2067,91 @@ describe('FlowEngine — step drain caching, JSONB append, and step indexing', (
     engine.resumeClaims();
     releaseAudit();
     expect(await pendingClaim).toBeUndefined();
+
+    // Multi-row claimNext shutdown-during-audit check
+    let releaseBatchAudit!: () => void;
+    let batchAuditEntered!: () => void;
+    const batchAuditEnteredPromise = new Promise<void>((r) => {
+      batchAuditEntered = r;
+    });
+    audit.record.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseBatchAudit = resolve;
+          batchAuditEntered();
+        }),
+    );
+    db._state.executeResult = [
+      {
+        id: 'row-b1',
+        flowName: 'order-processing',
+        status: FlowStatus.Created,
+        leaseToken: 'tok-b1',
+      },
+      {
+        id: 'row-b2',
+        flowName: 'order-processing',
+        status: FlowStatus.Created,
+        leaseToken: 'tok-b2',
+      },
+    ];
+    const pendingBatch = engine.claimNext(2);
+    await batchAuditEnteredPromise;
+    engine.pauseClaims();
+    const releasedBatch = await engine.releaseUnstartedClaims();
+    expect(releasedBatch.sort()).toEqual(['row-b1', 'row-b2']);
+    engine.abandonActiveSteps();
+    engine.resumeClaims();
+    releaseBatchAudit();
+    expect(await pendingBatch).toEqual([]);
+  });
+
+  it('prevents tokenless runNext() from consuming a lease while its claim audit is pending or after audit rejects', async () => {
+    const registry = new FlowRegistry();
+    registry.register(makeTestFlow());
+    const db = mockDb();
+
+    let rejectAudit!: (err: Error) => void;
+    let auditEntered!: () => void;
+    const auditEnteredPromise = new Promise<void>((r) => {
+      auditEntered = r;
+    });
+    const audit = {
+      record: vi.fn(async () => {}),
+    };
+
+    const executeCapability = vi.fn(async () => ({ success: true, data: {} }));
+    const engine = createFlowEngine({
+      db,
+      registry,
+      audit: audit as never,
+      stepDeps: {
+        executeCapability,
+        evaluateCondition: vi.fn(() => true),
+      },
+    });
+
+    const exec = await engine.start('order-processing', { orderId: 'audit-race' }, makeAuth());
+    audit.record.mockImplementationOnce(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectAudit = reject;
+          auditEntered();
+        }),
+    );
+
+    const claimPromise = engine.claimNext(1);
+    await auditEnteredPromise;
+
+    // While claimNext's audit is still pending, DB row is already running (cannot be claimed again).
+    // A concurrent tokenless runNext() must NOT see the pending lease and must throw LeaseLostError.
+    db._state.executeResult = [];
+    await expect(engine.runNext(exec.id, makeCtx())).rejects.toThrow(/claimed/i);
+    expect(executeCapability).not.toHaveBeenCalled();
+
+    rejectAudit(new Error('audit rejected'));
+    await expect(claimPromise).rejects.toThrow('audit rejected');
+    expect(executeCapability).not.toHaveBeenCalled();
   });
 
   it('restores JSON-normalized pre-step state after parallel steps and preserves retries when a failing sequential or parallel step mutates ctx.state with BigInt', async () => {

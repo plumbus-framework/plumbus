@@ -269,6 +269,8 @@ export function createFlowEngine(config: FlowEngineConfig) {
   /** Lease token of the step running in THIS engine instance, keyed by executionId. */
   const activeStepTokens = new Map<string, string>();
   const claims = new Map<string, string>();
+  /** Leases acquired in DB whose claim audit writes are still in flight (visible to shutdown, invisible to tokenless runNext). */
+  const pendingClaims = new Map<string, string>();
   const claimedRows = new Map<string, CachedClaimedRow>();
   const claimScope = new AsyncLocalStorage<{ id: string; token: string }>();
   /**
@@ -343,9 +345,17 @@ export function createFlowEngine(config: FlowEngineConfig) {
    * {@link releaseUnstartedClaim}). Returns the released execution IDs.
    */
   async function releaseUnstartedClaims(): Promise<string[]> {
-    const pending = [...claims].filter(([id, token]) => activeStepTokens.get(id) !== token);
+    const entries = new Map<string, string>();
+    for (const [id, token] of claims) {
+      if (activeStepTokens.get(id) !== token) entries.set(id, token);
+    }
+    for (const [id, token] of pendingClaims) {
+      if (activeStepTokens.get(id) !== token) entries.set(id, token);
+    }
     const results = await Promise.all(
-      pending.map(async ([id, token]) => ((await releaseUnstartedClaim(id, token)) ? id : null)),
+      [...entries].map(async ([id, token]) =>
+        (await releaseUnstartedClaim(id, token)) ? id : null,
+      ),
     );
     return results.filter((id): id is string => id !== null);
   }
@@ -362,6 +372,9 @@ export function createFlowEngine(config: FlowEngineConfig) {
   function releaseClaim(executionId: string, leaseToken?: string): void {
     if (!leaseToken || claims.get(executionId) === leaseToken) {
       claims.delete(executionId);
+    }
+    if (!leaseToken || pendingClaims.get(executionId) === leaseToken) {
+      pendingClaims.delete(executionId);
     }
     const cached = claimedRows.get(executionId);
     if (cached && (!leaseToken || cached.token === leaseToken)) {
@@ -388,6 +401,11 @@ export function createFlowEngine(config: FlowEngineConfig) {
       abandonedTokens.add(token);
       abandoned.add(executionId);
     }
+    for (const [executionId, token] of pendingClaims) {
+      abandonedTokens.add(token);
+      abandoned.add(executionId);
+    }
+    pendingClaims.clear();
     for (const [executionId, token] of activeStepTokens) {
       abandonedTokens.add(token);
       abandoned.add(executionId);
@@ -484,16 +502,11 @@ export function createFlowEngine(config: FlowEngineConfig) {
       );
       return [];
     }
-    // Register local claims BEFORE awaiting audit so shutdown/releaseUnstartedClaims()
-    // sees acquired leases immediately; roll back local entries if audit rejects, and
-    // re-check the shutdown generation after audit settles.
+    // Track acquired leases in `pendingClaims` while audit writes are in flight:
+    // visible to shutdown/releaseUnstartedClaims(), invisible to tokenless runNext().
     for (const row of rows) {
       if (row.leaseToken) {
-        claims.set(row.id, row.leaseToken);
-        const cacheable = toCacheableFlowExecutionRow(row);
-        if (cacheable) {
-          claimedRows.set(row.id, { token: row.leaseToken, row: cacheable });
-        }
+        pendingClaims.set(row.id, row.leaseToken);
       }
     }
     try {
@@ -519,14 +532,16 @@ export function createFlowEngine(config: FlowEngineConfig) {
       }
     } catch (err) {
       for (const row of rows) {
-        releaseClaim(row.id, row.leaseToken ?? undefined);
+        if (row.leaseToken && pendingClaims.get(row.id) === row.leaseToken) {
+          pendingClaims.delete(row.id);
+        }
       }
       throw err;
     }
     if (claimsSuspended || claimsPaused || gen !== claimGeneration) {
       await Promise.all(
         rows.map((row) =>
-          row.leaseToken && claims.get(row.id) === row.leaseToken
+          row.leaseToken && pendingClaims.get(row.id) === row.leaseToken
             ? releaseUnstartedClaim(row.id, row.leaseToken)
             : Promise.resolve(false),
         ),
@@ -535,6 +550,16 @@ export function createFlowEngine(config: FlowEngineConfig) {
         releaseClaim(row.id, row.leaseToken ?? undefined);
       }
       return [];
+    }
+    for (const row of rows) {
+      if (row.leaseToken && pendingClaims.get(row.id) === row.leaseToken) {
+        pendingClaims.delete(row.id);
+        claims.set(row.id, row.leaseToken);
+        const cacheable = toCacheableFlowExecutionRow(row);
+        if (cacheable) {
+          claimedRows.set(row.id, { token: row.leaseToken, row: cacheable });
+        }
+      }
     }
 
     return rows;
@@ -572,11 +597,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
       return undefined;
     }
     if (row?.leaseToken) {
-      claims.set(row.id, row.leaseToken);
-      const cacheable = toCacheableFlowExecutionRow(row);
-      if (cacheable) {
-        claimedRows.set(row.id, { token: row.leaseToken, row: cacheable });
-      }
+      pendingClaims.set(row.id, row.leaseToken);
     }
     try {
       if (row && audit) {
@@ -589,17 +610,27 @@ export function createFlowEngine(config: FlowEngineConfig) {
         });
       }
     } catch (err) {
-      if (row) releaseClaim(row.id, row.leaseToken ?? undefined);
+      if (row?.leaseToken && pendingClaims.get(row.id) === row.leaseToken) {
+        pendingClaims.delete(row.id);
+      }
       throw err;
     }
     if (claimsSuspended || claimsPaused || gen !== claimGeneration) {
       if (row) {
-        if (row.leaseToken && claims.get(row.id) === row.leaseToken) {
+        if (row.leaseToken && pendingClaims.get(row.id) === row.leaseToken) {
           await releaseUnstartedClaim(row.id, row.leaseToken);
         }
         releaseClaim(row.id, row.leaseToken ?? undefined);
       }
       return undefined;
+    }
+    if (row?.leaseToken && pendingClaims.get(row.id) === row.leaseToken) {
+      pendingClaims.delete(row.id);
+      claims.set(row.id, row.leaseToken);
+      const cacheable = toCacheableFlowExecutionRow(row);
+      if (cacheable) {
+        claimedRows.set(row.id, { token: row.leaseToken, row: cacheable });
+      }
     }
     return row;
   }
