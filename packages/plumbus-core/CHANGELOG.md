@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Added
+
+- **Compiled server-side translation templates.** `TranslationRegistry` and `createTranslationService` lazily compile and cache ICU MessageFormat templates per locale and key, support exact `=N` plural selectors (`=0`, `=1`, `=-1`), invalidate caches automatically on `register()` / `registerAll()`, preserve `TranslationRegistry` subclass `t()` overrides and spies, and use own-property lookups (`Object.hasOwn`) so prototype placeholder names never leak `Object.prototype`.
+- **Lazy CLI command loading.** `createCli()` registers command metadata via `registerLazyCommands()` and dynamically imports heavy command modules only when invoked, preserving full Commander command-tree parity, `--` pass-through arguments, and `plumbus test --all` delegation.
+
+### Changed
+
+- **O(L × K) `defineTranslation()` validation and freezing.** Single-pass key parity and string-value validation with fast freezing for validated locale catalogs while still deeply freezing extra properties and undeclared locale catalogs.
+
 ### Performance
 
 - **Streaming canonical SHA-256 hashing (`hashIdempotencyPayload`).** Streams the type-tagged canonical UTF-8 payload directly into SHA-256 without allocating a full intermediate canonical JSON string, while remaining byte-for-byte identical to hashing `canonicalIdempotencyJson(value)` (including Unicode in `Map`, `Set`, and symbol keys).

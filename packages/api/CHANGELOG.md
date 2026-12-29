@@ -4,6 +4,9 @@
 
 ### Performance
 
+- **Cached `runSafeReply` fixture JSON.** `runSafeReply` now caches parsed raw fixture JSON in a bounded 64-entry LRU cache keyed by resolved fixture path, validated asynchronously with `stat(..., { bigint: true })` (`mtimeNs`, `ctimeNs`, `size`, `ino`, `dev`) and a 10 ms racy-mtime guard (requiring matching pre/post-read `stat` metadata before caching). Cached JSON is deep-cloned and passed through `cap.output.safeParse()` fresh on every request so transforms, class instances with `toJSON()`, `Buffer`, dynamic `.default()` factories, and dynamic `.refine()` checks behave identically across cold and warm calls.
+- **O(E) OpenAPI enum and scope diffs.** `diffOpenApi` indexes enum values and security scopes into `Set`s instead of scanning arrays linearly.
+- **Bounded-concurrency fixture validation.** `validateTestFixtures` indexes manifest exposures in a `Map` and reads/validates fixture files concurrently with a bounded worker pool while preserving deterministic finding order.
 - **Single-pass input validation on live partner API routes.** `registerApiRoutes` now forwards the merged raw route input directly to `executeIdempotent` / `executeCapability` (parsing in the route handler only for test-intent requests), avoiding duplicate `input.safeParse` calls on both idempotent and non-idempotent routes. Transforming schemas (such as `.transform(...)`) now execute once per request, matching MCP and in-process calls.
 - **OpenAPI schema caching and O(1) manifest indexing.** `zodToOpenApiSchema` caches converted JSON Schemas per static Zod schema instance in a `WeakMap` and deep-clones returned documents (preserving `Date` and `toJSON()` values), while bypassing the cache for dynamic schemas (`ZodDefault`, `ZodLazy`, `ZodEffects`, `ZodCatch`, and accessor-backed `ZodObject` shapes). `generateOpenApi` and `generateApiDocs` index `manifest.expose` once in O(1).
 
