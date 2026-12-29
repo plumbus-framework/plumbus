@@ -1,5 +1,4 @@
-import { AuthRole } from '../types/enums.js';
-import type { AccessPolicy, AuthContext } from '../types/security.js';
+import { type AccessPolicy, type AuthContext, AuthRole } from '../types/index.js';
 
 export interface AuthorizationResult {
   allowed: boolean;
@@ -8,30 +7,19 @@ export interface AuthorizationResult {
 
 const SET_THRESHOLD = 8;
 
-interface CachedPolicySets {
-  serviceAccounts: ReadonlySet<string> | undefined;
-  roles: ReadonlySet<string> | undefined;
-}
+const frozenArraySetCache = new WeakMap<readonly string[], ReadonlySet<string>>();
 
-const frozenPolicyCache = new WeakMap<AccessPolicy, CachedPolicySets>();
-
-function getFrozenPolicySets(policy: AccessPolicy): CachedPolicySets | undefined {
-  const cached = frozenPolicyCache.get(policy);
+function getCachedFrozenSet(
+  values: readonly string[],
+  minLength: number,
+): ReadonlySet<string> | undefined {
+  if (values.length <= minLength) return undefined;
+  let cached = frozenArraySetCache.get(values);
   if (cached !== undefined) return cached;
-
-  if (!Object.isFrozen(policy)) return undefined;
-
-  const sa = policy.serviceAccounts;
-  const roles = policy.roles;
-  if (sa !== undefined && !Object.isFrozen(sa)) return undefined;
-  if (roles !== undefined && !Object.isFrozen(roles)) return undefined;
-
-  const entry: CachedPolicySets = {
-    serviceAccounts: sa && sa.length > SET_THRESHOLD ? new Set(sa) : undefined,
-    roles: roles && roles.length > 1 ? new Set(roles) : undefined,
-  };
-  frozenPolicyCache.set(policy, entry);
-  return entry;
+  if (!Array.isArray(values) || !Object.isFrozen(values)) return undefined;
+  cached = new Set(values);
+  frozenArraySetCache.set(values, cached);
+  return cached;
 }
 
 function hasAnyRole(
@@ -54,7 +42,7 @@ function hasAnyRole(
     return false;
   }
 
-  // Unfrozen policy: never cache; use a temporary Set only when both sides are large.
+  // Unfrozen or single-element role array: never cache; use a temporary Set only when both sides are large.
   if (requiredRoles.length > SET_THRESHOLD && authRoles.length > SET_THRESHOLD) {
     if (requiredRoles.length <= authRoles.length) {
       const reqSet = new Set(requiredRoles);
@@ -118,14 +106,11 @@ export function evaluateAccess(
     return { allowed: false, reason: 'Authentication required' };
   }
 
-  const cachedSets = getFrozenPolicySets(policy);
-
   // Service account check — if the caller is a recognized service account, allow
   const serviceAccounts = policy.serviceAccounts;
   if (serviceAccounts && serviceAccounts.length > 0) {
-    const isServiceAccount = cachedSets?.serviceAccounts
-      ? cachedSets.serviceAccounts.has(auth.userId)
-      : serviceAccounts.includes(auth.userId);
+    const saSet = getCachedFrozenSet(serviceAccounts, SET_THRESHOLD);
+    const isServiceAccount = saSet ? saSet.has(auth.userId) : serviceAccounts.includes(auth.userId);
     if (isServiceAccount) {
       return { allowed: true };
     }
@@ -139,7 +124,8 @@ export function evaluateAccess(
   // Role check — caller must have at least one required role
   const requiredRoles = policy.roles;
   if (requiredRoles && requiredRoles.length > 0) {
-    if (!hasAnyRole(requiredRoles, cachedSets?.roles, auth)) {
+    const requiredRoleSet = getCachedFrozenSet(requiredRoles, 1);
+    if (!hasAnyRole(requiredRoles, requiredRoleSet, auth)) {
       return {
         allowed: false,
         reason: `Required roles: ${requiredRoles.join(', ')}`,

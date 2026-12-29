@@ -1,10 +1,13 @@
 import type { PgTableWithColumns } from 'drizzle-orm/pg-core';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
-import { type DecimalSize, exactDecimalFields } from '../fields/exact-decimal.js';
-import type { AuditService } from '../types/audit.js';
-import type { DataService, Repository } from '../types/context.js';
-import type { EntityDefinition } from '../types/entity.js';
-import type { AuthContext } from '../types/security.js';
+import { type DecimalSize, exactDecimalFields } from '../fields/index.js';
+import type {
+  AuditService,
+  AuthContext,
+  DataService,
+  EntityDefinition,
+  Repository,
+} from '../types/index.js';
 import { getEncryptedFields } from './field-encryption.js';
 import { createRepository } from './repository.js';
 import { collectMaskedFieldsFromEntities, getMaskedFields } from './mask-fields.js';
@@ -223,6 +226,13 @@ export class EntityRegistry {
               descToApply = {
                 enumerable: true,
                 configurable: true,
+                ...(!('get' in descriptor)
+                  ? {
+                      get() {
+                        return getOrCreate(prop, entry);
+                      },
+                    }
+                  : {}),
                 ...descriptor,
               };
             } else if (!hasAccessor) {
@@ -305,6 +315,14 @@ export class EntityRegistry {
               configurable: true,
               get() {
                 return getOrCreate(prop, entry);
+              },
+              set(value: Repository) {
+                Object.defineProperty(this, prop, {
+                  value,
+                  writable: true,
+                  enumerable: true,
+                  configurable: true,
+                });
               },
             };
           }

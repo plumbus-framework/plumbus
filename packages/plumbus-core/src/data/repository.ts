@@ -39,7 +39,7 @@ import {
   exactDecimalFields,
   requireDecimal,
   sumDecimals,
-} from '../fields/exact-decimal.js';
+} from '../fields/index.js';
 import { ErrorHints } from '../errors/hints.js';
 import {
   DataForbiddenError,

@@ -1,5 +1,4 @@
-import { AuthRole } from '../types/enums.js';
-import type { AuthContext } from '../types/security.js';
+import { type AuthContext, AuthRole } from '../types/index.js';
 
 /**
  * Check whether an AuthContext holds a specific role without cloning `auth.roles`.

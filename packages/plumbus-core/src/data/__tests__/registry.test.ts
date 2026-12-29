@@ -316,8 +316,9 @@ describe('EntityRegistry', () => {
     const ds = registry.createDataService({ db: {} as any, auth });
     const origAlphaDesc = Object.getOwnPropertyDescriptor(ds, 'Alpha');
     expect(origAlphaDesc?.get).toBeTypeOf('function');
+    expect(origAlphaDesc?.set).toBeTypeOf('function');
     if (!origAlphaDesc) {
-      throw new Error('Expected Alpha descriptor to be defined');
+      expect.unreachable('Expected Alpha descriptor to be defined');
     }
 
     // Replace Alpha with a mock, then restore the original unmaterialized descriptor
@@ -337,6 +338,12 @@ describe('EntityRegistry', () => {
     expect(restoredRepo?.findById).toBeTypeOf('function');
     // Subsequent accesses return the same memoized repository without recursing
     expect(ds.Alpha).toBe(restoredRepo);
+
+    // Assigning to a restored unmaterialized descriptor still works without throwing TypeError
+    const reassignedMock = { reassigned: true } as any;
+    ds.Alpha = reassignedMock;
+    expect(ds.Alpha).toBe(reassignedMock);
+    expect(Object.getOwnPropertyDescriptor(ds, 'Alpha')?.value).toBe(reassignedMock);
 
     // Wrapping an unmaterialized descriptor getter also works without recursing or clobbering
     const origBetaDesc = Object.getOwnPropertyDescriptor(ds, 'Beta');
@@ -396,5 +403,43 @@ describe('EntityRegistry', () => {
     dsSet.alias = mockRepo2;
     expect(dsSet.Alpha).toBe(mockRepo2);
     expect(dsSet.alias).toBe(mockRepo2);
+  });
+
+  it('preserves lazy repository getter on partial setter-only defineProperty and respects explicit get: undefined', () => {
+    const registry = new EntityRegistry();
+    registry.registerAll([makeEntity('Alpha'), makeEntity('Beta')]);
+    const auth = { userId: 'u1', roles: ['user'], scopes: [], provider: 'test', tenantId: 't1' };
+    const ds = registry.createDataService({ db: {} as any, auth });
+
+    // Partial setter-only descriptor preserves the virtual lazy getter
+    const writtenValues: unknown[] = [];
+    Object.defineProperty(ds, 'Alpha', {
+      set(value: unknown) {
+        writtenValues.push(value);
+      },
+    });
+
+    const alphaRepo = ds.Alpha;
+    expect(alphaRepo).toBeDefined();
+    expect(alphaRepo?.findById).toBeTypeOf('function');
+    // Repeat reads return the same memoized repository without clobbering the custom setter
+    expect(ds.Alpha).toBe(alphaRepo);
+
+    const assignedValue = { customWrite: true } as any;
+    ds.Alpha = assignedValue;
+    expect(writtenValues).toEqual([assignedValue]);
+    expect(ds.Alpha).toBe(alphaRepo);
+
+    // Explicit { get: undefined, set } follows standard JS semantics and replaces the getter with undefined
+    const betaWrites: unknown[] = [];
+    Object.defineProperty(ds, 'Beta', {
+      get: undefined,
+      set(value: unknown) {
+        betaWrites.push(value);
+      },
+    });
+    expect(ds.Beta).toBeUndefined();
+    ds.Beta = assignedValue;
+    expect(betaWrites).toEqual([assignedValue]);
   });
 });

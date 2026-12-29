@@ -254,4 +254,48 @@ describe('evaluateAccess', () => {
     };
     expect(evaluateAccess(mixedSet, makeAuth({ scopes: callerScopes })).allowed).toBe(false);
   });
+
+  it('never serves stale cache on a frozen policy with dynamic getters', () => {
+    let currentRoles: readonly string[] = Object.freeze(['admin', 'ops']);
+    let currentServiceAccounts: readonly string[] = Object.freeze(
+      Array.from({ length: 12 }, (_, i) => `svc-${i}`),
+    );
+
+    const dynamicFrozenPolicy: AccessPolicy = Object.freeze({
+      get roles() {
+        return currentRoles as string[];
+      },
+      get serviceAccounts() {
+        return currentServiceAccounts as string[];
+      },
+    });
+
+    const adminAuth = makeAuth({ userId: 'user-admin', roles: ['admin'] });
+    const viewerAuth = makeAuth({ userId: 'user-viewer', roles: ['viewer'] });
+    const svcAuth = makeAuth({ userId: 'svc-0', roles: [] });
+
+    // Initial evaluation caches the initial frozen arrays
+    expect(evaluateAccess(dynamicFrozenPolicy, adminAuth).allowed).toBe(true);
+    expect(evaluateAccess(dynamicFrozenPolicy, viewerAuth).allowed).toBe(false);
+    expect(evaluateAccess(dynamicFrozenPolicy, svcAuth).allowed).toBe(true);
+
+    // Switching roles getter to a single-element frozen array immediately revokes admin access
+    currentRoles = Object.freeze(['viewer']);
+    expect(evaluateAccess(dynamicFrozenPolicy, adminAuth).allowed).toBe(false);
+    expect(evaluateAccess(dynamicFrozenPolicy, viewerAuth).allowed).toBe(true);
+
+    // Switching roles getter to another multi-element frozen array updates immediately
+    currentRoles = Object.freeze(['auditor', 'support']);
+    expect(evaluateAccess(dynamicFrozenPolicy, viewerAuth).allowed).toBe(false);
+    expect(evaluateAccess(dynamicFrozenPolicy, makeAuth({ roles: ['auditor'] })).allowed).toBe(
+      true,
+    );
+
+    // Switching serviceAccounts getter immediately revokes the previous service account
+    currentServiceAccounts = Object.freeze(Array.from({ length: 12 }, (_, i) => `other-svc-${i}`));
+    expect(evaluateAccess(dynamicFrozenPolicy, svcAuth).allowed).toBe(false);
+    expect(
+      evaluateAccess(dynamicFrozenPolicy, makeAuth({ userId: 'other-svc-0', roles: [] })).allowed,
+    ).toBe(true);
+  });
 });
