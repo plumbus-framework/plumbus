@@ -6,12 +6,16 @@ import {
   CAPABILITY_REGISTRY_VALUES,
   CapabilityRegistry,
 } from '../execution/capability-registry.js';
-import { zodToMcpInputSchema, zodToMcpOutputSchema } from '../schema/mcp-json-schema.js';
+import {
+  convertMcpInputSchemaUncached,
+  convertMcpOutputSchemaUncached,
+} from '../schema/mcp-json-schema.js';
 import {
   areStaticZodSchemaGuardsValid,
   canCacheZodSchemas,
   cloneJsonValue,
   isFrozenDataObject,
+  runWithStaticSchemaCapture,
   type StaticZodSchemaGuards,
 } from '../schema/static-schema-cache.js';
 import type { CapabilityContract } from '../types/capability.js';
@@ -170,10 +174,10 @@ function buildMcpToolDefinitionUncached(
   const canonicalName = getCanonicalCapabilityName(cap);
   const name = getMcpToolName(cap);
   const title = cap.mcp?.title;
-  const inputSchema = zodToMcpInputSchema(cap.input);
+  const inputSchema = convertMcpInputSchemaUncached(cap.input);
   // A job can answer with its task instead of its output, which a published schema would refuse.
   const outputSchema =
-    withOutputSchema && cap.kind !== 'job' ? zodToMcpOutputSchema(cap.output) : undefined;
+    withOutputSchema && cap.kind !== 'job' ? convertMcpOutputSchemaUncached(cap.output) : undefined;
   const tool: McpToolDefinition = {
     name,
     ...(name !== canonicalName && { canonicalName }),
@@ -209,9 +213,14 @@ export function buildMcpToolDefinition(
     const schemas = withOutputSchema && cap.kind !== 'job' ? [cap.input, cap.output] : [cap.input];
     const guards = canCacheZodSchemas(schemas);
     if (guards !== null) {
-      const tool = buildMcpToolDefinitionUncached(cap, withOutputSchema);
-      cache.set(cap, { tool, guards });
-      return cloneMcpToolDefinition(tool);
+      const { result: tool, cacheable } = runWithStaticSchemaCapture(guards, () =>
+        buildMcpToolDefinitionUncached(cap, withOutputSchema),
+      );
+      if (cacheable) {
+        cache.set(cap, { tool, guards });
+        return cloneMcpToolDefinition(tool);
+      }
+      return tool;
     }
   }
   return buildMcpToolDefinitionUncached(cap, withOutputSchema);

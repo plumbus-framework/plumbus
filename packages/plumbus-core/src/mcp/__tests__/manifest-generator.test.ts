@@ -694,5 +694,105 @@ describe('buildMcpManifest — caching, invalidation, and mutation safety', () =
     expect(
       (sd2?.inputSchema.properties as Record<string, Record<string, unknown>>)?.tenant?.default,
     ).toBe('tenant-2');
+
+    // 7. Refinement wrapping an optional schema bypasses cache so dynamic requiredness updates live
+    let required = false;
+    const optRefineCap = defineCapability({
+      ...base,
+      name: 'optionalRefine',
+      description: 'Optional refine',
+      exposeAs: ['mcp'],
+      input: z.object({
+        note: z
+          .string()
+          .optional()
+          .refine((v) => v !== undefined || !required),
+        extra: z
+          .string()
+          .optional()
+          .superRefine((v, ctx) => {
+            if (v === undefined && required) {
+              ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'required' });
+            }
+          }),
+      }),
+      output: z.object({
+        note: z
+          .string()
+          .optional()
+          .refine((v) => v !== undefined || !required),
+      }),
+    }) as unknown as CapabilityContract;
+    const optReg = new CapabilityRegistry();
+    optReg.register(optRefineCap);
+    const opt1 = buildMcpManifest(optReg, { outputSchemas: true }).tools[0];
+    expect(opt1?.inputSchema.required).toBeUndefined();
+    expect(opt1?.outputSchema?.required).toBeUndefined();
+    required = true;
+    const opt2 = buildMcpManifest(optReg, { outputSchemas: true }).tools[0];
+    expect(opt2?.inputSchema.required).toEqual(['note', 'extra']);
+    expect(opt2?.outputSchema).toBeDefined();
+
+    // 8. Dynamic default callback with toString: null does not crash, and matching `() => def`
+    //    adds zero extra invocations compared to direct uncached conversion
+    const nullToStringFn = Object.assign(() => 'safe-val', { toString: null });
+    const nullToStringCap = defineCapability({
+      ...base,
+      name: 'nullToStringDefault',
+      description: 'Null toString default',
+      exposeAs: ['mcp'],
+      input: z.object({ x: z.string().default(nullToStringFn as () => string) }),
+    }) as unknown as CapabilityContract;
+    const ntsReg = new CapabilityRegistry();
+    ntsReg.register(nullToStringCap);
+    expect(
+      (
+        buildMcpManifest(ntsReg).tools[0]?.inputSchema.properties as Record<
+          string,
+          Record<string, unknown>
+        >
+      )?.x?.default,
+    ).toBe('safe-val');
+
+    let readCount = 0;
+    Object.defineProperty(globalThis, 'def', {
+      configurable: true,
+      get() {
+        readCount += 1;
+        return `v-${readCount}`;
+      },
+    });
+    try {
+      const dynamicDefCap = defineCapability({
+        ...base,
+        name: 'dynamicDefReads',
+        description: 'Dynamic def reads',
+        exposeAs: ['mcp'],
+        input: z.object({
+          v: z.string().default(() => (globalThis as Record<string, unknown>).def as string),
+        }),
+      }) as unknown as CapabilityContract;
+      // Direct `() => def` source string probe via Function constructor
+      const exactDefFn = new Function('return () => def')() as () => string;
+      const exactDefCap = defineCapability({
+        ...base,
+        name: 'exactDefReads',
+        description: 'Exact def reads',
+        exposeAs: ['mcp'],
+        input: z.object({ v: z.string().default(exactDefFn) }),
+      }) as unknown as CapabilityContract;
+      const exactReg = new CapabilityRegistry();
+      exactReg.register(exactDefCap);
+      const baselineReg = new CapabilityRegistry();
+      baselineReg.register(dynamicDefCap);
+      readCount = 0;
+      buildMcpManifest(baselineReg);
+      const baselineReads = readCount;
+      readCount = 0;
+      buildMcpManifest(exactReg);
+      expect(readCount).toBe(baselineReads);
+    } finally {
+      delete (globalThis as Record<string, unknown>).def;
+    }
   });
 });

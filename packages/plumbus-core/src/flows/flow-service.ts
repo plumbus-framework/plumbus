@@ -7,6 +7,7 @@ import {
   canCacheZodSchemas,
   cloneJsonValue,
   isFrozenDataObject,
+  runWithStaticSchemaCapture,
   type StaticZodSchemaGuards,
 } from '../schema/static-schema-cache.js';
 import type { FlowDescription, FlowExecution, FlowService } from '../types/context.js';
@@ -25,11 +26,13 @@ interface CachedFlowDescriptionEntry {
 
 /**
  * Per-definition cache for `ctx.flows.describe()` results.
- * Populated only for frozen `FlowDefinition` objects whose input Zod schema is
- * provably static (no `.default()`, `.catch()`, `.lazy()`, `.effects()`, or
- * accessor-backed shapes). Returns a fresh JSON clone on every call so callers
- * can mutate the returned object without poisoning the cache and application-owned
- * defaults are never frozen.
+ * Populated only for frozen plain data-only `FlowDefinition` objects whose input Zod
+ * schema is provably static (caching static primitive `.default(val)` and non-optional
+ * `.refine()`/`.superRefine()` with live guards while bypassing dynamic defaults,
+ * optional refinements, `.catch()`, `.lazy()`, `.transform()`/`.preprocess()`, and
+ * accessor-backed shapes). Returns a fresh JSON clone on every call so callers can
+ * mutate the returned object without poisoning the cache and application-owned defaults
+ * are never frozen.
  */
 const flowDescriptionCache = new WeakMap<FlowDefinition, CachedFlowDescriptionEntry>();
 
@@ -183,9 +186,14 @@ export function createFlowService(
         }
         const guards = canCacheZodSchemas([flow.input]);
         if (guards !== null) {
-          const description = buildFlowDescription(flow);
-          flowDescriptionCache.set(flow, { description, guards });
-          return cloneFlowDescription(description);
+          const { result: description, cacheable } = runWithStaticSchemaCapture(guards, () =>
+            buildFlowDescription(flow),
+          );
+          if (cacheable) {
+            flowDescriptionCache.set(flow, { description, guards });
+            return cloneFlowDescription(description);
+          }
+          return description;
         }
       }
 

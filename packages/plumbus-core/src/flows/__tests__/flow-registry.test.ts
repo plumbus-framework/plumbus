@@ -184,5 +184,32 @@ describe('FlowRegistry', () => {
     expect(protoReg.getByTriggerEvent('billing.v2').map((f) => f.name)).toEqual([
       'proto-trigger-flow',
     ]);
+
+    // Callable object (function) with throwing/dynamic `event` getter must
+    // never be treated as a frozen plain data object during register() or trigger lookup.
+    let callableReady = false;
+    let callableEvent = 'fn.v1';
+    function callableTrigger(): void {}
+    Object.defineProperty(callableTrigger, 'event', {
+      enumerable: true,
+      get(): string {
+        if (!callableReady) throw new Error('static trigger not ready');
+        return callableEvent;
+      },
+    });
+    const fnReg = new FlowRegistry();
+    const fnFlow = Object.freeze({
+      name: 'callable-trigger-flow',
+      domain: 'billing',
+      input: z.object({ id: z.string() }),
+      steps: Object.freeze([{ name: 'step1', type: FlowStepType.Capability }]),
+      trigger: callableTrigger,
+    });
+    expect(() => fnReg.register(fnFlow as any)).not.toThrow();
+    callableReady = true;
+    expect(fnReg.getByTriggerEvent('fn.v1').map((f) => f.name)).toEqual(['callable-trigger-flow']);
+    callableEvent = 'fn.v2';
+    expect(fnReg.getByTriggerEvent('fn.v1')).toEqual([]);
+    expect(fnReg.getByTriggerEvent('fn.v2').map((f) => f.name)).toEqual(['callable-trigger-flow']);
   });
 });
