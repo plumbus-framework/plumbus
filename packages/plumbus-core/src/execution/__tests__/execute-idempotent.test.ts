@@ -11,6 +11,7 @@ import {
 import {
   buildIdempotencyStoreKey,
   createInMemoryIdempotencyStore,
+  hashIdempotencyPayload,
   type IdempotencyStore,
   legacyIdempotencyPayloadHash,
 } from '../../idempotency/index.js';
@@ -2101,6 +2102,271 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     expect(customJsonRes.success === false && customJsonRes.error.code).toBe(
       'idempotency_conflict',
     );
+
+    // 11. R10 regressions:
+    //   a) >16 KiB mutation-during-claim probes (tagged Uint8Array, custom Buffer.toJSON in v2
+    //      and v1 modes, custom Map.entries alongside 16,385-byte view) all conflict.
+    //   b) Mixed graph { meta, bytes, byBytes: Map([[bytes, 'ok']]) } preserves BOTH reference
+    //      integrity AND mutation isolation during async handler execution.
+    //   c) Cumulative >16 KiB views (16 × 16 KiB), 1 MiB TypedArray subclass, and 1 MiB Buffer
+    //      with own `parent` property skip eager v1 enumeration on fresh v2 calls.
+    //   d) Throwing `get entries()` on Map and throwing `get toJSON()` on Buffer succeed on fresh v2 calls.
+    const r10Store = createInMemoryIdempotencyStore();
+    const principalKey = (k: string) =>
+      buildIdempotencyStoreKey(
+        'billing.getterLegacy',
+        { tenantId: ctx.auth.tenantId ?? null, userId: ctx.auth.userId ?? null },
+        k,
+      );
+    const seedRecord = async (k: string, payloadHash: string, data: unknown) => {
+      const sk = principalKey(k);
+      const cl = await r10Store.claim(
+        sk,
+        payloadHash,
+        { tenantId: ctx.auth.tenantId ?? null, userId: ctx.auth.userId ?? null },
+        { leaseMs: 30_000 },
+      );
+      if (cl.status === 'new') {
+        await r10Store.complete(
+          sk,
+          { success: true, data },
+          { leaseToken: cl.leaseToken, ttlMs: 60_000 },
+        );
+      }
+    };
+
+    // 11a-1: Tagged 16,385-byte Uint8Array mutated from tag 'a' to 'b' during claim (v2 primary)
+    const taggedB = Object.assign(new Uint8Array(16_385), { tag: 'b' });
+    await seedRecord('r10-tagged-16k', legacyIdempotencyPayloadHash(taggedB), { tag: 'wrong-b' });
+    const taggedA = Object.assign(new Uint8Array(16_385), { tag: 'a' });
+    const taggedRace = executeIdempotent(getterLegacyCap, ctx, taggedA, {
+      key: 'r10-tagged-16k',
+      store: r10Store,
+    });
+    taggedA.tag = 'b';
+    const taggedRaceRes = await taggedRace;
+    expect(taggedRaceRes.success === false && taggedRaceRes.error.code).toBe(
+      'idempotency_conflict',
+    );
+
+    // 11a-2: Custom Buffer.toJSON (16,385 bytes) mutated during claim (v2 primary)
+    let largeBufMeta = 'meta-a';
+    const largeCustomBuf = Object.assign(Buffer.alloc(16_385, 5), {
+      toJSON() {
+        return { meta: largeBufMeta };
+      },
+    });
+    await seedRecord('r10-buf-tojson-v2', legacyIdempotencyPayloadHash({ meta: 'meta-b' }), {
+      tag: 'wrong-meta-b',
+    });
+    const largeBufRaceV2 = executeIdempotent(getterLegacyCap, ctx, largeCustomBuf, {
+      key: 'r10-buf-tojson-v2',
+      store: r10Store,
+    });
+    largeBufMeta = 'meta-b';
+    const largeBufRaceV2Res = await largeBufRaceV2;
+    expect(largeBufRaceV2Res.success === false && largeBufRaceV2Res.error.code).toBe(
+      'idempotency_conflict',
+    );
+
+    // 11a-3: Custom Buffer.toJSON (16,385 bytes) raw bytes mutated during claim (v1 primary)
+    const prevHashVer = process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION;
+    process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION = 'v1';
+    try {
+      const seedBytesB = Buffer.alloc(16_385, 2);
+      await seedRecord('r10-buf-tojson-v1', hashIdempotencyPayload(seedBytesB), {
+        tag: 'wrong-v2-bytes',
+      });
+      const racingBufV1 = Object.assign(Buffer.alloc(16_385, 1), {
+        toJSON() {
+          return { meta: 'constant' };
+        },
+      });
+      const largeBufRaceV1 = executeIdempotent(getterLegacyCap, ctx, racingBufV1, {
+        key: 'r10-buf-tojson-v1',
+        store: r10Store,
+      });
+      racingBufV1.fill(2);
+      const largeBufRaceV1Res = await largeBufRaceV1;
+      expect(largeBufRaceV1Res.success === false && largeBufRaceV1Res.error.code).toBe(
+        'idempotency_conflict',
+      );
+    } finally {
+      if (prevHashVer === undefined) {
+        delete process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION;
+      } else {
+        process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION = prevHashVer;
+      }
+    }
+
+    // 11a-4: Custom Map.entries() alongside 16,385-byte Uint8Array mutated during claim (v2 primary)
+    let mapEntryVal = 'a';
+    class MutatingEntriesMap extends Map<string, string> {
+      override *entries(): MapIterator<[string, string]> {
+        yield ['k', mapEntryVal];
+      }
+    }
+    const largeSibling = new Uint8Array(16_385);
+    await seedRecord(
+      'r10-map-entries-16k',
+      legacyIdempotencyPayloadHash({ m: new Map([['k', 'b']]), bytes: largeSibling }),
+      { tag: 'wrong-map-b' },
+    );
+    const mapRaceInput = { m: new MutatingEntriesMap([['k', 'iter']]), bytes: largeSibling };
+    const mapRacePromise = executeIdempotent(getterLegacyCap, ctx, mapRaceInput, {
+      key: 'r10-map-entries-16k',
+      store: r10Store,
+    });
+    mapEntryVal = 'b';
+    const mapRaceRes = await mapRacePromise;
+    expect(mapRaceRes.success === false && mapRaceRes.error.code).toBe('idempotency_conflict');
+
+    // 11b: Mixed graph keeps BOTH Map reference integrity AND isolation from mid-handler mutation
+    let mixedGateResolve!: () => void;
+    let mixedEnteredResolve!: () => void;
+    const mixedGate = new Promise<void>((r) => {
+      mixedGateResolve = r;
+    });
+    const mixedEntered = new Promise<void>((r) => {
+      mixedEnteredResolve = r;
+    });
+    const mixedPauseCap = defineCapability({
+      name: 'mixedPauseCap',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'required', ttl: '1h' },
+      input: z.object({
+        meta: z.instanceof(TagMeta),
+        bytes: z.instanceof(Uint8Array),
+        byBytes: z.instanceof(Map),
+      }),
+      output: z.object({ byte: z.number(), mapped: z.string().optional() }),
+      effects,
+      handler: async (_ctx, input) => {
+        mixedEnteredResolve();
+        await mixedGate;
+        return {
+          byte: input.bytes[0] ?? -1,
+          mapped: input.byBytes.get(input.bytes) as string | undefined,
+        };
+      },
+    });
+    const mixedBytes = new Uint8Array([7]);
+    const mixedPromise = executeIdempotent(
+      mixedPauseCap,
+      ctx,
+      { meta: new TagMeta('m'), bytes: mixedBytes, byBytes: new Map([[mixedBytes, 'ok']]) },
+      { key: 'r10-mixed-pause', store: r10Store },
+    );
+    await mixedEntered;
+    mixedBytes[0] = 9;
+    mixedGateResolve();
+    const mixedFirst = await mixedPromise;
+    expect(mixedFirst).toMatchObject({
+      success: true,
+      replayed: false,
+      data: { byte: 7, mapped: 'ok' },
+    });
+    const retryBytes = new Uint8Array([7]);
+    const mixedRetry = await executeIdempotent(
+      mixedPauseCap,
+      ctx,
+      { meta: new TagMeta('m'), bytes: retryBytes, byBytes: new Map([[retryBytes, 'ok']]) },
+      { key: 'r10-mixed-pause', store: r10Store },
+    );
+    expect(mixedRetry).toMatchObject({
+      success: true,
+      replayed: true,
+      data: { byte: 7, mapped: 'ok' },
+    });
+
+    // 11c: Cumulative >16 KiB views, TypedArray subclass, and Buffer with own `parent` skip
+    //      eager v1 enumeration on fresh v2 calls (verified by spying on a sibling v1-only probe).
+    class CustomUint8 extends Uint8Array {}
+    let v1EnumProbeCount = 0;
+    const makeV1Probe = () => ({
+      meta: new TagMeta('probe'),
+      // Plain Date is only read by v1 via toISOString; v2 reads getTime().
+      sentinel: Object.assign(new Date(1000), {
+        toISOString() {
+          v1EnumProbeCount += 1;
+          return '1970-01-01T00:00:01.000Z';
+        },
+      }),
+    });
+    const probe16Chunks = Array.from({ length: 16 }, () => new Uint8Array(16_384));
+    v1EnumProbeCount = 0;
+    const chunksRes = await executeIdempotent(
+      getterLegacyCap,
+      ctx,
+      { ...makeV1Probe(), chunks: probe16Chunks },
+      { key: 'r10-cumulative-chunks', store: r10Store },
+    );
+    expect(chunksRes.success).toBe(true);
+    // preClaimCaptures captures Date subclass toISOString once, NOT eager v1 enumeration of chunks.
+    expect(v1EnumProbeCount).toBeLessThanOrEqual(1);
+
+    const subBytes = new CustomUint8(64 * 1024);
+    const keysSpy = vi.spyOn(Object, 'keys');
+    try {
+      const subRes = await executeIdempotent(
+        getterLegacyCap,
+        ctx,
+        { meta: new TagMeta('sub'), bytes: subBytes },
+        { key: 'r10-typed-subclass', store: r10Store },
+      );
+      expect(subRes.success).toBe(true);
+      expect(keysSpy).not.toHaveBeenCalledWith(subBytes);
+
+      const parentBuf = Buffer.alloc(64 * 1024, 1);
+      Object.defineProperty(parentBuf, 'parent', {
+        value: 'custom',
+        enumerable: true,
+        configurable: true,
+      });
+      const parentBufRes = await executeIdempotent(
+        getterLegacyCap,
+        ctx,
+        { meta: new TagMeta('pbuf'), buf: parentBuf },
+        { key: 'r10-parent-buf', store: r10Store },
+      );
+      expect(parentBufRes.success).toBe(true);
+      expect(keysSpy).not.toHaveBeenCalledWith(parentBuf);
+    } finally {
+      keysSpy.mockRestore();
+    }
+
+    // 11d: Throwing `get entries()` on Map and throwing `get toJSON()` on Buffer succeed on fresh v2
+    const throwEntriesGetterMap = new Map([['k', 1]]);
+    Object.defineProperty(throwEntriesGetterMap, 'entries', {
+      configurable: true,
+      get() {
+        throw new Error('entries getter boom');
+      },
+    });
+    const throwEntriesGetterRes = await executeIdempotent(
+      getterLegacyCap,
+      ctx,
+      throwEntriesGetterMap,
+      { key: 'r10-throw-entries-getter', store: r10Store },
+    );
+    expect(throwEntriesGetterRes.success).toBe(true);
+
+    const throwToJsonGetterBuf = Buffer.alloc(32, 4);
+    Object.defineProperty(throwToJsonGetterBuf, 'toJSON', {
+      configurable: true,
+      get() {
+        throw new Error('toJSON getter boom');
+      },
+    });
+    const throwToJsonGetterRes = await executeIdempotent(
+      getterLegacyCap,
+      ctx,
+      throwToJsonGetterBuf,
+      { key: 'r10-throw-tojson-getter', store: r10Store },
+    );
+    expect(throwToJsonGetterRes.success).toBe(true);
 
     // 9. R8 regressions: post-claim mutation of Date/tagged Buffer/custom-entries Map
     //    cannot replay a different v1 payload; shared custom Map iterator runs once;
