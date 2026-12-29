@@ -57,17 +57,27 @@ export class QueueBatchPublishError extends DataInternalError {
   }
 }
 
+function safeErrorMessage(cause: unknown): string {
+  if (cause instanceof Error) {
+    try {
+      return typeof cause.message === 'string' ? cause.message : 'Batch publish failed';
+    } catch {
+      return 'Batch publish failed';
+    }
+  }
+  try {
+    return String(cause);
+  } catch {
+    return 'Batch publish failed';
+  }
+}
+
 function batchPublishFailure(
   cause: unknown,
   publishedCount: number,
   attemptedCount: number,
 ): QueueBatchPublishError {
-  return new QueueBatchPublishError(
-    cause instanceof Error ? cause.message : String(cause),
-    publishedCount,
-    cause,
-    attemptedCount,
-  );
+  return new QueueBatchPublishError(safeErrorMessage(cause), publishedCount, cause, attemptedCount);
 }
 
 /** Stop a batch between chunks: everything sent is confirmed, nothing else was attempted. */

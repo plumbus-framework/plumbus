@@ -1522,6 +1522,36 @@ describe('OutboxDispatcher', () => {
     expect(releaseValues).toEqual([{ status: 'pending' }]);
   });
 
+  it('preserves confirmed and attempted counts when a synchronous subscriber throws a null-prototype object', async () => {
+    const rows = ['nullp-1', 'nullp-2', 'nullp-3'].map((id) => ({
+      ...makeRow(id),
+      retryCount: '4',
+    }));
+    const { db, byStatus, releaseValues, deadLetterInserts } = trackingDb(rows);
+    const queue = createInMemoryQueue();
+    const attempted: string[] = [];
+    queue.subscribe((envelope) => {
+      attempted.push(envelope.id);
+      if (envelope.id === 'nullp-2') {
+        throw Object.assign(Object.create(null), { code: 'ETIMEDOUT' });
+      }
+      return Promise.resolve();
+    });
+
+    const dispatcher = createOutboxDispatcher({ db, queue, maxRetries: 5, logger: silentLogger() });
+    const count = await dispatcher.poll();
+
+    expect(count).toBe(1);
+    expect(attempted).toEqual(['nullp-1', 'nullp-2']);
+    expect(byStatus).toEqual({
+      dispatched: ['nullp-1'],
+      dead_lettered: ['nullp-2'],
+      pending: ['nullp-3'],
+    });
+    expect(deadLetterInserts).toEqual([expect.objectContaining({ eventId: 'nullp-2' })]);
+    expect(releaseValues).toEqual([{ status: 'pending' }]);
+  });
+
   it('does not deliver earlier events twice when an in-memory subscriber throws an ordinary error synchronously', async () => {
     const rows = ['ord-1', 'ord-2', 'ord-3'].map((id) => ({ ...makeRow(id), retryCount: '4' }));
     const { db, byStatus } = trackingDb(rows);
