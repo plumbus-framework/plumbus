@@ -16,29 +16,29 @@ export interface EnvelopeAad {
 }
 
 function canonicalAad(aad: EnvelopeAad): Buffer {
-  const sorted = Object.keys(aad)
-    .sort()
-    .reduce<Record<string, unknown>>((acc, key) => {
-      acc[key] = aad[key as keyof EnvelopeAad];
-      return acc;
-    }, {});
-  return Buffer.from(JSON.stringify(sorted), 'utf8');
+  // Keys are emitted directly in sorted lexicographical order
+  // (`applicationId`, `recordRef`, `recordType`, `schemaVersion`), matching
+  // `Object.keys(aad).sort()` byte-for-byte without intermediate array/object allocations.
+  return Buffer.from(
+    JSON.stringify({
+      applicationId: aad.applicationId,
+      recordRef: aad.recordRef,
+      recordType: aad.recordType,
+      schemaVersion: aad.schemaVersion,
+    }),
+    'utf8',
+  );
 }
 
 export function seal(subkey: Buffer, plaintext: string, aad: EnvelopeAad, keyId: string): string {
   const nonce = randomBytes(12);
   const cipher = createCipheriv('aes-256-gcm', subkey, nonce);
   cipher.setAAD(canonicalAad(aad));
-  const ciphertext = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+  const first = cipher.update(plaintext, 'utf8');
+  const rest = cipher.final();
+  const ciphertext = rest.length === 0 ? first : Buffer.concat([first, rest]);
   const tag = cipher.getAuthTag();
-  return [
-    'v1',
-    'gcm',
-    keyId,
-    nonce.toString('base64url'),
-    ciphertext.toString('base64url'),
-    tag.toString('base64url'),
-  ].join('.');
+  return `v1.gcm.${keyId}.${nonce.toString('base64url')}.${ciphertext.toString('base64url')}.${tag.toString('base64url')}`;
 }
 
 export function open(keyring: Keyring, envelope: string, aad: EnvelopeAad): string {
@@ -87,7 +87,9 @@ export function open(keyring: Keyring, envelope: string, aad: EnvelopeAad): stri
   decipher.setAuthTag(tag);
 
   try {
-    return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+    const first = decipher.update(ciphertext);
+    const rest = decipher.final();
+    return (rest.length === 0 ? first : Buffer.concat([first, rest])).toString('utf8');
   } catch {
     throw new EnvelopeError('Envelope authentication failed');
   }

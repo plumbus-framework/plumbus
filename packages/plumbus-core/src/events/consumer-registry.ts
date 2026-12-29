@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { resolveRetryPolicy, type RetryPolicy } from '../config/index.js';
+import { type RetryPolicy, resolveRetryPolicy } from '../config/index.js';
 import { DataValidationError } from '../errors/index.js';
 import type { EventEnvelope } from '../types/event.js';
 
@@ -33,6 +33,8 @@ export interface EventConsumer {
   /** Max retry attempts before dead-lettering (default: 3) */
   maxRetries?: number;
   retry?: RetryPolicy;
+  /** Structured capability identity for job consumers (`job:<domain>:<name>`), used to fence dead-letter updates. */
+  jobCapability?: { domain: string; name: string };
 }
 
 const ConstraintOp = {

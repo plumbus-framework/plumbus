@@ -46,7 +46,6 @@ function createFakeOutboxDb(rowsToSelect: unknown[][]) {
           arrayMode = true;
           return getPromise();
         },
-        // biome-ignore lint/suspicious/noThenProperty: Drizzle postgres-js driver awaits query objects directly
         then(onFulfilled: (value: unknown[]) => unknown, onRejected?: (err: unknown) => unknown) {
           return getPromise().then(onFulfilled, onRejected);
         },
@@ -58,14 +57,14 @@ function createFakeOutboxDb(rowsToSelect: unknown[][]) {
 }
 
 describe('replayOutboxEvents', () => {
-  it('batches idempotency DELETE and uses publishBatch for bulk --from replay', async () => {
+  it('batches idempotency DELETE and uses publishMany for bulk --from replay', async () => {
     const rows = Array.from({ length: 50 }, (_, i) => makeOutboxArrayRow(i));
     const { db, queries } = createFakeOutboxDb(rows);
     const publishedBatches: EventEnvelope[][] = [];
     const publish = vi.fn(async () => {});
-    const queue: Pick<EventQueue, 'publish' | 'publishBatch'> = {
+    const queue: Pick<EventQueue, 'publish' | 'publishMany'> = {
       publish,
-      async publishBatch(envelopes) {
+      async publishMany(envelopes) {
         publishedBatches.push(envelopes);
       },
     };
@@ -82,7 +81,7 @@ describe('replayOutboxEvents', () => {
     expect(queries[1]?.sql.toLowerCase()).toContain(' in ');
     expect(queries[1]?.params).toContain('consumer-1');
 
-    // 1 publishBatch call containing all 50 envelopes with TrustedReplayActor.OutboxReplay
+    // 1 publishMany call containing all 50 envelopes with TrustedReplayActor.OutboxReplay
     expect(publish).not.toHaveBeenCalled();
     expect(publishedBatches).toHaveLength(1);
     expect(publishedBatches[0]).toHaveLength(50);
@@ -101,9 +100,9 @@ describe('replayOutboxEvents', () => {
     const rows = Array.from({ length: 650 }, (_, i) => makeOutboxArrayRow(i));
     const { db, queries } = createFakeOutboxDb(rows);
     const published: EventEnvelope[] = [];
-    const queue: Pick<EventQueue, 'publish' | 'publishBatch'> = {
+    const queue: Pick<EventQueue, 'publish' | 'publishMany'> = {
       async publish() {},
-      async publishBatch(envelopes) {
+      async publishMany(envelopes) {
         published.push(...envelopes);
       },
     };
@@ -125,11 +124,11 @@ describe('replayOutboxEvents', () => {
   it('is a no-op with zero deletes or publishes when --from matches no rows', async () => {
     const { db, queries } = createFakeOutboxDb([]);
     const publish = vi.fn(async () => {});
-    const publishBatch = vi.fn(async () => {});
+    const publishMany = vi.fn(async () => {});
 
     const count = await replayOutboxEvents(
       db,
-      { publish, publishBatch },
+      { publish, publishMany },
       {
         from: '2026-01-01T00:00:00Z',
         consumer: 'consumer-1',
@@ -139,10 +138,10 @@ describe('replayOutboxEvents', () => {
     expect(count).toBe(0);
     expect(queries).toHaveLength(1);
     expect(publish).not.toHaveBeenCalled();
-    expect(publishBatch).not.toHaveBeenCalled();
+    expect(publishMany).not.toHaveBeenCalled();
   });
 
-  it('falls back to bounded concurrent publish when queue does not implement publishBatch', async () => {
+  it('falls back to bounded concurrent publish when queue does not implement publishMany', async () => {
     const rows = Array.from({ length: 35 }, (_, i) => makeOutboxArrayRow(i));
     const { db } = createFakeOutboxDb(rows);
     const publishedIds: string[] = [];
@@ -215,7 +214,7 @@ describe('replayOutboxEvents', () => {
     );
   });
 
-  it('chunks Redis queue publishBatch calls at 500 items and rejects after close', async () => {
+  it('chunks Redis queue publishMany calls at 500 items and rejects after close', async () => {
     const lpushCalls: string[][] = [];
     const fakeRedis: RedisClient = {
       async lpush(_key, ...values) {
@@ -244,15 +243,15 @@ describe('replayOutboxEvents', () => {
       payload: { i },
     }));
 
-    await queue.publishBatch?.([]);
+    await queue.publishMany?.([]);
     expect(lpushCalls).toHaveLength(0);
 
-    await queue.publishBatch?.(envelopes);
+    await queue.publishMany?.(envelopes);
     expect(lpushCalls).toHaveLength(2);
     expect(lpushCalls[0]).toHaveLength(500);
     expect(lpushCalls[1]).toHaveLength(120);
 
     await queue.close();
-    await expect(queue.publishBatch?.(envelopes.slice(0, 1))).rejects.toThrow('Queue is closed');
+    await expect(queue.publishMany?.(envelopes.slice(0, 1))).rejects.toThrow('Queue is closed');
   });
 });

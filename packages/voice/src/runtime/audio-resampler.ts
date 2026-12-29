@@ -47,6 +47,7 @@ export function normalizeAudioFrame(frame: AudioFrame, target: AudioFormatSpec):
 
 const RATE_SPEC_RE = /rate=(\d+)/;
 const CHANNELS_SPEC_RE = /channels=(\d+)/;
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 
 export function resamplePcm16(
   audio: Uint8Array,
@@ -57,22 +58,31 @@ export function resamplePcm16(
     return audio;
   }
 
-  let samples = bytesToSamples(audio);
+  let samples = readPcm16Int16View(audio);
   let currentChannels = Math.max(1, source.channels);
   const targetChannels = Math.max(1, target.channels);
 
+  // Fast fused path for mono-to-mono sample rate conversion (no intermediate allocations).
+  if (currentChannels === 1 && targetChannels === 1) {
+    const resampled = linearResampleMonoInt16(samples, source.sampleRate, target.sampleRate);
+    return int16ToPcm16Bytes(resampled);
+  }
+
   // Downmix before resampling so linear interpolation runs on fewer channels.
   if (currentChannels > targetChannels) {
-    samples = convertChannels(samples, currentChannels, targetChannels);
+    samples = convertChannelsInt16(samples, currentChannels, targetChannels);
     currentChannels = targetChannels;
   }
   if (source.sampleRate !== target.sampleRate) {
-    samples = linearResample(samples, source.sampleRate, target.sampleRate, currentChannels);
+    samples =
+      currentChannels === 1
+        ? linearResampleMonoInt16(samples, source.sampleRate, target.sampleRate)
+        : linearResampleInt16(samples, source.sampleRate, target.sampleRate, currentChannels);
   }
   if (currentChannels !== targetChannels) {
-    samples = convertChannels(samples, currentChannels, targetChannels);
+    samples = convertChannelsInt16(samples, currentChannels, targetChannels);
   }
-  return samplesToBytes(samples);
+  return int16ToPcm16Bytes(samples);
 }
 
 export function parseAudioFormatSpec(contentType: string | undefined): AudioFormatSpec {
@@ -97,82 +107,130 @@ export function audioFormatToWireValue(format: AudioFormatSpec): string {
   return `${format.format ?? 'pcm16'};rate=${format.sampleRate};channels=${format.channels}`;
 }
 
-function bytesToSamples(audio: Uint8Array): Float32Array {
-  const sampleCount = Math.floor(audio.byteLength / 2);
-  const samples = new Float32Array(sampleCount);
+function readPcm16Int16View(audio: Uint8Array): Int16Array {
+  const sampleCount = audio.byteLength >>> 1;
+  if (IS_LITTLE_ENDIAN && (audio.byteOffset & 1) === 0) {
+    return new Int16Array(audio.buffer, audio.byteOffset, sampleCount);
+  }
+  const samples = new Int16Array(sampleCount);
   const view = new DataView(audio.buffer, audio.byteOffset, audio.byteLength);
   for (let index = 0; index < sampleCount; index += 1) {
-    samples[index] = view.getInt16(index * 2, true) / 32_768;
+    samples[index] = view.getInt16(index * 2, true);
   }
   return samples;
 }
 
-function samplesToBytes(samples: Float32Array): Uint8Array {
+function int16ToPcm16Bytes(samples: Int16Array): Uint8Array {
+  if (IS_LITTLE_ENDIAN) {
+    return new Uint8Array(samples.buffer, samples.byteOffset, samples.byteLength);
+  }
   const output = new Uint8Array(samples.length * 2);
   const view = new DataView(output.buffer);
   for (let index = 0; index < samples.length; index += 1) {
-    const clamped = Math.max(-1, Math.min(1, samples[index] ?? 0));
-    view.setInt16(index * 2, Math.round(clamped * 32_767), true);
+    view.setInt16(index * 2, samples[index] ?? 0, true);
   }
   return output;
 }
 
-function linearResample(
-  samples: Float32Array,
+function clampInt16(value: number): number {
+  const rounded = Math.round(value);
+  if (rounded > 32_767) return 32_767;
+  if (rounded < -32_768) return -32_768;
+  return rounded;
+}
+
+function linearResampleMonoInt16(
+  samples: Int16Array,
+  sourceRate: number,
+  targetRate: number,
+): Int16Array {
+  const frameCount = Math.max(1, samples.length);
+  const outputFrames = Math.max(1, Math.round((frameCount * targetRate) / sourceRate));
+  const output = new Int16Array(outputFrames);
+  if (samples.length === 0) {
+    return output;
+  }
+  const ratio = (frameCount - 1) / Math.max(1, outputFrames - 1);
+  const lastIndex = frameCount - 1;
+
+  for (let outFrame = 0; outFrame < outputFrames; outFrame += 1) {
+    const sourcePosition = outFrame * ratio;
+    const leftIndex = sourcePosition | 0;
+    const rightIndex = leftIndex < lastIndex ? leftIndex + 1 : lastIndex;
+    const weight = sourcePosition - leftIndex;
+    const left = samples[leftIndex] as number;
+    const right = samples[rightIndex] as number;
+    // Both endpoints are Int16 and weight is in [0, 1], so the rounded value stays in Int16 range.
+    output[outFrame] = Math.round(left + (right - left) * weight);
+  }
+
+  return output;
+}
+
+function linearResampleInt16(
+  samples: Int16Array,
   sourceRate: number,
   targetRate: number,
   channels: number,
-): Float32Array {
+): Int16Array {
   if (sourceRate === targetRate) {
     return samples;
   }
 
   const frameCount = Math.max(1, Math.floor(samples.length / Math.max(1, channels)));
   const outputFrames = Math.max(1, Math.round((frameCount * targetRate) / sourceRate));
-  const output = new Float32Array(outputFrames * channels);
+  const output = new Int16Array(outputFrames * channels);
   const ratio = (frameCount - 1) / Math.max(1, outputFrames - 1);
+  const lastIndex = frameCount - 1;
 
   for (let outFrame = 0; outFrame < outputFrames; outFrame += 1) {
     const sourcePosition = outFrame * ratio;
-    const leftIndex = Math.floor(sourcePosition);
-    const rightIndex = Math.min(frameCount - 1, leftIndex + 1);
+    const leftIndex = sourcePosition | 0;
+    const rightIndex = leftIndex < lastIndex ? leftIndex + 1 : lastIndex;
     const weight = sourcePosition - leftIndex;
+    const leftBase = leftIndex * channels;
+    const rightBase = rightIndex * channels;
+    const outBase = outFrame * channels;
 
     for (let channel = 0; channel < channels; channel += 1) {
-      const left = samples[leftIndex * channels + channel] ?? 0;
-      const right = samples[rightIndex * channels + channel] ?? 0;
-      output[outFrame * channels + channel] = left + (right - left) * weight;
+      const left = samples[leftBase + channel] ?? 0;
+      const right = samples[rightBase + channel] ?? 0;
+      output[outBase + channel] = clampInt16(left + (right - left) * weight);
     }
   }
 
   return output;
 }
 
-function convertChannels(
-  samples: Float32Array,
+function convertChannelsInt16(
+  samples: Int16Array,
   sourceChannels: number,
   targetChannels: number,
-): Float32Array {
+): Int16Array {
   if (sourceChannels === targetChannels) {
     return samples;
   }
 
   const frameCount = Math.floor(samples.length / Math.max(1, sourceChannels));
-  const output = new Float32Array(frameCount * targetChannels);
+  const output = new Int16Array(frameCount * targetChannels);
+
+  if (targetChannels === 1 && sourceChannels > 1) {
+    for (let frame = 0; frame < frameCount; frame += 1) {
+      let sum = 0;
+      const base = frame * sourceChannels;
+      for (let channel = 0; channel < sourceChannels; channel += 1) {
+        sum += samples[base + channel] ?? 0;
+      }
+      output[frame] = clampInt16(sum / sourceChannels);
+    }
+    return output;
+  }
 
   for (let frame = 0; frame < frameCount; frame += 1) {
-    if (targetChannels === 1 && sourceChannels > 1) {
-      let sum = 0;
-      for (let channel = 0; channel < sourceChannels; channel += 1) {
-        sum += samples[frame * sourceChannels + channel] ?? 0;
-      }
-      output[frame] = sum / sourceChannels;
-      continue;
-    }
-
+    const inBase = frame * sourceChannels;
+    const outBase = frame * targetChannels;
     for (let channel = 0; channel < targetChannels; channel += 1) {
-      output[frame * targetChannels + channel] =
-        samples[frame * sourceChannels + Math.min(channel, sourceChannels - 1)] ?? 0;
+      output[outBase + channel] = samples[inBase + Math.min(channel, sourceChannels - 1)] ?? 0;
     }
   }
 

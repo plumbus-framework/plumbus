@@ -1,4 +1,3 @@
-import { resolveAuthRoles } from '../execution/auth-roles.js';
 import { isAccessAllowedWithRoles } from '../execution/authorization.js';
 import { getCanonicalCapabilityName } from '../execution/canonical-name.js';
 import {
@@ -10,6 +9,7 @@ import {
 import { zodToMcpInputSchema, zodToMcpOutputSchema } from '../schema/mcp-json-schema.js';
 import type { CapabilityContract } from '../types/capability.js';
 import { deepFreeze } from '../types/deep-freeze.js';
+import { AuthRole } from '../types/enums.js';
 import type { AuthContext } from '../types/security.js';
 import { isMcpEligible } from './exposure.js';
 import { injectMcpIdempotencyArgument } from './idempotency-argument.js';
@@ -269,7 +269,11 @@ export function buildMcpManifest(
   }
 
   const resolvedRoles =
-    auth !== undefined ? (auth.internal === true ? resolveAuthRoles(auth) : auth.roles) : undefined;
+    auth !== undefined
+      ? auth.internal === true && !auth.roles.includes(AuthRole.System)
+        ? [...auth.roles, AuthRole.System]
+        : auth.roles
+      : undefined;
   const effectiveAuth = auth ?? ANONYMOUS_AUTH;
   const tools: McpToolDefinition[] = [];
 

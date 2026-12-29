@@ -156,22 +156,33 @@ function emptyDailyAccumulator(): DailyAccumulator {
   return { totalTokens: 0, totalCost: 0, requestCount: 0, missingCostCount: 0 };
 }
 
-function getStartOfLocalDayMs(now = new Date()): number {
-  return new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+function getLocalDayBoundsMs(nowMs: number): { startMs: number; endMs: number } {
+  const now = new Date(nowMs);
+  const year = now.getFullYear();
+  const month = now.getMonth();
+  const day = now.getDate();
+  return {
+    startMs: new Date(year, month, day).getTime(),
+    endMs: new Date(year, month, day + 1).getTime(),
+  };
 }
 
 export function createCostTracker(
   budget?: BudgetConfig,
   usageClients?: UsageAPIClient[],
 ): CostTracker {
-  if (!budgetSchema.safeParse(budget ?? {}).success)
+  const parsedBudget = budgetSchema.safeParse(budget ?? {});
+  if (!parsedBudget.success)
     throw createErrorService().validation('Invalid AI budget configuration');
+  const validatedBudget = parsedBudget.data;
 
-  const maxRecords = budget?.maxRecords ?? DEFAULT_MAX_COST_RECORDS;
+  const maxRecords = validatedBudget.maxRecords ?? DEFAULT_MAX_COST_RECORDS;
   const records: AICostRecord[] = [];
   let head = 0;
 
-  let trackedDayStartMs = getStartOfLocalDayMs();
+  const initialBounds = getLocalDayBoundsMs(Date.now());
+  let trackedDayStartMs = initialBounds.startMs;
+  let trackedDayEndMs = initialBounds.endMs;
   let globalDaily = emptyDailyAccumulator();
   const tenantDaily = new Map<string, DailyAccumulator>();
 
@@ -203,10 +214,15 @@ export function createCostTracker(
     }
   }
 
-  function syncDay(): void {
-    const todayStartMs = getStartOfLocalDayMs();
-    if (todayStartMs === trackedDayStartMs) return;
-    trackedDayStartMs = todayStartMs;
+  function syncDay(nowMs = Date.now()): void {
+    if (nowMs >= trackedDayStartMs && nowMs < trackedDayEndMs) return;
+    const bounds = getLocalDayBoundsMs(nowMs);
+    if (bounds.startMs === trackedDayStartMs) {
+      trackedDayEndMs = bounds.endMs;
+      return;
+    }
+    trackedDayStartMs = bounds.startMs;
+    trackedDayEndMs = bounds.endMs;
     globalDaily = emptyDailyAccumulator();
     tenantDaily.clear();
     // Re-seed daily budget accumulators for the new day without dropping
@@ -217,19 +233,28 @@ export function createCostTracker(
   }
 
   return {
-    hasTokenLimit: budget?.maxTokensPerRequest != null,
+    hasTokenLimit: validatedBudget.maxTokensPerRequest != null,
     record(entry) {
-      const identity = recordIdentitySchema.safeParse(entry);
-      if (!identity.success)
+      if (entry == null || typeof entry !== 'object' || Array.isArray(entry)) {
         throw createErrorService().validation('Invalid AI cost record identity');
-      syncDay();
+      }
+      const { id: rawId, timestamp: rawTimestamp, cost: rawCost, usage: rawUsage, ...rest } = entry;
+      const parsedIdentity = recordIdentitySchema.safeParse({
+        id: rawId,
+        timestamp: rawTimestamp,
+      });
+      if (!parsedIdentity.success)
+        throw createErrorService().validation('Invalid AI cost record identity');
+      const nowMs = Date.now();
+      syncDay(nowMs);
+      const { id: validatedId, timestamp: validatedTimestamp } = parsedIdentity.data;
       const rec: AICostRecord = {
-        ...entry,
-        cost: normalizeCost(entry.cost),
-        usage: validateTokenUsage(entry.usage),
-        status: entry.status ?? 'success',
-        id: identity.data.id ?? crypto.randomUUID(),
-        timestamp: identity.data.timestamp ? new Date(identity.data.timestamp) : new Date(),
+        ...rest,
+        cost: normalizeCost(rawCost),
+        usage: validateTokenUsage(rawUsage),
+        status: rest.status ?? 'success',
+        id: validatedId ?? crypto.randomUUID(),
+        timestamp: validatedTimestamp ? new Date(validatedTimestamp.getTime()) : new Date(nowMs),
       };
       if (records.length < maxRecords) {
         records.push(rec);
@@ -241,53 +266,54 @@ export function createCostTracker(
     },
 
     checkBudget(config) {
-      const estimate = budgetEstimateSchema.safeParse(config);
-      if (!estimate.success) return { allowed: false, reason: 'Invalid budget estimate' };
-      if (budget?.maxTokensPerRequest != null && config.estimatedTokens != null) {
-        if (config.estimatedTokens > budget.maxTokensPerRequest) {
+      const parsedEstimate = budgetEstimateSchema.safeParse(config);
+      if (!parsedEstimate.success) return { allowed: false, reason: 'Invalid budget estimate' };
+      const { estimatedTokens, estimatedCostUsd } = parsedEstimate.data;
+      if (validatedBudget.maxTokensPerRequest != null && estimatedTokens != null) {
+        if (estimatedTokens > validatedBudget.maxTokensPerRequest) {
           return {
             allowed: false,
-            reason: `Estimated tokens (${config.estimatedTokens}) exceeds per-request limit (${budget.maxTokensPerRequest})`,
+            reason: `Estimated tokens (${estimatedTokens}) exceeds per-request limit (${validatedBudget.maxTokensPerRequest})`,
           };
         }
       }
 
       if (
-        budget?.dailyCostLimit != null ||
-        (budget?.perTenantDailyLimit != null && config.tenantId)
+        validatedBudget.dailyCostLimit != null ||
+        (validatedBudget.perTenantDailyLimit != null && config.tenantId)
       ) {
         syncDay();
       }
 
-      if (budget?.dailyCostLimit != null) {
-        const projectedTotal = globalDaily.totalCost + (config.estimatedCostUsd ?? 0);
+      if (validatedBudget.dailyCostLimit != null) {
+        const projectedTotal = globalDaily.totalCost + (estimatedCostUsd ?? 0);
         if (globalDaily.missingCostCount > 0) {
           return {
             allowed: false,
             reason: 'Cost data unavailable for prior requests — daily budget cannot be enforced.',
           };
         }
-        if (projectedTotal >= budget.dailyCostLimit) {
+        if (projectedTotal >= validatedBudget.dailyCostLimit) {
           return {
             allowed: false,
-            reason: `Daily cost limit reached ($${projectedTotal.toFixed(4)} / $${budget.dailyCostLimit})`,
+            reason: `Daily cost limit reached ($${projectedTotal.toFixed(4)} / $${validatedBudget.dailyCostLimit})`,
           };
         }
       }
 
-      if (budget?.perTenantDailyLimit != null && config.tenantId) {
+      if (validatedBudget.perTenantDailyLimit != null && config.tenantId) {
         const tenantAcc = tenantDaily.get(config.tenantId);
-        const projectedTotal = (tenantAcc?.totalCost ?? 0) + (config.estimatedCostUsd ?? 0);
+        const projectedTotal = (tenantAcc?.totalCost ?? 0) + (estimatedCostUsd ?? 0);
         if ((tenantAcc?.missingCostCount ?? 0) > 0) {
           return {
             allowed: false,
             reason: 'Cost data unavailable for prior requests — tenant budget cannot be enforced.',
           };
         }
-        if (projectedTotal >= budget.perTenantDailyLimit) {
+        if (projectedTotal >= validatedBudget.perTenantDailyLimit) {
           return {
             allowed: false,
-            reason: `Tenant daily cost limit reached ($${projectedTotal.toFixed(4)} / $${budget.perTenantDailyLimit})`,
+            reason: `Tenant daily cost limit reached ($${projectedTotal.toFixed(4)} / $${validatedBudget.perTenantDailyLimit})`,
           };
         }
       }

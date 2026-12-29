@@ -8,21 +8,21 @@ import { loadAppConfig } from '../../config/index.js';
 import { closeDatabaseConnection, resolveDatabaseConnection } from '../../data/connection.js';
 import { deadLetterTable, idempotencyTable, outboxTable } from '../../events/outbox.js';
 import type { EventQueue } from '../../events/queue.js';
-import { type EventEnvelope, TrustedReplayActor } from '../../types/event.js';
 import { resolveRuntimeQueues } from '../../runtime/queue-factory.js';
+import { type EventEnvelope, TrustedReplayActor } from '../../types/event.js';
 import { info, error as logError } from '../utils.js';
 
 const IDEMPOTENCY_DELETE_CHUNK_SIZE = 500;
 const FALLBACK_PUBLISH_CONCURRENCY = 10;
 
 async function publishEnvelopesBatched(
-  queue: Pick<EventQueue, 'publish' | 'publishBatch'>,
+  queue: Pick<EventQueue, 'publish' | 'publishMany'>,
   envelopes: EventEnvelope[],
 ): Promise<void> {
   if (envelopes.length === 0) return;
 
-  if (typeof queue.publishBatch === 'function') {
-    await queue.publishBatch(envelopes);
+  if (typeof queue.publishMany === 'function') {
+    await queue.publishMany(envelopes);
     return;
   }
 
@@ -66,7 +66,7 @@ export interface ReplayOutboxOptions {
  */
 export async function replayOutboxEvents(
   db: PostgresJsDatabase,
-  queue: Pick<EventQueue, 'publish' | 'publishBatch'>,
+  queue: Pick<EventQueue, 'publish' | 'publishMany'>,
   opts: ReplayOutboxOptions,
 ): Promise<number> {
   if (opts.from) {

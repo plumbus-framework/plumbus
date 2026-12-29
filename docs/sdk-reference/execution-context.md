@@ -194,6 +194,15 @@ interface EventService {
 
 All events in a single `emitMany` call must share the same event name so TypeScript can enforce the payload shape. Empty arrays short-circuit without touching the database.
 
+At the queue layer, `EventQueue` also exposes an optional `publishMany?(envelopes: EventEnvelope[], options?: { shouldContinue?: () => boolean }): Promise<void>` method used by the outbox dispatcher and pending-job recovery to enqueue batches while preserving FIFO order. `RedisQueue` splits the batch into `LPUSH` chunks of 500 envelopes.
+
+When a batch stops partway, `publishMany` throws `QueueBatchPublishError` with two counts of leading envelopes:
+
+- `publishedCount` — confirmed by the queue. Callers finalize these and do not publish them again in the same pass.
+- `attemptedCount` — confirmed plus those in the chunk that failed. Envelopes after it were never sent, so callers can release them without using up a retry. When a custom queue leaves it out, the whole batch counts as attempted.
+
+`shouldContinue` is checked before each chunk. When it returns `false`, nothing more is sent and the error has `attemptedCount === publishedCount`. The outbox dispatcher and pending-job recovery pass a check for shutdown and claim-lease expiry; custom queues that send in several requests should honor it too.
+
 After running `plumbus generate`, both the event name and payload are strictly typed:
 
 ```typescript
@@ -407,9 +416,27 @@ Record audit trail entries:
 
 ```typescript
 interface AuditService {
-  record(eventType: string, metadata?: Record<string, unknown>): Promise<void>;
+  record(
+    eventType: string,
+    metadata?: Record<string, unknown>,
+    options?: { id?: string },
+  ): Promise<void>;
+  /** Optional batched record for writing multiple audit entries in a single round-trip. */
+  recordMany?(
+    entries: Array<{ id?: string; eventType: string; metadata?: Record<string, unknown> }>,
+  ): Promise<void>;
+}
+
+interface AuditWriter {
+  write(event: AuditEvent): Promise<void>;
+  /** Optional batched write for persisting multiple audit events in one round-trip. */
+  writeMany?(events: AuditEvent[]): Promise<void>;
 }
 ```
+
+`id` becomes `AuditEvent.id` (a random UUID when omitted). Pass the same UUID when you repeat a `record()` or `recordMany()` call for the same fact, so the database writer's `ON CONFLICT DO NOTHING` keeps one row.
+
+Both `createDatabaseAuditWriter(db)` and `createBatchedAuditWriter(db)` implement `writeMany(events)` with `ON CONFLICT DO NOTHING` on `AuditEvent.id`: `createDatabaseAuditWriter(db)` chunks direct multi-row inserts to 500 rows, while `createBatchedAuditWriter(db)` buffers and flushes in configurable `maxBatchSize` batches (default 50). When `createAuditService` calls `recordMany(entries)` against a custom `AuditWriter` that does not implement `writeMany`, it awaits `Promise.allSettled` across per-event `write()` retries so every in-flight write settles before propagating the first failure. The event outbox dispatcher uses `recordMany` to write `event.dispatch.attempt` entries before publishing and terminal outcome entries afterward (falling back to individual `record()` calls with the same entry IDs if a batch write fails, so entries that were already stored are not duplicated).
 
 Audit recording is typically handled automatically by the framework based on capability `audit` configuration. Manual recording:
 
@@ -445,6 +472,8 @@ await auditWriter.close();
 ```
 
 `flush()` forces an immediate multi-row insert of buffered rows, and `close()` stops the background timer and drains all remaining batches (attempting subsequent batches even if an earlier batch fails). Keep the default synchronous `createDatabaseAuditWriter(db)` for endpoints that require strict synchronous audit durability before responding.
+
+When using `createServer(...)` directly, you can wire batching via `createServer({ audit: { batched: true } })` (or pass `BatchedAuditWriterOptions`), or inject a shared writer via `createServer({ auditWriter })`. By default, `createServer()` reuses a single synchronous `createDatabaseAuditWriter(db)` across requests. During `server.stop()`, a server-owned batched writer is closed automatically, while a caller-supplied `auditWriter` exposing `flush()` (or `close()`) is drained before shutdown completes. Note that CLI entrypoints (`plumbus start`, `plumbus dev`) and background workers continue to use the synchronous database audit writer by default.
 
 ---
 

@@ -22,21 +22,24 @@ function baseFields() {
 }
 
 /**
- * Default `McpTask` entity. Its columns are unchanged, so upgrading needs no migration;
- * stateful-HTTP session binding is kept in process memory.
+ * Default `McpTask` entity. Its columns are unchanged, so existing deployments keep working
+ * without migrating; generate and apply a migration to add the `['userId', 'status']`
+ * composite index. Stateful-HTTP session binding is kept in process memory.
  */
 export const mcpTaskEntity = defineEntity({
   name: 'McpTask',
   description: DESCRIPTION,
   tenantScoped: true,
   fields: baseFields(),
+  indexes: [['userId', 'status']],
 });
 
 /**
  * Opt-in variant for `McpServerConfig.durableTaskSessionBinding: true`: adds the nullable
  * `sessionBinding` column (`sha256:<hex>` of the Streamable HTTP `mcp-session-id` that created
- * the task) so session isolation holds across replicas and restarts. Register it **instead
- * of** `mcpTaskEntity` and generate + apply a migration (one added nullable column).
+ * the task) so session isolation holds across replicas and restarts, plus composite indexes
+ * on `['userId', 'status']` and `['userId', 'sessionBinding']`. Register it **instead of**
+ * `mcpTaskEntity` and generate + apply a migration.
  */
 export const mcpTaskEntityWithSessionBinding = defineEntity({
   name: 'McpTask',
@@ -46,4 +49,8 @@ export const mcpTaskEntityWithSessionBinding = defineEntity({
     ...baseFields(),
     sessionBinding: field.string({ optional: true }),
   },
+  indexes: [
+    ['userId', 'status'],
+    ['userId', 'sessionBinding'],
+  ],
 });
