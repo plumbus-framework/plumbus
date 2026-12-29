@@ -75,7 +75,7 @@ export function createAuditService(config: AuditServiceConfig): AuditService {
         }
         return;
       }
-      await Promise.all(
+      const results = await Promise.allSettled(
         events.map(async (event) => {
           for (let attempt = 0; attempt < 3; attempt++) {
             try {
@@ -88,6 +88,12 @@ export function createAuditService(config: AuditServiceConfig): AuditService {
           }
         }),
       );
+      const firstRejected = results.find(
+        (result): result is PromiseRejectedResult => result.status === 'rejected',
+      );
+      if (firstRejected) {
+        throw firstRejected.reason;
+      }
     },
   };
 }

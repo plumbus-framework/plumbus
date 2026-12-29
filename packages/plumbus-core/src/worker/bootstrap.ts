@@ -315,6 +315,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
     logger,
     pollIntervalMs: outboxPollIntervalMs,
     metrics,
+    drainWhileFull: poolConfig.queuesDurable === true,
   };
   const dispatcher = enableDispatcher ? createOutboxDispatcher(dispatcherConfig) : null;
 
@@ -648,6 +649,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
   let jobPublishTimer: ReturnType<typeof setInterval> | undefined;
   let jobDrainImmediate: ReturnType<typeof setImmediate> | undefined;
   let jobDrainTimer: ReturnType<typeof setTimeout> | undefined;
+  let jobRecoveryAbort: AbortController | undefined;
   let publishingJobs: Promise<unknown> | undefined;
   const JOB_RECOVERY_BATCH_LIMIT = 50;
   const MAX_CONSECUTIVE_JOB_DRAINS = 10;
@@ -663,9 +665,20 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
   }
   function recoverJobs(consecutiveDrains = 0) {
     if (publishingJobs || stopping) return;
-    publishingJobs = publishPendingJobs(db, jobsQueue, undefined, JOB_RECOVERY_BATCH_LIMIT, logger)
+    publishingJobs = publishPendingJobs(
+      db,
+      jobsQueue,
+      undefined,
+      JOB_RECOVERY_BATCH_LIMIT,
+      logger,
+      {
+        signal: jobRecoveryAbort?.signal,
+      },
+    )
       .then((published) => {
-        if (published < JOB_RECOVERY_BATCH_LIMIT || stopping) return;
+        if (poolConfig.queuesDurable !== true || published < JOB_RECOVERY_BATCH_LIMIT || stopping) {
+          return;
+        }
         if (jobDrainImmediate !== undefined || jobDrainTimer !== undefined) return;
         if (consecutiveDrains + 1 >= MAX_CONSECUTIVE_JOB_DRAINS) {
           jobDrainTimer = setTimeout(() => {
@@ -738,6 +751,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
 
       running = true;
       stopping = false;
+      jobRecoveryAbort = new AbortController();
       flowEngine.resumeClaims();
       if (poolConfig.capabilities?.getAll().some((capability) => capability.kind === 'job')) {
         jobPublishTimer = setInterval(() => recoverJobs(0), 1000);
@@ -805,9 +819,20 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
       if (!running) return;
       stopping = true;
       logger.info('Shutting down worker pool...');
+      const stopTimeoutMs =
+        poolConfig.flowStopTimeoutMs ?? poolConfig.config.queue?.shutdownTimeoutMs ?? 10_000;
       clearInterval(jobPublishTimer);
       clearJobDrainHandles();
-      await publishingJobs;
+      jobRecoveryAbort?.abort();
+      if (publishingJobs) {
+        const settled = await settlesWithin([publishingJobs], stopTimeoutMs);
+        if (!settled) {
+          logger.warn(
+            'Pending job publication recovery did not finish before the shutdown timeout; leases will expire for other workers',
+            { stopTimeoutMs },
+          );
+        }
+      }
 
       // Stop in reverse order: new work first, then in-flight
       if (scheduler) {
@@ -824,9 +849,6 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
         flowStepConsumer.stop();
         logger.info('Flow step queue consumer stopped');
       }
-
-      const stopTimeoutMs =
-        poolConfig.flowStopTimeoutMs ?? poolConfig.config.queue?.shutdownTimeoutMs ?? 10_000;
 
       // Claim nothing more and start no new flow step. Executions claimed but not started
       // (the rest of a claimed batch, the next step of a drain) are handed back now, so

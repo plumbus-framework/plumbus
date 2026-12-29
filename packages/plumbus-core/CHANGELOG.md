@@ -1,5 +1,16 @@
 # @plumbus/core changelog
 
+## Unreleased
+
+### Added
+
+- **Batched outbox dispatch, queue `publishMany`, batched audit writes, and pending-job recovery batching.**
+  - `createOutboxDispatcher` claims pending and due retry rows in a single `FOR UPDATE SKIP LOCKED` CTE, batches queue publishes via `EventQueue.publishMany`, throttles stale-claim recovery (`max(1000ms, claimTimeoutMs / 4)`), and drains full batches back-to-back only on durable queues (`queuesDurable: true` / `drainWhileFull: true`) while preserving `pollIntervalMs` pacing on non-durable in-memory queues.
+  - Every outbox finalization update (`dispatched`, `retry`, `dead_lettered`, and unattempted release to `pending`) is fenced by `status = 'processing' AND dispatched_at = claimTimestamp`; dead-letter transitions and `event_dead_letter` inserts run atomically in one transaction only for IDs matched by the fenced update; `dispatched`, `retry`, and `dead_lettered` DB updates are isolated; per-row fallback stops before `claimTimeoutMs` expires (75% budget) and releases unattempted rows; `plumbus_outbox_pending` counts actual `pending` + `retry` rows on a throttled interval; attempt audits are written as a batch before publishing and terminal outcome audits in `finally`.
+  - `EventQueue.publishMany` on `createInMemoryQueue` and `createRedisQueue` (FIFO-preserving 500-envelope `LPUSH` chunks; partial chunk failures throw `QueueBatchPublishError` carrying `publishedCount`, and callers avoid replaying confirmed prefixes or blindly replaying on ambiguous timeout/connection errors).
+  - `AuditService.recordMany` and `AuditWriter.writeMany` (with `Promise.allSettled` settlement for custom writers without `writeMany` and per-entry fallback in pipeline audit batching).
+  - `publishPendingJobs` eliminates N+1 `SELECT`s via `UPDATE ... RETURNING`, batches publishes via `publishMany`, finalizes per-job fallback writes incrementally before the 30s dispatch lease expires (counting only token-fenced DB matches), and `createWorkerPool().stop()` aborts and bounds in-flight pending-job recovery waits.
+
 ## 0.8.12 — 2026-12-28
 
 Safer retries, hard AI spending limits, lossless schedules and exact decimals. Every new behaviour is opt-in, no migration is required, and stored schedule fingerprints do not change.

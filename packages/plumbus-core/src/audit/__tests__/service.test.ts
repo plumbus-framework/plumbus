@@ -380,4 +380,52 @@ describe('createBatchedAuditWriter', () => {
     expect(Array.isArray(insertedBatches[0])).toBe(true);
     expect(insertedBatches[0]).toHaveLength(2);
   });
+
+  it('recordMany awaits all custom-writer promises via Promise.allSettled before rethrowing', async () => {
+    let secondSettled = false;
+    let releaseSecond!: () => void;
+    const secondGate = new Promise<void>((resolve) => {
+      releaseSecond = resolve;
+    });
+
+    const write = vi.fn().mockImplementation(async (event: { action: string }) => {
+      if (event.action === 'first.fail') {
+        throw new Error('first failed immediately');
+      }
+      await secondGate;
+      secondSettled = true;
+      throw new Error('second failed later');
+    });
+
+    const audit = createAuditService({
+      db: {} as never,
+      auth: { userId: 'u1', roles: [], scopes: [], provider: 'test' },
+      writer: { write },
+    });
+
+    const recordPromise = audit.recordMany?.([
+      { eventType: 'first.fail' },
+      { eventType: 'second.slow' },
+    ]);
+    expect(recordPromise).toBeDefined();
+
+    let rejected = false;
+    const observed = recordPromise?.catch((err) => {
+      rejected = true;
+      return err;
+    });
+
+    // Give first.fail time to exhaust all 3 retries while second.slow is still pending.
+    await new Promise((r) => setTimeout(r, 20));
+    expect(rejected).toBe(false);
+    expect(secondSettled).toBe(false);
+
+    // Release second.slow; both settle cleanly before recordMany rejects.
+    releaseSecond();
+    const err = await observed;
+    expect(secondSettled).toBe(true);
+    expect(rejected).toBe(true);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toBe('Audit persistence failed');
+  });
 });

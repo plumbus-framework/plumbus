@@ -3,7 +3,10 @@ import type { EventEnvelope } from '../../types/event.js';
 import {
   createInMemoryQueue,
   createRedisQueue,
+  getConfirmedPublishedCount,
+  isAmbiguousPublishError,
   leaseRenewalIntervalMs,
+  QueueBatchPublishError,
   type RedisClient,
   RedisQueueScripts,
 } from '../queue.js';
@@ -366,5 +369,64 @@ describe('RedisQueue lease renewal', () => {
     expect(received[549]).toBe('evt-549');
 
     await queue.close();
+  });
+
+  it('reports durable flag accurately on in-memory vs redis queues', async () => {
+    const mem = createInMemoryQueue();
+    const client = createFakeRedisClient();
+    const redis = createRedisQueue(client, { prefix: 'durable-flag', ownsClient: false });
+    expect(mem.durable).toBe(false);
+    expect(redis.durable).toBe(true);
+    await mem.close();
+    await redis.close();
+  });
+
+  it('publishMany reports confirmed prefix count in QueueBatchPublishError when chunk 2 rejects', async () => {
+    const client = createFakeRedisClient();
+    const baseLpush = client.lpush.bind(client);
+    let call = 0;
+    client.lpush = async (key, ...values) => {
+      call++;
+      if (call === 2) {
+        const err = Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' });
+        throw err;
+      }
+      return baseLpush(key, ...values);
+    };
+    const queue = createRedisQueue(client, {
+      prefix: 'batch-partial-fail',
+      ownsClient: false,
+    });
+
+    const envelopes = Array.from({ length: 620 }, (_, i) => makeEnvelope({ id: `evt-${i}` }));
+    let caught: unknown;
+    try {
+      await queue.publishMany?.(envelopes);
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(QueueBatchPublishError);
+    expect((caught as QueueBatchPublishError).publishedCount).toBe(500);
+    expect(getConfirmedPublishedCount(caught, envelopes.length)).toBe(500);
+    expect(isAmbiguousPublishError(caught)).toBe(true);
+    // Chunk 1 (500 envelopes) is already stored in Redis.
+    expect(await client.lrange('batch-partial-fail:pending', 0, -1)).toHaveLength(500);
+
+    await queue.close();
+  });
+
+  it('classifies ambiguous timeout/connection errors vs definite rejections', () => {
+    expect(isAmbiguousPublishError(Object.assign(new Error('boom'), { code: 'ETIMEDOUT' }))).toBe(
+      true,
+    );
+    expect(isAmbiguousPublishError(new Error('Command timed out after 5000ms'))).toBe(true);
+    expect(isAmbiguousPublishError(new Error('ECONNRESET'))).toBe(true);
+    expect(isAmbiguousPublishError(new Error('Socket closed unexpectedly'))).toBe(true);
+    expect(isAmbiguousPublishError(new Error('poison payload rejected'))).toBe(false);
+    expect(isAmbiguousPublishError(new TypeError('Converting circular structure to JSON'))).toBe(
+      false,
+    );
+    expect(isAmbiguousPublishError(new Error('WRONGTYPE Operation against wrong key'))).toBe(false);
   });
 });

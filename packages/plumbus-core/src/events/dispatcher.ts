@@ -6,7 +6,7 @@ import type { EventEnvelope } from '../types/event.js';
 import { deadLetterTable, outboxTable } from './outbox.js';
 import type { PlumbusMetrics } from '../observability/metrics.js';
 import { type PipelineAuditEntry, recordPipelineAuditBatch } from './pipeline-audit.js';
-import type { EventQueue } from './queue.js';
+import { type EventQueue, getConfirmedPublishedCount, isAmbiguousPublishError } from './queue.js';
 
 export interface DispatcherConfig {
   db: PostgresJsDatabase;
@@ -29,6 +29,18 @@ export interface DispatcherConfig {
    * stopped between claim and publish.
    */
   claimTimeoutMs?: number;
+  /**
+   * Enable immediate back-to-back draining while batches are full. Only safe for
+   * durable queues with consumer backpressure (e.g. Redis); defaults to
+   * `queue.durable === true` so non-durable in-memory queues remain paced by
+   * `pollIntervalMs`.
+   */
+  drainWhileFull?: boolean;
+  /**
+   * Minimum interval in ms between `plumbus_outbox_pending` gauge count queries
+   * (default: min(10_000, max(1_000, floor(claimTimeoutMs / 4)))).
+   */
+  pendingCountIntervalMs?: number;
   /** Receives audit write and poll failures (default: console) */
   logger?: LoggerService;
 }
@@ -92,6 +104,39 @@ function extractExecuteRows(result: unknown): Record<string, unknown>[] | null {
 }
 
 const MAX_CONSECUTIVE_IMMEDIATE_DRAINS = 10;
+const CLAIM_LEASE_DEADLINE_RATIO = 0.75;
+const DISPATCHED_UPDATE_MAX_ATTEMPTS = 3;
+
+function buildClaimFence(ids: string[], claimTimestamp: Date) {
+  const firstId = ids[0];
+  const idCondition =
+    ids.length === 1 && firstId ? eq(outboxTable.id, firstId) : inArray(outboxTable.id, ids);
+  return and(
+    idCondition,
+    eq(outboxTable.status, 'processing'),
+    eq(outboxTable.dispatchedAt, claimTimestamp),
+  );
+}
+
+async function executeFencedUpdate(
+  targetDb: Pick<PostgresJsDatabase, 'update'>,
+  values: Partial<typeof outboxTable.$inferInsert>,
+  ids: string[],
+  claimTimestamp: Date,
+): Promise<string[] | null> {
+  const query = targetDb
+    .update(outboxTable)
+    .set(values)
+    .where(buildClaimFence(ids, claimTimestamp)) as {
+    returning?: (fields: { id: typeof outboxTable.id }) => Promise<Array<{ id: string }>>;
+  } & PromiseLike<unknown>;
+  if (typeof query.returning === 'function') {
+    const returned = await query.returning({ id: outboxTable.id });
+    return Array.isArray(returned) ? returned.map((row) => row.id) : [];
+  }
+  await query;
+  return null;
+}
 
 /**
  * Creates a dispatcher that polls the outbox table for pending events,
@@ -108,17 +153,21 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
     backoffBaseMs = 1000,
     backoffMaxMs = 60_000,
     claimTimeoutMs = 300_000,
+    drainWhileFull = queue.durable === true,
     metrics,
     audit,
     logger,
   } = config;
   const staleReclaimIntervalMs = Math.max(1000, Math.floor(claimTimeoutMs / 4));
+  const pendingCountIntervalMs =
+    config.pendingCountIntervalMs ?? Math.min(10_000, Math.max(1000, staleReclaimIntervalMs));
   let timer: ReturnType<typeof setInterval> | null = null;
   let drainImmediate: ReturnType<typeof setImmediate> | null = null;
   let drainTimer: ReturnType<typeof setTimeout> | null = null;
   let running = false;
   let polling = false;
   let lastStaleReclaimAt = -Infinity;
+  let lastPendingCountAt = -Infinity;
   let lastPollHadMore = false;
 
   /** Compute exponential backoff delay: min(base * 2^attempt, max) */
@@ -139,7 +188,7 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
 
   async function claimBatch(
     now: Date,
-  ): Promise<{ claimedRows: OutboxRow[]; pendingCount: number }> {
+  ): Promise<{ claimedRows: OutboxRow[]; pendingCount: number; usedExecute: boolean }> {
     // Fast path for real Postgres / Drizzle `db.execute`: single atomic CTE with
     // `FOR UPDATE SKIP LOCKED` across both pending and due retry indexes.
     if (typeof db.execute === 'function') {
@@ -186,7 +235,7 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
         const claimedRows = extracted
           .map((raw) => normalizeRawOutboxRow(raw, now))
           .sort((a, b) => a.occurredAt.getTime() - b.occurredAt.getTime());
-        return { claimedRows, pendingCount: claimedRows.length };
+        return { claimedRows, pendingCount: claimedRows.length, usedExecute: true };
       }
     }
 
@@ -229,7 +278,7 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
     }
 
     if (candidates.length === 0) {
-      return { claimedRows: [], pendingCount };
+      return { claimedRows: [], pendingCount, usedExecute: false };
     }
 
     const candidateIds = candidates.map((r) => r.id);
@@ -255,15 +304,44 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
       .returning({ id: outboxTable.id });
 
     if (claimed.length === 0) {
-      return { claimedRows: [], pendingCount };
+      return { claimedRows: [], pendingCount, usedExecute: false };
     }
 
     const claimedIdSet = new Set(claimed.map((c) => c.id));
-    const matched = candidates.filter((r) => claimedIdSet.has(r.id));
-    // Support legacy unit-test mocks whose `.returning()` returns a sentinel row
-    // such as `[{ id: 'row-1' }]` or `[{ id: 'claimed' }]` instead of actual IDs.
-    const claimedRows = matched.length > 0 ? matched : candidates;
-    return { claimedRows, pendingCount };
+    const claimedRows = candidates.filter((r) => claimedIdSet.has(r.id));
+    return { claimedRows, pendingCount, usedExecute: false };
+  }
+
+  async function refreshPendingGauge(nowMs: number): Promise<boolean> {
+    if (!metrics || nowMs - lastPendingCountAt < pendingCountIntervalMs) return false;
+    if (typeof db.execute !== 'function') return false;
+    try {
+      const countResult = await db.execute<Record<string, unknown>>(sql`
+        SELECT COUNT(*)::int AS count
+        FROM event_outbox
+        WHERE status IN ('pending', 'retry')
+      `);
+      const countRows = extractExecuteRows(countResult);
+      const firstRow = countRows?.[0];
+      if (
+        firstRow &&
+        'count' in firstRow &&
+        firstRow.count !== null &&
+        firstRow.count !== undefined
+      ) {
+        const parsed = Number(firstRow.count);
+        if (Number.isFinite(parsed)) {
+          metrics.outboxPending.set(parsed);
+          lastPendingCountAt = nowMs;
+          return true;
+        }
+      }
+    } catch (err) {
+      const details = { error: err instanceof Error ? err.message : String(err) };
+      if (logger) logger.warn('Outbox pending gauge refresh failed', details);
+      else console.warn('[plumbus] outbox pending gauge refresh failed', details);
+    }
+    return false;
   }
 
   async function poll(): Promise<number> {
@@ -290,9 +368,38 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
         lastStaleReclaimAt = nowMs;
       }
 
-      const { claimedRows, pendingCount } = await claimBatch(now);
-      metrics?.outboxPending.set(pendingCount);
+      const gaugeRefreshed = await refreshPendingGauge(nowMs);
+      const claimTimestamp = new Date();
+      const claimDeadlineMs =
+        claimTimestamp.getTime() +
+        Math.max(1, Math.floor(claimTimeoutMs * CLAIM_LEASE_DEADLINE_RATIO));
+      const { claimedRows, pendingCount, usedExecute } = await claimBatch(claimTimestamp);
+      if (metrics && !gaugeRefreshed) {
+        if (!usedExecute) {
+          metrics.outboxPending.set(pendingCount);
+          lastPendingCountAt = nowMs;
+        } else if (lastPendingCountAt === -Infinity) {
+          metrics.outboxPending.set(claimedRows.length);
+        }
+      }
       if (claimedRows.length === 0) return 0;
+
+      // Record dispatch attempt audits as one batch BEFORE publishing so a
+      // crash or failed DB update after publish never drops attempt history.
+      if (audit) {
+        await recordPipelineAuditBatch(
+          audit,
+          logger,
+          claimedRows.map((row) => ({
+            action: 'event.dispatch.attempt',
+            metadata: {
+              eventId: row.id,
+              eventType: row.eventType,
+              tenantId: row.tenantId,
+            },
+          })),
+        );
+      }
 
       const items = claimedRows.map((row) => ({
         row,
@@ -309,207 +416,355 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
         } satisfies EventEnvelope,
       }));
 
-      const succeeded: OutboxRow[] = [];
-      const failed: Array<{ row: OutboxRow; error: unknown }> = [];
+      const terminalAuditEntries: PipelineAuditEntry[] = [];
+      let dispatchedCount = 0;
+      let hadFinalizationError = false;
 
-      let batchPublished = false;
-      if (items.length > 1 && queue.publishMany) {
-        try {
-          await queue.publishMany(items.map((item) => item.envelope));
-          for (const item of items) succeeded.push(item.row);
-          batchPublished = true;
-        } catch {
-          // Fault isolation: fall back to per-row publish so a single poison
-          // payload or transient failure never blocks healthy rows in the batch.
-        }
-      }
+      try {
+        const succeeded: OutboxRow[] = [];
+        const failed: Array<{ row: OutboxRow; error: unknown }> = [];
+        const unattempted: OutboxRow[] = [];
+        let remainingItems = items;
 
-      if (!batchPublished) {
-        for (const item of items) {
+        if (items.length > 1 && queue.publishMany) {
           try {
-            await queue.publish(item.envelope);
-            succeeded.push(item.row);
+            await queue.publishMany(items.map((item) => item.envelope));
+            for (const item of items) succeeded.push(item.row);
+            remainingItems = [];
           } catch (err) {
-            failed.push({ row: item.row, error: err });
-          }
-        }
-      }
+            const confirmedCount = getConfirmedPublishedCount(err, items.length);
+            const ambiguous = isAmbiguousPublishError(err);
+            const details = {
+              batchSize: items.length,
+              confirmedCount,
+              ambiguous,
+              error: err instanceof Error ? err.message : String(err),
+            };
+            if (logger) logger.error('Outbox batch publish failed', details);
+            else console.error('[plumbus] outbox batch publish failed', details);
 
-      const dispatchedAt = new Date();
-      if (succeeded.length > 0) {
-        const firstSucceeded = succeeded[0];
-        await db
-          .update(outboxTable)
-          .set({ status: 'dispatched', dispatchedAt })
-          .where(
-            succeeded.length === 1 && firstSucceeded
-              ? eq(outboxTable.id, firstSucceeded.id)
-              : inArray(
-                  outboxTable.id,
-                  succeeded.map((r) => r.id),
-                ),
-          );
-        for (const row of succeeded) {
-          metrics?.eventEmitted.inc({ eventType: row.eventType });
-        }
-      }
-
-      const failedAuditEntries: PipelineAuditEntry[] = [];
-      if (failed.length > 0) {
-        const toDeadLetter: Array<{
-          row: OutboxRow;
-          retryCount: number;
-          errorMsg: string;
-        }> = [];
-        const toRetry: Array<{
-          row: OutboxRow;
-          retryCount: number;
-          errorMsg: string;
-        }> = [];
-
-        for (const { row, error } of failed) {
-          const retryCount = parseInt(row.retryCount, 10) + 1;
-          const errorMsg = error instanceof Error ? error.message : String(error);
-          const disposition = retryCount >= maxRetries ? 'dead_lettered' : 'retry';
-          failedAuditEntries.push({
-            action: 'event.dispatch.failed',
-            metadata: {
-              eventId: row.id,
-              eventType: row.eventType,
-              tenantId: row.tenantId,
-              retryCount,
-              error: errorMsg,
-              outcome: 'failure',
-              disposition,
-            },
-          });
-          if (retryCount >= maxRetries) {
-            toDeadLetter.push({ row, retryCount, errorMsg });
-          } else {
-            toRetry.push({ row, retryCount, errorMsg });
-          }
-        }
-
-        if (toDeadLetter.length > 0) {
-          const dlqValues = toDeadLetter.map(({ row, retryCount, errorMsg }) => ({
-            eventId: row.id,
-            eventType: row.eventType,
-            payload: row.payload as any,
-            consumerId: null,
-            lastError: errorMsg,
-            retryCount: String(retryCount),
-            metadata: {
-              correlationId: row.correlationId,
-              causationId: row.causationId,
-              actor: row.actor,
-              tenantId: row.tenantId,
-            },
-          }));
-          if (dlqValues.length === 1 && dlqValues[0]) {
-            await db.insert(deadLetterTable).values(dlqValues[0]);
-          } else {
-            await db.insert(deadLetterTable).values(dlqValues);
-          }
-
-          const dlqGroups = new Map<
-            string,
-            { ids: string[]; retryCount: string; errorMsg: string }
-          >();
-          for (const { row, retryCount, errorMsg } of toDeadLetter) {
-            const key = `${retryCount}\0${errorMsg}`;
-            let group = dlqGroups.get(key);
-            if (!group) {
-              group = { ids: [], retryCount: String(retryCount), errorMsg };
-              dlqGroups.set(key, group);
+            for (let i = 0; i < confirmedCount; i++) {
+              const item = items[i];
+              if (item) succeeded.push(item.row);
             }
-            group.ids.push(row.id);
-          }
-          for (const group of dlqGroups.values()) {
-            const firstId = group.ids[0];
-            await db
-              .update(outboxTable)
-              .set({
-                status: 'dead_lettered',
-                retryCount: group.retryCount,
-                lastError: group.errorMsg,
-              })
-              .where(
-                group.ids.length === 1 && firstId
-                  ? eq(outboxTable.id, firstId)
-                  : inArray(outboxTable.id, group.ids),
-              );
-          }
-        }
-
-        if (toRetry.length > 0) {
-          const retryAt = new Date();
-          const retryGroups = new Map<
-            string,
-            { ids: string[]; retryCount: string; errorMsg: string }
-          >();
-          for (const { row, retryCount, errorMsg } of toRetry) {
-            const key = `${retryCount}\0${errorMsg}`;
-            let group = retryGroups.get(key);
-            if (!group) {
-              group = { ids: [], retryCount: String(retryCount), errorMsg };
-              retryGroups.set(key, group);
+            const unresolved = items.slice(confirmedCount);
+            if (ambiguous) {
+              // Ambiguous timeout/connection error: do not blindly replay the failing
+              // chunk row-by-row; transition unresolved rows to retry/DLQ with backoff.
+              for (const item of unresolved) {
+                failed.push({ row: item.row, error: err });
+              }
+              remainingItems = [];
+            } else {
+              // Definite non-ambiguous rejection (e.g. serialization or poison row):
+              // isolate by falling back to per-row publish for unresolved rows only.
+              remainingItems = unresolved;
             }
-            group.ids.push(row.id);
           }
-          for (const group of retryGroups.values()) {
-            const firstId = group.ids[0];
-            await db
-              .update(outboxTable)
-              .set({
-                status: 'retry',
-                retryCount: group.retryCount,
-                lastError: group.errorMsg,
-                dispatchedAt: retryAt, // used as last attempt timestamp for backoff
-              })
-              .where(
-                group.ids.length === 1 && firstId
-                  ? eq(outboxTable.id, firstId)
-                  : inArray(outboxTable.id, group.ids),
+        }
+
+        if (remainingItems.length > 0) {
+          for (let idx = 0; idx < remainingItems.length; idx++) {
+            const item = remainingItems[idx];
+            if (!item) continue;
+            if (Date.now() >= claimDeadlineMs) {
+              for (let j = idx; j < remainingItems.length; j++) {
+                const rest = remainingItems[j];
+                if (rest) unattempted.push(rest.row);
+              }
+              break;
+            }
+            try {
+              await queue.publish(item.envelope);
+              succeeded.push(item.row);
+            } catch (err) {
+              failed.push({ row: item.row, error: err });
+            }
+          }
+        }
+
+        // 1. Mark succeeded rows as dispatched (fenced, with brief retry on transient DB errors).
+        if (succeeded.length > 0) {
+          const succeededIds = succeeded.map((r) => r.id);
+          const dispatchedAt = new Date();
+          let updatedIds: string[] | null = null;
+          let updated = false;
+          for (let attempt = 0; attempt < DISPATCHED_UPDATE_MAX_ATTEMPTS; attempt++) {
+            try {
+              updatedIds = await executeFencedUpdate(
+                db,
+                { status: 'dispatched', dispatchedAt },
+                succeededIds,
+                claimTimestamp,
               );
+              updated = true;
+              break;
+            } catch (err) {
+              if (attempt === DISPATCHED_UPDATE_MAX_ATTEMPTS - 1) {
+                hadFinalizationError = true;
+                const details = {
+                  count: succeededIds.length,
+                  error: err instanceof Error ? err.message : String(err),
+                };
+                if (logger) logger.error('Outbox dispatched status update failed', details);
+                else console.error('[plumbus] outbox dispatched status update failed', details);
+              }
+            }
+          }
+          if (updated) {
+            const matchedIdSet = updatedIds !== null ? new Set(updatedIds) : null;
+            const confirmedRows =
+              matchedIdSet !== null
+                ? succeeded.filter((row) => matchedIdSet.has(row.id))
+                : succeeded;
+            dispatchedCount = confirmedRows.length;
+            for (const row of confirmedRows) {
+              metrics?.eventEmitted.inc({ eventType: row.eventType });
+              terminalAuditEntries.push({
+                action: 'event.dispatch.dispatched',
+                metadata: {
+                  eventId: row.id,
+                  eventType: row.eventType,
+                  tenantId: row.tenantId,
+                  outcome: 'success',
+                },
+              });
+            }
           }
         }
+
+        if (failed.length > 0) {
+          const toDeadLetter: Array<{
+            row: OutboxRow;
+            retryCount: number;
+            errorMsg: string;
+          }> = [];
+          const toRetry: Array<{
+            row: OutboxRow;
+            retryCount: number;
+            errorMsg: string;
+          }> = [];
+
+          for (const { row, error } of failed) {
+            const retryCount = parseInt(row.retryCount, 10) + 1;
+            const errorMsg = error instanceof Error ? error.message : String(error);
+            if (retryCount >= maxRetries) {
+              toDeadLetter.push({ row, retryCount, errorMsg });
+            } else {
+              toRetry.push({ row, retryCount, errorMsg });
+            }
+          }
+
+          const confirmedDeadLetterIds = new Set<string>();
+          const confirmedRetryIds = new Set<string>();
+
+          // 2. Atomically transition dead-lettered rows and insert dead-letter records
+          //    ONLY for IDs whose fenced outbox update actually matched.
+          if (toDeadLetter.length > 0) {
+            const dlqGroups = new Map<
+              string,
+              { ids: string[]; retryCount: string; errorMsg: string }
+            >();
+            for (const { row, retryCount, errorMsg } of toDeadLetter) {
+              const key = `${retryCount}\0${errorMsg}`;
+              let group = dlqGroups.get(key);
+              if (!group) {
+                group = { ids: [], retryCount: String(retryCount), errorMsg };
+                dlqGroups.set(key, group);
+              }
+              group.ids.push(row.id);
+            }
+
+            try {
+              const runDeadLetter = async (
+                tx: Pick<PostgresJsDatabase, 'update' | 'insert'>,
+              ): Promise<Array<{ row: OutboxRow; retryCount: number; errorMsg: string }>> => {
+                const matchedIds = new Set<string>();
+                let hasReturningResult = false;
+                for (const group of dlqGroups.values()) {
+                  const updatedIds = await executeFencedUpdate(
+                    tx,
+                    {
+                      status: 'dead_lettered',
+                      retryCount: group.retryCount,
+                      lastError: group.errorMsg,
+                    },
+                    group.ids,
+                    claimTimestamp,
+                  );
+                  if (updatedIds !== null) {
+                    hasReturningResult = true;
+                    for (const id of updatedIds) matchedIds.add(id);
+                  }
+                }
+                const rowsToInsert = hasReturningResult
+                  ? toDeadLetter.filter(({ row }) => matchedIds.has(row.id))
+                  : toDeadLetter;
+                if (rowsToInsert.length === 0) return [];
+                const dlqValues = rowsToInsert.map(({ row, retryCount, errorMsg }) => ({
+                  eventId: row.id,
+                  eventType: row.eventType,
+                  payload: row.payload as any,
+                  consumerId: null,
+                  lastError: errorMsg,
+                  retryCount: String(retryCount),
+                  metadata: {
+                    correlationId: row.correlationId,
+                    causationId: row.causationId,
+                    actor: row.actor,
+                    tenantId: row.tenantId,
+                  },
+                }));
+                if (dlqValues.length === 1 && dlqValues[0]) {
+                  await tx.insert(deadLetterTable).values(dlqValues[0]);
+                } else {
+                  await tx.insert(deadLetterTable).values(dlqValues);
+                }
+                return rowsToInsert;
+              };
+
+              const committedDlq =
+                typeof db.transaction === 'function'
+                  ? await db.transaction(async (tx) => runDeadLetter(tx))
+                  : await runDeadLetter(db);
+
+              for (const { row } of committedDlq) {
+                confirmedDeadLetterIds.add(row.id);
+              }
+            } catch (err) {
+              hadFinalizationError = true;
+              const details = {
+                count: toDeadLetter.length,
+                error: err instanceof Error ? err.message : String(err),
+              };
+              if (logger) logger.error('Outbox dead-letter update failed', details);
+              else console.error('[plumbus] outbox dead-letter update failed', details);
+            }
+          }
+
+          // 3. Mark retryable rows for backoff retry (fenced & isolated).
+          if (toRetry.length > 0) {
+            const retryAt = new Date();
+            const retryGroups = new Map<
+              string,
+              { ids: string[]; retryCount: string; errorMsg: string }
+            >();
+            for (const { row, retryCount, errorMsg } of toRetry) {
+              const key = `${retryCount}\0${errorMsg}`;
+              let group = retryGroups.get(key);
+              if (!group) {
+                group = { ids: [], retryCount: String(retryCount), errorMsg };
+                retryGroups.set(key, group);
+              }
+              group.ids.push(row.id);
+            }
+
+            try {
+              const matchedIds = new Set<string>();
+              let hasReturningResult = false;
+              for (const group of retryGroups.values()) {
+                const updatedIds = await executeFencedUpdate(
+                  db,
+                  {
+                    status: 'retry',
+                    retryCount: group.retryCount,
+                    lastError: group.errorMsg,
+                    dispatchedAt: retryAt, // used as last attempt timestamp for backoff
+                  },
+                  group.ids,
+                  claimTimestamp,
+                );
+                if (updatedIds !== null) {
+                  hasReturningResult = true;
+                  for (const id of updatedIds) matchedIds.add(id);
+                }
+              }
+              const confirmedRetry = hasReturningResult
+                ? toRetry.filter(({ row }) => matchedIds.has(row.id))
+                : toRetry;
+              for (const { row } of confirmedRetry) {
+                confirmedRetryIds.add(row.id);
+              }
+            } catch (err) {
+              hadFinalizationError = true;
+              const details = {
+                count: toRetry.length,
+                error: err instanceof Error ? err.message : String(err),
+              };
+              if (logger) logger.error('Outbox retry status update failed', details);
+              else console.error('[plumbus] outbox retry status update failed', details);
+            }
+          }
+
+          // Emit terminal failure audits in original batch order for confirmed transitions.
+          for (const { row, error } of failed) {
+            const retryCount = parseInt(row.retryCount, 10) + 1;
+            const errorMsg = error instanceof Error ? error.message : String(error);
+            if (confirmedDeadLetterIds.has(row.id)) {
+              terminalAuditEntries.push({
+                action: 'event.dispatch.failed',
+                metadata: {
+                  eventId: row.id,
+                  eventType: row.eventType,
+                  tenantId: row.tenantId,
+                  retryCount,
+                  error: errorMsg,
+                  outcome: 'failure',
+                  disposition: 'dead_lettered',
+                },
+              });
+            } else if (confirmedRetryIds.has(row.id)) {
+              terminalAuditEntries.push({
+                action: 'event.dispatch.failed',
+                metadata: {
+                  eventId: row.id,
+                  eventType: row.eventType,
+                  tenantId: row.tenantId,
+                  retryCount,
+                  error: errorMsg,
+                  outcome: 'failure',
+                  disposition: 'retry',
+                },
+              });
+            }
+          }
+        }
+
+        // 4. Release rows left unattempted because per-row fallback approached claimTimeoutMs.
+        if (unattempted.length > 0) {
+          try {
+            await executeFencedUpdate(
+              db,
+              { status: 'pending' },
+              unattempted.map((row) => row.id),
+              claimTimestamp,
+            );
+          } catch (err) {
+            hadFinalizationError = true;
+            const details = {
+              count: unattempted.length,
+              error: err instanceof Error ? err.message : String(err),
+            };
+            if (logger) logger.error('Outbox unattempted release failed', details);
+            else console.error('[plumbus] outbox unattempted release failed', details);
+          }
+        }
+      } finally {
+        if (audit && terminalAuditEntries.length > 0) {
+          await recordPipelineAuditBatch(audit, logger, terminalAuditEntries);
+        }
       }
 
-      if (audit) {
-        const auditEntries: PipelineAuditEntry[] = [];
-        for (const row of claimedRows) {
-          // No outcome yet: audit outcomes are `success | failure | denied`
-          auditEntries.push({
-            action: 'event.dispatch.attempt',
-            metadata: {
-              eventId: row.id,
-              eventType: row.eventType,
-              tenantId: row.tenantId,
-            },
-          });
-        }
-        for (const row of succeeded) {
-          auditEntries.push({
-            action: 'event.dispatch.dispatched',
-            metadata: {
-              eventId: row.id,
-              eventType: row.eventType,
-              tenantId: row.tenantId,
-              outcome: 'success',
-            },
-          });
-        }
-        for (const entry of failedAuditEntries) {
-          auditEntries.push(entry);
-        }
-        await recordPipelineAuditBatch(audit, logger, auditEntries);
-      }
-
-      const dispatched = succeeded.length;
-      // Only drain immediately when at least one row dispatched and the batch was full,
-      // preventing tight hot-loops if the broker is completely unreachable.
-      lastPollHadMore = dispatched > 0 && claimedRows.length >= batchSize;
-      return dispatched;
+      // Only drain immediately on durable queues when at least one row dispatched
+      // without finalization errors and the batch was full, preventing unbounded
+      // concurrent handler storms on non-durable in-memory queues and hot-loops
+      // during outages.
+      lastPollHadMore =
+        drainWhileFull &&
+        !hadFinalizationError &&
+        dispatchedCount > 0 &&
+        claimedRows.length >= batchSize;
+      return dispatchedCount;
     } finally {
       polling = false;
     }

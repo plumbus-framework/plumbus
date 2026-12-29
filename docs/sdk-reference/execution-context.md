@@ -194,6 +194,8 @@ interface EventService {
 
 All events in a single `emitMany` call must share the same event name so TypeScript can enforce the payload shape. Empty arrays short-circuit without touching the database.
 
+At the queue layer, `EventQueue` also exposes an optional `publishMany?(envelopes: EventEnvelope[]): Promise<void>` method used by the outbox dispatcher and pending-job recovery to enqueue batches in a single round-trip while preserving FIFO order (`RedisQueue` chunks `LPUSH` calls to 500 envelopes and throws `QueueBatchPublishError` carrying `publishedCount` if a later chunk fails so confirmed prefixes are never republished).
+
 After running `plumbus generate`, both the event name and payload are strictly typed:
 
 ```typescript
@@ -408,8 +410,20 @@ Record audit trail entries:
 ```typescript
 interface AuditService {
   record(eventType: string, metadata?: Record<string, unknown>): Promise<void>;
+  /** Optional batched record for writing multiple audit entries in a single round-trip. */
+  recordMany?(
+    entries: Array<{ eventType: string; metadata?: Record<string, unknown> }>,
+  ): Promise<void>;
+}
+
+interface AuditWriter {
+  write(event: AuditEvent): Promise<void>;
+  /** Optional batched write for persisting multiple audit events in one round-trip. */
+  writeMany?(events: AuditEvent[]): Promise<void>;
 }
 ```
+
+Both `createDatabaseAuditWriter(db)` and `createBatchedAuditWriter(db)` implement `writeMany(events)` (chunking database multi-row inserts to 500 rows with `ON CONFLICT DO NOTHING` on `AuditEvent.id`). When `createAuditService` calls `recordMany(entries)` against a custom `AuditWriter` that does not implement `writeMany`, it awaits `Promise.allSettled` across per-event `write()` retries so every in-flight write settles before propagating the first failure. The event outbox dispatcher uses `recordMany` to write `event.dispatch.attempt` entries before publishing and terminal outcome entries afterward (falling back to individual `record()` calls if a batch write fails).
 
 Audit recording is typically handled automatically by the framework based on capability `audit` configuration. Manual recording:
 

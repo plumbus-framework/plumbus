@@ -9,6 +9,8 @@ import type { EventEnvelope } from '../types/event.js';
  * Redis/BullMQ, SQS, etc.
  */
 export interface EventQueue {
+  /** Whether the queue persists messages and redelivers unacknowledged work (e.g. Redis). */
+  readonly durable?: boolean;
   /** Enqueue an event for delivery to consumers */
   publish(envelope: EventEnvelope): Promise<void>;
   /** Optional batched enqueue for multiple events in a single round-trip, preserving FIFO order */
@@ -17,6 +19,106 @@ export interface EventQueue {
   subscribe(handler: (envelope: EventEnvelope) => Promise<void>): () => void;
   /** Drain / shutdown the queue gracefully */
   close(): Promise<void>;
+}
+
+/**
+ * Thrown by batched queue publish implementations (such as `RedisQueue.publishMany`)
+ * when a multi-chunk publish fails partway through, carrying the exact count of
+ * leading envelopes already confirmed by the broker so callers never republish them.
+ */
+export class QueueBatchPublishError extends DataInternalError {
+  readonly publishedCount: number;
+  override readonly cause: unknown;
+
+  constructor(message: string, publishedCount: number, cause: unknown) {
+    super(message, { publishedCount });
+    this.name = 'QueueBatchPublishError';
+    this.publishedCount = publishedCount;
+    this.cause = cause;
+  }
+}
+
+/**
+ * Extract the number of leading envelopes confirmed as published before a
+ * `publishMany` error occurred (0 when unknown or nothing was confirmed).
+ */
+export function getConfirmedPublishedCount(err: unknown, total: number): number {
+  if (err instanceof QueueBatchPublishError) {
+    return Math.max(0, Math.min(total, Math.floor(err.publishedCount)));
+  }
+  if (err && typeof err === 'object' && 'publishedCount' in err) {
+    const count = (err as { publishedCount?: unknown }).publishedCount;
+    if (typeof count === 'number' && Number.isFinite(count) && count > 0) {
+      return Math.min(total, Math.floor(count));
+    }
+  }
+  return 0;
+}
+
+const AMBIGUOUS_PUBLISH_CODES = new Set([
+  'ETIMEDOUT',
+  'ESOCKETTIMEDOUT',
+  'ECONNRESET',
+  'ECONNABORTED',
+  'EPIPE',
+  'ENETRESET',
+  'EAI_AGAIN',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_SOCKET',
+]);
+
+const AMBIGUOUS_PUBLISH_NAMES = new Set([
+  'AbortError',
+  'TimeoutError',
+  'SocketClosedUnexpectedlyError',
+  'ConnectionTimeoutError',
+  'DisconnectsClientError',
+  'ClientClosedError',
+  'MaxRetriesPerRequestError',
+]);
+
+const AMBIGUOUS_PUBLISH_MESSAGE =
+  /\b(timed?\s*out|timeout|econnreset|etimedout|esockettimedout|econnaborted|epipe|socket\s+closed|connection\s+(lost|closed|reset|dropped|terminated|broken)|broken\s+pipe|network\s+error)\b/i;
+
+/**
+ * True when a batch publish failure is an ambiguous transport/timeout error where
+ * the broker may already have received the failing chunk (or the connection died
+ * mid-flight). Callers should back off and retry unresolved items rather than
+ * blindly replaying per-row publishes across the whole batch.
+ */
+export function isAmbiguousPublishError(err: unknown): boolean {
+  let current: unknown = err;
+  for (let depth = 0; depth < 5 && current != null; depth++) {
+    if (typeof current === 'object') {
+      const record = current as {
+        code?: unknown;
+        errno?: unknown;
+        name?: unknown;
+        message?: unknown;
+        cause?: unknown;
+      };
+      if (typeof record.code === 'string' && AMBIGUOUS_PUBLISH_CODES.has(record.code)) {
+        return true;
+      }
+      if (typeof record.errno === 'string' && AMBIGUOUS_PUBLISH_CODES.has(record.errno)) {
+        return true;
+      }
+      if (typeof record.name === 'string' && AMBIGUOUS_PUBLISH_NAMES.has(record.name)) {
+        return true;
+      }
+      if (typeof record.message === 'string' && AMBIGUOUS_PUBLISH_MESSAGE.test(record.message)) {
+        return true;
+      }
+      current = record.cause;
+    } else if (typeof current === 'string') {
+      return AMBIGUOUS_PUBLISH_MESSAGE.test(current);
+    } else {
+      break;
+    }
+  }
+  return false;
 }
 
 /**
@@ -42,6 +144,8 @@ export function createInMemoryQueue(): EventQueue {
   }
 
   return {
+    durable: false,
+
     async publish(envelope: EventEnvelope): Promise<void> {
       if (closed) throw new Error('Queue is closed');
       deliver(envelope);
@@ -380,6 +484,8 @@ export function createRedisQueue(client: RedisClient, config?: RedisQueueOptions
   const MAX_LPUSH_BATCH = 500;
 
   return {
+    durable: true,
+
     async publish(envelope) {
       if (closed) throw new DataInternalError('Queue is closed');
       await client.lpush(queueKey, JSON.stringify(envelope));
@@ -393,8 +499,19 @@ export function createRedisQueue(client: RedisClient, config?: RedisQueueOptions
       // Redis LPUSH inserts arguments left-to-right at the head of the list
       // (`LPUSH key e1 e2 e3` -> `[e3, e2, e1]`), so `RPOP` claims `e1, e2, e3`
       // in the exact same FIFO order as sequential `publish()` calls.
+      let publishedCount = 0;
       for (let i = 0; i < payloads.length; i += MAX_LPUSH_BATCH) {
-        await client.lpush(queueKey, ...payloads.slice(i, i + MAX_LPUSH_BATCH));
+        const chunk = payloads.slice(i, i + MAX_LPUSH_BATCH);
+        try {
+          await client.lpush(queueKey, ...chunk);
+          publishedCount += chunk.length;
+        } catch (err) {
+          throw new QueueBatchPublishError(
+            err instanceof Error ? err.message : String(err),
+            publishedCount,
+            err,
+          );
+        }
       }
     },
     subscribe(handler) {

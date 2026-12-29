@@ -69,10 +69,10 @@ export async function recordPipelineAuditBatch(
       };
       if (logger) logger.error('Event pipeline audit write failed', details);
       else console.error('[plumbus] event pipeline audit write failed', details);
-      return;
+      // Fall back to individual record() writes so a single bad entry does not drop the batch.
     }
   }
-  await Promise.all(
+  await Promise.allSettled(
     entries.map((entry) => recordPipelineAudit(audit, logger, entry.action, entry.metadata)),
   );
 }
