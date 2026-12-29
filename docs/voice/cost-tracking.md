@@ -97,6 +97,8 @@ Pass the config through `registerVoiceRoutes({ sessionBudget: { ... } })`. WebSo
 - `maxSessionDurationSeconds`
 - `idleTimeoutSeconds`
 
+`check()` and `record()` validate config and usage payloads through a module-hoisted Zod schema that snapshots each property once (rejecting non-records, negative/non-finite numbers, and thenables without TOCTOU getter re-reads), check limits directly without per-frame state cloning, and return a frozen singleton `{ allowed: true }` on the allow path. `VoiceSessionController` calls `budget.check()` followed by `budget.record()`, so custom or spread-decorated budget wrappers always run their custom enforcement hooks.
+
 That complements the core AI budget layer, which is primarily token/USD oriented.
 
 ## Pre-turn daily budget checks

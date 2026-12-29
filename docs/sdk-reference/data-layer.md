@@ -53,12 +53,16 @@ const allEntities = registry.getAllEntities();
 const allTables = registry.getAllTables();
 
 // Create data service for execution context
+// Returns a lazy Proxy over the registered entities: each repository is
+// instantiated on first access and memoized for the lifetime of the DataService.
 const dataService = registry.createDataService({
   db: drizzleInstance,
   auth: authContext,
   audit: auditService,
 });
 ```
+
+`createDataService` returns a lazy `Proxy` over the entities registered at call time, instantiating and memoizing each entity's `Repository` on first property access while preserving standard object semantics (`Object.keys`, `in`, spread, descriptors, `Object.preventExtensions`/`seal`/`freeze`, and prototype inheritance).
 
 ### `bypassTenantScope`
 
