@@ -4,20 +4,20 @@
 
 import type { Command } from 'commander';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
-import {
-  closeDatabaseConnection,
-  resolveDatabaseConnection,
-  type DatabaseConnection,
-} from '../../data/connection.js';
 import { PromptRegistry } from '../../ai/prompt-registry.js';
 import { loadAppConfig, validateConfig } from '../../config/index.js';
+import {
+  closeDatabaseConnection,
+  type DatabaseConnection,
+  resolveDatabaseConnection,
+} from '../../data/connection.js';
 import { EntityRegistry } from '../../data/registry.js';
+import { logHookError } from '../../errors/hook-log.js';
 import { ConsumerRegistry } from '../../events/consumer-registry.js';
 import { EventRegistry } from '../../events/registry.js';
 import { CapabilityRegistry } from '../../execution/capability-registry.js';
 import { FlowRegistry } from '../../flows/registry.js';
-import type { PlumbusServer } from '../../server/bootstrap.js';
-import { createServer } from '../../server/bootstrap.js';
+import { createPlumbusMetrics } from '../../observability/metrics.js';
 import {
   discoverRuntimeResources,
   needsJobQueuePublish,
@@ -31,9 +31,9 @@ import {
 import { loadServerExtensions } from '../../runtime/load-extensions.js';
 import { resolveRuntimeQueues } from '../../runtime/queue-factory.js';
 import { startWorkerPool } from '../../runtime/start-worker-pool.js';
-import { createPlumbusMetrics } from '../../observability/metrics.js';
+import type { PlumbusServer } from '../../server/bootstrap.js';
+import { createServer } from '../../server/bootstrap.js';
 import type { WorkerPool } from '../../worker/bootstrap.js';
-import { logHookError } from '../../errors/hook-log.js';
 import { info, error as logError } from '../utils.js';
 
 export interface StartOptions {
@@ -134,6 +134,7 @@ export async function startProductionServer(
       port,
       onRoutesRegistered: extensions.onRoutesRegistered,
       resolveAiOverrides: extensions.resolveAiOverrides,
+      aiOverridesCacheTtlMs: extensions.aiOverridesCacheTtlMs,
       onCapabilityError: extensions.onCapabilityError,
       onProcessError: extensions.onProcessError,
       onAICostRecorded: extensions.onAICostRecorded,

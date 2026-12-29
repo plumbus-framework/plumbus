@@ -75,4 +75,19 @@ describe('field encryption', () => {
     const tampered = `${ENCRYPTION_PREFIX}${payload.slice(0, -4)}AAAA`;
     expect(() => decryptFieldValue(tampered, key)).toThrow(EncryptionPayloadError);
   });
+
+  it('round-trips UTF-8 emojis, quotes, and large strings with standard iv+tag+ct layout', () => {
+    const key = testKey();
+    const samples = [
+      'hello "world" \'single\' \\ backslash \n newline 🚀🔥🎉',
+      'a'.repeat(16_384),
+      '日本語テスト — café',
+    ];
+    for (const plaintext of samples) {
+      const ciphertext = encryptFieldValue(plaintext, key);
+      const raw = Buffer.from(ciphertext.slice(ENCRYPTION_PREFIX.length), 'base64url');
+      expect(raw.length).toBe(12 + 16 + Buffer.byteLength(plaintext, 'utf8'));
+      expect(decryptFieldValue(ciphertext, key)).toBe(plaintext);
+    }
+  });
 });

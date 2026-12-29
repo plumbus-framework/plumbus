@@ -1,12 +1,12 @@
-import type { DecisionDefinition } from '@plumbus/ai-decision/types';
 import * as fs from 'node:fs';
 import { createRequire } from 'node:module';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import type { DecisionDefinition } from '@plumbus/ai-decision/types';
 import { describeDiscoveryFailure, formatDiscoveryFailure } from '../cli/discovery-failure.js';
 import { PlumbusError } from '../errors/index.js';
-import { STRICT_DISCOVERY_ENV } from './strict-discovery.js';
 import type { ServerExtensions } from './bootstrap.js';
+import { STRICT_DISCOVERY_ENV } from './strict-discovery.js';
 
 /** Load optional hooks from app/server.ts or app/server.js. */
 export async function loadServerExtensions(
@@ -31,6 +31,8 @@ export async function loadServerExtensions(
       const mod = await import(pathToFileURL(extPath).href);
       extensions.onRoutesRegistered = mod.onRoutesRegistered ?? mod.default?.onRoutesRegistered;
       extensions.resolveAiOverrides = mod.resolveAiOverrides ?? mod.default?.resolveAiOverrides;
+      extensions.aiOverridesCacheTtlMs =
+        mod.aiOverridesCacheTtlMs ?? mod.default?.aiOverridesCacheTtlMs;
       extensions.onCapabilityError = mod.onCapabilityError ?? mod.default?.onCapabilityError;
       extensions.onProcessError = mod.onProcessError ?? mod.default?.onProcessError;
       extensions.decisions = mod.decisions ?? mod.default?.decisions;
