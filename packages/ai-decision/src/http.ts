@@ -1,8 +1,13 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from '@plumbus/core/zod';
 import { DecisionProviderError } from './errors/index.js';
-import { DecisionJsonTextSchema, findDecisionJsonError, stringifyDecisionJson } from './json.js';
-import type { DecisionHttpConfig, DecisionJson, DecisionRequest } from './types.js';
+import {
+  cloneValidDecisionJson,
+  DecisionJsonTextSchema,
+  INVALID_JSON,
+  stringifyDecisionJson,
+} from './json.js';
+import type { DecisionHttpConfig, DecisionRequest } from './types.js';
 import { DecisionTimeoutSchema } from './validation.js';
 
 const MaxBodyBytes = 2 * 1024 * 1024;
@@ -123,13 +128,25 @@ export function createDecisionHttpTransport(
     try {
       let serialized: string;
       try {
-        if (findDecisionJsonError(body) !== null) {
-          throw new Error('invalid');
+        const cloned = cloneValidDecisionJson(body, 0, false, true);
+        if (cloned === INVALID_JSON) {
+          throw new DecisionProviderError(
+            provider,
+            'invalid_request',
+            'Decision request is not serializable JSON',
+          );
         }
-        const raw = stringifyDecisionJson(body as DecisionJson);
-        if (typeof raw !== 'string') throw new Error('invalid');
+        const raw = stringifyDecisionJson(cloned.value);
+        if (typeof raw !== 'string') {
+          throw new DecisionProviderError(
+            provider,
+            'invalid_request',
+            'Decision request is not serializable JSON',
+          );
+        }
         serialized = raw;
-      } catch {
+      } catch (error) {
+        if (error instanceof DecisionProviderError) throw error;
         throw new DecisionProviderError(
           provider,
           'invalid_request',

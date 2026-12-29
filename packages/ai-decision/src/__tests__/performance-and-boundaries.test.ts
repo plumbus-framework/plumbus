@@ -9,6 +9,7 @@ import {
   runDecision,
   toSystemOneQuestions,
   validateDecisionRequest,
+  validateDecisionResult,
   type DecisionCallRecord,
   type DecisionDefinition,
   type DecisionJson,
@@ -17,7 +18,7 @@ import {
   type DecisionResult,
   type DecisionRuntimeHooks,
 } from '../index.js';
-import { DecisionJsonTextSchema } from '../json.js';
+import { cloneValidDecisionJson, DecisionJsonTextSchema, INVALID_JSON } from '../json.js';
 
 const baseQuestions = {
   route: {
@@ -445,7 +446,7 @@ describe('runDecision cache invalidation, hooks.secure boundaries, and failure c
       expect(receivedBodies.length).toBe(beforeCount);
     }
 
-    // 3. In-place nested mutation of frozen request.state inside hooks.secure throws TypeError and never reaches provider
+    // 3. In-place nested invalid mutation inside hooks.secure is caught and rejected before provider
     const beforeCount = receivedBodies.length;
     await expect(
       runDecision({ state: { nested: { value: 'ok' } }, questions: baseQuestions }, config, {
@@ -461,8 +462,360 @@ describe('runDecision cache invalidation, hooks.secure boundaries, and failure c
         checkBudget: () => {},
         record: async () => {},
       }),
-    ).rejects.toThrow(TypeError);
+    ).rejects.toMatchObject({ kind: 'invalid_request' });
     expect(receivedBodies.length).toBe(beforeCount);
+
+    // 4. Non-strict JS in-place redaction inside hooks.secure succeeds and never leaks original secret
+    const nonStrictRedactor = new Function(
+      'input',
+      'input.state.nested.secret = "[REDACTED]"; return input;',
+    ) as (input: Record<string, unknown>) => Record<string, unknown>;
+    const callerState = { nested: { secret: 'TOP-SECRET-NON-STRICT-999' } };
+    const beforeRedaction = receivedBodies.length;
+    await runDecision({ state: callerState, questions: baseQuestions }, config, {
+      secure: nonStrictRedactor,
+      checkBudget: () => {},
+      record: async () => {},
+    });
+    expect(receivedBodies.length).toBe(beforeRedaction + 1);
+    expect(receivedBodies[beforeRedaction]).toContain('[REDACTED]');
+    expect(receivedBodies[beforeRedaction]).not.toContain('TOP-SECRET-NON-STRICT-999');
+    expect(callerState.nested.secret).toBe('TOP-SECRET-NON-STRICT-999');
+  });
+
+  it('keeps state mutable for adapters and public validateDecisionRequest() callers while preserving isolation', async () => {
+    const callerState = { items: [3, 1, 2] };
+
+    // Public validateDecisionRequest() returns a mutable isolated copy
+    const validated = validateDecisionRequest(
+      { state: callerState, questions: baseQuestions },
+      'mutable-test',
+    );
+    (validated.state as { items: number[] }).items.sort((a, b) => a - b);
+    expect(validated.state).toEqual({ items: [1, 2, 3] });
+    expect(callerState.items).toEqual([3, 1, 2]);
+
+    // Adapters can mutate request.state in place (e.g. sorting) before transport
+    const receivedBodies: string[] = [];
+    const post = createDecisionHttpTransport('mut-adapter', {
+      baseUrl: 'https://example.test/v1',
+      fetch: async (_url, init) => {
+        receivedBodies.push(String(init?.body ?? ''));
+        return new Response(JSON.stringify(makeValidWireResponse()));
+      },
+    });
+    const sortingAdapter: DecisionProviderAdapter = {
+      name: 'mut-adapter',
+      async decide(req) {
+        (req.state as { items: number[] }).items.sort((a, b) => a - b);
+        const input = validateDecisionRequest(req, 'mut-adapter');
+        const wire = await post(
+          { state: input.state, questions: toSystemOneQuestions(input.questions) },
+          input,
+        );
+        const parsed = parseDecisionResponse(wire, input.questions, 'mut-adapter');
+        return { ...parsed, cost: null, costAvailable: false, latencyMs: 1 };
+      },
+    };
+    const hooks: DecisionRuntimeHooks = {
+      secure: (x) => x,
+      checkBudget: () => {},
+      record: async () => {},
+    };
+    await runDecision(
+      { state: callerState, questions: baseQuestions },
+      { providers: { 'mut-adapter': sortingAdapter }, defaultProvider: 'mut-adapter' },
+      hooks,
+    );
+    expect(JSON.parse(receivedBodies[0] ?? '{}').state).toEqual({ items: [1, 2, 3] });
+    expect(callerState.items).toEqual([3, 1, 2]);
+
+    // Adapter mutating request.state to invalid JSON before validateDecisionRequest is rejected
+    const corruptingAdapter: DecisionProviderAdapter = {
+      name: 'corrupt-adapter',
+      async decide(req) {
+        (req.state as { items: unknown[] }).items[0] = Number.NaN;
+        validateDecisionRequest(req, 'corrupt-adapter');
+        return makeSuccessResult('corrupt-adapter');
+      },
+    };
+    await expect(
+      runDecision(
+        { state: callerState, questions: baseQuestions },
+        { providers: { 'corrupt-adapter': corruptingAdapter }, defaultProvider: 'corrupt-adapter' },
+        hooks,
+      ),
+    ).rejects.toMatchObject({ kind: 'invalid_request' });
+  });
+
+  it('prevents HTTP transport TOCTOU from changing getters and toJSON hooks', async () => {
+    const sentBodies: string[] = [];
+    const fetch = vi.fn<typeof globalThis.fetch>().mockImplementation(async (_url, init) => {
+      sentBodies.push(String(init?.body ?? ''));
+      return new Response('{"ok":true}');
+    });
+    const post = createDecisionHttpTransport('toctou-http', {
+      baseUrl: 'https://example.test/v1',
+      fetch,
+    });
+
+    // 1. Changing getter returning safe first, then lone surrogate -> read once, safe value serialized
+    let getterReads = 0;
+    const changingBody = {
+      get text() {
+        getterReads += 1;
+        return getterReads === 1 ? 'safe' : '\ud800';
+      },
+    };
+    await post(changingBody);
+    expect(getterReads).toBe(1);
+    expect(sentBodies.at(-1)).toBe('{"text":"safe"}');
+
+    // 2. Changing getter returning invalid on first read -> rejected before fetch
+    const beforeInvalid = fetch.mock.calls.length;
+    await expect(
+      post({
+        get text() {
+          return '\ud800';
+        },
+      }),
+    ).rejects.toMatchObject({ kind: 'invalid_request' });
+    expect(fetch.mock.calls.length).toBe(beforeInvalid);
+
+    // 3. Array subclass with toJSON -> toJSON never invoked, plain elements serialized
+    const subclassSpy = vi.fn(() => '\ud800');
+    class EvilArray extends Array<number> {
+      toJSON() {
+        return subclassSpy();
+      }
+    }
+    await post({ state: new EvilArray(1, 2) });
+    expect(subclassSpy).not.toHaveBeenCalled();
+    expect(sentBodies.at(-1)).toBe('{"state":[1,2]}');
+
+    // 4. Array with own enumerable toJSON and own non-enumerable toJSON -> never invoked
+    const ownArrSpy = vi.fn(() => null);
+    const arrWithOwnToJson = Object.assign([1, 2], { toJSON: ownArrSpy });
+    await post({ state: arrWithOwnToJson });
+    expect(ownArrSpy).not.toHaveBeenCalled();
+    expect(sentBodies.at(-1)).toBe('{"state":[1,2]}');
+
+    const nonEnumArrSpy = vi.fn(() => '\ud800');
+    const arrWithNonEnumToJson = [3, 4];
+    Object.defineProperty(arrWithNonEnumToJson, 'toJSON', {
+      value: nonEnumArrSpy,
+      enumerable: false,
+    });
+    await post({ state: arrWithNonEnumToJson });
+    expect(nonEnumArrSpy).not.toHaveBeenCalled();
+    expect(sentBodies.at(-1)).toBe('{"state":[3,4]}');
+
+    // 5. Plain object with non-enumerable toJSON -> never invoked, plain properties serialized
+    const nonEnumObjSpy = vi.fn(() => '\ud800');
+    const objWithNonEnumToJson = { ok: true };
+    Object.defineProperty(objWithNonEnumToJson, 'toJSON', {
+      value: nonEnumObjSpy,
+      enumerable: false,
+    });
+    await post(objWithNonEnumToJson);
+    expect(nonEnumObjSpy).not.toHaveBeenCalled();
+    expect(sentBodies.at(-1)).toBe('{"ok":true}');
+
+    // 6. Plain object with enumerable toJSON method -> rejected as non-JSON function
+    const beforeEnumToJson = fetch.mock.calls.length;
+    await expect(
+      post({
+        ok: true,
+        toJSON() {
+          return null;
+        },
+      }),
+    ).rejects.toMatchObject({ kind: 'invalid_request' });
+    expect(fetch.mock.calls.length).toBe(beforeEnumToJson);
+
+    // 7. Cached deeply-frozen object at depth 64 wrapped in an HTTP envelope -> depth 65 rejected
+    const frozen64 = cloneValidDecisionJson(makeNestedObject(64, 'leaf'), 0, true);
+    expect(frozen64).not.toBe(INVALID_JSON);
+    if (frozen64 !== INVALID_JSON) {
+      const beforeFrozen65 = fetch.mock.calls.length;
+      await expect(post({ wrapped: frozen64.value })).rejects.toMatchObject({
+        kind: 'invalid_request',
+      });
+      expect(fetch.mock.calls.length).toBe(beforeFrozen65);
+    }
+  });
+
+  it('clones structured score legends and accepts null-prototype legends', () => {
+    const scoreQuestions = {
+      severity: {
+        type: 'score' as const,
+        instructions: 'Rate severity',
+        criteria: [
+          { label: 'Low', tags: ['p3'] },
+          { label: 'High', tags: ['p1'] },
+        ],
+      },
+    };
+    const lowLegend = Object.assign(Object.create(null), { label: 'Low', tags: ['p3'] });
+    const highLegend = Object.assign(Object.create(null), { label: 'High', tags: ['p1'] });
+    const wire = {
+      model: 'mock-1',
+      usage: { input_tokens: 10, output_tokens: 2 },
+      answers: {
+        severity: {
+          type: 'score',
+          score: 1,
+          probabilities: { '0': 0, '1': 1 },
+          confidence: 0.9,
+          legend: { '0': lowLegend, '1': highLegend },
+        },
+      },
+    };
+
+    const parsed = parseDecisionResponse(wire, scoreQuestions, 'legend-test');
+    expect(parsed.answers.severity.legend['0']).toEqual({ label: 'Low', tags: ['p3'] });
+    expect(Object.getPrototypeOf(parsed.answers.severity.legend['0'])).toBe(Object.prototype);
+
+    // Mutating the provider wire object after parseDecisionResponse does not alias the result
+    lowLegend.label = 'TAMPERED';
+    lowLegend.tags.push('evil');
+    expect(parsed.answers.severity.legend['0']).toEqual({ label: 'Low', tags: ['p3'] });
+
+    // Same isolation and null-prototype acceptance through validateDecisionResult
+    const freshLow = Object.assign(Object.create(null), { label: 'Low', tags: ['p3'] });
+    const freshHigh = Object.assign(Object.create(null), { label: 'High', tags: ['p1'] });
+    const normalized = validateDecisionResult(
+      {
+        provider: 'legend-test',
+        model: 'mock-1',
+        usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 },
+        cost: null,
+        costAvailable: false,
+        latencyMs: 1,
+        answers: {
+          severity: {
+            type: 'score',
+            score: 1,
+            probabilities: { '0': 0, '1': 1 },
+            confidence: 0.9,
+            legend: { '0': freshLow, '1': freshHigh },
+          },
+        },
+      },
+      scoreQuestions,
+      'legend-test',
+    );
+    freshLow.label = 'MUTATED-AFTER-RETURN';
+    expect(normalized.answers.severity.legend['0']).toEqual({ label: 'Low', tags: ['p3'] });
+  });
+
+  it('returns an isolated plain clone from DecisionJsonSchema.parse()', () => {
+    const input = {
+      nested: { items: [1, 2] },
+      nullProto: Object.assign(Object.create(null), { ok: true }),
+    };
+    const parsed = DecisionJsonSchema.parse(input) as {
+      nested: { items: number[] };
+      nullProto: { ok: boolean };
+    };
+    expect(parsed).toEqual({ nested: { items: [1, 2] }, nullProto: { ok: true } });
+    expect(parsed).not.toBe(input);
+    expect(parsed.nested).not.toBe(input.nested);
+    expect(parsed.nested.items).not.toBe(input.nested.items);
+    expect(Object.getPrototypeOf(parsed.nullProto)).toBe(Object.prototype);
+
+    input.nested.items.push(99);
+    expect(parsed.nested.items).toEqual([1, 2]);
+    parsed.nested.items.push(42);
+    expect(input.nested.items).toEqual([1, 2, 99]);
+
+    // Changing getter on input to DecisionJsonSchema.parse() is evaluated once
+    let reads = 0;
+    const getterInput = {
+      get value() {
+        reads += 1;
+        return reads === 1 ? 'safe' : '\ud800';
+      },
+    };
+    expect(DecisionJsonSchema.parse(getterInput)).toEqual({ value: 'safe' });
+    expect(reads).toBe(1);
+  });
+
+  it('reads getter-backed question.criteria only once for choice and score questions', () => {
+    let choiceReads = 0;
+    const choiceQuestion = {
+      type: 'choice' as const,
+      instructions: 'Pick one',
+      get criteria() {
+        choiceReads += 1;
+        if (choiceReads === 1) return { yes: 'Approve', no: 'Reject' };
+        return JSON.parse('{"__proto__":{"polluted":true},"yes":"Approve","no":"Reject"}');
+      },
+    };
+    const validatedChoice = validateDecisionRequest(
+      { state: 'text', questions: { q: choiceQuestion } },
+      'criteria-getter',
+    );
+    expect(choiceReads).toBe(1);
+    expect(validatedChoice.questions.q.criteria).toEqual({ yes: 'Approve', no: 'Reject' });
+    expect(Object.hasOwn(validatedChoice.questions.q.criteria, '__proto__')).toBe(false);
+
+    let scoreReads = 0;
+    const scoreQuestion = {
+      type: 'score' as const,
+      instructions: 'Rate',
+      get criteria() {
+        scoreReads += 1;
+        if (scoreReads === 1) return ['Low', 'High'];
+        return { length: 2, 0: 'Low', 1: 'High' } as unknown as string[];
+      },
+    };
+    const validatedScore = validateDecisionRequest(
+      { state: 'text', questions: { s: scoreQuestion } },
+      'criteria-getter',
+    );
+    expect(scoreReads).toBe(1);
+    expect(validatedScore.questions.s.criteria).toEqual(['Low', 'High']);
+  });
+
+  it('snapshots accessor-backed definitions arrays without double-reading elements', async () => {
+    const defA = defineDecision({ name: 'alpha', questions: baseQuestions, model: 'model-a' });
+    const defB = defineDecision({ name: 'beta', questions: baseQuestions, model: 'model-b' });
+    let reads = 0;
+    const definitions: DecisionDefinition[] = [];
+    Object.defineProperty(definitions, '0', {
+      enumerable: true,
+      configurable: true,
+      get() {
+        reads += 1;
+        return reads === 1 ? defA : defB;
+      },
+    });
+    definitions.length = 1;
+
+    const seenModels: Array<string | undefined> = [];
+    const adapter: DecisionProviderAdapter = {
+      name: 'mock',
+      async decide(req) {
+        seenModels.push(req.model);
+        return makeSuccessResult('mock');
+      },
+    };
+    const hooks: DecisionRuntimeHooks = {
+      secure: (x) => x,
+      checkBudget: () => {},
+      record: async () => {},
+    };
+    const config = { providers: { mock: adapter }, defaultProvider: 'mock', definitions };
+
+    // First call must read index 0 only once (snapshot must hold defA, matching the registry)
+    await runDecision({ decision: 'alpha', state: 's' }, config, hooks);
+    expect(reads).toBe(1);
+    expect(seenModels).toEqual(['model-a']);
+
+    // Second call sees defB from the getter, invalidates the defA snapshot, and resolves defB
+    await runDecision({ decision: 'beta', state: 's' }, config, hooks);
+    expect(seenModels).toEqual(['model-a', 'model-b']);
   });
 
   it('handles aborted AbortSignal, slow adapter timeout, and dropped connection during runDecision', async () => {

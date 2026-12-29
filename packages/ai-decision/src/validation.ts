@@ -4,7 +4,6 @@ import { DecisionProviderError } from './errors/index.js';
 import {
   cloneMutableDecisionJson,
   cloneValidDecisionJson,
-  getValidatedFrozenJson,
   INVALID_JSON,
   isWellFormedString,
   jsonRecord,
@@ -65,15 +64,17 @@ function cloneValidQuestion(
   freeze: boolean,
 ): DecisionQuestion | typeof INVALID_JSON {
   if (!isPlainRecord(value)) return INVALID_JSON;
-  const type = value.type;
-  if (type !== 'choice' && type !== 'score' && type !== 'probability') return INVALID_JSON;
 
   // Validate strict key set and reject unexpected or inherited keys.
+  let hasType = false;
   let hasInstructions = false;
   let hasCriteria = false;
   for (const key in value) {
     if (!Object.hasOwn(value, key)) continue;
-    if (key === 'type') continue;
+    if (key === 'type') {
+      hasType = true;
+      continue;
+    }
     if (key === 'instructions') {
       hasInstructions = true;
       continue;
@@ -84,15 +85,19 @@ function cloneValidQuestion(
     }
     return INVALID_JSON;
   }
-  if (!hasInstructions) return INVALID_JSON;
+  if (!hasType || !hasInstructions) return INVALID_JSON;
+
+  const type = value.type;
+  if (type !== 'choice' && type !== 'score' && type !== 'probability') return INVALID_JSON;
 
   // Question root is container #1 (depth 0 -> children start at depth 1).
   const instructions = cloneValidDescription(value.instructions, 1, freeze);
   if (instructions === INVALID_JSON) return INVALID_JSON;
 
   if (type === 'choice') {
-    if (!hasCriteria || !isPlainRecord(value.criteria)) return INVALID_JSON;
+    if (!hasCriteria) return INVALID_JSON;
     const rawCriteria = value.criteria;
+    if (!isPlainRecord(rawCriteria)) return INVALID_JSON;
     const criteria: Record<string, DecisionDescription | null> = {};
     let count = 0;
     for (const key in rawCriteria) {
@@ -119,8 +124,9 @@ function cloneValidQuestion(
   }
 
   if (type === 'score') {
-    if (!hasCriteria || !Array.isArray(value.criteria)) return INVALID_JSON;
+    if (!hasCriteria) return INVALID_JSON;
     const rawCriteria = value.criteria;
+    if (!Array.isArray(rawCriteria)) return INVALID_JSON;
     const len = rawCriteria.length;
     if (len < 2 || len > 10) return INVALID_JSON;
     const criteria: DecisionDescription[] = new Array(len);
@@ -176,10 +182,16 @@ function cloneValidQuestions<Q extends DecisionQuestions>(
   value: unknown,
   freeze: boolean,
 ): { questions: Q; json: string; bytes: number } | typeof INVALID_JSON {
-  if (freeze && value !== null && typeof value === 'object') {
+  if (value !== null && typeof value === 'object') {
     const cached = validatedFrozenQuestions.get(value as object);
     if (cached !== undefined) {
-      return { questions: value as Q, json: cached.json, bytes: cached.bytes };
+      return {
+        questions: freeze
+          ? (value as Q)
+          : (cloneMutableDecisionJson(value as unknown as DecisionJson) as unknown as Q),
+        json: cached.json,
+        bytes: cached.bytes,
+      };
     }
   }
   if (!isPlainRecord(value)) return INVALID_JSON;
@@ -227,40 +239,12 @@ export function prepareDecisionQuestions<Q extends DecisionQuestions>(
 
 export interface PreparedDecisionRequest<Q extends DecisionQuestions = DecisionQuestions> {
   readonly request: DecisionRequest<Q>;
-  readonly stateJson: string;
   readonly stateBytes: number;
-  readonly questionsJson: string;
   readonly questionsBytes: number;
 }
 
-interface DispatchedRequestMeta {
-  readonly state: DecisionState;
-  readonly stateJson: string;
-  readonly stateBytes: number;
-  readonly model: string | undefined;
-  readonly timeoutMs: number | undefined;
-  readonly signal: AbortSignal | undefined;
-  readonly onRetry: DecisionRequest['onRetry'];
-}
-
-const validatedDispatchedRequests = new WeakMap<object, DispatchedRequestMeta>();
-
-function serializeValidatedState(state: DecisionState): { json: string; bytes: number } {
-  if (typeof state === 'string') {
-    const json = JSON.stringify(state);
-    return { json, bytes: Buffer.byteLength(json, 'utf8') };
-  }
-  const cached = getValidatedFrozenJson(state);
-  if (cached?.json !== undefined && cached.bytes !== undefined) {
-    return { json: cached.json, bytes: cached.bytes };
-  }
-  const json = JSON.stringify(state);
-  const bytes = Buffer.byteLength(json, 'utf8');
-  if (cached !== undefined) {
-    cached.json = json;
-    cached.bytes = bytes;
-  }
-  return { json, bytes };
+function measureValidatedStateBytes(state: DecisionState): number {
+  return Buffer.byteLength(JSON.stringify(state), 'utf8');
 }
 
 function validateModelOption(value: unknown): string | undefined | typeof INVALID_JSON {
@@ -297,9 +281,9 @@ function payloadSizeWithinLimit(
 }
 
 /**
- * Internal helper used by `runDecision()` that validates, snapshots, deeply freezes
- * `state` and `questions`, and caches serialized byte counts so downstream hooks,
- * budget estimation, adapters, and HTTP transport avoid redundant validation/serialization.
+ * Internal helper used by `runDecision()` that validates, snapshots into mutable clones
+ * (so `hooks.secure` and adapters can safely mutate in place), and measures UTF-8 byte
+ * counts once for both the 2 MiB size check and budget estimation.
  */
 export function prepareDecisionRequest<Q extends DecisionQuestions>(
   request: DecisionRequest<Q>,
@@ -311,27 +295,24 @@ export function prepareDecisionRequest<Q extends DecisionQuestions>(
       const timeoutMs = validateTimeoutOption(request.timeoutMs);
       const signal = validateSignalOption(request.signal);
       if (model !== INVALID_JSON && timeoutMs !== INVALID_JSON && signal !== INVALID_JSON) {
-        const stateResult = cloneValidDescription(request.state, 0, true);
+        const stateResult = cloneValidDescription(request.state, 0, false);
         if (stateResult !== INVALID_JSON) {
-          const questionsResult = cloneValidQuestions<Q>(request.questions, true);
+          const questionsResult = cloneValidQuestions<Q>(request.questions, false);
           if (questionsResult !== INVALID_JSON) {
-            const { json: stateJson, bytes: stateBytes } = serializeValidatedState(
-              stateResult.value,
-            );
+            const stateBytes = measureValidatedStateBytes(stateResult.value);
             if (payloadSizeWithinLimit(stateBytes, questionsResult.bytes, model)) {
+              const onRetry = request.onRetry;
               const prepared: DecisionRequest<Q> = {
                 state: stateResult.value,
                 questions: questionsResult.questions,
                 ...(model !== undefined ? { model } : {}),
                 ...(timeoutMs !== undefined ? { timeoutMs } : {}),
                 signal,
-                ...(typeof request.onRetry === 'function' ? { onRetry: request.onRetry } : {}),
+                ...(typeof onRetry === 'function' ? { onRetry } : {}),
               };
               return {
                 request: prepared,
-                stateJson,
                 stateBytes,
-                questionsJson: questionsResult.json,
                 questionsBytes: questionsResult.bytes,
               };
             }
@@ -347,15 +328,17 @@ export function prepareDecisionRequest<Q extends DecisionQuestions>(
 
 /**
  * Builds the adapter-owned request object passed to `provider.decide()`.
- * Shares the deeply-frozen validated `state` (zero copy for huge states) while giving
- * the adapter a fresh mutable clone of `questions` so adapter mutations cannot alter
- * the runtime's validation contract.
+ * Passes the mutable validated `state` snapshot directly (isolated from caller and
+ * `hooks.secure` and safe for adapter in-place operations like sorting) while giving
+ * the adapter a separate mutable clone of `questions` so adapter mutations cannot alter
+ * the runtime's private validation contract.
  */
 export function createDispatchedRequest<Q extends DecisionQuestions>(
   prepared: PreparedDecisionRequest<Q>,
 ): DecisionRequest<Q> {
-  const { request, stateJson, stateBytes } = prepared;
-  const dispatched: DecisionRequest<Q> = {
+  const { request } = prepared;
+  const onRetry = request.onRetry;
+  return {
     state: request.state,
     questions: cloneMutableDecisionJson(
       request.questions as unknown as DecisionJson,
@@ -363,82 +346,16 @@ export function createDispatchedRequest<Q extends DecisionQuestions>(
     ...(request.model !== undefined ? { model: request.model } : {}),
     ...(request.timeoutMs !== undefined ? { timeoutMs: request.timeoutMs } : {}),
     signal: request.signal,
-    ...(typeof request.onRetry === 'function' ? { onRetry: request.onRetry } : {}),
+    ...(typeof onRetry === 'function' ? { onRetry } : {}),
   };
-  validatedDispatchedRequests.set(dispatched, {
-    state: request.state,
-    stateJson,
-    stateBytes,
-    model: request.model,
-    timeoutMs: request.timeoutMs,
-    signal: request.signal,
-    onRetry: request.onRetry,
-  });
-  return dispatched;
 }
 
-/** Validates and snapshots JSON data before asynchronous transport work. */
+/** Validates and snapshots JSON data into a mutable copy before asynchronous transport work. */
 export function validateDecisionRequest<Q extends DecisionQuestions>(
   request: DecisionRequest<Q>,
   provider: string,
 ): DecisionRequest<Q> {
-  try {
-    if (request !== null && typeof request === 'object' && !Array.isArray(request)) {
-      // Fast path for adapter-dispatched requests whose `state` is already validated & deeply frozen.
-      const meta = validatedDispatchedRequests.get(request);
-      if (
-        meta !== undefined &&
-        request.state === meta.state &&
-        request.model === meta.model &&
-        request.timeoutMs === meta.timeoutMs &&
-        request.signal === meta.signal &&
-        request.onRetry === meta.onRetry &&
-        (typeof meta.state === 'string' || getValidatedFrozenJson(meta.state) !== undefined)
-      ) {
-        const questionsResult = cloneValidQuestions<Q>(request.questions, false);
-        if (
-          questionsResult !== INVALID_JSON &&
-          payloadSizeWithinLimit(meta.stateBytes, questionsResult.bytes, meta.model)
-        ) {
-          return {
-            state: meta.state,
-            questions: questionsResult.questions,
-            ...(meta.model !== undefined ? { model: meta.model } : {}),
-            ...(meta.timeoutMs !== undefined ? { timeoutMs: meta.timeoutMs } : {}),
-            signal: meta.signal,
-            ...(typeof request.onRetry === 'function' ? { onRetry: request.onRetry } : {}),
-          };
-        }
-      } else {
-        const model = validateModelOption(request.model);
-        const timeoutMs = validateTimeoutOption(request.timeoutMs);
-        const signal = validateSignalOption(request.signal);
-        if (model !== INVALID_JSON && timeoutMs !== INVALID_JSON && signal !== INVALID_JSON) {
-          const stateResult = cloneValidDescription(request.state, 0, false);
-          if (stateResult !== INVALID_JSON) {
-            const questionsResult = cloneValidQuestions<Q>(request.questions, false);
-            if (questionsResult !== INVALID_JSON) {
-              const stateJson = JSON.stringify(stateResult.value);
-              const stateBytes = Buffer.byteLength(stateJson, 'utf8');
-              if (payloadSizeWithinLimit(stateBytes, questionsResult.bytes, model)) {
-                return {
-                  state: stateResult.value,
-                  questions: questionsResult.questions,
-                  ...(model !== undefined ? { model } : {}),
-                  ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-                  signal,
-                  ...(typeof request.onRetry === 'function' ? { onRetry: request.onRetry } : {}),
-                };
-              }
-            }
-          }
-        }
-      }
-    }
-  } catch {
-    // Cyclic/deep objects are not JSON. Never include caller state in errors.
-  }
-  throw new DecisionProviderError(provider, 'invalid_request', 'Invalid decision request');
+  return prepareDecisionRequest(request, provider).request;
 }
 
 export function toSystemOneQuestions(questions: DecisionQuestions): Record<string, unknown> {
@@ -450,11 +367,16 @@ export function toSystemOneQuestions(questions: DecisionQuestions): Record<strin
   );
 }
 
-const DescriptionSchema = z.custom<DecisionDescription>((value): value is DecisionDescription => {
-  if (typeof value === 'string') return isWellFormedString(value);
-  if (value === null || typeof value !== 'object') return false;
-  return cloneValidDecisionJson(value, 0, false) !== INVALID_JSON;
-}, 'Expected a valid decision description');
+const DescriptionSchema: z.ZodType<DecisionDescription> = z
+  .custom<DecisionDescription>(() => true)
+  .transform((value, ctx): DecisionDescription => {
+    const cloned = cloneValidDescription(value, 0, false);
+    if (cloned === INVALID_JSON) {
+      ctx.addIssue({ code: 'custom', message: 'Expected a valid decision description' });
+      return z.NEVER;
+    }
+    return cloned.value;
+  });
 const ProbabilitySchema = z.number().finite().min(0).max(1);
 const DistributionSchema = jsonRecord(ProbabilitySchema);
 const AnswerSchema = z.discriminatedUnion('type', [

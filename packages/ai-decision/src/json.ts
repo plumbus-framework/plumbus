@@ -20,14 +20,6 @@ export interface ValidatedFrozenJsonMeta {
 
 const validatedFrozenJson = new WeakMap<object, ValidatedFrozenJsonMeta>();
 
-export function registerValidatedFrozenJson(value: object, meta: ValidatedFrozenJsonMeta): void {
-  validatedFrozenJson.set(value, meta);
-}
-
-export function getValidatedFrozenJson(value: object): ValidatedFrozenJsonMeta | undefined {
-  return validatedFrozenJson.get(value);
-}
-
 /**
  * Single-pass recursive validator enforcing strict JSON constraints:
  * - finite numbers, booleans, null, well-formed UTF-16 strings & keys
@@ -82,48 +74,66 @@ export function findDecisionJsonError(value: unknown, depth = 0): string | null 
   return null;
 }
 
-interface DepthTracker {
-  max: number;
+interface CloneState {
+  maxDepth: number;
+  error: string | null;
 }
 
 function cloneValidJsonNode(
   value: unknown,
   depth: number,
   freeze: boolean,
-  tracker: DepthTracker,
+  reuseFrozen: boolean,
+  state: CloneState,
 ): DecisionJson | typeof INVALID_JSON {
   if (value === null) return null;
   const type = typeof value;
   if (type === 'string') {
-    return isWellFormedString(value as string) ? (value as string) : INVALID_JSON;
+    if (isWellFormedString(value as string)) return value as string;
+    state.error = 'Invalid Unicode surrogate';
+    return INVALID_JSON;
   }
   if (type === 'number') {
-    return Number.isFinite(value as number) ? (value as number) : INVALID_JSON;
+    if (Number.isFinite(value as number)) return value as number;
+    state.error = 'Expected a finite number';
+    return INVALID_JSON;
   }
   if (type === 'boolean') return value as boolean;
-  if (type !== 'object') return INVALID_JSON;
+  if (type !== 'object') {
+    state.error = 'Expected a valid JSON value';
+    return INVALID_JSON;
+  }
 
   const obj = value as object;
-  if (freeze) {
+  if (reuseFrozen) {
     const cached = validatedFrozenJson.get(obj);
     if (cached !== undefined) {
       const total = depth + cached.containerDepth;
-      if (total > MAX_JSON_DEPTH) return INVALID_JSON;
-      if (total > tracker.max) tracker.max = total;
+      if (total > MAX_JSON_DEPTH) {
+        state.error = 'JSON nesting exceeds 64 levels';
+        return INVALID_JSON;
+      }
+      if (total > state.maxDepth) state.maxDepth = total;
       return obj as DecisionJson;
     }
   }
 
-  if (depth >= MAX_JSON_DEPTH) return INVALID_JSON;
+  if (depth >= MAX_JSON_DEPTH) {
+    state.error = 'JSON nesting exceeds 64 levels';
+    return INVALID_JSON;
+  }
   const nextDepth = depth + 1;
-  if (nextDepth > tracker.max) tracker.max = nextDepth;
+  if (nextDepth > state.maxDepth) state.maxDepth = nextDepth;
 
   if (Array.isArray(obj)) {
     const len = obj.length;
     const out: DecisionJson[] = new Array(len);
     for (let i = 0; i < len; i++) {
-      if (!(i in obj)) return INVALID_JSON;
-      const cloned = cloneValidJsonNode(obj[i], nextDepth, freeze, tracker);
+      if (!(i in obj)) {
+        state.error = 'Sparse arrays are not valid JSON';
+        return INVALID_JSON;
+      }
+      const cloned = cloneValidJsonNode(obj[i], nextDepth, freeze, reuseFrozen, state);
       if (cloned === INVALID_JSON) return INVALID_JSON;
       out[i] = cloned;
     }
@@ -132,6 +142,7 @@ function cloneValidJsonNode(
 
   const prototype = Object.getPrototypeOf(obj);
   if ((prototype !== Object.prototype && prototype !== null) || Object.hasOwn(obj, '__proto__')) {
+    state.error = 'Expected a plain JSON object without __proto__';
     return INVALID_JSON;
   }
 
@@ -139,8 +150,11 @@ function cloneValidJsonNode(
   const out: Record<string, DecisionJson> = {};
   for (const key in record) {
     if (!Object.hasOwn(record, key)) continue;
-    if (!isWellFormedString(key)) return INVALID_JSON;
-    const cloned = cloneValidJsonNode(record[key], nextDepth, freeze, tracker);
+    if (!isWellFormedString(key)) {
+      state.error = 'Invalid Unicode surrogate';
+      return INVALID_JSON;
+    }
+    const cloned = cloneValidJsonNode(record[key], nextDepth, freeze, reuseFrozen, state);
     if (cloned === INVALID_JSON) return INVALID_JSON;
     out[key] = cloned;
   }
@@ -151,16 +165,19 @@ function cloneValidJsonNode(
  * Single-pass validate + snapshot of any DecisionJson value.
  * When `freeze` is true, deeply freezes the cloned plain objects/arrays and
  * registers the root in `validatedFrozenJson` with its exact container depth.
+ * When `reuseFrozen` is true (defaulting to `freeze`), already-validated deeply-frozen
+ * subtrees are returned by reference without re-traversing them.
  */
 export function cloneValidDecisionJson(
   value: unknown,
   depth = 0,
   freeze = false,
+  reuseFrozen = freeze,
 ): { value: DecisionJson; containerDepth: number } | typeof INVALID_JSON {
-  const tracker: DepthTracker = { max: depth };
-  const cloned = cloneValidJsonNode(value, depth, freeze, tracker);
+  const state: CloneState = { maxDepth: depth, error: null };
+  const cloned = cloneValidJsonNode(value, depth, freeze, reuseFrozen, state);
   if (cloned === INVALID_JSON) return INVALID_JSON;
-  const containerDepth = tracker.max - depth;
+  const containerDepth = state.maxDepth - depth;
   if (freeze && cloned !== null && typeof cloned === 'object' && !validatedFrozenJson.has(cloned)) {
     validatedFrozenJson.set(cloned, { containerDepth });
   }
@@ -247,11 +264,27 @@ export function jsonRecord<T extends z.ZodTypeAny>(schema: T) {
     .pipe(z.record(UnicodeString, schema));
 }
 
-/** Plain JSON with finite numbers, valid Unicode, and at most 64 nested containers. */
-export const DecisionJsonSchema: z.ZodType<DecisionJson> = z.custom<DecisionJson>(
+/** Non-cloning validator for JSON values freshly created by JSON.parse. */
+const DecisionParsedJsonSchema: z.ZodType<DecisionJson> = z.custom<DecisionJson>(
   (value): value is DecisionJson => findDecisionJsonError(value) === null,
   (value) => ({ message: findDecisionJsonError(value) ?? 'Invalid JSON value' }),
 );
+
+/** Plain JSON with finite numbers, valid Unicode, and at most 64 nested containers. */
+export const DecisionJsonSchema: z.ZodType<DecisionJson> = z
+  .custom<DecisionJson>(() => true)
+  .transform((value, context): DecisionJson => {
+    const state: CloneState = { maxDepth: 0, error: null };
+    const cloned = cloneValidJsonNode(value, 0, false, false, state);
+    if (cloned === INVALID_JSON) {
+      context.addIssue({
+        code: 'custom',
+        message: state.error ?? 'Invalid JSON value',
+      });
+      return z.NEVER;
+    }
+    return cloned;
+  });
 
 interface JsonTextFrame {
   kind: 1 | 2; // 1 = object, 2 = array
@@ -365,4 +398,4 @@ export const DecisionJsonTextSchema = z
     }
     return value;
   })
-  .pipe(DecisionJsonSchema);
+  .pipe(DecisionParsedJsonSchema);

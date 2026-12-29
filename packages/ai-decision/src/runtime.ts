@@ -32,11 +32,13 @@ const definitionsCache = new WeakMap<readonly DecisionDefinition[], CachedDefini
 function getDefinitionsRegistry(
   definitions: readonly DecisionDefinition[] | undefined,
 ): DecisionRegistry | undefined {
-  if (!definitions || definitions.length === 0) return undefined;
+  if (!definitions) return undefined;
+  const len = definitions.length;
+  if (len === 0) return undefined;
   const cached = definitionsCache.get(definitions);
-  if (cached !== undefined && cached.snapshot.length === definitions.length) {
+  if (cached !== undefined && cached.snapshot.length === len) {
     let same = true;
-    for (let i = 0; i < definitions.length; i++) {
+    for (let i = 0; i < len; i++) {
       if (cached.snapshot[i] !== definitions[i]) {
         same = false;
         break;
@@ -46,14 +48,18 @@ function getDefinitionsRegistry(
   }
 
   const registry = new DecisionRegistry();
+  const snapshot: DecisionDefinition[] = [];
   let allFrozenValidated = true;
-  for (let i = 0; i < definitions.length; i++) {
+  const currentLen = definitions.length;
+  if (currentLen === 0) return undefined;
+  for (let i = 0; i < currentLen; i++) {
     const def = definitions[i] as DecisionDefinition;
     if (!isValidatedDefinition(def)) allFrozenValidated = false;
+    snapshot.push(def);
     registry.register(def);
   }
   if (allFrozenValidated) {
-    definitionsCache.set(definitions, { snapshot: definitions.slice(), registry });
+    definitionsCache.set(definitions, { snapshot, registry });
   }
   return registry;
 }
@@ -106,22 +112,6 @@ function parseCallMeta(call: unknown): ParsedCallMeta | null {
   return { provider, model, decision, questions };
 }
 
-function isUnchangedSecureResult(
-  secured: unknown,
-  expectedState: DecisionState,
-  expectedQuestions: DecisionQuestions,
-): boolean {
-  if (!isObjectRecord(secured)) return false;
-  const proto = Object.getPrototypeOf(secured);
-  if (proto !== Object.prototype && proto !== null) return false;
-  if (secured.state !== expectedState || secured.questions !== expectedQuestions) return false;
-  for (const key in secured) {
-    if (!Object.hasOwn(secured, key)) continue;
-    if (key !== 'state' && key !== 'questions') return false;
-  }
-  return true;
-}
-
 export async function runDecision<Q extends DecisionQuestions>(
   call: DecisionCall<Q>,
   config: DecisionRuntimeConfig | undefined,
@@ -145,7 +135,7 @@ export async function runDecision<Q extends DecisionQuestions>(
               : config.registry
                 ? config.registry.get(parsedCall.decision)
                 : new DecisionRegistry().get(parsedCall.decision)
-            : (call.decision as DecisionDefinition),
+            : (parsedCall.decision as unknown as DecisionDefinition),
         );
   const providerKey = parsedCall.provider ?? definition?.provider ?? config.defaultProvider;
   const provider =
@@ -182,7 +172,7 @@ export async function runDecision<Q extends DecisionQuestions>(
   const prepared = prepareDecisionRequest(
     {
       state: state as DecisionState,
-      questions: (definition?.questions ?? call.questions) as Q,
+      questions: (definition?.questions ?? parsedCall.questions) as Q,
       model,
       signal: call.signal,
       timeoutMs: call.timeoutMs,
@@ -193,16 +183,10 @@ export async function runDecision<Q extends DecisionQuestions>(
     state: prepared.request.state,
     questions: prepared.request.questions,
   });
-  const finalPrepared = isUnchangedSecureResult(
-    secured,
-    prepared.request.state,
-    prepared.request.questions,
-  )
-    ? prepared
-    : prepareDecisionRequest(
-        { ...prepared.request, ...secured } as DecisionRequest<Q>,
-        providerName,
-      );
+  const finalPrepared = prepareDecisionRequest(
+    { ...prepared.request, ...secured } as DecisionRequest<Q>,
+    providerName,
+  );
   const input = finalPrepared.request;
   if (input.signal?.aborted)
     throw new DecisionProviderError(
