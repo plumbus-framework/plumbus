@@ -600,6 +600,100 @@ describe('generateAuthStore', () => {
     expect(lockNames.length).toBeGreaterThanOrEqual(2);
     expect(lockNames.every((n) => n === 'plumbus:auth-store')).toBe(true);
   });
+
+  it('contacts /api/auth/refresh when a reissued token is refreshed again instead of short-circuiting a rotation cycle', async () => {
+    const file = generateAuthStore({
+      appName: 'Demo',
+      apiBaseUrl: 'https://api.example.com',
+      registryEntries: [],
+    });
+    const js = ts.transpileModule(file.content, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+
+    const backing: Record<string, unknown> = {
+      plumbus_auth_token: 'tok-a',
+      plumbus_auth_user: { id: 'user-a' },
+    };
+
+    const browserMock = {
+      storage: {
+        local: {
+          async get(keys: string | string[]) {
+            const list = Array.isArray(keys) ? keys : [keys];
+            const out: Record<string, unknown> = {};
+            for (const k of list) {
+              if (k in backing) out[k] = backing[k];
+            }
+            return out;
+          },
+          async set(items: Record<string, unknown>) {
+            Object.assign(backing, items);
+          },
+          async remove(keys: string | string[]) {
+            for (const k of Array.isArray(keys) ? keys : [keys]) {
+              delete backing[k];
+            }
+          },
+        },
+      },
+    };
+
+    const seenRefreshAuth: string[] = [];
+    const responses = ['tok-a2', 'tok-a', 'tok-a3', 'tok-a3', 'tok-a4'];
+    const store: Record<string, (...args: unknown[]) => Promise<unknown>> = {};
+    new Function('exports', 'browser', 'fetch', js)(
+      store,
+      browserMock,
+      async (_url: string, init?: { headers?: Record<string, string> }) => {
+        seenRefreshAuth.push(init?.headers?.Authorization ?? '');
+        const nextToken = responses.shift() ?? 'tok-unexpected';
+        return new Response(JSON.stringify({ token: nextToken, user: { id: 'user-a' } }), {
+          status: 200,
+        });
+      },
+    );
+
+    // 1) tok-a -> tok-a2
+    expect(await store.refreshAuthForToken?.('tok-a')).toEqual({
+      status: 'refreshed',
+      token: 'tok-a2',
+      user: { id: 'user-a' },
+    });
+    // 2) tok-a2 -> tok-a (backend reissues tok-a)
+    expect(await store.refreshAuthForToken?.('tok-a2')).toEqual({
+      status: 'refreshed',
+      token: 'tok-a',
+      user: { id: 'user-a' },
+    });
+    // 3) Refreshing reissued tok-a MUST contact /api/auth/refresh (3rd fetch call), not short-circuit locally
+    expect(await store.refreshAuthForToken?.('tok-a')).toEqual({
+      status: 'refreshed',
+      token: 'tok-a3',
+      user: { id: 'user-a' },
+    });
+    // 4) Same-token refresh (tok-a3 -> tok-a3) must not insert a self-loop
+    expect(await store.refreshAuthForToken?.('tok-a3')).toEqual({
+      status: 'refreshed',
+      token: 'tok-a3',
+      user: { id: 'user-a' },
+    });
+    // 5) Subsequent refresh of tok-a3 must still contact /api/auth/refresh
+    expect(await store.refreshAuthForToken?.('tok-a3')).toEqual({
+      status: 'refreshed',
+      token: 'tok-a4',
+      user: { id: 'user-a' },
+    });
+
+    expect(seenRefreshAuth).toEqual([
+      'Bearer tok-a',
+      'Bearer tok-a2',
+      'Bearer tok-a',
+      'Bearer tok-a3',
+      'Bearer tok-a3',
+    ]);
+    expect(await store.authHeaders?.()).toEqual({ Authorization: 'Bearer tok-a4' });
+  });
 });
 
 describe('generateBackground', () => {
@@ -1496,6 +1590,310 @@ describe('generateBackground', () => {
     const r4 = await p4;
     expect(r4).toEqual({ ok: true, data: { tag: 'req4', tokenUsed: 'Bearer tok-a3' } });
     expect(seenRefreshAuth).toEqual(['Bearer tok-a', 'Bearer tok-a2']);
+  });
+
+  it('does not let a retrying 401 clear storage or cancel an active downstream tok-a2 -> tok-a3 refresh', async () => {
+    const authStoreFile = generateAuthStore({
+      appName: 'Demo',
+      apiBaseUrl: 'https://api.example.com',
+      registryEntries: [{ messageKey: 'listItems', exportName: 'listItems' }],
+    });
+    const backgroundFile = generateBackground({
+      appName: 'Demo',
+      apiBaseUrl: 'https://api.example.com',
+      registryEntries: [{ messageKey: 'listItems', exportName: 'listItems' }],
+    });
+
+    const authStoreJs = ts.transpileModule(authStoreFile.content, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+    const backgroundJs = ts.transpileModule(backgroundFile.content, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+
+    const createDeferred = <T>() => {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    };
+
+    const backing: Record<string, unknown> = {
+      plumbus_auth_token: 'tok-a',
+      plumbus_auth_user: { id: 'user-a' },
+    };
+
+    type MessageListener = (
+      message: unknown,
+      sender: unknown,
+      sendResponse: (response: unknown) => void,
+    ) => unknown;
+    let listener: MessageListener | null = null;
+
+    const req1RetryStarted = createDeferred<void>();
+    const req1RetryGate = createDeferred<void>();
+    const fetchA2Started = createDeferred<void>();
+    const fetchA2Gate = createDeferred<Response>();
+    const seenRefreshAuth: string[] = [];
+
+    const browserMock = {
+      storage: {
+        local: {
+          async get(keys: string | string[]) {
+            const list = Array.isArray(keys) ? keys : [keys];
+            const out: Record<string, unknown> = {};
+            for (const k of list) {
+              if (k in backing) out[k] = backing[k];
+            }
+            return out;
+          },
+          async set(items: Record<string, unknown>) {
+            Object.assign(backing, items);
+          },
+          async remove(keys: string | string[]) {
+            for (const k of Array.isArray(keys) ? keys : [keys]) {
+              delete backing[k];
+            }
+          },
+        },
+      },
+      runtime: {
+        onMessage: {
+          addListener(fn: MessageListener) {
+            listener = fn;
+          },
+        },
+      },
+    };
+
+    const authStore: Record<string, (...args: unknown[]) => Promise<unknown>> = {};
+    new Function('exports', 'browser', 'fetch', authStoreJs)(
+      authStore,
+      browserMock,
+      async (_url: string, init?: { headers?: Record<string, string> }) => {
+        const auth = init?.headers?.Authorization ?? '';
+        seenRefreshAuth.push(auth);
+        if (auth === 'Bearer tok-a') {
+          return new Response(JSON.stringify({ token: 'tok-a2', user: { id: 'user-a' } }), {
+            status: 200,
+          });
+        }
+        if (auth === 'Bearer tok-a2') {
+          fetchA2Started.resolve();
+          return fetchA2Gate.promise;
+        }
+        return new Response('{}', { status: 401 });
+      },
+    );
+
+    const clientImpl = async (input: unknown, options: { headers?: Record<string, string> }) => {
+      const auth = options.headers?.Authorization ?? '';
+      const tag = (input as { tag?: string })?.tag ?? 'req';
+      if (tag === 'req1' && auth === 'Bearer tok-a') {
+        throw { status: 401, code: 'UNAUTHORIZED', message: 'Token A expired' };
+      }
+      if (tag === 'req1' && auth === 'Bearer tok-a2') {
+        req1RetryStarted.resolve();
+        await req1RetryGate.promise;
+        throw { status: 401, code: 'UNAUTHORIZED', message: 'Token A2 expired' };
+      }
+      if (tag === 'req2' && auth === 'Bearer tok-a2') {
+        throw { status: 401, code: 'UNAUTHORIZED', message: 'Token A2 expired' };
+      }
+      return { tag, tokenUsed: auth };
+    };
+
+    const bgExports: { default?: () => void } = {};
+    const req = (id: string) => {
+      if (id === 'wxt/utils/define-background') {
+        return { defineBackground: (fn: () => void) => fn };
+      }
+      if (id === '../src/client/api.js') return { listItems: clientImpl };
+      if (id === '../src/auth-store.js') return authStore;
+      if (id === '../src/invoke.js') return { INVOKE_MESSAGE_TYPE: 'plumbus:invoke' };
+      throw new Error(`Unexpected import: ${id}`);
+    };
+    new Function('exports', 'require', 'browser', backgroundJs)(bgExports, req, browserMock);
+    bgExports.default?.();
+
+    const invokeBackground = (input: unknown) =>
+      new Promise<Record<string, unknown>>((resolve) => {
+        listener?.({ type: 'plumbus:invoke', messageKey: 'listItems', input }, {}, (resp) =>
+          resolve(resp as Record<string, unknown>),
+        );
+      });
+
+    // req1 refreshes tok-a -> tok-a2 and pauses while retrying with tok-a2
+    const p1 = invokeBackground({ tag: 'req1' });
+    await req1RetryStarted.promise;
+
+    // req2 starts with tok-a2, gets 401, and starts an in-flight tok-a2 -> tok-a3 refresh
+    const p2 = invokeBackground({ tag: 'req2' });
+    await fetchA2Started.promise;
+
+    // req1's retry with tok-a2 now fails 401 -> calls clearAuthIfToken('tok-a2')
+    // It MUST NOT clear storage or cancel the in-flight tok-a2 -> tok-a3 refresh
+    req1RetryGate.resolve();
+    const r1 = await p1;
+    expect(r1).toEqual({
+      ok: false,
+      error: { code: 'UNAUTHORIZED', message: 'Token A2 expired', status: 401 },
+    });
+    expect(await authStore.authHeaders?.()).toEqual({ Authorization: 'Bearer tok-a2' });
+
+    // Downstream tok-a2 -> tok-a3 refresh completes cleanly with tok-a3 stored and req2 succeeding
+    fetchA2Gate.resolve(
+      new Response(JSON.stringify({ token: 'tok-a3', user: { id: 'user-a' } }), { status: 200 }),
+    );
+    const r2 = await p2;
+    expect(r2).toEqual({ ok: true, data: { tag: 'req2', tokenUsed: 'Bearer tok-a3' } });
+    expect(await authStore.getAuthState?.()).toEqual({
+      status: 'authenticated',
+      token: 'tok-a3',
+      user: { id: 'user-a' },
+    });
+    expect(seenRefreshAuth).toEqual(['Bearer tok-a', 'Bearer tok-a2']);
+  });
+
+  it('bumps authGeneration when a rejected refresh clears storage so a delayed initial storage read returns AUTH_EXPIRED without a duplicate refresh', async () => {
+    const authStoreFile = generateAuthStore({
+      appName: 'Demo',
+      apiBaseUrl: 'https://api.example.com',
+      registryEntries: [{ messageKey: 'listItems', exportName: 'listItems' }],
+    });
+    const backgroundFile = generateBackground({
+      appName: 'Demo',
+      apiBaseUrl: 'https://api.example.com',
+      registryEntries: [{ messageKey: 'listItems', exportName: 'listItems' }],
+    });
+
+    const authStoreJs = ts.transpileModule(authStoreFile.content, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+    const backgroundJs = ts.transpileModule(backgroundFile.content, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+
+    const createDeferred = <T>() => {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    };
+
+    const backing: Record<string, unknown> = {
+      plumbus_auth_token: 'tok-a',
+      plumbus_auth_user: { id: 'user-a' },
+    };
+
+    type MessageListener = (
+      message: unknown,
+      sender: unknown,
+      sendResponse: (response: unknown) => void,
+    ) => unknown;
+    let listener: MessageListener | null = null;
+    let fullReadCount = 0;
+    const caller1ReadStarted = createDeferred<void>();
+    const caller1ReadGate = createDeferred<void>();
+    let refreshCalls = 0;
+
+    const browserMock = {
+      storage: {
+        local: {
+          async get(keys: string | string[]) {
+            const list = Array.isArray(keys) ? keys : [keys];
+            const snapshot: Record<string, unknown> = {};
+            for (const k of list) {
+              if (k in backing) snapshot[k] = backing[k];
+            }
+            const isFullRead =
+              list.includes('plumbus_auth_token') && list.includes('plumbus_auth_user');
+            if (isFullRead) {
+              fullReadCount += 1;
+              if (fullReadCount === 1) {
+                caller1ReadStarted.resolve();
+                await caller1ReadGate.promise;
+                return snapshot;
+              }
+            }
+            return snapshot;
+          },
+          async set(items: Record<string, unknown>) {
+            Object.assign(backing, items);
+          },
+          async remove(keys: string | string[]) {
+            for (const k of Array.isArray(keys) ? keys : [keys]) {
+              delete backing[k];
+            }
+          },
+        },
+      },
+      runtime: {
+        onMessage: {
+          addListener(fn: MessageListener) {
+            listener = fn;
+          },
+        },
+      },
+    };
+
+    const authStore: Record<string, (...args: unknown[]) => Promise<unknown>> = {};
+    new Function('exports', 'browser', 'fetch', authStoreJs)(authStore, browserMock, async () => {
+      refreshCalls += 1;
+      return new Response('{}', { status: 401 });
+    });
+
+    const clientImpl = async () => {
+      throw { status: 401, code: 'UNAUTHORIZED', message: 'Token expired' };
+    };
+
+    const bgExports: { default?: () => void } = {};
+    const req = (id: string) => {
+      if (id === 'wxt/utils/define-background') {
+        return { defineBackground: (fn: () => void) => fn };
+      }
+      if (id === '../src/client/api.js') return { listItems: clientImpl };
+      if (id === '../src/auth-store.js') return authStore;
+      if (id === '../src/invoke.js') return { INVOKE_MESSAGE_TYPE: 'plumbus:invoke' };
+      throw new Error(`Unexpected import: ${id}`);
+    };
+    new Function('exports', 'require', 'browser', backgroundJs)(bgExports, req, browserMock);
+    bgExports.default?.();
+
+    const invokeBackground = (input: unknown) =>
+      new Promise<Record<string, unknown>>((resolve) => {
+        listener?.({ type: 'plumbus:invoke', messageKey: 'listItems', input }, {}, (resp) =>
+          resolve(resp as Record<string, unknown>),
+        );
+      });
+
+    const expectedExpired = {
+      ok: false,
+      error: {
+        code: 'AUTH_EXPIRED',
+        message: 'Session expired — log in again',
+        status: 401,
+      },
+    };
+
+    // Caller 1 starts and suspends inside its initial storage.get returning tok-a
+    const p1 = invokeBackground({ tag: 'caller1' });
+    await caller1ReadStarted.promise;
+
+    // Caller 2's refresh for tok-a receives 401, clears storage, and bumps authGeneration
+    const r2 = await invokeBackground({ tag: 'caller2' });
+    expect(r2).toEqual(expectedExpired);
+    expect(refreshCalls).toBe(1);
+    expect(await authStore.getAuthState?.()).toEqual({ status: 'anonymous' });
+    await new Promise((r) => setTimeout(r, 0));
+
+    // Caller 1 resumes with its stale tok-a snapshot -> returns AUTH_EXPIRED with ZERO duplicate refresh calls
+    caller1ReadGate.resolve();
+    const r1 = await p1;
+    expect(r1).toEqual(expectedExpired);
+    expect(refreshCalls).toBe(1);
   });
 });
 

@@ -55,6 +55,7 @@ function resetRefreshTracking(): void {
 }
 
 function recordRotation(fromToken: string, toToken: string, user?: unknown): void {
+  rotatedFromTo.delete(toToken);
   if (fromToken === toToken) return;
   rotatedFromTo.delete(fromToken);
   rotatedFromTo.set(fromToken, { token: toToken, user });
@@ -75,10 +76,11 @@ function resolveRotatedTarget(fromToken: string): RotatedTarget | null {
     if (!next) break;
     current = next;
   }
-  return current;
+  return current.token === fromToken ? null : current;
 }
 
 function isRotatedFromTo(fromToken: string, toToken: string): RotatedTarget | null {
+  if (fromToken === toToken) return null;
   let current = rotatedFromTo.get(fromToken);
   const visited = new Set<string>([fromToken]);
   while (current) {
@@ -234,8 +236,20 @@ export async function clearAuthIfToken(expectedToken: string): Promise<boolean> 
     if (startGeneration !== authGeneration) {
       return false;
     }
+    if (
+      findActiveFlightForLineage(expectedToken, startGeneration) ||
+      resolveRotatedTarget(expectedToken)
+    ) {
+      return false;
+    }
     const currentToken = await readTokenRaw();
     if (currentToken !== expectedToken || startGeneration !== authGeneration) {
+      return false;
+    }
+    if (
+      findActiveFlightForLineage(expectedToken, startGeneration) ||
+      resolveRotatedTarget(expectedToken)
+    ) {
       return false;
     }
     authGeneration += 1;
@@ -307,6 +321,8 @@ async function clearRefreshOnFailure(
       return null;
     }
     if (!current.token) {
+      authGeneration += 1;
+      resetRefreshTracking();
       return { outcome: 'expired', state: { status: 'anonymous' } };
     }
     if (current.token !== startToken) {
@@ -327,7 +343,8 @@ async function clearRefreshOnFailure(
       needsPostLockRead = true;
       return null;
     }
-    rotatedFromTo.clear();
+    authGeneration += 1;
+    resetRefreshTracking();
     return {
       outcome: 'expired',
       state: { status: 'expired', token: startToken, user: startUser },
@@ -378,6 +395,8 @@ async function refreshAuthOnce(
       return null;
     }
     if (!current.token) {
+      authGeneration += 1;
+      resetRefreshTracking();
       return { outcome: 'expired', state: { status: 'anonymous' } };
     }
     if (current.token !== token) {
