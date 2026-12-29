@@ -96,7 +96,7 @@ describe('in-memory task session binding', () => {
     expect(getTaskSessionBindingStats().boundTasks).toBe(0);
   });
 
-  it('caps bindings retained for evicted sessions process-wide (oldest first)', async () => {
+  it('caps bindings retained for evicted sessions process-wide (earliest evicted first)', async () => {
     configureTaskSessionBindingsForTests({ maxEvicted: 2 });
     for (const [session, task] of [
       ['s1', 'a'],
@@ -156,6 +156,84 @@ describe('in-memory task session binding', () => {
     dropTaskBinding('t4');
     dropTaskBinding('missing');
     expect(getTaskSessionBindingStats()).toEqual({ boundTasks: 0, trackedSessions: 0 });
+    expect(checkTaskSessionBindingInvariantsForTests()).toEqual({
+      ok: true,
+      errors: [],
+      evictedCount: 0,
+      terminalDeliveredCount: 0,
+      terminalOtherCount: 0,
+    });
+  });
+
+  it('does not mark a re-reserved binding terminal when a stale liveAmong resolves', async () => {
+    // 1. Same-session re-reservation while liveAmong is in flight.
+    configureTaskSessionBindingsForTests({ maxPerSession: 2 });
+    await bind('s1', 't1');
+    await bind('s1', 't2');
+
+    let resolveSameSession!: (live: Set<string>) => void;
+    let seenSameSessionIds: string[] = [];
+    const deferredSameSession = (ids: string[]) => {
+      seenSameSessionIds = ids;
+      return new Promise<Set<string>>((resolve) => {
+        resolveSameSession = resolve;
+      });
+    };
+
+    const pendingSameSession = reserveTaskBinding('s1', 't3', deferredSameSession);
+    expect(seenSameSessionIds).toEqual(['t1', 't2']);
+
+    // While liveAmong is awaiting, t1 is dropped and re-reserved as a fresh live binding on s1.
+    dropTaskBinding('t1');
+    expect(await bind('s1', 't1')).toBe(true);
+
+    // Stale liveAmong reports only t2 as live (old t1 finished).
+    resolveSameSession(new Set(['t2']));
+
+    // The newly re-reserved t1 must NOT be marked terminal or released; s1 remains at capacity.
+    expect(await pendingSameSession).toBe(false);
+    expect(isTaskVisibleToSession('t1', 's1')).toBe(true);
+    expect(isTaskVisibleToSession('t1', 'other')).toBe(false);
+    expect(isTaskVisibleToSession('t2', 'other')).toBe(false);
+    expect(getTaskSessionBindingStats()).toEqual({ boundTasks: 2, trackedSessions: 1 });
+    expect(checkTaskSessionBindingInvariantsForTests()).toEqual({
+      ok: true,
+      errors: [],
+      evictedCount: 0,
+      terminalDeliveredCount: 0,
+      terminalOtherCount: 0,
+    });
+
+    // 2. Cross-session re-reservation while liveAmong is in flight.
+    configureTaskSessionBindingsForTests({ maxPerSession: 1, reset: true });
+    await bind('s1', 'shared-id');
+
+    let resolveCrossSession!: (live: Set<string>) => void;
+    let seenCrossSessionIds: string[] = [];
+    const deferredCrossSession = (ids: string[]) => {
+      seenCrossSessionIds = ids;
+      return new Promise<Set<string>>((resolve) => {
+        resolveCrossSession = resolve;
+      });
+    };
+
+    const pendingCrossSession = reserveTaskBinding('s1', 's1-next', deferredCrossSession);
+    expect(seenCrossSessionIds).toEqual(['shared-id']);
+
+    // s1 drops shared-id, and s2 reserves the same taskId as a brand-new live binding.
+    dropTaskBinding('shared-id');
+    expect(await bind('s2', 'shared-id')).toBe(true);
+
+    // Stale liveAmong claims shared-id is no longer live.
+    resolveCrossSession(new Set());
+
+    // s1 had its slot freed by dropTaskBinding so s1-next succeeds,
+    // while s2's fresh binding for shared-id must remain live (non-terminal).
+    expect(await pendingCrossSession).toBe(true);
+    expect(isTaskVisibleToSession('shared-id', 's2')).toBe(true);
+    expect(isTaskVisibleToSession('shared-id', 's1')).toBe(false);
+    expect(await bind('s2', 's2-blocked', allLive)).toBe(false);
+    expect(getTaskSessionBindingStats()).toEqual({ boundTasks: 2, trackedSessions: 2 });
     expect(checkTaskSessionBindingInvariantsForTests()).toEqual({
       ok: true,
       errors: [],
@@ -656,7 +734,7 @@ describe('in-memory task session binding', () => {
       const actualOwner = isTaskVisibleToSession(tid, owner);
       const expectedOwner =
         !ob || (ob.evicted && now >= ob.expiresAt) ? true : ob.sessionId === owner;
-      if (ob && ob.evicted && now >= ob.expiresAt) oracle.delete(tid);
+      if (ob?.evicted && now >= ob.expiresAt) oracle.delete(tid);
       expect(actualOwner, `final owner visibility ${tid}`).toBe(expectedOwner);
 
       const actualNone = isTaskVisibleToSession(tid, undefined);

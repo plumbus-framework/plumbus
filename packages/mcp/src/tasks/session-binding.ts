@@ -17,18 +17,19 @@
  * Bounded: a session holds at most {@link MAX_LIVE_TASKS_PER_SESSION} bindings by default
  * (`McpServerConfig.maxLiveTasksPerSession`). At the cap,
  * terminal bindings are released — never a live one — first those whose outcome the session
- * already collected (`tasks/result`, or `tasks/get` of a failed/cancelled task), then the
- * oldest other terminal ones; unfinished queued tasks are first re-read from their rows (all
- * of them, by id), since a worker finishes them. If every binding is live the new task is
- * refused. Bindings of evicted sessions are capped process-wide
- * ({@link MAX_RETAINED_EVICTED_BINDINGS}, oldest released first).
+ * already collected (`tasks/result`, or `tasks/get` of a failed/cancelled task) in collection
+ * order, then other terminal ones in terminal transition order (the order the server learned
+ * they finished); unfinished queued tasks are first re-read from their rows (all of them, by
+ * id), since a worker finishes them. If every binding is live the new task is refused.
+ * Bindings of evicted sessions are capped process-wide
+ * ({@link MAX_RETAINED_EVICTED_BINDINGS}, earliest evicted released first).
  */
 
 /** Most unfinished tasks one session may hold (finished ones are released at the cap). */
 export const MAX_LIVE_TASKS_PER_SESSION = 1_000;
 /** How long the tasks of a force-evicted session stay hidden from other sessions. */
 export const DEFAULT_TASK_SESSION_BINDING_TTL_MS = 24 * 60 * 60 * 1000;
-/** Process-wide cap on bindings retained for evicted sessions (oldest released first). */
+/** Process-wide cap on bindings retained for evicted sessions (earliest evicted released first). */
 export const MAX_RETAINED_EVICTED_BINDINGS = 100_000;
 const SWEEP_INTERVAL_MS = 60_000;
 
@@ -49,9 +50,9 @@ interface Binding {
 interface SessionBucket {
   /** All bound task ids for this session (insertion order = creation order). */
   all: Set<string>;
-  /** Terminal & delivered task ids for this session (released first at the cap). */
+  /** Terminal & delivered task ids for this session (released first at the cap, in collection order). */
   terminalDelivered: Set<string>;
-  /** Terminal & undelivered task ids for this session (released second at the cap). */
+  /** Terminal & undelivered task ids for this session (released second at the cap, in terminal transition order). */
   terminalOther: Set<string>;
 }
 
@@ -105,7 +106,8 @@ function sweep(now: number): void {
 
 /**
  * Release terminal bindings of `bucket` until the session is below its cap: collected ones
- * first, then the oldest other terminal ones. Live bindings are never released.
+ * first (in collection order), then other terminal ones (in terminal transition order).
+ * Live bindings are never released.
  */
 function releaseTerminal(bucket: SessionBucket, max: number): void {
   if (bucket.all.size < max) return;
@@ -140,14 +142,20 @@ export async function reserveTaskBinding(
   if (bucket && bucket.all.size >= max) {
     releaseTerminal(bucket, max);
     if (bucket.all.size >= max) {
-      const unknown: string[] = [];
+      const unknownBindings = new Map<string, Binding>();
       for (const id of bucket.all) {
         const binding = bindings.get(id);
-        if (binding?.created === true && !binding.terminal) unknown.push(id);
+        if (binding?.created === true && !binding.terminal) {
+          unknownBindings.set(id, binding);
+        }
       }
       try {
-        const live = await liveAmong(unknown);
-        for (const id of unknown) if (!live.has(id)) markTaskTerminal(id);
+        const live = await liveAmong([...unknownBindings.keys()]);
+        for (const [id, captured] of unknownBindings) {
+          if (!live.has(id) && bindings.get(id) === captured) {
+            markTaskTerminal(id);
+          }
+        }
       } catch {
         /* fail closed: nothing reclaimed */
       }
@@ -237,7 +245,7 @@ export function releaseSessionBindings(sessionId: string): void {
 /**
  * Forced eviction: keep the session's tasks hidden from every other session until they
  * expire, `retentionMs` after now (default {@link DEFAULT_TASK_SESSION_BINDING_TTL_MS}).
- * Retained bindings are capped process-wide (oldest released first).
+ * Retained bindings are capped process-wide (earliest evicted released first).
  */
 export function abandonSessionBindings(sessionId: string, retentionMs?: number): void {
   const bucket = bySession.get(sessionId);
