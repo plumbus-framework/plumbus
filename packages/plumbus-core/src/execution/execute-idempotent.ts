@@ -39,6 +39,7 @@ import {
   executeCapability,
   recordAudit,
 } from './capability-executor.js';
+import { fastSafeParse } from './fast-validator.js';
 import { shouldUseTransactionalOutbox } from './transactional-outbox.js';
 
 /** Longest idempotency key accepted (characters). */
@@ -940,7 +941,7 @@ export async function runIdempotent<T>(
   // Invalid input and denied access never touch the store; the executor reports (and audits)
   // them exactly as for a call without a key. A stored result is only replayed to a caller
   // that is still allowed to run the capability.
-  const parsed = capability.input.safeParse(rawInput);
+  const parsed = fastSafeParse(capability.input, rawInput);
   if (!parsed.success) {
     const result = await execute(
       ctx,
@@ -1006,7 +1007,7 @@ export async function runIdempotent<T>(
   const distinctHashInput = 'hashInput' in options && !Object.is(options.hashInput, rawInput);
   let hashedData: unknown;
   if (distinctHashInput) {
-    const hashed = capability.input.safeParse(options.hashInput);
+    const hashed = fastSafeParse(capability.input, options.hashInput);
     if (!hashed.success) {
       const result = await execute(ctx);
       return result.success ? { ...result, replayed: false } : result;

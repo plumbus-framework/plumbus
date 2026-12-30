@@ -14,6 +14,7 @@ import {
   stripHandlerRuntime,
 } from './capability-invocation.js';
 import { createDeferredFlowService } from './deferred-flow-service.js';
+import { fastSafeParse } from './fast-validator.js';
 import {
   CapabilityOutputValidationError,
   isTransactional,
@@ -123,7 +124,7 @@ async function runHandlerWithOutputValidation<
   input: z.infer<TInput>,
 ): Promise<z.infer<TOutput>> {
   const rawOutput = await capability.handler(handlerCtx, input);
-  const outputResult = capability.output.safeParse(rawOutput);
+  const outputResult = fastSafeParse(capability.output, rawOutput);
   if (!outputResult.success) {
     throw new CapabilityOutputValidationError(outputResult.error.issues);
   }
@@ -215,7 +216,7 @@ export async function executeCapability<TInput extends z.ZodTypeAny, TOutput ext
   // cannot be detached, checked.verify re-checks its payload hash right before the handler runs.
   let checked = consumeInputValidation(options, capability);
   if (checked === undefined) {
-    const result = capability.input.safeParse(rawInput);
+    const result = fastSafeParse(capability.input, rawInput);
     checked = result.success
       ? { status: 'valid', capability, input: result.data }
       : { status: 'invalid', capability, issues: result.error.issues };
