@@ -978,6 +978,22 @@ function createAiUsageBridge(
     prunePerKeyMetadata(state, key);
   };
 
+  const evictOlderDifferentCacheEntry = (
+    state: DbBridgeState,
+    key: string,
+    customerId: string,
+    readSeq: number,
+  ): void => {
+    const pos = state.positiveCache.get(key);
+    if (
+      pos &&
+      pos.customerId !== customerId &&
+      (state.latestCacheWriteReadSeq.get(key) ?? 0) <= readSeq
+    ) {
+      state.positiveCache.delete(key);
+    }
+  };
+
   const recordCacheWriteReadSeq = (state: DbBridgeState, key: string, readSeq: number): void => {
     const existing = state.latestCacheWriteReadSeq.get(key) ?? 0;
     if (readSeq < existing) return;
@@ -1350,11 +1366,12 @@ function createAiUsageBridge(
         !overflowInvalidated &&
         retrySeq >= (state.latestCacheWriteReadSeq.get(cacheKey) ?? 0) &&
         state.globalWriteEpoch <= retrySeq;
-      // Record non-superseded customer evidence synchronously (even when webhook-rejected
-      // or overflow-invalidated) BEFORE returning so older delayed reads of obsolete A
-      // can never race ahead and meter/cache A while B's retry is pending.
-      if (retry.status === 'found' && !superseded) {
+      // Record customer evidence synchronously whenever no newer different customer is
+      // confirmed (even if an older change check completed mid-read, or the read was
+      // webhook-rejected or overflow-invalidated) and evict any older differing cached id.
+      if (retry.status === 'found' && !staleAgainstConfirmed) {
         recordConfirmedCustomer(state, cacheKey, retry.customerId, retrySeq);
+        evictOlderDifferentCacheEntry(state, cacheKey, retry.customerId, retrySeq);
         if (rejectedAfter) {
           bumpKey(state, cacheKey);
           state.positiveCache.delete(cacheKey);
@@ -1431,11 +1448,12 @@ function createAiUsageBridge(
           !overflowInvalidated &&
           lookupSeq >= (state.latestCacheWriteReadSeq.get(cacheKey) ?? 0) &&
           state.globalWriteEpoch <= lookupSeq;
-        // Record non-superseded customer evidence synchronously (even when webhook-rejected
-        // or overflow-invalidated) BEFORE resolving `promise` so older delayed reads of
-        // obsolete A cannot race through microtasks and meter/cache A.
-        if (res.status === 'found' && !superseded) {
+        // Record customer evidence synchronously whenever no newer different customer is
+        // confirmed (even if an older change check completed mid-read, or the read was
+        // webhook-rejected or overflow-invalidated) and evict any older differing cached id.
+        if (res.status === 'found' && !staleAgainstConfirmed) {
           recordConfirmedCustomer(state, cacheKey, res.customerId, lookupSeq);
+          evictOlderDifferentCacheEntry(state, cacheKey, res.customerId, lookupSeq);
           if (rejectedAfter) {
             bumpKey(state, cacheKey);
             state.positiveCache.delete(cacheKey);
@@ -1814,16 +1832,12 @@ function createAiUsageBridge(
         customerId = lookedUp.customerId;
         break;
       }
-      if (
-        overflowOnly ||
-        (rejectedAfterRead &&
-          changeVersionOf(state, cacheKey) <= lookedUp.changeEpoch &&
-          !hasNewerDifferentCustomer(state, cacheKey, lookedUp.customerId, lookedUp.readSeq))
-      ) {
-        // Preserve newer customer evidence before retrying (whether forced by overflow or
-        // webhook rejection of this candidate) so older delayed reads of an obsolete
-        // customer id cannot be cached or metered.
+      if (!hasNewerDifferentCustomer(state, cacheKey, lookedUp.customerId, lookedUp.readSeq)) {
+        // Preserve newer customer evidence before retrying (whether forced by an older
+        // change check completing mid-read, overflow, or webhook rejection of this
+        // candidate) and evict any older differing cached entry.
         recordConfirmedCustomer(state, cacheKey, lookedUp.customerId, lookedUp.readSeq);
+        evictOlderDifferentCacheEntry(state, cacheKey, lookedUp.customerId, lookedUp.readSeq);
         if (rejectedAfterRead) {
           bumpKey(state, cacheKey);
           state.positiveCache.delete(cacheKey);
@@ -1888,9 +1902,12 @@ function createAiUsageBridge(
       let lastRetryOverflowId: string | undefined;
       for (let attempt = 0; attempt < MAX_INVALIDATION_RESOLVE_ATTEMPTS; attempt++) {
         const readSeq = ++state.seq;
-        const freshRes = await lookupCustomerId(db, tenantId, ownerId, livemode).catch(
-          () => ({ status: 'malformed' }) as const,
-        );
+        let freshRes: CustomerLookupResult;
+        try {
+          freshRes = await lookupCustomerId(db, tenantId, ownerId, livemode);
+        } catch {
+          freshRes = { status: 'malformed' };
+        }
         if (freshRes.status !== 'found') {
           fresh = undefined;
           break;
@@ -1911,13 +1928,9 @@ function createAiUsageBridge(
           freshReadSeq = readSeq;
           break;
         }
-        if (
-          overflowOnly ||
-          (rejectedAfterRead &&
-            changeVersionOf(state, cacheKey) <= readSeq &&
-            !hasNewerDifferentCustomer(state, cacheKey, freshRes.customerId, readSeq))
-        ) {
+        if (!hasNewerDifferentCustomer(state, cacheKey, freshRes.customerId, readSeq)) {
           recordConfirmedCustomer(state, cacheKey, freshRes.customerId, readSeq);
+          evictOlderDifferentCacheEntry(state, cacheKey, freshRes.customerId, readSeq);
           if (rejectedAfterRead) {
             bumpKey(state, cacheKey);
             state.positiveCache.delete(cacheKey);
@@ -1958,7 +1971,7 @@ function createAiUsageBridge(
             canFenceAndCache &&
             versionOf(state, cacheKey) <= retryWriteVersion &&
             changeVersionOf(state, cacheKey) <= freshReadSeq &&
-            state.globalOverflowEpoch <= freshReadSeq &&
+            state.globalWriteEpoch <= freshReadSeq &&
             !hasNewerDifferentCustomer(state, cacheKey, fresh, freshReadSeq) &&
             !isCustomerRejectedAfter(state, fresh, freshReadSeq)
           ) {
@@ -2028,13 +2041,9 @@ function createAiUsageBridge(
           currentReadSeq = readSeq;
           break;
         }
-        if (
-          overflowOnly ||
-          (rejectedAfterRead &&
-            changeVersionOf(state, cacheKey) <= readSeq &&
-            !hasNewerDifferentCustomer(state, cacheKey, currentRes.customerId, readSeq))
-        ) {
+        if (!hasNewerDifferentCustomer(state, cacheKey, currentRes.customerId, readSeq)) {
           recordConfirmedCustomer(state, cacheKey, currentRes.customerId, readSeq);
+          evictOlderDifferentCacheEntry(state, cacheKey, currentRes.customerId, readSeq);
           if (rejectedAfterRead) {
             bumpKey(state, cacheKey);
             state.positiveCache.delete(cacheKey);
@@ -2117,7 +2126,7 @@ function createAiUsageBridge(
         canFenceAndCache &&
         versionOf(state, cacheKey) <= resubmitWriteVersion &&
         changeVersionOf(state, cacheKey) <= currentReadSeq &&
-        state.globalOverflowEpoch <= currentReadSeq &&
+        state.globalWriteEpoch <= currentReadSeq &&
         !hasNewerDifferentCustomer(state, cacheKey, current, currentReadSeq) &&
         !isCustomerRejectedAfter(state, current, currentReadSeq)
       ) {

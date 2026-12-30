@@ -5220,6 +5220,290 @@ describe('usage and purchases', () => {
         }
       }
 
+      // 18m. Unnamed webhook rejection (`onUsageRejected(null)`) prevents an older resubmit
+      //      or provider-error retry from re-caching stale customer A after a newer hook
+      //      lookup starts reading B (Astra R20 #1 & Opus R20 #1).
+      {
+        const envNullRej = billingEnv();
+        envNullRej.fake.customers.set('cus_nr_A', {
+          id: 'cus_nr_A',
+          accountId: null,
+          email: null,
+          name: null,
+          metadata: {},
+        });
+        envNullRej.fake.customers.set('cus_nr_B', {
+          id: 'cus_nr_B',
+          accountId: null,
+          email: null,
+          name: null,
+          metadata: {},
+        });
+        const hookNullRej = envNullRej.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerRevalidateMs: 0,
+        });
+        let releaseResubA!: (rows: unknown[]) => void;
+        let resubAStarted!: () => void;
+        let releaseHookB!: (rows: unknown[]) => void;
+        let hookBStarted!: () => void;
+        let phase = 0;
+        const dbNullRej = {
+          async execute() {
+            phase++;
+            if (phase === 1) {
+              resubAStarted();
+              return new Promise<unknown[]>((r) => {
+                releaseResubA = r;
+              });
+            }
+            if (phase === 2) {
+              hookBStarted();
+              return new Promise<unknown[]>((r) => {
+                releaseHookB = r;
+              });
+            }
+            return [{ provider_customer_id: 'cus_nr_B' }];
+          },
+        };
+        const resubGate = new Promise<void>((r) => {
+          resubAStarted = r;
+        });
+        const resubP = hookNullRej.resubmit(makeRecord('18m-resub', 'tenant-nr'), dbNullRej);
+        await resubGate;
+        const hookBGate = new Promise<void>((r) => {
+          hookBStarted = r;
+        });
+        const hookBP = hookNullRej(makeRecord('18m-hook-b', 'tenant-nr'), undefined, dbNullRej);
+        await hookBGate;
+        // Deliver an unnamed usage rejection webhook (`customerInSample: false` -> onUsageRejected(null))
+        await hookNullRej(makeRecord('18m-rej-trig', 'tenant-nr-other'), undefined, {
+          async execute() {
+            return [{ provider_customer_id: 'cus_nr_unknown' }];
+          },
+        }).catch(() => {});
+        const nullRejEv = envNullRej.fake.meterErrorReport({ customerInSample: false });
+        expect(nullRejEv).not.toBeNull();
+        if (nullRejEv) {
+          await deliverTestWebhook(envNullRej.payments, envNullRej.ctx, nullRejEv);
+        }
+        // Resolve older resubmit A first, then newer hook B
+        releaseResubA([{ provider_customer_id: 'cus_nr_A' }]);
+        await resubP;
+        releaseHookB([{ provider_customer_id: 'cus_nr_B' }]);
+        await hookBP;
+        // Subsequent call must NOT serve cached A; it must query and meter B
+        await hookNullRej(makeRecord('18m-next', 'tenant-nr'), undefined, dbNullRej);
+        const sentIds = envNullRej.fake.usage
+          .filter((u) => u.identifier.includes('18m-next'))
+          .map((u) => u.customerId);
+        expect(sentIds).toEqual(['cus_nr_B']);
+      }
+
+      // 18n. Provider-error retry resolving B in the same synchronous turn right before an
+      //      older paused resubmit reading A synchronously records B and refuses A (Astra R20 #2).
+      {
+        const envSim = billingEnv();
+        const rawSimRecord = envSim.fake.recordUsage;
+        if (!rawSimRecord) throw new Error('fake provider does not meter usage');
+        const origSimRecord = rawSimRecord.bind(envSim.fake);
+        vi.spyOn(envSim.fake, 'recordUsage').mockImplementation(async (input) => {
+          if (!envSim.fake.customers.has(input.customerId)) {
+            throw new PlumbusError(ErrorCode.Validation, `No such customer ${input.customerId}`, {
+              reason: 'payments_provider_customer_missing',
+            });
+          }
+          return origSimRecord(input);
+        });
+        envSim.fake.customers.set('cus_s2_A', {
+          id: 'cus_s2_A',
+          accountId: null,
+          email: null,
+          name: null,
+          metadata: {},
+        });
+        envSim.fake.customers.set('cus_s2_B', {
+          id: 'cus_s2_B',
+          accountId: null,
+          email: null,
+          name: null,
+          metadata: {},
+        });
+        const hookSim = envSim.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerRevalidateMs: 0,
+        });
+        let s2q = 0;
+        let relOldA!: (rows: unknown[]) => void;
+        let oldAStarted!: () => void;
+        let relNewB!: (rows: unknown[]) => void;
+        let newBStarted!: () => void;
+        const dbSim = {
+          async execute() {
+            s2q++;
+            if (s2q === 1) {
+              oldAStarted();
+              return new Promise<unknown[]>((r) => {
+                relOldA = r;
+              });
+            }
+            if (s2q === 2) {
+              // Hook initial lookup gets missing customer -> triggers provider-error retry
+              return [{ provider_customer_id: 'cus_s2_gone' }];
+            }
+            if (s2q === 3) {
+              newBStarted();
+              return new Promise<unknown[]>((r) => {
+                relNewB = r;
+              });
+            }
+            return [{ provider_customer_id: 'cus_s2_B' }];
+          },
+        };
+        const oldAGate = new Promise<void>((r) => {
+          oldAStarted = r;
+        });
+        const oldResubP = hookSim.resubmit(makeRecord('18n-old', 'tenant-s2'), dbSim);
+        await oldAGate;
+        const newBGate = new Promise<void>((r) => {
+          newBStarted = r;
+        });
+        const retryHookP = hookSim(makeRecord('18n-retry', 'tenant-s2'), undefined, dbSim);
+        await newBGate;
+        // Resolve newer provider retry B and older resubmit A in the exact same turn
+        relNewB([{ provider_customer_id: 'cus_s2_B' }]);
+        relOldA([{ provider_customer_id: 'cus_s2_A' }]);
+        await Promise.all([oldResubP, retryHookP]);
+        expect(envSim.fake.usage.some((u) => u.customerId === 'cus_s2_A')).toBe(false);
+        expect(envSim.fake.usage.some((u) => u.customerId === 'cus_s2_B')).toBe(true);
+      }
+
+      // 18o. Older change check completing mid-read of newer customer B records B and
+      //      evicts older cached A so subsequent hooks do not serve stale A while B's
+      //      retry is pending (Opus R20 #2).
+      {
+        let now = 90_000;
+        const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+        try {
+          const envSup = billingEnv();
+          envSup.fake.customers.set('cus_s2o_A', {
+            id: 'cus_s2o_A',
+            accountId: null,
+            email: null,
+            name: null,
+            metadata: {},
+          });
+          envSup.fake.customers.set('cus_s2o_B', {
+            id: 'cus_s2o_B',
+            accountId: null,
+            email: null,
+            name: null,
+            metadata: {},
+          });
+          const hookSup = envSup.payments.billing.aiUsageBridge({
+            meter: 'aiTokens',
+            value: 'tokens',
+            customerRevalidateMs: 5,
+          });
+          let relCC!: (rows: unknown[]) => void;
+          let ccStarted!: () => void;
+          let relResubA!: (rows: unknown[]) => void;
+          let resubAStarted!: () => void;
+          let relReadB!: (rows: unknown[]) => void;
+          let readBStarted!: () => void;
+          let relRetryB!: (rows: unknown[]) => void;
+          let retryBStarted!: () => void;
+          let targetQ = 0;
+          let ccCount = 0;
+          const dbSup = {
+            async execute(query: unknown) {
+              const rawSql = JSON.stringify(query);
+              if (rawSql.includes('updated_at')) {
+                ccCount++;
+                if (ccCount === 1) {
+                  ccStarted();
+                  return new Promise<unknown[]>((r) => {
+                    relCC = r;
+                  });
+                }
+                return [];
+              }
+              if (rawSql.includes('tenant-s2o-trig')) return [];
+              targetQ++;
+              if (targetQ === 1) {
+                resubAStarted();
+                return new Promise<unknown[]>((r) => {
+                  relResubA = r;
+                });
+              }
+              if (targetQ === 2) {
+                readBStarted();
+                return new Promise<unknown[]>((r) => {
+                  relReadB = r;
+                });
+              }
+              if (targetQ === 3) {
+                retryBStarted();
+                return new Promise<unknown[]>((r) => {
+                  relRetryB = r;
+                });
+              }
+              return [{ provider_customer_id: 'cus_s2o_B' }];
+            },
+          };
+          // Initialize checkedAt
+          await hookSup(makeRecord('18o-init', 'tenant-s2o-trig'), undefined, dbSup);
+          // 1. Start change check that observes A
+          now += 10;
+          const ccGate = new Promise<void>((r) => {
+            ccStarted = r;
+          });
+          const ccP = hookSup(makeRecord('18o-cc', 'tenant-s2o-trig'), undefined, dbSup);
+          await ccGate;
+          // 2. Older resubmit starts reading A, then newer hook starts reading B
+          const resubAGate = new Promise<void>((r) => {
+            resubAStarted = r;
+          });
+          const resubAP = hookSup.resubmit(makeRecord('18o-resubA', 'tenant-s2o'), dbSup);
+          await resubAGate;
+          const readBGate = new Promise<void>((r) => {
+            readBStarted = r;
+          });
+          const resubBP = hookSup.resubmit(makeRecord('18o-readB', 'tenant-s2o'), dbSup);
+          await readBGate;
+          // 3. Resubmit A finishes and caches A (at older readSeq), then change check finishes reporting A
+          relResubA([{ provider_customer_id: 'cus_s2o_A' }]);
+          await resubAP;
+          relCC([
+            {
+              tenant_id: 'tenant-s2o',
+              owner_id: 'tenant-s2o',
+              livemode: false,
+              provider_customer_id: 'cus_s2o_A',
+            },
+          ]);
+          await ccP;
+          // 4. Read B finishes -> superseded by change check, but MUST record B and evict cached A
+          const retryBGate = new Promise<void>((r) => {
+            retryBStarted = r;
+          });
+          relReadB([{ provider_customer_id: 'cus_s2o_B' }]);
+          await retryBGate;
+          // 5. While B's retry is pending, another hook arrives -> must NOT serve cached A!
+          const thirdP = hookSup(makeRecord('18o-third', 'tenant-s2o'), undefined, dbSup);
+          relRetryB([{ provider_customer_id: 'cus_s2o_B' }]);
+          await Promise.all([resubBP, thirdP]);
+          const thirdIds = envSup.fake.usage
+            .filter((u) => u.identifier.includes('18o-third'))
+            .map((u) => u.customerId);
+          expect(thirdIds).toEqual(['cus_s2o_B']);
+        } finally {
+          clock.mockRestore();
+        }
+      }
+
       // 16c. Webhook `onUsageRejected(cus_bad)` arriving while an outstanding lookup returning
       //      `cus_bad` is in flight invalidates `cus_bad` and re-resolves the replacement (Astra R12 #3).
       {
