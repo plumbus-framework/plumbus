@@ -7,6 +7,7 @@ import { createFlowService } from '../../flows/flow-service.js';
 import { FlowRegistry } from '../../flows/registry.js';
 import { buildMcpToolDefinition } from '../../mcp/manifest-generator.js';
 import { zodToMcpInputSchema, zodToMcpOutputSchema } from '../mcp-json-schema.js';
+import { zodInputToJsonSchema } from '../zod-input-to-json-schema.js';
 
 describe('zodToMcpInputSchema', () => {
   const input = z.object({
@@ -89,6 +90,16 @@ describe('zodToMcpInputSchema', () => {
       desc.parameters.description = 'mutated-flow';
       expect(desc.parameters.description).toBe('mutated-flow');
     }
+
+    // 4. `zodInputToJsonSchema` (and capability description boundary) returns fresh mutable clones
+    const sdk1 = zodInputToJsonSchema(staticInput);
+    const sdk2 = zodInputToJsonSchema(staticInput);
+    expect(sdk2).not.toBe(sdk1);
+    expect(Object.isFrozen(sdk1)).toBe(false);
+    (sdk1.properties as Record<string, Record<string, unknown>>).q = { type: 'number' };
+    expect((sdk2.properties as Record<string, Record<string, unknown>>).q).toEqual({
+      type: 'string',
+    });
   });
 });
 

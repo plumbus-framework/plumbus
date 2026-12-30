@@ -466,7 +466,9 @@ function validateCollectionGuards(guards: readonly CollectionGuard[]): boolean {
   for (let i = 0; i < guards.length; i += 1) {
     const g = guards[i];
     if (!g) continue;
-    const current = g.def[g.prop];
+    const desc = Object.getOwnPropertyDescriptor(g.def, g.prop);
+    if (!desc || desc.get !== undefined || desc.set !== undefined) return false;
+    const current = desc.value;
     if (current !== g.ref) return false;
     if (g.kind === 'array') {
       if (!doesLiveArrayMatch(current, g.expected)) return false;
@@ -523,16 +525,32 @@ export function zodToProviderJsonSchema(
   const collectionGuards: CollectionGuard[] = [];
   const collectionGuardDefs = new Set<unknown>();
 
+  const readOwnDataProp = (
+    def: Record<string, unknown>,
+    prop: string,
+  ): { ok: true; value: unknown } | { ok: false } => {
+    const desc = Object.getOwnPropertyDescriptor(def, prop);
+    if (!desc || desc.get !== undefined || desc.set !== undefined) {
+      return { ok: false };
+    }
+    return { ok: true, value: desc.value };
+  };
+
   const recordArrayCollection = (
     def: Record<string, unknown>,
     prop: 'values' | 'options' | 'items',
-  ): void => {
-    if (collectionGuardDefs.has(def)) return;
-    const rawArr = def[prop];
+  ): boolean => {
+    if (collectionGuardDefs.has(def)) return true;
+    const rawProp = readOwnDataProp(def, prop);
+    if (!rawProp.ok) {
+      isCacheable = false;
+      return false;
+    }
+    const rawArr = rawProp.value;
     const snapshot = readPlainArrayElements(rawArr);
     if (snapshot === null) {
       isCacheable = false;
-      return;
+      return false;
     }
     collectionGuardDefs.add(def);
     collectionGuards.push({
@@ -542,15 +560,21 @@ export function zodToProviderJsonSchema(
       ref: rawArr as unknown[],
       expected: snapshot,
     });
+    return true;
   };
 
-  const recordNativeEnumCollection = (def: Record<string, unknown>): void => {
-    if (collectionGuardDefs.has(def)) return;
-    const vals = def.values;
+  const recordNativeEnumCollection = (def: Record<string, unknown>): boolean => {
+    if (collectionGuardDefs.has(def)) return true;
+    const rawProp = readOwnDataProp(def, 'values');
+    if (!rawProp.ok) {
+      isCacheable = false;
+      return false;
+    }
+    const vals = rawProp.value;
     const fields = readOwnDataFields(vals);
     if (fields === null) {
       isCacheable = false;
-      return;
+      return false;
     }
     collectionGuardDefs.add(def);
     collectionGuards.push({
@@ -560,6 +584,7 @@ export function zodToProviderJsonSchema(
       ref: vals as Record<string, unknown>,
       expected: fields,
     });
+    return true;
   };
 
   const raw = zodToJsonSchema(zodSchema, {
@@ -578,14 +603,21 @@ export function zodToProviderJsonSchema(
         return ignoreOverride;
       }
       if (typeName === 'ZodUnion' || typeName === 'ZodDiscriminatedUnion') {
-        recordArrayCollection(defRecord, 'options');
+        if (!recordArrayCollection(defRecord, 'options') || !isCacheable) {
+          return ignoreOverride;
+        }
         // `zod-to-json-schema`'s all-enum / all-primitive union fast path reads constituent
         // `option._def.values` directly without invoking `override` on each member. Guard
         // constituent `ZodEnum` / `ZodNativeEnum` option collections explicitly here.
         const opts = defRecord.options;
         if (Array.isArray(opts) && !nodeTypes.isProxy(opts)) {
           for (let i = 0; i < opts.length; i += 1) {
-            const opt = opts[i];
+            const optDesc = Object.getOwnPropertyDescriptor(opts, i);
+            if (!optDesc || optDesc.get !== undefined || optDesc.set !== undefined) {
+              isCacheable = false;
+              break;
+            }
+            const opt = optDesc.value;
             if (typeof opt !== 'object' || opt === null || nodeTypes.isProxy(opt)) {
               isCacheable = false;
               break;
@@ -601,9 +633,9 @@ export function zodToProviderJsonSchema(
               break;
             }
             if (optDef.typeName === 'ZodEnum') {
-              recordArrayCollection(optDef, 'values');
+              if (!recordArrayCollection(optDef, 'values')) break;
             } else if (optDef.typeName === 'ZodNativeEnum') {
-              recordNativeEnumCollection(optDef);
+              if (!recordNativeEnumCollection(optDef)) break;
             }
           }
         }

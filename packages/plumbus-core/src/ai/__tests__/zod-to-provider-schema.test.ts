@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
+import { zodToJsonSchema } from 'zod-to-json-schema';
 import { ProviderJsonSchemaError, zodToProviderJsonSchema } from '../zod-to-provider-schema.js';
 
 describe('zodToProviderJsonSchema', () => {
@@ -496,6 +497,48 @@ describe('zodToProviderJsonSchema', () => {
         'x',
         'b',
       ]);
+
+      // Accessor-backed union options and accessor-backed `_def.values` do not trigger
+      // extra getter reads beyond `zodToJsonSchema` itself.
+      let optReads = 0;
+      const accOpts: z.ZodTypeAny[] = [z.string(), z.boolean()];
+      Object.defineProperty(accOpts, 0, {
+        enumerable: true,
+        configurable: true,
+        get() {
+          optReads += 1;
+          return optReads % 2 === 1 ? z.string() : z.number();
+        },
+      });
+      const accUnion = z.object({
+        v: z.union(accOpts as unknown as [z.ZodTypeAny, z.ZodTypeAny]),
+      });
+      optReads = 0;
+      zodToJsonSchema(accUnion, { $refStrategy: 'none', target: 'jsonSchema7' });
+      const baselineOptReads = optReads;
+      optReads = 0;
+      const accRes = zodToProviderJsonSchema(accUnion, { keepConstraints });
+      expect(Object.isFrozen(accRes)).toBe(false);
+      expect(optReads).toBe(baselineOptReads);
+
+      let enumDefReads = 0;
+      const accEnum = z.enum(['a', 'b']);
+      Object.defineProperty(accEnum._def, 'values', {
+        enumerable: true,
+        configurable: true,
+        get() {
+          enumDefReads += 1;
+          return ['a', 'b'];
+        },
+      });
+      const accEnumSchema = z.object({ v: z.union([accEnum, z.enum(['c'])]) });
+      enumDefReads = 0;
+      zodToJsonSchema(accEnumSchema, { $refStrategy: 'none', target: 'jsonSchema7' });
+      const baselineEnumDefReads = enumDefReads;
+      enumDefReads = 0;
+      const accEnumRes = zodToProviderJsonSchema(accEnumSchema, { keepConstraints });
+      expect(Object.isFrozen(accEnumRes)).toBe(false);
+      expect(enumDefReads).toBe(baselineEnumDefReads);
     }
   });
 
