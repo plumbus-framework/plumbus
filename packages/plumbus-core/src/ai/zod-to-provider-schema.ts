@@ -662,6 +662,33 @@ function doesObjectGuardMatchLive(
   return true;
 }
 
+interface SharedShapeFnTracker {
+  rawByFn: Map<() => unknown, Record<string, unknown>>;
+  mutated: Set<Record<string, unknown>>;
+}
+
+function invokeShapeFnTracked(
+  shapeFn: () => unknown,
+  tracker: SharedShapeFnTracker,
+): ObjectShapeSnapshot {
+  const prevRaw = tracker.rawByFn.get(shapeFn);
+  const beforeFields =
+    prevRaw !== undefined ? createObjectShapeSnapshot(prevRaw).expectedFields : undefined;
+  const snap = createObjectShapeSnapshot(shapeFn());
+  if (prevRaw !== undefined && snap.rawShape === prevRaw) {
+    if (
+      beforeFields === null ||
+      snap.expectedFields === null ||
+      (beforeFields !== undefined && !doFieldsMatch(beforeFields, snap.expectedFields))
+    ) {
+      tracker.mutated.add(prevRaw);
+    }
+  } else if (snap.rawShape !== null) {
+    tracker.rawByFn.set(shapeFn, snap.rawShape);
+  }
+  return snap;
+}
+
 function validateObjectGuards(
   objectGuards: readonly ObjectShapeGuard[],
   collectionGuards: readonly CollectionGuard[],
@@ -671,6 +698,7 @@ function validateObjectGuards(
   completedArrayDefs: Set<unknown>,
   preMutationOccurrences: Map<unknown, number>,
   preMutationObjectOccurrences: Map<unknown, number>,
+  shapeFnTracker: SharedShapeFnTracker,
 ): boolean {
   const hasCollections = collectionGuards.length > 0;
   // Validate all collections once up front so external mutations (e.g. enum/union edits)
@@ -959,7 +987,7 @@ function validateObjectGuards(
         }
       }
     }
-    const snap = createObjectShapeSnapshot(guard.shapeFn());
+    const snap = invokeShapeFnTracked(guard.shapeFn, shapeFnTracker);
     if (snap.rawShape !== null) {
       liveRawShapes.set(guard.def, snap.rawShape);
     }
@@ -1013,12 +1041,13 @@ function snapshotObjectShape(
   def: unknown,
   shapeFn: () => unknown,
   prefetchedShapes: ReadonlyMap<unknown, ObjectShapeSnapshot>,
+  shapeFnTracker: SharedShapeFnTracker,
 ): ObjectShapeSnapshot {
   const prefetched = prefetchedShapes.get(def);
   if (prefetched !== undefined) {
     return prefetched;
   }
-  return createObjectShapeSnapshot(shapeFn());
+  return invokeShapeFnTracked(shapeFn, shapeFnTracker);
 }
 
 function snapshotPlainArray(arr: unknown): unknown[] | null {
@@ -1142,6 +1171,7 @@ function inspectSchemaForCache(
   completedArrayDefs: Set<unknown>,
   preMutationOccurrences: Map<unknown, number>,
   preMutationObjectOccurrences: Map<unknown, number>,
+  shapeFnTracker: SharedShapeFnTracker,
   seenSchemas = new Map<unknown, SeenSchemaCounts>(),
   visiting = new Set<unknown>(),
   activeSlotStack: AncestorSlotGuard[] = [],
@@ -1206,6 +1236,7 @@ function inspectSchemaForCache(
       completedArrayDefs,
       preMutationOccurrences,
       preMutationObjectOccurrences,
+      shapeFnTracker,
       seenSchemas,
       visiting,
       activeSlotStack,
@@ -1233,7 +1264,7 @@ function inspectSchemaForCache(
           break;
         }
         const shapeFn = def.shape as () => unknown;
-        const snap = snapshotObjectShape(def, shapeFn, prefetchedShapes);
+        const snap = snapshotObjectShape(def, shapeFn, prefetchedShapes, shapeFnTracker);
         snapshottedShapes.set(def, snap);
         const { rawShape, expectedFields } = snap;
         if (expectedFields === null || rawShape === null || snap.liveHybridShape !== undefined) {
@@ -1556,6 +1587,10 @@ export function zodToProviderJsonSchema(
   const completedArrayDefs = new Set<unknown>();
   const preMutationOccurrences = new Map<unknown, number>();
   const preMutationObjectOccurrences = new Map<unknown, number>();
+  const shapeFnTracker: SharedShapeFnTracker = {
+    rawByFn: new Map(),
+    mutated: new Set(),
+  };
   const arrayGuardByDef = new Map<unknown, Extract<CollectionGuard, { kind: 'array' }>>();
   const enumGuardByDef = new Map<unknown, CollectionGuard>();
   let warmHadMutation = false;
@@ -1574,6 +1609,7 @@ export function zodToProviderJsonSchema(
         completedArrayDefs,
         preMutationOccurrences,
         preMutationObjectOccurrences,
+        shapeFnTracker,
       )
     ) {
       return cached.result;
@@ -1591,12 +1627,10 @@ export function zodToProviderJsonSchema(
     // Any prefetched parent whose live `rawShape` was mutated by a child getter during
     // warm validation must reflect its current live fields (preserving already-visited
     // earlier fields, without re-invoking `shapeFn()`).
+    const warmShared = collectSharedRawShapes(prefetchedShapes).shared;
+    for (const m of shapeFnTracker.mutated) warmShared.add(m);
     warmHadMutation =
-      refreshMutatedSnapshots(
-        prefetchedShapes,
-        collectSharedRawShapes(prefetchedShapes).shared,
-        visitedFieldCounts,
-      ) ||
+      refreshMutatedSnapshots(prefetchedShapes, warmShared, visitedFieldCounts) ||
       ((visitedArraySlots.size > 0 ||
         completedArrayDefs.size > 0 ||
         preMutationOccurrences.size > 0) &&
@@ -1629,6 +1663,7 @@ export function zodToProviderJsonSchema(
       completedArrayDefs,
       preMutationOccurrences,
       preMutationObjectOccurrences,
+      shapeFnTracker,
     );
   }
   for (let c = 0; c < collectionGuards.length; c += 1) {
@@ -1644,6 +1679,7 @@ export function zodToProviderJsonSchema(
     prefetchedShapes,
     snapshottedShapes,
   );
+  for (const m of shapeFnTracker.mutated) sharedRawShapes.add(m);
   // Check whether any inspected parent shape was mutated by a descendant getter during
   // inspection (e.g. a later `z.late.object()` modifying an earlier field on its parent).
   const inspectionMutated = refreshMutatedSnapshots(
@@ -2122,9 +2158,12 @@ export function zodToProviderJsonSchema(
       if (hasSnapshot) {
         snap = snapshottedShapes.get(def);
       } else if (objectShapeFn !== null) {
-        snap = snapshotObjectShape(def, objectShapeFn, prefetchedShapes);
+        snap = snapshotObjectShape(def, objectShapeFn, prefetchedShapes, shapeFnTracker);
         snapshottedShapes.set(def, snap);
         if (snap.rawShape !== null) {
+          if (shapeFnTracker.mutated.has(snap.rawShape)) {
+            sharedRawShapes.add(snap.rawShape);
+          }
           const existingOwner = rawShapeOwners.get(snap.rawShape);
           if (existingOwner === undefined) {
             rawShapeOwners.set(snap.rawShape, { def, snap });

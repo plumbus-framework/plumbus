@@ -2792,6 +2792,35 @@ describe('zodToProviderJsonSchema', () => {
           expect(pdProps.b?.properties?.v?.type).toBe('number');
         }
 
+        // 18j-shared-fn. Two distinct `z.late.object(shape)` defs sharing the SAME mutating
+        // scratchpad function preserve their own snapshots (`string, number, string`) (Astra R27)
+        {
+          const str = z.string();
+          const num = z.number();
+          const pad: Record<string, z.ZodTypeAny> = { v: str };
+          let calls = 0;
+          const sharedScratchFn = () => {
+            pad.v = calls++ % 2 === 1 ? num : str;
+            return pad;
+          };
+          const la = z.late.object(sharedScratchFn);
+          const lb = z.late.object(sharedScratchFn);
+          const sSharedFn = z.object({ a: la, b: lb, c: la });
+          if (phase === 'warm') {
+            zodToProviderJsonSchema(sSharedFn, { keepConstraints });
+            calls = 0;
+            pad.v = str;
+          }
+          const resSharedFn = zodToProviderJsonSchema(sSharedFn, { keepConstraints });
+          const sfProps = resSharedFn.schema.properties as Record<
+            string,
+            { properties?: Record<string, { type?: string }> }
+          >;
+          expect(sfProps.a?.properties?.v?.type).toBe('string');
+          expect(sfProps.b?.properties?.v?.type).toBe('number');
+          expect(sfProps.c?.properties?.v?.type).toBe('string');
+        }
+
         // 18k. All-enum `z.union([e, z.enum(['c'])])` consumes the pre-mutation enum snapshot so
         // `u` preserves `['a','b','c']` and later `f: e` sees `['q','b']`, without invoking
         // unrelated enumerable getters on `e` (R25 Astra #3 / Opus #2/#3, R26 Astra #2)
