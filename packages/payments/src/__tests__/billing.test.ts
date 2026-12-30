@@ -3805,6 +3805,286 @@ describe('usage and purchases', () => {
         }
       }
     });
+
+    it('orders confirmations by readSeq across cache-off, webhook rejections, churn, and 501-row change-check overflows', async () => {
+      const makeRecord = (id: string, tenantId: string) => ({
+        id,
+        tenantId,
+        actor: 'u-1',
+        provider: 'openai',
+        model: 'gpt-4o',
+        operation: 'generate' as const,
+        usage: { inputTokens: 5, outputTokens: 5, totalTokens: 10 },
+        cost: 0.001,
+        latencyMs: 10,
+        status: 'success' as const,
+        timestamp: new Date('2026-06-01T00:00:00Z'),
+      });
+
+      // 16a. With cache turned off (`customerCacheTtlMs: 0` or `customerCacheMaxEntries: 0`),
+      //      a cross-process replacement after `resubmit()` or missing-customer retry still
+      //      bills subsequent sequential calls cleanly without `payments_usage_customer_invalidated`
+      //      (Opus R12 #1).
+      for (const offOpt of [{ customerCacheTtlMs: 0 }, { customerCacheMaxEntries: 0 }] as const) {
+        for (const via of ['resubmit', 'retry'] as const) {
+          const envOff = billingEnv();
+          const hookOff = envOff.payments.billing.aiUsageBridge({
+            meter: 'aiTokens',
+            value: 'tokens',
+            customerRevalidateMs: 0,
+            ...offOpt,
+          });
+          const rawRec = envOff.fake.recordUsage;
+          if (!rawRec) throw new Error('fake provider missing recordUsage');
+          const origRec = rawRec.bind(envOff.fake);
+          let failMissingOnce = via === 'retry';
+          const spy = vi.spyOn(envOff.fake, 'recordUsage').mockImplementation(async (inpt) => {
+            if (failMissingOnce && inpt.customerId === 'cus_off_gone') {
+              failMissingOnce = false;
+              throw new PlumbusError(ErrorCode.Conflict, 'No such customer', {
+                reason: 'payments_provider_customer_missing',
+              });
+            }
+            return origRec(inpt);
+          });
+          try {
+            let currentId = via === 'retry' ? 'cus_off_gone' : 'cus_off_A';
+            let callCount = 0;
+            const dbOff = {
+              async execute() {
+                callCount++;
+                if (via === 'retry' && callCount === 2) {
+                  currentId = 'cus_off_A';
+                }
+                return [{ provider_customer_id: currentId }];
+              },
+            };
+            if (via === 'resubmit') {
+              await hookOff.resubmit(makeRecord('16a-init', 'tenant-16a'), dbOff);
+            } else {
+              await hookOff(makeRecord('16a-init', 'tenant-16a'), undefined, dbOff);
+            }
+            currentId = 'cus_off_B';
+            for (let i = 0; i < 5; i++) {
+              await hookOff(makeRecord(`16a-seq-${i}`, 'tenant-16a'), undefined, dbOff);
+            }
+            expect(envOff.fake.usage.filter((u) => u.customerId === 'cus_off_B')).toHaveLength(5);
+          } finally {
+            spy.mockRestore();
+          }
+        }
+      }
+
+      // 16b. A newer cold read starting after an older resubmit read and returning `cus_new`
+      //      is never lost to the older resubmit's cached `cus_old` (Opus R12 #2).
+      {
+        const envOrder = billingEnv();
+        const hookOrder = envOrder.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerRevalidateMs: 0,
+        });
+        let releaseResub!: (rows: unknown[]) => void;
+        let resubStarted!: () => void;
+        let releaseCold!: (rows: unknown[]) => void;
+        let coldStarted!: () => void;
+        let q = 0;
+        const dbOrder = {
+          async execute() {
+            q++;
+            if (q === 1) {
+              resubStarted();
+              return new Promise<unknown[]>((r) => {
+                releaseResub = r;
+              });
+            }
+            if (q === 2) {
+              coldStarted();
+              return new Promise<unknown[]>((r) => {
+                releaseCold = r;
+              });
+            }
+            return [{ provider_customer_id: 'cus_16b_new' }];
+          },
+        };
+        const rGate = new Promise<void>((r) => {
+          resubStarted = r;
+        });
+        const cGate = new Promise<void>((r) => {
+          coldStarted = r;
+        });
+        const resubP = hookOrder.resubmit(makeRecord('16b-resub', 'tenant-16b'), dbOrder);
+        await rGate;
+        const coldP = hookOrder(makeRecord('16b-cold', 'tenant-16b'), undefined, dbOrder);
+        await cGate;
+        releaseResub([{ provider_customer_id: 'cus_16b_old' }]);
+        await resubP;
+        releaseCold([{ provider_customer_id: 'cus_16b_new' }]);
+        await coldP;
+        expect(
+          envOrder.fake.usage.some(
+            (u) => u.customerId === 'cus_16b_new' && u.identifier === 'plumbus-ai:16b-cold',
+          ),
+        ).toBe(true);
+      }
+
+      // 16c. Webhook `onUsageRejected(cus_bad)` arriving while an outstanding lookup returning
+      //      `cus_bad` is in flight invalidates `cus_bad` and re-resolves the replacement (Astra R12 #3).
+      {
+        const envRejSelf = billingEnv();
+        const hookRejSelf = envRejSelf.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerRevalidateMs: 0,
+        });
+        let releaseFirst!: (rows: unknown[]) => void;
+        let firstStarted!: () => void;
+        let q = 0;
+        const dbRejSelf = {
+          async execute() {
+            q++;
+            if (q === 1) {
+              firstStarted();
+              return new Promise<unknown[]>((r) => {
+                releaseFirst = r;
+              });
+            }
+            return [{ provider_customer_id: 'cus_16c_good' }];
+          },
+        };
+        const fGate = new Promise<void>((r) => {
+          firstStarted = r;
+        });
+        const callP = hookRejSelf(makeRecord('16c-1', 'tenant-16c'), undefined, dbRejSelf);
+        await fGate;
+        await envRejSelf.fake.recordUsage?.({
+          customerId: 'cus_16c_bad',
+          eventName: 'ai_tokens',
+          value: 1,
+          identifier: 'plumbus-ai:16c-seed',
+          timestamp: new Date('2026-06-01T00:00:00Z'),
+        });
+        envRejSelf.fake.customers.delete('cus_16c_bad');
+        const report = envRejSelf.fake.meterErrorReport();
+        if (report) {
+          await deliverTestWebhook(envRejSelf.payments, envRejSelf.ctx, report);
+        }
+        releaseFirst([{ provider_customer_id: 'cus_16c_bad' }]);
+        await callP;
+        expect(
+          envRejSelf.fake.usage.some(
+            (u) => u.customerId === 'cus_16c_bad' && u.identifier === 'plumbus-ai:16c-1',
+          ),
+        ).toBe(false);
+        expect(
+          envRejSelf.fake.usage.some(
+            (u) => u.customerId === 'cus_16c_good' && u.identifier === 'plumbus-ai:16c-1',
+          ),
+        ).toBe(true);
+      }
+
+      // 16d. 1,025 unrelated paid fills with `customerCacheMaxEntries: 1` while an owner lookup
+      //      is pending never evict that owner's confirmation (Astra R12 #4).
+      {
+        const envChurn = billingEnv();
+        const hookChurn = envChurn.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerCacheMaxEntries: 1,
+          customerRevalidateMs: 0,
+        });
+        let releaseSlowCold!: (rows: unknown[]) => void;
+        let slowColdStarted!: () => void;
+        let targetCalls = 0;
+        const dbChurn = {
+          async execute(query: unknown) {
+            const rawSql = JSON.stringify(query);
+            if (rawSql.includes('tenant-target')) {
+              targetCalls++;
+              if (targetCalls === 1) {
+                slowColdStarted();
+                return new Promise<unknown[]>((r) => {
+                  releaseSlowCold = r;
+                });
+              }
+              return [{ provider_customer_id: 'cus_target_new' }];
+            }
+            return [{ provider_customer_id: 'cus_other_churn' }];
+          },
+        };
+        const tGate = new Promise<void>((r) => {
+          slowColdStarted = r;
+        });
+        const slowP = hookChurn(makeRecord('16d-slow', 'tenant-target'), undefined, dbChurn);
+        await tGate;
+        await hookChurn.resubmit(makeRecord('16d-resub', 'tenant-target'), dbChurn);
+        for (let i = 0; i < 1_025; i++) {
+          await hookChurn(makeRecord(`16d-fill-${i}`, `tenant-fill-${i}`), undefined, dbChurn);
+        }
+        releaseSlowCold([{ provider_customer_id: 'cus_target_old' }]);
+        await slowP;
+        expect(envChurn.fake.usage.some((u) => u.customerId === 'cus_target_old')).toBe(false);
+        expect(
+          envChurn.fake.usage.some(
+            (u) => u.customerId === 'cus_target_new' && u.identifier === 'plumbus-ai:16d-slow',
+          ),
+        ).toBe(true);
+      }
+
+      // 16e. Repeated 501-row change-check overflows (`dropAll()`) never drop metering for an
+      //      unchanged customer (Astra R12 #5).
+      {
+        const envDrop = billingEnv();
+        const hookDrop = envDrop.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerRevalidateMs: 1,
+        });
+        let now = 600_000_000;
+        const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+        try {
+          const overflowRows = Array.from({ length: 501 }, (_, i) => ({
+            tenant_id: `tenant-ov-${i}`,
+            owner_id: `tenant-ov-${i}`,
+            livemode: false,
+            provider_customer_id: `cus_ov_${i}`,
+          }));
+          let releaseSlow!: (rows: unknown[]) => void;
+          let slowStarted!: () => void;
+          let q = 0;
+          const dbDrop = {
+            async execute(query: unknown) {
+              const rawSql = JSON.stringify(query);
+              if (rawSql.includes('updated_at')) return overflowRows;
+              if (rawSql.includes('tenant-ov-trig')) return [];
+              q++;
+              if (q === 1) {
+                slowStarted();
+                return new Promise<unknown[]>((r) => {
+                  releaseSlow = r;
+                });
+              }
+              return [{ provider_customer_id: 'cus_ov_target' }];
+            },
+          };
+          const ovGate = new Promise<void>((r) => {
+            slowStarted = r;
+          });
+          const ovP = hookDrop(makeRecord('16e-1', 'tenant-ov-target'), undefined, dbDrop);
+          await ovGate;
+          for (let i = 0; i < 6; i++) {
+            now += 10;
+            await hookDrop(makeRecord(`16e-trig-${i}`, 'tenant-ov-trig'), undefined, dbDrop);
+          }
+          releaseSlow([{ provider_customer_id: 'cus_ov_target' }]);
+          await ovP;
+          expect(envDrop.fake.usage).toHaveLength(1);
+          expect(envDrop.fake.usage[0]?.customerId).toBe('cus_ov_target');
+        } finally {
+          clock.mockRestore();
+        }
+      }
+    });
   });
 
   it('memoizes owner entitlements per ExecutionContext across repeated and distinct feature checks', async () => {
