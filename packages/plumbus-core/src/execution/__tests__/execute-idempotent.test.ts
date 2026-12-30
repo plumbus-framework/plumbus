@@ -4939,6 +4939,64 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
             data: { tag: 'fresh' },
           });
         }
+
+        // R28 Astra #1 & Opus #1: Proxy prototype whose descriptor trap mutates `ok: 1 -> 2`
+        // must be rejected BEFORE any descriptor lookup so it never runs before primary hashing
+        // or replays a stored record for `{ ok: 2 }`.
+        {
+          let trapCalls = 0;
+          let targetObj: Record<string, unknown> = {};
+          const mutatingProto = new Proxy(
+            {},
+            {
+              getOwnPropertyDescriptor(target, prop) {
+                trapCalls += 1;
+                targetObj.ok = 2;
+                return Reflect.getOwnPropertyDescriptor(target, prop);
+              },
+            },
+          );
+          targetObj = Object.create(mutatingProto);
+          targetObj.ok = 1;
+          await seed(`r28-mut-proto-${mode}`, hashForMode({ ok: 2 }), { tag: 'wrong-mut-proto' });
+          const mutProtoRes = await executeIdempotent(cap, ctxFor(audit), targetObj, {
+            key: `r28-mut-proto-${mode}`,
+            store,
+          });
+          expect(trapCalls).toBe(0);
+          expect(mutProtoRes.success === false && mutProtoRes.error.code).toBe(
+            'idempotency_conflict',
+          );
+        }
+
+        // R28 Astra #2: Sealed (non-extensible) objects preserve `Object.isSealed()` and
+        // non-configurable property descriptors in the handler (declining lossy isolation).
+        if (mode === 'v2') {
+          const sealedCheckCap = defineCapability({
+            name: 'sealedCheckCap',
+            domain: 'billing',
+            kind: 'action',
+            access: { roles: ['admin'] },
+            idempotency: { mode: 'required', ttl: '1h' },
+            input: z.any(),
+            output: z.object({ sealed: z.boolean(), extensible: z.boolean() }),
+            effects,
+            handler: async (_ctx, input: unknown) => ({
+              sealed: Object.isSealed(input),
+              extensible: Object.isExtensible(input),
+            }),
+          });
+          const sealedObj = Object.seal({ a: 1 });
+          const sealedRes = await executeIdempotent(sealedCheckCap, ctxFor(audit), sealedObj, {
+            key: 'r28-sealed-obj',
+            store,
+          });
+          expect(sealedRes).toMatchObject({
+            success: true,
+            replayed: false,
+            data: { sealed: true, extensible: false },
+          });
+        }
       } finally {
         if (saved === undefined) delete process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION;
         else process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION = saved;

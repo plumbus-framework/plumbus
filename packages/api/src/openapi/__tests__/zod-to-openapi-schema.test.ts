@@ -625,5 +625,20 @@ describe('zodToOpenApiSchema', () => {
       'gamma',
       'beta',
     ]);
+
+    // R28 Astra #3: Proxy-wrapped Zod field with dynamic `_def` bypasses caching.
+    let dynamicField: z.ZodTypeAny = z.string();
+    const proxiedField = new Proxy(z.string(), {
+      get(_target, prop, receiver) {
+        if (prop === '_def') return dynamicField._def;
+        return Reflect.get(dynamicField, prop, receiver);
+      },
+    });
+    const dynamicProxySchema = z.object({ val: proxiedField });
+    const dp1 = zodToOpenApiSchema(dynamicProxySchema);
+    expect((dp1.properties as Record<string, { type?: string }>).val?.type).toBe('string');
+    dynamicField = z.number();
+    const dp2 = zodToOpenApiSchema(dynamicProxySchema);
+    expect((dp2.properties as Record<string, { type?: string }>).val?.type).toBe('number');
   });
 });

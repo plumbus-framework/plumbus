@@ -293,6 +293,15 @@ function isArrayIndexKey(key: PropertyKey, len: number): boolean {
   return Number.isInteger(idx) && idx >= 0 && idx < len && String(idx) === key;
 }
 
+function hasProxyInProtoChain(obj: object): boolean {
+  let cur: object | null = obj;
+  while (cur !== null) {
+    if (nodeTypes.isProxy(cur)) return true;
+    cur = Object.getPrototypeOf(cur);
+  }
+  return false;
+}
+
 /**
  * Purely descriptor-based static inspection (zero getter, iterator, or method invocations)
  * determining whether a non-isolated input graph can safely be hashed a second time with
@@ -323,7 +332,7 @@ function isSafeForAlternateHash(root: unknown): boolean {
       return false;
     }
     const obj = val as object;
-    if (nodeTypes.isProxy(obj)) return false;
+    if (hasProxyInProtoChain(obj)) return false;
     if (visited.has(obj)) return true;
     visited.add(obj);
 
@@ -579,7 +588,7 @@ function isolateValidatedValue(
   }
 
   const obj = value as object;
-  if (nodeTypes.isProxy(obj)) {
+  if (hasProxyInProtoChain(obj)) {
     return { ok: false };
   }
   if (ancestors.has(obj)) {
@@ -587,6 +596,12 @@ function isolateValidatedValue(
   }
   if (seen.has(obj)) {
     return { ok: true, value: seen.get(obj) };
+  }
+  // Decline isolation for sealed / non-extensible non-frozen objects so handler-visible
+  // extensibility and property descriptor attributes are preserved verbatim.
+  const isFrozen = Object.isFrozen(obj);
+  if (!isFrozen && !Object.isExtensible(obj)) {
+    return { ok: false };
   }
 
   const proto = Object.getPrototypeOf(obj);
@@ -696,7 +711,12 @@ function isolateValidatedValue(
           return { ok: false };
         }
         const desc = Object.getOwnPropertyDescriptor(obj, key);
-        if (!desc || desc.get !== undefined || desc.set !== undefined) {
+        if (
+          !desc ||
+          desc.get !== undefined ||
+          desc.set !== undefined ||
+          (!isFrozen && (!desc.writable || !desc.configurable))
+        ) {
           return { ok: false };
         }
         const item = isolateValidatedValue(desc.value, seen, clonedBuffers, ancestors, depth + 1);
@@ -746,7 +766,12 @@ function isolateValidatedValue(
       const key = keys[i];
       if (key === undefined) continue;
       const desc = Object.getOwnPropertyDescriptor(obj, key);
-      if (!desc || desc.get !== undefined || desc.set !== undefined) {
+      if (
+        !desc ||
+        desc.get !== undefined ||
+        desc.set !== undefined ||
+        (!isFrozen && (!desc.writable || !desc.configurable))
+      ) {
         return { ok: false };
       }
       const iv = isolateValidatedValue(desc.value, seen, clonedBuffers, ancestors, depth + 1);

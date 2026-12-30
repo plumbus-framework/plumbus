@@ -171,7 +171,7 @@ function isCacheableZodSchema(
   collectionGuards: CollectionGuard[],
   snapshots: ShapeSnapshots,
 ): boolean {
-  if (schema === null || typeof schema !== 'object') {
+  if (schema === null || typeof schema !== 'object' || nodeTypes.isProxy(schema)) {
     return false;
   }
   if (ancestors.has(schema)) {
@@ -182,7 +182,7 @@ function isCacheableZodSchema(
   }
 
   const def = (schema as { _def?: Record<string, unknown> })._def;
-  if (def === null || typeof def !== 'object') {
+  if (def === null || typeof def !== 'object' || nodeTypes.isProxy(def)) {
     return false;
   }
   const typeName = def.typeName;
