@@ -818,7 +818,6 @@ interface DbBridgeState {
   pendingLookupKeys: Map<string, number>;
   seq: number;
   globalWriteEpoch: number;
-  globalChangeEpoch: number;
   globalOverflowEpoch: number;
   prunedFloor: number;
   keyEpoch: Map<string, number>;
@@ -876,7 +875,6 @@ function createAiUsageBridge(
         pendingLookupKeys: new Map(),
         seq: 0,
         globalWriteEpoch: 0,
-        globalChangeEpoch: 0,
         globalOverflowEpoch: 0,
         prunedFloor: 0,
         keyEpoch: new Map(),
@@ -898,21 +896,14 @@ function createAiUsageBridge(
 
   const versionOf = (state: DbBridgeState, key: string): number => {
     const k = state.keyEpoch.get(key) ?? 0;
-    const globalFloor =
-      state.globalWriteEpoch > state.globalChangeEpoch
-        ? state.globalWriteEpoch
-        : state.globalChangeEpoch;
-    const floor = globalFloor > state.prunedFloor ? globalFloor : state.prunedFloor;
+    const floor =
+      state.globalWriteEpoch > state.prunedFloor ? state.globalWriteEpoch : state.prunedFloor;
     return k > floor ? k : floor;
   };
 
   const changeVersionOf = (state: DbBridgeState, key: string): number => {
     const k = state.changeEpoch.get(key) ?? 0;
-    const floor =
-      state.globalChangeEpoch > state.changePrunedFloor
-        ? state.globalChangeEpoch
-        : state.changePrunedFloor;
-    return k > floor ? k : floor;
+    return k > state.changePrunedFloor ? k : state.changePrunedFloor;
   };
 
   const prunePerKeyMetadata = (state: DbBridgeState, protectedKey?: string): void => {
@@ -1520,7 +1511,38 @@ function createAiUsageBridge(
         return;
       }
       if (rawRows.length > CHANGE_CHECK_LIMIT) {
-        dropAll();
+        // Before discarding the overflowed batch, preserve any valid per-owner evidence
+        // observed in these rows so repeated overflows can never accept a known-stale
+        // customer id when the overflow batch itself already reported its replacement.
+        const overflowSeq = bumpOverflowAll(state);
+        for (const item of rawRows) {
+          if (item === null || typeof item !== 'object') continue;
+          const r = item as Record<string, unknown>;
+          if (
+            typeof r.tenant_id !== 'string' ||
+            r.tenant_id.length === 0 ||
+            typeof r.owner_id !== 'string' ||
+            r.owner_id.length === 0 ||
+            typeof r.livemode !== 'boolean' ||
+            typeof r.provider_customer_id !== 'string' ||
+            r.provider_customer_id.length === 0
+          ) {
+            continue;
+          }
+          const key = cacheKeyOf(r.tenant_id, r.owner_id, r.livemode);
+          if (isCustomerRejectedAfter(state, r.provider_customer_id, seqBefore)) {
+            bumpChange(state, key);
+            state.confirmedByKey.delete(key);
+            continue;
+          }
+          if (versionOf(state, key) <= overflowSeq) {
+            recordConfirmedCustomer(state, key, r.provider_customer_id, overflowSeq);
+          }
+        }
+        state.positiveCache.clear();
+        state.negativeCache.clear();
+        state.inFlightLookups.clear();
+        state.seenChangeCustomerIds.clear();
         return;
       }
       // Validate every row before mutating cache state so malformed change-check

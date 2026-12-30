@@ -4241,6 +4241,14 @@ describe('usage and purchases', () => {
             },
           };
           await hookAbc(makeRecord('18a-seed', 'tenant-18a'), undefined, dbAbc);
+          // Register A with the fake provider so `meterErrorReport()` only rejects B, not A.
+          envAbc.fake.customers.set('cus_18a_A', {
+            id: 'cus_18a_A',
+            accountId: null,
+            email: 'a@test.local',
+            name: null,
+            metadata: {},
+          });
           now += 10;
           const ccGate = new Promise<void>((r) => {
             ccStarted = r;
@@ -4307,6 +4315,14 @@ describe('usage and purchases', () => {
             },
           };
           await hookRejFloor(makeRecord('18b-seed', 'tenant-18b'), undefined, dbRejFloor);
+          // Register A with the fake provider so `meterErrorReport()` only rejects B, not A.
+          envRejFloor.fake.customers.set('cus_18b_A', {
+            id: 'cus_18b_A',
+            accountId: null,
+            email: 'a@test.local',
+            name: null,
+            metadata: {},
+          });
           now += 10;
           const ccGate = new Promise<void>((r) => {
             ccStarted = r;
@@ -4318,10 +4334,6 @@ describe('usage and purchases', () => {
           );
           await ccGate;
           dbId = 'cus_18b_C';
-          // Notify rejection of B followed by 1,030 unrelated rejections (evicting B from map)
-          const caches = (envRejFloor.payments as unknown as { __internalRuntime?: unknown })
-            .__internalRuntime;
-          void caches;
           await envRejFloor.fake.recordUsage?.({
             customerId: 'cus_18b_B',
             eventName: 'ai_tokens',
@@ -4426,6 +4438,82 @@ describe('usage and purchases', () => {
               identifier: 'plumbus-ai:18c-1',
             }),
           ]);
+        } finally {
+          clock.mockRestore();
+        }
+      }
+
+      // 18d. Repeated 501-row overflows where the 4th overflow batch itself reports a replacement
+      //      customer B for the target owner must NEVER accept stale A on the final attempt (Astra R15 #1)
+      {
+        const envOvReplace = billingEnv();
+        const hookOvReplace = envOvReplace.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerRevalidateMs: 1,
+        });
+        let now = 860_000_000;
+        const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+        try {
+          const baseOverflow = Array.from({ length: 501 }, (_, i) => ({
+            tenant_id: `tenant-ovr-${i}`,
+            owner_id: `tenant-ovr-${i}`,
+            livemode: false,
+            provider_customer_id: `cus_ovr_${i}`,
+          }));
+          let overflowCount = 0;
+          let attemptStarted!: () => void;
+          let releaseAttempt!: (rows: unknown[]) => void;
+          const dbOvReplace = {
+            async execute(query: unknown) {
+              const rawSql = JSON.stringify(query);
+              if (rawSql.includes('updated_at')) {
+                overflowCount++;
+                if (overflowCount === 4) {
+                  return [
+                    {
+                      tenant_id: 'tenant-ovr-target',
+                      owner_id: 'tenant-ovr-target',
+                      livemode: false,
+                      provider_customer_id: 'cus_ovr_B',
+                    },
+                    ...baseOverflow.slice(0, 500),
+                  ];
+                }
+                return baseOverflow;
+              }
+              if (rawSql.includes('tenant-ovr-trig')) return [];
+              attemptStarted();
+              return new Promise<unknown[]>((r) => {
+                releaseAttempt = r;
+              });
+            },
+          };
+          let gate = new Promise<void>((r) => {
+            attemptStarted = r;
+          });
+          const callP = hookOvReplace(
+            makeRecord('18d-1', 'tenant-ovr-target'),
+            undefined,
+            dbOvReplace,
+          );
+          for (let a = 0; a < 4; a++) {
+            await gate;
+            now += 10;
+            await hookOvReplace(
+              makeRecord(`18d-trig-${a}`, 'tenant-ovr-trig'),
+              undefined,
+              dbOvReplace,
+            );
+            if (a < 3) {
+              gate = new Promise<void>((r) => {
+                attemptStarted = r;
+              });
+            }
+            releaseAttempt([{ provider_customer_id: 'cus_ovr_A' }]);
+          }
+          await expect(callP).rejects.toThrow(/changed repeatedly/);
+          expect(envOvReplace.fake.usage.some((u) => u.customerId === 'cus_ovr_A')).toBe(false);
         } finally {
           clock.mockRestore();
         }
