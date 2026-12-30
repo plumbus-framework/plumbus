@@ -362,6 +362,8 @@ const ctx = createTestContext({
 });
 ```
 
+For an anonymous caller, pass `auth: { userId: undefined, tenantId: undefined, roles: [], scopes: [], provider: "anonymous" }`. Omitting either ID keeps its default (`test-user` or `test-tenant`). A tenant alone is enough to scope an idempotency key, even when the provider is `anonymous`.
+
 ### mockAI
 
 Provide predetermined AI responses:
