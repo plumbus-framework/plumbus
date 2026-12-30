@@ -48,8 +48,12 @@ export function assertPathWithinRoot(absRoot: string, filePath: string): string 
   return resolved;
 }
 
-export function resolveGeneratedPath(outputRoot: string, filePath: string): string {
+export function resolveGeneratedPath(
+  outputRoot: string,
+  filePath: string,
+  verifiedDirs?: Set<string>,
+): string {
   const resolved = assertPathWithinRoot(path.resolve(outputRoot), filePath);
-  assertNoSymlinkPath(resolved);
+  assertNoSymlinkPath(resolved, verifiedDirs);
   return resolved;
 }

@@ -1,15 +1,17 @@
 import { assertPathSegment } from '../scaffold-validation.js';
 import { type GeneratedFile, writeGeneratedFiles } from '../scaffold-write.js';
+
 // ── plumbus generate ──
 // Auto-generate derived artifacts from contracts
 
-import type { Command } from 'commander';
-import * as JSONC from 'jsonc-parser';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import type { Command } from 'commander';
+import * as JSONC from 'jsonc-parser';
 import { z } from 'zod';
 import { getCanonicalCapabilityName } from '../../execution/canonical-name.js';
 import { CapabilityRegistry } from '../../execution/capability-registry.js';
+import { jobEventType } from '../../jobs/types.js';
 import { buildMcpManifest, isMcpExposed, renderSkillFile } from '../../mcp/index.js';
 import type { CapabilityContract } from '../../types/capability.js';
 import type { EntityDefinition } from '../../types/entity.js';
@@ -18,7 +20,6 @@ import type { EventDefinition } from '../../types/event.js';
 import type { FieldDescriptor } from '../../types/fields.js';
 import type { FlowDefinition } from '../../types/flow.js';
 import { discoverResources } from '../discover.js';
-import { jobEventType } from '../../jobs/types.js';
 import {
   detectMonorepoLayout,
   exists,

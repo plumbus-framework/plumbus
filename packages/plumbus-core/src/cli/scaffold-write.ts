@@ -146,15 +146,20 @@ export function writeScaffoldFiles(
   const written: string[] = [];
   const skipped: string[] = [];
   const overwritten: string[] = [];
+  const verifiedDirs = new Set<string>();
 
   for (const file of files) {
-    const fullPath = resolveGeneratedPath(outputRoot, file.path);
+    const fullPath = resolveGeneratedPath(outputRoot, file.path, verifiedDirs);
     const existed = fs.existsSync(fullPath);
     if (!force && existed) {
       skipped.push(path.join(outputRoot, file.path));
     } else {
       try {
-        writeFile(fullPath, file.content, !force);
+        writeFile(fullPath, file.content, {
+          exclusive: !force,
+          verifiedDirs,
+          skipSymlinkCheck: true,
+        });
       } catch (error) {
         if (!force && (error as NodeJS.ErrnoException).code === 'EEXIST') {
           skipped.push(fullPath);
