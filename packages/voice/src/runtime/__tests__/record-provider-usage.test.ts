@@ -201,6 +201,8 @@ describe('recordDirectUtteranceCost', () => {
       text: 'מהמ',
       projectId: 'proj-9',
       sessionId: 'session-9',
+      ttsProvider: createMockTTSProvider(),
+      completed: true,
       operationName: 'voice.hearing_repair',
       tts,
     });
@@ -230,6 +232,8 @@ describe('recordDirectUtteranceCost', () => {
       text: 'mm-hm',
       projectId: 'proj-9',
       sessionId: 'session-9',
+      ttsProvider: createMockTTSProvider(),
+      completed: true,
       operationName: 'voice.backchannel',
       tts,
     });

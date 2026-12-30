@@ -1,18 +1,18 @@
-import { withDecisionSpendLimits, withSpendLimits } from './spend/guard.js';
-import type { AISpendLimiter } from './spend/types.js';
 import type {
-  DecisionRuntimeConfig,
-  DecisionRuntimeModule,
   DecisionQuestions,
   DecisionResult,
+  DecisionRuntimeConfig,
+  DecisionRuntimeModule,
 } from '@plumbus/ai-decision/types';
+import { withDecisionSpendLimits, withSpendLimits } from './spend/guard.js';
+import type { AISpendLimiter } from './spend/types.js';
 // ── AI Service Implementation ──
 // Full ctx.ai implementation: generate, extract, classify, retrieve
 // Integrates: provider adapter, prompt registry, validation, cost tracking, security, RAG, explainability
 
 import { z } from 'zod';
-import { createErrorService } from '../errors/index.js';
 import { AIBudgetExceededError, AISecurityBlockedError } from '../errors/data-errors.js';
+import { createErrorService } from '../errors/index.js';
 import type {
   AICostContext,
   AIDecideConfig,
@@ -24,11 +24,15 @@ import type {
   AIStreamEvent,
   AIToolEnabledGenerateResult,
 } from '../types/context.js';
-import type { AIReasoningConfig, PromptDefinition, ReasoningEffort } from '../types/prompt.js';
 import { deepFreeze } from '../types/deep-freeze.js';
+import type { AIReasoningConfig, PromptDefinition, ReasoningEffort } from '../types/prompt.js';
 import type { AICostRecord, AICostRecordInput, CostTracker } from './cost-tracker.js';
-import type { AIExplainabilityTracker } from './explainability.js';
-import { normalizeCost, validateTokenUsage } from './usage-validation.js';
+import {
+  type AIExplainabilityTracker,
+  createReadOnceView,
+  snapshotValue,
+} from './explainability.js';
+import { firstModel } from './model-name.js';
 import { estimateModelCost as calculateModelCost, findModelRate } from './model-pricing.js';
 import type { PromptRegistry } from './prompt-registry.js';
 import {
@@ -39,14 +43,15 @@ import {
   type AIToolChoice,
   type AIToolExecutionOptions,
   normalizeFinishReason,
-  type ProviderRequest,
   type ProviderAssistantState,
+  type ProviderRequest,
   type TokenUsage,
 } from './provider.js';
 import type { RAGPipeline } from './rag/pipeline.js';
 import { AIIncompleteOutputError, AIInvalidRequestError, AIRefusalError } from './refusal.js';
 import type { AISecurityConfig } from './security.js';
 import { checkPromptSecurity } from './security.js';
+import { normalizeCost, validateTokenUsage } from './usage-validation.js';
 import {
   AIValidationError,
   generateWithValidation,
@@ -146,12 +151,297 @@ function resolveReasoningOverride(
 }
 
 // Module-level WeakMap so `AIService.withContext()` and sibling service instances
-// reuse converted Zod→JSON provider schemas without leaking unreachable schemas.
-const sharedResponseSchemaCache = new WeakMap<z.ZodTypeAny, Record<string, unknown>>();
+// reuse converted Zod→JSON provider schemas for static schemas without leaking
+// unreachable schemas. Dynamic schemas (z.lazy, z.default, z.catch, z.effects, or
+// accessor-backed object shapes) bypass the cache, live guards invalidate mutated
+// `z.late.object()` shapes and mutable union/enum/tuple collections, and cached
+// JSON schemas are recursively frozen so custom adapters cannot mutate shared state
+// across tenants/services.
+interface CachedProviderSchemaEntry {
+  schema: Record<string, unknown>;
+  shapeGuards?: Array<{
+    shapeFn: () => unknown;
+    expectedFields: [string, unknown][];
+  }>;
+  arrayGuards?: Array<{
+    source: readonly unknown[];
+    expectedItems: unknown[];
+  }>;
+  recordGuards?: Array<{
+    source: Record<string, unknown>;
+    expectedEntries: [string, unknown][];
+  }>;
+}
+
+const sharedResponseSchemaCache = new WeakMap<z.ZodTypeAny, CachedProviderSchemaEntry>();
+
+function freezeJsonSchema<T>(value: T, seen = new Set<object>()): T {
+  if (value === null || typeof value !== 'object') return value;
+  const obj = value as object;
+  if (seen.has(obj)) return value;
+  seen.add(obj);
+  if (Array.isArray(obj)) {
+    for (let i = 0; i < obj.length; i++) {
+      freezeJsonSchema(obj[i], seen);
+    }
+  } else {
+    for (const key of Object.keys(obj)) {
+      freezeJsonSchema((obj as Record<string, unknown>)[key], seen);
+    }
+  }
+  return Object.freeze(value);
+}
+
+interface ProviderSchemaGuards {
+  shapeGuards: NonNullable<CachedProviderSchemaEntry['shapeGuards']>;
+  arrayGuards: NonNullable<CachedProviderSchemaEntry['arrayGuards']>;
+  recordGuards: NonNullable<CachedProviderSchemaEntry['recordGuards']>;
+}
+
+function isCacheableProviderZodSchema(
+  schema: unknown,
+  seen: Set<unknown>,
+  guards: ProviderSchemaGuards,
+): boolean {
+  if (!schema || typeof schema !== 'object') return false;
+  if (seen.has(schema)) return true;
+  seen.add(schema);
+  const def = (schema as { _def?: Record<string, unknown> })._def;
+  if (!def || typeof def !== 'object') return false;
+  const typeName = def.typeName;
+  if (
+    typeName === 'ZodLazy' ||
+    typeName === 'ZodDefault' ||
+    typeName === 'ZodCatch' ||
+    typeName === 'ZodEffects' ||
+    typeName === 'ZodPromise'
+  ) {
+    return false;
+  }
+  if (typeName === 'ZodObject') {
+    const shapeFn = def.shape;
+    if (typeof shapeFn !== 'function') return false;
+    const shape = (shapeFn as () => unknown)();
+    if (!shape || typeof shape !== 'object') return false;
+    const proto = Object.getPrototypeOf(shape);
+    if (proto !== Object.prototype && proto !== null) return false;
+    if (Object.getOwnPropertySymbols(shape).length > 0) return false;
+    const expectedFields: [string, unknown][] = [];
+    for (const key of Object.keys(shape)) {
+      const desc = Object.getOwnPropertyDescriptor(shape, key);
+      if (!desc || desc.get !== undefined || desc.set !== undefined) return false;
+      expectedFields.push([key, desc.value]);
+      if (!isCacheableProviderZodSchema(desc.value, seen, guards)) return false;
+    }
+    guards.shapeGuards.push({ shapeFn: shapeFn as () => unknown, expectedFields });
+    if (def.catchall && !isCacheableProviderZodSchema(def.catchall, seen, guards)) return false;
+    return true;
+  }
+  if (typeName === 'ZodArray') {
+    return isCacheableProviderZodSchema(def.type, seen, guards);
+  }
+  if (
+    typeName === 'ZodOptional' ||
+    typeName === 'ZodNullable' ||
+    typeName === 'ZodBranded' ||
+    typeName === 'ZodReadonly'
+  ) {
+    return isCacheableProviderZodSchema(def.innerType ?? def.type, seen, guards);
+  }
+  if (typeName === 'ZodEnum') {
+    if (!Array.isArray(def.values)) return false;
+    guards.arrayGuards.push({ source: def.values, expectedItems: [...def.values] });
+    return true;
+  }
+  if (typeName === 'ZodNativeEnum') {
+    if (!def.values || typeof def.values !== 'object') return false;
+    const source = def.values as Record<string, unknown>;
+    const expectedEntries: [string, unknown][] = [];
+    for (const key of Object.keys(source)) {
+      const desc = Object.getOwnPropertyDescriptor(source, key);
+      if (!desc || desc.get !== undefined || desc.set !== undefined) return false;
+      expectedEntries.push([key, desc.value]);
+    }
+    guards.recordGuards.push({ source, expectedEntries });
+    return true;
+  }
+  if (typeName === 'ZodTuple') {
+    const items = Array.isArray(def.items) ? def.items : [];
+    guards.arrayGuards.push({ source: items, expectedItems: [...items] });
+    for (const item of items) {
+      if (!isCacheableProviderZodSchema(item, seen, guards)) return false;
+    }
+    if (def.rest && !isCacheableProviderZodSchema(def.rest, seen, guards)) return false;
+    return true;
+  }
+  if (typeName === 'ZodRecord') {
+    if (def.keyType && !isCacheableProviderZodSchema(def.keyType, seen, guards)) return false;
+    return isCacheableProviderZodSchema(def.valueType, seen, guards);
+  }
+  if (typeName === 'ZodMap') {
+    return (
+      isCacheableProviderZodSchema(def.keyType, seen, guards) &&
+      isCacheableProviderZodSchema(def.valueType, seen, guards)
+    );
+  }
+  if (typeName === 'ZodSet') {
+    return isCacheableProviderZodSchema(def.valueType, seen, guards);
+  }
+  if (typeName === 'ZodUnion' || typeName === 'ZodDiscriminatedUnion') {
+    const options = Array.isArray(def.options) ? def.options : [];
+    guards.arrayGuards.push({ source: options, expectedItems: [...options] });
+    for (const opt of options) {
+      if (!isCacheableProviderZodSchema(opt, seen, guards)) return false;
+    }
+    return true;
+  }
+  if (typeName === 'ZodIntersection') {
+    return (
+      isCacheableProviderZodSchema(def.left, seen, guards) &&
+      isCacheableProviderZodSchema(def.right, seen, guards)
+    );
+  }
+  if (typeName === 'ZodPipeline') {
+    return (
+      isCacheableProviderZodSchema(def.in, seen, guards) &&
+      isCacheableProviderZodSchema(def.out, seen, guards)
+    );
+  }
+  return true;
+}
+
+function areProviderSchemaGuardsValid(entry: CachedProviderSchemaEntry): boolean {
+  if (entry.shapeGuards) {
+    for (const guard of entry.shapeGuards) {
+      const shape = guard.shapeFn();
+      if (!shape || typeof shape !== 'object') return false;
+      const proto = Object.getPrototypeOf(shape);
+      if (proto !== Object.prototype && proto !== null) return false;
+      if (Object.getOwnPropertySymbols(shape).length > 0) return false;
+      const keys = Object.keys(shape);
+      if (keys.length !== guard.expectedFields.length) return false;
+      for (let i = 0; i < keys.length; i++) {
+        const pair = guard.expectedFields[i];
+        if (!pair || keys[i] !== pair[0]) return false;
+        const desc = Object.getOwnPropertyDescriptor(shape, pair[0]);
+        if (
+          !desc ||
+          desc.get !== undefined ||
+          desc.set !== undefined ||
+          !Object.is(desc.value, pair[1])
+        ) {
+          return false;
+        }
+      }
+    }
+  }
+  if (entry.arrayGuards) {
+    for (const guard of entry.arrayGuards) {
+      if (guard.source.length !== guard.expectedItems.length) return false;
+      for (let i = 0; i < guard.expectedItems.length; i++) {
+        if (!Object.is(guard.source[i], guard.expectedItems[i])) return false;
+      }
+    }
+  }
+  if (entry.recordGuards) {
+    for (const guard of entry.recordGuards) {
+      const keys = Object.keys(guard.source);
+      if (keys.length !== guard.expectedEntries.length) return false;
+      for (let i = 0; i < keys.length; i++) {
+        const pair = guard.expectedEntries[i];
+        if (!pair || keys[i] !== pair[0]) return false;
+        const desc = Object.getOwnPropertyDescriptor(guard.source, pair[0]);
+        if (
+          !desc ||
+          desc.get !== undefined ||
+          desc.set !== undefined ||
+          !Object.is(desc.value, pair[1])
+        ) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+function getCachedProviderJsonSchema(
+  schema: z.ZodTypeAny,
+  promptName: string,
+): Record<string, unknown> {
+  const cached = sharedResponseSchemaCache.get(schema);
+  if (cached) {
+    if (areProviderSchemaGuardsValid(cached)) {
+      return cached.schema;
+    }
+    sharedResponseSchemaCache.delete(schema);
+  }
+  const guards: ProviderSchemaGuards = { shapeGuards: [], arrayGuards: [], recordGuards: [] };
+  const cacheable = isCacheableProviderZodSchema(schema, new Set(), guards);
+  const converted = zodToProviderJsonSchema(schema, { promptName });
+  if (!cacheable) {
+    return converted.schema;
+  }
+  const frozen = freezeJsonSchema(converted.schema);
+  const entry: CachedProviderSchemaEntry = { schema: frozen };
+  if (guards.shapeGuards.length > 0) entry.shapeGuards = guards.shapeGuards;
+  if (guards.arrayGuards.length > 0) entry.arrayGuards = guards.arrayGuards;
+  if (guards.recordGuards.length > 0) entry.recordGuards = guards.recordGuards;
+  sharedResponseSchemaCache.set(schema, entry);
+  return frozen;
+}
+
+let cachedDecisionRuntime: DecisionRuntimeModule | undefined;
+let cachedDecisionRuntimePromise: Promise<DecisionRuntimeModule> | undefined;
+let decisionRuntimeGeneration = 0;
+
+function defaultLoadDecisionRuntime(): Promise<DecisionRuntimeModule> {
+  // Runtime loading keeps the shared package's core error/Zod imports out of initialization.
+  const packageName = '@plumbus/ai-decision';
+  return import(packageName) as Promise<DecisionRuntimeModule>;
+}
+
+/**
+ * @internal Memoizes dynamic loading of `@plumbus/ai-decision`, clearing the
+ * cached promise on rejection so transient load errors can retry cleanly.
+ */
+export function loadDecisionRuntime(
+  loader: () => Promise<DecisionRuntimeModule> = defaultLoadDecisionRuntime,
+): Promise<DecisionRuntimeModule> {
+  if (cachedDecisionRuntime) return Promise.resolve(cachedDecisionRuntime);
+  if (!cachedDecisionRuntimePromise) {
+    const generation = decisionRuntimeGeneration;
+    cachedDecisionRuntimePromise = loader().then(
+      (mod) => {
+        if (generation === decisionRuntimeGeneration) {
+          cachedDecisionRuntime = mod;
+        }
+        return mod;
+      },
+      (err) => {
+        if (generation === decisionRuntimeGeneration) {
+          cachedDecisionRuntimePromise = undefined;
+        }
+        throw err;
+      },
+    );
+  }
+  return cachedDecisionRuntimePromise;
+}
+
+/** @internal Clears cached `@plumbus/ai-decision` runtime (for tests). */
+export function resetDecisionRuntimeCache(): void {
+  decisionRuntimeGeneration += 1;
+  cachedDecisionRuntime = undefined;
+  cachedDecisionRuntimePromise = undefined;
+}
 
 const classifyOptionsSchema = z.object({
   provider: z.string().trim().min(1).optional(),
-  model: z.string().trim().min(1).optional(),
+  model: z
+    .string()
+    .transform((model) => firstModel(model))
+    .optional(),
   threshold: z.number().finite().min(0).max(1).optional(),
 });
 
@@ -174,7 +464,6 @@ const UNRESERVED_OPERATIONS = new Set<string>(['transcribe', 'synthesize', 'tran
 export function createAIService(config: AIServiceConfig): AIService {
   const {
     providers,
-    defaultProvider,
     promptRegistry,
     costTracker,
     ragPipeline,
@@ -183,7 +472,6 @@ export function createAIService(config: AIServiceConfig): AIService {
     onAICostRecorded,
     spendLimiter,
   } = config;
-  const responseSchemaCache = sharedResponseSchemaCache;
 
   /** Who a call is for, as spending limits see it. */
   function spendContext(operation: string, costContext: AICostContext | undefined) {
@@ -202,7 +490,7 @@ export function createAIService(config: AIServiceConfig): AIService {
     operation: 'generate' | 'extract' | 'classify',
     costContext: AICostContext | undefined,
   ) {
-    const name = providerName ?? defaultProvider;
+    const name = providerName ?? config.defaultProvider;
     const registered = providers[name];
     if (!registered) {
       const available = Object.keys(providers).join(', ');
@@ -212,26 +500,29 @@ export function createAIService(config: AIServiceConfig): AIService {
     // One instance per logical call. Mark dispatch *inside* both budget guards:
     // a denied reservation or token check must never create an unknown-cost row.
     let dispatched = false;
+    const defaultModel = firstModel(registered.defaultModel);
+    // Apply the adapter default only at dispatch. It must not override the
+    // response model when pricing a call that left the model unspecified.
+    function forDispatch(request: ProviderRequest): ProviderRequest {
+      return request.model || !defaultModel ? request : { ...request, model: defaultModel };
+    }
     const tracked: AIProviderAdapter = {
       ...registered,
       name: registered.name,
       reportsRetries: registered.reportsRetries,
-      defaultModel: registered.defaultModel,
+      defaultModel,
       complete(request) {
         dispatched = true;
-        return registered.complete(request);
+        return registered.complete(forDispatch(request));
       },
       stream(request) {
         dispatched = true;
-        return registered.stream(request);
+        return registered.stream(forDispatch(request));
       },
       embed: (request) => registered.embed(request),
     };
     const adapter = spendLimiter
-      ? withSpendLimits(tracked, spendLimiter, {
-          ...spendContext(operation, costContext),
-          defaultModel: config.defaultModel ?? registered.defaultModel,
-        })
+      ? withSpendLimits(tracked, spendLimiter, spendContext(operation, costContext))
       : tracked;
 
     // Keep completed attempts independently of the final error. A validation
@@ -242,12 +533,7 @@ export function createAIService(config: AIServiceConfig): AIService {
     let unpriced: Attempts | undefined;
 
     function modelFor(request: ProviderRequest) {
-      return (
-        request.model?.trim() ||
-        responseModel?.trim() ||
-        adapter.defaultModel?.trim() ||
-        adapter.name
-      );
+      return firstModel(request.model, responseModel, adapter.defaultModel) ?? adapter.name;
     }
 
     function account(usage: TokenUsage, cost: number | undefined, model: string) {
@@ -279,7 +565,7 @@ export function createAIService(config: AIServiceConfig): AIService {
         account(
           stream.usage ?? zero,
           stream.cost,
-          request.model?.trim() || adapter.defaultModel?.trim() || adapter.name,
+          firstModel(request.model, adapter.defaultModel) ?? adapter.name,
         );
       }
       if (!priced && !unpriced) return;
@@ -337,12 +623,12 @@ export function createAIService(config: AIServiceConfig): AIService {
             calculateModelCost(usage.inputTokens, usage.outputTokens, model, usage);
           account(usage, cost, model);
           dispatched = false;
-          return { ...response, cost };
+          return { ...response, model, cost };
         } catch (err) {
           if (err instanceof AIRefusalError || err instanceof AIIncompleteOutputError) {
             responseModel = err.model;
+            const model = modelFor(request);
             if (err.usage.totalTokens > 0) {
-              const model = modelFor(request);
               const { usage } = err;
               account(
                 usage,
@@ -350,6 +636,11 @@ export function createAIService(config: AIServiceConfig): AIService {
                 model,
               );
               dispatched = false;
+            }
+            if (!err.model?.trim()) {
+              throw err instanceof AIIncompleteOutputError
+                ? new AIIncompleteOutputError({ ...err, model })
+                : new AIRefusalError({ ...err, model });
             }
           }
           throw err;
@@ -416,12 +707,7 @@ export function createAIService(config: AIServiceConfig): AIService {
       return undefined;
     }
 
-    const cached = responseSchemaCache.get(promptDef.output);
-    if (cached) return cached;
-
-    const converted = zodToProviderJsonSchema(promptDef.output, { promptName });
-    responseSchemaCache.set(promptDef.output, converted.schema);
-    return converted.schema;
+    return getCachedProviderJsonSchema(promptDef.output, promptName);
   }
 
   function getTypedAIErrorStatus(err: unknown): 'refused' | 'incomplete' | 'failed' {
@@ -561,7 +847,7 @@ export function createAIService(config: AIServiceConfig): AIService {
     return {
       system,
       text,
-      model: override?.model ?? def.model?.name ?? config.defaultModel,
+      model: firstModel(override?.model, def.model?.name),
       provider: override?.provider ?? def.model?.provider,
       temperature: override?.temperature ?? def.model?.temperature,
       maxTokens: override?.maxTokens ?? def.model?.maxTokens,
@@ -619,8 +905,9 @@ export function createAIService(config: AIServiceConfig): AIService {
     };
   }
 
-  function prepareGeneration(params: AIGenerateWithUsageConfig) {
-    const { inputForAI, securityResult } = applyPromptSecurity(params.input);
+  function prepareGeneration(params: AIGenerateWithUsageConfig, streaming = false) {
+    const inputView = explainability ? createReadOnceView(params.input) : params.input;
+    const { inputForAI, securityResult } = applyPromptSecurity(inputView);
     checkBudget();
 
     const promptDef = promptRegistry?.has(params.prompt)
@@ -638,6 +925,12 @@ export function createAIService(config: AIServiceConfig): AIService {
     const responseSchema = getStrictResponseSchema(params.prompt, promptDef);
 
     const basePrompt = buildBasePrompt(promptInfo, inputForAI);
+    const streamTextMode =
+      singleTextField !== undefined || promptDef?.output instanceof z.ZodString;
+    const explainabilityInput =
+      explainability && (!streaming || (streamTextMode && securityResult?.warnings.length))
+        ? snapshotValue(inputForAI, undefined, 0, inputView)
+        : inputForAI;
     const useMultiTurn = Boolean(params.messages && params.messages.length > 0);
     const mergedSystem = useMultiTurn
       ? [promptInfo.system, basePrompt].filter((s) => s && String(s).trim().length > 0).join('\n\n')
@@ -647,7 +940,7 @@ export function createAIService(config: AIServiceConfig): AIService {
       system: mergedSystem || undefined,
       prompt: useMultiTurn ? '' : basePrompt,
       messages: params.messages,
-      model: params.model ?? promptInfo.model ?? config.defaultModel,
+      model: firstModel(params.model, promptInfo.model, config.defaultModel),
       temperature: promptInfo.temperature,
       maxTokens: promptInfo.maxTokens,
       reasoning: resolveReasoningOverride(params.reasoning, promptInfo.reasoning),
@@ -661,15 +954,29 @@ export function createAIService(config: AIServiceConfig): AIService {
       seed: params.seed,
       cache: params.cache ?? config.cache,
     };
-    return { activeProvider, request, promptDef, singleTextField, inputForAI, securityResult };
+    return {
+      activeProvider,
+      request,
+      promptDef,
+      singleTextField,
+      streamTextMode,
+      explainabilityInput,
+      securityResult,
+    };
   }
 
   async function _generateCore(
     params: AIGenerateWithUsageConfig & AIGenerateConfig,
   ): Promise<AIToolEnabledGenerateResult> {
     const start = performance.now();
-    const { activeProvider, request, promptDef, singleTextField, inputForAI, securityResult } =
-      prepareGeneration(params);
+    const {
+      activeProvider,
+      request,
+      promptDef,
+      singleTextField,
+      explainabilityInput,
+      securityResult,
+    } = prepareGeneration(params);
     const toolsEnabled = params.tools !== undefined;
     const outputValidationNone = params.outputValidation === 'none';
     const validateToolAnswer =
@@ -795,7 +1102,7 @@ export function createAIService(config: AIServiceConfig): AIService {
         promptName: promptDef ? params.prompt : undefined,
         model: resolvedModel,
         provider: activeProvider.name,
-        input: inputForAI,
+        input: explainabilityInput,
         output: result,
         usage: totalUsage,
         validation: {
@@ -882,16 +1189,20 @@ export function createAIService(config: AIServiceConfig): AIService {
     checkBudget();
 
     const { operation, schema } = options;
+    const explainabilityInput =
+      explainability && operation === 'classify'
+        ? snapshotValue({ labels: options.labels, ...inputForAI })
+        : inputForAI;
     const activeProvider = resolveProvider(options.provider, operation, params.costContext);
     const request: ProviderRequest = {
       system: options.system,
       prompt: options.prompt(textForAI),
-      model: options.model ?? config.defaultModel,
+      model: firstModel(options.model, config.defaultModel),
       responseFormat: 'json',
       responseSchema: config.enableStrictStructuredOutputs
         ? operation === 'classify'
           ? classifyOutputJsonSchema
-          : zodToProviderJsonSchema(schema, { promptName: operation }).schema
+          : getCachedProviderJsonSchema(schema, operation)
         : undefined,
       signal: params.signal,
     };
@@ -924,7 +1235,7 @@ export function createAIService(config: AIServiceConfig): AIService {
 
     explainability?.record({
       ...invocation,
-      input: operation === 'classify' ? { labels: options.labels, ...inputForAI } : inputForAI,
+      input: explainabilityInput,
       securityWarnings: securityResult?.warnings.map((warning) => warning.message),
       output: result,
       validation: { passed: validated.attempts === 1, attempts: validated.attempts },
@@ -959,18 +1270,19 @@ export function createAIService(config: AIServiceConfig): AIService {
     project: (result: DecisionResult<Q>) => unknown = (result) => result.answers,
   ): Promise<DecisionResult<Q>> {
     const costContext = params.costContext ? { ...params.costContext } : undefined;
-    // Runtime loading keeps the shared package's core error/Zod imports out of initialization.
-    const packageName = '@plumbus/ai-decision';
-    const runtime = (await import(packageName)) as DecisionRuntimeModule;
+    const runtime = cachedDecisionRuntime ?? (await loadDecisionRuntime());
     let securedInput: Record<string, unknown> = {};
     let warnings: string[] | undefined;
     let decisionName: string | undefined;
     const result = await runtime.runDecision<Q>(params, guardedDecisions(operation, costContext), {
       secure(input) {
-        const checked = applyPromptSecurity(input);
-        securedInput = checked.inputForAI;
+        const inputView = explainability ? createReadOnceView(input) : input;
+        const checked = applyPromptSecurity(inputView);
+        securedInput = explainability
+          ? snapshotValue(checked.inputForAI, undefined, 0, inputView)
+          : checked.inputForAI;
         warnings = checked.securityResult?.warnings.map((warning) => warning.message);
-        return securedInput;
+        return checked.inputForAI;
       },
       checkBudget,
       async record(record) {
@@ -1035,11 +1347,16 @@ export function createAIService(config: AIServiceConfig): AIService {
 
     async *streamGenerate(params): AsyncIterable<AIStreamEvent> {
       const streamStart = performance.now();
-      const { activeProvider, request, promptDef, singleTextField, inputForAI, securityResult } =
-        prepareGeneration(params);
+      const {
+        activeProvider,
+        request,
+        promptDef,
+        singleTextField,
+        streamTextMode,
+        explainabilityInput,
+        securityResult,
+      } = prepareGeneration(params, true);
       const streamSecurityWarnings = securityResult?.warnings.map((w) => w.message);
-      const streamTextMode =
-        singleTextField !== undefined || promptDef?.output instanceof z.ZodString;
       request.responseFormat = streamTextMode ? 'text' : 'json';
       if (streamTextMode) request.responseSchema = undefined;
 
@@ -1193,7 +1510,7 @@ export function createAIService(config: AIServiceConfig): AIService {
             promptName: promptDef ? params.prompt : undefined,
             model: resolvedModel,
             provider: activeProvider.name,
-            input: inputForAI,
+            input: explainabilityInput,
             output: singleTextField
               ? { [singleTextField]: fullText.trim() }
               : { text: fullText.trim() },
@@ -1407,6 +1724,7 @@ export function createAIService(config: AIServiceConfig): AIService {
       }
 
       const start = performance.now();
+      const query = params.query;
 
       checkBudget();
 
@@ -1422,7 +1740,7 @@ export function createAIService(config: AIServiceConfig): AIService {
                 withSpendLimits(provider, spendLimiter, spendContext('embed', undefined)),
             }
           : {}),
-        query: params.query,
+        query,
         tenantId: config.budget?.tenantId,
         corpus: params.corpus,
         filter: params.filter,
@@ -1436,7 +1754,7 @@ export function createAIService(config: AIServiceConfig): AIService {
       if (explainability) {
         explainability.record({
           operation: 'retrieve',
-          input: { query: params.query },
+          input: { query },
           output: results,
           retrievalSources: results,
           actor: config.budget?.actor,

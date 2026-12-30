@@ -139,6 +139,7 @@ export type ServerExtensions = Pick<
   ServerConfig,
   | 'onRoutesRegistered'
   | 'resolveAiOverrides'
+  | 'aiOverridesCacheTtlMs'
   | 'onCapabilityError'
   | 'onProcessError'
   | 'onAICostRecorded'

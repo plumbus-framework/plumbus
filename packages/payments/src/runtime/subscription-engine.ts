@@ -23,7 +23,7 @@ import type {
   SubscriptionItemView,
 } from '../types/records.js';
 import { expireSubscriptionCheckout, recordSubscription } from './apply-state.js';
-import { completeCreation, unsupported } from './charge-engine.js';
+import { checkoutDeadline, completeCreation, unsupported } from './charge-engine.js';
 import { creationPending, fingerprint, runPendingCreation } from './pending-creation.js';
 import {
   findOne,
@@ -192,17 +192,14 @@ export async function startSubscription(
         )
       : randomUUID());
   const now = ctx.time.now();
-  let expiresAt: Date;
-  if (existing) {
-    if (!existing.checkoutExpiresAt || existing.checkoutExpiresAt <= now)
-      throw reconcileCheckout(ctx);
-    expiresAt = existing.checkoutExpiresAt;
-  } else {
-    const requested = new Date(
-      now.getTime() + runtime.config.checkout.expiresAfterMinutes * 60_000,
-    );
-    expiresAt = provider.checkoutExpiry?.(requested, now) ?? requested;
-  }
+  const previousExpiry = existing?.checkoutExpiresAt;
+  const renew =
+    existing?.providerSubscriptionId.startsWith('rejected:') &&
+    previousExpiry &&
+    previousExpiry <= now;
+  if (existing && !renew && (!previousExpiry || previousExpiry <= now))
+    throw reconcileCheckout(ctx);
+  const expiresAt = !previousExpiry || renew ? checkoutDeadline(runtime, now) : previousExpiry;
   const row: PaymentSubscriptionRow = existing ?? {
     id,
     tenantId: party.tenantId,
@@ -264,6 +261,12 @@ export async function startSubscription(
       provider,
       insert: !existing,
       placeholder: row.providerSubscriptionId,
+      renewal: renew
+        ? {
+            previousInput: { ...input, expiresAt: previousExpiry },
+            updates: { checkoutExpiresAt: expiresAt },
+          }
+        : undefined,
       // Expiry changes status without replacing the placeholder. Include both
       // in the claim so neither completion nor rejection can undo that webhook.
       setId: (providerSubscriptionId) => ({

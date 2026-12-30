@@ -236,6 +236,64 @@ describe('subscription checkout', () => {
     expect(send.mock.calls[1]?.[0].idempotencyKey).toBe(send.mock.calls[0]?.[0].idempotencyKey);
   });
 
+  it('releases the sender claim outside a failed transaction and preserves the rejection', async () => {
+    const env = await setupCheckout();
+    const rejected = env.ctx.errors.validation('Rejected checkout');
+    const send = vi.spyOn(env.fake, 'createSubscriptionCheckout').mockRejectedValueOnce(rejected);
+    const updateWhere = vi
+      .fn()
+      .mockResolvedValueOnce({ matched: true })
+      .mockRejectedValue(new Error('transaction aborted'));
+    const remove = vi.fn().mockRejectedValue(new Error('delete failed'));
+    // The marker is visible only inside the failed transaction. Rollback leaves
+    // the original sender claim on the outer repository.
+    const ctx = {
+      ...env.ctx,
+      __runtime: {
+        ...env.ctx.__runtime,
+        withTransaction: async <T>(fn: (scope: any) => Promise<T>) =>
+          fn({
+            data: { ...env.ctx.data, PaymentSubscription: { updateWhere, delete: remove } },
+            events: env.ctx.events,
+          }),
+      },
+    };
+    await expect(env.run('createSubscription', seller, ctx)).rejects.toThrow('Rejected checkout');
+    expect(remove).toHaveBeenCalledOnce();
+    expect(updateWhere).toHaveBeenCalledOnce();
+    const retry = await env.run('createSubscription', seller);
+    expect(retry.subscription.checkout.clientSecret).toBeTruthy();
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+
+  it('renews only definitively rejected checkouts and persists the new expiry before sending', async () => {
+    const env = await setupCheckout();
+    const create = env.fake.createSubscriptionCheckout;
+    if (!create) throw env.ctx.errors.internal('Missing fake checkout');
+    const send = vi
+      .spyOn(env.fake, 'createSubscriptionCheckout')
+      .mockRejectedValueOnce(env.ctx.errors.validation('Rejected checkout'))
+      .mockImplementationOnce(async (input) => {
+        const [pending] = await env.repo.findMany();
+        expect(pending.checkoutExpiresAt).toEqual(input.expiresAt);
+        await create(input);
+        throw env.ctx.errors.internal('Response lost after renewal');
+      });
+    vi.spyOn(env.repo, 'delete').mockRejectedValueOnce(new Error('storage unavailable'));
+    await expect(env.run('createSubscription', seller)).rejects.toThrow('Rejected checkout');
+    const [row] = await env.repo.findMany();
+    const now = new Date(row.checkoutExpiresAt.getTime() + 60_000);
+    const later = { ...env.ctx, time: { now: () => now } };
+    await expect(env.run('createSubscription', seller, later)).rejects.toThrow(
+      'Response lost after renewal',
+    );
+    expect(send.mock.calls[1]?.[0].expiresAt.getTime()).toBeGreaterThan(now.getTime());
+    const retry = await env.run('createSubscription', seller, later);
+    expect(retry.subscription.id).toBe(row.id);
+    expect(send.mock.calls[2]).toEqual(send.mock.calls[1]);
+    expect(env.fake.subscriptionCheckouts.size).toBe(1);
+  });
+
   it('reclaims an orphaned rejection but does not compete with a live cleanup', async () => {
     const env = await setupCheckout();
     const send = vi

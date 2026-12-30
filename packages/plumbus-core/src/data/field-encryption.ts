@@ -41,10 +41,19 @@ export function isEncryptedValue(value: unknown): value is string {
 export function encryptFieldValue(plaintext: string, key: Buffer): string {
   const iv = randomBytes(IV_LENGTH);
   const cipher = createCipheriv('aes-256-gcm', key, iv);
-  const ciphertext = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+  const ciphertext = cipher.update(plaintext, 'utf8');
+  const final = cipher.final();
   const authTag = cipher.getAuthTag();
-  const payload = Buffer.concat([iv, authTag, ciphertext]).toString('base64url');
-  return `${ENCRYPTION_PREFIX}${payload}`;
+  let payload: Buffer;
+  if (final.length === 0) {
+    payload = Buffer.allocUnsafe(IV_LENGTH + AUTH_TAG_LENGTH + ciphertext.length);
+    iv.copy(payload, 0);
+    authTag.copy(payload, IV_LENGTH);
+    ciphertext.copy(payload, IV_LENGTH + AUTH_TAG_LENGTH);
+  } else {
+    payload = Buffer.concat([iv, authTag, ciphertext, final]);
+  }
+  return `${ENCRYPTION_PREFIX}${payload.toString('base64url')}`;
 }
 
 /**
@@ -67,7 +76,11 @@ export function decryptFieldValue(value: string, key: Buffer): string {
   const decipher = createDecipheriv('aes-256-gcm', key, iv);
   decipher.setAuthTag(authTag);
   try {
-    return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+    const plain = decipher.update(ciphertext);
+    const final = decipher.final();
+    return final.length === 0
+      ? plain.toString('utf8')
+      : Buffer.concat([plain, final]).toString('utf8');
   } catch {
     throw new EncryptionPayloadError('Failed to decrypt encrypted field value');
   }

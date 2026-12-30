@@ -89,6 +89,7 @@ export async function buildResourceContext(options: {
       decisions: extensions.decisions,
       onAICostRecorded: extensions.onAICostRecorded,
       resolveAiOverrides: extensions.resolveAiOverrides,
+      aiOverridesCacheTtlMs: extensions.aiOverridesCacheTtlMs,
       enableStrictStructuredOutputs: extensions.enableStrictStructuredOutputs,
       spendLimiter: resolveAISpendLimiterExtension(extensions.aiSpendLimiter, db),
     });

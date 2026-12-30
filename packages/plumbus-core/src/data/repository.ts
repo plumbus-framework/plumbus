@@ -1,3 +1,4 @@
+import { types as nodeTypes } from 'node:util';
 import {
   and,
   asc,
@@ -6,6 +7,8 @@ import {
   countDistinct,
   desc,
   eq,
+  getTableColumns,
+  getTableName,
   gte,
   ilike,
   inArray,
@@ -15,14 +18,24 @@ import {
   min,
   ne,
   or,
+  type SQL,
   sql,
   sum,
-  type SQL,
 } from 'drizzle-orm';
-import { getTableColumns } from 'drizzle-orm';
-import type { PgTableWithColumns } from 'drizzle-orm/pg-core';
-import { asColumnList, resolveSelectedFields } from './projection.js';
+import { getTableConfig, type PgTableWithColumns } from 'drizzle-orm/pg-core';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
+import {
+  DataForbiddenError,
+  DataInternalError,
+  DataValidationError,
+} from '../errors/data-errors.js';
+import { ErrorHints } from '../errors/hints.js';
+import {
+  type DecimalSize,
+  exactDecimalFields,
+  requireDecimal,
+  sumDecimals,
+} from '../fields/index.js';
 import type { AuditService } from '../types/audit.js';
 import type {
   AggregateOptions,
@@ -33,18 +46,6 @@ import type {
   Repository,
 } from '../types/context.js';
 import type { EntityDefinition } from '../types/entity.js';
-import {
-  type DecimalSize,
-  exactDecimalFields,
-  requireDecimal,
-  sumDecimals,
-} from '../fields/index.js';
-import { ErrorHints } from '../errors/hints.js';
-import {
-  DataForbiddenError,
-  DataInternalError,
-  DataValidationError,
-} from '../errors/data-errors.js';
 import type { AuthContext } from '../types/security.js';
 import {
   decryptFieldValue,
@@ -52,7 +53,8 @@ import {
   getEncryptedFields,
   isEncryptedValue,
 } from './field-encryption.js';
-import { getMaskedFields, maskSensitiveValues, AUDIT_MASK_TOKEN } from './mask-fields.js';
+import { AUDIT_MASK_TOKEN, getMaskedFields, maskSensitiveValues } from './mask-fields.js';
+import { asColumnList, resolveSelectedFields } from './projection.js';
 import {
   buildSearchVectorExpression,
   getTsQueryFunction,
@@ -179,15 +181,15 @@ export function createRepository<
     return conditions;
   }
 
-  function prepareCreate(data: TCreate): Record<string, unknown> {
-    const record = toStoredFields({ ...data });
+  function prepareCreate(data: TCreate) {
+    const prepared = toStoredFields({ ...data });
     if (isTenantScoped && !bypassTenantScope && auth.tenantId) {
-      record.tenantId = auth.tenantId;
+      prepared.stored.tenantId = auth.tenantId;
     }
-    return record;
+    return prepared;
   }
 
-  function prepareUpdate(updates: Record<string, unknown>): Record<string, unknown> {
+  function prepareUpdate(updates: Record<string, unknown>) {
     const record: Record<string, unknown> = { ...updates, updatedAt: new Date() };
     if (isTenantScoped && !bypassTenantScope) {
       if (record.tenantId !== undefined && record.tenantId !== auth.tenantId) {
@@ -241,28 +243,37 @@ export function createRepository<
     }
   }
 
-  function encryptRecordFields(record: Record<string, unknown>): Record<string, unknown> {
-    if (!encryptionKey || encryptedFields.length === 0) return record;
-    const encrypted = { ...record };
-    for (const field of encryptedFields) {
-      const value = encrypted[field];
-      if (typeof value === 'string' && value.length > 0 && !isEncryptedValue(value)) {
-        encrypted[field] = encryptFieldValue(value, encryptionKey);
+  /**
+   * Encrypt and normalize a private copy of the input. Snapshot plaintexts before
+   * awaiting the write so later caller mutations cannot affect the returned row.
+   */
+  function toStoredFields(stored: Record<string, unknown>): {
+    stored: Record<string, unknown>;
+    plaintexts: Record<string, string> | undefined;
+  } {
+    let plaintexts: Record<string, string> | undefined;
+    if (encryptionKey && encryptedFields.length > 0) {
+      for (const field of encryptedFields) {
+        const value = stored[field];
+        if (typeof value === 'string' && value.length > 0 && !isEncryptedValue(value)) {
+          // Only snapshot well-formed strings for plaintext overlay: AES-GCM encodes UTF-8,
+          // which replaces lone surrogates with U+FFFD, so malformed strings must decrypt
+          // back from ciphertext to preserve write/read agreement.
+          if (!hasLoneSurrogate(value)) {
+            if (!plaintexts) plaintexts = Object.create(null) as Record<string, string>;
+            plaintexts[field] = value;
+          }
+          stored[field] = encryptFieldValue(value, encryptionKey);
+        }
       }
     }
-    return encrypted;
-  }
-
-  /** What is stored for `record`: encrypted fields encrypted, exact decimals checked. */
-  function toStoredFields(record: Record<string, unknown>): Record<string, unknown> {
-    const stored = encryptRecordFields(record);
-    if (exactDecimals.size === 0) return stored;
-    const checked = { ...stored };
-    for (const [field, size] of exactDecimals) {
-      if (checked[field] == null) continue;
-      checked[field] = requireDecimal(checked[field], size, { entity: entity.name, field });
+    if (exactDecimals.size > 0) {
+      for (const [field, size] of exactDecimals) {
+        if (stored[field] == null) continue;
+        stored[field] = requireDecimal(stored[field], size, { entity: entity.name, field });
+      }
     }
-    return checked;
+    return { stored, plaintexts };
   }
 
   function decryptRecordFields(record: Record<string, unknown>): Record<string, unknown> {
@@ -284,6 +295,47 @@ export function createRepository<
   function decryptRow(row: T | undefined): T | null {
     if (!row) return null;
     return decryptRecordFields(row as Record<string, unknown>) as T;
+  }
+
+  /**
+   * Decrypt a row returned from a write mutation (`create`, `createMany`, `update`, `updateWhere`).
+   * For encrypted fields supplied in the write payload whose returned ciphertext matches
+   * the ciphertext we just produced, overlay the pre-encryption plaintext snapshot directly
+   * instead of running redundant AES-256-GCM decryption. Fields not supplied in the write
+   * payload (e.g., untouched encrypted columns on `update`) or modified by the database are
+   * decrypted normally.
+   */
+  function decryptWrittenRow(
+    row: T | undefined,
+    plaintexts: Record<string, string> | undefined,
+    stored: Record<string, unknown>,
+  ): T | null {
+    if (!row) return null;
+    if (encryptedFields.length === 0) return row;
+    const record = row as Record<string, unknown>;
+    let decrypted: Record<string, unknown> | undefined;
+    for (const field of encryptedFields) {
+      const value = record[field];
+      if (typeof value !== 'string' || !isEncryptedValue(value)) continue;
+      const orig = plaintexts?.[field];
+      if (orig !== undefined && stored[field] === value) {
+        if (!decrypted) decrypted = { ...record };
+        decrypted[field] = orig;
+      } else if (encryptionKey) {
+        if (!decrypted) decrypted = { ...record };
+        decrypted[field] = decryptFieldValue(value, encryptionKey);
+      }
+    }
+    return (decrypted ?? record) as T;
+  }
+
+  function insertInTransaction(insert: (tx: PostgresJsDatabase) => Promise<unknown[]>) {
+    if (typeof db.transaction !== 'function') {
+      throw new DataInternalError('Multi-statement createMany requires db.transaction', {
+        entity: entity.name,
+      });
+    }
+    return db.transaction(insert);
   }
 
   async function auditMutation(action: string, data: Record<string, unknown>): Promise<void> {
@@ -485,9 +537,9 @@ export function createRepository<
 
     async create(data: TCreate): Promise<T> {
       await assertTenantContext('create');
-      const record = prepareCreate(data);
+      const { stored: record, plaintexts } = prepareCreate(data);
       const rows = await db.insert(table).values(record).returning();
-      const created = decryptRow(rows[0] as T | undefined);
+      const created = decryptWrittenRow(rows[0] as T | undefined, plaintexts, record);
       if (!created) {
         throw new DataInternalError(`Failed to create "${entity.name}" record`, {
           entity: entity.name,
@@ -501,25 +553,108 @@ export function createRepository<
       if (records.length === 0) return [];
       await assertTenantContext('createMany');
 
-      const prepared = records.map(prepareCreate);
+      const prepared: Record<string, unknown>[] = new Array(records.length);
+      const preparedPlaintexts: Array<Record<string, string> | undefined> = new Array(
+        records.length,
+      );
+      for (let i = 0; i < records.length; i++) {
+        const { stored: record, plaintexts } = prepareCreate(records[i] as TCreate);
+        prepared[i] = record;
+        preparedPlaintexts[i] = plaintexts;
+      }
 
-      // Chunk multi-row INSERTs to stay safely below PostgreSQL's 65,535 bind-parameter limit.
-      // When multiple chunks are needed, wrap them in a transaction so createMany stays atomic.
-      const colCount = Math.max(1, Object.keys(prepared[0] ?? {}).length);
-      const maxRowsPerBatch = Math.max(1, Math.min(500, Math.floor(32_000 / colCount)));
       let rows: unknown[];
-      if (prepared.length <= maxRowsPerBatch) {
-        rows = await db.insert(table).values(prepared).returning();
-      } else {
-        rows = await db.transaction(async (tx) => {
-          const collected: unknown[] = [];
-          for (let i = 0; i < prepared.length; i += maxRowsPerBatch) {
-            const chunk = prepared.slice(i, i + maxRowsPerBatch);
-            const inserted = await tx.insert(table).values(chunk).returning();
-            collected.push(...inserted);
+      const preparedExecutor = getPreparedBulkExecutor(db);
+      const bulkTableMeta =
+        prepared.length >= BULK_INSERT_MIN_ROWS &&
+        (preparedExecutor !== null ||
+          (typeof (db as { execute?: unknown }).execute === 'function' &&
+            !hasIncompatibleBulkDbOptions(db)))
+          ? getCachedBulkTableMeta(table)
+          : null;
+      const bulkPlan = bulkTableMeta !== null ? buildBulkInsertPlan(bulkTableMeta, prepared) : null;
+
+      if (bulkPlan && bulkTableMeta) {
+        const executeBulkChunk = async (
+          executor: PostgresJsDatabase,
+          jsonPayload: string,
+        ): Promise<Record<string, unknown>[]> => {
+          const chunkPrepared = getPreparedBulkExecutor(executor);
+          if (chunkPrepared !== null) {
+            // Execute through Drizzle's prepared query in array mode (`RETURNING "col", ...`
+            // with no AS aliases) so transactions, Drizzle query-cache `onMutate` invalidation,
+            // and postgres.js column/row/value transforms all match Drizzle's own `.insert()`.
+            const query = sql`INSERT INTO ${sql.raw(bulkTableMeta.tableRef)} (${sql.raw(bulkPlan.insertColsSql)}) SELECT ${sql.raw(bulkPlan.selectColsSql)} FROM jsonb_to_recordset(${jsonPayload}::jsonb) AS _bulk(${sql.raw(bulkPlan.recordsetDefSql)}) RETURNING ${sql.raw(bulkTableMeta.returningPositionalColsSql)}`;
+            const rawResult = await chunkPrepared.session
+              .prepareQuery(
+                chunkPrepared.dialect.sqlToQuery(query),
+                undefined,
+                undefined,
+                true,
+                (rawRows: unknown) => rawRows,
+                { type: 'insert', tables: [bulkTableMeta.cacheTableName] },
+              )
+              .execute();
+            if (!Array.isArray(rawResult)) {
+              throw new DataInternalError(`Failed to create "${entity.name}" records in bulk`, {
+                entity: entity.name,
+              });
+            }
+            return mapPositionalBulkReturnedRows(
+              rawResult,
+              bulkTableMeta.allColumns,
+              bulkTableMeta.driverMapFlags,
+            );
           }
-          return collected;
-        });
+
+          const query = sql`INSERT INTO ${sql.raw(bulkTableMeta.tableRef)} (${sql.raw(bulkPlan.insertColsSql)}) SELECT ${sql.raw(bulkPlan.selectColsSql)} FROM jsonb_to_recordset(${jsonPayload}::jsonb) AS _bulk(${sql.raw(bulkPlan.recordsetDefSql)}) RETURNING ${sql.raw(bulkTableMeta.returningColsSql)}`;
+          const rawResult = await executor.execute(query);
+          const rawRows = Array.isArray(rawResult)
+            ? rawResult
+            : Array.isArray((rawResult as { rows?: unknown[] } | null)?.rows)
+              ? (rawResult as { rows: unknown[] }).rows
+              : null;
+          if (!rawRows) {
+            throw new DataInternalError(`Failed to create "${entity.name}" records in bulk`, {
+              entity: entity.name,
+            });
+          }
+          return mapBulkReturnedRows(
+            rawRows as Record<string, unknown>[],
+            bulkTableMeta.driverMapColumns,
+          );
+        };
+
+        if (bulkPlan.payloads.length === 1) {
+          rows = await executeBulkChunk(db, bulkPlan.payloads[0] as string);
+        } else {
+          rows = await insertInTransaction(async (executor) => {
+            const collected: unknown[] = [];
+            for (const payload of bulkPlan.payloads) {
+              const inserted = await executeBulkChunk(executor, payload);
+              collected.push(...inserted);
+            }
+            return collected;
+          });
+        }
+      } else {
+        // Chunk multi-row INSERTs to stay safely below PostgreSQL's 65,535 bind-parameter limit.
+        // When multiple chunks are needed, wrap them in a transaction so createMany stays atomic.
+        const colCount = Math.max(1, Object.keys(prepared[0] ?? {}).length);
+        const maxRowsPerBatch = Math.max(1, Math.min(500, Math.floor(32_000 / colCount)));
+        if (prepared.length <= maxRowsPerBatch) {
+          rows = await db.insert(table).values(prepared).returning();
+        } else {
+          rows = await insertInTransaction(async (executor) => {
+            const collected: unknown[] = [];
+            for (let i = 0; i < prepared.length; i += maxRowsPerBatch) {
+              const chunk = prepared.slice(i, i + maxRowsPerBatch);
+              const inserted = await executor.insert(table).values(chunk).returning();
+              collected.push(...inserted);
+            }
+            return collected;
+          });
+        }
       }
 
       // One summary audit row per batch instead of N per-row audits.
@@ -529,8 +664,11 @@ export function createRepository<
         sample: prepared[0] ?? {},
       });
 
-      return rows.map((row) => {
-        const decrypted = decryptRow(row as T | undefined);
+      return rows.map((row, idx) => {
+        const stored = prepared[idx];
+        const decrypted = stored
+          ? decryptWrittenRow(row as T | undefined, preparedPlaintexts[idx], stored)
+          : decryptRow(row as T | undefined);
         if (!decrypted) {
           throw new DataInternalError(`Failed to create "${entity.name}" record in batch`, {
             entity: entity.name,
@@ -545,10 +683,10 @@ export function createRepository<
       const conditions = byId(id, 'update');
 
       const where = combine(conditions);
-      const updateData = prepareUpdate(updates);
+      const { stored: updateData, plaintexts } = prepareUpdate(updates);
       const rows = await db.update(table).set(updateData).where(where).returning();
 
-      const updated = decryptRow(rows[0] as T | undefined);
+      const updated = decryptWrittenRow(rows[0] as T | undefined, plaintexts, updateData);
       if (!updated) {
         throw new DataInternalError(`Failed to update "${entity.name}" record ${id}`, {
           entity: entity.name,
@@ -573,9 +711,9 @@ export function createRepository<
       }
 
       const where = combine(conditions);
-      const updateData = prepareUpdate(updates);
+      const { stored: updateData, plaintexts } = prepareUpdate(updates);
       const rows = await db.update(table).set(updateData).where(where).returning();
-      const updated = decryptRow(rows[0] as T | undefined);
+      const updated = decryptWrittenRow(rows[0] as T | undefined, plaintexts, updateData);
       if (!updated) {
         return { matched: false, row: null };
       }
@@ -744,4 +882,547 @@ export function createRepository<
       });
     },
   };
+}
+
+// ── Bulk Insert Helpers (jsonb_to_recordset) ──
+
+const BULK_INSERT_MIN_ROWS = 25;
+const BULK_INSERT_MAX_ROWS_PER_STATEMENT = 10_000;
+/** Strict max UTF-8 payload size per jsonb_to_recordset statement (4 MiB). */
+const BULK_INSERT_MAX_BYTES_PER_STATEMENT = 4 * 1024 * 1024;
+const PG_MAX_IDENTIFIER_BYTES = 63;
+const SAFE_SQL_TYPE_PATTERN = /^[a-z][a-z0-9\s(),]*$/i;
+
+const SUPPORTED_BULK_COLUMN_TYPES = new Set([
+  'PgUUID',
+  'PgText',
+  'PgVarchar',
+  'PgChar',
+  'PgInteger',
+  'PgSmallInt',
+  'PgBigInt53',
+  'PgBigInt64',
+  'PgNumeric',
+  'PgDoublePrecision',
+  'PgReal',
+  'PgBoolean',
+  'PgTimestamp',
+  'PgTimestampString',
+  'PgDate',
+  'PgDateString',
+  'PgJsonb',
+  'PgEnumColumn',
+]);
+
+/**
+ * Column types whose Drizzle `mapFromDriverValue` is a pure identity function
+ * when not overridden on the column instance. Every other column type (including
+ * `PgNumericNumber`, `PgNumericBigInt`, `PgCustomColumn`, integers, dates, JSON)
+ * runs `col.mapFromDriverValue` on non-null `RETURNING` values.
+ */
+const IDENTITY_DRIVER_COLUMN_TYPES = new Set([
+  'PgUUID',
+  'PgText',
+  'PgVarchar',
+  'PgChar',
+  'PgBoolean',
+  'PgEnumColumn',
+]);
+
+interface BulkColumnInfo {
+  index: number;
+  prop: string;
+  col: any;
+  columnType: string | undefined;
+  quotedSqlName: string;
+  quotedPropName: string;
+  bulkSqlType: string | null;
+  hasDefault: boolean;
+}
+
+interface BulkTableMeta {
+  tableRef: string;
+  cacheTableName: string;
+  allColumns: BulkColumnInfo[];
+  columnsByProp: Map<string, BulkColumnInfo>;
+  driverMapColumns: BulkColumnInfo[];
+  driverMapFlags: boolean[];
+  returningColsSql: string;
+  returningPositionalColsSql: string;
+  hasClientDefaultFn: boolean;
+}
+
+interface BulkInsertPlan {
+  insertColsSql: string;
+  selectColsSql: string;
+  recordsetDefSql: string;
+  payloads: string[];
+}
+
+const bulkTableMetaCache = new WeakMap<PgTableWithColumns<any>, BulkTableMeta | null>();
+
+function getCachedBulkTableMeta(table: PgTableWithColumns<any>): BulkTableMeta | null {
+  if (bulkTableMetaCache.has(table)) {
+    return bulkTableMetaCache.get(table) ?? null;
+  }
+  const meta = extractBulkTableMeta(table);
+  bulkTableMetaCache.set(table, meta);
+  return meta;
+}
+
+function quotePgIdent(ident: string): string {
+  return `"${ident.replace(/"/g, '""')}"`;
+}
+
+function hasLoneSurrogate(str: string): boolean {
+  const maybeWellFormed = (str as unknown as { isWellFormed?: () => boolean }).isWellFormed;
+  if (typeof maybeWellFormed === 'function') {
+    return !maybeWellFormed.call(str);
+  }
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < str.length ? str.charCodeAt(i + 1) : 0;
+      if (next < 0xdc00 || next > 0xdfff) return true;
+      i++;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns true if a `JSON.stringify` output contains a surrogate `\uD800`..`\uDFFF` escape
+ * (which PostgreSQL's `::jsonb` parser rejects). Literal text like `\\uD800` has an even
+ * number of preceding backslashes and is NOT flagged.
+ */
+function hasLoneSurrogateJsonEscape(json: string): boolean {
+  let idx = json.indexOf('\\u');
+  while (idx !== -1) {
+    if (idx + 5 < json.length) {
+      const d1 = json.charCodeAt(idx + 2);
+      const d2 = json.charCodeAt(idx + 3);
+      // Surrogate hex range: [dD][89a-fA-F][0-9a-fA-F]{2}
+      if (
+        (d1 === 0x64 || d1 === 0x44) &&
+        ((d2 >= 0x38 && d2 <= 0x39) || (d2 >= 0x61 && d2 <= 0x66) || (d2 >= 0x41 && d2 <= 0x46))
+      ) {
+        let backslashes = 1;
+        for (let j = idx - 1; j >= 0 && json.charCodeAt(j) === 0x5c; j--) {
+          backslashes++;
+        }
+        if ((backslashes & 1) === 1) {
+          return true;
+        }
+      }
+    }
+    idx = json.indexOf('\\u', idx + 2);
+  }
+  return false;
+}
+
+interface PreparedBulkExecutor {
+  dialect: {
+    sqlToQuery(query: SQL): { sql: string; params: unknown[] };
+  };
+  session: {
+    prepareQuery(
+      query: { sql: string; params: unknown[] },
+      fields: undefined,
+      name: undefined,
+      isResponseInArrayMode: boolean,
+      customResultMapper: (rows: unknown) => unknown,
+      queryMetadata: { type: 'insert'; tables: string[] },
+    ): { execute(): Promise<unknown> };
+  };
+}
+
+function getPreparedBulkExecutor(db: PostgresJsDatabase): PreparedBulkExecutor | null {
+  const candidate = db as {
+    dialect?: { sqlToQuery?: unknown };
+    _?: { session?: { prepareQuery?: unknown } };
+    session?: { prepareQuery?: unknown };
+  };
+  const session = candidate._?.session ?? candidate.session;
+  if (
+    typeof candidate.dialect?.sqlToQuery === 'function' &&
+    typeof session?.prepareQuery === 'function'
+  ) {
+    return {
+      dialect: candidate.dialect as PreparedBulkExecutor['dialect'],
+      session: session as PreparedBulkExecutor['session'],
+    };
+  }
+  return null;
+}
+
+function hasIncompatibleBulkDbOptions(db: PostgresJsDatabase): boolean {
+  // Raw `db.execute()` (used only when Drizzle's `session.prepareQuery` is unavailable)
+  // bypasses Drizzle's query-cache invalidation hooks and postgres.js positional decoding.
+  if ((db as { $cache?: unknown }).$cache !== undefined) {
+    return true;
+  }
+  const transform = (
+    db as {
+      $client?: {
+        options?: {
+          transform?: {
+            column?: { from?: unknown };
+            row?: { from?: unknown };
+            value?: { from?: unknown };
+          };
+        };
+      };
+    }
+  ).$client?.options?.transform;
+  if (
+    typeof transform?.column?.from === 'function' ||
+    typeof transform?.row?.from === 'function' ||
+    typeof transform?.value?.from === 'function'
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isPlainDateWithDefaultSerialization(val: unknown): val is Date {
+  if (!(val instanceof Date) || Object.getPrototypeOf(val) !== Date.prototype) {
+    return false;
+  }
+  if (
+    Object.hasOwn(val, 'toJSON') ||
+    Object.hasOwn(val, 'toISOString') ||
+    Object.hasOwn(val, 'valueOf') ||
+    Object.hasOwn(val, 'getTime') ||
+    Object.hasOwn(val, Symbol.toPrimitive)
+  ) {
+    return false;
+  }
+  return Number.isFinite(Date.prototype.getTime.call(val));
+}
+
+function isValidBulkColumnValue(columnType: string | undefined, val: unknown): boolean {
+  switch (columnType) {
+    case 'PgBoolean':
+      return typeof val === 'boolean';
+    case 'PgTimestamp':
+    case 'PgDate':
+      return isPlainDateWithDefaultSerialization(val);
+    case 'PgTimestampString':
+    case 'PgDateString':
+    case 'PgNumeric':
+    case 'PgText':
+    case 'PgVarchar':
+    case 'PgChar':
+    case 'PgUUID':
+    case 'PgEnumColumn':
+      return typeof val === 'string' && !hasLoneSurrogate(val);
+    case 'PgInteger':
+    case 'PgSmallInt':
+    case 'PgBigInt53':
+      return typeof val === 'number' && Number.isInteger(val);
+    case 'PgDoublePrecision':
+    case 'PgReal':
+      return typeof val === 'number' && Number.isFinite(val);
+    case 'PgBigInt64':
+      return typeof val === 'bigint';
+    case 'PgJsonb': {
+      const t = typeof val;
+      if (t === 'string') return !hasLoneSurrogate(val as string);
+      if (t === 'boolean') return true;
+      if (t === 'number') return Number.isFinite(val);
+      if (nodeTypes.isDate(val)) return isPlainDateWithDefaultSerialization(val);
+      if (nodeTypes.isBoxedPrimitive(val)) {
+        // Boxed primitives (including cross-realm `new Number(NaN)` -> JSON `null`) differ
+        // between `jsonb_to_recordset` (SQL NULL) and Drizzle's standalone JSONB bind.
+        return false;
+      }
+      if (t === 'object' && val !== null) {
+        if (Buffer.isBuffer(val) || ArrayBuffer.isView(val) || isSqlLike(val as object)) {
+          return false;
+        }
+        // Custom `toJSON()` receives the enclosing column property key inside the recordset
+        // row object rather than `""` (as in Drizzle's standalone `JSON.stringify(val)`), and
+        // returning `null` would map to SQL `NULL` rather than JSONB `'null'`. Fall back.
+        if (typeof (val as { toJSON?: unknown }).toJSON === 'function') {
+          return false;
+        }
+        return true;
+      }
+      return false;
+    }
+    default:
+      return false;
+  }
+}
+
+function resolveBulkSqlType(col: any): string | null {
+  const columnType = col?.columnType as string | undefined;
+  if (!columnType || !SUPPORTED_BULK_COLUMN_TYPES.has(columnType)) return null;
+  if (col.generated || col.generatedIdentity) return null;
+
+  if (columnType === 'PgEnumColumn') {
+    const enumName = (col.enum?.enumName ?? col.getSQLType?.()) as string | undefined;
+    if (!enumName) return null;
+    const enumSchema = col.enum?.schema as string | undefined;
+    return enumSchema
+      ? `${quotePgIdent(enumSchema)}.${quotePgIdent(enumName)}`
+      : quotePgIdent(enumName);
+  }
+
+  const sqlType = col.getSQLType?.() as string | undefined;
+  if (!sqlType || !SAFE_SQL_TYPE_PATTERN.test(sqlType)) return null;
+  return sqlType;
+}
+
+function extractBulkTableMeta(table: PgTableWithColumns<any>): BulkTableMeta | null {
+  try {
+    const tableName = getTableName(table);
+    const columns = getTableColumns(table);
+    if (!tableName || !columns) return null;
+
+    const entries = Object.entries(columns);
+    if (entries.length === 0) return null;
+
+    const schema = getTableConfig(table).schema;
+    const tableRef = schema
+      ? `${quotePgIdent(schema)}.${quotePgIdent(tableName)}`
+      : quotePgIdent(tableName);
+    // Match Drizzle's `extractUsedTable(table)` which keys query-cache invalidation by
+    // `Table.Symbol.BaseName` (critical for `pgTableCreator`-prefixed tables).
+    const baseNameSymbol = Symbol.for('drizzle:BaseName');
+    const rawBaseName = (table as unknown as Record<symbol, unknown>)[baseNameSymbol];
+    const cacheBaseName = typeof rawBaseName === 'string' && rawBaseName ? rawBaseName : tableName;
+    const cacheTableName = schema ? `${schema}.${cacheBaseName}` : cacheBaseName;
+
+    const allColumns: BulkColumnInfo[] = [];
+    const columnsByProp = new Map<string, BulkColumnInfo>();
+    const driverMapColumns: BulkColumnInfo[] = [];
+    const driverMapFlags: boolean[] = [];
+    const returningParts: string[] = [];
+    const returningPositionalParts: string[] = [];
+    let hasClientDefaultFn = false;
+
+    for (let index = 0; index < entries.length; index++) {
+      const [prop, col] = entries[index] as [string, any];
+      if (!col || typeof col.name !== 'string') return null;
+
+      // Drizzle `casing` (e.g. `snake_case`) rewrites unnamed (`keyAsName`) columns at SQL
+      // build time; raw `col.name` would bypass that transform. Fall back to Drizzle.
+      if (col.keyAsName) return null;
+
+      // `AS _bulk("prop" type)` and `RETURNING col AS "prop"` emit property names as PostgreSQL
+      // identifiers; identifiers > 63 UTF-8 bytes are silently truncated by PG.
+      if (Buffer.byteLength(prop, 'utf8') > PG_MAX_IDENTIFIER_BYTES) return null;
+
+      if (col.defaultFn || col.onUpdateFn || col.generated || col.generatedIdentity) {
+        hasClientDefaultFn = true;
+      }
+
+      const quotedSqlName = quotePgIdent(col.name);
+      const quotedPropName = quotePgIdent(prop);
+      const bulkSqlType = resolveBulkSqlType(col);
+      const columnType = col.columnType as string | undefined;
+
+      const info: BulkColumnInfo = {
+        index,
+        prop,
+        col,
+        columnType,
+        quotedSqlName,
+        quotedPropName,
+        bulkSqlType,
+        hasDefault: Boolean(col.hasDefault),
+      };
+
+      allColumns.push(info);
+      columnsByProp.set(prop, info);
+
+      const needsDriverMap =
+        typeof col.mapFromDriverValue === 'function' &&
+        (!columnType ||
+          !IDENTITY_DRIVER_COLUMN_TYPES.has(columnType) ||
+          Object.hasOwn(col, 'mapFromDriverValue'));
+      driverMapFlags.push(needsDriverMap);
+      if (needsDriverMap) {
+        driverMapColumns.push(info);
+      }
+
+      returningParts.push(
+        col.name === prop ? quotedSqlName : `${quotedSqlName} AS ${quotedPropName}`,
+      );
+      returningPositionalParts.push(quotedSqlName);
+    }
+
+    return {
+      tableRef,
+      cacheTableName,
+      allColumns,
+      columnsByProp,
+      driverMapColumns,
+      driverMapFlags,
+      returningColsSql: returningParts.join(', '),
+      returningPositionalColsSql: returningPositionalParts.join(', '),
+      hasClientDefaultFn,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function isSqlLike(value: object): boolean {
+  return 'queryChunks' in value || typeof (value as { getSQL?: unknown }).getSQL === 'function';
+}
+
+function buildBulkInsertPlan(
+  meta: BulkTableMeta,
+  prepared: Record<string, unknown>[],
+): BulkInsertPlan | null {
+  if (meta.hasClientDefaultFn || prepared.length < BULK_INSERT_MIN_ROWS) return null;
+
+  const presentCounts = new Int32Array(meta.allColumns.length);
+  let needsProjection = false;
+
+  for (let i = 0; i < prepared.length; i++) {
+    const row = prepared[i] as Record<string, unknown>;
+    for (const key in row) {
+      if (!Object.hasOwn(row, key)) continue;
+      const val = row[key];
+      const info = meta.columnsByProp.get(key);
+      if (!info) {
+        if (val !== undefined) needsProjection = true;
+        continue;
+      }
+      if (val === undefined) continue;
+      if (info.bulkSqlType === null) return null;
+
+      presentCounts[info.index] = (presentCounts[info.index] ?? 0) + 1;
+
+      if (val === null) continue;
+      if (!isValidBulkColumnValue(info.columnType, val)) return null;
+      if (typeof val === 'bigint') {
+        needsProjection = true;
+      }
+    }
+  }
+
+  const includedColumns: BulkColumnInfo[] = [];
+  for (let i = 0; i < meta.allColumns.length; i++) {
+    const info = meta.allColumns[i] as BulkColumnInfo;
+    const count = presentCounts[i] ?? 0;
+    if (count === 0) continue;
+    // If some rows omit a column that has a DB DEFAULT while other rows supply it,
+    // fall back to Drizzle's multi-row VALUES(..., DEFAULT, ...) so DB defaults are preserved.
+    if (count < prepared.length && info.hasDefault) return null;
+    includedColumns.push(info);
+  }
+
+  if (includedColumns.length === 0) return null;
+
+  const insertColsSql = includedColumns.map((c) => c.quotedSqlName).join(', ');
+  const selectColsSql = includedColumns.map((c) => c.quotedPropName).join(', ');
+  const recordsetDefSql = includedColumns
+    .map((c) => `${c.quotedPropName} ${c.bulkSqlType as string}`)
+    .join(', ');
+
+  const payloads: string[] = [];
+  let chunkParts: string[] = [];
+  let chunkBytes = 2; // '[' + ']'
+
+  try {
+    for (let r = 0; r < prepared.length; r++) {
+      const src = prepared[r] as Record<string, unknown>;
+      let rowJson: string;
+      if (!needsProjection) {
+        rowJson = JSON.stringify(src);
+      } else {
+        const dst: Record<string, unknown> = {};
+        for (let c = 0; c < includedColumns.length; c++) {
+          const prop = (includedColumns[c] as BulkColumnInfo).prop;
+          const v = src[prop];
+          if (v !== undefined) {
+            dst[prop] = typeof v === 'bigint' ? v.toString() : v;
+          }
+        }
+        rowJson = JSON.stringify(dst);
+      }
+
+      if (hasLoneSurrogateJsonEscape(rowJson)) {
+        return null;
+      }
+
+      const rowBytes = Buffer.byteLength(rowJson, 'utf8');
+      if (rowBytes + 2 > BULK_INSERT_MAX_BYTES_PER_STATEMENT) {
+        return null;
+      }
+
+      const addedBytes = chunkParts.length === 0 ? rowBytes : rowBytes + 1;
+      if (
+        chunkParts.length > 0 &&
+        (chunkParts.length >= BULK_INSERT_MAX_ROWS_PER_STATEMENT ||
+          chunkBytes + addedBytes > BULK_INSERT_MAX_BYTES_PER_STATEMENT)
+      ) {
+        payloads.push(`[${chunkParts.join(',')}]`);
+        chunkParts = [rowJson];
+        chunkBytes = 2 + rowBytes;
+      } else {
+        chunkParts.push(rowJson);
+        chunkBytes += addedBytes;
+      }
+    }
+    if (chunkParts.length > 0) {
+      payloads.push(`[${chunkParts.join(',')}]`);
+    }
+  } catch {
+    return null;
+  }
+
+  return { insertColsSql, selectColsSql, recordsetDefSql, payloads };
+}
+
+function mapPositionalBulkReturnedRows(
+  rows: unknown[],
+  allColumns: readonly BulkColumnInfo[],
+  driverMapFlags: readonly boolean[],
+): Record<string, unknown>[] {
+  const mapped: Record<string, unknown>[] = new Array(rows.length);
+  for (let i = 0; i < rows.length; i++) {
+    const rawRow = rows[i];
+    if (rawRow && typeof rawRow === 'object') {
+      // Read positionally (`rawRow[j]`) for both plain arrays and array-like objects
+      // returned by `postgres.js` `transform.row.from` (e.g. `row => ({ ...row })`),
+      // matching Drizzle's own `mapResultRow`.
+      const positional = rawRow as Record<number, unknown>;
+      const obj: Record<string, unknown> = {};
+      for (let j = 0; j < allColumns.length; j++) {
+        const info = allColumns[j] as BulkColumnInfo;
+        const raw = positional[j];
+        obj[info.prop] = raw !== null && driverMapFlags[j] ? info.col.mapFromDriverValue(raw) : raw;
+      }
+      mapped[i] = obj;
+    } else {
+      mapped[i] = {};
+    }
+  }
+  return mapped;
+}
+
+function mapBulkReturnedRows(
+  rows: Record<string, unknown>[],
+  driverMapColumns: readonly BulkColumnInfo[],
+): Record<string, unknown>[] {
+  if (driverMapColumns.length === 0) return rows;
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    if (!row) continue;
+    for (let j = 0; j < driverMapColumns.length; j++) {
+      const info = driverMapColumns[j] as BulkColumnInfo;
+      const raw = row[info.prop];
+      if (raw !== null) {
+        row[info.prop] = info.col.mapFromDriverValue(raw);
+      }
+    }
+  }
+  return rows;
 }

@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import type { ExecutionContext } from '@plumbus/core';
 import { ErrorCode, PlumbusError } from '@plumbus/core/errors';
 import type { TransportProvider } from '../providers/base/transport-provider.js';
-import type { STTProvider } from '../providers/base/stt-provider.js';
+import type { STTProvider, STTProviderTranscriptEvent } from '../providers/base/stt-provider.js';
 import type { TTSProvider } from '../providers/base/tts-provider.js';
 import type { VoiceEvent } from '../types/event.js';
 import type { VoiceDefinition } from '../types/voice.js';
@@ -19,7 +19,7 @@ import { applyDeliveryToneToText, mapDeliveryToneForProvider } from './tone-mapp
 import type { TranscriptSource } from '../security/transcript-trust.js';
 import { assessTranscriptTrust } from '../security/transcript-trust.js';
 import { estimateVoiceTurnCost } from '../cost/estimate-voice-turn-cost.js';
-import { recordProviderUsage, takeProviderUsage } from './record-provider-usage.js';
+import { recordProviderUsage } from './record-provider-usage.js';
 import { runStreamingTurnPipeline } from './streaming-turn-pipeline.js';
 import { stripVoiceAssistantMarkers } from './assistant-text.js';
 
@@ -64,9 +64,16 @@ export async function* runVoiceTurn(
       return;
     }
 
+    const transcriptSource =
+      args.transcriptSource === 'client-stt' ||
+      sttProvider.capabilities.execution === 'client' ||
+      voice.stt.provider === 'web-speech'
+        ? 'client-stt'
+        : 'server-stt';
     const budgetEstimate = estimateVoiceTurnCost({
       voice,
       sttModels: sttProvider.capabilities.knownModels,
+      estimatedAudioInputSeconds: transcriptSource === 'client-stt' ? 0 : undefined,
       ttsModels: ttsProvider.capabilities.knownModels,
       estimatedResponseCharacters: args.transcript?.length
         ? Math.max(50, args.transcript.length * 2)
@@ -76,71 +83,65 @@ export async function* runVoiceTurn(
 
     const hasSuppliedTranscript = Boolean(args.transcript && args.transcript.trim().length > 0);
 
-    // Only (re)connect the STT provider when we still need to finalize server-side
-    // audio ourselves. When the caller already supplied a transcript (e.g. the voice
-    // session controller in continuous mode), reconnecting here would overwrite the
-    // controller's onTranscript/onEndpoint callbacks on a shared provider and break
-    // every turn after the first.
-    if (!hasSuppliedTranscript) {
-      const context = await resolveSttContext(ctx, voice, {
-        sessionId: args.sessionId,
-        input: args.input,
-        language: args.language,
-      });
-      if (args.abortSignal?.aborted) return;
-      await sttProvider.connect?.({
-        sessionId: args.sessionId,
-        context,
-        signal: args.abortSignal,
-        onTranscript: async (event) => {
-          if (event.final) {
+    const projectId = readBrainProjectId(args.input);
+    let finalizedTranscript: STTProviderTranscriptEvent | undefined;
+    try {
+      // Only (re)connect the STT provider when we still need to finalize server-side
+      // audio ourselves. When the caller already supplied a transcript (e.g. the voice
+      // session controller in continuous mode), reconnecting here would overwrite the
+      // controller's onTranscript/onEndpoint callbacks on a shared provider and break
+      // every turn after the first.
+      if (!hasSuppliedTranscript) {
+        const context = await resolveSttContext(ctx, voice, {
+          sessionId: args.sessionId,
+          input: args.input,
+          language: args.language,
+        });
+        if (args.abortSignal?.aborted) return;
+        await sttProvider.connect?.({
+          sessionId: args.sessionId,
+          context,
+          signal: args.abortSignal,
+          onTranscript: async (event) => {
+            if (event.final) {
+              await args.onEvent?.({
+                type: 'stt.final',
+                text: event.text,
+                language: event.language,
+                confidence: event.confidence,
+              });
+              return;
+            }
             await args.onEvent?.({
-              type: 'stt.final',
+              type: 'stt.partial',
               text: event.text,
               language: event.language,
               confidence: event.confidence,
             });
-            return;
-          }
-          await args.onEvent?.({
-            type: 'stt.partial',
-            text: event.text,
-            language: event.language,
-            confidence: event.confidence,
-          });
-        },
+          },
+        });
+        finalizedTranscript = await sttProvider.finalize?.();
+      }
+    } finally {
+      // Snapshot before the brain runs, even if STT failed or the text will be rejected.
+      await recordProviderUsage(ctx, sttProvider, transcriptSource === 'server-stt', {
+        sessionId: args.sessionId,
+        turnId,
+        text: finalizedTranscript?.text ?? args.transcript,
+        projectId,
+        stt: voice.stt,
       });
     }
-
-    const finalizedTranscript = hasSuppliedTranscript ? undefined : await sttProvider.finalize?.();
-    const transcriptText = finalizedTranscript?.text ?? args.transcript ?? '';
-    const transcriptLanguage = finalizedTranscript?.language ?? args.language;
-    const transcriptSource =
-      finalizedTranscript?.text && finalizedTranscript.text.length > 0
-        ? 'server-stt'
-        : (args.transcriptSource ?? 'server-stt');
-
-    // Continuous STT can count speech for the next turn while the brain runs.
-    const sttRecords = transcriptSource === 'server-stt' ? takeProviderUsage(sttProvider) : [];
+    if (args.abortSignal?.aborted) return;
 
     const transcript = assessTranscriptTrust(
       {
-        text: transcriptText,
+        text: finalizedTranscript?.text ?? args.transcript ?? '',
         source: transcriptSource,
-        language: transcriptLanguage,
+        language: finalizedTranscript?.language ?? args.language,
       },
       voice.transcript,
     );
-    const projectId = readBrainProjectId(args.input);
-    await recordProviderUsage(ctx, sttProvider, transcript.billable, {
-      sessionId: args.sessionId,
-      turnId,
-      text: transcript.text,
-      projectId,
-      stt: voice.stt,
-      records: sttRecords,
-    });
-    if (args.abortSignal?.aborted) return;
 
     yield* emit(args, createTurnStartedEvent(args.sessionId));
     yield* emit(args, createAgentStateEvent('Transcribing'));

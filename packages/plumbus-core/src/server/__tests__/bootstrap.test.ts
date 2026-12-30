@@ -1,7 +1,7 @@
 import { makeConfig as developmentConfig } from '../../testing/__tests__/development-config.js';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { defineCapability } from '../../define/defineCapability.js';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PlumbusConfig } from '../../types/config.js';
 import type { LoggerService } from '../../types/context.js';
 
@@ -106,16 +106,18 @@ vi.mock('../../ai/cost-tracker.js', () => ({
 
 import { createAIService } from '../../ai/ai-service.js';
 import { registerAllRoutes } from '../../api/route-generator.js';
+import { createAuditService } from '../../audit/service.js';
 import { EntityRegistry } from '../../data/registry.js';
-import { field } from '../../fields/index.js';
+import { GENERIC_INTERNAL_MESSAGE } from '../../errors/http.js';
 import { ConsumerRegistry } from '../../events/consumer-registry.js';
 import { EventRegistry } from '../../events/registry.js';
 import { CapabilityRegistry } from '../../execution/capability-registry.js';
+import { wireContextDependencies } from '../../execution/context-deps.js';
+import { field } from '../../fields/index.js';
 import { FlowRegistry } from '../../flows/registry.js';
 import type { TranslationDefinition } from '../../types/translation.js';
 import type { ServerConfig } from '../bootstrap.js';
-import { createServer } from '../bootstrap.js';
-import { GENERIC_INTERNAL_MESSAGE } from '../../errors/http.js';
+import { createServer, wrapAIServiceWithDynamicOverrides } from '../bootstrap.js';
 
 // ── Helpers ──
 
@@ -630,6 +632,208 @@ describe('Server Bootstrap', () => {
       expect(createAIService).toHaveBeenLastCalledWith(expect.objectContaining(overrides));
       expect(mockGenerateWithUsage).toHaveBeenCalledWith({ prompt: 'test', input: {} });
     });
+
+    it('coalesces 50 concurrent withContext().generate() calls into 1 DB query via singleflight', async () => {
+      const db = { execute: vi.fn(async () => []) } as any;
+      let releaseResolver!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        releaseResolver = resolve;
+      });
+      const resolver = vi.fn(async () => {
+        await gate;
+        return {
+          defaultModel: 'gpt-4o',
+          promptOverrides: { summarize: { model: 'gpt-4o' } },
+        };
+      });
+
+      const baseConfig: any = {
+        providers: {},
+        defaultProvider: 'openai',
+        defaultModel: 'gpt-4o-mini',
+      };
+      const base = { ...mockAIService } as any;
+      const wrapped = wrapAIServiceWithDynamicOverrides(base, baseConfig, resolver, db);
+
+      // Fire 50 concurrent calls across distinct withContext() clones (default TTL = 0)
+      const calls = Array.from({ length: 50 }, (_, i) =>
+        wrapped
+          .withContext({ tenantId: 't1', actor: `u-${i}` })
+          .generate({ prompt: 'summarize', input: {} }),
+      );
+
+      releaseResolver();
+      await Promise.all(calls);
+
+      expect(resolver).toHaveBeenCalledTimes(1);
+      // Root baseConfig is never mutated in place
+      expect(baseConfig.defaultModel).toBe('gpt-4o-mini');
+    });
+
+    it('resolves fresh on sequential calls when aiOverridesCacheTtlMs is 0 (default)', async () => {
+      const db = { execute: vi.fn(async () => []) } as any;
+      let version = 0;
+      const resolver = vi.fn(async () => {
+        version++;
+        return { defaultModel: `model-v${version}` };
+      });
+      const baseConfig: any = {
+        providers: {},
+        defaultProvider: 'openai',
+        defaultModel: 'initial',
+      };
+      const wrapped = wrapAIServiceWithDynamicOverrides(
+        { ...mockAIService } as any,
+        baseConfig,
+        resolver,
+        db,
+        { cacheTtlMs: 0 },
+      );
+
+      await wrapped.withContext({ tenantId: 't1' }).generate({ prompt: 'p', input: {} });
+      await wrapped.withContext({ tenantId: 't1' }).generate({ prompt: 'p', input: {} });
+      expect(resolver).toHaveBeenCalledTimes(2);
+      expect(baseConfig.defaultModel).toBe('initial');
+    });
+
+    it('caches overrides across withContext() clones within cacheTtlMs, refreshes after expiry, and never caches errors', async () => {
+      vi.useFakeTimers();
+      try {
+        vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
+        const db = { execute: vi.fn(async () => []) } as any;
+        const resolver = vi
+          .fn()
+          .mockResolvedValueOnce({
+            defaultModel: 'model-v1',
+            promptOverrides: { p1: { model: 'model-v1' } },
+          })
+          .mockRejectedValueOnce(new Error('db transient failure'))
+          .mockResolvedValueOnce({
+            defaultModel: 'model-v2',
+            promptOverrides: { p1: { model: 'model-v2' } },
+          });
+
+        const baseConfig: any = {
+          providers: {},
+          defaultProvider: 'openai',
+          defaultModel: 'env-default',
+        };
+        const wrapped = wrapAIServiceWithDynamicOverrides(
+          { ...mockAIService } as any,
+          baseConfig,
+          resolver,
+          db,
+          { cacheTtlMs: 5_000 },
+        );
+
+        // First call populates cache
+        await wrapped.withContext({ tenantId: 't1' }).generate({ prompt: 'p1', input: {} });
+        expect(resolver).toHaveBeenCalledTimes(1);
+        expect(baseConfig.defaultModel).toBe('env-default');
+
+        // Within TTL: generate, generateWithUsage, and streamGenerate all hit cache
+        vi.advanceTimersByTime(2_000);
+        await wrapped.withContext({ tenantId: 't2' }).generate({ prompt: 'p1', input: {} });
+        await wrapped
+          .withContext({ tenantId: 't3' })
+          .generateWithUsage({ prompt: 'p1', input: {} });
+        for await (const _chunk of wrapped
+          .withContext({ tenantId: 't4' })
+          .streamGenerate({ prompt: 'p1', input: {} })) {
+          // drain
+        }
+        expect(resolver).toHaveBeenCalledTimes(1);
+
+        // Past TTL: resolver fails -> error propagates and is NOT cached
+        vi.advanceTimersByTime(3_500);
+        await expect(
+          wrapped.withContext({ tenantId: 't5' }).generate({ prompt: 'p1', input: {} }),
+        ).rejects.toThrow('db transient failure');
+        expect(resolver).toHaveBeenCalledTimes(2);
+
+        // Immediate retry after error calls resolver again and caches v2
+        await wrapped.withContext({ tenantId: 't6' }).generate({ prompt: 'p1', input: {} });
+        expect(resolver).toHaveBeenCalledTimes(3);
+
+        // Subsequent call within new TTL hits v2 cache
+        await wrapped.withContext({ tenantId: 't7' }).generate({ prompt: 'p1', input: {} });
+        expect(resolver).toHaveBeenCalledTimes(3);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('validates cacheTtlMs and handles synchronous throwing resolvers cleanly', async () => {
+      const db = { execute: vi.fn(async () => []) } as any;
+      const baseConfig: any = {
+        providers: {},
+        defaultProvider: 'openai',
+        defaultModel: 'base-model',
+      };
+      const resolver = vi.fn(async () => ({}));
+
+      // Synchronous throwing resolver rejects cleanly via Promise (never throws synchronously)
+      const throwingWrapped = wrapAIServiceWithDynamicOverrides(
+        { ...mockAIService } as any,
+        baseConfig,
+        (() => {
+          throw new Error('sync boom');
+        }) as any,
+        db,
+        { cacheTtlMs: 5_000 },
+      );
+      await expect(
+        throwingWrapped.withContext({ tenantId: 't1' }).generate({ prompt: 'echo', input: {} }),
+      ).rejects.toThrow('sync boom');
+
+      // Invalid negative / NaN / Infinity cacheTtlMs throws DataValidationError
+      expect(() =>
+        wrapAIServiceWithDynamicOverrides({ ...mockAIService } as any, baseConfig, resolver, db, {
+          cacheTtlMs: -1,
+        }),
+      ).toThrow(/aiOverridesCacheTtlMs/);
+      expect(() =>
+        wrapAIServiceWithDynamicOverrides({ ...mockAIService } as any, baseConfig, resolver, db, {
+          cacheTtlMs: Number.NaN,
+        }),
+      ).toThrow(/aiOverridesCacheTtlMs/);
+      expect(() =>
+        wrapAIServiceWithDynamicOverrides({ ...mockAIService } as any, baseConfig, resolver, db, {
+          cacheTtlMs: Number.POSITIVE_INFINITY,
+        }),
+      ).toThrow(/aiOverridesCacheTtlMs/);
+    });
+
+    it('forwards ServerConfig.aiOverridesCacheTtlMs from createServer', async () => {
+      const db = { execute: vi.fn(async () => []) } as any;
+      const resolver = vi.fn(async () => ({ defaultModel: 'gpt-4o' }));
+      createServer(
+        makeServerConfig({
+          config: makeConfig(makeAiConfig()),
+          db,
+          resolveAiOverrides: resolver,
+          aiOverridesCacheTtlMs: 30_000,
+        }),
+      );
+
+      const routeConfigArg = (registerAllRoutes as any).mock.calls.at(-1)?.[2];
+      const deps1 = routeConfigArg.createDependencies({
+        userId: 'u1',
+        tenantId: 't1',
+        roles: ['admin'],
+        permissions: [],
+      });
+      const deps2 = routeConfigArg.createDependencies({
+        userId: 'u2',
+        tenantId: 't1',
+        roles: ['admin'],
+        permissions: [],
+      });
+
+      await deps1.ai.generateWithUsage({ prompt: 'test', input: {} });
+      await deps2.ai.generateWithUsage({ prompt: 'test', input: {} });
+      expect(resolver).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe('authenticationRuntime', () => {
@@ -686,6 +890,105 @@ describe('Server Bootstrap', () => {
         status: 'degraded',
         providers: { cognito: 'unavailable' },
       });
+    });
+  });
+
+  describe('auditWriter and audit.batched wiring', () => {
+    const auth = {
+      userId: 'user-1',
+      tenantId: 'tenant-1',
+      roles: ['admin'],
+      scopes: [],
+      provider: 'test',
+    };
+
+    it('reuses a single default database audit writer across requests when auditWriter is omitted', () => {
+      createServer(makeServerConfig());
+      const routeConfigArg = (registerAllRoutes as any).mock.calls.at(-1)?.[2];
+
+      routeConfigArg.createDependencies(auth);
+      routeConfigArg.createDependencies(auth);
+
+      const calls = (createAuditService as any).mock.calls;
+      expect(calls).toHaveLength(2);
+      expect(calls[0]?.[0]?.writer).toBeDefined();
+      expect(calls[0]?.[0]?.writer).toBe(calls[1]?.[0]?.writer);
+    });
+
+    it('wires caller-supplied auditWriter into requests and calls flush() on stop() without closing it', async () => {
+      const auditWriter = {
+        write: vi.fn(async () => {}),
+        flush: vi.fn(async () => {}),
+        close: vi.fn(async () => {}),
+      };
+      const server = createServer(makeServerConfig({ auditWriter }));
+      const routeConfigArg = (registerAllRoutes as any).mock.calls.at(-1)?.[2];
+
+      routeConfigArg.createDependencies(auth);
+      expect(createAuditService).toHaveBeenCalledWith(
+        expect.objectContaining({ writer: auditWriter }),
+      );
+
+      await server.stop();
+      expect(auditWriter.flush).toHaveBeenCalledTimes(1);
+      expect(auditWriter.close).not.toHaveBeenCalled();
+    });
+
+    it('calls close() on stop() when caller-supplied auditWriter exposes close() without flush()', async () => {
+      const auditWriter = {
+        write: vi.fn(async () => {}),
+        close: vi.fn(async () => {}),
+      };
+      const server = createServer(makeServerConfig({ auditWriter }));
+      await server.stop();
+      expect(auditWriter.close).toHaveBeenCalledTimes(1);
+    });
+
+    it('creates a server-owned batched writer for audit.batched and closes it on stop()', async () => {
+      const inserted: unknown[] = [];
+      const db = {
+        insert: vi.fn().mockReturnValue({
+          values: vi.fn().mockImplementation((rows: unknown) => {
+            inserted.push(rows);
+            return { onConflictDoNothing: async () => [] };
+          }),
+        }),
+      } as any;
+
+      const server = createServer(
+        makeServerConfig({
+          db,
+          audit: { batched: { maxBatchSize: 10, flushIntervalMs: 60_000 } },
+        }),
+      );
+      const routeConfigArg = (registerAllRoutes as any).mock.calls.at(-1)?.[2];
+
+      routeConfigArg.createDependencies(auth);
+      const writer = (createAuditService as any).mock.calls.at(-1)?.[0]?.writer;
+      expect(writer).toBeDefined();
+      expect(typeof writer.flush).toBe('function');
+      expect(typeof writer.close).toBe('function');
+
+      await writer.write({ component: 'orders', action: 'create', outcome: 'success' });
+      expect(db.insert).not.toHaveBeenCalled();
+
+      await server.stop();
+      expect(db.insert).toHaveBeenCalledTimes(1);
+      expect(inserted[0]).toHaveLength(1);
+    });
+
+    it('passes auditWriter through wireContextDependencies when provided', () => {
+      const auditWriter = { write: vi.fn(async () => {}) };
+      wireContextDependencies({
+        db: {} as any,
+        auth,
+        entities: new EntityRegistry(),
+        events: new EventRegistry(),
+        auditWriter,
+      });
+      expect(createAuditService).toHaveBeenCalledWith(
+        expect.objectContaining({ writer: auditWriter }),
+      );
     });
   });
 

@@ -1,5 +1,5 @@
-import type { AISpendLimiter } from '../ai/spend/types.js';
 import type { DecisionRuntimeConfig } from '@plumbus/ai-decision/types';
+import type { AISpendLimiter } from '../ai/spend/types.js';
 // ── Fastify Server Bootstrap ──
 // Wires together all runtime components into a running Fastify server:
 // config loading, database, queue, registries, routes, auth, audit, health check.
@@ -8,51 +8,60 @@ import { sql } from 'drizzle-orm';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import type { FastifyInstance } from 'fastify';
 import { buildRuntimeAiService } from '../runtime/ai-service.js';
-export { wrapAIServiceWithDynamicOverrides } from '../runtime/ai-service.js';
-import { createFastify } from './fastify.js';
+export {
+  type DynamicOverridesOptions,
+  wrapAIServiceWithDynamicOverrides,
+} from '../runtime/ai-service.js';
 import type { AICostRecord } from '../ai/cost-tracker.js';
-import type { AICostContext } from '../types/context.js';
 import type { PromptRegistry } from '../ai/prompt-registry.js';
 import type { RouteGeneratorConfig } from '../api/route-generator.js';
 import { registerAllRoutes } from '../api/route-generator.js';
-import { GENERIC_INTERNAL_MESSAGE } from '../errors/http.js';
-import { logHookError } from '../errors/hook-log.js';
+import {
+  type BatchedAuditWriter,
+  type BatchedAuditWriterOptions,
+  createBatchedAuditWriter,
+  createDatabaseAuditWriter,
+} from '../audit/index.js';
 import type { AuthAdapter } from '../auth/adapter.js';
 import { createJwtAdapter } from '../auth/adapter.js';
-import type { HttpAuthenticationRuntime } from './authentication-runtime.js';
-import { assertTransactionalIdempotency, type IdempotencyStore } from '../idempotency/index.js';
+import { resolveEncryptionKey } from '../data/field-encryption.js';
 import type { EntityRegistry } from '../data/registry.js';
+import { logHookError } from '../errors/hook-log.js';
+import { GENERIC_INTERNAL_MESSAGE } from '../errors/http.js';
 import type { ConsumerRegistry } from '../events/consumer-registry.js';
 import type { EventQueue } from '../events/queue.js';
 import type { EventRegistry } from '../events/registry.js';
-import { registerJobStatusRoute } from '../jobs/routes.js';
-import { createJobDispatchService } from '../jobs/job-dispatch-service.js';
-import { JobExecutionSource } from '../jobs/schema.js';
-import type { CapabilityRegistry } from '../execution/capability-registry.js';
 import type { CapabilityErrorInfo } from '../execution/capability-error-hook.js';
 import { buildCapabilityRuntimeDeps } from '../execution/capability-invocation.js';
+import type { CapabilityRegistry } from '../execution/capability-registry.js';
 import { wireContextDependencies } from '../execution/context-deps.js';
+import type { ContextDependencies } from '../execution/context-factory.js';
 import {
   createInvocationEmitScope,
   resolveInvocationCausationId,
 } from '../execution/invocation-emit-scope.js';
-import type { ContextDependencies } from '../execution/context-factory.js';
+import { createConsoleLogger } from '../observability/console-logger.js';
 import { createRequestFlowEngine } from '../flows/engine.js';
 import { createFlowService } from '../flows/flow-service.js';
 import type { FlowRegistry } from '../flows/registry.js';
-import { createTranslationService, TranslationRegistry } from '../translations/index.js';
-import type { PlumbusConfig } from '../types/config.js';
-import type { LoggerService } from '../types/context.js';
-import type { AuthContext } from '../types/security.js';
-import type { TranslationDefinition } from '../types/translation.js';
-import { createConsoleLogger } from '../observability/console-logger.js';
+import { assertTransactionalIdempotency, type IdempotencyStore } from '../idempotency/index.js';
+import { createJobDispatchService } from '../jobs/job-dispatch-service.js';
+import { registerJobStatusRoute } from '../jobs/routes.js';
+import { JobExecutionSource } from '../jobs/schema.js';
 import type { PlumbusMetrics } from '../observability/metrics.js';
 import { createStructuredLogger, withLogMasking } from '../observability/metrics.js';
-import { resolveEncryptionKey } from '../data/field-encryption.js';
 import {
   warnAiSecurityBlockMode,
   warnEncryptedFieldsWithoutKey,
 } from '../runtime/startup-warnings.js';
+import { createTranslationService, TranslationRegistry } from '../translations/index.js';
+import type { AuditWriter } from '../types/audit.js';
+import type { PlumbusConfig } from '../types/config.js';
+import type { AICostContext, LoggerService } from '../types/context.js';
+import type { AuthContext } from '../types/security.js';
+import type { TranslationDefinition } from '../types/translation.js';
+import type { HttpAuthenticationRuntime } from './authentication-runtime.js';
+import { createFastify } from './fastify.js';
 
 // ── Server Config ──
 
@@ -95,6 +104,22 @@ export interface ServerConfig {
    * `createPostgresSpendLimiter(db, { limits })`. Give the workers the same one.
    */
   aiSpendLimiter?: AISpendLimiter;
+  /**
+   * Optional shared AuditWriter for HTTP request audit records (e.g., `createBatchedAuditWriter(db)`).
+   * When omitted (and `audit.batched` is not enabled), a single synchronous
+   * `createDatabaseAuditWriter(db)` instance is reused across requests so default per-request
+   * durability is unchanged. If a caller-supplied writer exposes `flush()` (or `close()`),
+   * `server.stop()` drains it cleanly during shutdown.
+   */
+  auditWriter?: AuditWriter;
+  /**
+   * Optional audit configuration used when `auditWriter` is not provided directly.
+   * Set `batched: true` or pass `BatchedAuditWriterOptions` to use a server-owned
+   * `createBatchedAuditWriter(db, ...)` that is automatically closed on `server.stop()`.
+   */
+  audit?: {
+    batched?: boolean | BatchedAuditWriterOptions;
+  };
   /** Optional custom logger */
   logger?: LoggerService;
   /** Fastify listen host (default: "0.0.0.0") */
@@ -157,6 +182,13 @@ export interface ServerConfig {
       }
     >;
   }>;
+  /**
+   * Optional TTL in milliseconds to cache results from `resolveAiOverrides` across
+   * sequential AI calls and `withContext()` clones (default: `0`, no cross-call TTL cache).
+   * Concurrent in-flight calls always coalesce onto a single resolver invocation regardless
+   * of TTL, and errors are never cached.
+   */
+  aiOverridesCacheTtlMs?: number;
   /**
    * Called after every AI invocation completes (success or failure) and the
    * in-memory cost tracker has been updated. Use this to persist a ledger
@@ -312,6 +344,7 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
       ? (record, context, database) => serverConfig.onAICostRecorded?.(record, context, database)
       : undefined,
     resolveAiOverrides: serverConfig.resolveAiOverrides,
+    aiOverridesCacheTtlMs: serverConfig.aiOverridesCacheTtlMs,
     enableStrictStructuredOutputs: serverConfig.enableStrictStructuredOutputs,
     spendLimiter: serverConfig.aiSpendLimiter,
   });
@@ -322,6 +355,16 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
   } else if (config.ai) {
     logger.info(`AI service configured with single provider: ${config.ai.provider}`);
   }
+
+  const ownedBatchedAuditWriter: BatchedAuditWriter | undefined =
+    !serverConfig.auditWriter && serverConfig.audit?.batched
+      ? createBatchedAuditWriter(
+          db,
+          typeof serverConfig.audit.batched === 'object' ? serverConfig.audit.batched : {},
+        )
+      : undefined;
+  const auditWriter: AuditWriter =
+    serverConfig.auditWriter ?? ownedBatchedAuditWriter ?? createDatabaseAuditWriter(db);
 
   // Route generator config
   const requestFlowEngine = createRequestFlowEngine(
@@ -353,6 +396,7 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
           auth,
           entities,
           events,
+          auditWriter,
           bypassTenantScope: options?.bypassTenantScope,
           getCausationId: () => resolveInvocationCausationId(invocationEmitScope),
           encryptionKey,
@@ -492,7 +536,35 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
     },
     async stop() {
       logger.info('Shutting down Plumbus server...');
-      await app.close();
+      let closeError: unknown;
+      let hasCloseError = false;
+      try {
+        await app.close();
+      } catch (err) {
+        closeError = err;
+        hasCloseError = true;
+      }
+      try {
+        if (ownedBatchedAuditWriter) {
+          await ownedBatchedAuditWriter.close();
+        } else if (serverConfig.auditWriter) {
+          const lifecycleWriter = serverConfig.auditWriter as AuditWriter & {
+            flush?: () => Promise<void>;
+            close?: () => Promise<void>;
+          };
+          if (typeof lifecycleWriter.flush === 'function') {
+            await lifecycleWriter.flush();
+          } else if (typeof lifecycleWriter.close === 'function') {
+            await lifecycleWriter.close();
+          }
+        }
+      } catch (err) {
+        if (!hasCloseError) throw err;
+        logger.error('Failed to flush audit writer during server shutdown', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      if (hasCloseError) throw closeError;
       logger.info('Server stopped');
     },
   };

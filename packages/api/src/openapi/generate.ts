@@ -1,5 +1,4 @@
-import { createErrorService } from '@plumbus/core';
-import { isApiExposed, type CapabilityContract } from '@plumbus/core';
+import { type CapabilityContract, createErrorService, isApiExposed } from '@plumbus/core';
 import { apiVersionFromManifest } from '../manifest/api-version.js';
 import {
   indexManifestEntries,
@@ -8,14 +7,15 @@ import {
   type ApiManifestEntry,
   type SecurityScheme,
 } from '../manifest/index.js';
+import { extractPathParamNames } from '../manifest/path-params.js';
 import { requiredApiScopes } from '../manifest/scopes.js';
 import {
   buildGetQueryParameters,
   buildPathParameters,
   buildRequestBodySchema,
 } from './schema-params.js';
-import { zodToOpenApiSchema } from './zod-to-openapi-schema.js';
 import type { OpenApiDocument } from './types.js';
+import { zodToOpenApiSchema } from './zod-to-openapi-schema.js';
 
 function errorResponseRef(): Record<string, unknown> {
   return {
@@ -231,10 +231,24 @@ export function generateOpenApi(
       operation['x-plumbus-test'] = resolved.test;
     }
 
-    const pathParameters = buildPathParameters(cap.input, routePath);
+    const pathParamNames = extractPathParamNames(routePath);
+    const convertedInput = zodToOpenApiSchema(cap.input);
+    const pathParameters = buildPathParameters(
+      cap.input,
+      routePath,
+      pathParamNames,
+      convertedInput,
+    );
     const queryParameters =
-      resolved.method === 'GET' ? buildGetQueryParameters(cap.input, routePath) : [];
-    const allParameters = [...pathParameters, ...queryParameters];
+      resolved.method === 'GET'
+        ? buildGetQueryParameters(cap.input, routePath, pathParamNames, convertedInput)
+        : [];
+    const allParameters =
+      queryParameters.length === 0
+        ? pathParameters
+        : pathParameters.length === 0
+          ? queryParameters
+          : [...pathParameters, ...queryParameters];
     if (allParameters.length > 0) {
       operation.parameters = allParameters;
     }
@@ -244,7 +258,7 @@ export function generateOpenApi(
         required: true,
         content: {
           'application/json': {
-            schema: buildRequestBodySchema(cap.input, routePath),
+            schema: buildRequestBodySchema(cap.input, routePath, pathParamNames, convertedInput),
           },
         },
       };

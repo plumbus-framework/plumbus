@@ -1,3 +1,5 @@
+import { z } from 'zod';
+import { DataValidationError } from '../errors/index.js';
 import type { DecisionRuntimeConfig } from '@plumbus/ai-decision/types';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import type { AIServiceConfig } from '../ai/ai-service.js';
@@ -24,6 +26,7 @@ export interface BuildWorkerAiServiceOptions {
   securityEntities?: EntityDefinition[];
   onAICostRecorded?: ServerConfig['onAICostRecorded'];
   resolveAiOverrides?: ServerConfig['resolveAiOverrides'];
+  aiOverridesCacheTtlMs?: ServerConfig['aiOverridesCacheTtlMs'];
   enableStrictStructuredOutputs?: ServerConfig['enableStrictStructuredOutputs'];
   /** Hard AI spending limits; the same limiter the API server uses. */
   spendLimiter?: AISpendLimiter;
@@ -40,6 +43,7 @@ export function buildRuntimeAiService(options: BuildWorkerAiServiceOptions): AIS
     securityEntities,
     onAICostRecorded,
     resolveAiOverrides,
+    aiOverridesCacheTtlMs,
     enableStrictStructuredOutputs,
     spendLimiter,
   } = options;
@@ -80,7 +84,9 @@ export function buildRuntimeAiService(options: BuildWorkerAiServiceOptions): AIS
     };
     const aiService = createAIService(serviceConfig);
     if (resolveAiOverrides) {
-      return wrapAIServiceWithDynamicOverrides(aiService, serviceConfig, resolveAiOverrides, db);
+      return wrapAIServiceWithDynamicOverrides(aiService, serviceConfig, resolveAiOverrides, db, {
+        cacheTtlMs: aiOverridesCacheTtlMs,
+      });
     }
     return aiService;
   }
@@ -137,39 +143,121 @@ function sharedProviderBudget(config: AIProvidersConfig) {
   };
 }
 
-/**
- * Resolve overrides before each generation, including streaming.
- * The resolver returns dynamic overrides (e.g. from DB) that are merged
- * into the AI service config, taking priority over env-based config.
- */
-export function wrapAIServiceWithDynamicOverrides(
+const dynamicOverridesOptionsSchema = z
+  .object({
+    cacheTtlMs: z.number().finite().min(0).optional(),
+  })
+  .optional();
+
+export interface DynamicOverridesOptions {
+  /**
+   * Cache TTL in milliseconds for resolved dynamic overrides (default: `0`, disabled).
+   * Must be a non-negative finite number. Concurrent calls always coalesce onto a single
+   * in-flight resolver call, and errors are never cached.
+   */
+  cacheTtlMs?: number;
+}
+
+type DynamicOverridesResult = Awaited<ReturnType<NonNullable<ServerConfig['resolveAiOverrides']>>>;
+
+function clonePromptOverrides(
+  overrides: AIServiceConfig['promptOverrides'],
+): AIServiceConfig['promptOverrides'] {
+  if (!overrides) return undefined;
+  const copy: NonNullable<AIServiceConfig['promptOverrides']> = {};
+  for (const [key, entry] of Object.entries(overrides)) {
+    if (!entry || typeof entry !== 'object') continue;
+    copy[key] = {
+      ...entry,
+      ...(entry.reasoning && typeof entry.reasoning === 'object'
+        ? { reasoning: { ...entry.reasoning } }
+        : {}),
+    };
+  }
+  return copy;
+}
+
+function cloneDynamicOverridesResult(dynamic: DynamicOverridesResult): DynamicOverridesResult {
+  if (!dynamic || typeof dynamic !== 'object') return {};
+  return {
+    ...(dynamic.defaultModel !== undefined ? { defaultModel: dynamic.defaultModel } : {}),
+    ...(dynamic.defaultProvider !== undefined ? { defaultProvider: dynamic.defaultProvider } : {}),
+    ...(dynamic.promptOverrides !== undefined
+      ? { promptOverrides: clonePromptOverrides(dynamic.promptOverrides) }
+      : {}),
+  };
+}
+
+interface DynamicOverridesState {
+  cacheTtlMs: number;
+  cachedResult?: DynamicOverridesResult;
+  expiresAt: number;
+  inFlight: Promise<DynamicOverridesResult> | null;
+}
+
+function createDynamicOverridesWrapper(
   base: AIService,
   aiServiceConfig: AIServiceConfig,
   resolver: NonNullable<ServerConfig['resolveAiOverrides']>,
   db: PostgresJsDatabase,
+  state: DynamicOverridesState,
 ): AIService {
+  async function resolveDynamicOverrides(): Promise<DynamicOverridesResult> {
+    if (state.cacheTtlMs > 0 && state.cachedResult !== undefined && Date.now() < state.expiresAt) {
+      return state.cachedResult;
+    }
+
+    if (!state.inFlight) {
+      // Wrap via `Promise.resolve().then(...)` so both synchronous plain-JS resolvers and
+      // synchronous throws normalize cleanly into a settled promise and always clear `inFlight`.
+      const pending = Promise.resolve()
+        .then(() => resolver(db))
+        .then((dynamic) => {
+          const snapshot = cloneDynamicOverridesResult(dynamic);
+          if (state.cacheTtlMs > 0) {
+            state.cachedResult = snapshot;
+            state.expiresAt = Date.now() + state.cacheTtlMs;
+          }
+          return snapshot;
+        });
+      state.inFlight = pending;
+      pending.then(
+        () => {
+          if (state.inFlight === pending) state.inFlight = null;
+        },
+        () => {
+          if (state.inFlight === pending) state.inFlight = null;
+        },
+      );
+    }
+
+    return state.inFlight;
+  }
+
   async function serviceForCall(): Promise<AIService> {
-    const dynamic = await resolver(db);
-    // Provider selection is captured at construction. Keep overrides local to this
-    // invocation while sharing the adapters, cost tracker and scoped identity.
+    const dynamic = await resolveDynamicOverrides();
+    // Only the lookup is shared. Capture defaults and scoped identity for the
+    // entire generation, even if another call refreshes them during a retry.
+    const basePrompts = clonePromptOverrides(aiServiceConfig.promptOverrides);
     return createAIService({
       ...aiServiceConfig,
       defaultProvider: dynamic.defaultProvider || aiServiceConfig.defaultProvider,
       defaultModel: dynamic.defaultModel || aiServiceConfig.defaultModel,
       promptOverrides: dynamic.promptOverrides
-        ? { ...aiServiceConfig.promptOverrides, ...dynamic.promptOverrides }
-        : aiServiceConfig.promptOverrides,
+        ? { ...basePrompts, ...clonePromptOverrides(dynamic.promptOverrides) }
+        : basePrompts,
     });
   }
 
   return {
     withContext(identity) {
       const scopedConfig = { ...aiServiceConfig, budget: { ...identity } };
-      return wrapAIServiceWithDynamicOverrides(
+      return createDynamicOverridesWrapper(
         createAIService(scopedConfig),
         scopedConfig,
         resolver,
         db,
+        state,
       );
     },
     features: base.features,
@@ -199,4 +287,39 @@ export function wrapAIServiceWithDynamicOverrides(
       return base.retrieve(params);
     },
   };
+}
+
+/**
+ * Wraps an AI service to call a resolver before generation.
+ * The resolver returns dynamic overrides (e.g. from DB) that are merged
+ * into the calling scope's private generation config, taking priority over env-based config
+ * while leaving `extract()`, `classify()`, and the caller's root config untouched.
+ *
+ * Concurrent calls (including across `withContext()` clones) coalesce onto a single
+ * in-flight resolver call. Optional `options.cacheTtlMs` caches resolved overrides
+ * across sequential calls; errors are never cached.
+ */
+export function wrapAIServiceWithDynamicOverrides(
+  base: AIService,
+  aiServiceConfig: AIServiceConfig,
+  resolver: NonNullable<ServerConfig['resolveAiOverrides']>,
+  db: PostgresJsDatabase,
+  options?: DynamicOverridesOptions,
+): AIService {
+  const parsed = dynamicOverridesOptionsSchema.safeParse(options);
+  if (!parsed.success) {
+    throw new DataValidationError('aiOverridesCacheTtlMs must be a non-negative finite number', {
+      field: 'aiOverridesCacheTtlMs',
+      issues: parsed.error.issues,
+    });
+  }
+  const baseConfig = {
+    ...aiServiceConfig,
+    promptOverrides: clonePromptOverrides(aiServiceConfig.promptOverrides),
+  };
+  return createDynamicOverridesWrapper(base, baseConfig, resolver, db, {
+    cacheTtlMs: parsed.data?.cacheTtlMs ?? 0,
+    expiresAt: 0,
+    inFlight: null,
+  });
 }

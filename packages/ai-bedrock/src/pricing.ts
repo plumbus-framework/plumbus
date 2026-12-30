@@ -376,14 +376,15 @@ export function parseAwsOfferRates(offers: OfferJson[]): Map<string, BedrockMode
   return rates;
 }
 
-const finiteRate = z.number().finite().nonnegative();
-const PricingRateSchema = z.object({
-  inputPerMTok: finiteRate,
-  outputPerMTok: finiteRate,
-  cacheReadPerMTok: finiteRate.optional(),
-  cacheWritePerMTok: finiteRate.optional(),
-  globalInputPerMTok: finiteRate.optional(),
-  globalOutputPerMTok: finiteRate.optional(),
+const finiteRateSchema = z.number().finite().nonnegative();
+const bedrockModelRateSchema = z.object({
+  inputPerMTok: finiteRateSchema,
+  outputPerMTok: finiteRateSchema,
+  kind: z.enum(['text', 'embedding', 'moderation', 'image', 'audio']).optional().catch(undefined),
+  cacheReadPerMTok: finiteRateSchema.optional(),
+  cacheWritePerMTok: finiteRateSchema.optional(),
+  globalInputPerMTok: finiteRateSchema.optional(),
+  globalOutputPerMTok: finiteRateSchema.optional(),
 });
 
 export function parsePricingFile(raw: unknown): Map<string, BedrockModelRate> {
@@ -399,14 +400,13 @@ export function parsePricingFile(raw: unknown): Map<string, BedrockModelRate> {
   }
   const rates = new Map<string, BedrockModelRate>();
   for (const [id, rate] of Object.entries(doc.models)) {
-    const parsed = PricingRateSchema.safeParse(rate);
+    const parsed = bedrockModelRateSchema.safeParse(rate);
     if (!parsed.success) {
       throw createErrorService().validation(
         `Invalid rate for model "${id}": rates must be finite nonnegative numbers`,
       );
     }
-    // Keep kind as supplied, including model categories introduced by newer price files.
-    const parsedRate = { ...parsed.data, kind: rate.kind };
+    const parsedRate = parsed.data;
     rates.set(id, parsedRate);
     // Also index by normalized family so versioned ids resolve.
     const family = normalizeBedrockModelId(id);

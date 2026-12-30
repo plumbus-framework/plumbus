@@ -1,6 +1,6 @@
-import { describe, expect, it, vi } from 'vitest';
-import { PgDialect } from 'drizzle-orm/pg-core';
 import type { SQL } from 'drizzle-orm';
+import { PgDialect } from 'drizzle-orm/pg-core';
+import { describe, expect, it, vi } from 'vitest';
 import { JobExecutionStatus } from '../schema.js';
 import { createJobService, JobClaimResult } from '../service.js';
 
@@ -193,5 +193,197 @@ describe('createJobService claim fencing', () => {
     const jobs = createJobService(db);
     expect(await jobs.markRunning('job-1')).toBe(false);
     expect(await jobs.recordCompleted('job-1', {}, { claimedAt: new Date() })).toBe(true);
+  });
+
+  it('claimForExecution uses atomic UPDATE ... RETURNING * in 1 DB RTT without calling select', async () => {
+    const select = vi.fn();
+    const row = {
+      id: 'job-returning-1',
+      capabilityDomain: 'ops',
+      capabilityName: 'sync',
+      status: JobExecutionStatus.Running,
+      inputJson: { key: 'v' },
+      outputJson: null,
+      errorJson: null,
+      authSnapshotJson: { userId: 'u1', roles: ['admin'], scopes: [], provider: 'test' },
+      tenantId: 't1',
+      correlationId: 'c1',
+      source: 'http',
+      createdAt: new Date(),
+      startedAt: new Date(),
+      completedAt: null,
+    };
+    const returning = vi.fn().mockResolvedValue([row]);
+    const db = {
+      select,
+      update: vi.fn().mockReturnValue({
+        set: vi.fn().mockReturnValue({
+          where: vi.fn().mockReturnValue({ returning }),
+        }),
+      }),
+    } as never;
+
+    const claimed = await createJobService(db).claimForExecution('job-returning-1', 30_000);
+    expect(claimed.result).toBe(JobClaimResult.Claimed);
+    expect(claimed.claimedAt).toBeInstanceOf(Date);
+    expect(claimed.record).toMatchObject({
+      id: 'job-returning-1',
+      capabilityDomain: 'ops',
+      capabilityName: 'sync',
+      tenantId: 't1',
+    });
+    expect(returning).toHaveBeenCalledTimes(1);
+    expect(select).not.toHaveBeenCalled();
+  });
+
+  it('handles a concurrent double-claim race atomically: only one worker claims, loser gets Retry', async () => {
+    const row: Record<string, unknown> = {
+      id: 'job-race-1',
+      capabilityDomain: 'ops',
+      capabilityName: 'sync',
+      status: JobExecutionStatus.Queued,
+      inputJson: { id: 'x' },
+      outputJson: null,
+      errorJson: null,
+      authSnapshotJson: { userId: 'u1', roles: [], scopes: [], provider: 'test' },
+      tenantId: null,
+      correlationId: 'c1',
+      source: 'http',
+      createdAt: new Date(),
+      startedAt: null,
+      completedAt: null,
+    };
+    let selectCalls = 0;
+    const db = {
+      select: vi.fn().mockReturnValue({
+        from: vi.fn().mockReturnValue({
+          where: vi.fn().mockReturnValue({
+            limit: vi.fn().mockImplementation(async () => {
+              selectCalls += 1;
+              return [{ ...row }];
+            }),
+          }),
+        }),
+      }),
+      update: vi.fn().mockReturnValue({
+        set: vi.fn().mockImplementation((vals: Record<string, unknown>) => ({
+          where: vi.fn().mockReturnValue({
+            returning: vi.fn().mockImplementation(async () => {
+              // Simulate PostgreSQL atomic WHERE status = 'queued' row lock
+              if (row.status === JobExecutionStatus.Queued) {
+                Object.assign(row, vals);
+                return [{ ...row }];
+              }
+              return [];
+            }),
+          }),
+        })),
+      }),
+    } as never;
+
+    const jobs = createJobService(db);
+    const [a, b] = await Promise.all([
+      jobs.claimForExecution('job-race-1', 30_000),
+      jobs.claimForExecution('job-race-1', 30_000),
+    ]);
+
+    const results = [a.result, b.result].sort();
+    expect(results).toEqual([JobClaimResult.Claimed, JobClaimResult.Retry]);
+    // Winner returned directly from RETURNING; only the loser fell back to getById (1 select).
+    expect(selectCalls).toBe(1);
+    const winner = a.result === JobClaimResult.Claimed ? a : b;
+    expect(winner.record?.id).toBe('job-race-1');
+  });
+
+  it('markDeadLettered fences updates to non-completed statuses so completed jobs are never overwritten', async () => {
+    const { db, calls } = recordingDb(1);
+    const jobId = '00000000-0000-4000-8000-000000000077';
+    await createJobService(db).markDeadLettered(jobId, {
+      code: 'delivery_exhausted',
+      message: 'exhausted',
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.set).toMatchObject({ status: JobExecutionStatus.DeadLettered });
+    expect(calls[0]?.where.sql).toContain('"status" in');
+    expect(calls[0]?.where.params).toEqual(
+      expect.arrayContaining([
+        jobId,
+        JobExecutionStatus.Queued,
+        JobExecutionStatus.Running,
+        JobExecutionStatus.Failed,
+      ]),
+    );
+    expect(calls[0]?.where.params).not.toContain(JobExecutionStatus.Completed);
+
+    // When expectedCapability is supplied, markDeadLettered also fences by domain and name
+    calls.length = 0;
+    await createJobService(db).markDeadLettered(
+      jobId,
+      { code: 'delivery_exhausted', message: 'exhausted' },
+      { domain: 'ops', name: 'restrictedSync' },
+    );
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.where.sql).toContain('"capability_domain" =');
+    expect(calls[0]?.where.sql).toContain('"capability_name" =');
+    expect(calls[0]?.where.params).toEqual(
+      expect.arrayContaining([jobId, 'ops', 'restrictedSync']),
+    );
+  });
+
+  it('reclaimStaleRunning fences stale reclaims by expectedCapability', async () => {
+    const jobId = '00000000-0000-4000-8000-000000000089';
+    const { db, calls } = recordingDb(0);
+    await createJobService(db).reclaimStaleRunning(jobId, 30_000, new Date(), {
+      domain: 'ops',
+      name: 'restrictedSync',
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.where.sql).toContain('"capability_domain" =');
+    expect(calls[0]?.where.sql).toContain('"capability_name" =');
+    expect(calls[0]?.where.params).toEqual(
+      expect.arrayContaining([jobId, JobExecutionStatus.Running, 'ops', 'restrictedSync']),
+    );
+  });
+
+  it('claimForExecution fences claim and stale reclaim by expectedCapability and returns Mismatch without modifying unrelated jobs', async () => {
+    const jobId = '00000000-0000-4000-8000-000000000088';
+    const { db, calls } = recordingDb(0);
+    // Simulate a queued row belonging to a different capability (ops.otherJob)
+    (db as any).select = vi.fn().mockReturnValue({
+      from: vi.fn().mockReturnValue({
+        where: vi.fn().mockReturnValue({
+          limit: vi.fn().mockResolvedValue([
+            {
+              id: jobId,
+              capabilityDomain: 'ops',
+              capabilityName: 'otherJob',
+              status: JobExecutionStatus.Queued,
+              inputJson: {},
+              outputJson: null,
+              errorJson: null,
+              authSnapshotJson: null,
+              tenantId: null,
+              correlationId: 'c1',
+              source: 'http',
+              createdAt: new Date(),
+              startedAt: null,
+              completedAt: null,
+            },
+          ]),
+        }),
+      }),
+    });
+
+    const res = await createJobService(db).claimForExecution(jobId, 30_000, {
+      domain: 'ops',
+      name: 'restrictedSync',
+    });
+    expect(res.result).toBe(JobClaimResult.Mismatch);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.where.sql).toContain('"capability_domain" =');
+    expect(calls[0]?.where.sql).toContain('"capability_name" =');
+    expect(calls[0]?.where.params).toEqual(
+      expect.arrayContaining([jobId, JobExecutionStatus.Queued, 'ops', 'restrictedSync']),
+    );
   });
 });

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { PaymentEventName } from '../events/index.js';
 import { percentOf } from '../runtime/runtime.js';
 import { onboardedSeller, setup } from './helpers.js';
@@ -16,6 +16,48 @@ describe('percentOf', () => {
 });
 
 describe('createCharge', () => {
+  it.each([
+    true,
+    false,
+  ])('only renews expired checkout terms after definite rejection (%s)', async (definite) => {
+    const env = await onboardedSeller();
+    env.fake.checkoutExpiry = (requested) => requested;
+    const send = vi
+      .spyOn(env.fake, 'createCharge')
+      .mockRejectedValueOnce(
+        definite
+          ? env.ctx.errors.validation('Rejected charge')
+          : env.ctx.errors.internal('Unknown outcome'),
+      );
+    if (definite)
+      vi.spyOn(env.data.PaymentCharge, 'delete').mockRejectedValueOnce(
+        new Error('storage unavailable'),
+      );
+    const input = {
+      currency: 'usd',
+      amount: 1000,
+      description: 'Lesson',
+      requestId: 'retry-expired',
+    };
+    await expect(env.run('createCharge', input)).rejects.toThrow(
+      definite ? 'Rejected charge' : 'Unknown outcome',
+    );
+    const [pending] = await env.data.PaymentCharge.findMany();
+    const now = new Date(pending.expiresAt.getTime() + 60_000);
+    const later = { ...env.ctx, time: { now: () => now } };
+    const retry = env.run('createCharge', input, later);
+    if (!definite) {
+      await expect(retry).rejects.toMatchObject({
+        metadata: { reason: 'payments_reconciliation_required' },
+      });
+      expect(send).toHaveBeenCalledOnce();
+      return;
+    }
+    expect((await retry).charge.id).toBe(pending.id);
+    expect(send.mock.calls[1]?.[0].expiresAt.getTime()).toBeGreaterThan(now.getTime());
+    expect(send.mock.calls[1]?.[0].idempotencyKey).toBe(send.mock.calls[0]?.[0].idempotencyKey);
+  });
+
   it('refuses until the seller can take payments', async () => {
     const env = setup();
     await env.run('startMerchantOnboarding', {});

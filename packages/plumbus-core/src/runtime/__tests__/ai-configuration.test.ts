@@ -137,7 +137,7 @@ describe.each(['api', 'worker'])('%s AI configuration', (role) => {
     expect(dispatch).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps concurrent provider and model choices together', async (t) => {
+  it('coalesces concurrent lookups and refreshes the provider and model together', async (t) => {
     const resolver = vi
       .fn()
       .mockResolvedValueOnce({ defaultProvider: 'openai', defaultModel: 'first' })
@@ -147,7 +147,11 @@ describe.each(['api', 'worker'])('%s AI configuration', (role) => {
       ai.generate({ prompt: 'first', input: {} }),
       ai.generateWithUsage({ prompt: 'second', input: {} }),
     ]);
+    expect(resolver).toHaveBeenCalledTimes(1);
+    await ai.generate({ prompt: 'third', input: {} });
+    expect(resolver).toHaveBeenCalledTimes(2);
     expect(dispatch.mock.calls).toEqual([
+      ['openai', 'first'],
       ['openai', 'first'],
       ['anthropic', 'second'],
     ]);

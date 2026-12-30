@@ -235,6 +235,135 @@ describe('EventWorker', () => {
     values.mockRejectedValueOnce(otherErr);
     await expect(svc.markProcessed('evt-1', 'c1')).rejects.toThrow('connection reset');
   });
+
+  it('dispatches multiple matching consumers concurrently', async () => {
+    const consumers = new ConsumerRegistry();
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const resolvers: Array<() => void> = [];
+
+    for (const id of ['c1', 'c2', 'c3']) {
+      consumers.register({
+        id,
+        eventTypes: ['order.created'],
+        handler: async () => {
+          inFlight += 1;
+          peakInFlight = Math.max(peakInFlight, inFlight);
+          await new Promise<void>((resolve) => {
+            resolvers.push(() => {
+              inFlight -= 1;
+              resolve();
+            });
+          });
+        },
+      });
+    }
+
+    const idemp = mockIdempotency();
+    const worker = createEventWorker({
+      db: mockDb(),
+      queue: createInMemoryQueue(),
+      consumers,
+      idempotency: idemp,
+      consumerConcurrency: 3,
+    });
+
+    const delivery = worker.deliver(makeEnvelope());
+    await vi.waitFor(() => expect(resolvers).toHaveLength(3));
+    expect(peakInFlight).toBe(3);
+
+    for (const release of resolvers) release();
+    await delivery;
+    expect(idemp.markProcessed).toHaveBeenCalledTimes(3);
+  });
+
+  it('isolates partial failure in 3-consumer fan-out so succeeded consumers stay idempotent on retry', async () => {
+    const consumers = new ConsumerRegistry();
+    const calls: string[] = [];
+    let failThird = true;
+
+    consumers.register({
+      id: 'c1',
+      eventTypes: ['order.created'],
+      handler: async () => {
+        calls.push('c1');
+      },
+    });
+    consumers.register({
+      id: 'c2',
+      eventTypes: ['order.created'],
+      handler: async () => {
+        calls.push('c2');
+      },
+    });
+    consumers.register({
+      id: 'c3',
+      eventTypes: ['order.created'],
+      handler: async () => {
+        calls.push('c3');
+        if (failThird) {
+          throw Object.assign(new Error('deferred downstream'), {
+            metadata: { deliveryDeferred: true },
+          });
+        }
+      },
+    });
+
+    const idemp = mockIdempotency();
+    const worker = createEventWorker({
+      db: mockDb(),
+      queue: createInMemoryQueue(),
+      consumers,
+      idempotency: idemp,
+    });
+
+    // First delivery: c1 and c2 succeed & are marked processed; c3 defers & surfaces error.
+    await expect(worker.deliver(makeEnvelope())).rejects.toThrow('deferred downstream');
+    expect(idemp.markProcessed).toHaveBeenCalledWith('evt-1', 'c1');
+    expect(idemp.markProcessed).toHaveBeenCalledWith('evt-1', 'c2');
+    expect(idemp.markProcessed).not.toHaveBeenCalledWith('evt-1', 'c3');
+
+    // Redelivery: c1 & c2 are skipped via idempotency; only c3 runs and succeeds.
+    calls.length = 0;
+    failThird = false;
+    await worker.deliver(makeEnvelope());
+    expect(calls).toEqual(['c3']);
+    expect(idemp.markProcessed).toHaveBeenCalledWith('evt-1', 'c3');
+  });
+
+  it('aggregates multiple consumer rejections cleanly via AggregateError', async () => {
+    const consumers = new ConsumerRegistry();
+    consumers.register({
+      id: 'c1',
+      eventTypes: ['order.created'],
+      maxRetries: 1,
+      handler: async () => {
+        throw new Error('fail-1');
+      },
+    });
+    consumers.register({
+      id: 'c2',
+      eventTypes: ['order.created'],
+      maxRetries: 1,
+      handler: async () => {
+        throw new Error('fail-2');
+      },
+    });
+
+    const failingDb = {
+      insert: vi.fn().mockReturnValue({
+        values: vi.fn().mockRejectedValue(new Error('db write down')),
+      }),
+    } as any;
+    const worker = createEventWorker({
+      db: failingDb,
+      queue: createInMemoryQueue(),
+      consumers,
+      idempotency: mockIdempotency(),
+    });
+
+    await expect(worker.deliver(makeEnvelope())).rejects.toBeInstanceOf(AggregateError);
+  });
 });
 
 describe('EventWorker — abandonment at worker shutdown', () => {
@@ -340,5 +469,116 @@ describe('EventWorker — abandonment at worker shutdown', () => {
     await Promise.all(worker.inFlight());
     expect(worker.inFlight()).toHaveLength(0);
     expect(worker.abandonActive()).toEqual([]);
+  });
+
+  it('serializes concurrent duplicate deliveries for the same (eventId, consumerId) to preserve idempotency', async () => {
+    const processed = new Set<string>();
+    const idempotency = {
+      isProcessed: vi.fn(async (eventId: string, consumerId: string) =>
+        processed.has(`${eventId}:${consumerId}`),
+      ),
+      markProcessed: vi.fn(async (eventId: string, consumerId: string) => {
+        processed.add(`${eventId}:${consumerId}`);
+      }),
+    };
+    const consumers = new ConsumerRegistry();
+    let handlerRuns = 0;
+    consumers.register({
+      id: 'c-dup',
+      eventTypes: ['order.created'],
+      handler: async () => {
+        handlerRuns += 1;
+        await new Promise((r) => setTimeout(r, 20));
+      },
+    });
+    const worker = createEventWorker({
+      db: mockDb(),
+      queue: createInMemoryQueue(),
+      consumers,
+      idempotency,
+    });
+    const env = makeEnvelope({ id: 'evt-dup-1' });
+    await Promise.all([worker.deliver(env), worker.deliver(env)]);
+    expect(handlerRuns).toBe(1);
+    expect(idempotency.markProcessed).toHaveBeenCalledTimes(1);
+  });
+
+  it('delivers matched consumers for the same event sequentially so peak concurrency stays 1 by default', async () => {
+    const idempotency = {
+      isProcessed: vi.fn().mockResolvedValue(false),
+      markProcessed: vi.fn().mockResolvedValue(undefined),
+    };
+    const consumers = new ConsumerRegistry();
+    let inFlight = 0;
+    let peak = 0;
+    let completed = 0;
+    for (let i = 0; i < 5; i++) {
+      consumers.register({
+        id: `c-seq-${i}`,
+        eventTypes: ['order.created'],
+        handler: async () => {
+          inFlight += 1;
+          peak = Math.max(peak, inFlight);
+          await new Promise((r) => setTimeout(r, 10));
+          inFlight -= 1;
+          completed += 1;
+        },
+      });
+    }
+    const worker = createEventWorker({
+      db: mockDb(),
+      queue: createInMemoryQueue(),
+      consumers,
+      idempotency,
+    });
+    await worker.deliver(makeEnvelope({ id: 'evt-seq-1' }));
+    expect(completed).toBe(5);
+    expect(peak).toBe(1);
+  });
+
+  it('rejects non-integer, NaN, infinite, or < 1 consumerConcurrency values', () => {
+    const base = {
+      db: mockDb(),
+      queue: createInMemoryQueue(),
+      consumers: new ConsumerRegistry(),
+      idempotency: {
+        isProcessed: vi.fn().mockResolvedValue(false),
+        markProcessed: vi.fn().mockResolvedValue(undefined),
+      },
+    };
+    for (const invalid of [Number.NaN, 0, -1, 1.5, Number.POSITIVE_INFINITY]) {
+      expect(() => createEventWorker({ ...base, consumerConcurrency: invalid })).toThrow(
+        /consumerConcurrency/,
+      );
+    }
+  });
+
+  it('captures validated consumerConcurrency at construction so post-construction config mutations cannot drop deliveries', async () => {
+    const consumers = new ConsumerRegistry();
+    const ran: string[] = [];
+    for (const id of ['c-mut-1', 'c-mut-2']) {
+      consumers.register({
+        id,
+        eventTypes: ['order.created'],
+        handler: async () => {
+          ran.push(id);
+        },
+      });
+    }
+    const config = {
+      db: mockDb(),
+      queue: createInMemoryQueue(),
+      consumers,
+      idempotency: {
+        isProcessed: vi.fn().mockResolvedValue(false),
+        markProcessed: vi.fn().mockResolvedValue(undefined),
+      },
+      consumerConcurrency: 2,
+    };
+    const worker = createEventWorker(config);
+    // Mutate the config object after construction — must NOT bypass validation or drop consumers
+    config.consumerConcurrency = 0;
+    await worker.deliver(makeEnvelope({ id: 'evt-mut-1' }));
+    expect(ran.sort()).toEqual(['c-mut-1', 'c-mut-2']);
   });
 });

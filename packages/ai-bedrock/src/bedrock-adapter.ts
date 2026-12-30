@@ -507,8 +507,9 @@ function filterModels(
  * When `pricingFilePath` is set, auto-download is skipped.
  */
 export function createBedrockAdapter(config: BedrockAdapterConfig): AIProviderAdapter {
-  const defaultModel = config.defaultModel ?? 'anthropic.claude-sonnet-4-5-20250929-v1:0';
-  const defaultEmbeddingModel = config.defaultEmbeddingModel ?? BEDROCK_DEFAULT_EMBEDDING_MODEL;
+  const defaultModel = config.defaultModel?.trim() || 'anthropic.claude-sonnet-4-5-20250929-v1:0';
+  const defaultEmbeddingModel =
+    config.defaultEmbeddingModel?.trim() || BEDROCK_DEFAULT_EMBEDDING_MODEL;
   const defaultTimeout = config.requestTimeout ?? 120_000;
   const embedConcurrency = Math.max(1, config.embedConcurrency ?? 4);
   const inputType = config.embeddingInputType ?? 'search_document';
@@ -559,6 +560,7 @@ export function createBedrockAdapter(config: BedrockAdapterConfig): AIProviderAd
   return {
     name: 'bedrock',
     reportsRetries: true,
+    defaultModel,
     defaultEmbeddingModel,
     capabilities: {
       tools: true,
@@ -570,7 +572,7 @@ export function createBedrockAdapter(config: BedrockAdapterConfig): AIProviderAd
 
     async complete(request: ProviderRequest): Promise<ProviderResponse> {
       await ensurePricing();
-      const modelId = request.model ?? defaultModel;
+      const modelId = request.model?.trim() || defaultModel;
       const input = buildConverseInput(modelId, request);
 
       try {
@@ -610,7 +612,7 @@ export function createBedrockAdapter(config: BedrockAdapterConfig): AIProviderAd
 
     async *stream(request: ProviderRequest): AsyncIterable<ProviderStreamEvent> {
       await ensurePricing();
-      const modelId = request.model ?? defaultModel;
+      const modelId = request.model?.trim() || defaultModel;
       const input = buildConverseInput(modelId, request);
 
       let usage = emptyUsage();
@@ -726,7 +728,7 @@ export function createBedrockAdapter(config: BedrockAdapterConfig): AIProviderAd
 
     async embed(request: EmbeddingRequest): Promise<EmbeddingResponse> {
       await ensurePricing();
-      const modelId = request.model ?? defaultEmbeddingModel;
+      const modelId = request.model?.trim() || defaultEmbeddingModel;
       const embeddings: number[][] = new Array<number[]>(request.texts.length);
       let totalTokens = 0;
 

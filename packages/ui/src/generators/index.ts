@@ -37,6 +37,7 @@ export {
   generateSplitClientFiles,
   generateSplitHooksFiles,
   generateTypedClient,
+  supportsQueryCacheTtl,
 } from './client-generator.js';
 export type {
   FormFieldHint,

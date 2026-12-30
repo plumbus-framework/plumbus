@@ -101,7 +101,7 @@ HTTP/1.1 403 Forbidden
 WWW-Authenticate: Bearer error="insufficient_scope", scope="mcp:use reports:read", resource_metadata="https://api.example.com/.well-known/oauth-protected-resource/mcp"
 ```
 
-`scope` lists **every** scope the request needs (the union, not only the missing ones), so a client can request a token that covers the whole operation. A JSON-RPC batch gets **one** 403 whose `scope` covers all of its calls. A batch over 100 messages (the SDK bound, `MCP_MAX_BATCH_SIZE`) is refused with `400` before any scope work, and each distinct tool in a batch is evaluated once, so `isToolAvailable` runs at most once per tool per request.
+`scope` lists **every** scope the request needs (the union, not only the missing ones), so a client can request a token that covers the whole operation. A JSON-RPC batch gets **one** 403 whose `scope` covers all of its calls. A batch over 100 messages (the SDK bound, `MCP_MAX_BATCH_SIZE`) is refused with `400` before any scope work. Each distinct tool in a batch is evaluated once, and `isToolAvailable` runs **concurrently** across the batch (up to 100 calls at once, bounded by `MCP_MAX_BATCH_SIZE`) while collecting the resulting scopes in deterministic message order.
 
 Only scopes are refused here. Roles, service accounts, tenant scoping, and `isToolAvailable` are enforced when the call is handled, as for any other call: a caller they deny gets the same `isError` `not_found` result as an unknown tool name (see [transports.md → Per-caller tool lists](./transports.md#per-caller-tool-lists)).
 

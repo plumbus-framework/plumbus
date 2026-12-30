@@ -75,6 +75,27 @@ describe('generateWithValidation', () => {
     expect(result.attempts).toBe(1);
   });
 
+  it('escapes raw \\n, \\r, and \\t inside strings while preserving escaped quotes, backslashes, and emojis', async () => {
+    const richSchema = z.object({ text: z.string(), tail: z.string() });
+    const raw = '{"text":"hello \\"world\\" \\\\ path\nline2\r\nline3\tend 🚀😀","tail":"ok\t👍"}';
+    const provider = createMockProvider({
+      complete: vi.fn(async () => ({
+        content: raw,
+        model: 'mock',
+        usage: { inputTokens: 10, outputTokens: 16, totalTokens: 26 },
+        finishReason: 'stop',
+      })),
+    });
+
+    const result = await generateWithValidation(provider, { prompt: 'test json' }, richSchema);
+
+    expect(result.data).toEqual({
+      text: 'hello "world" \\ path\nline2\r\nline3\tend 🚀😀',
+      tail: 'ok\t👍',
+    });
+    expect(result.attempts).toBe(1);
+  });
+
   it('throws after max retries exhausted', async () => {
     const provider = respondingWith(reply('{"wrong":"schema"}'));
 

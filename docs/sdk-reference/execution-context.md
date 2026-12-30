@@ -126,7 +126,7 @@ interface Repository<T> {
 }
 ```
 
-Use `createMany` for hot paths that would otherwise call `create()` in a loop (typically more than ~10 records). Use `aggregate` when you need `SUM` / `AVG` / `MIN` / `MAX` / `COUNT` / `COUNT(DISTINCT)` in the database instead of loading rows to reduce in memory — filtering matches `findMany`/`count`, and tenant scoping, soft-delete, and encrypted-field guards all apply. See [Data layer — aggregate](data-layer.md#aggregatequery-options) for options and result shape. Empty arrays short-circuit to `[]` without touching the database. Tenant scoping and audit behave as for `create()` — a single summary audit row is recorded per batch instead of one per record.
+Use `createMany` for hot paths that would otherwise call `create()` in a loop (typically more than ~10 records; batches of ≥ 25 eligible records use PostgreSQL `jsonb_to_recordset` automatically — see [Data layer — `createMany`](data-layer.md#createmanyrecords-bulk-execution)). Use `aggregate` when you need `SUM` / `AVG` / `MIN` / `MAX` / `COUNT` / `COUNT(DISTINCT)` in the database instead of loading rows to reduce in memory — filtering matches `findMany`/`count`, and tenant scoping, soft-delete, and encrypted-field guards all apply. See [Data layer — aggregate](data-layer.md#aggregatequery-options) for options and result shape. Empty arrays short-circuit to `[]` without touching the database. Tenant scoping and audit behave as for `create()` — a single summary audit row is recorded per batch instead of one per record.
 
 ### Type Safety via PlumbusRegistry
 
@@ -472,6 +472,8 @@ await auditWriter.close();
 ```
 
 `flush()` forces an immediate multi-row insert of buffered rows, and `close()` stops the background timer and drains all remaining batches (attempting subsequent batches even if an earlier batch fails). Keep the default synchronous `createDatabaseAuditWriter(db)` for endpoints that require strict synchronous audit durability before responding.
+
+When using `createServer(...)` directly, you can wire batching via `createServer({ audit: { batched: true } })` (or pass `BatchedAuditWriterOptions`), or inject a shared writer via `createServer({ auditWriter })`. By default, `createServer()` reuses a single synchronous `createDatabaseAuditWriter(db)` across requests. During `server.stop()`, a server-owned batched writer is closed automatically, while a caller-supplied `auditWriter` exposing `flush()` (or `close()`) is drained before shutdown completes. Note that CLI entrypoints (`plumbus start`, `plumbus dev`) and background workers continue to use the synchronous database audit writer by default.
 
 ---
 

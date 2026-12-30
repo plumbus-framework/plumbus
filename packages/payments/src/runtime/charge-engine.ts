@@ -191,6 +191,11 @@ export async function emitChargeCreated(
   });
 }
 
+export function checkoutDeadline(runtime: PaymentsRuntime, now: Date): Date {
+  const requested = new Date(now.getTime() + runtime.config.checkout.expiresAfterMinutes * 60_000);
+  return runtime.provider.checkoutExpiry?.(requested, now) ?? requested;
+}
+
 /** Prepare a charge with a durable reference before sending it. */
 async function buildChargeRow(
   ctx: ExecutionContext,
@@ -205,14 +210,8 @@ async function buildChargeRow(
         `plumbus-charge:${JSON.stringify([party.tenantId, party.merchant?.id, request.requestId])}`,
       )
     : randomUUID();
-  let expiresAt: Date | null = null;
-  if (request.collection === 'checkout') {
-    const now = ctx.time.now();
-    const requested = new Date(
-      now.getTime() + runtime.config.checkout.expiresAfterMinutes * 60_000,
-    );
-    expiresAt = runtime.provider.checkoutExpiry?.(requested, now) ?? requested;
-  }
+  const expiresAt =
+    request.collection === 'checkout' ? checkoutDeadline(runtime, ctx.time.now()) : null;
   const amount = request.customAmount
     ? (request.customAmount.preset ?? request.customAmount.minimum ?? 0)
     : itemsTotal(request.items);
@@ -415,16 +414,28 @@ async function sendCharge(
   const { provider } = runtime;
   // Stamped before the call, so webhook state read after it is never taken for older.
   const startedAt = ctx.time.now();
-  const attempt = <Input>(input: Input, send: (input: Input) => Promise<ProviderCharge>) =>
+  const attempt = <Input>(
+    input: Input,
+    send: (input: Input) => Promise<ProviderCharge>,
+    renewal?: { previousInput: Input; updates: Pick<PaymentChargeRow, 'expiresAt'> },
+  ) =>
     runPendingCreation(ctx, charges, row, {
       provider,
       insert,
       placeholder: row.providerChargeId,
+      renewal,
       setId: (providerChargeId) => ({ providerChargeId }),
       input,
       send: () => send(input),
       kind: request.collection,
-      complete: (result, basis) => completeCharge(ctx, row, startedAt, result, basis),
+      complete: (result, basis) =>
+        completeCharge(
+          ctx,
+          renewal ? { ...row, ...renewal.updates } : row,
+          startedAt,
+          result,
+          basis,
+        ),
     });
   let outcome: { row: PaymentChargeRow; matched: boolean };
   if (request.collection === 'invoice') {
@@ -478,18 +489,28 @@ async function sendCharge(
   } else {
     const expiresAt = row.expiresAt ? new Date(row.expiresAt) : startedAt;
     const input = checkoutInput(runtime, party, row, request, idempotencyKey, expiresAt);
+    const renew = row.providerChargeId.startsWith('rejected:') && expiresAt <= startedAt;
     if (provider.checkoutExpiry) {
       // A legacy placeholder predates the saved provider deadline. Re-clamping
       // it or extending an expired checkout would change the idempotent request.
       const legacy = row.providerChargeId === `${PENDING_PROVIDER_ID}${row.id}`;
-      if (!insert && (legacy || expiresAt <= startedAt)) {
+      if (!insert && !renew && (legacy || expiresAt <= startedAt)) {
         throw ctx.errors.conflict('Reconcile this checkout with the provider before retrying', {
           reason: 'payments_reconciliation_required',
         });
       }
       input.expiryPrepared = true;
     }
-    outcome = await attempt(input, provider.createCharge.bind(provider));
+    const send = provider.createCharge.bind(provider);
+    if (renew) {
+      const next = checkoutDeadline(runtime, startedAt);
+      outcome = await attempt({ ...input, expiresAt: next }, send, {
+        previousInput: input,
+        updates: { expiresAt: next },
+      });
+    } else {
+      outcome = await attempt(input, send);
+    }
   }
 
   // A saved method that needs the client: give them a payment page for the same charge.

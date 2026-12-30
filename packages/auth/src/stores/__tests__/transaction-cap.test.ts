@@ -4,27 +4,35 @@ import { createPostgresLoginTransactionStore } from '../postgres/index.js';
 
 describe('PostgreSQL login transaction capacity', () => {
   it.each([
-    { initial: 5, lost: 0, remaining: 3, attempts: 3 },
-    { initial: 5, lost: 1, remaining: 3, attempts: 4 },
-    { initial: 100, lost: 0, remaining: 37, attempts: 64 },
-    { initial: 5, lost: 64, remaining: 6, attempts: 64 },
-  ])('bounds eviction attempts with $initial rows and $lost lost races', async (scenario) => {
+    { initial: 5, lost: 0, remaining: 3, budgets: [1000] },
+    { initial: 5, lost: 1, remaining: 3, budgets: [1000, 998] },
+    { initial: 5, lost: 3, remaining: 3, budgets: [1000, 1000] },
+    { initial: 1100, lost: 0, remaining: 101, budgets: [1000] },
+    { initial: 1100, lost: 1, remaining: 101, budgets: [1000, 1] },
+    { initial: 5, lost: 64, remaining: 6, budgets: [1000, 1000] },
+  ])('bounds batched eviction with $initial rows and $lost lost races', async (scenario) => {
     let size = scenario.initial;
-    let attempts = 0;
-    let counts = 0;
+    let lost = scenario.lost;
+    const budgets: number[] = [];
     // Exercise the store's actual SQL limits without requiring a PostgreSQL server.
     const db = drizzle(async (sql, params) => {
       if (sql.includes('pg_catalog.pg_attribute')) return { rows: [{ present: true }] };
-      if (sql.includes('as capped')) {
-        counts++;
-        return { rows: [{ count: Math.min(size, params[0]) }] };
+      if (sql.includes('with overflow_budget as')) {
+        const [budget, cap, countLimit] = params;
+        budgets.push(budget);
+        expect(budgets.length).toBeLessThanOrEqual(2);
+        expect(countLimit).toBe(cap + budget - 1);
+        const count = Math.min(size, countLimit);
+        const selected = Math.min(budget, Math.max(0, count - cap + 1));
+        // A competing request removes these victims and inserts replacements.
+        const replaced = Math.min(lost, selected);
+        lost -= replaced;
+        const evicted = selected - replaced;
+        size -= evicted;
+        return { rows: [{ count_before: count, evicted }] };
       }
-      if (sql.includes('with buckets')) {
-        // Another request deleted this victim and inserted its replacement.
-        expect(++attempts).toBeLessThanOrEqual(64);
-        if (attempts <= scenario.lost) return { rows: [] };
-        size--;
-        return { rows: [{ id: attempts }] };
+      if (sql.includes('as capped')) {
+        return { rows: [{ count: Math.min(size, params[0]) }] };
       }
       if (sql.startsWith('insert')) size++;
       else expect(sql).toContain('expires_at');
@@ -44,7 +52,6 @@ describe('PostgreSQL login transaction capacity', () => {
       expiresAt: new Date(60_000),
     });
     expect(size).toBe(scenario.remaining);
-    expect(attempts).toBe(scenario.attempts);
-    if (scenario.lost > 0) expect(counts).toBeGreaterThan(2);
+    expect(budgets).toEqual(scenario.budgets);
   });
 });

@@ -2,8 +2,16 @@
 
 ## Unreleased
 
+### Added
+
+- **Opt-in browser TTL query cache (`queryCacheTtlMs`).**
+  - `generateClientModule` / `generateSplitClientFiles` accept opt-in `queryCacheTtlMs` (validated non-negative safe integer; default `0` disabled) for a 256-entry browser-only LRU GET cache that clones responses on store/read, keys entries by `[url, headers, getStoredToken()]`, bypasses SSR (`typeof window === "undefined"`) and `AbortSignal` calls, exports `clearQueryCache`, and invalidates both in-flight and cached queries on mutations, flow triggers (including failures), and auth transitions (`registerQueryCacheInvalidator` in `auth-generator.ts`).
+
 ### Changed
 
+- The generated Next.js environment file omits `AUTH_SECRET` for both browser transports. Keep signing keys on the backend.
+
+- **Lazy split-locale provider loading (`splitLocaleBundles: true`).** `generateTranslationModule({ splitLocaleBundles: true })` now imports only `defaultLocale` synchronously in `TranslationProvider` and dynamically imports non-default locale chunks on demand, keeping the last working catalog and saved preference if a chunk fails to load. **Migration note for SSR:** existing apps using `--split-locale-bundles` that pass `initialLocale` from a Server Component root layout should also pass `initialMessages={messages[locale]}` to `<TranslationProvider>` so non-default locales render localized text on SSR first paint (otherwise SSR renders `defaultLocale` until the client chunk loads).
 - **Unified Next.js `AuthProvider` delegation.** Generated `components/AuthProvider.tsx` now delegates to `AuthProvider` from `@/lib/auth` (with `useAuthContext()` backed by `useAuth()`), eliminating the duplicate auth context and extra session fetch. Existing apps with overwrite-protected `components/AuthProvider.tsx` adopt the unified provider via `--force` or a manual update.
 - **Omit `Content-Type` on `GET`/`HEAD` requests.** Generated client fetch helpers only attach `Content-Type: application/json` to body-bearing methods (such as `POST`), avoiding unnecessary cross-origin CORS preflights on session-transport and unauthenticated `GET`s (bearer `Authorization` headers still trigger cross-origin preflights).
 

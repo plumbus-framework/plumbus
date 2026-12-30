@@ -286,7 +286,9 @@ For a separate API origin, pass `--auth-transport session --base-url https://api
 
 Programmatic callers can set `generateAuthModule({ provider: "oidc", transport: "session", baseUrl })`. Individual overrides (`providersEndpoint`, `loginEndpoint`, `sessionEndpoint`, `logoutEndpoint`) take precedence over the base URL. `startLogin` appends the encoded provider id to the login endpoint and passes the local `returnTo` path as a query parameter.
 
-Await `logout()` and handle rejections before showing a signed-out screen. The endpoint must return HTTP 204 or a successful JSON response containing `"loggedOut": true`. A failed request leaves the in-memory CSRF token intact. On failure, `useAuth().logout()` also probes the session, updates the user and token when the server confirms the current state, and exposes the failure through `error`. If the probe fails too, the hook retains the last known state. Late session reads from before logout cannot restore a previous user or token. Standalone callers can use `loadSession()` to refresh a stale CSRF token before retrying.
+Await `logout()` and handle rejections before showing a signed-out screen. Overlapping calls through the generated module and its hooks share one POST. The endpoint must return HTTP 204 or a successful JSON response containing `"loggedOut": true`. During the POST the module withholds the CSRF token. If the request fails, it restores the token for a retry.
+
+React mounts and refreshes wait for pending logout. A confirmed logout clears the user and token and discards older session reads. On failure, waiting hooks retry the session read and share the probe with `useAuth().logout()`, which also exposes the logout error. A confirmed identity refreshes the user and token. An explicit `authenticated: false` clears them. An inconclusive probe leaves the last known state intact. Standalone `loadSession()` calls during logout return `null` immediately without fetching. After a failed logout, standalone callers can use `loadSession()` to refresh a stale token before retrying. If the provider redirect throws after the server confirms logout, the hook reports the navigation error and stays signed out.
 
 The session scaffold shares one provider across `useAuthContext()`, `useAuth()` and `RouteGuard`. When upgrading an existing app, regenerate `lib/auth.ts` and update the protected `components/AuthProvider.tsx` scaffold manually. Keep its `"use client"` directive, re-export `AuthProvider` from `@/lib/auth` and have `useAuthContext()` call `useAuth()` from that module. Preserve any app-specific wrappers.
 
@@ -417,7 +419,7 @@ i18n/provider.tsx
 i18n/index.ts
 ```
 
-With `splitLocaleBundles: true`, the generator also emits one bundle per locale and makes `i18n/messages.ts` aggregate those bundles:
+With `splitLocaleBundles: true`, the generator also emits one bundle per locale, makes `i18n/messages.ts` aggregate those bundles, and generates a lazy `TranslationProvider` that imports only `defaultLocale` synchronously and loads other locale chunks on demand (pass `initialMessages={messages[locale]}` alongside `initialLocale` for localized SSR first paint):
 
 ```text
 i18n/locales/{locale}.ts
@@ -430,6 +432,8 @@ i18n/request.ts
 i18n/provider.tsx
 i18n/index.ts
 ```
+
+For client generation, `generateClientModule` / `generateSplitClientFiles` also accept `dedupeQueries: true` and `queryCacheTtlMs` (non-negative safe integer in milliseconds; default `0` disabled) to enable a 256-entry browser-only LRU GET cache that clones responses, bypasses SSR (`typeof window === "undefined"`) and `AbortSignal` calls, exports `clearQueryCache()`, and invalidates automatically on auth transitions (`registerQueryCacheInvalidator`). Actions, jobs and flow triggers clear shared GETs when the POST starts and again when it settles, including on failure. This prevents reads started during a mutation from populating the cache with outdated results.
 
 Dotted message keys are expanded into nested message objects because `next-intl` resolves nested paths. The generated provider persists the selected locale, updates `document.documentElement.lang`, and sets `document.documentElement.dir` to `rtl` for known RTL locales such as `ar`, `he`, `fa`, `ur`, `ps`, `sd`, and `yi`. Generated `i18n/index.ts` exports a catalog-typed `useTranslations` wrapper (prefer it over importing hooks from `@plumbus/ui/next-intl` directly). `t` / `markup` return branded `TranslatedText` (re-exported as a type from `i18n/index.ts`); the emit-only `brandTranslatedText` helper lives in `i18n/translated-text.ts` and is not part of the public app API. Catalog `Messages` / `AppConfig` stay plain nested strings — branding is on resolver returns only. Generated `request.ts` side-effect-imports `./global` so the `AppConfig` augmentation is always in the TypeScript graph. All namespaces must share the same `defaultLocale` or the generator throws.
 

@@ -39,6 +39,24 @@ function mockConverseSend(text = 'ok') {
 }
 
 describe('createBedrockAdapter', () => {
+  it('exposes the effective model and sends it when the configured and requested names are blank', async () => {
+    const send = vi.fn().mockResolvedValue({
+      output: { message: { role: 'assistant', content: [{ text: 'ok' }] } },
+      stopReason: 'end_turn',
+      usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+    });
+    const adapter = createBedrockAdapter({
+      region: 'us-east-1',
+      defaultModel: ' ',
+      runtimeClient: { send } as never,
+      pricingStore: mockPricing(),
+    });
+    const result = await adapter.complete({ prompt: 'hi', model: '  ' });
+    expect(adapter.defaultModel).toBe('anthropic.claude-sonnet-4-5-20250929-v1:0');
+    expect(send.mock.calls[0]?.[0].input.modelId).toBe(adapter.defaultModel);
+    expect(result.model).toBe(adapter.defaultModel);
+  });
+
   it('complete maps Converse response and attaches cost', async () => {
     const send = vi.fn().mockResolvedValue({
       output: {

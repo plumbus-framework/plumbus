@@ -1,4 +1,5 @@
-import { and, asc, eq, inArray, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, is, sql } from 'drizzle-orm';
+import { PgTransaction } from 'drizzle-orm/pg-core';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import type { ProtectedSessionRecord, SessionStore } from '../types.js';
 import { deleteExpired } from './delete-expired.js';
@@ -42,50 +43,106 @@ const SERIALIZATION_UNSUPPORTED_STATES: ReadonlySet<string> = new Set([
   '22023', // invalid_parameter_value
 ]);
 
-type CapTx = Pick<PostgresJsDatabase, 'execute' | 'insert' | 'select' | 'delete'>;
+type CapTx = Pick<
+  PostgresJsDatabase,
+  'execute' | 'insert' | 'select' | 'delete' | '$with' | 'with'
+>;
+
+/** Internal signal: DB default isolation is snapshot-based, retry with explicit READ COMMITTED. */
+class RetryWithReadCommittedError extends Error {
+  constructor() {
+    super('retry_with_read_committed');
+  }
+}
+
+/** True when `db` is an already-open caller transaction (savepoint cannot change isolation). */
+function isCallerTransaction(db: unknown): boolean {
+  if (is(db, PgTransaction)) return true;
+  return (
+    typeof db === 'object' &&
+    db !== null &&
+    typeof (db as { rollback?: unknown }).rollback === 'function'
+  );
+}
 
 /**
  * Serialize session-cap work for one (application, user) across connections.
  *
  * Under READ COMMITTED two concurrent insert-then-evict transactions cannot see each
  * other's uncommitted rows, so both could keep `keep` rows and commit `keep + 1`. A
- * transaction-scoped advisory lock taken before counting makes the second transaction
- * wait until the first commits; its next statement then sees the committed rows. The
- * two-int form (`hashtext(app)`, `hashtext(user)`) keeps unrelated users from
- * colliding on a single 32-bit key; a rare collision only serializes two users and
- * never changes which rows are evicted. The lock is released at commit/rollback.
+ * transaction-scoped advisory lock taken in its own statement before counting makes the
+ * second transaction wait until the first commits; the next statement's fresh READ
+ * COMMITTED snapshot then sees the committed rows. The two-int form (`hashtext(app)`,
+ * `hashtext(user)`) keeps unrelated users from colliding on a single 32-bit key; a rare
+ * collision only serializes two users and never changes which rows are evicted. The lock
+ * is released at commit/rollback.
  *
- * The effective isolation level is read first. It differs from READ COMMITTED only when
- * the store was given a caller's transaction instead of a database handle (drizzle then
- * opens a savepoint and cannot change the isolation level). Under REPEATABLE READ or
- * SERIALIZABLE the lock cannot help, so it is skipped and the write proceeds as before
- * the lock existed (`onSnapshotIsolation` warns once); a level that cannot be read
- * (unexpected driver result) is treated as READ COMMITTED.
+ * Round-trip optimization:
+ * - When `explicitReadCommitted` is true (we opened our own transaction with
+ *   `SET TRANSACTION ISOLATION LEVEL READ COMMITTED`), skip `current_setting(...)` and
+ *   acquire `pg_advisory_xact_lock` directly (1 RTT).
+ * - Otherwise (default READ COMMITTED fast path or caller transaction), read
+ *   `current_setting('transaction_isolation')` and conditionally acquire
+ *   `pg_advisory_xact_lock` in ONE statement (`LEFT JOIN LATERAL ... WHERE`). Under
+ *   REPEATABLE READ or SERIALIZABLE the lock is skipped: for a caller transaction we
+ *   warn once and proceed; for a database handle we flip to explicit READ COMMITTED and
+ *   retry before any write executes. Likewise, if a database handle receives an
+ *   unreadable/non-`read committed` isolation result from an opaque driver, it retries
+ *   with explicit READ COMMITTED so a REPEATABLE READ database default can never
+ *   silently skip the lock.
  */
 async function lockUserSessions(
   tx: Pick<PostgresJsDatabase, 'execute'>,
   applicationId: string,
   userLookup: string,
-  onSnapshotIsolation: (isolation: string) => void,
+  opts: {
+    callerTx: boolean;
+    explicitReadCommitted: boolean;
+    onSnapshotIsolation: (isolation: string) => void;
+    onNeedExplicitReadCommitted: () => void;
+  },
 ): Promise<void> {
-  const rows = resultRows(
-    await tx.execute(sql`select current_setting('transaction_isolation') as isolation`),
-  );
-  const isolation = rows[0]?.isolation;
-  if (isolation === 'repeatable read' || isolation === 'serializable') {
-    onSnapshotIsolation(isolation);
+  if (opts.explicitReadCommitted && !opts.callerTx) {
+    await tx.execute(
+      sql`select pg_advisory_xact_lock(hashtext(${applicationId}), hashtext(${userLookup}))`,
+    );
     return;
   }
-  await tx.execute(
-    sql`select pg_advisory_xact_lock(hashtext(${applicationId}), hashtext(${userLookup}))`,
+
+  const rows = resultRows(
+    await tx.execute(sql`
+      select iso.isolation, lk.locked
+        from (select current_setting('transaction_isolation') as isolation) as iso
+        left join lateral (
+          select pg_advisory_xact_lock(hashtext(${applicationId}), hashtext(${userLookup})) as locked
+           where iso.isolation is distinct from 'repeatable read'
+             and iso.isolation is distinct from 'serializable'
+        ) as lk on true
+    `),
   );
+  const rawIsolation = rows[0]?.isolation;
+  const isolation = typeof rawIsolation === 'string' ? rawIsolation.toLowerCase() : undefined;
+  if (isolation === 'repeatable read' || isolation === 'serializable') {
+    if (opts.callerTx) {
+      opts.onSnapshotIsolation(isolation);
+      return;
+    }
+    opts.onNeedExplicitReadCommitted();
+    throw new RetryWithReadCommittedError();
+  }
+  if (!opts.callerTx && isolation !== 'read committed') {
+    opts.onNeedExplicitReadCommitted();
+    throw new RetryWithReadCommittedError();
+  }
 }
 
-async function evictOverflow(
-  tx: Pick<PostgresJsDatabase, 'select' | 'delete'>,
-  q: { applicationId: string; userLookup: string; keep: number },
-): Promise<number> {
-  const rows = await tx
+/** IDs of one user's sessions beyond the `keep` newest (equal timestamps: highest `id` wins). */
+function overflowSessions(
+  tx: Pick<CapTx, 'select'>,
+  q: { applicationId: string; userLookup: string },
+  keep: number,
+) {
+  return tx
     .select({ id: authSessions.id })
     .from(authSessions)
     .where(
@@ -94,27 +151,79 @@ async function evictOverflow(
         eq(authSessions.userLookup, q.userLookup),
       ),
     )
-    .orderBy(asc(authSessions.createdAt));
-  const overflow = rows.slice(0, Math.max(0, rows.length - q.keep));
-  if (overflow.length === 0) {
-    return 0;
-  }
-  const deleted = await tx
+    .orderBy(desc(authSessions.createdAt), desc(authSessions.id))
+    .offset(keep);
+}
+
+/**
+ * Evict the oldest sessions beyond `keep` in a single Postgres statement.
+ *
+ * The eviction count is the number of `DELETE … RETURNING id` rows read through the query
+ * builder, like every other read of this store. A raw `execute()` count would be lost on
+ * drivers whose `execute()` result has an unknown shape, silencing `onSessionEvicted`.
+ */
+async function evictOverflow(
+  tx: Pick<CapTx, 'select' | 'delete'>,
+  q: { applicationId: string; userLookup: string; keep: number },
+): Promise<number> {
+  const evicted = await tx
     .delete(authSessions)
-    .where(
-      inArray(
-        authSessions.id,
-        overflow.map((row) => row.id),
-      ),
-    )
+    .where(inArray(authSessions.id, overflowSessions(tx, q, Math.max(0, Math.floor(q.keep)))))
     .returning({ id: authSessions.id });
-  return deleted.length;
+  return evicted.length;
+}
+
+/**
+ * Insert a new session and evict excess pre-existing oldest sessions in a single
+ * data-modifying CTE (1 RTT; only the IDs of evicted sessions, normally at most one, are
+ * returned — see `evictOverflow` for why).
+ *
+ * Because all CTEs in a PostgreSQL statement see the same pre-statement snapshot (taken
+ * after the advisory lock statement completed), `overflow` sees only pre-existing rows;
+ * skipping `keep - 1` newest pre-existing rows leaves `keep - 1` existing + 1 newly
+ * inserted = `keep` rows total, matching the in-memory store so a freshly minted login
+ * session is never self-evicted by minor cross-node clock skew.
+ */
+async function insertAndEvictOverflow(
+  tx: CapTx,
+  record: ProtectedSessionRecord,
+  keep: number,
+): Promise<number> {
+  const keepExisting = Math.floor(keep) - 1;
+  if (keepExisting < 0) {
+    await tx.insert(authSessions).values(sessionFields(record));
+    return evictOverflow(tx, {
+      applicationId: record.applicationId,
+      userLookup: record.userLookup,
+      keep: 0,
+    });
+  }
+  // PostgreSQL always runs a data-modifying CTE to completion, referenced or not.
+  const inserted = tx
+    .$with('inserted')
+    .as(tx.insert(authSessions).values(sessionFields(record)).returning({ id: authSessions.id }));
+  const overflow = tx.$with('overflow').as(overflowSessions(tx, record, keepExisting));
+  const evicted = await tx
+    .with(inserted, overflow)
+    .delete(authSessions)
+    .where(inArray(authSessions.id, tx.select({ id: overflow.id }).from(overflow)))
+    .returning({ id: authSessions.id });
+  return evicted.length;
 }
 
 export function createPostgresSessionStore(db: PostgresJsDatabase): SessionStore {
   const warnOnce = createWarnOnce();
+  const callerTx = isCallerTransaction(db);
   /** False once the database refused the isolation level or advisory lock. */
   let serialize = true;
+  /**
+   * True once a non-caller-tx connection was observed defaulting to non-`read committed`
+   * isolation (REPEATABLE READ, SERIALIZABLE, or an unreadable driver result). On standard
+   * READ COMMITTED databases this stays false, saving the separate `SET TRANSACTION
+   * ISOLATION LEVEL READ COMMITTED` round-trip while still verifying the effective
+   * isolation on every transaction in the lock query itself.
+   */
+  let needsExplicitReadCommitted = false;
 
   function warnSnapshotIsolation(isolation: string): void {
     warnOnce(
@@ -128,36 +237,57 @@ export function createPostgresSessionStore(db: PostgresJsDatabase): SessionStore
 
   /**
    * Run session-cap work in a READ COMMITTED transaction holding the per-user lock.
-   * If the database refuses either before any work ran, the work runs in a plain
-   * transaction instead (the behaviour before the lock existed) so logins never fail
-   * on it; refusals that indicate missing support switch the store to that mode.
+   * If the database refuses either before any work ran, the work runs without the lock
+   * instead (the behaviour before the lock existed) so logins never fail on it; refusals
+   * that indicate missing support switch the store to that mode.
    */
   async function capped<T>(
     applicationId: string,
     userLookup: string,
     work: (tx: CapTx) => Promise<T>,
+    singleStatementFallback = false,
   ): Promise<T> {
     if (serialize) {
-      let prepared = false;
-      try {
-        return await db.transaction(async (tx) => {
-          await lockUserSessions(tx, applicationId, userLookup, warnSnapshotIsolation);
-          prepared = true;
-          return work(tx);
-        }, SESSION_CAP_TRANSACTION);
-      } catch (error) {
-        if (prepared) throw error;
-        const state = sqlState(error);
-        if (state !== undefined && SERIALIZATION_UNSUPPORTED_STATES.has(state)) {
-          serialize = false;
-          warnOnce(
-            'serialization_unsupported',
-            `session store cannot run READ COMMITTED transactions with advisory locks on this ` +
-              `database (SQLSTATE ${state}); session-cap writes continue without the per-user ` +
-              'lock, so concurrent logins of one user can briefly exceed maxSessionsPerUser.',
+      for (let attempt = 0; attempt < 2; attempt++) {
+        let prepared = false;
+        const explicitReadCommitted = !callerTx && needsExplicitReadCommitted;
+        try {
+          return await db.transaction(
+            async (tx) => {
+              await lockUserSessions(tx, applicationId, userLookup, {
+                callerTx,
+                explicitReadCommitted,
+                onSnapshotIsolation: warnSnapshotIsolation,
+                onNeedExplicitReadCommitted: () => {
+                  needsExplicitReadCommitted = true;
+                },
+              });
+              prepared = true;
+              return work(tx);
+            },
+            explicitReadCommitted ? SESSION_CAP_TRANSACTION : undefined,
           );
+        } catch (error) {
+          if (error instanceof RetryWithReadCommittedError) {
+            continue;
+          }
+          if (prepared) throw error;
+          const state = sqlState(error);
+          if (state !== undefined && SERIALIZATION_UNSUPPORTED_STATES.has(state)) {
+            serialize = false;
+            warnOnce(
+              'serialization_unsupported',
+              `session store cannot run READ COMMITTED transactions with advisory locks on this ` +
+                `database (SQLSTATE ${state}); session-cap writes continue without the per-user ` +
+                'lock, so concurrent logins of one user can briefly exceed maxSessionsPerUser.',
+            );
+          }
+          break;
         }
       }
+    }
+    if (singleStatementFallback) {
+      return work(db);
     }
     return db.transaction(async (tx) => work(tx));
   }
@@ -167,14 +297,12 @@ export function createPostgresSessionStore(db: PostgresJsDatabase): SessionStore
       await db.insert(authSessions).values(sessionFields(record));
     },
     async createWithSessionCap(record, keep) {
-      return capped(record.applicationId, record.userLookup, async (tx) => {
-        await tx.insert(authSessions).values(sessionFields(record));
-        return evictOverflow(tx, {
-          applicationId: record.applicationId,
-          userLookup: record.userLookup,
-          keep,
-        });
-      });
+      return capped(
+        record.applicationId,
+        record.userLookup,
+        (tx) => insertAndEvictOverflow(tx, record, keep),
+        Math.floor(keep) >= 1,
+      );
     },
     async getByIdHash(q) {
       const rows = await db
@@ -227,7 +355,7 @@ export function createPostgresSessionStore(db: PostgresJsDatabase): SessionStore
       return rows[0]?.count ?? 0;
     },
     async evictOldestForUser(q) {
-      return capped(q.applicationId, q.userLookup, (tx) => evictOverflow(tx, q));
+      return capped(q.applicationId, q.userLookup, (tx) => evictOverflow(tx, q), true);
     },
     deleteExpired(now) {
       return deleteExpired(db, authSessions, now);

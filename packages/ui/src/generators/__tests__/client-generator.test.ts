@@ -4,9 +4,9 @@ import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import type { FlowTriggerInput } from '../client-generator.js';
 import {
-  generateCapabilityTypes,
   capabilityClientFnName,
   flowTriggerFnName,
+  generateCapabilityTypes,
   generateClientModule,
   generateErrorTypes,
   generateFlowTrigger,
@@ -508,5 +508,18 @@ describe('generateHooksModule', () => {
     const code = generateHooksModule(caps, { toastImport: 'my-toast-lib' });
     expect(code).toContain('import { toast } from "my-toast-lib"');
     expect(code).not.toContain('sonner');
+  });
+
+  it('imports only the React hooks needed for query-only vs mutation-only modules', () => {
+    const withQueries = generateHooksModule([makeCap(), makeCap({ name: 'listInvoices' })]);
+    expect(withQueries).toContain('import { useState, useEffect, useRef } from "react";');
+    expect(withQueries).toContain('const inputKey = JSON.stringify(input);');
+
+    const mutationsOnly = generateHooksModule([makeActionCap()]);
+    expect(mutationsOnly).toContain('import { useState, useCallback, useRef } from "react";');
+    expect(mutationsOnly).not.toContain('useEffect');
+
+    const empty = generateHooksModule([]);
+    expect(empty).toContain('export {};');
   });
 });

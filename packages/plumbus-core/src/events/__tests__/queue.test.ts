@@ -130,87 +130,442 @@ describe('InMemoryQueue', () => {
   });
 });
 
-// Minimal Redis client over in-memory lists so the lease-renewal timer can be
-// tested without a live Redis server. Only the scripts createRedisQueue uses
-// are implemented.
-function createFakeRedisClient(): RedisClient & {
-  renewCount: () => number;
+interface SimStats {
+  lrangeCalls: number;
+  llenCalls: number;
+  lremCalls: number;
+  hsetCalls: number;
+  hgetCalls: number;
+  hmgetCalls: number;
+  hdelCalls: number;
+  zaddCalls: number;
+  zremCalls: number;
+  zscoreCalls: number;
+  zrangebyscoreCalls: number;
+  listItemsScanned: number;
+  zsetItemsReturned: number;
+  renewCount: number;
+  ackCount: number;
+}
+
+interface SimulatedRedisClient extends RedisClient {
+  eval: NonNullable<RedisClient['eval']>;
+  lists: Map<string, string[]>;
+  stats: SimStats;
+  resetStats: () => void;
+  setString: (key: string, value: string) => void;
+  hgetAll: (key: string) => Record<string, string>;
+  hget: (key: string, field: string) => string | undefined;
+  hlen: (key: string) => number;
+  zscoreSync: (key: string, member: string) => number | undefined;
+  zsetSize: (key: string) => number;
+  zaddSync: (key: string, score: number, member: string) => void;
+  hsetSync: (key: string, field: string, value: string) => void;
+  setFailNextEval: (err: Error | null) => void;
+  failNextEval: (count: number) => void;
+  failNextAck: (count: number) => void;
   lpushCalls: () => number;
-} {
+  claimBatchCalls: () => number[];
+  renewCount: () => number;
+}
+
+function createSimulatedRedisClient(): SimulatedRedisClient {
   const lists = new Map<string, string[]>();
-  let renews = 0;
+  const hashes = new Map<string, Map<string, string>>();
+  const zsets = new Map<string, Map<string, number>>();
+  const strings = new Map<string, string>();
+  let failNextEval: Error | null = null;
+  let evalFailuresRemaining = 0;
+  let ackFailuresRemaining = 0;
   let lpushCount = 0;
-  const list = (key: string): string[] => {
+  const batchLimits: number[] = [];
+
+  const stats: SimStats = {
+    lrangeCalls: 0,
+    llenCalls: 0,
+    lremCalls: 0,
+    hsetCalls: 0,
+    hgetCalls: 0,
+    hmgetCalls: 0,
+    hdelCalls: 0,
+    zaddCalls: 0,
+    zremCalls: 0,
+    zscoreCalls: 0,
+    zrangebyscoreCalls: 0,
+    listItemsScanned: 0,
+    zsetItemsReturned: 0,
+    renewCount: 0,
+    ackCount: 0,
+  };
+
+  function keyType(key: string): 'none' | 'list' | 'hash' | 'zset' | 'string' {
+    if (strings.has(key)) return 'string';
+    const l = lists.get(key);
+    if (l && l.length > 0) return 'list';
+    const h = hashes.get(key);
+    if (h && h.size > 0) return 'hash';
+    const z = zsets.get(key);
+    if (z && z.size > 0) return 'zset';
+    return 'none';
+  }
+
+  function assertType(key: string, expected: 'list' | 'hash' | 'zset'): void {
+    const kind = keyType(key);
+    if (kind !== 'none' && kind !== expected) {
+      throw new Error(`Queue key must be a ${expected}`);
+    }
+  }
+
+  function getList(key: string): string[] {
     let entries = lists.get(key);
     if (!entries) {
       entries = [];
       lists.set(key, entries);
     }
     return entries;
-  };
+  }
+
+  function getHash(key: string): Map<string, string> {
+    let map = hashes.get(key);
+    if (!map) {
+      map = new Map();
+      hashes.set(key, map);
+    }
+    return map;
+  }
+
+  function getZSet(key: string): Map<string, number> {
+    let map = zsets.get(key);
+    if (!map) {
+      map = new Map();
+      zsets.set(key, map);
+    }
+    return map;
+  }
+
+  function lrangeInternal(key: string): string[] {
+    stats.lrangeCalls++;
+    const entries = getList(key).slice();
+    stats.listItemsScanned += entries.length;
+    return entries;
+  }
+
+  function llenInternal(key: string): number {
+    stats.llenCalls++;
+    return getList(key).length;
+  }
+
+  function lremInternal(key: string, count: number, value: string): number {
+    stats.lremCalls++;
+    const entries = getList(key);
+    let removed = 0;
+    while (removed < count) {
+      const idx = entries.indexOf(value);
+      stats.listItemsScanned += idx === -1 ? entries.length : idx + 1;
+      if (idx === -1) break;
+      entries.splice(idx, 1);
+      removed++;
+    }
+    return removed;
+  }
+
+  function reclaimLegacyList(legacyKey: string, pendingKey: string, now: number, timeout: number) {
+    if (llenInternal(legacyKey) === 0) return 0;
+    const entries = lrangeInternal(legacyKey);
+    const kept: string[] = [];
+    let moved = 0;
+    for (const entry of entries) {
+      let decoded: Record<string, unknown> | null = null;
+      try {
+        const parsed = JSON.parse(entry) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          decoded = parsed as Record<string, unknown>;
+        }
+      } catch {
+        decoded = null;
+      }
+      const wrapped = decoded !== null && typeof decoded.envelope === 'string';
+      const dequeuedAt = wrapped && decoded !== null ? Number(decoded.dequeuedAt) || 0 : 0;
+      if (!dequeuedAt || dequeuedAt === 0 || now - dequeuedAt >= timeout) {
+        getList(pendingKey).unshift(
+          wrapped && decoded !== null ? (decoded.envelope as string) : entry,
+        );
+        moved++;
+      } else {
+        kept.push(entry);
+      }
+    }
+    if (moved > 0) {
+      lists.set(legacyKey, kept);
+    }
+    return moved;
+  }
+
   return {
+    lists,
+    stats,
+    resetStats() {
+      for (const k of Object.keys(stats) as Array<keyof SimStats>) {
+        stats[k] = 0;
+      }
+    },
+    setString(key, value) {
+      strings.set(key, value);
+    },
+    hgetAll(key) {
+      return Object.fromEntries(getHash(key).entries());
+    },
+    hget(key, field) {
+      return getHash(key).get(field);
+    },
+    hlen(key) {
+      return getHash(key).size;
+    },
+    zscoreSync(key, member) {
+      return getZSet(key).get(member);
+    },
+    async zscore(key, member) {
+      assertType(key, 'zset');
+      const score = getZSet(key).get(member);
+      return score === undefined ? null : score;
+    },
+    zsetSize(key) {
+      return getZSet(key).size;
+    },
+    zaddSync(key, score, member) {
+      getZSet(key).set(member, score);
+    },
+    hsetSync(key, field, value) {
+      getHash(key).set(field, value);
+    },
+    setFailNextEval(err) {
+      failNextEval = err;
+    },
+    failNextEval(count) {
+      evalFailuresRemaining = count;
+    },
+    failNextAck(count) {
+      ackFailuresRemaining = count;
+    },
+    lpushCalls: () => lpushCount,
+    claimBatchCalls: () => [...batchLimits],
     async lpush(key, ...values) {
       lpushCount++;
-      const entries = list(key);
-      // Match Redis LPUSH semantics: push left-to-right onto head of list.
-      for (const value of values) {
-        entries.unshift(value);
-      }
-      return entries.length;
+      assertType(key, 'list');
+      const target = getList(key);
+      for (const v of values) target.unshift(v);
+      return target.length;
     },
     async lrem(key, count, value) {
-      const entries = list(key);
-      let removed = 0;
-      while (removed < count) {
-        const index = entries.indexOf(value);
-        if (index === -1) break;
-        entries.splice(index, 1);
-        removed++;
-      }
-      return removed;
+      assertType(key, 'list');
+      return lremInternal(key, count, value);
     },
     async lrange(key, start, stop) {
-      return list(key).slice(start, stop === -1 ? undefined : stop + 1);
+      assertType(key, 'list');
+      return getList(key).slice(start, stop === -1 ? undefined : stop + 1);
+    },
+    async llen(key) {
+      assertType(key, 'list');
+      return getList(key).length;
+    },
+    async zadd(key, score, member) {
+      assertType(key, 'zset');
+      const map = getZSet(key);
+      const isNew = !map.has(member);
+      map.set(member, score);
+      return isNew ? 1 : 0;
+    },
+    async zrem(key, member) {
+      assertType(key, 'zset');
+      return getZSet(key).delete(member) ? 1 : 0;
+    },
+    async zcard(key) {
+      assertType(key, 'zset');
+      return getZSet(key).size;
+    },
+    async zrangebyscore(key, min, max, options) {
+      assertType(key, 'zset');
+      const entries = [...getZSet(key).entries()]
+        .filter(([, score]) => score >= min && score <= max)
+        .sort((a, b) => a[1] - b[1]);
+      const limited = options?.limit != null ? entries.slice(0, options.limit) : entries;
+      return limited.map(([member]) => member);
     },
     async eval(script, options) {
-      const keys = options.keys.map(list);
+      if (failNextEval) {
+        const err = failNextEval;
+        failNextEval = null;
+        throw err;
+      }
+      if (evalFailuresRemaining > 0) {
+        evalFailuresRemaining--;
+        throw new Error('Redis connection dropped on EVAL');
+      }
+      const { keys, arguments: args } = options;
       if (script === RedisQueueScripts.claim) {
-        const pending = keys[0];
-        const processing = keys[1];
-        if (!pending || !processing) throw new Error('missing claim keys');
+        const [pendingKey, dataKey, expKey] = keys as [string, string, string];
+        assertType(pendingKey, 'list');
+        assertType(dataKey, 'hash');
+        assertType(expKey, 'zset');
+        const pending = getList(pendingKey);
         const raw = pending.at(-1);
         if (raw === undefined) return null;
-        const wrapped = JSON.stringify({
-          envelope: raw,
-          dequeuedAt: Date.now(),
-          deliveryId: options.arguments[1],
-        });
-        processing.unshift(wrapped);
+        const deliveryId = args[1];
+        if (!deliveryId) throw new Error('deliveryId is required');
+        const now = Date.now();
+        stats.hsetCalls++;
+        getHash(dataKey).set(deliveryId, raw);
+        stats.zaddCalls++;
+        getZSet(expKey).set(deliveryId, now);
         pending.pop();
-        return wrapped;
+        return raw;
+      }
+      if (script === RedisQueueScripts.claimBatch) {
+        const limit = Number(args[0]) || 0;
+        batchLimits.push(limit);
+        if (limit <= 0) return [];
+        const deliveryPrefix = args[1] ?? '';
+        const [pendingKey, dataKey, expKey] = keys as [string, string, string];
+        assertType(pendingKey, 'list');
+        assertType(dataKey, 'hash');
+        assertType(expKey, 'zset');
+        if (!deliveryPrefix) throw new Error('deliveryId prefix is required');
+        const pending = getList(pendingKey);
+        const now = Date.now();
+        const claimed: string[] = [];
+        for (let i = 1; i <= limit; i++) {
+          const raw = pending.at(-1);
+          if (raw === undefined) break;
+          const deliveryId = `${deliveryPrefix}:${i}`;
+          stats.hsetCalls++;
+          getHash(dataKey).set(deliveryId, raw);
+          stats.zaddCalls++;
+          getZSet(expKey).set(deliveryId, now);
+          pending.pop();
+          claimed.push(raw);
+        }
+        return claimed;
+      }
+
+      if (script === RedisQueueScripts.ack) {
+        if (ackFailuresRemaining > 0) {
+          ackFailuresRemaining--;
+          throw new Error('Redis connection dropped on ACK');
+        }
+        const [dataKey, expKey] = keys as [string, string];
+        assertType(dataKey, 'hash');
+        assertType(expKey, 'zset');
+        const deliveryId = args[0] ?? '';
+        if (deliveryId) {
+          stats.hdelCalls++;
+          const removedData = getHash(dataKey).delete(deliveryId) ? 1 : 0;
+          stats.zremCalls++;
+          const removedExp = getZSet(expKey).delete(deliveryId) ? 1 : 0;
+          if (removedData > 0 || removedExp > 0) {
+            stats.ackCount++;
+            return 1;
+          }
+        }
+        return 0;
+      }
+
+      if (script === RedisQueueScripts.transfer) {
+        const [dataKey, expKey, destKey] = keys as [string, string, string];
+        assertType(dataKey, 'hash');
+        assertType(expKey, 'zset');
+        assertType(destKey, 'list');
+        const deliveryId = args[0] ?? '';
+        const payload = args[1] ?? '';
+        if (deliveryId && getHash(dataKey).has(deliveryId)) {
+          getList(destKey).unshift(payload);
+          stats.hdelCalls++;
+          getHash(dataKey).delete(deliveryId);
+          stats.zremCalls++;
+          getZSet(expKey).delete(deliveryId);
+          return 1;
+        }
+        return 0;
       }
       if (script === RedisQueueScripts.renew) {
-        const processing = keys[0];
-        if (!processing) throw new Error('missing renew key');
-        const raw = options.arguments[0];
-        const index = processing.indexOf(raw);
-        if (typeof raw !== 'string' || index === -1) return 0;
-        renews++;
-        const updated = JSON.stringify({
-          ...(JSON.parse(raw) as Record<string, unknown>),
-          dequeuedAt: Date.now(),
-        });
-        processing[index] = updated;
-        return updated;
+        const [dataKey, expKey] = keys as [string, string];
+        assertType(dataKey, 'hash');
+        assertType(expKey, 'zset');
+        const deliveryId = args[0] ?? '';
+        if (deliveryId && getHash(dataKey).has(deliveryId)) {
+          stats.zscoreCalls++;
+          if (getZSet(expKey).has(deliveryId)) {
+            const now = Date.now();
+            stats.zaddCalls++;
+            getZSet(expKey).set(deliveryId, now);
+            stats.renewCount++;
+            return String(now);
+          }
+        }
+        return 0;
       }
-      if (script === RedisQueueScripts.reclaim) return 0;
+      if (script === RedisQueueScripts.reclaim) {
+        const [dataKey, expKey, pendingKey, legacyKey] = keys as [
+          string,
+          string,
+          string,
+          string | undefined,
+        ];
+        assertType(dataKey, 'hash');
+        assertType(expKey, 'zset');
+        assertType(pendingKey, 'list');
+        if (legacyKey) assertType(legacyKey, 'list');
+        const timeout = Number(args[0]);
+        if (Number.isNaN(timeout)) throw new Error('timeout must be a number');
+        const rawBatch = Number(args[1]);
+        const batchLimit = Number.isFinite(rawBatch) && rawBatch >= 1 ? Math.floor(rawBatch) : 500;
+        const now = Date.now();
+        const cutoff = now - timeout;
+        let moved = 0;
+
+        stats.zrangebyscoreCalls++;
+        const expiredIds = [...getZSet(expKey).entries()]
+          .filter(([, score]) => score <= cutoff)
+          .sort((a, b) => a[1] - b[1])
+          .slice(0, batchLimit)
+          .map(([id]) => id);
+        stats.zsetItemsReturned += expiredIds.length;
+
+        const hash = getHash(dataKey);
+        const zset = getZSet(expKey);
+        const pending = getList(pendingKey);
+        for (let i = 0; i < expiredIds.length; i += 100) {
+          const chunk = expiredIds.slice(i, i + 100);
+          stats.hmgetCalls++;
+          const toPush: string[] = [];
+          for (const id of chunk) {
+            const payload = hash.get(id);
+            if (payload !== undefined) toPush.push(payload);
+          }
+          for (const payload of toPush) {
+            pending.unshift(payload);
+            moved++;
+          }
+          stats.hdelCalls++;
+          stats.zremCalls++;
+          for (const id of chunk) {
+            hash.delete(id);
+            zset.delete(id);
+          }
+        }
+        if (legacyKey) {
+          moved += reclaimLegacyList(legacyKey, pendingKey, now, timeout);
+        }
+        return moved;
+      }
+
       throw new Error('unexpected queue script');
     },
     async quit() {},
-    renewCount: () => renews,
-    lpushCalls: () => lpushCount,
+    renewCount: () => stats.renewCount,
   };
 }
+
+const createFakeRedisClient = createSimulatedRedisClient;
 
 describe('RedisQueue lease renewal', () => {
   const NEVER_RECLAIM_SEC = 10 * 365 * 24 * 60 * 60;
@@ -230,7 +585,7 @@ describe('RedisQueue lease renewal', () => {
   });
 
   it('renews a huge visibility timeout at a bounded cadence instead of every 1 ms', async () => {
-    const client = createFakeRedisClient();
+    const client = createSimulatedRedisClient();
     const queue = createRedisQueue(client, {
       prefix: 'renewal',
       ownsClient: false,
@@ -246,6 +601,8 @@ describe('RedisQueue lease renewal', () => {
     // First poll claims the message; the handler stays in flight.
     await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
     expect(client.renewCount()).toBe(0);
+    expect(client.hlen('renewal:processing:data')).toBe(1);
+    expect(client.zsetSize('renewal:processing:exp')).toBe(1);
     // With the old unclamped interval (10 years / 3 ≈ 105 billion ms) no renewal
     // would ever fire; with the clamp it runs at most once per ~24.8 days.
     await vi.advanceTimersByTimeAsync(50 * 24 * 60 * 60 * 1000);
@@ -253,16 +610,19 @@ describe('RedisQueue lease renewal', () => {
     release();
     await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
     expect(await client.lrange('renewal:processing', 0, -1)).toEqual([]);
+    expect(client.hlen('renewal:processing:data')).toBe(0);
+    expect(client.zsetSize('renewal:processing:exp')).toBe(0);
     await queue.close();
   });
 
-  it('drains multiple queued messages in a single poll tick up to maxBatchPerTick', async () => {
-    const client = createFakeRedisClient();
+  it('drains full batches continuously without waiting another pollIntervalMs', async () => {
+    const client = createSimulatedRedisClient();
     const queue = createRedisQueue(client, {
       prefix: 'batch',
       ownsClient: false,
       pollIntervalMs: 1000,
       maxBatchPerTick: 3,
+      concurrency: 3,
     });
     const received: string[] = [];
     queue.subscribe(async (envelope) => {
@@ -273,15 +633,173 @@ describe('RedisQueue lease renewal', () => {
       await queue.publish(makeEnvelope({ id: `evt-${i}` }));
     }
 
-    // One poll tick drains up to maxBatchPerTick (3), not just 1.
+    // First poll tick drains up to maxBatchPerTick (3), then immediately schedules the next drain.
     await vi.advanceTimersByTimeAsync(1000);
     expect(received).toEqual(['evt-1', 'evt-2', 'evt-3']);
 
-    // Next poll tick drains the remaining 2.
-    await vi.advanceTimersByTimeAsync(1000);
+    // Immediate drain runs right away without waiting another 1000ms pollIntervalMs.
+    await vi.advanceTimersByTimeAsync(1);
     expect(received).toEqual(['evt-1', 'evt-2', 'evt-3', 'evt-4', 'evt-5']);
+    expect(client.claimBatchCalls()).toEqual([3, 3]);
+    expect(await client.lrange('batch:processing', 0, -1)).toEqual([]);
+
+    expect(client.hlen('batch:processing:data')).toBe(0);
+    expect(client.zsetSize('batch:processing:exp')).toBe(0);
+    expect(client.stats.lrangeCalls).toBe(0);
+    await queue.close();
+  });
+
+  it('delivers messages concurrently up to configured concurrency with independent lease renewals', async () => {
+    const client = createFakeRedisClient();
+    const queue = createRedisQueue(client, {
+      prefix: 'concurrent',
+      ownsClient: false,
+      pollIntervalMs: 100,
+      maxBatchPerTick: 8,
+      concurrency: 4,
+      visibilityTimeoutSec: 3,
+    });
+
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const resolvers: Array<() => void> = [];
+    const received: string[] = [];
+
+    queue.subscribe(async (envelope) => {
+      received.push(envelope.id);
+      inFlight += 1;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      await new Promise<void>((resolve) => {
+        resolvers.push(() => {
+          inFlight -= 1;
+          resolve();
+        });
+      });
+    });
+
+    for (let i = 1; i <= 6; i++) {
+      await queue.publish(makeEnvelope({ id: `evt-${i}` }));
+    }
+
+    // First poll claims 4 concurrently (chunkSize = min(8, 4)).
+    await vi.advanceTimersByTimeAsync(100);
+    expect(peakInFlight).toBe(4);
+    expect(inFlight).toBe(4);
+
+    // Advance 1s (visibilityTimeoutMs / 3) so all 4 in-flight messages renew their leases.
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(client.renewCount()).toBe(4);
+
+    // Release first wave of 4 -> second wave of 2 starts immediately within the same tick.
+    while (resolvers.length > 0) resolvers.shift()?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(inFlight).toBe(2);
+
+    // Release remaining 2 -> all 6 acked cleanly.
+    while (resolvers.length > 0) resolvers.shift()?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(received).toHaveLength(6);
+    expect(await client.lrange('concurrent:processing', 0, -1)).toEqual([]);
 
     await queue.close();
+  });
+
+  it('backs off cleanly on Redis errors mid-batch without tight-looping and recovers unacked messages', async () => {
+    const client = createFakeRedisClient();
+    const logger = { warn: vi.fn(), error: vi.fn() };
+    const queue = createRedisQueue(client, {
+      prefix: 'backoff',
+      ownsClient: false,
+      pollIntervalMs: 100,
+      reclaimIntervalMs: 100,
+      visibilityTimeoutSec: 1,
+      maxBatchPerTick: 2,
+      concurrency: 2,
+      logger,
+    });
+    const received: string[] = [];
+    queue.subscribe(async (envelope) => {
+      received.push(envelope.id);
+    });
+
+    for (let i = 1; i <= 4; i++) {
+      await queue.publish(makeEnvelope({ id: `evt-${i}` }));
+    }
+
+    // Drop Redis on the first ACK (mid-batch after delivery of evt-1 & evt-2).
+    client.failNextAck(1);
+    await vi.advanceTimersByTimeAsync(100);
+    // One of the two messages failed to ack and remains safely in :processing:data/:exp for reclaim.
+    expect(client.hlen('backoff:processing:data')).toBe(1);
+    expect(client.zsetSize('backoff:processing:exp')).toBe(1);
+    // Drain stopped immediately instead of tight-looping into evt-3 & evt-4.
+    expect(received).toEqual(['evt-1', 'evt-2']);
+    expect(logger.error).toHaveBeenCalledTimes(1);
+
+    // Advance past visibilityTimeout (1s) so reclaim moves the unacked message back and all drain.
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(await client.lrange('backoff:pending', 0, -1)).toEqual([]);
+    expect(await client.lrange('backoff:processing', 0, -1)).toEqual([]);
+    expect(client.hlen('backoff:processing:data')).toBe(0);
+    expect(client.zsetSize('backoff:processing:exp')).toBe(0);
+    expect(new Set(received)).toEqual(new Set(['evt-1', 'evt-2', 'evt-3', 'evt-4']));
+
+    await queue.close();
+  });
+
+  it('waits for concurrent in-flight handlers during close() and leaves zero timers behind', async () => {
+    const client = createFakeRedisClient();
+    const queue = createRedisQueue(client, {
+      prefix: 'shutdown',
+      ownsClient: false,
+      pollIntervalMs: 50,
+      maxBatchPerTick: 2,
+      concurrency: 2,
+      visibilityTimeoutSec: 1,
+      shutdownTimeoutMs: 500,
+    });
+
+    const resolvers: Array<() => void> = [];
+    const completed: string[] = [];
+    queue.subscribe(async (envelope) => {
+      await new Promise<void>((resolve) => {
+        resolvers.push(() => {
+          completed.push(envelope.id);
+          resolve();
+        });
+      });
+    });
+
+    for (let i = 1; i <= 6; i++) {
+      await queue.publish(makeEnvelope({ id: `evt-${i}` }));
+    }
+
+    await vi.advanceTimersByTimeAsync(50);
+    expect(resolvers).toHaveLength(2);
+
+    let closed = false;
+    const closePromise = queue.close().then(() => {
+      closed = true;
+    });
+    // Still waiting for the 2 in-flight handlers before shutdownTimeoutMs.
+    await vi.advanceTimersByTimeAsync(100);
+    expect(closed).toBe(false);
+
+    // Finish in-flight handlers -> close completes promptly without draining the remaining 4.
+    while (resolvers.length > 0) resolvers.shift()?.();
+    await closePromise;
+    expect(closed).toBe(true);
+    expect(completed).toEqual(['evt-1', 'evt-2']);
+    expect(await client.lrange('shutdown:processing', 0, -1)).toEqual([]);
+    expect(await client.lrange('shutdown:pending', 0, -1)).toHaveLength(4);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('rejects invalid concurrency values', () => {
+    const client = createFakeRedisClient();
+    expect(() => createRedisQueue(client, { concurrency: 0 })).toThrow('concurrency');
+    expect(() => createRedisQueue(client, { concurrency: -4 })).toThrow('concurrency');
+    expect(() => createRedisQueue(client, { concurrency: Number.NaN })).toThrow('concurrency');
   });
 
   it('publishMany pushes a batch in a single LPUSH while preserving FIFO dequeue order', async () => {
@@ -516,5 +1034,657 @@ describe('RedisQueue lease renewal', () => {
     await queue.publishMany?.(envelopes, { shouldContinue: () => true });
     expect(client.lpushCalls()).toBe(3);
     await queue.close();
+  });
+
+  it('defaults Redis queue concurrency to 1, clears pollTimer on last unsubscribe, resets backoff on partial batch success, and keeps lease renewals alive during graceful close', async () => {
+    const client = createFakeRedisClient();
+    const queueDefault = createRedisQueue(client, {
+      prefix: 'default-conc',
+      pollIntervalMs: 100,
+      ownsClient: false,
+    });
+    let inFlight = 0;
+    let peak = 0;
+    let count = 0;
+    const unsub = queueDefault.subscribe(async () => {
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      await Promise.resolve();
+      inFlight -= 1;
+      count += 1;
+    });
+    await queueDefault.publishMany?.([
+      makeEnvelope({ id: 'c1' }),
+      makeEnvelope({ id: 'c2' }),
+      makeEnvelope({ id: 'c3' }),
+    ]);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(count).toBe(3);
+    expect(peak).toBe(1);
+
+    // Unsubscribe clears pollTimer (zero active timers) and allows clean resubscribe
+    unsub();
+    expect(vi.getTimerCount()).toBe(0);
+    let resubCount = 0;
+    const unsub2 = queueDefault.subscribe(async () => {
+      resubCount += 1;
+    });
+    await queueDefault.publish(makeEnvelope({ id: 'c4' }));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(resubCount).toBe(1);
+    unsub2();
+    await queueDefault.close();
+
+    // Lease renewals stay active while an in-flight handler drains during graceful close()
+    const client2 = createFakeRedisClient();
+    const queueClose = createRedisQueue(client2, {
+      prefix: 'graceful-renew',
+      pollIntervalMs: 100,
+      visibilityTimeoutSec: 0.3,
+      shutdownTimeoutMs: 1000,
+      ownsClient: false,
+    });
+    let releaseHandler!: () => void;
+    const handlerGate = new Promise<void>((resolve) => {
+      releaseHandler = resolve;
+    });
+    queueClose.subscribe(async () => {
+      await handlerGate;
+    });
+    await queueClose.publish(makeEnvelope({ id: 'slow-1' }));
+    await vi.advanceTimersByTimeAsync(100);
+    const closing = queueClose.close();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(client2.renewCount()).toBeGreaterThanOrEqual(2);
+    releaseHandler();
+    await closing;
+  });
+
+  it('resets poll backoff after partial batch progress and skips dispatch when close() runs mid-claim', async () => {
+    // 1. Real failure injection: build up consecutive poll errors (backoff grows to 400ms+),
+    //    then deliver 1 message before failing the next eval in the same poll loop.
+    //    Because at least one message was drained, consecutiveErrors must reset so the
+    //    next retry happens after base pollIntervalMs (100ms), not escalated backoff (800ms+).
+    const client = createFakeRedisClient();
+    const origEval = client.eval.bind(client);
+    let evalCall = 0;
+    client.eval = (async (script: string, options: { keys: string[]; arguments: string[] }) => {
+      if (script === RedisQueueScripts.claim || script === RedisQueueScripts.claimBatch) {
+        evalCall += 1;
+        // Calls 1..3 fail -> failures climbs to 3 (next delay = 400ms)
+        if (evalCall <= 3) {
+          throw new Error(`transient redis failure #${evalCall}`);
+        }
+        // Call 4 succeeds (drains 1 message), call 5 fails immediately in the same drain loop
+        if (evalCall === 5) {
+          throw new Error('mid-batch transient failure');
+        }
+      }
+      return origEval(script, options);
+    }) as typeof client.eval;
+    const queue = createRedisQueue(client, {
+      prefix: 'backoff-reset',
+      pollIntervalMs: 100,
+      maxBatchPerTick: 10,
+      ownsClient: false,
+    });
+    const delivered: string[] = [];
+
+    queue.subscribe(async (env) => {
+      delivered.push(env.id);
+    });
+    await queue.publishMany?.([makeEnvelope({ id: 'b1' }), makeEnvelope({ id: 'b2' })]);
+
+    // Poll 1 fails at t=100 (backoff -> +100ms = t=200),
+    // Poll 2 fails at t=200 (backoff -> +200ms = t=400),
+    // Poll 3 fails at t=400 (backoff -> +400ms = t=800).
+    await vi.advanceTimersByTimeAsync(750);
+    expect(delivered).toEqual([]);
+    // At t=800, call 4 drains 'b1' (resetting failures to 0) and call 5 fails mid-batch
+    // (setting failures=1 -> next retry in +100ms at t=900, NOT +800ms at t=1600!).
+    await vi.advanceTimersByTimeAsync(50);
+    expect(delivered).toEqual(['b1']);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(delivered).toEqual(['b1', 'b2']);
+    await queue.close();
+
+    // 2. Post-claim closed guard: if close() is called while claim is awaiting Redis,
+    //    the late-resolving claimed message must NOT be dispatched to handlers.
+    const client3 = createFakeRedisClient();
+    const origEval3 = client3.eval.bind(client3);
+    let releaseClaim!: () => void;
+    const claimBlocked = new Promise<void>((resolve) => {
+      releaseClaim = resolve;
+    });
+    let claimEntered!: () => void;
+    const enteredClaim = new Promise<void>((resolve) => {
+      claimEntered = resolve;
+    });
+    let intercepted = false;
+    client3.eval = (async (script: string, options: { keys: string[]; arguments: string[] }) => {
+      if (!intercepted && script === RedisQueueScripts.claim) {
+        intercepted = true;
+        claimEntered();
+        await claimBlocked;
+      }
+      return origEval3(script, options);
+    }) as typeof client3.eval;
+
+    const queue3 = createRedisQueue(client3, {
+      prefix: 'post-claim-close',
+      pollIntervalMs: 50,
+      ownsClient: false,
+    });
+    const receivedAfterClose: string[] = [];
+    queue3.subscribe(async (env) => {
+      receivedAfterClose.push(env.id);
+    });
+    await queue3.publish(makeEnvelope({ id: 'late-claim-1' }));
+    await vi.advanceTimersByTimeAsync(50);
+    await enteredClaim;
+
+    const closing3 = queue3.close();
+    releaseClaim();
+    await closing3;
+    expect(receivedAfterClose).toEqual([]);
+  });
+});
+
+describe('RedisQueue ZSET+HASH processing scripts', () => {
+  const prefix = 'qtest';
+  const pendingKey = `${prefix}:pending`;
+  const dataKey = `${prefix}:processing:data`;
+  const expKey = `${prefix}:processing:exp`;
+  const legacyKey = `${prefix}:processing`;
+  const invalidKey = `${prefix}:invalid`;
+
+  it('executes full claim -> renew -> ack, transfer, and reclaim lifecycle on ZSET+HASH with zero LRANGE calls', async () => {
+    const client = createSimulatedRedisClient();
+    const raw1 = JSON.stringify(makeEnvelope({ id: 'e-1' }));
+    const raw2 = JSON.stringify(makeEnvelope({ id: 'e-2' }));
+    const raw3 = JSON.stringify(makeEnvelope({ id: 'e-3' }));
+    await client.lpush(pendingKey, raw1);
+    await client.lpush(pendingKey, raw2);
+    await client.lpush(pendingKey, raw3);
+
+    // Claim all 3 (FIFO: raw1, raw2, raw3)
+    const c1 = await client.eval(RedisQueueScripts.claim, {
+      keys: [pendingKey, dataKey, expKey],
+      arguments: [String(Date.now()), 'del-1'],
+    });
+    const c2 = await client.eval(RedisQueueScripts.claim, {
+      keys: [pendingKey, dataKey, expKey],
+      arguments: [String(Date.now()), 'del-2'],
+    });
+    const c3 = await client.eval(RedisQueueScripts.claim, {
+      keys: [pendingKey, dataKey, expKey],
+      arguments: [String(Date.now()), 'del-3'],
+    });
+    expect([c1, c2, c3]).toEqual([raw1, raw2, raw3]);
+    expect(client.hlen(dataKey)).toBe(3);
+    expect(client.zsetSize(expKey)).toBe(3);
+    expect(await client.lrange(pendingKey, 0, -1)).toEqual([]);
+
+    // Renew del-1
+    const oldScore = client.zscoreSync(expKey, 'del-1') ?? 0;
+    const renewed = await client.eval(RedisQueueScripts.renew, {
+      keys: [dataKey, expKey],
+      arguments: ['del-1'],
+    });
+    expect(typeof renewed).toBe('string');
+    expect(client.zscoreSync(expKey, 'del-1') ?? 0).toBeGreaterThanOrEqual(oldScore);
+
+    // Ack del-1
+    expect(
+      await client.eval(RedisQueueScripts.ack, {
+        keys: [dataKey, expKey],
+        arguments: ['del-1'],
+      }),
+    ).toBe(1);
+    expect(client.hget(dataKey, 'del-1')).toBeUndefined();
+    expect(client.zscoreSync(expKey, 'del-1')).toBeUndefined();
+
+    // Transfer del-2 moves payload to invalid destination
+    expect(
+      await client.eval(RedisQueueScripts.transfer, {
+        keys: [dataKey, expKey, invalidKey],
+        arguments: ['del-2', raw2],
+      }),
+    ).toBe(1);
+    expect(await client.lrange(invalidKey, 0, -1)).toEqual([raw2]);
+    expect(client.hget(dataKey, 'del-2')).toBeUndefined();
+
+    // Expire del-3 and reclaim
+    client.zaddSync(expKey, Date.now() - 60_000, 'del-3');
+    const reclaimed = await client.eval(RedisQueueScripts.reclaim, {
+      keys: [dataKey, expKey, pendingKey, legacyKey],
+      arguments: ['30000'],
+    });
+    expect(reclaimed).toBe(1);
+    expect(client.hlen(dataKey)).toBe(0);
+    expect(client.zsetSize(expKey)).toBe(0);
+    expect(await client.lrange(pendingKey, 0, -1)).toEqual([raw3]);
+
+    // Zero LRANGE calls in steady state (legacy list empty)
+    expect(client.stats.lrangeCalls).toBe(0);
+  });
+
+  it('drains expired legacy :processing LIST entries via reclaim during forward rolling upgrade, then never calls LRANGE again', async () => {
+    const client = createSimulatedRedisClient();
+    const now = Date.now();
+    const envExpired = JSON.stringify(makeEnvelope({ id: 'legacy-expired' }));
+    const envUnwrapped = JSON.stringify(makeEnvelope({ id: 'legacy-unwrapped' }));
+    const envFresh = JSON.stringify(makeEnvelope({ id: 'legacy-fresh' }));
+
+    const itemExpired = JSON.stringify({
+      envelope: envExpired,
+      dequeuedAt: now - 60_000,
+      deliveryId: 'leg-exp',
+    });
+    const itemFresh = JSON.stringify({
+      envelope: envFresh,
+      dequeuedAt: now - 1000,
+      deliveryId: 'leg-fresh',
+    });
+
+    for (const item of [itemExpired, envUnwrapped, itemFresh]) {
+      await client.lpush(legacyKey, item);
+    }
+
+    // Stale ack/renew/transfer on ZSET+HASH never touch legacy entries (strict fencing)
+    expect(
+      await client.eval(RedisQueueScripts.ack, {
+        keys: [dataKey, expKey],
+        arguments: ['leg-fresh'],
+      }),
+    ).toBe(0);
+    expect(
+      await client.eval(RedisQueueScripts.renew, {
+        keys: [dataKey, expKey],
+        arguments: ['leg-fresh'],
+      }),
+    ).toBe(0);
+    expect(await client.lrange(legacyKey, 0, -1)).toHaveLength(3);
+
+    // Reclaim drains expired + unwrapped legacy entries while preserving fresh legacy entry
+    const reclaimed = await client.eval(RedisQueueScripts.reclaim, {
+      keys: [dataKey, expKey, pendingKey, legacyKey],
+      arguments: ['30000'],
+    });
+    expect(reclaimed).toBe(2);
+    expect(await client.lrange(legacyKey, 0, -1)).toEqual([itemFresh]);
+
+    // Drain remaining legacy entry once expired
+    const reclaimed2 = await client.eval(RedisQueueScripts.reclaim, {
+      keys: [dataKey, expKey, pendingKey, legacyKey],
+      arguments: ['0'],
+    });
+    expect(reclaimed2).toBe(1);
+    expect(await client.lrange(legacyKey, 0, -1)).toEqual([]);
+
+    // Now legacy list is empty (LLEN == 0): reset stats and verify ZERO LRANGE calls forever!
+    client.resetStats();
+    await client.lpush(pendingKey, JSON.stringify(makeEnvelope({ id: 'post-upgrade' })));
+    await client.eval(RedisQueueScripts.claim, {
+      keys: [pendingKey, dataKey, expKey],
+      arguments: [String(Date.now()), 'new-1'],
+    });
+    await client.eval(RedisQueueScripts.renew, {
+      keys: [dataKey, expKey],
+      arguments: ['new-1'],
+    });
+    await client.eval(RedisQueueScripts.reclaim, {
+      keys: [dataKey, expKey, pendingKey, legacyKey],
+      arguments: ['30000'],
+    });
+    await client.eval(RedisQueueScripts.ack, {
+      keys: [dataKey, expKey],
+      arguments: ['new-1'],
+    });
+    expect(client.stats.lrangeCalls).toBe(0);
+    expect(client.stats.listItemsScanned).toBe(0);
+  });
+
+  it('parses raw claims directly without unwrapping payload envelope fields and blocks dispatch on wrong-type legacy key', async () => {
+    vi.useFakeTimers();
+    try {
+      // 1. Direct JSON parsing: a valid envelope containing an `envelope` string property
+      //    must be delivered as-is (not unwrapped), and an invalid wrapper `{ envelope: "..." }`
+      //    must be quarantined rather than unwrapped and delivered.
+      const client = createSimulatedRedisClient();
+      const logger = { warn: vi.fn(), error: vi.fn() };
+      const queue = createRedisQueue(client, {
+        prefix: 'no-unwrap',
+        ownsClient: false,
+        pollIntervalMs: 50,
+        logger,
+      });
+      const received: string[] = [];
+      queue.subscribe(async (env) => {
+        received.push(env.id);
+      });
+      const inner = makeEnvelope({ id: 'inner' });
+      const outer = { ...makeEnvelope({ id: 'outer' }), envelope: JSON.stringify(inner) };
+      const invalidWrapper = JSON.stringify({ envelope: JSON.stringify(inner) });
+      await client.lpush('no-unwrap:pending', JSON.stringify(outer), invalidWrapper);
+
+      await vi.advanceTimersByTimeAsync(50);
+      expect(received).toEqual(['outer']);
+      expect(await client.lrange('no-unwrap:invalid', 0, -1)).toEqual([invalidWrapper]);
+      await queue.close();
+
+      // 2. Wrong-type legacy :processing key fails recoverStaleProcessing without advancing
+      //    nextReclaim or claiming/dispatching messages.
+      const badClient = createSimulatedRedisClient();
+      badClient.setString('bad-legacy:processing', 'not-a-list');
+      const badLogger = { warn: vi.fn(), error: vi.fn() };
+      const badQueue = createRedisQueue(badClient, {
+        prefix: 'bad-legacy',
+        ownsClient: false,
+        pollIntervalMs: 50,
+        reclaimIntervalMs: 10_000,
+        logger: badLogger,
+      });
+      const delivered: string[] = [];
+      badQueue.subscribe(async (env) => {
+        delivered.push(env.id);
+      });
+      await badQueue.publish(makeEnvelope({ id: 'blocked-1' }));
+
+      await vi.advanceTimersByTimeAsync(500);
+      expect(delivered).toEqual([]);
+      expect(badClient.hlen('bad-legacy:processing:data')).toBe(0);
+      expect(badLogger.error).toHaveBeenCalled();
+      await badQueue.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('tracks 5,000 in-flight items without list scans and reclaims only expired entries', async () => {
+    const client = createSimulatedRedisClient();
+    const now = Date.now();
+    const total = 5000;
+    const expired = 5;
+
+    for (let i = 0; i < total; i++) {
+      const id = `del-${i}`;
+      client.hsetSync(dataKey, id, JSON.stringify(makeEnvelope({ id: `evt-${i}` })));
+      client.zaddSync(expKey, i < expired ? now - 60_000 : now - 5_000, id);
+    }
+    client.resetStats();
+
+    expect(
+      typeof (await client.eval(RedisQueueScripts.renew, {
+        keys: [dataKey, expKey],
+        arguments: ['del-2500'],
+      })),
+    ).toBe('string');
+
+    expect(
+      await client.eval(RedisQueueScripts.ack, {
+        keys: [dataKey, expKey],
+        arguments: ['del-4999'],
+      }),
+    ).toBe(1);
+
+    const moved = await client.eval(RedisQueueScripts.reclaim, {
+      keys: [dataKey, expKey, pendingKey, legacyKey],
+      arguments: ['30000', '500'],
+    });
+    expect(moved).toBe(5);
+    expect(client.hlen(dataKey)).toBe(total - 1 - expired);
+    expect(client.zsetSize(expKey)).toBe(total - 1 - expired);
+    expect(client.stats.lrangeCalls).toBe(0);
+    expect(client.stats.listItemsScanned).toBe(0);
+    expect(client.stats.zsetItemsReturned).toBe(5);
+  });
+
+  it('respects reclaim batchLimit for large expiry spikes', async () => {
+    const client = createSimulatedRedisClient();
+    const expiredAt = Date.now() - 60_000;
+    for (let i = 0; i < 350; i++) {
+      client.hsetSync(dataKey, `exp-${i}`, JSON.stringify(makeEnvelope({ id: `evt-${i}` })));
+      client.zaddSync(expKey, expiredAt + i, `exp-${i}`);
+    }
+
+    const batch1 = await client.eval(RedisQueueScripts.reclaim, {
+      keys: [dataKey, expKey, pendingKey, legacyKey],
+      arguments: ['30000', '150'],
+    });
+    const batch2 = await client.eval(RedisQueueScripts.reclaim, {
+      keys: [dataKey, expKey, pendingKey, legacyKey],
+      arguments: ['30000', '150'],
+    });
+    const batch3 = await client.eval(RedisQueueScripts.reclaim, {
+      keys: [dataKey, expKey, pendingKey, legacyKey],
+      arguments: ['30000', '150'],
+    });
+    expect([batch1, batch2, batch3]).toEqual([150, 150, 50]);
+    expect(client.hlen(dataKey)).toBe(0);
+    expect(client.zsetSize(expKey)).toBe(0);
+    expect(await client.lrange(pendingKey, 0, -1)).toHaveLength(350);
+  });
+
+  it('fences stale deliveryIds so double-ack, renew-after-reclaim, and nack-after-reclaim cannot touch another worker lease', async () => {
+    const client = createSimulatedRedisClient();
+    const raw = JSON.stringify(makeEnvelope({ id: 'fenced-evt' }));
+    await client.lpush(pendingKey, raw);
+
+    // Worker 1 claims with del-1
+    await client.eval(RedisQueueScripts.claim, {
+      keys: [pendingKey, dataKey, expKey],
+      arguments: [String(Date.now()), 'del-1'],
+    });
+
+    // Lease expires -> reclaim returns to pending -> Worker 2 claims with del-2
+    client.zaddSync(expKey, Date.now() - 60_000, 'del-1');
+    expect(
+      await client.eval(RedisQueueScripts.reclaim, {
+        keys: [dataKey, expKey, pendingKey, legacyKey],
+        arguments: ['30000'],
+      }),
+    ).toBe(1);
+    await client.eval(RedisQueueScripts.claim, {
+      keys: [pendingKey, dataKey, expKey],
+      arguments: [String(Date.now()), 'del-2'],
+    });
+
+    // Stale Worker 1 attempts renew, ack, transfer with del-1 -> ALL fenced (return 0)
+    expect(
+      await client.eval(RedisQueueScripts.renew, {
+        keys: [dataKey, expKey],
+        arguments: ['del-1'],
+      }),
+    ).toBe(0);
+    expect(
+      await client.eval(RedisQueueScripts.ack, {
+        keys: [dataKey, expKey],
+        arguments: ['del-1'],
+      }),
+    ).toBe(0);
+    expect(
+      await client.eval(RedisQueueScripts.transfer, {
+        keys: [dataKey, expKey, invalidKey],
+        arguments: ['del-1', raw],
+      }),
+    ).toBe(0);
+
+    // Worker 2's lease is completely intact
+    expect(client.hget(dataKey, 'del-2')).toBe(raw);
+    expect(client.zscoreSync(expKey, 'del-2')).toBeDefined();
+
+    // Worker 2 acks once (1), second ack is a no-op (0)
+    expect(
+      await client.eval(RedisQueueScripts.ack, {
+        keys: [dataKey, expKey],
+        arguments: ['del-2'],
+      }),
+    ).toBe(1);
+    expect(
+      await client.eval(RedisQueueScripts.ack, {
+        keys: [dataKey, expKey],
+        arguments: ['del-2'],
+      }),
+    ).toBe(0);
+  });
+
+  it('skips ack in createRedisQueue when lease renewal signals the lease was lost', async () => {
+    vi.useFakeTimers();
+    try {
+      const client = createSimulatedRedisClient();
+      const logger = { warn: vi.fn(), error: vi.fn() };
+      const queue = createRedisQueue(client, {
+        prefix: 'fence-e2e',
+        ownsClient: false,
+        pollIntervalMs: 100,
+        visibilityTimeoutSec: 0.3,
+        reclaimIntervalMs: 10_000,
+        logger,
+      });
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      queue.subscribe(() => gate);
+      await queue.publish(makeEnvelope({ id: 'evt-fenced' }));
+
+      // Poll claims the message
+      await vi.advanceTimersByTimeAsync(100);
+      expect(client.hlen('fence-e2e:processing:data')).toBe(1);
+
+      // Simulate another worker reclaiming & taking over the message before our renewal ticks
+      const [origId] = Object.keys(client.hgetAll('fence-e2e:processing:data'));
+      expect(origId).toBeDefined();
+      await client.eval(RedisQueueScripts.ack, {
+        keys: ['fence-e2e:processing:data', 'fence-e2e:processing:exp'],
+        arguments: [origId ?? ''],
+      });
+      client.hsetSync('fence-e2e:processing:data', 'worker-2-lease', '{"takeover":true}');
+      client.zaddSync('fence-e2e:processing:exp', Date.now(), 'worker-2-lease');
+      client.resetStats();
+
+      // Renewal ticks (300ms / 3 = 100ms): returns 0 -> lost = true
+      await vi.advanceTimersByTimeAsync(100);
+      expect(client.stats.ackCount).toBe(0);
+
+      // Handler finishes -> must NOT ack or touch worker-2-lease
+      release();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(client.stats.ackCount).toBe(0);
+      expect(client.hget('fence-e2e:processing:data', 'worker-2-lease')).toBe('{"takeover":true}');
+      await queue.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('handles malformed JSON in legacy :processing list, orphan ZSET members, and wrong key types safely', async () => {
+    const client = createSimulatedRedisClient();
+    // 1. Malformed JSON in legacy list must not crash reclaim
+    await client.lpush(legacyKey, '{not-valid-json');
+    expect(
+      await client.eval(RedisQueueScripts.renew, {
+        keys: [dataKey, expKey],
+        arguments: ['some-id'],
+      }),
+    ).toBe(0);
+    // Reclaim treats malformed/unwrapped legacy entry as expired and requeues it safely
+    expect(
+      await client.eval(RedisQueueScripts.reclaim, {
+        keys: [dataKey, expKey, pendingKey, legacyKey],
+        arguments: ['30000'],
+      }),
+    ).toBe(1);
+    expect(await client.lrange(pendingKey, 0, -1)).toEqual(['{not-valid-json']);
+    expect(await client.lrange(legacyKey, 0, -1)).toEqual([]);
+
+    // 2. Orphan ZSET member (missing hash entry) is cleaned up without pushing invalid data
+    client.zaddSync(expKey, Date.now() - 60_000, 'orphan-id');
+    expect(
+      await client.eval(RedisQueueScripts.reclaim, {
+        keys: [dataKey, expKey, pendingKey, legacyKey],
+        arguments: ['30000'],
+      }),
+    ).toBe(0);
+    expect(client.zsetSize(expKey)).toBe(0);
+    expect(await client.lrange(pendingKey, 0, -1)).toEqual(['{not-valid-json']);
+
+    // 3. Wrong destination key type aborts BEFORE deleting from processing
+    client.hsetSync(dataKey, 'del-safe', '{"ok":true}');
+    client.zaddSync(expKey, Date.now(), 'del-safe');
+    client.setString(invalidKey, 'wrong-type');
+    await expect(
+      client.eval(RedisQueueScripts.transfer, {
+        keys: [dataKey, expKey, invalidKey],
+        arguments: ['del-safe', '{"ok":true}'],
+      }),
+    ).rejects.toThrow('Queue key must be a list');
+    expect(client.hget(dataKey, 'del-safe')).toBe('{"ok":true}');
+    expect(client.zscoreSync(expKey, 'del-safe')).toBeDefined();
+  });
+
+  it('recovers cleanly from transient Redis errors during polling without losing messages', async () => {
+    vi.useFakeTimers();
+    try {
+      const client = createSimulatedRedisClient();
+      const logger = { warn: vi.fn(), error: vi.fn() };
+      const queue = createRedisQueue(client, {
+        prefix: 'err-recover',
+        ownsClient: false,
+        pollIntervalMs: 100,
+        visibilityTimeoutSec: 30,
+        logger,
+      });
+      const received: string[] = [];
+      queue.subscribe(async (env) => {
+        received.push(env.id);
+      });
+      await queue.publish(makeEnvelope({ id: 'evt-after-err' }));
+
+      // Inject a transient eval error on the first poll tick
+      client.setFailNextEval(new Error('ECONNRESET redis://secret@host'));
+      await vi.advanceTimersByTimeAsync(100);
+      expect(received).toEqual([]);
+      expect(logger.error).toHaveBeenCalledOnce();
+      // Logger must not leak raw Redis error strings / credentials
+      expect(JSON.stringify(logger.error.mock.calls)).not.toContain('secret');
+
+      // After backoff (100ms for failure #1), next poll succeeds and delivers the message
+      await vi.advanceTimersByTimeAsync(200);
+      expect(received).toEqual(['evt-after-err']);
+      expect(client.hlen('err-recover:processing:data')).toBe(0);
+      expect(client.zsetSize('err-recover:processing:exp')).toBe(0);
+      await queue.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('ships Redis 7 strict Lua 5.1 scripts with ZSET+HASH primitives, chunked unpack, and LLEN-gated legacy reclaim', () => {
+    const scriptNames = Object.keys(RedisQueueScripts) as Array<keyof typeof RedisQueueScripts>;
+    expect(scriptNames).toEqual(
+      expect.arrayContaining(['claim', 'claimBatch', 'ack', 'transfer', 'reclaim', 'renew']),
+    );
+    for (const name of scriptNames) {
+      const src = RedisQueueScripts[name];
+      expect(src).not.toContain('table.unpack'); // Lua 5.1 uses unpack()
+      expect(src).toContain('assertKeyType');
+    }
+    expect(RedisQueueScripts.claim).toContain('HSET');
+    expect(RedisQueueScripts.claim).toContain('ZADD');
+    expect(RedisQueueScripts.claimBatch).toContain('HSET');
+    expect(RedisQueueScripts.claimBatch).toContain('ZADD');
+    expect(RedisQueueScripts.ack).toContain('HDEL');
+    expect(RedisQueueScripts.ack).toContain('ZREM');
+    expect(RedisQueueScripts.ack).not.toContain('LRANGE');
+    expect(RedisQueueScripts.renew).toContain('HEXISTS');
+    expect(RedisQueueScripts.renew).toContain('ZSCORE');
+    expect(RedisQueueScripts.renew).not.toContain('LRANGE');
+    expect(RedisQueueScripts.transfer).not.toContain('LRANGE');
+    expect(RedisQueueScripts.reclaim).toContain('ZRANGEBYSCORE');
+    expect(RedisQueueScripts.reclaim).toContain('HMGET');
+    expect(RedisQueueScripts.reclaim).toContain('LLEN');
+    expect(RedisQueueScripts.reclaim).toContain('pcall(cjson.decode');
   });
 });

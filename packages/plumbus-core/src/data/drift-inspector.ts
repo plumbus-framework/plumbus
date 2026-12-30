@@ -82,33 +82,57 @@ async function getLiveTables(db: PostgresJsDatabase, schema = 'public'): Promise
 }
 
 /**
- * Get column metadata for a table from the live database.
+ * Get column metadata for multiple tables from the live database in a single query.
  * Uses pg_catalog with format_type() for accurate type strings.
  */
-async function getLiveColumns(
+async function getLiveColumnsForTables(
   db: PostgresJsDatabase,
-  tableName: string,
+  tableNames: readonly string[],
   schema = 'public',
-): Promise<ColumnMetadata[]> {
+): Promise<Map<string, ColumnMetadata[]>> {
+  const byTable = new Map<string, ColumnMetadata[]>();
+  if (tableNames.length === 0) return byTable;
+
+  const tableNameParams = sql.join(
+    tableNames.map((name) => sql`${name}`),
+    sql`, `,
+  );
+
   const rows = (await db.execute(
     sql`SELECT
+          c.relname AS table_name,
           a.attname AS column_name,
           format_type(a.atttypid, a.atttypmod) AS data_type,
           NOT a.attnotnull AS is_nullable
         FROM pg_attribute a
         JOIN pg_class c ON a.attrelid = c.oid
         JOIN pg_namespace n ON c.relnamespace = n.oid
-        WHERE c.relname = ${tableName}
+        WHERE c.relname IN (${tableNameParams})
           AND n.nspname = ${schema}
           AND a.attnum > 0
           AND NOT a.attisdropped
-        ORDER BY a.attnum`,
-  )) as unknown as Array<{ column_name: string; data_type: string; is_nullable: boolean }>;
-  return rows.map((r) => ({
-    name: r.column_name,
-    dataType: normalizeType(r.data_type),
-    isNullable: r.is_nullable,
-  }));
+        ORDER BY c.relname, a.attnum`,
+  )) as unknown as Array<{
+    table_name: string;
+    column_name: string;
+    data_type: string;
+    is_nullable: boolean;
+  }>;
+
+  for (const r of rows) {
+    let list = byTable.get(r.table_name);
+    if (!list) {
+      list = [];
+      byTable.set(r.table_name, list);
+    }
+    list.push({
+      name: r.column_name,
+      dataType: normalizeType(r.data_type),
+      isNullable: r.is_nullable,
+    });
+  }
+
+  return byTable;
 }
 
 // ── Expected Schema Extraction ──
@@ -186,7 +210,11 @@ export async function inspectFrameworkDrift(db: PostgresJsDatabase): Promise<Dri
 
   const existingFrameworkTables: string[] = [];
   const missingFrameworkTables: string[] = [];
-  const tables: TableDrift[] = [];
+  const activeEntries: Array<{
+    name: FrameworkTableName;
+    drizzleTable: PgTableWithColumns<any>;
+    exists: boolean;
+  }> = [];
 
   for (const name of FRAMEWORK_TABLE_NAMES) {
     const schemaKey = `__${name}`;
@@ -195,14 +223,23 @@ export async function inspectFrameworkDrift(db: PostgresJsDatabase): Promise<Dri
 
     if (liveTables.has(name)) {
       existingFrameworkTables.push(name);
-      const expected = getExpectedColumns(drizzleTable);
-      const live = await getLiveColumns(db, name);
-      tables.push(compareTable(name, expected, live));
+      activeEntries.push({ name, drizzleTable, exists: true });
     } else {
       missingFrameworkTables.push(name);
-      tables.push({ tableName: name, exists: false, columnDrifts: [] });
+      activeEntries.push({ name, drizzleTable, exists: false });
     }
   }
+
+  const liveColumnsByTable = await getLiveColumnsForTables(db, existingFrameworkTables);
+
+  const tables: TableDrift[] = activeEntries.map(({ name, drizzleTable, exists }) => {
+    if (!exists) {
+      return { tableName: name, exists: false, columnDrifts: [] };
+    }
+    const expected = getExpectedColumns(drizzleTable);
+    const live = liveColumnsByTable.get(name) ?? [];
+    return compareTable(name, expected, live);
+  });
 
   const hasDrift = tables.some((t) => t.exists && t.columnDrifts.length > 0);
 

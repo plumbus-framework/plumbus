@@ -1,7 +1,7 @@
 import { createConsoleLogger } from '../observability/console-logger.js';
-import { createJobDispatchService, publishPendingJobs } from '../jobs/index.js';
+import type { EventDeadLetterInfo, EventDeliveryOptions } from '../events/index.js';
 import { sweepFailedFlows } from '../flows/index.js';
-import type { EventDeliveryOptions, EventDeadLetterInfo } from '../events/index.js';
+import { createJobDispatchService, publishPendingJobs } from '../jobs/index.js';
 // ── Worker Process Bootstrap ──
 // Separate process that starts background workers:
 // outbox dispatcher, event delivery worker, flow step executor,
@@ -9,14 +9,15 @@ import type { EventDeliveryOptions, EventDeadLetterInfo } from '../events/index.
 
 import { sql } from 'drizzle-orm';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
-import { resolveEncryptionKey } from '../data/field-encryption.js';
 import { createAuditService } from '../audit/service.js';
+import { resolveEncryptionKey } from '../data/field-encryption.js';
+import type { EntityRegistry } from '../data/registry.js';
 import type { ConsumerRegistry } from '../events/consumer-registry.js';
 import type { DispatcherConfig } from '../events/dispatcher.js';
 import { createOutboxDispatcher } from '../events/dispatcher.js';
 import { createEventEmitter } from '../events/emitter.js';
 import { createIdempotencyService } from '../events/idempotency.js';
-import type { EventQueue } from '../events/queue.js';
+import type { EventQueue, RedisClient } from '../events/queue.js';
 import type { EventRegistry } from '../events/registry.js';
 import type { WorkerConfig } from '../events/worker.js';
 import { createEventWorker } from '../events/worker.js';
@@ -25,22 +26,21 @@ import {
   fireCapabilityErrorHook,
 } from '../execution/capability-error-hook.js';
 import { buildCapabilityRuntimeDeps } from '../execution/capability-invocation.js';
+import type { CapabilityRegistry } from '../execution/capability-registry.js';
 import { wireContextDependencies } from '../execution/context-deps.js';
 import { createExecutionContext } from '../execution/context-factory.js';
 import type { FlowEngineConfig } from '../flows/engine.js';
 import { createFlowEngine, generateWorkerId } from '../flows/engine.js';
+import { createFlowDelayedPromoter, scheduleDelayedFlowWake } from '../flows/flow-delayed.js';
 import { createFlowService } from '../flows/flow-service.js';
-import { FlowStatus } from '../flows/state-machine.js';
 import type { FlowRegistry } from '../flows/registry.js';
 import type { SchedulerConfig } from '../flows/scheduler.js';
 import { createFlowScheduler } from '../flows/scheduler.js';
-import type { StepExecutorDeps } from '../flows/step-executor.js';
-import { createFlowDelayedPromoter, scheduleDelayedFlowWake } from '../flows/flow-delayed.js';
+import { FlowStatus } from '../flows/state-machine.js';
 import { createFlowStepConsumer } from '../flows/step-consumer.js';
+import type { StepExecutorDeps } from '../flows/step-executor.js';
 import { createFlowTriggerHandler } from '../flows/triggers.js';
-import type { RedisClient } from '../events/queue.js';
-import type { CapabilityRegistry } from '../execution/capability-registry.js';
-import type { EntityRegistry } from '../data/registry.js';
+import type { PlumbusMetrics } from '../observability/metrics.js';
 import { registerCapabilityConsumers } from '../runtime/register-consumers.js';
 import type { IdempotencyStore } from '../idempotency/index.js';
 import { FlowStepType } from '../types/index.js';
@@ -48,7 +48,6 @@ import type { AuditService } from '../types/audit.js';
 import type { PlumbusConfig } from '../types/config.js';
 import type { AIService, DataService, LoggerService } from '../types/context.js';
 import type { PlumbusErrorLike } from '../types/errors.js';
-import type { PlumbusMetrics } from '../observability/metrics.js';
 import type { AuthContext } from '../types/security.js';
 
 // ── Error description helper ──
@@ -224,6 +223,14 @@ export interface WorkerPoolConfig {
   scheduleMaxCatchUp?: number;
   /** Flow execution poll interval ms (default: 1000) */
   flowPollIntervalMs?: number;
+  /**
+   * Minimum interval in milliseconds between crash-recovery dead-letter sweeps
+   * in the flow runner loop (`sweepFailedFlows`). `failFlow()` already writes
+   * dead-letter rows inline; sweeping is a periodic crash-recovery safety net.
+   * Runs on the first poll cycle and at most once per interval thereafter.
+   * Default: 60,000.
+   */
+  deadLetterSweepIntervalMs?: number;
   /** Whether to start the outbox dispatcher (default: true) */
   enableDispatcher?: boolean;
   /** Whether to start the event worker (default: true) */
@@ -254,6 +261,8 @@ export interface WorkerPoolConfig {
   flowHeartbeatIntervalMs?: number;
   /** Max executions to claim per poll cycle. Default: 50. */
   flowClaimBatchSize?: number;
+  /** Max claimed flow executions processed concurrently across poll cycles and queue wakes. Default: 16. */
+  flowConcurrency?: number;
   /** Max time in ms to wait for an in-flight flow poll cycle during `stop()`. Default: queue.shutdownTimeoutMs or 10_000. */
   flowStopTimeoutMs?: number;
 }
@@ -283,6 +292,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
     outboxPollIntervalMs = 1000,
     schedulerPollIntervalMs = 60_000,
     flowPollIntervalMs: flowPollIntervalMsConfig = 1000,
+    deadLetterSweepIntervalMs: deadLetterSweepIntervalMsConfig = 60_000,
     enableDispatcher = true,
     enableEventWorker = true,
     enableScheduler = poolConfig.config.workers?.enableScheduler ?? true,
@@ -295,6 +305,16 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
   const flowPollIntervalMs = poolConfig.queuesDurable
     ? Math.max(flowPollIntervalMsConfig, 30_000)
     : flowPollIntervalMsConfig;
+  const deadLetterSweepIntervalMs = Number.isFinite(deadLetterSweepIntervalMsConfig)
+    ? Math.max(0, deadLetterSweepIntervalMsConfig)
+    : 60_000;
+  const rawFlowConcurrency =
+    poolConfig.flowConcurrency ??
+    poolConfig.config.workers?.flowConcurrency ??
+    DEFAULT_FLOW_CONCURRENCY;
+  const flowConcurrency = Number.isFinite(rawFlowConcurrency)
+    ? Math.max(1, Math.floor(rawFlowConcurrency))
+    : DEFAULT_FLOW_CONCURRENCY;
 
   const logger = poolConfig.logger ?? createConsoleLogger('[plumbus:worker]');
   const metrics = poolConfig.metrics;
@@ -432,21 +452,97 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
     logger,
   };
   const scheduler = enableScheduler ? createFlowScheduler(schedulerConfig) : null;
+  const flowClaimBatchSize = poolConfig.flowClaimBatchSize ?? 50;
   let flowRunnerTimer: ReturnType<typeof setInterval> | null = null;
   let flowClaimInProgress = false;
+  let lastDeadLetterSweepAt = -Infinity;
+  let activeFlowExecutions = 0;
+  const flowSlotWaiters: Array<(granted: boolean) => void> = [];
   const inFlightFlowCycles = new Set<Promise<void>>();
   let stopping = false;
 
+  function releaseFlowSlot(): void {
+    activeFlowExecutions = Math.max(0, activeFlowExecutions - 1);
+    while (!stopping && activeFlowExecutions < flowConcurrency && flowSlotWaiters.length > 0) {
+      const wake = flowSlotWaiters.shift();
+      if (wake) {
+        activeFlowExecutions += 1;
+        wake(true);
+      }
+    }
+  }
+
+  function cancelFlowSlotWaiters(): void {
+    while (flowSlotWaiters.length > 0) {
+      const wake = flowSlotWaiters.shift();
+      wake?.(false);
+    }
+  }
+
+  function acquireFlowSlot(): Promise<(() => void) | null> {
+    if (stopping) return Promise.resolve(null);
+    if (activeFlowExecutions < flowConcurrency) {
+      activeFlowExecutions += 1;
+      let released = false;
+      return Promise.resolve(() => {
+        if (released) return;
+        released = true;
+        releaseFlowSlot();
+      });
+    }
+    return new Promise<(() => void) | null>((resolve) => {
+      flowSlotWaiters.push((granted) => {
+        if (!granted) {
+          resolve(null);
+          return;
+        }
+        let released = false;
+        resolve(() => {
+          if (released) return;
+          released = true;
+          releaseFlowSlot();
+        });
+      });
+    });
+  }
+
   async function runFlowCycle(): Promise<void> {
     if (!enableFlowRunner || stopping || flowClaimInProgress) return;
+    if (flowConcurrency - activeFlowExecutions <= 0) return;
     flowClaimInProgress = true;
     const cycle = (async () => {
+      let pendingInCycle = 0;
       try {
         let claimed: Awaited<ReturnType<typeof flowEngine.claimNext>>;
+        let slotsAfterSweep = 0;
         try {
-          await sweepFailedFlows(db);
+          if (Date.now() - lastDeadLetterSweepAt >= deadLetterSweepIntervalMs) {
+            const swept = await sweepFailedFlows(db);
+            // Only throttle once a sweep returns fewer than a full batch (100 rows),
+            // so existing failed-flow backlogs drain at full poll speed instead of
+            // 100 rows per deadLetterSweepIntervalMs.
+            if (swept < 100) {
+              lastDeadLetterSweepAt = Date.now();
+            }
+          }
           if (stopping) return;
-          claimed = await flowEngine.claimNext();
+          slotsAfterSweep = Math.max(0, flowConcurrency - activeFlowExecutions);
+          const claimLimit = Math.min(flowClaimBatchSize, slotsAfterSweep);
+          if (claimLimit <= 0) return;
+          // Reserve slots before awaiting claimNext so queue wakes arriving
+          // while the claim query is in flight cannot oversubscribe flowConcurrency.
+          activeFlowExecutions += claimLimit;
+          pendingInCycle = claimLimit;
+          claimed = await flowEngine.claimNext(claimLimit);
+          while (pendingInCycle > claimed.length) {
+            pendingInCycle -= 1;
+            releaseFlowSlot();
+          }
+          if (claimed.length > pendingInCycle) {
+            const extra = claimed.length - pendingInCycle;
+            activeFlowExecutions += extra;
+            pendingInCycle = claimed.length;
+          }
         } finally {
           flowClaimInProgress = false;
         }
@@ -454,12 +550,13 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
 
         const baseCtx = buildFlowRunnerContext();
 
-        for (const row of claimed) {
+        async function drainClaimedRow(row: (typeof claimed)[number]): Promise<void> {
           if (stopping) {
             // Claimed in this batch but never started: hand it back for another worker.
             await flowEngine.releaseUnstartedClaim(row.id, row.leaseToken ?? undefined);
-            continue;
+            return;
           }
+          let lastStatus: string = FlowStatus.Running;
           try {
             // runNext advances one step and heartbeats while it runs. It retains
             // the lease between steps, so stopping early can stall work until expiry.
@@ -469,6 +566,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
             while (stepsRun < maxStepsPerCycle && !stopping) {
               const result = await flowEngine.runNext(row.id, baseCtx, row.leaseToken ?? undefined);
               stepsRun += 1;
+              lastStatus = result.status;
               if (result.status !== FlowStatus.Running) {
                 break;
               }
@@ -480,6 +578,10 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
                 stepsRun,
                 maxStepsPerCycle,
               });
+            } else if (stopping && lastStatus === FlowStatus.Running) {
+              // Graceful shutdown interrupted the drain between steps: hand back the
+              // unstarted next step's lease so another worker can resume immediately.
+              await flowEngine.releaseUnstartedClaim(row.id, row.leaseToken ?? undefined);
             }
           } catch (err) {
             logger.error('Flow execution run failed', {
@@ -505,8 +607,32 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
             flowEngine.releaseClaim(row.id, row.leaseToken ?? undefined);
           }
         }
+
+        // Execute claimed flows with bounded concurrency so DB/AI/HTTP I/O overlaps
+        // across independent executions while honoring the per-worker flowConcurrency cap
+        // across overlapping poll cycles and queue wakes.
+        const workerCount = Math.min(slotsAfterSweep, claimed.length);
+        let nextIndex = 0;
+        const workers = Array.from({ length: workerCount }, async () => {
+          while (nextIndex < claimed.length) {
+            const row = claimed[nextIndex++];
+            if (!row) break;
+            try {
+              await drainClaimedRow(row);
+            } finally {
+              pendingInCycle -= 1;
+              releaseFlowSlot();
+            }
+          }
+        });
+        await Promise.all(workers);
       } catch (err) {
         logger.error('Flow claim cycle failed', describeError(err));
+      } finally {
+        while (pendingInCycle > 0) {
+          pendingInCycle -= 1;
+          releaseFlowSlot();
+        }
       }
     })();
     inFlightFlowCycles.add(cycle);
@@ -600,6 +726,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
           buildContext: buildFlowRunnerContext,
           logger,
           metrics,
+          acquireSlot: acquireFlowSlot,
           onReenqueue: poolConfig.onFlowStepEnqueue?.bind(poolConfig),
         })
       : null;
@@ -716,6 +843,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
 
       running = true;
       stopping = false;
+      lastDeadLetterSweepAt = -Infinity;
       jobRecoveryAbort = new AbortController();
       flowEngine.resumeClaims();
       if (poolConfig.capabilities?.getAll().some((capability) => capability.kind === 'job')) {
@@ -810,6 +938,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
         flowRunnerTimer = null;
       }
       // Take no more queue wake messages before waiting, so no new step starts.
+      cancelFlowSlotWaiters();
       if (flowStepConsumer) {
         flowStepConsumer.stop();
         logger.info('Flow step queue consumer stopped');
@@ -956,6 +1085,9 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
     },
   };
 }
+
+/** Default concurrent flow executions per poll cycle. */
+const DEFAULT_FLOW_CONCURRENCY = 16;
 
 /** Longest wait, after abandoning flow steps at shutdown, for them to unwind. */
 const ABANDON_GRACE_MS = 1_000;

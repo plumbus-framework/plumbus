@@ -1,4 +1,4 @@
-import { isApiExposed, type CapabilityContract } from '@plumbus/core';
+import { type CapabilityContract, isApiExposed } from '@plumbus/core';
 import { apiVersionFromManifest, joinApiPath } from '../manifest/api-version.js';
 import { indexManifestEntries, resolveExposure, type ApiManifest } from '../manifest/index.js';
 import { requiredApiScopes } from '../manifest/scopes.js';

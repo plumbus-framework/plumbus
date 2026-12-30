@@ -1,5 +1,5 @@
 import { defineCapability } from '@plumbus/core';
-import { z } from 'zod';
+import { z } from '@plumbus/core/zod';
 import { describe, expect, it, vi } from 'vitest';
 import { type ApiManifest, buildDefaultManifest } from '../../manifest/index.js';
 import { generateOpenApi } from '../generate.js';
@@ -310,6 +310,82 @@ describe('generateOpenApi', () => {
     const props = postOp.requestBody?.content?.['application/json']?.schema?.properties ?? {};
     expect(props).toHaveProperty('note');
     expect(props).not.toHaveProperty('refundId');
+  });
+
+  it('mutating a generated OpenAPI document does not affect subsequent calls', () => {
+    const cap = defineCapability({
+      name: 'mutateCheck',
+      kind: 'action',
+      domain: 'billing',
+      input: z.object({
+        refundId: z.string().uuid(),
+        meta: z.object({ reason: z.string() }),
+      }),
+      output: z.object({ ok: z.boolean() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      exposeAs: ['api'],
+      api: {
+        operationId: 'mutateCheck',
+        method: 'POST',
+        path: '/refunds/{refundId}/check',
+      },
+      handler: async () => ({ ok: true }),
+    });
+    const m: ApiManifest = {
+      ...manifest,
+      expose: [
+        {
+          capability: 'billing.mutateCheck',
+          operationId: 'mutateCheck',
+          method: 'POST',
+          path: '/refunds/{refundId}/check',
+        },
+      ],
+    };
+
+    const doc1 = generateOpenApi([cap], m);
+    const op1 = doc1.paths['/refunds/{refundId}/check']?.post as {
+      parameters: Array<{ schema: Record<string, unknown> }>;
+      requestBody: {
+        content: {
+          'application/json': { schema: { properties: Record<string, Record<string, unknown>> } };
+        };
+      };
+      responses: {
+        '200': {
+          content: {
+            'application/json': {
+              schema: { allOf: Array<{ properties?: { data?: Record<string, unknown> } }> };
+            };
+          };
+        };
+      };
+    };
+    op1.parameters[0].schema.type = 'POISONED';
+    (
+      op1.requestBody.content['application/json'].schema.properties.meta.properties as Record<
+        string,
+        Record<string, unknown>
+      >
+    ).reason.type = 'POISONED';
+    const dataSchema1 = op1.responses['200'].content['application/json'].schema.allOf[1]?.properties
+      ?.data as Record<string, unknown>;
+    dataSchema1.type = 'POISONED';
+
+    const doc2 = generateOpenApi([cap], m);
+    const op2 = doc2.paths['/refunds/{refundId}/check']?.post as typeof op1;
+    expect(op2.parameters[0].schema.type).toBe('string');
+    expect(
+      (
+        op2.requestBody.content['application/json'].schema.properties.meta.properties as Record<
+          string,
+          Record<string, unknown>
+        >
+      ).reason.type,
+    ).toBe('string');
+    const dataSchema2 = op2.responses['200'].content['application/json'].schema.allOf[1]?.properties
+      ?.data as Record<string, unknown>;
+    expect(dataSchema2.type).toBe('object');
   });
 });
 

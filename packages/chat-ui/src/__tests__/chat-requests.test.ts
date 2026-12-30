@@ -145,6 +145,28 @@ it('leaves streaming when an SSE response ends before the terminal event', async
   expect(chat().messages.at(-1)?.content).toBe('partial');
 });
 
+it.each([
+  'send',
+  'confirm',
+  'decline',
+] as const)('commits partial text and recovers from incomplete JSON during %s', async (operation) => {
+  const fetchMock = vi.fn();
+  if (operation !== 'send') fetchMock.mockResolvedValueOnce(confirmation());
+  fetchMock
+    .mockResolvedValueOnce(Response.json({ events: [{ type: 'message.delta', text: 'partial' }] }))
+    .mockResolvedValueOnce(Response.json({ events: [completed] }));
+  vi.stubGlobal('fetch', fetchMock);
+  const { chat } = renderChat(options);
+  if (operation !== 'send') await act(async () => chat().send('start'));
+  await act(async () => chat()[operation]('a1'));
+  expect(chat().status).toBe('error');
+  expect(chat().committedMessages.at(-1)?.content).toBe('partial');
+  expect(chat().streamingMessage).toBeNull();
+  expect(chat().pendingConfirmation).toBeNull();
+  await act(async () => chat().send('next'));
+  expect(chat().status).toBe('idle');
+});
+
 it('ignores a cancelled confirmation failure without aborting its POST', async () => {
   const fetchMock = vi
     .fn()

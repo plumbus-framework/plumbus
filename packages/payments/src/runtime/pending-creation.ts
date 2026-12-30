@@ -59,6 +59,8 @@ export async function runPendingCreation<
     placeholder: string;
     setId: (value: string) => Partial<T>;
     input: unknown;
+    /** Renew only an expired, definitively rejected checkout, under the same claim. */
+    renewal?: { previousInput: unknown; updates: Partial<T> };
     send: () => Promise<Result>;
     complete: (result: Result, basis: Partial<T>) => Promise<Outcome>;
     kind: ChargeCollection | 'transfer';
@@ -99,7 +101,8 @@ export async function runPendingCreation<
       reason: 'payments_reconciliation_required',
     });
   }
-  if (priorHash && priorHash !== hash) {
+  const expectedHash = args.renewal ? fingerprint(args.renewal.previousInput) : hash;
+  if ((args.renewal && !rejectedBefore) || (priorHash && priorHash !== expectedHash)) {
     throw ctx.errors.conflict('Cannot retry a payment with different provider parameters', {
       reason: 'payments_request_id_reused',
     });
@@ -117,7 +120,8 @@ export async function runPendingCreation<
 
   const pending = `${unsent}:${started}`;
   const basis = args.setId(`${pending}:${now + LEASE_MS}`);
-  if (!(await repo.updateWhere(row.id, args.setId(placeholder), basis)).matched) {
+  const claim = args.renewal ? { ...args.renewal.updates, ...basis } : basis;
+  if (!(await repo.updateWhere(row.id, args.setId(placeholder), claim)).matched) {
     throw requestInProgress(ctx);
   }
   let accepted = false;
@@ -141,29 +145,29 @@ export async function runPendingCreation<
       throw err;
     }
 
-    // Keep the conditional claim and delete in one transaction when possible.
-    // Only the cleanup owner may remove a row, never a losing sender.
+    const rejectedId = `rejected:${row.id}:${hash}`;
+    const marker = args.setId(`${rejectedId}::${ctx.time.now().getTime() + LEASE_MS}`);
+    const transaction = ctx.__runtime?.withTransaction;
     const cleanup = async (target: TypedRepo<T>) => {
       if (!target.updateWhere)
         throw ctx.errors.internal('Payment cleanup requires conditional updates');
-      const marker = args.setId(
-        `rejected:${row.id}:${hash}::${ctx.time.now().getTime() + LEASE_MS}`,
-      );
-      if (!(await target.updateWhere(row.id, basis, marker)).matched) return;
-      try {
-        await target.delete(row.id);
-      } catch (deleteError) {
-        // A nontransactional store can fail after the claim. Release it for
-        // immediate same-request recovery. A crash leaves a bounded lease.
-        await target.updateWhere(row.id, marker, args.setId(unsent));
-        throw deleteError;
-      }
+      if ((await target.updateWhere(row.id, basis, marker)).matched) await target.delete(row.id);
     };
-    const transaction = ctx.__runtime?.withTransaction;
-    if (transaction) {
-      await transaction(({ data }) => cleanup(repository({ ...ctx, data })));
-    } else {
-      await cleanup(repo);
+    try {
+      if (transaction) {
+        await transaction(({ data }) => cleanup(repository({ ...ctx, data })));
+      } else {
+        await cleanup(repo);
+      }
+    } catch {
+      // PostgreSQL has rolled back to the sender's claim. A nontransactional
+      // delete leaves the cleanup marker instead. Never overwrite a winning webhook.
+      try {
+        await repo.updateWhere(row.id, transaction ? basis : marker, args.setId(rejectedId));
+      } catch {
+        // The original lease still bounds recovery if storage remains unavailable.
+        ctx.logger?.warn('Could not release rejected payment claim', { id: row.id });
+      }
     }
     throw err;
   }

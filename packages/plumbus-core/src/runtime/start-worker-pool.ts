@@ -104,6 +104,7 @@ export async function startWorkerPool(options: StartWorkerPoolOptions): Promise<
     onAICostRecorded: extensions?.onAICostRecorded,
     decisions: extensions?.decisions,
     resolveAiOverrides: extensions?.resolveAiOverrides,
+    aiOverridesCacheTtlMs: extensions?.aiOverridesCacheTtlMs,
     enableStrictStructuredOutputs: extensions?.enableStrictStructuredOutputs,
     spendLimiter: resolveAISpendLimiterExtension(extensions?.aiSpendLimiter, db),
   });

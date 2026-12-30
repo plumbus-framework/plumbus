@@ -1,6 +1,8 @@
 'use client';
 
+import { memo, useCallback } from 'react';
 import { useChat } from '../hooks/useChat.js';
+import type { ChatUiNotice } from '../hooks/useChat-helpers.js';
 import { ChatInput } from './ChatInput.js';
 import { ChatMessages } from './ChatMessages.js';
 import { ConfirmationDialog } from './ConfirmationDialog.js';
@@ -9,6 +11,19 @@ import { ConfirmationDialog } from './ConfirmationDialog.js';
 function handleRequest(request: Promise<void>) {
   void request.catch(() => {});
 }
+
+const ChatNotices = memo(function ChatNotices({ notices }: { notices: ChatUiNotice[] }) {
+  if (notices.length === 0) return null;
+  return (
+    <>
+      {notices.map((n) => (
+        <div key={n.code} role="status">
+          {n.message}
+        </div>
+      ))}
+    </>
+  );
+});
 
 export function ChatPanel({
   chatName,
@@ -31,22 +46,35 @@ export function ChatPanel({
 }) {
   const chat = useChat({ chatName, sessionId, audience, locale, persistence, turnUrl, confirmUrl });
 
+  const handleConfirm = useCallback(() => {
+    handleRequest(chat.confirm());
+  }, [chat.confirm]);
+
+  const handleReject = useCallback(() => {
+    handleRequest(chat.decline());
+  }, [chat.decline]);
+
+  const handleSend = useCallback(
+    (text: string) => {
+      handleRequest(chat.send(text));
+    },
+    [chat.send],
+  );
+
+  const isStreaming = chat.status === 'streaming';
+
   return (
     <div className={className}>
-      {chat.notices.map((n) => (
-        <div key={n.code} role="status">
-          {n.message}
-        </div>
-      ))}
+      <ChatNotices notices={chat.notices} />
       {chat.status === 'error' && <div role="alert">Chat request failed.</div>}
-      <ChatMessages messages={chat.messages} />
+      <ChatMessages messages={chat.committedMessages} streamingMessage={chat.streamingMessage} />
       <ConfirmationDialog
         pendingConfirmation={chat.pendingConfirmation}
-        onConfirm={() => handleRequest(chat.confirm())}
-        onReject={() => handleRequest(chat.decline())}
-        busy={chat.status === 'streaming'}
+        onConfirm={handleConfirm}
+        onReject={handleReject}
+        busy={isStreaming}
       />
-      <ChatInput pending={chat.status === 'streaming'} onSend={(t) => handleRequest(chat.send(t))} />
+      <ChatInput pending={isStreaming} onSend={handleSend} />
     </div>
   );
 }
