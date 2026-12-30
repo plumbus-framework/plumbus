@@ -681,5 +681,37 @@ describe('zodToOpenApiSchema', () => {
       (reOut3.properties as Record<string, { pattern?: string; description?: string }>).code
         ?.description,
     ).toBe('second');
+
+    // R30 #4 (Astra): RegExp with throwing own `global`/`ignoreCase` getter bypasses cache
+    // without invoking `.flags` during initial or subsequent conversions.
+    let flagGetterCalls = 0;
+    const trickyRe = /^ok$/;
+    Object.defineProperty(trickyRe, 'global', {
+      configurable: true,
+      get() {
+        flagGetterCalls += 1;
+        throw new Error('global getter must not run');
+      },
+    });
+    const trickyReSchema = z.object({ code: z.string().regex(trickyRe) });
+    const trickyOut1 = zodToOpenApiSchema(trickyReSchema);
+    const trickyOut2 = zodToOpenApiSchema(trickyReSchema);
+    expect(flagGetterCalls).toBe(0);
+    expect((trickyOut1.properties as Record<string, { pattern?: string }>).code?.pattern).toBe(
+      '^ok$',
+    );
+    expect((trickyOut2.properties as Record<string, { pattern?: string }>).code?.pattern).toBe(
+      '^ok$',
+    );
+
+    // R30 #5 (Astra): Leaf schema with dynamic own `isOptional()` override bypasses cache so
+    // `required` updates when `isOptional()` flips.
+    let optFlag = false;
+    const dynOptField = z.string();
+    (dynOptField as unknown as { isOptional: () => boolean }).isOptional = () => optFlag;
+    const dynOptSchema = z.object({ tag: dynOptField });
+    expect(zodToOpenApiSchema(dynOptSchema).required).toEqual(['tag']);
+    optFlag = true;
+    expect(zodToOpenApiSchema(dynOptSchema).required).toBeUndefined();
   });
 });

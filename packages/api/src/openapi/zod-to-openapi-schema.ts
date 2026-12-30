@@ -24,6 +24,9 @@ type CollectionGuard =
       kind: 'schemaDef';
       schema: object;
       def: Record<string, unknown>;
+      proto: object | null;
+      isOptionalFn: unknown;
+      safeParseFn: unknown;
     }
   | {
       kind: 'regexp';
@@ -39,6 +42,26 @@ function hasProxyInProtoChain(value: object): boolean {
     cur = Object.getPrototypeOf(cur);
   }
   return false;
+}
+
+function isNativeBoundMethod(fn: unknown, expectedName: string): boolean {
+  return (
+    typeof fn === 'function' &&
+    fn.name === expectedName &&
+    Function.prototype.toString.call(fn) === 'function () { [native code] }'
+  );
+}
+
+function getBoundSchemaMethod(
+  schema: object,
+  key: 'isOptional' | 'safeParse',
+  expectedBoundName: string,
+): { ok: true; fn: unknown } | { ok: false } {
+  const desc = Object.getOwnPropertyDescriptor(schema, key);
+  if (desc === undefined) return { ok: true, fn: undefined };
+  if (desc.get !== undefined || desc.set !== undefined) return { ok: false };
+  if (!isNativeBoundMethod(desc.value, expectedBoundName)) return { ok: false };
+  return { ok: true, fn: desc.value };
 }
 
 /** Per conversion, reuse every shape read by a live guard, including on invalidation. */
@@ -172,7 +195,30 @@ function areCollectionGuardsValid(guards: readonly CollectionGuard[] | undefined
         }
       }
     } else if (guard.kind === 'schemaDef') {
-      if (hasProxyInProtoChain(guard.schema)) return false;
+      if (
+        hasProxyInProtoChain(guard.schema) ||
+        Object.getPrototypeOf(guard.schema) !== guard.proto
+      ) {
+        return false;
+      }
+      const optDesc = Object.getOwnPropertyDescriptor(guard.schema, 'isOptional');
+      if (
+        optDesc !== undefined &&
+        (optDesc.get !== undefined ||
+          optDesc.set !== undefined ||
+          optDesc.value !== guard.isOptionalFn)
+      ) {
+        return false;
+      }
+      if (optDesc === undefined && guard.isOptionalFn !== undefined) return false;
+      const spDesc = Object.getOwnPropertyDescriptor(guard.schema, 'safeParse');
+      if (
+        spDesc !== undefined &&
+        (spDesc.get !== undefined || spDesc.set !== undefined || spDesc.value !== guard.safeParseFn)
+      ) {
+        return false;
+      }
+      if (spDesc === undefined && guard.safeParseFn !== undefined) return false;
       const defDesc = Object.getOwnPropertyDescriptor(guard.schema, '_def');
       if (
         !defDesc ||
@@ -184,12 +230,12 @@ function areCollectionGuardsValid(guards: readonly CollectionGuard[] | undefined
       }
     } else {
       const re = guard.ref;
-      if (hasProxyInProtoChain(re) || Object.getPrototypeOf(re) !== RegExp.prototype) {
-        return false;
-      }
       if (
-        Object.getOwnPropertyDescriptor(re, 'source') !== undefined ||
-        Object.getOwnPropertyDescriptor(re, 'flags') !== undefined
+        hasProxyInProtoChain(re) ||
+        Object.getPrototypeOf(re) !== RegExp.prototype ||
+        Object.getOwnPropertySymbols(re).length > 0 ||
+        Object.getOwnPropertyNames(re).length !== 1 ||
+        !Object.hasOwn(re, 'lastIndex')
       ) {
         return false;
       }
@@ -237,8 +283,9 @@ function snapshotDefConstraints(
             if (
               hasProxyInProtoChain(val) ||
               Object.getPrototypeOf(val) !== RegExp.prototype ||
-              Object.getOwnPropertyDescriptor(val, 'source') !== undefined ||
-              Object.getOwnPropertyDescriptor(val, 'flags') !== undefined
+              Object.getOwnPropertySymbols(val).length > 0 ||
+              Object.getOwnPropertyNames(val).length !== 1 ||
+              !Object.hasOwn(val, 'lastIndex')
             ) {
               return false;
             }
@@ -302,6 +349,11 @@ function isCacheableZodSchema(
     return true;
   }
 
+  const optMethod = getBoundSchemaMethod(schema, 'isOptional', 'bound isOptional');
+  if (!optMethod.ok) return false;
+  const spMethod = getBoundSchemaMethod(schema, 'safeParse', 'bound safeParse');
+  if (!spMethod.ok) return false;
+
   const defDesc = Object.getOwnPropertyDescriptor(schema, '_def');
   if (!defDesc || defDesc.get !== undefined || defDesc.set !== undefined) {
     return false;
@@ -314,7 +366,14 @@ function isCacheableZodSchema(
   if (defProps === null) {
     return false;
   }
-  collectionGuards.push({ kind: 'schemaDef', schema, def });
+  collectionGuards.push({
+    kind: 'schemaDef',
+    schema,
+    def,
+    proto: Object.getPrototypeOf(schema),
+    isOptionalFn: optMethod.fn,
+    safeParseFn: spMethod.fn,
+  });
   collectionGuards.push({ kind: 'record', ref: def, expected: defProps });
 
   const typeName = def.typeName;
@@ -934,10 +993,12 @@ function resolveOpenApiEntry(schema: z.ZodTypeAny): {
   const snapshots: ShapeSnapshots = new Map();
   const existing = openApiSchemaCache.get(schema);
   if (existing !== undefined) {
+    const hasShapeGuards = existing.shapeGuards !== undefined && existing.shapeGuards.length > 0;
     if (
       areCollectionGuardsValid(existing.collectionGuards) &&
-      areShapeGuardsValid(existing.shapeGuards, snapshots) &&
-      areCollectionGuardsValid(existing.collectionGuards)
+      (!hasShapeGuards ||
+        (areShapeGuardsValid(existing.shapeGuards, snapshots) &&
+          areCollectionGuardsValid(existing.collectionGuards)))
     ) {
       return { entry: existing, cached: true };
     }

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { inspect, types as nodeTypes } from 'node:util';
+import { types as nodeTypes } from 'node:util';
 import type { z } from 'zod';
 import {
   IdempotencyAbortedError,
@@ -211,16 +211,6 @@ if (typeof globalThis.Float16Array === 'function') {
   );
 }
 
-const INSPECT_NO_EXTRA_OPTS = {
-  maxArrayLength: 0,
-  depth: 0,
-  customInspect: false,
-  showHidden: true,
-  getters: false,
-  colors: false,
-  breakLength: Infinity,
-} as const;
-
 /**
  * Inspect `prop` along `obj`'s prototype chain up to `stopProto` without invoking
  * getters. Returns `{ ok: false }` if an accessor descriptor is encountered or the
@@ -260,7 +250,10 @@ const TYPED_ARRAY_BUILTIN_PROPS = [
   'buffer',
   'parent',
   'offset',
+  'constructor',
 ] as const;
+
+const MAX_TYPED_ARRAY_INSPECT_ELEMENTS = 65_536;
 
 function hasOwnTypedArrayBuiltinProp(obj: object): boolean {
   for (let i = 0; i < TYPED_ARRAY_BUILTIN_PROPS.length; i++) {
@@ -271,20 +264,16 @@ function hasOwnTypedArrayBuiltinProp(obj: object): boolean {
   return false;
 }
 
-function hasExtraOwnPropsOnTypedArray(
-  obj: ArrayBufferView,
-  makeCleanView: () => ArrayBufferView,
-): boolean {
+function hasExtraOwnPropsOnTypedArray(obj: ArrayBufferView): boolean {
   if (Object.getOwnPropertySymbols(obj).length > 0) return true;
-  // Check built-in TypedArray/Buffer property names BEFORE reading `.length` or calling
-  // `util.inspect(..., { showHidden: true })` so own getters (including throwing `length`
-  // or `BYTES_PER_ELEMENT` getters) are never invoked.
+  // Check built-in TypedArray/Buffer property names (including `constructor`) BEFORE reading
+  // `.length` or enumerating own property names. Avoids `util.inspect` entirely so proxy
+  // constructors (`Symbol.hasInstance`) or extra-property `Symbol.toStringTag` getters can
+  // never execute before primary hashing.
   if (hasOwnTypedArrayBuiltinProp(obj)) return true;
   const len = (obj as Uint8Array).length;
-  if (len <= 1024) {
-    return Object.getOwnPropertyNames(obj).length !== len;
-  }
-  return inspect(obj, INSPECT_NO_EXTRA_OPTS) !== inspect(makeCleanView(), INSPECT_NO_EXTRA_OPTS);
+  if (len > MAX_TYPED_ARRAY_INSPECT_ELEMENTS) return true;
+  return Object.getOwnPropertyNames(obj).length !== len;
 }
 
 function isArrayIndexKey(key: PropertyKey, len: number): boolean {
@@ -391,9 +380,7 @@ function isSafeForAlternateHash(root: unknown): boolean {
       if (!toJsonProp.ok || toJsonProp.fn !== Buffer.prototype.toJSON) return false;
       try {
         if (!isSafeBackingBuffer(obj.buffer)) return false;
-        return !hasExtraOwnPropsOnTypedArray(obj, () =>
-          Buffer.from(obj.buffer as ArrayBuffer, obj.byteOffset, obj.byteLength),
-        );
+        return !hasExtraOwnPropsOnTypedArray(obj);
       } catch {
         return false;
       }
@@ -414,10 +401,7 @@ function isSafeForAlternateHash(root: unknown): boolean {
       if (hasOwnTypedArrayBuiltinProp(typed)) return false;
       try {
         if (!isSafeBackingBuffer(typed.buffer)) return false;
-        return !hasExtraOwnPropsOnTypedArray(
-          typed,
-          () => new TypedCtor(typed.buffer, typed.byteOffset, typed.length),
-        );
+        return !hasExtraOwnPropsOnTypedArray(typed);
       } catch {
         return false;
       }
@@ -568,8 +552,9 @@ function isolateValidatedValue(
     if (existing !== undefined) return existing;
     const copy = new ArrayBuffer(buf.byteLength);
     new Uint8Array(copy).set(new Uint8Array(buf));
-    clonedBuffers.set(buf, copy);
-    return copy;
+    const result = Object.isFrozen(buf) ? Object.freeze(copy) : copy;
+    clonedBuffers.set(buf, result);
+    return result;
   };
   if (value === null) return { ok: true, value: null };
   const t = typeof value;
@@ -618,12 +603,13 @@ function isolateValidatedValue(
   }
   if (proto === RegExp.prototype && obj instanceof RegExp) {
     if (!hasOnlyStandardOwnProps(obj, ['lastIndex'])) return { ok: false };
-    if (!isFrozen) {
-      const lastIndexDesc = Object.getOwnPropertyDescriptor(obj, 'lastIndex');
-      if (!lastIndexDesc || !lastIndexDesc.writable) return { ok: false };
-    }
+    const lastIndexDesc = Object.getOwnPropertyDescriptor(obj, 'lastIndex');
+    if (!lastIndexDesc || (!isFrozen && !lastIndexDesc.writable)) return { ok: false };
+    // Decline isolation when `lastIndex` holds a non-number (e.g., a caller-owned object
+    // reference) so shared-reference identity is preserved without leaking aliases.
+    if (typeof lastIndexDesc.value !== 'number') return { ok: false };
     const copy = new RegExp(obj.source, obj.flags);
-    copy.lastIndex = obj.lastIndex;
+    copy.lastIndex = lastIndexDesc.value;
     const result = isFrozen ? Object.freeze(copy) : copy;
     seen.set(obj, result);
     return { ok: true, value: result };
@@ -642,11 +628,7 @@ function isolateValidatedValue(
     if (!isPlainFixedArrayBuffer(obj.buffer)) {
       return { ok: false };
     }
-    if (
-      hasExtraOwnPropsOnTypedArray(obj, () =>
-        Buffer.from(obj.buffer as ArrayBuffer, obj.byteOffset, obj.byteLength),
-      )
-    ) {
+    if (hasExtraOwnPropsOnTypedArray(obj)) {
       return { ok: false };
     }
     const clonedBuf = cloneArrayBuffer(obj.buffer);
@@ -676,12 +658,7 @@ function isolateValidatedValue(
     if (!isPlainFixedArrayBuffer(typed.buffer)) {
       return { ok: false };
     }
-    if (
-      hasExtraOwnPropsOnTypedArray(
-        typed,
-        () => new TypedCtor(typed.buffer as ArrayBuffer, typed.byteOffset, typed.length),
-      )
-    ) {
+    if (hasExtraOwnPropsOnTypedArray(typed)) {
       return { ok: false };
     }
     const clonedBuf = cloneArrayBuffer(typed.buffer as ArrayBuffer);
@@ -705,9 +682,13 @@ function isolateValidatedValue(
   try {
     if (Array.isArray(obj)) {
       if (proto !== Array.prototype) return { ok: false };
-      if (!isFrozen) {
-        const lenDesc = Object.getOwnPropertyDescriptor(obj, 'length');
-        if (!lenDesc || !lenDesc.writable) return { ok: false };
+      const lenDesc = Object.getOwnPropertyDescriptor(obj, 'length');
+      if (!lenDesc) return { ok: false };
+      // Decline isolation when a non-frozen array has a read-only `length`, OR when a
+      // non-extensible empty array (`Object.preventExtensions([])`, which V8 reports as
+      // frozen) still has a writable `length` that `Object.freeze(copy)` would lose.
+      if ((!isFrozen && !lenDesc.writable) || (isFrozen && lenDesc.writable)) {
+        return { ok: false };
       }
       if (Object.getOwnPropertySymbols(obj).length > 0) return { ok: false };
       const keys = Object.keys(obj);

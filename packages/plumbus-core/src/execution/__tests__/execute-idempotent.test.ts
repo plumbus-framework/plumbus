@@ -5116,6 +5116,110 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
             },
           });
         }
+
+        // R30 #1 (Astra): Large Uint8Array(1025) with own proxy `constructor` must not invoke
+        // `Symbol.hasInstance` (or any extra-property trap) before hashing or replay wrong record.
+        {
+          let hasInstanceCalls = 0;
+          const big = new Uint8Array(1025);
+          big[0] = 1;
+          const seedBig = new Uint8Array(1025);
+          seedBig[0] = 2;
+          Object.defineProperty(big, 'constructor', {
+            configurable: true,
+            enumerable: false,
+            writable: true,
+            value: new Proxy(Uint8Array, {
+              get(target, prop, receiver) {
+                if (prop === Symbol.hasInstance) {
+                  return () => {
+                    hasInstanceCalls += 1;
+                    big[0] = 2;
+                    return true;
+                  };
+                }
+                return Reflect.get(target, prop, receiver);
+              },
+            }),
+          });
+          await seed(`r30-big-ctor-${mode}`, hashForMode(seedBig), { tag: 'wrong-big-ctor' });
+          const bigRes = await executeIdempotent(cap, ctxFor(audit), big, {
+            key: `r30-big-ctor-${mode}`,
+            store,
+          });
+          expect(hasInstanceCalls).toBe(0);
+          expect(bigRes.success === false && bigRes.error.code).toBe('idempotency_conflict');
+        }
+
+        // R30 #2 & #3 (Astra & Opus): Frozen backing ArrayBuffer stays frozen on Uint8Array/Buffer/DataView,
+        // non-number RegExp.lastIndex preserves shared object identity, and Object.preventExtensions([])
+        // preserves writable `length`.
+        if (mode === 'v2') {
+          const r30IsoCap = defineCapability({
+            name: 'r30IsoCheckCap',
+            domain: 'billing',
+            kind: 'action',
+            access: { roles: ['admin'] },
+            idempotency: { mode: 'required', ttl: '1h' },
+            input: z.any(),
+            output: z.object({
+              u8BufFrozen: z.boolean(),
+              bufBufFrozen: z.boolean(),
+              dvBufFrozen: z.boolean(),
+              reLastIndexShared: z.boolean(),
+              emptyExtArrLenWritable: z.boolean(),
+            }),
+            effects,
+            handler: async (
+              _ctx,
+              input: {
+                u8: Uint8Array;
+                buf: Buffer;
+                dv: DataView;
+                re: RegExp;
+                refObj: { tag: string };
+                emptyExtArr: unknown[];
+              },
+            ) => ({
+              u8BufFrozen: Object.isFrozen(input.u8.buffer),
+              bufBufFrozen: Object.isFrozen(input.buf.buffer),
+              dvBufFrozen: Object.isFrozen(input.dv.buffer),
+              reLastIndexShared: (input.re.lastIndex as unknown) === input.refObj,
+              emptyExtArrLenWritable: Boolean(
+                Object.getOwnPropertyDescriptor(input.emptyExtArr, 'length')?.writable,
+              ),
+            }),
+          });
+          const frozenAb = Object.freeze(new ArrayBuffer(4));
+          const sharedRef = { tag: 'idx' };
+          const objRe = /x/g;
+          (objRe as unknown as { lastIndex: unknown }).lastIndex = sharedRef;
+          const emptyNonExt = Object.preventExtensions([] as unknown[]);
+          const r30IsoRes = await executeIdempotent(
+            r30IsoCap,
+            ctxFor(audit),
+            {
+              u8: new Uint8Array(frozenAb),
+              buf: Buffer.from(frozenAb),
+              dv: new DataView(frozenAb),
+              re: objRe,
+              refObj: sharedRef,
+              emptyExtArr: emptyNonExt,
+            },
+            { key: 'r30-iso-check', store },
+          );
+          expect(r30IsoRes).toMatchObject({
+            success: true,
+            replayed: false,
+            data: {
+              u8BufFrozen: true,
+              bufBufFrozen: true,
+              dvBufFrozen: true,
+              reLastIndexShared: true,
+              emptyExtArrLenWritable: true,
+            },
+          });
+        }
       } finally {
         if (saved === undefined) delete process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION;
         else process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION = saved;
