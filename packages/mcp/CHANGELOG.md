@@ -1,6 +1,6 @@
 # @plumbus/mcp changelog
 
-## Unreleased
+## 0.7.6 — 2026-12-30
 
 ### Performance & Reliability
 

@@ -1,10 +1,12 @@
 # @plumbus/core changelog
 
-## Unreleased
+## 0.8.13 — 2026-12-30
+
+Performance work across the runtime, CLI and workers, plus fixes. A patch release: new options are off by default, and no migration is required (the new indexes are optional).
 
 ### Added
 
-- **`plumbus ui generate --lazy-locales`.** Bundles only the default locale with the client and loads others when shown (needs the `@plumbus/ui` version that adds `lazyLocales`). `--split-locale-bundles` output is unchanged.
+- **`plumbus ui generate --lazy-locales`.** Bundles only the default locale with the client and loads others when shown (needs `@plumbus/ui` 0.9.3+). `--split-locale-bundles` output is unchanged.
 - **`plumbus ui generate --query-cache-ttl <ms>`.** Adds validated non-negative integer pass-through (`queryCacheTtlMs`) to `@plumbus/ui` client generation.
 - **Compiled server-side translation templates.** `TranslationRegistry` and `createTranslationService` lazily compile and cache ICU MessageFormat templates per locale and key, support exact `=N` plural selectors (`=0`, `=1`, `=-1`), invalidate caches automatically on `register()` / `registerAll()`, preserve `TranslationRegistry` subclass `t()` overrides and spies, and use own-property lookups (`Object.hasOwn`) so prototype placeholder names never leak `Object.prototype`.
 - **Lazy CLI command loading.** `createCli()` registers command metadata via `registerLazyCommands()` and dynamically imports heavy command modules only when invoked, preserving full Commander command-tree parity, `--` pass-through arguments, and `plumbus test --all` delegation.
