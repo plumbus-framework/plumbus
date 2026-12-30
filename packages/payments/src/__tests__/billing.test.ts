@@ -5020,6 +5020,206 @@ describe('usage and purchases', () => {
         expect(queries).toBe(30);
       }
 
+      // 18k. Newer hook lookup seeing webhook-rejected B synchronously records B and fences
+      //      an older paused resubmit reading A so A is never metered or cached (Astra R19 #1 & Opus R19).
+      {
+        const envHookRej = billingEnv();
+        envHookRej.fake.customers.set('cus_hr_A', {
+          id: 'cus_hr_A',
+          accountId: null,
+          email: null,
+          name: null,
+          metadata: {},
+        });
+        envHookRej.fake.customers.set('cus_hr_C', {
+          id: 'cus_hr_C',
+          accountId: null,
+          email: null,
+          name: null,
+          metadata: {},
+        });
+        const hookRej = envHookRej.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+        });
+        let releaseOldResub!: (rows: unknown[]) => void;
+        let oldResubStarted!: () => void;
+        let releaseHookB!: (rows: unknown[]) => void;
+        let hookBStarted!: () => void;
+        let releaseHookRetry!: (rows: unknown[]) => void;
+        let hookRetryStarted!: () => void;
+        let q = 0;
+        const dbHookRej = {
+          async execute(query: unknown) {
+            const rawSql = JSON.stringify(query);
+            if (rawSql.includes('updated_at')) return [];
+            q++;
+            if (q === 1) {
+              oldResubStarted();
+              return new Promise<unknown[]>((r) => {
+                releaseOldResub = r;
+              });
+            }
+            if (q === 2) {
+              hookBStarted();
+              return new Promise<unknown[]>((r) => {
+                releaseHookB = r;
+              });
+            }
+            if (q === 3) {
+              hookRetryStarted();
+              return new Promise<unknown[]>((r) => {
+                releaseHookRetry = r;
+              });
+            }
+            return [{ provider_customer_id: 'cus_hr_C' }];
+          },
+        };
+        const oldGate = new Promise<void>((r) => {
+          oldResubStarted = r;
+        });
+        const oldP = hookRej.resubmit(makeRecord('18k-old', 'tenant-hr'), dbHookRej);
+        await oldGate;
+        const hookBGate = new Promise<void>((r) => {
+          hookBStarted = r;
+        });
+        const hookRetryGate = new Promise<void>((r) => {
+          hookRetryStarted = r;
+        });
+        const hookP = hookRej(makeRecord('18k-hook', 'tenant-hr'), undefined, dbHookRej);
+        await hookBGate;
+        // Reject cus_hr_B via signed webhook before hookB finishes
+        await hookRej(makeRecord('18k-rej-trig', 'tenant-hr-other'), undefined, {
+          async execute() {
+            return [{ provider_customer_id: 'cus_hr_B' }];
+          },
+        }).catch(() => {});
+        const rejEv = envHookRej.fake.meterErrorReport();
+        if (rejEv) {
+          await deliverTestWebhook(envHookRej.payments, envHookRej.ctx, rejEv);
+        }
+        // Hook lookup returns rejected B and pauses on its retry
+        releaseHookB([{ provider_customer_id: 'cus_hr_B' }]);
+        await hookRetryGate;
+        // Release older resubmit returning obsolete A — must NOT meter or cache A!
+        releaseOldResub([{ provider_customer_id: 'cus_hr_A' }]);
+        await oldP;
+        releaseHookRetry([{ provider_customer_id: 'cus_hr_C' }]);
+        await hookP;
+        await hookRej(makeRecord('18k-third', 'tenant-hr'), undefined, dbHookRej);
+        expect(envHookRej.fake.usage.some((u) => u.customerId === 'cus_hr_A')).toBe(false);
+        expect(envHookRej.fake.usage.some((u) => u.customerId === 'cus_hr_C')).toBe(true);
+      }
+
+      // 18l. Newer hook lookup returning B after 4 unrelated overflows synchronously records
+      //      B in the `.then()` handler so releasing an older 4th resubmit lookup of A after
+      //      only two microtasks still refuses A (Astra R19 #2).
+      {
+        let now = 80_000;
+        const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+        try {
+          const envOvSync = billingEnv();
+          envOvSync.fake.customers.set('cus_ovs_A', {
+            id: 'cus_ovs_A',
+            accountId: null,
+            email: null,
+            name: null,
+            metadata: {},
+          });
+          envOvSync.fake.customers.set('cus_ovs_B', {
+            id: 'cus_ovs_B',
+            accountId: null,
+            email: null,
+            name: null,
+            metadata: {},
+          });
+          const hookOvSync = envOvSync.payments.billing.aiUsageBridge({
+            meter: 'aiTokens',
+            value: 'tokens',
+            customerRevalidateMs: 5,
+          });
+          const unrelatedOverflow = Array.from({ length: 501 }, (_, idx) => ({
+            tenant_id: `other-ovs-${idx}`,
+            owner_id: `other-ovs-${idx}`,
+            livemode: false,
+            provider_customer_id: `cus_other_ovs_${idx}`,
+          }));
+          let releaseResub!: (rows: unknown[]) => void;
+          let resubStarted!: () => void;
+          let releaseHookB!: (rows: unknown[]) => void;
+          let hookBStarted!: () => void;
+          let hookPhase = false;
+          let hookCalls = 0;
+          const dbOvSync = {
+            async execute(query: unknown) {
+              const rawSql = JSON.stringify(query);
+              if (rawSql.includes('updated_at')) return unrelatedOverflow;
+              if (rawSql.includes('tenant-ovs-trig')) return [];
+              if (rawSql.includes('tenant-ovs-target')) {
+                if (hookPhase) {
+                  hookCalls++;
+                  if (hookCalls === 1) {
+                    hookBStarted();
+                    return new Promise<unknown[]>((r) => {
+                      releaseHookB = r;
+                    });
+                  }
+                  return [{ provider_customer_id: 'cus_ovs_B' }];
+                }
+                resubStarted();
+                return new Promise<unknown[]>((r) => {
+                  releaseResub = r;
+                });
+              }
+              return [];
+            },
+          };
+          let gate = new Promise<void>((r) => {
+            resubStarted = r;
+          });
+          const resubP = hookOvSync.resubmit(
+            makeRecord('18l-resub', 'tenant-ovs-target'),
+            dbOvSync,
+          );
+          for (let a = 0; a < 3; a++) {
+            await gate;
+            now += 10;
+            await hookOvSync(makeRecord(`18l-trig-${a}`, 'tenant-ovs-trig'), undefined, dbOvSync);
+            gate = new Promise<void>((r) => {
+              resubStarted = r;
+            });
+            releaseResub([{ provider_customer_id: 'cus_ovs_A' }]);
+          }
+          // 4th attempt of resubmit starts against A
+          await gate;
+          // Newer hook lookup starts against B
+          hookPhase = true;
+          const hookBGate = new Promise<void>((r) => {
+            hookBStarted = r;
+          });
+          const hookP = hookOvSync(
+            makeRecord('18l-hook', 'tenant-ovs-target'),
+            undefined,
+            dbOvSync,
+          );
+          await hookBGate;
+          // 4th unrelated overflow completes
+          now += 10;
+          await hookOvSync(makeRecord('18l-trig-3', 'tenant-ovs-trig'), undefined, dbOvSync);
+          // Resolve hook lookup B, yield just two microtasks, then immediately release resubmit A
+          releaseHookB([{ provider_customer_id: 'cus_ovs_B' }]);
+          await Promise.resolve();
+          await Promise.resolve();
+          releaseResub([{ provider_customer_id: 'cus_ovs_A' }]);
+          await expect(resubP).rejects.toThrow(/changed repeatedly/);
+          await hookP;
+          expect(envOvSync.fake.usage.some((u) => u.customerId === 'cus_ovs_A')).toBe(false);
+          expect(envOvSync.fake.usage.some((u) => u.customerId === 'cus_ovs_B')).toBe(true);
+        } finally {
+          clock.mockRestore();
+        }
+      }
+
       // 16c. Webhook `onUsageRejected(cus_bad)` arriving while an outstanding lookup returning
       //      `cus_bad` is in flight invalidates `cus_bad` and re-resolves the replacement (Astra R12 #3).
       {

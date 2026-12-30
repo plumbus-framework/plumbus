@@ -1342,16 +1342,24 @@ function createAiUsageBridge(
         overflowInvalidated ||
         rejectedAfter ||
         staleAgainstConfirmed;
-      const changeInvalidated =
-        changeVersionOf(state, cacheKey) > retrySeq || rejectedAfter || staleAgainstConfirmed;
+      const superseded = changeVersionOf(state, cacheKey) > retrySeq || staleAgainstConfirmed;
+      const changeInvalidated = superseded || rejectedAfter;
       const canWritePositive =
         retry.status === 'found' &&
         !changeInvalidated &&
         !overflowInvalidated &&
         retrySeq >= (state.latestCacheWriteReadSeq.get(cacheKey) ?? 0) &&
         state.globalWriteEpoch <= retrySeq;
-      if (retry.status === 'found' && !changeInvalidated && !overflowInvalidated) {
+      // Record non-superseded customer evidence synchronously (even when webhook-rejected
+      // or overflow-invalidated) BEFORE returning so older delayed reads of obsolete A
+      // can never race ahead and meter/cache A while B's retry is pending.
+      if (retry.status === 'found' && !superseded) {
         recordConfirmedCustomer(state, cacheKey, retry.customerId, retrySeq);
+        if (rejectedAfter) {
+          bumpKey(state, cacheKey);
+          state.positiveCache.delete(cacheKey);
+          state.negativeCache.delete(cacheKey);
+        }
       }
       if (retry.status === 'found') {
         if (canWritePositive) {
@@ -1415,16 +1423,24 @@ function createAiUsageBridge(
           overflowInvalidated ||
           rejectedAfter ||
           staleAgainstConfirmed;
-        const changeInvalidated =
-          changeVersionOf(state, cacheKey) > lookupSeq || rejectedAfter || staleAgainstConfirmed;
+        const superseded = changeVersionOf(state, cacheKey) > lookupSeq || staleAgainstConfirmed;
+        const changeInvalidated = superseded || rejectedAfter;
         const canWritePositive =
           res.status === 'found' &&
           !changeInvalidated &&
           !overflowInvalidated &&
           lookupSeq >= (state.latestCacheWriteReadSeq.get(cacheKey) ?? 0) &&
           state.globalWriteEpoch <= lookupSeq;
-        if (res.status === 'found' && !changeInvalidated && !overflowInvalidated) {
+        // Record non-superseded customer evidence synchronously (even when webhook-rejected
+        // or overflow-invalidated) BEFORE resolving `promise` so older delayed reads of
+        // obsolete A cannot race through microtasks and meter/cache A.
+        if (res.status === 'found' && !superseded) {
           recordConfirmedCustomer(state, cacheKey, res.customerId, lookupSeq);
+          if (rejectedAfter) {
+            bumpKey(state, cacheKey);
+            state.positiveCache.delete(cacheKey);
+            state.negativeCache.delete(cacheKey);
+          }
         }
         if (res.status === 'found') {
           if (canWritePositive) {
@@ -1801,7 +1817,6 @@ function createAiUsageBridge(
       if (
         overflowOnly ||
         (rejectedAfterRead &&
-          !lookedUp.invalidated &&
           changeVersionOf(state, cacheKey) <= lookedUp.changeEpoch &&
           !hasNewerDifferentCustomer(state, cacheKey, lookedUp.customerId, lookedUp.readSeq))
       ) {
