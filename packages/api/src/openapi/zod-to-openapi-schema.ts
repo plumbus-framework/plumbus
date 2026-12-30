@@ -62,7 +62,8 @@ function getBoundSchemaMethod(
 type ShapeSnapshots = Map<z.ZodTypeDef, z.ZodRawShape>;
 
 /** Per conversion, reuse every `isOptional()` result read by a live guard, including on invalidation. */
-type OptionalSnapshots = Map<object, boolean>;
+type OptionalSnapshotResult = { ok: true; optional: boolean } | { ok: false; error: unknown };
+type OptionalSnapshots = Map<object, OptionalSnapshotResult>;
 
 function readShape(def: z.ZodObjectDef, snapshots: ShapeSnapshots): z.ZodRawShape {
   const previous = snapshots.get(def);
@@ -78,12 +79,13 @@ function readOptional(
 ): { ok: true; optional: boolean } | { ok: false } {
   if (field === null || typeof field !== 'object') return { ok: false };
   const existing = optionalSnapshots.get(field);
-  if (existing !== undefined) return { ok: true, optional: existing };
+  if (existing !== undefined) return existing.ok ? existing : { ok: false };
   try {
     const optional = Boolean((field as z.ZodTypeAny).isOptional());
-    optionalSnapshots.set(field, optional);
+    optionalSnapshots.set(field, { ok: true, optional });
     return { ok: true, optional };
-  } catch {
+  } catch (error) {
+    optionalSnapshots.set(field, { ok: false, error });
     return { ok: false };
   }
 }
@@ -868,61 +870,132 @@ function buildOpenApiEntry(
     'ZodTuple',
     'ZodSet',
     'ZodMap',
-    'ZodBranded',
     'ZodPromise',
   ]);
+  const DELEGATING_METHOD_KEYS = new Set(['isOptional', 'isNullable', 'safeParse', 'parse']);
+  const getProtoMethodSafe = (
+    proto: object | null,
+    key: string,
+  ): ((...args: unknown[]) => unknown) | undefined => {
+    let cur = proto;
+    while (cur !== null) {
+      if (nodeTypes.isProxy(cur)) return undefined;
+      const desc = Object.getOwnPropertyDescriptor(cur, key);
+      if (desc !== undefined) {
+        if (desc.get !== undefined || desc.set !== undefined) return undefined;
+        if (typeof desc.value === 'function' && !hasProxyInProtoChain(desc.value as object)) {
+          return desc.value as (...args: unknown[]) => unknown;
+        }
+        return undefined;
+      }
+      cur = Object.getPrototypeOf(cur);
+    }
+    return undefined;
+  };
+  const needsRebindMemo = new Map<unknown, boolean>();
+  const needsRebindVisiting = new Set<unknown>();
+  const subtreeNeedsRebind = (candidate: unknown): boolean => {
+    if (!candidate || typeof candidate !== 'object' || !('_def' in candidate)) return false;
+    const memo = needsRebindMemo.get(candidate);
+    if (memo !== undefined) return memo;
+    if (needsRebindVisiting.has(candidate)) return true;
+    const def = (candidate as { _def?: Record<string, unknown> })._def;
+    if (!def || typeof def !== 'object') {
+      needsRebindMemo.set(candidate, false);
+      return false;
+    }
+    const tn = def.typeName;
+    if (tn === 'ZodLazy') {
+      needsRebindMemo.set(candidate, true);
+      return true;
+    }
+    needsRebindVisiting.add(candidate);
+    let res = false;
+    try {
+      if (tn === 'ZodEffects') {
+        res = subtreeNeedsPin(def.schema);
+      } else if (tn === 'ZodPipeline') {
+        res = subtreeNeedsPin(def.in) || subtreeNeedsPin(def.out);
+      } else if (tn === 'ZodDefault' || tn === 'ZodCatch') {
+        res = subtreeNeedsPin(def.innerType);
+      } else if (tn === 'ZodOptional' || tn === 'ZodNullable' || tn === 'ZodReadonly') {
+        res = subtreeNeedsRebind(def.innerType);
+      } else if (tn === 'ZodBranded' || tn === 'ZodArray' || tn === 'ZodPromise') {
+        res = subtreeNeedsRebind(def.type);
+      } else if (tn === 'ZodSet') {
+        res = subtreeNeedsRebind(def.valueType);
+      } else if (tn === 'ZodRecord' || tn === 'ZodMap') {
+        res = subtreeNeedsRebind(def.keyType) || subtreeNeedsRebind(def.valueType);
+      } else if (tn === 'ZodTuple') {
+        res =
+          (Array.isArray(def.items) && def.items.some((it) => subtreeNeedsRebind(it))) ||
+          subtreeNeedsRebind(def.rest);
+      } else if (tn === 'ZodUnion' || tn === 'ZodDiscriminatedUnion') {
+        res = Array.isArray(def.options) && def.options.some((opt) => subtreeNeedsRebind(opt));
+      } else if (tn === 'ZodIntersection') {
+        res = subtreeNeedsRebind(def.left) || subtreeNeedsRebind(def.right);
+      }
+    } finally {
+      needsRebindVisiting.delete(candidate);
+    }
+    needsRebindMemo.set(candidate, res);
+    return res;
+  };
   const rebuildZod = (orig: z.ZodTypeAny, nextDef: z.ZodTypeDef): z.ZodTypeAny => {
     const origTypeName = (orig._def as { typeName?: unknown } | undefined)?.typeName;
-    if (typeof origTypeName === 'string' && NON_CHILD_INSPECTING_TYPES.has(origTypeName)) {
-      // Preserve exact prototype chain, subclass instance state, custom/bound/Proxy
-      // `isOptional`, and custom `safeParse` without invoking any getters or reading `.name`.
-      const cloned = Object.create(Object.getPrototypeOf(orig)) as Record<string, unknown>;
-      const ownKeys = Reflect.ownKeys(orig);
-      for (let i = 0; i < ownKeys.length; i++) {
-        const key = ownKeys[i];
-        if (key === undefined || key === '_def') continue;
-        const desc = Object.getOwnPropertyDescriptor(orig, key);
-        if (desc) {
-          Object.defineProperty(cloned, key, desc);
-        }
-      }
-      Object.defineProperty(cloned, '_def', {
-        configurable: true,
-        enumerable: true,
-        writable: true,
-        value: nextDef,
-      });
-      return cloned as unknown as z.ZodTypeAny;
-    }
-    const Ctor = orig.constructor as new (def: z.ZodTypeDef) => z.ZodTypeAny;
-    if (typeof Ctor !== 'function') return orig;
-    const rebuilt = new Ctor(nextDef);
-    // Copy extra subclass instance fields (excluding `_def`, `isOptional`, `safeParse`) and
-    // preserve own accessor/proxy overrides without reading `.name`.
+    const isDelegatingWrapper =
+      (typeof origTypeName !== 'string' || !NON_CHILD_INSPECTING_TYPES.has(origTypeName)) &&
+      subtreeNeedsRebind(orig);
+    const proto = Object.getPrototypeOf(orig) as object | null;
+    // Clone via prototype + own property descriptors for EVERY Zod schema type (including
+    // wrapper subclasses with custom constructors) so custom subclass state, plain/bound/Proxy
+    // `isOptional` and `safeParse` overrides, and frozen wrappers are always preserved without
+    // invoking getters or calling subclass constructors with incompatible arguments.
+    const cloned = Object.create(proto) as Record<string, unknown>;
     const ownKeys = Reflect.ownKeys(orig);
     for (let i = 0; i < ownKeys.length; i++) {
       const key = ownKeys[i];
-      if (key === undefined || key === '_def' || key === 'isOptional' || key === 'safeParse') {
-        continue;
-      }
-      if (Object.getOwnPropertyDescriptor(rebuilt, key) === undefined) {
-        const desc = Object.getOwnPropertyDescriptor(orig, key);
-        if (desc) Object.defineProperty(rebuilt, key, desc);
-      }
-    }
-    if (origTypeName !== 'ZodLazy') {
-      const origOptDesc = Object.getOwnPropertyDescriptor(orig, 'isOptional');
+      if (key === undefined || key === '_def') continue;
+      const desc = Object.getOwnPropertyDescriptor(orig, key);
+      if (!desc) continue;
       if (
-        origOptDesc &&
-        (origOptDesc.get !== undefined ||
-          origOptDesc.set !== undefined ||
-          (typeof origOptDesc.value === 'function' &&
-            hasProxyInProtoChain(origOptDesc.value as object)))
+        isDelegatingWrapper &&
+        typeof key === 'string' &&
+        DELEGATING_METHOD_KEYS.has(key) &&
+        desc.get === undefined &&
+        desc.set === undefined &&
+        typeof desc.value === 'function' &&
+        !hasProxyInProtoChain(desc.value as object)
       ) {
-        Object.defineProperty(rebuilt, 'isOptional', origOptDesc);
+        // Rebind ONLY Zod's own default bound prototype methods (`name === 'bound <key>'`)
+        // to `cloned` so child-inspecting wrappers (`ZodBranded`, `ZodNullable`, `ZodEffects`,
+        // `ZodUnion`, `ZodLazy`, etc.) inspect `nextDef` while preserving user overrides.
+        const nameDesc = Object.getOwnPropertyDescriptor(desc.value, 'name');
+        if (
+          nameDesc &&
+          nameDesc.get === undefined &&
+          nameDesc.set === undefined &&
+          nameDesc.value === `bound ${key}`
+        ) {
+          const protoFn = getProtoMethodSafe(proto, key);
+          if (protoFn) {
+            Object.defineProperty(cloned, key, {
+              ...desc,
+              value: protoFn.bind(cloned),
+            });
+            continue;
+          }
+        }
       }
+      Object.defineProperty(cloned, key, desc);
     }
-    return rebuilt;
+    Object.defineProperty(cloned, '_def', {
+      configurable: true,
+      enumerable: true,
+      writable: true,
+      value: nextDef,
+    });
+    return cloned as unknown as z.ZodTypeAny;
   };
   // Track whether a schema subtree contains any `ZodObject` or `ZodLazy` that actually
   // requires pinning so ordinary container fields (arrays, records, unions, tuples,
@@ -1136,12 +1209,16 @@ function buildOpenApiEntry(
         pinnedValue &&
         typeof pinnedValue === 'object'
       ) {
-        const pinnedOpt = optionalSnapshots.get(value) as boolean;
+        const pinnedOpt = optionalSnapshots.get(value) as OptionalSnapshotResult;
         pinnedValue = Object.create(pinnedValue as object, {
           isOptional: {
             configurable: true,
             writable: true,
-            value: () => pinnedOpt,
+            value: pinnedOpt.ok
+              ? () => pinnedOpt.optional
+              : () => {
+                  throw pinnedOpt.error;
+                },
           },
         });
       }

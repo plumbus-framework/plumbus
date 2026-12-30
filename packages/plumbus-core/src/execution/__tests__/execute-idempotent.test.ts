@@ -5309,6 +5309,64 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
             });
             expect(elapsedMs).toBeLessThan(1_000);
           }
+
+          // R33 #1 (Astra & Opus): Large binaries (>1,024 elements) with non-enumerable
+          // metadata (`filename`) or non-enumerable `toJSON` preserve handler-visible
+          // metadata in both modes and never replay mismatched v1 `toJSON` records.
+          {
+            const metaCap = defineCapability({
+              name: 'r33MetaCap',
+              domain: 'billing',
+              kind: 'action',
+              access: { roles: ['admin'] },
+              idempotency: { mode: 'required', ttl: '1h' },
+              input: z.any(),
+              output: z.object({ filename: z.string().optional() }),
+              effects,
+              handler: async (_ctx, input: Buffer & { filename?: string }) => ({
+                filename: input.filename,
+              }),
+            });
+            const taggedBuf1 = Buffer.alloc(1_025, 0x41);
+            Object.defineProperty(taggedBuf1, 'filename', {
+              value: 'a.pdf',
+              enumerable: false,
+            });
+            const metaOut = await executeIdempotent(metaCap, ctxFor(audit), taggedBuf1, {
+              key: `r33-hidden-meta-${mode}`,
+              store,
+            });
+            expect(metaOut).toMatchObject({
+              success: true,
+              replayed: false,
+              data: { filename: 'a.pdf' },
+            });
+
+            if (mode === 'v1') {
+              const tj1 = Buffer.alloc(1_025, 0x42);
+              Object.defineProperty(tj1, 'toJSON', {
+                value: () => ({ tag: 'one' }),
+                enumerable: false,
+              });
+              const tj2 = Buffer.alloc(1_025, 0x42);
+              Object.defineProperty(tj2, 'toJSON', {
+                value: () => ({ tag: 'two' }),
+                enumerable: false,
+              });
+              const firstTj = await executeIdempotent(cap, ctxFor(audit), tj1, {
+                key: 'r33-hidden-tojson-v1',
+                store,
+              });
+              expect(firstTj).toMatchObject({ success: true, replayed: false });
+              const secondTj = await executeIdempotent(cap, ctxFor(audit), tj2, {
+                key: 'r33-hidden-tojson-v1',
+                store,
+              });
+              expect(secondTj.success === false && secondTj.error.code).toBe(
+                'idempotency_conflict',
+              );
+            }
+          }
         }
       } finally {
         if (saved === undefined) delete process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION;

@@ -797,5 +797,79 @@ describe('zodToOpenApiSchema', () => {
     expect(statefulOptCalls).toBe(2);
     expect(zodToOpenApiSchema(statefulSchema).required).toEqual(['s']);
     expect(statefulOptCalls).toBe(3);
+
+    // R33 #2–#4 (Astra & Opus):
+    // (a) Branded `z.lazy()` resolves once per conversion (matching unbranded sibling)
+    // (b) Custom `isOptional` / `safeParse` overrides on wrappers (nullable/union/effects)
+    //     are preserved even when cache is bypassed by a defaulted sibling
+    // (c) Wrapper subclasses with custom constructor signatures do not crash
+    // (d) Throwing `isOptional()` runs once per conversion and treats field as optional
+    {
+      let lazyIdx = 0;
+      const altLazy = z.lazy(() => (lazyIdx++ % 2 === 0 ? z.string().optional() : z.number()));
+      const brandedLazySchema = z.object({ a: altLazy.brand<'B'>(), b: altLazy });
+      const brOut = zodToOpenApiSchema(brandedLazySchema);
+      expect(lazyIdx).toBe(1);
+      expect(brOut.required).toBeUndefined();
+      expect((brOut.properties as Record<string, { type?: string }>).a?.type).toBe('string');
+      expect((brOut.properties as Record<string, { type?: string }>).b?.type).toBe('string');
+    }
+
+    {
+      const nUnion = z.union([z.lazy(() => z.object({ k: z.string() })), z.string()]);
+      (nUnion as unknown as { isOptional: () => boolean }).isOptional = () => true;
+      expect(zodToOpenApiSchema(z.object({ x: nUnion, y: z.string() })).required).toEqual(['y']);
+
+      const nNull = z.object({ k: z.string() }).nullable();
+      function isOptional() {
+        return true;
+      }
+      (nNull as unknown as { isOptional: () => boolean }).isOptional = isOptional.bind(nNull);
+      const bypassParent = z.object({
+        d: z.string().default(() => 'v'),
+        x: nNull,
+        y: z.string(),
+      });
+      expect(zodToOpenApiSchema(bypassParent).required).toEqual(['y']);
+
+      const effObj = z.object({ k: z.string() }).refine(() => true);
+      (effObj as unknown as { safeParse: (v: unknown) => { success: boolean } }).safeParse =
+        () => ({
+          success: true,
+        });
+      const effParent = z.object({
+        d: z.string().default(() => 'v'),
+        e: effObj,
+        y: z.string(),
+      });
+      expect(zodToOpenApiSchema(effParent).required).toEqual(['y']);
+    }
+
+    {
+      class NullableWithMeta<T extends z.ZodTypeAny> extends z.ZodNullable<T> {
+        readonly meta: string;
+        constructor(inner: T, meta: string) {
+          super({ innerType: inner, typeName: z.ZodFirstPartyTypeKind.ZodNullable });
+          this.meta = meta;
+        }
+      }
+      const subNullable = new NullableWithMeta(z.object({ a: z.string() }), 'm');
+      const subOut = zodToOpenApiSchema(subNullable);
+      expect(subOut).toBeDefined();
+      expect(subNullable.meta).toBe('m');
+    }
+
+    {
+      let throwCalls = 0;
+      const throwField = z.string();
+      (throwField as unknown as { isOptional: () => boolean }).isOptional = () => {
+        throwCalls += 1;
+        if (throwCalls === 1) throw new Error('first call throws');
+        return false;
+      };
+      const throwSchema = z.object({ t: throwField, y: z.string() });
+      expect(zodToOpenApiSchema(throwSchema).required).toEqual(['y']);
+      expect(throwCalls).toBe(1);
+    }
   });
 });
