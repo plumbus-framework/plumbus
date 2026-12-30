@@ -864,14 +864,16 @@ describe('zodToProviderJsonSchema', () => {
     const choices = (result: ReturnType<typeof zodToProviderJsonSchema>) =>
       (result.schema.properties as Record<string, { enum?: unknown[] }>).choice?.enum;
 
+    // Matches origin/main left-to-right order: `choice` is converted before `late` mutates
+    // `values[1] = 'C'`, so the first conversion observes ['A', 'B'] without caching it,
+    // and the next call observes the mutated ['A', 'C'].
     const first = zodToProviderJsonSchema(schema);
-    expect(choices(first)).toEqual(['A', 'C']);
+    expect(choices(first)).toEqual(['A', 'B']);
     expect(Object.isFrozen(first)).toBe(false);
 
-    values[1] = 'B';
     mutate = false;
     const second = zodToProviderJsonSchema(schema);
-    expect(choices(second)).toEqual(['A', 'B']);
+    expect(choices(second)).toEqual(['A', 'C']);
     expect(zodToProviderJsonSchema(schema)).toBe(second);
   });
 
@@ -894,8 +896,14 @@ describe('zodToProviderJsonSchema', () => {
     const second = zodToProviderJsonSchema(schema);
     expect(second).not.toBe(first);
     expect((second.schema.properties as Record<string, { enum?: unknown[] }>).choice?.enum).toEqual(
-      ['A', 'C'],
+      ['A', 'B'],
     );
+    mutate = false;
+    const third = zodToProviderJsonSchema(schema);
+    expect((third.schema.properties as Record<string, { enum?: unknown[] }>).choice?.enum).toEqual([
+      'A',
+      'C',
+    ]);
   });
 
   it.each([
@@ -2601,8 +2609,100 @@ describe('zodToProviderJsonSchema', () => {
               expect(propsWarmInv.a).toEqual(expectedPre);
               expect(propsWarmInv.c).toEqual(expectedPost);
             }
+
+            // #12: Appending a late member to a union/tuple during warm validation preserves
+            // the original collection length so the appended getter never executes prematurely (Astra R24 #1)
+            {
+              let doAppend = false;
+              let appendedCalls = 0;
+              const appMembers: z.ZodTypeAny[] = [
+                z.late.object(() => {
+                  if (doAppend) {
+                    appMembers.push(
+                      z.late.object(() => {
+                        appendedCalls += 1;
+                        throw new Error('appended member getter must not run');
+                      }),
+                    );
+                  }
+                  return { x: z.string() };
+                }),
+                z.number(),
+              ];
+              const appSchema = z.object({ u: makeCol(appMembers) });
+              zodToProviderJsonSchema(appSchema, { keepConstraints });
+              doAppend = true;
+              const appRes = zodToProviderJsonSchema(appSchema, { keepConstraints });
+              expect(appendedCalls).toBe(0);
+              expect((appRes.schema.properties as Record<string, unknown>).u).toBeDefined();
+            }
           }
         }
+      }
+
+      // 18h. Reused object `{ a: obj, l, b: obj }` mutated by `l` returns pre-mutation for `a`
+      //      and live post-mutation for `b` (Astra R24 #2); mutated enum & native-enum preserve
+      //      pre-mutation values without invoking throwing replacement accessors (Astra R24 #3).
+      for (const phase of ['cold', 'warm'] as const) {
+        let doMutObj = phase === 'cold';
+        const reusedObjShape: Record<string, z.ZodTypeAny> = { v: z.string() };
+        const reusedObj = z.object(reusedObjShape);
+        const sObjReuse = z.object({
+          a: reusedObj,
+          l: z.late.object(() => {
+            if (doMutObj) reusedObjShape.v = z.number();
+            return { ok: z.string() };
+          }),
+          b: reusedObj,
+        });
+        if (phase === 'warm') {
+          zodToProviderJsonSchema(sObjReuse, { keepConstraints });
+          doMutObj = true;
+        }
+        const resObjReuse = zodToProviderJsonSchema(sObjReuse, { keepConstraints });
+        const reuseProps = resObjReuse.schema.properties as Record<
+          string,
+          { properties?: Record<string, { type?: string }> }
+        >;
+        expect(reuseProps.a?.properties?.v?.type).toBe('string');
+        expect(reuseProps.b?.properties?.v?.type).toBe('number');
+
+        let doMutEnum = phase === 'cold';
+        const enumVals: [string, ...string[]] = ['alpha', 'beta'];
+        const enumSchema = z.enum(enumVals);
+        const nativeEnumObj: Record<string, string> = { A: 'one', B: 'two' };
+        const nativeEnumSchema = z.nativeEnum(nativeEnumObj);
+        const sEnumMut = z.object({
+          e: enumSchema,
+          ne: nativeEnumSchema,
+          l: z.late.object(() => {
+            if (doMutEnum) {
+              Object.defineProperty(enumVals, 0, {
+                configurable: true,
+                enumerable: true,
+                get() {
+                  throw new Error('mutated enum getter must not run');
+                },
+              });
+              Object.defineProperty(nativeEnumObj, 'A', {
+                configurable: true,
+                enumerable: true,
+                get() {
+                  throw new Error('mutated native enum getter must not run');
+                },
+              });
+            }
+            return { ok: z.string() };
+          }),
+        });
+        if (phase === 'warm') {
+          zodToProviderJsonSchema(sEnumMut, { keepConstraints });
+          doMutEnum = true;
+        }
+        const resEnumMut = zodToProviderJsonSchema(sEnumMut, { keepConstraints });
+        const enumProps = resEnumMut.schema.properties as Record<string, { enum?: unknown[] }>;
+        expect(enumProps.e?.enum).toEqual(['alpha', 'beta']);
+        expect(enumProps.ne?.enum).toEqual(['one', 'two']);
       }
 
       // 18g. Initially empty tuple does not leak later sibling `.push()` into current conversion (Astra R21 #3)
