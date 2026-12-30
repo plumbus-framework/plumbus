@@ -1788,85 +1788,90 @@ function createAiUsageBridge(
     let customerId: string | undefined;
     let forceDbRead = false;
     let lastOverflowCustomerId: string | undefined;
-    for (let attempt = 0; attempt < MAX_INVALIDATION_RESOLVE_ATTEMPTS; attempt++) {
-      if (!forceDbRead) {
-        const cached = getCachedCustomerId(state, cacheKey, Date.now());
-        if (cached === null) return;
-        if (cached !== undefined) {
-          customerId = cached;
+    enterPendingLookup(state, cacheKey);
+    try {
+      for (let attempt = 0; attempt < MAX_INVALIDATION_RESOLVE_ATTEMPTS; attempt++) {
+        if (!forceDbRead) {
+          const cached = getCachedCustomerId(state, cacheKey, Date.now());
+          if (cached === null) return;
+          if (cached !== undefined) {
+            customerId = cached;
+            break;
+          }
+        }
+        const lookedUp = await coalescedLookupCustomerId(
+          db,
+          state,
+          cacheKey,
+          tenantId,
+          ownerId,
+          livemode,
+        );
+        if (!lookedUp) return;
+        const rejectedAfterRead = isCustomerRejectedAfter(
+          state,
+          lookedUp.customerId,
+          lookedUp.readSeq,
+        );
+        const realInvalidated =
+          lookedUp.invalidated ||
+          changeVersionOf(state, cacheKey) > lookedUp.changeEpoch ||
+          hasNewerDifferentCustomer(state, cacheKey, lookedUp.customerId, lookedUp.readSeq) ||
+          rejectedAfterRead;
+        const overflowOnly =
+          !realInvalidated &&
+          (lookedUp.overflowInvalidated || state.globalOverflowEpoch > lookedUp.readSeq);
+        // Accept immediately when neither a real change nor an overflow intervened.
+        // If repeated 501-row overflows occur on every attempt with no per-key change or
+        // rejection and the final re-read confirms the exact same customer id, accept it
+        // rather than dropping valid usage for an unchanged owner.
+        if (
+          !realInvalidated &&
+          (!overflowOnly ||
+            (attempt === MAX_INVALIDATION_RESOLVE_ATTEMPTS - 1 &&
+              lastOverflowCustomerId === lookedUp.customerId))
+        ) {
+          customerId = lookedUp.customerId;
           break;
         }
-      }
-      const lookedUp = await coalescedLookupCustomerId(
-        db,
-        state,
-        cacheKey,
-        tenantId,
-        ownerId,
-        livemode,
-      );
-      if (!lookedUp) return;
-      const rejectedAfterRead = isCustomerRejectedAfter(
-        state,
-        lookedUp.customerId,
-        lookedUp.readSeq,
-      );
-      const realInvalidated =
-        lookedUp.invalidated ||
-        changeVersionOf(state, cacheKey) > lookedUp.changeEpoch ||
-        hasNewerDifferentCustomer(state, cacheKey, lookedUp.customerId, lookedUp.readSeq) ||
-        rejectedAfterRead;
-      const overflowOnly =
-        !realInvalidated &&
-        (lookedUp.overflowInvalidated || state.globalOverflowEpoch > lookedUp.readSeq);
-      // Accept immediately when neither a real change nor an overflow intervened.
-      // If repeated 501-row overflows occur on every attempt with no per-key change or
-      // rejection and the final re-read confirms the exact same customer id, accept it
-      // rather than dropping valid usage for an unchanged owner.
-      if (
-        !realInvalidated &&
-        (!overflowOnly ||
-          (attempt === MAX_INVALIDATION_RESOLVE_ATTEMPTS - 1 &&
-            lastOverflowCustomerId === lookedUp.customerId))
-      ) {
-        customerId = lookedUp.customerId;
-        break;
-      }
-      if (!hasNewerDifferentCustomer(state, cacheKey, lookedUp.customerId, lookedUp.readSeq)) {
-        // Preserve newer customer evidence before retrying (whether forced by an older
-        // change check completing mid-read, overflow, or webhook rejection of this
-        // candidate) and evict any older differing cached entry.
-        recordConfirmedCustomer(state, cacheKey, lookedUp.customerId, lookedUp.readSeq);
-        evictOlderDifferentCacheEntry(state, cacheKey, lookedUp.customerId, lookedUp.readSeq);
-        if (rejectedAfterRead) {
-          bumpKey(state, cacheKey);
-          state.positiveCache.delete(cacheKey);
-          state.negativeCache.delete(cacheKey);
+        if (!hasNewerDifferentCustomer(state, cacheKey, lookedUp.customerId, lookedUp.readSeq)) {
+          // Preserve newer customer evidence before retrying (whether forced by an older
+          // change check completing mid-read, overflow, or webhook rejection of this
+          // candidate) and evict any older differing cached entry.
+          recordConfirmedCustomer(state, cacheKey, lookedUp.customerId, lookedUp.readSeq);
+          evictOlderDifferentCacheEntry(state, cacheKey, lookedUp.customerId, lookedUp.readSeq);
+          if (rejectedAfterRead) {
+            bumpKey(state, cacheKey);
+            state.positiveCache.delete(cacheKey);
+            state.negativeCache.delete(cacheKey);
+          }
+        }
+        lastOverflowCustomerId = overflowOnly ? lookedUp.customerId : undefined;
+        // On an invalidated attempt, read the DB directly on the next iteration rather than
+        // trusting a potentially older conflicting cache entry (Opus R12 #2). Only remove
+        // `inFlightLookups` if it still points to the invalidated lookup so concurrent
+        // invalidated waiters coalesce onto one fresh replacement query instead of N queries.
+        forceDbRead = true;
+        if (
+          lookedUp.inFlightPromise &&
+          state.inFlightLookups.get(cacheKey)?.promise === lookedUp.inFlightPromise
+        ) {
+          state.inFlightLookups.delete(cacheKey);
         }
       }
-      lastOverflowCustomerId = overflowOnly ? lookedUp.customerId : undefined;
-      // On an invalidated attempt, read the DB directly on the next iteration rather than
-      // trusting a potentially older conflicting cache entry (Opus R12 #2). Only remove
-      // `inFlightLookups` if it still points to the invalidated lookup so concurrent
-      // invalidated waiters coalesce onto one fresh replacement query instead of N queries.
-      forceDbRead = true;
-      if (
-        lookedUp.inFlightPromise &&
-        state.inFlightLookups.get(cacheKey)?.promise === lookedUp.inFlightPromise
-      ) {
-        state.inFlightLookups.delete(cacheKey);
+      if (!customerId) {
+        // Cache may have been filled on the final invalidation; re-check synchronously once
+        // before failing closed instead of sending a known-stale customer id.
+        const finalCached = getCachedCustomerId(state, cacheKey, Date.now());
+        if (finalCached === null) return;
+        if (finalCached !== undefined) {
+          customerId = finalCached;
+        } else {
+          throw staleLookupExhausted(record, tenantId);
+        }
       }
-    }
-    if (!customerId) {
-      // Cache may have been filled on the final invalidation; re-check synchronously once
-      // before failing closed instead of sending a known-stale customer id.
-      const finalCached = getCachedCustomerId(state, cacheKey, Date.now());
-      if (finalCached === null) return;
-      if (finalCached !== undefined) {
-        customerId = finalCached;
-      } else {
-        throw staleLookupExhausted(record, tenantId);
-      }
+    } finally {
+      leavePendingLookup(state, cacheKey);
     }
     const send = (customer: string) =>
       recordUsage({
