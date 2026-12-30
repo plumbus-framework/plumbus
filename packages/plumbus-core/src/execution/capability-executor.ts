@@ -1,19 +1,19 @@
 import type { z } from 'zod';
 import { isProviderAPIError } from '../ai/provider.js';
 import { isPlumbusError, isWorkerAbandonment } from '../errors/index.js';
+import { createDeferredJobDispatchService } from '../jobs/deferred-job-dispatch-service.js';
 import type { CapabilityContract } from '../types/capability.js';
 import type { ExecutionContext, TransactionScope } from '../types/context.js';
 import type { PlumbusErrorLike } from '../types/errors.js';
 import { evaluateAccess } from './authorization.js';
 import { getCanonicalCapabilityName } from './canonical-name.js';
-import { createDeferredFlowService } from './deferred-flow-service.js';
-import { createDeferredJobDispatchService } from '../jobs/deferred-job-dispatch-service.js';
 import {
+  type CapabilityInvocationRuntime,
   createCapabilityInvokeService,
   createUnavailableCapabilityService,
   stripHandlerRuntime,
-  type CapabilityInvocationRuntime,
 } from './capability-invocation.js';
+import { createDeferredFlowService } from './deferred-flow-service.js';
 import {
   CapabilityOutputValidationError,
   isTransactional,
@@ -31,6 +31,35 @@ export interface ExecutionFailure {
 }
 
 export type CapabilityResult<T = unknown> = ExecutionResult<T> | ExecutionFailure;
+
+/** Validated input handed from runIdempotent to executeCapability, with optional boundary verification. */
+type InputValidation =
+  | { status: 'valid'; capability: unknown; input: unknown; verify?: (input: unknown) => void }
+  | { status: 'invalid'; capability: unknown; issues: z.ZodIssue[] };
+
+const inputValidations = new WeakMap<ExecuteCapabilityOptions, InputValidation>();
+
+/**
+ * @internal Pass a detached value, validation failure or boundary check from runIdempotent.
+ * Only the intended capability can consume it, once. Authorization always runs for valid input.
+ */
+export function attachInputValidation<T extends ExecuteCapabilityOptions>(
+  options: T,
+  entry: InputValidation,
+): T {
+  inputValidations.set(options, entry);
+  return options;
+}
+
+function consumeInputValidation(
+  options: ExecuteCapabilityOptions | undefined,
+  capability: unknown,
+): InputValidation | undefined {
+  if (options === undefined) return undefined;
+  const entry = inputValidations.get(options);
+  inputValidations.delete(options);
+  return entry?.capability === capability ? entry : undefined;
+}
 
 /** Options of {@link executeCapability}. */
 export interface ExecuteCapabilityOptions {
@@ -182,20 +211,25 @@ export async function executeCapability<TInput extends z.ZodTypeAny, TOutput ext
 ): Promise<CapabilityResult<z.infer<TOutput>>> {
   const canonicalName = getCanonicalCapabilityName(capability);
 
-  // 1. Validate input against schema
-  const inputResult = capability.input.safeParse(rawInput);
-  if (!inputResult.success) {
+  // runIdempotent already validated before claiming the key. When the parsed value
+  // cannot be detached, checked.verify re-checks its payload hash right before the handler runs.
+  let checked = consumeInputValidation(options, capability);
+  if (checked === undefined) {
+    const result = capability.input.safeParse(rawInput);
+    checked = result.success
+      ? { status: 'valid', capability, input: result.data }
+      : { status: 'invalid', capability, issues: result.error.issues };
+  }
+  if (checked.status === 'invalid') {
     const error = ctx.errors.validation('Invalid input', {
       capability: canonicalName,
-      issues: inputResult.error.issues,
+      issues: checked.issues,
     });
     await recordAudit(ctx, capability, canonicalName, 'failure', { error });
     return { success: false, error };
   }
 
-  const input = inputResult.data as z.infer<TInput>;
-
-  // 2. Evaluate access policy (deny-by-default)
+  // 2. Evaluate access policy (deny-by-default) — always checked before running the handler.
   const authResult = evaluateAccess(capability.access, ctx.auth);
   if (!authResult.allowed) {
     const error = ctx.errors.forbidden(authResult.reason ?? 'Access denied', {
@@ -219,6 +253,11 @@ export async function executeCapability<TInput extends z.ZodTypeAny, TOutput ext
   }
 
   const anyCap = capability as unknown as CapabilityContract<z.ZodTypeAny, z.ZodTypeAny>;
+
+  const inputAtHandler = (): unknown => {
+    checked.verify?.(checked.input);
+    return checked.input;
+  };
 
   const useTransactional = shouldUseTransactionalOutbox(anyCap, ctx);
   const existingScope = ctx.__runtime?.transactionScope;
@@ -245,12 +284,12 @@ export async function executeCapability<TInput extends z.ZodTypeAny, TOutput ext
   try {
     if (useTransactional && existingScope) {
       const handlerCtx = buildHandlerContext(ctx, anyCap, invocationRuntime, existingScope);
-      validatedOutput = await runHandlerWithOutputValidation(anyCap, handlerCtx, input);
+      validatedOutput = await runHandlerWithOutputValidation(anyCap, handlerCtx, inputAtHandler());
     } else if (useTransactional && withTransaction) {
       validatedOutput = await withTransaction(async (scope) => {
         if (lease?.enforce && scope.db === undefined) refuseUnfenced();
         const handlerCtx = buildHandlerContext(ctx, anyCap, invocationRuntime, scope);
-        const output = await runHandlerWithOutputValidation(anyCap, handlerCtx, input);
+        const output = await runHandlerWithOutputValidation(anyCap, handlerCtx, inputAtHandler());
         throwIfAbandoned();
         if (scope.rollbackOnly) throw scope.rollbackOnly.reason;
         await options?.beforeCommit?.(scope, output);
@@ -262,7 +301,7 @@ export async function executeCapability<TInput extends z.ZodTypeAny, TOutput ext
     } else {
       if (lease?.enforce && !existingScope && isTransactional(anyCap)) refuseUnfenced();
       const handlerCtx = buildHandlerContext(ctx, anyCap, invocationRuntime);
-      validatedOutput = await runHandlerWithOutputValidation(anyCap, handlerCtx, input);
+      validatedOutput = await runHandlerWithOutputValidation(anyCap, handlerCtx, inputAtHandler());
     }
   } catch (err) {
     if (isNestedInTransaction) {

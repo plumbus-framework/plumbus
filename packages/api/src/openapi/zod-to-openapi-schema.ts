@@ -1,4 +1,4 @@
-import type { z } from 'zod';
+import type { z } from '@plumbus/core/zod';
 import { zodToJsonSchema } from 'zod-to-json-schema';
 
 /**

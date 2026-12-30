@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import { z } from '@plumbus/core/zod';
 
 const ApiPolicySchema = z
   .object({

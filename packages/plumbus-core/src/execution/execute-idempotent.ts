@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual, types as nodeTypes } from 'node:util';
 import type { z } from 'zod';
 import {
   IdempotencyAbortedError,
@@ -28,9 +29,9 @@ import type {
   TransactionScope,
 } from '../types/context.js';
 import { evaluateAccess } from './authorization.js';
-import { shouldUseTransactionalOutbox } from './transactional-outbox.js';
 import { getCanonicalCapabilityName } from './canonical-name.js';
 import {
+  attachInputValidation,
   type CapabilityResult,
   type ExecuteCapabilityOptions,
   type ExecutionFailure,
@@ -38,6 +39,7 @@ import {
   executeCapability,
   recordAudit,
 } from './capability-executor.js';
+import { shouldUseTransactionalOutbox } from './transactional-outbox.js';
 
 /** Longest idempotency key accepted (characters). */
 export const MAX_IDEMPOTENCY_KEY_LENGTH = 255;
@@ -73,7 +75,9 @@ export function capabilityIdempotencyTtlMs(capability: CapabilityContract): numb
 /**
  * Environment variable choosing the payload hash written to the store: `v1` writes the
  * hash of core 0.8.9 and earlier, for a rolling upgrade in which instances not yet upgraded
- * share the store; anything else (the default) writes `v2`. Both versions are always read.
+ * share the store; anything else (the default) writes `v2`. Cross-version reads are supported
+ * for detachable inputs and pure static non-detachable objects; non-detachable inputs with
+ * executable hooks fail closed to the primary version.
  */
 export const IDEMPOTENCY_HASH_VERSION_ENV = 'PLUMBUS_IDEMPOTENCY_HASH_VERSION';
 
@@ -151,6 +155,762 @@ function transactionProblem(
 
 type PendingOutcome = Awaited<PendingIdempotentCall['result']>;
 
+type IsolateResult = { ok: true; value: unknown } | { ok: false };
+
+function setOwnDataProperty(target: Record<string, unknown>, key: string, value: unknown): void {
+  if (key === '__proto__') {
+    Object.defineProperty(target, key, {
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  } else {
+    target[key] = value;
+  }
+}
+
+const MAX_ISOLATION_DEPTH = 512;
+
+function hasOnlyStandardOwnProps(obj: object, expectedNames?: readonly string[]): boolean {
+  if (Object.getOwnPropertySymbols(obj).length > 0) return false;
+  const ownNames = Object.getOwnPropertyNames(obj);
+  if (expectedNames === undefined) {
+    return ownNames.length === 0;
+  }
+  if (ownNames.length !== expectedNames.length) return false;
+  for (let i = 0; i < expectedNames.length; i++) {
+    if (ownNames[i] !== expectedNames[i]) return false;
+  }
+  return true;
+}
+
+type TypedArrayCtor = new (
+  buffer: ArrayBufferLike,
+  byteOffset?: number,
+  length?: number,
+) => ArrayBufferView;
+
+const STANDARD_TYPED_ARRAY_CTORS = new Map<object, TypedArrayCtor>([
+  [Uint8Array.prototype, Uint8Array as unknown as TypedArrayCtor],
+  [Int8Array.prototype, Int8Array as unknown as TypedArrayCtor],
+  [Uint8ClampedArray.prototype, Uint8ClampedArray as unknown as TypedArrayCtor],
+  [Int16Array.prototype, Int16Array as unknown as TypedArrayCtor],
+  [Uint16Array.prototype, Uint16Array as unknown as TypedArrayCtor],
+  [Int32Array.prototype, Int32Array as unknown as TypedArrayCtor],
+  [Uint32Array.prototype, Uint32Array as unknown as TypedArrayCtor],
+  [Float32Array.prototype, Float32Array as unknown as TypedArrayCtor],
+  [Float64Array.prototype, Float64Array as unknown as TypedArrayCtor],
+  [BigInt64Array.prototype, BigInt64Array as unknown as TypedArrayCtor],
+  [BigUint64Array.prototype, BigUint64Array as unknown as TypedArrayCtor],
+]);
+if (typeof globalThis.Float16Array === 'function') {
+  STANDARD_TYPED_ARRAY_CTORS.set(
+    globalThis.Float16Array.prototype,
+    globalThis.Float16Array as unknown as TypedArrayCtor,
+  );
+}
+
+/**
+ * Inspect `prop` along `obj`'s prototype chain up to `stopProto` without invoking
+ * getters. Returns `{ ok: false }` if an accessor descriptor is encountered or the
+ * chain does not reach `stopProto`.
+ */
+function getDataMethod(
+  obj: object,
+  prop: PropertyKey,
+  stopProto: object,
+): { ok: true; fn: unknown } | { ok: false } {
+  let cur: object | null = obj;
+  while (cur !== null && cur !== stopProto) {
+    const desc = Object.getOwnPropertyDescriptor(cur, prop);
+    if (desc !== undefined) {
+      if (desc.get !== undefined || desc.set !== undefined) {
+        return { ok: false };
+      }
+      return { ok: true, fn: desc.value };
+    }
+    cur = Object.getPrototypeOf(cur);
+  }
+  if (cur === stopProto) {
+    const desc = Object.getOwnPropertyDescriptor(stopProto, prop);
+    if (desc !== undefined && (desc.get !== undefined || desc.set !== undefined)) {
+      return { ok: false };
+    }
+    return { ok: true, fn: desc?.value };
+  }
+  return { ok: false };
+}
+
+const TYPED_ARRAY_BUILTIN_PROPS = [
+  'BYTES_PER_ELEMENT',
+  'length',
+  'byteLength',
+  'byteOffset',
+  'buffer',
+  'parent',
+  'offset',
+  'constructor',
+  'toJSON',
+  'valueOf',
+  'toString',
+] as const;
+
+function hasOwnTypedArrayBuiltinProp(obj: object): boolean {
+  for (let i = 0; i < TYPED_ARRAY_BUILTIN_PROPS.length; i++) {
+    if (Object.hasOwn(obj, TYPED_ARRAY_BUILTIN_PROPS[i] as string)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const MAX_EXACT_TYPED_ARRAY_ISOLATION_LEN = 8_192;
+const MAX_TOTAL_EXACT_TYPED_ARRAY_ISOLATION_ELEMENTS = 16_384;
+const MAX_SINGLE_BINARY_ISOLATION_BYTES = Math.max(8_192, Buffer.poolSize + 256);
+const MAX_TOTAL_BINARY_ISOLATION_BYTES = Math.max(65_536, Buffer.poolSize * 2);
+
+function hasExtraOwnPropsOnTypedArray(
+  obj: ArrayBufferView,
+  makeCleanView: () => ArrayBufferView,
+  exactOnlyLimit?: number,
+  elementBudget?: { elements: number },
+): boolean {
+  if (Object.getOwnPropertySymbols(obj).length > 0) return true;
+  // Check built-in TypedArray/Buffer property names (including `constructor` and `toJSON`)
+  // BEFORE reading `.length` or checking extra properties so proxy constructors
+  // (`Symbol.hasInstance`), non-enumerable `toJSON`, and built-in getters are caught in O(1).
+  if (hasOwnTypedArrayBuiltinProp(obj)) return true;
+  const len = (obj as Uint8Array).length;
+  if (exactOnlyLimit !== undefined) {
+    // Isolation path: use exact `Object.getOwnPropertyNames` up to 8 KiB per view and 16 KiB
+    // cumulative elements across all views in one call (zero JS traps, sub-millisecond latency,
+    // full hidden-metadata preservation); above the cap decline isolation cleanly so large or
+    // repeated views never stall the event loop, while `verify()` still guards mutations.
+    if (len > exactOnlyLimit) return true;
+    if (elementBudget !== undefined) {
+      if (elementBudget.elements + len > MAX_TOTAL_EXACT_TYPED_ARRAY_ISOLATION_ELEMENTS) {
+        return true;
+      }
+      elementBudget.elements += len;
+    }
+    return Object.getOwnPropertyNames(obj).length !== len;
+  }
+  if (
+    len <= 1024 &&
+    (elementBudget === undefined ||
+      elementBudget.elements + len <= MAX_TOTAL_EXACT_TYPED_ARRAY_ISOLATION_ELEMENTS)
+  ) {
+    if (elementBudget !== undefined) {
+      elementBudget.elements += len;
+    }
+    return Object.getOwnPropertyNames(obj).length !== len;
+  }
+  // Alternate-hash safety path above 1,024 elements (or once the cumulative exact-enumeration
+  // element budget is exhausted): `util.isDeepStrictEqual` compares the view against a clean
+  // view over the same buffer with zero RSS blowup and zero JS traps (and `toJSON` / symbols
+  // / built-ins were already checked above).
+  return !isDeepStrictEqual(obj, makeCleanView());
+}
+
+function isArrayIndexKey(key: PropertyKey, len: number): boolean {
+  if (typeof key !== 'string' || key.length === 0) return false;
+  const idx = Number(key);
+  return Number.isInteger(idx) && idx >= 0 && idx < len && String(idx) === key;
+}
+
+function hasProxyInProtoChain(obj: object): boolean {
+  let cur: object | null = obj;
+  while (cur !== null) {
+    if (nodeTypes.isProxy(cur)) return true;
+    cur = Object.getPrototypeOf(cur);
+  }
+  return false;
+}
+
+/**
+ * Purely descriptor-based static inspection (zero getter, iterator, or method invocations)
+ * determining whether a non-isolated input graph can safely be hashed a second time with
+ * the alternate idempotency version (`v1` <-> `v2`) without running user code or risking
+ * side-effect divergence.
+ */
+function isSafeForAlternateHash(root: unknown): boolean {
+  const visited = new Set<object>();
+  const elementBudget = { elements: 0 };
+
+  const visit = (val: unknown, depth: number): boolean => {
+    if (val === null) return true;
+    const t = typeof val;
+    if (
+      t === 'string' ||
+      t === 'number' ||
+      t === 'boolean' ||
+      t === 'undefined' ||
+      t === 'bigint' ||
+      t === 'symbol'
+    ) {
+      return true;
+    }
+    if (t === 'function') {
+      // Functions can carry own `toJSON()` properties that v1 reads while v2 ignores.
+      return false;
+    }
+    if (depth > MAX_ISOLATION_DEPTH) {
+      return false;
+    }
+    const obj = val as object;
+    if (hasProxyInProtoChain(obj)) return false;
+    if (visited.has(obj)) return true;
+    visited.add(obj);
+
+    const proto = Object.getPrototypeOf(obj);
+    if (
+      nodeTypes.isBoxedPrimitive(obj) ||
+      nodeTypes.isPromise(obj) ||
+      nodeTypes.isWeakMap(obj) ||
+      nodeTypes.isWeakSet(obj)
+    ) {
+      return false;
+    }
+    if (nodeTypes.isDate(obj)) {
+      return obj instanceof Date && proto === Date.prototype && hasOnlyStandardOwnProps(obj);
+    }
+    if (obj instanceof URL) {
+      if (proto !== URL.prototype || !hasOnlyStandardOwnProps(obj)) return false;
+      const toJsonProp = getDataMethod(obj, 'toJSON', URL.prototype);
+      return toJsonProp.ok && toJsonProp.fn === URL.prototype.toJSON;
+    }
+    if (nodeTypes.isRegExp(obj)) {
+      return (
+        obj instanceof RegExp &&
+        proto === RegExp.prototype &&
+        hasOnlyStandardOwnProps(obj, ['lastIndex'])
+      );
+    }
+    const isSafeBackingBuffer = (buf: ArrayBufferLike): boolean => {
+      if (hasProxyInProtoChain(buf)) return false;
+      if (nodeTypes.isArrayBuffer(buf)) {
+        return (
+          buf instanceof ArrayBuffer &&
+          Object.getPrototypeOf(buf) === ArrayBuffer.prototype &&
+          hasOnlyStandardOwnProps(buf)
+        );
+      }
+      if (nodeTypes.isSharedArrayBuffer(buf)) {
+        return (
+          typeof SharedArrayBuffer !== 'undefined' &&
+          buf instanceof SharedArrayBuffer &&
+          Object.getPrototypeOf(buf) === SharedArrayBuffer.prototype &&
+          hasOnlyStandardOwnProps(buf)
+        );
+      }
+      return false;
+    };
+    if (Buffer.isBuffer(obj)) {
+      if (
+        proto !== Buffer.prototype ||
+        Object.getOwnPropertySymbols(obj).length > 0 ||
+        hasOwnTypedArrayBuiltinProp(obj) ||
+        Object.getOwnPropertyDescriptor(obj, 'constructor') !== undefined
+      ) {
+        return false;
+      }
+      const toJsonProp = getDataMethod(obj, 'toJSON', Buffer.prototype);
+      if (!toJsonProp.ok || toJsonProp.fn !== Buffer.prototype.toJSON) return false;
+      try {
+        // `Buffer.prototype.toJSON()` only reads byte indices and `length`, so extra own
+        // string properties do not affect v1 or v2 hashing; backing-buffer safety suffices
+        // in O(1) for buffers of any size.
+        return isSafeBackingBuffer(obj.buffer);
+      } catch {
+        return false;
+      }
+    }
+    if (nodeTypes.isDataView(obj)) {
+      if (proto !== DataView.prototype || !(obj instanceof DataView)) return false;
+      if (!hasOnlyStandardOwnProps(obj)) return false;
+      try {
+        return isSafeBackingBuffer(obj.buffer);
+      } catch {
+        return false;
+      }
+    }
+    if (ArrayBuffer.isView(obj)) {
+      const TypedCtor = proto !== null ? STANDARD_TYPED_ARRAY_CTORS.get(proto) : undefined;
+      if (!TypedCtor) return false;
+      const typed = obj as Uint8Array;
+      if (hasOwnTypedArrayBuiltinProp(typed)) return false;
+      try {
+        if (!isSafeBackingBuffer(typed.buffer)) return false;
+        return !hasExtraOwnPropsOnTypedArray(
+          typed,
+          () => new TypedCtor(typed.buffer, typed.byteOffset, typed.length),
+          undefined,
+          elementBudget,
+        );
+      } catch {
+        return false;
+      }
+    }
+    if (nodeTypes.isArrayBuffer(obj)) {
+      return (
+        proto === ArrayBuffer.prototype &&
+        obj instanceof ArrayBuffer &&
+        hasOnlyStandardOwnProps(obj)
+      );
+    }
+    if (nodeTypes.isSharedArrayBuffer(obj)) {
+      return (
+        typeof SharedArrayBuffer !== 'undefined' &&
+        proto === SharedArrayBuffer.prototype &&
+        obj instanceof SharedArrayBuffer &&
+        hasOnlyStandardOwnProps(obj)
+      );
+    }
+    if (nodeTypes.isMap(obj)) {
+      if (!(obj instanceof Map) || proto !== Map.prototype || !hasOnlyStandardOwnProps(obj)) {
+        return false;
+      }
+      const iterProp = getDataMethod(obj, Symbol.iterator, Map.prototype);
+      const entriesProp = getDataMethod(obj, 'entries', Map.prototype);
+      if (
+        !iterProp.ok ||
+        iterProp.fn !== Map.prototype[Symbol.iterator] ||
+        !entriesProp.ok ||
+        entriesProp.fn !== Map.prototype.entries
+      ) {
+        return false;
+      }
+      let cur: object | null = obj;
+      while (cur !== null) {
+        if (Object.getOwnPropertyDescriptor(cur, 'toJSON') !== undefined) return false;
+        cur = Object.getPrototypeOf(cur);
+      }
+      for (const [k, v] of obj) {
+        if (!visit(k, depth + 1) || !visit(v, depth + 1)) return false;
+      }
+      return true;
+    }
+    if (nodeTypes.isSet(obj)) {
+      if (!(obj instanceof Set) || proto !== Set.prototype || !hasOnlyStandardOwnProps(obj)) {
+        return false;
+      }
+      const iterProp = getDataMethod(obj, Symbol.iterator, Set.prototype);
+      if (!iterProp.ok || iterProp.fn !== Set.prototype[Symbol.iterator]) {
+        return false;
+      }
+      let cur: object | null = obj;
+      while (cur !== null) {
+        if (Object.getOwnPropertyDescriptor(cur, 'toJSON') !== undefined) return false;
+        cur = Object.getPrototypeOf(cur);
+      }
+      for (const item of obj) {
+        if (!visit(item, depth + 1)) return false;
+      }
+      return true;
+    }
+    if (Array.isArray(obj)) {
+      if (proto !== Array.prototype) return false;
+      const mapProp = getDataMethod(obj, 'map', Array.prototype);
+      if (
+        !mapProp.ok ||
+        mapProp.fn !== Array.prototype.map ||
+        Object.getOwnPropertyDescriptor(obj, 'constructor') !== undefined
+      ) {
+        return false;
+      }
+    }
+    // Reject any own or inherited callable/accessor `toJSON` descriptor so user `toJSON()`
+    // hooks never run twice or diverge between v1 and v2. Static non-function data fields
+    // named `toJSON` (e.g. a DTO field holding binary/string data) are safe to traverse.
+    let cur: object | null = obj;
+    while (cur !== null) {
+      const toJsonDesc = Object.getOwnPropertyDescriptor(cur, 'toJSON');
+      if (
+        toJsonDesc !== undefined &&
+        (toJsonDesc.get !== undefined ||
+          toJsonDesc.set !== undefined ||
+          typeof toJsonDesc.value === 'function')
+      ) {
+        return false;
+      }
+      cur = Object.getPrototypeOf(cur);
+    }
+    // Reject any own accessor descriptors (string or symbol) anywhere in the graph.
+    // For arrays, also inspect non-enumerable index elements because both hashers
+    // traverse indices `0..length - 1` regardless of enumerability.
+    const isArr = Array.isArray(obj);
+    const arrLen = isArr ? obj.length : 0;
+    const ownKeys = Reflect.ownKeys(obj);
+    for (let i = 0; i < ownKeys.length; i++) {
+      const key = ownKeys[i] as PropertyKey;
+      const desc = Object.getOwnPropertyDescriptor(obj, key);
+      if (!desc) continue;
+      if (desc.get !== undefined || desc.set !== undefined) {
+        return false;
+      }
+      if (
+        (desc.enumerable || (isArr && isArrayIndexKey(key, arrLen))) &&
+        !visit(desc.value, depth + 1)
+      ) {
+        return false;
+      }
+    }
+    // Also reject accessor-backed inherited `constructor` (or `constructor.name`) on class instances.
+    if (!isArr && proto !== Object.prototype && proto !== null) {
+      const ctorProp = getDataMethod(obj, 'constructor', Object.prototype);
+      if (!ctorProp.ok) return false;
+      if (ctorProp.fn && (typeof ctorProp.fn === 'function' || typeof ctorProp.fn === 'object')) {
+        if (hasProxyInProtoChain(ctorProp.fn as object)) return false;
+        const nameProp = getDataMethod(ctorProp.fn as object, 'name', Function.prototype);
+        if (!nameProp.ok) return false;
+      }
+    }
+    return true;
+  };
+
+  try {
+    return visit(root, 0);
+  } catch {
+    return false;
+  }
+}
+
+function isPlainFixedArrayBuffer(buf: ArrayBufferLike): buf is ArrayBuffer {
+  return (
+    !hasProxyInProtoChain(buf) &&
+    buf instanceof ArrayBuffer &&
+    Object.getPrototypeOf(buf) === ArrayBuffer.prototype &&
+    hasOnlyStandardOwnProps(buf) &&
+    !(buf as { resizable?: boolean }).resizable
+  );
+}
+
+function isolateValidatedValue(
+  value: unknown,
+  seen: Map<object, unknown>,
+  clonedBuffers: Map<ArrayBuffer, ArrayBuffer>,
+  ancestors: Set<object>,
+  depth: number,
+  binaryBudget: { bytes: number; elements: number },
+): IsolateResult {
+  const canCloneArrayBuffer = (buf: ArrayBuffer): boolean =>
+    clonedBuffers.has(buf) ||
+    (buf.byteLength <= MAX_SINGLE_BINARY_ISOLATION_BYTES &&
+      binaryBudget.bytes + buf.byteLength <= MAX_TOTAL_BINARY_ISOLATION_BYTES);
+  const cloneArrayBuffer = (buf: ArrayBuffer): ArrayBuffer | null => {
+    const existing = clonedBuffers.get(buf);
+    if (existing !== undefined) return existing;
+    if (
+      buf.byteLength > MAX_SINGLE_BINARY_ISOLATION_BYTES ||
+      binaryBudget.bytes + buf.byteLength > MAX_TOTAL_BINARY_ISOLATION_BYTES
+    ) {
+      return null;
+    }
+    binaryBudget.bytes += buf.byteLength;
+    const copy = new ArrayBuffer(buf.byteLength);
+    new Uint8Array(copy).set(new Uint8Array(buf));
+    const result = Object.isFrozen(buf) ? Object.freeze(copy) : copy;
+    clonedBuffers.set(buf, result);
+    return result;
+  };
+  if (value === null) return { ok: true, value: null };
+  const t = typeof value;
+  if (
+    t === 'string' ||
+    t === 'number' ||
+    t === 'boolean' ||
+    t === 'undefined' ||
+    t === 'bigint' ||
+    t === 'symbol'
+  ) {
+    return { ok: true, value };
+  }
+  if (t !== 'object') {
+    return { ok: false };
+  }
+  if (depth > MAX_ISOLATION_DEPTH) {
+    return { ok: false };
+  }
+
+  const obj = value as object;
+  if (hasProxyInProtoChain(obj)) {
+    return { ok: false };
+  }
+  if (ancestors.has(obj)) {
+    return { ok: false };
+  }
+  if (seen.has(obj)) {
+    return { ok: true, value: seen.get(obj) };
+  }
+  // Decline isolation for sealed / non-extensible non-frozen objects so handler-visible
+  // extensibility and property descriptor attributes are preserved verbatim.
+  const isFrozen = Object.isFrozen(obj);
+  if (!isFrozen && !Object.isExtensible(obj)) {
+    return { ok: false };
+  }
+
+  const proto = Object.getPrototypeOf(obj);
+
+  if (proto === Date.prototype && obj instanceof Date) {
+    if (!hasOnlyStandardOwnProps(obj)) return { ok: false };
+    const copy = new Date(obj.getTime());
+    const result = Object.isFrozen(obj) ? Object.freeze(copy) : copy;
+    seen.set(obj, result);
+    return { ok: true, value: result };
+  }
+  if (proto === RegExp.prototype && obj instanceof RegExp) {
+    if (!hasOnlyStandardOwnProps(obj, ['lastIndex'])) return { ok: false };
+    const lastIndexDesc = Object.getOwnPropertyDescriptor(obj, 'lastIndex');
+    if (!lastIndexDesc || (!isFrozen && !lastIndexDesc.writable)) return { ok: false };
+    // Decline isolation when `lastIndex` holds a non-number (e.g., a caller-owned object
+    // reference) so shared-reference identity is preserved without leaking aliases.
+    if (typeof lastIndexDesc.value !== 'number') return { ok: false };
+    const copy = new RegExp(obj.source, obj.flags);
+    copy.lastIndex = lastIndexDesc.value;
+    const result = isFrozen ? Object.freeze(copy) : copy;
+    seen.set(obj, result);
+    return { ok: true, value: result };
+  }
+  if (proto === URL.prototype && obj instanceof URL) {
+    if (!hasOnlyStandardOwnProps(obj)) return { ok: false };
+    const copy = new URL(obj.href);
+    const result = Object.isFrozen(obj) ? Object.freeze(copy) : copy;
+    seen.set(obj, result);
+    return { ok: true, value: result };
+  }
+  if (Buffer.isBuffer(obj) && proto === Buffer.prototype) {
+    if (hasOwnTypedArrayBuiltinProp(obj)) {
+      return { ok: false };
+    }
+    if (!isPlainFixedArrayBuffer(obj.buffer) || !canCloneArrayBuffer(obj.buffer)) {
+      return { ok: false };
+    }
+    if (
+      hasExtraOwnPropsOnTypedArray(
+        obj,
+        () => Buffer.from(obj.buffer as ArrayBuffer, obj.byteOffset, obj.byteLength),
+        MAX_EXACT_TYPED_ARRAY_ISOLATION_LEN,
+        binaryBudget,
+      )
+    ) {
+      return { ok: false };
+    }
+    const clonedBuf = cloneArrayBuffer(obj.buffer);
+    if (!clonedBuf) return { ok: false };
+    const copy = Buffer.from(clonedBuf, obj.byteOffset, obj.byteLength);
+    const result = isFrozen ? Object.freeze(copy) : copy;
+    seen.set(obj, result);
+    return { ok: true, value: result };
+  }
+  if (proto === DataView.prototype && obj instanceof DataView) {
+    if (!hasOnlyStandardOwnProps(obj)) return { ok: false };
+    if (!isPlainFixedArrayBuffer(obj.buffer)) {
+      return { ok: false };
+    }
+    const clonedBuf = cloneArrayBuffer(obj.buffer);
+    if (!clonedBuf) return { ok: false };
+    const copy = new DataView(clonedBuf, obj.byteOffset, obj.byteLength);
+    const result = Object.isFrozen(obj) ? Object.freeze(copy) : copy;
+    seen.set(obj, result);
+    return { ok: true, value: result };
+  }
+  if (ArrayBuffer.isView(obj)) {
+    const TypedCtor = proto !== null ? STANDARD_TYPED_ARRAY_CTORS.get(proto) : undefined;
+    if (!TypedCtor) return { ok: false };
+    const typed = obj as Uint8Array;
+    if (hasOwnTypedArrayBuiltinProp(typed)) {
+      return { ok: false };
+    }
+    if (!isPlainFixedArrayBuffer(typed.buffer) || !canCloneArrayBuffer(typed.buffer)) {
+      return { ok: false };
+    }
+    if (
+      hasExtraOwnPropsOnTypedArray(
+        typed,
+        () => new TypedCtor(typed.buffer as ArrayBuffer, typed.byteOffset, typed.length),
+        MAX_EXACT_TYPED_ARRAY_ISOLATION_LEN,
+        binaryBudget,
+      )
+    ) {
+      return { ok: false };
+    }
+    const clonedBuf = cloneArrayBuffer(typed.buffer as ArrayBuffer);
+    if (!clonedBuf) return { ok: false };
+    const copy = new TypedCtor(clonedBuf, typed.byteOffset, typed.length);
+    const result = isFrozen ? Object.freeze(copy) : copy;
+    seen.set(obj, result);
+    return { ok: true, value: result };
+  }
+  if (proto === ArrayBuffer.prototype && obj instanceof ArrayBuffer) {
+    if (!isPlainFixedArrayBuffer(obj)) return { ok: false };
+    const copy = cloneArrayBuffer(obj);
+    if (!copy) return { ok: false };
+    const result = Object.isFrozen(obj) ? Object.freeze(copy) : copy;
+    seen.set(obj, result);
+    return { ok: true, value: result };
+  }
+  if (typeof SharedArrayBuffer !== 'undefined' && obj instanceof SharedArrayBuffer) {
+    return { ok: false };
+  }
+
+  ancestors.add(obj);
+  try {
+    if (Array.isArray(obj)) {
+      if (proto !== Array.prototype) return { ok: false };
+      const lenDesc = Object.getOwnPropertyDescriptor(obj, 'length');
+      if (!lenDesc) return { ok: false };
+      // Decline isolation when a non-frozen array has a read-only `length`, OR when a
+      // non-extensible empty array (`Object.preventExtensions([])`, which V8 reports as
+      // frozen) still has a writable `length` that `Object.freeze(copy)` would lose.
+      if ((!isFrozen && !lenDesc.writable) || (isFrozen && lenDesc.writable)) {
+        return { ok: false };
+      }
+      if (Object.getOwnPropertySymbols(obj).length > 0) return { ok: false };
+      const keys = Object.keys(obj);
+      // Standard arrays have only `'length'` as a non-enumerable own property.
+      if (Object.getOwnPropertyNames(obj).length !== keys.length + 1) return { ok: false };
+      const len = obj.length;
+      const copy = new Array<unknown>(len);
+      seen.set(obj, copy);
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        if (key === undefined) continue;
+        const idx = Number(key);
+        if (!Number.isInteger(idx) || idx < 0 || idx >= len || String(idx) !== key) {
+          return { ok: false };
+        }
+        const desc = Object.getOwnPropertyDescriptor(obj, key);
+        if (
+          !desc ||
+          desc.get !== undefined ||
+          desc.set !== undefined ||
+          (!isFrozen && (!desc.writable || !desc.configurable))
+        ) {
+          return { ok: false };
+        }
+        const item = isolateValidatedValue(
+          desc.value,
+          seen,
+          clonedBuffers,
+          ancestors,
+          depth + 1,
+          binaryBudget,
+        );
+        if (!item.ok) return item;
+        copy[idx] = item.value;
+      }
+      return { ok: true, value: Object.isFrozen(obj) ? Object.freeze(copy) : copy };
+    }
+    if (proto === Map.prototype && obj instanceof Map) {
+      if (!hasOnlyStandardOwnProps(obj)) return { ok: false };
+      const copy = new Map<unknown, unknown>();
+      seen.set(obj, copy);
+      for (const [k, v] of obj) {
+        const ik = isolateValidatedValue(
+          k,
+          seen,
+          clonedBuffers,
+          ancestors,
+          depth + 1,
+          binaryBudget,
+        );
+        if (!ik.ok) return ik;
+        const iv = isolateValidatedValue(
+          v,
+          seen,
+          clonedBuffers,
+          ancestors,
+          depth + 1,
+          binaryBudget,
+        );
+        if (!iv.ok) return iv;
+        copy.set(ik.value, iv.value);
+      }
+      return { ok: true, value: Object.isFrozen(obj) ? Object.freeze(copy) : copy };
+    }
+    if (proto === Set.prototype && obj instanceof Set) {
+      if (!hasOnlyStandardOwnProps(obj)) return { ok: false };
+      const copy = new Set<unknown>();
+      seen.set(obj, copy);
+      for (const item of obj) {
+        const ii = isolateValidatedValue(
+          item,
+          seen,
+          clonedBuffers,
+          ancestors,
+          depth + 1,
+          binaryBudget,
+        );
+        if (!ii.ok) return ii;
+        copy.add(ii.value);
+      }
+      return { ok: true, value: Object.isFrozen(obj) ? Object.freeze(copy) : copy };
+    }
+    if (proto !== Object.prototype && proto !== null) {
+      return { ok: false };
+    }
+    if (Object.getOwnPropertySymbols(obj).length > 0) {
+      return { ok: false };
+    }
+    const keys = Object.keys(obj);
+    if (Object.getOwnPropertyNames(obj).length !== keys.length) {
+      return { ok: false };
+    }
+    const copy: Record<string, unknown> =
+      proto === null ? (Object.create(null) as Record<string, unknown>) : {};
+    seen.set(obj, copy);
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      if (key === undefined) continue;
+      const desc = Object.getOwnPropertyDescriptor(obj, key);
+      if (
+        !desc ||
+        desc.get !== undefined ||
+        desc.set !== undefined ||
+        (!isFrozen && (!desc.writable || !desc.configurable))
+      ) {
+        return { ok: false };
+      }
+      const iv = isolateValidatedValue(
+        desc.value,
+        seen,
+        clonedBuffers,
+        ancestors,
+        depth + 1,
+        binaryBudget,
+      );
+      if (!iv.ok) return iv;
+      setOwnDataProperty(copy, key, iv.value);
+    }
+    return { ok: true, value: Object.isFrozen(obj) ? Object.freeze(copy) : copy };
+  } finally {
+    ancestors.delete(obj);
+  }
+}
+
+/**
+ * Snapshot a validated input into a detached copy so in-process caller mutations of
+ * reference-preserving schemas (such as `z.custom` or `z.any().refine`) across an async
+ * `store.claim()` or handler await cannot alter the payload between hashing and handler execution.
+ * Requires exact built-in prototypes, preserves shared object and backing `ArrayBuffer`
+ * references as well as view offsets (bounded to 8 KiB elements per view, 16 KiB cumulative
+ * elements per call, and `MAX_SINGLE_BINARY_ISOLATION_BYTES` / `MAX_TOTAL_BINARY_ISOLATION_BYTES`),
+ * and rejects non-enumerable/symbol/accessor/custom properties, subclasses, `SharedArrayBuffer`,
+ * cycles, and excessive nesting depth (`{ ok: false }`). Non-detachable values run a single-pass
+ * hash verification immediately before invoking the handler.
+ */
+function tryIsolateValidatedInput(value: unknown): IsolateResult {
+  try {
+    return isolateValidatedValue(value, new Map(), new Map(), new Set(), 0, {
+      bytes: 0,
+      elements: 0,
+    });
+  } catch {
+    return { ok: false };
+  }
+}
+
 /**
  * @internal Shared by {@link executeIdempotent} and nested `ctx.capabilities.invoke`.
  * `execute` runs the capability (with the context and options it is given) when the key is new.
@@ -181,11 +941,33 @@ export async function runIdempotent<T>(
   // them exactly as for a call without a key. A stored result is only replayed to a caller
   // that is still allowed to run the capability.
   const parsed = capability.input.safeParse(rawInput);
-  // The hash covers one parse of what the transport received, whatever `rawInput` is.
-  const hashed = 'hashInput' in options ? capability.input.safeParse(options.hashInput) : parsed;
-  if (!parsed.success || !hashed.success || !evaluateAccess(capability.access, ctx.auth).allowed) {
-    const result = await execute(ctx);
+  if (!parsed.success) {
+    const result = await execute(
+      ctx,
+      attachInputValidation({}, { status: 'invalid', capability, issues: parsed.error.issues }),
+    );
     return result.success ? { ...result, replayed: false } : result;
+  }
+
+  const executeWithoutClaim = async (): Promise<IdempotentCapabilityResult<T>> => {
+    // Non-idempotent paths (denied caller, anonymous optional-key caller) never claim or
+    // hash, so pass `parsed.data` directly without cloning or stripping hidden metadata.
+    const result = await execute(
+      ctx,
+      attachInputValidation(
+        {},
+        {
+          status: 'valid',
+          capability,
+          input: parsed.data,
+        },
+      ),
+    );
+    return result.success ? { ...result, replayed: false } : result;
+  };
+
+  if (!evaluateAccess(capability.access, ctx.auth).allowed) {
+    return executeWithoutClaim();
   }
 
   const principal: IdempotencyPrincipal = {
@@ -202,8 +984,7 @@ export async function runIdempotent<T>(
         }),
       );
     }
-    const result = await execute(ctx);
-    return result.success ? { ...result, replayed: false } : result;
+    return executeWithoutClaim();
   }
 
   // `commit: 'transactional'`: refuse before anything runs when the promise cannot be kept.
@@ -220,16 +1001,28 @@ export async function runIdempotent<T>(
     }
   }
 
+  // The hash covers one parse of what the transport received, whatever `rawInput` is.
+  // Skip parsing `hashInput` separately when it is identical to `rawInput`.
+  const distinctHashInput = 'hashInput' in options && !Object.is(options.hashInput, rawInput);
+  let hashedData: unknown;
+  if (distinctHashInput) {
+    const hashed = capability.input.safeParse(options.hashInput);
+    if (!hashed.success) {
+      const result = await execute(ctx);
+      return result.success ? { ...result, replayed: false } : result;
+    }
+    hashedData = hashed.data;
+  } else {
+    hashedData = parsed.data;
+  }
+
   const storeKey = buildIdempotencyStoreKey(canonicalName, principal, key);
   // Version 2 is written by default. Version 1 is written only when the operator opts in for
   // a rolling upgrade (instances still on core 0.8.9 or earlier only recognise version 1).
   const legacyPrimary = writesLegacyHash();
-  let payloadHash: string;
-  try {
-    payloadHash = legacyPrimary
-      ? legacyIdempotencyPayloadHash(hashed.data)
-      : hashIdempotencyPayload(hashed.data);
-  } catch (err) {
+  const computePayloadHash = (data: unknown): string =>
+    legacyPrimary ? legacyIdempotencyPayloadHash(data) : hashIdempotencyPayload(data);
+  const hashErrorFailure = (err: unknown): ExecutionFailure => {
     // Fail closed: an input the hash cannot encode faithfully never runs and never touches
     // the store, so two different inputs can never share a stored result.
     if (err instanceof IdempotencyPayloadError) {
@@ -242,7 +1035,68 @@ export async function runIdempotent<T>(
         capability: canonicalName,
       }),
     );
+  };
+
+  const isolated = tryIsolateValidatedInput(parsed.data);
+  const hashSnapshot = distinctHashInput ? tryIsolateValidatedInput(hashedData) : isolated;
+  const hashData = hashSnapshot.ok ? hashSnapshot.value : hashedData;
+  let payloadHash: string;
+  let executionHash: string;
+  // Inspect non-isolated graphs BEFORE primary hashing so self-replacing getters
+  // (e.g. a getter that replaces itself with a data property on first read) are detected
+  // before `computePayloadHash` invokes them. Cross-version fallback is always deferred
+  // until an actual payload conflict, eliminating eager alternate hashing on fresh/replay calls.
+  const safeAltBeforeHash = !hashSnapshot.ok && isSafeForAlternateHash(hashData);
+  // In v1-primary mode, v1 ignores details that v2 observes (such as symbol keys and
+  // explicit `undefined`), so precompute the fast v2 alternate hash before `await store.claim()`
+  // to prevent mid-claim mutations from matching a different v2 record. In default v2-primary
+  // mode, v2 already distinguishes every field that pure static v1 observes, so deferring v1
+  // to payload-conflict retries avoids all eager legacy work on fresh/replay calls.
+  let eagerV2FallbackHash: string | undefined;
+  try {
+    // Always hash the primary version directly from `hashData` (detached when isolated,
+    // live otherwise) so primary hashing is byte-for-byte identical to direct hashing
+    // with zero proxy overhead or DAG memory blowup.
+    payloadHash = computePayloadHash(hashData);
+    executionHash =
+      !isolated.ok && distinctHashInput ? computePayloadHash(parsed.data) : payloadHash;
+    if (safeAltBeforeHash && legacyPrimary) {
+      eagerV2FallbackHash = alternateHash(hashData, true);
+    }
+  } catch (err) {
+    return hashErrorFailure(err);
   }
+
+  const verify = (_input?: unknown): void => {
+    let current: string;
+    try {
+      current = computePayloadHash(parsed.data);
+    } catch (err) {
+      throw hashErrorFailure(err).error;
+    }
+    if (current !== executionHash) {
+      throw new IdempotencyConflictError('payload', { capability: canonicalName });
+    }
+  };
+  const executionOptions = (opts: ExecuteCapabilityOptions) =>
+    attachInputValidation(
+      opts,
+      isolated.ok
+        ? { status: 'valid', capability, input: isolated.value }
+        : { status: 'valid', capability, input: parsed.data, verify },
+    );
+
+  // Centralized authorization recheck across every replay path (transaction-local pending,
+  // direct store replay, and in-flight wait completion).
+  const replayAuthorized = async (
+    record: Pick<IdempotencyRecord, 'result' | 'correlationId'>,
+  ): Promise<IdempotentCapabilityResult<T>> => {
+    if (!evaluateAccess(capability.access, ctx.auth).allowed) {
+      const result = await execute(ctx, executionOptions({}));
+      return result.success ? { ...result, replayed: false } : result;
+    }
+    return replay(ctx, capability, canonicalName, record);
+  };
   const ttlMs = options.ttlMs ?? capabilityIdempotencyTtlMs(capability);
 
   // Nested inside a transactional parent and sharing its transaction scope: the child's writes
@@ -281,7 +1135,7 @@ export async function runIdempotent<T>(
     }
     const outcome = await pending.result;
     if (outcome.status === 'completed') {
-      return replay(ctx, capability, canonicalName, outcome);
+      return replayAuthorized(outcome);
     }
     if (outcome.status === 'failed') {
       return failure(new IdempotencyAbortedError({ capability: canonicalName }));
@@ -328,7 +1182,28 @@ export async function runIdempotent<T>(
       // (version 2 is domain-separated; both are 64 hex chars), so a second claim with the
       // other version only matches a row of that version — it never lets a version 2 row of
       // another input through.
-      const alternate = alternateHash(hashed.data, legacyPrimary);
+      let alternate: string | undefined;
+      if (hashSnapshot.ok) {
+        alternate = alternateHash(hashSnapshot.value, legacyPrimary);
+      } else if (safeAltBeforeHash) {
+        if (legacyPrimary) {
+          alternate = eagerV2FallbackHash;
+        } else {
+          // Pure static non-isolated graph in v2-primary mode: compute deferred v1 fallback
+          // only on an actual payload conflict, and only if the live input still satisfies
+          // the static guard and matches its pre-claim v2 hash both before and after.
+          try {
+            if (isSafeForAlternateHash(hashData) && computePayloadHash(hashData) === payloadHash) {
+              const candidate = alternateHash(hashData, false);
+              if (computePayloadHash(hashData) === payloadHash) {
+                alternate = candidate;
+              }
+            }
+          } catch {
+            alternate = undefined;
+          }
+        }
+      }
       if (alternate !== undefined) {
         const retried = await store.claim(storeKey, alternate, principal, claimArgs);
         if (retried.status !== 'conflict') {
@@ -352,7 +1227,7 @@ export async function runIdempotent<T>(
   if (claim.status !== 'new') release({ status: 'released' });
 
   if (claim.status === 'replay') {
-    return replay(ctx, capability, canonicalName, claim.record);
+    return replayAuthorized(claim.record);
   }
   if (claim.status === 'conflict') {
     return failure(new IdempotencyConflictError(claim.reason, { capability: canonicalName }));
@@ -366,7 +1241,7 @@ export async function runIdempotent<T>(
         isPlumbusError(err) ? err : new IdempotencyAbortedError({ capability: canonicalName }),
       );
     }
-    return replay(ctx, capability, canonicalName, record);
+    return replayAuthorized(record);
   }
 
   const correlationId = ctx.__runtime?.correlationId ?? randomUUID();
@@ -418,9 +1293,22 @@ export async function runIdempotent<T>(
     if (sharedScope !== undefined) sharedScope.rollbackOnly ??= { reason };
   };
 
+  // Preserve the payload conflict for mutations during claim. Transaction setup can
+  // yield again, so the executor also re-verifies the handler input right before invocation.
+  if (!isolated.ok) {
+    try {
+      verify(parsed.data);
+    } catch (err) {
+      release({ status: 'failed' });
+      await abort();
+      if (isPlumbusError(err)) return failure(err);
+      throw err;
+    }
+  }
+
   let result: CapabilityResult<T>;
   try {
-    result = await execute(execCtx, { beforeCommit: storeInTransaction });
+    result = await execute(execCtx, executionOptions({ beforeCommit: storeInTransaction }));
     // Inside its caller's transaction the call has no commit of its own.
     if (result.success && deferred !== undefined && sharedScope !== undefined) {
       try {
