@@ -1,19 +1,13 @@
 // ── TypeScript / tsx ESM Loader ──
 // - Skips tsx entirely for compiled (`javascriptOnly`) imports.
-// - For ESM apps (`"type": "module"`), registers `tsx/esm/api` upfront once per process
-//   (or per distinct `tsconfig.json`), so Node 22/24/26 never split module identity or
-//   cache pre-tsx resolution failures.
-// - For non-ESM apps (typeless `package.json` or `"type": "commonjs"`), registers a
-//   lightweight ESM-preserving TypeScript loader hook scoped strictly to those app roots
-//   (avoiding `tsx.register()`'s CJS routing, which fails with ERR_REQUIRE_CYCLE_MODULE
-//   on Node 22/24 and ERR_PACKAGE_PATH_NOT_EXPORTED when importing ESM-only SDK packages
-//   like `@plumbus/core` or `@plumbus/voice`).
+// - Registers `tsx/esm/api` upfront once per process (or per distinct `tsconfig.json`), so
+//   Node 22/24/26 never split module identity or cache pre-tsx resolution failures.
+// - `config/app.config.*` of an app without `"type": "module"` is loaded with `tsImport()`.
+//   Such apps rely on tsx for path aliases, JSON imports, `require` and `__dirname`.
 
 import * as fs from 'node:fs';
-import { createRequire, register as registerEsmHooks } from 'node:module';
 import * as path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import { MessageChannel, type MessagePort } from 'node:worker_threads';
+import { pathToFileURL } from 'node:url';
 import * as JSONC from 'jsonc-parser';
 
 const TSX_FALLBACK_ERROR_CODES = new Set([
@@ -34,21 +28,21 @@ interface TsxRegistrationState {
 }
 
 let activeTsx: TsxRegistrationState | null = null;
+let preloadModules: (() => Promise<unknown>) | undefined;
+
+/**
+ * Load modules right before the first app files are, while no hook is active: app files import
+ * `@plumbus/core`, whose several hundred modules would otherwise pass through the hook one by
+ * one. Set by the CLI; the voice worker stays small and does not load all of core.
+ */
+export function preloadBeforeAppFiles(load: () => Promise<unknown>): void {
+  preloadModules = load;
+}
+
 let pendingTsx: {
   tsconfigPath: string | undefined;
   promise: Promise<boolean>;
 } | null = null;
-
-// Scoped ESM-preserving hook state for typeless / non-ESM app roots.
-const typelessRoots = new Set<string>();
-let typelessSyncHookInstalled = false;
-let typelessAsyncSetup: Promise<MessagePort | null> | null = null;
-let cachedEsbuildTransform:
-  | ((
-      input: string,
-      options: { loader: 'ts' | 'tsx'; format: 'esm'; target: string; sourcefile: string },
-    ) => { code: string })
-  | null = null;
 
 /** True when the current Node.js runtime supports native TypeScript type-stripping. */
 export function hasNativeTypeStripping(): boolean {
@@ -163,229 +157,6 @@ export function isTsxRegistered(appRoot?: string): boolean {
   return isTsxActiveForTsconfig(findTsconfigPath(appRoot));
 }
 
-function resolveEsbuildPath(): string | null {
-  try {
-    const req = createRequire(import.meta.url);
-    const tsxPkg = req.resolve('tsx/package.json');
-    return createRequire(tsxPkg).resolve('esbuild');
-  } catch {
-    try {
-      return createRequire(import.meta.url).resolve('esbuild');
-    } catch {
-      return null;
-    }
-  }
-}
-
-function resolveRelativeTsTarget(parentUrl: string, specifier: string): string | null {
-  if (!specifier.startsWith('./') && !specifier.startsWith('../')) return null;
-  const qIdx = specifier.search(/[?#]/);
-  const bare = qIdx === -1 ? specifier : specifier.slice(0, qIdx);
-  const suffix = qIdx === -1 ? '' : specifier.slice(qIdx);
-  const parentDir = path.dirname(fileURLToPath(parentUrl));
-  const candidate = path.resolve(parentDir, bare);
-  const stat = fs.statSync(candidate, { throwIfNoEntry: false });
-  if (stat?.isFile()) return null;
-
-  const tries = bare.endsWith('.js')
-    ? [`${candidate.slice(0, -3)}.ts`, `${candidate.slice(0, -3)}.tsx`]
-    : bare.endsWith('.mjs')
-      ? [`${candidate.slice(0, -4)}.mts`]
-      : [
-          `${candidate}.ts`,
-          `${candidate}.tsx`,
-          `${candidate}.js`,
-          path.join(candidate, 'index.ts'),
-          path.join(candidate, 'index.tsx'),
-          path.join(candidate, 'index.js'),
-        ];
-  for (const target of tries) {
-    const targetStat = fs.statSync(target, { throwIfNoEntry: false });
-    if (targetStat?.isFile()) {
-      return `${pathToFileURL(target).href}${suffix}`;
-    }
-  }
-  return null;
-}
-
-function isUnderAnyTypelessRoot(url: string): boolean {
-  if (!url.startsWith('file://') || url.includes('/node_modules/')) return false;
-  for (const prefix of typelessRoots) {
-    if (url.startsWith(prefix)) return true;
-  }
-  return false;
-}
-
-function toRootPrefix(rootDir: string): string {
-  const href = pathToFileURL(path.resolve(rootDir)).href;
-  return href.endsWith('/') ? href : `${href}/`;
-}
-
-async function ensureTypelessEsmHook(appRoot: string): Promise<boolean> {
-  const rootPrefix = toRootPrefix(appRoot);
-  if (typelessRoots.has(rootPrefix)) return true;
-
-  const esbuildPath = resolveEsbuildPath();
-  if (!esbuildPath) return false;
-
-  // Prefer Node's synchronous registerHooks (Node 22.15+, 24+, 26+) to avoid worker-thread
-  // overhead and DEP0205 warnings. Fall back to module.register() on Node 22.12–22.14.
-  const moduleBuiltin = (await import('node:module')) as {
-    registerHooks?: (hooks: {
-      resolve?: (
-        specifier: string,
-        context: { parentURL?: string },
-        nextResolve: (s: string, c?: { parentURL?: string }) => { url: string },
-      ) => { url: string; shortCircuit?: boolean };
-      load?: (
-        url: string,
-        context: { format?: string },
-        nextLoad: (u: string, c?: { format?: string }) => { format: string; source?: unknown },
-      ) => { format: string; source?: unknown; shortCircuit?: boolean };
-    }) => void;
-  };
-
-  if (typeof moduleBuiltin.registerHooks === 'function') {
-    if (!cachedEsbuildTransform) {
-      const esbuild = createRequire(import.meta.url)(esbuildPath) as {
-        transformSync: NonNullable<typeof cachedEsbuildTransform>;
-      };
-      cachedEsbuildTransform = esbuild.transformSync;
-    }
-    typelessRoots.add(rootPrefix);
-    if (!typelessSyncHookInstalled) {
-      const transformSync = cachedEsbuildTransform;
-      moduleBuiltin.registerHooks({
-        resolve(specifier, context, nextResolve) {
-          if (context.parentURL && isUnderAnyTypelessRoot(context.parentURL)) {
-            const resolved = resolveRelativeTsTarget(context.parentURL, specifier);
-            if (resolved) {
-              return { url: resolved, shortCircuit: true };
-            }
-          }
-          return nextResolve(specifier, context);
-        },
-        load(url, context, nextLoad) {
-          if (isUnderAnyTypelessRoot(url)) {
-            const cleanUrl = url.split(/[?#]/, 1)[0] ?? url;
-            if (
-              cleanUrl.endsWith('.ts') ||
-              cleanUrl.endsWith('.mts') ||
-              cleanUrl.endsWith('.tsx')
-            ) {
-              const filePath = fileURLToPath(cleanUrl);
-              const source = fs.readFileSync(filePath, 'utf-8');
-              const loader = cleanUrl.endsWith('.tsx') ? 'tsx' : 'ts';
-              const out = transformSync(source, {
-                loader,
-                format: 'esm',
-                target: 'node22',
-                sourcefile: filePath,
-              });
-              return { format: 'module', source: out.code, shortCircuit: true };
-            }
-          }
-          return nextLoad(url, context);
-        },
-      });
-      typelessSyncHookInstalled = true;
-    }
-    return true;
-  }
-
-  // Node 22.12–22.14: register an async hook once and update its root list over a MessagePort.
-  if (!typelessAsyncSetup) {
-    typelessAsyncSetup = (async (): Promise<MessagePort | null> => {
-      const { port1, port2 } = new MessageChannel();
-      const esbuildUrl = pathToFileURL(esbuildPath).href;
-      const hookSrc = `
-        import fs from "node:fs";
-        import path from "node:path";
-        import { fileURLToPath, pathToFileURL } from "node:url";
-        import { transformSync } from ${JSON.stringify(esbuildUrl)};
-
-        const roots = new Set();
-        export function initialize(data) {
-          const port = data.port;
-          port.on("message", (msg) => {
-            if (msg && typeof msg.addRoot === "string") {
-              roots.add(msg.addRoot);
-              port.postMessage({ ack: msg.id });
-            }
-          });
-          port.unref();
-        }
-        function isUnderRoot(url) {
-          if (!url || !url.startsWith("file://") || url.includes("/node_modules/")) return false;
-          for (const prefix of roots) {
-            if (url.startsWith(prefix)) return true;
-          }
-          return false;
-        }
-        export async function resolve(specifier, context, nextResolve) {
-          if ((specifier.startsWith("./") || specifier.startsWith("../")) && context.parentURL && isUnderRoot(context.parentURL)) {
-            const qIdx = specifier.search(/[?#]/);
-            const bare = qIdx === -1 ? specifier : specifier.slice(0, qIdx);
-            const suffix = qIdx === -1 ? "" : specifier.slice(qIdx);
-            const parentDir = path.dirname(fileURLToPath(context.parentURL));
-            const candidate = path.resolve(parentDir, bare);
-            const stat = fs.statSync(candidate, { throwIfNoEntry: false });
-            if (!stat || !stat.isFile()) {
-              const tries = bare.endsWith(".js")
-                ? [candidate.slice(0, -3) + ".ts", candidate.slice(0, -3) + ".tsx"]
-                : bare.endsWith(".mjs")
-                  ? [candidate.slice(0, -4) + ".mts"]
-                  : [candidate + ".ts", candidate + ".tsx", candidate + ".js", path.join(candidate, "index.ts"), path.join(candidate, "index.tsx"), path.join(candidate, "index.js")];
-              for (const t of tries) {
-                const st = fs.statSync(t, { throwIfNoEntry: false });
-                if (st && st.isFile()) {
-                  return { url: pathToFileURL(t).href + suffix, shortCircuit: true };
-                }
-              }
-            }
-          }
-          return nextResolve(specifier, context);
-        }
-        export async function load(url, context, nextLoad) {
-          if (isUnderRoot(url)) {
-            const cleanUrl = url.split(/[?#]/, 1)[0] ?? url;
-            if (cleanUrl.endsWith(".ts") || cleanUrl.endsWith(".mts") || cleanUrl.endsWith(".tsx")) {
-              const filePath = fileURLToPath(cleanUrl);
-              const source = fs.readFileSync(filePath, "utf-8");
-              const loader = cleanUrl.endsWith(".tsx") ? "tsx" : "ts";
-              const out = transformSync(source, { loader, format: "esm", target: "node22", sourcefile: filePath });
-              return { format: "module", source: out.code, shortCircuit: true };
-            }
-          }
-          return nextLoad(url, context);
-        }
-      `;
-      registerEsmHooks(`data:text/javascript,${encodeURIComponent(hookSrc)}`, {
-        data: { port: port2 },
-        transferList: [port2],
-      });
-      port1.unref();
-      return port1;
-    })();
-  }
-
-  const port = await typelessAsyncSetup;
-  if (!port) return false;
-  const msgId = rootPrefix;
-  await new Promise<void>((resolveAck) => {
-    const onMessage = (msg: { ack?: string }) => {
-      if (msg?.ack === msgId) {
-        port.off('message', onMessage);
-        resolveAck();
-      }
-    };
-    port.on('message', onMessage);
-    port.postMessage({ addRoot: rootPrefix, id: msgId });
-  });
-  typelessRoots.add(rootPrefix);
-  return true;
-}
-
 /**
  * Ensure `tsx/esm/api` is registered for `appRoot`.
  * Idempotent across `loadAppConfig`, `discoverResources`, and `loadServerExtensions`:
@@ -434,24 +205,12 @@ export async function ensureTsxRegistered(appRoot: string = process.cwd()): Prom
 }
 
 /**
- * Upfront loader preparation for a batch of discovered files.
- * - For ESM apps (`"type": "module"`), registers `tsx/esm/api` once upfront before the first
- *   import (including mixed `.js` → `.ts` apps) so Node's ESM module cache never splits
- *   module identity or caches pre-tsx resolution failures.
- * - For non-ESM apps (no `"type": "module"`), ensures `tsx.register()` is inactive and
- *   activates the scoped ESM-preserving TypeScript hook for `appRoot` so `.ts` files,
- *   `.js` → `.ts` and extensionless imports load as native ESM with single module identity on Node 22/24/26.
+ * Prepare the loader for a batch of discovered files: registers `tsx/esm/api` once before the
+ * first import (including mixed `.js` → `.ts` apps), so Node's ESM module cache never splits
+ * module identity or caches pre-tsx resolution failures.
  */
 export async function prepareTsLoader(appRoot: string): Promise<boolean> {
-  // App files import `@plumbus/core`. Loading it before the hook is active keeps its several
-  // hundred modules from passing through the hook one by one.
-  if (!activeTsx) await import('../index.js');
-  if (!isNearestPackageEsm(appRoot)) {
-    if (activeTsx) {
-      await resetTsxLoader();
-    }
-    return ensureTypelessEsmHook(appRoot);
-  }
+  if (!activeTsx) await preloadModules?.();
   return ensureTsxRegistered(appRoot);
 }
 
@@ -463,14 +222,11 @@ export interface ImportModuleOptions {
 }
 
 /**
- * Dynamically import an ESM `.js` or `.ts` module.
+ * Dynamically import a `.js` or `.ts` module.
  * - Compiled (`javascriptOnly`) imports always use Node's native loader without any TS hook.
- * - ESM (`"type": "module"`) apps register `tsx` upfront once per tsconfig, also when they
- *   contain only JavaScript: such code may rely on it for extensionless and directory
+ * - Everything else goes through `tsx`, registered once per tsconfig, also when the app
+ *   contains only JavaScript: such code may rely on it for extensionless and directory
  *   imports, `tsconfig` path aliases, and JSON imports without an attribute.
- * - Non-ESM (typeless or `"type": "commonjs"`) apps activate a scoped ESM-preserving TS
- *   hook for `appRoot`, avoiding CJS routing and duplicate
- *   evaluation across Node 22, 24, and 26.
  */
 export async function importModuleWithTsxFallback(
   filePath: string,
@@ -478,25 +234,24 @@ export async function importModuleWithTsxFallback(
   options: ImportModuleOptions = {},
 ): Promise<Record<string, unknown>> {
   const fileUrl = pathToFileURL(filePath).href;
-  if (options.javascriptOnly) {
-    return (await import(fileUrl)) as Record<string, unknown>;
-  }
-
-  const isEsm = isNearestPackageEsm(filePath);
-
-  if (isEsm) {
-    if (!options.prechecked) await ensureTsxRegistered(appRoot);
-    return (await import(fileUrl)) as Record<string, unknown>;
-  }
-
-  // Non-ESM package (no `"type": "module"`): keep global `tsx.register()` off and use the
-  // scoped ESM-preserving TS hook so imports of ESM-only packages (`@plumbus/core`,
-  // `@plumbus/voice`) and `.js` → `.ts` barrels work natively with single module identity.
-  if (activeTsx) {
-    await resetTsxLoader();
-  }
-  if (!options.prechecked) await ensureTypelessEsmHook(appRoot);
+  if (!options.javascriptOnly && !options.prechecked) await ensureTsxRegistered(appRoot);
   return (await import(fileUrl)) as Record<string, unknown>;
+}
+
+/**
+ * Import `config/app.config.*`. An app without `"type": "module"` is loaded in an isolated
+ * `tsImport()` scope, which accepts ESM syntax there without registering a global hook.
+ */
+export async function importAppConfigModule(
+  filePath: string,
+  appRoot: string,
+  options: Pick<ImportModuleOptions, 'javascriptOnly'> = {},
+): Promise<Record<string, unknown>> {
+  if (options.javascriptOnly || isNearestPackageEsm(filePath)) {
+    return importModuleWithTsxFallback(filePath, appRoot, options);
+  }
+  const { tsImport } = await import('tsx/esm/api');
+  return (await tsImport(pathToFileURL(filePath).href, import.meta.url)) as Record<string, unknown>;
 }
 
 /** Unregister any active `tsx` hook. Intended for test isolation. */

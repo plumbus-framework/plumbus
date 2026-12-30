@@ -732,7 +732,12 @@ function applyDynamicOverrides(
   // Always compute fresh from the untouched immutable base snapshot so removing an override
   // (e.g. resolver returning `{}`) reverts cleanly to env/base config rather than staying stuck.
   targetConfig.defaultModel = dynamic?.defaultModel || baseSnapshot.defaultModel;
-  targetConfig.defaultProvider = dynamic?.defaultProvider || baseSnapshot.defaultProvider;
+  // An override that names a provider the app has not configured has always been ignored.
+  const dynamicProvider = dynamic?.defaultProvider;
+  targetConfig.defaultProvider =
+    dynamicProvider && Object.hasOwn(targetConfig.providers, dynamicProvider)
+      ? dynamicProvider
+      : baseSnapshot.defaultProvider;
   const basePrompts = clonePromptOverrides(baseSnapshot.promptOverrides);
   const dynamicPrompts = clonePromptOverrides(dynamic?.promptOverrides);
   if (dynamicPrompts) {

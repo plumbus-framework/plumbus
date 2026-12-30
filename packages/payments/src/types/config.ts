@@ -314,7 +314,7 @@ export interface NormalizedPaymentsConfig {
     allowPromotionCodes: boolean;
     automaticTax: boolean;
     prorate: boolean;
-    entitlementCacheMs: number;
+    entitlementCacheMs?: number;
   } | null;
   urls: {
     onboardingReturn: string | null;

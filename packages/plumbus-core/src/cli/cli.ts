@@ -3,6 +3,7 @@
 
 import { createRequire } from 'node:module';
 import { Command } from 'commander';
+import { preloadBeforeAppFiles } from '../runtime/ts-loader.js';
 import { registerLazyCommands } from './lazy-commands.js';
 import { assertInsidePlumbusProject, commandRequiresProject } from './utils.js';
 
@@ -17,6 +18,7 @@ function getVersion(): string {
 }
 
 export function createCli(): Command {
+  preloadBeforeAppFiles(() => import('../index.js'));
   const program = new Command();
 
   program

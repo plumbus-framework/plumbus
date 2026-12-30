@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { z } from 'zod';
 import { DataValidationError } from '../errors/index.js';
-import { importModuleWithTsxFallback } from '../runtime/ts-loader.js';
+import { importAppConfigModule } from '../runtime/ts-loader.js';
 import type { PlumbusConfig } from '../types/config.js';
 import { type ConfigLoadOptions, loadConfig } from './loader.js';
 import { mergeConfig, parseConfigOverrides } from './overrides.js';
@@ -22,10 +22,9 @@ export async function loadAppConfig(
   for (const extension of moduleOptions.javascriptOnly ? ['js', 'mjs'] : ['ts', 'js', 'mjs']) {
     const path = resolve(root, `config/app.config.${extension}`);
     if (!existsSync(path)) continue;
-    // Compiled voice workers load JavaScript natively (never loading tsx). ESM TypeScript
-    // apps register tsx upfront once per tsconfig; non-ESM apps try native import first
-    // and fall back to tsImport only when needed.
-    const module = await importModuleWithTsxFallback(path, root, {
+    // Compiled voice workers load JavaScript natively (never loading tsx). Everywhere else
+    // every extension goes through tsx, so a .js config may import .ts siblings.
+    const module = await importAppConfigModule(path, root, {
       javascriptOnly: moduleOptions.javascriptOnly,
     });
     const exports = z

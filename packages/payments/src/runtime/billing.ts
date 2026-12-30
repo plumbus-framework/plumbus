@@ -573,7 +573,7 @@ export function createBillingHelpers(runtime: PaymentsRuntime, platform: Platfor
       feature: string,
       owner?: Omit<BillingOwner, 'tenantId'>,
     ): Promise<boolean> {
-      if (requireBilling().entitlementCacheMs > 0) {
+      if ((requireBilling().entitlementCacheMs ?? 0) > 0) {
         const loaded = await loadEntitlementsForContext(ctx, runtime, owner);
         return loaded.features.has(feature);
       }

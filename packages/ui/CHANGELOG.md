@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- **`dedupeQueries` no longer shares requests on the server.** Generated clients share concurrent identical GETs only in the browser; during server rendering each caller sends its own, so one user's response cannot reach another.
 - **Same-token bearer `refreshSession()` coalescing and generation guards.** Concurrent bearer `refreshSession()` calls for the same stored token now coalesce into a single in-flight request, while monotonic generation counters and token-identity checks across bearer (`login`, `logout`, `setStoredToken`, `clearStoredToken`, `refreshSession`) and session (`loadSession`, `login`, `logout`, CSRF updates) transports prevent delayed responses from restoring logged-out credentials, stale CSRF tokens, or previous-user React auth state.
 
 ## 0.9.2 — 2026-12-11

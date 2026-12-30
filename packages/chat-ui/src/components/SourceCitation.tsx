@@ -1,8 +1,6 @@
 'use client';
 
-import { memo } from 'react';
-
-export const SourceCitation = memo(function SourceCitation({
+export function SourceCitation({
   label,
   url,
 }: {
@@ -17,4 +15,4 @@ export const SourceCitation = memo(function SourceCitation({
     );
   }
   return <span className="text-xs opacity-70">{label}</span>;
-});
+}

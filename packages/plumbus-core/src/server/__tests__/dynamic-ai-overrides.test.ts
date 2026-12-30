@@ -144,6 +144,27 @@ describe('wrapAIServiceWithDynamicOverrides (real AIService integration)', () =>
     expect(classifyBaseConfig.defaultModel).toBe('base-model');
   });
 
+  it('ignores an override of the default provider that the app has not configured', async () => {
+    const complete = vi.fn(async (req: { model?: string }) => ({
+      content: JSON.stringify({ text: 'ok' }),
+      model: req.model ?? '',
+      usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+    }));
+    const baseConfig = {
+      providers: { openai: { name: 'openai', complete } as any },
+      defaultProvider: 'openai',
+      defaultModel: 'base-model',
+    };
+    const wrapped = wrapAIServiceWithDynamicOverrides(
+      createAIService(baseConfig),
+      baseConfig,
+      async () => ({ defaultProvider: 'not-configured' }),
+      {} as any,
+    );
+    await wrapped.withContext({ tenantId: 't1' }).generate({ prompt: 'hi', input: {} });
+    expect(complete).toHaveBeenCalledTimes(1);
+  });
+
   it('deep-clones cached promptOverrides entries and nested reasoning settings during TTL', async () => {
     const seenRequests: Array<{ model?: string; reasoning?: unknown }> = [];
     const provider = {

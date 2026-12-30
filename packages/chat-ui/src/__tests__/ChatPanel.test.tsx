@@ -5,10 +5,10 @@ import { act, createElement, memo, Profiler, startTransition } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ChatInput } from '../components/ChatInput.js';
-import { ChatMessages } from '../components/ChatMessages.js';
+import { ChatInput as PublicChatInput, MemoChatInput as ChatInput } from '../components/ChatInput.js';
+import { ChatMessages as PublicChatMessages, MemoChatMessages as ChatMessages } from '../components/ChatMessages.js';
 import { ChatPanel } from '../components/ChatPanel.js';
-import { ConfirmationDialog } from '../components/ConfirmationDialog.js';
+import { ConfirmationDialog as PublicConfirmationDialog, MemoConfirmationDialog as ConfirmationDialog } from '../components/ConfirmationDialog.js';
 import { useChat } from '../hooks/useChat.js';
 
 function createControlledSseStream() {
@@ -3363,5 +3363,23 @@ describe('ChatPanel & streaming performance / edge cases', () => {
       expect(current().status).toBe('error');
       expect(current().lastConfirmResult?.actionId).toBe('A1');
     });
+  });
+});
+
+describe('exported components', () => {
+  it('are plain functions that show a message list changed in place', async () => {
+    for (const component of [PublicChatInput, PublicChatMessages, PublicConfirmationDialog]) {
+      expect(typeof component).toBe('function');
+    }
+    const host = document.createElement('div');
+    const hostRoot = createRoot(host);
+    const messages = [{ role: 'user' as const, content: 'one' }];
+    const show = () => act(async () => hostRoot.render(createElement(PublicChatMessages, { messages })));
+    await show();
+    messages.push({ role: 'user', content: 'two' });
+    if (messages[0]) messages[0].content = 'edited';
+    await show();
+    expect(host.textContent).toBe('editedtwo');
+    await act(async () => hostRoot.unmount());
   });
 });
