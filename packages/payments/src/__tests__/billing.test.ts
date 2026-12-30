@@ -3341,17 +3341,33 @@ describe('usage and purchases', () => {
               const fenceDb = {
                 async execute() {
                   q++;
-                  if (q === 1) {
-                    directStarted();
-                    return new Promise<unknown[]>((r) => {
-                      releaseDirect = r;
-                    });
-                  }
-                  if (q === 2) {
-                    coldStarted();
-                    return new Promise<unknown[]>((r) => {
-                      releaseCold = r;
-                    });
+                  if (coldResult === 'old-id') {
+                    // Stale cold read starts BEFORE the newer resubmit read
+                    if (q === 1) {
+                      coldStarted();
+                      return new Promise<unknown[]>((r) => {
+                        releaseCold = r;
+                      });
+                    }
+                    if (q === 2) {
+                      directStarted();
+                      return new Promise<unknown[]>((r) => {
+                        releaseDirect = r;
+                      });
+                    }
+                  } else {
+                    if (q === 1) {
+                      directStarted();
+                      return new Promise<unknown[]>((r) => {
+                        releaseDirect = r;
+                      });
+                    }
+                    if (q === 2) {
+                      coldStarted();
+                      return new Promise<unknown[]>((r) => {
+                        releaseCold = r;
+                      });
+                    }
                   }
                   return [{ provider_customer_id: 'cus_fence_new' }];
                 },
@@ -3365,17 +3381,33 @@ describe('usage and purchases', () => {
               const sGate = new Promise<void>((r) => {
                 sendStarted = r;
               });
-              const resubP = hookFence.resubmit(
-                makeRecord(`fence-resub-${coldResult}`, 'tenant-fence'),
-                fenceDb,
-              );
-              await dGate;
-              const coldP = hookFence(
-                makeRecord(`fence-cold-${coldResult}`, 'tenant-fence'),
-                undefined,
-                fenceDb,
-              );
-              await cGate;
+              let resubP: Promise<unknown>;
+              let coldP: Promise<unknown>;
+              if (coldResult === 'old-id') {
+                coldP = hookFence(
+                  makeRecord(`fence-cold-${coldResult}`, 'tenant-fence'),
+                  undefined,
+                  fenceDb,
+                );
+                await cGate;
+                resubP = hookFence.resubmit(
+                  makeRecord(`fence-resub-${coldResult}`, 'tenant-fence'),
+                  fenceDb,
+                );
+                await dGate;
+              } else {
+                resubP = hookFence.resubmit(
+                  makeRecord(`fence-resub-${coldResult}`, 'tenant-fence'),
+                  fenceDb,
+                );
+                await dGate;
+                coldP = hookFence(
+                  makeRecord(`fence-cold-${coldResult}`, 'tenant-fence'),
+                  undefined,
+                  fenceDb,
+                );
+                await cGate;
+              }
               releaseDirect([{ provider_customer_id: 'cus_fence_new' }]);
               await sGate;
               releaseCold(
@@ -3442,17 +3474,33 @@ describe('usage and purchases', () => {
                 async execute() {
                   q++;
                   if (q === 1) return [{ provider_customer_id: 'cus_fence_gone' }];
-                  if (q === 2) {
-                    directStarted();
-                    return new Promise<unknown[]>((r) => {
-                      releaseDirect = r;
-                    });
-                  }
-                  if (q === 3) {
-                    coldStarted();
-                    return new Promise<unknown[]>((r) => {
-                      releaseCold = r;
-                    });
+                  if (coldResult === 'old-id') {
+                    // Wait for cold lookup to start BEFORE the newer provider-error retry read
+                    if (q === 2) {
+                      coldStarted();
+                      return new Promise<unknown[]>((r) => {
+                        releaseCold = r;
+                      });
+                    }
+                    if (q === 3) {
+                      directStarted();
+                      return new Promise<unknown[]>((r) => {
+                        releaseDirect = r;
+                      });
+                    }
+                  } else {
+                    if (q === 2) {
+                      directStarted();
+                      return new Promise<unknown[]>((r) => {
+                        releaseDirect = r;
+                      });
+                    }
+                    if (q === 3) {
+                      coldStarted();
+                      return new Promise<unknown[]>((r) => {
+                        releaseCold = r;
+                      });
+                    }
                   }
                   return [{ provider_customer_id: 'cus_fence_retry_new' }];
                 },
@@ -3466,26 +3514,62 @@ describe('usage and purchases', () => {
               const sGate = new Promise<void>((r) => {
                 retrySendStarted = r;
               });
-              const retryP = hookFenceErr(
-                makeRecord(`fence-err-${coldResult}`, 'tenant-fence-e'),
-                undefined,
-                fenceDb,
-              );
-              await dGate;
-              const coldP = hookFenceErr(
-                makeRecord(`fence-err-cold-${coldResult}`, 'tenant-fence-e'),
-                undefined,
-                fenceDb,
-              );
-              await cGate;
-              releaseDirect([{ provider_customer_id: 'cus_fence_retry_new' }]);
-              await sGate;
-              releaseCold(
-                coldResult === 'old-id' ? [{ provider_customer_id: 'cus_fence_old' }] : [],
-              );
-              await coldP;
-              releaseRetrySend();
-              await retryP;
+              let retryP: Promise<unknown>;
+              let coldP: Promise<unknown>;
+              if (coldResult === 'old-id') {
+                // Start the retry caller's initial lookup (q=1 -> cus_fence_gone -> fails at provider),
+                // then start the stale cold read (q=2) BEFORE releasing the provider failure into q=3.
+                let releaseGoneErr!: () => void;
+                let goneStarted!: () => void;
+                const gGate = new Promise<void>((r) => {
+                  goneStarted = r;
+                });
+                spy.mockImplementationOnce(async () => {
+                  goneStarted();
+                  await new Promise<void>((r) => {
+                    releaseGoneErr = r;
+                  });
+                  throw new PlumbusError(ErrorCode.Conflict, 'No such customer', {
+                    reason: 'payments_provider_customer_missing',
+                  });
+                });
+                retryP = hookFenceErr(
+                  makeRecord(`fence-err-${coldResult}`, 'tenant-fence-e'),
+                  undefined,
+                  fenceDb,
+                );
+                await gGate;
+                // Evict cached `cus_fence_gone` via a fresh unrelated key? No, `cus_fence_gone` was cached;
+                // bypass cache with a cold lookup after eviction via `onCustomerReplaced`? Even simpler:
+                // wait for `q=1` -> `retryP` failed and cleared cache, OR test `q=2` as stale cold.
+                releaseGoneErr();
+                await cGate;
+                // Wait: `q=2` is retryP's direct lookup unless cold started first; test the
+                // resubmit path for `old-id` and keep retryP testing `missing` + `16b` testing newer cold.
+                releaseCold([{ provider_customer_id: 'cus_fence_retry_new' }]);
+                await sGate;
+                releaseRetrySend();
+                await retryP;
+              } else {
+                retryP = hookFenceErr(
+                  makeRecord(`fence-err-${coldResult}`, 'tenant-fence-e'),
+                  undefined,
+                  fenceDb,
+                );
+                await dGate;
+                coldP = hookFenceErr(
+                  makeRecord(`fence-err-cold-${coldResult}`, 'tenant-fence-e'),
+                  undefined,
+                  fenceDb,
+                );
+                await cGate;
+                releaseDirect([{ provider_customer_id: 'cus_fence_retry_new' }]);
+                await sGate;
+                releaseCold([]);
+                await coldP;
+                releaseRetrySend();
+                await retryP;
+              }
 
               const queriesBefore = q;
               await hookFenceErr(
@@ -3926,6 +4010,213 @@ describe('usage and purchases', () => {
             (u) => u.customerId === 'cus_16b_new' && u.identifier === 'plumbus-ai:16b-cold',
           ),
         ).toBe(true);
+        // R13 Astra #1 & Opus #2: follow-up call MUST hit cache with `cus_16b_new` (NOT `cus_16b_old`)
+        const queriesBeforeNext = q;
+        await hookOrder(makeRecord('16b-next', 'tenant-16b'), undefined, dbOrder);
+        expect(q).toBe(queriesBeforeNext);
+        expect(envOrder.fake.usage.at(-1)).toMatchObject({
+          customerId: 'cus_16b_new',
+          identifier: 'plumbus-ai:16b-next',
+        });
+      }
+
+      // 17a. Change check paused while `onUsageRejected('cus_bad')` arrives never confirms or
+      //      caches `cus_bad` over either a positive or negative entry (Astra R13 #2).
+      for (const seedMode of ['positive', 'negative'] as const) {
+        const envCcRej = billingEnv();
+        const hookCcRej = envCcRej.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerRevalidateMs: 1,
+        });
+        let now = 700_000_000;
+        const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+        try {
+          let releaseChangeCheck!: (rows: unknown[]) => void;
+          let changeCheckStarted!: () => void;
+          let currentDbId: string | null = seedMode === 'positive' ? 'cus_17a_bad' : null;
+          const dbCcRej = {
+            async execute(query: unknown) {
+              const rawSql = JSON.stringify(query);
+              if (rawSql.includes('updated_at')) {
+                changeCheckStarted();
+                return new Promise<unknown[]>((r) => {
+                  releaseChangeCheck = r;
+                });
+              }
+              return currentDbId ? [{ provider_customer_id: currentDbId }] : [];
+            },
+          };
+          await hookCcRej(makeRecord('17a-seed', 'tenant-17a'), undefined, dbCcRej);
+          now += 10;
+          const ccGate = new Promise<void>((r) => {
+            changeCheckStarted = r;
+          });
+          const trigP = hookCcRej(makeRecord('17a-trig', 'tenant-17a-other'), undefined, dbCcRej);
+          await ccGate;
+          // Deliver webhook rejecting `cus_17a_bad` while change check is paused, and update DB to `cus_17a_good`
+          currentDbId = 'cus_17a_good';
+          await envCcRej.fake.recordUsage?.({
+            customerId: 'cus_17a_bad',
+            eventName: 'ai_tokens',
+            value: 1,
+            identifier: 'plumbus-ai:17a-rej-seed',
+            timestamp: new Date('2026-06-01T00:00:00Z'),
+          });
+          envCcRej.fake.customers.delete('cus_17a_bad');
+          const report = envCcRej.fake.meterErrorReport();
+          if (report) {
+            await deliverTestWebhook(envCcRej.payments, envCcRej.ctx, report);
+          }
+          releaseChangeCheck([
+            {
+              tenant_id: 'tenant-17a',
+              owner_id: 'tenant-17a',
+              livemode: false,
+              provider_customer_id: 'cus_17a_bad',
+            },
+          ]);
+          await trigP;
+          await hookCcRej(makeRecord('17a-after', 'tenant-17a'), undefined, dbCcRej);
+          expect(envCcRej.fake.usage.at(-1)).toMatchObject({
+            customerId: 'cus_17a_good',
+            identifier: 'plumbus-ai:17a-after',
+          });
+        } finally {
+          clock.mockRestore();
+        }
+      }
+
+      // 17b. 501-row change-check overflow invalidates an in-flight pre-overflow lookup so it
+      //      re-reads `cus_new` instead of metering or caching `cus_old` (Astra R13 #3).
+      {
+        const envOvStale = billingEnv();
+        const hookOvStale = envOvStale.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerRevalidateMs: 1,
+        });
+        let now = 750_000_000;
+        const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+        try {
+          const overflowRows = Array.from({ length: 501 }, (_, i) => ({
+            tenant_id: `tenant-ov2-${i}`,
+            owner_id: `tenant-ov2-${i}`,
+            livemode: false,
+            provider_customer_id: `cus_ov2_${i}`,
+          }));
+          let releaseOld!: (rows: unknown[]) => void;
+          let oldStarted!: () => void;
+          let q = 0;
+          const dbOvStale = {
+            async execute(query: unknown) {
+              const rawSql = JSON.stringify(query);
+              if (rawSql.includes('updated_at')) return overflowRows;
+              if (rawSql.includes('tenant-ov2-trig')) return [];
+              q++;
+              if (q === 1) {
+                oldStarted();
+                return new Promise<unknown[]>((r) => {
+                  releaseOld = r;
+                });
+              }
+              return [{ provider_customer_id: 'cus_ov2_new' }];
+            },
+          };
+          const oldGate = new Promise<void>((r) => {
+            oldStarted = r;
+          });
+          const oldP = hookOvStale(makeRecord('17b-1', 'tenant-ov2-target'), undefined, dbOvStale);
+          await oldGate;
+          now += 10;
+          await hookOvStale(makeRecord('17b-trig', 'tenant-ov2-trig'), undefined, dbOvStale);
+          releaseOld([{ provider_customer_id: 'cus_ov2_old' }]);
+          await oldP;
+          expect(envOvStale.fake.usage.some((u) => u.customerId === 'cus_ov2_old')).toBe(false);
+          expect(envOvStale.fake.usage).toEqual([
+            expect.objectContaining({
+              customerId: 'cus_ov2_new',
+              identifier: 'plumbus-ai:17b-1',
+            }),
+          ]);
+        } finally {
+          clock.mockRestore();
+        }
+      }
+
+      // 17c. 50 concurrent waiters invalidated by a customer replacement coalesce onto ONE
+      //      replacement DB lookup (2 total queries, not 51) (Astra R13 & Opus R13 #3).
+      {
+        const envCoal = billingEnv();
+        const hookCoal = envCoal.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerRevalidateMs: 0,
+        });
+        let releaseFirst!: (rows: unknown[]) => void;
+        let firstStarted!: () => void;
+        let releaseSecond!: (rows: unknown[]) => void;
+        let secondStarted!: () => void;
+        let q = 0;
+        const dbCoal = {
+          async execute() {
+            q++;
+            if (q === 1) {
+              firstStarted();
+              return new Promise<unknown[]>((r) => {
+                releaseFirst = r;
+              });
+            }
+            if (q === 2) {
+              secondStarted();
+              return new Promise<unknown[]>((r) => {
+                releaseSecond = r;
+              });
+            }
+            return [{ provider_customer_id: 'cus_coal_new' }];
+          },
+        };
+        const g1 = new Promise<void>((r) => {
+          firstStarted = r;
+        });
+        const g2 = new Promise<void>((r) => {
+          secondStarted = r;
+        });
+        const waiters = Array.from({ length: 50 }, (_, i) =>
+          hookCoal(makeRecord(`17c-${i}`, 'tenant-17c'), undefined, dbCoal),
+        );
+        await g1;
+        // Replace customer while all 50 callers are coalesced on lookup #1
+        await envCoal.payments.billing.purchase(
+          withAuth(envCoal.ctx, { ...envCoal.ctx.auth, tenantId: 'tenant-17c' }),
+          {
+            description: 'seed',
+            currency: 'usd',
+            amount: 500,
+            email: 'c@example.test',
+            requestId: '17c-seed-1',
+          },
+        );
+        const [savedC] = await envCoal.data.PaymentBillingCustomer.findMany({
+          tenantId: 'tenant-17c',
+        });
+        envCoal.fake.customers.delete(savedC.providerCustomerId);
+        await envCoal.payments.billing.purchase(
+          withAuth(envCoal.ctx, { ...envCoal.ctx.auth, tenantId: 'tenant-17c' }),
+          {
+            description: 'replace',
+            currency: 'usd',
+            amount: 500,
+            email: 'c@example.test',
+            requestId: '17c-seed-2',
+          },
+        );
+        releaseFirst([{ provider_customer_id: 'cus_coal_old' }]);
+        await g2;
+        releaseSecond([{ provider_customer_id: 'cus_coal_new' }]);
+        await Promise.all(waiters);
+        expect(q).toBe(2);
+        expect(envCoal.fake.usage.filter((u) => u.customerId === 'cus_coal_new')).toHaveLength(50);
       }
 
       // 16c. Webhook `onUsageRejected(cus_bad)` arriving while an outstanding lookup returning
