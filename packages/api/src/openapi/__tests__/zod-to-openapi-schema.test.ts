@@ -754,5 +754,48 @@ describe('zodToOpenApiSchema', () => {
     expect(zodToOpenApiSchema(parentOfNested).required).toEqual(['child']);
     nestedOptFlag = true;
     expect(zodToOpenApiSchema(parentOfNested).required).toBeUndefined();
+
+    // R32 #1 & #2 (Astra & Opus):
+    // (a) Container schemas (array, union, record, etc.) preserve bound/Proxy `isOptional`
+    //     and custom `safeParse` overrides without reading `.name`.
+    // (b) Stateful `isOptional = () => ++calls === 2` runs ONCE per conversion and never
+    //     diverges between guard recording and schema emission.
+    let arrBoundFlag = false;
+    const boundArr = z.array(z.string());
+    function arrOpt() {
+      return arrBoundFlag;
+    }
+    (boundArr as unknown as { isOptional: () => boolean }).isOptional = arrOpt.bind(boundArr);
+    const arrSchema = z.object({ x: boundArr, y: z.string() });
+    expect(zodToOpenApiSchema(arrSchema).required).toEqual(['x', 'y']);
+    arrBoundFlag = true;
+    expect(zodToOpenApiSchema(arrSchema).required).toEqual(['y']);
+
+    let proxyArrNameCalls = 0;
+    const proxyArr = z.array(z.object({ k: z.string() }));
+    (proxyArr as unknown as { isOptional: () => boolean }).isOptional = new Proxy(() => true, {
+      get(target, prop, receiver) {
+        if (prop === 'name') {
+          proxyArrNameCalls += 1;
+          throw new Error('array proxy name getter must not run');
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const proxyArrParent = z.object({ items: proxyArr, y: z.string() });
+    expect(zodToOpenApiSchema(proxyArrParent).required).toEqual(['y']);
+    expect(proxyArrNameCalls).toBe(0);
+
+    let statefulOptCalls = 0;
+    const statefulField = z.string();
+    (statefulField as unknown as { isOptional: () => boolean }).isOptional = () =>
+      ++statefulOptCalls === 2;
+    const statefulSchema = z.object({ s: statefulField });
+    expect(zodToOpenApiSchema(statefulSchema).required).toEqual(['s']);
+    expect(statefulOptCalls).toBe(1);
+    expect(zodToOpenApiSchema(statefulSchema).required).toBeUndefined();
+    expect(statefulOptCalls).toBe(2);
+    expect(zodToOpenApiSchema(statefulSchema).required).toEqual(['s']);
+    expect(statefulOptCalls).toBe(3);
   });
 });

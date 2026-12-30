@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { types as nodeTypes } from 'node:util';
+import { isDeepStrictEqual, types as nodeTypes } from 'node:util';
 import type { z } from 'zod';
 import {
   IdempotencyAbortedError,
@@ -262,15 +262,24 @@ function hasOwnTypedArrayBuiltinProp(obj: object): boolean {
   return false;
 }
 
-function hasExtraOwnPropsOnTypedArray(obj: ArrayBufferView): boolean {
+function hasExtraOwnPropsOnTypedArray(
+  obj: ArrayBufferView,
+  makeCleanView: () => ArrayBufferView,
+): boolean {
   if (Object.getOwnPropertySymbols(obj).length > 0) return true;
   // Check built-in TypedArray/Buffer property names (including `constructor`) BEFORE reading
-  // `.length` or enumerating own property names. Avoids `util.inspect` entirely so proxy
-  // constructors (`Symbol.hasInstance`) or extra-property `Symbol.toStringTag` getters can
-  // never execute before primary hashing.
+  // `.length` or checking extra properties so proxy constructors (`Symbol.hasInstance`) and
+  // built-in getters can never execute.
   if (hasOwnTypedArrayBuiltinProp(obj)) return true;
   const len = (obj as Uint8Array).length;
-  return Object.getOwnPropertyNames(obj).length !== len;
+  if (len <= 1024) {
+    return Object.getOwnPropertyNames(obj).length !== len;
+  }
+  // Above 1,024 elements, `Object.getOwnPropertyNames` allocates one string per byte index
+  // (hundreds of MiB on multi-megabyte buffers). `util.isDeepStrictEqual` compares the
+  // view against a clean view over the same buffer in ~1–2 ms with zero RSS blowup and
+  // without invoking getters or proxy traps.
+  return !isDeepStrictEqual(obj, makeCleanView());
 }
 
 function isArrayIndexKey(key: PropertyKey, len: number): boolean {
@@ -401,7 +410,10 @@ function isSafeForAlternateHash(root: unknown): boolean {
       if (hasOwnTypedArrayBuiltinProp(typed)) return false;
       try {
         if (!isSafeBackingBuffer(typed.buffer)) return false;
-        return !hasExtraOwnPropsOnTypedArray(typed);
+        return !hasExtraOwnPropsOnTypedArray(
+          typed,
+          () => new TypedCtor(typed.buffer, typed.byteOffset, typed.length),
+        );
       } catch {
         return false;
       }
@@ -628,7 +640,11 @@ function isolateValidatedValue(
     if (!isPlainFixedArrayBuffer(obj.buffer)) {
       return { ok: false };
     }
-    if (hasExtraOwnPropsOnTypedArray(obj)) {
+    if (
+      hasExtraOwnPropsOnTypedArray(obj, () =>
+        Buffer.from(obj.buffer as ArrayBuffer, obj.byteOffset, obj.byteLength),
+      )
+    ) {
       return { ok: false };
     }
     const clonedBuf = cloneArrayBuffer(obj.buffer);
@@ -658,7 +674,12 @@ function isolateValidatedValue(
     if (!isPlainFixedArrayBuffer(typed.buffer)) {
       return { ok: false };
     }
-    if (hasExtraOwnPropsOnTypedArray(typed)) {
+    if (
+      hasExtraOwnPropsOnTypedArray(
+        typed,
+        () => new TypedCtor(typed.buffer as ArrayBuffer, typed.byteOffset, typed.length),
+      )
+    ) {
       return { ok: false };
     }
     const clonedBuf = cloneArrayBuffer(typed.buffer as ArrayBuffer);

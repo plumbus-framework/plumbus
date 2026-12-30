@@ -5287,6 +5287,27 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
               replayed: false,
               data: { firstByte: 0x11 },
             });
+
+            // R32 #3 (Astra & Opus): Multi-megabyte (4 MiB) Buffer isolates quickly without
+            // enumerating millions of byte-index keys.
+            const fourMb = Buffer.alloc(4 * 1024 * 1024, 0x33);
+            const t0 = performance.now();
+            const fourMbRes = await executeIdempotent(
+              cap,
+              ctxFor(audit),
+              { f: fourMb },
+              {
+                key: 'r32-4mb-buf',
+                store,
+              },
+            );
+            const elapsedMs = performance.now() - t0;
+            expect(fourMbRes).toMatchObject({
+              success: true,
+              replayed: false,
+              data: { tag: 'fresh' },
+            });
+            expect(elapsedMs).toBeLessThan(1_000);
           }
         }
       } finally {
