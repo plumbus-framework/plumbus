@@ -163,11 +163,12 @@ export function notifyUsageBridgeCaches(
   }
 }
 
-/** A billing customer whose provider customer was replaced. */
+/** A billing customer that was created or had its provider customer replaced. */
 export interface BillingCustomerReplacement {
   owner: BillingOwner;
   livemode: boolean;
-  previousProviderCustomerId: string;
+  /** Previous provider customer id, or `null` when the billing customer was newly created. */
+  previousProviderCustomerId: string | null;
   providerCustomerId: string;
 }
 
