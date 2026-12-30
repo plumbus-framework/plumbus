@@ -663,15 +663,25 @@ function doesObjectGuardMatchLive(
 }
 
 interface SharedShapeFnTracker {
-  /** All raw shape objects previously returned by a given `shapeFn`, with their descriptor snapshots. */
+  /** All raw shape objects previously returned by a given `shapeFn`. */
   rawsByFn: Map<() => unknown, Set<Record<string, unknown>>>;
-  /** Last observed field descriptors of a raw shape right after a tracked `shapeFn()` returned it. */
+  /** Descriptor-level field signatures (never invoking getters) right after the last tracked `shapeFn()` returned this raw shape. */
   lastFieldsByRaw: Map<Record<string, unknown>, ReadonlyArray<readonly [string, unknown]> | null>;
   /** Raw shapes mutated IN-PLACE by a shared `shapeFn` call. */
   mutated: Set<Record<string, unknown>>;
+  /** External (sibling-driven) per-key field additions/replacements/deletions observed between tracked calls on a raw shape. */
+  externalChangesByRaw: Map<
+    Record<string, unknown>,
+    Map<string, { deleted: true } | { deleted: false; desc: PropertyDescriptor }>
+  >;
 }
 
-function readDescriptorFieldsWithoutGetters(
+/**
+ * Capture enumerable own property descriptors without invoking any getters, representing
+ * accessor descriptors by their getter/setter function pair so adding or modifying sibling
+ * properties on an accessor-backed scratchpad is still detected with zero getter calls.
+ */
+function readDescriptorSignatureWithoutGetters(
   obj: Record<string, unknown>,
 ): ReadonlyArray<readonly [string, unknown]> | null {
   if (!isPlainShapeObject(obj)) return null;
@@ -681,12 +691,58 @@ function readDescriptorFieldsWithoutGetters(
     const key = keys[i];
     if (key === undefined) continue;
     const desc = Object.getOwnPropertyDescriptor(obj, key);
-    if (!desc || !desc.enumerable || desc.get !== undefined || desc.set !== undefined) {
-      return null;
+    if (!desc || !desc.enumerable) return null;
+    if (desc.get !== undefined || desc.set !== undefined) {
+      out.push([key, desc.get ?? desc.set]);
+    } else {
+      out.push([key, desc.value]);
     }
-    out.push([key, desc.value]);
   }
   return out;
+}
+
+function recordExternalDelta(
+  rawObj: Record<string, unknown>,
+  prevSig: ReadonlyArray<readonly [string, unknown]>,
+  curSig: ReadonlyArray<readonly [string, unknown]>,
+  tracker: SharedShapeFnTracker,
+): void {
+  const prevMap = new Map<string, unknown>(prevSig);
+  const curMap = new Map<string, unknown>(curSig);
+  let changes = tracker.externalChangesByRaw.get(rawObj);
+  for (const [k, curVal] of curMap) {
+    if (!prevMap.has(k) || !Object.is(prevMap.get(k), curVal)) {
+      const desc = Object.getOwnPropertyDescriptor(rawObj, k);
+      if (desc) {
+        if (!changes) {
+          changes = new Map();
+          tracker.externalChangesByRaw.set(rawObj, changes);
+        }
+        changes.set(k, { deleted: false, desc });
+      }
+    }
+  }
+  for (const k of prevMap.keys()) {
+    if (!curMap.has(k)) {
+      if (!changes) {
+        changes = new Map();
+        tracker.externalChangesByRaw.set(rawObj, changes);
+      }
+      changes.set(k, { deleted: true });
+    }
+  }
+}
+
+function hasLiveExternalDelta(
+  rawShape: Record<string, unknown>,
+  tracker: SharedShapeFnTracker,
+): boolean {
+  if (tracker.externalChangesByRaw.has(rawShape)) return true;
+  const lastSig = tracker.lastFieldsByRaw.get(rawShape);
+  if (!lastSig) return false;
+  const liveSig = readDescriptorSignatureWithoutGetters(rawShape);
+  if (!liveSig) return true;
+  return !doFieldsMatch(liveSig, lastSig);
 }
 
 function isActiveScratchpadShape(
@@ -694,20 +750,53 @@ function isActiveScratchpadShape(
   tracker: SharedShapeFnTracker,
 ): boolean {
   if (!tracker.mutated.has(rawShape)) return false;
-  if (!tracker.lastFieldsByRaw.has(rawShape)) return true;
-  const lastFields = tracker.lastFieldsByRaw.get(rawShape);
-  const liveFields = readDescriptorFieldsWithoutGetters(rawShape);
-  if (lastFields === null) {
-    // Last tracked call left an accessor/non-plain shape; still a scratchpad unless replaced with plain fields.
-    return liveFields === null;
+  return !hasLiveExternalDelta(rawShape, tracker);
+}
+
+/**
+ * Build a merged view for a reused scratchpad shape that also received independent external
+ * sibling mutations: keep `snap.snapshot`'s own per-definition fields while applying ONLY
+ * the keys externally added, replaced, or deleted by sibling mutators.
+ */
+function buildScratchpadWithExternalChanges(
+  baseSnapshot: unknown,
+  rawShape: Record<string, unknown>,
+  tracker: SharedShapeFnTracker,
+): unknown {
+  if (!isRecord(baseSnapshot)) return baseSnapshot;
+  const merged = Object.create(null) as Record<string, unknown>;
+  for (const key of Object.keys(baseSnapshot)) {
+    const desc = Object.getOwnPropertyDescriptor(baseSnapshot, key);
+    if (desc) Object.defineProperty(merged, key, { ...desc, configurable: true });
   }
-  if (lastFields === undefined || liveFields === null) {
-    return false;
+  const recorded = tracker.externalChangesByRaw.get(rawShape);
+  if (recorded) {
+    for (const [k, change] of recorded) {
+      if (change.deleted) {
+        delete merged[k];
+      } else {
+        Object.defineProperty(merged, k, { ...change.desc, configurable: true });
+      }
+    }
   }
-  // Treat as a scratchpad ONLY while its live fields still match the last tracked `shapeFn()`
-  // call; if an external sibling mutator changed `rawShape` afterwards (e.g., adding `p.w`),
-  // allow hybrid refresh and post-mutation live reads.
-  return doFieldsMatch(liveFields, lastFields);
+  const lastSig = tracker.lastFieldsByRaw.get(rawShape);
+  const liveSig = readDescriptorSignatureWithoutGetters(rawShape);
+  if (lastSig && liveSig) {
+    const lastMap = new Map<string, unknown>(lastSig);
+    const liveMap = new Map<string, unknown>(liveSig);
+    for (const [k, liveVal] of liveMap) {
+      if (!lastMap.has(k) || !Object.is(lastMap.get(k), liveVal)) {
+        const desc = Object.getOwnPropertyDescriptor(rawShape, k);
+        if (desc) Object.defineProperty(merged, k, { ...desc, configurable: true });
+      }
+    }
+    for (const k of lastMap.keys()) {
+      if (!liveMap.has(k)) {
+        delete merged[k];
+      }
+    }
+  }
+  return merged;
 }
 
 function invokeShapeFnTracked(
@@ -721,20 +810,25 @@ function invokeShapeFnTracked(
   >();
   if (prevRaws) {
     for (const prevRaw of prevRaws) {
-      beforeByRaw.set(prevRaw, readDescriptorFieldsWithoutGetters(prevRaw));
+      beforeByRaw.set(prevRaw, readDescriptorSignatureWithoutGetters(prevRaw));
     }
   }
   const raw = shapeFn();
   const snap = createObjectShapeSnapshot(raw);
   const rawObj = isRecord(raw) && !nodeTypes.isProxy(raw) ? raw : null;
   if (rawObj !== null) {
-    const afterFields = readDescriptorFieldsWithoutGetters(rawObj);
+    const afterSig = readDescriptorSignatureWithoutGetters(rawObj);
     if (prevRaws?.has(rawObj)) {
-      const beforeFields = beforeByRaw.get(rawObj);
+      const beforeSig = beforeByRaw.get(rawObj);
+      const prevLast = tracker.lastFieldsByRaw.get(rawObj);
+      if (prevLast && beforeSig && !doFieldsMatch(beforeSig, prevLast)) {
+        // An external sibling mutated `rawObj` between the previous tracked call and this one.
+        recordExternalDelta(rawObj, prevLast, beforeSig, tracker);
+      }
       if (
-        beforeFields === null ||
-        afterFields === null ||
-        (beforeFields !== undefined && !doFieldsMatch(beforeFields, afterFields))
+        beforeSig === null ||
+        afterSig === null ||
+        (beforeSig !== undefined && !doFieldsMatch(beforeSig, afterSig))
       ) {
         tracker.mutated.add(rawObj);
       }
@@ -746,7 +840,7 @@ function invokeShapeFnTracked(
       }
       set.add(rawObj);
     }
-    tracker.lastFieldsByRaw.set(rawObj, afterFields);
+    tracker.lastFieldsByRaw.set(rawObj, afterSig);
   }
   return snap;
 }
@@ -1653,6 +1747,7 @@ export function zodToProviderJsonSchema(
     rawsByFn: new Map(),
     lastFieldsByRaw: new Map(),
     mutated: new Set(),
+    externalChangesByRaw: new Map(),
   };
   const arrayGuardByDef = new Map<unknown, Extract<CollectionGuard, { kind: 'array' }>>();
   const enumGuardByDef = new Map<unknown, CollectionGuard>();
@@ -2260,19 +2355,37 @@ export function zodToProviderJsonSchema(
       // On uncacheable schemas, pass `liveHybridShape` for pre-mutation occurrences (so
       // earlier visited fields keep their pre-mutation values while later occurrences of the
       // same object after the mutating sibling read live `rawShape`), or live `rawShape` when
-      // not shared across distinct objects. On cacheable schemas, always use `snap.snapshot`.
+      // not shared across distinct objects. When a shared mutating scratchpad also received
+      // external sibling mutations (e.g. `m` adding `p.w`), preserve this definition's own
+      // snapshot fields while merging ONLY the independent external sibling delta.
       let baseShapeForConvert = snap?.snapshot;
-      if (!isCacheable && snap && snap.rawShape !== null && !sharedRawShapes.has(snap.rawShape)) {
-        if (snap.liveHybridShape !== undefined) {
-          const left = remainingObjectHybridUses.get(def) ?? 0;
-          if (left > 0) {
-            remainingObjectHybridUses.set(def, left - 1);
-            baseShapeForConvert = snap.liveHybridShape;
+      if (!isCacheable && snap && snap.rawShape !== null) {
+        if (shapeFnTracker.mutated.has(snap.rawShape)) {
+          if (hasLiveExternalDelta(snap.rawShape, shapeFnTracker)) {
+            const left = remainingObjectHybridUses.get(def) ?? 0;
+            if (left > 0) {
+              remainingObjectHybridUses.set(def, left - 1);
+              baseShapeForConvert = snap.snapshot;
+            } else {
+              baseShapeForConvert = buildScratchpadWithExternalChanges(
+                snap.snapshot,
+                snap.rawShape,
+                shapeFnTracker,
+              );
+            }
+          }
+        } else if (!sharedRawShapes.has(snap.rawShape)) {
+          if (snap.liveHybridShape !== undefined) {
+            const left = remainingObjectHybridUses.get(def) ?? 0;
+            if (left > 0) {
+              remainingObjectHybridUses.set(def, left - 1);
+              baseShapeForConvert = snap.liveHybridShape;
+            } else {
+              baseShapeForConvert = snap.rawShape;
+            }
           } else {
             baseShapeForConvert = snap.rawShape;
           }
-        } else {
-          baseShapeForConvert = snap.rawShape;
         }
       }
       const shapeForConvert =

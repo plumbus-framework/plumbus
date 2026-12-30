@@ -2921,6 +2921,129 @@ describe('zodToProviderJsonSchema', () => {
           expect(o28Props.c?.properties?.w?.type).toBe('number');
         }
 
+        // 18j-r29. Reordered shared getter + sibling mutations (Astra R29 #1–#3 & Opus R29 #1):
+        // (1) `{ a: l, m (adds p.w), b: l.describe('x'), c: l }` -> `c` includes `v` and `w`
+        // (2) accessor-backed scratchpad + `m` adding `p.w` before `c` -> getter runs once, `c` has `v: string, w: number`
+        // (3) `{ a, b, m (adds p.w), c: a }` with alternating `p.v` -> `c` has `{ v: string, w: number }`
+        {
+          let doMutR29 = phase === 'cold';
+          const p1: Record<string, z.ZodTypeAny> = {};
+          const l1 = z.late.object(() => {
+            p1.v = z.string();
+            return p1;
+          });
+          const sR29Order = z.object({
+            a: l1,
+            m: z.late.object(() => {
+              if (doMutR29) p1.w = z.number();
+              return { ok: z.string() };
+            }),
+            b: l1.describe('x'),
+            c: l1,
+          });
+          if (phase === 'warm') {
+            zodToProviderJsonSchema(sR29Order, { keepConstraints });
+            doMutR29 = true;
+          }
+          const resR29Order = zodToProviderJsonSchema(sR29Order, { keepConstraints });
+          const r29oProps = resR29Order.schema.properties as Record<
+            string,
+            { properties?: Record<string, { type?: string }> }
+          >;
+          expect(r29oProps.b?.properties?.w?.type).toBe('number');
+          expect(r29oProps.c?.properties?.v?.type).toBe('string');
+          expect(r29oProps.c?.properties?.w?.type).toBe('number');
+
+          // Accessor-backed scratchpad + sibling adding `w`
+          let acc2Calls = 0;
+          let acc2Run = 0;
+          let doAddWAcc = phase === 'cold';
+          const acc2Pad: Record<string, z.ZodTypeAny> = { v: z.string() };
+          const acc2Fn = () => {
+            acc2Run += 1;
+            if (doAddWAcc && acc2Run === 2) {
+              Object.defineProperty(acc2Pad, 'v', {
+                configurable: true,
+                enumerable: true,
+                get() {
+                  acc2Calls += 1;
+                  return z.number();
+                },
+              });
+            } else {
+              Object.defineProperty(acc2Pad, 'v', {
+                configurable: true,
+                enumerable: true,
+                writable: true,
+                value: z.string(),
+              });
+            }
+            return acc2Pad;
+          };
+          const a2a = z.late.object(acc2Fn);
+          const a2b = z.late.object(acc2Fn);
+          const sAcc2 = z.object({
+            a: a2a,
+            b: a2b,
+            m: z.late.object(() => {
+              if (doAddWAcc) acc2Pad.w = z.number();
+              return { ok: z.string() };
+            }),
+            c: a2a,
+          });
+          if (phase === 'warm') {
+            zodToProviderJsonSchema(sAcc2, { keepConstraints });
+            acc2Run = 0;
+            doAddWAcc = true;
+          }
+          const resAcc2 = zodToProviderJsonSchema(sAcc2, { keepConstraints });
+          const acc2Props = resAcc2.schema.properties as Record<
+            string,
+            { properties?: Record<string, { type?: string }> }
+          >;
+          expect(acc2Props.a?.properties?.v?.type).toBe('string');
+          expect(acc2Props.b?.properties?.v?.type).toBe('number');
+          expect(acc2Props.c?.properties?.v?.type).toBe('string');
+          expect(acc2Props.c?.properties?.w?.type).toBe('number');
+          expect(acc2Calls).toBe(1);
+
+          // Alternating `p.v` + sibling adding `p.w` -> `c` preserves `v: string` AND includes `w: number`
+          let doAddWAlt = phase === 'cold';
+          const altPad: Record<string, z.ZodTypeAny> = { v: z.string() };
+          let altCalls = 0;
+          const altStr = z.string();
+          const altNum = z.number();
+          const altFn = () => {
+            altPad.v = doAddWAlt && altCalls++ % 2 === 1 ? altNum : altStr;
+            return altPad;
+          };
+          const altA = z.late.object(altFn);
+          const altB = z.late.object(altFn);
+          const sAltW = z.object({
+            a: altA,
+            b: altB,
+            m: z.late.object(() => {
+              if (doAddWAlt) altPad.w = z.number();
+              return { ok: z.string() };
+            }),
+            c: altA,
+          });
+          if (phase === 'warm') {
+            zodToProviderJsonSchema(sAltW, { keepConstraints });
+            altCalls = 0;
+            doAddWAlt = true;
+          }
+          const resAltW = zodToProviderJsonSchema(sAltW, { keepConstraints });
+          const altWProps = resAltW.schema.properties as Record<
+            string,
+            { properties?: Record<string, { type?: string }> }
+          >;
+          expect(altWProps.a?.properties?.v?.type).toBe('string');
+          expect(altWProps.b?.properties?.v?.type).toBe('number');
+          expect(altWProps.c?.properties?.v?.type).toBe('string');
+          expect(altWProps.c?.properties?.w?.type).toBe('number');
+        }
+
         // 18k. All-enum `z.union([e, z.enum(['c'])])` consumes the pre-mutation enum snapshot so
         // `u` preserves `['a','b','c']` and later `f: e` sees `['q','b']`, without invoking
         // unrelated enumerable getters on `e` (R25 Astra #3 / Opus #2/#3, R26 Astra #2)
