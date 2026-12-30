@@ -1,15 +1,15 @@
 import * as crypto from 'node:crypto';
 import type { TextSearchMode } from '../types/context.js';
 import {
-  IndexMethod,
-  SearchConfig,
-  SearchWeight,
   type EntityDefinition,
   type EntityIndexDefinition,
+  IndexMethod,
   type IndexOpClass,
   type IndexWherePredicate,
   type IndexWhereValue,
+  SearchConfig,
   type SearchVectorDefinition,
+  SearchWeight,
 } from '../types/entity.js';
 import type { FieldDescriptor } from '../types/fields.js';
 
@@ -366,34 +366,167 @@ const WEIGHT_SCORE: Record<SearchWeight, number> = {
   D: 0.1,
 };
 
-interface WeightedToken {
-  token: string;
-  weight: SearchWeight;
+const TOKEN_SPLIT_RE = /[^\p{L}\p{N}]+/u;
+
+interface NormalizedWeightedColumn {
+  field: string;
+  weightScore: number;
 }
+
+interface CachedDocumentTokens {
+  rawValues: unknown[];
+  tokens: string[];
+  bestWeightByToken: Map<string, number>;
+}
+
+interface RowTokenCache {
+  defKey: string;
+  entry: CachedDocumentTokens;
+  extra?: Map<string, CachedDocumentTokens>;
+}
+
+const documentTokenCache = new WeakMap<object, RowTokenCache>();
 
 /** Tokenize text with `simple`-style normalization: lowercase, split on non-letter/non-digit runs. */
 export function tokenizeText(text: string): string[] {
-  return text
-    .toLowerCase()
-    .split(/[^\p{L}\p{N}]+/u)
-    .filter(Boolean);
+  return text.toLowerCase().split(TOKEN_SPLIT_RE).filter(Boolean);
 }
 
-function buildDocumentTokens(
-  row: Record<string, unknown>,
-  def: SearchVectorDefinition,
-): WeightedToken[] {
-  const cols = normalizeSearchVectorColumns(def);
-  const out: WeightedToken[] = [];
-  for (const { field, weight } of cols) {
-    const raw = row[field];
+function normalizeWeightedColumns(def: SearchVectorDefinition): {
+  cols: NormalizedWeightedColumn[];
+  defKey: string;
+} {
+  const cols: NormalizedWeightedColumn[] = [];
+  let defKey = '';
+  for (let i = 0; i < def.columns.length; i++) {
+    const col = def.columns[i];
+    if (!col) continue;
+    const field = typeof col === 'string' ? col : col.field;
+    const weight = typeof col === 'string' ? SearchWeight.D : (col.weight ?? SearchWeight.D);
+    const weightScore = WEIGHT_SCORE[weight];
+    cols.push({ field, weightScore });
+    defKey += i === 0 ? `${field}:${weightScore}` : `|${field}:${weightScore}`;
+  }
+  return { cols, defKey };
+}
+
+function buildCachedDocumentTokensFromValues(
+  rawValues: unknown[],
+  cols: NormalizedWeightedColumn[],
+): CachedDocumentTokens {
+  const tokens: string[] = [];
+  const bestWeightByToken = new Map<string, number>();
+
+  for (let i = 0; i < cols.length; i++) {
+    const col = cols[i];
+    if (!col) continue;
+    const raw = rawValues[i];
     if (raw == null) continue;
-    const tokens = tokenizeText(String(raw));
-    for (const token of tokens) {
-      out.push({ token, weight });
+    const parts = String(raw).toLowerCase().split(TOKEN_SPLIT_RE);
+    const weightScore = col.weightScore;
+    for (let j = 0; j < parts.length; j++) {
+      const tok = parts[j];
+      if (!tok) continue;
+      tokens.push(tok);
+      const prev = bestWeightByToken.get(tok);
+      if (prev === undefined || weightScore > prev) {
+        bestWeightByToken.set(tok, weightScore);
+      }
     }
   }
-  return out;
+
+  return { rawValues, tokens, bestWeightByToken };
+}
+
+function buildCachedDocumentTokens(
+  record: Record<string, unknown>,
+  cols: NormalizedWeightedColumn[],
+): CachedDocumentTokens {
+  const len = cols.length;
+  const rawValues: unknown[] = new Array(len);
+  for (let i = 0; i < len; i++) {
+    const col = cols[i];
+    rawValues[i] = col ? record[col.field] : undefined;
+  }
+  return buildCachedDocumentTokensFromValues(rawValues, cols);
+}
+
+/**
+ * Validate a cached document entry against `record` in a single read pass.
+ * On a cache hit, returns the existing entry with zero allocations; on any
+ * field change (or non-primitive field value), captures the already-read values
+ * and reads each remaining column at most once so accessor-backed fields are
+ * never evaluated twice per search call.
+ */
+function validateOrRebuildDocumentTokens(
+  entry: CachedDocumentTokens,
+  record: Record<string, unknown>,
+  cols: NormalizedWeightedColumn[],
+): CachedDocumentTokens {
+  const len = cols.length;
+  if (entry.rawValues.length !== len) {
+    return buildCachedDocumentTokens(record, cols);
+  }
+  for (let i = 0; i < len; i++) {
+    const col = cols[i];
+    if (!col) return buildCachedDocumentTokens(record, cols);
+    const raw = record[col.field];
+    if (!Object.is(raw, entry.rawValues[i]) || (raw !== null && typeof raw === 'object')) {
+      const rawValues: unknown[] = new Array(len);
+      for (let k = 0; k < i; k++) {
+        rawValues[k] = entry.rawValues[k];
+      }
+      rawValues[i] = raw;
+      for (let k = i + 1; k < len; k++) {
+        const nextCol = cols[k];
+        rawValues[k] = nextCol ? record[nextCol.field] : undefined;
+      }
+      return buildCachedDocumentTokensFromValues(rawValues, cols);
+    }
+  }
+  return entry;
+}
+
+function getDocumentTokens(
+  row: unknown,
+  cols: NormalizedWeightedColumn[],
+  defKey: string,
+): CachedDocumentTokens {
+  if (row === null || typeof row !== 'object') {
+    return buildCachedDocumentTokens((row ?? {}) as Record<string, unknown>, cols);
+  }
+  const record = row as Record<string, unknown>;
+  const cached = documentTokenCache.get(record);
+  if (cached !== undefined) {
+    if (cached.defKey === defKey) {
+      const resolved = validateOrRebuildDocumentTokens(cached.entry, record, cols);
+      if (resolved !== cached.entry) {
+        cached.entry = resolved;
+      }
+      return resolved;
+    }
+    const extraEntry = cached.extra?.get(defKey);
+    if (extraEntry !== undefined) {
+      const resolved = validateOrRebuildDocumentTokens(extraEntry, record, cols);
+      if (resolved !== extraEntry) {
+        cached.extra?.set(defKey, resolved);
+      }
+      return resolved;
+    }
+    const rebuilt = buildCachedDocumentTokens(record, cols);
+    if (!cached.extra) {
+      cached.extra = new Map();
+    } else if (cached.extra.size >= 16) {
+      const oldestKey = cached.extra.keys().next().value;
+      if (oldestKey !== undefined) cached.extra.delete(oldestKey);
+    }
+    cached.extra.set(defKey, rebuilt);
+    return rebuilt;
+  }
+
+  const entry = buildCachedDocumentTokens(record, cols);
+  documentTokenCache.set(record, { defKey, entry });
+  return entry;
 }
 
 interface QueryItem {
@@ -485,21 +618,52 @@ function parseQuery(query: string, mode: TextSearchMode): QueryGroup[] {
   return parseWebsearchQuery(query);
 }
 
-function containsPhrase(docTokens: WeightedToken[], needle: string[]): boolean {
-  if (needle.length === 0 || needle.length > docTokens.length) return false;
-  outer: for (let i = 0; i <= docTokens.length - needle.length; i++) {
-    for (let j = 0; j < needle.length; j++) {
-      if (docTokens[i + j]?.token !== needle[j]) continue outer;
+function containsPhrase(docTokens: string[], needle: string[]): boolean {
+  const needleLen = needle.length;
+  const docLen = docTokens.length;
+  if (needleLen === 0 || needleLen > docLen) return false;
+  const first = needle[0];
+  const limit = docLen - needleLen;
+  outer: for (let i = 0; i <= limit; i++) {
+    if (docTokens[i] !== first) continue;
+    for (let j = 1; j < needleLen; j++) {
+      if (docTokens[i + j] !== needle[j]) continue outer;
     }
     return true;
   }
   return false;
 }
 
-function itemMatches(docTokens: WeightedToken[], tokenSet: Set<string>, item: QueryItem): boolean {
-  const present = item.phrase
-    ? containsPhrase(docTokens, item.tokens)
-    : item.tokens.every((t) => tokenSet.has(t));
+function itemMatches(
+  docTokens: string[],
+  bestWeightByToken: Map<string, number>,
+  item: QueryItem,
+): boolean {
+  let present: boolean;
+  const itemTokens = item.tokens;
+  if (item.phrase) {
+    // Fast-reject phrase unless all constituent tokens exist in the document
+    present = true;
+    for (let i = 0; i < itemTokens.length; i++) {
+      const tok = itemTokens[i];
+      if (tok === undefined || !bestWeightByToken.has(tok)) {
+        present = false;
+        break;
+      }
+    }
+    if (present && itemTokens.length > 1) {
+      present = containsPhrase(docTokens, itemTokens);
+    }
+  } else {
+    present = true;
+    for (let i = 0; i < itemTokens.length; i++) {
+      const tok = itemTokens[i];
+      if (tok === undefined || !bestWeightByToken.has(tok)) {
+        present = false;
+        break;
+      }
+    }
+  }
   return item.negated ? !present : present;
 }
 
@@ -528,29 +692,44 @@ export function evaluateInMemoryTextSearch<T>(
       }
     }
   }
+  // Sort distinct positive query tokens canonically so floating-point weight summation
+  // is invariant under query word permutation (e.g. "x y z" === "z y x").
+  const positiveTokenList = Array.from(positiveTokens).sort();
+  const { cols, defKey } = normalizeWeightedColumns(def);
 
   const matches: Array<{ row: T; score: number }> = [];
-  for (const row of rows) {
-    const docTokens = buildDocumentTokens(row as Record<string, unknown>, def);
-    const tokenSet = new Set(docTokens.map((t) => t.token));
+  for (let r = 0; r < rows.length; r++) {
+    const row = rows[r] as T;
+    const doc = getDocumentTokens(row, cols, defKey);
+    const { tokens: docTokens, bestWeightByToken } = doc;
 
-    const matched = groups.some((group) =>
-      group.every((item) => itemMatches(docTokens, tokenSet, item)),
-    );
+    let matched = false;
+    for (let g = 0; g < groups.length; g++) {
+      const group = groups[g];
+      if (!group) continue;
+      let groupMatched = true;
+      for (let it = 0; it < group.length; it++) {
+        const item = group[it];
+        if (item && !itemMatches(docTokens, bestWeightByToken, item)) {
+          groupMatched = false;
+          break;
+        }
+      }
+      if (groupMatched) {
+        matched = true;
+        break;
+      }
+    }
     if (!matched) continue;
 
     // Best weight per distinct positive query token, summed
-    const bestWeightByToken = new Map<string, number>();
-    for (const dt of docTokens) {
-      if (!positiveTokens.has(dt.token)) continue;
-      const w = WEIGHT_SCORE[dt.weight];
-      const prev = bestWeightByToken.get(dt.token) ?? 0;
-      if (w > prev) bestWeightByToken.set(dt.token, w);
-    }
-
     let score = 0;
-    for (const w of bestWeightByToken.values()) {
-      score += w;
+    for (let p = 0; p < positiveTokenList.length; p++) {
+      const tok = positiveTokenList[p];
+      if (tok !== undefined) {
+        const w = bestWeightByToken.get(tok);
+        if (w !== undefined) score += w;
+      }
     }
     matches.push({ row, score });
   }

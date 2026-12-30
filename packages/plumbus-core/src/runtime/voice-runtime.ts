@@ -3,10 +3,10 @@ import { createRequire } from 'node:module';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
-import type { EntityDefinition } from '../types/entity.js';
-import type { CapabilityContract } from '../types/capability.js';
 import type { DiscoveredResources } from '../cli/discover.js';
 import { createErrorService } from '../errors/index.js';
+import type { CapabilityContract } from '../types/capability.js';
+import type { EntityDefinition } from '../types/entity.js';
 import type { ServerExtensions } from './bootstrap.js';
 
 /** Explicit resources and shared AI hooks needed by a voice worker. */
@@ -20,6 +20,7 @@ export interface VoiceRuntimeConfig {
     ServerExtensions,
     | 'onAICostRecorded'
     | 'resolveAiOverrides'
+    | 'aiOverridesCacheTtlMs'
     | 'enableStrictStructuredOutputs'
     | 'decisions'
     | 'aiSpendLimiter'
@@ -46,6 +47,7 @@ const runtimeSchema = z
       .object({
         onAICostRecorded: z.function().optional(),
         resolveAiOverrides: z.function().optional(),
+        aiOverridesCacheTtlMs: z.number().finite().min(0).optional(),
         enableStrictStructuredOutputs: z.boolean().optional(),
         decisions: z.object({}).passthrough().optional(),
         aiSpendLimiter: z.union([z.function(), z.object({}).passthrough()]).optional(),

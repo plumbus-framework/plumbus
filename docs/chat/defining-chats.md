@@ -49,6 +49,13 @@ All knobs below are enforced in `runChatTurn` / `checkBudgetPreflight` unless no
 
 Unset knobs remain unlimited. Apps that previously set limits expecting silent no-ops will now see hard failures — see [upgrading-contract-alignment.md](../upgrading-contract-alignment.md#4-chat-budget-knobs-enforced-c7).
 
+### Budget aggregation & pre-turn query concurrency
+
+- **SQL budget aggregation (`aggregate()`):** `aggregateForBudget` pushes `SUM` / `COUNT` / `GROUP BY role` directly to the database via `Repository.aggregate()` (returning at most 3 rows instead of hydrating every `ChatTurn` row), always including an explicit `tenantId` predicate when a tenant scope is requested so tenant isolation holds even under `bypassTenantScope`. Custom repositories that do not implement `aggregate()` fall back to projected `findManyFields()` / `findMany()` with tenant filtering preserved.
+- **Concurrent budget scopes & fail-closed validation:** `evaluateBudgetPreflight` evaluates all configured scopes (`perSession`, `perUser.turnsPerHour`, `perUser` daily, `perTenant.costUsdPerDay`) concurrently via `Promise.all` while checking violations in strict deterministic priority order (`perSession` → `perUser` hourly → `perUser` daily → `perTenant` daily). Every requested aggregate result is schema-validated (rejecting `null`, `undefined`, `NaN`, negative, or malformed shapes) and any rejection or invalid aggregate fails the turn closed before context resolution or model invocation.
+- **Strict pipeline order (`budget → guards → context`):** Read-only pre-turn database queries (budget scopes, history window / summarization turn list, and turn count when not already satisfied by `perSession` aggregation) overlap concurrently, while context sources (`resolveContextSources`, including paid RAG retrieval) execute only after budget preflight and pre-turn guards approve the turn and pass the authoritative turn `ordinal`.
+- **Composite tenant indexes:** `chatTurnEntity` declares `['tenantId', 'recordedAt']` and `['tenantId', 'userId', 'recordedAt']`, and `chatSessionEntity` declares `['tenantId', 'userId', 'lastTurnAt']`. See [confirmation-persistence.md](./confirmation-persistence.md#composite-tenant-indexes-migration) for migration steps and large-table index creation guidance.
+
 ## Full config shape
 
 ```ts

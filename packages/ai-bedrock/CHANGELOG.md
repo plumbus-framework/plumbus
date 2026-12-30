@@ -1,5 +1,11 @@
 # @plumbus/ai-bedrock
 
+## Unreleased
+
+### Fixed
+
+- Hoisted the `parsePricingFile` Zod rate schema to module scope (eliminating per-model schema allocation across large pricing files) and consume `parsed.data` directly while rejecting malformed entries (`null`, arrays, non-finite or negative rates).
+
 ## 0.3.2 — 2026-12-28
 
 - Reports retries of the AWS SDK and its default embedding model, so it can be used with the hard AI spending limits of core 0.8.12.

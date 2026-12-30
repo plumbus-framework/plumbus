@@ -44,7 +44,16 @@ function ensureSafeDir(dir: string, absRoot: string, verifiedDirs: Set<string>):
       }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-        fs.mkdirSync(current);
+        try {
+          fs.mkdirSync(current);
+        } catch (mkdirErr) {
+          if (
+            (mkdirErr as NodeJS.ErrnoException).code !== 'EEXIST' ||
+            fs.lstatSync(current).isSymbolicLink()
+          ) {
+            throw mkdirErr;
+          }
+        }
       } else {
         throw error;
       }

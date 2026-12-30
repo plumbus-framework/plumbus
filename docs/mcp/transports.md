@@ -160,6 +160,14 @@ Lists are a convenience, not the security boundary. Every `tools/call` reruns th
 
 A call to a tool the caller cannot see — its access policy denies the caller, or `isToolAvailable` returns `false` — gets **exactly** the result of an unknown tool name: `{ "code": "not_found", "message": "Tool not found" }` with `isError: true`, by public or canonical name, on the inline and the task path. The check runs before the arguments are read, so there are no validation `issues` and no argument-size error that would reveal the tool's input fields or its existence. `maxToolInputElements` is checked after this, so only callers that can see a tool get the oversized-arguments error. (In `@plumbus/mcp` 0.7.1 and earlier, a denied call returned `forbidden` after input validation.) With `oauth` set, the HTTP-level `insufficient_scope` 403 is sent only for tools the caller could call once it holds the missing scopes; a tool hidden by role, tenant or `isToolAvailable` contributes no scopes, so the call gets the same `not_found` (see [oauth.md](./oauth.md#403--insufficient-scope)).
 
+### Registry snapshot caching
+
+For standard `CapabilityRegistry` instances whose registered capabilities are deeply frozen (as returned by `defineCapability()`), `@plumbus/mcp` caches an internal registry snapshot holding canonical/alias tool indexes, static unique-name and idempotency-field validation state, and lazily compiled per-tool JSON Schema definitions. The snapshot is invalidated automatically whenever a new capability is registered on the registry.
+
+- **Lazy schema conversion after access filtering:** tool schemas are compiled only for capabilities that pass the caller's access policy and `isToolAvailable`, and each response receives a deep-cloned copy so per-request serialization hooks cannot mutate shared cache state across callers.
+- **Live store validation:** transactional idempotency store compatibility (`completeInTransaction`, non-in-memory store) is always rechecked live on server creation rather than cached by store reference.
+- **Custom or mutable registries:** subclassed registries, registries that override `get`/`getAll`/`register`, and registries holding unfrozen contracts bypass snapshot caching and resolve directly against `registry.get()` / `registry.getAll()` on every request.
+
 ### `isToolAvailable`
 
 ```ts
@@ -248,7 +256,7 @@ Tasks created in a session are visible only from that session; when the session 
 3. Otherwise the least-recently-used idle session of anyone, as in 0.7.3 — so a server full of fair holders (for example 1,000 principals with one idle session each) still admits new clients.
 4. `503` only when no session is evictable (every session has a request or stream in flight, or was active within `sessionEvictionMinIdleMs`).
 
-One principal therefore cannot push out others beyond its fair share; below it, eviction is the 0.7.3 least-recently-used rule. Every anonymous session counts as its own principal, so anonymous callers are each under their share; `sessionEvictionMinIdleMs` protects recently active sessions from any newcomer. When the evicted session belongs to the **same** user + tenant as the caller, its tasks stay hidden from other sessions for `evictedTaskRetentionMs` (default 24 h); when another principal caused the eviction they are released at once, as before (see Tasks and jobs). `sessionIdleTimeoutMs` (off by default) releases walked-away sessions. Concurrent `initialize` requests reserve their slot before the server is created, so they cannot overshoot capacity.
+One principal therefore cannot push out others beyond its fair share; below it, eviction is the 0.7.3 least-recently-used rule. Victim selection runs in a single pass over active sessions (`O(S + P)` without sorting) while preserving the exact LRU and per-principal fairness order. Every anonymous session counts as its own principal, so anonymous callers are each under their share; `sessionEvictionMinIdleMs` protects recently active sessions from any newcomer. When the evicted session belongs to the **same** user + tenant as the caller, its tasks stay hidden from other sessions for `evictedTaskRetentionMs` (default 24 h); when another principal caused the eviction they are released at once, as before (see Tasks and jobs). `sessionIdleTimeoutMs` (off by default) releases walked-away sessions. Concurrent `initialize` requests verify that the socket is still open before evicting any idle session or reserving capacity, and release their pending reservation and in-flight tracking immediately if a client disconnects mid-handshake or mid-stream so dropped connections cannot leak capacity or leave sessions permanently un-evictable.
 
 ### Limits
 

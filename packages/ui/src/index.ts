@@ -39,6 +39,7 @@ export {
   generateSplitClientFiles,
   generateSplitHooksFiles,
   generateTypedClient,
+  supportsQueryCacheTtl,
 } from './generators/client-generator.js';
 export type {
   FormFieldHint,
@@ -71,8 +72,8 @@ export {
   generatePlaceholderFiles,
   generatePostcssConfig,
   generateProxy,
-  generateSessionLoginPage,
   generateSessionLoginErrorPage,
+  generateSessionLoginPage,
   generateSignupPage,
   generateTsConfig,
 } from './generators/nextjs-template.js';

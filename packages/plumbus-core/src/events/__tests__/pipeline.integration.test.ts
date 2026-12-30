@@ -125,14 +125,15 @@ describe('event pipeline with the real audit service', () => {
     };
   }
 
-  function pipelineDb(pending: unknown[]) {
+  function pipelineDb(pending: Array<{ id: string }>) {
     const selectChain = (rows: unknown[]) => ({
       from: () => ({ where: () => ({ limit: () => ({ orderBy: () => Promise.resolve(rows) }) }) }),
     });
+    const claimedIds = pending.map((row) => ({ id: row.id }));
     // Release and status updates are awaited directly; the claim reads `.returning()`.
     const updateResult = () =>
-      Object.assign(Promise.resolve({ rowCount: 1 }), {
-        returning: () => Promise.resolve([{ id: 'claimed' }]),
+      Object.assign(Promise.resolve({ rowCount: claimedIds.length }), {
+        returning: () => Promise.resolve(claimedIds),
       });
     const deadLetters: Record<string, unknown>[] = [];
     const db = {
