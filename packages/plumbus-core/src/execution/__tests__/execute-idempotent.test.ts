@@ -4748,6 +4748,126 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
             data: { tag: 'fresh' },
           });
           expect(elapsed).toBeLessThan(2_000);
+
+          // R26 Astra #4: 128 shared references to `{ bytes: Uint8Array(8192) }` inside a class
+          // skip eager legacy enumeration on fresh and v2 replay calls.
+          class SharedChunkHolder {
+            constructor(public refs: Array<{ bytes: Uint8Array }>) {}
+          }
+          const sharedChunk = { bytes: new Uint8Array(8_192).fill(5) };
+          const sharedHolder = new SharedChunkHolder(
+            Array.from({ length: 128 }, () => sharedChunk),
+          );
+          const keysSpy = vi.spyOn(Object, 'keys');
+          try {
+            const firstShared = await executeIdempotent(cap, ctxFor(audit), sharedHolder, {
+              key: 'r26-shared-128-chunks',
+              store,
+            });
+            expect(firstShared).toMatchObject({
+              success: true,
+              replayed: false,
+              data: { tag: 'fresh' },
+            });
+            const replayShared = await executeIdempotent(cap, ctxFor(audit), sharedHolder, {
+              key: 'r26-shared-128-chunks',
+              store,
+            });
+            expect(replayShared).toMatchObject({
+              success: true,
+              replayed: true,
+              data: { tag: 'fresh' },
+            });
+            expect(keysSpy).not.toHaveBeenCalledWith(sharedChunk.bytes);
+          } finally {
+            keysSpy.mockRestore();
+          }
+        }
+
+        // R26 Astra #1: Uint8Array with custom `buffer` getter returning successive bytes 1, 2, 3
+        // must not read `obj.buffer` during isolation before rejecting the own getter, and must
+        // not replay a stored record for byte 2.
+        {
+          let bufGets = 0;
+          const shiftingView = new Uint8Array([0]);
+          Object.defineProperty(shiftingView, 'buffer', {
+            configurable: true,
+            get() {
+              bufGets += 1;
+              return new Uint8Array([bufGets]).buffer;
+            },
+          });
+          await seed(`r26-buffer-getter-${mode}`, hashForMode(new Uint8Array([2])), {
+            tag: 'wrong-byte-2',
+          });
+          const bufGetterRes = await executeIdempotent(cap, ctxFor(audit), shiftingView, {
+            key: `r26-buffer-getter-${mode}`,
+            store,
+          });
+          expect(bufGetterRes.success === false && bufGetterRes.error.code).toBe(
+            'idempotency_conflict',
+          );
+        }
+
+        // R26 Astra #2: Self-replacing getter returning 1 and replacing itself with data property 2
+        // must be rejected BEFORE primary hashing and never replay the alternate-version record for 2.
+        {
+          const altHashTwo =
+            mode === 'v2'
+              ? legacyIdempotencyPayloadHash({ a: 2 })
+              : hashIdempotencyPayload({ a: 2 });
+          await seed(`r26-self-replace-alt-${mode}`, altHashTwo, { tag: 'wrong-alt-2' });
+          const selfReplace: Record<string, unknown> = {};
+          Object.defineProperty(selfReplace, 'a', {
+            enumerable: true,
+            configurable: true,
+            get() {
+              Object.defineProperty(selfReplace, 'a', {
+                enumerable: true,
+                configurable: true,
+                writable: true,
+                value: 2,
+              });
+              return 1;
+            },
+          });
+          const selfReplaceRes = await executeIdempotent(cap, ctxFor(audit), selfReplace, {
+            key: `r26-self-replace-alt-${mode}`,
+            store,
+          });
+          expect(selfReplaceRes.success === false && selfReplaceRes.error.code).toBe(
+            'idempotency_conflict',
+          );
+        }
+
+        // R26 Astra #3: Non-enumerable array index element containing a getter `{ get x() { return ++reads } }`
+        // must not replay an alternate-version record for `[{ x: 2 }]`.
+        {
+          const altHiddenTwo =
+            mode === 'v2'
+              ? legacyIdempotencyPayloadHash([{ x: 2 }])
+              : hashIdempotencyPayload([{ x: 2 }]);
+          await seed(`r26-hidden-arr-idx-${mode}`, altHiddenTwo, { tag: 'wrong-hidden-2' });
+          let hiddenReads = 0;
+          const hiddenArr: unknown[] = new Array(1);
+          Object.defineProperty(hiddenArr, '0', {
+            enumerable: false,
+            configurable: true,
+            value: {
+              get x() {
+                hiddenReads += 1;
+                return hiddenReads;
+              },
+            },
+          });
+          const hiddenIdxRes = await executeIdempotent(cap, ctxFor(audit), hiddenArr, {
+            key: `r26-hidden-arr-idx-${mode}`,
+            store,
+          });
+          expect(hiddenReads).toBe(1);
+          expect(hiddenIdxRes.success === false && hiddenIdxRes.error.code).toBe(
+            'idempotency_conflict',
+          );
         }
       } finally {
         if (saved === undefined) delete process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION;

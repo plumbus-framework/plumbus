@@ -75,7 +75,9 @@ export function capabilityIdempotencyTtlMs(capability: CapabilityContract): numb
 /**
  * Environment variable choosing the payload hash written to the store: `v1` writes the
  * hash of core 0.8.9 and earlier, for a rolling upgrade in which instances not yet upgraded
- * share the store; anything else (the default) writes `v2`. Both versions are always read.
+ * share the store; anything else (the default) writes `v2`. Cross-version reads are supported
+ * for detachable inputs and pure static non-detachable objects; non-detachable inputs with
+ * executable hooks fail closed to the primary version.
  */
 export const IDEMPOTENCY_HASH_VERSION_ENV = 'PLUMBUS_IDEMPOTENCY_HASH_VERSION';
 
@@ -219,28 +221,6 @@ const INSPECT_NO_EXTRA_OPTS = {
   breakLength: Infinity,
 } as const;
 
-const TYPED_ARRAY_BYTE_LENGTH_GETTER = Object.getOwnPropertyDescriptor(
-  Object.getPrototypeOf(Uint8Array.prototype),
-  'byteLength',
-)?.get;
-const DATA_VIEW_BYTE_LENGTH_GETTER = Object.getOwnPropertyDescriptor(
-  DataView.prototype,
-  'byteLength',
-)?.get;
-
-function getSafeViewByteLength(view: ArrayBufferView): number {
-  try {
-    if (view instanceof DataView) {
-      return DATA_VIEW_BYTE_LENGTH_GETTER ? (DATA_VIEW_BYTE_LENGTH_GETTER.call(view) as number) : 0;
-    }
-    return TYPED_ARRAY_BYTE_LENGTH_GETTER
-      ? (TYPED_ARRAY_BYTE_LENGTH_GETTER.call(view) as number)
-      : 0;
-  } catch {
-    return 0;
-  }
-}
-
 /**
  * Inspect `prop` along `obj`'s prototype chain up to `stopProto` without invoking
  * getters. Returns `{ ok: false }` if an accessor descriptor is encountered or the
@@ -307,13 +287,10 @@ function hasExtraOwnPropsOnTypedArray(
   return inspect(obj, INSPECT_NO_EXTRA_OPTS) !== inspect(makeCleanView(), INSPECT_NO_EXTRA_OPTS);
 }
 
-// Cumulative binary-byte threshold above which eager legacy v1 hashing (`Object.keys(typed).sort()`
-// / `Buffer.toJSON()`) would measurably block the event loop on non-isolated graphs.
-const LARGE_V1_BINARY_LENGTH = 16_384;
-
-interface SafeAlternateInspection {
-  readonly safe: boolean;
-  readonly deferLargeBinary: boolean;
+function isArrayIndexKey(key: PropertyKey, len: number): boolean {
+  if (typeof key !== 'string' || key.length === 0) return false;
+  const idx = Number(key);
+  return Number.isInteger(idx) && idx >= 0 && idx < len && String(idx) === key;
 }
 
 /**
@@ -322,12 +299,8 @@ interface SafeAlternateInspection {
  * the alternate idempotency version (`v1` <-> `v2`) without running user code or risking
  * side-effect divergence.
  */
-function inspectForSafeAlternateHash(
-  root: unknown,
-  legacyPrimary: boolean,
-): SafeAlternateInspection {
+function isSafeForAlternateHash(root: unknown): boolean {
   const visited = new Set<object>();
-  let binaryBytes = 0;
 
   const visit = (val: unknown, depth: number): boolean => {
     if (val === null) return true;
@@ -351,9 +324,6 @@ function inspectForSafeAlternateHash(
     }
     const obj = val as object;
     if (nodeTypes.isProxy(obj)) return false;
-    if (ArrayBuffer.isView(obj)) {
-      binaryBytes += getSafeViewByteLength(obj);
-    }
     if (visited.has(obj)) return true;
     visited.add(obj);
 
@@ -431,6 +401,7 @@ function inspectForSafeAlternateHash(
       const TypedCtor = proto !== null ? STANDARD_TYPED_ARRAY_CTORS.get(proto) : undefined;
       if (!TypedCtor) return false;
       const typed = obj as Uint8Array;
+      if (hasOwnTypedArrayBuiltinProp(typed)) return false;
       try {
         if (!isSafeBackingBuffer(typed.buffer)) return false;
         return !hasExtraOwnPropsOnTypedArray(
@@ -526,6 +497,10 @@ function inspectForSafeAlternateHash(
       cur = Object.getPrototypeOf(cur);
     }
     // Reject any own accessor descriptors (string or symbol) anywhere in the graph.
+    // For arrays, also inspect non-enumerable index elements because both hashers
+    // traverse indices `0..length - 1` regardless of enumerability.
+    const isArr = Array.isArray(obj);
+    const arrLen = isArr ? obj.length : 0;
     const ownKeys = Reflect.ownKeys(obj);
     for (let i = 0; i < ownKeys.length; i++) {
       const key = ownKeys[i] as PropertyKey;
@@ -534,12 +509,15 @@ function inspectForSafeAlternateHash(
       if (desc.get !== undefined || desc.set !== undefined) {
         return false;
       }
-      if (desc.enumerable && !visit(desc.value, depth + 1)) {
+      if (
+        (desc.enumerable || (isArr && isArrayIndexKey(key, arrLen))) &&
+        !visit(desc.value, depth + 1)
+      ) {
         return false;
       }
     }
     // Also reject accessor-backed inherited `constructor` (or `constructor.name`) on class instances.
-    if (!Array.isArray(obj) && proto !== Object.prototype && proto !== null) {
+    if (!isArr && proto !== Object.prototype && proto !== null) {
       const ctorProp = getDataMethod(obj, 'constructor', Object.prototype);
       if (!ctorProp.ok) return false;
       if (ctorProp.fn && (typeof ctorProp.fn === 'function' || typeof ctorProp.fn === 'object')) {
@@ -550,13 +528,7 @@ function inspectForSafeAlternateHash(
     return true;
   };
 
-  if (!visit(root, 0)) {
-    return { safe: false, deferLargeBinary: false };
-  }
-  return {
-    safe: true,
-    deferLargeBinary: !legacyPrimary && binaryBytes > LARGE_V1_BINARY_LENGTH,
-  };
+  return visit(root, 0);
 }
 
 function isPlainFixedArrayBuffer(buf: ArrayBufferLike): buf is ArrayBuffer {
@@ -638,6 +610,9 @@ function isolateValidatedValue(
     return { ok: true, value: result };
   }
   if (Buffer.isBuffer(obj) && proto === Buffer.prototype) {
+    if (hasOwnTypedArrayBuiltinProp(obj)) {
+      return { ok: false };
+    }
     if (!isPlainFixedArrayBuffer(obj.buffer)) {
       return { ok: false };
     }
@@ -654,10 +629,10 @@ function isolateValidatedValue(
     return { ok: true, value: copy };
   }
   if (proto === DataView.prototype && obj instanceof DataView) {
+    if (!hasOnlyStandardOwnProps(obj)) return { ok: false };
     if (!isPlainFixedArrayBuffer(obj.buffer)) {
       return { ok: false };
     }
-    if (!hasOnlyStandardOwnProps(obj)) return { ok: false };
     const clonedBuf = cloneArrayBuffer(obj.buffer);
     const copy = new DataView(clonedBuf, obj.byteOffset, obj.byteLength);
     const result = Object.isFrozen(obj) ? Object.freeze(copy) : copy;
@@ -665,12 +640,15 @@ function isolateValidatedValue(
     return { ok: true, value: result };
   }
   if (ArrayBuffer.isView(obj)) {
-    if (!isPlainFixedArrayBuffer(obj.buffer)) {
-      return { ok: false };
-    }
     const TypedCtor = proto !== null ? STANDARD_TYPED_ARRAY_CTORS.get(proto) : undefined;
     if (!TypedCtor) return { ok: false };
     const typed = obj as Uint8Array;
+    if (hasOwnTypedArrayBuiltinProp(typed)) {
+      return { ok: false };
+    }
+    if (!isPlainFixedArrayBuffer(typed.buffer)) {
+      return { ok: false };
+    }
     if (
       hasExtraOwnPropsOnTypedArray(
         typed,
@@ -933,8 +911,17 @@ export async function runIdempotent<T>(
   const hashData = hashSnapshot.ok ? hashSnapshot.value : hashedData;
   let payloadHash: string;
   let executionHash: string;
-  let safeAlt: SafeAlternateInspection = { safe: false, deferLargeBinary: false };
-  let eagerFallbackHash: string | undefined;
+  // Inspect non-isolated graphs BEFORE primary hashing so self-replacing getters
+  // (e.g. a getter that replaces itself with a data property on first read) are detected
+  // before `computePayloadHash` invokes them. Cross-version fallback is always deferred
+  // until an actual payload conflict, eliminating eager alternate hashing on fresh/replay calls.
+  const safeAltBeforeHash = !hashSnapshot.ok && isSafeForAlternateHash(hashData);
+  // In v1-primary mode, v1 ignores details that v2 observes (such as symbol keys and
+  // explicit `undefined`), so precompute the fast v2 alternate hash before `await store.claim()`
+  // to prevent mid-claim mutations from matching a different v2 record. In default v2-primary
+  // mode, v2 already distinguishes every field that pure static v1 observes, so deferring v1
+  // to payload-conflict retries avoids all eager legacy work on fresh/replay calls.
+  let eagerV2FallbackHash: string | undefined;
   try {
     // Always hash the primary version directly from `hashData` (detached when isolated,
     // live otherwise) so primary hashing is byte-for-byte identical to direct hashing
@@ -942,14 +929,8 @@ export async function runIdempotent<T>(
     payloadHash = computePayloadHash(hashData);
     executionHash =
       !isolated.ok && distinctHashInput ? computePayloadHash(parsed.data) : payloadHash;
-    // For non-isolated graphs, allow cross-version (`v1` <-> `v2`) fallback only when a
-    // descriptor-only inspection proves the graph contains pure static data (no getters,
-    // custom `toJSON()`, custom `map()`, custom iterators, Proxies, or functions).
-    if (!hashSnapshot.ok) {
-      safeAlt = inspectForSafeAlternateHash(hashData, legacyPrimary);
-      if (safeAlt.safe && !safeAlt.deferLargeBinary) {
-        eagerFallbackHash = alternateHash(hashData, legacyPrimary);
-      }
+    if (safeAltBeforeHash && legacyPrimary) {
+      eagerV2FallbackHash = alternateHash(hashData, true);
     }
   } catch (err) {
     return hashErrorFailure(err);
@@ -1073,26 +1054,23 @@ export async function runIdempotent<T>(
       let alternate: string | undefined;
       if (hashSnapshot.ok) {
         alternate = alternateHash(hashSnapshot.value, legacyPrimary);
-      } else if (!safeAlt.safe) {
-        alternate = undefined;
-      } else if (!safeAlt.deferLargeBinary) {
-        alternate = eagerFallbackHash;
-      } else {
-        // Pure static non-isolated graph with >16 KiB binary views: compute deferred v1
-        // fallback only if the live input still matches both the static guard and its
-        // pre-claim primary hash (refusing fallback if mutated across `await store.claim()`).
-        try {
-          if (
-            inspectForSafeAlternateHash(hashData, legacyPrimary).safe &&
-            computePayloadHash(hashData) === payloadHash
-          ) {
-            const candidate = alternateHash(hashData, legacyPrimary);
-            if (computePayloadHash(hashData) === payloadHash) {
-              alternate = candidate;
+      } else if (safeAltBeforeHash) {
+        if (legacyPrimary) {
+          alternate = eagerV2FallbackHash;
+        } else {
+          // Pure static non-isolated graph in v2-primary mode: compute deferred v1 fallback
+          // only on an actual payload conflict, and only if the live input still satisfies
+          // the static guard and matches its pre-claim v2 hash both before and after.
+          try {
+            if (isSafeForAlternateHash(hashData) && computePayloadHash(hashData) === payloadHash) {
+              const candidate = alternateHash(hashData, false);
+              if (computePayloadHash(hashData) === payloadHash) {
+                alternate = candidate;
+              }
             }
+          } catch {
+            alternate = undefined;
           }
-        } catch {
-          alternate = undefined;
         }
       }
       if (alternate !== undefined) {
