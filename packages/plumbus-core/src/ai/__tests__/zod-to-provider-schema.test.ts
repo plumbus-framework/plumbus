@@ -2362,6 +2362,151 @@ describe('zodToProviderJsonSchema', () => {
                 ).schema,
               );
             }
+
+            // #8: Repeated occurrences before mutating sibling (`{a: u, b: u, l}` & `{a: u, b: u, l, c: u}`
+            //     & `r: z.union([u, u])`) preserve pre-mutation snapshot for all pre-mutation occurrences
+            //     and read live after mutation (Astra R22 #1-#2 & Opus R22 #1-#2)
+            for (const phase of ['cold', 'warm'] as const) {
+              for (const mutKind of ['swap', 'optional', 'accessor'] as const) {
+                let triggerMulti = phase === 'cold';
+                let accReads = 0;
+                const multiM: z.ZodTypeAny[] = [z.string().min(1), z.number()];
+                const multiCol = makeCol(multiM);
+                const stableMulti = z.string();
+                const sTwoBefore = z.object({
+                  a: multiCol,
+                  b: multiCol,
+                  l: z.late.object(() => {
+                    if (triggerMulti) {
+                      if (mutKind === 'swap') multiM[0] = z.boolean();
+                      else if (mutKind === 'optional') multiM[0] = z.string().optional();
+                      else {
+                        Object.defineProperty(multiM, 0, {
+                          configurable: true,
+                          enumerable: true,
+                          get() {
+                            accReads += 1;
+                            throw new Error('multi pre-mutation accessor must not run');
+                          },
+                        });
+                      }
+                    }
+                    return { k: stableMulti };
+                  }),
+                });
+                if (phase === 'warm') {
+                  zodToProviderJsonSchema(sTwoBefore, { keepConstraints });
+                  triggerMulti = true;
+                }
+                const resTwo = zodToProviderJsonSchema(sTwoBefore, { keepConstraints });
+                expect(accReads).toBe(0);
+                expect((resTwo.schema.required as string[]) ?? []).toEqual(['a', 'b', 'l']);
+                expect(resTwo.schema).toEqual(
+                  zodToProviderJsonSchema(
+                    z.object({
+                      a: makeCol([z.string().min(1), z.number()]),
+                      b: makeCol([z.string().min(1), z.number()]),
+                      l: z.object({ k: z.string() }),
+                    }),
+                    { keepConstraints },
+                  ).schema,
+                );
+              }
+
+              // Mixed order `{ a: u, b: u, l, c: u }`
+              let triggerMix = phase === 'cold';
+              const mixM: z.ZodTypeAny[] = [z.string().min(1), z.number()];
+              const mixCol = makeCol(mixM);
+              const stableMix = z.string();
+              const sMix = z.object({
+                a: mixCol,
+                b: mixCol,
+                l: z.late.object(() => {
+                  if (triggerMix) mixM[0] = z.boolean();
+                  return { k: stableMix };
+                }),
+                c: mixCol,
+              });
+              if (phase === 'warm') {
+                zodToProviderJsonSchema(sMix, { keepConstraints });
+                triggerMix = true;
+              }
+              const resMix = zodToProviderJsonSchema(sMix, { keepConstraints });
+              expect(resMix.schema).toEqual(
+                zodToProviderJsonSchema(
+                  z.object({
+                    a: makeCol([z.string().min(1), z.number()]),
+                    b: makeCol([z.string().min(1), z.number()]),
+                    l: z.object({ k: z.string() }),
+                    c: makeCol([z.boolean(), z.number()]),
+                  }),
+                  { keepConstraints },
+                ).schema,
+              );
+
+              // Repeated reference inside one field: `r: z.union([u, u])`
+              for (const mutKind of ['optional', 'accessor'] as const) {
+                let triggerDup = phase === 'cold';
+                let dupAccReads = 0;
+                const dupM: z.ZodTypeAny[] = [z.string().min(1), z.number()];
+                const dupCol = makeCol(dupM);
+                const stableDup = z.string();
+                const sDup = z.object({
+                  r: z.union([dupCol, dupCol]),
+                  l: z.late.object(() => {
+                    if (triggerDup) {
+                      if (mutKind === 'optional') dupM[0] = z.string().optional();
+                      else {
+                        Object.defineProperty(dupM, 0, {
+                          configurable: true,
+                          enumerable: true,
+                          get() {
+                            dupAccReads += 1;
+                            throw new Error('duplicate field accessor must not run');
+                          },
+                        });
+                      }
+                    }
+                    return { k: stableDup };
+                  }),
+                });
+                if (phase === 'warm') {
+                  zodToProviderJsonSchema(sDup, { keepConstraints });
+                  triggerDup = true;
+                }
+                const resDup = zodToProviderJsonSchema(sDup, { keepConstraints });
+                expect(dupAccReads).toBe(0);
+                expect((resDup.schema.required as string[]) ?? []).toEqual(['r', 'l']);
+              }
+            }
+
+            // #9: Shadowing does not eagerly invoke getters on unrelated later tuples (Astra R22 #3)
+            {
+              const mutM: z.ZodTypeAny[] = [z.string().min(1), z.number()];
+              const mutCol = makeCol(mutM);
+              const unrelatedItems: z.ZodTypeAny[] = [z.string()];
+              let oneShotReads = 0;
+              Object.defineProperty(unrelatedItems, 0, {
+                configurable: true,
+                enumerable: true,
+                get() {
+                  oneShotReads += 1;
+                  if (oneShotReads > 1) throw new Error('unrelated tuple getter read twice');
+                  return z.string();
+                },
+              });
+              const sUnrel = z.object({
+                u: mutCol,
+                mut: z.late.object(() => {
+                  mutM[0] = z.boolean();
+                  return { ok: z.string() };
+                }),
+                other: z.tuple(unrelatedItems as [z.ZodTypeAny, ...z.ZodTypeAny[]]),
+              });
+              const resUnrel = zodToProviderJsonSchema(sUnrel, { keepConstraints });
+              expect(oneShotReads).toBe(1);
+              expect((resUnrel.schema.properties as Record<string, unknown>).other).toBeDefined();
+            }
           }
         }
       }
