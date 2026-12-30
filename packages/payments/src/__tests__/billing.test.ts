@@ -3185,19 +3185,23 @@ describe('usage and purchases', () => {
           });
           const call = hookMulti(makeRecord('multi-inv-1', 'tenant-a'), undefined, multiDb);
           await gate;
-          // Invalidation #1 (existing-customer discovery purchase)
+          // Invalidation #1 (actual customer replacement #1 while lookup #1 is pending)
+          envMulti.fake.customers.delete(id0);
           await envMulti.payments.billing.purchase(envMulti.ctx, {
-            description: 'Existing customer purchase',
+            description: 'First replacement during lookup',
             currency: 'usd',
             amount: 100,
           });
+          const [row1] = await envMulti.data.PaymentBillingCustomer.findMany({});
+          const id1 = row1.providerCustomerId as string;
+          expect(id1).not.toBe(id0);
           gate = new Promise<void>((r) => {
             attemptStarted = r;
           });
           releaseAttempt([{ provider_customer_id: id0 }]);
           await gate;
-          // Invalidation #2 (actual replacement while fallback lookup #2 is pending)
-          envMulti.fake.customers.delete(id0);
+          // Invalidation #2 (actual replacement #2 while fallback lookup #2 is pending)
+          envMulti.fake.customers.delete(id1);
           await envMulti.payments.billing.purchase(envMulti.ctx, {
             description: 'Actual replacement during fallback',
             currency: 'usd',
@@ -3205,7 +3209,7 @@ describe('usage and purchases', () => {
           });
           const [rowNew] = await envMulti.data.PaymentBillingCustomer.findMany({});
           const idNew = rowNew.providerCustomerId as string;
-          expect(idNew).not.toBe(id0);
+          expect(idNew).not.toBe(id1);
           // Release fallback #2 with stale id0 -> must re-resolve to idNew (attempt #3)
           releaseAttempt([{ provider_customer_id: id0 }]);
           await call;
@@ -3216,7 +3220,7 @@ describe('usage and purchases', () => {
             ),
           ).toBe(true);
 
-          // Exhausting all bounded attempts fails closed instead of sending stale id
+          // Exhausting all bounded attempts via repeated actual replacements fails closed
           let releaseEx!: (rows: unknown[]) => void;
           let exStarted!: () => void;
           const exDb = {
@@ -3233,6 +3237,10 @@ describe('usage and purchases', () => {
           const exCall = hookMulti(makeRecord('multi-ex-1', 'tenant-a'), undefined, exDb);
           for (let i = 0; i < 4; i++) {
             await exGate;
+            const [curRow] = await envMulti.data.PaymentBillingCustomer.findMany({});
+            if (curRow?.providerCustomerId) {
+              envMulti.fake.customers.delete(curRow.providerCustomerId as string);
+            }
             await envMulti.payments.billing.purchase(envMulti.ctx, {
               description: `Invalidate #${i}`,
               currency: 'usd',
@@ -3494,6 +3502,306 @@ describe('usage and purchases', () => {
               spy.mockRestore();
             }
           }
+        }
+      }
+    });
+
+    it('guards delayed retry/resubmit/cold races, isolates unrelated usage rejections, and deduplicates unchanged change-check rows', async () => {
+      const makeRecord = (id: string, tenantId: string) => ({
+        id,
+        tenantId,
+        actor: 'u-1',
+        provider: 'openai',
+        model: 'gpt-4o',
+        operation: 'generate' as const,
+        usage: { inputTokens: 5, outputTokens: 5, totalTokens: 10 },
+        cost: 0.001,
+        latencyMs: 10,
+        status: 'success' as const,
+        timestamp: new Date('2026-06-01T00:00:00Z'),
+      });
+      // 15a. Delayed retry and delayed resubmit reading an old customer id cannot overwrite
+      //      a newer ordinary cache fill of `cus_new` (Astra R11 #1).
+      {
+        // Delayed resubmit vs newer ordinary cache fill
+        const envSub = billingEnv();
+        const hookSub = envSub.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerRevalidateMs: 0,
+        });
+        let releaseSubRead!: (rows: unknown[]) => void;
+        let subReadStarted!: () => void;
+        let q = 0;
+        const dbSub = {
+          async execute() {
+            q++;
+            if (q === 1) {
+              subReadStarted();
+              return new Promise<unknown[]>((r) => {
+                releaseSubRead = r;
+              });
+            }
+            return [{ provider_customer_id: 'cus_15a_new' }];
+          },
+        };
+        const subGate = new Promise<void>((r) => {
+          subReadStarted = r;
+        });
+        const subP = hookSub.resubmit(makeRecord('15a-sub', 'tenant-15a'), dbSub);
+        await subGate;
+        // Ordinary cold lookup completes and populates cache with `cus_15a_new`
+        await hookSub(makeRecord('15a-cold', 'tenant-15a'), undefined, dbSub);
+        // Delayed resubmit read finishes with stale `cus_15a_old`: must detect newer
+        // confirmed `cus_15a_new` and never overwrite cache or meter `cus_15a_old`.
+        releaseSubRead([{ provider_customer_id: 'cus_15a_old' }]);
+        const subOut = await subP;
+        expect(subOut).toMatchObject({ status: 'resubmitted', customerId: 'cus_15a_new' });
+        await hookSub(makeRecord('15a-after', 'tenant-15a'), undefined, dbSub);
+        expect(envSub.fake.usage.map((u) => u.customerId)).toEqual([
+          'cus_15a_new',
+          'cus_15a_new',
+          'cus_15a_new',
+        ]);
+
+        // Delayed provider-error retry vs newer ordinary cache fill
+        const envRet = billingEnv();
+        const hookRet = envRet.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerRevalidateMs: 0,
+        });
+        const rawRec = envRet.fake.recordUsage;
+        if (!rawRec) throw new Error('fake provider missing recordUsage');
+        const origRec = rawRec.bind(envRet.fake);
+        let failInitial = true;
+        const spy = vi.spyOn(envRet.fake, 'recordUsage').mockImplementation(async (inpt) => {
+          if (failInitial && inpt.customerId === 'cus_15a_gone') {
+            failInitial = false;
+            throw new PlumbusError(ErrorCode.Conflict, 'No such customer', {
+              reason: 'payments_provider_customer_missing',
+            });
+          }
+          return origRec(inpt);
+        });
+        try {
+          let releaseRetRead!: (rows: unknown[]) => void;
+          let retReadStarted!: () => void;
+          let qr = 0;
+          const dbRet = {
+            async execute() {
+              qr++;
+              if (qr === 1) return [{ provider_customer_id: 'cus_15a_gone' }];
+              if (qr === 2) {
+                retReadStarted();
+                return new Promise<unknown[]>((r) => {
+                  releaseRetRead = r;
+                });
+              }
+              return [{ provider_customer_id: 'cus_15a_ret_new' }];
+            },
+          };
+          const retGate = new Promise<void>((r) => {
+            retReadStarted = r;
+          });
+          const retP = hookRet(makeRecord('15a-ret', 'tenant-15a-r'), undefined, dbRet);
+          await retGate;
+          await hookRet(makeRecord('15a-ret-cold', 'tenant-15a-r'), undefined, dbRet);
+          releaseRetRead([{ provider_customer_id: 'cus_15a_ret_old' }]);
+          await retP;
+          await hookRet(makeRecord('15a-ret-after', 'tenant-15a-r'), undefined, dbRet);
+          expect(envRet.fake.usage.map((u) => u.customerId)).toEqual([
+            'cus_15a_ret_new',
+            'cus_15a_ret_new',
+            'cus_15a_ret_new',
+          ]);
+        } finally {
+          spy.mockRestore();
+        }
+      }
+
+      // 15b. Delayed cold lookup returning `cus_old` after `resubmit()` accepted/metered
+      //      `cus_new` must NOT dispatch `cus_old` (Astra R11 #2).
+      {
+        const envCold = billingEnv();
+        const hookCold = envCold.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerRevalidateMs: 0,
+        });
+        let releaseCold!: (rows: unknown[]) => void;
+        let coldStarted!: () => void;
+        let q = 0;
+        const dbCold = {
+          async execute() {
+            q++;
+            if (q === 1) {
+              coldStarted();
+              return new Promise<unknown[]>((r) => {
+                releaseCold = r;
+              });
+            }
+            return [{ provider_customer_id: 'cus_15b_new' }];
+          },
+        };
+        const cGate = new Promise<void>((r) => {
+          coldStarted = r;
+        });
+        const coldP = hookCold(makeRecord('15b-cold', 'tenant-15b'), undefined, dbCold);
+        await cGate;
+        const resubOut = await hookCold.resubmit(makeRecord('15b-resub', 'tenant-15b'), dbCold);
+        expect(resubOut).toMatchObject({ status: 'resubmitted', customerId: 'cus_15b_new' });
+        releaseCold([{ provider_customer_id: 'cus_15b_old' }]);
+        await coldP;
+        expect(envCold.fake.usage.some((u) => u.customerId === 'cus_15b_old')).toBe(false);
+        expect(envCold.fake.usage.map((u) => u.customerId)).toEqual(['cus_15b_new', 'cus_15b_new']);
+      }
+
+      // 15c. Concurrent purchases discovering the same unchanged customer never exhaust
+      //      lookup retries or drop metering (Astra R11 #3).
+      {
+        const envConc = billingEnv();
+        await envConc.payments.syncCatalog();
+        const { sub } = await subscribed(envConc, 'team');
+        const customerId = sub.customerId;
+        const hookConc = envConc.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerRevalidateMs: 0,
+        });
+        let releaseRead!: (rows: unknown[]) => void;
+        let readStarted!: () => void;
+        const dbConc = {
+          async execute() {
+            readStarted();
+            return new Promise<unknown[]>((r) => {
+              releaseRead = r;
+            });
+          },
+        };
+        const gate = new Promise<void>((r) => {
+          readStarted = r;
+        });
+        const usageP = hookConc(makeRecord('15c-usage', 'tenant-a'), undefined, dbConc);
+        await gate;
+        // 6 concurrent purchases discovering the same existing customer (previousProviderCustomerId === null)
+        await Promise.all(
+          Array.from({ length: 6 }, (_, i) =>
+            envConc.payments.billing.purchase(envConc.ctx, {
+              description: `credits-${i}`,
+              currency: 'usd',
+              amount: 1000,
+              email: 'owner@acme.test',
+            }),
+          ),
+        );
+        releaseRead([{ provider_customer_id: customerId }]);
+        await usageP;
+        expect(envConc.fake.usage).toHaveLength(1);
+        expect(envConc.fake.usage[0]?.customerId).toBe(customerId);
+      }
+
+      // 15d. Usage rejections for an unrelated customer (via meter error report webhook)
+      //      never invalidate in-flight lookups for other tenants (Opus R11 #1).
+      {
+        const envRej = billingEnv();
+        const hookRej = envRej.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerRevalidateMs: 0,
+        });
+        let releaseTenantA!: (rows: unknown[]) => void;
+        let tenantAStarted!: () => void;
+        const dbRej = {
+          async execute(query: unknown) {
+            const rawSql = JSON.stringify(query);
+            if (rawSql.includes('tenant-a')) {
+              tenantAStarted();
+              return new Promise<unknown[]>((r) => {
+                releaseTenantA = r;
+              });
+            }
+            return [{ provider_customer_id: 'cus_unrelated' }];
+          },
+        };
+        const aGate = new Promise<void>((r) => {
+          tenantAStarted = r;
+        });
+        const aPromise = hookRej(makeRecord('15d-a', 'tenant-a'), undefined, dbRej);
+        await aGate;
+        // Fire 6 meter-error-report webhooks for unrelated `cus_unrelated` while tenant-a
+        // lookup is in flight: none should raise `globalChangeEpoch` or invalidate tenant-a.
+        for (let i = 0; i < 6; i++) {
+          await hookRej(makeRecord(`15d-b-${i}`, 'tenant-b'), undefined, dbRej);
+          const report = envRej.fake.meterErrorReport();
+          if (report) {
+            await deliverTestWebhook(envRej.payments, envRej.ctx, report);
+          }
+        }
+        releaseTenantA([{ provider_customer_id: 'cus_tenant_a' }]);
+        await aPromise;
+        expect(
+          envRej.fake.usage.some(
+            (u) => u.customerId === 'cus_tenant_a' && u.identifier === 'plumbus-ai:15d-a',
+          ),
+        ).toBe(true);
+      }
+
+      // 15e. Short `customerRevalidateMs` re-reading the same unchanged row in the overlap
+      //      window during slow cold lookups never exhausts retries or drops metering (Opus R11 #2).
+      {
+        const envShort = billingEnv();
+        const hookShort = envShort.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerRevalidateMs: 1,
+        });
+        let now = 500_000_000;
+        const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+        try {
+          let releaseSlow!: (rows: unknown[]) => void;
+          let slowStarted!: () => void;
+          let slowCount = 0;
+          const dbShort = {
+            async execute(query: unknown) {
+              const rawSql = JSON.stringify(query);
+              if (rawSql.includes('updated_at')) {
+                return [
+                  {
+                    tenant_id: 'tenant-15e',
+                    owner_id: 'tenant-15e',
+                    livemode: false,
+                    provider_customer_id: 'cus_15e_same',
+                  },
+                ];
+              }
+              if (rawSql.includes('tenant-trigger')) return [];
+              slowCount++;
+              if (slowCount === 1) {
+                slowStarted();
+                return new Promise<unknown[]>((r) => {
+                  releaseSlow = r;
+                });
+              }
+              return [{ provider_customer_id: 'cus_15e_same' }];
+            },
+          };
+          const sGate = new Promise<void>((r) => {
+            slowStarted = r;
+          });
+          const slowP = hookShort(makeRecord('15e-1', 'tenant-15e'), undefined, dbShort);
+          await sGate;
+          // Trigger 6 change-check polls returning the same unchanged customer row
+          for (let i = 0; i < 6; i++) {
+            now += 10;
+            await hookShort(makeRecord(`15e-trig-${i}`, 'tenant-trigger'), undefined, dbShort);
+          }
+          releaseSlow([{ provider_customer_id: 'cus_15e_same' }]);
+          await slowP;
+          expect(envShort.fake.usage).toHaveLength(1);
+          expect(envShort.fake.usage[0]?.customerId).toBe('cus_15e_same');
+        } finally {
+          clock.mockRestore();
         }
       }
     });

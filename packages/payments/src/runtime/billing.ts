@@ -814,11 +814,16 @@ interface DbBridgeState {
   inFlightLookups: Map<string, InFlightCustomerLookup>;
   pendingLookups: number;
   seq: number;
-  globalEpoch: number;
+  globalWriteEpoch: number;
+  globalChangeEpoch: number;
   prunedFloor: number;
   keyEpoch: Map<string, number>;
   changePrunedFloor: number;
   changeEpoch: Map<string, number>;
+  /** Last provider customer id observed per key by `runChangeCheck` (prevents re-bumping unchanged rows in the overlap window). */
+  seenChangeCustomerIds: Map<string, string>;
+  /** Latest customer id accepted by a fresh direct write/dispatch (`retry`, `resubmit`, `setCachedPositive`, `runChangeCheck`). */
+  confirmedCustomerIds: Map<string, { customerId: string; seq: number }>;
   checkedAt: number | null;
   checking: Promise<void> | null;
 }
@@ -859,11 +864,14 @@ function createAiUsageBridge(
         inFlightLookups: new Map(),
         pendingLookups: 0,
         seq: 0,
-        globalEpoch: 0,
+        globalWriteEpoch: 0,
+        globalChangeEpoch: 0,
         prunedFloor: 0,
         keyEpoch: new Map(),
         changePrunedFloor: 0,
         changeEpoch: new Map(),
+        seenChangeCustomerIds: new Map(),
+        confirmedCustomerIds: new Map(),
         checkedAt: null,
         checking: null,
       };
@@ -875,15 +883,67 @@ function createAiUsageBridge(
 
   const versionOf = (state: DbBridgeState, key: string): number => {
     const k = state.keyEpoch.get(key) ?? 0;
-    const floor = state.globalEpoch > state.prunedFloor ? state.globalEpoch : state.prunedFloor;
+    const globalFloor =
+      state.globalWriteEpoch > state.globalChangeEpoch
+        ? state.globalWriteEpoch
+        : state.globalChangeEpoch;
+    const floor = globalFloor > state.prunedFloor ? globalFloor : state.prunedFloor;
     return k > floor ? k : floor;
   };
 
   const changeVersionOf = (state: DbBridgeState, key: string): number => {
     const k = state.changeEpoch.get(key) ?? 0;
     const floor =
-      state.globalEpoch > state.changePrunedFloor ? state.globalEpoch : state.changePrunedFloor;
+      state.globalChangeEpoch > state.changePrunedFloor
+        ? state.globalChangeEpoch
+        : state.changePrunedFloor;
     return k > floor ? k : floor;
+  };
+
+  const recordConfirmedCustomer = (
+    state: DbBridgeState,
+    key: string,
+    customerId: string,
+    seq: number,
+  ): void => {
+    state.confirmedCustomerIds.delete(key);
+    const limit = Math.max(cacheMax * 4, 1_024);
+    if (state.confirmedCustomerIds.size >= limit) {
+      const oldest = state.confirmedCustomerIds.keys().next().value;
+      if (oldest !== undefined) state.confirmedCustomerIds.delete(oldest);
+    }
+    state.confirmedCustomerIds.set(key, { customerId, seq });
+  };
+
+  const recordSeenChangeCustomer = (
+    state: DbBridgeState,
+    key: string,
+    customerId: string,
+  ): void => {
+    state.seenChangeCustomerIds.delete(key);
+    const limit = Math.max(cacheMax * 4, 1_024);
+    if (state.seenChangeCustomerIds.size >= limit) {
+      const oldest = state.seenChangeCustomerIds.keys().next().value;
+      if (oldest !== undefined) state.seenChangeCustomerIds.delete(oldest);
+    }
+    state.seenChangeCustomerIds.set(key, customerId);
+  };
+
+  const hasNewerDifferentCustomer = (
+    state: DbBridgeState,
+    key: string,
+    customerId: string,
+    readSeq: number,
+  ): boolean => {
+    const confirmed = state.confirmedCustomerIds.get(key);
+    if (confirmed && confirmed.seq > readSeq && confirmed.customerId !== customerId) {
+      return true;
+    }
+    const pos = state.positiveCache.get(key);
+    if (pos && versionOf(state, key) > readSeq && pos.customerId !== customerId) {
+      return true;
+    }
+    return false;
   };
 
   const bumpKey = (state: DbBridgeState, key: string): number => {
@@ -937,11 +997,23 @@ function createAiUsageBridge(
     return next;
   };
 
+  // Fences cache writes globally without raising `globalChangeEpoch`, so a usage
+  // rejection for one customer does not invalidate in-flight lookups for unrelated owners.
+  const bumpWriteAll = (state: DbBridgeState): number => {
+    const next = ++state.seq;
+    state.globalWriteEpoch = next;
+    state.keyEpoch.clear();
+    return next;
+  };
+
   const bumpAll = (state: DbBridgeState): number => {
     const next = ++state.seq;
-    state.globalEpoch = next;
+    state.globalWriteEpoch = next;
+    state.globalChangeEpoch = next;
     state.keyEpoch.clear();
     state.changeEpoch.clear();
+    state.seenChangeCustomerIds.clear();
+    state.confirmedCustomerIds.clear();
     return next;
   };
 
@@ -996,7 +1068,8 @@ function createAiUsageBridge(
   ): void => {
     state.negativeCache.delete(key);
     if (cacheMax <= 0 || cacheTtlMs <= 0) return;
-    bumpKey(state, key);
+    const writeSeq = bumpKey(state, key);
+    recordConfirmedCustomer(state, key, customerId, writeSeq);
     state.positiveCache.delete(key);
     if (state.positiveCache.size >= cacheMax) {
       const oldest = state.positiveCache.keys().next().value;
@@ -1028,17 +1101,26 @@ function createAiUsageBridge(
       if (change.owner.ownerType !== ownerType) return;
       const key = cacheKeyOf(change.owner.tenantId, change.owner.ownerId, change.livemode);
       forEachLiveDbState((state) => {
-        bumpChange(state, key);
-        state.inFlightLookups.delete(key);
-        state.negativeCache.delete(key);
         if (change.previousProviderCustomerId !== null) {
+          bumpChange(state, key);
+          state.seenChangeCustomerIds.delete(key);
+          state.confirmedCustomerIds.delete(key);
+          state.inFlightLookups.delete(key);
+          state.negativeCache.delete(key);
           state.positiveCache.delete(key);
+        } else {
+          // First-time customer creation or concurrent discovery of an existing unchanged
+          // customer: fence stale negative-cache writes and evict cached misses without
+          // bumping `changeEpoch`, so concurrent purchases never exhaust lookup retries.
+          bumpKey(state, key);
+          state.inFlightLookups.delete(key);
+          state.negativeCache.delete(key);
         }
       });
     },
     onUsageRejected(customerId) {
       forEachLiveDbState((state) => {
-        bumpAll(state);
+        bumpWriteAll(state);
         state.inFlightLookups.clear();
         if (customerId === null) {
           state.positiveCache.clear();
@@ -1112,7 +1194,12 @@ function createAiUsageBridge(
         state.pendingLookups--;
       }
       const writeInvalidated = versionOf(state, cacheKey) > retrySeq;
-      const changeInvalidated = changeVersionOf(state, cacheKey) > retrySeq;
+      const staleAgainstConfirmed =
+        retry.status === 'found' &&
+        writeInvalidated &&
+        hasNewerDifferentCustomer(state, cacheKey, retry.customerId, retrySeq);
+      const changeInvalidated =
+        changeVersionOf(state, cacheKey) > retrySeq || staleAgainstConfirmed;
       if (!writeInvalidated) {
         if (retry.status === 'found') {
           setCachedPositive(state, cacheKey, retry.customerId, Date.now());
@@ -1147,7 +1234,10 @@ function createAiUsageBridge(
       return {
         customerId: outcome.res.customerId,
         changeEpoch: outcome.changeEpoch,
-        invalidated: outcome.invalidated || changeVersionOf(state, cacheKey) > outcome.changeEpoch,
+        invalidated:
+          outcome.invalidated ||
+          changeVersionOf(state, cacheKey) > outcome.changeEpoch ||
+          hasNewerDifferentCustomer(state, cacheKey, outcome.res.customerId, outcome.changeEpoch),
       };
     }
     const lookupSeq = state.seq;
@@ -1155,7 +1245,12 @@ function createAiUsageBridge(
     const promise = lookupCustomerId(db, tenantId, ownerId, livemode)
       .then((res): CoalescedLookupOutcome => {
         const writeInvalidated = versionOf(state, cacheKey) > lookupSeq;
-        const changeInvalidated = changeVersionOf(state, cacheKey) > lookupSeq;
+        const staleAgainstConfirmed =
+          res.status === 'found' &&
+          writeInvalidated &&
+          hasNewerDifferentCustomer(state, cacheKey, res.customerId, lookupSeq);
+        const changeInvalidated =
+          changeVersionOf(state, cacheKey) > lookupSeq || staleAgainstConfirmed;
         if (!writeInvalidated) {
           if (res.status === 'found') {
             setCachedPositive(state, cacheKey, res.customerId, Date.now());
@@ -1181,7 +1276,10 @@ function createAiUsageBridge(
     return {
       customerId: outcome.res.customerId,
       changeEpoch: outcome.changeEpoch,
-      invalidated: outcome.invalidated || changeVersionOf(state, cacheKey) > outcome.changeEpoch,
+      invalidated:
+        outcome.invalidated ||
+        changeVersionOf(state, cacheKey) > outcome.changeEpoch ||
+        hasNewerDifferentCustomer(state, cacheKey, outcome.res.customerId, outcome.changeEpoch),
     };
   };
 
@@ -1266,13 +1364,27 @@ function createAiUsageBridge(
       for (const row of validated) {
         const key = cacheKeyOf(row.tenantId, row.ownerId, row.livemode);
         const hadInterveningChangeForKey = versionOf(state, key) > seqBefore;
-        // Always bump this owner's change epoch (even when currently uncached) and evict any
-        // matching pending lookup so delayed async writers (`resubmit`, retries, misses)
-        // started before this replacement can never restore an obsolete id.
-        bumpChange(state, key);
-        state.inFlightLookups.delete(key);
         const pos = state.positiveCache.get(key);
         const neg = state.negativeCache.get(key);
+        const prevSeen = state.seenChangeCustomerIds.get(key);
+        // Unchanged row re-read from the 60-second overlap window: skip bumping
+        // `changeEpoch` when this exact customer id was already observed and nothing
+        // in cache contradicts it, so short `customerRevalidateMs` intervals never
+        // exhaust lookup retries for an unchanged customer.
+        if (
+          !hadInterveningChangeForKey &&
+          prevSeen === row.providerCustomerId &&
+          (!pos || pos.customerId === row.providerCustomerId) &&
+          !neg
+        ) {
+          continue;
+        }
+        recordSeenChangeCustomer(state, key, row.providerCustomerId);
+        // Bump this owner's change epoch (even when currently uncached) and evict any
+        // matching pending lookup so delayed async writers (`resubmit`, retries, misses)
+        // started before this replacement can never restore an obsolete id.
+        const changeSeq = bumpChange(state, key);
+        state.inFlightLookups.delete(key);
         if (hadInterveningChangeForKey) {
           // An in-process write/invalidation occurred for THIS owner while the check query
           // was in flight: never overwrite with a potentially older snapshot, and evict any
@@ -1285,6 +1397,7 @@ function createAiUsageBridge(
           }
           continue;
         }
+        recordConfirmedCustomer(state, key, row.providerCustomerId, changeSeq);
         if (pos && pos.customerId !== row.providerCustomerId) {
           state.positiveCache.set(key, {
             customerId: row.providerCustomerId,
@@ -1460,6 +1573,7 @@ function createAiUsageBridge(
     state.pendingLookups++;
     try {
       let fresh: string | undefined;
+      let freshReadSeq = state.seq;
       let retryExhausted = false;
       for (let attempt = 0; attempt < MAX_INVALIDATION_RESOLVE_ATTEMPTS; attempt++) {
         const readSeq = state.seq;
@@ -1470,8 +1584,12 @@ function createAiUsageBridge(
           fresh = undefined;
           break;
         }
-        if (changeVersionOf(state, cacheKey) <= readSeq) {
+        if (
+          changeVersionOf(state, cacheKey) <= readSeq &&
+          !hasNewerDifferentCustomer(state, cacheKey, freshRes.customerId, readSeq)
+        ) {
           fresh = freshRes.customerId;
+          freshReadSeq = readSeq;
           break;
         }
         if (attempt === MAX_INVALIDATION_RESOLVE_ATTEMPTS - 1) {
@@ -1483,14 +1601,19 @@ function createAiUsageBridge(
       }
       retried = Boolean(fresh && fresh !== customerId);
       if (fresh && fresh !== customerId) {
-        // Fence outstanding cold lookups before awaiting the provider so a slower cold
-        // lookup returning the old id or a miss cannot populate the cache and block
-        // caching `fresh` once the provider accepts it.
-        const retryWriteVersion = bumpKey(state, cacheKey);
-        state.inFlightLookups.delete(cacheKey);
+        // Only fence and cache if no newer cache write already landed while our DB read
+        // was in flight, so a delayed retry reading an older id can never overwrite a
+        // newer ordinary cache fill.
+        const canFenceAndCache = versionOf(state, cacheKey) <= freshReadSeq;
+        let retryWriteVersion = freshReadSeq;
+        if (canFenceAndCache) {
+          retryWriteVersion = bumpKey(state, cacheKey);
+          recordConfirmedCustomer(state, cacheKey, fresh, retryWriteVersion);
+          state.inFlightLookups.delete(cacheKey);
+        }
         try {
           await send(fresh);
-          if (versionOf(state, cacheKey) <= retryWriteVersion) {
+          if (canFenceAndCache && versionOf(state, cacheKey) <= retryWriteVersion) {
             setCachedPositive(state, cacheKey, fresh, Date.now());
           }
           return;
@@ -1530,13 +1653,18 @@ function createAiUsageBridge(
     state.pendingLookups++;
     try {
       let current: string | undefined;
+      let currentReadSeq = state.seq;
       let resubmitExhausted = false;
       for (let attempt = 0; attempt < MAX_INVALIDATION_RESOLVE_ATTEMPTS; attempt++) {
         const readSeq = state.seq;
         const currentRes = await lookupCustomerId(db, tenantId, ownerId, livemode);
         if (currentRes.status !== 'found') return skipped;
-        if (changeVersionOf(state, cacheKey) <= readSeq) {
+        if (
+          changeVersionOf(state, cacheKey) <= readSeq &&
+          !hasNewerDifferentCustomer(state, cacheKey, currentRes.customerId, readSeq)
+        ) {
           current = currentRes.customerId;
+          currentReadSeq = readSeq;
           break;
         }
         if (attempt === MAX_INVALIDATION_RESOLVE_ATTEMPTS - 1) {
@@ -1564,10 +1692,17 @@ function createAiUsageBridge(
           { reason: 'payments_usage_identifier_too_long', aiCostRecordId: record.id },
         );
       }
-      // Fence outstanding cold lookups before awaiting the provider so a slower cold
-      // lookup returning an old id or miss cannot overwrite the cache while sending.
-      const resubmitWriteVersion = bumpKey(state, cacheKey);
-      state.inFlightLookups.delete(cacheKey);
+      // Only fence and cache if no newer cache write already landed while our DB read
+      // was in flight, so a delayed resubmit reading an older id can never overwrite a
+      // newer ordinary cache fill; when fencing, record `current` as confirmed so a
+      // slower cold lookup returning an older id refuses to dispatch it.
+      const canFenceAndCache = versionOf(state, cacheKey) <= currentReadSeq;
+      let resubmitWriteVersion = currentReadSeq;
+      if (canFenceAndCache) {
+        resubmitWriteVersion = bumpKey(state, cacheKey);
+        recordConfirmedCustomer(state, cacheKey, current, resubmitWriteVersion);
+        state.inFlightLookups.delete(cacheKey);
+      }
       try {
         await recordUsage({
           customerId: current,
@@ -1586,7 +1721,7 @@ function createAiUsageBridge(
           `the provider has no customer ${current} either`,
         );
       }
-      if (versionOf(state, cacheKey) <= resubmitWriteVersion) {
+      if (canFenceAndCache && versionOf(state, cacheKey) <= resubmitWriteVersion) {
         setCachedPositive(state, cacheKey, current, Date.now());
       }
       return { status: 'resubmitted', customerId: current, identifier };
