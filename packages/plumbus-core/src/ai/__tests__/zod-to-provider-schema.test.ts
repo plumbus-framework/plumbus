@@ -382,26 +382,44 @@ describe('zodToProviderJsonSchema', () => {
     expect(zodToProviderJsonSchema(partialStatic)).toBe(zodToProviderJsonSchema(partialStatic));
   });
 
-  it('caches z.object() and derived .extend() / .merge() schemas while invalidating mutated shapes', () => {
+  it('caches static z.object() and eager combinators while bypassing dynamic .extend() / .merge() and invalidating mutated shapes', () => {
     const base = z.object({ a: z.string() });
     const baseFirst = zodToProviderJsonSchema(base);
     const baseSecond = zodToProviderJsonSchema(base);
     expect(baseSecond).toBe(baseFirst);
     expect(Object.isFrozen(baseFirst)).toBe(true);
 
-    const extended = base.extend({ b: z.number() });
-    const extendedFirst = zodToProviderJsonSchema(extended);
-    const extendedSecond = zodToProviderJsonSchema(extended);
-    expect(extendedSecond).toBe(extendedFirst);
-    expect(Object.isFrozen(extendedFirst)).toBe(true);
-    expect(extendedFirst.schema.required).toEqual(['a', 'b']);
+    // Eager combinators (.partial(), .pick(), .omit(), .required()) stay cacheable.
+    const picked = base.pick({ a: true });
+    expect(zodToProviderJsonSchema(picked)).toBe(zodToProviderJsonSchema(picked));
 
-    const merged = base.merge(z.object({ c: z.boolean() }));
-    const mergedFirst = zodToProviderJsonSchema(merged);
-    const mergedSecond = zodToProviderJsonSchema(merged);
-    expect(mergedSecond).toBe(mergedFirst);
-    expect(Object.isFrozen(mergedFirst)).toBe(true);
-    expect(mergedFirst.schema.required).toEqual(['a', 'c']);
+    // .extend() and .merge() wrap `this._def.shape()` dynamically, so they bypass caching
+    // and evaluate underlying late/accessor shapes exactly once per call.
+    let lateCalls = 0;
+    const altLate = z.late.object(() => {
+      lateCalls += 1;
+      return lateCalls % 2 === 1 ? { v: z.string() } : { v: z.number() };
+    });
+    const extendedLate = altLate.extend({ b: z.boolean() });
+    const ext1 = zodToProviderJsonSchema(extendedLate);
+    const ext2 = zodToProviderJsonSchema(extendedLate);
+    expect(lateCalls).toBe(2);
+    expect((ext1.schema.properties as Record<string, { type?: string }>).v?.type).toBe('string');
+    expect((ext2.schema.properties as Record<string, { type?: string }>).v?.type).toBe('number');
+    expect(ext1.schema.required).toEqual(['v', 'b']);
+
+    let mergeCalls = 0;
+    const mergeLate = z.late.object(() => {
+      mergeCalls += 1;
+      return mergeCalls % 2 === 1 ? { m: z.string() } : { m: z.number() };
+    });
+    const mergedLate = mergeLate.merge(z.object({ c: z.boolean() }));
+    const m1 = zodToProviderJsonSchema(mergedLate);
+    const m2 = zodToProviderJsonSchema(mergedLate);
+    expect(mergeCalls).toBe(2);
+    expect((m1.schema.properties as Record<string, { type?: string }>).m?.type).toBe('string');
+    expect((m2.schema.properties as Record<string, { type?: string }>).m?.type).toBe('number');
+    expect(m1.schema.required).toEqual(['m', 'c']);
 
     // Mutating a plain shape object in place invalidates the cached entry cleanly.
     const mutableShape: { v: z.ZodLiteral<'v1'> | z.ZodLiteral<'v2'> } = { v: z.literal('v1') };
@@ -416,6 +434,69 @@ describe('zodToProviderJsonSchema', () => {
     expect(
       (afterMutation.schema.properties as Record<string, Record<string, unknown>>).v?.const,
     ).toBe('v2');
+  });
+
+  it('preserves unrestricted union branches (any, unknown, instanceof) and invalidates all-enum unions on member mutation', () => {
+    for (const keepConstraints of [false, true]) {
+      const strOrUnknown = zodToProviderJsonSchema(
+        z.object({ v: z.union([z.string(), z.unknown()]) }),
+        { keepConstraints },
+      );
+      expect((strOrUnknown.schema.properties as Record<string, unknown>).v).toEqual({
+        anyOf: [{ type: 'string' }, {}],
+      });
+
+      const objOrDate = zodToProviderJsonSchema(
+        z.object({ v: z.union([z.object({ a: z.string() }), z.instanceof(Date)]) }),
+        { keepConstraints },
+      );
+      expect((objOrDate.schema.properties as Record<string, unknown>).v).toEqual({
+        anyOf: [
+          {
+            type: 'object',
+            properties: { a: { type: 'string' } },
+            required: ['a'],
+            additionalProperties: false,
+          },
+          {},
+        ],
+      });
+
+      const anyOrUnknown = zodToProviderJsonSchema(
+        z.object({ v: z.union([z.any(), z.unknown()]) }),
+        { keepConstraints },
+      );
+      expect((anyOrUnknown.schema.properties as Record<string, unknown>).v).toEqual({
+        anyOf: [{}, {}],
+      });
+      expect(anyOrUnknown.optionalParameterCount).toBe(1);
+      expect(anyOrUnknown.unionParameterCount).toBe(1);
+
+      // All-enum union fast path: mutating constituent enum values or replacing _def.values invalidates.
+      const vals = ['a'] as [string, ...string[]];
+      const enumA = z.enum(vals);
+      const unionEnum = z.object({ v: z.union([enumA, z.enum(['b'])]) });
+      const first = zodToProviderJsonSchema(unionEnum, { keepConstraints });
+      expect((first.schema.properties as Record<string, { enum?: string[] }>).v?.enum).toEqual([
+        'a',
+        'b',
+      ]);
+      vals.push('c');
+      const second = zodToProviderJsonSchema(unionEnum, { keepConstraints });
+      expect(second).not.toBe(first);
+      expect((second.schema.properties as Record<string, { enum?: string[] }>).v?.enum).toEqual([
+        'a',
+        'c',
+        'b',
+      ]);
+      (enumA._def as { values: string[] }).values = ['x'];
+      const third = zodToProviderJsonSchema(unionEnum, { keepConstraints });
+      expect(third).not.toBe(second);
+      expect((third.schema.properties as Record<string, { enum?: string[] }>).v?.enum).toEqual([
+        'x',
+        'b',
+      ]);
+    }
   });
 
   it('bypasses caching for accessor-backed ZodObject shapes (getters)', () => {
