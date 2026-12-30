@@ -5220,6 +5220,75 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
             },
           });
         }
+
+        // R31 #1 (Astra & Opus): Binary views above 65,536 elements (65,537-byte Buffer and
+        // Uint8Array) preserve both cross-version replay (v1 <-> v2) and handler isolation.
+        {
+          const bigBuf = Buffer.alloc(65_537, 0x2a);
+          const bigU8 = new Uint8Array(65_537).fill(0x2b);
+          const otherModeHash = (v: unknown) =>
+            mode === 'v2' ? legacyIdempotencyPayloadHash(v) : hashIdempotencyPayload(v);
+          await seed(`r31-big-buf-${mode}`, otherModeHash(bigBuf), { tag: 'replayed-big-buf' });
+          const bigBufReplay = await executeIdempotent(cap, ctxFor(audit), bigBuf, {
+            key: `r31-big-buf-${mode}`,
+            store,
+          });
+          expect(bigBufReplay).toMatchObject({
+            success: true,
+            replayed: true,
+            data: { tag: 'replayed-big-buf' },
+          });
+
+          await seed(`r31-big-u8-${mode}`, otherModeHash(bigU8), { tag: 'replayed-big-u8' });
+          const bigU8Replay = await executeIdempotent(cap, ctxFor(audit), bigU8, {
+            key: `r31-big-u8-${mode}`,
+            store,
+          });
+          expect(bigU8Replay).toMatchObject({
+            success: true,
+            replayed: true,
+            data: { tag: 'replayed-big-u8' },
+          });
+
+          if (mode === 'v2') {
+            let releaseHandler!: () => void;
+            let handlerEntered!: () => void;
+            const enteredGate = new Promise<void>((r) => {
+              handlerEntered = r;
+            });
+            const bigIsoCap = defineCapability({
+              name: 'r31BigIsoCap',
+              domain: 'billing',
+              kind: 'action',
+              access: { roles: ['admin'] },
+              idempotency: { mode: 'required', ttl: '1h' },
+              input: z.any(),
+              output: z.object({ firstByte: z.number() }),
+              effects,
+              handler: async (_ctx, input: Buffer) => {
+                handlerEntered();
+                await new Promise<void>((r) => {
+                  releaseHandler = r;
+                });
+                return { firstByte: input[0] ?? -1 };
+              },
+            });
+            const liveBigBuf = Buffer.alloc(65_537, 0x11);
+            const runP = executeIdempotent(bigIsoCap, ctxFor(audit), liveBigBuf, {
+              key: 'r31-big-iso',
+              store,
+            });
+            await enteredGate;
+            liveBigBuf[0] = 0x99;
+            releaseHandler();
+            const isoOut = await runP;
+            expect(isoOut).toMatchObject({
+              success: true,
+              replayed: false,
+              data: { firstByte: 0x11 },
+            });
+          }
+        }
       } finally {
         if (saved === undefined) delete process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION;
         else process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION = saved;

@@ -713,5 +713,46 @@ describe('zodToOpenApiSchema', () => {
     expect(zodToOpenApiSchema(dynOptSchema).required).toEqual(['tag']);
     optFlag = true;
     expect(zodToOpenApiSchema(dynOptSchema).required).toBeUndefined();
+
+    // R31 #2 & #3 (Astra): Custom bound `isOptional()` on leaf, callable-Proxy `isOptional`
+    // with throwing `name` getter, and dynamic own `isOptional()` on a nested `z.object()`
+    // all stay fresh and never lose instance overrides during container rebuilding.
+    let boundFlag = false;
+    const boundOptField = z.string();
+    function isOptional() {
+      return boundFlag;
+    }
+    (boundOptField as unknown as { isOptional: () => boolean }).isOptional =
+      isOptional.bind(boundOptField);
+    const boundOptSchema = z.object({ b: boundOptField });
+    expect(zodToOpenApiSchema(boundOptSchema).required).toEqual(['b']);
+    boundFlag = true;
+    expect(zodToOpenApiSchema(boundOptSchema).required).toBeUndefined();
+
+    let proxyNameCalls = 0;
+    const proxyOptField = z.string();
+    (proxyOptField as unknown as { isOptional: () => boolean }).isOptional = new Proxy(
+      () => false,
+      {
+        get(target, prop, receiver) {
+          if (prop === 'name') {
+            proxyNameCalls += 1;
+            throw new Error('callable proxy name getter must not run');
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      },
+    );
+    const proxyOptSchema = z.object({ p: proxyOptField });
+    expect(zodToOpenApiSchema(proxyOptSchema).required).toEqual(['p']);
+    expect(proxyNameCalls).toBe(0);
+
+    let nestedOptFlag = false;
+    const nestedObj = z.object({ inner: z.string() });
+    (nestedObj as unknown as { isOptional: () => boolean }).isOptional = () => nestedOptFlag;
+    const parentOfNested = z.object({ child: nestedObj });
+    expect(zodToOpenApiSchema(parentOfNested).required).toEqual(['child']);
+    nestedOptFlag = true;
+    expect(zodToOpenApiSchema(parentOfNested).required).toBeUndefined();
   });
 });

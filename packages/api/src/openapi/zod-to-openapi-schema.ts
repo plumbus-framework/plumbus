@@ -6,6 +6,7 @@ import { ignoreOverride, parseDef, zodToJsonSchema } from 'zod-to-json-schema';
 interface ObjectShapeGuard {
   def: z.ZodObjectDef;
   expectedFields: readonly [string, unknown][];
+  expectedOptionals: readonly boolean[];
 }
 
 /** Live collection/def guard checked on cache hits to catch mutated backing values or leaf defs. */
@@ -44,23 +45,16 @@ function hasProxyInProtoChain(value: object): boolean {
   return false;
 }
 
-function isNativeBoundMethod(fn: unknown, expectedName: string): boolean {
-  return (
-    typeof fn === 'function' &&
-    fn.name === expectedName &&
-    Function.prototype.toString.call(fn) === 'function () { [native code] }'
-  );
-}
-
 function getBoundSchemaMethod(
   schema: object,
   key: 'isOptional' | 'safeParse',
-  expectedBoundName: string,
 ): { ok: true; fn: unknown } | { ok: false } {
   const desc = Object.getOwnPropertyDescriptor(schema, key);
   if (desc === undefined) return { ok: true, fn: undefined };
   if (desc.get !== undefined || desc.set !== undefined) return { ok: false };
-  if (!isNativeBoundMethod(desc.value, expectedBoundName)) return { ok: false };
+  if (typeof desc.value !== 'function' || hasProxyInProtoChain(desc.value as object)) {
+    return { ok: false };
+  }
   return { ok: true, fn: desc.value };
 }
 
@@ -349,9 +343,9 @@ function isCacheableZodSchema(
     return true;
   }
 
-  const optMethod = getBoundSchemaMethod(schema, 'isOptional', 'bound isOptional');
+  const optMethod = getBoundSchemaMethod(schema, 'isOptional');
   if (!optMethod.ok) return false;
-  const spMethod = getBoundSchemaMethod(schema, 'safeParse', 'bound safeParse');
+  const spMethod = getBoundSchemaMethod(schema, 'safeParse');
   if (!spMethod.ok) return false;
 
   const defDesc = Object.getOwnPropertyDescriptor(schema, '_def');
@@ -541,6 +535,7 @@ function isCacheableZodSchema(
         }
         const keys = Object.keys(shape);
         const expectedFields: [string, z.ZodTypeAny][] = [];
+        const expectedOptionals: boolean[] = [];
         for (let i = 0; i < keys.length; i++) {
           const key = keys[i];
           if (key === undefined) continue;
@@ -552,7 +547,6 @@ function isCacheableZodSchema(
         }
         // Pin the same field references for conversion and for the next cache lookup.
         snapshots.set(objectDef, Object.fromEntries(expectedFields));
-        guards.push({ def: objectDef, expectedFields });
         ok = true;
         for (const [, field] of expectedFields) {
           if (
@@ -561,6 +555,15 @@ function isCacheableZodSchema(
             ok = false;
             break;
           }
+          try {
+            expectedOptionals.push(Boolean(field.isOptional()));
+          } catch {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          guards.push({ def: objectDef, expectedFields, expectedOptionals });
         }
         if (ok && def.catchall != null) {
           ok = isCacheableZodSchema(
@@ -615,6 +618,13 @@ function areShapeGuardsValid(
         desc.set !== undefined ||
         !Object.is(desc.value, pair[1])
       ) {
+        return false;
+      }
+      try {
+        if (Boolean((desc.value as z.ZodTypeAny).isOptional()) !== guard.expectedOptionals[j]) {
+          return false;
+        }
+      } catch {
         return false;
       }
     }
@@ -778,7 +788,32 @@ function buildOpenApiEntry(
   };
   const rebuildZod = (orig: z.ZodTypeAny, nextDef: z.ZodTypeDef): z.ZodTypeAny => {
     const Ctor = orig.constructor as new (def: z.ZodTypeDef) => z.ZodTypeAny;
-    return typeof Ctor === 'function' ? new Ctor(nextDef) : orig;
+    if (typeof Ctor !== 'function') return orig;
+    const rebuilt = new Ctor(nextDef);
+    // Preserve instance-level `isOptional()` overrides (e.g., on nested `z.object()` or
+    // custom container subclasses) when rebuilding pinned wrappers. Skip `ZodLazy` so lazy
+    // getters are never triggered outside `getOrPinLazyDef`.
+    const origTypeName = (orig._def as { typeName?: unknown } | undefined)?.typeName;
+    if (origTypeName === 'ZodObject' && typeof orig.isOptional === 'function') {
+      Object.defineProperty(rebuilt, 'isOptional', {
+        configurable: true,
+        writable: true,
+        value: () => orig.isOptional(),
+      });
+    } else if (origTypeName !== 'ZodLazy') {
+      const origOptDesc = Object.getOwnPropertyDescriptor(orig, 'isOptional');
+      if (
+        origOptDesc &&
+        (origOptDesc.get !== undefined ||
+          origOptDesc.set !== undefined ||
+          (typeof origOptDesc.value === 'function' &&
+            !hasProxyInProtoChain(origOptDesc.value as object) &&
+            origOptDesc.value.name !== 'bound isOptional'))
+      ) {
+        Object.defineProperty(rebuilt, 'isOptional', origOptDesc);
+      }
+    }
+    return rebuilt;
   };
   const pinSchema = (candidate: z.ZodTypeAny): z.ZodTypeAny => {
     if (!candidate || typeof candidate !== 'object' || !('_def' in candidate)) {

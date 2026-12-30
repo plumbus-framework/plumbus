@@ -253,8 +253,6 @@ const TYPED_ARRAY_BUILTIN_PROPS = [
   'constructor',
 ] as const;
 
-const MAX_TYPED_ARRAY_INSPECT_ELEMENTS = 65_536;
-
 function hasOwnTypedArrayBuiltinProp(obj: object): boolean {
   for (let i = 0; i < TYPED_ARRAY_BUILTIN_PROPS.length; i++) {
     if (Object.hasOwn(obj, TYPED_ARRAY_BUILTIN_PROPS[i] as string)) {
@@ -272,7 +270,6 @@ function hasExtraOwnPropsOnTypedArray(obj: ArrayBufferView): boolean {
   // never execute before primary hashing.
   if (hasOwnTypedArrayBuiltinProp(obj)) return true;
   const len = (obj as Uint8Array).length;
-  if (len > MAX_TYPED_ARRAY_INSPECT_ELEMENTS) return true;
   return Object.getOwnPropertyNames(obj).length !== len;
 }
 
@@ -371,6 +368,7 @@ function isSafeForAlternateHash(root: unknown): boolean {
     if (Buffer.isBuffer(obj)) {
       if (
         proto !== Buffer.prototype ||
+        Object.getOwnPropertySymbols(obj).length > 0 ||
         hasOwnTypedArrayBuiltinProp(obj) ||
         Object.getOwnPropertyDescriptor(obj, 'constructor') !== undefined
       ) {
@@ -379,8 +377,10 @@ function isSafeForAlternateHash(root: unknown): boolean {
       const toJsonProp = getDataMethod(obj, 'toJSON', Buffer.prototype);
       if (!toJsonProp.ok || toJsonProp.fn !== Buffer.prototype.toJSON) return false;
       try {
-        if (!isSafeBackingBuffer(obj.buffer)) return false;
-        return !hasExtraOwnPropsOnTypedArray(obj);
+        // `Buffer.prototype.toJSON()` only reads byte indices and `length`, so extra own
+        // string properties do not affect v1 or v2 hashing; backing-buffer safety suffices
+        // in O(1) for buffers of any size.
+        return isSafeBackingBuffer(obj.buffer);
       } catch {
         return false;
       }
