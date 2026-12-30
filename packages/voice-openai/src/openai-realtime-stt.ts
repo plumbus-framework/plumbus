@@ -55,6 +55,7 @@ class OpenAIRealtimeSTTProvider implements STTProvider {
   readonly #realtimeFactory: OpenAIRealtimeFactory;
   readonly #transcriptionModel: string;
   #audioInputSeconds = 0;
+  readonly usageIsCumulative = true;
   #connectArgs: STTProviderConnectArgs | undefined;
   #currentPartial = '';
   #finalText = '';

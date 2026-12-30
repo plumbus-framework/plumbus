@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Declares `usageIsCumulative`, so `@plumbus/voice` charges each turn only its own usage.
+
 ## 0.3.2 — 2026-12-11
 
 Stream teardown improvements. No peer range changes.

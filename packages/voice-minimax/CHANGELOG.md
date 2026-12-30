@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Declares `usageIsCumulative`, so `@plumbus/voice` charges each turn only its own usage.
 - **WebSocket protocol resilience and credential immutability.** Snapshots immutable credentials/config at construction (never re-reading mutable `credentials.apiKey` or placing secrets in pool keys), handles MiniMax's documented eventless `data.audio` / `is_final` WebSocket frames, and enforces bounded connection (`connectTimeoutMs`, default `15_000` ms) and per-frame response (`responseTimeoutMs`, default `30_000` ms) timeouts so stalled sockets reject cleanly.
 
 ## 0.3.2 — 2026-12-11

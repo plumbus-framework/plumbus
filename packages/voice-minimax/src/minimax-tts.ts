@@ -79,6 +79,7 @@ class MiniMaxTTSProvider implements TTSProvider {
   readonly #streamingMode: MiniMaxStreamingMode;
   readonly #idleTimeoutMs: number;
   readonly #connectTimeoutMs: number;
+  readonly usageIsCumulative = true;
   readonly #responseTimeoutMs: number;
   readonly #injectedFetch: TTSFetch | undefined;
   readonly #wsFactory: ReturnType<typeof resolveTtsWebSocketFactory>;
