@@ -296,12 +296,20 @@ function hasExtraOwnPropsOnTypedArray(
     }
     return Object.getOwnPropertyNames(obj).length !== len;
   }
-  if (len <= 1024) {
+  if (
+    len <= 1024 &&
+    (elementBudget === undefined ||
+      elementBudget.elements + len <= MAX_TOTAL_EXACT_TYPED_ARRAY_ISOLATION_ELEMENTS)
+  ) {
+    if (elementBudget !== undefined) {
+      elementBudget.elements += len;
+    }
     return Object.getOwnPropertyNames(obj).length !== len;
   }
-  // Alternate-hash safety path above 1,024 elements: `util.isDeepStrictEqual` compares the
-  // view against a clean view over the same buffer in ~1–2 ms with zero RSS blowup and
-  // zero JS traps (and `toJSON` / symbols / built-ins were already checked above).
+  // Alternate-hash safety path above 1,024 elements (or once the cumulative exact-enumeration
+  // element budget is exhausted): `util.isDeepStrictEqual` compares the view against a clean
+  // view over the same buffer with zero RSS blowup and zero JS traps (and `toJSON` / symbols
+  // / built-ins were already checked above).
   return !isDeepStrictEqual(obj, makeCleanView());
 }
 
@@ -328,6 +336,7 @@ function hasProxyInProtoChain(obj: object): boolean {
  */
 function isSafeForAlternateHash(root: unknown): boolean {
   const visited = new Set<object>();
+  const elementBudget = { elements: 0 };
 
   const visit = (val: unknown, depth: number): boolean => {
     if (val === null) return true;
@@ -436,6 +445,8 @@ function isSafeForAlternateHash(root: unknown): boolean {
         return !hasExtraOwnPropsOnTypedArray(
           typed,
           () => new TypedCtor(typed.buffer, typed.byteOffset, typed.length),
+          undefined,
+          elementBudget,
         );
       } catch {
         return false;

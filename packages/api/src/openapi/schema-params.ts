@@ -119,7 +119,8 @@ export function buildPathParameters(
   for (let i = 0; i < names.length; i++) {
     const name = names[i];
     if (name === undefined) continue;
-    const fieldSchema = properties?.[name];
+    const fieldSchema =
+      properties && Object.hasOwn(properties, name) ? properties[name] : undefined;
     params[i] = {
       in: 'path',
       name,

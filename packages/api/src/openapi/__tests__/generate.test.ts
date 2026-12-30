@@ -1,9 +1,9 @@
 import { defineCapability } from '@plumbus/core';
-import { z } from 'zod';
 import { describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
+import type { ApiManifest } from '../../manifest/types.js';
 import { mapCoreError } from '../../runtime/envelope.js';
 import { generateOpenApi } from '../generate.js';
-import type { ApiManifest } from '../../manifest/types.js';
 
 function apiCap() {
   return defineCapability({
@@ -367,7 +367,7 @@ describe('generateOpenApi', () => {
     expect(props).not.toHaveProperty('refundId');
   });
 
-  it('mutating a generated OpenAPI document does not poison the schema cache for subsequent calls', () => {
+  it('mutating a generated OpenAPI document does not affect subsequent calls', () => {
     const cap = defineCapability({
       name: 'mutateCheck',
       kind: 'action',

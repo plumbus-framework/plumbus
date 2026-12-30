@@ -5505,6 +5505,48 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
               data: { count: 64 },
             });
             expect(seenManyViews).toBe(manyViews);
+
+            // R37 (Astra & Opus): repeated 1,024-element views sharing one buffer bound
+            // `Object.getOwnPropertyNames` enumeration on BOTH fresh and replay calls
+            // (isolation + alternate-hash safety inspection).
+            const shared1kBuf = new ArrayBuffer(1_024);
+            const views1k = Array.from({ length: 128 }, () => new Uint8Array(shared1kBuf));
+            let typedArrayPropNameCalls = 0;
+            const origGetOwnPropertyNames = Object.getOwnPropertyNames;
+            const propNamesSpy = vi
+              .spyOn(Object, 'getOwnPropertyNames')
+              .mockImplementation((target: unknown) => {
+                if (target instanceof Uint8Array) typedArrayPropNameCalls += 1;
+                return origGetOwnPropertyNames(target);
+              });
+            try {
+              const fresh1k = await executeIdempotent(manyViewsCap, ctxFor(audit), views1k, {
+                key: `r37-many-1k-views-${mode}`,
+                store,
+              });
+              expect(fresh1k).toMatchObject({
+                success: true,
+                replayed: false,
+                data: { count: 128 },
+              });
+              const freshEnumCalls = typedArrayPropNameCalls;
+              // At most 16 isolation enumerations + 16 alternate-hash enumerations (<= 32 total, not 128+)
+              expect(freshEnumCalls).toBeLessThanOrEqual(32);
+
+              typedArrayPropNameCalls = 0;
+              const replay1k = await executeIdempotent(manyViewsCap, ctxFor(audit), views1k, {
+                key: `r37-many-1k-views-${mode}`,
+                store,
+              });
+              expect(replay1k).toMatchObject({
+                success: true,
+                replayed: true,
+                data: { count: 128 },
+              });
+              expect(typedArrayPropNameCalls).toBeLessThanOrEqual(32);
+            } finally {
+              propNamesSpy.mockRestore();
+            }
           }
         }
       } finally {
