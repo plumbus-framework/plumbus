@@ -2821,6 +2821,106 @@ describe('zodToProviderJsonSchema', () => {
           expect(sfProps.c?.properties?.v?.type).toBe('string');
         }
 
+        // 18j-r28. Shared shapeFn edge cases:
+        // (1) second call installs an accessor on `pad.v` (must invoke getter once, not twice) (Astra R28 #1)
+        // (2) three defs alternate pads A, B, A then reuse first def (Astra R28 #2)
+        // (3) shared getter returning same `p` with fresh `z.string()` followed by sibling adding `p.w` (Opus R28 #1)
+        {
+          let accGetterCalls = 0;
+          let accRun = 0;
+          const accPad: Record<string, z.ZodTypeAny> = { v: z.string() };
+          const accFn = () => {
+            accRun += 1;
+            if (accRun === 2) {
+              Object.defineProperty(accPad, 'v', {
+                configurable: true,
+                enumerable: true,
+                get() {
+                  accGetterCalls += 1;
+                  return z.number();
+                },
+              });
+            } else {
+              Object.defineProperty(accPad, 'v', {
+                configurable: true,
+                enumerable: true,
+                writable: true,
+                value: z.string(),
+              });
+            }
+            return accPad;
+          };
+          const accA = z.late.object(accFn);
+          const accB = z.late.object(accFn);
+          const sAcc = z.object({ a: accA, b: accB, c: accA });
+          const resAcc = zodToProviderJsonSchema(sAcc, { keepConstraints });
+          const accProps = resAcc.schema.properties as Record<
+            string,
+            { properties?: Record<string, { type?: string }> }
+          >;
+          expect(accProps.a?.properties?.v?.type).toBe('string');
+          expect(accProps.b?.properties?.v?.type).toBe('number');
+          expect(accProps.c?.properties?.v?.type).toBe('string');
+          expect(accGetterCalls).toBe(1);
+
+          const padA: Record<string, z.ZodTypeAny> = { v: z.string() };
+          const padB: Record<string, z.ZodTypeAny> = { v: z.string() };
+          let abaIdx = 0;
+          const abaFn = () => {
+            abaIdx += 1;
+            if (abaIdx === 1) {
+              padA.v = z.string();
+              return padA;
+            }
+            if (abaIdx === 2) {
+              padB.v = z.string();
+              return padB;
+            }
+            padA.v = z.number();
+            return padA;
+          };
+          const d1 = z.late.object(abaFn);
+          const d2 = z.late.object(abaFn);
+          const d3 = z.late.object(abaFn);
+          const sAba = z.object({ x1: d1, x2: d2, x3: d3, x4: d1 });
+          const resAba = zodToProviderJsonSchema(sAba, { keepConstraints });
+          const abaProps = resAba.schema.properties as Record<
+            string,
+            { properties?: Record<string, { type?: string }> }
+          >;
+          expect(abaProps.x1?.properties?.v?.type).toBe('string');
+          expect(abaProps.x2?.properties?.v?.type).toBe('string');
+          expect(abaProps.x3?.properties?.v?.type).toBe('number');
+          expect(abaProps.x4?.properties?.v?.type).toBe('string');
+
+          let doAddW = phase === 'cold';
+          const freshPad: Record<string, z.ZodTypeAny> = {};
+          const freshLate = z.late.object(() => {
+            freshPad.v = z.string();
+            return freshPad;
+          });
+          const sOpus28 = z.object({
+            a: freshLate,
+            b: freshLate.describe('x'),
+            m: z.late.object(() => {
+              if (doAddW) freshPad.w = z.number();
+              return { ok: z.string() };
+            }),
+            c: freshLate,
+          });
+          if (phase === 'warm') {
+            zodToProviderJsonSchema(sOpus28, { keepConstraints });
+            doAddW = true;
+          }
+          const resOpus28 = zodToProviderJsonSchema(sOpus28, { keepConstraints });
+          const o28Props = resOpus28.schema.properties as Record<
+            string,
+            { properties?: Record<string, { type?: string }> }
+          >;
+          expect(o28Props.c?.properties?.v?.type).toBe('string');
+          expect(o28Props.c?.properties?.w?.type).toBe('number');
+        }
+
         // 18k. All-enum `z.union([e, z.enum(['c'])])` consumes the pre-mutation enum snapshot so
         // `u` preserves `['a','b','c']` and later `f: e` sees `['q','b']`, without invoking
         // unrelated enumerable getters on `e` (R25 Astra #3 / Opus #2/#3, R26 Astra #2)

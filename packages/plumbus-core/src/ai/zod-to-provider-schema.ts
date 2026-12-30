@@ -663,28 +663,90 @@ function doesObjectGuardMatchLive(
 }
 
 interface SharedShapeFnTracker {
-  rawByFn: Map<() => unknown, Record<string, unknown>>;
+  /** All raw shape objects previously returned by a given `shapeFn`, with their descriptor snapshots. */
+  rawsByFn: Map<() => unknown, Set<Record<string, unknown>>>;
+  /** Last observed field descriptors of a raw shape right after a tracked `shapeFn()` returned it. */
+  lastFieldsByRaw: Map<Record<string, unknown>, ReadonlyArray<readonly [string, unknown]> | null>;
+  /** Raw shapes mutated IN-PLACE by a shared `shapeFn` call. */
   mutated: Set<Record<string, unknown>>;
+}
+
+function readDescriptorFieldsWithoutGetters(
+  obj: Record<string, unknown>,
+): ReadonlyArray<readonly [string, unknown]> | null {
+  if (!isPlainShapeObject(obj)) return null;
+  const keys = Object.keys(obj);
+  const out: [string, unknown][] = [];
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
+    if (key === undefined) continue;
+    const desc = Object.getOwnPropertyDescriptor(obj, key);
+    if (!desc || !desc.enumerable || desc.get !== undefined || desc.set !== undefined) {
+      return null;
+    }
+    out.push([key, desc.value]);
+  }
+  return out;
+}
+
+function isActiveScratchpadShape(
+  rawShape: Record<string, unknown>,
+  tracker: SharedShapeFnTracker,
+): boolean {
+  if (!tracker.mutated.has(rawShape)) return false;
+  if (!tracker.lastFieldsByRaw.has(rawShape)) return true;
+  const lastFields = tracker.lastFieldsByRaw.get(rawShape);
+  const liveFields = readDescriptorFieldsWithoutGetters(rawShape);
+  if (lastFields === null) {
+    // Last tracked call left an accessor/non-plain shape; still a scratchpad unless replaced with plain fields.
+    return liveFields === null;
+  }
+  if (lastFields === undefined || liveFields === null) {
+    return false;
+  }
+  // Treat as a scratchpad ONLY while its live fields still match the last tracked `shapeFn()`
+  // call; if an external sibling mutator changed `rawShape` afterwards (e.g., adding `p.w`),
+  // allow hybrid refresh and post-mutation live reads.
+  return doFieldsMatch(liveFields, lastFields);
 }
 
 function invokeShapeFnTracked(
   shapeFn: () => unknown,
   tracker: SharedShapeFnTracker,
 ): ObjectShapeSnapshot {
-  const prevRaw = tracker.rawByFn.get(shapeFn);
-  const beforeFields =
-    prevRaw !== undefined ? createObjectShapeSnapshot(prevRaw).expectedFields : undefined;
-  const snap = createObjectShapeSnapshot(shapeFn());
-  if (prevRaw !== undefined && snap.rawShape === prevRaw) {
-    if (
-      beforeFields === null ||
-      snap.expectedFields === null ||
-      (beforeFields !== undefined && !doFieldsMatch(beforeFields, snap.expectedFields))
-    ) {
-      tracker.mutated.add(prevRaw);
+  const prevRaws = tracker.rawsByFn.get(shapeFn);
+  const beforeByRaw = new Map<
+    Record<string, unknown>,
+    ReadonlyArray<readonly [string, unknown]> | null
+  >();
+  if (prevRaws) {
+    for (const prevRaw of prevRaws) {
+      beforeByRaw.set(prevRaw, readDescriptorFieldsWithoutGetters(prevRaw));
     }
-  } else if (snap.rawShape !== null) {
-    tracker.rawByFn.set(shapeFn, snap.rawShape);
+  }
+  const raw = shapeFn();
+  const snap = createObjectShapeSnapshot(raw);
+  const rawObj = isRecord(raw) && !nodeTypes.isProxy(raw) ? raw : null;
+  if (rawObj !== null) {
+    const afterFields = readDescriptorFieldsWithoutGetters(rawObj);
+    if (prevRaws?.has(rawObj)) {
+      const beforeFields = beforeByRaw.get(rawObj);
+      if (
+        beforeFields === null ||
+        afterFields === null ||
+        (beforeFields !== undefined && !doFieldsMatch(beforeFields, afterFields))
+      ) {
+        tracker.mutated.add(rawObj);
+      }
+    } else {
+      let set = prevRaws;
+      if (!set) {
+        set = new Set();
+        tracker.rawsByFn.set(shapeFn, set);
+      }
+      set.add(rawObj);
+    }
+    tracker.lastFieldsByRaw.set(rawObj, afterFields);
   }
   return snap;
 }
@@ -1588,7 +1650,8 @@ export function zodToProviderJsonSchema(
   const preMutationOccurrences = new Map<unknown, number>();
   const preMutationObjectOccurrences = new Map<unknown, number>();
   const shapeFnTracker: SharedShapeFnTracker = {
-    rawByFn: new Map(),
+    rawsByFn: new Map(),
+    lastFieldsByRaw: new Map(),
     mutated: new Set(),
   };
   const arrayGuardByDef = new Map<unknown, Extract<CollectionGuard, { kind: 'array' }>>();
@@ -1628,7 +1691,9 @@ export function zodToProviderJsonSchema(
     // warm validation must reflect its current live fields (preserving already-visited
     // earlier fields, without re-invoking `shapeFn()`).
     const warmShared = collectSharedRawShapes(prefetchedShapes).shared;
-    for (const m of shapeFnTracker.mutated) warmShared.add(m);
+    for (const m of shapeFnTracker.mutated) {
+      if (isActiveScratchpadShape(m, shapeFnTracker)) warmShared.add(m);
+    }
     warmHadMutation =
       refreshMutatedSnapshots(prefetchedShapes, warmShared, visitedFieldCounts) ||
       ((visitedArraySlots.size > 0 ||
@@ -1679,7 +1744,9 @@ export function zodToProviderJsonSchema(
     prefetchedShapes,
     snapshottedShapes,
   );
-  for (const m of shapeFnTracker.mutated) sharedRawShapes.add(m);
+  for (const m of shapeFnTracker.mutated) {
+    if (isActiveScratchpadShape(m, shapeFnTracker)) sharedRawShapes.add(m);
+  }
   // Check whether any inspected parent shape was mutated by a descendant getter during
   // inspection (e.g. a later `z.late.object()` modifying an earlier field on its parent).
   const inspectionMutated = refreshMutatedSnapshots(
@@ -2161,7 +2228,7 @@ export function zodToProviderJsonSchema(
         snap = snapshotObjectShape(def, objectShapeFn, prefetchedShapes, shapeFnTracker);
         snapshottedShapes.set(def, snap);
         if (snap.rawShape !== null) {
-          if (shapeFnTracker.mutated.has(snap.rawShape)) {
+          if (isActiveScratchpadShape(snap.rawShape, shapeFnTracker)) {
             sharedRawShapes.add(snap.rawShape);
           }
           const existingOwner = rawShapeOwners.get(snap.rawShape);
@@ -2179,6 +2246,16 @@ export function zodToProviderJsonSchema(
             sharedRawShapes.add(snap.rawShape);
           }
         }
+      }
+      // Re-check scratchpad status live in case an external sibling mutator modified
+      // `snap.rawShape` during conversion after `sharedRawShapes` was initially populated.
+      if (
+        snap &&
+        snap.rawShape !== null &&
+        shapeFnTracker.mutated.has(snap.rawShape) &&
+        !isActiveScratchpadShape(snap.rawShape, shapeFnTracker)
+      ) {
+        sharedRawShapes.delete(snap.rawShape);
       }
       // On uncacheable schemas, pass `liveHybridShape` for pre-mutation occurrences (so
       // earlier visited fields keep their pre-mutation values while later occurrences of the
